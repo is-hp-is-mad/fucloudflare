@@ -132,8 +132,8 @@ groups! {
     "b7c4b3e3cae14e8f9be3e65c8c6ce2b2" "Origin Rules Write" OriginRules true "Change origin rules";
     "c8d5c4f4dbf2408fa0f4f76d9d7df3c3" "Dynamic Redirect Read" RedirectRules false "Read redirect rules";
     "d9e6d5a5ec034190b1a5a87eae8e04d4" "Dynamic Redirect Write" RedirectRules true "Change redirect rules";
-    "eaf7e6b6fd14420ac2b6b98fbf9f15e5" "Transform Rules Read" TransformRules false "Read transform rules";
-    "fb08f7c70e25431bd3c7ca90a0a026f6" "Transform Rules Write" TransformRules true "Change transform rules";
+    "eaf7e6b6fd14420ac2b6b98fbf9f15e5" "Transform Rules Read" TransformRules false "Read transform rules and Managed Transforms";
+    "fb08f7c70e25431bd3c7ca90a0a026f6" "Transform Rules Write" TransformRules true "Change transform rules and Managed Transforms";
     "0c1908d81f3644209ed8db01b1b13707" "Cache Rules Read" CacheRules false "Read cache rules";
     "1d2a19e92047455aaf9ec12c2c24818a" "Cache Rules Write" CacheRules true "Change cache rules";
     "2e3b2afa3158466bb0afd23d3d35592b" "Workers Routes Read" WorkersRoutes false "Read Workers routes";
@@ -215,7 +215,7 @@ pub fn need(path: &str) -> Need {
                 "ssl" | "custom_certificates" | "custom_hostnames" | "origin_ca" => Area::Ssl,
                 "origin_rules" => Area::OriginRules,
                 "redirect_rules" => Area::RedirectRules,
-                "transform_rules" => Area::TransformRules,
+                "transform_rules" | "managed_headers" => Area::TransformRules,
                 "cache_rules" => Area::CacheRules,
                 "rulesets" => crate::rulesets::area(z, &segs[3..]),
                 "workers" => Area::WorkersRoutes,
@@ -495,6 +495,8 @@ mod tests {
         assert_eq!(need("/zones/z1/waiting_rooms"), Need::Zone(Area::WaitingRooms, Some("z1".into())));
         assert_eq!(need("/zones/z1/waiting_rooms/w1"), Need::Zone(Area::WaitingRooms, Some("z1".into())));
         assert_eq!(need("/zones/z1/page_shield"), Need::Zone(Area::PageShield, Some("z1".into())));
+        assert_eq!(need("/zones/z1/managed_headers"), Need::Zone(Area::TransformRules, Some("z1".into())));
+        assert_eq!(need("/managed_headers"), Need::Closed);
         assert_eq!(need("/zones/z1/leaked-credential-checks"), Need::Zone(Area::Firewall, Some("z1".into())));
         assert_eq!(need("/zones/z1/leaked-credential-checks/detections"), Need::Zone(Area::Firewall, Some("z1".into())), "no route, but no other area either");
         assert_eq!(need("/zones/z1/page_shield/scripts/abc"), Need::Zone(Area::PageShield, Some("z1".into())));

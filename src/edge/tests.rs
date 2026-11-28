@@ -115,6 +115,21 @@ async fn origin(hits: Arc<AtomicUsize>, name: &'static str) -> u16 {
         let hits = hits.clone();
         async move {
             let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            if req.uri().path().starts_with("/echo-headers") {
+                // every request header, one `name: value` line each; the query asks for answer headers
+                use axum::response::IntoResponse;
+                let lines: Vec<String> = req.headers().iter().map(|(k, v)| format!("{k}: {}", v.to_str().unwrap_or("?"))).collect();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let mut resp = lines.join("\n").into_response();
+                if query.contains("powered") {
+                    resp.headers_mut().append("x-powered-by", "PHP/8.3".parse().unwrap());
+                    resp.headers_mut().append("x-powered-by", "Express".parse().unwrap());
+                }
+                if query.contains("own") {
+                    resp.headers_mut().insert("x-frame-options", "DENY".parse().unwrap());
+                }
+                return resp;
+            }
             let h_inm = req.headers().get("if-none-match").and_then(|v| v.to_str().ok()).map(String::from);
             let (h_range, h_if_range) = (req.headers().get("range").and_then(|v| v.to_str().ok()).map(String::from), req.headers().get("if-range").and_then(|v| v.to_str().ok()).map(String::from));
             let h_ae = req.headers().get("accept-encoding").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
@@ -3360,4 +3375,72 @@ async fn snippets_change_the_request_on_its_way_to_the_origin_and_the_headers_of
     // only the origin's path changes: a snippet cannot send the request to another host
     save(json!({ "name": "away", "expression": "starts_with(http.request.uri.path, \"/away/\")", "script": "export default { request(r) { r.url = 'https://example.net/'; } };" }));
     assert_eq!(get(&env, "example.com", "/away/x").await.status, 500);
+}
+
+#[tokio::test]
+async fn managed_transforms_change_what_the_origin_and_the_visitor_get_and_cannot_be_spoofed() {
+    let env = setup().await;
+    let mut geo = crate::geo::Geo::default();
+    let located = crate::geo::Location { continent: Some("EU".into()), country: Some("DE".into()), region: Some("BE".into()), asn: Some(64500), as_org: None };
+    geo.fixed.insert("127.0.0.1".parse().unwrap(), located);
+    let _ = env.edge.geo.set(Arc::new(geo));
+    // a transform rule that tries to set what belongs to the edge
+    let rule = json!({ "set_request_headers": { "True-Client-IP": "203.0.113.1", "cf-ipcontinent": "AN", "cf-cert-verified": "true" } });
+    env.store.save_item::<TransformRule>(&env.zone, None, rule, true).unwrap();
+    let spoof = "True-Client-IP: 203.0.113.66\r\nCF-IPContinent: AN\r\nCF-Region-Code: XX\r\nCF-IPCity: Nowhere\r\nCF-Cert-Verified: true\r\nFCF-Cert-Presented: true\r\n";
+    let seen = |r: &Reply, name: &str| -> Option<String> { r.body.lines().find_map(|l| l.strip_prefix(&format!("{name}: ")).map(String::from)) };
+    let set = |ids: &[&str]| {
+        env.store.update_setting(&env.zone, "managed_headers", json!(ids)).unwrap();
+    };
+
+    // all off: none of the edge's headers reach the origin, whatever the client and the rule said
+    let r = send(&env, "GET", "example.com", "/echo-headers?powered&own", spoof, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    for name in ["true-client-ip", "cf-ipcontinent", "fcf-ipcontinent", "cf-region-code", "cf-ipcity", "cf-cert-verified", "fcf-cert-presented"] {
+        assert_eq!(seen(&r, name), None, "{name} in {}", r.body);
+    }
+    assert_eq!((seen(&r, "cf-ipcountry").as_deref(), seen(&r, "x-forwarded-for").as_deref()), (Some("DE"), Some("127.0.0.1")), "{}", r.body);
+    assert!(r.head.to_ascii_lowercase().contains("x-powered-by: express"), "{}", r.head);
+    assert_eq!((r.header("x-content-type-options"), r.header("x-frame-options")), (None, Some("DENY")));
+
+    // the request side on: the edge's own values
+    set(&["add_true_client_ip_headers", "add_visitor_location_headers", "add_client_certificate_headers"]);
+    let r = send(&env, "GET", "example.com", "/echo-headers", spoof, "").await;
+    for (name, value) in [("true-client-ip", "127.0.0.1"), ("cf-ipcontinent", "EU"), ("fcf-ipcontinent", "EU"), ("cf-region-code", "BE"), ("cf-cert-verified", "false"), ("cf-cert-presented", "false"), ("cf-ipcountry", "DE")] {
+        assert_eq!(seen(&r, name).as_deref(), Some(value), "{name} in {}", r.body);
+    }
+    assert_eq!(r.body.lines().filter(|l| l.starts_with("true-client-ip:")).count(), 1, "one value, the edge's");
+    assert_eq!(seen(&r, "cf-ipcity"), None, "never known here, never passed on");
+
+    // no visitor address for the origin at all
+    set(&["remove_visitor_ip_headers"]);
+    let r = send(&env, "GET", "example.com", "/echo-headers", &format!("{spoof}X-Forwarded-For: 192.0.2.5\r\nX-Real-IP: 192.0.2.5\r\n"), "").await;
+    for name in ["x-forwarded-for", "x-real-ip", "cf-connecting-ip", "fcf-connecting-ip", "true-client-ip"] {
+        assert_eq!(seen(&r, name), None, "{name} in {}", r.body);
+    }
+    assert_eq!(seen(&r, "cf-ipcountry").as_deref(), Some("DE"));
+    // the two that conflict are refused together
+    assert!(env.store.update_setting(&env.zone, "managed_headers", json!(["remove_visitor_ip_headers", "add_true_client_ip_headers"])).is_err());
+
+    // the response side: X-Powered-By goes, security headers come where the origin set none
+    set(&["add_security_headers", "remove_x-powered-by_header"]);
+    let r = send(&env, "GET", "example.com", "/echo-headers?powered&own", "", "").await;
+    assert!(!r.head.to_ascii_lowercase().contains("x-powered-by"), "{}", r.head);
+    assert_eq!(r.header("x-frame-options"), Some("DENY"), "the origin's own value stays");
+    for (name, value) in crate::edge::managedheaders::SECURITY_HEADERS.iter().filter(|(n, _)| *n != "x-frame-options") {
+        assert_eq!(r.header(name), Some(*value), "{name}");
+    }
+    let r = get(&env, "example.com", "/echo-headers").await;
+    assert_eq!(r.header("x-frame-options"), Some("SAMEORIGIN"));
+    // response rules come after them, and can still take one off
+    let rule = json!({ "remove_response_headers": ["X-Content-Type-Options"] });
+    env.store.save_item::<TransformRule>(&env.zone, None, rule, true).unwrap();
+    let r = get(&env, "example.com", "/echo-headers").await;
+    assert_eq!((r.header("x-content-type-options"), r.header("referrer-policy")), (None, Some("same-origin")));
+
+    // all off again
+    set(&[]);
+    let r = send(&env, "GET", "example.com", "/echo-headers?powered", "", "").await;
+    assert!(r.head.to_ascii_lowercase().contains("x-powered-by"), "{}", r.head);
+    assert_eq!((r.header("x-frame-options"), r.header("referrer-policy")), (None, None));
 }

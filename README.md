@@ -10,7 +10,7 @@
 | CDN | HTTP/1.1、HTTP/2、HTTP/3 (QUIC) 反向代理，WebSocket，gRPC，SNI 证书，边缘缓存与清除（Range、源站故障时回退到过期副本），brotli/zstd/gzip 压缩，图片缩放，源站故障转移 |
 | 节点限流 | 每个节点可设周期流量配额（摘除 DNS / 开始限速 / 硬限流三档）和限速；超限节点自动退出 DNS 应答，硬限流后只返回提示页 |
 | 证书 | 内置 ACME 客户端：向 Let's Encrypt 等 CA 自动签发并续期证书（DNS-01 / TLS-ALPN-01 / HTTP-01），也可上传自有证书 |
-| 规则 | 重定向规则、请求/响应改写规则、缓存规则 |
+| 规则 | 重定向规则、请求/响应改写规则、托管改写（Managed Transforms）、缓存规则 |
 | 电子邮件 | SMTP 收信与转发路由（不落盘）：按地址 / `+tag` / `*` 兜底转发或丢弃，SRS 发件人改写与退信回溯，转发的信加本域名的 DKIM 签名，支持外发中继（submission 587/465） |
 | 分析 | 全机群的时间序列（分钟级 1 天、小时级 30 天）：请求数、流量、状态码、缓存命中、拦截数、协议版本，按节点、国家、主机名、路径拆分；重启不丢 |
 | WAF | 自定义规则、限速、托管规则集、人机验证（`js_challenge` / `managed_challenge`）、按 IP 威胁分的安全级别与 Under Attack 模式、自动防火墙、安全事件日志（全机群汇总）、规则共用的 IP 列表（`ip.src in $名字`） |
@@ -187,6 +187,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `auto_level_restore` / `auto_level_until` | 字符串（默认空）/ unix 秒（默认 0） | 自动防火墙把区域切到受攻击模式期间自己记下的：恢复成哪个级别、到什么时候；不用手动设置 |
 | `error_pages` | 对象（默认 `{}`） | 自定义错误页：键为 `5xx` / `block` / `ratelimit` / `1xxx`，值为 HTML（见"自定义错误页"） |
 | `page_shield` | 对象（默认关） | 脚本监控：`{"enabled", "mode", "policy", "alerts"}`，见"Page Shield 脚本监控"（面板：域名 → 安全 → Page Shield 脚本监控） |
+| `managed_headers` | 数组（默认空） | 开着的托管改写的 id，见"托管改写（Managed Transforms）"（面板：域名 → 规则 → 托管改写） |
 
 ### 规则表达式
 
@@ -487,7 +488,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 
 ## 请求处理顺序
 
-区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → `always_use_https` → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → Under Attack 质询 → 限速 → 托管规则 → 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 源站 → 区域设置的响应头（HSTS、浏览器缓存时间）→ 改写规则（响应侧）→ Snippet（响应侧）→ 压缩。
+区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → `always_use_https` → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → Under Attack 质询 → 限速 → 托管规则 → 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站 → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 压缩。
 
 - HTTP/3：与 HTTPS 同端口号的 UDP 上提供，HTTPS 响应带 `Alt-Svc` 头引导客户端升级；三种协议共用同一条处理链路。
 - 压缩：客户端支持时对 1 KiB–8 MiB 的文本类响应做 brotli、zstd 或 gzip（源站已压缩的不动）。固定按 brotli → zstd → gzip 的顺序选，`q=0` 的不用；同时支持 br 和 zstd 的浏览器照旧拿 brotli，只支持 zstd 不支持 br 的才拿 zstd（级别 3）。zstd 用的是 C 库（zstd-sys），编译要有 C 编译器，静态（musl）构建照 aws-lc-rs 的设置用 `musl-gcc` 就够。
@@ -496,7 +497,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 - Range：缓存里有完整对象时，单段 Range 请求直接切片返回 206（`If-Range` 不匹配或多段时返回整个对象）；缓存里没有时原样转给源站，其应答不入缓存。
 - 源站故障：源站连不上、超时或返回 500/502/503/504 时，过期不超过 24 小时的缓存副本照常返回（`STALE`）。
 - 没有 `Content-Length` 的响应（如源站边压缩边发送）在 8 MiB 以内时读完后入缓存，更大的照常流式透传。
-- 回源请求带 `fcf-ipcountry` 和 `cf-ipcountry`（访客国家，需要 GeoIP 库；客户端自带的同名头会被去掉）。
+- 回源请求带 `fcf-ipcountry` 和 `cf-ipcountry`（访客国家，需要 GeoIP 库；客户端自带的同名头会被去掉）；`True-Client-IP`、大洲和省 / 州等更多的头见"托管改写（Managed Transforms）"。
 - gRPC：区域设置 `grpc` 开启时（默认），gRPC 请求以 HTTP/2 回源（源站用 TLS 时须支持 ALPN `h2`，明文时须支持 h2c），
   请求和响应都按消息流式透传（含双向流），响应 trailers（`grpc-status`）原样送达；一次调用没有时长上限，连接靠 HTTP/2 ping 保活。
   边缘自己拒绝或失败的请求（WAF、限流、源站不可达）以 gRPC 状态码返回而不是错误页。gRPC-Web 是普通 HTTP，不走这条路径。
@@ -1003,6 +1004,41 @@ curl -s -X POST "http://127.0.0.1:8787/client/v4/zones/$ZONE/leaked-credential-c
 # 规则：泄露的密码给源站加个头，由源站提示用户改密码
 curl -s -X POST "http://127.0.0.1:8787/client/v4/zones/$ZONE/transform_rules" -H "Authorization: Bearer $TOKEN" \
   -d '{"expression": "cf.waf.credential_check.password_leaked", "set_request_headers": {"Exposed-Credential-Check": "1"}}'
+```
+
+## 托管改写（Managed Transforms）
+
+一组固定的请求头 / 响应头改动，逐个开关，接口和 id 照 Cloudflare 的 Managed Transforms。面板：域名 → 规则 → 托管改写；
+接口 `/zones/{id}/managed_headers`，存成区域设置 `managed_headers`（开着的 id 列表）。
+
+```
+GET    /zones/{id}/managed_headers     {"managed_request_headers": [{"id", "enabled", "has_conflict", "conflicts_with"}], "managed_response_headers": [...]}
+PATCH  /zones/{id}/managed_headers     {"managed_request_headers": [{"id", "enabled"}], "managed_response_headers": [...]}，只改列出的，回答同 GET
+DELETE /zones/{id}/managed_headers     全部关掉
+```
+
+| id | 哪一侧 | 做什么 |
+|------|------|------|
+| `add_true_client_ip_headers` | 请求 | 回源带 `True-Client-IP`：访客的地址。和 `remove_visitor_ip_headers` 冲突 |
+| `add_visitor_location_headers` | 请求 | 回源带 `cf-ipcontinent`（大洲）和 `cf-region-code`（ISO 3166-2 的省 / 州代码，如 `BE`、`JS`），以及 `fcf-` 开头的同名头；GeoIP 库不知道的不发 |
+| `add_client_certificate_headers` | 请求 | 回源带 `cf-cert-presented` / `cf-cert-verified`（及 `fcf-cert-*`），`true` 或 `false`：访客是否带着 `--mtls-ca` 验证通过的客户端证书（见"访客客户端证书（mTLS）"） |
+| `remove_visitor_ip_headers` | 请求 | 去掉 `X-Forwarded-For`、`X-Real-IP`、`cf-connecting-ip`、`fcf-connecting-ip`、`cf-connecting-ipv6`、`cf-pseudo-ipv4`、`True-Client-IP`，源站看不到访客地址。和 `add_true_client_ip_headers` 冲突 |
+| `add_security_headers` | 响应 | 加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`Referrer-Policy: same-origin`、`X-XSS-Protection: 1; mode=block`，源站自己设了的那个头不动 |
+| `remove_x-powered-by_header` | 响应 | 去掉所有 `X-Powered-By` |
+
+- 防伪造：`True-Client-IP`、所有 `cf-cert-*` / `fcf-cert-*`，以及位置头（`cf-ipcontinent`、`fcf-ipcontinent`、`cf-region-code`、`fcf-region-code`、`cf-region`、`cf-ipcity`、`cf-iplatitude`、`cf-iplongitude`、`cf-metro-code`、`cf-postal-code`、`cf-timezone`）
+  只由边缘写：不管开关开没开，访客、改写规则、Worker 带的同名头都先去掉，再由开着的开关写上边缘自己的值。所以开关关着时源站收不到这些头，而不是收到访客伪造的。
+- 顺序：请求侧在改写规则和 Worker 之后、回源前（边缘写完 `X-Forwarded-For`、`cf-connecting-ip`、`cf-ipcountry` 之后）；响应侧在区域设置的响应头（HSTS、浏览器缓存时间、预加载提示、Page Shield）之后、
+  改写规则（响应侧）之前，改写规则仍然可以改掉或删掉这里加的头。只作用于源站、Worker 或缓存的应答；边缘自己写的拦截页、验证页、错误页不加。区域暂停时照样生效。
+- `cf-ipcountry` / `fcf-ipcountry` 一直都带，和开关无关；城市、经纬度、邮编、时区这里不知道，不发。客户端证书只知道"验证通过与否"，证书的主体、序列号、指纹不发；验证器从不放进无效证书，所以两个头的值总是一样。
+- PATCH 只改列出的 id；未知 id、放错一侧、同一个 id 写两次、`id` / `enabled` 以外的字段（GET 回来的 `has_conflict`、`conflicts_with` 原样送回会被忽略）、同时开两个冲突的，整个请求 400。
+  `has_conflict` 为真表示和它冲突的那个开着，要先关掉（或在同一个 PATCH 里关掉）。`/zones/{id}/settings/managed_headers` 也能整个写，检查相同。
+- 分层缓存（`cache_tier_node`）时上层节点把下层节点当作访客，源站看到的是下层节点的地址和位置（`cf-connecting-ip` 本来就是这样）。
+- 不支持 `add_bot_protection_headers`、`add_waf_credential_check_status_header`。令牌权限是 Transform Rules Read / Write。
+
+```sh
+curl -s -X PATCH "http://127.0.0.1:8787/client/v4/zones/$ZONE/managed_headers" -H "Authorization: Bearer $TOKEN" \
+  -d '{"managed_request_headers": [{"id": "add_true_client_ip_headers", "enabled": true}], "managed_response_headers": [{"id": "add_security_headers", "enabled": true}]}'
 ```
 
 ## 滚动更新与自动回滚

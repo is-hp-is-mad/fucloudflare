@@ -755,6 +755,27 @@ async function rulesetSection(zid) {
     table(cols, rows, r => lk("rulesetEdit", "查看 / 编辑 JSON", { phase: r.phase })));
 }
 
+// Managed Transforms: the zone setting managed_headers is the list of ids that are on (as GET /zones/{id}/managed_headers
+// reports them). The switches write the whole list through the settings endpoint, which refuses two that conflict.
+const MANAGED_HEADERS = [
+  ["add_true_client_ip_headers", "请求", "添加 True-Client-IP", "回源请求带 <code>True-Client-IP</code>：访客的地址，总是边缘自己的值。和“去掉访客 IP 头”不能同时开。"],
+  ["add_visitor_location_headers", "请求", "添加访客位置头", "回源请求带 <code>cf-ipcontinent</code>（大洲）和 <code>cf-region-code</code>（省 / 州代码），以及 <code>fcf-</code> 开头的同名头，需要 GeoIP 库。<code>cf-ipcountry</code> 一直都带，和这个开关无关；城市、经纬度、时区不知道，不发。"],
+  ["add_client_certificate_headers", "请求", "添加客户端证书头", "回源请求带 <code>cf-cert-presented</code> / <code>cf-cert-verified</code>（true / false）：访客是否出示了 <code>--mtls-ca</code> 验证通过的客户端证书。证书的主体、序列号、指纹不发。"],
+  ["remove_visitor_ip_headers", "请求", "去掉访客 IP 头", "回源请求不带 <code>X-Forwarded-For</code>、<code>X-Real-IP</code>、<code>cf-connecting-ip</code>、<code>fcf-connecting-ip</code>、<code>True-Client-IP</code> 等，源站看不到访客地址（国家等位置头照发）。"],
+  ["add_security_headers", "响应", "添加安全响应头", "响应加上 <code>X-Content-Type-Options: nosniff</code>、<code>X-Frame-Options: SAMEORIGIN</code>、<code>Referrer-Policy: same-origin</code>、<code>X-XSS-Protection: 1; mode=block</code>；源站自己设了的那个头保持源站的值。"],
+  ["remove_x-powered-by_header", "响应", "去掉 X-Powered-By", "响应里源站的 <code>X-Powered-By</code> 头去掉，不暴露后端用的语言和框架。"]];
+function managedHeadersCard(z) {
+  if (z.type === "cert") return "";
+  const on = Array.isArray(z.settings.managed_headers) ? z.settings.managed_headers : [];
+  const ro = me.role === "viewer" ? "disabled" : "";
+  return card(`托管改写（Managed Transforms） <span class="cnt">${on.length}</span>`, "",
+    `<p class="hint" style="padding:0 16px">一组固定的请求头 / 响应头改动，逐个开关（和 Cloudflare 的 Managed Transforms 同名同接口 <code>/zones/{id}/managed_headers</code>）。
+    请求侧在改写规则和 Worker 之后、回源前生效：<code>True-Client-IP</code>、位置头和证书头只由边缘写，访客、改写规则和 Worker 自己带的同名头一律去掉，开关关着时源站也收不到。
+    响应侧在改写规则（响应侧）之前，改写规则仍然可以改掉或删掉这里加的头。</p>` +
+    MANAGED_HEADERS.map(([id, side, title, desc]) => setRow(`${esc(title)} <span class="tag">${side}</span>`, desc + ` <span class="hint mono">${esc(id)}</span>`,
+      `<label class="sw"><input type="checkbox" data-set="managed_headers" data-multi value="${esc(id)}" ${on.includes(id) ? "checked" : ""} aria-label="${esc(title)}" ${ro}><i></i></label>`)).join(""));
+}
+
 // Live request log of a zone: the answering node's newest requests, fetched with the cursor every
 // 2 seconds while the page is open. Leaving the page (or opening it again) ends the old loop:
 // every loop carries a generation number and stops as soon as it is not the current one.
@@ -1021,6 +1042,7 @@ const ZONE = {
   async rules(z) {
     let body = "";
     for (const key of ["origin", "redirect", "transform", "snippet", "cache"]) body += await ruleSection(z.id, key);
+    body += managedHeadersCard(z);
     body += await rulesetSection(z.id);
     return { sub: "按表达式改写回源目标、跳转请求、修改请求与响应（改写规则之后再跑 Snippet）、控制缓存。每类规则按优先级从小到大执行。", body };
   },

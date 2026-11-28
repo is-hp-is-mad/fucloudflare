@@ -247,6 +247,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/page_shield/scripts", get(list_page_shield_scripts))
         .route("/zones/{zone_id}/page_shield/scripts/{script_id}", get(get_page_shield_script))
         .route("/zones/{zone_id}/leaked-credential-checks", get(get_leaked_credential_checks).post(set_leaked_credential_checks).patch(set_leaked_credential_checks))
+        .route("/zones/{zone_id}/managed_headers", get(get_managed_headers).patch(patch_managed_headers).delete(delete_managed_headers))
         .route("/zones/{zone_id}/analytics", get(analytics))
         .layer(middleware::from_fn_with_state(state.clone(), auth));
     let app: Router = Router::new()
@@ -3469,6 +3470,25 @@ async fn set_leaked_credential_checks(State(st): St, Path(zone_id): Path<String>
     ok(crate::edge::credcheck::view(&zone.settings.leaked_credential_checks, st.edge.leaked_passwords.get().map(|t| &**t)))
 }
 
+/// A zone's Managed Transforms (crate::edge::managedheaders), as Cloudflare lists them.
+async fn get_managed_headers(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
+    ok(crate::edge::managedheaders::view(&st.store.get_zone(&zone_id)?.settings.managed_headers))
+}
+
+/// Turn the ones named on or off (Cloudflare's body); the others keep their state.
+async fn patch_managed_headers(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let current = st.store.get_zone(&zone_id)?.settings.managed_headers;
+    let next = crate::edge::managedheaders::patch(&current, &body::<Value>(&bytes)?)?;
+    let zone = st.store.update_setting_async(&zone_id, "managed_headers", json!(next)).await?;
+    ok(crate::edge::managedheaders::view(&zone.settings.managed_headers))
+}
+
+/// Turn them all off (Cloudflare's `DELETE`).
+async fn delete_managed_headers(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
+    let zone = st.store.update_setting_async(&zone_id, "managed_headers", json!([])).await?;
+    ok(crate::edge::managedheaders::view(&zone.settings.managed_headers))
+}
+
 /// What this node's health checks say about the zone's origins (see crate::edge::origins).
 async fn origin_health(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
     st.store.get_zone(&zone_id)?;
@@ -3850,6 +3870,112 @@ mod tests {
         assert_eq!(as_token(&write, "GET", &format!("/client/v4/zones/{}/leaked-credential-checks", other.id), vec![]).await, StatusCode::FORBIDDEN, "another zone");
         assert_eq!(as_token(&write, "POST", &base, br#"{"enabled": false}"#.to_vec()).await, StatusCode::OK);
         assert!(!st.store.get_zone(&z).unwrap().settings.leaked_credential_checks.enabled);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn managed_transforms_change_through_cloudflares_endpoint_per_zone_and_need_the_transform_rules_permission() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-mh-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        st.accounts.create_user("viewer@example.com", Role::Viewer, Some("strong-pass-123"), "viewer@example.com", &Client::default()).unwrap();
+        let session = |email: &str| match st.accounts.login(email, "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let (admin, viewer) = (session("admin@example.com"), session("viewer@example.com"));
+        let zone = st.store.create_zone("example.com").unwrap();
+        let other = st.store.create_zone("example.net").unwrap();
+        let z = zone.id.clone();
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let base = format!("/client/v4/zones/{z}/managed_headers");
+        let enabled = |st: &ApiState, id: &str| st.store.get_zone(id).unwrap().settings.managed_headers;
+
+        let (sc, b) = call(&mut app, "GET", &base, vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((r["managed_request_headers"].as_array().unwrap().len(), r["managed_response_headers"].as_array().unwrap().len()), (4, 2));
+        assert!(r["managed_request_headers"].as_array().unwrap().iter().all(|t| t["enabled"] == false), "all off at first");
+
+        let body = json!({
+            "managed_request_headers": [{"id": "add_true_client_ip_headers", "enabled": true}, {"id": "add_visitor_location_headers", "enabled": true}],
+            "managed_response_headers": [{"id": "remove_x-powered-by_header", "enabled": true}],
+        });
+        let (sc, b) = call(&mut app, "PATCH", &base, body.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r = json_of(&b)["result"].clone();
+        let remove_ip = r["managed_request_headers"].as_array().unwrap().iter().find(|t| t["id"] == "remove_visitor_ip_headers").unwrap().clone();
+        assert_eq!((remove_ip["enabled"].clone(), remove_ip["has_conflict"].clone()), (json!(false), json!(true)));
+        let kept = enabled(&st, &z);
+        assert_eq!(kept, vec!["add_true_client_ip_headers", "add_visitor_location_headers", "remove_x-powered-by_header"], "kept as a zone setting");
+        assert!(enabled(&st, &other.id).is_empty(), "the other zone is untouched");
+        // a later PATCH names one; the others stay
+        let (sc, _) = call(&mut app, "PATCH", &base, br#"{"managed_response_headers": [{"id": "add_security_headers", "enabled": true}]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let kept = enabled(&st, &z);
+        assert_eq!(kept.len(), 4);
+
+        for bad in [
+            &br#"{"managed_request_headers": [{"id": "remove_visitor_ip_headers", "enabled": true}]}"#[..],
+            br#"{"managed_request_headers": [{"id": "add_bot_protection_headers", "enabled": true}]}"#,
+            br#"{"managed_response_headers": [{"id": "add_true_client_ip_headers", "enabled": true}]}"#,
+            br#"{"managed_request_headers": [{"id": "add_true_client_ip_headers", "enabled": "false"}]}"#,
+            br#"{"enabled": true}"#,
+            br#"[]"#,
+            b"not json",
+        ] {
+            let (sc, _) = call(&mut app, "PATCH", &base, bad.to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(bad));
+        }
+        // the generic settings path goes through the same validation
+        for bad in [json!(["add_true_client_ip_headers", "remove_visitor_ip_headers"]), json!(["nope"]), json!("add_security_headers"), json!(["add_security_headers", "add_security_headers"])] {
+            let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/zones/{z}/settings/managed_headers"), json!({ "value": bad }).to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert_eq!(enabled(&st, &z), kept, "a refused change changes nothing");
+        let (sc, _) = call(&mut app, "GET", "/client/v4/zones/0123456789abcdef0123456789abcdef/managed_headers", vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        let (sc, _) = call(&mut app, "DELETE", "/client/v4/zones/0123456789abcdef0123456789abcdef/managed_headers", vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        // panel roles: a viewer reads, does not write
+        give(&st, &z, "viewer@example.com").await;
+        let h = vec![("authorization", viewer.as_str()), ("content-type", "application/json")];
+        let (sc, _, _) = call_raw(&mut app, "GET", &base, h.clone(), vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _, _) = call_raw(&mut app, "DELETE", &base, h, vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+        assert_eq!(enabled(&st, &z), kept);
+
+        // tokens: Transform Rules, as for the transform rules; zone settings read will not do; one zone is not another
+        let mut token = async |group: &str| {
+            let spec = json!({
+                "name": group,
+                "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.zone.{z}"): "*" }, "permission_groups": [{ "name": group }] }],
+            });
+            let h = vec![("authorization", admin.as_str()), ("content-type", "application/json")];
+            let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", h, spec.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap())
+        };
+        let zone_settings = token("Zone Settings Read").await;
+        let read = token("Transform Rules Read").await;
+        let write = token("Transform Rules Write").await;
+        let mut as_token = async |bearer: &str, method: &str, path: &str, body: Vec<u8>| {
+            call_raw(&mut app, method, path, vec![("authorization", bearer), ("content-type", "application/json")], body).await.0
+        };
+        let off = br#"{"managed_response_headers": [{"id": "add_security_headers", "enabled": false}]}"#.to_vec();
+        assert_eq!(as_token(&zone_settings, "GET", &base, vec![]).await, StatusCode::FORBIDDEN);
+        assert_eq!(as_token(&read, "GET", &base, vec![]).await, StatusCode::OK);
+        assert_eq!(as_token(&read, "PATCH", &base, off.clone()).await, StatusCode::FORBIDDEN);
+        assert_eq!(as_token(&read, "DELETE", &base, vec![]).await, StatusCode::FORBIDDEN);
+        assert_eq!(as_token(&write, "GET", &format!("/client/v4/zones/{}/managed_headers", other.id), vec![]).await, StatusCode::FORBIDDEN, "another zone");
+        assert_eq!(as_token(&write, "PATCH", &base, off).await, StatusCode::OK);
+        assert!(!enabled(&st, &z).contains(&"add_security_headers".to_string()));
+        assert_eq!(as_token(&write, "DELETE", &base, vec![]).await, StatusCode::OK);
+        assert!(enabled(&st, &z).is_empty(), "DELETE turns every one off");
 
         let _ = std::fs::remove_dir_all(dir);
     }

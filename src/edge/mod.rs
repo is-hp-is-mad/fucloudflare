@@ -23,6 +23,7 @@ pub mod images;
 pub mod front;
 pub mod h3;
 pub mod ja4;
+pub mod managedheaders;
 pub mod mtls;
 pub mod openapi;
 pub mod pageshield;
@@ -1684,6 +1685,8 @@ impl Edge {
             headers.insert("fcf-ipcountry", country.clone());
             headers.insert("cf-ipcountry", country);
         }
+        // Managed Transforms: after the rules and the Worker, so neither can set the edge's headers
+        managedheaders::request(&mut headers, &settings.managed_headers, &info);
         headers.insert("x-forwarded-proto", HeaderValue::from_static(if info.ssl { "https" } else { "http" }));
         headers.append("cdn-loop", HeaderValue::from_static(LOOP_TOKEN));
         if let Some(entry) = &stale {
@@ -2223,6 +2226,7 @@ impl Edge {
             let loc = geo.locate(ip);
             info.country = loc.country.unwrap_or_default();
             info.continent = loc.continent.unwrap_or_default();
+            info.region = loc.region.unwrap_or_default();
             info.asn = loc.asn.unwrap_or(0) as i64;
             info.as_org = loc.as_org.unwrap_or_default();
         }
@@ -2439,6 +2443,8 @@ impl Edge {
         }
         earlyhints::apply(&mut resp, &settings.early_hints_links);
         pageshield::apply(&mut resp, &settings.page_shield, ssl);
+        // Managed Transforms before the response rules, which can still change what they add
+        managedheaders::response(resp.headers_mut(), &settings.managed_headers);
         for rule in response_rules {
             for name in &rule.remove_response_headers {
                 resp.headers_mut().remove(name.as_str());

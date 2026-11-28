@@ -32,6 +32,8 @@ pub struct ReqInfo {
     /// Visitor location and network (empty / 0 when unknown).
     pub country: String,
     pub continent: String,
+    /// First-level subdivision (state, province) code, as crate::geo::Location::region.
+    pub region: String,
     pub asn: i64,
     pub as_org: String,
     /// How bad the visitor's address looks, 0 (clean) to 100 (see crate::edge::reputation).

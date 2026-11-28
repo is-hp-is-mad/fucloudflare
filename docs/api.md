@@ -90,7 +90,7 @@ by `id` or by `name`:
 | Cache Purge | zone | `/zones/{id}/purge_cache` |
 | Firewall Services Read / Write | zone | firewall rules, rate limits, security events |
 | SSL and Certificates Read / Write | zone | certificate packs, custom certificates, `/zones/{id}/custom_hostnames…`, `/zones/{id}/origin_ca…` |
-| Origin Rules, Dynamic Redirect, Transform Rules, Cache Rules Read / Write | zone | the rule lists of those names |
+| Origin Rules, Dynamic Redirect, Transform Rules, Cache Rules Read / Write | zone | the rule lists of those names; Transform Rules also `/zones/{id}/managed_headers` |
 | Workers Routes Read / Write | zone | `/zones/{id}/workers/routes` |
 | Email Routing Rules Read / Write | zone | `/zones/{id}/email…` |
 | Zone Spectrum Read / Write | zone | `/zones/{id}/spectrum/apps` |
@@ -191,6 +191,8 @@ GET    /steering/test?ip=&ua=                       where an address is placed, 
 GET    /zones/{id}/page_shield  PATCH               which scripts the zone's pages load, see [Page Shield](#page-shield)
 GET    /zones/{id}/leaked-credential-checks  POST  which logins are checked against leaked passwords,
                                                     see [Leaked credential checks](#leaked-credential-checks)
+GET    /zones/{id}/managed_headers  PATCH  DELETE   True-Client-IP, location and security headers,
+                                                    see [Managed Transforms](#managed-transforms)
 ```
 
 Firewall actions: `block`, `js_challenge` (the human check; a click only when the browser looks
@@ -251,7 +253,8 @@ Every response says whether it came from the cache: `fcf-cache-status` (Cloudfla
 `MISS`, `EXPIRED`, `STALE`, `UPDATING`, `REVALIDATED`, `BYPASS`, `DYNAMIC`, `NONE` for what the edge
 answered itself) and `x-cache: HIT|MISS from <colo>`. Nothing the edge sends starts with `cf-`; what an origin
 behind Cloudflare sends that does is dropped. Origins receive `fcf-connecting-ip` and `fcf-ipcountry`
-(and, for software written for Cloudflare, `cf-connecting-ip` and `cf-ipcountry`).
+(and, for software written for Cloudflare, `cf-connecting-ip` and `cf-ipcountry`); more, or fewer,
+with [Managed Transforms](#managed-transforms).
 
 ### The automatic firewall
 
@@ -424,6 +427,7 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `api_shield_fallthrough_action` | `none`, `log`, `block`: the same for a request to a host with API operations that matches none of them |
 | `dns_transfer_to` | `[]`, or at most 16 addresses or networks (`192.0.2.53`, `2001:db8:53::/48`) that may transfer the zone: see [Zone transfers](#zone-transfers-axfr) |
 | `page_shield` | `{"enabled": false, "mode": "report_only", "policy": "", "alerts": false}`: see [Page Shield](#page-shield) |
+| `managed_headers` | `[]`, or the ids of the Managed Transforms that are on: see [Managed Transforms](#managed-transforms) |
 
 ```sh
 curl -s -X PATCH $BASE/zones/$ZONE/settings/security_level -H "Authorization: Bearer $TOKEN" -d '{"value": "high"}'
@@ -1383,6 +1387,68 @@ export default {
 curl -s -X POST $BASE/zones/$ZONE/snippets -H "Authorization: Bearer $TOKEN" -d '{
   "name": "strip_powered_by", "expression": "http.host eq \"www.example.com\"",
   "script": "export default { response(r) { r.headers.delete(\"x-powered-by\"); } };"
+}'
+```
+
+### Managed Transforms
+
+A fixed set of header changes, each turned on or off by itself, under Cloudflare's path and ids.
+
+```
+GET    /zones/{id}/managed_headers      {"managed_request_headers": [{"id", "enabled", "has_conflict", "conflicts_with"}],
+                                         "managed_response_headers": [...]}
+PATCH  /zones/{id}/managed_headers      {"managed_request_headers": [{"id", "enabled"}], "managed_response_headers": [...]};
+                                        answers as GET
+DELETE /zones/{id}/managed_headers      turns every one off; answers as GET
+```
+
+| Id | Side | Does |
+| --- | --- | --- |
+| `add_true_client_ip_headers` | request | `True-Client-IP`: the visitor's address. Conflicts with `remove_visitor_ip_headers`. |
+| `add_visitor_location_headers` | request | `cf-ipcontinent` and `cf-region-code` (the ISO 3166-2 subdivision, such as `BE`), and the same as `fcf-ipcontinent` / `fcf-region-code`, from the GeoIP databases; a value they do not know is not sent |
+| `add_client_certificate_headers` | request | `cf-cert-presented` and `cf-cert-verified` (and `fcf-cert-*`), `true` or `false`: the visitor came with a client certificate the `--mtls-ca` verifier accepted, see [Visitor client certificates](#visitor-client-certificates-mtls) |
+| `remove_visitor_ip_headers` | request | takes off `X-Forwarded-For`, `X-Real-IP`, `cf-connecting-ip`, `fcf-connecting-ip`, `cf-connecting-ipv6`, `cf-pseudo-ipv4` and `True-Client-IP`. Conflicts with `add_true_client_ip_headers`. |
+| `add_security_headers` | response | `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: same-origin`, `X-XSS-Protection: 1; mode=block`, each only where the answer has no header of that name |
+| `remove_x-powered-by_header` | response | takes off every `X-Powered-By` |
+
+- A PATCH names the ones it changes; the others keep their state. An unknown id, an id in the other
+  list, an id named twice, a field other than `id` and `enabled` (`has_conflict` and `conflicts_with`
+  as GET gave them are ignored), or turning on two that conflict refuses the whole body with `400`.
+  `has_conflict` is `true` when one of `conflicts_with` is on: turn that one off first, or in the same
+  PATCH.
+- Kept as the zone setting `managed_headers`, the list of ids that are on, which
+  `/zones/{id}/settings/managed_headers` also writes, with the same checks.
+- Where they apply, on the request: where the edge builds the request to the origin, after the
+  transform rules and the Worker, and after the edge's own `X-Forwarded-For`, `cf-connecting-ip`
+  and `cf-ipcountry`. First, whether the transforms are on or off, `True-Client-IP`, every
+  `cf-cert-*` and `fcf-cert-*` header, and the location headers `cf-ipcontinent`,
+  `fcf-ipcontinent`, `cf-region-code`, `fcf-region-code`, `cf-region`, `cf-ipcity`,
+  `cf-iplatitude`, `cf-iplongitude`, `cf-metro-code`, `cf-postal-code` and `cf-timezone` are taken
+  off, whoever set them (the visitor, a transform rule, a Worker): an origin never gets a value
+  under these names that the edge did not write, so a transform turned off cannot be stood in for.
+  Then the ones that are on write theirs. This also holds for a Worker's own requests to a zone of
+  the fleet, which carry the address of the visitor who started it but no location.
+- `cf-ipcountry` / `fcf-ipcountry` are sent always, as before; `add_visitor_location_headers` adds
+  the rest. City, coordinates, metro and postal codes and time zone are not known here and never
+  sent. The client certificate's own fields (subject, issuer, serial, fingerprint) are not kept with
+  the TLS session, so `add_client_certificate_headers` sends only the two booleans; the verifier
+  never lets in an invalid certificate, so they are always equal.
+- On the response: after the settings' own headers (HSTS, `browser_cache_ttl`, preload hints,
+  Page Shield), before the response header transform rules, which can still change or take off what
+  these add. Only answers from the zone's origin, Worker or cache; the pages the edge writes itself
+  (blocks, challenges, errors) get none of it. Both sides apply while the zone is paused too, like
+  the other settings' headers.
+- With a tiered cache (`cache_tier_node`), the upper-tier node takes the lower one for the visitor,
+  as it already does for `cf-connecting-ip`: the origin then sees the lower node's address and
+  location.
+- Not supported: `add_bot_protection_headers` and `add_waf_credential_check_status_header`.
+
+Token permissions: Transform Rules Read for the GET, Transform Rules Write to change them.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/managed_headers -H "Authorization: Bearer $TOKEN" -d '{
+  "managed_request_headers": [{"id": "add_true_client_ip_headers", "enabled": true}],
+  "managed_response_headers": [{"id": "add_security_headers", "enabled": true}, {"id": "remove_x-powered-by_header", "enabled": true}]
 }'
 ```
 

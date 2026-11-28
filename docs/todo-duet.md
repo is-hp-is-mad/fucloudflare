@@ -259,7 +259,7 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 资源上限比 Worker 小；属于区域对象，T12 的归属规则照用（普通用户能写自己区域的 Snippet，因为它拿不到账户级绑定；这一点在交接里写清）。
 - 测试：只能做允许的改动、越界调用报错、超时。
 
-### [ ] T19 托管改写（Managed Transforms）
+### [x] T19 托管改写（Managed Transforms）
 
 - 一组开关：去掉 `X-Powered-By`、加访客位置头（`cf-ipcountry` 已有的话核对）、加 `True-Client-IP`、加安全头组（`X-Content-Type-Options` 等）。
 - 照 Cloudflare 的 `managed_headers` 接口形状。测试每个开关开和关。
@@ -437,6 +437,14 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 上限：每个 Snippet 每次 100 毫秒，循环每次调用 1 万次，调用深度 64，脚本 32 KiB，每个域名 25 个，每个节点 8 个名额、同一个所有者最多 4 个。
 - 租户：非管理员所有者可以写自己域名的 Snippet，因为它拿不到账户级绑定，只能改本来就属于这个域名的请求和应答；只读用户只能看，别的用户拿到 404。新集合 `snippets` 已加进 full_resync 的集合清单（现在 27 个）。
 - 拿不准：Boa 内置函数里跑的回调停不下来，Boa 也没有内存上限，只靠循环和大小上限间接限制；名额按节点算；令牌权限组 id 是自编的；API 形状和 Cloudflare 不同（代码和规则放在一起，没接 Rulesets）。
+
+### T19
+
+- 新文件 `src/edge/managedheaders.rs`：区域设置 `managed_headers`（开着的 id 列表），接口照 Cloudflare 的 `/zones/{id}/managed_headers`（GET/PATCH，另加 DELETE 全关），id 用 Cloudflare 的六个；`add_true_client_ip_headers` 和 `remove_visitor_ip_headers` 互相冲突，同时开回 400。令牌用 Transform Rules Read / Write，面板在 域名 → 规则 → 托管改写。
+- 请求侧在 `Edge::fetch` 里边缘写完 XFF / cf-connecting-ip / cf-ipcountry 之后（改写规则和 Worker 之后）：`True-Client-IP`、`cf-cert-*`/`fcf-cert-*`、整套位置头不管开关都先去掉，再写边缘自己的值，访客、改写规则、Worker 都伪造不了。`cf-ipcountry` 照旧一直发，位置开关只加大洲和省 / 州代码（`ReqInfo` 新增 `region`）；证书头只有 presented / verified 两个。
+- 响应侧在 HSTS、Page Shield 等设置之后、响应改写规则之前；安全头只在源站没设同名头时加（去掉了过时的 Expect-CT）。边缘自己的拦截页、错误页不加，区域暂停时照样生效。
+- 行为变化：以前访客自带的 True-Client-IP 会透传到源站，现在开关关着也会去掉，比 Cloudflare 严。
+- 拿不准：PATCH / DELETE 的回答形状和 Terraform v5 读回是否一致；X-XSS-Protection 用了 Cloudflare 的 `1; mode=block`；分层缓存时源站看到的是下层节点的地址和位置；bot 头和泄露凭据头没做。
 
 ## 5. 部署（通过 Komari）
 

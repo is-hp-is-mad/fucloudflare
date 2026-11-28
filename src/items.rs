@@ -219,6 +219,9 @@ pub struct Settings {
     /// logins, whose passwords the rule field
     /// `cf.waf.credential_check.password_leaked` looks up.
     pub leaked_credential_checks: crate::edge::credcheck::CredentialCheckSettings,
+    /// The Managed Transforms that are on, by Cloudflare's ids
+    /// (crate::edge::managedheaders); the others are off.
+    pub managed_headers: Vec<String>,
 }
 
 impl Default for Settings {
@@ -263,6 +266,7 @@ impl Default for Settings {
             api_shield_fallthrough_action: "none".into(),
             page_shield: Default::default(),
             leaked_credential_checks: Default::default(),
+            managed_headers: Vec::new(),
         }
     }
 }
@@ -311,6 +315,7 @@ impl Settings {
         crate::edge::earlyhints::validate(&self.early_hints_links).map_err(StoreError::Invalid)?;
         self.page_shield.validate()?;
         self.leaked_credential_checks.validate()?;
+        crate::edge::managedheaders::validate(&self.managed_headers)?;
         Ok(())
     }
 }
