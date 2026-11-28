@@ -238,6 +238,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/logs/requests", get(request_log))
         .merge(crud::<crate::edge::reqlog::LogJob>("/zones/{zone_id}/logpush/jobs"))
         .merge(crud::<crate::edge::waiting::WaitingRoom>("/zones/{zone_id}/waiting_rooms"))
+        .merge(crud::<crate::workers::snippets::Snippet>("/zones/{zone_id}/snippets"))
         .merge(custom_hostname_routes())
         .merge(api_gateway_routes())
         .route("/zones/{zone_id}/origins/health", get(origin_health))
@@ -4454,6 +4455,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_zones_owner_writes_its_snippets_another_user_sees_none_and_a_viewer_only_reads() {
+        use crate::workers::snippets::Snippet;
+        let dir = std::env::temp_dir().join(format!("fucf-api-snippets-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        for (email, role) in [("admin@example.com", Role::Admin), ("alice@example.com", Role::Editor), ("bob@example.com", Role::Editor), ("viewer@example.com", Role::Viewer)] {
+            st.accounts.create_user(email, role, Some("strong-pass-123"), email, &Client::default()).unwrap();
+        }
+        let session = |email: &str| match st.accounts.login(email, "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let alice_zone = st.store.create_zone("example.com").unwrap().id;
+        let bob_zone = st.store.create_zone("example.org").unwrap().id;
+        give(&st, &alice_zone, "alice@example.com").await;
+        give(&st, &bob_zone, "bob@example.com").await;
+        let (alice, bob, admin, viewer) = (session("alice@example.com"), session("bob@example.com"), session("admin@example.com"), session("viewer@example.com"));
+        let mut ask = async |bearer: &str, method: &str, path: &str, body: Value| {
+            let body = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
+            let (sc, _, b) = call_raw(&mut app, method, &format!("/client/v4{path}"), vec![("authorization", bearer), ("content-type", "application/json")], body).await;
+            (sc, b)
+        };
+        let list = format!("/zones/{alice_zone}/snippets");
+        let script = "export default { request(r) { r.headers.set('x-from-edge', '1'); } };";
+
+        // the owner, who is no administrator, writes them
+        let (sc, b) = ask(&alice, "POST", &list, json!({ "name": "tag", "expression": "http.host eq \"www.example.com\"", "script": script })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let s = json_of(&b)["result"].clone();
+        let id = s["id"].as_str().unwrap().to_string();
+        assert_eq!((s["zone_id"].clone(), s["enabled"].clone(), s["on_error"].clone()), (json!(alice_zone), json!(true), json!("fail")));
+        assert!(s.get("sync").is_none());
+        let (sc, _) = ask(&alice, "POST", &list, json!({ "name": "tag", "script": script })).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "names are unique in the zone");
+        for bad in [
+            json!({ "name": "Bad Name", "script": script }),
+            json!({ "name": "x", "script": "" }),
+            json!({ "name": "x", "script": "export default {" }),
+            json!({ "name": "x", "script": "x".repeat(32 * 1024 + 1) }),
+            json!({ "name": "x", "script": script, "expression": "http.nope eq 1" }),
+            json!({ "name": "x", "script": script, "on_error": "ignore" }),
+        ] {
+            let (sc, b) = ask(&alice, "POST", &list, bad.clone()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, b) = ask(&alice, "PATCH", &format!("{list}/{id}"), json!({ "on_error": "continue", "enabled": false })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["result"]["on_error"], json!("continue"));
+        assert!(st.store.snapshot().zones["example.com"].snippets.is_empty(), "a disabled snippet does not run");
+        let (sc, _) = ask(&alice, "PATCH", &format!("{list}/{id}"), json!({ "enabled": true })).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(st.store.snapshot().zones["example.com"].snippets.len(), 1);
+        let (sc, b) = ask(&alice, "GET", &list, Value::Null).await;
+        assert_eq!((sc, json_of(&b)["result"].as_array().unwrap().len()), (StatusCode::OK, 1));
+        let (sc, _) = ask(&alice, "GET", &format!("{list}/no-such-snippet"), Value::Null).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        // unlike a route to a Worker, which runs the administrators' code with the account's bindings
+        let (sc, _) = ask(&alice, "POST", &format!("/zones/{alice_zone}/workers/routes"), json!({ "pattern": "example.com/*", "script": "w" })).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+
+        // another user: neither the zone nor its snippets are there, under any id
+        for (method, path) in [("GET", list.clone()), ("POST", list.clone()), ("GET", format!("{list}/{id}")), ("PATCH", format!("{list}/{id}")), ("DELETE", format!("{list}/{id}"))] {
+            let (sc, _) = ask(&bob, method, &path, json!({ "name": "bob", "script": script })).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        for method in ["GET", "PATCH", "DELETE"] {
+            let (sc, _) = ask(&bob, method, &format!("/zones/{bob_zone}/snippets/{id}"), json!({ "enabled": false })).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "an id of another zone in one's own: {method}");
+        }
+        let (sc, _) = ask(&bob, "POST", &format!("/zones/{bob_zone}/snippets"), json!({ "name": "bob", "script": script })).await;
+        assert_eq!(sc, StatusCode::OK, "in their own zone they may");
+
+        // a viewer of the zone reads and does not write
+        give(&st, &alice_zone, "viewer@example.com").await;
+        let (sc, _) = ask(&viewer, "GET", &list, Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
+        for (method, path) in [("POST", list.clone()), ("PATCH", format!("{list}/{id}")), ("PUT", format!("{list}/{id}")), ("DELETE", format!("{list}/{id}"))] {
+            let (sc, _) = ask(&viewer, method, &path, json!({ "name": "v", "script": script })).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{method}");
+        }
+        give(&st, &alice_zone, "alice@example.com").await;
+
+        // tokens: their own permission, read is not write, one zone is not another
+        let mut token = async |group: &str| {
+            let spec = json!({
+                "name": group,
+                "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.zone.{alice_zone}"): "*" }, "permission_groups": [{ "name": group }] }],
+            });
+            let (sc, b) = ask(&admin, "POST", "/user/tokens", spec).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap())
+        };
+        let transform = token("Transform Rules Write").await;
+        let workers = token("Workers Routes Write").await;
+        let read = token("Snippets Read").await;
+        let write = token("Snippets Write").await;
+        let new = json!({ "name": "other", "script": script });
+        for bearer in [&transform, &workers] {
+            assert_eq!(ask(bearer, "GET", &list, Value::Null).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(ask(bearer, "POST", &list, new.clone()).await.0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(ask(&read, "GET", &list, Value::Null).await.0, StatusCode::OK);
+        assert_eq!(ask(&read, "GET", &format!("{list}/{id}"), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(ask(&read, "POST", &list, new.clone()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&read, "DELETE", &format!("{list}/{id}"), Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&write, "GET", &format!("/zones/{bob_zone}/snippets"), Value::Null).await.0, StatusCode::FORBIDDEN, "another zone");
+        assert_eq!(ask(&write, "POST", &list, new).await.0, StatusCode::OK);
+        assert_eq!(ask(&write, "DELETE", &format!("{list}/{id}"), Value::Null).await.0, StatusCode::OK);
+        let left: Vec<String> = st.store.items::<Snippet>(&alice_zone).unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(left, ["other"]);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn api_shield_operations_settings_and_uploads_are_per_zone_and_need_the_api_gateway_permission() {
         use crate::edge::apishield::ApiOperation;
         let dir = std::env::temp_dir().join(format!("fucf-api-shield-{}", uuid::Uuid::new_v4().simple()));
@@ -5707,7 +5824,7 @@ mod tests {
         let reads = ["", "/dns_records", "/dns_records/export", "/settings", "/settings/ssl", "/dnssec", "/rulesets", "/firewall/rules", "/rate_limits",
             "/cache_rules", "/workers/routes", "/email", "/email/rules", "/waiting_rooms", "/ssl/certificate_packs", "/custom_certificates", "/custom_hostnames",
             "/security/events", "/logs/requests", "/api_gateway/operations", "/api_gateway/settings/schema_validation",
-            "/leaked-credential-checks"];
+            "/leaked-credential-checks", "/snippets"];
         for path in reads {
             for zone in [&theirs, &unowned] {
                 let (sc, b) = ask("alice", "GET", &format!("/zones/{zone}{path}"), Value::Null).await;
@@ -5728,6 +5845,7 @@ mod tests {
             ("PATCH", "/api_gateway/settings/schema_validation", json!({ "validation_default_mitigation_action": "block" })),
             ("POST", "/api_gateway/openapi", json!({ "openapi": "3.0.0", "paths": { "/": { "get": {} } } })),
             ("POST", "/leaked-credential-checks", json!({ "enabled": true })),
+            ("POST", "/snippets", json!({ "name": "s", "script": "export default {};" })),
             ("PATCH", "", json!({ "paused": true })),
             ("DELETE", "", Value::Null),
         ];

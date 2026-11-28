@@ -2289,6 +2289,7 @@ impl Edge {
         let wants_script = settings.challenge_script && can_challenge && parts.method == Method::GET && !zone.zone.paused;
         let mut headers = parts.headers;
         let mut response_rules = Vec::new();
+        let mut snippets = None;
         let mut worker = None;
         let mut admitted = Vec::new();
         if !zone.zone.paused {
@@ -2374,6 +2375,8 @@ impl Edge {
                 info.headers = header_pairs(&headers);
             }
             response_rules = matching;
+            // snippets: after the transform rules, before the route to a Worker (crate::workers::snippets)
+            snippets = crate::workers::snippets::on_request(zone, &mut info, &mut headers).await?;
 
             let route = zone.routes.iter().find(|r| r.matches(&info.host, &info.path));
             worker = route.and_then(|r| r.script.as_ref()).and_then(|name| snap.workers.get(name));
@@ -2441,6 +2444,9 @@ impl Edge {
                 resp.headers_mut().remove(name.as_str());
             }
             set_headers(resp.headers_mut(), &rule.set_response_headers);
+        }
+        if let Some(matched) = &snippets {
+            crate::workers::snippets::on_response(matched, &mut resp).await?;
         }
         if wants_script {
             resp = inject_script(resp).await;

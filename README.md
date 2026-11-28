@@ -487,7 +487,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 
 ## 请求处理顺序
 
-区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → `always_use_https` → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → Under Attack 质询 → 限速 → 托管规则 → 重定向规则 → 等候室 → 改写规则（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 源站 → 区域设置的响应头（HSTS、浏览器缓存时间）→ 改写规则（响应侧）→ 压缩。
+区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → `always_use_https` → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → Under Attack 质询 → 限速 → 托管规则 → 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 源站 → 区域设置的响应头（HSTS、浏览器缓存时间）→ 改写规则（响应侧）→ Snippet（响应侧）→ 压缩。
 
 - HTTP/3：与 HTTPS 同端口号的 UDP 上提供，HTTPS 响应带 `Alt-Svc` 头引导客户端升级；三种协议共用同一条处理链路。
 - 压缩：客户端支持时对 1 KiB–8 MiB 的文本类响应做 brotli、zstd 或 gzip（源站已压缩的不动）。固定按 brotli → zstd → gzip 的顺序选，`q=0` 的不用；同时支持 br 和 zstd 的浏览器照旧拿 brotli，只支持 zstd 不支持 br 的才拿 zstd（级别 3）。zstd 用的是 C 库（zstd-sys），编译要有 C 编译器，静态（musl）构建照 aws-lc-rs 的设置用 `musl-gcc` 就够。
@@ -562,6 +562,50 @@ export default {
   所以 `wrangler.toml` 里写 `workers_dev = false`、`preview_urls = false`，不写 `vars` 和绑定（用 settings 设置），路由用区域里的模式，就能用
   `CLOUDFLARE_API_BASE_URL=https://面板/client/v4 wrangler deploy` 完成第一次部署。同名再部署时 wrangler 走 versions 接口（`POST .../versions`、`POST .../deployments`），
   fucf 不保存版本，两者都回 400 并说明改用 `PUT /workers/scripts/{name}`。
+
+## Snippets
+
+比 Worker 轻得多的改写脚本（面板：域名 → 规则 → Snippets，接口 `/zones/{id}/snippets`）。一个 Snippet 有名字、匹配表达式和一段脚本，
+只能改请求头、请求的路径和查询串、响应头，别的都做不了：
+
+```js
+export default {
+  request(request) {                     // 回源（或交给 Worker）之前
+    request.headers.set("x-from-edge", "1");
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/old/")) url.pathname = "/new/" + url.pathname.slice(5);
+    request.url = url.toString();
+  },
+  response(response, request) {          // 应答上：只改响应头，request 只读
+    response.headers.delete("x-powered-by");
+  },
+};
+```
+
+- **能用的**：`request.url`（改它就改路径和查询串）、`request.method`、`request.headers`、`request.cf`（`clientIp`、`country`、`continent`、`asn`）、
+  `response.status`、`response.ok`、`response.headers`，以及 `URL`、`URLSearchParams`、`console.log`（每次最多 20 行、每行 512 字符，写进节点日志）。
+  `fetch`、`Request`、`Response`、定时器、`caches`、`addEventListener` 和所有读写请求体 / 响应体的方法一调用就抛错，也没有 `env`：上下文里一个宿主函数都没有，
+  KV、D1、变量、子请求都碰不到。两个处理函数都可以不写。
+- **URL 只能留在原地**：新的 `request.url` 只能是路径（`/a?b=1`），或协议和主机名都与原请求相同（不带端口）的完整地址；别的主机、片段（`#`）、
+  以 `//` 开头的路径、非可见 ASCII、超过 8 KiB 都算失败。要把请求送到别处，用回源规则或 Worker。
+- `host`、`content-length`、`transfer-encoding`、`connection`、`upgrade` 不能改（和改写规则一样）；头名必须是合法 token，值只能是可见 ASCII；
+  最多留下 200 个头、合计 64 KiB（原本就超过的除外）。脚本在自己的上下文里做什么都行，但它留下的结果边缘会再检查一遍。
+- 可以写 `async`，但没有东西可等：处理函数返回时 Promise 还没完成（`await` 任何东西）就算失败，Promise 被拒绝也算失败。
+- **失败时**：这个 Snippet 的改动全部作废；`on_error` 为 `fail`（默认）时回 500，为 `continue` 时当作没匹配、继续往下走。
+- **顺序**：请求侧在改写规则之后、Worker 路由之前（按改写规则改过的请求匹配表达式，所以改过的路径也决定走哪个 Worker 路由）；
+  响应侧在 Worker、缓存或源站的应答上，改写规则的响应头和区域设置加的头（HSTS、浏览器缓存时间）之后。匹配的 Snippet 按 `priority` 从小到大全部执行，
+  后一个看到前一个改过的结果。边缘自己给的应答（防火墙拦截、限速、重定向、等候室、错误页）和暂停的域名不跑 Snippet。
+- **上限（都比 Worker 小得多）**：脚本 32 KiB，每个域名 25 个，每个 Snippet 每次 100 毫秒，循环每次调用 1 万次（`String.prototype.repeat` 重复的次数也算），调用深度 64。
+  时间由引擎自己卡：脚本按 Boa 的分段执行方式运行，每跑几千条指令就交回控制权，时间一到当场停下，死循环不会一直占着线程。
+  但在内置函数里面跑的代码（比如 `Array.prototype.map` 的回调、`JSON.stringify` 调用的 getter）中途停不下来，只受循环和深度限制；
+  这种情况下请求在时限之后 250 毫秒不再等，那个线程跑完之前一直占着名额。每个节点同时最多跑 8 个，同一个所有者的域名合计最多 4 个，
+  50 毫秒内没有空位就算失败（`fail` 时回 503）。内存没有单独的上限。
+- 每个请求、每个应答、每个 Snippet 都是新建的上下文，全局变量和改过的原型带不到下一个请求，也带不到别的 Snippet。
+- **谁能写**：域名的所有者（包括不是管理员的普通用户）可以增删改自己域名的 Snippet，只读用户只能看。和 Worker 不一样：Worker 是管理员的代码，
+  带着账户的绑定（KV、D1、变量、从边缘发出的子请求），所以只有管理员能把域名的请求交给 Worker；Snippet 一个绑定都没有，只看得到本来就来自这个域名的请求，
+  能改的也只是这个请求和它的应答，这些用改写规则本来就能做。多出来的只是 CPU，由上面的时限和按所有者分的名额管住。令牌权限是 `Snippets Read` / `Snippets Write`。
+- 与 Cloudflare 的不同：Cloudflare 把代码（`/snippets/{name}`，multipart）和规则（`/snippets/snippet_rules`）分开存，脚本自己调用 `fetch()`；
+  这里一个对象里同时有表达式和脚本，回源由边缘做，Rulesets API 里也没有 `http_request_snippets` 阶段。
 
 ## 电子邮件路由
 

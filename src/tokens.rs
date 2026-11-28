@@ -70,6 +70,9 @@ pub enum Area {
     ApiGateway,
     /// Page Shield (crate::edge::pageshield): the policy sent with the zone's pages and the scripts they load.
     PageShield,
+    /// Snippets (crate::workers::snippets): scripts of the zone that change
+    /// its requests and responses, with no bindings of the account.
+    Snippets,
     WorkersScripts,
     WorkersKv,
     D1,
@@ -148,6 +151,8 @@ groups! {
     "14528d5b247140e38a5be7baccbe95dd" "API Gateway Write" ApiGateway true "Change the API operations of API Shield (OpenAPI uploads included) and what it blocks";
     "4c2a9f0e81d54b6fa3e07c19d2b8e655" "Page Shield Read" PageShield false "Read Page Shield settings and the scripts the zone's pages load";
     "9e5b3d71c0a2486f8b14d6e2a7c39f08" "Page Shield Write" PageShield true "Change Page Shield: the content security policy sent with the zone's pages";
+    "c5d3bf2a008a439484cf16a1244f10ac" "Snippets Read" Snippets false "Read the zone's snippets and their scripts";
+    "aefc4bc8697e43288797c7ba3d5684f2" "Snippets Write" Snippets true "Change the zone's snippets: scripts that change its requests' headers and URLs and its responses' headers";
     "1a71c399035b4950a1bd1466bbe4f420" "Workers Scripts Read" WorkersScripts false "Read Workers scripts and their settings";
     "e086da7e2179491d91ee5f35b3ca210a" "Workers Scripts Write" WorkersScripts true "Upload, configure, run and delete Workers scripts";
     "8b47d2786a534c08a1f94ee8f9f599ef" "Workers KV Storage Read" WorkersKv false "Read Workers KV namespaces and values";
@@ -221,6 +226,7 @@ pub fn need(path: &str) -> Need {
                 "waiting_rooms" => Area::WaitingRooms,
                 "api_gateway" => Area::ApiGateway,
                 "page_shield" => Area::PageShield,
+                "snippets" => Area::Snippets,
                 _ => return Need::Closed,
             };
             Need::Zone(area, Some(z.to_string()))
@@ -492,6 +498,9 @@ mod tests {
         assert_eq!(need("/zones/z1/leaked-credential-checks"), Need::Zone(Area::Firewall, Some("z1".into())));
         assert_eq!(need("/zones/z1/leaked-credential-checks/detections"), Need::Zone(Area::Firewall, Some("z1".into())), "no route, but no other area either");
         assert_eq!(need("/zones/z1/page_shield/scripts/abc"), Need::Zone(Area::PageShield, Some("z1".into())));
+        assert_eq!(need("/zones/z1/snippets"), Need::Zone(Area::Snippets, Some("z1".into())));
+        assert_eq!(need("/zones/z1/snippets/s1"), Need::Zone(Area::Snippets, Some("z1".into())));
+        assert_eq!(need("/snippets"), Need::Closed);
         assert_eq!(need("/waiting_rooms"), Need::Closed);
         assert_eq!(need("/zones/z1/api_gateway/operations"), Need::Zone(Area::ApiGateway, Some("z1".into())));
         assert_eq!(need("/zones/z1/api_gateway/settings/schema_validation"), Need::Zone(Area::ApiGateway, Some("z1".into())));

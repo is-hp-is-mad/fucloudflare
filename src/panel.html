@@ -689,6 +689,12 @@ const RULES = {
     save: v => ({ ...v, status_code: Number(v.status_code) }) },
   transform: { path: "transform_rules", title: "改写规则", empty: "<b>还没有改写规则</b>重写路径，增删请求头和响应头。", cols: ["description", "expression", "rewrite_path", "priority", "enabled"],
     fields: [DESC, EXPR, { k: "rewrite_path", label: "重写路径", opt: 1 }, { k: "set_request_headers", label: "设置请求头 (JSON)", type: "json" }, { k: "remove_request_headers", label: "删除请求头", type: "list" }, { k: "set_response_headers", label: "设置响应头 (JSON)", type: "json" }, { k: "remove_response_headers", label: "删除响应头", type: "list" }, ...COMMON] },
+  snippet: { path: "snippets", title: "Snippets", wide: true, empty: "<b>还没有 Snippet</b>一小段脚本，只改请求头、请求的路径和查询串、响应头；不能发子请求，也没有绑定。",
+    cols: ["name", "description", "expression", "on_error", "priority", "enabled"],
+    fields: [{ k: "name", label: "名称（a-z、0-9、_，域名内唯一）" }, DESC, EXPR,
+      { k: "script", label: "脚本（最多 32 KiB）", type: "textarea", tall: true, def: 'export default {\n  request(request) {\n    request.headers.set("x-from-edge", "1");\n  },\n  response(response, request) {\n    response.headers.delete("x-powered-by");\n  },\n};\n',
+        hint: "request(request) 在回源前改请求头和 request.url（只能改路径和查询串）；response(response, request) 改响应头。fetch、定时器、请求体和绑定都不能用；每个 Snippet 每次最多 100 毫秒。" },
+      { k: "on_error", label: "出错时", type: "select", options: [["fail", "回 500"], ["continue", "跳过这个 Snippet，继续处理"]], def: "fail" }, ...COMMON] },
   cache: { path: "cache_rules", title: "缓存规则", empty: "<b>还没有缓存规则</b>默认只缓存静态文件；用规则缓存更多内容或强制不缓存。", cols: ["description", "expression", "cache", "edge_ttl", "priority", "enabled"],
     fields: [DESC, EXPR, { k: "cache", label: "缓存匹配的响应（关闭 = 强制不缓存）", type: "check", def: true }, { k: "edge_ttl", label: "边缘 TTL（秒，留空遵循源站）", type: "number", opt: 1 }, { k: "ignore_query", label: "忽略查询串（不同查询串共用一份缓存）", type: "check" }, { k: "cache_key_headers", label: "按请求头区分缓存（头名，逗号分隔，最多 8 个）", type: "list", hint: "如 Accept-Language；每个取值各存一份" }, { k: "cache_key_cookies", label: "按 Cookie 区分缓存（Cookie 名，逗号分隔，最多 8 个，区分大小写）", type: "list" }, ...COMMON] },
   cert: { path: "custom_certificates", title: "边缘证书", empty: "<b>还没有上传证书</b>没有证书的主机名使用即时生成的自签名证书。", cols: ["hosts", "modified_on"],
@@ -1014,9 +1020,9 @@ const ZONE = {
   },
   async rules(z) {
     let body = "";
-    for (const key of ["origin", "redirect", "transform", "cache"]) body += await ruleSection(z.id, key);
+    for (const key of ["origin", "redirect", "transform", "snippet", "cache"]) body += await ruleSection(z.id, key);
     body += await rulesetSection(z.id);
-    return { sub: "按表达式改写回源目标、跳转请求、修改请求与响应、控制缓存。每类规则按优先级从小到大执行。", body };
+    return { sub: "按表达式改写回源目标、跳转请求、修改请求与响应（改写规则之后再跑 Snippet）、控制缓存。每类规则按优先级从小到大执行。", body };
   },
   async network(z) {
     const s = z.settings, nodes = await api("GET", "/nodes");
@@ -2034,7 +2040,7 @@ const A = {
   ruleEdit: d => {
     const R = RULES[d.key];
     openForm((d.id ? "编辑" : "添加") + " · " + R.title, R.fields, byId(d.key, d.id),
-      v => api(d.id ? "PUT" : "POST", `/zones/${S.zone}/${R.path}` + (d.id ? "/" + d.id : ""), R.save ? R.save(v) : v));
+      v => api(d.id ? "PUT" : "POST", `/zones/${S.zone}/${R.path}` + (d.id ? "/" + d.id : ""), R.save ? R.save(v) : v), R.wide);
   },
   ruleDel: d => del(`/zones/${S.zone}/${RULES[d.key].path}/${d.id}`, "这条规则"),
   rulesetEdit: async d => {

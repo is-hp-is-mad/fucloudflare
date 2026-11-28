@@ -17,6 +17,7 @@ pub mod crypto;
 pub mod db;
 pub mod kv;
 pub mod services;
+pub mod snippets;
 pub mod upload;
 
 use crate::edge::{full, Body, Edge, EdgeError, WORKER_BODY_LIMIT};
@@ -330,7 +331,7 @@ fn env_json(script: &WorkerScript) -> String {
 /// esbuild's closing `export { X as default };` (what `wrangler deploy`
 /// bundles to) become a global assignment. Single-file workers only; any
 /// other `import` / `export` still fails to parse, and so is refused at upload.
-fn transform(src: &str) -> String {
+pub(super) fn transform(src: &str) -> String {
     static EXPORT: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^(\s*)export\s+default\s+").expect("regex"));
     static EXPORT_AS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -340,7 +341,7 @@ fn transform(src: &str) -> String {
     EXPORT_AS.replace(&src, "${1}globalThis.__default = ${2};").into_owned()
 }
 
-fn describe(e: JsError, ctx: &mut Context) -> String {
+pub(super) fn describe(e: JsError, ctx: &mut Context) -> String {
     match e.try_native(ctx) {
         Ok(native) => native.to_string(),
         Err(_) => e.to_string(),

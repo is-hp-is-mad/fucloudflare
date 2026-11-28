@@ -172,6 +172,8 @@ mod tests {
         assert_eq!(check(&alice, false, &format!("/zones/{}/workers/routes", mine.id), &store), Err(Denied::Account), "routes to the administrators' Workers");
         assert_eq!(check(&alice, true, &format!("/zones/{}/workers/routes", mine.id), &store), Ok(()));
         assert_eq!(check(&alice, false, &format!("/zones/{}/workers/routes", theirs.id), &store), Err(Denied::Zone), "not even told it is a Worker path");
+        assert_eq!(check(&alice, false, &format!("/zones/{}/snippets", mine.id), &store), Ok(()), "snippets have no bindings: the owner writes them");
+        assert_eq!(check(&alice, false, &format!("/zones/{}/snippets", theirs.id), &store), Err(Denied::Zone));
         let admin = user(Some("root"), Role::Admin);
         assert_eq!(check(&admin, false, &format!("/zones/{}", theirs.id), &store), Ok(()));
         assert_eq!(check(&admin, false, "/workers/scripts/w", &store), Ok(()));

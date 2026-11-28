@@ -105,6 +105,7 @@ by `id` or by `name`:
 | Backup Read | account | `GET /backup` (everything, secrets included: guard such a token) |
 | Account Filter Lists Read / Write | account | `/rules/lists…` (IP lists) |
 | Page Shield Read / Write | zone | `/zones/{id}/page_shield…` (settings and the scripts list) |
+| Snippets Read / Write | zone | `/zones/{id}/snippets` |
 | Turnstile Sites Read / Write | account | `/challenges/widgets…` (human-check widgets) |
 | API Tokens Read / Write | user | `/user/tokens…` |
 
@@ -889,6 +890,7 @@ CRUD   /zones/{id}/cache_rules            {"expression", "cache", "edge_ttl", "i
                                            "cache_key_cookies", "priority"}
 CRUD   /zones/{id}/origin_rules           {"expression", "origin_host", "origin_node", "origin_port", "origin_scheme",
                                            "host_header", "sni", "priority"}
+CRUD   /zones/{id}/snippets               {"name", "expression", "script", "on_error", "priority"}: see [Snippets](#snippets)
 ```
 
 | List | Fields |
@@ -1297,6 +1299,91 @@ curl -s -X POST $BASE/zones/$ZONE/leaked-credential-checks -H "Authorization: Be
   -d '{"enabled": true, "paths": ["/login", "/api/auth/*"]}'
 curl -s -X POST $BASE/zones/$ZONE/firewall/rules -H "Authorization: Bearer $TOKEN" \
   -d '{"expression": "cf.waf.credential_check.password_leaked", "action": "block"}'
+```
+
+### Snippets
+
+```
+CRUD   /zones/{id}/snippets               {"name", "expression", "script", "on_error", "priority", "enabled", "description"}
+```
+
+A snippet is a small script of the zone that changes requests and their answers on the way through the
+edge: lighter than a Worker and far more limited. It may change the request's headers, the request's
+path and query, and the response's headers, and nothing else: no subrequests, no bindings, no bodies,
+no timers.
+
+```js
+export default {
+  // before the origin (or the Worker): headers and the URL
+  request(request) {
+    request.headers.set("x-from-edge", "1");
+    request.headers.delete("x-debug");
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/old/")) url.pathname = "/new/" + url.pathname.slice(5);
+    request.url = url.toString();
+  },
+  // on the answer: its headers (the request reads only here)
+  response(response, request) {
+    response.headers.delete("x-powered-by");
+    if (response.status === 200) response.headers.set("x-frame-options", "DENY");
+  },
+};
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | required, 1 to 50 of `a-z 0-9 _`, unique in the zone (another one is a 409) |
+| `expression` | the requests it runs on, in the rule language; empty: every request |
+| `script` | required, at most 32 KiB; it must parse (`export default { ... }` as for Workers). Either handler may be left out |
+| `on_error` | `fail` (default): a failing snippet answers 500; `continue`: the request goes on as if the snippet had not matched |
+| `priority` | lower first; every matching enabled snippet runs, each on what the one before it left |
+| `enabled` | default `true` |
+
+- What a handler gets: `request.url` (a whole URL; setting it changes the path and query), `request.method`,
+  `request.headers` (`get`, `getSetCookie`, `has`, `set`, `append`, `delete`, `forEach`, `entries`, `keys`,
+  `values`), `request.cf` (`clientIp`, `country`, `continent`, `asn`); `response.status`, `response.ok`,
+  `response.headers`. `URL`, `URLSearchParams` and `console.log` (at most 20 lines of 512 characters, to the
+  node's log) are there; `fetch`, `Request`, `Response`, timers, `caches`, `addEventListener` and every body
+  method throw, and there is no `env`.
+- The URL keeps the request's scheme and host: a new `request.url` is a path (`/a?b=1`) or a whole URL on the
+  same `scheme://host` (no port). A URL elsewhere, a fragment, a path starting `//`, anything but
+  visible ASCII or more than 8 KiB fails the snippet. Sending a request somewhere else is what origin rules
+  and Workers are for.
+- `host`, `content-length`, `transfer-encoding`, `connection` and `upgrade` cannot be set or removed (as for
+  transform rules); header names must be tokens and values visible ASCII. A snippet may leave at most 200
+  headers and 64 KiB of them (unless the request or response already had more). The edge checks everything
+  a snippet leaves again, whatever the script did inside its own context.
+- Handlers may be `async`, but there is nothing to wait for: a handler whose promise has not settled when it
+  returns (an `await` of anything) fails, and so does one whose promise rejects.
+- A failing snippet's changes are all dropped, whatever `on_error` says.
+- Order in the pipeline: the request half runs after the transform rules (and is matched against the request
+  as they left it) and before the route to a Worker, so a new path also picks the Worker route; the response
+  half runs on the answer of the Worker, the cache or the origin, after the response header transforms and
+  the zone's own headers (HSTS, browser cache TTL). Answers the edge makes itself (firewall blocks, rate
+  limits, redirects, waiting rooms, error pages) run no snippet; neither does a paused zone.
+- Limits, all well below a Worker's: 32 KiB of source; 25 snippets per zone; 100 ms per snippet and handler
+  run, enforced by the engine (it hands control back every few thousand instructions and is stopped once the
+  time is up); 10 000 loop iterations per call (`String.prototype.repeat` counts its own) and a call depth of 64. Code that runs inside a built-in (a
+  callback of `Array.prototype.map`, a getter called by `JSON.stringify`) cannot be stopped mid-way; there
+  only the loop and depth limits hold, the request stops waiting 250 ms after the snippets' time, and the
+  run keeps its slot until it ends. A node runs at most 8 snippet runs at once and at most 4 for the zones
+  of one owner; with no slot free within 50 ms the run counts as failed (503 when a matching snippet says
+  `fail`). There is no memory limit beyond these.
+- Each request and each response gets a fresh engine context per snippet: nothing a snippet does (globals,
+  prototypes) reaches the next request or another snippet.
+- Who may write them: a zone's owner, also one who is not an administrator, can create, change and delete
+  the zone's snippets (viewers read them). A snippet has none of the account's bindings and sees only the
+  requests of the zone it belongs to, unlike a route to a Worker, which only administrators make. Tokens need
+  `Snippets Read` or `Snippets Write` for the zone.
+- Not Cloudflare's API shape: Cloudflare keeps the code (`/snippets/{name}`, multipart) and the rules
+  (`/snippets/snippet_rules`) apart and a snippet calls `fetch()` itself; here one object holds both, the
+  edge does the fetch, and the rulesets API has no `http_request_snippets` phase.
+
+```sh
+curl -s -X POST $BASE/zones/$ZONE/snippets -H "Authorization: Bearer $TOKEN" -d '{
+  "name": "strip_powered_by", "expression": "http.host eq \"www.example.com\"",
+  "script": "export default { response(r) { r.headers.delete(\"x-powered-by\"); } };"
+}'
 ```
 
 ### Workers

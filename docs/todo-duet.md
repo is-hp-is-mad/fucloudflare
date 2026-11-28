@@ -253,7 +253,7 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 结果只作为规则字段 `cf.waf.credential_check.password_leaked` 暴露，由用户自己的规则决定拦截或加头；密码和哈希不进日志、不进 trace。
 - 测试：字段提取（表单和 JSON）、前缀比对、明文绝不出现在日志里。
 
-### [ ] T18 Snippets
+### [x] T18 Snippets
 
 - 比 Worker 轻的请求 / 响应改写：在现有 Workers 运行时上跑一段受限脚本（只能改请求头、URL、响应头，不能发子请求、不能用绑定），按规则表达式匹配。
 - 资源上限比 Worker 小；属于区域对象，T12 的归属规则照用（普通用户能写自己区域的 Snippet，因为它拿不到账户级绑定；这一点在交接里写清）。
@@ -429,6 +429,14 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 接口 `/zones/{id}/leaked-credential-checks`（GET/POST/PATCH），令牌用 Firewall Services Read / Write，面板在 域名 → 安全。路径比较前先解码、忽略大小写、合并 `/`、去掉 `;参数`。
 - 密码、哈希和前缀不进日志、trace、请求日志和安全事件，端到端测试抓了全部 tracing 输出来断言。
 - 拿不准：`username_and_password_leaked` 等字段没有成对的表，直接拒绝；Cloudflare 的 detections 接口和 multipart 表单没做；`paths` 为空时每个表单或 JSON 写请求都会解析一次；也能经 `/settings/leaked_credential_checks` 用 Zone Settings 令牌改。
+
+### T18
+
+- Snippet（`src/workers/snippets.rs` + `snippet.js`），接口 `/zones/{id}/snippets`，面板在 域名 → 规则。每个 Snippet 有一个表达式和一段脚本，只能改请求头、请求的路径和查询串、响应头；上下文里没有宿主函数，fetch、定时器、请求体和绑定一用就抛错，边缘会把脚本留下的结果再检查一遍。
+- 位置与策略：请求侧在改写规则之后、Worker 路由之前，响应侧在响应头改写之后、`inject_script` 之前。出错时按每个 Snippet 的 `on_error` 处理，默认 `fail` 回 500，`continue` 当作没匹配。
+- 上限：每个 Snippet 每次 100 毫秒，循环每次调用 1 万次，调用深度 64，脚本 32 KiB，每个域名 25 个，每个节点 8 个名额、同一个所有者最多 4 个。
+- 租户：非管理员所有者可以写自己域名的 Snippet，因为它拿不到账户级绑定，只能改本来就属于这个域名的请求和应答；只读用户只能看，别的用户拿到 404。新集合 `snippets` 已加进 full_resync 的集合清单（现在 27 个）。
+- 拿不准：Boa 内置函数里跑的回调停不下来，Boa 也没有内存上限，只靠循环和大小上限间接限制；名额按节点算；令牌权限组 id 是自编的；API 形状和 Cloudflare 不同（代码和规则放在一起，没接 Rulesets）。
 
 ## 5. 部署（通过 Komari）
 

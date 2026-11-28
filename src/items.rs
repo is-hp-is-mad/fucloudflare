@@ -1013,6 +1013,10 @@ impl Item for RedirectRule {
 
 // ---------------------------------------------------- transform rules ----
 
+/// Headers the edge frames requests and responses with: neither transform
+/// rules nor snippets (crate::workers::snippets) may set or remove them.
+pub const PROTECTED_HEADERS: [&str; 5] = ["host", "content-length", "transfer-encoding", "connection", "upgrade"];
+
 /// Rewrites the request before it reaches workers/origin and the response
 /// before it reaches the client. All matching rules apply, in priority order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1044,10 +1048,9 @@ impl Item for TransformRule {
     item_boilerplate!(transform_rules);
     fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
         check_expr(&self.expression, d)?;
-        const PROTECTED: &[&str] = &["host", "content-length", "transfer-encoding", "connection", "upgrade"];
         let check_name = |n: &str| {
             let name = n.to_ascii_lowercase();
-            if hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err() || PROTECTED.contains(&name.as_str()) {
+            if hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err() || PROTECTED_HEADERS.contains(&name.as_str()) {
                 return invalid(format!("header '{n}' cannot be modified"));
             }
             Ok(name)

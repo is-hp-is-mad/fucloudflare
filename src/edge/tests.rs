@@ -3306,3 +3306,58 @@ async fn a_leaked_password_reaches_the_rules_and_never_the_logs_or_traces() {
         assert!(!lower.contains(&hex) && !lower.contains(&hex[..credcheck::PREFIX_HEX]), "its hash is in the {what}");
     }
 }
+
+#[tokio::test]
+async fn snippets_change_the_request_on_its_way_to_the_origin_and_the_headers_of_its_answer() {
+    use crate::workers::snippets::Snippet;
+    let env = setup().await;
+    let save = |v| env.store.save_item::<Snippet>(&env.zone, None, v, true).unwrap();
+    // a transform rule runs first: the snippet matches on the path it left, and sees its response header
+    env.store
+        .save_item::<TransformRule>(&env.zone, None, json!({ "expression": "starts_with(http.request.uri.path, \"/t/\")", "rewrite_path": "/s/from-transform", "set_response_headers": { "X-Frame-Options": "DENY" } }), true)
+        .unwrap();
+    save(json!({
+        "name": "tag", "expression": "starts_with(http.request.uri.path, \"/s/\")",
+        "script": r#"export default {
+            request(request) {
+                request.headers.set("x-added", "by-snippet");
+                const url = new URL(request.url);
+                url.pathname = "/internal" + url.pathname;
+                url.searchParams.set("b", "2");
+                request.url = url.toString();
+            },
+            response(response, request) {
+                response.headers.set("x-snippet", response.status + " " + new URL(request.url).pathname);
+                response.headers.set("x-seen", String(response.headers.get("x-frame-options")));
+            },
+        };"#,
+    }));
+    let r = get(&env, "example.com", "/s/page?a=1").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("GET /internal/s/page?a=1&b=2") && r.body.contains("added=by-snippet"), "{}", r.body);
+    assert_eq!((r.header("x-snippet"), r.header("x-seen")), (Some("200 /internal/s/page"), Some("null")));
+    let r = get(&env, "example.com", "/t/x").await;
+    assert!(r.body.contains("GET /internal/s/from-transform"), "{}", r.body);
+    assert_eq!(r.header("x-seen"), Some("DENY"));
+    let r = get(&env, "example.com", "/other").await;
+    assert!(r.body.contains("GET /other") && r.body.contains("added=- ") && r.header("x-snippet").is_none(), "{}", r.body);
+
+    // a failing snippet answers 500 unless it may be skipped; nothing it did is kept either way
+    let failing = |on_error: &str| json!({
+        "name": format!("bad_{on_error}"), "expression": format!("starts_with(http.request.uri.path, \"/{on_error}/\")"), "on_error": on_error,
+        "script": "export default { request(r) { r.headers.set('x-added', 'half'); fetch('https://example.net/'); } };",
+    });
+    save(failing("fail"));
+    save(failing("continue"));
+    let before = env.hits.load(Ordering::SeqCst);
+    let r = get(&env, "example.com", "/fail/x").await;
+    assert_eq!(r.status, 500, "{}", r.body);
+    assert_eq!(env.hits.load(Ordering::SeqCst), before, "the origin was not asked");
+    let r = get(&env, "example.com", "/continue/x").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("GET /continue/x") && r.body.contains("added=- "), "{}", r.body);
+
+    // only the origin's path changes: a snippet cannot send the request to another host
+    save(json!({ "name": "away", "expression": "starts_with(http.request.uri.path, \"/away/\")", "script": "export default { request(r) { r.url = 'https://example.net/'; } };" }));
+    assert_eq!(get(&env, "example.com", "/away/x").await.status, 500);
+}

@@ -227,6 +227,9 @@ pub struct Tombstones {
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub api_operations: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub snippets: BTreeMap<String, SyncMeta>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -259,6 +262,10 @@ pub struct Data {
     /// empty, like waiting rooms.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_operations: Vec<crate::edge::apishield::ApiOperation>,
+    /// Zones' snippets (crate::workers::snippets); left out while empty,
+    /// like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snippets: Vec<crate::workers::snippets::Snippet>,
     pub nodes: Vec<EdgeNode>,
     pub steering: Vec<SteerRule>,
     pub local_proxy_rules: Vec<LocalProxyRule>,
@@ -331,6 +338,8 @@ pub struct ZoneSnap {
     pub custom_origins: HashMap<String, String>,
     /// The zone's API operations, ready to match requests against.
     pub api_shield: crate::edge::apishield::Inventory,
+    /// Enabled snippets with their compiled expressions, in priority order.
+    pub snippets: Vec<(Arc<crate::workers::snippets::Snippet>, Expr)>,
 }
 
 impl ZoneSnap {
@@ -467,6 +476,7 @@ impl Snapshot {
                     dnssec: z.dnssec.as_ref().and_then(|cfg| crate::dns::dnssec::DnssecSigner::from_config(&z.name, cfg)),
                     custom_origins: HashMap::new(),
                     api_shield: Default::default(),
+                    snippets: compile(&data.snippets, id, &lists, |r| r.enabled, |r| &r.expression, |r| r.priority).into_iter().map(|(s, e)| (Arc::new(s), e)).collect(),
                 };
                 (id, snap)
             })
@@ -791,6 +801,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         waiting_rooms,
         custom_hostnames,
         api_operations,
+        snippets,
     );
     macro_rules! bump_tombs {
         ($($field:ident),* $(,)?) => {
@@ -828,6 +839,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         challenge_widgets,
         custom_hostnames,
         api_operations,
+        snippets,
     );
     sync_telemetry_projections(d);
     clock.advance_floor(max_ver.0, max_ver.1);
@@ -861,6 +873,7 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.waiting_rooms, durable_ttl_ms);
     prune(&mut d.tombstones.custom_hostnames, durable_ttl_ms);
     prune(&mut d.tombstones.api_operations, durable_ttl_ms);
+    prune(&mut d.tombstones.snippets, durable_ttl_ms);
     prune(&mut d.tombstones.nodes, durable_ttl_ms);
     prune(&mut d.tombstones.steering, durable_ttl_ms);
     prune(&mut d.tombstones.local_proxy_rules, durable_ttl_ms);
@@ -912,6 +925,8 @@ struct ConfigDeltaPayload {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     api_operations: Vec<crate::edge::apishield::ApiOperation>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    snippets: Vec<crate::workers::snippets::Snippet>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     nodes: Vec<EdgeNode>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     steering: Vec<SteerRule>,
@@ -945,7 +960,7 @@ struct ConfigDeltaPayload {
 /// whole truth for each of them: what is not in it was deleted, possibly so
 /// long ago that the sender no longer keeps the tombstone. Telemetry and the
 /// ACME lease are not among them: each is newest-wins by itself.
-const SNAPSHOT_COLLECTIONS: [&str; 26] = [
+const SNAPSHOT_COLLECTIONS: [&str; 27] = [
     "zones",
     "records",
     "firewall_rules",
@@ -964,6 +979,7 @@ const SNAPSHOT_COLLECTIONS: [&str; 26] = [
     "waiting_rooms",
     "custom_hostnames",
     "api_operations",
+    "snippets",
     "nodes",
     "steering",
     "local_proxy_rules",
@@ -1029,6 +1045,7 @@ fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
     keep!(waiting_rooms, |x| x.meta.id.clone());
     keep!(custom_hostnames, |x| x.meta.id.clone());
     keep!(api_operations, |x| x.meta.id.clone());
+    keep!(snippets, |x| x.meta.id.clone());
     keep!(nodes, |n| n.id.clone());
     keep!(steering, |s| s.id.clone());
     keep!(local_proxy_rules, |r| r.id.clone());
@@ -2666,6 +2683,7 @@ fn apply_delete_zone(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) 
     cascade_items!(certificate_packs);
     cascade_items!(custom_hostnames);
     cascade_items!(api_operations);
+    cascade_items!(snippets);
 
     // challenges belong to a pack or to a custom hostname (by its id)
     let packs: HashSet<String> = d.certificate_packs.iter().map(|p| p.meta.id.clone()).chain(d.custom_hostnames.iter().map(|h| h.meta.id.clone())).collect();
@@ -2802,6 +2820,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         waiting_rooms: d.waiting_rooms.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
         custom_hostnames: d.custom_hostnames.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
         api_operations: d.api_operations.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
+        snippets: d.snippets.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
         nodes: d.nodes.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         steering: d.steering.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         local_proxy_rules: d.local_proxy_rules.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
@@ -2837,6 +2856,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             waiting_rooms: filter_tombs(&d.tombstones.waiting_rooms, since),
             custom_hostnames: filter_tombs(&d.tombstones.custom_hostnames, since),
             api_operations: filter_tombs(&d.tombstones.api_operations, since),
+            snippets: filter_tombs(&d.tombstones.snippets, since),
             nodes: filter_tombs(&d.tombstones.nodes, since),
             steering: filter_tombs(&d.tombstones.steering, since),
             local_proxy_rules: filter_tombs(&d.tombstones.local_proxy_rules, since),
@@ -3028,6 +3048,7 @@ fn merge_delta_data(
     merge_items!(waiting_rooms);
     merge_items!(custom_hostnames);
     merge_items!(api_operations);
+    merge_items!(snippets);
 
     changed |= merge_collection(&mut rev, clock, &mut d.workers, &mut d.tombstones.workers, payload.workers, payload.tombstones.workers, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.nodes, &mut d.tombstones.nodes, payload.nodes, payload.tombstones.nodes, |n| n.id.clone(), |n| &n.sync, |n| &mut n.sync);
@@ -3160,6 +3181,7 @@ fn merge_delta_data(
         cascade_tomb!(certificate_packs);
         cascade_tomb!(custom_hostnames);
         cascade_tomb!(api_operations);
+        cascade_tomb!(snippets);
     }
 
     // Bump SOA serial locally when records changed without the zone itself changing.
@@ -3532,6 +3554,26 @@ mod tests {
         assert_eq!((d.zones.len(), d.workers.len(), d.ip_lists.len()), (1, 1, 1));
         // the same snapshot again changes nothing
         assert!(!accel.merge_delta(&full, &accel.clock()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn snippets_replicate_and_a_full_resync_drops_one_whose_tombstone_is_gone() {
+        use crate::workers::snippets::Snippet;
+        let (peer, accel, zone) = peer_and_accelerate_node().await;
+        for name in ["keep", "drop"] {
+            peer.save_item::<Snippet>(&zone, None, serde_json::json!({ "name": name, "script": "export default {};" }), true).unwrap();
+        }
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        assert_eq!(accel.snapshot().zones["accel.test"].snippets.len(), 2, "served on the accelerate node");
+        let gone = peer.items::<Snippet>(&zone).unwrap().into_iter().find(|s| s.name == "drop").unwrap().meta.id;
+        peer.delete_item::<Snippet>(&zone, &gone).unwrap();
+        peer.force_tombstone_gc_for_test(DURABLE_TOMBSTONE_TTL_MS + 10_000);
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        let left: Vec<String> = accel.items::<Snippet>(&zone).unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(left, ["keep"]);
+        // and deleting the zone takes its snippets with it
+        peer.delete_zone(&zone).unwrap();
+        assert!(peer.data.lock().unwrap().snippets.is_empty());
     }
 
     #[tokio::test]
