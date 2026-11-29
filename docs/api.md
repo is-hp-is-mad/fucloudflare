@@ -105,6 +105,7 @@ by `id` or by `name`:
 | Backup Read | account | `GET /backup` (everything, secrets included: guard such a token) |
 | Account Filter Lists Read / Write | account | `/rules/lists…` (IP lists) |
 | Page Shield Read / Write | zone | `/zones/{id}/page_shield…` (settings and the scripts list) |
+| Web Analytics Read / Write | zone | `/zones/{id}/web_analytics…` (the setting and the daily page views) |
 | Snippets Read / Write | zone | `/zones/{id}/snippets` |
 | Turnstile Sites Read / Write | account | `/challenges/widgets…` (human-check widgets) |
 | API Tokens Read / Write | user | `/user/tokens…` |
@@ -440,6 +441,7 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `ai_bots_protection` | `"disabled"`, `"block"`: AI crawlers refused (403), see [AI crawlers](#ai-crawlers) |
 | `ai_bots_scope` | `"all"`, `"training"`: which AI crawlers the block and the robots.txt entries cover (fcf's own) |
 | `is_robots_txt_managed` | `false`, `true`: `/robots.txt` answered with entries for the AI crawlers below the origin's file |
+| `web_analytics` | `"off"`, `"on"`: the zone's pages count their own views, see [Web Analytics](#web-analytics) |
 
 ```sh
 curl -s -X PATCH $BASE/zones/$ZONE/settings/security_level -H "Authorization: Bearer $TOKEN" -d '{"value": "high"}'
@@ -2062,6 +2064,115 @@ One app per protocol and port across the fleet; `proxy_protocol` is for TCP only
 ```
 GET    /analytics                         every zone: ?since=24h (90m, 24h, 7d, or minutes like -1440; at most 30d)
 GET    /zones/{id}/analytics              one zone: ?since= as above, ?step= minutes
+```
+
+### Web Analytics
+
+Web Analytics counts the page views of a zone with a small script of the edge's own. No third
+party is involved, no cookie or browser storage is used, and nothing per visitor is kept: only
+the counts of each day.
+
+```
+GET    /zones/{id}/web_analytics                  {"value": "off"|"on", "script", "endpoint", "retention_days"}
+PATCH  /zones/{id}/web_analytics  PUT            {"value": "on"} or {"value": "off"}; answers as GET
+GET    /zones/{id}/web_analytics/summary          ?since=&until=&limit=  the views of a range of days
+POST   https://{zone host}/cdn-cgi/rum            where browsers send beacons (not an API path)
+GET    https://{any host}/cdn-cgi/scripts/web-analytics.js   the script
+```
+
+The setting is also `/zones/{id}/settings/web_analytics` (`"off"` by default). Any other field
+or value is refused (`400`).
+
+The script. With the setting on, every HTML page (`Content-Type: text/html`) that the zone answers
+with `200` to a `GET` gets `<script defer src="/cdn-cgi/scripts/web-analytics.js"></script>`.
+This covers pages from the origin, the cache and Workers, uncompressed or compressed, as for
+[e-mail obfuscation](#scrape-shield). It goes in before the last `</body>` of the markup, not one in
+a comment or a script. With no `</body>`, it goes at the end, or before a comment, script or opaque
+element that never ends. With Scrape Shield on, it comes right after the e-mail decoder. The page
+is read once for both. Left alone:
+
+- pages the edge makes itself (error, challenge and waiting room pages);
+- other statuses and methods;
+- a paused zone;
+- a page that already loads the script;
+- a page over 2 MiB decoded.
+
+The cache keeps the origin's page and the tag is put in on the way out, so turning the setting off
+takes effect at once.
+
+The script loads nothing else. It sends nothing when the browser has Do Not Track or Global Privacy
+Control on. Once the page has loaded, or when the visitor leaves before that, it sends one beacon
+with `navigator.sendBeacon` to `/cdn-cgi/rum` on the same host:
+`{"h": location.hostname, "p": location.pathname, "r": referrer host or "", "t": load time in ms or null}`.
+The load time is `loadEventEnd` of Navigation Timing. The page's query and fragment are never sent.
+
+The beacon endpoint. Anybody can post to it, so it takes little:
+
+- Only `POST` is taken (`405` otherwise).
+- When the host's zone does not have Web Analytics on, or is paused, the endpoint answers `204`
+  and reads nothing. The answer does not tell which zones have it.
+- A request with `DNT: 1` or `Sec-GPC: 1` is answered `204` and not counted.
+- A browser's `Origin` must be the same host, and its `Sec-Fetch-Site` must be `same-origin` (`403`).
+- Each address may post at most 120 times a minute, counting an IPv6 /64 as one address (`429`).
+  The limiter is Page Shield's. Many visitors behind one address can be undercounted.
+- The body is at most 2048 bytes (`413`) of `text/plain` or `application/json` (`415`). It must be
+  JSON with only the fields above (`400`).
+- `h` must be the host the beacon was posted to (`403`). `p` must start with `/`, be at most 512
+  bytes of URL path characters, and not be under `/cdn-cgi/`. `r` must be a host name or nothing.
+  `t` must be at most 3,600,000 (`400`). A query or fragment in `p` is dropped.
+- A good beacon is answered `204` with an empty body.
+
+What is kept. A beacon is added at once to the zone's counts for that day. Days are UTC dates, by
+the clock of the node that took the beacon. The counts are:
+
+- the views;
+- the path;
+- the referrer host;
+- the country, as the edge's GeoIP tells it (`XX` when unknown);
+- a device class from the `User-Agent`: `desktop`, `mobile`, `tablet` or `other`;
+- the load time in buckets of at most 100, 250, 500, 1000, 2500, 5000, 10000 and 30000 ms, and more.
+
+The beacon itself, the visitor's address and the `User-Agent` are never stored. A zone keeps 90
+days. A day keeps at most 200 paths and 100 referrer hosts of its own, and every one after those is
+counted as `other`. A node keeps at most 1,000,000 such entries over all zones.
+
+Where the counts live: as for [Page Shield](#page-shield)'s scripts. Each node counts in memory and
+sends what it added with its next report to its peers. Each addition is counted once however it
+travels, and every node adds them up. Each node saves the counts to `web-analytics.json` in its
+data directory every two minutes and at shutdown. Counts can lag a few minutes behind. A node that
+cannot reach a peer keeps what it has for its next report, but a restart in between loses it. A
+deleted zone's counts go at the next save.
+
+The summary takes these query parameters:
+
+- `since` and `until`: UTC dates like `2026-01-31`, both included. By default the 7 days to today,
+  and at most 90 days at once.
+- `limit`: the length of each top list, 1 to 100, default 10.
+
+Other parameters are refused (`400`). It answers:
+
+```
+{"since", "until", "views",
+ "load_ms": {"samples", "avg_ms", "p50_ms", "p75_ms", "p95_ms", "buckets": [{"le_ms", "count"}]},
+ "days": [{"date", "views", "load_ms": {"samples", "avg_ms", "p50_ms", "p75_ms", "p95_ms"}}],
+ "paths": {"top": [{"value", "views"}], "other"},
+ "referrers": {"top": [{"value", "views"}], "other", "none"},
+ "countries": {"top": [{"value", "views"}], "other"},
+ "devices": {"top": [{"value", "views"}], "other"}}
+```
+
+`days` has one entry for every day of the range, with `0` views for a day without any. A
+percentile is the upper bound of the bucket it falls in, so it reads "at most". The last bucket's
+bound is 3,600,000. With no load time the load fields are `null`. `referrers.none` counts the views
+that came with no referrer.
+
+Token permissions: Web Analytics Read for the GETs, Web Analytics Write to change the setting
+(Analytics Read is not enough). Panel users see the counts of their own zones, as with any other
+zone path.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/web_analytics -H "Authorization: Bearer $TOKEN" -d '{"value": "on"}'
+curl -s "$BASE/zones/$ZONE/web_analytics/summary?since=2026-01-01&until=2026-01-31&limit=20" -H "Authorization: Bearer $TOKEN"
 ```
 
 ### Request log

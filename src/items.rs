@@ -243,6 +243,9 @@ pub struct Settings {
     pub ai_bots_protection: String,
     pub ai_bots_scope: String,
     pub is_robots_txt_managed: bool,
+    /// Web Analytics (crate::edge::webanalytics), `on` / `off`: the edge's
+    /// own beacon script in the zone's HTML pages, its views counted per day.
+    pub web_analytics: String,
 }
 
 impl Default for Settings {
@@ -296,6 +299,7 @@ impl Default for Settings {
             ai_bots_protection: "disabled".into(),
             ai_bots_scope: "all".into(),
             is_robots_txt_managed: false,
+            web_analytics: "off".into(),
         }
     }
 }
@@ -352,6 +356,7 @@ impl Settings {
         crate::edge::scrape::validate_allowlist(&self.hotlink_allowlist).map_err(StoreError::Invalid)?;
         one_of("ai_bots_protection", &self.ai_bots_protection, &crate::edge::aibots::PROTECTION)?;
         one_of("ai_bots_scope", &self.ai_bots_scope, &crate::edge::aibots::SCOPES)?;
+        one_of("web_analytics", &self.web_analytics, &crate::edge::webanalytics::VALUES)?;
         Ok(())
     }
 }

@@ -40,6 +40,7 @@ pub mod upstream;
 pub mod waf;
 pub mod waiting;
 pub mod warp;
+pub mod webanalytics;
 pub mod widget;
 
 use crate::expr::ReqInfo;
@@ -1066,6 +1067,8 @@ pub struct Edge {
     pub origins: Arc<origins::Health>,
     /// The scripts the zones' pages load, as their CSP reports tell (see [`pageshield`]).
     pub page_shield: Arc<pageshield::PageShield>,
+    /// The zones' page views, as the beacons of their pages tell (see [`webanalytics`]).
+    pub web_analytics: Arc<webanalytics::WebAnalytics>,
     /// Copies answered stale, waiting to be fetched anew (see [`Edge::refresh_stale`]), and the keys of those under way.
     refresh_tx: tokio::sync::mpsc::Sender<Refresh>,
     refresh_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Refresh>>>,
@@ -1359,6 +1362,7 @@ impl Edge {
             rtt: Default::default(),
             origins: Default::default(),
             page_shield: Default::default(),
+            web_analytics: Default::default(),
             refresh_tx,
             refresh_rx: std::sync::Mutex::new(Some(refresh_rx)),
             refreshing: Default::default(),
@@ -2315,6 +2319,8 @@ impl Edge {
         let can_challenge = challenge::Level::of(&settings.security_level) != challenge::Level::Off
             || zone.firewall.iter().any(|(r, _)| r.action == "js_challenge" || r.action == "managed_challenge");
         let wants_script = settings.challenge_script && can_challenge && parts.method == Method::GET && !zone.zone.paused;
+        // the Web Analytics beacon goes into the zone's pages (crate::edge::webanalytics)
+        let wants_beacon = webanalytics::wanted(settings, zone.zone.paused, &parts.method);
         let mut headers = parts.headers;
         let mut response_rules = Vec::new();
         let mut snippets = None;
@@ -2500,12 +2506,15 @@ impl Edge {
         if let Some(matched) = &snippets {
             crate::workers::snippets::on_response(matched, &mut resp).await?;
         }
-        // the page as it leaves: addresses hidden and blocks cut (after the cache, which keeps the origin's page), then the script
+        // the page as it leaves: addresses hidden and blocks cut (after the cache, which keeps the origin's page),
+        // the analytics beacon before </body> where the decoder goes, then the script
         let inject = wants_script && resp.status() == StatusCode::OK;
         let scraped = pages.takes(resp.status());
-        if inject || scraped {
+        let beacon = webanalytics::takes(wants_beacon, &resp);
+        if inject || scraped || beacon {
             resp = rewrite_page(resp, |page| {
-                let cut = if scraped { pages.rewrite(page) } else { None };
+                let extra: &[&str] = if beacon { webanalytics::tags(page) } else { &[] };
+                let cut = if scraped || !extra.is_empty() { pages.rewrite_with(page, extra) } else { None };
                 let base = cut.as_deref().unwrap_or(page);
                 if inject { with_script(base).or(cut) } else { cut }
             })
@@ -2523,8 +2532,8 @@ const INJECT_LIMIT: usize = 4 << 20;
 /// Rewrite an HTML page with `change` (nothing: leave it as it came):
 /// plain or gzip / deflate / brotli / zstd bodies of at most
 /// [`INJECT_LIMIT`] bytes, sent on uncompressed with a weakened entity tag.
-/// What goes in: [`SCRIPT_TAG`] (see [`with_script`]), and Scrape Shield's
-/// changes ([`scrape::Pages::rewrite`]).
+/// What goes in: [`SCRIPT_TAG`] (see [`with_script`]), Scrape Shield's
+/// changes and the Web Analytics beacon ([`scrape::Pages::rewrite_with`]).
 async fn rewrite_page(resp: Response<Body>, change: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Response<Body> {
     let html = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/html"));
     let encoding = resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).map(|e| e.trim().to_ascii_lowercase()).unwrap_or_default();

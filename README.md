@@ -12,7 +12,7 @@
 | 证书 | 内置 ACME 客户端：向 Let's Encrypt 等 CA 自动签发并续期证书（DNS-01 / TLS-ALPN-01 / HTTP-01），也可上传自有证书 |
 | 规则 | 重定向规则、请求/响应改写规则、托管改写（Managed Transforms）、缓存规则 |
 | 电子邮件 | SMTP 收信与转发路由（不落盘）：按地址 / `+tag` / `*` 兜底转发或丢弃，SRS 发件人改写与退信回溯，转发的信加本域名的 DKIM 签名，支持外发中继（submission 587/465） |
-| 分析 | 全机群的时间序列（分钟级 1 天、小时级 30 天）：请求数、流量、状态码、缓存命中、拦截数、协议版本，按节点、国家、主机名、路径拆分；重启不丢 |
+| 分析 | 全机群的时间序列（分钟级 1 天、小时级 30 天）：请求数、流量、状态码、缓存命中、拦截数、协议版本，按节点、国家、主机名、路径拆分；重启不丢。可选的网页分析：本站自带的脚本按天统计页面浏览，不用 Cookie |
 | WAF | 自定义规则、限速、托管规则集、人机验证（`js_challenge` / `managed_challenge`）、按 IP 威胁分的安全级别与 Under Attack 模式、自动防火墙、安全事件日志（全机群汇总）、规则共用的 IP 列表（`ip.src in $名字`） |
 | 回源规则 | 按表达式改写回源地址 / 端口 / 协议 / Host 头 / SNI |
 | Spectrum | 任意 TCP / UDP 端口转发，可选 PROXY protocol v1 |
@@ -197,6 +197,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `ai_bots_protection` | `disabled`(默认) / `block` | 拦截名单里的 AI 爬虫（403），见"AI 爬虫控制"（面板：域名 → 安全 → AI 爬虫） |
 | `ai_bots_scope` | `all`(默认) / `training` | 拦截和 robots.txt 条目管全部 AI 爬虫，还是只管收集训练数据的（自有设置） |
 | `is_robots_txt_managed` | `false`(默认) / `true` | 托管 robots.txt：在源站的文件后面追加 AI 爬虫的禁止条目，源站没有就生成一份 |
+| `web_analytics` | `off`(默认) / `on` | 网页分析：HTML 页面加一行本站自带的统计脚本，按天汇总页面浏览，见"网页分析（Web Analytics）"（面板：域名 → 分析 → 网页分析） |
 
 ### 规则表达式
 
@@ -414,6 +415,7 @@ TLS 1.3 下按访客客户端的偏好选：支持它的浏览器就用它，TLS
 | `/cdn-cgi/challenge-platform/widget.js`、`widget/ticket`、`widget/verify`、`siteverify` | 人机验证组件的脚本、出题、答题和后端校验（见“人机验证组件”） |
 | `/cdn-cgi/script_monitor/report` | 浏览器上报 CSP 违规的地址，只对开了 Page Shield 的域名记录（见"Page Shield 脚本监控"） |
 | `/cdn-cgi/scripts/email-decode.js`、`/cdn-cgi/l/email-protection` | 邮箱地址混淆的还原脚本，和没有脚本时混淆过的 mailto 链接打开的说明页（见"Scrape Shield"） |
+| `/cdn-cgi/scripts/web-analytics.js`、`/cdn-cgi/rum` | 网页分析的统计脚本，和浏览器发送统计的地址，只对开了网页分析的域名记录（见"网页分析（Web Analytics）"） |
 
 `fucf-trace` 的字段：前面是 Cloudflare 的键，含义相同——`fl`（`<dc>f<进程号>`）、`h`（主机名）、`ip`、`ts`、`visit_scheme`、`uag`、
 `colo`（节点的 `colo`，没设时取节点名去掉末尾数字后大写）、`dc`（节点的 `dc`，没设时取节点名末尾的数字，默认 1）、`http`（`http/1.0` / `http/1.1` / `http/2` / `http/3`）、
@@ -426,7 +428,7 @@ TLS 1.3 下按访客客户端的偏好选：支持它的浏览器就用它，TLS
 curl https://<任意接入的主机名>/cdn-cgi/fucf-trace      # 看请求落在哪个节点、节点看到的 IP / 协议 / 地区
 ```
 
-注意：源站自己如果也用到 `/cdn-cgi/` 路径（例如源站在 Cloudflare 后面时的邮箱保护脚本、质询脚本、RUM 上报），经本边缘访问时这些路径是 404（上表的 `/cdn-cgi/l/email-protection` 除外，它由本边缘应答）。
+注意：源站自己如果也用到 `/cdn-cgi/` 路径（例如源站在 Cloudflare 后面时的邮箱保护脚本、质询脚本、RUM 上报），经本边缘访问时这些路径是 404，或由本边缘自己应答（上表里的路径，如 `/cdn-cgi/l/email-protection` 和 `/cdn-cgi/rum`），都不会到源站。
 
 ## 节点限流与限速
 
@@ -1072,6 +1074,38 @@ curl -s -X PATCH $BASE/zones/$ZONE/settings/email_obfuscation -H "Authorization:
 - 页面自己的 `Content-Security-Policy` 不允许本站脚本时，还原脚本跑不了，访客看到的是 `[email protected]`。
 
 服务端排除（`server_side_exclude`）：页面里 `<!--sse-->` 和 `<!--/sse-->` 之间的内容（两行注释保留）不发给安全级别认为可疑的访客：`low` 时威胁分 80 及以上，`high` 时 25 及以上，其他级别 50 及以上。适用的页面和上限同邮箱混淆；因为在缓存之后裁剪，同一份缓存的页面按每个访客自己的分数裁。
+
+## 网页分析（Web Analytics）
+
+区域设置 `web_analytics`（`"on"` / `"off"`，默认关；面板：域名 → 分析 → 网页分析）：统计这个域名的页面浏览，不引第三方，不用 Cookie 和浏览器存储，不保存任何按访客的记录，只按天保存汇总。
+
+```
+GET    /zones/{id}/web_analytics            {"value", "script", "endpoint", "retention_days"}
+PATCH  /zones/{id}/web_analytics            {"value": "on"} 或 {"value": "off"}（PUT 相同；也可以用 /settings/web_analytics）
+GET    /zones/{id}/web_analytics/summary    ?since=&until=&limit=  一段日期的浏览量，按天和合计
+```
+
+- 开启后，这个域名对 `GET` 回 200 的 HTML 页面（源站、缓存或 Worker 的应答，压缩的也算）在最后一个 `</body>` 前加
+  `<script defer src="/cdn-cgi/scripts/web-analytics.js"></script>`；放的位置和邮箱混淆的还原脚本相同（注释、脚本里的 `</body>` 不算；没有 `</body>` 就放在最后），两者都开时紧跟在还原脚本后面，页面只解码、读一遍。
+  边缘自己生成的页面（错误页、人机验证页、等候室）、别的状态码和方法、暂停的区域、已经加载了这个脚本的页面、解码后超过 2 MiB 的页面都不加。缓存里存的是源站原样的页面，关掉立即生效。
+- 脚本由边缘自己提供，不加载别的东西。页面加载完（或访客在加载完之前离开）时，用 `navigator.sendBeacon` 向本主机名的 `/cdn-cgi/rum` 发一次：
+  `{"h": 主机名, "p": 路径, "r": 来源网站的主机名, "t": 加载毫秒数}`。查询串和片段从不发送；浏览器开了“请勿跟踪”（DNT）或 GPC 时什么也不发，带 `DNT: 1` 或 `Sec-GPC: 1` 的统计边缘也直接丢掉。
+- 统计地址谁都能 POST，所以收得少：只收 `POST`（否则 405）；没开网页分析或暂停的区域一律回 204、不读请求体（不暴露哪些域名开了）；
+  浏览器的 `Origin` 必须是同一个主机名、`Sec-Fetch-Site` 必须是 `same-origin`（否则 403）；每个地址每分钟最多 120 次，IPv6 按 /64 算（429，和 Page Shield 共用同一种限速器；同一个出口地址后面的大量访客会少算）；
+  请求体最多 2048 字节（413），类型 `text/plain` 或 `application/json`（415），只能有上面四个字段；`h` 必须是收到这条统计的主机名（403）；路径以 `/` 开头、最长 512 字节、不能在 `/cdn-cgi/` 下，加载时间最多 3600000 毫秒（400）。
+- 每条统计立刻加进这个域名当天（UTC，按收到它的节点的时钟）的计数：浏览量、路径、来源主机名、国家（按边缘的 GeoIP，不知道的记 `XX`）、设备类型（按 User-Agent 分成 desktop / mobile / tablet / other），
+  加载时间按 100、250、500、1000、2500、5000、10000、30000 毫秒和更长分桶。统计本身、访客 IP 和 User-Agent 都不保存。
+- 每个域名保留 90 天；每天最多 200 个路径、100 个来源主机名，之后的算“其他”；每个节点所有域名合计最多 100 万项。
+- 和 Page Shield 的脚本列表一样：每个节点在内存里计数，新增的部分随下一次节点报告发给其他节点（不管经过几跳只算一次），各节点相加，
+  每两分钟和退出时存到数据目录的 `web-analytics.json`。所以数据会晚几分钟，节点在两次报告之间重启会丢掉这段时间的计数；删除的域名下次保存时清掉。
+- `summary` 的 `since`、`until` 是 UTC 日期（如 `2026-01-31`，含两端），默认今天往前 7 天，一次最多 90 天；`limit` 是每个排行的长度（1–100，默认 10）。
+  返回总浏览量、加载时间（样本数、平均、p50 / p75 / p95 和各桶；分位数是所在桶的上限，即“不超过”）、每一天（没有浏览的天也列出，记 0）、路径 / 来源 / 国家 / 设备的排行和“其他”，来源另有 `none`（没有来源的浏览）。
+- API 令牌要 Web Analytics Read（读）/ Web Analytics Write（改设置），Analytics Read 不够；普通用户只能看自己的域名。
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/web_analytics -H "Authorization: Bearer $TOKEN" -d '{"value": "on"}'
+curl -s "$BASE/zones/$ZONE/web_analytics/summary?since=2026-01-01&until=2026-01-31" -H "Authorization: Bearer $TOKEN"
+```
 
 ## 泄露凭据检测
 

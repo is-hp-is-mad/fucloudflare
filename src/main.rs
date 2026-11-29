@@ -610,6 +610,8 @@ async fn main() -> anyhow::Result<()> {
             limits: Arc::new(limits::Limits::open_ephemeral()),
             page_shield: Default::default(),
             page_shield_path: args.data_dir.join("page-shield.json"),
+            web_analytics: Default::default(),
+            web_analytics_path: args.data_dir.join("web-analytics.json"),
         })
     } else {
         let t = Arc::new(Telemetry {
@@ -623,6 +625,8 @@ async fn main() -> anyhow::Result<()> {
             limits: Arc::new(limits::Limits::load(&args.data_dir.join("usage.json"))),
             page_shield: Arc::new(edge::pageshield::PageShield::load(&args.data_dir.join("page-shield.json"))),
             page_shield_path: args.data_dir.join("page-shield.json"),
+            web_analytics: Arc::new(edge::webanalytics::WebAnalytics::load(&args.data_dir.join("web-analytics.json"))),
+            web_analytics_path: args.data_dir.join("web-analytics.json"),
         });
         waf.load(&t.events_path);
         let t_exec = t.clone();
@@ -663,6 +667,7 @@ async fn main() -> anyhow::Result<()> {
     let _ = edge.d1.set(d1_store.clone());
     edge.stats = telemetry.stats.clone();
     edge.page_shield = telemetry.page_shield.clone();
+    edge.web_analytics = telemetry.web_analytics.clone();
     edge.limits = node_limits.clone();
     edge.gfw = gfw.clone();
     let _ = edge.node_name.set(fleet::self_name(&store, &args.edge_ips, args.node_name.as_deref()));
@@ -939,7 +944,10 @@ async fn main() -> anyhow::Result<()> {
     // what the nodes report is taken here and kept for the peers: every peer has the whole fleet's
     let reports = {
         let (store, ips, name) = (store.clone(), args.edge_ips.clone(), args.node_name.clone());
-        Arc::new(reports::Reports::new(edge.stats.clone(), waf.clone(), fleet.clone(), edge.rtt.clone(), edge.page_shield.clone(), move || fleet::self_name(&store, &ips, name.as_deref())))
+        Arc::new(
+            reports::Reports::new(edge.stats.clone(), waf.clone(), fleet.clone(), edge.rtt.clone(), edge.page_shield.clone(), move || fleet::self_name(&store, &ips, name.as_deref()))
+                .with_web_analytics(edge.web_analytics.clone()),
+        )
     };
     if !accel {
         reports.load(&telemetry.reports_path);
@@ -969,6 +977,7 @@ async fn main() -> anyhow::Result<()> {
     let sync = if !peer_targets.is_empty() {
         edge.stats.set_reporting();
         edge.page_shield.set_reporting();
+        edge.web_analytics.set_reporting();
         waf.set_reporting();
         let sync_polled = polled.clone().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let s = sync::PeerSync::new(
@@ -1224,6 +1233,9 @@ struct Telemetry {
     /// The scripts the zones' pages load (see edge::pageshield); an accelerate node keeps no file.
     page_shield: Arc<edge::pageshield::PageShield>,
     page_shield_path: PathBuf,
+    /// The zones' page views (see edge::webanalytics); an accelerate node keeps no file.
+    web_analytics: Arc<edge::webanalytics::WebAnalytics>,
+    web_analytics_path: PathBuf,
 }
 
 impl Telemetry {
@@ -1240,6 +1252,9 @@ impl Telemetry {
         }
         if let Err(e) = self.page_shield.save(&self.page_shield_path, &zones) {
             tracing::warn!("cannot save the Page Shield list to {}: {e}", self.page_shield_path.display());
+        }
+        if let Err(e) = self.web_analytics.save(&self.web_analytics_path, &zones) {
+            tracing::warn!("cannot save the Web Analytics counts to {}: {e}", self.web_analytics_path.display());
         }
         self.limits.save();
     }

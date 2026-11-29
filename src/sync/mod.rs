@@ -495,6 +495,7 @@ impl PeerSync {
             "blocks": self.edge.waf.take_blocks(),
             "rate": self.edge.waf.rate_report(),
             "scripts": self.edge.page_shield.take_outbox(),
+            "web_analytics": self.edge.web_analytics.take_outbox(),
         });
         Some((payload, Some((stats, events)), usage))
     }
@@ -534,6 +535,8 @@ impl PeerSync {
                 *self.pending_telemetry.lock().await = raw;
                 // the scripts it told go with the next report (crate::edge::pageshield)
                 self.edge.page_shield.restore_outbox(serde_json::from_value(payload["scripts"].take()).unwrap_or_default());
+                // and the page views it counted (crate::edge::webanalytics)
+                self.edge.web_analytics.restore_outbox(serde_json::from_value(payload["web_analytics"].take()).unwrap_or_default());
             }
         }
     }

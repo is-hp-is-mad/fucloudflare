@@ -286,7 +286,7 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 托管 `robots.txt`：开启时在源站的 `robots.txt` 后面追加 AI 爬虫的禁止条目（源站没有就生成一份）。
 - 测试：名单匹配、robots.txt 合并。
 
-### [ ] T24 Web Analytics
+### [x] T24 Web Analytics
 
 - 可选地往 HTML 里注入一个很小的统计脚本（自带，放在 `/cdn-cgi/` 下，不引第三方），收页面浏览、来源、路径、加载时间，不用 Cookie、不记 IP。
 - 面板里按天展示。数据按天汇总后丢掉明细。测试：注入位置、上报解析、汇总。
@@ -491,6 +491,14 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 区域设置 `ai_bots_protection`（disabled/block）、`ai_bots_scope`（all/training，自有）、`is_robots_txt_managed`；接口 `/zones/{id}/bot_management`（GET/PUT/PATCH，一次写入）和 `/bot_management/ai_crawlers`，令牌用 Zone Settings。拦截在 WAF 里自定义规则和 API Shield 之后（`skip` 可放行），403 + 安全事件 `ai_bots`，`/robots.txt` 不拦；规则字段 `fcf.bot.ai_crawler`、`fcf.bot.ai_crawler.purpose`。
 - 托管 robots.txt：照常走缓存和回源（去掉压缩、Range、条件头，HEAD 按 GET 取），源站内容一字节不改放前面，追加带起止标记的一段，源站已写的爬虫不重复、换行跟源站，404/410 生成一份，超过 500 KiB 原样发。
 - 没做：真实 IP 段（公开仓库只能用示例地址，建议把各家公布的网段导入 IP 列表再写规则）、`cf.verified_bot_category`；Cloudflare 是把自己的段放在源站内容前面，这里照任务写在后面；名单要有人对照各家文档的最新版再核一遍。
+
+### T24
+
+- 新文件 `src/edge/webanalytics.rs` 和 `src/edge/web-analytics.js`：区域设置 `web_analytics`（默认 off）开启后，GET 200 的 HTML 页面在最后一个 `</body>` 前加 `<script defer src="/cdn-cgi/scripts/web-analytics.js">`，和 Scrape Shield 的还原脚本共用一次 rewrite_page 解码（`scrape::rewrite_with`）；边缘自己生成的错误页、质询页、等候室不加，Worker 响应也加。
+- 浏览器用 sendBeacon 发到 `/cdn-cgi/rum`：最多 2048 字节，每 IP 每分钟 120 次（复用从 Page Shield 抽出来的 `pageshield::PerIpRate`），主机名必须和区域一致，尊重 DNT/GPC；只存按天汇总（路径、来源主机、国家、设备类、加载时间分桶），不存 IP、UA 和查询串，保留 90 天，每天最多 200 个路径、100 个来源。
+- 数据和 T16 一样在节点内存里，随 reports 同步，存 `web-analytics.json`，没有新增 store 集合；接口 `/zones/{id}/web_analytics`（GET/PATCH/PUT）和 `/web_analytics/summary`，令牌权限组 Web Analytics Read / Write（id 是自拟的）。面板在域名的分析页加了网页分析卡片（按天表格和排行表）。
+- 已有测试 `cdn_cgi_is_the_edge_itself` 里 `POST /cdn-cgi/rum` 的期望从 404 改成 204。
+- 拿不准：上报接口是公开的，限额内能伪造；同一 NAT 后的大量访客会被少算；滚动升级时老节点会丢掉这个设置和上报字段；解码后超过 2 MiB 的页面不加脚本；节点重启会丢还没上报的部分；天按收到上报的节点 UTC 算；区域自己的 CSP 不允许同源脚本时统计不到。
 
 ## 5. 部署（通过 Komari）
 

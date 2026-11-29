@@ -263,6 +263,8 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/page_shield", get(get_page_shield).patch(patch_page_shield).put(patch_page_shield))
         .route("/zones/{zone_id}/page_shield/scripts", get(list_page_shield_scripts))
         .route("/zones/{zone_id}/page_shield/scripts/{script_id}", get(get_page_shield_script))
+        .route("/zones/{zone_id}/web_analytics", get(get_web_analytics).patch(patch_web_analytics).put(patch_web_analytics))
+        .route("/zones/{zone_id}/web_analytics/summary", get(web_analytics_summary))
         .route("/zones/{zone_id}/leaked-credential-checks", get(get_leaked_credential_checks).post(set_leaked_credential_checks).patch(set_leaked_credential_checks))
         .route("/zones/{zone_id}/managed_headers", get(get_managed_headers).patch(patch_managed_headers).delete(delete_managed_headers))
         .route("/zones/{zone_id}/bot_management", get(get_bot_management).put(set_bot_management).patch(set_bot_management))
@@ -3380,6 +3382,8 @@ struct TelemetryPush {
     rate: Vec<crate::edge::fleetrate::RateCount>,
     #[serde(default, deserialize_with = "crate::edge::pageshield::lenient")]
     scripts: Vec<crate::edge::pageshield::ScriptSeen>,
+    #[serde(default, deserialize_with = "crate::edge::webanalytics::lenient")]
+    web_analytics: Vec<crate::edge::webanalytics::DayReport>,
 }
 
 #[derive(Deserialize)]
@@ -3447,6 +3451,7 @@ async fn replication_sync_push(State(st): St, headers: axum::http::HeaderMap, by
                     blocks: tele.blocks,
                     rate: tele.rate,
                     scripts: tele.scripts,
+                    web_analytics: tele.web_analytics,
                 },
                 true,
             );
@@ -3585,6 +3590,7 @@ async fn replication_report(State(st): St, bytes: Bytes) -> ApiResult {
             blocks: Default::default(),
             rate: Default::default(),
             scripts: Default::default(),
+            web_analytics: Default::default(),
         },
         true,
     );
@@ -3637,6 +3643,26 @@ async fn list_page_shield_scripts(State(st): St, Path(zone_id): Path<String>, Qu
 async fn get_page_shield_script(State(st): St, Path((zone_id, script_id)): Path<(String, String)>) -> ApiResult {
     st.store.get_zone(&zone_id)?;
     ok(crate::edge::pageshield::script(&st.edge.page_shield, &zone_id, &script_id).ok_or(StoreError::NotFound)?)
+}
+
+/// A zone's Web Analytics setting (crate::edge::webanalytics).
+async fn get_web_analytics(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
+    ok(crate::edge::webanalytics::view(&st.store.get_zone(&zone_id)?.settings))
+}
+
+/// Turn it on or off: `{"value": "on"}`, as `/settings/web_analytics` takes it.
+async fn patch_web_analytics(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    st.store.get_zone(&zone_id)?;
+    let value = crate::edge::webanalytics::patch(&body::<Value>(&bytes)?)?;
+    let zone = st.store.update_setting_async(&zone_id, "web_analytics", json!(value)).await?;
+    ok(crate::edge::webanalytics::view(&zone.settings))
+}
+
+/// The zone's page views per day and their top lists, as the fleet's reports reached this node.
+async fn web_analytics_summary(State(st): St, Path(zone_id): Path<String>, Query(q): Params) -> ApiResult {
+    st.store.get_zone(&zone_id)?;
+    let today = crate::edge::webanalytics::day_of(crate::edge::stats::now_secs());
+    ok(crate::edge::webanalytics::summary(&st.edge.web_analytics, &zone_id, &q, today).map_err(bad)?)
 }
 
 /// A zone's leaked credential checks (crate::edge::credcheck), and the size
@@ -4409,6 +4435,100 @@ mod tests {
         assert_eq!(sc, StatusCode::BAD_REQUEST);
         let (sc, _) = call(&mut app, "GET", "/client/v4/zones/0123456789abcdef0123456789abcdef/page_shield/scripts", vec![]).await;
         assert_eq!(sc, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn web_analytics_is_turned_on_through_the_api_and_its_summary_is_per_zone_owner_and_token() {
+        use crate::edge::webanalytics::{date, day_of, Beacon};
+        let dir = std::env::temp_dir().join(format!("fucf-api-wa-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        for (email, role) in [("admin@example.com", Role::Admin), ("alice@example.com", Role::Editor), ("bob@example.com", Role::Editor)] {
+            st.accounts.create_user(email, role, Some("strong-pass-123"), email, &Client::default()).unwrap();
+        }
+        let session = |email: &str| match st.accounts.login(email, "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let zone = st.store.create_zone("example.com").unwrap().id;
+        let other = st.store.create_zone("example.net").unwrap().id;
+        give(&st, &zone, "alice@example.com").await;
+        let (admin, alice, bob) = (session("admin@example.com"), session("alice@example.com"), session("bob@example.com"));
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let mut ask = async |bearer: &str, method: &str, path: &str, body: &[u8]| {
+            let (sc, _, b) = call_raw(&mut app, method, &format!("/client/v4{path}"), vec![("authorization", bearer), ("content-type", "application/json")], body.to_vec()).await;
+            (sc, b)
+        };
+        let base = format!("/zones/{zone}/web_analytics");
+
+        let (sc, b) = ask(&alice, "GET", &base, b"").await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(json_of(&b)["result"]["value"], "off", "off by default");
+        assert_eq!(json_of(&b)["result"]["endpoint"], "/cdn-cgi/rum");
+        let (sc, b) = ask(&alice, "PATCH", &base, br#"{"value": "on"}"#).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["result"]["value"], "on");
+        assert_eq!(st.store.get_zone(&zone).unwrap().settings.web_analytics, "on", "kept as a zone setting");
+        assert_eq!(st.store.get_zone(&other).unwrap().settings.web_analytics, "off", "the other zone is untouched");
+        for bad in [&br#"{"value": true}"#[..], br#"{"value": "ON"}"#, br#"{"enabled": true}"#, br#"{}"#, b"[]", b"not json"] {
+            let (sc, _) = ask(&alice, "PATCH", &base, bad).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(bad));
+        }
+        let (sc, _) = ask(&alice, "PATCH", &format!("/zones/{zone}/settings/web_analytics"), br#"{"value": "maybe"}"#).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "the generic path checks it too");
+        assert_eq!(st.store.get_zone(&zone).unwrap().settings.web_analytics, "on", "a refused change changes nothing");
+
+        // what the fleet counted, as it reached this node
+        let now = crate::edge::stats::now_secs();
+        let view = |path: &str| Beacon { path: path.into(), referrer: "search.example.net".into(), load_ms: Some(300) };
+        st.edge.web_analytics.record_at(&zone, &view("/"), "desktop", "JP", now);
+        st.edge.web_analytics.record_at(&zone, &view("/a"), "mobile", "JP", now);
+        st.edge.web_analytics.record_at(&other, &view("/elsewhere"), "desktop", "DE", now);
+        let (sc, b) = ask(&alice, "GET", &format!("{base}/summary"), b"").await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let s = json_of(&b)["result"].clone();
+        assert_eq!((s["views"].clone(), s["until"].clone()), (json!(2), json!(date(day_of(now)))), "only this zone's");
+        assert_eq!(s["days"].as_array().unwrap().len(), 7);
+        assert_eq!(s["referrers"]["top"][0], json!({ "value": "search.example.net", "views": 2 }));
+        let one_day = date(day_of(now));
+        let (sc, b) = ask(&alice, "GET", &format!("{base}/summary?since={one_day}&until={one_day}&limit=1"), b"").await;
+        assert_eq!((sc, json_of(&b)["result"]["paths"]["other"].clone()), (StatusCode::OK, json!(1)));
+        for bad in ["since=yesterday", "until=2027-02-30", "limit=0", "zone=x", "since=2020-01-01&until=2027-01-01"] {
+            let (sc, _) = ask(&alice, "GET", &format!("{base}/summary?{bad}"), b"").await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        // another user sees neither the zone nor its counts; an unknown zone is not there
+        for (method, path) in [("GET", base.clone()), ("PATCH", base.clone()), ("GET", format!("{base}/summary"))] {
+            let (sc, _) = ask(&bob, method, &path, br#"{"value": "off"}"#).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        let (sc, _) = ask(&admin, "GET", "/zones/0123456789abcdef0123456789abcdef/web_analytics/summary", b"").await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        // tokens: Web Analytics Read reads, Write turns it off; Analytics Read is not enough; one zone is not another
+        let mut token = async |group: &str| {
+            let spec = json!({
+                "name": group,
+                "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.zone.{zone}"): "*" }, "permission_groups": [{ "name": group }] }],
+            });
+            let (sc, b) = ask(&admin, "POST", "/user/tokens", spec.to_string().as_bytes()).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap())
+        };
+        let analytics = token("Analytics Read").await;
+        let read = token("Web Analytics Read").await;
+        let write = token("Web Analytics Write").await;
+        let off = br#"{"value": "off"}"#;
+        assert_eq!(ask(&analytics, "GET", &format!("{base}/summary"), b"").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&read, "GET", &format!("{base}/summary"), b"").await.0, StatusCode::OK);
+        assert_eq!(ask(&read, "GET", &base, b"").await.0, StatusCode::OK);
+        assert_eq!(ask(&read, "PATCH", &base, off).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&write, "GET", &format!("/zones/{other}/web_analytics/summary"), b"").await.0, StatusCode::FORBIDDEN, "another zone");
+        assert_eq!(ask(&write, "PATCH", &base, off).await.0, StatusCode::OK);
+        assert_eq!(st.store.get_zone(&zone).unwrap().settings.web_analytics, "off");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -13,6 +13,8 @@
 //! - `/cdn-cgi/script_monitor/report`: the zone's CSP reports, see [`super::pageshield`];
 //! - `/cdn-cgi/scripts/email-decode.js` and `/cdn-cgi/l/email-protection`:
 //!   what puts hidden addresses back, see [`super::scrape`];
+//! - `/cdn-cgi/scripts/web-analytics.js` and `/cdn-cgi/rum`: the zone's page
+//!   view beacon and where it goes, see [`super::webanalytics`];
 //! - anything else: 404.
 
 use super::{full, warp, Body, Edge, EdgeError, TlsInfo};
@@ -66,6 +68,11 @@ impl Edge {
             let (edge, host) = (self.clone(), host.to_string());
             return Ok(super::pageshield::serve(edge, ip, req, host).await);
         }
+        if super::webanalytics::handles_beacon(endpoint) {
+            // the page views of a zone's pages (see `super::webanalytics`)
+            let (edge, host) = (self.clone(), host.to_string());
+            return Ok(super::webanalytics::serve(edge, ip, req, host).await);
+        }
         if endpoint == "challenge-platform/fcf.js" {
             // the script put into the site's pages (see `super::with_script`)
             return Ok(super::challenge::injected_script());
@@ -90,6 +97,7 @@ impl Edge {
             ("limit", Some(_)) if !internal && self.limits.state() == State::Limited => limits::bare_notice(),
             ("limit", Some(asset)) => limits::asset(asset).ok_or_else(not_found)?,
             _ if super::scrape::handles(endpoint) => super::scrape::serve(endpoint),
+            _ if super::webanalytics::handles_script(endpoint) => super::webanalytics::script(),
             _ => return Err(not_found()),
         };
         if !internal {

@@ -249,8 +249,21 @@ impl Pages {
     }
 
     /// The page rewritten, with keys of the system's randomness; nothing
-    /// when there was nothing to change or the page is too large.
+    /// when there was nothing to change or the page is too large. The edge
+    /// itself always goes through [`Pages::rewrite_with`]; this is the
+    /// tests' short form.
+    #[cfg(test)]
     pub fn rewrite(self, page: &[u8]) -> Option<Vec<u8>> {
+        self.rewrite_with(page, &[])
+    }
+
+    /// The page rewritten, with keys of the system's randomness and the
+    /// script tags `extra` put where the decoder would go (see
+    /// [`rewrite_with`]) whether or not anything else changed: the Web
+    /// Analytics beacon (crate::edge::webanalytics) is placed by the same
+    /// reading of the page. Nothing when there was nothing to change and no
+    /// tag to put in, or the page is too large.
+    pub fn rewrite_with(self, page: &[u8], extra: &[&str]) -> Option<Vec<u8>> {
         use ring::rand::SecureRandom;
         let mut pool = [0u8; 64];
         // without randomness the keys are still keys (this is no secret, only a chore for collectors)
@@ -261,7 +274,7 @@ impl Pages {
             n += 1;
             if k == 0 { 0x5a } else { k }
         };
-        rewrite(page, self, &mut key)
+        rewrite_with(page, self, extra, &mut key)
     }
 }
 
@@ -540,10 +553,21 @@ fn hidden_href(raw: &[u8], key: u8) -> Option<String> {
     Some(format!("{PROTECTED_PATH}#{}", encode(to.as_bytes(), key)))
 }
 
-/// The page as [`Pages`] says, `key` giving the key of each address;
-/// nothing when nothing changed or the page is over [`MAX_PAGE`].
+/// [`rewrite_with`] without tags of its own, for the tests.
+#[cfg(test)]
 pub fn rewrite(page: &[u8], pages: Pages, key: &mut dyn FnMut() -> u8) -> Option<Vec<u8>> {
-    if page.len() > MAX_PAGE || !(pages.obfuscate || pages.exclude) {
+    rewrite_with(page, pages, &[], key)
+}
+
+/// The page as [`Pages`] says, `key` giving the key of each address, with
+/// the tags `extra` put in after the decoder (if any), at the place the
+/// decoder takes: before the last `</body>` of the markup (not
+/// one in a comment, a script or an opaque element), else before a token
+/// that runs to the end of the page or an opaque element never closed, else
+/// at the end. Nothing when the page is over [`MAX_PAGE`], or when there was
+/// nothing to change and no tag to put in.
+pub fn rewrite_with(page: &[u8], pages: Pages, extra: &[&str], key: &mut dyn FnMut() -> u8) -> Option<Vec<u8>> {
+    if page.len() > MAX_PAGE || !(pages.obfuscate || pages.exclude || !extra.is_empty()) {
         return None;
     }
     let mut w = Writer { out: Vec::with_capacity(page.len() + 1024), dropping: false, hidden: false, cut: false };
@@ -654,12 +678,13 @@ pub fn rewrite(page: &[u8], pages: Pages, key: &mut dyn FnMut() -> u8) -> Option
         }
     }
     w.text(&page[text..], pages.obfuscate && !email_off && opaque.is_empty(), key);
-    if w.hidden {
+    if w.hidden || !extra.is_empty() {
         let open = (!opaque.is_empty()).then_some(opaque_from);
         let at = [body_end, tail, open].into_iter().flatten().min().unwrap_or(w.out.len());
-        w.out.splice(at..at, DECODER_TAG.bytes());
+        let tags: Vec<u8> = w.hidden.then_some(DECODER_TAG).into_iter().chain(extra.iter().copied()).flat_map(str::bytes).collect();
+        w.out.splice(at..at, tags);
     }
-    (w.hidden || w.cut).then_some(w.out)
+    (w.hidden || w.cut || !extra.is_empty()).then_some(w.out)
 }
 
 struct Writer {

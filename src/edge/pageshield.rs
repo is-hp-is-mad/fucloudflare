@@ -568,6 +568,41 @@ struct Clients {
     counts: HashMap<IpAddr, u32>,
 }
 
+/// How often each address (an IPv6 /64) may post to a public endpoint of
+/// the edge, per window of [`RATE_WINDOW`] seconds: Page Shield's reports,
+/// and the Web Analytics beacons (crate::edge::webanalytics). Addresses
+/// are held in memory for the current window only, never written anywhere.
+#[derive(Default)]
+pub struct PerIpRate {
+    clients: Mutex<Clients>,
+}
+
+impl PerIpRate {
+    /// May `ip` post another time now, with at most `limit` posts a window?
+    pub fn allow(&self, ip: IpAddr, now: u64, limit: u32) -> bool {
+        let key = client_key(ip);
+        let window = now / RATE_WINDOW;
+        let mut c = self.clients.lock().unwrap();
+        if c.window != window {
+            c.window = window;
+            c.counts.clear();
+        }
+        let full = c.counts.len() >= MAX_CLIENTS;
+        match c.counts.get_mut(&key) {
+            Some(n) if *n >= limit => false,
+            Some(n) => {
+                *n += 1;
+                true
+            }
+            None if full => false,
+            None => {
+                c.counts.insert(key, 1);
+                true
+            }
+        }
+    }
+}
+
 /// An address as the rate counts it: IPv6 by its /64 (one host has many).
 fn client_key(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
@@ -585,7 +620,7 @@ pub struct PageShield {
     reporting: AtomicBool,
     /// Written to disk (see [`PageShield::load`]); an accelerate node's is not.
     persist: bool,
-    clients: Mutex<Clients>,
+    clients: PerIpRate,
 }
 
 impl PageShield {
@@ -635,26 +670,7 @@ impl PageShield {
 
     /// May `ip` post another report now?
     pub fn allow(&self, ip: IpAddr, now: u64) -> bool {
-        let key = client_key(ip);
-        let window = now / RATE_WINDOW;
-        let mut c = self.clients.lock().unwrap();
-        if c.window != window {
-            c.window = window;
-            c.counts.clear();
-        }
-        let full = c.counts.len() >= MAX_CLIENTS;
-        match c.counts.get_mut(&key) {
-            Some(n) if *n >= RATE_PER_IP => false,
-            Some(n) => {
-                *n += 1;
-                true
-            }
-            None if full => false,
-            None => {
-                c.counts.insert(key, 1);
-                true
-            }
-        }
+        self.clients.allow(ip, now, RATE_PER_IP)
     }
 
     /// A visitor's page loaded `url` (a URL as [`script_url`] keeps it).
@@ -1264,7 +1280,7 @@ mod tests {
         assert!(!shield.allow("203.0.113.1".parse().unwrap(), NOW), "full: new addresses wait for the next window");
         assert!(shield.allow(host(0), NOW), "the ones counted go on");
         assert!(shield.allow("203.0.113.1".parse().unwrap(), NOW + RATE_WINDOW));
-        assert_eq!(shield.clients.lock().unwrap().counts.len(), 1);
+        assert_eq!(shield.clients.clients.lock().unwrap().counts.len(), 1);
     }
 
     #[test]

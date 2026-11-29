@@ -58,6 +58,10 @@ pub struct Report {
     /// when there are none.
     #[serde(default, deserialize_with = "crate::edge::pageshield::lenient", skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<crate::edge::pageshield::ScriptSeen>,
+    /// The page views of the zones it counted since its report before (see
+    /// crate::edge::webanalytics), taken and left out as `scripts` are.
+    #[serde(default, deserialize_with = "crate::edge::webanalytics::lenient", skip_serializing_if = "Vec::is_empty")]
+    pub web_analytics: Vec<crate::edge::webanalytics::DayReport>,
 }
 
 struct Kept {
@@ -81,6 +85,8 @@ pub struct Reports {
     fleet: Arc<Fleet>,
     rtt: Arc<crate::rtt::Rtt>,
     page_shield: Arc<crate::edge::pageshield::PageShield>,
+    /// Where the page views the peers tell go (see [`Reports::with_web_analytics`]).
+    web_analytics: Arc<crate::edge::webanalytics::WebAnalytics>,
     /// The name of this node: its own reports come back from the peers.
     me: Box<dyn Fn() -> String + Send + Sync>,
     /// One run of this process: a peer that knew another one starts over.
@@ -106,11 +112,19 @@ impl Reports {
             fleet,
             rtt,
             page_shield,
+            web_analytics: Arc::default(),
             me: Box::new(me),
             epoch: uuid::Uuid::new_v4().simple().to_string(),
             floor: AtomicU64::new(now_secs()),
             log: Mutex::default(),
         }
+    }
+
+    /// Add the page views the peers tell to `web_analytics` (by default they
+    /// go to a table nobody reads).
+    pub fn with_web_analytics(mut self, web_analytics: Arc<crate::edge::webanalytics::WebAnalytics>) -> Reports {
+        self.web_analytics = web_analytics;
+        self
     }
 
     /// Bring back the marks written by [`Reports::save`]: with them, what the
@@ -165,6 +179,7 @@ impl Reports {
         self.waf.absorb_blocks(&report.blocks);
         self.waf.absorb_rate(&(self.me)(), &report.node, &report.rate);
         self.page_shield.absorb(&report.scripts);
+        self.web_analytics.absorb(&report.web_analytics);
         if latest && now.saturating_sub(report.at) < LIVE_SECS {
             self.fleet.heard(&report.node, &report.version, &report.build, &report.role);
             if let Some(usage) = report.usage.clone() {
@@ -247,15 +262,18 @@ mod tests {
         fleet: Arc<Fleet>,
         waf: Arc<Waf>,
         page_shield: Arc<crate::edge::pageshield::PageShield>,
+        web_analytics: Arc<crate::edge::webanalytics::WebAnalytics>,
         reports: Reports,
     }
 
     fn node(name: &'static str) -> Node {
         let (stats, fleet, waf) = (Arc::new(Stats::default()), Arc::new(Fleet::default()), Arc::new(Waf::new()));
         let page_shield = Arc::new(crate::edge::pageshield::PageShield::default());
-        let reports = Reports::new(stats.clone(), waf.clone(), fleet.clone(), Arc::default(), page_shield.clone(), move || name.to_string());
+        let web_analytics = Arc::new(crate::edge::webanalytics::WebAnalytics::default());
+        let reports = Reports::new(stats.clone(), waf.clone(), fleet.clone(), Arc::default(), page_shield.clone(), move || name.to_string())
+            .with_web_analytics(web_analytics.clone());
         reports.floor.store(0, Ordering::Relaxed);
-        Node { stats, fleet, waf, page_shield, reports }
+        Node { stats, fleet, waf, page_shield, web_analytics, reports }
     }
 
     /// A report of `node` made `ago` seconds ago: `n` requests for zone "z".
@@ -376,6 +394,37 @@ mod tests {
         // a list of another shape does not fail the report
         let mut odd = serde_json::to_value(report("y", "run", 0, 2, 0)).unwrap();
         odd["scripts"] = json!({ "z": "a later shape" });
+        let delta = DomainDelta { domain: "reports".into(), epoch: "e".into(), from_rev: 0, to_rev: 1, full_resync: true, payload: json!({ "reports": [odd] }) };
+        assert!(c.reports.merge_delta(&delta, &HlcClock::default()).unwrap());
+    }
+
+    #[test]
+    fn the_page_views_a_node_counted_reach_every_peer_once_and_an_empty_list_is_not_sent() {
+        use crate::edge::webanalytics::{day_of, Beacon, DayReport};
+        let (a, b, c) = (node("a"), node("b"), node("c"));
+        let (mut b_from_a, mut c_from_b, mut a_from_c) = <((String, u64), (String, u64), (String, u64))>::default();
+        let at = now_secs();
+        a.web_analytics.set_reporting();
+        a.web_analytics.record_at("z", &Beacon { path: "/".into(), referrer: String::new(), load_ms: Some(120) }, "desktop", "JP", at);
+        let told = a.web_analytics.take_outbox();
+        assert_eq!(told.len(), 1);
+        assert!(a.reports.own(Report { node: "a".into(), web_analytics: told.clone(), ..report("", "run", 0, 1, 0) }));
+        assert!(fetch(&b, &a, &mut b_from_a) && fetch(&c, &b, &mut c_from_b));
+        let views = |n: &Node| n.web_analytics.days("z", 0, u32::MAX).first().map_or(0, |(_, d)| d.views);
+        assert_eq!((views(&a), views(&b), views(&c)), (1, 1, 1), "a counted its own as they came, the peers once each");
+        assert!(!fetch(&a, &c, &mut a_from_c), "its own report, back from c");
+        assert_eq!(views(&a), 1);
+        // x's report comes by two ways: counted once
+        let x = vec![DayReport { zone: "z".into(), day: day_of(at), data: told[0].data.clone() }];
+        assert!(b.reports.take(Report { web_analytics: x.clone(), ..report("x", "run", 0, 1, 0) }, false));
+        assert!(c.reports.take(Report { web_analytics: x, ..report("x", "run", 0, 1, 0) }, false));
+        let mut b_from_c = Default::default();
+        fetch(&b, &c, &mut b_from_c);
+        assert_eq!(views(&b), 2);
+        assert!(serde_json::to_value(report("x", "run", 9, 1, 0)).unwrap().get("web_analytics").is_none(), "no views, no field");
+        // a list of another shape does not fail the report
+        let mut odd = serde_json::to_value(report("y", "run", 0, 2, 0)).unwrap();
+        odd["web_analytics"] = json!({ "z": "a later shape" });
         let delta = DomainDelta { domain: "reports".into(), epoch: "e".into(), from_rev: 0, to_rev: 1, full_resync: true, payload: json!({ "reports": [odd] }) };
         assert!(c.reports.merge_delta(&delta, &HlcClock::default()).unwrap());
     }

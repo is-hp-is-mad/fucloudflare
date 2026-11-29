@@ -1730,7 +1730,8 @@ async fn cdn_cgi_is_the_edge_itself() {
     for path in ["/cdn-cgi", "/cdn-cgi/", "/cdn-cgi/trace", "/cdn-cgi/fucf-trace/more", "/cdn-cgi/fucf-warped", "/cdn-cgi/limit", "/cdn-cgi/limit/nothing.css", "/cdn-cgi/l/email-protection/x", "/cdn-cgi/scripts/5c5dd728/cloudflare-static/email-decode.min.js"] {
         assert_eq!(get(&env, "example.com", path).await.status, 404, "{path}");
     }
-    assert_eq!(send(&env, "POST", "www.example.com", "/cdn-cgi/rum", "", "payload").await.status, 404);
+    // Web Analytics' beacon endpoint is the edge's too: for a zone without it, an empty 204
+    assert_eq!(send(&env, "POST", "www.example.com", "/cdn-cgi/rum", "", "payload").await.status, 204);
     assert_eq!(hits(), 0, "the origin saw none of this");
     // ... while a path that merely looks alike is the origin's
     env.store.delete_item::<FirewallRule>(&env.zone, &env.store.items::<FirewallRule>(&env.zone).unwrap()[0].meta.id).unwrap();
@@ -3760,4 +3761,90 @@ async fn the_managed_robots_txt_keeps_the_origins_file_and_adds_the_ai_crawlers_
     env.store.update_setting(&env.zone, "is_robots_txt_managed", json!(false)).unwrap();
     assert_eq!(get(&env, "www.example.com", "/robots.txt").await.status, 404);
     assert!(!get(&env, "example.com", "/robots.txt").await.body.contains("# BEGIN"));
+}
+
+#[tokio::test]
+async fn web_analytics_puts_its_beacon_into_the_zones_pages_and_counts_what_the_beacons_tell() {
+    use crate::edge::webanalytics::{self, TAG};
+    let env = setup().await;
+    let views = |env: &Env| env.edge.web_analytics.days(&env.zone, 0, u32::MAX).iter().map(|(_, d)| d.views).sum::<u64>();
+    let beacon = |host: &str, path: &str| json!({ "h": host, "p": path, "r": "search.example.net", "t": 640 }).to_string();
+    let post = |extra: &'static str, body: String| {
+        let env = &env;
+        async move { send(env, "POST", "www.example.com", "/cdn-cgi/rum", &format!("Content-Type: text/plain;charset=UTF-8\r\n{extra}"), &body).await }
+    };
+    assert!(!get(&env, "example.com", "/page.html").await.body.contains(TAG), "off by default");
+    // a zone without it takes nothing, and says nothing about it
+    assert_eq!(post("", beacon("www.example.com", "/")).await.status, 204);
+    assert_eq!(views(&env), 0);
+
+    env.store.update_setting(&env.zone, "web_analytics", json!("on")).unwrap();
+    // before the last </body>, beside the fcf script in the head; compressed pages too
+    for path in ["/page.html", "/gz/page.html", "/zs/page.html"] {
+        let r = get(&env, "example.com", path).await;
+        assert_eq!(r.status, 200, "{path}");
+        assert!(r.body.ends_with(&format!("hello{TAG}</body></html>")), "{path}: {}", r.body);
+        assert!(r.body.contains(&format!("<title>t</title>{}</HEAD>", super::SCRIPT_TAG)), "{path}: {}", r.body);
+        assert_eq!(r.body.matches(TAG).count(), 1);
+        assert_eq!(r.header("content-length"), Some(r.body.len().to_string().as_str()), "{}", r.head);
+    }
+    // no </body>: at the end
+    assert!(get(&env, "example.com", "/csp.html").await.body.ends_with(&format!("<p>csp</p>{TAG}")));
+    // with Scrape Shield: after its decoder, read once; the cache keeps the origin's page
+    env.store.update_setting(&env.zone, "email_obfuscation", json!("on")).unwrap();
+    for label in ["MISS", "HIT"] {
+        let r = get(&env, "example.com", "/contact.html").await;
+        assert_eq!(r.header("fcf-cache-status"), Some(label));
+        assert!(r.body.ends_with(&format!("<script src=\"/cdn-cgi/scripts/email-decode.js\" defer></script>{TAG}</body></html>")), "{}", r.body);
+    }
+    env.store.update_setting(&env.zone, "email_obfuscation", json!("off")).unwrap();
+    let r = get(&env, "example.com", "/contact.html").await;
+    assert!(r.body.ends_with(&format!("<!--email_off-->off@example.com<!--/email_off-->{TAG}</body></html>")), "{}", r.body);
+    // not into what is no page, not into other methods' answers, not into a paused zone's
+    assert!(!get(&env, "example.com", "/hello").await.body.contains(TAG));
+    assert!(!send(&env, "POST", "example.com", "/page.html", "", "").await.body.contains(TAG));
+    env.store.set_zone_paused(&env.zone, true).unwrap();
+    assert!(!get(&env, "example.com", "/page.html").await.body.contains(TAG), "a paused zone");
+    assert_eq!(post("", beacon("www.example.com", "/")).await.status, 204);
+    assert_eq!(views(&env), 0, "nor are its beacons taken");
+    env.store.set_zone_paused(&env.zone, false).unwrap();
+
+    // the script, for any host
+    let r = get(&env, "nope.example.net", "/cdn-cgi/scripts/web-analytics.js").await;
+    assert_eq!((r.status, r.header("content-type")), (200, Some("application/javascript; charset=utf-8")), "{}", r.head);
+    assert!(r.body.contains("sendBeacon") && r.body.contains("/cdn-cgi/rum"), "{}", r.body);
+
+    // a beacon is counted, with its query left out
+    assert_eq!(post("", beacon("www.example.com", "/blog/post?utm=x")).await.status, 204);
+    assert_eq!(post("Origin: https://www.example.com\r\nSec-Fetch-Site: same-origin\r\n", beacon("www.example.com", "/")).await.status, 204);
+    let day = env.edge.web_analytics.days(&env.zone, 0, u32::MAX).remove(0).1;
+    assert_eq!(day.views, 2);
+    assert_eq!(day.paths.keys().cloned().collect::<Vec<_>>(), vec!["/".to_string(), "/blog/post".to_string()]);
+    assert_eq!(day.countries.keys().cloned().collect::<Vec<_>>(), vec![webanalytics::UNKNOWN_COUNTRY.to_string()], "no GeoIP here");
+    assert_eq!(day.load.iter().sum::<u64>(), 2);
+
+    // what the endpoint refuses, or drops
+    assert_eq!(get(&env, "www.example.com", "/cdn-cgi/rum").await.status, 405);
+    assert_eq!(post("", beacon("example.com", "/")).await.status, 403, "a page of another host");
+    assert_eq!(post("Origin: https://evil.example.net\r\n", beacon("www.example.com", "/")).await.status, 403);
+    assert_eq!(post("Sec-Fetch-Site: cross-site\r\n", beacon("www.example.com", "/")).await.status, 403);
+    assert_eq!(post("", "{not json".to_string()).await.status, 400);
+    assert_eq!(post("", beacon("www.example.com", "/cdn-cgi/rum")).await.status, 400);
+    assert_eq!(post("DNT: 1\r\n", beacon("www.example.com", "/")).await.status, 204);
+    assert_eq!(post("Sec-GPC: 1\r\n", beacon("www.example.com", "/")).await.status, 204);
+    let r = send(&env, "POST", "www.example.com", "/cdn-cgi/rum", "Content-Type: application/x-www-form-urlencoded\r\n", &beacon("www.example.com", "/")).await;
+    assert_eq!(r.status, 415);
+    let big = format!("POST /cdn-cgi/rum HTTP/1.1\r\nHost: www.example.com\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{{", webanalytics::MAX_BODY + 1);
+    assert_eq!(exchange(TcpStream::connect(("127.0.0.1", env.port)).await.unwrap(), big).await.status, 413);
+    assert_eq!(views(&env), 2, "none of these was counted");
+    // past the rate of one address
+    let minute = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 60;
+    let before = minute();
+    while env.edge.web_analytics.allow("127.0.0.1".parse().unwrap(), before * 60) {}
+    let status = post("", beacon("www.example.com", "/")).await.status;
+    assert!(status == 429 || minute() != before, "{status}: only a new minute lets it in");
+    if status == 429 {
+        assert_eq!(views(&env), 2);
+    }
+    assert!(env.store.update_setting(&env.zone, "web_analytics", json!(true)).is_err());
 }

@@ -1102,7 +1102,7 @@ const ZONE = {
     return { sub: "最近 24 小时，所有节点合计。", body:
       `<div class="tiles">${tile("请求数", num(a.requests), "边缘收到的全部请求", "", "chart")}${tile("流量", bytes(a.bytes), "发给访客的响应体", "", "data")}${tile("缓存命中", num(a.cached), a.requests ? (a.cached / a.requests * 100).toFixed(1) + "% 的请求" : "还没有请求", "", "bolt")}${tile("已拦截", num(a.threats), "防火墙、限速与 WAF", "", "shield")}</div>
       <div class="grid2">${card("状态码分布", "", `<div class="cb">${segBar([{ label: "2xx 成功", value: a.status_2xx, c: "--s1" }, { label: "3xx 跳转", value: a.status_3xx, c: "--s2" }, { label: "4xx 客户端错误", value: a.status_4xx, c: "--s3" }, { label: "5xx 服务端错误", value: a.status_5xx, c: "--s4" }], "状态码分布")}</div>`)}
-      ${card("协议分布", "", `<div class="cb">${segBar([{ label: "HTTP/1.1", value: a.http1, c: "--s1" }, { label: "HTTP/2", value: a.http2, c: "--s2" }, { label: "HTTP/3", value: a.http3, c: "--s3" }], "协议分布")}</div>`)}</div>` +
+      ${card("协议分布", "", `<div class="cb">${segBar([{ label: "HTTP/1.1", value: a.http1, c: "--s1" }, { label: "HTTP/2", value: a.http2, c: "--s2" }, { label: "HTTP/3", value: a.http3, c: "--s3" }], "协议分布")}</div>`)}</div>` + await webAnalyticsCard(z) +
       card(`最近的安全事件 <span class="cnt">${ev.length}</span>`, "", table([{ label: "时间", fmt: e => when(e.occurred_at) }, { label: "来源", fmt: e => esc(SRC[e.source] || e.source) },
         { label: "动作", fmt: e => `<span class="tag ${TONE[e.action] || ""}">${esc(ACT[e.action] || e.action)}</span>` }, { k: "description", label: "规则" },
         { label: "客户端", fmt: e => `<span class="mono">${esc(e.client_ip)}</span>` }, { label: "请求", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.uri)}</span>` }], ev, null,
@@ -1228,6 +1228,46 @@ async function originHealthCard(z) {
     { label: "状态", fmt: state }, { label: "最近检查", fmt: o => (o.checked_at ? when(o.checked_at) : '<span class="hint">—</span>') },
     { label: "结果", fmt: o => (o.detail ? `<span class="mono">${esc(o.detail)}</span>` : '<span class="hint">—</span>') },
   ], list, null, empty, "originHealth"));
+}
+// Web Analytics: the zone setting web_analytics ("on" / "off") and
+// GET /zones/{id}/web_analytics/summary?since=&until=&limit=: { since, until, views,
+//   load_ms: { samples, avg_ms, p50_ms, p75_ms, p95_ms, buckets }, days: [{ date, views, load_ms }],
+//   paths / referrers / countries / devices: { top: [{ value, views }], other } (referrers also: none) }
+// The range is this page's own while it is open, per zone (default: the server's last 7 days).
+const WA = { zone: "", since: "", until: "" };
+const WA_DEVICES = { desktop: "桌面", mobile: "手机", tablet: "平板", other: "其他" };
+const waQuery = r => { const q = new URLSearchParams({ limit: "20" }); if (r.since) q.set("since", r.since); if (r.until) q.set("until", r.until); return q.toString(); };
+// a load time in milliseconds; the percentiles are bucket bounds, so "at most"
+const waMs = (v, most) => (v === null || v === undefined ? "—" : (most ? "≤ " : "") + (v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 0 : 1) + " 秒" : v + " 毫秒"));
+function waTop(label, part, total, show, empty) {
+  const top = isObj(part) && Array.isArray(part.top) ? part.top.filter(isObj) : [];
+  const rows = top.concat(isObj(part) && part.other ? [{ value: null, views: part.other }] : []);
+  const pct = n => (total ? (n / total * 100).toFixed(1) + "%" : "—");
+  return card(label, "", table([{ label, fmt: r => (r.value === null ? '<span class="hint">其他</span>' : show(r.value)) },
+    { label: "浏览量", fmt: r => num(r.views), cls: "num" }, { label: "占比", fmt: r => pct(r.views), cls: "num" }], rows, null, empty));
+}
+async function webAnalyticsCard(z) {
+  if (z.type === "cert") return "";
+  if (WA.zone !== z.id) Object.assign(WA, { zone: z.id, since: "", until: "" });
+  const on = isObj(z.settings) && z.settings.web_analytics === "on", ro = me.role === "viewer" ? " disabled" : "";
+  const toggle = sel("web_analytics", on ? "on" : "off", [["off", "关闭"], ["on", "开启：统计页面浏览"]], "网页分析").replace("<select", `<select${ro}`);
+  const intro = setRow("网页分析", "开启后，这个域名的 HTML 页面（GET 的 200 应答）在最后一个 <code>&lt;/body&gt;</code> 前加一行本站自带的脚本 <code>/cdn-cgi/scripts/web-analytics.js</code>，页面加载完后向本主机名的 <code>/cdn-cgi/rum</code> 发一次统计：页面路径（不含查询串）、来源网站的主机名和加载时间。不用 Cookie 和浏览器存储，不引第三方，浏览器开了“请勿跟踪”或 GPC 时不发。只按天保存汇总：浏览量、路径、来源、国家、设备类型、加载时间分布，访客的 IP 和 User-Agent 不保存；保留 90 天，每天每个域名最多 200 个路径、100 个来源，其余算“其他”。", toggle);
+  const range = ["7", "30", "90"].map(n => btn("waDays", `最近 ${n} 天`, { n }, "sm")).join(" ") + " " + btn("waRange", "自选日期", {}, "sm");
+  const r = await api("GET", `/zones/${z.id}/web_analytics/summary?${waQuery(WA)}`).catch(e => ({ error: e.message }));
+  if (!isObj(r) || typeof r.error === "string") return card("网页分析", range, intro + `<div class="note warn">读不到网页分析的数据：${esc(r && r.error)}</div>`);
+  const views = Number(r.views) || 0, load = isObj(r.load_ms) ? r.load_ms : {};
+  const days = (Array.isArray(r.days) ? r.days.filter(isObj) : []).slice().reverse();
+  const none = on ? "<b>还没有浏览</b>访客打开这个域名的页面后，几分钟内出现在这里（各节点各自统计，随节点报告合并）。" : "<b>没有开启</b>开启后这里按天列出页面浏览。";
+  const mono = v => `<span class="mono">${esc(v)}</span>`;
+  return card(`网页分析 <span class="cnt">${esc(r.since)} 到 ${esc(r.until)}</span>`, range, intro +
+    `<div class="cb"><div class="tiles">${tile("浏览量", num(views), "所选日期合计", "", "chart")}${tile("加载时间中位数", waMs(load.p50_ms, true), `${num(load.samples)} 次带加载时间`, "", "bolt")}${tile("95% 的加载不超过", waMs(load.p95_ms, true), load.avg_ms === null || load.avg_ms === undefined ? "" : "平均 " + waMs(load.avg_ms), "", "bolt")}</div></div>` +
+    table([{ label: "日期（UTC）", fmt: d => mono(d.date) }, { label: "浏览量", fmt: d => num(d.views), cls: "num" },
+      { label: "带加载时间", fmt: d => num(isObj(d.load_ms) ? d.load_ms.samples : 0), cls: "num" },
+      { label: "加载中位数", fmt: d => waMs(isObj(d.load_ms) ? d.load_ms.p50_ms : null, true), cls: "num" },
+      { label: "95% 不超过", fmt: d => waMs(isObj(d.load_ms) ? d.load_ms.p95_ms : null, true), cls: "num" }], views ? days : [], null, none, "webAnalyticsDays")) +
+    (views ? `<div class="grid2">${waTop("路径", r.paths, views, mono, "没有路径")}${waTop("来源网站", r.referrers, views, mono, "没有来源网站")}</div>` +
+      (isObj(r.referrers) && r.referrers.none ? `<p class="hint">另有 ${num(r.referrers.none)} 次浏览没有来源（直接打开、书签或浏览器不发 Referer）。</p>` : "") +
+      `<div class="grid2">${waTop("国家或地区", r.countries, views, v => esc(v === "XX" ? "未知" : v), "没有数据")}${waTop("设备", r.devices, views, v => esc(WA_DEVICES[v] || v), "没有数据")}</div>` : "");
 }
 // GET /zones/{id}/page_shield: { enabled, mode, policy, alerts, header, effective_policy, report_uri }
 // GET /zones/{id}/page_shield/scripts: [{ id, url, host, first_seen_at, last_seen_at, count }]
@@ -2167,6 +2207,20 @@ const A = {
     { k: "enabled", label: "启用", type: "check", def: true }],
     d.id ? byId("logJobs", d.id) : {}, v => api(d.id ? "PUT" : "POST", `/zones/${S.zone}/logpush/jobs` + (d.id ? "/" + d.id : ""), v)),
   logJobDel: d => del(`/zones/${S.zone}/logpush/jobs/${d.id}`, "这个推送任务"),
+  waDays: d => {
+    const n = Number(d.n) || 7, end = Date.now(), day = t => new Date(t).toISOString().slice(0, 10);
+    Object.assign(WA, { zone: S.zone, since: day(end - (n - 1) * 86400000), until: day(end) });
+    render();
+  },
+  waRange: () => openForm("网页分析的日期范围", [
+    { k: "since", label: "开始日期（UTC，如 2026-01-01；留空 = 结束日期往前 6 天）", opt: 1 },
+    { k: "until", label: "结束日期（UTC，含当天；留空 = 今天）", opt: 1, hint: "一次最多 90 天，更早的数据已经删除。" }],
+    WA, async v => {
+      const next = { since: (v.since || "").trim(), until: (v.until || "").trim() };
+      // asked once here so that a range the server refuses is told in the form
+      await api("GET", `/zones/${S.zone}/web_analytics/summary?${waQuery(next)}`);
+      Object.assign(WA, { zone: S.zone }, next);
+    }),
   pageShieldEdit: async () => {
     const s = await api("GET", `/zones/${S.zone}/page_shield`);
     openForm("Page Shield 脚本监控", [
