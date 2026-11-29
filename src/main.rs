@@ -23,6 +23,7 @@ mod lists;
 mod log;
 mod mail;
 mod node;
+mod oauth;
 mod origin_ca;
 mod release;
 mod reports;

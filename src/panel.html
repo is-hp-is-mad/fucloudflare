@@ -168,11 +168,13 @@ body.busy .bar{opacity:1}
 .col{min-width:0;max-width:100%;display:flex;flex-direction:column}
 header.top{position:sticky;top:0;z-index:15;height:var(--header-height);min-height:var(--header-height);display:flex;align-items:center;gap:10px;padding:0 20px;background:color-mix(in srgb,var(--color-kumo-canvas) 86%,transparent);-webkit-backdrop-filter:saturate(1.4) blur(12px);backdrop-filter:saturate(1.4) blur(12px);border-bottom:1px solid var(--color-kumo-hairline)}
 .mob-menu{display:none;place-items:center;width:32px;height:32px;padding:0;border:1px solid var(--color-kumo-line);border-radius:var(--r-md);background:var(--color-kumo-control);color:var(--text-color-kumo-default);cursor:pointer}
-.zsel{display:flex;align-items:center;gap:6px;min-width:0;color:var(--text-color-kumo-subtle)}
-.zsel select{width:auto;max-width:260px;height:32px;padding:0 10px;border:1px solid var(--color-kumo-line);border-radius:var(--r-md);background:var(--color-kumo-control);color:var(--text-color-kumo-strong);font-size:13px;font-weight:500}
+.zsel{display:flex;align-items:center;gap:6px;flex:0 1 auto;min-width:96px;color:var(--text-color-kumo-subtle)}
+.zsel svg{flex:none}
+.zsel select{flex:1 1 auto;width:auto;min-width:0;max-width:260px;text-overflow:ellipsis;height:32px;padding:0 10px;border:1px solid var(--color-kumo-line);border-radius:var(--r-md);background:var(--color-kumo-control);color:var(--text-color-kumo-strong);font-size:13px;font-weight:500}
 .top .sp{flex:1}
-.top .meta{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.top .meta{display:flex;align-items:center;gap:6px;white-space:nowrap;flex:none}
 .who{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:var(--r-md);color:var(--text-color-kumo-default);font-size:13px;font-weight:500}
+.who span{max-width:200px;overflow:hidden;text-overflow:ellipsis}
 .who{transition:background-color .15s ease,transform .15s var(--ease-claude)}
 .who:hover{background:var(--nav-hover);text-decoration:none}
 .who:active{transform:scale(.985)}
@@ -388,7 +390,7 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .drawer header{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;border-bottom:1px solid var(--color-kumo-hairline)}
 .drawer header h2{font-family:var(--serif);font-size:19px;font-weight:500;color:var(--text-color-kumo-strong)}
 .dbody{flex:1;overflow-y:auto;padding:18px 20px}
-.drawer footer{padding:14px 20px;border-top:1px solid var(--color-kumo-hairline);display:flex;align-items:center;gap:8px;justify-content:flex-end;background:var(--color-kumo-elevated)}
+.drawer footer{padding:14px 20px;border-top:1px solid var(--color-kumo-hairline);display:flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:flex-end;background:var(--color-kumo-elevated)}
 .drawer footer .ferr{margin:0 auto 0 0}
 .dialog{width:min(440px,100%);background:var(--color-kumo-base);border:.5px solid var(--color-kumo-line);border-radius:var(--r-2xl);box-shadow:var(--shadow-lg);padding:24px;animation:pop .2s var(--ease-claude)}
 @keyframes pop{from{opacity:0;transform:scale(.97) translateY(4px)}to{opacity:1;transform:none}}
@@ -397,7 +399,8 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .dialog.wide{width:min(560px,100%)}
 .dialog h2{font-family:var(--serif);font-size:20px;font-weight:500;color:var(--text-color-kumo-strong);margin-bottom:8px}
 .dialog p{font-size:13.5px;color:var(--text-color-kumo-subtle);margin-bottom:16px}
-.dialog .btns{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.dialog .btns{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:16px}
+.dialog,.drawer{min-width:0}
 .boxb{display:flex;flex-direction:column;gap:12px}
 .qr{background:#fff;padding:10px;border-radius:var(--r-md);align-self:center;border:1px solid var(--color-kumo-hairline)}
 .secret{font-family:var(--mono);font-size:13px;padding:10px 12px;background:var(--color-kumo-recessed);border:1px solid var(--color-kumo-hairline);border-radius:var(--r-md);word-break:break-all;user-select:all}
@@ -408,17 +411,20 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .toast.bad{background:var(--color-kumo-danger);color:#fff}
 
 /* Login screen */
-.login{min-height:100dvh;display:grid;place-items:center;padding:20px;background:var(--color-kumo-canvas)}
-.login-card{width:min(28rem,100%);background:var(--color-kumo-base);border:.5px solid var(--color-kumo-line);border-radius:32px;box-shadow:0 4px 24px rgba(0,0,0,.016),0 4px 32px rgba(0,0,0,.016),0 2px 64px rgba(0,0,0,.012),0 16px 32px rgba(0,0,0,.012);padding:32px 28px}
-.login-brand{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px}
+.login{min-height:100dvh;display:grid;grid-template-columns:minmax(0,1fr);place-items:center;padding:20px;background:var(--color-kumo-canvas)}
+.login-card{width:min(28rem,100%);min-width:0;background:var(--color-kumo-base);border:.5px solid var(--color-kumo-line);border-radius:32px;box-shadow:0 4px 24px rgba(0,0,0,.016),0 4px 32px rgba(0,0,0,.016),0 2px 64px rgba(0,0,0,.012),0 16px 32px rgba(0,0,0,.012);padding:32px 28px}
+.login-brand{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:20px}
 .login-card h1{font-family:var(--serif);font-size:28px;font-weight:500;letter-spacing:-.01em;color:var(--text-color-kumo-strong);margin-bottom:4px}
 .login-card .sub{font-size:13.5px;color:var(--text-color-kumo-subtle);margin-bottom:18px}
 .login-card form button.pri{width:100%;height:44px;margin-top:6px;font-size:15px}
-.oauth-btn{width:100%;height:44px;margin-top:10px;background:var(--color-kumo-base);color:var(--text-color-kumo-strong);font-weight:400;font-size:15px;box-shadow:0 0 0 .5px var(--color-kumo-line)}
+.oauth-btn{width:100%;height:auto;min-height:44px;padding:10px 16px;white-space:normal;line-height:1.35;text-align:center;overflow-wrap:anywhere;margin-top:10px;background:var(--color-kumo-base);color:var(--text-color-kumo-strong);font-weight:400;font-size:15px;box-shadow:0 0 0 .5px var(--color-kumo-line)}
+.oauth-btn svg{flex:none}
 .oauth-btn:hover:not(:disabled){background:var(--color-kumo-elevated);box-shadow:0 0 0 .5px var(--color-kumo-line)}
 .divider{display:flex;align-items:center;gap:10px;margin:16px 0;color:var(--text-color-kumo-placeholder);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
 .divider::before,.divider::after{content:"";flex:1;height:1px;background:var(--color-kumo-hairline)}
 .alt{display:flex;flex-wrap:wrap;gap:10px 16px;margin-top:16px;padding-top:14px;border-top:1px solid var(--color-kumo-hairline);font-size:13px;align-items:center}
+.alt>*{max-width:100%;min-width:0}
+.alt button{white-space:normal;height:auto;min-height:30px;padding:6px 12px;line-height:1.3}
 
 .errbox{padding:40px 32px;background:var(--color-kumo-base);border:1px solid var(--color-kumo-hairline);border-radius:var(--r-xl);box-shadow:var(--shadow-card)}
 .errbox .code{display:inline-block;font:500 12.5px/1 var(--mono);color:var(--text-color-kumo-danger);background:var(--color-kumo-danger-tint);border-radius:var(--r-pill);padding:6px 10px;margin-bottom:14px}
@@ -436,7 +442,7 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
   .shell.mob-open .sb-backdrop{display:block}
   .mob-menu{display:grid}
   .sb-toggle{display:none}
-  header.top{padding:0 12px}
+  header.top{padding:0 12px;gap:8px}
   .zsel select{max-width:150px}
   .who span{display:none}
   .wrap{padding:18px 14px 56px}
@@ -444,6 +450,19 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
   .set .ctl{justify-content:flex-start}
   .kv{grid-template-columns:1fr;gap:3px}
   .grid2,.tiles,.nodes,.lanes{grid-template-columns:1fr}
+}
+/* Phones: the top bar's buttons keep only their icons (each has its name in aria-label and title) */
+@media (max-width:600px){
+  .top .meta{gap:2px}
+  .top .meta .lbl{display:none}
+  .top .meta button.ghost{padding:0 8px}
+  .top .meta .who{padding:5px 8px}
+  .zsel select{max-width:none}
+}
+@media (max-width:480px){
+  .login{padding:12px}
+  .login-card{padding:24px 18px;border-radius:24px}
+  .login-card h1{font-size:24px}
 }
 </style>
 </head>
@@ -521,7 +540,7 @@ async function api(method, path, body, raw) {
   const headers = { Authorization: "Bearer " + token };
   if (body !== undefined && !raw) headers["Content-Type"] = "application/json";
   const r = await fetch("/client/v4" + path, { method, headers, body: body === undefined ? undefined : raw ? body : JSON.stringify(body) });
-  if (r.status === 401 && token) { loginError = "登录已失效，请重新登录。"; logout(); throw new Error("登录已失效"); }
+  if (r.status === 401 && token) { loginError = tokenWorked() ? "登录已失效，请重新登录。" : AUTH_TEXT[2015]; logout(); throw new Error(loginError); }
   if (!(r.headers.get("content-type") || "").includes("json")) {
     if (!r.ok) throw new Error("HTTP " + r.status);
     return r.text();
@@ -538,8 +557,11 @@ function toast(msg, bad) {
   setTimeout(() => t.remove(), bad ? 6000 : 2500);
 }
 const run = async f => { try { await f(); } catch (e) { toast(e.message, true); } };
-function logout() { token = ""; me = {}; AUTH = { step: "start" }; localStorage.removeItem("fucf_token"); render(); }
-function signIn(r) { token = r.token; me = {}; AUTH = { step: "start" }; loginError = ""; localStorage.setItem("fucf_token", token); render(); }
+function logout() { token = ""; me = {}; AUTH = { step: "start" }; localStorage.removeItem("fucf_token"); localStorage.removeItem("fucf_token_ok"); render(); }
+// only with a token the server has just issued or accepted: a 401 later means it ran out, not that it was mistyped
+function signIn(r) { token = r.token; me = {}; AUTH = { step: "start" }; loginError = ""; localStorage.setItem("fucf_token", token); localStorage.setItem("fucf_token_ok", "1"); render(); }
+// has this token ever worked here? (sessions are only ever handed out by the server)
+const tokenWorked = () => token.startsWith("fucf_s_") || localStorage.getItem("fucf_token_ok") === "1";
 function showBox(title, html, okText = "好") {
   return new Promise(resolve => {
     const m = document.getElementById("modal");
@@ -1576,8 +1598,62 @@ async function open(path, body) {
   if (!d.success) throw Object.assign(new Error(AUTH_TEXT[d.errors[0].code] || d.errors[0].message), { code: d.errors[0].code, detail: d.errors[0].message });
   return d.result;
 }
-const AUTH_TEXT = { 2001: "邮箱或密码不对", 2003: "验证码不对（每个只能用一次）", 2004: "超时了，请重新登录", 2005: "这个账户已被停用", 2015: "API 令牌不对", 2013: "面板已经初始化过了，请直接登录" };
+const AUTH_TEXT = { 2002: "尝试次数太多，请稍后再试", 2001: "邮箱或密码不对", 2003: "验证码不对（每个只能用一次）", 2004: "超时了，请重新登录", 2005: "这个账户已被停用", 2015: "API 令牌不对", 2013: "面板已经初始化过了，请直接登录" };
 const PW_TEXT = m => (/at least 8/.test(m) ? "密码至少 8 位" : /must not be the e-mail/.test(m) ? "密码不能和邮箱一样" : /not an e-mail/.test(m) ? "邮箱格式不对" : /old one/.test(m) ? "新密码不能和旧密码一样" : /current password/.test(m) ? "当前密码不对" : m);
+// The token form: ask the API whether it takes this token before keeping it, so a wrong one is
+// told as wrong (and the form stays) instead of looking like a session that ran out.
+async function checkToken(t) {
+  if (!t) throw new Error(AUTH_TEXT[2015]);
+  let r;
+  try { r = await fetch("/client/v4/account", { headers: { Authorization: "Bearer " + t } }); } catch (e) { throw new Error("连不上管理 API：" + e.message); }
+  if (r.status === 401) throw new Error(AUTH_TEXT[2015]);
+  if (r.status === 429) throw new Error(AUTH_TEXT[2002]);
+  if (r.status === 403) throw new Error("这个令牌不能用来登录面板（没有读取账户的权限）");
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return { token: t };
+}
+// What the OAuth callback (src/oauth.rs) puts in the address bar, in words.
+const OAUTH_TEXT = {
+  oauth_not_configured: "面板还没有配置 OAuth 登录",
+  oauth_state_seal_failed: "面板没能发起这次登录，请重试",
+  missing_code: "认证服务没有带回授权码",
+  missing_state: "认证服务没有带回 state 参数",
+  missing_oauth_cookie: "这次登录用的临时 Cookie 不见了（换了浏览器、拦截了 Cookie，或者用 http 打开了 https 面板），请重新点击 OAuth 登录",
+  invalid_or_expired_state: "这次登录已过期，或者不是从这里发起的，请重新点击 OAuth 登录",
+  handoff_expired: "这次登录已过期或已经用过，请重新点击 OAuth 登录",
+  invalid_token_response: "认证服务换取令牌的回答看不懂",
+  userinfo_missing_email: "认证服务没有给出邮箱地址",
+  no_panel_account: "这个邮箱在面板里没有账户（OAuth 设置里也没开自动创建）",
+  account_disabled: "这个账户已被停用",
+  account_error: "面板没能为这个邮箱登录",
+  "token_exchange_failed:timeout": "连不上认证服务：超时了",
+  "token_exchange_failed:connect": "连不上认证服务：连接被拒绝",
+  "token_exchange_failed:dns": "连不上认证服务：域名解析失败",
+  "token_exchange_failed:tls": "连不上认证服务：证书校验失败",
+  "token_exchange_failed:read": "认证服务的回答中途断了",
+  "token_exchange_failed:url": "OAuth 设置里的认证服务地址不对",
+  "token_exchange_rejected:invalid_grant:expired": "授权码已失效（过期了，或者还没同步到认证服务所在的节点），请重新点击 OAuth 登录",
+  "token_exchange_rejected:invalid_grant:used": "授权码已经用过了，请重新点击 OAuth 登录",
+  "token_exchange_rejected:invalid_grant:redirect_uri": "回调地址不匹配：OAuth 设置里的回调地址和这次登录用的不一样",
+  "token_exchange_rejected:invalid_grant:pkce": "PKCE 校验失败，请重新点击 OAuth 登录",
+  "token_exchange_rejected:invalid_grant:client": "认证服务说 client_id 和授权码对不上",
+  "token_exchange_rejected:invalid_grant:user": "认证服务里找不到这个用户了",
+  "token_exchange_rejected:invalid_grant": "授权码无效，请重新点击 OAuth 登录",
+  "token_exchange_rejected:invalid_client": "客户端认证失败：client_id 或 client_secret 不对",
+  "token_exchange_rejected:unauthorized_client": "认证服务不允许这个 client_id 用授权码登录",
+  "token_exchange_rejected:invalid_request": "认证服务说换取令牌的请求不完整",
+  "provider:access_denied": "你在认证页上拒绝了授权",
+  "provider:login_required": "需要先在认证服务登录",
+  "provider:consent_required": "需要先在认证服务同意授权",
+  "provider:invalid_request": "认证服务拒绝了这次登录请求（多半是回调地址没有登记）",
+};
+const oauthText = raw => {
+  const c = String(raw).slice(0, 80);
+  const t = OAUTH_TEXT[c] || (c.startsWith("token_exchange_rejected:http_") ? `认证服务拒绝换取令牌（HTTP ${c.slice(28)}）`
+    : c.startsWith("token_exchange_failed:") ? "连不上认证服务" : c.startsWith("token_exchange_rejected:") ? "认证服务拒绝换取令牌"
+    : c.startsWith("provider:") ? "认证服务返回了错误" : "出了点问题");
+  return `OAuth 登录失败：${t}（${c}）`;
+};
 async function renderAuth(app) {
   if (!AUTH.status) {
     try { AUTH.status = await open("/auth/status"); } catch (e) { AUTH.status = { initialized: true }; loginError = "连不上管理 API：" + e.message; }
@@ -1612,7 +1688,10 @@ async function renderAuth(app) {
     e.preventDefault();
     const v = Object.fromEntries(new FormData(e.target));
     loginError = "";
-    if (AUTH.step === "token") return signIn({ token: v.t.trim() });
+    if (AUTH.step === "token") {
+      e.target.querySelector("button").disabled = true;
+      return checkToken(v.t.trim()).then(signIn, fail);
+    }
     if (AUTH.step === "second") return second(AUTH.backup ? { backup_code: v.backup_code } : { code: v.code });
     if (AUTH.step === "setup") {
       if (v.password !== v.again) return fail(new Error("两次输入的密码不一样"));
@@ -1881,9 +1960,9 @@ function shell(v) {
       <button type="button" class="mob-menu" data-act="mobMenuOpen" aria-label="打开菜单">${IC.menu}</button>
       <div class="zsel">${IC.globe}<select id="zsw" aria-label="切换域名"><option value="">全部域名</option>${(C.zones || []).map(x => `<option value="${esc(x.id)}" ${z && x.id === z.id ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></div>
       <span class="sp"></span>
-      <div class="meta">${AUTO_VIEWS(S) ? btn("autoRefresh", `<span class="live ${autoOn() ? "on" : ""}" aria-hidden="true"></span><span>${autoOn() ? "自动刷新" : "自动刷新已关"}</span>`, {}, "ghost sm", `aria-pressed="${autoOn()}" title="每 30 秒刷新本页数据（标签页在后台、打开表单或正在输入时暂停）"`) : ""}${btn("theme", `${IC[THEME_IC[theme]]}<span>${THEME_TEXT[theme]}</span>`, {}, "ghost sm", 'data-mode-toggle aria-label="切换主题" title="切换浅色/深色/跟随系统"')}${
-        `<a class="who" href="#/account" title="账户与安全">${IC.lock}<span>${esc(me.api_token ? "API 令牌" : me.email || "")}</span></a>`}${
-        btn("logout", `${IC.exit}<span>退出</span>`, {}, "ghost sm")}</div></header>
+      <div class="meta">${AUTO_VIEWS(S) ? btn("autoRefresh", `<span class="live ${autoOn() ? "on" : ""}" aria-hidden="true"></span><span class="lbl">${autoOn() ? "自动刷新" : "自动刷新已关"}</span>`, {}, "ghost sm", `aria-pressed="${autoOn()}" aria-label="自动刷新" title="每 30 秒刷新本页数据（标签页在后台、打开表单或正在输入时暂停）"`) : ""}${btn("theme", `${IC[THEME_IC[theme]]}<span class="lbl">${THEME_TEXT[theme]}</span>`, {}, "ghost sm", 'data-mode-toggle aria-label="切换主题" title="切换浅色/深色/跟随系统"')}${
+        `<a class="who" href="#/account" title="账户与安全" aria-label="账户与安全">${IC.lock}<span>${esc(me.api_token ? "API 令牌" : me.email || "")}</span></a>`}${
+        btn("logout", `${IC.exit}<span class="lbl">退出</span>`, {}, "ghost sm", 'aria-label="退出" title="退出"')}</div></header>
     <main><div class="wrap">${sys.role === "accelerate" ? '<div class="note warn">这是只读加速节点（accelerate），部分写操作请在任意对等节点（peer）执行。</div>' : ""}
       <header class="ph"><div><h1>${v.title}</h1>${v.sub ? `<p>${v.sub}</p>` : ""}</div>${v.acts ? `<div class="acts">${v.acts}</div>` : ""}</header>${v.body}</div></main></div></div>`;
 }
@@ -1895,18 +1974,25 @@ function applyFilters() {
 }
 async function render() {
   const qs = new URLSearchParams(location.search);
-  const hs = new URLSearchParams(location.hash.replace(/^#/, ""));
-  const oauthTok = qs.get("oauth_token") || hs.get("oauth_token");
+  // "#/?oauth_handoff=1": the callback's parameters are after the "?" inside the fragment
+  const h = location.hash.replace(/^#/, ""), hq = h.indexOf("?");
+  const hs = new URLSearchParams(hq >= 0 ? h.slice(hq + 1) : h);
+  const handoff = hs.get("oauth_handoff");
   const oauthErr = qs.get("oauth_error") || hs.get("oauth_error");
-  if (oauthTok) {
-    token = oauthTok;
-    localStorage.setItem("fucf_token", token);
-    history.replaceState(null, "", location.pathname + "#/overview");
-  } else if (oauthErr) {
-    loginError = "OAuth 登录失败：" + oauthErr;
-    history.replaceState(null, "", location.pathname + (location.hash || ""));
-  }
   const app = document.getElementById("app");
+  if (handoff || oauthErr) history.replaceState(null, "", location.pathname + "#/overview");
+  // a link can carry these too: somebody already signed in stays signed in and only hears about it
+  const told = msg => { if (token) toast(msg, true); else loginError = msg; };
+  if (oauthErr) told(oauthText(oauthErr));
+  if (handoff) {
+    // the callback left a single-use code that lives a minute in an HttpOnly cookie: trade it for the session
+    busy(true);
+    return open("/auth/oauth/handoff", {}).then(r => { busy(false); signIn(r); }, e => {
+      busy(false);
+      told(e.code === 2004 ? oauthText("handoff_expired") : "OAuth 登录失败：" + e.message);
+      render();
+    });
+  }
   if (!token) return renderAuth(app);
   const my = ++seq;
   S = parseHash();

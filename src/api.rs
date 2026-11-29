@@ -92,6 +92,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/auth/passkey/finish", post(auth_passkey_finish))
         .route("/auth/oauth/login", get(oauth_login))
         .route("/auth/oauth/callback", get(oauth_callback))
+        .route("/auth/oauth/handoff", post(oauth_handoff))
         .layer(middleware::from_fn(client_of));
     let v4 = Router::new()
         .route("/account", get(account))
@@ -810,36 +811,6 @@ fn extract_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<String>
     None
 }
 
-async fn oauth_http_exchange(
-    edge: &crate::edge::Edge,
-    url: &str,
-    method: axum::http::Method,
-    headers: Vec<(&str, String)>,
-    body: Bytes,
-) -> Result<(StatusCode, Bytes), String> {
-    use http_body_util::BodyExt;
-    let uri: hyper::Uri = url.parse().map_err(|e| format!("invalid URL '{url}': {e}"))?;
-    let path_q = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-    let target = crate::edge::upstream::Target::from_url(url)?;
-    let mut req = hyper::Request::builder()
-        .method(method)
-        .uri(path_q)
-        .body(crate::edge::full(body))
-        .map_err(|e| e.to_string())?;
-    for (k, v) in headers {
-        if let (Ok(hn), Ok(hv)) = (
-            hyper::header::HeaderName::from_bytes(k.as_bytes()),
-            hyper::header::HeaderValue::from_str(&v),
-        ) {
-            req.headers_mut().insert(hn, hv);
-        }
-    }
-    let resp = edge.upstream.send(&target, req).await.map_err(|e| format!("{e:?}"))?;
-    let status = resp.status();
-    let bytes = resp.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
-    Ok((status, bytes))
-}
-
 async fn oauth_login(State(st): St, headers: axum::http::HeaderMap) -> Response {
     let cfg = st.accounts.oauth_config();
     if !cfg.enabled || cfg.issuer_url.is_empty() || cfg.client_id.is_empty() {
@@ -861,8 +832,8 @@ async fn oauth_login(State(st): St, headers: axum::http::HeaderMap) -> Response 
     let scopes = if cfg.scopes.is_empty() { "openid profile email" } else { cfg.scopes.as_str() };
     let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
     let auth_url = format!(
-        "{}/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
-        cfg.issuer_url,
+        "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
+        crate::oauth::endpoint(&cfg.issuer_url, "authorize"),
         enc(&cfg.client_id),
         enc(&redirect_uri),
         enc(scopes),
@@ -884,7 +855,10 @@ async fn oauth_callback(
     Query(q): Params,
 ) -> Response {
     if let Some(err) = q.get("error").filter(|s| !s.is_empty()) {
-        return oauth_error_redirect(err, true);
+        // the provider's own OAuth error code, if it is a plain word (access_denied, login_required, ...)
+        let word = crate::oauth::plain_word(err).unwrap_or_else(|| "provider_error".into());
+        tracing::warn!("oauth: the issuer sent the browser back with the error {word}");
+        return oauth_error_redirect(&format!("provider:{word}"), true);
     }
     let Some(code) = q.get("code").filter(|s| !s.is_empty()) else {
         return oauth_error_redirect("missing_code", true);
@@ -904,96 +878,74 @@ async fn oauth_callback(
         return oauth_error_redirect("oauth_not_configured", true);
     }
     let (redirect_uri, secure) = oauth_redirect_uri(&cfg, &headers, st.panel_host.as_deref());
-    let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
-    let mut form = format!(
-        "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
-        enc(code),
-        enc(&redirect_uri),
-        enc(&cfg.client_id),
-        enc(&code_verifier),
-    );
-    if !cfg.client_secret.is_empty() {
-        form.push_str(&format!("&client_secret={}", enc(&cfg.client_secret)));
-    }
-    let token_url = format!("{}/token", cfg.issuer_url);
-    let (tok_status, tok_bytes) = match oauth_http_exchange(
-        &st.edge,
-        &token_url,
-        axum::http::Method::POST,
-        vec![
-            ("content-type", "application/x-www-form-urlencoded".into()),
-            ("accept", "application/json".into()),
-        ],
-        Bytes::from(form),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => return oauth_error_redirect("token_exchange_failed", true),
+    let exchange = crate::oauth::Exchange {
+        issuer: &cfg.issuer_url,
+        client_id: &cfg.client_id,
+        client_secret: &cfg.client_secret,
+        code,
+        redirect_uri: &redirect_uri,
+        code_verifier: &code_verifier,
     };
-    if !tok_status.is_success() {
-        return oauth_error_redirect("token_exchange_rejected", true);
-    }
-    let Ok(tok_json) = serde_json::from_slice::<Value>(&tok_bytes) else {
-        return oauth_error_redirect("invalid_token_response", true);
+    let tok_json = match crate::oauth::exchange(&st.edge, &exchange, &crate::oauth::NOT_YET_VISIBLE_RETRIES_MS).await {
+        Ok(v) => v,
+        Err(why) => return oauth_error_redirect(&why, true),
     };
-    let access_token = tok_json["access_token"].as_str().unwrap_or_default();
 
-    let mut email = String::new();
-    if !access_token.is_empty() {
-        let userinfo_url = format!("{}/userinfo", cfg.issuer_url);
-        if let Ok((ui_status, ui_bytes)) = oauth_http_exchange(
-            &st.edge,
-            &userinfo_url,
-            axum::http::Method::GET,
-            vec![
-                ("authorization", format!("Bearer {access_token}")),
-                ("accept", "application/json".into()),
-            ],
-            Bytes::new(),
-        )
-        .await
-        {
-            if ui_status.is_success() {
-                if let Ok(ui_json) = serde_json::from_slice::<Value>(&ui_bytes) {
-                    if let Some(e) = ui_json["email"].as_str() {
-                        email = e.to_string();
-                    }
-                }
-            }
-        }
+    let mut email = None;
+    if let Some(access_token) = tok_json["access_token"].as_str().filter(|t| !t.is_empty()) {
+        email = crate::oauth::userinfo_email(&st.edge, &cfg.issuer_url, access_token).await;
     }
-    if email.is_empty() {
-        if let Some(id_tok) = tok_json["id_token"].as_str() {
-            if let Some(payload_b64) = id_tok.split('.').nth(1) {
-                use base64::Engine;
-                if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64) {
-                    if let Ok(claims) = serde_json::from_slice::<Value>(&bytes) {
-                        if let Some(e) = claims["email"].as_str() {
-                            email = e.to_string();
-                        }
-                    }
-                }
-            }
-        }
+    if email.is_none() {
+        email = tok_json["id_token"].as_str().and_then(crate::oauth::id_token_email);
     }
-    if email.is_empty() {
+    let Some(email) = email else {
         return oauth_error_redirect("userinfo_missing_email", true);
-    }
-
-    let (token, _) = match accounts_blocking(&st, move |accounts| Ok(accounts.login_or_provision_oauth(&email, &from)?)).await {
-        Ok(res) => res,
-        Err(e) => return oauth_error_redirect(&e.2, true),
     };
-    push_auth_critical(&st).await;
 
-    let mut sess_cookie = format!("fucf_session={token}; Path=/; HttpOnly; SameSite=Lax");
-    if secure {
-        sess_cookie.push_str("; Secure");
-    }
+    let handoff = match accounts_blocking(&st, move |accounts| Ok(accounts.oauth_handoff(&email, &from)?)).await {
+        Ok(code) => code,
+        Err(e) => {
+            let why = match e.1 {
+                2005 if e.2.contains("no panel account") => "no_panel_account",
+                2005 => "account_disabled",
+                _ => "account_error",
+            };
+            tracing::warn!("oauth: the issuer vouched for an address that may not sign in here ({why})");
+            return oauth_error_redirect(why, true);
+        }
+    };
+    // a newly made account reaches the other nodes before the panel redeems the code there
+    push_auth_critical(&st).await;
     let clear_oauth = "fucf_oauth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".to_string();
-    let tok_enc = enc(&token);
-    oauth_redirect_response(&format!("/#/?oauth_token={tok_enc}"), &[clear_oauth, sess_cookie])
+    // The code goes in a cookie that only the browser which started this sign-in holds, that page
+    // scripts cannot read and that only the handoff endpoint gets: never in an address (history,
+    // Referer), and a link that names a handoff cannot sign somebody else in to the sender's account.
+    let mut cookie = format!("{HANDOFF_COOKIE}={handoff}; Path={HANDOFF_PATH}; HttpOnly; SameSite=Lax; Max-Age={}", crate::auth::OAUTH_HANDOFF_SECS);
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    oauth_redirect_response("/#/?oauth_handoff=1", &[clear_oauth, cookie])
+}
+
+/// The cookie that carries an OAuth sign-in from the callback to the panel, and where it is sent.
+const HANDOFF_COOKIE: &str = "fucf_handoff";
+const HANDOFF_PATH: &str = "/client/v4/auth/oauth/handoff";
+
+/// The panel trades the code the OAuth callback left in its cookie for the session. The cookie
+/// is cleared whatever the outcome: a code is good for one try.
+async fn oauth_handoff(State(st): St, axum::Extension(from): Caller, headers: axum::http::HeaderMap) -> Response {
+    let code = extract_cookie(&headers, HANDOFF_COOKIE).unwrap_or_default();
+    let mut res = match accounts_blocking(&st, move |accounts| Ok(accounts.oauth_redeem(&code, &from)?)).await {
+        Ok(res) => {
+            push_auth_critical(&st).await;
+            signed_in(res).into_response()
+        }
+        Err(e) => e.into_response(),
+    };
+    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("{HANDOFF_COOKIE}=; Path={HANDOFF_PATH}; HttpOnly; SameSite=Lax; Max-Age=0")) {
+        res.headers_mut().append(header::SET_COOKIE, v);
+    }
+    res
 }
 
 async fn get_oauth_config(State(st): St) -> ApiResult {
@@ -4787,9 +4739,34 @@ mod tests {
         ).await;
         assert_eq!(sc, StatusCode::FOUND);
         let redir = hdrs.get(header::LOCATION).unwrap().to_str().unwrap().to_string();
-        assert!(redir.starts_with("/#/?oauth_token="), "expected oauth_token redirect, got {redir}");
-        let tok_raw = redir.strip_prefix("/#/?oauth_token=").unwrap();
-        let tok = percent_encoding::percent_decode_str(tok_raw).decode_utf8_lossy().to_string();
+        assert_eq!(redir, "/#/?oauth_handoff=1", "nothing worth stealing in the address bar");
+        let set_cookies: Vec<String> = hdrs.get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap().to_string()).collect();
+        assert!(set_cookies.iter().all(|c| !c.contains("fucf_s_")), "no session token in a cookie either: {set_cookies:?}");
+        let handoff_cookie = set_cookies.iter().find(|c| c.starts_with("fucf_handoff=")).expect("the handoff cookie").clone();
+        for part in ["HttpOnly", "SameSite=Lax", "Path=/client/v4/auth/oauth/handoff", "Max-Age=60"] {
+            assert!(handoff_cookie.contains(part), "{part} in {handoff_cookie}");
+        }
+        let cookie = handoff_cookie.split(';').next().unwrap().to_string();
+
+        // the user was made on B; the panel may trade the code on A once that reached A
+        let acc_delta = st_b.accounts.export_since(0, None).unwrap();
+        let clk_a = st_a.store.clock();
+        st_a.accounts.merge_delta(&acc_delta, &clk_a).unwrap();
+        let with_cookie = vec![("content-type", "application/json"), ("cookie", cookie.as_str())];
+        let (sc, hdrs, b) = call_raw(&mut app_a, "POST", "/client/v4/auth/oauth/handoff", with_cookie.clone(), b"{}".to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let tok = serde_json::from_slice::<Value>(&b).unwrap()["result"]["token"].as_str().unwrap().to_string();
+        assert!(tok.starts_with("fucf_s_"));
+        assert!(hdrs.get_all(header::SET_COOKIE).iter().any(|v| v.to_str().unwrap().starts_with("fucf_handoff=; ")), "the cookie is cleared");
+        // and only once, on either node
+        for app in [&mut app_a, &mut app_b] {
+            let (sc, _, b) = call_raw(app, "POST", "/client/v4/auth/oauth/handoff", with_cookie.clone(), b"{}".to_vec()).await;
+            assert_eq!(sc, StatusCode::UNAUTHORIZED);
+            assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["errors"][0]["code"], 2004);
+            let acc_delta = st_a.accounts.export_since(0, None).unwrap();
+            let clk_b = st_b.store.clock();
+            st_b.accounts.merge_delta(&acc_delta, &clk_b).unwrap();
+        }
         let (sc, _, me_body) = call_raw(&mut app_b, "GET", "/client/v4/account", vec![("authorization", &format!("Bearer {tok}"))], vec![]).await;
         assert_eq!(sc, StatusCode::OK);
         let me: Value = serde_json::from_slice(&me_body).unwrap();
@@ -4798,6 +4775,204 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    /// A stand-in OAuth issuer on 127.0.0.1: `answer` gets each request's
+    /// first line and body and says what to send back. It also keeps the
+    /// requests for the test to look at.
+    async fn fake_issuer(
+        answer: impl Fn(usize, &str, &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (u16, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::default();
+        let (answer, log) = (Arc::new(answer), seen.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let (answer, log) = (answer.clone(), log.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (head, body) = loop {
+                        let n = s.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break (head.to_string(), body.to_string());
+                            }
+                        }
+                    };
+                    let line = head.lines().next().unwrap_or_default().to_string();
+                    let n = {
+                        let mut seen = log.lock().unwrap();
+                        seen.push((line.clone(), body.clone()));
+                        seen.len()
+                    };
+                    let (status, reply) = answer(n, &line, &body);
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// Start an OAuth sign-in on `app` and come back from the issuer with
+    /// `code`: the callback's `Location`, and the authorize URL it began with.
+    async fn oauth_round(app: &mut Router, st: &Arc<ApiState>, issuer: &str, redirect_base: &str) -> (String, String) {
+        let cfg = serde_json::to_vec(&json!({
+            "enabled": true,
+            "issuer_url": issuer,
+            "client_id": "dashboard-fucloudflare",
+            "auto_provision": true,
+            "default_role": "viewer",
+            "redirect_base_url": redirect_base,
+        }))
+        .unwrap();
+        let (sc, b) = call(app, "PUT", "/client/v4/oauth/config", cfg).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(st.accounts.oauth_config().issuer_url == issuer.trim_end_matches('/'));
+        let (sc, hdrs, _) = call_raw(app, "GET", "/client/v4/auth/oauth/login", vec![("host", "panel.example.com")], vec![]).await;
+        assert_eq!(sc, StatusCode::FOUND);
+        let authorize = hdrs.get(header::LOCATION).unwrap().to_str().unwrap().to_string();
+        let state = authorize.split("state=").nth(1).unwrap().split('&').next().unwrap().to_string();
+        let cookie = hdrs.get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+        let cb = format!("/client/v4/auth/oauth/callback?code=test-code&state={state}");
+        let (sc, hdrs, _) = call_raw(app, "GET", &cb, vec![("host", "panel.example.com"), ("cookie", &cookie)], vec![]).await;
+        assert_eq!(sc, StatusCode::FOUND);
+        (hdrs.get(header::LOCATION).unwrap().to_str().unwrap().to_string(), authorize)
+    }
+
+    fn form_field(form: &str, name: &str) -> Option<String> {
+        form.split('&').find_map(|kv| kv.strip_prefix(&format!("{name}=")).map(|v| percent_encoding::percent_decode_str(v).decode_utf8_lossy().to_string()))
+    }
+
+    #[tokio::test]
+    async fn the_token_request_is_asked_again_while_the_issuer_does_not_know_the_code_yet() {
+        let dir = std::env::temp_dir().join(format!("fucf-oauth-retry-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        // the code reaches the issuer's node only after two tries, as Workers KV replication would bring it
+        let (port, seen) = fake_issuer(|n, line, _| {
+            if line.starts_with("POST /token") && n <= 2 {
+                (400, r#"{"error":"invalid_grant","error_description":"invalid or expired code"}"#.into())
+            } else if line.starts_with("POST /token") {
+                (200, r#"{"access_token":"test-access","token_type":"Bearer"}"#.into())
+            } else if line.starts_with("GET /userinfo") {
+                (200, r#"{"sub":"u1","email":"retry@example.com"}"#.into())
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        // a trailing slash on both the issuer and the panel's address
+        let (redir, authorize) = oauth_round(&mut app, &st, &format!("http://127.0.0.1:{port}/"), "https://panel.example.com/").await;
+        assert_eq!(redir, "/#/?oauth_handoff=1");
+        assert!(authorize.starts_with(&format!("http://127.0.0.1:{port}/authorize?")), "no doubled slash: {authorize}");
+        let seen = seen.lock().unwrap().clone();
+        let tokens: Vec<_> = seen.iter().filter(|(l, _)| l.starts_with("POST /token ")).collect();
+        assert_eq!(tokens.len(), 3, "two refusals, then the answer: {seen:?}");
+        // both steps name the same callback, the one the issuer compares
+        let sent = form_field(&tokens[0].1, "redirect_uri").unwrap();
+        assert_eq!(sent, "https://panel.example.com/client/v4/auth/oauth/callback");
+        let asked = authorize.split("redirect_uri=").nth(1).unwrap().split('&').next().unwrap();
+        assert_eq!(percent_encoding::percent_decode_str(asked).decode_utf8_lossy(), sent);
+        assert!(tokens.iter().all(|(_, f)| form_field(f, "code").as_deref() == Some("test-code") && form_field(f, "code_verifier").is_some()));
+        assert!(tokens.iter().all(|(_, f)| form_field(f, "client_secret").is_none()), "a public client sends no secret");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn asking_again_for_an_unknown_code_stops_after_the_last_wait() {
+        let dir = std::env::temp_dir().join(format!("fucf-oauth-giveup-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let (port, seen) = fake_issuer(|_, _, _| (400, r#"{"error":"invalid_grant","error_description":"invalid or expired code"}"#.into())).await;
+        let issuer = format!("http://127.0.0.1:{port}");
+        let x = crate::oauth::Exchange {
+            issuer: &issuer,
+            client_id: "dashboard-fucloudflare",
+            client_secret: "",
+            code: "test-code",
+            redirect_uri: "https://panel.example.com/client/v4/auth/oauth/callback",
+            code_verifier: "test-verifier",
+        };
+        let err = crate::oauth::exchange(&st.edge, &x, &[5, 5]).await.unwrap_err();
+        assert_eq!(err, "token_exchange_rejected:invalid_grant:expired");
+        assert_eq!(seen.lock().unwrap().len(), 3, "the first try and one per wait");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_request_tells_the_panel_why_in_one_short_code() {
+        let dir = std::env::temp_dir().join(format!("fucf-oauth-refused-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let (port, seen) = fake_issuer(|_, _, _| (400, r#"{"error":"invalid_grant","error_description":"redirect_uri mismatch"}"#.into())).await;
+        let (redir, _) = oauth_round(&mut app, &st, &format!("http://127.0.0.1:{port}"), "").await;
+        assert_eq!(redir, "/#/?oauth_error=token%5Fexchange%5Frejected%3Ainvalid%5Fgrant%3Aredirect%5Furi");
+        assert_eq!(seen.lock().unwrap().len(), 1, "a refusal that spent the code is not asked again");
+
+        let (port, _) = fake_issuer(|_, _, _| (502, "<html>test-secret-body</html>".into())).await;
+        let (redir, _) = oauth_round(&mut app, &st, &format!("http://127.0.0.1:{port}"), "").await;
+        assert_eq!(redir, "/#/?oauth_error=token%5Fexchange%5Frejected%3Ahttp%5F502", "no body in the address bar");
+
+        // nothing listens there
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let (redir, _) = oauth_round(&mut app, &st, &format!("http://127.0.0.1:{port}"), "").await;
+        assert_eq!(redir, "/#/?oauth_error=token%5Fexchange%5Ffailed%3Aconnect");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_provider_error_in_the_callback_is_passed_on_only_as_a_plain_word() {
+        let dir = std::env::temp_dir().join(format!("fucf-oauth-perr-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let (sc, hdrs, _) = call_raw(&mut app, "GET", "/client/v4/auth/oauth/callback?error=access_denied", vec![], vec![]).await;
+        assert_eq!(sc, StatusCode::FOUND);
+        assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/#/?oauth_error=provider%3Aaccess%5Fdenied");
+        let (_, hdrs, _) = call_raw(&mut app, "GET", "/client/v4/auth/oauth/callback?error=%3Cscript%3Ealert(1)%3C%2Fscript%3E", vec![], vec![]).await;
+        assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/#/?oauth_error=provider%3Aprovider%5Ferror");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_handoff_takes_only_a_fresh_code_of_its_own_kind() {
+        let dir = std::env::temp_dir().join(format!("fucf-oauth-handoff-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let challenge = st.accounts.passkey_login_begin();
+        let passkey_challenge = format!("fucf_handoff={challenge}");
+        // no cookie; junk; an empty one; a forged one; and a passkey challenge, a signed ticket of another kind
+        for cookie in ["", "fucf_handoff=garbage", "fucf_handoff=", "fucf_handoff=fucf_p1.e30.AAAA", passkey_challenge.as_str()] {
+            let mut h = vec![("content-type", "application/json")];
+            if !cookie.is_empty() {
+                h.push(("cookie", cookie));
+            }
+            let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/auth/oauth/handoff", h, b"{}".to_vec()).await;
+            assert_eq!(sc, StatusCode::UNAUTHORIZED, "{cookie}: {}", String::from_utf8_lossy(&b));
+            assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["errors"][0]["code"], 2004);
+        }
+        // the code is never taken from the body or the address
+        let body = serde_json::to_vec(&json!({ "code": challenge })).unwrap();
+        let (sc, _, _) = call_raw(&mut app, "POST", &format!("/client/v4/auth/oauth/handoff?code={challenge}"), vec![("content-type", "application/json")], body).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A node without peers of its own (the hub the others pull from) still

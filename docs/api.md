@@ -399,7 +399,42 @@ POST   /auth/passkey/begin                a challenge for signing in with a pass
 POST   /auth/passkey/finish               the WebAuthn assertion
 GET    /auth/oauth/login                  starts single sign-on with the OIDC provider set in /oauth/config
 GET    /auth/oauth/callback               where the provider sends the browser back
+POST   /auth/oauth/handoff                the session for the sign-in the callback just finished (see below)
 ```
+
+#### Single sign-on: how the session reaches the panel
+
+`/auth/oauth/callback` trades the provider's code for its tokens (`{issuer}/token`, with the PKCE
+`code_verifier`; `client_secret` only when one is set), reads the e-mail address from
+`{issuer}/userinfo` (or the ID token) and then sends the browser to `/#/?oauth_handoff=1`. No
+session token is ever put in an address. The callback leaves a single-use code in the cookie
+`fucf_handoff` instead (`HttpOnly`, `SameSite=Lax`, `Path=/client/v4/auth/oauth/handoff`,
+`Max-Age=60`, `Secure` over HTTPS), and the panel trades it with `POST /auth/oauth/handoff` for
+`{"token", "user"}`, as `/auth/login` answers. The code works once on any node of the fleet and
+for 60 seconds, and only the browser that started the sign-in holds it. A wrong, spent or
+expired code (or no cookie) is answered with `401` and error `2004`; the cookie is cleared either
+way.
+
+A failed sign-in ends at `/#/?oauth_error=<code>`. The codes carry no token, code, secret or
+response body; the details go to the node's log at `warn` level:
+
+| Code | Meaning |
+|---|---|
+| `provider:<error>` | the provider sent the browser back with this OAuth `error` (`access_denied`, `login_required`, ...); `provider:provider_error` when it was not a plain word |
+| `missing_code`, `missing_state` | the callback lacks `code` or `state` |
+| `missing_oauth_cookie`, `invalid_or_expired_state` | the `fucf_oauth` cookie from `/auth/oauth/login` is gone, expired (10 minutes) or for another sign-in |
+| `oauth_not_configured` | single sign-on is off or incomplete |
+| `token_exchange_failed:<class>` | `{issuer}/token` could not be reached: `dns`, `connect`, `timeout`, `tls`, `read`, `url` or `other` |
+| `token_exchange_rejected:<error>[:<detail>]` | `{issuer}/token` refused, with its OAuth `error` (`invalid_grant`, `invalid_client`, ...). For the texts of our own provider (`workers/auth`) a detail follows: `expired` (code unknown or expired), `used`, `redirect_uri`, `pkce`, `client`, `user`, `code` |
+| `token_exchange_rejected:http_<status>` | refused without an OAuth error object |
+| `invalid_token_response` | the token answer is not a JSON object |
+| `userinfo_missing_email` | neither `/userinfo` nor the ID token names an e-mail address |
+| `no_panel_account`, `account_disabled`, `account_error` | the address may not sign in here (no account and no auto-provisioning; disabled) |
+
+When our own provider answers `invalid_grant` with "invalid or expired code", the callback asks
+again a few times over about eight seconds: that provider keeps the code in Workers KV on the node
+that served `/authorize`, and the node that asks may see it only once replication brings it over.
+A code that is not found is not spent, so asking again weakens nothing; any other refusal is final.
 
 ### Your account (panel sessions only)
 

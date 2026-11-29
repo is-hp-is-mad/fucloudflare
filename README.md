@@ -1433,6 +1433,8 @@ Cloudflare 令牌（Zone DNS 编辑权限）放在 WSL 的 `~/.config/fucf-cf-to
 ### OAuth 2.0 / OIDC Worker 与 Kumo 主题界面
 
 - **OAuth 2.0 / OIDC Worker（`workers/auth/`）**：随仓提供自托管认证 Worker，基于 KV、D1 与 WebCrypto 实现完整的 OIDC Discovery / JWKS / Authorization Code + PKCE 流程，支持 Passkeys（WebAuthn）、Linux.do Connect / GitHub / Google 等第三方登录，以及与管理面板集成的 SSO（`/client/v4/oauth/config`、`/client/v4/auth/oauth/login`）。
+- **面板单点登录的交接**：回调换到令牌后不再把会话令牌放进地址栏（会进浏览器历史、可能随 Referer 泄露），而是写一个只有发起登录的浏览器才有的一次性交接码 Cookie（`fucf_handoff`，HttpOnly、只发往 `/client/v4/auth/oauth/handoff`、60 秒有效），面板拿它 `POST /auth/oauth/handoff` 换会话。登录失败时地址栏是 `/#/?oauth_error=<代码>`，面板把代码翻成中文说明（授权码已失效、回调地址不匹配、PKCE 校验失败、连不上认证服务等），详情写进节点日志；代码表见 `docs/api.md`。
+- **自托管认证 Worker 在本机群上时**：授权码存在浏览器所到节点的 Workers KV 里，面板节点换令牌时可能被解析到另一个节点，那里要等同步（约 3 秒一轮）才看得到这个码。回调遇到我们自己的认证 Worker 回答"invalid or expired code"时会在约 8 秒内重试几次；码没找到就没被用掉，重试不放松一次性校验。
 - **Cloudflare Kumo 风格界面**：管理面板采用 Cloudflare Kumo 视觉风格，支持亮色 / 暗色主题切换。
 
 ## 测试

@@ -508,6 +508,14 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - UDP 源地址能伪造，所以只由 UDP 指标触发的封禁只挡 UDP，写进单独的 `udpbanned*` 集合，主机要自己加规则才生效。节点状态 `status.ddos`，机群页每个节点卡片多一行"四层防护"，日志每分钟最多 10 条。
 - 没做或拿不准：直连 HTTP/3（没开 `--quic-fallback`）只能数不足 1200 字节的初始包；HTTP/3 前置、SMTP、DNS TCP 没接；封禁重启就丢，也没有手动解封的接口；没有区域级的安全事件；默认阈值要有人在真实的大 NAT 和办公网流量下核对。
 
+### 登录与手机布局修复
+
+- 2026-11-29 仓库所有者报的面板问题，一起修了。API 令牌登录现在先用这个令牌请求一次 `/account`，不对就提示"API 令牌不对"并停在令牌表单；只有之前能用的令牌被拒才说"登录已失效"。
+- OAuth 登录有三个问题：一是面板读不到 `#/?oauth_token=`（`URLSearchParams` 把键读成了 `/?oauth_token`），换令牌成功了也停在登录页；二是自托管认证 Worker 把授权码存在浏览器所到节点的 KV 里，面板节点换令牌时可能连到另一个节点，KV 要等约 3 秒一轮的同步才看得到这个码，于是 `invalid_grant` → `token_exchange_rejected`；三是会话令牌放在地址栏里，会进历史记录和 Referer。
+- 改法：新文件 `src/oauth.rs`。回调遇到我们 Worker 的"invalid or expired code"时在约 8 秒内重试几次（码没找到就没被用掉，PKCE、state 和一次性校验都没放松）；会话改用只发往 `/client/v4/auth/oauth/handoff` 的一次性 HttpOnly Cookie 交接，60 秒有效，全机群只能用一次，不再设 `fucf_session`；错误代码只含固定词（如 `token_exchange_rejected:invalid_grant:expired`、`token_exchange_failed:timeout`），详情进 warn 日志，面板翻成中文。
+- 手机布局：登录页的网格轨道改成 `minmax(0,1fr)`，OAuth 按钮能换行；顶栏在 600px 以下只留图标，域名选择框能收窄并显示省略号。环境里没有浏览器，只按 CSS 推算过，要有人在 375 和 412px 上实看一下。
+- 不需要改配置。留待验证：线上哪两个节点处理了 `/authorize` 和 `/token`、KV 实际同步时间、Android Chrome 下交接 Cookie 的表现。如果重试后还出现 `invalid_grant:expired`，可以考虑让 KV 写入立即触发同步推送（没做，会影响所有 Worker 的同步负载）；重试依赖 Worker 的原文"invalid or expired code"，改了那句重试就失效。
+
 ## 5. 部署（通过 Komari）
 
 本节覆盖第 0 节"不能运行测试"的说法中与上线有关的部分：代码仍然由 CI 编译和测试，你通过 Komari 的远程执行把
