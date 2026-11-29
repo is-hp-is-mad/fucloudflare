@@ -296,6 +296,26 @@ struct Args {
     #[arg(long, env = "FUCF_CACHE_DISK_DIR")]
     cache_disk_dir: Option<PathBuf>,
 
+    /// Directory of Cache Reserve, a third tier below the disk tier that
+    /// keeps what it lets go of zones with `cache_reserve` on (may be on
+    /// another disk; a directory of its own, not the disk tier's: `.c`,
+    /// `.k` and `.tmp` files there that are not cache files are deleted).
+    /// Unset: no reserve.
+    #[arg(long, env = "FUCF_CACHE_RESERVE_DIR")]
+    cache_reserve_dir: Option<PathBuf>,
+
+    /// Total size of Cache Reserve in MiB.
+    #[arg(long, env = "FUCF_CACHE_RESERVE_MB", default_value_t = 10240)]
+    cache_reserve_mb: u64,
+
+    /// Largest object Cache Reserve keeps, in MiB.
+    #[arg(long, env = "FUCF_CACHE_RESERVE_MAX_OBJECT_MB", default_value_t = 32)]
+    cache_reserve_max_object_mb: u64,
+
+    /// Days an object stays in Cache Reserve without being used.
+    #[arg(long, env = "FUCF_CACHE_RESERVE_DAYS", default_value_t = edge::reserve::RETENTION_DAYS)]
+    cache_reserve_days: u64,
+
     /// Host names of this deployment's nameservers, assigned to new zones.
     #[arg(long = "ns", env = "FUCF_NS", value_delimiter = ',', default_value = "ns1.fucf.local,ns2.fucf.local")]
     name_servers: Vec<String>,
@@ -546,6 +566,7 @@ async fn main() -> anyhow::Result<()> {
         let memory = args.cache_mb * 1024 * 1024;
         let dir = args.cache_disk_dir.clone().unwrap_or_else(|| args.data_dir.join("cache"));
         let disk = args.cache_disk_mb * 1024 * 1024;
+        let disk_dir = dir.clone();
         let tiered = if disk > 0 {
             match tokio::task::spawn_blocking(move || edge::cache::Cache::with_disk(memory, dir, disk)).await? {
                 Ok(c) => Some(c),
@@ -557,7 +578,11 @@ async fn main() -> anyhow::Result<()> {
         } else {
             None
         };
-        Arc::new(tiered.unwrap_or_else(|| edge::cache::Cache::new(memory)))
+        let cache = tiered.unwrap_or_else(|| edge::cache::Cache::new(memory));
+        if let Some(dir) = args.cache_reserve_dir.clone() {
+            open_reserve(&cache, &args, dir, disk_dir).await?;
+        }
+        Arc::new(cache)
     };
     // Challenge clearances are derived from the token: the nodes of a fleet
     // share it, so they accept each other's, and restarts do not void them.
@@ -894,6 +919,9 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
     tokio::spawn(apply_purges(store.clone(), cache.clone()));
+    if cache.reserve_usage().is_some() {
+        tokio::spawn(edge::reserve::follow(store.clone(), cache.clone()));
+    }
     let mut internal_listeners = vec![args.api_listen];
     if let Some(addr) = args.h3_front_listen {
         internal_listeners.push(addr);
@@ -1227,6 +1255,44 @@ impl Telemetry {
             self.save_async().await;
         }
     }
+}
+
+/// Put Cache Reserve below the cache's disk tier. A reserve that cannot be
+/// had (no disk tier, the disk tier's own directory, a directory that cannot
+/// be opened) is logged and left out: the cache works without it.
+async fn open_reserve(cache: &edge::cache::Cache, args: &Args, dir: PathBuf, disk_dir: PathBuf) -> anyhow::Result<()> {
+    if args.cache_disk_mb == 0 {
+        tracing::warn!("edge cache reserve: needs the disk tier (--cache-disk-mb above 0); no reserve");
+        return Ok(());
+    }
+    let same = |a: &std::path::Path, b: &std::path::Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    if same(&dir, &disk_dir) {
+        tracing::warn!("edge cache reserve: {} is the disk tier's directory; no reserve", dir.display());
+        return Ok(());
+    }
+    if args.cache_reserve_mb == 0 || args.cache_reserve_max_object_mb == 0 || args.cache_reserve_days == 0 {
+        tracing::warn!("edge cache reserve: its size, largest object and days must be above 0; no reserve");
+        return Ok(());
+    }
+    let cfg = edge::reserve::Config {
+        dir,
+        max_bytes: args.cache_reserve_mb.saturating_mul(1024 * 1024),
+        max_object: args.cache_reserve_max_object_mb.saturating_mul(1024 * 1024),
+        retention: Duration::from_secs(args.cache_reserve_days.saturating_mul(86400)),
+    };
+    match tokio::task::spawn_blocking(move || edge::reserve::Reserve::open(cfg)).await? {
+        Ok(reserve) => {
+            if cache.attach_reserve(reserve).is_err() {
+                tracing::warn!("edge cache reserve: the disk tier could not be opened; no reserve");
+            }
+        }
+        Err(e) => tracing::warn!("edge cache reserve: cannot open it ({e}); no reserve"),
+    }
+    Ok(())
 }
 
 /// Apply cache purges recorded in the configuration (on every node).

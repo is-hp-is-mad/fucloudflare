@@ -209,7 +209,8 @@ pub fn need(path: &str) -> Need {
         ["zones", z, first, ..] => {
             let area = match *first {
                 "dns_records" => Area::Dns,
-                "settings" | "dnssec" => Area::ZoneSettings,
+                // `cache`: `/cache/cache_reserve`, a zone setting under Cloudflare's own path
+                "settings" | "dnssec" | "cache" => Area::ZoneSettings,
                 "purge_cache" => Area::CachePurge,
                 "firewall" | "rate_limits" | "security" | "leaked-credential-checks" | "signed_urls" => Area::Firewall,
                 "ssl" | "custom_certificates" | "custom_hostnames" | "origin_ca" => Area::Ssl,
@@ -473,6 +474,7 @@ mod tests {
         assert!(GROUPS.iter().all(|g| g.id.len() == 32 && g.id.bytes().all(|b| b.is_ascii_hexdigit())));
         assert_eq!(need("/zones/z1/dns_records/r1"), Need::Zone(Area::Dns, Some("z1".into())));
         assert_eq!(need("/zones/z1/purge_cache"), Need::Zone(Area::CachePurge, Some("z1".into())));
+        assert_eq!(need("/zones/z1/cache/cache_reserve"), Need::Zone(Area::ZoneSettings, Some("z1".into())), "a zone setting at Cloudflare's own path");
         assert_eq!(need("/kv/namespaces"), Need::Account(Area::WorkersKv));
         assert_eq!(need("/account/password"), Need::Closed);
         assert_eq!(need("/users"), Need::Closed);

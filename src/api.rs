@@ -169,6 +169,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         )
         .route("/zones/{zone_id}/settings", get(get_settings))
         .route("/zones/{zone_id}/settings/{name}", get(get_setting).patch(patch_setting))
+        .route("/zones/{zone_id}/cache/cache_reserve", get(get_cache_reserve).patch(patch_cache_reserve))
         .route("/zones/{zone_id}/purge_cache", post(purge_cache))
         .route("/zones/{zone_id}/security/events", get(security_events))
         .route("/zones/{zone_id}/ssl/certificate_packs", get(list_packs).post(create_pack))
@@ -2355,6 +2356,16 @@ async fn patch_setting(State(st): St, Path((zone_id, name)): Path<(String, Strin
     ok(setting_json(&z, &name)?)
 }
 
+/// Cloudflare's own path for the zone setting `cache_reserve`
+/// (crate::edge::reserve), answered like `/settings/cache_reserve`.
+async fn get_cache_reserve(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
+    ok(setting_json(&st.store.get_zone(&zone_id)?, "cache_reserve")?)
+}
+
+async fn patch_cache_reserve(st: St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    patch_setting(st, Path((zone_id, "cache_reserve".to_string())), bytes).await
+}
+
 // ------------------------------------------------------------- e-mail ----
 
 /// This node's side of mail routing: the listener, its names, where it
@@ -4021,6 +4032,74 @@ mod tests {
         assert!(!enabled(&st, &z).contains(&"add_security_headers".to_string()));
         assert_eq!(as_token(&write, "DELETE", &base, vec![]).await, StatusCode::OK);
         assert!(enabled(&st, &z).is_empty(), "DELETE turns every one off");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cache_reserve_is_a_zone_setting_off_by_default_also_at_cloudflares_path_and_needs_zone_settings_write() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-cr-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let admin = match st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let zone = st.store.create_zone("example.com").unwrap();
+        let other = st.store.create_zone("example.net").unwrap();
+        let z = zone.id.clone();
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let base = format!("/client/v4/zones/{z}/cache/cache_reserve");
+        let value = |st: &ApiState, id: &str| st.store.get_zone(id).unwrap().settings.cache_reserve;
+
+        let (sc, b) = call(&mut app, "GET", &base, vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((r["id"].clone(), r["value"].clone(), r["editable"].clone()), (json!("cache_reserve"), json!("off"), json!(true)));
+        let (sc, b) = call(&mut app, "PATCH", &base, br#"{"value": "on"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["result"]["value"], "on");
+        assert_eq!((value(&st, &z).as_str(), value(&st, &other.id).as_str()), ("on", "off"), "the other zone is untouched");
+        let (sc, b) = call(&mut app, "GET", &format!("/client/v4/zones/{z}/settings/cache_reserve"), vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["value"].clone()), (StatusCode::OK, json!("on")), "the same setting at the generic path");
+
+        for bad in [&br#"{"value": true}"#[..], br#"{"value": "ON"}"#, br#"{"value": "yes"}"#, br#"{"value": ""}"#, br#"{"value": null}"#, br#"{}"#, b"not json"] {
+            let (sc, _) = call(&mut app, "PATCH", &base, bad.to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(bad));
+        }
+        let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/zones/{z}/settings/cache_reserve"), br#"{"value": "maybe"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "the generic path checks it too");
+        assert_eq!(value(&st, &z), "on", "a refused change changes nothing");
+        for method in ["GET", "PATCH"] {
+            let (sc, _) = call(&mut app, method, "/client/v4/zones/0123456789abcdef0123456789abcdef/cache/cache_reserve", br#"{"value": "off"}"#.to_vec()).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{method}");
+        }
+
+        // tokens: Zone Settings, as for every zone setting; one zone is not another
+        let mut token = async |group: &str| {
+            let spec = json!({
+                "name": group,
+                "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.zone.{z}"): "*" }, "permission_groups": [{ "name": group }] }],
+            });
+            let h = vec![("authorization", admin.as_str()), ("content-type", "application/json")];
+            let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", h, spec.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap())
+        };
+        let purge = token("Cache Purge").await;
+        let read = token("Zone Settings Read").await;
+        let write = token("Zone Settings Write").await;
+        let mut as_token = async |bearer: &str, method: &str, path: &str, body: Vec<u8>| {
+            call_raw(&mut app, method, path, vec![("authorization", bearer), ("content-type", "application/json")], body).await.0
+        };
+        let off = br#"{"value": "off"}"#.to_vec();
+        assert_eq!(as_token(&purge, "GET", &base, vec![]).await, StatusCode::FORBIDDEN);
+        assert_eq!(as_token(&read, "GET", &base, vec![]).await, StatusCode::OK);
+        assert_eq!(as_token(&read, "PATCH", &base, off.clone()).await, StatusCode::FORBIDDEN);
+        assert_eq!(as_token(&write, "GET", &format!("/client/v4/zones/{}/cache/cache_reserve", other.id), vec![]).await, StatusCode::FORBIDDEN, "another zone");
+        assert_eq!(as_token(&write, "PATCH", &base, off).await, StatusCode::OK);
+        assert_eq!(value(&st, &z), "off");
 
         let _ = std::fs::remove_dir_all(dir);
     }

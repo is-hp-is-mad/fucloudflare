@@ -60,6 +60,7 @@ impl NodeInfo {
             "host_memory_bytes": proc_kb(&meminfo, "MemTotal:"),
             "host_memory_available_bytes": proc_kb(&meminfo, "MemAvailable:"),
             "cache": { "bytes": cache_bytes, "objects": cache_objects, "max_bytes": cache_max },
+            "cache_reserve": self.cache.reserve_usage().map(|(bytes, objects, max)| json!({ "bytes": bytes, "objects": objects, "max_bytes": max })),
             "listeners": self.listeners,
             "limit_state": limit.as_str(),
             "usage": self.limits.usage(),

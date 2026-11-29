@@ -196,6 +196,10 @@ pub struct Settings {
     /// let go is fetched again by itself. 0, or from one chunk to
     /// crate::edge::cache::MAX_OBJECT.
     pub cache_chunking: u64,
+    /// Cache Reserve (crate::edge::reserve), `on` / `off` as Cloudflare's:
+    /// what the disk tier lets go of this zone is kept in the reserve of
+    /// the nodes that have one (`--cache-reserve-dir`).
+    pub cache_reserve: String,
     /// Visitors' client certificates (crate::edge::mtls): `on` refuses (403)
     /// every request that did not come with a certificate `--mtls-ca` verified.
     pub mtls: String,
@@ -268,6 +272,7 @@ impl Default for Settings {
             dns_transfer_to: Vec::new(),
             cache_tier_node: String::new(),
             cache_chunking: 0,
+            cache_reserve: "off".into(),
             mtls: "off".into(),
             early_hints_links: Vec::new(),
             image_resizing: false,
@@ -318,6 +323,7 @@ impl Settings {
         if self.cache_chunking != 0 && !(crate::edge::chunked::CHUNK..=crate::edge::cache::MAX_OBJECT).contains(&self.cache_chunking) {
             return invalid("cache_chunking is 0 (off), or 524288 to 33554432 bytes");
         }
+        one_of("cache_reserve", &self.cache_reserve, &crate::edge::reserve::VALUES)?;
         if !(10..=3600).contains(&self.origin_check_interval) {
             return invalid("origin_check_interval is 10 to 3600 seconds");
         }

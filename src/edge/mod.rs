@@ -30,6 +30,7 @@ pub mod pageshield;
 pub mod proxy;
 pub mod quic_mux;
 pub mod reqlog;
+pub mod reserve;
 pub mod scrape;
 pub mod signedurl;
 pub mod stats;

@@ -1,6 +1,8 @@
 //! Edge cache with Cloudflare-like default eligibility rules: a memory tier
 //! for what is hot, and optionally a disk tier that holds more and survives
-//! restarts. Both evict what was used least recently.
+//! restarts. Both evict what was used least recently. Below the disk tier
+//! there may be a third, Cache Reserve (crate::edge::reserve), which keeps
+//! what the disk tier lets go.
 
 use bytes::Bytes;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -9,8 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::reserve::{Handover, Reserve};
 
 /// Largest single response we will buffer and store.
 pub const MAX_OBJECT: u64 = 32 * 1024 * 1024;
@@ -105,7 +109,7 @@ pub fn stale_while_revalidate(headers: &HeaderMap) -> Duration {
     Duration::from_secs(secs.unwrap_or(0).min(86400))
 }
 
-fn split_tags<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
+pub(super) fn split_tags<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
     values.flat_map(|v| v.split(',')).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
 }
 
@@ -258,7 +262,7 @@ pub fn decide(path: &str, status: StatusCode, headers: &HeaderMap, force: bool, 
 
 /// Does an entry count as an object of its own (what a purge reports)?
 /// The chunks of an object kept in chunks do not: they go with it.
-fn is_object(piece: &Option<Piece>) -> bool {
+pub(super) fn is_object(piece: &Option<Piece>) -> bool {
     !matches!(piece, Some(Piece::Chunk { .. }))
 }
 
@@ -276,7 +280,7 @@ pub struct Cache {
     disk: Option<Disk>,
 }
 
-fn unix_ms(t: SystemTime) -> u64 {
+pub(super) fn unix_ms(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -302,7 +306,7 @@ impl Cache {
         (inner.bytes, inner.map.len(), self.max_bytes)
     }
 
-    /// Forget everything.
+    /// Forget everything, Cache Reserve included.
     pub fn clear(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.map.clear();
@@ -311,6 +315,39 @@ impl Cache {
         if let Some(disk) = &self.disk {
             disk.clear();
         }
+        if let Some(reserve) = self.reserve() {
+            reserve.clear();
+        }
+    }
+
+    /// Put Cache Reserve below the disk tier: from now on what the disk
+    /// tier lets go of the zones [`Cache::set_reserve_zones`] names is kept
+    /// there. It needs the disk tier (it takes that tier's files as they
+    /// are); without one, or a second time, it is handed back.
+    pub fn attach_reserve(&self, reserve: Reserve) -> Result<(), Reserve> {
+        match &self.disk {
+            Some(disk) => disk.reserve.set(reserve),
+            None => Err(reserve),
+        }
+    }
+
+    fn reserve(&self) -> Option<&Reserve> {
+        self.disk.as_ref()?.reserve.get()
+    }
+
+    /// The zones whose objects go to Cache Reserve and are read back from
+    /// it (their setting `cache_reserve` is on); every other zone's stay
+    /// where they are until they age out or are purged.
+    pub fn set_reserve_zones(&self, zones: std::collections::HashSet<String>) {
+        if let Some(reserve) = self.reserve() {
+            reserve.set_zones(zones);
+        }
+    }
+
+    /// Bytes and objects in Cache Reserve and the size it may grow to, if
+    /// there is one.
+    pub fn reserve_usage(&self) -> Option<(u64, usize, u64)> {
+        self.reserve().map(Reserve::usage)
     }
 
     fn memory_get(&self, key: &str) -> Option<Arc<Entry>> {
@@ -327,15 +364,21 @@ impl Cache {
         self.memory_get(key).or_else(|| self.memory_get(&identity_key(key)?))
     }
 
-    /// From memory, else from disk (then kept in memory again).
+    /// From memory, else from disk (then kept in memory again), else from
+    /// Cache Reserve (then kept on disk and in memory again).
     pub async fn lookup(&self, key: &str) -> Option<Arc<Entry>> {
         if let Some(hit) = self.get(key) {
             return Some(hit);
         }
         self.disk.as_ref()?;
         let candidates: Vec<String> = [Some(key.to_string()), identity_key(key)].into_iter().flatten().collect();
+        for k in &candidates {
+            if let Some(entry) = self.from_disk(k.clone()).await {
+                return Some(entry);
+            }
+        }
         for k in candidates {
-            if let Some(entry) = self.from_disk(k).await {
+            if let Some(entry) = self.read_reserve(k).await {
                 return Some(entry);
             }
         }
@@ -343,12 +386,15 @@ impl Cache {
     }
 
     /// Exactly the entry under `key` (no shared uncompressed copy is looked
-    /// for), from memory, else from disk: the chunks of an object, whose
-    /// keys must never lead to another entry.
+    /// for), from memory, else from disk, else from Cache Reserve: the
+    /// chunks of an object, whose keys must never lead to another entry.
     pub async fn lookup_exact(&self, key: &str) -> Option<Arc<Entry>> {
-        match self.memory_get(key) {
+        if let Some(hit) = self.memory_get(key) {
+            return Some(hit);
+        }
+        match self.from_disk(key.to_string()).await {
             Some(hit) => Some(hit),
-            None => self.from_disk(key.to_string()).await,
+            None => self.read_reserve(key.to_string()).await,
         }
     }
 
@@ -369,6 +415,26 @@ impl Cache {
                 None
             }
         }
+    }
+
+    /// The entry under `key` in Cache Reserve (of a zone that has it on),
+    /// put back on disk and in memory. It is given out only when no purge
+    /// came while it was read: a purge must not be undone by a read that
+    /// was under way.
+    async fn read_reserve(&self, key: String) -> Option<Arc<Entry>> {
+        let reserve = self.reserve()?;
+        let (file, epoch) = reserve.find(&key)?;
+        let path = file.clone();
+        let Some(entry) = tokio::task::spawn_blocking(move || read_file(&path)).await.ok().flatten() else {
+            reserve.forget(&key);
+            return None;
+        };
+        if !reserve.confirm(&key, &file, epoch) {
+            return None;
+        }
+        let entry = Arc::new(entry);
+        self.keep(key, entry.clone());
+        Some(entry)
     }
 
     /// The key under which [`Cache::put`] keeps an uncompressed answer to a
@@ -403,7 +469,11 @@ impl Cache {
     /// Keep `entry` under exactly `key`: unlike [`Cache::put`], an
     /// uncompressed one is not moved to the shared key.
     pub fn put_exact(&self, key: String, entry: Entry) {
-        let entry = Arc::new(entry);
+        self.keep(key, Arc::new(entry));
+    }
+
+    /// Keep `entry` in memory, and on disk where the disk tier takes it.
+    fn keep(&self, key: String, entry: Arc<Entry>) {
         if let Some(disk) = &self.disk {
             if entry.ttl >= Duration::from_secs(30) && entry.size() <= disk.max_bytes / 8 {
                 disk.write(key.clone(), entry.clone());
@@ -440,7 +510,8 @@ impl Cache {
         }
     }
 
-    /// Forget the entry under exactly `key`, in memory and on disk.
+    /// Forget the entry under exactly `key`, in memory, on disk and in
+    /// Cache Reserve.
     pub fn remove(&self, key: &str) {
         let mut inner = self.inner.lock().unwrap();
         if let Some((old, _)) = inner.map.remove(key) {
@@ -449,6 +520,9 @@ impl Cache {
         drop(inner);
         if let Some(disk) = &self.disk {
             disk.forget(key);
+        }
+        if let Some(reserve) = self.reserve() {
+            reserve.forget(key);
         }
     }
 
@@ -464,6 +538,10 @@ impl Cache {
         drop(inner);
         if let Some(disk) = &self.disk {
             gone = gone.max(disk.remove_where(&|m| pred(&m.zone_id, &m.url)));
+        }
+        // after the disk tier: what it was letting go meanwhile is dropped too (see crate::edge::reserve)
+        if let Some(reserve) = self.reserve() {
+            gone = gone.max(reserve.remove_where(&|zone, url, _| pred(zone, url)));
         }
         gone
     }
@@ -486,6 +564,9 @@ impl Cache {
         if let Some(disk) = &self.disk {
             gone = gone.max(disk.remove_where(&|m| m.zone_id == zone_id && hit(&m.tags)));
         }
+        if let Some(reserve) = self.reserve() {
+            gone = gone.max(reserve.remove_where(&|zone, _, tags| zone == zone_id && hit(tags)));
+        }
         gone
     }
 
@@ -502,7 +583,8 @@ impl Cache {
         self.remove_where(|zone, url| zone == zone_id && wanted.iter().any(|w| if prefix { url.starts_with(w) } else { url == *w }))
     }
 
-    /// Wait until what was handed to the disk tier is written (tests, shutdown).
+    /// Wait until what was handed to the disk tier is written, and what it
+    /// let go of is in Cache Reserve (tests, shutdown).
     pub fn flush(&self) {
         if let Some(disk) = &self.disk {
             let (tx, rx) = mpsc::channel();
@@ -510,26 +592,52 @@ impl Cache {
                 let _ = rx.recv_timeout(Duration::from_secs(10));
             }
         }
+        if let Some(reserve) = self.reserve() {
+            reserve.flush();
+        }
     }
 }
 
 // ------------------------------------------------------------- disk tier ----
 
-/// What a cache file starts with (after a 4-byte length).
+/// What a cache file starts with (after a 4-byte length). Cache Reserve
+/// (crate::edge::reserve) keeps the disk tier's files as they are, so it
+/// reads them with [`read_head`] and [`read_file`] too.
 #[derive(Serialize, Deserialize)]
-struct FileHead {
-    key: String,
+pub(super) struct FileHead {
+    pub(super) key: String,
     status: u16,
-    headers: Vec<(String, String)>,
+    pub(super) headers: Vec<(String, String)>,
     /// When it was stored, and for how long it is fresh (ms).
-    stored_ms: u64,
-    ttl_ms: u64,
-    zone_id: String,
-    url: String,
+    pub(super) stored_ms: u64,
+    pub(super) ttl_ms: u64,
+    pub(super) zone_id: String,
+    pub(super) url: String,
     /// Left out for an entry that is not part of an object kept in chunks,
     /// so such files are written exactly as before chunks existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    piece: Option<Piece>,
+    pub(super) piece: Option<Piece>,
+}
+
+impl FileHead {
+    /// The origin's `Cache-Tag`s.
+    pub(super) fn tags(&self) -> Vec<String> {
+        split_tags(self.headers.iter().filter(|(n, _)| n == "cache-tag").map(|(_, v)| v.as_str()))
+    }
+    /// Can the origin be asked whether it changed (see [`Entry::has_validator`])?
+    pub(super) fn has_validator(&self) -> bool {
+        self.headers.iter().any(|(n, _)| n == "etag" || n == "last-modified")
+    }
+}
+
+/// The head of a cache file and the file's size.
+pub(super) fn read_head(path: &std::path::Path) -> Option<(FileHead, usize)> {
+    Disk::head(path)
+}
+
+/// The entry a cache file holds.
+pub(super) fn read_file(path: &std::path::Path) -> Option<Entry> {
+    Disk::read(path)
 }
 
 struct Meta {
@@ -542,6 +650,18 @@ struct Meta {
     used: u64,
     /// A chunk of an object kept in chunks: not counted as an object of its own.
     chunk: bool,
+    /// When it was stored and for how long it is fresh (ms), and whether it
+    /// can be revalidated: what Cache Reserve asks before taking it.
+    stored_ms: u64,
+    ttl_ms: u64,
+    validator: bool,
+}
+
+impl Meta {
+    /// What Cache Reserve is handed when the disk tier lets this go.
+    fn handover(self, key: String) -> Handover {
+        Handover { key, file: self.file, size: self.size as u64, zone_id: self.zone_id, url: self.url, tags: self.tags, chunk: self.chunk, stored_ms: self.stored_ms }
+    }
 }
 
 #[derive(Default)]
@@ -562,10 +682,12 @@ struct Disk {
     max_bytes: usize,
     index: Arc<Mutex<Index>>,
     jobs: Mutex<mpsc::Sender<Job>>,
+    /// Cache Reserve, once attached; the writer hands it what it evicts.
+    reserve: Arc<OnceLock<Reserve>>,
 }
 
 /// Kept on disk this long past expiry, to be served when the origin fails.
-fn keep_until(stored_ms: u64, ttl_ms: u64) -> u64 {
+pub(super) fn keep_until(stored_ms: u64, ttl_ms: u64) -> u64 {
     stored_ms + ttl_ms + STALE_IF_ERROR.as_millis() as u64
 }
 
@@ -588,7 +710,8 @@ impl Disk {
             }
             match Disk::head(&path) {
                 Some((head, size)) if keep_until(head.stored_ms, head.ttl_ms) > now => {
-                    found.push((head.stored_ms, head.key, Meta { file: path, size, tags: split_tags(head.headers.iter().filter(|(n, _)| n == "cache-tag").map(|(_, v)| v.as_str())), zone_id: head.zone_id, url: head.url, used: 0, chunk: !is_object(&head.piece) }));
+                    let meta = Meta { file: path, size, tags: head.tags(), validator: head.has_validator(), zone_id: head.zone_id, url: head.url, used: 0, chunk: !is_object(&head.piece), stored_ms: head.stored_ms, ttl_ms: head.ttl_ms };
+                    found.push((head.stored_ms, head.key, meta));
                 }
                 _ => {
                     let _ = std::fs::remove_file(&path);
@@ -611,10 +734,11 @@ impl Disk {
             }
         }
         let index = Arc::new(Mutex::new(index));
+        let reserve = Arc::new(OnceLock::new());
         let (tx, rx) = mpsc::channel::<Job>();
-        let (writer_index, writer_dir) = (index.clone(), dir.clone());
-        std::thread::Builder::new().name("fucf-cache-disk".into()).spawn(move || Disk::writer(rx, writer_index, writer_dir, max_bytes))?;
-        let disk = Disk { dir, max_bytes, index, jobs: Mutex::new(tx) };
+        let (writer_index, writer_dir, writer_reserve) = (index.clone(), dir.clone(), reserve.clone());
+        std::thread::Builder::new().name("fucf-cache-disk".into()).spawn(move || Disk::writer(rx, writer_index, writer_dir, max_bytes, writer_reserve))?;
+        let disk = Disk { dir, max_bytes, index, jobs: Mutex::new(tx), reserve };
         disk.evict();
         let (bytes, objects) = {
             let i = disk.index.lock().unwrap();
@@ -718,32 +842,62 @@ impl Disk {
     }
 
     /// Drop the least recently used until the tier fits again (10% to spare).
+    /// Only at start, before Cache Reserve can be attached: nothing is handed on.
     fn evict(&self) {
-        Disk::evict_index(&self.index, self.max_bytes, &self.jobs.lock().unwrap());
+        let (_, gone) = Disk::evict_index(&self.index, self.max_bytes, None);
+        Disk::retire(gone, None, 0, &self.jobs.lock().unwrap());
     }
 
-    fn evict_index(index: &Mutex<Index>, max_bytes: usize, jobs: &mpsc::Sender<Job>) {
+    /// Take the least recently used out of the index until the tier fits
+    /// again (10% to spare). Also gives Cache Reserve's purge count as it
+    /// was while they were still in the index (see crate::edge::reserve):
+    /// a purge that comes after this then voids their handover.
+    fn evict_index(index: &Mutex<Index>, max_bytes: usize, reserve: Option<&Reserve>) -> (u64, Vec<(String, Meta)>) {
         let mut index = index.lock().unwrap();
+        let epoch = reserve.map_or(0, Reserve::epoch);
         if index.bytes <= max_bytes {
-            return;
+            return (epoch, Vec::new());
         }
         let mut all: Vec<(u64, String)> = index.map.iter().map(|(k, m)| (m.used, k.clone())).collect();
         all.sort();
         let goal = max_bytes / 10 * 9;
-        let mut files = Vec::new();
+        let mut gone = Vec::new();
         for (_, k) in all {
             if index.bytes <= goal {
                 break;
             }
             if let Some(m) = index.map.remove(&k) {
                 index.bytes -= m.size;
-                files.push(m.file);
+                gone.push((k, m));
             }
         }
-        let _ = jobs.send(Job::Remove(files));
+        (epoch, gone)
     }
 
-    fn writer(rx: mpsc::Receiver<Job>, index: Arc<Mutex<Index>>, dir: PathBuf, max_bytes: usize) {
+    /// The files of evicted entries go to Cache Reserve where it takes them,
+    /// else they are removed.
+    fn retire(gone: Vec<(String, Meta)>, reserve: Option<&Reserve>, epoch: u64, jobs: &mpsc::Sender<Job>) {
+        if gone.is_empty() {
+            return;
+        }
+        let now = unix_ms(SystemTime::now());
+        let mut files = Vec::new();
+        for (key, m) in gone {
+            match reserve.filter(|r| r.eligible(&m.zone_id, m.size as u64, m.stored_ms, m.ttl_ms, m.validator, now)) {
+                Some(r) => {
+                    if let Err(file) = r.take(m.handover(key), epoch) {
+                        files.push(file);
+                    }
+                }
+                None => files.push(m.file),
+            }
+        }
+        if !files.is_empty() {
+            let _ = jobs.send(Job::Remove(files));
+        }
+    }
+
+    fn writer(rx: mpsc::Receiver<Job>, index: Arc<Mutex<Index>>, dir: PathBuf, max_bytes: usize, reserve: Arc<OnceLock<Reserve>>) {
         // removals go back through the same queue, so they keep their order with writes
         let (again, more) = mpsc::channel::<Job>();
         loop {
@@ -791,7 +945,18 @@ impl Disk {
                         let mut index = index.lock().unwrap();
                         index.clock += 1;
                         let used = index.clock;
-                        let meta = Meta { file: path.clone(), size, zone_id: entry.zone_id.clone(), url: entry.url.clone(), tags: tags_of(&entry.headers), used, chunk: !is_object(&entry.piece) };
+                        let meta = Meta {
+                            file: path.clone(),
+                            size,
+                            zone_id: entry.zone_id.clone(),
+                            url: entry.url.clone(),
+                            tags: tags_of(&entry.headers),
+                            used,
+                            chunk: !is_object(&entry.piece),
+                            stored_ms: head.stored_ms,
+                            ttl_ms: head.ttl_ms,
+                            validator: entry.has_validator(),
+                        };
                         if let Some(old) = index.map.insert(key, meta) {
                             index.bytes -= old.size;
                             // the key went from a `.c` to a `.k` file or back
@@ -801,7 +966,8 @@ impl Disk {
                         }
                         index.bytes += size;
                     }
-                    Disk::evict_index(&index, max_bytes, &again);
+                    let (epoch, gone) = Disk::evict_index(&index, max_bytes, reserve.get());
+                    Disk::retire(gone, reserve.get(), epoch, &again);
                 }
             }
         }

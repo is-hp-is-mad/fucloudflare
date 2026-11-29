@@ -57,6 +57,8 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 | `--mail-relay` | 无 | 外发邮件中继（`smtp://[user:pass@]host[:587]` 强制 STARTTLS，或 `smtps://[user:pass@]host[:465]` 隐式 TLS）；出方向 25 端口受限的云主机必须配置 |
 | `--cache-mb` | `512` | 边缘缓存上限 |
 | `--cache-disk-mb` / `--cache-disk-dir` | `150` / `<数据目录>/cache` | 边缘缓存的磁盘层大小（MiB，`0` 为只用内存）和目录：放内存里放不下的、以及重启前缓存的对象 |
+| `--cache-reserve-dir` | 无（关闭） | Cache Reserve 的目录：磁盘层淘汰的、开了 `cache_reserve` 的域名的对象移到这里，可以放在另一块盘上；要有磁盘层，不能和磁盘层同一个目录；要用专用目录，里面读不出来的 `.c`、`.k`、`.tmp` 文件会被删掉 |
+| `--cache-reserve-mb` / `--cache-reserve-max-object-mb` / `--cache-reserve-days` | `10240` / `32` / `30` | Cache Reserve 的总大小（MiB）、单个对象上限（MiB）和保留天数（这么多天没人访问就删，和 Cloudflare 默认的 30 天一样） |
 | `--data-dir` | `data` | 配置 `state.json`、`api_token`、分析数据 `analytics.json`、安全事件 `events.json`、ACME 账户 `acme_account.json`、本节点流量计数 `usage.json` |
 | `--api-token` | 自动生成 | 机群自己的 API 令牌（节点之间、运维脚本用，拥有全部权限）；不给时生成一个存进 `<数据目录>/api_token` |
 | `--ns` | `ns1.fucf.local,ns2.fucf.local` | 本部署的名称服务器主机名，分配给新建的区域 |
@@ -176,6 +178,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `origin_check_path` / `origin_check_interval` | 路径（默认空，最长 256 字节）/ 秒（默认 30，10–3600） | 源站主动健康检查：每个节点按这个间隔向区域里已代理的 A/AAAA 记录的每个地址发 GET 请求这个路径（按访客访问该名字的方式连过去，5 秒超时，User-Agent `fucf-health/<版本>`；回源规则改送别处的地址、通配符名字和暂停的区域不查）。2xx/3xx 算通过，连续两次失败（无应答或别的状态码）的地址排到最后，通过一次就恢复；`GET /zones/{id}/origins/health` 查看本节点的检查结果（`name`、`address`、`healthy`、`failures`、`checked_at`、`detail`；面板：域名 → SSL/TLS → 源站健康） |
 | `cache_tier_node` | 节点名（默认空） | 分层缓存：其他节点的 GET/HEAD 请求经这个节点回源（HTTPS，按访客的方式请求它），它的缓存供全机群共用，源站只被它请求；该节点刚失败过时改为直接回源。建议选离源站近的节点。保存时不检查节点是否存在：写的不是机群里的节点、在它自己身上、或请求已被回源规则或记录的 `origin.node` 送去别处时，不分层（面板：域名 → 缓存 → 分层缓存） |
 | `cache_chunking` | 字节（默认 0） | 大文件分片缓存：不小于这个大小的对象按 512 KiB 一片存进边缘缓存，Range 请求只读涉及的片；0 为关闭，否则 524288 到 33554432（见"缓存"里的"大文件分片"；面板：域名 → 缓存 → 大文件分片） |
+| `cache_reserve` | `off`（默认）/ `on` | Cache Reserve：节点磁盘层淘汰的这个域名的对象移进节点的 Cache Reserve 目录，再有人访问时从那里读回、放回上层，见"缓存"里的"Cache Reserve"（面板：域名 → 缓存 → Cache Reserve） |
 | `early_hints_links` | 字符串数组（默认空，最多 16 条） | 预加载提示：给这个域名的 HTML 页面（200 应答）加上 `Link` 头，见"预加载提示（代替 Early Hints）"（面板：域名 → 缓存 → 预加载提示） |
 | `image_resizing` | bool（默认关） | 图片缩放：`/cdn-cgi/image/<参数>/<路径>` 返回本站图片缩放、转换格式后的结果，见"图片缩放"（面板：域名 → 缓存 → 图片缩放） |
 | `api_shield_schema_action` / `api_shield_fallthrough_action` | `none`(默认) / `log` / `block` | 请求体不符合接口的 schema、请求不匹配任何登记的接口时怎么处理，见"API Shield" |
@@ -531,6 +534,15 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
   按 URL、前缀、主机名、标签或全部清除时片一起清掉，`purged` 里一个对象只算一次。关闭这个设置后，分片存放的副本按未命中处理，被整份的新副本替换。
   没变的：单个对象仍以 32 MiB 为上限；源站应答仍是整份读完才开始发给访客（边读边切片，切好的片直接用来应答）；没有 `Content-Length` 的应答整份存放；
   缓存里没有的对象收到 Range 请求时照旧原样回源、应答不入缓存。
+- Cache Reserve：内存、磁盘之下的第三层，节点用 `--cache-reserve-dir` 启动才有（要有磁盘层，目录可以在另一块盘上），区域设置 `cache_reserve` 为 `on` 的域名才用
+  （也可以用 Cloudflare 的路径 `GET/PATCH /zones/{id}/cache/cache_reserve`，令牌要区域设置的读 / 写权限）。磁盘层淘汰这些域名的对象时，文件不删而是移进这个目录；
+  内存和磁盘都没命中的请求从这里读出来应答，并放回磁盘和内存，`fcf-cache-status` 和别的缓存副本一样（新鲜的是 `HIT`，过期的照常续期或按过期规则返回）。
+  进来的就是磁盘层原来那份：同样的缓存键（压缩和缓存规则加的部分都在）、响应头、标签和新鲜度，分片存放的对象一片一片地进来；缓存本来就不存的（`private`、`no-store`、不支持的 `Vary`）也到不了这里。
+  和 Cloudflare 一样只收新鲜期至少 10 小时的对象；Cloudflare 还要求有 `Content-Length`，这里缓存存的每个对象长度都已知，不再检查；过期超过 24 小时、又没有 `ETag`/`Last-Modified` 可以续期的也不收。
+  每个节点按 `--cache-reserve-mb`、`--cache-reserve-max-object-mb`、`--cache-reserve-days` 限制，满了先删最久没用的；重启后照样在（文件自己记着是什么，修改时间就是上次使用的时间）。
+  所有清除（URL、前缀、主机名、标签、全部，以及节点上的"清空缓存"）都会清掉这一层里对应的对象和分片，不管这个域名现在开没开；和 Cloudflare 不同，按标签、主机名、前缀、全部清除也是立即删除。
+  关闭设置后不再写入也不再读取，已存的对象等到期、被挤掉或被清除时删除；没有 `cache_reserve_clear`，要清空就清除全部缓存。
+  移进来的工作在后台做，排队太多时被淘汰的对象直接删除，不会拖慢请求。`GET /fleet` 里每个节点的 `status.cache_reserve` 是这一层的 `bytes`、`objects`、`max_bytes`（没有时为 `null`）。
 
 - 缓存：默认只缓存静态扩展名（js/css/图片/字体等），或源站显式返回 `Cache-Control: public` / `s-maxage`；
   遵守 `no-store/private/no-cache`、`Set-Cookie`、`Vary`。响应头 `fcf-cache-status`: `HIT / MISS / EXPIRED / REVALIDATED / STALE / UPDATING / BYPASS / DYNAMIC`（边缘自己应答的为 `NONE`）。

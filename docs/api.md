@@ -422,6 +422,7 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `session_affinity` | `false`, `true`: requests from one visitor address start with the same origin address |
 | `cache_tier_node` | `""`, or the name of a node (at most 64 bytes): tiered cache, see [Cache](#cache) |
 | `cache_chunking` | `0` (off), or `524288` to `33554432` bytes: objects of at least this size are cached in 512 KiB chunks, see [Cache](#large-objects-in-chunks) |
+| `cache_reserve` | `off`, `on`: what the disk tier lets go of the zone is kept in the nodes' Cache Reserve, see [Cache Reserve](#cache-reserve) |
 | `early_hints_links` | `[]`, or at most 16 `Link` header entries added to the zone's HTML pages: see [Preload hints](#preload-hints-instead-of-early-hints) |
 | `image_resizing` | `false`, `true`: `/cdn-cgi/image/<options>/<path>` serves the zone's own images resized, see [Image resizing](#image-resizing) |
 | `api_shield_schema_action` | `none`, `log`, `block`: what to do with a request whose body breaks its API operation's schema, see [API Shield](#api-shield) |
@@ -745,6 +746,43 @@ What has not changed: no object over 32 MiB is cached; the origin's answer is re
 visitor gets its first byte (it is cut into chunks as it is read); answers without `Content-Length`
 are kept whole; a range request for an object that is not cached still goes to the origin as it is,
 and its answer is not kept.
+
+#### Cache Reserve
+
+```
+GET    /zones/{id}/cache/cache_reserve    {"id": "cache_reserve", "value": "off", "modified_on": …, "editable": true}
+PATCH  /zones/{id}/cache/cache_reserve    {"value": "on"} | {"value": "off"}
+```
+
+The zone setting `cache_reserve` (also at `/zones/{id}/settings/cache_reserve`; Cloudflare's path
+and answer shape; tokens need Zone Settings Read / Write) puts a third tier below memory and disk on
+the nodes that have one. A node has one when it is started with `--cache-reserve-dir` (it needs the
+disk tier and may be on another disk; give it a directory of its own, other than the disk tier's: `.c`,
+`.k` and `.tmp` files there that are not cache files are deleted); without it the setting does nothing there.
+
+- What the disk tier evicts of a zone with the setting `on` is moved into the reserve's directory
+  instead of being deleted. A request that misses memory and disk is answered from there and the
+  object is put back on disk and in memory; `fcf-cache-status` is what it would be for any cached
+  copy (`HIT` when fresh; an expired one is revalidated or served stale by the usual rules).
+- Only what the cache stored at all gets there: the same key (compression and cache rule parts
+  included), the same headers, tags and freshness. A copy kept in chunks moves chunk by chunk.
+- Like Cloudflare's, only objects fresh for at least 10 hours are taken (the origin's or the cache
+  rule's TTL). Cloudflare also asks for a `Content-Length`; the cache knows the length of everything it
+  stores, so that is not checked. Objects past serving stale (24 hours after expiry) without an `ETag`
+  or `Last-Modified` are not taken either: they could only be fetched again.
+- Caps, per node: `--cache-reserve-mb` (total, default 10240), `--cache-reserve-max-object-mb`
+  (default 32; nothing over 32 MiB is cached anyway) and `--cache-reserve-days` (default 30, as
+  Cloudflare's retention: an object not used for that many days goes). When it is full, the least
+  recently used go first. It is kept over restarts: its files say what they are, and their
+  modification time when they were last used.
+- Every purge (by URL, prefix, host, tag, everything, and a node's "empty the cache") removes the
+  matching objects from the reserve too, chunks included, whether the zone has it on or not. Unlike
+  Cloudflare's, a purge by tag, host, prefix or everything deletes them at once.
+- Turning the setting off stops writing and reading; what is kept stays until it ages out, is
+  pushed out or is purged. There is no `cache_reserve_clear`: purge everything instead.
+- Moving objects in is done in the background; when too many wait, evicted objects are simply
+  deleted. Each node's `status` in `GET /fleet` shows `cache_reserve` (`bytes`, `objects`,
+  `max_bytes`), `null` without one.
 
 #### Compression
 
