@@ -8,9 +8,13 @@
 //! one module is what a Worker here can be: the runtime has no module loader.
 //! Anything that would need more (several modules, wasm, text or data blobs,
 //! source maps, bindings or static assets in the metadata) is refused with a
-//! message rather than half-deployed.
+//! message rather than half-deployed. The one kind of binding taken from
+//! the metadata is a workflow binding (`{"type": "workflow", "name",
+//! "workflow_name"}`, what wrangler sends for `[[workflows]]`), as it names
+//! nothing secret and the workflow it names is put right after the script.
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// More parts than this is not a single-file Worker, whatever they are.
 const MAX_PARTS: usize = 16;
@@ -148,9 +152,43 @@ fn is_javascript(content_type: &str) -> bool {
     )
 }
 
-/// The script source in a wrangler-style multipart upload, or why it cannot
-/// be deployed here. The caller still checks the syntax and stores it.
-pub fn module_from_form(content_type: &str, body: &[u8]) -> Result<String, String> {
+/// What a multipart upload deploys: the script, and the workflow bindings
+/// its metadata names (binding name -> workflow name).
+#[derive(Debug)]
+pub struct Upload {
+    pub script: String,
+    pub workflow_bindings: BTreeMap<String, String>,
+}
+
+/// The workflow bindings of the metadata's `bindings`, or why they cannot
+/// be deployed here (a binding of another kind, or one that is malformed).
+fn workflow_bindings(list: &[Value]) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for b in list {
+        let text = |k: &str| b.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+        if text("type") != Some("workflow") {
+            return Err(
+                "bindings in the upload metadata are not supported, except workflow bindings: upload without them and set vars, KV and D1 bindings with PATCH /workers/scripts/{name}/settings"
+                    .into(),
+            );
+        }
+        let (Some(name), Some(workflow)) = (text("name"), text("workflow_name")) else {
+            return Err("a workflow binding needs a name and a workflow_name".into());
+        };
+        if b.get("script_name").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+            return Err("a workflow binding to another script's workflow is not supported: bind the workflow by its name".into());
+        }
+        if out.insert(name.to_string(), workflow.to_string()).is_some() {
+            return Err(format!("the binding name {name:?} is given twice"));
+        }
+    }
+    Ok(out)
+}
+
+/// The script and workflow bindings in a wrangler-style multipart upload,
+/// or why it cannot be deployed here. The caller still checks the syntax
+/// and stores it.
+pub fn parse_upload(content_type: &str, body: &[u8]) -> Result<Upload, String> {
     let parts = parse_form(content_type, body)?;
     let mut metadata = None;
     let mut modules = Vec::new();
@@ -172,17 +210,11 @@ pub fn module_from_form(content_type: &str, body: &[u8]) -> Result<String, Strin
         (Some(_), Some(_)) => return Err("metadata must name either main_module or body_part, not both".into()),
         _ => return Err("metadata must name the script in main_module (or body_part)".into()),
     };
-    match meta.get("bindings") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(b)) if b.is_empty() => {}
-        Some(Value::Array(_)) => {
-            return Err(
-                "bindings in the upload metadata are not supported: upload without them and set vars, KV and D1 bindings with PATCH /workers/scripts/{name}/settings"
-                    .into(),
-            )
-        }
+    let workflow_bindings = match meta.get("bindings") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Array(b)) => workflow_bindings(b)?,
         Some(_) => return Err("metadata bindings must be an array".into()),
-    }
+    };
     if meta.get("assets").is_some_and(|a| !a.is_null()) {
         return Err("static assets are not supported".into());
     }
@@ -204,12 +236,18 @@ pub fn module_from_form(content_type: &str, body: &[u8]) -> Result<String, Strin
         let shown = if ty.is_empty() { "no content type" } else { ty };
         return Err(format!("the script part must be JavaScript (application/javascript+module), not {shown}"));
     }
-    String::from_utf8(module.data.to_vec()).map_err(|_| "script must be UTF-8".to_string())
+    let script = String::from_utf8(module.data.to_vec()).map_err(|_| "script must be UTF-8".to_string())?;
+    Ok(Upload { script, workflow_bindings })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The script alone, as most of these tests want it.
+    fn module_from_form(content_type: &str, body: &[u8]) -> Result<String, String> {
+        parse_upload(content_type, body).map(|u| u.script)
+    }
 
     const CT: &str = "multipart/form-data; boundary=----formdata-undici-0123456789";
     const WORKER: &str = "export default {\r\n  async fetch() { return new Response(\"ok\"); }\r\n};\r\n";
@@ -301,6 +339,27 @@ mod tests {
             let body = form(&[("metadata", None, None, m), js]);
             let err = module_from_form(CT, &body).unwrap_err();
             assert!(err.contains(why), "{m}: {err}");
+        }
+    }
+
+    #[test]
+    fn workflow_bindings_in_the_metadata_are_kept_and_other_bindings_still_refused() {
+        let js = "export default {}";
+        let with = |bindings: &str| {
+            let m = format!(r#"{{"main_module":"worker.js","bindings":{bindings}}}"#);
+            parse_upload(CT, &form(&[("metadata", None, None, &m), ("worker.js", Some("worker.js"), Some("application/javascript+module"), js)]))
+        };
+        let up = with(r#"[{"type":"workflow","name":"FLOW","workflow_name":"orders","class_name":"Orders"}]"#).unwrap();
+        assert_eq!(up.script, js);
+        assert_eq!(up.workflow_bindings.get("FLOW").map(String::as_str), Some("orders"));
+        for (bindings, needle) in [
+            (r#"[{"type":"workflow","name":"FLOW","workflow_name":"orders"},{"type":"plain_text","name":"A","text":"b"}]"#, "except workflow"),
+            (r#"[{"type":"workflow","name":"FLOW"}]"#, "workflow_name"),
+            (r#"[{"type":"workflow","name":"F","workflow_name":"a"},{"type":"workflow","name":"F","workflow_name":"b"}]"#, "twice"),
+            (r#"[{"type":"workflow","name":"F","workflow_name":"a","script_name":"other"}]"#, "another script"),
+        ] {
+            let e = with(bindings).unwrap_err();
+            assert!(e.contains(needle), "{bindings}: {e}");
         }
     }
 

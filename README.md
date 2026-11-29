@@ -606,7 +606,7 @@ export default {
 
 - **隔离**：每个请求（以及每封邮件、每次定时触发）都新建一个 JS 上下文，上一个请求留下的全局变量、模块顶层变量、改过的原型、没结束的 Promise 到下一个请求都不在，两个脚本之间也什么都不共享。这是有意的：Boa 0.22 解析出的脚本绑在创建它的上下文（realm 和字符串表）上，不能跨上下文复用；只重置 realm 的话，新 realm 照样要建全部内置对象，前置脚本和用户脚本照样要重新编译，还会把上一个请求没跑完的任务带进下一个请求。要跨请求保存的东西放 KV 或 D1。
 - **字节请求体**：`request.arrayBuffer()` / `request.bytes()` 原样拿到请求体的每个字节（`text()` / `json()` 照旧按 UTF-8 解码，坏的字节换成替换符）；`new Response(...)` 除了字符串还接受 `ArrayBuffer`、`Uint8Array`、`DataView` 等，构造时复制一份，二进制体不自动加 `Content-Type`。单个体不超过 16 MiB，一次执行交给边缘的字节体合计不超过 64 MiB。
-- **上传与打包**：脚本只能是一个文件（`export default {...}`、esbuild 生成的末尾 `export { x as default };` 或 `addEventListener`），没有模块加载器，其他 `import` / `export` 上传时就被拒。`PUT` 也接受 wrangler 那样的 `multipart/form-data`：`metadata` 部分（JSON，`main_module` 或 `body_part` 指明脚本）加上恰好一个同名的 JavaScript 部分，存下的就是这个模块本身。多个模块、wasm / 文本 / 数据模块、source map、非空的 `bindings`、`assets` 一律 400，什么都不改；变量和 KV / D1 绑定用 `PATCH /workers/scripts/{name}/settings` 设置。所以先打成一个文件：`wrangler deploy --dry-run --outdir dist` 用 esbuild 打包、不调用任何接口，再用 curl 上传 `dist/` 里的文件（例子见 `docs/api.md`）。
+- **上传与打包**：脚本只能是一个文件（`export default {...}`、esbuild 生成的末尾 `export { x as default };` 或 `addEventListener`），没有模块加载器，其他 `import` / `export` 上传时就被拒（运行时自己的 `WorkflowEntrypoint`、`NonRetryableError`，以及 `export class` 这类具名导出除外，工作流的类就从这里找）。`PUT` 也接受 wrangler 那样的 `multipart/form-data`：`metadata` 部分（JSON，`main_module` 或 `body_part` 指明脚本）加上恰好一个同名的 JavaScript 部分，存下的就是这个模块本身。多个模块、wasm / 文本 / 数据模块、source map、workflow 以外的 `bindings`、`assets` 一律 400，什么都不改；变量和 KV / D1 绑定用 `PATCH /workers/scripts/{name}/settings` 设置。所以先打成一个文件：`wrangler deploy --dry-run --outdir dist` 用 esbuild 打包、不调用任何接口，再用 curl 上传 `dist/` 里的文件（例子见 `docs/api.md`）。
 - **用 wrangler 部署**：`wrangler deploy` 部署前后要问的接口都有应答（带不带 `/accounts/{id}` 都行）：`/workers/services/{name}`（`tag` 由名字算出，各节点一致；`last_deployed_from` 固定为 `"api"`）、
   `/workers/workers/{name}`、`.../secrets`（总是 `[]`）、`.../deployments`（`{"deployments": []}`）、`.../subdomain`（workers.dev 只能关）、`.../schedules`（读写的就是设置里的 `crons`）
   和 `PUT .../routes`（按模式找到所在区域，替换这个脚本在各区域的路由，其他脚本的路由不动；整个请求体先检查完再改，被别的脚本占用的模式 409）。
@@ -628,6 +628,49 @@ export default {
   部分托管的区域要等名字指向边缘才能验证（TLS-ALPN），所以不申请，回答里的 `cert_note` 会说明。`cert_status` 是证书包的状态（`pending` / `active` / `failed`），
   只有上传的证书时是 `custom`，都没有是 `none`（访客拿到边缘的自签名证书）。名字很多时用一张 `*.区域` 证书包，免得碰上 CA 的频率限制。
   只有管理员能绑定和解绑（别人回 403 / 2010，自己的区域也一样）；令牌还要在涉及的每个区域有 Workers Routes Write 和 DNS Write。
+
+## Workflows
+
+多步骤的持久任务，用法照 Cloudflare Workflows：Worker 脚本导出一个继承 `WorkflowEntrypoint` 的类，工作流记下脚本名和类名，每个实例是一次 `run(event, step)`。
+
+```js
+import { WorkflowEntrypoint } from "cloudflare:workers";
+
+export class Orders extends WorkflowEntrypoint {
+  async run(event, step) {
+    const order = await step.do("charge", { retries: { limit: 3, delay: "10 seconds", backoff: "exponential" } }, async () => {
+      const res = await fetch("https://api.example.com/charge", { method: "POST", body: JSON.stringify(event.payload) });
+      return res.json();
+    });
+    await step.sleep("cool-off", "1 hour");
+    await step.do("notify", async () => this.env.KV.put("order:" + order.id, "charged"));
+    return { id: order.id };
+  }
+}
+```
+
+- **定义和启动**：`PUT /workflows/orders {"script_name": "shop", "class_name": "Orders"}` 定义工作流，`POST /workflows/orders/instances {"instance_id"?, "params"?}` 启动一个实例，
+  `PATCH .../instances/{id}/status {"status": "pause" | "resume" | "terminate" | "restart"}` 暂停、继续、终止、重启（带不带 `/accounts/{id}` 都行，接口列表见 `docs/api.md`）。
+  Worker 里用绑定：设置里写 `{"workflow_bindings": {"ORDERS": "orders"}}`，脚本里 `env.ORDERS.create({ params })`、`createBatch`、`get(id)`，实例有 `status()` `pause()` `resume()` `terminate()` `restart()`。
+  脚本只能碰自己设置里绑定的工作流。`wrangler deploy` 带 `[[workflows]]` 也能部署：上传里的 workflow 绑定会留下（其他绑定照旧拒绝），随后建工作流。
+  面板 Workers 页 → Workflows 能看每个实例的状态和每一步的结果、尝试次数、错误，管理员可以新建、暂停、继续、终止、重启。
+- **怎么跑（重放）**：每次执行都从头调用 `run`，已经做完的 `step.do` 直接拿回存下的结果（失败到底的就抛出存下的错误），到点的睡眠直接过去，
+  第一个没做完的步骤就是这次执行唯一做的事；结果存进配置，下一次执行马上开始，或者等到唤醒时间。节点重启、换节点，都从存下的步骤接着跑。
+  所以 **`step.do` 外面的代码每次重放都会再跑一遍**：每次必须走同样名字、同样顺序的步骤，别的什么都不做；`Date.now()`、`Math.random()`、`fetch`、写 KV 都放进步骤里。
+  回调至少执行一次（回调做完、结果还没存下时节点停了，就会再做一次），所以回调要能重复执行。同名的第二个步骤拿到的是第一个的结果。
+- **重试**：步骤默认重试 5 次、间隔 10 秒、指数退避、超时 10 分钟；`backoff` 可以是 `constant` / `linear` / `exponential`，间隔最长 7 天。
+  时长写毫秒数或 `"30 seconds"`、`"2 days"` 这样的字符串。抛 `NonRetryableError`（从 `cloudflare:workflows` 导入）、结果不是 JSON、结果超过大小限制，都直接失败不重试。
+  重试用完后错误抛回 `run`，可以 `try/catch`。超时在回调结束时检查（运行时没法中途停下回调），每次执行仍受 Worker 30 秒的限制。
+  整次执行出错（超时、`run` 在等一个不是步骤的 Promise、脚本没了）隔 10 秒、20 秒再试，连续第三次就把实例标为出错。
+- **状态**：`queued` 排队、`running` 运行、`waiting` 睡眠或等待重试、`paused` 暂停、`complete` 完成、`errored` 出错、`terminated` 终止。
+  暂停时正在跑的那次执行照样跑完、结果留下，然后停住；重启清空所有步骤从头再跑，做过的步骤会再做一次。
+- **哪个节点跑**：每个对等节点都有调度器，但只有 Cron 选中的那个节点（在线对等节点里名字最小的）开始执行，同时最多跑 4 个实例。
+  实例上记着租约（节点和到期时间，2 分钟，每存一次结果续一次）：别的节点持有未到期租约的实例不会被启动；租约丢了（被终止、重启或被别的节点接手）之后交回来的结果直接丢弃。
+  纯加速节点不跑实例，上面的 Worker 也不能创建实例（配置只读）。
+- **权限**：读取和读 Workers 脚本一样（只读用户看不到参数、步骤结果、输出和错误内容）；定义、启动、控制都是账户级写入，只有管理员（和管理员带 Workers Scripts Write 的令牌）可以。
+- **限制**（实例存在每个节点都有的配置里，所以要小）：最多 50 个工作流；每个工作流最多 100 个实例，全部最多 200 个（满了先删最早结束的，结束 7 天后也会删）；
+  一次 `createBatch` 最多 100 个；每个实例最多 256 步；参数、每步结果、输出各最多 32 KiB 的 JSON，一个实例存下的全部状态最多 128 KiB；重试最多 50 次；睡眠最长 365 天；每个脚本最多 16 个工作流绑定。
+  还没有：事件（`step.waitForEvent` / `sendEvent`）、版本、逐次尝试的历史（每步只记尝试次数和最后一次错误）。
 
 ## Snippets
 

@@ -205,6 +205,12 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/workers/domains/{domain_id}", get(get_worker_domain).delete(delete_worker_domain))
         .route("/workers/scripts/{name}/domains/changeset", post(worker_domains_changeset))
         .route("/workers/scripts/{name}/domains/records", axum::routing::put(put_worker_domain_records))
+        // durable multi-step tasks (crate::workers::workflows)
+        .route("/workflows", get(list_workflows))
+        .route("/workflows/{name}", get(get_workflow).put(put_workflow).delete(delete_workflow))
+        .route("/workflows/{name}/instances", get(list_workflow_instances).post(create_workflow_instance))
+        .route("/workflows/{name}/instances/{id}", get(get_workflow_instance))
+        .route("/workflows/{name}/instances/{id}/status", axum::routing::patch(patch_workflow_instance_status))
         .route("/kv/namespaces", get(kv_list_namespaces).post(kv_create_namespace))
         .route("/kv/namespaces/{ns_id}", get(kv_get_namespace).patch(kv_rename_namespace).delete(kv_delete_namespace))
         .route("/kv/namespaces/{ns_id}/keys", get(kv_list_keys))
@@ -348,6 +354,8 @@ fn account_path(mut req: Request) -> Result<Request, ApiError> {
     } else if under("challenges/widgets") {
         format!("/{rest}")
     } else if under("hyperdrive/configs") {
+        format!("/{rest}")
+    } else if under("workflows") {
         format!("/{rest}")
     } else {
         return Err(ApiError(StatusCode::NOT_FOUND, 7000, "No route for that URI".into()));
@@ -2562,6 +2570,7 @@ fn worker_json(w: &WorkerScript) -> Value {
         "d1_bindings": w.d1_bindings,
         "hyperdrive_bindings": w.hyperdrive_bindings,
         "crons": w.crons,
+        "workflow_bindings": w.workflow_bindings,
         "created_on": w.created_on,
         "modified_on": w.modified_on,
     })
@@ -2578,16 +2587,23 @@ async fn put_worker(State(st): St, axum::Extension(who): Who, Path(name): Path<S
         may_use_hyperdrive(&who)?;
     }
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let script = if crate::workers::upload::is_multipart(content_type) {
-        crate::workers::upload::module_from_form(content_type, &bytes).map_err(bad)?
+    let (script, workflow_bindings) = if crate::workers::upload::is_multipart(content_type) {
+        let up = crate::workers::upload::parse_upload(content_type, &bytes).map_err(bad)?;
+        (up.script, up.workflow_bindings)
     } else {
-        String::from_utf8(bytes.to_vec()).map_err(|_| bad("script must be UTF-8"))?
+        (String::from_utf8(bytes.to_vec()).map_err(|_| bad("script must be UTF-8"))?, Default::default())
     };
     if script.trim().is_empty() {
         return Err(bad("script is empty"));
     }
     crate::workers::check_syntax(&script).map_err(bad)?;
-    ok(worker_json(&st.store.put_worker_async(&name, Some(script), None).await?))
+    let mut w = st.store.put_worker_async(&name, Some(script), None).await?;
+    // an upload without workflow bindings keeps those set before, as it
+    // keeps the vars and the KV and D1 bindings
+    if !workflow_bindings.is_empty() {
+        w = crate::workers::workflows::set_bindings(&st.store, &name, workflow_bindings).await?;
+    }
+    ok(worker_json(&w))
 }
 
 async fn get_worker(State(st): St, Extension(who): Extension<Principal>, Path(name): Path<String>) -> Result<Response, ApiError> {
@@ -2616,6 +2632,7 @@ async fn get_worker_settings(State(st): St, Extension(who): Extension<Principal>
         "d1_bindings": w.d1_bindings,
         "hyperdrive_bindings": w.hyperdrive_bindings,
         "crons": w.crons,
+        "workflow_bindings": w.workflow_bindings,
     }))
 }
 
@@ -2631,6 +2648,8 @@ struct WorkerSettings {
     hyperdrive_bindings: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
     crons: Option<Vec<String>>,
+    #[serde(default)]
+    workflow_bindings: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// Code bound to a Hyperdrive config runs SQL as that config's database
@@ -2651,7 +2670,7 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
             crate::workers::cron::CronExpr::parse(expr).map_err(bad)?;
         }
     }
-    if b.hyperdrive_bindings.is_some() || b.vars.is_some() || b.kv_bindings.is_some() || b.d1_bindings.is_some() {
+    if b.hyperdrive_bindings.is_some() || b.vars.is_some() || b.kv_bindings.is_some() || b.d1_bindings.is_some() || b.workflow_bindings.is_some() {
         // the Hyperdrive bindings and the names the Worker's env will hold
         // besides them, after this change: a new var must not hide one either
         let w = st.store.get_worker(&name)?;
@@ -2662,14 +2681,18 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
         let others: Vec<&str> = b.vars.as_ref().unwrap_or(&w.vars).keys()
             .chain(b.kv_bindings.as_ref().unwrap_or(&w.kv_bindings).keys())
             .chain(b.d1_bindings.as_ref().unwrap_or(&w.d1_bindings).keys())
+            .chain(b.workflow_bindings.as_ref().unwrap_or(&w.workflow_bindings).keys())
             .map(String::as_str)
             .collect();
         crate::workers::hyperdrive::check_bindings(&st.store, hd, &others).map_err(bad)?;
     }
-    let w = st
+    let mut w = st
         .store
         .patch_worker_bindings_async(&name, b.vars, b.kv_bindings, b.d1_bindings, b.hyperdrive_bindings, b.crons)
         .await?;
+    if let Some(bindings) = b.workflow_bindings {
+        w = crate::workers::workflows::set_bindings(&st.store, &name, bindings).await?;
+    }
     wake_push(&st);
     ok(json!({
         "vars": w.vars,
@@ -2677,7 +2700,61 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
         "d1_bindings": w.d1_bindings,
         "hyperdrive_bindings": w.hyperdrive_bindings,
         "crons": w.crons,
+        "workflow_bindings": w.workflow_bindings,
     }))
+}
+
+// ----------------------------------------------------------- workflows ----
+// Thin handlers: the rules live in crate::workers::workflows. Writes are
+// account-level (tokens::need), so only admins make them (tenancy::check).
+
+/// A request body as JSON, an empty one as null.
+fn json_body(bytes: &Bytes) -> Result<Value, ApiError> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    body(bytes)
+}
+
+async fn list_workflows(State(st): St, Query(q): Params) -> ApiResult {
+    paginated(crate::workers::workflows::list(&st.store), &q, 50)
+}
+
+async fn get_workflow(State(st): St, Path(name): Path<String>) -> ApiResult {
+    ok(crate::workers::workflows::get(&st.store, &name)?)
+}
+
+async fn put_workflow(State(st): St, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
+    let w = crate::workers::workflows::put(&st.store, &name, json_body(&bytes)?).await?;
+    wake_push(&st);
+    ok(w)
+}
+
+async fn delete_workflow(State(st): St, Path(name): Path<String>) -> ApiResult {
+    let gone = crate::workers::workflows::delete(&st.store, &name).await?;
+    wake_push(&st);
+    ok(gone)
+}
+
+async fn list_workflow_instances(State(st): St, Path(name): Path<String>, Query(q): Params) -> ApiResult {
+    let list = crate::workers::workflows::list_instances(&st.store, &name, q.get("status").map(String::as_str))?;
+    paginated(list, &q, 50)
+}
+
+async fn create_workflow_instance(State(st): St, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
+    let made = crate::workers::workflows::create(&st.store, &name, json_body(&bytes)?).await?;
+    wake_push(&st);
+    ok(made)
+}
+
+async fn get_workflow_instance(State(st): St, Extension(who): Extension<Principal>, Path((name, id)): Path<(String, String)>) -> ApiResult {
+    ok(crate::workers::workflows::get_instance(&st.store, &name, &id, who.role == Role::Viewer)?)
+}
+
+async fn patch_workflow_instance_status(State(st): St, Path((name, id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
+    let done = crate::workers::workflows::set_status(&st.store, &name, &id, json_body(&bytes)?).await?;
+    wake_push(&st);
+    ok(done)
 }
 
 #[derive(Deserialize, Default)]
@@ -6312,6 +6389,120 @@ mod tests {
         assert!(st.store.get_hyperdrive_config(&id).is_none());
         assert_eq!(crate::tokens::need("/hyperdrive/configs/abc"), crate::tokens::Need::Account(crate::tokens::Area::Hyperdrive));
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn workflows_are_managed_through_the_account_api_and_only_administrators_change_them() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-workflows-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("edit@example.com", Role::Editor, Some("editor-pass-123"), "edit@example.com", &Client::default()).unwrap();
+        st.accounts.create_user("view@example.com", Role::Viewer, Some("viewer-pass-123"), "view@example.com", &Client::default()).unwrap();
+        let session = |email: &str, password: &str| match st.accounts.login(email, password, &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let editor = session("edit@example.com", "editor-pass-123");
+        let viewer = session("view@example.com", "viewer-pass-123");
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let base = format!("/client/v4/accounts/{}/workflows", crate::tokens::account_id());
+        let js = b"import { WorkflowEntrypoint } from \"cloudflare:workers\";\nexport class Orders extends WorkflowEntrypoint { async run(event, step) { return 1; } }\nexport default { fetch() { return new Response('ok'); } };\n";
+        let (sc, b) = call(&mut app, "PUT", "/client/v4/workers/scripts/wfw", js.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+
+        // defined, as wrangler deploy puts a [[workflows]] entry
+        let (sc, b) = call(&mut app, "PUT", &format!("{base}/orders"), br#"{"script_name":"wfw","class_name":"Orders"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let made = json_of(&b)["result"].clone();
+        assert_eq!((made["name"].clone(), made["class_name"].clone(), made["id"].as_str().unwrap().len()), (json!("orders"), json!("Orders"), 32));
+        for (name, body) in [("orders", r#"{"script_name":"missing","class_name":"Orders"}"#), ("Bad.Name", r#"{"script_name":"wfw","class_name":"Orders"}"#), ("orders", r#"{"script_name":"wfw","class_name":"1x"}"#), ("orders", "not json")] {
+            let (sc, _) = call(&mut app, "PUT", &format!("{base}/{name}"), body.as_bytes().to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{name} {body}");
+        }
+
+        // instances made, listed, read and controlled
+        let (sc, b) = call(&mut app, "POST", &format!("{base}/orders/instances"), br#"{"instance_id":"o1","params":{"n":1}}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!((json_of(&b)["result"]["id"].clone(), json_of(&b)["result"]["status"].clone()), (json!("o1"), json!("queued")));
+        let (sc, _) = call(&mut app, "POST", &format!("{base}/orders/instances"), br#"{"instance_id":"o1"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        let (sc, b) = call(&mut app, "POST", &format!("{base}/orders/instances"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(json_of(&b)["result"]["id"].as_str().unwrap().len(), 32);
+        for body in [r#"{"instance_id":"bad id"}"#, r#"{"instance_id":7}"#, r#"[1]"#] {
+            let (sc, _) = call(&mut app, "POST", &format!("{base}/orders/instances"), body.as_bytes().to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{body}");
+        }
+        let (sc, b) = call(&mut app, "GET", &format!("{base}/orders/instances?status=queued"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(json_of(&b)["result"].as_array().unwrap().len(), 2);
+        let (sc, _) = call(&mut app, "GET", &format!("{base}/orders/instances?status=bogus"), vec![]).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let (_, b) = call(&mut app, "GET", &base, vec![]).await;
+        assert_eq!(json_of(&b)["result"][0]["instances"]["queued"], json!(2));
+        let (sc, b) = call(&mut app, "GET", &format!("{base}/orders/instances/o1"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let shown = json_of(&b)["result"].clone();
+        assert_eq!((shown["params"].clone(), shown["trigger"]["source"].clone(), shown["steps"].clone()), (json!({ "n": 1 }), json!("api"), json!([])));
+        for (action, status) in [("pause", "paused"), ("resume", "queued"), ("terminate", "terminated"), ("restart", "queued")] {
+            let (sc, b) = call(&mut app, "PATCH", &format!("{base}/orders/instances/o1/status"), json!({ "status": action }).to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::OK, "{action}: {}", String::from_utf8_lossy(&b));
+            assert_eq!(json_of(&b)["result"]["status"], json!(status));
+        }
+        for body in [r#"{"status":"resume"}"#, r#"{"status":"fly"}"#, "{}"] {
+            let (sc, _) = call(&mut app, "PATCH", &format!("{base}/orders/instances/o1/status"), body.as_bytes().to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{body}");
+        }
+        for (method, path) in [
+            ("GET", format!("{base}/nope")),
+            ("GET", format!("{base}/nope/instances")),
+            ("POST", format!("{base}/nope/instances")),
+            ("GET", format!("{base}/orders/instances/nope")),
+            ("PATCH", format!("{base}/orders/instances/nope/status")),
+            ("DELETE", format!("{base}/nope")),
+        ] {
+            let (sc, _) = call(&mut app, method, &path, br#"{"status":"pause"}"#.to_vec()).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+
+        // bindings in the script's settings
+        let (sc, b) = call(&mut app, "PATCH", "/client/v4/workers/scripts/wfw/settings", br#"{"workflow_bindings":{"ORDERS":"orders"}}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let (_, b) = call(&mut app, "GET", "/client/v4/workers/scripts/wfw/settings", vec![]).await;
+        assert_eq!(json_of(&b)["result"]["workflow_bindings"], json!({ "ORDERS": "orders" }));
+        let (sc, _) = call(&mut app, "PATCH", "/client/v4/workers/scripts/wfw/settings", br#"{"workflow_bindings":{"not ok":"orders"}}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+
+        // roles: editors and viewers read (a viewer without the data), only administrators change
+        let with = |auth: &str| vec![("authorization", auth.to_string()), ("content-type", "application/json".to_string())];
+        for who in [&editor, &viewer] {
+            let h = with(who);
+            let (sc, _, b) = call_raw(&mut app, "GET", &format!("{base}/orders/instances/o1"), h.iter().map(|(k, v)| (*k, v.as_str())).collect(), vec![]).await;
+            assert_eq!(sc, StatusCode::OK);
+            assert_eq!(json_of(&b)["result"]["redacted"], json!(who == &viewer));
+            assert_eq!(json_of(&b)["result"]["params"].is_null(), who == &viewer);
+            for (method, path, body) in [
+                ("PUT", format!("{base}/orders"), r#"{"script_name":"wfw","class_name":"Orders"}"#),
+                ("DELETE", format!("{base}/orders"), ""),
+                ("POST", format!("{base}/orders/instances"), r#"{"instance_id":"x1"}"#),
+                ("PATCH", format!("{base}/orders/instances/o1/status"), r#"{"status":"terminate"}"#),
+            ] {
+                let (sc, _, _) = call_raw(&mut app, method, &path, h.iter().map(|(k, v)| (*k, v.as_str())).collect(), body.as_bytes().to_vec()).await;
+                assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}");
+            }
+        }
+        assert_eq!(crate::workers::workflows::list_instances(&st.store, "orders", None).unwrap().len(), 2);
+        assert_eq!(crate::workers::workflows::get_instance(&st.store, "orders", "o1", false).unwrap()["status"], json!("queued"));
+
+        // the script stays while a workflow runs it; the workflow goes with its instances
+        let (sc, _) = call(&mut app, "DELETE", "/client/v4/workers/scripts/wfw", vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        let (sc, b) = call(&mut app, "DELETE", &format!("{base}/orders"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(json_of(&b)["result"]["instances_deleted"], json!(2));
+        let (sc, _) = call(&mut app, "DELETE", "/client/v4/workers/scripts/wfw", vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -301,7 +301,7 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - Worker 绑定一个数据库连接（先只做 PostgreSQL），边缘节点维护连接池，Worker 通过绑定发查询。
 - 拿不准协议细节就先做连接池和绑定接口的骨架，查询走现有依赖能做到的范围；依赖需要新增时先停下写进交接。
 
-### [ ] T27 Workflows
+### [x] T27 Workflows
 
 - 多步骤、可重试、可睡眠的持久任务：每一步的结果存进 store，失败按退避重试，`step.sleep` 由定时器唤醒。建在现有 Workers 与 cron 上。
 - 测试：步骤结果持久、重试次数、睡眠后继续、取消。
@@ -523,6 +523,15 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - SSRF：私网地址要节点开 `--hyperdrive-private-origins`（`FUCF_HYPERDRIVE_PRIVATE_ORIGINS`）才能连，元数据和链路本地地址一律拒绝，每个解析出来的地址都查；`sslmode=disable` 只允许连私网。
 - Worker 绑定 `env.X` 有 Cloudflare 的 `connectionString`、`host` 等字段，但这里 Worker 没有 TCP 套接字，主机和密码是占位的，`connect()` 直接报错；改用 `env.X.query(sql, params)`，参数照 node-postgres 编码，返回值按类型 OID 解码，每条查询算一次子请求。绑定配置、改已绑定 Worker 的代码或绑定，都要管理员，令牌还要 Hyperdrive Write。面板有管理员才看得到的 Hyperdrive 页和 Worker 编辑器里的绑定字段。
 - 没做：查询缓存（`caching` 只存不用，分不清只读语句）、跨查询的事务、COPY、verify-ca、自定义 CA、客户端证书、MySQL。拿不准：没有 SASLprep，非 ASCII 密码可能登不上；连接池里的会话 `SET` 会留着；名字唯一只在单节点上查；`origin_connection_limit` 是每节点的；权限组 id 是自拟的。
+
+### T27
+
+- 新文件 `src/workers/workflows.rs`：Worker 导出继承 `WorkflowEntrypoint` 的类，`step.do` / `step.sleep` / `step.sleepUntil` 用重放实现：每次执行从头跑 `run`，已完成的步骤直接返回存下的结果，第一个没完成的步骤是这次唯一做的事，所以步骤外的代码每次重放都会再跑一遍（文档写了确定性要求）。结果存进新的复制集合 `workflows` / `workflow_instances`（已加进 SNAPSHOT_COLLECTIONS 和 `keep!`，现在 31 个）。
+- 重试按 constant / linear / exponential 退避，`NonRetryableError` 不重试；调度器每个 peer 都有，但只在 cron 选中的节点上执行，实例带租约（节点 + 2 分钟到期），丢了租约的结果直接丢弃；同时最多 4 个实例，单次执行沿用 Worker 的 30 秒限制，连续 3 次整次失败实例就报错。
+- `transform()` 现在认 `cloudflare:workers` 的 `WorkflowEntrypoint` 和 `cloudflare:workflows` 的 `NonRetryableError`，所有脚本的具名导出都收进 `globalThis.__exports`（`export const a = 1, b = 2` 只导出 a）。
+- API 在 `/workflows`（以及 `/accounts/{id}/workflows`），写入只限管理员，只读用户看实例时数据打码，权限组沿用 Workers Scripts；绑定写在 settings 的 `workflow_bindings` 里，wrangler 上传的 workflow 绑定会保留；有工作流用着的 Worker 不能删（409）。面板 Workers 页新增 Workflows 标签页。合并时补了一处：workflow 绑定名和 Hyperdrive 绑定名互相查重。
+- 容量：50 个工作流，每个 100 个实例、全部 200 个，256 步，单步结果 32 KiB，单个实例 128 KiB。没做 `waitForEvent` / `sendEvent`、版本、逐次尝试的历史。
+- 拿不准：在一个节点上暂停或终止，可能和运行节点同时写入的步骤结果按"新的赢"合并时被覆盖；步骤回调至少执行一次（崩溃或网络分区时可能跑两遍）；步骤超时要等回调结束才判；`put_worker` 和改 settings 时脚本和 workflow 绑定分两次写，绑定被拒时前一半已经保存；wrangler deploy 对 workflow 的确切调用没核对过。
 
 ## 5. 部署（通过 Komari）
 

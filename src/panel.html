@@ -515,7 +515,7 @@ let AUTH = { step: "start" };
 let S = { view: "overview" };
 const C = {};
 const F = {};
-const WUI = { tab: "scripts", kvNs: "", d1Db: "", d1Sql: "SELECT name, type FROM sqlite_master WHERE type IN ('table','view');", d1Res: null };
+const WUI = { tab: "scripts", wf: "", wfInst: "", kvNs: "", d1Db: "", d1Sql: "SELECT name, type FROM sqlite_master WHERE type IN ('table','view');", d1Res: null };
 
 // ---------------------------------------------------------------- theme ----
 const THEME_TEXT = { auto: "系统", light: "浅色", dark: "深色" }, THEME_IC = { auto: "auto", light: "sun", dark: "moon" };
@@ -1453,6 +1453,66 @@ async function viewSteer() {
     ], C.steer, r => rowActs("steerEdit", "steerDel", { id: r.id }), `<b>还没有调度规则</b>访客目前只按节点负责的大洲分配。<br><br>${btn("steerEdit", "添加规则", {}, "pri")}`)) + measuredCard(measured) };
 }
 
+// ------------------------------------------------------------ Workflows ----
+// Durable multi-step runs of a class a Worker exports (src/workers/workflows.rs).
+const WF_ST = { queued: ["", "排队中"], running: ["ok", "运行中"], waiting: ["", "等待中"], paused: ["warn", "已暂停"], complete: ["ok", "已完成"], errored: ["bad", "出错"], terminated: ["", "已终止"] };
+const wfSt = s => { const x = WF_ST[s] || ["", s]; return `<span class="st ${x[0]}">${esc(x[1])}</span>`; };
+const wfJson = v => v === null || v === undefined ? '<span class="hint">—</span>' : `<code class="expr">${esc(JSON.stringify(v))}</code>`;
+const wfErr = e => e ? `<span class="tag bad">${esc(e.name)}</span> ${esc(e.message)}` : '<span class="hint">—</span>';
+async function workflowsTab(tabsHtml) {
+  const admin = me.role === "admin";
+  const flows = (await api("GET", "/workflows?per_page=100").catch(() => [])) || [];
+  C.workflows = flows;
+  C.workers = (await api("GET", "/workers/scripts").catch(() => [])) || [];
+  if (WUI.wf && !flows.some(f => f.name === WUI.wf)) { WUI.wf = ""; WUI.wfInst = ""; }
+  if (!WUI.wf && flows.length) WUI.wf = flows[0].name;
+  let insts = "", detail = "";
+  if (WUI.wf) {
+    const list = (await api("GET", `/workflows/${encodeURIComponent(WUI.wf)}/instances?per_page=100`).catch(() => [])) || [];
+    if (WUI.wfInst && !list.some(i => i.id === WUI.wfInst)) WUI.wfInst = "";
+    const ctl = i => {
+      if (!admin) return "";
+      const d = { wf: WUI.wf, id: i.id }, out = [];
+      if (["queued", "running", "waiting"].includes(i.status)) out.push(lk("wfCtl", "暂停", { ...d, action: "pause" }));
+      if (i.status === "paused") out.push(lk("wfCtl", "继续", { ...d, action: "resume" }));
+      if (!["complete", "errored", "terminated"].includes(i.status)) out.push(lk("wfCtl", "终止", { ...d, action: "terminate" }, "bad"));
+      out.push(lk("wfCtl", "重启", { ...d, action: "restart" }));
+      return out.join("");
+    };
+    insts = card(`实例 · ${esc(WUI.wf)} <span class="cnt">${list.length}</span>`, admin ? btn("wfRun", "新建实例", { wf: WUI.wf }, "pri sm") : "", table([
+      { label: "实例 ID", fmt: i => `<a href="#" data-act="wfInst" data-id="${esc(i.id)}"><b class="mono">${esc(i.id)}</b></a>${i.id === WUI.wfInst ? ' <span class="tag pri">当前</span>' : ""}` },
+      { label: "状态", fmt: i => wfSt(i.status) },
+      { label: "创建时间", fmt: i => when(i.created_on) },
+      { label: "结束时间", fmt: i => when(i.ended_on) },
+    ], list, i => lk("wfInst", "步骤", { id: i.id }) + ctl(i), "<b>还没有实例</b>用“新建实例”、API，或在 Worker 里通过绑定（env.名称.create）启动一次运行。"));
+    if (WUI.wfInst) {
+      const i = await api("GET", `/workflows/${encodeURIComponent(WUI.wf)}/instances/${encodeURIComponent(WUI.wfInst)}`).catch(() => null);
+      if (i) {
+        const head = `<div class="cb"><div class="hint" style="margin-bottom:8px">已执行 ${esc(i.executions)} 次${i.wake ? ` · 下次唤醒 ${when(i.wake)}` : ""}${i.redacted ? " · 你的角色看不到参数、结果和错误内容" : ""}</div>
+          ${i.error ? `<div class="note warn">${wfErr(i.error)}</div>` : ""}${i.output !== null && i.output !== undefined ? `<div class="hint">输出</div>${wfJson(i.output)}` : ""}</div>`;
+        detail = card(`步骤 · ${esc(i.id)} ${wfSt(i.status)}`, "", head + table([
+          { label: "步骤", fmt: st => `<b class="mono">${esc(st.name)}</b>` },
+          { label: "类型", fmt: st => st.type === "sleep" ? '<span class="tag blue">睡眠</span>' : '<span class="tag">step.do</span>' },
+          { label: "状态", fmt: st => ({ complete: '<span class="st ok">完成</span>', failed: '<span class="st bad">失败</span>', retrying: '<span class="st warn">等待重试</span>', sleeping: '<span class="st">睡眠中</span>' }[st.state] || esc(st.state)) },
+          { label: "尝试次数", fmt: st => st.type === "sleep" ? '<span class="hint">—</span>' : esc(st.attempts), cls: "num" },
+          { label: "时间", fmt: st => `${when(st.start)} → ${st.state === "retrying" ? "重试于 " + when(st.retry_at) : when(st.end)}` },
+          { label: "结果 / 错误", fmt: st => st.error ? wfErr(st.error) : st.type === "sleep" ? '<span class="hint">—</span>' : wfJson(st.output) },
+        ], i.steps || [], null, "还没有步骤"));
+      }
+    }
+  }
+  return { title: "Workflows", sub: "多步骤的持久任务：每一步的结果存下来，失败按退避重试，step.sleep 到点自动唤醒；节点重启后从存下的步骤接着跑。", acts: admin && C.workers.length ? btn("wfEdit", "新建工作流", {}, "pri") : "", body:
+    tabsHtml +
+    card(`工作流 <span class="cnt">${flows.length}</span>`, "", table([
+      { label: "名称", fmt: f => `<a href="#" data-act="wfSelect" data-name="${esc(f.name)}"><b class="mono">${esc(f.name)}</b></a>${f.name === WUI.wf ? ' <span class="tag pri">当前</span>' : ""}` },
+      { label: "Worker 脚本", fmt: f => `<span class="mono">${esc(f.script_name)}</span>` },
+      { label: "类名", fmt: f => `<span class="mono">${esc(f.class_name)}</span>` },
+      { label: "实例", fmt: f => { const c = Object.entries(f.instances || {}).filter(([, n]) => n).map(([st, n]) => `${(WF_ST[st] || ["", st])[1]} ${n}`); return c.length ? chips(c) : '<span class="hint">—</span>'; } },
+      { label: "更新时间", fmt: f => when(f.modified_on) },
+    ], flows, f => lk("wfSelect", "实例", { name: f.name }) + (admin ? lk("wfEdit", "编辑", { name: f.name }) + lk("wfDel", "删除", { name: f.name }, "bad") : ""),
+    "<b>还没有工作流</b>在 Worker 脚本里导出一个继承 WorkflowEntrypoint 的类，再在这里用名称、脚本和类名定义工作流；wrangler deploy 的 [[workflows]] 也会建在这里。只有管理员能定义、启动和控制工作流。")) + insts + detail };
+}
+
 // -------------------------------------------- Workers, KV, D1 & Cron (R1) ----
 async function viewWorkers() {
   if (S.view === "kv") WUI.tab = "kv";
@@ -1463,7 +1523,9 @@ async function viewWorkers() {
     ${btn("wTab", "Workers KV", { tab: "kv" }, "tab" + (WUI.tab === "kv" ? " on" : ""))}
     ${btn("wTab", "D1 数据库", { tab: "d1" }, "tab" + (WUI.tab === "d1" ? " on" : ""))}
     ${btn("wTab", "Cron 定时触发", { tab: "cron" }, "tab" + (WUI.tab === "cron" ? " on" : ""))}
+    ${btn("wTab", "Workflows", { tab: "flows" }, "tab" + (WUI.tab === "flows" ? " on" : ""))}
   </div>`;
+  if (WUI.tab === "flows") return workflowsTab(tabsHtml);
 
   if (WUI.tab === "kv") {
     const nss = await api("GET", "/kv/namespaces").catch(() => []);
@@ -2616,6 +2678,39 @@ const A = {
     if (!(await confirmBox(`解绑 ${d.host}？`, "会一起删除它的 DNS 记录（AAAA 100::），这个主机名不再由 Worker 应答。", "解绑"))) return;
     await api("DELETE", "/workers/domains/" + encodeURIComponent(d.id));
     toast("已解绑"); render();
+  },
+  wfSelect: d => { WUI.wf = d.name; WUI.wfInst = ""; render(); },
+  wfInst: d => { WUI.wfInst = d.id; render(); },
+  wfEdit: d => {
+    const f = (C.workflows || []).find(x => x.name === d.name) || {};
+    openForm(d.name ? "编辑工作流 " + d.name : "新建工作流", [
+      { k: "name", label: "名称", readonly: !!d.name, hint: "小写字母、数字、-、_，最多 64 个字符" },
+      { k: "script_name", label: "Worker 脚本", type: "select", options: (C.workers || []).map(w => w.id) },
+      { k: "class_name", label: "类名", hint: "脚本导出的类：export class MyFlow extends WorkflowEntrypoint { async run(event, step) { … } }" },
+    ], f, async v => {
+      const name = String(v.name || "").trim();
+      await api("PUT", "/workflows/" + encodeURIComponent(name), { script_name: v.script_name, class_name: String(v.class_name || "").trim() });
+      WUI.wf = name;
+    });
+  },
+  wfDel: async d => {
+    if (!(await confirmBox(`删除工作流 ${d.name}？`, "它的所有实例和步骤记录会一起删除，还没跑完的实例不会再运行。删除后无法恢复。"))) return;
+    await api("DELETE", "/workflows/" + encodeURIComponent(d.name));
+    toast("已删除"); render();
+  },
+  wfRun: d => openForm("新建实例 · " + d.wf, [
+    { k: "instance_id", label: "实例 ID（可选）", opt: 1, hint: "留空自动生成；字母、数字、_、-，最多 100 个字符" },
+    { k: "params", label: "参数 (JSON)", type: "json", defJson: {}, hint: "即 run(event, step) 里的 event.payload，最多 32 KiB" },
+  ], {}, async v => {
+    const r = await api("POST", `/workflows/${encodeURIComponent(d.wf)}/instances`, v);
+    WUI.wfInst = r.id;
+  }),
+  wfCtl: async d => {
+    const words = { pause: "暂停", resume: "继续", terminate: "终止", restart: "重启" };
+    const warn = { terminate: "终止后不会再运行，已完成的步骤留在记录里。", restart: "清空所有步骤结果，从头再跑一遍：已经做过的步骤会再做一次。" };
+    if (warn[d.action] && !(await confirmBox(`${words[d.action]}实例 ${d.id}？`, warn[d.action], words[d.action]))) return;
+    await api("PATCH", `/workflows/${encodeURIComponent(d.wf)}/instances/${encodeURIComponent(d.id)}/status`, { status: d.action });
+    toast("已" + words[d.action]); render();
   },
 };
 

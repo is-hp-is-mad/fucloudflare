@@ -21,6 +21,7 @@ pub mod kv;
 pub mod services;
 pub mod snippets;
 pub mod upload;
+pub mod workflows;
 
 use crate::edge::{full, Body, Edge, EdgeError, WORKER_BODY_LIMIT};
 use crate::expr::ReqInfo;
@@ -74,6 +75,8 @@ struct State {
     /// The script's Hyperdrive bindings as `env` shows them (see
     /// [`hyperdrive::binding_env`]), read from the store once per invocation.
     hyperdrive_env: serde_json::Map<String, serde_json::Value>,
+    /// The workflows the script has bindings to, by name.
+    allowed_workflows: HashSet<String>,
 }
 
 impl State {
@@ -100,6 +103,7 @@ impl State {
             allowed_d1: script.d1_bindings.values().cloned().collect(),
             allowed_hyperdrive: script.hyperdrive_bindings.values().cloned().collect(),
             hyperdrive_env,
+            allowed_workflows: script.workflow_bindings.values().cloned().collect(),
         }
     }
 }
@@ -278,6 +282,37 @@ fn with_d1(
     Ok(JsString::from(out).into())
 }
 
+/// Run a workflow binding's host call: the JSON argument names the
+/// workflow, which must be one the script is bound to.
+fn with_workflows(
+    args: &[JsValue],
+    ctx: &mut Context,
+    f: impl FnOnce(&Arc<crate::store::Store>, &tokio::runtime::Handle, &str) -> Result<String, String>,
+) -> JsResult<JsValue> {
+    let arg = arg_string(args, ctx)?;
+    let parsed: serde_json::Value = serde_json::from_str(&arg).map_err(|e| throw(e.to_string()))?;
+    let workflow = parsed.get("workflow").and_then(|v| v.as_str()).ok_or_else(|| throw("missing workflow"))?;
+    let (store, rt) = STATE.with_borrow(|s| {
+        let s = s.as_ref().ok_or_else(|| throw("no worker state"))?;
+        if !s.allowed_workflows.contains(workflow) {
+            return Err(throw("unauthorized workflow binding"));
+        }
+        Ok::<_, JsError>((s.edge.store.clone(), s.runtime.clone()))
+    })?;
+    let out = f(&store, &rt, &arg).map_err(throw)?;
+    Ok(JsString::from(out).into())
+}
+
+fn host_wf_create(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_workflows(args, ctx, workflows::host_create)
+}
+fn host_wf_status(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_workflows(args, ctx, workflows::host_status)
+}
+fn host_wf_control(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_workflows(args, ctx, workflows::host_control)
+}
+
 fn host_kv_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     with_kv(args, ctx, kv::host_kv_get)
 }
@@ -323,7 +358,7 @@ fn host_hyperdrive_query(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
 }
 
 fn register_natives(ctx: &mut Context) -> Result<(), String> {
-    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 22] = [
+    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 25] = [
         (js_string!("__fetch"), 1, host_fetch),
         (js_string!("__bodyText"), 1, host_body_text),
         (js_string!("__bodyBytes"), 1, host_body_bytes),
@@ -346,6 +381,9 @@ fn register_natives(ctx: &mut Context) -> Result<(), String> {
         (js_string!("__d1Batch"), 1, host_d1_batch),
         (js_string!("__d1Exec"), 1, host_d1_exec),
         (js_string!("__hyperdriveQuery"), 1, host_hyperdrive_query),
+        (js_string!("__wfCreate"), 1, host_wf_create),
+        (js_string!("__wfStatus"), 1, host_wf_status),
+        (js_string!("__wfControl"), 1, host_wf_control),
     ];
     for (name, len, f) in natives {
         ctx.register_global_callable(name, len, NativeFunction::from_fn_ptr(f))
@@ -361,22 +399,87 @@ fn env_json(script: &WorkerScript) -> String {
         "__kv": script.kv_bindings,
         "__d1": script.d1_bindings,
         "__hd": hyperdrive,
+        "__wf": script.workflow_bindings,
     })
     .to_string()
 }
 
 /// Module-style scripts run as classic scripts: `export default X` and
-/// esbuild's closing `export { X as default };` (what `wrangler deploy`
-/// bundles to) become a global assignment. Single-file workers only; any
-/// other `import` / `export` still fails to parse, and so is refused at upload.
+/// esbuild's closing export list (`export { X as default };`, what
+/// `wrangler deploy` bundles to) become a global assignment. The other
+/// names a script exports (in such a list, or as `export class X`,
+/// `export function X`, `export const X`) are gathered into
+/// `globalThis.__exports` at the end of the script, which is where a
+/// workflow's class is looked up (crate::workers::workflows). The only
+/// imports are the runtime's own `cloudflare:workers` and
+/// `cloudflare:workflows` names, which become constants taken from
+/// `globalThis.__cloudflare`. Single-file workers only: any other `import`
+/// or `export` (another module, a name these runtime modules do not have) is
+/// left as it is, still fails to parse, and so is refused at upload.
 pub(super) fn transform(src: &str) -> String {
-    static EXPORT: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^(\s*)export\s+default\s+").expect("regex"));
-    static EXPORT_AS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?m)^([ \t]*)export\s*\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+default\s*,?\s*\}\s*;?").expect("regex")
+    use regex::{Captures, Regex};
+    use std::sync::LazyLock;
+    static EXPORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(\s*)export\s+default\s+").expect("regex"));
+    static EXPORT_LIST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^([ \t]*)export\s*\{([^}]*)\}\s*;?").expect("regex"));
+    static EXPORT_DECL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^([ \t]*)export\s+((?:async\s+)?function\b\s*\*?\s*|class\s+|const\s+|let\s+|var\s+)([A-Za-z_$][A-Za-z0-9_$]*)").expect("regex")
     });
-    let src = EXPORT.replace(src, "${1}globalThis.__default = ");
-    EXPORT_AS.replace(&src, "${1}globalThis.__default = ${2};").into_owned()
+    static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)^([ \t]*)import\s*\{([^}]*)\}\s*from\s*["'](cloudflare:workers|cloudflare:workflows)["']\s*;?"#).expect("regex")
+    });
+    static IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_$][A-Za-z0-9_$]*$").expect("regex"));
+    /// `a` or `a as b`, as (name, alias); None if either is not a plain name.
+    fn item(text: &str) -> Option<(String, String)> {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let (name, alias) = match words.as_slice() {
+            [a] => (*a, *a),
+            [a, "as", b] => (*a, *b),
+            _ => return None,
+        };
+        (IDENT.is_match(name) && IDENT.is_match(alias)).then(|| (name.to_string(), alias.to_string()))
+    }
+    fn items(list: &str) -> Option<Vec<(String, String)>> {
+        list.split(',').map(str::trim).filter(|t| !t.is_empty()).map(item).collect()
+    }
+    let src = IMPORT
+        .replace_all(src, |c: &Captures| {
+            let known: &[&str] = if &c[3] == "cloudflare:workers" { &["WorkflowEntrypoint"] } else { &["NonRetryableError"] };
+            match items(&c[2]) {
+                Some(list) if !list.is_empty() && list.iter().all(|(name, _)| known.contains(&name.as_str())) => {
+                    let names: Vec<String> = list.iter().map(|(name, alias)| if name == alias { name.clone() } else { format!("{name}: {alias}") }).collect();
+                    format!("{}const {{ {} }} = globalThis.__cloudflare[\"{}\"];", &c[1], names.join(", "), &c[3])
+                }
+                _ => c[0].to_string(),
+            }
+        })
+        .into_owned();
+    let src = EXPORT.replace(&src, "${1}globalThis.__default = ").into_owned();
+    let mut named: Vec<(String, String)> = Vec::new();
+    let src = EXPORT_LIST
+        .replace_all(&src, |c: &Captures| {
+            let Some(list) = items(&c[2]) else { return c[0].to_string() };
+            let mut out = c[1].to_string();
+            for (name, alias) in list {
+                if alias == "default" {
+                    out.push_str(&format!("globalThis.__default = {name};"));
+                } else {
+                    named.push((alias, name));
+                }
+            }
+            out
+        })
+        .into_owned();
+    let src = EXPORT_DECL
+        .replace_all(&src, |c: &Captures| {
+            named.push((c[3].to_string(), c[3].to_string()));
+            format!("{}{}{}", &c[1], &c[2], &c[3])
+        })
+        .into_owned();
+    if named.is_empty() {
+        return src;
+    }
+    let pairs: Vec<String> = named.iter().map(|(alias, name)| format!("{alias}: {name}")).collect();
+    format!("{src}\n;globalThis.__exports = Object.assign(globalThis.__exports || {{}}, {{ {} }});", pairs.join(", "))
 }
 
 pub(super) fn describe(e: JsError, ctx: &mut Context) -> String {
@@ -415,6 +518,7 @@ enum Handler {
     Fetch,
     Email,
     Scheduled,
+    Workflow,
 }
 
 impl Handler {
@@ -423,6 +527,7 @@ impl Handler {
             Handler::Fetch => "fetch",
             Handler::Email => "email",
             Handler::Scheduled => "scheduled",
+            Handler::Workflow => "workflow",
         }
     }
 
@@ -433,6 +538,7 @@ impl Handler {
             Handler::Fetch => "__run(__input, __env)",
             Handler::Email => "__runEmail(__input, __env)",
             Handler::Scheduled => "__runScheduled(__input, __env)",
+            Handler::Workflow => "__runWorkflow(__input, __env)",
         }
     }
 }
@@ -678,6 +784,28 @@ pub async fn run_scheduled(
         .map_err(|e| e.message("scheduled"))
 }
 
+fn finish_workflow(out: String) -> Result<String, String> {
+    Ok(out)
+}
+
+/// Run one execution of a workflow instance (crate::workers::workflows):
+/// `input` names the class, the event and the steps done so far, and the
+/// answer is the JSON outcome the prelude settled on. `Busy` when no worker
+/// slot came free, so that nothing ran and nothing is to be counted.
+pub async fn run_workflow(
+    edge: Arc<Edge>,
+    snap: Arc<Snapshot>,
+    script: Arc<WorkerScript>,
+    input: String,
+) -> Result<String, workflows::ExecError> {
+    let state = State::new(edge, snap, &script, ReqInfo::default(), Vec::new());
+    match run_handler(state, script, Handler::Workflow, input, finish_workflow).await {
+        Ok(out) => Ok(out),
+        Err(RunError::Busy | RunError::Closed) => Err(workflows::ExecError::Busy),
+        Err(e) => Err(workflows::ExecError::Failed(e.message("workflow"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,6 +846,7 @@ mod tests {
             d1_bindings: Default::default(),
             hyperdrive_bindings: Default::default(),
             crons: Vec::new(),
+            workflow_bindings: Default::default(),
             created_on: String::new(),
             modified_on: String::new(),
             sync: Default::default(),
@@ -814,6 +943,7 @@ mod tests {
             kv_bindings: Default::default(),
             d1_bindings: Default::default(),
             hyperdrive_bindings: std::collections::BTreeMap::from([("HYPERDRIVE".into(), config.id.clone())]),
+            workflow_bindings: Default::default(),
             crons: vec![],
             created_on: String::new(),
             modified_on: String::new(),
@@ -935,6 +1065,7 @@ mod tests {
             d1_bindings: std::collections::BTreeMap::from([("DB".into(), d1.id.clone())]),
             hyperdrive_bindings: Default::default(),
             crons: vec!["*/5 * * * *".into()],
+            workflow_bindings: Default::default(),
             created_on: String::new(),
             modified_on: String::new(),
             sync: Default::default(),
@@ -1020,6 +1151,7 @@ mod tests {
             d1_bindings: Default::default(),
             hyperdrive_bindings: Default::default(),
             crons: Vec::new(),
+            workflow_bindings: Default::default(),
             created_on: String::new(),
             modified_on: String::new(),
             sync: Default::default(),
@@ -1085,6 +1217,7 @@ mod tests {
             d1_bindings: std::collections::BTreeMap::from([("DB".into(), db_allowed.id)]),
             hyperdrive_bindings: Default::default(),
             crons: Vec::new(),
+            workflow_bindings: Default::default(),
             created_on: String::new(),
             modified_on: String::new(),
             sync: Default::default(),
@@ -1121,6 +1254,7 @@ mod tests {
             d1_bindings: Default::default(),
             hyperdrive_bindings: Default::default(),
             crons: Vec::new(),
+            workflow_bindings: Default::default(),
             created_on: String::new(),
             modified_on: String::new(),
             sync: Default::default(),
@@ -1390,7 +1524,7 @@ mod tests {
         let out = transform(bundled);
         assert!(out.contains("globalThis.__default = src_default;"), "{out}");
         assert!(check_syntax(bundled).is_ok());
-        // other export lists and imports are left alone, and so refused
+        // an export list that does not start its line, and other imports, are left alone, and so refused
         assert!(check_syntax("const a = 1, b = 2; export { a, b as default };").is_err());
         assert!(check_syntax("import x from './x.js'; export default x;").is_err());
         let (dir, store, edge) = test_edge("w-esb");
@@ -1398,5 +1532,20 @@ mod tests {
         let rt = one_thread_runtime();
         assert_eq!(post(&rt, &edge, &store, &script, "/", b"").2, "bundled");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn workflow_imports_and_named_exports_are_rewritten_and_other_imports_still_refused() {
+        let src = "import { WorkflowEntrypoint } from \"cloudflare:workers\";\nimport { NonRetryableError as Stop } from 'cloudflare:workflows';\nexport class Orders extends WorkflowEntrypoint {}\nexport async function helper() {}\nconst a = 1;\nexport { a as answer };\nexport default { fetch() {} };\n";
+        let out = transform(src);
+        assert!(out.contains("const { WorkflowEntrypoint } = globalThis.__cloudflare[\"cloudflare:workers\"];"), "{out}");
+        assert!(out.contains("const { NonRetryableError: Stop } = globalThis.__cloudflare[\"cloudflare:workflows\"];"), "{out}");
+        assert!(out.contains("\nclass Orders extends WorkflowEntrypoint {}"), "{out}");
+        assert!(out.ends_with(";globalThis.__exports = Object.assign(globalThis.__exports || {}, { answer: a, Orders: Orders, helper: helper });"), "{out}");
+        assert!(check_syntax(src).is_ok());
+        // a name these runtime modules do not have, or another module, is not rewritten
+        assert!(check_syntax("import { DurableObject } from \"cloudflare:workers\";\nexport default {};").is_err());
+        assert!(check_syntax("import { WorkflowEntrypoint } from \"cloudflare:sockets\";\nexport default {};").is_err());
+        assert!(check_syntax("export { a b };").is_err());
     }
 }

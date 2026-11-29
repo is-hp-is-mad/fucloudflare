@@ -818,6 +818,11 @@ pub struct WorkerScript {
     /// 5-field UTC cron expressions for `scheduled(controller, env, ctx)`.
     #[serde(default)]
     pub crons: Vec<String>,
+    /// Workflow bindings: binding name -> workflow name
+    /// (crate::workers::workflows). Left out while empty, so that the
+    /// configuration version stays the one nodes without workflows compute.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflow_bindings: BTreeMap<String, String>,
     pub created_on: String,
     pub modified_on: String,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]

@@ -160,8 +160,8 @@ groups! {
     "b2e7a4c90d3f4e15a8c6b1d7e9f02a34" "Web Analytics Write" WebAnalytics true "Turn Web Analytics on or off: the beacon script in the zone's pages";
     "c5d3bf2a008a439484cf16a1244f10ac" "Snippets Read" Snippets false "Read the zone's snippets and their scripts";
     "aefc4bc8697e43288797c7ba3d5684f2" "Snippets Write" Snippets true "Change the zone's snippets: scripts that change its requests' headers and URLs and its responses' headers";
-    "1a71c399035b4950a1bd1466bbe4f420" "Workers Scripts Read" WorkersScripts false "Read Workers scripts and their settings";
-    "e086da7e2179491d91ee5f35b3ca210a" "Workers Scripts Write" WorkersScripts true "Upload, configure, run and delete Workers scripts";
+    "1a71c399035b4950a1bd1466bbe4f420" "Workers Scripts Read" WorkersScripts false "Read Workers scripts, their settings and workflows";
+    "e086da7e2179491d91ee5f35b3ca210a" "Workers Scripts Write" WorkersScripts true "Upload, configure, run and delete Workers scripts and workflows";
     "8b47d2786a534c08a1f94ee8f9f599ef" "Workers KV Storage Read" WorkersKv false "Read Workers KV namespaces and values";
     "f7f0eda5697f475c90846e879bab8666" "Workers KV Storage Write" WorkersKv true "Change Workers KV namespaces and values";
     "192192df92ee43ac90f2aeeffce67e35" "D1 Read" D1 false "Read D1 databases";
@@ -243,6 +243,8 @@ pub fn need(path: &str) -> Need {
             Need::Zone(area, Some(z.to_string()))
         }
         ["workers", ..] => Need::Account(Area::WorkersScripts),
+        // workflows run Workers scripts, so Cloudflare files them with these
+        ["workflows", ..] => Need::Account(Area::WorkersScripts),
         ["kv", ..] => Need::Account(Area::WorkersKv),
         ["d1", ..] => Need::Account(Area::D1),
         ["audit", ..] => Need::Account(Area::AuditLogs),
@@ -498,6 +500,8 @@ mod tests {
         assert_eq!(need("/challenges/widgets"), Need::Account(Area::Turnstile));
         assert_eq!(need("/challenges/widgets/k1/rotate_secret"), Need::Account(Area::Turnstile));
         assert_eq!(need("/challenges"), Need::Closed);
+        assert_eq!(need("/workflows"), Need::Account(Area::WorkersScripts));
+        assert_eq!(need("/workflows/orders/instances/i1/status"), Need::Account(Area::WorkersScripts));
         assert_eq!(
             need("/zones/z1/rulesets/phases/http_request_cache_settings/entrypoint"),
             Need::Zone(Area::CacheRules, Some("z1".into()))

@@ -241,6 +241,12 @@ pub struct Tombstones {
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub worker_domains: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflows: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflow_instances: BTreeMap<String, SyncMeta>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -281,6 +287,14 @@ pub struct Data {
     /// empty, like waiting rooms.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worker_domains: Vec<crate::workers::domains::WorkerDomain>,
+    /// Workflow definitions (crate::workers::workflows); left out while
+    /// empty, like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<crate::workers::workflows::Workflow>,
+    /// Workflow instances with their step results, kept by workflow and
+    /// instance id (`Instance::key`); left out while empty, like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflow_instances: Vec<crate::workers::workflows::Instance>,
     pub nodes: Vec<EdgeNode>,
     pub steering: Vec<SteerRule>,
     pub local_proxy_rules: Vec<LocalProxyRule>,
@@ -803,6 +817,12 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     for c in &mut d.hyperdrive_configs {
         bump(&mut c.sync);
     }
+    for w in &mut d.workflows {
+        bump(&mut w.sync);
+    }
+    for i in &mut d.workflow_instances {
+        bump(&mut i.sync);
+    }
     if let Some(l) = &mut d.acme_lease {
         bump(&mut l.sync);
     }
@@ -869,6 +889,8 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         api_operations,
         snippets,
         worker_domains,
+        workflows,
+        workflow_instances,
     );
     sync_telemetry_projections(d);
     clock.advance_floor(max_ver.0, max_ver.1);
@@ -912,6 +934,8 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.alert_channels, durable_ttl_ms);
     prune(&mut d.tombstones.challenge_widgets, durable_ttl_ms);
     prune(&mut d.tombstones.hyperdrive_configs, durable_ttl_ms);
+    prune(&mut d.tombstones.workflows, durable_ttl_ms);
+    prune(&mut d.tombstones.workflow_instances, durable_ttl_ms);
     prune(&mut d.tombstones.purges, ephemeral_ttl_ms);
     prune(&mut d.tombstones.acme_challenges, ephemeral_ttl_ms);
 }
@@ -981,6 +1005,10 @@ struct ConfigDeltaPayload {
     challenge_widgets: Vec<crate::edge::widget::ChallengeWidget>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    workflows: Vec<crate::workers::workflows::Workflow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    workflow_instances: Vec<crate::workers::workflows::Instance>,
     /// In a full snapshot, the collections it covers (all those named in
     /// [`SNAPSHOT_COLLECTIONS`] that the sender knows): an empty collection
     /// is not written out, so without this a collection the sender has none
@@ -995,7 +1023,7 @@ struct ConfigDeltaPayload {
 /// whole truth for each of them: what is not in it was deleted, possibly so
 /// long ago that the sender no longer keeps the tombstone. Telemetry and the
 /// ACME lease are not among them: each is newest-wins by itself.
-const SNAPSHOT_COLLECTIONS: [&str; 29] = [
+const SNAPSHOT_COLLECTIONS: [&str; 31] = [
     "zones",
     "records",
     "firewall_rules",
@@ -1025,6 +1053,8 @@ const SNAPSHOT_COLLECTIONS: [&str; 29] = [
     "alert_channels",
     "challenge_widgets",
     "hyperdrive_configs",
+    "workflows",
+    "workflow_instances",
 ];
 
 /// What a full snapshot from a sender that does not list its collections
@@ -1093,6 +1123,8 @@ fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
     keep!(alert_channels, |c| c.id.clone());
     keep!(challenge_widgets, |w| w.id.clone());
     keep!(hyperdrive_configs, |c| c.id.clone());
+    keep!(workflows, |w| w.name.clone());
+    keep!(workflow_instances, crate::workers::workflows::Instance::key);
     changed
 }
 
@@ -2186,6 +2218,18 @@ impl Store {
         .await
     }
 
+    /// Change workflow definitions, instances or Worker workflow bindings
+    /// (crate::workers::workflows, which holds every rule about them) as one
+    /// write: `f` sees the configuration as it is and either all its changes
+    /// land or, if it fails, none does.
+    pub async fn workflows_async<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Data, &HlcClock, &str) -> Result<T, StoreError> + Send + 'static,
+    {
+        self.mutate_async(f).await
+    }
+
     /// Remove a record behind every check's back, as a node that knows
     /// nothing of custom domains could.
     #[cfg(test)]
@@ -2745,6 +2789,7 @@ fn apply_put_worker(
         d1_bindings: d1_bindings.unwrap_or_default(),
         hyperdrive_bindings: hyperdrive_bindings.unwrap_or_default(),
         crons: crons.unwrap_or_default(),
+        workflow_bindings: BTreeMap::new(),
         created_on: ts.clone(),
         modified_on: ts,
         sync,
@@ -2759,6 +2804,9 @@ fn apply_delete_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, name: &s
     }
     if let Some(w) = d.worker_domains.iter().find(|w| w.service == name) {
         return Err(StoreError::Conflict(format!("script is still the Worker of the custom domain '{}'", w.hostname)));
+    }
+    if let Some(w) = d.workflows.iter().find(|w| w.script_name == name) {
+        return Err(StoreError::Conflict(format!("script still runs the workflow '{}'", w.name)));
     }
     let before = d.workers.len();
     d.workers.retain(|w| w.name != name);
@@ -3099,6 +3147,8 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         alert_channels: d.alert_channels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         challenge_widgets: d.challenge_widgets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         hyperdrive_configs: d.hyperdrive_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        workflows: d.workflows.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        workflow_instances: d.workflow_instances.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
         tombstones: Tombstones {
             zones: filter_tombs(&d.tombstones.zones, since),
@@ -3131,6 +3181,8 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             alert_channels: filter_tombs(&d.tombstones.alert_channels, since),
             challenge_widgets: filter_tombs(&d.tombstones.challenge_widgets, since),
             hyperdrive_configs: filter_tombs(&d.tombstones.hyperdrive_configs, since),
+            workflows: filter_tombs(&d.tombstones.workflows, since),
+            workflow_instances: filter_tombs(&d.tombstones.workflow_instances, since),
         },
     };
     Ok(DomainDelta {
@@ -3326,6 +3378,8 @@ fn merge_delta_data(
     changed |= merge_collection(&mut rev, clock, &mut d.alert_channels, &mut d.tombstones.alert_channels, payload.alert_channels, payload.tombstones.alert_channels, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.challenge_widgets, &mut d.tombstones.challenge_widgets, payload.challenge_widgets, payload.tombstones.challenge_widgets, |w| w.id.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.hyperdrive_configs, &mut d.tombstones.hyperdrive_configs, payload.hyperdrive_configs, payload.tombstones.hyperdrive_configs, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.workflows, &mut d.tombstones.workflows, payload.workflows, payload.tombstones.workflows, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.workflow_instances, &mut d.tombstones.workflow_instances, payload.workflow_instances, payload.tombstones.workflow_instances, crate::workers::workflows::Instance::key, |i| &i.sync, |i| &mut i.sync);
 
     // Keep purge ring bounded by newest `updated_ms`.
     if d.purges.len() > 50 {

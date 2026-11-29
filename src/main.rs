@@ -1077,6 +1077,7 @@ async fn main() -> anyhow::Result<()> {
     };
     if !accel {
         workers::cron::spawn_scheduler(edge.clone(), store.clone(), fleet.clone(), fleet_self.clone());
+        workers::workflows::spawn(edge.clone(), fleet.clone(), fleet_self.clone());
     }
     if !accel && args.acme_directory != "off" {
         let account = args.data_dir.join("acme_account.json");

@@ -1918,14 +1918,18 @@ wrangler goes on through the zones' own routes paths.
 
 **Uploading.** A Worker here is one file: `export default { ... }`, esbuild's closing
 `export { name as default };`, or `addEventListener("fetch", ...)`; there is no module loader, so any other
-`import` or `export` is refused at upload. A `PUT` with `Content-Type: multipart/form-data` is read the way
+`import` or `export` is refused at upload, except the runtime's own `WorkflowEntrypoint` (from
+`cloudflare:workers`) and `NonRetryableError` (from `cloudflare:workflows`), and `export class`,
+`export function`, `export const` and named exports in an export list, which is where a workflow's class
+is found (see Workflows). A `PUT` with `Content-Type: multipart/form-data` is read the way
 Cloudflare's API reads `wrangler deploy`'s upload: a `metadata` part (JSON) that names the script in
 `main_module` (or `body_part` for a service-worker script), and exactly one other part, of that name, with a
 JavaScript type (`application/javascript+module`, `application/javascript`, `text/javascript`). The module is
 stored as the script, byte for byte; other metadata fields (`compatibility_date`, `observability`, ...) are
 ignored. Refused with `400`, nothing stored: more than one module or any extra part (wasm, text or data
-modules, source maps), a non-JavaScript type, a missing or second `metadata` part, a `bindings` list that is
-not empty (set `vars`, `kv_bindings` and `d1_bindings` with `PATCH .../settings` instead), and `assets`.
+modules, source maps), a non-JavaScript type, a missing or second `metadata` part, a `bindings` list with
+anything but workflow bindings (set `vars`, `kv_bindings` and `d1_bindings` with `PATCH .../settings`
+instead), and `assets`.
 The script is at most 1 MiB (`400` above that), and the whole request body at most 2 MiB (`413`, before
 anything is read). The panel's Workers page uploads a file in this form too ("上传文件").
 
@@ -2187,6 +2191,121 @@ export default {
   connection. Each query counts as a subrequest (50 per invocation).
   Connections idle for 60 s are closed, are checked before reuse after 10 s
   of rest, and are replaced after 30 minutes.
+
+### Workflows
+
+Durable multi-step tasks, in the shape of Cloudflare Workflows. A Worker script
+exports a class extending `WorkflowEntrypoint`; a workflow names the script and
+the class; each instance is one run of `run(event, step)`, whose step results
+are kept in the replicated configuration.
+
+```js
+import { WorkflowEntrypoint } from "cloudflare:workers";
+import { NonRetryableError } from "cloudflare:workflows";
+
+export class Orders extends WorkflowEntrypoint {
+  async run(event, step) {
+    const order = await step.do("charge", { retries: { limit: 3, delay: "10 seconds", backoff: "exponential" }, timeout: "1 minute" }, async () => {
+      const res = await fetch("https://api.example.com/charge", { method: "POST", body: JSON.stringify(event.payload) });
+      if (res.status === 402) throw new NonRetryableError("card declined");
+      return res.json();
+    });
+    await step.sleep("cool-off", "1 hour");
+    await step.do("notify", async () => this.env.KV.put("order:" + order.id, "charged"));
+    return { id: order.id };
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const instance = await env.ORDERS.create({ params: { cart: 42 } });
+    return Response.json({ id: instance.id, status: await instance.status() });
+  },
+};
+```
+
+```
+GET    /workflows                                       every workflow, with its instances counted by status
+PUT    /workflows/{name}                                {"script_name", "class_name"}: create or change
+GET    /workflows/{name}
+DELETE /workflows/{name}                                the workflow and all its instances
+GET    /workflows/{name}/instances                      newest first; ?status=queued|running|waiting|paused|complete|errored|terminated
+POST   /workflows/{name}/instances                      {"instance_id"?, "params"?}: {"id", "status": "queued", ...}
+GET    /workflows/{name}/instances/{id}                 status, params, output, error and every step
+PATCH  /workflows/{name}/instances/{id}/status          {"status": "pause" | "resume" | "terminate" | "restart"}
+PATCH  /workers/scripts/{name}/settings                 {"workflow_bindings": {"ORDERS": "orders"}}: env.ORDERS
+```
+
+The same paths answer under `/accounts/{account_id}/workflows`. Reading takes
+what reading Workers scripts takes (a viewer sees an instance without its
+params, step results, output and error messages); every write is
+account-level, so only administrators (and admin tokens with Workers Scripts
+Write) make one. `wrangler deploy` with a `[[workflows]]` entry works: the
+upload's `{"type": "workflow", "name", "workflow_name"}` bindings are kept
+(any other binding in the metadata is still refused), and the workflow is put
+right after. A binding to another script's workflow (`script_name` in the
+binding) is refused.
+
+In a Worker, a binding gives `create({id?, params?})`, `createBatch([...])`
+and `get(id)`; an instance has `id`, `status()` (`{status, output?, error?}`),
+`pause()`, `resume()`, `terminate()` and `restart()`. A script reaches only
+the workflows its own settings bind.
+
+How it runs, and what that asks of a script:
+
+- **Replay.** Every execution calls `run` from the top in a fresh context.
+  `step.do` hands back the stored result of a step already done (or throws its
+  final error), a sleep that is over resolves at once, and the first step not
+  done is the one thing that execution does; its outcome is stored, and the
+  next execution starts at once or at the wake time. So the code outside
+  `step.do` runs again on every replay: it must take the same steps, under the
+  same names, in the same order, and do nothing else. `Date.now()`,
+  `Math.random()`, `fetch` and writes belong inside a step. A callback runs at
+  least once (a node that stops between the callback and the stored result
+  runs it again), so make callbacks idempotent. A second step of the same name
+  gets the first one's result.
+- **Retries.** A step's config defaults to 5 retries, 10 seconds,
+  exponential backoff and a 10-minute timeout; `backoff` is `constant`,
+  `linear` or `exponential`, and the wait is capped at 7 days. Durations are
+  milliseconds or strings such as `"30 seconds"`, `"2 days"`. A
+  `NonRetryableError`, a result that is not JSON, and a result over the size
+  limit fail the step at once. A step's error, once its retries are spent, is
+  thrown into `run`, which may catch it. The timeout is checked when the
+  callback settles (the runtime cannot stop a callback midway); an execution
+  is still held to a Worker's 30 seconds.
+- **Statuses.** `queued`, `running`, `waiting` (a sleep, or the delay before a
+  retry), `paused`, `complete`, `errored`, `terminated`. Pause holds an
+  instance where it is (an execution already running finishes and is kept);
+  resume goes on from there; terminate ends it for good; restart forgets every
+  step and runs it again from the top, callbacks included. An execution that
+  fails as a whole (it timed out, `run` waited on something that is not a
+  step, the script is gone) is retried after 10, then 20 seconds, and the third
+  failure in a row errors the instance.
+- **Which node runs it.** Every peer runs the scheduler, but only the node
+  cron also picks (the lowest name among the online peers) starts executions,
+  at most 4 instances at a time. An instance carries a lease (the node and an
+  expiry, 2 minutes, renewed with every result): no node starts an instance
+  another node holds an unexpired lease on, and a result whose lease was lost
+  meanwhile (the instance was terminated, restarted, or taken over) is
+  dropped. Accelerate nodes run none, and their Workers cannot create
+  instances (their configuration is read-only).
+
+Limits, because instances live in the configuration every node holds: 50
+workflows; 100 instances per workflow and 200 in all (finished ones are
+dropped oldest first to make room, and 7 days after they end anyway); 100
+instances per `createBatch`; 256 steps per instance; 32 KiB of JSON for the
+params, each step's result and the output; 128 KiB for an instance's stored
+state; 50 retries; sleeps of up to 365 days; 16 workflow bindings per script.
+Instance ids are 1 to 100 letters, digits, `_` and `-`, not starting with `-`;
+workflow names are 1 to 64 of `a-z`, `0-9`, `-`, `_`. Not here: events
+(`step.waitForEvent`, `instance.sendEvent`), versions, and a per-attempt
+history (a step keeps its attempt count and last error).
+
+```sh
+curl -s -X PUT  $BASE/workflows/orders -H "Authorization: Bearer $TOKEN" -d '{"script_name": "shop", "class_name": "Orders"}'
+curl -s -X POST $BASE/workflows/orders/instances -H "Authorization: Bearer $TOKEN" -d '{"instance_id": "order-1001", "params": {"cart": 42}}'
+curl -s -X PATCH $BASE/workflows/orders/instances/order-1001/status -H "Authorization: Bearer $TOKEN" -d '{"status": "pause"}'
+```
 
 ### E-mail routing
 
