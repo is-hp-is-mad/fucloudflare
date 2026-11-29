@@ -206,7 +206,8 @@ and HTTP/3; `/cdn-cgi/fucf-trace` shows it as `ja4=`), `cf.tls_client_auth.cert_
 `fcf.client_cert_verified`: whether the visitor presented a client certificate the node verified,
 see [Visitor client certificates](#visitor-client-certificates-mtls)), `cf.api_gateway.request_violates_schema`
 and `cf.api_gateway.fallthrough_detected` (see [API Shield](#api-shield)), `cf.waf.credential_check.password_leaked`
-(see [Leaked credential checks](#leaked-credential-checks)), with `eq ne lt le gt ge contains
+(see [Leaked credential checks](#leaked-credential-checks)), `fcf.signed_url.valid` and
+`fcf.signed_url.expired` (see [Signed URLs](#signed-urls)), with `eq ne lt le gt ge contains
 matches in {…} and or not`. `ip.src in $name` asks an IP list (see [IP lists](#ip-lists)).
 
 Settings that belong here:
@@ -1380,6 +1381,120 @@ curl -s -X POST $BASE/zones/$ZONE/leaked-credential-checks -H "Authorization: Be
   -d '{"enabled": true, "paths": ["/login", "/api/auth/*"]}'
 curl -s -X POST $BASE/zones/$ZONE/firewall/rules -H "Authorization: Bearer $TOKEN" \
   -d '{"expression": "cf.waf.credential_check.password_leaked", "action": "block"}'
+```
+
+### Signed URLs
+
+A link can carry a signature that makes it good for one path until a time its signer chose:
+`https://example.com/private/report.pdf?verify=<expiry>-<mac>`. The zone keeps the keys; the
+site's own code (or anyone it gave a key to) signs links with them, and the edge checks every
+request of the zone. Rules decide what an unsigned request gets, or a list of paths can require a
+signature outright.
+
+```
+GET    /zones/{id}/signed_urls                  {"param": "verify", "paths", "keys", "active_keys", "max_keys"}
+PATCH  /zones/{id}/signed_urls                  {"paths": [...]}: the paths that need a signature; answers as GET
+GET    /zones/{id}/signed_urls/keys             [{"id", "state", "created_on", "modified_on"}]
+POST   /zones/{id}/signed_urls/keys             {} or {"secret": "..."}: a new active key, answered with its secret
+GET    /zones/{id}/signed_urls/keys/{key_id}    one key, without its secret
+PATCH  /zones/{id}/signed_urls/keys/{key_id}    {"state": "active" | "retired"}
+DELETE /zones/{id}/signed_urls/keys/{key_id}
+```
+
+The signature. `verify=<expiry>-<mac>`, where:
+
+- `<expiry>` is the last second the link works, in unix seconds: decimal digits, no sign, no
+  leading zero, at most 12 digits. The link is valid while the time is at most `<expiry>`.
+- `<mac>` is HMAC-SHA256 of the message `<path>` + newline (`\n`, one byte 0x0a) + `<expiry>`,
+  written in base64url without padding (43 characters). The HMAC key is the secret text itself,
+  its bytes as given (not base64-decoded).
+- `<path>` is the path exactly as it is in the request line: still percent-encoded, without the
+  query string. A link signed for `/a%20b` works for `/a%20b`, not for `/a b` sent otherwise.
+  The newline keeps a path that ends in digits apart from the expiry.
+
+Other query parameters are not signed: anyone holding the link can add or change them. The
+host is not signed either: a link is good on every host name of the zone. One `verify` parameter
+is looked at; a request with two or more counts as unsigned. Parameter names and values are
+percent-decoded before they are read.
+
+Worked example (the secret is a test value, never use it): secret
+`test-only-signing-key-do-not-use-0001`, path `/private/report.pdf`, expiry `1893456000`
+(2030-01-01T00:00:00Z). The message is `/private/report.pdf\n1893456000` and the link is
+
+```
+https://example.com/private/report.pdf?verify=1893456000-_jkllIEX_fB_HYVqlXo8x7ekWozuCEwawX6W77W_l2Y
+```
+
+Signing in a shell (OpenSSL):
+
+```sh
+SECRET='test-only-signing-key-do-not-use-0001'
+path='/private/report.pdf'
+exp=$(( $(date +%s) + 3600 ))      # good for an hour
+mac=$(printf '%s\n%s' "$path" "$exp" | openssl dgst -sha256 -hmac "$SECRET" -binary | base64 | tr '+/' '-_' | tr -d '=\n')
+echo "https://example.com${path}?verify=${exp}-${mac}"
+```
+
+In JavaScript (browsers, Node 20+, Workers):
+
+```js
+async function signUrl(secret, url, expiry) {
+  const u = new URL(url);
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(`${u.pathname}\n${expiry}`)));
+  const b64url = btoa(String.fromCharCode(...mac)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  u.searchParams.set("verify", `${expiry}-${b64url}`);
+  return u.toString();
+}
+// signUrl(secret, "https://example.com/private/report.pdf", Math.floor(Date.now() / 1000) + 3600)
+```
+
+What the edge does with it, for every request of a zone that has keys or paths:
+
+- Rule fields: `fcf.signed_url.valid` is true for a signature made by an active key for this path
+  whose expiry has not passed; `fcf.signed_url.expired` is true for a signature made by an active
+  key for this path whose expiry has passed (a wrong or malformed signature is neither). For example,
+  a firewall rule `not fcf.signed_url.valid and starts_with(http.request.uri.path, "/private/")`
+  with the action `block`.
+- `paths`: a request for one of them without a valid signature is answered 403 ("this URL needs a
+  valid signature", or "this link has expired") before the zone's rules run, `skip` rules
+  included. The syntax is that of the leaked-credential `paths`: up to 32, each starting with `/`,
+  at most 256 bytes, exact (`/report.pdf`) or a prefix ending in `*` (`/private/*` covers
+  `/private` and everything under it); compared percent-decoded, without regard to case, with
+  empty, `.` and `..` segments resolved, so `/%70rivate/x` and `//private/x` are covered too (the
+  signature still has to be for the path as sent). A zone with `paths` and no active key refuses
+  every request for them. WebSocket requests over HTTP/2 and HTTP/3 get the same check.
+- The `verify` parameter is taken off the query after the check, before the rules
+  (`http.request.uri.query` never shows it), the cache key, Workers, Snippets and the origin, so
+  links signed until different times share one cached copy and the origin sees the URL as it
+  would unsigned. The plain-HTTP redirect of `always_use_https` keeps it. Zones without keys or
+  paths pass `verify` on untouched.
+- Not covered: the edge's own `/cdn-cgi/` endpoints, and requests a Worker sends to a zone.
+
+Keys. A zone has at most 4 keys, active and retired together. `POST` without a body (or with
+`{}`) makes a secret of 256 random bits (43 base64url characters); a secret of the owner's may be
+given instead: 32 to 128 characters of the base64 or base64url alphabets (`A-Z a-z 0-9 + / - _`,
+up to two `=` at the end), and not one the zone already has. The answer to the `POST` is the only
+one that holds the secret: no `GET`, list, zone answer or log line shows it, nor does the
+`Debug` form of the stored value. Like the zone's DKIM key, the secrets are kept with the zone, so
+every node can check signatures; the configuration that nodes of the fleet exchange and the
+administrators' backup carry them.
+
+Rotation: add a second key (both are active, links by either work), move the signers to it,
+`PATCH` the old one to `retired` (its links stop working at once; it can be made `active` again if
+a signer was missed), then `DELETE` it. The edge tries every active key; comparing is
+constant-time.
+
+Token permissions: Firewall Services Read for the GETs, Firewall Services Write for the rest. Zone
+owners manage the keys of their own zones; viewers read them (never the secrets). Cloudflare has no
+API of this shape (it offers the `is_timed_hmac_valid_v0` rule function and Workers instead); the
+paths are fucf's.
+
+```sh
+curl -s -X POST $BASE/zones/$ZONE/signed_urls/keys -H "Authorization: Bearer $TOKEN"
+curl -s -X PATCH $BASE/zones/$ZONE/signed_urls -H "Authorization: Bearer $TOKEN" -d '{"paths": ["/private/*"]}'
+curl -s -X PATCH $BASE/zones/$ZONE/signed_urls/keys/$KEY -H "Authorization: Bearer $TOKEN" -d '{"state": "retired"}'
 ```
 
 ### Snippets

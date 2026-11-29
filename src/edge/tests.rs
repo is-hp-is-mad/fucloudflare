@@ -3557,3 +3557,77 @@ async fn email_obfuscation_rewrites_pages_as_they_leave_and_the_cache_keeps_the_
     assert_eq!((r.status, r.header("content-type")), (200, Some("text/html; charset=utf-8")), "{}", r.head);
     assert_eq!(get(&env, "example.com", "/cdn-cgi/scripts/other.js").await.status, 404);
 }
+
+#[tokio::test]
+async fn signed_urls_open_their_paths_for_their_time_and_never_reach_the_origin_cache_key_or_logs() {
+    use crate::edge::signedurl::{self, tests::sign, tests::SECRET, KeyPatch, NewKey, PathsBody};
+    // everything the process traces while the requests go through
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_ansi(false).with_writer(move || writer.clone()).finish();
+    let _traced = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+
+    let env = setup().await;
+    let now = signedurl::unix_now();
+    let signed = |path: &str, expiry: u64| format!("{path}?x=1&verify={}", sign(SECRET, path, expiry));
+
+    // a zone that does not sign URLs passes verify on as it came
+    let r = get(&env, "example.com", "/open/a?verify=1-abc").await;
+    assert!(r.status == 200 && r.body.contains("GET /open/a?verify=1-abc "), "{}", r.body);
+
+    let made = signedurl::add_key(&env.store, &env.zone, NewKey { secret: Some(SECRET.into()) }).await.unwrap();
+    signedurl::set_paths(&env.store, &env.zone, PathsBody { paths: vec!["/private/*".into()] }).await.unwrap();
+    env.store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "not fcf.signed_url.valid and starts_with(http.request.uri.path, \"/ruled/\")", "action": "block" }), true)
+        .unwrap();
+    // rules never see the parameter: this one would block every signed request
+    env.store.save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "http.request.uri.query contains \"verify\"", "action": "block" }), true).unwrap();
+    env.store.save_item::<TransformRule>(&env.zone, None, json!({ "expression": "fcf.signed_url.expired", "set_request_headers": { "X-Added": "expired" } }), true).unwrap();
+
+    // a path that needs a signature: none, a wrong one, an expired one, a good one
+    assert_eq!(get(&env, "example.com", "/private/report").await.status, 403);
+    assert_eq!(get(&env, "example.com", &signed("/private/other", now + 60).replace("/private/other?", "/private/report?")).await.status, 403);
+    let r = get(&env, "example.com", &signed("/private/report", now - 1)).await;
+    assert!(r.status == 403 && r.body.contains("expired"), "{}", r.body);
+    let r = get(&env, "example.com", &signed("/private/report", now + 60)).await;
+    assert!(r.status == 200 && r.body.contains("GET /private/report?x=1 "), "{}", r.body);
+    assert_eq!(get(&env, "example.com", &signed("/%70rivate/report", now + 60)).await.status, 200, "signed as sent, it is fine");
+    assert_eq!(get(&env, "example.com", "/%70rivate/report").await.status, 403, "spelt otherwise, it still needs one");
+
+    // a rule's choice elsewhere
+    assert_eq!(get(&env, "example.com", "/ruled/a").await.status, 403);
+    let r = get(&env, "example.com", &signed("/ruled/a", now + 60)).await;
+    assert!(r.status == 200 && r.body.contains("GET /ruled/a?x=1 ") && r.body.contains("added=- "), "{}", r.body);
+    let r = get(&env, "example.com", &signed("/elsewhere", now - 10)).await;
+    assert!(r.status == 200 && r.body.contains("added=expired") && r.body.contains("GET /elsewhere?x=1 "), "{}", r.body);
+    let r = get(&env, "example.com", "/elsewhere?verify=garbage&y=2").await;
+    assert!(r.status == 200 && r.body.contains("GET /elsewhere?y=2 ") && r.body.contains("added=- "), "{}", r.body);
+
+    // links signed until different times share one cached copy
+    let first = get(&env, "example.com", &signed("/files/app.js", now + 60)).await;
+    let second = get(&env, "example.com", &signed("/files/app.js", now + 120)).await;
+    assert_eq!((first.header("fcf-cache-status"), second.header("fcf-cache-status")), (Some("MISS"), Some("HIT")));
+    assert_eq!(first.body, second.body);
+
+    // rotation: a second key works beside the first, a retired one no longer does
+    let other = "second-test-only-signing-key-00000000";
+    signedurl::add_key(&env.store, &env.zone, NewKey { secret: Some(other.into()) }).await.unwrap();
+    let by = |secret: &str| format!("/private/report?verify={}", sign(secret, "/private/report", now + 60));
+    assert_eq!((get(&env, "example.com", &by(SECRET)).await.status, get(&env, "example.com", &by(other)).await.status), (200, 200));
+    let id = made["id"].as_str().unwrap();
+    signedurl::set_state(&env.store, &env.zone, id, KeyPatch { state: signedurl::RETIRED.into() }).await.unwrap();
+    assert_eq!((get(&env, "example.com", &by(SECRET)).await.status, get(&env, "example.com", &by(other)).await.status), (403, 200));
+    signedurl::remove_key(&env.store, &env.zone, id).await.unwrap();
+    assert_eq!(get(&env, "example.com", &by(SECRET)).await.status, 403);
+
+    // no secret in the request log, the security events or anything traced
+    let filter = reqlog::Filter { zone_id: env.zone.clone(), ..Default::default() };
+    let log = String::from_utf8(reqlog::ndjson(&env.edge.reqlog.query(None, 100, &filter).entries).to_vec()).unwrap();
+    let events = serde_json::to_string(&env.edge.waf.events(&env.zone, 100)).unwrap();
+    let traced = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert!(traced.contains("/private/report"), "the subscriber saw the requests:\n{traced}");
+    for (what, text) in [("request log", &log), ("security events", &events), ("tracing", &traced)] {
+        assert!(!text.contains(SECRET) && !text.contains(other), "a secret is in the {what}");
+    }
+}

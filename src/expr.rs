@@ -52,6 +52,8 @@ pub struct ReqInfo {
     /// (see crate::edge::credcheck). Only this answer is kept, never the
     /// password or its hash.
     pub password_leaked: bool,
+    /// What the request's `verify` parameter proves (see crate::edge::signedurl).
+    pub signed_url: crate::edge::signedurl::Outcome,
 }
 
 impl ReqInfo {
@@ -93,6 +95,8 @@ enum Val {
     ApiSchemaViolation,
     ApiFallthrough,
     PasswordLeaked,
+    SignedUrlValid,
+    SignedUrlExpired,
     Lower(Box<Val>),
     Upper(Box<Val>),
     UrlDecode(Box<Val>),
@@ -244,7 +248,8 @@ impl Val {
     fn ty(&self) -> Ty {
         match self {
             Val::IpSrc => Ty::Ip,
-            Val::Ssl | Val::CertVerified | Val::ApiSchemaViolation | Val::ApiFallthrough | Val::PasswordLeaked | Val::StartsWith(..) | Val::EndsWith(..) => Ty::Bool,
+            Val::Ssl | Val::CertVerified | Val::ApiSchemaViolation | Val::ApiFallthrough | Val::PasswordLeaked | Val::SignedUrlValid | Val::SignedUrlExpired => Ty::Bool,
+            Val::StartsWith(..) | Val::EndsWith(..) => Ty::Bool,
             Val::Len(_) | Val::Asn | Val::Threat | Val::BotScore => Ty::Int,
             _ => Ty::Str,
         }
@@ -423,6 +428,8 @@ impl Parser<'_> {
             "cf.api_gateway.request_violates_schema" => Val::ApiSchemaViolation,
             "cf.api_gateway.fallthrough_detected" => Val::ApiFallthrough,
             "cf.waf.credential_check.password_leaked" => Val::PasswordLeaked,
+            "fcf.signed_url.valid" => Val::SignedUrlValid,
+            "fcf.signed_url.expired" => Val::SignedUrlExpired,
             _ => return Err(format!("unknown field '{word}'")),
         })
     }
@@ -508,6 +515,8 @@ impl Val {
             Val::ApiSchemaViolation => V::B(r.api_gateway.violates_schema),
             Val::ApiFallthrough => V::B(r.api_gateway.fallthrough),
             Val::PasswordLeaked => V::B(r.password_leaked),
+            Val::SignedUrlValid => V::B(r.signed_url.valid),
+            Val::SignedUrlExpired => V::B(r.signed_url.expired),
             Val::Lower(v) => V::S(Cow::Owned(s(v).to_lowercase())),
             Val::Upper(v) => V::S(Cow::Owned(s(v).to_uppercase())),
             Val::UrlDecode(v) => V::S(Cow::Owned(url_decode(&s(v)))),
@@ -742,6 +751,25 @@ mod tests {
             "cf.waf.credential_check.username_password_similar",
             "cf.waf.credential_check",
         ] {
+            assert!(Expr::parse(bad).is_err(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn the_signed_url_fields_are_booleans_of_what_the_signature_proved() {
+        use crate::edge::signedurl::Outcome;
+        let at = |src: &str, valid: bool, expired: bool| {
+            let e = Expr::parse(src).unwrap_or_else(|err| panic!("{src}: {err}"));
+            e.matches(&ReqInfo { signed_url: Outcome { valid, expired }, ..req() })
+        };
+        assert!(at("fcf.signed_url.valid", true, false));
+        assert!(!at("fcf.signed_url.valid", false, true));
+        assert!(at("fcf.signed_url.expired", false, true));
+        assert!(!at("fcf.signed_url.expired", false, false));
+        assert!(at(r#"not fcf.signed_url.valid and starts_with(http.request.uri.path, "/Admin")"#, false, false));
+        assert!(!at(r#"not fcf.signed_url.valid and starts_with(http.request.uri.path, "/Admin")"#, true, false));
+        assert_eq!(req().signed_url, Outcome::default(), "a request nobody checked is not signed");
+        for bad in ["fcf.signed_url.valid eq true", "fcf.signed_url.expired contains \"x\"", "fcf.signed_url", "fcf.signed_url.key"] {
             assert!(Expr::parse(bad).is_err(), "{bad} should fail");
         }
     }

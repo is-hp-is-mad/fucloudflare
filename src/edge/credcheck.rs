@@ -461,8 +461,9 @@ fn plain_path(path: &str) -> String {
     format!("/{}", segments.join("/"))
 }
 
-/// Whether the zone's `paths` cover a request path.
-fn covers(paths: &[String], path: &str) -> bool {
+/// Whether the zone's `paths` cover a request path (also the paths that
+/// need a signed URL, crate::edge::signedurl).
+pub(crate) fn covers(paths: &[String], path: &str) -> bool {
     if paths.is_empty() {
         return true;
     }

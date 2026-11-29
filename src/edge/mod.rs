@@ -31,6 +31,7 @@ pub mod proxy;
 pub mod quic_mux;
 pub mod reqlog;
 pub mod scrape;
+pub mod signedurl;
 pub mod stats;
 pub mod tls;
 pub mod upstream;
@@ -1272,18 +1273,27 @@ pub(crate) async fn open_upstream_websocket(
         };
         (target, joined)
     } else if let Some(zone) = snap.edge_zone(&host) {
+        // as in `process`: a path that needs a signed URL needs it here too, and `verify` comes off
+        let query = req_parts.uri.query().unwrap_or("");
+        let signature = signedurl::check(&zone.zone, path, query, signedurl::unix_now())?;
         let info = ReqInfo {
             ip: Some(ip),
             ssl,
             method: "GET".into(),
             host: host.clone(),
             path: path.to_string(),
-            query: req_parts.uri.query().unwrap_or("").to_string(),
+            query: signature.query.clone().unwrap_or_else(|| query.to_string()),
             headers: header_pairs(&req_parts.headers),
+            signed_url: signature.outcome,
             ..Default::default()
         };
         let target = edge.resolve_target(&snap, zone, &info)?;
-        (target, pq.to_string())
+        let upstream_pq = match &signature.query {
+            None => pq.to_string(),
+            Some(rest) if rest.is_empty() => path.to_string(),
+            Some(rest) => format!("{path}?{rest}"),
+        };
+        (target, upstream_pq)
     } else {
         return Err(EdgeError::new(404, "Unknown host", "this host name is not proxied by this edge"));
     };
@@ -2247,6 +2257,10 @@ impl Edge {
             asn: u32::try_from(info.asn).unwrap_or(0),
             user_agent: reqlog::clip(info.header("user-agent"), reqlog::UA_MAX).to_string(),
         });
+        // a signed URL (crate::edge::signedurl), checked on the URL as the visitor
+        // sent it: a path that needs one is refused here, before any rule
+        let signature = signedurl::check(&zone.zone, &info.path, &info.query, signedurl::unix_now())?;
+        info.signed_url = signature.outcome;
         if req.version() == hyper::Version::HTTP_3 && !settings.http3 {
             return Err(EdgeError::new(421, "Misdirected request", "HTTP/3 is not enabled for this site"));
         }
@@ -2258,6 +2272,10 @@ impl Edge {
                 resp.headers_mut().insert(header::LOCATION, loc);
             }
             return Ok(resp);
+        }
+        // its `verify` comes off before the rules, the cache key and the origin
+        if let Some(query) = signature.query {
+            info.query = query;
         }
 
         let is_upgrade = req.version() == hyper::Version::HTTP_11 && req.headers().contains_key(header::UPGRADE);

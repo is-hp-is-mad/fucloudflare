@@ -270,7 +270,7 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 邮箱混淆：HTML 里的邮箱地址改写成需要脚本还原的形式；`<!--email_off-->` 区块不改。
 - 测试：Referer 判断、HTML 改写不破坏标签和属性。
 
-### [ ] T21 签名 URL
+### [x] T21 签名 URL
 
 - 区域设置一组密钥（存法照 T10 的 DKIM 私钥），规则可要求请求带有效签名：`?verify=<过期时间>-<HMAC>`，签名覆盖路径和过期时间。
 - 支持密钥轮换（新旧两把同时有效）。比较用常量时间。测试：有效、过期、篡改路径、错密钥、轮换。
@@ -452,6 +452,13 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 防盗链在防火墙等之后、重定向和缓存之前按扩展名拒（缓存里的图也拒、不回源），应答到了再按图片 Content-Type 补一道；空 Referer、本域名及子域、所访问主机名、白名单放行，读不出的 Referer 拒；`hotlink-ok` 目录放行；403 用 `1xxx` 页，不记安全事件。
 - 邮箱混淆和 SSE 在缓存之后、Snippet 响应侧之后、出边缘时改写（`inject_script` 改成通用的 `rewrite_page`，与 fcf.js 注入共用一次解码）：按分词器读标签，只改正文和 `<a>` 的 mailto，原始文本元素、svg/select/template、`email_off` 不动，解码后超过 2 MiB 原样发；SSE 按安全级别的威胁分线（80/50/25）裁。
 - 留给能跑的人：真实浏览器里看还原脚本和面板卡片；SSE 没有端到端测试（测试环境威胁分恒为 0）；源站在 Cloudflare 后面时 Cloudflare 自己的解码脚本路径仍是 404；下游共享缓存可能存下裁过的页面。
+
+### T21
+
+- 新文件 `src/edge/signedurl.rs`：密钥存在 `Zone.signed_urls`（仿 DKIM，不进 settings，随区域同步），每个域名最多 4 把（`active` / `retired`），只在 POST 的回答里显示一次，`Debug`、GET、日志都没有；接口 `/zones/{id}/signed_urls[/keys[/{key_id}]]`，令牌用 Firewall Services Read / Write，面板在 域名 → 安全 → 签名 URL。
+- 格式 `?verify=<过期 unix 秒>-<base64url HMAC>`，HMAC-SHA256(密钥原文, 原样路径 + "\n" + 过期时间)，`ring::hmac::verify` 常量时间比较；中间的换行防止"以数字结尾的路径"和过期时间拼接撞车。规则字段 `fcf.signed_url.valid` / `fcf.signed_url.expired`；另有 `paths`（写法同泄露凭据检测）在规则之前直接 403，暂停的域名也照样检查。
+- `process()` 里在 `always_use_https` 之后把 `verify` 从查询串去掉，规则、缓存键、Worker、源站都看不到，不同过期时间的链接共用一份缓存；HTTP/2、HTTP/3 的 WebSocket 同样检查。只有有密钥或 `paths` 的域名才去掉。
+- 拿不准：查询串和主机名不在签名里；`/cdn-cgi/` 和 Worker 子请求不检查；滚动升级时旧节点可能经同步丢掉 `signed_urls`，丢了等于放开必须签名的路径，全部节点升级完再启用。
 
 ## 5. 部署（通过 Komari）
 

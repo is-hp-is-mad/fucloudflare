@@ -209,6 +209,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
   `cf.tls_client_auth.cert_verified`（或 `fcf.client_cert_verified`，访客出示了经节点验证的客户端证书，见"访客客户端证书（mTLS）"）
   `cf.api_gateway.request_violates_schema` `cf.api_gateway.fallthrough_detected`（见"API Shield"）
   `cf.waf.credential_check.password_leaked`（登录请求的密码在泄露密码表里，见"泄露凭据检测"）
+  `fcf.signed_url.valid` `fcf.signed_url.expired`（链接带的签名有效 / 已过期，见"签名 URL"）
 - 运算符：`eq ne contains matches in lt le gt ge`（及 `== != ~ < <= > >=`），`and or not`（及 `&& || !`）
 - 函数：`lower() upper() url_decode() len() starts_with(x,"p") ends_with(x,"s")`
 - IP 列表：`ip.src in $office`（见下面的"IP 列表"）。
@@ -492,7 +493,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 
 ## 请求处理顺序
 
-区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → `always_use_https` → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → Under Attack 质询 → 限速 → 托管规则 → 防盗链 → 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站 → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
+区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → 签名 URL（`paths` 里的路径没有有效签名则 403；算出规则字段）→ `always_use_https` → 去掉 `verify` 参数 → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → Under Attack 质询 → 限速 → 托管规则 → 防盗链 → 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站 → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
 
 - HTTP/3：与 HTTPS 同端口号的 UDP 上提供，HTTPS 响应带 `Alt-Svc` 头引导客户端升级；三种协议共用同一条处理链路。
 - 压缩：客户端支持时对 1 KiB–8 MiB 的文本类响应做 brotli、zstd 或 gzip（源站已压缩的不动）。固定按 brotli → zstd → gzip 的顺序选，`q=0` 的不用；同时支持 br 和 zstd 的浏览器照旧拿 brotli，只支持 zstd 不支持 br 的才拿 zstd（级别 3）。zstd 用的是 C 库（zstd-sys），编译要有 C 编译器，静态（musl）构建照 aws-lc-rs 的设置用 `musl-gcc` 就够。
@@ -1036,6 +1037,53 @@ curl -s -X POST "http://127.0.0.1:8787/client/v4/zones/$ZONE/leaked-credential-c
 curl -s -X POST "http://127.0.0.1:8787/client/v4/zones/$ZONE/transform_rules" -H "Authorization: Bearer $TOKEN" \
   -d '{"expression": "cf.waf.credential_check.password_leaked", "set_request_headers": {"Exposed-Credential-Check": "1"}}'
 ```
+
+## 签名 URL
+
+链接带上签名后，只对签名时的路径、在签名方定的时间之前有效：`https://example.com/private/report.pdf?verify=<过期时间>-<签名>`。
+密钥存在域名里，网站自己的程序用它生成链接，边缘检查这个域名的每个请求；没签名的请求怎么处理由规则决定，也可以列出必须签名的路径。
+面板：域名 → 安全 → 签名 URL；接口 `/zones/{id}/signed_urls`。
+
+```
+GET    /zones/{id}/signed_urls                  {"param": "verify", "paths", "keys", "active_keys", "max_keys"}
+PATCH  /zones/{id}/signed_urls                  {"paths": [...]}：必须签名的路径
+GET    /zones/{id}/signed_urls/keys             [{"id", "state", "created_on", "modified_on"}]
+POST   /zones/{id}/signed_urls/keys             {} 或 {"secret": "..."}：新的有效密钥，只有这个回答里带密钥
+PATCH  /zones/{id}/signed_urls/keys/{key_id}    {"state": "active" | "retired"}
+DELETE /zones/{id}/signed_urls/keys/{key_id}
+```
+
+- 签名格式：`verify=<过期时间>-<签名>`。过期时间是 unix 秒（十进制，不带符号、不带前导零，最多 12 位），到这一秒为止有效。
+  签名是 HMAC-SHA256，密钥就是密钥原文的字节（不做 base64 解码），消息是 `路径 + "\n" + 过期时间`，结果写成不带 `=` 的 base64url（43 个字符）。
+  路径就是请求行里的样子（保留百分号编码，不含查询串）；中间的换行让以数字结尾的路径和过期时间分得开。
+- 其他查询参数不在签名里，谁都能加、能改；主机名也不在签名里，同一个域名下的主机名都能用。只看一个 `verify` 参数，有两个以上按没签名算。
+- 例子（测试用密钥，不要真用）：密钥 `test-only-signing-key-do-not-use-0001`，路径 `/private/report.pdf`，过期时间 `1893456000`（2030-01-01），
+  得到 `?verify=1893456000-_jkllIEX_fB_HYVqlXo8x7ekWozuCEwawX6W77W_l2Y`。命令行生成：
+
+```sh
+SECRET='test-only-signing-key-do-not-use-0001'
+path='/private/report.pdf'
+exp=$(( $(date +%s) + 3600 ))      # 一小时内有效
+mac=$(printf '%s\n%s' "$path" "$exp" | openssl dgst -sha256 -hmac "$SECRET" -binary | base64 | tr '+/' '-_' | tr -d '=\n')
+echo "https://example.com${path}?verify=${exp}-${mac}"
+```
+
+  JavaScript（浏览器、Node 20+、Worker）的写法见 `docs/api.md` 的"Signed URLs"。
+- 规则字段：`fcf.signed_url.valid`（有效密钥签的、路径对、没过期）、`fcf.signed_url.expired`（有效密钥签的、路径对、已过期；签错的两个都是假）。
+  例：防火墙规则 `not fcf.signed_url.valid and starts_with(http.request.uri.path, "/private/")` 配拦截。
+- 必须签名的路径（`paths`）：没有有效签名一律 403（过期的说明是 `this link has expired`），在规则之前，`skip` 规则也跳不过。写法同泄露凭据检测的 `paths`：
+  最多 32 个，`/` 开头，最长 256 字节，不带 `*` 是精确路径，以 `*` 结尾是前缀（`/private/*` 包括 `/private` 和它下面的一切）；比较时解码、不区分大小写、
+  处理空段和 `.`/`..`，所以 `/%70rivate/x`、`//private/x` 也要签名（签名仍按请求行里的路径算）。有 `paths` 却没有有效密钥时，这些路径谁都进不去。
+  HTTP/2、HTTP/3 上的 WebSocket 同样检查。
+- 只要域名有密钥或 `paths`，`verify` 参数在检查之后就从查询串里去掉，规则（`http.request.uri.query` 看不到它）、缓存键、Worker、Snippet 和源站都看不到，
+  所以不同过期时间签出的同一个链接共用一份缓存。`always_use_https` 的跳转保留它。没有密钥也没有 `paths` 的域名原样转发 `verify`。
+  不覆盖边缘自己的 `/cdn-cgi/` 和 Worker 发给域名的子请求。
+- 密钥：每个域名最多 4 把（有效和已停用合计）。POST 不带请求体（或 `{}`）由服务器生成 256 位随机密钥（43 个 base64url 字符）；也可以自带，
+  32 到 128 个 base64 / base64url 字符（`A-Z a-z 0-9 + / - _`，末尾最多两个 `=`），不能和已有的重复。密钥只在 POST 的回答里出现一次，
+  之后任何 GET、列表、域名信息和日志里都没有。和 DKIM 私钥一样跟域名存在一起，每个节点都能验签；节点之间同步的配置和管理员的备份里带着它。
+- 轮换：先加新密钥（新旧同时有效），签名方换好后把旧的改成 `retired`（马上失效，漏了谁还能改回 `active`），再删除。逐把试有效密钥，比较是常量时间的。
+- 令牌权限是 Firewall Services Read / Write。普通用户能管理自己域名的密钥，只读用户只能看（看不到密钥本身）。Cloudflare 没有这样的接口（它用规则函数
+  `is_timed_hmac_valid_v0` 或 Worker 做），接口形状是 fucf 自己的。
 
 ## 托管改写（Managed Transforms）
 

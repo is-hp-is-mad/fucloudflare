@@ -1037,7 +1037,7 @@ const ZONE = {
           setRow("攻击潮时自动进入受攻击模式", "统计窗口内攻击地址数达到这个数，就自动开启受攻击模式一小时，攻击停了再恢复原来的级别。", nsel("auto_firewall_surge", z.settings.auto_firewall_surge, [[0, "不自动"], [20, "20 个地址"], [50, "50 个地址"], [100, "100 个地址"], [500, "500 个地址"]], "攻击潮")) : "")) +
       card("伪装子域", "", setRow("伪装子域", `开启后，${esc(z.name)} 下任何没有记录的子域都能解析（指向没有流量限制、其次流量配额最大的节点，不用仅加速节点），但都无法访问：HTTPS 握手失败，HTTP 直接断开。靠解析枚举子域就没有意义了。已有的记录和通配记录不受影响。`, sw("decoy_subdomains", z.settings.decoy_subdomains, "伪装子域"))) + scrapeShieldCard(z) + errPagesSection(z) + await pageShieldCard(z) +
       `<div class="note">按地区或运营商屏蔽：<code>ip.geoip.country in {"RU" "KP"}</code>　<code>ip.geoip.asnum eq 4134</code>　<code>ip.geoip.as_org contains "telecom"</code><br>按 Bot 分（1 几乎肯定是程序，99 几乎肯定是真人；搜索引擎爬虫固定 50）：<code>fcf.bot_score lt 30</code><span class="hint">要在 DNS 层面拒绝解析，使用账户主页的 <a href="#/steering">调度与 DNS 屏蔽</a>。</span></div>` +
-      await ruleSection(z.id, "firewall") + await ruleSection(z.id, "rate") + await apiShieldCard(z) + await leakedCredCard(z) };
+      await ruleSection(z.id, "firewall") + await ruleSection(z.id, "rate") + await apiShieldCard(z) + await leakedCredCard(z) + await signedUrlCard(z) };
   },
   async rules(z) {
     let body = "";
@@ -1284,6 +1284,27 @@ async function leakedCredCard(z) {
       : "没有开启。开启后，登录请求的密码做 SHA-1 后和节点本地的泄露密码表比对，结果只给规则用。"}
       规则里写 <code>cf.waf.credential_check.password_leaked</code>，配拦截、人机验证，或用改写规则给源站加个请求头。密码和它的哈希不进日志、请求日志和安全事件。</p>` + loaded +
     (s.enabled ? `<p class="hint">路径：${s.paths && s.paths.length ? names(s.paths) : "所有路径"}　用户名字段：${s.username_fields && s.username_fields.length ? names(s.username_fields) : "不要求"}　密码字段：${names(s.password_fields)}</p>` : ""));
+}
+// GET /zones/{id}/signed_urls: { param, paths, keys: [{ id, state, created_on, modified_on }], active_keys, max_keys }
+// A key's secret is only ever in the answer of the POST that made it.
+async function signedUrlCard(z) {
+  if (z.type === "cert") return "";
+  const s = await api("GET", `/zones/${z.id}/signed_urls`).catch(e => ({ error: e.message }));
+  if (!isObj(s) || typeof s.error === "string") return card("签名 URL", "", `<div class="note warn">读不到签名 URL 的设置：${esc(s && s.error)}</div>`);
+  const keys = Array.isArray(s.keys) ? s.keys : [], paths = Array.isArray(s.paths) ? s.paths : [];
+  const ro = me.role === "viewer" ? "disabled" : "";
+  const full = keys.length >= (Number(s.max_keys) || 4);
+  const acts = btn("signedUrlPaths", "必须签名的路径", {}, "sm", ro) + " " + btn("signedUrlKeyAdd", "添加密钥", {}, "pri sm", ro || (full ? "disabled" : ""));
+  return card(`签名 URL <span class="cnt">${keys.length}</span>`, acts,
+    `<p class="hint">带 <code>?verify=&lt;过期时间&gt;-&lt;签名&gt;</code> 的链接在过期时间之前、只对签名时的路径有效。签名是用密钥原文对“路径 + 换行 + 过期时间”算出的 HMAC-SHA256，写成 base64url；生成方法见文档。
+      规则里写 <code>fcf.signed_url.valid</code> 或 <code>fcf.signed_url.expired</code>，如 <code>not fcf.signed_url.valid and starts_with(http.request.uri.path, "/private/")</code> 配拦截。<code>verify</code> 参数在规则、缓存键和回源之前去掉。</p>` +
+    `<p class="hint">必须签名的路径（没有有效签名一律 403，不看规则）：${paths.length ? paths.map(x => `<code>${esc(x)}</code>`).join(" ") : "无"}</p>` +
+    table([{ label: "密钥", fmt: k => `<span class="mono">${esc(String(k.id || "").slice(0, 12))}</span>` },
+      { label: "状态", fmt: k => k.state === "active" ? '<span class="st ok">有效</span>' : '<span class="st">已停用</span>' },
+      { label: "创建于", fmt: k => when(k.created_on) }, { label: "修改于", fmt: k => when(k.modified_on) }], keys,
+      ro ? null : k => lk("signedUrlKeyState", k.state === "active" ? "停用" : "启用", { id: k.id, state: k.state === "active" ? "retired" : "active" }) + lk("signedUrlKeyDel", "删除", { id: k.id }, "bad"),
+      "<b>还没有密钥</b>添加一把密钥后，用它签出的链接才有效。轮换时先加新密钥（新旧同时有效），签名方换好后停用旧的，再删除。", "signedUrlKeys") +
+    `<p class="hint">每个域名最多 ${num(s.max_keys)} 把密钥（有效和已停用合计）。密钥只在添加时显示一次。</p>`);
 }
 // GET /zones/{id}/dns_analytics: { total, by_type: { A: n, ... }, by_rcode: { NOERROR: n, ... } }
 function dnsStatsCard(qa) {
@@ -2119,6 +2140,27 @@ const A = {
       { k: "alerts", label: "出现新脚本时发告警（需要在“告警”里有勾选“页面加载了新脚本”的渠道）", type: "check" }],
       s, v => api("PATCH", `/zones/${S.zone}/page_shield`, v));
   },
+  signedUrlPaths: async () => {
+    const s = await api("GET", `/zones/${S.zone}/signed_urls`);
+    openForm("必须签名的路径", [
+      { k: "paths", label: "路径（逗号分隔，最多 32 个；留空 = 不强制，只由规则决定）", type: "list", opt: 1,
+        hint: "如 /private/*。以 * 结尾是前缀：/private/* 包括 /private 和它下面的路径；不带 * 只匹配这一个路径。比较时解码、不区分大小写。" }],
+      s, v => api("PATCH", `/zones/${S.zone}/signed_urls`, { paths: v.paths || [] }));
+  },
+  signedUrlKeyAdd: () => openForm("添加签名密钥", [
+    { k: "secret", label: "密钥（留空由服务器生成；自带则 32 到 128 个 base64 / base64url 字符）", type: "password", opt: 1, auto: "new-password" }], {},
+    async v => {
+      const k = await api("POST", `/zones/${S.zone}/signed_urls/keys`, v.secret ? { secret: v.secret } : {});
+      setTimeout(() => showBox("密钥已添加", `<p>密钥<b>只显示这一次</b>，请马上交给生成链接的一方：</p><div class="secret">${esc(k.secret)}</div><button type="button" data-copy="${esc(k.secret)}">复制</button>
+        <p class="hint">签名：用密钥原文对“路径 + 换行 + 过期时间”算 HMAC-SHA256，写成不带等号的 base64url，链接加 <code>?verify=过期时间-签名</code>。</p>`, "我已保存"), 50);
+    }),
+  signedUrlKeyState: async d => {
+    const off = d.state === "retired";
+    if (off && !(await confirmBox("停用这把密钥？", "用它签出的链接马上失效；之后可以再启用。", "停用"))) return;
+    await api("PATCH", `/zones/${S.zone}/signed_urls/keys/${d.id}`, { state: d.state });
+    toast(off ? "已停用" : "已启用"); render();
+  },
+  signedUrlKeyDel: d => del(`/zones/${S.zone}/signed_urls/keys/${d.id}`, "这把签名密钥（用它签出的链接马上失效）"),
   leakedCredEdit: async () => {
     const s = await api("GET", `/zones/${S.zone}/leaked-credential-checks`);
     openForm("泄露凭据检测", [

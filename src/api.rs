@@ -210,6 +210,9 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/email", get(email_zone).patch(patch_email))
         .route("/zones/{zone_id}/origin_ca", get(get_origin_ca).post(create_origin_ca).delete(delete_origin_ca))
         .route("/zones/{zone_id}/origin_ca/sign", post(sign_origin_ca))
+        .route("/zones/{zone_id}/signed_urls", get(get_signed_urls).patch(patch_signed_urls))
+        .route("/zones/{zone_id}/signed_urls/keys", get(list_signing_keys).post(create_signing_key))
+        .route("/zones/{zone_id}/signed_urls/keys/{key_id}", get(get_signing_key).patch(patch_signing_key).delete(delete_signing_key))
         .merge(crud::<EmailRule>("/zones/{zone_id}/email/rules"))
         .route("/zones/{zone_id}/rulesets", get(list_rulesets).post(create_ruleset))
         .route("/zones/{zone_id}/rulesets/phases/{phase}/entrypoint", get(get_entrypoint).put(put_entrypoint))
@@ -2429,6 +2432,48 @@ async fn delete_origin_ca(State(st): St, Path(zone_id): Path<String>) -> ApiResu
 async fn sign_origin_ca(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
     let zone = st.store.get_zone(&zone_id)?;
     ok(crate::origin_ca::sign(&zone, &body(&bytes)?)?)
+}
+
+// --------------------------------------------------------- signed URLs ----
+
+/// A zone's signed URLs (crate::edge::signedurl): its paths and keys, never a secret.
+async fn get_signed_urls(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
+    ok(crate::edge::signedurl::view(&st.store.get_zone(&zone_id)?))
+}
+
+/// Set the paths that need a signature (`{"paths": [...]}`).
+async fn patch_signed_urls(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    ok(crate::edge::signedurl::view(&crate::edge::signedurl::set_paths(&st.store, &zone_id, body(&bytes)?).await?))
+}
+
+async fn list_signing_keys(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
+    ok(crate::edge::signedurl::view(&st.store.get_zone(&zone_id)?)["keys"].clone())
+}
+
+/// Add a key (an empty body: the server makes its secret); the answer is
+/// the only one that holds the secret. A body that does not parse gets an
+/// error of its own, since the parser's would quote what was sent.
+async fn create_signing_key(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let new = if bytes.iter().all(u8::is_ascii_whitespace) {
+        Default::default()
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| bad(r#"invalid request body: send nothing, {}, or {"secret": "<32 to 128 base64 characters>"}"#))?
+    };
+    ok(crate::edge::signedurl::add_key(&st.store, &zone_id, new).await?)
+}
+
+async fn get_signing_key(State(st): St, Path((zone_id, key_id)): Path<(String, String)>) -> ApiResult {
+    ok(crate::edge::signedurl::key_view(&st.store.get_zone(&zone_id)?, &key_id)?)
+}
+
+/// Make a key `active` or `retired` (`{"state": ...}`).
+async fn patch_signing_key(State(st): St, Path((zone_id, key_id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
+    ok(crate::edge::signedurl::set_state(&st.store, &zone_id, &key_id, body(&bytes)?).await?)
+}
+
+async fn delete_signing_key(State(st): St, Path((zone_id, key_id)): Path<(String, String)>) -> ApiResult {
+    crate::edge::signedurl::remove_key(&st.store, &zone_id, &key_id).await?;
+    ok(json!({ "id": key_id }))
 }
 
 // ------------------------------------------------- cache and security ----
@@ -5792,6 +5837,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_url_keys_show_their_secret_once_and_follow_the_zone_and_token_rules() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-signed-urls-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        for (email, role) in [("admin@example.com", Role::Admin), ("editor@example.com", Role::Editor), ("other@example.com", Role::Editor), ("viewer@example.com", Role::Viewer)] {
+            st.accounts.create_user(email, role, Some("strong-pass-123"), email, &Client::default()).unwrap();
+        }
+        let session = |email: &str| match st.accounts.login(email, "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let (admin, editor, other, viewer) = (session("admin@example.com"), session("editor@example.com"), session("other@example.com"), session("viewer@example.com"));
+        let z = st.store.create_zone("example.com").unwrap().id;
+        give(&st, &z, "editor@example.com").await;
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let base = format!("/client/v4/zones/{z}/signed_urls");
+        let keys = format!("{base}/keys");
+        let mut as_user = async |bearer: &str, method: &str, path: &str, body: Value| {
+            let h = vec![("authorization", bearer), ("content-type", "application/json")];
+            let (sc, _, b) = call_raw(&mut app, method, path, h, if body.is_null() { vec![] } else { body.to_string().into_bytes() }).await;
+            (sc, b)
+        };
+
+        // nothing yet
+        let (sc, b) = as_user(&editor, "GET", &base, Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(json_of(&b)["result"], json!({ "param": "verify", "paths": [], "keys": [], "active_keys": 0, "max_keys": 4 }));
+
+        // the owner makes a key: its secret is in this answer and no other
+        let (sc, b) = as_user(&editor, "POST", &keys, Value::Null).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let made = json_of(&b)["result"].clone();
+        let secret = made["secret"].as_str().unwrap().to_string();
+        let id = made["id"].as_str().unwrap().to_string();
+        assert_eq!((secret.len(), made["state"].clone()), (43, json!("active")));
+        let own = crate::edge::signedurl::tests::SECRET;
+        let (sc, b) = as_user(&editor, "POST", &keys, json!({ "secret": own })).await;
+        assert_eq!((sc, json_of(&b)["result"]["secret"].clone()), (StatusCode::OK, json!(own)));
+        let (sc, b) = as_user(&editor, "PATCH", &base, json!({ "paths": ["/private/*"] })).await;
+        assert_eq!((sc, json_of(&b)["result"]["paths"].clone()), (StatusCode::OK, json!(["/private/*"])));
+        for path in [base.clone(), keys.clone(), format!("{keys}/{id}"), format!("/client/v4/zones/{z}"), format!("/client/v4/zones/{z}/settings"), "/client/v4/zones".to_string()] {
+            let (sc, b) = as_user(&admin, "GET", &path, Value::Null).await;
+            let text = String::from_utf8_lossy(&b);
+            assert!(sc == StatusCode::OK && !text.contains(&secret) && !text.contains(own), "{path}: {text}");
+        }
+        let (sc, b) = as_user(&editor, "GET", &format!("{keys}/{id}"), Value::Null).await;
+        assert_eq!((sc, json_of(&b)["result"]["id"].clone()), (StatusCode::OK, json!(id)));
+
+        // bodies that are refused, without repeating a secret
+        let secretish = "not-a-valid-secret-but-private-text!!";
+        for (method, path, body) in [
+            ("POST", &keys, json!({ "secret": "short" })),
+            ("POST", &keys, json!({ "secret": secretish })),
+            ("POST", &keys, json!(secretish)),
+            ("POST", &keys, json!({ "secret": own, "state": "active" })),
+            ("PATCH", &base, json!({ "paths": ["no-slash"] })),
+            ("PATCH", &base, json!({ "paths": ["/a"], "keys": [] })),
+            ("PATCH", &base, json!({})),
+        ] {
+            let (sc, b) = as_user(&editor, method, path, body.clone()).await;
+            let text = String::from_utf8_lossy(&b);
+            assert!(sc == StatusCode::BAD_REQUEST && !text.contains(secretish) && !text.contains(own), "{method} {body}: {text}");
+        }
+        assert_eq!(as_user(&editor, "POST", &keys, json!({ "secret": own })).await.0, StatusCode::CONFLICT, "the same secret twice");
+        let wrong = format!("{keys}/0123456789abcdef0123456789abcdef");
+        for method in ["GET", "PATCH", "DELETE"] {
+            assert_eq!(as_user(&editor, method, &wrong, json!({ "state": "retired" })).await.0, StatusCode::NOT_FOUND, "{method}");
+        }
+        assert_eq!(as_user(&editor, "PATCH", &format!("{keys}/{id}"), json!({ "state": "off" })).await.0, StatusCode::BAD_REQUEST);
+        let (sc, b) = as_user(&editor, "PATCH", &format!("{keys}/{id}"), json!({ "state": "retired" })).await;
+        assert_eq!((sc, json_of(&b)["result"]["state"].clone()), (StatusCode::OK, json!("retired")));
+        assert!(as_user(&editor, "POST", &keys, Value::Null).await.0.is_success());
+        assert!(as_user(&editor, "POST", &keys, json!({})).await.0.is_success());
+        assert_eq!(as_user(&editor, "POST", &keys, Value::Null).await.0, StatusCode::CONFLICT, "four keys at most");
+
+        // who may: a viewer reads, another user sees no such zone, tokens need the firewall permission
+        assert_eq!(as_user(&viewer, "GET", &keys, Value::Null).await.0, StatusCode::NOT_FOUND, "a viewer sees only zones given to them");
+        give(&st, &z, "viewer@example.com").await;
+        assert_eq!(as_user(&viewer, "GET", &keys, Value::Null).await.0, StatusCode::OK);
+        for (method, path) in [("POST", &keys), ("PATCH", &base), ("DELETE", &format!("{keys}/{id}"))] {
+            assert_eq!(as_user(&viewer, method, path, json!({ "paths": [] })).await.0, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        give(&st, &z, "editor@example.com").await;
+        for (method, path) in [("GET", &base), ("POST", &keys), ("DELETE", &format!("{keys}/{id}"))] {
+            assert_eq!(as_user(&other, method, path, Value::Null).await.0, StatusCode::NOT_FOUND, "another user's zone: {method} {path}");
+        }
+        assert_eq!(as_user(&admin, "GET", "/client/v4/zones/0123456789abcdef0123456789abcdef/signed_urls", Value::Null).await.0, StatusCode::NOT_FOUND);
+        let mut token = async |group: &str| {
+            let spec = json!({
+                "name": group,
+                "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.zone.{z}"): "*" }, "permission_groups": [{ "name": group }] }],
+            });
+            let (sc, b) = as_user(&admin, "POST", "/client/v4/user/tokens", spec).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap())
+        };
+        let (settings, read, write) = (token("Zone Settings Write").await, token("Firewall Services Read").await, token("Firewall Services Write").await);
+        assert_eq!(as_user(&settings, "GET", &base, Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(as_user(&read, "GET", &keys, Value::Null).await.0, StatusCode::OK);
+        assert_eq!(as_user(&read, "DELETE", &format!("{keys}/{id}"), Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(as_user(&write, "DELETE", &format!("{keys}/{id}"), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(as_user(&write, "GET", &format!("{keys}/{id}"), Value::Null).await.0, StatusCode::NOT_FOUND, "deleted");
+        let stored = st.store.get_zone(&z).unwrap().signed_urls.unwrap();
+        assert_eq!((stored.keys.len(), stored.keys.iter().any(|k| k.secret == secret)), (3, false), "the deleted key and its secret are gone");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn email_settings_take_a_dkim_key_but_never_answer_it() {
         let dir = std::env::temp_dir().join(format!("fucf-api-dkim-{}", uuid::Uuid::new_v4().simple()));
         let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
@@ -5950,7 +6104,7 @@ mod tests {
         let reads = ["", "/dns_records", "/dns_records/export", "/settings", "/settings/ssl", "/dnssec", "/rulesets", "/firewall/rules", "/rate_limits",
             "/cache_rules", "/workers/routes", "/email", "/email/rules", "/waiting_rooms", "/ssl/certificate_packs", "/custom_certificates", "/custom_hostnames",
             "/security/events", "/logs/requests", "/api_gateway/operations", "/api_gateway/settings/schema_validation",
-            "/leaked-credential-checks", "/snippets"];
+            "/leaked-credential-checks", "/snippets", "/signed_urls", "/signed_urls/keys"];
         for path in reads {
             for zone in [&theirs, &unowned] {
                 let (sc, b) = ask("alice", "GET", &format!("/zones/{zone}{path}"), Value::Null).await;
@@ -5972,6 +6126,8 @@ mod tests {
             ("POST", "/api_gateway/openapi", json!({ "openapi": "3.0.0", "paths": { "/": { "get": {} } } })),
             ("POST", "/leaked-credential-checks", json!({ "enabled": true })),
             ("POST", "/snippets", json!({ "name": "s", "script": "export default {};" })),
+            ("POST", "/signed_urls/keys", json!({})),
+            ("PATCH", "/signed_urls", json!({ "paths": ["/p/*"] })),
             ("PATCH", "", json!({ "paused": true })),
             ("DELETE", "", Value::Null),
         ];
