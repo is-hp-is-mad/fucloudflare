@@ -12,6 +12,11 @@ of your zones.
 BASE=https://panel.example.com/client/v4
 ```
 
+A path with a trailing slash is the same path without it (`GET $BASE/zones/?name=example.com` lists zones
+like `GET $BASE/zones?name=example.com`), for every method, and is checked as that path: who may see a zone
+does not depend on the slash. The one exception is Workers KV, where a key is part of the path
+(`.../values/{key}`) and may itself end in `/`.
+
 ## Authentication
 
 | How | Header | For |
@@ -80,25 +85,37 @@ by `id` or by `name`:
 | Group | Scope | Covers |
 | --- | --- | --- |
 | Zone Read / Zone Write | zone | `/zones`, `/zones/{id}` (Write: add, change, delete zones) |
-| Zone Settings Read / Write | zone | `/zones/{id}/settings…`, `/dnssec` |
+| Zone Settings Read / Write | zone | `/zones/{id}/settings…`, `/dnssec`, `/zones/{id}/bot_management…` |
 | DNS Read / DNS Write | zone | `/zones/{id}/dns_records…` |
 | Cache Purge | zone | `/zones/{id}/purge_cache` |
 | Firewall Services Read / Write | zone | firewall rules, rate limits, security events |
-| SSL and Certificates Read / Write | zone | certificate packs, custom certificates |
-| Origin Rules, Dynamic Redirect, Transform Rules, Cache Rules Read / Write | zone | the rule lists of those names |
+| SSL and Certificates Read / Write | zone | certificate packs, custom certificates, `/zones/{id}/custom_hostnames…`, `/zones/{id}/origin_ca…` |
+| Origin Rules, Dynamic Redirect, Transform Rules, Cache Rules Read / Write | zone | the rule lists of those names; Transform Rules also `/zones/{id}/managed_headers` |
 | Workers Routes Read / Write | zone | `/zones/{id}/workers/routes` |
 | Email Routing Rules Read / Write | zone | `/zones/{id}/email…` |
 | Zone Spectrum Read / Write | zone | `/zones/{id}/spectrum/apps` |
-| Analytics Read | zone | `/zones/{id}/analytics` |
+| Analytics Read | zone | `/zones/{id}/analytics`, `/zones/{id}/dns_analytics`, `/zones/{id}/origins/health` |
+| Logs Read / Logs Write | zone | `/zones/{id}/logs/requests` (visitor addresses included), `/zones/{id}/logpush/jobs` (Write: change jobs) |
+| Waiting Rooms Read / Write | zone | `/zones/{id}/waiting_rooms` |
+| API Gateway Read / Write | zone | `/zones/{id}/api_gateway/…` (API Shield: operations, its settings, OpenAPI uploads) |
 | Workers Scripts, Workers KV Storage, D1 Read / Write | account | `/workers/scripts…`, `/kv/…`, `/d1/…` |
 | Fleet Read / Write | account | nodes, fleet actions, steering, local proxy rules, releases |
-| Account Analytics Read, Audit Logs Read | account | `/analytics`, `/audit` |
+| Notifications Read / Write | account | `/alerts…` (alert channels, test messages, active alerts) |
+| Account Analytics Read, Audit Logs Read | account | `/analytics`, `/audit`, `/analytics_engine/sql` (an administrator's token only) |
 | Backup Read | account | `GET /backup` (everything, secrets included: guard such a token) |
+| Account Filter Lists Read / Write | account | `/rules/lists…` (IP lists) |
+| Page Shield Read / Write | zone | `/zones/{id}/page_shield…` (settings and the scripts list) |
+| Web Analytics Read / Write | zone | `/zones/{id}/web_analytics…` (the setting and the daily page views) |
+| Snippets Read / Write | zone | `/zones/{id}/snippets` |
+| Turnstile Sites Read / Write | account | `/challenges/widgets…` (human-check widgets) |
 | API Tokens Read / Write | user | `/user/tokens…` |
 
 Cloudflare's account-level paths work too: `/accounts/{account id}/workers/scripts/…`,
 `/accounts/{account id}/storage/kv/namespaces/…`, `/accounts/{account id}/d1/database/…`,
-`/accounts/{account id}/tokens/…`.
+`/accounts/{account id}/tokens/…`, `/accounts/{account id}/rules/lists/…`,
+`/accounts/{account id}/challenges/widgets/…`, and `/accounts/{account id}/audit_logs` (the same as `/audit`).
+Any other path under `/accounts/{account id}/` answers `404` (code `7000`), and an account id that is
+not this one `404` (code `7003`).
 
 ## Zones and DNS records
 
@@ -125,9 +142,26 @@ curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" 
 ```
 
 `origin` fields (all optional): `port`, `scheme` (`http` / `https`, whatever the zone's SSL mode),
-`sni`, `host_header`, `node` (route to that edge node's local port). An empty object removes them.
+`sni`, `host_header`, `node` (route to that edge node's local port), `weight` (1 to 100, 1 when not
+given: this address's share of the requests among the name's addresses, see
+[Origins](#origins-health-checks-weights-and-session-affinity)). An empty object removes them.
 
-SRV and CAA can be written as `data`, the way Cloudflare takes them:
+Record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SRV`, `CAA`, `PTR`, and these, written in
+`content` as in a zone file (a word in double quotes may hold spaces; the content is kept as written):
+
+| Type | `content` |
+| --- | --- |
+| `HTTPS`, `SVCB` | `priority target [key=value ...]`, such as `1 . alpn=h2,h3 port=443 ipv4hint=192.0.2.1` (`.`: the record's own name). Keys: `alpn`, `no-default-alpn`, `port`, `ipv4hint`, `ipv6hint`, `ech` (base64), each at most once; priority 0 (the alias form) takes none |
+| `TLSA` | `usage selector matching-type data`, the data in hexadecimal |
+| `SSHFP` | `algorithm type fingerprint`, the fingerprint in hexadecimal |
+| `DS` | `key-tag algorithm digest-type digest`, the digest in hexadecimal: the DS of a name the zone delegates with NS records, answered for that name |
+| `NAPTR` | `order preference "flags" "services" "regexp" replacement` (`.` for no replacement) |
+| `URI` | `priority weight "target"` |
+
+Only `A`, `AAAA` and `CNAME` can be proxied. At a proxied name the edge answers `HTTPS` queries with
+its own record (HTTP/3 and HTTP/2), not with the zone's.
+
+SRV and CAA (and only they) can be written as `data`, the way Cloudflare takes them:
 
 ```json
 { "type": "SRV", "name": "_sip._tcp", "data": { "priority": 10, "weight": 5, "port": 5060, "target": "sip.example.com" } }
@@ -151,23 +185,40 @@ mark back.
 GET    /zones/{id}/settings                         every setting
 PATCH  /zones/{id}/settings/{name}                  {"value": …}
 CRUD   /zones/{id}/firewall/rules                   {"expression", "action", "priority", "enabled", "description"}
-CRUD   /zones/{id}/rate_limits                      {"expression", "threshold", "period", "mitigation_timeout", "action"}
+CRUD   /zones/{id}/rate_limits                      {"expression", "threshold", "period", "mitigation_timeout", "action",
+                                                     "characteristics", "status_codes"}
 GET    /zones/{id}/security/events?limit=
 GET    /steering/test?ip=&ua=                       where an address is placed, and its threat score
+GET    /zones/{id}/page_shield  PATCH               which scripts the zone's pages load, see [Page Shield](#page-shield)
+GET    /zones/{id}/leaked-credential-checks  POST  which logins are checked against leaked passwords,
+                                                    see [Leaked credential checks](#leaked-credential-checks)
+GET    /zones/{id}/managed_headers  PATCH  DELETE   True-Client-IP, location and security headers,
+                                                    see [Managed Transforms](#managed-transforms)
+GET    /zones/{id}/bot_management  PUT  PATCH       AI crawlers refused and asked off in robots.txt,
+GET    /zones/{id}/bot_management/ai_crawlers       see [AI crawlers](#ai-crawlers)
 ```
 
 Firewall actions: `block`, `js_challenge` (the human check; a click only when the browser looks
 doubtful), `managed_challenge` (always one click), `log`, `skip`. Expressions use Cloudflare's rules
 language: `http.host`, `http.request.uri.path`, `http.request.method`, `http.user_agent`,
 `http.request.headers["x"]`, `ip.src`, `ip.geoip.country`, `ip.geoip.continent`, `ip.geoip.asnum`,
-`ip.geoip.as_org`, `cf.threat_score` (also `fcf.threat_score`), with `eq ne lt le gt ge contains
-matches in {…} and or not`.
+`ip.geoip.as_org`, `cf.threat_score` (also `fcf.threat_score`), `cf.bot_management.score` (also
+`fcf.bot_score`), `fcf.ja4` (also
+`cf.bot_management.ja4`: the JA4 fingerprint of the visitor's TLS ClientHello, empty over plain HTTP
+and HTTP/3; `/cdn-cgi/fucf-trace` shows it as `ja4=`), `cf.tls_client_auth.cert_verified` (also
+`fcf.client_cert_verified`: whether the visitor presented a client certificate the node verified,
+see [Visitor client certificates](#visitor-client-certificates-mtls)), `cf.api_gateway.request_violates_schema`
+and `cf.api_gateway.fallthrough_detected` (see [API Shield](#api-shield)), `cf.waf.credential_check.password_leaked`
+(see [Leaked credential checks](#leaked-credential-checks)), `fcf.signed_url.valid` and
+`fcf.signed_url.expired` (see [Signed URLs](#signed-urls)), `fcf.bot.ai_crawler` and
+`fcf.bot.ai_crawler.purpose` (see [AI crawlers](#ai-crawlers)), with `eq ne lt le gt ge contains
+matches in {…} and or not`. `ip.src in $name` asks an IP list (see [IP lists](#ip-lists)).
 
 Settings that belong here:
 
 | Setting | Values |
 | --- | --- |
-| `security_level` | `off`, `low` (threat score ≥ 80 is challenged), `medium` (≥ 50), `high` (≥ 25: data centres too), `under_attack` (everybody). Higher levels also ask for more work and tolerate less doubt. |
+| `security_level` | `off` (also `essentially_off`, the same here), `low` (threat score ≥ 80 is challenged), `medium` (≥ 50), `high` (≥ 25: data centres too), `under_attack` (everybody). Higher levels also ask for more work and tolerate less doubt. |
 | `challenge_script` | `true`: the fcf script goes into the site's HTML pages. It passes the check quietly in the background, and settles challenged `fetch` requests in place (a click box over the page, then the request is sent again: no reload). |
 | `waf` | managed ruleset: `block`, `log`, `off` |
 | `auto_firewall` | ban addresses from recent security events (see below) |
@@ -177,6 +228,19 @@ The threat score (0 to 100) comes from public lists every node fetches twice a d
 and 2, Tor exit nodes, VPN and data centre ranges), hosting networks by name, and what the fleet itself
 banned lately. Private addresses, the fleet's own and search engine crawlers coming from their own
 networks score 0.
+
+The bot score (1 to 99, Cloudflare's direction: 1 is almost certainly automated, 99 almost certainly
+a human) adds up a few signals of each request: a TLS connection whose ClientHello gave no JA4
+fingerprint, the shape of the fingerprint (TLS 1.3 with a server name and ALPN, or older), the
+threat score, the HTTP version, whether `User-Agent`, `Accept`, `Accept-Language`,
+`Accept-Encoding` and `Sec-Fetch-Mode` are there and whether the User-Agent names a tool or
+crawler. It involves no randomness: a request gets the same score on every node that gives its
+address the same threat score.
+Search engine crawlers coming from their own networks always score 50, so that a rule like
+`fcf.bot_score lt 30` (block or challenge likely bots) leaves them alone; one that only claims to be
+a crawler scores like any script. `/cdn-cgi/fucf-trace` shows the score of the request as `bot=`.
+Unlike Cloudflare there is no `cf.bot_management.verified_bot` field and no machine learning:
+treat the score as a heuristic and prefer challenging to blocking.
 
 A challenged request that is not a page load (`Sec-Fetch-Mode` other than `navigate`, or an `Accept`
 without `text/html`) gets JSON rather than a page:
@@ -191,10 +255,11 @@ content-type: application/json
 ```
 
 Every response says whether it came from the cache: `fcf-cache-status` (Cloudflare's labels: `HIT`,
-`MISS`, `EXPIRED`, `STALE`, `REVALIDATED`, `BYPASS`, `DYNAMIC`, `NONE` for what the edge answered
-itself) and `x-cache: HIT|MISS from <colo>`. Nothing the edge sends starts with `cf-`; what an origin
+`MISS`, `EXPIRED`, `STALE`, `UPDATING`, `REVALIDATED`, `BYPASS`, `DYNAMIC`, `NONE` for what the edge
+answered itself) and `x-cache: HIT|MISS from <colo>`. Nothing the edge sends starts with `cf-`; what an origin
 behind Cloudflare sends that does is dropped. Origins receive `fcf-connecting-ip` and `fcf-ipcountry`
-(and, for software written for Cloudflare, `cf-connecting-ip` and `cf-ipcountry`).
+(and, for software written for Cloudflare, `cf-connecting-ip` and `cf-ipcountry`); more, or fewer,
+with [Managed Transforms](#managed-transforms).
 
 ### The automatic firewall
 
@@ -203,11 +268,95 @@ firewall blocks, rate limit hits) are counted, and the zone's own rules are kept
 
 | Rule | When | Does |
 | --- | --- | --- |
-| addresses (`managed_by: auto_firewall`) | `auto_firewall_threshold` attacks (default 10) within `auto_firewall_window` seconds (600) | `auto_firewall_action` (`block` or `managed_challenge`) for `auto_firewall_ban` seconds (86400), extended while it goes on; IPv6 by /64 |
+| addresses (`managed_by: auto_firewall`) | `auto_firewall_threshold` attacks (default 10) within `auto_firewall_window` seconds (600) | `auto_firewall_action` (`block`, `managed_challenge` or `js_challenge`) for `auto_firewall_ban` seconds (86400), extended while it goes on; IPv6 by /64 |
 | networks (`managed_by: auto_firewall_networks`) | `auto_firewall_networks` on and at least `auto_firewall_network_ips` (10) data centre / VPN / listed addresses of one ASN attacked | `managed_challenge` for the whole ASN (the fleet's own addresses excepted); home ISPs are never taken as a whole |
 | security level | `auto_firewall_surge` (50; 0 off) different attackers within the window | `under_attack` for an hour after the surge was last seen, then back to the level before |
 
 Banned addresses also count against their threat score on every zone.
+
+A node started with `--ban-export <file>` (`FUCF_BAN_EXPORT`) writes the addresses banned by rules
+with the action `block` (not `managed_challenge`) into that file as an nftables script: three
+sets of the table `inet fucf` (below), each element with the time its ban has left. It
+is checked every 30 seconds and written again when the addresses change. The host loads it (`nft -f`)
+and drops those addresses itself, with rules of its own choosing. IPv6 bans of the automatic firewall,
+which are by /64, go into a third set, `banned6net`, as prefixes (`2001:db8:1:2::/64`); it is declared
+with `flags interval`, which a set of prefixes needs, while `banned4` and `banned6` keep the flags they
+had, so a host that loaded an older file loads the new one without deleting its sets first. A rule's own
+key is read the same way: an address goes into `banned4` or `banned6`, an IPv6 network of /16 or longer
+into `banned6net`; IPv4 networks and shorter IPv6 networks are not exported. A set can only be used by
+rules of its own table, so the host's rules go into `inet fucf` too, for example:
+
+```
+nft add chain inet fucf input '{ type filter hook input priority -10; }'
+nft add rule inet fucf input tcp dport { 80, 443 } ip saddr @banned4 drop
+nft add rule inet fucf input tcp dport { 80, 443 } ip6 saddr @banned6 drop
+nft add rule inet fucf input tcp dport { 80, 443 } ip6 saddr @banned6net drop
+```
+
+### L3/4 protection
+
+Every node also watches the floods it can see on its own sockets, before any zone is known
+(`src/edge/ddos.rs`). It counts per source (an IPv4 address, an IPv6 /64) and per prefix
+(an IPv4 /24, an IPv6 /48), in windows of 10 seconds:
+
+| Measure | Counted on | Flag (env) | Default per source |
+| --- | --- | --- | --- |
+| new TCP connections | HTTP, HTTPS, `--proxy-listen`, `--proxy-tls-listen`, Spectrum TCP | `--ddos-connections` (`FUCF_DDOS_CONNECTIONS`) | 500 a second |
+| half-open connections | TLS handshakes that fail or take over 10 s; connections that send no request before the 15 s first-request timeout | `--ddos-half-open` (`FUCF_DDOS_HALF_OPEN`) | 500 per 10 s |
+| UDP datagrams | the HTTP/3 sockets (`--http3-listen`, `--proxy-h3-listen`, the QUIC mux of `--quic-fallback`), Spectrum UDP | `--ddos-datagrams` (`FUCF_DDOS_DATAGRAMS`) | 50000 a second |
+| invalid QUIC Initials | Initials under 1200 bytes (every HTTP/3 socket); on the QUIC mux also first-contact Initials that do not decrypt, ClientHellos without a server name, and holds that exceed what a ClientHello can be | `--ddos-quic-invalid` (`FUCF_DDOS_QUIC_INVALID`) | 1000 per 10 s |
+
+A prefix may do `--ddos-prefix-factor` (10) times what one source may. A threshold of 0 switches
+that measure off, a factor of 0 the prefixes; `--ddos false` (`FUCF_DDOS`) switches the whole thing
+off. The defaults are meant never to hit a carrier-grade NAT address or a big office: browsers open
+a handful of connections per site, and 50000 datagrams a second is an HTTP/3 upload of about
+500 Mbit/s.
+
+A source or prefix that reaches a threshold within one window is banned for `--ddos-ban` seconds
+(600); each further ban of it lasts twice as long, up to `--ddos-ban-max` (86400), and a source is
+forgotten that long after its last ban ran out. A banned source's new connections are closed at
+once and its datagrams dropped; connections it already has are left alone. Bans are this node's
+own (each node sees its own traffic), held in memory and lost when the process restarts.
+
+UDP source addresses can be forged, so a ban from the two UDP measures keeps the source off UDP
+only (browsers fall back from HTTP/3 to TCP); TCP-based bans cover both. Never banned: the
+addresses of the fleet's nodes and `--edge-ip`, what `--ddos-allow` (`FUCF_DDOS_ALLOW`, comma
+separated) names (addresses, CIDR networks, or IP lists as `$name`, read again whenever the
+configuration changes, so adding an address to such a list lifts its ban; an entry that does not parse stops the node from starting, a list that does not exist is logged), and addresses that are
+not public (loopback, private, link-local, `100.64.0.0/10`, ULA): behind a load balancer without
+PROXY protocol every visitor has its address. With `--proxy-protocol` the address in the header is
+the one counted. A prefix that holds a spared address is never banned as a whole.
+
+The counters are a fixed table of 32768 slots (about 2 MiB); at most 8192 bans are kept, and when
+that is not enough the bans that end soonest go first. A busy source keeps its slot against a
+flood of single packets from forged addresses, and a slot taken over starts from zero, so the table
+can forget a counter but never ban someone for counts they did not make.
+
+With `--ban-export` the bans go into the same file. Addresses join `banned4` and `banned6net` (an
+IPv6 source is a /64), IPv4 /24s go into a new set `banned4net`, IPv6 /48s into `banned6net`; bans
+from UDP alone go into `udpbanned4`, `udpbanned4net` and `udpbanned6net`, which take effect only
+where the host writes rules for them, for example
+`nft add rule inet fucf input udp dport 443 ip saddr @udpbanned4 drop`. A network inside another
+network of the same set is left out (interval sets refuse overlaps).
+
+The node's status (`GET /fleet`, `nodes[].status.ddos`) shows the thresholds, what was counted and
+refused since the start, how many slots count something now, and up to 50 bans in force:
+
+```json
+{
+  "enabled": true,
+  "window_seconds": 10,
+  "thresholds": { "connections_per_second": 500, "half_open_per_window": 500, "udp_datagrams_per_second": 50000, "quic_invalid_per_window": 1000, "prefix_factor": 10, "ban_seconds": 600, "ban_max_seconds": 86400 },
+  "counted": { "connections": 120450, "half_open": 312, "udp_datagrams": 9876543, "quic_invalid": 1204 },
+  "quic_invalid": { "undecodable": 12, "no_sni": 1100, "oversized": 2, "undersized": 90 },
+  "refused": { "tcp_connections": 5021, "udp_datagrams": 0 },
+  "tracked": 412, "capacity": 32768, "spared_ranges": 3,
+  "bans_total": 2, "remembered": 2, "active_bans": 1,
+  "bans": [{ "source": "203.0.113.7", "reason": "connections", "udp_only": false, "until": "2026-11-29T10:20:00Z", "offences": 1 }]
+}
+```
+
+Each ban is also logged (at most 10 a minute; the rest are counted in the next line).
 
 ## Backups
 
@@ -221,29 +370,2685 @@ Every node also writes one every 6 hours into `<data dir>/backups` (the last 28 
 `--restore-from <bundle>` (`FUCF_RESTORE_FROM`) merges one in (what is newer there stays).
 `.github/workflows/backup.yml` keeps an encrypted copy away from every node.
 
-## Everything else
+## Reference
+
+Every route below sits under `$BASE` (`/client/v4`). What a call needs beyond the route is given as
+its JSON body; fields not named are left alone by `PATCH` and take their defaults on `POST` / `PUT`.
+
+Conventions:
+
+- `CRUD /x` means `GET /x` (list), `POST /x` (create), and `GET`, `PUT` (replace), `PATCH` (change the
+  fields given), `DELETE` on `/x/{id}`. A delete answers `{"id": "…"}`.
+- Lists take `page` and `per_page` (1 to 5000) and answer `result_info`
+  (`page`, `per_page`, `count`, `total_count`, `total_pages`).
+- Objects that belong to a zone carry `id`, `zone_id`, `created_on` and `modified_on`.
+- Accelerate nodes (`--role accelerate`) answer every write with `409`.
+- Errors: `400` for a body that does not check out (the message says which field), `404` for an
+  unknown object, `409` for a conflict (a name taken, a node out of touch), `403` for what the
+  credentials may not do.
+
+### Signing in (no credentials needed)
 
 ```
-/system                                  this node, the fleet's sync state
-/analytics                               all zones' traffic; ?since=24h
-/nodes[/{id}]                            edge nodes
-/fleet, /fleet/{node}/actions            what nodes report; ask a node to do something
-/steering[/{id}]                         where visitors are sent, by place and network
-/proxy/rules[/{id}]                      the nodes' local reverse proxy
-/releases[/{sha256}]                     rolling releases
-/zones/{id}/purge_cache                  {"purge_everything": true} | {"files": […]} | {"prefixes": […]}
-/zones/{id}/ssl/certificate_packs[/{id}] {"hosts": […], "validation_method": "auto|dns|tls-alpn|http"}
-/zones/{id}/custom_certificates[/{id}]   {"certificate", "private_key", "hosts"}
-/zones/{id}/origin_rules[/{id}]          {"expression", "origin_host", "origin_port", "origin_scheme", "host_header", "sni"}
-/zones/{id}/redirect_rules[/{id}]        {"expression", "target_url", "status_code", "preserve_query_string"}
-/zones/{id}/transform_rules[/{id}]       {"expression", "rewrite_path", "set_request_headers", …}
-/zones/{id}/cache_rules[/{id}]           {"expression", "cache", "edge_ttl"}
-/zones/{id}/workers/routes[/{id}]        {"pattern", "script"}
-/zones/{id}/email, /email/rules[/{id}]   e-mail routing
-/zones/{id}/spectrum/apps[/{id}]         TCP / UDP proxying
-/zones/{id}/analytics                    ?since=24h&step=60
-/workers/scripts[/{name}]                PUT: the body is the script
-/workers/scripts/{name}/settings         {"vars": {…}}
-/kv/namespaces[/{id}[/keys|/values/{key}]]
-/d1/database[/{id}[/query|/raw]]
+GET    /auth/status                       {"initialized", "role", "writable", "panel_host"}
+POST   /auth/setup                        {"token", "email", "password"}: the first administrator; only while there is none,
+                                          and only with this node's API token
+POST   /auth/login                        {"email", "password"}: a session, or {"second_step": {"ticket", "methods"}}
+POST   /auth/second_step                  {"ticket", and one of "code" (TOTP), "backup_code", "passkey" (a WebAuthn assertion)}
+POST   /auth/passkey/begin                a challenge for signing in with a passkey alone
+POST   /auth/passkey/finish               the WebAuthn assertion
+GET    /auth/oauth/login                  starts single sign-on with the OIDC provider set in /oauth/config
+GET    /auth/oauth/callback               where the provider sends the browser back
+POST   /auth/oauth/handoff                the session for the sign-in the callback just finished (see below)
+```
+
+#### Single sign-on: how the session reaches the panel
+
+`/auth/oauth/callback` trades the provider's code for its tokens (`{issuer}/token`, with the PKCE
+`code_verifier`; `client_secret` only when one is set), reads the e-mail address from
+`{issuer}/userinfo` (or the ID token) and then sends the browser to `/#/?oauth_handoff=1`. No
+session token is ever put in an address. The callback leaves a single-use code in the cookie
+`fucf_handoff` instead (`HttpOnly`, `SameSite=Lax`, `Path=/client/v4/auth/oauth/handoff`,
+`Max-Age=60`, `Secure` over HTTPS), and the panel trades it with `POST /auth/oauth/handoff` for
+`{"token", "user"}`, as `/auth/login` answers. The code works once on any node of the fleet and
+for 60 seconds, and only the browser that started the sign-in holds it. A wrong, spent or
+expired code (or no cookie) is answered with `401` and error `2004`; the cookie is cleared either
+way.
+
+A failed sign-in ends at `/#/?oauth_error=<code>`. The codes carry no token, code, secret or
+response body; the details go to the node's log at `warn` level:
+
+| Code | Meaning |
+|---|---|
+| `provider:<error>` | the provider sent the browser back with this OAuth `error` (`access_denied`, `login_required`, ...); `provider:provider_error` when it was not a plain word |
+| `missing_code`, `missing_state` | the callback lacks `code` or `state` |
+| `missing_oauth_cookie`, `invalid_or_expired_state` | the `fucf_oauth` cookie from `/auth/oauth/login` is gone, expired (10 minutes) or for another sign-in |
+| `oauth_not_configured` | single sign-on is off or incomplete |
+| `token_exchange_failed:<class>` | `{issuer}/token` could not be reached: `dns`, `connect`, `timeout`, `tls`, `read`, `url` or `other` |
+| `token_exchange_rejected:<error>[:<detail>]` | `{issuer}/token` refused, with its OAuth `error` (`invalid_grant`, `invalid_client`, ...). For the texts of our own provider (`workers/auth`) a detail follows: `expired` (code unknown or expired), `used`, `redirect_uri`, `pkce`, `client`, `user`, `code` |
+| `token_exchange_rejected:http_<status>` | refused without an OAuth error object |
+| `invalid_token_response` | the token answer is not a JSON object |
+| `userinfo_missing_email` | neither `/userinfo` nor the ID token names an e-mail address |
+| `no_panel_account`, `account_disabled`, `account_error` | the address may not sign in here (no account and no auto-provisioning; disabled) |
+
+When our own provider answers `invalid_grant` with "invalid or expired code", the callback asks
+again a few times over about eight seconds: that provider keeps the code in Workers KV on the node
+that served `/authorize`, and the node that asks may see it only once replication brings it over.
+A code that is not found is not spent, so asking again weakens nothing; any other refusal is final.
+
+### Your account (panel sessions only)
+
+```
+GET    /account                           who is signed in, sessions, passkeys, whether two-step verification is on
+POST   /account/logout
+POST   /account/password                  {"current", "new"}
+POST   /account/totp/begin                {"secret", "uri", "qr_svg"} for an authenticator app
+POST   /account/totp/enable               {"code"}: answers ten {"backup_codes"}
+POST   /account/two_factor/disable        {"password"}
+POST   /account/backup_codes              {"password"}: ten new codes, the old ones stop working
+POST   /account/passkeys/begin            registration options
+POST   /account/passkeys                  the WebAuthn registration
+DELETE /account/passkeys/{id}
+DELETE /account/sessions/{id}             sign one session out
+```
+
+### Users, single sign-on and the audit trail (admins)
+
+```
+GET    /users
+POST   /users                             {"email", "role": "admin|editor|viewer", "password"}; without "password" one is
+                                          made up and answered this once as "password"
+PATCH  /users/{id}                        {"role", "disabled", "reset_password": true, "reset_two_factor": true}
+DELETE /users/{id}                        the last administrator cannot be removed, demoted or disabled
+GET    /oauth/config                      the OIDC provider for single sign-on; "client_secret" comes back as "***"
+PUT    /oauth/config                      the whole configuration
+GET    /audit                             the last 300 sign-ins, account and user changes, node actions
+```
+
+### Zones
+
+See "Zones and DNS records" above. `PATCH /zones/{id}` takes `{"type": "full|partial"}` and
+`{"paused": true|false}`.
+
+#### Who a zone belongs to
+
+A zone belongs to the user who made it. Users who are not administrators (editors and viewers)
+see and change only their own zones: `GET /zones` and `GET /analytics` leave the others out, and
+every path under `/zones/{id}` answers another user's zone with `404` (code `1001`, "Zone not
+found"), the same as a zone id that does not exist. Zones that have no owner (those from before
+owners existed, and those made with the fleet's own API token) are the administrators' only.
+Administrators see every zone.
+
+```
+GET    /zones/{id}                        "owner": {"id": "<user id>" | null, "type": "user"}
+PATCH  /zones/{id}                        {"owner": "<user id>"}, {"owner": {"id": "<user id>"}}, or
+                                          {"owner": null} (administrators only): give the zone to that user,
+                                          or to nobody; an unknown user id is 400 and changes nothing
+POST   /zones                             a zone made by somebody who is not an administrator may not be
+                                          at, below or above a zone of another user (409);
+                                          "owner" may not be sent here (400)
+```
+
+On top of their role, users who are not administrators may only read account-level objects
+(Workers, KV, D1, IP lists, steering, proxy rules, nodes, ...): any other method there is `403`
+(code `2010`). A user's API tokens and Global API Key reach no further than the user, whatever
+zones the token names.
+
+### Zone settings
+
+```
+GET    /zones/{id}/settings               [{"id": name, "value": …, "editable": true}, …]
+GET    /zones/{id}/settings/{name}
+PATCH  /zones/{id}/settings/{name}        {"value": …}
+```
+
+| Setting | Values (default first) |
+| --- | --- |
+| `ssl` | `flexible` (HTTP to the origin), `full` (HTTPS, certificate not checked), `strict` (HTTPS, checked) |
+| `mtls` | `off`, `on`: only visitors with a verified client certificate, see [Visitor client certificates](#visitor-client-certificates-mtls) |
+| `always_use_https` | `false`, `true`: 301 from HTTP to HTTPS |
+| `waf` | `block`, `log`, `off`: the managed ruleset |
+| `development_mode` | `false`, `true`: bypass the cache |
+| `http2`, `http3` | `true`, `false` |
+| `edge_nodes` | `[]` (every node) or node names |
+| `security_level` | `medium`, `off`, `essentially_off`, `low`, `high`, `under_attack` |
+| `challenge_script` | `true`, `false` |
+| `browser_cache_ttl` | `0` (leave the origin's headers alone) to `31536000` seconds |
+| `hsts_max_age` | `0` (no header) to `63072000` seconds; `hsts_include_subdomains`: `false`, `true` |
+| `grpc` | `true`, `false` |
+| `email_routing` | `false`, `true` |
+| `decoy_subdomains` | `false`, `true` |
+| `auto_firewall` | `false`, `true`, with `auto_firewall_threshold` (10), `auto_firewall_window` (600), `auto_firewall_ban` (86400), `auto_firewall_action` (`block`, `managed_challenge`, `js_challenge`), `auto_firewall_networks` (`true`), `auto_firewall_network_ips` (10), `auto_firewall_surge` (50; 0 off); ranges: threshold 1 to 100000, window 60 to 86400 s, ban 60 to 2592000 s, network ips 2 to 100000, surge 0 or 5 to 1000000 |
+| `auto_level_restore`, `auto_level_until` | `""`, `0`: kept by the automatic firewall while it holds the zone in `under_attack` (the level to go back to, and until when in unix seconds); not meant to be set by hand |
+| `error_pages` | `{}`, or HTML templates by key: see "Custom error pages" below |
+| `origin_check_path` | `""` (no checks), or a path such as `/healthz` (at most 256 bytes): see [Origins](#origins-health-checks-weights-and-session-affinity) |
+| `origin_check_interval` | `30`: 10 to 3600 seconds between two checks of an address |
+| `session_affinity` | `false`, `true`: requests from one visitor address start with the same origin address |
+| `cache_tier_node` | `""`, or the name of a node (at most 64 bytes): tiered cache, see [Cache](#cache) |
+| `cache_chunking` | `0` (off), or `524288` to `33554432` bytes: objects of at least this size are cached in 512 KiB chunks, see [Cache](#large-objects-in-chunks) |
+| `cache_reserve` | `off`, `on`: what the disk tier lets go of the zone is kept in the nodes' Cache Reserve, see [Cache Reserve](#cache-reserve) |
+| `early_hints_links` | `[]`, or at most 16 `Link` header entries added to the zone's HTML pages: see [Preload hints](#preload-hints-instead-of-early-hints) |
+| `image_resizing` | `false`, `true`: `/cdn-cgi/image/<options>/<path>` serves the zone's own images resized, see [Image resizing](#image-resizing) |
+| `api_shield_schema_action` | `none`, `log`, `block`: what to do with a request whose body breaks its API operation's schema, see [API Shield](#api-shield) |
+| `api_shield_fallthrough_action` | `none`, `log`, `block`: the same for a request to a host with API operations that matches none of them |
+| `dns_transfer_to` | `[]`, or at most 16 addresses or networks (`192.0.2.53`, `2001:db8:53::/48`) that may transfer the zone: see [Zone transfers](#zone-transfers-axfr) |
+| `page_shield` | `{"enabled": false, "mode": "report_only", "policy": "", "alerts": false}`: see [Page Shield](#page-shield) |
+| `managed_headers` | `[]`, or the ids of the Managed Transforms that are on: see [Managed Transforms](#managed-transforms) |
+| `hotlink_protection` | `"off"`, `"on"`: the zone's images refused (403) to other sites' pages, see [Scrape Shield](#scrape-shield) |
+| `hotlink_allowlist` | `[]`, or at most 32 lower-case host names (`partner.example.net`, `*.cdn.example.org`) whose pages may show the images all the same (fcf's own) |
+| `email_obfuscation` | `"off"`, `"on"`: e-mail addresses in the zone's HTML hidden from collectors |
+| `server_side_exclude` | `"off"`, `"on"`: `<!--sse-->` blocks left out for suspicious visitors |
+| `ai_bots_protection` | `"disabled"`, `"block"`: AI crawlers refused (403), see [AI crawlers](#ai-crawlers) |
+| `ai_bots_scope` | `"all"`, `"training"`: which AI crawlers the block and the robots.txt entries cover (fcf's own) |
+| `is_robots_txt_managed` | `false`, `true`: `/robots.txt` answered with entries for the AI crawlers below the origin's file |
+| `web_analytics` | `"off"`, `"on"`: the zone's pages count their own views, see [Web Analytics](#web-analytics) |
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/settings/security_level -H "Authorization: Bearer $TOKEN" -d '{"value": "high"}'
+```
+
+#### Preload hints (instead of Early Hints)
+
+No `103 Early Hints` answer is ever sent: hyper 1.x, which serves the visitors, has no way to send
+an informational answer before the final one (its HTTP/1 encoder turns a 1xx into a 500, and a
+request gets exactly one answer). In its place, `early_hints_links` lists `Link` header entries that
+the edge joins into one `Link` header on the zone's `200` answers whose `Content-Type` is HTML. A
+`Link` header from the origin is kept next to it; other answers (assets, redirects, errors, the
+edge's own pages) get nothing. The hints arrive with the page's headers, so they help while the body
+is on its way, not while the origin is still working on the page.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/settings/early_hints_links -H "Authorization: Bearer $TOKEN" -d '{"value": [
+  "</app.css>; rel=preload; as=style",
+  "</fonts/a.woff2>; rel=preload; as=font; crossorigin",
+  "<https://cdn.example.com>; rel=preconnect"
+]}'
+```
+
+- Two forms only: `<URL>; rel=preload; as=TYPE` and `<URL>; rel=preconnect`, each optionally with
+  `crossorigin` (bare, `=anonymous` or `=use-credentials`). Parameters are unquoted, in any order and
+  case; they are sent written one way (`</app.css>; rel=preload; as=style`).
+- `URL` is a path of the site (`/app.css`, not `//…`) or an `https://` URL, in printable ASCII
+  without spaces, quotes, commas, semicolons, angle brackets or backslashes.
+- `TYPE` is one of `audio`, `document`, `embed`, `fetch`, `font`, `image`, `object`, `script`,
+  `style`, `track`, `video`, `worker`; `as` is refused on a preconnect.
+- At most 16 entries of at most 512 bytes each, and at most 4096 bytes for the header they make.
+  Anything else (another `rel`, an unknown parameter, a second link in one entry) refuses the whole
+  value with `400`, naming the entry (`early_hints_links[1]: …`).
+- Response header rules (transform rules) run after it and can remove or replace the header.
+
+#### Image resizing
+
+With `image_resizing` on, `https://<host>/cdn-cgi/image/<options>/<path>` answers with the zone's
+own `<path>` (and the request's query), resized and encoded again. Off (the default), such a path
+goes to the origin like any other.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/settings/image_resizing -H "Authorization: Bearer $TOKEN" -d '{"value": true}'
+curl -sI https://example.com/cdn-cgi/image/width=400,format=webp/photos/a.jpg
+```
+
+- The original is fetched as if the visitor had asked for `<path>` with `GET`: the firewall, rate
+  limits, waiting rooms, rules, Workers and the cache all see that path, not `/cdn-cgi/image/…`
+  (so a rule that blocks `/photos/` also blocks the resized copies). Conditional and `Range` headers
+  are not passed on for the original; they apply to the result.
+- `<path>` is a path of the site, or an `http(s)://` URL of the request's own host. Another host,
+  `//…`, a user name in the URL, a bare `/` and the edge's own `/cdn-cgi/` paths answer `400`; the
+  endpoint is no proxy for other sites. Methods other than `GET` and `HEAD` answer `405`.
+- Options, comma separated; unknown options and unusable values are ignored:
+
+  | Option | Values |
+  | --- | --- |
+  | `width`, `w` / `height`, `h` | pixels; larger values are taken as 4096 |
+  | `fit` | `scale-down` (default: fit in the box, never enlarge), `contain` (fit in the box, enlarging if needed), `cover` (fill the box, cutting off what is over, enlarging if needed), `crop` (as `cover`, but an original smaller than the box is cut to it, not enlarged), `pad` (as `contain`, centred on a canvas of the box's size: white for JPEG, transparent otherwise) |
+  | `quality`, `q` | 1 to 100, JPEG only (default 85) |
+  | `format`, `f` | `jpeg` (or `jpg`), `png`, `webp`; `auto` and anything else keep the original's format |
+
+  With one side given, the other follows the original's ratio. WebP is written lossless (the encoder
+  is pure Rust and has no lossy mode). EXIF rotation is applied and an ICC profile is kept; other
+  metadata is dropped.
+- Only a `200` JPEG, PNG or WebP of at most 16 MiB and 50 megapixels (read from the image header
+  before anything is decoded) is transformed; no side of a result is longer than 4096 pixels. Each
+  node runs two transformations at a time on blocking threads; a request that waits more than
+  10 seconds for its turn gets the original.
+- Anything else goes to the visitor as it came, with `fcf-resized: original; <why>`, where `<why>` is
+  `animated` (APNG, animated WebP), `unsupported` (another type), `unchanged` (no size and no other
+  format or JPEG quality asked), `too-large`, `undecodable` or `busy`. Errors, redirects and other
+  statuses from the original's pipeline pass through untouched, without the header.
+- A result carries `fcf-resized: <width>x<height>`, its own `Content-Type`, `Content-Length` and
+  `ETag` (`If-None-Match` answers `304`), and `fcf-cache-status: MISS` or `HIT`. It is cached under
+  the original's bytes and the options, for as long as the cache may keep the original: an original
+  the cache does not keep (`DYNAMIC`, `BYPASS`) is transformed on every request. The original still
+  goes through the pipeline each time, so once the edge serves a new original (it expired or was
+  purged), its results are made again.
+
+#### Scrape Shield
+
+Three settings named and valued as Cloudflare's (strings `"on"` / `"off"`, all `"off"` by default:
+Cloudflare turns e-mail obfuscation and server-side excludes on for new zones, fucf does not change
+pages nobody asked it to change), and the allowlist, which is fucf's own.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/settings/hotlink_protection -H "Authorization: Bearer $TOKEN" -d '{"value": "on"}'
+curl -s -X PATCH $BASE/zones/$ZONE/settings/hotlink_allowlist -H "Authorization: Bearer $TOKEN" -d '{"value": ["partner.example.net", "*.cdn.example.org"]}'
+curl -s -X PATCH $BASE/zones/$ZONE/settings/email_obfuscation -H "Authorization: Bearer $TOKEN" -d '{"value": "on"}'
+```
+
+Hotlink protection (`hotlink_protection`):
+
+- A request is refused with `403` (the edge's `1xxx` page, see [Custom error pages](#custom-error-pages))
+  when its `Referer` is another site's and it asks for an image. An image is a path whose last
+  segment ends in `.gif`, `.ico`, `.jpg`, `.jpeg`, `.png`, `.webp` or `.avif` (any case): that is
+  decided before the cache, so an image the cache holds is refused all the same and nothing is fetched
+  for the request. Any other answer is refused once it is there (from the cache or the origin) when its
+  `Content-Type` is `image/gif`, `image/x-icon`, `image/vnd.microsoft.icon`, `image/jpeg`,
+  `image/jpg`, `image/pjpeg`, `image/png`, `image/webp` or `image/avif`: this catches `/photo?id=1`
+  and encoded paths. SVG is not counted (it is often a document).
+- The `Referer` passes when it is missing or empty (typed URLs, privacy settings, apps), or when its
+  host (lower case, port and final dot dropped) is the zone's name, a name below it, the host asked
+  for (a custom hostname's own pages), or matches `hotlink_allowlist`. Anything else is refused,
+  including a `Referer` that does not read as `scheme://host…` (a malformed one is never taken for the
+  zone's own).
+- A path with a `hotlink-ok` directory in it (`/img/hotlink-ok/logo.png`, case-sensitive) passes
+  whatever the `Referer`, as on Cloudflare.
+- `hotlink_allowlist`: at most 32 host names in lower case, each once; `*.example.net` covers every
+  name below `example.net` but not `example.net` itself (at least two labels after `*.`). IP
+  addresses, ports, schemes and paths are refused (`400`, naming the entry).
+- It runs after the firewall, API Shield, the human check and rate limits (an attack is still counted
+  and logged as such), before redirects, waiting rooms, Workers and the cache, for every method. A
+  resized image (`/cdn-cgi/image/…`) is protected through its original. Refusals are not security
+  events.
+
+E-mail obfuscation (`email_obfuscation`):
+
+- In HTML answers (`Content-Type: text/html`, status 200 or 4xx/5xx; uncompressed, gzip, deflate,
+  brotli or zstd bodies of at most 4 MiB as sent and 2 MiB decoded), each address in the text becomes
+  `<span class="__cf_email__" data-cfemail="HEX">[email&#160;protected]</span>`, and each
+  `href="mailto:…"` of an `<a>` becomes `href="/cdn-cgi/l/email-protection#HEX"`. `HEX` is a key byte,
+  then each byte of the address (for a link: everything after `mailto:`) XOR the key, in hex; the key
+  is random per address. The page gets `<script src="/cdn-cgi/scripts/email-decode.js" defer></script>`
+  (before its last `</body>`, else at the end), which puts the addresses back; a browser without
+  scripts shows `[email protected]`, and a hidden link leads to a short page at
+  `/cdn-cgi/l/email-protection` saying why. Both are served by the edge for any host.
+- Left as they are: everything between `<!--email_off-->` and `<!--/email_off-->`; the content of
+  `script`, `style`, `textarea`, `title`, `noscript`, `iframe`, `xmp`, `noembed`, `noframes` and
+  `plaintext`; everything inside `svg`, `math`, `select`, `datalist` and `template`; comments; every
+  attribute but `href` of `a` (a span cannot go into an attribute, so `title="ann@example.com"` stays
+  visible); a `mailto:` whose value holds a character reference other than `&amp;`, `&lt;`, `&gt;`,
+  `&quot;`, `&apos;`, `&commat;`, `&period;` or a numeric one. Tags are read as the HTML tokenizer reads
+  them (quoted attributes may hold `>`), and only an address in text or that one attribute value is
+  replaced, so no tag or attribute is ever broken; a page that ends inside a tag keeps that tail as it
+  is.
+- An address is `local@domain`: the local part of letters, digits and `. _ % + -` (at most 64), the
+  domain of at least two labels with a top-level label of letters.
+- Pages are rewritten as they leave the edge, after the cache: the cache keeps the origin's page, so
+  turning the setting off takes effect at once. The answer goes out uncompressed (compressed again for
+  the visitor as any other), with a new `Content-Length` and a weakened `ETag`. Larger pages and bodies
+  the edge cannot decode go out unchanged. Worker answers are rewritten too; the edge's own pages and
+  the zone's custom error pages are not.
+- A page whose `Content-Security-Policy` does not allow scripts from its own origin keeps
+  `[email protected]`: the decoder cannot run there.
+
+Server-side excludes (`server_side_exclude`): what a page has between `<!--sse-->` and `<!--/sse-->`
+is left out (the two comments stay) for a visitor the zone's security level takes for suspicious: a
+threat score of 80 and up at `low`, 25 and up at `high`, 50 and up at every other level. The same
+pages and limits as e-mail obfuscation apply; as the cut is made after the cache, a cached page is cut
+for each visitor by their own score.
+
+#### AI crawlers
+
+A zone can refuse the crawlers of AI companies and ask them in its `robots.txt` not to come. The
+settings are named and valued as Cloudflare's bot management fields, and can be set either through
+`/zones/{id}/settings/{name}` or through Cloudflare's endpoint:
+
+```
+GET        /zones/{id}/bot_management               {"ai_bots_protection", "is_robots_txt_managed", "ai_bots_scope"}
+PUT/PATCH  /zones/{id}/bot_management               the fields given change, all in one write or none
+GET        /zones/{id}/bot_management/ai_crawlers   the crawlers the edge knows
+```
+
+```sh
+curl -s -X PUT $BASE/zones/$ZONE/bot_management -H "Authorization: Bearer $TOKEN" \
+  -d '{"ai_bots_protection": "block", "is_robots_txt_managed": true}'
+curl -s $BASE/zones/$ZONE/bot_management/ai_crawlers -H "Authorization: Bearer $TOKEN"
+# [{"token": "GPTBot", "operator": "OpenAI", "purpose": "training", "user_agent": true}, ...]
+```
+
+- Tokens need Zone Settings Read / Write, as for the settings themselves. `PUT` and `PATCH` both
+  change only the fields they name. Any other field of Cloudflare's bot management (`fight_mode`,
+  `enable_js`, `crawler_protection`, ...) is refused with `400` unless it is `null`: fucf has none of
+  them, and taking `fight_mode: true` without doing it would mislead. `ai_bots_protection:
+  "only_on_ad_pages"` is refused too (the edge cannot tell which pages carry ads).
+- The list (`src/edge/aibots.rs`, `AI_CRAWLERS`, from each operator's own crawler documentation):
+  GPTBot, OAI-SearchBot, ChatGPT-User (OpenAI); ClaudeBot, Claude-SearchBot, Claude-User
+  (Anthropic); Google-Extended (Google); Applebot-Extended (Apple); CCBot (Common Crawl);
+  Bytespider (ByteDance); PerplexityBot, Perplexity-User (Perplexity); meta-externalagent,
+  meta-externalfetcher (Meta); Amazonbot (Amazon); DuckAssistBot (DuckDuckGo); MistralAI-User
+  (Mistral AI). Each has a `purpose`: `training` (gathers training data), `search` (builds an AI
+  search index) or `assistant` (fetches a page a person asked an assistant about).
+  Google-Extended and Applebot-Extended are robots.txt tokens only (`"user_agent": false`): Google
+  and Apple crawl with their search crawlers and read these tokens to know what they may train on,
+  so they appear in the robots.txt entries and never block anything.
+- Matching is by User-Agent alone, the token as a whole word in any case: `GPTBot/1.2` and
+  `(compatible; gptbot)` match, `NotGPTBot`, `GPTBotX` and `GPTBot-Fake` do not. No search
+  engine's own crawler (Googlebot, Bingbot, Applebot, DuckDuckBot, ...) is on the list, and a
+  request the reputation check verified as a search engine's crawler (its User-Agent from that
+  engine's own network) is never taken for an AI crawler, even if its User-Agent names one too. The
+  operators that publish their crawlers' addresses do so as lists of real networks, which this
+  repository does not carry; load them into an [IP list](#ip-lists) and write `ip.src in $name` if
+  you want them. A crawler that sends a browser's User-Agent is not recognized.
+- `ai_bots_protection: "block"`: a request from a listed crawler in scope gets `403` (the edge's
+  block page, naming rule `ai_bots`; replaceable with the `block` custom error page) and a security
+  event of source `ai_bots` whose rule id is the crawler's token. It is checked after the custom
+  firewall rules and API Shield, before the security level, rate limits and managed rules, so a
+  firewall `skip` rule lets a crawler in (`http.user_agent contains "ChatGPT-User"`). `/robots.txt`
+  itself is never refused. Paused zones block nothing.
+- `ai_bots_scope: "training"` (fcf's own) leaves the `search` and `assistant` crawlers out of both
+  the block and the robots.txt entries; `"all"` (the default) covers every one.
+- `is_robots_txt_managed: true`: a `GET` or `HEAD` for exactly `/robots.txt` (the path as the
+  visitor sent it) is fetched through the normal pipeline (rules, cache, Worker, origin), asked of
+  the origin without `Accept-Encoding`, `Range` or validators and as a `GET`, then:
+  - a `200` gets, below the origin's bytes exactly as they came (plus a line break if the last line
+    had none, then an empty line), a block from `# BEGIN fucf managed AI crawler rules` to
+    `# END fucf managed AI crawler rules` with one `User-agent:` line for each crawler in scope and
+    `Disallow: /`. Agents the origin's file already names in a `User-agent:` line (any case, a
+    `# comment` ignored, a `/version` after the token ignored) are left out: the origin's own rules
+    for them stand, whatever they say. Line breaks follow the origin's (CRLF if its first line ends
+    with one). With nothing left to add, the origin's answer goes out as it is;
+  - a `404` or `410` becomes a `200` with the block alone;
+  - anything else (redirects, errors, a body the origin compressed anyway) goes out as it came;
+  - the answer is `text/plain; charset=utf-8` with its own `Content-Length` (a `HEAD` gets the
+    length and no body); `ETag`, `Last-Modified` and `Accept-Ranges` are dropped because the body
+    is no longer the origin's. The cache keeps the origin's file, so a change of the setting takes
+    effect at once; the edge compresses the answer for the visitor as any other.
+  - A file that would pass 500 KiB with the block in it (RFC 9309's least size crawlers read) goes
+    out unchanged.
+  This is independent of the block: robots.txt entries alone ask politely and refuse nothing.
+- Rule fields, whatever the settings: `fcf.bot.ai_crawler` (bool) is true for a request from a
+  listed crawler (never a verified search engine), and `fcf.bot.ai_crawler.purpose` is `training`,
+  `search`, `assistant` or empty. Example: a firewall rule
+  `fcf.bot.ai_crawler.purpose eq "training" and not starts_with(http.request.uri.path, "/blog/")`
+  with `block`.
+
+#### Custom error pages
+
+`error_pages` replaces the pages the edge writes by itself with the zone's own HTML. The value is an
+object with at most these four keys (any other key is refused); each template is at most 64 KiB
+(65536 bytes of UTF-8, longer is refused). An empty string is the same as leaving the key out and is
+not stored. The whole object is replaced on every `PATCH`; `{}` removes every template.
+
+| Key | Replaces |
+| --- | --- |
+| `5xx` | the edge's page for an error in reaching the origin: 502, 521, 522, 525, 530 (a 5xx the origin itself sends is passed on untouched) |
+| `block` | the firewall's block page (403: managed rules and `block` firewall rules) |
+| `ratelimit` | the rate limit page (429) |
+| `1xxx` | any other page the edge writes for a request of the zone: unreadable requests (400), payload too large (413), HTTP/3 not enabled (421), worker failures (500, 503) |
+
+Placeholders, each replaced in a single pass (a value that looks like a placeholder is not expanded
+again). Every value but `::ERROR_BOX::` is HTML-escaped (`& < > " '`), so it is safe in text and in
+quoted attributes.
+
+| Placeholder | Value |
+| --- | --- |
+| `::RAY_ID::` | the request's Ray ID (as in the `fucf-ray` header) |
+| `::STATUS::` | the status code |
+| `::CLIENT_IP::` | the visitor's address |
+| `::HOST::` | the host name the visitor asked for |
+| `::NODE::` | the node's location code, as the default page shows it (`SIN`) |
+| `::ERROR_BOX::` | the main part of the default page: its stylesheet and everything in its `<body>`, as is (what it takes from the request is escaped where the default page is built) |
+
+Only pages meant for a browser are replaced. gRPC requests, requests that are not page loads
+(`Sec-Fetch-Mode` other than `navigate`, an `X-Requested-With` header, or no `text/html` in
+`Accept`) and the human check's pages are answered as before, and so are pages written before the
+request is known to belong to the zone (unknown hosts, `/cdn-cgi/`, loops, the node's traffic limit,
+the "node updating" page). The status code and the headers stay as they are (`Retry-After`,
+`Cache-Control: no-store`, ...); only the body changes, with `Content-Type: text/html; charset=utf-8`.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/settings/error_pages -H "Authorization: Bearer $TOKEN" \
+  -d '{"value": {"5xx": "<h1>Back soon</h1><p>Error ::STATUS::, Ray ID ::RAY_ID::</p>::ERROR_BOX::", "ratelimit": ""}}'
+```
+
+### DNSSEC
+
+```
+GET    /zones/{id}/dnssec                 status, and the DS record to give the registrar
+PATCH  /zones/{id}/dnssec                 {"status": "active|disabled"}
+```
+
+Records are signed online (ECDSA P-256, algorithm 13) with minimal NSEC answers.
+
+### Zone transfers (AXFR)
+
+A secondary name server at another provider keeps the zone resolving when the whole fleet is gone.
+The zone setting `dns_transfer_to` lists who may transfer it: addresses, or networks written as
+`address/prefix`, at most 16.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/settings/dns_transfer_to -H "Authorization: Bearer $TOKEN" \
+  -d '{"value": ["192.0.2.53", "2001:db8:53::/48"]}'
+# from 192.0.2.53, against any node's DNS listener:
+dig @ns1.example.net example.com AXFR
+```
+
+- Transfers are AXFR over TCP, on the DNS listener of every node (`--dns-listen`). A query from an
+  address not listed, for a zone with DNSSEC on (it is signed per query, there is nothing to hand
+  over) or of a class other than IN is answered `REFUSED`. There is no IXFR and no TSIG: the address
+  is the only check, so list the secondaries' own addresses rather than wide networks.
+- What is sent: the SOA, the zone's NS records, every record, and the SOA again. A proxied name
+  (of a zone that is not paused) is sent as the addresses of every edge node that is not an
+  accelerate node (TTL 300) in place of its A, AAAA and CNAME records: the origin stays hidden, and
+  a secondary cannot steer visitors, so it answers with all the nodes.
+- NOTIFY: about 2 seconds after the zone's serial changes, each node that is not an accelerate node
+  sends a NOTIFY (UDP, port 53) to every single address in `dns_transfer_to` (networks get none),
+  once, without waiting for an answer; the secondary then transfers the zone at once instead of at
+  its next refresh. It is always on: there is no flag for it.
+
+### DNS query counts
+
+```
+GET    /zones/{id}/dns_analytics          the queries the node answering this call answered for the zone
+```
+
+```json
+{ "total": 1520, "by_type": { "A": 900, "AAAA": 400, "HTTPS": 200, "MX": 20 }, "by_rcode": { "NOERROR": 1500, "NXDOMAIN": 20 } }
+```
+
+Every standard query of class IN for a name in the zone is counted, over UDP and TCP, by the type
+asked (`TYPE<n>` for types without a name here) and by the answer (`NOERROR`, `NXDOMAIN`, `REFUSED`,
+otherwise `RCODE<n>`; a name that does not exist counts as `NXDOMAIN` even where DNSSEC answers it
+with a minimal NSEC). Zone transfers are not counted. The counts are kept in this node's memory
+since it started, so they start again at zero after a restart and other nodes have their own; a zone
+nobody asked about answers `{"total": 0, "by_type": {}, "by_rcode": {}}`.
+
+### Cache
+
+```
+POST   /zones/{id}/purge_cache            {"purge_everything": true} | {"files": [url, …]} | {"prefixes": [url prefix, …]}
+                                          | {"hosts": [host, …]} | {"tags": [tag, …]}
+POST   /warp/purge_cache                  the same, for the edge's own /cdn-cgi/fucf-warp cache
+```
+
+- `files`, `prefixes`, `hosts` and `tags` can be given together; everything any of them names goes.
+  A body that names nothing (and no `purge_everything`) is refused. The answer is
+  `{"id": "<zone id>", "purged": <objects removed on this node>}`.
+- `files` are whole URLs with their query (`https://www.example.com/app.js?v=2`), `prefixes` the
+  start of URLs (`https://www.example.com/images/`); the scheme is ignored, so both the HTTP and the
+  HTTPS copy go.
+- `hosts`: everything of these host names (`www.example.com`; the zone's other names stay).
+- `tags`: what the origin tagged with one of these in a `Cache-Tag` response header (comma
+  separated, `Cache-Tag: product-1, listing`). Tags are compared exactly, case included. The header
+  is kept with the copy and never sent to visitors.
+
+A purge reaches every node through the configuration.
+
+More of the cache:
+
+- `stale-while-revalidate=N` in the origin's `Cache-Control` (N at most a day): for N seconds past
+  its freshness an expired copy is answered at once (`fcf-cache-status: UPDATING`) while one
+  background request fetches a new one. Range requests, and requests made while the background queue
+  is full, go to the origin as usual.
+- Cache rules decide what is cached (see [Rules](#rules)); their `ignore_query` keeps one copy per path.
+- Tiered cache: with the zone setting `cache_tier_node` naming a node, every other node fetches the
+  zone's GET and HEAD requests through that node (over HTTPS, the way a visitor would ask it), so
+  its cache serves the whole fleet and only it asks the origin; pick one close to the origin. While
+  that node has just failed, the origin is asked directly. The setting does nothing on the node it
+  names, nor when it names no node of the fleet (it is not checked when saved), nor for requests
+  that an origin rule or the record's `origin.node` already sends somewhere.
+
+#### Large objects in chunks
+
+With the zone setting `cache_chunking` at N bytes (524288 to 33554432; `0`, the default, is off), an
+answer the cache stores that is a `200` of announced length (`Content-Length`) of at least N bytes,
+sent without `Content-Encoding`, is kept in chunks of 512 KiB (524288 bytes) instead of as one copy:
+
+- Visitors get the same answers as from a whole copy: the whole object, single ranges (`206`),
+  `If-Range`, `304` to `If-None-Match` / `If-Modified-Since`, `HEAD`, `416`. A range request reads only
+  the chunks it covers.
+- The memory and disk tiers keep and drop chunks one by one like any other object, so a large object
+  does not have to fit in a tier whole (the disk tier takes no single object over an eighth of its
+  size). Node status counts chunks as objects.
+- A chunk that was dropped while the copy is fresh is fetched again by itself: one request to the
+  origin for the missing chunks, with `Range`, `If-Range` (the copy's strong `ETag`, else its
+  `Last-Modified`) and `Accept-Encoding: identity`. Its answer is used only if it is a `206` for exactly
+  those bytes of an object of the same length, `ETag` and `Last-Modified`
+  (`fcf-cache-status: MISS`). A `200` (the origin ignores ranges, or the object changed) is used as the
+  answer and stored whole this once; any other answer drops the copy and the request goes to the
+  origin as it would without chunks. A copy with no validator (or only a weak `ETag`) is fetched again
+  whole when a chunk is missing.
+- Chunks of two versions are never served together: every fill is marked, and a chunk is only used
+  with the copy it was cut for.
+- An expired copy is answered stale (`stale-while-revalidate`, `UPDATING`; the origin failing,
+  `STALE`) only when every chunk the request needs is still there; it is not revalidated with a
+  conditional request but fetched again whole.
+- Purges by URL, prefix, host, tag or everything take the chunks with the copy; `purged` counts the
+  object once.
+- Turning the setting off makes copies kept in chunks misses; they are replaced by whole ones.
+
+What has not changed: no object over 32 MiB is cached; the origin's answer is read whole before the
+visitor gets its first byte (it is cut into chunks as it is read); answers without `Content-Length`
+are kept whole; a range request for an object that is not cached still goes to the origin as it is,
+and its answer is not kept.
+
+#### Cache Reserve
+
+```
+GET    /zones/{id}/cache/cache_reserve    {"id": "cache_reserve", "value": "off", "modified_on": …, "editable": true}
+PATCH  /zones/{id}/cache/cache_reserve    {"value": "on"} | {"value": "off"}
+```
+
+The zone setting `cache_reserve` (also at `/zones/{id}/settings/cache_reserve`; Cloudflare's path
+and answer shape; tokens need Zone Settings Read / Write) puts a third tier below memory and disk on
+the nodes that have one. A node has one when it is started with `--cache-reserve-dir` (it needs the
+disk tier and may be on another disk; give it a directory of its own, other than the disk tier's: `.c`,
+`.k` and `.tmp` files there that are not cache files are deleted); without it the setting does nothing there.
+
+- What the disk tier evicts of a zone with the setting `on` is moved into the reserve's directory
+  instead of being deleted. A request that misses memory and disk is answered from there and the
+  object is put back on disk and in memory; `fcf-cache-status` is what it would be for any cached
+  copy (`HIT` when fresh; an expired one is revalidated or served stale by the usual rules).
+- Only what the cache stored at all gets there: the same key (compression and cache rule parts
+  included), the same headers, tags and freshness. A copy kept in chunks moves chunk by chunk.
+- Like Cloudflare's, only objects fresh for at least 10 hours are taken (the origin's or the cache
+  rule's TTL). Cloudflare also asks for a `Content-Length`; the cache knows the length of everything it
+  stores, so that is not checked. Objects past serving stale (24 hours after expiry) without an `ETag`
+  or `Last-Modified` are not taken either: they could only be fetched again.
+- Caps, per node: `--cache-reserve-mb` (total, default 10240), `--cache-reserve-max-object-mb`
+  (default 32; nothing over 32 MiB is cached anyway) and `--cache-reserve-days` (default 30, as
+  Cloudflare's retention: an object not used for that many days goes). When it is full, the least
+  recently used go first. It is kept over restarts: its files say what they are, and their
+  modification time when they were last used.
+- Every purge (by URL, prefix, host, tag, everything, and a node's "empty the cache") removes the
+  matching objects from the reserve too, chunks included, whether the zone has it on or not. Unlike
+  Cloudflare's, a purge by tag, host, prefix or everything deletes them at once.
+- Turning the setting off stops writing and reading; what is kept stays until it ages out, is
+  pushed out or is purged. There is no `cache_reserve_clear`: purge everything instead.
+- Moving objects in is done in the background; when too many wait, evicted objects are simply
+  deleted. Each node's `status` in `GET /fleet` shows `cache_reserve` (`bytes`, `objects`,
+  `max_bytes`), `null` without one.
+
+#### Compression
+
+The edge compresses text answers (`text/*`, JSON, JavaScript, XML, SVG, WASM and the like) of 1 KiB
+to 8 MiB with a known length on the way out, when the visitor's `Accept-Encoding` takes one of
+`br` (brotli, quality 4), `zstd` (level 3) or `gzip` (level 5). The order is fixed, whatever the
+q-values above zero say: brotli, then zstd, then gzip, so a browser that sends
+`gzip, deflate, br, zstd` keeps getting brotli; `zstd` is used for clients that take it but not
+brotli. A coding with `q=0` is never used. Answers already compressed by the origin, ranges, non-`200`
+answers and `Cache-Control: no-transform` are left alone; the answer gets `Vary: accept-encoding` and
+a strong `ETag` becomes weak. Nothing to configure.
+
+The visitor's `Accept-Encoding` goes to the origin as it is, so an origin may answer compressed
+itself. The cache keeps such a copy under the codings the visitor takes, out of `br`, `gzip` and
+`zstd` (by q-value, as above), and only ever serves it to visitors that take exactly the same set:
+a visitor without `zstd` never gets the copy an origin compressed with zstd for another one. A
+compressed answer in a coding the visitor did not take (zstd or deflate to a client that did not
+ask for it, several codings, or anything to a client that sent no `Accept-Encoding`) is passed on as
+it came but not stored. An uncompressed answer is kept once for every client, as before.
+
+Pages that get the challenge script put in (zone setting `challenge_script`) may come from the
+origin as gzip, deflate, brotli or zstd; a zstd page with a window over 8 MiB is passed on as it is.
+
+### Origins: health checks, weights and session affinity
+
+```
+GET    /zones/{id}/origins/health         what this node's checks say about the zone's origins
+```
+
+```json
+[{ "name": "app.example.com", "address": "192.0.2.10", "healthy": false, "failures": 2,
+   "checked_at": "2026-11-28T12:00:00.000000Z", "detail": "HTTP 503" }]
+```
+
+- With `origin_check_path` set, every node asks each address of the zone's proxied A and AAAA
+  records (wildcard names aside) for that path every `origin_check_interval` seconds: a GET for that
+  name, reaching the address the way a request for the name would (the record's origin options, the
+  zone's origin rules and SSL mode), with a 5 second timeout and the User-Agent
+  `fucf-health/<version>`. Addresses an origin rule sends elsewhere, and paused zones, are not asked.
+- A 2xx or 3xx status passes. After two failures in a row (no answer in time, an error, any other
+  status) the address goes last for that name; one pass brings it back. `failures` counts the
+  failures in a row, `detail` says what the last check got (`HTTP 200`, or why there was no answer),
+  `checked_at` is empty until a first check is done. An empty array: nothing is checked.
+- The answer is the checks of the node that answers the call: each node checks for itself, since
+  what it can reach is what it sends requests to.
+- A name with several proxied addresses takes them in turn by their `origin.weight` (1 when not
+  given: weights 3 and 1 give the first address three requests of every four). With the zone
+  setting `session_affinity`, the turn comes from the visitor's address, so the same visitor starts
+  with the same origin address while the name's addresses stay the same. Addresses that fail their
+  check, or refused a connection in the last 10 seconds, go last either way; only addresses reached
+  the same way (the same origin options, the weight aside) stand in for each other.
+
+### Certificates
+
+```
+GET    /zones/{id}/ssl/certificate_packs
+POST   /zones/{id}/ssl/certificate_packs           {"hosts": [], "validation_method": "auto|dns|tls-alpn|http"}
+GET    /zones/{id}/ssl/certificate_packs/{id}
+PATCH  /zones/{id}/ssl/certificate_packs/{id}      try again now
+DELETE /zones/{id}/ssl/certificate_packs/{id}
+CRUD   /zones/{id}/custom_certificates             {"certificate": PEM, "private_key": PEM, "hosts": []}
+```
+
+Without `hosts`, a certificate is for the apex and its wildcard. A pack answers `status`
+(`pending`, `active`, `failed`), `error`, `issued_on`, `expires_on`, `attempts`, `next_attempt`, and,
+when the edge has a `--cname-base`, `dns_delegation`: the CNAME records a zone hosted elsewhere adds
+once so that DNS-01 can be answered here. Private keys are never answered.
+
+#### Visitor client certificates (mTLS)
+
+A node started with `--mtls-ca <file>` (`FUCF_MTLS_CA`: one or more PEM CA certificates) asks every
+visitor on its HTTPS and HTTP/3 listeners for a client certificate signed by one of them. It does not
+require one: a visitor without a certificate goes on as before. A certificate that does not verify
+(another CA, expired, not made for client authentication) fails the TLS handshake, for any host of
+that node. Without the flag, nothing is asked and TLS is as before. Every node that serves such a zone
+should have the same CA file.
+
+A zone with the setting `mtls` at `on` answers 403 to every request without a verified certificate,
+before its `/cdn-cgi/` paths, rules and origin. Plain HTTP, the HTTP/3 front (`--h3-front-listen`) and any
+other way in that cannot see a verified certificate count as without one, so on a node without
+`--mtls-ca` such a zone refuses everyone. The panel's own host and the answers to the fleet's ACME
+HTTP-01 challenges are not affected. Rules can test `cf.tls_client_auth.cert_verified` (also
+`fcf.client_cert_verified`) whatever the setting, and `/cdn-cgi/fucf-trace` shows
+`client_cert=verified` or `client_cert=none`.
+
+The CA is the node's, not the zone's: a certificate it signed passes every zone with `mtls` on.
+
+#### Origin CA
+
+```
+GET    /zones/{id}/origin_ca          {"present": false}, or {"present": true, "certificate": PEM, "common_name",
+                                      "created_on", "expires_on"}; never the CA's private key
+POST   /zones/{id}/origin_ca          make the zone's CA (409 if it has one already)
+DELETE /zones/{id}/origin_ca          remove it with its key; certificates it signed no longer chain to a new one
+POST   /zones/{id}/origin_ca/sign     {"hostnames": [...], "days": 365}: sign a certificate for the origin
+```
+
+A zone can have its own private CA that signs certificates for its origin servers, so an origin can
+serve HTTPS without a public CA. The CA is valid for 20 years, is constrained to the zone's names and
+signs server certificates only (extended key usage `serverAuth`), so its certificates do not pass as
+[visitor client certificates](#visitor-client-certificates-mtls). Its private key is kept with the zone,
+like a DKIM key, so any node can sign; no answer ever holds it. There is one CA per zone: to rotate it,
+`DELETE` it and `POST` a new one.
+
+Signing takes `hostnames` (or `names`): 1 to 50 names, each the zone itself or a name below it, a
+wildcard only as a leading `*.`, no IP addresses; and `days` (or `requested_validity`, required): 1 to
+5475. A certificate that would outlive the CA is refused. The answer holds `certificate`,
+`private_key` (made for this certificate and kept nowhere: it is shown this once), `ca_certificate`,
+`hostnames`, `requested_validity` and `expires_on`. An origin serving such a certificate works with
+`ssl` at `full`; `strict` checks against the public CAs only and refuses it.
+
+```sh
+curl -s -X POST $BASE/zones/$ZONE/origin_ca -H "Authorization: Bearer $TOKEN"
+curl -s -X POST $BASE/zones/$ZONE/origin_ca/sign -H "Authorization: Bearer $TOKEN" \
+  -d '{"hostnames": ["example.com", "*.example.com"], "days": 365}'
+```
+
+#### Custom hostnames (SSL for SaaS)
+
+```
+GET    /zones/{id}/custom_hostnames
+POST   /zones/{id}/custom_hostnames          {"hostname": "shop.example.net", "custom_origin_server": "app.example.com"}
+GET    /zones/{id}/custom_hostnames/{id}
+PATCH  /zones/{id}/custom_hostnames/{id}     {"custom_origin_server": ...}: the only thing that changes
+DELETE /zones/{id}/custom_hostnames/{id}
+```
+
+A custom hostname is a name that belongs to somebody else (a customer of a SaaS that runs on this
+zone) served as this zone, with a certificate the fleet obtains for it. Requests for it go through the
+zone's own pipeline: its firewall, rules, cache and settings apply, `http.host` is the
+custom hostname, and cache entries are kept per host name. They reach the origin of
+`custom_origin_server`, a host of the zone with a proxied record (empty: the zone apex), with the
+custom hostname as `Host`. The token permission is `SSL and Certificates Read` / `Write`.
+
+`hostname` is lowercased and stored without a trailing dot. It is refused (400) when it is not a public
+DNS name a CA could certify: empty, longer than 253 characters, an IP address, a wildcard, non-ASCII
+(use the `xn--` form), a reserved or private name (`.test`, `.local`, a single label, ...). It is refused
+(409) when it is a zone of this fleet, a name below one or above one, whoever owns that zone; when it
+is already a custom hostname of any zone; or when it is a name the fleet keeps for itself. It cannot be
+renamed: delete it and create the new name. A zone has at most 100. Certificate-only zones have none,
+and a zone whose DNS is hosted elsewhere has none unless the fleet has a `--cname-base` (see below).
+
+Everything else in the answer is the server's and is ignored in a request body:
+
+| Field | Meaning |
+|-------|---------|
+| `status` | `pending`, `active` or `failed` |
+| `verify_txt` | a random label made for this custom hostname; part of its DCV delegation |
+| `dcv_delegation` | `{"type": "CNAME", "name": "_acme-challenge.<hostname>", "content": "_acme-challenge.<verify_txt>.<zone>"}` (zone hosted elsewhere: `_acme-challenge.<verify_txt>.<zone>.<cname base>`); `null` when the fleet could not answer it |
+| `cname_target` | where the owner points the name itself (`custom_origin_server`, or the zone) |
+| `seen_at` | when a visitor first asked for it |
+| `error`, `attempts`, `last_attempt`, `next_attempt` | the last failure and when the next order may start |
+| `issued_on`, `expires_on`, `certificate` | the certificate in use; its private key is never answered |
+
+The name's owner adds two records at their DNS: the name itself as a CNAME to `cname_target` (or an
+address of the fleet), and `dcv_delegation`. The second one is the proof. The fleet makes no DNS
+lookups of its own, and it cannot see other people's DNS; it orders the certificate with a DNS-01
+challenge whose answer it publishes only at the delegation target of this one custom hostname. The CA
+follows the owner's CNAME, so it validates only when the owner pointed the delegation at this zone's
+custom hostname. HTTP-01 and TLS-ALPN-01 are never used for custom hostnames: they would only show that
+the name reaches some node of the fleet, which is just as true when it points at another user's zone.
+Authorizations the CA remembers from an earlier order are withdrawn, and the attempt fails, so that a
+name proven for one zone never hands its certificate to another one.
+
+Status changes:
+
+- `pending`: created. Nothing is ordered until a visitor asks for it (a TLS handshake with its server
+  name, or an HTTP request with its Host, at any node but an accelerate one), which shows that the
+  name points here. A name that is not a created custom hostname never leads to an order, and never
+  writes anything.
+- `pending` or `failed` → `active`: the CA validated the delegation and issued. The name is served from
+  then on.
+- `pending` or `failed` → `failed`: the order failed (for example, no delegation yet); `error` says why.
+  It is tried again after 10 minutes, doubling up to a day. A `failed` custom hostname is not served.
+- `active`: renewed in the last third of the certificate's lifetime, whether or not anybody visits. A
+  failed renewal keeps the certificate and the status, with the reason in `error`.
+
+Orders are limited to 10 per zone and 30 for the whole fleet per hour (renewals included), and to 3
+per pass (every minute and on every configuration change), one after the other, on the node holding
+the fleet's ACME lease. When two nodes accept the same name for two zones at the same moment, the
+older custom hostname keeps it on every node and the other one is neither served nor ordered. A zone created later at or above the name takes it over: the custom hostname is then
+neither served nor renewed. Deleting a custom hostname, or its zone, deletes its certificate.
+
+```sh
+curl -s -X POST $BASE/zones/$ZONE/custom_hostnames -H "Authorization: Bearer $TOKEN" \
+  -d '{"hostname": "shop.example.net", "custom_origin_server": "app.example.com"}'
+# answer: "dcv_delegation": {"type": "CNAME", "name": "_acme-challenge.shop.example.net",
+#                            "content": "_acme-challenge.0f3c...e9.example.com"}
+```
+
+#### Key exchange
+
+Every TLS configuration of the process (the HTTPS and HTTP/3 listeners, origin pulls, ACME and the
+outbound probes) is built from one crypto provider, aws-lc-rs. Next to `X25519`, `secp256r1` and
+`secp384r1` it offers the post-quantum hybrid `X25519MLKEM768`. In TLS 1.3 the edge takes the group
+the visitor's client prefers, so a browser that offers the hybrid gets it, and TLS 1.2 or a client
+without it gets `X25519`; nothing to configure. Origin pulls offer the hybrid first, with a plain
+`X25519` share alongside, so an origin without it costs no extra round trip.
+`/cdn-cgi/fucf-trace` names the group of the connection as `kex=` (for example
+`kex=X25519MLKEM768`); it is empty over plain HTTP and HTTP/3.
+
+#### 0-RTT (early data)
+
+Not offered, on HTTPS nor HTTP/3, and there is no switch for it. Session tickets are the fleet's
+stateless ones (a visitor resumes on any node), and rustls only accepts early data with stateful,
+single-use resumption, as a guard against replays. Over TCP the TLS layer also hands the connection
+to HTTP only once the whole handshake is done and never reads early data out, so accepting it would
+lose the request, and reading it after the handshake would save no round trip. Doing it soundly
+means driving the handshake ourselves. Until then the tickets the edge hands out do not allow early
+data, so clients resume with a normal 1-RTT handshake.
+
+### Rules
+
+All rule lists take an `expression` (empty matches every request), `description`, `enabled` (true)
+and, where it applies, `priority` (lower first).
+
+```
+CRUD   /zones/{id}/firewall/rules         {"expression", "action", "priority", "enabled", "description"}
+CRUD   /zones/{id}/rate_limits            {"expression", "threshold", "period", "mitigation_timeout", "action",
+                                           "characteristics", "status_codes", "enabled"}
+CRUD   /zones/{id}/redirect_rules         {"expression", "target_url", "status_code", "preserve_query_string", "priority"}
+CRUD   /zones/{id}/transform_rules        {"expression", "rewrite_path", "set_request_headers", "remove_request_headers",
+                                           "set_response_headers", "remove_response_headers", "priority"}
+CRUD   /zones/{id}/cache_rules            {"expression", "cache", "edge_ttl", "ignore_query", "cache_key_headers",
+                                           "cache_key_cookies", "priority"}
+CRUD   /zones/{id}/origin_rules           {"expression", "origin_host", "origin_node", "origin_port", "origin_scheme",
+                                           "host_header", "sni", "priority"}
+CRUD   /zones/{id}/snippets               {"name", "expression", "script", "on_error", "priority"}: see [Snippets](#snippets)
+```
+
+| List | Fields |
+| --- | --- |
+| firewall rules | `action`: `block`, `js_challenge`, `managed_challenge`, `log`, `skip`. Rules kept by the automatic firewall carry `managed_by`. |
+| rate limits | `threshold` (≥ 1) requests per client per `period` (1 to 86400 s); `mitigation_timeout` 0 to 86400 s; `action`: `block` (default), `log`; `characteristics` and `status_codes`: see below |
+| redirect rules | `target_url`: an `http(s)://` URL or a path; `status_code`: 301, 302 (default), 303, 307, 308 |
+| transform rules | at least one action; `rewrite_path` starts with `/` and has no query; `host`, `content-length`, `transfer-encoding`, `connection` and `upgrade` cannot be set or removed. Every matching rule applies. |
+| cache rules | `cache`: `true` caches whatever the file type, `false` never caches; `edge_ttl` 1 to 31536000 s; `ignore_query`: `true` keys the cache on the path alone, one copy whatever the query string (the origin still gets the query of the request that fetches it); `cache_key_headers` / `cache_key_cookies`: one copy per value of these request headers / cookies (see below). The first matching rule wins. |
+| origin rules | at least one of the overrides; `origin_scheme`: `http`, `https`; `origin_node`: an edge node to go through |
+
+A rate limit's clients:
+
+- `characteristics` (at most 4) say what tells one client from another: `ip` (alone when none is
+  given), `asn`, `country`, `host`, `path`, `header:NAME`, `cookie:NAME` (names of letters, digits,
+  `-` and `_`, at most 64). They are taken case-insensitively and kept in lower case, cookie names
+  with their case. Several make one key: `["ip", "path"]` counts each address on each path apart.
+  A request without the header or cookie counts under an empty value, so all such requests share
+  one count; add `ip` to keep them apart. `asn` and `country` need the GeoIP databases.
+- `status_codes` (at most 20, 100 to 599, as numbers or strings): only requests answered with one of
+  these count (`[401, 403]` against password guessing). They are counted once the answer is there,
+  so the client that goes over is stopped from its next request on. Empty: every matching request.
+- Counting is per node, with an approximate share of the other nodes' counts weighed in (see below).
+  A client that one node holds back for 10 seconds or more is held back by the other nodes too, once
+  they hear of it with the reports.
+- Through the Rulesets API these are the `characteristics` and `counting_expression` of
+  `http_ratelimit`: see [Rulesets](#rulesets). A cache rule's `ignore_query` is not shown there, and a
+  change of the rule through its phase leaves it as it is.
+
+Across the fleet a rate limit is approximate, not exact. With the reports the nodes send each other
+anyway (every 15 to 60 seconds), each node tells the others its hottest counts: the clients whose
+count in the current window passed half of the rule's `threshold`, at most 64 of them, each with
+the end of the window it was counted in. A request is then judged by its count on the node that
+serves it plus half the sum of the other nodes' counts for the same rule and client. A client
+spread evenly over N nodes is then held back after about N/2 times its limit (4/3 of it on two
+nodes) instead of N times, report lag aside.
+
+- A node's count stops weighing in when its window ends; a node that tells the same client again
+  in the same window replaces its count (a report that comes twice adds nothing), and a node never
+  counts its own reports, which come back through the peers.
+- It can let through more than the limit (a client under half of it on every node is never told,
+  and reports lag) and, briefly, hold back a client a little early (the nodes' windows do not line
+  up). For a hard limit, send the clients to one node.
+- Memory is bounded: a node keeps at most 1024 of its own hot counts and 4096 clients of the
+  others; clients whose key is longer than 512 bytes are counted on their node only.
+- The key that is sent is what the rule tells clients apart by: visitor addresses, header and
+  cookie values. It travels only inside the fleet's own authenticated report channel (`rate` in the
+  reports of the `reports` sync domain) and is never logged. A node of an earlier build ignores it,
+  so a fleet in the middle of a rolling upgrade counts as before on the nodes not yet upgraded.
+
+```sh
+curl -s -X POST $BASE/zones/$ZONE/rate_limits -H "Authorization: Bearer $TOKEN" -d '{
+  "expression": "http.request.uri.path eq \"/login\"", "threshold": 5, "period": 60,
+  "mitigation_timeout": 600, "characteristics": ["ip"], "status_codes": [401, 403]
+}'
+curl -s -X POST $BASE/zones/$ZONE/firewall/rules -H "Authorization: Bearer $TOKEN" -d '{
+  "expression": "http.request.uri.path contains \"/admin\" and not ip.src in {198.51.100.0/24}",
+  "action": "managed_challenge", "priority": 10, "description": "admin pages"
+}'
+curl -s -X POST $BASE/zones/$ZONE/redirect_rules -H "Authorization: Bearer $TOKEN" -d '{
+  "expression": "http.host eq \"old.example.com\"", "target_url": "https://www.example.com/", "status_code": 301,
+  "preserve_query_string": true
+}'
+```
+
+#### Custom cache keys
+
+By default a cached copy is keyed by scheme, host, path and query (without tracking parameters such
+as `utm_*`) and the compressions the client takes. A cache rule can add the values of some request
+headers and cookies, for an origin that answers differently by them (a language, a device class, an
+A/B variant held in a cookie): each value then gets a copy of its own.
+
+```sh
+curl -s -X POST $BASE/zones/$ZONE/cache_rules -H "Authorization: Bearer $TOKEN" -d '{
+  "expression": "starts_with(http.request.uri.path, \"/shop/\")", "cache": true, "edge_ttl": 600,
+  "cache_key_headers": ["Accept-Language"], "cache_key_cookies": ["variant"]
+}'
+```
+
+- At most 8 names in each list, none empty or longer than 64 characters. Header names may hold
+  letters, digits, `-` and `_` and are stored in lower case; cookie names may hold the token
+  characters of RFC 6265 (letters, digits and ``!#$%&'*+-.^_`|~``) and keep their case
+  (`Sess` and `sess` are two cookies). A name listed twice is refused.
+- A header or cookie the request does not carry counts as an empty value. A header sent more than
+  once counts as its values joined by commas; a cookie named more than once counts by its first
+  value. Control characters in values are dropped.
+- A key that grows past 2048 bytes this way is neither looked up nor stored: such a request goes to
+  the origin and is answered `fcf-cache-status: BYPASS`, so long header values cannot fill the
+  cache. Rules without these fields key exactly as before, with no length limit.
+- Purges find every copy: by URL or prefix they match the URL, whatever the header and cookie values.
+- An origin's `Vary` may name `Accept-Encoding` and the headers in `cache_key_headers`, which the
+  key already holds; a `Vary` on anything else (`Cookie` and `*` included) still keeps the response
+  out of the cache. Each name multiplies the copies kept of every matching URL, so name only what
+  the origin really varies on.
+
+### Rulesets
+
+The same rules as Cloudflare rulesets, for Terraform's `cloudflare_ruleset`, cf-terraforming and
+scripts written for Cloudflare. Nothing is stored twice: each phase's entrypoint ruleset is a view of
+one of the lists above, its id is derived from the zone and the phase (the same on every node, for
+good), and a rule's id is the id of the object behind it.
+
+```
+GET    /zones/{id}/rulesets                                   the phases that have rules (without the rules)
+POST   /zones/{id}/rulesets                                   {"phase", "kind": "zone", "name", "rules": [...]}: a phase without rules yet
+GET    /zones/{id}/rulesets/phases/{phase}/entrypoint         one phase (an empty one answers with no rules)
+PUT    /zones/{id}/rulesets/phases/{phase}/entrypoint         {"rules": [...]}: the phase becomes these rules, in this order
+GET    /zones/{id}/rulesets/{ruleset_id}
+PUT    /zones/{id}/rulesets/{ruleset_id}                      as the entrypoint PUT
+DELETE /zones/{id}/rulesets/{ruleset_id}                      the phase loses all its rules
+POST   /zones/{id}/rulesets/{ruleset_id}/rules                one rule, last unless "position" says otherwise
+PATCH  /zones/{id}/rulesets/{ruleset_id}/rules/{rule_id}      the top-level fields given change, the rest stays
+DELETE /zones/{id}/rulesets/{ruleset_id}/rules/{rule_id}
+```
+
+Changes answer with the whole ruleset. In a PATCH, an `action_parameters` given replaces the old one
+whole, and a new `action` starts without the old action's parameters. `position` is `{"before": id}` (`""` for the top), `{"after": id}`
+(`""` for the bottom) or `{"index": n}` (from 1).
+
+| Phase | List | Actions and parameters |
+| --- | --- | --- |
+| `http_request_firewall_custom` | firewall rules | `block`, `js_challenge`, `managed_challenge`, `log`, `skip` |
+| `http_ratelimit` | rate limits | `block`, `log`; `ratelimit`: `requests_per_period`, `period`, `mitigation_timeout`, `characteristics`, `counting_expression` (see below) |
+| `http_request_dynamic_redirect` | redirect rules | `redirect`; `action_parameters.from_value`: `target_url.value`, `status_code` (required), `preserve_query_string` |
+| `http_request_transform` | transform rules (path) | `rewrite`; `action_parameters.uri.path.value` |
+| `http_request_late_transform` | transform rules (request headers) | `rewrite`; `action_parameters.headers.{name}`: `{"operation": "set", "value"}` or `{"operation": "remove"}` |
+| `http_response_headers_transform` | transform rules (response headers) | as above |
+| `http_request_cache_settings` | cache rules | `set_cache_settings`; `action_parameters.cache` (required), `edge_ttl`: `{"mode": "override_origin", "default"}` or `{"mode": "respect_origin"}`, `cache_key.custom_key`: `header.include`, `cookie.include` (`check_presence` only empty) |
+| `http_request_origin` | origin rules | `route`; `action_parameters`: `host_header`, `origin.host`, `origin.port`, `sni.value` |
+
+- Whatever a rule says that this server cannot do is refused with a 400 that names the field
+  (`rules[2].action_parameters.uri.query is not supported by this server`), never dropped. A PUT
+  either lands whole or not at all.
+- An expression of `true` is every request (stored as an empty expression, shown as `true`).
+- A rate limit's `characteristics` must hold `cf.colo.id` (requests are counted on each node) and
+  may add `ip.src` (the default), `ip.src.asnum`, `ip.geoip.country`, `http.host`,
+  `http.request.uri.path`, `http.request.headers["name"]` and `http.request.cookies["name"]`, at most
+  four besides `cf.colo.id`; they are the rate limit's own `characteristics` (`ip`, `asn`, `country`,
+  `host`, `path`, `header:NAME`, `cookie:NAME`). `counting_expression` can only be the rule's own
+  expression and the response code, `<expression> and http.response.code in {401 403}` (bracketed
+  when the expression has an `or` or `xor`; the code alone for a rule of every request); it becomes
+  `status_codes`. `requests_to_origin` is refused.
+- A `skip` here skips the remaining custom rules, API Shield's actions, the security level, rate limits and the managed rules,
+  so its `action_parameters` must say at least `"ruleset": "current"`, `"phases": ["http_ratelimit",
+  "http_request_firewall_managed"]` and `"products": ["securityLevel"]` (or be left out). A narrower
+  skip is refused rather than widened.
+- A transform rule with a path, request headers and response headers shows in all three transform
+  phases. A change through one phase touches only its part; the expression, description and
+  `enabled` are shared, so changing them through one phase is refused while the rule is in others
+  (change them with `/transform_rules`). Reordering one phase can change the order of a shared rule
+  in the others, since the rule has one priority.
+- Rate limits run in the order they were made: new ones can be added last, reordering is refused.
+- The automatic firewall's rules are not shown and never replaced. An origin rule's `origin_node` and
+  `origin_scheme` have no Cloudflare words: they are not shown and stay as they are.
+- The ruleset's `name` and `description` are accepted and not kept (every entrypoint is `default`);
+  `version` is always `"1"`, and a rule's `ref` is its id.
+- Tokens: a path that names a phase (by name or by ruleset id) needs that phase's permission
+  (Firewall Services for the first two, then Dynamic Redirect, Transform Rules, Cache Rules, Origin
+  Rules); the list and `POST /rulesets` need Firewall Services, and the POST also the phase's own.
+
+```sh
+curl -s -X PUT $BASE/zones/$ZONE/rulesets/phases/http_request_late_transform/entrypoint \
+  -H "Authorization: Bearer $TOKEN" -d '{
+  "rules": [{
+    "expression": "starts_with(http.request.uri.path, \"/api/\")", "action": "rewrite",
+    "action_parameters": { "headers": { "x-from-edge": { "operation": "set", "value": "1" } } }
+  }]
+}'
+```
+
+### IP lists
+
+Named lists of addresses and networks for the whole account, used in the rules of any zone as
+`ip.src in $name`, as Cloudflare's account lists (also under `/accounts/{account id}/rules/lists…`).
+
+```
+GET    /rules/lists                                   every list, by name
+POST   /rules/lists                                   {"name", "description", "kind": "ip"}
+GET    /rules/lists/{list_id}
+PUT    /rules/lists/{list_id}                         {"name", "description"}: what is given changes (PATCH too)
+DELETE /rules/lists/{list_id}                         refused (409) while a rule uses the list
+GET    /rules/lists/{list_id}/items?search=           every item; search: in the address or the comment
+POST   /rules/lists/{list_id}/items                   [{"ip", "comment"}, …]: added
+PUT    /rules/lists/{list_id}/items                   [{"ip", "comment"}, …]: the list holds exactly these afterwards
+DELETE /rules/lists/{list_id}/items                   {"items": [{"id"}, …]}
+GET    /rules/lists/{list_id}/items/{item_id}
+GET    /rules/lists/bulk_operations/{operation_id}    {"id", "status": "completed", "completed"}
+```
+
+A list answers `id`, `name`, `description`, `kind` (`ip`), `num_items`, `num_referencing_filters` (the
+rules that use it, in every zone), `created_on`, `modified_on`; an item `id`, `ip`, `comment` (when
+there is one), `created_on`, `modified_on`. The three item changes answer `{"operation_id"}`, as on
+Cloudflare; here the change is done by then, and polling `bulk_operations` says `completed`.
+
+- `name`: lowercase letters, digits and `_`, 1 to 50 of them, unique. Only `kind` `ip` is kept:
+  hostname, ASN and redirect lists are refused.
+- `ip`: one IPv4 or IPv6 address, or a network in CIDR form. A network is written with its host bits
+  clear (`192.0.2.0/24`, not `192.0.2.1/24`: refused, the message says which network was meant); an
+  address is kept without its `/32` or `/128`; IPv6 is kept in its short lowercase form; IPv4-mapped
+  IPv6 addresses (`::ffff:192.0.2.1`) are refused: write them as IPv4. A visitor coming over an
+  IPv4-mapped address is matched as IPv4.
+- At most 100 lists and 10000 items a list; `description` and `comment` at most 500 characters.
+- A body that names an address twice is refused. `POST` of an address the list has already keeps its
+  item (and id); a `comment` given replaces the old one. `PUT` keeps the ids of the addresses that
+  stay. A `DELETE` naming an id the list does not have is refused whole. Each change lands whole or
+  not at all.
+- Rules name lists, so a list a rule uses (enabled or not, in any zone) can be neither deleted nor
+  renamed (`409`, naming the rules); change those rules first. A rule naming a list that does not
+  exist is refused (`400`). Should a name still have no list behind it (a peer that has not caught up),
+  `ip.src in $name` matches no address, so `not ip.src in $name` matches every one.
+- A change to a list reaches the rules that use it at once: they are compiled again with the new
+  addresses.
+
+```sh
+L=$(curl -s -X POST $BASE/rules/lists -H "Authorization: Bearer $TOKEN" \
+  -d '{"name": "office", "kind": "ip", "description": "office networks"}' | jq -r .result.id)
+curl -s -X POST $BASE/rules/lists/$L/items -H "Authorization: Bearer $TOKEN" \
+  -d '[{"ip": "198.51.100.0/24", "comment": "head office"}, {"ip": "2001:db8:10::/48"}]'
+curl -s -X POST $BASE/zones/$ZONE/firewall/rules -H "Authorization: Bearer $TOKEN" -d '{
+  "expression": "http.request.uri.path contains \"/admin\" and not ip.src in $office",
+  "action": "block", "description": "admin only from the office"
+}'
+curl -s -X DELETE $BASE/rules/lists/$L/items -H "Authorization: Bearer $TOKEN" \
+  -d '{"items": [{"id": "<item id>"}]}'
+```
+
+### Security events
+
+```
+GET    /zones/{id}/security/events?limit=100      newest first (at most 5000), from the whole fleet
+GET    /steering/test?ip=&ua=                     where an address is placed, and its threat score
+```
+
+### Page Shield
+
+Page Shield lists the scripts that the zone's pages load. When it is on, every `text/html` answer of
+the zone (whatever its status) carries a Content Security Policy that reports each script the
+browser loads. By default the policy is report-only, so nothing is blocked. Browsers post their
+reports to the zone's own host, and the edge keeps one row per script.
+
+```
+GET    /zones/{id}/page_shield                    {"enabled", "mode", "policy", "alerts",
+                                                   "header", "effective_policy", "report_uri"}
+PATCH  /zones/{id}/page_shield  PUT              the fields given change; answers as GET
+GET    /zones/{id}/page_shield/scripts            [{"id", "url", "host", "added_at", "first_seen_at",
+                                                   "last_seen_at", "count"}], paged (per_page 100)
+GET    /zones/{id}/page_shield/scripts/{id}       one of them
+POST   https://{zone host}/cdn-cgi/script_monitor/report    where browsers send reports (not an API path)
+```
+
+| Field | Values (default first) |
+| --- | --- |
+| `enabled` | `false`, `true` |
+| `mode` | `report_only` (sends `Content-Security-Policy-Report-Only`) or `enforce` (sends `Content-Security-Policy`: the browser really blocks what the policy does not allow) |
+| `policy` | `""`, which means `script-src 'none'` (every script is reported), or your own policy, such as `script-src 'self' https://cdn.example.net`. It is printable ASCII only: no newlines, control characters or commas. It is at most 2048 bytes and 32 directives, and directive names are letters, digits and `-`. It must not contain `report-uri` or `report-to`, because the edge adds them. `enforce` needs a policy of your own, so that the default cannot block every script by mistake. `null` in a PATCH means `""`. |
+| `alerts` | `false`, `true`: a script seen for the first time raises the `new_script` alert, see [Alerts](#alerts) |
+
+Cloudflare's `use_cloudflare_reporting_endpoint` and `use_connection_url_path` are accepted and have
+no effect. Any other field is refused. The same value can also be written whole through
+`/zones/{id}/settings/page_shield`.
+
+The header. The edge sends `<policy>; report-uri /cdn-cgi/script_monitor/report`. Over HTTPS it
+also adds `; report-to fucf-page-shield` and a `Reporting-Endpoints:
+fucf-page-shield="/cdn-cgi/script_monitor/report"` header (`effective_policy` shows the HTTPS form).
+
+The origin's own headers:
+
+- An origin's own `Content-Security-Policy` or `Content-Security-Policy-Report-Only` is never
+  replaced or changed. Ours is one more header line, and browsers apply each policy they get on its
+  own.
+- When the origin sends its own `Reporting-Endpoints`, ours is left out, and `report-to` with it, so
+  that reports still arrive through `report-uri`.
+
+The report endpoint takes `application/csp-report` (CSP level 2: `{"csp-report": {"document-uri",
+"blocked-uri", "effective-directive" | "violated-directive", …}}`) and `application/reports+json`
+(the Reporting API: `[{"type": "csp-violation", "url", "body": {"documentURL", "blockedURL",
+"effectiveDirective", …}}]`). `application/json` is read by its shape. Since anybody can post to the
+endpoint, it takes little and keeps less:
+
+- Only `POST` is taken (405 otherwise). For a zone without Page Shield the endpoint answers 204
+  without reading the body.
+- A body is at most 64 KiB (413), in one of the types above (415), and readable JSON of the right
+  shape (400). Only the first 100 reports of a batch are read.
+- Each address may post at most 120 times a minute, counting an IPv6 /64 as one address (429).
+- Only violations of `script-src`, `script-src-elem` and `script-src-attr` count. They must be on a
+  page of the same host the report was posted to; reports about other pages are ignored. So are
+  `inline`, `eval` and anything that is not an `http` or `https` URL, and the edge's own scripts
+  under the host's `/cdn-cgi/`.
+- Of a script only `scheme://host[:port]/path` is kept. The query, the fragment and any user info
+  are dropped, the host is lowercased and the default port is dropped. URLs over 1024 bytes are not
+  kept.
+- A zone keeps at most 2000 scripts. A new script makes room by letting go of the one seen longest
+  ago. A script nobody has reported for 30 days is let go.
+- A good report is answered 204 with an empty body, even when nothing in it was kept.
+
+Where the list lives. Each node counts what its visitors report, in memory, and sends what changed
+with its next report to its peers, the way the analytics travel. Every node merges what it gets:
+the earliest first sight, the latest last sight, the counts added up. It saves the list to
+`page-shield.json` in its data directory every two minutes and at shutdown. The lists can lag a
+few minutes behind, and `count` is approximate: a node that cannot reach any peer keeps what it
+has for its next report, but a restart in between loses it. There is no DELETE, since it could
+only clear one node's copy. A deleted zone's scripts go at the next save.
+
+Token permissions: Page Shield Read for the GETs, Page Shield Write to change the settings. Panel
+users see the scripts of their own zones, as with any other zone path.
+
+`GET /zones/{id}/page_shield/scripts` takes these query parameters:
+
+- `host`: exact match.
+- `url`: a substring, case-insensitive.
+- `order_by`: `last_seen_at` (default), `first_seen_at`, `count` or `url`.
+- `direction`: `desc` (default) or `asc`.
+- `page` and `per_page`.
+
+Other parameters are refused. `added_at` is the same as `first_seen_at`.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/page_shield -H "Authorization: Bearer $TOKEN" \
+  -d '{"enabled": true, "alerts": true}'
+curl -s "$BASE/zones/$ZONE/page_shield/scripts?host=cdn.example.net&order_by=first_seen_at" -H "Authorization: Bearer $TOKEN"
+```
+
+### Leaked credential checks
+
+The rule field `cf.waf.credential_check.password_leaked` is true when the password of a login
+request is in a table of leaked password hashes that the operator gives each node. The edge does
+nothing with it by itself: the zone's own rules decide, such as a firewall rule that blocks or
+challenges, or a transform rule that adds a request header for the origin to act on (ask for a new
+password, say). Nothing is looked up on the network while a request waits.
+
+```
+GET    /zones/{id}/leaked-credential-checks       {"enabled", "paths", "username_fields",
+                                                   "password_fields", "table_entries"}
+POST   /zones/{id}/leaked-credential-checks  PATCH  the fields given change; answers as GET
+```
+
+| Field | Values (default first) |
+| --- | --- |
+| `enabled` | `false`, `true` |
+| `paths` | `[]` (every path), or up to 32 login paths such as `/login`, or prefixes ending in `*`: `/api/auth/*` covers `/api/auth` and everything under it, `/sign*` everything that starts so. Each starts with `/`, is at most 256 bytes, printable ASCII with no spaces, `?` or `#`. |
+| `username_fields` | `["username", "email", "user", "login"]`; up to 16 names of 1 to 64 printable characters. `[]`: a password field alone makes a login. |
+| `password_fields` | `["password", "pass", "passwd"]`; 1 to 16 names, as above |
+| `table_entries` | read only: the entries of the table of the node that answered, `null` when it has none |
+
+`null` for a list in a POST or PATCH puts its default back. Cloudflare's body is `{"enabled": true}`;
+the other fields are fucf's. Unknown fields are refused, and so is Cloudflare's
+`/leaked-credential-checks/detections` (custom detections are expressions there; here they are the
+field names above). The same value can also be written whole through
+`/zones/{id}/settings/leaked_credential_checks`.
+
+Which requests are checked: a `POST`, `PUT` or `PATCH` to one of `paths`, whose body the edge holds
+whole (at most 1 MiB, the security checks' buffer; a body still streaming is never read for this),
+that has a password field and, unless `username_fields` is empty, a username field, both non-empty:
+
+- `application/x-www-form-urlencoded`: the fields by name, `+` and percent escapes decoded;
+- JSON (`application/json`, `*/*+json`): the keys of the top-level object, or else of one object
+  nested in it (`{"user": {"email": "ann@example.com", "password": "…"}}`); the username and the
+  password are strings of the same object.
+
+Field names are compared without regard to case. Every password field of a request is looked up (an
+origin may read the first or the last of two), at most 8 of them, and none longer than 1024 bytes.
+Bodies with a `Content-Encoding` other than `identity`, multipart forms and other types are not
+checked. Paths are compared percent-decoded and without regard to case, with `\` read as `/`, empty
+and `.` segments dropped, `..` taking away the segment before it and `;params` cut from each segment,
+so `/%6Cogin/`, `//login` and `/login;jsessionid=1` are all `/login`.
+
+The table. A node started with `--leaked-passwords <file>` (`FUCF_LEAKED_PASSWORDS`) loads a file
+of SHA-1 hashes of leaked passwords, one per line in hexadecimal, either case:
+
+```
+# comments and empty lines are skipped
+5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8
+5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8:3861493
+5baa61e4c9b93f3f
+```
+
+A line is a whole hash (40 digits), optionally followed by `:count` as in the downloadable Pwned
+Passwords files of Have I Been Pwned (the count is not used), or its first 16 digits. Only those
+first 64 bits are kept, eight bytes an entry in one sorted array. Shorter prefixes (such as the five
+digits of k-anonymity range queries) are refused, because each would mark a millionth of all
+passwords as leaked, and so are other lengths, so that a file of NTLM hashes is not taken for SHA-1.
+A line, comments included, is at most 128 bytes. The file is at most 1 GiB and 10 million entries (80 MB of memory, twice that while a new table
+replaces the old one). The full Pwned Passwords list is far larger: use part of it, such as the
+lines with the highest counts.
+
+A file that is too large, has too many entries or has one line of another form is refused whole.
+At start, the node does not start; later, the table loaded before stays and the node logs a warning
+with the line number (never the line). The node looks at the file every minute and loads it again
+when its modification time or size changed. Every node needs its own copy: the table is not
+replicated. Without a table the field is always false.
+
+What is never kept: the password, its hash and the hash's prefix are not logged, traced, written to
+the request log or the security events, or kept with the request (only the boolean is). The decoded
+password is held only while it is hashed.
+
+Not supported: `cf.waf.credential_check.username_and_password_leaked`,
+`cf.waf.credential_check.username_leaked` and `cf.waf.credential_check.username_password_similar`.
+They need a table of username and password pairs (or of usernames), which no common public file
+provides; rules that use them are refused rather than never matching.
+
+Token permissions: Firewall Services Read for the GET, Firewall Services Write to change the
+settings (Cloudflare files this under Zone WAF).
+
+```sh
+curl -s -X POST $BASE/zones/$ZONE/leaked-credential-checks -H "Authorization: Bearer $TOKEN" \
+  -d '{"enabled": true, "paths": ["/login", "/api/auth/*"]}'
+curl -s -X POST $BASE/zones/$ZONE/firewall/rules -H "Authorization: Bearer $TOKEN" \
+  -d '{"expression": "cf.waf.credential_check.password_leaked", "action": "block"}'
+```
+
+### Signed URLs
+
+A link can carry a signature that makes it good for one path until a time its signer chose:
+`https://example.com/private/report.pdf?verify=<expiry>-<mac>`. The zone keeps the keys; the
+site's own code (or anyone it gave a key to) signs links with them, and the edge checks every
+request of the zone. Rules decide what an unsigned request gets, or a list of paths can require a
+signature outright.
+
+```
+GET    /zones/{id}/signed_urls                  {"param": "verify", "paths", "keys", "active_keys", "max_keys"}
+PATCH  /zones/{id}/signed_urls                  {"paths": [...]}: the paths that need a signature; answers as GET
+GET    /zones/{id}/signed_urls/keys             [{"id", "state", "created_on", "modified_on"}]
+POST   /zones/{id}/signed_urls/keys             {} or {"secret": "..."}: a new active key, answered with its secret
+GET    /zones/{id}/signed_urls/keys/{key_id}    one key, without its secret
+PATCH  /zones/{id}/signed_urls/keys/{key_id}    {"state": "active" | "retired"}
+DELETE /zones/{id}/signed_urls/keys/{key_id}
+```
+
+The signature. `verify=<expiry>-<mac>`, where:
+
+- `<expiry>` is the last second the link works, in unix seconds: decimal digits, no sign, no
+  leading zero, at most 12 digits. The link is valid while the time is at most `<expiry>`.
+- `<mac>` is HMAC-SHA256 of the message `<path>` + newline (`\n`, one byte 0x0a) + `<expiry>`,
+  written in base64url without padding (43 characters). The HMAC key is the secret text itself,
+  its bytes as given (not base64-decoded).
+- `<path>` is the path exactly as it is in the request line: still percent-encoded, without the
+  query string. A link signed for `/a%20b` works for `/a%20b`, not for `/a b` sent otherwise.
+  The newline keeps a path that ends in digits apart from the expiry.
+
+Other query parameters are not signed: anyone holding the link can add or change them. The
+host is not signed either: a link is good on every host name of the zone. One `verify` parameter
+is looked at; a request with two or more counts as unsigned. Parameter names and values are
+percent-decoded before they are read.
+
+Worked example (the secret is a test value, never use it): secret
+`test-only-signing-key-do-not-use-0001`, path `/private/report.pdf`, expiry `1893456000`
+(2030-01-01T00:00:00Z). The message is `/private/report.pdf\n1893456000` and the link is
+
+```
+https://example.com/private/report.pdf?verify=1893456000-_jkllIEX_fB_HYVqlXo8x7ekWozuCEwawX6W77W_l2Y
+```
+
+Signing in a shell (OpenSSL):
+
+```sh
+SECRET='test-only-signing-key-do-not-use-0001'
+path='/private/report.pdf'
+exp=$(( $(date +%s) + 3600 ))      # good for an hour
+mac=$(printf '%s\n%s' "$path" "$exp" | openssl dgst -sha256 -hmac "$SECRET" -binary | base64 | tr '+/' '-_' | tr -d '=\n')
+echo "https://example.com${path}?verify=${exp}-${mac}"
+```
+
+In JavaScript (browsers, Node 20+, Workers):
+
+```js
+async function signUrl(secret, url, expiry) {
+  const u = new URL(url);
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(`${u.pathname}\n${expiry}`)));
+  const b64url = btoa(String.fromCharCode(...mac)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  u.searchParams.set("verify", `${expiry}-${b64url}`);
+  return u.toString();
+}
+// signUrl(secret, "https://example.com/private/report.pdf", Math.floor(Date.now() / 1000) + 3600)
+```
+
+What the edge does with it, for every request of a zone that has keys or paths:
+
+- Rule fields: `fcf.signed_url.valid` is true for a signature made by an active key for this path
+  whose expiry has not passed; `fcf.signed_url.expired` is true for a signature made by an active
+  key for this path whose expiry has passed (a wrong or malformed signature is neither). For example,
+  a firewall rule `not fcf.signed_url.valid and starts_with(http.request.uri.path, "/private/")`
+  with the action `block`.
+- `paths`: a request for one of them without a valid signature is answered 403 ("this URL needs a
+  valid signature", or "this link has expired") before the zone's rules run, `skip` rules
+  included. The syntax is that of the leaked-credential `paths`: up to 32, each starting with `/`,
+  at most 256 bytes, exact (`/report.pdf`) or a prefix ending in `*` (`/private/*` covers
+  `/private` and everything under it); compared percent-decoded, without regard to case, with
+  empty, `.` and `..` segments resolved, so `/%70rivate/x` and `//private/x` are covered too (the
+  signature still has to be for the path as sent). A zone with `paths` and no active key refuses
+  every request for them. WebSocket requests over HTTP/2 and HTTP/3 get the same check.
+- The `verify` parameter is taken off the query after the check, before the rules
+  (`http.request.uri.query` never shows it), the cache key, Workers, Snippets and the origin, so
+  links signed until different times share one cached copy and the origin sees the URL as it
+  would unsigned. The plain-HTTP redirect of `always_use_https` keeps it. Zones without keys or
+  paths pass `verify` on untouched.
+- Not covered: the edge's own `/cdn-cgi/` endpoints, and requests a Worker sends to a zone.
+
+Keys. A zone has at most 4 keys, active and retired together. `POST` without a body (or with
+`{}`) makes a secret of 256 random bits (43 base64url characters); a secret of the owner's may be
+given instead: 32 to 128 characters of the base64 or base64url alphabets (`A-Z a-z 0-9 + / - _`,
+up to two `=` at the end), and not one the zone already has. The answer to the `POST` is the only
+one that holds the secret: no `GET`, list, zone answer or log line shows it, nor does the
+`Debug` form of the stored value. Like the zone's DKIM key, the secrets are kept with the zone, so
+every node can check signatures; the configuration that nodes of the fleet exchange and the
+administrators' backup carry them.
+
+Rotation: add a second key (both are active, links by either work), move the signers to it,
+`PATCH` the old one to `retired` (its links stop working at once; it can be made `active` again if
+a signer was missed), then `DELETE` it. The edge tries every active key; comparing is
+constant-time.
+
+Token permissions: Firewall Services Read for the GETs, Firewall Services Write for the rest. Zone
+owners manage the keys of their own zones; viewers read them (never the secrets). Cloudflare has no
+API of this shape (it offers the `is_timed_hmac_valid_v0` rule function and Workers instead); the
+paths are fucf's.
+
+```sh
+curl -s -X POST $BASE/zones/$ZONE/signed_urls/keys -H "Authorization: Bearer $TOKEN"
+curl -s -X PATCH $BASE/zones/$ZONE/signed_urls -H "Authorization: Bearer $TOKEN" -d '{"paths": ["/private/*"]}'
+curl -s -X PATCH $BASE/zones/$ZONE/signed_urls/keys/$KEY -H "Authorization: Bearer $TOKEN" -d '{"state": "retired"}'
+```
+
+### Snippets
+
+```
+CRUD   /zones/{id}/snippets               {"name", "expression", "script", "on_error", "priority", "enabled", "description"}
+```
+
+A snippet is a small script of the zone that changes requests and their answers on the way through the
+edge: lighter than a Worker and far more limited. It may change the request's headers, the request's
+path and query, and the response's headers, and nothing else: no subrequests, no bindings, no bodies,
+no timers.
+
+```js
+export default {
+  // before the origin (or the Worker): headers and the URL
+  request(request) {
+    request.headers.set("x-from-edge", "1");
+    request.headers.delete("x-debug");
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/old/")) url.pathname = "/new/" + url.pathname.slice(5);
+    request.url = url.toString();
+  },
+  // on the answer: its headers (the request reads only here)
+  response(response, request) {
+    response.headers.delete("x-powered-by");
+    if (response.status === 200) response.headers.set("x-frame-options", "DENY");
+  },
+};
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | required, 1 to 50 of `a-z 0-9 _`, unique in the zone (another one is a 409) |
+| `expression` | the requests it runs on, in the rule language; empty: every request |
+| `script` | required, at most 32 KiB; it must parse (`export default { ... }` as for Workers). Either handler may be left out |
+| `on_error` | `fail` (default): a failing snippet answers 500; `continue`: the request goes on as if the snippet had not matched |
+| `priority` | lower first; every matching enabled snippet runs, each on what the one before it left |
+| `enabled` | default `true` |
+
+- What a handler gets: `request.url` (a whole URL; setting it changes the path and query), `request.method`,
+  `request.headers` (`get`, `getSetCookie`, `has`, `set`, `append`, `delete`, `forEach`, `entries`, `keys`,
+  `values`), `request.cf` (`clientIp`, `country`, `continent`, `asn`); `response.status`, `response.ok`,
+  `response.headers`. `URL`, `URLSearchParams` and `console.log` (at most 20 lines of 512 characters, to the
+  node's log) are there; `fetch`, `Request`, `Response`, timers, `caches`, `addEventListener` and every body
+  method throw, and there is no `env`.
+- The URL keeps the request's scheme and host: a new `request.url` is a path (`/a?b=1`) or a whole URL on the
+  same `scheme://host` (no port). A URL elsewhere, a fragment, a path starting `//`, anything but
+  visible ASCII or more than 8 KiB fails the snippet. Sending a request somewhere else is what origin rules
+  and Workers are for.
+- `host`, `content-length`, `transfer-encoding`, `connection` and `upgrade` cannot be set or removed (as for
+  transform rules); header names must be tokens and values visible ASCII. A snippet may leave at most 200
+  headers and 64 KiB of them (unless the request or response already had more). The edge checks everything
+  a snippet leaves again, whatever the script did inside its own context.
+- Handlers may be `async`, but there is nothing to wait for: a handler whose promise has not settled when it
+  returns (an `await` of anything) fails, and so does one whose promise rejects.
+- A failing snippet's changes are all dropped, whatever `on_error` says.
+- Order in the pipeline: the request half runs after the transform rules (and is matched against the request
+  as they left it) and before the route to a Worker, so a new path also picks the Worker route; the response
+  half runs on the answer of the Worker, the cache or the origin, after the response header transforms and
+  the zone's own headers (HSTS, browser cache TTL). Answers the edge makes itself (firewall blocks, rate
+  limits, redirects, waiting rooms, error pages) run no snippet; neither does a paused zone.
+- Limits, all well below a Worker's: 32 KiB of source; 25 snippets per zone; 100 ms per snippet and handler
+  run, enforced by the engine (it hands control back every few thousand instructions and is stopped once the
+  time is up); 10 000 loop iterations per call (`String.prototype.repeat` counts its own) and a call depth of 64. Code that runs inside a built-in (a
+  callback of `Array.prototype.map`, a getter called by `JSON.stringify`) cannot be stopped mid-way; there
+  only the loop and depth limits hold, the request stops waiting 250 ms after the snippets' time, and the
+  run keeps its slot until it ends. A node runs at most 8 snippet runs at once and at most 4 for the zones
+  of one owner; with no slot free within 50 ms the run counts as failed (503 when a matching snippet says
+  `fail`). There is no memory limit beyond these.
+- Each request and each response gets a fresh engine context per snippet: nothing a snippet does (globals,
+  prototypes) reaches the next request or another snippet.
+- Who may write them: a zone's owner, also one who is not an administrator, can create, change and delete
+  the zone's snippets (viewers read them). A snippet has none of the account's bindings and sees only the
+  requests of the zone it belongs to, unlike a route to a Worker, which only administrators make. Tokens need
+  `Snippets Read` or `Snippets Write` for the zone.
+- Not Cloudflare's API shape: Cloudflare keeps the code (`/snippets/{name}`, multipart) and the rules
+  (`/snippets/snippet_rules`) apart and a snippet calls `fetch()` itself; here one object holds both, the
+  edge does the fetch, and the rulesets API has no `http_request_snippets` phase.
+
+```sh
+curl -s -X POST $BASE/zones/$ZONE/snippets -H "Authorization: Bearer $TOKEN" -d '{
+  "name": "strip_powered_by", "expression": "http.host eq \"www.example.com\"",
+  "script": "export default { response(r) { r.headers.delete(\"x-powered-by\"); } };"
+}'
+```
+
+### Managed Transforms
+
+A fixed set of header changes, each turned on or off by itself, under Cloudflare's path and ids.
+
+```
+GET    /zones/{id}/managed_headers      {"managed_request_headers": [{"id", "enabled", "has_conflict", "conflicts_with"}],
+                                         "managed_response_headers": [...]}
+PATCH  /zones/{id}/managed_headers      {"managed_request_headers": [{"id", "enabled"}], "managed_response_headers": [...]};
+                                        answers as GET
+DELETE /zones/{id}/managed_headers      turns every one off; answers as GET
+```
+
+| Id | Side | Does |
+| --- | --- | --- |
+| `add_true_client_ip_headers` | request | `True-Client-IP`: the visitor's address. Conflicts with `remove_visitor_ip_headers`. |
+| `add_visitor_location_headers` | request | `cf-ipcontinent` and `cf-region-code` (the ISO 3166-2 subdivision, such as `BE`), and the same as `fcf-ipcontinent` / `fcf-region-code`, from the GeoIP databases; a value they do not know is not sent |
+| `add_client_certificate_headers` | request | `cf-cert-presented` and `cf-cert-verified` (and `fcf-cert-*`), `true` or `false`: the visitor came with a client certificate the `--mtls-ca` verifier accepted, see [Visitor client certificates](#visitor-client-certificates-mtls) |
+| `remove_visitor_ip_headers` | request | takes off `X-Forwarded-For`, `X-Real-IP`, `cf-connecting-ip`, `fcf-connecting-ip`, `cf-connecting-ipv6`, `cf-pseudo-ipv4` and `True-Client-IP`. Conflicts with `add_true_client_ip_headers`. |
+| `add_security_headers` | response | `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: same-origin`, `X-XSS-Protection: 1; mode=block`, each only where the answer has no header of that name |
+| `remove_x-powered-by_header` | response | takes off every `X-Powered-By` |
+
+- A PATCH names the ones it changes; the others keep their state. An unknown id, an id in the other
+  list, an id named twice, a field other than `id` and `enabled` (`has_conflict` and `conflicts_with`
+  as GET gave them are ignored), or turning on two that conflict refuses the whole body with `400`.
+  `has_conflict` is `true` when one of `conflicts_with` is on: turn that one off first, or in the same
+  PATCH.
+- Kept as the zone setting `managed_headers`, the list of ids that are on, which
+  `/zones/{id}/settings/managed_headers` also writes, with the same checks.
+- Where they apply, on the request: where the edge builds the request to the origin, after the
+  transform rules and the Worker, and after the edge's own `X-Forwarded-For`, `cf-connecting-ip`
+  and `cf-ipcountry`. First, whether the transforms are on or off, `True-Client-IP`, every
+  `cf-cert-*` and `fcf-cert-*` header, and the location headers `cf-ipcontinent`,
+  `fcf-ipcontinent`, `cf-region-code`, `fcf-region-code`, `cf-region`, `cf-ipcity`,
+  `cf-iplatitude`, `cf-iplongitude`, `cf-metro-code`, `cf-postal-code` and `cf-timezone` are taken
+  off, whoever set them (the visitor, a transform rule, a Worker): an origin never gets a value
+  under these names that the edge did not write, so a transform turned off cannot be stood in for.
+  Then the ones that are on write theirs. This also holds for a Worker's own requests to a zone of
+  the fleet, which carry the address of the visitor who started it but no location.
+- `cf-ipcountry` / `fcf-ipcountry` are sent always, as before; `add_visitor_location_headers` adds
+  the rest. City, coordinates, metro and postal codes and time zone are not known here and never
+  sent. The client certificate's own fields (subject, issuer, serial, fingerprint) are not kept with
+  the TLS session, so `add_client_certificate_headers` sends only the two booleans; the verifier
+  never lets in an invalid certificate, so they are always equal.
+- On the response: after the settings' own headers (HSTS, `browser_cache_ttl`, preload hints,
+  Page Shield), before the response header transform rules, which can still change or take off what
+  these add. Only answers from the zone's origin, Worker or cache; the pages the edge writes itself
+  (blocks, challenges, errors) get none of it. Both sides apply while the zone is paused too, like
+  the other settings' headers.
+- With a tiered cache (`cache_tier_node`), the upper-tier node takes the lower one for the visitor,
+  as it already does for `cf-connecting-ip`: the origin then sees the lower node's address and
+  location.
+- Not supported: `add_bot_protection_headers` and `add_waf_credential_check_status_header`.
+
+Token permissions: Transform Rules Read for the GET, Transform Rules Write to change them.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/managed_headers -H "Authorization: Bearer $TOKEN" -d '{
+  "managed_request_headers": [{"id": "add_true_client_ip_headers", "enabled": true}],
+  "managed_response_headers": [{"id": "add_security_headers", "enabled": true}, {"id": "remove_x-powered-by_header", "enabled": true}]
+}'
+```
+
+### Workers
+
+```
+GET    /workers/scripts
+GET    /workers/scripts/{name}            the script (not for viewers)
+PUT    /workers/scripts/{name}            the body is the JavaScript source, or a wrangler-style multipart
+                                          upload with one module (below); it is syntax-checked
+DELETE /workers/scripts/{name}
+GET    /workers/scripts/{name}/settings   {"vars", "kv_bindings", "d1_bindings", "crons"}
+PATCH  /workers/scripts/{name}/settings   any of those; bindings map a name in env to a namespace / database id
+POST   /workers/scripts/{name}/scheduled  {"cron": "*/5 * * * *"}: run scheduled() now
+CRUD   /zones/{id}/workers/routes         {"pattern": "example.com/api/*", "script": "name"} ("script": null turns
+                                          Workers off for what matches)
+```
+
+What `wrangler deploy` asks around the upload (below) is answered too, on the same paths with or without
+`/accounts/{id}`:
+
+```
+GET    /workers/services/{name}             the script as a service: default_environment.script has tag, tags,
+                                            last_deployed_from ("api")
+GET    /workers/workers/{name}              id (the tag), name, subdomain {"enabled": false, "previews_enabled": false}
+GET    /workers/subdomain                   404, code 1002: there is no workers.dev subdomain
+GET    /workers/scripts/{name}/subdomain    {"enabled": false, "previews_enabled": false}
+POST   /workers/scripts/{name}/subdomain    {"enabled": false, "previews_enabled": false}; true for either is a 400
+GET    /workers/scripts/{name}/secrets      [] (variables are plain text, in .../settings)
+GET    /workers/scripts/{name}/deployments  {"deployments": []}
+GET    /workers/scripts/{name}/schedules    {"schedules": [{"cron": "*/5 * * * *"}]}: the settings' crons
+PUT    /workers/scripts/{name}/schedules    [{"cron": "..."}]: replaces the crons; [] removes them
+PUT    /workers/scripts/{name}/routes       [{"pattern", "zone_id"?, "zone_name"?}]: replaces the script's routes
+POST   /workers/scripts/{name}/versions     400: no versions (below)
+POST   /workers/scripts/{name}/deployments  400: no versions (below)
+```
+
+Each of these answers Cloudflare's `404` with code `10007` ("This Worker does not exist on your account.")
+while there is no script of that name, which is how wrangler tells a first deploy. Reading them follows the
+rules of `GET /workers/scripts`; the writes are for administrators (and their tokens with Workers Scripts
+Write), like every other change to a Worker. The service's `tag` is derived from the name, so it is the same
+on every node and after every upload; fucf does not record where a script came from and says `"api"`.
+
+`PUT .../routes` resolves each pattern to a zone: the one `zone_id` or `zone_name` names (the host must be in
+it), or else the closest zone the host is in. The script's routes in every zone they are in or go to are then
+replaced; a route that stays keeps its id. The whole body is checked before anything changes: a pattern
+another script (or `"script": null`) holds is a `409`, an unknown zone, a host outside its zone, the same
+pattern twice, more than 100 routes, a `script` other than `{name}` and `custom_domain: true` are a `400`.
+Each zone's routes change as one step. An API token also needs Workers Routes Write in each zone touched,
+as it would on `/zones/{id}/workers/routes`; without it the answer is `403` with code `10000`, on which
+wrangler goes on through the zones' own routes paths.
+
+`crons` are five-field UTC expressions.
+
+**Uploading.** A Worker here is one file: `export default { ... }`, esbuild's closing
+`export { name as default };`, or `addEventListener("fetch", ...)`; there is no module loader, so any other
+`import` or `export` is refused at upload, except the runtime's own `WorkflowEntrypoint` (from
+`cloudflare:workers`) and `NonRetryableError` (from `cloudflare:workflows`), and `export class`,
+`export function`, `export const` and named exports in an export list, which is where a workflow's class
+is found (see Workflows). A `PUT` with `Content-Type: multipart/form-data` is read the way
+Cloudflare's API reads `wrangler deploy`'s upload: a `metadata` part (JSON) that names the script in
+`main_module` (or `body_part` for a service-worker script), and exactly one other part, of that name, with a
+JavaScript type (`application/javascript+module`, `application/javascript`, `text/javascript`). The module is
+stored as the script, byte for byte; other metadata fields (`compatibility_date`, `observability`, ...) are
+ignored. Refused with `400`, nothing stored: more than one module or any extra part (wasm, text or data
+modules, source maps), a non-JavaScript type, a missing or second `metadata` part, a `bindings` list with
+anything but workflow bindings (set `vars`, `kv_bindings` and `d1_bindings` with `PATCH .../settings`
+instead), and `assets`.
+The script is at most 1 MiB (`400` above that), and the whole request body at most 2 MiB (`413`, before
+anything is read). The panel's Workers page uploads a file in this form too ("上传文件").
+
+So bundle into one file first. `wrangler deploy` bundles with esbuild by default, so a Worker that is one
+module after bundling deploys with it, pointed at the panel (`CLOUDFLARE_API_BASE_URL=$BASE`,
+`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`), as long as `wrangler.toml` has:
+
+- `workers_dev = false` and `preview_urls = false`: there is no workers.dev here;
+- no `vars` or other bindings (wrangler would send them in the upload's `bindings`): set them with
+  `PATCH .../settings`;
+- `routes` with patterns in zones of the panel, or `custom_domain = true` (see Worker custom domains below),
+  and `triggers.crons` if any.
+
+That covers the first deploy of a name. A later `wrangler deploy` of the same name does not finish: for a
+Worker that is already there, wrangler uploads through the versions API (`POST .../versions`, then
+`POST .../deployments`), and fucf keeps no versions, so both are refused with a `400` that says so (wrangler
+does not retry a `400`). Nor are `wrangler versions`, `wrangler rollback` and `wrangler delete`. `wrangler deploy --dry-run --outdir dist` writes the bundle without calling any
+API; upload it yourself to replace a Worker, either form:
+
+```
+curl -s -X PUT $BASE/accounts/$ACCOUNT/workers/scripts/my-worker -H "Authorization: Bearer $TOKEN" \
+  -F 'metadata={"main_module":"index.js","bindings":[]};type=application/json' \
+  -F 'index.js=@dist/index.js;type=application/javascript+module'
+
+curl -s -X PUT $BASE/workers/scripts/my-worker -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/javascript" --data-binary @dist/index.js
+```
+
+**Runtime.** Every request (and every email or cron run) gets a fresh JavaScript context: globals,
+module-level variables, changed prototypes and unsettled promises of one request are gone in the next, and
+two scripts share nothing. Nothing about the context is reused between requests, by design, so state that
+must outlive a request goes in KV or D1. Request and response bodies are bytes: `request.arrayBuffer()` and
+`request.bytes()` give them exactly (`text()` and `json()` decode as UTF-8, replacing invalid sequences), and
+`new Response(body)` takes a string, an `ArrayBuffer` or any view on one (`Uint8Array`, `DataView`, ...),
+copied when the response is made. A byte body gets no `Content-Type` of its own. Bodies are limited to 16 MiB
+each, and one invocation may hand at most 64 MiB of byte bodies to the edge in all.
+
+### Worker custom domains
+
+A custom domain gives a whole host name of a zone to one Worker and makes the DNS record that brings its
+visitors to the edge, as Cloudflare's Workers custom domains do. Paths with or without `/accounts/{id}`:
+
+```
+GET    /workers/domains                       list; filters hostname, service, zone_id, zone_name, environment;
+                                              page and per_page (at most 100)
+PUT    /workers/domains                       {"hostname", "service", "environment"?, "zone_id"?, "zone_name"?,
+                                               "override_existing_dns_record"?, "override_existing_origin"?}
+GET    /workers/domains/{id}
+DELETE /workers/domains/{id}                  removes the custom domain and its record; answers {"id"}
+GET    /workers/domains/records               the same list, as wrangler asks it
+GET    /workers/domains/records/{id}          the same one
+POST   /workers/scripts/{name}/domains/changeset[?replace_state=true]
+                                              wrangler's dry run: [{"hostname", "zone_id"?, "zone_name"?}]
+PUT    /workers/scripts/{name}/domains/records
+                                              {"override_scope", "override_existing_origin",
+                                               "override_existing_dns_record", "origins": [...]}
+```
+
+A custom domain answers `id`, `hostname`, `service`, `environment` (always `production`), `zone_id`,
+`zone_name`, `cert_id`, `enabled` (true), `previews_enabled` (false), `created_on` and `modified_on`, and
+beside those `cert_status`, `cert_auto` and, without a certificate, `cert_note` (Certificates, below).
+
+**Binding.** The zone is the one `zone_id` or `zone_name` names (the host name must be in it), or else the
+closest zone that holds the host name; no such zone, an unknown or mismatched zone, a wildcard or `_`
+label, a certificate-only zone, the panel's own host name (`--panel-host`) and a Worker that is not there
+are a `400`.
+Binding is one change, all of it or nothing:
+
+- the A, AAAA and CNAME records already at the name are a `409` that names them, unless
+  `override_existing_dns_record` is true, which deletes them; other types (TXT, MX, CAA, ...) stay;
+- a proxied `AAAA 100::` record is made at the name, with the comment
+  `Worker custom domain: remove the custom domain to remove this record`. `100::` is the IPv6 discard prefix
+  (RFC 6666), Cloudflare's way of saying "no origin": the name resolves to the edge nodes, and nothing is
+  ever fetched from it;
+- when no certificate covers the host name in a fully hosted zone, a certificate pack is ordered for it
+  (Certificates, below);
+- the custom domain is stored with that record's id (and that pack's).
+
+`PUT /workers/domains` is an upsert, as on Cloudflare: binding a host name that is already bound points it
+at the given Worker and keeps its id and record. With `"override_existing_origin": false` a host name bound
+to another Worker is a `409` instead. A host name bound in another zone is always a `409`. A zone holds at
+most 100 custom domains.
+
+**The record is the custom domain's.** `PATCH`, `PUT` and `DELETE` of that record on
+`/zones/{id}/dns_records` are a `409` that says to remove the custom domain instead, and so is any new A,
+AAAA or CNAME record at a bound name. `DELETE /workers/domains/{id}` deletes the record with the custom
+domain; after that the name takes records again. A Worker that has custom domains cannot be deleted (`409`):
+remove them first (Cloudflare removes them with the Worker; here nothing goes away by surprise). Deleting the
+zone removes its custom domains and their records. Should the record go missing anyway (another node of an
+older version, a restored backup), binding the host name again makes it anew.
+
+**At the edge,** a custom domain takes precedence over the zone's Worker routes, as on Cloudflare: every path
+of the host name goes to its Worker, and ordinary routes on that host name, also those with
+`"script": null`, are not looked at. The edge's own `/cdn-cgi/` paths on that host name stay the edge's.
+Routes still apply to every other host name of the zone. Should the Worker not be on a node yet (a sync
+in flight), that node answers `500` rather than the empty origin.
+
+**Certificates.** `cert_id` is the certificate pack of the zone that covers the host name (the name itself,
+or the wildcard one level up; an active one first), or `null`, and `cert_status` is that pack's `status`
+(`pending`, `active`, `failed`), `custom` when only an uploaded certificate covers the name, or `none`.
+
+When neither a pack nor an uploaded certificate of the zone covers the host name, binding orders a pack in
+the same change, as `POST /zones/{id}/ssl/certificate_packs` with `{"hosts": ["<hostname>"],
+"validation_method": "auto"}` would, with the same checks; the managed pipeline then obtains it like any other
+pack, and it shows in the zone's packs. `cert_auto` is true while `cert_id` is that pack. Removing the custom
+domain (or wrangler's `PUT .../domains/records` dropping it) removes the pack it ordered, and never a pack it
+did not order: one that already covered the name, or one made later. Binding the same host name again (to
+re-point it) keeps its pack; if the pack was deleted in the meantime and nothing else covers the name, a new
+one is ordered.
+
+Only a fully hosted zone gets a pack this way: there `auto` means DNS-01, answered by the zone's own name
+servers here. In a partial zone `auto` means TLS-ALPN, which only succeeds once the owner's DNS points the
+name at the edge, which binding cannot do, so nothing is ordered there: `cert_status` is `none` and
+`cert_note` says to point the name here and then order a pack. Without a certificate, visitors get the edge's
+self-signed certificate for the zone. With the managed certificates switched off (`--acme-directory off`) a pack stays `pending`.
+There is no limit on packs per zone beyond the 100 custom domains a zone holds; the CA's own rate limits
+apply (Let's Encrypt: 50 certificates per registered domain a week), so bind many names under one wildcard
+pack (`*.example.com`) instead.
+
+**wrangler.** `routes = [{ pattern = "shop.example.com", custom_domain = true }]` deploys. wrangler 4
+keeps those apart from the other routes and sends `POST .../domains/changeset?replace_state=true` first, a
+dry run that changes nothing and answers `{"added", "removed", "updated", "conflicting"}`: an `updated` entry
+is `"modified": true` when the host name is another Worker's, and `conflicting` lists the host names with DNS
+records in the way. On a terminal it then reads `GET .../domains/records/{id}` for each modified one and asks;
+without one it goes on with both overrides. It finishes with `PUT .../domains/records`; with
+`"override_scope": true` the script's custom domains become exactly `origins` (the others are removed with
+their records), and the answer is the script's custom domains. `enabled: false` and
+`previews_enabled: true` are a `400`: there are no previews here, and a custom domain is always on.
+`PUT .../routes` with `custom_domain: true` is still a `400` that points here.
+
+**Who.** Custom domains are account-level objects: only administrators bind and remove them (anyone else gets
+`403` with code `2010`, in zones of their own too, since a Worker carries the account's bindings). Non-admin
+users see the custom domains of the zones they may see, and nothing else. An API token needs Workers Scripts
+Write, and also Workers Routes Write and DNS Write in each zone touched (bound, re-pointed or removed), as the
+routes and records paths would ask; without them the answer is `403` with code `10000`.
+
+### Workers KV
+
+```
+GET    /kv/namespaces
+POST   /kv/namespaces                     {"title"}
+GET    /kv/namespaces/{id}
+PATCH  /kv/namespaces/{id}                {"title"}
+DELETE /kv/namespaces/{id}
+GET    /kv/namespaces/{id}/keys           ?prefix=&limit=&cursor=
+GET    /kv/namespaces/{id}/values/{key}   the value as it was stored
+PUT    /kv/namespaces/{id}/values/{key}   the body is the value; ?expiration= (unix seconds), ?expiration_ttl=, ?metadata= (JSON)
+DELETE /kv/namespaces/{id}/values/{key}
+```
+
+### D1
+
+```
+GET    /d1/database
+POST   /d1/database                       {"name"}
+GET    /d1/database/{id}
+DELETE /d1/database/{id}
+POST   /d1/database/{id}/query            {"sql", "params": [...]}: rows as objects
+POST   /d1/database/{id}/raw              the same; rows as arrays
+```
+
+```sh
+curl -s -X POST $BASE/d1/database/$DB/query -H "Authorization: Bearer $TOKEN" -d '{"sql": "SELECT * FROM users WHERE id = ?", "params": [1]}'
+```
+
+### Hyperdrive (PostgreSQL)
+
+A Hyperdrive config names one PostgreSQL database; every node keeps its own
+small pool of connections to it, and a Worker bound to the config sends its
+queries through that pool. Configs belong to the account: only
+administrators read or change them (an API token needs Hyperdrive Read or
+Hyperdrive Write).
+
+```
+GET    /accounts/{account_id}/hyperdrive/configs
+POST   /accounts/{account_id}/hyperdrive/configs              {"name", "origin": {...}, "caching": {...}, "mtls": {"sslmode"}, "origin_connection_limit"}
+GET    /accounts/{account_id}/hyperdrive/configs/{id}         also "pool": {"size", "in_use", "idle"} on this node
+PUT    /accounts/{account_id}/hyperdrive/configs/{id}         the whole config ("name" and "origin" required)
+PATCH  /accounts/{account_id}/hyperdrive/configs/{id}         the fields given; "origin" is replaced as a whole
+DELETE /accounts/{account_id}/hyperdrive/configs/{id}         409 while a Worker is bound to it
+```
+
+```sh
+curl -s -X POST $BASE/accounts/$ACCOUNT/hyperdrive/configs -H "Authorization: Bearer $TOKEN" -d '{
+  "name": "shop-db",
+  "origin": {"scheme": "postgres", "host": "db.example.com", "port": 5432, "database": "shop", "user": "app", "password": "example-password"},
+  "mtls": {"sslmode": "verify-full"}
+}'
+```
+
+- `origin.password` is written, never read: no answer, log line, `Debug`
+  output or panel page shows it, and it is kept when a change leaves the
+  host, port and scheme as they were (a change of any of them needs it
+  again, so a password is never sent somewhere new without being retyped).
+  It does travel to the other nodes, since each one logs in itself.
+- `mtls.sslmode`: `require` (the default; TLS, certificate not checked, as
+  `sslmode=require` in libpq), `verify-full` (TLS, certificate checked
+  against the public roots and the host name) or `disable` (no TLS, only to
+  a private address). `verify-ca`, client certificates and a custom CA are
+  not supported. A cleartext password is only ever sent inside TLS; MD5 and
+  SCRAM-SHA-256 work either way, and a SCRAM server must prove it knows the
+  password before the login counts.
+- The origin host must be a public address or a name that resolves to one.
+  Loopback, private and other reserved addresses are refused unless the node
+  runs with `--hyperdrive-private-origins` (`FUCF_HYPERDRIVE_PRIVATE_ORIGINS=1`);
+  cloud metadata and link-local addresses are refused even then. A name is
+  checked again every time it is resolved, on every node, so a DNS change
+  cannot point the pool at a private address.
+- `origin_connection_limit`: connections per node, 1 to 20 (default 5).
+  Cloudflare's limit is for the whole network; here it is per node.
+- `caching` is accepted and stored but no query is cached: telling a
+  read-only statement from one with side effects needs a SQL parser, and a
+  wrong guess would serve stale data. MySQL, origins behind Cloudflare
+  Access (`access_client_id`) and more than 25 configs are refused.
+
+#### Binding a Worker
+
+```
+PATCH /workers/scripts/{name}/settings   {"hyperdrive_bindings": {"HYPERDRIVE": "<config id>"}}
+```
+
+On Cloudflare, `env.HYPERDRIVE` gives a connection string that a driver
+(node-postgres, Postgres.js) opens with `connect()` over a TCP socket. Workers
+here have no TCP sockets, so the binding keeps Cloudflare's fields and adds a
+`query` method that runs one statement on the node's pool:
+
+```js
+export default {
+  async fetch(request, env) {
+    const { rows } = await env.HYPERDRIVE.query("SELECT id, name FROM users WHERE id = $1", [7]);
+    // also: query({ text, values, rowMode: "array" })
+    return Response.json(rows);
+  },
+};
+```
+
+- Binding a config, and changing the code or bindings of a Worker that has
+  one, takes an administrator (its code runs SQL as the database user); an
+  API token needs Hyperdrive Write besides Workers Scripts Write.
+- `connectionString`, `host`, `port`, `user`, `password` and `database` are
+  there for code that reads them, but the host (`<id>.hyperdrive.local`) and
+  the password are placeholders; the real password never enters the Worker.
+  `connect()` throws.
+- The answer is `{command, rowCount, fields: [{name, dataTypeID}], rows}`, as
+  node-postgres gives it. Values arrive as PostgreSQL text and are turned
+  into JS values for bool, int2, int4, oid, float4, float8, json, jsonb and
+  bytea; int8, numeric, dates and the rest stay strings. Parameters are sent
+  as text: booleans as `true`/`false`, dates in ISO form, bytes as `\x` hex,
+  arrays as array literals, objects as JSON.
+- A database error rejects with an `Error` that carries `code` (SQLSTATE),
+  `severity`, `detail`, `hint` and `position` when the server sent them.
+- Each query is one statement in its own implicit transaction, on whichever
+  pooled connection is free: `BEGIN` in one query and `COMMIT` in the next
+  do not work (a connection left inside a transaction is closed, not reused),
+  and neither does `COPY`. A session setting (`SET`) may stay on the pooled
+  connection, so use `SET LOCAL` or put it in the statement.
+- Limits: 10 000 rows and 8 MiB per answer, 1 MiB of SQL and parameters,
+  15 s per query (then the query is cancelled on the server), 5 s to get a
+  connection. Each query counts as a subrequest (50 per invocation).
+  Connections idle for 60 s are closed, are checked before reuse after 10 s
+  of rest, and are replaced after 30 minutes.
+
+### Workflows
+
+Durable multi-step tasks, in the shape of Cloudflare Workflows. A Worker script
+exports a class extending `WorkflowEntrypoint`; a workflow names the script and
+the class; each instance is one run of `run(event, step)`, whose step results
+are kept in the replicated configuration.
+
+```js
+import { WorkflowEntrypoint } from "cloudflare:workers";
+import { NonRetryableError } from "cloudflare:workflows";
+
+export class Orders extends WorkflowEntrypoint {
+  async run(event, step) {
+    const order = await step.do("charge", { retries: { limit: 3, delay: "10 seconds", backoff: "exponential" }, timeout: "1 minute" }, async () => {
+      const res = await fetch("https://api.example.com/charge", { method: "POST", body: JSON.stringify(event.payload) });
+      if (res.status === 402) throw new NonRetryableError("card declined");
+      return res.json();
+    });
+    await step.sleep("cool-off", "1 hour");
+    await step.do("notify", async () => this.env.KV.put("order:" + order.id, "charged"));
+    return { id: order.id };
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const instance = await env.ORDERS.create({ params: { cart: 42 } });
+    return Response.json({ id: instance.id, status: await instance.status() });
+  },
+};
+```
+
+```
+GET    /workflows                                       every workflow, with its instances counted by status
+PUT    /workflows/{name}                                {"script_name", "class_name"}: create or change
+GET    /workflows/{name}
+DELETE /workflows/{name}                                the workflow and all its instances
+GET    /workflows/{name}/instances                      newest first; ?status=queued|running|waiting|paused|complete|errored|terminated
+POST   /workflows/{name}/instances                      {"instance_id"?, "params"?}: {"id", "status": "queued", ...}
+GET    /workflows/{name}/instances/{id}                 status, params, output, error and every step
+PATCH  /workflows/{name}/instances/{id}/status          {"status": "pause" | "resume" | "terminate" | "restart"}
+PATCH  /workers/scripts/{name}/settings                 {"workflow_bindings": {"ORDERS": "orders"}}: env.ORDERS
+```
+
+The same paths answer under `/accounts/{account_id}/workflows`. Reading takes
+what reading Workers scripts takes (a viewer sees an instance without its
+params, step results, output and error messages); every write is
+account-level, so only administrators (and admin tokens with Workers Scripts
+Write) make one. `wrangler deploy` with a `[[workflows]]` entry works: the
+upload's `{"type": "workflow", "name", "workflow_name"}` bindings are kept
+(any other binding in the metadata is still refused), and the workflow is put
+right after. A binding to another script's workflow (`script_name` in the
+binding) is refused.
+
+In a Worker, a binding gives `create({id?, params?})`, `createBatch([...])`
+and `get(id)`; an instance has `id`, `status()` (`{status, output?, error?}`),
+`pause()`, `resume()`, `terminate()` and `restart()`. A script reaches only
+the workflows its own settings bind.
+
+How it runs, and what that asks of a script:
+
+- **Replay.** Every execution calls `run` from the top in a fresh context.
+  `step.do` hands back the stored result of a step already done (or throws its
+  final error), a sleep that is over resolves at once, and the first step not
+  done is the one thing that execution does; its outcome is stored, and the
+  next execution starts at once or at the wake time. So the code outside
+  `step.do` runs again on every replay: it must take the same steps, under the
+  same names, in the same order, and do nothing else. `Date.now()`,
+  `Math.random()`, `fetch` and writes belong inside a step. A callback runs at
+  least once (a node that stops between the callback and the stored result
+  runs it again), so make callbacks idempotent. A second step of the same name
+  gets the first one's result.
+- **Retries.** A step's config defaults to 5 retries, 10 seconds,
+  exponential backoff and a 10-minute timeout; `backoff` is `constant`,
+  `linear` or `exponential`, and the wait is capped at 7 days. Durations are
+  milliseconds or strings such as `"30 seconds"`, `"2 days"`. A
+  `NonRetryableError`, a result that is not JSON, and a result over the size
+  limit fail the step at once. A step's error, once its retries are spent, is
+  thrown into `run`, which may catch it. The timeout is checked when the
+  callback settles (the runtime cannot stop a callback midway); an execution
+  is still held to a Worker's 30 seconds.
+- **Statuses.** `queued`, `running`, `waiting` (a sleep, or the delay before a
+  retry), `paused`, `complete`, `errored`, `terminated`. Pause holds an
+  instance where it is (an execution already running finishes and is kept);
+  resume goes on from there; terminate ends it for good; restart forgets every
+  step and runs it again from the top, callbacks included. An execution that
+  fails as a whole (it timed out, `run` waited on something that is not a
+  step, the script is gone) is retried after 10, then 20 seconds, and the third
+  failure in a row errors the instance.
+- **Which node runs it.** Every peer runs the scheduler, but only the node
+  cron also picks (the lowest name among the online peers) starts executions,
+  at most 4 instances at a time. An instance carries a lease (the node and an
+  expiry, 2 minutes, renewed with every result): no node starts an instance
+  another node holds an unexpired lease on, and a result whose lease was lost
+  meanwhile (the instance was terminated, restarted, or taken over) is
+  dropped. Accelerate nodes run none, and their Workers cannot create
+  instances (their configuration is read-only).
+
+Limits, because instances live in the configuration every node holds: 50
+workflows; 100 instances per workflow and 200 in all (finished ones are
+dropped oldest first to make room, and 7 days after they end anyway); 100
+instances per `createBatch`; 256 steps per instance; 32 KiB of JSON for the
+params, each step's result and the output; 128 KiB for an instance's stored
+state; 50 retries; sleeps of up to 365 days; 16 workflow bindings per script.
+Instance ids are 1 to 100 letters, digits, `_` and `-`, not starting with `-`;
+workflow names are 1 to 64 of `a-z`, `0-9`, `-`, `_`. Not here: events
+(`step.waitForEvent`, `instance.sendEvent`), versions, and a per-attempt
+history (a step keeps its attempt count and last error).
+
+```sh
+curl -s -X PUT  $BASE/workflows/orders -H "Authorization: Bearer $TOKEN" -d '{"script_name": "shop", "class_name": "Orders"}'
+curl -s -X POST $BASE/workflows/orders/instances -H "Authorization: Bearer $TOKEN" -d '{"instance_id": "order-1001", "params": {"cart": 42}}'
+curl -s -X PATCH $BASE/workflows/orders/instances/order-1001/status -H "Authorization: Bearer $TOKEN" -d '{"status": "pause"}'
+```
+
+### Workers Analytics Engine
+
+Workers write data points with `writeDataPoint`, and administrators read
+them back with SQL. Points are kept per node: each node writes what its own
+Workers wrote into `<data dir>/analytics-engine.sqlite`, one table per
+dataset, and nothing is replicated. A query is answered by the node that
+receives it, from its own points, and the answer names that node; adding
+up several nodes is the caller's job, as with the request log. (Merging
+answers from every node would be right for a sum but not for an average or
+a quantile, and merged numbers could not be told from local ones.)
+
+```
+PATCH /workers/scripts/{name}/settings                {"analytics_engine_bindings": {"CLICKS": "clicks"}}
+POST  /accounts/{account_id}/analytics_engine/sql     the SQL as the body; ?node=<name> to make sure of the node
+GET   /accounts/{account_id}/analytics_engine/status  this node: datasets, retention, size, counters
+```
+
+```js
+export default {
+  async fetch(request, env) {
+    env.CLICKS.writeDataPoint({
+      blobs: [new URL(request.url).pathname, request.headers.get("cf-ipcountry")],
+      doubles: [1, 0.25],
+      indexes: ["customer-7"],
+    });
+    return new Response("ok");
+  },
+};
+```
+
+```sh
+curl -s -X POST $BASE/accounts/$ACCOUNT/analytics_engine/sql -H "Authorization: Bearer $TOKEN" \
+  --data-binary "SELECT blob1 AS path, SUM(_sample_interval) AS hits FROM clicks WHERE timestamp > datetime('now', '-1 day') GROUP BY path ORDER BY hits DESC LIMIT 10"
+```
+
+#### Writing
+
+- A binding names a dataset: lower-case letters, digits and `_`, starting
+  with a letter, at most 64 characters (`sqlite_` names are refused). The
+  dataset's table is made with its first point. A Worker may have 20
+  bindings, and a binding name must not be the name of a var or of another
+  binding. Bindings in the upload metadata are still refused, as for the
+  other kinds; bind through the settings.
+- `writeDataPoint` returns `undefined` and never waits on the disk: the
+  point is queued in memory and written within about a second, in one
+  transaction with the others.
+- A mistake in the code throws a `TypeError`, as at Cloudflare: a point
+  that is not an object, `blobs`, `doubles` or `indexes` that is not an
+  array, more than 20 blobs or doubles, more than one index, a blob or
+  index that is not a string, `ArrayBuffer`, typed array or `null`, or a
+  double that is not a number.
+- What depends on what visitors send is cut, not refused, and counted as
+  `truncated`: the index is cut to 96 bytes and the blobs share 16 KiB (the
+  blob that crosses it is cut and the ones after it are empty). A `null`
+  blob is `''`; a NaN or an infinity is `NULL`.
+- Points are dropped without an error, and counted, past 250 in one
+  invocation, while the queue holds 50 000 points or 16 MiB, on a node where
+  the engine is off, and when a batch cannot be written. Points still
+  queued when the process stops (at most about a second of them) are lost.
+
+#### Columns
+
+`timestamp` (UTC, text in the form `YYYY-MM-DD HH:MM:SS`, so it compares as
+a date and SQLite's date functions read it), `dataset`, `index1`,
+`blob1`..`blob20` (text; bytes that are not UTF-8 stay bytes),
+`double1`..`double20` and `_sample_interval`. Nothing is sampled here, so
+`_sample_interval` is always 1 and `SUM(_sample_interval)` counts points,
+as at Cloudflare. A blob or double the point left out is `''` or `0`.
+
+#### Querying
+
+- The SQL is SQLite's, not ClickHouse's: one `SELECT` (or `WITH ... SELECT`,
+  recursive included), or `SHOW TABLES` for the datasets. It may end in
+  `FORMAT JSON` (the default) or `FORMAT JSONEachRow` (one object per line,
+  `application/x-ndjson`). A second statement, writes, `ATTACH`, `PRAGMA`,
+  `sqlite_master`, table-valued functions and `load_extension` are refused
+  with 400. The connection is opened read-only, and an authorizer allows
+  nothing but selecting, reading the dataset tables and calling ordinary
+  functions.
+- A successful answer is ClickHouse's JSON without the API envelope:
+  `{"meta": [{"name", "type"}], "data": [{...}], "rows", "rows_before_limit_at_least", "node"}`.
+  Types are `DateTime` for `timestamp`, `UInt32` for `_sample_interval`,
+  and otherwise `Int64`, `Float64` or `String` from the first value that is
+  not `NULL`. Numbers are JSON numbers (ClickHouse quotes 64-bit integers).
+  Errors keep the envelope.
+- Limits: 5 s per query (then 400), 10 000 rows and 16 MiB per answer (more
+  rows are left out and the answer says `"truncated": true`), 64 KiB of SQL,
+  1 MiB per value, 2 queries at a time per node (then 429).
+- `?node=` with another node's name is refused (400) rather than answered
+  with this node's points. An accelerate node (`--role accelerate`) keeps
+  no points: its Workers' points are dropped and counted, and a query
+  answers 503.
+- Only administrators may query; an API token needs Account Analytics Read
+  and must belong to an administrator. Nothing but Workers writes.
+
+#### Keeping
+
+Points older than the retention are deleted every ten minutes
+(`--analytics-engine-retention-days`, `FUCF_ANALYTICS_ENGINE_RETENTION_DAYS`,
+default 90). When the file's live data grows past
+`--analytics-engine-max-mb` (`FUCF_ANALYTICS_ENGINE_MAX_MB`, default 1024),
+the oldest points, whatever their dataset, are deleted until it is under
+nine tenths of the cap. Both counts are in the status.
+
+### E-mail routing
+
+```
+GET    /email/status                      this node's SMTP listener, host names, relay and recent activity
+GET    /zones/{id}/email                  whether routing is on, the rules, the zone's MX and SPF, its DKIM key, and
+                                           "needed_records"
+PATCH  /zones/{id}/email                  {"dkim_selector", "dkim_private_key"}: set, change or remove the DKIM key;
+                                           answers what GET does
+CRUD   /zones/{id}/email/rules            {"address", "action": "forward|drop|worker", "destinations": [...], "worker",
+                                           "enabled", "description"}
+```
+
+`address` is a local part (`postmaster`), a full address in the zone, or `*` for every address no
+other rule is for. A forwarding rule has 1 to 10 destinations outside the zones routed here.
+
+```json
+{ "address": "hello", "action": "forward", "destinations": ["someone@example.net"] }
+```
+
+#### DKIM
+
+Mail that a zone forwards (by a rule or by an Email Worker) is signed with the zone's DKIM key
+just before it goes out, when the zone has one: a `DKIM-Signature` with `d=` the zone, `a=rsa-sha256`,
+`c=relaxed/relaxed`, `t=` the time of signing, and `h=` the fields of From, To, Cc, Subject, Date,
+Message-ID, Reply-To, In-Reply-To, References, MIME-Version, Content-Type and
+Content-Transfer-Encoding that the message has (each instance), plus From once more, so that a
+second From cannot be added without breaking the signature. Nothing else in the message changes.
+A message without exactly one From is passed on unsigned (with a warning in the log), as is all
+mail of a zone without a key; bounces handed back to an original sender are not signed. ARC is not
+done yet.
+
+`PATCH /zones/{id}/email` reads only these two fields (others, such as the rest of what GET
+answers, are ignored, so that answer can be sent back as it is):
+
+| Field | Value |
+|---|---|
+| `dkim_selector` | a DNS name of letters, digits and hyphens in dot-separated labels, at most 63 characters (stored lowercase); `null` or `""` removes the key |
+| `dkim_private_key` | an unencrypted RSA private key of 2048 to 4096 bits as PKCS#8 PEM (`openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`); left out, `null` or `""` keeps the stored key. Encrypted keys, PKCS#1 (`RSA PRIVATE KEY`) and other algorithms are refused |
+
+The private key is never answered. GET (and PATCH) answer these fields alongside the routing ones:
+
+| Field | Meaning |
+|---|---|
+| `dkim_selector` | the selector, or `null` |
+| `has_dkim_private_key` | whether a key is set |
+| `dkim_record` | the TXT record to publish, `{"type": "TXT", "name": "<selector>._domainkey.<zone>", "content": "v=DKIM1; k=rsa; p=<SubjectPublicKeyInfo, base64>"}`, or `null` |
+| `dkim_key_bits` | the key's size |
+| `dkim_published` | whether the zone's DNS has a TXT record at that name with that `p=` (quoted strings are joined) |
+| `dkim_error` | why a stored key cannot be read, or `null` |
+
+While `dkim_published` is false the record is also in `needed_records`.
+
+```sh
+jq -n --arg key "$(cat dkim.pem)" '{dkim_selector: "fucf", dkim_private_key: $key}' |
+  curl -s -X PATCH $BASE/zones/$ZONE/email -H "Authorization: Bearer $TOKEN" -d @-
+```
+
+Tokens need Email Routing Rules Read to see these fields and Email Routing Rules Write to change them.
+
+### Spectrum
+
+```
+CRUD   /zones/{id}/spectrum/apps          {"protocol": "tcp/2222", "dns": {"name": "ssh"},
+                                           "origin_direct": ["tcp://192.0.2.1:22"], "proxy_protocol": "off|v1"}
+```
+
+One app per protocol and port across the fleet; `proxy_protocol` is for TCP only.
+
+### Analytics
+
+```
+GET    /analytics                         every zone: ?since=24h (90m, 24h, 7d, or minutes like -1440; at most 30d)
+GET    /zones/{id}/analytics              one zone: ?since= as above, ?step= minutes
+```
+
+### Web Analytics
+
+Web Analytics counts the page views of a zone with a small script of the edge's own. No third
+party is involved, no cookie or browser storage is used, and nothing per visitor is kept: only
+the counts of each day.
+
+```
+GET    /zones/{id}/web_analytics                  {"value": "off"|"on", "script", "endpoint", "retention_days"}
+PATCH  /zones/{id}/web_analytics  PUT            {"value": "on"} or {"value": "off"}; answers as GET
+GET    /zones/{id}/web_analytics/summary          ?since=&until=&limit=  the views of a range of days
+POST   https://{zone host}/cdn-cgi/rum            where browsers send beacons (not an API path)
+GET    https://{any host}/cdn-cgi/scripts/web-analytics.js   the script
+```
+
+The setting is also `/zones/{id}/settings/web_analytics` (`"off"` by default). Any other field
+or value is refused (`400`).
+
+The script. With the setting on, every HTML page (`Content-Type: text/html`) that the zone answers
+with `200` to a `GET` gets `<script defer src="/cdn-cgi/scripts/web-analytics.js"></script>`.
+This covers pages from the origin, the cache and Workers, uncompressed or compressed, as for
+[e-mail obfuscation](#scrape-shield). It goes in before the last `</body>` of the markup, not one in
+a comment or a script. With no `</body>`, it goes at the end, or before a comment, script or opaque
+element that never ends. With Scrape Shield on, it comes right after the e-mail decoder. The page
+is read once for both. Left alone:
+
+- pages the edge makes itself (error, challenge and waiting room pages);
+- other statuses and methods;
+- a paused zone;
+- a page that already loads the script;
+- a page over 2 MiB decoded.
+
+The cache keeps the origin's page and the tag is put in on the way out, so turning the setting off
+takes effect at once.
+
+The script loads nothing else. It sends nothing when the browser has Do Not Track or Global Privacy
+Control on. Once the page has loaded, or when the visitor leaves before that, it sends one beacon
+with `navigator.sendBeacon` to `/cdn-cgi/rum` on the same host:
+`{"h": location.hostname, "p": location.pathname, "r": referrer host or "", "t": load time in ms or null}`.
+The load time is `loadEventEnd` of Navigation Timing. The page's query and fragment are never sent.
+
+The beacon endpoint. Anybody can post to it, so it takes little:
+
+- Only `POST` is taken (`405` otherwise).
+- When the host's zone does not have Web Analytics on, or is paused, the endpoint answers `204`
+  and reads nothing. The answer does not tell which zones have it.
+- A request with `DNT: 1` or `Sec-GPC: 1` is answered `204` and not counted.
+- A browser's `Origin` must be the same host, and its `Sec-Fetch-Site` must be `same-origin` (`403`).
+- Each address may post at most 120 times a minute, counting an IPv6 /64 as one address (`429`).
+  The limiter is Page Shield's. Many visitors behind one address can be undercounted.
+- The body is at most 2048 bytes (`413`) of `text/plain` or `application/json` (`415`). It must be
+  JSON with only the fields above (`400`).
+- `h` must be the host the beacon was posted to (`403`). `p` must start with `/`, be at most 512
+  bytes of URL path characters, and not be under `/cdn-cgi/`. `r` must be a host name or nothing.
+  `t` must be at most 3,600,000 (`400`). A query or fragment in `p` is dropped.
+- A good beacon is answered `204` with an empty body.
+
+What is kept. A beacon is added at once to the zone's counts for that day. Days are UTC dates, by
+the clock of the node that took the beacon. The counts are:
+
+- the views;
+- the path;
+- the referrer host;
+- the country, as the edge's GeoIP tells it (`XX` when unknown);
+- a device class from the `User-Agent`: `desktop`, `mobile`, `tablet` or `other`;
+- the load time in buckets of at most 100, 250, 500, 1000, 2500, 5000, 10000 and 30000 ms, and more.
+
+The beacon itself, the visitor's address and the `User-Agent` are never stored. A zone keeps 90
+days. A day keeps at most 200 paths and 100 referrer hosts of its own, and every one after those is
+counted as `other`. A node keeps at most 1,000,000 such entries over all zones.
+
+Where the counts live: as for [Page Shield](#page-shield)'s scripts. Each node counts in memory and
+sends what it added with its next report to its peers. Each addition is counted once however it
+travels, and every node adds them up. Each node saves the counts to `web-analytics.json` in its
+data directory every two minutes and at shutdown. Counts can lag a few minutes behind. A node that
+cannot reach a peer keeps what it has for its next report, but a restart in between loses it. A
+deleted zone's counts go at the next save.
+
+The summary takes these query parameters:
+
+- `since` and `until`: UTC dates like `2026-01-31`, both included. By default the 7 days to today,
+  and at most 90 days at once.
+- `limit`: the length of each top list, 1 to 100, default 10.
+
+Other parameters are refused (`400`). It answers:
+
+```
+{"since", "until", "views",
+ "load_ms": {"samples", "avg_ms", "p50_ms", "p75_ms", "p95_ms", "buckets": [{"le_ms", "count"}]},
+ "days": [{"date", "views", "load_ms": {"samples", "avg_ms", "p50_ms", "p75_ms", "p95_ms"}}],
+ "paths": {"top": [{"value", "views"}], "other"},
+ "referrers": {"top": [{"value", "views"}], "other", "none"},
+ "countries": {"top": [{"value", "views"}], "other"},
+ "devices": {"top": [{"value", "views"}], "other"}}
+```
+
+`days` has one entry for every day of the range, with `0` views for a day without any. A
+percentile is the upper bound of the bucket it falls in, so it reads "at most". The last bucket's
+bound is 3,600,000. With no load time the load fields are `null`. `referrers.none` counts the views
+that came with no referrer.
+
+Token permissions: Web Analytics Read for the GETs, Web Analytics Write to change the setting
+(Analytics Read is not enough). Panel users see the counts of their own zones, as with any other
+zone path.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/web_analytics -H "Authorization: Bearer $TOKEN" -d '{"value": "on"}'
+curl -s "$BASE/zones/$ZONE/web_analytics/summary?since=2026-01-01&until=2026-01-31&limit=20" -H "Authorization: Bearer $TOKEN"
+```
+
+### Request log
+
+```
+GET    /zones/{id}/logs/requests          the newest requests of the zone on the node that answers
+CRUD   /zones/{id}/logpush/jobs           {"name", "destination", "enabled", "status_min", "batch_seconds"}
+```
+
+Every node keeps its own newest 5000 requests in memory (all zones together, lost on restart) and
+answers only from those: behind the panel host that is the panel's node. Entries hold the visitor's
+address. Parameters of `GET …/logs/requests`, all optional; an unknown, empty or malformed one is a 400:
+
+| Parameter | Meaning |
+|---|---|
+| `since` | the `cursor` of an earlier answer: entries after it, oldest first. Without it: the newest entries |
+| `limit` | 1 to 1000 (default 100) |
+| `status` | an exact code (`404`) or a class (`5xx`) |
+| `host` | exact host name |
+| `path` | path prefix, starting with `/` |
+| `ip` | the visitor's address (exact) |
+
+```json
+{ "entries": [{ "seq": 41, "time": "2026-01-01T00:00:00.000Z", "ray": "0123456789abcdef", "node": "ams",
+    "zone_id": "…", "host": "www.example.com", "method": "GET", "path": "/api/items", "status": 200,
+    "cache": "MISS", "bytes": 512, "duration_ms": 12, "client_ip": "192.0.2.10", "country": "NL",
+    "asn": 64496, "user_agent": "curl/8.5.0", "protocol": "HTTP/2", "action": "" }],
+  "cursor": 41, "gap": false, "node": "ams" }
+```
+
+- Poll with `since` set to the last `cursor`. The cursor moves past entries the filters skipped, so a
+  filtered poll does not look at them again. A cursor older than the oldest entry kept starts from the
+  oldest one and sets `gap` (entries were dropped unread); a cursor beyond the newest entry (from before
+  the node restarted) gets nothing and the newest entry's number back.
+- `path` has no query string and is cut to 512 bytes, `user_agent` to 256 bytes (at a character
+  boundary). `bytes` is the size the response declared, `null` for a body streamed without a length;
+  `duration_ms` runs until the response head was ready. `asn` is `null` when unknown. `action` is
+  `block`, `challenge` or `rate_limit` when the security rules stopped the request.
+- Tokens need `Logs Read` (reading the log and the jobs) or `Logs Write` (changing jobs) for the zone;
+  `Analytics Read` is not enough. In the panel only admins may create, change or delete jobs.
+
+A log job makes every node post its own entries of the zone to `destination` every `batch_seconds`
+(10 to 3600, default 60), as NDJSON (`application/x-ndjson`, one entry per line, fields as above), only
+requests with at least `status_min` (0, the default, for all; otherwise 100 to 599). A job starts with
+the requests that come after it reaches the node. `destination` must be `https://`, without a user name
+or password, and not a private, loopback or link-local address (names that resolve to one are refused
+when connecting). A batch that fails (no answer within 10 seconds, or not a 2xx) is dropped and logged
+once as a warning; it is not sent again.
+
+```json
+{ "name": "errors to the collector", "destination": "https://logs.example.com/ingest?token=test-token", "status_min": 500, "batch_seconds": 30 }
+```
+
+### Waiting rooms
+
+```
+CRUD   /zones/{id}/waiting_rooms          {"name", "host", "path_prefix", "total_active_users", "new_users_per_minute", "session_minutes", "enabled", "description"}
+```
+
+A waiting room puts a queue in front of one host and path prefix of the zone. It is checked after the
+security rules and redirects, and before transform rules, Workers, the cache and the origin.
+
+| Field | Meaning |
+|---|---|
+| `name` | required, at most 64 characters |
+| `host` | one host name of the zone, no wildcard; not one that a more specific zone serves |
+| `path_prefix` | default `/`. Covers the path and everything below it on segment boundaries: `/shop` covers `/shop` and `/shop/cart`, not `/shopping`. Starts with `/`, at most 256 of `a-z A-Z 0-9 / - . _ ~ ! $ & ' ( ) * + = : @ %`; a trailing `/` is dropped. Compared with the path as sent, case-sensitive |
+| `total_active_users` | admitted sessions active at once, 1 to 100000 (per node) |
+| `new_users_per_minute` | new visitors let in over any 60 seconds, 1 to `total_active_users` (per node) |
+| `session_minutes` | 1 to 30, default 5: how long a session lasts after the visitor's last page load |
+| `enabled` | default `true` |
+| `description` | optional, one line of at most 256 characters |
+
+- At most one enabled room per host and path prefix (another one is a 409), at most 20 rooms per zone.
+  Where rooms of one host overlap, the longest prefix wins.
+- Only page loads wait: `GET` or `HEAD` requests that a browser makes to show a page (`Sec-Fetch-Mode:
+  navigate`, or without that header an `Accept` that names `text/html` or is missing; never with
+  `X-Requested-With`). Assets, API calls and form posts pass, and so does everything under `/cdn-cgi/`
+  and every request a firewall `skip` rule let through.
+- A visitor who is let in gets the cookie `fucf_waiting_room` (`HttpOnly`, `SameSite=Lax`, `Secure` over
+  HTTPS, `Path` the room's prefix, `Max-Age` the session), signed with the fleet's key and bound to the
+  room, a random visitor id and an expiry, and passes directly until it expires; a page load in the second
+  half of a session renews it. A cookie that does not verify, belongs to another room, has expired or runs
+  longer than the room's sessions do now counts as no cookie.
+- A visitor who has to wait gets the queue page: status 200 (as Cloudflare answers), `Cache-Control:
+  no-store`, `Retry-After: 20`, `fcf-waiting-room: queued`, reloading itself every 20 seconds and showing
+  roughly how many are ahead. It carries the cookie `fucf_waiting_ticket` with the visitor's arrival time;
+  each reload shows the ticket again and gets it back with the same arrival. Earlier tickets are let in
+  first; a ticket not shown again for 120 seconds is void (the visitor left the line), and so is one
+  already used to get in.
+- Counting is per node: each node keeps its own sessions, admissions and line in memory and applies the
+  limits to what it sees (visitors admitted by another node count once they load a page here). With
+  several nodes serving a zone, the origin may see up to that many times the limits. A restart forgets
+  the sessions (cookies stay valid) and the line (tickets keep their arrival time).
+- Tokens need `Waiting Rooms Read` or `Waiting Rooms Write` for the zone.
+
+```json
+{ "name": "launch", "host": "www.example.com", "path_prefix": "/shop", "total_active_users": 500, "new_users_per_minute": 100, "session_minutes": 10 }
+```
+
+### API Shield
+
+```
+GET    /zones/{id}/api_gateway/operations                    the zone's API operations (paginated, per_page up to 5000)
+POST   /zones/{id}/api_gateway/operations                    add: one operation, or a list of 1 to 2000 (all or none)
+DELETE /zones/{id}/api_gateway/operations                    delete several: [{"operation_id": "..."}] or ["..."] (all or none)
+GET|PUT|PATCH|DELETE /zones/{id}/api_gateway/operations/{operation_id}
+GET|PUT|PATCH /zones/{id}/api_gateway/settings/schema_validation   {"validation_default_mitigation_action", "fallthrough_mitigation_action"}
+POST   /zones/{id}/api_gateway/openapi?host=                 import an OpenAPI 3 document (JSON, at most 2 MiB)
+```
+
+API Shield keeps an inventory of a zone's API: operations of one method, one host and one path template
+each, optionally with a JSON schema for the request body. Every request to a host that has operations is
+matched against them before the security rules run, and what that finds is there for the rules and for
+the zone's two API Shield actions.
+
+| Field | Meaning |
+|---|---|
+| `method` | `GET` `HEAD` `POST` `PUT` `PATCH` `DELETE` `OPTIONS` `TRACE` `CONNECT` (case does not matter) |
+| `host` | one host name of the zone, no wildcard; not one that a more specific zone serves |
+| `endpoint` | the path template: starts with `/`, at most 512 bytes and 32 segments, written decoded (no `%`, `?`, `#`, spaces, `.` or `..` segments). A parameter is a whole segment `{name}` (name: 1 to 64 of `A-Z a-z 0-9 _ . -`); `/files/{name}.json` is refused. Empty segments and a trailing `/` are dropped when stored |
+| `request_body_schema` | optional: the JSON schema of the request body, see below. Without one the body is not checked |
+| `request_body_required` | default `false`; with a schema, an empty body breaks it |
+
+Answers carry `id` (also as `operation_id`), `zone_id`, `created_on`, `modified_on` (also as
+`last_updated`) and the fields above, the schema as fucf stores it.
+
+- Matching is per host and method. A `{name}` segment matches exactly one non-empty segment; any other
+  segment only itself (case-sensitive). Where several templates match, the one with a literal segment at
+  the first place they differ wins: `/users/me` before `/users/{id}`, `/users/{id}/posts` before
+  `/{a}/{b}/posts`. The request path is compared percent-decoded, with empty and `.` segments dropped and
+  `..` taking away the segment before it, so `/api//users/`, `/%61pi/users` and `/api/x/../users` are all
+  `/api/users`. Two operations that match the same requests (`/u/{id}` and `/u/{name}`) cannot both exist:
+  the second is a 409, and `POST .../operations` answers it with the one already there instead.
+- At most 2000 operations per zone. A schema is at most 64 KiB and nested at most 32 deep, the schemas of
+  a zone at most 2 MiB together; an `enum` holds at most 256 values.
+- **Fallthrough**: a request to a host that has operations, matching none of them by method and path, is a
+  fallthrough. Hosts without operations are not covered, and neither are `/cdn-cgi/` and
+  `/.well-known/acme-challenge/` (they are never acted on).
+- **Schema validation** runs for the operations with a schema. The request breaks the schema when its body
+  - is empty while `request_body_required` is set (an empty body passes otherwise);
+  - is not JSON: its `Content-Type` is not `application/json` or `*/*+json` (`application/problem+json`),
+    or it does not parse (serde_json, nested at most 128 deep);
+  - has a `Content-Encoding` other than `identity` (it is not decoded to be checked);
+  - was not read whole: the security checks buffer at most 1 MiB of a body. A larger (or streamed) body
+    cannot be checked and counts as breaking the schema, so that padding a body cannot carry it past the
+    check. This is stricter than skipping the check; an API that takes larger JSON bodies should leave
+    that operation without a schema;
+  - or does not keep to the schema.
+  The body still goes to the origin unchanged; nothing is consumed.
+- The schema language is this subset of JSON Schema: `type` (a name or a list of `object array string
+  number integer boolean null`; `nullable: true` as in OpenAPI 3.0), `properties`, `required`,
+  `additionalProperties` (`true`, `false` or a schema), `items` (one schema), `enum`, `const`,
+  `minLength`, `maxLength` (in characters), `minItems`, `maxItems`, `minimum`, `maximum`,
+  `exclusiveMinimum`, `exclusiveMaximum` (numbers, or OpenAPI 3.0's `true` next to `minimum` /
+  `maximum`). As in JSON Schema each keyword applies only to values of its kind, `1.0` is an integer and
+  equals `1`, and integers are compared exactly. Annotations are dropped when stored: `title`,
+  `description`, `default`, `example(s)`, `deprecated`, `readOnly`, `writeOnly`, `xml`, `externalDocs`,
+  `$comment`, `$schema`, `$id`, `$anchor`, `format` (not checked), `contentMediaType`, `discriminator`
+  and every `x-` key. A schema given through this API that uses anything else (`pattern`, `oneOf`,
+  `$ref`, ...) is a 400; an imported one has those parts left out, see below.
+- Security events of API Shield have the source `api_shield` and the rule id `schema_validation` or
+  `fallthrough`. The description names the operation and where the body broke the schema
+  (`$.items[2].name: expected string`), never a value from the body.
+
+The two actions (zone settings `api_shield_schema_action` and `api_shield_fallthrough_action`, also under
+[Zone settings](#zone-settings)) are `none` (the default: the findings only feed the rule fields), `log`
+or `block` (403). Through `.../settings/schema_validation`, `validation_default_mitigation_action` is
+Cloudflare's name for the first; `fallthrough_mitigation_action` is fucf's own name for the second. A PUT
+or PATCH may name either or both; an unknown field or value is a 400 and changes nothing. The actions run
+right after the [custom firewall rules](#rules), so a rule can act first and a `skip` rule skips them
+too, and before the security level, rate limits and managed rules. In rules,
+`cf.api_gateway.request_violates_schema` and `cf.api_gateway.fallthrough_detected` are booleans of the
+two findings (both `false` where the host has no operations):
+
+```
+cf.api_gateway.fallthrough_detected and http.request.uri.path contains "/admin"
+```
+
+**OpenAPI.** `POST .../openapi` takes an OpenAPI 3 document as the raw request body. It must be JSON: fucf
+has no YAML parser, so convert a YAML document first (a YAML body is a 400 saying so). Of the document
+fucf reads:
+
+- `servers`: each `http(s)` url on a host of the zone gives a host and a base path (`https://api.example.com/v1`
+  puts `/v1` in front of every path); variables stand for their `default`; relative urls (`/v1`) are on
+  `?host=` or the zone's apex. With `?host=`, only the servers on that host are used. A document without
+  servers is on `?host=` or the apex. Servers outside the zone are left out (a 400 when none is left);
+  servers of single paths or operations are not read.
+- `paths` and their methods (`get put post delete options head patch trace`); a path with a partial
+  template (`/files/{name}.json`) or a path item `$ref` is left out.
+- each operation's `requestBody` (also as a `$ref`): `required`, and the schema of `application/json`, or
+  else of the first `*/*+json` media type. Local `$ref`s (`#/components/...`) are followed; schemas nested
+  deeper than 32 are cut there (the cut part accepts anything). An operation with a JSON media type but no
+  schema accepts any JSON body. Bodies of the operation's other media types break the schema; an operation
+  without a JSON media type gets no schema.
+- Left out, and named in `upload_details.warnings`: parameters (API Shield checks bodies only), schema
+  keywords outside the subset (each only makes the check looser: `pattern`, `oneOf`, `allOf`, ...;
+  `patternProperties` also drops `additionalProperties` of its schema), schemas over 64 KiB in the subset
+  or the import's budget of 200 000 schema nodes (references followed) for the whole document (the
+  operation is added without a schema), everything above. At most 200 warnings are listed, then a count.
+
+An upload adds the operations that are not there and updates (replaces) those that are, by method, host
+and template; it never deletes one. All of them land or none does (over 2000 in the zone, a host another
+zone serves, ...: a 400).
+
+```json
+{ "operations": [ { "id": "…", "operation_id": "…", "method": "POST", "host": "api.example.com", "endpoint": "/v1/users", "request_body_schema": { "type": "object", "required": ["name"] }, "request_body_required": true, "…": "…" } ],
+  "created": 1, "updated": 0,
+  "upload_details": { "warnings": [ { "message": "POST /users: $.properties.email: \"pattern\" is not supported (…)" } ] } }
+```
+
+```sh
+curl -s -X POST "$BASE/zones/$ZONE/api_gateway/openapi" -H "Authorization: Bearer $TOKEN" --data-binary @openapi.json
+curl -s -X PATCH "$BASE/zones/$ZONE/api_gateway/settings/schema_validation" -H "Authorization: Bearer $TOKEN" \
+  -d '{"validation_default_mitigation_action": "block", "fallthrough_mitigation_action": "log"}'
+```
+
+Differences from Cloudflare: operations are added as plain JSON (no multipart upload, no saved "user
+schemas" to switch on and off: the inventory is the schema), there are no per-operation actions and no
+discovery of endpoints from traffic, and parameters, `format` and `pattern` are not checked. Tokens need
+`API Gateway Read` or `API Gateway Write` for the zone; the two settings can also be changed as zone
+settings (`Zone Settings Write`).
+
+### The fleet
+
+```
+GET    /system                            this node: role, build, configuration version, name servers, the peers' sync state
+GET    /fleet                             every node in detail (what it runs, its traffic, its sync and release state)
+POST   /fleet/{node}/actions              {"action": "restart|purge_cache"}: this node at once, a peer when it next gets in touch
+GET    /nodes
+POST   /nodes                             {"name", "ipv4", "ipv6", "continents", "enabled", "traffic_dns_gb", "traffic_throttle_gb",
+                                           "traffic_limit_gb", "traffic_period": "month|day", "traffic_reset_day", "rate_limit_mbps",
+                                           "dns_offload_mode": "drop|linear", "dns_silent_on_limit", "dc", "colo",
+                                           "role": "peer|accelerate", "accel_hosts"}
+GET    /nodes/{id}  PUT  PATCH  DELETE
+GET    /steering
+POST   /steering                          {"name", "priority", "countries", "regions", "continents", "asns", "as_orgs",
+                                           "action": "route|fastest|block", "nodes", "enabled"}
+PUT    /steering/{id}  PATCH  DELETE
+GET    /steering/test?ip=&ua=
+GET    /steering/measured                 the handshake round trips the nodes measured, per network and node
+GET    /proxy/rules                       the nodes' local reverse proxy
+POST   /proxy/rules                       {"name", "nodes", "listen_port", "hosts", "path_prefix", "exact_path", "rewrite_path",
+                                           "strip_prefix", "redirect_url", "redirect_status", "upstreams": [{"url", "weight",
+                                           "tls_insecure"}], "respond": {"status", "body", "content_type"}, "file_root",
+                                           "index_files", "auto_https", "https_redirect", "preserve_host",
+                                           "set_request_headers", "set_response_headers", "strip_response_headers",
+                                           "is_fallback", "priority"}
+GET    /proxy/rules/{id}  PUT  PATCH  DELETE
+GET    /releases                          the binary each node runs, and the roll-out
+PUT    /releases/{sha256}?signature=      the body is the signed binary: start rolling it out
+DELETE /releases/{sha256}                 take it back (nodes return to what they ran); ?forget=true only drops it
+GET    /releases/{sha256}/binary          for peers
+GET    /backup                            see "Backups"
+```
+
+A node with traffic limits:
+
+```sh
+curl -s -X POST $BASE/nodes -H "Authorization: Bearer $TOKEN" -d '{
+  "name": "nrt1", "ipv4": "203.0.113.10", "continents": ["AS"],
+  "traffic_dns_gb": 1000, "traffic_throttle_gb": 1250, "traffic_limit_gb": 1400, "rate_limit_mbps": 10
+}'
+```
+
+#### Steering by measured round trips
+
+A steering rule's `action` is `route` (the first node of `nodes` that can take the visitor; `nodes`
+is required), `block` (the DNS refuses these visitors; `nodes` is dropped) or `fastest`: the node
+that the visitor's network reaches soonest, as the nodes measured it. For `fastest`, `nodes` are the
+candidates (empty: every node).
+
+With the GeoIP database, each node takes the round trip of every visitor's TLS 1.3 handshake over
+TCP and every QUIC handshake, and keeps a running mean per network: the country with the province or
+state and the AS number (`CN-JS/4134`), the country and the AS number (`CN/4134`), the country with
+the province or state (`CN-JS`), and the country (`CN`). TLS 1.2 takes two round trips and is left
+out, and so are the fleet's own nodes and connections through the HTTP/3 front (that round trip is
+not the visitor's). What is new goes to the other nodes with the reports. A rule
+compares the candidates on the most precise of these networks that at least two of them have 5 or
+more handshakes of within the last day, and answers the fastest, for each address family. While
+nothing tells them apart, a candidate is picked at random; and 5 answers in a hundred go to a random
+candidate anyway, so every node keeps being measured.
+
+```
+GET /steering/measured
+```
+
+```json
+{ "CN": { "hkg1": { "ms": 41.3, "samples": 87, "age": 12 }, "nrt1": { "ms": 63.0, "samples": 40, "age": 95 } },
+  "CN/4134": { "hkg1": { "ms": 44.8, "samples": 31, "age": 12 } } }
+```
+
+Network, then node: `ms` is the running mean (a new handshake weighs a fifth), `samples` the
+handshakes in it, `age` the seconds since the last one. Measurements older than a day are left out, so
+a fleet that measured nothing yet answers `{}`; each node keeps at most 4000 networks.
+`GET /steering/test` answers `measured` too: the network a `fastest` rule would go by for that
+address and the nodes fastest first (`{"network", "nodes": [{"name", "ms"}]}`), or `null`. Both need
+Fleet Read.
+
+### Alerts
+
+The node that runs the panel (the one without `--panel-origin`) looks at the fleet every 30 seconds
+and tells the alert channels what changed: once when an alert starts, every 6 hours while it lasts,
+and once when it is over. What fires is kept in memory only: after a restart, whatever still fires
+is told again.
+
+| Event | Fires when | Over when |
+| --- | --- | --- |
+| `node_offline` | an enabled node (not the panel's own) missed 3 checks in a row; never within 2 minutes of the start, and the checks count from then on | it reports again |
+| `sync_lagging` | a node has been online for 5 minutes without running this node's configuration version | it runs it, or goes offline |
+| `certificate_failing` | a certificate pack failed to issue (no certificate at all), or the one in use ends within 14 days | it is renewed or deleted |
+| `traffic_limit` | a node is past a threshold of its traffic allowance (`dns_limited`, `throttled`, `limited`); a new tier is told again | it is back under |
+| `under_attack` | the automatic firewall switched a zone to under attack mode (not when it was set by hand) | the zone is switched back |
+| `origin_errors` | 3 origin error events of one zone within 5 minutes (each failing host is logged at most once a minute per status and node) | 5 minutes pass without one |
+| `new_script` | a zone with Page Shield and its `alerts` on has scripts its pages loaded for the first time within the last hour. The message names up to 5 and counts the rest. A new script in a later hour is told again, so a flood is told at most once an hour per zone | an hour passes without a new script |
+
+```
+GET    /alerts/channels
+POST   /alerts/channels                   {"name", "kind": "webhook|telegram", "enabled", "events": [...],
+                                           "url" (webhook), "bot_token", "chat_id" (telegram)}
+GET    /alerts/channels/{id}
+PUT    /alerts/channels/{id}  PATCH       the fields given change (PUT and PATCH alike)
+DELETE /alerts/channels/{id}
+POST   /alerts/channels/{id}/test         one test message, on or off; 502 with the reason if it did not arrive
+GET    /alerts/active                     {"evaluating", "checked_at", "alerts": [{"key", "event", "subject", "level",
+                                           "message", "since", "last_sent"}]}; "evaluating" is false on nodes that do not check
+```
+
+- `events` names at least one of the events above; an empty list is refused (a channel told of
+  nothing is a mistake), and so are unknown names.
+- A webhook `url` must be `https://`, name a public host (no `localhost`, no private, loopback or
+  reserved address, no `user:password@`) and is never sent to a private address whatever its name
+  resolves to. Redirects are not followed; anything but a 2xx answer counts as not delivered.
+- `bot_token` is the token BotFather gives (`<bot id>:<secret>`); `chat_id` is a numeric chat id
+  (negative for groups and channels) or `@channelname`. Messages go to the Bot API's `sendMessage`
+  as plain text.
+- At most 20 channels. Writes need an administrator (editors and viewers read); tokens need
+  Notifications Read / Write, which Fleet permissions do not include.
+- Secrets never come back: `url` shows as `https://host/***` and `bot_token` as `***`. Sending the
+  masked value back (or an empty one) keeps the stored secret, so a channel can be read, changed and
+  put back whole. Channels are part of the configuration (and of backups), secrets included.
+
+A webhook gets:
+
+```json
+{
+  "source": "fucf", "node": "eu-1", "sent_at": "2026-11-28T12:00:30.000000Z", "test": false,
+  "alerts": [{ "event": "node_offline", "subject": "us-1", "state": "firing", "repeat": false, "level": "",
+               "message": "节点 us-1 连续 3 次检查不在线 · node us-1 missed 3 checks in a row",
+               "since": "2026-11-28T12:00:30.000000Z", "at": "2026-11-28T12:00:30.000000Z" }],
+  "text": "fucf 告警 · alerts from eu-1\n\n触发 · FIRING node_offline us-1\n…"
+}
+```
+
+`state` is `firing` or `resolved`; `repeat` marks the 6-hourly reminder. A test message has
+`"test": true` and no alerts. Everything found in one check goes out as one message per channel.
+
+```sh
+curl -s -X POST $BASE/alerts/channels -H "Authorization: Bearer $TOKEN" -d '{
+  "name": "ops", "kind": "webhook", "url": "https://hooks.example.com/fucf",
+  "events": ["node_offline", "certificate_failing", "under_attack"]
+}'
+```
+
+### Human-check widgets (Turnstile-like)
+
+A widget puts the edge's challenge (the same detection and proof of work as a zone's challenge)
+into a site's own forms, and lets the site's backend check what came back, in the manner of
+Cloudflare Turnstile. Widgets belong to the account, like Turnstile sites; the id is the public
+sitekey.
+
+```
+GET    /challenges/widgets                         (also /accounts/{account_id}/challenges/widgets[...])
+POST   /challenges/widgets                         {"name", "domains": ["shop.example.com", ...], "mode": "managed"}
+                                                   the answer holds "secret": the only time it is shown
+GET    /challenges/widgets/{sitekey}
+PUT    /challenges/widgets/{sitekey}  PATCH        the fields given change (PUT and PATCH alike); the secret stays
+DELETE /challenges/widgets/{sitekey}
+POST   /challenges/widgets/{sitekey}/rotate_secret {} or {"invalidate_immediately": true}; the answer holds the
+                                                   new "secret", and the old one stops working at once
+```
+
+A widget reads back as `{"id", "sitekey", "name", "domains", "mode", "created_on", "modified_on"}`:
+never the secret or anything derived from it. Only the secret's SHA-256 is stored (and synced
+between nodes, and kept in backups); a lost secret can only be replaced by rotating it.
+
+- `domains`: 1 to 10 exact host names, lowercase (they are lowercased), at least two labels, no
+  wildcards, ports, paths or addresses. Each one a page may use the widget on; the puzzle is only
+  handed out on a host that is one of them and that a zone here proxies.
+- `name`: 1 to 254 characters, no control characters.
+- `mode`: only `managed` (a click is asked for when the browser looks doubtful; the puzzle is
+  never easier than a zone at `medium`, and as hard as the zone's when that is `high` or
+  `under_attack`).
+- Cloudflare's other fields are accepted at their defaults only (`bot_fight_mode`, `offlabel`,
+  `ephemeral_id`: false; `clearance_level`: `no_clearance`; `region`: `world`); `secret`,
+  `secret_sha256` and any other field are refused. `rotate_secret` with
+  `"invalidate_immediately": false` is refused, since there is no grace period for the old secret.
+- At most 50 widgets. Writes need an administrator (editors and viewers read); API tokens need
+  Turnstile Sites Read / Write, which Fleet permissions do not include.
+
+The page:
+
+```html
+<form method="post" action="/sign-up">
+  <script src="/cdn-cgi/challenge-platform/widget.js" async defer></script>
+  <div data-sitekey="0123456789abcdef0123456789abcdef"></div>
+  <button>Sign up</button>
+</form>
+```
+
+The script is loaded from the page's own host (every proxied host has it). It fetches its puzzle
+from `/cdn-cgi/challenge-platform/widget/ticket` and answers it at
+`/cdn-cgi/challenge-platform/widget/verify`, both on the page's own host: no CORS is offered,
+and requests a browser marks as cross-site are refused. A browser that passes gets a token, which
+the script writes into a hidden `fcf-challenge-response` field inside the element, and the element
+fires `fcf-challenge-success` (`event.detail.token`). A token is refreshed a little before its five
+minutes are up (`fcf-challenge-expired`); a failure fires `fcf-challenge-error` and shows a retry
+link. `window.fcfChallenge` has `render(el)` for elements added later, `reset(el)` for a new token
+(after a form was sent, since each token is accepted once) and `getResponse(el)`.
+
+The backend:
+
+```sh
+curl -s https://shop.example.com/cdn-cgi/challenge-platform/siteverify \
+  -d secret=fcfws_test-secret -d response="$TOKEN_FROM_THE_FORM" -d remoteip=198.51.100.7
+# {"success":true,"error-codes":[],"challenge_ts":"2026-11-28T12:00:30.000Z","hostname":"shop.example.com"}
+```
+
+- `POST` only, as `application/x-www-form-urlencoded` or `application/json` (string fields; a
+  field given twice in a form is refused), at most 16 KiB. It answers on any host a zone here
+  proxies and on the panel's host, over HTTPS only (plain HTTP from the node itself aside).
+- A token is good for five minutes, for the widget it was made for, on one of that widget's
+  domains, and once: a second check of the same token on the same node fails with
+  `timeout-or-duplicate`. The edge cannot tell the nodes apart in time, so a backend that checks a
+  token against two different nodes could have it accepted twice: check each token once.
+- `remoteip` is optional. When it is given it must be the address the browser had when it got the
+  token (IPv4 and IPv6 forms of one address are the same); otherwise the token is refused, which is
+  stricter than Turnstile.
+- Error codes: `missing-input-secret`, `invalid-input-secret` (no widget has that secret),
+  `missing-input-response`, `invalid-input-response` (not a token of this widget, or of another
+  host or address), `timeout-or-duplicate`, `bad-request` (not a POST, too large, not a form or JSON,
+  an unreadable `remoteip`, or a host that does not answer siteverify), `internal-error` (this node
+  remembers too many tokens to take a new one; try again). Nothing about a token, or about whether
+  a sitekey exists, is said before the secret is right.
+- `challenge_ts` and `hostname` are only in a successful answer. `idempotency_key` is not
+  supported (it is ignored).
+- A token is no clearance for the zone's own challenge, and the zone's clearance cookie is no
+  token: each is signed under a prefix of its own.
+
+### Between nodes
+
+These are for the fleet itself (the API token or a peer's credentials), not for tools:
+
+```
+GET    /replication/state                 what a node reports, and what it should run
+POST   /replication/report                a node's traffic, security events and status
+GET    /replication/sync                  ?since=&epoch=&since_accounts=&epoch_accounts=: what changed since then
+POST   /replication/sync                  changes pushed by a peer
 ```

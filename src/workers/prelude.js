@@ -1,6 +1,9 @@
 // Runtime prelude for fucf workers: a small implementation of the Fetch API
-// surface (Headers, Request, Response, URL, fetch) on top of three host
-// functions: __fetch(json) -> json, __bodyText(id) -> string, __log(string).
+// surface (Headers, Request, Response, URL, fetch) on top of host functions:
+// __fetch(json) -> json, __bodyText(id) -> string, __bodyBytes(id) ->
+// ArrayBuffer, __bodyPut(ArrayBuffer) -> id, __textBytes(string) ->
+// ArrayBuffer, __log(string), and the crypto / KV / D1 / Hyperdrive / workflow /
+// Analytics Engine ones (see mod.rs).
 (function () {
   "use strict";
   const lower = (s) => String(s).toLowerCase();
@@ -94,7 +97,15 @@
   }
 
   // Bodies are strings (`_text`) or opaque host-side byte buffers (`_bodyId`),
-  // so binary responses pass through a worker untouched.
+  // so binary bodies pass through a worker untouched. An ArrayBuffer or a view
+  // (Uint8Array, DataView, ...) is copied to the host when the body is made,
+  // as the Fetch API snapshots it then.
+  function putBytes(data) {
+    const u8 = toUint8(data);
+    const whole = u8.buffer instanceof ArrayBuffer && u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength;
+    const exact = whole ? u8.buffer : u8.slice().buffer;
+    return __bodyPut(exact);
+  }
   function initBody(self, body) {
     self._text = null;
     self._bodyId = null;
@@ -103,17 +114,30 @@
     if (body && body.__bodyOf) {
       self._text = body.__bodyOf._text;
       self._bodyId = body.__bodyOf._bodyId;
-    } else self._text = String(body);
+    } else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) self._bodyId = putBytes(body);
+    else self._text = String(body);
+  }
+  function takeBody(self) {
+    if (self.bodyUsed) throw new TypeError("Body has already been used");
+    self.bodyUsed = true;
   }
   const bodyMethods = {
     text() {
-      if (this.bodyUsed) return Promise.reject(new TypeError("Body has already been used"));
-      this.bodyUsed = true;
+      try { takeBody(this); } catch (e) { return Promise.reject(e); }
       if (this._text !== null) return Promise.resolve(this._text);
       if (this._bodyId !== null) return Promise.resolve(__bodyText(this._bodyId));
       return Promise.resolve("");
     },
     json() { return this.text().then(JSON.parse); },
+    arrayBuffer() {
+      try {
+        takeBody(this);
+        if (this._bodyId !== null) return Promise.resolve(__bodyBytes(this._bodyId));
+        if (this._text !== null) return Promise.resolve(__textBytes(this._text));
+        return Promise.resolve(new ArrayBuffer(0));
+      } catch (e) { return Promise.reject(e); }
+    },
+    bytes() { return this.arrayBuffer().then((b) => new Uint8Array(b)); },
   };
   const bodyGetter = {
     get() { return this._text === null && this._bodyId === null ? null : { __bodyOf: this }; },
@@ -634,13 +658,183 @@
       },
     };
   }
+  // ---- Hyperdrive (PostgreSQL) ----
+  // Parameters go as PostgreSQL text, the way node-postgres sends them;
+  // results come back as text and are turned into JS values for the
+  // types node-postgres turns (bool, int2/int4/oid, float4/float8, json,
+  // jsonb, bytea); int8, numeric, dates and the rest stay strings.
+  function hdArrayLiteral(arr) {
+    return "{" + arr.map((v) => {
+      if (v === null || v === undefined) return "NULL";
+      if (Array.isArray(v)) return hdArrayLiteral(v);
+      const t = encodeHdParam(v);
+      return '"' + t.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+    }).join(",") + "}";
+  }
+  function encodeHdParam(v) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === "boolean") return v ? "true" : "false";
+    if (typeof v === "number" || typeof v === "bigint") return String(v);
+    if (typeof v === "string") return v;
+    if (v instanceof Date) return v.toISOString();
+    if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
+      const u8 = toUint8(v);
+      let hex = "\\x";
+      for (let i = 0; i < u8.length; i++) hex += (u8[i] < 16 ? "0" : "") + u8[i].toString(16);
+      return hex;
+    }
+    if (Array.isArray(v)) return hdArrayLiteral(v);
+    return JSON.stringify(v);
+  }
+  function decodeHdVal(v, type) {
+    if (v === null) return null;
+    switch (type) {
+      case 16: return v === "t";
+      case 21: case 23: case 26: return parseInt(v, 10);
+      case 700: case 701: return parseFloat(v);
+      case 114: case 3802: return JSON.parse(v);
+      case 17: {
+        if (!v.startsWith("\\x")) return v;
+        const out = new Uint8Array((v.length - 2) / 2);
+        for (let i = 0; i < out.length; i++) out[i] = parseInt(v.substr(2 + 2 * i, 2), 16);
+        return out;
+      }
+      default: return v;
+    }
+  }
+  function makeHyperdriveBinding(b) {
+    return {
+      connectionString: b.connectionString,
+      host: b.host,
+      port: b.port,
+      user: b.user,
+      password: b.password,
+      database: b.database,
+      connect() {
+        throw new Error("Workers here have no TCP sockets: use query(sql, params) on the Hyperdrive binding instead of a database driver");
+      },
+      // query(sql, params) or query({ text, values, rowMode: "array" })
+      query(sql, params) {
+        try {
+          let rowMode = "object";
+          if (sql && typeof sql === "object") {
+            if (params === undefined) params = sql.values;
+            if (sql.rowMode === "array") rowMode = "array";
+            sql = sql.text;
+          }
+          if (typeof sql !== "string") throw new TypeError("query: the SQL must be a string");
+          const values = params === undefined || params === null ? [] : Array.from(params).map(encodeHdParam);
+          const res = JSON.parse(__hyperdriveQuery(JSON.stringify({ id: b.id, sql, params: values })));
+          if (res.error) {
+            const e = new Error(res.error.message);
+            ["code", "severity", "detail", "hint", "position"].forEach((k) => { if (res.error[k] !== undefined) e[k] = res.error[k]; });
+            return Promise.reject(e);
+          }
+          const types = res.fields.map((f) => f.dataTypeID);
+          const rows = res.rows.map((r) => {
+            const vals = r.map((v, i) => decodeHdVal(v, types[i]));
+            if (rowMode === "array") return vals;
+            const o = {};
+            res.fields.forEach((f, i) => { o[f.name] = vals[i]; });
+            return o;
+          });
+          return Promise.resolve({ command: res.command, rowCount: res.rowCount, fields: res.fields, rows });
+        } catch (e) { return Promise.reject(e); }
+      },
+    };
+  }
+  // Workflows (src/workers/workflows.rs): the binding's host calls take and
+  // give JSON; an instance is only its id, everything else is asked anew.
+  function wfCall(fn, arg) {
+    try { return Promise.resolve(JSON.parse(fn(JSON.stringify(arg)))); } catch (e) { return Promise.reject(e); }
+  }
+  function makeWorkflowInstance(workflow, id) {
+    const control = (action) => wfCall(__wfControl, { workflow, id, action }).then(() => undefined);
+    return {
+      id,
+      status() { return wfCall(__wfStatus, { workflow, id }); },
+      pause() { return control("pause"); },
+      resume() { return control("resume"); },
+      terminate() { return control("terminate"); },
+      restart() { return control("restart"); },
+    };
+  }
+  function makeWorkflowBinding(workflow) {
+    const createMany = (list) => wfCall(__wfCreate, {
+      workflow,
+      instances: list.map((o) => {
+        o = o || {};
+        return { id: o.id === undefined || o.id === null ? null : String(o.id), params: o.params === undefined ? null : o.params };
+      }),
+    });
+    return {
+      create(opts) { return createMany([opts]).then((ids) => makeWorkflowInstance(workflow, ids[0])); },
+      createBatch(list) {
+        if (!Array.isArray(list)) return Promise.reject(new TypeError("createBatch takes an array"));
+        return createMany(list).then((ids) => ids.map((id) => makeWorkflowInstance(workflow, id)));
+      },
+      get(id) {
+        id = String(id);
+        return wfCall(__wfStatus, { workflow, id }).then(() => makeWorkflowInstance(workflow, id));
+      },
+    };
+  }
+  class WorkflowEntrypoint {
+    constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+  }
+  // A step error that is not retried, whatever the step's retry limit says.
+  class NonRetryableError extends Error {
+    constructor(message, name) {
+      super(message);
+      this.name = name === undefined ? "NonRetryableError" : String(name);
+      this.__nonRetryable = true;
+    }
+  }
+  // ---- Analytics Engine ----
+  // writeDataPoint({ blobs, doubles, indexes }) returns nothing and never
+  // waits: the host checks the point again, cuts an index over 96 bytes and
+  // blobs over 16 KiB together, and drops what it cannot keep (see
+  // analytics_engine.rs). Wrong types throw a TypeError, as at Cloudflare.
+  function aeCell(v, what) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === "string") return v;
+    if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return { b64: bytesToB64(toUint8(v)) };
+    throw new TypeError("writeDataPoint: " + what + " must be strings, ArrayBuffers or null");
+  }
+  function makeAnalyticsEngineBinding(dataset) {
+    return {
+      writeDataPoint(point) {
+        if (point === undefined || point === null) point = {};
+        if (typeof point !== "object" || Array.isArray(point)) throw new TypeError("writeDataPoint: the data point must be an object");
+        const list = (k) => {
+          const v = point[k];
+          if (v === undefined || v === null) return [];
+          if (!Array.isArray(v)) throw new TypeError("writeDataPoint: " + k + " must be an array");
+          return v;
+        };
+        const out = {
+          blobs: list("blobs").map((v) => aeCell(v, "blobs")),
+          doubles: list("doubles").map((v) => {
+            if (typeof v === "number") return Number.isFinite(v) ? v : null;
+            if (typeof v === "bigint") return Number(v);
+            throw new TypeError("writeDataPoint: doubles must be numbers");
+          }),
+          indexes: list("indexes").map((v) => aeCell(v, "indexes")),
+        };
+        __aeWrite(JSON.stringify({ dataset, point: out }));
+      },
+    };
+  }
   function buildEnv(envJson) {
     const raw = JSON.parse(envJson);
     // Backward compatibility: if __env is a plain { KEY: "val" } object without __vars, return it directly.
-    if (!raw || typeof raw !== "object" || (!raw.__vars && !raw.__kv && !raw.__d1)) return raw;
+    if (!raw || typeof raw !== "object" || (!raw.__vars && !raw.__kv && !raw.__d1 && !raw.__hd && !raw.__wf && !raw.__ae)) return raw;
     const env = Object.assign({}, raw.__vars || {});
     if (raw.__kv) Object.keys(raw.__kv).forEach((b) => { env[b] = makeKvBinding(raw.__kv[b]); });
     if (raw.__d1) Object.keys(raw.__d1).forEach((b) => { env[b] = makeD1Binding(raw.__d1[b]); });
+    if (raw.__hd) Object.keys(raw.__hd).forEach((b) => { env[b] = makeHyperdriveBinding(raw.__hd[b]); });
+    if (raw.__wf) Object.keys(raw.__wf).forEach((b) => { env[b] = makeWorkflowBinding(raw.__wf[b]); });
+    if (raw.__ae) Object.keys(raw.__ae).forEach((b) => { env[b] = makeAnalyticsEngineBinding(raw.__ae[b]); });
     return env;
   }
 
@@ -648,6 +842,11 @@
     Headers, Request, Response, URL, URLSearchParams, fetch, console,
     TextEncoder, TextDecoder, crypto, CryptoKey,
     addEventListener(type, fn) { if (type === "fetch") listener = fn; },
+    // what `import { ... } from "cloudflare:workers"` reads (mod.rs, transform)
+    __cloudflare: {
+      "cloudflare:workers": { WorkflowEntrypoint },
+      "cloudflare:workflows": { NonRetryableError },
+    },
   });
 
   globalThis.__run = function (reqJson, envJson) {
@@ -746,5 +945,109 @@
     }).catch((e) => {
       globalThis.__err = String((e && e.stack) || e);
     });
+  };
+
+  // One execution of a workflow instance. `run` is replayed from the top:
+  // a step already done hands back its stored result (or its final error),
+  // a sleep already over resolves, and the first step that is not done is
+  // the one thing this execution does. Once it has settled (or a sleep is
+  // reached) the outcome goes to `__out` and every promise the script waits
+  // on from then on stays pending, so `run` stops there; the host stores the
+  // outcome and starts the next execution (crate::workers::workflows).
+  globalThis.__runWorkflow = function (inputJson, envJson) {
+    const input = JSON.parse(inputJson);
+    const env = buildEnv(envJson);
+    const steps = input.steps || {};
+    const own = (name) => (Object.prototype.hasOwnProperty.call(steps, name) ? steps[name] : undefined);
+    let done = false;
+    let claimed = false;
+    const settle = (outcome) => {
+      if (done) return;
+      done = true;
+      globalThis.__out = JSON.stringify(outcome);
+    };
+    const errorOf = (e) => ({
+      name: String((e && e.name) || "Error"),
+      message: String(e && e.message !== undefined ? e.message : e),
+    });
+    const never = () => new Promise(() => {});
+    // the value as JSON (undefined as null), or why it cannot be stored
+    const asJson = (v) => {
+      try {
+        const text = JSON.stringify(v === undefined ? null : v);
+        return { ok: true, value: text === undefined ? null : JSON.parse(text) };
+      } catch (e) {
+        return { ok: false, why: String((e && e.message) || e) };
+      }
+    };
+    const sleepDone = (past) => past && (past.state === "complete" || (past.state === "sleeping" && past.wake <= input.now));
+    const step = {
+      do(name, config, callback) {
+        if (typeof config === "function") { callback = config; config = undefined; }
+        name = String(name);
+        if (typeof callback !== "function") return Promise.reject(new TypeError("step.do needs a callback"));
+        const past = own(name);
+        if (past && past.state === "complete") return Promise.resolve(past.result);
+        if (past && past.state === "failed") {
+          const e = new Error(past.error.message);
+          e.name = past.error.name;
+          return Promise.reject(e);
+        }
+        if (done || claimed) return never();
+        claimed = true;
+        const cfg = asJson(config);
+        const config_ = cfg.ok ? cfg.value : null;
+        const started = Date.now();
+        const attempt = ((past && past.attempts) || 0) + 1;
+        return new Promise((resolve) => resolve(callback({ attempt }))).then((result) => {
+          const json = asJson(result);
+          settle(json.ok
+            ? { kind: "step", name, ok: true, result: json.value, config: config_, ms: Date.now() - started }
+            : { kind: "step", name, ok: false, error: { name: "TypeError", message: "the step's result is not JSON: " + json.why }, nonRetryable: true, config: config_, ms: Date.now() - started });
+          return never();
+        }, (e) => {
+          settle({ kind: "step", name, ok: false, error: errorOf(e), nonRetryable: !!(e && e.__nonRetryable), config: config_, ms: Date.now() - started });
+          return never();
+        });
+      },
+      sleep(name, duration) {
+        name = String(name);
+        const past = own(name);
+        if (sleepDone(past)) return Promise.resolve();
+        if (done || claimed) return never();
+        claimed = true;
+        if (past && past.state === "sleeping") settle({ kind: "sleep", name, until: past.wake });
+        else settle({ kind: "sleep", name, duration: duration === undefined ? null : duration });
+        return never();
+      },
+      sleepUntil(name, timestamp) {
+        name = String(name);
+        const past = own(name);
+        if (sleepDone(past)) return Promise.resolve();
+        if (done || claimed) return never();
+        claimed = true;
+        const until = past && past.state === "sleeping" ? past.wake
+          : timestamp instanceof Date ? timestamp.getTime()
+          : typeof timestamp === "number" ? timestamp : new Date(String(timestamp)).getTime();
+        settle({ kind: "sleep", name, until: Number.isFinite(until) ? until : null });
+        return never();
+      },
+    };
+    let p;
+    try {
+      const exported = globalThis.__exports || {};
+      const Cls = Object.prototype.hasOwnProperty.call(exported, input.class) ? exported[input.class] : undefined;
+      if (typeof Cls !== "function") throw new Error("the script exports no class named " + input.class);
+      const instance = new Cls({ waitUntil() {}, passThroughOnException() {} }, env);
+      if (typeof instance.run !== "function") throw new Error("the class " + input.class + " has no run(event, step) method");
+      const event = { payload: input.event.payload, timestamp: new Date(input.event.timestamp), instanceId: input.event.instanceId };
+      p = instance.run(event, step);
+    } catch (e) {
+      p = Promise.reject(e);
+    }
+    Promise.resolve(p).then((output) => {
+      const json = asJson(output);
+      settle(json.ok ? { kind: "complete", output: json.value } : { kind: "error", error: { name: "TypeError", message: "the output of run is not JSON: " + json.why } });
+    }, (e) => settle({ kind: "error", error: errorOf(e) }));
   };
 })();

@@ -22,6 +22,84 @@ struct Env {
 /// Makes the origin answer 503 for paths containing "flaky".
 static FLAKY_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The length of the test origin's large objects (paths under `/vid/`):
+/// three whole cache chunks and a part.
+const VIDEO_LEN: u64 = 3 * chunked::CHUNK + 12_345;
+/// The version of the objects under `/vid/` whose path holds "shifty".
+static SHIFTY: AtomicUsize = AtomicUsize::new(0);
+/// The range requests the origin got for paths under `/vid/`: path, `Range`, `If-Range`.
+static VIDEO_RANGES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The bytes of a large test object, different in each chunk and version.
+fn video_bytes(version: usize) -> Vec<u8> {
+    (0..VIDEO_LEN).map(|i| b'a' + ((i * 31 + version as u64 * 7 + i / chunked::CHUNK) % 26) as u8).collect()
+}
+
+/// A large object as an origin serves it. Paths with "norange" ignore
+/// `Range`; those with "shifty" honour it but ignore `If-Range` (so they
+/// can answer a part of another version); the others honour both
+/// ("unvalidated" ones have no entity tag, nor any other validator). "brief"
+/// ones are fresh for a second ("brief-swr" ones may then be answered stale
+/// while they are fetched anew).
+fn video(path: &str, range: Option<&str>, if_range: Option<&str>) -> axum::response::Response {
+    let version = if path.contains("shifty") { SHIFTY.load(Ordering::SeqCst) } else { 0 };
+    let etag = format!("\"vid{version}\"");
+    let data = video_bytes(version);
+    if let Some(r) = range {
+        VIDEO_RANGES.lock().unwrap().push(format!("{path} {r} {}", if_range.unwrap_or("-")));
+    }
+    let honoured = !path.contains("norange") && (path.contains("shifty") || if_range.is_none_or(|v| v == etag));
+    let part = range.filter(|_| honoured).and_then(|r| {
+        let (a, b) = r.strip_prefix("bytes=")?.split_once('-')?;
+        let a: u64 = a.parse().ok()?;
+        let b = if b.is_empty() { VIDEO_LEN - 1 } else { b.parse::<u64>().ok()?.min(VIDEO_LEN - 1) };
+        (a <= b).then_some((a, b))
+    });
+    let cc = match (path.contains("brief"), path.contains("swr")) {
+        (true, true) => "public, max-age=1, stale-while-revalidate=60",
+        (true, false) => "public, max-age=1",
+        _ => "public, max-age=60",
+    };
+    let mut builder = axum::http::Response::builder().header("cache-control", cc).header("cache-tag", "videos").header("content-type", "video/mp4");
+    if !path.contains("unvalidated") {
+        builder = builder.header("etag", &etag);
+    }
+    match part {
+        Some((a, b)) => builder
+            .status(206)
+            .header("content-range", format!("bytes {a}-{b}/{VIDEO_LEN}"))
+            .body(axum::body::Body::from(data[a as usize..=b as usize].to_vec()))
+            .unwrap(),
+        None => builder.body(axum::body::Body::from(data)).unwrap(),
+    }
+}
+
+/// A 400 x 200 PNG, red on the left and blue on the right; under
+/// `/img/anim` it carries an `acTL` chunk, as an animated PNG does, and
+/// under `/img/notes` the origin sends text.
+fn picture(path: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let headers = [("cache-control", "public, max-age=60"), ("content-type", "image/png")];
+    if path.starts_with("/img/notes") {
+        return ([("cache-control", "public, max-age=60"), ("content-type", "text/plain")], "not a picture").into_response();
+    }
+    let img = image::RgbImage::from_fn(400, 200, |x, _| if x < 200 { image::Rgb([255, 0, 0]) } else { image::Rgb([0, 0, 255]) });
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let mut png = png.into_inner();
+    if path.starts_with("/img/anim") {
+        let tail = png.split_off(33);
+        png.extend_from_slice(b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\0\0\0\0");
+        png.extend_from_slice(&tail);
+    }
+    (headers, png).into_response()
+}
+
+/// The test origin's page under `contact.html`.
+const CONTACT_PAGE: &str = "<!doctype html><html><head><title>info@example.com</title></head><body><p>Mail info@example.com</p>\
+    <a href=\"mailto:sales@example.com\" title=\"sales@example.com\">sales</a><script>var a = 'js@example.com';</script>\
+    <!--email_off-->off@example.com<!--/email_off--></body></html>";
+
 /// A body sent without announcing its length.
 struct Chunks(std::collections::VecDeque<Bytes>);
 
@@ -42,7 +120,38 @@ async fn origin(hits: Arc<AtomicUsize>, name: &'static str) -> u16 {
         let hits = hits.clone();
         async move {
             let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            if req.uri().path().starts_with("/echo-headers") {
+                // every request header, one `name: value` line each; the query asks for answer headers
+                use axum::response::IntoResponse;
+                let lines: Vec<String> = req.headers().iter().map(|(k, v)| format!("{k}: {}", v.to_str().unwrap_or("?"))).collect();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let mut resp = lines.join("\n").into_response();
+                if query.contains("powered") {
+                    resp.headers_mut().append("x-powered-by", "PHP/8.3".parse().unwrap());
+                    resp.headers_mut().append("x-powered-by", "Express".parse().unwrap());
+                }
+                if query.contains("own") {
+                    resp.headers_mut().insert("x-frame-options", "DENY".parse().unwrap());
+                }
+                return resp;
+            }
             let h_inm = req.headers().get("if-none-match").and_then(|v| v.to_str().ok()).map(String::from);
+            let (h_range, h_if_range) = (req.headers().get("range").and_then(|v| v.to_str().ok()).map(String::from), req.headers().get("if-range").and_then(|v| v.to_str().ok()).map(String::from));
+            let h_ae = req.headers().get("accept-encoding").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            if req.uri().path() == "/robots.txt" {
+                // a CRLF file that already has a group for GPTBot; none at all for www (404)
+                use axum::response::IntoResponse;
+                if req.headers().get("host").is_some_and(|h| h.as_bytes().starts_with(b"www.")) {
+                    return (axum::http::StatusCode::NOT_FOUND, "no robots here").into_response();
+                }
+                let file = format!(
+                    "# origin robots ae={h_ae} range={} inm={} method={}\r\nUser-agent: *\r\nDisallow: /private\r\n\r\nUser-agent: GPTBot\r\nAllow: /\r\n",
+                    h_range.as_deref().unwrap_or("-"),
+                    h_inm.as_deref().unwrap_or("-"),
+                    req.method(),
+                );
+                return ([("content-type", "text/plain"), ("cache-control", "public, max-age=60"), ("etag", "\"r1\"")], file).into_response();
+            }
             let (path, line) = {
             let h = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
             let path = req.uri().path().to_string();
@@ -63,11 +172,33 @@ async fn origin(hits: Arc<AtomicUsize>, name: &'static str) -> u16 {
             let text = format!("{line} body={}", String::from_utf8_lossy(&body));
             let cc = if path.contains("private") { "private" } else { "max-age=60" };
             use axum::response::IntoResponse;
+            if path.starts_with("/vid/") {
+                return video(&path, h_range.as_deref(), h_if_range.as_deref());
+            }
+            if path.starts_with("/img/") {
+                return picture(&path);
+            }
             if path.contains("etag") {
                 let status = if h_inm.as_deref() == Some("\"v1\"") { 304 } else { 200 };
                 let body = if status == 304 { String::new() } else { format!("etag-body hit={n}") };
                 return (axum::http::StatusCode::from_u16(status).unwrap(), [("etag", "\"v1\""), ("cache-control", "public, max-age=1")], body)
                     .into_response();
+            }
+            if path.contains("csp.html") {
+                // a page whose origin sets policies of its own
+                let headers = [("content-type", "text/html"), ("content-security-policy", "default-src 'self'"), ("content-security-policy-report-only", "img-src 'self'")];
+                return (headers, "<!doctype html><p>csp</p>").into_response();
+            }
+            if path.contains("contact.html") {
+                // a page with e-mail addresses in the places Scrape Shield looks at and leaves alone
+                let headers = [("content-type", "text/html; charset=utf-8"), ("cache-control", "public, max-age=60")];
+                if path.contains("gz") {
+                    use std::io::Write;
+                    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    gz.write_all(CONTACT_PAGE.as_bytes()).unwrap();
+                    return (headers, [("content-encoding", "gzip")], gz.finish().unwrap()).into_response();
+                }
+                return (headers, CONTACT_PAGE).into_response();
             }
             if path.contains("page.html") {
                 let html = "<!doctype html><html><HEAD><title>t</title></HEAD><body>hello</body></html>";
@@ -77,7 +208,20 @@ async fn origin(hits: Arc<AtomicUsize>, name: &'static str) -> u16 {
                     gz.write_all(html.as_bytes()).unwrap();
                     return ([("content-type", "text/html; charset=utf-8"), ("content-encoding", "gzip"), ("cf-ray", "abc-SIN")], gz.finish().unwrap()).into_response();
                 }
+                if path.contains("zs") {
+                    let packed = zstd::bulk::compress(html.as_bytes(), 3).unwrap();
+                    return ([("content-type", "text/html; charset=utf-8"), ("content-encoding", "zstd")], packed).into_response();
+                }
                 return ([("content-type", "text/html; charset=utf-8"), ("cf-ray", "abc-SIN")], html).into_response();
+            }
+            if path.starts_with("/zstd-origin/") {
+                // zstd when asked for it, or always under /always/ (an origin that ignores Accept-Encoding)
+                let headers = [("content-type", "text/css"), ("cache-control", "public, max-age=60")];
+                if path.contains("/always/") || crate::edge::compress::accepts(&h_ae, "zstd") {
+                    let packed = zstd::bulk::compress(format!("zstd hit={n}").as_bytes(), 3).unwrap();
+                    return (headers, [("content-encoding", "zstd")], packed).into_response();
+                }
+                return (headers, format!("plain hit={n}")).into_response();
             }
             if path.contains("big") {
                 return ([("content-type", "text/plain; charset=utf-8")], "compress me ".repeat(500)).into_response();
@@ -97,6 +241,9 @@ async fn origin(hits: Arc<AtomicUsize>, name: &'static str) -> u16 {
             }
             if path.contains("altsvc") {
                 return ([("alt-svc", "h3=\":443\"; ma=86400"), ("cache-control", "public, max-age=60")], "behind another CDN").into_response();
+            }
+            if path.contains("swr") {
+                return ([("cache-control", "public, max-age=1, stale-while-revalidate=60")], format!("swr hit={n}")).into_response();
             }
             if path.contains("lastmod") {
                 return ([("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")], "dated").into_response();
@@ -332,6 +479,27 @@ async fn caches_static_content() {
 }
 
 #[tokio::test]
+async fn a_rule_on_the_bot_score_stops_scripts_and_lets_browsers_through() {
+    let env = setup().await;
+    let rule = env
+        .store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "fcf.bot_score lt 30", "action": "block" }), true)
+        .unwrap();
+    let browser = "User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0\r\nAccept: text/html\r\nAccept-Language: en\r\nAccept-Encoding: gzip\r\n";
+    assert_eq!(send(&env, "GET", "example.com", "/", browser, "").await.status, 200);
+    assert_eq!(send(&env, "GET", "example.com", "/", "User-Agent: curl/8.5.0\r\nAccept: */*\r\n", "").await.status, 403);
+    assert_eq!(get(&env, "example.com", "/").await.status, 403, "no headers at all");
+    assert_eq!(env.hits.load(Ordering::SeqCst), 1, "only the browser reached the origin");
+
+    // the Cloudflare name works the same, here the other way round
+    env.store
+        .save_item::<FirewallRule>(&env.zone, Some(&rule.meta.id), json!({ "expression": "cf.bot_management.score gt 50" }), false)
+        .unwrap();
+    assert_eq!(send(&env, "GET", "example.com", "/", browser, "").await.status, 403);
+    assert_eq!(get(&env, "example.com", "/").await.status, 200);
+}
+
+#[tokio::test]
 async fn waf_blocks_and_logs() {
     let env = setup().await;
     let fw = |v| env.store.save_item::<FirewallRule>(&env.zone, None, v, true).unwrap();
@@ -489,6 +657,122 @@ async fn serves_https_with_sni_certificates() {
         true,
     );
     assert!(bad.is_err(), "certificates may only cover hosts of their own zone");
+}
+
+/// What a client presents to servers that ask for a certificate (none: nothing).
+type Identity = Option<(Vec<rustls::pki_types::CertificateDer<'static>>, rustls::pki_types::PrivateKeyDer<'static>)>;
+
+/// One request over TLS to `port` presenting `identity`: the status and the
+/// whole answer, or None when the handshake or the exchange failed.
+async fn ask_tls(port: u16, identity: Identity, path: &str) -> Option<(u16, String)> {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let connector = tokio_rustls::TlsConnector::from(tls::client_config_presenting(false, identity).unwrap());
+    let mut s = connector.connect(rustls::pki_types::ServerName::try_from("example.com").unwrap(), tcp).await.ok()?;
+    s.write_all(raw("GET", "example.com", path, "", "").as_bytes()).await.ok()?;
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf).await;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text.split(' ').nth(1).and_then(|s| s.parse().ok())?;
+    Some((status, text))
+}
+
+#[tokio::test]
+async fn a_zone_with_mtls_on_takes_only_visitors_with_a_verified_client_certificate() {
+    let env = setup().await;
+    let ca = mtls::test_certs::ca("fucf test client CA");
+    let (cfg, _) = tls::server_config_verifying(env.store.clone(), Some(tls::visitor_verifier(&ca.pem).unwrap())).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve(listener, env.edge.clone(), Some(cfg), false));
+    let valid = || Some(mtls::test_certs::client(&ca));
+    let foreign = || Some(mtls::test_certs::client(&mtls::test_certs::ca("another CA")));
+    let line = |text: &str, wanted: &str| text.lines().any(|l| l == wanted);
+
+    // off (the default): a certificate is asked for, not needed; the trace tells which
+    assert_eq!(env.store.get_zone(&env.zone).unwrap().settings.mtls, "off");
+    let (status, text) = ask_tls(port, None, "/hello").await.expect("no certificate is fine");
+    assert!(status == 200 && text.contains("origin=main"), "{text}");
+    let (status, text) = ask_tls(port, None, "/cdn-cgi/fucf-trace").await.unwrap();
+    assert!(status == 200 && line(&text, "client_cert=none"), "{text}");
+    let (status, text) = ask_tls(port, valid(), "/cdn-cgi/fucf-trace").await.unwrap();
+    assert!(status == 200 && line(&text, "client_cert=verified"), "{text}");
+    // one that does not verify fails the handshake, whatever the zone
+    assert!(ask_tls(port, foreign(), "/hello").await.is_none_or(|(status, _)| status != 200));
+    // rules see it
+    let rule = env
+        .store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "not cf.tls_client_auth.cert_verified and http.request.uri.path eq \"/ruled\"", "action": "block" }), true)
+        .unwrap();
+    assert_eq!(ask_tls(port, None, "/ruled").await.unwrap().0, 403);
+    assert_eq!(ask_tls(port, valid(), "/ruled").await.unwrap().0, 200);
+    env.store.delete_item::<FirewallRule>(&env.zone, &rule.meta.id).unwrap();
+
+    // on: nobody without a verified certificate gets anything of the zone, by any way in
+    assert!(env.store.update_setting(&env.zone, "mtls", json!("yes")).is_err());
+    assert!(env.store.update_setting(&env.zone, "mtls", json!(true)).is_err());
+    env.store.update_setting(&env.zone, "mtls", json!("on")).unwrap();
+    let (status, text) = ask_tls(port, valid(), "/hello").await.unwrap();
+    assert!(status == 200 && text.contains("origin=main"), "{text}");
+    assert_eq!(ask_tls(port, valid(), "/cdn-cgi/fucf-trace").await.unwrap().0, 200);
+    for path in ["/hello", "/cdn-cgi/fucf-trace", "/.well-known/acme-challenge/nothing-here"] {
+        assert_eq!(ask_tls(port, None, path).await.map(|(status, _)| status), Some(403), "{path}");
+    }
+    assert!(ask_tls(port, foreign(), "/hello").await.is_none_or(|(status, _)| status == 403));
+    // other names of the zone, plain HTTP, and a listener that asks for no certificate (it never sees one)
+    assert_eq!(ask_tls(port, None, "/hello").await.unwrap().0, 403);
+    assert_eq!(get(&env, "www.example.com", "/hello").await.status, 403);
+    assert_eq!(get(&env, "direct.example.com", "/hello").await.status, 403);
+    assert_eq!(get(&env, "example.com", "/hello").await.status, 403);
+    assert_eq!(send(&env, "GET", "example.com", "/ws", "Upgrade: websocket\r\nConnection: upgrade\r\n", "").await.status, 403);
+    assert_eq!(ask_tls(env.tls_port, valid(), "/hello").await.unwrap().0, 403);
+    // the HTTP/3 front passes on no certificate
+    let front_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_port = front_listener.local_addr().unwrap().port();
+    tokio::spawn(front::serve(front_listener, env.edge.clone()));
+    let forwarded = "X-Forwarded-For: 198.51.100.7\r\nX-Forwarded-Proto: https\r\n";
+    let r = exchange(TcpStream::connect(("127.0.0.1", front_port)).await.unwrap(), raw("GET", "example.com", "/hello", forwarded, "")).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    // nor does HTTP/3 without a certificate
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls(b"h3")).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let conn = endpoint.connect(([127, 0, 0, 1], env.tls_port).into(), "example.com").unwrap().await.unwrap();
+    let (mut driver, mut h3_sender) = ::h3::client::new(h3_quinn::Connection::new(conn)).await.unwrap();
+    tokio::spawn(async move {
+        std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    let mut stream = h3_sender.send_request(Request::builder().uri("https://example.com/hello").body(()).unwrap()).await.unwrap();
+    stream.finish().await.unwrap();
+    assert_eq!(stream.recv_response().await.unwrap().status(), StatusCode::FORBIDDEN);
+    // HTTP/3 on a QUIC listener that asks for certificates: with one, and without
+    let (quic_tls, _) = tls::server_config_verifying(env.store.clone(), Some(tls::visitor_verifier(&ca.pem).unwrap())).unwrap();
+    let mut quic_tls = (*quic_tls).clone();
+    quic_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(quic_tls)).unwrap();
+    let quic = quinn::Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(quic_crypto)), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let quic_port = quic.local_addr().unwrap().port();
+    tokio::spawn(h3::serve(quic, env.edge.clone()));
+    for (identity, expected) in [(valid(), StatusCode::OK), (None, StatusCode::FORBIDDEN)] {
+        let mut client_tls = (*tls::client_config_presenting(false, identity).unwrap()).clone();
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap())));
+        let conn = endpoint.connect(([127, 0, 0, 1], quic_port).into(), "example.com").unwrap().await.unwrap();
+        let (mut driver, mut h3_sender) = ::h3::client::new(h3_quinn::Connection::new(conn)).await.unwrap();
+        tokio::spawn(async move {
+            std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let mut stream = h3_sender.send_request(Request::builder().uri("https://example.com/hello").body(()).unwrap()).await.unwrap();
+        stream.finish().await.unwrap();
+        assert_eq!(stream.recv_response().await.unwrap().status(), expected);
+    }
+    // a host of no zone is not concerned
+    assert_eq!(get(&env, "stranger.org", "/cdn-cgi/fucf-trace").await.status, 200);
+
+    // off again: as before
+    env.store.update_setting(&env.zone, "mtls", json!("off")).unwrap();
+    assert_eq!(ask_tls(port, None, "/hello").await.unwrap().0, 200);
+    assert_eq!(get(&env, "example.com", "/hello").await.status, 200);
 }
 
 #[tokio::test]
@@ -786,6 +1070,63 @@ async fn redirect_transform_and_cache_rules() {
 }
 
 #[tokio::test]
+async fn a_cache_rule_keeps_one_copy_per_value_of_the_headers_and_cookies_it_names() {
+    let env = setup().await;
+    let rule = json!({
+        "expression": "starts_with(http.request.uri.path, \"/keyed/\")", "cache": true,
+        "cache_key_headers": ["X-Lang"], "cache_key_cookies": ["variant"],
+    });
+    let saved = env.store.save_item::<CacheRule>(&env.zone, None, rule, true).unwrap();
+    assert_eq!(saved.cache_key_headers, vec!["x-lang"], "header names are kept in lower case");
+    let ask = |extra: String| {
+        let env = &env;
+        async move {
+            let r = send(env, "GET", "example.com", "/keyed/page?x=1", &extra, "").await;
+            let hit = r.body.rsplit("hit=").next().unwrap_or("").split(' ').next().unwrap_or("").to_string();
+            (r.header("fcf-cache-status").map(String::from), hit)
+        }
+    };
+    let s = |v: &str| v.to_string();
+    let first = ask(s("X-Lang: en\r\n")).await;
+    assert_eq!(first.0.as_deref(), Some("MISS"));
+    assert_eq!(ask(s("X-Lang: en\r\n")).await, (Some(s("HIT")), first.1.clone()));
+    assert_eq!(ask(s("x-lang: en\r\nCookie: other=1\r\n")).await, (Some(s("HIT")), first.1.clone()), "other cookies do not count");
+    assert_eq!(ask(s("X-Lang: de\r\n")).await.0.as_deref(), Some("MISS"), "another value, another copy");
+    assert_eq!(ask(s("")).await.0.as_deref(), Some("MISS"), "a missing header is a value of its own");
+    let with_cookie = ask(s("X-Lang: en\r\nCookie: a=1;  variant=b\r\n")).await;
+    assert_eq!(with_cookie.0.as_deref(), Some("MISS"));
+    assert_eq!(ask(s("X-Lang: en\r\nCookie: variant=b; a=2\r\n")).await, (Some(s("HIT")), with_cookie.1.clone()));
+    assert_eq!(ask(s("X-Lang: de\r\n")).await.0.as_deref(), Some("HIT"));
+
+    // a purge by URL finds every copy of it, whatever the values
+    assert_eq!(env.edge.cache.purge_urls(&env.zone, &["https://example.com/keyed/page?x=1".into()], false), 4);
+    assert_eq!(ask(s("X-Lang: en\r\n")).await.0.as_deref(), Some("MISS"));
+    assert_eq!(env.edge.cache.purge_urls(&env.zone, &["example.com/keyed/".into()], true), 1, "and a purge by prefix");
+
+    // values that would make the key too long are neither stored nor looked up
+    let long = format!("X-Lang: {}\r\n", "l".repeat(crate::edge::cachekey::MAX_KEY));
+    let a = ask(long.clone()).await;
+    let b = ask(long).await;
+    assert_eq!((a.0.as_deref(), b.0.as_deref()), (Some("BYPASS"), Some("BYPASS")));
+    assert_ne!(a.1, b.1, "both went to the origin");
+
+    // without the rule's names, the key is the URL's as before: headers and cookies do not count
+    let plain = |extra: &'static str| send(&env, "GET", "example.com", "/plain/app.js", extra, "");
+    assert_eq!(plain("X-Lang: en\r\n").await.header("fcf-cache-status"), Some("MISS"));
+    assert_eq!(plain("X-Lang: de\r\nCookie: variant=b\r\n").await.header("fcf-cache-status"), Some("HIT"));
+    let long = format!("X-Lang: {}\r\n", "l".repeat(crate::edge::cachekey::MAX_KEY));
+    let r = send(&env, "GET", "example.com", "/plain/app.js", &long, "").await;
+    assert_eq!(r.header("fcf-cache-status"), Some("HIT"), "the limit is only for keys a rule added to");
+
+    // names the rule may not hold are refused
+    for bad in [json!({ "cache_key_headers": ["x a"] }), json!({ "cache_key_cookies": ["a=b"] }), json!({ "cache_key_headers": [""] })] {
+        let mut body = json!({ "expression": "", "cache": true });
+        body.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(env.store.save_item::<CacheRule>(&env.zone, None, body, true).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
 async fn revalidates_and_answers_conditional_requests() {
     let env = setup().await;
     let first = get(&env, "example.com", "/etag/doc").await;
@@ -840,9 +1181,48 @@ async fn compresses_responses() {
     brotli::BrotliDecompress(&mut &body[..], &mut out).unwrap();
     assert_eq!(out.len(), plain_len);
 
+    let (head, body) = fetch("gzip, zstd").await;
+    assert!(head.contains("content-encoding: zstd") && head.contains(&format!("content-length: {}", body.len())), "{head}");
+    assert_eq!(zstd::stream::decode_all(&body[..]).unwrap().len(), plain_len);
+    let (head, _) = fetch("zstd;q=0, gzip").await;
+    assert!(head.contains("content-encoding: gzip"), "{head}");
+
     // small bodies and non-text types are left alone
     let small = send(&env, "GET", "example.com", "/hello", "Accept-Encoding: gzip\r\n", "").await;
     assert!(small.header("content-encoding").is_none() && small.body.contains("origin=main"));
+}
+
+#[tokio::test]
+async fn a_visitor_that_does_not_take_zstd_never_gets_a_zstd_body_from_the_cache() {
+    let env = setup().await;
+    let (chrome, safari) = ("Accept-Encoding: gzip, deflate, br, zstd\r\n", "Accept-Encoding: gzip, deflate, br\r\n");
+    let hits = || env.hits.load(Ordering::SeqCst);
+
+    let first = send(&env, "GET", "example.com", "/zstd-origin/a.css", chrome, "").await;
+    assert_eq!((first.header("content-encoding"), first.header("fcf-cache-status")), (Some("zstd"), Some("MISS")), "{}", first.head);
+    let again = send(&env, "GET", "example.com", "/zstd-origin/a.css", chrome, "").await;
+    assert_eq!((again.header("content-encoding"), again.header("fcf-cache-status")), (Some("zstd"), Some("HIT")));
+    assert_eq!(hits(), 1);
+    // a client that takes less gets the origin's plain answer, never the zstd copy;
+    // that plain copy then serves every client, zstd-only ones included
+    let r = send(&env, "GET", "example.com", "/zstd-origin/a.css", safari, "").await;
+    assert!(r.header("content-encoding").is_none() && r.body == "plain hit=2" && r.header("fcf-cache-status") == Some("MISS"), "{} {}", r.head, r.body);
+    for extra in ["Accept-Encoding: zstd;q=0, gzip\r\n", "", "Accept-Encoding: ZSTD\r\n", safari] {
+        let r = send(&env, "GET", "example.com", "/zstd-origin/a.css", extra, "").await;
+        assert!(r.header("content-encoding").is_none() && r.body == "plain hit=2" && r.header("fcf-cache-status") == Some("HIT"), "{extra}: {} {}", r.head, r.body);
+    }
+    let again = send(&env, "GET", "example.com", "/zstd-origin/a.css", chrome, "").await;
+    assert_eq!(again.header("content-encoding"), Some("zstd"), "the compressed copy is still there for those that take it");
+    assert_eq!(hits(), 2);
+
+    // an origin that sends zstd to anyone: passed on as it came, never kept for the next visitor
+    let before = hits();
+    for extra in [safari, safari, ""] {
+        let r = send(&env, "GET", "example.com", "/zstd-origin/always/b.css", extra, "").await;
+        assert_eq!(r.header("content-encoding"), Some("zstd"));
+        assert_ne!(r.header("fcf-cache-status"), Some("HIT"));
+    }
+    assert_eq!(hits(), before + 3, "each one went to the origin");
 }
 
 #[tokio::test]
@@ -1263,11 +1643,14 @@ async fn cdn_cgi_is_the_edge_itself() {
     let expected = [
         ("h", "example.com"), ("ip", "127.0.0.1"), ("visit_scheme", "http"), ("uag", "probe/1.0"), ("colo", "AU"), ("dc", "1"),
         ("http", "http/1.1"), ("loc", "XX"), ("tls", "off"), ("sni", "off"), ("warp", "off"), ("zone", "example.com"), ("limit", "ok"),
+        ("client_cert", "none"),
     ];
     for (key, value) in expected {
         assert_eq!(t.get(key).map(String::as_str), Some(value), "{key} in {}", r.body);
     }
     assert_eq!(t["ray"], r.header("fucf-ray").unwrap());
+    // a tool's User-Agent and no browser headers: the bot side of the score
+    assert!(t["bot"].parse::<i64>().is_ok_and(|bot| (1..30).contains(&bot)), "{}", r.body);
     assert!(t["ts"].split_once('.').is_some_and(|(secs, millis)| secs.len() == 10 && millis.len() == 3), "{}", t["ts"]);
     assert!(t["fl"].split_once('f').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())), "{}", t["fl"]);
     assert!(r.body.starts_with(&format!("fl={}\nh=example.com\nip=127.0.0.1\nts=", t["fl"])), "Cloudflare's keys come first, in its order: {}", r.body);
@@ -1291,7 +1674,10 @@ async fn cdn_cgi_is_the_edge_itself() {
     for (key, value) in expected {
         assert_eq!(t.get(key).map(String::as_str), Some(value), "{key} in {body}");
     }
-    assert!(!t["kex"].is_empty(), "{body}");
+    // the client config is the edge's own (origin pulls), which offers the post-quantum hybrid first
+    assert_eq!(t["kex"], "X25519MLKEM768", "{body}");
+    let bot: i64 = t["bot"].parse().unwrap();
+    assert!((1..=99).contains(&bot), "{body}");
 
     // and over HTTP/3
     use bytes::Buf;
@@ -1341,10 +1727,11 @@ async fn cdn_cgi_is_the_edge_itself() {
     assert!(warp::cached(&env.edge, "b").is_none());
 
     // nothing else exists under /cdn-cgi, and nothing of it ever reaches an origin
-    for path in ["/cdn-cgi", "/cdn-cgi/", "/cdn-cgi/trace", "/cdn-cgi/fucf-trace/more", "/cdn-cgi/fucf-warped", "/cdn-cgi/limit", "/cdn-cgi/limit/nothing.css", "/cdn-cgi/l/email-protection"] {
+    for path in ["/cdn-cgi", "/cdn-cgi/", "/cdn-cgi/trace", "/cdn-cgi/fucf-trace/more", "/cdn-cgi/fucf-warped", "/cdn-cgi/limit", "/cdn-cgi/limit/nothing.css", "/cdn-cgi/l/email-protection/x", "/cdn-cgi/scripts/5c5dd728/cloudflare-static/email-decode.min.js"] {
         assert_eq!(get(&env, "example.com", path).await.status, 404, "{path}");
     }
-    assert_eq!(send(&env, "POST", "www.example.com", "/cdn-cgi/rum", "", "payload").await.status, 404);
+    // Web Analytics' beacon endpoint is the edge's too: for a zone without it, an empty 204
+    assert_eq!(send(&env, "POST", "www.example.com", "/cdn-cgi/rum", "", "payload").await.status, 204);
     assert_eq!(hits(), 0, "the origin saw none of this");
     // ... while a path that merely looks alike is the origin's
     env.store.delete_item::<FirewallRule>(&env.zone, &env.store.items::<FirewallRule>(&env.zone).unwrap()[0].meta.id).unwrap();
@@ -1431,7 +1818,7 @@ async fn grpc_listener(tls: Option<Arc<rustls::ServerConfig>>) -> u16 {
 fn origin_tls(alpn: &[&[u8]]) -> Arc<rustls::ServerConfig> {
     let cert = rcgen::generate_simple_self_signed(vec!["backend.internal".to_string()]).unwrap();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::edge::tls::crypto())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -2069,6 +2456,162 @@ fn panel_origin_is_an_address_reached_under_the_panel_name() {
 }
 
 #[tokio::test]
+async fn a_zone_can_add_preload_hints_to_its_pages_and_only_to_them() {
+    let env = setup().await;
+    assert!(get(&env, "example.com", "/page.html").await.header("link").is_none(), "none by default");
+    let hints = json!(["</app.css>; rel=preload; as=style", "<https://cdn.example.net>; rel=preconnect; crossorigin"]);
+    env.store.update_setting(&env.zone, "early_hints_links", hints).unwrap();
+    let r = get(&env, "example.com", "/page.html").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("link"), Some("</app.css>; rel=preload; as=style, <https://cdn.example.net>; rel=preconnect; crossorigin"), "{}", r.head);
+    assert!(!r.head.starts_with("HTTP/1.1 103"), "no informational answer is sent");
+    for uri in ["/hello", "/big/file.txt"] {
+        assert!(get(&env, "example.com", uri).await.header("link").is_none(), "{uri} is not a page");
+    }
+    // the edge's own pages are not the zone's: an unknown host gets none
+    assert!(get(&env, "nope.example.com", "/page.html").await.header("link").is_none());
+
+    for bad in [json!(["</a.css>; rel=stylesheet"]), json!(["</a.css>; rel=preload; as=style\r\nX-Evil: 1"]), json!("</a.css>; rel=preload; as=style"), json!([1])] {
+        assert!(env.store.update_setting(&env.zone, "early_hints_links", bad.clone()).is_err(), "{bad}");
+    }
+    env.store.update_setting(&env.zone, "early_hints_links", json!([])).unwrap();
+    assert!(get(&env, "example.com", "/page.html").await.header("link").is_none(), "cleared");
+}
+
+#[tokio::test]
+async fn page_shield_adds_its_policy_to_html_pages_and_counts_the_scripts_browsers_report() {
+    let env = setup().await;
+    let report = "/cdn-cgi/script_monitor/report";
+    let csp2 = |document: &str, blocked: &str| json!({ "csp-report": { "document-uri": document, "blocked-uri": blocked, "effective-directive": "script-src-elem" } }).to_string();
+    let post = |ctype: &str, body: String| {
+        let extra = format!("Content-Type: {ctype}\r\n");
+        let env = &env;
+        async move { send(env, "POST", "example.com", report, &extra, &body).await }
+    };
+    assert!(get(&env, "example.com", "/page.html").await.header("content-security-policy-report-only").is_none(), "off by default");
+    // a zone without Page Shield takes nothing, and says nothing about it
+    assert_eq!(post("application/csp-report", csp2("https://example.com/page.html", "https://cdn.example.net/early.js")).await.status, 204);
+    assert!(env.edge.page_shield.scripts(&env.zone).is_empty());
+
+    env.store.update_setting(&env.zone, "page_shield", json!({ "enabled": true })).unwrap();
+    let r = get(&env, "example.com", "/page.html").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-security-policy-report-only"), Some("script-src 'none'; report-uri /cdn-cgi/script_monitor/report"), "{}", r.head);
+    assert!(r.header("content-security-policy").is_none() && r.header("reporting-endpoints").is_none(), "plain HTTP: report-uri only\n{}", r.head);
+    assert!(get(&env, "example.com", "/hello").await.header("content-security-policy-report-only").is_none(), "not a page");
+
+    // the origin's own policies stay as they are, ours is one more line
+    let r = get(&env, "example.com", "/csp.html").await;
+    let lines = |name: &str| r.head.lines().filter(|l| l.split_once(':').is_some_and(|(k, _)| k.eq_ignore_ascii_case(name))).map(|l| l.split_once(':').unwrap().1.trim().to_string()).collect::<Vec<_>>();
+    assert_eq!(lines("content-security-policy"), vec!["default-src 'self'"], "{}", r.head);
+    assert_eq!(lines("content-security-policy-report-only"), vec!["img-src 'self'", "script-src 'none'; report-uri /cdn-cgi/script_monitor/report"], "{}", r.head);
+
+    // both report formats; the query string of a script is never kept
+    assert_eq!(post("application/csp-report", csp2("https://example.com/page.html", "https://cdn.example.net/lib.js?v=1&token=abc")).await.status, 204);
+    let batch = json!([
+        { "type": "csp-violation", "url": "https://example.com/", "body": { "documentURL": "https://example.com/", "blockedURL": "https://CDN.example.net:443/app.js#x", "effectiveDirective": "script-src-elem" } },
+        { "type": "csp-violation", "url": "https://example.net/", "body": { "documentURL": "https://example.net/", "blockedURL": "https://cdn.example.net/elsewhere.js", "effectiveDirective": "script-src-elem" } },
+        { "type": "csp-violation", "url": "https://example.com/", "body": { "documentURL": "https://example.com/", "blockedURL": "https://cdn.example.net/style.css", "effectiveDirective": "style-src-elem" } },
+    ]);
+    assert_eq!(post("application/reports+json", batch.to_string()).await.status, 204);
+    let mut seen: Vec<(String, u64)> = env.edge.page_shield.scripts(&env.zone).into_iter().map(|(url, s)| (url, s.count)).collect();
+    seen.sort();
+    assert_eq!(seen, vec![("https://cdn.example.net/app.js".to_string(), 1), ("https://cdn.example.net/lib.js".to_string(), 1)], "another page's report and a style are not scripts of this zone");
+
+    // what the endpoint refuses
+    assert_eq!(get(&env, "example.com", report).await.status, 405);
+    assert_eq!(post("text/plain", csp2("https://example.com/", "https://cdn.example.net/x.js")).await.status, 415);
+    assert_eq!(post("application/csp-report", "{not json".to_string()).await.status, 400);
+    // a body declared too large is refused before it is read
+    let big = format!("POST {report} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nContent-Type: application/csp-report\r\nContent-Length: {}\r\n\r\n{{", pageshield::MAX_BODY + 1);
+    assert_eq!(exchange(TcpStream::connect(("127.0.0.1", env.port)).await.unwrap(), big).await.status, 413);
+    assert_eq!(env.edge.page_shield.scripts(&env.zone).len(), 2);
+
+    assert!(env.store.update_setting(&env.zone, "page_shield", json!({ "enabled": true, "policy": "script-src 'self'\r\nX-Evil: 1" })).is_err());
+    assert!(env.store.update_setting(&env.zone, "page_shield", json!({ "enabled": true, "mode": "enforce" })).is_err(), "enforce needs a policy of its own");
+    env.store.update_setting(&env.zone, "page_shield", json!({ "enabled": true, "mode": "enforce", "policy": "script-src 'self'" })).unwrap();
+    let r = get(&env, "example.com", "/page.html").await;
+    assert_eq!(r.header("content-security-policy"), Some("script-src 'self'; report-uri /cdn-cgi/script_monitor/report"), "{}", r.head);
+}
+
+/// An answer with its body as bytes (a picture is no text).
+async fn fetch(env: &Env, method: &str, host: &str, uri: &str, extra: &str) -> (Reply, Vec<u8>) {
+    let mut s = TcpStream::connect(("127.0.0.1", env.port)).await.unwrap();
+    s.write_all(raw(method, host, uri, extra, "").as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf).await;
+    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").map_or(buf.len(), |i| i + 4);
+    let head = String::from_utf8_lossy(&buf[..end]).trim_end().to_string();
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    (Reply { status, head, body: String::new() }, buf[end..].to_vec())
+}
+
+#[tokio::test]
+async fn images_are_resized_for_a_zone_that_turns_it_on_and_only_from_its_own_paths() {
+    let env = setup().await;
+    let url = "/cdn-cgi/image/width=100,format=webp/img/a.png";
+    let (r, _) = fetch(&env, "GET", "example.com", url, "").await;
+    assert!(r.header("fcf-resized").is_none(), "off by default: the path goes to the origin as it is");
+    env.store.update_setting(&env.zone, "image_resizing", json!(true)).unwrap();
+    let before = env.hits.load(Ordering::SeqCst);
+
+    let (r, body) = fetch(&env, "GET", "example.com", url, "").await;
+    assert_eq!(r.status, 200, "{}", r.head);
+    assert_eq!((r.header("content-type"), r.header("fcf-resized"), r.header("fcf-cache-status")), (Some("image/webp"), Some("100x50"), Some("MISS")), "{}", r.head);
+    assert_eq!(r.header("content-length"), Some(body.len().to_string().as_str()));
+    let img = image::load_from_memory(&body).unwrap();
+    assert_eq!((img.width(), img.height()), (100, 50));
+    assert_eq!(img.to_rgb8().get_pixel(10, 25).0, [255, 0, 0]);
+    let etag = r.header("etag").unwrap().to_string();
+
+    let (r, again) = fetch(&env, "GET", "example.com", url, "").await;
+    assert_eq!((r.header("fcf-cache-status"), again.len()), (Some("HIT"), body.len()), "{}", r.head);
+    assert_eq!(env.hits.load(Ordering::SeqCst), before + 1, "the original came from the origin once");
+    let (r, _) = fetch(&env, "GET", "example.com", url, &format!("If-None-Match: {etag}\r\n")).await;
+    assert_eq!(r.status, 304, "{}", r.head);
+    let (r, head_body) = fetch(&env, "HEAD", "example.com", url, "").await;
+    assert_eq!((r.status, r.header("content-type"), head_body.len()), (200, Some("image/webp"), 0), "{}", r.head);
+
+    // other options are another result, and the host may be written in full
+    let (r, body) = fetch(&env, "GET", "example.com", "/cdn-cgi/image/w=50,h=50,fit=cover/https://example.com/img/a.png", "").await;
+    assert_eq!((r.header("content-type"), r.header("fcf-resized")), (Some("image/png"), Some("50x50")), "{}", r.head);
+    assert_eq!(image::guess_format(&body).unwrap(), image::ImageFormat::Png);
+
+    // what is not to be transformed goes as it came
+    for (path, why) in [("/cdn-cgi/image/width=100/img/anim.png", "original; animated"), ("/cdn-cgi/image/width=100/img/notes.txt", "original; unsupported"), ("/cdn-cgi/image/blur=9/img/a.png", "original; unchanged")] {
+        let (r, _) = fetch(&env, "GET", "example.com", path, "").await;
+        assert_eq!((r.status, r.header("fcf-resized")), (200, Some(why)), "{path}: {}", r.head);
+    }
+
+    // no open proxy, and nothing but GET and HEAD
+    for (method, path, status) in [
+        ("GET", "/cdn-cgi/image/width=100/https://other.example.net/img/a.png", 400),
+        ("GET", "/cdn-cgi/image/width=100//other.example.net/img/a.png", 400),
+        ("GET", "/cdn-cgi/image/width=100/https://user@example.com/img/a.png", 400),
+        ("GET", "/cdn-cgi/image/width=100", 400),
+        ("GET", "/cdn-cgi/image/width=100/cdn-cgi/fucf-trace", 400),
+        ("POST", url, 405),
+    ] {
+        let (r, _) = fetch(&env, method, "example.com", path, "").await;
+        assert_eq!(r.status, status, "{method} {path}: {}", r.head);
+    }
+    let hits = env.hits.load(Ordering::SeqCst);
+
+    // the firewall sees the original's path
+    env.store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "starts_with(http.request.uri.path, \"/img/secret\")", "action": "block" }), true)
+        .unwrap();
+    let (r, _) = fetch(&env, "GET", "example.com", "/cdn-cgi/image/width=10/img/secret.png", "").await;
+    assert_eq!((r.status, r.header("fcf-resized")), (403, None), "{}", r.head);
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits, "a blocked original is never fetched");
+
+    // a host the edge does not serve for a zone gets nothing of it
+    let (r, _) = fetch(&env, "GET", "nope.example.com", url, "").await;
+    assert!(r.header("fcf-resized").is_none() && r.status != 200, "{}", r.head);
+    assert!(env.store.update_setting(&env.zone, "image_resizing", json!("yes")).is_err());
+}
+
+#[tokio::test]
 async fn pages_get_the_script_and_scripts_get_json() {
     let env = setup().await;
     let r = get(&env, "example.com", "/page.html").await;
@@ -2078,6 +2621,8 @@ async fn pages_get_the_script_and_scripts_get_json() {
     assert!(r.header("fcf-cache-status").is_some() && r.header("cf-cache-status").is_none());
     let r = get(&env, "example.com", "/gz/page.html").await;
     assert!(r.body.contains(super::SCRIPT_TAG) && r.body.contains("hello"), "{}", r.body);
+    let r = get(&env, "example.com", "/zs/page.html").await;
+    assert!(r.body.contains(super::SCRIPT_TAG) && r.body.contains("hello") && r.header("content-encoding").is_none(), "{}", r.body);
     let r = get(&env, "example.com", "/cdn-cgi/challenge-platform/fcf.js").await;
     assert!(r.status == 200 && r.body.contains("fcf-mitigated") && r.header("content-type").unwrap().contains("javascript"));
     let r = get(&env, "example.com", "/cdn-cgi/challenge-platform/ticket").await;
@@ -2117,6 +2662,24 @@ async fn the_panel_is_answered_here_when_its_node_is_gone() {
 }
 
 #[tokio::test]
+async fn a_stale_copy_is_served_at_once_while_a_new_one_is_fetched() {
+    let env = setup().await;
+    tokio::spawn(env.edge.clone().refresh_stale());
+    let ask = || get(&env, "www.example.com", "/swr/app.js");
+    let first = ask().await;
+    assert_eq!((first.header("fcf-cache-status"), ask().await.header("fcf-cache-status")), (Some("MISS"), Some("HIT")));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // past its freshness: the old copy at once ...
+    let stale = ask().await;
+    assert_eq!((stale.header("fcf-cache-status"), stale.body.as_str()), (Some("UPDATING"), first.body.as_str()));
+    // ... and the one fetched meanwhile from then on
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let fresh = ask().await;
+    assert_eq!(fresh.header("fcf-cache-status"), Some("HIT"));
+    assert_ne!(fresh.body, first.body, "fetched anew behind the visitor's back");
+}
+
+#[tokio::test]
 async fn a_node_named_by_its_address_answers_sync_itself() {
     let env = setup().await;
     let _ = env.edge.panel.set(("panel.example.net".to_string(), ([127, 0, 0, 1], env.origin_port).into()));
@@ -2140,4 +2703,1148 @@ async fn a_node_named_by_its_address_answers_sync_itself() {
     assert!(tried());
     send(&env, "GET", "panel.example.net", "/client/v4/zones", "fucf-sync-direct: seal\r\n", "").await;
     assert!(tried());
+}
+
+#[tokio::test]
+async fn every_answered_request_lands_in_the_request_log() {
+    let env = setup().await;
+    let all = || reqlog::Filter { zone_id: env.zone.clone(), ..Default::default() };
+    let ua = format!("Mozilla/5.0 {}", "中".repeat(100));
+    let r = send(&env, "POST", "www.example.com", "/submit/form?token=test-token", &format!("User-Agent: {ua}\r\n"), "a=1").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let page = env.edge.reqlog.query(None, 10, &all());
+    assert_eq!(page.entries.len(), 1);
+    let (seq, e) = &page.entries[0];
+    assert_eq!(*seq, 1);
+    assert_eq!((e.method.as_str(), e.host.as_str(), e.path.as_str(), e.status), ("POST", "www.example.com", "/submit/form", 200), "no query string");
+    assert_eq!(e.zone_id, env.zone);
+    assert_eq!(Some(e.ray.as_str()), r.header("fucf-ray"), "the ray the visitor was given");
+    assert_eq!((e.cache.as_str(), e.protocol, e.action), ("DYNAMIC", "HTTP/1.1", ""));
+    assert_eq!(e.client_ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+    assert_eq!(e.node, "local");
+    assert!(e.user_agent.len() <= reqlog::UA_MAX && ua.starts_with(e.user_agent.as_str()), "{}", e.user_agent);
+    assert!(e.user_agent.len() > reqlog::UA_MAX - 3, "cut at the last whole character");
+
+    // blocked and challenged requests are logged with what was done to them
+    env.store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "starts_with(http.request.uri.path, \"/admin\")", "action": "block" }), true)
+        .unwrap();
+    env.store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "http.request.uri.path eq \"/shop\"", "action": "js_challenge" }), true)
+        .unwrap();
+    assert_eq!(get(&env, "example.com", "/admin/users").await.status, 403);
+    assert_eq!(get(&env, "example.com", "/shop").await.status, 403);
+    let long = format!("/{}", "a".repeat(reqlog::PATH_MAX + 50));
+    get(&env, "example.com", &long).await;
+    let page = env.edge.reqlog.query(Some(1), 10, &all());
+    let got: Vec<(u16, &str, usize)> = page.entries.iter().map(|(_, e)| (e.status, e.action, e.path.len())).collect();
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[..2], [(403, "block", "/admin/users".len()), (403, "challenge", "/shop".len())]);
+    assert_eq!(got[2].2, reqlog::PATH_MAX, "long paths are cut");
+
+    // hosts that belong to no zone are in nobody's log
+    assert_eq!(get(&env, "other.org", "/").await.status, 404);
+    assert_eq!(env.edge.reqlog.newest(), 4);
+}
+
+#[tokio::test]
+async fn a_full_waiting_room_queues_page_loads_and_lets_admitted_visitors_through() {
+    let env = setup().await;
+    let room: waiting::WaitingRoom = env
+        .store
+        .save_item(&env.zone, None, json!({ "name": "all", "host": "www.example.com", "total_active_users": 1, "new_users_per_minute": 1 }), true)
+        .unwrap();
+    let set_cookies = |r: &Reply| -> Vec<String> {
+        r.head
+            .lines()
+            .filter_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).map(|(_, v)| v.trim().to_string()))
+            .collect()
+    };
+    let value_of = |set_cookie: &str| set_cookie.split(';').next().unwrap().to_string();
+
+    // the first visitor gets in and is given its admission
+    let first = get(&env, "www.example.com", "/").await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert!(first.body.contains("origin=main GET /"), "{}", first.body);
+    let given = set_cookies(&first);
+    assert_eq!(given.len(), 1, "{given:?}");
+    assert!(given[0].starts_with(&format!("{}={}.", waiting::COOKIE, room.meta.id)), "{}", given[0]);
+    assert!(given[0].ends_with("; Path=/; Max-Age=300; HttpOnly; SameSite=Lax"), "plain HTTP: no Secure: {}", given[0]);
+    let admission = value_of(&given[0]);
+
+    // the room is full: the next page load waits, the origin never sees it
+    let hits = env.hits.load(Ordering::SeqCst);
+    let queued = send(&env, "GET", "www.example.com", "/page", "Accept: text/html\r\n", "").await;
+    assert_eq!(queued.status, 200);
+    assert_eq!(queued.header("fcf-waiting-room"), Some("queued"));
+    assert_eq!(queued.header("cache-control"), Some("no-store"));
+    assert_eq!(queued.header("retry-after"), Some(waiting::REFRESH_SECS.to_string().as_str()));
+    assert!(queued.body.contains("http-equiv=\"refresh\""), "{}", queued.body);
+    let ticket = set_cookies(&queued);
+    assert!(ticket.len() == 1 && ticket[0].starts_with(&format!("{}=", waiting::TICKET_COOKIE)), "{ticket:?}");
+    // shown again, the ticket keeps its place (and the line does not grow)
+    let again = send(&env, "GET", "www.example.com", "/page", &format!("Cookie: {}\r\n", value_of(&ticket[0])), "").await;
+    assert_eq!(again.header("fcf-waiting-room"), Some("queued"));
+    assert_eq!(env.edge.waiting.counts(&room.meta.id), (1, 1));
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits);
+
+    // the admitted visitor passes
+    let back = send(&env, "GET", "www.example.com", "/page", &format!("Cookie: a=b; {admission}\r\n"), "").await;
+    assert!(back.status == 200 && back.header("fcf-waiting-room").is_none(), "{}", back.body);
+    assert!(set_cookies(&back).is_empty(), "a fresh session is not renewed");
+    // a tampered admission counts as none
+    let forged = admission.replacen('.', ".0", 1);
+    let r = send(&env, "GET", "www.example.com", "/page", &format!("Cookie: {forged}\r\n"), "").await;
+    assert_eq!(r.header("fcf-waiting-room"), Some("queued"));
+
+    // what does not wait: assets and API calls, posts, /cdn-cgi/, another host, what a skip rule lets through
+    for extra in ["Accept: image/png\r\n", "Sec-Fetch-Mode: no-cors\r\n", "X-Requested-With: XMLHttpRequest\r\n"] {
+        let r = send(&env, "GET", "www.example.com", "/app.js", extra, "").await;
+        assert!(r.header("fcf-waiting-room").is_none(), "{extra}");
+    }
+    let r = send(&env, "POST", "www.example.com", "/form", "Accept: text/html\r\n", "a=1").await;
+    assert!(r.header("fcf-waiting-room").is_none(), "a post is not a page load");
+    assert!(get(&env, "www.example.com", "/cdn-cgi/anything").await.header("fcf-waiting-room").is_none());
+    assert!(get(&env, "example.com", "/").await.header("fcf-waiting-room").is_none());
+    env.store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "http.request.headers[\"x-internal\"] eq \"yes\"", "action": "skip" }), true)
+        .unwrap();
+    let r = send(&env, "GET", "www.example.com", "/", "X-Internal: yes\r\n", "").await;
+    assert!(r.status == 200 && r.header("fcf-waiting-room").is_none(), "{}", r.body);
+
+    // a disabled room lets everybody through
+    env.store.save_item::<waiting::WaitingRoom>(&env.zone, Some(&room.meta.id), json!({ "enabled": false }), false).unwrap();
+    let r = get(&env, "www.example.com", "/page").await;
+    assert!(r.status == 200 && r.header("fcf-waiting-room").is_none() && set_cookies(&r).is_empty(), "{}", r.body);
+}
+
+#[tokio::test]
+async fn the_admission_cookie_is_scoped_to_the_rooms_path() {
+    let env = setup().await;
+    env.store
+        .save_item::<waiting::WaitingRoom>(
+            &env.zone,
+            None,
+            json!({ "name": "shop", "host": "example.com", "path_prefix": "/shop", "total_active_users": 5, "new_users_per_minute": 5, "session_minutes": 2 }),
+            true,
+        )
+        .unwrap();
+    let r = get(&env, "example.com", "/shopping").await;
+    assert!(r.header("set-cookie").is_none(), "/shopping is not under /shop");
+    let r = get(&env, "example.com", "/shop/cart").await;
+    assert_eq!(r.status, 200);
+    let c = r.header("set-cookie").unwrap_or_default().to_string();
+    assert!(c.ends_with("; Path=/shop; Max-Age=120; HttpOnly; SameSite=Lax"), "{c}");
+}
+
+/// The cache key of a plain-HTTP request for `path` on example.com that
+/// takes no compression (as the raw test requests are).
+fn video_key(path: &str) -> String {
+    cache::cache_key(false, "example.com", path, "", &HeaderMap::new())
+}
+
+/// Which of the four chunks of the object at `path` the cache has (of any fill).
+async fn video_chunks(env: &Env, path: &str) -> Vec<bool> {
+    let base = Cache::shared_key(&video_key(path));
+    let mut out = Vec::new();
+    for n in 0..4 {
+        out.push(env.edge.cache.lookup_exact(&chunked::chunk_key(&base, n)).await.is_some());
+    }
+    out
+}
+
+/// The cache's entry for the object at `path`, if any.
+async fn video_entry(env: &Env, path: &str) -> Option<Arc<cache::Entry>> {
+    env.edge.cache.lookup(&video_key(path)).await
+}
+
+fn forget_chunk(env: &Env, path: &str, n: u64) {
+    env.edge.cache.remove(&chunked::chunk_key(&Cache::shared_key(&video_key(path)), n));
+}
+
+/// The range requests the origin got for `path`.
+fn ranges_asked(path: &str) -> Vec<String> {
+    VIDEO_RANGES.lock().unwrap().iter().filter(|l| l.split(' ').next() == Some(path)).cloned().collect()
+}
+
+/// Is the entry of the object at `path` gone, and which of its chunks are left?
+async fn video_gone(env: &Env, path: &str) -> (bool, Vec<bool>) {
+    (video_entry(env, path).await.is_none(), video_chunks(env, path).await)
+}
+
+async fn ranged(env: &Env, path: &str, range: &str) -> Reply {
+    send(env, "GET", "example.com", path, &format!("Range: {range}\r\n"), "").await
+}
+
+const C: u64 = chunked::CHUNK;
+
+#[tokio::test]
+async fn large_objects_are_kept_in_chunks_and_served_whole_and_by_range() {
+    let env = setup().await;
+    env.store.update_setting(&env.zone, "cache_chunking", json!(C)).unwrap();
+    let hits = || env.hits.load(Ordering::SeqCst);
+    let path = "/vid/ranged-whole.bin";
+    let data = video_bytes(0);
+
+    let first = get(&env, "example.com", path).await;
+    assert_eq!((first.status, first.header("fcf-cache-status")), (200, Some("MISS")));
+    assert!(first.body.as_bytes() == data, "the first visitor gets the whole object");
+    assert_eq!(first.header("content-length"), Some(VIDEO_LEN.to_string().as_str()));
+    let entry = video_entry(&env, path).await.unwrap();
+    assert!(entry.body.is_empty() && matches!(&entry.piece, Some(cache::Piece::Meta { total, .. }) if *total == VIDEO_LEN), "{:?}", entry.piece);
+    assert_eq!(video_chunks(&env, path).await, [true; 4]);
+
+    let again = get(&env, "example.com", path).await;
+    assert_eq!((again.status, again.header("fcf-cache-status"), hits()), (200, Some("HIT"), 1));
+    assert!(again.body.as_bytes() == data);
+    assert_eq!((again.header("content-length"), again.header("accept-ranges"), again.header("etag")), (Some(VIDEO_LEN.to_string().as_str()), Some("bytes"), Some("\"vid0\"")));
+    assert!(again.header("fucf-chunked").is_none() && again.header("cache-tag").is_none(), "nothing of how it is kept shows");
+
+    let part = ranged(&env, path, "bytes=100-199").await;
+    assert_eq!((part.status, part.header("fcf-cache-status"), part.header("content-range")), (206, Some("HIT"), Some(format!("bytes 100-199/{VIDEO_LEN}").as_str())));
+    assert!(part.body.as_bytes() == &data[100..200]);
+    let across = ranged(&env, path, &format!("bytes={}-{}", C - 5, 2 * C + 5)).await;
+    assert!(across.status == 206 && across.body.as_bytes() == &data[(C - 5) as usize..=(2 * C + 5) as usize], "a range over three chunks");
+    let tail = ranged(&env, path, "bytes=-10").await;
+    assert!(tail.status == 206 && tail.body.as_bytes() == &data[data.len() - 10..]);
+    let open = ranged(&env, path, &format!("bytes={}-", 3 * C)).await;
+    assert!(open.status == 206 && open.body.as_bytes() == &data[3 * C as usize..], "the last, partial chunk");
+    let beyond = ranged(&env, path, &format!("bytes={VIDEO_LEN}-")).await;
+    assert_eq!((beyond.status, beyond.header("content-range")), (416, Some(format!("bytes */{VIDEO_LEN}").as_str())));
+    let head = send(&env, "HEAD", "example.com", path, "", "").await;
+    assert_eq!((head.status, head.header("content-length"), head.body.as_str()), (200, Some(VIDEO_LEN.to_string().as_str()), ""));
+    let unchanged = send(&env, "GET", "example.com", path, "If-None-Match: \"vid0\"\r\n", "").await;
+    assert_eq!((unchanged.status, unchanged.body.as_str()), (304, ""));
+    assert_eq!(hits(), 1, "all of that came from the cache");
+    assert!(ranges_asked(path).is_empty(), "and the origin was never asked for a range");
+}
+
+#[tokio::test]
+async fn a_chunk_the_cache_let_go_is_fetched_again_by_itself() {
+    let env = setup().await;
+    env.store.update_setting(&env.zone, "cache_chunking", json!(C)).unwrap();
+    let hits = || env.hits.load(Ordering::SeqCst);
+    let path = "/vid/ranged-refill.bin";
+    let data = video_bytes(0);
+    assert_eq!(get(&env, "example.com", path).await.header("fcf-cache-status"), Some("MISS"));
+
+    forget_chunk(&env, path, 2);
+    let part = ranged(&env, path, "bytes=0-9").await;
+    assert_eq!((part.status, part.header("fcf-cache-status"), hits()), (206, Some("HIT"), 1), "what is there is served");
+    let whole = get(&env, "example.com", path).await;
+    assert_eq!((whole.status, whole.header("fcf-cache-status"), hits()), (200, Some("MISS"), 2));
+    assert!(whole.body.as_bytes() == data, "the whole object, the missing chunk from the origin");
+    assert_eq!(ranges_asked(path), [format!("{path} bytes={}-{} \"vid0\"", 2 * C, 3 * C - 1)], "just that chunk, of that version");
+    assert_eq!(video_chunks(&env, path).await, [true; 4], "and it is kept again");
+    assert_eq!(get(&env, "example.com", path).await.header("fcf-cache-status"), Some("HIT"));
+
+    // two missing chunks: one request from the first to the last of them
+    forget_chunk(&env, path, 1);
+    forget_chunk(&env, path, 3);
+    let range = format!("bytes={}-{}", C + 5, 3 * C + 5);
+    let part = ranged(&env, path, &range).await;
+    assert_eq!((part.status, part.header("fcf-cache-status")), (206, Some("MISS")));
+    assert!(part.body.as_bytes() == &data[(C + 5) as usize..=(3 * C + 5) as usize]);
+    assert_eq!(ranges_asked(path)[1], format!("{path} bytes={C}-{} \"vid0\"", VIDEO_LEN - 1));
+    assert_eq!((hits(), video_chunks(&env, path).await), (3, vec![true; 4]));
+    let again = ranged(&env, path, &range).await;
+    assert_eq!((again.header("fcf-cache-status"), hits()), (Some("HIT"), 3));
+}
+
+#[tokio::test]
+async fn an_origin_that_ignores_ranges_gets_the_object_kept_whole_once() {
+    let env = setup().await;
+    env.store.update_setting(&env.zone, "cache_chunking", json!(C)).unwrap();
+    let hits = || env.hits.load(Ordering::SeqCst);
+    let path = "/vid/norange-a.bin";
+    let data = video_bytes(0);
+    get(&env, "example.com", path).await;
+    assert_eq!(video_chunks(&env, path).await, [true; 4], "an origin's whole answer is kept in chunks all the same");
+
+    forget_chunk(&env, path, 1);
+    let whole = get(&env, "example.com", path).await;
+    assert_eq!((whole.status, whole.header("fcf-cache-status"), hits()), (200, Some("MISS"), 2), "one request, its whole answer used");
+    assert!(whole.body.as_bytes() == data);
+    assert_eq!(ranges_asked(path).len(), 1);
+    let entry = video_entry(&env, path).await.unwrap();
+    assert!(entry.piece.is_none() && entry.body.len() as u64 == VIDEO_LEN, "now kept whole");
+    let part = ranged(&env, path, "bytes=5-9").await;
+    assert_eq!((part.status, part.header("fcf-cache-status"), hits()), (206, Some("HIT"), 2));
+    assert!(part.body.as_bytes() == &data[5..10]);
+
+    // a range request whose chunk is gone: the origin's whole answer goes to the visitor, as without chunks
+    let path = "/vid/norange-b.bin";
+    get(&env, "example.com", path).await;
+    forget_chunk(&env, path, 0);
+    let part = ranged(&env, path, "bytes=0-9").await;
+    assert_eq!((part.status, part.header("fcf-cache-status"), hits()), (200, Some("DYNAMIC"), 4));
+    assert!(part.body.as_bytes() == data);
+    assert!(video_entry(&env, path).await.is_none(), "the entry whose chunks could not be had is gone");
+}
+
+#[tokio::test]
+async fn chunks_of_two_versions_are_never_served_together() {
+    let env = setup().await;
+    env.store.update_setting(&env.zone, "cache_chunking", json!(C)).unwrap();
+    SHIFTY.store(0, Ordering::SeqCst);
+    let hits = || env.hits.load(Ordering::SeqCst);
+    let path = "/vid/shifty-a.bin";
+    assert!(get(&env, "example.com", path).await.body.as_bytes() == video_bytes(0));
+
+    // the object changes at the origin while a chunk is gone: the range the origin answers
+    // is of the new version, so it is not used; the object is fetched whole instead
+    SHIFTY.store(1, Ordering::SeqCst);
+    forget_chunk(&env, path, 2);
+    let whole = get(&env, "example.com", path).await;
+    assert_eq!((whole.status, whole.header("fcf-cache-status"), whole.header("etag"), hits()), (200, Some("MISS"), Some("\"vid1\""), 3));
+    assert!(whole.body.as_bytes() == video_bytes(1), "all of the new version, nothing of the old");
+    assert_eq!(ranges_asked(path), [format!("{path} bytes={}-{} \"vid0\"", 2 * C, 3 * C - 1)]);
+    let entry = video_entry(&env, path).await.unwrap();
+    assert!(entry.piece.is_none(), "kept whole this once");
+    let again = get(&env, "example.com", path).await;
+    assert!(again.header("fcf-cache-status") == Some("HIT") && again.body.as_bytes() == video_bytes(1));
+    SHIFTY.store(0, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn purges_remove_every_chunk_of_an_object() {
+    let env = setup().await;
+    env.store.update_setting(&env.zone, "cache_chunking", json!(C)).unwrap();
+    let path = "/vid/ranged-purged.bin";
+    let purges: [(&str, Box<dyn Fn(&Env) -> usize>); 4] = [
+        ("url", Box::new(|env: &Env| env.edge.cache.purge_urls(&env.zone, &[format!("https://example.com{path}")], false))),
+        ("host", Box::new(|env: &Env| env.edge.cache.purge_urls(&env.zone, &["example.com/".into()], true))),
+        ("tag", Box::new(|env: &Env| env.edge.cache.purge_tags(&env.zone, &["videos".into()]))),
+        ("everything", Box::new(|env: &Env| env.edge.cache.purge_zone(&env.zone))),
+    ];
+    for (how, purge) in purges {
+        assert_eq!(get(&env, "example.com", path).await.header("fcf-cache-status"), Some("MISS"), "{how}");
+        assert_eq!(video_gone(&env, path).await, (false, vec![true; 4]));
+        assert_eq!(purge(&env), 1, "{how}: one object");
+        assert_eq!(video_gone(&env, path).await, (true, vec![false; 4]), "{how}");
+    }
+    assert_eq!(get(&env, "example.com", path).await.header("fcf-cache-status"), Some("MISS"));
+}
+
+#[tokio::test]
+async fn an_expired_chunked_object_is_fetched_anew_or_served_stale() {
+    let env = setup().await;
+    env.store.update_setting(&env.zone, "cache_chunking", json!(C)).unwrap();
+    let path = "/vid/ranged-brief.bin";
+    let data = video_bytes(0);
+    assert_eq!(get(&env, "example.com", path).await.header("fcf-cache-status"), Some("MISS"));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let renewed = get(&env, "example.com", path).await;
+    assert!(renewed.header("fcf-cache-status") == Some("EXPIRED") && renewed.body.as_bytes() == data);
+    assert_eq!(get(&env, "example.com", path).await.header("fcf-cache-status"), Some("HIT"));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let rule = json!({ "expression": "http.request.uri.path contains \"ranged-brief\"", "origin_port": closed, "priority": 1 });
+    env.store.save_item::<OriginRule>(&env.zone, None, rule, true).unwrap();
+    let stale = get(&env, "example.com", path).await;
+    assert_eq!((stale.status, stale.header("fcf-cache-status")), (200, Some("STALE")));
+    assert!(stale.body.as_bytes() == data);
+    // without a chunk it needs, the error is what the visitor gets
+    forget_chunk(&env, path, 3);
+    assert_eq!(get(&env, "example.com", path).await.status, 521);
+}
+
+#[tokio::test]
+async fn with_chunking_off_large_objects_are_cached_whole_as_before() {
+    let env = setup().await;
+    let hits = || env.hits.load(Ordering::SeqCst);
+    for bad in [json!(1), json!(C - 1), json!(cache::MAX_OBJECT + 1), json!(-1), json!("on")] {
+        assert!(env.store.update_setting(&env.zone, "cache_chunking", bad.clone()).is_err(), "{bad}");
+    }
+    assert_eq!(env.store.snapshot().zones.values().next().unwrap().zone.settings.cache_chunking, 0, "off by default");
+    let path = "/vid/ranged-off.bin";
+    let data = video_bytes(0);
+    assert_eq!(get(&env, "example.com", path).await.header("fcf-cache-status"), Some("MISS"));
+    let entry = video_entry(&env, path).await.unwrap();
+    assert!(entry.piece.is_none() && entry.body.len() as u64 == VIDEO_LEN, "one whole entry");
+    assert_eq!(video_chunks(&env, path).await, [false; 4]);
+    let part = ranged(&env, path, "bytes=100-199").await;
+    assert!(part.status == 206 && part.header("fcf-cache-status") == Some("HIT") && part.body.as_bytes() == &data[100..200]);
+    assert_eq!(hits(), 1);
+    // a range request for what is not cached goes to the origin as it is, as before
+    let cold = ranged(&env, "/vid/ranged-off-cold.bin", "bytes=0-9").await;
+    assert_eq!((cold.status, cold.header("fcf-cache-status")), (206, Some("DYNAMIC")));
+    assert!(cold.body.as_bytes() == &data[..10]);
+    assert!(video_entry(&env, "/vid/ranged-off-cold.bin").await.is_none());
+
+    // switched on, what is kept whole is still served whole ...
+    for value in [json!(C), json!(cache::MAX_OBJECT)] {
+        env.store.update_setting(&env.zone, "cache_chunking", value).unwrap();
+    }
+    env.store.update_setting(&env.zone, "cache_chunking", json!(C)).unwrap();
+    assert_eq!(get(&env, "example.com", path).await.header("fcf-cache-status"), Some("HIT"));
+    // ... and once kept in chunks, switching off makes it a miss, fetched and kept whole again
+    env.edge.cache.purge_zone(&env.zone);
+    get(&env, "example.com", path).await;
+    assert_eq!(video_chunks(&env, path).await, [true; 4]);
+    env.store.update_setting(&env.zone, "cache_chunking", json!(0)).unwrap();
+    let off = get(&env, "example.com", path).await;
+    assert!(off.header("fcf-cache-status") == Some("MISS") && off.body.as_bytes() == data);
+    assert!(video_entry(&env, path).await.unwrap().piece.is_none());
+    assert_eq!(get(&env, "example.com", path).await.header("fcf-cache-status"), Some("HIT"));
+    // an object smaller than the threshold is kept whole too
+    env.store.update_setting(&env.zone, "cache_chunking", json!(VIDEO_LEN + 1)).unwrap();
+    let path = "/vid/ranged-under.bin";
+    get(&env, "example.com", path).await;
+    assert!(video_entry(&env, path).await.unwrap().piece.is_none());
+    assert!(ranges_asked("/vid/ranged-off.bin").is_empty() && ranges_asked(path).is_empty());
+}
+
+#[tokio::test]
+async fn an_expired_chunked_object_is_answered_at_once_while_it_is_fetched_anew() {
+    let env = setup().await;
+    tokio::spawn(env.edge.clone().refresh_stale());
+    env.store.update_setting(&env.zone, "cache_chunking", json!(C)).unwrap();
+    let hits = || env.hits.load(Ordering::SeqCst);
+    let path = "/vid/ranged-brief-swr.bin";
+    let data = video_bytes(0);
+    assert_eq!(get(&env, "example.com", path).await.header("fcf-cache-status"), Some("MISS"));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let stale = get(&env, "example.com", path).await;
+    assert!(stale.header("fcf-cache-status") == Some("UPDATING") && stale.body.as_bytes() == data);
+    for _ in 0..40 {
+        if hits() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(hits(), 2, "fetched anew behind the visitor's back");
+    let fresh = get(&env, "example.com", path).await;
+    assert!(fresh.header("fcf-cache-status") == Some("HIT") && fresh.body.as_bytes() == data);
+    assert_eq!(video_chunks(&env, path).await, [true; 4]);
+    // an expired object missing a chunk is not answered stale: the visitor waits for the origin
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    forget_chunk(&env, path, 0);
+    let expired = get(&env, "example.com", path).await;
+    assert!(expired.header("fcf-cache-status") == Some("EXPIRED") && expired.body.as_bytes() == data);
+    assert_eq!(hits(), 3);
+}
+
+#[tokio::test]
+async fn a_chunked_object_without_a_validator_is_fetched_whole_when_a_chunk_is_gone() {
+    let env = setup().await;
+    env.store.update_setting(&env.zone, "cache_chunking", json!(C)).unwrap();
+    let hits = || env.hits.load(Ordering::SeqCst);
+    let path = "/vid/ranged-unvalidated.bin";
+    let data = video_bytes(0);
+    get(&env, "example.com", path).await;
+    assert_eq!(video_chunks(&env, path).await, [true; 4]);
+    forget_chunk(&env, path, 1);
+    // nothing to ask for the chunk by that would tell another version: a miss
+    let whole = get(&env, "example.com", path).await;
+    assert_eq!((whole.status, whole.header("fcf-cache-status"), hits()), (200, Some("MISS"), 2));
+    assert!(whole.body.as_bytes() == data);
+    assert!(ranges_asked(path).is_empty());
+    assert_eq!(video_chunks(&env, path).await, [true; 4], "kept in chunks again");
+    // a range request then goes to the origin as it is, as for anything not cached
+    forget_chunk(&env, path, 0);
+    let part = ranged(&env, path, "bytes=0-9").await;
+    assert_eq!((part.status, part.header("fcf-cache-status"), hits()), (206, Some("DYNAMIC"), 3));
+    assert!(part.body.as_bytes() == &data[..10]);
+    assert_eq!(ranges_asked(path), [format!("{path} bytes=0-9 -")], "the visitor's own range");
+    assert!(video_entry(&env, path).await.is_none());
+}
+
+#[tokio::test]
+async fn an_active_custom_hostname_is_served_as_its_zone_with_its_own_host_and_cache() {
+    use crate::custom_hostnames::{CustomHostname, ACTIVE};
+    let env = setup().await;
+    let h = env.store.save_item::<CustomHostname>(&env.zone, None, json!({ "hostname": "store.example.net", "custom_origin_server": "www.example.com" }), true).unwrap();
+    let get_item = || env.store.item::<CustomHostname>(&env.zone, &h.meta.id).unwrap();
+
+    // pending: not served; the request is noted as its first visitor, a name nobody created is not
+    let version = env.store.version();
+    assert_eq!(get(&env, "other.example.net", "/").await.status, 404);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(env.store.version(), version, "nothing written for an unknown name");
+    assert_eq!(get(&env, "store.example.net", "/").await.status, 404);
+    for _ in 0..100 {
+        if get_item().seen_at.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(get_item().seen_at.is_some());
+    assert_eq!(env.hits.load(Ordering::SeqCst), 0);
+
+    // active (as when its certificate arrived): the zone serves it under its own name
+    env.store
+        .update_item_async::<CustomHostname, _>(&env.zone, &h.meta.id, |h| {
+            h.status = ACTIVE.into();
+            true
+        })
+        .await
+        .unwrap();
+    let r = get(&env, "store.example.net", "/hello").await;
+    assert!(r.status == 200 && r.body.contains("GET /hello host=store.example.net"), "{}", r.body);
+
+    // the zone's firewall applies to it, and can tell it apart
+    let block = json!({ "expression": "http.host eq \"store.example.net\" and http.request.uri.path eq \"/admin\"", "action": "block" });
+    env.store.save_item::<FirewallRule>(&env.zone, None, block, true).unwrap();
+    assert_eq!(get(&env, "store.example.net", "/admin").await.status, 403);
+    assert_eq!(get(&env, "www.example.com", "/admin").await.status, 200);
+
+    // the zone's cache, with keys of its own
+    assert_eq!(get(&env, "store.example.net", "/assets/app.js").await.header("fcf-cache-status"), Some("MISS"));
+    assert_eq!(get(&env, "store.example.net", "/assets/app.js").await.header("fcf-cache-status"), Some("HIT"));
+    assert_eq!(get(&env, "www.example.com", "/assets/app.js").await.header("fcf-cache-status"), Some("MISS"));
+
+    // names around it are not served, and deleting it ends it
+    assert_eq!(get(&env, "x.store.example.net", "/").await.status, 404);
+    env.store.delete_item::<CustomHostname>(&env.zone, &h.meta.id).unwrap();
+    assert_eq!(get(&env, "store.example.net", "/hello").await.status, 404);
+}
+
+#[tokio::test]
+async fn api_shield_checks_bodies_and_unknown_endpoints_by_the_zone_settings() {
+    use crate::edge::apishield::ApiOperation;
+    let env = setup().await;
+    let save = |v| env.store.save_item::<ApiOperation>(&env.zone, None, v, true).unwrap();
+    let users = save(json!({
+        "method": "POST", "host": "example.com", "endpoint": "/api/users",
+        "request_body_schema": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string", "maxLength": 8 } } },
+        "request_body_required": true,
+    }));
+    save(json!({ "method": "GET", "host": "example.com", "endpoint": "/api/users/{id}" }));
+    let json_ct = "Content-Type: application/json\r\n";
+    let good = r#"{"name":"ann"}"#;
+
+    // by default the findings only feed the rules: nothing is stopped
+    assert_eq!(send(&env, "POST", "example.com", "/api/users", json_ct, "{}").await.status, 200);
+    assert_eq!(get(&env, "example.com", "/api/admin").await.status, 200);
+
+    env.store.update_setting(&env.zone, "api_shield_schema_action", json!("block")).unwrap();
+    env.store.update_setting(&env.zone, "api_shield_fallthrough_action", json!("log")).unwrap();
+    let before = env.hits.load(Ordering::SeqCst);
+    for (body, extra) in [("{}", json_ct), (r#"{"name":"far too long"}"#, json_ct), ("", json_ct), (good, "Content-Type: text/plain\r\n"), ("{\"name\":", json_ct)] {
+        let r = send(&env, "POST", "example.com", "/api/users", extra, body).await;
+        assert_eq!(r.status, 403, "{body:?} {extra:?}");
+        assert!(r.body.contains("schema_validation"), "{}", r.body);
+    }
+    assert_eq!(env.hits.load(Ordering::SeqCst), before, "a blocked request never reaches the origin");
+    // a good body is checked and still reaches the origin whole
+    let r = send(&env, "POST", "example.com", "/%61pi//users/", json_ct, good).await;
+    assert!(r.status == 200 && r.body.contains(&format!("body={good}")), "{} {}", r.status, r.body);
+    // a body over what the edge reads cannot be checked, so it does not pass
+    let padded = format!(r#"{{"name":"ann","pad":"{}"}}"#, "x".repeat(1_100_000));
+    let r = send(&env, "POST", "example.com", "/api/users", json_ct, &padded).await;
+    assert!(r.status == 403 && r.body.contains("schema_validation"), "{}", r.status);
+    // templates match one segment; other hosts and the edge's own paths are not covered
+    assert_eq!(get(&env, "example.com", "/api/users/42").await.status, 200);
+    assert_eq!(get(&env, "example.com", "/api/admin").await.status, 200, "a fallthrough is only logged");
+    assert_eq!(send(&env, "POST", "www.example.com", "/api/users", json_ct, "{}").await.status, 200, "no operations on www");
+
+    env.store.update_setting(&env.zone, "api_shield_fallthrough_action", json!("block")).unwrap();
+    let r = get(&env, "example.com", "/api/users/42/x").await;
+    assert!(r.status == 403 && r.body.contains("fallthrough"), "{}", r.status);
+    assert_eq!(send(&env, "DELETE", "example.com", "/api/users/42", "", "").await.status, 403, "matching is per method");
+    assert_ne!(get(&env, "example.com", "/cdn-cgi/trace").await.status, 403);
+
+    // a custom rule sees the fields first: a skip rule spares a client, a block rule needs no setting
+    env.store.update_setting(&env.zone, "api_shield_fallthrough_action", json!("none")).unwrap();
+    env.store.update_setting(&env.zone, "api_shield_schema_action", json!("none")).unwrap();
+    env.store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "cf.api_gateway.fallthrough_detected and http.request.uri.path contains \"/admin\"", "action": "block" }), true)
+        .unwrap();
+    assert_eq!(get(&env, "example.com", "/api/admin").await.status, 403);
+    assert_eq!(get(&env, "example.com", "/api/other").await.status, 200);
+    env.store.update_setting(&env.zone, "api_shield_schema_action", json!("block")).unwrap();
+    env.store.save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "http.request.headers[\"x-internal\"] eq \"yes\"", "action": "skip", "priority": -1 }), true).unwrap();
+    assert_eq!(send(&env, "POST", "example.com", "/api/users", &format!("{json_ct}X-Internal: yes\r\n"), "{}").await.status, 200);
+
+    let events = env.edge.waf.events(&env.zone, 100);
+    let found = |rule: &str, action: &str| events.iter().any(|e| e.source == "api_shield" && e.rule_id == rule && e.action == action);
+    assert!(found("schema_validation", "block") && found("fallthrough", "log") && found("fallthrough", "block"));
+    let reason = events.iter().find(|e| e.rule_id == "schema_validation").map(|e| e.description.clone()).unwrap_or_default();
+    assert!(reason.contains(&users.meta.id) && !reason.contains("far too long"), "{reason}");
+
+    // deleting the operations ends the checks
+    for op in env.store.items::<ApiOperation>(&env.zone).unwrap() {
+        env.store.delete_item::<ApiOperation>(&env.zone, &op.meta.id).unwrap();
+    }
+    assert_eq!(send(&env, "POST", "example.com", "/api/users", json_ct, "{}").await.status, 200);
+}
+
+/// What a tracing subscriber writes, kept for a test to search.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_leaked_password_reaches_the_rules_and_never_the_logs_or_traces() {
+    // everything the process traces while the requests go through, at every level
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_ansi(false).with_writer(move || writer.clone()).finish();
+    let _traced = tracing::subscriber::set_default(subscriber);
+
+    let env = setup().await;
+    let leaked = "hunter2-example-leak";
+    let fresh = "correct-horse-example-fresh";
+    let hex: String = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, leaked.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let path = std::env::temp_dir().join(format!("fucf-leaked-edge-{}.txt", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&path, format!("# test table\n{}:12\n", hex.to_ascii_uppercase())).unwrap();
+    env.edge.leaked_passwords.set(credcheck::LeakedPasswords::open(&path).unwrap()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    // the rules decide: blocked on /login, a header for the origin on the API
+    env.store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "cf.waf.credential_check.password_leaked and not http.request.uri.path contains \"/api/\"", "action": "block" }), true)
+        .unwrap();
+    env.store
+        .save_item::<TransformRule>(&env.zone, None, json!({ "expression": "cf.waf.credential_check.password_leaked", "set_request_headers": { "X-Added": "leaked" } }), true)
+        .unwrap();
+    let form = "Content-Type: application/x-www-form-urlencoded\r\n";
+    let json_ct = "Content-Type: application/json\r\n";
+    let login = |pw: &str| format!("username=ann%40example.com&password={pw}");
+
+    // the zone has not opted in yet: nothing is looked up
+    assert_eq!(send(&env, "POST", "example.com", "/login", form, &login(leaked)).await.status, 200);
+    // Tests running beside this one may have registered the edge's log lines
+    // while no subscriber wanted them; now that they are registered, have
+    // them ask again, so that this subscriber sees every one from here on.
+    tracing::callsite::rebuild_interest_cache();
+    env.store.update_setting(&env.zone, "leaked_credential_checks", json!({ "enabled": true, "paths": ["/login", "/api/session"] })).unwrap();
+
+    assert_eq!(send(&env, "POST", "example.com", "/login", form, &login(leaked)).await.status, 403);
+    // the way an origin reads a path does not walk past the check
+    assert_eq!(send(&env, "POST", "example.com", "/%6Cogin/", form, &login(leaked)).await.status, 403);
+    let r = send(&env, "POST", "example.com", "/login", form, &login(fresh)).await;
+    assert!(r.status == 200 && r.body.contains("added=-"), "{}", r.body);
+    let r = send(&env, "POST", "example.com", "/api/session", json_ct, &format!(r#"{{"user": {{"email": "ann@example.com", "password": "{leaked}"}}}}"#)).await;
+    assert!(r.status == 200 && r.body.contains("added=leaked"), "{}", r.body);
+    // paths the zone did not list, and requests that are no login, are not looked at
+    let r = send(&env, "POST", "example.com", "/comment", form, &login(leaked)).await;
+    assert!(r.status == 200 && r.body.contains("added=-"), "{}", r.body);
+    let r = send(&env, "POST", "example.com", "/api/session", json_ct, &format!(r#"{{"password": "{leaked}"}}"#)).await;
+    assert!(r.body.contains("added=-"), "{}", r.body);
+    let trace = get(&env, "example.com", "/cdn-cgi/fucf-trace").await;
+    assert_eq!(trace.status, 200);
+
+    // nothing the edge keeps or writes holds the password, its hash or the hash's prefix
+    let filter = reqlog::Filter { zone_id: env.zone.clone(), ..Default::default() };
+    let page = env.edge.reqlog.query(None, 100, &filter);
+    assert!(page.entries.len() >= 7, "the requests are in the log");
+    let log = String::from_utf8(reqlog::ndjson(&page.entries).to_vec()).unwrap();
+    let api_log = env.edge.reqlog.answer(&reqlog::LogQuery::parse(&env.zone, &Default::default()).unwrap(), "test").to_string();
+    let events = env.edge.waf.events(&env.zone, 100);
+    assert!(events.iter().any(|e| e.action == "block"), "the block is a security event");
+    let events = serde_json::to_string(&events).unwrap();
+    let traced = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert!(traced.contains("/api/session"), "the subscriber saw the requests:\n{traced}");
+    for (what, text) in [("request log", &log), ("request log API", &api_log), ("security events", &events), ("tracing", &traced), ("fucf-trace", &trace.body)] {
+        let lower = text.to_ascii_lowercase();
+        assert!(!text.contains(leaked) && !text.contains(&login(leaked)), "the password is in the {what}");
+        assert!(!lower.contains(&hex) && !lower.contains(&hex[..credcheck::PREFIX_HEX]), "its hash is in the {what}");
+    }
+}
+
+#[tokio::test]
+async fn snippets_change_the_request_on_its_way_to_the_origin_and_the_headers_of_its_answer() {
+    use crate::workers::snippets::Snippet;
+    let env = setup().await;
+    let save = |v| env.store.save_item::<Snippet>(&env.zone, None, v, true).unwrap();
+    // a transform rule runs first: the snippet matches on the path it left, and sees its response header
+    env.store
+        .save_item::<TransformRule>(&env.zone, None, json!({ "expression": "starts_with(http.request.uri.path, \"/t/\")", "rewrite_path": "/s/from-transform", "set_response_headers": { "X-Frame-Options": "DENY" } }), true)
+        .unwrap();
+    save(json!({
+        "name": "tag", "expression": "starts_with(http.request.uri.path, \"/s/\")",
+        "script": r#"export default {
+            request(request) {
+                request.headers.set("x-added", "by-snippet");
+                const url = new URL(request.url);
+                url.pathname = "/internal" + url.pathname;
+                url.searchParams.set("b", "2");
+                request.url = url.toString();
+            },
+            response(response, request) {
+                response.headers.set("x-snippet", response.status + " " + new URL(request.url).pathname);
+                response.headers.set("x-seen", String(response.headers.get("x-frame-options")));
+            },
+        };"#,
+    }));
+    let r = get(&env, "example.com", "/s/page?a=1").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("GET /internal/s/page?a=1&b=2") && r.body.contains("added=by-snippet"), "{}", r.body);
+    assert_eq!((r.header("x-snippet"), r.header("x-seen")), (Some("200 /internal/s/page"), Some("null")));
+    let r = get(&env, "example.com", "/t/x").await;
+    assert!(r.body.contains("GET /internal/s/from-transform"), "{}", r.body);
+    assert_eq!(r.header("x-seen"), Some("DENY"));
+    let r = get(&env, "example.com", "/other").await;
+    assert!(r.body.contains("GET /other") && r.body.contains("added=- ") && r.header("x-snippet").is_none(), "{}", r.body);
+
+    // a failing snippet answers 500 unless it may be skipped; nothing it did is kept either way
+    let failing = |on_error: &str| json!({
+        "name": format!("bad_{on_error}"), "expression": format!("starts_with(http.request.uri.path, \"/{on_error}/\")"), "on_error": on_error,
+        "script": "export default { request(r) { r.headers.set('x-added', 'half'); fetch('https://example.net/'); } };",
+    });
+    save(failing("fail"));
+    save(failing("continue"));
+    let before = env.hits.load(Ordering::SeqCst);
+    let r = get(&env, "example.com", "/fail/x").await;
+    assert_eq!(r.status, 500, "{}", r.body);
+    assert_eq!(env.hits.load(Ordering::SeqCst), before, "the origin was not asked");
+    let r = get(&env, "example.com", "/continue/x").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("GET /continue/x") && r.body.contains("added=- "), "{}", r.body);
+
+    // only the origin's path changes: a snippet cannot send the request to another host
+    save(json!({ "name": "away", "expression": "starts_with(http.request.uri.path, \"/away/\")", "script": "export default { request(r) { r.url = 'https://example.net/'; } };" }));
+    assert_eq!(get(&env, "example.com", "/away/x").await.status, 500);
+}
+
+#[tokio::test]
+async fn managed_transforms_change_what_the_origin_and_the_visitor_get_and_cannot_be_spoofed() {
+    let env = setup().await;
+    let mut geo = crate::geo::Geo::default();
+    let located = crate::geo::Location { continent: Some("EU".into()), country: Some("DE".into()), region: Some("BE".into()), asn: Some(64500), as_org: None };
+    geo.fixed.insert("127.0.0.1".parse().unwrap(), located);
+    let _ = env.edge.geo.set(Arc::new(geo));
+    // a transform rule that tries to set what belongs to the edge
+    let rule = json!({ "set_request_headers": { "True-Client-IP": "203.0.113.1", "cf-ipcontinent": "AN", "cf-cert-verified": "true" } });
+    env.store.save_item::<TransformRule>(&env.zone, None, rule, true).unwrap();
+    let spoof = "True-Client-IP: 203.0.113.66\r\nCF-IPContinent: AN\r\nCF-Region-Code: XX\r\nCF-IPCity: Nowhere\r\nCF-Cert-Verified: true\r\nFCF-Cert-Presented: true\r\n";
+    let seen = |r: &Reply, name: &str| -> Option<String> { r.body.lines().find_map(|l| l.strip_prefix(&format!("{name}: ")).map(String::from)) };
+    let set = |ids: &[&str]| {
+        env.store.update_setting(&env.zone, "managed_headers", json!(ids)).unwrap();
+    };
+
+    // all off: none of the edge's headers reach the origin, whatever the client and the rule said
+    let r = send(&env, "GET", "example.com", "/echo-headers?powered&own", spoof, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    for name in ["true-client-ip", "cf-ipcontinent", "fcf-ipcontinent", "cf-region-code", "cf-ipcity", "cf-cert-verified", "fcf-cert-presented"] {
+        assert_eq!(seen(&r, name), None, "{name} in {}", r.body);
+    }
+    assert_eq!((seen(&r, "cf-ipcountry").as_deref(), seen(&r, "x-forwarded-for").as_deref()), (Some("DE"), Some("127.0.0.1")), "{}", r.body);
+    assert!(r.head.to_ascii_lowercase().contains("x-powered-by: express"), "{}", r.head);
+    assert_eq!((r.header("x-content-type-options"), r.header("x-frame-options")), (None, Some("DENY")));
+
+    // the request side on: the edge's own values
+    set(&["add_true_client_ip_headers", "add_visitor_location_headers", "add_client_certificate_headers"]);
+    let r = send(&env, "GET", "example.com", "/echo-headers", spoof, "").await;
+    for (name, value) in [("true-client-ip", "127.0.0.1"), ("cf-ipcontinent", "EU"), ("fcf-ipcontinent", "EU"), ("cf-region-code", "BE"), ("cf-cert-verified", "false"), ("cf-cert-presented", "false"), ("cf-ipcountry", "DE")] {
+        assert_eq!(seen(&r, name).as_deref(), Some(value), "{name} in {}", r.body);
+    }
+    assert_eq!(r.body.lines().filter(|l| l.starts_with("true-client-ip:")).count(), 1, "one value, the edge's");
+    assert_eq!(seen(&r, "cf-ipcity"), None, "never known here, never passed on");
+
+    // no visitor address for the origin at all
+    set(&["remove_visitor_ip_headers"]);
+    let r = send(&env, "GET", "example.com", "/echo-headers", &format!("{spoof}X-Forwarded-For: 192.0.2.5\r\nX-Real-IP: 192.0.2.5\r\n"), "").await;
+    for name in ["x-forwarded-for", "x-real-ip", "cf-connecting-ip", "fcf-connecting-ip", "true-client-ip"] {
+        assert_eq!(seen(&r, name), None, "{name} in {}", r.body);
+    }
+    assert_eq!(seen(&r, "cf-ipcountry").as_deref(), Some("DE"));
+    // the two that conflict are refused together
+    assert!(env.store.update_setting(&env.zone, "managed_headers", json!(["remove_visitor_ip_headers", "add_true_client_ip_headers"])).is_err());
+
+    // the response side: X-Powered-By goes, security headers come where the origin set none
+    set(&["add_security_headers", "remove_x-powered-by_header"]);
+    let r = send(&env, "GET", "example.com", "/echo-headers?powered&own", "", "").await;
+    assert!(!r.head.to_ascii_lowercase().contains("x-powered-by"), "{}", r.head);
+    assert_eq!(r.header("x-frame-options"), Some("DENY"), "the origin's own value stays");
+    for (name, value) in crate::edge::managedheaders::SECURITY_HEADERS.iter().filter(|(n, _)| *n != "x-frame-options") {
+        assert_eq!(r.header(name), Some(*value), "{name}");
+    }
+    let r = get(&env, "example.com", "/echo-headers").await;
+    assert_eq!(r.header("x-frame-options"), Some("SAMEORIGIN"));
+    // response rules come after them, and can still take one off
+    let rule = json!({ "remove_response_headers": ["X-Content-Type-Options"] });
+    env.store.save_item::<TransformRule>(&env.zone, None, rule, true).unwrap();
+    let r = get(&env, "example.com", "/echo-headers").await;
+    assert_eq!((r.header("x-content-type-options"), r.header("referrer-policy")), (None, Some("same-origin")));
+
+    // all off again
+    set(&[]);
+    let r = send(&env, "GET", "example.com", "/echo-headers?powered", "", "").await;
+    assert!(r.head.to_ascii_lowercase().contains("x-powered-by"), "{}", r.head);
+    assert_eq!((r.header("x-frame-options"), r.header("referrer-policy")), (None, None));
+}
+
+#[tokio::test]
+async fn hotlink_protection_refuses_other_sites_pages_before_the_cache() {
+    let env = setup().await;
+    let foreign = "Referer: https://other.example.net/gallery.html\r\n";
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/a.png", foreign).await;
+    assert_eq!(r.status, 200, "off by default: {}", r.head);
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/a.png", "").await;
+    assert_eq!(r.header("fcf-cache-status"), Some("HIT"), "{}", r.head);
+    env.store.update_setting(&env.zone, "hotlink_protection", json!("on")).unwrap();
+    let hits = env.hits.load(Ordering::SeqCst);
+
+    // an image the cache holds is refused all the same, and nothing is fetched for it
+    let (r, body) = fetch(&env, "GET", "example.com", "/img/a.png", foreign).await;
+    assert_eq!(r.status, 403, "{}", r.head);
+    assert!(String::from_utf8_lossy(&body).contains("hotlink"), "the page says why");
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits);
+    for (extra, why) in [("", "no Referer"), ("Referer: \r\n", "an empty Referer"), ("Referer: https://example.com/\r\n", "the zone"), ("Referer: https://www.example.com/a\r\n", "below the zone")] {
+        let (r, _) = fetch(&env, "GET", "example.com", "/img/a.png", extra).await;
+        assert_eq!((r.status, r.header("fcf-cache-status")), (200, Some("HIT")), "{why}: {}", r.head);
+    }
+    // an image by its type only, from the origin; text is never refused
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/photo?id=1", foreign).await;
+    assert_eq!(r.status, 403, "{}", r.head);
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/photo?id=1", "Referer: https://example.com/\r\n").await;
+    assert_eq!((r.status, r.header("content-type")), (200, Some("image/png")), "{}", r.head);
+    assert_eq!(send(&env, "GET", "example.com", "/hello", foreign, "").await.status, 200);
+    let hits = env.hits.load(Ordering::SeqCst);
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/notes.png", foreign).await;
+    assert_eq!(r.status, 403, "named as an image: refused before anything is fetched");
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits);
+    // a hotlink-ok directory, and the allowlist
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/hotlink-ok/a.png", foreign).await;
+    assert_eq!(r.status, 200, "{}", r.head);
+    env.store.update_setting(&env.zone, "hotlink_allowlist", json!(["other.example.net"])).unwrap();
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/a.png", foreign).await;
+    assert_eq!(r.status, 200, "{}", r.head);
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/a.png", "Referer: https://www.other.example.net/\r\n").await;
+    assert_eq!(r.status, 403, "an exact name covers no other: {}", r.head);
+    // the resized original is the zone's own image: it is protected too
+    env.store.update_setting(&env.zone, "image_resizing", json!(true)).unwrap();
+    let (r, _) = fetch(&env, "GET", "example.com", "/cdn-cgi/image/width=10/img/a.png", "Referer: https://evil.example.org/\r\n").await;
+    assert_eq!(r.status, 403, "{}", r.head);
+
+    // values that are not Cloudflare's, or no host names, are refused and change nothing
+    for (name, value) in [
+        ("hotlink_protection", json!(true)),
+        ("hotlink_protection", json!("yes")),
+        ("hotlink_allowlist", json!(["Other.example.net"])),
+        ("hotlink_allowlist", json!(["*.net"])),
+        ("hotlink_allowlist", json!("other.example.net")),
+        ("email_obfuscation", json!(1)),
+        ("server_side_exclude", json!("maybe")),
+    ] {
+        assert!(env.store.update_setting(&env.zone, name, value.clone()).is_err(), "{name} = {value}");
+    }
+    let settings = env.store.get_zone(&env.zone).unwrap().settings;
+    assert_eq!((settings.hotlink_protection.as_str(), settings.hotlink_allowlist.as_slice()), ("on", &["other.example.net".to_string()][..]));
+}
+
+#[tokio::test]
+async fn email_obfuscation_rewrites_pages_as_they_leave_and_the_cache_keeps_the_origins() {
+    let env = setup().await;
+    let r = get(&env, "example.com", "/contact.html").await;
+    assert!(r.body.contains("<p>Mail info@example.com</p>") && !r.body.contains("email-decode"), "off by default: {}", r.body);
+    env.store.update_setting(&env.zone, "email_obfuscation", json!("on")).unwrap();
+    for (path, label) in [("/contact.html", "HIT"), ("/gz/contact.html", "MISS")] {
+        let r = get(&env, "example.com", path).await;
+        assert_eq!((r.status, r.header("fcf-cache-status")), (200, Some(label)), "{path}: {}", r.head);
+        assert!(!r.body.contains("Mail info@example.com") && !r.body.contains("mailto:sales@example.com"), "{path}: {}", r.body);
+        assert!(r.body.contains("<p>Mail <span class=\"__cf_email__\" data-cfemail=\""), "{}", r.body);
+        assert!(r.body.contains("<a href=\"/cdn-cgi/l/email-protection#") && r.body.contains("title=\"sales@example.com\">sales</a>"), "{}", r.body);
+        assert!(r.body.contains("<title>info@example.com</title>") && r.body.contains("var a = 'js@example.com';"), "raw text untouched: {}", r.body);
+        assert!(r.body.contains("<!--email_off-->off@example.com<!--/email_off-->"), "{}", r.body);
+        assert!(r.body.contains("<script src=\"/cdn-cgi/scripts/email-decode.js\" defer></script></body>"), "{}", r.body);
+        assert!(r.body.contains(super::SCRIPT_TAG), "the fcf script goes in as well: {}", r.body);
+        assert_eq!(r.header("content-length"), Some(r.body.len().to_string().as_str()), "{}", r.head);
+        assert!(r.header("content-encoding").is_none(), "{}", r.head);
+    }
+    // the cache keeps the origin's page: off again, the next visitor gets it as it was
+    env.store.update_setting(&env.zone, "email_obfuscation", json!("off")).unwrap();
+    let r = get(&env, "example.com", "/contact.html").await;
+    assert_eq!(r.header("fcf-cache-status"), Some("HIT"));
+    assert!(r.body.contains("<p>Mail info@example.com</p><a href=\"mailto:sales@example.com\""), "{}", r.body);
+    // other answers than pages are left alone
+    env.store.update_setting(&env.zone, "email_obfuscation", json!("on")).unwrap();
+    let r = get(&env, "example.com", "/hello?to=ann@example.com").await;
+    assert!(r.body.contains("ann@example.com"), "not HTML: {}", r.body);
+
+    // the decoder and the page a hidden link leads to without scripts, for any host
+    let r = get(&env, "example.com", "/cdn-cgi/scripts/email-decode.js").await;
+    assert_eq!((r.status, r.header("content-type")), (200, Some("application/javascript; charset=utf-8")), "{}", r.head);
+    assert!(r.body.contains("data-cfemail"), "{}", r.body);
+    let r = get(&env, "nope.example.net", "/cdn-cgi/l/email-protection").await;
+    assert_eq!((r.status, r.header("content-type")), (200, Some("text/html; charset=utf-8")), "{}", r.head);
+    assert_eq!(get(&env, "example.com", "/cdn-cgi/scripts/other.js").await.status, 404);
+}
+
+#[tokio::test]
+async fn signed_urls_open_their_paths_for_their_time_and_never_reach_the_origin_cache_key_or_logs() {
+    use crate::edge::signedurl::{self, tests::sign, tests::SECRET, KeyPatch, NewKey, PathsBody};
+    // everything the process traces while the requests go through
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_ansi(false).with_writer(move || writer.clone()).finish();
+    let _traced = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+
+    let env = setup().await;
+    let now = signedurl::unix_now();
+    let signed = |path: &str, expiry: u64| format!("{path}?x=1&verify={}", sign(SECRET, path, expiry));
+
+    // a zone that does not sign URLs passes verify on as it came
+    let r = get(&env, "example.com", "/open/a?verify=1-abc").await;
+    assert!(r.status == 200 && r.body.contains("GET /open/a?verify=1-abc "), "{}", r.body);
+
+    let made = signedurl::add_key(&env.store, &env.zone, NewKey { secret: Some(SECRET.into()) }).await.unwrap();
+    signedurl::set_paths(&env.store, &env.zone, PathsBody { paths: vec!["/private/*".into()] }).await.unwrap();
+    env.store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "not fcf.signed_url.valid and starts_with(http.request.uri.path, \"/ruled/\")", "action": "block" }), true)
+        .unwrap();
+    // rules never see the parameter: this one would block every signed request
+    env.store.save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "http.request.uri.query contains \"verify\"", "action": "block" }), true).unwrap();
+    env.store.save_item::<TransformRule>(&env.zone, None, json!({ "expression": "fcf.signed_url.expired", "set_request_headers": { "X-Added": "expired" } }), true).unwrap();
+
+    // a path that needs a signature: none, a wrong one, an expired one, a good one
+    assert_eq!(get(&env, "example.com", "/private/report").await.status, 403);
+    assert_eq!(get(&env, "example.com", &signed("/private/other", now + 60).replace("/private/other?", "/private/report?")).await.status, 403);
+    let r = get(&env, "example.com", &signed("/private/report", now - 1)).await;
+    assert!(r.status == 403 && r.body.contains("expired"), "{}", r.body);
+    let r = get(&env, "example.com", &signed("/private/report", now + 60)).await;
+    assert!(r.status == 200 && r.body.contains("GET /private/report?x=1 "), "{}", r.body);
+    assert_eq!(get(&env, "example.com", &signed("/%70rivate/report", now + 60)).await.status, 200, "signed as sent, it is fine");
+    assert_eq!(get(&env, "example.com", "/%70rivate/report").await.status, 403, "spelt otherwise, it still needs one");
+
+    // a rule's choice elsewhere
+    assert_eq!(get(&env, "example.com", "/ruled/a").await.status, 403);
+    let r = get(&env, "example.com", &signed("/ruled/a", now + 60)).await;
+    assert!(r.status == 200 && r.body.contains("GET /ruled/a?x=1 ") && r.body.contains("added=- "), "{}", r.body);
+    let r = get(&env, "example.com", &signed("/elsewhere", now - 10)).await;
+    assert!(r.status == 200 && r.body.contains("added=expired") && r.body.contains("GET /elsewhere?x=1 "), "{}", r.body);
+    let r = get(&env, "example.com", "/elsewhere?verify=garbage&y=2").await;
+    assert!(r.status == 200 && r.body.contains("GET /elsewhere?y=2 ") && r.body.contains("added=- "), "{}", r.body);
+
+    // links signed until different times share one cached copy
+    let first = get(&env, "example.com", &signed("/files/app.js", now + 60)).await;
+    let second = get(&env, "example.com", &signed("/files/app.js", now + 120)).await;
+    assert_eq!((first.header("fcf-cache-status"), second.header("fcf-cache-status")), (Some("MISS"), Some("HIT")));
+    assert_eq!(first.body, second.body);
+
+    // rotation: a second key works beside the first, a retired one no longer does
+    let other = "second-test-only-signing-key-00000000";
+    signedurl::add_key(&env.store, &env.zone, NewKey { secret: Some(other.into()) }).await.unwrap();
+    let by = |secret: &str| format!("/private/report?verify={}", sign(secret, "/private/report", now + 60));
+    assert_eq!((get(&env, "example.com", &by(SECRET)).await.status, get(&env, "example.com", &by(other)).await.status), (200, 200));
+    let id = made["id"].as_str().unwrap();
+    signedurl::set_state(&env.store, &env.zone, id, KeyPatch { state: signedurl::RETIRED.into() }).await.unwrap();
+    assert_eq!((get(&env, "example.com", &by(SECRET)).await.status, get(&env, "example.com", &by(other)).await.status), (403, 200));
+    signedurl::remove_key(&env.store, &env.zone, id).await.unwrap();
+    assert_eq!(get(&env, "example.com", &by(SECRET)).await.status, 403);
+
+    // no secret in the request log, the security events or anything traced
+    let filter = reqlog::Filter { zone_id: env.zone.clone(), ..Default::default() };
+    let log = String::from_utf8(reqlog::ndjson(&env.edge.reqlog.query(None, 100, &filter).entries).to_vec()).unwrap();
+    let events = serde_json::to_string(&env.edge.waf.events(&env.zone, 100)).unwrap();
+    let traced = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert!(traced.contains("/private/report"), "the subscriber saw the requests:\n{traced}");
+    for (what, text) in [("request log", &log), ("security events", &events), ("tracing", &traced)] {
+        assert!(!text.contains(SECRET) && !text.contains(other), "a secret is in the {what}");
+    }
+}
+
+const GPTBOT: &str = "User-Agent: Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.example/gptbot)\r\n";
+
+#[tokio::test]
+async fn ai_crawlers_are_refused_when_the_zone_blocks_them_and_search_engines_never_are() {
+    let env = setup().await;
+    let ua = |s: &str| format!("User-Agent: {s}\r\n");
+    assert_eq!(send(&env, "GET", "example.com", "/page", GPTBOT, "").await.status, 200, "off by default");
+    env.store.update_setting(&env.zone, "ai_bots_protection", json!("block")).unwrap();
+
+    let r = send(&env, "GET", "example.com", "/page", GPTBOT, "").await;
+    assert_eq!(r.status, 403, "{}", r.head);
+    assert!(r.body.contains("ai_bots"), "the block page names the rule: {}", r.body);
+    let events = env.edge.waf.events(&env.zone, 100);
+    let event = events.iter().find(|e| e.source == "ai_bots").expect("a security event");
+    assert_eq!((event.rule_id.as_str(), event.action.as_str()), ("GPTBot", "block"));
+    assert!(event.description.contains("OpenAI") && event.description.contains("training"), "{}", event.description);
+    for crawler in ["ChatGPT-User/1.0", "meta-externalagent/1.1", "Mozilla/5.0 (compatible; ClaudeBot/1.0; +claudebot@anthropic.example)", "CCBOT/2.0"] {
+        assert_eq!(send(&env, "GET", "example.com", "/page", &ua(crawler), "").await.status, 403, "{crawler}");
+    }
+    for visitor in [
+        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.example/bot.html)",
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; bingbot/2.0; +http://www.bing.example/bingbot.htm) Chrome/116.0.1938.76 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.1.1 Safari/605.1.15 (Applebot/0.1)",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "NotGPTBot/1.0",
+        "Google-Extended",
+    ] {
+        assert_eq!(send(&env, "GET", "example.com", "/page", &ua(visitor), "").await.status, 200, "{visitor}");
+    }
+    assert_eq!(send(&env, "GET", "example.com", "/page", "", "").await.status, 200, "no User-Agent at all");
+    // the rules themselves are always readable
+    assert_eq!(send(&env, "GET", "example.com", "/robots.txt", GPTBOT, "").await.status, 200);
+
+    // only the training crawlers
+    env.store.update_setting(&env.zone, "ai_bots_scope", json!("training")).unwrap();
+    assert_eq!(send(&env, "GET", "example.com", "/page", GPTBOT, "").await.status, 403);
+    assert_eq!(send(&env, "GET", "example.com", "/page", &ua("ChatGPT-User/1.0"), "").await.status, 200);
+    assert_eq!(send(&env, "GET", "example.com", "/page", &ua("PerplexityBot/1.0"), "").await.status, 200);
+
+    // a skip rule lets one in; the zone's own rule can use the fields with the block off
+    let fw = |v| env.store.save_item::<FirewallRule>(&env.zone, None, v, true).unwrap();
+    fw(json!({ "expression": "http.user_agent contains \"GPTBot\" and starts_with(http.request.uri.path, \"/open/\")", "action": "skip" }));
+    assert_eq!(send(&env, "GET", "example.com", "/open/a", GPTBOT, "").await.status, 200);
+    assert_eq!(send(&env, "GET", "example.com", "/closed/a", GPTBOT, "").await.status, 403);
+    env.store.update_setting(&env.zone, "ai_bots_protection", json!("disabled")).unwrap();
+    fw(json!({ "expression": "fcf.bot.ai_crawler.purpose eq \"assistant\"", "action": "block" }));
+    assert_eq!(send(&env, "GET", "example.com", "/page", &ua("ChatGPT-User/1.0"), "").await.status, 403);
+    assert_eq!(send(&env, "GET", "example.com", "/page", GPTBOT, "").await.status, 200);
+}
+
+/// A body as the edge sent it, gunzipped if it came compressed.
+fn plain(r: &Reply, body: Vec<u8>) -> String {
+    let body = match r.header("content-encoding") {
+        Some("gzip") => {
+            use std::io::Read;
+            let mut out = Vec::new();
+            flate2::read::GzDecoder::new(&body[..]).read_to_end(&mut out).unwrap();
+            out
+        }
+        None => body,
+        Some(other) => panic!("unexpected coding {other}"),
+    };
+    String::from_utf8(body).unwrap()
+}
+
+#[tokio::test]
+async fn the_managed_robots_txt_keeps_the_origins_file_and_adds_the_ai_crawlers_below_it() {
+    let env = setup().await;
+    let origin_file = |text: &str| text.split("\r\n\r\n# BEGIN").next().unwrap().to_string();
+    let r = send(&env, "GET", "example.com", "/robots.txt", "Accept-Encoding: br\r\n", "").await;
+    assert!(r.status == 200 && r.body.contains("ae=br") && !r.body.contains("# BEGIN"), "off by default: {}", r.body);
+    assert_eq!(get(&env, "www.example.com", "/robots.txt").await.status, 404);
+    env.store.update_setting(&env.zone, "is_robots_txt_managed", json!(true)).unwrap();
+    env.edge.cache.purge_zone(&env.zone);
+
+    // what the visitor asks of compression, ranges and validators does not reach the origin
+    let asks = "Accept-Encoding: gzip\r\nRange: bytes=0-9\r\nIf-None-Match: \"r1\"\r\n";
+    let (r, body) = fetch(&env, "GET", "example.com", "/robots.txt", asks).await;
+    assert_eq!((r.status, r.header("fcf-cache-status")), (200, Some("MISS")), "{}", r.head);
+    let text = plain(&r, body);
+    let origin = origin_file(&text);
+    assert_eq!(origin, "# origin robots ae= range=- inm=- method=GET\r\nUser-agent: *\r\nDisallow: /private\r\n\r\nUser-agent: GPTBot\r\nAllow: /");
+    let block = &text[origin.len()..];
+    assert!(block.starts_with("\r\n\r\n# BEGIN fucf managed AI crawler rules\r\n") && block.ends_with("# END fucf managed AI crawler rules\r\n"), "{block:?}");
+    assert!(block.contains("User-agent: ClaudeBot\r\n") && !block.contains("User-agent: GPTBot"), "the origin's own group for GPTBot stays the only one: {block:?}");
+    assert_eq!(r.header("content-type"), Some("text/plain; charset=utf-8"));
+    assert!(r.header("etag").is_none(), "{}", r.head);
+
+    // from the cache, merged the same way; a HEAD tells the length of the GET
+    let (r, body) = fetch(&env, "GET", "example.com", "/robots.txt", "").await;
+    assert_eq!(r.header("fcf-cache-status"), Some("HIT"), "{}", r.head);
+    let hit = plain(&r, body);
+    assert_eq!(hit, text);
+    assert_eq!(r.header("content-length"), Some(hit.len().to_string().as_str()));
+    let (r, empty) = fetch(&env, "HEAD", "example.com", "/robots.txt", "").await;
+    assert_eq!((r.status, r.header("content-length")), (200, Some(hit.len().to_string().as_str())), "{}", r.head);
+    assert!(empty.is_empty());
+
+    // an origin with no file gets one; a POST and other paths are the origin's
+    let (r, body) = fetch(&env, "GET", "www.example.com", "/robots.txt", "").await;
+    assert_eq!(r.status, 200, "{}", r.head);
+    let made = plain(&r, body);
+    assert!(made.starts_with("# BEGIN fucf managed AI crawler rules\n") && made.contains("User-agent: GPTBot\n") && made.contains("Disallow: /\n"), "{made}");
+    assert!(!made.contains("no robots here"));
+    assert!(!send(&env, "POST", "example.com", "/robots.txt", "", "").await.body.contains("# BEGIN"));
+    assert!(!get(&env, "example.com", "/robots.txt.bak").await.body.contains("# BEGIN"));
+
+    // only the training crawlers, then off: the origin's file as it is
+    env.store.update_setting(&env.zone, "ai_bots_scope", json!("training")).unwrap();
+    let r = get(&env, "www.example.com", "/robots.txt").await;
+    assert!(r.body.contains("User-agent: CCBot\n") && !r.body.contains("ChatGPT-User"), "{}", r.body);
+    env.store.update_setting(&env.zone, "is_robots_txt_managed", json!(false)).unwrap();
+    assert_eq!(get(&env, "www.example.com", "/robots.txt").await.status, 404);
+    assert!(!get(&env, "example.com", "/robots.txt").await.body.contains("# BEGIN"));
+}
+
+#[tokio::test]
+async fn web_analytics_puts_its_beacon_into_the_zones_pages_and_counts_what_the_beacons_tell() {
+    use crate::edge::webanalytics::{self, TAG};
+    let env = setup().await;
+    let views = |env: &Env| env.edge.web_analytics.days(&env.zone, 0, u32::MAX).iter().map(|(_, d)| d.views).sum::<u64>();
+    let beacon = |host: &str, path: &str| json!({ "h": host, "p": path, "r": "search.example.net", "t": 640 }).to_string();
+    let post = |extra: &'static str, body: String| {
+        let env = &env;
+        async move { send(env, "POST", "www.example.com", "/cdn-cgi/rum", &format!("Content-Type: text/plain;charset=UTF-8\r\n{extra}"), &body).await }
+    };
+    assert!(!get(&env, "example.com", "/page.html").await.body.contains(TAG), "off by default");
+    // a zone without it takes nothing, and says nothing about it
+    assert_eq!(post("", beacon("www.example.com", "/")).await.status, 204);
+    assert_eq!(views(&env), 0);
+
+    env.store.update_setting(&env.zone, "web_analytics", json!("on")).unwrap();
+    // before the last </body>, beside the fcf script in the head; compressed pages too
+    for path in ["/page.html", "/gz/page.html", "/zs/page.html"] {
+        let r = get(&env, "example.com", path).await;
+        assert_eq!(r.status, 200, "{path}");
+        assert!(r.body.ends_with(&format!("hello{TAG}</body></html>")), "{path}: {}", r.body);
+        assert!(r.body.contains(&format!("<title>t</title>{}</HEAD>", super::SCRIPT_TAG)), "{path}: {}", r.body);
+        assert_eq!(r.body.matches(TAG).count(), 1);
+        assert_eq!(r.header("content-length"), Some(r.body.len().to_string().as_str()), "{}", r.head);
+    }
+    // no </body>: at the end
+    assert!(get(&env, "example.com", "/csp.html").await.body.ends_with(&format!("<p>csp</p>{TAG}")));
+    // with Scrape Shield: after its decoder, read once; the cache keeps the origin's page
+    env.store.update_setting(&env.zone, "email_obfuscation", json!("on")).unwrap();
+    for label in ["MISS", "HIT"] {
+        let r = get(&env, "example.com", "/contact.html").await;
+        assert_eq!(r.header("fcf-cache-status"), Some(label));
+        assert!(r.body.ends_with(&format!("<script src=\"/cdn-cgi/scripts/email-decode.js\" defer></script>{TAG}</body></html>")), "{}", r.body);
+    }
+    env.store.update_setting(&env.zone, "email_obfuscation", json!("off")).unwrap();
+    let r = get(&env, "example.com", "/contact.html").await;
+    assert!(r.body.ends_with(&format!("<!--email_off-->off@example.com<!--/email_off-->{TAG}</body></html>")), "{}", r.body);
+    // not into what is no page, not into other methods' answers, not into a paused zone's
+    assert!(!get(&env, "example.com", "/hello").await.body.contains(TAG));
+    assert!(!send(&env, "POST", "example.com", "/page.html", "", "").await.body.contains(TAG));
+    env.store.set_zone_paused(&env.zone, true).unwrap();
+    assert!(!get(&env, "example.com", "/page.html").await.body.contains(TAG), "a paused zone");
+    assert_eq!(post("", beacon("www.example.com", "/")).await.status, 204);
+    assert_eq!(views(&env), 0, "nor are its beacons taken");
+    env.store.set_zone_paused(&env.zone, false).unwrap();
+
+    // the script, for any host
+    let r = get(&env, "nope.example.net", "/cdn-cgi/scripts/web-analytics.js").await;
+    assert_eq!((r.status, r.header("content-type")), (200, Some("application/javascript; charset=utf-8")), "{}", r.head);
+    assert!(r.body.contains("sendBeacon") && r.body.contains("/cdn-cgi/rum"), "{}", r.body);
+
+    // a beacon is counted, with its query left out
+    assert_eq!(post("", beacon("www.example.com", "/blog/post?utm=x")).await.status, 204);
+    assert_eq!(post("Origin: https://www.example.com\r\nSec-Fetch-Site: same-origin\r\n", beacon("www.example.com", "/")).await.status, 204);
+    let day = env.edge.web_analytics.days(&env.zone, 0, u32::MAX).remove(0).1;
+    assert_eq!(day.views, 2);
+    assert_eq!(day.paths.keys().cloned().collect::<Vec<_>>(), vec!["/".to_string(), "/blog/post".to_string()]);
+    assert_eq!(day.countries.keys().cloned().collect::<Vec<_>>(), vec![webanalytics::UNKNOWN_COUNTRY.to_string()], "no GeoIP here");
+    assert_eq!(day.load.iter().sum::<u64>(), 2);
+
+    // what the endpoint refuses, or drops
+    assert_eq!(get(&env, "www.example.com", "/cdn-cgi/rum").await.status, 405);
+    assert_eq!(post("", beacon("example.com", "/")).await.status, 403, "a page of another host");
+    assert_eq!(post("Origin: https://evil.example.net\r\n", beacon("www.example.com", "/")).await.status, 403);
+    assert_eq!(post("Sec-Fetch-Site: cross-site\r\n", beacon("www.example.com", "/")).await.status, 403);
+    assert_eq!(post("", "{not json".to_string()).await.status, 400);
+    assert_eq!(post("", beacon("www.example.com", "/cdn-cgi/rum")).await.status, 400);
+    assert_eq!(post("DNT: 1\r\n", beacon("www.example.com", "/")).await.status, 204);
+    assert_eq!(post("Sec-GPC: 1\r\n", beacon("www.example.com", "/")).await.status, 204);
+    let r = send(&env, "POST", "www.example.com", "/cdn-cgi/rum", "Content-Type: application/x-www-form-urlencoded\r\n", &beacon("www.example.com", "/")).await;
+    assert_eq!(r.status, 415);
+    let big = format!("POST /cdn-cgi/rum HTTP/1.1\r\nHost: www.example.com\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{{", webanalytics::MAX_BODY + 1);
+    assert_eq!(exchange(TcpStream::connect(("127.0.0.1", env.port)).await.unwrap(), big).await.status, 413);
+    assert_eq!(views(&env), 2, "none of these was counted");
+    // past the rate of one address
+    let minute = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 60;
+    let before = minute();
+    while env.edge.web_analytics.allow("127.0.0.1".parse().unwrap(), before * 60) {}
+    let status = post("", beacon("www.example.com", "/")).await.status;
+    assert!(status == 429 || minute() != before, "{status}: only a new minute lets it in");
+    if status == 429 {
+        assert_eq!(views(&env), 2);
+    }
+    assert!(env.store.update_setting(&env.zone, "web_analytics", json!(true)).is_err());
 }

@@ -1,6 +1,8 @@
 //! Edge cache with Cloudflare-like default eligibility rules: a memory tier
 //! for what is hot, and optionally a disk tier that holds more and survives
-//! restarts. Both evict what was used least recently.
+//! restarts. Both evict what was used least recently. Below the disk tier
+//! there may be a third, Cache Reserve (crate::edge::reserve), which keeps
+//! what the disk tier lets go.
 
 use bytes::Bytes;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -9,8 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::reserve::{Handover, Reserve};
 
 /// Largest single response we will buffer and store.
 pub const MAX_OBJECT: u64 = 32 * 1024 * 1024;
@@ -39,6 +43,22 @@ pub struct Entry {
     pub zone_id: String,
     /// `host/path?query`, used for purge-by-URL.
     pub url: String,
+    /// Set on the entries of an object kept in chunks (see
+    /// crate::edge::chunked); `None` for every other entry.
+    pub piece: Option<Piece>,
+}
+
+/// What an entry of an object kept in chunks holds. Every fill of such an
+/// object gets a new `fill` id, carried by its entry and each of its
+/// chunks: a chunk is only used with the entry of its own fill, so chunks
+/// of two versions of an object can never be served together.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Piece {
+    /// The object's status, headers and freshness, under the object's key;
+    /// its body is empty and `total` bytes long in chunks.
+    Meta { fill: String, total: u64 },
+    /// Chunk `n` of the fill (see crate::edge::chunked::chunk_key).
+    Chunk { fill: String, n: u64 },
 }
 
 impl Entry {
@@ -82,6 +102,22 @@ pub fn max_age(headers: &HeaderMap) -> Option<u64> {
     directives(headers).into_iter().find(|(k, _)| k == "max-age").and_then(|(_, v)| v?.parse().ok())
 }
 
+/// For how long past its freshness an answer may still be served while a new
+/// copy is fetched in the background (`stale-while-revalidate=N`, at most a day).
+pub fn stale_while_revalidate(headers: &HeaderMap) -> Duration {
+    let secs = directives(headers).into_iter().find(|(k, _)| k == "stale-while-revalidate").and_then(|(_, v)| v?.parse::<u64>().ok());
+    Duration::from_secs(secs.unwrap_or(0).min(86400))
+}
+
+pub(super) fn split_tags<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
+    values.flat_map(|v| v.split(',')).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
+}
+
+/// The tags the origin put on an answer (`Cache-Tag: a, b`): what is kept can be purged by them.
+pub fn tags_of(headers: &HeaderMap) -> Vec<String> {
+    split_tags(headers.get_all("cache-tag").iter().filter_map(|v| v.to_str().ok()))
+}
+
 /// May this request be answered from / stored into the cache?
 pub fn request_cacheable(method: &Method, headers: &HeaderMap) -> bool {
     (method == Method::GET || method == Method::HEAD)
@@ -120,13 +156,29 @@ pub fn http_date(value: &header::HeaderValue) -> Option<i64> {
     chrono::DateTime::parse_from_rfc2822(value.to_str().ok()?.trim()).ok().map(|t| t.timestamp())
 }
 
-fn accept_encoding_bucket(headers: &HeaderMap) -> &'static str {
+/// The compressions a visitor's answer may come in, as the last part of
+/// its key: those of br, gzip and zstd it accepts (by q-value, as
+/// [`super::compress::accepts`] reads it), in that order, comma separated.
+/// An origin answers compressed in one of what the visitor asked for, so
+/// a copy kept under a bucket only goes to visitors that take every coding
+/// of it ([`Cache::put`] refuses the rest).
+fn accept_encoding_bucket(headers: &HeaderMap) -> String {
     let ae = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("");
-    match (ae.contains("br"), ae.contains("gzip")) {
-        (true, true) => "br,gzip",
-        (true, false) => "br",
-        (false, true) => "gzip",
-        _ => "",
+    let taken: Vec<&str> = BUCKET_CODINGS.into_iter().filter(|c| super::compress::accepts(ae, c)).collect();
+    taken.join(",")
+}
+
+/// The codings a key tells apart; any other one is never stored (see
+/// [`Cache::put`]).
+const BUCKET_CODINGS: [&str; 3] = ["br", "gzip", "zstd"];
+
+/// Whether an answer in `coding` (lower case) may be kept under `key`:
+/// the coding is one of the key's compression part. Keys without one
+/// (not from [`cache_key`]) take anything.
+fn bucket_allows(key: &str, coding: &str) -> bool {
+    match key.rsplit_once(&format!("|{ENC}")) {
+        Some((_, bucket)) => bucket.split(',').any(|b| b == coding),
+        None => true,
     }
 }
 
@@ -137,8 +189,11 @@ fn tracking(param: &str) -> bool {
 }
 
 /// The key of a request: scheme, host, path and query (without tracking
-/// parameters), and which compressions the client takes.
-pub fn cache_key(ssl: bool, host: &str, uri: &str, req_headers: &HeaderMap) -> String {
+/// parameters), what a cache rule adds (`custom`, from
+/// crate::edge::cachekey; empty for most), and which compressions the
+/// client takes. `custom` goes before the compression part so that
+/// [`identity_key`] still finds the copy every compression shares.
+pub fn cache_key(ssl: bool, host: &str, uri: &str, custom: &str, req_headers: &HeaderMap) -> String {
     let uri = match uri.split_once('?') {
         Some((path, query)) if query.split('&').any(tracking) => {
             let kept: Vec<&str> = query.split('&').filter(|p| !p.is_empty() && !tracking(p)).collect();
@@ -146,7 +201,7 @@ pub fn cache_key(ssl: bool, host: &str, uri: &str, req_headers: &HeaderMap) -> S
         }
         _ => uri.to_string(),
     };
-    format!("{}|{host}{uri}|{ENC}{}", if ssl { "https" } else { "http" }, accept_encoding_bucket(req_headers))
+    format!("{}|{host}{uri}{custom}|{ENC}{}", if ssl { "https" } else { "http" }, accept_encoding_bucket(req_headers))
 }
 
 /// Marks the compression part of a key from [`cache_key`].
@@ -160,8 +215,10 @@ fn identity_key(key: &str) -> Option<String> {
 }
 
 /// `force` makes any content type eligible ("cache everything"); `ttl`
-/// overrides the origin's freshness directives.
-pub fn decide(path: &str, status: StatusCode, headers: &HeaderMap, force: bool, ttl: Option<u64>) -> Decision {
+/// overrides the origin's freshness directives. `keyed`: the request
+/// headers a cache rule made part of the key (lower case), which the
+/// origin's `Vary` may name too.
+pub fn decide(path: &str, status: StatusCode, headers: &HeaderMap, force: bool, ttl: Option<u64>, keyed: &[String]) -> Decision {
     let cc = directives(headers);
     let has = |name: &str| cc.iter().any(|(k, _)| k == name);
     let secs = |name: &str| cc.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.as_ref()?.parse::<u64>().ok());
@@ -185,13 +242,15 @@ pub fn decide(path: &str, status: StatusCode, headers: &HeaderMap, force: bool, 
     if forbidden || headers.contains_key(header::SET_COOKIE) {
         return Decision::Bypass;
     }
-    // Only `Vary: Accept-Encoding` is supported (it is part of the key).
+    // Only `Vary` on what is part of the key is supported: `Accept-Encoding`,
+    // and the headers a cache rule added to it.
     let vary_ok = headers
         .get_all(header::VARY)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .all(|v| v.trim().eq_ignore_ascii_case("accept-encoding"));
+        .map(str::trim)
+        .all(|v| v.eq_ignore_ascii_case("accept-encoding") || keyed.iter().any(|k| v.eq_ignore_ascii_case(k)));
     if !vary_ok {
         return Decision::Bypass;
     }
@@ -199,6 +258,12 @@ pub fn decide(path: &str, status: StatusCode, headers: &HeaderMap, force: bool, 
         0 => Decision::Bypass,
         ttl => Decision::Store(Duration::from_secs(ttl.min(31_536_000))),
     }
+}
+
+/// Does an entry count as an object of its own (what a purge reports)?
+/// The chunks of an object kept in chunks do not: they go with it.
+pub(super) fn is_object(piece: &Option<Piece>) -> bool {
+    !matches!(piece, Some(Piece::Chunk { .. }))
 }
 
 #[derive(Default)]
@@ -215,7 +280,7 @@ pub struct Cache {
     disk: Option<Disk>,
 }
 
-fn unix_ms(t: SystemTime) -> u64 {
+pub(super) fn unix_ms(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -241,7 +306,7 @@ impl Cache {
         (inner.bytes, inner.map.len(), self.max_bytes)
     }
 
-    /// Forget everything.
+    /// Forget everything, Cache Reserve included.
     pub fn clear(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.map.clear();
@@ -250,6 +315,39 @@ impl Cache {
         if let Some(disk) = &self.disk {
             disk.clear();
         }
+        if let Some(reserve) = self.reserve() {
+            reserve.clear();
+        }
+    }
+
+    /// Put Cache Reserve below the disk tier: from now on what the disk
+    /// tier lets go of the zones [`Cache::set_reserve_zones`] names is kept
+    /// there. It needs the disk tier (it takes that tier's files as they
+    /// are); without one, or a second time, it is handed back.
+    pub fn attach_reserve(&self, reserve: Reserve) -> Result<(), Reserve> {
+        match &self.disk {
+            Some(disk) => disk.reserve.set(reserve),
+            None => Err(reserve),
+        }
+    }
+
+    fn reserve(&self) -> Option<&Reserve> {
+        self.disk.as_ref()?.reserve.get()
+    }
+
+    /// The zones whose objects go to Cache Reserve and are read back from
+    /// it (their setting `cache_reserve` is on); every other zone's stay
+    /// where they are until they age out or are purged.
+    pub fn set_reserve_zones(&self, zones: std::collections::HashSet<String>) {
+        if let Some(reserve) = self.reserve() {
+            reserve.set_zones(zones);
+        }
+    }
+
+    /// Bytes and objects in Cache Reserve and the size it may grow to, if
+    /// there is one.
+    pub fn reserve_usage(&self) -> Option<(u64, usize, u64)> {
+        self.reserve().map(Reserve::usage)
     }
 
     fn memory_get(&self, key: &str) -> Option<Arc<Entry>> {
@@ -266,35 +364,116 @@ impl Cache {
         self.memory_get(key).or_else(|| self.memory_get(&identity_key(key)?))
     }
 
-    /// From memory, else from disk (then kept in memory again).
+    /// From memory, else from disk (then kept in memory again), else from
+    /// Cache Reserve (then kept on disk and in memory again).
     pub async fn lookup(&self, key: &str) -> Option<Arc<Entry>> {
         if let Some(hit) = self.get(key) {
             return Some(hit);
         }
-        let disk = self.disk.as_ref()?;
+        self.disk.as_ref()?;
         let candidates: Vec<String> = [Some(key.to_string()), identity_key(key)].into_iter().flatten().collect();
+        for k in &candidates {
+            if let Some(entry) = self.from_disk(k.clone()).await {
+                return Some(entry);
+            }
+        }
         for k in candidates {
-            let Some(file) = disk.file_of(&k) else { continue };
-            let read = tokio::task::spawn_blocking(move || Disk::read(&file)).await.ok().flatten();
-            match read {
-                Some(entry) => {
-                    let entry = Arc::new(entry);
-                    self.memory_put(k, entry.clone());
-                    return Some(entry);
-                }
-                None => disk.forget(&k),
+            if let Some(entry) = self.read_reserve(k).await {
+                return Some(entry);
             }
         }
         None
     }
 
+    /// Exactly the entry under `key` (no shared uncompressed copy is looked
+    /// for), from memory, else from disk, else from Cache Reserve: the
+    /// chunks of an object, whose keys must never lead to another entry.
+    pub async fn lookup_exact(&self, key: &str) -> Option<Arc<Entry>> {
+        if let Some(hit) = self.memory_get(key) {
+            return Some(hit);
+        }
+        match self.from_disk(key.to_string()).await {
+            Some(hit) => Some(hit),
+            None => self.read_reserve(key.to_string()).await,
+        }
+    }
+
+    /// The entry under `key` on disk, read back into memory. An index entry
+    /// whose file cannot be read is forgotten.
+    async fn from_disk(&self, key: String) -> Option<Arc<Entry>> {
+        let disk = self.disk.as_ref()?;
+        let file = disk.file_of(&key)?;
+        let read = tokio::task::spawn_blocking(move || Disk::read(&file)).await.ok().flatten();
+        match read {
+            Some(entry) => {
+                let entry = Arc::new(entry);
+                self.memory_put(key, entry.clone());
+                Some(entry)
+            }
+            None => {
+                disk.forget(&key);
+                None
+            }
+        }
+    }
+
+    /// The entry under `key` in Cache Reserve (of a zone that has it on),
+    /// put back on disk and in memory. It is given out only when no purge
+    /// came while it was read: a purge must not be undone by a read that
+    /// was under way.
+    async fn read_reserve(&self, key: String) -> Option<Arc<Entry>> {
+        let reserve = self.reserve()?;
+        let (file, epoch) = reserve.find(&key)?;
+        let path = file.clone();
+        let Some(entry) = tokio::task::spawn_blocking(move || read_file(&path)).await.ok().flatten() else {
+            reserve.forget(&key);
+            return None;
+        };
+        if !reserve.confirm(&key, &file, epoch) {
+            return None;
+        }
+        let entry = Arc::new(entry);
+        self.keep(key, entry.clone());
+        Some(entry)
+    }
+
+    /// The key under which [`Cache::put`] keeps an uncompressed answer to a
+    /// request with this key (one copy for every compression). An object
+    /// kept in chunks is always uncompressed: its entry is kept there, and
+    /// its chunk keys start with it.
+    pub fn shared_key(key: &str) -> String {
+        identity_key(key).unwrap_or_else(|| key.to_string())
+    }
+
+    /// Keep an answer to a request with this key. An uncompressed one goes
+    /// under the shared key; a compressed one only under a key whose
+    /// compression part names its coding, else it is not kept at all: an
+    /// origin that sends zstd, deflate or several codings to a visitor that
+    /// did not ask for them (or gzip to one that sent no Accept-Encoding)
+    /// must not have that body served to the next visitor from the cache.
     pub fn put(&self, key: String, entry: Entry) {
-        // an uncompressed answer serves every client
-        let key = match identity_key(&key) {
-            Some(shared) if !entry.headers.contains_key(header::CONTENT_ENCODING) => shared,
+        let coding = entry.headers.get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap_or("?").trim().to_ascii_lowercase());
+        let key = match (identity_key(&key), &coding) {
+            // an uncompressed answer serves every client
+            (Some(shared), None) => shared,
             _ => key,
         };
-        let entry = Arc::new(entry);
+        if let Some(coding) = coding.filter(|c| c != "identity") {
+            if !bucket_allows(&key, &coding) {
+                return;
+            }
+        }
+        self.put_exact(key, entry);
+    }
+
+    /// Keep `entry` under exactly `key`: unlike [`Cache::put`], an
+    /// uncompressed one is not moved to the shared key.
+    pub fn put_exact(&self, key: String, entry: Entry) {
+        self.keep(key, Arc::new(entry));
+    }
+
+    /// Keep `entry` in memory, and on disk where the disk tier takes it.
+    fn keep(&self, key: String, entry: Arc<Entry>) {
         if let Some(disk) = &self.disk {
             if entry.ttl >= Duration::from_secs(30) && entry.size() <= disk.max_bytes / 8 {
                 disk.write(key.clone(), entry.clone());
@@ -331,15 +510,62 @@ impl Cache {
         }
     }
 
-    fn remove_where(&self, pred: impl Fn(&str, &str) -> bool) -> usize {
+    /// Forget the entry under exactly `key`, in memory, on disk and in
+    /// Cache Reserve.
+    pub fn remove(&self, key: &str) {
         let mut inner = self.inner.lock().unwrap();
-        let before = inner.map.len();
-        inner.map.retain(|_, (e, _)| !pred(&e.zone_id, &e.url));
-        inner.bytes = inner.map.values().map(|(e, _)| e.size()).sum();
-        let mut gone = before - inner.map.len();
+        if let Some((old, _)) = inner.map.remove(key) {
+            inner.bytes -= old.size();
+        }
         drop(inner);
         if let Some(disk) = &self.disk {
-            gone = gone.max(disk.remove_where(&pred));
+            disk.forget(key);
+        }
+        if let Some(reserve) = self.reserve() {
+            reserve.forget(key);
+        }
+    }
+
+    fn remove_where(&self, pred: impl Fn(&str, &str) -> bool) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let mut gone = 0;
+        inner.map.retain(|_, (e, _)| {
+            let doomed = pred(&e.zone_id, &e.url);
+            gone += usize::from(doomed && is_object(&e.piece));
+            !doomed
+        });
+        inner.bytes = inner.map.values().map(|(e, _)| e.size()).sum();
+        drop(inner);
+        if let Some(disk) = &self.disk {
+            gone = gone.max(disk.remove_where(&|m| pred(&m.zone_id, &m.url)));
+        }
+        // after the disk tier: what it was letting go meanwhile is dropped too (see crate::edge::reserve)
+        if let Some(reserve) = self.reserve() {
+            gone = gone.max(reserve.remove_where(&|zone, url, _| pred(zone, url)));
+        }
+        gone
+    }
+
+    /// Purge what the origin tagged (its `Cache-Tag` header) with one of `tags`.
+    pub fn purge_tags(&self, zone_id: &str, tags: &[String]) -> usize {
+        if tags.is_empty() {
+            return 0;
+        }
+        let hit = |have: &[String]| have.iter().any(|t| tags.contains(t));
+        let mut inner = self.inner.lock().unwrap();
+        let mut gone = 0;
+        inner.map.retain(|_, (e, _)| {
+            let doomed = e.zone_id == zone_id && hit(&tags_of(&e.headers));
+            gone += usize::from(doomed && is_object(&e.piece));
+            !doomed
+        });
+        inner.bytes = inner.map.values().map(|(e, _)| e.size()).sum();
+        drop(inner);
+        if let Some(disk) = &self.disk {
+            gone = gone.max(disk.remove_where(&|m| m.zone_id == zone_id && hit(&m.tags)));
+        }
+        if let Some(reserve) = self.reserve() {
+            gone = gone.max(reserve.remove_where(&|zone, _, tags| zone == zone_id && hit(tags)));
         }
         gone
     }
@@ -357,7 +583,8 @@ impl Cache {
         self.remove_where(|zone, url| zone == zone_id && wanted.iter().any(|w| if prefix { url.starts_with(w) } else { url == *w }))
     }
 
-    /// Wait until what was handed to the disk tier is written (tests, shutdown).
+    /// Wait until what was handed to the disk tier is written, and what it
+    /// let go of is in Cache Reserve (tests, shutdown).
     pub fn flush(&self) {
         if let Some(disk) = &self.disk {
             let (tx, rx) = mpsc::channel();
@@ -365,22 +592,52 @@ impl Cache {
                 let _ = rx.recv_timeout(Duration::from_secs(10));
             }
         }
+        if let Some(reserve) = self.reserve() {
+            reserve.flush();
+        }
     }
 }
 
 // ------------------------------------------------------------- disk tier ----
 
-/// What a cache file starts with (after a 4-byte length).
+/// What a cache file starts with (after a 4-byte length). Cache Reserve
+/// (crate::edge::reserve) keeps the disk tier's files as they are, so it
+/// reads them with [`read_head`] and [`read_file`] too.
 #[derive(Serialize, Deserialize)]
-struct FileHead {
-    key: String,
+pub(super) struct FileHead {
+    pub(super) key: String,
     status: u16,
-    headers: Vec<(String, String)>,
+    pub(super) headers: Vec<(String, String)>,
     /// When it was stored, and for how long it is fresh (ms).
-    stored_ms: u64,
-    ttl_ms: u64,
-    zone_id: String,
-    url: String,
+    pub(super) stored_ms: u64,
+    pub(super) ttl_ms: u64,
+    pub(super) zone_id: String,
+    pub(super) url: String,
+    /// Left out for an entry that is not part of an object kept in chunks,
+    /// so such files are written exactly as before chunks existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) piece: Option<Piece>,
+}
+
+impl FileHead {
+    /// The origin's `Cache-Tag`s.
+    pub(super) fn tags(&self) -> Vec<String> {
+        split_tags(self.headers.iter().filter(|(n, _)| n == "cache-tag").map(|(_, v)| v.as_str()))
+    }
+    /// Can the origin be asked whether it changed (see [`Entry::has_validator`])?
+    pub(super) fn has_validator(&self) -> bool {
+        self.headers.iter().any(|(n, _)| n == "etag" || n == "last-modified")
+    }
+}
+
+/// The head of a cache file and the file's size.
+pub(super) fn read_head(path: &std::path::Path) -> Option<(FileHead, usize)> {
+    Disk::head(path)
+}
+
+/// The entry a cache file holds.
+pub(super) fn read_file(path: &std::path::Path) -> Option<Entry> {
+    Disk::read(path)
 }
 
 struct Meta {
@@ -388,7 +645,23 @@ struct Meta {
     size: usize,
     zone_id: String,
     url: String,
+    /// The origin's `Cache-Tag`s.
+    tags: Vec<String>,
     used: u64,
+    /// A chunk of an object kept in chunks: not counted as an object of its own.
+    chunk: bool,
+    /// When it was stored and for how long it is fresh (ms), and whether it
+    /// can be revalidated: what Cache Reserve asks before taking it.
+    stored_ms: u64,
+    ttl_ms: u64,
+    validator: bool,
+}
+
+impl Meta {
+    /// What Cache Reserve is handed when the disk tier lets this go.
+    fn handover(self, key: String) -> Handover {
+        Handover { key, file: self.file, size: self.size as u64, zone_id: self.zone_id, url: self.url, tags: self.tags, chunk: self.chunk, stored_ms: self.stored_ms }
+    }
 }
 
 #[derive(Default)]
@@ -409,10 +682,12 @@ struct Disk {
     max_bytes: usize,
     index: Arc<Mutex<Index>>,
     jobs: Mutex<mpsc::Sender<Job>>,
+    /// Cache Reserve, once attached; the writer hands it what it evicts.
+    reserve: Arc<OnceLock<Reserve>>,
 }
 
 /// Kept on disk this long past expiry, to be served when the origin fails.
-fn keep_until(stored_ms: u64, ttl_ms: u64) -> u64 {
+pub(super) fn keep_until(stored_ms: u64, ttl_ms: u64) -> u64 {
     stored_ms + ttl_ms + STALE_IF_ERROR.as_millis() as u64
 }
 
@@ -429,12 +704,14 @@ impl Disk {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
-            if !name.ends_with(".c") {
+            // `.k`: the entry of an object kept in chunks (see [`Disk::file_name`])
+            if !name.ends_with(".c") && !name.ends_with(".k") {
                 continue;
             }
             match Disk::head(&path) {
                 Some((head, size)) if keep_until(head.stored_ms, head.ttl_ms) > now => {
-                    found.push((head.stored_ms, head.key, Meta { file: path, size, zone_id: head.zone_id, url: head.url, used: 0 }));
+                    let meta = Meta { file: path, size, tags: head.tags(), validator: head.has_validator(), zone_id: head.zone_id, url: head.url, used: 0, chunk: !is_object(&head.piece), stored_ms: head.stored_ms, ttl_ms: head.ttl_ms };
+                    found.push((head.stored_ms, head.key, meta));
                 }
                 _ => {
                     let _ = std::fs::remove_file(&path);
@@ -447,15 +724,21 @@ impl Disk {
             index.clock += 1;
             meta.used = index.clock;
             index.bytes += meta.size;
+            let file = meta.file.clone();
             if let Some(old) = index.map.insert(key, meta) {
                 index.bytes -= old.size;
+                // one key in a `.c` and a `.k` file: the older one goes
+                if old.file != file {
+                    let _ = std::fs::remove_file(&old.file);
+                }
             }
         }
         let index = Arc::new(Mutex::new(index));
+        let reserve = Arc::new(OnceLock::new());
         let (tx, rx) = mpsc::channel::<Job>();
-        let (writer_index, writer_dir) = (index.clone(), dir.clone());
-        std::thread::Builder::new().name("fucf-cache-disk".into()).spawn(move || Disk::writer(rx, writer_index, writer_dir, max_bytes))?;
-        let disk = Disk { dir, max_bytes, index, jobs: Mutex::new(tx) };
+        let (writer_index, writer_dir, writer_reserve) = (index.clone(), dir.clone(), reserve.clone());
+        std::thread::Builder::new().name("fucf-cache-disk".into()).spawn(move || Disk::writer(rx, writer_index, writer_dir, max_bytes, writer_reserve))?;
+        let disk = Disk { dir, max_bytes, index, jobs: Mutex::new(tx), reserve };
         disk.evict();
         let (bytes, objects) = {
             let i = disk.index.lock().unwrap();
@@ -465,8 +748,14 @@ impl Disk {
         Ok(disk)
     }
 
-    fn file_name(key: &str) -> String {
-        format!("{}.c", crate::acme::b64(&crate::acme::sha256(key.as_bytes())))
+    /// The entry of an object kept in chunks goes to a `.k` file, every
+    /// other one to a `.c` file: a binary from before chunks only reads
+    /// `.c` files, so after a downgrade it never serves such an entry's
+    /// empty body as the object (it ignores those files; chunks it reads are
+    /// never asked for and age out).
+    fn file_name(key: &str, piece: Option<&Piece>) -> String {
+        let ext = if matches!(piece, Some(Piece::Meta { .. })) { "k" } else { "c" };
+        format!("{}.{ext}", crate::acme::b64(&crate::acme::sha256(key.as_bytes())))
     }
 
     fn head(path: &std::path::Path) -> Option<(FileHead, usize)> {
@@ -505,6 +794,7 @@ impl Disk {
             ttl,
             zone_id: head.zone_id,
             url: head.url,
+            piece: head.piece,
         })
     }
 
@@ -529,13 +819,14 @@ impl Disk {
         let _ = self.jobs.lock().unwrap().send(Job::Write(key, entry));
     }
 
-    fn remove_where(&self, pred: &dyn Fn(&str, &str) -> bool) -> usize {
+    fn remove_where(&self, pred: &dyn Fn(&Meta) -> bool) -> usize {
         let mut index = self.index.lock().unwrap();
-        let doomed: Vec<String> = index.map.iter().filter(|(_, m)| pred(&m.zone_id, &m.url)).map(|(k, _)| k.clone()).collect();
-        let mut files = Vec::new();
+        let doomed: Vec<String> = index.map.iter().filter(|(_, m)| pred(m)).map(|(k, _)| k.clone()).collect();
+        let (mut files, mut objects) = (Vec::new(), 0);
         for k in &doomed {
             if let Some(m) = index.map.remove(k) {
                 index.bytes -= m.size;
+                objects += usize::from(!m.chunk);
                 files.push(m.file);
             }
         }
@@ -543,40 +834,70 @@ impl Disk {
         if !files.is_empty() {
             let _ = self.jobs.lock().unwrap().send(Job::Remove(files));
         }
-        doomed.len()
+        objects
     }
 
     fn clear(&self) {
-        self.remove_where(&|_, _| true);
+        self.remove_where(&|_| true);
     }
 
     /// Drop the least recently used until the tier fits again (10% to spare).
+    /// Only at start, before Cache Reserve can be attached: nothing is handed on.
     fn evict(&self) {
-        Disk::evict_index(&self.index, self.max_bytes, &self.jobs.lock().unwrap());
+        let (_, gone) = Disk::evict_index(&self.index, self.max_bytes, None);
+        Disk::retire(gone, None, 0, &self.jobs.lock().unwrap());
     }
 
-    fn evict_index(index: &Mutex<Index>, max_bytes: usize, jobs: &mpsc::Sender<Job>) {
+    /// Take the least recently used out of the index until the tier fits
+    /// again (10% to spare). Also gives Cache Reserve's purge count as it
+    /// was while they were still in the index (see crate::edge::reserve):
+    /// a purge that comes after this then voids their handover.
+    fn evict_index(index: &Mutex<Index>, max_bytes: usize, reserve: Option<&Reserve>) -> (u64, Vec<(String, Meta)>) {
         let mut index = index.lock().unwrap();
+        let epoch = reserve.map_or(0, Reserve::epoch);
         if index.bytes <= max_bytes {
-            return;
+            return (epoch, Vec::new());
         }
         let mut all: Vec<(u64, String)> = index.map.iter().map(|(k, m)| (m.used, k.clone())).collect();
         all.sort();
         let goal = max_bytes / 10 * 9;
-        let mut files = Vec::new();
+        let mut gone = Vec::new();
         for (_, k) in all {
             if index.bytes <= goal {
                 break;
             }
             if let Some(m) = index.map.remove(&k) {
                 index.bytes -= m.size;
-                files.push(m.file);
+                gone.push((k, m));
             }
         }
-        let _ = jobs.send(Job::Remove(files));
+        (epoch, gone)
     }
 
-    fn writer(rx: mpsc::Receiver<Job>, index: Arc<Mutex<Index>>, dir: PathBuf, max_bytes: usize) {
+    /// The files of evicted entries go to Cache Reserve where it takes them,
+    /// else they are removed.
+    fn retire(gone: Vec<(String, Meta)>, reserve: Option<&Reserve>, epoch: u64, jobs: &mpsc::Sender<Job>) {
+        if gone.is_empty() {
+            return;
+        }
+        let now = unix_ms(SystemTime::now());
+        let mut files = Vec::new();
+        for (key, m) in gone {
+            match reserve.filter(|r| r.eligible(&m.zone_id, m.size as u64, m.stored_ms, m.ttl_ms, m.validator, now)) {
+                Some(r) => {
+                    if let Err(file) = r.take(m.handover(key), epoch) {
+                        files.push(file);
+                    }
+                }
+                None => files.push(m.file),
+            }
+        }
+        if !files.is_empty() {
+            let _ = jobs.send(Job::Remove(files));
+        }
+    }
+
+    fn writer(rx: mpsc::Receiver<Job>, index: Arc<Mutex<Index>>, dir: PathBuf, max_bytes: usize, reserve: Arc<OnceLock<Reserve>>) {
         // removals go back through the same queue, so they keep their order with writes
         let (again, more) = mpsc::channel::<Job>();
         loop {
@@ -596,7 +917,7 @@ impl Disk {
                 }
                 Job::Remove(_) => Disk::run_removal(job),
                 Job::Write(key, entry) => {
-                    let path = dir.join(Disk::file_name(&key));
+                    let path = dir.join(Disk::file_name(&key, entry.piece.as_ref()));
                     let head = FileHead {
                         key: key.clone(),
                         status: entry.status.as_u16(),
@@ -605,6 +926,7 @@ impl Disk {
                         ttl_ms: entry.ttl.as_millis() as u64,
                         zone_id: entry.zone_id.clone(),
                         url: entry.url.clone(),
+                        piece: entry.piece.clone(),
                     };
                     let Ok(head_json) = serde_json::to_vec(&head) else { continue };
                     let tmp = path.with_extension("tmp");
@@ -623,13 +945,29 @@ impl Disk {
                         let mut index = index.lock().unwrap();
                         index.clock += 1;
                         let used = index.clock;
-                        let meta = Meta { file: path, size, zone_id: entry.zone_id.clone(), url: entry.url.clone(), used };
+                        let meta = Meta {
+                            file: path.clone(),
+                            size,
+                            zone_id: entry.zone_id.clone(),
+                            url: entry.url.clone(),
+                            tags: tags_of(&entry.headers),
+                            used,
+                            chunk: !is_object(&entry.piece),
+                            stored_ms: head.stored_ms,
+                            ttl_ms: head.ttl_ms,
+                            validator: entry.has_validator(),
+                        };
                         if let Some(old) = index.map.insert(key, meta) {
                             index.bytes -= old.size;
+                            // the key went from a `.c` to a `.k` file or back
+                            if old.file != path {
+                                let _ = std::fs::remove_file(&old.file);
+                            }
                         }
                         index.bytes += size;
                     }
-                    Disk::evict_index(&index, max_bytes, &again);
+                    let (epoch, gone) = Disk::evict_index(&index, max_bytes, reserve.get());
+                    Disk::retire(gone, reserve.get(), epoch, &again);
                 }
             }
         }
@@ -655,11 +993,11 @@ mod tests {
     #[test]
     fn decisions() {
         let ok = StatusCode::OK;
-        let decide = |p, s, h: &HeaderMap| super::decide(p, s, h, false, None);
+        let decide = |p, s, h: &HeaderMap| super::decide(p, s, h, false, None, &[]);
         let html = h(&[("cache-control", "private")]);
-        assert_eq!(super::decide("/index.html", ok, &h(&[]), true, None), Decision::Store(Duration::from_secs(7200)));
-        assert_eq!(super::decide("/index.html", ok, &html, true, None), Decision::Bypass);
-        assert_eq!(super::decide("/index.html", ok, &html, true, Some(30)), Decision::Store(Duration::from_secs(30)));
+        assert_eq!(super::decide("/index.html", ok, &h(&[]), true, None, &[]), Decision::Store(Duration::from_secs(7200)));
+        assert_eq!(super::decide("/index.html", ok, &html, true, None, &[]), Decision::Bypass);
+        assert_eq!(super::decide("/index.html", ok, &html, true, Some(30), &[]), Decision::Store(Duration::from_secs(30)));
         assert_eq!(decide("/a/app.js", ok, &h(&[])), Decision::Store(Duration::from_secs(7200)));
         assert_eq!(decide("/index.html", ok, &h(&[])), Decision::Dynamic);
         assert_eq!(decide("/api", ok, &h(&[("cache-control", "max-age=60")])), Decision::Dynamic);
@@ -675,6 +1013,14 @@ mod tests {
         assert_eq!(decide("/a.css", ok, &h(&[("set-cookie", "a=b")])), Decision::Bypass);
         assert_eq!(decide("/a.css", ok, &h(&[("vary", "Cookie")])), Decision::Bypass);
         assert!(matches!(decide("/a.css", ok, &h(&[("vary", "Accept-Encoding")])), Decision::Store(_)));
+        // a Vary on headers a cache rule keys by is covered by the key; any other is not
+        let keyed = ["accept-language".to_string()];
+        let vary = h(&[("vary", "Accept-Encoding, Accept-Language")]);
+        assert_eq!(decide("/a.css", ok, &vary), Decision::Bypass);
+        assert!(matches!(super::decide("/a.css", ok, &vary, false, None, &keyed), Decision::Store(_)));
+        for other in ["Accept-Language, Cookie", "*", "Accept-Language-X"] {
+            assert_eq!(super::decide("/a.css", ok, &h(&[("vary", other)]), false, None, &keyed), Decision::Bypass, "{other}");
+        }
         assert_eq!(decide("/a.css", StatusCode::NOT_FOUND, &h(&[])), Decision::Store(Duration::from_secs(180)));
         assert_eq!(decide("/a.css", StatusCode::INTERNAL_SERVER_ERROR, &h(&[])), Decision::Dynamic);
     }
@@ -704,6 +1050,25 @@ mod tests {
     }
 
     #[test]
+    fn what_the_origin_tagged_is_purged_by_tag() {
+        let cache = Cache::new(1 << 20);
+        let entry = |zone: &str, tags: &str| {
+            let mut headers = HeaderMap::new();
+            if !tags.is_empty() {
+                headers.insert("cache-tag", tags.parse().unwrap());
+            }
+            Entry { status: StatusCode::OK, headers, body: Bytes::from_static(b"x"), stored: Instant::now(), ttl: Duration::from_secs(60), zone_id: zone.into(), url: "u".into(), piece: None }
+        };
+        cache.put("a".into(), entry("z", "product-1, listing"));
+        cache.put("b".into(), entry("z", "listing"));
+        cache.put("c".into(), entry("z", ""));
+        cache.put("d".into(), entry("other", "listing"));
+        assert_eq!(cache.purge_tags("z", &["product-1".into()]), 1);
+        assert_eq!(cache.purge_tags("z", &["listing".into(), "nothing".into()]), 1);
+        assert!(cache.get("c").is_some() && cache.get("d").is_some() && cache.get("a").is_none() && cache.get("b").is_none());
+    }
+
+    #[test]
     fn store_purge_evict() {
         let cache = Cache::new(4000);
         let entry = |zone: &str, url: &str, n: usize| Entry {
@@ -714,6 +1079,7 @@ mod tests {
             ttl: Duration::from_secs(60),
             zone_id: zone.into(),
             url: url.into(),
+            piece: None,
         };
         cache.put("k1".into(), entry("z1", "a.test/x.js", 100));
         cache.put("k2".into(), entry("z1", "a.test/img/y.png", 100));
@@ -741,9 +1107,9 @@ mod tests {
             }
             h
         };
-        let k = cache_key(true, "a.test", "/x.js?v=2&utm_source=tw&fbclid=1", &ae("gzip, br"));
+        let k = cache_key(true, "a.test", "/x.js?v=2&utm_source=tw&fbclid=1", "", &ae("gzip, br"));
         assert_eq!(k, "https|a.test/x.js?v=2|ae=br,gzip");
-        assert_eq!(cache_key(true, "a.test", "/x.js?utm_medium=a", &ae("")), "https|a.test/x.js|ae=");
+        assert_eq!(cache_key(true, "a.test", "/x.js?utm_medium=a", "", &ae("")), "https|a.test/x.js|ae=");
         assert_eq!(identity_key(&k).as_deref(), Some("https|a.test/x.js?v=2|ae="));
         assert_eq!(identity_key("https|a.test/x.js|ae="), None);
         assert_eq!(identity_key("warp|some|key"), None, "other keys are left alone");
@@ -754,21 +1120,110 @@ mod tests {
             if encoded {
                 headers.insert(header::CONTENT_ENCODING, "br".parse().unwrap());
             }
-            Entry { status: StatusCode::OK, headers, body: Bytes::from_static(b"body"), stored: Instant::now(), ttl: Duration::from_secs(60), zone_id: "z".into(), url: "u".into() }
+            Entry { status: StatusCode::OK, headers, body: Bytes::from_static(b"body"), stored: Instant::now(), ttl: Duration::from_secs(60), zone_id: "z".into(), url: "u".into(), piece: None }
         };
         cache.put(k.clone(), entry(false));
         for bucket in ["", "gzip", "br", "gzip, br"] {
-            assert!(cache.get(&cache_key(true, "a.test", "/x.js?v=2", &ae(bucket))).is_some(), "{bucket}");
+            assert!(cache.get(&cache_key(true, "a.test", "/x.js?v=2", "", &ae(bucket))).is_some(), "{bucket}");
         }
-        let br = cache_key(true, "a.test", "/y.js", &ae("br"));
+        let br = cache_key(true, "a.test", "/y.js", "", &ae("br"));
         cache.put(br.clone(), entry(true));
-        assert!(cache.get(&br).is_some() && cache.get(&cache_key(true, "a.test", "/y.js", &ae("gzip"))).is_none(), "compressed copies stay apart");
+        assert!(cache.get(&br).is_some() && cache.get(&cache_key(true, "a.test", "/y.js", "", &ae("gzip"))).is_none(), "compressed copies stay apart");
+    }
+
+    #[test]
+    fn the_compression_part_of_a_key_follows_the_q_values_and_names_zstd() {
+        let bucket = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::ACCEPT_ENCODING, v.parse().unwrap());
+            accept_encoding_bucket(&h)
+        };
+        assert_eq!(bucket("gzip, deflate, br, zstd"), "br,gzip,zstd");
+        assert_eq!(bucket("gzip, deflate, br"), "br,gzip", "keys of clients without zstd are as before");
+        assert_eq!(bucket("zstd"), "zstd");
+        assert_eq!(bucket("br;q=0, gzip"), "gzip", "a refused coding is not in the bucket");
+        assert_eq!(bucket("zstd;q=0"), "");
+        assert_eq!(bucket("deflate, identity, *"), "", "only br, gzip and zstd are told apart");
+        assert_eq!(bucket("xbr, gzipped"), "", "whole tokens only");
+        assert_eq!(accept_encoding_bucket(&HeaderMap::new()), "");
+    }
+
+    #[test]
+    fn a_compressed_answer_is_kept_only_where_every_visitor_takes_its_coding() {
+        let ae = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::ACCEPT_ENCODING, v.parse().unwrap());
+            h
+        };
+        let entry = |coding: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_ENCODING, coding.parse().unwrap());
+            Entry { status: StatusCode::OK, headers, body: Bytes::from_static(b"packed"), stored: Instant::now(), ttl: Duration::from_secs(60), zone_id: "z".into(), url: "u".into(), piece: None }
+        };
+        let key = |path: &str, accept: &str| cache_key(true, "a.test", path, "", &ae(accept));
+        let cache = Cache::new(1 << 20);
+
+        cache.put(key("/a.css", "gzip, br, zstd"), entry("zstd"));
+        assert!(cache.get(&key("/a.css", "zstd, br, gzip")).is_some());
+        for other in ["gzip, br", "gzip", "br", "zstd;q=0, gzip, br", "identity"] {
+            assert!(cache.get(&key("/a.css", other)).is_none(), "{other}");
+        }
+        assert!(cache.get("https|a.test/a.css|ae=").is_none(), "nothing went to the shared key");
+
+        // an origin that answered in a coding the visitor did not ask for: not kept
+        cache.put(key("/b.css", "gzip, br"), entry("zstd"));
+        cache.put(key("/c.css", "gzip"), entry("deflate"));
+        cache.put(key("/d.css", "gzip, br"), entry("gzip, br"));
+        cache.put("https|a.test/e.css|ae=".into(), entry("gzip"));
+        for path in ["/b.css", "/c.css", "/d.css", "/e.css"] {
+            for accept in ["gzip, br, zstd", "gzip", "identity"] {
+                assert!(cache.get(&key(path, accept)).is_none(), "{path} {accept}");
+            }
+        }
+        // a coding written in capitals is still the coding, and keys not made by cache_key take anything
+        cache.put(key("/f.css", "gzip"), entry(" GZIP "));
+        assert!(cache.get(&key("/f.css", "gzip, br")).is_none() && cache.get(&key("/f.css", "gzip")).is_some());
+        cache.put("warp|x".into(), entry("zstd"));
+        assert!(cache.get("warp|x").is_some());
+    }
+
+    #[test]
+    fn a_custom_key_part_keeps_variants_apart_and_purges_still_find_them() {
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        let (en, de) = ("\u{1f}hx-lang=en", "\u{1f}hx-lang=de");
+        let k_en = cache_key(true, "a.test", "/p?v=1&utm_source=x", en, &h);
+        assert_eq!(k_en, "https|a.test/p?v=1\u{1f}hx-lang=en|ae=gzip");
+        assert_eq!(identity_key(&k_en).as_deref(), Some("https|a.test/p?v=1\u{1f}hx-lang=en|ae="), "the part stays in the shared key");
+
+        let cache = Cache::new(1 << 20);
+        let entry = |body: &'static [u8]| Entry {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(body),
+            stored: Instant::now(),
+            ttl: Duration::from_secs(60),
+            zone_id: "z".into(),
+            url: "a.test/p?v=1".into(),
+            piece: None,
+        };
+        cache.put(k_en.clone(), entry(b"en"));
+        cache.put(cache_key(true, "a.test", "/p?v=1", de, &h), entry(b"de"));
+        cache.put(cache_key(true, "a.test", "/other", de, &h), Entry { url: "a.test/other".into(), ..entry(b"o") });
+        assert_eq!(&cache.get(&k_en).unwrap().body[..], b"en");
+        assert_eq!(&cache.get(&cache_key(true, "a.test", "/p?v=1", de, &HeaderMap::new())).unwrap().body[..], b"de");
+        assert!(cache.get(&cache_key(true, "a.test", "/p?v=1", "", &h)).is_none(), "no part, no variant");
+
+        // purges match the stored URL, so every variant of it goes
+        assert_eq!(cache.purge_urls("z", &["https://a.test/p?v=1".into()], false), 2);
+        assert!(cache.get(&k_en).is_none());
+        assert_eq!(cache.purge_urls("z", &["a.test/oth".into()], true), 1, "by prefix too");
     }
 
     #[test]
     fn evicts_the_least_recently_used() {
         let cache = Cache::new(3 * 1600);
-        let entry = || Entry { status: StatusCode::OK, headers: HeaderMap::new(), body: Bytes::from(vec![0u8; 1000]), stored: Instant::now(), ttl: Duration::from_secs(60), zone_id: "z".into(), url: "u".into() };
+        let entry = || Entry { status: StatusCode::OK, headers: HeaderMap::new(), body: Bytes::from(vec![0u8; 1000]), stored: Instant::now(), ttl: Duration::from_secs(60), zone_id: "z".into(), url: "u".into(), piece: None };
         cache.put("old-but-busy".into(), entry());
         cache.put("b".into(), entry());
         cache.put("c".into(), entry());
@@ -783,7 +1238,7 @@ mod tests {
         let entry = |url: &str, n: usize| {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, "text/css".parse().unwrap());
-            Entry { status: StatusCode::OK, headers, body: Bytes::from(vec![b'x'; n]), stored: Instant::now(), ttl: Duration::from_secs(600), zone_id: "z".into(), url: url.into() }
+            Entry { status: StatusCode::OK, headers, body: Bytes::from(vec![b'x'; n]), stored: Instant::now(), ttl: Duration::from_secs(600), zone_id: "z".into(), url: url.into(), piece: None }
         };
         {
             let cache = Cache::with_disk(2000, dir.clone(), 1 << 20).unwrap();
@@ -815,7 +1270,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fucf-cache-{}", uuid::Uuid::new_v4().simple()));
         let cache = Cache::with_disk(1 << 20, dir.clone(), 64 * 1024).unwrap();
         for i in 0..40 {
-            let e = Entry { status: StatusCode::OK, headers: HeaderMap::new(), body: Bytes::from(vec![0u8; 4000]), stored: Instant::now(), ttl: Duration::from_secs(600), zone_id: "z".into(), url: format!("u{i}") };
+            let e = Entry { status: StatusCode::OK, headers: HeaderMap::new(), body: Bytes::from(vec![0u8; 4000]), stored: Instant::now(), ttl: Duration::from_secs(600), zone_id: "z".into(), url: format!("u{i}"), piece: None };
             cache.put(format!("k{i}"), e);
         }
         cache.flush();

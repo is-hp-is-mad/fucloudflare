@@ -11,6 +11,7 @@ use crate::items::{
     NodeTelemetry, OriginRule, PurgeOp, RateLimit, RedirectRule, Settings, SpectrumApp, SteerRule, TransformRule,
     WorkerRoute, WorkerScript,
 };
+use crate::lists::{IpList, ListSets};
 use crate::sync::{unix_ms, AcmeLease, DomainDelta, HlcClock, SyncMeta, SyncProvider};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -41,6 +42,23 @@ pub struct Zone {
     pub settings: Settings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dnssec: Option<crate::dns::dnssec::DnssecConfig>,
+    /// The key forwarded mail of this zone is signed with (crate::dkim);
+    /// kept here rather than in `settings`, which the API shows as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_dkim: Option<crate::dkim::DkimKey>,
+    /// The zone's private CA for origin certificates (crate::origin_ca); its
+    /// key, like the DKIM key, is never answered by the API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_ca: Option<crate::origin_ca::OriginCa>,
+    /// The keys signed URLs of the zone are checked with, and the paths
+    /// that need one (crate::edge::signedurl); like the DKIM key, the
+    /// secrets are never answered by the API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_urls: Option<crate::edge::signedurl::SignedUrls>,
+    /// The id of the user the zone belongs to (crate::tenancy); none: the
+    /// administrators' only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub created_on: String,
     pub modified_on: String,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
@@ -102,11 +120,20 @@ pub struct RecordOrigin {
     /// http or https, whatever the zone's ssl mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
+    /// Share of the requests among the addresses of the name (1 to 100; 1 when not given).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
 }
 
 impl RecordOrigin {
     pub fn is_empty(&self) -> bool {
         *self == RecordOrigin::default()
+    }
+
+    /// How the origin is reached, whatever its share of the requests: two
+    /// addresses reached the same way can stand in for each other.
+    pub fn way(origin: Option<&RecordOrigin>) -> Option<RecordOrigin> {
+        origin.map(|o| RecordOrigin { weight: None, ..o.clone() }).filter(|o| !o.is_empty())
     }
 
     /// Normalized and checked; nothing if no option is set.
@@ -121,7 +148,11 @@ impl RecordOrigin {
             port: self.port,
             node: self.node.map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()),
             scheme: self.scheme.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
+            weight: self.weight,
         };
+        if origin.weight.is_some_and(|w| !(1..=100).contains(&w)) {
+            return invalid("origin.weight must be between 1 and 100");
+        }
         if origin.port == Some(0) {
             return invalid("origin.port must be between 1 and 65535");
         }
@@ -178,12 +209,44 @@ pub struct Tombstones {
     pub transform_rules: BTreeMap<String, SyncMeta>,
     pub cache_rules: BTreeMap<String, SyncMeta>,
     pub email_rules: BTreeMap<String, SyncMeta>,
+    pub log_jobs: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like `alert_channels`.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting_rooms: BTreeMap<String, SyncMeta>,
     pub nodes: BTreeMap<String, SyncMeta>,
     pub steering: BTreeMap<String, SyncMeta>,
     pub local_proxy_rules: BTreeMap<String, SyncMeta>,
     pub purges: BTreeMap<String, SyncMeta>,
     pub acme_challenges: BTreeMap<String, SyncMeta>,
     pub node_telemetry: BTreeMap<String, SyncMeta>,
+    pub ip_lists: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty: nodes that know no alert channels compute the same version.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub alert_channels: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub challenge_widgets: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hyperdrive_configs: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_hostnames: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub api_operations: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub snippets: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub worker_domains: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflows: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflow_instances: BTreeMap<String, SyncMeta>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -202,12 +265,44 @@ pub struct Data {
     pub transform_rules: Vec<TransformRule>,
     pub cache_rules: Vec<CacheRule>,
     pub email_rules: Vec<EmailRule>,
+    pub log_jobs: Vec<crate::edge::reqlog::LogJob>,
+    /// Queues in front of the origin (crate::edge::waiting); left out while
+    /// empty, so that the configuration version stays the one nodes without
+    /// waiting rooms compute.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_rooms: Vec<crate::edge::waiting::WaitingRoom>,
+    /// Other people's names served as one of the zones (crate::custom_hostnames);
+    /// left out while empty, like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_hostnames: Vec<crate::custom_hostnames::CustomHostname>,
+    /// A zone's API inventory (crate::edge::apishield); left out while
+    /// empty, like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_operations: Vec<crate::edge::apishield::ApiOperation>,
+    /// Zones' snippets (crate::workers::snippets); left out while empty,
+    /// like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snippets: Vec<crate::workers::snippets::Snippet>,
+    /// Host names bound to Workers (crate::workers::domains); left out while
+    /// empty, like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_domains: Vec<crate::workers::domains::WorkerDomain>,
+    /// Workflow definitions (crate::workers::workflows); left out while
+    /// empty, like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<crate::workers::workflows::Workflow>,
+    /// Workflow instances with their step results, kept by workflow and
+    /// instance id (`Instance::key`); left out while empty, like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflow_instances: Vec<crate::workers::workflows::Instance>,
     pub nodes: Vec<EdgeNode>,
     pub steering: Vec<SteerRule>,
     pub local_proxy_rules: Vec<LocalProxyRule>,
     pub purges: Vec<PurgeOp>,
     pub certificate_packs: Vec<CertificatePack>,
     pub acme_challenges: Vec<AcmeChallenge>,
+    /// Address lists that rule expressions name as `$name` (crate::lists).
+    pub ip_lists: Vec<IpList>,
     /// Legacy traffic-limit & GFW projections (synchronized from `node_telemetry`).
     pub limited_nodes: BTreeMap<String, crate::limits::State>,
     #[serde(default)]
@@ -220,6 +315,18 @@ pub struct Data {
     /// Distributed ACME leader lease across peer nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acme_lease: Option<AcmeLease>,
+    /// Where alerts go (see crate::alerts); left out while empty, so that the
+    /// configuration version stays the one nodes without alerts compute.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alert_channels: Vec<crate::alerts::AlertChannel>,
+    /// The human checks sites embed (see crate::edge::widget); left out
+    /// while empty, so that the configuration version stays the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub challenge_widgets: Vec<crate::edge::widget::ChallengeWidget>,
+    /// The databases Workers are bound to (crate::workers::hyperdrive),
+    /// passwords included; left out while empty, like the widgets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
     /// Replication epoch UUID (changes if state is re-initialized).
     #[serde(default)]
     pub epoch: String,
@@ -254,13 +361,29 @@ pub struct ZoneSnap {
     pub routes: Vec<WorkerRoute>,
     /// Enabled e-mail routing rules.
     pub email_rules: Vec<EmailRule>,
+    /// Enabled waiting rooms (crate::edge::waiting::pick chooses among them).
+    pub waiting_rooms: Vec<crate::edge::waiting::WaitingRoom>,
     /// Compiled DNSSEC signer when DNSSEC is enabled on this zone.
     pub dnssec: Option<Arc<crate::dns::dnssec::DnssecSigner>>,
+    /// The zone's active custom hostnames (outside the zone, see
+    /// crate::custom_hostnames) and the host of the zone whose records
+    /// serve each of them.
+    pub custom_origins: HashMap<String, String>,
+    /// The zone's API operations, ready to match requests against.
+    pub api_shield: crate::edge::apishield::Inventory,
+    /// Enabled snippets with their compiled expressions, in priority order.
+    pub snippets: Vec<(Arc<crate::workers::snippets::Snippet>, Expr)>,
+    /// The zone's Worker custom domains: host name to the script that
+    /// answers all of it, ahead of the routes (see [`ZoneSnap::worker_for`]).
+    pub worker_domains: HashMap<String, String>,
 }
 
 impl ZoneSnap {
     /// Records stored at `host`, or at the wildcard covering it (RFC 4592).
+    /// For one of the zone's custom hostnames, those of the host it is
+    /// served from: no name of the zone itself is ever one of them.
     pub fn records_for(&self, host: &str) -> &[Record] {
+        let host = self.custom_origins.get(host).map_or(host, String::as_str);
         if self.nodes.contains(host) {
             return self.names.get(host).map(Vec::as_slice).unwrap_or(&[]);
         }
@@ -305,7 +428,7 @@ pub fn reserve_names(names: Vec<String>) {
     let _ = RESERVED.set(names.into_iter().map(|n| n.trim_end_matches('.').to_ascii_lowercase()).filter(|n| !n.is_empty()).collect());
 }
 
-fn reserved(host: &str) -> bool {
+pub(crate) fn reserved(host: &str) -> bool {
     RESERVED.get().is_some_and(|names| names.iter().any(|n| host == n || host.strip_suffix(n.as_str()).is_some_and(|rest| rest.ends_with('.'))))
 }
 
@@ -335,12 +458,17 @@ pub struct Snapshot {
     /// Enabled local reverse-proxy rules, ordered by `(priority, !exact_path, Reverse(path_prefix.len()))`.
     pub local_proxy_rules: Vec<LocalProxyRule>,
     pub purges: Vec<PurgeOp>,
+    /// Custom hostnames by name: which zone serves the active ones, which
+    /// ones wait for their first visitor (crate::custom_hostnames).
+    pub custom_hostnames: crate::custom_hostnames::Index,
 }
 
-/// Enabled rules of one zone, compiled, sorted by `key`.
+/// Enabled rules of one zone, compiled, sorted by `key`. `$name` in an
+/// expression is resolved against `lists` here, once per snapshot.
 fn compile<T: Item, K: Ord>(
     all: &[T],
     zone_id: &str,
+    lists: &ListSets,
     enabled: impl Fn(&T) -> bool,
     expr: impl Fn(&T) -> &str,
     key: impl Fn(&T) -> K,
@@ -348,7 +476,7 @@ fn compile<T: Item, K: Ord>(
     let mut out: Vec<(T, Expr)> = all
         .iter()
         .filter(|r| r.meta().zone_id == zone_id && enabled(r))
-        .filter_map(|r| Some((r.clone(), Expr::parse(expr(r)).ok()?)))
+        .filter_map(|r| Some((r.clone(), Expr::parse_with(expr(r), lists).ok()?)))
         .collect();
     out.sort_by_key(|(r, _)| key(r));
     out
@@ -356,6 +484,7 @@ fn compile<T: Item, K: Ord>(
 
 impl Snapshot {
     fn build(data: &Data) -> Self {
+        let lists = crate::lists::sets(&data.ip_lists);
         let mut by_id: HashMap<&str, ZoneSnap> = data
             .zones
             .iter()
@@ -371,15 +500,20 @@ impl Snapshot {
                     names: HashMap::new(),
                     nodes: HashSet::from([z.name.clone()]),
                     spectrum_names: HashSet::new(),
-                    firewall: compile(&data.firewall_rules, id, |r| r.enabled, |r| &r.expression, |r| r.priority),
-                    rate_limits: compile(&data.rate_limits, id, |r| r.enabled, |r| &r.expression, |_| 0),
-                    origin_rules: compile(&data.origin_rules, id, |r| r.enabled, |r| &r.expression, |r| r.priority),
-                    redirects: compile(&data.redirect_rules, id, |r| r.enabled, |r| &r.expression, |r| r.priority),
-                    transforms: compile(&data.transform_rules, id, |r| r.enabled, |r| &r.expression, |r| r.priority),
-                    cache_rules: compile(&data.cache_rules, id, |r| r.enabled, |r| &r.expression, |r| r.priority),
+                    firewall: compile(&data.firewall_rules, id, &lists, |r| r.enabled, |r| &r.expression, |r| r.priority),
+                    rate_limits: compile(&data.rate_limits, id, &lists, |r| r.enabled, |r| &r.expression, |_| 0),
+                    origin_rules: compile(&data.origin_rules, id, &lists, |r| r.enabled, |r| &r.expression, |r| r.priority),
+                    redirects: compile(&data.redirect_rules, id, &lists, |r| r.enabled, |r| &r.expression, |r| r.priority),
+                    transforms: compile(&data.transform_rules, id, &lists, |r| r.enabled, |r| &r.expression, |r| r.priority),
+                    cache_rules: compile(&data.cache_rules, id, &lists, |r| r.enabled, |r| &r.expression, |r| r.priority),
                     routes,
                     email_rules: data.email_rules.iter().filter(|r| r.enabled && r.meta.zone_id == z.id).cloned().collect(),
+                    waiting_rooms: data.waiting_rooms.iter().filter(|r| r.enabled && r.meta.zone_id == z.id).cloned().collect(),
                     dnssec: z.dnssec.as_ref().and_then(|cfg| crate::dns::dnssec::DnssecSigner::from_config(&z.name, cfg)),
+                    custom_origins: HashMap::new(),
+                    api_shield: Default::default(),
+                    snippets: compile(&data.snippets, id, &lists, |r| r.enabled, |r| &r.expression, |r| r.priority).into_iter().map(|(s, e)| (Arc::new(s), e)).collect(),
+                    worker_domains: crate::workers::domains::by_host(&data.worker_domains, id),
                 };
                 (id, snap)
             })
@@ -415,6 +549,8 @@ impl Snapshot {
                 }
             }
         }
+        let custom_hostnames = crate::custom_hostnames::index(data, &mut by_id, &mut certs);
+        crate::edge::apishield::attach(&data.api_operations, &mut by_id);
         let (mut acme_dns, mut acme_tls, mut acme_http) = (HashMap::<String, Vec<String>>::new(), HashMap::new(), HashMap::new());
         for c in &data.acme_challenges {
             match c.kind.as_str() {
@@ -478,6 +614,7 @@ impl Snapshot {
                 rules
             },
             purges: data.purges.clone(),
+            custom_hostnames,
         }
     }
 
@@ -565,6 +702,15 @@ pub fn rfc3339(secs: i64) -> String {
     chrono::DateTime::from_timestamp(secs, 0)
         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .unwrap_or_default()
+}
+
+/// One step of [`Store::batch_items_async`].
+pub enum ItemOp {
+    /// Create (`id` None) or update an item, as [`Store::save_item_async`]
+    /// does. `at` names where the body came from (`rules[2]`), so that a
+    /// rejected value says which one it was.
+    Save { id: Option<String>, body: serde_json::Value, replace: bool, at: String },
+    Delete(String),
 }
 
 fn new_id() -> String {
@@ -656,8 +802,26 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     for c in &mut d.acme_challenges {
         bump(&mut c.sync);
     }
+    for l in &mut d.ip_lists {
+        bump(&mut l.sync);
+    }
     for t in d.node_telemetry.values_mut() {
         bump(&mut t.sync);
+    }
+    for c in &mut d.alert_channels {
+        bump(&mut c.sync);
+    }
+    for w in &mut d.challenge_widgets {
+        bump(&mut w.sync);
+    }
+    for c in &mut d.hyperdrive_configs {
+        bump(&mut c.sync);
+    }
+    for w in &mut d.workflows {
+        bump(&mut w.sync);
+    }
+    for i in &mut d.workflow_instances {
+        bump(&mut i.sync);
     }
     if let Some(l) = &mut d.acme_lease {
         bump(&mut l.sync);
@@ -679,6 +843,12 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         transform_rules,
         cache_rules,
         email_rules,
+        log_jobs,
+        waiting_rooms,
+        custom_hostnames,
+        api_operations,
+        snippets,
+        worker_domains,
     );
     macro_rules! bump_tombs {
         ($($field:ident),* $(,)?) => {
@@ -703,12 +873,24 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         transform_rules,
         cache_rules,
         email_rules,
+        log_jobs,
+        waiting_rooms,
         nodes,
         steering,
         local_proxy_rules,
         purges,
         acme_challenges,
         node_telemetry,
+        ip_lists,
+        alert_channels,
+        challenge_widgets,
+        hyperdrive_configs,
+        custom_hostnames,
+        api_operations,
+        snippets,
+        worker_domains,
+        workflows,
+        workflow_instances,
     );
     sync_telemetry_projections(d);
     clock.advance_floor(max_ver.0, max_ver.1);
@@ -738,10 +920,22 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.transform_rules, durable_ttl_ms);
     prune(&mut d.tombstones.cache_rules, durable_ttl_ms);
     prune(&mut d.tombstones.email_rules, durable_ttl_ms);
+    prune(&mut d.tombstones.log_jobs, durable_ttl_ms);
+    prune(&mut d.tombstones.waiting_rooms, durable_ttl_ms);
+    prune(&mut d.tombstones.custom_hostnames, durable_ttl_ms);
+    prune(&mut d.tombstones.api_operations, durable_ttl_ms);
+    prune(&mut d.tombstones.snippets, durable_ttl_ms);
+    prune(&mut d.tombstones.worker_domains, durable_ttl_ms);
     prune(&mut d.tombstones.nodes, durable_ttl_ms);
     prune(&mut d.tombstones.steering, durable_ttl_ms);
     prune(&mut d.tombstones.local_proxy_rules, durable_ttl_ms);
     prune(&mut d.tombstones.node_telemetry, durable_ttl_ms);
+    prune(&mut d.tombstones.ip_lists, durable_ttl_ms);
+    prune(&mut d.tombstones.alert_channels, durable_ttl_ms);
+    prune(&mut d.tombstones.challenge_widgets, durable_ttl_ms);
+    prune(&mut d.tombstones.hyperdrive_configs, durable_ttl_ms);
+    prune(&mut d.tombstones.workflows, durable_ttl_ms);
+    prune(&mut d.tombstones.workflow_instances, durable_ttl_ms);
     prune(&mut d.tombstones.purges, ephemeral_ttl_ms);
     prune(&mut d.tombstones.acme_challenges, ephemeral_ttl_ms);
 }
@@ -778,6 +972,18 @@ struct ConfigDeltaPayload {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     email_rules: Vec<EmailRule>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    log_jobs: Vec<crate::edge::reqlog::LogJob>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    waiting_rooms: Vec<crate::edge::waiting::WaitingRoom>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    custom_hostnames: Vec<crate::custom_hostnames::CustomHostname>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    api_operations: Vec<crate::edge::apishield::ApiOperation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    snippets: Vec<crate::workers::snippets::Snippet>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    worker_domains: Vec<crate::workers::domains::WorkerDomain>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     nodes: Vec<EdgeNode>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     steering: Vec<SteerRule>,
@@ -787,11 +993,139 @@ struct ConfigDeltaPayload {
     purges: Vec<PurgeOp>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     acme_challenges: Vec<AcmeChallenge>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ip_lists: Vec<IpList>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     node_telemetry: BTreeMap<String, NodeTelemetry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     acme_lease: Option<AcmeLease>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    alert_channels: Vec<crate::alerts::AlertChannel>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    challenge_widgets: Vec<crate::edge::widget::ChallengeWidget>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    workflows: Vec<crate::workers::workflows::Workflow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    workflow_instances: Vec<crate::workers::workflows::Instance>,
+    /// In a full snapshot, the collections it covers (all those named in
+    /// [`SNAPSHOT_COLLECTIONS`] that the sender knows): an empty collection
+    /// is not written out, so without this a collection the sender has none
+    /// of could not be told from one it has never heard of.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    collections: Vec<String>,
     tombstones: Tombstones,
+}
+
+/// The collections a full snapshot covers, as named in the payload. On an
+/// accelerate node (which writes nothing of its own) a full snapshot is the
+/// whole truth for each of them: what is not in it was deleted, possibly so
+/// long ago that the sender no longer keeps the tombstone. Telemetry and the
+/// ACME lease are not among them: each is newest-wins by itself.
+const SNAPSHOT_COLLECTIONS: [&str; 31] = [
+    "zones",
+    "records",
+    "firewall_rules",
+    "rate_limits",
+    "origin_rules",
+    "certificates",
+    "certificate_packs",
+    "spectrum_apps",
+    "workers",
+    "worker_routes",
+    "redirect_rules",
+    "transform_rules",
+    "cache_rules",
+    "email_rules",
+    "log_jobs",
+    "waiting_rooms",
+    "custom_hostnames",
+    "api_operations",
+    "snippets",
+    "worker_domains",
+    "nodes",
+    "steering",
+    "local_proxy_rules",
+    "purges",
+    "acme_challenges",
+    "ip_lists",
+    "alert_channels",
+    "challenge_widgets",
+    "hyperdrive_configs",
+    "workflows",
+    "workflow_instances",
+];
+
+/// What a full snapshot from a sender that does not list its collections
+/// (one from before [`ConfigDeltaPayload::collections`]) is taken to cover
+/// even when they are empty: the ones such senders were always reconciled
+/// by. Any other collection counts as covered only if it holds something,
+/// so an older sender that has never heard of, say, IP lists does not wipe
+/// them.
+const LEGACY_SNAPSHOT_COLLECTIONS: [&str; 6] = ["zones", "records", "workers", "nodes", "steering", "acme_challenges"];
+
+/// Keep in `active` only what a full snapshot that covers it sent (by
+/// `key`); a collection it does not cover is left as it is. Whether
+/// anything was dropped.
+fn keep_sent<T>(covered: bool, active: &mut Vec<T>, sent: &[T], key: impl Fn(&T) -> String) -> bool {
+    if !covered {
+        return false;
+    }
+    let keys: HashSet<String> = sent.iter().map(&key).collect();
+    let before = active.len();
+    active.retain(|x| keys.contains(&key(x)));
+    active.len() != before
+}
+
+/// On an accelerate node, drop from every collection a full snapshot
+/// covers what the snapshot does not hold. Whether anything was dropped.
+fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
+    let covers = |name: &str, sent_any: bool| {
+        if p.collections.is_empty() {
+            sent_any || LEGACY_SNAPSHOT_COLLECTIONS.contains(&name)
+        } else {
+            p.collections.iter().any(|c| c == name)
+        }
+    };
+    let mut changed = false;
+    macro_rules! keep {
+        ($field:ident, $key:expr) => {
+            changed |= keep_sent(covers(stringify!($field), !p.$field.is_empty()), &mut d.$field, &p.$field, $key);
+        };
+    }
+    keep!(zones, |z| z.id.clone());
+    keep!(records, |r| r.id.clone());
+    keep!(firewall_rules, |x| x.meta.id.clone());
+    keep!(rate_limits, |x| x.meta.id.clone());
+    keep!(origin_rules, |x| x.meta.id.clone());
+    keep!(certificates, |x| x.meta.id.clone());
+    keep!(certificate_packs, |x| x.meta.id.clone());
+    keep!(spectrum_apps, |x| x.meta.id.clone());
+    keep!(workers, |w| w.name.clone());
+    keep!(worker_routes, |x| x.meta.id.clone());
+    keep!(redirect_rules, |x| x.meta.id.clone());
+    keep!(transform_rules, |x| x.meta.id.clone());
+    keep!(cache_rules, |x| x.meta.id.clone());
+    keep!(email_rules, |x| x.meta.id.clone());
+    keep!(log_jobs, |x| x.meta.id.clone());
+    keep!(waiting_rooms, |x| x.meta.id.clone());
+    keep!(custom_hostnames, |x| x.meta.id.clone());
+    keep!(api_operations, |x| x.meta.id.clone());
+    keep!(snippets, |x| x.meta.id.clone());
+    keep!(worker_domains, |x| x.meta.id.clone());
+    keep!(nodes, |n| n.id.clone());
+    keep!(steering, |s| s.id.clone());
+    keep!(local_proxy_rules, |r| r.id.clone());
+    keep!(purges, |x| x.id.clone());
+    keep!(acme_challenges, AcmeChallenge::sync_key);
+    keep!(ip_lists, |l| l.id.clone());
+    keep!(alert_channels, |c| c.id.clone());
+    keep!(challenge_widgets, |w| w.id.clone());
+    keep!(hyperdrive_configs, |c| c.id.clone());
+    keep!(workflows, |w| w.name.clone());
+    keep!(workflow_instances, crate::workers::workflows::Instance::key);
+    changed
 }
 
 impl Store {
@@ -1228,6 +1562,126 @@ impl Store {
             .await
     }
 
+    // ---- IP lists (crate::lists) ----
+
+    /// Look at the configuration as it is, without copying all of it. `f`
+    /// runs under the store's lock, so it must be quick and must not wait.
+    pub fn inspect<T>(&self, f: impl FnOnce(&Data) -> T) -> T {
+        f(&self.data.lock().unwrap())
+    }
+
+    /// Add, change or remove one IP list in one write. `change` sees the
+    /// whole configuration (other lists' names, the rules that use the list)
+    /// and the list `id` names as it is now (`None` when adding); it answers
+    /// the list as it should be, or `None` to remove it. Ids, timestamps
+    /// and the checks belong to crate::lists; replication belongs here.
+    pub async fn change_ip_list_async<F>(&self, id: Option<String>, change: F) -> Result<Option<IpList>, StoreError>
+    where
+        F: FnOnce(&Data, Option<&IpList>) -> Result<Option<IpList>, StoreError> + Send + 'static,
+    {
+        self.mutate_async(move |d, clock, sync_node| {
+            let current = match &id {
+                Some(id) => Some(d.ip_lists.iter().find(|l| &l.id == id).cloned().ok_or(StoreError::NotFound)?),
+                None => None,
+            };
+            match (change(d, current.as_ref())?, current) {
+                (Some(mut list), current) => {
+                    if let Some(c) = current {
+                        list.id = c.id;
+                    }
+                    list.sync = stamp_next(d, clock, sync_node, false);
+                    d.tombstones.ip_lists.remove(&list.id);
+                    upsert(&mut d.ip_lists, list.clone(), |l| &l.id);
+                    Ok(Some(list))
+                }
+                (None, Some(old)) => {
+                    d.ip_lists.retain(|l| l.id != old.id);
+                    let tomb = stamp_next(d, clock, sync_node, true);
+                    d.tombstones.ip_lists.insert(old.id, tomb);
+                    Ok(None)
+                }
+                (None, None) => Ok(None),
+            }
+        })
+        .await
+    }
+
+    // ---- alert channels (see crate::alerts) ----
+
+    pub fn list_alert_channels(&self) -> Vec<crate::alerts::AlertChannel> {
+        self.data.lock().unwrap().alert_channels.clone()
+    }
+
+    pub fn get_alert_channel(&self, id: &str) -> Option<crate::alerts::AlertChannel> {
+        self.data.lock().unwrap().alert_channels.iter().find(|c| c.id == id).cloned()
+    }
+
+    pub async fn save_alert_channel_async(&self, id: Option<&str>, body: serde_json::Value) -> Result<crate::alerts::AlertChannel, StoreError> {
+        let id_owned = id.map(str::to_string);
+        self.mutate_async(move |d, clock, sync_node| apply_save_alert_channel(d, clock, sync_node, id_owned.as_deref(), body)).await
+    }
+
+    pub async fn delete_alert_channel_async(&self, id: &str) -> Result<(), StoreError> {
+        let id_owned = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| apply_delete_alert_channel(d, clock, sync_node, &id_owned)).await
+    }
+
+    // ---- challenge widgets (see crate::edge::widget) ----
+
+    pub fn list_challenge_widgets(&self) -> Vec<crate::edge::widget::ChallengeWidget> {
+        self.data.lock().unwrap().challenge_widgets.clone()
+    }
+
+    pub fn get_challenge_widget(&self, id: &str) -> Option<crate::edge::widget::ChallengeWidget> {
+        self.data.lock().unwrap().challenge_widgets.iter().find(|w| w.id == id).cloned()
+    }
+
+    /// Create (`id` none) or change a widget. `secret_sha256`: the digest of
+    /// a new secret, for a creation or a rotation; otherwise the stored one stays.
+    pub async fn save_challenge_widget_async(
+        &self,
+        id: Option<&str>,
+        body: serde_json::Value,
+        secret_sha256: Option<String>,
+    ) -> Result<crate::edge::widget::ChallengeWidget, StoreError> {
+        let id_owned = id.map(str::to_string);
+        self.mutate_async(move |d, clock, sync_node| apply_save_challenge_widget(d, clock, sync_node, id_owned.as_deref(), body, secret_sha256)).await
+    }
+
+    pub async fn delete_challenge_widget_async(&self, id: &str) -> Result<(), StoreError> {
+        let id_owned = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| apply_delete_challenge_widget(d, clock, sync_node, &id_owned)).await
+    }
+
+    // ---- Hyperdrive configs (see crate::workers::hyperdrive) ----
+
+    pub fn list_hyperdrive_configs(&self) -> Vec<crate::workers::hyperdrive::HyperdriveConfig> {
+        self.data.lock().unwrap().hyperdrive_configs.clone()
+    }
+
+    pub fn get_hyperdrive_config(&self, id: &str) -> Option<crate::workers::hyperdrive::HyperdriveConfig> {
+        self.data.lock().unwrap().hyperdrive_configs.iter().find(|c| c.id == id).cloned()
+    }
+
+    /// Create (`id` none) or change a config; `replace` for PUT, otherwise
+    /// a PATCH. `allow_private`: may the origin be a loopback or private
+    /// address (this node's `--hyperdrive-private-origins`).
+    pub async fn save_hyperdrive_config_async(
+        &self,
+        id: Option<&str>,
+        body: serde_json::Value,
+        replace: bool,
+        allow_private: bool,
+    ) -> Result<crate::workers::hyperdrive::HyperdriveConfig, StoreError> {
+        let id_owned = id.map(str::to_string);
+        self.mutate_async(move |d, clock, sync_node| apply_save_hyperdrive_config(d, clock, sync_node, id_owned.as_deref(), body, replace, allow_private)).await
+    }
+
+    pub async fn delete_hyperdrive_config_async(&self, id: &str) -> Result<(), StoreError> {
+        let id_owned = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| apply_delete_hyperdrive_config(d, clock, sync_node, &id_owned)).await
+    }
+
     // ---- local proxy rules ----
 
     pub fn list_proxy_rules(&self) -> Vec<LocalProxyRule> {
@@ -1260,12 +1714,12 @@ impl Store {
     #[allow(dead_code)]
     pub fn add_purge(&self, zone_id: &str, everything: bool, files: Vec<String>, prefixes: Vec<String>) -> Result<String, StoreError> {
         let z = zone_id.to_string();
-        self.mutate(move |d, clock, sync_node| apply_add_purge(d, clock, sync_node, &z, everything, files, prefixes))
+        self.mutate(move |d, clock, sync_node| apply_add_purge(d, clock, sync_node, &z, everything, files, prefixes, Vec::new()))
     }
 
-    pub async fn add_purge_async(&self, zone_id: &str, everything: bool, files: Vec<String>, prefixes: Vec<String>) -> Result<String, StoreError> {
+    pub async fn add_purge_async(&self, zone_id: &str, everything: bool, files: Vec<String>, prefixes: Vec<String>, tags: Vec<String>) -> Result<String, StoreError> {
         let z = zone_id.to_string();
-        self.mutate_async(move |d, clock, sync_node| apply_add_purge(d, clock, sync_node, &z, everything, files, prefixes))
+        self.mutate_async(move |d, clock, sync_node| apply_add_purge(d, clock, sync_node, &z, everything, files, prefixes, tags))
             .await
     }
 
@@ -1336,6 +1790,12 @@ impl Store {
         Ok(T::vec(&data).iter().filter(|i| i.meta().zone_id == zone_id).cloned().collect())
     }
 
+    /// Every zone's items of one kind, for work that runs across zones
+    /// (the push loop of the request log).
+    pub fn all_items<T: Item>(&self) -> Vec<T> {
+        T::vec(&self.data.lock().unwrap()).clone()
+    }
+
     pub fn item<T: Item>(&self, zone_id: &str, id: &str) -> Result<T, StoreError> {
         self.items::<T>(zone_id)?.into_iter().find(|i| i.meta().id == id).ok_or(StoreError::NotFound)
     }
@@ -1365,6 +1825,31 @@ impl Store {
             .await
     }
 
+    /// Change one item where it stands, as the server's own bookkeeping (not
+    /// a user's edit, so no validation): `change` sees the item as it is at
+    /// that moment and says whether it changed it. Nothing is written when it
+    /// did not (`Err(Conflict)`), so a change that is no longer wanted does
+    /// not stamp a newer version over what another node wrote.
+    pub async fn update_item_async<T, F>(&self, zone_id: &str, id: &str, change: F) -> Result<T, StoreError>
+    where
+        T: Item,
+        F: FnOnce(&mut T) -> bool + Send + 'static,
+    {
+        let (z, id_owned) = (zone_id.to_string(), id.to_string());
+        self.mutate_async(move |d, clock, sync_node| {
+            let idx = T::vec(d).iter().position(|i| i.meta().id == id_owned && i.meta().zone_id == z).ok_or(StoreError::NotFound)?;
+            if !change(&mut T::vec_mut(d)[idx]) {
+                return Err(StoreError::Conflict("unchanged".into()));
+            }
+            let meta = stamp_next(d, clock, sync_node, false);
+            let item = &mut T::vec_mut(d)[idx];
+            item.meta_mut().modified_on = now();
+            item.meta_mut().sync = meta;
+            Ok(item.clone())
+        })
+        .await
+    }
+
     pub fn delete_item<T: Item>(&self, zone_id: &str, id: &str) -> Result<(), StoreError> {
         let (z, id_owned) = (zone_id.to_string(), id.to_string());
         self.mutate(move |d, clock, sync_node| apply_delete_item::<T>(d, clock, sync_node, &z, &id_owned))
@@ -1374,6 +1859,38 @@ impl Store {
         let (z, id_owned) = (zone_id.to_string(), id.to_string());
         self.mutate_async(move |d, clock, sync_node| apply_delete_item::<T>(d, clock, sync_node, &z, &id_owned))
             .await
+    }
+
+    /// Save and delete several items of one kind as one change: `plan` sees
+    /// the zone's items as they are at that moment and says what to do, and
+    /// either every step lands or, if one fails, none does. The Rulesets API
+    /// (crate::rulesets) replaces a whole phase this way, so a bad rule in
+    /// the middle of a list never leaves the phase half rewritten.
+    pub async fn batch_items_async<T, F>(&self, zone_id: &str, plan: F) -> Result<(), StoreError>
+    where
+        T: Item,
+        F: FnOnce(Vec<T>) -> Result<Vec<ItemOp>, StoreError> + Send + 'static,
+    {
+        let z = zone_id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            if !d.zones.iter().any(|zone| zone.id == z) {
+                return Err(StoreError::ZoneNotFound);
+            }
+            let current: Vec<T> = T::vec(d).iter().filter(|i| i.meta().zone_id == z).cloned().collect();
+            for op in plan(current)? {
+                match op {
+                    ItemOp::Save { id, body, replace, at } => {
+                        apply_save_item::<T>(d, clock, sync_node, &z, id.as_deref(), body, replace).map_err(|e| match e {
+                            StoreError::Invalid(m) if !at.is_empty() => StoreError::Invalid(format!("{at}: {m}")),
+                            other => other,
+                        })?;
+                    }
+                    ItemOp::Delete(id) => apply_delete_item::<T>(d, clock, sync_node, &z, &id)?,
+                }
+            }
+            Ok(())
+        })
+        .await
     }
 
     // ---- zone settings ----
@@ -1388,6 +1905,14 @@ impl Store {
         let (z, n) = (zone_id.to_string(), name.to_string());
         self.mutate_async(move |d, clock, sync_node| apply_update_setting(d, clock, sync_node, &z, &n, value))
             .await
+    }
+
+    /// Several settings in one write: all of them, or (one value wrong or
+    /// unknown) none. For endpoints that set related settings together,
+    /// such as crate::edge::aibots's bot management.
+    pub async fn update_settings_async(&self, zone_id: &str, changes: Vec<(String, serde_json::Value)>) -> Result<Zone, StoreError> {
+        let z = zone_id.to_string();
+        self.mutate_async(move |d, clock, sync_node| apply_update_settings(d, clock, sync_node, &z, changes)).await
     }
 
     // ---- worker scripts ----
@@ -1408,7 +1933,7 @@ impl Store {
         vars: Option<BTreeMap<String, String>>,
     ) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
-        self.mutate(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None))
+        self.mutate(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None, None, None))
     }
 
     pub async fn put_worker_async(
@@ -1418,7 +1943,7 @@ impl Store {
         vars: Option<BTreeMap<String, String>>,
     ) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
-        self.mutate_async(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None))
+        self.mutate_async(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None, None, None))
             .await
     }
 
@@ -1428,11 +1953,13 @@ impl Store {
         vars: Option<BTreeMap<String, String>>,
         kv_bindings: Option<BTreeMap<String, String>>,
         d1_bindings: Option<BTreeMap<String, String>>,
+        hyperdrive_bindings: Option<BTreeMap<String, String>>,
+        analytics_engine_bindings: Option<BTreeMap<String, String>>,
         crons: Option<Vec<String>>,
     ) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
         self.mutate_async(move |d, clock, sync_node| {
-            apply_put_worker(d, clock, sync_node, &name_owned, None, vars, kv_bindings, d1_bindings, crons)
+            apply_put_worker(d, clock, sync_node, &name_owned, None, vars, kv_bindings, d1_bindings, hyperdrive_bindings, analytics_engine_bindings, crons)
         })
         .await
     }
@@ -1470,9 +1997,35 @@ impl Store {
     }
 
     pub async fn create_zone_as_async(&self, name: &str, kind: &str) -> Result<Zone, StoreError> {
+        self.create_zone_owned_async(name, kind, None, false).await
+    }
+
+    /// A zone that belongs to `owner` (crate::tenancy). `guarded`: made by
+    /// somebody who is not an administrator, so it may not overlap a zone
+    /// of anybody else (checked inside the write).
+    pub async fn create_zone_owned_async(&self, name: &str, kind: &str, owner: Option<String>, guarded: bool) -> Result<Zone, StoreError> {
         let (name_owned, kind_owned, ns) = (name.to_string(), kind.to_string(), self.default_ns.clone());
-        self.mutate_async(move |d, clock, sync_node| apply_create_zone(d, clock, sync_node, &name_owned, &kind_owned, ns))
+        self.mutate_async(move |d, clock, sync_node| create_owned(d, clock, sync_node, &name_owned, &kind_owned, ns, owner, guarded))
             .await
+    }
+
+    #[cfg(test)]
+    pub fn create_zone_owned(&self, name: &str, kind: &str, owner: Option<String>, guarded: bool) -> Result<Zone, StoreError> {
+        let (name_owned, kind_owned, ns) = (name.to_string(), kind.to_string(), self.default_ns.clone());
+        self.mutate(move |d, clock, sync_node| create_owned(d, clock, sync_node, &name_owned, &kind_owned, ns, owner, guarded))
+    }
+
+    /// Give a zone to another user, or (none) to the administrators only.
+    pub async fn set_zone_owner_async(&self, id: &str, owner: Option<String>) -> Result<Zone, StoreError> {
+        let id = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            let pos = d.zones.iter().position(|z| z.id == id).ok_or(StoreError::ZoneNotFound)?;
+            let sync = stamp_next(d, clock, sync_node, false);
+            let z = &mut d.zones[pos];
+            (z.owner, z.modified_on, z.sync) = (owner, now(), sync);
+            Ok(z.clone())
+        })
+        .await
     }
 
     pub fn get_dnssec(&self, zone_id: &str) -> Result<serde_json::Value, StoreError> {
@@ -1494,6 +2047,63 @@ impl Store {
         let z = zone_id.to_string();
         self.mutate_async(move |d, clock, sync_node| apply_set_dnssec(d, clock, sync_node, &z, enable))
             .await
+    }
+
+    /// Set or remove a zone's DKIM key (crate::dkim::patch). `update` gets
+    /// the zone as it is inside the write, so that a key it keeps from
+    /// before is the one stored at that moment, not one read earlier.
+    pub async fn set_email_dkim_async<F>(&self, zone_id: &str, update: F) -> Result<Zone, StoreError>
+    where
+        F: FnOnce(&Zone) -> Result<Option<crate::dkim::DkimKey>, StoreError> + Send + 'static,
+    {
+        let zone_id = zone_id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            let pos = d.zones.iter().position(|z| z.id == zone_id).ok_or(StoreError::ZoneNotFound)?;
+            let key = update(&d.zones[pos])?;
+            let sync = stamp_next(d, clock, sync_node, false);
+            let z = &mut d.zones[pos];
+            (z.email_dkim, z.modified_on, z.sync) = (key, now(), sync);
+            Ok(z.clone())
+        })
+        .await
+    }
+
+    /// Make or remove a zone's origin CA (crate::origin_ca). As with the DKIM
+    /// key, `update` sees the zone inside the write, so two requests at once
+    /// cannot both find it without a CA.
+    pub async fn set_origin_ca_async<F>(&self, zone_id: &str, update: F) -> Result<Zone, StoreError>
+    where
+        F: FnOnce(&Zone) -> Result<Option<crate::origin_ca::OriginCa>, StoreError> + Send + 'static,
+    {
+        let zone_id = zone_id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            let pos = d.zones.iter().position(|z| z.id == zone_id).ok_or(StoreError::ZoneNotFound)?;
+            let ca = update(&d.zones[pos])?;
+            let sync = stamp_next(d, clock, sync_node, false);
+            let z = &mut d.zones[pos];
+            (z.origin_ca, z.modified_on, z.sync) = (ca, now(), sync);
+            Ok(z.clone())
+        })
+        .await
+    }
+
+    /// Change a zone's signed-URL keys and paths (crate::edge::signedurl).
+    /// As with the DKIM key, `update` sees the zone inside the write, so two
+    /// requests at once cannot both find room for one more key.
+    pub async fn set_signed_urls_async<F>(&self, zone_id: &str, update: F) -> Result<Zone, StoreError>
+    where
+        F: FnOnce(&Zone) -> Result<Option<crate::edge::signedurl::SignedUrls>, StoreError> + Send + 'static,
+    {
+        let zone_id = zone_id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            let pos = d.zones.iter().position(|z| z.id == zone_id).ok_or(StoreError::ZoneNotFound)?;
+            let signed = update(&d.zones[pos])?;
+            let sync = stamp_next(d, clock, sync_node, false);
+            let z = &mut d.zones[pos];
+            (z.signed_urls, z.modified_on, z.sync) = (signed, now(), sync);
+            Ok(z.clone())
+        })
+        .await
     }
 
     #[allow(dead_code)]
@@ -1577,6 +2187,119 @@ impl Store {
         self.mutate_async(move |d, clock, sync_node| apply_delete_record(d, clock, sync_node, &z, &id_owned))
             .await
     }
+
+    // ---- Worker custom domains (crate::workers::domains) ----
+
+    /// Look at the configuration as it is, under the lock, without changing
+    /// it: for answers worked out from several collections at once (a
+    /// custom domain's zone name and certificate, wrangler's dry run).
+    pub fn with_data<T>(&self, f: impl FnOnce(&Data) -> T) -> T {
+        f(&self.data.lock().unwrap())
+    }
+
+    /// Bind and remove Worker custom domains as one change: `plan` sees the
+    /// configuration as it is at that moment and says what to do, and either
+    /// every step lands (with the records they make and delete) or, if one
+    /// fails, none does. The custom domains bound, in the order of the steps.
+    pub async fn worker_domains_async<F>(&self, plan: F) -> Result<Vec<crate::workers::domains::WorkerDomain>, StoreError>
+    where
+        F: FnOnce(&Data) -> Result<Vec<crate::workers::domains::DomainOp>, StoreError> + Send + 'static,
+    {
+        use crate::workers::domains::DomainOp;
+        self.mutate_async(move |d, clock, sync_node| {
+            let mut bound = Vec::new();
+            for op in plan(d)? {
+                match op {
+                    DomainOp::Bind(b) => bound.push(apply_bind_worker_domain(d, clock, sync_node, &b)?),
+                    DomainOp::Unbind(id) => apply_unbind_worker_domain(d, clock, sync_node, &id)?,
+                }
+            }
+            Ok(bound)
+        })
+        .await
+    }
+
+    /// Change workflow definitions, instances or Worker workflow bindings
+    /// (crate::workers::workflows, which holds every rule about them) as one
+    /// write: `f` sees the configuration as it is and either all its changes
+    /// land or, if it fails, none does.
+    pub async fn workflows_async<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Data, &HlcClock, &str) -> Result<T, StoreError> + Send + 'static,
+    {
+        self.mutate_async(f).await
+    }
+
+    /// Remove a record behind every check's back, as a node that knows
+    /// nothing of custom domains could.
+    #[cfg(test)]
+    pub fn drop_record_for_tests(&self, zone_id: &str, id: &str) {
+        let (z, id) = (zone_id.to_string(), id.to_string());
+        self.mutate(move |d, _, _| {
+            d.records.retain(|r| !(r.zone_id == z && r.id == id));
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+/// Bind one host name to a Worker (crate::workers::domains::plan_bind says
+/// what that takes): the records in the way go, the custom domain's own
+/// record is made unless it is there already, and the custom domain is
+/// saved (re-pointed, keeping its id, if the host name had one).
+fn apply_bind_worker_domain(
+    d: &mut Data,
+    clock: &HlcClock,
+    sync_node: &str,
+    b: &crate::workers::domains::Bind,
+) -> Result<crate::workers::domains::WorkerDomain, StoreError> {
+    use crate::workers::domains::{self, WorkerDomain};
+    let plan = domains::plan_bind(d, b)?;
+    for id in &plan.delete {
+        apply_delete_record(d, clock, sync_node, &plan.zone_id, id)?;
+    }
+    // a custom domain whose record went missing is set aside while its new
+    // record is made, which it would otherwise stand in the way of
+    let existing = plan.existing.as_ref().and_then(|id| d.worker_domains.iter().position(|w| &w.meta.id == id)).map(|i| d.worker_domains.remove(i));
+    let record_id = match &plan.record {
+        Some(id) => id.clone(),
+        None => apply_create_record(d, clock, sync_node, &plan.zone_id, domains::record_input(&b.hostname))?.1.id,
+    };
+    let id = existing.as_ref().map(|e| e.meta.id.clone());
+    let previous = existing.as_ref().map(|e| e.cert_pack_id.clone()).unwrap_or_default();
+    if let Some(e) = existing {
+        d.worker_domains.push(e);
+    }
+    // a certificate for the name when nothing covers it, ordered in this same change
+    let cert_pack_id = match domains::auto_pack(d, &plan.zone_id, &b.hostname, &previous) {
+        domains::AutoPack::Keep(pack) => pack,
+        domains::AutoPack::Order => apply_save_item::<CertificatePack>(d, clock, sync_node, &plan.zone_id, None, domains::pack_order(&b.hostname), true)?.meta.id,
+        domains::AutoPack::Nothing => String::new(),
+    };
+    let body = serde_json::json!({
+        "hostname": b.hostname,
+        "service": b.service,
+        "environment": domains::ENVIRONMENT,
+        "record_id": record_id,
+        "cert_pack_id": cert_pack_id,
+    });
+    apply_save_item::<WorkerDomain>(d, clock, sync_node, &plan.zone_id, id.as_deref(), body, true)
+}
+
+/// Remove a custom domain, then its record and the certificate pack binding
+/// ordered for it (each if it is still there; never a pack it did not order).
+fn apply_unbind_worker_domain(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
+    use crate::workers::domains::WorkerDomain;
+    let w = d.worker_domains.iter().find(|w| w.meta.id == id).cloned().ok_or(StoreError::NotFound)?;
+    apply_delete_item::<WorkerDomain>(d, clock, sync_node, &w.meta.zone_id, id)?;
+    if d.records.iter().any(|r| r.id == w.record_id && r.zone_id == w.meta.zone_id) {
+        apply_delete_record(d, clock, sync_node, &w.meta.zone_id, &w.record_id)?;
+    }
+    if !w.cert_pack_id.is_empty() && d.certificate_packs.iter().any(|p| p.meta.id == w.cert_pack_id && p.meta.zone_id == w.meta.zone_id) {
+        apply_delete_item::<CertificatePack>(d, clock, sync_node, &w.meta.zone_id, &w.cert_pack_id)?;
+    }
+    Ok(())
 }
 
 impl SyncProvider for Store {
@@ -1719,6 +2442,101 @@ fn apply_delete_steering(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &s
     Ok(())
 }
 
+fn apply_save_alert_channel(d: &mut Data, clock: &HlcClock, sync_node: &str, id: Option<&str>, body: serde_json::Value) -> Result<crate::alerts::AlertChannel, StoreError> {
+    if id.is_none() && d.alert_channels.len() >= crate::alerts::MAX_CHANNELS {
+        return invalid(format!("at most {} alert channels", crate::alerts::MAX_CHANNELS));
+    }
+    let old = id.and_then(|id| d.alert_channels.iter().find(|c| c.id == id)).cloned();
+    let mut channel: crate::alerts::AlertChannel = merge_global(&d.alert_channels, id, body, |c| &c.id, |c| &c.created_on)?;
+    (channel.id, channel.created_on, channel.modified_on) = stamp(&d.alert_channels, id, |c| &c.id, |c| &c.created_on);
+    channel.validate(old.as_ref())?;
+    channel.sync = stamp_next(d, clock, sync_node, false);
+    d.tombstones.alert_channels.remove(&channel.id);
+    upsert(&mut d.alert_channels, channel.clone(), |c| &c.id);
+    Ok(channel)
+}
+
+fn apply_delete_alert_channel(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
+    let before = d.alert_channels.len();
+    d.alert_channels.retain(|c| c.id != id);
+    if d.alert_channels.len() == before {
+        return Err(StoreError::NotFound);
+    }
+    let tomb = stamp_next(d, clock, sync_node, true);
+    d.tombstones.alert_channels.insert(id.to_string(), tomb);
+    Ok(())
+}
+
+fn apply_save_challenge_widget(
+    d: &mut Data,
+    clock: &HlcClock,
+    sync_node: &str,
+    id: Option<&str>,
+    body: serde_json::Value,
+    secret_sha256: Option<String>,
+) -> Result<crate::edge::widget::ChallengeWidget, StoreError> {
+    let old = match id {
+        Some(id) => Some(d.challenge_widgets.iter().find(|w| w.id == id).cloned().ok_or(StoreError::NotFound)?),
+        None => None,
+    };
+    let mut widget = crate::edge::widget::ChallengeWidget::build(old.as_ref(), body, secret_sha256, d.challenge_widgets.len())?;
+    (widget.id, widget.created_on, widget.modified_on) = stamp(&d.challenge_widgets, id, |w| &w.id, |w| &w.created_on);
+    widget.sync = stamp_next(d, clock, sync_node, false);
+    d.tombstones.challenge_widgets.remove(&widget.id);
+    upsert(&mut d.challenge_widgets, widget.clone(), |w| &w.id);
+    Ok(widget)
+}
+
+fn apply_delete_challenge_widget(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
+    let before = d.challenge_widgets.len();
+    d.challenge_widgets.retain(|w| w.id != id);
+    if d.challenge_widgets.len() == before {
+        return Err(StoreError::NotFound);
+    }
+    let tomb = stamp_next(d, clock, sync_node, true);
+    d.tombstones.challenge_widgets.insert(id.to_string(), tomb);
+    Ok(())
+}
+
+fn apply_save_hyperdrive_config(
+    d: &mut Data,
+    clock: &HlcClock,
+    sync_node: &str,
+    id: Option<&str>,
+    body: serde_json::Value,
+    replace: bool,
+    allow_private: bool,
+) -> Result<crate::workers::hyperdrive::HyperdriveConfig, StoreError> {
+    let old = match id {
+        Some(id) => Some(d.hyperdrive_configs.iter().find(|c| c.id == id).cloned().ok_or(StoreError::NotFound)?),
+        None => None,
+    };
+    let mut config = crate::workers::hyperdrive::HyperdriveConfig::build(old.as_ref(), body, replace, d.hyperdrive_configs.len(), allow_private)?;
+    if d.hyperdrive_configs.iter().any(|c| c.name == config.name && Some(c.id.as_str()) != id) {
+        return Err(StoreError::Conflict(format!("a Hyperdrive config named '{}' already exists", config.name)));
+    }
+    (config.id, config.created_on, config.modified_on) = stamp(&d.hyperdrive_configs, id, |c| &c.id, |c| &c.created_on);
+    config.sync = stamp_next(d, clock, sync_node, false);
+    d.tombstones.hyperdrive_configs.remove(&config.id);
+    upsert(&mut d.hyperdrive_configs, config.clone(), |c| &c.id);
+    Ok(config)
+}
+
+/// A config a Worker is bound to stays until the binding is gone, as a
+/// script stays while a route uses it.
+fn apply_delete_hyperdrive_config(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
+    if !d.hyperdrive_configs.iter().any(|c| c.id == id) {
+        return Err(StoreError::NotFound);
+    }
+    if let Some((w, name)) = d.workers.iter().find_map(|w| w.hyperdrive_bindings.iter().find(|(_, v)| v.as_str() == id).map(|(k, _)| (w, k))) {
+        return Err(StoreError::Conflict(format!("the Worker '{}' is still bound to this config (binding {name})", w.name)));
+    }
+    d.hyperdrive_configs.retain(|c| c.id != id);
+    let tomb = stamp_next(d, clock, sync_node, true);
+    d.tombstones.hyperdrive_configs.insert(id.to_string(), tomb);
+    Ok(())
+}
+
 fn apply_save_proxy_rule(
     d: &mut Data,
     clock: &HlcClock,
@@ -1754,9 +2572,10 @@ fn apply_add_purge(
     everything: bool,
     files: Vec<String>,
     prefixes: Vec<String>,
+    tags: Vec<String>,
 ) -> Result<String, StoreError> {
     let sync = stamp_next(d, clock, sync_node, false);
-    let op = PurgeOp { id: new_id(), zone_id: zone_id.to_string(), everything, files, prefixes, sync };
+    let op = PurgeOp { id: new_id(), zone_id: zone_id.to_string(), everything, files, prefixes, tags, sync };
     d.purges.push(op.clone());
     let excess = d.purges.len().saturating_sub(50);
     d.purges.drain(..excess);
@@ -1874,20 +2693,33 @@ fn apply_update_setting(
     name: &str,
     value: serde_json::Value,
 ) -> Result<Zone, StoreError> {
+    apply_update_settings(d, clock, sync_node, zone_id, vec![(name.to_string(), value)])
+}
+
+fn apply_update_settings(
+    d: &mut Data,
+    clock: &HlcClock,
+    sync_node: &str,
+    zone_id: &str,
+    changes: Vec<(String, serde_json::Value)>,
+) -> Result<Zone, StoreError> {
     use serde_json::Value;
     let (settings, ts) = {
         let z = d.zones.iter_mut().find(|z| z.id == zone_id).ok_or(StoreError::ZoneNotFound)?;
         let Ok(Value::Object(mut obj)) = serde_json::to_value(&z.settings) else {
             return invalid("settings unavailable");
         };
-        let Some(slot) = obj.get_mut(name) else { return invalid(format!("unknown setting '{name}'")) };
-        *slot = match (slot.is_boolean(), value.as_str()) {
-            (true, Some("on")) => Value::Bool(true),
-            (true, Some("off")) => Value::Bool(false),
-            _ => value,
-        };
+        let names: Vec<String> = changes.iter().map(|(name, _)| name.clone()).collect();
+        for (name, value) in changes {
+            let Some(slot) = obj.get_mut(&name) else { return invalid(format!("unknown setting '{name}'")) };
+            *slot = match (slot.is_boolean(), value.as_str()) {
+                (true, Some("on")) => Value::Bool(true),
+                (true, Some("off")) => Value::Bool(false),
+                _ => value,
+            };
+        }
         let settings: Settings = serde_json::from_value(Value::Object(obj))
-            .map_err(|e| StoreError::Invalid(format!("invalid value for '{name}': {e}")))?;
+            .map_err(|e| StoreError::Invalid(format!("invalid value for '{}': {e}", names.join("', '"))))?;
         settings.validate()?;
         (settings, now())
     };
@@ -1908,6 +2740,8 @@ fn apply_put_worker(
     vars: Option<BTreeMap<String, String>>,
     kv_bindings: Option<BTreeMap<String, String>>,
     d1_bindings: Option<BTreeMap<String, String>>,
+    hyperdrive_bindings: Option<BTreeMap<String, String>>,
+    analytics_engine_bindings: Option<BTreeMap<String, String>>,
     crons: Option<Vec<String>>,
 ) -> Result<WorkerScript, StoreError> {
     let valid_name = !name.is_empty()
@@ -1936,6 +2770,12 @@ fn apply_put_worker(
         if let Some(d1) = d1_bindings {
             w.d1_bindings = d1;
         }
+        if let Some(hd) = hyperdrive_bindings {
+            w.hyperdrive_bindings = hd;
+        }
+        if let Some(ae) = analytics_engine_bindings {
+            w.analytics_engine_bindings = ae;
+        }
         if let Some(c) = crons {
             w.crons = c;
         }
@@ -1952,7 +2792,10 @@ fn apply_put_worker(
         vars: vars.unwrap_or_default(),
         kv_bindings: kv_bindings.unwrap_or_default(),
         d1_bindings: d1_bindings.unwrap_or_default(),
+        hyperdrive_bindings: hyperdrive_bindings.unwrap_or_default(),
+        analytics_engine_bindings: analytics_engine_bindings.unwrap_or_default(),
         crons: crons.unwrap_or_default(),
+        workflow_bindings: BTreeMap::new(),
         created_on: ts.clone(),
         modified_on: ts,
         sync,
@@ -1965,6 +2808,12 @@ fn apply_delete_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, name: &s
     if d.worker_routes.iter().any(|r| r.script.as_deref() == Some(name)) {
         return Err(StoreError::Conflict("script is still referenced by a route".into()));
     }
+    if let Some(w) = d.worker_domains.iter().find(|w| w.service == name) {
+        return Err(StoreError::Conflict(format!("script is still the Worker of the custom domain '{}'", w.hostname)));
+    }
+    if let Some(w) = d.workflows.iter().find(|w| w.script_name == name) {
+        return Err(StoreError::Conflict(format!("script still runs the workflow '{}'", w.name)));
+    }
     let before = d.workers.len();
     d.workers.retain(|w| w.name != name);
     if d.workers.len() == before {
@@ -1973,6 +2822,27 @@ fn apply_delete_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, name: &s
     let tomb = stamp_next(d, clock, sync_node, true);
     d.tombstones.workers.insert(name.to_string(), tomb);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_owned(
+    d: &mut Data,
+    clock: &HlcClock,
+    sync_node: &str,
+    name: &str,
+    kind: &str,
+    default_ns: Vec<String>,
+    owner: Option<String>,
+    guarded: bool,
+) -> Result<Zone, StoreError> {
+    if guarded {
+        let normalized = normalize_name(name).map_err(StoreError::Invalid)?;
+        crate::tenancy::may_create(&d.zones, &normalized, owner.as_deref()).map_err(StoreError::Conflict)?;
+    }
+    let zone = apply_create_zone(d, clock, sync_node, name, kind, default_ns)?;
+    let z = d.zones.iter_mut().find(|z| z.id == zone.id).ok_or(StoreError::ZoneNotFound)?;
+    z.owner = owner;
+    Ok(z.clone())
 }
 
 fn apply_create_zone(
@@ -2005,6 +2875,10 @@ fn apply_create_zone(
         kind: kind.to_string(),
         settings: Settings::default(),
         dnssec: None,
+        email_dkim: None,
+        origin_ca: None,
+        signed_urls: None,
+        owner: None,
         created_on: ts.clone(),
         modified_on: ts,
         sync,
@@ -2116,9 +2990,16 @@ fn apply_delete_zone(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) 
     cascade_items!(transform_rules);
     cascade_items!(cache_rules);
     cascade_items!(email_rules);
+    cascade_items!(log_jobs);
+    cascade_items!(waiting_rooms);
     cascade_items!(certificate_packs);
+    cascade_items!(custom_hostnames);
+    cascade_items!(api_operations);
+    cascade_items!(snippets);
+    cascade_items!(worker_domains);
 
-    let packs: HashSet<String> = d.certificate_packs.iter().map(|p| p.meta.id.clone()).collect();
+    // challenges belong to a pack or to a custom hostname (by its id)
+    let packs: HashSet<String> = d.certificate_packs.iter().map(|p| p.meta.id.clone()).chain(d.custom_hostnames.iter().map(|h| h.meta.id.clone())).collect();
     let mut rm_chal = Vec::new();
     d.acme_challenges.retain(|c| {
         if packs.contains(&c.pack_id) {
@@ -2180,6 +3061,7 @@ fn apply_update_record(
     if !d.records.iter().any(|r| r.zone_id == zone_id && r.id == id) {
         return Err(StoreError::RecordNotFound);
     }
+    crate::workers::domains::guard_record(d, id)?;
     let input = validate(d, &zone, input, Some(id))?;
     let z_sync = stamp_next(d, clock, sync_node, false);
     let r_sync = stamp_next(d, clock, sync_node, false);
@@ -2209,6 +3091,7 @@ fn apply_delete_record(d: &mut Data, clock: &HlcClock, sync_node: &str, zone_id:
     if !d.records.iter().any(|r| r.zone_id == zone_id && r.id == id) {
         return Err(StoreError::RecordNotFound);
     }
+    crate::workers::domains::guard_record(d, id)?;
     let z_sync = stamp_next(d, clock, sync_node, false);
     let r_tomb = stamp_next(d, clock, sync_node, true);
     touch_zone(d, zone_id, z_sync)?;
@@ -2248,11 +3131,18 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         transform_rules: d.transform_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
         cache_rules: d.cache_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
         email_rules: d.email_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
+        log_jobs: d.log_jobs.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
+        waiting_rooms: d.waiting_rooms.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
+        custom_hostnames: d.custom_hostnames.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
+        api_operations: d.api_operations.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
+        snippets: d.snippets.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
+        worker_domains: d.worker_domains.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
         nodes: d.nodes.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         steering: d.steering.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         local_proxy_rules: d.local_proxy_rules.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         purges: d.purges.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         acme_challenges: d.acme_challenges.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        ip_lists: d.ip_lists.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         node_telemetry: d
             .node_telemetry
             .iter()
@@ -2260,6 +3150,12 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         acme_lease: d.acme_lease.as_ref().filter(|l| full_resync || l.sync.local_rev > since).cloned(),
+        alert_channels: d.alert_channels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        challenge_widgets: d.challenge_widgets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        hyperdrive_configs: d.hyperdrive_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        workflows: d.workflows.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        workflow_instances: d.workflow_instances.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
         tombstones: Tombstones {
             zones: filter_tombs(&d.tombstones.zones, since),
             records: filter_tombs(&d.tombstones.records, since),
@@ -2275,12 +3171,24 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             transform_rules: filter_tombs(&d.tombstones.transform_rules, since),
             cache_rules: filter_tombs(&d.tombstones.cache_rules, since),
             email_rules: filter_tombs(&d.tombstones.email_rules, since),
+            log_jobs: filter_tombs(&d.tombstones.log_jobs, since),
+            waiting_rooms: filter_tombs(&d.tombstones.waiting_rooms, since),
+            custom_hostnames: filter_tombs(&d.tombstones.custom_hostnames, since),
+            api_operations: filter_tombs(&d.tombstones.api_operations, since),
+            snippets: filter_tombs(&d.tombstones.snippets, since),
+            worker_domains: filter_tombs(&d.tombstones.worker_domains, since),
             nodes: filter_tombs(&d.tombstones.nodes, since),
             steering: filter_tombs(&d.tombstones.steering, since),
             local_proxy_rules: filter_tombs(&d.tombstones.local_proxy_rules, since),
             purges: filter_tombs(&d.tombstones.purges, since),
             acme_challenges: filter_tombs(&d.tombstones.acme_challenges, since),
             node_telemetry: filter_tombs(&d.tombstones.node_telemetry, since),
+            ip_lists: filter_tombs(&d.tombstones.ip_lists, since),
+            alert_channels: filter_tombs(&d.tombstones.alert_channels, since),
+            challenge_widgets: filter_tombs(&d.tombstones.challenge_widgets, since),
+            hyperdrive_configs: filter_tombs(&d.tombstones.hyperdrive_configs, since),
+            workflows: filter_tombs(&d.tombstones.workflows, since),
+            workflow_instances: filter_tombs(&d.tombstones.workflow_instances, since),
         },
     };
     Ok(DomainDelta {
@@ -2419,24 +3327,10 @@ fn merge_delta_data(
     let mut changed = false;
 
     // On full_resync in `accelerate` mode, reconcile deleted items whose tombstones
-    // may already have expired on the peer by removing items absent from the full snapshot.
+    // may already have expired on the peer by removing items absent from the full
+    // snapshot, in every collection the snapshot covers.
     if delta.full_resync && is_accelerate {
-        let z_ids: HashSet<String> = payload.zones.iter().map(|z| z.id.clone()).collect();
-        let before = (d.zones.len(), d.records.len(), d.workers.len(), d.nodes.len(), d.steering.len());
-        d.zones.retain(|z| z_ids.contains(&z.id));
-        let r_ids: HashSet<String> = payload.records.iter().map(|r| r.id.clone()).collect();
-        d.records.retain(|r| r_ids.contains(&r.id));
-        let w_ids: HashSet<String> = payload.workers.iter().map(|w| w.name.clone()).collect();
-        d.workers.retain(|w| w_ids.contains(&w.name));
-        let n_ids: HashSet<String> = payload.nodes.iter().map(|n| n.id.clone()).collect();
-        d.nodes.retain(|n| n_ids.contains(&n.id));
-        let s_ids: HashSet<String> = payload.steering.iter().map(|s| s.id.clone()).collect();
-        d.steering.retain(|s| s_ids.contains(&s.id));
-        let c_keys: HashSet<String> = payload.acme_challenges.iter().map(AcmeChallenge::sync_key).collect();
-        d.acme_challenges.retain(|c| c_keys.contains(&c.sync_key()));
-        if (d.zones.len(), d.records.len(), d.workers.len(), d.nodes.len(), d.steering.len()) != before {
-            changed = true;
-        }
+        changed |= reconcile_full_snapshot(d, &payload);
     }
 
     let mut rev = d.local_rev;
@@ -2473,13 +3367,25 @@ fn merge_delta_data(
     merge_items!(transform_rules);
     merge_items!(cache_rules);
     merge_items!(email_rules);
+    merge_items!(log_jobs);
+    merge_items!(waiting_rooms);
+    merge_items!(custom_hostnames);
+    merge_items!(api_operations);
+    merge_items!(snippets);
+    merge_items!(worker_domains);
 
     changed |= merge_collection(&mut rev, clock, &mut d.workers, &mut d.tombstones.workers, payload.workers, payload.tombstones.workers, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.nodes, &mut d.tombstones.nodes, payload.nodes, payload.tombstones.nodes, |n| n.id.clone(), |n| &n.sync, |n| &mut n.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.steering, &mut d.tombstones.steering, payload.steering, payload.tombstones.steering, |s| s.id.clone(), |s| &s.sync, |s| &mut s.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.ip_lists, &mut d.tombstones.ip_lists, payload.ip_lists, payload.tombstones.ip_lists, |l| l.id.clone(), |l| &l.sync, |l| &mut l.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.local_proxy_rules, &mut d.tombstones.local_proxy_rules, payload.local_proxy_rules, payload.tombstones.local_proxy_rules, |r| r.id.clone(), |r| &r.sync, |r| &mut r.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.purges, &mut d.tombstones.purges, payload.purges, payload.tombstones.purges, |p| p.id.clone(), |p| &p.sync, |p| &mut p.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.acme_challenges, &mut d.tombstones.acme_challenges, payload.acme_challenges, payload.tombstones.acme_challenges, AcmeChallenge::sync_key, |c| &c.sync, |c| &mut c.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.alert_channels, &mut d.tombstones.alert_channels, payload.alert_channels, payload.tombstones.alert_channels, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.challenge_widgets, &mut d.tombstones.challenge_widgets, payload.challenge_widgets, payload.tombstones.challenge_widgets, |w| w.id.clone(), |w| &w.sync, |w| &mut w.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.hyperdrive_configs, &mut d.tombstones.hyperdrive_configs, payload.hyperdrive_configs, payload.tombstones.hyperdrive_configs, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.workflows, &mut d.tombstones.workflows, payload.workflows, payload.tombstones.workflows, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.workflow_instances, &mut d.tombstones.workflow_instances, payload.workflow_instances, payload.tombstones.workflow_instances, crate::workers::workflows::Instance::key, |i| &i.sync, |i| &mut i.sync);
 
     // Keep purge ring bounded by newest `updated_ms`.
     if d.purges.len() > 50 {
@@ -2544,6 +3450,7 @@ fn merge_delta_data(
     changed |= resolve_natural_key_collisions(&mut rev, &mut d.zones, &mut d.tombstones.zones, |z| z.id.clone(), |z| z.name.clone(), |z| &z.sync);
     changed |= resolve_natural_key_collisions(&mut rev, &mut d.nodes, &mut d.tombstones.nodes, |n| n.id.clone(), |n| n.name.clone(), |n| &n.sync);
     changed |= resolve_natural_key_collisions(&mut rev, &mut d.worker_routes, &mut d.tombstones.worker_routes, |r| r.meta.id.clone(), |r| r.pattern.clone(), |r| &r.meta.sync);
+    changed |= resolve_natural_key_collisions(&mut rev, &mut d.worker_domains, &mut d.tombstones.worker_domains, |w| w.meta.id.clone(), |w| w.hostname.clone(), |w| &w.meta.sync);
     changed |= resolve_natural_key_collisions(&mut rev, &mut d.email_rules, &mut d.tombstones.email_rules, |r| r.meta.id.clone(), |r| (r.meta.zone_id.clone(), r.address.clone()), |r| &r.meta.sync);
     changed |= resolve_natural_key_collisions(&mut rev, &mut d.spectrum_apps, &mut d.tombstones.spectrum_apps, |a| a.meta.id.clone(), |a| a.protocol.clone(), |a| &a.meta.sync);
 
@@ -2597,7 +3504,13 @@ fn merge_delta_data(
         cascade_tomb!(transform_rules);
         cascade_tomb!(cache_rules);
         cascade_tomb!(email_rules);
+        cascade_tomb!(log_jobs);
+        cascade_tomb!(waiting_rooms);
         cascade_tomb!(certificate_packs);
+        cascade_tomb!(custom_hostnames);
+        cascade_tomb!(api_operations);
+        cascade_tomb!(snippets);
+        cascade_tomb!(worker_domains);
     }
 
     // Bump SOA serial locally when records changed without the zone itself changing.
@@ -2692,6 +3605,7 @@ fn validate(d: &Data, zone: &Zone, mut r: RecordInput, exclude: Option<&str>) ->
             return Err(StoreError::Conflict("an identical record already exists".into()));
         }
     }
+    crate::workers::domains::check_record(d, &zone.id, &r.name, &r.rtype)?;
     Ok(r)
 }
 
@@ -2929,5 +3843,174 @@ mod tests {
         let delta = peer.export_since(0, None).unwrap();
         assert!(accel.merge_delta(&delta, &accel.clock()).unwrap());
         assert!(accel.snapshot().find_zone("www.accel.test").is_some());
+    }
+
+    /// A peer with a zone, two firewall rules, a Worker with a route and an
+    /// IP list, and an accelerate node that has taken all of it.
+    async fn peer_and_accelerate_node() -> (Store, Store, String) {
+        let peer = temp_store();
+        peer.set_sync_node_id("au".into());
+        let z = peer.create_zone("accel.test").unwrap();
+        for e in ["ip.src eq 192.0.2.1", "ip.src eq 192.0.2.2"] {
+            peer.save_item::<FirewallRule>(&z.id, None, serde_json::json!({ "expression": e, "action": "block" }), true).unwrap();
+        }
+        peer.put_worker("w1", Some("export default { fetch() { return new Response('ok'); } }".into()), None).unwrap();
+        peer.save_item::<WorkerRoute>(&z.id, None, serde_json::json!({ "pattern": "accel.test/*", "script": "w1" }), true).unwrap();
+        crate::lists::create(&peer, serde_json::json!({ "name": "office", "kind": "ip" })).await.unwrap();
+        let accel = Store::open_ephemeral(vec![]);
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        let d = accel.data.lock().unwrap().clone();
+        assert_eq!((d.firewall_rules.len(), d.worker_routes.len(), d.ip_lists.len(), d.workers.len()), (2, 1, 1, 1));
+        (peer, accel, z.id)
+    }
+
+    #[tokio::test]
+    async fn a_full_resync_drops_on_an_accelerate_node_what_was_deleted_in_every_collection() {
+        let (peer, accel, zone) = peer_and_accelerate_node().await;
+        let gone = peer.items::<FirewallRule>(&zone).unwrap()[1].meta.id.clone();
+        peer.delete_item::<FirewallRule>(&zone, &gone).unwrap();
+        let route = peer.items::<WorkerRoute>(&zone).unwrap()[0].meta.id.clone();
+        peer.delete_item::<WorkerRoute>(&zone, &route).unwrap();
+        // the tombstones are gone too: only the full snapshot can tell
+        peer.force_tombstone_gc_for_test(DURABLE_TOMBSTONE_TTL_MS + 10_000);
+        let full = peer.export_since(0, None).unwrap();
+        assert!(full.full_resync && full.payload["tombstones"]["firewall_rules"].as_object().is_none_or(|t| t.is_empty()));
+        assert!(accel.merge_delta(&full, &accel.clock()).unwrap());
+        let d = accel.data.lock().unwrap().clone();
+        assert_eq!(d.firewall_rules.len(), 1);
+        assert_ne!(d.firewall_rules[0].meta.id, gone);
+        assert!(d.worker_routes.is_empty(), "the deleted route is gone");
+        // what is still there stays, the empty collection included in the snapshot's list
+        assert_eq!((d.zones.len(), d.workers.len(), d.ip_lists.len()), (1, 1, 1));
+        // the same snapshot again changes nothing
+        assert!(!accel.merge_delta(&full, &accel.clock()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn snippets_replicate_and_a_full_resync_drops_one_whose_tombstone_is_gone() {
+        use crate::workers::snippets::Snippet;
+        let (peer, accel, zone) = peer_and_accelerate_node().await;
+        for name in ["keep", "drop"] {
+            peer.save_item::<Snippet>(&zone, None, serde_json::json!({ "name": name, "script": "export default {};" }), true).unwrap();
+        }
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        assert_eq!(accel.snapshot().zones["accel.test"].snippets.len(), 2, "served on the accelerate node");
+        let gone = peer.items::<Snippet>(&zone).unwrap().into_iter().find(|s| s.name == "drop").unwrap().meta.id;
+        peer.delete_item::<Snippet>(&zone, &gone).unwrap();
+        peer.force_tombstone_gc_for_test(DURABLE_TOMBSTONE_TTL_MS + 10_000);
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        let left: Vec<String> = accel.items::<Snippet>(&zone).unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(left, ["keep"]);
+        // and deleting the zone takes its snippets with it
+        peer.delete_zone(&zone).unwrap();
+        assert!(peer.data.lock().unwrap().snippets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hyperdrive_configs_replicate_with_their_password_and_a_bound_one_is_not_deleted() {
+        let (peer, accel, _) = peer_and_accelerate_node().await;
+        let origin = |host: &str| serde_json::json!({ "scheme": "postgres", "host": host, "port": 5432, "database": "shop", "user": "app", "password": "test-only-password" });
+        let keep = peer.save_hyperdrive_config_async(None, serde_json::json!({ "name": "keep", "origin": origin("db.example.com") }), false, false).await.unwrap();
+        let drop = peer.save_hyperdrive_config_async(None, serde_json::json!({ "name": "drop", "origin": origin("db.example.net") }), false, false).await.unwrap();
+        assert!(matches!(
+            peer.save_hyperdrive_config_async(None, serde_json::json!({ "name": "keep", "origin": origin("db.example.org") }), false, false).await,
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        // the nodes that pool connections need the password itself
+        assert_eq!(accel.get_hyperdrive_config(&keep.id).unwrap().origin.password, "test-only-password");
+        assert_eq!(accel.list_hyperdrive_configs().len(), 2);
+
+        // bound to a Worker, a config stays until the binding goes
+        peer.put_worker_async("hd", Some("export default {};".into()), None).await.unwrap();
+        let bound = BTreeMap::from([("DB".to_string(), keep.id.clone())]);
+        peer.patch_worker_bindings_async("hd", None, None, None, Some(bound), None, None).await.unwrap();
+        assert!(matches!(peer.delete_hyperdrive_config_async(&keep.id).await, Err(StoreError::Conflict(_))));
+
+        // a deletion travels as a tombstone, and a full resync after its GC drops it too
+        peer.delete_hyperdrive_config_async(&drop.id).await.unwrap();
+        peer.force_tombstone_gc_for_test(DURABLE_TOMBSTONE_TTL_MS + 10_000);
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        let left: Vec<String> = accel.list_hyperdrive_configs().into_iter().map(|c| c.name).collect();
+        assert_eq!(left, ["keep"]);
+        assert_eq!(accel.get_worker("hd").unwrap().hyperdrive_bindings["DB"], keep.id);
+    }
+
+    #[tokio::test]
+    async fn a_full_snapshot_lists_every_collection_it_covers() {
+        let (peer, _, _) = peer_and_accelerate_node().await;
+        let full = peer.export_since(0, None).unwrap();
+        let payload: ConfigDeltaPayload = serde_json::from_value(full.payload.clone()).unwrap();
+        assert_eq!(payload.collections, SNAPSHOT_COLLECTIONS.map(String::from).to_vec());
+        // every name is a field of the payload (unknown keys are ignored, so a
+        // misspelt one would take any value; a field refuses a number)
+        for name in SNAPSHOT_COLLECTIONS {
+            let mut one = serde_json::Map::new();
+            one.insert(name.to_string(), serde_json::json!(7));
+            assert!(serde_json::from_value::<ConfigDeltaPayload>(serde_json::Value::Object(one)).is_err(), "'{name}' is not a field of the payload");
+        }
+        assert!(serde_json::from_value::<ConfigDeltaPayload>(serde_json::json!({ "no_such_collection": 7 })).is_ok());
+        // an incremental delta lists none: it is not the whole truth of anything
+        let since = peer.export_since(peer.current_rev(), Some(&peer.epoch())).unwrap();
+        assert!(!since.full_resync && since.payload.get("collections").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_older_sender_does_not_wipe_a_collection_it_does_not_know() {
+        let (peer, accel, zone) = peer_and_accelerate_node().await;
+        // as a sender from before the list of collections, that has never heard of IP lists
+        // or Workers routes, and whose firewall rules are one fewer
+        let gone = peer.items::<FirewallRule>(&zone).unwrap()[1].meta.id.clone();
+        peer.delete_item::<FirewallRule>(&zone, &gone).unwrap();
+        peer.force_tombstone_gc_for_test(DURABLE_TOMBSTONE_TTL_MS + 10_000);
+        let mut full = peer.export_since(0, None).unwrap();
+        let o = full.payload.as_object_mut().unwrap();
+        for key in ["collections", "ip_lists", "worker_routes"] {
+            o.remove(key);
+        }
+        assert!(accel.merge_delta(&full, &accel.clock()).unwrap());
+        let d = accel.data.lock().unwrap().clone();
+        assert_eq!(d.ip_lists.len(), 1, "not wiped");
+        assert_eq!(d.worker_routes.len(), 1, "not wiped");
+        assert_eq!(d.firewall_rules.len(), 1, "what it did send is reconciled");
+        assert_eq!(d.zones.len(), 1);
+
+        // but the collections such senders always covered are reconciled even when empty
+        let mut empty = full.clone();
+        let o = empty.payload.as_object_mut().unwrap();
+        o.remove("workers");
+        assert!(accel.merge_delta(&empty, &accel.clock()).unwrap());
+        assert!(accel.list_workers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_sender_that_does_not_list_a_collection_leaves_it_alone() {
+        let (peer, accel, _) = peer_and_accelerate_node().await;
+        // a newer kind of sender that lists its collections, IP lists not among them
+        let mut full = peer.export_since(0, None).unwrap();
+        let o = full.payload.as_object_mut().unwrap();
+        o.remove("ip_lists");
+        let listed: Vec<&str> = SNAPSHOT_COLLECTIONS.iter().copied().filter(|c| *c != "ip_lists").collect();
+        o.insert("collections".into(), serde_json::json!(listed));
+        accel.merge_delta(&full, &accel.clock()).unwrap();
+        assert_eq!(accel.data.lock().unwrap().ip_lists.len(), 1);
+        // and one that lists IP lists but sends none has deleted them all
+        full.payload.as_object_mut().unwrap().insert("collections".into(), serde_json::json!(SNAPSHOT_COLLECTIONS));
+        assert!(accel.merge_delta(&full, &accel.clock()).unwrap());
+        assert!(accel.data.lock().unwrap().ip_lists.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_peer_does_not_drop_what_a_full_snapshot_lacks() {
+        // a peer writes its own changes: what it has and the sender has not is news for the sender
+        let (peer, _, zone) = peer_and_accelerate_node().await;
+        let other = temp_store();
+        other.set_sync_node_id("eu".into());
+        assert!(other.merge_delta(&peer.export_since(0, None).unwrap(), &other.clock()).unwrap());
+        let gone = peer.items::<FirewallRule>(&zone).unwrap()[1].meta.id.clone();
+        peer.delete_item::<FirewallRule>(&zone, &gone).unwrap();
+        peer.force_tombstone_gc_for_test(DURABLE_TOMBSTONE_TTL_MS + 10_000);
+        other.merge_delta(&peer.export_since(0, None).unwrap(), &other.clock()).unwrap();
+        assert_eq!(other.items::<FirewallRule>(&zone).unwrap().len(), 2);
     }
 }

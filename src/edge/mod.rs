@@ -1,23 +1,48 @@
 //! The edge data plane: HTTP/HTTPS listeners and the per-request pipeline
 //! (host lookup -> WAF -> worker -> cache -> origin).
 
+pub mod aibots;
 pub mod cache;
+pub mod cachekey;
+pub mod chunked;
 pub mod certdir;
 pub mod cgi;
+pub mod apishield;
 pub mod autofw;
+pub mod banset;
+pub mod ddos;
+pub mod botscore;
 pub mod challenge;
+pub mod credcheck;
+pub mod errpages;
+pub mod origins;
 pub mod reputation;
 pub mod files;
+pub mod fleetrate;
 pub mod compress;
+pub mod earlyhints;
+pub mod images;
 pub mod front;
 pub mod h3;
+pub mod ja4;
+pub mod managedheaders;
+pub mod mtls;
+pub mod openapi;
+pub mod pageshield;
 pub mod proxy;
 pub mod quic_mux;
+pub mod reqlog;
+pub mod reserve;
+pub mod scrape;
+pub mod signedurl;
 pub mod stats;
 pub mod tls;
 pub mod upstream;
 pub mod waf;
+pub mod waiting;
 pub mod warp;
+pub mod webanalytics;
+pub mod widget;
 
 use crate::expr::ReqInfo;
 use crate::store::{Snapshot, Store, ZoneSnap};
@@ -618,6 +643,11 @@ pub struct TlsInfo {
     pub sni: bool,
     /// Key exchange group, as far as known.
     pub kex: String,
+    /// The JA4 fingerprint of the ClientHello (see [`ja4`]), as far as known.
+    pub ja4: String,
+    /// The visitor presented a client certificate that `--mtls-ca` verified
+    /// (see [`mtls`]); false wherever that is not known.
+    pub client_cert_verified: bool,
 }
 
 /// Is this a gRPC request? (gRPC-Web is not: that one is plain HTTP.)
@@ -698,6 +728,10 @@ struct Seen {
     host: String,
     path: String,
     country: String,
+    /// For the request log (crate::edge::reqlog).
+    method: Method,
+    asn: u32,
+    user_agent: String,
 }
 
 /// Counts the body bytes handed to the client and books them once the
@@ -969,6 +1003,16 @@ pub struct Outgoing {
     pub on_upgrade: Option<OnUpgrade>,
     /// A gRPC call: goes to the origin over HTTP/2, trailers and all.
     pub grpc: bool,
+    /// Fetching anew what was just answered stale: not answered stale again.
+    pub refresh: bool,
+}
+
+/// A copy to fetch anew in the background (stale-while-revalidate).
+struct Refresh {
+    key: String,
+    zone_id: String,
+    info: ReqInfo,
+    headers: HeaderMap,
 }
 
 pub struct Edge {
@@ -996,7 +1040,13 @@ pub struct Edge {
     pub geo: std::sync::OnceLock<Arc<crate::geo::Geo>>,
     /// How bad visitors' addresses look (threat scores).
     pub reputation: std::sync::OnceLock<Arc<reputation::Reputation>>,
+    /// Hashes of leaked passwords (`--leaked-passwords`, see [`credcheck`]).
+    pub leaked_passwords: std::sync::OnceLock<Arc<credcheck::LeakedPasswords>>,
     pub stats: Arc<stats::Stats>,
+    /// The newest requests this node answered, for the API and the log jobs.
+    pub reqlog: reqlog::RequestLog,
+    /// This node's sessions and lines of the zones' waiting rooms.
+    pub waiting: waiting::WaitingRooms,
     /// This node's traffic allowance and speed limit.
     pub limits: Arc<crate::limits::Limits>,
     /// This node's mainland-China (GFW) reachability status.
@@ -1010,8 +1060,24 @@ pub struct Edge {
     pub warp_upstream: std::sync::OnceLock<warp::WarpUpstream>,
     pub kv: std::sync::OnceLock<Arc<crate::workers::kv::KvStore>>,
     pub d1: std::sync::OnceLock<Arc<crate::workers::db::D1Store>>,
+    /// This node's connection pools for the Workers' Hyperdrive bindings.
+    pub hyperdrive: Arc<crate::workers::hyperdrive::pool::Pools>,
+    /// This node's Workers Analytics Engine points (off until main turns it on).
+    pub analytics_engine: Arc<crate::workers::analytics_engine::AnalyticsEngine>,
     /// Configured node name (for `LocalProxyRule.nodes` matching).
     pub node_name: std::sync::OnceLock<String>,
+    /// How long the visitors' handshakes with this node take, per network (see crate::rtt).
+    pub rtt: Arc<crate::rtt::Rtt>,
+    /// Which origin addresses pass this node's health checks.
+    pub origins: Arc<origins::Health>,
+    /// The scripts the zones' pages load, as their CSP reports tell (see [`pageshield`]).
+    pub page_shield: Arc<pageshield::PageShield>,
+    /// The zones' page views, as the beacons of their pages tell (see [`webanalytics`]).
+    pub web_analytics: Arc<webanalytics::WebAnalytics>,
+    /// Copies answered stale, waiting to be fetched anew (see [`Edge::refresh_stale`]), and the keys of those under way.
+    refresh_tx: tokio::sync::mpsc::Sender<Refresh>,
+    refresh_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Refresh>>>,
+    refreshing: std::sync::Mutex<std::collections::HashSet<String>>,
     /// True when this node runs in `--role accelerate` mode.
     pub accelerate: std::sync::atomic::AtomicBool,
     /// Explicitly trust `X-Forwarded-Host` from the local HTTP/3 front.
@@ -1172,6 +1238,8 @@ pub(crate) async fn open_upstream_websocket(
     {
         return Err(EdgeError::new(403, "Forbidden", "host is not in this accelerate node's allowlist"));
     }
+    // WebSockets over HTTP/2 and HTTP/3 come here without passing `process`'s check
+    mtls::check(edge, &host, &req_parts.extensions)?;
 
     let snap = edge.store.snapshot();
     let node_name = edge.node_name.get().map(String::as_str);
@@ -1214,19 +1282,28 @@ pub(crate) async fn open_upstream_websocket(
             format!("{base_path}{pq}")
         };
         (target, joined)
-    } else if let Some(zone) = snap.find_zone(&host).filter(|z| Edge::serves(z, &host)) {
+    } else if let Some(zone) = snap.edge_zone(&host) {
+        // as in `process`: a path that needs a signed URL needs it here too, and `verify` comes off
+        let query = req_parts.uri.query().unwrap_or("");
+        let signature = signedurl::check(&zone.zone, path, query, signedurl::unix_now())?;
         let info = ReqInfo {
             ip: Some(ip),
             ssl,
             method: "GET".into(),
             host: host.clone(),
             path: path.to_string(),
-            query: req_parts.uri.query().unwrap_or("").to_string(),
+            query: signature.query.clone().unwrap_or_else(|| query.to_string()),
             headers: header_pairs(&req_parts.headers),
+            signed_url: signature.outcome,
             ..Default::default()
         };
         let target = edge.resolve_target(&snap, zone, &info)?;
-        (target, pq.to_string())
+        let upstream_pq = match &signature.query {
+            None => pq.to_string(),
+            Some(rest) if rest.is_empty() => path.to_string(),
+            Some(rest) => format!("{path}?{rest}"),
+        };
+        (target, upstream_pq)
     } else {
         return Err(EdgeError::new(404, "Unknown host", "this host name is not proxied by this edge"));
     };
@@ -1260,6 +1337,7 @@ fn is_addr(rtype: &str) -> bool {
 
 impl Edge {
     pub fn new(store: Arc<Store>, cache: Arc<Cache>, waf: Arc<Waf>, edge_ips: Vec<IpAddr>) -> anyhow::Result<Self> {
+        let (refresh_tx, refresh_rx) = tokio::sync::mpsc::channel(256);
         Ok(Edge {
             store,
             cache,
@@ -1274,7 +1352,10 @@ impl Edge {
             internal_listeners: Default::default(),
             geo: Default::default(),
             reputation: Default::default(),
+            leaked_passwords: Default::default(),
             stats: Default::default(),
+            reqlog: Default::default(),
+            waiting: Default::default(),
             limits: Default::default(),
             gfw: Default::default(),
             assets_host: Default::default(),
@@ -1282,7 +1363,16 @@ impl Edge {
             warp_upstream: Default::default(),
             kv: Default::default(),
             d1: Default::default(),
+            hyperdrive: Default::default(),
+            analytics_engine: Default::default(),
             node_name: Default::default(),
+            rtt: Default::default(),
+            origins: Default::default(),
+            page_shield: Default::default(),
+            web_analytics: Default::default(),
+            refresh_tx,
+            refresh_rx: std::sync::Mutex::new(Some(refresh_rx)),
+            refreshing: Default::default(),
             accelerate: std::sync::atomic::AtomicBool::new(false),
             trust_forwarded_host: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -1351,14 +1441,22 @@ impl Edge {
             }
         }
 
-        // Rotate through the addresses; ones that failed recently go last.
-        let order = |addrs: Vec<&str>| -> Vec<String> {
-            let start = self.rr.fetch_add(1, Ordering::Relaxed);
+        // Rotate through the addresses by their weights (with session affinity, the same visitor
+        // starts with the same one); ones that fail their health check or failed recently go last.
+        let order = |addrs: Vec<(&str, u32)>| -> Vec<String> {
+            let turn = match info.ip.filter(|_| zone.zone.settings.session_affinity) {
+                Some(ip) => origins::turn_of(ip),
+                None => self.rr.fetch_add(1, Ordering::Relaxed),
+            };
+            let start = origins::pick(&addrs.iter().map(|(_, weight)| *weight).collect::<Vec<_>>(), turn);
             let (down, now) = (self.down.lock().unwrap(), Instant::now());
-            let mut list: Vec<String> = (0..addrs.len()).map(|i| addrs[(start + i) % addrs.len()].to_string()).collect();
-            list.sort_by_key(|h| down.get(h).is_some_and(|until| *until > now));
+            let mut list: Vec<String> = (0..addrs.len()).map(|i| addrs[(start + i) % addrs.len()].0.to_string()).collect();
+            list.sort_by_key(|h| (self.origins.is_down(&zone.zone.id, &info.host, h), down.get(h).is_some_and(|until| *until > now)));
             list
         };
+        fn weighed<'a>(r: &&'a crate::store::Record) -> (&'a str, u32) {
+            (r.content.as_str(), r.origin.as_ref().and_then(|o| o.weight).unwrap_or(1))
+        }
         let records: Vec<&crate::store::Record> = zone.records_for(&info.host).iter().filter(|r| r.proxied).collect();
         // The origin options of the record the origin is taken from. A rule
         // that names another origin leaves them behind: they describe how to
@@ -1367,6 +1465,23 @@ impl Edge {
         if origin_node.is_none() && origin_host.is_none() {
             options = records.iter().find_map(|r| r.origin.as_ref());
             origin_node = options.and_then(|o| o.node.clone());
+        }
+        // Tiered cache: what may be cached is fetched through the zone's upper-tier node, whose
+        // copy then serves every node and spares the origin. That node is asked as a visitor
+        // would ask it (it applies the origin's own options and rules); when it just failed,
+        // the origin is asked directly.
+        let upper = zone.zone.settings.cache_tier_node.trim();
+        if !upper.is_empty() && origin_node.is_none() && origin_host.is_none() && matches!(info.method.as_str(), "GET" | "HEAD") {
+            let me = crate::fleet::self_name(&self.store, &self.edge_ips, self.node_name.get().map(String::as_str));
+            let node = snap.nodes.iter().find(|n| n.name.eq_ignore_ascii_case(upper)).filter(|n| !n.name.eq_ignore_ascii_case(&me));
+            let failed = |n: &crate::items::EdgeNode| {
+                let (down, now) = (self.down.lock().unwrap(), Instant::now());
+                [n.ipv4.map(|a| a.to_string()), n.ipv6.map(|a| a.to_string())].into_iter().flatten().any(|a| down.get(&a).is_some_and(|until| *until > now))
+            };
+            if let Some(node) = node.filter(|n| !failed(n)) {
+                origin_node = Some(node.name.clone());
+                (options, host_header, sni, port, scheme) = (None, None, None, None, Some("https".to_string()));
+            }
         }
 
         let (host, candidates) = if let Some(target_node) = origin_node {
@@ -1400,14 +1515,14 @@ impl Edge {
             let mut candidates = match origin_host {
                 Some(h) => vec![h],
                 None => {
-                    let addrs: Vec<&str> =
-                        records.iter().filter(|r| is_addr(&r.rtype)).map(|r| r.content.as_str()).collect();
+                    let addrs: Vec<(&str, u32)> = records.iter().filter(|r| is_addr(&r.rtype)).map(weighed).collect();
                     if !addrs.is_empty() {
                         let mut list = order(addrs);
                         let of = |addr: &str| records.iter().find(|r| is_addr(&r.rtype) && r.content == addr).and_then(|r| r.origin.as_ref());
                         options = of(&list[0]);
                         // an address that is reached differently is no stand-in for this one
-                        list.retain(|addr| of(addr) == options);
+                        let way = crate::store::RecordOrigin::way(options);
+                        list.retain(|addr| crate::store::RecordOrigin::way(of(addr)) == way);
                         list
                     } else {
                         // CNAME: follow it through zones we host, else leave it to system DNS.
@@ -1421,8 +1536,7 @@ impl Edge {
                         for _ in 0..8 {
                             let Some(z) = snap.find_zone(&name) else { break };
                             let recs = z.records_for(&name);
-                            let addrs: Vec<&str> =
-                                recs.iter().filter(|r| is_addr(&r.rtype)).map(|r| r.content.as_str()).collect();
+                            let addrs: Vec<(&str, u32)> = recs.iter().filter(|r| is_addr(&r.rtype)).map(|r| (r.content.as_str(), 1)).collect();
                             if !addrs.is_empty() {
                                 resolved = Some(order(addrs));
                                 break;
@@ -1482,16 +1596,22 @@ impl Edge {
 
     /// Serve from cache or pull from the origin (no WAF, no workers).
     pub async fn fetch(&self, snap: &Snapshot, zone: &ZoneSnap, out: Outgoing) -> Result<Response<Body>, EdgeError> {
-        let Outgoing { info, mut headers, body, on_upgrade, grpc } = out;
+        let Outgoing { info, mut headers, body, on_upgrade, grpc, refresh } = out;
         let method = Method::from_bytes(info.method.as_bytes())
             .map_err(|_| EdgeError::new(400, "Bad request", "invalid method"))?;
         let uri = info.uri();
         let settings = &zone.zone.settings;
         let rule = zone.cache_rules.iter().find(|(_, e)| e.matches(&info)).map(|(r, _)| r);
         let (force, ttl_override) = (rule.is_some_and(|r| r.cache), rule.and_then(|r| r.edge_ttl).map(u64::from));
+        let keyed: &[String] = rule.map_or(&[], |r| &r.cache_key_headers);
         let eligible = !zone.zone.paused && !settings.development_mode && cache::request_cacheable(&method, &headers);
-        let use_cache = eligible && rule.is_none_or(|r| r.cache);
-        let key = cache::cache_key(info.ssl, &info.host, &uri, &headers);
+        // a rule may keep one copy whatever the query string, and one per
+        // value of the headers and cookies it names
+        let custom = rule.map(|r| cachekey::part(&r.cache_key_headers, &r.cache_key_cookies, &headers)).unwrap_or_default();
+        let path = if rule.is_some_and(|r| r.ignore_query) { &info.path } else { &uri };
+        let key = cache::cache_key(info.ssl, &info.host, path, &custom, &headers);
+        // a key the visitor's values made too long is neither looked up nor stored
+        let use_cache = eligible && rule.is_none_or(|r| r.cache) && (custom.is_empty() || cachekey::fits(&key));
         let conditional = Conditional::of(&headers);
 
         let mut status_label = if eligible && !use_cache { "BYPASS" } else { "DYNAMIC" };
@@ -1499,18 +1619,50 @@ impl Edge {
         let (mut stale, mut fallback) = (None, None);
         // May what the origin answers be stored?
         let mut storable = use_cache;
+        // An object kept in chunks (see chunked): its entry when some chunks it needs are
+        // gone, its expired entry to serve if the origin fails, and whether what the origin
+        // answers this time must be stored whole (the chunks could not be had).
+        let (mut chunk_refill, mut chunk_fallback, mut no_chunk) = (None, None, false);
         if use_cache {
-            match self.cache.lookup(&key).await {
+            let (found, chunked_meta) = chunked::split(self.cache.lookup(&key).await, settings.cache_chunking > 0);
+            match found {
                 Some(entry) if entry.fresh() => return Ok(cached_response(&entry, &method, &conditional, "HIT")),
                 // A part is cut from what we have; otherwise the request goes
                 // to the origin as it is, and its partial answer is not kept.
                 _ if conditional.range.is_some() => storable = false,
+                // stale-while-revalidate: the visitor gets the copy at once, a new one is fetched behind its back
+                Some(entry)
+                    if !refresh
+                        && entry.stored.elapsed() < entry.ttl + cache::stale_while_revalidate(&entry.headers)
+                        && self.refresh_later(&key, &zone.zone.id, &info, &headers) =>
+                {
+                    return Ok(cached_response(&entry, &method, &conditional, "UPDATING"));
+                }
                 Some(entry) => {
                     status_label = "EXPIRED";
                     fallback = Some(entry.clone()).filter(|e| e.stored.elapsed() < e.ttl + cache::STALE_IF_ERROR);
                     stale = Some(entry).filter(|e| e.has_validator());
                 }
                 None => status_label = "MISS",
+            }
+            // the same, for an object kept in chunks; range requests of an expired one go to the origin
+            if let Some(meta) = chunked_meta {
+                if meta.fresh() {
+                    if let Some(resp) = chunked::serve(&self.cache, &key, &meta, &method, &conditional, "HIT").await {
+                        return Ok(resp);
+                    }
+                    chunk_refill = Some(meta);
+                } else if conditional.range.is_none() {
+                    if !refresh && meta.stored.elapsed() < meta.ttl + cache::stale_while_revalidate(&meta.headers) {
+                        if let Some(resp) = chunked::serve(&self.cache, &key, &meta, &method, &conditional, "UPDATING").await {
+                            if self.refresh_later(&key, &zone.zone.id, &info, &headers) {
+                                return Ok(resp);
+                            }
+                        }
+                    }
+                    status_label = "EXPIRED";
+                    chunk_fallback = Some(meta).filter(|e| e.stored.elapsed() < e.ttl + cache::STALE_IF_ERROR);
+                }
             }
         }
 
@@ -1557,6 +1709,8 @@ impl Edge {
             headers.insert("fcf-ipcountry", country.clone());
             headers.insert("cf-ipcountry", country);
         }
+        // Managed Transforms: after the rules and the Worker, so neither can set the edge's headers
+        managedheaders::request(&mut headers, &settings.managed_headers, &info);
         headers.insert("x-forwarded-proto", HeaderValue::from_static(if info.ssl { "https" } else { "http" }));
         headers.append("cdn-loop", HeaderValue::from_static(LOOP_TOKEN));
         if let Some(entry) = &stale {
@@ -1571,6 +1725,15 @@ impl Edge {
         }
         let origin_uri: hyper::Uri =
             uri.parse().map_err(|_| EdgeError::new(400, "Bad request", "invalid request URI"))?;
+        // Chunks of a cached object are missing: ask the origin for just those.
+        let mut ready = None;
+        if let Some(meta) = chunk_refill {
+            match self.refill(&key, &meta, &method, &conditional, &target, &headers, &origin_uri).await {
+                chunked::Refill::Served(resp) => return Ok(resp),
+                chunked::Refill::Refetch => {}
+                chunked::Refill::Unchunked(whole) => (ready, no_chunk) = (whole, true),
+            }
+        }
 
         // Try the origin's addresses in turn. A request is only re-sent when
         // nothing was listening (so it cannot have been processed) and its
@@ -1579,6 +1742,9 @@ impl Edge {
         hosts.reverse();
         let mut body = Some(body);
         let outcome = loop {
+            if let Some(resp) = ready.take() {
+                break Ok(resp);
+            }
             let Some(host) = hosts.pop() else {
                 break Err(EdgeError::origin(530, ORIGIN_NOT_CONFIGURED, "no origin available"));
             };
@@ -1614,6 +1780,11 @@ impl Edge {
         if let Some(entry) = fallback.filter(|_| failed) {
             return Ok(cached_response(&entry, &method, &conditional, "STALE"));
         }
+        if let Some(meta) = chunk_fallback.filter(|_| failed) {
+            if let Some(resp) = chunked::serve(&self.cache, &key, &meta, &method, &conditional, "STALE").await {
+                return Ok(resp);
+            }
+        }
         let mut resp = outcome?;
 
         // WebSocket and other protocol upgrades: splice the two connections.
@@ -1642,7 +1813,7 @@ impl Edge {
                     merged.insert(name, v.clone());
                 }
             }
-            let ttl = match cache::decide(&info.path, entry.status, &merged, force, ttl_override) {
+            let ttl = match cache::decide(&info.path, entry.status, &merged, force, ttl_override, keyed) {
                 Decision::Store(ttl) => ttl,
                 _ => entry.ttl,
             };
@@ -1654,6 +1825,7 @@ impl Edge {
                 ttl,
                 zone_id: entry.zone_id.clone(),
                 url: entry.url.clone(),
+                piece: None,
             };
             let out = cached_response(&renewed, &method, &conditional, "REVALIDATED");
             self.cache.put(key, renewed);
@@ -1663,7 +1835,7 @@ impl Edge {
         let (mut parts, body) = resp.into_parts();
         strip_hop_by_hop(&mut parts.headers);
         let decision = if storable {
-            cache::decide(&info.path, parts.status, &parts.headers, force, ttl_override)
+            cache::decide(&info.path, parts.status, &parts.headers, force, ttl_override, keyed)
         } else {
             Decision::Dynamic
         };
@@ -1673,6 +1845,11 @@ impl Edge {
         // Read what is to be stored: a body of announced length entirely, one
         // of unknown length (chunked) as far as the limit allows.
         let (whole, body) = match (&decision, length) {
+            // a large object is kept in chunks, cut as it is read
+            (Decision::Store(ttl), Some(len)) if method == Method::GET && !no_chunk && chunked::applies(settings.cache_chunking, len, parts.status, &parts.headers) => {
+                let object = chunked::Object { key: &key, status: parts.status, headers: &parts.headers, ttl: *ttl, zone_id: &zone.zone.id, url: format!("{}{}", info.host, uri) };
+                (None, Some(chunked::fill(&self.cache, object, body, len).await.map_err(unreadable)?))
+            }
             (Decision::Store(_), Some(len)) if method == Method::GET && len <= cache::MAX_OBJECT => {
                 (Some(Limited::new(body, len as usize).collect().await.map_err(unreadable)?.to_bytes()), None)
             }
@@ -1695,6 +1872,7 @@ impl Edge {
                         ttl: *ttl,
                         zone_id: zone.zone.id.clone(),
                         url: format!("{}{}", info.host, uri),
+                        piece: None,
                     },
                 );
                 full(data)
@@ -1747,9 +1925,9 @@ impl Edge {
             ..Default::default()
         };
 
-        let resp = match snap.find_zone(&host).filter(|z| Self::serves(z, &host)) {
+        let resp = match snap.edge_zone(&host) {
             Some(zone) => {
-                let out = Outgoing { info, headers: map, body: ReqBody::Buffered(body), on_upgrade: None, grpc: false };
+                let out = Outgoing { info, headers: map, body: ReqBody::Buffered(body), on_upgrade: None, grpc: false, refresh: false };
                 self.fetch(snap, zone, out).await.map_err(|e| format!("{} {}: {}", e.status, e.title, e.detail))?
             }
             None => {
@@ -1905,6 +2083,10 @@ impl Edge {
             }
         }
 
+        // A zone that takes only visitors with a verified client certificate:
+        // before anything of it (its `/cdn-cgi/`, proxy rules, origin) is reached.
+        mtls::check(&self, &host, req.extensions())?;
+
         // The edge's own `/cdn-cgi/*` endpoints: allow explicit LocalProxyRule
         // (per-node or global) or WorkerRoute overrides before built-in fallback.
         if let Some(endpoint) = cgi::endpoint(req.uri().path()).map(str::to_string) {
@@ -1922,7 +2104,8 @@ impl Edge {
             {
                 return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
             }
-            if let Some(zone) = snap_cgi.find_zone(&host).filter(|z| Self::serves(z, &host)) {
+            // (a Worker custom domain leaves them to the edge: routes do not apply on its host)
+            if let Some(zone) = snap_cgi.edge_zone(&host).filter(|z| !z.is_worker_domain(&host)) {
                 let path = req.uri().path().to_string();
                 if let Some(route) = zone.routes.iter().find(|r| r.matches(&host, &path)) {
                     if let Some(script_name) = &route.script {
@@ -2037,13 +2220,14 @@ impl Edge {
             return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
         }
 
-        let Some(zone) = snap.find_zone(&host).filter(|z| Self::serves(z, &host)) else {
+        let Some(zone) = snap.edge_zone(&host) else {
             if snap.find_zone(&host).is_some_and(|z| z.is_decoy(&host)) {
                 return Err(EdgeError::hang_up(format!("{host} is a decoy name")));
             }
             if let Some(rule) = proxy::match_fallback(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path()).cloned() {
                 return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
             }
+            crate::custom_hostnames::saw(&self.store, &snap, &host);
             return Err(EdgeError::new(404, "Unknown host", "this host name is not proxied by this edge"));
         };
         let settings = &zone.zone.settings;
@@ -2058,6 +2242,8 @@ impl Edge {
             path,
             query,
             headers: header_pairs(req.headers()),
+            ja4: req.extensions().get::<TlsInfo>().map(|t| t.ja4.clone()).unwrap_or_default(),
+            client_cert_verified: mtls::verified(req.extensions()),
             ..Default::default()
         };
 
@@ -2065,19 +2251,32 @@ impl Edge {
             let loc = geo.locate(ip);
             info.country = loc.country.unwrap_or_default();
             info.continent = loc.continent.unwrap_or_default();
+            info.region = loc.region.unwrap_or_default();
             info.asn = loc.asn.unwrap_or(0) as i64;
             info.as_org = loc.as_org.unwrap_or_default();
         }
+        let mut verified_crawler = false;
         if let Some(rep) = self.reputation.get() {
-            info.threat = rep.assess(ip, info.asn, &info.as_org, info.header("user-agent")).score as i64;
+            let assessment = rep.assess(ip, info.asn, &info.as_org, info.header("user-agent"));
+            (info.threat, verified_crawler) = (assessment.score as i64, assessment.verified_crawler());
         }
+        info.bot_score = botscore::score(&botscore::Signals::of(&req, &info, verified_crawler));
+        // fcf.bot.ai_crawler (crate::edge::aibots): by the User-Agent, never a search engine at home
+        info.ai_crawler = aibots::detect(info.header("user-agent"), info.asn, verified_crawler);
         *seen = Some(Seen {
             zone_id: zone.zone.id.clone(),
             http3: settings.http3,
             host: info.host.clone(),
             path: info.path.clone(),
             country: info.country.clone(),
+            method: req.method().clone(),
+            asn: u32::try_from(info.asn).unwrap_or(0),
+            user_agent: reqlog::clip(info.header("user-agent"), reqlog::UA_MAX).to_string(),
         });
+        // a signed URL (crate::edge::signedurl), checked on the URL as the visitor
+        // sent it: a path that needs one is refused here, before any rule
+        let signature = signedurl::check(&zone.zone, &info.path, &info.query, signedurl::unix_now())?;
+        info.signed_url = signature.outcome;
         if req.version() == hyper::Version::HTTP_3 && !settings.http3 {
             return Err(EdgeError::new(421, "Misdirected request", "HTTP/3 is not enabled for this site"));
         }
@@ -2089,6 +2288,10 @@ impl Edge {
                 resp.headers_mut().insert(header::LOCATION, loc);
             }
             return Ok(resp);
+        }
+        // its `verify` comes off before the rules, the cache key and the origin
+        if let Some(query) = signature.query {
+            info.query = query;
         }
 
         let is_upgrade = req.version() == hyper::Version::HTTP_11 && req.headers().contains_key(header::UPGRADE);
@@ -2123,25 +2326,42 @@ impl Edge {
         let can_challenge = challenge::Level::of(&settings.security_level) != challenge::Level::Off
             || zone.firewall.iter().any(|(r, _)| r.action == "js_challenge" || r.action == "managed_challenge");
         let wants_script = settings.challenge_script && can_challenge && parts.method == Method::GET && !zone.zone.paused;
+        // the Web Analytics beacon goes into the zone's pages (crate::edge::webanalytics)
+        let wants_beacon = webanalytics::wanted(settings, zone.zone.paused, &parts.method);
         let mut headers = parts.headers;
         let mut response_rules = Vec::new();
+        let mut snippets = None;
         let mut worker = None;
+        let mut admitted = Vec::new();
+        // the Referer is another site's and the path no image by its name: the answer's type decides
+        let mut hotlinked = false;
+        // the visitor's /robots.txt, answered with the AI crawler entries below the origin's (crate::edge::aibots)
+        let robots = aibots::robots_wanted(settings, zone.zone.paused, &info);
         if !zone.zone.paused {
+            // cf.waf.credential_check.password_leaked, from the body held whole only
+            info.password_leaked = credcheck::assess(self.leaked_passwords.get().map(|t| &**t), &settings.leaked_credential_checks, &info, &headers, &body);
+            // API Shield's findings, for the rules and its own actions in waf.check
+            if !zone.api_shield.is_empty() {
+                let seen = apishield::Body::of(&body, &headers, declared, &info.method);
+                info.api_gateway = apishield::assess(zone, &info, &headers, seen);
+            }
             let inspect = match (&body, &inspect_prefix) {
                 (ReqBody::Buffered(b), _) if !b.is_empty() => Some(&b[..]),
                 (_, Some(p)) if !p.is_empty() => Some(&p[..]),
                 _ => None,
             };
-            let stopped = match self.waf.check(zone, &info, inspect, ray) {
-                Verdict::Pass => None,
+            let verdict = self.waf.check(zone, &info, inspect, ray);
+            let skipped = verdict == Verdict::Skipped;
+            let stopped = match verdict {
+                Verdict::Pass | Verdict::Skipped => None,
                 Verdict::Block { rule_id } => {
                     let detail = format!("This request was blocked by the security rules of this site (rule {rule_id}).");
                     let ctx = PageCtx { hop: Hop::Edge, host: info.host.clone(), here: self.here(), reason: None, lang: page_lang };
-                    Some(page(403, "Access denied", &detail, ray, &ctx))
+                    Some(errpages::mark(page(403, "Access denied", &detail, ray, &ctx), errpages::Kind::Block))
                 }
                 Verdict::RateLimited { retry_after } => {
                     let ctx = PageCtx { hop: Hop::Edge, host: info.host.clone(), here: self.here(), reason: None, lang: page_lang };
-                    let mut resp = page(429, "Too many requests", "You are being rate limited.", ray, &ctx);
+                    let mut resp = errpages::mark(page(429, "Too many requests", "You are being rate limited.", ray, &ctx), errpages::Kind::RateLimit);
                     resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
                     Some(resp)
                 }
@@ -2162,6 +2382,8 @@ impl Edge {
                 resp.extensions_mut().insert(WafHit);
                 return Ok(resp);
             }
+            // hotlink protection (crate::edge::scrape): before the cache, so a cached image is refused too
+            hotlinked = scrape::hotlink(settings, &zone.zone.name, &info)?;
 
             if let Some((rule, _)) = zone.redirects.iter().find(|(_, e)| e.matches(&info)) {
                 let mut location = rule.target_url.clone();
@@ -2175,6 +2397,13 @@ impl Edge {
                     resp.headers_mut().insert(header::LOCATION, v);
                 }
                 return Ok(resp);
+            }
+
+            // a page load over the limits of a waiting room waits here (crate::edge::waiting)
+            let visit = waiting::Visit { info: &info, headers: &headers, ssl, skipped, ray, lang: page_lang };
+            match waiting::gate(&self, zone, &visit) {
+                waiting::Gate::Queue(resp) => return Ok(resp),
+                waiting::Gate::Pass(cookies) => admitted = cookies,
             }
 
             // Every matching transform rule applies; all are matched against
@@ -2193,11 +2422,27 @@ impl Edge {
                 info.headers = header_pairs(&headers);
             }
             response_rules = matching;
+            // snippets: after the transform rules, before the route to a Worker (crate::workers::snippets)
+            snippets = crate::workers::snippets::on_request(zone, &mut info, &mut headers).await?;
 
-            let route = zone.routes.iter().find(|r| r.matches(&info.host, &info.path));
-            worker = route.and_then(|r| r.script.as_ref()).and_then(|name| snap.workers.get(name));
+            // the Worker custom domain of the host, else the most specific route (crate::workers::domains)
+            worker = zone.worker_for(&info.host, &info.path).and_then(|name| snap.workers.get(name));
+            if worker.is_none() && zone.is_worker_domain(&info.host) {
+                // a custom domain has no origin to fall back on
+                return Err(EdgeError::new(500, "Worker not found", "the Worker of this custom domain is not on this node"));
+            }
         }
 
+        // the managed robots.txt needs the origin's whole file, uncompressed (a HEAD is fetched as a GET)
+        let robots_head = robots.then(|| {
+            let head = aibots::ask_whole(&mut headers, &mut info.method);
+            info.headers = header_pairs(&headers);
+            head
+        });
+        // rate limits that count answers by their status need the request once the answer is there
+        let counted = zone.rate_limits.iter().any(|(r, _)| !r.status_codes.is_empty()).then(|| info.clone());
+        // what Scrape Shield does to the zone's pages for this visitor (crate::edge::scrape)
+        let pages = scrape::Pages::of(settings, zone.zone.paused, info.threat);
         let mut resp = match worker {
             Some(script) => {
                 if info.path == "/__scheduled" {
@@ -2229,8 +2474,16 @@ impl Edge {
                     crate::workers::run(self.clone(), snap.clone(), script.clone(), info, body).await?
                 }
             }
-            None => self.fetch(&snap, zone, Outgoing { info, headers, body, on_upgrade, grpc }).await?,
+            None => self.fetch(&snap, zone, Outgoing { info, headers, body, on_upgrade, grpc, refresh: false }).await?,
         };
+        scrape::hotlink_answer(hotlinked, resp.headers())?;
+        if let Some(head) = robots_head {
+            resp = aibots::robots_answer(resp, settings, head).await;
+        }
+        waiting::stamp(&mut resp, admitted);
+        if let Some(info) = &counted {
+            self.waf.answered(zone, info, resp.status().as_u16(), ray);
+        }
         // What the zone's settings add to an answer (rules may still change it).
         if ssl && settings.hsts_max_age > 0 {
             let subdomains = if settings.hsts_include_subdomains { "; includeSubDomains" } else { "" };
@@ -2247,14 +2500,32 @@ impl Edge {
                 resp.headers_mut().remove(header::EXPIRES);
             }
         }
+        earlyhints::apply(&mut resp, &settings.early_hints_links);
+        pageshield::apply(&mut resp, &settings.page_shield, ssl);
+        // Managed Transforms before the response rules, which can still change what they add
+        managedheaders::response(resp.headers_mut(), &settings.managed_headers);
         for rule in response_rules {
             for name in &rule.remove_response_headers {
                 resp.headers_mut().remove(name.as_str());
             }
             set_headers(resp.headers_mut(), &rule.set_response_headers);
         }
-        if wants_script {
-            resp = inject_script(resp).await;
+        if let Some(matched) = &snippets {
+            crate::workers::snippets::on_response(matched, &mut resp).await?;
+        }
+        // the page as it leaves: addresses hidden and blocks cut (after the cache, which keeps the origin's page),
+        // the analytics beacon before </body> where the decoder goes, then the script
+        let inject = wants_script && resp.status() == StatusCode::OK;
+        let scraped = pages.takes(resp.status());
+        let beacon = webanalytics::takes(wants_beacon, &resp);
+        if inject || scraped || beacon {
+            resp = rewrite_page(resp, |page| {
+                let extra: &[&str] = if beacon { webanalytics::tags(page) } else { &[] };
+                let cut = if scraped || !extra.is_empty() { pages.rewrite_with(page, extra) } else { None };
+                let base = cut.as_deref().unwrap_or(page);
+                if inject { with_script(base).or(cut) } else { cut }
+            })
+            .await;
         }
         Ok(resp)
     }
@@ -2265,13 +2536,15 @@ pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js\"
 /// Pages larger than this are passed on as they are.
 const INJECT_LIMIT: usize = 4 << 20;
 
-/// Put [`SCRIPT_TAG`] into an HTML page (before `</head>`, else after
-/// `<body ...>`): plain or gzip / deflate / brotli bodies of 200 answers.
-async fn inject_script(resp: Response<Body>) -> Response<Body> {
-    let html = resp.status() == StatusCode::OK
-        && resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/html"));
+/// Rewrite an HTML page with `change` (nothing: leave it as it came):
+/// plain or gzip / deflate / brotli / zstd bodies of at most
+/// [`INJECT_LIMIT`] bytes, sent on uncompressed with a weakened entity tag.
+/// What goes in: [`SCRIPT_TAG`] (see [`with_script`]), Scrape Shield's
+/// changes and the Web Analytics beacon ([`scrape::Pages::rewrite_with`]).
+async fn rewrite_page(resp: Response<Body>, change: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Response<Body> {
+    let html = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/html"));
     let encoding = resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).map(|e| e.trim().to_ascii_lowercase()).unwrap_or_default();
-    if !html || !matches!(encoding.as_str(), "" | "identity" | "gzip" | "x-gzip" | "deflate" | "br") {
+    if !html || !matches!(encoding.as_str(), "" | "identity" | "gzip" | "x-gzip" | "deflate" | "br" | "zstd") {
         return resp;
     }
     let (mut parts, body) = resp.into_parts();
@@ -2279,7 +2552,7 @@ async fn inject_script(resp: Response<Body>) -> Response<Body> {
         Ok((chunks, None)) => chunks,
         Ok((chunks, Some(rest))) => return Response::from_parts(parts, Prefixed { head: chunks.into(), rest }.boxed()),
         Err(e) => {
-            tracing::debug!("reading a page to put the script in: {e}");
+            tracing::debug!("reading a page to rewrite: {e}");
             return Response::from_parts(parts, full(Bytes::new()));
         }
     };
@@ -2288,9 +2561,11 @@ async fn inject_script(resp: Response<Body>) -> Response<Body> {
         "gzip" | "x-gzip" => decode(flate2::read::MultiGzDecoder::new(&raw[..])),
         "deflate" => decode(flate2::read::ZlibDecoder::new(&raw[..])),
         "br" => decode(brotli::Decompressor::new(&raw[..], 4096)),
+        // windows past 8 MiB are refused, as browsers do (RFC 9659), so a page cannot ask for more memory
+        "zstd" => zstd::stream::read::Decoder::new(&raw[..]).ok().and_then(|mut d| d.window_log_max(23).ok().map(|_| d)).and_then(decode),
         _ => Some(raw.clone()),
     };
-    let Some(page) = decoded.and_then(|d| with_script(&d)) else {
+    let Some(page) = decoded.and_then(|d| change(&d)) else {
         return Response::from_parts(parts, full(Bytes::from(raw)));
     };
     parts.headers.remove(header::CONTENT_ENCODING);
@@ -2370,6 +2645,51 @@ impl Edge {
     }
 }
 
+impl Edge {
+    /// Have the copy under `key` fetched anew in the background. False when
+    /// that cannot be queued: the request then asks the origin itself.
+    fn refresh_later(&self, key: &str, zone_id: &str, info: &ReqInfo, headers: &HeaderMap) -> bool {
+        let mut busy = self.refreshing.lock().unwrap();
+        if busy.contains(key) {
+            return true;
+        }
+        let job = Refresh { key: key.to_string(), zone_id: zone_id.to_string(), info: info.clone(), headers: headers.clone() };
+        let queued = self.refresh_tx.try_send(job).is_ok();
+        if queued {
+            busy.insert(key.to_string());
+        }
+        queued
+    }
+
+    /// Fetch anew the copies that were answered stale, for as long as the process runs.
+    pub async fn refresh_stale(self: Arc<Self>) {
+        let Some(mut queue) = self.refresh_rx.lock().unwrap().take() else { return };
+        while let Some(job) = queue.recv().await {
+            let edge = self.clone();
+            tokio::spawn(async move {
+                let snap = edge.store.snapshot();
+                if let Some(zone) = snap.zones.values().find(|z| z.zone.id == job.zone_id) {
+                    let out = Outgoing { info: job.info, headers: job.headers, body: ReqBody::Buffered(Bytes::new()), on_upgrade: None, grpc: false, refresh: true };
+                    let _ = edge.fetch(&snap, zone, out).await;
+                }
+                edge.refreshing.lock().unwrap().remove(&job.key);
+            });
+        }
+    }
+
+    /// One round trip with the visitor at `ip`, as its handshake with this node
+    /// showed it: what the DNS steers by (see crate::rtt). Not the nodes of the
+    /// fleet among themselves, nor this host.
+    pub fn measured(&self, ip: IpAddr, rtt: Duration) {
+        let ip = ip.to_canonical();
+        let Some(geo) = self.geo.get() else { return };
+        if ip.is_loopback() || cgi::is_fucf_node(ip, &self.store.snapshot().nodes) {
+            return;
+        }
+        self.rtt.sample(&geo.locate(ip), rtt);
+    }
+}
+
 /// Run the pipeline and stamp the edge's own response headers.
 pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, req: Request<Body>) -> Response<Body> {
     let ray = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
@@ -2380,6 +2700,8 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, req: Request<
     let head = req.method() == Method::HEAD;
     let accept = req.headers().get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(String::from);
     let grpc = req.version() >= hyper::Version::HTTP_2 && is_grpc(req.headers());
+    // only a page load gets the zone's own error pages (see errpages)
+    let browser = !grpc && challenge::is_navigation(req.headers());
     // for the error page: the name the visitor asked for, if it is a sane one
     let asked_host = req
         .uri()
@@ -2399,8 +2721,20 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, req: Request<
     }
     let _busy = Busy::new(edge.clone());
     let mut seen = None;
+    // `/cdn-cgi/image/...` of a zone that resizes: the pipeline runs for the original, whose answer is then transformed
+    let (req, image) = images::take(&edge, req);
+    let processed = match image {
+        Some(Err(e)) => Err(e),
+        image => {
+            let answer = edge.clone().process(peer.ip().to_canonical(), ssl, req, &ray, &mut seen).await;
+            match image {
+                Some(Ok(job)) => images::finish(&edge, job, answer).await,
+                _ => answer,
+            }
+        }
+    };
     // `refusal`: why the edge answered by itself instead of passing on the origin's answer
-    let (resp, refusal) = match edge.clone().process(peer.ip().to_canonical(), ssl, req, &ray, &mut seen).await {
+    let (resp, refusal) = match processed {
         Ok(r) => {
             let by_waf = r.extensions().get::<WafHit>().map(|_| match r.status() {
                 StatusCode::TOO_MANY_REQUESTS => "rate limited by the edge".to_string(),
@@ -2424,9 +2758,11 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, req: Request<
             }
             let host = seen.as_ref().map(|s| s.host.clone()).unwrap_or(asked_host);
             let ctx = PageCtx { hop: e.hop(), host, here: edge.here(), reason: e.origin.map(|f| f.reason), lang };
-            (page(e.status, e.title, &public, &ray, &ctx), Some(e.public_line()))
+            (errpages::mark(page(e.status, e.title, &public, &ray, &ctx), errpages::Kind::of(&e)), Some(e.public_line()))
         }
     };
+    let zone_of = seen.as_ref().map(|s| (s.zone_id.as_str(), s.host.as_str()));
+    let resp = errpages::apply(&edge, resp, browser, zone_of, peer.ip().to_canonical(), &ray).await;
     // HTTP/3 is on offer where it works: through the front for the names its
     // certificate covers, else on our own QUIC listener. For the sites of a
     // zone that has it switched on, and for the panel.
@@ -2444,6 +2780,7 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, req: Request<
     let internal = cgi::is_fucf_node(peer.ip().to_canonical(), &edge.store.snapshot().nodes);
     let is_cdn = seen.is_some();
     if let Some(seen) = seen {
+        reqlog::record(&edge, &seen, &ray, peer.ip().to_canonical(), version, &resp, started.elapsed());
         edge.stats.record(stats::Sample {
             zone_id: &seen.zone_id,
             version,
@@ -2470,6 +2807,8 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, req: Request<
     resp.headers_mut().insert(header::SERVER, HeaderValue::from_static("fucf"));
     mark_cache(&mut resp, &edge.here().colo);
     if let Ok(v) = HeaderValue::from_str(&ray) {
+        // the origin's tags are for purging here, not for visitors
+        resp.headers_mut().remove("cache-tag");
         resp.headers_mut().insert("fucf-ray", v);
     }
     // An origin's Alt-Svc is about the origin's own endpoints (it may sit
@@ -2632,9 +2971,19 @@ async fn serve_conn_with_timeout<IO>(
         .keep_alive_timeout(Duration::from_secs(10))
         .max_header_list_size(64 * 1024);
     let builder = if alpn_h2 { builder.http2_only() } else { builder };
-    let service = hyper::service::service_fn(move |req| handle(edge.clone(), peer, tls.clone(), listener_info.clone(), req));
+    // a connection that says nothing until it is given up on counts as half-open (crate::edge::ddos)
+    let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = asked.clone();
+    let service = hyper::service::service_fn(move |req| {
+        seen.store(true, std::sync::atomic::Ordering::Relaxed);
+        handle(edge.clone(), peer, tls.clone(), listener_info.clone(), req)
+    });
     let io = InitialTimeoutIo::new(io, initial_timeout);
+    let started = std::time::Instant::now();
     let _ = builder.serve_connection_with_upgrades(TokioIo::new(io), service).await;
+    if !asked.load(std::sync::atomic::Ordering::Relaxed) && started.elapsed() >= initial_timeout {
+        ddos::half_open(peer.ip());
+    }
 }
 
 /// Consume a PROXY protocol v1 line (`PROXY TCP4 src dst sport dport\r\n`)
@@ -2734,6 +3083,11 @@ async fn serve_with_options(
                 continue;
             }
         };
+        // L3/4 protection (crate::edge::ddos): a banned source is closed at
+        // once; behind a PROXY header the visitor is known only further on
+        if !proxy_protocol && !ddos::admit_tcp(peer.ip()) {
+            continue;
+        }
         let _ = stream.set_nodelay(true);
         let (edge, acceptor, linfo) = (edge.clone(), acceptor.clone(), listener_info.clone());
         tokio::spawn(async move {
@@ -2743,12 +3097,19 @@ async fn serve_with_options(
                     Ok(Some(client)) => peer = client,
                     _ => return,
                 }
+                if !ddos::admit_tcp(peer.ip()) {
+                    return;
+                }
             }
             match acceptor {
                 None => serve_conn(stream, peer, None, false, linfo, edge).await,
                 Some((both, h1_only, acme, resolver)) => {
+                    let fingerprint = ja4::peek(&stream).await;
                     let hello = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
-                    let Ok(Ok(start)) = tokio::time::timeout(Duration::from_secs(10), hello).await else { return };
+                    let Ok(Ok(start)) = tokio::time::timeout(Duration::from_secs(10), hello).await else {
+                        ddos::half_open(peer.ip());
+                        return;
+                    };
                     if start.client_hello().alpn().is_some_and(|mut offered| offered.any(|p| p == tls::ACME_TLS_ALPN)) {
                         // The handshake (with the challenge certificate) is the whole exchange.
                         if let Ok(Ok(mut tls)) = tokio::time::timeout(Duration::from_secs(10), start.into_stream(acme)).await {
@@ -2761,11 +3122,17 @@ async fn serve_with_options(
                         res.warm_sni(name).await;
                     }
                     let http2 = sni
-                        .and_then(|name| edge.store.snapshot().find_zone(&name).map(|z| z.zone.settings.http2))
+                        .and_then(|name| edge.store.snapshot().host_zone(&name).map(|z| z.zone.settings.http2))
                         .unwrap_or(true);
                     let config = if http2 { both } else { h1_only };
+                    // from here the handshake waits for the visitor once: one round trip
+                    let asked = std::time::Instant::now();
                     if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), start.into_stream(config)).await {
                         let session = tls.get_ref().1;
+                        // (TLS 1.2 waits for the visitor twice: not a measure of one round trip)
+                        if session.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3) {
+                            edge.measured(peer.ip(), asked.elapsed());
+                        }
                         let alpn_h2 = session.alpn_protocol() == Some(b"h2");
                         let info = TlsInfo {
                             version: match session.protocol_version() {
@@ -2774,8 +3141,13 @@ async fn serve_with_options(
                             },
                             sni: session.server_name().is_some(),
                             kex: session.negotiated_key_exchange_group().map(|group| format!("{:?}", group.name())).unwrap_or_default(),
+                            ja4: fingerprint,
+                            // rustls keeps a client's certificates only once the verifier took them
+                            client_cert_verified: session.peer_certificates().is_some_and(|chain| !chain.is_empty()),
                         };
                         serve_conn(tls, peer, Some(info), alpn_h2, linfo, edge).await;
+                    } else {
+                        ddos::half_open(peer.ip());
                     }
                 }
             }

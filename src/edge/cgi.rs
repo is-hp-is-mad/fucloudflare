@@ -8,6 +8,13 @@
 //!   `key=value` lines in the manner of Cloudflare's `/cdn-cgi/trace`;
 //! - `/cdn-cgi/fucf-warp` and everything below it: reserved, see [`super::warp`];
 //! - `/cdn-cgi/limit/*`: the resources of the over-limit notice, see [`crate::limits`];
+//! - `/cdn-cgi/challenge-platform/*`: the human check, see [`super::challenge`]
+//!   (a zone's) and [`super::widget`] (the one sites embed, and its siteverify);
+//! - `/cdn-cgi/script_monitor/report`: the zone's CSP reports, see [`super::pageshield`];
+//! - `/cdn-cgi/scripts/email-decode.js` and `/cdn-cgi/l/email-protection`:
+//!   what puts hidden addresses back, see [`super::scrape`];
+//! - `/cdn-cgi/scripts/web-analytics.js` and `/cdn-cgi/rum`: the zone's page
+//!   view beacon and where it goes, see [`super::webanalytics`];
 //! - anything else: 404.
 
 use super::{full, warp, Body, Edge, EdgeError, TlsInfo};
@@ -51,14 +58,29 @@ impl Edge {
             let (waf, ray) = (self.waf.clone(), ray.to_string());
             return super::challenge::verify(waf, ip, ssl, req, ray).await;
         }
+        if super::widget::handles(endpoint) {
+            // the human check that sites put into their own pages, and its siteverify (see `super::widget`)
+            let (edge, endpoint, host, ray) = (self.clone(), endpoint.to_string(), host.to_string(), ray.to_string());
+            return Ok(super::widget::serve(edge, endpoint, ip, ssl, req, host, ray).await);
+        }
+        if super::pageshield::handles(endpoint) {
+            // the CSP reports of a zone's pages (see `super::pageshield`)
+            let (edge, host) = (self.clone(), host.to_string());
+            return Ok(super::pageshield::serve(edge, ip, req, host).await);
+        }
+        if super::webanalytics::handles_beacon(endpoint) {
+            // the page views of a zone's pages (see `super::webanalytics`)
+            let (edge, host) = (self.clone(), host.to_string());
+            return Ok(super::webanalytics::serve(edge, ip, req, host).await);
+        }
         if endpoint == "challenge-platform/fcf.js" {
-            // the script put into the site's pages (see `super::inject_script`)
+            // the script put into the site's pages (see `super::with_script`)
             return Ok(super::challenge::injected_script());
         }
         if endpoint == "challenge-platform/ticket" {
             // a ticket for the injected script to pass the check in the background
             let snap = self.store.snapshot();
-            let Some(zone) = snap.find_zone(host).filter(|z| Self::serves(z, host)) else { return Err(not_found()) };
+            let Some(zone) = snap.edge_zone(host) else { return Err(not_found()) };
             let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
             let level = super::challenge::Level::of(&zone.zone.settings.security_level);
             return Ok(super::challenge::ticket_answer(&self.waf, &zone.zone.id, ip, ua, level));
@@ -74,6 +96,8 @@ impl Edge {
             // someone trying to make it spend traffic), it has one line to say.
             ("limit", Some(_)) if !internal && self.limits.state() == State::Limited => limits::bare_notice(),
             ("limit", Some(asset)) => limits::asset(asset).ok_or_else(not_found)?,
+            _ if super::scrape::handles(endpoint) => super::scrape::serve(endpoint),
+            _ if super::webanalytics::handles_script(endpoint) => super::webanalytics::script(),
             _ => return Err(not_found()),
         };
         if !internal {
@@ -89,7 +113,7 @@ impl Edge {
         let (_, limit) = self.limits.own();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         let snap = self.store.snapshot();
-        let zone = snap.find_zone(host).filter(|z| Self::serves(z, host)).map_or("-", |z| z.zone.name.as_str());
+        let zone = snap.edge_zone(host).map_or("-", |z| z.zone.name.as_str());
         let http = match req.version() {
             _ if req.extensions().get::<super::front::ViaFront>().is_some() => "http/3",
             hyper::Version::HTTP_3 => "http/3",
@@ -100,6 +124,17 @@ impl Edge {
         let agent = req.headers().get(header::USER_AGENT).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default();
         let warp = warp_status(ip, &snap.nodes, location.asn);
         let Here { colo, dc, fl } = self.here();
+        let user_agent = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let assessment = self.reputation.get().map(|r| r.assess(ip, location.asn.unwrap_or(0) as i64, location.as_org.as_deref().unwrap_or(""), user_agent)).unwrap_or_default();
+        // scored as the rules would score it
+        let scored = crate::expr::ReqInfo {
+            ssl,
+            headers: super::header_pairs(req.headers()),
+            ja4: tls.map(|t| t.ja4.clone()).unwrap_or_default(),
+            threat: assessment.score as i64,
+            ..Default::default()
+        };
+        let bot = super::botscore::score(&super::botscore::Signals::of(req, &scored, assessment.verified_crawler()));
         // The first keys are Cloudflare's, with their meaning; ours follow.
         let lines = [
             ("fl", fl),
@@ -116,11 +151,15 @@ impl Edge {
             ("sni", if tls.is_some_and(|t| t.sni) { "plaintext" } else { "off" }.to_string()),
             ("warp", warp.to_string()),
             ("kex", tls.map(|t| t.kex.clone()).unwrap_or_default()),
+            ("ja4", tls.map(|t| t.ja4.clone()).unwrap_or_default()),
             ("ray", ray.to_string()),
             ("asn", location.asn.map(|n| n.to_string()).unwrap_or_default()),
             ("zone", zone.to_string()),
             ("limit", limit.as_str().to_string()),
-            ("threat", self.reputation.get().map(|r| r.assess(ip, location.asn.unwrap_or(0) as i64, location.as_org.as_deref().unwrap_or(""), req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("")).score).unwrap_or(0).to_string()),
+            ("threat", assessment.score.to_string()),
+            ("bot", bot.to_string()),
+            // a client certificate `--mtls-ca` verified (crate::edge::mtls)
+            ("client_cert", if tls.is_some_and(|t| t.client_cert_verified) { "verified" } else { "none" }.to_string()),
             ("region", location.region.unwrap_or_default()),
         ];
         let body: String = lines.iter().map(|(key, value)| format!("{key}={value}\n")).collect();

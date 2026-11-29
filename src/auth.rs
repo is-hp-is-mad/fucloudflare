@@ -34,6 +34,11 @@ const FREE_ATTEMPTS: u32 = 5;
 const BACKUP_CODES: usize = 10;
 /// How long a login waits for its second step, and a passkey ceremony for its answer.
 const PENDING_SECS: i64 = 300;
+/// How long the code that hands an OAuth sign-in over to the panel lives:
+/// the panel redeems it the moment it loads, so a minute is plenty.
+pub const OAUTH_HANDOFF_SECS: i64 = 60;
+/// The kind letter of those codes, so no other pending ticket passes for one.
+const OAUTH_HANDOFF_KIND: char = 'o';
 const AUDIT_KEPT: usize = 300;
 
 fn now() -> i64 {
@@ -1982,20 +1987,25 @@ impl Accounts {
         Ok((claims.code_verifier, claims.nonce))
     }
 
-    /// Authenticate or auto-provision a user from an OAuth `/userinfo` email,
-    /// issuing a replicated panel session.
-    pub fn login_or_provision_oauth(&self, raw_email: &str, client: &Client) -> Result<(String, Value), AuthError> {
+    /// The user an OAuth `/userinfo` e-mail address names (made here first
+    /// when auto-provisioning is on), handed over as a short-lived,
+    /// single-use code. The session itself is opened only by
+    /// [`Accounts::oauth_redeem`], so no session token ever travels in the
+    /// address bar: the code is worth nothing after a minute or one use.
+    pub fn oauth_handoff(&self, raw_email: &str, client: &Client) -> Result<String, AuthError> {
         self.check_writable()?;
         let email = normalize_email(raw_email)?;
         let node = self.sync_node();
         let mut d = self.data.lock().unwrap();
         let auto_provision = d.oauth_config.auto_provision;
         let default_role = d.oauth_config.default_role;
-        let user_id = if let Some(u) = d.users.iter().find(|u| u.email == email) {
-            if u.disabled {
+        let existing = d.users.iter().find(|u| u.email == email).map(|u| (u.id.clone(), u.disabled));
+        let user_id = if let Some((id, disabled)) = existing {
+            if disabled {
                 return Err(AuthError::disabled());
             }
-            u.id.clone()
+            drop(d);
+            id
         } else {
             if !auto_provision {
                 return Err(AuthError::new(403, 2005, "no panel account exists for this OAuth email"));
@@ -2022,14 +2032,42 @@ impl Accounts {
             };
             d.users.push(user);
             Self::record(&mut d, &self.clock, &node, &email, "user.create", format!("oauth ({})", default_role.name()), &client.ip);
+            let snap = d.clone();
+            drop(d);
+            self.commit_snapshot(snap);
             id
         };
-        let (token, user_view) = Self::open_session(&mut d, &self.clock, &node, &user_id, "oauth", client);
-        Self::record(&mut d, &self.clock, &node, &email, "login", "oauth", &client.ip);
-        let snap = d.clone();
-        drop(d);
+        let secret = self.cluster_secret_bytes();
+        Ok(seal_pending(&secret, OAUTH_HANDOFF_KIND, Some(&user_id), now() + OAUTH_HANDOFF_SECS))
+    }
+
+    /// Open the panel session an [`Accounts::oauth_handoff`] code stands
+    /// for. A code works once (its id joins the replicated spent list, as a
+    /// second-step ticket's does) and only for [`OAUTH_HANDOFF_SECS`].
+    pub fn oauth_redeem(&self, code: &str, client: &Client) -> Result<(String, Value), AuthError> {
+        self.check_writable()?;
+        let Some(claims) = self.verify_pending(code.trim(), OAUTH_HANDOFF_KIND) else { return Err(AuthError::expired()) };
+        let Some(user_id) = claims.uid.clone() else { return Err(AuthError::expired()) };
+        let node = self.sync_node();
+        let (res, snap) = {
+            let mut data = self.data.lock().unwrap();
+            gc_account_state(&mut data, now(), unix_ms());
+            if data.spent_jti.contains_key(&claims.jti) {
+                return Err(AuthError::expired());
+            }
+            data.local_rev = data.local_rev.saturating_add(1);
+            let rev = data.local_rev;
+            data.spent_jti.insert(claims.jti.clone(), claims.exp);
+            data.spent_jti_rev.insert(claims.jti.clone(), rev);
+            let res = match data.users.iter().find(|u| u.id == user_id) {
+                None => Err(AuthError::expired()),
+                Some(u) if u.disabled => Err(AuthError::disabled()),
+                Some(_) => Ok(Self::open_session(&mut data, &self.clock, &node, &user_id, "oauth", client)),
+            };
+            (res, data.clone())
+        };
         self.commit_snapshot(snap);
-        Ok((token, user_view))
+        res
     }
 
     // ------------------------------------------------------- API tokens ----
@@ -3285,5 +3323,80 @@ mod tests {
         assert!(accel.session(&tok).is_some());
         assert!(accel.path.is_none());
         std::fs::remove_file(peer.path.as_ref().unwrap()).ok();
+    }
+
+    fn sso_on(a: &Accounts, auto_provision: bool) {
+        let cfg = OAuthConfig {
+            enabled: true,
+            issuer_url: "https://auth.example.com/".into(),
+            client_id: "dashboard-fucloudflare".into(),
+            auto_provision,
+            default_role: Role::Viewer,
+            ..OAuthConfig::default()
+        };
+        assert_eq!(a.set_oauth_config(cfg, "owner@example.com", &client()).unwrap().issuer_url, "https://auth.example.com");
+    }
+
+    #[test]
+    fn an_oauth_handoff_code_opens_one_session_once_and_is_no_session_token_itself() {
+        let a = accounts();
+        sso_on(&a, true);
+        let code = a.oauth_handoff("SSO@Example.com", &client()).unwrap();
+        assert!(code.starts_with(PENDING_PREFIX) && !code.contains(SESSION_PREFIX));
+        assert!(a.session(&code).is_none(), "the code is not a session");
+        let (token, user) = a.oauth_redeem(&code, &client()).unwrap();
+        assert_eq!(user["email"], "sso@example.com");
+        assert_eq!(a.session(&token).unwrap().role, Role::Viewer);
+        assert_eq!(a.oauth_redeem(&code, &client()).unwrap_err().code, 2004, "a code is for one sign-in");
+        // a second round for the same address makes no second user
+        let again = a.oauth_handoff("sso@example.com", &client()).unwrap();
+        assert!(a.oauth_redeem(&again, &client()).is_ok());
+        assert_eq!(a.users().len(), 1);
+        std::fs::remove_file(a.path.as_ref().unwrap()).ok();
+    }
+
+    #[test]
+    fn an_oauth_handoff_code_is_spent_on_every_node_and_expires_within_a_minute() {
+        let (a, b) = (accounts(), accounts());
+        sso_on(&a, true);
+        let code = a.oauth_handoff("sso@example.com", &client()).unwrap();
+        b.merge_delta(&a.export_since(0, None).unwrap(), &b.clock).unwrap();
+        assert!(b.oauth_redeem(&code, &client()).is_ok(), "the code is stateless: any node of the fleet takes it");
+        a.merge_delta(&b.export_since(0, None).unwrap(), &a.clock).unwrap();
+        assert_eq!(a.oauth_redeem(&code, &client()).unwrap_err().code, 2004, "spent there, spent here");
+
+        let uid = a.data.lock().unwrap().users[0].id.clone();
+        let secret = a.cluster_secret_bytes();
+        let stale = seal_pending(&secret, OAUTH_HANDOFF_KIND, Some(&uid), now() - 1);
+        assert_eq!(a.oauth_redeem(&stale, &client()).unwrap_err().code, 2004);
+        let fresh = a.oauth_handoff("sso@example.com", &client()).unwrap();
+        let claims = a.verify_pending(&fresh, OAUTH_HANDOFF_KIND).unwrap();
+        assert!(claims.exp <= now() + OAUTH_HANDOFF_SECS && OAUTH_HANDOFF_SECS <= 60);
+        // other signed tickets are of other kinds, and a forged one does not verify
+        let ticket = seal_pending(&secret, 't', Some(&uid), now() + 60);
+        assert_eq!(a.oauth_redeem(&ticket, &client()).unwrap_err().code, 2004);
+        let forged = seal_pending(b"not the cluster secret", OAUTH_HANDOFF_KIND, Some(&uid), now() + 60);
+        assert_eq!(a.oauth_redeem(&forged, &client()).unwrap_err().code, 2004);
+        let nobody = seal_pending(&secret, OAUTH_HANDOFF_KIND, None, now() + 60);
+        assert_eq!(a.oauth_redeem(&nobody, &client()).unwrap_err().code, 2004);
+        std::fs::remove_file(a.path.as_ref().unwrap()).ok();
+        std::fs::remove_file(b.path.as_ref().unwrap()).ok();
+    }
+
+    #[test]
+    fn an_oauth_handoff_needs_an_account_that_may_sign_in() {
+        let a = accounts();
+        sso_on(&a, false);
+        let e = a.oauth_handoff("stranger@example.com", &client()).unwrap_err();
+        assert_eq!((e.code, e.message.contains("no panel account")), (2005, true));
+        assert!(a.users().is_empty());
+        a.create_user("member@example.com", Role::Editor, Some("a good password"), "member@example.com", &client()).unwrap();
+        let code = a.oauth_handoff("member@example.com", &client()).unwrap();
+        // disabled between the callback and the redeeming
+        a.data.lock().unwrap().users[0].disabled = true;
+        assert_eq!(a.oauth_redeem(&code, &client()).unwrap_err().code, 2005);
+        assert_eq!(a.oauth_handoff("member@example.com", &client()).unwrap_err().code, 2005);
+        assert_eq!(a.oauth_handoff("not an address", &client()).unwrap_err().code, 2011);
+        std::fs::remove_file(a.path.as_ref().unwrap()).ok();
     }
 }

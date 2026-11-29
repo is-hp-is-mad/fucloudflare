@@ -73,8 +73,11 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, StoreError> {
     Err(StoreError::Invalid(msg.into()))
 }
 
-fn check_expr(src: &str) -> Result<(), StoreError> {
-    Expr::parse(src).map(|_| ()).map_err(|e| StoreError::Invalid(format!("invalid expression: {e}")))
+/// The expression parses, and every IP list it names (`$name`) exists.
+fn check_expr(src: &str, d: &Data) -> Result<(), StoreError> {
+    Expr::parse(src)
+        .and_then(|e| crate::lists::check_refs(&e, d))
+        .map_err(|e| StoreError::Invalid(format!("invalid expression: {e}")))
 }
 
 fn one_of(what: &str, value: &str, allowed: &[&str]) -> Result<(), StoreError> {
@@ -171,6 +174,78 @@ pub struct Settings {
     /// mode: the level to go back to, and until when (unix seconds).
     pub auto_level_restore: String,
     pub auto_level_until: u64,
+    /// The zone's own HTML for the pages the edge writes by itself, by kind
+    /// (`5xx`, `block`, `ratelimit`, `1xxx`; see crate::edge::errpages).
+    pub error_pages: crate::edge::errpages::ErrorPages,
+    /// Path every node asks of each origin address of the zone's proxied names
+    /// (see crate::edge::origins); empty: no health checks.
+    pub origin_check_path: String,
+    /// Seconds between two checks of an address.
+    pub origin_check_interval: u32,
+    /// A visitor keeps going to the same origin address of a name with several.
+    pub session_affinity: bool,
+    /// Secondary name servers (addresses, or networks as `address/prefix`) that may
+    /// transfer the zone (AXFR); the single addresses are sent a NOTIFY when it changes.
+    pub dns_transfer_to: Vec<String>,
+    /// Tiered cache: the node the others fetch cacheable requests through (empty: every
+    /// node asks the origin itself).
+    pub cache_tier_node: String,
+    /// Objects of at least this many bytes are kept in the edge cache in
+    /// chunks of crate::edge::chunked::CHUNK bytes (0: never): a range
+    /// request then reads only the chunks it covers, and a chunk the cache
+    /// let go is fetched again by itself. 0, or from one chunk to
+    /// crate::edge::cache::MAX_OBJECT.
+    pub cache_chunking: u64,
+    /// Cache Reserve (crate::edge::reserve), `on` / `off` as Cloudflare's:
+    /// what the disk tier lets go of this zone is kept in the reserve of
+    /// the nodes that have one (`--cache-reserve-dir`).
+    pub cache_reserve: String,
+    /// Visitors' client certificates (crate::edge::mtls): `on` refuses (403)
+    /// every request that did not come with a certificate `--mtls-ca` verified.
+    pub mtls: String,
+    /// `Link` headers (preload / preconnect hints) added to the zone's HTML
+    /// pages, in the narrow form crate::edge::earlyhints takes. They stand in
+    /// for Early Hints: no `103` is sent.
+    pub early_hints_links: Vec<String>,
+    /// Answer `/cdn-cgi/image/<options>/<path>` with the zone's own image at
+    /// `<path>`, resized (crate::edge::images).
+    pub image_resizing: bool,
+    /// What the edge does with a request whose body breaks its API
+    /// operation's schema (crate::edge::apishield): `none`, `log` or `block`.
+    pub api_shield_schema_action: String,
+    /// The same for a request to a host with API operations that matches
+    /// none of them.
+    pub api_shield_fallthrough_action: String,
+    /// Page Shield (crate::edge::pageshield): a CSP on the zone's HTML
+    /// answers, its reports gathered into the list of scripts its pages load.
+    pub page_shield: crate::edge::pageshield::PageShieldSettings,
+    /// Leaked credential checks (crate::edge::credcheck): which requests are
+    /// logins, whose passwords the rule field
+    /// `cf.waf.credential_check.password_leaked` looks up.
+    pub leaked_credential_checks: crate::edge::credcheck::CredentialCheckSettings,
+    /// The Managed Transforms that are on, by Cloudflare's ids
+    /// (crate::edge::managedheaders); the others are off.
+    pub managed_headers: Vec<String>,
+    /// Scrape Shield (crate::edge::scrape), `on` / `off` as Cloudflare's:
+    /// the zone's images refused (403) to other sites' pages; host names
+    /// whose pages may show them all the same (fcf's own); e-mail addresses
+    /// in the zone's HTML hidden from collectors; `<!--sse-->` blocks left
+    /// out for suspicious visitors.
+    pub hotlink_protection: String,
+    pub hotlink_allowlist: Vec<String>,
+    pub email_obfuscation: String,
+    pub server_side_exclude: String,
+    /// AI crawler control (crate::edge::aibots), named as Cloudflare's bot
+    /// management fields: `disabled` / `block` the crawlers of
+    /// crate::edge::aibots::AI_CRAWLERS; `all` of them or only the
+    /// `training` ones (fcf's own); answer `/robots.txt` with entries for
+    /// them below the origin's file.
+    pub ai_bots_protection: String,
+    pub ai_bots_scope: String,
+    pub is_robots_txt_managed: bool,
+    /// Web Analytics (crate::edge::webanalytics), `on` / `off`: the edge's
+    /// own beacon script in the zone's HTML pages, its views counted per day.
+    pub web_analytics: String,
 }
 
 impl Default for Settings {
@@ -201,6 +276,30 @@ impl Default for Settings {
             auto_firewall_surge: 50,
             auto_level_restore: String::new(),
             auto_level_until: 0,
+            error_pages: Default::default(),
+            origin_check_path: String::new(),
+            origin_check_interval: 30,
+            session_affinity: false,
+            dns_transfer_to: Vec::new(),
+            cache_tier_node: String::new(),
+            cache_chunking: 0,
+            cache_reserve: "off".into(),
+            mtls: "off".into(),
+            early_hints_links: Vec::new(),
+            image_resizing: false,
+            api_shield_schema_action: "none".into(),
+            api_shield_fallthrough_action: "none".into(),
+            page_shield: Default::default(),
+            leaked_credential_checks: Default::default(),
+            managed_headers: Vec::new(),
+            hotlink_protection: "off".into(),
+            hotlink_allowlist: Vec::new(),
+            email_obfuscation: "off".into(),
+            server_side_exclude: "off".into(),
+            ai_bots_protection: "disabled".into(),
+            ai_bots_scope: "all".into(),
+            is_robots_txt_managed: false,
+            web_analytics: "off".into(),
         }
     }
 }
@@ -211,6 +310,9 @@ impl Settings {
         one_of("waf", &self.waf, &["off", "log", "block"])?;
         one_of("security_level", &self.security_level, &["off", "essentially_off", "low", "medium", "high", "under_attack"])?;
         one_of("auto_firewall_action", &self.auto_firewall_action, &["block", "managed_challenge", "js_challenge"])?;
+        one_of("mtls", &self.mtls, &["off", crate::edge::mtls::ON])?;
+        one_of("api_shield_schema_action", &self.api_shield_schema_action, &crate::edge::apishield::ACTIONS)?;
+        one_of("api_shield_fallthrough_action", &self.api_shield_fallthrough_action, &crate::edge::apishield::ACTIONS)?;
         if !(1..=100_000).contains(&self.auto_firewall_threshold)
             || !(60..=86_400).contains(&self.auto_firewall_window)
             || !(60..=30 * 86_400).contains(&self.auto_firewall_ban)
@@ -223,9 +325,38 @@ impl Settings {
         if !self.auto_level_restore.is_empty() {
             one_of("auto_level_restore", &self.auto_level_restore, &["off", "essentially_off", "low", "medium", "high", "under_attack"])?;
         }
+        let path = &self.origin_check_path;
+        if !path.is_empty() && (!path.starts_with('/') || path.len() > 256 || path.bytes().any(|b| b <= b' ' || b == 0x7f)) {
+            return invalid("origin_check_path is a path like /healthz (at most 256 bytes), or empty for no checks");
+        }
+        if self.dns_transfer_to.len() > 16 || self.dns_transfer_to.iter().any(|e| !crate::dns::transfer::valid(e)) {
+            return invalid("dns_transfer_to holds at most 16 addresses or networks (address/prefix)");
+        }
+        if self.cache_tier_node.len() > 64 {
+            return invalid("cache_tier_node is the name of a node, or empty");
+        }
+        if self.cache_chunking != 0 && !(crate::edge::chunked::CHUNK..=crate::edge::cache::MAX_OBJECT).contains(&self.cache_chunking) {
+            return invalid("cache_chunking is 0 (off), or 524288 to 33554432 bytes");
+        }
+        one_of("cache_reserve", &self.cache_reserve, &crate::edge::reserve::VALUES)?;
+        if !(10..=3600).contains(&self.origin_check_interval) {
+            return invalid("origin_check_interval is 10 to 3600 seconds");
+        }
         if self.browser_cache_ttl > 31_536_000 || self.hsts_max_age > 63_072_000 {
             return invalid("browser_cache_ttl is at most 31536000 and hsts_max_age at most 63072000 seconds");
         }
+        self.error_pages.validate()?;
+        crate::edge::earlyhints::validate(&self.early_hints_links).map_err(StoreError::Invalid)?;
+        self.page_shield.validate()?;
+        self.leaked_credential_checks.validate()?;
+        crate::edge::managedheaders::validate(&self.managed_headers)?;
+        one_of("hotlink_protection", &self.hotlink_protection, &crate::edge::scrape::VALUES)?;
+        one_of("email_obfuscation", &self.email_obfuscation, &crate::edge::scrape::VALUES)?;
+        one_of("server_side_exclude", &self.server_side_exclude, &crate::edge::scrape::VALUES)?;
+        crate::edge::scrape::validate_allowlist(&self.hotlink_allowlist).map_err(StoreError::Invalid)?;
+        one_of("ai_bots_protection", &self.ai_bots_protection, &crate::edge::aibots::PROTECTION)?;
+        one_of("ai_bots_scope", &self.ai_bots_scope, &crate::edge::aibots::SCOPES)?;
+        one_of("web_analytics", &self.web_analytics, &crate::edge::webanalytics::VALUES)?;
         Ok(())
     }
 }
@@ -259,8 +390,8 @@ pub struct FirewallRule {
 
 impl Item for FirewallRule {
     item_boilerplate!(firewall_rules);
-    fn validate(&mut self, _: &Zone, _: &Data) -> Result<(), StoreError> {
-        check_expr(&self.expression)?;
+    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
+        check_expr(&self.expression, d)?;
         one_of("action", &self.action, &["block", "js_challenge", "managed_challenge", "log", "skip"])
     }
 }
@@ -280,6 +411,14 @@ pub struct RateLimit {
     /// Seconds a client stays blocked once over the threshold.
     #[serde(default)]
     pub mitigation_timeout: u32,
+    /// What tells one client from another: `ip` (alone when nothing is given), `asn`,
+    /// `country`, `host`, `path`, `header:NAME`, `cookie:NAME`; several make one key.
+    #[serde(default)]
+    pub characteristics: Vec<String>,
+    /// Count only the requests answered with one of these statuses (counted once
+    /// the answer is there: failed sign-ins, say); empty counts every matching request.
+    #[serde(default, deserialize_with = "lenient_codes")]
+    pub status_codes: Vec<u16>,
     #[serde(default = "RateLimit::default_action")]
     pub action: String,
     #[serde(default)]
@@ -292,15 +431,60 @@ impl RateLimit {
     fn default_action() -> String {
         "block".into()
     }
+
+    /// What the requests of one client are counted under.
+    pub fn key(&self, info: &crate::expr::ReqInfo, ip: std::net::IpAddr) -> String {
+        if self.characteristics.is_empty() {
+            return ip.to_string();
+        }
+        let cookie = |name: &str| info.header("cookie").split(';').filter_map(|kv| kv.trim().split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v.to_string()).unwrap_or_default();
+        let part = |c: &String| match c.split_once(':') {
+            Some(("header", name)) => info.header(name).to_string(),
+            Some(("cookie", name)) => cookie(name),
+            _ => match c.as_str() {
+                "asn" => info.asn.to_string(),
+                "country" => info.country.clone(),
+                "host" => info.host.clone(),
+                "path" => info.path.clone(),
+                _ => ip.to_string(),
+            },
+        };
+        self.characteristics.iter().map(part).collect::<Vec<_>>().join("\u{1f}")
+    }
+}
+
+/// Status codes given as numbers or as their digits (as a form sends them).
+fn lenient_codes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u16>, D::Error> {
+    let raw: Vec<Value> = Deserialize::deserialize(d)?;
+    raw.iter()
+        .map(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()).and_then(|n| u16::try_from(n).ok()).ok_or_else(|| serde::de::Error::custom(format!("{v} is not a status code"))))
+        .collect()
 }
 
 impl Item for RateLimit {
     item_boilerplate!(rate_limits);
-    fn validate(&mut self, _: &Zone, _: &Data) -> Result<(), StoreError> {
-        check_expr(&self.expression)?;
+    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
+        check_expr(&self.expression, d)?;
         one_of("action", &self.action, &["block", "log"])?;
         if self.threshold == 0 || !(1..=86400).contains(&self.period) || self.mitigation_timeout > 86400 {
             return invalid("threshold must be >= 1, period 1-86400 and mitigation_timeout 0-86400");
+        }
+        for c in &mut self.characteristics {
+            let given = c.trim();
+            // cookie names keep their case, the rest is lower case
+            *c = match given.split_once(':') {
+                Some((kind, name)) if kind.eq_ignore_ascii_case("cookie") => format!("cookie:{}", name.trim()),
+                _ => given.to_ascii_lowercase(),
+            };
+            let named = c.split_once(':').is_some_and(|(kind, name)| {
+                matches!(kind, "header" | "cookie") && !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            });
+            if !named && !matches!(c.as_str(), "ip" | "asn" | "country" | "host" | "path") {
+                return invalid(format!("characteristic '{c}' is not ip, asn, country, host, path, header:NAME or cookie:NAME"));
+            }
+        }
+        if self.characteristics.len() > 4 || self.status_codes.len() > 20 || self.status_codes.iter().any(|s| !(100..=599).contains(s)) {
+            return invalid("at most 4 characteristics, and at most 20 status_codes between 100 and 599");
         }
         Ok(())
     }
@@ -342,8 +526,8 @@ pub struct OriginRule {
 
 impl Item for OriginRule {
     item_boilerplate!(origin_rules);
-    fn validate(&mut self, _: &Zone, _: &Data) -> Result<(), StoreError> {
-        check_expr(&self.expression)?;
+    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
+        check_expr(&self.expression, d)?;
         for (what, field) in
             [("host_header", &mut self.host_header), ("sni", &mut self.sni), ("origin_host", &mut self.origin_host)]
         {
@@ -626,9 +810,24 @@ pub struct WorkerScript {
     /// D1 database bindings: binding name -> d1_database_id.
     #[serde(default)]
     pub d1_bindings: BTreeMap<String, String>,
+    /// Hyperdrive bindings: binding name -> Hyperdrive config id
+    /// (crate::workers::hyperdrive). Left out while empty, so the
+    /// configuration version stays the one older nodes compute.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hyperdrive_bindings: BTreeMap<String, String>,
+    /// Analytics Engine bindings: binding name -> dataset name
+    /// (crate::workers::analytics_engine). Left out while empty, like the
+    /// Hyperdrive ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub analytics_engine_bindings: BTreeMap<String, String>,
     /// 5-field UTC cron expressions for `scheduled(controller, env, ctx)`.
     #[serde(default)]
     pub crons: Vec<String>,
+    /// Workflow bindings: binding name -> workflow name
+    /// (crate::workers::workflows). Left out while empty, so that the
+    /// configuration version stays the one nodes without workflows compute.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflow_bindings: BTreeMap<String, String>,
     pub created_on: String,
     pub modified_on: String,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
@@ -858,8 +1057,8 @@ impl RedirectRule {
 
 impl Item for RedirectRule {
     item_boilerplate!(redirect_rules);
-    fn validate(&mut self, _: &Zone, _: &Data) -> Result<(), StoreError> {
-        check_expr(&self.expression)?;
+    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
+        check_expr(&self.expression, d)?;
         let t = &self.target_url;
         let well_formed = (t.starts_with("https://") || t.starts_with("http://") || t.starts_with('/'))
             && t.bytes().all(|b| b.is_ascii_graphic());
@@ -874,6 +1073,10 @@ impl Item for RedirectRule {
 }
 
 // ---------------------------------------------------- transform rules ----
+
+/// Headers the edge frames requests and responses with: neither transform
+/// rules nor snippets (crate::workers::snippets) may set or remove them.
+pub const PROTECTED_HEADERS: [&str; 5] = ["host", "content-length", "transfer-encoding", "connection", "upgrade"];
 
 /// Rewrites the request before it reaches workers/origin and the response
 /// before it reaches the client. All matching rules apply, in priority order.
@@ -904,12 +1107,11 @@ pub struct TransformRule {
 
 impl Item for TransformRule {
     item_boilerplate!(transform_rules);
-    fn validate(&mut self, _: &Zone, _: &Data) -> Result<(), StoreError> {
-        check_expr(&self.expression)?;
-        const PROTECTED: &[&str] = &["host", "content-length", "transfer-encoding", "connection", "upgrade"];
+    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
+        check_expr(&self.expression, d)?;
         let check_name = |n: &str| {
             let name = n.to_ascii_lowercase();
-            if hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err() || PROTECTED.contains(&name.as_str()) {
+            if hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err() || PROTECTED_HEADERS.contains(&name.as_str()) {
                 return invalid(format!("header '{n}' cannot be modified"));
             }
             Ok(name)
@@ -966,15 +1168,27 @@ pub struct CacheRule {
     /// `Cache-Control`.
     #[serde(default)]
     pub edge_ttl: Option<u32>,
+    /// One copy whatever the query string: the key is the path alone.
+    #[serde(default)]
+    pub ignore_query: bool,
+    /// Request headers whose values are part of the key: one copy per
+    /// value (crate::edge::cachekey). Stored in lower case.
+    #[serde(default)]
+    pub cache_key_headers: Vec<String>,
+    /// Cookies whose values are part of the key; names keep their case.
+    #[serde(default)]
+    pub cache_key_cookies: Vec<String>,
 }
 
 impl Item for CacheRule {
     item_boilerplate!(cache_rules);
-    fn validate(&mut self, _: &Zone, _: &Data) -> Result<(), StoreError> {
-        check_expr(&self.expression)?;
+    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
+        check_expr(&self.expression, d)?;
         if self.edge_ttl.is_some_and(|t| t == 0 || t > 31_536_000) {
             return invalid("edge_ttl must be between 1 and 31536000 seconds");
         }
+        crate::edge::cachekey::check_headers(&mut self.cache_key_headers).map_err(StoreError::Invalid)?;
+        crate::edge::cachekey::check_cookies(&self.cache_key_cookies).map_err(StoreError::Invalid)?;
         Ok(())
     }
 }
@@ -1176,6 +1390,9 @@ pub struct PurgeOp {
     pub files: Vec<String>,
     #[serde(default)]
     pub prefixes: Vec<String>,
+    /// What the origin tagged with one of these (`Cache-Tag`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
     pub sync: SyncMeta,
 }
@@ -1278,10 +1495,10 @@ impl SteerRule {
             }
         }
         self.as_orgs = self.as_orgs.iter().map(|o| o.trim().to_ascii_lowercase()).filter(|o| !o.is_empty()).collect();
-        one_of("action", &self.action, &["route", "block"])?;
+        one_of("action", &self.action, &["route", "fastest", "block"])?;
         if self.action == "block" {
             self.nodes.clear();
-        } else if self.nodes.is_empty() {
+        } else if self.nodes.is_empty() && self.action == "route" {
             return invalid("a routing rule needs at least one node");
         }
         for n in &self.nodes {

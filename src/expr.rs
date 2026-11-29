@@ -4,11 +4,19 @@
 //! ```text
 //! (http.request.uri.path contains "/admin" and not ip.src in {10.0.0.0/8 192.0.2.1})
 //!   or lower(http.user_agent) matches "curl|wget"
+//! ip.src in $office
 //! ```
+//!
+//! `$office` names an IP list (crate::lists). The name is looked up when the
+//! expression is compiled for a snapshot ([`Expr::parse_with`]), so a rule
+//! follows its list as the list changes; a name with no list behind it
+//! matches no address.
 
+use crate::lists::{IpSet, ListSets};
 use regex::Regex;
 use std::borrow::Cow;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 /// Request attributes an expression is evaluated against.
 #[derive(Debug, Clone, Default)]
@@ -24,10 +32,31 @@ pub struct ReqInfo {
     /// Visitor location and network (empty / 0 when unknown).
     pub country: String,
     pub continent: String,
+    /// First-level subdivision (state, province) code, as crate::geo::Location::region.
+    pub region: String,
     pub asn: i64,
     pub as_org: String,
     /// How bad the visitor's address looks, 0 (clean) to 100 (see crate::edge::reputation).
     pub threat: i64,
+    /// The JA4 fingerprint of the visitor's TLS ClientHello (see crate::edge::ja4); empty when not known.
+    pub ja4: String,
+    /// How human the request looks, 1 (a bot) to 99 (a human); 0 where it
+    /// was not scored, on requests the edge makes itself (see crate::edge::botscore).
+    pub bot_score: i64,
+    /// The visitor presented a client certificate the edge verified (see crate::edge::mtls).
+    pub client_cert_verified: bool,
+    /// What API Shield found (see crate::edge::apishield); all false where
+    /// the host has no API operations.
+    pub api_gateway: crate::edge::apishield::Outcome,
+    /// The password of this login request is in the leaked password table
+    /// (see crate::edge::credcheck). Only this answer is kept, never the
+    /// password or its hash.
+    pub password_leaked: bool,
+    /// What the request's `verify` parameter proves (see crate::edge::signedurl).
+    pub signed_url: crate::edge::signedurl::Outcome,
+    /// The AI crawler the User-Agent names, never a verified search engine
+    /// (see crate::edge::aibots); `None` for everything else.
+    pub ai_crawler: Option<&'static crate::edge::aibots::AiCrawler>,
 }
 
 impl ReqInfo {
@@ -62,7 +91,17 @@ enum Val {
     Continent,
     Asn,
     AsOrg,
+    Ja4,
     Threat,
+    BotScore,
+    CertVerified,
+    ApiSchemaViolation,
+    ApiFallthrough,
+    PasswordLeaked,
+    SignedUrlValid,
+    SignedUrlExpired,
+    AiCrawler,
+    AiPurpose,
     Lower(Box<Val>),
     Upper(Box<Val>),
     UrlDecode(Box<Val>),
@@ -85,6 +124,9 @@ enum Op {
     Contains(String),
     Matches(Regex),
     In(Vec<Lit>),
+    /// `ip.src in $name`: the list's addresses as they were when the
+    /// expression was compiled; `None` when no list had that name.
+    InList(String, Option<Arc<IpSet>>),
     Lt(i64),
     Le(i64),
     Gt(i64),
@@ -111,6 +153,8 @@ enum Tok {
     Word(String),
     Str(String),
     Sym(&'static str),
+    /// `$name`, a reference to an IP list.
+    List(String),
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -148,6 +192,24 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             out.push(Tok::Str(String::from_utf8(s).map_err(|_| "invalid utf-8 in string")?));
             continue;
         }
+        if c == b'$' {
+            // the name is checked here, so that `$Office` is an error rather
+            // than a reference that can never match
+            let start = i + 1;
+            i = start;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let name = &src[start..i];
+            if !crate::lists::valid_name(name) {
+                return Err(format!(
+                    "'${name}' is not a list name: lowercase letters, digits and underscores, at most {} characters",
+                    crate::lists::MAX_NAME
+                ));
+            }
+            out.push(Tok::List(name.to_string()));
+            continue;
+        }
         for s in SYMS {
             if src[i..].starts_with(s) {
                 out.push(Tok::Sym(s));
@@ -169,9 +231,11 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
 
 // ------------------------------------------------------------ parsing ----
 
-struct Parser {
+struct Parser<'a> {
     toks: Vec<Tok>,
     pos: usize,
+    /// What `$name` stands for.
+    lists: &'a ListSets,
 }
 
 fn parse_net(s: &str) -> Option<Lit> {
@@ -189,14 +253,15 @@ impl Val {
     fn ty(&self) -> Ty {
         match self {
             Val::IpSrc => Ty::Ip,
-            Val::Ssl | Val::StartsWith(..) | Val::EndsWith(..) => Ty::Bool,
-            Val::Len(_) | Val::Asn | Val::Threat => Ty::Int,
+            Val::Ssl | Val::CertVerified | Val::ApiSchemaViolation | Val::ApiFallthrough | Val::PasswordLeaked | Val::SignedUrlValid | Val::SignedUrlExpired | Val::AiCrawler => Ty::Bool,
+            Val::StartsWith(..) | Val::EndsWith(..) => Ty::Bool,
+            Val::Len(_) | Val::Asn | Val::Threat | Val::BotScore => Ty::Int,
             _ => Ty::Str,
         }
     }
 }
 
-impl Parser {
+impl Parser<'_> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
     }
@@ -271,6 +336,14 @@ impl Parser {
                 let pattern = self.string()?;
                 let re = regex::RegexBuilder::new(&pattern).size_limit(1 << 20).build();
                 Op::Matches(re.map_err(|e| format!("invalid regex: {e}"))?)
+            }
+            "in" if matches!(self.peek(), Some(Tok::List(_))) => {
+                let Some(Tok::List(name)) = self.next() else { unreachable!() };
+                if ty != Ty::Ip {
+                    return Err(format!("${name} is an IP list: it can only follow ip.src in"));
+                }
+                let set = self.lists.get(&name).cloned();
+                Op::InList(name, set)
             }
             "in" => {
                 self.expect("{")?;
@@ -352,8 +425,18 @@ impl Parser {
             "ip.geoip.continent" | "ip.src.continent" => Val::Continent,
             "ip.geoip.asnum" | "ip.src.asnum" => Val::Asn,
             "ip.geoip.as_org" => Val::AsOrg,
+            "fcf.ja4" | "cf.bot_management.ja4" => Val::Ja4,
             "fcf.threat_score" | "cf.threat_score" | "ip.threat_score" => Val::Threat,
+            "fcf.bot_score" | "cf.bot_management.score" => Val::BotScore,
             "ssl" => Val::Ssl,
+            "cf.tls_client_auth.cert_verified" | "fcf.client_cert_verified" => Val::CertVerified,
+            "cf.api_gateway.request_violates_schema" => Val::ApiSchemaViolation,
+            "cf.api_gateway.fallthrough_detected" => Val::ApiFallthrough,
+            "cf.waf.credential_check.password_leaked" => Val::PasswordLeaked,
+            "fcf.signed_url.valid" => Val::SignedUrlValid,
+            "fcf.signed_url.expired" => Val::SignedUrlExpired,
+            "fcf.bot.ai_crawler" => Val::AiCrawler,
+            "fcf.bot.ai_crawler.purpose" => Val::AiPurpose,
             _ => return Err(format!("unknown field '{word}'")),
         })
     }
@@ -431,8 +514,18 @@ impl Val {
             Val::Continent => V::S(Cow::Borrowed(&r.continent)),
             Val::Asn => V::I(r.asn),
             Val::Threat => V::I(r.threat),
+            Val::BotScore => V::I(r.bot_score),
             Val::AsOrg => V::S(Cow::Borrowed(&r.as_org)),
+            Val::Ja4 => V::S(Cow::Borrowed(&r.ja4)),
             Val::Ssl => V::B(r.ssl),
+            Val::CertVerified => V::B(r.client_cert_verified),
+            Val::ApiSchemaViolation => V::B(r.api_gateway.violates_schema),
+            Val::ApiFallthrough => V::B(r.api_gateway.fallthrough),
+            Val::PasswordLeaked => V::B(r.password_leaked),
+            Val::SignedUrlValid => V::B(r.signed_url.valid),
+            Val::SignedUrlExpired => V::B(r.signed_url.expired),
+            Val::AiCrawler => V::B(r.ai_crawler.is_some()),
+            Val::AiPurpose => V::S(Cow::Borrowed(r.ai_crawler.map(|c| c.purpose.name()).unwrap_or(""))),
             Val::Lower(v) => V::S(Cow::Owned(s(v).to_lowercase())),
             Val::Upper(v) => V::S(Cow::Owned(s(v).to_uppercase())),
             Val::UrlDecode(v) => V::S(Cow::Owned(url_decode(&s(v)))),
@@ -456,6 +549,7 @@ impl Node {
                     (Op::Eq(l), _) => lit_eq(&v, l),
                     (Op::Ne(l), _) => !lit_eq(&v, l),
                     (Op::In(ls), _) => ls.iter().any(|l| lit_eq(&v, l)),
+                    (Op::InList(_, set), V::Ip(Some(ip))) => set.as_ref().is_some_and(|s| s.contains(*ip)),
                     (Op::Contains(n), V::S(s)) => s.contains(n.as_str()),
                     (Op::Matches(re), V::S(s)) => re.is_match(s),
                     (Op::Lt(n), V::I(i)) => i < n,
@@ -469,8 +563,33 @@ impl Node {
     }
 }
 
+impl Node {
+    /// The IP lists this node names, in order, possibly more than once.
+    fn lists<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Node::And(a, b) | Node::Or(a, b) => {
+                a.lists(out);
+                b.lists(out);
+            }
+            Node::Not(a) => a.lists(out),
+            Node::Cmp(_, Op::InList(name, _)) => out.push(name),
+            Node::Cmp(..) | Node::Truthy(_) => {}
+        }
+    }
+}
+
 impl Expr {
+    /// Parse without IP lists: every `$name` is taken as naming no list, so
+    /// it matches no address. Good for checking what was written; the edge
+    /// compiles with [`Expr::parse_with`].
     pub fn parse(src: &str) -> Result<Expr, String> {
+        Expr::parse_with(src, &ListSets::new())
+    }
+
+    /// Parse, resolving `$name` against `lists` as they are now. A list that
+    /// changes later is not seen by this expression: the snapshot is built,
+    /// and its rules compiled, again then.
+    pub fn parse_with(src: &str, lists: &ListSets) -> Result<Expr, String> {
         if src.len() > 4096 {
             return Err("expression exceeds 4096 characters".into());
         }
@@ -478,7 +597,7 @@ impl Expr {
         if toks.is_empty() {
             return Ok(Expr(None));
         }
-        let mut p = Parser { toks, pos: 0 };
+        let mut p = Parser { toks, pos: 0, lists };
         let node = p.or()?;
         if p.pos != p.toks.len() {
             return Err(format!("unexpected token {:?}", p.toks[p.pos]));
@@ -488,6 +607,17 @@ impl Expr {
 
     pub fn matches(&self, r: &ReqInfo) -> bool {
         self.0.as_ref().is_none_or(|n| n.eval(r))
+    }
+
+    /// The names of the IP lists the expression uses, sorted, each once.
+    pub fn lists(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(n) = &self.0 {
+            n.lists(&mut out);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 
@@ -556,5 +686,192 @@ mod tests {
         ] {
             assert!(Expr::parse(bad).is_err(), "{bad} should fail");
         }
+    }
+
+    #[test]
+    fn the_bot_score_is_a_number_under_either_name() {
+        let at = |src: &str, score: i64| {
+            let e = Expr::parse(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            e.matches(&ReqInfo { bot_score: score, ..req() })
+        };
+        assert!(at("fcf.bot_score lt 30", 12));
+        assert!(!at("fcf.bot_score lt 30", 30));
+        assert!(at("cf.bot_management.score lt 30", 1));
+        assert!(!at("cf.bot_management.score lt 30", 99));
+        assert!(at("fcf.bot_score ge 30 and fcf.bot_score le 70", 50));
+        assert!(at("cf.bot_management.score in {1 2 3}", 2));
+        assert!(at(r#"fcf.bot_score lt 30 and not http.request.uri.path contains "/robots.txt""#, 5));
+        for bad in ["fcf.bot_score eq \"1\"", "fcf.bot_score contains \"1\"", "fcf.bot_score", "cf.bot_management.scores lt 30", "fcf.bot_score lt"] {
+            assert!(Expr::parse(bad).is_err(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn the_verified_client_certificate_is_a_boolean_under_either_name() {
+        let at = |src: &str, verified: bool| {
+            let e = Expr::parse(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            e.matches(&ReqInfo { client_cert_verified: verified, ..req() })
+        };
+        assert!(at("cf.tls_client_auth.cert_verified", true));
+        assert!(!at("cf.tls_client_auth.cert_verified", false));
+        assert!(at("not fcf.client_cert_verified", false));
+        assert!(at(r#"not cf.tls_client_auth.cert_verified and http.request.uri.path contains "/Admin""#, false));
+        assert!(!req().client_cert_verified, "unknown means not verified");
+        for bad in ["cf.tls_client_auth.cert_verified eq true", "cf.tls_client_auth.cert_verified eq \"1\"", "cf.tls_client_auth.cert_verified contains \"x\"", "cf.tls_client_auth.verified"] {
+            assert!(Expr::parse(bad).is_err(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn the_api_gateway_fields_are_booleans_of_what_api_shield_found() {
+        use crate::edge::apishield::Outcome;
+        let at = |src: &str, violates_schema: bool, fallthrough: bool| {
+            let e = Expr::parse(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            e.matches(&ReqInfo { api_gateway: Outcome { violates_schema, fallthrough, ..Default::default() }, ..req() })
+        };
+        assert!(at("cf.api_gateway.request_violates_schema", true, false));
+        assert!(!at("cf.api_gateway.request_violates_schema", false, true));
+        assert!(at("cf.api_gateway.fallthrough_detected", false, true));
+        assert!(at(r#"cf.api_gateway.fallthrough_detected and http.request.uri.path contains "/Admin""#, false, true));
+        assert!(at("not cf.api_gateway.request_violates_schema and not cf.api_gateway.fallthrough_detected", false, false));
+        assert_eq!(req().api_gateway, Outcome::default(), "a request API Shield did not look at is neither");
+        for bad in ["cf.api_gateway.request_violates_schema eq true", "cf.api_gateway.fallthrough_detected contains \"x\"", "cf.api_gateway.violates_schema", "cf.api_gateway"] {
+            assert!(Expr::parse(bad).is_err(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn the_leaked_password_field_is_a_boolean_and_its_neighbours_are_unknown() {
+        let at = |src: &str, password_leaked: bool| {
+            let e = Expr::parse(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            e.matches(&ReqInfo { password_leaked, ..req() })
+        };
+        assert!(at("cf.waf.credential_check.password_leaked", true));
+        assert!(!at("cf.waf.credential_check.password_leaked", false));
+        assert!(at("not cf.waf.credential_check.password_leaked", false));
+        assert!(at(r#"cf.waf.credential_check.password_leaked and http.request.uri.path contains "/Admin""#, true));
+        assert!(!req().password_leaked, "a request nobody checked is not leaked");
+        // fields fucf cannot compute are refused rather than always false
+        for bad in [
+            "cf.waf.credential_check.password_leaked eq true",
+            "cf.waf.credential_check.password_leaked contains \"x\"",
+            "cf.waf.credential_check.username_and_password_leaked",
+            "cf.waf.credential_check.username_leaked",
+            "cf.waf.credential_check.username_password_similar",
+            "cf.waf.credential_check",
+        ] {
+            assert!(Expr::parse(bad).is_err(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn the_signed_url_fields_are_booleans_of_what_the_signature_proved() {
+        use crate::edge::signedurl::Outcome;
+        let at = |src: &str, valid: bool, expired: bool| {
+            let e = Expr::parse(src).unwrap_or_else(|err| panic!("{src}: {err}"));
+            e.matches(&ReqInfo { signed_url: Outcome { valid, expired }, ..req() })
+        };
+        assert!(at("fcf.signed_url.valid", true, false));
+        assert!(!at("fcf.signed_url.valid", false, true));
+        assert!(at("fcf.signed_url.expired", false, true));
+        assert!(!at("fcf.signed_url.expired", false, false));
+        assert!(at(r#"not fcf.signed_url.valid and starts_with(http.request.uri.path, "/Admin")"#, false, false));
+        assert!(!at(r#"not fcf.signed_url.valid and starts_with(http.request.uri.path, "/Admin")"#, true, false));
+        assert_eq!(req().signed_url, Outcome::default(), "a request nobody checked is not signed");
+        for bad in ["fcf.signed_url.valid eq true", "fcf.signed_url.expired contains \"x\"", "fcf.signed_url", "fcf.signed_url.key"] {
+            assert!(Expr::parse(bad).is_err(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn the_ai_crawler_fields_say_whether_and_why_an_ai_crawler_asked() {
+        let at = |src: &str, ua: &str| {
+            let e = Expr::parse(src).unwrap_or_else(|err| panic!("{src}: {err}"));
+            e.matches(&ReqInfo { ai_crawler: crate::edge::aibots::detect(ua, 0, false), ..req() })
+        };
+        assert!(at("fcf.bot.ai_crawler", "Mozilla/5.0 (compatible; GPTBot/1.2)"));
+        assert!(!at("fcf.bot.ai_crawler", "Mozilla/5.0 (compatible; Googlebot/2.1)"));
+        assert!(at("not fcf.bot.ai_crawler", "Mozilla/5.0"));
+        assert!(at(r#"fcf.bot.ai_crawler.purpose eq "training""#, "CCBot/2.0"));
+        assert!(at(r#"fcf.bot.ai_crawler.purpose eq "assistant""#, "ChatGPT-User/1.0"));
+        assert!(at(r#"fcf.bot.ai_crawler.purpose in {"search" "assistant"}"#, "PerplexityBot/1.0"));
+        assert!(at(r#"fcf.bot.ai_crawler.purpose eq """#, "Mozilla/5.0"));
+        assert!(at(r#"fcf.bot.ai_crawler and not starts_with(http.request.uri.path, "/blog/")"#, "ClaudeBot/1.0"));
+        assert!(req().ai_crawler.is_none(), "a request nobody looked at is no crawler");
+        for bad in ["fcf.bot.ai_crawler eq true", "fcf.bot.ai_crawler contains \"x\"", "fcf.bot", "fcf.bot.ai_crawlers", "fcf.bot.ai_crawler.purpose", "fcf.bot.ai_crawler.purpose lt 3"] {
+            assert!(Expr::parse(bad).is_err(), "{bad} should fail");
+        }
+    }
+
+    /// Lists by name, each holding the given (normalized) items.
+    fn lists(of: &[(&str, &[&str])]) -> ListSets {
+        let list = |(name, items): &(&str, &[&str])| crate::lists::IpList {
+            id: name.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            items: items
+                .iter()
+                .map(|ip| crate::lists::ListItem { id: ip.to_string(), ip: ip.to_string(), comment: String::new(), created_on: String::new(), modified_on: String::new() })
+                .collect(),
+            created_on: String::new(),
+            modified_on: String::new(),
+            sync: Default::default(),
+        };
+        crate::lists::sets(&of.iter().map(list).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn ip_lists_are_named_with_a_dollar_and_resolved_when_compiled() {
+        let sets = lists(&[("office", &["203.0.113.0/24", "2001:db8::/48"]), ("empty", &[]), ("one", &["192.0.2.1"])]);
+        let at = |src: &str, ip: &str| {
+            let e = Expr::parse_with(src, &sets).unwrap_or_else(|e| panic!("{src}: {e}"));
+            e.matches(&ReqInfo { ip: Some(ip.parse().unwrap()), ..req() })
+        };
+        assert!(at("ip.src in $office", "203.0.113.23"));
+        assert!(at("ip.src in $office", "2001:db8::ffff:1"));
+        assert!(at("ip.src in $office", "::ffff:203.0.113.99"));
+        assert!(!at("ip.src in $office", "192.0.2.1"));
+        assert!(!at("ip.src in $office", "2001:db8:1::1"));
+        assert!(at("ip.src in $one", "192.0.2.1") && !at("ip.src in $one", "192.0.2.2"));
+        assert!(!at("ip.src in $empty", "192.0.2.1"));
+        assert!(!at("ip.src in $nowhere", "192.0.2.1"), "a name with no list matches no address");
+        assert!(at("not ip.src in $nowhere", "192.0.2.1"));
+        assert!(at(r#"(ip.src in $one or ip.src in $office) and http.host eq "www.example.com""#, "203.0.113.1"));
+        assert!(at("!(ip.src in $office)", "198.51.100.1"));
+        assert!(at("ip.src in $office && ip.src in {203.0.113.0/25}", "203.0.113.9"), "sets written out still work beside lists");
+        let no_ip = ReqInfo { ip: None, ..req() };
+        assert!(!Expr::parse_with("ip.src in $office", &sets).unwrap().matches(&no_ip), "no address, no match");
+
+        // parsed without lists, the same expression names the list and matches nothing
+        let bare = Expr::parse("ip.src in $office or ip.src in $one and ip.src in $office").unwrap();
+        assert_eq!(bare.lists(), ["office", "one"]);
+        assert!(!bare.matches(&ReqInfo { ip: Some("203.0.113.23".parse().unwrap()), ..req() }));
+        assert!(Expr::parse(r#"http.request.uri.path contains "$office""#).unwrap().lists().is_empty(), "a string is not a list");
+        assert!(Expr::parse("").unwrap().lists().is_empty());
+    }
+
+    #[test]
+    fn ip_lists_go_with_ip_src_in_only() {
+        for bad in [
+            "ip.src in $Office",
+            "ip.src in $",
+            "ip.src in $office-2",
+            "ip.src in $office.x",
+            "ip.src in {$office}",
+            "ip.src eq $office",
+            "ip.src ne $office",
+            r#"http.host in $office"#,
+            "ip.geoip.asnum in $office",
+            "$office",
+            "ip.src in $office $one",
+            &format!("ip.src in ${}", "x".repeat(crate::lists::MAX_NAME + 1)),
+        ] {
+            assert!(Expr::parse(bad).is_err(), "{bad} should fail");
+        }
+        let e = Expr::parse("ip.src in $Office").unwrap_err();
+        assert!(e.contains("lowercase"), "{e}");
+        let e = Expr::parse("http.host in $office").unwrap_err();
+        assert!(e.contains("ip.src"), "{e}");
+        assert!(Expr::parse(&format!("ip.src in ${}", "x".repeat(crate::lists::MAX_NAME))).is_ok());
     }
 }

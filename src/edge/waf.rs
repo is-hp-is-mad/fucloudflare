@@ -25,7 +25,7 @@ pub struct Event {
     pub ray_id: String,
     pub occurred_at: String,
     pub zone_id: String,
-    /// `firewall`, `ratelimit`, `managed` or `security_level`.
+    /// `firewall`, `api_shield`, `ai_bots`, `ratelimit`, `managed` or `security_level`.
     pub source: String,
     pub rule_id: String,
     pub description: String,
@@ -53,6 +53,9 @@ pub struct Event {
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
     Pass,
+    /// A firewall `skip` rule matched: everything after it is skipped, the
+    /// security level, rate limits, managed rules and the waiting room.
+    Skipped,
     Block { rule_id: String },
     RateLimited { retry_after: u64 },
     /// The human check (see `super::challenge`); `click`: it always asks for a click.
@@ -156,9 +159,23 @@ pub fn managed_match(info: &ReqInfo, body: Option<&[u8]>) -> Option<(&'static st
 
 struct Counter {
     window_start: Instant,
+    /// When the window started (unix seconds): the other nodes are told when it ends.
+    started: u64,
     count: u32,
     blocked_until: Option<Instant>,
 }
+
+/// A client over a rate limit, as the nodes tell each other: the rule, what
+/// the client is counted under, and until when (unix seconds).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Block {
+    pub rule: String,
+    pub key: String,
+    pub until: u64,
+}
+
+/// Blocks shorter than this are over before another node hears of them.
+const SHARED_BLOCK_SECS: u64 = 10;
 
 #[derive(Default)]
 struct Journal {
@@ -174,9 +191,13 @@ pub struct Waf {
     reporting: AtomicBool,
     /// `accelerate` mode: keep only the outbox, skipping 5,000-event journal in RAM.
     outbox_only: AtomicBool,
-    counters: Mutex<HashMap<(String, IpAddr), Counter>>,
+    counters: Mutex<HashMap<(String, String), Counter>>,
+    /// Clients put over a limit here, not yet told to the other nodes.
+    blocks_out: Mutex<Vec<Block>>,
     /// When an origin error was last logged, per (zone, host, status).
     origin_logged: Mutex<HashMap<(String, String, u16), u64>>,
+    /// The rate limit counts of the other nodes, and the hottest here for them.
+    fleet: super::fleetrate::FleetRate,
     key: hmac::Key,
 }
 
@@ -209,7 +230,9 @@ impl Waf {
             reporting: AtomicBool::new(false),
             outbox_only: AtomicBool::new(false),
             counters: Mutex::default(),
+            blocks_out: Mutex::default(),
             origin_logged: Mutex::default(),
+            fleet: Default::default(),
             key,
         }
     }
@@ -419,12 +442,78 @@ impl Waf {
             })
     }
 
-    // ---- rate limiting (fixed window per rule and client IP) ----
+    // ---- rate limiting (fixed window per rule and client) ----
 
-    /// Count one request; `Some(retry_after_secs)` when over the limit.
-    fn count(&self, rule_id: &str, ip: IpAddr, threshold: u32, period: u32, timeout: u32) -> Option<u64> {
+    /// Is the client over the limit of a rule already (this request not counted)?
+    fn limited(&self, rule_id: &str, key: &str) -> Option<u64> {
         let now = Instant::now();
-        let period = Duration::from_secs(period as u64);
+        let until = self.counters.lock().unwrap().get(&(rule_id.to_string(), key.to_string()))?.blocked_until?;
+        (until > now).then(|| (until - now).as_secs().max(1))
+    }
+
+    /// The answer to a request had this status: counted for the rate limits
+    /// that count answers by their status (`status_codes`). The client that
+    /// goes over such a limit is stopped from its next request on.
+    pub fn answered(&self, zone: &ZoneSnap, info: &ReqInfo, status: u16, ray: &str) {
+        let Some(ip) = info.ip else { return };
+        for (rule, expr) in zone.rate_limits.iter().filter(|(r, _)| r.status_codes.contains(&status)) {
+            if !expr.matches(info) {
+                continue;
+            }
+            let key = rule.key(info, ip);
+            let was = self.limited(&rule.meta.id, &key).is_some();
+            if self.count(&rule.meta.id, &key, rule.threshold, rule.period, rule.mitigation_timeout).is_some() && !was {
+                self.log(zone, info, ray, "ratelimit", (rule.meta.id.as_str(), rule.description.as_str()), &rule.action);
+            }
+        }
+    }
+
+    /// The clients this node put over a rate limit since the last call, for the other nodes.
+    pub fn take_blocks(&self) -> Vec<Block> {
+        std::mem::take(&mut *self.blocks_out.lock().unwrap())
+    }
+
+    /// Clients another node put over a rate limit are over it here as well.
+    pub fn absorb_blocks(&self, blocks: &[Block]) {
+        let (now, unix) = (Instant::now(), super::stats::now_secs());
+        let mut counters = self.counters.lock().unwrap();
+        for block in blocks {
+            let left = block.until.saturating_sub(unix).min(86400);
+            if left == 0 || counters.len() > 100_000 {
+                continue;
+            }
+            let until = now + Duration::from_secs(left);
+            let c = counters.entry((block.rule.clone(), block.key.clone())).or_insert(Counter { window_start: now, started: unix, count: 0, blocked_until: None });
+            if c.blocked_until.is_none_or(|have| have < until) {
+                c.blocked_until = Some(until);
+            }
+        }
+    }
+
+    /// The hottest rate limit counts of this node, for its next report (see super::fleetrate).
+    pub fn rate_report(&self) -> Vec<super::fleetrate::RateCount> {
+        self.fleet.report(super::stats::now_secs())
+    }
+
+    /// The rate limit counts another node reported: weighed in here from now on.
+    pub fn absorb_rate(&self, me: &str, node: &str, counts: &[super::fleetrate::RateCount]) {
+        self.fleet.absorb(me, node, counts, super::stats::now_secs());
+    }
+
+    /// What the other nodes counted for (rule, key), for the tests of the reports.
+    #[cfg(test)]
+    pub fn remote_rate(&self, rule: &str, key: &str) -> u64 {
+        self.fleet.remote(rule, key, super::stats::now_secs())
+    }
+
+    /// Count one request; `Some(retry_after_secs)` when over the limit, by
+    /// this node's count and a share of the other nodes' (see super::fleetrate).
+    fn count(&self, rule_id: &str, key: &str, threshold: u32, period: u32, timeout: u32) -> Option<u64> {
+        let (now, unix) = (Instant::now(), super::stats::now_secs());
+        // read before the counters are locked: the view is never locked while they are
+        let remote = self.fleet.remote(rule_id, key, unix);
+        let period_secs = u64::from(period);
+        let period = Duration::from_secs(period_secs);
         let mut counters = self.counters.lock().unwrap();
         if counters.len() > 100_000 {
             counters.retain(|_, c| c.blocked_until.is_some_and(|b| b > now) || now - c.window_start < period);
@@ -437,26 +526,37 @@ impl Waf {
             }
         }
         let c = counters
-            .entry((rule_id.to_string(), ip))
-            .or_insert(Counter { window_start: now, count: 0, blocked_until: None });
+            .entry((rule_id.to_string(), key.to_string()))
+            .or_insert(Counter { window_start: now, started: unix, count: 0, blocked_until: None });
         if let Some(until) = c.blocked_until {
             if until > now {
                 return Some((until - now).as_secs().max(1));
             }
-            *c = Counter { window_start: now, count: 0, blocked_until: None };
+            *c = Counter { window_start: now, started: unix, count: 0, blocked_until: None };
         }
         if now - c.window_start >= period {
             c.window_start = now;
+            c.started = unix;
             c.count = 0;
         }
         c.count += 1;
-        if c.count <= threshold {
+        if self.reporting.load(Ordering::Relaxed) && super::fleetrate::worth_reporting(c.count, threshold) {
+            self.fleet.note(rule_id, key, c.count, c.started.saturating_add(period_secs), unix);
+        }
+        if !super::fleetrate::over(c.count, remote, threshold) {
             return None;
         }
         let window_end = c.window_start + period;
         let until = if timeout > 0 { now + Duration::from_secs(timeout as u64) } else { window_end };
         c.blocked_until = Some(until);
-        Some((until - now).as_secs().max(1))
+        let secs = (until - now).as_secs();
+        if secs >= SHARED_BLOCK_SECS && self.reporting.load(Ordering::Relaxed) {
+            let mut out = self.blocks_out.lock().unwrap();
+            if out.len() < MAX_OUTBOX {
+                out.push(Block { rule: rule_id.to_string(), key: key.to_string(), until: super::stats::now_secs() + secs });
+            }
+        }
+        Some(secs.max(1))
     }
 
     /// Run all security phases for one request.
@@ -470,7 +570,7 @@ impl Waf {
             match rule.action.as_str() {
                 "skip" => {
                     self.log(zone, info, ray, "firewall", ident, "skip");
-                    return Verdict::Pass;
+                    return Verdict::Skipped;
                 }
                 "log" => self.log(zone, info, ray, "firewall", ident, "log"),
                 "js_challenge" | "managed_challenge" => {
@@ -487,6 +587,23 @@ impl Waf {
                     return Verdict::Block { rule_id: rule.meta.id.clone() };
                 }
             }
+        }
+
+        // 1b. API Shield's own actions (crate::edge::apishield), after the
+        // custom rules so that one of them can skip or act on the fields first
+        if let Some((rule_id, what, action)) = super::apishield::mitigation(&zone.zone.settings, info) {
+            self.log(zone, info, ray, "api_shield", (rule_id, &what), action);
+            if action == "block" {
+                return Verdict::Block { rule_id: rule_id.to_string() };
+            }
+        }
+
+        // 1c. AI crawlers (crate::edge::aibots), when the zone blocks them; a
+        // `skip` rule above lets one in
+        if let Some(crawler) = super::aibots::mitigation(&zone.zone.settings, info) {
+            let what = format!("AI crawler {} ({}, {})", crawler.token, crawler.operator, crawler.purpose.name());
+            self.log(zone, info, ray, "ai_bots", (crawler.token, &what), "block");
+            return Verdict::Block { rule_id: "ai_bots".to_string() };
         }
 
         // 2. the security level: by the threat score of the visitor's address
@@ -511,9 +628,13 @@ impl Waf {
                 if !expr.matches(info) {
                     continue;
                 }
-                if let Some(retry_after) =
-                    self.count(&rule.meta.id, ip, rule.threshold, rule.period, rule.mitigation_timeout)
-                {
+                let key = rule.key(info, ip);
+                // a rule that counts answers by their status counts once the answer is there (see `answered`)
+                let over = match rule.status_codes.is_empty() {
+                    true => self.count(&rule.meta.id, &key, rule.threshold, rule.period, rule.mitigation_timeout),
+                    false => self.limited(&rule.meta.id, &key),
+                };
+                if let Some(retry_after) = over {
                     let ident = (rule.meta.id.as_str(), rule.description.as_str());
                     self.log(zone, info, ray, "ratelimit", ident, &rule.action);
                     if rule.action == "block" {
@@ -603,17 +724,76 @@ mod tests {
     }
 
     #[test]
+    fn a_client_over_a_limit_on_one_node_is_over_it_on_the_others() {
+        let (here, there) = (Waf::new(), Waf::new());
+        here.set_reporting();
+        (0..4).for_each(|_| {
+            here.count("r", "k", 3, 60, 120);
+        });
+        let blocks = here.take_blocks();
+        assert_eq!((blocks.len(), blocks[0].rule.as_str(), blocks[0].key.as_str()), (1, "r", "k"));
+        assert!(here.take_blocks().is_empty() && there.limited("r", "k").is_none());
+        there.absorb_blocks(&blocks);
+        assert!(there.limited("r", "k").is_some() && there.limited("r", "other").is_none());
+        // one that is over already says nothing
+        there.absorb_blocks(&[Block { rule: "r".into(), key: "late".into(), until: 1 }]);
+        assert!(there.limited("r", "late").is_none());
+    }
+
+    #[test]
+    fn a_client_spread_over_the_nodes_is_held_back_by_their_counts_together() {
+        let (here, there, quiet) = (Waf::new(), Waf::new(), Waf::new());
+        here.set_reporting();
+        // limit 10: 5 is not past half and is not told, 6 is
+        (0..5).for_each(|_| assert_eq!(here.count("r", "k", 10, 60, 0), None));
+        assert!(here.rate_report().is_empty());
+        assert_eq!(here.count("r", "k", 10, 60, 0), None);
+        let told = here.rate_report();
+        assert_eq!((told.len(), told[0].rule.as_str(), told[0].key.as_str(), told[0].count), (1, "r", "k", 6));
+        let left = told[0].until.saturating_sub(super::super::stats::now_secs());
+        assert!((59..=60).contains(&left), "the window it was counted in ends in a minute: {left}");
+        // a node that does not report keeps no hot counts
+        (0..8).for_each(|_| {
+            quiet.count("r", "k", 10, 60, 0);
+        });
+        assert!(quiet.rate_report().is_empty());
+        // there, 6 elsewhere weigh 3: the 8th request is the 11th
+        there.absorb_rate("there", "here", &told);
+        (0..7).for_each(|_| assert_eq!(there.count("r", "k", 10, 60, 0), None));
+        assert!(there.count("r", "k", 10, 60, 0).is_some());
+        // the same report again adds nothing; other keys and rules are not touched
+        there.absorb_rate("there", "here", &told);
+        assert_eq!(there.count("r", "other", 10, 60, 0), None);
+        assert_eq!(there.count("r2", "k", 10, 60, 0), None);
+        // its own counts, back from a peer, are not counted twice
+        here.absorb_rate("here", "here", &told);
+        (0..4).for_each(|_| assert_eq!(here.count("r", "k", 10, 60, 0), None));
+        assert!(here.count("r", "k", 10, 60, 0).is_some(), "the 11th of its own");
+    }
+
+    #[test]
+    fn clients_are_told_apart_by_what_the_rule_names() {
+        let rule: crate::items::RateLimit =
+            serde_json::from_value(serde_json::json!({ "threshold": 1, "period": 1, "characteristics": ["ip", "header:x-api-key", "cookie:Sid"], "status_codes": ["401", 403] })).unwrap();
+        let info = ReqInfo { headers: vec![("x-api-key".into(), "abc".into()), ("cookie".into(), "a=1; Sid=xyz".into())], ..Default::default() };
+        assert_eq!(rule.key(&info, "198.51.100.7".parse().unwrap()), "198.51.100.7\u{1f}abc\u{1f}xyz");
+        assert_eq!(rule.status_codes, [401, 403]);
+        let plain: crate::items::RateLimit = serde_json::from_value(serde_json::json!({ "threshold": 1, "period": 1 })).unwrap();
+        assert_eq!(plain.key(&info, "198.51.100.7".parse().unwrap()), "198.51.100.7");
+    }
+
+    #[test]
     fn rate_limit_window() {
         let waf = Waf::new();
         let ip: IpAddr = "198.51.100.7".parse().unwrap();
         for _ in 0..3 {
-            assert_eq!(waf.count("r", ip, 3, 60, 0), None);
+            assert_eq!(waf.count("r", &ip.to_string(), 3, 60, 0), None);
         }
-        assert!(waf.count("r", ip, 3, 60, 0).is_some());
-        assert!(waf.count("r", ip, 3, 60, 0).is_some());
+        assert!(waf.count("r", &ip.to_string(), 3, 60, 0).is_some());
+        assert!(waf.count("r", &ip.to_string(), 3, 60, 0).is_some());
         // other clients and other rules are unaffected
-        assert_eq!(waf.count("r", "198.51.100.8".parse().unwrap(), 3, 60, 0), None);
-        assert_eq!(waf.count("r2", ip, 3, 60, 0), None);
+        assert_eq!(waf.count("r", "198.51.100.8", 3, 60, 0), None);
+        assert_eq!(waf.count("r2", &ip.to_string(), 3, 60, 0), None);
     }
 
     #[test]

@@ -61,6 +61,21 @@ pub enum Area {
     EmailRouting,
     Spectrum,
     Analytics,
+    /// The request log (visitor addresses included) and its push jobs.
+    Logs,
+    /// Waiting rooms (crate::edge::waiting): they decide who reaches the origin.
+    WaitingRooms,
+    /// API Shield (crate::edge::apishield): the API inventory and what the
+    /// edge does with requests that break it.
+    ApiGateway,
+    /// Page Shield (crate::edge::pageshield): the policy sent with the zone's pages and the scripts they load.
+    PageShield,
+    /// Web Analytics (crate::edge::webanalytics): whether the zone's pages
+    /// carry the beacon, and the page views it counted.
+    WebAnalytics,
+    /// Snippets (crate::workers::snippets): scripts of the zone that change
+    /// its requests and responses, with no bindings of the account.
+    Snippets,
     WorkersScripts,
     WorkersKv,
     D1,
@@ -68,13 +83,24 @@ pub enum Area {
     AccountAnalytics,
     AuditLogs,
     Backup,
+    Notifications,
     Tokens,
+    /// IP lists (crate::lists): kept for the whole account, used by the
+    /// rules of any zone.
+    Lists,
+    /// The human-check widgets that sites embed (crate::edge::widget), kept
+    /// for the whole account like Cloudflare's Turnstile sites.
+    Turnstile,
+    /// The databases Workers are bound to (crate::workers::hyperdrive).
+    Hyperdrive,
 }
 
 impl Area {
     fn scope(self) -> Scope {
         match self {
-            Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::Fleet | Area::AccountAnalytics | Area::AuditLogs | Area::Backup => Scope::Account,
+            Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::Fleet | Area::AccountAnalytics | Area::AuditLogs | Area::Backup | Area::Lists | Area::Notifications | Area::Turnstile | Area::Hyperdrive => {
+                Scope::Account
+            }
             Area::Tokens => Scope::User,
             _ => Scope::Zone,
         }
@@ -103,27 +129,39 @@ groups! {
     "82e64a83756745bbbb1c9c2701bf816b" "DNS Read" Dns false "Read DNS records";
     "4755a26eedb94da69e1066d98aa820be" "DNS Write" Dns true "Change DNS records: proxying and per-record origin (port, SNI, Host, node) included";
     "e17beae8b8cb423a99b1730f21238bed" "Cache Purge" CachePurge true "Purge the cache";
-    "4ec32dfcb35641c5bb32d5ef1ab963b4" "Firewall Services Read" Firewall false "Read firewall rules, rate limits and security events";
-    "43137f8d07884d3198dc0ee77ca6e79b" "Firewall Services Write" Firewall true "Change firewall rules (human check included) and rate limits";
-    "7b7216b327b04b8fbc8f524e1f9b7531" "SSL and Certificates Read" Ssl false "Read certificate packs and custom certificates";
-    "c03055bc037c4ea9afb9a9f104b7b721" "SSL and Certificates Write" Ssl true "Order, retry and upload certificates";
+    "4ec32dfcb35641c5bb32d5ef1ab963b4" "Firewall Services Read" Firewall false "Read firewall rules, rate limits, security events, leaked credential checks and signed URL keys (never their secrets)";
+    "43137f8d07884d3198dc0ee77ca6e79b" "Firewall Services Write" Firewall true "Change firewall rules (human check included), rate limits, leaked credential checks and signed URL keys";
+    "7b7216b327b04b8fbc8f524e1f9b7531" "SSL and Certificates Read" Ssl false "Read certificate packs, custom certificates and custom hostnames";
+    "c03055bc037c4ea9afb9a9f104b7b721" "SSL and Certificates Write" Ssl true "Order, retry and upload certificates; add custom hostnames";
     "a6b3a2d2b9f04d7f8ad2f54b7b5bd1a1" "Origin Rules Read" OriginRules false "Read origin rules";
     "b7c4b3e3cae14e8f9be3e65c8c6ce2b2" "Origin Rules Write" OriginRules true "Change origin rules";
     "c8d5c4f4dbf2408fa0f4f76d9d7df3c3" "Dynamic Redirect Read" RedirectRules false "Read redirect rules";
     "d9e6d5a5ec034190b1a5a87eae8e04d4" "Dynamic Redirect Write" RedirectRules true "Change redirect rules";
-    "eaf7e6b6fd14420ac2b6b98fbf9f15e5" "Transform Rules Read" TransformRules false "Read transform rules";
-    "fb08f7c70e25431bd3c7ca90a0a026f6" "Transform Rules Write" TransformRules true "Change transform rules";
+    "eaf7e6b6fd14420ac2b6b98fbf9f15e5" "Transform Rules Read" TransformRules false "Read transform rules and Managed Transforms";
+    "fb08f7c70e25431bd3c7ca90a0a026f6" "Transform Rules Write" TransformRules true "Change transform rules and Managed Transforms";
     "0c1908d81f3644209ed8db01b1b13707" "Cache Rules Read" CacheRules false "Read cache rules";
     "1d2a19e92047455aaf9ec12c2c24818a" "Cache Rules Write" CacheRules true "Change cache rules";
     "2e3b2afa3158466bb0afd23d3d35592b" "Workers Routes Read" WorkersRoutes false "Read Workers routes";
     "28f4b596e7d643029c524985477ae49a" "Workers Routes Write" WorkersRoutes true "Change Workers routes";
     "5272e56105d04b5897466995b9bd4643" "Email Routing Rules Read" EmailRouting false "Read e-mail routing";
-    "79b3ec0d10ce4148a8f8bdc0cc5f97f2" "Email Routing Rules Write" EmailRouting true "Change e-mail routing rules";
+    "79b3ec0d10ce4148a8f8bdc0cc5f97f2" "Email Routing Rules Write" EmailRouting true "Change e-mail routing rules and the DKIM key";
     "3f4c3d0b2a6947a3b0c5d1e2f3a4b5c6" "Zone Spectrum Read" Spectrum false "Read Spectrum applications";
     "4a5d4e1c3b7a48b4c1d6e2f3a4b5c6d7" "Zone Spectrum Write" Spectrum true "Change Spectrum applications";
     "9c88f9c5bce24ce7af9a958ba9c504db" "Analytics Read" Analytics false "Read zone analytics";
-    "1a71c399035b4950a1bd1466bbe4f420" "Workers Scripts Read" WorkersScripts false "Read Workers scripts and their settings";
-    "e086da7e2179491d91ee5f35b3ca210a" "Workers Scripts Write" WorkersScripts true "Upload, configure, run and delete Workers scripts";
+    "26b532d014a248b19255e21c73660d14" "Logs Read" Logs false "Read the request log (visitor addresses included) and the log push jobs";
+    "ddf5587f37134125868a20ce6a3f1420" "Logs Write" Logs true "Change the jobs that push the request log to another server";
+    "a4ea74d0fb8545a0a16b1c15e6429a26" "Waiting Rooms Read" WaitingRooms false "Read waiting rooms";
+    "f67470076141448daf90b83b8aeb1a3d" "Waiting Rooms Write" WaitingRooms true "Change waiting rooms, which decide who reaches the origin";
+    "45c4f56798224e3f9ba6d7ca4c24ca5e" "API Gateway Read" ApiGateway false "Read the API operations of API Shield and its settings";
+    "14528d5b247140e38a5be7baccbe95dd" "API Gateway Write" ApiGateway true "Change the API operations of API Shield (OpenAPI uploads included) and what it blocks";
+    "4c2a9f0e81d54b6fa3e07c19d2b8e655" "Page Shield Read" PageShield false "Read Page Shield settings and the scripts the zone's pages load";
+    "9e5b3d71c0a2486f8b14d6e2a7c39f08" "Page Shield Write" PageShield true "Change Page Shield: the content security policy sent with the zone's pages";
+    "5d0c8e3a71f24b6c9a1e7f2b4c6d8e01" "Web Analytics Read" WebAnalytics false "Read the Web Analytics setting and the page views the zone's pages counted";
+    "b2e7a4c90d3f4e15a8c6b1d7e9f02a34" "Web Analytics Write" WebAnalytics true "Turn Web Analytics on or off: the beacon script in the zone's pages";
+    "c5d3bf2a008a439484cf16a1244f10ac" "Snippets Read" Snippets false "Read the zone's snippets and their scripts";
+    "aefc4bc8697e43288797c7ba3d5684f2" "Snippets Write" Snippets true "Change the zone's snippets: scripts that change its requests' headers and URLs and its responses' headers";
+    "1a71c399035b4950a1bd1466bbe4f420" "Workers Scripts Read" WorkersScripts false "Read Workers scripts, their settings and workflows";
+    "e086da7e2179491d91ee5f35b3ca210a" "Workers Scripts Write" WorkersScripts true "Upload, configure, run and delete Workers scripts and workflows";
     "8b47d2786a534c08a1f94ee8f9f599ef" "Workers KV Storage Read" WorkersKv false "Read Workers KV namespaces and values";
     "f7f0eda5697f475c90846e879bab8666" "Workers KV Storage Write" WorkersKv true "Change Workers KV namespaces and values";
     "192192df92ee43ac90f2aeeffce67e35" "D1 Read" D1 false "Read D1 databases";
@@ -133,6 +171,14 @@ groups! {
     "b89a480218d04ceb98b4fe57ca29dc1f" "Account Analytics Read" AccountAnalytics false "Read account-wide analytics";
     "b05b28e839c54467a7d6cba5d3abb5a3" "Audit Logs Read" AuditLogs false "Read the audit log";
     "7d8e7f405b0d4be7f4a9b5c6d7e8f9a0" "Backup Read" Backup false "Download a full backup (everything, secrets included: guard the token)";
+    "1ac9ee17d4e442a0ad48b35521db27f3" "Account Filter Lists Read" Lists false "Read IP lists and their items";
+    "9766e73b0e034208a4262fa492b80b2a" "Account Filter Lists Write" Lists true "Change IP lists and their items (the rules that use a list follow it)";
+    "88f2d624e0de496d81a02bd4776852a1" "Notifications Read" Notifications false "Read alert channels (secrets masked) and the alerts that fire";
+    "8b36fa19ef584f57aa26509f91963eb5" "Notifications Write" Notifications true "Change alert channels and send test messages";
+    "7fcfc7f29e92439b935403501f842172" "Turnstile Sites Read" Turnstile false "Read the human-check widgets (never their secrets)";
+    "3c07d4b298994a9397d3f2df9c6efe4e" "Turnstile Sites Write" Turnstile true "Create, change and delete human-check widgets and rotate their secrets";
+    "2b9e0f5c7d184a6e93c1a4f8d6e07b52" "Hyperdrive Read" Hyperdrive false "Read Hyperdrive configs (never their database passwords)";
+    "e4d71a3c95b2406f8c0e2b9a7f13d6c8" "Hyperdrive Write" Hyperdrive true "Create, change and delete Hyperdrive configs, the databases Workers are bound to";
     "0cc3a61731504c89b99ec1be78b77aa0" "API Tokens Read" Tokens false "List your API tokens";
     "686d18d5ac6c441c867cbf6771e58a0a" "API Tokens Write" Tokens true "Create, change, roll and delete your API tokens";
 }
@@ -172,28 +218,43 @@ pub fn need(path: &str) -> Need {
         ["zones", z, first, ..] => {
             let area = match *first {
                 "dns_records" => Area::Dns,
-                "settings" | "dnssec" => Area::ZoneSettings,
+                // `cache`: `/cache/cache_reserve`, a zone setting under Cloudflare's own path
+                "settings" | "dnssec" | "cache" | "bot_management" => Area::ZoneSettings,
                 "purge_cache" => Area::CachePurge,
-                "firewall" | "rate_limits" | "security" => Area::Firewall,
-                "ssl" | "custom_certificates" => Area::Ssl,
+                "firewall" | "rate_limits" | "security" | "leaked-credential-checks" | "signed_urls" => Area::Firewall,
+                "ssl" | "custom_certificates" | "custom_hostnames" | "origin_ca" => Area::Ssl,
                 "origin_rules" => Area::OriginRules,
                 "redirect_rules" => Area::RedirectRules,
-                "transform_rules" => Area::TransformRules,
+                "transform_rules" | "managed_headers" => Area::TransformRules,
                 "cache_rules" => Area::CacheRules,
+                "rulesets" => crate::rulesets::area(z, &segs[3..]),
                 "workers" => Area::WorkersRoutes,
                 "email" => Area::EmailRouting,
                 "spectrum" => Area::Spectrum,
-                "analytics" => Area::Analytics,
+                "analytics" | "origins" | "dns_analytics" => Area::Analytics,
+                "logs" | "logpush" => Area::Logs,
+                "waiting_rooms" => Area::WaitingRooms,
+                "api_gateway" => Area::ApiGateway,
+                "page_shield" => Area::PageShield,
+                "web_analytics" => Area::WebAnalytics,
+                "snippets" => Area::Snippets,
                 _ => return Need::Closed,
             };
             Need::Zone(area, Some(z.to_string()))
         }
         ["workers", ..] => Need::Account(Area::WorkersScripts),
+        // workflows run Workers scripts, so Cloudflare files them with these
+        ["workflows", ..] => Need::Account(Area::WorkersScripts),
         ["kv", ..] => Need::Account(Area::WorkersKv),
         ["d1", ..] => Need::Account(Area::D1),
         ["audit", ..] => Need::Account(Area::AuditLogs),
         ["backup"] => Need::Account(Area::Backup),
+        ["alerts", ..] => Need::Account(Area::Notifications),
         ["analytics", ..] => Need::Account(Area::AccountAnalytics),
+        ["analytics_engine", "sql" | "status"] => Need::Account(Area::AccountAnalytics),
+        ["rules", "lists", ..] => Need::Account(Area::Lists),
+        ["challenges", "widgets", ..] => Need::Account(Area::Turnstile),
+        ["hyperdrive", "configs", ..] => Need::Account(Area::Hyperdrive),
         ["fleet", ..] | ["nodes", ..] | ["steering", ..] | ["proxy", ..] | ["system", ..] | ["releases", ..] | ["warp", ..] | ["email", "status"] => {
             Need::Account(Area::Fleet)
         }
@@ -384,7 +445,9 @@ impl Grant {
 
     /// May the token make this request (the owner's role is checked besides)?
     pub fn allows(&self, method: &str, path: &str, user_id: &str) -> bool {
-        let write = !matches!(method, "GET" | "HEAD");
+        // an Analytics Engine query is a read sent as a POST, as at Cloudflare
+        let read_by_post = method == "POST" && path.trim_matches('/') == "analytics_engine/sql";
+        let write = !matches!(method, "GET" | "HEAD") && !read_by_post;
         match need(path) {
             Need::Open => true,
             Need::Closed => false,
@@ -427,12 +490,70 @@ mod tests {
         assert!(GROUPS.iter().all(|g| g.id.len() == 32 && g.id.bytes().all(|b| b.is_ascii_hexdigit())));
         assert_eq!(need("/zones/z1/dns_records/r1"), Need::Zone(Area::Dns, Some("z1".into())));
         assert_eq!(need("/zones/z1/purge_cache"), Need::Zone(Area::CachePurge, Some("z1".into())));
+        assert_eq!(need("/zones/z1/cache/cache_reserve"), Need::Zone(Area::ZoneSettings, Some("z1".into())), "a zone setting at Cloudflare's own path");
         assert_eq!(need("/kv/namespaces"), Need::Account(Area::WorkersKv));
         assert_eq!(need("/account/password"), Need::Closed);
         assert_eq!(need("/users"), Need::Closed);
         assert_eq!(need("/replication/sync"), Need::Closed);
         assert_eq!(need("/user/tokens/verify"), Need::Open);
         assert_eq!(need("/zones/z1/whatever"), Need::Closed);
+        assert_eq!(need("/zones/z1/rulesets"), Need::Zone(Area::Firewall, Some("z1".into())));
+        assert_eq!(need("/alerts/channels/c1/test"), Need::Account(Area::Notifications));
+        assert_eq!(need("/alerts/active"), Need::Account(Area::Notifications));
+        assert_eq!(need("/challenges/widgets"), Need::Account(Area::Turnstile));
+        assert_eq!(need("/challenges/widgets/k1/rotate_secret"), Need::Account(Area::Turnstile));
+        assert_eq!(need("/challenges"), Need::Closed);
+        assert_eq!(need("/workflows"), Need::Account(Area::WorkersScripts));
+        assert_eq!(need("/workflows/orders/instances/i1/status"), Need::Account(Area::WorkersScripts));
+        assert_eq!(
+            need("/zones/z1/rulesets/phases/http_request_cache_settings/entrypoint"),
+            Need::Zone(Area::CacheRules, Some("z1".into()))
+        );
+        assert_eq!(need("/zones/z1/logs/requests"), Need::Zone(Area::Logs, Some("z1".into())));
+        assert_eq!(need("/zones/z1/logpush/jobs/j1"), Need::Zone(Area::Logs, Some("z1".into())));
+        assert_eq!(need("/logpush/jobs"), Need::Closed);
+        assert_eq!(need("/zones/z1/waiting_rooms"), Need::Zone(Area::WaitingRooms, Some("z1".into())));
+        assert_eq!(need("/zones/z1/waiting_rooms/w1"), Need::Zone(Area::WaitingRooms, Some("z1".into())));
+        assert_eq!(need("/zones/z1/page_shield"), Need::Zone(Area::PageShield, Some("z1".into())));
+        assert_eq!(need("/zones/z1/managed_headers"), Need::Zone(Area::TransformRules, Some("z1".into())));
+        assert_eq!(need("/managed_headers"), Need::Closed);
+        assert_eq!(need("/zones/z1/bot_management"), Need::Zone(Area::ZoneSettings, Some("z1".into())));
+        assert_eq!(need("/zones/z1/bot_management/ai_crawlers"), Need::Zone(Area::ZoneSettings, Some("z1".into())));
+        assert_eq!(need("/bot_management"), Need::Closed);
+        assert_eq!(need("/zones/z1/leaked-credential-checks"), Need::Zone(Area::Firewall, Some("z1".into())));
+        assert_eq!(need("/zones/z1/leaked-credential-checks/detections"), Need::Zone(Area::Firewall, Some("z1".into())), "no route, but no other area either");
+        assert_eq!(need("/zones/z1/page_shield/scripts/abc"), Need::Zone(Area::PageShield, Some("z1".into())));
+        assert_eq!(need("/zones/z1/snippets"), Need::Zone(Area::Snippets, Some("z1".into())));
+        assert_eq!(need("/zones/z1/web_analytics"), Need::Zone(Area::WebAnalytics, Some("z1".into())));
+        assert_eq!(need("/zones/z1/web_analytics/summary"), Need::Zone(Area::WebAnalytics, Some("z1".into())));
+        assert_eq!(need("/zones/z1/settings/web_analytics"), Need::Zone(Area::ZoneSettings, Some("z1".into())), "the setting itself, as any other");
+        assert_eq!(need("/web_analytics"), Need::Closed);
+        assert_eq!(need("/zones/z1/snippets/s1"), Need::Zone(Area::Snippets, Some("z1".into())));
+        assert_eq!(need("/snippets"), Need::Closed);
+        assert_eq!(need("/waiting_rooms"), Need::Closed);
+        assert_eq!(need("/zones/z1/api_gateway/operations"), Need::Zone(Area::ApiGateway, Some("z1".into())));
+        assert_eq!(need("/zones/z1/api_gateway/settings/schema_validation"), Need::Zone(Area::ApiGateway, Some("z1".into())));
+        assert_eq!(need("/api_gateway/operations"), Need::Closed);
+        assert_eq!(need("/zones/z1/custom_hostnames"), Need::Zone(Area::Ssl, Some("z1".into())));
+        assert_eq!(need("/zones/z1/custom_hostnames/h1"), Need::Zone(Area::Ssl, Some("z1".into())));
+        assert_eq!(need("/custom_hostnames"), Need::Closed);
+        assert_eq!(need("/analytics_engine/sql"), Need::Account(Area::AccountAnalytics));
+        assert_eq!(need("/analytics_engine/status"), Need::Account(Area::AccountAnalytics));
+        assert_eq!(need("/analytics_engine"), Need::Closed);
+        assert_eq!(need("/analytics_engine/sql/x"), Need::Closed);
+    }
+
+    #[test]
+    fn an_analytics_engine_query_is_a_read_though_it_is_a_post() {
+        let account = json!({ format!("com.cloudflare.api.account.{}", account_id()): "*" });
+        let read = Grant { token_id: "t".into(), policies: vec![policy("allow", account.clone(), &["Account Analytics Read"])] };
+        assert!(read.allows("POST", "/analytics_engine/sql", "u"));
+        assert!(read.allows("GET", "/analytics_engine/status", "u"));
+        assert!(!read.allows("PUT", "/analytics_engine/sql", "u"), "only a POST is taken for a read");
+        assert!(!read.allows("POST", "/analytics_engine/status", "u"));
+        assert!(!read.allows("POST", "/analytics", "u"), "other POSTs stay writes");
+        let workers = Grant { token_id: "t".into(), policies: vec![policy("allow", account, &["Workers Scripts Write"])] };
+        assert!(!workers.allows("POST", "/analytics_engine/sql", "u"));
     }
 
     #[test]
@@ -483,6 +604,39 @@ mod tests {
         assert!(account.allows("POST", "/user/tokens", "u"));
         assert!(!account.allows("POST", "/user/tokens", "someone-else"));
         assert!(!account.allows("POST", "/account/password", "u"));
+    }
+
+    #[test]
+    fn ip_lists_are_an_account_area_that_zone_tokens_do_not_reach() {
+        assert_eq!(need("/rules/lists"), Need::Account(Area::Lists));
+        assert_eq!(need("/rules/lists/l1/items"), Need::Account(Area::Lists));
+        assert_eq!(need("/rules/lists/bulk_operations/op1"), Need::Account(Area::Lists));
+        assert_eq!(need("/rules"), Need::Closed);
+        assert_eq!(need("/rules/other"), Need::Closed);
+        let account = json!({ format!("com.cloudflare.api.account.{}", account_id()): "*" });
+        let read = Grant { token_id: "t".into(), policies: vec![policy("allow", account.clone(), &["Account Filter Lists Read"])] };
+        assert!(read.allows("GET", "/rules/lists", "u") && read.allows("GET", "/rules/lists/l1/items", "u"));
+        for (method, path) in [("POST", "/rules/lists"), ("PUT", "/rules/lists/l1"), ("DELETE", "/rules/lists/l1"), ("POST", "/rules/lists/l1/items"), ("DELETE", "/rules/lists/l1/items")] {
+            assert!(!read.allows(method, path, "u"), "read only: {method} {path}");
+        }
+        let write = Grant { token_id: "t".into(), policies: vec![policy("allow", account.clone(), &["Account Filter Lists Write"])] };
+        assert!(write.allows("PUT", "/rules/lists/l1/items", "u") && write.allows("GET", "/rules/lists", "u"));
+        assert!(!write.allows("GET", "/zones/z1/firewall/rules", "u"), "lists give no zone");
+        let zones = Grant {
+            token_id: "t".into(),
+            policies: vec![policy("allow", json!({ "com.cloudflare.api.account.zone.*": "*" }), &["Firewall Services Write", "Zone Write"])],
+        };
+        assert!(!zones.allows("GET", "/rules/lists", "u") && !zones.allows("POST", "/rules/lists/l1/items", "u"), "a zone token cannot touch lists");
+        let zones_in_account = Grant {
+            token_id: "t".into(),
+            policies: vec![policy("allow", json!({ format!("com.cloudflare.api.account.{}", account_id()): { "com.cloudflare.api.account.zone.*": "*" } }), &["Firewall Services Write"])],
+        };
+        assert!(!zones_in_account.allows("GET", "/rules/lists", "u"));
+        let denied = Grant {
+            token_id: "t".into(),
+            policies: vec![policy("allow", account.clone(), &["Account Filter Lists Write"]), policy("deny", account, &["Account Filter Lists Write"])],
+        };
+        assert!(!denied.allows("GET", "/rules/lists", "u"), "deny wins");
     }
 
     #[test]

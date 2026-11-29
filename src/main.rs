@@ -1,7 +1,10 @@
 mod acme;
+mod alerts;
 mod api;
 mod auth;
 mod backup;
+mod custom_hostnames;
+mod dkim;
 mod dns;
 mod edge;
 mod expr;
@@ -16,14 +19,21 @@ mod handoff;
 mod handoff;
 mod items;
 mod limits;
+mod lists;
 mod log;
 mod mail;
 mod node;
+mod oauth;
+mod origin_ca;
 mod release;
+mod reports;
+mod rtt;
+mod rulesets;
 mod spectrum;
 mod store;
 mod site_acme;
 mod sync;
+mod tenancy;
 mod tokens;
 mod workers;
 
@@ -187,10 +197,102 @@ struct Args {
     #[arg(long, env = "FUCF_H3_FRONT_PORT", default_value_t = 443)]
     h3_front_port: u16,
 
-    /// TTL in seconds of DNS answers under the CNAME base. A node that goes
-    /// down or over its traffic allowance keeps getting visitors for this long.
+    /// TTL in seconds of the DNS answers that point at the edge (at most 300
+    /// for proxied records). A node that goes down or over its traffic
+    /// allowance keeps getting visitors for this long.
     #[arg(long, env = "FUCF_EDGE_TTL", default_value_t = 300)]
     edge_ttl: u32,
+
+    /// Answers per second the DNS server sends over UDP to one network (/24,
+    /// /56) for one name; beyond it half go out truncated (ask again over
+    /// TCP) and the rest is dropped. 0: no limit.
+    #[arg(long, env = "FUCF_DNS_RRL", default_value_t = 100)]
+    dns_rrl: u32,
+
+    /// Write the addresses the automatic firewall bans (by rules that block)
+    /// to this file as an nftables script (sets `banned4`, `banned6` and, for
+    /// the IPv6 /64 networks, `banned6net` of the table `inet fucf`), for the
+    /// host to load and drop them in the kernel. The bans of the L3/4
+    /// protection go there too (plus `banned4net`, and `udpbanned*` for
+    /// those from UDP alone).
+    #[arg(long, env = "FUCF_BAN_EXPORT")]
+    ban_export: Option<PathBuf>,
+
+    /// L3/4 protection (see edge::ddos): sources (IPv4 address, IPv6 /64)
+    /// and prefixes (/24, /48) that flood this node are refused for a while
+    /// and written to --ban-export. On unless set to false.
+    #[arg(long, env = "FUCF_DDOS", default_value_t = true, action = clap::ArgAction::Set)]
+    ddos: bool,
+
+    /// New TCP connections per second one source may open (over 10 s); 0: not counted.
+    #[arg(long, env = "FUCF_DDOS_CONNECTIONS", default_value_t = edge::ddos::Config::default().connections_per_sec)]
+    ddos_connections: u32,
+
+    /// Half-open connections (TLS handshakes that fail or time out, connections
+    /// silent until given up on) one source may have per 10 s; 0: not counted.
+    #[arg(long, env = "FUCF_DDOS_HALF_OPEN", default_value_t = edge::ddos::Config::default().half_open)]
+    ddos_half_open: u32,
+
+    /// UDP datagrams per second one source may send to HTTP/3 and Spectrum UDP
+    /// (over 10 s); 0: not counted. Bans from UDP keep the source off UDP only.
+    #[arg(long, env = "FUCF_DDOS_DATAGRAMS", default_value_t = edge::ddos::Config::default().datagrams_per_sec)]
+    ddos_datagrams: u32,
+
+    /// Invalid QUIC Initial packets one source may send per 10 s; 0: not counted.
+    #[arg(long, env = "FUCF_DDOS_QUIC_INVALID", default_value_t = edge::ddos::Config::default().quic_invalid)]
+    ddos_quic_invalid: u32,
+
+    /// A prefix (IPv4 /24, IPv6 /48) may do this many times what one source
+    /// may; 0: prefixes are not counted.
+    #[arg(long, env = "FUCF_DDOS_PREFIX_FACTOR", default_value_t = edge::ddos::Config::default().prefix_factor)]
+    ddos_prefix_factor: u32,
+
+    /// Seconds the first ban of a source lasts; each further one lasts twice as long.
+    #[arg(long, env = "FUCF_DDOS_BAN", default_value_t = edge::ddos::Config::default().ban_secs)]
+    ddos_ban: u64,
+
+    /// Seconds no ban lasts longer than (and after which a source is forgotten).
+    #[arg(long, env = "FUCF_DDOS_BAN_MAX", default_value_t = edge::ddos::Config::default().ban_max_secs)]
+    ddos_ban_max: u64,
+
+    /// Never banned by the L3/4 protection, besides the fleet's own nodes:
+    /// addresses, CIDR networks and IP lists (`$name`, read anew when the list changes).
+    #[arg(long = "ddos-allow", env = "FUCF_DDOS_ALLOW", value_delimiter = ',')]
+    ddos_allow: Vec<String>,
+
+    /// Authenticated origin pulls: a certificate (PEM) this node presents to
+    /// origins that ask for a client certificate, so they can take requests
+    /// from this fleet alone. Needs --origin-client-key.
+    #[arg(long, env = "FUCF_ORIGIN_CLIENT_CERT", requires = "origin_client_key")]
+    origin_client_cert: Option<PathBuf>,
+
+    /// The private key (PEM) of --origin-client-cert.
+    #[arg(long, env = "FUCF_ORIGIN_CLIENT_KEY", requires = "origin_client_cert")]
+    origin_client_key: Option<PathBuf>,
+
+    /// Visitors' client certificates (mTLS): the CA certificates (PEM) they
+    /// are checked against. The HTTPS and HTTP/3 listeners then ask every
+    /// visitor for one; zones with the setting `mtls: on` refuse the
+    /// visitors without a valid one. Unset: no certificate is asked for.
+    #[arg(long, env = "FUCF_MTLS_CA")]
+    mtls_ca: Option<PathBuf>,
+
+    /// Let Workers' Hyperdrive configs reach databases at loopback and
+    /// private addresses (10/8, 192.168/16, fc00::/7, ...) from this node;
+    /// without it they are refused, so a config cannot be turned against
+    /// this node's own network. Link-local and metadata addresses stay refused.
+    #[arg(long, env = "FUCF_HYPERDRIVE_PRIVATE_ORIGINS")]
+    hyperdrive_private_origins: bool,
+
+    /// Days this node keeps the points its Workers write to Analytics
+    /// Engine (1 to 3650; Cloudflare keeps them 90 days).
+    #[arg(long, env = "FUCF_ANALYTICS_ENGINE_RETENTION_DAYS", default_value_t = workers::analytics_engine::DEFAULT_RETENTION_DAYS)]
+    analytics_engine_retention_days: u32,
+
+    /// The most this node's Analytics Engine file may hold, in MiB; past
+    /// it the oldest points are deleted first. Accelerate nodes keep none.
+    #[arg(long, env = "FUCF_ANALYTICS_ENGINE_MAX_MB", default_value_t = workers::analytics_engine::DEFAULT_MAX_MB)]
+    analytics_engine_max_mb: u64,
 
     /// SMTP listener for inbound e-mail routing (e.g. `0.0.0.0:25`). Off unless set.
     #[arg(long, env = "FUCF_SMTP_LISTEN")]
@@ -256,6 +358,26 @@ struct Args {
     #[arg(long, env = "FUCF_CACHE_DISK_DIR")]
     cache_disk_dir: Option<PathBuf>,
 
+    /// Directory of Cache Reserve, a third tier below the disk tier that
+    /// keeps what it lets go of zones with `cache_reserve` on (may be on
+    /// another disk; a directory of its own, not the disk tier's: `.c`,
+    /// `.k` and `.tmp` files there that are not cache files are deleted).
+    /// Unset: no reserve.
+    #[arg(long, env = "FUCF_CACHE_RESERVE_DIR")]
+    cache_reserve_dir: Option<PathBuf>,
+
+    /// Total size of Cache Reserve in MiB.
+    #[arg(long, env = "FUCF_CACHE_RESERVE_MB", default_value_t = 10240)]
+    cache_reserve_mb: u64,
+
+    /// Largest object Cache Reserve keeps, in MiB.
+    #[arg(long, env = "FUCF_CACHE_RESERVE_MAX_OBJECT_MB", default_value_t = 32)]
+    cache_reserve_max_object_mb: u64,
+
+    /// Days an object stays in Cache Reserve without being used.
+    #[arg(long, env = "FUCF_CACHE_RESERVE_DAYS", default_value_t = edge::reserve::RETENTION_DAYS)]
+    cache_reserve_days: u64,
+
     /// Host names of this deployment's nameservers, assigned to new zones.
     #[arg(long = "ns", env = "FUCF_NS", value_delimiter = ',', default_value = "ns1.fucf.local,ns2.fucf.local")]
     name_servers: Vec<String>,
@@ -265,6 +387,14 @@ struct Args {
     /// and `fcf.threat_score` in rules.
     #[arg(long, env = "FUCF_IP_REPUTATION", default_value_t = true, action = clap::ArgAction::Set)]
     ip_reputation: bool,
+
+    /// Leaked password checks: a file of SHA-1 hashes of leaked passwords,
+    /// one per line in hex (whole, as in the Pwned Passwords files, or
+    /// their first 16 digits; see edge::credcheck), for the rule field
+    /// `cf.waf.credential_check.password_leaked`. At most 1 GiB and 10
+    /// million entries; looked at again every minute.
+    #[arg(long, env = "FUCF_LEAKED_PASSWORDS")]
+    leaked_passwords: Option<PathBuf>,
 
     /// Where this node keeps its backups (default: `<data dir>/backups`).
     #[arg(long, env = "FUCF_BACKUP_DIR")]
@@ -498,6 +628,7 @@ async fn main() -> anyhow::Result<()> {
         let memory = args.cache_mb * 1024 * 1024;
         let dir = args.cache_disk_dir.clone().unwrap_or_else(|| args.data_dir.join("cache"));
         let disk = args.cache_disk_mb * 1024 * 1024;
+        let disk_dir = dir.clone();
         let tiered = if disk > 0 {
             match tokio::task::spawn_blocking(move || edge::cache::Cache::with_disk(memory, dir, disk)).await? {
                 Ok(c) => Some(c),
@@ -509,11 +640,25 @@ async fn main() -> anyhow::Result<()> {
         } else {
             None
         };
-        Arc::new(tiered.unwrap_or_else(|| edge::cache::Cache::new(memory)))
+        let cache = tiered.unwrap_or_else(|| edge::cache::Cache::new(memory));
+        if let Some(dir) = args.cache_reserve_dir.clone() {
+            open_reserve(&cache, &args, dir, disk_dir).await?;
+        }
+        Arc::new(cache)
     };
     // Challenge clearances are derived from the token: the nodes of a fleet
     // share it, so they accept each other's, and restarts do not void them.
     let waf = Arc::new(edge::waf::Waf::with_secret(token.as_bytes()));
+    // so are TLS session tickets: a visitor the DNS moves to another node resumes there
+    edge::tls::share_tickets(token.as_bytes());
+    if let (Some(cert), Some(key)) = (&args.origin_client_cert, &args.origin_client_key) {
+        let read = |p: &PathBuf| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
+        edge::tls::present_to_origins(&read(cert)?, &read(key)?).map_err(|e| anyhow::anyhow!("--origin-client-cert: {e}"))?;
+    }
+    if let Some(ca) = &args.mtls_ca {
+        let pem = std::fs::read_to_string(ca).with_context(|| format!("reading {}", ca.display()))?;
+        edge::tls::verify_visitors(&pem).map_err(|e| anyhow::anyhow!("--mtls-ca: {e}"))?;
+    }
     let telemetry = if accel {
         waf.set_outbox_only();
         Arc::new(Telemetry {
@@ -522,7 +667,13 @@ async fn main() -> anyhow::Result<()> {
             waf: waf.clone(),
             stats_path: args.data_dir.join("analytics.json"),
             events_path: args.data_dir.join("events.json"),
+            reports: Default::default(),
+            reports_path: args.data_dir.join("reports.json"),
             limits: Arc::new(limits::Limits::open_ephemeral()),
+            page_shield: Default::default(),
+            page_shield_path: args.data_dir.join("page-shield.json"),
+            web_analytics: Default::default(),
+            web_analytics_path: args.data_dir.join("web-analytics.json"),
         })
     } else {
         let t = Arc::new(Telemetry {
@@ -531,7 +682,13 @@ async fn main() -> anyhow::Result<()> {
             waf: waf.clone(),
             stats_path: args.data_dir.join("analytics.json"),
             events_path: args.data_dir.join("events.json"),
+            reports: Default::default(),
+            reports_path: args.data_dir.join("reports.json"),
             limits: Arc::new(limits::Limits::load(&args.data_dir.join("usage.json"))),
+            page_shield: Arc::new(edge::pageshield::PageShield::load(&args.data_dir.join("page-shield.json"))),
+            page_shield_path: args.data_dir.join("page-shield.json"),
+            web_analytics: Arc::new(edge::webanalytics::WebAnalytics::load(&args.data_dir.join("web-analytics.json"))),
+            web_analytics_path: args.data_dir.join("web-analytics.json"),
         });
         waf.load(&t.events_path);
         let t_exec = t.clone();
@@ -570,7 +727,17 @@ async fn main() -> anyhow::Result<()> {
     }
     let _ = edge.kv.set(kv_store.clone());
     let _ = edge.d1.set(d1_store.clone());
+    edge.hyperdrive.set_allow_private(args.hyperdrive_private_origins);
+    // accelerate nodes keep nothing on disk: their Workers' points are dropped (and counted)
+    if !accel {
+        edge.analytics_engine
+            .enable(&args.data_dir.join("analytics-engine.sqlite"), args.analytics_engine_retention_days, args.analytics_engine_max_mb)
+            .map_err(|e| anyhow::anyhow!("opening Analytics Engine: {e}"))?;
+        edge.analytics_engine.clone().spawn();
+    }
     edge.stats = telemetry.stats.clone();
+    edge.page_shield = telemetry.page_shield.clone();
+    edge.web_analytics = telemetry.web_analytics.clone();
     edge.limits = node_limits.clone();
     edge.gfw = gfw.clone();
     let _ = edge.node_name.set(fleet::self_name(&store, &args.edge_ips, args.node_name.as_deref()));
@@ -622,7 +789,26 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    // L3/4 protection: set before the first listener counts anything
+    let ddos_allow = args.ddos_allow.iter().map(|a| a.trim()).filter(|a| !a.is_empty()).map(edge::ddos::parse_allow).collect::<Result<Vec<_>, _>>().map_err(|e| anyhow::anyhow!("--ddos-allow: {e}"))?;
+    let ddos_set = edge::ddos::configure(edge::ddos::Config {
+        enabled: args.ddos,
+        connections_per_sec: args.ddos_connections,
+        half_open: args.ddos_half_open,
+        datagrams_per_sec: args.ddos_datagrams,
+        quic_invalid: args.ddos_quic_invalid,
+        prefix_factor: args.ddos_prefix_factor,
+        ban_secs: args.ddos_ban,
+        ban_max_secs: args.ddos_ban_max,
+    });
+    if !ddos_set {
+        tracing::warn!("the L3/4 protection counted before it was configured: it keeps its default thresholds");
+    }
+    edge::ddos::spawn_refresh(store.clone(), args.edge_ips.clone(), ddos_allow);
     let edge = Arc::new(edge);
+    // every node, whatever its role, pushes the requests it answered to the zones' log jobs
+    edge::reqlog::spawn_push(edge.clone());
+    tokio::spawn(edge.clone().refresh_stale());
     let mut edge_listeners = Vec::new();
     for (what, addr, tls) in [("HTTP", &args.http_listen, false), ("HTTPS", &args.https_listen, true)] {
         if addr == "off" {
@@ -750,6 +936,16 @@ async fn main() -> anyhow::Result<()> {
         let _ = edge.reputation.set(rep.clone());
         rep.spawn_refresh(edge.clone());
     }
+    if let Some(path) = args.leaked_passwords.clone() {
+        // a file that cannot be used stops the process rather than leave a check that finds nothing
+        let shown = path.display().to_string();
+        let table = tokio::task::spawn_blocking(move || edge::credcheck::LeakedPasswords::open(&path))
+            .await?
+            .map_err(|e| anyhow::anyhow!("--leaked-passwords {shown}: {e}"))?;
+        tracing::info!("leaked password table {shown}: {} entries", table.entries());
+        let _ = edge.leaked_passwords.set(table.clone());
+        tokio::spawn(table.watch());
+    }
     tokio::spawn(gfw::run(gfw.clone(), geo.clone(), node_limits.clone(), args.edge_ips.clone()));
     let health = Arc::new(geo::Health::default());
     // Probing with a name of ours gets the check through an SNI-routing proxy.
@@ -770,8 +966,10 @@ async fn main() -> anyhow::Result<()> {
         h3_front: front,
         edge_ttl: args.edge_ttl.max(1),
         accelerate: accel,
+        rtt: edge.rtt.clone(),
     });
 
+    dns::rrl::configure(args.dns_rrl);
     let mut dns_listeners = Vec::new();
     for addr in &args.dns_listen {
         if accel && !addr.ip().is_loopback() {
@@ -812,6 +1010,9 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
     tokio::spawn(apply_purges(store.clone(), cache.clone()));
+    if cache.reserve_usage().is_some() {
+        tokio::spawn(edge::reserve::follow(store.clone(), cache.clone()));
+    }
     let mut internal_listeners = vec![args.api_listen];
     if let Some(addr) = args.h3_front_listen {
         internal_listeners.push(addr);
@@ -826,6 +1027,18 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let fleet = Arc::new(fleet::Fleet::default());
+    // what the nodes report is taken here and kept for the peers: every peer has the whole fleet's
+    let reports = {
+        let (store, ips, name) = (store.clone(), args.edge_ips.clone(), args.node_name.clone());
+        Arc::new(
+            reports::Reports::new(edge.stats.clone(), waf.clone(), fleet.clone(), edge.rtt.clone(), edge.page_shield.clone(), move || fleet::self_name(&store, &ips, name.as_deref()))
+                .with_web_analytics(edge.web_analytics.clone()),
+        )
+    };
+    if !accel {
+        reports.load(&telemetry.reports_path);
+        let _ = telemetry.reports.set(reports.clone());
+    }
     let releases = Arc::new(release::Releases::new(updater.clone(), !accel));
     let listeners = dns_listeners.iter().map(|a| format!("dns {a} (udp+tcp)")).chain(edge_listeners.iter().map(|a| format!("edge {a} (tcp)"))).collect();
     let info = Arc::new(node::NodeInfo {
@@ -849,6 +1062,8 @@ async fn main() -> anyhow::Result<()> {
     };
     let sync = if !peer_targets.is_empty() {
         edge.stats.set_reporting();
+        edge.page_shield.set_reporting();
+        edge.web_analytics.set_reporting();
         waf.set_reporting();
         let sync_polled = polled.clone().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let s = sync::PeerSync::new(
@@ -868,6 +1083,10 @@ async fn main() -> anyhow::Result<()> {
         );
         s.register_provider(kv_store.clone());
         s.register_provider(d1_store.clone());
+        if !accel {
+            s.register_provider(reports.clone());
+            let _ = s.reports.set(reports.clone());
+        }
         tokio::spawn(s.clone().run());
         Some(s)
     } else {
@@ -875,6 +1094,7 @@ async fn main() -> anyhow::Result<()> {
     };
     if !accel {
         workers::cron::spawn_scheduler(edge.clone(), store.clone(), fleet.clone(), fleet_self.clone());
+        workers::workflows::spawn(edge.clone(), fleet.clone(), fleet_self.clone());
     }
     if !accel && args.acme_directory != "off" {
         let account = args.data_dir.join("acme_account.json");
@@ -933,7 +1153,18 @@ async fn main() -> anyhow::Result<()> {
         // bans from the security events (zones that switched it on): on the panel's node
         // only, one writer for the rules (every peer has the events)
         edge::autofw::spawn(store.clone(), waf.clone(), edge.reputation.get().cloned());
+        // alerts: one sender for the fleet, where the panel runs
+        alerts::spawn(store.clone(), fleet.clone(), waf.clone(), edge.clone(), args.edge_ips.clone(), args.node_name.clone());
     }
+    if !accel {
+        // secondaries hear of a changed zone at once
+        tokio::spawn(dns::transfer::notify(store.clone()));
+    }
+    if let Some(path) = args.ban_export.clone() {
+        tokio::spawn(edge::banset::run(store.clone(), path));
+    }
+    // every node checks the origins itself: what it can reach is what it sends requests to
+    tokio::spawn(edge::origins::run(edge.clone()));
     let edge_at_stop = edge.clone();
     let app = api::router(Arc::new(api::ApiState {
         store,
@@ -946,6 +1177,7 @@ async fn main() -> anyhow::Result<()> {
         panel_host,
         health,
         fleet,
+        reports,
         limits: node_limits,
         edge_ips: args.edge_ips.clone(),
         node_name: args.node_name.clone(),
@@ -1081,7 +1313,16 @@ struct Telemetry {
     waf: Arc<edge::waf::Waf>,
     stats_path: PathBuf,
     events_path: PathBuf,
+    /// Which reports of the other nodes went into the analytics (see crate::reports).
+    reports: std::sync::OnceLock<Arc<reports::Reports>>,
+    reports_path: PathBuf,
     limits: Arc<limits::Limits>,
+    /// The scripts the zones' pages load (see edge::pageshield); an accelerate node keeps no file.
+    page_shield: Arc<edge::pageshield::PageShield>,
+    page_shield_path: PathBuf,
+    /// The zones' page views (see edge::webanalytics); an accelerate node keeps no file.
+    web_analytics: Arc<edge::webanalytics::WebAnalytics>,
+    web_analytics_path: PathBuf,
 }
 
 impl Telemetry {
@@ -1092,6 +1333,15 @@ impl Telemetry {
         }
         if let Err(e) = self.waf.save(&self.events_path) {
             tracing::warn!("cannot save security events to {}: {e}", self.events_path.display());
+        }
+        if let Some(Err(e)) = self.reports.get().map(|r| r.save(&self.reports_path)) {
+            tracing::warn!("cannot save the report marks to {}: {e}", self.reports_path.display());
+        }
+        if let Err(e) = self.page_shield.save(&self.page_shield_path, &zones) {
+            tracing::warn!("cannot save the Page Shield list to {}: {e}", self.page_shield_path.display());
+        }
+        if let Err(e) = self.web_analytics.save(&self.web_analytics_path, &zones) {
+            tracing::warn!("cannot save the Web Analytics counts to {}: {e}", self.web_analytics_path.display());
         }
         self.limits.save();
     }
@@ -1109,6 +1359,44 @@ impl Telemetry {
     }
 }
 
+/// Put Cache Reserve below the cache's disk tier. A reserve that cannot be
+/// had (no disk tier, the disk tier's own directory, a directory that cannot
+/// be opened) is logged and left out: the cache works without it.
+async fn open_reserve(cache: &edge::cache::Cache, args: &Args, dir: PathBuf, disk_dir: PathBuf) -> anyhow::Result<()> {
+    if args.cache_disk_mb == 0 {
+        tracing::warn!("edge cache reserve: needs the disk tier (--cache-disk-mb above 0); no reserve");
+        return Ok(());
+    }
+    let same = |a: &std::path::Path, b: &std::path::Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    if same(&dir, &disk_dir) {
+        tracing::warn!("edge cache reserve: {} is the disk tier's directory; no reserve", dir.display());
+        return Ok(());
+    }
+    if args.cache_reserve_mb == 0 || args.cache_reserve_max_object_mb == 0 || args.cache_reserve_days == 0 {
+        tracing::warn!("edge cache reserve: its size, largest object and days must be above 0; no reserve");
+        return Ok(());
+    }
+    let cfg = edge::reserve::Config {
+        dir,
+        max_bytes: args.cache_reserve_mb.saturating_mul(1024 * 1024),
+        max_object: args.cache_reserve_max_object_mb.saturating_mul(1024 * 1024),
+        retention: Duration::from_secs(args.cache_reserve_days.saturating_mul(86400)),
+    };
+    match tokio::task::spawn_blocking(move || edge::reserve::Reserve::open(cfg)).await? {
+        Ok(reserve) => {
+            if cache.attach_reserve(reserve).is_err() {
+                tracing::warn!("edge cache reserve: the disk tier could not be opened; no reserve");
+            }
+        }
+        Err(e) => tracing::warn!("edge cache reserve: cannot open it ({e}); no reserve"),
+    }
+    Ok(())
+}
+
 /// Apply cache purges recorded in the configuration (on every node).
 async fn apply_purges(store: Arc<store::Store>, cache: Arc<edge::cache::Cache>) {
     let mut changes = store.subscribe();
@@ -1123,6 +1411,7 @@ async fn apply_purges(store: Arc<store::Store>, cache: Arc<edge::cache::Cache>) 
             } else {
                 cache.purge_urls(&op.zone_id, &op.files, false);
                 cache.purge_urls(&op.zone_id, &op.prefixes, true);
+                cache.purge_tags(&op.zone_id, &op.tags);
             }
         }
     }

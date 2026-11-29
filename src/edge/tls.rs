@@ -4,10 +4,11 @@
 
 use crate::store::Store;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{ring as provider, CryptoProvider};
+use rustls::crypto::{aws_lc_rs as provider, CryptoProvider};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::server::danger::ClientCertVerifier;
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 use std::collections::HashMap;
@@ -235,7 +236,11 @@ impl ResolvesServerCert for CertResolver {
             return Some(c);
         }
         // Only mint certificates for zones we host (bounded by configuration).
-        let Some(zone) = snap.find_zone(&sni) else { return Some(self.default.clone()) };
+        let Some(zone) = snap.find_zone(&sni) else {
+            // a custom hostname still without its certificate: its first visitor lets it be ordered
+            crate::custom_hostnames::saw(&self.store, &snap, &sni);
+            return Some(self.default.clone());
+        };
         if let Some(c) = self.generated.read().unwrap().get(&zone.zone.name) {
             return Some(c.clone());
         }
@@ -246,35 +251,180 @@ impl ResolvesServerCert for CertResolver {
     }
 }
 
-fn crypto() -> Arc<CryptoProvider> {
-    Arc::new(provider::default_provider())
+/// The one crypto provider of the process: every TLS configuration (the
+/// edge's listeners, origin pulls, ACME and outbound probes) is built from it,
+/// so no code relies on rustls' process-wide default and nothing ever races
+/// over `CryptoProvider::install_default`.
+///
+/// It is aws-lc-rs because ring has no post-quantum key exchange. Its groups
+/// put the hybrid `X25519MLKEM768` first: a TLS 1.3 server takes the group
+/// the client prefers (so visitors' browsers get it whatever the order here),
+/// but as a client (origin pulls) the order is ours, and the hybrid share is
+/// sent along with a plain X25519 one, so an origin without it costs no extra
+/// round trip. TLS 1.2 clients and clients without it still get X25519.
+pub(crate) fn crypto() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            let mut kx = provider::default_provider();
+            let hybrid = provider::kx_group::X25519MLKEM768;
+            kx.kx_groups.retain(|group| group.name() != hybrid.name());
+            kx.kx_groups.insert(0, hybrid);
+            Arc::new(kx)
+        })
+        .clone()
 }
 
-fn base_server_config(store: Arc<Store>) -> anyhow::Result<(ServerConfig, Arc<CertResolver>)> {
+/// For how long a session ticket is good, and how often its key changes.
+const TICKET_SECS: u64 = 12 * 3600;
+
+/// Session tickets every node of the fleet can open: the key comes from the
+/// fleet's token and the half day, so a visitor the DNS sends to another node
+/// (or who comes back after this one started again) resumes its TLS session
+/// instead of shaking hands in full. A ticket of the half day before is still
+/// taken; older keys are not derived any more.
+struct FleetTickets {
+    secret: Vec<u8>,
+}
+
+impl std::fmt::Debug for FleetTickets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FleetTickets")
+    }
+}
+
+impl FleetTickets {
+    fn key(&self, period: u64) -> Option<ring::aead::LessSafeKey> {
+        let mac = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.secret);
+        let derived = ring::hmac::sign(&mac, &[b"fucf tls session tickets".as_slice(), &period.to_be_bytes()].concat());
+        ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, derived.as_ref()).ok().map(ring::aead::LessSafeKey::new)
+    }
+
+    /// `period (8) | nonce (12) | sealed`.
+    fn seal(&self, period: u64, plain: &[u8]) -> Option<Vec<u8>> {
+        use ring::rand::SecureRandom;
+        let mut nonce = [0u8; 12];
+        ring::rand::SystemRandom::new().fill(&mut nonce).ok()?;
+        let mut sealed = plain.to_vec();
+        self.key(period)?
+            .seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(period.to_be_bytes()), &mut sealed)
+            .ok()?;
+        Some([period.to_be_bytes().as_slice(), &nonce, &sealed].concat())
+    }
+
+    fn open(&self, now: u64, ticket: &[u8]) -> Option<Vec<u8>> {
+        let (head, sealed) = ticket.split_at_checked(20)?;
+        let period = u64::from_be_bytes(head[..8].try_into().ok()?);
+        if period != now && period + 1 != now {
+            return None;
+        }
+        let nonce = ring::aead::Nonce::try_assume_unique_for_key(&head[8..]).ok()?;
+        let mut sealed = sealed.to_vec();
+        let plain = self.key(period)?.open_in_place(nonce, ring::aead::Aad::from(period.to_be_bytes()), &mut sealed).ok()?;
+        Some(plain.to_vec())
+    }
+
+    fn period() -> u64 {
+        crate::edge::stats::now_secs() / TICKET_SECS
+    }
+}
+
+impl rustls::server::ProducesTickets for FleetTickets {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    fn lifetime(&self) -> u32 {
+        TICKET_SECS as u32
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        self.seal(Self::period(), plain)
+    }
+
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        self.open(Self::period(), cipher)
+    }
+}
+
+static TICKETS: OnceLock<Arc<FleetTickets>> = OnceLock::new();
+
+/// Have the TLS configurations made from now on hand out session tickets
+/// that every node holding `secret` (the fleet's token) can open.
+pub fn share_tickets(secret: &[u8]) {
+    let _ = TICKETS.set(Arc::new(FleetTickets { secret: secret.to_vec() }));
+}
+
+/// Checks the client certificates visitors present (`--mtls-ca`); unset:
+/// none are asked for, and the handshake is exactly what it was without it.
+static VISITOR_CA: OnceLock<Arc<dyn ClientCertVerifier>> = OnceLock::new();
+
+/// A verifier of client certificates issued by the CA certificates in
+/// `ca_pem`. A visitor without a certificate is still let in: whether one is
+/// needed is the zone's (`mtls` setting, decided per request in
+/// crate::edge::mtls), and the certificate resolver cannot make that choice
+/// per server name during the handshake. A certificate that is presented and
+/// does not verify fails the handshake.
+pub fn visitor_verifier(ca_pem: &str) -> Result<Arc<dyn ClientCertVerifier>, String> {
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+        let cert = cert.map_err(|e| format!("invalid certificate PEM: {e}"))?;
+        roots.add(cert).map_err(|e| format!("not a usable CA certificate: {e}"))?;
+    }
+    if roots.is_empty() {
+        return Err("the file holds no certificate".into());
+    }
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), crypto())
+        .allow_unauthenticated()
+        .build()
+        .map_err(|e| format!("cannot verify client certificates with it: {e}"))
+}
+
+/// Have the visitor-facing TLS configurations made from now on (TCP and QUIC,
+/// not mail's) ask for client certificates issued by the CA in `ca_pem`.
+pub fn verify_visitors(ca_pem: &str) -> Result<(), String> {
+    let verifier = visitor_verifier(ca_pem)?;
+    let _ = VISITOR_CA.set(verifier);
+    Ok(())
+}
+
+fn base_server_config(store: Arc<Store>, client_auth: Option<Arc<dyn ClientCertVerifier>>) -> anyhow::Result<(ServerConfig, Arc<CertResolver>)> {
     let default = self_signed("fucf.invalid").ok_or_else(|| anyhow::anyhow!("cannot generate default certificate"))?;
     let resolver = Arc::new(CertResolver { store, generated: RwLock::default(), default });
-    let cfg = ServerConfig::builder_with_provider(crypto())
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_cert_resolver(resolver.clone());
+    let builder = ServerConfig::builder_with_provider(crypto()).with_safe_default_protocol_versions()?;
+    let builder = match client_auth {
+        Some(verifier) => builder.with_client_cert_verifier(verifier),
+        None => builder.with_no_client_auth(),
+    };
+    let mut cfg = builder.with_cert_resolver(resolver.clone());
+    if let Some(tickets) = TICKETS.get() {
+        cfg.ticketer = tickets.clone();
+    }
     Ok((cfg, resolver))
 }
 
 /// TLS config and resolver for the TCP listener (HTTP/2 and HTTP/1.1).
 pub fn server_config_with_resolver(store: Arc<Store>) -> anyhow::Result<(Arc<ServerConfig>, Arc<CertResolver>)> {
-    let (mut cfg, resolver) = base_server_config(store)?;
+    server_config_verifying(store, VISITOR_CA.get().cloned())
+}
+
+/// As [`server_config_with_resolver`], with the given client certificate
+/// verifier (or none) instead of the one of `--mtls-ca`.
+pub fn server_config_verifying(store: Arc<Store>, client_auth: Option<Arc<dyn ClientCertVerifier>>) -> anyhow::Result<(Arc<ServerConfig>, Arc<CertResolver>)> {
+    let (mut cfg, resolver) = base_server_config(store, client_auth)?;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok((Arc::new(cfg), resolver))
 }
 
-/// TLS config for the TCP listener (HTTP/2 and HTTP/1.1).
+/// TLS config that never asks for a client certificate, for listeners other
+/// than the visitors' (mail's STARTTLS) and for tests.
 pub fn server_config(store: Arc<Store>) -> anyhow::Result<Arc<ServerConfig>> {
-    Ok(server_config_with_resolver(store)?.0)
+    Ok(server_config_verifying(store, None)?.0)
 }
 
 /// TLS config for the QUIC listener (HTTP/3).
 pub fn quic_server_config(store: Arc<Store>) -> anyhow::Result<Arc<ServerConfig>> {
-    let (mut cfg, resolver) = base_server_config(store)?;
+    let (mut cfg, resolver) = base_server_config(store, VISITOR_CA.get().cloned())?;
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(resolver.watch());
     }
@@ -320,15 +470,37 @@ impl ServerCertVerifier for NoVerify {
 }
 
 /// Client config for origin connections; `verify` selects strict mode.
+/// The certificate this edge shows the origins that ask for one (see [`present_to_origins`]).
+static ORIGIN_IDENTITY: OnceLock<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> = OnceLock::new();
+
+/// Authenticated origin pulls: have the client configurations made from now
+/// on present this certificate, so an origin can take requests from this
+/// fleet alone (it asks for a client certificate and checks it against ours).
+pub fn present_to_origins(cert_pem: &str, key_pem: &str) -> Result<(), String> {
+    parse_cert(cert_pem, key_pem)?;
+    let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>().map_err(|e| format!("invalid certificate PEM: {e}"))?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|e| format!("invalid private key PEM: {e}"))?;
+    let _ = ORIGIN_IDENTITY.set((chain, key));
+    Ok(())
+}
+
 pub fn client_config(verify: bool) -> anyhow::Result<Arc<ClientConfig>> {
+    client_config_presenting(verify, ORIGIN_IDENTITY.get().map(|(chain, key)| (chain.clone(), key.clone_key())))
+}
+
+/// As [`client_config`], presenting `identity` (a chain and its key) to
+/// servers that ask for a client certificate.
+pub fn client_config_presenting(verify: bool, identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>) -> anyhow::Result<Arc<ClientConfig>> {
     let builder = ClientConfig::builder_with_provider(crypto()).with_safe_default_protocol_versions()?;
-    let cfg = if verify {
-        let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-        builder.with_root_certificates(roots).with_no_client_auth()
+    let builder = if verify {
+        builder.with_root_certificates(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() })
     } else {
-        builder.dangerous().with_custom_certificate_verifier(Arc::new(NoVerify(crypto()))).with_no_client_auth()
+        builder.dangerous().with_custom_certificate_verifier(Arc::new(NoVerify(crypto())))
     };
-    Ok(Arc::new(cfg))
+    Ok(Arc::new(match identity {
+        Some((chain, key)) => builder.with_client_auth_cert(chain, key)?,
+        None => builder.with_no_client_auth(),
+    }))
 }
 
 #[cfg(test)]
@@ -363,5 +535,174 @@ mod tests {
         let der = ck.cert[0].as_ref();
         assert!(der.windows(8).any(|w| w == [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f]));
         assert!(der.windows(32).any(|w| w == [7u8; 32]));
+    }
+}
+
+#[cfg(test)]
+mod ticket_tests {
+    use super::*;
+    use rustls::server::ProducesTickets;
+
+    #[test]
+    fn every_node_of_the_fleet_opens_a_session_ticket_and_nobody_else() {
+        let (here, there, other) = (FleetTickets { secret: b"fleet token".to_vec() }, FleetTickets { secret: b"fleet token".to_vec() }, FleetTickets { secret: b"another fleet".to_vec() });
+        let ticket = here.seal(100, b"session state").unwrap();
+        assert_eq!(there.open(100, &ticket).as_deref(), Some(b"session state".as_slice()), "another node, same token");
+        assert_eq!(there.open(101, &ticket).as_deref(), Some(b"session state".as_slice()), "the half day after");
+        assert_eq!((there.open(102, &ticket), there.open(99, &ticket), other.open(100, &ticket)), (None, None, None));
+        let mut bent = ticket.clone();
+        *bent.last_mut().unwrap() ^= 1;
+        assert_eq!((there.open(100, &bent), there.open(100, &ticket[..19]), there.open(100, b"")), (None, None, None));
+        assert_ne!(here.seal(100, b"session state").unwrap(), ticket, "sealed anew each time");
+        // as rustls uses it
+        let sealed = here.encrypt(b"abc").unwrap();
+        assert_eq!((there.decrypt(&sealed).as_deref(), here.enabled(), here.lifetime()), (Some(b"abc".as_slice()), true, 43200));
+    }
+}
+
+#[cfg(test)]
+mod kex_tests {
+    use super::*;
+    use rustls::crypto::SupportedKxGroup;
+    use rustls::{ClientConnection, NamedGroup, ProtocolVersion, ServerConnection};
+
+    /// A server config from the process provider with a certificate made for
+    /// the test (nothing kept on disk), and a client config that trusts it,
+    /// offering `client_kx` (or the provider's groups when `None`).
+    fn configs(client_kx: Option<Vec<&'static dyn SupportedKxGroup>>) -> (ClientConfig, ServerConfig) {
+        let cert = rcgen::generate_simple_self_signed(vec!["pq.example.com".to_string()]).unwrap();
+        let key = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        let server = ServerConfig::builder_with_provider(crypto())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key)
+            .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let provider = match client_kx {
+            Some(kx_groups) => Arc::new(CryptoProvider { kx_groups, ..(*crypto()).clone() }),
+            None => crypto(),
+        };
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        (client, server)
+    }
+
+    /// Run a whole handshake in memory, passing each side's bytes to the other
+    /// until neither is handshaking; the first error either side raises ends it.
+    fn shake(client: ClientConfig, server: ServerConfig) -> Result<(ClientConnection, ServerConnection), rustls::Error> {
+        let mut c = ClientConnection::new(Arc::new(client), ServerName::try_from("pq.example.com").unwrap())?;
+        let mut s = ServerConnection::new(Arc::new(server))?;
+        for _ in 0..10 {
+            let mut wire = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut wire).unwrap();
+            }
+            let mut rd = wire.as_slice();
+            while !rd.is_empty() {
+                s.read_tls(&mut rd).unwrap();
+                s.process_new_packets()?;
+            }
+            let mut wire = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut wire).unwrap();
+            }
+            let mut rd = wire.as_slice();
+            while !rd.is_empty() {
+                c.read_tls(&mut rd).unwrap();
+                c.process_new_packets()?;
+            }
+            if !c.is_handshaking() && !s.is_handshaking() {
+                return Ok((c, s));
+            }
+        }
+        panic!("the handshake did not finish in ten rounds");
+    }
+
+    /// The group each side says was agreed on.
+    fn groups(c: &ClientConnection, s: &ServerConnection) -> (Option<NamedGroup>, Option<NamedGroup>) {
+        (c.negotiated_key_exchange_group().map(|g| g.name()), s.negotiated_key_exchange_group().map(|g| g.name()))
+    }
+
+    #[test]
+    fn the_provider_puts_the_post_quantum_hybrid_first_and_keeps_the_classical_groups() {
+        let names: Vec<NamedGroup> = crypto().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(names.first(), Some(&NamedGroup::X25519MLKEM768), "{names:?}");
+        assert_eq!(names.iter().filter(|n| **n == NamedGroup::X25519MLKEM768).count(), 1, "listed once: {names:?}");
+        for classical in [NamedGroup::X25519, NamedGroup::secp256r1, NamedGroup::secp384r1] {
+            assert!(names.contains(&classical), "{classical:?} missing from {names:?}");
+        }
+        assert!(Arc::ptr_eq(&crypto(), &crypto()), "one provider for the whole process");
+    }
+
+    #[test]
+    fn two_of_our_configs_agree_on_x25519mlkem768_and_the_trace_names_it() {
+        let (client, server) = configs(None);
+        let (c, s) = shake(client, server).unwrap();
+        assert_eq!(groups(&c, &s), (Some(NamedGroup::X25519MLKEM768), Some(NamedGroup::X25519MLKEM768)));
+        assert_eq!(s.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+        // what the edge writes in the trace's `kex=` (see `TlsInfo` in edge/mod.rs)
+        let kex = s.negotiated_key_exchange_group().map(|group| format!("{:?}", group.name())).unwrap_or_default();
+        assert_eq!(kex, "X25519MLKEM768");
+    }
+
+    #[test]
+    fn a_client_that_offers_only_x25519_still_shakes_hands() {
+        let (client, server) = configs(Some(vec![provider::kx_group::X25519]));
+        let (c, s) = shake(client, server).unwrap();
+        assert_eq!(groups(&c, &s), (Some(NamedGroup::X25519), Some(NamedGroup::X25519)));
+    }
+
+    #[test]
+    fn the_server_follows_a_client_that_prefers_x25519_over_the_hybrid() {
+        let (client, server) = configs(Some(vec![provider::kx_group::X25519, provider::kx_group::X25519MLKEM768]));
+        let (c, s) = shake(client, server).unwrap();
+        assert_eq!(groups(&c, &s), (Some(NamedGroup::X25519), Some(NamedGroup::X25519)));
+    }
+
+    #[test]
+    fn a_client_that_offers_only_the_hybrid_gets_it() {
+        let (client, server) = configs(Some(vec![provider::kx_group::X25519MLKEM768]));
+        let (c, s) = shake(client, server).unwrap();
+        assert_eq!(groups(&c, &s), (Some(NamedGroup::X25519MLKEM768), Some(NamedGroup::X25519MLKEM768)));
+    }
+
+    #[test]
+    fn a_tls12_client_falls_back_to_x25519() {
+        let (_, server) = configs(None);
+        let client = ClientConfig::builder_with_provider(crypto())
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify(crypto())))
+            .with_no_client_auth();
+        let (c, s) = shake(client, server).unwrap();
+        assert_eq!(s.protocol_version(), Some(ProtocolVersion::TLSv1_2));
+        assert_eq!(groups(&c, &s), (Some(NamedGroup::X25519), Some(NamedGroup::X25519)));
+    }
+
+    #[test]
+    fn a_client_with_no_group_in_common_is_refused() {
+        // pure ML-KEM is not among the server's groups, and nothing else is offered
+        let (client, server) = configs(Some(vec![provider::kx_group::MLKEM768]));
+        assert!(shake(client, server).is_err());
+    }
+
+    #[test]
+    fn the_edge_listeners_and_origin_pulls_are_built_from_the_post_quantum_provider() {
+        let store = Arc::new(Store::open_ephemeral(vec![]));
+        let tcp = server_config(store.clone()).unwrap();
+        let quic = quic_server_config(store).unwrap();
+        let (strict, blind) = (client_config(true).unwrap(), client_config(false).unwrap());
+        for provider in [tcp.crypto_provider(), quic.crypto_provider(), strict.crypto_provider(), blind.crypto_provider()] {
+            assert!(Arc::ptr_eq(provider, &crypto()));
+        }
+        // a real handshake against the edge's own server config (its fallback certificate)
+        let (c, s) = shake((*blind).clone(), (*tcp).clone()).unwrap();
+        assert_eq!(groups(&c, &s), (Some(NamedGroup::X25519MLKEM768), Some(NamedGroup::X25519MLKEM768)));
     }
 }

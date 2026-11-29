@@ -1,3 +1,8 @@
 # Known false positives (fingerprint per finding). Each needs a reason.
 # CI screenshot job: a throwaway token for a throwaway local instance.
 309a6ebcfb420d3d6c5db2b30042737941da4b28:.github/workflows/ci.yml:curl-auth-header:110
+# Turnstile sitekey placeholder 0123…cdef in docs and a negative API test, not a real key.
+88f102d047020b4fa1d68e584c044238db725e52:README.md:generic-api-key:528
+88f102d047020b4fa1d68e584c044238db725e52:docs/api.md:generic-api-key:926
+88f102d047020b4fa1d68e584c044238db725e52:src/api.rs:generic-api-key:4343
+88f102d047020b4fa1d68e584c044238db725e52:src/api.rs:generic-api-key:4347
