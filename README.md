@@ -580,6 +580,19 @@ export default {
   所以 `wrangler.toml` 里写 `workers_dev = false`、`preview_urls = false`，不写 `vars` 和绑定（用 settings 设置），路由用区域里的模式，就能用
   `CLOUDFLARE_API_BASE_URL=https://面板/client/v4 wrangler deploy` 完成第一次部署。同名再部署时 wrangler 走 versions 接口（`POST .../versions`、`POST .../deployments`），
   fucf 不保存版本，两者都回 400 并说明改用 `PUT /workers/scripts/{name}`。
+- **上传文件**：Workers 页的“上传文件”选一个打包好的 `.js`（ES 模块或 Service Worker），按 wrangler 那样的 multipart 上传，同名脚本只换代码，变量、绑定和 Cron 不变。
+  脚本最多 1 MiB，整个上传最多 2 MiB（超过回 413）。可以多选其他模块，但这里的 Worker 只能是一个文件，服务端会拒绝并说明原因。
+- **自定义域名**：把区域里的整个主机名交给一个 Worker（Workers 页 → 自定义域名，或 `PUT /workers/domains {"hostname": "shop.example.com", "service": "my-worker"}`），
+  同时自动添加一条代理的 `AAAA 100::` 记录（`100::` 是“没有源站”的丢弃地址），解绑（`DELETE /workers/domains/{id}`）时一起删除。
+  这个名字上已有 A / AAAA / CNAME 记录时回 409、什么都不改，带 `override_existing_dns_record: true` 才替换（TXT、MX 等不动）。
+  这条记录归自定义域名管：普通的记录接口改它、删它、在同名处加 A / AAAA / CNAME 都回 409；还有自定义域名的 Worker 不能删，先解绑。
+  在边缘，自定义域名优先于路由（和 Cloudflare 一样）：这个主机名的所有路径都交给它的 Worker，主机名上的普通路由不再看，只有边缘自己的 `/cdn-cgi/` 照旧。
+  `wrangler.toml` 里的 `routes = [{ pattern = "shop.example.com", custom_domain = true }]` 也能部署：wrangler 先发 `.../domains/changeset` 预演，再 `PUT .../domains/records`。
+  证书：区域里没有证书包或上传的证书覆盖这个名字时，绑定的同一次修改里自动申请一个只含这个名字的证书包（`validation_method: auto`，走现有的证书包流程），
+  解绑时一起删除；已经覆盖它的证书包、之后自己申请的证书包都不会被删。只有完全托管的区域会自动申请（`auto` 在这里是 DNS-01，由本机群的权威 DNS 应答）；
+  部分托管的区域要等名字指向边缘才能验证（TLS-ALPN），所以不申请，回答里的 `cert_note` 会说明。`cert_status` 是证书包的状态（`pending` / `active` / `failed`），
+  只有上传的证书时是 `custom`，都没有是 `none`（访客拿到边缘的自签名证书）。名字很多时用一张 `*.区域` 证书包，免得碰上 CA 的频率限制。
+  只有管理员能绑定和解绑（别人回 403 / 2010，自己的区域也一样）；令牌还要在涉及的每个区域有 Workers Routes Write 和 DNS Write。
 
 ## Snippets
 

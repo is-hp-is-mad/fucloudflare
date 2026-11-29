@@ -15,6 +15,7 @@
 pub mod cron;
 pub mod crypto;
 pub mod db;
+pub mod domains;
 pub mod kv;
 pub mod services;
 pub mod snippets;

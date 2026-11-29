@@ -178,7 +178,13 @@ pub fn router(state: Arc<ApiState>) -> Router {
             get(get_pack).patch(retry_pack).delete(delete_item::<CertificatePack>),
         )
         .route("/workers/scripts", get(list_workers))
-        .route("/workers/scripts/{name}", get(get_worker).put(put_worker).delete(delete_worker))
+        .route(
+            "/workers/scripts/{name}",
+            get(get_worker)
+                .put(put_worker)
+                .delete(delete_worker)
+                .layer(axum::extract::DefaultBodyLimit::max(crate::workers::upload::MAX_UPLOAD)),
+        )
         .route("/workers/scripts/{name}/settings", get(get_worker_settings).patch(patch_worker_settings))
         .route("/workers/scripts/{name}/scheduled", post(trigger_worker_scheduled))
         // what wrangler deploy asks around the upload (crate::workers::services)
@@ -191,6 +197,13 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/workers/scripts/{name}/routes", axum::routing::put(put_worker_routes))
         .route("/workers/scripts/{name}/deployments", get(list_worker_deployments).post(worker_versions_refused))
         .route("/workers/scripts/{name}/versions", post(worker_versions_refused))
+        // custom domains (crate::workers::domains)
+        .route("/workers/domains", get(list_worker_domains).put(put_worker_domain))
+        .route("/workers/domains/records", get(list_worker_domains))
+        .route("/workers/domains/records/{domain_id}", get(get_worker_domain))
+        .route("/workers/domains/{domain_id}", get(get_worker_domain).delete(delete_worker_domain))
+        .route("/workers/scripts/{name}/domains/changeset", post(worker_domains_changeset))
+        .route("/workers/scripts/{name}/domains/records", axum::routing::put(put_worker_domain_records))
         .route("/kv/namespaces", get(kv_list_namespaces).post(kv_create_namespace))
         .route("/kv/namespaces/{ns_id}", get(kv_get_namespace).patch(kv_rename_namespace).delete(kv_delete_namespace))
         .route("/kv/namespaces/{ns_id}/keys", get(kv_list_keys))
@@ -2777,6 +2790,120 @@ async fn put_worker_routes(State(st): St, axum::Extension(who): Who, Path(name):
         .filter(|r| mine(r))
         .filter_map(|r| zones.iter().find(|z| z.id == r.meta.zone_id).map(|z| services::route_view(r, z)))
         .collect();
+    ok(Value::Array(out))
+}
+
+// ------------------------------------------- workers: custom domains ----
+
+/// Whether `who` may see a custom domain: one in a zone of theirs
+/// (crate::tenancy), as the zone's records are; other users' are left out
+/// of lists and answered as not there.
+fn sees_domain(who: &Principal, d: &crate::store::Data, w: &crate::workers::domains::WorkerDomain) -> bool {
+    let owner = d.zones.iter().find(|z| z.id == w.meta.zone_id).and_then(|z| z.owner.as_deref());
+    crate::tenancy::may_see(who, owner)
+}
+
+/// A custom domain changes a zone's Worker routing and its DNS records, so
+/// an API token needs the right to change both in each zone touched, as
+/// those paths ask; without it the answer is Cloudflare's authentication
+/// error. (Who may write at all, administrators only, the `auth`
+/// middleware has already decided: these are account-level paths.)
+fn may_bind_in(who: &Principal, zones: &std::collections::BTreeSet<String>) -> Result<(), ApiError> {
+    if !matches!(who.via, Via::Token) {
+        return Ok(());
+    }
+    let user = who.user_id.clone().unwrap_or_default();
+    for z in zones {
+        let allowed = who
+            .grant
+            .as_ref()
+            .is_some_and(|g| g.allows("PUT", &format!("/zones/{z}/workers/routes"), &user) && g.allows("POST", &format!("/zones/{z}/dns_records"), &user));
+        if !allowed {
+            return Err(ApiError(StatusCode::FORBIDDEN, 10000, format!("Authentication error: this token may not change the Worker routes and DNS records of the zone {z}")));
+        }
+    }
+    Ok(())
+}
+
+/// The panel's own host name is answered by the panel before any Worker:
+/// binding it would do nothing but hide that.
+fn not_the_panel(st: &ApiState, binds: &[crate::workers::domains::Bind]) -> Result<(), ApiError> {
+    match binds.iter().find(|b| st.panel_host.as_deref().is_some_and(|p| p.trim().trim_end_matches('.').eq_ignore_ascii_case(&b.hostname))) {
+        Some(b) => Err(bad(format!("'{}' is the panel's host name", b.hostname))),
+        None => Ok(()),
+    }
+}
+
+/// The zones that binding `binds` touches, each found as the binding will.
+fn zones_of(st: &ApiState, binds: &[crate::workers::domains::Bind]) -> Result<std::collections::BTreeSet<String>, ApiError> {
+    let zones = st.store.list_zones();
+    binds.iter().map(|b| Ok(crate::workers::domains::zone_for(b, &zones)?.id.clone())).collect()
+}
+
+async fn list_worker_domains(State(st): St, axum::Extension(who): Who, Query(q): Params) -> ApiResult {
+    use crate::workers::domains;
+    let out = st.store.with_data(|d| d.worker_domains.iter().filter(|w| sees_domain(&who, d, w) && domains::filtered(w, d, &q)).map(|w| domains::view(w, d)).collect());
+    paginated(out, &q, 100)
+}
+
+async fn get_worker_domain(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    let found = st.store.with_data(|d| d.worker_domains.iter().find(|w| w.meta.id == id && sees_domain(&who, d, w)).map(|w| crate::workers::domains::view(w, d)));
+    ok(found.ok_or(StoreError::NotFound)?)
+}
+
+/// `PUT /workers/domains`: bind one host name (Cloudflare's "attach").
+async fn put_worker_domain(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> ApiResult {
+    use crate::workers::domains::{self, DomainOp};
+    let b = domains::parse_bind(&body::<Value>(&bytes)?).map_err(bad)?;
+    let binds = vec![b];
+    not_the_panel(&st, &binds)?;
+    may_bind_in(&who, &zones_of(&st, &binds)?)?;
+    let bound = st.store.worker_domains_async(move |_| Ok(binds.into_iter().map(DomainOp::Bind).collect())).await?;
+    wake_push(&st);
+    ok(st.store.with_data(|d| bound.first().map(|w| domains::view(w, d))).unwrap_or(Value::Null))
+}
+
+/// `DELETE /workers/domains/{id}`: remove a custom domain and its record.
+async fn delete_worker_domain(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    use crate::workers::domains::DomainOp;
+    let zone = st.store.with_data(|d| d.worker_domains.iter().find(|w| w.meta.id == id).map(|w| w.meta.zone_id.clone())).ok_or(StoreError::NotFound)?;
+    may_bind_in(&who, &std::collections::BTreeSet::from([zone]))?;
+    let step = DomainOp::Unbind(id.clone());
+    st.store.worker_domains_async(move |_| Ok(vec![step])).await?;
+    wake_push(&st);
+    ok(json!({ "id": id }))
+}
+
+/// wrangler's dry run (crate::workers::domains::changeset).
+async fn worker_domains_changeset(State(st): St, Path(name): Path<String>, Query(q): Params, bytes: Bytes) -> ApiResult {
+    use crate::workers::domains;
+    deployed_worker(&st, &name)?;
+    let binds = domains::parse_origins(&name, &body::<Value>(&bytes)?, false, false).map_err(bad)?;
+    not_the_panel(&st, &binds)?;
+    let replace = q.get("replace_state").is_some_and(|v| v == "true");
+    ok(st.store.with_data(|d| domains::changeset(d, &name, &binds, replace))?)
+}
+
+/// wrangler's `PUT .../domains/records`: the script's custom domains made
+/// what the body says, as one change. The answer is the script's custom
+/// domains afterwards.
+async fn put_worker_domain_records(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
+    use crate::workers::domains;
+    deployed_worker(&st, &name)?;
+    let (binds, scope) = domains::parse_records(&name, &body::<Value>(&bytes)?).map_err(bad)?;
+    not_the_panel(&st, &binds)?;
+    let mut touched = zones_of(&st, &binds)?;
+    if scope {
+        let dropped: Vec<String> = st.store.with_data(|d| {
+            d.worker_domains.iter().filter(|w| w.service == name && !binds.iter().any(|b| b.hostname == w.hostname)).map(|w| w.meta.zone_id.clone()).collect()
+        });
+        touched.extend(dropped);
+    }
+    may_bind_in(&who, &touched)?;
+    let script = name.clone();
+    st.store.worker_domains_async(move |d| Ok(domains::records_ops(d, &script, binds, scope))).await?;
+    wake_push(&st);
+    let out = st.store.with_data(|d| d.worker_domains.iter().filter(|w| w.service == name).map(|w| domains::view(w, d)).collect());
     ok(Value::Array(out))
 }
 
@@ -6483,6 +6610,269 @@ mod tests {
         let (sc, _) = ask(&read_only, "PUT", "/scripts/w1/schedules", "[]").await;
         assert_eq!(sc, StatusCode::FORBIDDEN);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn custom_domains_are_bound_and_removed_with_their_record_by_administrators_only() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-wdom-{}", uuid::Uuid::new_v4().simple()));
+        let mut st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        Arc::get_mut(&mut st).expect("no other handle yet").panel_host = Some("panel.example.com".into());
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let code = |b: &[u8]| json_of(b)["errors"][0]["code"].clone();
+        let acct = format!("/client/v4/accounts/{}/workers", crate::tokens::account_id());
+        let com = st.store.create_zone("example.com").unwrap().id;
+        let net = st.store.create_zone("example.net").unwrap().id;
+        let js = b"export default { fetch() { return new Response('ok'); } }".to_vec();
+        for name in ["w1", "w2"] {
+            let (sc, _) = call(&mut app, "PUT", &format!("/client/v4/workers/scripts/{name}"), js.clone()).await;
+            assert_eq!(sc, StatusCode::OK);
+        }
+        let records_at = |host: &str| st.store.list_records(&com).unwrap().1.into_iter().filter(|r| r.name == host).collect::<Vec<_>>();
+
+        // bind: the answer has Cloudflare's fields, and the record is there
+        let (sc, b) = call(&mut app, "PUT", &format!("{acct}/domains"), json!({ "hostname": "Shop.Example.com", "service": "w1", "environment": "production", "zone_id": com }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let d = json_of(&b)["result"].clone();
+        for key in ["id", "hostname", "service", "environment", "zone_id", "zone_name", "cert_id"] {
+            assert!(d.get(key).is_some(), "{key}: {d}");
+        }
+        assert_eq!((d["hostname"].clone(), d["zone_name"].clone(), d["service"].clone()), (json!("shop.example.com"), json!("example.com"), json!("w1")));
+        let id = d["id"].as_str().unwrap().to_string();
+        let rec = records_at("shop.example.com");
+        assert_eq!((rec.len(), rec[0].rtype.as_str(), rec[0].content.as_str(), rec[0].proxied), (1, "AAAA", "100::", true));
+        // nothing covered the name: a pack was ordered for it, and the answer says so
+        let packs_for = |host: &str| st.store.all_packs().into_iter().filter(|p| p.hosts == [host]).collect::<Vec<_>>();
+        let pack = packs_for("shop.example.com");
+        assert_eq!((pack.len(), pack[0].validation_method.as_str()), (1, "auto"));
+        assert_eq!((d["cert_id"].clone(), d["cert_status"].clone(), d["cert_auto"].clone()), (json!(pack[0].meta.id), json!("pending"), json!(true)));
+        let (sc, b) = call(&mut app, "GET", &format!("/client/v4/zones/{com}/ssl/certificate_packs/{}", pack[0].meta.id), vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["hosts"].clone()), (StatusCode::OK, json!(["shop.example.com"])));
+        // read back: one, the list, its filters, and wrangler's records paths
+        let (sc, b) = call(&mut app, "GET", &format!("{acct}/domains/{id}"), vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["hostname"].clone()), (StatusCode::OK, json!("shop.example.com")));
+        let (_, b) = call(&mut app, "GET", &format!("{acct}/domains/records/{id}"), vec![]).await;
+        assert_eq!(json_of(&b)["result"]["service"], json!("w1"));
+        for (query, n) in [("", 1), ("?service=w1", 1), ("?service=w2", 0), ("?hostname=SHOP.example.com", 1), (&format!("?zone_id={net}"), 0), ("?zone_name=example.com", 1), ("?environment=production", 1)] {
+            let (sc, b) = call(&mut app, "GET", &format!("{acct}/domains{query}"), vec![]).await;
+            assert_eq!((sc, json_of(&b)["result"].as_array().unwrap().len()), (StatusCode::OK, n), "{query}");
+        }
+        let (_, b) = call(&mut app, "GET", &format!("{acct}/domains/records?page=0&per_page=5&service=w1&environment=production"), vec![]).await;
+        assert_eq!(json_of(&b)["result"].as_array().unwrap().len(), 1);
+        let (sc, _) = call(&mut app, "GET", &format!("{acct}/domains/nope"), vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        // the record is the custom domain's
+        let (sc, b) = call(&mut app, "DELETE", &format!("/client/v4/zones/{com}/dns_records/{}", rec[0].id), vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        let (sc, _) = call(&mut app, "POST", &format!("/client/v4/zones/{com}/dns_records"), json!({ "type": "A", "name": "shop", "content": "192.0.2.1" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        assert_eq!(records_at("shop.example.com").len(), 1);
+
+        // conflicts, overrides and refusals
+        let (sc, _) = call(&mut app, "POST", &format!("/client/v4/zones/{com}/dns_records"), json!({ "type": "A", "name": "www", "content": "192.0.2.2", "proxied": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let www = json!({ "hostname": "www.example.com", "service": "w2" });
+        let (sc, b) = call(&mut app, "PUT", &format!("{acct}/domains"), www.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        assert!(json_of(&b)["errors"][0]["message"].as_str().unwrap().contains("override_existing_dns_record"));
+        assert_eq!(records_at("www.example.com")[0].content, "192.0.2.2", "nothing changed");
+        let (sc, _) = call(&mut app, "PUT", &format!("{acct}/domains"), json!({ "hostname": "www.example.com", "service": "w2", "override_existing_dns_record": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(records_at("www.example.com")[0].content, "100::");
+        for (body, status) in [
+            (json!({ "hostname": "x.example.org", "service": "w1" }), StatusCode::BAD_REQUEST),
+            (json!({ "hostname": "x.example.com", "service": "w1", "zone_id": net }), StatusCode::BAD_REQUEST),
+            (json!({ "hostname": "x.example.com", "service": "w1", "zone_id": "no-such-zone" }), StatusCode::BAD_REQUEST),
+            (json!({ "hostname": "x.example.com", "service": "missing" }), StatusCode::BAD_REQUEST),
+            (json!({ "hostname": "*.example.com", "service": "w1" }), StatusCode::BAD_REQUEST),
+            (json!({ "hostname": "x.example.com", "service": "w1", "environment": "staging" }), StatusCode::BAD_REQUEST),
+            (json!({ "hostname": "panel.example.com", "service": "w1" }), StatusCode::BAD_REQUEST),
+            (json!({ "service": "w1" }), StatusCode::BAD_REQUEST),
+            (json!({ "hostname": "shop.example.com", "service": "w2", "override_existing_origin": false }), StatusCode::CONFLICT),
+        ] {
+            let (sc, b) = call(&mut app, "PUT", &format!("{acct}/domains"), body.to_string().into_bytes()).await;
+            assert_eq!(sc, status, "{body}: {}", String::from_utf8_lossy(&b));
+        }
+        assert_eq!(st.store.all_items::<crate::workers::domains::WorkerDomain>().len(), 2);
+        // a Worker with a custom domain stays
+        let (sc, _) = call(&mut app, "DELETE", "/client/v4/workers/scripts/w2", vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+
+        // nobody but an administrator binds or removes one, not even in a zone of their own
+        let editor = signed_in_editor(&st, &mut app, "dana").await;
+        let as_editor = || vec![("authorization", editor.as_str()), ("content-type", "application/json")];
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/zones", as_editor(), json!({ "name": "example.org" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let own = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+        for (method, path, body) in [
+            ("PUT", "/domains".to_string(), json!({ "hostname": "app.example.org", "service": "w1" }).to_string()),
+            ("PUT", "/domains".to_string(), json!({ "hostname": "shop.example.com", "service": "w2" }).to_string()),
+            ("DELETE", format!("/domains/{id}"), String::new()),
+            ("POST", "/scripts/w1/domains/changeset".to_string(), json!([{ "hostname": "app.example.org" }]).to_string()),
+            ("PUT", "/scripts/w1/domains/records".to_string(), json!({ "override_scope": true, "origins": [] }).to_string()),
+        ] {
+            let (sc, _, b) = call_raw(&mut app, method, &format!("{acct}{path}"), as_editor(), body.into_bytes()).await;
+            assert_eq!((sc, code(&b)), (StatusCode::FORBIDDEN, json!(2010)), "{method} {path}");
+        }
+        assert_eq!(st.store.all_items::<crate::workers::domains::WorkerDomain>().len(), 2, "nothing changed");
+        assert!(st.store.list_records(&own).unwrap().1.iter().all(|r| r.name != "app.example.org"));
+        // and sees only those in zones of their own: none
+        let (sc, _, b) = call_raw(&mut app, "GET", &format!("{acct}/domains"), as_editor(), vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"].clone()), (StatusCode::OK, json!([])));
+        let (sc, _, _) = call_raw(&mut app, "GET", &format!("{acct}/domains/{id}"), as_editor(), vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        // a token needs the Workers permission and, in each zone, Workers routes and DNS
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let Login::Session(session, _) = st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() else { panic!("expected signed in") };
+        let as_admin = format!("Bearer {session}");
+        let account = json!({ format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" });
+        let in_com = json!({ format!("com.cloudflare.api.account.zone.{com}"): "*" });
+        let mut token = async |policies: Value| {
+            let spec = json!({ "name": "domains", "policies": policies });
+            let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", vec![("authorization", &as_admin), ("content-type", "application/json")], spec.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap())
+        };
+        let scripts = json!({ "effect": "allow", "resources": account, "permission_groups": [{ "name": "Workers Scripts Write" }] });
+        let routes_only = token(json!([scripts, { "effect": "allow", "resources": in_com, "permission_groups": [{ "name": "Workers Routes Write" }] }])).await;
+        let both = token(json!([scripts, { "effect": "allow", "resources": in_com, "permission_groups": [{ "name": "Workers Routes Write" }, { "name": "DNS Write" }] }])).await;
+        let mut ask = async |bearer: &str, method: &str, path: &str, body: Value| {
+            let h = vec![("authorization", bearer), ("content-type", "application/json")];
+            let (sc, _, b) = call_raw(&mut app, method, &format!("{acct}{path}"), h, if body.is_null() { vec![] } else { body.to_string().into_bytes() }).await;
+            (sc, b)
+        };
+        let (sc, b) = ask(&routes_only, "PUT", "/domains", json!({ "hostname": "api.example.com", "service": "w1" })).await;
+        assert_eq!((sc, code(&b)), (StatusCode::FORBIDDEN, json!(10000)));
+        let (sc, b) = ask(&both, "PUT", "/domains", json!({ "hostname": "api.example.com", "service": "w1" })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let api_id = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+        let (sc, _) = ask(&both, "PUT", "/domains", json!({ "hostname": "api.example.net", "service": "w1" })).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "another zone");
+        let (sc, _) = ask(&routes_only, "DELETE", &format!("/domains/{api_id}"), Value::Null).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+        let (sc, _) = ask(&both, "DELETE", &format!("/domains/{api_id}"), Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(records_at("api.example.com").is_empty());
+        assert!(packs_for("api.example.com").is_empty(), "its pack went with it");
+
+        // unbinding removes the record; the name can then take records again
+        let (sc, b) = call(&mut app, "DELETE", &format!("{acct}/domains/{id}"), vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["id"].clone()), (StatusCode::OK, json!(id)));
+        assert!(records_at("shop.example.com").is_empty());
+        assert!(packs_for("shop.example.com").is_empty());
+        assert_eq!(packs_for("www.example.com").len(), 1, "another custom domain's pack stays");
+        let (sc, _) = call(&mut app, "DELETE", &format!("{acct}/domains/{id}"), vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        let (sc, _) = call(&mut app, "POST", &format!("/client/v4/zones/{com}/dns_records"), json!({ "type": "A", "name": "shop", "content": "192.0.2.1" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wrangler_deploys_custom_domains_with_a_changeset_then_the_records_call() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-wcd-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let acct = format!("/client/v4/accounts/{}/workers", crate::tokens::account_id());
+        let com = st.store.create_zone("example.com").unwrap().id;
+        let js = b"export default { fetch() { return new Response('ok'); } }".to_vec();
+        for name in ["compat-worker", "other"] {
+            call(&mut app, "PUT", &format!("{acct}/scripts/{name}"), js.clone()).await;
+        }
+        call(&mut app, "PUT", &format!("{acct}/domains"), json!({ "hostname": "theirs.example.com", "service": "other" }).to_string().into_bytes()).await;
+        call(&mut app, "POST", &format!("/client/v4/zones/{com}/dns_records"), json!({ "type": "CNAME", "name": "taken", "content": "origin.example.net" }).to_string().into_bytes()).await;
+
+        // what wrangler 4 sends: the origins as its config has them
+        let origins = json!([{ "hostname": "shop.example.com" }, { "hostname": "taken.example.com", "zone_name": "example.com" }, { "hostname": "theirs.example.com" }]);
+        let (sc, b) = call(&mut app, "POST", &format!("{acct}/scripts/compat-worker/domains/changeset?replace_state=true"), origins.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let c = json_of(&b)["result"].clone();
+        assert_eq!(c["added"][0]["hostname"], json!("shop.example.com"));
+        assert_eq!(c["conflicting"][0]["hostname"], json!("taken.example.com"));
+        assert_eq!((c["updated"][0]["modified"].clone(), c["updated"][0]["service"].clone()), (json!(true), json!("other")));
+        assert_eq!(c["removed"], json!([]));
+        assert_eq!(st.store.all_items::<crate::workers::domains::WorkerDomain>().len(), 1, "a dry run");
+        // on a terminal, wrangler reads the one it would take over
+        let other_id = c["updated"][0]["id"].as_str().unwrap().to_string();
+        let (_, b) = call(&mut app, "GET", &format!("{acct}/domains/records/{other_id}"), vec![]).await;
+        assert_eq!(json_of(&b)["result"]["service"], json!("other"));
+        // without the overrides: 409, nothing done
+        let put = |origin: bool, dns: bool| json!({ "override_scope": true, "override_existing_origin": origin, "override_existing_dns_record": dns, "origins": origins }).to_string().into_bytes();
+        let (sc, _) = call(&mut app, "PUT", &format!("{acct}/scripts/compat-worker/domains/records"), put(false, true)).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        let (sc, _) = call(&mut app, "PUT", &format!("{acct}/scripts/compat-worker/domains/records"), put(true, false)).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        assert_eq!(st.store.all_items::<crate::workers::domains::WorkerDomain>().len(), 1);
+        // what wrangler sends without a terminal: both overrides
+        let (sc, b) = call(&mut app, "PUT", &format!("{acct}/scripts/compat-worker/domains/records"), put(true, true)).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["result"].as_array().unwrap().len(), 3);
+        // a later deploy without one of them drops it, and its record
+        let fewer = json!({ "override_scope": true, "override_existing_origin": false, "override_existing_dns_record": false, "origins": [{ "hostname": "shop.example.com" }] });
+        let (sc, b) = call(&mut app, "POST", &format!("{acct}/scripts/compat-worker/domains/changeset?replace_state=true"), fewer["origins"].to_string().into_bytes()).await;
+        assert_eq!((sc, json_of(&b)["result"]["removed"].as_array().unwrap().len()), (StatusCode::OK, 2));
+        let (sc, _) = call(&mut app, "PUT", &format!("{acct}/scripts/compat-worker/domains/records"), fewer.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let left: Vec<String> = st.store.all_items::<crate::workers::domains::WorkerDomain>().into_iter().map(|w| w.hostname).collect();
+        assert_eq!(left, vec!["shop.example.com"]);
+        assert!(st.store.list_records(&com).unwrap().1.iter().all(|r| r.name != "taken.example.com" && r.name != "theirs.example.com"));
+        // refused shapes, and a Worker that is not there
+        for body in [json!([{ "hostname": "shop.example.com", "previews_enabled": true }]), json!([{ "hostname": "shop.example.com", "enabled": false }]), json!({}), json!([{ "hostname": "x.example.org" }])] {
+            let (sc, _) = call(&mut app, "POST", &format!("{acct}/scripts/compat-worker/domains/changeset"), body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{body}");
+        }
+        let (sc, b) = call(&mut app, "POST", &format!("{acct}/scripts/missing/domains/changeset"), b"[]".to_vec()).await;
+        assert_eq!((sc, json_of(&b)["errors"][0]["code"].clone()), (StatusCode::NOT_FOUND, json!(10007)));
+        // the plain routes call still says where custom domains go
+        let (sc, b) = call(&mut app, "PUT", &format!("{acct}/scripts/compat-worker/routes"), json!([{ "pattern": "shop.example.com", "custom_domain": true }]).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        assert!(json_of(&b)["errors"][0]["message"].as_str().unwrap().contains("domains/records"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_panels_file_upload_takes_a_bundle_of_about_a_mebibyte_and_refuses_more_than_the_limits() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-big-{}", uuid::Uuid::new_v4().simple()));
+        let mut app = router(make_test_state(&dir, crate::sync::NodeRole::Peer));
+        let boundary = "----fucf-panel-upload-7";
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        // an esbuild-like bundle: many small functions, then the export
+        let mut module = String::new();
+        let mut i = 0;
+        while module.len() < 1_000_000 {
+            module += &format!("function helper_{i}(a, b) {{ const s = \"padding text {i}\"; return a + b + s.length; }}\n");
+            i += 1;
+        }
+        module += "var worker_default = { async fetch() { return new Response(String(helper_0(1, 2))); } };\nexport { worker_default as default };\n";
+        // as the panel builds it: metadata, then the file
+        let form = |module: &str| {
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"metadata\"; filename=\"blob\"\r\nContent-Type: application/json\r\n\r\n{{\"main_module\":\"index.js\",\"bindings\":[]}}\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"index.js\"; filename=\"index.js\"\r\nContent-Type: application/javascript+module\r\n\r\n{module}\r\n--{boundary}--\r\n"
+            )
+            .into_bytes()
+        };
+        let headers = vec![("authorization", "Bearer test-token"), ("content-type", ct.as_str())];
+        let body = form(&module);
+        assert!(body.len() > 1_000_000 && module.len() <= 1 << 20);
+        let (sc, _, b) = call_raw(&mut app, "PUT", "/client/v4/workers/scripts/big", headers.clone(), body).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b[..b.len().min(400)]));
+        let (sc, b) = call(&mut app, "GET", "/client/v4/workers/scripts/big", vec![]).await;
+        assert_eq!((sc, b.len()), (StatusCode::OK, module.len()));
+        // a script over the store's 1 MiB is refused as it is anywhere else
+        let (sc, _, b) = call_raw(&mut app, "PUT", "/client/v4/workers/scripts/big", headers.clone(), form(&"x".repeat((1 << 20) + 1))).await;
+        assert_eq!((sc, serde_json::from_slice::<Value>(&b).unwrap()["errors"][0]["message"].clone()), (StatusCode::BAD_REQUEST, json!("script exceeds 1 MiB")));
+        // a body over the upload limit: refused before it is read
+        let over = "x".repeat(crate::workers::upload::MAX_UPLOAD);
+        let (sc, _, _) = call_raw(&mut app, "PUT", "/client/v4/workers/scripts/big", headers, form(&over)).await;
+        assert_eq!(sc, StatusCode::PAYLOAD_TOO_LARGE);
+        let (_, b) = call(&mut app, "GET", "/client/v4/workers/scripts/big", vec![]).await;
+        assert_eq!(b.len(), module.len(), "the stored script is as it was");
         let _ = std::fs::remove_dir_all(dir);
     }
 

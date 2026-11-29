@@ -2092,7 +2092,8 @@ impl Edge {
             {
                 return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
             }
-            if let Some(zone) = snap_cgi.edge_zone(&host) {
+            // (a Worker custom domain leaves them to the edge: routes do not apply on its host)
+            if let Some(zone) = snap_cgi.edge_zone(&host).filter(|z| !z.is_worker_domain(&host)) {
                 let path = req.uri().path().to_string();
                 if let Some(route) = zone.routes.iter().find(|r| r.matches(&host, &path)) {
                     if let Some(script_name) = &route.script {
@@ -2406,8 +2407,12 @@ impl Edge {
             // snippets: after the transform rules, before the route to a Worker (crate::workers::snippets)
             snippets = crate::workers::snippets::on_request(zone, &mut info, &mut headers).await?;
 
-            let route = zone.routes.iter().find(|r| r.matches(&info.host, &info.path));
-            worker = route.and_then(|r| r.script.as_ref()).and_then(|name| snap.workers.get(name));
+            // the Worker custom domain of the host, else the most specific route (crate::workers::domains)
+            worker = zone.worker_for(&info.host, &info.path).and_then(|name| snap.workers.get(name));
+            if worker.is_none() && zone.is_worker_domain(&info.host) {
+                // a custom domain has no origin to fall back on
+                return Err(EdgeError::new(500, "Worker not found", "the Worker of this custom domain is not on this node"));
+            }
         }
 
         // rate limits that count answers by their status need the request once the answer is there

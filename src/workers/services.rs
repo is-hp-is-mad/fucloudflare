@@ -31,7 +31,10 @@
 //! 7. With `routes`: `PUT /workers/scripts/{name}/routes` ([`parse_routes`],
 //!    [`route_ops`]) replaces the script's routes in whichever zones they
 //!    are, made through the zone's own route objects.
-//! 8. With `triggers.crons`: `PUT /workers/scripts/{name}/schedules`
+//! 8. With routes that have `custom_domain = true`: the custom domains API
+//!    (`.../domains/changeset`, then `.../domains/records`, see
+//!    `workers::domains`), next to the routes.
+//! 9. With `triggers.crons`: `PUT /workers/scripts/{name}/schedules`
 //!    ([`parse_schedules`]), the same crons `PATCH .../settings` sets.
 
 use crate::items::{in_zone, WorkerRoute, WorkerScript};
@@ -187,7 +190,8 @@ fn pattern_host(pattern: &str) -> &str {
 
 /// The body of `PUT /workers/scripts/{name}/routes`: an array of
 /// `{"pattern", "zone_id"?, "zone_name"?}`, as wrangler sends it. Custom
-/// domains (`custom_domain: true`) are another API and refused here, as is
+/// domains (`custom_domain: true`) are another API (crate::workers::domains)
+/// and refused here, as is
 /// a route naming another script, the same pattern twice, or more than
 /// [`MAX_ROUTES`] routes.
 pub fn parse_routes(name: &str, body: &Value) -> Result<Vec<RouteSpec>, String> {
@@ -205,7 +209,7 @@ pub fn parse_routes(name: &str, body: &Value) -> Result<Vec<RouteSpec>, String> 
         };
         let pattern = text("pattern")?.ok_or_else(|| format!("[{i}]: 'pattern' is missing"))?;
         if o.get("custom_domain").and_then(Value::as_bool) == Some(true) {
-            return Err(format!("[{i}]: custom domains are not supported: route the Worker with a pattern of a zone here"));
+            return Err(format!("[{i}]: custom domains are not routes: bind them with PUT /workers/domains (wrangler sends them to /workers/scripts/{name}/domains/records by itself)"));
         }
         if let Some(script) = text("script")? {
             if script != name {

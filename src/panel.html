@@ -1458,11 +1458,26 @@ async function viewWorkers() {
       "<b>还没有 Worker 脚本</b>请先创建一个 Worker 脚本。")) };
   }
 
-  return { title: "Workers & 存储", sub: "在边缘节点运行的 JavaScript，支持 fetch / email / scheduled、KV、D1 与 WebCrypto。", acts: btn("workerEdit", "新建脚本", {}, "pri"), body:
+  // custom domains (src/workers/domains.rs): the whole host name to one Worker, with its DNS record made here
+  const doms = await api("GET", "/workers/domains?per_page=100").catch(() => []);
+  C.workers = ws;
+  const admin = me.role === "admin";
+  return { title: "Workers & 存储", sub: "在边缘节点运行的 JavaScript，支持 fetch / email / scheduled、KV、D1 与 WebCrypto。", acts: btn("workerUpload", "上传文件", {}) + btn("workerEdit", "新建脚本", {}, "pri"), body:
     tabsHtml +
     card(`脚本 <span class="cnt">${ws.length}</span>`, "", table([{ label: "名称", fmt: w => `<b class="mono">${esc(w.id)}</b>` }, { label: "大小", fmt: w => bytes(w.size), cls: "num" }, { label: "更新时间", fmt: w => when(w.modified_on) }], ws,
-      w => lk("cronRun", "触发 Cron", { name: w.id }) + rowActs("workerEdit", "workerDel", { name: w.id }),
-      `<b>还没有脚本</b>写一个 fetch 处理函数，在边缘直接应答或改写请求。<br><br>${btn("workerEdit", "新建脚本", {}, "pri")}`)) };
+      w => lk("cronRun", "触发 Cron", { name: w.id }) + lk("workerUpload", "上传文件", { name: w.id }) + rowActs("workerEdit", "workerDel", { name: w.id }),
+      `<b>还没有脚本</b>写一个 fetch 处理函数，在边缘直接应答或改写请求；也可以上传 wrangler / esbuild 打包好的文件。<br><br>${btn("workerEdit", "新建脚本", {}, "pri")}`)) +
+    card(`自定义域名 <span class="cnt">${Array.isArray(doms) ? doms.length : 0}</span>`, admin && ws.length ? btn("wDomAdd", "绑定域名", {}, "pri sm") : "", table([
+      { label: "主机名", fmt: d => `<b class="mono">${esc(d.hostname)}</b>` },
+      { label: "Worker", fmt: d => `<span class="mono">${esc(d.service)}</span>` },
+      { label: "区域", fmt: d => esc(d.zone_name) },
+      { label: "证书", fmt: d => {
+        const st = { active: ["ok", "有效"], pending: ["", "申请中"], failed: ["bad", "申请失败"], custom: ["ok", "已上传"] }[d.cert_status] || ["warn", "自签名"];
+        return `<span class="st ${st[0]}"${d.cert_note ? ` title="${esc(d.cert_note)}"` : ""}>${st[1]}</span>${d.cert_auto ? ' <span class="tag">自动申请</span>' : ""}`;
+      } },
+      { label: "绑定时间", fmt: d => when(d.created_on) },
+    ], Array.isArray(doms) ? doms : [], admin ? d => lk("wDomDel", "解绑", { id: d.id, host: d.hostname }, "bad") : null,
+    "<b>还没有自定义域名</b>把整个主机名交给一个 Worker：自动添加一条代理的 DNS 记录（AAAA 100::），解绑时一起删除；没有证书覆盖这个名字时（完全托管的区域）自动申请一张，解绑时也一起删除；自定义域名优先于路由。只有管理员能绑定和解绑。")) };
 }
 
 // --------------------------------------------- Reverse Proxy (Caddy Repl.) ---
@@ -2397,6 +2412,40 @@ const A = {
     }, true);
   },
   workerDel: d => del("/workers/scripts/" + d.name, "脚本 " + d.name),
+  // The same multipart form wrangler deploy sends (src/workers/upload.rs): metadata, then one part per file.
+  workerUpload: d => openForm(d.name ? "上传脚本文件 " + d.name : "上传脚本文件", [
+    { k: "name", label: "名称", readonly: !!d.name, hint: "小写字母、数字、-、_；同名脚本的代码被替换，环境变量、绑定和 Cron 保持不变" },
+    { k: "format", label: "脚本格式", type: "select", options: [["module", "ES 模块（export default { fetch }）"], ["sw", "Service Worker（addEventListener(\"fetch\")）"]], def: "module" },
+    { type: "html", html: '<label class="f"><span>主模块</span><input type="file" id="wUpMain" accept=".js,.mjs,.cjs,text/javascript,application/javascript"><small>wrangler 或 esbuild 打包出的 .js 文件。脚本最多 1 MiB，整个上传最多 2 MiB。</small></label>' },
+    { type: "html", html: '<label class="f"><span>其他模块（可选，可多选）</span><input type="file" id="wUpMore" multiple><small>这里的 Worker 只能是一个模块（没有模块加载器）：带上其他文件时，服务端会拒绝并说明原因，请先打包成一个文件。</small></label>' },
+  ], { name: d.name }, async v => {
+    const name = String(v.name || "").trim();
+    if (!name) throw new Error("脚本名称不能为空");
+    const main = document.getElementById("wUpMain").files[0];
+    if (!main) throw new Error("请选择主模块文件");
+    const more = [...document.getElementById("wUpMore").files];
+    if (more.some(f => f.name === main.name || f.name === "metadata")) throw new Error("文件名不能重复，也不能叫 metadata");
+    if (main.size > 1 << 20) throw new Error(`主模块 ${bytes(main.size)}，超过 1 MiB`);
+    const total = [main, ...more].reduce((n, f) => n + f.size, 0);
+    if (total > 2 << 20) throw new Error(`一共 ${bytes(total)}，超过 2 MiB 的上传上限`);
+    const sw = v.format === "sw", js = sw ? "application/javascript" : "application/javascript+module";
+    const kind = f => /\.(m?js|cjs)$/i.test(f.name) ? js : /\.wasm$/i.test(f.name) ? "application/wasm" : /\.map$/i.test(f.name) ? "application/source-map" : "text/plain";
+    const fd = new FormData();
+    fd.append("metadata", new Blob([JSON.stringify(sw ? { body_part: main.name, bindings: [] } : { main_module: main.name, bindings: [] })], { type: "application/json" }), "blob");
+    fd.append(main.name, new Blob([main], { type: js }), main.name);
+    for (const f of more) fd.append(f.name, new Blob([f], { type: kind(f) }), f.name);
+    await api("PUT", "/workers/scripts/" + encodeURIComponent(name), fd, true);
+  }),
+  wDomAdd: () => openForm("绑定自定义域名", [
+    { k: "hostname", label: "主机名", hint: "如 shop.example.com，必须属于这里的某个区域；这个主机名的所有请求都交给 Worker，路由不再生效" },
+    { k: "service", label: "Worker 脚本", type: "select", options: (C.workers || []).map(w => w.id) },
+    { k: "override_existing_dns_record", label: "替换这个名字上已有的 A / AAAA / CNAME 记录", type: "check", hint: "不勾选时，已有记录会让绑定失败，什么都不改；其他类型（TXT、MX 等）不受影响" },
+  ], {}, v => api("PUT", "/workers/domains", { hostname: String(v.hostname || "").trim(), service: v.service, environment: "production", override_existing_dns_record: v.override_existing_dns_record })),
+  wDomDel: async d => {
+    if (!(await confirmBox(`解绑 ${d.host}？`, "会一起删除它的 DNS 记录（AAAA 100::），这个主机名不再由 Worker 应答。", "解绑"))) return;
+    await api("DELETE", "/workers/domains/" + encodeURIComponent(d.id));
+    toast("已解绑"); render();
+  },
 };
 
 // ------------------------------------------------------------- IP lists ----

@@ -311,6 +311,16 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - Worker 绑定 `writeDataPoint({blobs, doubles, indexes})`，按数据集存（SQLite，已有 rusqlite），带保留期；接口提供 SQL 子集查询（只读、限时、限行数）。
 - 测试：写入、查询子集、保留期清理、恶意 SQL 被拒。
 
+### [x] T29 Worker 自定义域名与面板上传
+
+- 用户 2026-11-29 加的：可以直接把域名绑定到 Worker，自动添加对应的 DNS 记录（照 Cloudflare 的 Workers Custom Domains）。
+- 接口照 Cloudflare 的 `/accounts/{id}/workers/domains`（列出、`PUT` 绑定、`GET`/`DELETE` 单个），字段 `hostname`、`service`、`zone_id`/`zone_name`、`environment`；绑定时在所属区域自动建一条代理的记录（AAAA `100::` 或照现有 Worker 路由的写法），整个主机名的请求都交给这个 Worker；解绑时删掉这条自动建的记录。已有同名记录时回 409，除非带 `override_existing_dns_record`；自动建的记录要能认出来（不让普通记录接口误删或改成别的，或者改了就解绑，二选一写清）。
+- wrangler 的 `routes = [{ pattern = "...", custom_domain = true }]` 走这套接口（T14 里现在是 400），照 wrangler 4 的调用顺序回答。
+- 证书：主机名在区域里，现有的证书或 ACME 流程能覆盖就用，不能就写清。
+- 租户：Worker 是账户级对象，绑定是账户级写，只有管理员能做（T12 的规则不放宽）。
+- 面板：Worker 页面可以直接选文件上传（单个脚本，或一个模块加附带模块，走 N12 的 multipart 上传），不必手打代码；上传大小上限写清，至少能传几百 KiB 的打包结果。面板里能给 Worker 绑定 / 解绑自定义域名。
+- 测试：绑定建记录、解绑删记录、冲突 409、override、跨区域与不存在的区域、非管理员被拒、wrangler 形状、面板上传的 multipart。
+
 ## 4. 交接记录
 
 每个任务完成后追加一段：加了什么文件、在哪里接的线、哪些地方没把握或需要第 1.4 节那些文件配合。
@@ -466,6 +476,14 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 照 Cloudflare 只收新鲜期至少 10 小时的对象，保留期按"上次使用"算（文件 mtime，重启时由文件本身重建索引，不另存索引文件）；过期超过 24 小时又没有校验值的不收。满了先删最久没用的。
 - 所有清除（URL、前缀、主机名、标签、全部、节点清空、单键 remove）都覆盖这一层，含 N6 的分片和元数据条；用一个清除计数让清除时还在路上的交接和读取作废。文件名是键的哈希，不来自 URL。关闭设置只停止读写，不删已存的。
 - 拿不准：磁盘层原有的"写入排在清除之后"竞态会带到 reserve；节点离线期间记录的清除重启后不补做（原有问题，reserve 保留 30 天，影响更大）；滚动升级旧节点会丢掉这个设置；跨盘移动和大目录启动扫描的速度没实测。
+
+### T29
+
+- Worker 自定义域名：`PUT /accounts/{id}/workers/domains` 绑定整个主机名，自动建代理的 `AAAA 100::` 记录，解绑时一起删；已有 A/AAAA/CNAME 回 409，带 `override_existing_dns_record` 才替换；这条记录受保护，普通记录接口改不了，绑定的名字上也不能再建 A/AAAA/CNAME。还有自定义域名的 Worker 删不掉，先解绑。
+- wrangler 4 的 `custom_domain = true` 走 changeset 预演，再 `PUT .../scripts/{name}/domains/records`；在边缘自定义域名优先于路由（`/cdn-cgi/` 仍归边缘）；只有管理员能写，令牌还要 Workers Scripts Write 和涉及区域的 Workers Routes Write、DNS Write。
+- 证书：区域里没有证书包或上传的证书覆盖这个名字时，在同一次修改里自动申请一个只含这个名字的证书包（`validation_method: auto`），`WorkerDomain.cert_pack_id` 记下它，解绑时只删它。只有完全托管的区域会自动申请（DNS-01）；部分托管的区域不申请，`cert_note` 说明原因。域名视图新增 `cert_status`（pending/active/failed/custom/none）和 `cert_auto`。
+- 面板 Workers 页加了"上传文件"（wrangler 形状的 multipart）和"自定义域名"卡片；脚本上限 1 MiB（store 原有），请求体 2 MiB（超过回 413）；附带模块仍照 N12 只收一个模块，多了回 400。
+- 拿不准：证书包没有数量上限，名字多时会撞 CA 的频率限制，建议用 `*.区域`；令牌不需要额外的 SSL 写权限（与 Cloudflare 一致）；旧节点不认识记录保护，滚动升级时可能删掉自动记录，重新绑定即可恢复；同时在两台节点绑定同一个名字可能留下多余记录。
 
 ## 5. 部署（通过 Komari）
 

@@ -235,6 +235,9 @@ pub struct Tombstones {
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub snippets: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub worker_domains: BTreeMap<String, SyncMeta>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -271,6 +274,10 @@ pub struct Data {
     /// like waiting rooms.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snippets: Vec<crate::workers::snippets::Snippet>,
+    /// Host names bound to Workers (crate::workers::domains); left out while
+    /// empty, like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_domains: Vec<crate::workers::domains::WorkerDomain>,
     pub nodes: Vec<EdgeNode>,
     pub steering: Vec<SteerRule>,
     pub local_proxy_rules: Vec<LocalProxyRule>,
@@ -345,6 +352,9 @@ pub struct ZoneSnap {
     pub api_shield: crate::edge::apishield::Inventory,
     /// Enabled snippets with their compiled expressions, in priority order.
     pub snippets: Vec<(Arc<crate::workers::snippets::Snippet>, Expr)>,
+    /// The zone's Worker custom domains: host name to the script that
+    /// answers all of it, ahead of the routes (see [`ZoneSnap::worker_for`]).
+    pub worker_domains: HashMap<String, String>,
 }
 
 impl ZoneSnap {
@@ -482,6 +492,7 @@ impl Snapshot {
                     custom_origins: HashMap::new(),
                     api_shield: Default::default(),
                     snippets: compile(&data.snippets, id, &lists, |r| r.enabled, |r| &r.expression, |r| r.priority).into_iter().map(|(s, e)| (Arc::new(s), e)).collect(),
+                    worker_domains: crate::workers::domains::by_host(&data.worker_domains, id),
                 };
                 (id, snap)
             })
@@ -807,6 +818,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         custom_hostnames,
         api_operations,
         snippets,
+        worker_domains,
     );
     macro_rules! bump_tombs {
         ($($field:ident),* $(,)?) => {
@@ -845,6 +857,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         custom_hostnames,
         api_operations,
         snippets,
+        worker_domains,
     );
     sync_telemetry_projections(d);
     clock.advance_floor(max_ver.0, max_ver.1);
@@ -879,6 +892,7 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.custom_hostnames, durable_ttl_ms);
     prune(&mut d.tombstones.api_operations, durable_ttl_ms);
     prune(&mut d.tombstones.snippets, durable_ttl_ms);
+    prune(&mut d.tombstones.worker_domains, durable_ttl_ms);
     prune(&mut d.tombstones.nodes, durable_ttl_ms);
     prune(&mut d.tombstones.steering, durable_ttl_ms);
     prune(&mut d.tombstones.local_proxy_rules, durable_ttl_ms);
@@ -932,6 +946,8 @@ struct ConfigDeltaPayload {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     snippets: Vec<crate::workers::snippets::Snippet>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    worker_domains: Vec<crate::workers::domains::WorkerDomain>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     nodes: Vec<EdgeNode>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     steering: Vec<SteerRule>,
@@ -965,7 +981,7 @@ struct ConfigDeltaPayload {
 /// whole truth for each of them: what is not in it was deleted, possibly so
 /// long ago that the sender no longer keeps the tombstone. Telemetry and the
 /// ACME lease are not among them: each is newest-wins by itself.
-const SNAPSHOT_COLLECTIONS: [&str; 27] = [
+const SNAPSHOT_COLLECTIONS: [&str; 28] = [
     "zones",
     "records",
     "firewall_rules",
@@ -985,6 +1001,7 @@ const SNAPSHOT_COLLECTIONS: [&str; 27] = [
     "custom_hostnames",
     "api_operations",
     "snippets",
+    "worker_domains",
     "nodes",
     "steering",
     "local_proxy_rules",
@@ -1051,6 +1068,7 @@ fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
     keep!(custom_hostnames, |x| x.meta.id.clone());
     keep!(api_operations, |x| x.meta.id.clone());
     keep!(snippets, |x| x.meta.id.clone());
+    keep!(worker_domains, |x| x.meta.id.clone());
     keep!(nodes, |n| n.id.clone());
     keep!(steering, |s| s.id.clone());
     keep!(local_proxy_rules, |r| r.id.clone());
@@ -2082,6 +2100,107 @@ impl Store {
         self.mutate_async(move |d, clock, sync_node| apply_delete_record(d, clock, sync_node, &z, &id_owned))
             .await
     }
+
+    // ---- Worker custom domains (crate::workers::domains) ----
+
+    /// Look at the configuration as it is, under the lock, without changing
+    /// it: for answers worked out from several collections at once (a
+    /// custom domain's zone name and certificate, wrangler's dry run).
+    pub fn with_data<T>(&self, f: impl FnOnce(&Data) -> T) -> T {
+        f(&self.data.lock().unwrap())
+    }
+
+    /// Bind and remove Worker custom domains as one change: `plan` sees the
+    /// configuration as it is at that moment and says what to do, and either
+    /// every step lands (with the records they make and delete) or, if one
+    /// fails, none does. The custom domains bound, in the order of the steps.
+    pub async fn worker_domains_async<F>(&self, plan: F) -> Result<Vec<crate::workers::domains::WorkerDomain>, StoreError>
+    where
+        F: FnOnce(&Data) -> Result<Vec<crate::workers::domains::DomainOp>, StoreError> + Send + 'static,
+    {
+        use crate::workers::domains::DomainOp;
+        self.mutate_async(move |d, clock, sync_node| {
+            let mut bound = Vec::new();
+            for op in plan(d)? {
+                match op {
+                    DomainOp::Bind(b) => bound.push(apply_bind_worker_domain(d, clock, sync_node, &b)?),
+                    DomainOp::Unbind(id) => apply_unbind_worker_domain(d, clock, sync_node, &id)?,
+                }
+            }
+            Ok(bound)
+        })
+        .await
+    }
+
+    /// Remove a record behind every check's back, as a node that knows
+    /// nothing of custom domains could.
+    #[cfg(test)]
+    pub fn drop_record_for_tests(&self, zone_id: &str, id: &str) {
+        let (z, id) = (zone_id.to_string(), id.to_string());
+        self.mutate(move |d, _, _| {
+            d.records.retain(|r| !(r.zone_id == z && r.id == id));
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+/// Bind one host name to a Worker (crate::workers::domains::plan_bind says
+/// what that takes): the records in the way go, the custom domain's own
+/// record is made unless it is there already, and the custom domain is
+/// saved (re-pointed, keeping its id, if the host name had one).
+fn apply_bind_worker_domain(
+    d: &mut Data,
+    clock: &HlcClock,
+    sync_node: &str,
+    b: &crate::workers::domains::Bind,
+) -> Result<crate::workers::domains::WorkerDomain, StoreError> {
+    use crate::workers::domains::{self, WorkerDomain};
+    let plan = domains::plan_bind(d, b)?;
+    for id in &plan.delete {
+        apply_delete_record(d, clock, sync_node, &plan.zone_id, id)?;
+    }
+    // a custom domain whose record went missing is set aside while its new
+    // record is made, which it would otherwise stand in the way of
+    let existing = plan.existing.as_ref().and_then(|id| d.worker_domains.iter().position(|w| &w.meta.id == id)).map(|i| d.worker_domains.remove(i));
+    let record_id = match &plan.record {
+        Some(id) => id.clone(),
+        None => apply_create_record(d, clock, sync_node, &plan.zone_id, domains::record_input(&b.hostname))?.1.id,
+    };
+    let id = existing.as_ref().map(|e| e.meta.id.clone());
+    let previous = existing.as_ref().map(|e| e.cert_pack_id.clone()).unwrap_or_default();
+    if let Some(e) = existing {
+        d.worker_domains.push(e);
+    }
+    // a certificate for the name when nothing covers it, ordered in this same change
+    let cert_pack_id = match domains::auto_pack(d, &plan.zone_id, &b.hostname, &previous) {
+        domains::AutoPack::Keep(pack) => pack,
+        domains::AutoPack::Order => apply_save_item::<CertificatePack>(d, clock, sync_node, &plan.zone_id, None, domains::pack_order(&b.hostname), true)?.meta.id,
+        domains::AutoPack::Nothing => String::new(),
+    };
+    let body = serde_json::json!({
+        "hostname": b.hostname,
+        "service": b.service,
+        "environment": domains::ENVIRONMENT,
+        "record_id": record_id,
+        "cert_pack_id": cert_pack_id,
+    });
+    apply_save_item::<WorkerDomain>(d, clock, sync_node, &plan.zone_id, id.as_deref(), body, true)
+}
+
+/// Remove a custom domain, then its record and the certificate pack binding
+/// ordered for it (each if it is still there; never a pack it did not order).
+fn apply_unbind_worker_domain(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
+    use crate::workers::domains::WorkerDomain;
+    let w = d.worker_domains.iter().find(|w| w.meta.id == id).cloned().ok_or(StoreError::NotFound)?;
+    apply_delete_item::<WorkerDomain>(d, clock, sync_node, &w.meta.zone_id, id)?;
+    if d.records.iter().any(|r| r.id == w.record_id && r.zone_id == w.meta.zone_id) {
+        apply_delete_record(d, clock, sync_node, &w.meta.zone_id, &w.record_id)?;
+    }
+    if !w.cert_pack_id.is_empty() && d.certificate_packs.iter().any(|p| p.meta.id == w.cert_pack_id && p.meta.zone_id == w.meta.zone_id) {
+        apply_delete_item::<CertificatePack>(d, clock, sync_node, &w.meta.zone_id, &w.cert_pack_id)?;
+    }
+    Ok(())
 }
 
 impl SyncProvider for Store {
@@ -2527,6 +2646,9 @@ fn apply_delete_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, name: &s
     if d.worker_routes.iter().any(|r| r.script.as_deref() == Some(name)) {
         return Err(StoreError::Conflict("script is still referenced by a route".into()));
     }
+    if let Some(w) = d.worker_domains.iter().find(|w| w.service == name) {
+        return Err(StoreError::Conflict(format!("script is still the Worker of the custom domain '{}'", w.hostname)));
+    }
     let before = d.workers.len();
     d.workers.retain(|w| w.name != name);
     if d.workers.len() == before {
@@ -2709,6 +2831,7 @@ fn apply_delete_zone(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) 
     cascade_items!(custom_hostnames);
     cascade_items!(api_operations);
     cascade_items!(snippets);
+    cascade_items!(worker_domains);
 
     // challenges belong to a pack or to a custom hostname (by its id)
     let packs: HashSet<String> = d.certificate_packs.iter().map(|p| p.meta.id.clone()).chain(d.custom_hostnames.iter().map(|h| h.meta.id.clone())).collect();
@@ -2773,6 +2896,7 @@ fn apply_update_record(
     if !d.records.iter().any(|r| r.zone_id == zone_id && r.id == id) {
         return Err(StoreError::RecordNotFound);
     }
+    crate::workers::domains::guard_record(d, id)?;
     let input = validate(d, &zone, input, Some(id))?;
     let z_sync = stamp_next(d, clock, sync_node, false);
     let r_sync = stamp_next(d, clock, sync_node, false);
@@ -2802,6 +2926,7 @@ fn apply_delete_record(d: &mut Data, clock: &HlcClock, sync_node: &str, zone_id:
     if !d.records.iter().any(|r| r.zone_id == zone_id && r.id == id) {
         return Err(StoreError::RecordNotFound);
     }
+    crate::workers::domains::guard_record(d, id)?;
     let z_sync = stamp_next(d, clock, sync_node, false);
     let r_tomb = stamp_next(d, clock, sync_node, true);
     touch_zone(d, zone_id, z_sync)?;
@@ -2846,6 +2971,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         custom_hostnames: d.custom_hostnames.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
         api_operations: d.api_operations.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
         snippets: d.snippets.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
+        worker_domains: d.worker_domains.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
         nodes: d.nodes.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         steering: d.steering.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         local_proxy_rules: d.local_proxy_rules.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
@@ -2882,6 +3008,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             custom_hostnames: filter_tombs(&d.tombstones.custom_hostnames, since),
             api_operations: filter_tombs(&d.tombstones.api_operations, since),
             snippets: filter_tombs(&d.tombstones.snippets, since),
+            worker_domains: filter_tombs(&d.tombstones.worker_domains, since),
             nodes: filter_tombs(&d.tombstones.nodes, since),
             steering: filter_tombs(&d.tombstones.steering, since),
             local_proxy_rules: filter_tombs(&d.tombstones.local_proxy_rules, since),
@@ -3074,6 +3201,7 @@ fn merge_delta_data(
     merge_items!(custom_hostnames);
     merge_items!(api_operations);
     merge_items!(snippets);
+    merge_items!(worker_domains);
 
     changed |= merge_collection(&mut rev, clock, &mut d.workers, &mut d.tombstones.workers, payload.workers, payload.tombstones.workers, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.nodes, &mut d.tombstones.nodes, payload.nodes, payload.tombstones.nodes, |n| n.id.clone(), |n| &n.sync, |n| &mut n.sync);
@@ -3148,6 +3276,7 @@ fn merge_delta_data(
     changed |= resolve_natural_key_collisions(&mut rev, &mut d.zones, &mut d.tombstones.zones, |z| z.id.clone(), |z| z.name.clone(), |z| &z.sync);
     changed |= resolve_natural_key_collisions(&mut rev, &mut d.nodes, &mut d.tombstones.nodes, |n| n.id.clone(), |n| n.name.clone(), |n| &n.sync);
     changed |= resolve_natural_key_collisions(&mut rev, &mut d.worker_routes, &mut d.tombstones.worker_routes, |r| r.meta.id.clone(), |r| r.pattern.clone(), |r| &r.meta.sync);
+    changed |= resolve_natural_key_collisions(&mut rev, &mut d.worker_domains, &mut d.tombstones.worker_domains, |w| w.meta.id.clone(), |w| w.hostname.clone(), |w| &w.meta.sync);
     changed |= resolve_natural_key_collisions(&mut rev, &mut d.email_rules, &mut d.tombstones.email_rules, |r| r.meta.id.clone(), |r| (r.meta.zone_id.clone(), r.address.clone()), |r| &r.meta.sync);
     changed |= resolve_natural_key_collisions(&mut rev, &mut d.spectrum_apps, &mut d.tombstones.spectrum_apps, |a| a.meta.id.clone(), |a| a.protocol.clone(), |a| &a.meta.sync);
 
@@ -3207,6 +3336,7 @@ fn merge_delta_data(
         cascade_tomb!(custom_hostnames);
         cascade_tomb!(api_operations);
         cascade_tomb!(snippets);
+        cascade_tomb!(worker_domains);
     }
 
     // Bump SOA serial locally when records changed without the zone itself changing.
@@ -3301,6 +3431,7 @@ fn validate(d: &Data, zone: &Zone, mut r: RecordInput, exclude: Option<&str>) ->
             return Err(StoreError::Conflict("an identical record already exists".into()));
         }
     }
+    crate::workers::domains::check_record(d, &zone.id, &r.name, &r.rtype)?;
     Ok(r)
 }
 

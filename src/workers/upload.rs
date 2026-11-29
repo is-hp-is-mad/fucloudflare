@@ -15,6 +15,14 @@ use serde_json::Value;
 /// More parts than this is not a single-file Worker, whatever they are.
 const MAX_PARTS: usize = 16;
 
+/// The largest body `PUT /workers/scripts/{name}` takes, a raw script or a
+/// multipart form with its metadata: 2 MiB, which was axum's default the
+/// route had without saying so, written down here so that it cannot change
+/// unnoticed. The script itself is held to 1 MiB by the store (it is kept
+/// in the configuration every node holds); the rest leaves room for the
+/// form's parts around a script of that size.
+pub const MAX_UPLOAD: usize = 2 << 20;
+
 /// Whether a `Content-Type` value announces a multipart form.
 pub fn is_multipart(content_type: &str) -> bool {
     media_type(content_type).eq_ignore_ascii_case("multipart/form-data")

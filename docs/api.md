@@ -1743,6 +1743,8 @@ stored as the script, byte for byte; other metadata fields (`compatibility_date`
 ignored. Refused with `400`, nothing stored: more than one module or any extra part (wasm, text or data
 modules, source maps), a non-JavaScript type, a missing or second `metadata` part, a `bindings` list that is
 not empty (set `vars`, `kv_bindings` and `d1_bindings` with `PATCH .../settings` instead), and `assets`.
+The script is at most 1 MiB (`400` above that), and the whole request body at most 2 MiB (`413`, before
+anything is read). The panel's Workers page uploads a file in this form too ("上传文件").
 
 So bundle into one file first. `wrangler deploy` bundles with esbuild by default, so a Worker that is one
 module after bundling deploys with it, pointed at the panel (`CLOUDFLARE_API_BASE_URL=$BASE`,
@@ -1751,13 +1753,13 @@ module after bundling deploys with it, pointed at the panel (`CLOUDFLARE_API_BAS
 - `workers_dev = false` and `preview_urls = false`: there is no workers.dev here;
 - no `vars` or other bindings (wrangler would send them in the upload's `bindings`): set them with
   `PATCH .../settings`;
-- `routes` with patterns (not `custom_domain = true`) in zones of the panel, and `triggers.crons` if any.
+- `routes` with patterns in zones of the panel, or `custom_domain = true` (see Worker custom domains below),
+  and `triggers.crons` if any.
 
 That covers the first deploy of a name. A later `wrangler deploy` of the same name does not finish: for a
 Worker that is already there, wrangler uploads through the versions API (`POST .../versions`, then
 `POST .../deployments`), and fucf keeps no versions, so both are refused with a `400` that says so (wrangler
-does not retry a `400`). Nor are `wrangler versions`, `wrangler rollback`, `wrangler delete` and custom
-domains (`/workers/domains`). `wrangler deploy --dry-run --outdir dist` writes the bundle without calling any
+does not retry a `400`). Nor are `wrangler versions`, `wrangler rollback` and `wrangler delete`. `wrangler deploy --dry-run --outdir dist` writes the bundle without calling any
 API; upload it yourself to replace a Worker, either form:
 
 ```
@@ -1777,6 +1779,105 @@ must outlive a request goes in KV or D1. Request and response bodies are bytes: 
 `new Response(body)` takes a string, an `ArrayBuffer` or any view on one (`Uint8Array`, `DataView`, ...),
 copied when the response is made. A byte body gets no `Content-Type` of its own. Bodies are limited to 16 MiB
 each, and one invocation may hand at most 64 MiB of byte bodies to the edge in all.
+
+### Worker custom domains
+
+A custom domain gives a whole host name of a zone to one Worker and makes the DNS record that brings its
+visitors to the edge, as Cloudflare's Workers custom domains do. Paths with or without `/accounts/{id}`:
+
+```
+GET    /workers/domains                       list; filters hostname, service, zone_id, zone_name, environment;
+                                              page and per_page (at most 100)
+PUT    /workers/domains                       {"hostname", "service", "environment"?, "zone_id"?, "zone_name"?,
+                                               "override_existing_dns_record"?, "override_existing_origin"?}
+GET    /workers/domains/{id}
+DELETE /workers/domains/{id}                  removes the custom domain and its record; answers {"id"}
+GET    /workers/domains/records               the same list, as wrangler asks it
+GET    /workers/domains/records/{id}          the same one
+POST   /workers/scripts/{name}/domains/changeset[?replace_state=true]
+                                              wrangler's dry run: [{"hostname", "zone_id"?, "zone_name"?}]
+PUT    /workers/scripts/{name}/domains/records
+                                              {"override_scope", "override_existing_origin",
+                                               "override_existing_dns_record", "origins": [...]}
+```
+
+A custom domain answers `id`, `hostname`, `service`, `environment` (always `production`), `zone_id`,
+`zone_name`, `cert_id`, `enabled` (true), `previews_enabled` (false), `created_on` and `modified_on`, and
+beside those `cert_status`, `cert_auto` and, without a certificate, `cert_note` (Certificates, below).
+
+**Binding.** The zone is the one `zone_id` or `zone_name` names (the host name must be in it), or else the
+closest zone that holds the host name; no such zone, an unknown or mismatched zone, a wildcard or `_`
+label, a certificate-only zone, the panel's own host name (`--panel-host`) and a Worker that is not there
+are a `400`.
+Binding is one change, all of it or nothing:
+
+- the A, AAAA and CNAME records already at the name are a `409` that names them, unless
+  `override_existing_dns_record` is true, which deletes them; other types (TXT, MX, CAA, ...) stay;
+- a proxied `AAAA 100::` record is made at the name, with the comment
+  `Worker custom domain: remove the custom domain to remove this record`. `100::` is the IPv6 discard prefix
+  (RFC 6666), Cloudflare's way of saying "no origin": the name resolves to the edge nodes, and nothing is
+  ever fetched from it;
+- when no certificate covers the host name in a fully hosted zone, a certificate pack is ordered for it
+  (Certificates, below);
+- the custom domain is stored with that record's id (and that pack's).
+
+`PUT /workers/domains` is an upsert, as on Cloudflare: binding a host name that is already bound points it
+at the given Worker and keeps its id and record. With `"override_existing_origin": false` a host name bound
+to another Worker is a `409` instead. A host name bound in another zone is always a `409`. A zone holds at
+most 100 custom domains.
+
+**The record is the custom domain's.** `PATCH`, `PUT` and `DELETE` of that record on
+`/zones/{id}/dns_records` are a `409` that says to remove the custom domain instead, and so is any new A,
+AAAA or CNAME record at a bound name. `DELETE /workers/domains/{id}` deletes the record with the custom
+domain; after that the name takes records again. A Worker that has custom domains cannot be deleted (`409`):
+remove them first (Cloudflare removes them with the Worker; here nothing goes away by surprise). Deleting the
+zone removes its custom domains and their records. Should the record go missing anyway (another node of an
+older version, a restored backup), binding the host name again makes it anew.
+
+**At the edge,** a custom domain takes precedence over the zone's Worker routes, as on Cloudflare: every path
+of the host name goes to its Worker, and ordinary routes on that host name, also those with
+`"script": null`, are not looked at. The edge's own `/cdn-cgi/` paths on that host name stay the edge's.
+Routes still apply to every other host name of the zone. Should the Worker not be on a node yet (a sync
+in flight), that node answers `500` rather than the empty origin.
+
+**Certificates.** `cert_id` is the certificate pack of the zone that covers the host name (the name itself,
+or the wildcard one level up; an active one first), or `null`, and `cert_status` is that pack's `status`
+(`pending`, `active`, `failed`), `custom` when only an uploaded certificate covers the name, or `none`.
+
+When neither a pack nor an uploaded certificate of the zone covers the host name, binding orders a pack in
+the same change, as `POST /zones/{id}/ssl/certificate_packs` with `{"hosts": ["<hostname>"],
+"validation_method": "auto"}` would, with the same checks; the managed pipeline then obtains it like any other
+pack, and it shows in the zone's packs. `cert_auto` is true while `cert_id` is that pack. Removing the custom
+domain (or wrangler's `PUT .../domains/records` dropping it) removes the pack it ordered, and never a pack it
+did not order: one that already covered the name, or one made later. Binding the same host name again (to
+re-point it) keeps its pack; if the pack was deleted in the meantime and nothing else covers the name, a new
+one is ordered.
+
+Only a fully hosted zone gets a pack this way: there `auto` means DNS-01, answered by the zone's own name
+servers here. In a partial zone `auto` means TLS-ALPN, which only succeeds once the owner's DNS points the
+name at the edge, which binding cannot do, so nothing is ordered there: `cert_status` is `none` and
+`cert_note` says to point the name here and then order a pack. Without a certificate, visitors get the edge's
+self-signed certificate for the zone. With the managed certificates switched off (`--acme-directory off`) a pack stays `pending`.
+There is no limit on packs per zone beyond the 100 custom domains a zone holds; the CA's own rate limits
+apply (Let's Encrypt: 50 certificates per registered domain a week), so bind many names under one wildcard
+pack (`*.example.com`) instead.
+
+**wrangler.** `routes = [{ pattern = "shop.example.com", custom_domain = true }]` deploys. wrangler 4
+keeps those apart from the other routes and sends `POST .../domains/changeset?replace_state=true` first, a
+dry run that changes nothing and answers `{"added", "removed", "updated", "conflicting"}`: an `updated` entry
+is `"modified": true` when the host name is another Worker's, and `conflicting` lists the host names with DNS
+records in the way. On a terminal it then reads `GET .../domains/records/{id}` for each modified one and asks;
+without one it goes on with both overrides. It finishes with `PUT .../domains/records`; with
+`"override_scope": true` the script's custom domains become exactly `origins` (the others are removed with
+their records), and the answer is the script's custom domains. `enabled: false` and
+`previews_enabled: true` are a `400`: there are no previews here, and a custom domain is always on.
+`PUT .../routes` with `custom_domain: true` is still a `400` that points here.
+
+**Who.** Custom domains are account-level objects: only administrators bind and remove them (anyone else gets
+`403` with code `2010`, in zones of their own too, since a Worker carries the account's bindings). Non-admin
+users see the custom domains of the zones they may see, and nothing else. An API token needs Workers Scripts
+Write, and also Workers Routes Write and DNS Write in each zone touched (bound, re-pointed or removed), as the
+routes and records paths would ask; without them the answer is `403` with code `10000`.
 
 ### Workers KV
 
