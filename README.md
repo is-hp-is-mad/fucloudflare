@@ -33,7 +33,8 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 | `--h3-front-cert` / `--h3-front-port` | 无 / `443` | 前置服务向访客出示的证书（PEM）和它的 UDP 端口；只对该证书覆盖的主机名通告 HTTP/3 |
 | `--edge-ttl` | `300` | 指向边缘的 DNS 应答的 TTL（秒）：`--cname-base` 下的名字用它，代理记录用它但最多 300（记录自己的 TTL 不管用）。节点故障或流量超限后，最长这么久之后访客才被调度走 |
 | `--dns-rrl` | `100` | 权威 DNS 的 UDP 响应限速（每个网络每个名字每秒的应答数），`0` 关闭，见"DNS 响应限速与内核层封禁" |
-| `--ban-export` | 无 | 把自动防火墙封禁的地址写成 nftables 脚本的文件路径，见"DNS 响应限速与内核层封禁" |
+| `--ban-export` | 无 | 把自动防火墙和四层防护封禁的地址写成 nftables 脚本的文件路径，见"DNS 响应限速与内核层封禁" |
+| `--ddos` 及 `--ddos-*` | 开 | 四层防护：按来源和网段数新连接、半开连接、UDP 包和无效的 QUIC 初始包，超过阈值的暂时封禁，见"四层防护（L3/4 DDoS）" |
 | `--origin-client-cert` / `--origin-client-key` | 无 | 回源时出示的客户端证书和私钥（PEM），两个要一起给，见"回源时出示客户端证书" |
 | `--mtls-ca` | 无 | 签发访客客户端证书的 CA（PEM，可多张）。配置后 HTTPS 和 HTTP/3 监听向访客要客户端证书（不强制），见"访客客户端证书（mTLS）" |
 | `--leaked-passwords` | 无 | 泄露密码的 SHA-1 哈希表文件（每行一个），给规则字段 `cf.waf.credential_check.password_leaked` 用，见"泄露凭据检测" |
@@ -372,6 +373,33 @@ TLS 1.3 下按访客客户端的偏好选：支持它的浏览器就用它，TLS
   （如 `2001:db8:1:2::/64`）写进 `banned6net`；存网段的集合必须声明 `flags interval`，只有这个新集合这样声明，`banned4`、`banned6` 的声明不变，
   所以加载过旧文件的宿主机不用先删集合就能加载新文件。规则里手写的键同样处理：单个地址进前两个集合，/16 及更长的 IPv6 网段进 `banned6net`，
   IPv4 网段和更短的 IPv6 网段不导出。
+
+### 四层防护（L3/4 DDoS）
+
+每个节点在还不知道是哪个域名之前，就在自己的套接字上数洪水（`src/edge/ddos.rs`），只看本进程看得到的，不改内核参数、不要额外权限。
+按来源（IPv4 地址、IPv6 /64）和网段（IPv4 /24、IPv6 /48）计数，10 秒一个窗口：
+
+| 指标 | 在哪里数 | 参数（环境变量） | 每个来源的默认阈值 |
+|------|----------|------------------|--------------------|
+| 新 TCP 连接 | HTTP、HTTPS、`--proxy-listen`、`--proxy-tls-listen`、Spectrum TCP | `--ddos-connections`（`FUCF_DDOS_CONNECTIONS`） | 每秒 500 |
+| 半开连接 | TLS 握手失败或 10 秒没完成；连上后 15 秒内一个请求也不发 | `--ddos-half-open`（`FUCF_DDOS_HALF_OPEN`） | 每 10 秒 500 |
+| UDP 包 | HTTP/3 的套接字（含 `--quic-fallback` 的分流器）、Spectrum UDP | `--ddos-datagrams`（`FUCF_DDOS_DATAGRAMS`） | 每秒 50000 |
+| 无效 QUIC 初始包 | 不足 1200 字节的初始包；分流器上还有首次来访却解不开的、ClientHello 没有 SNI 的、攒了超过一个 ClientHello 该有的量的 | `--ddos-quic-invalid`（`FUCF_DDOS_QUIC_INVALID`） | 每 10 秒 1000 |
+
+- 网段的阈值是来源的 `--ddos-prefix-factor` 倍（默认 10）。阈值写 0 关掉那一项，倍数写 0 不按网段数，`--ddos false` 整个关掉。
+  默认值按"大型 NAT 出口、整栋办公楼共用一个地址也碰不到"来定：浏览器对一个网站只开几条连接，每秒 5 万个包相当于一个地址用 HTTP/3 上传约 500 Mbit/s。
+- 一个窗口内达到阈值就封禁 `--ddos-ban` 秒（默认 600），同一来源再犯每次翻倍，最长 `--ddos-ban-max` 秒（默认 86400）；最后一次封禁结束这么久之后就忘掉它，重新从 600 秒算。
+  被封的来源新连接直接关掉、UDP 包直接丢掉，已有的连接不动。封禁只在本节点、只在内存里，进程重启就没了。
+- UDP 的来源地址能伪造，所以由两项 UDP 指标触发的封禁只挡 UDP（浏览器会从 HTTP/3 退回 TCP），由 TCP 指标触发的才两样都挡。
+- 永远不封：机群节点和 `--edge-ip` 的地址、`--ddos-allow`（`FUCF_DDOS_ALLOW`，逗号分隔）列出的地址、网段和 IP 列表（写成 `$名字`，配置一变就重读，
+  把地址加进列表就能立刻解封；写错的条目让节点起不来，列表名不存在只记一条警告），以及非公网地址（回环、内网、链路本地、`100.64.0.0/10`、ULA）——负载均衡后面没开 PROXY protocol 时所有访客都是它的地址。
+  开了 `--proxy-protocol` 就按 PROXY 头里的地址算。网段里只要有一个不封的地址，整个网段就不会被封。
+- 内存固定：计数表 32768 格（约 2 MiB），封禁最多 8192 条，满了先丢最早到期的。大量伪造地址各发一个包挤不掉真正在刷的来源，
+  被顶掉的格子从零开始数，所以最坏是漏掉一次封禁，不会把没刷的人封了。
+- 配了 `--ban-export` 的话封禁也写进同一个文件：单个地址进 `banned4`，IPv6 来源（/64）和 /48 进 `banned6net`，IPv4 /24 进新集合 `banned4net`；
+  只由 UDP 触发的进 `udpbanned4`、`udpbanned4net`、`udpbanned6net`，宿主机要自己加规则才生效，如 `nft add rule inet fucf input udp dport 443 ip saddr @udpbanned4 drop`。
+  同一集合里被更大网段包住的网段不再写（区间集合不接受重叠）。
+- 机群页每个节点卡片有"四层防护"一行（`GET /fleet` 的 `nodes[].status.ddos`）：累计计数、拒绝数和正在生效的封禁（最多列 50 条）。每次封禁也写日志，每分钟最多 10 条，其余合计一行。
 
 ### 限速的计数方式
 

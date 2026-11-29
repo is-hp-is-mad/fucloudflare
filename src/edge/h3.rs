@@ -43,9 +43,12 @@ pub fn endpoint(addr: SocketAddr, store: Arc<Store>) -> anyhow::Result<quinn::En
     transport.receive_window((16u32 * 1024 * 1024).into());
     transport.stream_receive_window((4u32 * 1024 * 1024).into());
     config.transport_config(Arc::new(transport));
-    // the socket may come from the process before (see crate::handoff)
+    // the socket may come from the process before (see crate::handoff);
+    // every datagram is counted, and dropped from banned sources (crate::edge::ddos)
     let socket = crate::handoff::udp(addr)?;
-    Ok(quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(config), socket, Arc::new(quinn::TokioRuntime))?)
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+    let socket = Arc::new(super::ddos::GuardedSocket(runtime.wrap_udp_socket(socket)?));
+    Ok(quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(config), socket, runtime)?)
 }
 
 pub async fn serve(endpoint: quinn::Endpoint, edge: Arc<Edge>) {

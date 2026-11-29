@@ -67,6 +67,7 @@ impl NodeInfo {
             "gfw": self.gfw.get(),
             "releases": { "enabled": self.updater.enabled(), "on_trial": !trusted, "rejected": rejected },
             "http3_front": self.front.as_ref().map(|front| json!({ "port": front.port, "certificate_expires_on": front.expires().map(crate::store::rfc3339) })),
+            "ddos": crate::edge::ddos::guard().status(crate::edge::stats::now_secs()),
         })
     }
 
@@ -121,6 +122,7 @@ mod tests {
         assert_eq!((&status["build"], &status["listeners"][0], &status["cache"]["max_bytes"]), (&json!(env!("CARGO_PKG_VERSION")), &json!("dns 127.0.0.1:53"), &json!(1 << 20)));
         assert!(status["exe"].as_str().is_some_and(|exe| exe.len() == 64) && status["releases"]["enabled"] == false && status["releases"]["on_trial"] == false);
         assert!(status["http3_front"].is_null() && status["limit_state"] == "ok" && status["pid"].as_u64().is_some());
+        assert!(status["ddos"]["window_seconds"].as_u64().is_some() && status["ddos"]["bans"].is_array(), "{}", status["ddos"]);
         assert!(node.run("purge_cache").await.unwrap().starts_with("cache emptied (0 objects"));
         assert!(node.run("format-the-disk").await.unwrap_err().contains("not something a node can be told"));
     }

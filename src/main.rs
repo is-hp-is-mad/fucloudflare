@@ -211,9 +211,53 @@ struct Args {
     /// Write the addresses the automatic firewall bans (by rules that block)
     /// to this file as an nftables script (sets `banned4`, `banned6` and, for
     /// the IPv6 /64 networks, `banned6net` of the table `inet fucf`), for the
-    /// host to load and drop them in the kernel.
+    /// host to load and drop them in the kernel. The bans of the L3/4
+    /// protection go there too (plus `banned4net`, and `udpbanned*` for
+    /// those from UDP alone).
     #[arg(long, env = "FUCF_BAN_EXPORT")]
     ban_export: Option<PathBuf>,
+
+    /// L3/4 protection (see edge::ddos): sources (IPv4 address, IPv6 /64)
+    /// and prefixes (/24, /48) that flood this node are refused for a while
+    /// and written to --ban-export. On unless set to false.
+    #[arg(long, env = "FUCF_DDOS", default_value_t = true, action = clap::ArgAction::Set)]
+    ddos: bool,
+
+    /// New TCP connections per second one source may open (over 10 s); 0: not counted.
+    #[arg(long, env = "FUCF_DDOS_CONNECTIONS", default_value_t = edge::ddos::Config::default().connections_per_sec)]
+    ddos_connections: u32,
+
+    /// Half-open connections (TLS handshakes that fail or time out, connections
+    /// silent until given up on) one source may have per 10 s; 0: not counted.
+    #[arg(long, env = "FUCF_DDOS_HALF_OPEN", default_value_t = edge::ddos::Config::default().half_open)]
+    ddos_half_open: u32,
+
+    /// UDP datagrams per second one source may send to HTTP/3 and Spectrum UDP
+    /// (over 10 s); 0: not counted. Bans from UDP keep the source off UDP only.
+    #[arg(long, env = "FUCF_DDOS_DATAGRAMS", default_value_t = edge::ddos::Config::default().datagrams_per_sec)]
+    ddos_datagrams: u32,
+
+    /// Invalid QUIC Initial packets one source may send per 10 s; 0: not counted.
+    #[arg(long, env = "FUCF_DDOS_QUIC_INVALID", default_value_t = edge::ddos::Config::default().quic_invalid)]
+    ddos_quic_invalid: u32,
+
+    /// A prefix (IPv4 /24, IPv6 /48) may do this many times what one source
+    /// may; 0: prefixes are not counted.
+    #[arg(long, env = "FUCF_DDOS_PREFIX_FACTOR", default_value_t = edge::ddos::Config::default().prefix_factor)]
+    ddos_prefix_factor: u32,
+
+    /// Seconds the first ban of a source lasts; each further one lasts twice as long.
+    #[arg(long, env = "FUCF_DDOS_BAN", default_value_t = edge::ddos::Config::default().ban_secs)]
+    ddos_ban: u64,
+
+    /// Seconds no ban lasts longer than (and after which a source is forgotten).
+    #[arg(long, env = "FUCF_DDOS_BAN_MAX", default_value_t = edge::ddos::Config::default().ban_max_secs)]
+    ddos_ban_max: u64,
+
+    /// Never banned by the L3/4 protection, besides the fleet's own nodes:
+    /// addresses, CIDR networks and IP lists (`$name`, read anew when the list changes).
+    #[arg(long = "ddos-allow", env = "FUCF_DDOS_ALLOW", value_delimiter = ',')]
+    ddos_allow: Vec<String>,
 
     /// Authenticated origin pulls: a certificate (PEM) this node presents to
     /// origins that ask for a client certificate, so they can take requests
@@ -719,6 +763,22 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    // L3/4 protection: set before the first listener counts anything
+    let ddos_allow = args.ddos_allow.iter().map(|a| a.trim()).filter(|a| !a.is_empty()).map(edge::ddos::parse_allow).collect::<Result<Vec<_>, _>>().map_err(|e| anyhow::anyhow!("--ddos-allow: {e}"))?;
+    let ddos_set = edge::ddos::configure(edge::ddos::Config {
+        enabled: args.ddos,
+        connections_per_sec: args.ddos_connections,
+        half_open: args.ddos_half_open,
+        datagrams_per_sec: args.ddos_datagrams,
+        quic_invalid: args.ddos_quic_invalid,
+        prefix_factor: args.ddos_prefix_factor,
+        ban_secs: args.ddos_ban,
+        ban_max_secs: args.ddos_ban_max,
+    });
+    if !ddos_set {
+        tracing::warn!("the L3/4 protection counted before it was configured: it keeps its default thresholds");
+    }
+    edge::ddos::spawn_refresh(store.clone(), args.edge_ips.clone(), ddos_allow);
     let edge = Arc::new(edge);
     // every node, whatever its role, pushes the requests it answered to the zones' log jobs
     edge::reqlog::spawn_push(edge.clone());

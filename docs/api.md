@@ -293,6 +293,71 @@ nft add rule inet fucf input tcp dport { 80, 443 } ip6 saddr @banned6 drop
 nft add rule inet fucf input tcp dport { 80, 443 } ip6 saddr @banned6net drop
 ```
 
+### L3/4 protection
+
+Every node also watches the floods it can see on its own sockets, before any zone is known
+(`src/edge/ddos.rs`). It counts per source (an IPv4 address, an IPv6 /64) and per prefix
+(an IPv4 /24, an IPv6 /48), in windows of 10 seconds:
+
+| Measure | Counted on | Flag (env) | Default per source |
+| --- | --- | --- | --- |
+| new TCP connections | HTTP, HTTPS, `--proxy-listen`, `--proxy-tls-listen`, Spectrum TCP | `--ddos-connections` (`FUCF_DDOS_CONNECTIONS`) | 500 a second |
+| half-open connections | TLS handshakes that fail or take over 10 s; connections that send no request before the 15 s first-request timeout | `--ddos-half-open` (`FUCF_DDOS_HALF_OPEN`) | 500 per 10 s |
+| UDP datagrams | the HTTP/3 sockets (`--http3-listen`, `--proxy-h3-listen`, the QUIC mux of `--quic-fallback`), Spectrum UDP | `--ddos-datagrams` (`FUCF_DDOS_DATAGRAMS`) | 50000 a second |
+| invalid QUIC Initials | Initials under 1200 bytes (every HTTP/3 socket); on the QUIC mux also first-contact Initials that do not decrypt, ClientHellos without a server name, and holds that exceed what a ClientHello can be | `--ddos-quic-invalid` (`FUCF_DDOS_QUIC_INVALID`) | 1000 per 10 s |
+
+A prefix may do `--ddos-prefix-factor` (10) times what one source may. A threshold of 0 switches
+that measure off, a factor of 0 the prefixes; `--ddos false` (`FUCF_DDOS`) switches the whole thing
+off. The defaults are meant never to hit a carrier-grade NAT address or a big office: browsers open
+a handful of connections per site, and 50000 datagrams a second is an HTTP/3 upload of about
+500 Mbit/s.
+
+A source or prefix that reaches a threshold within one window is banned for `--ddos-ban` seconds
+(600); each further ban of it lasts twice as long, up to `--ddos-ban-max` (86400), and a source is
+forgotten that long after its last ban ran out. A banned source's new connections are closed at
+once and its datagrams dropped; connections it already has are left alone. Bans are this node's
+own (each node sees its own traffic), held in memory and lost when the process restarts.
+
+UDP source addresses can be forged, so a ban from the two UDP measures keeps the source off UDP
+only (browsers fall back from HTTP/3 to TCP); TCP-based bans cover both. Never banned: the
+addresses of the fleet's nodes and `--edge-ip`, what `--ddos-allow` (`FUCF_DDOS_ALLOW`, comma
+separated) names (addresses, CIDR networks, or IP lists as `$name`, read again whenever the
+configuration changes, so adding an address to such a list lifts its ban; an entry that does not parse stops the node from starting, a list that does not exist is logged), and addresses that are
+not public (loopback, private, link-local, `100.64.0.0/10`, ULA): behind a load balancer without
+PROXY protocol every visitor has its address. With `--proxy-protocol` the address in the header is
+the one counted. A prefix that holds a spared address is never banned as a whole.
+
+The counters are a fixed table of 32768 slots (about 2 MiB); at most 8192 bans are kept, and when
+that is not enough the bans that end soonest go first. A busy source keeps its slot against a
+flood of single packets from forged addresses, and a slot taken over starts from zero, so the table
+can forget a counter but never ban someone for counts they did not make.
+
+With `--ban-export` the bans go into the same file. Addresses join `banned4` and `banned6net` (an
+IPv6 source is a /64), IPv4 /24s go into a new set `banned4net`, IPv6 /48s into `banned6net`; bans
+from UDP alone go into `udpbanned4`, `udpbanned4net` and `udpbanned6net`, which take effect only
+where the host writes rules for them, for example
+`nft add rule inet fucf input udp dport 443 ip saddr @udpbanned4 drop`. A network inside another
+network of the same set is left out (interval sets refuse overlaps).
+
+The node's status (`GET /fleet`, `nodes[].status.ddos`) shows the thresholds, what was counted and
+refused since the start, how many slots count something now, and up to 50 bans in force:
+
+```json
+{
+  "enabled": true,
+  "window_seconds": 10,
+  "thresholds": { "connections_per_second": 500, "half_open_per_window": 500, "udp_datagrams_per_second": 50000, "quic_invalid_per_window": 1000, "prefix_factor": 10, "ban_seconds": 600, "ban_max_seconds": 86400 },
+  "counted": { "connections": 120450, "half_open": 312, "udp_datagrams": 9876543, "quic_invalid": 1204 },
+  "quic_invalid": { "undecodable": 12, "no_sni": 1100, "oversized": 2, "undersized": 90 },
+  "refused": { "tcp_connections": 5021, "udp_datagrams": 0 },
+  "tracked": 412, "capacity": 32768, "spared_ranges": 3,
+  "bans_total": 2, "remembered": 2, "active_bans": 1,
+  "bans": [{ "source": "203.0.113.7", "reason": "connections", "udp_only": false, "until": "2026-11-29T10:20:00Z", "offences": 1 }]
+}
+```
+
+Each ban is also logged (at most 10 a minute; the rest are counted in the next line).
+
 ## Backups
 
 ```

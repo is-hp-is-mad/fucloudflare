@@ -87,6 +87,27 @@ fn hkdf_expand_label(prk: &hkdf::Prk, label: &[u8], out_len: usize) -> Option<Ve
 /// even with a post-quantum key share, is a few kilobytes.
 const MAX_HELLO: usize = 16384;
 
+/// Does the datagram start with a QUIC v1/v2 long header of type Initial?
+/// (The type bits are not header-protected.)
+fn is_initial_header(pkt: &[u8]) -> bool {
+    if pkt.len() < 5 || (pkt[0] & 0x80) == 0 {
+        return false;
+    }
+    let kind = (pkt[0] & 0x30) >> 4;
+    match u32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]) {
+        QUIC_V1 => kind == 0,
+        QUIC_V2 => kind == 1,
+        _ => false,
+    }
+}
+
+/// A client's Initial in a datagram smaller than the 1200 bytes it must be
+/// padded to (RFC 9000, section 14.1): servers drop those, and a client that
+/// sends them is no client (crate::edge::ddos counts them).
+pub fn undersized_initial(datagram: &[u8]) -> bool {
+    datagram.len() < 1200 && is_initial_header(datagram)
+}
+
 /// The plaintext Destination Connection ID and the CRYPTO frames (offset,
 /// data) of a QUIC v1/v2 Initial packet. A ClientHello with a post-quantum
 /// key share (X25519MLKEM768 adds 1216 bytes) no longer fits one packet, and
@@ -236,6 +257,21 @@ fn hello(frames: &[(usize, Vec<u8>)]) -> Hello {
         Hello::NoSni
     } else {
         Hello::Partial
+    }
+}
+
+/// Why the Initial packets held for a client end up with no server name, as
+/// crate::edge::ddos counts it: none when it is this side's doing (no room
+/// to hold more clients) rather than the client's.
+fn hold_invalid(verdict: &Hello, held: &Pending) -> Option<super::ddos::Invalid> {
+    use super::ddos::Invalid;
+    let seen: usize = held.frames.iter().map(|(_, d)| d.len()).sum();
+    if held.packets.len() >= MAX_HELD || seen > MAX_HELLO {
+        return Some(Invalid::Oversized);
+    }
+    match verdict {
+        Hello::NoSni => Some(Invalid::NoSni),
+        Hello::Sni(_) | Hello::Partial => None,
     }
 }
 
@@ -444,6 +480,11 @@ async fn run_mux(
         };
         let pkt = &buf[..n];
         let now = Instant::now();
+        // a banned source is dropped here, before it costs a decryption or
+        // reaches the server behind
+        if !super::ddos::admit_udp(peer.ip(), 1) {
+            continue;
+        }
 
         if last_gc.elapsed() >= Duration::from_secs(30) {
             last_gc = now;
@@ -460,6 +501,13 @@ async fn run_mux(
         // server name is seen, then send them all the same way, in order.
         let mut batch: Vec<Vec<u8>> = Vec::new();
         let initial = if n >= 16 && (pkt[0] & 0x80) != 0 { initial_crypto(pkt) } else { None };
+        if undersized_initial(pkt) {
+            super::ddos::quic_invalid(peer.ip(), super::ddos::Invalid::Undersized);
+        } else if initial.is_none() && is_initial_header(pkt) && !pending.contains_key(&peer) && !sessions.lock().unwrap().contains_key(&peer) {
+            // (a client's later Initials are protected with keys from its
+            // first one: only a first contact has to decrypt)
+            super::ddos::quic_invalid(peer.ip(), super::ddos::Invalid::Undecodable);
+        }
         let initial_sni = match initial {
             Some((dcid, frames)) => {
                 let mut held = match pending.remove(&peer) {
@@ -477,7 +525,10 @@ async fn run_mux(
                         batch = held.packets;
                         Some(sni)
                     }
-                    Hello::NoSni | Hello::Partial => {
+                    verdict => {
+                        if let Some(why) = hold_invalid(&verdict, &held) {
+                            super::ddos::quic_invalid(peer.ip(), why);
+                        }
                         batch = held.packets;
                         None
                     }
@@ -630,6 +681,44 @@ mod tests {
         let big: Vec<(usize, Vec<u8>)> = (0..20).map(|i| (i * 1000 + 10, vec![0u8; 1000])).collect();
         assert_eq!(hello(&big), Hello::NoSni, "more than a ClientHello can be is given up on");
         assert_eq!(contiguous(&[(0, vec![1, 2, 3]), (2, vec![9, 4]), (6, vec![7])]), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn initials_too_small_or_beyond_decoding_are_told_apart_from_other_packets() {
+        let initial = |first: u8, version: u32, len: usize| {
+            let mut p = vec![0u8; len];
+            p[0] = first;
+            p[1..5].copy_from_slice(&version.to_be_bytes());
+            p
+        };
+        // v1 Initial is type 0, v2 Initial type 1 (RFC 9369)
+        assert!(undersized_initial(&initial(0xc0, QUIC_V1, 1199)));
+        assert!(undersized_initial(&initial(0xd0, QUIC_V2, 300)));
+        assert!(!undersized_initial(&initial(0xc0, QUIC_V1, 1200)), "padded as it must be");
+        assert!(!undersized_initial(&initial(0xd0, QUIC_V1, 300)), "a v1 0-RTT packet");
+        assert!(!undersized_initial(&initial(0xe0, QUIC_V1, 300)), "a Handshake packet");
+        assert!(!undersized_initial(&initial(0xc0, 0x1a2a_3a4a, 300)), "an unknown version (negotiation) is not ours to judge");
+        assert!(!undersized_initial(&[0x40; 50]), "a short header");
+        assert!(!undersized_initial(&[0xc0, 0, 0]), "too short to say");
+        assert!(!undersized_initial(&[]));
+        // full size but nothing that decrypts: what the mux counts as undecodable
+        let junk = initial(0xc3, QUIC_V1, 1200);
+        assert!(is_initial_header(&junk) && initial_crypto(&junk).is_none());
+    }
+
+    #[test]
+    fn a_hold_that_ends_without_a_name_is_invalid_unless_this_side_ran_out_of_room() {
+        use crate::edge::ddos::Invalid;
+        let held = |packets: usize, frames: Vec<(usize, Vec<u8>)>| Pending { dcid: vec![1], frames, packets: vec![vec![0u8; 1200]; packets], since: Instant::now() };
+        let named = Hello::Sni("alpha.test".into());
+        assert_eq!(hold_invalid(&named, &held(1, vec![(0, vec![1; 100])])), None);
+        assert_eq!(hold_invalid(&Hello::NoSni, &held(1, vec![(0, vec![1; 100])])), Some(Invalid::NoSni));
+        // the pending table was full: not the client's doing
+        assert_eq!(hold_invalid(&Hello::Partial, &held(2, vec![(0, vec![1; 100])])), None);
+        // more packets or more CRYPTO data than a ClientHello can be
+        assert_eq!(hold_invalid(&Hello::Partial, &held(MAX_HELD, vec![(0, vec![1; 100])])), Some(Invalid::Oversized));
+        let big: Vec<(usize, Vec<u8>)> = (0..20).map(|i| (i * 1000 + 10, vec![0u8; 1000])).collect();
+        assert_eq!(hold_invalid(&Hello::NoSni, &held(3, big)), Some(Invalid::Oversized));
     }
 
     #[tokio::test]

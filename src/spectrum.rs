@@ -130,6 +130,10 @@ async fn serve_tcp(listener: TcpListener, app: SpectrumApp) {
                 continue;
             }
         };
+        // a banned source is closed at once (crate::edge::ddos)
+        if !crate::edge::ddos::admit_tcp(peer.ip()) {
+            continue;
+        }
         let (origins, next) = (origins.clone(), next.clone());
         tokio::spawn(async move {
             let _permit = permit;
@@ -186,6 +190,9 @@ async fn serve_udp(sock: Arc<UdpSocket>, app: SpectrumApp) {
                 continue;
             }
         };
+        if !crate::edge::ddos::admit_udp(client.ip(), 1) {
+            continue;
+        }
         let existing = sessions.lock().unwrap().get(&client).cloned();
         let session = match existing {
             Some(s) => s,

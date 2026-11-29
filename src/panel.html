@@ -1799,6 +1799,15 @@ async function viewFleet() {
       ["进程 / 主机内存", `${s.memory_bytes ? bytes(s.memory_bytes) : "—"} / ${s.host_memory_bytes ? bytes(s.host_memory_bytes) : "—"}`],
       ["负载", s.load && s.load.length ? `${s.load.map(x => x.toFixed(2)).join(" / ")}<span class="hint">　${s.cpus} 核</span>` : "—"],
       ["边缘缓存", s.cache ? `${num(s.cache.objects)} 个对象 · ` + meter(s.cache.bytes, s.cache.max_bytes) : "—"],
+      ["四层防护", (() => {
+        const d = s.ddos;
+        if (!d) return '<span class="hint">未上报</span>';
+        if (!d.enabled) return '<span class="hint">已关闭（--ddos false）</span>';
+        const c = d.counted || {}, r = d.refused || {}, why = { connections: "新连接", half_open: "半开", udp_datagrams: "UDP 包", quic_invalid: "无效初始包" };
+        const bans = (d.bans || []).slice(0, 5).map(b => `<span class="tag bad mono" title="第 ${b.offences} 次 · 至 ${esc(when(b.until))}">${esc(b.source)} · ${esc(why[b.reason] || b.reason)}${b.udp_only ? " · 仅 UDP" : ""}</span>`).join(" ");
+        return (d.active_bans ? `<span class="tag bad">封禁 ${num(d.active_bans)}</span> ${bans}${d.active_bans > 5 ? '<span class="hint"> 等</span>' : ""}` : '<span class="tag ok">无封禁</span>') +
+          `<span class="hint">　累计 新连接 ${num(c.connections)} · 半开 ${num(c.half_open)} · UDP ${num(c.udp_datagrams)} · 无效初始包 ${num(c.quic_invalid)} · 已拒绝 TCP ${num(r.tcp_connections)} / UDP ${num(r.udp_datagrams)}</span>`;
+      })()],
       ["大陆连通", (() => {
         const g = s.gfw;
         if (!g || (g.v4_tcp == null && g.v4_udp == null && g.v6_tcp == null && g.v6_udp == null)) return '<span class="hint">待探测</span>';

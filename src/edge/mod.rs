@@ -10,6 +10,7 @@ pub mod cgi;
 pub mod apishield;
 pub mod autofw;
 pub mod banset;
+pub mod ddos;
 pub mod botscore;
 pub mod challenge;
 pub mod credcheck;
@@ -2964,9 +2965,19 @@ async fn serve_conn_with_timeout<IO>(
         .keep_alive_timeout(Duration::from_secs(10))
         .max_header_list_size(64 * 1024);
     let builder = if alpn_h2 { builder.http2_only() } else { builder };
-    let service = hyper::service::service_fn(move |req| handle(edge.clone(), peer, tls.clone(), listener_info.clone(), req));
+    // a connection that says nothing until it is given up on counts as half-open (crate::edge::ddos)
+    let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = asked.clone();
+    let service = hyper::service::service_fn(move |req| {
+        seen.store(true, std::sync::atomic::Ordering::Relaxed);
+        handle(edge.clone(), peer, tls.clone(), listener_info.clone(), req)
+    });
     let io = InitialTimeoutIo::new(io, initial_timeout);
+    let started = std::time::Instant::now();
     let _ = builder.serve_connection_with_upgrades(TokioIo::new(io), service).await;
+    if !asked.load(std::sync::atomic::Ordering::Relaxed) && started.elapsed() >= initial_timeout {
+        ddos::half_open(peer.ip());
+    }
 }
 
 /// Consume a PROXY protocol v1 line (`PROXY TCP4 src dst sport dport\r\n`)
@@ -3066,6 +3077,11 @@ async fn serve_with_options(
                 continue;
             }
         };
+        // L3/4 protection (crate::edge::ddos): a banned source is closed at
+        // once; behind a PROXY header the visitor is known only further on
+        if !proxy_protocol && !ddos::admit_tcp(peer.ip()) {
+            continue;
+        }
         let _ = stream.set_nodelay(true);
         let (edge, acceptor, linfo) = (edge.clone(), acceptor.clone(), listener_info.clone());
         tokio::spawn(async move {
@@ -3075,13 +3091,19 @@ async fn serve_with_options(
                     Ok(Some(client)) => peer = client,
                     _ => return,
                 }
+                if !ddos::admit_tcp(peer.ip()) {
+                    return;
+                }
             }
             match acceptor {
                 None => serve_conn(stream, peer, None, false, linfo, edge).await,
                 Some((both, h1_only, acme, resolver)) => {
                     let fingerprint = ja4::peek(&stream).await;
                     let hello = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
-                    let Ok(Ok(start)) = tokio::time::timeout(Duration::from_secs(10), hello).await else { return };
+                    let Ok(Ok(start)) = tokio::time::timeout(Duration::from_secs(10), hello).await else {
+                        ddos::half_open(peer.ip());
+                        return;
+                    };
                     if start.client_hello().alpn().is_some_and(|mut offered| offered.any(|p| p == tls::ACME_TLS_ALPN)) {
                         // The handshake (with the challenge certificate) is the whole exchange.
                         if let Ok(Ok(mut tls)) = tokio::time::timeout(Duration::from_secs(10), start.into_stream(acme)).await {
@@ -3118,6 +3140,8 @@ async fn serve_with_options(
                             client_cert_verified: session.peer_certificates().is_some_and(|chain| !chain.is_empty()),
                         };
                         serve_conn(tls, peer, Some(info), alpn_h2, linfo, edge).await;
+                    } else {
+                        ddos::half_open(peer.ip());
                     }
                 }
             }
