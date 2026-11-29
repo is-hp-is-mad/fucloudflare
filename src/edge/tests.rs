@@ -95,6 +95,11 @@ fn picture(path: &str) -> axum::response::Response {
     (headers, png).into_response()
 }
 
+/// The test origin's page under `contact.html`.
+const CONTACT_PAGE: &str = "<!doctype html><html><head><title>info@example.com</title></head><body><p>Mail info@example.com</p>\
+    <a href=\"mailto:sales@example.com\" title=\"sales@example.com\">sales</a><script>var a = 'js@example.com';</script>\
+    <!--email_off-->off@example.com<!--/email_off--></body></html>";
+
 /// A body sent without announcing its length.
 struct Chunks(std::collections::VecDeque<Bytes>);
 
@@ -169,6 +174,17 @@ async fn origin(hits: Arc<AtomicUsize>, name: &'static str) -> u16 {
                 // a page whose origin sets policies of its own
                 let headers = [("content-type", "text/html"), ("content-security-policy", "default-src 'self'"), ("content-security-policy-report-only", "img-src 'self'")];
                 return (headers, "<!doctype html><p>csp</p>").into_response();
+            }
+            if path.contains("contact.html") {
+                // a page with e-mail addresses in the places Scrape Shield looks at and leaves alone
+                let headers = [("content-type", "text/html; charset=utf-8"), ("cache-control", "public, max-age=60")];
+                if path.contains("gz") {
+                    use std::io::Write;
+                    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    gz.write_all(CONTACT_PAGE.as_bytes()).unwrap();
+                    return (headers, [("content-encoding", "gzip")], gz.finish().unwrap()).into_response();
+                }
+                return (headers, CONTACT_PAGE).into_response();
             }
             if path.contains("page.html") {
                 let html = "<!doctype html><html><HEAD><title>t</title></HEAD><body>hello</body></html>";
@@ -1697,7 +1713,7 @@ async fn cdn_cgi_is_the_edge_itself() {
     assert!(warp::cached(&env.edge, "b").is_none());
 
     // nothing else exists under /cdn-cgi, and nothing of it ever reaches an origin
-    for path in ["/cdn-cgi", "/cdn-cgi/", "/cdn-cgi/trace", "/cdn-cgi/fucf-trace/more", "/cdn-cgi/fucf-warped", "/cdn-cgi/limit", "/cdn-cgi/limit/nothing.css", "/cdn-cgi/l/email-protection"] {
+    for path in ["/cdn-cgi", "/cdn-cgi/", "/cdn-cgi/trace", "/cdn-cgi/fucf-trace/more", "/cdn-cgi/fucf-warped", "/cdn-cgi/limit", "/cdn-cgi/limit/nothing.css", "/cdn-cgi/l/email-protection/x", "/cdn-cgi/scripts/5c5dd728/cloudflare-static/email-decode.min.js"] {
         assert_eq!(get(&env, "example.com", path).await.status, 404, "{path}");
     }
     assert_eq!(send(&env, "POST", "www.example.com", "/cdn-cgi/rum", "", "payload").await.status, 404);
@@ -3443,4 +3459,101 @@ async fn managed_transforms_change_what_the_origin_and_the_visitor_get_and_canno
     let r = send(&env, "GET", "example.com", "/echo-headers?powered", "", "").await;
     assert!(r.head.to_ascii_lowercase().contains("x-powered-by"), "{}", r.head);
     assert_eq!((r.header("x-frame-options"), r.header("referrer-policy")), (None, None));
+}
+
+#[tokio::test]
+async fn hotlink_protection_refuses_other_sites_pages_before_the_cache() {
+    let env = setup().await;
+    let foreign = "Referer: https://other.example.net/gallery.html\r\n";
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/a.png", foreign).await;
+    assert_eq!(r.status, 200, "off by default: {}", r.head);
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/a.png", "").await;
+    assert_eq!(r.header("fcf-cache-status"), Some("HIT"), "{}", r.head);
+    env.store.update_setting(&env.zone, "hotlink_protection", json!("on")).unwrap();
+    let hits = env.hits.load(Ordering::SeqCst);
+
+    // an image the cache holds is refused all the same, and nothing is fetched for it
+    let (r, body) = fetch(&env, "GET", "example.com", "/img/a.png", foreign).await;
+    assert_eq!(r.status, 403, "{}", r.head);
+    assert!(String::from_utf8_lossy(&body).contains("hotlink"), "the page says why");
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits);
+    for (extra, why) in [("", "no Referer"), ("Referer: \r\n", "an empty Referer"), ("Referer: https://example.com/\r\n", "the zone"), ("Referer: https://www.example.com/a\r\n", "below the zone")] {
+        let (r, _) = fetch(&env, "GET", "example.com", "/img/a.png", extra).await;
+        assert_eq!((r.status, r.header("fcf-cache-status")), (200, Some("HIT")), "{why}: {}", r.head);
+    }
+    // an image by its type only, from the origin; text is never refused
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/photo?id=1", foreign).await;
+    assert_eq!(r.status, 403, "{}", r.head);
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/photo?id=1", "Referer: https://example.com/\r\n").await;
+    assert_eq!((r.status, r.header("content-type")), (200, Some("image/png")), "{}", r.head);
+    assert_eq!(send(&env, "GET", "example.com", "/hello", foreign, "").await.status, 200);
+    let hits = env.hits.load(Ordering::SeqCst);
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/notes.png", foreign).await;
+    assert_eq!(r.status, 403, "named as an image: refused before anything is fetched");
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits);
+    // a hotlink-ok directory, and the allowlist
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/hotlink-ok/a.png", foreign).await;
+    assert_eq!(r.status, 200, "{}", r.head);
+    env.store.update_setting(&env.zone, "hotlink_allowlist", json!(["other.example.net"])).unwrap();
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/a.png", foreign).await;
+    assert_eq!(r.status, 200, "{}", r.head);
+    let (r, _) = fetch(&env, "GET", "example.com", "/img/a.png", "Referer: https://www.other.example.net/\r\n").await;
+    assert_eq!(r.status, 403, "an exact name covers no other: {}", r.head);
+    // the resized original is the zone's own image: it is protected too
+    env.store.update_setting(&env.zone, "image_resizing", json!(true)).unwrap();
+    let (r, _) = fetch(&env, "GET", "example.com", "/cdn-cgi/image/width=10/img/a.png", "Referer: https://evil.example.org/\r\n").await;
+    assert_eq!(r.status, 403, "{}", r.head);
+
+    // values that are not Cloudflare's, or no host names, are refused and change nothing
+    for (name, value) in [
+        ("hotlink_protection", json!(true)),
+        ("hotlink_protection", json!("yes")),
+        ("hotlink_allowlist", json!(["Other.example.net"])),
+        ("hotlink_allowlist", json!(["*.net"])),
+        ("hotlink_allowlist", json!("other.example.net")),
+        ("email_obfuscation", json!(1)),
+        ("server_side_exclude", json!("maybe")),
+    ] {
+        assert!(env.store.update_setting(&env.zone, name, value.clone()).is_err(), "{name} = {value}");
+    }
+    let settings = env.store.get_zone(&env.zone).unwrap().settings;
+    assert_eq!((settings.hotlink_protection.as_str(), settings.hotlink_allowlist.as_slice()), ("on", &["other.example.net".to_string()][..]));
+}
+
+#[tokio::test]
+async fn email_obfuscation_rewrites_pages_as_they_leave_and_the_cache_keeps_the_origins() {
+    let env = setup().await;
+    let r = get(&env, "example.com", "/contact.html").await;
+    assert!(r.body.contains("<p>Mail info@example.com</p>") && !r.body.contains("email-decode"), "off by default: {}", r.body);
+    env.store.update_setting(&env.zone, "email_obfuscation", json!("on")).unwrap();
+    for (path, label) in [("/contact.html", "HIT"), ("/gz/contact.html", "MISS")] {
+        let r = get(&env, "example.com", path).await;
+        assert_eq!((r.status, r.header("fcf-cache-status")), (200, Some(label)), "{path}: {}", r.head);
+        assert!(!r.body.contains("Mail info@example.com") && !r.body.contains("mailto:sales@example.com"), "{path}: {}", r.body);
+        assert!(r.body.contains("<p>Mail <span class=\"__cf_email__\" data-cfemail=\""), "{}", r.body);
+        assert!(r.body.contains("<a href=\"/cdn-cgi/l/email-protection#") && r.body.contains("title=\"sales@example.com\">sales</a>"), "{}", r.body);
+        assert!(r.body.contains("<title>info@example.com</title>") && r.body.contains("var a = 'js@example.com';"), "raw text untouched: {}", r.body);
+        assert!(r.body.contains("<!--email_off-->off@example.com<!--/email_off-->"), "{}", r.body);
+        assert!(r.body.contains("<script src=\"/cdn-cgi/scripts/email-decode.js\" defer></script></body>"), "{}", r.body);
+        assert!(r.body.contains(super::SCRIPT_TAG), "the fcf script goes in as well: {}", r.body);
+        assert_eq!(r.header("content-length"), Some(r.body.len().to_string().as_str()), "{}", r.head);
+        assert!(r.header("content-encoding").is_none(), "{}", r.head);
+    }
+    // the cache keeps the origin's page: off again, the next visitor gets it as it was
+    env.store.update_setting(&env.zone, "email_obfuscation", json!("off")).unwrap();
+    let r = get(&env, "example.com", "/contact.html").await;
+    assert_eq!(r.header("fcf-cache-status"), Some("HIT"));
+    assert!(r.body.contains("<p>Mail info@example.com</p><a href=\"mailto:sales@example.com\""), "{}", r.body);
+    // other answers than pages are left alone
+    env.store.update_setting(&env.zone, "email_obfuscation", json!("on")).unwrap();
+    let r = get(&env, "example.com", "/hello?to=ann@example.com").await;
+    assert!(r.body.contains("ann@example.com"), "not HTML: {}", r.body);
+
+    // the decoder and the page a hidden link leads to without scripts, for any host
+    let r = get(&env, "example.com", "/cdn-cgi/scripts/email-decode.js").await;
+    assert_eq!((r.status, r.header("content-type")), (200, Some("application/javascript; charset=utf-8")), "{}", r.head);
+    assert!(r.body.contains("data-cfemail"), "{}", r.body);
+    let r = get(&env, "nope.example.net", "/cdn-cgi/l/email-protection").await;
+    assert_eq!((r.status, r.header("content-type")), (200, Some("text/html; charset=utf-8")), "{}", r.head);
+    assert_eq!(get(&env, "example.com", "/cdn-cgi/scripts/other.js").await.status, 404);
 }

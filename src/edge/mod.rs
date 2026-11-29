@@ -30,6 +30,7 @@ pub mod pageshield;
 pub mod proxy;
 pub mod quic_mux;
 pub mod reqlog;
+pub mod scrape;
 pub mod stats;
 pub mod tls;
 pub mod upstream;
@@ -2296,6 +2297,8 @@ impl Edge {
         let mut snippets = None;
         let mut worker = None;
         let mut admitted = Vec::new();
+        // the Referer is another site's and the path no image by its name: the answer's type decides
+        let mut hotlinked = false;
         if !zone.zone.paused {
             // cf.waf.credential_check.password_leaked, from the body held whole only
             info.password_leaked = credcheck::assess(self.leaked_passwords.get().map(|t| &**t), &settings.leaked_credential_checks, &info, &headers, &body);
@@ -2341,6 +2344,8 @@ impl Edge {
                 resp.extensions_mut().insert(WafHit);
                 return Ok(resp);
             }
+            // hotlink protection (crate::edge::scrape): before the cache, so a cached image is refused too
+            hotlinked = scrape::hotlink(settings, &zone.zone.name, &info)?;
 
             if let Some((rule, _)) = zone.redirects.iter().find(|(_, e)| e.matches(&info)) {
                 let mut location = rule.target_url.clone();
@@ -2388,6 +2393,8 @@ impl Edge {
 
         // rate limits that count answers by their status need the request once the answer is there
         let counted = zone.rate_limits.iter().any(|(r, _)| !r.status_codes.is_empty()).then(|| info.clone());
+        // what Scrape Shield does to the zone's pages for this visitor (crate::edge::scrape)
+        let pages = scrape::Pages::of(settings, zone.zone.paused, info.threat);
         let mut resp = match worker {
             Some(script) => {
                 if info.path == "/__scheduled" {
@@ -2421,6 +2428,7 @@ impl Edge {
             }
             None => self.fetch(&snap, zone, Outgoing { info, headers, body, on_upgrade, grpc, refresh: false }).await?,
         };
+        scrape::hotlink_answer(hotlinked, resp.headers())?;
         waiting::stamp(&mut resp, admitted);
         if let Some(info) = &counted {
             self.waf.answered(zone, info, resp.status().as_u16(), ray);
@@ -2454,8 +2462,16 @@ impl Edge {
         if let Some(matched) = &snippets {
             crate::workers::snippets::on_response(matched, &mut resp).await?;
         }
-        if wants_script {
-            resp = inject_script(resp).await;
+        // the page as it leaves: addresses hidden and blocks cut (after the cache, which keeps the origin's page), then the script
+        let inject = wants_script && resp.status() == StatusCode::OK;
+        let scraped = pages.takes(resp.status());
+        if inject || scraped {
+            resp = rewrite_page(resp, |page| {
+                let cut = if scraped { pages.rewrite(page) } else { None };
+                let base = cut.as_deref().unwrap_or(page);
+                if inject { with_script(base).or(cut) } else { cut }
+            })
+            .await;
         }
         Ok(resp)
     }
@@ -2466,11 +2482,13 @@ pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js\"
 /// Pages larger than this are passed on as they are.
 const INJECT_LIMIT: usize = 4 << 20;
 
-/// Put [`SCRIPT_TAG`] into an HTML page (before `</head>`, else after
-/// `<body ...>`): plain or gzip / deflate / brotli / zstd bodies of 200 answers.
-async fn inject_script(resp: Response<Body>) -> Response<Body> {
-    let html = resp.status() == StatusCode::OK
-        && resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/html"));
+/// Rewrite an HTML page with `change` (nothing: leave it as it came):
+/// plain or gzip / deflate / brotli / zstd bodies of at most
+/// [`INJECT_LIMIT`] bytes, sent on uncompressed with a weakened entity tag.
+/// What goes in: [`SCRIPT_TAG`] (see [`with_script`]), and Scrape Shield's
+/// changes ([`scrape::Pages::rewrite`]).
+async fn rewrite_page(resp: Response<Body>, change: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Response<Body> {
+    let html = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/html"));
     let encoding = resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).map(|e| e.trim().to_ascii_lowercase()).unwrap_or_default();
     if !html || !matches!(encoding.as_str(), "" | "identity" | "gzip" | "x-gzip" | "deflate" | "br" | "zstd") {
         return resp;
@@ -2480,7 +2498,7 @@ async fn inject_script(resp: Response<Body>) -> Response<Body> {
         Ok((chunks, None)) => chunks,
         Ok((chunks, Some(rest))) => return Response::from_parts(parts, Prefixed { head: chunks.into(), rest }.boxed()),
         Err(e) => {
-            tracing::debug!("reading a page to put the script in: {e}");
+            tracing::debug!("reading a page to rewrite: {e}");
             return Response::from_parts(parts, full(Bytes::new()));
         }
     };
@@ -2493,7 +2511,7 @@ async fn inject_script(resp: Response<Body>) -> Response<Body> {
         "zstd" => zstd::stream::read::Decoder::new(&raw[..]).ok().and_then(|mut d| d.window_log_max(23).ok().map(|_| d)).and_then(decode),
         _ => Some(raw.clone()),
     };
-    let Some(page) = decoded.and_then(|d| with_script(&d)) else {
+    let Some(page) = decoded.and_then(|d| change(&d)) else {
         return Response::from_parts(parts, full(Bytes::from(raw)));
     };
     parts.headers.remove(header::CONTENT_ENCODING);

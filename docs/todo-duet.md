@@ -264,7 +264,7 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 一组开关：去掉 `X-Powered-By`、加访客位置头（`cf-ipcountry` 已有的话核对）、加 `True-Client-IP`、加安全头组（`X-Content-Type-Options` 等）。
 - 照 Cloudflare 的 `managed_headers` 接口形状。测试每个开关开和关。
 
-### [ ] T20 防盗链与 Scrape Shield
+### [x] T20 防盗链与 Scrape Shield
 
 - 防盗链：图片等静态类型的请求，`Referer` 不是本域名（可配白名单）时回 403；空 Referer 放行。
 - 邮箱混淆：HTML 里的邮箱地址改写成需要脚本还原的形式；`<!--email_off-->` 区块不改。
@@ -445,6 +445,13 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 响应侧在 HSTS、Page Shield 等设置之后、响应改写规则之前；安全头只在源站没设同名头时加（去掉了过时的 Expect-CT）。边缘自己的拦截页、错误页不加，区域暂停时照样生效。
 - 行为变化：以前访客自带的 True-Client-IP 会透传到源站，现在开关关着也会去掉，比 Cloudflare 严。
 - 拿不准：PATCH / DELETE 的回答形状和 Terraform v5 读回是否一致；X-XSS-Protection 用了 Cloudflare 的 `1; mode=block`；分层缓存时源站看到的是下层节点的地址和位置；bot 头和泄露凭据头没做。
+
+### T20
+
+- 新文件 `src/edge/scrape.rs`（加 `email-decode.js`）：区域设置 `hotlink_protection` / `email_obfuscation` / `server_side_exclude` 照 Cloudflare 用 `"on"`/`"off"`，默认全关（Cloudflare 后两个默认开，这里不悄悄改已有区域的页面）；另加自有的 `hotlink_allowlist`（小写主机名，`*.x` 只管下级，最多 32 个）。
+- 防盗链在防火墙等之后、重定向和缓存之前按扩展名拒（缓存里的图也拒、不回源），应答到了再按图片 Content-Type 补一道；空 Referer、本域名及子域、所访问主机名、白名单放行，读不出的 Referer 拒；`hotlink-ok` 目录放行；403 用 `1xxx` 页，不记安全事件。
+- 邮箱混淆和 SSE 在缓存之后、Snippet 响应侧之后、出边缘时改写（`inject_script` 改成通用的 `rewrite_page`，与 fcf.js 注入共用一次解码）：按分词器读标签，只改正文和 `<a>` 的 mailto，原始文本元素、svg/select/template、`email_off` 不动，解码后超过 2 MiB 原样发；SSE 按安全级别的威胁分线（80/50/25）裁。
+- 留给能跑的人：真实浏览器里看还原脚本和面板卡片；SSE 没有端到端测试（测试环境威胁分恒为 0）；源站在 Cloudflare 后面时 Cloudflare 自己的解码脚本路径仍是 404；下游共享缓存可能存下裁过的页面。
 
 ## 5. 部署（通过 Komari）
 

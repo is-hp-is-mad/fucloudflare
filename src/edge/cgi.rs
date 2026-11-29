@@ -11,6 +11,8 @@
 //! - `/cdn-cgi/challenge-platform/*`: the human check, see [`super::challenge`]
 //!   (a zone's) and [`super::widget`] (the one sites embed, and its siteverify);
 //! - `/cdn-cgi/script_monitor/report`: the zone's CSP reports, see [`super::pageshield`];
+//! - `/cdn-cgi/scripts/email-decode.js` and `/cdn-cgi/l/email-protection`:
+//!   what puts hidden addresses back, see [`super::scrape`];
 //! - anything else: 404.
 
 use super::{full, warp, Body, Edge, EdgeError, TlsInfo};
@@ -65,7 +67,7 @@ impl Edge {
             return Ok(super::pageshield::serve(edge, ip, req, host).await);
         }
         if endpoint == "challenge-platform/fcf.js" {
-            // the script put into the site's pages (see `super::inject_script`)
+            // the script put into the site's pages (see `super::with_script`)
             return Ok(super::challenge::injected_script());
         }
         if endpoint == "challenge-platform/ticket" {
@@ -87,6 +89,7 @@ impl Edge {
             // someone trying to make it spend traffic), it has one line to say.
             ("limit", Some(_)) if !internal && self.limits.state() == State::Limited => limits::bare_notice(),
             ("limit", Some(asset)) => limits::asset(asset).ok_or_else(not_found)?,
+            _ if super::scrape::handles(endpoint) => super::scrape::serve(endpoint),
             _ => return Err(not_found()),
         };
         if !internal {

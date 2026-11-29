@@ -222,6 +222,15 @@ pub struct Settings {
     /// The Managed Transforms that are on, by Cloudflare's ids
     /// (crate::edge::managedheaders); the others are off.
     pub managed_headers: Vec<String>,
+    /// Scrape Shield (crate::edge::scrape), `on` / `off` as Cloudflare's:
+    /// the zone's images refused (403) to other sites' pages; host names
+    /// whose pages may show them all the same (fcf's own); e-mail addresses
+    /// in the zone's HTML hidden from collectors; `<!--sse-->` blocks left
+    /// out for suspicious visitors.
+    pub hotlink_protection: String,
+    pub hotlink_allowlist: Vec<String>,
+    pub email_obfuscation: String,
+    pub server_side_exclude: String,
 }
 
 impl Default for Settings {
@@ -267,6 +276,10 @@ impl Default for Settings {
             page_shield: Default::default(),
             leaked_credential_checks: Default::default(),
             managed_headers: Vec::new(),
+            hotlink_protection: "off".into(),
+            hotlink_allowlist: Vec::new(),
+            email_obfuscation: "off".into(),
+            server_side_exclude: "off".into(),
         }
     }
 }
@@ -316,6 +329,10 @@ impl Settings {
         self.page_shield.validate()?;
         self.leaked_credential_checks.validate()?;
         crate::edge::managedheaders::validate(&self.managed_headers)?;
+        one_of("hotlink_protection", &self.hotlink_protection, &crate::edge::scrape::VALUES)?;
+        one_of("email_obfuscation", &self.email_obfuscation, &crate::edge::scrape::VALUES)?;
+        one_of("server_side_exclude", &self.server_side_exclude, &crate::edge::scrape::VALUES)?;
+        crate::edge::scrape::validate_allowlist(&self.hotlink_allowlist).map_err(StoreError::Invalid)?;
         Ok(())
     }
 }

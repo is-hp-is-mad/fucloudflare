@@ -188,6 +188,9 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `error_pages` | 对象（默认 `{}`） | 自定义错误页：键为 `5xx` / `block` / `ratelimit` / `1xxx`，值为 HTML（见"自定义错误页"） |
 | `page_shield` | 对象（默认关） | 脚本监控：`{"enabled", "mode", "policy", "alerts"}`，见"Page Shield 脚本监控"（面板：域名 → 安全 → Page Shield 脚本监控） |
 | `managed_headers` | 数组（默认空） | 开着的托管改写的 id，见"托管改写（Managed Transforms）"（面板：域名 → 规则 → 托管改写） |
+| `hotlink_protection` / `hotlink_allowlist` | `off`(默认) / `on`；主机名数组（默认空，最多 32 个） | 防盗链：别的网站的页面引用这个域名的图片时回 403；白名单里的网站除外，见"Scrape Shield"（面板：域名 → 安全 → Scrape Shield） |
+| `email_obfuscation` | `off`(默认) / `on` | 邮箱地址混淆：HTML 页面里的邮箱地址改写成要由脚本还原的形式，见"Scrape Shield" |
+| `server_side_exclude` | `off`(默认) / `on` | 服务端排除：页面里 `<!--sse-->` 和 `<!--/sse-->` 之间的内容不发给可疑的访客，见"Scrape Shield" |
 
 ### 规则表达式
 
@@ -402,6 +405,7 @@ TLS 1.3 下按访客客户端的偏好选：支持它的浏览器就用它，TLS
 | `/cdn-cgi/limit/page.css`、`mark.svg` | 节点限流提示页的资源（见下一节） |
 | `/cdn-cgi/challenge-platform/widget.js`、`widget/ticket`、`widget/verify`、`siteverify` | 人机验证组件的脚本、出题、答题和后端校验（见“人机验证组件”） |
 | `/cdn-cgi/script_monitor/report` | 浏览器上报 CSP 违规的地址，只对开了 Page Shield 的域名记录（见"Page Shield 脚本监控"） |
+| `/cdn-cgi/scripts/email-decode.js`、`/cdn-cgi/l/email-protection` | 邮箱地址混淆的还原脚本，和没有脚本时混淆过的 mailto 链接打开的说明页（见"Scrape Shield"） |
 
 `fucf-trace` 的字段：前面是 Cloudflare 的键，含义相同——`fl`（`<dc>f<进程号>`）、`h`（主机名）、`ip`、`ts`、`visit_scheme`、`uag`、
 `colo`（节点的 `colo`，没设时取节点名去掉末尾数字后大写）、`dc`（节点的 `dc`，没设时取节点名末尾的数字，默认 1）、`http`（`http/1.0` / `http/1.1` / `http/2` / `http/3`）、
@@ -414,7 +418,7 @@ TLS 1.3 下按访客客户端的偏好选：支持它的浏览器就用它，TLS
 curl https://<任意接入的主机名>/cdn-cgi/fucf-trace      # 看请求落在哪个节点、节点看到的 IP / 协议 / 地区
 ```
 
-注意：源站自己如果也用到 `/cdn-cgi/` 路径（例如源站在 Cloudflare 后面时的邮箱保护、质询脚本、RUM 上报），经本边缘访问时这些路径是 404。
+注意：源站自己如果也用到 `/cdn-cgi/` 路径（例如源站在 Cloudflare 后面时的邮箱保护脚本、质询脚本、RUM 上报），经本边缘访问时这些路径是 404（上表的 `/cdn-cgi/l/email-protection` 除外，它由本边缘应答）。
 
 ## 节点限流与限速
 
@@ -488,7 +492,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 
 ## 请求处理顺序
 
-区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → `always_use_https` → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → Under Attack 质询 → 限速 → 托管规则 → 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站 → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 压缩。
+区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → `always_use_https` → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → Under Attack 质询 → 限速 → 托管规则 → 防盗链 → 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站 → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
 
 - HTTP/3：与 HTTPS 同端口号的 UDP 上提供，HTTPS 响应带 `Alt-Svc` 头引导客户端升级；三种协议共用同一条处理链路。
 - 压缩：客户端支持时对 1 KiB–8 MiB 的文本类响应做 brotli、zstd 或 gzip（源站已压缩的不动）。固定按 brotli → zstd → gzip 的顺序选，`q=0` 的不用；同时支持 br 和 zstd 的浏览器照旧拿 brotli，只支持 zstd 不支持 br 的才拿 zstd（级别 3）。zstd 用的是 C 库（zstd-sys），编译要有 C 编译器，静态（musl）构建照 aws-lc-rs 的设置用 `musl-gcc` 就够。
@@ -962,6 +966,33 @@ GET    /zones/{id}/page_shield/scripts/{id}     单个脚本
 ```sh
 curl -s -X PATCH "http://127.0.0.1:8787/client/v4/zones/$ZONE/page_shield" -H "Authorization: Bearer $TOKEN" -d '{"enabled": true, "alerts": true}'
 ```
+
+## Scrape Shield
+
+三个开关，名字和取值照 Cloudflare（字符串 `"on"` / `"off"`），另加一个自有的白名单。默认都关：Cloudflare 给新域名默认开邮箱混淆和服务端排除，这里不主动改没人要求改的页面。
+
+```bash
+curl -s -X PATCH $BASE/zones/$ZONE/settings/hotlink_protection -H "Authorization: Bearer $TOKEN" -d '{"value": "on"}'
+curl -s -X PATCH $BASE/zones/$ZONE/settings/hotlink_allowlist -H "Authorization: Bearer $TOKEN" -d '{"value": ["partner.example.net", "*.cdn.example.org"]}'
+curl -s -X PATCH $BASE/zones/$ZONE/settings/email_obfuscation -H "Authorization: Bearer $TOKEN" -d '{"value": "on"}'
+```
+
+防盗链（`hotlink_protection`）：
+
+- 请求的 `Referer` 是别的网站、要的又是图片时回 403（边缘的 `1xxx` 错误页，可用自定义错误页替换）。路径最后一段以 `.gif`、`.ico`、`.jpg`、`.jpeg`、`.png`、`.webp`、`.avif`（不分大小写）结尾的，在查缓存之前就拒绝：缓存里的图片一样拒绝，也不回源；其他路径等应答到了（缓存或源站）再看 `Content-Type`，是这些图片类型（`image/png`、`image/jpeg` 等，不含 SVG）也拒绝，`/photo?id=1` 这类动态地址也挡得住。
+- `Referer` 没有或为空的放行（直接打开、隐私设置、App）；主机名（转小写、去掉端口和末尾的点）是本域名、它下面的名字、所访问的主机名自己（自定义主机名自己的页面），或在 `hotlink_allowlist` 里的放行；其余一律拒绝，读不出 `协议://主机` 的 `Referer` 也拒绝。
+- 路径里有 `hotlink-ok` 目录的（如 `/img/hotlink-ok/logo.png`，区分大小写）不管 `Referer` 都放行，和 Cloudflare 一样。
+- `hotlink_allowlist`：最多 32 个小写主机名，不能重复；`*.example.net` 表示它下面的所有名字，不含 `example.net` 本身（`*.` 后面至少两段）。IP、端口、协议、路径一律 400。
+- 在防火墙、API Shield、人机验证、限速之后，重定向、等候室、Worker、缓存之前判断，所有方法都管；`/cdn-cgi/image/` 缩放的图片按原图路径判断。拒绝不记安全事件。
+
+邮箱地址混淆（`email_obfuscation`）：
+
+- HTML 应答（`Content-Type: text/html`，状态 200 或 4xx/5xx；未压缩或 gzip、deflate、brotli、zstd，发来的不超过 4 MiB、解码后不超过 2 MiB）里，正文中的地址改成 `<span class="__cf_email__" data-cfemail="HEX">[email&#160;protected]</span>`，`<a>` 的 `href="mailto:…"` 改成 `href="/cdn-cgi/l/email-protection#HEX"`。`HEX` 是一个密钥字节，后面是地址（链接是 `mailto:` 后面的全部）每个字节与密钥异或，十六进制；每个地址的密钥随机。页面里再加一行 `<script src="/cdn-cgi/scripts/email-decode.js" defer></script>`（最后一个 `</body>` 前，没有就放在最后）把地址还原；没有脚本的浏览器看到 `[email protected]`，点链接到 `/cdn-cgi/l/email-protection` 的说明页。脚本和说明页都由边缘自己应答，不引第三方。
+- 不改的：`<!--email_off-->` 和 `<!--/email_off-->` 之间；`script`、`style`、`textarea`、`title`、`noscript`、`iframe` 等原始文本元素的内容；`svg`、`math`、`select`、`datalist`、`template` 里面；注释；除 `<a>` 的 `href` 以外的所有属性（属性里放不进 span，`title="ann@example.com"` 照样可见）；含不认识的字符引用的 `mailto:`。标签按 HTML 分词器的方式读（引号里的 `>` 不算结束），只替换正文里的地址和那一个属性值，不会弄坏标签和属性；页面在标签中间结束时，那一段原样保留。
+- 改写发生在出边缘的时候，在缓存之后：缓存里存的是源站原样的页面，关掉立即生效。改写后的页面不压缩地交给后面的压缩步骤（照常按访客的 `Accept-Encoding` 压缩），`Content-Length` 重新计算，`ETag` 变成弱的。更大的页面和解不开的压缩体原样发出。Worker 的应答也改，边缘自己的页面和自定义错误页不改。
+- 页面自己的 `Content-Security-Policy` 不允许本站脚本时，还原脚本跑不了，访客看到的是 `[email protected]`。
+
+服务端排除（`server_side_exclude`）：页面里 `<!--sse-->` 和 `<!--/sse-->` 之间的内容（两行注释保留）不发给安全级别认为可疑的访客：`low` 时威胁分 80 及以上，`high` 时 25 及以上，其他级别 50 及以上。适用的页面和上限同邮箱混淆；因为在缓存之后裁剪，同一份缓存的页面按每个访客自己的分数裁。
 
 ## 泄露凭据检测
 

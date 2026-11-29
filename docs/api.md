@@ -428,6 +428,10 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `dns_transfer_to` | `[]`, or at most 16 addresses or networks (`192.0.2.53`, `2001:db8:53::/48`) that may transfer the zone: see [Zone transfers](#zone-transfers-axfr) |
 | `page_shield` | `{"enabled": false, "mode": "report_only", "policy": "", "alerts": false}`: see [Page Shield](#page-shield) |
 | `managed_headers` | `[]`, or the ids of the Managed Transforms that are on: see [Managed Transforms](#managed-transforms) |
+| `hotlink_protection` | `"off"`, `"on"`: the zone's images refused (403) to other sites' pages, see [Scrape Shield](#scrape-shield) |
+| `hotlink_allowlist` | `[]`, or at most 32 lower-case host names (`partner.example.net`, `*.cdn.example.org`) whose pages may show the images all the same (fcf's own) |
+| `email_obfuscation` | `"off"`, `"on"`: e-mail addresses in the zone's HTML hidden from collectors |
+| `server_side_exclude` | `"off"`, `"on"`: `<!--sse-->` blocks left out for suspicious visitors |
 
 ```sh
 curl -s -X PATCH $BASE/zones/$ZONE/settings/security_level -H "Authorization: Bearer $TOKEN" -d '{"value": "high"}'
@@ -507,6 +511,79 @@ curl -sI https://example.com/cdn-cgi/image/width=400,format=webp/photos/a.jpg
   the cache does not keep (`DYNAMIC`, `BYPASS`) is transformed on every request. The original still
   goes through the pipeline each time, so once the edge serves a new original (it expired or was
   purged), its results are made again.
+
+#### Scrape Shield
+
+Three settings named and valued as Cloudflare's (strings `"on"` / `"off"`, all `"off"` by default:
+Cloudflare turns e-mail obfuscation and server-side excludes on for new zones, fucf does not change
+pages nobody asked it to change), and the allowlist, which is fucf's own.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/settings/hotlink_protection -H "Authorization: Bearer $TOKEN" -d '{"value": "on"}'
+curl -s -X PATCH $BASE/zones/$ZONE/settings/hotlink_allowlist -H "Authorization: Bearer $TOKEN" -d '{"value": ["partner.example.net", "*.cdn.example.org"]}'
+curl -s -X PATCH $BASE/zones/$ZONE/settings/email_obfuscation -H "Authorization: Bearer $TOKEN" -d '{"value": "on"}'
+```
+
+Hotlink protection (`hotlink_protection`):
+
+- A request is refused with `403` (the edge's `1xxx` page, see [Custom error pages](#custom-error-pages))
+  when its `Referer` is another site's and it asks for an image. An image is a path whose last
+  segment ends in `.gif`, `.ico`, `.jpg`, `.jpeg`, `.png`, `.webp` or `.avif` (any case): that is
+  decided before the cache, so an image the cache holds is refused all the same and nothing is fetched
+  for the request. Any other answer is refused once it is there (from the cache or the origin) when its
+  `Content-Type` is `image/gif`, `image/x-icon`, `image/vnd.microsoft.icon`, `image/jpeg`,
+  `image/jpg`, `image/pjpeg`, `image/png`, `image/webp` or `image/avif`: this catches `/photo?id=1`
+  and encoded paths. SVG is not counted (it is often a document).
+- The `Referer` passes when it is missing or empty (typed URLs, privacy settings, apps), or when its
+  host (lower case, port and final dot dropped) is the zone's name, a name below it, the host asked
+  for (a custom hostname's own pages), or matches `hotlink_allowlist`. Anything else is refused,
+  including a `Referer` that does not read as `scheme://host…` (a malformed one is never taken for the
+  zone's own).
+- A path with a `hotlink-ok` directory in it (`/img/hotlink-ok/logo.png`, case-sensitive) passes
+  whatever the `Referer`, as on Cloudflare.
+- `hotlink_allowlist`: at most 32 host names in lower case, each once; `*.example.net` covers every
+  name below `example.net` but not `example.net` itself (at least two labels after `*.`). IP
+  addresses, ports, schemes and paths are refused (`400`, naming the entry).
+- It runs after the firewall, API Shield, the human check and rate limits (an attack is still counted
+  and logged as such), before redirects, waiting rooms, Workers and the cache, for every method. A
+  resized image (`/cdn-cgi/image/…`) is protected through its original. Refusals are not security
+  events.
+
+E-mail obfuscation (`email_obfuscation`):
+
+- In HTML answers (`Content-Type: text/html`, status 200 or 4xx/5xx; uncompressed, gzip, deflate,
+  brotli or zstd bodies of at most 4 MiB as sent and 2 MiB decoded), each address in the text becomes
+  `<span class="__cf_email__" data-cfemail="HEX">[email&#160;protected]</span>`, and each
+  `href="mailto:…"` of an `<a>` becomes `href="/cdn-cgi/l/email-protection#HEX"`. `HEX` is a key byte,
+  then each byte of the address (for a link: everything after `mailto:`) XOR the key, in hex; the key
+  is random per address. The page gets `<script src="/cdn-cgi/scripts/email-decode.js" defer></script>`
+  (before its last `</body>`, else at the end), which puts the addresses back; a browser without
+  scripts shows `[email protected]`, and a hidden link leads to a short page at
+  `/cdn-cgi/l/email-protection` saying why. Both are served by the edge for any host.
+- Left as they are: everything between `<!--email_off-->` and `<!--/email_off-->`; the content of
+  `script`, `style`, `textarea`, `title`, `noscript`, `iframe`, `xmp`, `noembed`, `noframes` and
+  `plaintext`; everything inside `svg`, `math`, `select`, `datalist` and `template`; comments; every
+  attribute but `href` of `a` (a span cannot go into an attribute, so `title="ann@example.com"` stays
+  visible); a `mailto:` whose value holds a character reference other than `&amp;`, `&lt;`, `&gt;`,
+  `&quot;`, `&apos;`, `&commat;`, `&period;` or a numeric one. Tags are read as the HTML tokenizer reads
+  them (quoted attributes may hold `>`), and only an address in text or that one attribute value is
+  replaced, so no tag or attribute is ever broken; a page that ends inside a tag keeps that tail as it
+  is.
+- An address is `local@domain`: the local part of letters, digits and `. _ % + -` (at most 64), the
+  domain of at least two labels with a top-level label of letters.
+- Pages are rewritten as they leave the edge, after the cache: the cache keeps the origin's page, so
+  turning the setting off takes effect at once. The answer goes out uncompressed (compressed again for
+  the visitor as any other), with a new `Content-Length` and a weakened `ETag`. Larger pages and bodies
+  the edge cannot decode go out unchanged. Worker answers are rewritten too; the edge's own pages and
+  the zone's custom error pages are not.
+- A page whose `Content-Security-Policy` does not allow scripts from its own origin keeps
+  `[email protected]`: the decoder cannot run there.
+
+Server-side excludes (`server_side_exclude`): what a page has between `<!--sse-->` and `<!--/sse-->`
+is left out (the two comments stay) for a visitor the zone's security level takes for suspicious: a
+threat score of 80 and up at `low`, 25 and up at `high`, 50 and up at every other level. The same
+pages and limits as e-mail obfuscation apply; as the cut is made after the cache, a cached page is cut
+for each visitor by their own score.
 
 #### Custom error pages
 
