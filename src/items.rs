@@ -810,6 +810,11 @@ pub struct WorkerScript {
     /// D1 database bindings: binding name -> d1_database_id.
     #[serde(default)]
     pub d1_bindings: BTreeMap<String, String>,
+    /// Hyperdrive bindings: binding name -> Hyperdrive config id
+    /// (crate::workers::hyperdrive). Left out while empty, so the
+    /// configuration version stays the one older nodes compute.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hyperdrive_bindings: BTreeMap<String, String>,
     /// 5-field UTC cron expressions for `scheduled(controller, env, ctx)`.
     #[serde(default)]
     pub crons: Vec<String>,

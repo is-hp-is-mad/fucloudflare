@@ -16,6 +16,7 @@ pub mod cron;
 pub mod crypto;
 pub mod db;
 pub mod domains;
+pub mod hyperdrive;
 pub mod kv;
 pub mod services;
 pub mod snippets;
@@ -68,12 +69,22 @@ struct State {
     d1: Option<Arc<db::D1Store>>,
     allowed_kv: HashSet<String>,
     allowed_d1: HashSet<String>,
+    /// Hyperdrive config ids the script is bound to.
+    allowed_hyperdrive: HashSet<String>,
+    /// The script's Hyperdrive bindings as `env` shows them (see
+    /// [`hyperdrive::binding_env`]), read from the store once per invocation.
+    hyperdrive_env: serde_json::Map<String, serde_json::Value>,
 }
 
 impl State {
     /// The state for one invocation of `script`; must be called inside the
     /// tokio runtime, whose handle the host functions block on.
     fn new(edge: Arc<Edge>, snap: Arc<Snapshot>, script: &WorkerScript, info: ReqInfo, bodies: Vec<Bytes>) -> Self {
+        let hyperdrive_env = script
+            .hyperdrive_bindings
+            .iter()
+            .map(|(name, id)| (name.clone(), hyperdrive::binding_env(id, edge.store.get_hyperdrive_config(id).as_ref())))
+            .collect();
         State {
             kv: edge.kv.get().cloned(),
             d1: edge.d1.get().cloned(),
@@ -87,6 +98,8 @@ impl State {
             subrequests: 0,
             allowed_kv: script.kv_bindings.values().cloned().collect(),
             allowed_d1: script.d1_bindings.values().cloned().collect(),
+            allowed_hyperdrive: script.hyperdrive_bindings.values().cloned().collect(),
+            hyperdrive_env,
         }
     }
 }
@@ -288,8 +301,29 @@ fn host_d1_exec(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
     with_d1(args, ctx, db::host_d1_exec)
 }
 
+/// `__hyperdriveQuery(json)`: one statement on a pooled connection of the
+/// bound config (see [`hyperdrive::run_query`]). Each query counts as a
+/// subrequest, so one invocation cannot hold a pool's connections for
+/// more than [`MAX_SUBREQUESTS`] round trips.
+fn host_hyperdrive_query(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let call: hyperdrive::QueryCall = serde_json::from_str(&arg_string(args, ctx)?).map_err(|e| throw(e.to_string()))?;
+    let (edge, rt) = STATE.with_borrow_mut(|s| {
+        let s = s.as_mut().ok_or_else(|| throw("no worker state"))?;
+        if !s.allowed_hyperdrive.contains(&call.id) {
+            return Err(throw("unauthorized Hyperdrive binding"));
+        }
+        s.subrequests += 1;
+        if s.subrequests > MAX_SUBREQUESTS {
+            return Err(throw("too many subrequests"));
+        }
+        Ok((s.edge.clone(), s.runtime.clone()))
+    })?;
+    let out = rt.block_on(hyperdrive::run_query(&edge.store, &edge.hyperdrive, &call));
+    Ok(JsString::from(out.to_string()).into())
+}
+
 fn register_natives(ctx: &mut Context) -> Result<(), String> {
-    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 21] = [
+    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 22] = [
         (js_string!("__fetch"), 1, host_fetch),
         (js_string!("__bodyText"), 1, host_body_text),
         (js_string!("__bodyBytes"), 1, host_body_bytes),
@@ -311,6 +345,7 @@ fn register_natives(ctx: &mut Context) -> Result<(), String> {
         (js_string!("__d1Query"), 1, host_d1_query),
         (js_string!("__d1Batch"), 1, host_d1_batch),
         (js_string!("__d1Exec"), 1, host_d1_exec),
+        (js_string!("__hyperdriveQuery"), 1, host_hyperdrive_query),
     ];
     for (name, len, f) in natives {
         ctx.register_global_callable(name, len, NativeFunction::from_fn_ptr(f))
@@ -320,10 +355,12 @@ fn register_natives(ctx: &mut Context) -> Result<(), String> {
 }
 
 fn env_json(script: &WorkerScript) -> String {
+    let hyperdrive = STATE.with_borrow(|s| s.as_ref().map(|s| s.hyperdrive_env.clone())).unwrap_or_default();
     serde_json::json!({
         "__vars": script.vars,
         "__kv": script.kv_bindings,
         "__d1": script.d1_bindings,
+        "__hd": hyperdrive,
     })
     .to_string()
 }
@@ -679,6 +716,7 @@ mod tests {
             vars: std::collections::BTreeMap::from([("DEST".into(), "dest@other.example".into())]),
             kv_bindings: Default::default(),
             d1_bindings: Default::default(),
+            hyperdrive_bindings: Default::default(),
             crons: Vec::new(),
             created_on: String::new(),
             modified_on: String::new(),
@@ -694,6 +732,112 @@ mod tests {
         let spam = b"Subject: SPAM\r\n\r\nbuy now".to_vec();
         let out2 = rt.block_on(run_email(edge, store.snapshot(), Arc::new(script), "s@ex.com", "hi@fucloudflare.com", Bytes::from(spam))).unwrap();
         assert_eq!(out2.reject.as_deref(), Some("spam blocked"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What the scripted PostgreSQL server answers in the binding test: the
+    /// parameters echoed back as typed columns, or an error for `boom`.
+    fn hyperdrive_answer(sql: &str, params: &[Option<String>]) -> Vec<u8> {
+        use hyperdrive::conn::tests::{data_row, msg, text_columns};
+        if sql.contains("boom") {
+            return msg(b'E', b"SERROR\0VERROR\0C42P01\0Mrelation \"boom\" does not exist\0P15\0\0");
+        }
+        // PostgreSQL prints booleans as t and f, whatever spelling it read
+        let values: Vec<Option<&str>> = params
+            .iter()
+            .map(|p| match p.as_deref() {
+                Some("true") => Some("t"),
+                Some("false") => Some("f"),
+                p => p,
+            })
+            .collect();
+        let mut out = text_columns(&["n", "s", "b", "j", "missing"], &[23, 25, 16, 3802, 25]);
+        out.extend(data_row(&values));
+        out.extend(msg(b'C', b"SELECT 1\0"));
+        out
+    }
+
+    #[test]
+    fn a_worker_queries_postgres_through_its_hyperdrive_binding_and_sees_no_real_password() {
+        let dir = std::env::temp_dir().join(format!("fucf-hd-{}", uuid::Uuid::new_v4().simple()));
+        let store = Arc::new(crate::store::Store::open(&dir.join("s.json"), vec![]).unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let port = rt.block_on(hyperdrive::conn::tests::scripted_server(hyperdrive_answer));
+        let config = rt
+            .block_on(store.save_hyperdrive_config_async(
+                None,
+                serde_json::json!({
+                    "name": "shop-db",
+                    "origin": { "scheme": "postgres", "host": "127.0.0.1", "port": port, "database": "shop", "user": "app", "password": "test-only-password" },
+                    "mtls": { "sslmode": "disable" },
+                }),
+                false,
+                true,
+            ))
+            .unwrap();
+        let edge_val = Edge::new(
+            store.clone(),
+            Arc::new(crate::edge::cache::Cache::new(1 << 20)),
+            Arc::new(crate::edge::waf::Waf::new()),
+            vec![],
+        )
+        .unwrap();
+        edge_val.hyperdrive.set_allow_private(true);
+        let edge = Arc::new(edge_val);
+
+        let script = WorkerScript {
+            name: "hd-worker".into(),
+            script: r#"
+                export default {
+                    async fetch(request, env) {
+                        const hd = env.HYPERDRIVE;
+                        let connectErr = "";
+                        try { hd.connect(); } catch (e) { connectErr = String(e.message); }
+                        const r = await hd.query("SELECT $1::int AS n, $2 AS s, $3 AS b, $4 AS j, $5 AS missing", [42, "o'k", true, { a: [1, 2] }, null]);
+                        const arr = await hd.query({ text: "SELECT $1, $2, $3, $4, $5", values: [7, "x", false, undefined, [1, "a\"b"]], rowMode: "array" });
+                        let err = {};
+                        try { await hd.query("SELECT * FROM boom"); } catch (e) { err = { message: e.message, code: e.code, position: e.position }; }
+                        let forged = "";
+                        try { __hyperdriveQuery(JSON.stringify({ id: "someone-else", sql: "SELECT 1" })); } catch (e) { forged = String(e); }
+                        return Response.json({
+                            host: hd.host, port: hd.port, user: hd.user, database: hd.database,
+                            password: hd.password, connectionString: hd.connectionString,
+                            connectErr, command: r.command, rowCount: r.rowCount, row: r.rows[0],
+                            fields: r.fields.map((f) => f.name + ":" + f.dataTypeID).join(","),
+                            arr: arr.rows[0], err, forged,
+                        });
+                    },
+                }
+            "#
+            .into(),
+            vars: Default::default(),
+            kv_bindings: Default::default(),
+            d1_bindings: Default::default(),
+            hyperdrive_bindings: std::collections::BTreeMap::from([("HYPERDRIVE".into(), config.id.clone())]),
+            crons: vec![],
+            created_on: String::new(),
+            modified_on: String::new(),
+            sync: Default::default(),
+        };
+        let info = ReqInfo { method: "GET".into(), host: "test.example".into(), path: "/".into(), ssl: true, ..Default::default() };
+        let resp = rt.block_on(run(edge.clone(), store.snapshot(), Arc::new(script), info, Bytes::new())).unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = rt.block_on(http_body_util::BodyExt::collect(resp.into_body())).unwrap().to_bytes();
+        assert!(!String::from_utf8_lossy(&body).contains("test-only-password"));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let host = format!("{}.hyperdrive.local", config.id);
+        assert_eq!(v["host"], host.as_str());
+        assert_eq!((v["port"].as_u64(), v["user"].as_str(), v["database"].as_str()), (Some(5432), Some("app"), Some("shop")));
+        assert_eq!(v["password"], hyperdrive::PLACEHOLDER_PASSWORD);
+        let expected = format!("postgresql://app:{}@{host}:5432/shop?sslmode=disable", hyperdrive::PLACEHOLDER_PASSWORD);
+        assert_eq!(v["connectionString"], expected.as_str());
+        assert!(v["connectErr"].as_str().unwrap().contains("query(sql, params)"));
+        assert_eq!((v["command"].as_str(), v["rowCount"].as_u64()), (Some("SELECT"), Some(1)));
+        assert_eq!(v["fields"], "n:23,s:25,b:16,j:3802,missing:25");
+        assert_eq!(v["row"], serde_json::json!({ "n": 42, "s": "o'k", "b": true, "j": { "a": [1, 2] }, "missing": null }));
+        assert_eq!(v["arr"], serde_json::json!([7, "x", false, null, "{\"1\",\"a\\\"b\"}"]));
+        assert_eq!(v["err"], serde_json::json!({ "message": "relation \"boom\" does not exist", "code": "42P01", "position": "15" }));
+        assert!(v["forged"].as_str().unwrap().contains("unauthorized Hyperdrive binding"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -789,6 +933,7 @@ mod tests {
             vars: Default::default(),
             kv_bindings: std::collections::BTreeMap::from([("KV".into(), ns.id.clone())]),
             d1_bindings: std::collections::BTreeMap::from([("DB".into(), d1.id.clone())]),
+            hyperdrive_bindings: Default::default(),
             crons: vec!["*/5 * * * *".into()],
             created_on: String::new(),
             modified_on: String::new(),
@@ -873,6 +1018,7 @@ mod tests {
             ]),
             kv_bindings: Default::default(),
             d1_bindings: Default::default(),
+            hyperdrive_bindings: Default::default(),
             crons: Vec::new(),
             created_on: String::new(),
             modified_on: String::new(),
@@ -937,6 +1083,7 @@ mod tests {
             vars: Default::default(),
             kv_bindings: std::collections::BTreeMap::from([("KV".into(), ns_allowed.id)]),
             d1_bindings: std::collections::BTreeMap::from([("DB".into(), db_allowed.id)]),
+            hyperdrive_bindings: Default::default(),
             crons: Vec::new(),
             created_on: String::new(),
             modified_on: String::new(),
@@ -972,6 +1119,7 @@ mod tests {
             vars: Default::default(),
             kv_bindings: Default::default(),
             d1_bindings: Default::default(),
+            hyperdrive_bindings: Default::default(),
             crons: Vec::new(),
             created_on: String::new(),
             modified_on: String::new(),

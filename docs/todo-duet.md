@@ -296,7 +296,7 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 在现有自动防火墙（`autofw`）和 nftables 导出的基础上：按源地址 / 网段的新连接速率、半开连接数、UDP 包速率做阈值，超过就进封禁集；QUIC 的无效初始包计数。
 - 只写本进程能看到的指标，不改内核参数；阈值可配、默认保守。测试：阈值判断、封禁到期。
 
-### [ ] T26 Hyperdrive
+### [x] T26 Hyperdrive
 
 - Worker 绑定一个数据库连接（先只做 PostgreSQL），边缘节点维护连接池，Worker 通过绑定发查询。
 - 拿不准协议细节就先做连接池和绑定接口的骨架，查询走现有依赖能做到的范围；依赖需要新增时先停下写进交接。
@@ -515,6 +515,14 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 改法：新文件 `src/oauth.rs`。回调遇到我们 Worker 的"invalid or expired code"时在约 8 秒内重试几次（码没找到就没被用掉，PKCE、state 和一次性校验都没放松）；会话改用只发往 `/client/v4/auth/oauth/handoff` 的一次性 HttpOnly Cookie 交接，60 秒有效，全机群只能用一次，不再设 `fucf_session`；错误代码只含固定词（如 `token_exchange_rejected:invalid_grant:expired`、`token_exchange_failed:timeout`），详情进 warn 日志，面板翻成中文。
 - 手机布局：登录页的网格轨道改成 `minmax(0,1fr)`，OAuth 按钮能换行；顶栏在 600px 以下只留图标，域名选择框能收窄并显示省略号。环境里没有浏览器，只按 CSS 推算过，要有人在 375 和 412px 上实看一下。
 - 不需要改配置。留待验证：线上哪两个节点处理了 `/authorize` 和 `/token`、KV 实际同步时间、Android Chrome 下交接 Cookie 的表现。如果重试后还出现 `invalid_grant:expired`，可以考虑让 KV 写入立即触发同步推送（没做，会影响所有 Worker 的同步负载）；重试依赖 Worker 的原文"invalid or expired code"，改了那句重试就失效。
+
+### T26
+
+- 新目录 `src/workers/hyperdrive/`：手写的 PostgreSQL v3 协议（`wire.rs`）、SCRAM-SHA-256 和 MD5 登录（`scram.rs`，过 RFC 测试向量）、单连接（`conn.rs`，TLS 走 `crate::edge::tls`，SSLRequest 后只读一个字节，没验到服务端签名不认 AuthOk，没 TLS 不发明文密码）和每节点每配置的连接池（`pool.rs`，有大小、空闲、健康检查、寿命和单条查询的超时，超时发 CancelRequest）。没加新依赖。
+- 配置放在新集合 `hyperdrive_configs`（已加进 SNAPSHOT_COLLECTIONS 和 `keep!`），接口 `/accounts/{id}/hyperdrive/configs`，形状照 Cloudflare；读写都只限管理员，密码只写不读，但会同步到各节点；改主机、端口或协议时要重填密码；有 Worker 绑着的配置不能删（409）。
+- SSRF：私网地址要节点开 `--hyperdrive-private-origins`（`FUCF_HYPERDRIVE_PRIVATE_ORIGINS`）才能连，元数据和链路本地地址一律拒绝，每个解析出来的地址都查；`sslmode=disable` 只允许连私网。
+- Worker 绑定 `env.X` 有 Cloudflare 的 `connectionString`、`host` 等字段，但这里 Worker 没有 TCP 套接字，主机和密码是占位的，`connect()` 直接报错；改用 `env.X.query(sql, params)`，参数照 node-postgres 编码，返回值按类型 OID 解码，每条查询算一次子请求。绑定配置、改已绑定 Worker 的代码或绑定，都要管理员，令牌还要 Hyperdrive Write。面板有管理员才看得到的 Hyperdrive 页和 Worker 编辑器里的绑定字段。
+- 没做：查询缓存（`caching` 只存不用，分不清只读语句）、跨查询的事务、COPY、verify-ca、自定义 CA、客户端证书、MySQL。拿不准：没有 SASLprep，非 ASCII 密码可能登不上；连接池里的会话 `SET` 会留着；名字唯一只在单节点上查；`origin_connection_limit` 是每节点的；权限组 id 是自拟的。
 
 ## 5. 部署（通过 Komari）
 

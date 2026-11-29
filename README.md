@@ -73,6 +73,7 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 | `--proxy-listen` / `--proxy-tls-listen` / `--proxy-h3-listen` | 无 | 原生反向代理的监听（HTTP/1.1 + h2c，`ip:port[=标签]`；TLS + HTTP/2；QUIC / HTTP/3），可逗号分隔多个，规则见 `/proxy/rules` |
 | `--file-root-allow` | 无 | 带 `file_root` 的反代规则可以提供文件的目录（含其下所有内容），可逗号分隔多个；不配置时一个文件都不提供 |
 | `--backup-dir` / `--backup-every-hours` / `--backup-keep` | `<数据目录>/backups` / `6` / `28` | 本节点备份的位置、间隔（小时，`0` 为不备份）和保留份数，见"备份与恢复" |
+| `--hyperdrive-private-origins` | 关 | 允许 Hyperdrive 连回环、内网等保留地址上的数据库（环境变量 `FUCF_HYPERDRIVE_PRIVATE_ORIGINS`）；云元数据和链路本地地址开了也不连，见"Hyperdrive（PostgreSQL）" |
 | `--restore-from` | 无 | 启动时并入这份备份（这里更新的保留），用于从备份恢复机群 |
 
 所有参数都有 `FUCF_*` 环境变量，见 `fucf --help`。
@@ -1415,6 +1416,36 @@ Cloudflare 令牌（Zone DNS 编辑权限）放在 WSL 的 `~/.config/fucf-cf-to
 - **Workers D1（SQLite）**：基于内嵌 SQLite 的关系型数据库，可通过 `/client/v4/d1/database` 创建与查询，并通过 `d1_bindings` 绑定到 `env`。
 - **Cron Triggers**：支持在 Worker 设置中配置 5 段式 UTC `crons` 表达式，按计划触发 `scheduled(controller, env, ctx)`，也可通过 `POST /client/v4/workers/scripts/{name}/scheduled` 手动触发。
 - **WebCrypto**：Worker 运行时内置 `crypto.getRandomValues` 与 `crypto.subtle`（摘要、HMAC、AES、RSA/ECDSA 签名与验签、PBKDF2/HKDF 等）。
+
+### Hyperdrive（PostgreSQL）
+
+Worker 绑定一个 PostgreSQL 数据库，每个节点自己维护到它的一小池连接，Worker 的查询走这个池子（面板：Hyperdrive）。
+配置属于整个账户，看和改都要管理员；API 令牌要 Hyperdrive Read / Write。
+
+```
+/accounts/{account_id}/hyperdrive/configs[/{id}]   GET POST PUT PATCH DELETE   {"name", "origin": {"scheme", "host", "port", "database", "user", "password"}, "mtls": {"sslmode"}, "origin_connection_limit"}
+/workers/scripts/{name}/settings                   PATCH                       {"hyperdrive_bindings": {"HYPERDRIVE": "<配置 id>"}}
+```
+
+```js
+const { rows } = await env.HYPERDRIVE.query("SELECT id, name FROM users WHERE id = $1", [7]);
+```
+
+- 密码只写不读：任何应答、日志和面板都不显示；改配置时主机、端口、协议都没变就沿用旧密码，变了任何一个都要重新填。密码会同步到别的节点，因为每个节点自己登录。
+- `mtls.sslmode`：`require`（默认，加密但不验证书，同 libpq）、`verify-full`（按公共根证书和主机名验证书）、`disable`（不加密，只允许内网地址）。
+  不支持 `verify-ca`、客户端证书和自定义 CA。明文密码只在 TLS 里发；MD5、SCRAM-SHA-256 都支持，SCRAM 还要服务器证明自己知道密码。
+- 源站必须是公网地址：回环、内网等保留地址要节点开 `--hyperdrive-private-origins` 才连，云元数据和链路本地地址开了也不连；
+  域名每次解析都重新检查，改 DNS 也指不到内网。
+- Cloudflare 的绑定给的是连接串，由驱动（node-postgres、Postgres.js）通过 TCP socket `connect()`；这里的 Worker 没有 TCP socket，
+  所以绑定保留 `connectionString`、`host`、`port`、`user`、`password`、`database` 这些字段（主机和密码是占位的，真密码不进 Worker），
+  `connect()` 直接报错，改用 `query(sql, params)` 或 `query({ text, values, rowMode: "array" })`，结果同 node-postgres：`{command, rowCount, fields, rows}`。
+  数据库报错时 reject 的 `Error` 带 `code`（SQLSTATE）、`severity`、`detail`、`hint`、`position`。
+- Worker 的代码以数据库用户的身份跑 SQL，所以绑定配置、改已绑定 Worker 的代码和绑定都要管理员；API 令牌除了 Workers Scripts Write 还要 Hyperdrive Write。
+- 每个查询是一条语句、一个隐式事务，落在池里任意一条空闲连接上：跨查询的 `BEGIN` / `COMMIT` 不行（停在事务里的连接直接关掉），`COPY` 也不行；
+  `SET` 可能留在池里的连接上，请用 `SET LOCAL`。
+- 限制：每个节点每个配置 1 到 20 条连接（`origin_connection_limit`，默认 5，Cloudflare 是全网的数）；每个应答 10000 行、8 MiB，
+  SQL 加参数 1 MiB，单个查询 15 秒（超时会让服务器取消它），每个查询算一次子请求。最多 25 个配置，只支持 PostgreSQL。
+- `caching` 只保存不生效：分辨只读语句要解析 SQL，猜错了就会给出过期数据，所以不缓存任何查询。
 
 ### 无主对等同步与纯加速节点
 

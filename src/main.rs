@@ -277,6 +277,13 @@ struct Args {
     #[arg(long, env = "FUCF_MTLS_CA")]
     mtls_ca: Option<PathBuf>,
 
+    /// Let Workers' Hyperdrive configs reach databases at loopback and
+    /// private addresses (10/8, 192.168/16, fc00::/7, ...) from this node;
+    /// without it they are refused, so a config cannot be turned against
+    /// this node's own network. Link-local and metadata addresses stay refused.
+    #[arg(long, env = "FUCF_HYPERDRIVE_PRIVATE_ORIGINS")]
+    hyperdrive_private_origins: bool,
+
     /// SMTP listener for inbound e-mail routing (e.g. `0.0.0.0:25`). Off unless set.
     #[arg(long, env = "FUCF_SMTP_LISTEN")]
     smtp_listen: Option<SocketAddr>,
@@ -710,6 +717,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let _ = edge.kv.set(kv_store.clone());
     let _ = edge.d1.set(d1_store.clone());
+    edge.hyperdrive.set_allow_private(args.hyperdrive_private_origins);
     edge.stats = telemetry.stats.clone();
     edge.page_shield = telemetry.page_shield.clone();
     edge.web_analytics = telemetry.web_analytics.clone();

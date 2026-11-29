@@ -259,6 +259,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .merge(crud::<crate::workers::snippets::Snippet>("/zones/{zone_id}/snippets"))
         .merge(custom_hostname_routes())
         .merge(api_gateway_routes())
+        .merge(hyperdrive_routes())
         .route("/zones/{zone_id}/origins/health", get(origin_health))
         .route("/zones/{zone_id}/dns_analytics", get(dns_analytics))
         .route("/zones/{zone_id}/page_shield", get(get_page_shield).patch(patch_page_shield).put(patch_page_shield))
@@ -345,6 +346,8 @@ fn account_path(mut req: Request) -> Result<Request, ApiError> {
     } else if under("rules/lists") {
         format!("/{rest}")
     } else if under("challenges/widgets") {
+        format!("/{rest}")
+    } else if under("hyperdrive/configs") {
         format!("/{rest}")
     } else {
         return Err(ApiError(StatusCode::NOT_FOUND, 7000, "No route for that URI".into()));
@@ -529,7 +532,9 @@ fn permitted(role: Role, method: &axum::http::Method, path: &str) -> bool {
         // a log job sends visitor addresses off this fleet
         || (!reads && path.contains("/logpush/jobs"))
         // a widget's secret is shown to whoever creates or rotates it
-        || (!reads && under("/challenges"));
+        || (!reads && under("/challenges"))
+        // a Hyperdrive config names a database and logs in to it
+        || under("/hyperdrive");
     match role {
         Role::Admin => true,
         Role::Editor => own || !admins,
@@ -2090,6 +2095,40 @@ fn api_gateway_routes() -> Router<Arc<ApiState>> {
         )
 }
 
+/// Hyperdrive configs (crate::workers::hyperdrive): the administrators' alone.
+fn hyperdrive_routes() -> Router<Arc<ApiState>> {
+    Router::new()
+        .route("/hyperdrive/configs", get(list_hyperdrive_configs).post(create_hyperdrive_config))
+        .route(
+            "/hyperdrive/configs/{hyperdrive_id}",
+            get(get_hyperdrive_config).put(put_hyperdrive_config).patch(patch_hyperdrive_config).delete(delete_hyperdrive_config),
+        )
+}
+
+async fn list_hyperdrive_configs(State(st): St) -> ApiResult {
+    ok(crate::workers::hyperdrive::list(&st.store))
+}
+
+async fn get_hyperdrive_config(State(st): St, Path(id): Path<String>) -> ApiResult {
+    ok(crate::workers::hyperdrive::get(&st.store, &st.edge.hyperdrive, &id)?)
+}
+
+async fn create_hyperdrive_config(State(st): St, bytes: Bytes) -> ApiResult {
+    ok(crate::workers::hyperdrive::save(&st.store, &st.edge.hyperdrive, None, body(&bytes)?, false).await?)
+}
+
+async fn put_hyperdrive_config(State(st): St, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
+    ok(crate::workers::hyperdrive::save(&st.store, &st.edge.hyperdrive, Some(&id), body(&bytes)?, true).await?)
+}
+
+async fn patch_hyperdrive_config(State(st): St, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
+    ok(crate::workers::hyperdrive::save(&st.store, &st.edge.hyperdrive, Some(&id), body(&bytes)?, false).await?)
+}
+
+async fn delete_hyperdrive_config(State(st): St, Path(id): Path<String>) -> ApiResult {
+    ok(crate::workers::hyperdrive::delete(&st.store, &id).await?)
+}
+
 async fn create_api_operations(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
     ok(crate::edge::apishield::create(&st.store, &zone_id, body(&bytes)?).await?)
 }
@@ -2521,6 +2560,7 @@ fn worker_json(w: &WorkerScript) -> Value {
         "size": w.script.len(),
         "kv_bindings": w.kv_bindings,
         "d1_bindings": w.d1_bindings,
+        "hyperdrive_bindings": w.hyperdrive_bindings,
         "crons": w.crons,
         "created_on": w.created_on,
         "modified_on": w.modified_on,
@@ -2533,7 +2573,10 @@ async fn list_workers(State(st): St) -> ApiResult {
 
 /// Upload a script: the request body is the JavaScript source, or wrangler's
 /// `multipart/form-data` upload holding one module (see `workers::upload`).
-async fn put_worker(State(st): St, Path(name): Path<String>, headers: header::HeaderMap, bytes: Bytes) -> ApiResult {
+async fn put_worker(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, headers: header::HeaderMap, bytes: Bytes) -> ApiResult {
+    if st.store.get_worker(&name).is_ok_and(|w| !w.hyperdrive_bindings.is_empty()) {
+        may_use_hyperdrive(&who)?;
+    }
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let script = if crate::workers::upload::is_multipart(content_type) {
         crate::workers::upload::module_from_form(content_type, &bytes).map_err(bad)?
@@ -2571,6 +2614,7 @@ async fn get_worker_settings(State(st): St, Extension(who): Extension<Principal>
         "vars": vars,
         "kv_bindings": w.kv_bindings,
         "d1_bindings": w.d1_bindings,
+        "hyperdrive_bindings": w.hyperdrive_bindings,
         "crons": w.crons,
     }))
 }
@@ -2584,25 +2628,54 @@ struct WorkerSettings {
     #[serde(default)]
     d1_bindings: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
+    hyperdrive_bindings: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
     crons: Option<Vec<String>>,
 }
 
-async fn patch_worker_settings(State(st): St, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
+/// Code bound to a Hyperdrive config runs SQL as that config's database
+/// user, so writing it, or binding it, is as much as holding the config:
+/// administrators only, and their API tokens need Hyperdrive Write too.
+fn may_use_hyperdrive(who: &Principal) -> Result<(), ApiError> {
+    let token_may = || who.grant.as_ref().is_some_and(|g| g.allows("PUT", "/hyperdrive/configs", who.user_id.as_deref().unwrap_or_default()));
+    if who.role != Role::Admin || (matches!(who.via, Via::Token) && !token_may()) {
+        return Err(ApiError(StatusCode::FORBIDDEN, 2010, "only administrators change Workers bound to Hyperdrive (an API token also needs Hyperdrive Write)".into()));
+    }
+    Ok(())
+}
+
+async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
     let b: WorkerSettings = body(&bytes)?;
     if let Some(crons) = &b.crons {
         for expr in crons {
             crate::workers::cron::CronExpr::parse(expr).map_err(bad)?;
         }
     }
+    if b.hyperdrive_bindings.is_some() || b.vars.is_some() || b.kv_bindings.is_some() || b.d1_bindings.is_some() {
+        // the Hyperdrive bindings and the names the Worker's env will hold
+        // besides them, after this change: a new var must not hide one either
+        let w = st.store.get_worker(&name)?;
+        let hd = b.hyperdrive_bindings.as_ref().unwrap_or(&w.hyperdrive_bindings);
+        if !hd.is_empty() || !w.hyperdrive_bindings.is_empty() {
+            may_use_hyperdrive(&who)?;
+        }
+        let others: Vec<&str> = b.vars.as_ref().unwrap_or(&w.vars).keys()
+            .chain(b.kv_bindings.as_ref().unwrap_or(&w.kv_bindings).keys())
+            .chain(b.d1_bindings.as_ref().unwrap_or(&w.d1_bindings).keys())
+            .map(String::as_str)
+            .collect();
+        crate::workers::hyperdrive::check_bindings(&st.store, hd, &others).map_err(bad)?;
+    }
     let w = st
         .store
-        .patch_worker_bindings_async(&name, b.vars, b.kv_bindings, b.d1_bindings, b.crons)
+        .patch_worker_bindings_async(&name, b.vars, b.kv_bindings, b.d1_bindings, b.hyperdrive_bindings, b.crons)
         .await?;
     wake_push(&st);
     ok(json!({
         "vars": w.vars,
         "kv_bindings": w.kv_bindings,
         "d1_bindings": w.d1_bindings,
+        "hyperdrive_bindings": w.hyperdrive_bindings,
         "crons": w.crons,
     }))
 }
@@ -2681,7 +2754,7 @@ async fn get_worker_schedules(State(st): St, Path(name): Path<String>) -> ApiRes
 async fn put_worker_schedules(State(st): St, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
     deployed_worker(&st, &name)?;
     let crons = crate::workers::services::parse_schedules(&body::<Value>(&bytes)?).map_err(bad)?;
-    let w = st.store.patch_worker_bindings_async(&name, None, None, None, Some(crons)).await.map_err(|e| match e {
+    let w = st.store.patch_worker_bindings_async(&name, None, None, None, None, Some(crons)).await.map_err(|e| match e {
         // deleted meanwhile
         StoreError::NotFound => ApiError(StatusCode::NOT_FOUND, 10007, "This Worker does not exist on your account.".into()),
         other => other.into(),
@@ -6069,6 +6142,175 @@ mod tests {
             assert!(!String::from_utf8_lossy(&b).contains("test-secret"));
         }
         assert!(st.store.get_alert_channel(&tg_id).is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn hyperdrive_configs_never_show_their_password_and_only_administrators_see_or_change_them() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-hd-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        st.accounts.create_user("edit@example.com", Role::Editor, Some("editor-pass-123"), "edit@example.com", &Client::default()).unwrap();
+        st.accounts.create_user("view@example.com", Role::Viewer, Some("viewer-pass-123"), "view@example.com", &Client::default()).unwrap();
+        let session = |email: &str, password: &str| match st.accounts.login(email, password, &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let admin = session("admin@example.com", "strong-pass-123");
+        let editor = session("edit@example.com", "editor-pass-123");
+        let viewer = session("view@example.com", "viewer-pass-123");
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let as_who = |auth: &str| -> Vec<(&'static str, String)> { vec![("authorization", auth.to_string()), ("content-type", "application/json".to_string())] };
+        let base = format!("/client/v4/accounts/{}/hyperdrive/configs", crate::tokens::account_id());
+        const PASSWORD: &str = "test-only-hd-password";
+
+        // made: the answer has everything but the password
+        let config = json!({
+            "name": "shop-db",
+            "origin": { "scheme": "postgresql", "host": "db.example.com", "port": 5432, "database": "shop", "user": "app", "password": PASSWORD },
+            "caching": { "disabled": true },
+        });
+        let (sc, b) = call(&mut app, "POST", &base, config.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(!String::from_utf8_lossy(&b).contains(PASSWORD));
+        let made = json_of(&b)["result"].clone();
+        let id = made["id"].as_str().unwrap().to_string();
+        assert_eq!((made["origin"]["host"].as_str(), made["origin"]["user"].as_str()), (Some("db.example.com"), Some("app")));
+        assert!(made["origin"].get("password").is_none());
+        assert_eq!(st.store.get_hyperdrive_config(&id).unwrap().origin.password, PASSWORD);
+
+        // read back in every way, and changed without the password: it stays, unshown
+        for path in [base.clone(), format!("{base}/{id}"), "/client/v4/hyperdrive/configs".to_string()] {
+            let (sc, b) = call(&mut app, "GET", &path, vec![]).await;
+            assert_eq!(sc, StatusCode::OK, "{path}");
+            let text = String::from_utf8_lossy(&b).to_string();
+            assert!(text.contains(&id) && !text.contains(PASSWORD) && !text.contains("\"sync\""), "{path}: {text}");
+        }
+        let same_place = json!({ "scheme": "postgresql", "host": "db.example.com", "port": 5432, "database": "shop2", "user": "app2" });
+        let (sc, b) = call(&mut app, "PATCH", &format!("{base}/{id}"), json!({ "name": "shop-primary", "origin": same_place }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(!String::from_utf8_lossy(&b).contains(PASSWORD));
+        let kept = st.store.get_hyperdrive_config(&id).unwrap();
+        assert_eq!((kept.name.as_str(), kept.origin.database.as_str(), kept.origin.password.as_str()), ("shop-primary", "shop2", PASSWORD));
+
+        // refused, and nothing changes
+        for (method, path, body) in [
+            ("POST", base.clone(), json!({ "name": "metadata", "origin": { "scheme": "postgres", "host": "169.254.169.254", "port": 5432, "database": "d", "user": "u", "password": "p" } })),
+            ("POST", base.clone(), json!({ "name": "loop", "origin": { "scheme": "postgres", "host": "127.0.0.1", "port": 5432, "database": "d", "user": "u", "password": "p" } })),
+            ("POST", base.clone(), json!({ "name": "private", "origin": { "scheme": "postgres", "host": "10.0.0.5", "port": 5432, "database": "d", "user": "u", "password": "p" } })),
+            ("POST", base.clone(), json!({ "name": "local", "origin": { "scheme": "postgres", "host": "localhost", "port": 5432, "database": "d", "user": "u", "password": "p" } })),
+            ("POST", base.clone(), json!({ "name": "mysql", "origin": { "scheme": "mysql", "host": "db.example.net", "port": 3306, "database": "d", "user": "u", "password": "p" } })),
+            ("POST", base.clone(), json!({ "name": "no-password", "origin": { "scheme": "postgres", "host": "db.example.net", "port": 5432, "database": "d", "user": "u" } })),
+            ("PATCH", format!("{base}/{id}"), json!({ "origin": { "scheme": "postgresql", "host": "db.example.net", "port": 5432, "database": "shop", "user": "app" } })),
+            ("PATCH", format!("{base}/{id}"), json!({ "origin": { "scheme": "postgresql", "host": "db.example.com", "port": 6543, "database": "shop", "user": "app" } })),
+            ("POST", base.clone(), json!({ "name": "plain", "origin": { "scheme": "postgres", "host": "192.0.2.10", "port": 5432, "database": "d", "user": "u", "password": "p" }, "mtls": { "sslmode": "disable" } })),
+            ("PATCH", format!("{base}/{id}"), json!({ "mtls": { "sslmode": "verify-ca" } })),
+            ("PUT", format!("{base}/{id}"), json!({ "name": "only-a-name" })),
+        ] {
+            let (sc, b) = call(&mut app, method, &path, body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{method} {path} {body}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, _) = call(&mut app, "POST", &base, b"not json".to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let twin = json!({ "name": "shop-primary", "origin": { "scheme": "postgres", "host": "db.example.net", "port": 5432, "database": "d", "user": "u", "password": "p" } });
+        let (sc, _) = call(&mut app, "POST", &base, twin.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "names are unique");
+        assert_eq!(st.store.list_hyperdrive_configs().len(), 1);
+        assert_eq!(st.store.get_hyperdrive_config(&id).unwrap().origin.host, "db.example.com");
+        for method in ["GET", "PATCH", "DELETE"] {
+            let (sc, _) = call(&mut app, method, &format!("{base}/0123456789abcdef0123456789abcdef"), br#"{"name":"x"}"#.to_vec()).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{method}");
+        }
+
+        // roles: viewers and editors neither read nor change them
+        for who in [&viewer, &editor] {
+            let h = as_who(who);
+            for (method, path) in [("GET", base.clone()), ("GET", format!("{base}/{id}")), ("POST", base.clone()), ("PATCH", format!("{base}/{id}")), ("DELETE", format!("{base}/{id}"))] {
+                let (sc, _, b) = call_raw(&mut app, method, &path, h.iter().map(|(k, v)| (*k, v.as_str())).collect(), config.to_string().into_bytes()).await;
+                assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}");
+                assert!(!String::from_utf8_lossy(&b).contains("db.example.com"));
+            }
+        }
+        let h = as_who(&admin);
+        let (sc, _, _) = call_raw(&mut app, "GET", &base, h.iter().map(|(k, v)| (*k, v.as_str())).collect(), vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(st.store.list_hyperdrive_configs().len(), 1);
+
+        // a Worker binds it by id; a bad binding is refused, and a bound config stays
+        st.store.put_worker_async("hd-worker", Some("export default { fetch() { return new Response('ok') } }".into()), None).await.unwrap();
+        let settings = "/client/v4/workers/scripts/hd-worker/settings";
+        for body in [
+            json!({ "hyperdrive_bindings": { "DB": "0123456789abcdef0123456789abcdef" } }),
+            json!({ "hyperdrive_bindings": { "not a name": id } }),
+            json!({ "hyperdrive_bindings": { "DB": id }, "vars": { "DB": "x" } }),
+        ] {
+            let (sc, b) = call(&mut app, "PATCH", settings, body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{body}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, b) = call(&mut app, "PATCH", settings, json!({ "hyperdrive_bindings": { "DB": id } }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["result"]["hyperdrive_bindings"]["DB"], json!(id));
+        let (sc, _) = call(&mut app, "PATCH", settings, json!({ "vars": { "DB": "hides the binding" } }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let (sc, b) = call(&mut app, "GET", settings, vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(json_of(&b)["result"]["hyperdrive_bindings"]["DB"], json!(id));
+        let (sc, b) = call(&mut app, "DELETE", &format!("{base}/{id}"), vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        assert!(String::from_utf8_lossy(&b).contains("hd-worker"));
+        // the code of a bound Worker runs SQL as the database user: an editor may
+        // neither bind a config nor change such a Worker (Workers are the
+        // administrators' already; this holds even if that changes)
+        st.store.put_worker_async("plain-worker", Some("export default {};".into()), None).await.unwrap();
+        let eh = as_who(&editor);
+        for (method, path, body) in [
+            ("PATCH", "/client/v4/workers/scripts/plain-worker/settings".to_string(), json!({ "hyperdrive_bindings": { "DB": id } }).to_string()),
+            ("PATCH", settings.to_string(), json!({ "hyperdrive_bindings": {} }).to_string()),
+            ("PATCH", settings.to_string(), json!({ "vars": { "X": "1" } }).to_string()),
+            ("PUT", "/client/v4/workers/scripts/hd-worker".to_string(), "export default { fetch() { return new Response('mine') } }".to_string()),
+        ] {
+            let (sc, _, b) = call_raw(&mut app, method, &path, eh.iter().map(|(k, v)| (*k, v.as_str())).collect(), body.into_bytes()).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}: {}", String::from_utf8_lossy(&b));
+        }
+        assert_eq!(st.store.get_worker("hd-worker").unwrap().hyperdrive_bindings["DB"], id);
+        assert!(st.store.get_worker("plain-worker").unwrap().hyperdrive_bindings.is_empty());
+
+        // tokens: a fleet token is not enough; Hyperdrive Read reads, Write changes
+        let token_with = |group: &str| {
+            json!({
+                "name": group,
+                "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" }, "permission_groups": [{ "name": group }] }],
+            })
+        };
+        let mut bearer = HashMap::new();
+        for group in ["Fleet Write", "Hyperdrive Read", "Hyperdrive Write", "Workers Scripts Write"] {
+            let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", h.iter().map(|(k, v)| (*k, v.as_str())).collect(), token_with(group).to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            bearer.insert(group, format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap()));
+        }
+        let wt = as_who(&bearer["Workers Scripts Write"]);
+        let (sc, _, _) = call_raw(&mut app, "PUT", "/client/v4/workers/scripts/hd-worker", wt.iter().map(|(k, v)| (*k, v.as_str())).collect(), b"export default {};".to_vec()).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "a Workers token without Hyperdrive Write");
+        let (sc, _, _) = call_raw(&mut app, "PUT", "/client/v4/workers/scripts/plain-worker", wt.iter().map(|(k, v)| (*k, v.as_str())).collect(), b"export default {};".to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        st.store.patch_worker_bindings_async("hd-worker", None, None, None, Some(Default::default()), None).await.unwrap();
+        let expect = [
+            ("Fleet Write", "GET", base.clone(), StatusCode::FORBIDDEN),
+            ("Hyperdrive Read", "GET", format!("{base}/{id}"), StatusCode::OK),
+            ("Hyperdrive Read", "PATCH", format!("{base}/{id}"), StatusCode::FORBIDDEN),
+            ("Hyperdrive Read", "DELETE", format!("{base}/{id}"), StatusCode::FORBIDDEN),
+            ("Hyperdrive Write", "DELETE", format!("{base}/{id}"), StatusCode::OK),
+        ];
+        for (group, method, path, status) in expect {
+            let h = as_who(&bearer[group]);
+            let (sc, _, b) = call_raw(&mut app, method, &path, h.iter().map(|(k, v)| (*k, v.as_str())).collect(), br#"{"name":"x"}"#.to_vec()).await;
+            assert_eq!(sc, status, "{group}: {method} {path}");
+            assert!(!String::from_utf8_lossy(&b).contains(PASSWORD));
+        }
+        assert!(st.store.get_hyperdrive_config(&id).is_none());
+        assert_eq!(crate::tokens::need("/hyperdrive/configs/abc"), crate::tokens::Need::Account(crate::tokens::Area::Hyperdrive));
 
         let _ = std::fs::remove_dir_all(dir);
     }

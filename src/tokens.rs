@@ -91,12 +91,14 @@ pub enum Area {
     /// The human-check widgets that sites embed (crate::edge::widget), kept
     /// for the whole account like Cloudflare's Turnstile sites.
     Turnstile,
+    /// The databases Workers are bound to (crate::workers::hyperdrive).
+    Hyperdrive,
 }
 
 impl Area {
     fn scope(self) -> Scope {
         match self {
-            Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::Fleet | Area::AccountAnalytics | Area::AuditLogs | Area::Backup | Area::Lists | Area::Notifications | Area::Turnstile => {
+            Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::Fleet | Area::AccountAnalytics | Area::AuditLogs | Area::Backup | Area::Lists | Area::Notifications | Area::Turnstile | Area::Hyperdrive => {
                 Scope::Account
             }
             Area::Tokens => Scope::User,
@@ -175,6 +177,8 @@ groups! {
     "8b36fa19ef584f57aa26509f91963eb5" "Notifications Write" Notifications true "Change alert channels and send test messages";
     "7fcfc7f29e92439b935403501f842172" "Turnstile Sites Read" Turnstile false "Read the human-check widgets (never their secrets)";
     "3c07d4b298994a9397d3f2df9c6efe4e" "Turnstile Sites Write" Turnstile true "Create, change and delete human-check widgets and rotate their secrets";
+    "2b9e0f5c7d184a6e93c1a4f8d6e07b52" "Hyperdrive Read" Hyperdrive false "Read Hyperdrive configs (never their database passwords)";
+    "e4d71a3c95b2406f8c0e2b9a7f13d6c8" "Hyperdrive Write" Hyperdrive true "Create, change and delete Hyperdrive configs, the databases Workers are bound to";
     "0cc3a61731504c89b99ec1be78b77aa0" "API Tokens Read" Tokens false "List your API tokens";
     "686d18d5ac6c441c867cbf6771e58a0a" "API Tokens Write" Tokens true "Create, change, roll and delete your API tokens";
 }
@@ -247,6 +251,7 @@ pub fn need(path: &str) -> Need {
         ["analytics", ..] => Need::Account(Area::AccountAnalytics),
         ["rules", "lists", ..] => Need::Account(Area::Lists),
         ["challenges", "widgets", ..] => Need::Account(Area::Turnstile),
+        ["hyperdrive", "configs", ..] => Need::Account(Area::Hyperdrive),
         ["fleet", ..] | ["nodes", ..] | ["steering", ..] | ["proxy", ..] | ["system", ..] | ["releases", ..] | ["warp", ..] | ["email", "status"] => {
             Need::Account(Area::Fleet)
         }

@@ -2,7 +2,8 @@
 // surface (Headers, Request, Response, URL, fetch) on top of host functions:
 // __fetch(json) -> json, __bodyText(id) -> string, __bodyBytes(id) ->
 // ArrayBuffer, __bodyPut(ArrayBuffer) -> id, __textBytes(string) ->
-// ArrayBuffer, __log(string), and the crypto / KV / D1 ones (see mod.rs).
+// ArrayBuffer, __log(string), and the crypto / KV / D1 / Hyperdrive ones
+// (see mod.rs).
 (function () {
   "use strict";
   const lower = (s) => String(s).toLowerCase();
@@ -657,13 +658,99 @@
       },
     };
   }
+  // ---- Hyperdrive (PostgreSQL) ----
+  // Parameters go as PostgreSQL text, the way node-postgres sends them;
+  // results come back as text and are turned into JS values for the
+  // types node-postgres turns (bool, int2/int4/oid, float4/float8, json,
+  // jsonb, bytea); int8, numeric, dates and the rest stay strings.
+  function hdArrayLiteral(arr) {
+    return "{" + arr.map((v) => {
+      if (v === null || v === undefined) return "NULL";
+      if (Array.isArray(v)) return hdArrayLiteral(v);
+      const t = encodeHdParam(v);
+      return '"' + t.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+    }).join(",") + "}";
+  }
+  function encodeHdParam(v) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === "boolean") return v ? "true" : "false";
+    if (typeof v === "number" || typeof v === "bigint") return String(v);
+    if (typeof v === "string") return v;
+    if (v instanceof Date) return v.toISOString();
+    if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
+      const u8 = toUint8(v);
+      let hex = "\\x";
+      for (let i = 0; i < u8.length; i++) hex += (u8[i] < 16 ? "0" : "") + u8[i].toString(16);
+      return hex;
+    }
+    if (Array.isArray(v)) return hdArrayLiteral(v);
+    return JSON.stringify(v);
+  }
+  function decodeHdVal(v, type) {
+    if (v === null) return null;
+    switch (type) {
+      case 16: return v === "t";
+      case 21: case 23: case 26: return parseInt(v, 10);
+      case 700: case 701: return parseFloat(v);
+      case 114: case 3802: return JSON.parse(v);
+      case 17: {
+        if (!v.startsWith("\\x")) return v;
+        const out = new Uint8Array((v.length - 2) / 2);
+        for (let i = 0; i < out.length; i++) out[i] = parseInt(v.substr(2 + 2 * i, 2), 16);
+        return out;
+      }
+      default: return v;
+    }
+  }
+  function makeHyperdriveBinding(b) {
+    return {
+      connectionString: b.connectionString,
+      host: b.host,
+      port: b.port,
+      user: b.user,
+      password: b.password,
+      database: b.database,
+      connect() {
+        throw new Error("Workers here have no TCP sockets: use query(sql, params) on the Hyperdrive binding instead of a database driver");
+      },
+      // query(sql, params) or query({ text, values, rowMode: "array" })
+      query(sql, params) {
+        try {
+          let rowMode = "object";
+          if (sql && typeof sql === "object") {
+            if (params === undefined) params = sql.values;
+            if (sql.rowMode === "array") rowMode = "array";
+            sql = sql.text;
+          }
+          if (typeof sql !== "string") throw new TypeError("query: the SQL must be a string");
+          const values = params === undefined || params === null ? [] : Array.from(params).map(encodeHdParam);
+          const res = JSON.parse(__hyperdriveQuery(JSON.stringify({ id: b.id, sql, params: values })));
+          if (res.error) {
+            const e = new Error(res.error.message);
+            ["code", "severity", "detail", "hint", "position"].forEach((k) => { if (res.error[k] !== undefined) e[k] = res.error[k]; });
+            return Promise.reject(e);
+          }
+          const types = res.fields.map((f) => f.dataTypeID);
+          const rows = res.rows.map((r) => {
+            const vals = r.map((v, i) => decodeHdVal(v, types[i]));
+            if (rowMode === "array") return vals;
+            const o = {};
+            res.fields.forEach((f, i) => { o[f.name] = vals[i]; });
+            return o;
+          });
+          return Promise.resolve({ command: res.command, rowCount: res.rowCount, fields: res.fields, rows });
+        } catch (e) { return Promise.reject(e); }
+      },
+    };
+  }
   function buildEnv(envJson) {
     const raw = JSON.parse(envJson);
     // Backward compatibility: if __env is a plain { KEY: "val" } object without __vars, return it directly.
-    if (!raw || typeof raw !== "object" || (!raw.__vars && !raw.__kv && !raw.__d1)) return raw;
+    if (!raw || typeof raw !== "object" || (!raw.__vars && !raw.__kv && !raw.__d1 && !raw.__hd)) return raw;
     const env = Object.assign({}, raw.__vars || {});
     if (raw.__kv) Object.keys(raw.__kv).forEach((b) => { env[b] = makeKvBinding(raw.__kv[b]); });
     if (raw.__d1) Object.keys(raw.__d1).forEach((b) => { env[b] = makeD1Binding(raw.__d1[b]); });
+    if (raw.__hd) Object.keys(raw.__hd).forEach((b) => { env[b] = makeHyperdriveBinding(raw.__hd[b]); });
     return env;
   }
 

@@ -1927,6 +1927,7 @@ const NAV = [
   ["proxy", "反向代理 (Caddy)", "proxy"],
   ["alerts", "告警", "bolt"],
   ["challenges", "人机验证", "shield"],
+  ["hyperdrive", "Hyperdrive", "db", "admin"],
   ["account", "账户与安全", "lock"],
   ["users", "用户与审计", "shield", "admin"],
 ];
@@ -2565,19 +2566,20 @@ const A = {
   },
   workerEdit: async d => {
     const code = d.name ? await api("GET", "/workers/scripts/" + d.name) : 'export default {\n  async fetch(request, env, ctx) {\n    return new Response("hello from the edge");\n  }\n}\n';
-    const st = d.name ? await api("GET", `/workers/scripts/${d.name}/settings`) : { vars: {}, kv_bindings: {}, d1_bindings: {}, crons: [] };
+    const st = d.name ? await api("GET", `/workers/scripts/${d.name}/settings`) : { vars: {}, kv_bindings: {}, d1_bindings: {}, hyperdrive_bindings: {}, crons: [] };
     openForm(d.name ? "编辑脚本 " + d.name : "新建脚本", [
       { k: "name", label: "名称", readonly: !!d.name, hint: "小写字母、数字、-、_" },
       { k: "code", label: "代码", type: "textarea", tall: 1 },
       { k: "vars", label: "环境变量 env (JSON)", type: "json" },
       { k: "kv_bindings", label: "KV 绑定 { BINDING: namespace_id } (JSON)", type: "json" },
       { k: "d1_bindings", label: "D1 绑定 { DB: database_id } (JSON)", type: "json" },
+      { k: "hyperdrive_bindings", label: "Hyperdrive 绑定 { HYPERDRIVE: config_id } (JSON)", type: "json", hint: "脚本里用 env.HYPERDRIVE.query(sql, params) 查询" },
       { k: "crons", label: "Cron 表达式（逗号分隔）", type: "list", hint: "例如 */5 * * * *" },
-    ], { name: d.name, code, vars: st.vars || {}, kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, crons: st.crons || [] }, async v => {
+    ], { name: d.name, code, vars: st.vars || {}, kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, crons: st.crons || [] }, async v => {
       const name = String(v.name || "").trim();
       if (!name) throw new Error("脚本名称不能为空");
       await api("PUT", "/workers/scripts/" + encodeURIComponent(name), v.code, true);
-      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, crons: v.crons });
+      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, hyperdrive_bindings: v.hyperdrive_bindings, crons: v.crons });
     }, true);
   },
   workerDel: d => del("/workers/scripts/" + d.name, "脚本 " + d.name),
@@ -2761,6 +2763,51 @@ Object.assign(A, {
     const w = await api("POST", `/challenges/widgets/${d.id}/rotate_secret`, { invalidate_immediately: true });
     await secretBox("密钥已轮换", w); render();
   },
+});
+
+// ----------------------------------------------------------- hyperdrive ----
+// PostgreSQL databases that Workers query through each node's connection pool.
+// The password is written, never read back: the form leaves it empty, and an
+// empty field keeps the stored one (the server wants it again only when the
+// host, port or scheme changes).
+const SSLMODE = [["require", "require：加密，不验证书"], ["verify-full", "verify-full：加密并验证书和主机名"], ["disable", "disable：不加密（只允许内网地址）"]];
+async function viewHyperdrive() {
+  const configs = await api("GET", "/hyperdrive/configs");
+  C.hyperdrive = configs;
+  const list = card(`配置 <span class="cnt">${configs.length}</span>`, "", table([
+    { label: "名称", fmt: c => `<b>${esc(c.name)}</b>` },
+    { label: "ID", fmt: c => `<span class="mono">${esc(c.id)}</span> <button type="button" class="lk" data-copy="${esc(c.id)}">复制</button>` },
+    { label: "源站", fmt: c => `<span class="mono">${esc(c.origin.user)}@${esc(c.origin.host)}:${c.origin.port}/${esc(c.origin.database)}</span>` },
+    { label: "TLS", fmt: c => `<span class="tag ${c.mtls.sslmode === "disable" ? "warn" : ""}">${esc(c.mtls.sslmode)}</span>` },
+    { label: "每节点连接数", fmt: c => esc(c.origin_connection_limit) },
+    { label: "修改于", fmt: c => when(c.modified_on) },
+  ], configs, c => rowActs("hdEdit", "hdDel", { id: c.id }),
+    `<b>还没有 Hyperdrive 配置</b>添加一个 PostgreSQL 数据库，再在 Worker 的“Hyperdrive 绑定”里用它的 ID 绑定。<br><br>${btn("hdEdit", "添加配置", {}, "pri")}`));
+  return { title: "Hyperdrive", sub: "Worker 通过每个节点的连接池查询 PostgreSQL：在脚本里用 env.HYPERDRIVE.query(sql, params)（这里没有 TCP socket，驱动的 connect() 不能用）。密码只写不读。源站必须是公网地址，除非节点开了 --hyperdrive-private-origins。",
+    acts: btn("hdEdit", "添加配置", {}, "pri"), body: list };
+}
+Object.assign(VIEWS, { hyperdrive: viewHyperdrive });
+Object.assign(A, {
+  hdEdit: d => {
+    const c = d.id ? byId("hyperdrive", d.id) : null;
+    const o = (c && c.origin) || { scheme: "postgresql", port: 5432 };
+    openForm(c ? "编辑 Hyperdrive 配置" : "添加 Hyperdrive 配置", [
+      { k: "name", label: "名称" },
+      { k: "host", label: "主机", hint: "数据库的主机名或 IP（不带协议和端口）" },
+      { k: "port", label: "端口", type: "number", min: 1, max: 65535, def: 5432 },
+      { k: "database", label: "数据库" },
+      { k: "user", label: "用户" },
+      { k: "password", label: "密码", type: "password", auto: "new-password", hint: c ? "留空则沿用已保存的密码（改了主机、端口时必须重填）" : "" },
+      { k: "sslmode", label: "TLS", type: "select", options: SSLMODE, def: "require" },
+      { k: "limit", label: "每个节点的连接数", type: "number", min: 1, max: 20, def: 5 },
+    ], c ? { name: c.name, host: o.host, port: o.port, database: o.database, user: o.user, sslmode: c.mtls.sslmode, limit: c.origin_connection_limit } : {},
+    async v => {
+      const origin = { scheme: o.scheme || "postgresql", host: v.host.trim(), port: v.port, database: v.database, user: v.user };
+      if (v.password) origin.password = v.password;
+      await api(c ? "PATCH" : "POST", "/hyperdrive/configs" + (c ? "/" + c.id : ""), { name: v.name, origin, mtls: { sslmode: v.sslmode }, origin_connection_limit: v.limit });
+    });
+  },
+  hdDel: d => del("/hyperdrive/configs/" + d.id, "这个 Hyperdrive 配置"),
 });
 
 document.addEventListener("click", e => {

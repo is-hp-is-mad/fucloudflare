@@ -2091,6 +2091,103 @@ POST   /d1/database/{id}/raw              the same; rows as arrays
 curl -s -X POST $BASE/d1/database/$DB/query -H "Authorization: Bearer $TOKEN" -d '{"sql": "SELECT * FROM users WHERE id = ?", "params": [1]}'
 ```
 
+### Hyperdrive (PostgreSQL)
+
+A Hyperdrive config names one PostgreSQL database; every node keeps its own
+small pool of connections to it, and a Worker bound to the config sends its
+queries through that pool. Configs belong to the account: only
+administrators read or change them (an API token needs Hyperdrive Read or
+Hyperdrive Write).
+
+```
+GET    /accounts/{account_id}/hyperdrive/configs
+POST   /accounts/{account_id}/hyperdrive/configs              {"name", "origin": {...}, "caching": {...}, "mtls": {"sslmode"}, "origin_connection_limit"}
+GET    /accounts/{account_id}/hyperdrive/configs/{id}         also "pool": {"size", "in_use", "idle"} on this node
+PUT    /accounts/{account_id}/hyperdrive/configs/{id}         the whole config ("name" and "origin" required)
+PATCH  /accounts/{account_id}/hyperdrive/configs/{id}         the fields given; "origin" is replaced as a whole
+DELETE /accounts/{account_id}/hyperdrive/configs/{id}         409 while a Worker is bound to it
+```
+
+```sh
+curl -s -X POST $BASE/accounts/$ACCOUNT/hyperdrive/configs -H "Authorization: Bearer $TOKEN" -d '{
+  "name": "shop-db",
+  "origin": {"scheme": "postgres", "host": "db.example.com", "port": 5432, "database": "shop", "user": "app", "password": "example-password"},
+  "mtls": {"sslmode": "verify-full"}
+}'
+```
+
+- `origin.password` is written, never read: no answer, log line, `Debug`
+  output or panel page shows it, and it is kept when a change leaves the
+  host, port and scheme as they were (a change of any of them needs it
+  again, so a password is never sent somewhere new without being retyped).
+  It does travel to the other nodes, since each one logs in itself.
+- `mtls.sslmode`: `require` (the default; TLS, certificate not checked, as
+  `sslmode=require` in libpq), `verify-full` (TLS, certificate checked
+  against the public roots and the host name) or `disable` (no TLS, only to
+  a private address). `verify-ca`, client certificates and a custom CA are
+  not supported. A cleartext password is only ever sent inside TLS; MD5 and
+  SCRAM-SHA-256 work either way, and a SCRAM server must prove it knows the
+  password before the login counts.
+- The origin host must be a public address or a name that resolves to one.
+  Loopback, private and other reserved addresses are refused unless the node
+  runs with `--hyperdrive-private-origins` (`FUCF_HYPERDRIVE_PRIVATE_ORIGINS=1`);
+  cloud metadata and link-local addresses are refused even then. A name is
+  checked again every time it is resolved, on every node, so a DNS change
+  cannot point the pool at a private address.
+- `origin_connection_limit`: connections per node, 1 to 20 (default 5).
+  Cloudflare's limit is for the whole network; here it is per node.
+- `caching` is accepted and stored but no query is cached: telling a
+  read-only statement from one with side effects needs a SQL parser, and a
+  wrong guess would serve stale data. MySQL, origins behind Cloudflare
+  Access (`access_client_id`) and more than 25 configs are refused.
+
+#### Binding a Worker
+
+```
+PATCH /workers/scripts/{name}/settings   {"hyperdrive_bindings": {"HYPERDRIVE": "<config id>"}}
+```
+
+On Cloudflare, `env.HYPERDRIVE` gives a connection string that a driver
+(node-postgres, Postgres.js) opens with `connect()` over a TCP socket. Workers
+here have no TCP sockets, so the binding keeps Cloudflare's fields and adds a
+`query` method that runs one statement on the node's pool:
+
+```js
+export default {
+  async fetch(request, env) {
+    const { rows } = await env.HYPERDRIVE.query("SELECT id, name FROM users WHERE id = $1", [7]);
+    // also: query({ text, values, rowMode: "array" })
+    return Response.json(rows);
+  },
+};
+```
+
+- Binding a config, and changing the code or bindings of a Worker that has
+  one, takes an administrator (its code runs SQL as the database user); an
+  API token needs Hyperdrive Write besides Workers Scripts Write.
+- `connectionString`, `host`, `port`, `user`, `password` and `database` are
+  there for code that reads them, but the host (`<id>.hyperdrive.local`) and
+  the password are placeholders; the real password never enters the Worker.
+  `connect()` throws.
+- The answer is `{command, rowCount, fields: [{name, dataTypeID}], rows}`, as
+  node-postgres gives it. Values arrive as PostgreSQL text and are turned
+  into JS values for bool, int2, int4, oid, float4, float8, json, jsonb and
+  bytea; int8, numeric, dates and the rest stay strings. Parameters are sent
+  as text: booleans as `true`/`false`, dates in ISO form, bytes as `\x` hex,
+  arrays as array literals, objects as JSON.
+- A database error rejects with an `Error` that carries `code` (SQLSTATE),
+  `severity`, `detail`, `hint` and `position` when the server sent them.
+- Each query is one statement in its own implicit transaction, on whichever
+  pooled connection is free: `BEGIN` in one query and `COMMIT` in the next
+  do not work (a connection left inside a transaction is closed, not reused),
+  and neither does `COPY`. A session setting (`SET`) may stay on the pooled
+  connection, so use `SET LOCAL` or put it in the statement.
+- Limits: 10 000 rows and 8 MiB per answer, 1 MiB of SQL and parameters,
+  15 s per query (then the query is cancelled on the server), 5 s to get a
+  connection. Each query counts as a subrequest (50 per invocation).
+  Connections idle for 60 s are closed, are checked before reuse after 10 s
+  of rest, and are replaced after 30 minutes.
+
 ### E-mail routing
 
 ```

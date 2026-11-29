@@ -228,6 +228,9 @@ pub struct Tombstones {
     pub challenge_widgets: BTreeMap<String, SyncMeta>,
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hyperdrive_configs: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_hostnames: BTreeMap<String, SyncMeta>,
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -306,6 +309,10 @@ pub struct Data {
     /// while empty, so that the configuration version stays the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub challenge_widgets: Vec<crate::edge::widget::ChallengeWidget>,
+    /// The databases Workers are bound to (crate::workers::hyperdrive),
+    /// passwords included; left out while empty, like the widgets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
     /// Replication epoch UUID (changes if state is re-initialized).
     #[serde(default)]
     pub epoch: String,
@@ -793,6 +800,9 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     for w in &mut d.challenge_widgets {
         bump(&mut w.sync);
     }
+    for c in &mut d.hyperdrive_configs {
+        bump(&mut c.sync);
+    }
     if let Some(l) = &mut d.acme_lease {
         bump(&mut l.sync);
     }
@@ -854,6 +864,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         ip_lists,
         alert_channels,
         challenge_widgets,
+        hyperdrive_configs,
         custom_hostnames,
         api_operations,
         snippets,
@@ -900,6 +911,7 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.ip_lists, durable_ttl_ms);
     prune(&mut d.tombstones.alert_channels, durable_ttl_ms);
     prune(&mut d.tombstones.challenge_widgets, durable_ttl_ms);
+    prune(&mut d.tombstones.hyperdrive_configs, durable_ttl_ms);
     prune(&mut d.tombstones.purges, ephemeral_ttl_ms);
     prune(&mut d.tombstones.acme_challenges, ephemeral_ttl_ms);
 }
@@ -967,6 +979,8 @@ struct ConfigDeltaPayload {
     alert_channels: Vec<crate::alerts::AlertChannel>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     challenge_widgets: Vec<crate::edge::widget::ChallengeWidget>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
     /// In a full snapshot, the collections it covers (all those named in
     /// [`SNAPSHOT_COLLECTIONS`] that the sender knows): an empty collection
     /// is not written out, so without this a collection the sender has none
@@ -981,7 +995,7 @@ struct ConfigDeltaPayload {
 /// whole truth for each of them: what is not in it was deleted, possibly so
 /// long ago that the sender no longer keeps the tombstone. Telemetry and the
 /// ACME lease are not among them: each is newest-wins by itself.
-const SNAPSHOT_COLLECTIONS: [&str; 28] = [
+const SNAPSHOT_COLLECTIONS: [&str; 29] = [
     "zones",
     "records",
     "firewall_rules",
@@ -1010,6 +1024,7 @@ const SNAPSHOT_COLLECTIONS: [&str; 28] = [
     "ip_lists",
     "alert_channels",
     "challenge_widgets",
+    "hyperdrive_configs",
 ];
 
 /// What a full snapshot from a sender that does not list its collections
@@ -1077,6 +1092,7 @@ fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
     keep!(ip_lists, |l| l.id.clone());
     keep!(alert_channels, |c| c.id.clone());
     keep!(challenge_widgets, |w| w.id.clone());
+    keep!(hyperdrive_configs, |c| c.id.clone());
     changed
 }
 
@@ -1605,6 +1621,35 @@ impl Store {
         self.mutate_async(move |d, clock, sync_node| apply_delete_challenge_widget(d, clock, sync_node, &id_owned)).await
     }
 
+    // ---- Hyperdrive configs (see crate::workers::hyperdrive) ----
+
+    pub fn list_hyperdrive_configs(&self) -> Vec<crate::workers::hyperdrive::HyperdriveConfig> {
+        self.data.lock().unwrap().hyperdrive_configs.clone()
+    }
+
+    pub fn get_hyperdrive_config(&self, id: &str) -> Option<crate::workers::hyperdrive::HyperdriveConfig> {
+        self.data.lock().unwrap().hyperdrive_configs.iter().find(|c| c.id == id).cloned()
+    }
+
+    /// Create (`id` none) or change a config; `replace` for PUT, otherwise
+    /// a PATCH. `allow_private`: may the origin be a loopback or private
+    /// address (this node's `--hyperdrive-private-origins`).
+    pub async fn save_hyperdrive_config_async(
+        &self,
+        id: Option<&str>,
+        body: serde_json::Value,
+        replace: bool,
+        allow_private: bool,
+    ) -> Result<crate::workers::hyperdrive::HyperdriveConfig, StoreError> {
+        let id_owned = id.map(str::to_string);
+        self.mutate_async(move |d, clock, sync_node| apply_save_hyperdrive_config(d, clock, sync_node, id_owned.as_deref(), body, replace, allow_private)).await
+    }
+
+    pub async fn delete_hyperdrive_config_async(&self, id: &str) -> Result<(), StoreError> {
+        let id_owned = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| apply_delete_hyperdrive_config(d, clock, sync_node, &id_owned)).await
+    }
+
     // ---- local proxy rules ----
 
     pub fn list_proxy_rules(&self) -> Vec<LocalProxyRule> {
@@ -1856,7 +1901,7 @@ impl Store {
         vars: Option<BTreeMap<String, String>>,
     ) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
-        self.mutate(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None))
+        self.mutate(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None, None))
     }
 
     pub async fn put_worker_async(
@@ -1866,7 +1911,7 @@ impl Store {
         vars: Option<BTreeMap<String, String>>,
     ) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
-        self.mutate_async(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None))
+        self.mutate_async(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None, None))
             .await
     }
 
@@ -1876,11 +1921,12 @@ impl Store {
         vars: Option<BTreeMap<String, String>>,
         kv_bindings: Option<BTreeMap<String, String>>,
         d1_bindings: Option<BTreeMap<String, String>>,
+        hyperdrive_bindings: Option<BTreeMap<String, String>>,
         crons: Option<Vec<String>>,
     ) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
         self.mutate_async(move |d, clock, sync_node| {
-            apply_put_worker(d, clock, sync_node, &name_owned, None, vars, kv_bindings, d1_bindings, crons)
+            apply_put_worker(d, clock, sync_node, &name_owned, None, vars, kv_bindings, d1_bindings, hyperdrive_bindings, crons)
         })
         .await
     }
@@ -2407,6 +2453,45 @@ fn apply_delete_challenge_widget(d: &mut Data, clock: &HlcClock, sync_node: &str
     Ok(())
 }
 
+fn apply_save_hyperdrive_config(
+    d: &mut Data,
+    clock: &HlcClock,
+    sync_node: &str,
+    id: Option<&str>,
+    body: serde_json::Value,
+    replace: bool,
+    allow_private: bool,
+) -> Result<crate::workers::hyperdrive::HyperdriveConfig, StoreError> {
+    let old = match id {
+        Some(id) => Some(d.hyperdrive_configs.iter().find(|c| c.id == id).cloned().ok_or(StoreError::NotFound)?),
+        None => None,
+    };
+    let mut config = crate::workers::hyperdrive::HyperdriveConfig::build(old.as_ref(), body, replace, d.hyperdrive_configs.len(), allow_private)?;
+    if d.hyperdrive_configs.iter().any(|c| c.name == config.name && Some(c.id.as_str()) != id) {
+        return Err(StoreError::Conflict(format!("a Hyperdrive config named '{}' already exists", config.name)));
+    }
+    (config.id, config.created_on, config.modified_on) = stamp(&d.hyperdrive_configs, id, |c| &c.id, |c| &c.created_on);
+    config.sync = stamp_next(d, clock, sync_node, false);
+    d.tombstones.hyperdrive_configs.remove(&config.id);
+    upsert(&mut d.hyperdrive_configs, config.clone(), |c| &c.id);
+    Ok(config)
+}
+
+/// A config a Worker is bound to stays until the binding is gone, as a
+/// script stays while a route uses it.
+fn apply_delete_hyperdrive_config(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
+    if !d.hyperdrive_configs.iter().any(|c| c.id == id) {
+        return Err(StoreError::NotFound);
+    }
+    if let Some((w, name)) = d.workers.iter().find_map(|w| w.hyperdrive_bindings.iter().find(|(_, v)| v.as_str() == id).map(|(k, _)| (w, k))) {
+        return Err(StoreError::Conflict(format!("the Worker '{}' is still bound to this config (binding {name})", w.name)));
+    }
+    d.hyperdrive_configs.retain(|c| c.id != id);
+    let tomb = stamp_next(d, clock, sync_node, true);
+    d.tombstones.hyperdrive_configs.insert(id.to_string(), tomb);
+    Ok(())
+}
+
 fn apply_save_proxy_rule(
     d: &mut Data,
     clock: &HlcClock,
@@ -2610,6 +2695,7 @@ fn apply_put_worker(
     vars: Option<BTreeMap<String, String>>,
     kv_bindings: Option<BTreeMap<String, String>>,
     d1_bindings: Option<BTreeMap<String, String>>,
+    hyperdrive_bindings: Option<BTreeMap<String, String>>,
     crons: Option<Vec<String>>,
 ) -> Result<WorkerScript, StoreError> {
     let valid_name = !name.is_empty()
@@ -2638,6 +2724,9 @@ fn apply_put_worker(
         if let Some(d1) = d1_bindings {
             w.d1_bindings = d1;
         }
+        if let Some(hd) = hyperdrive_bindings {
+            w.hyperdrive_bindings = hd;
+        }
         if let Some(c) = crons {
             w.crons = c;
         }
@@ -2654,6 +2743,7 @@ fn apply_put_worker(
         vars: vars.unwrap_or_default(),
         kv_bindings: kv_bindings.unwrap_or_default(),
         d1_bindings: d1_bindings.unwrap_or_default(),
+        hyperdrive_bindings: hyperdrive_bindings.unwrap_or_default(),
         crons: crons.unwrap_or_default(),
         created_on: ts.clone(),
         modified_on: ts,
@@ -3008,6 +3098,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         acme_lease: d.acme_lease.as_ref().filter(|l| full_resync || l.sync.local_rev > since).cloned(),
         alert_channels: d.alert_channels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         challenge_widgets: d.challenge_widgets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        hyperdrive_configs: d.hyperdrive_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
         tombstones: Tombstones {
             zones: filter_tombs(&d.tombstones.zones, since),
@@ -3039,6 +3130,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             ip_lists: filter_tombs(&d.tombstones.ip_lists, since),
             alert_channels: filter_tombs(&d.tombstones.alert_channels, since),
             challenge_widgets: filter_tombs(&d.tombstones.challenge_widgets, since),
+            hyperdrive_configs: filter_tombs(&d.tombstones.hyperdrive_configs, since),
         },
     };
     Ok(DomainDelta {
@@ -3233,6 +3325,7 @@ fn merge_delta_data(
     changed |= merge_collection(&mut rev, clock, &mut d.acme_challenges, &mut d.tombstones.acme_challenges, payload.acme_challenges, payload.tombstones.acme_challenges, AcmeChallenge::sync_key, |c| &c.sync, |c| &mut c.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.alert_channels, &mut d.tombstones.alert_channels, payload.alert_channels, payload.tombstones.alert_channels, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.challenge_widgets, &mut d.tombstones.challenge_widgets, payload.challenge_widgets, payload.tombstones.challenge_widgets, |w| w.id.clone(), |w| &w.sync, |w| &mut w.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.hyperdrive_configs, &mut d.tombstones.hyperdrive_configs, payload.hyperdrive_configs, payload.tombstones.hyperdrive_configs, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
 
     // Keep purge ring bounded by newest `updated_ms`.
     if d.purges.len() > 50 {
@@ -3751,6 +3844,36 @@ mod tests {
         // and deleting the zone takes its snippets with it
         peer.delete_zone(&zone).unwrap();
         assert!(peer.data.lock().unwrap().snippets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hyperdrive_configs_replicate_with_their_password_and_a_bound_one_is_not_deleted() {
+        let (peer, accel, _) = peer_and_accelerate_node().await;
+        let origin = |host: &str| serde_json::json!({ "scheme": "postgres", "host": host, "port": 5432, "database": "shop", "user": "app", "password": "test-only-password" });
+        let keep = peer.save_hyperdrive_config_async(None, serde_json::json!({ "name": "keep", "origin": origin("db.example.com") }), false, false).await.unwrap();
+        let drop = peer.save_hyperdrive_config_async(None, serde_json::json!({ "name": "drop", "origin": origin("db.example.net") }), false, false).await.unwrap();
+        assert!(matches!(
+            peer.save_hyperdrive_config_async(None, serde_json::json!({ "name": "keep", "origin": origin("db.example.org") }), false, false).await,
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        // the nodes that pool connections need the password itself
+        assert_eq!(accel.get_hyperdrive_config(&keep.id).unwrap().origin.password, "test-only-password");
+        assert_eq!(accel.list_hyperdrive_configs().len(), 2);
+
+        // bound to a Worker, a config stays until the binding goes
+        peer.put_worker_async("hd", Some("export default {};".into()), None).await.unwrap();
+        let bound = BTreeMap::from([("DB".to_string(), keep.id.clone())]);
+        peer.patch_worker_bindings_async("hd", None, None, None, Some(bound), None).await.unwrap();
+        assert!(matches!(peer.delete_hyperdrive_config_async(&keep.id).await, Err(StoreError::Conflict(_))));
+
+        // a deletion travels as a tombstone, and a full resync after its GC drops it too
+        peer.delete_hyperdrive_config_async(&drop.id).await.unwrap();
+        peer.force_tombstone_gc_for_test(DURABLE_TOMBSTONE_TTL_MS + 10_000);
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        let left: Vec<String> = accel.list_hyperdrive_configs().into_iter().map(|c| c.name).collect();
+        assert_eq!(left, ["keep"]);
+        assert_eq!(accel.get_worker("hd").unwrap().hyperdrive_bindings["DB"], keep.id);
     }
 
     #[tokio::test]

@@ -1060,6 +1060,8 @@ pub struct Edge {
     pub warp_upstream: std::sync::OnceLock<warp::WarpUpstream>,
     pub kv: std::sync::OnceLock<Arc<crate::workers::kv::KvStore>>,
     pub d1: std::sync::OnceLock<Arc<crate::workers::db::D1Store>>,
+    /// This node's connection pools for the Workers' Hyperdrive bindings.
+    pub hyperdrive: Arc<crate::workers::hyperdrive::pool::Pools>,
     /// Configured node name (for `LocalProxyRule.nodes` matching).
     pub node_name: std::sync::OnceLock<String>,
     /// How long the visitors' handshakes with this node take, per network (see crate::rtt).
@@ -1359,6 +1361,7 @@ impl Edge {
             warp_upstream: Default::default(),
             kv: Default::default(),
             d1: Default::default(),
+            hyperdrive: Default::default(),
             node_name: Default::default(),
             rtt: Default::default(),
             origins: Default::default(),
