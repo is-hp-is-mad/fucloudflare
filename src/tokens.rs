@@ -251,6 +251,7 @@ pub fn need(path: &str) -> Need {
         ["backup"] => Need::Account(Area::Backup),
         ["alerts", ..] => Need::Account(Area::Notifications),
         ["analytics", ..] => Need::Account(Area::AccountAnalytics),
+        ["analytics_engine", "sql" | "status"] => Need::Account(Area::AccountAnalytics),
         ["rules", "lists", ..] => Need::Account(Area::Lists),
         ["challenges", "widgets", ..] => Need::Account(Area::Turnstile),
         ["hyperdrive", "configs", ..] => Need::Account(Area::Hyperdrive),
@@ -444,7 +445,9 @@ impl Grant {
 
     /// May the token make this request (the owner's role is checked besides)?
     pub fn allows(&self, method: &str, path: &str, user_id: &str) -> bool {
-        let write = !matches!(method, "GET" | "HEAD");
+        // an Analytics Engine query is a read sent as a POST, as at Cloudflare
+        let read_by_post = method == "POST" && path.trim_matches('/') == "analytics_engine/sql";
+        let write = !matches!(method, "GET" | "HEAD") && !read_by_post;
         match need(path) {
             Need::Open => true,
             Need::Closed => false,
@@ -534,6 +537,23 @@ mod tests {
         assert_eq!(need("/zones/z1/custom_hostnames"), Need::Zone(Area::Ssl, Some("z1".into())));
         assert_eq!(need("/zones/z1/custom_hostnames/h1"), Need::Zone(Area::Ssl, Some("z1".into())));
         assert_eq!(need("/custom_hostnames"), Need::Closed);
+        assert_eq!(need("/analytics_engine/sql"), Need::Account(Area::AccountAnalytics));
+        assert_eq!(need("/analytics_engine/status"), Need::Account(Area::AccountAnalytics));
+        assert_eq!(need("/analytics_engine"), Need::Closed);
+        assert_eq!(need("/analytics_engine/sql/x"), Need::Closed);
+    }
+
+    #[test]
+    fn an_analytics_engine_query_is_a_read_though_it_is_a_post() {
+        let account = json!({ format!("com.cloudflare.api.account.{}", account_id()): "*" });
+        let read = Grant { token_id: "t".into(), policies: vec![policy("allow", account.clone(), &["Account Analytics Read"])] };
+        assert!(read.allows("POST", "/analytics_engine/sql", "u"));
+        assert!(read.allows("GET", "/analytics_engine/status", "u"));
+        assert!(!read.allows("PUT", "/analytics_engine/sql", "u"), "only a POST is taken for a read");
+        assert!(!read.allows("POST", "/analytics_engine/status", "u"));
+        assert!(!read.allows("POST", "/analytics", "u"), "other POSTs stay writes");
+        let workers = Grant { token_id: "t".into(), policies: vec![policy("allow", account, &["Workers Scripts Write"])] };
+        assert!(!workers.allows("POST", "/analytics_engine/sql", "u"));
     }
 
     #[test]

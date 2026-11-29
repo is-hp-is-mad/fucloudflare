@@ -12,6 +12,7 @@
 //! `addEventListener("fetch", event => event.respondWith(...))`, as one file
 //! (`upload` takes wrangler's multipart form with a single module).
 
+pub mod analytics_engine;
 pub mod cron;
 pub mod crypto;
 pub mod db;
@@ -77,6 +78,10 @@ struct State {
     hyperdrive_env: serde_json::Map<String, serde_json::Value>,
     /// The workflows the script has bindings to, by name.
     allowed_workflows: HashSet<String>,
+    /// Analytics Engine datasets the script is bound to, and the points it
+    /// wrote in this invocation (see [`host_ae_write`]).
+    allowed_ae: HashSet<String>,
+    ae_points: u32,
 }
 
 impl State {
@@ -104,6 +109,8 @@ impl State {
             allowed_hyperdrive: script.hyperdrive_bindings.values().cloned().collect(),
             hyperdrive_env,
             allowed_workflows: script.workflow_bindings.values().cloned().collect(),
+            allowed_ae: script.analytics_engine_bindings.values().cloned().collect(),
+            ae_points: 0,
         }
     }
 }
@@ -357,8 +364,35 @@ fn host_hyperdrive_query(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
     Ok(JsString::from(out.to_string()).into())
 }
 
+/// `__aeWrite(json)`: one Analytics Engine data point for a bound dataset
+/// (see [`analytics_engine`]). Wrong types throw; the rest never does: a
+/// point past [`analytics_engine::MAX_POINTS_PER_INVOCATION`], or one the
+/// node cannot keep, is dropped and counted, and nothing waits on the disk.
+fn host_ae_write(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let call: analytics_engine::WriteCall = serde_json::from_str(&arg_string(args, ctx)?).map_err(|e| throw(e.to_string()))?;
+    let (edge, over) = STATE.with_borrow_mut(|s| {
+        let s = s.as_mut().ok_or_else(|| throw("no worker state"))?;
+        if !s.allowed_ae.contains(&call.dataset) {
+            return Err(throw("unauthorized Analytics Engine binding"));
+        }
+        s.ae_points = s.ae_points.saturating_add(1);
+        Ok((s.edge.clone(), s.ae_points > analytics_engine::MAX_POINTS_PER_INVOCATION))
+    })?;
+    let engine = &edge.analytics_engine;
+    let (point, truncated) = analytics_engine::parse_point(&call.dataset, &call.point, chrono::Utc::now().timestamp()).map_err(|e| {
+        engine.counters.rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        throw(e)
+    })?;
+    if over {
+        engine.counters.dropped_invocation_limit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        engine.write(point, truncated);
+    }
+    Ok(JsValue::undefined())
+}
+
 fn register_natives(ctx: &mut Context) -> Result<(), String> {
-    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 25] = [
+    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 26] = [
         (js_string!("__fetch"), 1, host_fetch),
         (js_string!("__bodyText"), 1, host_body_text),
         (js_string!("__bodyBytes"), 1, host_body_bytes),
@@ -384,6 +418,7 @@ fn register_natives(ctx: &mut Context) -> Result<(), String> {
         (js_string!("__wfCreate"), 1, host_wf_create),
         (js_string!("__wfStatus"), 1, host_wf_status),
         (js_string!("__wfControl"), 1, host_wf_control),
+        (js_string!("__aeWrite"), 1, host_ae_write),
     ];
     for (name, len, f) in natives {
         ctx.register_global_callable(name, len, NativeFunction::from_fn_ptr(f))
@@ -400,6 +435,7 @@ fn env_json(script: &WorkerScript) -> String {
         "__d1": script.d1_bindings,
         "__hd": hyperdrive,
         "__wf": script.workflow_bindings,
+        "__ae": script.analytics_engine_bindings,
     })
     .to_string()
 }
@@ -845,6 +881,7 @@ mod tests {
             kv_bindings: Default::default(),
             d1_bindings: Default::default(),
             hyperdrive_bindings: Default::default(),
+            analytics_engine_bindings: Default::default(),
             crons: Vec::new(),
             workflow_bindings: Default::default(),
             created_on: String::new(),
@@ -944,6 +981,7 @@ mod tests {
             d1_bindings: Default::default(),
             hyperdrive_bindings: std::collections::BTreeMap::from([("HYPERDRIVE".into(), config.id.clone())]),
             workflow_bindings: Default::default(),
+            analytics_engine_bindings: Default::default(),
             crons: vec![],
             created_on: String::new(),
             modified_on: String::new(),
@@ -968,6 +1006,81 @@ mod tests {
         assert_eq!(v["arr"], serde_json::json!([7, "x", false, null, "{\"1\",\"a\\\"b\"}"]));
         assert_eq!(v["err"], serde_json::json!({ "message": "relation \"boom\" does not exist", "code": "42P01", "position": "15" }));
         assert!(v["forged"].as_str().unwrap().contains("unauthorized Hyperdrive binding"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_worker_writes_analytics_engine_points_without_waiting_and_a_query_reads_them_back() {
+        let dir = std::env::temp_dir().join(format!("fucf-ae-w-{}", uuid::Uuid::new_v4().simple()));
+        let store = Arc::new(crate::store::Store::open(&dir.join("s.json"), vec![]).unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let edge_val = Edge::new(
+            store.clone(),
+            Arc::new(crate::edge::cache::Cache::new(1 << 20)),
+            Arc::new(crate::edge::waf::Waf::new()),
+            vec![],
+        )
+        .unwrap();
+        edge_val.analytics_engine.enable(&dir.join("analytics-engine.sqlite"), 90, 16).unwrap();
+        let edge = Arc::new(edge_val);
+        let script = WorkerScript {
+            name: "ae-worker".into(),
+            script: r#"
+                export default {
+                    async fetch(request, env) {
+                        const r = env.CLICKS.writeDataPoint({ blobs: ["/home", new Uint8Array([104, 105]), null], doubles: [1.5, NaN], indexes: ["user-1"] });
+                        env.CLICKS.writeDataPoint();
+                        env.CLICKS.writeDataPoint({ indexes: ["x".repeat(200)] });
+                        const errs = [];
+                        const bad = [{ blobs: [1] }, { doubles: ["1"] }, { blobs: new Array(21).fill("") }, { indexes: ["a", "b"] }, "text", { blobs: "a" }, [1]];
+                        for (const p of bad) {
+                            try { env.CLICKS.writeDataPoint(p); errs.push("none"); } catch (e) { errs.push(e instanceof TypeError ? "TypeError" : String(e)); }
+                        }
+                        let forged = "";
+                        try { __aeWrite(JSON.stringify({ dataset: "someone_else", point: {} })); } catch (e) { forged = String(e); }
+                        // past 250 points in one invocation they are dropped, with no error
+                        for (let i = 0; i < 300; i++) env.CLICKS.writeDataPoint({ doubles: [i] });
+                        return Response.json({ returned: r === undefined ? "undefined" : String(r), errs, forged, hasOther: env.OTHER === undefined });
+                    },
+                }
+            "#
+            .into(),
+            vars: Default::default(),
+            kv_bindings: Default::default(),
+            d1_bindings: Default::default(),
+            hyperdrive_bindings: Default::default(),
+            analytics_engine_bindings: std::collections::BTreeMap::from([("CLICKS".into(), "clicks".into())]),
+            workflow_bindings: Default::default(),
+            crons: vec![],
+            created_on: String::new(),
+            modified_on: String::new(),
+            sync: Default::default(),
+        };
+        let info = ReqInfo { method: "GET".into(), host: "test.example".into(), path: "/".into(), ssl: true, ..Default::default() };
+        let resp = rt.block_on(run(edge.clone(), store.snapshot(), Arc::new(script), info, Bytes::new())).unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = rt.block_on(http_body_util::BodyExt::collect(resp.into_body())).unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["returned"], "undefined");
+        assert_eq!(v["errs"], serde_json::json!(vec!["TypeError"; 7]));
+        assert!(v["forged"].as_str().unwrap().contains("unauthorized Analytics Engine binding"), "{v}");
+        assert_eq!(v["hasOther"], true);
+
+        // nothing was written while the Worker ran: the points wait for the writer
+        let engine = edge.analytics_engine.clone();
+        let c = engine.counters.json();
+        // 3 good points and the 2 refused on the host side count toward 250
+        assert_eq!((c["accepted"].as_u64(), c["rejected"].as_u64(), c["dropped_invocation_limit"].as_u64(), c["truncated"].as_u64()), (Some(248), Some(2), Some(55), Some(1)));
+        assert_eq!(c["written"], 0);
+        assert_eq!(engine.flush().unwrap(), 248);
+        let a = engine
+            .query("SELECT blob1, blob2, blob3, double1, double2, index1, dataset FROM clicks WHERE blob1 = '/home'", analytics_engine::QUERY_TIME, 10)
+            .unwrap();
+        assert_eq!(a.rows, vec![vec![
+            serde_json::json!("/home"), serde_json::json!("hi"), serde_json::json!(""), serde_json::json!(1.5), serde_json::Value::Null, serde_json::json!("user-1"), serde_json::json!("clicks"),
+        ]]);
+        let a = engine.query("SELECT max(length(index1)), count(*), max(double1) FROM clicks", analytics_engine::QUERY_TIME, 10).unwrap();
+        assert_eq!(a.rows, vec![vec![serde_json::json!(96), serde_json::json!(248), serde_json::json!(244.0)]]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1064,6 +1177,7 @@ mod tests {
             kv_bindings: std::collections::BTreeMap::from([("KV".into(), ns.id.clone())]),
             d1_bindings: std::collections::BTreeMap::from([("DB".into(), d1.id.clone())]),
             hyperdrive_bindings: Default::default(),
+            analytics_engine_bindings: Default::default(),
             crons: vec!["*/5 * * * *".into()],
             workflow_bindings: Default::default(),
             created_on: String::new(),
@@ -1150,6 +1264,7 @@ mod tests {
             kv_bindings: Default::default(),
             d1_bindings: Default::default(),
             hyperdrive_bindings: Default::default(),
+            analytics_engine_bindings: Default::default(),
             crons: Vec::new(),
             workflow_bindings: Default::default(),
             created_on: String::new(),
@@ -1216,6 +1331,7 @@ mod tests {
             kv_bindings: std::collections::BTreeMap::from([("KV".into(), ns_allowed.id)]),
             d1_bindings: std::collections::BTreeMap::from([("DB".into(), db_allowed.id)]),
             hyperdrive_bindings: Default::default(),
+            analytics_engine_bindings: Default::default(),
             crons: Vec::new(),
             workflow_bindings: Default::default(),
             created_on: String::new(),
@@ -1253,6 +1369,7 @@ mod tests {
             kv_bindings: Default::default(),
             d1_bindings: Default::default(),
             hyperdrive_bindings: Default::default(),
+            analytics_engine_bindings: Default::default(),
             crons: Vec::new(),
             workflow_bindings: Default::default(),
             created_on: String::new(),

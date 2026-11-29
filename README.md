@@ -74,6 +74,7 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 | `--file-root-allow` | 无 | 带 `file_root` 的反代规则可以提供文件的目录（含其下所有内容），可逗号分隔多个；不配置时一个文件都不提供 |
 | `--backup-dir` / `--backup-every-hours` / `--backup-keep` | `<数据目录>/backups` / `6` / `28` | 本节点备份的位置、间隔（小时，`0` 为不备份）和保留份数，见"备份与恢复" |
 | `--hyperdrive-private-origins` | 关 | 允许 Hyperdrive 连回环、内网等保留地址上的数据库（环境变量 `FUCF_HYPERDRIVE_PRIVATE_ORIGINS`）；云元数据和链路本地地址开了也不连，见"Hyperdrive（PostgreSQL）" |
+| `--analytics-engine-retention-days` / `--analytics-engine-max-mb` | `90` / `1024` | Workers Analytics Engine 数据点的保留天数和本节点数据文件的上限（MiB，超过时从最旧的点删起；环境变量 `FUCF_ANALYTICS_ENGINE_RETENTION_DAYS` / `FUCF_ANALYTICS_ENGINE_MAX_MB`），见"Workers Analytics Engine" |
 | `--restore-from` | 无 | 启动时并入这份备份（这里更新的保留），用于从备份恢复机群 |
 
 所有参数都有 `FUCF_*` 环境变量，见 `fucf --help`。
@@ -1489,6 +1490,41 @@ const { rows } = await env.HYPERDRIVE.query("SELECT id, name FROM users WHERE id
 - 限制：每个节点每个配置 1 到 20 条连接（`origin_connection_limit`，默认 5，Cloudflare 是全网的数）；每个应答 10000 行、8 MiB，
   SQL 加参数 1 MiB，单个查询 15 秒（超时会让服务器取消它），每个查询算一次子请求。最多 25 个配置，只支持 PostgreSQL。
 - `caching` 只保存不生效：分辨只读语句要解析 SQL，猜错了就会给出过期数据，所以不缓存任何查询。
+
+### Workers Analytics Engine
+
+Worker 用 `env.<BINDING>.writeDataPoint({ blobs, doubles, indexes })` 写数据点，管理员用 SQL 查（面板：Workers → Analytics Engine）。
+数据按节点存：每个节点把自己的 Worker 写的点存进 `<数据目录>/analytics-engine.sqlite`，一个数据集一张表，不同步；
+查询由收到它的节点用自己的数据回答，应答里写着是哪个节点，几个节点加起来由调用方自己做（和请求日志一样）。
+
+```
+/workers/scripts/{name}/settings                  PATCH   {"analytics_engine_bindings": {"CLICKS": "clicks"}}
+/accounts/{account_id}/analytics_engine/sql       POST    请求体就是 SQL；?node=<名字> 确认是哪个节点
+/accounts/{account_id}/analytics_engine/status    GET     本节点的数据集、保留期、大小和计数
+```
+
+```js
+env.CLICKS.writeDataPoint({ blobs: [new URL(request.url).pathname], doubles: [1], indexes: ["customer-7"] });
+```
+
+- 数据集名用小写字母、数字和 `_`，字母开头，最多 64 个字符；第一个点写进来时建表。一个 Worker 最多 20 个绑定，名字不能和变量、别的绑定重名。
+  上传脚本时 metadata 里的绑定和别的种类一样仍然拒绝，请在设置里绑。
+- `writeDataPoint` 返回 `undefined`，不等磁盘：点先放进内存队列，大约每秒一批写进一个事务。
+- 代码写错了抛 `TypeError`（同 Cloudflare）：点不是对象、`blobs` / `doubles` / `indexes` 不是数组、超过 20 个 blob 或 double、超过 1 个 index、类型不对。
+- 跟访客输入有关的超长内容截断而不报错（计入 `truncated`）：index 截到 96 字节，所有 blob 合计 16 KiB（越线的那个截断，后面的置空）。
+  `null` 的 blob 是 `''`，NaN、无穷是 `NULL`。
+- 以下情况丢弃且不报错，但都计数：一次调用超过 250 个点、队列满（5 万个点或 16 MiB）、节点没开引擎、整批写盘失败；进程停止时还在队列里的点（最多约一秒）会丢。
+- 列和 Cloudflare 一样：`timestamp`（UTC，`YYYY-MM-DD HH:MM:SS` 文本，能直接比较、能用 SQLite 日期函数）、`dataset`、`index1`、`blob1`..`blob20`、
+  `double1`..`double20`、`_sample_interval`。这里不采样，`_sample_interval` 恒为 1，`SUM(_sample_interval)` 就是点数。没给的 blob、double 是 `''`、`0`。
+- SQL 是 SQLite 的，不是 ClickHouse 的：只能是一条 `SELECT`（或 `WITH ... SELECT`，可递归），或 `SHOW TABLES`；结尾可加 `FORMAT JSON`（默认）
+  或 `FORMAT JSONEachRow`。多条语句、写入、`ATTACH`、`PRAGMA`、`sqlite_master`、表值函数、`load_extension` 都返回 400。
+  连接只读打开，另有授权回调只放行查询、读数据集表和普通函数。
+- 成功的应答是 ClickHouse 的 JSON，不套 API 信封：`{"meta", "data", "rows", "rows_before_limit_at_least", "node"}`；整数是 JSON 数字（ClickHouse 会给 64 位整数加引号）。出错时照常用信封。
+- 限制：单个查询 5 秒（超时 400），每个应答 10000 行、16 MiB（多的行不给，应答带 `"truncated": true`），SQL 64 KiB，单个值 1 MiB，每个节点同时最多 2 个查询（再多 429）。
+  `?node=` 写了别的节点就拒绝（400），不会拿本节点的数冒充；纯加速节点（`--role accelerate`）不存点，Worker 写的点丢弃并计数，查询返回 503。
+- 只有管理员能查；API 令牌要 Account Analytics Read，而且令牌的主人得是管理员。只有 Worker 能写。
+- 超过保留期（`--analytics-engine-retention-days`，默认 90 天）的点每 10 分钟删一次；文件里的数据超过 `--analytics-engine-max-mb`（默认 1024）时，
+  不分数据集从最旧的删起，删到上限的九成以下。删了多少都在状态里。
 
 ### 无主对等同步与纯加速节点
 

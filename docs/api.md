@@ -101,7 +101,7 @@ by `id` or by `name`:
 | Workers Scripts, Workers KV Storage, D1 Read / Write | account | `/workers/scripts…`, `/kv/…`, `/d1/…` |
 | Fleet Read / Write | account | nodes, fleet actions, steering, local proxy rules, releases |
 | Notifications Read / Write | account | `/alerts…` (alert channels, test messages, active alerts) |
-| Account Analytics Read, Audit Logs Read | account | `/analytics`, `/audit` |
+| Account Analytics Read, Audit Logs Read | account | `/analytics`, `/audit`, `/analytics_engine/sql` (an administrator's token only) |
 | Backup Read | account | `GET /backup` (everything, secrets included: guard such a token) |
 | Account Filter Lists Read / Write | account | `/rules/lists…` (IP lists) |
 | Page Shield Read / Write | zone | `/zones/{id}/page_shield…` (settings and the scripts list) |
@@ -2306,6 +2306,110 @@ curl -s -X PUT  $BASE/workflows/orders -H "Authorization: Bearer $TOKEN" -d '{"s
 curl -s -X POST $BASE/workflows/orders/instances -H "Authorization: Bearer $TOKEN" -d '{"instance_id": "order-1001", "params": {"cart": 42}}'
 curl -s -X PATCH $BASE/workflows/orders/instances/order-1001/status -H "Authorization: Bearer $TOKEN" -d '{"status": "pause"}'
 ```
+
+### Workers Analytics Engine
+
+Workers write data points with `writeDataPoint`, and administrators read
+them back with SQL. Points are kept per node: each node writes what its own
+Workers wrote into `<data dir>/analytics-engine.sqlite`, one table per
+dataset, and nothing is replicated. A query is answered by the node that
+receives it, from its own points, and the answer names that node; adding
+up several nodes is the caller's job, as with the request log. (Merging
+answers from every node would be right for a sum but not for an average or
+a quantile, and merged numbers could not be told from local ones.)
+
+```
+PATCH /workers/scripts/{name}/settings                {"analytics_engine_bindings": {"CLICKS": "clicks"}}
+POST  /accounts/{account_id}/analytics_engine/sql     the SQL as the body; ?node=<name> to make sure of the node
+GET   /accounts/{account_id}/analytics_engine/status  this node: datasets, retention, size, counters
+```
+
+```js
+export default {
+  async fetch(request, env) {
+    env.CLICKS.writeDataPoint({
+      blobs: [new URL(request.url).pathname, request.headers.get("cf-ipcountry")],
+      doubles: [1, 0.25],
+      indexes: ["customer-7"],
+    });
+    return new Response("ok");
+  },
+};
+```
+
+```sh
+curl -s -X POST $BASE/accounts/$ACCOUNT/analytics_engine/sql -H "Authorization: Bearer $TOKEN" \
+  --data-binary "SELECT blob1 AS path, SUM(_sample_interval) AS hits FROM clicks WHERE timestamp > datetime('now', '-1 day') GROUP BY path ORDER BY hits DESC LIMIT 10"
+```
+
+#### Writing
+
+- A binding names a dataset: lower-case letters, digits and `_`, starting
+  with a letter, at most 64 characters (`sqlite_` names are refused). The
+  dataset's table is made with its first point. A Worker may have 20
+  bindings, and a binding name must not be the name of a var or of another
+  binding. Bindings in the upload metadata are still refused, as for the
+  other kinds; bind through the settings.
+- `writeDataPoint` returns `undefined` and never waits on the disk: the
+  point is queued in memory and written within about a second, in one
+  transaction with the others.
+- A mistake in the code throws a `TypeError`, as at Cloudflare: a point
+  that is not an object, `blobs`, `doubles` or `indexes` that is not an
+  array, more than 20 blobs or doubles, more than one index, a blob or
+  index that is not a string, `ArrayBuffer`, typed array or `null`, or a
+  double that is not a number.
+- What depends on what visitors send is cut, not refused, and counted as
+  `truncated`: the index is cut to 96 bytes and the blobs share 16 KiB (the
+  blob that crosses it is cut and the ones after it are empty). A `null`
+  blob is `''`; a NaN or an infinity is `NULL`.
+- Points are dropped without an error, and counted, past 250 in one
+  invocation, while the queue holds 50 000 points or 16 MiB, on a node where
+  the engine is off, and when a batch cannot be written. Points still
+  queued when the process stops (at most about a second of them) are lost.
+
+#### Columns
+
+`timestamp` (UTC, text in the form `YYYY-MM-DD HH:MM:SS`, so it compares as
+a date and SQLite's date functions read it), `dataset`, `index1`,
+`blob1`..`blob20` (text; bytes that are not UTF-8 stay bytes),
+`double1`..`double20` and `_sample_interval`. Nothing is sampled here, so
+`_sample_interval` is always 1 and `SUM(_sample_interval)` counts points,
+as at Cloudflare. A blob or double the point left out is `''` or `0`.
+
+#### Querying
+
+- The SQL is SQLite's, not ClickHouse's: one `SELECT` (or `WITH ... SELECT`,
+  recursive included), or `SHOW TABLES` for the datasets. It may end in
+  `FORMAT JSON` (the default) or `FORMAT JSONEachRow` (one object per line,
+  `application/x-ndjson`). A second statement, writes, `ATTACH`, `PRAGMA`,
+  `sqlite_master`, table-valued functions and `load_extension` are refused
+  with 400. The connection is opened read-only, and an authorizer allows
+  nothing but selecting, reading the dataset tables and calling ordinary
+  functions.
+- A successful answer is ClickHouse's JSON without the API envelope:
+  `{"meta": [{"name", "type"}], "data": [{...}], "rows", "rows_before_limit_at_least", "node"}`.
+  Types are `DateTime` for `timestamp`, `UInt32` for `_sample_interval`,
+  and otherwise `Int64`, `Float64` or `String` from the first value that is
+  not `NULL`. Numbers are JSON numbers (ClickHouse quotes 64-bit integers).
+  Errors keep the envelope.
+- Limits: 5 s per query (then 400), 10 000 rows and 16 MiB per answer (more
+  rows are left out and the answer says `"truncated": true`), 64 KiB of SQL,
+  1 MiB per value, 2 queries at a time per node (then 429).
+- `?node=` with another node's name is refused (400) rather than answered
+  with this node's points. An accelerate node (`--role accelerate`) keeps
+  no points: its Workers' points are dropped and counted, and a query
+  answers 503.
+- Only administrators may query; an API token needs Account Analytics Read
+  and must belong to an administrator. Nothing but Workers writes.
+
+#### Keeping
+
+Points older than the retention are deleted every ten minutes
+(`--analytics-engine-retention-days`, `FUCF_ANALYTICS_ENGINE_RETENTION_DAYS`,
+default 90). When the file's live data grows past
+`--analytics-engine-max-mb` (`FUCF_ANALYTICS_ENGINE_MAX_MB`, default 1024),
+the oldest points, whatever their dataset, are deleted until it is under
+nine tenths of the cap. Both counts are in the status.
 
 ### E-mail routing
 

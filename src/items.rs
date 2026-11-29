@@ -815,6 +815,11 @@ pub struct WorkerScript {
     /// configuration version stays the one older nodes compute.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hyperdrive_bindings: BTreeMap<String, String>,
+    /// Analytics Engine bindings: binding name -> dataset name
+    /// (crate::workers::analytics_engine). Left out while empty, like the
+    /// Hyperdrive ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub analytics_engine_bindings: BTreeMap<String, String>,
     /// 5-field UTC cron expressions for `scheduled(controller, env, ctx)`.
     #[serde(default)]
     pub crons: Vec<String>,

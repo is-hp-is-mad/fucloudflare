@@ -1062,6 +1062,8 @@ pub struct Edge {
     pub d1: std::sync::OnceLock<Arc<crate::workers::db::D1Store>>,
     /// This node's connection pools for the Workers' Hyperdrive bindings.
     pub hyperdrive: Arc<crate::workers::hyperdrive::pool::Pools>,
+    /// This node's Workers Analytics Engine points (off until main turns it on).
+    pub analytics_engine: Arc<crate::workers::analytics_engine::AnalyticsEngine>,
     /// Configured node name (for `LocalProxyRule.nodes` matching).
     pub node_name: std::sync::OnceLock<String>,
     /// How long the visitors' handshakes with this node take, per network (see crate::rtt).
@@ -1362,6 +1364,7 @@ impl Edge {
             kv: Default::default(),
             d1: Default::default(),
             hyperdrive: Default::default(),
+            analytics_engine: Default::default(),
             node_name: Default::default(),
             rtt: Default::default(),
             origins: Default::default(),

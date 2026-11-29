@@ -2,8 +2,8 @@
 // surface (Headers, Request, Response, URL, fetch) on top of host functions:
 // __fetch(json) -> json, __bodyText(id) -> string, __bodyBytes(id) ->
 // ArrayBuffer, __bodyPut(ArrayBuffer) -> id, __textBytes(string) ->
-// ArrayBuffer, __log(string), and the crypto / KV / D1 / Hyperdrive / workflow
-// ones (see mod.rs).
+// ArrayBuffer, __log(string), and the crypto / KV / D1 / Hyperdrive / workflow /
+// Analytics Engine ones (see mod.rs).
 (function () {
   "use strict";
   const lower = (s) => String(s).toLowerCase();
@@ -790,15 +790,51 @@
       this.__nonRetryable = true;
     }
   }
+  // ---- Analytics Engine ----
+  // writeDataPoint({ blobs, doubles, indexes }) returns nothing and never
+  // waits: the host checks the point again, cuts an index over 96 bytes and
+  // blobs over 16 KiB together, and drops what it cannot keep (see
+  // analytics_engine.rs). Wrong types throw a TypeError, as at Cloudflare.
+  function aeCell(v, what) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === "string") return v;
+    if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return { b64: bytesToB64(toUint8(v)) };
+    throw new TypeError("writeDataPoint: " + what + " must be strings, ArrayBuffers or null");
+  }
+  function makeAnalyticsEngineBinding(dataset) {
+    return {
+      writeDataPoint(point) {
+        if (point === undefined || point === null) point = {};
+        if (typeof point !== "object" || Array.isArray(point)) throw new TypeError("writeDataPoint: the data point must be an object");
+        const list = (k) => {
+          const v = point[k];
+          if (v === undefined || v === null) return [];
+          if (!Array.isArray(v)) throw new TypeError("writeDataPoint: " + k + " must be an array");
+          return v;
+        };
+        const out = {
+          blobs: list("blobs").map((v) => aeCell(v, "blobs")),
+          doubles: list("doubles").map((v) => {
+            if (typeof v === "number") return Number.isFinite(v) ? v : null;
+            if (typeof v === "bigint") return Number(v);
+            throw new TypeError("writeDataPoint: doubles must be numbers");
+          }),
+          indexes: list("indexes").map((v) => aeCell(v, "indexes")),
+        };
+        __aeWrite(JSON.stringify({ dataset, point: out }));
+      },
+    };
+  }
   function buildEnv(envJson) {
     const raw = JSON.parse(envJson);
     // Backward compatibility: if __env is a plain { KEY: "val" } object without __vars, return it directly.
-    if (!raw || typeof raw !== "object" || (!raw.__vars && !raw.__kv && !raw.__d1 && !raw.__hd && !raw.__wf)) return raw;
+    if (!raw || typeof raw !== "object" || (!raw.__vars && !raw.__kv && !raw.__d1 && !raw.__hd && !raw.__wf && !raw.__ae)) return raw;
     const env = Object.assign({}, raw.__vars || {});
     if (raw.__kv) Object.keys(raw.__kv).forEach((b) => { env[b] = makeKvBinding(raw.__kv[b]); });
     if (raw.__d1) Object.keys(raw.__d1).forEach((b) => { env[b] = makeD1Binding(raw.__d1[b]); });
     if (raw.__hd) Object.keys(raw.__hd).forEach((b) => { env[b] = makeHyperdriveBinding(raw.__hd[b]); });
     if (raw.__wf) Object.keys(raw.__wf).forEach((b) => { env[b] = makeWorkflowBinding(raw.__wf[b]); });
+    if (raw.__ae) Object.keys(raw.__ae).forEach((b) => { env[b] = makeAnalyticsEngineBinding(raw.__ae[b]); });
     return env;
   }
 

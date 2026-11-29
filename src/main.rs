@@ -284,6 +284,16 @@ struct Args {
     #[arg(long, env = "FUCF_HYPERDRIVE_PRIVATE_ORIGINS")]
     hyperdrive_private_origins: bool,
 
+    /// Days this node keeps the points its Workers write to Analytics
+    /// Engine (1 to 3650; Cloudflare keeps them 90 days).
+    #[arg(long, env = "FUCF_ANALYTICS_ENGINE_RETENTION_DAYS", default_value_t = workers::analytics_engine::DEFAULT_RETENTION_DAYS)]
+    analytics_engine_retention_days: u32,
+
+    /// The most this node's Analytics Engine file may hold, in MiB; past
+    /// it the oldest points are deleted first. Accelerate nodes keep none.
+    #[arg(long, env = "FUCF_ANALYTICS_ENGINE_MAX_MB", default_value_t = workers::analytics_engine::DEFAULT_MAX_MB)]
+    analytics_engine_max_mb: u64,
+
     /// SMTP listener for inbound e-mail routing (e.g. `0.0.0.0:25`). Off unless set.
     #[arg(long, env = "FUCF_SMTP_LISTEN")]
     smtp_listen: Option<SocketAddr>,
@@ -718,6 +728,13 @@ async fn main() -> anyhow::Result<()> {
     let _ = edge.kv.set(kv_store.clone());
     let _ = edge.d1.set(d1_store.clone());
     edge.hyperdrive.set_allow_private(args.hyperdrive_private_origins);
+    // accelerate nodes keep nothing on disk: their Workers' points are dropped (and counted)
+    if !accel {
+        edge.analytics_engine
+            .enable(&args.data_dir.join("analytics-engine.sqlite"), args.analytics_engine_retention_days, args.analytics_engine_max_mb)
+            .map_err(|e| anyhow::anyhow!("opening Analytics Engine: {e}"))?;
+        edge.analytics_engine.clone().spawn();
+    }
     edge.stats = telemetry.stats.clone();
     edge.page_shield = telemetry.page_shield.clone();
     edge.web_analytics = telemetry.web_analytics.clone();

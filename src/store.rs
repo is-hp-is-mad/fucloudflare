@@ -1933,7 +1933,7 @@ impl Store {
         vars: Option<BTreeMap<String, String>>,
     ) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
-        self.mutate(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None, None))
+        self.mutate(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None, None, None))
     }
 
     pub async fn put_worker_async(
@@ -1943,7 +1943,7 @@ impl Store {
         vars: Option<BTreeMap<String, String>>,
     ) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
-        self.mutate_async(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None, None))
+        self.mutate_async(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None, None, None))
             .await
     }
 
@@ -1954,11 +1954,12 @@ impl Store {
         kv_bindings: Option<BTreeMap<String, String>>,
         d1_bindings: Option<BTreeMap<String, String>>,
         hyperdrive_bindings: Option<BTreeMap<String, String>>,
+        analytics_engine_bindings: Option<BTreeMap<String, String>>,
         crons: Option<Vec<String>>,
     ) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
         self.mutate_async(move |d, clock, sync_node| {
-            apply_put_worker(d, clock, sync_node, &name_owned, None, vars, kv_bindings, d1_bindings, hyperdrive_bindings, crons)
+            apply_put_worker(d, clock, sync_node, &name_owned, None, vars, kv_bindings, d1_bindings, hyperdrive_bindings, analytics_engine_bindings, crons)
         })
         .await
     }
@@ -2740,6 +2741,7 @@ fn apply_put_worker(
     kv_bindings: Option<BTreeMap<String, String>>,
     d1_bindings: Option<BTreeMap<String, String>>,
     hyperdrive_bindings: Option<BTreeMap<String, String>>,
+    analytics_engine_bindings: Option<BTreeMap<String, String>>,
     crons: Option<Vec<String>>,
 ) -> Result<WorkerScript, StoreError> {
     let valid_name = !name.is_empty()
@@ -2771,6 +2773,9 @@ fn apply_put_worker(
         if let Some(hd) = hyperdrive_bindings {
             w.hyperdrive_bindings = hd;
         }
+        if let Some(ae) = analytics_engine_bindings {
+            w.analytics_engine_bindings = ae;
+        }
         if let Some(c) = crons {
             w.crons = c;
         }
@@ -2788,6 +2793,7 @@ fn apply_put_worker(
         kv_bindings: kv_bindings.unwrap_or_default(),
         d1_bindings: d1_bindings.unwrap_or_default(),
         hyperdrive_bindings: hyperdrive_bindings.unwrap_or_default(),
+        analytics_engine_bindings: analytics_engine_bindings.unwrap_or_default(),
         crons: crons.unwrap_or_default(),
         workflow_bindings: BTreeMap::new(),
         created_on: ts.clone(),
@@ -3918,7 +3924,7 @@ mod tests {
         // bound to a Worker, a config stays until the binding goes
         peer.put_worker_async("hd", Some("export default {};".into()), None).await.unwrap();
         let bound = BTreeMap::from([("DB".to_string(), keep.id.clone())]);
-        peer.patch_worker_bindings_async("hd", None, None, None, Some(bound), None).await.unwrap();
+        peer.patch_worker_bindings_async("hd", None, None, None, Some(bound), None, None).await.unwrap();
         assert!(matches!(peer.delete_hyperdrive_config_async(&keep.id).await, Err(StoreError::Conflict(_))));
 
         // a deletion travels as a tombstone, and a full resync after its GC drops it too

@@ -306,7 +306,7 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 多步骤、可重试、可睡眠的持久任务：每一步的结果存进 store，失败按退避重试，`step.sleep` 由定时器唤醒。建在现有 Workers 与 cron 上。
 - 测试：步骤结果持久、重试次数、睡眠后继续、取消。
 
-### [ ] T28 Analytics Engine
+### [x] T28 Analytics Engine
 
 - Worker 绑定 `writeDataPoint({blobs, doubles, indexes})`，按数据集存（SQLite，已有 rusqlite），带保留期；接口提供 SQL 子集查询（只读、限时、限行数）。
 - 测试：写入、查询子集、保留期清理、恶意 SQL 被拒。
@@ -532,6 +532,14 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - API 在 `/workflows`（以及 `/accounts/{id}/workflows`），写入只限管理员，只读用户看实例时数据打码，权限组沿用 Workers Scripts；绑定写在 settings 的 `workflow_bindings` 里，wrangler 上传的 workflow 绑定会保留；有工作流用着的 Worker 不能删（409）。面板 Workers 页新增 Workflows 标签页。合并时补了一处：workflow 绑定名和 Hyperdrive 绑定名互相查重。
 - 容量：50 个工作流，每个 100 个实例、全部 200 个，256 步，单步结果 32 KiB，单个实例 128 KiB。没做 `waitForEvent` / `sendEvent`、版本、逐次尝试的历史。
 - 拿不准：在一个节点上暂停或终止，可能和运行节点同时写入的步骤结果按"新的赢"合并时被覆盖；步骤回调至少执行一次（崩溃或网络分区时可能跑两遍）；步骤超时要等回调结束才判；`put_worker` 和改 settings 时脚本和 workflow 绑定分两次写，绑定被拒时前一半已经保存；wrangler deploy 对 workflow 的确切调用没核对过。
+
+### T28
+
+- 新文件 `src/workers/analytics_engine.rs`：Worker 调 `env.X.writeDataPoint({blobs, doubles, indexes})` 先进内存里的有界队列（5 万个点或 16 MiB），后台大约每秒一批（或攒够 1000 个）写进本节点的 `analytics-engine.sqlite`，一个数据集一张表，列照 Cloudflare（`timestamp`、`index1`、`blob1..20`、`double1..20`、`_sample_interval` 恒为 1）。类型写错抛 TypeError；超长的截断（index 96 字节，blob 合计 16 KiB）；每次调用超过 250 个点、队列满、加速节点上的点丢弃并计数。
+- 查询 `POST /accounts/{id}/analytics_engine/sql`（以及 `/analytics_engine/status`，自有），只给管理员或管理员持有的 Account Analytics Read 令牌；每个节点只回答自己的数据并在结果里写节点名，`?node=` 写别的节点回 400。SQL 是 SQLite 方言，不是 ClickHouse。
+- 安全：词法检查只放行一条 SELECT / WITH / SHOW TABLES；只读连接加 DEFENSIVE、query_only、ATTACHED 限制为 0 和授权回调（拒 load_extension、fts3_tokenizer、sqlite_master、dbstat）；进度回调 5 秒超时；最多 1 万行、16 MiB；每节点同时最多 2 条查询。
+- 保留期和大小上限：每 10 分钟清理过期的点，超过上限从最旧的删到 90%；参数 `--analytics-engine-retention-days`（默认 90）和 `--analytics-engine-max-mb`（默认 1024）。没有新增 store 集合，绑定存在 `WorkerScript.analytics_engine_bindings`，和 var、KV、D1、Hyperdrive、Workflows 绑定互相查重。面板 Workers 页新增 Analytics Engine 标签页，Worker 编辑表单加了绑定字段。
+- 拿不准：进程停止时最多丢约 1 秒还在队列里的点；超长截断而不是报错，不确定 Cloudflare 是否抛错；数据集名不收大写；上传元数据里的绑定照旧拒绝，要走 settings；跨节点的汇总要自己逐个节点查。
 
 ## 5. 部署（通过 Komari）
 

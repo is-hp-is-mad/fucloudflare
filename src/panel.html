@@ -515,7 +515,7 @@ let AUTH = { step: "start" };
 let S = { view: "overview" };
 const C = {};
 const F = {};
-const WUI = { tab: "scripts", wf: "", wfInst: "", kvNs: "", d1Db: "", d1Sql: "SELECT name, type FROM sqlite_master WHERE type IN ('table','view');", d1Res: null };
+const WUI = { tab: "scripts", wf: "", wfInst: "", kvNs: "", d1Db: "", d1Sql: "SELECT name, type FROM sqlite_master WHERE type IN ('table','view');", d1Res: null, aeSql: "SHOW TABLES", aeRes: null };
 
 // ---------------------------------------------------------------- theme ----
 const THEME_TEXT = { auto: "系统", light: "浅色", dark: "深色" }, THEME_IC = { auto: "auto", light: "sun", dark: "moon" };
@@ -1524,8 +1524,31 @@ async function viewWorkers() {
     ${btn("wTab", "D1 数据库", { tab: "d1" }, "tab" + (WUI.tab === "d1" ? " on" : ""))}
     ${btn("wTab", "Cron 定时触发", { tab: "cron" }, "tab" + (WUI.tab === "cron" ? " on" : ""))}
     ${btn("wTab", "Workflows", { tab: "flows" }, "tab" + (WUI.tab === "flows" ? " on" : ""))}
+    ${me.role === "admin" ? btn("wTab", "Analytics Engine", { tab: "ae" }, "tab" + (WUI.tab === "ae" ? " on" : "")) : ""}
   </div>`;
   if (WUI.tab === "flows") return workflowsTab(tabsHtml);
+
+  // Analytics Engine (src/workers/analytics_engine.rs): the points this node's Workers wrote, read with SQL (administrators only)
+  if (WUI.tab === "ae" && me.role === "admin") {
+    const st = await api("GET", "/analytics_engine/status").catch(e => ({ error: e.message }));
+    const c = st.counters || {};
+    const dropped = (c.dropped_queue_full || 0) + (c.dropped_invocation_limit || 0) + (c.dropped_write_failed || 0) + (c.dropped_disabled || 0);
+    const info = st.error ? `<div class="note">${esc(st.error)}</div>`
+      : !st.enabled ? '<div class="note">这个节点没有开启 Analytics Engine：加速节点不保存数据点，Worker 写的点会被丢弃（计数）。</div>'
+      : `<div class="hint" style="margin-bottom:8px">节点 ${esc(st.node)} · 数据集 ${(st.datasets || []).length ? chips(st.datasets, "blue") : "（还没有）"} · 保留 ${esc(st.retention_days)} 天 · 已用 ${bytes(st.used_bytes)} / ${bytes(st.max_bytes)} · 已写入 ${esc(c.written || 0)} · 截断 ${esc(c.truncated || 0)} · 丢弃 ${esc(dropped)} · 过期删除 ${esc(c.deleted_retention || 0)} · 超限删除 ${esc(c.deleted_size_cap || 0)}</div>`;
+    let resHtml = "";
+    if (WUI.aeRes) {
+      const r = WUI.aeRes, rows = r.data || [];
+      const cols = (r.meta || []).map(m => ({ label: m.name, fmt: row => show(row[m.name]) }));
+      resHtml = `<div style="margin-top:14px">
+        <div class="hint" style="margin-bottom:8px">节点 ${esc(r.node || "")} · 返回 ${esc(r.rows)} 行${r.truncated ? "（超过上限，已截断）" : ""}</div>
+        ${rows.length ? table(cols, rows, null, "") : '<div class="note">查询成功，没有返回行。</div>'}</div>`;
+    }
+    return { title: "Workers Analytics Engine", sub: "Worker 用 env.<BINDING>.writeDataPoint({ blobs, doubles, indexes }) 写数据点，这里用 SQL 查询。数据按节点保存，查询只回答本节点的数据；SQL 是 SQLite 的只读子集，每个数据集是一张表。", acts: "", body:
+      tabsHtml +
+      card("SQL 查询", btn("aeRun", "执行查询", {}, "pri sm"),
+        `<div class="cb">${info}<label class="f"><span>SQL（一条 SELECT 或 WITH … SELECT，或 SHOW TABLES；最多 5 秒、10000 行）</span><textarea id="aeSqlBox" spellcheck="false">${esc(WUI.aeSql)}</textarea></label>${resHtml}</div>`) };
+  }
 
   if (WUI.tab === "kv") {
     const nss = await api("GET", "/kv/namespaces").catch(() => []);
@@ -2150,6 +2173,20 @@ const A = {
     WUI.d1Res = Array.isArray(res) ? res[0] : res;
     render();
   },
+  aeRun: async () => {
+    const box = document.getElementById("aeSqlBox");
+    const sql = (box ? box.value : WUI.aeSql).trim();
+    WUI.aeSql = sql;
+    if (!sql) throw new Error("请输入 SQL 语句");
+    // the answer is ClickHouse JSON without the API envelope, so it does not go through api()
+    const r = await fetch("/client/v4/analytics_engine/sql", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "text/plain" }, body: sql });
+    if (r.status === 401 && token) { loginError = tokenWorked() ? "登录已失效，请重新登录。" : AUTH_TEXT[2015]; logout(); throw new Error(loginError); }
+    const d = await r.json().catch(() => null);
+    if (!d && r.ok) throw new Error("控制台只显示 FORMAT JSON 的结果");
+    if (!r.ok || !d || d.success === false) throw new Error((d && d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status);
+    WUI.aeRes = d;
+    render();
+  },
   cronEdit: async d => {
     const st = await api("GET", `/workers/scripts/${d.name}/settings`);
     openForm(`配置 Cron Triggers · ${d.name}`, [
@@ -2628,7 +2665,7 @@ const A = {
   },
   workerEdit: async d => {
     const code = d.name ? await api("GET", "/workers/scripts/" + d.name) : 'export default {\n  async fetch(request, env, ctx) {\n    return new Response("hello from the edge");\n  }\n}\n';
-    const st = d.name ? await api("GET", `/workers/scripts/${d.name}/settings`) : { vars: {}, kv_bindings: {}, d1_bindings: {}, hyperdrive_bindings: {}, crons: [] };
+    const st = d.name ? await api("GET", `/workers/scripts/${d.name}/settings`) : { vars: {}, kv_bindings: {}, d1_bindings: {}, hyperdrive_bindings: {}, analytics_engine_bindings: {}, crons: [] };
     openForm(d.name ? "编辑脚本 " + d.name : "新建脚本", [
       { k: "name", label: "名称", readonly: !!d.name, hint: "小写字母、数字、-、_" },
       { k: "code", label: "代码", type: "textarea", tall: 1 },
@@ -2636,12 +2673,13 @@ const A = {
       { k: "kv_bindings", label: "KV 绑定 { BINDING: namespace_id } (JSON)", type: "json" },
       { k: "d1_bindings", label: "D1 绑定 { DB: database_id } (JSON)", type: "json" },
       { k: "hyperdrive_bindings", label: "Hyperdrive 绑定 { HYPERDRIVE: config_id } (JSON)", type: "json", hint: "脚本里用 env.HYPERDRIVE.query(sql, params) 查询" },
+      { k: "analytics_engine_bindings", label: "Analytics Engine 绑定 { BINDING: dataset } (JSON)", type: "json", hint: "数据集名用小写字母、数字和 _；脚本里用 env.BINDING.writeDataPoint({ blobs, doubles, indexes })" },
       { k: "crons", label: "Cron 表达式（逗号分隔）", type: "list", hint: "例如 */5 * * * *" },
-    ], { name: d.name, code, vars: st.vars || {}, kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, crons: st.crons || [] }, async v => {
+    ], { name: d.name, code, vars: st.vars || {}, kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, analytics_engine_bindings: st.analytics_engine_bindings || {}, crons: st.crons || [] }, async v => {
       const name = String(v.name || "").trim();
       if (!name) throw new Error("脚本名称不能为空");
       await api("PUT", "/workers/scripts/" + encodeURIComponent(name), v.code, true);
-      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, hyperdrive_bindings: v.hyperdrive_bindings, crons: v.crons });
+      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, hyperdrive_bindings: v.hyperdrive_bindings, analytics_engine_bindings: v.analytics_engine_bindings, crons: v.crons });
     }, true);
   },
   workerDel: d => del("/workers/scripts/" + d.name, "脚本 " + d.name),
@@ -2931,6 +2969,7 @@ document.addEventListener("change", e => {
 document.addEventListener("input", e => {
   if (e.target.id === "kvPrefixInput") { F.kvPrefix = e.target.value; return; }
   if (e.target.id === "d1SqlBox") { WUI.d1Sql = e.target.value; return; }
+  if (e.target.id === "aeSqlBox") { WUI.aeSql = e.target.value; return; }
   const id = e.target.dataset && e.target.dataset.filter;
   if (!id) return;
   F[id] = e.target.value;

@@ -1167,7 +1167,7 @@ pub async fn set_bindings(store: &Store, script: &str, bindings: BTreeMap<String
         .workflows_async(move |d, clock, node| {
             let pos = d.workers.iter().position(|w| w.name == script).ok_or(StoreError::NotFound)?;
             let w = &d.workers[pos];
-            if let Some(b) = bindings.keys().find(|b| w.vars.contains_key(*b) || w.kv_bindings.contains_key(*b) || w.d1_bindings.contains_key(*b) || w.hyperdrive_bindings.contains_key(*b)) {
+            if let Some(b) = bindings.keys().find(|b| w.vars.contains_key(*b) || w.kv_bindings.contains_key(*b) || w.d1_bindings.contains_key(*b) || w.hyperdrive_bindings.contains_key(*b) || w.analytics_engine_bindings.contains_key(*b)) {
                 return invalid(format!("'{b}' is already a variable or binding of the script"));
             }
             let sync = stamp(d, clock, node, false);
@@ -1462,7 +1462,7 @@ export default {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async {
                 store.put_worker_async("wf", Some(SCRIPT.into()), None).await.unwrap();
-                store.patch_worker_bindings_async("wf", None, Some(BTreeMap::from([("KV".into(), ns.clone())])), None, None, None).await.unwrap();
+                store.patch_worker_bindings_async("wf", None, Some(BTreeMap::from([("KV".into(), ns.clone())])), None, None, None, None).await.unwrap();
                 put(&store, "flow", json!({ "script_name": "wf", "class_name": class })).await.unwrap();
             });
             Rig { dir, store, edge: Arc::new(edge), kv, ns, rt, time: Arc::new(AtomicU64::new(T0)) }

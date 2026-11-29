@@ -266,6 +266,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .merge(custom_hostname_routes())
         .merge(api_gateway_routes())
         .merge(hyperdrive_routes())
+        .merge(analytics_engine_routes())
         .route("/zones/{zone_id}/origins/health", get(origin_health))
         .route("/zones/{zone_id}/dns_analytics", get(dns_analytics))
         .route("/zones/{zone_id}/page_shield", get(get_page_shield).patch(patch_page_shield).put(patch_page_shield))
@@ -356,6 +357,8 @@ fn account_path(mut req: Request) -> Result<Request, ApiError> {
     } else if under("hyperdrive/configs") {
         format!("/{rest}")
     } else if under("workflows") {
+        format!("/{rest}")
+    } else if under("analytics_engine") {
         format!("/{rest}")
     } else {
         return Err(ApiError(StatusCode::NOT_FOUND, 7000, "No route for that URI".into()));
@@ -542,7 +545,9 @@ fn permitted(role: Role, method: &axum::http::Method, path: &str) -> bool {
         // a widget's secret is shown to whoever creates or rotates it
         || (!reads && under("/challenges"))
         // a Hyperdrive config names a database and logs in to it
-        || under("/hyperdrive");
+        || under("/hyperdrive")
+        // what Workers wrote to Analytics Engine, whatever it holds about visitors
+        || under("/analytics_engine");
     match role {
         Role::Admin => true,
         Role::Editor => own || !admins,
@@ -2137,6 +2142,46 @@ async fn delete_hyperdrive_config(State(st): St, Path(id): Path<String>) -> ApiR
     ok(crate::workers::hyperdrive::delete(&st.store, &id).await?)
 }
 
+/// Workers Analytics Engine (crate::workers::analytics_engine): SQL over
+/// the points this node's Workers wrote, for administrators (and their
+/// tokens with Account Analytics Read). Writes come only from Workers.
+fn analytics_engine_routes() -> Router<Arc<ApiState>> {
+    Router::new()
+        .route(
+            "/analytics_engine/sql",
+            post(analytics_engine_sql).layer(axum::extract::DefaultBodyLimit::max(crate::workers::analytics_engine::MAX_SQL_BYTES + 1024)),
+        )
+        .route("/analytics_engine/status", get(analytics_engine_status))
+}
+
+/// The body is the SQL itself, as at Cloudflare, and so is the answer:
+/// ClickHouse's JSON (or JSONEachRow) without the API's envelope. The
+/// answer is this node's points only; `?node=` names the node the caller
+/// expects, and another node's name is refused rather than answered with
+/// this node's numbers.
+async fn analytics_engine_sql(State(st): St, Query(q): Params, bytes: Bytes) -> Result<Response, ApiError> {
+    use crate::workers::analytics_engine::QueryError;
+    let me = st.node();
+    if q.get("node").is_some_and(|n| !n.is_empty() && *n != me) {
+        return Err(bad(format!("this node ({me}) answers with its own points only: send the query to that node")));
+    }
+    let sql = String::from_utf8(bytes.to_vec()).map_err(|_| bad("the query must be UTF-8 text"))?;
+    let answer = st.edge.analytics_engine.clone().query_async(sql).await.map_err(|e| match e {
+        QueryError::Off => ApiError(StatusCode::SERVICE_UNAVAILABLE, 1000, "Analytics Engine is off on this node (accelerate nodes keep no points)".into()),
+        QueryError::Busy => ApiError(StatusCode::TOO_MANY_REQUESTS, 1000, "too many Analytics Engine queries are running on this node: try again in a moment".into()),
+        QueryError::TimedOut => bad(format!("the query ran longer than {} seconds", crate::workers::analytics_engine::QUERY_TIME.as_secs())),
+        QueryError::Refused(m) => bad(m),
+    })?;
+    let (body, content_type) = answer.body(&me);
+    Ok(([(header::CONTENT_TYPE, content_type)], body).into_response())
+}
+
+async fn analytics_engine_status(State(st): St) -> ApiResult {
+    let mut status = st.edge.analytics_engine.status();
+    status["node"] = json!(st.node());
+    ok(status)
+}
+
 async fn create_api_operations(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
     ok(crate::edge::apishield::create(&st.store, &zone_id, body(&bytes)?).await?)
 }
@@ -2569,6 +2614,7 @@ fn worker_json(w: &WorkerScript) -> Value {
         "kv_bindings": w.kv_bindings,
         "d1_bindings": w.d1_bindings,
         "hyperdrive_bindings": w.hyperdrive_bindings,
+        "analytics_engine_bindings": w.analytics_engine_bindings,
         "crons": w.crons,
         "workflow_bindings": w.workflow_bindings,
         "created_on": w.created_on,
@@ -2631,6 +2677,7 @@ async fn get_worker_settings(State(st): St, Extension(who): Extension<Principal>
         "kv_bindings": w.kv_bindings,
         "d1_bindings": w.d1_bindings,
         "hyperdrive_bindings": w.hyperdrive_bindings,
+        "analytics_engine_bindings": w.analytics_engine_bindings,
         "crons": w.crons,
         "workflow_bindings": w.workflow_bindings,
     }))
@@ -2646,6 +2693,8 @@ struct WorkerSettings {
     d1_bindings: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
     hyperdrive_bindings: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    analytics_engine_bindings: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
     crons: Option<Vec<String>>,
     #[serde(default)]
@@ -2670,25 +2719,30 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
             crate::workers::cron::CronExpr::parse(expr).map_err(bad)?;
         }
     }
-    if b.hyperdrive_bindings.is_some() || b.vars.is_some() || b.kv_bindings.is_some() || b.d1_bindings.is_some() || b.workflow_bindings.is_some() {
-        // the Hyperdrive bindings and the names the Worker's env will hold
-        // besides them, after this change: a new var must not hide one either
+    if b.hyperdrive_bindings.is_some() || b.analytics_engine_bindings.is_some() || b.vars.is_some() || b.kv_bindings.is_some() || b.d1_bindings.is_some() || b.workflow_bindings.is_some() {
+        // the Hyperdrive and Analytics Engine bindings and the names the
+        // Worker's env will hold besides each, after this change: a new var
+        // must not hide one either
         let w = st.store.get_worker(&name)?;
         let hd = b.hyperdrive_bindings.as_ref().unwrap_or(&w.hyperdrive_bindings);
+        let ae = b.analytics_engine_bindings.as_ref().unwrap_or(&w.analytics_engine_bindings);
         if !hd.is_empty() || !w.hyperdrive_bindings.is_empty() {
             may_use_hyperdrive(&who)?;
         }
-        let others: Vec<&str> = b.vars.as_ref().unwrap_or(&w.vars).keys()
+        let plain: Vec<&str> = b.vars.as_ref().unwrap_or(&w.vars).keys()
             .chain(b.kv_bindings.as_ref().unwrap_or(&w.kv_bindings).keys())
             .chain(b.d1_bindings.as_ref().unwrap_or(&w.d1_bindings).keys())
             .chain(b.workflow_bindings.as_ref().unwrap_or(&w.workflow_bindings).keys())
             .map(String::as_str)
             .collect();
-        crate::workers::hyperdrive::check_bindings(&st.store, hd, &others).map_err(bad)?;
+        let besides_hd: Vec<&str> = plain.iter().copied().chain(ae.keys().map(String::as_str)).collect();
+        let besides_ae: Vec<&str> = plain.iter().copied().chain(hd.keys().map(String::as_str)).collect();
+        crate::workers::hyperdrive::check_bindings(&st.store, hd, &besides_hd).map_err(bad)?;
+        crate::workers::analytics_engine::check_bindings(ae, &besides_ae).map_err(bad)?;
     }
     let mut w = st
         .store
-        .patch_worker_bindings_async(&name, b.vars, b.kv_bindings, b.d1_bindings, b.hyperdrive_bindings, b.crons)
+        .patch_worker_bindings_async(&name, b.vars, b.kv_bindings, b.d1_bindings, b.hyperdrive_bindings, b.analytics_engine_bindings, b.crons)
         .await?;
     if let Some(bindings) = b.workflow_bindings {
         w = crate::workers::workflows::set_bindings(&st.store, &name, bindings).await?;
@@ -2699,6 +2753,7 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
         "kv_bindings": w.kv_bindings,
         "d1_bindings": w.d1_bindings,
         "hyperdrive_bindings": w.hyperdrive_bindings,
+        "analytics_engine_bindings": w.analytics_engine_bindings,
         "crons": w.crons,
         "workflow_bindings": w.workflow_bindings,
     }))
@@ -2831,7 +2886,7 @@ async fn get_worker_schedules(State(st): St, Path(name): Path<String>) -> ApiRes
 async fn put_worker_schedules(State(st): St, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
     deployed_worker(&st, &name)?;
     let crons = crate::workers::services::parse_schedules(&body::<Value>(&bytes)?).map_err(bad)?;
-    let w = st.store.patch_worker_bindings_async(&name, None, None, None, None, Some(crons)).await.map_err(|e| match e {
+    let w = st.store.patch_worker_bindings_async(&name, None, None, None, None, None, Some(crons)).await.map_err(|e| match e {
         // deleted meanwhile
         StoreError::NotFound => ApiError(StatusCode::NOT_FOUND, 10007, "This Worker does not exist on your account.".into()),
         other => other.into(),
@@ -6372,7 +6427,7 @@ mod tests {
         assert_eq!(sc, StatusCode::FORBIDDEN, "a Workers token without Hyperdrive Write");
         let (sc, _, _) = call_raw(&mut app, "PUT", "/client/v4/workers/scripts/plain-worker", wt.iter().map(|(k, v)| (*k, v.as_str())).collect(), b"export default {};".to_vec()).await;
         assert_eq!(sc, StatusCode::OK);
-        st.store.patch_worker_bindings_async("hd-worker", None, None, None, Some(Default::default()), None).await.unwrap();
+        st.store.patch_worker_bindings_async("hd-worker", None, None, None, Some(Default::default()), None, None).await.unwrap();
         let expect = [
             ("Fleet Write", "GET", base.clone(), StatusCode::FORBIDDEN),
             ("Hyperdrive Read", "GET", format!("{base}/{id}"), StatusCode::OK),
@@ -6503,6 +6558,160 @@ mod tests {
         assert_eq!(json_of(&b)["result"]["instances_deleted"], json!(2));
         let (sc, _) = call(&mut app, "DELETE", "/client/v4/workers/scripts/wfw", vec![]).await;
         assert_eq!(sc, StatusCode::OK);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn analytics_engine_sql_answers_administrators_with_this_node_s_points_and_refuses_anything_but_a_select() {
+        use crate::workers::analytics_engine::{Cell, DataPoint};
+        let dir = std::env::temp_dir().join(format!("fucf-api-ae-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.edge.analytics_engine.enable(&dir.join("analytics-engine.sqlite"), 90, 16).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for (path, ms) in [("/home", 12.0), ("/home", 30.0), ("/about", 7.5)] {
+            let p = DataPoint { dataset: "clicks".into(), timestamp: now, index: Cell::Text("example.com".into()), blobs: vec![Cell::Text(path.into())], doubles: vec![Some(ms)] };
+            st.edge.analytics_engine.write(p, false);
+        }
+        st.edge.analytics_engine.flush().unwrap();
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        st.accounts.create_user("edit@example.com", Role::Editor, Some("editor-pass-123"), "edit@example.com", &Client::default()).unwrap();
+        st.accounts.create_user("view@example.com", Role::Viewer, Some("viewer-pass-123"), "view@example.com", &Client::default()).unwrap();
+        let session = |email: &str, password: &str| match st.accounts.login(email, password, &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let admin = session("admin@example.com", "strong-pass-123");
+        let editor = session("edit@example.com", "editor-pass-123");
+        let viewer = session("view@example.com", "viewer-pass-123");
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let sql_url = format!("/client/v4/accounts/{}/analytics_engine/sql", crate::tokens::account_id());
+        let status_url = format!("/client/v4/accounts/{}/analytics_engine/status", crate::tokens::account_id());
+
+        // the answer is Cloudflare's: the SQL in the body, ClickHouse JSON back, no envelope
+        let group = "SELECT blob1 AS path, SUM(_sample_interval) AS hits, AVG(double1) AS ms FROM clicks GROUP BY blob1 ORDER BY hits DESC";
+        for url in [sql_url.clone(), format!("{sql_url}?node=au"), "/client/v4/analytics_engine/sql".to_string()] {
+            let (sc, h, b) = call_raw(&mut app, "POST", &url, vec![("authorization", admin.as_str()), ("content-type", "text/plain")], group.as_bytes().to_vec()).await;
+            assert_eq!(sc, StatusCode::OK, "{url}: {}", String::from_utf8_lossy(&b));
+            assert_eq!(h.get("content-type").unwrap(), "application/json");
+            let v = json_of(&b);
+            assert!(v.get("success").is_none() && v.get("result").is_none());
+            assert_eq!(v["meta"], json!([{ "name": "path", "type": "String" }, { "name": "hits", "type": "Int64" }, { "name": "ms", "type": "Float64" }]));
+            assert_eq!(v["data"], json!([{ "path": "/home", "hits": 2, "ms": 21.0 }, { "path": "/about", "hits": 1, "ms": 7.5 }]));
+            assert_eq!((v["rows"].as_u64(), v["node"].as_str()), (Some(2), Some("au")));
+        }
+        let (sc, h, b) = call_raw(&mut app, "POST", &sql_url, vec![("authorization", "Bearer test-token")], b"SELECT index1 FROM clicks LIMIT 1 FORMAT JSONEachRow".to_vec()).await;
+        assert_eq!((sc, h.get("content-type").unwrap().to_str().unwrap()), (StatusCode::OK, "application/x-ndjson"));
+        assert_eq!(b, b"{\"index1\":\"example.com\"}\n");
+
+        // refused, and nothing changes
+        for bad in [
+            "INSERT INTO clicks (timestamp) VALUES ('2026-01-01 00:00:00')",
+            "DELETE FROM clicks",
+            "ATTACH DATABASE 'x.sqlite' AS x",
+            "PRAGMA journal_mode = DELETE",
+            "SELECT 1; DELETE FROM clicks",
+            "SELECT load_extension('x')",
+            "SELECT * FROM sqlite_master",
+            "SELECT 1 FORMAT CSV",
+            "",
+        ] {
+            let (sc, _, b) = call_raw(&mut app, "POST", &sql_url, vec![("authorization", admin.as_str())], bad.as_bytes().to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+            assert_eq!(json_of(&b)["success"], false);
+        }
+        let (sc, _, _) = call_raw(&mut app, "POST", &sql_url, vec![("authorization", admin.as_str())], vec![0xff, 0xfe]).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "not UTF-8");
+        let (sc, _, b) = call_raw(&mut app, "POST", &format!("{sql_url}?node=other-node"), vec![("authorization", admin.as_str())], b"SELECT 1".to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "another node's points are not this node's");
+        assert!(String::from_utf8_lossy(&b).contains("(au)"));
+        let (sc, _, _) = call_raw(&mut app, "POST", &sql_url, vec![("authorization", admin.as_str())], vec![b' '; crate::workers::analytics_engine::MAX_SQL_BYTES + 4096]).await;
+        assert_eq!(sc, StatusCode::PAYLOAD_TOO_LARGE);
+        let (sc, _, b) = call_raw(&mut app, "POST", &sql_url, vec![("authorization", admin.as_str())], b"SELECT count(*) AS n FROM clicks".to_vec()).await;
+        assert_eq!((sc, json_of(&b)["data"][0]["n"].as_u64()), (StatusCode::OK, Some(3)));
+        for method in ["GET", "PUT", "DELETE"] {
+            let (sc, _, _) = call_raw(&mut app, method, &sql_url, vec![("authorization", admin.as_str())], b"SELECT 1".to_vec()).await;
+            assert_eq!(sc, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        }
+
+        // the status: datasets, limits and counters, in the API's envelope
+        let (sc, _, b) = call_raw(&mut app, "GET", &status_url, vec![("authorization", admin.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let v = json_of(&b)["result"].clone();
+        assert_eq!((v["enabled"].as_bool(), v["datasets"].clone(), v["node"].as_str(), v["retention_days"].as_u64()), (Some(true), json!(["clicks"]), Some("au"), Some(90)));
+        assert_eq!(v["counters"]["written"], 3);
+
+        // roles: only administrators
+        for who in [&editor, &viewer] {
+            for (method, url) in [("POST", sql_url.as_str()), ("GET", status_url.as_str()), ("POST", "/client/v4/analytics_engine/sql")] {
+                let (sc, _, b) = call_raw(&mut app, method, url, vec![("authorization", who.as_str())], b"SELECT blob1 FROM clicks".to_vec()).await;
+                assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {url}");
+                assert!(!String::from_utf8_lossy(&b).contains("/home"));
+            }
+        }
+
+        // tokens: Account Analytics Read reads (the query is a POST), nothing else does
+        let token_with = |group: &str| {
+            json!({
+                "name": group,
+                "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" }, "permission_groups": [{ "name": group }] }],
+            })
+        };
+        let mut bearer = HashMap::new();
+        for group in ["Account Analytics Read", "Workers Scripts Write", "Fleet Write"] {
+            let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", vec![("authorization", admin.as_str()), ("content-type", "application/json")], token_with(group).to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            bearer.insert(group, format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap()));
+        }
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", vec![("authorization", editor.as_str()), ("content-type", "application/json")], token_with("Account Analytics Read").to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let editor_token = format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap());
+        let expect = [
+            (bearer["Account Analytics Read"].as_str(), "POST", sql_url.as_str(), StatusCode::OK),
+            (bearer["Account Analytics Read"].as_str(), "GET", status_url.as_str(), StatusCode::OK),
+            (bearer["Workers Scripts Write"].as_str(), "POST", sql_url.as_str(), StatusCode::FORBIDDEN),
+            (bearer["Fleet Write"].as_str(), "POST", sql_url.as_str(), StatusCode::FORBIDDEN),
+            (editor_token.as_str(), "POST", sql_url.as_str(), StatusCode::FORBIDDEN),
+        ];
+        for (auth, method, url, status) in expect {
+            let (sc, _, b) = call_raw(&mut app, method, url, vec![("authorization", auth)], b"SELECT count(*) AS n FROM clicks".to_vec()).await;
+            assert_eq!(sc, status, "{method} {url}: {}", String::from_utf8_lossy(&b));
+        }
+
+        // a Worker binds a dataset by name; bad bindings are refused
+        st.store.put_worker_async("ae-worker", Some("export default { fetch() { return new Response('ok') } }".into()), None).await.unwrap();
+        let settings = "/client/v4/workers/scripts/ae-worker/settings";
+        for body in [
+            json!({ "analytics_engine_bindings": { "AE": "Clicks" } }),
+            json!({ "analytics_engine_bindings": { "AE": "sqlite_master" } }),
+            json!({ "analytics_engine_bindings": { "AE": "" } }),
+            json!({ "analytics_engine_bindings": { "not a name": "clicks" } }),
+            json!({ "analytics_engine_bindings": { "AE": "clicks" }, "vars": { "AE": "x" } }),
+            json!({ "analytics_engine_bindings": { "AE": "clicks" }, "kv_bindings": { "AE": "0123456789abcdef0123456789abcdef" } }),
+        ] {
+            let (sc, b) = call(&mut app, "PATCH", settings, body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{body}: {}", String::from_utf8_lossy(&b));
+        }
+        assert!(st.store.get_worker("ae-worker").unwrap().analytics_engine_bindings.is_empty());
+        let (sc, b) = call(&mut app, "PATCH", settings, json!({ "analytics_engine_bindings": { "AE": "clicks" } }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["result"]["analytics_engine_bindings"]["AE"], "clicks");
+        let (sc, _) = call(&mut app, "PATCH", settings, json!({ "vars": { "AE": "hides the binding" } }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let (_, b) = call(&mut app, "GET", settings, vec![]).await;
+        assert_eq!(json_of(&b)["result"]["analytics_engine_bindings"]["AE"], "clicks");
+        let (_, b) = call(&mut app, "GET", "/client/v4/workers/scripts", vec![]).await;
+        assert_eq!(json_of(&b)["result"][0]["analytics_engine_bindings"]["AE"], "clicks");
+        let (sc, _, _) = call_raw(&mut app, "PATCH", settings, vec![("authorization", editor.as_str()), ("content-type", "application/json")], json!({ "analytics_engine_bindings": {} }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "Workers are the administrators'");
+        assert_eq!(st.store.get_worker("ae-worker").unwrap().analytics_engine_bindings["AE"], "clicks");
+
+        // a node with the engine off says so
+        let accel_dir = dir.join("accel");
+        let accel = make_test_state(&accel_dir, crate::sync::NodeRole::Accelerate);
+        let mut accel_app = router(accel);
+        let (sc, _, _) = call_raw(&mut accel_app, "POST", &sql_url, vec![("authorization", "Bearer test-token")], b"SELECT 1".to_vec()).await;
+        assert_eq!(sc, StatusCode::SERVICE_UNAVAILABLE);
         let _ = std::fs::remove_dir_all(dir);
     }
 
