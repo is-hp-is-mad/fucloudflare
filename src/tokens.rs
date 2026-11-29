@@ -210,7 +210,7 @@ pub fn need(path: &str) -> Need {
             let area = match *first {
                 "dns_records" => Area::Dns,
                 // `cache`: `/cache/cache_reserve`, a zone setting under Cloudflare's own path
-                "settings" | "dnssec" | "cache" => Area::ZoneSettings,
+                "settings" | "dnssec" | "cache" | "bot_management" => Area::ZoneSettings,
                 "purge_cache" => Area::CachePurge,
                 "firewall" | "rate_limits" | "security" | "leaked-credential-checks" | "signed_urls" => Area::Firewall,
                 "ssl" | "custom_certificates" | "custom_hostnames" | "origin_ca" => Area::Ssl,
@@ -499,6 +499,9 @@ mod tests {
         assert_eq!(need("/zones/z1/page_shield"), Need::Zone(Area::PageShield, Some("z1".into())));
         assert_eq!(need("/zones/z1/managed_headers"), Need::Zone(Area::TransformRules, Some("z1".into())));
         assert_eq!(need("/managed_headers"), Need::Closed);
+        assert_eq!(need("/zones/z1/bot_management"), Need::Zone(Area::ZoneSettings, Some("z1".into())));
+        assert_eq!(need("/zones/z1/bot_management/ai_crawlers"), Need::Zone(Area::ZoneSettings, Some("z1".into())));
+        assert_eq!(need("/bot_management"), Need::Closed);
         assert_eq!(need("/zones/z1/leaked-credential-checks"), Need::Zone(Area::Firewall, Some("z1".into())));
         assert_eq!(need("/zones/z1/leaked-credential-checks/detections"), Need::Zone(Area::Firewall, Some("z1".into())), "no route, but no other area either");
         assert_eq!(need("/zones/z1/page_shield/scripts/abc"), Need::Zone(Area::PageShield, Some("z1".into())));

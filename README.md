@@ -194,6 +194,9 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `hotlink_protection` / `hotlink_allowlist` | `off`(默认) / `on`；主机名数组（默认空，最多 32 个） | 防盗链：别的网站的页面引用这个域名的图片时回 403；白名单里的网站除外，见"Scrape Shield"（面板：域名 → 安全 → Scrape Shield） |
 | `email_obfuscation` | `off`(默认) / `on` | 邮箱地址混淆：HTML 页面里的邮箱地址改写成要由脚本还原的形式，见"Scrape Shield" |
 | `server_side_exclude` | `off`(默认) / `on` | 服务端排除：页面里 `<!--sse-->` 和 `<!--/sse-->` 之间的内容不发给可疑的访客，见"Scrape Shield" |
+| `ai_bots_protection` | `disabled`(默认) / `block` | 拦截名单里的 AI 爬虫（403），见"AI 爬虫控制"（面板：域名 → 安全 → AI 爬虫） |
+| `ai_bots_scope` | `all`(默认) / `training` | 拦截和 robots.txt 条目管全部 AI 爬虫，还是只管收集训练数据的（自有设置） |
+| `is_robots_txt_managed` | `false`(默认) / `true` | 托管 robots.txt：在源站的文件后面追加 AI 爬虫的禁止条目，源站没有就生成一份 |
 
 ### 规则表达式
 
@@ -213,6 +216,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
   `cf.api_gateway.request_violates_schema` `cf.api_gateway.fallthrough_detected`（见"API Shield"）
   `cf.waf.credential_check.password_leaked`（登录请求的密码在泄露密码表里，见"泄露凭据检测"）
   `fcf.signed_url.valid` `fcf.signed_url.expired`（链接带的签名有效 / 已过期，见"签名 URL"）
+  `fcf.bot.ai_crawler` `fcf.bot.ai_crawler.purpose`（是不是名单里的 AI 爬虫、它的用途，见"AI 爬虫控制"）
 - 运算符：`eq ne contains matches in lt le gt ge`（及 `== != ~ < <= > >=`），`and or not`（及 `&& || !`）
 - 函数：`lower() upper() url_decode() len() starts_with(x,"p") ends_with(x,"s")`
 - IP 列表：`ip.src in $office`（见下面的"IP 列表"）。
@@ -496,7 +500,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 
 ## 请求处理顺序
 
-区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → 签名 URL（`paths` 里的路径没有有效签名则 403；算出规则字段）→ `always_use_https` → 去掉 `verify` 参数 → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → Under Attack 质询 → 限速 → 托管规则 → 防盗链 → 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站 → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
+区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → 签名 URL（`paths` 里的路径没有有效签名则 403；算出规则字段）→ `always_use_https` → 去掉 `verify` 参数 → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → AI 爬虫拦截 → Under Attack 质询 → 限速 → 托管规则 → 防盗链 → 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站 → 托管 robots.txt → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
 
 - HTTP/3：与 HTTPS 同端口号的 UDP 上提供，HTTPS 响应带 `Alt-Svc` 头引导客户端升级；三种协议共用同一条处理链路。
 - 压缩：客户端支持时对 1 KiB–8 MiB 的文本类响应做 brotli、zstd 或 gzip（源站已压缩的不动）。固定按 brotli → zstd → gzip 的顺序选，`q=0` 的不用；同时支持 br 和 zstd 的浏览器照旧拿 brotli，只支持 zstd 不支持 br 的才拿 zstd（级别 3）。zstd 用的是 C 库（zstd-sys），编译要有 C 编译器，静态（musl）构建照 aws-lc-rs 的设置用 `musl-gcc` 就够。
@@ -992,6 +996,55 @@ GET    /zones/{id}/page_shield/scripts/{id}     单个脚本
 ```sh
 curl -s -X PATCH "http://127.0.0.1:8787/client/v4/zones/$ZONE/page_shield" -H "Authorization: Bearer $TOKEN" -d '{"enabled": true, "alerts": true}'
 ```
+
+## AI 爬虫控制
+
+拦截 AI 公司的爬虫，或者只在 `robots.txt` 里请它们别来。设置名和取值照 Cloudflare 的 bot management 字段，
+`/zones/{id}/settings/{名字}` 和 Cloudflare 的接口都能改（令牌要 Zone Settings Read / Write）：
+
+```
+GET        /zones/{id}/bot_management               {"ai_bots_protection", "is_robots_txt_managed", "ai_bots_scope"}
+PUT/PATCH  /zones/{id}/bot_management               只改给出的字段，一次写入，要么全改要么都不改
+GET        /zones/{id}/bot_management/ai_crawlers   边缘认识的 AI 爬虫名单
+```
+
+```sh
+curl -s -X PUT "http://127.0.0.1:8787/client/v4/zones/$ZONE/bot_management" -H "Authorization: Bearer $TOKEN" \
+  -d '{"ai_bots_protection": "block", "is_robots_txt_managed": true}'
+```
+
+- 名单只在代码里一处（`src/edge/aibots.rs` 的 `AI_CRAWLERS`），来自各运营方自己的爬虫文档，注释里写了来源和更新方法：
+  GPTBot、OAI-SearchBot、ChatGPT-User（OpenAI），ClaudeBot、Claude-SearchBot、Claude-User（Anthropic），Google-Extended（Google），
+  Applebot-Extended（Apple），CCBot（Common Crawl），Bytespider（字节跳动），PerplexityBot、Perplexity-User（Perplexity），
+  meta-externalagent、meta-externalfetcher（Meta），Amazonbot（Amazon），DuckAssistBot（DuckDuckGo），MistralAI-User（Mistral AI）。
+  每个有用途：`training`（收集训练数据）、`search`（给 AI 搜索建索引）、`assistant`（用户让助手打开某个网页时去取）。
+  Google-Extended 和 Applebot-Extended 只是 robots.txt 里的标记：Google 和 Apple 用自己的搜索爬虫抓取，读这两个标记决定能不能拿去训练，
+  所以只写进 robots.txt，不会拦截任何请求。
+- 只按 User-Agent 判断，名字按整词、不分大小写匹配：`GPTBot/1.2`、`(compatible; gptbot)` 算，`NotGPTBot`、`GPTBotX`、`GPTBot-Fake` 不算。
+  搜索引擎自己的爬虫（Googlebot、Bingbot、Applebot、DuckDuckBot……）不在名单里；IP 纯净度检查认定为"从搜索引擎自己网络来的爬虫"的请求，
+  即使 User-Agent 里同时写了 AI 爬虫的名字，也不会当成 AI 爬虫。运营方公布的爬虫地址段是真实网段，本仓库不收录；
+  需要的话自己导入 IP 列表，写 `ip.src in $名字`。伪装成浏览器 User-Agent 的爬虫这里认不出来。
+- `ai_bots_protection: "block"`：范围内的 AI 爬虫回 403（边缘的拦截页，写着规则 `ai_bots`，可用自定义错误页的 `block` 替换），
+  记一条来源为 `ai_bots`、规则 id 为爬虫名字的安全事件。在自定义防火墙规则和 API Shield 之后、安全级别、限速和托管规则之前检查，
+  所以防火墙的 `skip` 规则可以放行某一个（如 `http.user_agent contains "ChatGPT-User"`）。`/robots.txt` 本身从不拦截；暂停的域名不拦截。
+  Cloudflare 的 `only_on_ad_pages` 不支持（边缘不知道哪些页面有广告），回 400。
+- `ai_bots_scope: "training"`（自有设置）：拦截和 robots.txt 条目都只管 `training` 的，`search`、`assistant` 照常放行；默认 `all`。
+- `is_robots_txt_managed: true`：访客请求的路径正好是 `/robots.txt`（GET 或 HEAD）时，照常走规则、缓存、Worker、回源，
+  但向源站要的时候去掉 `Accept-Encoding`、`Range` 和条件请求头，HEAD 按 GET 取，然后：
+  - 源站 200：源站的内容一字节不改放在前面（最后一行没换行就补一个，再空一行），下面追加从 `# BEGIN fucf managed AI crawler rules`
+    到 `# END fucf managed AI crawler rules` 的一段：范围内每个爬虫一行 `User-agent:`，最后 `Disallow: /`。源站的文件里已经有
+    `User-agent:` 行写到的爬虫（不分大小写，`#` 后的注释和名字后面的 `/版本` 忽略）不再追加，源站自己的规定为准，不管它写的是什么。
+    换行符跟源站一致（第一行以 CRLF 结尾就用 CRLF）。没有要追加的，源站的回答原样发出；
+  - 源站 404 或 410：回 200，内容只有这一段；
+  - 其他（重定向、错误、源站不管请求头照样压缩的内容）：原样发出；
+  - 回答是 `text/plain; charset=utf-8`，`Content-Length` 重新计算（HEAD 只给长度、不带内容），去掉 `ETag`、`Last-Modified`、`Accept-Ranges`。
+    缓存里存的是源站原样的文件，开关立即生效；发给访客时照常压缩。
+  - 加上这一段会超过 500 KiB（RFC 9309 要求爬虫至少读这么多）的文件原样发出。
+
+  它和拦截互相独立：只开托管 robots.txt，就是只用 robots.txt 规定、什么都不拦。
+- 规则字段（不管设置开没开）：`fcf.bot.ai_crawler`（名单里的 AI 爬虫，从不包括已验证的搜索引擎）、`fcf.bot.ai_crawler.purpose`
+  （`training` / `search` / `assistant`，不是 AI 爬虫时为空）。例：防火墙规则
+  `fcf.bot.ai_crawler.purpose eq "training" and not starts_with(http.request.uri.path, "/blog/")` 配拦截。
 
 ## Scrape Shield
 

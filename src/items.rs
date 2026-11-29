@@ -235,6 +235,14 @@ pub struct Settings {
     pub hotlink_allowlist: Vec<String>,
     pub email_obfuscation: String,
     pub server_side_exclude: String,
+    /// AI crawler control (crate::edge::aibots), named as Cloudflare's bot
+    /// management fields: `disabled` / `block` the crawlers of
+    /// crate::edge::aibots::AI_CRAWLERS; `all` of them or only the
+    /// `training` ones (fcf's own); answer `/robots.txt` with entries for
+    /// them below the origin's file.
+    pub ai_bots_protection: String,
+    pub ai_bots_scope: String,
+    pub is_robots_txt_managed: bool,
 }
 
 impl Default for Settings {
@@ -285,6 +293,9 @@ impl Default for Settings {
             hotlink_allowlist: Vec::new(),
             email_obfuscation: "off".into(),
             server_side_exclude: "off".into(),
+            ai_bots_protection: "disabled".into(),
+            ai_bots_scope: "all".into(),
+            is_robots_txt_managed: false,
         }
     }
 }
@@ -339,6 +350,8 @@ impl Settings {
         one_of("email_obfuscation", &self.email_obfuscation, &crate::edge::scrape::VALUES)?;
         one_of("server_side_exclude", &self.server_side_exclude, &crate::edge::scrape::VALUES)?;
         crate::edge::scrape::validate_allowlist(&self.hotlink_allowlist).map_err(StoreError::Invalid)?;
+        one_of("ai_bots_protection", &self.ai_bots_protection, &crate::edge::aibots::PROTECTION)?;
+        one_of("ai_bots_scope", &self.ai_bots_scope, &crate::edge::aibots::SCOPES)?;
         Ok(())
     }
 }

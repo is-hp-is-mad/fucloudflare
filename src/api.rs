@@ -265,6 +265,8 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/page_shield/scripts/{script_id}", get(get_page_shield_script))
         .route("/zones/{zone_id}/leaked-credential-checks", get(get_leaked_credential_checks).post(set_leaked_credential_checks).patch(set_leaked_credential_checks))
         .route("/zones/{zone_id}/managed_headers", get(get_managed_headers).patch(patch_managed_headers).delete(delete_managed_headers))
+        .route("/zones/{zone_id}/bot_management", get(get_bot_management).put(set_bot_management).patch(set_bot_management))
+        .route("/zones/{zone_id}/bot_management/ai_crawlers", get(list_ai_crawlers))
         .route("/zones/{zone_id}/analytics", get(analytics))
         .layer(middleware::from_fn_with_state(state.clone(), auth));
     let app: Router = Router::new()
@@ -3672,6 +3674,27 @@ async fn delete_managed_headers(State(st): St, Path(zone_id): Path<String>) -> A
     ok(crate::edge::managedheaders::view(&zone.settings.managed_headers))
 }
 
+/// A zone's AI crawler control (crate::edge::aibots), as Cloudflare's bot management fields.
+async fn get_bot_management(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
+    ok(crate::edge::aibots::view(&st.store.get_zone(&zone_id)?.settings))
+}
+
+/// Change the fields given (`PUT` and `PATCH` alike), all in one write or none.
+async fn set_bot_management(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let changes = crate::edge::aibots::patch(&body::<Value>(&bytes)?)?;
+    let zone = match changes.is_empty() {
+        true => st.store.get_zone(&zone_id)?,
+        false => st.store.update_settings_async(&zone_id, changes).await?,
+    };
+    ok(crate::edge::aibots::view(&zone.settings))
+}
+
+/// The AI crawlers the edge knows (the same for every zone).
+async fn list_ai_crawlers(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
+    st.store.get_zone(&zone_id)?;
+    ok(crate::edge::aibots::crawlers())
+}
+
 /// What this node's health checks say about the zone's origins (see crate::edge::origins).
 async fn origin_health(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
     st.store.get_zone(&zone_id)?;
@@ -4227,6 +4250,116 @@ mod tests {
         assert_eq!(as_token(&write, "GET", &format!("/client/v4/zones/{}/cache/cache_reserve", other.id), vec![]).await, StatusCode::FORBIDDEN, "another zone");
         assert_eq!(as_token(&write, "PATCH", &base, off).await, StatusCode::OK);
         assert_eq!(value(&st, &z), "off");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ai_crawler_control_changes_through_bot_management_in_one_write_and_needs_the_zone_settings_permission() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-ai-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        st.accounts.create_user("viewer@example.com", Role::Viewer, Some("strong-pass-123"), "viewer@example.com", &Client::default()).unwrap();
+        let session = |email: &str| match st.accounts.login(email, "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let (admin, viewer) = (session("admin@example.com"), session("viewer@example.com"));
+        let zone = st.store.create_zone("example.com").unwrap();
+        let other = st.store.create_zone("example.net").unwrap();
+        let z = zone.id.clone();
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let base = format!("/client/v4/zones/{z}/bot_management");
+        let now = |st: &ApiState, id: &str| {
+            let s = st.store.get_zone(id).unwrap().settings;
+            (s.ai_bots_protection, s.ai_bots_scope, s.is_robots_txt_managed)
+        };
+
+        let (sc, b) = call(&mut app, "GET", &base, vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(json_of(&b)["result"], json!({ "ai_bots_protection": "disabled", "is_robots_txt_managed": false, "ai_bots_scope": "all" }));
+        let (sc, b) = call(&mut app, "PUT", &base, br#"{"ai_bots_protection": "block", "is_robots_txt_managed": true, "fight_mode": null}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["result"]["ai_bots_protection"], "block");
+        assert_eq!(now(&st, &z), ("block".into(), "all".into(), true));
+        assert_eq!(now(&st, &other.id), ("disabled".into(), "all".into(), false), "the other zone is untouched");
+        // a later PATCH names one field; the others stay
+        let (sc, _) = call(&mut app, "PATCH", &base, br#"{"ai_bots_scope": "training"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(now(&st, &z), ("block".into(), "training".into(), true));
+        let (sc, b) = call(&mut app, "PATCH", &base, b"{}".to_vec()).await;
+        assert_eq!((sc, json_of(&b)["result"]["ai_bots_scope"].clone()), (StatusCode::OK, json!("training")));
+
+        // one bad field refuses the whole body, the good ones with it
+        for bad in [
+            &br#"{"ai_bots_protection": "disabled", "ai_bots_scope": "search"}"#[..],
+            br#"{"ai_bots_protection": "only_on_ad_pages"}"#,
+            br#"{"is_robots_txt_managed": false, "fight_mode": true}"#,
+            br#"{"is_robots_txt_managed": "yes"}"#,
+            br#"{"ai_bots_protection": null, "enable_js": false}"#,
+            br#"[]"#,
+            b"not json",
+        ] {
+            let (sc, _) = call(&mut app, "PUT", &base, bad.to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(bad));
+        }
+        assert_eq!(now(&st, &z), ("block".into(), "training".into(), true), "a refused change changes nothing");
+        // the generic settings path checks the same values
+        for (name, bad) in [("ai_bots_protection", json!("on")), ("ai_bots_scope", json!(["training"])), ("is_robots_txt_managed", json!(1))] {
+            let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/zones/{z}/settings/{name}"), json!({ "value": bad }).to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{name} = {bad}");
+        }
+        let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/zones/{z}/settings/is_robots_txt_managed"), br#"{"value": "off"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(!now(&st, &z).2);
+
+        let (sc, b) = call(&mut app, "GET", &format!("{base}/ai_crawlers"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let list = json_of(&b)["result"].as_array().unwrap().clone();
+        assert_eq!(list.len(), crate::edge::aibots::AI_CRAWLERS.len());
+        assert!(list.iter().any(|c| c["token"] == "GPTBot" && c["purpose"] == "training"));
+        for path in ["/client/v4/zones/0123456789abcdef0123456789abcdef/bot_management", "/client/v4/zones/0123456789abcdef0123456789abcdef/bot_management/ai_crawlers"] {
+            let (sc, _) = call(&mut app, "GET", path, vec![]).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{path}");
+        }
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/zones/0123456789abcdef0123456789abcdef/bot_management", br#"{"ai_bots_protection": "block"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        // panel roles: a viewer reads, does not write
+        give(&st, &z, "viewer@example.com").await;
+        let h = vec![("authorization", viewer.as_str()), ("content-type", "application/json")];
+        let (sc, _, _) = call_raw(&mut app, "GET", &base, h.clone(), vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _, _) = call_raw(&mut app, "PUT", &base, h, br#"{"ai_bots_protection": "disabled"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+        assert_eq!(now(&st, &z).0, "block");
+
+        // tokens: Zone Settings, as for the settings themselves; one zone is not another
+        let mut token = async |group: &str| {
+            let spec = json!({
+                "name": group,
+                "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.zone.{z}"): "*" }, "permission_groups": [{ "name": group }] }],
+            });
+            let h = vec![("authorization", admin.as_str()), ("content-type", "application/json")];
+            let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", h, spec.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap())
+        };
+        let firewall = token("Firewall Services Write").await;
+        let read = token("Zone Settings Read").await;
+        let write = token("Zone Settings Write").await;
+        let mut as_token = async |bearer: &str, method: &str, path: &str, body: Vec<u8>| {
+            call_raw(&mut app, method, path, vec![("authorization", bearer), ("content-type", "application/json")], body).await.0
+        };
+        let off = br#"{"ai_bots_protection": "disabled"}"#.to_vec();
+        assert_eq!(as_token(&firewall, "GET", &base, vec![]).await, StatusCode::FORBIDDEN);
+        assert_eq!(as_token(&read, "GET", &base, vec![]).await, StatusCode::OK);
+        assert_eq!(as_token(&read, "GET", &format!("{base}/ai_crawlers"), vec![]).await, StatusCode::OK);
+        assert_eq!(as_token(&read, "PUT", &base, off.clone()).await, StatusCode::FORBIDDEN);
+        assert_eq!(as_token(&write, "GET", &format!("/client/v4/zones/{}/bot_management", other.id), vec![]).await, StatusCode::FORBIDDEN, "another zone");
+        assert_eq!(as_token(&write, "PUT", &base, off).await, StatusCode::OK);
+        assert_eq!(now(&st, &z).0, "disabled");
 
         let _ = std::fs::remove_dir_all(dir);
     }

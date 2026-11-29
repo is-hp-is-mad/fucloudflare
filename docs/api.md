@@ -85,7 +85,7 @@ by `id` or by `name`:
 | Group | Scope | Covers |
 | --- | --- | --- |
 | Zone Read / Zone Write | zone | `/zones`, `/zones/{id}` (Write: add, change, delete zones) |
-| Zone Settings Read / Write | zone | `/zones/{id}/settings…`, `/dnssec` |
+| Zone Settings Read / Write | zone | `/zones/{id}/settings…`, `/dnssec`, `/zones/{id}/bot_management…` |
 | DNS Read / DNS Write | zone | `/zones/{id}/dns_records…` |
 | Cache Purge | zone | `/zones/{id}/purge_cache` |
 | Firewall Services Read / Write | zone | firewall rules, rate limits, security events |
@@ -193,6 +193,8 @@ GET    /zones/{id}/leaked-credential-checks  POST  which logins are checked agai
                                                     see [Leaked credential checks](#leaked-credential-checks)
 GET    /zones/{id}/managed_headers  PATCH  DELETE   True-Client-IP, location and security headers,
                                                     see [Managed Transforms](#managed-transforms)
+GET    /zones/{id}/bot_management  PUT  PATCH       AI crawlers refused and asked off in robots.txt,
+GET    /zones/{id}/bot_management/ai_crawlers       see [AI crawlers](#ai-crawlers)
 ```
 
 Firewall actions: `block`, `js_challenge` (the human check; a click only when the browser looks
@@ -207,7 +209,8 @@ and HTTP/3; `/cdn-cgi/fucf-trace` shows it as `ja4=`), `cf.tls_client_auth.cert_
 see [Visitor client certificates](#visitor-client-certificates-mtls)), `cf.api_gateway.request_violates_schema`
 and `cf.api_gateway.fallthrough_detected` (see [API Shield](#api-shield)), `cf.waf.credential_check.password_leaked`
 (see [Leaked credential checks](#leaked-credential-checks)), `fcf.signed_url.valid` and
-`fcf.signed_url.expired` (see [Signed URLs](#signed-urls)), with `eq ne lt le gt ge contains
+`fcf.signed_url.expired` (see [Signed URLs](#signed-urls)), `fcf.bot.ai_crawler` and
+`fcf.bot.ai_crawler.purpose` (see [AI crawlers](#ai-crawlers)), with `eq ne lt le gt ge contains
 matches in {…} and or not`. `ip.src in $name` asks an IP list (see [IP lists](#ip-lists)).
 
 Settings that belong here:
@@ -434,6 +437,9 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `hotlink_allowlist` | `[]`, or at most 32 lower-case host names (`partner.example.net`, `*.cdn.example.org`) whose pages may show the images all the same (fcf's own) |
 | `email_obfuscation` | `"off"`, `"on"`: e-mail addresses in the zone's HTML hidden from collectors |
 | `server_side_exclude` | `"off"`, `"on"`: `<!--sse-->` blocks left out for suspicious visitors |
+| `ai_bots_protection` | `"disabled"`, `"block"`: AI crawlers refused (403), see [AI crawlers](#ai-crawlers) |
+| `ai_bots_scope` | `"all"`, `"training"`: which AI crawlers the block and the robots.txt entries cover (fcf's own) |
+| `is_robots_txt_managed` | `false`, `true`: `/robots.txt` answered with entries for the AI crawlers below the origin's file |
 
 ```sh
 curl -s -X PATCH $BASE/zones/$ZONE/settings/security_level -H "Authorization: Bearer $TOKEN" -d '{"value": "high"}'
@@ -586,6 +592,81 @@ is left out (the two comments stay) for a visitor the zone's security level take
 threat score of 80 and up at `low`, 25 and up at `high`, 50 and up at every other level. The same
 pages and limits as e-mail obfuscation apply; as the cut is made after the cache, a cached page is cut
 for each visitor by their own score.
+
+#### AI crawlers
+
+A zone can refuse the crawlers of AI companies and ask them in its `robots.txt` not to come. The
+settings are named and valued as Cloudflare's bot management fields, and can be set either through
+`/zones/{id}/settings/{name}` or through Cloudflare's endpoint:
+
+```
+GET        /zones/{id}/bot_management               {"ai_bots_protection", "is_robots_txt_managed", "ai_bots_scope"}
+PUT/PATCH  /zones/{id}/bot_management               the fields given change, all in one write or none
+GET        /zones/{id}/bot_management/ai_crawlers   the crawlers the edge knows
+```
+
+```sh
+curl -s -X PUT $BASE/zones/$ZONE/bot_management -H "Authorization: Bearer $TOKEN" \
+  -d '{"ai_bots_protection": "block", "is_robots_txt_managed": true}'
+curl -s $BASE/zones/$ZONE/bot_management/ai_crawlers -H "Authorization: Bearer $TOKEN"
+# [{"token": "GPTBot", "operator": "OpenAI", "purpose": "training", "user_agent": true}, ...]
+```
+
+- Tokens need Zone Settings Read / Write, as for the settings themselves. `PUT` and `PATCH` both
+  change only the fields they name. Any other field of Cloudflare's bot management (`fight_mode`,
+  `enable_js`, `crawler_protection`, ...) is refused with `400` unless it is `null`: fucf has none of
+  them, and taking `fight_mode: true` without doing it would mislead. `ai_bots_protection:
+  "only_on_ad_pages"` is refused too (the edge cannot tell which pages carry ads).
+- The list (`src/edge/aibots.rs`, `AI_CRAWLERS`, from each operator's own crawler documentation):
+  GPTBot, OAI-SearchBot, ChatGPT-User (OpenAI); ClaudeBot, Claude-SearchBot, Claude-User
+  (Anthropic); Google-Extended (Google); Applebot-Extended (Apple); CCBot (Common Crawl);
+  Bytespider (ByteDance); PerplexityBot, Perplexity-User (Perplexity); meta-externalagent,
+  meta-externalfetcher (Meta); Amazonbot (Amazon); DuckAssistBot (DuckDuckGo); MistralAI-User
+  (Mistral AI). Each has a `purpose`: `training` (gathers training data), `search` (builds an AI
+  search index) or `assistant` (fetches a page a person asked an assistant about).
+  Google-Extended and Applebot-Extended are robots.txt tokens only (`"user_agent": false`): Google
+  and Apple crawl with their search crawlers and read these tokens to know what they may train on,
+  so they appear in the robots.txt entries and never block anything.
+- Matching is by User-Agent alone, the token as a whole word in any case: `GPTBot/1.2` and
+  `(compatible; gptbot)` match, `NotGPTBot`, `GPTBotX` and `GPTBot-Fake` do not. No search
+  engine's own crawler (Googlebot, Bingbot, Applebot, DuckDuckBot, ...) is on the list, and a
+  request the reputation check verified as a search engine's crawler (its User-Agent from that
+  engine's own network) is never taken for an AI crawler, even if its User-Agent names one too. The
+  operators that publish their crawlers' addresses do so as lists of real networks, which this
+  repository does not carry; load them into an [IP list](#ip-lists) and write `ip.src in $name` if
+  you want them. A crawler that sends a browser's User-Agent is not recognized.
+- `ai_bots_protection: "block"`: a request from a listed crawler in scope gets `403` (the edge's
+  block page, naming rule `ai_bots`; replaceable with the `block` custom error page) and a security
+  event of source `ai_bots` whose rule id is the crawler's token. It is checked after the custom
+  firewall rules and API Shield, before the security level, rate limits and managed rules, so a
+  firewall `skip` rule lets a crawler in (`http.user_agent contains "ChatGPT-User"`). `/robots.txt`
+  itself is never refused. Paused zones block nothing.
+- `ai_bots_scope: "training"` (fcf's own) leaves the `search` and `assistant` crawlers out of both
+  the block and the robots.txt entries; `"all"` (the default) covers every one.
+- `is_robots_txt_managed: true`: a `GET` or `HEAD` for exactly `/robots.txt` (the path as the
+  visitor sent it) is fetched through the normal pipeline (rules, cache, Worker, origin), asked of
+  the origin without `Accept-Encoding`, `Range` or validators and as a `GET`, then:
+  - a `200` gets, below the origin's bytes exactly as they came (plus a line break if the last line
+    had none, then an empty line), a block from `# BEGIN fucf managed AI crawler rules` to
+    `# END fucf managed AI crawler rules` with one `User-agent:` line for each crawler in scope and
+    `Disallow: /`. Agents the origin's file already names in a `User-agent:` line (any case, a
+    `# comment` ignored, a `/version` after the token ignored) are left out: the origin's own rules
+    for them stand, whatever they say. Line breaks follow the origin's (CRLF if its first line ends
+    with one). With nothing left to add, the origin's answer goes out as it is;
+  - a `404` or `410` becomes a `200` with the block alone;
+  - anything else (redirects, errors, a body the origin compressed anyway) goes out as it came;
+  - the answer is `text/plain; charset=utf-8` with its own `Content-Length` (a `HEAD` gets the
+    length and no body); `ETag`, `Last-Modified` and `Accept-Ranges` are dropped because the body
+    is no longer the origin's. The cache keeps the origin's file, so a change of the setting takes
+    effect at once; the edge compresses the answer for the visitor as any other.
+  - A file that would pass 500 KiB with the block in it (RFC 9309's least size crawlers read) goes
+    out unchanged.
+  This is independent of the block: robots.txt entries alone ask politely and refuse nothing.
+- Rule fields, whatever the settings: `fcf.bot.ai_crawler` (bool) is true for a request from a
+  listed crawler (never a verified search engine), and `fcf.bot.ai_crawler.purpose` is `training`,
+  `search`, `assistant` or empty. Example: a firewall rule
+  `fcf.bot.ai_crawler.purpose eq "training" and not starts_with(http.request.uri.path, "/blog/")`
+  with `block`.
 
 #### Custom error pages
 

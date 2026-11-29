@@ -1,6 +1,7 @@
 //! The edge data plane: HTTP/HTTPS listeners and the per-request pipeline
 //! (host lookup -> WAF -> worker -> cache -> origin).
 
+pub mod aibots;
 pub mod cache;
 pub mod cachekey;
 pub mod chunked;
@@ -2249,6 +2250,8 @@ impl Edge {
             (info.threat, verified_crawler) = (assessment.score as i64, assessment.verified_crawler());
         }
         info.bot_score = botscore::score(&botscore::Signals::of(&req, &info, verified_crawler));
+        // fcf.bot.ai_crawler (crate::edge::aibots): by the User-Agent, never a search engine at home
+        info.ai_crawler = aibots::detect(info.header("user-agent"), info.asn, verified_crawler);
         *seen = Some(Seen {
             zone_id: zone.zone.id.clone(),
             http3: settings.http3,
@@ -2319,6 +2322,8 @@ impl Edge {
         let mut admitted = Vec::new();
         // the Referer is another site's and the path no image by its name: the answer's type decides
         let mut hotlinked = false;
+        // the visitor's /robots.txt, answered with the AI crawler entries below the origin's (crate::edge::aibots)
+        let robots = aibots::robots_wanted(settings, zone.zone.paused, &info);
         if !zone.zone.paused {
             // cf.waf.credential_check.password_leaked, from the body held whole only
             info.password_leaked = credcheck::assess(self.leaked_passwords.get().map(|t| &**t), &settings.leaked_credential_checks, &info, &headers, &body);
@@ -2415,6 +2420,12 @@ impl Edge {
             }
         }
 
+        // the managed robots.txt needs the origin's whole file, uncompressed (a HEAD is fetched as a GET)
+        let robots_head = robots.then(|| {
+            let head = aibots::ask_whole(&mut headers, &mut info.method);
+            info.headers = header_pairs(&headers);
+            head
+        });
         // rate limits that count answers by their status need the request once the answer is there
         let counted = zone.rate_limits.iter().any(|(r, _)| !r.status_codes.is_empty()).then(|| info.clone());
         // what Scrape Shield does to the zone's pages for this visitor (crate::edge::scrape)
@@ -2453,6 +2464,9 @@ impl Edge {
             None => self.fetch(&snap, zone, Outgoing { info, headers, body, on_upgrade, grpc, refresh: false }).await?,
         };
         scrape::hotlink_answer(hotlinked, resp.headers())?;
+        if let Some(head) = robots_head {
+            resp = aibots::robots_answer(resp, settings, head).await;
+        }
         waiting::stamp(&mut resp, admitted);
         if let Some(info) = &counted {
             self.waf.answered(zone, info, resp.status().as_u16(), ray);

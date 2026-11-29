@@ -54,6 +54,9 @@ pub struct ReqInfo {
     pub password_leaked: bool,
     /// What the request's `verify` parameter proves (see crate::edge::signedurl).
     pub signed_url: crate::edge::signedurl::Outcome,
+    /// The AI crawler the User-Agent names, never a verified search engine
+    /// (see crate::edge::aibots); `None` for everything else.
+    pub ai_crawler: Option<&'static crate::edge::aibots::AiCrawler>,
 }
 
 impl ReqInfo {
@@ -97,6 +100,8 @@ enum Val {
     PasswordLeaked,
     SignedUrlValid,
     SignedUrlExpired,
+    AiCrawler,
+    AiPurpose,
     Lower(Box<Val>),
     Upper(Box<Val>),
     UrlDecode(Box<Val>),
@@ -248,7 +253,7 @@ impl Val {
     fn ty(&self) -> Ty {
         match self {
             Val::IpSrc => Ty::Ip,
-            Val::Ssl | Val::CertVerified | Val::ApiSchemaViolation | Val::ApiFallthrough | Val::PasswordLeaked | Val::SignedUrlValid | Val::SignedUrlExpired => Ty::Bool,
+            Val::Ssl | Val::CertVerified | Val::ApiSchemaViolation | Val::ApiFallthrough | Val::PasswordLeaked | Val::SignedUrlValid | Val::SignedUrlExpired | Val::AiCrawler => Ty::Bool,
             Val::StartsWith(..) | Val::EndsWith(..) => Ty::Bool,
             Val::Len(_) | Val::Asn | Val::Threat | Val::BotScore => Ty::Int,
             _ => Ty::Str,
@@ -430,6 +435,8 @@ impl Parser<'_> {
             "cf.waf.credential_check.password_leaked" => Val::PasswordLeaked,
             "fcf.signed_url.valid" => Val::SignedUrlValid,
             "fcf.signed_url.expired" => Val::SignedUrlExpired,
+            "fcf.bot.ai_crawler" => Val::AiCrawler,
+            "fcf.bot.ai_crawler.purpose" => Val::AiPurpose,
             _ => return Err(format!("unknown field '{word}'")),
         })
     }
@@ -517,6 +524,8 @@ impl Val {
             Val::PasswordLeaked => V::B(r.password_leaked),
             Val::SignedUrlValid => V::B(r.signed_url.valid),
             Val::SignedUrlExpired => V::B(r.signed_url.expired),
+            Val::AiCrawler => V::B(r.ai_crawler.is_some()),
+            Val::AiPurpose => V::S(Cow::Borrowed(r.ai_crawler.map(|c| c.purpose.name()).unwrap_or(""))),
             Val::Lower(v) => V::S(Cow::Owned(s(v).to_lowercase())),
             Val::Upper(v) => V::S(Cow::Owned(s(v).to_uppercase())),
             Val::UrlDecode(v) => V::S(Cow::Owned(url_decode(&s(v)))),
@@ -770,6 +779,26 @@ mod tests {
         assert!(!at(r#"not fcf.signed_url.valid and starts_with(http.request.uri.path, "/Admin")"#, true, false));
         assert_eq!(req().signed_url, Outcome::default(), "a request nobody checked is not signed");
         for bad in ["fcf.signed_url.valid eq true", "fcf.signed_url.expired contains \"x\"", "fcf.signed_url", "fcf.signed_url.key"] {
+            assert!(Expr::parse(bad).is_err(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn the_ai_crawler_fields_say_whether_and_why_an_ai_crawler_asked() {
+        let at = |src: &str, ua: &str| {
+            let e = Expr::parse(src).unwrap_or_else(|err| panic!("{src}: {err}"));
+            e.matches(&ReqInfo { ai_crawler: crate::edge::aibots::detect(ua, 0, false), ..req() })
+        };
+        assert!(at("fcf.bot.ai_crawler", "Mozilla/5.0 (compatible; GPTBot/1.2)"));
+        assert!(!at("fcf.bot.ai_crawler", "Mozilla/5.0 (compatible; Googlebot/2.1)"));
+        assert!(at("not fcf.bot.ai_crawler", "Mozilla/5.0"));
+        assert!(at(r#"fcf.bot.ai_crawler.purpose eq "training""#, "CCBot/2.0"));
+        assert!(at(r#"fcf.bot.ai_crawler.purpose eq "assistant""#, "ChatGPT-User/1.0"));
+        assert!(at(r#"fcf.bot.ai_crawler.purpose in {"search" "assistant"}"#, "PerplexityBot/1.0"));
+        assert!(at(r#"fcf.bot.ai_crawler.purpose eq """#, "Mozilla/5.0"));
+        assert!(at(r#"fcf.bot.ai_crawler and not starts_with(http.request.uri.path, "/blog/")"#, "ClaudeBot/1.0"));
+        assert!(req().ai_crawler.is_none(), "a request nobody looked at is no crawler");
+        for bad in ["fcf.bot.ai_crawler eq true", "fcf.bot.ai_crawler contains \"x\"", "fcf.bot", "fcf.bot.ai_crawlers", "fcf.bot.ai_crawler.purpose", "fcf.bot.ai_crawler.purpose lt 3"] {
             assert!(Expr::parse(bad).is_err(), "{bad} should fail");
         }
     }

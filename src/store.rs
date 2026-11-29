@@ -1830,6 +1830,14 @@ impl Store {
             .await
     }
 
+    /// Several settings in one write: all of them, or (one value wrong or
+    /// unknown) none. For endpoints that set related settings together,
+    /// such as crate::edge::aibots's bot management.
+    pub async fn update_settings_async(&self, zone_id: &str, changes: Vec<(String, serde_json::Value)>) -> Result<Zone, StoreError> {
+        let z = zone_id.to_string();
+        self.mutate_async(move |d, clock, sync_node| apply_update_settings(d, clock, sync_node, &z, changes)).await
+    }
+
     // ---- worker scripts ----
 
     pub fn list_workers(&self) -> Vec<WorkerScript> {
@@ -2555,20 +2563,33 @@ fn apply_update_setting(
     name: &str,
     value: serde_json::Value,
 ) -> Result<Zone, StoreError> {
+    apply_update_settings(d, clock, sync_node, zone_id, vec![(name.to_string(), value)])
+}
+
+fn apply_update_settings(
+    d: &mut Data,
+    clock: &HlcClock,
+    sync_node: &str,
+    zone_id: &str,
+    changes: Vec<(String, serde_json::Value)>,
+) -> Result<Zone, StoreError> {
     use serde_json::Value;
     let (settings, ts) = {
         let z = d.zones.iter_mut().find(|z| z.id == zone_id).ok_or(StoreError::ZoneNotFound)?;
         let Ok(Value::Object(mut obj)) = serde_json::to_value(&z.settings) else {
             return invalid("settings unavailable");
         };
-        let Some(slot) = obj.get_mut(name) else { return invalid(format!("unknown setting '{name}'")) };
-        *slot = match (slot.is_boolean(), value.as_str()) {
-            (true, Some("on")) => Value::Bool(true),
-            (true, Some("off")) => Value::Bool(false),
-            _ => value,
-        };
+        let names: Vec<String> = changes.iter().map(|(name, _)| name.clone()).collect();
+        for (name, value) in changes {
+            let Some(slot) = obj.get_mut(&name) else { return invalid(format!("unknown setting '{name}'")) };
+            *slot = match (slot.is_boolean(), value.as_str()) {
+                (true, Some("on")) => Value::Bool(true),
+                (true, Some("off")) => Value::Bool(false),
+                _ => value,
+            };
+        }
         let settings: Settings = serde_json::from_value(Value::Object(obj))
-            .map_err(|e| StoreError::Invalid(format!("invalid value for '{name}': {e}")))?;
+            .map_err(|e| StoreError::Invalid(format!("invalid value for '{}': {e}", names.join("', '"))))?;
         settings.validate()?;
         (settings, now())
     };

@@ -43,8 +43,9 @@ const HOSTING: &[&str] = &[
 ];
 
 /// Crawlers let through when they come from their own network: (user agent
-/// word, ASNs).
-const CRAWLERS: &[(&str, &[i64])] = &[
+/// word, ASNs). Also what crate::edge::aibots takes for a search engine at
+/// home, which it never blocks.
+pub(crate) const CRAWLERS: &[(&str, &[i64])] = &[
     ("googlebot", &[15169, 396982]),
     ("google-inspectiontool", &[15169]),
     ("bingbot", &[8075]),

@@ -138,6 +138,20 @@ async fn origin(hits: Arc<AtomicUsize>, name: &'static str) -> u16 {
             let h_inm = req.headers().get("if-none-match").and_then(|v| v.to_str().ok()).map(String::from);
             let (h_range, h_if_range) = (req.headers().get("range").and_then(|v| v.to_str().ok()).map(String::from), req.headers().get("if-range").and_then(|v| v.to_str().ok()).map(String::from));
             let h_ae = req.headers().get("accept-encoding").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            if req.uri().path() == "/robots.txt" {
+                // a CRLF file that already has a group for GPTBot; none at all for www (404)
+                use axum::response::IntoResponse;
+                if req.headers().get("host").is_some_and(|h| h.as_bytes().starts_with(b"www.")) {
+                    return (axum::http::StatusCode::NOT_FOUND, "no robots here").into_response();
+                }
+                let file = format!(
+                    "# origin robots ae={h_ae} range={} inm={} method={}\r\nUser-agent: *\r\nDisallow: /private\r\n\r\nUser-agent: GPTBot\r\nAllow: /\r\n",
+                    h_range.as_deref().unwrap_or("-"),
+                    h_inm.as_deref().unwrap_or("-"),
+                    req.method(),
+                );
+                return ([("content-type", "text/plain"), ("cache-control", "public, max-age=60"), ("etag", "\"r1\"")], file).into_response();
+            }
             let (path, line) = {
             let h = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
             let path = req.uri().path().to_string();
@@ -3630,4 +3644,120 @@ async fn signed_urls_open_their_paths_for_their_time_and_never_reach_the_origin_
     for (what, text) in [("request log", &log), ("security events", &events), ("tracing", &traced)] {
         assert!(!text.contains(SECRET) && !text.contains(other), "a secret is in the {what}");
     }
+}
+
+const GPTBOT: &str = "User-Agent: Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.example/gptbot)\r\n";
+
+#[tokio::test]
+async fn ai_crawlers_are_refused_when_the_zone_blocks_them_and_search_engines_never_are() {
+    let env = setup().await;
+    let ua = |s: &str| format!("User-Agent: {s}\r\n");
+    assert_eq!(send(&env, "GET", "example.com", "/page", GPTBOT, "").await.status, 200, "off by default");
+    env.store.update_setting(&env.zone, "ai_bots_protection", json!("block")).unwrap();
+
+    let r = send(&env, "GET", "example.com", "/page", GPTBOT, "").await;
+    assert_eq!(r.status, 403, "{}", r.head);
+    assert!(r.body.contains("ai_bots"), "the block page names the rule: {}", r.body);
+    let events = env.edge.waf.events(&env.zone, 100);
+    let event = events.iter().find(|e| e.source == "ai_bots").expect("a security event");
+    assert_eq!((event.rule_id.as_str(), event.action.as_str()), ("GPTBot", "block"));
+    assert!(event.description.contains("OpenAI") && event.description.contains("training"), "{}", event.description);
+    for crawler in ["ChatGPT-User/1.0", "meta-externalagent/1.1", "Mozilla/5.0 (compatible; ClaudeBot/1.0; +claudebot@anthropic.example)", "CCBOT/2.0"] {
+        assert_eq!(send(&env, "GET", "example.com", "/page", &ua(crawler), "").await.status, 403, "{crawler}");
+    }
+    for visitor in [
+        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.example/bot.html)",
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; bingbot/2.0; +http://www.bing.example/bingbot.htm) Chrome/116.0.1938.76 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.1.1 Safari/605.1.15 (Applebot/0.1)",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "NotGPTBot/1.0",
+        "Google-Extended",
+    ] {
+        assert_eq!(send(&env, "GET", "example.com", "/page", &ua(visitor), "").await.status, 200, "{visitor}");
+    }
+    assert_eq!(send(&env, "GET", "example.com", "/page", "", "").await.status, 200, "no User-Agent at all");
+    // the rules themselves are always readable
+    assert_eq!(send(&env, "GET", "example.com", "/robots.txt", GPTBOT, "").await.status, 200);
+
+    // only the training crawlers
+    env.store.update_setting(&env.zone, "ai_bots_scope", json!("training")).unwrap();
+    assert_eq!(send(&env, "GET", "example.com", "/page", GPTBOT, "").await.status, 403);
+    assert_eq!(send(&env, "GET", "example.com", "/page", &ua("ChatGPT-User/1.0"), "").await.status, 200);
+    assert_eq!(send(&env, "GET", "example.com", "/page", &ua("PerplexityBot/1.0"), "").await.status, 200);
+
+    // a skip rule lets one in; the zone's own rule can use the fields with the block off
+    let fw = |v| env.store.save_item::<FirewallRule>(&env.zone, None, v, true).unwrap();
+    fw(json!({ "expression": "http.user_agent contains \"GPTBot\" and starts_with(http.request.uri.path, \"/open/\")", "action": "skip" }));
+    assert_eq!(send(&env, "GET", "example.com", "/open/a", GPTBOT, "").await.status, 200);
+    assert_eq!(send(&env, "GET", "example.com", "/closed/a", GPTBOT, "").await.status, 403);
+    env.store.update_setting(&env.zone, "ai_bots_protection", json!("disabled")).unwrap();
+    fw(json!({ "expression": "fcf.bot.ai_crawler.purpose eq \"assistant\"", "action": "block" }));
+    assert_eq!(send(&env, "GET", "example.com", "/page", &ua("ChatGPT-User/1.0"), "").await.status, 403);
+    assert_eq!(send(&env, "GET", "example.com", "/page", GPTBOT, "").await.status, 200);
+}
+
+/// A body as the edge sent it, gunzipped if it came compressed.
+fn plain(r: &Reply, body: Vec<u8>) -> String {
+    let body = match r.header("content-encoding") {
+        Some("gzip") => {
+            use std::io::Read;
+            let mut out = Vec::new();
+            flate2::read::GzDecoder::new(&body[..]).read_to_end(&mut out).unwrap();
+            out
+        }
+        None => body,
+        Some(other) => panic!("unexpected coding {other}"),
+    };
+    String::from_utf8(body).unwrap()
+}
+
+#[tokio::test]
+async fn the_managed_robots_txt_keeps_the_origins_file_and_adds_the_ai_crawlers_below_it() {
+    let env = setup().await;
+    let origin_file = |text: &str| text.split("\r\n\r\n# BEGIN").next().unwrap().to_string();
+    let r = send(&env, "GET", "example.com", "/robots.txt", "Accept-Encoding: br\r\n", "").await;
+    assert!(r.status == 200 && r.body.contains("ae=br") && !r.body.contains("# BEGIN"), "off by default: {}", r.body);
+    assert_eq!(get(&env, "www.example.com", "/robots.txt").await.status, 404);
+    env.store.update_setting(&env.zone, "is_robots_txt_managed", json!(true)).unwrap();
+    env.edge.cache.purge_zone(&env.zone);
+
+    // what the visitor asks of compression, ranges and validators does not reach the origin
+    let asks = "Accept-Encoding: gzip\r\nRange: bytes=0-9\r\nIf-None-Match: \"r1\"\r\n";
+    let (r, body) = fetch(&env, "GET", "example.com", "/robots.txt", asks).await;
+    assert_eq!((r.status, r.header("fcf-cache-status")), (200, Some("MISS")), "{}", r.head);
+    let text = plain(&r, body);
+    let origin = origin_file(&text);
+    assert_eq!(origin, "# origin robots ae= range=- inm=- method=GET\r\nUser-agent: *\r\nDisallow: /private\r\n\r\nUser-agent: GPTBot\r\nAllow: /");
+    let block = &text[origin.len()..];
+    assert!(block.starts_with("\r\n\r\n# BEGIN fucf managed AI crawler rules\r\n") && block.ends_with("# END fucf managed AI crawler rules\r\n"), "{block:?}");
+    assert!(block.contains("User-agent: ClaudeBot\r\n") && !block.contains("User-agent: GPTBot"), "the origin's own group for GPTBot stays the only one: {block:?}");
+    assert_eq!(r.header("content-type"), Some("text/plain; charset=utf-8"));
+    assert!(r.header("etag").is_none(), "{}", r.head);
+
+    // from the cache, merged the same way; a HEAD tells the length of the GET
+    let (r, body) = fetch(&env, "GET", "example.com", "/robots.txt", "").await;
+    assert_eq!(r.header("fcf-cache-status"), Some("HIT"), "{}", r.head);
+    let hit = plain(&r, body);
+    assert_eq!(hit, text);
+    assert_eq!(r.header("content-length"), Some(hit.len().to_string().as_str()));
+    let (r, empty) = fetch(&env, "HEAD", "example.com", "/robots.txt", "").await;
+    assert_eq!((r.status, r.header("content-length")), (200, Some(hit.len().to_string().as_str())), "{}", r.head);
+    assert!(empty.is_empty());
+
+    // an origin with no file gets one; a POST and other paths are the origin's
+    let (r, body) = fetch(&env, "GET", "www.example.com", "/robots.txt", "").await;
+    assert_eq!(r.status, 200, "{}", r.head);
+    let made = plain(&r, body);
+    assert!(made.starts_with("# BEGIN fucf managed AI crawler rules\n") && made.contains("User-agent: GPTBot\n") && made.contains("Disallow: /\n"), "{made}");
+    assert!(!made.contains("no robots here"));
+    assert!(!send(&env, "POST", "example.com", "/robots.txt", "", "").await.body.contains("# BEGIN"));
+    assert!(!get(&env, "example.com", "/robots.txt.bak").await.body.contains("# BEGIN"));
+
+    // only the training crawlers, then off: the origin's file as it is
+    env.store.update_setting(&env.zone, "ai_bots_scope", json!("training")).unwrap();
+    let r = get(&env, "www.example.com", "/robots.txt").await;
+    assert!(r.body.contains("User-agent: CCBot\n") && !r.body.contains("ChatGPT-User"), "{}", r.body);
+    env.store.update_setting(&env.zone, "is_robots_txt_managed", json!(false)).unwrap();
+    assert_eq!(get(&env, "www.example.com", "/robots.txt").await.status, 404);
+    assert!(!get(&env, "example.com", "/robots.txt").await.body.contains("# BEGIN"));
 }

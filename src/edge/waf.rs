@@ -25,7 +25,7 @@ pub struct Event {
     pub ray_id: String,
     pub occurred_at: String,
     pub zone_id: String,
-    /// `firewall`, `ratelimit`, `managed` or `security_level`.
+    /// `firewall`, `api_shield`, `ai_bots`, `ratelimit`, `managed` or `security_level`.
     pub source: String,
     pub rule_id: String,
     pub description: String,
@@ -596,6 +596,14 @@ impl Waf {
             if action == "block" {
                 return Verdict::Block { rule_id: rule_id.to_string() };
             }
+        }
+
+        // 1c. AI crawlers (crate::edge::aibots), when the zone blocks them; a
+        // `skip` rule above lets one in
+        if let Some(crawler) = super::aibots::mitigation(&zone.zone.settings, info) {
+            let what = format!("AI crawler {} ({}, {})", crawler.token, crawler.operator, crawler.purpose.name());
+            self.log(zone, info, ray, "ai_bots", (crawler.token, &what), "block");
+            return Verdict::Block { rule_id: "ai_bots".to_string() };
         }
 
         // 2. the security level: by the threat score of the visitor's address

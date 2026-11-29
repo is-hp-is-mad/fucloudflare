@@ -280,7 +280,7 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 缓存的第三层：磁盘层淘汰的对象写到一个持久目录（可以是另一块盘），命中时回填到上层。
 - 有总大小上限和最长保存期；清除要同样覆盖这一层（含 N6 的分片）。测试：淘汰后从这一层命中、清除、上限。
 
-### [ ] T23 AI 爬虫控制
+### [x] T23 AI 爬虫控制
 
 - 区域开关：拦截已知 AI 爬虫（按 UA 和已验证爬虫的网络，名单放在代码里一处，写清来源和更新方法）；可选地只给它们回 `robots.txt` 规定。
 - 托管 `robots.txt`：开启时在源站的 `robots.txt` 后面追加 AI 爬虫的禁止条目（源站没有就生成一份）。
@@ -484,6 +484,13 @@ fucf 是自托管的 Cloudflare 式边缘平台（Rust，单一二进制，见 `
 - 证书：区域里没有证书包或上传的证书覆盖这个名字时，在同一次修改里自动申请一个只含这个名字的证书包（`validation_method: auto`），`WorkerDomain.cert_pack_id` 记下它，解绑时只删它。只有完全托管的区域会自动申请（DNS-01）；部分托管的区域不申请，`cert_note` 说明原因。域名视图新增 `cert_status`（pending/active/failed/custom/none）和 `cert_auto`。
 - 面板 Workers 页加了"上传文件"（wrangler 形状的 multipart）和"自定义域名"卡片；脚本上限 1 MiB（store 原有），请求体 2 MiB（超过回 413）；附带模块仍照 N12 只收一个模块，多了回 400。
 - 拿不准：证书包没有数量上限，名字多时会撞 CA 的频率限制，建议用 `*.区域`；令牌不需要额外的 SSL 写权限（与 Cloudflare 一致）；旧节点不认识记录保护，滚动升级时可能删掉自动记录，重新绑定即可恢复；同时在两台节点绑定同一个名字可能留下多余记录。
+
+### T23
+
+- 新文件 `src/edge/aibots.rs`：名单 `AI_CRAWLERS` 只在这一处（名字、运营方、用途 training/search/assistant、是否出现在 UA 里，注释写来源和更新方法）；Google-Extended、Applebot-Extended 只写进 robots.txt，不拦截。按 UA 整词、不分大小写匹配；IP 纯净度检查认定的"从自家网络来的搜索引擎爬虫"永远不算 AI 爬虫，字节跳动网络里的 Bytespider 照拦。
+- 区域设置 `ai_bots_protection`（disabled/block）、`ai_bots_scope`（all/training，自有）、`is_robots_txt_managed`；接口 `/zones/{id}/bot_management`（GET/PUT/PATCH，一次写入）和 `/bot_management/ai_crawlers`，令牌用 Zone Settings。拦截在 WAF 里自定义规则和 API Shield 之后（`skip` 可放行），403 + 安全事件 `ai_bots`，`/robots.txt` 不拦；规则字段 `fcf.bot.ai_crawler`、`fcf.bot.ai_crawler.purpose`。
+- 托管 robots.txt：照常走缓存和回源（去掉压缩、Range、条件头，HEAD 按 GET 取），源站内容一字节不改放前面，追加带起止标记的一段，源站已写的爬虫不重复、换行跟源站，404/410 生成一份，超过 500 KiB 原样发。
+- 没做：真实 IP 段（公开仓库只能用示例地址，建议把各家公布的网段导入 IP 列表再写规则）、`cf.verified_bot_category`；Cloudflare 是把自己的段放在源站内容前面，这里照任务写在后面；名单要有人对照各家文档的最新版再核一遍。
 
 ## 5. 部署（通过 Komari）
 
