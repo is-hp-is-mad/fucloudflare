@@ -2058,7 +2058,10 @@ function applyFilters() {
     document.querySelectorAll(`#${id} tbody tr`).forEach(tr => { tr.hidden = !!q && !tr.textContent.toLowerCase().includes(q); });
   }
 }
-async function render() {
+async function render(opts) {
+  // quiet: the background refresh of live pages. No loading bar, and the new page replaces the old
+  // one only between two scrolls, keeping where the reader is (see swapQuietly).
+  const quiet = !!(opts && opts.quiet);
   const qs = new URLSearchParams(location.search);
   // "#/?oauth_handoff=1": the callback's parameters are after the "?" inside the fragment
   const h = location.hash.replace(/^#/, ""), hq = h.indexOf("?");
@@ -2082,7 +2085,7 @@ async function render() {
   if (!token) return renderAuth(app);
   const my = ++seq;
   S = parseHash();
-  busy(true);
+  if (!quiet) busy(true);
   try {
     me = await api("GET", "/account");
     if (my !== seq) return;
@@ -2092,13 +2095,86 @@ async function render() {
     if (NAV.some(n => n[0] === S.view && n[3] && n[3] !== me.role)) S = { view: "zones" };
     const v = await VIEWS[S.view]();
     if (my !== seq) return;
-    app.innerHTML = shell(v);
+    const html = shell(v);
+    if (quiet) {
+      if (!(await settled(my))) return;
+      if (html !== lastHtml) swapQuietly(app, html);
+    } else app.innerHTML = html;
+    lastHtml = html;
     applyFilters();
     lastRender = Date.now();
   } catch (e) {
     if (my !== seq || !token) return;
+    if (quiet) return; // a background refresh that failed leaves the page as it was; the next one tries again
     app.innerHTML = shell({ title: "加载失败", body: `<div class="errbox"><span class="code">出错了</span><h2>这一页没能加载出来</h2><p>${esc(e.message)}</p><div class="acts"><button class="pri" data-act="retry">重试</button><a class="btn" href="#/zones">返回账户主页</a></div></div>` });
   } finally { if (my === seq) busy(false); }
+}
+// The last page written into #app, so that a background refresh that brings nothing new touches nothing.
+let lastHtml = "";
+// When the reader last scrolled or touched the screen; a quiet refresh waits until that has calmed down,
+// because replacing the page under a moving finger stops a fling and can throw the page back.
+let lastMove = 0, touching = 0;
+addEventListener("scroll", () => { lastMove = Date.now(); }, { passive: true, capture: true });
+addEventListener("wheel", () => { lastMove = Date.now(); }, { passive: true });
+addEventListener("touchstart", () => { touching++; lastMove = Date.now(); }, { passive: true });
+addEventListener("touchend", () => { touching = Math.max(0, touching - 1); lastMove = Date.now(); }, { passive: true });
+addEventListener("touchcancel", () => { touching = 0; lastMove = Date.now(); }, { passive: true });
+// Wait (up to 10 s) until nobody has scrolled or touched for 700 ms. False when another render took over
+// meanwhile, or the reader kept moving the whole time: then this refresh is dropped and the next one tries.
+async function settled(my) {
+  const until = Date.now() + 10000;
+  while (touching || Date.now() - lastMove < 700) {
+    if (Date.now() > until) return false;
+    await new Promise(r => setTimeout(r, 150));
+    if (my !== seq) return false;
+  }
+  return my === seq;
+}
+// A short address of an element inside root, for finding "the same" element in the new page:
+// its id when it has one, otherwise the tag and position under the nearest ancestor with an id.
+function elPath(el, root) {
+  const parts = [];
+  for (let n = el; n && n !== root; n = n.parentElement) {
+    if (n.id) { parts.unshift("#" + n.id); break; }
+    const p = n.parentElement;
+    parts.unshift(n.tagName + ":" + (p ? Array.prototype.indexOf.call(p.children, n) : 0));
+  }
+  return parts.join(">");
+}
+function byPath(root, path) {
+  let n = root;
+  for (const part of path.split(">")) {
+    if (!n) return null;
+    if (part[0] === "#") { n = document.getElementById(part.slice(1)); if (n && !root.contains(n)) return null; continue; }
+    const [tag, i] = part.split(":");
+    const c = n.children[+i];
+    n = c && c.tagName === tag ? c : null;
+  }
+  return n;
+}
+// Replace the page and put back what the reader had: where the window and every scrolled box
+// (sidebar, wide tables) were, which <details> were open, and the focused field with its caret.
+function swapQuietly(app, html) {
+  const scrolled = [], open = [];
+  app.querySelectorAll("*").forEach(el => {
+    if (el.scrollTop || el.scrollLeft) scrolled.push([elPath(el, app), el.scrollTop, el.scrollLeft]);
+  });
+  app.querySelectorAll("details").forEach(d => open.push([elPath(d, app), d.open]));
+  const f = document.activeElement, fp = f && f !== document.body && app.contains(f) ? elPath(f, app) : "";
+  const sel = f && typeof f.selectionStart === "number" ? [f.selectionStart, f.selectionEnd] : null;
+  // read the window's position at the last moment: the reader may have scrolled while the data loaded
+  const x = window.scrollX, y = window.scrollY;
+  app.innerHTML = html;
+  for (const [p, open_] of open) { const d = byPath(app, p); if (d && d.tagName === "DETAILS") d.open = open_; }
+  for (const [p, top, left] of scrolled) { const el = byPath(app, p); if (el) { el.scrollTop = top; el.scrollLeft = left; } }
+  window.scrollTo(x, y);
+  if (fp) {
+    const el = byPath(app, fp);
+    if (el && el.focus) {
+      el.focus({ preventScroll: true });
+      if (sel && typeof el.setSelectionRange === "function") try { el.setSelectionRange(sel[0], sel[1]); } catch {}
+    }
+  }
 }
 
 // -------------------------------------------------------------- actions ----
@@ -3049,16 +3125,15 @@ document.addEventListener("drop", e => {
 // Pages showing live numbers refresh by themselves, unless that would get in the way.
 function autoOn() { try { return localStorage.getItem("fucf_autorefresh") !== "0"; } catch { return true; } }
 function AUTO_VIEWS(s) { return s && (s.view === "overview" || s.view === "fleet" || (s.view === "zone" && (s.tab === "overview" || s.tab === "analytics"))); }
-let lastRender = Date.now();
+let lastRender = Date.now(), refreshing = false;
 setInterval(async () => {
-  if (!token || !autoOn() || !AUTO_VIEWS(S) || document.hidden || Date.now() - lastRender < 25000) return;
+  if (refreshing || !token || !autoOn() || !AUTO_VIEWS(S) || document.hidden || Date.now() - lastRender < 25000) return;
   if (document.getElementById("modal").innerHTML.trim()) return; // a form or dialog is open
   const f = document.activeElement;
   if (f && /^(INPUT|SELECT|TEXTAREA)$/.test(f.tagName) && f.id !== "zsw") return;
   if (String(window.getSelection() || "")) return; // someone is copying something
-  const y = window.scrollY;
-  await render();
-  window.scrollTo(0, y);
+  refreshing = true;
+  try { await render({ quiet: true }); } finally { refreshing = false; }
 }, 5000);
 window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); });
 render();
