@@ -187,6 +187,38 @@ pub fn group(id: &str) -> Option<&'static Group> {
     GROUPS.iter().find(|g| g.id == id)
 }
 
+/// Does a request with this method change something, as far as the
+/// permission groups go (a write group is needed)?
+pub fn writes(method: &str, path: &str) -> bool {
+    // an Analytics Engine query is a read sent as a POST, as at Cloudflare
+    let read_by_post = method == "POST" && path.trim_matches('/') == "analytics_engine/sql";
+    !matches!(method, "GET" | "HEAD") && !read_by_post
+}
+
+impl Group {
+    /// The resource kind the group is given on: `com.cloudflare.api.account.zone`,
+    /// `com.cloudflare.api.account` or `com.cloudflare.api.user`.
+    pub fn scope(&self) -> &'static str {
+        self.area.scope().key()
+    }
+}
+
+/// The permission group a token needs for a request: the write group of
+/// the request's area for a write, its read group for a read (a write
+/// group includes reading). `None` for what any token may do and for what
+/// no token may do (see [`need`]).
+pub fn needed_group(method: &str, path: &str) -> Option<&'static Group> {
+    let area = match need(path) {
+        Need::Open | Need::Closed => return None,
+        // listing zones needs nothing: the list holds the zones the token names
+        Need::Zone(Area::Zone, None) if !writes(method, path) => return None,
+        Need::Zone(area, _) | Need::Account(area) | Need::User(area) => area,
+    };
+    let write = writes(method, path);
+    // an area with a single group (Cache Purge) has it for either
+    GROUPS.iter().find(|g| g.area == area && g.write == write).or_else(|| GROUPS.iter().find(|g| g.area == area))
+}
+
 /// `/user/tokens/permission_groups`.
 pub fn groups_json() -> Vec<Value> {
     GROUPS
@@ -212,6 +244,9 @@ pub fn need(path: &str) -> Need {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     match segs.as_slice() {
         ["user"] | ["user", "tokens", "verify"] | ["accounts"] | ["accounts", _] => Need::Open,
+        // the route list, and the MCP endpoint, whose every tool call is an
+        // API request of its own that is checked as that request
+        ["api_catalogue"] | ["mcp"] => Need::Open,
         ["user", "tokens", ..] => Need::User(Area::Tokens),
         ["zones"] => Need::Zone(Area::Zone, None),
         ["zones", z] => Need::Zone(Area::Zone, Some(z.to_string())),
@@ -445,9 +480,7 @@ impl Grant {
 
     /// May the token make this request (the owner's role is checked besides)?
     pub fn allows(&self, method: &str, path: &str, user_id: &str) -> bool {
-        // an Analytics Engine query is a read sent as a POST, as at Cloudflare
-        let read_by_post = method == "POST" && path.trim_matches('/') == "analytics_engine/sql";
-        let write = !matches!(method, "GET" | "HEAD") && !read_by_post;
+        let write = writes(method, path);
         match need(path) {
             Need::Open => true,
             Need::Closed => false,

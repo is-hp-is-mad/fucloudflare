@@ -17,6 +17,165 @@ like `GET $BASE/zones?name=example.com`), for every method, and is checked as th
 does not depend on the slash. The one exception is Workers KV, where a key is part of the path
 (`.../values/{key}`) and may itself end in `/`.
 
+## For agents
+
+What a program, or an AI agent, needs to use this API without a person reading along:
+
+- Base URL: `https://panel.example.com/client/v4` (on a node itself, `http://127.0.0.1:8787/client/v4`).
+  Bodies and answers are JSON (`Content-Type: application/json`) unless a route says otherwise
+  (a Worker's source, a KV value, a BIND zone file).
+- Authentication: `Authorization: Bearer <API token>`. Give an agent a token of its own with only the
+  permission groups it needs (see [API tokens](#api-tokens)); it can never do more than its owner's
+  panel role either. The Global API Key headers and panel sessions work too.
+- Envelope: every answer is `{"success": true|false, "errors": [{"code", "message"}], "messages": [...],
+  "result": ...}`. `success` and the HTTP status agree.
+- Pagination: lists take `page` (from 1) and `per_page` (1 to 5000) and answer
+  `"result_info": {"page", "per_page", "count", "total_count", "total_pages"}`. The KV key list and the
+  request log page with a `cursor` instead (their sections say how).
+- What each route needs: `GET /api_catalogue` (below) gives, for every route, the token permission
+  group, the lowest panel role and the section of this document that describes it. The tests of the
+  server check that the catalogue, the router and this document name the same routes.
+- Idempotency: `GET` only reads. `PUT`, `PATCH` and `DELETE` can be repeated with the same outcome (a
+  second `DELETE` answers 404). A `POST` that creates makes one more object each time it is sent: after
+  a timeout, list before you send it again. There is no `Idempotency-Key` header. `POST`s that are
+  actions (`purge_cache`, a D1 query, an Analytics Engine query) do what they say each time.
+- Changes reach every node through replication within seconds. An accelerate node answers every write
+  with 409 (code 1003): make changes on a peer.
+
+Errors (HTTP status, `errors[].code`):
+
+| Status | Code | Means |
+| --- | --- | --- |
+| 400 | 1004 | the body or a parameter does not check out; the message names the field |
+| 401 | 10000 | no credentials, or not valid ones |
+| 403 | 9109 | the API token's policies do not allow this route (or this zone) |
+| 403 | 2010 | the panel role does not allow it (viewers only read; some things are the administrators') |
+| 403 | 2016 | the user must change their password first |
+| 404 | 1001 | no such zone, or not one you may see |
+| 404 | 1002, 81044 | no such object, no such DNS record |
+| 404 | 7000, 7003 | no such route; an account id that is not this panel's |
+| 409 | 1003 | this node is read-only (accelerate) |
+| 409 | 81057 | a conflict, such as a name already taken |
+| 413 | | the body is too large for the route |
+| 429 | 2002 | too many attempts: wait a minute |
+| 500 | 1000 | the change could not be saved |
+
+```
+GET    /api_catalogue                     every route: method, path, permission, summary and section; ?method=, ?search=
+                                          (words found in the path, summary or section), page, per_page; any valid token
+POST   /mcp                               the MCP endpoint (below); any valid token, each tool call checked as itself
+GET    /mcp  DELETE                       405 (Allow: POST): no event stream, no sessions
+```
+
+```sh
+curl -s "$BASE/api_catalogue?search=dns+records&method=POST" -H "Authorization: Bearer $TOKEN"
+# {"success":true,"result":[{"method":"POST","path":"/client/v4/zones/{zone_id}/dns_records",
+#   "summary":"Create a DNS record",
+#   "permission":{"credentials":"token","token":"DNS Write","role":"editor","scope":"com.cloudflare.api.account.zone"},
+#   "section":"Zones and DNS records","doc":"fucf://docs/api.md#zones-and-dns-records"}, ...],"result_info":{...}}
+```
+
+`permission.credentials` is `token` (tokens, keys and sessions), `session` (a panel session only:
+`token` is then `null`) or `none` (signing in). `role` is the lowest panel role that may make the
+request, `scope` the kind of resource a token's policy has to name. `doc` is the section of this
+document, as the MCP resource names it (the part after `#` is the heading's anchor here).
+
+### MCP
+
+`POST /client/v4/mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server built into
+every node: the Streamable HTTP transport, protocol version `2025-06-18` (`2025-03-26` is agreed to
+when a client asks for it), answering each POST with one JSON body (no event stream). It takes the
+same credentials as the rest of the API, and a request without them gets the API's own 401.
+
+- Methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`
+  (and `resources/templates/list`, empty). Notifications (`notifications/initialized`, ...) and
+  responses are answered `202` with no body. Batches (2025-03-26) of up to 32 messages are taken.
+- `Mcp-Session-Id` is neither given nor needed: every request stands alone. An
+  `MCP-Protocol-Version` header naming a version not spoken is a 400.
+- A body that is not JSON is a 400 with JSON-RPC error `-32700`; a message that is not JSON-RPC 2.0
+  (no `"jsonrpc": "2.0"`, an `id` that is not a string or an integer, no method) a 400 with
+  `-32600`; an unknown method `-32601`; an unknown tool or malformed params `-32602`; an unknown
+  resource `-32002`. A message is at most 4 MiB (413).
+- `Origin`: a request a browser sends must come from the panel's own host (`--panel-host`) or from
+  the node itself (`localhost`, `127.0.0.1`, `[::1]`); any other is refused with 403, so a page whose
+  name was pointed at a node (DNS rebinding) cannot use it. Programs send no `Origin`.
+
+A tool call is one API request, made through the API's own router with the caller's credentials: the
+token's policies, the panel role, who owns the zone and every check of the body apply exactly as to a
+request from outside, and nothing can be done through MCP that the same token cannot do directly.
+The answer becomes a tool result of two text parts: a one-line summary (status, how many items, which
+page of how many) and the API's `result` as JSON (text as it is, such as a Worker's source; base64
+for bytes that are not UTF-8). A refusal or failure is a result with `"isError": true`, carrying the
+HTTP status and the API's `errors` (codes as above), not a JSON-RPC error. Results longer than 48 KiB
+are cut, and the summary says so and how to ask for less. Arguments that do not fit the tool's schema
+come back the same way, so the agent can correct them.
+
+| Tool | Request | Hints |
+| --- | --- | --- |
+| `fucf_zones_list` | `GET /zones` (name, status, page, per_page) | read-only |
+| `fucf_zone_get` | `GET /zones/{zone_id}` | read-only |
+| `fucf_dns_records_list` | `GET /zones/{zone_id}/dns_records` (type, name, content, proxied, search, params, page, per_page) | read-only |
+| `fucf_dns_record_create` | `POST /zones/{zone_id}/dns_records` (record) | |
+| `fucf_dns_record_update` | `PATCH /zones/{zone_id}/dns_records/{record_id}` (changes) | destructive, idempotent |
+| `fucf_dns_record_delete` | `DELETE /zones/{zone_id}/dns_records/{record_id}` | destructive, idempotent |
+| `fucf_cache_purge` | `POST /zones/{zone_id}/purge_cache` | destructive, idempotent |
+| `fucf_zone_settings_get` | `GET /zones/{zone_id}/settings` | read-only |
+| `fucf_zone_setting_patch` | `PATCH /zones/{zone_id}/settings/{name}` (value) | destructive, idempotent |
+| `fucf_firewall_rules_list` | `GET /zones/{zone_id}/firewall/rules` | read-only |
+| `fucf_firewall_rule_create` | `POST /zones/{zone_id}/firewall/rules` (rule) | |
+| `fucf_firewall_rule_update` | `PATCH /zones/{zone_id}/firewall/rules/{item_id}` (changes) | destructive, idempotent |
+| `fucf_firewall_rule_delete` | `DELETE /zones/{zone_id}/firewall/rules/{item_id}` | destructive, idempotent |
+| `fucf_rulesets_list` | `GET /zones/{zone_id}/rulesets` | read-only |
+| `fucf_ruleset_get` | `GET /zones/{zone_id}/rulesets/phases/{phase}/entrypoint` | read-only |
+| `fucf_ruleset_put` | `PUT /zones/{zone_id}/rulesets/phases/{phase}/entrypoint` (rules) | destructive, idempotent |
+| `fucf_workers_list` | `GET /workers/scripts` | read-only |
+| `fucf_worker_get` | `GET /workers/scripts/{name}` | read-only |
+| `fucf_worker_upload` | `PUT /workers/scripts/{name}` (script: the JavaScript source) | destructive, idempotent |
+| `fucf_worker_routes_list` | `GET /zones/{zone_id}/workers/routes` | read-only |
+| `fucf_worker_route_create` | `POST /zones/{zone_id}/workers/routes` (pattern, script) | |
+| `fucf_worker_route_delete` | `DELETE /zones/{zone_id}/workers/routes/{item_id}` | destructive, idempotent |
+| `fucf_worker_domains_list` | `GET /workers/domains` | read-only |
+| `fucf_worker_domain_attach` | `PUT /workers/domains` (hostname, service, zone_id, override_existing_dns_record) | destructive, idempotent |
+| `fucf_worker_domain_detach` | `DELETE /workers/domains/{domain_id}` | destructive, idempotent |
+| `fucf_kv_keys_list` | `GET /kv/namespaces/{ns_id}/keys` (prefix, limit, cursor) | read-only |
+| `fucf_kv_get` | `GET /kv/namespaces/{ns_id}/values/{key}` | read-only |
+| `fucf_kv_put` | `PUT /kv/namespaces/{ns_id}/values/{key}` (value, expiration_ttl, expiration, metadata) | destructive, idempotent |
+| `fucf_kv_delete` | `DELETE /kv/namespaces/{ns_id}/values/{key}` | destructive, idempotent |
+| `fucf_d1_query` | `POST /d1/database/{db_id}/query` (sql, params) | destructive |
+| `fucf_analytics_summary` | `GET /analytics` (since) | read-only |
+| `fucf_zone_analytics` | `GET /zones/{zone_id}/analytics` (since, step) | read-only |
+| `fucf_fleet_status` | `GET /fleet` | read-only |
+| `fucf_system_info` | `GET /system` | read-only |
+| `fucf_certificates_list` | `GET /zones/{zone_id}/ssl/certificate_packs` | read-only |
+| `fucf_request_logs` | `GET /zones/{zone_id}/logs/requests` (since, limit, status, host, path, ip) | read-only |
+| `fucf_api_catalogue` | `GET /api_catalogue` (search, method, page, per_page) | read-only |
+| `fucf_api_request` | any route: method, path (starting with `/client/v4/`), query, body | destructive |
+
+`fucf_api_request` takes a path below `/client/v4/` only (the account-level form
+`/client/v4/accounts/{account_id}/...` included), with no `.` or `..` segment, empty segment, query
+or fragment in it, encoded or not, and never the MCP endpoint itself. Each tool's description names
+the route, the permission it needs and its section here. Path arguments (ids, a KV key) are encoded
+as one path segment each.
+
+Resources: `fucf://docs/api.md` (this document, `text/markdown`) and `fucf://api/catalogue.json` (what
+`GET /api_catalogue` answers, every route, as one JSON array).
+
+```sh
+curl -s -X POST $BASE/mcp -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fucf_dns_records_list","arguments":{"zone_id":"<zone id>","type":"A"}}}'
+# {"jsonrpc":"2.0","id":1,"result":{"content":[
+#   {"type":"text","text":"GET /client/v4/zones/<zone id>/dns_records: HTTP 200, 2 item(s); page 1 of 1, 2 in all"},
+#   {"type":"text","text":"[{\"id\":\"…\",\"type\":\"A\",\"name\":\"www.example.com\",\"content\":\"192.0.2.10\",…}]"}],"isError":false}}
+```
+
+For clients that only start a process and speak MCP over stdio, `fucf mcp --url
+https://panel.example.com/client/v4/mcp` bridges: it reads JSON-RPC lines from stdin, POSTs each to
+the endpoint with the token from the environment variable `FUCF_MCP_TOKEN`, and writes the answers to
+stdout, one per line. It refuses `http://` except to the node itself, so the token does not cross the
+network in clear text. An HTTP error that is not JSON-RPC (a 401 of the API, say) becomes a JSON-RPC
+error (`-32000`) for that request.
+
 ## Authentication
 
 | How | Header | For |
@@ -1373,7 +1532,7 @@ Named lists of addresses and networks for the whole account, used in the rules o
 GET    /rules/lists                                   every list, by name
 POST   /rules/lists                                   {"name", "description", "kind": "ip"}
 GET    /rules/lists/{list_id}
-PUT    /rules/lists/{list_id}                         {"name", "description"}: what is given changes (PATCH too)
+PUT|PATCH /rules/lists/{list_id}                      {"name", "description"}: what is given changes
 DELETE /rules/lists/{list_id}                         refused (409) while a rule uses the list
 GET    /rules/lists/{list_id}/items?search=           every item; search: in the address or the comment
 POST   /rules/lists/{list_id}/items                   [{"ip", "comment"}, …]: added

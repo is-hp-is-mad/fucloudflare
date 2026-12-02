@@ -121,6 +121,15 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/account/api_key", post(roll_api_key))
         .route("/accounts", get(list_accounts))
         .route("/accounts/{account_id}", get(get_account))
+        // for agents: the routes as data (crate::catalogue), and MCP (crate::mcp)
+        .route("/api_catalogue", get(api_catalogue))
+        .route(
+            "/mcp",
+            post(crate::mcp::post)
+                .get(crate::mcp::not_allowed)
+                .delete(crate::mcp::not_allowed)
+                .layer(axum::extract::DefaultBodyLimit::max(crate::mcp::MAX_BODY)),
+        )
         .route("/system", get(system))
         .route("/backup", get(get_backup))
         .route("/replication/state", get(replication_state))
@@ -304,8 +313,35 @@ pub fn router(state: Arc<ApiState>) -> Router {
     // the path has to stand in front of it, as this fallback-only router does)
     Router::new().fallback(move |req: Request| {
         let mut routes = routes.clone();
-        async move { tower_service::Service::call(&mut routes, without_trailing_slash(req)).await.unwrap_or_else(|never| match never {}) }
+        let mut req = without_trailing_slash(req);
+        if req.uri().path() == "/client/v4/mcp" {
+            req.extensions_mut().insert(Dispatch(routes.clone()));
+        }
+        async move { tower_service::Service::call(&mut routes, req).await.unwrap_or_else(|never| match never {}) }
     })
+}
+
+/// The API's routes, as the MCP endpoint (crate::mcp) sends each tool call
+/// through them: a request of the caller's own, with the caller's
+/// credentials, checked and answered exactly as if it came from outside.
+/// Only a request to the MCP endpoint is given one, so a tool call that
+/// names the MCP endpoint itself finds none.
+#[derive(Clone)]
+pub(crate) struct Dispatch(Router);
+
+impl Dispatch {
+    /// Answer `req` (a path below `/client/v4/`) as the API would.
+    pub(crate) async fn call(&self, req: Request) -> Response {
+        let mut routes = self.0.clone();
+        tower_service::Service::call(&mut routes, without_trailing_slash(req)).await.unwrap_or_else(|never| match never {})
+    }
+}
+
+/// `GET /api_catalogue`: every route of the API with what it needs
+/// (crate::catalogue); `?method=` and `?search=` (words found in the path,
+/// summary or section) narrow it down.
+async fn api_catalogue(Query(q): Params) -> ApiResult {
+    paginated(crate::catalogue::find(q.get("method").map(String::as_str), q.get("search").map(String::as_str)), &q, 5000)
 }
 
 /// An API path with trailing slashes as the same path without them: some
@@ -332,7 +368,7 @@ fn without_trailing_slash(mut req: Request) -> Request {
 }
 
 /// `/client/v4/accounts/{account}/{rest}` as the path it stands for here.
-fn account_path(mut req: Request) -> Result<Request, ApiError> {
+pub(crate) fn account_path(mut req: Request) -> Result<Request, ApiError> {
     let path = req.uri().path().to_string();
     let rest = path.strip_prefix("/client/v4/accounts/").unwrap_or_default();
     let (account, rest) = rest.split_once('/').unwrap_or((rest, ""));
@@ -529,10 +565,12 @@ async fn client_of(mut req: Request, next: Next) -> Response {
 /// their own account; viewers only read; users, the audit trail, releases,
 /// nodes, spectrum listeners, what nodes are told to do and where alerts go
 /// are the administrators', and so are changes to the human-check widgets.
-fn permitted(role: Role, method: &axum::http::Method, path: &str) -> bool {
+pub(crate) fn permitted(role: Role, method: &axum::http::Method, path: &str) -> bool {
     let under = |prefix: &str| path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));
     let reads = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
-    let own = under("/account") || under("/user");
+    // the route list, and the MCP endpoint: a POST for everybody, since each
+    // tool call it makes is a request of its own, checked here as that request
+    let own = under("/account") || under("/user") || path == "/api_catalogue" || path == "/mcp";
     let admins = under("/users")
         || under("/oauth")
         || under("/audit")
@@ -4095,12 +4133,12 @@ async fn delete_node(State(st): St, Path(id): Path<String>) -> ApiResult {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use http_body_util::BodyExt;
     use tower_service::Service;
 
-    fn make_test_state(dir: &std::path::Path, role: crate::sync::NodeRole) -> Arc<ApiState> {
+    pub(crate) fn make_test_state(dir: &std::path::Path, role: crate::sync::NodeRole) -> Arc<ApiState> {
         let store = Arc::new(Store::open(&dir.join("store.json"), vec![]).unwrap());
         let cache = Arc::new(Cache::new(1 << 20));
         let waf = Arc::new(Waf::new());
@@ -4849,12 +4887,12 @@ mod tests {
 
     /// Give a test zone to the user with this e-mail (crate::tenancy), so
     /// their role, not ownership, is what a test looks at.
-    async fn give(st: &ApiState, zone_id: &str, email: &str) {
+    pub(crate) async fn give(st: &ApiState, zone_id: &str, email: &str) {
         let id = st.accounts.users().iter().find(|u| u["email"] == email).unwrap()["id"].as_str().unwrap().to_string();
         st.store.set_zone_owner_async(zone_id, Some(id)).await.unwrap();
     }
 
-    async fn call_raw(
+    pub(crate) async fn call_raw(
         app: &mut Router,
         method: &str,
         uri: &str,

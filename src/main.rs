@@ -3,6 +3,7 @@ mod alerts;
 mod api;
 mod auth;
 mod backup;
+mod catalogue;
 mod custom_hostnames;
 mod dkim;
 mod dns;
@@ -22,6 +23,7 @@ mod limits;
 mod lists;
 mod log;
 mod mail;
+mod mcp;
 mod node;
 mod oauth;
 mod origin_ca;
@@ -441,6 +443,15 @@ enum Command {
         #[arg(long)]
         insecure: bool,
     },
+    /// Bridge an MCP client that speaks stdio to a panel's MCP endpoint:
+    /// JSON-RPC lines from stdin are POSTed to URL, the answers written to
+    /// stdout. The API token is read from FUCF_MCP_TOKEN (never a flag, so it
+    /// stays out of process lists).
+    Mcp {
+        /// The MCP endpoint, such as https://panel.example.com/client/v4/mcp.
+        #[arg(long)]
+        url: String,
+    },
 }
 
 /// One request over HTTP/3, the way a browser would make it.
@@ -509,7 +520,7 @@ fn run_command(command: &Command) -> anyhow::Result<()> {
             let signature = release::sign(&read_key(key_file)?, &sha256).map_err(anyhow::Error::msg)?;
             println!("sha256={sha256}\nsignature={signature}");
         }
-        Command::H3Get { .. } => unreachable!("handled by main"),
+        Command::H3Get { .. } | Command::Mcp { .. } => unreachable!("handled by main"),
     }
     Ok(())
 }
@@ -536,8 +547,12 @@ fn load_token(args: &Args, accel: bool) -> anyhow::Result<String> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _log_guard = log::init_stdout();
     let args = Args::parse();
+    // stdout is the MCP client's: nothing may be logged to it
+    if let Some(Command::Mcp { url }) = &args.command {
+        return mcp::bridge(url).await;
+    }
+    let _log_guard = log::init_stdout();
     match &args.command {
         Some(Command::H3Get { url, connect, insecure }) => return h3_get(url, connect.as_deref(), *insecure).await,
         Some(command) => return run_command(command),

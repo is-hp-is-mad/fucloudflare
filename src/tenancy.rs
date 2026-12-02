@@ -56,16 +56,28 @@ pub fn check(who: &Principal, reads: bool, path: &str, store: &Store) -> Result<
         if store.get_zone(&zone_id).is_ok_and(|z| !may_see(who, z.owner.as_deref())) {
             return Err(Denied::Zone);
         }
-        // a route to a Worker runs the administrators' code, with its bindings, on this zone
-        if !reads && path.trim_start_matches('/').split('/').nth(2) == Some("workers") {
+        if admins_only(reads, path) {
             return Err(Denied::Account);
         }
         return Ok(());
     }
-    if !reads && matches!(crate::tokens::need(path), Need::Account(_)) {
+    if admins_only(reads, path) {
         return Err(Denied::Account);
     }
     Ok(())
+}
+
+/// Is this a change only administrators may make, whoever owns the zone:
+/// one to an account-level object, or a zone's route to a Worker?
+pub fn admins_only(reads: bool, path: &str) -> bool {
+    if reads {
+        return false;
+    }
+    if zone_of(path).is_some() {
+        // a route to a Worker runs the administrators' code, with its bindings, on this zone
+        return path.trim_start_matches('/').split('/').nth(2) == Some("workers");
+    }
+    matches!(crate::tokens::need(path), Need::Account(_))
 }
 
 /// Is this a write to a zone's e-mail rules, whose body [`binds_worker`]

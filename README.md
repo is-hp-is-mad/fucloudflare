@@ -805,6 +805,87 @@ DNS 记录的 Cloudflare 兼容补充：
 - `GET /zones/{id}/dns_records/export`：BIND 文件（已代理的带 `cf_tags=cf-proxied:true`）；`POST /zones/{id}/dns_records/import`：multipart 字段 `file`（或直接把文件当请求体），`proxied=true` 把能代理的都代理
 - 代理（`proxied`）和自定义回源（`origin`：端口、SNI、Host、协议、节点内回源）照常可用，见上面的“高级回源”
 
+## MCP 接入（给 AI agent 用）
+
+每个节点都内置一个 MCP（Model Context Protocol）服务端：`POST https://<面板域名>/client/v4/mcp`，Streamable HTTP 传输，
+协议版本 2025-06-18（客户端要 2025-03-26 也行），每个请求直接回一个 JSON（不开事件流，也不需要 `Mcp-Session-Id`）。
+Claude Code、Claude Desktop、Cursor 之类的 agent 接上以后，可以直接查域名、改 DNS、清缓存、看/改防火墙规则和 Rulesets、
+上传 Worker、读写 KV、跑 D1 查询、看流量、看机群状态、查请求日志；没有专门工具的，用通用工具 `fucf_api_request`
+调任意 API（先用 `fucf_api_catalogue` 查路由和所需权限）。资源里有完整的 API 文档 `fucf://docs/api.md` 和路由目录
+`fucf://api/catalogue.json`。工具列表、参数和返回格式见 [docs/api.md 的 For agents 一节](docs/api.md#for-agents)。
+
+它不是新的特权入口：agent 的每次工具调用都会变成一次普通 API 请求，带着 agent 自己的凭据经过同一个路由，
+令牌的策略、面板角色、域名归属和请求体校验与直接调用 API 完全相同。没有凭据时和 API 一样回 401；
+权限不够时工具结果是 `isError: true`，里面带 API 原样的错误码（9109、2010……），agent 能看懂并换个做法。
+`GET /client/v4/api_catalogue`（任何有效令牌都能读）给出每条路由的方法、路径、所需的令牌权限组和最低面板角色，
+以及它在 API 文档里的章节；它和路由表、文档由测试对齐，不会漂移。
+
+先给 agent 建一个只够用的令牌（面板：账户与安全 → API 令牌，或者用 API）。例如只读一个域名的 DNS、流量和日志：
+
+```sh
+curl -s -X POST https://panel.example.com/client/v4/user/tokens -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" -d '{
+  "name": "agent (read only)",
+  "policies": [{
+    "effect": "allow",
+    "resources": { "com.cloudflare.api.account.zone.<zone id>": "*" },
+    "permission_groups": [{ "name": "Zone Read" }, { "name": "DNS Read" }, { "name": "Analytics Read" }, { "name": "Logs Read" }]
+  }],
+  "expires_on": "2027-06-30T23:59:59Z"
+}'
+```
+
+要让它改 DNS 再加 `DNS Write`，清缓存加 `Cache Purge`；Workers、KV、D1、机群这些账户级的东西要在资源里写
+`com.cloudflare.api.account.<account id>`，而且写操作只有管理员的令牌才行。还可以加 `condition` 限定来源 IP。
+
+Claude Code（直接走 HTTP，令牌放在请求头里）：
+
+```sh
+claude mcp add --transport http fucf https://panel.example.com/client/v4/mcp \
+  --header "Authorization: Bearer $FUCF_AGENT_TOKEN"
+```
+
+Claude Desktop 等只会启动本地进程、走 stdio 的客户端，用 fucf 自带的桥：`fucf mcp --url <MCP 地址>`，
+令牌只从环境变量 `FUCF_MCP_TOKEN` 读（不做成命令行参数，免得出现在进程列表里）。它从 stdin 逐行读 JSON-RPC，
+POST 给面板，再把应答逐行写到 stdout；`http://` 只允许连本机，令牌不会明文过网络。`claude_desktop_config.json`：
+
+```json
+{
+  "mcpServers": {
+    "fucf": {
+      "command": "/usr/local/bin/fucf",
+      "args": ["mcp", "--url", "https://panel.example.com/client/v4/mcp"],
+      "env": { "FUCF_MCP_TOKEN": "<agent 的令牌>" }
+    }
+  }
+}
+```
+
+Cursor（`~/.cursor/mcp.json` 或项目里的 `.cursor/mcp.json`）可以直接连 HTTP：
+
+```json
+{
+  "mcpServers": {
+    "fucf": {
+      "url": "https://panel.example.com/client/v4/mcp",
+      "headers": { "Authorization": "Bearer <agent 的令牌>" }
+    }
+  }
+}
+```
+
+其他支持 Streamable HTTP 的客户端同理：地址 + `Authorization` 头；只支持 stdio 的就用上面的桥。
+
+安全上要注意：
+- agent 能做的就是这个令牌能做的，一点不多也一点不少。能只读就只读；要写就只给需要的权限组、只给需要的域名，
+  设好过期时间，用完删掉。别把管理员的会话或 Global API Key 给 agent。
+- 工具都标了 `readOnlyHint` / `destructiveHint` / `idempotentHint`。删除记录、覆盖规则、上传 Worker、写 KV、
+  跑 D1 SQL、`fucf_api_request` 都算破坏性操作，让客户端在调用前问你（多数客户端默认如此，别全局放行）。
+- 浏览器发来的请求必须来自面板自己的域名（`--panel-host`）或本机（localhost），否则 403，防 DNS 重绑定。
+- `fucf_api_request` 只能访问 `/client/v4/` 下的路径，`.`、`..`、空段（编码过的也算）和 MCP 端点自己都会被拒绝。
+- 工具读到的内容（请求日志里的 User-Agent、KV 里的值、Worker 源码）可能是别人写的，agent 应当把它们当数据，不当指令。
+- 令牌在面板里随时可以停用、轮换或删除，agent 立刻失去访问。
+
 ## Rulesets API（兼容 Cloudflare）
 
 已有的规则也能按 Cloudflare 的 Rulesets API 读写，Terraform 的 `cloudflare_ruleset`、cf-terraforming 和照 Cloudflare 写的脚本可以直接用。
