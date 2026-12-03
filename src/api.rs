@@ -283,6 +283,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .merge(access_routes())
         .merge(tunnel_routes())
         .merge(analytics_engine_routes())
+        .merge(vuln_patch_routes())
         .route("/zones/{zone_id}/origins/health", get(origin_health))
         .route("/zones/{zone_id}/dns_analytics", get(dns_analytics))
         .route("/zones/{zone_id}/page_shield", get(get_page_shield).patch(patch_page_shield).put(patch_page_shield))
@@ -4711,6 +4712,128 @@ async fn delete_node(State(st): St, Path(id): Path<String>) -> ApiResult {
     ok(json!({ "id": id }))
 }
 
+// ------------------------------------------------- vulnerability patches ----
+// (the feeds, the rules and how they match: crate::vulnpatch; settings and
+// overrides are the administrators', see crate::tenancy::admins_only)
+
+fn vuln_patch_routes() -> Router<Arc<ApiState>> {
+    Router::new()
+        .route("/vuln_patches", get(get_vuln_patches).patch(patch_vuln_patches))
+        .route("/vuln_patches/status", get(vuln_patch_status))
+        .route("/vuln_patches/refresh", post(refresh_vuln_patches))
+        .route("/vuln_patches/rules", get(list_vuln_patch_rules))
+        .route("/vuln_patches/rules/{rule_id}", get(get_vuln_patch_rule).patch(patch_vuln_patch_rule))
+}
+
+/// The node that fetches the feeds now: the leader among the online peers.
+fn vuln_fetching_node(st: &ApiState) -> String {
+    crate::sync::acme_lease::preferred_leader(&st.node(), &st.fleet.online_peers())
+}
+
+/// How often each vulnerability patch hit, by CVE, in the security events
+/// this node keeps, of the zones `who` may see.
+fn vuln_hits(st: &ApiState, who: &Principal) -> HashMap<String, (u64, String)> {
+    let zones: Vec<String> = st.store.list_zones().into_iter().filter(|z| crate::tenancy::may_see(who, z.owner.as_deref())).map(|z| z.id).collect();
+    st.waf.rule_hits("vuln_patch", &zones)
+}
+
+async fn get_vuln_patches(State(st): St) -> ApiResult {
+    let (cfg, set) = (st.store.vuln_config(), st.store.vuln_rule_set());
+    let mut out = cfg.public();
+    out["status"] = set.status.public(&set);
+    out["fetching_node"] = json!(vuln_fetching_node(&st));
+    ok(out)
+}
+
+async fn patch_vuln_patches(State(st): St, bytes: Bytes) -> ApiResult {
+    let patch: Value = body(&bytes)?;
+    let (cfg, ()) = st.store.update_vuln_config_async(move |cfg| cfg.patch(&patch)).await?;
+    ok(cfg.public())
+}
+
+async fn vuln_patch_status(State(st): St) -> ApiResult {
+    let set = st.store.vuln_rule_set();
+    let mut out = set.status.public(&set);
+    out["fetching_node"] = json!(vuln_fetching_node(&st));
+    ok(out)
+}
+
+/// Ask for a fetch now: the node that fetches picks it up within a minute.
+async fn refresh_vuln_patches(State(st): St) -> ApiResult {
+    let now = crate::edge::stats::now_secs();
+    let (cfg, ()) = st
+        .store
+        .update_vuln_config_async(move |cfg| {
+            if !cfg.enabled {
+                return Err(StoreError::Invalid("the vulnerability patches are switched off: switch them on first".into()));
+            }
+            cfg.refresh_requested = now;
+            Ok(())
+        })
+        .await?;
+    ok(json!({ "refresh_requested": cfg.public()["refresh_requested"], "fetching_node": vuln_fetching_node(&st) }))
+}
+
+/// `?search=` (id, CVE or description), `?cve=`, `?kev=true|false`,
+/// `?action=block|log|disabled`, `?hits=true` (only rules that hit),
+/// `?on_probation=true|false`, `?page=`, `?per_page=`.
+async fn list_vuln_patch_rules(State(st): St, axum::Extension(who): Who, Query(q): Params) -> ApiResult {
+    let (cfg, set) = (st.store.vuln_config(), st.store.vuln_rule_set());
+    let hits = vuln_hits(&st, &who);
+    let now = crate::edge::stats::now_secs();
+    let flag = |k: &str| match q.get(k).map(String::as_str) {
+        None | Some("") => Ok(None),
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some(_) => Err(bad(format!("{k} is true or false"))),
+    };
+    let (kev, with_hits, probation) = (flag("kev")?, flag("hits")?, flag("on_probation")?);
+    let action = q.get("action").map(String::as_str).filter(|a| !a.is_empty());
+    if action.is_some_and(|a| !["block", "log", "disabled"].contains(&a)) {
+        return Err(bad("action is block, log or disabled"));
+    }
+    let search = q.get("search").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let cve = q.get("cve").map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty());
+    if search.as_ref().is_some_and(|s| s.len() > 200) || cve.as_ref().is_some_and(|s| s.len() > 64) {
+        return Err(bad("search is at most 200 bytes, cve at most 64"));
+    }
+    let items = set
+        .rules
+        .iter()
+        .filter(|r| kev.is_none_or(|k| r.kev == k))
+        .filter(|r| cve.as_ref().is_none_or(|c| r.cve.contains(c.as_str())))
+        .filter(|r| search.as_ref().is_none_or(|s| r.id.to_lowercase().contains(s) || r.cve.to_lowercase().contains(s) || r.description.to_lowercase().contains(s)))
+        .filter(|r| with_hits.is_none_or(|h| hits.contains_key(&r.cve) == h))
+        .filter(|r| {
+            let eff = crate::vulnpatch::effective(r, &cfg, now);
+            let now_action = eff.map_or("disabled", |(a, _)| a);
+            action.is_none_or(|a| a == now_action) && probation.is_none_or(|p| eff.is_some_and(|(_, on)| on) == p)
+        })
+        .map(|r| crate::vulnpatch::rule_json(r, &cfg, now, hits.get(&r.cve)))
+        .collect();
+    paginated(items, &q, 50)
+}
+
+async fn get_vuln_patch_rule(State(st): St, axum::Extension(who): Who, Path(rule_id): Path<String>) -> ApiResult {
+    let (cfg, set) = (st.store.vuln_config(), st.store.vuln_rule_set());
+    let rule = set.rules.iter().find(|r| r.id == rule_id).ok_or(StoreError::NotFound)?;
+    let hits = vuln_hits(&st, &who);
+    ok(crate::vulnpatch::rule_json(rule, &cfg, crate::edge::stats::now_secs(), hits.get(&rule.cve)))
+}
+
+/// `{"enabled": false}` disables a rule, `{"action": "block" | "log"}`
+/// gives it an action of its own (at once, probation or not),
+/// `{"action": "default"}` takes that back.
+async fn patch_vuln_patch_rule(State(st): St, axum::Extension(who): Who, Path(rule_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let patch: Value = body(&bytes)?;
+    let set = st.store.vuln_rule_set();
+    let rule = set.rules.iter().find(|r| r.id == rule_id).ok_or(StoreError::NotFound)?.clone();
+    let id = rule_id.clone();
+    let (cfg, _) = st.store.update_vuln_config_async(move |cfg| cfg.set_override(&id, &patch)).await?;
+    let hits = vuln_hits(&st, &who);
+    ok(crate::vulnpatch::rule_json(&rule, &cfg, crate::edge::stats::now_secs(), hits.get(&rule.cve)))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -5735,6 +5858,20 @@ pub(crate) mod tests {
         let err = crate::oauth::exchange(&st.edge, &x, &[5, 5]).await.unwrap_err();
         assert_eq!(err, "token_exchange_rejected:invalid_grant:expired");
         assert_eq!(seen.lock().unwrap().len(), 3, "the first try and one per wait");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_issuer_that_answers_without_end_is_not_read_into_memory() {
+        let dir = std::env::temp_dir().join(format!("fucf-oauth-huge-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let (port, _) = fake_issuer(|_, _, _| (200, "x".repeat(crate::oauth::MAX_ANSWER + 1))).await;
+        let url = format!("http://127.0.0.1:{port}/token");
+        let got = crate::oauth::send(&st.edge, &url, axum::http::Method::POST, vec![], Bytes::new()).await;
+        assert!(matches!(got, Err(crate::oauth::Trouble::Transport("read", _))), "an answer over the cap is refused: {:?}", got.map(|(s, b)| (s, b.len())));
+        let (port, _) = fake_issuer(|_, _, _| (200, r#"{"access_token":"t"}"#.into())).await;
+        let (status, body) = crate::oauth::send(&st.edge, &format!("http://127.0.0.1:{port}/token"), axum::http::Method::POST, vec![], Bytes::new()).await.unwrap();
+        assert_eq!((status, &body[..]), (StatusCode::OK, &br#"{"access_token":"t"}"#[..]));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -9738,6 +9875,193 @@ pub(crate) mod tests {
         let left: Vec<String> = st.store.items::<AccessApp>(&alice_zone).unwrap().into_iter().map(|a| a.name).collect();
         assert_eq!(left, ["billing"]);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The vulnerability patches through the API: settings, rules with their
+    /// filters and hits, overrides, a fetch on request, the zone opt-out,
+    /// and who may do what.
+    #[tokio::test]
+    async fn vulnerability_patches_are_read_by_everybody_changed_by_administrators_and_hit_per_zone() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-vulnpatch-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let (editor_user, _) = st.accounts.create_user("edit@example.com", Role::Editor, Some("editor-pass-123"), "edit@example.com", &Client::default()).unwrap();
+        let editor = match st.accounts.login("edit@example.com", "editor-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let base = "/client/v4/vuln_patches";
+
+        // before any fetch: the defaults, no rules
+        let (sc, b) = call(&mut app, "GET", base, vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let got = json_of(&b)["result"].clone();
+        assert_eq!((got["enabled"].clone(), got["kev_action"].clone(), got["other_action"].clone(), got["probation_hours"].clone()), (json!(true), json!("block"), json!("log"), json!(24)));
+        assert_eq!(got["status"]["rules"], 0);
+
+        // a rule set as the fetching node stores it: a KEV rule out of probation, a non-KEV one
+        let rule = |template: &str, kev: bool| {
+            let c = crate::vulnpatch::nuclei::convert(crate::vulnpatch::feed::tests::fixture(template)).unwrap();
+            crate::vulnpatch::VulnRule {
+                id: c.id.clone(),
+                cve: c.cve,
+                description: c.name,
+                severity: c.severity,
+                kev,
+                kev_date: if kev { "2021-11-03".into() } else { String::new() },
+                confidence: c.confidence,
+                template: c.id,
+                source: format!("https://templates.example.com/{template}"),
+                added: 1_000_000,
+                fetched: 1_000_000,
+                signatures: c.signatures,
+            }
+        };
+        let set = crate::vulnpatch::VulnRuleSet { version: 1, rules: vec![rule("CVE-2021-41773.yaml", true), rule("CVE-2019-9082.yaml", false)], ..Default::default() };
+        st.store.put_vuln_rule_set_async(set).await.unwrap();
+
+        let (sc, b) = call(&mut app, "GET", &format!("{base}/rules"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let page = json_of(&b);
+        assert_eq!(page["result_info"]["total_count"], 2);
+        let apache = page["result"].as_array().unwrap().iter().find(|r| r["id"] == "CVE-2021-41773").unwrap().clone();
+        assert_eq!((apache["action"].clone(), apache["kev"].clone(), apache["on_probation"].clone()), (json!("block"), json!(true), json!(false)));
+        assert!(apache["signatures"][0]["path"].as_str().unwrap().contains("/etc/passwd"));
+        for (query, want) in [("kev=true", 1), ("kev=false", 1), ("action=block", 1), ("action=log", 1), ("action=disabled", 0), ("cve=2019", 1), ("search=apache", 1), ("hits=true", 0)] {
+            let (sc, b) = call(&mut app, "GET", &format!("{base}/rules?{query}"), vec![]).await;
+            assert_eq!((sc, json_of(&b)["result_info"]["total_count"].clone()), (StatusCode::OK, json!(want)), "{query}");
+        }
+        for query in ["kev=maybe", "action=allow", &format!("search={}", "a".repeat(201))] {
+            let (sc, _) = call(&mut app, "GET", &format!("{base}/rules?{query}"), vec![]).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{query}");
+        }
+        let (sc, _) = call(&mut app, "GET", &format!("{base}/rules/CVE-1999-0001"), vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        // the edge: two zones, one an editor's that opts out later
+        let mine = st.store.create_zone("example.com").unwrap().id;
+        let theirs = st.store.create_zone_owned("example.net", "full", editor_user["id"].as_str().map(str::to_string), false).unwrap().id;
+        // (the managed ruleset off: the patches apply whatever `waf` says, and only they are seen here)
+        for zone in [&mine, &theirs] {
+            st.store.update_setting_async(zone, "waf", json!("off")).await.unwrap();
+        }
+        let attack = crate::expr::ReqInfo { ip: Some("198.51.100.7".parse().unwrap()), method: "GET".into(), path: "/icons/.%2e/%2e%2e/etc/passwd".into(), ..Default::default() };
+        let check = |host: &str, ray: &str| {
+            let snap = st.store.snapshot();
+            let zone = snap.find_zone(host).unwrap();
+            let info = crate::expr::ReqInfo { host: host.into(), ..attack.clone() };
+            st.waf.check_patched(zone, &info, None, ray, snap.vuln_patches.as_deref())
+        };
+        assert_eq!(check("example.com", "ray1"), crate::edge::waf::Verdict::Block { rule_id: "CVE-2021-41773".into() });
+        let events = st.waf.events(&mine, 10);
+        assert_eq!((events[0].source.as_str(), events[0].rule_id.as_str(), events[0].action.as_str()), ("vuln_patch", "CVE-2021-41773", "block"));
+        assert!(events[0].description.contains("[KEV]"), "{}", events[0].description);
+        // hits: of the zones the caller may see
+        let (_, b) = call(&mut app, "GET", &format!("{base}/rules/CVE-2021-41773"), vec![]).await;
+        assert_eq!(json_of(&b)["result"]["hits"], 1);
+        let as_editor = || vec![("authorization", editor.as_str()), ("content-type", "application/json")];
+        let (sc, _, b) = call_raw(&mut app, "GET", &format!("{base}/rules/CVE-2021-41773"), as_editor(), vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["hits"].clone()), (StatusCode::OK, json!(0)), "the administrators' zone is not the editor's");
+        assert_eq!(check("example.net", "ray2"), crate::edge::waf::Verdict::Block { rule_id: "CVE-2021-41773".into() });
+        let (_, _, b) = call_raw(&mut app, "GET", &format!("{base}/rules?hits=true"), as_editor(), vec![]).await;
+        assert_eq!(json_of(&b)["result"][0]["hits"], 1);
+        // the zone opts out: nothing is checked there
+        let (sc, _, b) = call_raw(&mut app, "PATCH", &format!("/client/v4/zones/{theirs}/settings/vuln_patches"), as_editor(), br#"{"value": "off"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(check("example.net", "ray3"), crate::edge::waf::Verdict::Pass);
+        assert_eq!(st.waf.events(&theirs, 10).len(), 1, "no event either");
+        let (sc, _, _) = call_raw(&mut app, "PATCH", &format!("/client/v4/zones/{theirs}/settings/vuln_patches"), as_editor(), br#"{"value": "maybe"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+
+        // an editor reads but changes nothing
+        for (method, path, body) in [
+            ("PATCH", base.to_string(), json!({ "enabled": false })),
+            ("POST", format!("{base}/refresh"), json!({})),
+            ("PATCH", format!("{base}/rules/CVE-2021-41773"), json!({ "enabled": false })),
+        ] {
+            let (sc, _, _) = call_raw(&mut app, method, &path, as_editor(), body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        assert!(st.store.vuln_config().enabled && st.store.vuln_config().overrides.is_empty());
+
+        // overrides: off, then log at once, then back to the default
+        let rule_path = format!("{base}/rules/CVE-2021-41773");
+        let (sc, b) = call(&mut app, "PATCH", &rule_path, br#"{"enabled": false}"#.to_vec()).await;
+        assert_eq!((sc, json_of(&b)["result"]["action"].clone()), (StatusCode::OK, Value::Null));
+        assert_eq!(check("example.com", "ray4"), crate::edge::waf::Verdict::Pass, "a disabled rule is not evaluated");
+        let (_, b) = call(&mut app, "PATCH", &rule_path, br#"{"enabled": true, "action": "log"}"#.to_vec()).await;
+        assert_eq!(json_of(&b)["result"]["action"], "log");
+        assert_eq!(check("example.com", "ray5"), crate::edge::waf::Verdict::Pass);
+        assert_eq!(st.waf.events(&mine, 10)[0].action, "log");
+        let (_, b) = call(&mut app, "PATCH", &rule_path, br#"{"action": "default"}"#.to_vec()).await;
+        assert_eq!((json_of(&b)["result"]["action"].clone(), json_of(&b)["result"]["override"].clone()), (json!("block"), Value::Null));
+        for bad_body in [&br#"{"action": "allow"}"#[..], br#"{"enabled": "no"}"#, br#"{"colour": 1}"#, b"[1]", b"not json"] {
+            let (sc, _) = call(&mut app, "PATCH", &rule_path, bad_body.to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(bad_body));
+        }
+        let (sc, _) = call(&mut app, "PATCH", &format!("{base}/rules/CVE-1999-0001"), br#"{"enabled": false}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND, "only rules that exist get an override");
+
+        // settings, refused ones changing nothing
+        let (sc, b) = call(&mut app, "PATCH", base, br#"{"probation_hours": 0, "interval_hours": 12}"#.to_vec()).await;
+        assert_eq!((sc, json_of(&b)["result"]["interval_hours"].clone()), (StatusCode::OK, json!(12)));
+        for bad_body in [
+            json!({ "kev_urls": ["http://kev.example.com/kev.json"] }),
+            json!({ "index_url": "https://user:pw@example.com/cves.json" }),
+            json!({ "templates_url": "https://example.com/no-slash" }),
+            json!({ "interval_hours": 0 }),
+            json!({ "max_rules": 1_000_000 }),
+            json!({ "unknown": true }),
+        ] {
+            let (sc, _) = call(&mut app, "PATCH", base, bad_body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad_body}");
+        }
+        assert_eq!(st.store.vuln_config().interval_hours, 12);
+
+        // a fetch on request: marked for the fetching node; refused while switched off
+        let (sc, b) = call(&mut app, "POST", &format!("{base}/refresh"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(st.store.vuln_config().refresh_requested > 0);
+        assert!(crate::vulnpatch::feed::due(&st.store.vuln_config(), &crate::vulnpatch::VulnRuleSet { status: crate::vulnpatch::FeedStatus { last_attempt: 1, last_success: 1, ..Default::default() }, ..Default::default() }, 2));
+        let (_, b) = call(&mut app, "GET", &format!("{base}/status"), vec![]).await;
+        assert_eq!(json_of(&b)["result"]["rules"], 2);
+        call(&mut app, "PATCH", base, br#"{"enabled": false}"#.to_vec()).await;
+        let (sc, _) = call(&mut app, "POST", &format!("{base}/refresh"), vec![]).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        assert!(st.store.snapshot().vuln_patches.is_none(), "switched off for the account: nothing is evaluated");
+        assert_eq!(check("example.com", "ray6"), crate::edge::waf::Verdict::Pass);
+
+        // tokens: Account WAF Read reads, Write is needed to change
+        let token_with = |group: &str| {
+            json!({
+                "name": group,
+                "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" }, "permission_groups": [{ "name": group }] }],
+            })
+        };
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let admin = match st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let mut bearer = HashMap::new();
+        for group in ["Firewall Services Write", "Account WAF Read", "Account WAF Write"] {
+            let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", vec![("authorization", admin.as_str()), ("content-type", "application/json")], token_with(group).to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            bearer.insert(group, format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap()));
+        }
+        for (group, method, path, want) in [
+            ("Firewall Services Write", "GET", format!("{base}/rules"), StatusCode::FORBIDDEN),
+            ("Account WAF Read", "GET", format!("{base}/rules"), StatusCode::OK),
+            ("Account WAF Read", "PATCH", base.to_string(), StatusCode::FORBIDDEN),
+            ("Account WAF Write", "PATCH", base.to_string(), StatusCode::OK),
+        ] {
+            let (sc, _, b) = call_raw(&mut app, method, &path, vec![("authorization", bearer[group].as_str()), ("content-type", "application/json")], br#"{"enabled": true}"#.to_vec()).await;
+            assert_eq!(sc, want, "{group} {method} {path}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, _, _) = call_raw(&mut app, "GET", base, vec![("authorization", "Bearer fucf_forged_token")], vec![]).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -246,6 +246,9 @@ pub struct Settings {
     /// Web Analytics (crate::edge::webanalytics), `on` / `off`: the edge's
     /// own beacon script in the zone's HTML pages, its views counted per day.
     pub web_analytics: String,
+    /// The vulnerability patches (crate::vulnpatch) for this zone:
+    /// `default` follows the account's setting, `off` opts the zone out.
+    pub vuln_patches: String,
 }
 
 impl Default for Settings {
@@ -300,6 +303,7 @@ impl Default for Settings {
             ai_bots_scope: "all".into(),
             is_robots_txt_managed: false,
             web_analytics: "off".into(),
+            vuln_patches: "default".into(),
         }
     }
 }
@@ -357,6 +361,7 @@ impl Settings {
         one_of("ai_bots_protection", &self.ai_bots_protection, &crate::edge::aibots::PROTECTION)?;
         one_of("ai_bots_scope", &self.ai_bots_scope, &crate::edge::aibots::SCOPES)?;
         one_of("web_analytics", &self.web_analytics, &crate::edge::webanalytics::VALUES)?;
+        one_of("vuln_patches", &self.vuln_patches, &crate::vulnpatch::ZONE_VALUES)?;
         Ok(())
     }
 }

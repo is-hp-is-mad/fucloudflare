@@ -39,6 +39,7 @@ mod sync;
 mod tenancy;
 mod tokens;
 mod tunnel;
+mod vulnpatch;
 mod workers;
 
 use anyhow::Context;
@@ -1190,6 +1191,9 @@ async fn main() -> anyhow::Result<()> {
     if !accel {
         workers::cron::spawn_scheduler(edge.clone(), store.clone(), fleet.clone(), fleet_self.clone());
         workers::workflows::spawn(edge.clone(), fleet.clone(), fleet_self.clone());
+        // the vulnerability patches' feeds, fetched by the leader among the peers
+        let fetcher: Arc<dyn vulnpatch::feed::Fetcher> = Arc::new(vulnpatch::feed::HttpFetcher { edge: edge.clone() });
+        vulnpatch::feed::spawn(store.clone(), fleet.clone(), fetcher, fleet_self.clone());
     }
     if !accel && args.acme_directory != "off" {
         let account = args.data_dir.join("acme_account.json");

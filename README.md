@@ -173,6 +173,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `mtls` | `off`(默认) / `on` | 只接受出示了有效客户端证书的访客，其余一律 403，见"访客客户端证书（mTLS）" |
 | `always_use_https` | bool（默认关） | HTTP 301 到 HTTPS |
 | `waf` | `block`(默认) / `log` / `off` | 托管规则集模式 |
+| `vuln_patches` | `default`(默认) / `off` | 漏洞虚拟补丁：`default` 跟随账户设置，`off` 这个域名不检查（见"漏洞虚拟补丁"）；和 `waf` 无关 |
 | `development_mode` | bool（默认关） | 绕过缓存 |
 | `http2` | bool（默认开） | 向访客提供 HTTP/2；关闭后 TCP 上只有 HTTP/1.1 |
 | `http3` | bool（默认开） | 提供 HTTP/3 (QUIC)，通过 `Alt-Svc` 头和 HTTPS DNS 记录通告；关闭后两者都不再通告 |
@@ -539,7 +540,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 
 ## 请求处理顺序
 
-区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → 签名 URL（`paths` 里的路径没有有效签名则 403；算出规则字段）→ `always_use_https` → 去掉 `verify` 参数 → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → AI 爬虫拦截 → Under Attack 质询 → 限速 → 托管规则 → 防盗链 → Access（没登录、被拒绝或不在名单里则到此为止；暂停代理的域名也检查）→ 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站（记录 `origin.tunnel` 为 `only` 时是隧道；`fallback` 时源站连不上才走隧道）→ 托管 robots.txt → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
+区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → 签名 URL（`paths` 里的路径没有有效签名则 403；算出规则字段）→ `always_use_https` → 去掉 `verify` 参数 → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → AI 爬虫拦截 → Under Attack 质询 → 限速 → 漏洞虚拟补丁 → 托管规则 → 防盗链 → Access（没登录、被拒绝或不在名单里则到此为止；暂停代理的域名也检查）→ 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站（记录 `origin.tunnel` 为 `only` 时是隧道；`fallback` 时源站连不上才走隧道）→ 托管 robots.txt → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
 
 - HTTP/3：与 HTTPS 同端口号的 UDP 上提供，HTTPS 响应带 `Alt-Svc` 头引导客户端升级；三种协议共用同一条处理链路。
 - 压缩：客户端支持时对 1 KiB–8 MiB 的文本类响应做 brotli、zstd 或 gzip（源站已压缩的不动）。固定按 brotli → zstd → gzip 的顺序选，`q=0` 的不用；同时支持 br 和 zstd 的浏览器照旧拿 brotli，只支持 zstd 不支持 br 的才拿 zstd（级别 3）。zstd 用的是 C 库（zstd-sys），编译要有 C 编译器，静态（musl）构建照 aws-lc-rs 的设置用 `musl-gcc` 就够。
@@ -1024,6 +1025,60 @@ Cursor（`~/.cursor/mcp.json` 或项目里的 `.cursor/mcp.json`）可以直接�
   （`managed_by: auto_firewall_networks`；家庭宽带不会被整网处理；机群节点自己的地址除外）。`auto_firewall_networks=false` 关闭。
 - 攻击潮：窗口内攻击地址数达到 `auto_firewall_surge`（默认 50，0 关闭）时自动进入受攻击模式，攻击停止一小时后恢复原来的级别。
 
+## 漏洞虚拟补丁
+
+按公开漏洞自动更新的防火墙规则（面板：账户主页 → 漏洞虚拟补丁；域名 → 安全 → 托管 WAF 规则集里可以单独关闭）。
+机群里同一时间只有一个节点（在线对等节点里的领头者，和 ACME、Workers Cron 是同一个）每 `interval_hours` 小时（默认 6）获取：
+
+- CISA 的 [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) 目录（JSON；美国政府作品，公有领域）：哪些 CVE 正在被在野利用，从什么时候开始；
+- ProjectDiscovery 的 [nuclei-templates](https://github.com/projectdiscovery/nuclei-templates)（MIT 许可）里的 CVE 模板：先读索引 `cves.json`，再读要用的每个 CVE 的模板。
+
+每个模板里的请求被转成**利用请求**的特征，从不看响应：方法、路径（模板变量那一段可以是除 `/` 以外的任何内容）、
+以及查询串、请求体或请求头里最多三段标志着利用的片段（`../`、`${jndi:`、`<?php`、OGNL 表达式、shell 命令等）。
+路径和片段都先解码（一次和两次）、转小写、去掉空白再比较，路径里连续的 `../` 不管有几层都算一样。
+没法有把握地转成这种特征的模板直接跳过，原因记在状态里：只读版本号的（readme、`compare_versions`），
+路径是每个网站都有的（`/`、`/login`、`/wp-login.php` 等）而又没有利用片段的，只在响应里判断的。
+有利用片段又在专门路径上的特征可信度是 `high`，其余是 `medium`。每条规则记着来源：CVE、模板 ID、读取的 URL、列入 KEV 的日期。
+
+规则是一个随配置同步、带版本号的集合，整个机群只存一份（不按域名存），在限速之后、托管规则之前检查，
+对 `vuln_patches` 不是 `off` 的所有域名生效，和 `waf` 设置无关（关掉托管 WAF 不会关掉它）。
+命中记成安全事件，来源 `vuln_patch`，规则 ID 是 CVE 编号；拦截时和防火墙一样回 403。每条规则的动作：
+
+- KEV 目录里的、可信度 `high` 的：`kev_action`（默认 `block` 拦截）；其他：`other_action`（默认 `log` 只记录）；
+- **观察期**：新加进来的规则先只记录 `probation_hours` 小时（默认 24，0 表示立即按默认动作），之后才拦截。
+  这样一条写坏了的特征会先出现在安全事件里，而不是先拦下正常访客；获取到新规则后留意来源为 `vuln_patch` 的安全事件；
+- 单条规则可以单独设置：停用，或者指定动作（立即生效，不走观察期）。
+
+```
+GET    /vuln_patches                         设置、规则源状态、负责获取的节点
+PATCH  /vuln_patches                         {"enabled", "kev_action", "other_action", "kev_urls", "index_url", "templates_url",
+                                              "interval_hours", "probation_hours", "include_non_kev", "max_rules"}
+GET    /vuln_patches/status                  上次尝试和成功的时间、节点、各种计数、跳过的模板、错误
+POST   /vuln_patches/refresh                 立即获取（负责获取的节点一分钟内开始）
+GET    /vuln_patches/rules?search=&cve=&kev=&action=&hits=&on_probation=&page=&per_page=
+GET    /vuln_patches/rules/{rule_id}         一条规则：特征、来源、动作、命中
+PATCH  /vuln_patches/rules/{rule_id}         {"enabled": false} 或 {"action": "block" | "log" | "default"}
+```
+
+- 设置：`enabled`（默认开：获取并检查），`kev_urls`（1–4 个，依次尝试；默认 CISA 自己的和它在 GitHub 上的副本），
+  `index_url`、`templates_url`（默认 GitHub 上的 nuclei-templates；模板的 `file_path` 接在 `templates_url` 后面），
+  `interval_hours`（1–168），`probation_hours`（0–720），`include_non_kev`（默认关：只收 KEV 目录里的 CVE；开了收录全部 CVE 模板，用 `other_action`），
+  `max_rules`（1–10000，默认 2000；先 KEV 的、列入越晚越靠前，再按严重程度）。规则源地址只能是不带用户名密码的 `https://`。
+- 读要 Account WAF Read 权限（面板的所有角色都能看）；改设置、单条规则和立即获取要管理员（Account WAF Write）。
+  命中次数来自应答的节点保存的安全事件，只算调用者看得到的域名。
+- 规则源是不可信的输入：下载有大小上限（目录 16 MiB、索引 32 MiB、每个模板 256 KiB）和时间上限（每次 30 秒，每轮 15 分钟），
+  只连公网地址（解析后再检查），不跟随跳转。模板用有上限的 YAML 读取器解析，里面的东西一律不执行，模板自己的正则从不编译：
+  边缘用的模式由转义后的字面片段拼成，用线性时间的 `regex` 库并限制大小。规则数、每条规则的特征数（16）、每个特征的片段数（3 个，每个 64 字节）、
+  路径长度（512 字节）和每轮读取的模板数（1500）都有上限。
+- 获取失败时保留上一次的规则；索引比上次少了一半以上也当作失败。模板读过之后一周再重读；跳过的模板一周内不再看。
+- 检查很便宜：特征按路径的第一段归档，先比方法，再比路径，最后才比片段；有 1000 条规则时每个请求的开销由测试 `a_thousand_rules_cost_little_per_request` 量出来。
+- 有 KEV 规则命中时可以发告警 `vuln_patch_kev`（见"告警"）。
+
+**它做不到的**：它不能代替打补丁。特征只能认出和公开的利用代码长得像的请求（攻击者把路径或编码改得超出这里的规范化范围就会漏过），
+多步的模板按每一步单独匹配，没有公开 nuclei 模板的漏洞它一无所知。源站后面的软件还是要及时升级。
+
+滚动升级时：老版本的节点不认识这些规则和域名设置 `vuln_patches`，在所有节点都升级之前，不要指望这些规则在老节点上生效，也不要在老节点上改域名设置（老节点改别的设置时会把 `vuln_patches` 丢掉）。
+
 ## 告警
 
 出事时主动通知（面板：告警）。通道有两种：Webhook（POST 一段 JSON）和 Telegram 机器人（机器人令牌加 chat id）。
@@ -1039,6 +1094,7 @@ Cursor（`~/.cursor/mcp.json` 或项目里的 `.cursor/mcp.json`）可以直接�
 | `under_attack` | 域名被自动防火墙切到受攻击模式（手动开的不算） |
 | `origin_errors` | 某域名 5 分钟内有 3 次回源错误事件；之后整整 5 分钟没有回源错误才算恢复 |
 | `new_script` | 开了 Page Shield 告警的域名一小时内出现第一次见到的脚本；消息里列出前 5 个，其余只计数。之后的小时里又有新脚本会再通知，所以一个域名最多一小时通知一次；一小时没有新脚本算恢复 |
+| `vuln_patch_kev` | 域名一小时内有请求命中了 KEV 目录里的 CVE 的漏洞虚拟补丁（拦截或只记录都算，见"漏洞虚拟补丁"）；消息里列出前 5 个 CVE，其余只计数。一个域名最多一小时通知一次；一小时没有这样的命中算恢复 |
 
 ```
 /alerts/channels[/{id}]       GET POST PUT PATCH DELETE   {"name", "kind": "webhook|telegram", "enabled", "events": [...], "url", "bot_token", "chat_id"}

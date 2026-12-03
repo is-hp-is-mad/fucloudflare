@@ -282,6 +282,12 @@ pub struct Tombstones {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub auth_services: BTreeMap<String, SyncMeta>,
     pub access_apps: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub vuln_configs: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub vuln_rule_sets: BTreeMap<String, SyncMeta>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -335,6 +341,16 @@ pub struct Data {
     /// like waiting rooms.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auth_services: Vec<crate::workers::auth_service::AuthService>,
+    /// The account's settings of the vulnerability patches
+    /// (crate::vulnpatch): at most one, with the id `vulnpatch::CONFIG_ID`;
+    /// left out while empty, like waiting rooms (the defaults apply).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vuln_configs: Vec<crate::vulnpatch::VulnConfig>,
+    /// The vulnerability patches' rule set, written by the node that fetches
+    /// the feeds: at most one, with the id `vulnpatch::SET_ID`; left out
+    /// while empty, like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vuln_rule_sets: Vec<crate::vulnpatch::VulnRuleSet>,
     pub nodes: Vec<EdgeNode>,
     pub steering: Vec<SteerRule>,
     pub local_proxy_rules: Vec<LocalProxyRule>,
@@ -527,6 +543,9 @@ pub struct Snapshot {
     pub access_keys: Arc<crate::edge::access::keys::Keyring>,
     /// Tunnels by id (crate::tunnel).
     pub tunnels: HashMap<String, crate::tunnel::Tunnel>,
+    /// The vulnerability patches, compiled (crate::vulnpatch::matcher);
+    /// `None` when they are off for the account or there are no rules.
+    pub vuln_patches: Option<Arc<crate::vulnpatch::matcher::Compiled>>,
 }
 
 /// Enabled rules of one zone, compiled, sorted by `key`. `$name` in an
@@ -691,6 +710,10 @@ impl Snapshot {
             access_settings: crate::edge::access::keys::effective(data.access_settings.as_ref()),
             access_keys: Arc::new(crate::edge::access::keys::Keyring::build(data.access_keys.as_ref())),
             tunnels: data.tunnels.iter().map(|t| (t.id.clone(), t.clone())).collect(),
+            vuln_patches: crate::vulnpatch::matcher::compiled(
+                data.vuln_configs.iter().find(|c| c.id == crate::vulnpatch::CONFIG_ID),
+                data.vuln_rule_sets.iter().find(|v| v.id == crate::vulnpatch::SET_ID),
+            ),
         }
     }
 
@@ -905,6 +928,12 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     for a in &mut d.auth_services {
         bump(&mut a.sync);
     }
+    for c in &mut d.vuln_configs {
+        bump(&mut c.sync);
+    }
+    for v in &mut d.vuln_rule_sets {
+        bump(&mut v.sync);
+    }
     if let Some(l) = &mut d.acme_lease {
         bump(&mut l.sync);
     }
@@ -983,6 +1012,8 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         workflow_instances,
         auth_services,
         access_apps,
+        vuln_configs,
+        vuln_rule_sets,
     );
     sync_telemetry_projections(d);
     clock.advance_floor(max_ver.0, max_ver.1);
@@ -1031,6 +1062,8 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.workflows, durable_ttl_ms);
     prune(&mut d.tombstones.workflow_instances, durable_ttl_ms);
     prune(&mut d.tombstones.auth_services, durable_ttl_ms);
+    prune(&mut d.tombstones.vuln_configs, durable_ttl_ms);
+    prune(&mut d.tombstones.vuln_rule_sets, durable_ttl_ms);
     prune(&mut d.tombstones.purges, ephemeral_ttl_ms);
     prune(&mut d.tombstones.acme_challenges, ephemeral_ttl_ms);
 }
@@ -1113,6 +1146,10 @@ struct ConfigDeltaPayload {
     access_settings: Option<crate::edge::access::keys::AccessSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     access_keys: Option<crate::edge::access::keys::AccessKeys>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    vuln_configs: Vec<crate::vulnpatch::VulnConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    vuln_rule_sets: Vec<crate::vulnpatch::VulnRuleSet>,
     /// In a full snapshot, the collections it covers (all those named in
     /// [`SNAPSHOT_COLLECTIONS`] that the sender knows): an empty collection
     /// is not written out, so without this a collection the sender has none
@@ -1127,7 +1164,7 @@ struct ConfigDeltaPayload {
 /// whole truth for each of them: what is not in it was deleted, possibly so
 /// long ago that the sender no longer keeps the tombstone. Telemetry and the
 /// ACME lease are not among them: each is newest-wins by itself.
-const SNAPSHOT_COLLECTIONS: [&str; 34] = [
+const SNAPSHOT_COLLECTIONS: [&str; 36] = [
     "zones",
     "records",
     "firewall_rules",
@@ -1162,6 +1199,8 @@ const SNAPSHOT_COLLECTIONS: [&str; 34] = [
     "workflow_instances",
     "auth_services",
     "access_apps",
+    "vuln_configs",
+    "vuln_rule_sets",
 ];
 
 /// What a full snapshot from a sender that does not list its collections
@@ -1235,6 +1274,8 @@ fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
     keep!(workflow_instances, crate::workers::workflows::Instance::key);
     keep!(auth_services, |a| a.id.clone());
     keep!(access_apps, |x| x.meta.id.clone());
+    keep!(vuln_configs, |c| c.id.clone());
+    keep!(vuln_rule_sets, |v| v.id.clone());
     changed
 }
 
@@ -2432,6 +2473,55 @@ impl Store {
         self.data.lock().unwrap().auth_services.iter().find(|a| a.id == crate::workers::auth_service::ID).cloned()
     }
 
+    /// The account's settings of the vulnerability patches (the defaults
+    /// until somebody changes them).
+    pub fn vuln_config(&self) -> crate::vulnpatch::VulnConfig {
+        self.data.lock().unwrap().vuln_configs.iter().find(|c| c.id == crate::vulnpatch::CONFIG_ID).cloned().unwrap_or_default()
+    }
+
+    /// The vulnerability patches' rule set (empty before the first fetch).
+    pub fn vuln_rule_set(&self) -> crate::vulnpatch::VulnRuleSet {
+        self.data.lock().unwrap().vuln_rule_sets.iter().find(|v| v.id == crate::vulnpatch::SET_ID).cloned().unwrap_or_default()
+    }
+
+    /// Change the settings of the vulnerability patches: `f` gets them as
+    /// they are and either returns them changed (checked again here) or
+    /// refuses; the result is stored with a fresh replication stamp.
+    pub async fn update_vuln_config_async<T, F>(&self, f: F) -> Result<(crate::vulnpatch::VulnConfig, T), StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut crate::vulnpatch::VulnConfig) -> Result<T, StoreError> + Send + 'static,
+    {
+        self.mutate_async(move |d, clock, node| {
+            let mut cfg = d.vuln_configs.iter().find(|c| c.id == crate::vulnpatch::CONFIG_ID).cloned().unwrap_or_default();
+            let out = f(&mut cfg)?;
+            cfg.validate()?;
+            cfg.id = crate::vulnpatch::CONFIG_ID.into();
+            cfg.modified_on = now();
+            d.local_rev = d.local_rev.saturating_add(1);
+            cfg.sync = clock.stamp(node, false, d.local_rev);
+            d.tombstones.vuln_configs.remove(crate::vulnpatch::CONFIG_ID);
+            d.vuln_configs.retain(|c| c.id != crate::vulnpatch::CONFIG_ID);
+            d.vuln_configs.push(cfg.clone());
+            Ok((cfg, out))
+        })
+        .await
+    }
+
+    /// Store the rule set a fetch made (see crate::vulnpatch::feed).
+    pub async fn put_vuln_rule_set_async(&self, mut set: crate::vulnpatch::VulnRuleSet) -> Result<(), StoreError> {
+        self.mutate_async(move |d, clock, node| {
+            set.id = crate::vulnpatch::SET_ID.into();
+            d.local_rev = d.local_rev.saturating_add(1);
+            set.sync = clock.stamp(node, false, d.local_rev);
+            d.tombstones.vuln_rule_sets.remove(crate::vulnpatch::SET_ID);
+            d.vuln_rule_sets.retain(|v| v.id != crate::vulnpatch::SET_ID);
+            d.vuln_rule_sets.push(set);
+            Ok(())
+        })
+        .await
+    }
+
     /// Change the built-in OAuth provider's settings, its custom domain and
     /// what goes with it (crate::workers::auth_service, which holds every
     /// rule about them) as one write: either all of `f`'s changes land or,
@@ -3437,6 +3527,8 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         access_apps: d.access_apps.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
         access_settings: d.access_settings.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         access_keys: d.access_keys.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
+        vuln_configs: d.vuln_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        vuln_rule_sets: d.vuln_rule_sets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
         tombstones: Tombstones {
             zones: filter_tombs(&d.tombstones.zones, since),
@@ -3474,6 +3566,8 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             workflow_instances: filter_tombs(&d.tombstones.workflow_instances, since),
             auth_services: filter_tombs(&d.tombstones.auth_services, since),
             access_apps: filter_tombs(&d.tombstones.access_apps, since),
+            vuln_configs: filter_tombs(&d.tombstones.vuln_configs, since),
+            vuln_rule_sets: filter_tombs(&d.tombstones.vuln_rule_sets, since),
         },
     };
     Ok(DomainDelta {
@@ -3674,6 +3768,8 @@ fn merge_delta_data(
     changed |= merge_collection(&mut rev, clock, &mut d.workflows, &mut d.tombstones.workflows, payload.workflows, payload.tombstones.workflows, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.workflow_instances, &mut d.tombstones.workflow_instances, payload.workflow_instances, payload.tombstones.workflow_instances, crate::workers::workflows::Instance::key, |i| &i.sync, |i| &mut i.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.auth_services, &mut d.tombstones.auth_services, payload.auth_services, payload.tombstones.auth_services, |a| a.id.clone(), |a| &a.sync, |a| &mut a.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.vuln_configs, &mut d.tombstones.vuln_configs, payload.vuln_configs, payload.tombstones.vuln_configs, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.vuln_rule_sets, &mut d.tombstones.vuln_rule_sets, payload.vuln_rule_sets, payload.tombstones.vuln_rule_sets, |v| v.id.clone(), |v| &v.sync, |v| &mut v.sync);
 
     // Keep purge ring bounded by newest `updated_ms`.
     if d.purges.len() > 50 {
@@ -4310,6 +4406,43 @@ mod tests {
         assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
         let left: Vec<String> = accel.list_tunnels().into_iter().map(|t| t.name).collect();
         assert_eq!(left, ["keep"]);
+    }
+
+    #[tokio::test]
+    async fn the_vulnerability_patches_replicate_and_old_state_without_them_still_loads() {
+        let (peer, accel, _) = peer_and_accelerate_node().await;
+        peer.update_vuln_config_async(|c| c.set_override("CVE-2021-41773", &serde_json::json!({ "enabled": false })).map(|_| ())).await.unwrap();
+        let rule = crate::vulnpatch::VulnRule {
+            id: "CVE-2021-41773".into(),
+            cve: "CVE-2021-41773".into(),
+            description: "Apache 2.4.49 - Path Traversal".into(),
+            severity: "high".into(),
+            kev: true,
+            kev_date: "2021-11-03".into(),
+            confidence: "high".into(),
+            template: "CVE-2021-41773".into(),
+            source: "https://templates.example.com/x.yaml".into(),
+            added: 1,
+            fetched: 1,
+            signatures: vec![crate::vulnpatch::Signature { method: "GET".into(), path: vec!["/icons/../etc/passwd".into()], tokens: vec![] }],
+        };
+        peer.put_vuln_rule_set_async(crate::vulnpatch::VulnRuleSet { version: 3, rules: vec![rule], ..Default::default() }).await.unwrap();
+        assert!(peer.snapshot().vuln_patches.is_some());
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        assert_eq!(accel.vuln_rule_set().version, 3);
+        assert!(accel.vuln_config().overrides.contains_key("CVE-2021-41773"));
+        assert!(accel.snapshot().vuln_patches.is_some(), "the accelerate node evaluates them too");
+        // state written before they existed has neither collection nor zone setting
+        let mut old = serde_json::to_value(&*peer.data.lock().unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("vuln_configs");
+        old.as_object_mut().unwrap().remove("vuln_rule_sets");
+        old["zones"][0]["settings"].as_object_mut().unwrap().remove("vuln_patches");
+        let back: Data = serde_json::from_value(old).unwrap();
+        assert!(back.vuln_rule_sets.is_empty() && back.vuln_configs.is_empty());
+        assert_eq!(back.zones[0].settings.vuln_patches, "default");
+        // and a node that has none writes none (the configuration version stays the old one)
+        let fresh = serde_json::to_value(Data::default()).unwrap();
+        assert!(fresh.get("vuln_configs").is_none() && fresh.get("vuln_rule_sets").is_none());
     }
 
     #[tokio::test]

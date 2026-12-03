@@ -113,6 +113,10 @@ pub enum Trouble {
     Transport(&'static str, String),
 }
 
+/// The most of an issuer's answer that is read: token, user info and
+/// discovery answers are a few KiB.
+pub const MAX_ANSWER: usize = 1 << 20;
+
 /// One request to the issuer, through this node's own upstream client.
 pub async fn send(edge: &Edge, url: &str, method: Method, headers: Vec<(&str, String)>, body: Bytes) -> Result<(StatusCode, Bytes), Trouble> {
     use http_body_util::BodyExt;
@@ -131,7 +135,11 @@ pub async fn send(edge: &Edge, url: &str, method: Method, headers: Vec<(&str, St
     }
     let resp = edge.upstream.send(&target, req).await.map_err(|e| Trouble::Transport(transport_class(&e), format!("{e:?}")))?;
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.map_err(|e| Trouble::Transport("read", e.to_string()))?.to_bytes();
+    let bytes = http_body_util::Limited::new(resp.into_body(), MAX_ANSWER)
+        .collect()
+        .await
+        .map_err(|e| Trouble::Transport("read", e.to_string()))?
+        .to_bytes();
     Ok((status, bytes))
 }
 

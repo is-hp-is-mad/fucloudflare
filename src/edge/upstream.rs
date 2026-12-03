@@ -154,10 +154,11 @@ impl Connection for Stream {
 }
 
 /// Link-local and cloud instance metadata addresses (e.g. AWS IMDS
-/// 169.254.169.254 / fd00:ec2::254): never a legitimate origin.
+/// 169.254.169.254 / fd00:ec2::254, Alibaba Cloud's 100.100.100.200): never
+/// a legitimate origin.
 pub fn is_blocked_metadata_ip(ip: std::net::IpAddr) -> bool {
     match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => v4.is_link_local(),
+        std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.octets() == [100, 100, 100, 200],
         std::net::IpAddr::V6(v6) => {
             let s = v6.segments();
             (s[0] & 0xffc0) == 0xfe80 || (s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254])
@@ -165,27 +166,45 @@ pub fn is_blocked_metadata_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// An IPv4 address that reaches no public host: loopback, "this network"
+/// (0.0.0.0/8), RFC 1918, CGNAT (100.64.0.0/10), link-local, IETF protocol
+/// assignments (192.0.0.0/24), benchmarking (198.18.0.0/15), multicast and
+/// the reserved 240.0.0.0/4 with the broadcast address.
+fn private_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 0
+        || v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || v4.is_multicast()
+        || o[0] >= 240
+}
+
 /// Returns true for loopback, unspecified, link-local/metadata, RFC 1918,
-/// CGNAT (100.64.0.0/10), and IPv6 ULA (fc00::/7) addresses.
+/// CGNAT (100.64.0.0/10), other reserved IPv4 ranges (see `private_v4`),
+/// IPv6 ULA (fc00::/7), site-local (fec0::/10) and multicast addresses, and
+/// for private IPv4 addresses carried in IPv6 (mapped, NAT64 64:ff9b::/96,
+/// 6to4 2002::/16), which a NAT64 or 6to4 gateway would deliver.
 pub fn is_private_or_reserved_ip(ip: std::net::IpAddr) -> bool {
     if is_blocked_metadata_ip(ip) {
         return true;
     }
     match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_unspecified()
-                || v4.is_private()
-                || v4.is_link_local()
-                || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
-        }
+        std::net::IpAddr::V4(v4) => private_v4(v4),
         std::net::IpAddr::V6(v6) => {
             let s = v6.segments();
+            let embedded = |hi: u16, lo: u16| std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
             v6.is_loopback()
                 || v6.is_unspecified()
+                || v6.is_multicast()
                 || (s[0] & 0xfe00) == 0xfc00
                 || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+                || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && private_v4(embedded(s[6], s[7])))
+                || (s[0] == 0x2002 && private_v4(embedded(s[1], s[2])))
         }
     }
 }
@@ -381,6 +400,67 @@ impl Upstream {
             Err(_) => Err(UpstreamError::Timeout),
             Ok(Err(e)) => Err(classify(&e)),
             Ok(Ok(resp)) => Ok(resp),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn metadata_addresses_of_every_big_cloud_are_refused() {
+        // AWS, GCP, Azure, Oracle, Tencent (link-local), AWS over IPv6, and
+        // Alibaba Cloud's, which is not link-local but in the CGNAT range
+        for a in ["169.254.169.254", "169.254.0.23", "fd00:ec2::254", "100.100.100.200", "::ffff:100.100.100.200"] {
+            assert!(is_blocked_metadata_ip(ip(a)), "{a}");
+            assert!(is_private_or_reserved_ip(ip(a)), "{a}");
+        }
+        for a in ["100.100.100.201", "192.0.2.10", "2001:db8::1"] {
+            assert!(!is_blocked_metadata_ip(ip(a)), "{a}");
+        }
+    }
+
+    #[test]
+    fn addresses_that_reach_no_public_host_are_private_or_reserved() {
+        for a in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            // "this network": Linux connects 0.x.y.z to the host itself
+            "0.1.2.3",
+            "192.0.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
+            "255.255.255.255",
+            "224.0.0.1",
+            "239.255.255.250",
+            "::1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            // IPv4 inside IPv6: mapped, NAT64 and 6to4 of private addresses
+            "::ffff:127.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:1",
+            "2002:c0a8:101::1",
+            "2002:7f00:1::",
+        ] {
+            assert!(is_private_or_reserved_ip(ip(a)), "{a} must be refused");
+        }
+        for a in ["1.1.1.1", "100.128.0.1", "198.20.0.1", "223.255.255.1", "2606:4700::1111", "64:ff9b::101:101", "2002:101:101::1", "192.0.2.10", "2001:db8::1"] {
+            assert!(!is_private_or_reserved_ip(ip(a)), "{a} is a public address");
         }
     }
 }

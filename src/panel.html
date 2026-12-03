@@ -774,7 +774,7 @@ const RULES = {
 };
 const TONE = { block: "bad", js_challenge: "warn", managed_challenge: "warn", skip: "ok" };
 const ACT = { block: "拦截", js_challenge: "JS 质询", managed_challenge: "人机验证", log: "仅记录", skip: "放行", challenge: "质询", allow: "放行" };
-const SRC = { firewall: "防火墙", waf: "托管 WAF", rate_limit: "限速", ratelimit: "限速", api_shield: "API Shield" };
+const SRC = { firewall: "防火墙", waf: "托管 WAF", rate_limit: "限速", ratelimit: "限速", api_shield: "API Shield", vuln_patch: "漏洞虚拟补丁" };
 function colFmt(k, f) {
   if (k === "expression") return r => (r.expression ? `<code class="expr">${esc(r.expression)}</code>` : '<span class="hint">全部请求</span>');
   if (k === "enabled") return r => (r.enabled ? '<span class="st ok">启用</span>' : '<span class="st">停用</span>');
@@ -1074,7 +1074,8 @@ const ZONE = {
   },
   async security(z) {
     return { sub: "托管规则集、自定义防火墙规则和限速。防火墙规则可按国家或运营商屏蔽访问（CDN 屏蔽）。", body:
-      card("托管 WAF 规则集", "", setRow("规则集模式", "检测 SQL 注入、XSS、路径穿越等常见攻击特征。", sel("waf", z.settings.waf, [["block", "拦截"], ["log", "仅记录"], ["off", "关闭"]], "托管 WAF 规则集"))) +
+      card("托管 WAF 规则集", "", setRow("规则集模式", "检测 SQL 注入、XSS、路径穿越等常见攻击特征。", sel("waf", z.settings.waf, [["block", "拦截"], ["log", "仅记录"], ["off", "关闭"]], "托管 WAF 规则集")) +
+        setRow("漏洞虚拟补丁", `账户级的 <a href="#/vulnpatch">漏洞虚拟补丁</a>：拦截看起来像公开漏洞利用代码的请求（规则随 CISA KEV 和 nuclei-templates 自动更新）。和上面的模式无关，关闭托管 WAF 不会关闭它。`, sel("vuln_patches", z.settings.vuln_patches || "default", [["default", "跟随账户设置"], ["off", "这个域名关闭"]], "漏洞虚拟补丁"))) +
       card("安全级别", "", setRow("安全级别", "按访客 IP 的威胁分（IP 纯净度库：滥用名单、近期攻击、Tor、VPN、机房）决定谁要先过人机验证；级别越高，验证要做的计算越多、对可疑环境越不宽容。受攻击模式：所有人都要验证。", sel("security_level", z.settings.security_level, [["off", "关闭"], ["low", "简易：威胁分 ≥ 80"], ["medium", "中等：威胁分 ≥ 50"], ["high", "严格：威胁分 ≥ 25（含机房 IP）"], ["under_attack", "受攻击模式：所有人"]], "安全级别")) +
         (z.settings.auto_level_until ? `<div class="note warn">自动防火墙检测到大量攻击，暂时开启了受攻击模式，到 ${when(new Date(z.settings.auto_level_until * 1000).toISOString())} 恢复为“${esc(z.settings.auto_level_restore)}”。</div>` : "") +
         setRow("页面内人机验证脚本", "在站点的 HTML 页面里加一行脚本：空闲时在后台悄悄完成验证；页面里的 fetch 请求被要求验证时，就地弹出验证框，通过后自动重发，不用刷新页面。只在这个域名可能要求验证时才加。", sw("challenge_script", z.settings.challenge_script, "页面内人机验证脚本"))) +
@@ -2061,6 +2062,7 @@ const NAV = [
   ["proxy", "反向代理 (Caddy)", "proxy"],
   ["alerts", "告警", "bolt"],
   ["challenges", "人机验证", "shield"],
+  ["vulnpatch", "漏洞虚拟补丁", "ban"],
   ["hyperdrive", "Hyperdrive", "db", "admin"],
   ["authsvc", "认证服务", "key", "admin"],
   ["access", "Access 设置", "lock", "admin"],
@@ -2988,7 +2990,7 @@ Object.assign(A, {
 const ALERT_EVENTS = [
   ["node_offline", "节点离线（连续 3 次检查）"], ["sync_lagging", "同步落后（在线但 5 分钟未同步）"], ["certificate_failing", "证书签发失败或 14 天内到期"],
   ["traffic_limit", "节点流量到档"], ["under_attack", "被自动切到受攻击模式"], ["origin_errors", "5 分钟内回源错误达到阈值"],
-  ["new_script", "页面加载了新脚本（区域需在 Page Shield 里开启告警）"]];
+  ["new_script", "页面加载了新脚本（区域需在 Page Shield 里开启告警）"], ["vuln_patch_kev", "一小时内有 KEV 漏洞虚拟补丁命中"]];
 const ALERT_EV = Object.fromEntries(ALERT_EVENTS);
 async function viewAlerts() {
   const [channels, act] = await Promise.all([api("GET", "/alerts/channels"), api("GET", "/alerts/active")]);
@@ -3064,6 +3066,77 @@ Object.assign(A, {
     if (!(await confirmBox("轮换这个组件的密钥？", "会生成新的密钥，旧的立即失效，网站后端要马上换上新的。", "轮换", false))) return;
     const w = await api("POST", `/challenges/widgets/${d.id}/rotate_secret`, { invalidate_immediately: true });
     await secretBox("密钥已轮换", w); render();
+  },
+});
+
+// ------------------------------------------------- vulnerability patches ----
+// Request signatures made from public exploit templates for CVEs (CISA KEV and
+// nuclei-templates), fetched by one node and replicated. Everything that comes
+// from the feeds is untrusted text: it is only ever shown through esc().
+const VUI = { f: "" };
+const VACT = { block: "拦截", log: "仅记录" };
+const VFILTERS = [["", "全部规则"], ["kev", "KEV 在野利用"], ["block", "正在拦截"], ["log", "仅记录"], ["probation", "观察期内"], ["disabled", "已停用"], ["hits", "有命中"]];
+const vulnShown = r => !VUI.f || (VUI.f === "kev" ? r.kev : VUI.f === "probation" ? r.on_probation : VUI.f === "disabled" ? !r.enabled : VUI.f === "hits" ? r.hits > 0 : r.action === VUI.f);
+const vulnAction = r => !r.enabled ? '<span class="st">已停用</span>'
+  : `<span class="tag ${r.action === "block" ? "bad" : ""}">${esc(VACT[r.action] || r.action)}</span>${r.on_probation ? ` <span class="tag warn" title="观察期到 ${esc(when(r.probation_until))}，之后按默认动作“${esc(VACT[r.default_action] || r.default_action)}”">观察期</span>` : ""}${r.override ? ' <span class="tag pri">单独设置</span>' : ""}`;
+async function viewVulnPatches() {
+  const [cfg, rules] = await Promise.all([api("GET", "/vuln_patches"), api("GET", "/vuln_patches/rules?per_page=5000")]);
+  C.vulnCfg = cfg;
+  C.vulnRules = rules;
+  const admin = me.role === "admin", st = cfg.status || {};
+  const shown = rules.filter(vulnShown);
+  const errs = (st.errors || []).length ? `<div class="note warn" style="margin:0 16px 14px">上次获取有问题，已有的规则照常生效：<ul>${st.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>` : "";
+  const status = card("规则源", admin ? btn("vulnRefresh", "立即获取", {}, "sm") + btn("vulnSettings", "设置", {}, "pri sm") : "",
+    `<div class="tiles">${tile("规则", num(st.rules), `其中 ${num(st.kev_rules)} 条是 KEV 在野利用`, "", "shield")}${tile("上次成功获取", st.last_success ? when(st.last_success) : "还没有", st.node ? "由节点 " + st.node : "", "", "data")}${
+      tile("模板", num(st.templates_converted), `${num(st.templates_skipped)} 个无法可靠转换，已跳过`, "", "code")}${tile("状态", cfg.enabled ? "开启" : "已关闭", cfg.enabled ? `每 ${cfg.interval_hours} 小时由 ${cfg.fetching_node || "—"} 获取` : "不获取也不检查", "", "bolt")}</div>` + errs +
+    setRow("默认动作", `KEV 列出的 CVE：<b>${esc(VACT[cfg.kev_action] || cfg.kev_action)}</b>；其他：<b>${esc(VACT[cfg.other_action] || cfg.other_action)}</b>${cfg.include_non_kev ? "" : "（不收录 KEV 之外的 CVE）"}。新规则先在观察期内只记录 ${esc(cfg.probation_hours)} 小时，再按默认动作执行。`, "") +
+    setRow("数据来源", `CISA KEV（公有领域）与 ProjectDiscovery nuclei-templates（MIT 许可）。${cfg.refresh_requested ? "已请求在 " + when(cfg.refresh_requested) + " 立即获取。" : ""}`, ""));
+  const list = card(`规则 <span class="cnt">${shown.length}</span>`,
+    `<select id="vulnFilter" aria-label="筛选规则">${VFILTERS.map(([v, t]) => `<option value="${v}" ${v === VUI.f ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>` +
+    (rules.length ? `<input type="search" placeholder="搜索 CVE 或说明" data-filter="vulnRules" value="${esc(F.vulnRules || "")}" aria-label="搜索漏洞虚拟补丁">` : ""),
+    table([
+      { label: "CVE", fmt: r => `<b class="mono">${esc(r.cve)}</b>${r.kev ? ` <span class="tag bad" title="${esc(r.kev_date ? "列入 KEV：" + r.kev_date : "KEV")}">KEV</span>` : ""}` },
+      { label: "说明", fmt: r => `<div style="white-space:normal;max-width:36em">${esc(r.description)}</div>` },
+      { label: "严重程度", fmt: r => show(r.severity) },
+      { label: "动作", fmt: vulnAction },
+      { label: "命中", fmt: r => (r.hits ? `<span title="${esc("最近一次 " + when(r.last_hit))}">${num(r.hits)}</span>` : '<span class="hint">0</span>'), cls: "num" },
+      { label: "加入于", fmt: r => when(r.added) },
+    ], shown, r => lk("vulnRule", "详情", { id: r.id }) + (admin ? lk("vulnOverride", "设置", { id: r.id }) : ""),
+    rules.length ? "<b>没有符合筛选的规则</b>" : `<b>还没有规则</b>${cfg.enabled ? "开启后由一个节点获取 KEV 目录和 nuclei 模板，几分钟内会出现在这里。" : "漏洞虚拟补丁已关闭。"}`, "vulnRules"));
+  return { title: "漏洞虚拟补丁", sub: "按公开漏洞自动更新的防火墙规则：从正被在野利用的 CVE（CISA KEV）和公开的漏洞利用模板（nuclei-templates）生成请求特征，只拦截看起来像公开利用代码的请求。它不能代替打补丁。命中记在安全事件里，来源 <code>vuln_patch</code>，规则 ID 是 CVE 编号；域名可以在自己的安全设置里关闭。",
+    acts: admin ? btn("vulnSettings", "设置", {}, "pri") : "", body: status + list };
+}
+Object.assign(VIEWS, { vulnpatch: viewVulnPatches });
+Object.assign(A, {
+  vulnSettings: () => openForm("漏洞虚拟补丁设置", [
+    { k: "enabled", label: "开启（关闭后不再获取，也不检查请求）", type: "check" },
+    { k: "kev_action", label: "KEV 列出的 CVE 的默认动作", type: "select", options: [["block", "拦截"], ["log", "仅记录"]] },
+    { k: "other_action", label: "其他 CVE 的默认动作", type: "select", options: [["block", "拦截"], ["log", "仅记录"]] },
+    { k: "include_non_kev", label: "也收录 KEV 之外的 CVE 模板", type: "check" },
+    { k: "probation_hours", label: "观察期（小时，0 = 立即按默认动作）", type: "number", min: 0, hint: "新规则在观察期内只记录不拦截，误报先出现在安全事件里" },
+    { k: "interval_hours", label: "获取间隔（小时）", type: "number", min: 1 },
+    { k: "max_rules", label: "规则数上限", type: "number", min: 1 },
+    { k: "kev_urls", label: "KEV 目录地址（https，多个用逗号分隔，依次尝试）", type: "list" },
+    { k: "index_url", label: "nuclei 模板索引地址（https）" },
+    { k: "templates_url", label: "nuclei 模板文件地址前缀（https）" },
+  ], C.vulnCfg || {}, v => api("PATCH", "/vuln_patches", v), true),
+  vulnRefresh: async () => { await api("POST", "/vuln_patches/refresh"); toast("已请求，获取的节点会在一分钟内开始"); render(); },
+  vulnOverride: d => {
+    const r = byId("vulnRules", d.id), o = r.override || {};
+    openForm("规则 " + (r.cve || d.id), [
+      { type: "head", label: `默认动作：${VACT[r.default_action] || r.default_action || "—"}${r.on_probation ? "（观察期内先只记录）" : ""}` },
+      { k: "enabled", label: "启用这条规则", type: "check" },
+      { k: "action", label: "动作", type: "select", options: [["default", "按默认（含观察期）"], ["block", "拦截（立即生效）"], ["log", "仅记录"]] },
+    ], { enabled: r.override ? o.enabled : true, action: o.action || "default" }, v => api("PATCH", "/vuln_patches/rules/" + encodeURIComponent(d.id), v));
+  },
+  vulnRule: d => {
+    const r = byId("vulnRules", d.id);
+    const sigs = (r.signatures || []).map(s => `<li><span class="mono">${esc(s.method)} ${esc(s.path || "（任意路径）")}</span>${(s.fragments || []).map(f => `<br><span class="hint">${esc(f.part)} 含</span> <code>${esc(f.value)}</code>`).join("")}</li>`).join("");
+    showBox(r.cve || d.id, `<p>${esc(r.description)}</p><dl class="kv">
+      <dt>规则 ID</dt><dd class="mono">${esc(r.id)}</dd><dt>KEV</dt><dd>${r.kev ? "是" + (r.kev_date ? "，" + esc(r.kev_date) + " 列入" : "") : "否"}</dd>
+      <dt>模板</dt><dd class="mono">${esc(r.template)}</dd><dt>来源</dt><dd class="mono" style="word-break:break-all">${esc(r.source)}</dd>
+      <dt>可信度</dt><dd>${esc(r.confidence)}</dd><dt>加入于</dt><dd>${when(r.added)}</dd><dt>观察期到</dt><dd>${when(r.probation_until)}</dd></dl>
+      <p class="hint">匹配下面任一种请求（路径不分大小写，查询串、请求体和请求头先解码再比较）：</p><ul>${sigs}</ul>`);
   },
 });
 
@@ -3375,6 +3448,7 @@ document.addEventListener("click", e => {
 });
 document.addEventListener("change", e => {
   const el = e.target;
+  if (el.id === "vulnFilter") { VUI.f = el.value; return render(); }
   if (el.id === "zsw") return go(el.value ? `#/zone/${el.value}/${S.view === "zone" ? S.tab : "overview"}` : "#/zones");
   const key = el.dataset && el.dataset.set;
   if (!key) return;

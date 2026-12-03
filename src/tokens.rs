@@ -102,12 +102,15 @@ pub enum Area {
     /// Tunnels to private networks (crate::tunnel). Unlike the other
     /// account-level areas, users who are not administrators have their own.
     Tunnels,
+    /// The account's WAF rules kept for every zone: the vulnerability
+    /// patches (crate::vulnpatch).
+    AccountWaf,
 }
 
 impl Area {
     fn scope(self) -> Scope {
         match self {
-            Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::Fleet | Area::AccountAnalytics | Area::AuditLogs | Area::Backup | Area::Lists | Area::Notifications | Area::Turnstile | Area::Hyperdrive | Area::AccessSettings | Area::Tunnels => {
+            Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::Fleet | Area::AccountAnalytics | Area::AuditLogs | Area::Backup | Area::Lists | Area::Notifications | Area::Turnstile | Area::Hyperdrive | Area::AccessSettings | Area::Tunnels | Area::AccountWaf => {
                 Scope::Account
             }
             Area::Tokens => Scope::User,
@@ -194,6 +197,8 @@ groups! {
     "611b776ff84c4e9e9ec31805576ae7d5" "Access: Organizations, Identity Providers, and Groups Write" AccessSettings true "Change the Access settings (identity provider, client) and rotate its signing key";
     "efea2ab8357b47888938f101ae5e053f" "Cloudflare Tunnel Read" Tunnels false "Read tunnels, their ingress rules and connections (never their tokens)";
     "c07321b023e944ff818fec44d8203567" "Cloudflare Tunnel Write" Tunnels true "Create, change and delete tunnels and rotate their tokens";
+    "56b2af4e5f8e4a4b9e3d1c7f0a2b6d84" "Account WAF Read" AccountWaf false "Read the vulnerability patches: their settings, feed status and rules";
+    "c3e81d0f2a7b4f69b5d4e6a1f7c9b230" "Account WAF Write" AccountWaf true "Change the vulnerability patches: their settings and per-rule overrides, and ask for a fetch";
     "0cc3a61731504c89b99ec1be78b77aa0" "API Tokens Read" Tokens false "List your API tokens";
     "686d18d5ac6c441c867cbf6771e58a0a" "API Tokens Write" Tokens true "Create, change, roll and delete your API tokens";
 }
@@ -308,6 +313,7 @@ pub fn need(path: &str) -> Need {
         ["hyperdrive", "configs", ..] => Need::Account(Area::Hyperdrive),
         ["access", ..] => Need::Account(Area::AccessSettings),
         ["cfd_tunnel", ..] => Need::Account(Area::Tunnels),
+        ["vuln_patches", ..] => Need::Account(Area::AccountWaf),
         ["fleet", ..] | ["nodes", ..] | ["steering", ..] | ["proxy", ..] | ["system", ..] | ["releases", ..] | ["warp", ..] | ["email", "status"] => {
             Need::Account(Area::Fleet)
         }

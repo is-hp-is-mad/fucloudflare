@@ -150,6 +150,8 @@ come back the same way, so the agent can correct them.
 | `fucf_tunnel_create` | `POST /cfd_tunnel` (tunnel) | |
 | `fucf_certificates_list` | `GET /zones/{zone_id}/ssl/certificate_packs` | read-only |
 | `fucf_request_logs` | `GET /zones/{zone_id}/logs/requests` (since, limit, status, host, path, ip) | read-only |
+| `fucf_vuln_patches_list` | `GET /vuln_patches/rules` (search, cve, kev, action, hits, page, per_page) | read-only |
+| `fucf_vuln_patch_override` | `PATCH /vuln_patches/rules/{rule_id}` (changes) | destructive, idempotent |
 | `fucf_api_catalogue` | `GET /api_catalogue` (search, method, page, per_page) | read-only |
 | `fucf_api_request` | any route: method, path (starting with `/client/v4/`), query, body | destructive |
 
@@ -386,6 +388,7 @@ Settings that belong here:
 | `security_level` | `off` (also `essentially_off`, the same here), `low` (threat score ≥ 80 is challenged), `medium` (≥ 50), `high` (≥ 25: data centres too), `under_attack` (everybody). Higher levels also ask for more work and tolerate less doubt. |
 | `challenge_script` | `true`: the fcf script goes into the site's HTML pages. It passes the check quietly in the background, and settles challenged `fetch` requests in place (a click box over the page, then the request is sent again: no reload). |
 | `waf` | managed ruleset: `block`, `log`, `off` |
+| `vuln_patches` | the [vulnerability patches](#vulnerability-patches): `default` (as the account has them) or `off` (this zone opts out) |
 | `auto_firewall` | ban addresses from recent security events (see below) |
 | `decoy_subdomains` | every name without records resolves, and nothing answers there |
 
@@ -1591,6 +1594,91 @@ curl -s -X DELETE $BASE/rules/lists/$L/items -H "Authorization: Bearer $TOKEN" \
 GET    /zones/{id}/security/events?limit=100      newest first (at most 5000), from the whole fleet
 GET    /steering/test?ip=&ua=                     where an address is placed, and its threat score
 ```
+
+An event's `source` is `firewall`, `api_shield`, `ai_bots`, `ratelimit`, `security_level`,
+`vuln_patch` (its `rule_id` is the CVE, see [Vulnerability patches](#vulnerability-patches)),
+`managed` or `origin`.
+
+### Vulnerability patches
+
+WAF signatures that keep themselves up to date from public disclosures. One node at a time (the
+leader among the online peers, as for ACME and Workers cron triggers) fetches, every
+`interval_hours` (6 by default):
+
+- CISA's [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)
+  catalogue (JSON; a work of the US government, public domain): which CVEs are exploited in the wild,
+  and since when;
+- the CVE templates of ProjectDiscovery's
+  [nuclei-templates](https://github.com/projectdiscovery/nuclei-templates) (MIT licence): first their
+  index (`cves.json`), then the template of each CVE wanted.
+
+Each template's requests become signatures of the exploit *request*, never of the response: the
+method, the path (a template variable becomes a part that may be anything but `/`) and up to three
+fragments of the query, the body or a header that mark an exploit (`../`, `${jndi:`, `<?php`, an
+OGNL expression, a shell command, ...). Paths and fragments are compared decoded once and twice,
+lowercase and without white space. A template that cannot be turned into such a signature with
+confidence is skipped, with the reason in the status: one that only reads a version (a readme, a
+`compare_versions` matcher), one on a path every site has (`/`, `/login`, `/wp-login.php`, ...)
+without an exploit marker, one whose only test is in the response. Signatures with an exploit
+marker on a specific path are of `high` confidence, the others `medium`.
+
+The rules are one replicated, versioned set, stored once for the fleet (not per zone), and evaluated
+in the managed-rules step of every zone whose `vuln_patches` setting is not `off`, before the managed
+ruleset (independently of the `waf` setting). A hit is a security event with the source `vuln_patch`
+and the CVE as its `rule_id`; a rule that blocks answers 403, as the firewall does. What a rule does:
+
+- CVEs in the KEV catalogue whose signature is of high confidence: `kev_action` (default `block`);
+  every other rule: `other_action` (default `log`);
+- a rule new to the set only logs for `probation_hours` (default 24, 0: its action at once) before a
+  `block` applies, so that a bad signature shows in the security events before it blocks anybody.
+  Watch the events of the `vuln_patch` source after a fetch brought new rules;
+- an override of one rule disables it or gives it an action of its own, at once (no probation).
+
+```
+GET    /vuln_patches                         the settings, the feeds' status and the node that fetches
+PATCH  /vuln_patches                         {"enabled", "kev_action", "other_action", "kev_urls", "index_url",
+                                              "templates_url", "interval_hours", "probation_hours",
+                                              "include_non_kev", "max_rules"}
+GET    /vuln_patches/status                  last attempt and success, node, counts, skipped templates, errors
+POST   /vuln_patches/refresh                 fetch now (the fetching node picks it up within a minute)
+GET    /vuln_patches/rules?search=&cve=&kev=&action=&hits=&on_probation=&page=&per_page=
+GET    /vuln_patches/rules/{rule_id}         one rule: signatures, provenance, action, hits
+PATCH  /vuln_patches/rules/{rule_id}         {"enabled": false} | {"action": "block" | "log" | "default"}
+```
+
+- Settings: `enabled` (default `true`: fetch and apply), `kev_action` and `other_action` (`block` or
+  `log`), `kev_urls` (1 to 4 URLs tried in order; CISA's own and its copy on GitHub by default),
+  `index_url` and `templates_url` (nuclei-templates on GitHub by default; the template's
+  `file_path` is appended to `templates_url`, which ends with `/`), `interval_hours` (1 to 168),
+  `probation_hours` (0 to 720), `include_non_kev` (default `false`: only CVEs in the KEV catalogue;
+  `true` adds every CVE template, with `other_action`), `max_rules` (1 to 10000, default 2000; KEV
+  CVEs first, the newest listed first, then by severity). Feed URLs are `https://` without a user name
+  or password.
+- A rule: `id` (the template's id, which is the CVE id), `cve`, `description`, `severity`, `kev` and
+  `kev_date`, `confidence`, `template`, `source` (the URL it was read from), `added` and
+  `probation_until`, `default_action`, `enabled`, `action` (what it does now), `on_probation`,
+  `override`, `signatures` (`method`, `path` with `*` for a variable part, `fragments`), `hits` and
+  `last_hit` (in the security events the answering node keeps, of the zones the caller may see).
+- Reading needs the Account WAF Read permission (any panel role); changing the settings, an
+  override or asking for a fetch is for administrators (Account WAF Write).
+- The feeds are untrusted input: downloads are capped (16 MiB for the catalogue, 32 MiB for the
+  index, 256 KiB per template), time-limited (30 s each, 15 minutes a run), go only to public
+  addresses (checked after DNS resolution) and follow no redirect. Templates are read by a bounded
+  YAML reader; nothing of them is executed, and no regular expression of theirs is ever compiled:
+  the edge's patterns are built from literal pieces, escaped, with the linear-time `regex` crate and
+  size limits. Rules, signatures (16 per rule), fragments (3 per signature, 64 bytes each) and paths
+  (512 bytes) are capped, and so is the number of templates read per run (1500).
+- A fetch that fails keeps the last good rules; so does an index that shrank to less than half of the
+  last one. A template is read again a week after it was last read; a skipped one is not looked at
+  again for as long.
+- Matching stays cheap: signatures are filed by the first segment of their path, the method is
+  compared first, then the path, and only then the fragments.
+
+What it does not do: it is no replacement for patching. A signature only catches requests that look
+like the published exploit (an attacker who changes the path or the encoding beyond what is
+normalized here gets through), templates that need several steps are matched step by step, and
+nothing is known of vulnerabilities without a public nuclei template. Keep the software behind the
+edge up to date.
 
 ### Page Shield
 
@@ -3379,6 +3467,7 @@ is told again.
 | `under_attack` | the automatic firewall switched a zone to under attack mode (not when it was set by hand) | the zone is switched back |
 | `origin_errors` | 3 origin error events of one zone within 5 minutes (each failing host is logged at most once a minute per status and node) | 5 minutes pass without one |
 | `new_script` | a zone with Page Shield and its `alerts` on has scripts its pages loaded for the first time within the last hour. The message names up to 5 and counts the rest. A new script in a later hour is told again, so a flood is told at most once an hour per zone | an hour passes without a new script |
+| `vuln_patch_kev` | a [vulnerability patch](#vulnerability-patches) of a CVE in the KEV catalogue hit a request of the zone (logged or blocked) within the last hour. The message names up to 5 CVEs and counts the rest; told at most once an hour per zone | an hour passes without such a hit |
 
 ```
 GET    /alerts/channels

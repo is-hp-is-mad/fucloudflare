@@ -266,6 +266,15 @@ routes! {
         PATCH "/zones/{zone_id}/access/apps/{item_id}" "Change an Access application";
         DELETE "/zones/{zone_id}/access/apps/{item_id}" "Delete an Access application";
     }
+    "Vulnerability patches" {
+        GET "/vuln_patches" "The vulnerability patches' settings and the status of their feeds";
+        PATCH "/vuln_patches" "Change the vulnerability patches' settings (on/off, actions, feed URLs, interval, probation)";
+        GET "/vuln_patches/status" "How the last fetches of the feeds went: when, by which node, counts and errors";
+        POST "/vuln_patches/refresh" "Ask for a fetch of the feeds now";
+        GET "/vuln_patches/rules" "The rules made from the feeds (?search=, ?cve=, ?kev=, ?action=, ?hits=, ?on_probation=)";
+        GET "/vuln_patches/rules/{rule_id}" "One rule: its signatures, provenance, action and hits";
+        PATCH "/vuln_patches/rules/{rule_id}" "Disable a rule or give it an action of its own";
+    }
     "Page Shield" {
         GET "/zones/{zone_id}/page_shield" "Page Shield settings";
         PATCH "/zones/{zone_id}/page_shield" "Change Page Shield settings";

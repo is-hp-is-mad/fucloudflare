@@ -164,9 +164,11 @@ pub async fn serve(root: &str, index_files: &[String], request_path: &str, metho
     let Ok(mut meta) = tokio::fs::metadata(&path).await else { return status(StatusCode::NOT_FOUND) };
     if meta.is_dir() {
         if !request_path.ends_with('/') {
-            // relative links in the index file need the trailing slash
+            // relative links in the index file need the trailing slash; one
+            // leading slash only, since "//host/" would send the visitor to
+            // another site
             let mut resp = status(StatusCode::PERMANENT_REDIRECT);
-            if let Ok(v) = HeaderValue::from_str(&format!("{request_path}/")) {
+            if let Ok(v) = HeaderValue::from_str(&format!("/{}/", request_path.trim_start_matches('/'))) {
                 resp.headers_mut().insert(header::LOCATION, v);
             }
             return resp;
@@ -332,6 +334,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("fucf-files-{}", uuid::Uuid::new_v4().simple()));
         let root = base.join("site");
         std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("evil.example")).unwrap();
         std::fs::write(root.join("index.html"), "<h1>home</h1>").unwrap();
         std::fs::write(root.join("sub/data.json"), "{\"a\":1}").unwrap();
         std::fs::write(root.join(".secret"), "no").unwrap();
@@ -358,6 +361,12 @@ mod tests {
         assert_eq!(text(r).await, "<h1>home</h1>");
         assert_eq!(get("/", vec![("if-none-match", etag)]).await.status(), 304);
         assert_eq!(get("/sub", vec![]).await.status(), 308);
+        assert_eq!(get("/sub", vec![]).await.headers()[header::LOCATION], "/sub/");
+        // a path that starts with two slashes is no redirect to another host
+        for (odd, to) in [("//evil.example", "/evil.example/"), ("///evil.example", "/evil.example/"), ("/%2fevil.example", "/%2fevil.example/")] {
+            let r = get(odd, vec![]).await;
+            assert_eq!((r.status().as_u16(), r.headers()[header::LOCATION].to_str().unwrap()), (308, to), "{odd}");
+        }
         assert_eq!(get("/sub/data.json", vec![]).await.headers()[header::CONTENT_TYPE], "application/json");
         for hidden in ["/.secret", "/../outside.txt", "/link.txt", "/missing"] {
             assert_eq!(get(hidden, vec![]).await.status(), 404, "{hidden}");

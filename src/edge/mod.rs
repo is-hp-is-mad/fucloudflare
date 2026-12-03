@@ -2509,7 +2509,7 @@ impl Edge {
                 (_, Some(p)) if !p.is_empty() => Some(&p[..]),
                 _ => None,
             };
-            let verdict = self.waf.check(zone, &info, inspect, ray);
+            let verdict = self.waf.check_patched(zone, &info, inspect, ray, snap.vuln_patches.as_deref());
             let skipped = verdict == Verdict::Skipped;
             let stopped = match verdict {
                 Verdict::Pass | Verdict::Skipped => None,
