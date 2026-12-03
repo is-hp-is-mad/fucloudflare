@@ -2425,7 +2425,8 @@ async fn proxy_rules_answer_by_themselves_and_serve_files() {
     assert_eq!((r.status, r.header("content-type"), r.body.as_str()), (200, Some("text/javascript; charset=utf-8"), "console.log(1)"));
     let r = get(&env, "example.com", "/static/docs/").await;
     assert_eq!((r.status, r.body.as_str()), (200, "<p>docs</p>"));
-    assert_eq!(get(&env, "example.com", "/static/../Cargo.toml").await.status, 404);
+    // (the edge refuses a path with dot segments before any rule sees it; the file server would not serve it either)
+    assert_eq!(get(&env, "example.com", "/static/../Cargo.toml").await.status, 400);
     // what no rule covers still goes to the origin
     assert!(get(&env, "example.com", "/hello").await.body.contains("origin=main"));
     let _ = std::fs::remove_dir_all(base);

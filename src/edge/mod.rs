@@ -94,6 +94,27 @@ const HOP_BY_HOP: &[&str] = &[
     "http2-settings",
 ];
 
+/// Whether a request path has `.` or `..` segments, read as an origin, a
+/// Worker's URL parser or another server behind the edge may read it (`%2e`
+/// for a dot, `%2f`, `%5c` and a backslash for a slash). The edge matches its rules,
+/// Access applications and routes against the path as written, while those
+/// resolve it to another one: `/cdn-cgi/../admin` is `/admin` to them.
+fn has_dot_segments(path: &str) -> bool {
+    let read = path.to_ascii_lowercase().replace("%2e", ".").replace("%2f", "/").replace("%5c", "/").replace('\\', "/");
+    read.split('/').any(|segment| segment == "." || segment == "..")
+}
+
+/// The Worker a zone's route sends a `/cdn-cgi/` path to: only a route
+/// written for `/cdn-cgi/` (its pattern names it), never one that covers
+/// the whole host, which leaves the edge's own endpoints to the edge. Not on
+/// a Worker custom domain, whose `/cdn-cgi/` stays the edge's too.
+fn cdn_cgi_worker<'a>(zone: &'a ZoneSnap, host: &str, path: &str) -> Option<&'a str> {
+    if zone.is_worker_domain(host) {
+        return None;
+    }
+    zone.routes.iter().filter(|r| r.pattern.contains("/cdn-cgi/")).find(|r| r.matches(host, path)).and_then(|r| r.script.as_deref())
+}
+
 /// Whether a request asks to switch to WebSocket, the one protocol the edge
 /// switches to: any other (`h2c` above all) would have the origin speak a
 /// protocol of its choosing on a connection the edge then only copies, past
@@ -2180,6 +2201,10 @@ impl Edge {
             .or_else(|| req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string))
             .ok_or_else(|| EdgeError::new(400, "Bad request", "missing Host header"))?;
         let host = request_host(&host);
+        // before anything is matched against the path (see `has_dot_segments`)
+        if has_dot_segments(req.uri().path()) {
+            return Err(EdgeError::new(400, "Bad request", "the path has . or .. segments"));
+        }
 
         // This node proving a name of its own (automatic HTTPS): whatever the
         // node's role or rules, the CA has to get its answer.
@@ -2307,6 +2332,7 @@ impl Edge {
 
         // The edge's own `/cdn-cgi/*` endpoints: allow explicit LocalProxyRule
         // (per-node or global) or WorkerRoute overrides before built-in fallback.
+        let cdn_cgi = cgi::endpoint(req.uri().path()).is_some();
         if let Some(endpoint) = cgi::endpoint(req.uri().path()).map(str::to_string) {
             // Access sign-ins (crate::edge::access) are the edge's alone: a Worker
             // routed on the team host (the identity provider itself, often) never sees them
@@ -2327,35 +2353,15 @@ impl Edge {
             {
                 return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
             }
-            // (a Worker custom domain leaves them to the edge: routes do not apply on its host)
-            if let Some(zone) = snap_cgi.edge_zone(&host).filter(|z| !z.is_worker_domain(&host)) {
-                let path = req.uri().path().to_string();
-                if let Some(route) = zone.routes.iter().find(|r| r.matches(&host, &path)) {
-                    if let Some(script_name) = &route.script {
-                        if let Some(script) = snap_cgi.workers.get(script_name).cloned() {
-                            let query = req.uri().query().unwrap_or("").to_string();
-                            let info = ReqInfo {
-                                ip: Some(ip),
-                                ssl,
-                                method: req.method().as_str().to_string(),
-                                host: host.clone(),
-                                path,
-                                query,
-                                headers: header_pairs(req.headers()),
-                                ..Default::default()
-                            };
-                            let (_, body) = req.into_parts();
-                            let bytes = body
-                                .collect()
-                                .await
-                                .map_err(|_| EdgeError::new(400, "Bad request", "could not read the request body"))?
-                                .to_bytes();
-                            return crate::workers::run(self.clone(), snap_cgi.clone(), script, info, bytes).await;
-                        }
-                    }
-                }
+            // A Worker route written for this path answers it instead (`cdn_cgi_worker`),
+            // after the zone's rules, Access and the rest, as any other request (below)
+            let routed = snap_cgi
+                .edge_zone(&host)
+                .and_then(|z| cdn_cgi_worker(z, &host, req.uri().path()))
+                .is_some_and(|name| snap_cgi.workers.contains_key(name));
+            if !routed {
+                return self.cdn_cgi(&endpoint, ip, ssl, req, &host, ray).await;
             }
-            return self.cdn_cgi(&endpoint, ip, ssl, req, &host, ray).await;
         }
 
         if let Some((_, api)) = self.panel.get().filter(|(panel_host, _)| *panel_host == host) {
@@ -2679,14 +2685,20 @@ impl Edge {
             // snippets: after the transform rules, before the route to a Worker (crate::workers::snippets)
             snippets = crate::workers::snippets::on_request(zone, &mut info, &mut headers).await?;
 
-            // the Worker custom domain of the host, else the most specific route (crate::workers::domains)
-            worker = zone.worker_for(&info.host, &info.path).and_then(|name| snap.workers.get(name));
+            // the Worker custom domain of the host, else the most specific route (crate::workers::domains);
+            // for a `/cdn-cgi/` path, a route written for it
+            let name = if cdn_cgi { cdn_cgi_worker(zone, &info.host, &info.path) } else { zone.worker_for(&info.host, &info.path) };
+            worker = name.and_then(|name| snap.workers.get(name));
             if worker.is_none() && zone.is_worker_domain(&info.host) {
                 // a custom domain has no origin to fall back on
                 return Err(EdgeError::new(500, "Worker not found", "the Worker of this custom domain is not on this node"));
             }
         }
 
+        // a `/cdn-cgi/` path is the edge's or a Worker's, never the origin's (a paused zone runs no Worker)
+        if cdn_cgi && worker.is_none() {
+            return Err(EdgeError::new(404, "Not found", "there is no such endpoint on this edge"));
+        }
         // the managed robots.txt needs the origin's whole file, uncompressed (a HEAD is fetched as a GET)
         let robots_head = robots.then(|| {
             let head = aibots::ask_whole(&mut headers, &mut info.method);

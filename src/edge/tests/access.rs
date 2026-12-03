@@ -444,7 +444,8 @@ async fn the_most_specific_application_decides_segment_by_segment() {
         let got = status("example.com", path).await;
         if want == 401 {
             // refused: by the gate, or before it by the firewall's own traversal check
-            assert!(got == 401 || got == 403, "{path}: {got}");
+            // or the edge's refusal of dot segments (400)
+            assert!(got == 401 || got == 403 || got == 400, "{path}: {got}");
             assert_eq!(env.hits.load(Ordering::SeqCst), hits, "{path} reached the origin");
         } else {
             assert_eq!(got, want, "{path}");
@@ -532,4 +533,29 @@ async fn id_tokens_must_come_from_the_issuer_for_us_with_our_nonce() {
     // an unverified address counts as none
     let r = attempt(&|c| c["email_verified"] = json!(false)).await;
     assert_eq!(r.status, 403);
+}
+
+#[tokio::test]
+async fn cdn_cgi_paths_and_dot_segments_do_not_get_round_access() {
+    let (env, _p, _) = setup_access(admin_app()).await;
+    // a Worker on the whole host that passes everything on, headers and all
+    deploy(&env, "pass", "example.com/*", "export default { fetch(request) { return fetch(request); } }");
+    let forged = "Cf-Access-Authenticated-User-Email: root@example.com\r\n";
+    for path in ["/cdn-cgi/../echo-headers", "/cdn-cgi/x/../../echo-headers", "/public/./echo-headers", "/cdn-cgi/%2e%2e/echo-headers", "/cdn-cgi/.%2E/admin", "/a/%2E/b"] {
+        let r = send(&env, "GET", "example.com", path, forged, "").await;
+        assert_eq!(r.status, 400, "{path}: {} {}", r.head, r.body);
+        assert!(!r.body.contains("root@example.com"), "{path}: {}", r.body);
+    }
+    // an ordinary route does not take the edge's own endpoints
+    let r = get(&env, "example.com", "/cdn-cgi/fucf-trace").await;
+    assert!(r.status == 200 && r.body.contains("fl="), "{} {}", r.status, r.body);
+    assert_eq!(get(&env, "example.com", "/cdn-cgi/nothing-here").await.status, 404);
+    // one written for a /cdn-cgi/ path still runs, behind the zone's rules
+    deploy(&env, "hello", "example.com/cdn-cgi/hello*", "export default { fetch(request) { return new Response('hello ' + (request.headers.get('cf-access-authenticated-user-email') || '-')); } }");
+    let r = send(&env, "GET", "example.com", "/cdn-cgi/hello", forged, "").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "hello -"), "{}", r.head);
+    env.store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "starts_with(http.request.uri.path, \"/cdn-cgi/hello/blocked\")", "action": "block" }), true)
+        .unwrap();
+    assert_eq!(get(&env, "example.com", "/cdn-cgi/hello/blocked").await.status, 403);
 }
