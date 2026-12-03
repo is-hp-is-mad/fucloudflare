@@ -188,6 +188,7 @@ pub fn panel_origin(origin: &str, panel_host: &str) -> anyhow::Result<Target> {
         host_header: panel_host.to_string(),
         h2: false,
         block_private_ips: false,
+        relay: None,
     })
 }
 
@@ -1492,6 +1493,21 @@ impl Edge {
             (r.content.as_str(), r.origin.as_ref().and_then(|o| o.weight).unwrap_or(1))
         }
         let records: Vec<&crate::store::Record> = zone.records_for(&info.host).iter().filter(|r| r.proxied).collect();
+        // A zone of somebody who is not an administrator: no origin inside
+        // the fleet, none on a private network (crate::store::Zone::restricted_origins).
+        let restricted = zone.zone.restricted_origins;
+        let refused = |what: &str| {
+            EdgeError::origin(530, ORIGIN_MISCONFIGURED, format!("{what}: this zone belongs to a user who is not an administrator"))
+                .hint("这个域名的所有者不是管理员：回源到 CDN 节点内部（NODE 记录、回源节点）只给管理员的域名用。请管理员改，或者改成公网的源站。")
+        };
+        // NODE records: the origin is on a node of the fleet (see node_target)
+        let fleet_origins: Vec<&crate::store::Record> = records.iter().filter(|r| r.rtype == crate::store::NODE).copied().collect();
+        if !fleet_origins.is_empty() && origin_node.is_none() && origin_host.is_none() {
+            if restricted {
+                return Err(refused("NODE record"));
+            }
+            return self.node_target(snap, info, &fleet_origins, (host_header, sni, port, scheme), order);
+        }
         // The origin options of the record the origin is taken from. A rule
         // that names another origin leaves them behind: they describe how to
         // talk to what the record points at.
@@ -1505,6 +1521,7 @@ impl Edge {
         // would ask it (it applies the origin's own options and rules); when it just failed,
         // the origin is asked directly.
         let upper = zone.zone.settings.cache_tier_node.trim();
+        let mut tiered = false;
         if !upper.is_empty() && origin_node.is_none() && origin_host.is_none() && matches!(info.method.as_str(), "GET" | "HEAD") {
             let me = crate::fleet::self_name(&self.store, &self.edge_ips, self.node_name.get().map(String::as_str));
             let node = snap.nodes.iter().find(|n| n.name.eq_ignore_ascii_case(upper)).filter(|n| !n.name.eq_ignore_ascii_case(&me));
@@ -1515,7 +1532,11 @@ impl Edge {
             if let Some(node) = node.filter(|n| !failed(n)) {
                 origin_node = Some(node.name.clone());
                 (options, host_header, sni, port, scheme) = (None, None, None, None, Some("https".to_string()));
+                tiered = true;
             }
+        }
+        if restricted && origin_node.is_some() && !tiered {
+            return Err(refused("origin_node"));
         }
 
         let (host, candidates) = if let Some(target_node) = origin_node {
@@ -1624,8 +1645,56 @@ impl Edge {
             sni: sni.unwrap_or_else(|| host_header.clone()),
             host_header,
             h2: false,
-            block_private_ips: false,
+            // (the upper tier is a node of the fleet, asked as a visitor would ask it)
+            block_private_ips: restricted && !tiered,
+            relay: None,
         })
+    }
+
+    /// Where a request for a name with `NODE` records goes: one of the
+    /// nodes they name (by their weights), which sends it to an address of
+    /// its own: this node straight away, another one through
+    /// [`Edge::node_relay_target`]. `rules`: host header, server name, port
+    /// and scheme the origin rules set. Plain HTTP unless the record or a
+    /// rule says otherwise (what listens on a node's loopback rarely has a
+    /// certificate); an HTTPS origin's certificate is not checked.
+    fn node_target(
+        &self,
+        snap: &Snapshot,
+        info: &ReqInfo,
+        records: &[&crate::store::Record],
+        rules: (Option<String>, Option<String>, Option<u16>, Option<String>),
+        order: impl Fn(Vec<(&str, u32)>) -> Vec<String>,
+    ) -> Result<Target, EdgeError> {
+        let (host_header, sni, port, scheme) = rules;
+        let weights: Vec<(&str, u32)> = records.iter().map(|r| (r.content.as_str(), r.origin.as_ref().and_then(|o| o.weight).unwrap_or(1))).collect();
+        let mut names = order(weights);
+        // a node that just failed goes last
+        let failed = |name: &str| {
+            let (down, now) = (self.down.lock().unwrap(), Instant::now());
+            snap.nodes.iter().filter(|n| n.name.eq_ignore_ascii_case(name)).any(|n| {
+                [n.ipv4.map(|a| a.to_string()), n.ipv6.map(|a| a.to_string())].into_iter().flatten().any(|a| down.get(&a).is_some_and(|until| *until > now))
+            })
+        };
+        names.sort_by_key(|n| failed(n));
+        let node = names.first().cloned().unwrap_or_default();
+        let options = records.iter().find(|r| r.content == node).and_then(|r| r.origin.as_ref());
+        let pick = |rule: Option<String>, record: Option<&String>| rule.or(record.cloned()).filter(|v| !v.is_empty());
+        let sni = pick(sni, options.and_then(|o| o.sni.as_ref()));
+        let scheme = pick(scheme, options.and_then(|o| o.scheme.as_ref())).unwrap_or_else(|| if sni.is_some() { "https".into() } else { "http".into() });
+        let https = scheme == "https";
+        let origin = tunnel::NodeOrigin {
+            address: options.and_then(|o| o.address.clone()).unwrap_or_else(|| "127.0.0.1".into()),
+            port: port.or(options.and_then(|o| o.port)).unwrap_or(if https { 443 } else { 80 }),
+            sni: if https { sni.unwrap_or_default() } else { String::new() },
+            host_header: pick(host_header, options.and_then(|o| o.host_header.as_ref())).unwrap_or_else(|| info.host.clone()),
+            scheme,
+        };
+        let me = crate::fleet::self_name(&self.store, &self.edge_ips, self.node_name.get().map(String::as_str));
+        if node.eq_ignore_ascii_case(&me) {
+            return Ok(origin.local_target(false));
+        }
+        self.node_relay_target(&node, &info.host, &origin)
     }
 
     /// Serve from cache or pull from the origin (no WAF, no workers).
@@ -2065,6 +2134,7 @@ impl Edge {
                     host_header: authority,
                     h2: false,
                     block_private_ips,
+                    relay: None,
                 };
                 strip_hop_by_hop(&mut map);
                 map.append("cdn-loop", HeaderValue::from_static(LOOP_TOKEN));
@@ -2117,6 +2187,12 @@ impl Edge {
         // the protocol's headers are never taken from a visitor.
         if req.headers().contains_key(tunnel::RELAY_HEADER) {
             if let Some(resp) = self.clone().tunnel_relayed(ip, &mut req).await {
+                return Ok(resp);
+            }
+        }
+        // the same for a NODE record (an origin inside the fleet) that names this node
+        if req.headers().contains_key(tunnel::NODE_RELAY_HEADER) {
+            if let Some(resp) = self.clone().node_relayed(ip, &mut req).await {
                 return Ok(resp);
             }
         }
@@ -2302,6 +2378,7 @@ impl Edge {
                 host_header: host.clone(),
                 h2: false,
                 block_private_ips: false,
+                relay: None,
             };
             let target = match self.panel_origin.get() {
                 _ if direct => local.clone(),

@@ -461,7 +461,7 @@ async fn tunnels_and_records_have_one_owner() {
     let (admins, _) = tunnel(&env, svc).await;
     // a zone of a user: the administrators' tunnel is not for it
     let theirs = env.store.create_zone("users.example.net").unwrap().id;
-    env.store.set_zone_owner_async(&theirs, Some("u1".into())).await.unwrap();
+    env.store.set_zone_owner_async(&theirs, Some("u1".into()), true).await.unwrap();
     let mut r = rec("app", "A", "192.0.2.1");
     r.proxied = true;
     r.origin = Some(RecordOrigin { tunnel: Some(admins.clone()), ..Default::default() });
@@ -492,7 +492,7 @@ async fn tunnels_and_records_have_one_owner() {
     // a tunnel a record routes to is not deleted
     assert!(env.store.delete_tunnel_async(&own.id).await.is_err());
     // a zone that changes hands keeps no route to the former owner's network
-    env.store.set_zone_owner_async(&theirs, Some("u2".into())).await.unwrap();
+    env.store.set_zone_owner_async(&theirs, Some("u2".into()), true).await.unwrap();
     env.edge.tunnels.set_secret(FLEET_TOKEN);
     let r = get(&env, "app.users.example.net", "/").await;
     assert_eq!(r.status, 530, "{}", r.body);

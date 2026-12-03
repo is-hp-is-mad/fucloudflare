@@ -297,7 +297,7 @@ POST   /zones/{id}/dns_records/import     multipart field "file" (or the file as
 ```
 
 A record proxied through the edge, with its own way to the origin (a port, HTTPS, the TLS name and
-Host header the origin wants, or one of the fleet's nodes as the origin):
+Host header the origin wants):
 
 ```sh
 curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{
@@ -307,11 +307,61 @@ curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" 
 ```
 
 `origin` fields (all optional): `port`, `scheme` (`http` / `https`, whatever the zone's SSL mode),
-`sni`, `host_header`, `node` (route to that edge node's local port), `weight` (1 to 100, 1 when not
-given: this address's share of the requests among the name's addresses, see
-[Origins](#origins-health-checks-weights-and-session-affinity)), and `tunnel`, `tunnel_mode`,
-`tunnel_fallback_status` (reach the origin through a tunnel, see [Tunnels](#tunnels)). An empty
-object removes them.
+`sni`, `host_header`, `weight` (1 to 100, 1 when not given: this address's share of the requests
+among the name's addresses, see [Origins](#origins-health-checks-weights-and-session-affinity)), and
+`tunnel`, `tunnel_mode`, `tunnel_fallback_status` (reach the origin through a tunnel, see
+[Tunnels](#tunnels)). An empty object removes them. `node` (an edge node as the origin) is no longer
+taken: a record that has it keeps it while it is not changed, and new ones are `NODE` records (below).
+
+### NODE records: an origin inside the fleet
+
+A `NODE` record sends a name to a service on one of the fleet's nodes, on that node's own loopback or
+on a network only it reaches. `content` is the node's name (as in `GET /nodes`); `origin.address` is
+the address the node connects to on itself: `127.0.0.1` when not given, `::1`, another IP or a host
+name the node resolves. `origin.port`, `scheme` (plain `http` when not given: what listens on a
+loopback rarely has a certificate; an `https` origin's certificate is not checked), `host_header`,
+`sni` and `weight` apply as for other records; origin rules that set a port, scheme, Host header or
+server name apply too, and one that sets `origin_host` or `origin_node` takes the request elsewhere.
+
+```sh
+curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{
+  "type": "NODE", "name": "grafana", "content": "jp", "origin": { "address": "127.0.0.1", "port": 3000 }
+}'
+```
+
+- A `NODE` record is always proxied; DNS answers the name with the edge's addresses like any proxied
+  name, and the record is left out of zone exports and transfers.
+- A request that reaches the named node goes to the address straight away. One that reaches another
+  node is handed to the named node over HTTPS, under the visitor's host name, with a header signed
+  with a key derived from the fleet's API token (only taken from the fleet's node addresses, within
+  60 seconds); that node sends it on to the address. WebSockets and gRPC go along.
+- Several `NODE` records at a name share its requests by their weights; a name has `NODE` records or
+  `A` / `AAAA` / `CNAME` records, not both (`409`).
+- The node must be in the node list when the record is written (`400` otherwise). A record whose node
+  later leaves the list answers `530`.
+- Only zones of administrators may have them (see the next section). The panel's records page has
+  "添加内部回源" for it, with the node and the address picked from lists.
+
+### Zones of users who are not administrators
+
+A zone whose owner (see [Users](#users-and-roles)) is not an administrator may have no origin inside
+the fleet and none on a private network. Refused with `400` when written:
+
+- a `NODE` record, a record's `origin.node`, an origin rule's `origin_node`;
+- a proxied `A` / `AAAA` record whose address is loopback, private, link-local, CGNAT or otherwise
+  reserved (`127.0.0.1`, `10.0.0.0/8`, `192.168.0.0/16`, `100.64.0.0/10`, `::1`, `fc00::/7`, ...), an
+  origin rule's `origin_host` that is such an address, a Spectrum app's origin that is one.
+
+A record that is only DNS (not proxied) may hold any address: the edge never connects to it. And when
+a request is sent on, such a zone's origins are checked again after the name is resolved, so a
+`CNAME` or `origin_host` whose name resolves to such an address, a record written before the zone
+changed hands, and a Spectrum app's origin name are refused too (the visitor gets a `5xx`). The
+fleet's upper-tier node of the tiered cache is not affected.
+
+Whether a zone is such a zone (`restricted_origins` in the stored zone) follows its owner's role: set
+when a user who is not an administrator makes a zone or an administrator gives one to such a user,
+and brought up to date on every node that holds the accounts when they change (a role, a deleted
+user) and every five minutes. A zone of no owner is the administrators'.
 
 Record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SRV`, `CAA`, `PTR`, and these, written in
 `content` as in a zone file (a word in double quotes may hold spaces; the content is kept as written):
@@ -325,7 +375,7 @@ Record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SRV`, `CAA`, `PTR`, and 
 | `NAPTR` | `order preference "flags" "services" "regexp" replacement` (`.` for no replacement) |
 | `URI` | `priority weight "target"` |
 
-Only `A`, `AAAA` and `CNAME` can be proxied. At a proxied name the edge answers `HTTPS` queries with
+Only `A`, `AAAA` and `CNAME` can be proxied (and `NODE`, see below, always is). At a proxied name the edge answers `HTTPS` queries with
 its own record (HTTP/3 and HTTP/2), not with the zone's.
 
 SRV and CAA (and only they) can be written as `data`, the way Cloudflare takes them:
@@ -1371,7 +1421,7 @@ CRUD   /zones/{id}/snippets               {"name", "expression", "script", "on_e
 | redirect rules | `target_url`: an `http(s)://` URL or a path; `status_code`: 301, 302 (default), 303, 307, 308 |
 | transform rules | at least one action; `rewrite_path` starts with `/` and has no query; `host`, `content-length`, `transfer-encoding`, `connection` and `upgrade` cannot be set or removed. Every matching rule applies. |
 | cache rules | `cache`: `true` caches whatever the file type, `false` never caches; `edge_ttl` 1 to 31536000 s; `ignore_query`: `true` keys the cache on the path alone, one copy whatever the query string (the origin still gets the query of the request that fetches it); `cache_key_headers` / `cache_key_cookies`: one copy per value of these request headers / cookies (see below). The first matching rule wins. |
-| origin rules | at least one of the overrides; `origin_scheme`: `http`, `https`; `origin_node`: an edge node to go through |
+| origin rules | at least one of the overrides; `origin_scheme`: `http`, `https`; `origin_node`: an edge node to go through (zones of administrators only, as a private `origin_host`, see [Zones of users who are not administrators](#zones-of-users-who-are-not-administrators)) |
 
 A rate limit's clients:
 

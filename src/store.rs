@@ -59,6 +59,13 @@ pub struct Zone {
     /// administrators' only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// The owner is somebody who is not an administrator: the zone's
+    /// origins may then be no loopback, private or reserved address and no
+    /// node of the fleet (no `NODE` record, no `origin_node`), when its
+    /// records and rules are written and again when a request is sent on.
+    /// Kept up to date from the accounts (see [`Store::restrict_origins_async`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restricted_origins: bool,
     pub created_on: String,
     pub modified_on: String,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
@@ -114,9 +121,15 @@ pub struct RecordOrigin {
     /// Port of the origin.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// Route internally to this edge node (`127.0.0.1:<port>` if self, else `<node_ip>:<port>`).
+    /// Route internally to this edge node (`127.0.0.1:<port>` if self, else
+    /// `<node_ip>:<port>`). Kept for the records that have it: new ones take
+    /// a `NODE` record instead.
     #[serde(default, alias = "origin_node", skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// `NODE` records: the address the node connects to, on itself (127.0.0.1
+    /// when not given; ::1, another address or a host name it resolves).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// http or https, whatever the zone's ssl mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
@@ -159,6 +172,13 @@ impl RecordOrigin {
             host_header: host("origin.host_header", self.host_header)?,
             port: self.port,
             node: self.node.map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()),
+            address: match self.address.map(|a| a.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()).filter(|a| !a.is_empty()) {
+                Some(a) => Some(match a.parse::<std::net::IpAddr>() {
+                    Ok(ip) => ip.to_string(),
+                    Err(_) => crate::items::check_host("origin.address", &a)?,
+                }),
+                None => None,
+            },
             scheme: self.scheme.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
             weight: self.weight,
             tunnel: self.tunnel.map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()),
@@ -2259,15 +2279,38 @@ impl Store {
         self.mutate(move |d, clock, sync_node| create_owned(d, clock, sync_node, &name_owned, &kind_owned, ns, owner, guarded))
     }
 
-    /// Give a zone to another user, or (none) to the administrators only.
-    pub async fn set_zone_owner_async(&self, id: &str, owner: Option<String>) -> Result<Zone, StoreError> {
+    /// Give a zone to another user, or (none) to the administrators only;
+    /// `restricted`: that user is no administrator (see `Zone::restricted_origins`).
+    pub async fn set_zone_owner_async(&self, id: &str, owner: Option<String>, restricted: bool) -> Result<Zone, StoreError> {
         let id = id.to_string();
         self.mutate_async(move |d, clock, sync_node| {
             let pos = d.zones.iter().position(|z| z.id == id).ok_or(StoreError::ZoneNotFound)?;
             let sync = stamp_next(d, clock, sync_node, false);
             let z = &mut d.zones[pos];
-            (z.owner, z.modified_on, z.sync) = (owner, now(), sync);
+            (z.owner, z.restricted_origins, z.modified_on, z.sync) = (owner.clone(), owner.is_some() && restricted, now(), sync);
             Ok(z.clone())
+        })
+        .await
+    }
+
+    /// Bring every zone's `restricted_origins` in line with who its owner
+    /// is: `admins` are the ids of the users who are administrators. A zone
+    /// of nobody (the administrators') is not restricted; one of a user who
+    /// is not in `admins`, or no longer exists, is. The number of zones changed.
+    pub async fn restrict_origins_async(&self, admins: std::collections::HashSet<String>) -> Result<usize, StoreError> {
+        let want = move |z: &Zone| z.owner.as_ref().is_some_and(|o| !admins.contains(o));
+        if self.data.lock().unwrap().zones.iter().all(|z| z.restricted_origins == want(z)) {
+            return Ok(0);
+        }
+        self.mutate_async(move |d, clock, sync_node| {
+            let ids: Vec<String> = d.zones.iter().filter(|z| z.restricted_origins != want(z)).map(|z| z.id.clone()).collect();
+            for id in &ids {
+                let sync = stamp_next(d, clock, sync_node, false);
+                if let Some(z) = d.zones.iter_mut().find(|z| &z.id == id) {
+                    (z.restricted_origins, z.modified_on, z.sync) = (!z.restricted_origins, now(), sync);
+                }
+            }
+            Ok(ids.len())
         })
         .await
     }
@@ -3208,6 +3251,8 @@ fn create_owned(
     let zone = apply_create_zone(d, clock, sync_node, name, kind, default_ns)?;
     let z = d.zones.iter_mut().find(|z| z.id == zone.id).ok_or(StoreError::ZoneNotFound)?;
     z.owner = owner;
+    // made by somebody who is not an administrator (crate::tenancy)
+    z.restricted_origins = guarded;
     Ok(z.clone())
 }
 
@@ -3245,6 +3290,7 @@ fn apply_create_zone(
         origin_ca: None,
         signed_urls: None,
         owner: None,
+        restricted_origins: false,
         created_on: ts.clone(),
         modified_on: ts,
         sync,
@@ -3936,14 +3982,33 @@ fn merge_delta_data(
 }
 
 pub fn proxiable(rtype: &str) -> bool {
-    matches!(rtype, "A" | "AAAA" | "CNAME")
+    matches!(rtype, "A" | "AAAA" | "CNAME" | "NODE")
+}
+
+/// The record type of an origin inside the fleet: the content names a node,
+/// which connects to an address of its own (`origin.address`, 127.0.0.1 by
+/// default). Always proxied; answered in DNS with the edge's addresses like
+/// any proxied record; only for zones of the administrators.
+pub const NODE: &str = "NODE";
+
+/// Why a zone whose owner is not an administrator may not have an origin.
+const RESTRICTED: &str = "this zone belongs to a user who is not an administrator";
+
+/// Is `content` (an IP address) one no public host has: loopback, private,
+/// reserved (see crate::edge::upstream::is_private_or_reserved_ip)?
+pub fn is_internal_address(content: &str) -> bool {
+    content.parse::<std::net::IpAddr>().is_ok_and(crate::edge::upstream::is_private_or_reserved_ip)
 }
 
 /// Normalize and validate a record against the zone and its sibling records.
 fn validate(d: &Data, zone: &Zone, mut r: RecordInput, exclude: Option<&str>) -> Result<RecordInput, StoreError> {
     r.rtype = r.rtype.trim().to_ascii_uppercase();
-    if !wire::SUPPORTED_TYPES.contains(&r.rtype.as_str()) {
+    let node = r.rtype == NODE;
+    if !node && !wire::SUPPORTED_TYPES.contains(&r.rtype.as_str()) {
         return invalid(format!("unsupported record type '{}'", r.rtype));
+    }
+    if node && zone.restricted_origins {
+        return invalid(format!("{RESTRICTED}: NODE records (origins inside the fleet) are for zones of administrators"));
     }
 
     let raw = r.name.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -3964,7 +4029,18 @@ fn validate(d: &Data, zone: &Zone, mut r: RecordInput, exclude: Option<&str>) ->
     if !matches!(r.rtype.as_str(), "MX" | "SRV") {
         r.priority = None;
     }
-    r.content = wire::normalize_content(&r.rtype, &r.content, r.priority).map_err(StoreError::Invalid)?;
+    if node {
+        // the name of a node of the fleet
+        let name = r.content.trim().to_ascii_lowercase();
+        match d.nodes.iter().find(|n| n.name.eq_ignore_ascii_case(&name)) {
+            Some(n) => r.content = n.name.to_ascii_lowercase(),
+            None if name.is_empty() => return invalid("a NODE record's content is the name of a node of the fleet"),
+            None => return invalid(format!("there is no node '{name}' (a NODE record's content is the name of a node of the fleet)")),
+        }
+        r.proxied = true;
+    } else {
+        r.content = wire::normalize_content(&r.rtype, &r.content, r.priority).map_err(StoreError::Invalid)?;
+    }
 
     if r.ttl != 1 && !(30..=86400).contains(&r.ttl) {
         return invalid("ttl must be 1 (automatic) or between 30 and 86400");
@@ -3977,7 +4053,24 @@ fn validate(d: &Data, zone: &Zone, mut r: RecordInput, exclude: Option<&str>) ->
         None => None,
     };
     if r.origin.is_some() && !proxiable(&r.rtype) {
-        return invalid(format!("origin options are for records that can be proxied (A, AAAA, CNAME), not {}", r.rtype));
+        return invalid(format!("origin options are for records that can be proxied (A, AAAA, CNAME, NODE), not {}", r.rtype));
+    }
+    if let Some(o) = &r.origin {
+        if node && (o.tunnel.is_some() || o.node.is_some()) {
+            return invalid("a NODE record already names the node it goes to: origin.tunnel and origin.node are for the other records");
+        }
+        if !node && o.address.is_some() {
+            return invalid("origin.address is for NODE records");
+        }
+        // origin.node is now a record type of its own; a record that had it
+        // keeps it while it is not changed
+        let before = exclude.and_then(|id| d.records.iter().find(|o| o.id == id)).and_then(|o| o.origin.as_ref()).and_then(|o| o.node.as_ref());
+        if o.node.is_some() && (zone.restricted_origins || o.node.as_ref() != before) {
+            return invalid("origin.node is replaced by NODE records: make one, with the node as its content, for this name");
+        }
+    }
+    if zone.restricted_origins && r.proxied && matches!(r.rtype.as_str(), "A" | "AAAA") && is_internal_address(&r.content) {
+        return invalid(format!("{RESTRICTED}: a proxied record cannot point at a loopback, private or reserved address ({})", r.content));
     }
     if let Some(id) = r.origin.as_ref().and_then(|o| o.tunnel.as_deref()) {
         if !r.proxied {
@@ -4009,6 +4102,11 @@ fn validate(d: &Data, zone: &Zone, mut r: RecordInput, exclude: Option<&str>) ->
         // At the apex a CNAME is flattened into addresses when answering, so
         // it only excludes other sources of addresses (and a second CNAME).
         let both_addresses = [&o.rtype, &r.rtype].iter().all(|t| matches!(t.as_str(), "CNAME" | "A" | "AAAA"));
+        // a name goes to nodes of the fleet or to origins elsewhere, not both
+        let mixed = [&o.rtype, &r.rtype].iter().all(|t| matches!(t.as_str(), "CNAME" | "A" | "AAAA" | NODE)) && (o.rtype == NODE) != (r.rtype == NODE);
+        if mixed {
+            return Err(StoreError::Conflict(format!("NODE records cannot coexist with A, AAAA or CNAME records at '{}'", r.name)));
+        }
         if either_cname && at_apex && both_addresses {
             return Err(StoreError::Conflict("a CNAME at the zone apex cannot coexist with address records or another CNAME".into()));
         }

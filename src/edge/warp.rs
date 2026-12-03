@@ -58,6 +58,7 @@ impl WarpUpstream {
                 host_header: host,
                 h2,
                 block_private_ips: false,
+                relay: None,
             },
             base_path,
         })

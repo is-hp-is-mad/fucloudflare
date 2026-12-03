@@ -210,7 +210,7 @@ pub static TOOLS: &[Tool] = &[
         path: "/zones/{zone_id}/dns_records",
         args: &[
             ZONE,
-            query("type", Ty::Str, "Record type (A, AAAA, CNAME, MX, TXT, ...)."),
+            query("type", Ty::Str, "Record type (A, AAAA, CNAME, NODE, MX, TXT, ...)."),
             query("name", Ty::Str, "Exact record name (www.example.com)."),
             query("content", Ty::Str, "Exact content."),
             query("proxied", Ty::Bool, "Only proxied (true) or DNS-only (false) records."),
@@ -224,7 +224,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "fucf_dns_record_create",
         title: "Create a DNS record",
-        description: "Create a DNS record in a zone. Only A, AAAA and CNAME can be proxied through the edge.",
+        description: "Create a DNS record in a zone. Only A, AAAA, CNAME and NODE (an origin on one of the fleet's nodes, zones of administrators only) can be proxied through the edge.",
         method: "POST",
         path: "/zones/{zone_id}/dns_records",
         args: &[
@@ -232,7 +232,7 @@ pub static TOOLS: &[Tool] = &[
             body(
                 "record",
                 Ty::Obj,
-                "The record, as the API takes it: {\"type\", \"name\", \"content\", \"ttl\" (1 for automatic), \"proxied\", \"priority\" (MX), \"comment\", \"data\" (SRV, CAA), \"origin\" (proxied records)}.",
+                "The record, as the API takes it: {\"type\", \"name\", \"content\", \"ttl\" (1 for automatic), \"proxied\", \"priority\" (MX), \"comment\", \"data\" (SRV, CAA), \"origin\" (proxied records; for NODE, content is the node's name and origin.address the address it connects to, 127.0.0.1 when not given)}.",
             ),
         ],
         hints: CREATE,

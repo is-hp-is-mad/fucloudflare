@@ -137,7 +137,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 
 ### 高级回源（记录上的 `origin`）
 
-已代理的 A / AAAA / CNAME 记录可以带一组回源选项，说明"连到这条记录的内容之后，怎么跟它说话"：
+已代理的 A / AAAA / CNAME 记录可以带一组回源选项（`NODE` 记录另见下面），说明"连到这条记录的内容之后，怎么跟它说话"：
 
 ```json
 { "type": "A", "name": "app", "content": "203.0.113.5", "proxied": true,
@@ -164,6 +164,36 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
   记录上的选项不再适用（它们描述的是记录内容那个源站）。
 - 同名的多条地址记录各带各的选项；故障转移只在选项相同（`weight` 不算）的地址之间进行。CNAME 记录的选项对它最终解析到的地址生效（这些地址的权重都按 1）。
 - 不影响 DNS 应答，也不影响缓存键（仍按访客访问的域名）。
+- 旧的 `node` 字段（经某个节点回源）不再接受新设置，已有的记录不改就照常工作；要回源到机群里的节点，用下面的 `NODE` 记录。
+
+### 内部回源（`NODE` 记录）
+
+把一个名字回源到机群里某个节点自己身上的服务（它的 127.0.0.1、::1，或只有它连得到的地址）。这是一种单独的记录类型，
+不和 A / AAAA 混在一起：
+
+```json
+{ "type": "NODE", "name": "grafana", "content": "jp", "origin": { "address": "127.0.0.1", "port": 3000 } }
+```
+
+- `content` 是节点名（`GET /nodes` 里的名字），写入时节点必须存在；`origin.address` 默认 `127.0.0.1`，可选 `::1` 或任意地址 / 主机名。
+- 协议默认 HTTP（本机服务很少有证书），`https` 时不校验证书；`port`、`host_header`、`sni`、`weight` 和回源规则照常生效。
+- 总是代理，DNS 应答边缘的地址，不出现在区域导出里；同名不能再有 A / AAAA / CNAME。多条 `NODE` 记录按权重分请求。
+- 请求落在指定节点就直接连地址；落在别的节点时，经 HTTPS 转给指定节点，带一个用机群令牌派生的密钥签名的请求头（只认机群节点的来源地址、60 秒内有效），由它去连。WebSocket、gRPC 都能过。节点之后从列表里删掉的，访问回 530。
+- 面板“DNS 记录”页的“添加内部回源”按钮：下拉选节点，下拉选 127.0.0.1 / ::1 / 其他地址。
+- 只有管理员的区域能用（见下一节）。所有节点升级到这个版本之后再用：旧节点不认识 `NODE`，会把它当成不存在的记录。
+
+### 非管理员区域的回源限制
+
+所有者不是管理员的区域（没有所有者的区域算管理员的）不能回源到机群内部或私有网络：
+
+- 不能建 `NODE` 记录，不能用记录的 `origin.node` 和回源规则的 `origin_node`；
+- 已代理的 A / AAAA 记录、回源规则的 `origin_host`、Spectrum 应用的源站不能是回环、私有、链路本地、CGNAT 等保留地址
+  （`127.0.0.1`、`10.0.0.0/8`、`192.168.0.0/16`、`100.64.0.0/10`、`::1`、`fc00::/7` 等），写入时返回 400；只做 DNS 不代理的记录不限。
+- 回源时解析完名字还会再查一次：CNAME、`origin_host` 或 Spectrum 源站的域名解析到这类地址，以及区域换手前写下的记录，都会被拒绝。
+  分层缓存的上层节点不受影响。
+
+区域是否受限（存在区域上的 `restricted_origins`）跟着所有者的角色走：非管理员建的区域、管理员把区域交给非管理员时立刻设上，
+账户变化（改角色、删用户）时和每 5 分钟在持有账户数据的节点上重新核对一次，并同步到所有节点。
 
 ### 区域设置
 
@@ -1919,7 +1949,7 @@ env.CLICKS.writeDataPoint({ blobs: [new URL(request.url).pathname], doubles: [1]
 - **原生反向代理**：通过 `--proxy-listen`（HTTP/1.1 + h2c）、`--proxy-tls-listen`（TLS + HTTP/2 + HTTP/1.1）与 `--proxy-h3-listen`（QUIC / HTTP/3）直接承担反代；支持 HTTP/2 WebSocket（RFC 8441 Extended CONNECT）与 HTTP/3 WebSocket（RFC 9220）。
 - **Hysteria 2 回落与 QUIC SNI 分流**：支持与 Hysteria 2 共存——既可通过 `--quic-fallback` 与 `--quic-fallback-sni` 在同一 UDP 443 端口解密 QUIC Initial SNI 并分流非托管流量，也可通过 `/client/v4/proxy/rules` 配置 `is_fallback: true` 兜底规则为 Hysteria 2 masquerade（`--h3-front-listen`）或未匹配的反代主机提供回落响应。
 - **`/cdn-cgi/*` 可定制路由**：内置 `/cdn-cgi/fucf-trace`、`/cdn-cgi/limit/*` 与 `/cdn-cgi/fucf-warp`（配置 `--warp-upstream` 时可同时路由 `/cdn-cgi/warp` 至本地流式后端）；此外，`/client/v4/proxy/rules` 优先于内置 `/cdn-cgi/*` 处理器匹配，可按主机与路径前缀自定义任意 `/cdn-cgi/*` 路由。
-- **CDN 节点内回源（`origin_node`）**：回源规则（`origin_rules`）及 DNS 记录回源选项支持指定 `origin_node`，将匹配流量经由机群内部指定节点回源。
+- **CDN 节点内回源**：`NODE` 记录把名字回源到指定节点的 127.0.0.1 / ::1 或指定地址（见“内部回源”）；回源规则的 `origin_node` 把匹配流量经由指定节点回源。两者都只限管理员的区域。
 
 ### OAuth 2.0 / OIDC 认证服务与 Kumo 主题界面
 

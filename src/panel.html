@@ -705,7 +705,7 @@ const RULES = {
   rate: { path: "rate_limits", title: "限速规则", empty: "<b>还没有限速规则</b>限制单个 IP 在统计周期内的请求数。", cols: ["description", "expression", "threshold", "period", "action", "enabled"],
     fields: [DESC, EXPR, { k: "threshold", label: "阈值（请求数 / 每 IP）", type: "number", def: 100 }, { k: "period", label: "统计周期（秒）", type: "number", def: 60 }, { k: "mitigation_timeout", label: "超限后封禁时长（秒）", type: "number" }, { k: "characteristics", label: "区分客户端的依据（默认 ip；可选 asn、country、host、path、header:名称、cookie:名称）", type: "list", opt: 1 }, { k: "status_codes", label: "只统计这些响应状态码（留空统计所有请求）", type: "list", opt: 1 }, { k: "action", label: "动作", type: "select", options: [["block", "拦截"], ["log", "仅记录"]] }, { k: "enabled", label: "启用", type: "check", def: true }] },
   origin: { path: "origin_rules", title: "回源规则", empty: "<b>还没有回源规则</b>按表达式改写回源地址、端口、协议、Host 头或 SNI。", cols: ["description", "expression", "origin_host", "origin_node", "origin_port", "host_header", "priority", "enabled"],
-    fields: [DESC, EXPR, { k: "origin_host", label: "回源地址（域名或 IP）", opt: 1 }, { k: "origin_node", label: "内部回源节点（可选，如 jp）", opt: 1 }, { k: "origin_port", label: "回源端口", type: "number", opt: 1 }, { k: "origin_scheme", label: "回源协议", type: "select", options: ["", "http", "https"], opt: 1 }, { k: "host_header", label: "Host 头", opt: 1 }, { k: "sni", label: "TLS SNI", opt: 1 }, ...COMMON] },
+    fields: [DESC, EXPR, { k: "origin_host", label: "回源地址（域名或 IP）", opt: 1 }, { k: "origin_node", label: "内部回源节点（可选，如 jp；仅管理员的域名）", opt: 1 }, { k: "origin_port", label: "回源端口", type: "number", opt: 1 }, { k: "origin_scheme", label: "回源协议", type: "select", options: ["", "http", "https"], opt: 1 }, { k: "host_header", label: "Host 头", opt: 1 }, { k: "sni", label: "TLS SNI", opt: 1 }, ...COMMON] },
   redirect: { path: "redirect_rules", title: "重定向规则", empty: "<b>还没有重定向规则</b>把匹配的请求跳转到另一个 URL。", cols: ["description", "expression", "target_url", "status_code", "enabled"],
     fields: [DESC, EXPR, { k: "target_url", label: "目标 URL（或以 / 开头的路径）" }, { k: "status_code", label: "状态码", type: "select", options: ["302", "301", "303", "307", "308"], def: 302 }, { k: "preserve_query_string", label: "保留查询串", type: "check" }, ...COMMON],
     save: v => ({ ...v, status_code: Number(v.status_code) }) },
@@ -1046,12 +1046,12 @@ const ZONE = {
           <dt>Digest</dt><dd><code class="mono">${esc(ds.digest)}</code></dd>
           <dt>DS 记录</dt><dd><code class="mono">${esc(ds.ds)}</code></dd></dl>`
       : `<div class="empty"><b>DNSSEC 未启用</b>启用后会生成 ECDSA P-256（Algorithm 13）签名密钥并自动为解析记录签发 RRSIG；把生成的 DS 记录填到域名注册商即可生效。</div>`;
-    return { sub: "“已代理”的 A / AAAA / CNAME 记录对外解析到边缘节点，访问经过 CDN 与 WAF；“仅 DNS”按原值解析。", acts: btn("recEdit", "添加记录", {}, "pri"), body:
+    return { sub: "“已代理”的 A / AAAA / CNAME 记录对外解析到边缘节点，访问经过 CDN 与 WAF；“仅 DNS”按原值解析。", acts: (me.role === "admin" ? btn("recNodeEdit", "添加内部回源", {}) : "") + btn("recEdit", "添加记录", {}, "pri"), body:
       `<div class="note">${how}</div>` + card(`记录 <span class="cnt">${recs.length}</span>`,
         recs.length ? `<input type="search" placeholder="搜索记录" data-filter="records" value="${esc(F.records || "")}" aria-label="搜索记录">` : "", table([
         { label: "类型", fmt: r => `<span class="tag blue">${esc(r.type)}</span>` },
         { label: "名称", fmt: r => `<b>${esc(r.name)}</b>` + (z.type !== "full" && r.proxied && base ? `<span class="sub">CNAME → <span class="mono">${esc((r.name === z.name ? "@" : r.name.slice(0, -z.name.length - 1)) + "." + base)}</span></span>` : "") },
-        { label: "内容 / 源站", fmt: r => `<span class="mono">${esc(r.content)}</span>` + (r.proxied && r.origin ? `<span class="sub">回源${[["sni", "SNI"], ["host_header", "Host"], ["port", "端口"], ["scheme", "协议"]].filter(([k]) => r.origin[k]).map(([k, t]) => ` ${t} <span class="mono">${esc(r.origin[k])}</span>`).join(" ·")}${r.origin.tunnel ? ` 隧道${r.origin.tunnel_mode === "only" ? "（只经隧道）" : "（回退）"}` : ""}</span>` : "") },
+        { label: "内容 / 源站", fmt: r => (r.type === "NODE" ? `节点 <span class="mono">${esc(r.content)}</span> 上的 <span class="mono">${esc((r.origin && r.origin.address) || "127.0.0.1")}</span>` : `<span class="mono">${esc(r.content)}</span>`) + (r.proxied && r.origin ? `<span class="sub">回源${[["sni", "SNI"], ["host_header", "Host"], ["port", "端口"], ["scheme", "协议"]].filter(([k]) => r.origin[k]).map(([k, t]) => ` ${t} <span class="mono">${esc(r.origin[k])}</span>`).join(" ·")}${r.origin.tunnel ? ` 隧道${r.origin.tunnel_mode === "only" ? "（只经隧道）" : "（回退）"}` : ""}</span>` : "") },
         { label: "代理状态", fmt: r => (r.proxied ? '<span class="st px">已代理</span>' : '<span class="st">仅 DNS</span>') },
         { label: "TTL", fmt: r => (r.ttl === 1 ? "自动" : esc(r.ttl)), cls: "num" }, { k: "comment", label: "备注" },
       ], recs, r => rowActs("recEdit", "recDel", { id: r.id }), "<b>还没有记录</b>添加 A、AAAA 或 CNAME 记录，并选择是否经 CDN 代理。", "records")) +
@@ -2398,20 +2398,49 @@ const A = {
     if (!files.length) throw new Error("请填写要清除的 URL");
     const r = await api("POST", `/zones/${S.zone}/purge_cache`, { files }); box.value = ""; toast(`已清除（本节点 ${r.purged} 个对象）`);
   },
+  // an origin inside the fleet: a NODE record, the node from a list, an
+  // address on that node (its loopback unless another is given)
+  recNodeEdit: async d => {
+    const r = byId("records", d.id), o = r.origin || {};
+    const nodes = await api("GET", "/nodes").catch(() => []), names = (Array.isArray(nodes) ? nodes : []).map(n => n && n.name).filter(Boolean);
+    if (!names.length) throw new Error("还没有节点：先到“节点”页登记");
+    const preset = ["127.0.0.1", "::1"], addr = o.address || "127.0.0.1";
+    openForm(d.id ? "编辑内部回源" : "添加内部回源", [
+      { k: "name", label: "名称", hint: "@ 表示根域；可写前缀（app）或完整域名" },
+      { k: "content", label: "回源节点", type: "select", options: [...names.map(n => [n.toLowerCase(), n]), ...(r.content && !names.some(n => n.toLowerCase() === r.content) ? [[r.content, r.content + "（已不在节点列表里）"]] : [])],
+        hint: "访客的请求不管落到哪个节点，都由这台节点去连下面的地址；落在别的节点时会先签名转给它" },
+      { k: "addr", label: "节点上的地址", type: "select", options: [["127.0.0.1", "127.0.0.1（本机 IPv4）"], ["::1", "::1（本机 IPv6）"], ["other", "指定地址"]] },
+      { k: "addr_other", label: "指定地址", opt: 1, hint: "选“指定地址”时填，IP 或这台节点能解析的域名，比如内网的 10.0.0.5" },
+      { k: "port", label: "端口", type: "number", opt: 1, hint: "不填：HTTP 用 80，HTTPS 用 443" },
+      { k: "scheme", label: "协议", type: "select", options: [["", "HTTP（默认）"], ["https", "HTTPS（不校验证书）"]] },
+      { k: "host_header", label: "回源 Host", opt: 1, hint: "不填就用访客访问的域名" },
+      { k: "weight", label: "权重（同名多条时按权重分）", type: "number", opt: 1 },
+      { k: "comment", label: "备注", opt: 1 },
+    ], { ...r, content: r.content || names[0].toLowerCase(), addr: preset.includes(addr) ? addr : "other", addr_other: preset.includes(addr) ? "" : addr, port: o.port, scheme: o.scheme || "", host_header: o.host_header, weight: o.weight }, v => {
+      const address = v.addr === "other" ? (v.addr_other || "").trim() : v.addr;
+      if (v.addr === "other" && !address) throw new Error("请填指定地址");
+      const origin = {};
+      if (address && address !== "127.0.0.1") origin.address = address;
+      for (const k of ["port", "scheme", "host_header", "weight"]) if (v[k] !== null && v[k] !== undefined && v[k] !== "") origin[k] = v[k];
+      const body = { type: "NODE", name: v.name, content: v.content, proxied: true, ttl: 1, comment: v.comment, origin };
+      return api(d.id ? "PUT" : "POST", `/zones/${S.zone}/dns_records` + (d.id ? "/" + d.id : ""), body);
+    });
+  },
   recEdit: async d => {
     const r = byId("records", d.id), o = r.origin || {};
+    if (r.type === "NODE") return A.recNodeEdit(d);
     // a user sees their own tunnels; the zone's owner's are the ones a record may use
     const tunnels = await api("GET", "/cfd_tunnel").catch(() => []);
     openForm(d.id ? "编辑记录" : "添加记录", [
       { k: "type", label: "类型", type: "select", options: ["A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "CAA", "PTR", "HTTPS", "SVCB", "TLSA", "SSHFP", "DS", "NAPTR", "URI"] },
       { k: "name", label: "名称", hint: "@ 表示根域；可写前缀（www）或完整域名；支持 *.前缀" },
       { k: "content", label: "内容", hint: "A/AAAA 填 IP；已代理时这里是源站地址" },
-      { k: "proxied", label: "经 CDN 代理（仅 A / AAAA / CNAME）", type: "check" },
+      { k: "proxied", label: "经 CDN 代理（仅 A / AAAA / CNAME）", type: "check", hint: "域名的所有者不是管理员时，已代理的记录不能指向 127.0.0.1、内网等非公网地址" },
       { k: "ttl", label: "TTL（1 = 自动）", type: "number", def: 1 },
       { k: "priority", label: "优先级（MX / SRV）", type: "number", opt: 1 },
       { k: "comment", label: "备注", opt: 1 },
-      { type: "head", label: "高级回源（仅对已代理的记录生效）" },
-      { k: "origin_node", label: "内部回源节点（可选，如 jp）", opt: 1 },
+      { type: "head", label: "高级回源（仅对已代理的记录生效）", hint: "要回源到 CDN 节点自己的 127.0.0.1 或内网，用“添加内部回源”（仅管理员）" },
+      ...(o.node ? [{ k: "origin_node", label: "内部回源节点（旧写法，清空后请改用“添加内部回源”）", opt: 1 }] : []),
       { k: "origin_sni", label: "回源 SNI", opt: 1 },
       { k: "origin_host_header", label: "回源 Host", opt: 1 },
       { k: "origin_port", label: "回源端口", type: "number", opt: 1 },

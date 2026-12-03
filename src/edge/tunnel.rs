@@ -65,6 +65,10 @@ pub const RELAY_HEADER: &str = "fucf-tunnel-relay";
 const PRESENCE_HEADER: &str = "fucf-tunnel-presence";
 /// On the answer of a relayed request whose node had no connection after all.
 const OFFLINE_HEADER: &str = "fucf-tunnel-offline";
+/// On a request another node sends on for a `NODE` record (an origin inside
+/// the fleet, see crate::store::NODE): the address, port and scheme of the
+/// origin on the node it goes to, signed like a tunnel relay.
+pub const NODE_RELAY_HEADER: &str = "fucf-node-relay";
 /// The path of the presence messages.
 pub const PRESENCE_PATH: &str = "/cdn-cgi/tunnel/presence";
 
@@ -431,6 +435,7 @@ impl Edge {
             host_header: host,
             h2: false,
             block_private_ips: false,
+            relay: None,
         };
         let mut resp = self.upstream.send(&target, relayed).await.map_err(|e| {
             EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, format!("relaying to node {node} for tunnel {tunnel}: {e:?}"))
@@ -441,6 +446,99 @@ impl Edge {
         resp.headers_mut().remove("x-cache");
         resp.headers_mut().remove("fucf-ray");
         Ok(resp)
+    }
+
+    /// Where a request for a `NODE` record that names another node goes:
+    /// that node's HTTPS, under the visitor's name, with [`NODE_RELAY_HEADER`]
+    /// telling it the origin it then sends the request to on itself (see
+    /// [`Edge::node_relayed`]).
+    pub(super) fn node_relay_target(&self, node: &str, visitor_host: &str, origin: &NodeOrigin) -> Result<super::upstream::Target, EdgeError> {
+        let addr = self.node_addr(node).ok_or_else(|| {
+            EdgeError::origin(530, super::ORIGIN_MISCONFIGURED, format!("the node '{node}' of a NODE record is not in the node list or has no address"))
+                .hint("NODE 记录指向的节点不在节点列表里，或者没有登记 IP：在“节点”里补上它，或者把记录改到别的节点。")
+        })?;
+        let key = self.tunnels.key.get().ok_or_else(|| {
+            EdgeError::origin(530, super::ORIGIN_MISCONFIGURED, "this node holds no fleet token, so it cannot hand requests to other nodes")
+        })?;
+        let now = unix().to_string();
+        let port = origin.port.to_string();
+        let fields = [now.as_str(), &origin.address, &port, &origin.scheme, or_dash(&origin.sni), &origin.host_header];
+        let signature = sign(key, &[&["node-origin"], &fields[..]].concat());
+        Ok(super::upstream::Target {
+            host: addr.ip().to_string(),
+            alternates: Vec::new(),
+            port: addr.port(),
+            // the request is signed; the nodes' own certificates are what the fleet has for the visitor's name
+            tls: super::upstream::Tls::NoVerify,
+            sni: visitor_host.to_string(),
+            host_header: visitor_host.to_string(),
+            h2: false,
+            block_private_ips: false,
+            relay: Some(format!("{} {signature}", fields.join(" "))),
+        })
+    }
+
+    /// A request another node handed over for a `NODE` record that names
+    /// this node: sent to the origin the header names, on this node. `None`
+    /// when it is no such thing (the header is then gone and the request
+    /// goes on as a visitor's).
+    pub(super) async fn node_relayed(self: Arc<Self>, ip: IpAddr, req: &mut Request<Body>) -> Option<Response<Body>> {
+        let value = req.headers_mut().remove(NODE_RELAY_HEADER)?;
+        let key = self.tunnels.key.get()?;
+        let origin = {
+            let value = value.to_str().ok()?;
+            let f: Vec<&str> = value.split(' ').collect();
+            let [at, address, port, scheme, sni, host_header, signature] = f.as_slice() else {
+                tracing::warn!(client = %ip, "a node relay header that does not parse: ignored");
+                return None;
+            };
+            let fresh = at.parse::<i64>().is_ok_and(|t| (unix() - t).abs() <= SIGNED_FOR);
+            let from_node = super::cgi::is_fucf_node(ip, &self.store.snapshot().nodes);
+            let signed = verify(key, &["node-origin", at, address, port, scheme, sni, host_header], signature);
+            let (Ok(port), true, true, true) = (port.parse::<u16>(), fresh && from_node && signed, matches!(*scheme, "http" | "https"), !address.is_empty()) else {
+                tracing::warn!(client = %ip, "a node relay header that does not verify: ignored");
+                return None;
+            };
+            NodeOrigin {
+                address: address.to_string(),
+                port,
+                scheme: scheme.to_string(),
+                sni: if *sni == "-" { String::new() } else { sni.to_string() },
+                host_header: host_header.to_string(),
+            }
+        };
+        let grpc = req.headers().get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
+        let target = origin.local_target(grpc);
+        let upgrade = req.headers().get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        let visitor_side = upgrade.then(|| hyper::upgrade::on(&mut *req));
+        let mut out = Request::new(full(Bytes::new()));
+        *out.method_mut() = req.method().clone();
+        *out.uri_mut() = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").parse().ok()?;
+        *out.headers_mut() = std::mem::take(req.headers_mut());
+        out.headers_mut().remove(header::HOST);
+        strip_hop_by_hop(out.headers_mut());
+        if upgrade {
+            out.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+            out.headers_mut().insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        } else {
+            *out.body_mut() = std::mem::replace(req.body_mut(), full(Bytes::new()));
+        }
+        let answer = match self.upstream.send(&target, out).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                tracing::warn!(origin = %origin.address, port = origin.port, "the origin of a NODE record failed: {e:?}");
+                let mut resp = Response::new(full(format!("the origin {}:{} on this node: {e:?}", origin.address, origin.port)));
+                *resp.status_mut() = StatusCode::BAD_GATEWAY;
+                return Some(resp);
+            }
+        };
+        let (parts, body) = answer.into_parts();
+        if let Some(visitor_side) = visitor_side.filter(|_| parts.status == StatusCode::SWITCHING_PROTOCOLS) {
+            let origin_side = hyper::upgrade::on(Response::from_parts(parts.clone(), body));
+            tokio::spawn(splice(visitor_side, origin_side));
+            return Some(Response::from_parts(parts, full(Bytes::new())));
+        }
+        Some(Response::from_parts(parts, streaming(body)))
     }
 
     /// `GET /cdn-cgi/tunnel/connect`: `None` unless it is a tunnel client's
@@ -720,6 +818,7 @@ impl Edge {
                 host_header: "fucf.invalid".into(),
                 h2: false,
                 block_private_ips: false,
+                relay: None,
             };
             let mut req = Request::new(full(body.clone()));
             *req.method_mut() = Method::POST;
@@ -765,6 +864,39 @@ impl Edge {
 }
 
 /// The "tunnel offline" error: 530, as Cloudflare answers for a tunnel without connections.
+/// The origin of a `NODE` record, on the node it names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeOrigin {
+    pub address: String,
+    pub port: u16,
+    /// `http` or `https` (certificate not checked: the origin is the node's own).
+    pub scheme: String,
+    /// TLS server name; empty for `http`.
+    pub sni: String,
+    pub host_header: String,
+}
+
+impl NodeOrigin {
+    /// How the node it names reaches it.
+    pub fn local_target(&self, h2: bool) -> super::upstream::Target {
+        super::upstream::Target {
+            host: self.address.clone(),
+            alternates: Vec::new(),
+            port: self.port,
+            tls: if self.scheme == "https" { super::upstream::Tls::NoVerify } else { super::upstream::Tls::Off },
+            sni: if self.sni.is_empty() { self.host_header.clone() } else { self.sni.clone() },
+            host_header: self.host_header.clone(),
+            h2,
+            block_private_ips: false,
+            relay: None,
+        }
+    }
+}
+
+fn or_dash(s: &str) -> &str {
+    if s.is_empty() { "-" } else { s }
+}
+
 pub fn offline(tunnel: &str) -> EdgeError {
     EdgeError::origin(530, TUNNEL_OFFLINE, format!("no node holds a connection of tunnel {tunnel}"))
         .hint("隧道没有在线的连接：在内网机器上运行 fucf tunnel run --token <令牌>，或检查它能否连到边缘的 443 端口。")
@@ -804,6 +936,7 @@ pub fn strip_protocol_headers(headers: &mut HeaderMap) {
     for name in names {
         headers.remove(name);
     }
+    headers.remove(NODE_RELAY_HEADER);
 }
 
 #[cfg(test)]

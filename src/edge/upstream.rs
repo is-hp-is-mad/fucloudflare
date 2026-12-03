@@ -49,6 +49,10 @@ pub struct Target {
     /// Block loopback, unspecified, link-local/metadata, RFC 1918, CGNAT, and
     /// IPv6 ULA addresses after DNS resolution (enabled for Worker subrequests).
     pub block_private_ips: bool,
+    /// The value of the header that has another node of the fleet send the
+    /// request on to an origin of its own (crate::store::NODE records; see
+    /// `Edge::node_relayed`): the target is then that node.
+    pub relay: Option<String>,
 }
 
 impl Target {
@@ -95,6 +99,7 @@ impl Target {
                 host_header: authority.as_str().to_ascii_lowercase(),
                 h2,
                 block_private_ips: false,
+                relay: None,
             },
             base_path,
         ))
@@ -396,6 +401,9 @@ impl Upstream {
         let host_value = hyper::header::HeaderValue::from_str(&target.host_header)
             .map_err(|_| UpstreamError::Other("invalid host header".into()))?;
         req.headers_mut().insert(hyper::header::HOST, host_value);
+        if let Some(relay) = target.relay.as_deref().and_then(|v| hyper::header::HeaderValue::from_str(v).ok()) {
+            req.headers_mut().insert(super::tunnel::NODE_RELAY_HEADER, relay);
+        }
         match tokio::time::timeout(RESPONSE_TIMEOUT, client.request(req)).await {
             Err(_) => Err(UpstreamError::Timeout),
             Ok(Err(e)) => Err(classify(&e)),

@@ -531,7 +531,7 @@ pub struct OriginRule {
 
 impl Item for OriginRule {
     item_boilerplate!(origin_rules);
-    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
+    fn validate(&mut self, zone: &Zone, d: &Data) -> Result<(), StoreError> {
         check_expr(&self.expression, d)?;
         for (what, field) in
             [("host_header", &mut self.host_header), ("sni", &mut self.sni), ("origin_host", &mut self.origin_host)]
@@ -553,6 +553,13 @@ impl Item for OriginRule {
         }
         if self.origin_port == Some(0) {
             return invalid("origin_port must be between 1 and 65535");
+        }
+        // origins inside the fleet and on private networks are the administrators' (crate::tenancy)
+        if zone.restricted_origins && self.origin_node.is_some() {
+            return invalid("this zone belongs to a user who is not an administrator: origin_node (an origin inside the fleet) is for zones of administrators");
+        }
+        if zone.restricted_origins && self.origin_host.as_deref().is_some_and(crate::store::is_internal_address) {
+            return invalid("this zone belongs to a user who is not an administrator: origin_host cannot be a loopback, private or reserved address");
         }
         let any = self.host_header.is_some()
             || self.sni.is_some()
@@ -789,6 +796,10 @@ impl Item for SpectrumApp {
             });
             if !ok {
                 return invalid(format!("origin '{o}' must look like '{scheme}://host:port'"));
+            }
+            let host = parts.map(|(h, _)| h.trim_start_matches('[').trim_end_matches(']')).unwrap_or_default();
+            if zone.restricted_origins && crate::store::is_internal_address(host) {
+                return invalid(format!("this zone belongs to a user who is not an administrator: origin '{o}' cannot be a loopback, private or reserved address"));
             }
         }
         one_of("proxy_protocol", &self.proxy_protocol, &["off", "v1"])?;

@@ -1209,7 +1209,28 @@ async fn update_user(State(st): St, axum::Extension(who): Who, axum::Extension(f
     let (user, generated) =
         hashing(&st, move |accounts| accounts.update_user(&id, b.role, b.disabled, b.reset_password, b.reset_two_factor, &who, &from)).await?;
     push_auth_critical(&st).await;
+    // a new role: the zones of that user may or may not have private origins now
+    restrict_origins(&st).await;
     ok(json!({ "user": user, "password": generated }))
+}
+
+/// The ids of the users who are administrators.
+fn admin_ids(st: &ApiState) -> std::collections::HashSet<String> {
+    st.accounts.users().iter().filter(|u| u["role"] == "admin").filter_map(|u| u["id"].as_str().map(str::to_string)).collect()
+}
+
+/// Bring the zones' `restricted_origins` in line with the accounts (see
+/// `Store::restrict_origins_async`); on a node that does not hold the
+/// accounts, nothing.
+pub async fn restrict_origins(st: &ApiState) {
+    if st.role.is_accelerate() || st.accounts.users().is_empty() {
+        return;
+    }
+    match st.store.restrict_origins_async(admin_ids(st)).await {
+        Ok(0) | Err(StoreError::ReadOnly) => {}
+        Ok(n) => tracing::info!("{n} zone(s) changed whether their origins may be private (their owners' roles)"),
+        Err(e) => tracing::warn!("could not update which zones may have private origins: {e:?}"),
+    }
 }
 
 async fn delete_user(State(st): St, axum::Extension(who): Who, axum::Extension(from): Caller, Path(id): Path<String>) -> ApiResult {
@@ -1219,6 +1240,7 @@ async fn delete_user(State(st): St, axum::Extension(who): Who, axum::Extension(f
     let del_id = id.clone();
     accounts_blocking(&st, move |accounts| Ok(accounts.delete_user(&del_id, &who, &from)?)).await?;
     push_auth_critical(&st).await;
+    restrict_origins(&st).await;
     ok(json!({ "id": id }))
 }
 
@@ -1660,7 +1682,8 @@ async fn patch_zone(State(st): St, axum::Extension(who): Who, Path(zone_id): Pat
     };
     st.store.get_zone(&zone_id)?;
     if let Some(owner) = owner {
-        st.store.set_zone_owner_async(&zone_id, owner).await?;
+        let restricted = owner.as_ref().is_some_and(|o| !admin_ids(&st).contains(o));
+        st.store.set_zone_owner_async(&zone_id, owner, restricted).await?;
     }
     if let Some(kind) = &b.kind {
         st.store.set_zone_kind_async(&zone_id, kind).await?;
@@ -1914,7 +1937,8 @@ fn dotted(name: &str) -> String {
 async fn export_records(State(st): St, Path(zone_id): Path<String>) -> Result<Response, ApiError> {
     let (zone, records) = st.store.list_records(&zone_id)?;
     let mut out = format!(";;\n;; Domain:     {}.\n;; Exported:   {}\n;;\n$ORIGIN {}.\n", zone.name, crate::store::now(), zone.name);
-    for r in &records {
+    // (a NODE record names a node of the fleet: no BIND record)
+    for r in records.iter().filter(|r| r.rtype != crate::store::NODE) {
         let ttl = if r.ttl == 1 { 300 } else { r.ttl };
         let content = match r.rtype.as_str() {
             "CNAME" | "NS" | "PTR" => dotted(&r.content),
@@ -5592,7 +5616,8 @@ pub(crate) mod tests {
     /// their role, not ownership, is what a test looks at.
     pub(crate) async fn give(st: &ApiState, zone_id: &str, email: &str) {
         let id = st.accounts.users().iter().find(|u| u["email"] == email).unwrap()["id"].as_str().unwrap().to_string();
-        st.store.set_zone_owner_async(zone_id, Some(id)).await.unwrap();
+        let restricted = !admin_ids(st).contains(&id);
+        st.store.set_zone_owner_async(zone_id, Some(id), restricted).await.unwrap();
     }
 
     pub(crate) async fn call_raw(
@@ -8402,6 +8427,80 @@ pub(crate) mod tests {
         assert_eq!((sc, json_of(&b)["result"]["owner"]["id"].clone()), (StatusCode::OK, Value::Null));
         let (sc, _) = ask("alice", "GET", &format!("/zones/{theirs}"), Value::Null).await;
         assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn private_origins_and_node_records_are_for_zones_of_administrators() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-private-origins-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        st.store.save_node(None, json!({ "name": "jp", "ipv4": "192.0.2.50" })).unwrap();
+        let bearer = signed_in_editor(&st, &mut app, "carol").await;
+        let carol = st.accounts.users().iter().find(|u| u["email"] == "carol@example.com").unwrap()["id"].as_str().unwrap().to_string();
+        let mut as_carol = app.clone();
+        let mut ask = async move |method: &str, path: &str, body: Value| {
+            let headers = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
+            let (sc, _, b) = call_raw(&mut as_carol, method, &format!("/client/v4{path}"), headers, body.to_string().into_bytes()).await;
+            (sc, b)
+        };
+
+        // carol is an editor: her zone's origins are public ones
+        let (sc, b) = ask("POST", "/zones", json!({ "name": "carol.example.com" })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let hers = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+        assert!(st.store.get_zone(&hers).unwrap().restricted_origins);
+        let records = format!("/zones/{hers}/dns_records");
+        for body in [
+            json!({ "type": "A", "name": "app", "content": "10.0.0.5", "proxied": true }),
+            json!({ "type": "AAAA", "name": "app", "content": "::1", "proxied": true }),
+            json!({ "type": "NODE", "name": "in", "content": "jp" }),
+        ] {
+            let (sc, b) = ask("POST", &records, body.clone()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{body}: {}", String::from_utf8_lossy(&b));
+            assert!(String::from_utf8_lossy(&b).contains("administrator"), "{}", String::from_utf8_lossy(&b));
+        }
+        for body in [json!({ "type": "A", "name": "lan", "content": "10.0.0.5", "proxied": false }), json!({ "type": "A", "name": "app", "content": "203.0.113.7", "proxied": true })] {
+            let (sc, b) = ask("POST", &records, body.clone()).await;
+            assert_eq!(sc, StatusCode::OK, "{body}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, _) = ask("POST", &format!("/zones/{hers}/origin_rules"), json!({ "expression": "", "origin_node": "jp" })).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+
+        // an administrator's zone: a NODE record, the node chosen by name
+        let (sc, b) = call(&mut app, "POST", "/client/v4/zones", json!({ "name": "admin.example.org" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let ours = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+        let ours_records = format!("/client/v4/zones/{ours}/dns_records");
+        let (sc, b) = call(&mut app, "POST", &ours_records, json!({ "type": "NODE", "name": "in", "content": "JP", "origin": { "address": "::1", "port": 8080 } }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r = &json_of(&b)["result"];
+        assert_eq!((r["type"].clone(), r["content"].clone(), r["proxied"].clone(), r["proxiable"].clone()), (json!("NODE"), json!("jp"), json!(true), json!(true)));
+        assert_eq!(r["origin"], json!({ "address": "::1", "port": 8080 }));
+        let (sc, _) = call(&mut app, "POST", &ours_records, json!({ "type": "NODE", "name": "x", "content": "nowhere" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        // a NODE record is no BIND record: left out of the export
+        let (sc, b) = call(&mut app, "GET", &format!("{ours_records}/export"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(!String::from_utf8_lossy(&b).contains("NODE"), "{}", String::from_utf8_lossy(&b));
+
+        // carol becomes an administrator, and an editor again (there being another one)
+        st.accounts.create_user("root@example.com", Role::Admin, Some("first-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/users/{carol}"), json!({ "role": "admin" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(!st.store.get_zone(&hers).unwrap().restricted_origins);
+        let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/users/{carol}"), json!({ "role": "editor" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(st.store.get_zone(&hers).unwrap().restricted_origins);
+        // the administrators' zone given to her is hers, with her limits
+        let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/zones/{ours}"), json!({ "owner": carol }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(st.store.get_zone(&ours).unwrap().restricted_origins);
+        let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/zones/{ours}"), json!({ "owner": null }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(!st.store.get_zone(&ours).unwrap().restricted_origins);
 
         let _ = std::fs::remove_dir_all(dir);
     }

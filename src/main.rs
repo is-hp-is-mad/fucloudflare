@@ -1265,7 +1265,7 @@ async fn main() -> anyhow::Result<()> {
     // every node checks the origins itself: what it can reach is what it sends requests to
     tokio::spawn(edge::origins::run(edge.clone()));
     let edge_at_stop = edge.clone();
-    let app = api::router(Arc::new(api::ApiState {
+    let state = Arc::new(api::ApiState {
         store,
         token,
         cache,
@@ -1290,7 +1290,24 @@ async fn main() -> anyhow::Result<()> {
         sync,
         providers: vec![kv_store.clone(), d1_store.clone()],
         edge,
-    }));
+    });
+    // whether a zone may have private origins follows its owner's role
+    // (store::Zone::restricted_origins): at the start, when the accounts
+    // change (here or by sync), and every few minutes
+    {
+        let (state, mut changed) = (state.clone(), accounts.subscribe());
+        tokio::spawn(async move {
+            loop {
+                api::restrict_origins(&state).await;
+                tokio::select! {
+                    r = changed.changed() => if r.is_err() { return },
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        });
+    }
+    let app = api::router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
