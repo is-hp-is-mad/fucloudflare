@@ -89,6 +89,8 @@ function makeEnv(extra = {}) {
       AUTH_DB: makeD1(),
       LINUXDO_CLIENT_ID: "ld-client-123",
       LINUXDO_CLIENT_SECRET: "ld-secret-456",
+      // these tests sign several people up; the default is tested on its own
+      REGISTRATION: "open",
     },
     extra
   );
@@ -422,7 +424,13 @@ test("Linux.do Connect OAuth2 login and account page Kumo UI + CSP", async () =>
     const state = loc.searchParams.get("state");
     assert.ok(state);
 
-    const cbRes = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=ldcode&state=${state}`), env, {});
+    // finished in another browser (the starter's link sent to somebody): nothing happens
+    const elsewhere = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=ldcode&state=${state}`), env, {});
+    assert.equal(elsewhere.status, 400);
+    assert.equal(extractCookie(elsewhere, "fucf_auth_sid"), "");
+    const binder = extractCookie(startRes, "fucf_auth_ext");
+    assert.ok(binder, "the browser that started it holds the binder");
+    const cbRes = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=ldcode&state=${state}`, { headers: { cookie: binder } }), env, {});
     assert.equal(cbRes.status, 302);
     const cookie = extractCookie(cbRes, "fucf_auth_sid");
     assert.ok(cookie.startsWith("fucf_auth_sid="));
@@ -780,7 +788,8 @@ test("Security audit fixes: IDOR session revoke, unverified OAuth email, duplica
     // Snapshot KV state to simulate concurrent replay before KV delete
     const savedState = await env.AUTH_KV.get("oauth_state:" + st);
 
-    const cb1 = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=c1&state=${st}`), env, {});
+    const binder = extractCookie(stRes, "fucf_auth_ext");
+    const cb1 = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=c1&state=${st}`, { headers: { cookie: binder } }), env, {});
     assert.equal(cb1.status, 302);
 
     // Attacker must NOT be linked to Alice's user_id
@@ -790,7 +799,7 @@ test("Security audit fixes: IDOR session revoke, unverified OAuth email, duplica
 
     // Restore KV state to simulate race condition; spent_tokens must still block replay
     await env.AUTH_KV.put("oauth_state:" + st, savedState, { expirationTtl: 600 });
-    const cbReplay = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=c1&state=${st}`), env, {});
+    const cbReplay = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=c1&state=${st}`, { headers: { cookie: binder } }), env, {});
     assert.equal(cbReplay.status, 400);
   } finally {
     globalThis.fetch = origFetch;
@@ -1066,4 +1075,38 @@ test("Signing out with the account page's form works under the page's referrer p
   // what a browser sends for our own form (older pages had a no-referrer policy)
   const out = await post({ origin: "null", "sec-fetch-site": "same-origin" });
   assert.equal(out.status, 302);
+});
+
+test("Registration: the first account may sign up, then nobody until an administrator opens it", async () => {
+  const env = makeEnv({ REGISTRATION: undefined, LINUXDO_CLIENT_ID: "", LINUXDO_CLIENT_SECRET: "" });
+  const base = "https://auth.fucloudflare.com";
+  const reg = (username) => worker.fetch(new Request(base + "/register", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: `${username}@example.com`, username, password: "a long password here" }),
+  }), env, {});
+  const first = await reg("owner");
+  assert.equal(first.status, 201, "the first account is made");
+  // anybody else claiming an address (say, an administrator's) is refused
+  const second = await reg("stranger");
+  assert.equal(second.status, 403);
+  assert.equal((await second.json()).error, "registration_closed");
+  const page = await (await worker.fetch(new Request(base + "/login"), env, {})).text();
+  assert.ok(page.includes('class="tabs hidden"'), "no sign-up tab");
+  // an administrator opens it on /admin
+  await env.AUTH_DB.prepare("INSERT INTO settings (key, value) VALUES ('registration', 'open')").run();
+  assert.equal((await reg("invited")).status, 201);
+  // and REGISTRATION=closed closes even the first
+  const closedEnv = makeEnv({ REGISTRATION: "closed" });
+  const r = await worker.fetch(new Request(base + "/register", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "a@example.com", username: "a", password: "a long password here" }),
+  }), closedEnv, {});
+  assert.equal(r.status, 403);
+});
+
+test("The trusted panel client sends codes only to this install's panel when it is known", async () => {
+  const env = makeEnv({ PANEL_ORIGIN: "https://panel.example.com/" });
+  await worker.fetch(new Request("https://auth.example.com/.well-known/openid-configuration"), env, {});
+  const row = await env.AUTH_DB.prepare("SELECT redirect_uris FROM oauth_clients WHERE client_id = ?").bind("dashboard-fucloudflare").first();
+  assert.deepEqual(JSON.parse(row.redirect_uris), ["https://panel.example.com/client/v4/auth/oauth/callback"]);
 });

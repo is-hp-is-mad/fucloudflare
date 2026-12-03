@@ -25,6 +25,7 @@
 //   GET  /healthz
 
 const COOKIE_SID = "fucf_auth_sid";
+const COOKIE_EXT_STATE = "fucf_auth_ext";
 const SESSION_TTL = 86400 * 7; // 7 days
 const CODE_TTL = 300; // 5 minutes
 const CHALLENGE_TTL = 300; // 5 minutes
@@ -517,14 +518,15 @@ async function ensureSchema(env) {
   const existing = await db.prepare("SELECT client_id FROM oauth_clients WHERE client_id = ?")
     .bind("dashboard-fucloudflare").first();
   if (!existing) {
-    const redirects = [
-      "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback",
-      "http://127.0.0.1:8787/client/v4/auth/oauth/callback",
-      "http://localhost:8787/client/v4/auth/oauth/callback",
-    ];
-    if (env.PANEL_ORIGIN) {
-      redirects.push(String(env.PANEL_ORIGIN).replace(/\/$/, "") + "/client/v4/auth/oauth/callback");
-    }
+    // a trusted client skips the consent screen, so it sends codes only to
+    // this install's own panel when that is known, not to other hosts
+    const redirects = env.PANEL_ORIGIN
+      ? [String(env.PANEL_ORIGIN).replace(/\/$/, "") + "/client/v4/auth/oauth/callback"]
+      : [
+          "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback",
+          "http://127.0.0.1:8787/client/v4/auth/oauth/callback",
+          "http://localhost:8787/client/v4/auth/oauth/callback",
+        ];
     await db.prepare(
       "INSERT INTO oauth_clients (client_id, client_secret_hash, name, redirect_uris, scopes, require_pkce, trusted, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     ).bind(
@@ -715,7 +717,8 @@ async function getUserProviders(env, userId) {
 
 // ---- Settings an admin changes on /admin ----
 
-const SETTING_DEFAULTS = { registration: "open" };
+// Registration has no default here: see registrationOpen.
+const SETTING_DEFAULTS = {};
 
 async function getSetting(env, key) {
   const row = await env.AUTH_DB.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first();
@@ -727,8 +730,18 @@ async function setSetting(env, key, value) {
     .bind(key, String(value)).run();
 }
 
+// Anybody may create the first account; after that, only while an
+// administrator has opened registration on /admin (or REGISTRATION=open). Addresses are not
+// verified here, and whatever trusts this provider (the panel, Access)
+// takes the address it names: open sign-up by default would let anybody
+// claim anybody's address.
 async function registrationOpen(env) {
-  return (await getSetting(env, "registration")) !== "closed";
+  // what /admin set, else the REGISTRATION variable ("open" or "closed")
+  const set = (await getSetting(env, "registration")) ?? env.REGISTRATION;
+  if (set === "open") return true;
+  if (set === "closed") return false;
+  const any = await env.AUTH_DB.prepare("SELECT id FROM users LIMIT 1").first();
+  return !any;
 }
 
 async function listConfiguredOAuthProviders(env) {
@@ -1505,7 +1518,7 @@ async function handleAdminPage(request, env, url) {
   const envProviders = (await listConfiguredOAuthProviders(env)).filter((p) => !dbIds.has(p.id));
   return htmlResponse(renderAdminPage({
     me: session.user, users, clients, providers, envProviders,
-    registration: await getSetting(env, "registration"),
+    registration: (await registrationOpen(env)) ? "open" : "closed",
     csrfToken: session.sess.csrf_token || "", origin: url.origin,
   }));
 }
@@ -2165,11 +2178,16 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
 
   const session = await getSession(request, env);
   const state = randomToken(24);
+  // the browser that starts this sign-in holds a secret the callback must
+  // see again: a provider link with somebody else's state, finished in
+  // another browser, signs nobody in and links nothing
+  const binder = randomToken(24);
   const returnTo = safeReturnTo(url.searchParams.get("return_to"), "/account");
   await env.AUTH_KV.put(
     "oauth_state:" + state,
     JSON.stringify({
       state,
+      binder,
       provider: providerId,
       return_to: returnTo,
       link_user_id: session ? session.user.id : null,
@@ -2185,7 +2203,10 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
   authUrl.searchParams.set("redirect_uri", callbackUrl);
   authUrl.searchParams.set("scope", prov.scopes || "read");
   authUrl.searchParams.set("state", state);
-  return Response.redirect(authUrl.toString(), 302);
+  return new Response(null, {
+    status: 302,
+    headers: securityHeaders({ location: authUrl.toString(), "set-cookie": makeCookie(COOKIE_EXT_STATE, binder, STATE_TTL, url) }),
+  });
 }
 
 function normalizeExternalProfile(providerId, raw) {
@@ -2209,6 +2230,15 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
 
   const st = await env.AUTH_KV.get("oauth_state:" + state, { type: "json" });
   if (!st || st.provider !== providerId) return jsonResponse({ error: "invalid_state" }, 400);
+  const binder = parseCookies(request)[COOKIE_EXT_STATE] || "";
+  if (!st.binder || !timingSafeEqual(binder, st.binder)) {
+    return jsonResponse({ error: "invalid_state", error_description: "this sign-in was started in another browser" }, 400);
+  }
+  // linking an identity is for the account that asked for it, still signed in here
+  if (st.link_user_id) {
+    const now = await getSession(request, env);
+    if (!now || now.user.id !== st.link_user_id) return jsonResponse({ error: "invalid_state" }, 400);
+  }
   if (!(await consumeSingleUseToken(env, "oauth_state:" + state, STATE_TTL))) {
     return jsonResponse({ error: "invalid_state", error_description: "state already used" }, 400);
   }

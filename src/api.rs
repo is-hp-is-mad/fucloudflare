@@ -953,7 +953,7 @@ async fn oauth_callback(
     let Some(cookie_val) = extract_cookie(&headers, "fucf_oauth") else {
         return oauth_error_redirect("missing_oauth_cookie", true);
     };
-    let Ok((code_verifier, _nonce)) = st.accounts.verify_oauth_state(&cookie_val, state) else {
+    let Ok((code_verifier, nonce)) = st.accounts.verify_oauth_state(&cookie_val, state) else {
         return oauth_error_redirect("invalid_or_expired_state", true);
     };
 
@@ -980,7 +980,7 @@ async fn oauth_callback(
         email = crate::oauth::userinfo_email(&st.edge, &cfg.issuer_url, access_token).await;
     }
     if email.is_none() {
-        email = tok_json["id_token"].as_str().and_then(crate::oauth::id_token_email);
+        email = tok_json["id_token"].as_str().and_then(|t| crate::oauth::id_token_email(t, &nonce));
     }
     let Some(email) = email else {
         return oauth_error_redirect("userinfo_missing_email", true);
@@ -1020,9 +1020,14 @@ const HANDOFF_PATH: &str = "/client/v4/auth/oauth/handoff";
 async fn oauth_handoff(State(st): St, axum::Extension(from): Caller, headers: axum::http::HeaderMap) -> Response {
     let code = extract_cookie(&headers, HANDOFF_COOKIE).unwrap_or_default();
     let mut res = match accounts_blocking(&st, move |accounts| Ok(accounts.oauth_redeem(&code, &from)?)).await {
-        Ok(res) => {
+        Ok(Login::Session(token, user)) => {
             push_auth_critical(&st).await;
-            signed_in(res).into_response()
+            signed_in((token, user)).into_response()
+        }
+        // two-step verification is on for this user: the same second step as after a password
+        Ok(Login::SecondStep { ticket, methods }) => {
+            push_auth_critical(&st).await;
+            ok(json!({ "second_step": { "ticket": ticket, "methods": methods } })).into_response()
         }
         Err(e) => e.into_response(),
     };

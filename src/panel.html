@@ -2130,7 +2130,13 @@ async function render(opts) {
   if (handoff) {
     // the callback left a single-use code that lives a minute in an HttpOnly cookie: trade it for the session
     busy(true);
-    return open("/auth/oauth/handoff", {}).then(r => { busy(false); signIn(r); }, e => {
+    return open("/auth/oauth/handoff", {}).then(r => {
+      busy(false);
+      if (r.token) return signIn(r);
+      // two-step verification is on for this account: asked after OAuth as after a password
+      AUTH = { step: "second", status: AUTH.status, ticket: r.second_step.ticket, methods: r.second_step.methods, backup: false };
+      renderAuth(app);
+    }, e => {
       busy(false);
       told(e.code === 2004 ? oauthText("handoff_expired") : "OAuth 登录失败：" + e.message);
       render();

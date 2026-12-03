@@ -2051,7 +2051,13 @@ impl Accounts {
     /// Open the panel session an [`Accounts::oauth_handoff`] code stands
     /// for. A code works once (its id joins the replicated spent list, as a
     /// second-step ticket's does) and only for [`OAUTH_HANDOFF_SECS`].
-    pub fn oauth_redeem(&self, code: &str, client: &Client) -> Result<(String, Value), AuthError> {
+    ///
+    /// A user who turned on two-step verification here is asked for it
+    /// after OAuth as after a password ([`Login::SecondStep`]): the
+    /// provider vouches for an address, which is not this user's second
+    /// factor, and a provider that lets anybody claim an address would
+    /// otherwise open the account without it.
+    pub fn oauth_redeem(&self, code: &str, client: &Client) -> Result<Login, AuthError> {
         self.check_writable()?;
         let Some(claims) = self.verify_pending(code.trim(), OAUTH_HANDOFF_KIND) else { return Err(AuthError::expired()) };
         let Some(user_id) = claims.uid.clone() else { return Err(AuthError::expired()) };
@@ -2069,12 +2075,23 @@ impl Accounts {
             let res = match data.users.iter().find(|u| u.id == user_id) {
                 None => Err(AuthError::expired()),
                 Some(u) if u.disabled => Err(AuthError::disabled()),
-                Some(_) => Ok(Self::open_session(&mut data, &self.clock, &node, &user_id, "oauth", client)),
+                Some(u) if u.locked_until > now() => Err(AuthError::locked(u.locked_until - now())),
+                Some(u) if u.two_factor() => {
+                    let mut methods = vec!["totp", "backup_code"];
+                    if !u.passkeys.is_empty() {
+                        methods.push("passkey");
+                    }
+                    Ok(Err(methods))
+                }
+                Some(_) => Ok(Ok(Self::open_session(&mut data, &self.clock, &node, &user_id, "oauth", client))),
             };
             (res, data.clone())
         };
         self.commit_snapshot(snap);
-        res
+        match res? {
+            Ok((token, view)) => Ok(Login::Session(token, view)),
+            Err(methods) => Ok(Login::SecondStep { ticket: self.hold_pending('t', Some(&user_id)), methods }),
+        }
     }
 
     // ------------------------------------------------------- API tokens ----
@@ -3389,7 +3406,7 @@ mod tests {
         let code = a.oauth_handoff("SSO@Example.com", &client()).unwrap();
         assert!(code.starts_with(PENDING_PREFIX) && !code.contains(SESSION_PREFIX));
         assert!(a.session(&code).is_none(), "the code is not a session");
-        let (token, user) = a.oauth_redeem(&code, &client()).unwrap();
+        let Login::Session(token, user) = a.oauth_redeem(&code, &client()).unwrap() else { panic!("no second step is on") };
         assert_eq!(user["email"], "sso@example.com");
         assert_eq!(a.session(&token).unwrap().role, Role::Viewer);
         assert_eq!(a.oauth_redeem(&code, &client()).unwrap_err().code, 2004, "a code is for one sign-in");
@@ -3442,6 +3459,25 @@ mod tests {
         assert_eq!(a.oauth_redeem(&code, &client()).unwrap_err().code, 2005);
         assert_eq!(a.oauth_handoff("member@example.com", &client()).unwrap_err().code, 2005);
         assert_eq!(a.oauth_handoff("not an address", &client()).unwrap_err().code, 2011);
+        std::fs::remove_file(a.path.as_ref().unwrap()).ok();
+    }
+
+    #[test]
+    fn oauth_asks_for_the_second_step_of_a_user_who_turned_it_on() {
+        let a = accounts();
+        sso_on(&a, false);
+        a.create_user("owner@example.com", Role::Admin, Some("a good password"), "owner@example.com", &client()).unwrap();
+        let owner = principal(&a, &sign_in(&a, "owner@example.com", "a good password"));
+        let (secret, _) = a.totp_begin(&owner).unwrap();
+        let secret = unbase32(&secret).unwrap();
+        a.totp_enable(&owner, &totp_code(&secret, (now() / 30) as u64), &client()).unwrap();
+        // the provider vouches for the address: that opens no session by itself
+        let code = a.oauth_handoff("owner@example.com", &client()).unwrap();
+        let Login::SecondStep { ticket, methods } = a.oauth_redeem(&code, &client()).unwrap() else { panic!("a session without the second step") };
+        assert!(methods.contains(&"totp"));
+        assert_eq!(a.oauth_redeem(&code, &client()).unwrap_err().code, 2004, "the code is spent all the same");
+        let (token, _) = a.second_step(&ticket, Proof::Totp(totp_code(&secret, (now() / 30) as u64 + 1)), &client()).unwrap();
+        assert!(a.session(&token).is_some());
         std::fs::remove_file(a.path.as_ref().unwrap()).ok();
     }
 }

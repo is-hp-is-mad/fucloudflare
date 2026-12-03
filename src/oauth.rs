@@ -227,9 +227,7 @@ pub async fn userinfo_email(edge: &Edge, issuer: &str, access_token: &str) -> Op
     let url = endpoint(issuer, "userinfo");
     let headers = vec![("authorization", format!("Bearer {access_token}")), ("accept", "application/json".to_string())];
     match send(edge, &url, Method::GET, headers, Bytes::new()).await {
-        Ok((status, body)) if status.is_success() => {
-            serde_json::from_slice::<Value>(&body).ok()?["email"].as_str().filter(|e| !e.is_empty()).map(str::to_string)
-        }
+        Ok((status, body)) if status.is_success() => verified_email(&serde_json::from_slice::<Value>(&body).ok()?),
         Ok((status, _)) => {
             tracing::warn!("oauth: the userinfo endpoint of the issuer answered {status}");
             None
@@ -241,15 +239,38 @@ pub async fn userinfo_email(edge: &Edge, issuer: &str, access_token: &str) -> Op
     }
 }
 
+/// The `email` of a userinfo answer or ID token, unless the provider says
+/// it is not verified (`email_verified` false): a provider that lets anybody
+/// claim an address must not open the panel account that has it. A provider
+/// that says nothing either way is taken at its word, as before.
+fn verified_email(claims: &Value) -> Option<String> {
+    let unverified = match &claims["email_verified"] {
+        Value::Bool(b) => !b,
+        Value::String(s) => s.eq_ignore_ascii_case("false"),
+        _ => false,
+    };
+    if unverified {
+        tracing::warn!("oauth: the issuer names an address it has not verified: not signing in with it");
+        return None;
+    }
+    claims["email"].as_str().filter(|e| !e.is_empty()).map(str::to_string)
+}
+
 /// The `email` claim of an ID token, read without checking its signature:
 /// it came straight from the token endpoint over the connection we opened,
 /// which is what OpenID Connect Core 3.1.3.7 allows in place of a check.
-pub fn id_token_email(id_token: &str) -> Option<String> {
+/// Its `nonce` must be the one this sign-in sent (3.1.3.7, item 11), so an
+/// ID token from another sign-in is not taken for this one.
+pub fn id_token_email(id_token: &str, nonce: &str) -> Option<String> {
     use base64::Engine;
     let payload = id_token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
     let claims: Value = serde_json::from_slice(&bytes).ok()?;
-    claims["email"].as_str().filter(|e| !e.is_empty()).map(str::to_string)
+    if !nonce.is_empty() && claims["nonce"].as_str() != Some(nonce) {
+        tracing::warn!("oauth: the ID token does not carry this sign-in's nonce");
+        return None;
+    }
+    verified_email(&claims)
 }
 
 #[cfg(test)]
@@ -339,10 +360,20 @@ mod tests {
     fn the_id_token_email_is_read_from_its_payload() {
         use base64::Engine;
         let enc = |v: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
-        let tok = format!("{}.{}.sig", enc(r#"{"alg":"ES256"}"#), enc(r#"{"sub":"u1","email":"sso@example.com"}"#));
-        assert_eq!(id_token_email(&tok).as_deref(), Some("sso@example.com"));
-        assert_eq!(id_token_email(&format!("{}.{}.sig", enc("{}"), enc(r#"{"sub":"u1"}"#))), None);
-        assert_eq!(id_token_email("garbage"), None);
-        assert_eq!(id_token_email("a.!!!.c"), None);
+        let tok = |claims: &str| format!("{}.{}.sig", enc(r#"{"alg":"ES256"}"#), enc(claims));
+        let plain = tok(r#"{"sub":"u1","email":"sso@example.com","nonce":"n1"}"#);
+        assert_eq!(id_token_email(&plain, "n1").as_deref(), Some("sso@example.com"));
+        assert_eq!(id_token_email(&tok(r#"{"sub":"u1","nonce":"n1"}"#), "n1"), None);
+        assert_eq!(id_token_email("garbage", "n1"), None);
+        assert_eq!(id_token_email("a.!!!.c", "n1"), None);
+        // another sign-in's ID token, or one with no nonce, is not this one's
+        assert_eq!(id_token_email(&plain, "n2"), None);
+        assert_eq!(id_token_email(&tok(r#"{"sub":"u1","email":"sso@example.com"}"#), "n1"), None);
+        // an address the provider says it has not verified opens nothing
+        assert_eq!(id_token_email(&tok(r#"{"email":"sso@example.com","nonce":"n1","email_verified":false}"#), "n1"), None);
+        assert_eq!(id_token_email(&tok(r#"{"email":"sso@example.com","nonce":"n1","email_verified":"false"}"#), "n1"), None);
+        assert_eq!(id_token_email(&tok(r#"{"email":"sso@example.com","nonce":"n1","email_verified":true}"#), "n1").as_deref(), Some("sso@example.com"));
+        assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com", "email_verified": false })), None);
+        assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com" })).as_deref(), Some("a@example.com"));
     }
 }
