@@ -38,6 +38,7 @@ mod site_acme;
 mod sync;
 mod tenancy;
 mod tokens;
+mod tunnel;
 mod workers;
 
 use anyhow::Context;
@@ -461,6 +462,53 @@ enum Command {
         #[arg(long)]
         url: String,
     },
+    /// A tunnel client: reach services of this network through the edge.
+    Tunnel {
+        #[command(subcommand)]
+        action: TunnelCommand,
+    },
+}
+
+/// `fucf tunnel ...`.
+#[derive(clap::Subcommand)]
+enum TunnelCommand {
+    /// Connect to the edge and answer its requests until stopped. Nothing
+    /// of a node runs (no store, DNS or listeners).
+    Run {
+        /// The tunnel's token, as the panel or the API showed it.
+        #[arg(long, env = "FUCF_TUNNEL_TOKEN", hide_env_values = true)]
+        token: String,
+        /// The service (`http://host:port` or `https://host:port`) that takes
+        /// every request no ingress rule of the edge takes.
+        #[arg(long)]
+        url: Option<String>,
+        /// Connect to these edge addresses (`ip`, `ip:port`, `[ip6]:port`)
+        /// instead of the token's host name and the nodes the edge names.
+        #[arg(long, value_delimiter = ',')]
+        edge: Vec<String>,
+        /// How many connections to keep, each to another node (1 to 8).
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
+        edge_connections: u8,
+        /// The port of edge addresses that name none.
+        #[arg(long, default_value_t = 443)]
+        edge_port: u16,
+    },
+}
+
+/// `fucf tunnel run`.
+async fn tunnel_run(action: &TunnelCommand) -> anyhow::Result<()> {
+    let TunnelCommand::Run { token, url, edge, edge_connections, edge_port } = action;
+    let token = tunnel::Token::decode(token).context("--token: not a tunnel token (copy it again from the panel, or rotate it)")?;
+    tracing::info!(tunnel = %token.tunnel, host = %token.host, "tunnel client starting");
+    tunnel::client::run(tunnel::client::Options {
+        token,
+        url: url.clone(),
+        edges: edge.clone(),
+        connections: usize::from(*edge_connections),
+        port: *edge_port,
+        tls: None,
+    })
+    .await
 }
 
 /// One request over HTTP/3, the way a browser would make it.
@@ -529,7 +577,7 @@ fn run_command(command: &Command) -> anyhow::Result<()> {
             let signature = release::sign(&read_key(key_file)?, &sha256).map_err(anyhow::Error::msg)?;
             println!("sha256={sha256}\nsignature={signature}");
         }
-        Command::H3Get { .. } | Command::Mcp { .. } => unreachable!("handled by main"),
+        Command::H3Get { .. } | Command::Mcp { .. } | Command::Tunnel { .. } => unreachable!("handled by main"),
     }
     Ok(())
 }
@@ -564,6 +612,7 @@ async fn main() -> anyhow::Result<()> {
     let _log_guard = log::init_stdout();
     match &args.command {
         Some(Command::H3Get { url, connect, insecure }) => return h3_get(url, connect.as_deref(), *insecure).await,
+        Some(Command::Tunnel { action }) => return tunnel_run(action).await,
         Some(command) => return run_command(command),
         None => {}
     }
@@ -976,6 +1025,7 @@ async fn main() -> anyhow::Result<()> {
     }
     tokio::spawn(gfw::run(gfw.clone(), geo.clone(), node_limits.clone(), args.edge_ips.clone()));
     let health = Arc::new(geo::Health::default());
+    edge.tunnels.set_health(health.clone());
     // Probing with a name of ours gets the check through an SNI-routing proxy.
     tokio::spawn(geo::health_checker(store.clone(), health.clone(), cname_base.clone()));
     let flat = Arc::new(dns::resolver::Flattener::default());
@@ -1054,6 +1104,12 @@ async fn main() -> anyhow::Result<()> {
             let _ = edge.panel_origin.set(origin);
         }
     }
+    // tunnels (crate::tunnel): relays and presence between the nodes are
+    // signed with a key derived from the fleet's token, and go to the
+    // other nodes' addresses at this node's HTTPS port
+    edge.tunnels.set_secret(&token);
+    edge.tunnels.set_port(args.https_listen.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(443));
+    tokio::spawn(edge.clone().announce_tunnels());
     let fleet = Arc::new(fleet::Fleet::default());
     // what the nodes report is taken here and kept for the peers: every peer has the whole fleet's
     let reports = {

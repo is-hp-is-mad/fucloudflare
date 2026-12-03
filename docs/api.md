@@ -146,6 +146,8 @@ come back the same way, so the agent can correct them.
 | `fucf_zone_analytics` | `GET /zones/{zone_id}/analytics` (since, step) | read-only |
 | `fucf_fleet_status` | `GET /fleet` | read-only |
 | `fucf_system_info` | `GET /system` | read-only |
+| `fucf_tunnels_list` | `GET /cfd_tunnel` | read-only |
+| `fucf_tunnel_create` | `POST /cfd_tunnel` (tunnel) | |
 | `fucf_certificates_list` | `GET /zones/{zone_id}/ssl/certificate_packs` | read-only |
 | `fucf_request_logs` | `GET /zones/{zone_id}/logs/requests` (since, limit, status, host, path, ip) | read-only |
 | `fucf_api_catalogue` | `GET /api_catalogue` (search, method, page, per_page) | read-only |
@@ -305,7 +307,9 @@ curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" 
 `origin` fields (all optional): `port`, `scheme` (`http` / `https`, whatever the zone's SSL mode),
 `sni`, `host_header`, `node` (route to that edge node's local port), `weight` (1 to 100, 1 when not
 given: this address's share of the requests among the name's addresses, see
-[Origins](#origins-health-checks-weights-and-session-affinity)). An empty object removes them.
+[Origins](#origins-health-checks-weights-and-session-affinity)), and `tunnel`, `tunnel_mode`,
+`tunnel_fallback_status` (reach the origin through a tunnel, see [Tunnels](#tunnels)). An empty
+object removes them.
 
 Record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SRV`, `CAA`, `PTR`, and these, written in
 `content` as in a zone file (a word in double quotes may hold spaces; the content is kept as written):
@@ -3016,7 +3020,8 @@ address. Parameters of `GET …/logs/requests`, all optional; an unknown, empty 
 - `path` has no query string and is cut to 512 bytes, `user_agent` to 256 bytes (at a character
   boundary). `bytes` is the size the response declared, `null` for a body streamed without a length;
   `duration_ms` runs until the response head was ready. `asn` is `null` when unknown. `action` is
-  `block`, `challenge` or `rate_limit` when the security rules stopped the request.
+  `block`, `challenge` or `rate_limit` when the security rules stopped the request. `origin_via` is `tunnel` or
+  `tunnel_fallback` when the answer came through a [tunnel](#tunnels), `null` otherwise.
 - Tokens need `Logs Read` (reading the log and the jobs) or `Logs Write` (changing jobs) for the zone;
   `Analytics Read` is not enough. In the panel only admins may create, change or delete jobs.
 
@@ -3501,6 +3506,111 @@ curl -s https://shop.example.com/cdn-cgi/challenge-platform/siteverify \
   supported (it is ignored).
 - A token is no clearance for the zone's own challenge, and the zone's clearance cookie is no
   token: each is signed under a prefix of its own.
+
+### Tunnels
+
+A tunnel (like a Cloudflare Tunnel) lets a machine with no public address publish services on its
+network: `fucf tunnel run --token …` there connects out to the edge, and visitors' requests for
+records that route to the tunnel come back down that connection. The edge keeps the routing rules
+(remote-managed, as with cloudflared) and sends them to the client when it connects and whenever
+they change.
+
+```
+GET    /cfd_tunnel                            (also /accounts/{account_id}/cfd_tunnel[...])
+POST   /cfd_tunnel                            {"name", "connect_host", "ingress": [...]}; the answer holds
+                                              "token": the only time it is shown
+GET    /cfd_tunnel/{id}
+PUT|PATCH /cfd_tunnel/{id}                   the fields given change (PUT and PATCH alike); the secret stays
+DELETE /cfd_tunnel/{id}                       409 while a DNS record routes to it; ends its connections
+GET    /cfd_tunnel/{id}/configurations        {"tunnel_id", "config": {"ingress": [...]}, "source": "cloudflare", "version"}
+PUT    /cfd_tunnel/{id}/configurations        {"config": {"ingress": [...]}}; connected clients get it at once
+GET    /cfd_tunnel/{id}/token                 400: the token is not kept (see below)
+POST   /cfd_tunnel/{id}/token                 a new secret: the answer ("result") is the new token; the old
+                                              one stops working and connections made with it end
+GET    /cfd_tunnel/{id}/connections           [{"id": tunnel id, "conns": [...]}], with this node's request
+                                              and fallback counts in "result_info"
+```
+
+A tunnel reads back as `{"id", "name", "owner", "connect_host", "config_src": "cloudflare",
+"remote_config": true, "created_at", "modified_on", "tun_type": "cfd_tunnel", "status",
+"connections", "conns_active_at"}`. `status` is `healthy` when some node holds a connection of it
+and `inactive` otherwise. A connection is `{"id", "colo_name" (the node), "opened_at",
+"client_version", "origin_ip" (the client's address), "is_pending_reconnect": false}`, as the nodes
+last told each other (within about 15 seconds).
+
+- The token is base64url (no padding) of `{"t": "<tunnel id>", "s": "<secret>", "e": "<connect host>"}`.
+  Only the secret's SHA-256 is stored (and synced, and kept in backups); a lost token can only be
+  replaced by rotating it. `tunnel_secret`, `secret`, `token` and `secret_sha256` in a body are refused.
+- `name`: 1 to 100 characters, no control characters, unique among the tunnels of one owner.
+- `connect_host`: the host name the client connects to and presents as its TLS server name: one
+  the fleet serves with a real certificate, and that is not blocked where the client runs. It
+  defaults to the panel's host name. Changing it does not change a token already given out: rotate
+  the token for one that names the new host.
+- `ingress`: at most 64 rules, tried in order; the first that takes the request's host and path
+  says where it goes. `hostname` is exact or `*.example.com` (any name below it, not the name
+  itself); only the last rule may leave it out (a catch-all). `path` is a prefix matched on whole
+  segments (`/api` takes `/api` and `/api/x`, not `/apix`). `service` is `http://host[:port]`,
+  `https://host[:port]` (no path) or `http_status:<code>` (the client answers it itself).
+  `originRequest` (or `origin_request`) takes `noTLSVerify` / `no_tls_verify`,
+  `originServerName` / `origin_server_name` (the TLS server name for an `https` service, and the
+  name its certificate is checked against) and `httpHostHeader` / `http_host_header` (the `Host`
+  the service gets; the visitor's otherwise). A request no rule takes goes to the client's `--url`
+  service if it has one, and is answered 404 otherwise. The client sends requests nowhere else.
+- Ownership: a tunnel belongs to the user who made it, or to the administrators when one of them
+  did (`owner` null). Other users are answered 404 for it on every path, and their lists do not
+  hold it. The hostnames of a user's tunnel must be in that user's zones. Viewers read only.
+- At most 1000 tunnels. API tokens need Cloudflare Tunnel Read or Cloudflare Tunnel Write for the
+  account.
+
+#### Routing a record to a tunnel
+
+A proxied `A`, `AAAA` or `CNAME` record takes three more `origin` fields:
+
+| Field | Meaning |
+|---|---|
+| `tunnel` | the tunnel's id |
+| `tunnel_mode` | `only`: every request goes through the tunnel and the record's content is only a placeholder (an AAAA `100::` does). `fallback` (the default): the record's own origin first, the tunnel when that cannot be reached |
+| `tunnel_fallback_status` | `fallback` only: origin statuses that count as a failure too (from 500, 502 to 504, 520 to 527 and 530; at most 8) |
+
+```json
+{ "type": "A", "name": "www", "content": "203.0.113.5", "proxied": true,
+  "origin": { "tunnel": "<tunnel id>", "tunnel_mode": "fallback", "tunnel_fallback_status": [502, 503, 504] } }
+```
+
+- The tunnel must exist and belong to the zone's owner (the administrators' tunnels for the
+  administrators' zones, a user's for that user's zones). This is checked for every write of
+  records, imports and batches included; `tunnel_mode` without `tunnel`, an unknown mode and a
+  record that is not proxied are refused (400).
+- In `fallback`, the origin has failed when its name did not resolve, the connection was refused,
+  the connection or the TLS handshake timed out, TLS failed, or the connection was reset before a
+  response head came. Any status the origin answers goes to the visitor, unless
+  `tunnel_fallback_status` lists it. After a failure that node sends the record's requests (per
+  zone and host name) to the tunnel for 30 seconds, then tries the origin again. A request body up
+  to 1 MiB is read first, so that it can be sent again through the tunnel; a larger one cannot, and
+  the visitor gets the origin's error (521, 522, ...). A WebSocket upgrade goes through the tunnel
+  in `only` mode, and in `fallback` mode only while the 30 seconds run.
+- With no node holding a connection of the tunnel, the visitor gets the edge's error page with
+  status 530 ("the tunnel has no connection").
+- The request log's entries have `"origin_via"`: `"tunnel"`, `"tunnel_fallback"` (the origin had
+  failed), or `null`.
+
+#### The connection
+
+The client opens TLS 1.3 to port 443 of a node (SNI the token's connect host, ALPN `http/1.1`, the
+certificate checked as usual) and sends what looks like a WebSocket upgrade:
+`GET /cdn-cgi/tunnel/connect` with `Connection: Upgrade`, `Upgrade: websocket`,
+`Sec-WebSocket-Version: 13`, `Sec-WebSocket-Key` and `Authorization: Bearer <token>`. The edge
+answers `101` with the matching `Sec-WebSocket-Accept` and `fucf-tunnel-edges` (the addresses of the
+fleet's other healthy, enabled nodes, comma separated); the connection then carries HTTP/2, the edge
+being the client. Visitors' WebSockets go over it as RFC 8441 extended CONNECT. Without a valid
+token, or from an address that failed 20 times within 10 minutes, the answer is that of any unknown
+`/cdn-cgi/` path (404), so probes learn nothing. A tunnel takes at most 4 connections on a node
+(more are answered 429).
+
+A node with no connection of a tunnel sends the visitor's request over HTTPS to a node that has one,
+with a `fucf-tunnel-relay` header signed with a key derived from the fleet's API token; nodes tell
+each other which tunnels they hold every 5 seconds with a signed `POST /cdn-cgi/tunnel/presence`.
+Neither is stored. Headers starting `fucf-tunnel-` that visitors send are removed.
 
 ### Between nodes
 

@@ -99,12 +99,15 @@ pub enum Area {
     /// The account's Access settings (the identity provider, its client
     /// secret) and signing keys (crate::edge::access).
     AccessSettings,
+    /// Tunnels to private networks (crate::tunnel). Unlike the other
+    /// account-level areas, users who are not administrators have their own.
+    Tunnels,
 }
 
 impl Area {
     fn scope(self) -> Scope {
         match self {
-            Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::Fleet | Area::AccountAnalytics | Area::AuditLogs | Area::Backup | Area::Lists | Area::Notifications | Area::Turnstile | Area::Hyperdrive | Area::AccessSettings => {
+            Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::Fleet | Area::AccountAnalytics | Area::AuditLogs | Area::Backup | Area::Lists | Area::Notifications | Area::Turnstile | Area::Hyperdrive | Area::AccessSettings | Area::Tunnels => {
                 Scope::Account
             }
             Area::Tokens => Scope::User,
@@ -189,6 +192,8 @@ groups! {
     "e4d71a3c95b2406f8c0e2b9a7f13d6c8" "Hyperdrive Write" Hyperdrive true "Create, change and delete Hyperdrive configs, the databases Workers are bound to";
     "1ab03909f7fb4d43ad8970bf29561833" "Access: Organizations, Identity Providers, and Groups Read" AccessSettings false "Read the Access settings (never the client secret) and the ids of its signing keys";
     "611b776ff84c4e9e9ec31805576ae7d5" "Access: Organizations, Identity Providers, and Groups Write" AccessSettings true "Change the Access settings (identity provider, client) and rotate its signing key";
+    "efea2ab8357b47888938f101ae5e053f" "Cloudflare Tunnel Read" Tunnels false "Read tunnels, their ingress rules and connections (never their tokens)";
+    "c07321b023e944ff818fec44d8203567" "Cloudflare Tunnel Write" Tunnels true "Create, change and delete tunnels and rotate their tokens";
     "0cc3a61731504c89b99ec1be78b77aa0" "API Tokens Read" Tokens false "List your API tokens";
     "686d18d5ac6c441c867cbf6771e58a0a" "API Tokens Write" Tokens true "Create, change, roll and delete your API tokens";
 }
@@ -302,6 +307,7 @@ pub fn need(path: &str) -> Need {
         ["challenges", "widgets", ..] => Need::Account(Area::Turnstile),
         ["hyperdrive", "configs", ..] => Need::Account(Area::Hyperdrive),
         ["access", ..] => Need::Account(Area::AccessSettings),
+        ["cfd_tunnel", ..] => Need::Account(Area::Tunnels),
         ["fleet", ..] | ["nodes", ..] | ["steering", ..] | ["proxy", ..] | ["system", ..] | ["releases", ..] | ["warp", ..] | ["email", "status"] => {
             Need::Account(Area::Fleet)
         }

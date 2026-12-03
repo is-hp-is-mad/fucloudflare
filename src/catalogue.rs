@@ -473,6 +473,19 @@ routes! {
         DELETE "/releases/{sha256}" "Take a roll-out back";
         GET "/releases/{sha256}/binary" "A rolled-out binary, for peers";
     }
+    "Tunnels" {
+        GET "/cfd_tunnel" "List tunnels (also under /accounts/{account_id}/cfd_tunnel)";
+        POST "/cfd_tunnel" "Create a tunnel; the answer holds its token, shown this once";
+        GET "/cfd_tunnel/{tunnel_id}" "One tunnel and whether a client is connected";
+        PUT "/cfd_tunnel/{tunnel_id}" "Change a tunnel (as PATCH)";
+        PATCH "/cfd_tunnel/{tunnel_id}" "Change a tunnel";
+        DELETE "/cfd_tunnel/{tunnel_id}" "Delete a tunnel (refused while a DNS record routes to it)";
+        GET "/cfd_tunnel/{tunnel_id}/configurations" "A tunnel's ingress rules";
+        PUT "/cfd_tunnel/{tunnel_id}/configurations" "Replace a tunnel's ingress rules; connected clients get them at once";
+        GET "/cfd_tunnel/{tunnel_id}/token" "Always 400: tokens are not kept, rotate to get a new one";
+        POST "/cfd_tunnel/{tunnel_id}/token" "Rotate a tunnel's token: the answer is the new token, the old one stops working";
+        GET "/cfd_tunnel/{tunnel_id}/connections" "The tunnel's client connections, per node";
+    }
     "Backups" {
         GET "/backup" "Everything the fleet replicates as one gzipped JSON bundle (secrets included)";
     }

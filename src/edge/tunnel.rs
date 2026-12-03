@@ -1,0 +1,865 @@
+//! The edge's side of tunnels (see crate::tunnel): the connections tunnel
+//! clients open to this node, visitor requests sent down them, and what the
+//! nodes of a fleet tell each other so that any node can reach a tunnel.
+//!
+//! - `GET /cdn-cgi/tunnel/connect` with a valid token and the headers of a
+//!   WebSocket upgrade is answered `101`; the connection then carries HTTP/2
+//!   with this node as the client. Anything else on that path (no token, a
+//!   wrong or rotated one, too many failures from the address, plain HTTP,
+//!   HTTP/2) goes on as any request for an unknown `/cdn-cgi/` path would:
+//!   probes learn nothing. At most [`MAX_PER_NODE`] connections per tunnel.
+//! - A node with no connection for a tunnel passes the request on to a node
+//!   that has one (a *relay*): over HTTPS to that node's address, under the
+//!   visitor's host name, with [`RELAY_HEADER`] signed with a key derived
+//!   from the fleet's API token (which every node holds). The node there
+//!   sends it straight down its connection. A relay header that does not
+//!   verify is removed and the request goes on as a visitor's.
+//! - Which node holds which tunnels: every node holding a connection tells
+//!   the others every [`PRESENCE_EVERY`] (and at once when that changes)
+//!   with a signed `POST /cdn-cgi/tunnel/presence` to their addresses; what
+//!   is not repeated within [`PRESENCE_TTL`] is forgotten. Nothing of this
+//!   is written to the configuration.
+//! - Fallback (a record's `origin.tunnel_mode: "fallback"`): after the
+//!   origin failed, the record's requests go to the tunnel for [`BREAKER`]
+//!   on this node, then the origin is tried again.
+
+pub use crate::tunnel::CONNECT_PATH;
+
+use super::{full, streaming, strip_hop_by_hop, Body, Edge, EdgeError, Reason};
+use crate::tunnel::{self, Tunnel};
+use bytes::Bytes;
+use hyper::body::Incoming;
+use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// At most this many connections per tunnel on one node.
+pub const MAX_PER_NODE: usize = 4;
+/// How often a node holding connections tells the others.
+pub const PRESENCE_EVERY: Duration = Duration::from_secs(5);
+/// What another node said is forgotten after this long without a repeat.
+pub const PRESENCE_TTL: Duration = Duration::from_secs(15);
+/// After the origin failed, a fallback record's requests go to the tunnel for this long.
+pub const BREAKER: Duration = Duration::from_secs(30);
+/// A fallback record's request body up to this size is read before it goes
+/// to the origin, so that it can go through the tunnel when the origin
+/// fails; a larger one goes on as it comes, and cannot.
+pub const FALLBACK_BODY: usize = 1 << 20;
+/// Failed connect attempts from one address within [`FAIL_WINDOW`] before
+/// that address is refused whatever it sends.
+const MAX_FAILS: u32 = 20;
+const FAIL_WINDOW: Duration = Duration::from_secs(600);
+/// How long a signed relay or presence message is good for.
+const SIGNED_FOR: i64 = 60;
+/// How long the answer of a client may take to start (as for origins).
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(100);
+/// On a request one node passes to another: `<tunnel id>.<unix>.<signature>`.
+pub const RELAY_HEADER: &str = "fucf-tunnel-relay";
+/// On a presence message: `<unix>.<signature>`.
+const PRESENCE_HEADER: &str = "fucf-tunnel-presence";
+/// On the answer of a relayed request whose node had no connection after all.
+const OFFLINE_HEADER: &str = "fucf-tunnel-offline";
+/// The path of the presence messages.
+pub const PRESENCE_PATH: &str = "/cdn-cgi/tunnel/presence";
+
+/// What a visitor sees when no node holds a connection for the tunnel.
+pub const TUNNEL_OFFLINE: Reason = Reason { zh: "隧道当前没有在线的连接（客户端未运行或连不上边缘）", en: "the tunnel has no connection (its client is not running or cannot reach the edge)" };
+
+/// Set on answers that came through a tunnel: `tunnel` (the record's way)
+/// or `tunnel_fallback` (after the origin failed), for the request log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViaTunnel(pub &'static str);
+
+/// One connection of a tunnel client to this node.
+pub struct Conn {
+    pub id: u64,
+    sender: hyper::client::conn::http2::SendRequest<Body>,
+    /// The digest of the secret it connected with: a rotation ends it.
+    secret_sha256: String,
+    pub info: ConnInfo,
+    /// Ends the connection (see [`Tunnels::close`]).
+    stop: tokio::sync::Notify,
+}
+
+/// A connection as the API and the other nodes see it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConnInfo {
+    pub id: String,
+    /// The node it is connected to.
+    pub node: String,
+    pub opened_at: String,
+    pub client_version: String,
+    /// The client's address (the tunnel owner's own network).
+    pub origin_ip: String,
+}
+
+struct Presence {
+    at: Instant,
+    tunnels: HashMap<String, Vec<ConnInfo>>,
+}
+
+/// What `/cdn-cgi/tunnel/presence` carries.
+#[derive(Serialize, Deserialize)]
+struct PresenceMsg {
+    node: String,
+    tunnels: HashMap<String, Vec<ConnInfo>>,
+}
+
+/// This node's tunnel connections and what it knows of the others'.
+#[derive(Default)]
+pub struct Tunnels {
+    conns: Mutex<HashMap<String, Vec<Arc<Conn>>>>,
+    next: AtomicU64,
+    turn: AtomicUsize,
+    failures: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    remote: Mutex<HashMap<String, Presence>>,
+    /// Per `zone id|host`: until when the tunnel is preferred.
+    breaker: Mutex<HashMap<String, Instant>>,
+    /// Per tunnel: requests sent through it from here, and how many of them after the origin failed.
+    counts: Mutex<HashMap<String, (u64, u64)>>,
+    /// Signs relays and presence messages (derived from the fleet's token).
+    key: OnceLock<ring::hmac::Key>,
+    /// The HTTPS port of the other nodes (this node's own).
+    port: AtomicU16,
+    /// Which nodes pass their health checks (the DNS's view).
+    health: OnceLock<Arc<crate::geo::Health>>,
+    /// Wakes the presence loop when this node's connections change.
+    changed: tokio::sync::Notify,
+    /// Tests: where a node is, in place of its address and the HTTPS port.
+    #[cfg(test)]
+    pub addrs: Mutex<HashMap<String, SocketAddr>>,
+}
+
+/// A signature, hex.
+fn sign(key: &ring::hmac::Key, parts: &[&str]) -> String {
+    let tag = ring::hmac::sign(key, parts.join("\n").as_bytes());
+    tag.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn verify(key: &ring::hmac::Key, parts: &[&str], hex: &str) -> bool {
+    let Some(bytes) = (0..hex.len()).step_by(2).map(|i| hex.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect::<Option<Vec<u8>>>() else { return false };
+    ring::hmac::verify(key, parts.join("\n").as_bytes(), &bytes).is_ok()
+}
+
+fn unix() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// What the client's `Sec-WebSocket-Key` makes the accept value (RFC 6455).
+fn websocket_accept(key: &[u8]) -> String {
+    use base64::Engine;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(key);
+    ctx.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64::engine::general_purpose::STANDARD.encode(ctx.finish())
+}
+
+impl Tunnels {
+    /// The key for relays and presence, from the fleet's API token.
+    pub fn set_secret(&self, fleet_token: &str) {
+        let seed = crate::acme::sha256(format!("fucf tunnel relay\n{fleet_token}").as_bytes());
+        let _ = self.key.set(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &seed));
+    }
+
+    /// The HTTPS port the nodes listen on (this node's).
+    pub fn set_port(&self, port: u16) {
+        self.port.store(port, Ordering::Relaxed);
+    }
+
+    /// The DNS's view of which nodes are up: only those go to clients as other edges.
+    pub fn set_health(&self, health: Arc<crate::geo::Health>) {
+        let _ = self.health.set(health);
+    }
+
+    fn port(&self) -> u16 {
+        match self.port.load(Ordering::Relaxed) {
+            0 => 443,
+            p => p,
+        }
+    }
+
+    /// The connections this node holds for `tunnel`.
+    pub fn local(&self, tunnel: &str) -> Vec<ConnInfo> {
+        self.conns.lock().unwrap().get(tunnel).map(|c| c.iter().map(|c| c.info.clone()).collect()).unwrap_or_default()
+    }
+
+    /// Every connection known for `tunnel`: this node's and, as they last
+    /// told, the other nodes'.
+    pub fn connections(&self, tunnel: &str) -> Vec<ConnInfo> {
+        let mut all = self.local(tunnel);
+        let remote = self.remote.lock().unwrap();
+        for p in remote.values().filter(|p| p.at.elapsed() < PRESENCE_TTL) {
+            all.extend(p.tunnels.get(tunnel).into_iter().flatten().cloned());
+        }
+        all
+    }
+
+    /// Requests sent through `tunnel` from this node since it started, and how many of them fell back.
+    pub fn counts(&self, tunnel: &str) -> (u64, u64) {
+        self.counts.lock().unwrap().get(tunnel).copied().unwrap_or_default()
+    }
+
+    fn count(&self, tunnel: &str, fallback: bool) {
+        let mut counts = self.counts.lock().unwrap();
+        let c = counts.entry(tunnel.to_string()).or_default();
+        c.0 += 1;
+        c.1 += u64::from(fallback);
+    }
+
+    /// The other nodes that said they hold `tunnel`, freshest first.
+    fn holders(&self, tunnel: &str, me: &str) -> Vec<String> {
+        let remote = self.remote.lock().unwrap();
+        let mut found: Vec<(&String, Instant)> = remote
+            .iter()
+            .filter(|(node, p)| !node.eq_ignore_ascii_case(me) && p.at.elapsed() < PRESENCE_TTL && p.tunnels.get(tunnel).is_some_and(|c| !c.is_empty()))
+            .map(|(node, p)| (node, p.at))
+            .collect();
+        found.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+        found.into_iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// Prefer the tunnel for this `zone id|host` from now on, for [`BREAKER`].
+    pub fn trip(&self, key: &str) {
+        let mut b = self.breaker.lock().unwrap();
+        if b.len() > 10_000 {
+            b.retain(|_, until| *until > Instant::now());
+        }
+        b.insert(key.to_string(), Instant::now() + BREAKER);
+    }
+
+    /// Tests: the breaker's time is over.
+    #[cfg(test)]
+    pub fn untrip(&self, key: &str) {
+        self.breaker.lock().unwrap().remove(key);
+    }
+
+    /// Is the tunnel preferred for this `zone id|host` right now?
+    pub fn tripped(&self, key: &str) -> bool {
+        self.breaker.lock().unwrap().get(key).is_some_and(|until| *until > Instant::now())
+    }
+
+    /// Has this address failed too often lately?
+    fn barred(&self, ip: IpAddr) -> bool {
+        self.failures.lock().unwrap().get(&ip).is_some_and(|(since, n)| since.elapsed() < FAIL_WINDOW && *n >= MAX_FAILS)
+    }
+
+    fn failed(&self, ip: IpAddr) {
+        let mut f = self.failures.lock().unwrap();
+        if f.len() > 10_000 {
+            f.retain(|_, (since, _)| since.elapsed() < FAIL_WINDOW);
+        }
+        let entry = f.entry(ip).or_insert((Instant::now(), 0));
+        if entry.0.elapsed() >= FAIL_WINDOW {
+            *entry = (Instant::now(), 0);
+        }
+        entry.1 += 1;
+    }
+
+    fn add(&self, tunnel: &str, conn: Arc<Conn>) {
+        self.conns.lock().unwrap().entry(tunnel.to_string()).or_default().push(conn);
+        self.changed.notify_one();
+    }
+
+    fn remove(&self, tunnel: &str, id: u64) {
+        let mut conns = self.conns.lock().unwrap();
+        if let Some(list) = conns.get_mut(tunnel) {
+            list.retain(|c| c.id != id);
+            if list.is_empty() {
+                conns.remove(tunnel);
+            }
+        }
+        drop(conns);
+        self.changed.notify_one();
+    }
+
+    /// End this node's connections of `tunnel` (all of them, or those with another secret).
+    pub fn close(&self, tunnel: &str, keep_secret: Option<&str>) {
+        for c in self.conns.lock().unwrap().get(tunnel).into_iter().flatten() {
+            if keep_secret != Some(c.secret_sha256.as_str()) {
+                c.stop.notify_one();
+            }
+        }
+    }
+
+    /// What this node holds, as presence tells it.
+    fn summary(&self) -> HashMap<String, Vec<ConnInfo>> {
+        self.conns.lock().unwrap().iter().map(|(t, c)| (t.clone(), c.iter().map(|c| c.info.clone()).collect())).collect()
+    }
+
+    /// Send `req` down one of this node's connections for `tunnel`. `Err`
+    /// with the request back when there is none that takes it.
+    async fn send_local(&self, tunnel: &str, mut req: Request<Body>) -> Result<Response<Incoming>, (Option<Request<Body>>, String)> {
+        let conns: Vec<Arc<Conn>> = self.conns.lock().unwrap().get(tunnel).cloned().unwrap_or_default();
+        if conns.is_empty() {
+            return Err((Some(req), "no connection on this node".into()));
+        }
+        let start = self.turn.fetch_add(1, Ordering::Relaxed);
+        let mut last = String::new();
+        for i in 0..conns.len() {
+            let conn = &conns[(start + i) % conns.len()];
+            let mut sender = conn.sender.clone();
+            if sender.is_closed() {
+                continue;
+            }
+            match tokio::time::timeout(ANSWER_TIMEOUT, sender.try_send_request(req)).await {
+                Err(_) => return Err((None, "the tunnel client did not answer in time".into())),
+                Ok(Ok(resp)) => return Ok(resp),
+                Ok(Err(mut e)) => match e.take_message() {
+                    Some(back) => {
+                        last = e.into_error().to_string();
+                        req = back;
+                    }
+                    None => return Err((None, format!("the tunnel connection failed: {}", e.into_error()))),
+                },
+            }
+        }
+        Err((Some(req), if last.is_empty() { "every connection on this node is closing".into() } else { last }))
+    }
+}
+
+/// The tunnel a request for a proxied record goes to, and how.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub tunnel: String,
+    /// Always through the tunnel (`only`), or after the origin failed (`fallback`).
+    pub only: bool,
+    /// Origin answers that also make a fallback record try the tunnel.
+    pub statuses: Vec<u16>,
+    /// The tunnel exists and has the zone's owner (a zone that changed hands
+    /// keeps no route to the former owner's network).
+    pub allowed: bool,
+}
+
+/// An origin failure that makes a fallback record try the tunnel: nothing
+/// was answered (DNS, refused, connect or TLS timeout, TLS, reset before
+/// the head), see `Edge::fetch`.
+pub fn falls_back(e: &super::upstream::UpstreamError, connecting: bool) -> bool {
+    use super::upstream::UpstreamError as U;
+    match e {
+        U::Down(_) | U::Tls(_) => true,
+        U::Timeout => connecting,
+        U::Other(m) => {
+            let m = m.to_ascii_lowercase();
+            m.contains("connection closed before message completed") || m.contains("reset") || m.contains("incomplete") || m.contains("failed to lookup address")
+        }
+    }
+}
+
+impl Edge {
+    /// The tunnel of a proxied record of `zone` for this request, unless an
+    /// origin rule sends it to another origin (as with the record's other
+    /// origin options).
+    pub fn tunnel_route(&self, snap: &crate::store::Snapshot, zone: &crate::store::ZoneSnap, info: &crate::expr::ReqInfo) -> Option<Route> {
+        let redirected = zone.origin_rules.iter().any(|(rule, expr)| (rule.origin_host.is_some() || rule.origin_node.is_some()) && expr.matches(info));
+        if redirected {
+            return None;
+        }
+        zone.records_for(&info.host).iter().filter(|r| r.proxied).find_map(|r| {
+            let o = r.origin.as_ref()?;
+            let id = o.tunnel.clone()?;
+            let allowed = snap.tunnels.get(&id).is_some_and(|t| t.owner == zone.zone.owner);
+            Some(Route { tunnel: id, only: o.tunnel_mode.as_deref() == Some("only"), statuses: o.tunnel_fallback_status.clone(), allowed })
+        })
+    }
+
+    fn me(&self) -> String {
+        crate::fleet::self_name(&self.store, &self.edge_ips, self.node_name.get().map(String::as_str))
+    }
+
+    /// Where the node `name` takes HTTPS.
+    fn node_addr(&self, name: &str) -> Option<SocketAddr> {
+        #[cfg(test)]
+        if let Some(addr) = self.tunnels.addrs.lock().unwrap().get(name) {
+            return Some(*addr);
+        }
+        let snap = self.store.snapshot();
+        let node = snap.nodes.iter().find(|n| n.name.eq_ignore_ascii_case(name))?;
+        let ip: IpAddr = node.ipv4.map(IpAddr::V4).or(node.ipv6.map(IpAddr::V6))?;
+        Some(SocketAddr::new(ip, self.tunnels.port()))
+    }
+
+    /// Send a visitor's request (absolute URI, headers as for an origin)
+    /// through `tunnel`: down a connection of this node, else relayed to a
+    /// node that holds one, else the "tunnel offline" error.
+    pub(super) async fn through_tunnel(&self, tunnel: &str, fallback: bool, req: Request<Body>) -> Result<Response<Incoming>, EdgeError> {
+        self.tunnels.count(tunnel, fallback);
+        let req = match self.tunnels.send_local(tunnel, req).await {
+            Ok(resp) => return Ok(resp),
+            Err((Some(req), _)) => req,
+            Err((None, why)) => return Err(EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, why)),
+        };
+        let me = self.me();
+        let Some(key) = self.tunnels.key.get() else {
+            return Err(offline(tunnel));
+        };
+        let Some((node, addr)) = self.tunnels.holders(tunnel, &me).into_iter().find_map(|n| Some((n.clone(), self.node_addr(&n)?))) else {
+            return Err(offline(tunnel));
+        };
+        // to the node that holds a connection, under the visitor's name
+        let (mut parts, body) = req.into_parts();
+        let host = parts.uri.host().unwrap_or_default().to_string();
+        let pq = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+        let now = unix().to_string();
+        let upgrade = parts.method == Method::CONNECT;
+        // a WebSocket goes on as an HTTP/1.1 upgrade
+        let method = if upgrade { Method::GET } else { parts.method.clone() };
+        let signature = sign(key, &["relay", tunnel, &now, method.as_str(), &host, &pq]);
+        if let Ok(v) = HeaderValue::from_str(&format!("{tunnel}.{now}.{signature}")) {
+            parts.headers.insert(RELAY_HEADER, v);
+        }
+        if upgrade {
+            parts.headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+            parts.headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        }
+        let mut relayed = Request::from_parts(parts, body);
+        *relayed.method_mut() = method;
+        *relayed.uri_mut() = pq.parse().map_err(|_| EdgeError::new(400, "Bad request", "invalid request URI"))?;
+        relayed.extensions_mut().clear();
+        let target = super::upstream::Target {
+            host: addr.ip().to_string(),
+            alternates: Vec::new(),
+            port: addr.port(),
+            // the request is signed; the nodes' own certificates are what the fleet has for the visitor's name
+            tls: super::upstream::Tls::NoVerify,
+            sni: host.clone(),
+            host_header: host,
+            h2: false,
+            block_private_ips: false,
+        };
+        let mut resp = self.upstream.send(&target, relayed).await.map_err(|e| {
+            EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, format!("relaying to node {node} for tunnel {tunnel}: {e:?}"))
+        })?;
+        if resp.headers().contains_key(OFFLINE_HEADER) {
+            return Err(offline(tunnel));
+        }
+        resp.headers_mut().remove("x-cache");
+        resp.headers_mut().remove("fucf-ray");
+        Ok(resp)
+    }
+
+    /// `GET /cdn-cgi/tunnel/connect`: `None` unless it is a tunnel client's
+    /// valid request (the caller then answers as for any unknown path).
+    pub(super) async fn tunnel_connect(self: Arc<Self>, ip: IpAddr, ssl: bool, req: &mut Request<Body>) -> Option<Response<Body>> {
+        let h = req.headers();
+        let shaped = ssl
+            && req.version() == hyper::Version::HTTP_11
+            && req.method() == Method::GET
+            && h.get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+            && h.contains_key("sec-websocket-key");
+        let bearer = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(|v| v.trim());
+        let (true, Some(bearer)) = (shaped, bearer) else { return None };
+        if self.tunnels.barred(ip) {
+            tracing::debug!(client = %ip, "tunnel connect refused: too many failures from this address");
+            return None;
+        }
+        let snap = self.store.snapshot();
+        let found = tunnel::Token::decode(bearer).and_then(|t| {
+            let tunnel = snap.tunnels.get(&t.tunnel)?.clone();
+            crate::auth::ct_eq(tunnel::digest(&t.secret).as_bytes(), tunnel.secret_sha256.as_bytes()).then_some(tunnel)
+        });
+        let Some(tunnel) = found else {
+            self.tunnels.failed(ip);
+            tracing::info!(client = %ip, "tunnel connect refused: no such tunnel or a wrong secret");
+            return None;
+        };
+        if self.tunnels.local(&tunnel.id).len() >= MAX_PER_NODE {
+            let mut resp = Response::new(full(format!("this node already holds {MAX_PER_NODE} connections of the tunnel\n")));
+            *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+            return Some(resp);
+        }
+        let version = h.get(tunnel::CLIENT_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("unknown").chars().take(64).collect::<String>();
+        let accept = websocket_accept(h.get("sec-websocket-key").map(|v| v.as_bytes()).unwrap_or_default());
+        let on_upgrade = hyper::upgrade::on(req);
+        let mut resp = Response::new(full(Bytes::new()));
+        *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        let headers = resp.headers_mut();
+        headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        if let Ok(v) = HeaderValue::from_str(&accept) {
+            headers.insert("sec-websocket-accept", v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&self.other_edges(&snap)) {
+            headers.insert(tunnel::EDGES_HEADER, v);
+        }
+        let edge = self.clone();
+        tokio::spawn(async move {
+            match on_upgrade.await {
+                Ok(io) => edge.hold(tunnel, ip, version, io).await,
+                Err(e) => tracing::debug!(client = %ip, "tunnel upgrade failed: {e}"),
+            }
+        });
+        Some(resp)
+    }
+
+    /// The other nodes' public addresses, for a client to connect to as well.
+    fn other_edges(&self, snap: &crate::store::Snapshot) -> String {
+        let me = self.me();
+        let up = |name: &str| self.tunnels.health.get().is_none_or(|h| h.is_up(name));
+        let mut out = Vec::new();
+        for n in snap.nodes.iter().filter(|n| n.enabled && !n.name.eq_ignore_ascii_case(&me) && up(&n.name)) {
+            if let Some(v4) = n.ipv4 {
+                out.push(v4.to_string());
+            } else if let Some(v6) = n.ipv6 {
+                out.push(format!("[{v6}]"));
+            }
+        }
+        out.join(",")
+    }
+
+    /// Run one client connection until it ends: HTTP/2 over it, the
+    /// ingress rules sent first and again when they change, gone when the
+    /// tunnel is deleted or its secret rotated.
+    async fn hold(self: Arc<Self>, tunnel: Tunnel, ip: IpAddr, version: String, io: hyper::upgrade::Upgraded) {
+        let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+        builder
+            .timer(TokioTimer::new())
+            .keep_alive_interval(Duration::from_secs(20))
+            .keep_alive_timeout(Duration::from_secs(20))
+            .keep_alive_while_idle(true)
+            .adaptive_window(true);
+        let handshake = tokio::time::timeout(Duration::from_secs(10), builder.handshake::<_, Body>(io)).await;
+        let Ok(Ok((sender, conn))) = handshake else {
+            tracing::info!(client = %ip, tunnel = %tunnel.id, "tunnel client did not start HTTP/2");
+            return;
+        };
+        let mut driver = tokio::spawn(conn);
+        let mut pushed = match push_config(&sender, &tunnel).await {
+            Ok(json) => json,
+            Err(e) => {
+                tracing::info!(client = %ip, tunnel = %tunnel.id, "tunnel client did not take its configuration: {e}");
+                driver.abort();
+                return;
+            }
+        };
+        let id = self.tunnels.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let conn = Arc::new(Conn {
+            id,
+            sender: sender.clone(),
+            secret_sha256: tunnel.secret_sha256.clone(),
+            info: ConnInfo { id: format!("{}-{id}", self.me()), node: self.me(), opened_at: crate::store::now(), client_version: version, origin_ip: ip.to_string() },
+            stop: tokio::sync::Notify::new(),
+        });
+        self.tunnels.add(&tunnel.id, conn.clone());
+        tracing::info!(client = %ip, tunnel = %tunnel.id, name = %tunnel.name, "tunnel connected");
+        let mut changes = self.store.subscribe();
+        loop {
+            tokio::select! {
+                _ = &mut driver => break,
+                _ = conn.stop.notified() => break,
+                changed = changes.changed() => if changed.is_err() { tokio::time::sleep(Duration::from_secs(5)).await },
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            }
+            let current = self.store.snapshot().tunnels.get(&tunnel.id).cloned();
+            match current {
+                Some(t) if t.secret_sha256 == conn.secret_sha256 => {
+                    let now = serde_json::to_string(&t.ingress).unwrap_or_default();
+                    if now != pushed {
+                        match push_config(&sender, &t).await {
+                            Ok(json) => pushed = json,
+                            Err(e) => {
+                                tracing::info!(tunnel = %tunnel.id, "the tunnel client did not take its new configuration: {e}");
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => break, // deleted, or its secret rotated
+            }
+        }
+        driver.abort();
+        self.tunnels.remove(&tunnel.id, id);
+        tracing::info!(client = %ip, tunnel = %tunnel.id, "tunnel disconnected");
+    }
+
+    /// A request another node relayed for one of this node's tunnels: `None`
+    /// when it is no such thing (its header is then gone and the request goes
+    /// on as a visitor's).
+    pub(super) async fn tunnel_relayed(self: Arc<Self>, ip: IpAddr, req: &mut Request<Body>) -> Option<Response<Body>> {
+        let value = req.headers_mut().remove(RELAY_HEADER)?;
+        let key = self.tunnels.key.get()?;
+        let (tunnel, host, pq) = {
+            let value = value.to_str().ok()?;
+            let mut it = value.splitn(3, '.');
+            let (tunnel, at, signature) = (it.next()?, it.next()?, it.next()?);
+            let fresh = at.parse::<i64>().is_ok_and(|t| (unix() - t).abs() <= SIGNED_FOR);
+            let host = super::request_host(req.uri().host().or_else(|| req.headers().get(header::HOST).and_then(|h| h.to_str().ok())).unwrap_or_default());
+            let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+            let from_node = super::cgi::is_fucf_node(ip, &self.store.snapshot().nodes);
+            if !(fresh && from_node && verify(key, &["relay", tunnel, at, req.method().as_str(), &host, &pq], signature)) {
+                tracing::warn!(client = %ip, "a tunnel relay header that does not verify: ignored");
+                return None;
+            }
+            (tunnel.to_string(), host, pq)
+        };
+        let scheme = match req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+            Some("http") => "http",
+            _ => "https",
+        };
+        let upgrade = req.headers().get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        let visitor_side = upgrade.then(|| hyper::upgrade::on(&mut *req));
+        let mut out = Request::new(full(Bytes::new()));
+        *out.method_mut() = if upgrade { Method::CONNECT } else { req.method().clone() };
+        *out.uri_mut() = format!("{scheme}://{host}{pq}").parse().ok()?;
+        *out.headers_mut() = std::mem::take(req.headers_mut());
+        out.headers_mut().remove(header::HOST);
+        strip_hop_by_hop(out.headers_mut());
+        if upgrade {
+            out.extensions_mut().insert(hyper::ext::Protocol::from_static("websocket"));
+        } else {
+            let body = std::mem::replace(req.body_mut(), full(Bytes::new()));
+            *out.body_mut() = body;
+        }
+        let answer = match self.tunnels.send_local(&tunnel, out).await {
+            Ok(resp) => resp,
+            Err((Some(_), _)) => {
+                let mut resp = Response::new(full(Bytes::new()));
+                *resp.status_mut() = StatusCode::from_u16(530).unwrap_or(StatusCode::BAD_GATEWAY);
+                resp.headers_mut().insert(OFFLINE_HEADER, HeaderValue::from_static("1"));
+                return Some(resp);
+            }
+            Err((None, why)) => {
+                let mut resp = Response::new(full(why));
+                *resp.status_mut() = StatusCode::BAD_GATEWAY;
+                return Some(resp);
+            }
+        };
+        self.tunnels.count(&tunnel, false);
+        let (mut parts, body) = answer.into_parts();
+        if let Some(visitor_side) = visitor_side {
+            if parts.status != StatusCode::OK {
+                let mut resp = Response::new(full(Bytes::new()));
+                *resp.status_mut() = StatusCode::BAD_GATEWAY;
+                return Some(resp);
+            }
+            let tunnel_side = hyper::upgrade::on(Response::from_parts(parts.clone(), body));
+            tokio::spawn(splice(visitor_side, tunnel_side));
+            parts.status = StatusCode::SWITCHING_PROTOCOLS;
+            parts.headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+            parts.headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            return Some(Response::from_parts(parts, full(Bytes::new())));
+        }
+        Some(Response::from_parts(parts, streaming(body)))
+    }
+
+    /// `POST /cdn-cgi/tunnel/presence` from another node: `None` unless it
+    /// is one (the caller then answers as for any unknown path).
+    pub(super) async fn tunnel_presence(&self, ip: IpAddr, req: &mut Request<Body>) -> Option<Response<Body>> {
+        let key = self.tunnels.key.get()?;
+        let value = req.headers().get(PRESENCE_HEADER)?.to_str().ok()?.to_string();
+        let (at, signature) = value.split_once('.').map(|(a, s)| (a.to_string(), s.to_string()))?;
+        let fresh = at.parse::<i64>().is_ok_and(|t| (unix() - t).abs() <= SIGNED_FOR);
+        let snap = self.store.snapshot();
+        if req.method() != Method::POST || !fresh || !super::cgi::is_fucf_node(ip, &snap.nodes) {
+            return None;
+        }
+        let body = std::mem::replace(req.body_mut(), full(Bytes::new()));
+        let bytes = super::collect_limited(body, 1 << 20).await.ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        if !verify(key, &["presence", &at, text], &signature) {
+            tracing::warn!(client = %ip, "a tunnel presence message that does not verify: ignored");
+            return None;
+        }
+        let msg: PresenceMsg = serde_json::from_slice(&bytes).ok()?;
+        // a node speaks only for itself, from its own address
+        let ip = ip.to_canonical();
+        let own = snap.nodes.iter().any(|n| n.name.eq_ignore_ascii_case(&msg.node) && (n.ipv4.map(IpAddr::V4) == Some(ip) || n.ipv6.map(IpAddr::V6) == Some(ip)));
+        if !own || msg.node.eq_ignore_ascii_case(&self.me()) {
+            return None;
+        }
+        let mut remote = self.tunnels.remote.lock().unwrap();
+        if msg.tunnels.is_empty() {
+            remote.remove(&msg.node);
+        } else {
+            let tunnels = msg.tunnels.into_iter().filter(|(t, _)| snap.tunnels.contains_key(t)).collect();
+            remote.insert(msg.node, Presence { at: Instant::now(), tunnels });
+        }
+        Some(super::cgi::plain(204, ""))
+    }
+
+    /// Tell the other nodes which tunnels this node holds, every
+    /// [`PRESENCE_EVERY`] and when that changes; once more (empty) after the
+    /// last connection is gone. Nodes that never hold any never send.
+    pub async fn announce_tunnels(self: Arc<Self>) {
+        let mut told_some = false;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(PRESENCE_EVERY) => {}
+                _ = self.tunnels.changed.notified() => {}
+            }
+            let held = self.tunnels.summary();
+            if held.is_empty() && !told_some {
+                continue;
+            }
+            told_some = !held.is_empty();
+            self.tell_presence(held).await;
+        }
+    }
+
+    async fn tell_presence(&self, held: HashMap<String, Vec<ConnInfo>>) {
+        let Some(key) = self.tunnels.key.get() else { return };
+        let me = self.me();
+        let Ok(body) = serde_json::to_string(&PresenceMsg { node: me.clone(), tunnels: held }) else { return };
+        let at = unix().to_string();
+        let signature = sign(key, &["presence", &at, &body]);
+        let names: HashSet<String> = self.store.snapshot().nodes.iter().filter(|n| n.enabled && !n.name.eq_ignore_ascii_case(&me)).map(|n| n.name.clone()).collect();
+        let mut sends = Vec::new();
+        for name in names {
+            let Some(addr) = self.node_addr(&name) else { continue };
+            let target = super::upstream::Target {
+                host: addr.ip().to_string(),
+                alternates: Vec::new(),
+                port: addr.port(),
+                tls: super::upstream::Tls::NoVerify,
+                sni: "fucf.invalid".into(),
+                host_header: "fucf.invalid".into(),
+                h2: false,
+                block_private_ips: false,
+            };
+            let mut req = Request::new(full(body.clone()));
+            *req.method_mut() = Method::POST;
+            *req.uri_mut() = hyper::Uri::from_static(PRESENCE_PATH);
+            req.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            if let Ok(v) = HeaderValue::from_str(&format!("{at}.{signature}")) {
+                req.headers_mut().insert(PRESENCE_HEADER, v);
+            }
+            sends.push(async move {
+                match tokio::time::timeout(Duration::from_secs(3), self.upstream.send(&target, req)).await {
+                    Ok(Ok(resp)) if resp.status() == StatusCode::NO_CONTENT => {}
+                    Ok(Ok(resp)) => tracing::debug!(node = %name, "tunnel presence answered {}", resp.status()),
+                    Ok(Err(e)) => tracing::debug!(node = %name, "tunnel presence not delivered: {e:?}"),
+                    Err(_) => tracing::debug!(node = %name, "tunnel presence timed out"),
+                }
+            });
+        }
+        for send in sends {
+            send.await;
+        }
+    }
+
+    /// A WebSocket of a visitor through `tunnel` (an RFC 8441 CONNECT down
+    /// the connection): the client's answer (status set to 101, with the
+    /// upgrade headers), whose upgrade the caller splices with the visitor's.
+    pub(super) async fn tunnel_websocket(&self, tunnel: &str, fallback: bool, uri: hyper::Uri, mut headers: HeaderMap) -> Result<Response<Incoming>, EdgeError> {
+        strip_hop_by_hop(&mut headers);
+        headers.remove(header::HOST);
+        let mut req = Request::new(full(Bytes::new()));
+        *req.method_mut() = Method::CONNECT;
+        *req.uri_mut() = uri;
+        *req.headers_mut() = headers;
+        req.extensions_mut().insert(hyper::ext::Protocol::from_static("websocket"));
+        let mut resp = self.through_tunnel(tunnel, fallback, req).await?;
+        if resp.status() != StatusCode::OK && resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return Err(EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, format!("the tunnel's service refused the WebSocket ({})", resp.status())));
+        }
+        *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        resp.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        resp.headers_mut().insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        Ok(resp)
+    }
+}
+
+/// The "tunnel offline" error: 530, as Cloudflare answers for a tunnel without connections.
+pub fn offline(tunnel: &str) -> EdgeError {
+    EdgeError::origin(530, TUNNEL_OFFLINE, format!("no node holds a connection of tunnel {tunnel}"))
+        .hint("隧道没有在线的连接：在内网机器上运行 fucf tunnel run --token <令牌>，或检查它能否连到边缘的 443 端口。")
+}
+
+/// Send the ingress rules down a connection; what was sent, as JSON.
+async fn push_config(sender: &hyper::client::conn::http2::SendRequest<Body>, tunnel: &Tunnel) -> Result<String, String> {
+    let json = serde_json::to_string(&tunnel.ingress).map_err(|e| e.to_string())?;
+    let mut req = Request::new(full(format!("{{\"ingress\":{json}}}")));
+    *req.method_mut() = Method::POST;
+    *req.uri_mut() = hyper::Uri::from_static("https://fucf-tunnel.invalid/config");
+    req.headers_mut().insert(tunnel::CONTROL_HEADER, HeaderValue::from_static("config"));
+    req.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let mut sender = sender.clone();
+    let answer = tokio::time::timeout(Duration::from_secs(10), async {
+        sender.ready().await.map_err(|e| e.to_string())?;
+        sender.send_request(req).await.map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "timed out".to_string())??;
+    match answer.status() {
+        StatusCode::OK | StatusCode::NO_CONTENT => Ok(json),
+        other => Err(format!("answered {other}")),
+    }
+}
+
+/// Copy between two upgraded streams until either side ends or both are quiet for 5 minutes.
+async fn splice(a: hyper::upgrade::OnUpgrade, b: hyper::upgrade::OnUpgrade) {
+    if let (Ok(a), Ok(b)) = tokio::join!(a, b) {
+        let _ = super::copy_bidirectional_idle(&mut TokioIo::new(a), &mut TokioIo::new(b), Duration::from_secs(300)).await;
+    }
+}
+
+/// The request headers the edge itself uses for tunnels: never taken from a visitor.
+pub fn strip_protocol_headers(headers: &mut HeaderMap) {
+    let names: Vec<header::HeaderName> = headers.keys().filter(|k| k.as_str().starts_with(tunnel::HEADER_PREFIX)).cloned().collect();
+    for name in names {
+        headers.remove(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signatures_verify_only_what_was_signed() {
+        let t = Tunnels::default();
+        t.set_secret("fleet-token-example");
+        let key = t.key.get().unwrap();
+        let sig = sign(key, &["relay", "abc", "1", "GET", "a.example.com", "/"]);
+        assert!(verify(key, &["relay", "abc", "1", "GET", "a.example.com", "/"], &sig));
+        assert!(!verify(key, &["relay", "abc", "1", "GET", "a.example.com", "/x"], &sig), "another path");
+        assert!(!verify(key, &["relay", "abd", "1", "GET", "a.example.com", "/"], &sig), "another tunnel");
+        assert!(!verify(key, &["relay", "abc", "1", "GET", "a.example.com", "/"], "zz"), "not hex");
+        assert!(!verify(key, &["relay", "abc", "1", "GET", "a.example.com", "/"], ""));
+        let other = Tunnels::default();
+        other.set_secret("another-fleet");
+        assert!(!verify(other.key.get().unwrap(), &["relay", "abc", "1", "GET", "a.example.com", "/"], &sig), "another fleet's key");
+    }
+
+    #[test]
+    fn the_breaker_holds_for_its_time_and_failures_bar_an_address() {
+        let t = Tunnels::default();
+        assert!(!t.tripped("z|a.example.com"));
+        t.trip("z|a.example.com");
+        assert!(t.tripped("z|a.example.com") && !t.tripped("z|b.example.com"));
+        t.breaker.lock().unwrap().insert("z|a.example.com".into(), Instant::now() - Duration::from_secs(1));
+        assert!(!t.tripped("z|a.example.com"), "and then the origin is tried again");
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        for _ in 0..MAX_FAILS - 1 {
+            t.failed(ip);
+        }
+        assert!(!t.barred(ip));
+        t.failed(ip);
+        assert!(t.barred(ip) && !t.barred("192.0.2.8".parse().unwrap()));
+        t.failures.lock().unwrap().get_mut(&ip).unwrap().0 = Instant::now() - FAIL_WINDOW;
+        assert!(!t.barred(ip), "the window passes");
+    }
+
+    #[test]
+    fn fallback_takes_failures_to_connect_not_answers() {
+        use crate::edge::upstream::UpstreamError as U;
+        assert!(falls_back(&U::Down("connection refused".into()), true));
+        assert!(falls_back(&U::Tls("bad certificate".into()), true));
+        assert!(falls_back(&U::Timeout, true));
+        assert!(!falls_back(&U::Timeout, false), "the answer was slow: the request may have been processed");
+        assert!(falls_back(&U::Other("client error (SendRequest): connection closed before message completed".into()), true));
+        assert!(!falls_back(&U::Other("invalid header".into()), true));
+        assert_eq!(websocket_accept(b"dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455's example");
+        let mut h = HeaderMap::new();
+        h.insert("fucf-tunnel-relay", HeaderValue::from_static("x"));
+        h.insert("fucf-tunnel-control", HeaderValue::from_static("config"));
+        h.insert("x-other", HeaderValue::from_static("y"));
+        strip_protocol_headers(&mut h);
+        assert_eq!(h.len(), 1);
+    }
+}

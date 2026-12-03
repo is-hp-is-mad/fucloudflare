@@ -123,6 +123,18 @@ pub struct RecordOrigin {
     /// Share of the requests among the addresses of the name (1 to 100; 1 when not given).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weight: Option<u32>,
+    /// The tunnel (crate::tunnel) that reaches the origin, by id: always
+    /// (`tunnel_mode` `only`) or when the origin cannot be reached
+    /// (`fallback`, the default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<String>,
+    /// `only` or `fallback`; only with `tunnel`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel_mode: Option<String>,
+    /// Origin answers (502, 503, 504) that also send a `fallback` record's
+    /// request through the tunnel; by default only failures to connect do.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tunnel_fallback_status: Vec<u16>,
 }
 
 impl RecordOrigin {
@@ -149,7 +161,23 @@ impl RecordOrigin {
             node: self.node.map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()),
             scheme: self.scheme.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
             weight: self.weight,
+            tunnel: self.tunnel.map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()),
+            tunnel_mode: self.tunnel_mode.map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()),
+            tunnel_fallback_status: self.tunnel_fallback_status,
         };
+        match (&origin.tunnel, origin.tunnel_mode.as_deref()) {
+            (None, Some(_)) => return invalid("origin.tunnel_mode goes with origin.tunnel"),
+            (None, None) if !origin.tunnel_fallback_status.is_empty() => return invalid("origin.tunnel_fallback_status goes with origin.tunnel"),
+            (Some(_), None | Some("only" | "fallback")) => {}
+            (Some(_), Some(other)) => return invalid(format!("origin.tunnel_mode must be only or fallback, not '{other}'")),
+            (None, None) => {}
+        }
+        if origin.tunnel_fallback_status.iter().any(|s| !matches!(s, 500 | 502 | 503 | 504 | 520..=527 | 530)) || origin.tunnel_fallback_status.len() > 8 {
+            return invalid("origin.tunnel_fallback_status takes at most 8 of 500, 502, 503, 504 and 520 to 527, 530");
+        }
+        if origin.tunnel_mode.as_deref() == Some("only") && !origin.tunnel_fallback_status.is_empty() {
+            return invalid("origin.tunnel_fallback_status is for the fallback mode");
+        }
         if origin.weight.is_some_and(|w| !(1..=100).contains(&w)) {
             return invalid("origin.weight must be between 1 and 100");
         }
@@ -229,6 +257,9 @@ pub struct Tombstones {
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub hyperdrive_configs: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tunnels: BTreeMap<String, SyncMeta>,
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_hostnames: BTreeMap<String, SyncMeta>,
@@ -348,6 +379,10 @@ pub struct Data {
     /// whole; left out while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_keys: Option<crate::edge::access::keys::AccessKeys>,
+    /// Tunnels to private networks (crate::tunnel), with the digests of
+    /// their secrets; left out while empty, like the widgets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<crate::tunnel::Tunnel>,
     /// Replication epoch UUID (changes if state is re-initialized).
     #[serde(default)]
     pub epoch: String,
@@ -490,6 +525,8 @@ pub struct Snapshot {
     pub access_settings: Option<crate::edge::access::keys::Effective>,
     /// The Access signing keys, parsed.
     pub access_keys: Arc<crate::edge::access::keys::Keyring>,
+    /// Tunnels by id (crate::tunnel).
+    pub tunnels: HashMap<String, crate::tunnel::Tunnel>,
 }
 
 /// Enabled rules of one zone, compiled, sorted by `key`. `$name` in an
@@ -653,6 +690,7 @@ impl Snapshot {
             custom_hostnames,
             access_settings: crate::edge::access::keys::effective(data.access_settings.as_ref()),
             access_keys: Arc::new(crate::edge::access::keys::Keyring::build(data.access_keys.as_ref())),
+            tunnels: data.tunnels.iter().map(|t| (t.id.clone(), t.clone())).collect(),
         }
     }
 
@@ -855,6 +893,9 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     for c in &mut d.hyperdrive_configs {
         bump(&mut c.sync);
     }
+    for t in &mut d.tunnels {
+        bump(&mut t.sync);
+    }
     for w in &mut d.workflows {
         bump(&mut w.sync);
     }
@@ -933,6 +974,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         alert_channels,
         challenge_widgets,
         hyperdrive_configs,
+        tunnels,
         custom_hostnames,
         api_operations,
         snippets,
@@ -985,6 +1027,7 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.alert_channels, durable_ttl_ms);
     prune(&mut d.tombstones.challenge_widgets, durable_ttl_ms);
     prune(&mut d.tombstones.hyperdrive_configs, durable_ttl_ms);
+    prune(&mut d.tombstones.tunnels, durable_ttl_ms);
     prune(&mut d.tombstones.workflows, durable_ttl_ms);
     prune(&mut d.tombstones.workflow_instances, durable_ttl_ms);
     prune(&mut d.tombstones.auth_services, durable_ttl_ms);
@@ -1058,6 +1101,8 @@ struct ConfigDeltaPayload {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    tunnels: Vec<crate::tunnel::Tunnel>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     workflows: Vec<crate::workers::workflows::Workflow>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     workflow_instances: Vec<crate::workers::workflows::Instance>,
@@ -1082,7 +1127,7 @@ struct ConfigDeltaPayload {
 /// whole truth for each of them: what is not in it was deleted, possibly so
 /// long ago that the sender no longer keeps the tombstone. Telemetry and the
 /// ACME lease are not among them: each is newest-wins by itself.
-const SNAPSHOT_COLLECTIONS: [&str; 33] = [
+const SNAPSHOT_COLLECTIONS: [&str; 34] = [
     "zones",
     "records",
     "firewall_rules",
@@ -1112,6 +1157,7 @@ const SNAPSHOT_COLLECTIONS: [&str; 33] = [
     "alert_channels",
     "challenge_widgets",
     "hyperdrive_configs",
+    "tunnels",
     "workflows",
     "workflow_instances",
     "auth_services",
@@ -1184,6 +1230,7 @@ fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
     keep!(alert_channels, |c| c.id.clone());
     keep!(challenge_widgets, |w| w.id.clone());
     keep!(hyperdrive_configs, |c| c.id.clone());
+    keep!(tunnels, |t| t.id.clone());
     keep!(workflows, |w| w.name.clone());
     keep!(workflow_instances, crate::workers::workflows::Instance::key);
     keep!(auth_services, |a| a.id.clone());
@@ -1805,6 +1852,37 @@ impl Store {
     pub async fn delete_hyperdrive_config_async(&self, id: &str) -> Result<(), StoreError> {
         let id_owned = id.to_string();
         self.mutate_async(move |d, clock, sync_node| apply_delete_hyperdrive_config(d, clock, sync_node, &id_owned)).await
+    }
+
+    // ---- tunnels (see crate::tunnel) ----
+
+    pub fn list_tunnels(&self) -> Vec<crate::tunnel::Tunnel> {
+        self.data.lock().unwrap().tunnels.clone()
+    }
+
+    pub fn get_tunnel(&self, id: &str) -> Option<crate::tunnel::Tunnel> {
+        self.data.lock().unwrap().tunnels.iter().find(|t| t.id == id).cloned()
+    }
+
+    /// Create (`id` none, for `owner`) or change a tunnel. `secret_sha256`:
+    /// the digest of a new secret, for a creation or a rotation; otherwise
+    /// the stored one stays. Every host name of its ingress rules must be
+    /// in a zone of its owner (any zone, for the administrators' tunnels).
+    pub async fn save_tunnel_async(
+        &self,
+        id: Option<&str>,
+        owner: Option<String>,
+        body: serde_json::Value,
+        secret_sha256: Option<String>,
+    ) -> Result<crate::tunnel::Tunnel, StoreError> {
+        let id_owned = id.map(str::to_string);
+        self.mutate_async(move |d, clock, sync_node| apply_save_tunnel(d, clock, sync_node, id_owned.as_deref(), owner, body, secret_sha256)).await
+    }
+
+    /// Delete a tunnel no record uses any more.
+    pub async fn delete_tunnel_async(&self, id: &str) -> Result<(), StoreError> {
+        let id_owned = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| apply_delete_tunnel(d, clock, sync_node, &id_owned)).await
     }
 
     // ---- local proxy rules ----
@@ -2669,6 +2747,57 @@ fn apply_save_hyperdrive_config(
     Ok(config)
 }
 
+fn apply_save_tunnel(
+    d: &mut Data,
+    clock: &HlcClock,
+    sync_node: &str,
+    id: Option<&str>,
+    owner: Option<String>,
+    body: serde_json::Value,
+    secret_sha256: Option<String>,
+) -> Result<crate::tunnel::Tunnel, StoreError> {
+    let old = match id {
+        Some(id) => Some(d.tunnels.iter().find(|t| t.id == id).cloned().ok_or(StoreError::NotFound)?),
+        None => None,
+    };
+    let mut tunnel = crate::tunnel::Tunnel::build(old.as_ref(), body, secret_sha256, d.tunnels.len())?;
+    if old.is_none() {
+        tunnel.owner = owner;
+    }
+    if d.tunnels.iter().any(|t| t.name == tunnel.name && t.owner == tunnel.owner && Some(t.id.as_str()) != id) {
+        return Err(StoreError::Conflict(format!("a tunnel named '{}' already exists", tunnel.name)));
+    }
+    // a user's tunnel answers only for names in that user's zones
+    if let Some(owner) = tunnel.owner.as_deref() {
+        let theirs = |host: &str| {
+            let host = host.strip_prefix("*.").unwrap_or(host);
+            d.zones.iter().any(|z| z.owner.as_deref() == Some(owner) && (host == z.name || host.strip_suffix(z.name.as_str()).is_some_and(|rest| rest.ends_with('.'))))
+        };
+        if let Some(r) = tunnel.ingress.iter().find(|r| !r.hostname.is_empty() && !theirs(&r.hostname)) {
+            return invalid(format!("ingress hostname '{}' is not in one of your zones", r.hostname));
+        }
+    }
+    (tunnel.id, tunnel.created_on, tunnel.modified_on) = stamp(&d.tunnels, id, |t| &t.id, |t| &t.created_on);
+    tunnel.sync = stamp_next(d, clock, sync_node, false);
+    d.tombstones.tunnels.remove(&tunnel.id);
+    upsert(&mut d.tunnels, tunnel.clone(), |t| &t.id);
+    Ok(tunnel)
+}
+
+/// A tunnel a record routes to stays until the record no longer does.
+fn apply_delete_tunnel(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
+    if !d.tunnels.iter().any(|t| t.id == id) {
+        return Err(StoreError::NotFound);
+    }
+    if let Some(r) = d.records.iter().find(|r| r.origin.as_ref().and_then(|o| o.tunnel.as_deref()) == Some(id)) {
+        return Err(StoreError::Conflict(format!("the record '{}' ({}) still routes to this tunnel", r.name, r.rtype)));
+    }
+    d.tunnels.retain(|t| t.id != id);
+    let tomb = stamp_next(d, clock, sync_node, true);
+    d.tombstones.tunnels.insert(id.to_string(), tomb);
+    Ok(())
+}
+
 /// A config a Worker is bound to stays until the binding is gone, as a
 /// script stays while a route uses it.
 fn apply_delete_hyperdrive_config(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
@@ -3301,6 +3430,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         alert_channels: d.alert_channels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         challenge_widgets: d.challenge_widgets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         hyperdrive_configs: d.hyperdrive_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        tunnels: d.tunnels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         workflows: d.workflows.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         workflow_instances: d.workflow_instances.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         auth_services: d.auth_services.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
@@ -3339,6 +3469,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             alert_channels: filter_tombs(&d.tombstones.alert_channels, since),
             challenge_widgets: filter_tombs(&d.tombstones.challenge_widgets, since),
             hyperdrive_configs: filter_tombs(&d.tombstones.hyperdrive_configs, since),
+            tunnels: filter_tombs(&d.tombstones.tunnels, since),
             workflows: filter_tombs(&d.tombstones.workflows, since),
             workflow_instances: filter_tombs(&d.tombstones.workflow_instances, since),
             auth_services: filter_tombs(&d.tombstones.auth_services, since),
@@ -3539,6 +3670,7 @@ fn merge_delta_data(
     changed |= merge_collection(&mut rev, clock, &mut d.alert_channels, &mut d.tombstones.alert_channels, payload.alert_channels, payload.tombstones.alert_channels, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.challenge_widgets, &mut d.tombstones.challenge_widgets, payload.challenge_widgets, payload.tombstones.challenge_widgets, |w| w.id.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.hyperdrive_configs, &mut d.tombstones.hyperdrive_configs, payload.hyperdrive_configs, payload.tombstones.hyperdrive_configs, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.tunnels, &mut d.tombstones.tunnels, payload.tunnels, payload.tombstones.tunnels, |t| t.id.clone(), |t| &t.sync, |t| &mut t.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.workflows, &mut d.tombstones.workflows, payload.workflows, payload.tombstones.workflows, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.workflow_instances, &mut d.tombstones.workflow_instances, payload.workflow_instances, payload.tombstones.workflow_instances, crate::workers::workflows::Instance::key, |i| &i.sync, |i| &mut i.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.auth_services, &mut d.tombstones.auth_services, payload.auth_services, payload.tombstones.auth_services, |a| a.id.clone(), |a| &a.sync, |a| &mut a.sync);
@@ -3750,6 +3882,18 @@ fn validate(d: &Data, zone: &Zone, mut r: RecordInput, exclude: Option<&str>) ->
     };
     if r.origin.is_some() && !proxiable(&r.rtype) {
         return invalid(format!("origin options are for records that can be proxied (A, AAAA, CNAME), not {}", r.rtype));
+    }
+    if let Some(id) = r.origin.as_ref().and_then(|o| o.tunnel.as_deref()) {
+        if !r.proxied {
+            return invalid("origin.tunnel is for proxied records");
+        }
+        // a tunnel and the zone it serves have the same owner, both ways
+        // (crate::tenancy): nobody routes a name to another user's network
+        // or another user's name to their own
+        match d.tunnels.iter().find(|t| t.id == id) {
+            Some(t) if t.owner == zone.owner => {}
+            _ => return invalid(format!("origin.tunnel: there is no tunnel '{id}' of this zone's owner")),
+        }
     }
     if at_apex && r.rtype == "NS" {
         return invalid("apex NS records are managed by the platform");
@@ -4146,6 +4290,26 @@ mod tests {
         let left: Vec<String> = accel.list_hyperdrive_configs().into_iter().map(|c| c.name).collect();
         assert_eq!(left, ["keep"]);
         assert_eq!(accel.get_worker("hd").unwrap().hyperdrive_bindings["DB"], keep.id);
+    }
+
+    #[tokio::test]
+    async fn tunnels_replicate_with_their_digest_and_a_deletion_travels() {
+        let (peer, accel, _) = peer_and_accelerate_node().await;
+        let (_, digest) = crate::tunnel::new_secret();
+        let body = |name: &str| serde_json::json!({ "name": name, "connect_host": "edge.example.com", "ingress": [{ "hostname": "app.accel.test", "service": "http://127.0.0.1:8080" }] });
+        let keep = peer.save_tunnel_async(None, None, body("keep"), Some(digest.clone())).await.unwrap();
+        let drop = peer.save_tunnel_async(None, None, body("drop"), Some(digest.clone())).await.unwrap();
+        assert!(matches!(peer.save_tunnel_async(None, None, body("keep"), Some(digest.clone())).await, Err(StoreError::Conflict(_))));
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        // every node checks a client's secret against the digest, and routes by the rules
+        let there = accel.get_tunnel(&keep.id).unwrap();
+        assert_eq!((there.secret_sha256.as_str(), there.ingress.len()), (digest.as_str(), 1));
+        assert_eq!(accel.snapshot().tunnels.len(), 2);
+        peer.delete_tunnel_async(&drop.id).await.unwrap();
+        peer.force_tombstone_gc_for_test(DURABLE_TOMBSTONE_TTL_MS + 10_000);
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        let left: Vec<String> = accel.list_tunnels().into_iter().map(|t| t.name).collect();
+        assert_eq!(left, ["keep"]);
     }
 
     #[tokio::test]

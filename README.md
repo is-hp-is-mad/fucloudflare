@@ -151,6 +151,9 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `port` | HTTPS 443 / HTTP 80 | 源站端口 |
 | `scheme` | 跟随区域的 `ssl` 模式 | `http` 或 `https` |
 | `weight` | 1 | 1–100：同名的多个地址按权重轮流分请求（如 3 和 1：每 4 个请求里前一个地址拿 3 个），见区域设置 `session_affinity` |
+| `tunnel` | 无 | 隧道 id：经这个隧道回源（见"隧道"）；只能用记录所在区域的所有者的隧道 |
+| `tunnel_mode` | `fallback` | `only`（总是经隧道，记录内容只是占位）或 `fallback`（源站连不上时才经隧道）；只和 `tunnel` 一起用 |
+| `tunnel_fallback_status` | 无 | `fallback` 时也当作失败、改走隧道的源站状态码（500、502–504、520–527、530，最多 8 个） |
 
 典型用途：源站自己也在别的 CDN 后面（例如用了 Cloudflare 自定义主机名，再配一个优选地址）——记录内容填要连的地址，
 `sni` 填握手用的域名，`host_header` 填真正要访问的域名，两者可以不同。证书是否校验仍由区域的 `ssl` 模式决定
@@ -449,6 +452,7 @@ TLS 1.3 下按访客客户端的偏好选：支持它的浏览器就用它，TLS
 | `/cdn-cgi/scripts/web-analytics.js`、`/cdn-cgi/rum` | 网页分析的统计脚本，和浏览器发送统计的地址，只对开了网页分析的域名记录（见"网页分析（Web Analytics）"） |
 | `/cdn-cgi/access/login`、`callback` | Access 登录的发起和身份提供方的回调，只在 Access 设置的登录主机上应答，其他主机 404（见"Access：要求登录才能访问"） |
 | `/cdn-cgi/access/authorized`、`logout`、`get-identity`、`certs` | Access 在应用主机上写入会话 Cookie、退出、查当前登录者；`certs` 是签名公钥（JWKS），任何主机都应答 |
+| `/cdn-cgi/tunnel/connect`、`/cdn-cgi/tunnel/presence` | 隧道客户端的连接入口和节点之间的在线通告（见"隧道"）；没有有效令牌或签名时和不存在的路径一样回 404 |
 
 `fucf-trace` 的字段：前面是 Cloudflare 的键，含义相同——`fl`（`<dc>f<进程号>`）、`h`（主机名）、`ip`、`ts`、`visit_scheme`、`uag`、
 `colo`（节点的 `colo`，没设时取节点名去掉末尾数字后大写）、`dc`（节点的 `dc`，没设时取节点名末尾的数字，默认 1）、`http`（`http/1.0` / `http/1.1` / `http/2` / `http/3`）、
@@ -535,7 +539,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 
 ## 请求处理顺序
 
-区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → 签名 URL（`paths` 里的路径没有有效签名则 403；算出规则字段）→ `always_use_https` → 去掉 `verify` 参数 → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → AI 爬虫拦截 → Under Attack 质询 → 限速 → 托管规则 → 防盗链 → Access（没登录、被拒绝或不在名单里则到此为止；暂停代理的域名也检查）→ 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站 → 托管 robots.txt → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
+区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → 签名 URL（`paths` 里的路径没有有效签名则 403；算出规则字段）→ `always_use_https` → 去掉 `verify` 参数 → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → AI 爬虫拦截 → Under Attack 质询 → 限速 → 托管规则 → 防盗链 → Access（没登录、被拒绝或不在名单里则到此为止；暂停代理的域名也检查）→ 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站（记录 `origin.tunnel` 为 `only` 时是隧道；`fallback` 时源站连不上才走隧道）→ 托管 robots.txt → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
 
 - HTTP/3：与 HTTPS 同端口号的 UDP 上提供，HTTPS 响应带 `Alt-Svc` 头引导客户端升级；三种协议共用同一条处理链路。
 - 压缩：客户端支持时对 1 KiB–8 MiB 的文本类响应做 brotli、zstd 或 gzip（源站已压缩的不动）。固定按 brotli → zstd → gzip 的顺序选，`q=0` 的不用；同时支持 br 和 zstd 的浏览器照旧拿 brotli，只支持 zstd 不支持 br 的才拿 zstd（级别 3）。zstd 用的是 C 库（zstd-sys），编译要有 C 编译器，静态（musl）构建照 aws-lc-rs 的设置用 `musl-gcc` 就够。
@@ -588,7 +592,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 - HTTPS：优先使用上传的证书，其次是自动签发的托管证书，都没有则为托管域名即时生成自签名证书（见"证书"一节）。
 - DNS：根域名可以建 CNAME（CNAME 拉平）：应答时不返回 CNAME，而是目标的 A/AAAA；目标在本服务托管的区域内时直接查，
   否则由后台每分钟用系统解析器解析一次。根域名的 CNAME 可以和 MX/TXT 等记录并存，但不能和 A/AAAA 并存。
-- 回源失败返回 Cloudflare 风格状态码：521（连接被拒）、522（超时）、525（TLS 失败）、530（无可用源站）。
+- 回源失败返回 Cloudflare 风格状态码：521（连接被拒）、522（超时）、525（TLS 失败）、530（无可用源站，或经隧道回源而隧道没有在线的连接）。
 
 ## Workers
 
@@ -1046,6 +1050,127 @@ Cursor（`~/.cursor/mcp.json` 或项目里的 `.cursor/mcp.json`）可以直接�
 - `events` 至少选一个；未知的事件名会被拒绝。最多 20 个通道。改通道要管理员；API 令牌要 Notifications Read / Write（Fleet 权限不包括它）。
 - 接口返回里令牌显示为 `***`、Webhook 地址只显示到域名（`https://host/***`）；原样送回打码后的值（或留空）会保留原来的，
   所以面板里改别的字段不会弄丢密钥。通道随配置同步、也在备份里，密钥一起。
+
+## 隧道（内网穿透，类似 Cloudflare Tunnel）
+
+把内网里的服务（没有公网 IP、不能开端口）经边缘发布出去：内网的机器上运行 `fucf tunnel run`，它主动连到边缘节点，
+访客的请求再顺着这条连接送进内网（面板：隧道）。和 cloudflared 一样是"远程管理"的：路由规则存在边缘上，客户端连上时由边缘下发，改了马上推送。
+
+### 建隧道、跑客户端
+
+1. 面板“隧道”页（或 `POST /accounts/{account_id}/cfd_tunnel`）创建隧道，填名称和路由规则。**令牌只显示这一次**；
+   存下来的只是密钥的 SHA-256，丢了只能轮换（`POST …/cfd_tunnel/{id}/token`，旧令牌立即失效，用它的连接马上断开）。
+2. 在内网机器上运行（同一个 `fucf` 二进制；不带子命令时 `fucf` 的行为和以前完全一样）：
+
+```bash
+fucf tunnel run --token <令牌>                                # 按边缘下发的路由规则转发
+fucf tunnel run --token <令牌> --url http://127.0.0.1:8080    # 规则都不命中的请求交给这个服务
+FUCF_TUNNEL_TOKEN=<令牌> fucf tunnel run                       # 令牌也可以放环境变量，不出现在进程列表里
+fucf tunnel run --token <令牌> --edge 192.0.2.10,192.0.2.20:8443   # 直连这些节点（不查 DNS、不用边缘告知的节点）
+```
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `--token` / `FUCF_TUNNEL_TOKEN` | — | 隧道令牌：base64url 的 `{"t": 隧道 id, "s": 密钥, "e": 连接地址}` |
+| `--url` | 无 | `http://主机:端口` 或 `https://主机:端口`：没有路由规则命中的请求都交给它；不给时这些请求得到 404 |
+| `--edge` | 无 | 逗号分隔的节点地址（`ip`、`ip:端口`、`[ipv6]:端口`）；给了就只连这些，SNI 仍是令牌里的连接地址 |
+| `--edge-connections` | 2 | 同时保持几条连接（1–8），每条连不同的节点 |
+| `--edge-port` | 443 | 节点地址没写端口时用的端口 |
+
+客户端只是一个连接器：不打开配置库，不起 DNS、监听端口或其他节点的功能。断线后按 1 秒到 60 秒的随机退避重连。
+
+systemd 示例（`/etc/fucf/tunnel.env` 里写 `FUCF_TUNNEL_TOKEN=…`，权限 600）：
+
+```ini
+[Unit]
+Description=fucf tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/fucf/tunnel.env
+ExecStart=/usr/local/bin/fucf tunnel run
+Restart=always
+RestartSec=5
+DynamicUser=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### 路由规则（ingress）
+
+按顺序匹配，第一条命中的决定交给哪个内网服务；只有最后一条可以不写 `hostname`（兜底）。最多 64 条。
+
+```json
+{ "config": { "ingress": [
+  { "hostname": "app.example.com", "service": "http://127.0.0.1:8080" },
+  { "hostname": "*.example.com", "path": "/api", "service": "https://192.0.2.5:8443",
+    "originRequest": { "noTLSVerify": true, "originServerName": "api.internal.example", "httpHostHeader": "api.internal.example" } },
+  { "service": "http_status:404" }
+] } }
+```
+
+- `hostname`：精确的主机名，或 `*.example.com`（其下任意一级或多级名字，不含 `example.com` 本身）。用户自己的隧道只能写自己的域名下的名字。
+- `path`：路径前缀，按整段匹配（`/api` 匹配 `/api` 和 `/api/x`，不匹配 `/apix`）。
+- `service`：`http://主机[:端口]`、`https://主机[:端口]`（不带路径），或 `http_status:<状态码>`（客户端自己应答）。
+- `originRequest`（也可写成 `origin_request`，字段 `no_tls_verify` 等）：`noTLSVerify` 不校验服务的证书，`originServerName` 是握手时的 SNI（也按它校验证书），
+  `httpHostHeader` 替换发给服务的 `Host`（默认是访客访问的主机名）。
+- 客户端只把请求发往这些规则或它自己的 `--url` 里的服务，边缘发来别的目标也不会去连。
+
+### 让记录走隧道
+
+已代理的 A / AAAA / CNAME 记录的 `origin` 里加 `tunnel`（见"高级回源"）：
+
+```json
+{ "type": "AAAA", "name": "app", "content": "100::", "proxied": true, "origin": { "tunnel": "<隧道 id>", "tunnel_mode": "only" } }
+{ "type": "A", "name": "www", "content": "203.0.113.5", "proxied": true,
+  "origin": { "tunnel": "<隧道 id>", "tunnel_mode": "fallback", "tunnel_fallback_status": [502, 503, 504] } }
+```
+
+- `only`：总是经隧道，记录的内容只是占位（像 Cloudflare 的 `<id>.cfargotunnel.com`），建议写 AAAA `100::`（丢弃前缀，不会被访问）。
+- `fallback`（默认）：先照常连记录里的源站；**连不上**时改走隧道。"连不上"指：DNS 解析失败、连接被拒、连接或 TLS 握手超时、TLS 失败、收到响应头之前连接被重置。
+  源站回 5xx 不算失败，访客照样拿到这个 5xx；除非记录的 `tunnel_fallback_status` 列出了这个状态码（可选 500、502–504、520–527、530，最多 8 个，只用于 `fallback`）。
+- 断路器：一次失败后，这个节点上这条记录（区域 + 主机名）的请求 30 秒内直接走隧道，之后再试源站。
+- 请求体：`fallback` 的记录在回源前先读入不超过 1 MiB 的请求体，失败时原样经隧道重发；更大的请求体边收边发，失败了不能重发，访客得到源站的错误（521/522 等）。
+  WebSocket 升级只在 `only` 或断路器打开时走隧道（第一次失败照常报错，之后 30 秒内走隧道）。
+- 只改"回源"这一步：缓存、WAF、规则、Worker 等照旧。请求日志里这类请求的 `origin_via` 是 `tunnel` 或 `tunnel_fallback`；每次回退都以 warn 级别记日志。
+- 归属：记录所在区域的所有者和隧道的所有者必须相同（管理员的隧道只给管理员的区域，用户的隧道只给自己的区域），在配置层面检查，导入和批量修改也一样；
+  区域易主后，原所有者的隧道不再接这个域名的请求（访客看到隧道离线页）。有记录在用的隧道不能删除。
+- 没有任何节点连着这个隧道时，访客得到 **530**"隧道当前没有在线的连接"错误页（中英文，和其他边缘错误页一样）。
+
+### 节点之间
+
+- 客户端连上任一节点即可。节点每 5 秒（连接有变化时立刻）用签名的 `POST /cdn-cgi/tunnel/presence` 告诉其他节点自己连着哪些隧道，15 秒没再说就忘掉；不写进配置。
+- 访客落在没有连接的节点上时，这个节点用 HTTPS 把请求转给有连接的节点（SNI 是访客的主机名，带 `fucf-tunnel-relay` 签名头，密钥由机群的 API 令牌派生，
+  只接受来自机群节点地址的转发），那边直接送进隧道，不再走一遍处理链路。访客自己带的 `fucf-tunnel-*` 头一律去掉。
+- 每个隧道在每个节点上最多 4 条连接，再多的连接请求得到 429。连接建立时边缘在 101 应答里告诉客户端其他健康、启用的节点的地址，客户端用同一个 SNI 去连，凑够 `--edge-connections` 条。
+- 纯加速节点（随机令牌）不能和其他节点互相转发；在加速节点上连着的隧道只服务落在这个节点上的访客。
+
+### 防封锁：线上看起来是什么，保证不了什么
+
+客户端连节点的 TCP 443，TLS 1.3，SNI 是令牌里的连接地址，ALPN `http/1.1`，正常校验证书；然后发一个和 WebSocket 升级一模一样的
+`GET /cdn-cgi/tunnel/connect`（`Upgrade: websocket`、`Sec-WebSocket-Key`，令牌在 `Authorization: Bearer` 里），边缘回 `101`。
+之后这条连接里跑 HTTP/2（边缘是客户端，内网的客户端是服务端），每 20 秒一个 HTTP/2 PING 保活。
+
+- 主动探测：令牌不对、被轮换、格式错、没有升级头时，边缘的应答和任何不存在的 `/cdn-cgi/` 路径完全一样（同样的 404 页面和响应头）；同一个地址 10 分钟内失败 20 次后，
+  即使令牌正确也这样应答（同一出口地址后面的探测会连累正经客户端，注意）。
+- 能做到的：外观是一条到 443、证书正常的 HTTPS 长连接（WebSocket 式），不是自定义协议；SNI 和证书都是真实站点。
+- 做不到的：
+  - TLS 指纹是 rustls 的，不是浏览器的；JA3/JA4 指纹识别能把它和浏览器区分开。
+  - 流量形态：一条长期存在、双向持续有数据的连接，统计特征和普通网页浏览不同，"长连接 + 大流量"的识别策略可能命中。
+  - SNI 是明文：连接地址必须是没被封锁的域名（可以换成机群服务的任何一个有真实证书的主机名，改 `connect_host` 后重新生成令牌，或直接用 `--edge` 连 IP 同时保留 SNI）。
+  - 节点 IP 本身可以被封；多准备几个节点，或者用 `--edge` 指定没被封的节点地址。
+  - 只走 TCP：不经 HTTP/3 前置和 QUIC，也没有 ECH。
+- 令牌等同密码：谁拿到它谁就能把这个隧道接到自己的机器上（接管访客流量）；泄露就轮换。
+
+### 限制
+
+- 只支持 HTTP(S) 服务（含 WebSocket，经 RFC 8441 扩展 CONNECT 在 HTTP/2 里转发）；不支持任意 TCP/UDP（ssh、rdp 等）、gRPC 经隧道未专门测试。
+- 访客请求经转发节点时多一跳 HTTPS；转发节点之间不复用连接池。
+- 连接、在线状态、请求和回退计数都只在各节点内存里（`GET …/connections` 返回本节点的计数），重启清零。
+- 滚动升级：旧版本的节点不认识 `tunnels` 集合和记录上的隧道字段，按后写者胜同步时可能把它们丢掉；所有节点升级到新版本之前不要建隧道或给记录配隧道。
 
 ## 人机验证组件（兼容 Turnstile 的用法）
 
@@ -1802,6 +1927,7 @@ python scripts\dnsq.py 127.0.0.1 53 www.example.com A   # 手动查询 DNS
   CPU 限制靠循环次数上限，墙钟超时 30 秒后向客户端返回 500，但脚本线程要到自身结束才释放。
 - Access：只支持 OpenID Connect 身份提供方（没有 SAML、一次性 PIN、服务令牌和设备姿态）；授权的一次性只在单个节点上保证；不保护原生反向代理规则和 Spectrum。
 - Spectrum：所有应用共用边缘 IP，同一协议端口只能被一个应用占用；UDP 会话空闲 60 秒回收。
+- 隧道：只转发 HTTP(S) 和 WebSocket，不支持任意 TCP/UDP；只走 TCP 上的 TLS（指纹是 rustls 的），防封锁能力见"隧道"一节；连接和计数只在各节点内存里。
 
 ## 致谢
 

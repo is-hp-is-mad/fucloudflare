@@ -38,6 +38,7 @@ pub mod scrape;
 pub mod signedurl;
 pub mod stats;
 pub mod tls;
+pub mod tunnel;
 pub mod upstream;
 pub mod waf;
 pub mod waiting;
@@ -1075,6 +1076,8 @@ pub struct Edge {
     pub page_shield: Arc<pageshield::PageShield>,
     /// The zones' page views, as the beacons of their pages tell (see [`webanalytics`]).
     pub web_analytics: Arc<webanalytics::WebAnalytics>,
+    /// Tunnel clients connected to this node, and which other nodes hold which tunnels (see [`tunnel`]).
+    pub tunnels: tunnel::Tunnels,
     /// Copies answered stale, waiting to be fetched anew (see [`Edge::refresh_stale`]), and the keys of those under way.
     refresh_tx: tokio::sync::mpsc::Sender<Refresh>,
     refresh_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Refresh>>>,
@@ -1311,12 +1314,28 @@ pub(crate) async fn open_upstream_websocket(
             signed_url: signature.outcome,
             ..Default::default()
         };
-        let target = edge.resolve_target(&snap, zone, &info)?;
         let upstream_pq = match &signature.query {
             None => pq.to_string(),
             Some(rest) if rest.is_empty() => path.to_string(),
             Some(rest) => format!("{path}?{rest}"),
         };
+        // a record whose origin is reached through a tunnel, now (see `Edge::fetch`)
+        let breaker = format!("{}|{}", zone.zone.id, host);
+        if let Some(route) = edge.tunnel_route(&snap, zone, &info).filter(|r| r.only || edge.tunnels.tripped(&breaker)) {
+            if !route.allowed {
+                return Err(tunnel::offline(&route.tunnel));
+            }
+            let uri = format!("{}://{host}{upstream_pq}", if ssl { "https" } else { "http" })
+                .parse()
+                .map_err(|_| EdgeError::new(400, "Bad request", "invalid request URI"))?;
+            let mut resp = edge.tunnel_websocket(&route.tunnel, !route.only, uri, headers).await?;
+            let ws_headers = resp.headers().clone();
+            let io = hyper::upgrade::on(&mut resp)
+                .await
+                .map_err(|e| EdgeError::origin(502, ORIGIN_BAD_RESPONSE, format!("websocket upgrade through the tunnel failed: {e}")))?;
+            return Ok((ws_headers, io));
+        }
+        let target = edge.resolve_target(&snap, zone, &info)?;
         (target, upstream_pq)
     } else {
         return Err(EdgeError::new(404, "Unknown host", "this host name is not proxied by this edge"));
@@ -1384,6 +1403,7 @@ impl Edge {
             origins: Default::default(),
             page_shield: Default::default(),
             web_analytics: Default::default(),
+            tunnels: Default::default(),
             refresh_tx,
             refresh_rx: std::sync::Mutex::new(Some(refresh_rx)),
             refreshing: Default::default(),
@@ -1680,8 +1700,40 @@ impl Edge {
             }
         }
 
-        let mut target = self.resolve_target(snap, zone, &info)?;
-        target.h2 = grpc;
+        // A record that reaches its origin through a tunnel (crate::tunnel):
+        // always (`only`), or after the origin failed (`fallback`), and then
+        // for a while on this node (the breaker) before the origin is tried again.
+        let tunnel_route = self.tunnel_route(snap, zone, &info);
+        let breaker = format!("{}|{}", zone.zone.id, info.host);
+        let mut tunnel_now = tunnel_route.as_ref().is_some_and(|r| r.only || self.tunnels.tripped(&breaker));
+        let mut target = match tunnel_route.as_ref() {
+            _ if tunnel_now => None,
+            Some(_) => match self.resolve_target(snap, zone, &info) {
+                Ok(t) => Some(t),
+                // no address for the origin (DNS): as good as unreachable
+                Err(e) if e.status == 530 => {
+                    tracing::warn!(host = %info.host, "origin unresolved ({}): through the tunnel", e.detail);
+                    self.tunnels.trip(&breaker);
+                    tunnel_now = true;
+                    None
+                }
+                Err(e) => return Err(e),
+            },
+            None => Some(self.resolve_target(snap, zone, &info)?),
+        };
+        if let Some(t) = target.as_mut() {
+            t.h2 = grpc;
+        }
+        // The origin may fail and the request then go through the tunnel: a
+        // body that is not too large is read first, so that it can be sent twice.
+        let body = match body {
+            ReqBody::Stream(s) if tunnel_route.is_some() && !tunnel_now && on_upgrade.is_none() => match read_up_to(s, tunnel::FALLBACK_BODY).await {
+                Ok((chunks, None)) => ReqBody::Buffered(Bytes::from(chunks.concat())),
+                Ok((chunks, Some(rest))) => ReqBody::Stream(Prefixed { head: chunks.into(), rest }.boxed()),
+                Err(_) => return Err(EdgeError::new(400, "Bad request", "could not read the request body")),
+            },
+            other => other,
+        };
 
         // Build the origin request.
         let upgrade = headers.get(header::UPGRADE).cloned().filter(|_| on_upgrade.is_some());
@@ -1741,8 +1793,8 @@ impl Edge {
             uri.parse().map_err(|_| EdgeError::new(400, "Bad request", "invalid request URI"))?;
         // Chunks of a cached object are missing: ask the origin for just those.
         let mut ready = None;
-        if let Some(meta) = chunk_refill {
-            match self.refill(&key, &meta, &method, &conditional, &target, &headers, &origin_uri).await {
+        if let (Some(meta), Some(target)) = (chunk_refill, target.as_ref()) {
+            match self.refill(&key, &meta, &method, &conditional, target, &headers, &origin_uri).await {
                 chunked::Refill::Served(resp) => return Ok(resp),
                 chunked::Refill::Refetch => {}
                 chunked::Refill::Unchunked(whole) => (ready, no_chunk) = (whole, true),
@@ -1752,13 +1804,18 @@ impl Edge {
         // Try the origin's addresses in turn. A request is only re-sent when
         // nothing was listening (so it cannot have been processed) and its
         // body is still available.
-        let mut hosts: Vec<String> = std::iter::once(&target.host).chain(&target.alternates).take(3).cloned().collect();
+        let mut hosts: Vec<String> = target.iter().flat_map(|t| std::iter::once(&t.host).chain(&t.alternates)).take(3).cloned().collect();
         hosts.reverse();
         let mut body = Some(body);
+        // the origin failed in a way that sends a fallback record's request through the tunnel
+        let mut fall_back = false;
         let outcome = loop {
             if let Some(resp) = ready.take() {
                 break Ok(resp);
             }
+            let Some(target) = target.as_ref().filter(|_| !tunnel_now) else {
+                break Err(EdgeError::origin(530, ORIGIN_NOT_CONFIGURED, "no origin available"));
+            };
             let Some(host) = hosts.pop() else {
                 break Err(EdgeError::origin(530, ORIGIN_NOT_CONFIGURED, "no origin available"));
             };
@@ -1774,6 +1831,7 @@ impl Edge {
             *req.headers_mut() = headers.clone();
             let attempt = Target { host: host.clone(), ..target.clone() };
             let last = hosts.is_empty();
+            let asked = Instant::now();
             match self.upstream.send(&attempt, req).await {
                 Ok(resp) => break Ok(resp),
                 Err(e) => {
@@ -1781,11 +1839,47 @@ impl Edge {
                         self.down.lock().unwrap().insert(host, Instant::now() + ORIGIN_COOLDOWN);
                     }
                     if !(matches!(e, UpstreamError::Down(_)) && replayable && !last) {
+                        // (a timeout well before the answer's limit is one in connecting)
+                        fall_back = replayable && tunnel::falls_back(&e, asked.elapsed() < Duration::from_secs(45));
                         break Err(EdgeError::from(e));
                     }
                 }
             }
         };
+        // Through the tunnel: the record's way, or the origin failed (or
+        // answered a status the record names) and the request can be sent again.
+        let mut outcome = outcome;
+        if let Some(route) = tunnel_route.as_ref() {
+            let replayable = matches!(body, Some(ReqBody::Buffered(_))) && on_upgrade.is_none();
+            let by_status = matches!(&outcome, Ok(resp) if route.statuses.contains(&resp.status().as_u16())) && replayable;
+            if !tunnel_now && (fall_back || by_status) {
+                let why = match &outcome {
+                    Ok(resp) => format!("answered {}", resp.status().as_u16()),
+                    Err(e) => e.detail.clone(),
+                };
+                tracing::warn!(host = %info.host, tunnel = %route.tunnel, "origin failed ({why}): through the tunnel for {}s", tunnel::BREAKER.as_secs());
+                self.tunnels.trip(&breaker);
+            }
+            if tunnel_now || fall_back || by_status {
+                let fallback = !route.only;
+                let scheme = if info.ssl { "https" } else { "http" };
+                let tunnel_uri: hyper::Uri = format!("{scheme}://{}{uri}", info.host).parse().map_err(|_| EdgeError::new(400, "Bad request", "invalid request URI"))?;
+                outcome = if !route.allowed {
+                    Err(tunnel::offline(&route.tunnel))
+                } else if upgrade.as_ref().is_some_and(|p| p.as_bytes().eq_ignore_ascii_case(b"websocket")) {
+                    self.tunnel_websocket(&route.tunnel, fallback, tunnel_uri, headers.clone()).await
+                } else {
+                    let mut req = Request::new(body.take().map(ReqBody::into_body).unwrap_or_else(|| full(Bytes::new())));
+                    *req.method_mut() = method.clone();
+                    *req.uri_mut() = tunnel_uri;
+                    *req.headers_mut() = headers.clone();
+                    self.through_tunnel(&route.tunnel, fallback, req).await
+                };
+                if let Ok(resp) = outcome.as_mut() {
+                    resp.extensions_mut().insert(tunnel::ViaTunnel(if fallback { "tunnel_fallback" } else { "tunnel" }));
+                }
+            }
+        }
         // The origin is unreachable or broken: an expired copy beats an error page.
         let failed = match &outcome {
             Ok(resp) => matches!(resp.status().as_u16(), 500 | 502 | 503 | 504),
@@ -2014,6 +2108,30 @@ impl Edge {
             resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
             return Ok(resp);
         }
+
+        // Tunnels (see [`tunnel`]): a request another node of the fleet relayed
+        // for a tunnel client connected here goes straight down its connection;
+        // a tunnel client opening a connection, a node telling which tunnels
+        // it holds. Whatever does not prove to be one of these goes on as any
+        // other request (an unknown `/cdn-cgi/` path, for the last two), and
+        // the protocol's headers are never taken from a visitor.
+        if req.headers().contains_key(tunnel::RELAY_HEADER) {
+            if let Some(resp) = self.clone().tunnel_relayed(ip, &mut req).await {
+                return Ok(resp);
+            }
+        }
+        let (connect, presence) = (req.uri().path() == tunnel::CONNECT_PATH, req.uri().path() == tunnel::PRESENCE_PATH);
+        if connect {
+            if let Some(resp) = self.clone().tunnel_connect(ip, ssl, &mut req).await {
+                return Ok(resp);
+            }
+        }
+        if presence {
+            if let Some(resp) = self.tunnel_presence(ip, &mut req).await {
+                return Ok(resp);
+            }
+        }
+        tunnel::strip_protocol_headers(req.headers_mut());
 
         let looped = req.headers().get_all("cdn-loop").iter().any(|v| v.to_str().is_ok_and(|v| v.contains(LOOP_TOKEN)));
         if looped {

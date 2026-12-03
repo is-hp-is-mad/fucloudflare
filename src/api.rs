@@ -281,6 +281,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .merge(hyperdrive_routes())
         .merge(auth_service_routes())
         .merge(access_routes())
+        .merge(tunnel_routes())
         .merge(analytics_engine_routes())
         .route("/zones/{zone_id}/origins/health", get(origin_health))
         .route("/zones/{zone_id}/dns_analytics", get(dns_analytics))
@@ -401,6 +402,8 @@ pub(crate) fn account_path(mut req: Request) -> Result<Request, ApiError> {
     } else if under("workflows") {
         format!("/{rest}")
     } else if under("analytics_engine") {
+        format!("/{rest}")
+    } else if under("cfd_tunnel") {
         format!("/{rest}")
     } else {
         return Err(ApiError(StatusCode::NOT_FOUND, 7000, "No route for that URI".into()));
@@ -4481,6 +4484,122 @@ async fn rotate_challenge_widget_secret(State(st): St, Path(sitekey): Path<Strin
     ok(st.store.save_challenge_widget_async(Some(&sitekey), json!({}), Some(digest)).await?.with_secret(&secret))
 }
 
+// ------------------------------------------------------------ tunnels ----
+// (crate::tunnel; the edge's side: crate::edge::tunnel). Cloudflare's
+// `/accounts/{id}/cfd_tunnel` paths. A tunnel belongs to whoever made it
+// (none: the administrators'): everybody else is answered as if it did not
+// exist. Only a digest of its secret is kept; the token is in the answer to
+// its creation and to a rotation, and nowhere else.
+
+fn tunnel_routes() -> Router<Arc<ApiState>> {
+    Router::new()
+        .route("/cfd_tunnel", get(list_tunnels).post(create_tunnel))
+        .route("/cfd_tunnel/{tunnel_id}", get(get_tunnel).patch(update_tunnel).put(update_tunnel).delete(delete_tunnel))
+        .route("/cfd_tunnel/{tunnel_id}/configurations", get(get_tunnel_config).put(put_tunnel_config))
+        .route("/cfd_tunnel/{tunnel_id}/token", get(get_tunnel_token).post(rotate_tunnel_token))
+        .route("/cfd_tunnel/{tunnel_id}/connections", get(tunnel_connections))
+}
+
+/// The tunnel, if `who` may see it; otherwise as if it did not exist.
+fn own_tunnel(st: &ApiState, who: &Principal, id: &str) -> Result<crate::tunnel::Tunnel, ApiError> {
+    st.store.get_tunnel(id).filter(|t| crate::tenancy::may_see(who, t.owner.as_deref())).ok_or_else(|| StoreError::NotFound.into())
+}
+
+/// A tunnel as listed: with its connections across the fleet and how it is.
+fn tunnel_json(st: &ApiState, t: &crate::tunnel::Tunnel) -> Value {
+    let conns = st.edge.tunnels.connections(&t.id);
+    let mut v = t.public();
+    v["status"] = json!(if conns.is_empty() { "inactive" } else { "healthy" });
+    v["connections"] = json!(conns.iter().map(connection_json).collect::<Vec<_>>());
+    v["conns_active_at"] = json!(conns.iter().map(|c| c.opened_at.clone()).min());
+    v
+}
+
+fn connection_json(c: &crate::edge::tunnel::ConnInfo) -> Value {
+    json!({ "id": c.id, "colo_name": c.node, "opened_at": c.opened_at, "client_version": c.client_version, "origin_ip": c.origin_ip, "is_pending_reconnect": false })
+}
+
+/// The token a client connects with, for `secret`.
+fn tunnel_token(t: &crate::tunnel::Tunnel, secret: &str) -> String {
+    crate::tunnel::Token { tunnel: t.id.clone(), secret: secret.to_string(), host: t.connect_host.clone() }.encode()
+}
+
+async fn list_tunnels(State(st): St, axum::Extension(who): Who) -> ApiResult {
+    let all = st.store.list_tunnels();
+    ok(Value::Array(all.iter().filter(|t| crate::tenancy::may_see(&who, t.owner.as_deref())).map(|t| tunnel_json(&st, t)).collect()))
+}
+
+async fn get_tunnel(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    ok(tunnel_json(&st, &own_tunnel(&st, &who, &id)?))
+}
+
+/// A new tunnel of whoever asks (the administrators' when they ask). Its
+/// `connect_host` is the panel's host name unless the body names another.
+async fn create_tunnel(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> ApiResult {
+    let mut request: Value = body(&bytes)?;
+    if let (Value::Object(o), Some(host)) = (&mut request, st.panel_host.as_ref()) {
+        o.entry("connect_host").or_insert_with(|| json!(host));
+    }
+    let owner = if who.role == Role::Admin { None } else { Some(who.user_id.clone().ok_or_else(|| bad("only a user owns a tunnel"))?) };
+    let (secret, digest) = crate::tunnel::new_secret();
+    let t = st.store.save_tunnel_async(None, owner, request, Some(digest)).await?;
+    let mut v = tunnel_json(&st, &t);
+    v["token"] = json!(tunnel_token(&t, &secret));
+    ok(v)
+}
+
+/// PUT and PATCH alike: the fields given change, the secret stays.
+async fn update_tunnel(State(st): St, axum::Extension(who): Who, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
+    own_tunnel(&st, &who, &id)?;
+    let t = st.store.save_tunnel_async(Some(&id), None, body(&bytes)?, None).await?;
+    ok(tunnel_json(&st, &t))
+}
+
+async fn delete_tunnel(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    own_tunnel(&st, &who, &id)?;
+    st.store.delete_tunnel_async(&id).await?;
+    st.edge.tunnels.close(&id, None);
+    ok(json!({ "id": id }))
+}
+
+async fn get_tunnel_config(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    ok(own_tunnel(&st, &who, &id)?.configuration())
+}
+
+/// Cloudflare's `{"config": {"ingress": [...]}}`; the clients get it at once.
+async fn put_tunnel_config(State(st): St, axum::Extension(who): Who, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
+    own_tunnel(&st, &who, &id)?;
+    let request: Value = body(&bytes)?;
+    let config = request.get("config").cloned().ok_or_else(|| bad("the body is {\"config\": {\"ingress\": [...]}}"))?;
+    let t = st.store.save_tunnel_async(Some(&id), None, json!({ "config": config }), None).await?;
+    ok(t.configuration())
+}
+
+/// The token exists only in the answers to a creation and to a rotation.
+async fn get_tunnel_token(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    own_tunnel(&st, &who, &id)?;
+    Err(bad("the token is shown once, when the tunnel is made or its token rotated: POST to this path for a new one (the old one stops working)"))
+}
+
+/// A new secret: the old token stops working, and connections made with it end.
+async fn rotate_tunnel_token(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    own_tunnel(&st, &who, &id)?;
+    let (secret, digest) = crate::tunnel::new_secret();
+    let t = st.store.save_tunnel_async(Some(&id), None, json!({}), Some(digest.clone())).await?;
+    st.edge.tunnels.close(&id, Some(&digest));
+    ok(json!(tunnel_token(&t, &secret)))
+}
+
+/// The connections of the tunnel on every node, as the nodes last told.
+async fn tunnel_connections(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    let t = own_tunnel(&st, &who, &id)?;
+    let conns = st.edge.tunnels.connections(&t.id);
+    let (requests, fallbacks) = st.edge.tunnels.counts(&t.id);
+    let mut v = ok(json!([{ "id": t.id, "conns": conns.iter().map(connection_json).collect::<Vec<_>>() }]))?;
+    v.0["result_info"] = json!({ "requests_from_this_node": requests, "fallbacks_from_this_node": fallbacks });
+    Ok(v)
+}
+
 // ------------------------------------------------ local proxy rules ----
 
 async fn list_proxy_rules(State(st): St) -> ApiResult {
@@ -6017,6 +6136,158 @@ pub(crate) mod tests {
         assert_eq!(ask(&write, "DELETE", &format!("{list}/{id}"), Value::Null).await.0, StatusCode::OK);
         let left: Vec<String> = st.store.items::<Snippet>(&alice_zone).unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(left, ["other"]);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn tunnels_belong_to_whoever_made_them_and_their_token_is_shown_once() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-tunnels-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        for (email, role) in [("admin@example.com", Role::Admin), ("alice@example.com", Role::Editor), ("bob@example.com", Role::Editor), ("viewer@example.com", Role::Viewer)] {
+            st.accounts.create_user(email, role, Some("strong-pass-123"), email, &Client::default()).unwrap();
+        }
+        let session = |email: &str| match st.accounts.login(email, "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let alice_zone = st.store.create_zone("example.com").unwrap().id;
+        let bob_zone = st.store.create_zone("example.org").unwrap().id;
+        give(&st, &alice_zone, "alice@example.com").await;
+        give(&st, &bob_zone, "bob@example.com").await;
+        let (alice, bob, admin, viewer) = (session("alice@example.com"), session("bob@example.com"), session("admin@example.com"), session("viewer@example.com"));
+        let mut ask = async |bearer: &str, method: &str, path: &str, body: Value| {
+            let body = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
+            let (sc, _, b) = call_raw(&mut app, method, &format!("/client/v4{path}"), vec![("authorization", bearer), ("content-type", "application/json")], body).await;
+            (sc, b)
+        };
+        let base = format!("/accounts/{}/cfd_tunnel", crate::tokens::account_id());
+        let ingress = json!([{ "hostname": "home.example.com", "service": "http://127.0.0.1:8080" }, { "service": "http_status:404" }]);
+
+        // a user makes one: the token once, its secret's digest nowhere
+        let (sc, b) = ask(&alice, "POST", &base, json!({ "name": "home", "connect_host": "edge.example.com", "ingress": ingress })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let created = json_of(&b)["result"].clone();
+        let id = created["id"].as_str().unwrap().to_string();
+        let token = created["token"].as_str().unwrap().to_string();
+        let decoded = crate::tunnel::Token::decode(&token).unwrap();
+        assert_eq!((decoded.tunnel.as_str(), decoded.host.as_str()), (id.as_str(), "edge.example.com"));
+        assert_eq!(crate::tunnel::digest(&decoded.secret), st.store.get_tunnel(&id).unwrap().secret_sha256);
+        assert_eq!(created["status"], json!("inactive"));
+        for path in [format!("{base}/{id}"), base.clone(), format!("{base}/{id}/configurations"), format!("{base}/{id}/connections")] {
+            let (sc, b) = ask(&alice, "GET", &path, Value::Null).await;
+            let text = String::from_utf8_lossy(&b);
+            assert_eq!(sc, StatusCode::OK, "{path}: {text}");
+            assert!(!text.contains(&decoded.secret) && !text.contains(&st.store.get_tunnel(&id).unwrap().secret_sha256) && !text.contains("\"token\""), "{path}: {text}");
+        }
+        let (sc, b) = ask(&alice, "GET", &format!("{base}/{id}/configurations"), Value::Null).await;
+        assert_eq!((sc, json_of(&b)["result"]["config"]["ingress"][0]["hostname"].clone()), (StatusCode::OK, json!("home.example.com")));
+        let (sc, _) = ask(&alice, "GET", &format!("{base}/{id}/token"), Value::Null).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "shown once");
+        // a rotation: a new token, the old one no longer matches
+        let (sc, b) = ask(&alice, "POST", &format!("{base}/{id}/token"), Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
+        let rotated = crate::tunnel::Token::decode(json_of(&b)["result"].as_str().unwrap()).unwrap();
+        assert_ne!(rotated.secret, decoded.secret);
+        assert_eq!(crate::tunnel::digest(&rotated.secret), st.store.get_tunnel(&id).unwrap().secret_sha256);
+        // the plain path works as the account path does
+        let (sc, b) = ask(&alice, "GET", "/cfd_tunnel", Value::Null).await;
+        assert_eq!((sc, json_of(&b)["result"].as_array().unwrap().len()), (StatusCode::OK, 1));
+        let (sc, _) = ask(&alice, "GET", "/accounts/0000/cfd_tunnel", Value::Null).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND, "another account");
+
+        // what a tunnel may not be
+        for bad in [
+            json!({ "name": "", "connect_host": "edge.example.com" }),
+            json!({ "name": "home", "connect_host": "edge.example.com" }),
+            json!({ "name": "x", "connect_host": "not a host" }),
+            json!({ "name": "x" }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "tunnel_secret": "AAAA" }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "config_src": "local" }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "colour": "red" }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "ingress": [{ "hostname": "a.example.com", "service": "ftp://127.0.0.1" }] }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "ingress": [{ "hostname": "a.example.com", "path": "(", "service": "http://127.0.0.1" }] }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "ingress": (0..=crate::tunnel::MAX_RULES).map(|i| json!({ "hostname": format!("h{i}.example.com"), "service": "http://127.0.0.1:1" })).collect::<Vec<_>>() }),
+            // a name of another user's zone
+            json!({ "name": "x", "connect_host": "edge.example.com", "ingress": [{ "hostname": "www.example.org", "service": "http://127.0.0.1:1" }] }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "ingress": [{ "hostname": "*.example.org", "service": "http://127.0.0.1:1" }] }),
+        ] {
+            let (sc, b) = ask(&alice, "POST", &base, bad.clone()).await;
+            assert!(sc == StatusCode::BAD_REQUEST || sc == StatusCode::CONFLICT, "{bad}: {sc} {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, _) = ask(&alice, "PUT", &format!("{base}/{id}/configurations"), json!({ "config": { "ingress": [{ "hostname": "x.example.org", "service": "http://127.0.0.1:1" }] } })).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let (sc, b) = ask(&alice, "PUT", &format!("{base}/{id}/configurations"), json!({ "config": { "ingress": [{ "hostname": "*.example.com", "service": "https://127.0.0.1:8443", "originRequest": { "noTLSVerify": true } }] } })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+
+        // another user: none of it exists; a viewer does not write
+        for (method, path) in [("GET", format!("{base}/{id}")), ("PATCH", format!("{base}/{id}")), ("DELETE", format!("{base}/{id}")), ("GET", format!("{base}/{id}/configurations")), ("PUT", format!("{base}/{id}/configurations")), ("POST", format!("{base}/{id}/token")), ("GET", format!("{base}/{id}/connections"))] {
+            let (sc, _) = ask(&bob, method, &path, json!({ "name": "mine", "config": { "ingress": [] } })).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        let (sc, b) = ask(&bob, "GET", &base, Value::Null).await;
+        assert_eq!((sc, json_of(&b)["result"].as_array().unwrap().len()), (StatusCode::OK, 0));
+        for (method, path) in [("POST", base.clone()), ("PATCH", format!("{base}/{id}")), ("POST", format!("{base}/{id}/token")), ("DELETE", format!("{base}/{id}"))] {
+            let (sc, _) = ask(&viewer, method, &path, json!({ "name": "v", "connect_host": "edge.example.com" })).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        // the administrators see it
+        let (sc, b) = ask(&admin, "GET", &base, Value::Null).await;
+        assert_eq!((sc, json_of(&b)["result"].as_array().unwrap().len()), (StatusCode::OK, 1));
+        assert_eq!(json_of(&b)["result"][0]["owner"]["id"], json!(st.accounts.users().iter().find(|u| u["email"] == "alice@example.com").unwrap()["id"]));
+
+        // records: the owner's tunnel for the owner's zone only
+        let record = |tunnel: &str, mode: &str| json!({ "type": "A", "name": "home", "content": "192.0.2.10", "proxied": true, "origin": { "tunnel": tunnel, "tunnel_mode": mode } });
+        let (sc, b) = ask(&bob, "POST", &format!("/zones/{bob_zone}/dns_records"), record(&id, "only")).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "another user's tunnel: {}", String::from_utf8_lossy(&b));
+        let (sc, b) = ask(&alice, "POST", &format!("/zones/{alice_zone}/dns_records"), record(&id, "only")).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let rec_id = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+        assert_eq!(json_of(&b)["result"]["origin"]["tunnel"], json!(id));
+        let (sc, _) = ask(&alice, "POST", &format!("/zones/{alice_zone}/dns_records"), json!({ "type": "A", "name": "x", "content": "192.0.2.10", "proxied": true, "origin": { "tunnel": id, "tunnel_mode": "only", "tunnel_fallback_status": [502] } })).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "statuses are for fallback");
+        let (sc, _) = ask(&alice, "POST", &format!("/zones/{alice_zone}/dns_records"), json!({ "type": "A", "name": "y", "content": "192.0.2.10", "proxied": true, "origin": { "tunnel": "0".repeat(32) } })).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "no such tunnel");
+        // an administrators' tunnel is not for a user's zone either
+        let (sc, b) = ask(&admin, "POST", &base, json!({ "name": "fleet", "connect_host": "edge.example.com" })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let fleet = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+        assert!(json_of(&b)["result"]["owner"].is_null());
+        let (sc, _) = ask(&alice, "POST", &format!("/zones/{alice_zone}/dns_records"), record(&fleet, "fallback")).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let (sc, _) = ask(&alice, "GET", &format!("{base}/{fleet}"), Value::Null).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        // in use: not deleted; once the record is gone, it is
+        let (sc, _) = ask(&alice, "DELETE", &format!("{base}/{id}"), Value::Null).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        let (sc, _) = ask(&alice, "DELETE", &format!("/zones/{alice_zone}/dns_records/{rec_id}"), Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _) = ask(&alice, "DELETE", &format!("{base}/{id}"), Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(st.store.get_tunnel(&id).is_none());
+
+        // tokens: Cloudflare Tunnel Read reads, Write writes, others neither
+        let mut token = async |group: &str| {
+            let spec = json!({
+                "name": group,
+                "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" }, "permission_groups": [{ "name": group }] }],
+            });
+            let (sc, b) = ask(&admin, "POST", "/user/tokens", spec).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap())
+        };
+        let read = token("Cloudflare Tunnel Read").await;
+        let write = token("Cloudflare Tunnel Write").await;
+        let other = token("Account Filter Lists Read").await;
+        let new = json!({ "name": "by-token", "connect_host": "edge.example.com" });
+        assert_eq!(ask(&other, "GET", &base, Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&read, "GET", &base, Value::Null).await.0, StatusCode::OK);
+        assert_eq!(ask(&read, "POST", &base, new.clone()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&read, "POST", &format!("{base}/{fleet}/token"), Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&write, "POST", &base, new).await.0, StatusCode::OK);
+        assert_eq!(ask(&write, "DELETE", &format!("{base}/{fleet}"), Value::Null).await.0, StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(dir);
     }

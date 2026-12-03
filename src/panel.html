@@ -1051,7 +1051,7 @@ const ZONE = {
         recs.length ? `<input type="search" placeholder="搜索记录" data-filter="records" value="${esc(F.records || "")}" aria-label="搜索记录">` : "", table([
         { label: "类型", fmt: r => `<span class="tag blue">${esc(r.type)}</span>` },
         { label: "名称", fmt: r => `<b>${esc(r.name)}</b>` + (z.type !== "full" && r.proxied && base ? `<span class="sub">CNAME → <span class="mono">${esc((r.name === z.name ? "@" : r.name.slice(0, -z.name.length - 1)) + "." + base)}</span></span>` : "") },
-        { label: "内容 / 源站", fmt: r => `<span class="mono">${esc(r.content)}</span>` + (r.proxied && r.origin ? `<span class="sub">回源${[["sni", "SNI"], ["host_header", "Host"], ["port", "端口"], ["scheme", "协议"]].filter(([k]) => r.origin[k]).map(([k, t]) => ` ${t} <span class="mono">${esc(r.origin[k])}</span>`).join(" ·")}</span>` : "") },
+        { label: "内容 / 源站", fmt: r => `<span class="mono">${esc(r.content)}</span>` + (r.proxied && r.origin ? `<span class="sub">回源${[["sni", "SNI"], ["host_header", "Host"], ["port", "端口"], ["scheme", "协议"]].filter(([k]) => r.origin[k]).map(([k, t]) => ` ${t} <span class="mono">${esc(r.origin[k])}</span>`).join(" ·")}${r.origin.tunnel ? ` 隧道${r.origin.tunnel_mode === "only" ? "（只经隧道）" : "（回退）"}` : ""}</span>` : "") },
         { label: "代理状态", fmt: r => (r.proxied ? '<span class="st px">已代理</span>' : '<span class="st">仅 DNS</span>') },
         { label: "TTL", fmt: r => (r.ttl === 1 ? "自动" : esc(r.ttl)), cls: "num" }, { k: "comment", label: "备注" },
       ], recs, r => rowActs("recEdit", "recDel", { id: r.id }), "<b>还没有记录</b>添加 A、AAAA 或 CNAME 记录，并选择是否经 CDN 代理。", "records")) +
@@ -2064,6 +2064,7 @@ const NAV = [
   ["hyperdrive", "Hyperdrive", "db", "admin"],
   ["authsvc", "认证服务", "key", "admin"],
   ["access", "Access 设置", "lock", "admin"],
+  ["tunnels", "隧道", "network"],
   ["account", "账户与安全", "lock"],
   ["users", "用户与审计", "shield", "admin"],
 ];
@@ -2395,8 +2396,10 @@ const A = {
     if (!files.length) throw new Error("请填写要清除的 URL");
     const r = await api("POST", `/zones/${S.zone}/purge_cache`, { files }); box.value = ""; toast(`已清除（本节点 ${r.purged} 个对象）`);
   },
-  recEdit: d => {
+  recEdit: async d => {
     const r = byId("records", d.id), o = r.origin || {};
+    // a user sees their own tunnels; the zone's owner's are the ones a record may use
+    const tunnels = await api("GET", "/cfd_tunnel").catch(() => []);
     openForm(d.id ? "编辑记录" : "添加记录", [
       { k: "type", label: "类型", type: "select", options: ["A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "CAA", "PTR", "HTTPS", "SVCB", "TLSA", "SSHFP", "DS", "NAPTR", "URI"] },
       { k: "name", label: "名称", hint: "@ 表示根域；可写前缀（www）或完整域名；支持 *.前缀" },
@@ -2411,11 +2414,21 @@ const A = {
       { k: "origin_host_header", label: "回源 Host", opt: 1 },
       { k: "origin_port", label: "回源端口", type: "number", opt: 1 },
       { k: "origin_scheme", label: "回源协议", type: "select", options: [["", "跟随 SSL 模式"], ["https", "HTTPS"], ["http", "HTTP"]] },
-    ], { ...r, origin_node: o.node || "", origin_sni: o.sni, origin_host_header: o.host_header, origin_port: o.port, origin_scheme: o.scheme || "" }, v => {
+      { type: "head", label: "经隧道回源（仅对已代理的记录生效）", hint: tunnels.length ? "只能选这个域名所有者的隧道。“只经隧道”时内容里的地址不会被访问（可填 192.0.2.1 之类的占位地址）" : "还没有可用的隧道：先到“隧道”页创建" },
+      { k: "origin_tunnel", label: "隧道", type: "select", options: [["", "不经隧道"], ...tunnels.map(t => [t.id, `${t.name}（${t.connections.length ? "在线" : "离线"}）`]), ...(o.tunnel && !tunnels.some(t => t.id === o.tunnel) ? [[o.tunnel, o.tunnel]] : [])] },
+      { k: "origin_tunnel_mode", label: "方式", type: "select", options: [["fallback", "回退：直连源站失败时才经隧道"], ["only", "只经隧道"]] },
+      { k: "origin_tunnel_fallback_status", label: "也算失败的状态码（回退方式，可选）", type: "numlist", hint: "源站回了这些状态码也改走隧道，如 502, 503, 504；可选 500、502–504、520–527、530，最多 8 个。连不上、超时、TLS 失败总会回退" },
+    ], { ...r, origin_node: o.node || "", origin_sni: o.sni, origin_host_header: o.host_header, origin_port: o.port, origin_scheme: o.scheme || "", origin_tunnel: o.tunnel || "", origin_tunnel_mode: o.tunnel_mode || "fallback", origin_tunnel_fallback_status: o.tunnel_fallback_status || [] }, v => {
       const origin = {};
-      for (const k of ["node", "sni", "host_header", "port", "scheme"]) {
+      for (const k of ["node", "sni", "host_header", "port", "scheme", "tunnel"]) {
         const x = v["origin_" + k]; delete v["origin_" + k];
         if (x !== null && x !== undefined && x !== "") origin[k] = x;
+      }
+      const mode = v.origin_tunnel_mode, statuses = v.origin_tunnel_fallback_status;
+      delete v.origin_tunnel_mode; delete v.origin_tunnel_fallback_status;
+      if (origin.tunnel) {
+        origin.tunnel_mode = mode;
+        if (mode === "fallback" && statuses.length) origin.tunnel_fallback_status = statuses;
       }
       return api(d.id ? "PUT" : "POST", `/zones/${S.zone}/dns_records` + (d.id ? "/" + d.id : ""), { ...v, origin });
     });
@@ -3274,6 +3287,69 @@ Object.assign(A, {
     toast("已轮换");
     render();
   },
+});
+
+// -------------------------------------------------------------- tunnels ----
+// Like Cloudflare Tunnel: `fucf tunnel run --token …` on a machine inside a
+// network connects out to the edge, and records route to it (DNS record
+// editor: “经隧道回源”). The token is in the answer to a creation or a
+// rotation only, so it is shown once.
+const TUN_INGRESS = [{ hostname: "app.example.com", service: "http://127.0.0.1:8080" }, { service: "http_status:404" }];
+const tunTokenBox = (title, token) => showBox(title, `<p>令牌<b>只显示这一次</b>，请马上存好（它就是连接隧道的凭据，泄露了就轮换）：</p><div class="secret">${esc(token)}</div><button type="button" data-copy="${esc(token)}">复制令牌</button>
+  <p>在内网的机器上运行：</p><div class="secret">fucf tunnel run --token ${esc(token)}</div><button type="button" data-copy="fucf tunnel run --token ${esc(token)}">复制命令</button>
+  <p class="hint">也可以把令牌放进环境变量 FUCF_TUNNEL_TOKEN（systemd 的 EnvironmentFile），避免出现在进程列表里。连接地址被封时，加 --edge 节点IP 直接连指定节点。</p>`, "我已保存");
+async function viewTunnels() {
+  const tunnels = await api("GET", "/cfd_tunnel");
+  C.tunnels = tunnels;
+  const write = me.role !== "viewer";
+  const conns = t => t.connections.length
+    ? `<span class="st ok">在线 ${t.connections.length} 条</span><span class="sub">${esc([...new Set(t.connections.map(c => c.colo_name))].join("、"))}</span>`
+    : '<span class="st">离线</span>';
+  const list = card(`隧道 <span class="cnt">${tunnels.length}</span>`, "", table([
+    { label: "名称", fmt: t => `<b>${esc(t.name)}</b>` },
+    { label: "ID", fmt: t => `<span class="mono">${esc(t.id)}</span> <button type="button" class="lk" data-copy="${esc(t.id)}">复制</button>` },
+    { label: "状态", fmt: conns },
+    { label: "连接地址", fmt: t => `<span class="mono">${esc(t.connect_host)}</span>` },
+    { label: "客户端版本", fmt: t => show([...new Set(t.connections.map(c => c.client_version))]) },
+    { label: "创建于", fmt: t => when(t.created_at) },
+  ], tunnels, write ? t => lk("tunRules", "路由规则", { id: t.id }) + lk("tunRotate", "轮换令牌", { id: t.id }) + rowActs("tunEdit", "tunDel", { id: t.id }) : null,
+    `<b>还没有隧道</b>建一个隧道，在内网机器上运行客户端，再在 DNS 记录里选“经隧道回源”。${write ? "<br><br>" + btn("tunEdit", "创建隧道", {}, "pri") : ""}`));
+  return { title: "隧道", sub: "内网机器主动连到边缘（TLS 443，外观是普通 HTTPS），不需要公网 IP 或开端口。记录可以“只经隧道”回源，或在直连源站失败时“回退到隧道”。客户端连上任一节点即可，其他节点会转给它。",
+    acts: write ? btn("tunEdit", "创建隧道", {}, "pri") : "", body: list };
+}
+Object.assign(VIEWS, { tunnels: viewTunnels });
+Object.assign(A, {
+  tunEdit: d => {
+    const t = d.id ? byId("tunnels", d.id) : null;
+    const fields = [
+      { k: "name", label: "名称", hint: "同一个所有者下不能重名" },
+      { k: "connect_host", label: "连接地址（可选）", opt: 1, hint: "客户端连接的主机名（TLS SNI），要能解析到节点、并有有效证书；留空为面板的主机名。被封锁时换一个未被封的域名" },
+    ];
+    if (!t) fields.push({ k: "ingress", label: "路由规则（JSON，可以之后再改）", type: "json", defJson: TUN_INGRESS, hint: "按顺序匹配：hostname（精确或 *.前缀）、path（路径前缀，按整段匹配，可选）→ service（http://主机:端口、https://主机:端口 或 http_status:404）。只有最后一条可以不写 hostname，作为兜底" });
+    openForm(t ? "编辑隧道" : "创建隧道", fields, t ? { name: t.name, connect_host: t.connect_host } : {}, async v => {
+      const body = { name: v.name };
+      if (v.connect_host) body.connect_host = v.connect_host.trim();
+      if (!t) body.ingress = v.ingress;
+      const r = await api(t ? "PATCH" : "POST", "/cfd_tunnel" + (t ? "/" + t.id : ""), body);
+      if (!t) setTimeout(() => tunTokenBox("隧道已创建", r.token), 50);
+    });
+  },
+  tunRules: async d => {
+    const cfg = await api("GET", `/cfd_tunnel/${d.id}/configurations`);
+    openForm("路由规则", [
+      { type: "head", label: "按顺序匹配访问的主机名和路径，命中的第一条决定交给哪个内网服务；都不命中时，客户端用 --url 指定的服务，没有就是 404。保存后马上推送给在线的客户端。" },
+      { k: "ingress", label: "ingress（JSON 数组）", type: "json", hint: "例：[{\"hostname\":\"app.example.com\",\"service\":\"http://127.0.0.1:8080\"},{\"hostname\":\"*.example.com\",\"path\":\"/api\",\"service\":\"https://192.0.2.5:8443\",\"originRequest\":{\"noTLSVerify\":true,\"originServerName\":\"api.internal.example\",\"httpHostHeader\":\"api.internal.example\"}},{\"service\":\"http_status:404\"}]" },
+    ], { ingress: (cfg.config && cfg.config.ingress) || [] }, v => {
+      if (!Array.isArray(v.ingress)) throw new Error("ingress 是一个 JSON 数组");
+      return api("PUT", `/cfd_tunnel/${d.id}/configurations`, { config: { ingress: v.ingress } });
+    }, true);
+  },
+  tunRotate: async d => {
+    if (!(await confirmBox("轮换这个隧道的令牌？", "会生成新的令牌，旧令牌立即失效，用旧令牌的客户端会断开，要换上新令牌重新运行。", "轮换", false))) return;
+    const token = await api("POST", `/cfd_tunnel/${d.id}/token`);
+    await tunTokenBox("令牌已轮换", token); render();
+  },
+  tunDel: d => del("/cfd_tunnel/" + d.id, "这个隧道（还有记录在用时不能删除）"),
 });
 
 document.addEventListener("click", e => {
