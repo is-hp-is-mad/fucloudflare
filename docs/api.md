@@ -2629,6 +2629,89 @@ curl -s https://auth.example.com/.well-known/openid-configuration
 curl -s -X POST $BASE/auth_service/rollback -H "Authorization: Bearer $TOKEN" -d '{}'
 ```
 
+#### Who may sign in to each app, and how
+
+Every app registered with the provider (an OAuth client, the panel's own
+`dashboard-fucloudflare` among them) has a sign-in policy. Administrators of
+the provider set it on its admin page (`admin_url`, the "Sign-in policy"
+button of each app), or with that page's own API: `POST https://<host>/admin/api`
+with the page's session cookie, the same `Origin` and its `x-csrf-token`.
+The fleet's API does not reach it (the provider's users are not the fleet's).
+
+```
+{"action": "client-policy", "id": "<client_id>",
+ "allow_all": true, "allow_list": ["alice@example.com", "bob", "<user id>"],
+ "allow_url": "https://app.example.com/allowlist", "allow_url_auth": "Bearer …",
+ "login_methods": ["password", "passkey", "oauth", "oauth:github"],
+ "mfa_policy": "off" | "if_present" | "required",
+ "mfa_methods": ["totp", "passkey", "password", "oauth", "oauth:github"],
+ "passkey_skips_mfa": true}
+{"action": "user-reset-mfa", "id": "<user id>"}
+```
+
+Every field may be left out (it keeps its value); an unknown method or
+policy answers 400 `invalid_request`.
+
+Who:
+
+- `allow_all` (the default, the panel included): everybody with an account.
+- `allow_list`: user ids, email addresses or user names (case does not
+  matter), at most 5000 of at most 200 characters each.
+- `allow_url`: an HTTPS address the app serves its own list at, fetched by
+  the provider with `allow_url_auth` as the `Authorization` header when set.
+  It may answer a JSON array, `{"users": [...]}` (or `emails`, `allow`,
+  `allowlist`), or one entry per line; at most 1 MB, no redirects. The
+  answer is kept for 60 seconds (a policy change drops it). When it cannot
+  be read, it lets nobody in, and only `allow_list` counts.
+- `allow_url_auth` is never answered again (the page shows only whether it
+  is set): send `""` to keep it, `"-"` to clear it.
+- With `allow_all` off, a user on neither list gets a 403 page at
+  `/authorize` (`error=access_denied` with `prompt=none`), and their refresh
+  tokens for that app answer `invalid_grant` (`access_revoked`). A policy
+  that lets nobody in (`allow_all` off, empty list, no URL) answers 400
+  `empty_allow_list`.
+
+How (`login_methods`, empty = all): `password`, `passkey`, `oauth` (every
+external provider) or `oauth:<provider id>`. A session opened another way is
+sent to the sign-in page, which then offers only what the app takes
+(`error=login_required` with `prompt=none`).
+
+The second step (`mfa_policy`):
+
+- `off` (the default): only users who asked for it on every sign-in.
+- `if_present`: users who have one the app takes (an authenticator app, a
+  passkey, or a linked external provider) are asked for it.
+- `required`: everybody; a user who has none sets up an authenticator app
+  on the spot. With `prompt=none` the app gets `error=interaction_required`.
+
+`mfa_methods` (empty = all) limits what counts as the second step:
+`totp` (authenticator app codes, RFC 6238, SHA-1, 30 seconds, 6 digits; each
+time step is taken once; the user's single-use backup codes count as
+`totp`), `passkey`, `password` (only after a passkey or an external
+provider), `oauth` or `oauth:<id>` (an external provider the user has
+already linked). A first step is never its own second step. With
+`passkey_skips_mfa` (the default), a passkey sign-in counts as both. Five
+wrong codes lock the second step for 15 minutes; `user-reset-mfa` turns a
+user's authenticator app off (and clears their backup codes). The id token's
+`amr` names the first step (`pwd`, `hwk` or the provider's id), then `mfa`
+once a second step was taken (and `otp` when it was a code).
+
+The pages a user meets (all with the session cookie, `POST`s with the
+page's CSRF token as `x-csrf-token` and the same `Origin`):
+
+```
+GET  /mfa?pending=<id>              the second step
+POST /mfa/verify                    {"pending_id", "method": "totp" | "backup" | "password", "code" | "password"}
+POST /mfa/passkey/begin             {"pending_id"}
+POST /mfa/passkey/finish            {"pending_id", …the assertion, as for /login/passkey/finish}
+GET  /login/oauth/<id>?mfa=<pending id>         an external provider as the second step
+POST /account/totp/setup            -> {"secret", "uri"} (otpauth://, for a QR code; valid 10 minutes)
+POST /account/totp/confirm          {"code", "pending_id"?} -> {"backup_codes": [10], "redirect"?}
+POST /account/totp/disable          {"code"} (a current code or a backup code)
+POST /account/backup/regenerate     {"code"} -> {"backup_codes"}
+POST /account/mfa/always            {"on": true | false} (needs an authenticator app or a passkey)
+```
+
 ### Hyperdrive (PostgreSQL)
 
 A Hyperdrive config names one PostgreSQL database; every node keeps its own
