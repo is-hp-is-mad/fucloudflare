@@ -20,6 +20,8 @@ pub struct NodeInfo {
     pub gfw: Arc<GfwMonitor>,
     pub updater: Arc<Updater>,
     pub front: Option<Arc<Front>>,
+    /// What the node found out about where it is (see crate::detect).
+    pub detected: Arc<crate::detect::Detected>,
 }
 
 /// A number from a "Key:   12345 kB" line of a /proc file, in bytes.
@@ -68,6 +70,7 @@ impl NodeInfo {
             "releases": { "enabled": self.updater.enabled(), "on_trial": !trusted, "rejected": rejected },
             "http3_front": self.front.as_ref().map(|front| json!({ "port": front.port, "certificate_expires_on": front.expires().map(crate::store::rfc3339) })),
             "ddos": crate::edge::ddos::guard().status(crate::edge::stats::now_secs()),
+            "detected": self.detected.to_json(),
         })
     }
 
@@ -117,11 +120,13 @@ mod tests {
             gfw: Arc::default(),
             updater: Arc::new(Updater::new(&dir, None)),
             front: None,
+            detected: Arc::default(),
         };
         let status = node.status();
         assert_eq!((&status["build"], &status["listeners"][0], &status["cache"]["max_bytes"]), (&json!(env!("CARGO_PKG_VERSION")), &json!("dns 127.0.0.1:53"), &json!(1 << 20)));
         assert!(status["exe"].as_str().is_some_and(|exe| exe.len() == 64) && status["releases"]["enabled"] == false && status["releases"]["on_trial"] == false);
         assert!(status["http3_front"].is_null() && status["limit_state"] == "ok" && status["pid"].as_u64().is_some());
+        assert!(status["detected"].is_null(), "nothing detected yet");
         assert!(status["ddos"]["window_seconds"].as_u64().is_some() && status["ddos"]["bans"].is_array(), "{}", status["ddos"]);
         assert!(node.run("purge_cache").await.unwrap().starts_with("cache emptied (0 objects"));
         assert!(node.run("format-the-disk").await.unwrap_err().contains("not something a node can be told"));

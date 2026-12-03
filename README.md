@@ -48,7 +48,8 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 | `--panel-origin` | 无 | 多节点承载面板：本节点把面板主机名的请求转给运行面板的节点（`ip[:port]`，HTTPS，按面板主机名校验证书），访客地址随 `X-Forwarded-For` 带过去；以面板主机名配置的同步对端也直连这里。这样面板的 DNS 记录可以开代理、解析到任意节点 |
 | `--role` | `peer` | `peer`：可读写的控制面，与 `--peers` 双向同步；`accelerate`：只读的纯加速节点（见"无主对等同步与纯加速节点"） |
 | `--peers` | 无 | 逗号分隔的同步对端：面板主机名或节点主机名（走 HTTPS），或 `http(s)://host:port`。旧的 `--primary` 仍被接受（并入 `--peers`），已不推荐 |
-| `--node-name` | 自动 | 本节点在机群里的名字；默认取 `--edge-ip` 所属的已登记节点 |
+| `--node-name` | 自动 | 本节点在机群里的名字；默认取 `--edge-ip` 所属的已登记节点，没有 `--edge-ip` 时取本机探测到的公网地址所属的节点 |
+| `--auto-register` | `true` | 有 `--peers` 时，没有任何已登记节点与本机对得上（按 `--node-name`、`--edge-ip` 或探测到的公网地址）就把自己登记进机群，并补上自己记录里空着的 `colo`；机群里还没有别的节点时从不登记。`false` 关闭（见"节点自动探测与自动登记"） |
 | `--acme-directory` | Let's Encrypt | 签发托管证书的 CA 的 ACME 目录地址；`off` 关闭。使用即表示同意该 CA 的服务条款 |
 | `--acme-email` | 无 | 留给 CA 的联系邮箱（到期提醒） |
 | `--edge-ip` | 无 | 边缘节点公网 IP；代理记录和 Spectrum 域名解析到它 |
@@ -756,6 +757,22 @@ API 令牌照旧可用（运维脚本、节点间同步、应急），拥有全�
 副本大约每分钟把自身状态随上报带给主节点。
 
 管理员可以在同一页添加 / 删除节点、编辑节点的调度大洲与三档流量限制（摘除 DNS / 开始限速 / 停服及周期与重置日），对节点下指令（`POST /fleet/{节点}/actions {"action": "restart" | "purge_cache"}`：本机立即执行，副本在 5 秒内取走执行），以及发布新版本、撤回并回退或仅忘掉当前发布，见下节。
+
+### 节点自动探测与自动登记
+
+每个节点启动时和此后每小时探测一次自己：公网 IPv4 / IPv6，以及所在地对应的机场三字码（`colo`），结果随状态上报，机群页（`GET /fleet` 的 `detected`）逐台显示，并注明每一项的来源和可信度。
+
+- 地址：`--edge-ip` 优先（原样采用）；其次是本机网卡上的全局单播地址；位于 1:1 NAT 之后的云主机（如 AWS Lightsail）网卡上只有内网地址，就问云的实例元数据服务（AWS EC2 / Lightsail 用 IMDSv2，另支持 GCP、Azure、Oracle、DigitalOcean、Vultr、Hetzner；每个请求 500 毫秒超时，不跟随跳转）；最后问对端（`GET /replication/whoami`，只认机群令牌，IPv4 和 IPv6 分开问）看到的来源地址。内网、回环、链路本地、ULA、CGNAT、文档保留等地址一律不算公网地址。
+- 位置：先看云区域（如 `ap-southeast-5` → `KUL`，`ap-northeast-1` → `NRT`，`eu-north-1` → `ARN`，可信度高）；其次用 `--geoip-db`（GeoLite2-City）里公网地址的坐标找机场：150 公里内有该国主机场就用它，否则用 150 公里内最近的大型机场，否则 100 公里内最近的中型机场（可信度中），再否则最近的大型机场（可信度低）；只知道国家时用该国主机场（可信度低）。机场表来自 OurAirports（公有领域），收有 IATA 代码且有定期航班的大型、中型机场，由 `scripts/gen_airports.py` 生成为 `src/detect/airports.csv`。没有 GeoIP 库时只用云区域，探测不到就留空。
+- `dc` 建议值：节点名末尾的数字；没有数字时取同一 `colo` 下其他节点没用过的最小编号（同在 IAD 的第二台得 2）。
+
+面板每一项探测值旁边有"采用"按钮（`POST /fleet/{节点}/detect/apply`），由管理员逐项决定覆盖配置；添加节点时填好 IP 会按 GeoIP 自动填空着的位置代号、dc 和大洲（`POST /fleet/locate`）。
+
+自动登记（`--auto-register`，默认开启）：带 `--peers` 的节点在第一次与对端同步之后，如果机群里没有与它对得上的记录、且机群里已有别的节点，就自己登记：名字取 `--node-name`，没有时取 `<colo 小写><dc>`（如 `iad2`，与已有名字冲突时顺延），填入探测到的地址、`colo`、`dc`、按国家所在大洲填 `continents`，加速节点的 `role` 为 `accelerate`。新登记的节点带 `awaiting_probe` 标记：在健康探测确认它可达之前，DNS 解析、区域传送和伪装子域都不会给出它的地址；第一个探测到它连续两次可达的对等节点清除这个标记。加速节点自己不写配置，经对端（用机群令牌调 `POST /nodes`、`PATCH /nodes/{id}`）登记。没有 `--node-name` 的节点登记后建议以那个名字重启一次，让所有部分都用上它。
+
+已有记录的节点从不覆盖管理员设置的字段，只补空项：`colo` 为空、节点名本身也不是机场代码（如 `nrt2`）、且探测可信度为高或中时补上 `colo`；IPv4 / IPv6 只在节点自己登记的记录上补空。现有机群的节点都已登记，所以升级后唯一的变化是：`colo` 为空的节点被补上机场代码（错误页和 `/cdn-cgi/fucf-trace` 里的 `colo` 随之从节点名变成机场代码），其余一概不动；不希望这样就用 `--auto-register false`。
+
+滚动升级期间：旧版本节点不认识 `awaiting_probe`，会立即解析到新登记的节点，而且在旧版面板里编辑节点会丢掉 `awaiting_probe` / `auto_registered`。所以在机群全部升级之前，不要启动会自动登记的新节点（新节点加 `--auto-register false`，或手动登记）。
 
 ## 更新时不断连
 

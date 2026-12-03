@@ -57,7 +57,7 @@ pub fn axfr(resolver: &Resolver, buf: &[u8], peer: IpAddr) -> Option<Vec<Vec<u8>
         return Some(vec![message(Vec::new(), rcode::REFUSED)]);
     };
     // the edge as a secondary can give it: every node (the nodes of this process's flags when none is configured)
-    let nodes: Vec<_> = snap.nodes.iter().filter(|n| !n.role.eq_ignore_ascii_case("accelerate")).collect();
+    let nodes: Vec<_> = snap.nodes.iter().filter(|n| !n.role.eq_ignore_ascii_case("accelerate") && !resolver.health.unproven(n)).collect();
     let (v4, v6) = match nodes.is_empty() {
         true => (resolver.edge_v4.clone(), resolver.edge_v6.clone()),
         false => (nodes.iter().filter_map(|n| n.ipv4).collect(), nodes.iter().filter_map(|n| n.ipv6).collect()),

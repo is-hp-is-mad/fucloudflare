@@ -327,6 +327,8 @@ impl Resolver {
             !n.role.eq_ignore_ascii_case("accelerate")
                 || qname.is_some_and(|q| crate::items::accel_host_matches(&n.accel_hosts, q))
         });
+        // a node that added itself is handed out only once the probes have seen it up (crate::detect::register)
+        pool.retain(|n| !self.health.unproven(n));
         if pool.is_empty() {
             return Edges { v4: Vec::new(), v6: Vec::new(), by_location: false, blocked: false };
         }
@@ -392,7 +394,7 @@ impl Resolver {
             }
         }
         let had_traffic_shed = pool.len() < before_limit;
-        let up: Vec<&EdgeNode> = pool.iter().copied().filter(|n| self.health.is_up(&n.name)).collect();
+        let up: Vec<&EdgeNode> = pool.iter().copied().filter(|n| self.health.is_up_node(n)).collect();
         if !up.is_empty() {
             pool = up;
         }
@@ -503,9 +505,9 @@ impl Resolver {
             let known = snap.limited.get(&n.name).copied().unwrap_or_default();
             if n.name == me { known.max(mine) } else { known }
         };
-        let mut nodes: Vec<&EdgeNode> = snap.nodes.iter().filter(|n| !n.role.eq_ignore_ascii_case("accelerate")).collect();
+        let mut nodes: Vec<&EdgeNode> = snap.nodes.iter().filter(|n| !n.role.eq_ignore_ascii_case("accelerate") && !self.health.unproven(n)).collect();
         nodes.sort_by(|a, b| {
-            let rank = |n: &EdgeNode| (state(n) != State::Ok, !self.health.is_up(&n.name));
+            let rank = |n: &EdgeNode| (state(n) != State::Ok, !self.health.is_up_node(n));
             let room = |n: &EdgeNode| n.traffic_limit_gb.filter(|gb| *gb > 0.0).unwrap_or(f64::INFINITY);
             rank(a).cmp(&rank(b)).then(room(b).total_cmp(&room(a))).then(a.name.cmp(&b.name))
         });
@@ -918,6 +920,34 @@ mod tests {
         r.store.delete_steering(&r.store.list_steering()[0].id).unwrap();
         r.store.delete_node(&nodes[0].id).unwrap();
         assert!(r.store.limited_nodes().is_empty());
+    }
+
+    #[test]
+    fn hands_out_a_node_that_added_itself_only_once_the_probes_saw_it_up() {
+        use serde_json::json;
+        let r = setup();
+        r.store.save_node(None, json!({ "name": "us", "ipv4": "203.0.113.1" })).unwrap();
+        let new = r.store.save_node(None, json!({ "name": "iad2", "ipv4": "203.0.113.2", "awaiting_probe": true, "auto_registered": true })).unwrap();
+        let answered = |r: &Resolver| {
+            let m = ask(r, "app.example.com", rtype::A);
+            let which: Vec<&str> = [("us", 1u8), ("iad2", 2)].iter().filter(|(_, last)| contains(&m, &[203, 0, 113, *last])).map(|(n, _)| *n).collect();
+            assert_eq!(m.an as usize, which.len());
+            which.join(" ")
+        };
+        assert_eq!(answered(&r), "us");
+        // not even when every other node is down
+        r.health.set("us", false);
+        assert_eq!(answered(&r), "us", "all down: the nodes that were ever up, not the new one");
+        r.health.set("us", true);
+        // seen up by this node's probes
+        r.health.set("iad2", true);
+        assert_eq!(answered(&r), "us iad2");
+        // and once the mark is cleared, as any node
+        r.store.save_node(Some(&new.id), json!({ "awaiting_probe": false })).unwrap();
+        let fresh = setup();
+        fresh.store.save_node(None, json!({ "name": "us", "ipv4": "203.0.113.1" })).unwrap();
+        fresh.store.save_node(None, json!({ "name": "iad2", "ipv4": "203.0.113.2", "awaiting_probe": false })).unwrap();
+        assert_eq!(answered(&fresh), "us iad2");
     }
 
     #[tokio::test]

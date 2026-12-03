@@ -1936,6 +1936,23 @@ async function viewFleet() {
     }).join("");
     return `<div class="board"><div class="hint" style="margin-bottom:8px">${admin ? "拖拽节点胶囊到下方大洲区域即可分配调度范围；点击 × 移除大洲，点击 ⚙ 快速调整三档流量限流与 53 端口静默策略。" : "当前各节点的大洲调度与限流拓扑（管理员可拖拽编辑）。"}</div><div class="palette">${palette}</div><div class="lanes">${lanes}</div></div>`;
   })();
+  // what the node found out about itself, next to what is configured: "采用" copies one field over
+  const detectedRow = (n, c) => {
+    const d = n.detected;
+    if (!d) return '<span class="hint">未上报（节点版本较旧或尚未完成探测）</span>';
+    const SRC = { flag: "--edge-ip", interface: "网卡", metadata: "云元数据", geoip: "GeoIP 坐标", country: "国家主机场" };
+    const CONF = { high: "高", medium: "中", low: "低" };
+    const src = x => x ? esc(SRC[String(x).split(":")[0]] || x) + (String(x).includes(":") ? `（${esc(String(x).split(":").slice(1).join(":"))}）` : "") : "";
+    const take = (field, differs) => admin && c && differs ? " " + lk("nodeDetectApply", "采用", { node: n.name, field }) : "";
+    const same = '<span class="hint">与配置一致</span>';
+    const parts = [];
+    if (d.colo) parts.push(`位置 <b>${esc(d.colo)}</b><span class="hint">　${[src(d.colo_source), d.confidence && `可信度${esc(CONF[d.confidence] || d.confidence)}`, [d.city, d.country].filter(Boolean).map(esc).join(", "), d.cloud && `${esc(d.cloud)} ${esc(d.region || "")}`].filter(Boolean).join(" · ")}</span>${c && c.colo === d.colo ? " " + same : take("colo", true)}`);
+    if (d.ipv4) parts.push(`IPv4 <span class="mono">${esc(d.ipv4)}</span><span class="hint">　${src(d.ipv4_source)}</span>${c && c.ipv4 === d.ipv4 ? " " + same : take("ipv4", true)}`);
+    if (d.ipv6) parts.push(`IPv6 <span class="mono">${esc(d.ipv6)}</span><span class="hint">　${src(d.ipv6_source)}</span>${c && c.ipv6 === d.ipv6 ? " " + same : take("ipv6", true)}`);
+    if (d.continent) parts.push(`大洲 ${esc(CONT[d.continent] || d.continent)}${c && (c.continents || []).length === 1 && c.continents[0] === d.continent ? " " + same : take("continents", true)}`);
+    if (d.dc_suggestion) parts.push(`dc ${esc(d.dc_suggestion)}${c && c.dc === d.dc_suggestion ? " " + same : take("dc", true)}`);
+    return parts.length ? parts.join("<br>") : '<span class="hint">没有探测到公网地址与位置</span>';
+  };
   const nodeCard = n => {
     const s = n.status || {}, c = n.configured, u = n.traffic || {}, cap = c && (c.traffic_limit_gb || c.traffic_throttle_gb || c.traffic_dns_gb), r = s.releases;
     const off = c && !c.enabled;
@@ -1953,7 +1970,8 @@ async function viewFleet() {
       : ' <span class="tag ok">正常</span>';
     const rows = [
       ["角色", (n.role === "accelerate" ? '<span class="tag warn">加速节点 (accelerate)</span>' : '<span class="tag pri">对等节点 (peer)</span>') + (n.self ? ' <span class="tag ok">本机</span>' : "")],
-      ["地址", c ? `<span class="mono">${esc([c.ipv4, c.ipv6].filter(Boolean).join("　"))}</span>` : '<span class="hint">未登记为边缘节点</span>'],
+      ["地址", c ? `<span class="mono">${esc([c.ipv4, c.ipv6].filter(Boolean).join("　"))}</span>${c.colo ? ` <span class="tag">${esc(c.colo)}</span>` : ""}${c.auto_registered ? ' <span class="tag blue" title="节点用 --auto-register 自行登记">自动登记</span>' : ""}${c.awaiting_probe ? ' <span class="tag warn" title="健康探测确认可达之前不出现在解析结果中">等待首次探测</span>' : ""}` : '<span class="hint">未登记为边缘节点</span>'],
+      ["自动探测", detectedRow(n, c)],
       ["负责大洲", c ? (c.continents.length ? chips(c.continents.map(x => CONT[x] || x)) : '<span class="hint">仅作兜底</span>') + (c.enabled ? "" : ' <span class="tag bad">已停用</span>') : "—"],
       ["分档限流", c ? (tiers.length ? `${chips(tiers)}<span class="hint">　${period}</span>` : '<span class="hint">未设置</span>') : "—"],
       ["本周期流量", u.used_bytes !== undefined ? (cap ? meter(u.used_bytes, cap * 1e9) : bytes(u.used_bytes) + '<span class="hint">　未设上限</span>') + limitTag : "—"],
@@ -2555,8 +2573,9 @@ const A = {
     if (!(await confirmBox("移除 DKIM 密钥？", "转发出去的信将不再带这个域名的签名；DNS 里的公钥记录需要另行删除。", "移除"))) return;
     await api("PATCH", `/zones/${S.zone}/email`, { dkim_selector: null }); toast("已移除"); render();
   },
-  nodeEdit: d => openForm(d.id ? "编辑节点" : "添加节点", [
+  nodeEdit: d => { openForm(d.id ? "编辑节点" : "添加节点", [
     { k: "name", label: "名称", hint: "小写字母、数字、-" }, { k: "colo", label: "位置代号（机场三字码，如 NRT、CMH）", opt: 1, hint: "显示在报错页与 fucf-trace 的 colo；同一地点的多台机器用相同代号、不同 dc 区分（fl 以 dc 开头）" }, { k: "dc", label: "同地点机器编号（dc）", type: "number", min: 1, opt: 1 }, { k: "ipv4", label: "IPv4", opt: 1 }, { k: "ipv6", label: "IPv6", opt: 1 },
+    { type: "html", html: '<button type="button" class="lk" id="nodeLocate">按 IP 识别位置</button> <small id="nodeLocateHint">填好 IP 后自动按 GeoIP 填写位置代号、dc 与大洲（只填空着的项）</small>' },
     { k: "role", label: "节点角色", type: "select", def: "peer", options: [["peer", "Peer (完整控制面)"], ["accelerate", "Accelerate (纯加速节点)"]] },
     { k: "accel_hosts", label: "Accelerate 允许域名（逗号分隔，支持 *.domain）", type: "list" },
     { k: "continents", label: "负责的大洲", type: "multi", options: Object.entries(CONT) },
@@ -2570,7 +2589,35 @@ const A = {
     { k: "traffic_throttle_gb", label: "开始限速阈值（GB）", type: "number", step: "any", opt: 1 },
     { k: "rate_limit_mbps", label: "限速上限（Mbps）", type: "number", step: "any", opt: 1 },
     { k: "traffic_limit_gb", label: "第三档：停止服务阈值（GB）", type: "number", step: "any", opt: 1 },
-  ], d.id ? byId("nodes", d.id) : (d.name ? { name: d.name } : {}), v => api(d.id ? "PUT" : "POST", "/nodes" + (d.id ? "/" + d.id : ""), v)),
+  ], d.id ? byId("nodes", d.id) : (d.name ? { name: d.name } : {}), v => api(d.id ? "PUT" : "POST", "/nodes" + (d.id ? "/" + d.id : ""), v));
+    // the add-node dialog: where the typed address is, by GeoIP, fills what is still empty
+    const form = document.querySelector("#modal form"), hint = document.getElementById("nodeLocateHint");
+    if (!form || !hint) return;
+    const field = k => form.querySelector(`[name="${k}"]`);
+    let last = "";
+    const locate = async force => {
+      const ip = (field("ipv4").value || field("ipv6").value).trim();
+      if (!ip || (ip === last && !force)) return;
+      last = ip;
+      try {
+        const r = await api("POST", "/fleet/locate", { ip });
+        if (!r.colo) { hint.textContent = r.geoip ? "GeoIP 不知道这个地址在哪里" : "本节点没有加载 GeoIP 数据库（--geoip-db）"; return; }
+        if (!field("colo").value) field("colo").value = r.colo;
+        if (!field("dc").value && r.dc_suggestion) field("dc").value = r.dc_suggestion;
+        const conts = [...form.querySelectorAll('[name="continents"]')];
+        if (!conts.some(e => e.checked)) for (const e of conts) e.checked = (r.continents || []).includes(e.value);
+        hint.textContent = `${r.colo}${r.airport && r.airport.city ? "（" + r.airport.city + "）" : ""} · ${[r.city, r.country].filter(Boolean).join(", ")} · 可信度 ${({ medium: "中", low: "低" })[r.confidence] || r.confidence || "—"}${r.used_by ? ` · 注意：这个地址已属于节点 ${r.used_by}` : ""}`;
+      } catch (ex) { hint.textContent = ex.message; }
+    };
+    for (const k of ["ipv4", "ipv6"]) field(k).addEventListener("change", () => locate(false));
+    document.getElementById("nodeLocate").onclick = () => locate(true);
+  },
+  nodeDetectApply: async d => {
+    const what = { colo: "位置代号", ipv4: "IPv4", ipv6: "IPv6", continents: "负责的大洲", dc: "dc 编号" }[d.field] || d.field;
+    if (!(await confirmBox(`采用 ${d.node} 探测到的${what}？`, "将用节点最近一次自动探测的结果覆盖当前配置的这一项。", "采用", false))) return;
+    await api("POST", `/fleet/${encodeURIComponent(d.node)}/detect/apply`, { fields: [d.field] });
+    toast("已采用"); render();
+  },
   nodeDel: d => del("/nodes/" + d.id, "这个节点"),
   nodeContRm: async d => {
     const n = byId("nodes", d.id); if (!n.id) return;

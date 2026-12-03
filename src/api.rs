@@ -112,6 +112,9 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/audit", get(audit))
         .route("/fleet", get(fleet_overview))
         .route("/fleet/{node}/actions", post(fleet_action))
+        .route("/fleet/{node}/detect/apply", post(fleet_detect_apply))
+        .route("/fleet/airports", get(fleet_airports))
+        .route("/fleet/locate", post(fleet_locate))
         .route("/user", get(user_details))
         .route("/user/tokens", get(list_tokens).post(create_token))
         .route("/user/tokens/verify", get(verify_token))
@@ -133,6 +136,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/system", get(system))
         .route("/backup", get(get_backup))
         .route("/replication/state", get(replication_state))
+        .route("/replication/whoami", get(replication_whoami))
         .route("/replication/report", post(replication_report).layer(axum::extract::DefaultBodyLimit::max(32 << 20)))
         .route(
             "/replication/sync",
@@ -1243,7 +1247,7 @@ async fn fleet_overview(State(st): St) -> ApiResult {
                 "self": own,
                 "role": node_role,
                 "configured": configured.iter().find(|n| n.name == *name),
-                "healthy": st.health.is_up(name),
+                "healthy": configured.iter().find(|n| n.name == *name).map_or_else(|| st.health.is_up(name), |n| st.health.is_up_node(n)),
                 "online": own || peer.as_ref().is_some_and(|p| p["online"] == true),
                 "in_sync": own || peer.as_ref().is_some_and(|p| p["in_sync"] == true),
                 "config_version": if own { json!(version) } else { peer.as_ref().map(|p| p["version"].clone()).unwrap_or(Value::Null) },
@@ -1253,6 +1257,7 @@ async fn fleet_overview(State(st): St) -> ApiResult {
                 "takes_releases": if own { st.info.updater.enabled() } else { !exe.is_empty() },
                 "on_release": target.as_ref().is_some_and(|(_, sha)| *sha == exe),
                 "traffic": usage,
+                "detected": crate::detect::summary(&status),
                 "status": status,
             })
         })
@@ -1307,6 +1312,128 @@ async fn fleet_action(State(st): St, axum::Extension(who): Who, axum::Extension(
     })
     .await;
     ok(json!({ "node": node, "action": b.action, "message": said }))
+}
+
+#[derive(Deserialize)]
+struct DetectApplyBody {
+    fields: Vec<String>,
+}
+
+/// What `POST /fleet/{node}/detect/apply` may copy from a node's detection.
+const DETECT_FIELDS: [&str; 5] = ["colo", "ipv4", "ipv6", "continents", "dc"];
+
+/// Overwrite the chosen fields of a node's record with what the node last
+/// detected about itself (see crate::detect): the administrator's explicit
+/// choice, field by field.
+async fn fleet_detect_apply(State(st): St, axum::Extension(who): Who, axum::Extension(from): Caller, Path(node): Path<String>, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let b: DetectApplyBody = body(&bytes)?;
+    if b.fields.is_empty() || b.fields.len() > DETECT_FIELDS.len() {
+        return Err(bad(format!("fields: name one or more of {}", DETECT_FIELDS.join(", "))));
+    }
+    if let Some(f) = b.fields.iter().find(|f| !DETECT_FIELDS.contains(&f.as_str())) {
+        return Err(bad(format!("'{f}' cannot be taken from the detection (use {})", DETECT_FIELDS.join(", "))));
+    }
+    let nodes = st.store.list_nodes();
+    let record = nodes.iter().find(|n| n.name == node).ok_or(StoreError::NotFound)?;
+    let status = if node == st.node() {
+        st.info.status_async().await
+    } else {
+        st.fleet.status(&node, &st.store.version()).map(|p| p["status"].clone()).unwrap_or(Value::Null)
+    };
+    // what a node says of itself is checked as anything else that comes from outside
+    let det = serde_json::from_value::<crate::detect::Detection>(status["detected"].clone()).ok().filter(|_| status["detected"].is_object());
+    let Some(det) = det else {
+        return Err(ApiError(StatusCode::CONFLICT, 1006, format!("{node} has not reported what it detected (yet)")));
+    };
+    let missing = |field: &str| ApiError(StatusCode::CONFLICT, 1006, format!("{node} detected no usable {field}"));
+    let taken_by_other = |ip: std::net::IpAddr| nodes.iter().find(|n| n.id != record.id && (n.ipv4.map(Into::into) == Some(ip) || n.ipv6.map(Into::into) == Some(ip)));
+    let mut patch = serde_json::Map::new();
+    for field in &b.fields {
+        let value = match field.as_str() {
+            "colo" => json!(det.colo.as_deref().and_then(crate::detect::airports::by_code).ok_or_else(|| missing("colo"))?.iata),
+            "ipv4" | "ipv6" => {
+                let ip = if field == "ipv4" { det.ipv4.map(std::net::IpAddr::V4) } else { det.ipv6.map(std::net::IpAddr::V6) };
+                let ip = ip.filter(|ip| crate::detect::is_public(*ip)).ok_or_else(|| missing(field))?;
+                if let Some(other) = taken_by_other(ip) {
+                    return Err(ApiError(StatusCode::CONFLICT, 1006, format!("{ip} is {}'s address", other.name)));
+                }
+                json!(ip)
+            }
+            "continents" => json!([det.continent.as_deref().filter(|c| crate::geo::CONTINENTS.contains(c)).ok_or_else(|| missing("continent"))?]),
+            _ => json!(det.dc_suggestion.filter(|d| (1..=999).contains(d)).ok_or_else(|| missing("dc"))?),
+        };
+        patch.insert(field.clone(), value);
+    }
+    let patch = Value::Object(patch);
+    let saved = st.store.save_node_async(Some(&record.id), patch.clone()).await?;
+    if let Some(sync) = &st.sync {
+        sync.wake_push();
+    }
+    let note_text = format!("{node}: {patch}");
+    let _ = accounts_blocking(&st, move |accounts| {
+        accounts.note(&who, "node.detect_apply", note_text, &from);
+        Ok(())
+    })
+    .await;
+    ok(json!({ "node": saved, "applied": patch }))
+}
+
+/// `GET /fleet/airports?code=NRT` (one airport) or `?lat=..&lon=..` (the
+/// airport a place would be named after, and the nearest few).
+async fn fleet_airports(Query(q): Params) -> ApiResult {
+    use crate::detect::airports;
+    if let Some(code) = q.get("code") {
+        let a = airports::by_code(code).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, 1003, format!("no airport with IATA code '{}'", code.chars().take(8).collect::<String>())))?;
+        return ok(json!(a));
+    }
+    let coord = |key: &str| q.get(key).and_then(|v| v.trim().parse::<f64>().ok());
+    let (Some(lat), Some(lon)) = (coord("lat"), coord("lon")) else {
+        return Err(bad("give code=<IATA>, or lat=<degrees>&lon=<degrees>"));
+    };
+    let near = airports::nearest(lat, lon).ok_or_else(|| bad("lat must be within -90..90 and lon within -180..180"))?;
+    let nearby: Vec<Value> = airports::nearest_list(lat, lon, 5).into_iter().map(|(a, km)| json!({ "airport": a, "km": km.round() })).collect();
+    ok(json!({ "airport": near.airport, "km": near.km.round(), "close": near.close, "nearby": nearby }))
+}
+
+#[derive(Deserialize)]
+struct LocateBody {
+    ip: String,
+}
+
+/// `POST /fleet/locate {"ip": ".."}`: where GeoIP puts an address and the
+/// airport that place is named after, as a new node there would be (the
+/// panel's add-node dialog).
+async fn fleet_locate(State(st): St, bytes: Bytes) -> ApiResult {
+    let b: LocateBody = body(&bytes)?;
+    let ip = b.ip.trim().parse::<std::net::IpAddr>().map_err(|_| bad("ip: not an IP address"))?.to_canonical();
+    if !crate::detect::is_public(ip) {
+        return Err(bad(format!("{ip} is not a public address")));
+    }
+    let geo = st.edge.geo.get();
+    let place = geo.and_then(|g| crate::detect::place_of(g, ip));
+    let located = crate::detect::locate(None, place.as_ref());
+    let nodes = st.store.list_nodes();
+    let dc = located.colo.as_deref().map(|colo| crate::detect::register::dc_for(&nodes, None, colo, None));
+    ok(json!({
+        "ip": ip,
+        "geoip": geo.is_some_and(|g| g.has_country_db()),
+        "latitude": place.as_ref().filter(|p| p.city.is_some()).map(|p| p.latitude),
+        "longitude": place.as_ref().filter(|p| p.city.is_some()).map(|p| p.longitude),
+        "accuracy_km": place.as_ref().and_then(|p| p.accuracy_km),
+        "city": located.city,
+        "country": located.country,
+        "continent": located.continent,
+        "continents": located.continent.iter().collect::<Vec<_>>(),
+        "colo": located.colo,
+        "colo_source": located.source,
+        "confidence": located.confidence,
+        "airport": located.colo.as_deref().and_then(crate::detect::airports::by_code),
+        "dc_suggestion": dc,
+        "used_by": nodes.iter().find(|n| n.ipv4.map(Into::into) == Some(ip) || n.ipv6.map(Into::into) == Some(ip)).map(|n| &n.name),
+    }))
 }
 
 async fn verify_token(State(st): St, axum::Extension(who): Who) -> ApiResult {
@@ -3606,6 +3733,16 @@ fn record_peer_query(st: &ApiState, q: &HashMap<String, String>) {
     }
 }
 
+/// `GET /replication/whoami`: the address this request came from, as this
+/// node sees it. Nodes behind NAT learn their public addresses so (see
+/// crate::detect); only for the fleet token.
+async fn replication_whoami(axum::Extension(who): Who, axum::Extension(from): Caller) -> ApiResult {
+    if who.via != Via::System {
+        return Err(ApiError(StatusCode::FORBIDDEN, 9109, "only the fleet's token may ask this".into()));
+    }
+    ok(json!({ "ip": from.ip.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical()) }))
+}
+
 /// Legacy state endpoint (compat for older tools/replicas).
 async fn replication_state(State(st): St, Query(q): Params) -> ApiResult {
     let version = st.store.version();
@@ -3949,7 +4086,7 @@ async fn list_nodes(State(st): St) -> ApiResult {
     let (me, version, accel) = (st.node(), st.store.version(), st.role.is_accelerate());
     let nodes = list.iter().map(|n| {
         let mut v = serde_json::to_value(n).unwrap_or_default();
-        v["healthy"] = json!(st.health.is_up(&n.name));
+        v["healthy"] = json!(st.health.is_up_node(n));
         v["self"] = json!(n.name == me);
         v["replica"] = if accel || n.name == me { Value::Null } else { st.fleet.status(&n.name, &version).unwrap_or(Value::Null) };
         let usage = if n.name == me { Some(st.limits.usage()) } else { st.fleet.usage(&n.name) };
@@ -4324,6 +4461,7 @@ pub(crate) mod tests {
             gfw,
             updater,
             front: None,
+            detected: Arc::default(),
         });
         Arc::new(ApiState {
             reports: Arc::new(crate::reports::Reports::new(stats.clone(), waf.clone(), fleet.clone(), edge.rtt.clone(), edge.page_shield.clone(), || "au".to_string())),
@@ -8675,6 +8813,253 @@ pub(crate) mod tests {
             }
             eprintln!("{path}: {:?} per request", t.elapsed() / 5);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A node's own detection, as crate::detect leaves it for the status report.
+    fn detection(ipv4: &str, colo: &str) -> crate::detect::Detection {
+        crate::detect::Detection {
+            ipv4: Some(ipv4.parse().unwrap()),
+            ipv4_source: Some("metadata:aws".into()),
+            ipv6: Some("2606:4700:4700::1111".parse().unwrap()),
+            ipv6_source: Some("peer:peer.example.com".into()),
+            colo: Some(colo.into()),
+            colo_source: Some("metadata".into()),
+            confidence: Some("high".into()),
+            city: Some("Tokyo".into()),
+            country: Some("JP".into()),
+            continent: Some("AS".into()),
+            dc_suggestion: Some(2),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn whoami_answers_only_the_fleet_token() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-whoami-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let admin = match st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let path = "/client/v4/replication/whoami";
+        // the edge puts the connecting address in X-Forwarded-For (crate::edge)
+        let (sc, _, b) = call_raw(&mut app, "GET", path, vec![("authorization", "Bearer test-token"), ("x-forwarded-for", "198.51.100.7")], vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["ip"].clone()), (StatusCode::OK, json!("198.51.100.7")));
+        let (sc, _, b) = call_raw(&mut app, "GET", path, vec![("authorization", "Bearer test-token"), ("x-forwarded-for", "::ffff:198.51.100.8")], vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["ip"].clone()), (StatusCode::OK, json!("198.51.100.8")), "an IPv4-mapped address is IPv4");
+        let (sc, _, b) = call_raw(&mut app, "GET", path, vec![("authorization", "Bearer test-token")], vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["ip"].clone()), (StatusCode::OK, Value::Null), "reached without the edge: nothing to say");
+        // nobody else
+        let (sc, _, _) = call_raw(&mut app, "GET", path, vec![("x-forwarded-for", "198.51.100.7")], vec![]).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
+        let (sc, _, _) = call_raw(&mut app, "GET", path, vec![("authorization", "Bearer not-the-token")], vec![]).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
+        let (sc, _, _) = call_raw(&mut app, "GET", path, vec![("authorization", admin.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "an administrator's session is not the fleet token");
+        let spec = json!({ "name": "fleet", "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" }, "permission_groups": [{ "name": "Fleet Write" }] }] });
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", vec![("authorization", admin.as_str()), ("content-type", "application/json")], spec.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let fleet_write = format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap());
+        let (sc, _, _) = call_raw(&mut app, "GET", path, vec![("authorization", fleet_write.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "nor is an API token, whatever it may do");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn applies_detected_fields_only_when_asked_and_checks_them() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-detect-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let au = st.store.save_node(None, json!({ "name": "au", "ipv4": "198.51.100.1", "continents": ["OC"] })).unwrap();
+        st.store.save_node(None, json!({ "name": "eu", "ipv4": "9.9.9.9" })).unwrap();
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let base = "/client/v4/fleet/au/detect/apply";
+
+        // nothing detected yet
+        let (sc, b) = call(&mut app, "POST", base, br#"{"fields": ["colo"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        st.info.detected.set(detection("1.0.0.1", "NRT"));
+        // /fleet shows it next to the configuration, which is unchanged
+        let (sc, b) = call(&mut app, "GET", "/client/v4/fleet", vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let me = json_of(&b)["result"]["nodes"].as_array().unwrap().iter().find(|n| n["name"] == "au").unwrap().clone();
+        assert_eq!((me["detected"]["colo"].clone(), me["detected"]["ipv4"].clone(), me["detected"]["dc_suggestion"].clone()), (json!("NRT"), json!("1.0.0.1"), json!(2)));
+        assert!(me["configured"]["colo"].is_null());
+
+        // refused: no fields, unknown fields, a body that is not one, a node that is not configured
+        for bad in [&br#"{"fields": []}"#[..], br#"{"fields": ["name"]}"#, br#"{"fields": ["colo", "enabled"]}"#, br#"{"fields": "colo"}"#, b"[]", b"nope"] {
+            let (sc, _) = call(&mut app, "POST", base, bad.to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(bad));
+        }
+        let (sc, _) = call(&mut app, "POST", "/client/v4/fleet/nowhere/detect/apply", br#"{"fields": ["colo"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        // a peer that never reported: nothing to take
+        let (sc, _) = call(&mut app, "POST", "/client/v4/fleet/eu/detect/apply", br#"{"fields": ["colo"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        assert_eq!(st.store.list_nodes().iter().find(|n| n.name == "au").unwrap().modified_on, au.modified_on, "nothing written");
+
+        // the chosen fields, and only those
+        let (sc, b) = call(&mut app, "POST", base, br#"{"fields": ["colo", "dc", "continents"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["result"]["applied"], json!({ "colo": "NRT", "dc": 2, "continents": ["AS"] }));
+        let saved = st.store.list_nodes().into_iter().find(|n| n.name == "au").unwrap();
+        assert_eq!((saved.colo.as_deref(), saved.dc, saved.continents.clone(), saved.ipv4), (Some("NRT"), Some(2), vec!["AS".to_string()], Some("198.51.100.1".parse().unwrap())));
+        let (sc, _) = call(&mut app, "POST", base, br#"{"fields": ["ipv4", "ipv6"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let saved = st.store.list_nodes().into_iter().find(|n| n.name == "au").unwrap();
+        assert_eq!((saved.ipv4, saved.ipv6), (Some("1.0.0.1".parse().unwrap()), Some("2606:4700:4700::1111".parse().unwrap())));
+
+        // what a node says is checked: another node's address, a private address, a colo that is no airport
+        st.info.detected.set(detection("9.9.9.9", "NRT"));
+        let (sc, b) = call(&mut app, "POST", base, br#"{"fields": ["ipv4"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        assert!(String::from_utf8_lossy(&b).contains("eu"));
+        st.info.detected.set(detection("10.0.0.5", "ZZZ"));
+        for field in ["ipv4", "colo"] {
+            let (sc, _) = call(&mut app, "POST", base, json!({ "fields": [field] }).to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::CONFLICT, "{field}");
+        }
+        let saved_after = st.store.list_nodes().into_iter().find(|n| n.name == "au").unwrap();
+        assert_eq!((saved_after.ipv4, saved_after.colo), (saved.ipv4, saved.colo.clone()), "a refused change changes nothing");
+
+        // a viewer, or a Fleet Read token, may not
+        st.accounts.create_user("viewer@example.com", Role::Viewer, Some("strong-pass-123"), "viewer@example.com", &Client::default()).unwrap();
+        let viewer = match st.accounts.login("viewer@example.com", "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let (sc, _, _) = call_raw(&mut app, "POST", base, vec![("authorization", viewer.as_str()), ("content-type", "application/json")], br#"{"fields": ["colo"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+        let (sc, _, _) = call_raw(&mut app, "POST", base, vec![("content-type", "application/json")], br#"{"fields": ["colo"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
+
+        // an accelerate node writes no configuration
+        let dir2 = std::env::temp_dir().join(format!("fucf-api-detect-acc-{}", uuid::Uuid::new_v4().simple()));
+        let acc = make_test_state(&dir2, crate::sync::NodeRole::Accelerate);
+        acc.store.save_node(None, json!({ "name": "au", "ipv4": "198.51.100.1" })).unwrap();
+        acc.info.detected.set(detection("1.0.0.1", "NRT"));
+        let mut acc_app = router(acc.clone());
+        let (sc, _) = call(&mut acc_app, "POST", base, br#"{"fields": ["colo"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        assert!(acc.store.list_nodes()[0].colo.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[tokio::test]
+    async fn looks_up_airports_and_addresses_for_the_add_node_dialog() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-airports-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.store.save_node(None, json!({ "name": "sin1", "ipv4": "1.0.0.1", "colo": "SIN" })).unwrap();
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+
+        let (sc, b) = call(&mut app, "GET", "/client/v4/fleet/airports?code=nrt", vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["iata"].clone(), json_of(&b)["result"]["country"].clone()), (StatusCode::OK, json!("NRT"), json!("JP")));
+        let (sc, _) = call(&mut app, "GET", "/client/v4/fleet/airports?code=ZZZ", vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        let (sc, b) = call(&mut app, "GET", "/client/v4/fleet/airports?lat=59.33&lon=18.07", vec![]).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((sc, r["airport"]["iata"].clone(), r["close"].clone(), r["nearby"].as_array().unwrap().len()), (StatusCode::OK, json!("ARN"), json!(true), 5));
+        for bad in ["", "?lat=91&lon=0", "?lat=1", "?lat=x&lon=y", "?lat=NaN&lon=0", "?lat=0&lon=inf"] {
+            let (sc, _) = call(&mut app, "GET", &format!("/client/v4/fleet/airports{bad}"), vec![]).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        // no GeoIP database: an answer without a place, not a failure
+        let (sc, b) = call(&mut app, "POST", "/client/v4/fleet/locate", br#"{"ip": "1.0.0.1"}"#.to_vec()).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((sc, r["geoip"].clone(), r["colo"].clone()), (StatusCode::OK, json!(false), Value::Null));
+        // with one
+        let mut geo = crate::geo::Geo::default();
+        let singapore = crate::geo::Place { latitude: 1.29, longitude: 103.85, accuracy_km: Some(5), city: Some("Singapore".into()), country: Some("SG".into()), continent: Some("AS".into()) };
+        geo.fixed_places.insert("1.0.0.1".parse().unwrap(), singapore);
+        geo.fixed.insert("8.8.8.8".parse().unwrap(), crate::geo::Location { country: Some("SE".into()), continent: Some("EU".into()), ..Default::default() });
+        let _ = st.edge.geo.set(Arc::new(geo));
+        let (sc, b) = call(&mut app, "POST", "/client/v4/fleet/locate", br#"{"ip": " 1.0.0.1 "}"#.to_vec()).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!(sc, StatusCode::OK, "{r}");
+        assert_eq!((r["colo"].clone(), r["continents"].clone(), r["dc_suggestion"].clone(), r["confidence"].clone()), (json!("SIN"), json!(["AS"]), json!(2), json!("medium")));
+        assert_eq!((r["city"].clone(), r["country"].clone(), r["airport"]["iata"].clone()), (json!("Singapore"), json!("SG"), json!("SIN")));
+        assert_eq!(r["used_by"], json!("sin1"), "the address of a configured node says so");
+        // a country alone: its main airport, with little confidence
+        let (_, b) = call(&mut app, "POST", "/client/v4/fleet/locate", br#"{"ip": "8.8.8.8"}"#.to_vec()).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((r["colo"].clone(), r["colo_source"].clone(), r["confidence"].clone(), r["latitude"].clone()), (json!("ARN"), json!("country"), json!("low"), Value::Null));
+        for bad in [&br#"{"ip": "10.0.0.1"}"#[..], br#"{"ip": "198.51.100.1"}"#, br#"{"ip": "127.0.0.1"}"#, br#"{"ip": "fe80::1"}"#, br#"{"ip": "100.64.1.1"}"#, br#"{"ip": "example.com"}"#, br#"{"ip": 1}"#, b"{}"] {
+            let (sc, _) = call(&mut app, "POST", "/client/v4/fleet/locate", bad.to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(bad));
+        }
+        let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/fleet/airports?code=NRT", vec![], vec![]).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An accelerate node keeps no configuration: it adds itself through a
+    /// peer with the fleet token, and learns its address from the peers.
+    #[tokio::test]
+    async fn an_accelerate_node_registers_through_a_peer() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-reg-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("peer")).unwrap();
+        std::fs::create_dir_all(dir.join("acc")).unwrap();
+        let peer = make_test_state(&dir.join("peer"), crate::sync::NodeRole::Peer);
+        peer.store.save_node(None, json!({ "name": "us", "ipv4": "198.51.100.1", "colo": "IAD" })).unwrap();
+        // the edge in front of the API names the connecting address; here, one stand-in for it
+        let app = router(peer.clone()).layer(axum::middleware::from_fn(|mut req: Request, next: Next| async move {
+            req.headers_mut().insert("x-forwarded-for", header::HeaderValue::from_static("192.0.2.55"));
+            next.run(req).await
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let acc = make_test_state(&dir.join("acc"), crate::sync::NodeRole::Accelerate);
+        let make_sync = |token: &str| {
+            crate::sync::PeerSync::new(
+                crate::sync::NodeRole::Accelerate,
+                vec![crate::edge::upstream::Target::from_url(&format!("http://{addr}")).unwrap()],
+                acc.edge.clone(),
+                acc.store.clone(),
+                acc.accounts.clone(),
+                acc.fleet.clone(),
+                acc.store.clock(),
+                token.to_string(),
+                vec![],
+                None,
+                acc.info.updater.clone(),
+                acc.info.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            )
+        };
+        let sync = make_sync("test-token");
+        // the peers' word on its address: only the family it asked over
+        assert_eq!(sync.echo_addresses().await, vec![("192.0.2.55".parse().unwrap(), "127.0.0.1".to_string())]);
+        assert!(make_sync("wrong-token").echo_addresses().await.is_empty(), "without the fleet token the peer says nothing");
+
+        let cfg = crate::detect::Config {
+            edge_ips: vec![],
+            node_name: None,
+            role: crate::sync::NodeRole::Accelerate,
+            auto_register: true,
+            metadata: crate::detect::cloud::METADATA_ADDR,
+        };
+        let det = crate::detect::Detection { ipv4: Some("1.0.0.1".parse().unwrap()), colo: Some("IAD".into()), confidence: Some("high".into()), continent: Some("NA".into()), ..Default::default() };
+        // what the accelerate node knows of the fleet: what it pulled from its peers
+        acc.store.save_node(None, json!({ "name": "us", "ipv4": "198.51.100.1", "colo": "IAD" })).unwrap();
+        let said = crate::detect::register::run_once(&cfg, &acc.store, &sync, &det).await;
+        assert!(said.is_some_and(|s| s.contains("iad2")));
+        let added = peer.store.list_nodes().into_iter().find(|n| n.name == "iad2").expect("written on the peer");
+        assert_eq!((added.role.as_str(), added.dc, added.awaiting_probe, added.auto_registered), ("accelerate", Some(2), true, true));
+        assert_eq!(added.ipv4, Some("1.0.0.1".parse().unwrap()));
+        assert!(!acc.store.list_nodes().iter().any(|n| n.name == "iad2"), "nothing written on the accelerate node itself");
+        // a fleet token the peer does not know: nothing written
+        let other = crate::detect::Detection { ipv4: Some("1.1.1.1".parse().unwrap()), ..det };
+        assert!(crate::detect::register::run_once(&cfg, &acc.store, &make_sync("wrong-token"), &other).await.is_none());
+        assert_eq!(peer.store.list_nodes().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

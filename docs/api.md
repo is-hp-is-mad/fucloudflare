@@ -3088,11 +3088,16 @@ settings (`Zone Settings Write`).
 GET    /system                            this node: role, build, configuration version, name servers, the peers' sync state
 GET    /fleet                             every node in detail (what it runs, its traffic, its sync and release state)
 POST   /fleet/{node}/actions              {"action": "restart|purge_cache"}: this node at once, a peer when it next gets in touch
+POST   /fleet/{node}/detect/apply         {"fields": ["colo", "ipv4", "ipv6", "continents", "dc"]}: overwrite those fields of
+                                           the node's record with what it last detected (admins)
+GET    /fleet/airports?code=NRT           one airport of the embedded table
+GET    /fleet/airports?lat=..&lon=..      the airport a place is named after, and the five nearest
+POST   /fleet/locate                      {"ip": "..."}: GeoIP place of a public address and the airport it is named after
 GET    /nodes
 POST   /nodes                             {"name", "ipv4", "ipv6", "continents", "enabled", "traffic_dns_gb", "traffic_throttle_gb",
                                            "traffic_limit_gb", "traffic_period": "month|day", "traffic_reset_day", "rate_limit_mbps",
                                            "dns_offload_mode": "drop|linear", "dns_silent_on_limit", "dc", "colo",
-                                           "role": "peer|accelerate", "accel_hosts"}
+                                           "role": "peer|accelerate", "accel_hosts", "auto_registered", "awaiting_probe"}
 GET    /nodes/{id}  PUT  PATCH  DELETE
 GET    /steering
 POST   /steering                          {"name", "priority", "countries", "regions", "continents", "asns", "as_orgs",
@@ -3123,6 +3128,75 @@ curl -s -X POST $BASE/nodes -H "Authorization: Bearer $TOKEN" -d '{
   "traffic_dns_gb": 1000, "traffic_throttle_gb": 1250, "traffic_limit_gb": 1400, "rate_limit_mbps": 10
 }'
 ```
+
+#### Where a node is: detection and auto-registration
+
+Every node finds out about itself, at start and then every hour: its public IPv4 and IPv6 address
+and the airport its location is named after (`colo`). `GET /fleet` shows it per node as
+`detected` (also inside `status.detected`, what the node reports), `null` while a node has not
+reported it (an older build):
+
+```json
+"detected": {
+  "ipv4": "203.0.113.7", "ipv4_source": "metadata:aws",
+  "ipv6": "2001:db8::7",  "ipv6_source": "peer:peer.example.com",
+  "colo": "KUL", "colo_source": "metadata", "confidence": "high",
+  "city": "Kuala Lumpur", "country": "MY", "continent": "AS",
+  "cloud": "aws", "region": "ap-southeast-5",
+  "dc_suggestion": 2, "detected_at": "2026-12-02T10:00:00Z"
+}
+```
+
+Addresses, first found wins per family: `flag` (`--edge-ip`, as given), `interface` (a global
+unicast address of a local interface), `metadata:<cloud>` (the cloud's instance metadata service:
+AWS EC2 and Lightsail with IMDSv2, GCP, Azure, Oracle, DigitalOcean, Vultr, Hetzner; plain HTTP to
+169.254.169.254, 500 ms per request, no redirects followed), `peer:<host>` (what a peer sees the
+node's request come from, `GET /replication/whoami`, asked over IPv4 and IPv6 apart). Private,
+loopback, link-local, ULA, CGNAT (100.64/10), documentation, benchmarking, 6to4, Teredo and other
+reserved addresses never count as public.
+
+`colo`, first found wins: `metadata` (the cloud region through a table, e.g. `ap-southeast-5` →
+`KUL`; confidence `high`), `geoip` (the airport nearest to the GeoIP City coordinates of the public
+address: a country's main airport within 150 km, else the nearest large airport within 150 km,
+else the nearest medium one within 100 km, else the nearest large airport anywhere; confidence
+`medium`, `low` when that last step was needed), `country` (the country's main airport; `low`).
+The table holds the airports with an IATA code and scheduled service that OurAirports (public
+domain) calls large or medium (`scripts/gen_airports.py` makes it). `dc_suggestion` is the trailing
+digits of the node's name, else the lowest `dc` no other node with that colo uses.
+
+`POST /fleet/{node}/detect/apply` copies chosen fields from the node's latest detection into its
+record (`colo`, `ipv4`, `ipv6`, `continents` = `[continent]`, `dc` = `dc_suggestion`). Errors: 400
+for an empty or unknown field list, 404 for a node that has no record, 409 when the node has not
+reported a detection or detected nothing usable for a field (no value, a non-public address, a
+colo that is no airport of the table), or when the address is another node's; 409 on an
+accelerate node, which writes no configuration. The answer is `{"node": <the record>, "applied":
+{...}}`.
+
+```sh
+curl -s -X POST $BASE/fleet/us2/detect/apply -H "Authorization: Bearer $TOKEN" -d '{"fields": ["colo"]}'
+curl -s "$BASE/fleet/airports?lat=1.29&lon=103.85" -H "Authorization: Bearer $TOKEN"
+# {"airport": {"iata": "SIN", ...}, "km": 18, "close": true, "nearby": [{"airport": {...}, "km": 18}, ...]}
+curl -s -X POST $BASE/fleet/locate -H "Authorization: Bearer $TOKEN" -d '{"ip": "203.0.113.7"}'
+# {"ip", "geoip": true|false, "latitude", "longitude", "accuracy_km", "city", "country", "continent",
+#  "continents": ["AS"], "colo", "colo_source", "confidence", "airport", "dc_suggestion", "used_by"}
+```
+
+`/fleet/locate` refuses (400) an address that is not public; without a GeoIP database (or one
+that does not know the address) it answers with `geoip: false` or `colo: null` rather than an
+error. `used_by` names a node that already has the address.
+
+With `--auto-register` (`FUCF_AUTO_REGISTER`, default `true`; `false` turns it off) and `--peers`,
+a node that no record matches (by `--node-name`, `--edge-ip` or a detected address) adds one once it
+has heard from a peer, but never as the first node of a fleet: `name` = `--node-name`, else
+`<colo><dc>` (`iad2`), `ipv4`/`ipv6` as detected, `colo`, `dc`, `continents` = the continent of
+its country, `role` = `accelerate` on an accelerate node, `auto_registered: true`, `awaiting_probe:
+true`. A record with `awaiting_probe` is not handed out in DNS answers (nor in zone transfers, nor
+as a decoy target) until the health probes of the answering node have seen it up; the first peer
+whose probes see it up twice clears the mark. An accelerate node writes through a peer
+(`POST /nodes`, `PATCH /nodes/{id}` with the fleet token). A node that has a record only fills empty
+fields: `colo` when it is `null`, the name does not already spell an airport code (`nrt2`) and the
+confidence is `high` or `medium`; `ipv4`/`ipv6` when empty, only on a record it added itself.
+Nothing set by an administrator is overwritten.
 
 #### Steering by measured round trips
 
@@ -3314,6 +3388,8 @@ These are for the fleet itself (the API token or a peer's credentials), not for 
 
 ```
 GET    /replication/state                 what a node reports, and what it should run
+GET    /replication/whoami                {"ip": "..."}: the address this request came from (only the fleet token, 403 for
+                                           anything else; null when the API was reached without the edge)
 POST   /replication/report                a node's traffic, security events and status
 GET    /replication/sync                  ?since=&epoch=&since_accounts=&epoch_accounts=: what changed since then
 POST   /replication/sync                  changes pushed by a peer

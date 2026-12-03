@@ -5,6 +5,7 @@ mod auth;
 mod backup;
 mod catalogue;
 mod custom_hostnames;
+mod detect;
 mod dkim;
 mod dns;
 mod edge;
@@ -419,6 +420,14 @@ struct Args {
     /// instead of their origin. Without any, proxied records resolve to the origin.
     #[arg(long = "edge-ip", env = "FUCF_EDGE_IPS", value_delimiter = ',')]
     edge_ips: Vec<IpAddr>,
+
+    /// Add this node to the fleet when no node record matches it (by
+    /// --node-name, --edge-ip or the public address it detects), and fill
+    /// in the empty colo of its own record. Only with --peers, and never as
+    /// the first node of a fleet; a node it adds stays out of DNS answers
+    /// until the health probes have seen it up.
+    #[arg(long, env = "FUCF_AUTO_REGISTER", default_value_t = true, action = clap::ArgAction::Set)]
+    auto_register: bool,
 }
 
 /// Tools that go with the server.
@@ -624,6 +633,10 @@ async fn main() -> anyhow::Result<()> {
         .filter(|t| !t.host.parse::<IpAddr>().is_ok_and(|ip| args.edge_ips.contains(&ip)) || panel_host.as_deref().is_some_and(|h| t.sni != *h))
         .collect();
 
+    // a node told neither its name nor its addresses finds its record by the addresses it can detect
+    if args.edge_ips.is_empty() && args.node_name.is_none() {
+        detect::early_addresses(detect::cloud::METADATA_ADDR).await;
+    }
     let fleet_self = fleet::self_name(&store, &args.edge_ips, args.node_name.as_deref());
     let sync_node_id = sync::resolve_sync_node_id(if accel { None } else { Some(args.data_dir.as_path()) }, &fleet_self);
     store.set_sync_node_id(sync_node_id.clone());
@@ -1056,6 +1069,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let releases = Arc::new(release::Releases::new(updater.clone(), !accel));
     let listeners = dns_listeners.iter().map(|a| format!("dns {a} (udp+tcp)")).chain(edge_listeners.iter().map(|a| format!("edge {a} (tcp)"))).collect();
+    let detected = Arc::new(detect::Detected::default());
     let info = Arc::new(node::NodeInfo {
         started: std::time::Instant::now(),
         started_at: store::now(),
@@ -1065,6 +1079,7 @@ async fn main() -> anyhow::Result<()> {
         gfw: gfw.clone(),
         updater: updater.clone(),
         front: edge.front.get().cloned(),
+        detected: detected.clone(),
     });
     if !accel {
         tokio::spawn(fleet::publish_limits(store.clone(), fleet.clone(), node_limits.clone(), gfw.clone()));
@@ -1107,6 +1122,15 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    // where this node is, for the fleet page; and with --auto-register, its own record
+    let detect_cfg = detect::Config {
+        edge_ips: args.edge_ips.clone(),
+        node_name: args.node_name.clone(),
+        role,
+        auto_register: args.auto_register,
+        metadata: detect::cloud::METADATA_ADDR,
+    };
+    tokio::spawn(detect::run(detect_cfg, detected, store.clone(), geo.clone(), sync.clone()));
     if !accel {
         workers::cron::spawn_scheduler(edge.clone(), store.clone(), fleet.clone(), fleet_self.clone());
         workers::workflows::spawn(edge.clone(), fleet.clone(), fleet_self.clone());

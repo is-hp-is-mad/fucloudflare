@@ -1258,6 +1258,15 @@ pub struct EdgeNode {
     /// (exact or `*.domain` wildcard; empty = never returned in DNS / 403 on edge).
     #[serde(default)]
     pub accel_hosts: Vec<String>,
+    /// The node added itself to the fleet (`--auto-register`, see
+    /// crate::detect): its empty addresses may be filled from what it detects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_registered: bool,
+    /// Not handed out in DNS answers until the health probes of a node have
+    /// seen it up; set on a node that added itself, cleared by the first
+    /// node whose probes see it up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_probe: bool,
     #[serde(default)]
     pub created_on: String,
     #[serde(default)]
@@ -1359,6 +1368,17 @@ impl EdgeNode {
         self.accel_hosts = normalized_accel;
         Ok(())
     }
+}
+
+/// Where a node is, as visitors are told (trace, error pages): `(COLO, dc)`.
+/// Without a configured colo, the name without its trailing digits; without
+/// a configured dc, those digits (1 when there are none): `us2` -> `("US", 2)`.
+pub fn colo_and_dc(node: &str, configured_colo: Option<&str>, configured_dc: Option<u32>) -> (String, u32) {
+    let trimmed = node.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = &node[trimmed.len()..];
+    let colo = configured_colo.unwrap_or(if trimmed.is_empty() { node } else { trimmed }).to_ascii_uppercase();
+    let dc = configured_dc.unwrap_or_else(|| digits.parse::<u32>().ok().filter(|&n| n >= 1).unwrap_or(1));
+    (colo, dc)
 }
 
 /// Returns true if `host` matches any entry in `allowlist` (exact, `*.domain`, or `*`).

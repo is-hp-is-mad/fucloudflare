@@ -21,6 +21,25 @@ pub struct Location {
     pub as_org: Option<String>,
 }
 
+/// Where GeoIP puts an address: what the node's location detection
+/// (crate::detect) names the nearest airport after.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Place {
+    /// Degrees north (City database; 0 when only the country is known).
+    pub latitude: f64,
+    /// Degrees east.
+    pub longitude: f64,
+    /// MaxMind's radius (km) around the coordinates the address is within.
+    pub accuracy_km: Option<u16>,
+    /// English name of the city; absent where GeoIP knows only the country
+    /// (whose coordinates are then the country's middle).
+    pub city: Option<String>,
+    /// ISO 3166-1 alpha-2, upper case.
+    pub country: Option<String>,
+    /// AF AN AS EU NA OC SA.
+    pub continent: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Geo {
     country: Option<maxminddb::Reader<maxminddb::Mmap>>,
@@ -29,6 +48,8 @@ pub struct Geo {
     cn: Vec<crate::geo_cn::Xdb>,
     #[cfg(test)]
     pub fixed: HashMap<IpAddr, Location>,
+    #[cfg(test)]
+    pub fixed_places: HashMap<IpAddr, Place>,
 }
 
 fn open(path: &std::path::Path) -> anyhow::Result<maxminddb::Reader<maxminddb::Mmap>> {
@@ -71,10 +92,28 @@ impl Geo {
     /// Whether a Country/City GeoIP database is loaded.
     pub fn has_country_db(&self) -> bool {
         #[cfg(test)]
-        if !self.fixed.is_empty() {
+        if !self.fixed.is_empty() || !self.fixed_places.is_empty() {
             return true;
         }
         self.country.is_some()
+    }
+
+    /// The coordinates, city and country GeoIP has for `ip` (a City
+    /// database; a Country database has no coordinates).
+    pub fn place(&self, ip: IpAddr) -> Option<Place> {
+        #[cfg(test)]
+        if let Some(p) = self.fixed_places.get(&ip) {
+            return Some(p.clone());
+        }
+        let c = self.country.as_ref()?.lookup(ip).ok()?.decode::<maxminddb::geoip2::City>().ok()??;
+        Some(Place {
+            latitude: c.location.latitude?,
+            longitude: c.location.longitude?,
+            accuracy_km: c.location.accuracy_radius,
+            city: c.city.names.english.map(String::from),
+            country: c.country.iso_code.map(|s| s.to_ascii_uppercase()),
+            continent: c.continent.code.map(String::from),
+        })
     }
 
     pub fn locate(&self, ip: IpAddr) -> Location {
@@ -125,6 +164,25 @@ impl Health {
     pub fn is_up(&self, node: &str) -> bool {
         self.0.read().unwrap().get(node).copied().unwrap_or(true)
     }
+
+    /// Whether DNS may hand out a configured node: as [`Health::is_up`],
+    /// except that a node still awaiting its first probes (one that added
+    /// itself to the fleet, see crate::detect) counts as down until the
+    /// probes of this node have seen it up.
+    pub fn is_up_node(&self, node: &crate::items::EdgeNode) -> bool {
+        self.0.read().unwrap().get(&node.name).copied().unwrap_or(!node.awaiting_probe)
+    }
+
+    /// A node still awaiting its first probes that the probes of this node
+    /// have not seen up yet: never handed out, not even when every node is down.
+    pub fn unproven(&self, node: &crate::items::EdgeNode) -> bool {
+        node.awaiting_probe && self.known(&node.name) != Some(true)
+    }
+
+    /// What the probes of this node last decided, if they decided anything yet.
+    fn known(&self, node: &str) -> Option<bool> {
+        self.0.read().unwrap().get(node).copied()
+    }
     pub fn set(&self, node: &str, up: bool) {
         self.0.write().unwrap().insert(node.to_string(), up);
     }
@@ -147,6 +205,8 @@ pub async fn probe(addr: std::net::SocketAddr, sni: Option<&str>, tls: &tokio_ru
 
 /// Probe every enabled node's HTTPS port (see [`probe`]); a node is marked
 /// down after three consecutive failures and up again after two successes.
+/// A node awaiting its first probes is marked up by two successes too, and
+/// (where the configuration can be written) loses that mark for good.
 pub async fn health_checker(store: std::sync::Arc<crate::store::Store>, health: std::sync::Arc<Health>, sni: Option<String>) {
     use std::time::Duration;
     let tls = match crate::edge::tls::client_config(false) {
@@ -159,6 +219,7 @@ pub async fn health_checker(store: std::sync::Arc<crate::store::Store>, health: 
     let mut streak: HashMap<String, i32> = HashMap::new();
     loop {
         let nodes = store.snapshot().nodes.clone();
+        let awaiting: HashMap<String, String> = nodes.iter().filter(|n| n.awaiting_probe).map(|n| (n.name.clone(), n.id.clone())).collect();
         let probes = nodes.into_iter().map(|n| {
             let (tls, sni) = (tls.clone(), sni.clone());
             async move {
@@ -178,9 +239,17 @@ pub async fn health_checker(store: std::sync::Arc<crate::store::Store>, health: 
             if *s <= -3 && health.is_up(&name) {
                 tracing::warn!("edge node {name} is DOWN (3 failed probes): leaving DNS answers");
                 health.set(&name, false);
-            } else if *s >= 2 && !health.is_up(&name) {
-                tracing::info!("edge node {name} is back up");
+            } else if *s >= 2 && health.known(&name) != Some(true) {
+                if health.known(&name).is_some() {
+                    tracing::info!("edge node {name} is back up");
+                }
                 health.set(&name, true);
+            }
+            if let (true, Some(id)) = (*s >= 2 && !store.is_read_only(), awaiting.get(&name)) {
+                match store.save_node_async(Some(id), serde_json::json!({ "awaiting_probe": false })).await {
+                    Ok(_) => tracing::info!("edge node {name} answered its first probes: DNS hands it out from now on"),
+                    Err(e) => tracing::warn!("cannot clear the first-probe mark of edge node {name}: {e:?}"),
+                }
             }
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -191,6 +260,28 @@ pub async fn health_checker(store: std::sync::Arc<crate::store::Store>, health: 
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn a_node_that_added_itself_waits_for_the_probes() {
+        let node = |name: &str, awaiting: bool| {
+            let mut n: crate::items::EdgeNode = serde_json::from_value(serde_json::json!({ "name": name, "ipv4": "198.51.100.1" })).unwrap();
+            n.awaiting_probe = awaiting;
+            n
+        };
+        let (old, new) = (node("us", false), node("iad2", true));
+        let health = Health::default();
+        // never probed: a node added by hand counts as up, one that added itself does not
+        assert!(health.is_up_node(&old) && !health.unproven(&old));
+        assert!(!health.is_up_node(&new) && health.unproven(&new));
+        // seen up by this node's probes: handed out, though the mark has not been cleared in the configuration yet
+        health.set("iad2", true);
+        assert!(health.is_up_node(&new) && !health.unproven(&new));
+        // down again: down like any other node
+        health.set("iad2", false);
+        assert!(!health.is_up_node(&new) && health.unproven(&new));
+        health.set("us", false);
+        assert!(!health.is_up_node(&old) && !health.unproven(&old), "a node that was up once is never unproven");
+    }
 
     #[tokio::test]
     async fn probe_needs_a_tls_handshake_when_given_a_name() {
