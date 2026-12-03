@@ -1611,7 +1611,7 @@ impl Edge {
                         list.retain(|addr| crate::store::RecordOrigin::way(of(addr)) == way);
                         list
                     } else {
-                        // CNAME: follow it through zones we host, else leave it to system DNS.
+                        // CNAME: follow it through zones we host of the same owner, else leave it to system DNS.
                         let cname = records
                             .iter()
                             .find(|r| r.rtype == "CNAME")
@@ -1621,6 +1621,21 @@ impl Edge {
                         let mut resolved = None;
                         for _ in 0..8 {
                             let Some(z) = snap.find_zone(&name) else { break };
+                            // Another account's records are not this zone's to borrow: through
+                            // them its origin would be reached past its own rules and Access.
+                            // Its name is then any other name, to look up in DNS, unless DNS
+                            // answers this fleet for it (proxied): that would only come back here.
+                            if z.zone.owner != zone.zone.owner {
+                                if snap.edge_zone(&name).is_some() {
+                                    return Err(EdgeError::origin(
+                                        530,
+                                        ORIGIN_MISCONFIGURED,
+                                        format!("CNAME target {name} is a site of another account on this edge"),
+                                    )
+                                    .hint("CNAME 指向的是本 CDN 上另一个账户的站点：只能指向同一账户的域名，或者改成源站自己的地址。"));
+                                }
+                                break;
+                            }
                             let recs = z.records_for(&name);
                             let addrs: Vec<(&str, u32)> = recs.iter().filter(|r| is_addr(&r.rtype)).map(|r| (r.content.as_str(), 1)).collect();
                             if !addrs.is_empty() {
