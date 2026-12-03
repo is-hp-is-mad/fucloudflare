@@ -425,6 +425,7 @@ async function ensureSchema(env) {
   const present = await db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
   const names = new Set(((present && present.results) || []).map((r) => r.name));
   if (wanted.every((t) => names.has(t))) {
+    await ensureColumns(db);
     _migratedDbs.add(db);
     return;
   }
@@ -540,7 +541,44 @@ async function ensureSchema(env) {
       now
     ).run();
   }
+  await ensureColumns(db);
   _migratedDbs.add(db);
+}
+
+// Columns newer versions added to tables an older one made. A node whose
+// copy of the database is read-only gets them from its peers.
+const NEW_COLUMNS = {
+  users: {
+    totp_secret: "TEXT",
+    totp_enabled: "INTEGER NOT NULL DEFAULT 0",
+    backup_codes: "TEXT NOT NULL DEFAULT '[]'",
+    mfa_always: "INTEGER NOT NULL DEFAULT 0",
+  },
+  oauth_clients: {
+    allow_all: "INTEGER NOT NULL DEFAULT 1",
+    allow_list: "TEXT NOT NULL DEFAULT '[]'",
+    allow_url: "TEXT NOT NULL DEFAULT ''",
+    allow_url_auth: "TEXT NOT NULL DEFAULT ''",
+    login_methods: "TEXT NOT NULL DEFAULT '[]'",
+    mfa_policy: "TEXT NOT NULL DEFAULT 'off'",
+    mfa_methods: "TEXT NOT NULL DEFAULT '[]'",
+    passkey_skips_mfa: "INTEGER NOT NULL DEFAULT 1",
+  },
+};
+
+async function ensureColumns(db) {
+  for (const [table, cols] of Object.entries(NEW_COLUMNS)) {
+    const info = await db.prepare(`PRAGMA table_info(${table})`).all();
+    const have = new Set(((info && info.results) || []).map((r) => r.name));
+    for (const [name, def] of Object.entries(cols)) {
+      if (have.has(name)) continue;
+      try {
+        await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`).run();
+      } catch (_) {
+        // read-only here, or a peer added it meanwhile
+      }
+    }
+  }
 }
 
 // ---- HTTP / Cookie / Session Helpers ----
@@ -931,6 +969,14 @@ const ERROR_TEXT = {
   registration_closed: ["注册已关闭，请联系管理员。", "Registration is closed. Ask an administrator."],
   admin_only: ["只有管理员可以这样做。", "Only administrators can do this."],
   last_admin: ["至少要保留一位管理员。", "At least one administrator must remain."],
+  invalid_code: ["验证码不对，或已经用过。", "That code is wrong or was already used."],
+  mfa_locked: ["错误次数太多，请 15 分钟后再试。", "Too many wrong tries. Try again in 15 minutes."],
+  method_not_allowed: ["这个应用不接受这种验证方式。", "This app does not take that way of confirming."],
+  login_method_not_allowed: ["这个应用要求用下面的方式登录。", "This app asks you to sign in one of the ways below."],
+  totp_already_enabled: ["验证器应用已经设置好了。", "An authenticator app is already set up."],
+  totp_not_enabled: ["先设置验证器应用。", "Set up an authenticator app first."],
+  empty_allow_list: ["白名单是空的，这样谁都进不去。", "The list is empty: nobody could get in."],
+  access_revoked: ["你已不在这个应用的白名单里。", "You are no longer on this app's list."],
 };
 
 function errorText(code) {
@@ -1013,7 +1059,11 @@ const B64U_SCRIPT = `
     return new TextEncoder().encode(c).buffer;
   }`;
 
-function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister = true }) {
+function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister = true, allowed = [] }) {
+  // an app that takes only some ways of signing in shows only those
+  providers = providers.filter((p) => methodIn(allowed, "oauth:" + p.id));
+  const withPasskey = methodIn(allowed, "passkey"), withPassword = methodIn(allowed, "password");
+  canRegister = canRegister && withPassword;
   const nextTarget = pendingId
     ? `/authorize?pending=${encodeURIComponent(pendingId)}`
     : safeReturnTo(returnTo, "/account");
@@ -1032,18 +1082,18 @@ function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister
   <div id="auth-err" class="alert${errorMsg ? "" : " hidden"}" role="alert">${errorMsg ? errorText(errorMsg) : ""}</div>
 
   <div class="stack">
-    <button type="button" id="btn-passkey" class="pri wide-btn">${KEY_SVG}${t("使用通行密钥登录", "Sign in with a passkey")}</button>
+    ${withPasskey ? `<button type="button" id="btn-passkey" class="pri wide-btn">${KEY_SVG}${t("使用通行密钥登录", "Sign in with a passkey")}</button>` : ""}
     ${oauthButtons}
   </div>
-
-  <div class="divider">${t("或使用邮箱和密码", "or use email and password")}</div>
-
+${withPassword ? `
+  <div class="divider${withPasskey || providers.length ? "" : " hidden"}">${t("或使用邮箱和密码", "or use email and password")}</div>
+` : ""}
   <div class="tabs${canRegister ? "" : " hidden"}" role="tablist">
     <button type="button" class="tab on" id="tab-login" role="tab">${t("登录", "Sign in")}</button>
     <button type="button" class="tab" id="tab-register" role="tab">${t("注册", "Create account")}</button>
   </div>
 
-  <form id="form-login">
+  <form id="form-login"${withPassword ? "" : ' class="hidden"'}>
     <label for="login-id">${t("邮箱或用户名", "Email or username")}</label>
     <input id="login-id" name="identifier" required autocomplete="username webauthn">
     <label for="login-pw">${t("密码", "Password")}</label>
@@ -1125,7 +1175,7 @@ function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister
     } finally { busy(btn, false); }
   };
 
-  document.getElementById("btn-passkey").onclick = async function() {
+  if (document.getElementById("btn-passkey")) document.getElementById("btn-passkey").onclick = async function() {
     errBox.classList.add("hidden");
     if (!window.PublicKeyCredential) return showErr(L("这个浏览器不支持通行密钥。", "This browser does not support passkeys."));
     var btn = this; busy(btn, true);
@@ -1198,7 +1248,7 @@ function renderConsentPage({ client, user, scope, pendingId, csrfToken = "" }) {
   return renderShell("授权 Authorize", body);
 }
 
-function renderAccountPage({ user, passkeys, identities, sessions, allProviders, csrfToken = "" }) {
+function renderAccountPage({ user, passkeys, identities, sessions, allProviders, csrfToken = "", twoStep = null }) {
   const linkedMap = {};
   identities.forEach((i) => { linkedMap[i.provider] = i; });
 
@@ -1252,6 +1302,8 @@ function renderAccountPage({ user, passkeys, identities, sessions, allProviders,
   <div class="hd"><h2>${t("通行密钥", "Passkeys")}</h2><button type="button" id="btn-add-pk" class="pri sm">${t("添加通行密钥", "Add a passkey")}</button></div>
   <div class="bd"><div id="pk-msg" class="alert hidden" style="margin-top:12px"></div>${passkeyRows}</div>
 </div>
+
+${twoStep ? renderTwoStepCard({ user: twoStep, hasPasskey: passkeys.length > 0 }) : ""}
 
 <div class="card">
   <div class="hd"><h2>${t("已连接的账户", "Connected accounts")}</h2></div>
@@ -1324,6 +1376,7 @@ function renderAccountPage({ user, passkeys, identities, sessions, allProviders,
     await fetch(paths[act][0], { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrfToken }, body: JSON.stringify(body) });
     location.reload();
   });
+  ${TWO_STEP_SCRIPT}
 })();
 </script>
 `;
@@ -1344,14 +1397,15 @@ function fmtDate(sec) {
   return sec ? new Date(sec * 1000).toISOString().slice(0, 10) : "";
 }
 
-function renderAdminPage({ me, users, clients, providers, envProviders, registration, csrfToken, origin }) {
+function renderAdminPage({ me, users, clients, providers, envProviders, signInProviders = [], registration, csrfToken, origin }) {
   const userRows = users.map((u) => `
     <div class="row">
       <div><b>${escapeHtml(u.name || u.username || u.email)} ${u.role === "admin" ? `<span class="tag pri">${t("管理员", "Admin")}</span>` : ""} ${u.id === me.id ? `<span class="tag">${t("你", "You")}</span>` : ""}</b>
-        <small>${escapeHtml(u.username || "")} · ${escapeHtml(u.email || "")} · ${t("注册于", "joined")} ${fmtDate(u.created_at)}</small></div>
+        <small>${escapeHtml(u.username || "")} · ${escapeHtml(u.email || "")} · ${t("注册于", "joined")} ${fmtDate(u.created_at)}${Number(u.totp_enabled) === 1 ? " · " + t("已开两步验证", "two-step on") : ""}</small></div>
+      <div style="display:flex;gap:6px">${Number(u.totp_enabled) === 1 ? `<button type="button" class="outbad sm" data-act="user-reset-mfa" data-id="${escapeHtml(u.id)}">${t("重置两步验证", "Reset two-step")}</button>` : ""}
       ${u.role === "admin"
         ? `<button type="button" class="sm" data-act="role" data-id="${escapeHtml(u.id)}" data-role="user">${t("设为普通用户", "Make regular user")}</button>`
-        : `<button type="button" class="sm" data-act="role" data-id="${escapeHtml(u.id)}" data-role="admin">${t("设为管理员", "Make admin")}</button>`}
+        : `<button type="button" class="sm" data-act="role" data-id="${escapeHtml(u.id)}" data-role="admin">${t("设为管理员", "Make admin")}</button>`}</div>
     </div>`).join("") || `<p class="empty">${t("还没有用户。", "No users yet.")}</p>`;
 
   const clientRows = clients.map((c) => {
@@ -1362,8 +1416,10 @@ function renderAdminPage({ me, users, clients, providers, envProviders, registra
     <div class="row">
       <div><b>${escapeHtml(c.name)} ${builtin ? `<span class="tag">${t("内置", "Built-in")}</span>` : ""} <span class="tag">${c.client_secret_hash ? t("机密客户端", "Confidential") : t("公开客户端 + PKCE", "Public + PKCE")}</span>${c.trusted ? ` <span class="tag ok">${t("免确认", "No consent screen")}</span>` : ""}</b>
         <small><span class="mono">${escapeHtml(c.client_id)}</span> · ${escapeHtml(c.scopes)}</small>
-        <small class="mono">${uris.map(escapeHtml).join("<br>")}</small></div>
-      ${builtin ? "" : `<button type="button" class="outbad sm" data-act="client-delete" data-id="${escapeHtml(c.client_id)}">${t("删除", "Delete")}</button>`}
+        <small class="mono">${uris.map(escapeHtml).join("<br>")}</small>
+        ${policySummary(c)}</div>
+      <div style="display:flex;gap:6px"><button type="button" class="sm" data-act="policy-edit" data-id="${escapeHtml(c.client_id)}">${t("访问与登录", "Access & sign-in")}</button>
+      ${builtin ? "" : `<button type="button" class="outbad sm" data-act="client-delete" data-id="${escapeHtml(c.client_id)}">${t("删除", "Delete")}</button>`}</div>
     </div>`;
   }).join("") || `<p class="empty">${t("还没有应用。", "No apps yet.")}</p>`;
 
@@ -1381,6 +1437,44 @@ function renderAdminPage({ me, users, clients, providers, envProviders, registra
     </div>`).join("");
   const providerData = Object.fromEntries(providers.map((p) => [p.id, { id: p.id, name: p.name, authorize_url: p.authorize_url, token_url: p.token_url, userinfo_url: p.userinfo_url, client_id: p.client_id, scopes: p.scopes }]));
   const open = registration !== "closed";
+  // what the policy form shows: never the Authorization value itself
+  const policyData = Object.fromEntries(clients.map((c) => {
+    const p = clientPolicy(c);
+    return [c.client_id, { name: c.name, allow_all: p.allowAll, allow_list: p.allowList, allow_url: p.allowUrl, has_auth: p.hasAllowUrlAuth,
+      login_methods: p.loginMethods, mfa_policy: p.mfa, mfa_methods: p.mfaMethods, passkey_skips_mfa: p.passkeySkips }];
+  }));
+  const check = (id, label, extra = "") => `<label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="checkbox" id="${id}" ${extra} style="width:auto;height:auto"> ${label}</label>`;
+  const provChecks = (prefix) => signInProviders.map((pv) => check(`${prefix}-oauth-${escapeHtml(pv.id)}`, escapeHtml(pv.name), `data-m="oauth:${escapeHtml(pv.id)}" class="${prefix}-m"`)).join("");
+  const policyForm = `
+    <form id="policy-form" class="hidden" style="padding:8px 0 16px">
+      <h3 id="pol-title" style="margin:0 0 6px"></h3>
+      <b>${t("谁可以使用", "Who may use it")}</b>
+      ${check("pol-all", t("所有注册用户", "Everybody with an account"))}
+      <div id="pol-lists">
+        <label for="pol-list">${t("白名单（每行一个：邮箱、用户名或用户 ID）", "Allowed (one per line: email, user name or user id)")}</label>
+        <textarea id="pol-list" rows="4" style="width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);color:var(--fg);font:13px/1.5 var(--mono)"></textarea>
+        <label for="pol-url">${t("应用提供的名单地址（可选，HTTPS，返回 JSON 数组或每行一个）", "The app's own list (optional, HTTPS: a JSON array, or one per line)")}</label>
+        <input id="pol-url" type="url" placeholder="https://app.example.com/allowlist">
+        <label for="pol-auth">${t("获取名单时带的 Authorization 头（可选）", "Authorization header for fetching it (optional)")} <small id="pol-auth-set" style="font-weight:400;color:var(--sub)"></small></label>
+        <input id="pol-auth" type="password" autocomplete="off">
+      </div>
+      <b style="display:block;margin-top:14px">${t("登录方式（都不勾表示全部可用）", "Ways to sign in (none ticked: all of them)")}</b>
+      ${check("lm-password", t("密码", "Password"), 'data-m="password" class="lm-m"')}
+      ${check("lm-passkey", t("通行密钥", "Passkey"), 'data-m="passkey" class="lm-m"')}
+      ${check("lm-oauth", t("任何第三方登录", "Any sign-in provider"), 'data-m="oauth" class="lm-m"')}
+      ${provChecks("lm")}
+      <b style="display:block;margin-top:14px">${t("两步验证", "Second step")}</b>
+      <label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="radio" name="pol-mfa" value="off" style="width:auto;height:auto"> ${t("不要求（用户可在账户里设置每次都验证）", "Not asked (users may ask for it on every sign-in)")}</label>
+      <label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="radio" name="pol-mfa" value="if_present" style="width:auto;height:auto"> ${t("有则验证（设置了的用户要验证）", "If set up (users who have one are asked)")}</label>
+      <label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="radio" name="pol-mfa" value="required" style="width:auto;height:auto"> ${t("强制（没有的用户当场设置）", "Required (users without one set it up on the spot)")}</label>
+      ${check("pol-pk-skip", t("通行密钥登录本身算作两步，免验证", "A passkey sign-in counts as both steps"))}
+      <b style="display:block;margin-top:14px">${t("可作为第二步的方式（都不勾表示全部）", "What counts as the second step (none ticked: all)")}</b>
+      ${check("mm-totp", t("验证器应用（含备用码）", "Authenticator app (and backup codes)"), 'data-m="totp" class="mm-m"')}
+      ${check("mm-passkey", t("通行密钥", "Passkey"), 'data-m="passkey" class="mm-m"')}
+      ${check("mm-password", t("密码（用第三方或通行密钥登录时）", "Password (after a provider or passkey)"), 'data-m="password" class="mm-m"')}
+      ${check("mm-oauth", t("已绑定的第三方账户（用密码登录时）", "A linked provider account (after a password)"), 'data-m="oauth" class="mm-m"')}
+      <div style="display:flex;gap:8px;margin-top:14px"><button type="submit" class="pri">${t("保存", "Save")}</button><button type="button" data-act="policy-cancel">${t("取消", "Cancel")}</button></div>
+    </form>`;
 
   const body = `
 <h1>${t("管理", "Administration")}</h1>
@@ -1412,6 +1506,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, registra
       <label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="checkbox" id="c-trusted" style="width:auto;height:auto"> ${t("自家应用，跳过授权确认页", "Our own app: skip the consent screen")}</label>
       <div style="display:flex;gap:8px;margin-top:14px"><button type="submit" class="pri">${t("创建", "Create")}</button><button type="button" data-act="client-cancel">${t("取消", "Cancel")}</button></div>
     </form>
+    ${policyForm}
     ${clientRows}
   </div>
 </div>
@@ -1439,7 +1534,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, registra
 <script>
 (function() {
   var csrfToken = ${JSON.stringify(csrfToken)}, origin = ${JSON.stringify(origin)};
-  var PRESETS = ${JSON.stringify(PROVIDER_PRESETS)}, EXISTING = ${JSON.stringify(providerData)};
+  var PRESETS = ${JSON.stringify(PROVIDER_PRESETS)}, EXISTING = ${JSON.stringify(providerData)}, POLICY = ${JSON.stringify(policyData).replace(/</g, "\\u003c")};
   ${ERROR_SCRIPT}
   var msg = document.getElementById("msg");
   function say(text, ok) { msg.textContent = text; msg.className = "alert" + (ok ? " ok" : ""); window.scrollTo(0, 0); }
@@ -1450,7 +1545,30 @@ function renderAdminPage({ me, users, clients, providers, envProviders, registra
     return d;
   }
   var $ = function(id) { return document.getElementById(id); };
-  var pf = $("provider-form"), cf = $("client-form");
+  var pf = $("provider-form"), cf = $("client-form"), polf = $("policy-form");
+  function ticked(cls) { return Array.prototype.filter.call(document.querySelectorAll("." + cls), function(x) { return x.checked; }).map(function(x) { return x.getAttribute("data-m"); }); }
+  function tick(cls, list) { Array.prototype.forEach.call(document.querySelectorAll("." + cls), function(x) { x.checked = list.indexOf(x.getAttribute("data-m")) >= 0; }); }
+  function fillPolicy(id) {
+    var p = POLICY[id]; if (!p) return;
+    polf.dataset.id = id; $("pol-title").textContent = p.name;
+    $("pol-all").checked = p.allow_all; $("pol-list").value = p.allow_list.join("\\n"); $("pol-url").value = p.allow_url; $("pol-auth").value = ""; $("pol-auth").placeholder = L("留空不修改，填 - 清除", "empty keeps it, - clears it");
+    $("pol-auth-set").textContent = p.has_auth ? L("（已设置）", "(set)") : "";
+    $("pol-lists").style.opacity = p.allow_all ? ".5" : "1";
+    tick("lm-m", p.login_methods); tick("mm-m", p.mfa_methods);
+    Array.prototype.forEach.call(document.getElementsByName("pol-mfa"), function(r) { r.checked = r.value === p.mfa_policy; });
+    $("pol-pk-skip").checked = p.passkey_skips_mfa;
+    polf.classList.remove("hidden"); polf.scrollIntoView();
+  }
+  $("pol-all").onchange = function() { $("pol-lists").style.opacity = this.checked ? ".5" : "1"; };
+  polf.onsubmit = async function(e) {
+    e.preventDefault();
+    var mfa = Array.prototype.filter.call(document.getElementsByName("pol-mfa"), function(r) { return r.checked; })[0];
+    var d = await call({ action: "client-policy", id: polf.dataset.id, allow_all: $("pol-all").checked,
+      allow_list: $("pol-list").value.split(/\\n+/).map(function(s) { return s.trim(); }).filter(Boolean),
+      allow_url: $("pol-url").value.trim(), allow_url_auth: $("pol-auth").value,
+      login_methods: ticked("lm-m"), mfa_policy: mfa ? mfa.value : "off", mfa_methods: ticked("mm-m"), passkey_skips_mfa: $("pol-pk-skip").checked });
+    if (d) location.reload();
+  };
   function fillProvider(v, editing) {
     $("p-id").value = v.id || ""; $("p-id").readOnly = !!editing;
     $("p-name").value = v.name || ""; $("p-auth").value = v.authorize_url || ""; $("p-token").value = v.token_url || "";
@@ -1485,6 +1603,9 @@ function renderAdminPage({ me, users, clients, providers, envProviders, registra
       if (confirm(admin ? L("把这个用户设为管理员？", "Make this user an administrator?") : L("取消这个用户的管理员身份？", "Remove this user's administrator role?")))
         if (await call({ action: "role", id: id, role: b.getAttribute("data-role") })) location.reload();
     }
+    else if (act === "policy-edit") fillPolicy(id);
+    else if (act === "policy-cancel") polf.classList.add("hidden");
+    else if (act === "user-reset-mfa") { if (confirm(L("关闭这个用户的两步验证？他们可以之后重新设置。", "Turn off this user's two-step verification? They can set it up again."))) if (await call({ action: "user-reset-mfa", id: id })) location.reload(); }
     else if (act === "client-new") { cf.classList.remove("hidden"); $("c-name").focus(); }
     else if (act === "client-cancel") cf.classList.add("hidden");
     else if (act === "client-delete") { if (confirm(L("删除这个应用？使用它的登录会立即失效。", "Delete this app? Sign-ins through it stop working at once."))) if (await call({ action: "client-delete", id: id })) location.reload(); }
@@ -1511,13 +1632,13 @@ async function handleAdminPage(request, env, url) {
   const session = await getSession(request, env);
   if (!session) return Response.redirect(url.origin + "/login?return_to=%2Fadmin", 302);
   if (session.user.role !== "admin") return htmlResponse(renderShell("Admin", `<div class="login"><h1>${t("需要管理员权限", "Administrators only")}</h1><p class="sub">${t("你的账户不是管理员。", "Your account is not an administrator.")}</p><a class="btn" href="/account">${t("返回我的账户", "Back to my account")}</a></div>`), 403);
-  const users = ((await env.AUTH_DB.prepare("SELECT id, email, username, name, role, created_at FROM users ORDER BY created_at").all()).results) || [];
-  const clients = ((await env.AUTH_DB.prepare("SELECT client_id, client_secret_hash, name, redirect_uris, scopes, trusted, created_at FROM oauth_clients ORDER BY created_at").all()).results) || [];
+  const users = ((await env.AUTH_DB.prepare("SELECT * FROM users ORDER BY created_at").all()).results) || [];
+  const clients = ((await env.AUTH_DB.prepare("SELECT * FROM oauth_clients ORDER BY created_at").all()).results) || [];
   const providers = ((await env.AUTH_DB.prepare("SELECT id, name, authorize_url, token_url, userinfo_url, client_id, scopes, enabled FROM oauth_providers ORDER BY created_at").all()).results) || [];
   const dbIds = new Set(providers.map((p) => p.id));
   const envProviders = (await listConfiguredOAuthProviders(env)).filter((p) => !dbIds.has(p.id));
   return htmlResponse(renderAdminPage({
-    me: session.user, users, clients, providers, envProviders,
+    me: session.user, users, clients, providers, envProviders, signInProviders: await listConfiguredOAuthProviders(env),
     registration: (await registrationOpen(env)) ? "open" : "closed",
     csrfToken: session.sess.csrf_token || "", origin: url.origin,
   }));
@@ -1570,6 +1691,24 @@ async function handleAdminApi(request, env, url) {
         .bind(clientId, secret ? await sha256Hex(secret) : null, name, JSON.stringify(uris), scopes, secret ? 0 : 1, body.trusted ? 1 : 0, now).run();
       return jsonResponse({ ok: true, client_id: clientId, client_secret: secret });
     }
+    case "client-policy": {
+      const existing = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(id).first();
+      if (!existing) return jsonResponse({ error: "invalid_request" }, 404);
+      const upd = clientPolicyUpdate(body, existing);
+      if (upd.error) return jsonResponse({ error: upd.error }, 400);
+      const cols = Object.keys(upd.set);
+      if (cols.length) {
+        await db.prepare(`UPDATE oauth_clients SET ${cols.map((c) => c + " = ?").join(", ")} WHERE client_id = ?`)
+          .bind(...cols.map((c) => upd.set[c]), id).run();
+      }
+      await env.AUTH_KV.delete("allow_cache:" + id);
+      return jsonResponse({ ok: true });
+    }
+    case "user-reset-mfa": {
+      await db.prepare("UPDATE users SET totp_secret = NULL, totp_enabled = 0, backup_codes = '[]', mfa_always = 0, updated_at = ? WHERE id = ?").bind(now, id).run();
+      await env.AUTH_KV.delete("mfa_fail:" + id);
+      return jsonResponse({ ok: true });
+    }
     case "client-delete": {
       if (id === BUILTIN_CLIENT) return jsonResponse({ error: "forbidden" }, 403);
       await db.prepare("DELETE FROM oauth_clients WHERE client_id = ?").bind(id).run();
@@ -1606,6 +1745,785 @@ async function handleAdminApi(request, env, url) {
     default:
       return jsonResponse({ error: "invalid_request" }, 400);
   }
+}
+
+// ---- Who may use an app, how they sign in to it, and the second step ----
+//
+// Each app (OAuth client) says who may use it (everybody with an account,
+// or a list here and/or one the app serves at a URL), which ways of signing
+// in it takes, and whether a second step is asked: "off" (only for users who
+// asked for it on every sign-in), "if_present" (for users who have one set
+// up) or "required" (everybody; who has none sets one up on the spot). A
+// passkey sign-in counts as both steps unless the app says otherwise.
+
+const MFA_POLICIES = ["off", "if_present", "required"];
+const MFA_METHODS = ["totp", "passkey", "password", "oauth"];
+const LOGIN_METHODS = ["password", "passkey", "oauth"];
+const MFA_FREE_TRIES = 5;
+const MFA_LOCK_TTL = 900; // 15 minutes
+const TOTP_SETUP_TTL = 600;
+const ALLOW_CACHE_TTL = 60;
+
+function parseList(v) {
+  if (Array.isArray(v)) return v.map(String);
+  try {
+    const a = JSON.parse(v || "[]");
+    return Array.isArray(a) ? a.map(String) : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function flag(v, dflt) {
+  return v === undefined || v === null ? dflt : Number(v) === 1;
+}
+
+function clientPolicy(c) {
+  return {
+    allowAll: flag(c.allow_all, true),
+    allowList: parseList(c.allow_list),
+    allowUrl: String(c.allow_url || ""),
+    hasAllowUrlAuth: !!c.allow_url_auth,
+    loginMethods: parseList(c.login_methods),
+    mfa: MFA_POLICIES.includes(c.mfa_policy) ? c.mfa_policy : "off",
+    mfaMethods: parseList(c.mfa_methods),
+    passkeySkips: flag(c.passkey_skips_mfa, true),
+  };
+}
+
+// The way a session was opened: amr[0] is the first step, whatever came after.
+function firstFactor(amr) {
+  const a = Array.isArray(amr) ? amr : [];
+  if (a[0] === "pwd") return "password";
+  if (a[0] === "hwk") return "passkey";
+  return a[0] ? "oauth:" + a[0] : null;
+}
+
+// Whether `method` ("password", "passkey", "oauth:linuxdo", "totp"…) is in
+// `list` (an empty list takes them all; "oauth" takes every provider).
+function methodIn(list, method) {
+  if (!list.length) return true;
+  if (!method) return false;
+  if (list.includes(method)) return true;
+  return method.startsWith("oauth:") && list.includes("oauth");
+}
+
+function identMatches(list, user) {
+  const own = [user.id, user.email, user.username].filter(Boolean).map((s) => String(s).toLowerCase());
+  return list.some((x) => own.includes(String(x).trim().toLowerCase()));
+}
+
+// The list an app serves at its URL (JSON array of addresses, user names or
+// ids, or {"users": [...]}, or one per line), fetched with the app's
+// Authorization value if it set one, and kept for a minute. Null when it
+// cannot be read: then only the list kept here lets anybody in.
+async function remoteAllowList(env, client) {
+  const url = String(client.allow_url || "");
+  if (!url) return null;
+  const key = "allow_cache:" + client.client_id;
+  const cached = await env.AUTH_KV.get(key, { type: "json" });
+  if (cached && cached.url === url && Array.isArray(cached.list)) return cached.list;
+  try {
+    const headers = { accept: "application/json, text/plain", "user-agent": "fucloudflare-auth/1.0" };
+    if (client.allow_url_auth) headers.authorization = String(client.allow_url_auth);
+    const res = await fetch(url, { headers, redirect: "manual" });
+    if (!res.ok) return null;
+    const text = (await res.text()).slice(0, 1 << 20);
+    let raw;
+    try {
+      const v = JSON.parse(text);
+      raw = Array.isArray(v) ? v : (v && (v.users || v.emails || v.allow || v.allowlist)) || [];
+    } catch (_) {
+      raw = text.split(/\r?\n/);
+    }
+    if (!Array.isArray(raw)) return null;
+    const list = raw
+      .map((x) => (typeof x === "string" || typeof x === "number" ? String(x) : (x && (x.email || x.username || x.id)) || ""))
+      .map((s) => String(s).trim())
+      .filter(Boolean)
+      .slice(0, 50000);
+    await env.AUTH_KV.put(key, JSON.stringify({ url, list }), { expirationTtl: ALLOW_CACHE_TTL });
+    return list;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function accessAllowed(env, client, user) {
+  const p = clientPolicy(client);
+  if (p.allowAll) return true;
+  if (identMatches(p.allowList, user)) return true;
+  const remote = await remoteAllowList(env, client);
+  return !!(remote && identMatches(remote, user));
+}
+
+async function fullUser(env, userId) {
+  return env.AUTH_DB.prepare("SELECT * FROM users WHERE id = ?").bind(userId).first();
+}
+
+// What this user could show as a second step after `first`, among what the app takes.
+async function secondFactors(env, user, first, policy) {
+  const out = [];
+  const ok = (m) => methodIn(policy.mfaMethods, m) && m !== first;
+  if (Number(user.totp_enabled) === 1 && ok("totp")) {
+    out.push("totp");
+    if (parseList(user.backup_codes).length) out.push("backup");
+  }
+  if (ok("passkey")) {
+    const pk = await env.AUTH_DB.prepare("SELECT id FROM passkeys WHERE user_id = ? LIMIT 1").bind(user.id).first();
+    if (pk) out.push("passkey");
+  }
+  if (user.password_hash && ok("password")) out.push("password");
+  for (const ident of await getUserProviders(env, user.id)) {
+    if (ok("oauth:" + ident.provider)) out.push("oauth:" + ident.provider);
+  }
+  return out;
+}
+
+// Whether a user has a second step of their own: an authenticator app, or a
+// passkey where the app takes one as the second step.
+async function hasOwnSecondFactor(env, user, policy) {
+  if (Number(user.totp_enabled) === 1) return true;
+  if (!methodIn(policy.mfaMethods, "passkey")) return false;
+  return !!(await env.AUTH_DB.prepare("SELECT id FROM passkeys WHERE user_id = ? LIMIT 1").bind(user.id).first());
+}
+
+function mfaDone(sess, policy) {
+  const first = firstFactor(sess.amr);
+  if (policy.passkeySkips && first === "passkey") return true;
+  return (Array.isArray(sess.mfa_via) ? sess.mfa_via : []).some((m) => methodIn(policy.mfaMethods, m === "backup" ? "totp" : m));
+}
+
+async function mfaNeeded(env, user, sess, policy) {
+  if (mfaDone(sess, policy)) return false;
+  if (policy.mfa === "required") return true;
+  if (policy.mfa === "if_present") return hasOwnSecondFactor(env, user, policy);
+  return Number(user.mfa_always) === 1 && hasOwnSecondFactor(env, user, policy);
+}
+
+// What stands between a signed-in session and this app: null when nothing.
+// `kind`: "login" (signed in a way the app does not take), "denied" (not on
+// its list) or "mfa" (the second step is still to come).
+async function policyGate(env, client, session) {
+  if (!client) return null;
+  const policy = clientPolicy(client);
+  if (!methodIn(policy.loginMethods, firstFactor(session.sess.amr))) return { kind: "login", policy };
+  const user = await fullUser(env, session.user.id);
+  if (!user) return { kind: "login", policy };
+  if (!(await accessAllowed(env, client, user))) return { kind: "denied", policy };
+  if (await mfaNeeded(env, user, session.sess, policy)) return { kind: "mfa", policy };
+  return null;
+}
+
+// The second step done: remembered on the session for every app after it.
+async function markMfa(env, session, method) {
+  const sess = session.sess;
+  const via = new Set(Array.isArray(sess.mfa_via) ? sess.mfa_via : []);
+  via.add(method);
+  sess.mfa_via = [...via];
+  const amr = Array.isArray(sess.amr) ? sess.amr.slice() : [];
+  for (const m of ["mfa", method === "totp" || method === "backup" ? "otp" : null]) {
+    if (m && !amr.includes(m)) amr.push(m);
+  }
+  sess.amr = amr;
+  const now = Math.floor(Date.now() / 1000);
+  const ttl = Math.max(60, (sess.expires_at || now + SESSION_TTL) - now);
+  await env.AUTH_KV.put("session:" + session.sid, JSON.stringify(sess), { expirationTtl: ttl });
+}
+
+// ---- TOTP (RFC 6238: 30 seconds, 6 digits, SHA-1) and backup codes ----
+
+const B32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function base32Encode(bytes) {
+  let bits = 0, value = 0, out = "";
+  for (const b of bytes) {
+    value = (value << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      out += B32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += B32_ALPHABET[(value << (5 - bits)) & 31];
+  return out;
+}
+
+function base32Decode(s) {
+  const clean = String(s || "").toUpperCase().replace(/[\s=-]/g, "");
+  const out = [];
+  let bits = 0, value = 0;
+  for (const ch of clean) {
+    const i = B32_ALPHABET.indexOf(ch);
+    if (i < 0) throw new Error("not base32");
+    value = (value << 5) | i;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return new Uint8Array(out);
+}
+
+async function totpAt(secret, counter) {
+  const key = await crypto.subtle.importKey("raw", base32Decode(secret), { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+  const msg = new Uint8Array(8);
+  let c = counter;
+  for (let i = 7; i >= 0; i--) {
+    msg[i] = c & 255;
+    c = Math.floor(c / 256);
+  }
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, msg));
+  const off = mac[mac.length - 1] & 15;
+  const bin = ((mac[off] & 127) << 24) | (mac[off + 1] << 16) | (mac[off + 2] << 8) | mac[off + 3];
+  return String(bin % 1000000).padStart(6, "0");
+}
+
+// The time step `code` belongs to (one step either side of now), or -1.
+async function totpStep(secret, code, nowSec) {
+  const c = String(code || "").replace(/\s/g, "");
+  if (!/^\d{6}$/.test(c)) return -1;
+  const step = Math.floor(nowSec / 30);
+  for (const s of [step, step - 1, step + 1]) {
+    if (timingSafeEqual(await totpAt(secret, s), c)) return s;
+  }
+  return -1;
+}
+
+function otpauthUri(secret, account) {
+  const label = encodeURIComponent("fucloudflare:" + (account || "account"));
+  return `otpauth://totp/${label}?secret=${secret}&issuer=fucloudflare&algorithm=SHA1&digits=6&period=30`;
+}
+
+function newBackupCodes() {
+  const codes = [];
+  for (let i = 0; i < 10; i++) {
+    const raw = base32Encode(crypto.getRandomValues(new Uint8Array(5))).toLowerCase();
+    codes.push(raw.slice(0, 4) + "-" + raw.slice(4, 8));
+  }
+  return codes;
+}
+
+function normalizeBackup(code) {
+  return String(code || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+async function hashBackupCodes(codes) {
+  const out = [];
+  for (const c of codes) out.push(await sha256Hex(normalizeBackup(c)));
+  return out;
+}
+
+async function mfaLocked(env, userId) {
+  const f = await env.AUTH_KV.get("mfa_fail:" + userId, { type: "json" });
+  return !!(f && f.n >= MFA_FREE_TRIES);
+}
+
+async function mfaFailed(env, userId) {
+  const f = (await env.AUTH_KV.get("mfa_fail:" + userId, { type: "json" })) || { n: 0 };
+  f.n += 1;
+  await env.AUTH_KV.put("mfa_fail:" + userId, JSON.stringify(f), { expirationTtl: MFA_LOCK_TTL });
+}
+
+// A code from the user's authenticator app (each time step only once) or
+// one of their backup codes (each only once). True when it fits.
+async function checkCode(env, user, method, code) {
+  if (method === "totp") {
+    if (Number(user.totp_enabled) !== 1 || !user.totp_secret) return false;
+    const step = await totpStep(user.totp_secret, code, Math.floor(Date.now() / 1000));
+    if (step < 0) return false;
+    const last = Number((await env.AUTH_KV.get("totp_last:" + user.id)) || -1);
+    if (step <= last) return false;
+    await env.AUTH_KV.put("totp_last:" + user.id, String(step), { expirationTtl: 120 });
+    return true;
+  }
+  if (method === "backup") {
+    const codes = parseList(user.backup_codes);
+    const h = await sha256Hex(normalizeBackup(code));
+    const i = codes.findIndex((x) => timingSafeEqual(x, h));
+    if (i < 0 || !normalizeBackup(code)) return false;
+    codes.splice(i, 1);
+    await env.AUTH_DB.prepare("UPDATE users SET backup_codes = ?, updated_at = ? WHERE id = ?")
+      .bind(JSON.stringify(codes), Math.floor(Date.now() / 1000), user.id).run();
+    return true;
+  }
+  if (method === "password") {
+    return !!user.password_hash && (await verifyPassword(String(code || ""), user.password_hash));
+  }
+  return false;
+}
+
+// Either the user's authenticator code or a backup code: what /account asks
+// before turning the second step off or making new backup codes.
+async function checkAnyCode(env, user, code) {
+  if (await mfaLocked(env, user.id)) return "mfa_locked";
+  const c = String(code || "").trim();
+  const ok = /^\d{6}$/.test(c.replace(/\s/g, "")) ? await checkCode(env, user, "totp", c) : await checkCode(env, user, "backup", c);
+  if (!ok) {
+    await mfaFailed(env, user.id);
+    return "invalid_code";
+  }
+  await env.AUTH_KV.delete("mfa_fail:" + user.id);
+  return null;
+}
+
+// Every POST below: signed in, from this site, with the page's CSRF token.
+async function sessionForPost(request, env, url) {
+  if (!verifySameOrigin(request, url)) return { error: jsonResponse({ error: "csrf_origin_mismatch" }, 403) };
+  const session = await getSession(request, env);
+  if (!session) return { error: jsonResponse({ error: "login_required" }, 401) };
+  const body = await parseRequestParams(request);
+  const supplied = request.headers.get("x-csrf-token") || body.csrf_token;
+  if (!supplied || !session.sess.csrf_token || !timingSafeEqual(String(supplied), session.sess.csrf_token)) {
+    return { error: jsonResponse({ error: "invalid_csrf_token" }, 403) };
+  }
+  return { session, body };
+}
+
+// The authorization request a second step is for, and its app.
+async function pendingFor(env, pendingId) {
+  if (!pendingId) return null;
+  const pending = await env.AUTH_KV.get("pending_auth:" + pendingId, { type: "json" });
+  if (!pending) return null;
+  const client = await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(pending.client_id).first();
+  return client ? { pending, client } : null;
+}
+
+async function handleMfaPage(request, env, url) {
+  const pendingId = url.searchParams.get("pending") || "";
+  const session = await getSession(request, env);
+  if (!session) return Response.redirect(url.origin + "/authorize?pending=" + encodeURIComponent(pendingId), 302);
+  const p = await pendingFor(env, pendingId);
+  if (!p) return jsonResponse({ error: "invalid_request", error_description: "Expired authorization request" }, 400);
+  const policy = clientPolicy(p.client);
+  const user = await fullUser(env, session.user.id);
+  const methods = await secondFactors(env, user, firstFactor(session.sess.amr), policy);
+  const providers = await listConfiguredOAuthProviders(env);
+  return htmlResponse(renderMfaPage({
+    client: p.client, user, methods, providers, pendingId,
+    canEnroll: Number(user.totp_enabled) !== 1 && methodIn(policy.mfaMethods, "totp"),
+    csrfToken: session.sess.csrf_token || "",
+  }));
+}
+
+// POST /mfa/verify {pending_id, method: totp|backup|password, code|password}
+async function handleMfaVerify(request, env, url) {
+  const gate = await sessionForPost(request, env, url);
+  if (gate.error) return gate.error;
+  const { session, body } = gate;
+  const p = await pendingFor(env, String(body.pending_id || ""));
+  if (!p) return jsonResponse({ error: "invalid_request" }, 400);
+  const policy = clientPolicy(p.client);
+  const user = await fullUser(env, session.user.id);
+  const method = String(body.method || "");
+  const offered = await secondFactors(env, user, firstFactor(session.sess.amr), policy);
+  if (!["totp", "backup", "password"].includes(method) || !offered.includes(method)) {
+    return jsonResponse({ error: "method_not_allowed" }, 400);
+  }
+  if (await mfaLocked(env, user.id)) return jsonResponse({ error: "mfa_locked" }, 429);
+  const ok = await checkCode(env, user, method, method === "password" ? body.password : body.code);
+  if (!ok) {
+    await mfaFailed(env, user.id);
+    return jsonResponse({ error: method === "password" ? "Invalid credentials" : "invalid_code" }, 401);
+  }
+  await env.AUTH_KV.delete("mfa_fail:" + user.id);
+  await markMfa(env, session, method);
+  return jsonResponse({ ok: true, redirect: "/authorize?pending=" + encodeURIComponent(String(body.pending_id)) });
+}
+
+// POST /mfa/passkey/begin {pending_id}: a passkey of this user as the second step.
+async function handleMfaPasskeyBegin(request, env, url) {
+  const gate = await sessionForPost(request, env, url);
+  if (gate.error) return gate.error;
+  const { session } = gate;
+  const res = await env.AUTH_DB.prepare("SELECT id, transports FROM passkeys WHERE user_id = ?").bind(session.user.id).all();
+  const keys = (res && res.results) || [];
+  if (!keys.length) return jsonResponse({ error: "method_not_allowed" }, 400);
+  const challenge = randomToken(32);
+  const challengeId = randomToken(18);
+  await env.AUTH_KV.put(
+    "webauthn_chal:" + challengeId,
+    JSON.stringify({ challenge, type: "mfa", rp_id: url.hostname, origin: url.origin, user_id: session.user.id, sid: session.sid }),
+    { expirationTtl: CHALLENGE_TTL }
+  );
+  return jsonResponse({
+    challenge_id: challengeId,
+    publicKey: {
+      challenge,
+      rpId: url.hostname,
+      timeout: 60000,
+      userVerification: "preferred",
+      allowCredentials: keys.map((k) => ({ type: "public-key", id: k.id, transports: parseList(k.transports) })),
+    },
+  });
+}
+
+async function handleMfaPasskeyFinish(request, env, url) {
+  const gate = await sessionForPost(request, env, url);
+  if (gate.error) return gate.error;
+  const { session, body } = gate;
+  const p = await pendingFor(env, String(body.pending_id || ""));
+  if (!p) return jsonResponse({ error: "invalid_request" }, 400);
+  const user = await fullUser(env, session.user.id);
+  const offered = await secondFactors(env, user, firstFactor(session.sess.amr), clientPolicy(p.client));
+  if (!offered.includes("passkey")) return jsonResponse({ error: "method_not_allowed" }, 400);
+  const checked = await checkPasskeyAssertion(env, body, "mfa");
+  if (checked.error) return checked.error;
+  if (checked.chal.sid !== session.sid || checked.pk.user_id !== session.user.id) {
+    return jsonResponse({ error: "passkey not registered" }, 401);
+  }
+  await markMfa(env, session, "passkey");
+  return jsonResponse({ ok: true, redirect: "/authorize?pending=" + encodeURIComponent(String(body.pending_id)) });
+}
+
+// POST /account/totp/setup: a new secret for the authenticator app, kept
+// aside until a code from it confirms it.
+async function handleTotpSetup(request, env, url) {
+  const gate = await sessionForPost(request, env, url);
+  if (gate.error) return gate.error;
+  const { session } = gate;
+  const user = await fullUser(env, session.user.id);
+  if (Number(user.totp_enabled) === 1) return jsonResponse({ error: "totp_already_enabled" }, 409);
+  const secret = base32Encode(crypto.getRandomValues(new Uint8Array(20)));
+  await env.AUTH_KV.put("totp_setup:" + user.id, JSON.stringify({ secret }), { expirationTtl: TOTP_SETUP_TTL });
+  return jsonResponse({ secret, uri: otpauthUri(secret, user.email || user.username) });
+}
+
+// POST /account/totp/confirm {code, pending_id?}: the app's code turns the
+// second step on; backup codes come back once. With a pending sign-in it
+// also counts as that sign-in's second step.
+async function handleTotpConfirm(request, env, url) {
+  const gate = await sessionForPost(request, env, url);
+  if (gate.error) return gate.error;
+  const { session, body } = gate;
+  const user = await fullUser(env, session.user.id);
+  if (Number(user.totp_enabled) === 1) return jsonResponse({ error: "totp_already_enabled" }, 409);
+  const setup = await env.AUTH_KV.get("totp_setup:" + user.id, { type: "json" });
+  if (!setup) return jsonResponse({ error: "invalid_challenge" }, 400);
+  if (await mfaLocked(env, user.id)) return jsonResponse({ error: "mfa_locked" }, 429);
+  const step = await totpStep(setup.secret, body.code, Math.floor(Date.now() / 1000));
+  if (step < 0) {
+    await mfaFailed(env, user.id);
+    return jsonResponse({ error: "invalid_code" }, 401);
+  }
+  const codes = newBackupCodes();
+  await env.AUTH_DB.prepare("UPDATE users SET totp_secret = ?, totp_enabled = 1, backup_codes = ?, updated_at = ? WHERE id = ?")
+    .bind(setup.secret, JSON.stringify(await hashBackupCodes(codes)), Math.floor(Date.now() / 1000), user.id).run();
+  await env.AUTH_KV.delete("totp_setup:" + user.id);
+  await env.AUTH_KV.delete("mfa_fail:" + user.id);
+  await env.AUTH_KV.put("totp_last:" + user.id, String(step), { expirationTtl: 120 });
+  await markMfa(env, session, "totp");
+  const pendingId = String(body.pending_id || "");
+  return jsonResponse({ ok: true, backup_codes: codes, redirect: pendingId ? "/authorize?pending=" + encodeURIComponent(pendingId) : "/account" });
+}
+
+// POST /account/totp/disable {code}: off again (an authenticator or backup code first).
+async function handleTotpDisable(request, env, url) {
+  const gate = await sessionForPost(request, env, url);
+  if (gate.error) return gate.error;
+  const { session, body } = gate;
+  const user = await fullUser(env, session.user.id);
+  if (Number(user.totp_enabled) !== 1) return jsonResponse({ ok: true });
+  const err = await checkAnyCode(env, user, body.code);
+  if (err) return jsonResponse({ error: err }, err === "mfa_locked" ? 429 : 401);
+  await env.AUTH_DB.prepare("UPDATE users SET totp_secret = NULL, totp_enabled = 0, backup_codes = '[]', mfa_always = 0, updated_at = ? WHERE id = ?")
+    .bind(Math.floor(Date.now() / 1000), user.id).run();
+  return jsonResponse({ ok: true });
+}
+
+// POST /account/backup/regenerate {code}: ten new backup codes, the old ones void.
+async function handleBackupRegenerate(request, env, url) {
+  const gate = await sessionForPost(request, env, url);
+  if (gate.error) return gate.error;
+  const { session, body } = gate;
+  const user = await fullUser(env, session.user.id);
+  if (Number(user.totp_enabled) !== 1) return jsonResponse({ error: "totp_not_enabled" }, 409);
+  const err = await checkAnyCode(env, user, body.code);
+  if (err) return jsonResponse({ error: err }, err === "mfa_locked" ? 429 : 401);
+  const codes = newBackupCodes();
+  await env.AUTH_DB.prepare("UPDATE users SET backup_codes = ?, updated_at = ? WHERE id = ?")
+    .bind(JSON.stringify(await hashBackupCodes(codes)), Math.floor(Date.now() / 1000), user.id).run();
+  return jsonResponse({ ok: true, backup_codes: codes });
+}
+
+// POST /account/mfa/always {on}: ask for the second step on every sign-in,
+// also for apps that do not ask for it themselves.
+async function handleMfaAlways(request, env, url) {
+  const gate = await sessionForPost(request, env, url);
+  if (gate.error) return gate.error;
+  const { session, body } = gate;
+  const user = await fullUser(env, session.user.id);
+  const on = body.on === true || body.on === "1" || body.on === 1;
+  if (on && Number(user.totp_enabled) !== 1) {
+    const pk = await env.AUTH_DB.prepare("SELECT id FROM passkeys WHERE user_id = ? LIMIT 1").bind(user.id).first();
+    if (!pk) return jsonResponse({ error: "totp_not_enabled" }, 409);
+  }
+  await env.AUTH_DB.prepare("UPDATE users SET mfa_always = ?, updated_at = ? WHERE id = ?")
+    .bind(on ? 1 : 0, Math.floor(Date.now() / 1000), user.id).run();
+  return jsonResponse({ ok: true });
+}
+
+// What an administrator sets on an app (the admin API's "client-policy").
+function clientPolicyUpdate(body, existing) {
+  const out = {};
+  if (body.allow_all !== undefined) out.allow_all = body.allow_all ? 1 : 0;
+  if (body.allow_list !== undefined) {
+    const list = (Array.isArray(body.allow_list) ? body.allow_list : String(body.allow_list || "").split(/[\s,]+/))
+      .map((s) => String(s).trim()).filter(Boolean);
+    if (list.length > 5000 || list.some((s) => s.length > 200)) return { error: "invalid_request" };
+    out.allow_list = JSON.stringify([...new Set(list)]);
+  }
+  if (body.allow_url !== undefined) {
+    const u = String(body.allow_url || "").trim();
+    if (u && !validUrl(u, false)) return { error: "invalid_request" };
+    out.allow_url = u;
+  }
+  // the Authorization value is write-only: empty keeps it, "-" clears it
+  if (body.allow_url_auth !== undefined && body.allow_url_auth !== "") {
+    out.allow_url_auth = body.allow_url_auth === "-" ? "" : String(body.allow_url_auth).slice(0, 2000);
+  }
+  if (body.login_methods !== undefined) {
+    const list = parseList(body.login_methods).map((s) => s.trim()).filter(Boolean);
+    if (!list.every((m) => LOGIN_METHODS.includes(m) || /^oauth:[a-z0-9_-]{1,32}$/.test(m))) return { error: "invalid_request" };
+    out.login_methods = JSON.stringify([...new Set(list)]);
+  }
+  if (body.mfa_policy !== undefined) {
+    if (!MFA_POLICIES.includes(body.mfa_policy)) return { error: "invalid_request" };
+    out.mfa_policy = body.mfa_policy;
+  }
+  if (body.mfa_methods !== undefined) {
+    const list = parseList(body.mfa_methods).map((s) => s.trim()).filter(Boolean);
+    if (!list.every((m) => MFA_METHODS.includes(m) || /^oauth:[a-z0-9_-]{1,32}$/.test(m))) return { error: "invalid_request" };
+    out.mfa_methods = JSON.stringify([...new Set(list)]);
+  }
+  if (body.passkey_skips_mfa !== undefined) out.passkey_skips_mfa = body.passkey_skips_mfa ? 1 : 0;
+  const merged = Object.assign({}, existing, out);
+  // an app that lets nobody in at all is a mistake, not a setting
+  if (Number(merged.allow_all) === 0 && !parseList(merged.allow_list).length && !merged.allow_url) return { error: "empty_allow_list" };
+  return { set: out };
+}
+
+// The second step of a sign-in to an app: whatever this user has that the
+// app takes, or setting up an authenticator app when they have nothing.
+function renderMfaPage({ client, user, methods, providers, pendingId, canEnroll, csrfToken }) {
+  const has = (m) => methods.includes(m);
+  const oauth = methods.filter((m) => m.startsWith("oauth:")).map((m) => m.slice(6));
+  const names = Object.fromEntries(providers.map((p) => [p.id, p.name]));
+  const back = `/authorize?pending=${encodeURIComponent(pendingId)}`;
+  const nothing = !methods.length;
+  const body = `
+<div class="login">
+  <div class="app"><i>${escapeHtml(String(client.name || "?").slice(0, 1).toUpperCase())}</i><div><b>${escapeHtml(client.name)}</b><br><small style="color:var(--sub)">${escapeHtml(user.email || user.username || "")}</small></div></div>
+  <h1>${t("两步验证", "Two-step verification")}</h1>
+  <p class="sub">${nothing
+    ? (canEnroll
+      ? t("这个应用要求两步验证。先给你的账户设置一个验证器应用（如 Google Authenticator、1Password），之后每次登录输入它生成的 6 位数字。", "This app asks for a second step. Set up an authenticator app (Google Authenticator, 1Password…) for your account; after that, sign-ins ask for the 6 digits it shows.")
+      : t("这个应用要求两步验证，但你的账户还没有它接受的验证方式。去账户页添加一个通行密钥后再试。", "This app asks for a second step, and your account has none it takes yet. Add a passkey on your account page, then try again."))
+    : t("再确认一次是你本人。", "Confirm it is you once more.")}</p>
+  <div id="auth-err" class="alert hidden" role="alert"></div>
+
+  ${has("totp") ? `
+  <form id="f-totp">
+    <label for="totp-code" id="totp-label">${t("验证器应用中的 6 位数字", "The 6 digits from your authenticator app")}</label>
+    <input id="totp-code" inputmode="numeric" autocomplete="one-time-code" maxlength="20" required>
+    <button type="submit" class="pri wide-btn">${t("验证", "Verify")}</button>
+    ${has("backup") ? `<p class="sub" style="margin:8px 0 0"><a href="#" id="use-backup">${t("手机不在身边？用备用码", "No phone? Use a backup code")}</a></p>` : ""}
+  </form>` : ""}
+
+  ${has("passkey") ? `<div class="stack" style="margin-top:12px"><button type="button" id="btn-pk" class="${has("totp") ? "" : "pri "}wide-btn">${KEY_SVG}${t("用通行密钥确认", "Confirm with a passkey")}</button></div>` : ""}
+
+  ${oauth.length ? `<div class="stack" style="margin-top:12px">${oauth.map((id) => `<a class="btn wide-btn" href="/login/oauth/${encodeURIComponent(id)}?mfa=${encodeURIComponent(pendingId)}">${t(`用 ${names[id] || id} 确认`, `Confirm with ${names[id] || id}`)}</a>`).join("")}</div>` : ""}
+
+  ${has("password") ? `
+  ${methods.length > 1 ? `<div class="divider">${t("或输入密码", "or enter your password")}</div>` : ""}
+  <form id="f-pw">
+    <label for="mfa-pw">${t("密码", "Password")}</label>
+    <input id="mfa-pw" type="password" autocomplete="current-password" required>
+    <button type="submit" class="${methods.length > 1 ? "" : "pri "}wide-btn">${t("确认", "Confirm")}</button>
+  </form>` : ""}
+
+  ${nothing && canEnroll ? `
+  <div id="enroll">
+    <button type="button" id="btn-enroll" class="pri wide-btn">${t("设置验证器应用", "Set up an authenticator app")}</button>
+    <div id="enroll-step" class="hidden">
+      <p class="sub">${t("在验证器应用里扫描或打开下面的链接，或手动输入密钥：", "Open the link below in your authenticator app, or type in the key:")}</p>
+      <p><a id="enroll-uri" class="mono" href="#">otpauth://</a></p>
+      <p class="mono" id="enroll-secret" style="word-break:break-all;font-size:15px"></p>
+      <form id="f-enroll">
+        <label for="enroll-code">${t("应用显示的 6 位数字", "The 6 digits it shows")}</label>
+        <input id="enroll-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
+        <button type="submit" class="pri wide-btn">${t("启用并继续", "Turn on and continue")}</button>
+      </form>
+    </div>
+    <div id="enroll-codes" class="hidden">
+      <p class="sub">${t("这是你的备用码，每个只能用一次。手机丢了靠它们登录，请现在保存，之后不会再显示。", "Your backup codes, each good once. They get you in if you lose your phone: keep them now, they are not shown again.")}</p>
+      <pre class="mono" id="codes" style="font-size:14px;line-height:1.7"></pre>
+      <a class="btn pri wide-btn" id="go-on" href="${escapeHtml(back)}">${t("我已保存，继续", "Saved, continue")}</a>
+    </div>
+  </div>` : ""}
+  ${nothing && !canEnroll ? `<a class="btn wide-btn" href="/account">${t("去账户页", "Go to my account")}</a>` : ""}
+</div>
+<script>
+(function() {
+  var csrf = ${JSON.stringify(csrfToken)}, pending = ${JSON.stringify(pendingId)}, errBox = document.getElementById("auth-err");
+  ${B64U_SCRIPT}
+  ${ERROR_SCRIPT}
+  function showErr(m) { errBox.textContent = m; errBox.classList.remove("hidden"); }
+  async function post(path, data) {
+    var r = await fetch(path, { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrf }, body: JSON.stringify(data) });
+    var d = {}; try { d = await r.json(); } catch (e) {}
+    return { ok: r.ok, d: d };
+  }
+  var $ = function(id) { return document.getElementById(id); };
+  var backup = false;
+  if ($("use-backup")) $("use-backup").onclick = function(e) {
+    e.preventDefault(); backup = !backup;
+    $("totp-label").textContent = backup ? L("一个备用码", "One of your backup codes") : L("验证器应用中的 6 位数字", "The 6 digits from your authenticator app");
+    $("totp-code").value = ""; $("totp-code").focus();
+  };
+  if ($("f-totp")) $("f-totp").onsubmit = async function(e) {
+    e.preventDefault();
+    var r = await post("/mfa/verify", { pending_id: pending, method: backup ? "backup" : "totp", code: $("totp-code").value });
+    if (!r.ok) return showErr(E(r.d.error, "验证失败", "Verification failed"));
+    location.href = r.d.redirect;
+  };
+  if ($("f-pw")) $("f-pw").onsubmit = async function(e) {
+    e.preventDefault();
+    var r = await post("/mfa/verify", { pending_id: pending, method: "password", password: $("mfa-pw").value });
+    if (!r.ok) return showErr(E(r.d.error, "验证失败", "Verification failed"));
+    location.href = r.d.redirect;
+  };
+  if ($("btn-pk")) $("btn-pk").onclick = async function() {
+    if (!window.PublicKeyCredential) return showErr(L("这个浏览器不支持通行密钥。", "This browser does not support passkeys."));
+    try {
+      var b = await post("/mfa/passkey/begin", { pending_id: pending });
+      if (!b.ok) return showErr(E(b.d.error, "无法开始", "Could not start"));
+      var pk = b.d.publicKey;
+      pk.challenge = challengeBuf(pk.challenge);
+      pk.allowCredentials = (pk.allowCredentials || []).map(function(c) { return Object.assign({}, c, { id: b64uToBuf(c.id) }); });
+      var cred = await navigator.credentials.get({ publicKey: pk });
+      var f = await post("/mfa/passkey/finish", {
+        pending_id: pending, challenge_id: b.d.challenge_id, id: cred.id, rawId: bufToB64u(cred.rawId),
+        response: { clientDataJSON: bufToB64u(cred.response.clientDataJSON), authenticatorData: bufToB64u(cred.response.authenticatorData), signature: bufToB64u(cred.response.signature) }
+      });
+      if (!f.ok) return showErr(E(f.d.error, "通行密钥验证失败", "Passkey verification failed"));
+      location.href = f.d.redirect;
+    } catch (err) { showErr(err && err.name === "NotAllowedError" ? L("已取消或超时。", "Cancelled or timed out.") : (err && err.message) || "?"); }
+  };
+  if ($("btn-enroll")) $("btn-enroll").onclick = async function() {
+    var r = await post("/account/totp/setup", {});
+    if (!r.ok) return showErr(E(r.d.error, "无法开始设置", "Could not start"));
+    $("enroll-uri").textContent = L("在验证器应用中打开", "Open in the authenticator app");
+    $("enroll-uri").href = r.d.uri;
+    $("enroll-secret").textContent = r.d.secret.replace(/(.{4})/g, "$1 ").trim();
+    this.classList.add("hidden"); $("enroll-step").classList.remove("hidden"); $("enroll-code").focus();
+  };
+  if ($("f-enroll")) $("f-enroll").onsubmit = async function(e) {
+    e.preventDefault();
+    var r = await post("/account/totp/confirm", { code: $("enroll-code").value, pending_id: pending });
+    if (!r.ok) return showErr(E(r.d.error, "验证码不对", "That code did not fit"));
+    $("enroll-step").classList.add("hidden");
+    $("codes").textContent = r.d.backup_codes.join("\\n");
+    $("go-on").href = r.d.redirect;
+    $("enroll-codes").classList.remove("hidden");
+  };
+})();
+</script>`;
+  return renderShell("两步验证 Two-step verification", body);
+}
+
+function renderDeniedPage({ client, user, pendingId, csrfToken }) {
+  const body = `
+<div class="login">
+  <div class="app"><i>${escapeHtml(String(client.name || "?").slice(0, 1).toUpperCase())}</i><div><b>${escapeHtml(client.name)}</b></div></div>
+  <h1>${t("没有访问权限", "No access")}</h1>
+  <p class="sub">${t(`你的账户（${user.email || user.username || ""}）不在这个应用的白名单里。如果你需要使用它，请联系管理员。`, `Your account (${user.email || user.username || ""}) is not on this app's list. Ask an administrator if you need it.`)}</p>
+  <form method="POST" action="/logout">
+    <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
+    <button type="submit" class="wide-btn">${t("换一个账户登录", "Sign in with another account")}</button>
+  </form>
+  <p class="sub" style="margin-top:10px"><a href="/account">${t("返回我的账户", "Back to my account")}</a></p>
+</div>`;
+  return renderShell("没有访问权限 No access", body);
+}
+
+function renderTwoStepCard({ user, hasPasskey }) {
+  const on = Number(user.totp_enabled) === 1;
+  const left = parseList(user.backup_codes).length;
+  const always = Number(user.mfa_always) === 1;
+  return `
+<div class="card">
+  <div class="hd"><div><h2>${t("两步验证", "Two-step verification")} ${on ? `<span class="tag ok">${t("已开启", "On")}</span>` : ""}</h2>
+    <small style="color:var(--sub)">${t("用验证器应用（基于时间的 6 位验证码）在登录时再确认一次。哪些应用要求它由管理员设置；你也可以要求每次登录都验证。", "An authenticator app (6-digit time-based codes) confirms it is you at sign-in. Administrators set which apps ask for it; you can also ask for it on every sign-in.")}</small></div>
+    ${on ? "" : `<button type="button" id="tf-setup" class="pri sm">${t("设置验证器应用", "Set up an authenticator app")}</button>`}</div>
+  <div class="bd">
+    <div id="tf-msg" class="alert hidden" style="margin-top:12px"></div>
+    <div id="tf-enroll" class="hidden" style="padding:8px 0">
+      <p class="sub">${t("在验证器应用里打开下面的链接，或手动输入密钥：", "Open the link below in your authenticator app, or type in the key:")}</p>
+      <p><a id="tf-uri" href="#">${t("在验证器应用中打开", "Open in the authenticator app")}</a></p>
+      <p class="mono" id="tf-secret" style="word-break:break-all"></p>
+      <label for="tf-code">${t("应用显示的 6 位数字", "The 6 digits it shows")}</label>
+      <input id="tf-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
+      <button type="button" id="tf-confirm" class="pri" style="margin-top:10px">${t("启用", "Turn on")}</button>
+    </div>
+    <pre id="tf-codes" class="mono hidden" style="font-size:14px;line-height:1.7"></pre>
+    ${on ? `
+    <div class="row"><div><b>${t("备用码", "Backup codes")}</b><small>${t(`还剩 ${left} 个`, `${left} left`)}</small></div>
+      <button type="button" class="sm" data-tf="regen">${t("重新生成", "Make new ones")}</button></div>
+    <div class="row"><div><b>${t("关闭两步验证", "Turn it off")}</b><small>${t("要求它的应用会在下次登录时让你重新设置。", "Apps that ask for it have you set it up again next time.")}</small></div>
+      <button type="button" class="outbad sm" data-tf="disable">${t("关闭", "Turn off")}</button></div>` : ""}
+    ${on || hasPasskey ? `
+    <div class="row"><div><b>${t("每次登录都要求两步验证", "Ask on every sign-in")}</b><small>${t("包括不要求它的应用。", "Also for apps that do not ask for it.")}</small></div>
+      <button type="button" class="sm" data-tf="always" data-on="${always ? 0 : 1}">${always ? t("已开启，点此关闭", "On: turn off") : t("开启", "Turn on")}</button></div>` : ""}
+  </div>
+</div>`;
+}
+
+// The account page's two-step script (it shares csrfToken, E and L with the page).
+const TWO_STEP_SCRIPT = `
+  (function() {
+    var $ = function(id) { return document.getElementById(id); };
+    function say(t, ok) { var m = $("tf-msg"); m.textContent = t; m.className = "alert" + (ok ? " ok" : ""); }
+    async function post(path, data) {
+      var r = await fetch(path, { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrfToken }, body: JSON.stringify(data) });
+      var d = {}; try { d = await r.json(); } catch (e) {}
+      return { ok: r.ok, d: d };
+    }
+    function showCodes(codes) { $("tf-codes").textContent = L("备用码（每个只能用一次，现在保存，之后不会再显示）：", "Backup codes (each good once; keep them now, they are not shown again):") + "\\n" + codes.join("\\n"); $("tf-codes").classList.remove("hidden"); }
+    if ($("tf-setup")) $("tf-setup").onclick = async function() {
+      var r = await post("/account/totp/setup", {});
+      if (!r.ok) return say(E(r.d.error, "无法开始设置", "Could not start"));
+      $("tf-uri").href = r.d.uri; $("tf-secret").textContent = r.d.secret.replace(/(.{4})/g, "$1 ").trim();
+      $("tf-enroll").classList.remove("hidden"); this.classList.add("hidden"); $("tf-code").focus();
+    };
+    if ($("tf-confirm")) $("tf-confirm").onclick = async function() {
+      var r = await post("/account/totp/confirm", { code: $("tf-code").value });
+      if (!r.ok) return say(E(r.d.error, "验证码不对", "That code did not fit"));
+      $("tf-enroll").classList.add("hidden"); say(L("两步验证已开启。", "Two-step verification is on."), true); showCodes(r.d.backup_codes);
+    };
+    document.addEventListener("click", async function(e) {
+      var b = e.target.closest && e.target.closest("[data-tf]");
+      if (!b) return;
+      var act = b.getAttribute("data-tf"), r;
+      if (act === "always") { r = await post("/account/mfa/always", { on: b.getAttribute("data-on") === "1" }); if (r.ok) location.reload(); else say(E(r.d.error, "操作失败", "That did not work")); return; }
+      var code = prompt(L("输入验证器应用的 6 位数字或一个备用码", "Enter the 6 digits from your authenticator app, or a backup code"));
+      if (!code) return;
+      r = await post(act === "regen" ? "/account/backup/regenerate" : "/account/totp/disable", { code: code });
+      if (!r.ok) return say(E(r.d.error, "操作失败", "That did not work"));
+      if (act === "regen") showCodes(r.d.backup_codes); else location.reload();
+    });
+  })();
+`;
+
+function policySummary(c) {
+  const p = clientPolicy(c);
+  const who = p.allowAll
+    ? t("所有注册用户", "Everybody with an account")
+    : t(`白名单 ${p.allowList.length} 项${p.allowUrl ? " + 应用提供的名单" : ""}`, `${p.allowList.length} listed${p.allowUrl ? " + the app's list" : ""}`);
+  const mfa = { off: t("两步验证：用户自选", "Second step: user's choice"), if_present: t("两步验证：有则验证", "Second step: if set up"), required: t("两步验证：强制", "Second step: required") }[p.mfa];
+  const ways = p.loginMethods.length ? t(`登录方式：${p.loginMethods.join("、")}`, `Sign-in: ${p.loginMethods.join(", ")}`) : t("登录方式：全部", "Sign-in: any");
+  return `<small>${who} · ${ways} · ${mfa}${p.passkeySkips ? "" : " · " + t("通行密钥也需两步", "passkeys need it too")}</small>`;
 }
 
 // ---- OAuth2 / OIDC Core Logic ----
@@ -1694,18 +2612,35 @@ async function handleAuthorize(request, env, url) {
   }
 
   const session = await getSession(request, env);
+  const client = await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(params.client_id).first();
+  const allowed = client ? clientPolicy(client).loginMethods : [];
+  const errorBack = (error) => {
+    const errUrl = new URL(params.redirect_uri);
+    errUrl.searchParams.set("error", error);
+    if (params.state) errUrl.searchParams.set("state", params.state);
+    return Response.redirect(errUrl.toString(), 302);
+  };
   if (!session || params.prompt === "login") {
-    if (params.prompt === "none") {
-      const errUrl = new URL(params.redirect_uri);
-      errUrl.searchParams.set("error", "login_required");
-      if (params.state) errUrl.searchParams.set("state", params.state);
-      return Response.redirect(errUrl.toString(), 302);
-    }
+    if (params.prompt === "none") return errorBack("login_required");
     const providers = await listConfiguredOAuthProviders(env);
-    return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env) }));
+    return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed }));
   }
 
-  const client = await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(params.client_id).first();
+  // the app's own rules: how one signs in to it, who may, the second step
+  const blocked = await policyGate(env, client, session);
+  if (blocked) {
+    if (params.prompt === "none") {
+      return errorBack({ login: "login_required", denied: "access_denied", mfa: "interaction_required" }[blocked.kind]);
+    }
+    if (blocked.kind === "login") {
+      const providers = await listConfiguredOAuthProviders(env);
+      return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed, errorMsg: "login_method_not_allowed" }));
+    }
+    if (blocked.kind === "denied") {
+      return htmlResponse(renderDeniedPage({ client, user: session.user, pendingId, csrfToken: session.sess.csrf_token || "" }), 403);
+    }
+    return Response.redirect(url.origin + "/mfa?pending=" + encodeURIComponent(pendingId), 302);
+  }
   const consentId = `${session.user.id}:${params.client_id}`;
   const existingConsent = await env.AUTH_DB.prepare("SELECT scope FROM consents WHERE id = ?").bind(consentId).first();
   const requestedScopes = String(params.scope || "").split(/\s+/).filter(Boolean);
@@ -1752,6 +2687,10 @@ async function handleAuthorizeConsent(request, env) {
   if (!pendingId) return jsonResponse({ error: "invalid_request", error_description: "missing pending_id" }, 400);
   const pending = await env.AUTH_KV.get("pending_auth:" + pendingId, { type: "json" });
   if (!pending) return jsonResponse({ error: "invalid_request", error_description: "expired pending_id" }, 400);
+  const consentClient = await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(pending.client_id).first();
+  if (await policyGate(env, consentClient, session)) {
+    return jsonResponse({ error: "access_denied", redirect: "/authorize?pending=" + encodeURIComponent(pendingId) }, 403);
+  }
   if (!(await consumeSingleUseToken(env, "pending_auth:" + pendingId, STATE_TTL))) {
     return jsonResponse({ error: "invalid_request", error_description: "pending_id already used" }, 400);
   }
@@ -1924,6 +2863,10 @@ async function handleToken(request, env, url) {
     const user = await env.AUTH_DB.prepare("SELECT id, email, username, name, picture, role FROM users WHERE id = ?")
       .bind(rtData.user_id).first();
     if (!user) return jsonResponse({ error: "invalid_grant" }, 400);
+    // taken off the app's list since: no new tokens
+    if (!(await accessAllowed(env, rtClient, user))) {
+      return jsonResponse({ error: "invalid_grant", error_description: "access_revoked" }, 400);
+    }
 
     const tokens = await mintTokenSet(env, issuer, user, rtData.client_id, rtData.scope, null, null, ["rt"]);
     return jsonResponse(tokens);
@@ -2006,37 +2949,38 @@ async function handlePasskeyLoginBegin(request, env, url) {
   });
 }
 
-async function handlePasskeyLoginFinish(request, env, url) {
-  const body = await parseRequestParams(request);
+// A passkey's answer to a challenge of `type` ("auth", "mfa"): the
+// challenge and the passkey when it holds, else the response to send.
+async function checkPasskeyAssertion(env, body, type) {
+  const fail = (error, status = 400) => ({ error: jsonResponse({ error }, status) });
   const chalId = body.challenge_id;
-  if (!chalId || !body.response || !body.rawId) {
-    return jsonResponse({ error: "invalid_request" }, 400);
-  }
+  if (!chalId || !body.response || !body.rawId) return fail("invalid_request");
   const chal = await env.AUTH_KV.get("webauthn_chal:" + chalId, { type: "json" });
-  if (!chal || chal.type !== "auth") return jsonResponse({ error: "invalid_challenge" }, 400);
+  if (!chal || chal.type !== type) return fail("invalid_challenge");
   if (!(await consumeSingleUseToken(env, "webauthn_chal:" + chalId, CHALLENGE_TTL))) {
-    return jsonResponse({ error: "invalid_challenge", error_description: "challenge already used" }, 400);
+    return { error: jsonResponse({ error: "invalid_challenge", error_description: "challenge already used" }, 400) };
   }
   await env.AUTH_KV.delete("webauthn_chal:" + chalId);
 
+  let clientData;
   const clientDataBytes = b64uDecode(body.response.clientDataJSON);
-  const clientData = JSON.parse(_dec.decode(clientDataBytes));
+  try { clientData = JSON.parse(_dec.decode(clientDataBytes)); } catch (_) { return fail("clientDataJSON verification failed"); }
   if (clientData.type !== "webauthn.get" || clientData.challenge !== chal.challenge || clientData.origin !== chal.origin) {
-    return jsonResponse({ error: "clientDataJSON verification failed" }, 400);
+    return fail("clientDataJSON verification failed");
   }
 
   const authData = b64uDecode(body.response.authenticatorData);
-  if (authData.length < 37) return jsonResponse({ error: "invalid authenticatorData" }, 400);
+  if (authData.length < 37) return fail("invalid authenticatorData");
   const expectedRpHash = await sha256(chal.rp_id);
   for (let i = 0; i < 32; i++) {
-    if (authData[i] !== expectedRpHash[i]) return jsonResponse({ error: "rpIdHash mismatch" }, 400);
+    if (authData[i] !== expectedRpHash[i]) return fail("rpIdHash mismatch");
   }
-  if ((authData[32] & 0x01) === 0) return jsonResponse({ error: "user presence flag missing" }, 400);
+  if ((authData[32] & 0x01) === 0) return fail("user presence flag missing");
   const signCount = ((authData[33] << 24) >>> 0) + (authData[34] << 16) + (authData[35] << 8) + authData[36];
 
   const credId = String(body.rawId);
   const pk = await env.AUTH_DB.prepare("SELECT * FROM passkeys WHERE id = ?").bind(credId).first();
-  if (!pk) return jsonResponse({ error: "passkey not registered" }, 401);
+  if (!pk) return fail("passkey not registered", 401);
 
   const clientHash = await sha256(clientDataBytes);
   const signedData = new Uint8Array(authData.length + clientHash.length);
@@ -2057,10 +3001,10 @@ async function handlePasskeyLoginFinish(request, env, url) {
     sig64,
     signedData
   );
-  if (!ok) return jsonResponse({ error: "passkey signature invalid" }, 401);
+  if (!ok) return fail("passkey signature invalid", 401);
 
   if ((signCount !== 0 || pk.sign_count !== 0) && signCount <= pk.sign_count) {
-    return jsonResponse({ error: "passkey sign_count rollback detected" }, 401);
+    return fail("passkey sign_count rollback detected", 401);
   }
 
   const now = Math.floor(Date.now() / 1000);
@@ -2070,8 +3014,14 @@ async function handlePasskeyLoginFinish(request, env, url) {
   // signature counter of 0, so the number of sign-ins is counted here.
   const uses = Number((await env.AUTH_KV.get("pk_uses:" + credId)) || 0) + 1;
   await env.AUTH_KV.put("pk_uses:" + credId, String(uses));
+  return { chal, pk };
+}
 
-  const sid = await createSession(env, request, pk.user_id, ["hwk", "pop"]);
+async function handlePasskeyLoginFinish(request, env, url) {
+  const body = await parseRequestParams(request);
+  const checked = await checkPasskeyAssertion(env, body, "auth");
+  if (checked.error) return checked.error;
+  const sid = await createSession(env, request, checked.pk.user_id, ["hwk", "pop"]);
   return jsonResponse(
     { ok: true, redirect: safeReturnTo(body.return_to, "/account") },
     200,
@@ -2177,12 +3127,16 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
   if (!prov) return jsonResponse({ error: "unknown_provider" }, 404);
 
   const session = await getSession(request, env);
+  // ?mfa=<pending>: this provider as the second step of that sign-in, for
+  // the account signed in here; it signs nobody in and links nothing
+  const mfaPending = url.searchParams.get("mfa") || "";
+  if (mfaPending && !session) return jsonResponse({ error: "login_required" }, 401);
   const state = randomToken(24);
   // the browser that starts this sign-in holds a secret the callback must
   // see again: a provider link with somebody else's state, finished in
   // another browser, signs nobody in and links nothing
   const binder = randomToken(24);
-  const returnTo = safeReturnTo(url.searchParams.get("return_to"), "/account");
+  const returnTo = mfaPending ? "/authorize?pending=" + encodeURIComponent(mfaPending) : safeReturnTo(url.searchParams.get("return_to"), "/account");
   await env.AUTH_KV.put(
     "oauth_state:" + state,
     JSON.stringify({
@@ -2190,7 +3144,9 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
       binder,
       provider: providerId,
       return_to: returnTo,
-      link_user_id: session ? session.user.id : null,
+      link_user_id: session && !mfaPending ? session.user.id : null,
+      mfa_user_id: mfaPending ? session.user.id : null,
+      mfa_sid: mfaPending ? session.sid : null,
       created_at: Math.floor(Date.now() / 1000),
     }),
     { expirationTtl: STATE_TTL }
@@ -2238,6 +3194,12 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
   if (st.link_user_id) {
     const now = await getSession(request, env);
     if (!now || now.user.id !== st.link_user_id) return jsonResponse({ error: "invalid_state" }, 400);
+  }
+  // and a second step for the session that asked for it
+  let mfaSession = null;
+  if (st.mfa_user_id) {
+    mfaSession = await getSession(request, env);
+    if (!mfaSession || mfaSession.sid !== st.mfa_sid || mfaSession.user.id !== st.mfa_user_id) return jsonResponse({ error: "invalid_state" }, 400);
   }
   if (!(await consumeSingleUseToken(env, "oauth_state:" + state, STATE_TTL))) {
     return jsonResponse({ error: "invalid_state", error_description: "state already used" }, 400);
@@ -2290,6 +3252,13 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
   const now = Math.floor(Date.now() / 1000);
   const fedId = `${providerId}:${profile.id}`;
   const existingFed = await env.AUTH_DB.prepare("SELECT user_id FROM federated_identities WHERE id = ?").bind(fedId).first();
+
+  if (mfaSession) {
+    // only the identity already linked to this very account counts
+    if (!existingFed || existingFed.user_id !== st.mfa_user_id) return jsonResponse({ error: "method_not_allowed" }, 403);
+    await markMfa(env, mfaSession, "oauth:" + providerId);
+    return new Response(null, { status: 302, headers: securityHeaders({ location: url.origin + st.return_to, "set-cookie": clearCookie(COOKIE_EXT_STATE, url) }) });
+  }
 
   if (existingFed && st.link_user_id && existingFed.user_id !== st.link_user_id) {
     return jsonResponse({ error: "identity_already_linked" }, 409);
@@ -2419,6 +3388,7 @@ async function handleAccountPage(request, env) {
     sessions,
     allProviders,
     csrfToken: session.sess.csrf_token || "",
+    twoStep: await fullUser(env, session.user.id),
   }));
 }
 
@@ -2539,6 +3509,16 @@ export default {
     if (oauthStartMatch && method === "GET") {
       return handleExternalOAuthStart(request, env, url, oauthStartMatch[1]);
     }
+
+    if (path === "/mfa" && method === "GET") return handleMfaPage(request, env, url);
+    if (path === "/mfa/verify" && method === "POST") return handleMfaVerify(request, env, url);
+    if (path === "/mfa/passkey/begin" && method === "POST") return handleMfaPasskeyBegin(request, env, url);
+    if (path === "/mfa/passkey/finish" && method === "POST") return handleMfaPasskeyFinish(request, env, url);
+    if (path === "/account/totp/setup" && method === "POST") return handleTotpSetup(request, env, url);
+    if (path === "/account/totp/confirm" && method === "POST") return handleTotpConfirm(request, env, url);
+    if (path === "/account/totp/disable" && method === "POST") return handleTotpDisable(request, env, url);
+    if (path === "/account/backup/regenerate" && method === "POST") return handleBackupRegenerate(request, env, url);
+    if (path === "/account/mfa/always" && method === "POST") return handleMfaAlways(request, env, url);
 
     if ((path === "/" || path === "/account") && method === "GET") return handleAccountPage(request, env);
     if (path === "/admin" && method === "GET") return handleAdminPage(request, env, url);

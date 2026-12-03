@@ -1110,3 +1110,264 @@ test("The trusted panel client sends codes only to this install's panel when it 
   const row = await env.AUTH_DB.prepare("SELECT redirect_uris FROM oauth_clients WHERE client_id = ?").bind("dashboard-fucloudflare").first();
   assert.deepEqual(JSON.parse(row.redirect_uris), ["https://panel.example.com/client/v4/auth/oauth/callback"]);
 });
+
+// ---- apps decide who may use them, how one signs in, and the second step ----
+
+function b32decode(s) {
+  const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = 0, value = 0;
+  const out = [];
+  for (const ch of s.replace(/[\s=]/g, "").toUpperCase()) {
+    value = (value << 5) | A.indexOf(ch);
+    bits += 5;
+    if (bits >= 8) { out.push((value >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return Buffer.from(out);
+}
+
+async function totpFor(secret, step) {
+  const { createHmac } = await import("node:crypto");
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(step));
+  const mac = createHmac("sha1", b32decode(secret)).update(msg).digest();
+  const off = mac[19] & 15;
+  return String((mac.readUInt32BE(off) & 0x7fffffff) % 1000000).padStart(6, "0");
+}
+
+function policyWorld() {
+  const env = makeEnv({ LINUXDO_CLIENT_ID: "", LINUXDO_CLIENT_SECRET: "" });
+  const base = "https://auth.fucloudflare.com";
+  const call = (path, init = {}) => worker.fetch(new Request(base + path, init), env, {});
+  const reg = async (username) => {
+    const r = await call("/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: `${username}@example.com`, username, password: "a long password here" }) });
+    assert.equal(r.status, 201);
+    return extractCookie(r, "fucf_auth_sid");
+  };
+  const login = async (username) => {
+    const r = await call("/login/password", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ identifier: username, password: "a long password here" }) });
+    assert.equal(r.status, 200);
+    return extractCookie(r, "fucf_auth_sid");
+  };
+  const csrfOf = async (cookie, page = "/account") => /var csrfToken = "([^"]+)"/.exec(await (await call(page, { headers: { cookie } })).text())[1];
+  const post = async (cookie, path, data) => {
+    const csrf = await csrfOf(cookie);
+    return call(path, { method: "POST", headers: { "content-type": "application/json", origin: base, cookie, "x-csrf-token": csrf }, body: JSON.stringify(data) });
+  };
+  const authorize = async (cookie, extra = {}) => {
+    const u = new URL(base + "/authorize");
+    const params = Object.assign({
+      response_type: "code", client_id: "dashboard-fucloudflare", redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback",
+      scope: "openid email offline_access", state: "s", code_challenge: await sha256B64u("verifier-verifier-verifier-verifier-1"), code_challenge_method: "S256",
+    }, extra);
+    for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
+    return call(u.pathname + u.search, { headers: cookie ? { cookie } : {} });
+  };
+  const follow = (cookie, res) => call(new URL(res.headers.get("location"), base).pathname + new URL(res.headers.get("location"), base).search, { headers: { cookie } });
+  const codeOf = (res) => res.status === 302 && new URL(res.headers.get("location")).origin === "https://dashboard.fucloudflare.com" ? new URL(res.headers.get("location")).searchParams.get("code") : null;
+  return { env, base, call, reg, login, csrfOf, post, authorize, follow, codeOf };
+}
+
+test("Apps: everybody by default, a list kept here, the app's own list behind an Authorization header, and a list that applies to refreshes too", async () => {
+  const w = policyWorld();
+  const boss = await w.reg("boss");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  const alice = await w.reg("alice");
+  const carol = await w.reg("carol");
+  const adminCsrf = await w.csrfOf(boss, "/admin");
+  const admin = (data) => w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: boss, "x-csrf-token": adminCsrf }, body: JSON.stringify(Object.assign({ id: "dashboard-fucloudflare" }, data)) });
+
+  // the panel takes every registered user unless told otherwise
+  assert.ok(w.codeOf(await w.authorize(carol)), "everybody with an account by default");
+  const before = await w.authorize(alice);
+  const tokRes = await w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({
+    grant_type: "authorization_code", code: w.codeOf(before), client_id: "dashboard-fucloudflare",
+    redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback", code_verifier: "verifier-verifier-verifier-verifier-1" }).toString() });
+  const tokens = await tokRes.json();
+  assert.ok(tokens.refresh_token);
+
+  // a list kept here
+  assert.equal((await admin({ action: "client-policy", allow_all: false, allow_list: [] })).status, 400, "a list that lets nobody in is refused");
+  assert.equal((await admin({ action: "client-policy", allow_all: false, allow_list: ["Alice@Example.com"] })).status, 200);
+  assert.ok(w.codeOf(await w.authorize(alice)), "on the list (addresses match whatever their case)");
+  const no = await w.authorize(carol);
+  assert.equal(no.status, 403);
+  assert.ok((await no.text()).includes("没有访问权限"));
+  const silent = await w.authorize(carol, { prompt: "none" });
+  assert.equal(new URL(silent.headers.get("location")).searchParams.get("error"), "access_denied");
+
+  // the app's own list, fetched with its Authorization value; that value never shows
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  let serve = (req) => new Response(JSON.stringify({ users: ["carol"] }), { headers: { "content-type": "application/json" } });
+  globalThis.fetch = async (input, init = {}) => {
+    const req = new Request(input, init);
+    seen.push([req.url, req.headers.get("authorization")]);
+    return serve(req);
+  };
+  try {
+    assert.equal((await admin({ action: "client-policy", allow_url: "http://lists.example/allow" })).status, 400, "HTTPS only");
+    assert.equal((await admin({ action: "client-policy", allow_url: "https://lists.example/allow", allow_url_auth: "Bearer s3cret" })).status, 200);
+    assert.ok(w.codeOf(await w.authorize(carol)), "on the app's list");
+    assert.deepEqual(seen.at(-1), ["https://lists.example/allow", "Bearer s3cret"]);
+    const page = await (await w.call("/admin", { headers: { cookie: boss } })).text();
+    assert.ok(!page.includes("s3cret") && page.includes('"has_auth":true'));
+    // what it serves is kept for a minute; a change of the settings drops it
+    const calls = seen.length;
+    assert.ok(w.codeOf(await w.authorize(carol)));
+    assert.equal(seen.length, calls, "kept, not fetched again");
+    serve = () => new Response("nope", { status: 500 });
+    assert.equal((await admin({ action: "client-policy", allow_url_auth: "" })).status, 200, "empty keeps the value");
+    assert.equal((await w.authorize(carol)).status, 403, "a list that cannot be read lets nobody in through it");
+    assert.ok(w.codeOf(await w.authorize(alice)), "the list kept here still does");
+    serve = () => new Response("someone\ncarol\n");
+    await admin({ action: "client-policy", allow_url_auth: "-" });
+    assert.ok(w.codeOf(await w.authorize(carol)), "one per line works too");
+    assert.equal(seen.at(-1)[1], null, "- cleared the Authorization value");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  // taken off the list: the refresh token stops working
+  await admin({ action: "client-policy", allow_list: ["boss"], allow_url: "" });
+  const rt = await w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: "dashboard-fucloudflare" }).toString() });
+  assert.equal(rt.status, 400);
+  assert.equal((await rt.json()).error_description, "access_revoked");
+
+  // and everybody again
+  await admin({ action: "client-policy", allow_all: true });
+  assert.ok(w.codeOf(await w.authorize(alice)));
+});
+
+test("Apps: which ways of signing in they take, and the second step off, if set up, required; codes, backup codes and the lock", async () => {
+  const w = policyWorld();
+  const boss = await w.reg("boss");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  const alice = await w.reg("alice");
+  const carol = await w.reg("carol");
+  const adminCsrf = await w.csrfOf(boss, "/admin");
+  const admin = (data) => w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: boss, "x-csrf-token": adminCsrf }, body: JSON.stringify(Object.assign({ id: "dashboard-fucloudflare" }, data)) });
+
+  // passkeys only: a password session is sent to sign in again, and the page offers only a passkey
+  assert.equal((await admin({ action: "client-policy", login_methods: ["passkey"] })).status, 200);
+  const relogin = await w.authorize(alice);
+  assert.equal(relogin.status, 200);
+  const html = await relogin.text();
+  assert.ok(html.includes("这个应用要求用下面的方式登录") && html.includes('id="form-login" class="hidden"') && html.includes('id="btn-passkey"'));
+  assert.equal(new URL((await w.authorize(alice, { prompt: "none" })).headers.get("location")).searchParams.get("error"), "login_required");
+  assert.equal((await admin({ action: "client-policy", login_methods: ["sms"] })).status, 400);
+  await admin({ action: "client-policy", login_methods: [] });
+
+  // required: somebody with nothing sets an authenticator app up on the spot
+  await admin({ action: "client-policy", mfa_policy: "required" });
+  const toMfa = await w.authorize(alice);
+  assert.equal(toMfa.status, 302);
+  const mfaUrl = new URL(toMfa.headers.get("location"), w.base);
+  assert.equal(mfaUrl.pathname, "/mfa");
+  const pending = mfaUrl.searchParams.get("pending");
+  assert.ok((await (await w.follow(alice, toMfa)).text()).includes("设置验证器应用"));
+  assert.equal(new URL((await w.authorize(alice, { prompt: "none" })).headers.get("location")).searchParams.get("error"), "interaction_required");
+  // the consent form cannot be used to step around it
+  const consent = await w.post(alice, "/authorize/consent", { pending_id: pending, decision: "allow" });
+  assert.equal(consent.status, 403);
+
+  const setup = await (await w.post(alice, "/account/totp/setup", {})).json();
+  assert.match(setup.secret, /^[A-Z2-7]{32}$/);
+  assert.ok(setup.uri.startsWith("otpauth://totp/fucloudflare%3Aalice%40example.com?secret=" + setup.secret));
+  const step = Math.floor(Date.now() / 1000 / 30);
+  assert.equal((await w.post(alice, "/account/totp/confirm", { code: "000000", pending_id: pending })).status, 401);
+  const confirmed = await (await w.post(alice, "/account/totp/confirm", { code: await totpFor(setup.secret, step), pending_id: pending })).json();
+  assert.equal(confirmed.backup_codes.length, 10);
+  assert.equal(confirmed.redirect, "/authorize?pending=" + pending);
+  const done = await w.call(confirmed.redirect, { headers: { cookie: alice } });
+  assert.ok(w.codeOf(done), "set up counts as this sign-in's second step");
+
+  // a new sign-in asks for a code: each time step once, then backup codes once each
+  const alice2 = await w.login("alice");
+  const again = await w.authorize(alice2);
+  const p2 = new URL(again.headers.get("location"), w.base).searchParams.get("pending");
+  const page = await (await w.follow(alice2, again)).text();
+  assert.ok(page.includes("验证器应用中的 6 位数字") && page.includes("用备用码") && !page.includes('id="f-pw"'), "no password after a password");
+  const verify = (data) => w.post(alice2, "/mfa/verify", Object.assign({ pending_id: p2 }, data));
+  assert.equal((await verify({ method: "password", password: "a long password here" })).status, 400, "the first step is no second one");
+  assert.equal((await verify({ method: "totp", code: await totpFor(setup.secret, step) })).status, 401, "a step already used");
+  const ok = await verify({ method: "totp", code: await totpFor(setup.secret, step + 1) });
+  assert.equal(ok.status, 200);
+  const amrCode = w.codeOf(await w.call((await ok.json()).redirect, { headers: { cookie: alice2 } }));
+  const amrTok = await (await w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({
+    grant_type: "authorization_code", code: amrCode, client_id: "dashboard-fucloudflare",
+    redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback", code_verifier: "verifier-verifier-verifier-verifier-1" }).toString() })).json();
+  const claims = JSON.parse(Buffer.from(amrTok.id_token.split(".")[1], "base64url").toString());
+  assert.deepEqual(claims.amr, ["pwd", "mfa", "otp"], "the app sees how the user signed in");
+
+  const alice3 = await w.login("alice");
+  const third = await w.authorize(alice3);
+  const p3 = new URL(third.headers.get("location"), w.base).searchParams.get("pending");
+  const verify3 = (data) => w.post(alice3, "/mfa/verify", Object.assign({ pending_id: p3 }, data));
+  assert.equal((await verify3({ method: "backup", code: confirmed.backup_codes[0].toUpperCase() })).status, 200, "a backup code, whatever its case");
+  const alice4 = await w.login("alice");
+  const fourth = await w.authorize(alice4);
+  const p4 = new URL(fourth.headers.get("location"), w.base).searchParams.get("pending");
+  const verify4 = (data) => w.post(alice4, "/mfa/verify", Object.assign({ pending_id: p4 }, data));
+  assert.equal((await verify4({ method: "backup", code: confirmed.backup_codes[0] })).status, 401, "each backup code once");
+  for (let i = 0; i < 4; i++) assert.equal((await verify4({ method: "totp", code: "123456" })).status, 401);
+  const locked = await verify4({ method: "totp", code: "654321" });
+  assert.equal(locked.status, 429, "after five wrong tries it is locked for a while");
+  assert.equal((await locked.json()).error, "mfa_locked");
+  assert.equal((await verify4({ method: "backup", code: confirmed.backup_codes[1] })).status, 429, "backup codes too");
+  await w.env.AUTH_KV.delete("mfa_fail:" + (await w.env.AUTH_DB.prepare("SELECT id FROM users WHERE username = 'alice'").first()).id);
+
+  // if set up: only those who have one are asked
+  await admin({ action: "client-policy", mfa_policy: "if_present" });
+  assert.ok(w.codeOf(await w.authorize(carol)), "carol has none: straight in");
+  assert.equal(new URL((await w.authorize(await w.login("alice"))).headers.get("location"), w.base).pathname, "/mfa");
+
+  // off: only who asked for it on every sign-in
+  await admin({ action: "client-policy", mfa_policy: "off" });
+  assert.ok(w.codeOf(await w.authorize(await w.login("alice"))));
+  assert.equal((await w.post(carol, "/account/mfa/always", { on: true })).status, 409, "nothing to ask for yet");
+  assert.equal((await w.post(alice, "/account/mfa/always", { on: true })).status, 200);
+  assert.equal(new URL((await w.authorize(await w.login("alice"))).headers.get("location"), w.base).pathname, "/mfa");
+  assert.ok(w.codeOf(await w.authorize(carol)));
+
+  // a second step this app does not take does not count for it
+  await admin({ action: "client-policy", mfa_policy: "required", mfa_methods: ["passkey"] });
+  const passkeyOnly = await w.authorize(alice);
+  assert.equal(new URL(passkeyOnly.headers.get("location"), w.base).pathname, "/mfa", "alice's code counts for apps that take codes, not this one");
+  const pk = new URL(passkeyOnly.headers.get("location"), w.base).searchParams.get("pending");
+  assert.equal((await w.post(alice, "/mfa/verify", { pending_id: pk, method: "totp", code: await totpFor(setup.secret, step + 1) })).status, 400);
+  await admin({ action: "client-policy", mfa_policy: "off", mfa_methods: [] });
+
+  // off again with a code (or a backup code); an admin can also reset it
+  assert.equal((await w.post(alice, "/account/totp/disable", { code: "000000" })).status, 401);
+  assert.equal((await w.post(alice, "/account/totp/disable", { code: confirmed.backup_codes[2] })).status, 200);
+  const row = await w.env.AUTH_DB.prepare("SELECT totp_enabled, mfa_always, backup_codes FROM users WHERE username = 'alice'").first();
+  assert.deepEqual([row.totp_enabled, row.mfa_always, row.backup_codes], [0, 0, "[]"]);
+  assert.ok(w.codeOf(await w.authorize(await w.login("alice"))));
+});
+
+test("A passkey sign-in counts as both steps unless the app says otherwise; a password is then the second step", async () => {
+  const w = policyWorld();
+  const boss = await w.reg("boss");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  const adminCsrf = await w.csrfOf(boss, "/admin");
+  const admin = (data) => w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: boss, "x-csrf-token": adminCsrf }, body: JSON.stringify(Object.assign({ id: "dashboard-fucloudflare" }, data)) });
+  // a session opened with a passkey (how it was opened is what counts here)
+  const uid = (await w.env.AUTH_DB.prepare("SELECT id FROM users WHERE username = 'boss'").first()).id;
+  const sid = "pk-session-" + Date.now();
+  const now = Math.floor(Date.now() / 1000);
+  await w.env.AUTH_KV.put("session:" + sid, JSON.stringify({ sid, csrf_token: "pk-csrf", user_id: uid, amr: ["hwk", "pop"], created_at: now, expires_at: now + 3600 }));
+  const cookie = "fucf_auth_sid=" + sid;
+
+  await admin({ action: "client-policy", mfa_policy: "required" });
+  assert.ok(w.codeOf(await w.authorize(cookie)), "a passkey is both steps");
+  await admin({ action: "client-policy", passkey_skips_mfa: false, mfa_methods: ["password"] });
+  const asked = await w.authorize(cookie);
+  const pending = new URL(asked.headers.get("location"), w.base).searchParams.get("pending");
+  assert.ok((await (await w.follow(cookie, asked)).text()).includes('id="f-pw"'), "the password is offered");
+  const post = (data) => w.call("/mfa/verify", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie, "x-csrf-token": "pk-csrf" }, body: JSON.stringify(data) });
+  assert.equal((await post({ pending_id: pending, method: "password", password: "wrong one" })).status, 401);
+  assert.equal((await post({ pending_id: pending, method: "password", password: "a long password here" })).status, 200);
+  assert.ok(w.codeOf(await w.authorize(cookie)), "passkey + password");
+  // no CSRF token, no second step
+  assert.equal((await w.call("/mfa/verify", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie }, body: JSON.stringify({ pending_id: pending, method: "password", password: "a long password here" }) })).status, 403);
+});
