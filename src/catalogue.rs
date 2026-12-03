@@ -311,6 +311,9 @@ routes! {
     }
     "Workers" {
         GET "/workers/scripts" "List Workers scripts";
+        GET "/workers/limits" "The CPU limits and quotas, and what your account uses of them";
+        PATCH "/workers/limits" "Change some of the CPU limits and quotas (administrators)";
+        PUT "/workers/limits" "Change some of the CPU limits and quotas (administrators)";
         GET "/workers/scripts/{name}" "A script's JavaScript source (not for viewers)";
         PUT "/workers/scripts/{name}" "Upload a script: JavaScript source, or a wrangler-style multipart form";
         DELETE "/workers/scripts/{name}" "Delete a script";
@@ -909,8 +912,11 @@ mod tests {
         assert_eq!(p("GET", "/zones/{zone_id}/dns_records")["role"], "viewer");
         assert_eq!(p("POST", "/zones/{zone_id}/purge_cache")["token"], "Cache Purge");
         assert_eq!(p("PUT", "/workers/scripts/{name}")["token"], "Workers Scripts Write");
-        assert_eq!(p("PUT", "/workers/scripts/{name}")["role"], "admin", "account-level writes are the administrators'");
-        assert_eq!(p("POST", "/zones/{zone_id}/workers/routes")["role"], "admin", "a zone's route to a Worker is the administrators'");
+        assert_eq!(p("PUT", "/workers/scripts/{name}")["role"], "editor", "a user's own Workers are theirs to change");
+        assert_eq!(p("POST", "/zones/{zone_id}/workers/routes")["role"], "editor", "routes to their own Workers in their own zones");
+        assert_eq!(p("GET", "/workers/limits")["role"], "viewer");
+        assert_eq!(p("PATCH", "/workers/limits")["role"], "admin", "the limits are the administrators' to change");
+        assert_eq!(p("PUT", "/steering/{rule_id}")["role"], "admin", "other account-level writes are still the administrators'");
         assert_eq!(p("POST", "/analytics_engine/sql")["token"], "Account Analytics Read", "a query is a read sent as a POST");
         assert_eq!(p("GET", "/users")["token"], Value::Null);
         assert_eq!(p("GET", "/users")["credentials"], "session");
