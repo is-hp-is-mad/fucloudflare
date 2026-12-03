@@ -1653,7 +1653,7 @@ async function viewWorkers() {
       card(`定时触发器配置 <span class="cnt">${withSettings.length}</span>`, "", table([
         { label: "Worker 脚本", fmt: w => `<b class="mono">${esc(w.id)}</b>` },
         { label: "Cron 表达式 (UTC)", fmt: w => w.crons.length ? chips(w.crons, "blue") : '<span class="hint">未配置</span>' },
-      ], withSettings, w => lk("cronEdit", "配置 Cron", { name: w.id }) + lk("cronRun", "立即触发 (/__scheduled)", { name: w.id }),
+      ], withSettings, w => lk("cronEdit", "配置 Cron", { name: w.id }) + lk("cronRun", "立即触发", { name: w.id }),
       "<b>还没有 Worker 脚本</b>请先创建一个 Worker 脚本。")) };
   }
 

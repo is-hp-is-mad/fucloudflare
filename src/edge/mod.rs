@@ -2698,35 +2698,11 @@ impl Edge {
         // what Scrape Shield does to the zone's pages for this visitor (crate::edge::scrape)
         let pages = scrape::Pages::of(settings, zone.zone.paused, info.threat);
         let mut resp = match worker {
+            // (a visitor never runs a Worker's scheduled handler: the authenticated
+            // API's `POST /workers/scripts/{name}/scheduled` does, for the panel's "run now")
             Some(script) => {
-                if info.path == "/__scheduled" {
-                    let q = info.query.trim_start_matches('?');
-                    let cron_expr = if q.is_empty() {
-                        None
-                    } else {
-                        q.split('&').find_map(|kv| {
-                            let (k, v) = kv.split_once('=')?;
-                            if k == "cron" {
-                                let plus_fixed = v.replace('+', " ");
-                                Some(percent_encoding::percent_decode_str(&plus_fixed).decode_utf8_lossy().into_owned())
-                            } else {
-                                None
-                            }
-                        })
-                    }
-                    .unwrap_or_else(|| script.crons.first().cloned().unwrap_or_else(|| "* * * * *".into()));
-                    if let Err(e) = crate::workers::cron::CronExpr::parse(&cron_expr) {
-                        return Err(EdgeError::new(400, "Invalid cron expression", e));
-                    }
-                    let ms = crate::sync::clock::unix_ms();
-                    crate::workers::run_scheduled(self.clone(), snap.clone(), script.clone(), &cron_expr, ms)
-                        .await
-                        .map_err(|e| EdgeError::new(500, "Scheduled worker failed", e))?;
-                    Response::new(full(Bytes::from_static(b"ok")))
-                } else {
-                    let body = body.collect(WORKER_BODY_LIMIT).await?;
-                    crate::workers::run(self.clone(), snap.clone(), script.clone(), info, body).await?
-                }
+                let body = body.collect(WORKER_BODY_LIMIT).await?;
+                crate::workers::run(self.clone(), snap.clone(), script.clone(), info, body).await?
             }
             None => self.fetch(&snap, zone, Outgoing { info, headers, body, on_upgrade, grpc, refresh: false }).await?,
         };

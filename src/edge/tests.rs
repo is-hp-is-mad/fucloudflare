@@ -969,6 +969,30 @@ async fn workers_proxy_route_and_fail_safely() {
     assert!(env.store.save_item::<WorkerRoute>(&env.zone, None, json!({ "pattern": "example.com/zz", "script": "missing" }), true).is_err());
 }
 
+#[tokio::test]
+async fn a_visitor_cannot_run_a_workers_scheduled_handler() {
+    let env = setup().await;
+    // its scheduled handler would reach the origin, then fail with what only the owner may read
+    deploy(
+        &env,
+        "cron",
+        "example.com/c/*",
+        r#"export default {
+             async fetch(request) { return new Response("fetch " + new URL(request.url).pathname); },
+             async scheduled(controller) {
+               await fetch("http://example.com/scheduled-ran");
+               throw new Error("cron-internal-detail");
+             }
+           }"#,
+    );
+    env.store.save_item::<WorkerRoute>(&env.zone, None, json!({ "pattern": "example.com/__scheduled*", "script": "cron" }), true).unwrap();
+    for uri in ["/__scheduled", "/__scheduled?cron=*+*+*+*+*"] {
+        let r = get(&env, "example.com", uri).await;
+        assert_eq!((r.status, r.body.as_str()), (200, "fetch /__scheduled"), "{uri}: the fetch handler answers it like any path");
+    }
+    assert_eq!(env.hits.load(Ordering::SeqCst), 0, "the scheduled handler never ran");
+}
+
 fn client_tls(alpn: &[u8]) -> rustls::ClientConfig {
     let mut cfg = (*tls::client_config(false).unwrap()).clone();
     cfg.alpn_protocols = vec![alpn.to_vec()];
