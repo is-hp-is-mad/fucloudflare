@@ -98,13 +98,37 @@ async fn a_node_record_reaches_the_loopback_of_this_node_and_of_another_one() {
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.body.contains("svc GET /x host=api.inside.example"), "{}", r.body);
 
+    // a hand-over signed right but naming an origin no record gives for a:
+    // refused, whoever holds the secret (an accelerate node does too)
+    let secret = Arc::new(AtomicUsize::new(0));
+    let secret_port = service(secret.clone()).await;
+    let elsewhere = crate::edge::tunnel::NodeOrigin {
+        address: "127.0.0.1".into(),
+        port: secret_port,
+        scheme: "http".into(),
+        sni: String::new(),
+        host_header: "app.inside.example".into(),
+    };
+    let relay = b.node_relay_target("a", "app.inside.example", &elsewhere).unwrap().relay;
+    let extra: String = relay.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    let r = ask_at(env.port, "GET", "app.inside.example", "/steal", &extra, "").await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(secret.load(Ordering::SeqCst), 0, "nothing reached the port no record names");
+    // the same, with the record's own port, goes through
+    let relay = b.node_relay_target("a", "app.inside.example", &crate::edge::tunnel::NodeOrigin { port: svc, ..elsewhere }).unwrap().relay;
+    let extra: String = relay.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    let r = ask_at(env.port, "GET", "app.inside.example", "/ok", &extra, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("svc GET /ok"), "{}", r.body);
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+
     // a forged hand-over from a visitor is no hand-over: dropped, and the request is a visitor's
     let now = chrono::Utc::now().timestamp();
     let forged = format!("Fucf-Node-Relay: {now} 127.0.0.1 {svc} http - app.inside.example {}\r\n", "ab".repeat(32));
     let r = ask_at(env.port, "GET", "www.example.com", "/echo-headers", &forged, "").await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.body.contains("host: www.example.com") && !r.body.to_ascii_lowercase().contains("fucf-node"), "{}", r.body);
-    assert_eq!(hits.load(Ordering::SeqCst), 3, "the forged header reached nothing");
+    assert_eq!(hits.load(Ordering::SeqCst), 4, "the forged header reached nothing");
 }
 
 #[tokio::test]
@@ -402,6 +426,8 @@ async fn a_hand_over_signed_with_the_token_counts_only_until_relays_are_strict()
     env.edge.use_fleet_token(FLEET_TOKEN);
     let hits = Arc::new(AtomicUsize::new(0));
     let svc = service(hits.clone()).await;
+    let zone = env.store.create_zone("inside.example").unwrap().id;
+    node_record(&env.store, &zone, "app", "a", svc);
 
     // a node not upgraded yet signs with the token's key; an upgraded one with the edge secret's
     for v2 in [false, true] {

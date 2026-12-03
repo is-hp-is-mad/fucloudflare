@@ -642,6 +642,17 @@ impl Edge {
                 host_header: host_header.to_string(),
             }
         };
+        // Only an origin that the configuration gives for this node: the
+        // header is signed with a secret every node (accelerate ones
+        // included) holds, and must not let one of them make this node
+        // connect wherever it likes.
+        let me = crate::fleet::self_name(&self.store, &self.edge_ips, self.node_name.get().map(String::as_str));
+        if !configured_node_origin(&self.store.snapshot(), &me, &origin) {
+            tracing::warn!(client = %ip, origin = %origin.address, port = origin.port, "a node relay names an origin no NODE record gives for this node: ignored");
+            let mut resp = Response::new(full("this node has no such origin"));
+            *resp.status_mut() = StatusCode::FORBIDDEN;
+            return Some(resp);
+        }
         let grpc = req.headers().get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
         let target = origin.local_target(grpc);
         let upgrade = req.headers().get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
@@ -1036,6 +1047,23 @@ impl NodeOrigin {
             relay: Vec::new(),
         }
     }
+}
+
+/// Does some `NODE` record that names `me` (in a zone of an administrator)
+/// have this origin: its address (127.0.0.1 when it gives none), and its
+/// port (the scheme's default when it gives none) or a port one of the
+/// zone's origin rules sets (the sending node may have taken it from a rule)?
+pub(crate) fn configured_node_origin(snap: &crate::store::Snapshot, me: &str, origin: &NodeOrigin) -> bool {
+    let default_port = if origin.scheme == "https" { 443 } else { 80 };
+    snap.zones.values().filter(|z| !z.zone.restricted_origins).any(|zone| {
+        zone.names.values().flatten().filter(|r| r.rtype == crate::store::NODE && r.proxied && r.content.eq_ignore_ascii_case(me)).any(|r| {
+            let o = r.origin.as_ref();
+            let address = o.and_then(|o| o.address.as_deref()).filter(|a| !a.is_empty()).unwrap_or("127.0.0.1");
+            address.eq_ignore_ascii_case(&origin.address)
+                && (o.and_then(|o| o.port).unwrap_or(default_port) == origin.port
+                    || zone.origin_rules.iter().any(|(rule, _)| rule.origin_port == Some(origin.port)))
+        })
+    })
 }
 
 fn or_dash(s: &str) -> &str {
