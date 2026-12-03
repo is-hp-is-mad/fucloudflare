@@ -45,6 +45,16 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// The time now, in unix seconds.
+pub fn unix_now() -> i64 {
+    now()
+}
+
+/// SHA-256 of `bytes`, in hex.
+pub fn digest_hex(bytes: &[u8]) -> String {
+    hex(&sha256(bytes))
+}
+
 fn random(len: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; len];
     ring::rand::SystemRandom::new().fill(&mut bytes).expect("the system has randomness");
@@ -488,6 +498,11 @@ struct ApiToken {
     modified_on: String,
     #[serde(default)]
     last_used: i64,
+    /// Set for an agent's grant (crate::mcp_auth): who asked for it, as the
+    /// agent named itself and where it was sent back to. Such a token is
+    /// taken only by the MCP endpoint and the API requests its tools make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
     sync: SyncMeta,
 }
@@ -498,7 +513,7 @@ impl ApiToken {
             "id": self.id, "name": self.name, "status": self.status, "issued_on": self.issued_on,
             "modified_on": self.modified_on, "not_before": self.not_before, "expires_on": self.expires_on,
             "last_used_on": (self.last_used > 0).then(|| crate::store::rfc3339(self.last_used)),
-            "policies": self.policies, "condition": self.condition,
+            "policies": self.policies, "condition": self.condition, "agent": self.agent,
         })
     }
 }
@@ -646,9 +661,21 @@ pub enum Via {
     Token,
     /// A user's Global API Key.
     ApiKey,
+    /// An agent's grant (crate::mcp_auth): what its owner may do, through MCP only.
+    Agent,
 }
 
 impl Principal {
+    /// Whether what this may do is narrowed by a token's policies: an API
+    /// token, or an agent's grant that its owner gave policies to.
+    pub fn scoped(&self) -> bool {
+        match self.via {
+            Via::Token => true,
+            Via::Agent => self.grant.as_ref().is_some_and(|g| !g.policies.is_empty()),
+            _ => false,
+        }
+    }
+
     /// The API token: the fleet's own tooling.
     pub fn system() -> Principal {
         Principal {
@@ -2134,7 +2161,9 @@ impl Accounts {
                 role: user.role,
                 session_id: None,
                 must_change_password: false,
-                via: Via::Token,
+                via: if t.agent.is_some() { Via::Agent } else { Via::Token },
+                // an agent's grant does what its owner may, through MCP only (crate::api::auth)
+                // (an agent's grant with no policies does what its owner may, through MCP only: crate::api::auth)
                 grant: Some(Arc::new(crate::tokens::Grant { token_id: t.id.clone(), policies: t.policies.clone() })),
             };
             let stale = at - t.last_used > 300;
@@ -2195,6 +2224,7 @@ impl Accounts {
             not_before,
             expires_on,
             issued_on: base.map(|b| b.issued_on.clone()).unwrap_or_else(|| at.clone()),
+            agent: base.and_then(|b| b.agent.clone()),
             modified_on: at,
             last_used: base.map(|b| b.last_used).unwrap_or(0),
             sync: SyncMeta::default(),
@@ -2226,6 +2256,110 @@ impl Accounts {
         Ok((view, value))
     }
 
+    /// An agent's grant for `user_id` (crate::mcp_auth), after they signed in
+    /// afresh and allowed it: what they may do, for `days`, through MCP only.
+    /// The value is shown this once.
+    pub fn create_agent_token(&self, user_id: &str, agent: &str, days: i64, client: &Client) -> Result<(Value, String), AuthError> {
+        self.check_writable()?;
+        let name: String = format!("Agent: {agent}").chars().take(120).collect();
+        let expires = chrono::Utc::now() + chrono::Duration::days(days);
+        let value = b64(&random(30));
+        let at = crate::store::now();
+        let mut token = ApiToken {
+            id: hex(&random(16)),
+            digest: hex(&sha256(value.as_bytes())),
+            user_id: user_id.to_string(),
+            name,
+            status: "active".into(),
+            policies: vec![],
+            condition: Default::default(),
+            not_before: None,
+            expires_on: Some(expires.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+            issued_on: at.clone(),
+            modified_on: at,
+            last_used: 0,
+            agent: Some(agent.chars().take(200).collect()),
+            sync: SyncMeta::default(),
+        };
+        let node = self.sync_node();
+        let (view, snap) = {
+            let mut data = self.data.lock().unwrap();
+            let Some(email) = data.users.iter().find(|u| u.id == user_id && !u.disabled).map(|u| u.email.clone()) else {
+                return Err(AuthError::disabled());
+            };
+            if data.tokens.iter().filter(|t| t.user_id == user_id).count() >= TOKENS_PER_USER {
+                return Err(AuthError::conflict("too many API tokens: delete some first"));
+            }
+            token.sync = stamp_acc(&mut data, &self.clock, &node, false);
+            data.deleted_tokens.remove(&token.id);
+            let view = token.view();
+            Self::record(&mut data, &self.clock, &node, &email, "agent.grant", token.name.clone(), &client.ip);
+            data.tokens.push(token);
+            (view, data.clone())
+        };
+        self.commit_snapshot(snap);
+        Ok((view, value))
+    }
+
+    /// Make the session `session_id` look `secs` older (tests of freshness).
+    #[cfg(test)]
+    pub fn age_session(&self, session_id: &str, secs: i64) {
+        if let Some(s) = self.data.lock().unwrap().sessions.iter_mut().find(|s| s.id == session_id) {
+            s.created -= secs;
+        }
+    }
+
+    /// When the session `session_id` was opened (unix seconds).
+    pub fn session_opened(&self, session_id: &str) -> Option<i64> {
+        self.data.lock().unwrap().sessions.iter().find(|s| s.id == session_id).map(|s| s.created)
+    }
+
+    /// Seal `claims` for an agent's sign-in (crate::mcp_auth): a client
+    /// registration (`kind` 'r', kept) or a code (`kind` 'c', good once).
+    /// Signed with a key of the fleet's own, so any node can read it.
+    pub fn seal_agent(&self, kind: char, claims: &Value, ttl: i64) -> String {
+        let secret = self.cluster_secret_bytes();
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &sha256(&[b"fucf-agent-v1:".as_slice(), &secret].concat()));
+        let body = json!({ "k": kind.to_string(), "jti": b64(&random(16)), "exp": now() + ttl, "c": claims });
+        let payload = b64(&serde_json::to_vec(&body).unwrap_or_default());
+        let tag = ring::hmac::sign(&key, format!("{kind}.{payload}").as_bytes());
+        format!("fucf_{kind}1.{payload}.{}", b64(tag.as_ref()))
+    }
+
+    /// The claims of a sealed value of `kind`, if it is ours and not expired;
+    /// a code ('c') is spent by reading it (the spent list replicates).
+    pub fn open_agent(&self, kind: char, sealed: &str) -> Option<Value> {
+        let rest = sealed.trim().strip_prefix(&format!("fucf_{kind}1."))?;
+        let (payload, sig) = rest.split_once('.')?;
+        let secret = self.cluster_secret_bytes();
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &sha256(&[b"fucf-agent-v1:".as_slice(), &secret].concat()));
+        ring::hmac::verify(&key, format!("{kind}.{payload}").as_bytes(), &unb64(sig)?).ok()?;
+        let body: Value = serde_json::from_slice(&unb64(payload)?).ok()?;
+        let (exp, jti) = (body["exp"].as_i64()?, body["jti"].as_str()?.to_string());
+        if body["k"].as_str() != Some(&kind.to_string()) || exp <= now() {
+            return None;
+        }
+        if kind == 'c' {
+            if self.check_writable().is_err() {
+                return None;
+            }
+            let snap = {
+                let mut data = self.data.lock().unwrap();
+                gc_account_state(&mut data, now(), unix_ms());
+                if data.spent_jti.contains_key(&jti) {
+                    return None;
+                }
+                data.local_rev = data.local_rev.saturating_add(1);
+                let rev = data.local_rev;
+                data.spent_jti.insert(jti.clone(), exp);
+                data.spent_jti_rev.insert(jti, rev);
+                data.clone()
+            };
+            self.commit_snapshot(snap);
+        }
+        Some(body["c"].clone())
+    }
+
     fn change_token<T>(&self, actor: &Principal, id: &str, what: &str, change: impl FnOnce(&mut ApiToken) -> Result<T, AuthError>, client: &Client) -> Result<T, AuthError> {
         self.check_writable()?;
         let node = self.sync_node();
@@ -2253,6 +2387,26 @@ impl Accounts {
             id,
             "token.update",
             |t| {
+                // an agent's grant (crate::mcp_auth) may be narrowed by policies, renamed or
+                // paused, but keeps its end: a longer one is asked for by signing in again
+                if t.agent.is_some() {
+                    let mut policies = spec.policies.clone().unwrap_or_else(|| t.policies.clone());
+                    let condition = spec.condition.clone().unwrap_or_else(|| t.condition.clone());
+                    if !policies.is_empty() {
+                        crate::tokens::validate(&mut policies, &condition).map_err(AuthError::invalid)?;
+                    }
+                    let name = spec.name.map(|n| n.trim().to_string()).unwrap_or_else(|| t.name.clone());
+                    if name.is_empty() || name.chars().count() > 120 {
+                        return Err(AuthError::invalid("a token needs a name (at most 120 characters)"));
+                    }
+                    let status = spec.status.unwrap_or_else(|| t.status.clone());
+                    if status != "active" && status != "disabled" {
+                        return Err(AuthError::invalid("status must be active or disabled"));
+                    }
+                    (t.name, t.status, t.policies, t.condition) = (name, status, policies, condition);
+                    t.modified_on = crate::store::now();
+                    return Ok(t.view());
+                }
                 *t = Self::token_fields(spec, Some(&*t))?;
                 Ok(t.view())
             },
@@ -2269,6 +2423,10 @@ impl Accounts {
             id,
             "token.roll",
             |t| {
+                // an agent's grant is given only by its owner signing in afresh (crate::mcp_auth)
+                if t.agent.is_some() {
+                    return Err(AuthError::conflict("an agent's grant is not rolled: the agent asks for a new one by signing in again"));
+                }
                 t.digest = digest;
                 t.modified_on = crate::store::now();
                 Ok(())

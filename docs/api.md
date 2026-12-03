@@ -63,8 +63,12 @@ Errors (HTTP status, `errors[].code`):
 ```
 GET    /api_catalogue                     every route: method, path, permission, summary and section; ?method=, ?search=
                                           (words found in the path, summary or section), page, per_page; any valid token
-POST   /mcp                               the MCP endpoint (below); any valid token, each tool call checked as itself
+POST   /mcp                               the MCP endpoint (below); an agent's grant only, each tool call checked as itself
 GET    /mcp  DELETE                       405 (Allow: POST): no event stream, no sessions
+POST   /mcp/register                      an MCP client registers (no credentials)
+GET    /mcp/authorize                     the page where the owner signs in again and allows the agent
+POST   /mcp/authorize/approve             allow or turn away, with a panel session at most ten minutes old
+POST   /mcp/token                         the code and its verifier for the agent's grant (no credentials)
 ```
 
 ```sh
@@ -84,8 +88,46 @@ document, as the MCP resource names it (the part after `#` is the heading's anch
 
 `POST /client/v4/mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server built into
 every node: the Streamable HTTP transport, protocol version `2025-06-18` (`2025-03-26` is agreed to
-when a client asks for it), answering each POST with one JSON body (no event stream). It takes the
-same credentials as the rest of the API, and a request without them gets the API's own 401.
+when a client asks for it), answering each POST with one JSON body (no event stream).
+
+It takes only an agent's grant, which the agent's owner gives by signing in to the panel again,
+whatever session they already have, two-step verification included. A panel session, an API token,
+the Global API Key and the fleet token are all answered `401` with `WWW-Authenticate: Bearer
+resource_metadata="<base>/.well-known/oauth-protected-resource/client/v4/mcp"`, which MCP clients
+follow (OAuth 2.1 with PKCE, as the MCP authorization spec has it):
+
+```
+GET  /.well-known/oauth-protected-resource[/client/v4/mcp]     resource, authorization_servers
+GET  /.well-known/oauth-authorization-server[/client/v4/mcp]   the endpoints below; S256 only, no client secret
+POST /mcp/register             {"client_name", "redirect_uris": [...]}  (RFC 7591; 201, the client_id)
+GET  /mcp/authorize            ?response_type=code&client_id&redirect_uri&code_challenge&code_challenge_method=S256&state
+POST /mcp/authorize/approve    {the same, "decision": "allow" | "deny"}  with a panel session
+POST /mcp/token                grant_type=authorization_code&code&code_verifier&client_id&redirect_uri
+```
+
+- `<base>` is `https://` and the panel's host (`--panel-host`), else the host asked for (`http://` only
+  for `localhost` and `127.0.0.1`).
+- Registration keeps nothing: the `client_id` is the registration itself, sealed with the fleet's own
+  key, so every node knows it. `redirect_uris` are `https://` addresses, or `http://` to `localhost`,
+  `127.0.0.1` or `[::1]` (any port there, RFC 8252), one to five, no user part or fragment.
+- `/mcp/authorize` is a page of the node's own: it checks the client and the redirect first (an error
+  there is shown on the page, nothing goes back), names the agent and where it goes back to, and has
+  the owner sign in again: password and the second step, a passkey, or single sign-on (with
+  `prompt=login&max_age=0`, back to the page). Then it asks to allow the agent. The page cannot be
+  framed and runs no inline script.
+- Allowing takes a panel session opened in the last ten minutes (an API token, an agent's grant or an
+  older session gets 403); the page signs that session out again and sends the browser back with
+  `code` and `state` (or `error=access_denied`). The code lasts two minutes and is good for one try,
+  for that client, that `redirect_uri` and that verifier.
+- `/mcp/token` answers `{"access_token", "token_type": "Bearer", "expires_in"}`: the grant, an API
+  token of the owner's named `Agent: <client name>`, good for 90 days. It is shown with the other API
+  tokens; there it may be renamed, paused, narrowed with policies (then it does no more than those) or
+  deleted, but not rolled or made to last longer. When it runs out, the agent asks again the same way.
+  There is no refresh token.
+- The grant is taken by the MCP endpoint and by the API requests its tool calls make (and
+  `/user/tokens/verify`), never by the API directly. Through tools it does what its owner may, except
+  their sign-in and credentials (`/account/*`, `/user/tokens`), the panel's users, `/oauth`,
+  `/backup`, replication, and of `/auth_service` only `/auth_service/clients`.
 
 - Methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`
   (and `resources/templates/list`, empty). Notifications (`notifications/initialized`, ...) and
@@ -101,8 +143,9 @@ same credentials as the rest of the API, and a request without them gets the API
   name was pointed at a node (DNS rebinding) cannot use it. Programs send no `Origin`.
 
 A tool call is one API request, made through the API's own router with the caller's credentials: the
-token's policies, the panel role, who owns the zone and every check of the body apply exactly as to a
-request from outside, and nothing can be done through MCP that the same token cannot do directly.
+grant's policies, if any, the owner's panel role, who owns the zone and every check of the body apply
+exactly as to a request from outside, and nothing can be done through MCP that the owner cannot do
+directly.
 The answer becomes a tool result of two text parts: a one-line summary (status, how many items, which
 page of how many) and the API's `result` as JSON (text as it is, such as a Worker's source; base64
 for bytes that are not UTF-8). A refusal or failure is a result with `"isError": true`, carrying the
@@ -152,6 +195,8 @@ come back the same way, so the agent can correct them.
 | `fucf_request_logs` | `GET /zones/{zone_id}/logs/requests` (since, limit, status, host, path, ip) | read-only |
 | `fucf_vuln_patches_list` | `GET /vuln_patches/rules` (search, cve, kev, action, hits, page, per_page) | read-only |
 | `fucf_vuln_patch_override` | `PATCH /vuln_patches/rules/{rule_id}` (changes) | destructive, idempotent |
+| `fucf_auth_clients_list` | `GET /auth_service/clients` | read-only |
+| `fucf_auth_client_policy_update` | `PATCH /auth_service/clients/{client_id}/policy` (changes) | destructive, idempotent |
 | `fucf_api_catalogue` | `GET /api_catalogue` (search, method, page, per_page) | read-only |
 | `fucf_api_request` | any route: method, path (starting with `/client/v4/`), query, body | destructive |
 
@@ -175,8 +220,10 @@ curl -s -X POST $BASE/mcp -H "Authorization: Bearer $TOKEN" -H "Content-Type: ap
 
 For clients that only start a process and speak MCP over stdio, `fucf mcp --url
 https://panel.example.com/client/v4/mcp` bridges: it reads JSON-RPC lines from stdin, POSTs each to
-the endpoint with the token from the environment variable `FUCF_MCP_TOKEN`, and writes the answers to
-stdout, one per line. It refuses `http://` except to the node itself, so the token does not cross the
+the endpoint with the grant, and writes the answers to stdout, one per line. Run it once with
+`--login` to get the grant: it prints the authorize page's address, takes the browser back on
+`127.0.0.1` and keeps the grant in `$XDG_CONFIG_HOME/fucf/mcp-grant` (else `~/.config/fucf/mcp-grant`,
+readable only by its owner); `FUCF_MCP_TOKEN`, when set, is used instead. It refuses `http://` except to the node itself, so the token does not cross the
 network in clear text. An HTTP error that is not JSON-RPC (a 401 of the API, say) becomes a JSON-RPC
 error (`-32000`) for that request.
 
@@ -2636,7 +2683,22 @@ Every app registered with the provider (an OAuth client, the panel's own
 the provider set it on its admin page (`admin_url`, the "Sign-in policy"
 button of each app), or with that page's own API: `POST https://<host>/admin/api`
 with the page's session cookie, the same `Origin` and its `x-csrf-token`.
-The fleet's API does not reach it (the provider's users are not the fleet's).
+The fleet's administrators also read and change it through the fleet's API
+(and so MCP: `fucf_auth_clients_list`, `fucf_auth_client_policy_update`),
+which asks the provider as fucf itself; no API token reaches these routes:
+
+```
+GET   /auth_service/clients                      the apps: client_id, name, redirect_uris, trusted, created_at,
+                                                 the fields below (allow_url_auth: whether it is set),
+                                                 admins_not_listed
+PATCH /auth_service/clients/{client_id}/policy   {"allow_all", "allow_list", "allow_url", "allow_url_auth",
+                                                 "login_methods", "mfa_policy", "mfa_methods", "passkey_skips_mfa"}
+```
+
+The `PATCH` answers the app as `GET` lists it, with the warning below in
+`messages` when it applies; 404 for an unknown app, 400 (with the reason)
+for a value the provider refuses, 409 while the provider is off. The admin
+page's own API takes:
 
 ```
 {"action": "client-policy", "id": "<client_id>",

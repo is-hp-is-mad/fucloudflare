@@ -93,6 +93,12 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/auth/oauth/login", get(oauth_login))
         .route("/auth/oauth/callback", get(oauth_callback))
         .route("/auth/oauth/handoff", post(oauth_handoff))
+        // an agent's first connection (crate::mcp_auth): it registers, its owner signs in afresh on
+        // the authorize page and allows it, and it trades the code for its grant
+        .route("/mcp/register", post(crate::mcp_auth::register))
+        .route("/mcp/authorize", get(crate::mcp_auth::authorize_page))
+        .route("/mcp/authorize.js", get(crate::mcp_auth::authorize_js))
+        .route("/mcp/token", post(crate::mcp_auth::token))
         .layer(middleware::from_fn(client_of));
     let v4 = Router::new()
         .route("/account", get(account))
@@ -126,6 +132,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/accounts/{account_id}", get(get_account))
         // for agents: the routes as data (crate::catalogue), and MCP (crate::mcp)
         .route("/api_catalogue", get(api_catalogue))
+        .route("/mcp/authorize/approve", post(crate::mcp_auth::approve))
         .route(
             "/mcp",
             post(crate::mcp::post)
@@ -300,6 +307,11 @@ pub fn router(state: Arc<ApiState>) -> Router {
     let app: Router = Router::new()
         .route("/", get(panel_html))
         .route("/fonts/{name}", get(font))
+        // where an MCP client learns how to ask for a grant (crate::mcp_auth)
+        .route("/.well-known/oauth-protected-resource", get(crate::mcp_auth::protected_resource))
+        .route("/.well-known/oauth-protected-resource/client/v4/mcp", get(crate::mcp_auth::protected_resource))
+        .route("/.well-known/oauth-authorization-server", get(crate::mcp_auth::authorization_server))
+        .route("/.well-known/oauth-authorization-server/client/v4/mcp", get(crate::mcp_auth::authorization_server))
         .nest("/client/v4", open.merge(v4))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, 7000, "No route for that URI".into()) })
         .layer(middleware::from_fn(security_headers))
@@ -417,7 +429,12 @@ pub(crate) fn account_path(mut req: Request) -> Result<Request, ApiError> {
     // would be handed three. Nothing else here needs them: the client is
     // read from headers, the server adds no ConnectInfo, and no API route
     // upgrades the connection (hyper's upgrade handle goes with the rest).
+    // (all but the mark of a tool call, which an agent's grant needs: crate::mcp::McpCall)
+    let tool_call = req.extensions().get::<crate::mcp::McpCall>().copied();
     *req.extensions_mut() = axum::http::Extensions::new();
+    if let Some(mark) = tool_call {
+        req.extensions_mut().insert(mark);
+    }
     Ok(req)
 }
 
@@ -580,7 +597,7 @@ pub(crate) fn permitted(role: Role, method: &axum::http::Method, path: &str) -> 
     let reads = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
     // the route list, and the MCP endpoint: a POST for everybody, since each
     // tool call it makes is a request of its own, checked here as that request
-    let own = under("/account") || under("/user") || path == "/api_catalogue" || path == "/mcp";
+    let own = under("/account") || under("/user") || path == "/api_catalogue" || under("/mcp");
     let admins = under("/users")
         || under("/oauth")
         || under("/audit")
@@ -637,13 +654,18 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
         };
         who
     };
+    let path = req.uri().path().to_string();
+    let path = path.as_str();
+    // the MCP endpoint takes only an agent's grant, which its owner gives by
+    // signing in afresh (crate::mcp_auth); without one the agent is told where to ask
+    if path == "/mcp" && !matches!(who, Ok(Some(Principal { via: Via::Agent, .. }))) {
+        return crate::mcp_auth::unauthorized(req.headers(), st.panel_host.as_deref());
+    }
     let who = match who {
         Ok(Some(who)) => who,
         Ok(None) => return ApiError(StatusCode::UNAUTHORIZED, 10000, "Authentication error".into()).into_response(),
         Err(e) => return ApiError::from(e).into_response(),
     };
-    let path = req.uri().path().to_string();
-    let path = path.as_str();
     if who.must_change_password
         && !matches!((req.method().as_str(), path), ("GET", "/account") | ("POST", "/account/password") | ("POST", "/account/logout"))
     {
@@ -657,6 +679,17 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
         // the key opens what its owner may do, but not the owner's credentials
         Via::ApiKey => !(path == "/account" || path.starts_with("/account/") || path.starts_with("/replication")),
         Via::Session | Via::System => true,
+        // an agent's grant: the MCP endpoint and the requests its tool calls
+        // make, as its owner, but never the owner's sign-in, credentials or users
+        Via::Agent => {
+            let narrowed = !who.scoped() || who.grant.as_ref().is_some_and(|g| g.allows(req.method().as_str(), path, who.user_id.as_deref().unwrap_or_default()));
+            let under = |prefix: &str| path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));
+            (path == "/mcp" || path == "/user/tokens/verify" || req.extensions().get::<crate::mcp::McpCall>().is_some())
+                && !(under("/account") || under("/users") || under("/oauth") || under("/replication") || under("/backup"))
+                && !(under("/user/tokens") && path != "/user/tokens/verify")
+                && !(under("/auth_service") && !under("/auth_service/clients"))
+                && (narrowed || path == "/mcp" || path == "/user/tokens/verify")
+        }
     };
     if !token_allows {
         return ApiError(StatusCode::FORBIDDEN, 9109, "Unauthorized to access requested resource".into()).into_response();
@@ -664,7 +697,7 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
     // the built-in auth service's own KV namespace and D1 database hold its
     // live sessions, codes and signing key: like `/auth_service` itself they
     // are never an API token's, whatever KV or D1 rights it was given
-    if who.via == Via::Token && reserved_storage(path).is_some_and(|id| st.store.with_data(|d| crate::workers::auth_service::is_reserved(d, &id))) {
+    if matches!(who.via, Via::Token | Via::Agent) && reserved_storage(path).is_some_and(|id| st.store.with_data(|d| crate::workers::auth_service::is_reserved(d, &id))) {
         return ApiError(StatusCode::FORBIDDEN, 9109, "Unauthorized to access requested resource".into()).into_response();
     }
     // zones are their owners' (crate::tenancy), for every path under /zones/{zone_id}
@@ -895,7 +928,20 @@ fn extract_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<String>
     None
 }
 
-async fn oauth_login(State(st): St, headers: axum::http::HeaderMap) -> Response {
+/// Where single sign-on started from the page that allows an agent in (crate::mcp_auth) goes back to.
+const THEN_COOKIE: &str = "fucf_oauth_then";
+
+/// A `then` the sign-on may go back to: the agent authorize page of this node, and nothing else.
+fn sign_on_then(then: &str) -> Option<&str> {
+    let ok = then.len() <= 4000
+        && then.starts_with("/client/v4/mcp/authorize?")
+        && then.bytes().all(|b| b.is_ascii_graphic())
+        && !then.contains("//")
+        && !then.contains('\\');
+    ok.then_some(then)
+}
+
+async fn oauth_login(State(st): St, headers: axum::http::HeaderMap, Query(q): Params) -> Response {
     let cfg = st.accounts.oauth_config();
     if !cfg.enabled || cfg.issuer_url.is_empty() || cfg.client_id.is_empty() {
         return oauth_error_redirect("oauth_not_configured", false);
@@ -915,7 +961,8 @@ async fn oauth_login(State(st): St, headers: axum::http::HeaderMap) -> Response 
     let (redirect_uri, secure) = oauth_redirect_uri(&cfg, &headers, st.panel_host.as_deref());
     let scopes = if cfg.scopes.is_empty() { "openid profile email" } else { cfg.scopes.as_str() };
     let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
-    let auth_url = format!(
+    let then = q.get("then").and_then(|t| sign_on_then(t));
+    let mut auth_url = format!(
         "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
         crate::oauth::endpoint(&cfg.issuer_url, "authorize"),
         enc(&cfg.client_id),
@@ -925,11 +972,17 @@ async fn oauth_login(State(st): St, headers: axum::http::HeaderMap) -> Response 
         enc(&nonce),
         enc(&challenge),
     );
-    let mut cookie = format!("fucf_oauth={sealed}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600");
-    if secure {
-        cookie.push_str("; Secure");
+    // allowing an agent in takes a fresh sign-in at the provider too
+    if then.is_some() {
+        auth_url.push_str("&prompt=login&max_age=0");
     }
-    oauth_redirect_response(&auth_url, &[cookie])
+    let flags = if secure { "; Secure" } else { "" };
+    let cookie = format!("fucf_oauth={sealed}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600{flags}");
+    let then_cookie = match then {
+        Some(t) => format!("{THEN_COOKIE}={}; Path=/client/v4/auth/oauth/callback; HttpOnly; SameSite=Lax; Max-Age=600{flags}", enc(t)),
+        None => format!("{THEN_COOKIE}=; Path=/client/v4/auth/oauth/callback; HttpOnly; SameSite=Lax; Max-Age=0"),
+    };
+    oauth_redirect_response(&auth_url, &[cookie, then_cookie])
 }
 
 async fn oauth_callback(
@@ -1008,7 +1061,14 @@ async fn oauth_callback(
     if secure {
         cookie.push_str("; Secure");
     }
-    oauth_redirect_response("/#/?oauth_handoff=1", &[clear_oauth, cookie])
+    let then = extract_cookie(&headers, THEN_COOKIE)
+        .and_then(|t| percent_encoding::percent_decode_str(&t).decode_utf8().ok().map(|t| t.into_owned()))
+        .filter(|t| sign_on_then(t).is_some());
+    let clear_then = format!("{THEN_COOKIE}=; Path=/client/v4/auth/oauth/callback; HttpOnly; SameSite=Lax; Max-Age=0");
+    match then {
+        Some(then) => oauth_redirect_response(&format!("{then}&sso=1"), &[clear_oauth, clear_then, cookie]),
+        None => oauth_redirect_response("/#/?oauth_handoff=1", &[clear_oauth, clear_then, cookie]),
+    }
 }
 
 /// The cookie that carries an OAuth sign-in from the callback to the panel, and where it is sent.
@@ -1627,7 +1687,7 @@ async fn list_zones(State(st): St, axum::Extension(who): Who, Query(q): Params) 
         .filter(|z| name.as_ref().is_none_or(|n| &z.name == n))
         .filter(|z| status.is_none_or(|s| &z.status == s))
         // a token sees the zones it names; nobody but administrators sees other users' zones
-        .filter(|z| who.grant.as_ref().is_none_or(|g| g.sees_zone(&z.id)))
+        .filter(|z| !who.scoped() || who.grant.as_ref().is_some_and(|g| g.sees_zone(&z.id)))
         .filter(|z| crate::tenancy::may_see(&who, z.owner.as_deref()))
         .map(zone_json)
         .collect();
@@ -2371,6 +2431,80 @@ fn auth_service_routes() -> Router<Arc<ApiState>> {
         .route("/auth_service", get(get_auth_service).put(put_auth_service))
         .route("/auth_service/migrate", post(migrate_auth_service))
         .route("/auth_service/rollback", post(rollback_auth_service))
+        // who may sign in to each of its apps, and how (also an agent's, through MCP: crate::mcp_auth)
+        .route("/auth_service/clients", get(list_auth_clients))
+        .route("/auth_service/clients/{client_id}/policy", axum::routing::patch(patch_auth_client_policy))
+}
+
+/// One of the provider's administrators' actions on its apps, asked of the
+/// provider's own script as fucf: the key it takes is a variable set for
+/// this one run (crate::workers::auth_service::INTERNAL_VAR).
+async fn auth_service_call(st: &Arc<ApiState>, body: Value) -> Result<Value, ApiError> {
+    use crate::workers::auth_service as svc;
+    let snap = st.store.snapshot();
+    let found = st.store.with_data(|d| svc::current(d).and_then(|a| a.script().map(|s| (a.host.clone(), s))));
+    let Some((host, mut script)) = found else {
+        return Err(ApiError(StatusCode::CONFLICT, 1000, "the built-in sign-in service is not on".into()));
+    };
+    let key = {
+        use ring::rand::SecureRandom;
+        let mut bytes = [0u8; 32];
+        ring::rand::SystemRandom::new().fill(&mut bytes).map_err(|_| bad("no randomness"))?;
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    script.vars.insert(svc::INTERNAL_VAR.to_string(), key.clone());
+    let info = crate::expr::ReqInfo {
+        method: "POST".into(),
+        host,
+        path: "/admin/api".into(),
+        ssl: true,
+        headers: vec![("content-type".into(), "application/json".into()), ("x-fucf-internal".into(), key)],
+        ..Default::default()
+    };
+    let resp = crate::workers::run(st.edge.clone(), snap, Arc::new(script), info, Bytes::from(body.to_string()))
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, 1000, format!("the sign-in service did not answer: {e:?}")))?;
+    let status = resp.status();
+    let bytes = {
+        let body: axum::body::Body = axum::body::Body::new(resp.into_body());
+        axum::body::to_bytes(body, 8 << 20).await.map_err(|_| bad("the sign-in service's answer is too long"))?
+    };
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| ApiError(StatusCode::BAD_GATEWAY, 1000, "the sign-in service did not answer JSON".into()))?;
+    if !status.is_success() {
+        let why = match v["error"].as_str().unwrap_or("error") {
+            "empty_allow_list" => "nobody could sign in: allow everyone, or give a list or a URL".to_string(),
+            "invalid_request" if status == StatusCode::NOT_FOUND => "no such app".to_string(),
+            "invalid_request" => "a value is not valid (see the doc: allow_list, allow_url, login_methods, mfa_policy, mfa_methods)".to_string(),
+            other => other.to_string(),
+        };
+        let status = if status == StatusCode::NOT_FOUND { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+        return Err(ApiError(status, 1000, why));
+    }
+    Ok(v)
+}
+
+/// `GET /auth_service/clients`: the provider's apps, with who may sign in to each and how.
+async fn list_auth_clients(State(st): St) -> ApiResult {
+    let v = auth_service_call(&st, json!({ "action": "clients-list" })).await?;
+    ok(v["clients"].clone())
+}
+
+/// `PATCH /auth_service/clients/{client_id}/policy`: change who may sign in to one app, and how.
+async fn patch_auth_client_policy(State(st): St, Path(client_id): Path<String>, bytes: Bytes) -> ApiResult {
+    const FIELDS: &[&str] = &["allow_all", "allow_list", "allow_url", "allow_url_auth", "login_methods", "mfa_policy", "mfa_methods", "passkey_skips_mfa"];
+    let Value::Object(mut b) = body::<Value>(&bytes)? else { return Err(bad("the body must be an object")) };
+    if let Some(k) = b.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+        return Err(bad(format!("unknown field '{k}' (known: {})", FIELDS.join(", "))));
+    }
+    b.insert("action".into(), json!("client-policy"));
+    b.insert("id".into(), json!(client_id));
+    let v = auth_service_call(&st, Value::Object(b)).await?;
+    Ok(Json(json!({
+        "success": true,
+        "errors": [],
+        "messages": v["warning"].as_str().map(|w| vec![json!({ "code": w, "message": v["message"] })]).unwrap_or_default(),
+        "result": v["client"],
+    })))
 }
 
 /// `https://<panel host>` of this node, if it has one: the provider's
@@ -2763,7 +2897,7 @@ async fn create_ruleset(State(st): St, Extension(who): Who, Path(zone_id): Path<
     let phase = crate::rulesets::phase_in(&b)?;
     // the path (no phase in it) only asks a token for the firewall permission;
     // what is created needs the phase's own as well
-    if who.via == Via::Token {
+    if who.scoped() {
         let path = format!("/zones/{zone_id}/rulesets/phases/{phase}/entrypoint");
         if !who.grant.as_ref().is_some_and(|g| g.allows("PUT", &path, who.user_id.as_deref().unwrap_or_default())) {
             return Err(ApiError(StatusCode::FORBIDDEN, 9109, "Unauthorized to access requested resource".into()));
@@ -3224,7 +3358,7 @@ struct WorkerSettings {
 /// administrators only, and their API tokens need Hyperdrive Write too.
 fn may_use_hyperdrive(who: &Principal) -> Result<(), ApiError> {
     let token_may = || who.grant.as_ref().is_some_and(|g| g.allows("PUT", "/hyperdrive/configs", who.user_id.as_deref().unwrap_or_default()));
-    if who.role != Role::Admin || (matches!(who.via, Via::Token) && !token_may()) {
+    if who.role != Role::Admin || (who.scoped() && !token_may()) {
         return Err(ApiError(StatusCode::FORBIDDEN, 2010, "only administrators change Workers bound to Hyperdrive (an API token also needs Hyperdrive Write)".into()));
     }
     Ok(())
@@ -3449,7 +3583,7 @@ async fn put_worker_routes(State(st): St, axum::Extension(who): Who, Path(name):
     let user = who.user_id.clone().unwrap_or_default();
     for z in &touched {
         let path = format!("/zones/{z}/workers/routes");
-        if matches!(who.via, Via::Token) && !who.grant.as_ref().is_some_and(|g| g.allows("PUT", &path, &user)) {
+        if who.scoped() && !who.grant.as_ref().is_some_and(|g| g.allows("PUT", &path, &user)) {
             return Err(ApiError(StatusCode::FORBIDDEN, 10000, format!("Authentication error: this token may not change the Worker routes of the zone {z}")));
         }
     }
@@ -3488,7 +3622,7 @@ fn sees_domain(who: &Principal, d: &crate::store::Data, w: &crate::workers::doma
 /// error. (Who may write at all, administrators only, the `auth`
 /// middleware has already decided: these are account-level paths.)
 fn may_bind_in(who: &Principal, zones: &std::collections::BTreeSet<String>) -> Result<(), ApiError> {
-    if !matches!(who.via, Via::Token) {
+    if !who.scoped() {
         return Ok(());
     }
     let user = who.user_id.clone().unwrap_or_default();
@@ -9067,6 +9201,49 @@ pub(crate) mod tests {
         let status = resp.status().as_u16();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         Some((status, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    #[tokio::test]
+    async fn the_apps_sign_in_policies_are_read_and_changed_through_the_fleets_api_and_no_visitor_can_ask_as_fucf() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-authpol-{}", uuid::Uuid::new_v4().simple()));
+        let mut st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        Arc::get_mut(&mut st).expect("no other handle yet").panel_host = Some("panel.example.com".into());
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        st.store.create_zone("example.com").unwrap();
+        let (sc, _) = call(&mut app, "GET", "/client/v4/auth_service/clients", vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "the provider is off");
+        // the key's variable is fucf's alone
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/auth_service", json!({ "enabled": true, "host": "auth.example.com", "vars": { "FUCF_INTERNAL_KEY": "x".repeat(40) } }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let (sc, b) = call(&mut app, "PUT", "/client/v4/auth_service", json!({ "enabled": true, "host": "auth.example.com" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+
+        let (sc, b) = call(&mut app, "GET", "/client/v4/auth_service/clients", vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let clients = json_of(&b)["result"].clone();
+        let dash = clients.as_array().unwrap().iter().find(|c| c["client_id"] == "dashboard-fucloudflare").cloned().expect("the panel's app");
+        assert_eq!((dash["allow_all"].clone(), dash["mfa_policy"].clone(), dash["allow_url_auth"].clone()), (json!(true), json!("off"), json!(false)));
+        assert!(dash.get("client_secret_hash").is_none(), "no secret of the app is answered");
+
+        let policy = "/client/v4/auth_service/clients/dashboard-fucloudflare/policy";
+        for bad in [json!({ "allow_all": false, "allow_list": [] }), json!({ "mfa_policy": "sometimes" }), json!({ "action": "role" }), json!({ "login_methods": ["telepathy"] })] {
+            let (sc, b) = call(&mut app, "PATCH", policy, bad.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, b) = call(&mut app, "PATCH", policy, json!({ "allow_all": false, "allow_list": ["bob"], "mfa_policy": "required", "allow_url_auth": "Bearer s3cret" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v = json_of(&b);
+        assert_eq!((v["result"]["allow_list"].clone(), v["result"]["mfa_policy"].clone(), v["result"]["allow_url_auth"].clone()), (json!(["bob"]), json!("required"), json!(true)));
+        assert!(!String::from_utf8_lossy(&b).contains("s3cret"), "the list's Authorization is never answered");
+        let (sc, _) = call(&mut app, "PATCH", "/client/v4/auth_service/clients/nope/policy", json!({ "allow_all": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        // a visitor of the provider's host who presents the header is not fucf
+        let (status, body) = worker_answer(&st, "POST", "auth.example.com", "/admin/api", &[("content-type", "application/json"), ("x-fucf-internal", &"0".repeat(64)), ("origin", "https://auth.example.com")], r#"{"action":"clients-list"}"#).await.expect("the provider answers");
+        assert_ne!(status, 200, "{body}");
+        assert!(!body.contains("dashboard-fucloudflare"), "{body}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

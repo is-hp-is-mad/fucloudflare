@@ -40,6 +40,11 @@ pub struct Internal {
 pub static INTERNAL: &[Internal] = &[
     Internal { method: "GET", path: "/", reason: "the panel's page, not part of the API" },
     Internal { method: "GET", path: "/fonts/{name}", reason: "the panel's typefaces" },
+    Internal { method: "GET", path: "/mcp/authorize.js", reason: "the script of the agent authorize page" },
+    Internal { method: "GET", path: "/.well-known/oauth-protected-resource", reason: "OAuth metadata for MCP clients (\"MCP\" in docs/api.md)" },
+    Internal { method: "GET", path: "/.well-known/oauth-protected-resource/client/v4/mcp", reason: "OAuth metadata for MCP clients (\"MCP\" in docs/api.md)" },
+    Internal { method: "GET", path: "/.well-known/oauth-authorization-server", reason: "OAuth metadata for MCP clients (\"MCP\" in docs/api.md)" },
+    Internal { method: "GET", path: "/.well-known/oauth-authorization-server/client/v4/mcp", reason: "OAuth metadata for MCP clients (\"MCP\" in docs/api.md)" },
     Internal {
         method: "ANY",
         path: "/client/v4/accounts/{account_id}/{*rest}",
@@ -65,6 +70,10 @@ routes! {
         POST "/mcp" "The MCP endpoint (Streamable HTTP, JSON answers): tools that call this API with the caller's credentials";
         GET "/mcp" "Answered 405: the MCP endpoint keeps no event stream";
         DELETE "/mcp" "Answered 405: the MCP endpoint keeps no sessions";
+        POST "/mcp/register" "An MCP client registers itself (RFC 7591): its name and where to send the browser back";
+        GET "/mcp/authorize" "The page where an agent's owner signs in to the panel again and allows the agent";
+        POST "/mcp/authorize/approve" "Allow (or turn away) an agent, with a panel session opened in the last ten minutes";
+        POST "/mcp/token" "Trade the code and its PKCE verifier for the agent's grant (90 days, MCP only)";
     }
     "API tokens" {
         GET "/user/tokens" "List your API tokens";
@@ -388,6 +397,8 @@ routes! {
         PUT "/auth_service" "Turn the built-in OIDC provider on or off, set its host, vars and secrets";
         POST "/auth_service/migrate" "Copy an auth Worker's KV, D1, vars and secrets into the built-in provider and move its host (dry_run first)";
         POST "/auth_service/rollback" "Give the host back to the Worker the provider was migrated from";
+        GET "/auth_service/clients" "The provider's apps, with who may sign in to each and how";
+        PATCH "/auth_service/clients/{client_id}/policy" "Change who may sign in to one app (list, URL), with which methods and second step";
     }
     "Workers Analytics Engine" {
         POST "/analytics_engine/sql" "Query this node's Analytics Engine data points with SQL (read-only)";
@@ -538,7 +549,7 @@ pub fn anchor(heading: &str) -> String {
 /// What a request with this method and path needs, from the API's own checks.
 pub fn permission(method: &str, path: &str) -> Value {
     use crate::auth::Role;
-    if path.starts_with("/auth/") {
+    if path.starts_with("/auth/") || matches!(path, "/mcp/register" | "/mcp/authorize" | "/mcp/token") {
         return json!({ "credentials": "none", "token": null, "role": null, "scope": null });
     }
     let token = match crate::tokens::need(path) {

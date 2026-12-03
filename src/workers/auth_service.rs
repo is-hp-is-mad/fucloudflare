@@ -130,6 +130,8 @@ impl AuthService {
         }
         env.extend(self.vars.clone());
         env.extend(self.secrets.clone());
+        // set by fucf alone, for one run (crate::api::auth_service_call)
+        env.remove(INTERNAL_VAR);
         env
     }
 
@@ -155,6 +157,11 @@ impl AuthService {
         })
     }
 }
+
+/// The variable that carries the key of a call fucf makes to the
+/// provider's administrators' API (crate::api::auth_service_call): set for
+/// that one run and never otherwise, so no visitor can present the key.
+pub const INTERNAL_VAR: &str = "FUCF_INTERNAL_KEY";
 
 /// The settings, if they were ever saved.
 pub fn current(d: &Data) -> Option<&AuthService> {
@@ -219,6 +226,9 @@ fn check_entry(kind: &str, name: &str, value: &str) -> Result<(), String> {
     }
     if name == KV_BINDING || name == D1_BINDING {
         return Err(format!("{kind} '{name}': that name is the binding to the reserved storage"));
+    }
+    if name == INTERNAL_VAR {
+        return Err(format!("{kind} '{name}': that name is fucf's own"));
     }
     if value.len() > MAX_VALUE_BYTES {
         return Err(format!("{kind} '{name}': at most {MAX_VALUE_BYTES} bytes"));

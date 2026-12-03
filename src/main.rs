@@ -25,6 +25,7 @@ mod lists;
 mod log;
 mod mail;
 mod mcp;
+mod mcp_auth;
 mod node;
 mod oauth;
 mod origin_ca;
@@ -462,6 +463,10 @@ enum Command {
         /// The MCP endpoint, such as https://panel.example.com/client/v4/mcp.
         #[arg(long)]
         url: String,
+        /// Ask the panel for a grant first: open the address printed, sign
+        /// in again and allow it; the grant is kept for later runs.
+        #[arg(long)]
+        login: bool,
     },
     /// A tunnel client: reach services of this network through the edge.
     Tunnel {
@@ -607,7 +612,10 @@ fn load_token(args: &Args, accel: bool) -> anyhow::Result<String> {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     // stdout is the MCP client's: nothing may be logged to it
-    if let Some(Command::Mcp { url }) = &args.command {
+    if let Some(Command::Mcp { url, login }) = &args.command {
+        if *login {
+            return mcp::login(url).await;
+        }
         return mcp::bridge(url).await;
     }
     let _log_guard = log::init_stdout();

@@ -1865,20 +1865,59 @@ function validUrl(v, allowLocalHttp) {
   } catch (e) { return false; }
 }
 
+// A call fucf itself makes for its API and MCP (GET /client/v4/auth_service/clients and PATCH
+// .../clients/{id}/policy): the key is a variable that fucf sets for that one run of the script
+// and never otherwise (an administrator cannot set it), so no visitor can present it.
+function internalCall(request, env) {
+  const key = env.FUCF_INTERNAL_KEY;
+  const got = request.headers.get("x-fucf-internal");
+  return typeof key === "string" && key.length >= 32 && !!got && timingSafeEqual(String(got), key);
+}
+const INTERNAL_ACTIONS = ["clients-list", "client-policy"];
+
+function clientView(c, admins) {
+  const p = clientPolicy(c);
+  let uris = [];
+  try { uris = JSON.parse(c.redirect_uris || "[]"); } catch { uris = []; }
+  return {
+    client_id: c.client_id, name: c.name, redirect_uris: uris, trusted: !!c.trusted, created_at: c.created_at,
+    allow_all: p.allowAll, allow_list: p.allowList, allow_url: p.allowUrl, allow_url_auth: p.hasAllowUrlAuth,
+    login_methods: p.loginMethods, mfa_policy: p.mfa, mfa_methods: p.mfaMethods, passkey_skips_mfa: p.passkeySkips,
+    admins_not_listed: adminsUnlisted(c, admins),
+  };
+}
+
+async function adminsWithEmails(env) {
+  const admins = [];
+  for (const a of (await env.AUTH_DB.prepare("SELECT id, email, username FROM users WHERE role = 'admin'").all()).results || []) admins.push(await withVerifiedEmails(env, a));
+  return admins;
+}
+
 async function handleAdminApi(request, env, url) {
-  if (!verifySameOrigin(request, url)) return jsonResponse({ error: "csrf_origin_mismatch" }, 403);
-  const gate = await requireAdmin(request, env);
-  if (gate.error) return gate.error;
-  const { session } = gate;
-  const body = await parseRequestParams(request);
-  const supplied = request.headers.get("x-csrf-token") || body.csrf_token;
-  if (!supplied || !session.sess.csrf_token || !timingSafeEqual(String(supplied), session.sess.csrf_token)) {
-    return jsonResponse({ error: "invalid_csrf_token" }, 403);
+  let body;
+  if (internalCall(request, env)) {
+    body = await parseRequestParams(request);
+    if (!INTERNAL_ACTIONS.includes(body.action)) return jsonResponse({ error: "invalid_request" }, 400);
+  } else {
+    if (!verifySameOrigin(request, url)) return jsonResponse({ error: "csrf_origin_mismatch" }, 403);
+    const gate = await requireAdmin(request, env);
+    if (gate.error) return gate.error;
+    const { session } = gate;
+    body = await parseRequestParams(request);
+    const supplied = request.headers.get("x-csrf-token") || body.csrf_token;
+    if (!supplied || !session.sess.csrf_token || !timingSafeEqual(String(supplied), session.sess.csrf_token)) {
+      return jsonResponse({ error: "invalid_csrf_token" }, 403);
+    }
   }
   const db = env.AUTH_DB;
   const now = Math.floor(Date.now() / 1000);
   const id = String(body.id || "");
   switch (body.action) {
+    case "clients-list": {
+      const admins = await adminsWithEmails(env);
+      const clients = ((await db.prepare("SELECT * FROM oauth_clients ORDER BY created_at").all()).results) || [];
+      return jsonResponse({ ok: true, clients: clients.map((c) => clientView(c, admins)) });
+    }
     case "registration": {
       if (body.value !== "open" && body.value !== "closed") return jsonResponse({ error: "invalid_request" }, 400);
       await setSetting(env, "registration", body.value);
@@ -1916,9 +1955,9 @@ async function handleAdminApi(request, env, url) {
       }
       await env.AUTH_KV.delete("allow_cache:" + id);
       const now_ = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(id).first();
-      const admins = [];
-      for (const a of (await db.prepare("SELECT id, email, username FROM users WHERE role = 'admin'").all()).results || []) admins.push(await withVerifiedEmails(env, a));
-      return jsonResponse(adminsUnlisted(now_, admins) ? { ok: true, warning: "admins_not_listed", message: ADMIN_HINT_EN } : { ok: true });
+      const admins = await adminsWithEmails(env);
+      const client = clientView(now_, admins);
+      return jsonResponse(client.admins_not_listed ? { ok: true, client, warning: "admins_not_listed", message: ADMIN_HINT_EN } : { ok: true, client });
     }
     case "user-reset-mfa": {
       await db.prepare("UPDATE users SET totp_secret = NULL, totp_enabled = 0, backup_codes = '[]', mfa_always = 0, updated_at = ? WHERE id = ?").bind(now, id).run();
