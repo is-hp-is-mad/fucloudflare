@@ -1977,6 +1977,8 @@ FUCF_API_TOKEN=fucf_acc1.tyo1.<...> fucf --role accelerate --peers peer.example.
 - 节点之间的转发（隧道转发、`POST /cdn-cgi/tunnel/presence`、`NODE` 与 `origin_node` 转交）走钉住转发身份的 TLS：一把由边缘密钥派生的
   Ed25519 密钥，客户端提供 ALPN `fucf-relay/1` 时节点出示它。中间人既看不到也改不了转发的请求（包括请求体）。
   请求头（`fucf-tunnel-relay2`、`fucf-tunnel-presence2`、`fucf-node-relay2`）用边缘密钥派生的密钥签名。
+  收到 `NODE` 转交的节点只连自己配置里有的源站：某条指向本节点的 `NODE` 记录的地址，加上那条记录的端口（没写就是协议的默认端口）
+  或者这个区域的回源规则设的端口；别的地址和端口一律 403，所以拿到边缘密钥的加速节点也不能借它去连任意地址。
 - `strict_relays` 关闭时（默认），升级后的完整节点同时发送和接受旧版本用令牌签名的请求头（`fucf-tunnel-relay`、`fucf-tunnel-presence`、
   `fucf-node-relay`）；对方节点不出示转发身份时，60 秒内对它退回不校验证书的 TLS。路径上的主动攻击者能强迫这种退回，和以前一样。
 - `PUT /fleet/security {"strict_relays": true}`（随配置同步到所有节点）：只走钉住的 TLS 和边缘密钥签名，忽略令牌签名的请求头。

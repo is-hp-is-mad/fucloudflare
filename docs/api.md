@@ -4148,6 +4148,10 @@ to a node, WAF clearances (challenges, widget tokens, waiting room admissions) a
   to a client that offers ALPN `fucf-relay/1`. A party in the way can neither read nor change them,
   body included. The headers (`fucf-tunnel-relay2`, `fucf-tunnel-presence2`, `fucf-node-relay2`)
   are signed with a key derived from the edge secret.
+  A node that receives a `NODE` hand-over connects only to an origin its own configuration gives:
+  the address of a `NODE` record that names it, with that record's port (the scheme's default when
+  it has none) or a port one of the zone's origin rules sets. Anything else is a 403, so the edge
+  secret (which accelerate nodes hold) does not let a node be sent to arbitrary addresses.
 - While `strict_relays` is off, an upgraded full node also sends the token-signed headers of nodes
   not upgraded yet (`fucf-tunnel-relay`, `fucf-tunnel-presence`, `fucf-node-relay`) and takes them;
   when a node does not show the relay identity it falls back to unverified TLS to it for 60 seconds.
