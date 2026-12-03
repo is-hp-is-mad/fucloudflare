@@ -449,9 +449,9 @@ impl D1Store {
         // ends would hold the database (and a blocking thread) for good
         let bounded = |conn: &mut Connection| {
             let deadline = Instant::now() + QUERY_LIMIT;
-            conn.progress_handler(20_000, Some(move || Instant::now() > deadline));
+            conn.progress_handler(20_000, Some(move || Instant::now() > deadline)).map_err(|e| format!("D1_ERROR: {e}"))?;
             let out = f(&*conn).map_err(|e| if e.contains("interrupted") { format!("D1_ERROR: the query ran longer than {}s and was stopped", QUERY_LIMIT.as_secs()) } else { e });
-            conn.progress_handler(0, None::<fn() -> bool>);
+            let _ = conn.progress_handler(0, None::<fn() -> bool>);
             out
         };
         let f = bounded;

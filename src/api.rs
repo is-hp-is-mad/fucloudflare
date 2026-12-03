@@ -7110,10 +7110,9 @@ pub(crate) mod tests {
         let (sc, _, _) = call_raw(&mut app, "GET", &format!("/client/v4/kv/namespaces/{ns_id}/values/tok"), vec![("authorization", &auth_hdr)], vec![]).await;
         assert_eq!(sc, StatusCode::FORBIDDEN);
 
-        let (sc, _, b) = call_raw(&mut app, "GET", "/client/v4/workers/scripts/secw/settings", vec![("authorization", &auth_hdr)], vec![]).await;
-        assert_eq!(sc, StatusCode::OK);
-        let settings: Value = serde_json::from_slice(&b).unwrap();
-        assert_eq!(settings["result"]["vars"]["API_KEY"], "***");
+        // nor the settings: Workers are the administrators' (their vars may hold secrets)
+        let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/workers/scripts/secw/settings", vec![("authorization", &auth_hdr)], vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7491,14 +7490,12 @@ pub(crate) mod tests {
         let (sc, _) = call(&mut app, "PATCH", "/client/v4/workers/scripts/wfw/settings", br#"{"workflow_bindings":{"not ok":"orders"}}"#.to_vec()).await;
         assert_eq!(sc, StatusCode::BAD_REQUEST);
 
-        // roles: editors and viewers read (a viewer without the data), only administrators change
+        // roles: only administrators read (instances carry their payloads) or change them
         let with = |auth: &str| vec![("authorization", auth.to_string()), ("content-type", "application/json".to_string())];
         for who in [&editor, &viewer] {
             let h = with(who);
-            let (sc, _, b) = call_raw(&mut app, "GET", &format!("{base}/orders/instances/o1"), h.iter().map(|(k, v)| (*k, v.as_str())).collect(), vec![]).await;
-            assert_eq!(sc, StatusCode::OK);
-            assert_eq!(json_of(&b)["result"]["redacted"], json!(who == &viewer));
-            assert_eq!(json_of(&b)["result"]["params"].is_null(), who == &viewer);
+            let (sc, _, _) = call_raw(&mut app, "GET", &format!("{base}/orders/instances/o1"), h.iter().map(|(k, v)| (*k, v.as_str())).collect(), vec![]).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN);
             for (method, path, body) in [
                 ("PUT", format!("{base}/orders"), r#"{"script_name":"wfw","class_name":"Orders"}"#),
                 ("DELETE", format!("{base}/orders"), ""),
@@ -8667,11 +8664,11 @@ pub(crate) mod tests {
         assert!(st.store.items::<WorkerRoute>(&com).unwrap().is_empty());
         assert_eq!(st.store.items::<WorkerRoute>(&net).unwrap().len(), 1);
 
-        // users read these, but only administrators change them
+        // only administrators read or change them
         let editor = signed_in_editor(&st, &mut app, "carol").await;
         let as_editor = || vec![("authorization", editor.as_str()), ("content-type", "application/json")];
         let (sc, _, _) = call_raw(&mut app, "GET", &format!("{acct}/services/w1"), as_editor(), vec![]).await;
-        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(sc, StatusCode::FORBIDDEN);
         for (method, path, body) in [
             ("POST", "/scripts/w1/subdomain", r#"{"enabled":false}"#),
             ("PUT", "/scripts/w1/schedules", r#"[{"cron":"* * * * *"}]"#),
@@ -8828,11 +8825,11 @@ pub(crate) mod tests {
         }
         assert_eq!(st.store.all_items::<crate::workers::domains::WorkerDomain>().len(), 2, "nothing changed");
         assert!(st.store.list_records(&own).unwrap().1.iter().all(|r| r.name != "app.example.org"));
-        // and sees only those in zones of their own: none
-        let (sc, _, b) = call_raw(&mut app, "GET", &format!("{acct}/domains"), as_editor(), vec![]).await;
-        assert_eq!((sc, json_of(&b)["result"].clone()), (StatusCode::OK, json!([])));
+        // and reads none of them: Workers are the administrators'
+        let (sc, _, _) = call_raw(&mut app, "GET", &format!("{acct}/domains"), as_editor(), vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
         let (sc, _, _) = call_raw(&mut app, "GET", &format!("{acct}/domains/{id}"), as_editor(), vec![]).await;
-        assert_eq!(sc, StatusCode::NOT_FOUND);
+        assert_eq!(sc, StatusCode::FORBIDDEN);
 
         // a token needs the Workers permission and, in each zone, Workers routes and DNS
         st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
