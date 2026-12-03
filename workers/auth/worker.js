@@ -426,6 +426,7 @@ async function ensureSchema(env) {
   const names = new Set(((present && present.results) || []).map((r) => r.name));
   if (wanted.every((t) => names.has(t))) {
     await ensureColumns(db);
+    await ensureUserEmails(db, names.has("user_emails"));
     _migratedDbs.add(db);
     return;
   }
@@ -542,7 +543,36 @@ async function ensureSchema(env) {
     ).run();
   }
   await ensureColumns(db);
+  await ensureUserEmails(db, names.has("user_emails"));
   _migratedDbs.add(db);
+}
+
+// Every address a user has, one row each: given at sign-up ("register"),
+// reported by a sign-in provider ("oauth:<id>"), or added by an
+// administrator ("admin"); `source` lists all of them, space-separated.
+// users.email stays the primary address, the one apps are told, and is
+// always one of these. A database from before this table gets it here,
+// with each user's address as given at sign-up and not verified; the
+// insert is repeated on every start and adds only what is missing.
+async function ensureUserEmails(db, hadTable) {
+  try {
+    if (!hadTable) {
+      await db.prepare(`CREATE TABLE IF NOT EXISTS user_emails (
+        user_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        verified INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, email)
+      )`).run();
+      await db.prepare("CREATE INDEX IF NOT EXISTS user_emails_email ON user_emails (email)").run();
+    }
+    await db.prepare(`INSERT OR IGNORE INTO user_emails (user_id, email, verified, source, created_at)
+      SELECT id, lower(trim(email)), 0, 'register', created_at FROM users
+      WHERE email IS NOT NULL AND trim(email) != ''`).run();
+  } catch (_) {
+    // read-only here: a peer adds them
+  }
 }
 
 // Columns newer versions added to tables an older one made. A node whose
@@ -751,6 +781,143 @@ async function getUserProviders(env, userId) {
     "SELECT id, provider, provider_user_id, email, username, name, avatar_url, created_at FROM federated_identities WHERE user_id = ?"
   ).bind(userId).all();
   return (res && res.results) || [];
+}
+
+// ---- A user's email addresses ----
+//
+// Nothing here sends mail yet, so an address is verified only when a
+// sign-in provider says so (email_verified: true) or an administrator marks
+// it; users cannot add one themselves.
+
+function normEmail(v) {
+  return String(v || "").trim().toLowerCase();
+}
+
+function validEmail(e) {
+  return e.length <= 254 && /^[^\s@<>"]+@[^\s@<>"]+$/.test(e);
+}
+
+function emailSources(row) {
+  return String((row && row.source) || "").split(/\s+/).filter(Boolean);
+}
+
+async function userEmails(env, userId) {
+  try {
+    const res = await env.AUTH_DB.prepare("SELECT email, verified, source, created_at FROM user_emails WHERE user_id = ? ORDER BY created_at, email")
+      .bind(userId).all();
+    return ((res && res.results) || []).map((r) => Object.assign({}, r, { verified: Number(r.verified) === 1 }));
+  } catch (_) {
+    return [];
+  }
+}
+
+async function verifiedEmails(env, userId) {
+  return (await userEmails(env, userId)).filter((r) => r.verified).map((r) => r.email);
+}
+
+// The user with `verified_emails` set, which is what an app's list matches.
+async function withVerifiedEmails(env, user) {
+  return Object.assign({}, user, { verified_emails: await verifiedEmails(env, user.id) });
+}
+
+// Whether the primary address (users.email, the one apps are told) is verified.
+async function primaryVerified(env, user) {
+  const email = normEmail(user && user.email);
+  if (!email) return false;
+  const row = await env.AUTH_DB.prepare("SELECT verified FROM user_emails WHERE user_id = ? AND email = ?")
+    .bind(user.id, email).first().catch(() => null);
+  return !!row && Number(row.verified) === 1;
+}
+
+// Adds `source` to the address (the address too, if new). `verified` only
+// ever raises the mark: taking it away is an administrator's call.
+async function addEmail(env, userId, email, source, verified) {
+  const e = normEmail(email);
+  if (!e || !validEmail(e)) return false;
+  const db = env.AUTH_DB;
+  const row = await db.prepare("SELECT verified, source FROM user_emails WHERE user_id = ? AND email = ?").bind(userId, e).first();
+  if (!row) {
+    await db.prepare("INSERT OR IGNORE INTO user_emails (user_id, email, verified, source, created_at) VALUES (?, ?, ?, ?, ?)")
+      .bind(userId, e, verified ? 1 : 0, source, Math.floor(Date.now() / 1000)).run();
+    return true;
+  }
+  const sources = emailSources(row);
+  if (!sources.includes(source)) sources.push(source);
+  await db.prepare("UPDATE user_emails SET verified = ?, source = ? WHERE user_id = ? AND email = ?")
+    .bind(verified || Number(row.verified) === 1 ? 1 : 0, sources.join(" "), userId, e).run();
+  return true;
+}
+
+// Takes `source` off an address; one nothing else gave goes, except the
+// primary address, which stays (it is what apps are told) as it was.
+async function dropEmailSource(env, userId, row, source, primary) {
+  const rest = emailSources(row).filter((s) => s !== source);
+  if (rest.length) {
+    await env.AUTH_DB.prepare("UPDATE user_emails SET source = ? WHERE user_id = ? AND email = ?").bind(rest.join(" "), userId, row.email).run();
+  } else if (row.email !== primary) {
+    await env.AUTH_DB.prepare("DELETE FROM user_emails WHERE user_id = ? AND email = ?").bind(userId, row.email).run();
+  }
+}
+
+async function primaryOf(env, userId) {
+  const u = await env.AUTH_DB.prepare("SELECT email FROM users WHERE id = ?").bind(userId).first();
+  return normEmail(u && u.email);
+}
+
+// What a sign-in provider says each time it is linked or used: its address
+// now, verified only when it says so, and none it reported before.
+async function syncProviderEmail(env, userId, providerId, email, verified) {
+  const source = "oauth:" + providerId;
+  let want = normEmail(email);
+  if (!want || !validEmail(want) || want.endsWith(`@${providerId}.local`)) want = "";
+  const primary = await primaryOf(env, userId);
+  for (const row of await userEmails(env, userId)) {
+    if (row.email !== want && emailSources(row).includes(source)) await dropEmailSource(env, userId, row, source, primary);
+  }
+  if (want) await addEmail(env, userId, want, source, verified === true);
+}
+
+async function dropProviderEmails(env, userId, providerId) {
+  const source = "oauth:" + providerId;
+  const primary = await primaryOf(env, userId);
+  for (const row of await userEmails(env, userId)) {
+    if (emailSources(row).includes(source)) await dropEmailSource(env, userId, row, source, primary);
+  }
+}
+
+// After the primary address went: the oldest verified one left, else the
+// oldest left, else none (an address another account has as its own is skipped).
+async function repickPrimary(env, userId) {
+  const rows = await userEmails(env, userId);
+  const order = rows.filter((r) => r.verified).concat(rows.filter((r) => !r.verified));
+  const now = Math.floor(Date.now() / 1000);
+  for (const r of order) {
+    try {
+      await env.AUTH_DB.prepare("UPDATE users SET email = ?, updated_at = ? WHERE id = ?").bind(r.email, now, userId).run();
+      return r.email;
+    } catch (_) {
+      // somebody else's primary address
+    }
+  }
+  await env.AUTH_DB.prepare("UPDATE users SET email = NULL, updated_at = ? WHERE id = ?").bind(now, userId).run();
+  return null;
+}
+
+function emailSourceText(src, providers = []) {
+  if (src === "register") return t("注册时填写", "given at sign-up");
+  if (src === "admin") return t("管理员添加", "added by an administrator");
+  if (src.startsWith("oauth:")) {
+    const id = src.slice(6);
+    const p = providers.find((x) => x.id === id);
+    const name = p ? p.name : id;
+    return t(`来自 ${name}`, `from ${name}`);
+  }
+  return escapeHtml(src);
+}
+
+function emailTags(row, primary) {
+  return (row.email === primary ? ` <span class="tag pri">${t("主要", "Primary")}</span>` : "")
+    + (row.verified ? ` <span class="tag ok">${t("已验证", "Verified")}</span>` : ` <span class="tag">${t("未验证", "Not verified")}</span>`);
 }
 
 // ---- Settings an admin changes on /admin ----
@@ -977,6 +1144,11 @@ const ERROR_TEXT = {
   totp_not_enabled: ["先设置验证器应用。", "Set up an authenticator app first."],
   empty_allow_list: ["白名单是空的，这样谁都进不去。", "The list is empty: nobody could get in."],
   access_revoked: ["你已不在这个应用的白名单里。", "You are no longer on this app's list."],
+  invalid_email: ["邮箱地址格式不对。", "That is not a valid email address."],
+  last_email: ["至少要保留一个邮箱。", "At least one address must remain."],
+  primary_email: ["这是主要邮箱，先把另一个已验证的邮箱设为主要。", "This is your primary address. Make another verified one primary first."],
+  email_not_verified: ["只有已验证的邮箱才能设为主要邮箱。", "Only a verified address can be made primary."],
+  email_in_use: ["这个邮箱是另一个账户的主要邮箱。", "This address is another account's primary address."],
 };
 
 function errorText(code) {
@@ -1248,7 +1420,15 @@ function renderConsentPage({ client, user, scope, pendingId, csrfToken = "" }) {
   return renderShell("授权 Authorize", body);
 }
 
-function renderAccountPage({ user, passkeys, identities, sessions, allProviders, csrfToken = "", twoStep = null }) {
+function renderAccountPage({ user, passkeys, identities, sessions, allProviders, csrfToken = "", twoStep = null, emails = [] }) {
+  const primary = normEmail(user.email);
+  const emailRows = emails.map((e) => `
+      <div class="row">
+        <div><b><span class="mono">${escapeHtml(e.email)}</span>${emailTags(e, primary)}</b>
+          <small>${emailSources(e).map((x) => emailSourceText(x, allProviders)).join(" · ")}</small></div>
+        <div style="display:flex;gap:6px">${e.verified && e.email !== primary ? `<button type="button" class="sm" data-action="primary-email" data-id="${escapeHtml(e.email)}">${t("设为主要", "Make primary")}</button>` : ""}
+        ${e.email !== primary && emails.length > 1 ? `<button type="button" class="outbad sm" data-action="del-email" data-id="${escapeHtml(e.email)}">${t("删除", "Remove")}</button>` : ""}</div>
+      </div>`).join("") || `<p class="empty">${t("还没有邮箱。", "No addresses yet.")}</p>`;
   const linkedMap = {};
   identities.forEach((i) => { linkedMap[i.provider] = i; });
 
@@ -1297,6 +1477,11 @@ function renderAccountPage({ user, passkeys, identities, sessions, allProviders,
     <button type="submit" class="sm">${t("退出登录", "Sign out")}</button>
   </form>
 </div></div>
+
+<div class="card">
+  <div class="hd"><div><h2>${t("邮箱", "Email addresses")}</h2><small style="color:var(--sub)">${t("应用看到的是主要邮箱。只有已验证的邮箱（第三方登录确认过的，或管理员标记的）能让你进入只对名单开放的应用。暂时不能在这里添加邮箱。", "Apps are told your primary address. Only a verified address (confirmed by a sign-in provider, or marked by an administrator) gets you into an app that takes only those on its list. Addresses cannot be added here yet.")}</small></div></div>
+  <div class="bd">${emailRows}</div>
+</div>
 
 <div class="card">
   <div class="hd"><h2>${t("通行密钥", "Passkeys")}</h2><button type="button" id="btn-add-pk" class="pri sm">${t("添加通行密钥", "Add a passkey")}</button></div>
@@ -1363,9 +1548,12 @@ ${twoStep ? renderTwoStepCard({ user: twoStep, hasPasskey: passkeys.length > 0 }
   var confirmText = {
     "del-passkey": ["删除这个通行密钥？", "Remove this passkey?"],
     "unlink-provider": ["解除与这个账户的绑定？", "Unlink this account?"],
-    "revoke-session": ["撤销这个会话？", "Revoke this session?"]
+    "revoke-session": ["撤销这个会话？", "Revoke this session?"],
+    "del-email": ["删除这个邮箱？", "Remove this address?"],
+    "primary-email": ["把这个邮箱设为主要邮箱？应用之后看到的是它。", "Make this your primary address? Apps are told this one from now on."]
   };
-  var paths = { "del-passkey": ["/account/passkey/delete", "id"], "unlink-provider": ["/account/identity/unlink", "provider"], "revoke-session": ["/account/session/revoke", "sid"] };
+  var paths = { "del-passkey": ["/account/passkey/delete", "id"], "unlink-provider": ["/account/identity/unlink", "provider"], "revoke-session": ["/account/session/revoke", "sid"],
+    "del-email": ["/account/email/remove", "email"], "primary-email": ["/account/email/primary", "email"] };
   document.addEventListener("click", async function(e) {
     var btn = e.target && e.target.closest ? e.target.closest("[data-action]") : null;
     if (!btn) return;
@@ -1373,7 +1561,8 @@ ${twoStep ? renderTwoStepCard({ user: twoStep, hasPasskey: passkeys.length > 0 }
     if (!paths[act] || !confirm(L(confirmText[act][0], confirmText[act][1]))) return;
     var body = {}; body[paths[act][1]] = btn.getAttribute("data-id") || "";
     btn.disabled = true;
-    await fetch(paths[act][0], { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrfToken }, body: JSON.stringify(body) });
+    var r = await fetch(paths[act][0], { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrfToken }, body: JSON.stringify(body) });
+    if (!r.ok) { var d = {}; try { d = await r.json(); } catch (x) {} btn.disabled = false; alert(E(d.error, "操作失败", "That did not work")); return; }
     location.reload();
   });
   ${TWO_STEP_SCRIPT}
@@ -1397,11 +1586,23 @@ function fmtDate(sec) {
   return sec ? new Date(sec * 1000).toISOString().slice(0, 10) : "";
 }
 
+function adminEmailRows(u, providers) {
+  const primary = normEmail(u.email);
+  const rows = (u.emails || []).map((e) => `
+        <small class="user-email" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><span class="mono">${escapeHtml(e.email)}</span>${emailTags(e, primary)}
+          <span style="color:var(--sub)">${emailSources(e).map((x) => emailSourceText(x, providers)).join(" · ")}</span>
+          <button type="button" class="sm" data-act="email-verify" data-id="${escapeHtml(u.id)}" data-email="${escapeHtml(e.email)}" data-v="${e.verified ? 0 : 1}">${e.verified ? t("标为未验证", "Mark not verified") : t("标为已验证", "Mark verified")}</button>
+          <button type="button" class="outbad sm" data-act="email-remove" data-id="${escapeHtml(u.id)}" data-email="${escapeHtml(e.email)}">${t("删除", "Remove")}</button></small>`).join("");
+  return `${rows || `<small style="color:var(--sub)">${t("没有邮箱", "No addresses")}</small>`}
+        <small><button type="button" class="sm" data-act="email-add" data-id="${escapeHtml(u.id)}">${t("添加已验证的邮箱", "Add a verified address")}</button></small>`;
+}
+
 function renderAdminPage({ me, users, clients, providers, envProviders, signInProviders = [], registration, csrfToken, origin }) {
   const userRows = users.map((u) => `
     <div class="row">
       <div><b>${escapeHtml(u.name || u.username || u.email)} ${u.role === "admin" ? `<span class="tag pri">${t("管理员", "Admin")}</span>` : ""} ${u.id === me.id ? `<span class="tag">${t("你", "You")}</span>` : ""}</b>
-        <small>${escapeHtml(u.username || "")} · ${escapeHtml(u.email || "")} · ${t("注册于", "joined")} ${fmtDate(u.created_at)}${Number(u.totp_enabled) === 1 ? " · " + t("已开两步验证", "two-step on") : ""}</small></div>
+        <small>${escapeHtml(u.username || "")} · <span class="mono">${escapeHtml(u.id)}</span> · ${t("注册于", "joined")} ${fmtDate(u.created_at)}${Number(u.totp_enabled) === 1 ? " · " + t("已开两步验证", "two-step on") : ""}</small>
+        ${adminEmailRows(u, signInProviders)}</div>
       <div style="display:flex;gap:6px">${Number(u.totp_enabled) === 1 ? `<button type="button" class="outbad sm" data-act="user-reset-mfa" data-id="${escapeHtml(u.id)}">${t("重置两步验证", "Reset two-step")}</button>` : ""}
       ${u.role === "admin"
         ? `<button type="button" class="sm" data-act="role" data-id="${escapeHtml(u.id)}" data-role="user">${t("设为普通用户", "Make regular user")}</button>`
@@ -1451,8 +1652,9 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
       <b>${t("谁可以使用", "Who may use it")}</b>
       ${check("pol-all", t("所有注册用户", "Everybody with an account"))}
       <div id="pol-lists">
-        <label for="pol-list">${t("白名单（每行一个：邮箱、用户名或用户 ID）", "Allowed (one per line: email, user name or user id)")}</label>
+        <label for="pol-list">${t("白名单（每行一个：用户名、用户 ID 或已验证的邮箱）", "Allowed (one per line: user name, user id or verified email address)")}</label>
         <small style="color:var(--sub)">${t("管理员不受白名单限制。", "Administrators are not limited by the list.")}</small>
+        <small class="email-warn" style="display:block;color:var(--warn,#b7791f)">${t("邮箱只匹配已验证的地址：注册时填写的邮箱没有验证过，不会匹配，应用自己的名单也一样。请写用户名或用户 ID，或在上面的用户里把邮箱标为已验证。", "An address matches only when it is verified: one given at sign-up is not, so it matches nothing, here or in the app's own list. Use user names or ids, or mark the address verified under Users above.")}</small>
         <textarea id="pol-list" rows="4" style="width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);color:var(--fg);font:13px/1.5 var(--mono)"></textarea>
         <label for="pol-url">${t("应用提供的名单地址（可选，HTTPS，返回 JSON 数组或每行一个）", "The app's own list (optional, HTTPS: a JSON array, or one per line)")}</label>
         <input id="pol-url" type="url" placeholder="https://app.example.com/allowlist">
@@ -1606,6 +1808,9 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     }
     else if (act === "policy-edit") fillPolicy(id);
     else if (act === "policy-cancel") polf.classList.add("hidden");
+    else if (act === "email-verify") { if (await call({ action: "email-verify", id: id, email: b.getAttribute("data-email"), verified: b.getAttribute("data-v") === "1" })) location.reload(); }
+    else if (act === "email-remove") { if (confirm(L("删除这个邮箱？如果它是主要邮箱，会换成这个用户的另一个邮箱。", "Remove this address? If it is the primary one, another of the user's addresses takes its place."))) if (await call({ action: "email-remove", id: id, email: b.getAttribute("data-email") })) location.reload(); }
+    else if (act === "email-add") { var em = prompt(L("要添加的邮箱（会标为已验证，请先确认它属于这个用户）", "Address to add (it is marked verified: make sure it is this user's)")); if (em && em.trim()) if (await call({ action: "email-add", id: id, email: em.trim() })) location.reload(); }
     else if (act === "user-reset-mfa") { if (confirm(L("关闭这个用户的两步验证？他们可以之后重新设置。", "Turn off this user's two-step verification? They can set it up again."))) if (await call({ action: "user-reset-mfa", id: id })) location.reload(); }
     else if (act === "client-new") { cf.classList.remove("hidden"); $("c-name").focus(); }
     else if (act === "client-cancel") cf.classList.add("hidden");
@@ -1634,6 +1839,13 @@ async function handleAdminPage(request, env, url) {
   if (!session) return Response.redirect(url.origin + "/login?return_to=%2Fadmin", 302);
   if (session.user.role !== "admin") return htmlResponse(renderShell("Admin", `<div class="login"><h1>${t("需要管理员权限", "Administrators only")}</h1><p class="sub">${t("你的账户不是管理员。", "Your account is not an administrator.")}</p><a class="btn" href="/account">${t("返回我的账户", "Back to my account")}</a></div>`), 403);
   const users = ((await env.AUTH_DB.prepare("SELECT * FROM users ORDER BY created_at").all()).results) || [];
+  const byUser = {};
+  const allEmails = await env.AUTH_DB.prepare("SELECT user_id, email, verified, source, created_at FROM user_emails ORDER BY created_at, email").all().catch(() => null);
+  for (const r of (allEmails && allEmails.results) || []) (byUser[r.user_id] = byUser[r.user_id] || []).push(Object.assign({}, r, { verified: Number(r.verified) === 1 }));
+  for (const u of users) {
+    u.emails = byUser[u.id] || [];
+    u.verified_emails = u.emails.filter((e) => e.verified).map((e) => e.email);
+  }
   const clients = ((await env.AUTH_DB.prepare("SELECT * FROM oauth_clients ORDER BY created_at").all()).results) || [];
   const providers = ((await env.AUTH_DB.prepare("SELECT id, name, authorize_url, token_url, userinfo_url, client_id, scopes, enabled FROM oauth_providers ORDER BY created_at").all()).results) || [];
   const dbIds = new Set(providers.map((p) => p.id));
@@ -1704,12 +1916,36 @@ async function handleAdminApi(request, env, url) {
       }
       await env.AUTH_KV.delete("allow_cache:" + id);
       const now_ = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(id).first();
-      const admins = (await db.prepare("SELECT id, email, username FROM users WHERE role = 'admin'").all()).results || [];
+      const admins = [];
+      for (const a of (await db.prepare("SELECT id, email, username FROM users WHERE role = 'admin'").all()).results || []) admins.push(await withVerifiedEmails(env, a));
       return jsonResponse(adminsUnlisted(now_, admins) ? { ok: true, warning: "admins_not_listed", message: ADMIN_HINT_EN } : { ok: true });
     }
     case "user-reset-mfa": {
       await db.prepare("UPDATE users SET totp_secret = NULL, totp_enabled = 0, backup_codes = '[]', mfa_always = 0, updated_at = ? WHERE id = ?").bind(now, id).run();
       await env.AUTH_KV.delete("mfa_fail:" + id);
+      return jsonResponse({ ok: true });
+    }
+    // a user's addresses: an administrator marks one verified or not, adds
+    // one (verified, as the administrator vouches for it) or removes one
+    case "email-verify":
+    case "email-add":
+    case "email-remove": {
+      const email = normEmail(body.email);
+      if (!email || !validEmail(email)) return jsonResponse({ error: "invalid_email" }, 400);
+      const user = await db.prepare("SELECT id, email FROM users WHERE id = ?").bind(id).first();
+      if (!user) return jsonResponse({ error: "invalid_request" }, 404);
+      if (body.action === "email-add") {
+        await addEmail(env, id, email, "admin", true);
+        return jsonResponse({ ok: true });
+      }
+      const row = await db.prepare("SELECT email FROM user_emails WHERE user_id = ? AND email = ?").bind(id, email).first();
+      if (!row) return jsonResponse({ error: "invalid_request" }, 404);
+      if (body.action === "email-verify") {
+        await db.prepare("UPDATE user_emails SET verified = ? WHERE user_id = ? AND email = ?").bind(body.verified ? 1 : 0, id, email).run();
+        return jsonResponse({ ok: true });
+      }
+      await db.prepare("DELETE FROM user_emails WHERE user_id = ? AND email = ?").bind(id, email).run();
+      if (normEmail(user.email) === email) return jsonResponse({ ok: true, primary: await repickPrimary(env, id) });
       return jsonResponse({ ok: true });
     }
     case "client-delete": {
@@ -1811,13 +2047,16 @@ function methodIn(list, method) {
   return method.startsWith("oauth:") && list.includes("oauth");
 }
 
+// Whether `user` is on `list`: by id, user name, or one of their verified
+// addresses (`user.verified_emails`, see withVerifiedEmails). An address
+// nobody verified never matches: anybody may sign up giving any address.
 function identMatches(list, user) {
-  const own = [user.id, user.email, user.username].filter(Boolean).map((s) => String(s).toLowerCase());
+  const own = [user.id, user.username, ...(user.verified_emails || [])].filter(Boolean).map((s) => String(s).toLowerCase());
   return list.some((x) => own.includes(String(x).trim().toLowerCase()));
 }
 
-// The list an app serves at its URL (JSON array of addresses, user names or
-// ids, or {"users": [...]}, or one per line), fetched with the app's
+// The list an app serves at its URL (JSON array of user names, ids or
+// verified addresses, or {"users": [...]}, or one per line), fetched with the app's
 // Authorization value if it set one, and kept for a minute. Null when it
 // cannot be read: then only the list kept here lets anybody in.
 async function remoteAllowList(env, client) {
@@ -1857,9 +2096,11 @@ async function accessAllowed(env, client, user) {
   if (p.allowAll) return true;
   // administrators are never kept out by an app's list
   if (user && user.role === "admin") return true;
-  if (identMatches(p.allowList, user)) return true;
+  if (!user) return false;
+  const who = await withVerifiedEmails(env, user);
+  if (identMatches(p.allowList, who)) return true;
   const remote = await remoteAllowList(env, client);
-  return !!(remote && identMatches(remote, user));
+  return !!(remote && identMatches(remote, who));
 }
 
 async function fullUser(env, userId) {
@@ -2521,7 +2762,8 @@ const TWO_STEP_SCRIPT = `
   })();
 `;
 
-// Whether an app's list leaves every administrator off it (they still get in).
+// Whether an app's list leaves every administrator off it (they still get
+// in). `admins` carry their verified_emails.
 function adminsUnlisted(c, admins) {
   const p = clientPolicy(c);
   return !p.allowAll && !admins.some((a) => identMatches(p.allowList, a));
@@ -2757,6 +2999,8 @@ async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime,
     auth_time: authTime || now,
     amr: amr || ["pwd"],
     email: user.email || null,
+    // true only when that very address is verified
+    email_verified: await primaryVerified(env, user),
     name: user.name || user.username || null,
     preferred_username: user.username || user.email || user.id,
     role: user.role || "user",
@@ -2933,6 +3177,7 @@ async function handleUserinfo(request, env) {
   return jsonResponse({
     sub: user.id,
     email: user.email,
+    email_verified: await primaryVerified(env, user),
     name: user.name || user.username,
     preferred_username: user.username || user.email || user.id,
     role: user.role || "user",
@@ -3280,9 +3525,15 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
   }
 
   let userId = st.link_user_id || (existingFed && existingFed.user_id) || null;
-  if (!userId && profile.emailVerified && profile.email && !profile.email.endsWith(`@${providerId}.local`)) {
-    const byEmail = await env.AUTH_DB.prepare("SELECT id FROM users WHERE lower(email) = lower(?)").bind(profile.email).first();
-    if (byEmail) userId = byEmail.id;
+  const providerVerified = profile.emailVerified && profile.email && !profile.email.endsWith(`@${providerId}.local`)
+    ? normEmail(profile.email) : null;
+  if (!userId && providerVerified) {
+    // only the one account that has this address verified: an address given
+    // at sign-up proves nothing, and whoever gave it would get this sign-in
+    const owners = await env.AUTH_DB.prepare("SELECT DISTINCT user_id FROM user_emails WHERE email = ? AND verified = 1 LIMIT 2")
+      .bind(providerVerified).all();
+    const found = (owners && owners.results) || [];
+    if (found.length === 1) userId = found[0].user_id;
   }
   if (!userId && !(await registrationOpen(env))) {
     const back = new URL("/login", url.origin);
@@ -3291,9 +3542,10 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
   }
   if (!userId) {
     userId = crypto.randomUUID();
-    const verifiedEmail = (profile.emailVerified && profile.email && !profile.email.endsWith(`@${providerId}.local`))
-      ? profile.email.toLowerCase()
-      : null;
+    // the provider's verified address is the new account's own, unless
+    // another account already names it (that one keeps it)
+    const taken = providerVerified && await env.AUTH_DB.prepare("SELECT id FROM users WHERE lower(email) = ?").bind(providerVerified).first();
+    const verifiedEmail = taken ? null : providerVerified;
     await env.AUTH_DB.prepare(
       "INSERT INTO users (id, email, username, name, picture, role, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'user', NULL, ?, ?)"
     ).bind(userId, verifiedEmail, profile.username || profile.id, profile.name, profile.avatar || null, now, now).run();
@@ -3314,6 +3566,8 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
     now,
     now
   ).run();
+  // the provider's address, verified only when the provider says it is
+  await syncProviderEmail(env, userId, providerId, profile.email, profile.emailVerified);
 
   const sid = await createSession(env, request, userId, [providerId]);
   const redirPath = safeReturnTo(st.return_to, "/account");
@@ -3368,6 +3622,8 @@ async function handleRegister(request, env, url) {
   await env.AUTH_DB.prepare(
     "INSERT INTO users (id, email, username, name, picture, role, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, 'user', ?, ?, ?)"
   ).bind(userId, email, username, name, pwHash, now, now).run();
+  // nothing checked that this address is theirs
+  await addEmail(env, userId, email, "register", false);
 
   const sid = await createSession(env, request, userId, ["pwd"]);
   return jsonResponse(
@@ -3404,7 +3660,40 @@ async function handleAccountPage(request, env) {
     allProviders,
     csrfToken: session.sess.csrf_token || "",
     twoStep: await fullUser(env, session.user.id),
+    emails: await userEmails(env, session.user.id),
   }));
+}
+
+// A user's own addresses: they may drop one (never the last, nor the
+// primary one) and make a verified one primary; adding one waits for a way
+// to send mail.
+async function handleAccountEmail(request, env, path) {
+  const session = await getSession(request, env);
+  if (!session) return jsonResponse({ error: "unauthorized" }, 401);
+  const body = await parseRequestParams(request);
+  const supplied = request.headers.get("x-csrf-token") || body.csrf_token;
+  if (!supplied || !session.sess.csrf_token || !timingSafeEqual(String(supplied), session.sess.csrf_token)) {
+    return jsonResponse({ error: "invalid_csrf_token" }, 403);
+  }
+  const userId = session.user.id;
+  const email = normEmail(body.email);
+  const emails = await userEmails(env, userId);
+  const row = emails.find((e) => e.email === email);
+  if (!row) return jsonResponse({ error: "invalid_request" }, 404);
+  const primary = normEmail(session.user.email);
+  if (path === "/account/email/remove") {
+    if (emails.length < 2) return jsonResponse({ error: "last_email" }, 409);
+    if (email === primary) return jsonResponse({ error: "primary_email" }, 409);
+    await env.AUTH_DB.prepare("DELETE FROM user_emails WHERE user_id = ? AND email = ?").bind(userId, email).run();
+    return jsonResponse({ ok: true });
+  }
+  if (!row.verified) return jsonResponse({ error: "email_not_verified" }, 409);
+  if (email !== primary) {
+    const taken = await env.AUTH_DB.prepare("SELECT id FROM users WHERE lower(email) = ? AND id != ?").bind(email, userId).first();
+    if (taken) return jsonResponse({ error: "email_in_use" }, 409);
+    await env.AUTH_DB.prepare("UPDATE users SET email = ?, updated_at = ? WHERE id = ?").bind(email, Math.floor(Date.now() / 1000), userId).run();
+  }
+  return jsonResponse({ ok: true });
 }
 
 async function handleLogout(request, env, url) {
@@ -3462,6 +3751,8 @@ export default {
       "/account/passkey/delete",
       "/account/identity/unlink",
       "/account/session/revoke",
+      "/account/email/remove",
+      "/account/email/primary",
     ]);
     if (method === "POST" && csrfProtectedPostPaths.has(path) && !verifySameOrigin(request, url)) {
       return jsonResponse({ error: "csrf_origin_mismatch" }, 403);
@@ -3481,7 +3772,7 @@ export default {
         scopes_supported: ["openid", "profile", "email", "offline_access"],
         token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
         code_challenge_methods_supported: ["S256"],
-        claims_supported: ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "email", "name", "preferred_username", "role", "picture", "providers"],
+        claims_supported: ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "email", "email_verified", "name", "preferred_username", "role", "picture", "providers"],
       });
     }
 
@@ -3559,9 +3850,14 @@ export default {
       if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
         return jsonResponse({ error: "invalid_csrf_token" }, 403);
       }
+      const provider = String(body.provider || "");
       await env.AUTH_DB.prepare("DELETE FROM federated_identities WHERE provider = ? AND user_id = ?")
-        .bind(String(body.provider || ""), session.user.id).run();
+        .bind(provider, session.user.id).run();
+      if (provider) await dropProviderEmails(env, session.user.id, provider);
       return jsonResponse({ ok: true });
+    }
+    if ((path === "/account/email/remove" || path === "/account/email/primary") && method === "POST") {
+      return handleAccountEmail(request, env, path);
     }
     if (path === "/account/session/revoke" && method === "POST") {
       const session = await getSession(request, env);

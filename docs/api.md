@@ -2647,6 +2647,9 @@ The fleet's API does not reach it (the provider's users are not the fleet's).
  "mfa_methods": ["totp", "passkey", "password", "oauth", "oauth:github"],
  "passkey_skips_mfa": true}
 {"action": "user-reset-mfa", "id": "<user id>"}
+{"action": "email-verify", "id": "<user id>", "email": "a@example.com", "verified": true}
+{"action": "email-add",    "id": "<user id>", "email": "a@example.com"}
+{"action": "email-remove", "id": "<user id>", "email": "a@example.com"}
 ```
 
 Every field may be left out (it keeps its value); an unknown method or
@@ -2655,8 +2658,25 @@ policy answers 400 `invalid_request`.
 Who:
 
 - `allow_all` (the default, the panel included): everybody with an account.
-- `allow_list`: user ids, email addresses or user names (case does not
-  matter), at most 5000 of at most 200 characters each.
+- `allow_list`: user names, user ids or verified email addresses (case
+  does not matter), at most 5000 of at most 200 characters each. The same
+  goes for `allow_url`'s entries. An address matches only when it is one
+  of the user's verified addresses: the provider sends no mail yet, so the
+  address given at sign-up is not verified and matches nothing.
+- A user may have several addresses (sign-up, each linked external
+  provider, an administrator). One is verified when the external provider
+  reports `email_verified: true` for it (re-checked on every sign-in
+  through it; unlinking drops what came only from that provider, except
+  the primary address) or when an administrator marks it (`email-verify`;
+  `email-add` adds one already verified; `email-remove` removes one, and a
+  removed primary address is replaced by the user's oldest verified one,
+  else their oldest, else none). Users see theirs on `/account`, may remove
+  one (not the last, not the primary) and make a verified one primary; they
+  cannot add one. The primary address is the `email` claim, and
+  `email_verified` says whether it is verified (the panel's single sign-on
+  and Access take no address the provider calls unverified). A provider
+  sign-in with a verified address joins the one account that has that
+  address verified, not one that only gave it at sign-up.
 - `allow_url`: an HTTPS address the app serves its own list at, fetched by
   the provider with `allow_url_auth` as the `Authorization` header when set.
   It may answer a JSON array, `{"users": [...]}` (or `emails`, `allow`,
