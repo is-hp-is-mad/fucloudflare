@@ -1231,6 +1231,10 @@ pub struct Edge {
     refreshing: std::sync::Mutex<std::collections::HashSet<String>>,
     /// True when this node runs in `--role accelerate` mode.
     pub accelerate: std::sync::atomic::AtomicBool,
+    /// An accelerate node started with its credential: its configuration
+    /// lacks the secrets (crate::withheld), and what needs one goes to a
+    /// full node (see `Edge::hand_to_full_node`).
+    pub secrets_elsewhere: std::sync::atomic::AtomicBool,
     /// Explicitly trust `X-Forwarded-Host` from the local HTTP/3 front.
     pub trust_forwarded_host: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -1415,6 +1419,7 @@ impl Edge {
             refresh_rx: std::sync::Mutex::new(Some(refresh_rx)),
             refreshing: Default::default(),
             accelerate: std::sync::atomic::AtomicBool::new(false),
+            secrets_elsewhere: std::sync::atomic::AtomicBool::new(false),
             trust_forwarded_host: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             allow_subrequest_loopback: std::sync::atomic::AtomicBool::new(false),
@@ -2298,6 +2303,10 @@ impl Edge {
             // Access sign-ins (crate::edge::access) are the edge's alone: a Worker
             // routed on the team host (the identity provider itself, often) never sees them
             if access::handles(&endpoint) {
+                // a sign-in seals and signs with the private keys, which only full nodes hold
+                if access::signs(&endpoint) && self.secrets_elsewhere() {
+                    return self.clone().hand_to_full_node(ip, ssl, req).await;
+                }
                 return Ok(access::serve(self.clone(), endpoint, req, host).await);
             }
             let snap_cgi = self.store.snapshot();
@@ -2424,6 +2433,11 @@ impl Edge {
             return Err(EdgeError::new(404, "Unknown host", "this host name is not proxied by this edge"));
         };
         let settings = &zone.zone.settings;
+
+        // what needs a secret this node was not sent is served by a full node, whole
+        if self.needs_full_node(&snap, zone, &host, &req) {
+            return self.clone().hand_to_full_node(ip, ssl, req).await;
+        }
 
         let path = req.uri().path().to_string();
         let query = req.uri().query().unwrap_or("").to_string();
@@ -2679,6 +2693,11 @@ impl Edge {
             // (a visitor never runs a Worker's scheduled handler: the authenticated
             // API's `POST /workers/scripts/{name}/scheduled` does, for the panel's "run now")
             Some(script) => {
+                // one the request reached only after the rules changed it (the
+                // others went to a full node before anything ran, see `needs_full_node`)
+                if self.secrets_elsewhere() && crate::withheld::worker_needs_full_node(script) {
+                    return Err(EdgeError::new(502, "Worker unavailable here", "this Worker runs on the fleet's full nodes only"));
+                }
                 let body = body.collect(WORKER_BODY_LIMIT).await?;
                 crate::workers::run(self.clone(), snap.clone(), script.clone(), info, body).await?
             }
@@ -2885,6 +2904,28 @@ impl Edge {
         }
     }
 
+    /// Whether a request for `zone` needs a secret this node was not sent
+    /// (crate::withheld), and so goes to a full node before anything here
+    /// runs: a Worker that needs one, an Access sign-in, a signed URL, and
+    /// every request of a zone whose rules set headers on the way to the
+    /// origin (whose values may be the origin's credentials).
+    fn needs_full_node(&self, snap: &Snapshot, zone: &ZoneSnap, host: &str, req: &Request<Body>) -> bool {
+        if !self.secrets_elsewhere() {
+            return false;
+        }
+        let (path, query) = (req.uri().path(), req.uri().query().unwrap_or(""));
+        let name = if cgi::endpoint(path).is_some() { cdn_cgi_worker(zone, host, path) } else { zone.worker_for(host, path) };
+        let worker = name
+            .and_then(|name| snap.workers.get(name))
+            .filter(|script| crate::tenancy::may_reference(script.owner.as_deref(), zone.zone.owner.as_deref()));
+        if worker.is_some_and(|w| crate::withheld::worker_needs_full_node(w)) {
+            return true;
+        }
+        access::sign_in_needed(snap, zone, host, path, req.method(), req.headers())
+            || signedurl::needs_key(&zone.zone, path, query)
+            || crate::withheld::withheld_origin_headers(&zone.transforms)
+    }
+
     /// One round trip with the visitor at `ip`, as its handshake with this node
     /// showed it: what the DNS steers by (see crate::rtt). Not the nodes of the
     /// fleet among themselves, nor this host.
@@ -2899,7 +2940,12 @@ impl Edge {
 }
 
 /// Run the pipeline and stamp the edge's own response headers.
-pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, req: Request<Body>) -> Response<Body> {
+pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Request<Body>) -> Response<Body> {
+    // a visitor's request an accelerate node handed over: served as the visitor's (crate::withheld)
+    let (peer, ssl) = match req.headers().contains_key(tunnel::EDGE_RELAY2_HEADER).then(|| edge.handed_to_me(peer.ip(), &mut req)).flatten() {
+        Some((visitor, over_tls)) => (SocketAddr::new(visitor, 0), over_tls),
+        None => (peer, ssl),
+    };
     let ray = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
     let started = Instant::now();
     let line = format!("{:?} {} {}", req.version(), req.method(), req.uri());

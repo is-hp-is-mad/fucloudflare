@@ -86,6 +86,12 @@ const OFFLINE_HEADER: &str = "fucf-tunnel-offline";
 pub const NODE_RELAY_HEADER: &str = "fucf-node-relay";
 /// The same, signed with the edge secret's key.
 pub const NODE_RELAY2_HEADER: &str = "fucf-node-relay2";
+/// A visitor's request an accelerate node hands to a full node, which serves
+/// it as if the visitor had come to it: `<unix secs> <visitor address>
+/// <1 over HTTPS, else 0> <signature>`, signed with the edge secret's key
+/// over those, the method, the host and the path with the query (see
+/// crate::withheld: what needs a secret that node was not sent).
+pub const EDGE_RELAY2_HEADER: &str = "fucf-edge-relay2";
 /// The path of the presence messages.
 pub const PRESENCE_PATH: &str = "/cdn-cgi/tunnel/presence";
 
@@ -455,9 +461,117 @@ impl Edge {
     }
 
     /// An accelerate node started with its credential: the edge secret only.
+    /// Its peers do not send it the configuration's secrets (crate::withheld):
+    /// what needs one, it hands to a full node.
     pub fn use_edge_secret(&self, edge: &str) {
         self.tunnels.set_edge_secret(edge);
         self.use_relay_identity(edge);
+        self.secrets_elsewhere.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this node's configuration lacks its secrets (crate::withheld).
+    pub fn secrets_elsewhere(&self) -> bool {
+        self.secrets_elsewhere.load(Ordering::Relaxed)
+    }
+
+    /// A full node to hand requests to: an enabled node of the fleet that is
+    /// not an accelerate node, up as this node's probes see it, has an
+    /// address, and is not this node; the first by name.
+    pub(super) fn full_node(&self) -> Option<(String, SocketAddr)> {
+        let me = self.me();
+        let snap = self.store.snapshot();
+        let health = self.tunnels.health.get();
+        let mut nodes: Vec<&crate::items::EdgeNode> = snap
+            .nodes
+            .iter()
+            .filter(|n| !n.role.eq_ignore_ascii_case("accelerate") && !n.name.eq_ignore_ascii_case(&me))
+            .filter(|n| health.is_none_or(|h| h.is_up_node(n)))
+            .collect();
+        nodes.sort_by(|a, b| a.name.cmp(&b.name));
+        nodes.into_iter().find_map(|n| Some((n.name.clone(), self.node_addr(&n.name)?)))
+    }
+
+    /// Hand a visitor's request, as it came, to a full node, which serves it
+    /// whole (its rules, its Worker, its origin). Over TLS pinned to the
+    /// relay identity, signed with the edge secret's key.
+    pub(super) async fn hand_to_full_node(self: Arc<Self>, ip: IpAddr, ssl: bool, mut req: Request<Body>) -> Result<Response<Body>, EdgeError> {
+        let unavailable = |why: String| {
+            EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, why).hint("这个请求要用加速节点没有的密钥，由完整节点处理；现在没有可用的完整节点。")
+        };
+        let key2 = self.tunnels.key2.get().ok_or_else(|| unavailable("this node holds no edge secret".into()))?;
+        let (node, addr) = self.full_node().ok_or_else(|| unavailable("no full node is up to hand the request to".into()))?;
+        let host = req.uri().host().map(str::to_string).or_else(|| req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string)).unwrap_or_default();
+        let host = super::request_host(&host);
+        let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+        let now = unix().to_string();
+        let over_tls = if ssl { "1" } else { "0" };
+        let visitor = ip.to_canonical().to_string();
+        let signature = sign(key2, &["edge2", &now, &visitor, over_tls, req.method().as_str(), &host, &pq]);
+        let upgrade = req.version() == hyper::Version::HTTP_11 && req.headers().get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        let visitor_side = upgrade.then(|| hyper::upgrade::on(&mut req));
+        let mut out = Request::new(full(Bytes::new()));
+        *out.method_mut() = req.method().clone();
+        *out.uri_mut() = pq.parse().map_err(|_| EdgeError::new(400, "Bad request", "invalid request URI"))?;
+        *out.headers_mut() = std::mem::take(req.headers_mut());
+        out.headers_mut().remove(header::HOST);
+        strip_hop_by_hop(out.headers_mut());
+        if upgrade {
+            out.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+            out.headers_mut().insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        } else {
+            *out.body_mut() = std::mem::replace(req.body_mut(), full(Bytes::new()));
+        }
+        if let Ok(v) = HeaderValue::from_str(&format!("{now} {visitor} {over_tls} {signature}")) {
+            out.headers_mut().insert(EDGE_RELAY2_HEADER, v);
+        }
+        let target = super::upstream::Target {
+            host: addr.ip().to_string(),
+            alternates: Vec::new(),
+            port: addr.port(),
+            // only to a node that shows the fleet's relay identity
+            tls: super::upstream::Tls::Pinned,
+            sni: host.clone(),
+            host_header: host,
+            h2: false,
+            block_private_ips: false,
+            block_fleet: false,
+            relay: Vec::new(),
+        };
+        let answer = self.upstream.send(&target, out).await.map_err(|e| unavailable(format!("handing the request to node {node}: {e:?}")))?;
+        let (mut parts, body) = answer.into_parts();
+        parts.headers.remove("x-cache");
+        parts.headers.remove("fucf-ray");
+        if let Some(visitor_side) = visitor_side.filter(|_| parts.status == StatusCode::SWITCHING_PROTOCOLS) {
+            let node_side = hyper::upgrade::on(Response::from_parts(parts.clone(), body));
+            tokio::spawn(splice(visitor_side, node_side));
+            return Ok(Response::from_parts(parts, full(Bytes::new())));
+        }
+        strip_hop_by_hop(&mut parts.headers);
+        Ok(Response::from_parts(parts, streaming(body)))
+    }
+
+    /// A request an accelerate node handed to this node ([`EDGE_RELAY2_HEADER`]):
+    /// the visitor's address and whether the visitor came over HTTPS, once the
+    /// header checks out (from a node of the fleet, fresh, signed). Only a
+    /// node that holds the secrets takes one. The header is gone either way.
+    pub fn handed_to_me(&self, ip: IpAddr, req: &mut Request<Body>) -> Option<(IpAddr, bool)> {
+        let value = req.headers_mut().remove(EDGE_RELAY2_HEADER)?;
+        let value = value.to_str().ok()?;
+        let key2 = self.tunnels.key2.get().filter(|_| !self.secrets_elsewhere())?;
+        let f: Vec<&str> = value.split(' ').collect();
+        let [at, visitor, over_tls, signature] = f.as_slice() else { return None };
+        let host = req.uri().host().map(str::to_string).or_else(|| req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string)).unwrap_or_default();
+        let host = super::request_host(&host);
+        let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+        let fresh = at.parse::<i64>().is_ok_and(|t| (unix() - t).abs() <= SIGNED_FOR);
+        let from_node = super::cgi::is_fucf_node(ip.to_canonical(), &self.store.snapshot().nodes);
+        let signed = verify(key2, &["edge2", at, visitor, over_tls, req.method().as_str(), &host, &pq], signature);
+        let visitor: IpAddr = visitor.parse().ok()?;
+        if !(fresh && from_node && signed && matches!(*over_tls, "0" | "1")) {
+            tracing::warn!(client = %ip, "a hand-over from an accelerate node that does not verify: ignored");
+            return None;
+        }
+        Some((visitor, *over_tls == "1"))
     }
 
     fn use_relay_identity(&self, edge: &str) {
@@ -1111,6 +1225,7 @@ pub fn strip_protocol_headers(headers: &mut HeaderMap) {
     }
     headers.remove(NODE_RELAY_HEADER);
     headers.remove(NODE_RELAY2_HEADER);
+    headers.remove(EDGE_RELAY2_HEADER);
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ mod edge;
 mod expr;
 mod fleet;
 mod fleetkey;
+mod withheld;
 mod geo;
 mod geo_cn;
 mod gfw;
@@ -1125,7 +1126,15 @@ async fn main() -> anyhow::Result<()> {
     }
 
     tokio::spawn(spectrum::run(store.clone(), args.spectrum_bind));
-    let mail = match args.smtp_listen {
+    // an accelerate node started with its credential is not sent the zones' DKIM keys (crate::withheld)
+    let smtp_listen = match args.smtp_listen {
+        Some(addr) if secrets.token.is_none() => {
+            tracing::warn!("--smtp-listen {addr}: not on an accelerate node started with its credential (it holds no DKIM keys); run mail on a full node");
+            None
+        }
+        other => other,
+    };
+    let mail = match smtp_listen {
         Some(addr) => {
             let relay = args
                 .mail_relay

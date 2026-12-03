@@ -217,6 +217,12 @@ pub struct AccessKey {
     pub kid: String,
     /// The PKCS#8 document, base64url. Never answered by the API.
     pub pkcs8: String,
+    /// The public key (uncompressed point, base64url), only where `pkcs8`
+    /// was withheld: what an accelerate node started with a credential
+    /// gets, which checks sessions and signs nothing (crate::withheld).
+    /// Left out otherwise, so the configuration version stays the same.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub public: String,
     pub created_on: String,
     /// Unix seconds after which the key no longer counts (0: the current key).
     pub retires_at: u64,
@@ -232,7 +238,21 @@ impl std::fmt::Debug for AccessKey {
 pub fn new_key(now_rfc3339: String) -> Option<AccessKey> {
     let rng = ring::rand::SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, &rng).ok()?;
-    Some(AccessKey { kid: random(12)?, pkcs8: b64(pkcs8.as_ref()), created_on: now_rfc3339, retires_at: 0 })
+    Some(AccessKey { kid: random(12)?, pkcs8: b64(pkcs8.as_ref()), public: String::new(), created_on: now_rfc3339, retires_at: 0 })
+}
+
+/// `key` without its private part: its public key in place of it (see
+/// [`AccessKey::public`]). One that is that already stays as it is; one
+/// whose private part does not parse loses it all the same.
+pub fn verify_only(key: &mut AccessKey) {
+    if key.pkcs8.is_empty() {
+        return;
+    }
+    let rng = ring::rand::SystemRandom::new();
+    if let Some(pair) = unb64(&key.pkcs8).and_then(|der| EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, &der, &rng).ok()) {
+        key.public = b64(pair.public_key().as_ref());
+    }
+    key.pkcs8.clear();
 }
 
 /// `keys` with a new current key: the one it replaces stays valid for
@@ -265,14 +285,15 @@ pub fn keys_public(keys: Option<&AccessKeys>) -> Value {
     serde_json::json!({ "keys": list })
 }
 
-/// One parsed key, ready to sign and check.
+/// One parsed key, ready to sign and check (or only to check, where the
+/// private key was withheld from this node).
 pub struct Signer {
     pub kid: String,
-    pair: EcdsaKeyPair,
+    pair: Option<EcdsaKeyPair>,
     /// Uncompressed point (0x04 || x || y).
     public: Vec<u8>,
     /// For the sealed values of a sign-in (state, grant, flow cookie).
-    mac: ring::hmac::Key,
+    mac: Option<ring::hmac::Key>,
     pub retires_at: u64,
 }
 
@@ -291,14 +312,19 @@ impl Keyring {
             .unwrap_or_default()
             .iter()
             .filter_map(|k| {
+                if k.pkcs8.is_empty() {
+                    // withheld: checks sessions, signs and seals nothing
+                    let public = unb64(&k.public).filter(|p| p.len() == 65)?;
+                    return Some(Signer { kid: k.kid.clone(), pair: None, public, mac: None, retires_at: k.retires_at });
+                }
                 let der = unb64(&k.pkcs8)?;
                 let pair = EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, &der, &rng).ok()?;
                 let digest = ring::digest::digest(&ring::digest::SHA256, &[b"fucf-access-seal-v1:".as_slice(), &der].concat());
                 Some(Signer {
                     kid: k.kid.clone(),
                     public: pair.public_key().as_ref().to_vec(),
-                    pair,
-                    mac: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, digest.as_ref()),
+                    pair: Some(pair),
+                    mac: Some(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, digest.as_ref())),
                     retires_at: k.retires_at,
                 })
             })
@@ -306,9 +332,9 @@ impl Keyring {
         Keyring { keys: parsed }
     }
 
-    /// The key that signs now.
+    /// The key that signs now (none on a node the private keys were withheld from).
     pub fn current(&self) -> Option<&Signer> {
-        self.keys.iter().find(|k| k.retires_at == 0)
+        self.keys.iter().find(|k| k.retires_at == 0 && k.pair.is_some())
     }
 
     /// The keys whose signatures count at `now`.
@@ -331,7 +357,7 @@ impl Keyring {
         let key = self.current()?;
         let header = serde_json::json!({ "alg": "ES256", "kid": key.kid, "typ": "JWT" });
         let input = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-        let sig = key.pair.sign(&ring::rand::SystemRandom::new(), input.as_bytes()).ok()?;
+        let sig = key.pair.as_ref()?.sign(&ring::rand::SystemRandom::new(), input.as_bytes()).ok()?;
         Some(format!("{input}.{}", b64(sig.as_ref())))
     }
 
@@ -362,7 +388,7 @@ impl Keyring {
     pub fn seal<T: Serialize>(&self, purpose: &str, value: &T) -> Option<String> {
         let key = self.current()?;
         let body = b64(&serde_json::to_vec(value).ok()?);
-        let tag = ring::hmac::sign(&key.mac, format!("{purpose}\n{body}").as_bytes());
+        let tag = ring::hmac::sign(key.mac.as_ref()?, format!("{purpose}\n{body}").as_bytes());
         Some(format!("{body}.{}", b64(tag.as_ref())))
     }
 
@@ -374,7 +400,7 @@ impl Keyring {
         let (body, tag) = sealed.split_once('.')?;
         let tag = unb64(tag)?;
         let message = format!("{purpose}\n{body}");
-        self.valid(now).find(|k| ring::hmac::verify(&k.mac, message.as_bytes(), &tag).is_ok())?;
+        self.valid(now).find(|k| k.mac.as_ref().is_some_and(|mac| ring::hmac::verify(mac, message.as_bytes(), &tag).is_ok()))?;
         serde_json::from_slice(&unb64(body)?).ok()
     }
 }

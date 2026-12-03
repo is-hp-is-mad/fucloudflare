@@ -4320,6 +4320,18 @@ async fn system(State(st): St) -> ApiResult {
     }))
 }
 
+/// The configuration version an accelerate node with a credential reports,
+/// as the version of the whole configuration it stands for: its copy lacks
+/// what it is not sent (crate::withheld), so its own version is another.
+async fn as_full_version(st: &ApiState, theirs: &str) -> String {
+    let (full, withheld) = st.store.withheld_version_async().await;
+    if !theirs.is_empty() && theirs == withheld {
+        full
+    } else {
+        theirs.to_string()
+    }
+}
+
 fn record_peer_query(st: &ApiState, q: &HashMap<String, String>) {
     if let (Some(node), Some(theirs)) = (q.get("node").filter(|n| !n.is_empty()), q.get("version")) {
         st.fleet.seen(node, theirs, q.get("build").map(String::as_str).unwrap_or(""));
@@ -4412,6 +4424,9 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
         }
         q.insert("node".into(), node.clone());
         q.insert("role".into(), "accelerate".into());
+        if let Some(theirs) = q.get("version").cloned() {
+            q.insert("version".into(), as_full_version(&st, &theirs).await);
+        }
     }
     record_peer_query(&st, &q);
     let is_accel_caller = bound.is_some() || caller_is_accelerate(&headers, q.get("role").map(|s| s.as_str()));
@@ -4425,7 +4440,10 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
     let cfg_cur_ep = st.store.epoch();
     let need_cfg = st.store.current_rev() > since_cfg
         || ep_cfg.as_deref() != Some(cfg_cur_ep.as_str());
-    let config_delta = if need_cfg {
+    let config_delta = if need_cfg && bound.is_some() {
+        // the configuration less what such a node is not sent (crate::withheld)
+        Some(st.store.export_withheld_since_async(since_cfg, ep_cfg.as_deref()).await.map_err(bad)?)
+    } else if need_cfg {
         Some(st.store.export_since_async(since_cfg, ep_cfg.as_deref()).await.map_err(bad)?)
     } else {
         None
@@ -4450,6 +4468,7 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
     };
 
     let mut domains_out: Vec<crate::sync::DomainDelta> = Vec::new();
+    let (withheld_kv, withheld_d1) = if bound.is_some() { st.store.withheld_storage() } else { Default::default() };
     if let Some(dom_json) = q.get("domains") {
         if let Ok(cursors) = serde_json::from_str::<HashMap<String, (String, u64)>>(dom_json) {
             for p in st.synced() {
@@ -4461,10 +4480,15 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
                 }
                 let (ep, since) = cursors.get(p.domain()).map(|(e, r)| (Some(e.clone()), *r)).unwrap_or((None, 0));
                 if p.current_rev() > since || ep.as_deref() != Some(p.epoch().as_str()) {
-                    let delta = tokio::task::spawn_blocking(move || p.export_since(since, ep.as_deref()))
+                    let mut delta = tokio::task::spawn_blocking(move || p.export_since(since, ep.as_deref()))
                         .await
                         .map_err(|e| bad(e.to_string()))?
                         .map_err(bad)?;
+                    match delta.domain.as_str() {
+                        "kv" => crate::withheld::storage_delta(&mut delta, &withheld_kv),
+                        "d1" => crate::withheld::storage_delta(&mut delta, &withheld_d1),
+                        _ => {}
+                    }
                     domains_out.push(delta);
                 }
             }
@@ -4552,6 +4576,7 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
             return Err(not_its_node(node));
         }
         (req.node, req.role) = (node.to_string(), "accelerate".into());
+        req.version = as_full_version(&st, &req.version).await;
     }
     if (bound.is_some() || caller_is_accelerate(&headers, Some(req.role.as_str())))
         && (req.config.is_some() || req.accounts.is_some() || !req.domains.is_empty())
@@ -6638,6 +6663,59 @@ pub(crate) mod tests {
         let other = format!("Bearer {}", crate::fleetkey::issue("test-token", "tyo2").unwrap());
         let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/replication/sync?since=0", vec![("authorization", other.as_str())], vec![]).await;
         assert_eq!(sc, StatusCode::OK, "the other nodes' credentials still work");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What a peer sends an accelerate node started with its credential has
+    /// none of the configuration's secrets (crate::withheld); one that still
+    /// holds the fleet's token (not upgraded yet) gets them all, as before.
+    /// The credential node's version, of its copy less the secrets, counts
+    /// as the peer's own.
+    #[tokio::test]
+    async fn an_accelerate_credential_is_sent_no_secret_and_counts_as_in_sync() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-withheld-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let zone = st.store.create_zone("example.com").unwrap().id;
+        st.store.put_worker("w", Some("export default { fetch() { return new Response('x'); } }".into()), Some([("API_TOKEN".to_string(), "test-only-secret-var".to_string())].into())).unwrap();
+        st.store
+            .save_item::<crate::items::TransformRule>(&zone, None, json!({ "expression": "", "set_request_headers": { "x-origin-auth": "test-only-secret-header" } }), true)
+            .unwrap();
+        let settings = crate::edge::access::keys::AccessSettings { issuer: "https://idp.example.com".into(), client_id: "fucf".into(), client_secret: "test-only-secret-access".into(), ..Default::default() };
+        st.store.set_access_settings_async(move |_| Ok(settings)).await.unwrap();
+        let mut app = router(st.clone());
+        let sync = |auth: String, node: &str, version: &str| (format!("/client/v4/replication/sync?since=0&since_accounts=0&node={node}&role=accelerate&version={version}&domains=%7B%7D"), auth);
+
+        // with its credential: nothing secret, private signing keys included
+        let cred = format!("Bearer {}", crate::fleetkey::issue("test-token", "tyo1").unwrap());
+        let (uri, auth) = sync(cred.clone(), "tyo1", "x");
+        let (sc, _, b) = call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let text = String::from_utf8_lossy(&b).into_owned();
+        assert!(!text.contains("test-only-secret"), "{text}");
+        assert!(!text.contains("pkcs8\":\"M"), "no private Access key: {text}");
+        assert!(text.contains("x-origin-auth") && text.contains("API_TOKEN"), "the rest is there: {text}");
+        // with the fleet's token (an accelerate node not upgraded yet): all of it, as before
+        let (uri, auth) = sync("Bearer test-token".into(), "old1", "x");
+        let (sc, _, b) = call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let text = String::from_utf8_lossy(&b).into_owned();
+        assert!(text.contains("test-only-secret-var") && text.contains("test-only-secret-header") && text.contains("test-only-secret-access"));
+        assert!(text.contains("pkcs8\":\"M"), "the private Access key: {text}");
+
+        // what the credential node runs counts as in step with this node; anything else does not
+        let (full, withheld) = st.store.withheld_version_async().await;
+        assert_ne!(full, withheld);
+        assert_eq!(full, st.store.version());
+        let (uri, auth) = sync(cred.clone(), "tyo1", &withheld);
+        assert_eq!(call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await.0, StatusCode::OK);
+        assert_eq!(st.fleet.status("tyo1", &full).unwrap()["in_sync"], true);
+        let (uri, auth) = sync(cred.clone(), "tyo1", "0123456789abcdef01234567");
+        assert_eq!(call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await.0, StatusCode::OK);
+        assert_eq!(st.fleet.status("tyo1", &full).unwrap()["in_sync"], false);
+        // the token's node is not translated: its copy is the full one
+        let (uri, auth) = sync("Bearer test-token".into(), "old1", &withheld);
+        assert_eq!(call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await.0, StatusCode::OK);
+        assert_eq!(st.fleet.status("old1", &full).unwrap()["in_sync"], false);
         let _ = std::fs::remove_dir_all(dir);
     }
 

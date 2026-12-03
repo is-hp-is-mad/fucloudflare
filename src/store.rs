@@ -785,6 +785,9 @@ pub struct Store {
     read_only: AtomicBool,
     /// Hash of the current configuration.
     version: RwLock<String>,
+    /// The version an accelerate node with a credential computes of its copy
+    /// (crate::withheld), by the version it goes with: worked out once a change.
+    withheld_version: Mutex<Option<(String, String)>>,
     clock: Arc<HlcClock>,
     sync_node_id: RwLock<String>,
 }
@@ -1358,6 +1361,7 @@ impl Store {
             version,
             clock,
             sync_node_id: RwLock::new(sync_node_id),
+            withheld_version: Mutex::new(None),
         })
     }
 
@@ -1383,6 +1387,7 @@ impl Store {
             version,
             clock,
             sync_node_id: RwLock::new(sync_node_id),
+            withheld_version: Mutex::new(None),
         }
     }
 
@@ -1537,6 +1542,46 @@ impl Store {
         *self.version.write().unwrap() = ver;
         self.changed.send_replace(());
         Ok(())
+    }
+
+    /// As [`Store::export_since_async`], less what an accelerate node started
+    /// with its credential is not sent (crate::withheld).
+    pub async fn export_withheld_since_async(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
+        let mut d = self.data.lock().unwrap().clone();
+        let peer_epoch = peer_epoch.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            crate::withheld::config(&mut d);
+            export_since_data(&d, since_rev, peer_epoch.as_deref())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// The KV namespaces and D1 databases an accelerate node with a
+    /// credential is not sent (crate::withheld::storage).
+    pub fn withheld_storage(&self) -> (Vec<String>, Vec<String>) {
+        crate::withheld::storage(&self.data.lock().unwrap())
+    }
+
+    /// The configuration version of an accelerate node with a credential
+    /// that holds what this node holds (crate::withheld), and the version it
+    /// goes with: an accelerate node that reports the first is as far as
+    /// one that reports the second.
+    pub async fn withheld_version_async(&self) -> (String, String) {
+        let current = self.version();
+        if let Some(known) = self.withheld_version.lock().unwrap().clone().filter(|(full, _)| *full == current) {
+            return known;
+        }
+        let mut d = self.data.lock().unwrap().clone();
+        let withheld = tokio::task::spawn_blocking(move || {
+            crate::withheld::config(&mut d);
+            fingerprint(&d)
+        })
+        .await
+        .unwrap_or_default();
+        let pair = (current, withheld);
+        *self.withheld_version.lock().unwrap() = Some(pair.clone());
+        pair
     }
 
     pub async fn export_since_async(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
@@ -4528,6 +4573,86 @@ mod tests {
         // and deleting the zone takes its snippets with it
         peer.delete_zone(&zone).unwrap();
         assert!(peer.data.lock().unwrap().snippets.is_empty());
+    }
+
+    /// Every kind of secret crate::withheld takes out, planted in a peer's
+    /// configuration with a value that says what it is.
+    async fn plant_secrets(peer: &Store, zone: &str) {
+        use crate::edge::access::keys::AccessSettings;
+        let settings = AccessSettings { issuer: "https://idp.example.com".into(), client_id: "fucf".into(), client_secret: "test-only-secret-access".into(), ..Default::default() };
+        peer.set_access_settings_async(move |_| Ok(settings)).await.unwrap();
+        peer.save_item::<TransformRule>(zone, None, serde_json::json!({ "expression": "", "set_request_headers": { "x-origin-auth": "test-only-secret-header" } }), true).unwrap();
+        let vars = BTreeMap::from([("API_TOKEN".to_string(), "test-only-secret-var".to_string()), ("GREETING".to_string(), "hello".to_string())]);
+        peer.put_worker("w2", Some("export default {};".into()), Some(vars)).unwrap();
+        let zone = zone.to_string();
+        peer.mutate_async(move |d, clock, node| {
+            let sync = stamp_next(d, clock, node, false);
+            let z = d.zones.iter_mut().find(|z| z.id == zone).unwrap();
+            z.dnssec = Some(crate::dns::dnssec::DnssecConfig { enabled: true, algorithm: 13, flags: 257, key_tag: 1, public_key_b64: String::new(), private_key_pkcs8_b64: "test-only-secret-dnssec".into(), digest: String::new(), ds_record: String::new() });
+            z.email_dkim = Some(crate::dkim::DkimKey { selector: "s1".into(), private_key: "test-only-secret-dkim".into() });
+            z.origin_ca = Some(crate::origin_ca::OriginCa { certificate: "c".into(), private_key: "test-only-secret-ca".into(), common_name: "ca".into(), created_on: now() });
+            let key = crate::edge::signedurl::SigningKey { id: "k1".into(), secret: "test-only-secret-url".into(), state: "active".into(), created_on: now(), modified_on: now() };
+            z.signed_urls = Some(crate::edge::signedurl::SignedUrls { keys: vec![key], paths: vec!["/private/*".into()] });
+            z.sync = sync.clone();
+            let mut hyperdrive = crate::workers::hyperdrive::HyperdriveConfig { id: "h1".into(), name: "db".into(), ..Default::default() };
+            hyperdrive.origin.password = "test-only-secret-hyperdrive".into();
+            hyperdrive.sync = sync.clone();
+            d.hyperdrive_configs.push(hyperdrive);
+            let mut service = crate::workers::auth_service::AuthService { id: crate::workers::auth_service::ID.into(), host: "auth.accel.test".into(), ..Default::default() };
+            service.secrets.insert("GITHUB_CLIENT_SECRET".into(), "test-only-secret-auth".into());
+            service.sync = sync.clone();
+            d.auth_services.push(service);
+            let channel = serde_json::json!({ "id": "c1", "name": "ops", "kind": "telegram", "url": "https://hooks.example.com/test-only-secret-hook", "bot_token": "test-only-secret-bot", "chat_id": "1", "created_on": now(), "modified_on": now() });
+            let mut channel: crate::alerts::AlertChannel = serde_json::from_value(channel).unwrap();
+            channel.sync = sync.clone();
+            d.alert_channels.push(channel);
+            let instance = serde_json::json!({ "workflow": "wf", "id": "i1", "status": "complete", "params": { "card": "test-only-secret-params" }, "steps": [], "output": "test-only-secret-output", "error": null, "source": "api", "failures": 0, "executions": 1, "wake_ms": 0, "lease_node": "", "lease_until_ms": 0, "created_ms": 1, "started_ms": 1, "ended_ms": 1, "modified_ms": 1 });
+            let mut instance: crate::workers::workflows::Instance = serde_json::from_value(instance).unwrap();
+            instance.sync = sync;
+            d.workflow_instances.push(instance);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_accelerate_node_with_a_credential_is_sent_no_secret_and_its_version_counts_as_in_step() {
+        let (peer, accel, zone) = peer_and_accelerate_node().await;
+        assert_eq!(accel.version(), peer.version(), "before: the whole configuration, the same version");
+        plant_secrets(&peer, &zone).await;
+        let full = serde_json::to_string(&peer.export_since(0, None).unwrap()).unwrap();
+        assert_eq!(full.matches("test-only-secret").count(), 13, "the whole configuration holds them all: {full}");
+
+        // what such a node gets: none of them, and everything else
+        let delta = peer.export_withheld_since_async(0, None).await.unwrap();
+        let sent = serde_json::to_string(&delta).unwrap();
+        assert!(!sent.contains("test-only-secret"), "{sent}");
+        assert!(accel.merge_delta(&delta, &accel.clock()).unwrap());
+        let copy = serde_json::to_string(&*accel.data.lock().unwrap()).unwrap();
+        assert!(!copy.contains("test-only-secret"));
+        let snap = accel.snapshot();
+        assert_eq!(snap.workers["w2"].vars["GREETING"], "hello", "a variable that is no secret is kept");
+        assert!(snap.workers["w2"].vars["API_TOKEN"].is_empty());
+        assert!(crate::withheld::worker_needs_full_node(&snap.workers["w2"]) && !crate::withheld::worker_needs_full_node(&snap.workers["w1"]));
+        assert!(crate::withheld::withheld_origin_headers(&snap.zones["accel.test"].transforms));
+        // Access: the accelerate node checks what a full node signed, and signs nothing
+        let claims = serde_json::json!({ "sub": "someone" });
+        let token = peer.snapshot().access_keys.sign_jws(&claims).unwrap();
+        assert_eq!(snap.access_keys.verify_jws(&token, crate::edge::access::unix_now()), Some(claims));
+        assert!(snap.access_keys.current().is_none() && snap.access_keys.sign_jws(&serde_json::json!({})).is_none());
+        assert!(snap.access_keys.seal("purpose", &1).is_none());
+
+        // its version is the one the peer works out for such a copy, which stands for the peer's
+        let (current, withheld) = peer.withheld_version_async().await;
+        assert_eq!((current.as_str(), accel.version()), (peer.version().as_str(), withheld.clone()));
+        assert_ne!(withheld, current);
+        // and the same again changes nothing: it does not sync over and over
+        assert!(!accel.merge_delta(&peer.export_withheld_since_async(0, None).await.unwrap(), &accel.clock()).unwrap());
+        assert_eq!(accel.version(), withheld);
+        let mut d = accel.data.lock().unwrap().clone();
+        crate::withheld::config(&mut d);
+        assert_eq!(fingerprint(&d), withheld, "taking out twice changes nothing");
     }
 
     #[tokio::test]

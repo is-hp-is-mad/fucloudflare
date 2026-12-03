@@ -3877,7 +3877,8 @@ GET    /alerts/active                     {"evaluating", "checked_at", "alerts":
   Notifications Read / Write, which Fleet permissions do not include.
 - Secrets never come back: `url` shows as `https://host/***` and `bot_token` as `***`. Sending the
   masked value back (or an empty one) keeps the stored secret, so a channel can be read, changed and
-  put back whole. Channels are part of the configuration (and of backups), secrets included.
+  put back whole. Channels are part of the configuration (and of backups), secrets included (accelerate nodes
+  started with a credential are not sent the secrets).
 
 A webhook gets:
 
@@ -4129,13 +4130,65 @@ fucf --role accelerate --api-token fucf_acc1.tyo1.<...> --peers peer.example.com
   `GET /releases/{sha256}/binary`, `POST /nodes` (only its own record, `role` `accelerate`,
   `auto_registered` and `awaiting_probe` true, while there is none) and `PATCH /nodes/{id}` (only its
   own empty `colo`, `ipv4`, `ipv6`). Everything else is `403`.
-- It still gets the configuration in full, secrets included (certificate keys, Access keys, origin
-  passwords), as it needs them to serve.
+- It is not sent the configuration's secrets it does not need to serve and cache; what still needs
+  one goes to a full node (see "What accelerate nodes are not sent" below). Certificate keys it does
+  get: it terminates TLS.
 - `PUT /fleet/security {"revoked_accelerate": ["tyo1"]}` revokes a name: its credential is answered
   `401` from then on. The host still knows the edge secret, so also remove it from the node list
   (relays and presence are only taken from node addresses); to shut it out of everything, change the
   token and give every accelerate node a new credential.
 - An accelerate node still started with the token works as before (it says it is accelerate).
+
+#### What accelerate nodes are not sent
+
+A peer takes the secrets out of what it sends an accelerate node started with its credential (an
+accelerate node still started with the token, or one not upgraded yet, gets everything, as before).
+Each object stays, with its secret field empty:
+
+| Field | On a credential node | Why it can do without |
+|---|---|---|
+| DNSSEC private keys | withheld | an accelerate node answers DNS on its loopback only, unsigned |
+| DKIM private keys | withheld | such a node runs no SMTP listener: `--smtp-listen` is ignored there, with a warning |
+| Origin CA private keys | withheld | only the API, on a peer, signs with them |
+| Alert channel URLs and bot tokens | withheld | alerts go out from the panel's node only |
+| Hyperdrive passwords | withheld | Workers bound to Hyperdrive run on a full node (below) |
+| Workflow instances' params, outputs, step results and errors | withheld | workflows run on peers; Workers bound to one run on a full node |
+| The built-in auth service's secrets, and its KV namespace and D1 database (users, sessions, clients) | withheld | its Worker runs on a full node |
+| Signed URL keys | withheld; requests handed over | a request on a path that needs a signature, or that carries `verify=`, goes to a full node |
+| Transform rules' `set_request_headers` values | withheld; requests handed over | they are often the origin's credentials: every request of a zone whose transform rules set request headers goes to a full node |
+| Worker variables whose name says secret (`*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*PRIVATE*`, `*CREDENTIAL*`, `*AUTH*`, `*KEY`, ...) | withheld; requests handed over | the Worker runs on a full node; its other variables are sent |
+| Access: the OIDC `client_secret` and the signing keys' private halves | withheld; sign-ins handed over | sessions are checked with the public keys, here; a page load that needs a sign-in, and `/cdn-cgi/access/login`, `/callback` and `/authorized`, go to a full node |
+
+Sent, because serving needs them: certificate, certificate pack and custom hostname private keys
+(TLS), the digests of tunnel and widget secrets, ACME key authorizations (public by design), the
+scripts of Workers and snippets (a secret written into a script cannot be told from code), local
+proxy rules, log job destinations (each node sends its own logs). The accounts (users, password
+hashes, API tokens, the panel's single sign-on secret) were never sent to accelerate nodes. Backups
+an accelerate node makes hold what it was sent.
+
+How a request is handed over: before any of the zone's rules run on it, the accelerate node sends
+the visitor's request, as it came, to the first full node by name that is enabled and up,
+over TLS pinned to the relay identity, with `fucf-edge-relay2: <unix time> <visitor address> <1|0
+over TLS> <signature>` (an HMAC with a key derived from the edge secret, over the method, host, path
+and query as well). The full node takes it only from a node's address, within 60 seconds, signed, and
+then serves the request as the visitor's: the zone's rules (WAF and rate limits included, against
+the visitor's address), its cache, its Worker, its origin. Anyone else's
+`fucf-edge-relay2` is removed and ignored. The response goes back as it is; WebSocket upgrades
+(HTTP/1.1) are passed through. With no full node up, the visitor gets a `502`. What is handed over is
+not cached on the accelerate node, a zone's mTLS client certificate does not reach the full node,
+and the request is logged on both nodes. A Worker that needs a secret, reached only after a rule
+rewrote the request, answers `502` on the accelerate node.
+
+The configuration version a credential node reports (its copy less the secrets) differs from the
+peers' own. A peer works out what that version should be (`withheld_version`) and counts a node
+that reports it as in sync, so `/system`, the node list and the alerts show no drift and the node
+is not re-synced from scratch.
+
+Roll-out: upgrade every peer and full node first, then the accelerate nodes, and only then restart
+them with their credentials (the order under "The edge secret and relays between nodes"). Until a
+node is restarted with its credential it gets everything, as before. A credential node hands over
+only to full nodes; one not upgraded yet would serve the request with its own secrets but take it
+as coming from the accelerate node's address (its WAF and logs would see that address).
 
 #### The edge secret and relays between nodes
 
@@ -4146,8 +4199,8 @@ to a node, WAF clearances (challenges, widget tokens, waiting room admissions) a
 - Relays (tunnel relays, `POST /cdn-cgi/tunnel/presence`, NODE and `origin_node` hand-overs) go over
   TLS pinned to the relay identity: an Ed25519 key derived from the edge secret, which a node shows
   to a client that offers ALPN `fucf-relay/1`. A party in the way can neither read nor change them,
-  body included. The headers (`fucf-tunnel-relay2`, `fucf-tunnel-presence2`, `fucf-node-relay2`)
-  are signed with a key derived from the edge secret.
+  body included. The headers (`fucf-tunnel-relay2`, `fucf-tunnel-presence2`, `fucf-node-relay2`,
+  `fucf-edge-relay2`) are signed with a key derived from the edge secret.
   A node that receives a `NODE` hand-over connects only to an origin its own configuration gives:
   the address of a `NODE` record that names it, with that record's port (the scheme's default when
   it has none) or a port one of the zone's origin rules sets. Anything else is a 403, so the edge

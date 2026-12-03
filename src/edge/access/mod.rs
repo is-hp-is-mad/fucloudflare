@@ -350,6 +350,24 @@ pub async fn gate(edge: &Edge, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate {
     Gate::Stop(redirect(&format!("https://{}/cdn-cgi/access/login?request={}", settings.team_host, enc(&sealed))))
 }
 
+/// Whether [`gate`] would send this request to a sign-in, which seals with
+/// the private keys: an application that lets only some through, no session
+/// for it, a page load. A node the private keys were withheld from
+/// (crate::withheld) hands such a request to a full node.
+pub fn sign_in_needed(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, method: &Method, headers: &HeaderMap) -> bool {
+    let Pick::App(app) = app::pick(&zone.access, host, path) else { return false };
+    if app.decision != ALLOW || !is_navigation(method, headers) {
+        return false;
+    }
+    let now = unix_now();
+    !cookies(headers, COOKIE).any(|t| keys::check_session(&snap.access_keys, t, &app.meta.id, host, now).is_some())
+}
+
+/// The endpoints of [`handles`] that sign or seal with the private keys.
+pub fn signs(endpoint: &str) -> bool {
+    matches!(endpoint, "access/login" | "access/callback" | "access/authorized")
+}
+
 /// 403: nobody passes here.
 fn denied(asked: &Asked<'_>, why: &str) -> Response<Body> {
     if is_navigation(asked.method, asked.headers) {
