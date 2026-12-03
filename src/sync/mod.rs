@@ -71,6 +71,11 @@ pub trait SyncProvider: Send + Sync + 'static {
     fn epoch(&self) -> String;
     fn export_since(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String>;
     fn merge_delta(&self, delta: &DomainDelta, clock: &HlcClock) -> Result<bool, String>;
+    /// Everything, for a backup (crate::backup): what a full resync hands a
+    /// peer, less whatever only a live node may hold.
+    fn export_for_backup(&self) -> Result<DomainDelta, String> {
+        self.export_since(0, None)
+    }
     /// Handed out only to a peer that asks for the domain by name, and never
     /// pushed: a build that does not know it is not sent it over and over.
     fn passive(&self) -> bool {

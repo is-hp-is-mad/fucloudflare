@@ -599,7 +599,15 @@ pub(crate) fn permitted(role: Role, method: &axum::http::Method, path: &str) -> 
         // what Workers wrote to Analytics Engine, whatever it holds about visitors
         || under("/analytics_engine")
         // the fleet's own identity provider: its sign-in secrets, its users' data and its host
-        || under("/auth_service");
+        || under("/auth_service")
+        // the administrators' Workers and what they keep: script source and
+        // plain-text vars, KV values, D1 rows and workflow payloads, which
+        // include the identity provider's sessions and signing key
+        // (crate::workers::auth_service), are not for other users to read
+        || under("/workers")
+        || under("/workflows")
+        || under("/kv")
+        || under("/d1");
     match role {
         Role::Admin => true,
         Role::Editor => own || !admins,
@@ -651,6 +659,12 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
         Via::Session | Via::System => true,
     };
     if !token_allows {
+        return ApiError(StatusCode::FORBIDDEN, 9109, "Unauthorized to access requested resource".into()).into_response();
+    }
+    // the built-in auth service's own KV namespace and D1 database hold its
+    // live sessions, codes and signing key: like `/auth_service` itself they
+    // are never an API token's, whatever KV or D1 rights it was given
+    if who.via == Via::Token && reserved_storage(path).is_some_and(|id| st.store.with_data(|d| crate::workers::auth_service::is_reserved(d, &id))) {
         return ApiError(StatusCode::FORBIDDEN, 9109, "Unauthorized to access requested resource".into()).into_response();
     }
     // zones are their owners' (crate::tenancy), for every path under /zones/{zone_id}
@@ -3589,6 +3603,17 @@ fn wake_push(st: &ApiState) {
     if let Some(s) = &st.sync {
         s.wake_push();
     }
+}
+
+/// The KV namespace or D1 database a path is about, percent-decoded as the
+/// router decodes it for the handler.
+fn reserved_storage(path: &str) -> Option<String> {
+    let mut segs = path.trim_start_matches('/').split('/');
+    let id = match (segs.next(), segs.next(), segs.next()) {
+        (Some("kv"), Some("namespaces"), Some(id)) | (Some("d1"), Some("database"), Some(id)) if !id.is_empty() => id,
+        _ => return None,
+    };
+    Some(percent_encoding::percent_decode_str(id).decode_utf8_lossy().into_owned())
 }
 
 /// The built-in auth service's reserved storage (crate::workers::auth_service)
@@ -8368,9 +8393,14 @@ pub(crate) mod tests {
         assert_eq!(sc, StatusCode::FORBIDDEN);
         assert!(st.store.get_zone(&mine).unwrap().owner.is_some());
 
-        // account-level objects: they read, administrators change
-        let (sc, _) = ask("alice", "GET", "/kv/namespaces", Value::Null).await;
-        assert_eq!(sc, StatusCode::OK);
+        // account-level objects are the administrators': what their Workers
+        // are and keep is not for others to read either
+        for path in ["/kv/namespaces", "/d1/database", "/workers/scripts", "/workers/scripts/w/settings", "/workflows"] {
+            let (sc, _) = ask("alice", "GET", path, Value::Null).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{path}");
+        }
+        let (sc, _) = ask("alice", "GET", "/rules/lists", Value::Null).await;
+        assert_eq!(sc, StatusCode::OK, "lists, which their rules name, they still read");
         for (method, path) in [("POST", "/kv/namespaces"), ("POST", "/d1/database"), ("POST", "/rules/lists"), ("PUT", "/workers/scripts/w")] {
             let (sc, b) = ask("alice", method, path, json!({ "title": "x", "name": "x", "kind": "ip" })).await;
             assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}: {}", String::from_utf8_lossy(&b));
@@ -9190,6 +9220,27 @@ pub(crate) mod tests {
                 assert!(!String::from_utf8_lossy(&b).contains("test-only-"));
             }
         }
+        // nor its storage, which holds its live sessions, codes and signing key:
+        // not by listing keys, reading values or querying, not with the id encoded
+        let encoded_kv: String = kv_id.bytes().map(|b| format!("%{b:02X}")).collect();
+        for bearer in [editor.as_str(), token.as_str()] {
+            for (method, path, body) in [
+                ("GET", format!("/client/v4/kv/namespaces/{kv_id}"), String::new()),
+                ("GET", format!("/client/v4/kv/namespaces/{kv_id}/keys"), String::new()),
+                ("GET", format!("/client/v4/kv/namespaces/{encoded_kv}/keys?prefix=session:"), String::new()),
+                ("GET", format!("/client/v4/kv/namespaces/{kv_id}/values/jwks:signing_key:v1"), String::new()),
+                ("GET", format!("/client/v4/d1/database/{db_id}"), String::new()),
+                ("POST", format!("/client/v4/d1/database/{db_id}/query"), json!({ "sql": "SELECT 1" }).to_string()),
+            ] {
+                let (sc, _, _) = call_raw(&mut app, method, &path, vec![("authorization", bearer), ("content-type", "application/json")], body.into_bytes()).await;
+                assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}");
+            }
+        }
+        // an editor reads no KV at all; the administrator still does
+        let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/kv/namespaces", vec![("authorization", &editor)], vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+        let (sc, _, _) = call_raw(&mut app, "GET", &format!("/client/v4/kv/namespaces/{kv_id}/keys"), vec![("authorization", &as_admin)], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
         let (sc, _, b) = call_raw(&mut app, "GET", svc, vec![("authorization", &as_admin)], vec![]).await;
         assert_eq!((sc, json_of(&b)["result"]["secrets"].clone()), (StatusCode::OK, json!(["GOOGLE_CLIENT_SECRET"])));
         assert!(st.store.auth_service().unwrap().enabled, "nothing changed");

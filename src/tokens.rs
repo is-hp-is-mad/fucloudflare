@@ -262,7 +262,21 @@ pub enum Need {
 
 pub fn need(path: &str) -> Need {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
-    match segs.as_slice() {
+    // the zone as the router hands it to the handler, percent-decoded: a deny
+    // on `zone.abc` must also catch `/zones/%61bc`, the same zone
+    if let ["zones", z, ..] = segs.as_slice() {
+        if z.contains('%') {
+            let Ok(decoded) = percent_encoding::percent_decode_str(z).decode_utf8() else { return Need::Closed };
+            let mut plain = segs.clone();
+            plain[1] = &decoded;
+            return need_segs(&plain);
+        }
+    }
+    need_segs(&segs)
+}
+
+fn need_segs(segs: &[&str]) -> Need {
+    match segs {
         ["user"] | ["user", "tokens", "verify"] | ["accounts"] | ["accounts", _] => Need::Open,
         // the route list, and the MCP endpoint, whose every tool call is an
         // API request of its own that is checked as that request
@@ -645,6 +659,12 @@ mod tests {
         };
         assert!(all_but.allows("PUT", "/zones/z1/dns_records/r", "u"));
         assert!(!all_but.allows("PUT", "/zones/z2/dns_records/r", "u"));
+        // the router decodes the zone id for the handler, so the deny sees it decoded too
+        assert!(!all_but.allows("PUT", "/zones/%7A%32/dns_records/r", "u"));
+        assert!(!all_but.allows("PUT", "/zones/z%32/dns_records/r", "u"));
+        assert!(all_but.allows("PUT", "/zones/%7A%31/dns_records/r", "u"));
+        assert_eq!(need("/zones/%7A%32/dns_records"), Need::Zone(Area::Dns, Some("z2".into())));
+        assert_eq!(need("/zones/%FF/dns_records"), Need::Closed, "an id that does not decode is no zone's");
         assert!(all_but.allows("POST", "/zones", "u"), "all zones may add zones");
 
         let account = Grant {

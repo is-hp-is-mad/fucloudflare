@@ -1439,6 +1439,13 @@ impl Accounts {
                 .iter()
                 .position(|u| u.id == user_id && !u.disabled && u.two_factor())
                 .ok_or_else(AuthError::expired)?;
+            // a locked account takes no codes, not even on tickets fetched
+            // before it was locked: each ticket has wrong guesses of its own,
+            // so tickets gathered beforehand would otherwise go on guessing
+            let locked_until = data.users[idx].locked_until;
+            if locked_until > now() {
+                return Err(AuthError::locked(locked_until - now()));
+            }
             let passed: Result<&str, AuthError> = match proof {
                 Proof::Totp(code) => {
                     let totp = data.users[idx].totp.as_mut().expect("two-step verification is on");
@@ -2323,6 +2330,18 @@ impl SyncProvider for Accounts {
         self.data.lock().unwrap().epoch.clone()
     }
 
+    /// Not the cluster secret: it seals sign-in tickets and OAuth hand-off
+    /// codes, so whoever held a backup could mint a session for any user,
+    /// with no password or second step. A restored fleet keeps its own (or
+    /// makes one).
+    fn export_for_backup(&self) -> Result<DomainDelta, String> {
+        let mut delta = self.export_since(0, None)?;
+        if let Value::Object(o) = &mut delta.payload {
+            o.remove("cluster_secret");
+        }
+        Ok(delta)
+    }
+
     fn export_since(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
         let mut d = self.data.lock().unwrap().clone();
         gc_account_state(&mut d, now(), unix_ms());
@@ -3172,6 +3191,32 @@ mod tests {
             }
         }
         assert_eq!(accounts.login("owner@example.com", "a good password", &client()).unwrap_err().code, 2002);
+        std::fs::remove_file(accounts.path.as_ref().unwrap()).ok();
+    }
+
+    #[test]
+    fn tickets_fetched_before_the_lock_take_no_more_codes() {
+        let accounts = accounts();
+        accounts.create_user("owner@example.com", Role::Admin, Some("a good password"), "owner@example.com", &client()).unwrap();
+        let owner = principal(&accounts, &sign_in(&accounts, "owner@example.com", "a good password"));
+        let (secret, _) = accounts.totp_begin(&owner).unwrap();
+        let secret = unbase32(&secret).unwrap();
+        accounts.totp_enable(&owner, &totp_code(&secret, (now() / 30) as u64), &client()).unwrap();
+        // the right password, asked for many times before any wrong code, locks nothing
+        let tickets: Vec<String> = (0..FREE_ATTEMPTS + 2)
+            .map(|_| {
+                let Login::SecondStep { ticket, .. } = accounts.login("owner@example.com", "a good password", &client()).unwrap() else { panic!() };
+                ticket
+            })
+            .collect();
+        for ticket in &tickets[..FREE_ATTEMPTS as usize] {
+            accounts.second_step(ticket, Proof::Totp("000000".into()), &client()).unwrap_err();
+        }
+        // locked now: the tickets kept back take no guesses, not even the right code
+        let spare = &tickets[FREE_ATTEMPTS as usize];
+        assert_eq!(accounts.second_step(spare, Proof::Totp("111111".into()), &client()).unwrap_err().code, 2002);
+        let right = totp_code(&secret, (now() / 30) as u64 + 1);
+        assert_eq!(accounts.second_step(&tickets[FREE_ATTEMPTS as usize + 1], Proof::Totp(right), &client()).unwrap_err().code, 2002);
         std::fs::remove_file(accounts.path.as_ref().unwrap()).ok();
     }
 
