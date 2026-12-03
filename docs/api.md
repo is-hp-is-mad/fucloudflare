@@ -3280,6 +3280,12 @@ CRUD   /zones/{id}/email/rules            {"address", "action": "forward|drop|wo
 `address` is a local part (`postmaster`), a full address in the zone, or `*` for every address no
 other rule is for. A forwarding rule has 1 to 10 destinations outside the zones routed here.
 
+Nobody confirms these destinations yet (that needs outgoing mail of fucf's own), so a node limits
+what it passes on: a zone of a user who is not an administrator sends out at most 500 copies an
+hour (each destination of each message counts; over that, senders hear `451` and try again
+later). A bounce to a rewritten (SRS) sender goes back to one original sender, is at most 1 MiB,
+and one original sender gets at most 10 bounces an hour from a node.
+
 ```json
 { "address": "hello", "action": "forward", "destinations": ["someone@example.net"] }
 ```

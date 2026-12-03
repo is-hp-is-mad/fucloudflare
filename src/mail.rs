@@ -42,6 +42,16 @@ const IDLE: Duration = Duration::from_secs(120);
 const ACTIVITY_KEPT: usize = 200;
 /// How long a rewritten sender address takes bounces.
 const SRS_DAYS: i64 = 21;
+/// Largest bounce passed back to an original sender: a bounce is a short
+/// report, and anything a stranger sends to a rewritten address with an
+/// empty sender goes on to that sender, so it must not carry much.
+const MAX_BOUNCE: usize = 1 << 20;
+/// Bounces passed back to one original sender per hour (on each node).
+const BOUNCES_PER_HOUR: u32 = 10;
+/// Copies of forwarded mail a zone of a non-administrator may send out per
+/// hour (on each node): its rules name destinations nobody confirmed, so a
+/// catch-all to strangers must not make the fleet a spam cannon.
+const USER_ZONE_COPIES_PER_HOUR: u32 = 500;
 
 /// What becomes of mail for an address.
 #[derive(Debug, Clone, PartialEq)]
@@ -555,6 +565,9 @@ pub struct Mail {
     delivered: Mutex<HashMap<String, Instant>>,
     /// Caps concurrent DATA payloads buffered in memory.
     data_slots: Arc<tokio::sync::Semaphore>,
+    /// What was used of an hourly allowance (bounces per original sender,
+    /// copies per user zone): key -> (start of the hour, count).
+    allowances: Mutex<HashMap<String, (Instant, u32)>>,
     /// Edge handle so Email Routing Workers can execute `fetch()` subrequests.
     pub edge: std::sync::OnceLock<Arc<crate::edge::Edge>>,
     pub listening: Mutex<Option<SocketAddr>>,
@@ -575,6 +588,7 @@ impl Mail {
             activity: Mutex::default(),
             delivered: Mutex::default(),
             data_slots: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_DATA)),
+            allowances: Mutex::default(),
             edge: std::sync::OnceLock::new(),
             listening: Mutex::default(),
         })
@@ -582,6 +596,24 @@ impl Mail {
 
     fn name(&self) -> &str {
         self.hosts.first().map_or("localhost", String::as_str)
+    }
+
+    /// Use `n` of the hourly allowance `limit` under `key`; false (and
+    /// nothing used) when that would go over it.
+    fn allow(&self, key: &str, n: u32, limit: u32) -> bool {
+        let mut used = self.allowances.lock().unwrap();
+        if used.len() > 10_000 {
+            used.retain(|_, (since, _)| since.elapsed() < Duration::from_secs(3600));
+        }
+        let entry = used.entry(key.to_string()).or_insert((Instant::now(), 0));
+        if entry.0.elapsed() >= Duration::from_secs(3600) {
+            *entry = (Instant::now(), 0);
+        }
+        if entry.1.saturating_add(n) > limit {
+            return false;
+        }
+        entry.1 += n;
+        true
     }
 
     /// How this node handles mail, for the API.
@@ -729,13 +761,34 @@ impl Mail {
                         }
                     }
                 }
-                Route::Bounce { to } => (String::new(), vec![to.clone()], None),
+                Route::Bounce { to } => {
+                    if data.len() > MAX_BOUNCE + 4096 {
+                        self.note(sender, recipient, "rejected", "a bounce that big is not passed on");
+                        permanent = Some("a bounce that big is not passed on".into());
+                        continue;
+                    }
+                    if !self.allow(&format!("bounce {}", to.to_ascii_lowercase()), 1, BOUNCES_PER_HOUR) {
+                        self.note(sender, recipient, "deferred", "too many bounces for that sender this hour");
+                        temporary = Some("too many bounces for that sender this hour".into());
+                        continue;
+                    }
+                    (String::new(), vec![to.clone()], None)
+                }
                 Route::Drop => {
                     self.note(sender, recipient, "dropped", "");
                     continue;
                 }
                 Route::Reject(_) => continue,
             };
+            // a zone of a non-administrator sends out only so many copies an hour
+            if let Some(zone) = &signer {
+                let owned = self.store.snapshot().find_zone(zone).is_some_and(|z| z.zone.owner.is_some());
+                if owned && !self.allow(&format!("zone {zone}"), to.len() as u32, USER_ZONE_COPIES_PER_HOUR) {
+                    self.note(sender, recipient, "deferred", "the zone sent out too much mail this hour");
+                    temporary = Some("the zone sent out too much mail this hour".into());
+                    continue;
+                }
+            }
             for destination in to {
                 let domain = destination.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
                 let key = if self.relay.is_some() { String::new() } else { domain };
@@ -878,6 +931,8 @@ impl Mail {
                             self.note(sender.as_deref().unwrap_or_default(), &address, "rejected", &reply[4..]);
                             reply.into()
                         }
+                        // a bounce reports on one message: it goes back to one sender
+                        Route::Bounce { .. } if !routes.is_empty() => "452 4.5.3 a bounce goes to one return address at a time".into(),
                         Route::Reject(reply) => {
                             errors += 1;
                             self.note(sender.as_deref().unwrap_or_default(), &address, "rejected", &reply[4..]);
@@ -1203,6 +1258,46 @@ mod tests {
             replies.push(conn.reply().await.map(|(code, text)| format!("{code} {text}")).unwrap_or_else(|e| e.message));
         }
         replies
+    }
+
+    #[tokio::test]
+    async fn bounces_and_the_mail_of_users_zones_go_out_only_in_small_amounts() {
+        let (store, zone) = routed();
+        let (mx, taken) = exchanger().await;
+        let mut mail = Mail::new(store.clone(), SECRET, vec!["mx.cdn.example".into()], None).unwrap();
+        mail.exchanger = Some(mx);
+        let mail = Arc::new(mail);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        tokio::spawn(mail.clone().serve(listener));
+        let srs = |who: &str| srs_forward(SECRET, who, "example.com", today());
+        let bounce = |to: String| async move { talk(server, &["EHLO x", "MAIL FROM:<>", &format!("RCPT TO:<{to}>"), "DATA", "Subject: undeliverable\r\n\r\n.\r\n."]).await };
+
+        // one return address per bounce
+        let said = talk(server, &["EHLO x", "MAIL FROM:<>", &format!("RCPT TO:<{}>", srs("a@sender.example")), &format!("RCPT TO:<{}>", srs("b@sender.example")), "QUIT"]).await;
+        assert!(said[3].starts_with("250") && said[4].starts_with("452"), "{said:?}");
+        // a bounce is short: a stranger cannot pass a big message on through one
+        let big = format!("Subject: x\r\n\r\n{}\r\n.", vec!["a".repeat(80); MAX_BOUNCE / 80 + 100].join("\r\n"));
+        let said = talk(server, &["EHLO x", "MAIL FROM:<>", &format!("RCPT TO:<{}>", srs("big@sender.example")), "DATA", &big]).await;
+        assert!(said[5].starts_with("550"), "{}", &said[5]);
+        assert!(taken.lock().unwrap().is_empty());
+        // and only so many an hour go back to one sender
+        for _ in 0..BOUNCES_PER_HOUR {
+            assert!(bounce(srs("c@sender.example")).await[5].starts_with("250"));
+        }
+        assert!(bounce(srs("c@sender.example")).await[5].starts_with("451"));
+        assert!(bounce(srs("d@sender.example")).await[5].starts_with("250"), "another sender has its own");
+        taken.lock().unwrap().clear();
+
+        // the administrators' zones forward as much as they get ...
+        assert!(mail.allow("zone elsewhere", USER_ZONE_COPIES_PER_HOUR, USER_ZONE_COPIES_PER_HOUR) && !mail.allow("zone elsewhere", 1, USER_ZONE_COPIES_PER_HOUR));
+        let send = || async { talk(server, &["EHLO x", "MAIL FROM:<a@b.example>", "RCPT TO:<hello@example.com>", "DATA", "Subject: hi\r\n\r\n.\r\n."]).await };
+        // ... a user's zone only up to its hourly allowance
+        store.set_zone_owner_async(&zone, Some("user-1".into()), false).await.unwrap();
+        mail.allow("zone example.com", USER_ZONE_COPIES_PER_HOUR - 1, USER_ZONE_COPIES_PER_HOUR);
+        assert!(send().await[5].starts_with("250"));
+        assert!(send().await[5].starts_with("451"));
+        assert_eq!(taken.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -259,12 +259,8 @@ impl AccessApp {
 
     /// How well this app's paths cover a normalized path: 0 for the whole
     /// host, else one more than the length of the longest covering prefix.
-    pub fn path_rank(&self, path: &str) -> Option<usize> {
-        self.rank_of(path, false)
-    }
-
-    /// As [`Self::path_rank`], with `fold` comparing paths without regard to
-    /// case (`path` then lowercase already), as some origins read them.
+    /// With `fold`, paths are compared without regard to case (`path` is
+    /// then lowercase already), as some origins read them.
     fn rank_of(&self, path: &str, fold: bool) -> Option<usize> {
         if self.paths.is_empty() {
             return Some(0);
