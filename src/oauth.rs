@@ -239,21 +239,26 @@ pub async fn userinfo_email(edge: &Edge, issuer: &str, access_token: &str) -> Op
     }
 }
 
-/// The `email` of a userinfo answer or ID token, unless the provider says
-/// it is not verified (`email_verified` false): a provider that lets anybody
-/// claim an address must not open the panel account that has it. A provider
-/// that says nothing either way is taken at its word, as before.
+/// The `email` of a userinfo answer or ID token, only when the provider says
+/// it verified it (`email_verified` true): a provider that lets anybody
+/// claim an address must not open the panel account that has it, and one
+/// that says nothing either way has not said it checked.
 fn verified_email(claims: &Value) -> Option<String> {
-    let unverified = match &claims["email_verified"] {
-        Value::Bool(b) => !b,
-        Value::String(s) => s.eq_ignore_ascii_case("false"),
-        _ => false,
-    };
-    if unverified {
+    if !email_verified(claims) {
         tracing::warn!("oauth: the issuer names an address it has not verified: not signing in with it");
         return None;
     }
     claims["email"].as_str().filter(|e| !e.is_empty()).map(str::to_string)
+}
+
+/// Whether claims say their `email` is verified: `true`, or the string "true"
+/// some providers send. Absent, or anything else, is not.
+pub fn email_verified(claims: &Value) -> bool {
+    match &claims["email_verified"] {
+        Value::Bool(b) => *b,
+        Value::String(s) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
 }
 
 /// The `email` claim of an ID token, read without checking its signature:
@@ -361,8 +366,9 @@ mod tests {
         use base64::Engine;
         let enc = |v: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
         let tok = |claims: &str| format!("{}.{}.sig", enc(r#"{"alg":"ES256"}"#), enc(claims));
-        let plain = tok(r#"{"sub":"u1","email":"sso@example.com","nonce":"n1"}"#);
+        let plain = tok(r#"{"sub":"u1","email":"sso@example.com","nonce":"n1","email_verified":true}"#);
         assert_eq!(id_token_email(&plain, "n1").as_deref(), Some("sso@example.com"));
+        assert_eq!(id_token_email(&tok(r#"{"sub":"u1","email":"sso@example.com","nonce":"n1"}"#), "n1"), None, "not said to be verified");
         assert_eq!(id_token_email(&tok(r#"{"sub":"u1","nonce":"n1"}"#), "n1"), None);
         assert_eq!(id_token_email("garbage", "n1"), None);
         assert_eq!(id_token_email("a.!!!.c", "n1"), None);
@@ -374,6 +380,7 @@ mod tests {
         assert_eq!(id_token_email(&tok(r#"{"email":"sso@example.com","nonce":"n1","email_verified":"false"}"#), "n1"), None);
         assert_eq!(id_token_email(&tok(r#"{"email":"sso@example.com","nonce":"n1","email_verified":true}"#), "n1").as_deref(), Some("sso@example.com"));
         assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com", "email_verified": false })), None);
-        assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com" })).as_deref(), Some("a@example.com"));
+        assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com" })), None, "saying nothing is not saying it was checked");
+        assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com", "email_verified": "true" })).as_deref(), Some("a@example.com"));
     }
 }

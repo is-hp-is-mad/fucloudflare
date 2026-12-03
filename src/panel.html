@@ -2714,7 +2714,8 @@ const A = {
   },
   pwChange: () => openForm("修改密码", [
     { k: "current", label: "当前密码", type: "password" }, { k: "new", label: "新密码（至少 8 位）", type: "password", auto: "new-password" }, { k: "again", label: "再输一遍新密码", type: "password", auto: "new-password" },
-  ], {}, async v => { if (v.new !== v.again) throw new Error("两次输入的新密码不一样"); try { await api("POST", "/account/password", { current: v.current, new: v.new }); } catch (e) { throw new Error(PW_TEXT(e.message)); } }),
+    { k: "keep_tokens", label: "保留我的 API 令牌（agent 的授权总会失效）", type: "check" },
+  ], {}, async v => { if (v.new !== v.again) throw new Error("两次输入的新密码不一样"); let r; try { r = await api("POST", "/account/password", { current: v.current, new: v.new, keep_tokens: !!v.keep_tokens }); } catch (e) { throw new Error(PW_TEXT(e.message)); } if (r && r.revoked_tokens) toast(`密码已修改，${r.revoked_tokens} 个令牌已失效`); }),
   tfaOn: async () => {
     const t = await api("POST", "/account/totp/begin");
     openForm("开启两步验证", [

@@ -669,6 +669,9 @@ POST   /auth/oauth/handoff                the session for the sign-in the callba
 
 #### Single sign-on: how the session reaches the panel
 
+The provider's answer must say the address is verified (`email_verified: true`); an address it
+does not say it checked opens no panel account.
+
 `/auth/oauth/callback` trades the provider's code for its tokens (`{issuer}/token`, with the PKCE
 `code_verifier`; `client_secret` only when one is set), reads the e-mail address from
 `{issuer}/userinfo` (or the ID token) and then sends the browser to `/#/?oauth_handoff=1`. No
@@ -706,7 +709,7 @@ A code that is not found is not spent, so asking again weakens nothing; any othe
 ```
 GET    /account                           who is signed in, sessions, passkeys, whether two-step verification is on
 POST   /account/logout
-POST   /account/password                  {"current", "new"}
+POST   /account/password                  {"current", "new", "keep_tokens"?}: answers {"revoked_tokens"}
 POST   /account/totp/begin                {"secret", "uri", "qr_svg"} for an authenticator app
 POST   /account/totp/enable               {"code"}: answers ten {"backup_codes"}
 POST   /account/two_factor/disable        {"password"}
@@ -716,6 +719,11 @@ POST   /account/passkeys                  the WebAuthn registration
 DELETE /account/passkeys/{id}
 DELETE /account/sessions/{id}             sign one session out
 ```
+
+A panel session lasts 30 days, and ends sooner when unused for 7 days. A new password signs out every other session and revokes the user's API tokens and every grant
+given to an agent, since whoever knew the old password may have made some. With
+`"keep_tokens": true` the API tokens stay; the agents' grants go regardless. An administrator's
+reset of someone's password revokes all of that user's tokens too.
 
 ### Users, single sign-on and the audit trail (admins)
 
@@ -2129,8 +2137,10 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
 - `paths`: up to 32 path prefixes (each starting with `/`, no `?`, `#`, `*`, `\` or spaces) that match whole segments: `/admin` covers `/admin` and
   `/admin/x`, not `/administrator`. Empty (or `/`) covers the whole host. Request paths are
   normalised before matching: percent-decoded, `.`, `..` and empty segments resolved, `;`
-  parameters dropped; the comparison is case-sensitive. So `//admin`, `/%61dmin` and
-  `/x/../admin` all count as `/admin`.
+  parameters dropped. So `//admin`, `/%61dmin` and `/x/../admin` all count as `/admin`. Since
+  some origins ignore case, a path is also compared without regard to case, and where the two
+  readings pick different applications the stricter one decides: `/Admin` is behind the sign-in
+  of `/admin`, while a `bypass` on `/healthz` lets only `/healthz` as written through.
 - The most specific application decides: an exact host beats a wildcard, then the longest
   matching path wins. Two applications equally specific for some request (same host, same path)
   are refused when saved. A zone has at most 50 applications; a rule list at most 200 entries.
@@ -2140,7 +2150,10 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
   `email_domains` (`example.com` matches `a@example.com`, not `a@sub.example.com`) and `groups`
   (values of the `groups_claim` claim, exact). A visitor passes when an `include` entry matches
   and no `exclude` entry does. An `allow` application needs a non-empty `include`. An address
-  the provider marks `email_verified: false` counts as no address.
+  counts only when the provider says it verified it (`email_verified: true`, in the ID token or
+  from `/userinfo` for that same address); otherwise it counts as no address, and only
+  `everyone` and `groups` can match. The built-in sign-in service says so for addresses it
+  verified; some providers (some Microsoft Entra ID setups among them) never send the claim.
 - `session_duration`: `30m`, `8h` and the like; default `24h`, at most `720h` (30 days).
 - Rules are applied again on every request, to what the cookie says: a change to an
   application (or disabling or deleting it) counts from the next request.

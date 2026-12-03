@@ -606,13 +606,21 @@ async fn who_signed_in(edge: &Edge, disc: &oidc::Discovery, s: &keys::Effective,
             return oidc::userinfo(edge, disc, token).await;
         }
     };
-    if claims["email"].as_str().is_none_or(str::is_empty) && disc.userinfo_endpoint.is_some() {
+    let unchecked = claims["email"].as_str().is_none_or(str::is_empty) || !crate::oauth::email_verified(&claims);
+    if unchecked && disc.userinfo_endpoint.is_some() {
         if let Some(token) = access_token {
             match oidc::userinfo(edge, disc, token).await {
                 Ok(info) if info["sub"] == claims["sub"] => {
                     if let (Some(o), Some(extra)) = (claims.as_object_mut(), info.as_object()) {
-                        for (k, v) in extra {
+                        for (k, v) in extra.iter().filter(|(k, _)| k.as_str() != "email_verified") {
                             o.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        // whether the address is verified holds only for the
+                        // address it was said of
+                        if o.get("email") == extra.get("email") {
+                            if let Some(v) = extra.get("email_verified") {
+                                o.insert("email_verified".into(), v.clone());
+                            }
                         }
                     }
                 }

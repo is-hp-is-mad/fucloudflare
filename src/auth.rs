@@ -28,6 +28,11 @@ const KDF_ROUNDS: u32 = 600_000;
 #[cfg(test)]
 const KDF_ROUNDS: u32 = 1_000;
 const SESSION_DAYS: i64 = 30;
+/// A session nobody used for this long ends, however long it had left.
+pub const SESSION_IDLE_SECS: i64 = 7 * 86400;
+/// How often a session in use tells the other nodes it is (its last use
+/// travels with replication, so an idle check anywhere sees it).
+const SESSION_SEEN_SYNC_SECS: i64 = 3600;
 const SESSION_PREFIX: &str = "fucf_s_";
 /// Wrong passwords in a row before an account is locked for a while.
 const FREE_ATTEMPTS: u32 = 5;
@@ -1257,6 +1262,15 @@ impl Accounts {
                     (user.password, user.must_change_password, user.failed, user.locked_until) = (hash, true, 0, 0);
                     changes.push("password reset".into());
                 }
+            }
+            if reset_password {
+                let revoked = Self::revoke_tokens(&mut data, &self.clock, &node, id, false);
+                if revoked > 0 {
+                    changes.push(format!("{revoked} API token(s) revoked"));
+                }
+            }
+            {
+                let user = &mut data.users[idx];
                 if reset_two_factor {
                     (user.totp, user.backup_codes) = (None, Vec::new());
                     removed_passkeys = user.passkeys.drain(..).map(|p| p.id).collect();
@@ -1588,14 +1602,22 @@ impl Accounts {
             return None;
         }
         let digest = hex(&sha256(token.as_bytes()));
+        let node = self.sync_node();
+        let writable = !self.read_only.load(Ordering::Relaxed);
         let (principal, stale) = {
             let mut data = self.data.lock().unwrap();
             let at = now();
-            let session = data.sessions.iter_mut().find(|s| s.expires > at && ct_eq(s.digest.as_bytes(), digest.as_bytes()))?;
-            let stale = at - session.last_seen > 300;
+            let pos = data.sessions.iter().position(|s| s.expires > at && at - s.last_seen <= SESSION_IDLE_SECS && ct_eq(s.digest.as_bytes(), digest.as_bytes()))?;
+            let since = at - data.sessions[pos].last_seen;
+            let stale = since > 300;
             if stale {
-                session.last_seen = at;
+                data.sessions[pos].last_seen = at;
+                if writable && since >= SESSION_SEEN_SYNC_SECS {
+                    let t = stamp_acc(&mut data, &self.clock, &node, false);
+                    data.sessions[pos].sync = t;
+                }
             }
+            let session = &data.sessions[pos];
             let (user_id, session_id) = (session.user_id.clone(), session.id.clone());
             let user = data.users.iter().find(|u| u.id == user_id && !u.disabled)?;
             let principal = Principal {
@@ -1645,7 +1667,7 @@ impl Accounts {
         view["sessions"] = data
             .sessions
             .iter()
-            .filter(|s| s.user_id == user_id && s.expires > now())
+            .filter(|s| s.user_id == user_id && s.expires > now() && now() - s.last_seen <= SESSION_IDLE_SECS)
             .map(|s| {
                 json!({
                     "id": s.id, "current": Some(s.id.as_str()) == session_id, "ip": s.ip, "agent": s.agent, "method": s.method,
@@ -1679,8 +1701,23 @@ impl Accounts {
         actor.user_id.as_deref().ok_or_else(|| AuthError::invalid("the API token is not a user: sign in to the panel for this"))
     }
 
-    /// Change one's own password. Every other session of the user ends.
-    pub fn change_password(&self, actor: &Principal, current: &str, new: &str, client: &Client) -> Result<(), AuthError> {
+    /// Take away a user's API tokens: all of them, or (with `keep_plain`)
+    /// only the grants given to agents. Returns how many went.
+    fn revoke_tokens(data: &mut Data, clock: &HlcClock, node: &str, user_id: &str, keep_plain: bool) -> usize {
+        let gone: Vec<String> = data.tokens.iter().filter(|t| t.user_id == user_id && (!keep_plain || t.agent.is_some())).map(|t| t.id.clone()).collect();
+        data.tokens.retain(|t| !gone.contains(&t.id));
+        for tid in &gone {
+            let t = stamp_acc(data, clock, node, true);
+            data.deleted_tokens.insert(tid.clone(), t);
+        }
+        gone.len()
+    }
+
+    /// Change one's own password. Every other session of the user ends, and
+    /// so do the user's API tokens and agents' grants, since whoever knew the
+    /// old password may have made some; `keep_tokens` keeps the API tokens
+    /// (never the agents' grants). Returns how many tokens went.
+    pub fn change_password(&self, actor: &Principal, current: &str, new: &str, keep_tokens: bool, client: &Client) -> Result<usize, AuthError> {
         let user_id = Self::own_id(actor)?;
         check_password(new, &actor.email)?;
         if current == new {
@@ -1701,8 +1738,10 @@ impl Accounts {
                 let t = stamp_acc(data, clock, node, true);
                 data.deleted_sessions.insert(sid, t);
             }
-            Self::record(data, clock, node, &actor.email, "password.change", "", &client.ip);
-            Ok(())
+            let revoked = Self::revoke_tokens(data, clock, node, user_id, keep_tokens);
+            let note = if revoked > 0 { format!("{revoked} API token(s) revoked") } else { String::new() };
+            Self::record(data, clock, node, &actor.email, "password.change", note, &client.ip);
+            Ok(revoked)
         })
     }
 
@@ -2970,6 +3009,36 @@ mod tests {
     }
 
     #[test]
+    fn a_new_password_ends_the_tokens_whoever_knew_the_old_one_may_have_made() {
+        let a = accounts();
+        let (first, _) = a.create_user("owner@example.com", Role::Admin, Some("a good password"), "owner@example.com", &client()).unwrap();
+        let (editor, _) = a.create_user("editor@example.com", Role::Editor, Some("editor password"), "owner@example.com", &client()).unwrap();
+        let owner = principal(&a, &sign_in(&a, "owner@example.com", "a good password"));
+        let ed = principal(&a, &sign_in(&a, "editor@example.com", "editor password"));
+        let spec = || -> TokenSpec {
+            serde_json::from_value(json!({ "name": "certbot", "policies": [{ "effect": "allow", "resources": { "com.cloudflare.api.account.zone.*": "*" }, "permission_groups": [{ "id": "4755a26eedb94da69e1066d98aa820be" }] }] })).unwrap()
+        };
+        let works = |v: &str| a.token(v, None).is_some_and(|r| r.is_ok());
+        let editor_id = editor["id"].as_str().unwrap();
+        let (_, plain) = a.create_token(&ed, spec(), &client()).unwrap();
+        let (_, agent) = a.create_agent_token(editor_id, "claude", 90, &client()).unwrap();
+        let (_, owners) = a.create_token(&owner, spec(), &client()).unwrap();
+        // asked to keep the API tokens: the agents' grants still go
+        assert_eq!(a.change_password(&ed, "editor password", "second password", true, &client()).unwrap(), 1);
+        assert!(works(&plain) && !works(&agent));
+        // by default every token of the user goes, and nobody else's
+        let (_, agent) = a.create_agent_token(editor_id, "claude", 90, &client()).unwrap();
+        assert_eq!(a.change_password(&ed, "second password", "third password", false, &client()).unwrap(), 2);
+        assert!(!works(&plain) && !works(&agent) && works(&owners));
+        assert!(a.tokens(&ed).is_empty());
+        // an administrator's reset of the password ends them too
+        let (_, plain) = a.create_token(&ed, spec(), &client()).unwrap();
+        a.update_user(editor_id, None, None, true, false, &owner, &client()).unwrap();
+        assert!(!works(&plain) && works(&owners));
+        assert!(first["id"].is_string());
+    }
+
+    #[test]
     fn api_tokens_sync_roll_expire_and_the_global_key() {
         let a = accounts();
         a.set_sync_identity(Arc::new(HlcClock::default()), "au".into());
@@ -3115,10 +3184,10 @@ mod tests {
         assert!(editor["must_change_password"] == true && generated.len() == 20);
         let editor_token = sign_in(&accounts, "editor@example.com", &generated);
         let editor_user = principal(&accounts, &editor_token);
-        assert_eq!(accounts.change_password(&editor_user, "wrong", "another password", &client()).unwrap_err().code, 2014);
-        assert!(accounts.change_password(&editor_user, &generated, "short", &client()).is_err());
+        assert_eq!(accounts.change_password(&editor_user, "wrong", "another password", false, &client()).unwrap_err().code, 2014);
+        assert!(accounts.change_password(&editor_user, &generated, "short", false, &client()).is_err());
         let second_session = sign_in(&accounts, "editor@example.com", &generated);
-        accounts.change_password(&editor_user, &generated, "another password", &client()).unwrap();
+        accounts.change_password(&editor_user, &generated, "another password", false, &client()).unwrap();
         assert!(accounts.session(&editor_token).is_some() && accounts.session(&second_session).is_none(), "the other sessions end");
         assert!(accounts.login("editor@example.com", &generated, &client()).is_err());
         let me = accounts.me(editor_user.user_id.as_deref().unwrap(), editor_user.session_id.as_deref()).unwrap();
@@ -3506,6 +3575,27 @@ mod tests {
 
         std::fs::remove_file(a.path.as_ref().unwrap()).ok();
         std::fs::remove_file(b.path.as_ref().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_session_left_unused_for_a_week_ends_and_one_in_use_says_so_to_the_other_nodes() {
+        let a = accounts();
+        a.create_user("owner@example.com", Role::Admin, Some("a good password"), "owner@example.com", &client()).unwrap();
+        let tok = sign_in(&a, "owner@example.com", "a good password");
+        let rev = |a: &Accounts| a.data.lock().unwrap().sessions[0].sync.local_rev;
+        // used a few minutes ago: nothing to tell
+        a.data.lock().unwrap().sessions[0].last_seen = now() - 400;
+        let before = rev(&a);
+        assert!(a.session(&tok).is_some());
+        assert_eq!(rev(&a), before);
+        // used two hours ago: the new last use goes out with replication
+        a.data.lock().unwrap().sessions[0].last_seen = now() - 7200;
+        assert!(a.session(&tok).is_some());
+        assert!(rev(&a) > before);
+        // a week and a bit without use: over, though it had weeks left
+        a.data.lock().unwrap().sessions[0].last_seen = now() - SESSION_IDLE_SECS - 60;
+        assert!(a.session(&tok).is_none());
+        assert!(a.data.lock().unwrap().sessions[0].expires > now());
     }
 
     #[tokio::test]

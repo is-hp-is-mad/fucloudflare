@@ -1158,6 +1158,8 @@ struct PasswordBody {
     password: String,
     #[serde(default)]
     code: String,
+    #[serde(default)]
+    keep_tokens: bool,
 }
 
 async fn account_password(State(st): St, axum::Extension(who): Who, axum::Extension(from): Caller, bytes: Bytes) -> ApiResult {
@@ -1165,9 +1167,9 @@ async fn account_password(State(st): St, axum::Extension(who): Who, axum::Extens
         return Err(StoreError::ReadOnly.into());
     }
     let b: PasswordBody = body(&bytes)?;
-    hashing(&st, move |accounts| accounts.change_password(&who, &b.current, &b.new, &from)).await?;
+    let revoked = hashing(&st, move |accounts| accounts.change_password(&who, &b.current, &b.new, b.keep_tokens, &from)).await?;
     push_auth_critical(&st).await;
-    ok(json!({}))
+    ok(json!({ "revoked_tokens": revoked }))
 }
 
 /// Start setting up an authenticator app: the secret, as text and as a QR code.
@@ -5821,7 +5823,7 @@ pub(crate) mod tests {
                         let body = r#"{"access_token":"tok123","token_type":"Bearer"}"#;
                         format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
                     } else if req_str.starts_with("GET /userinfo") {
-                        let body = r#"{"sub":"u1","email":"sso@example.com"}"#;
+                        let body = r#"{"sub":"u1","email":"sso@example.com","email_verified":true}"#;
                         format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
                     } else {
                         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
@@ -6007,7 +6009,7 @@ pub(crate) mod tests {
             } else if line.starts_with("POST /token") {
                 (200, r#"{"access_token":"test-access","token_type":"Bearer"}"#.into())
             } else if line.starts_with("GET /userinfo") {
-                (200, r#"{"sub":"u1","email":"retry@example.com"}"#.into())
+                (200, r#"{"sub":"u1","email":"retry@example.com","email_verified":true}"#.into())
             } else {
                 (404, "{}".into())
             }
