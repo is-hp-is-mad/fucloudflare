@@ -48,6 +48,9 @@ pub const MAX_INPUT: usize = 16 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 50_000_000;
 /// The most memory the decoded original may take.
 pub const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
+/// The most the filtered resize's working copy may take; larger jobs use a
+/// plain box filter.
+pub const MAX_RESIZE_BYTES: u64 = 192 * 1024 * 1024;
 /// No side of a result is longer than this.
 pub const MAX_SIDE: u32 = 4096;
 /// Transformations running at once on a node; more wait for their turn.
@@ -539,7 +542,7 @@ fn transform(input: &[u8], opts: &Options) -> Result<Output, Skip> {
         img = img.crop_imm(x, y, w, h);
     }
     if p.size != (img.width(), img.height()) {
-        img = img.resize_exact(p.size.0, p.size.1, image::imageops::FilterType::CatmullRom);
+        img = resize(&img, p.size);
     }
     if let Some((cw, ch)) = p.canvas {
         let background = if out == Format::Jpeg { image::Rgba([255, 255, 255, 255]) } else { image::Rgba([0, 0, 0, 0]) };
@@ -551,6 +554,24 @@ fn transform(input: &[u8], opts: &Options) -> Result<Output, Skip> {
     let (width, height) = (img.width(), img.height());
     let body = encode(&img, out, opts.quality.unwrap_or(DEFAULT_QUALITY), icc).ok_or(Skip::Broken)?;
     Ok(Output { body, format: out, width, height })
+}
+
+/// Is a filtered resize of a `width`-wide image to `height` rows over the
+/// memory budget? The filter keeps a 16-byte-a-pixel copy of width x new
+/// height: a large flat image (small on the wire) asked for a tall result
+/// once took most of a gigabyte per job.
+fn filter_too_costly(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) * 16 > MAX_RESIZE_BYTES
+}
+
+/// The image at `size`: filtered, or past the budget by a box filter that
+/// needs no more memory than the result.
+fn resize(img: &DynamicImage, size: (u32, u32)) -> DynamicImage {
+    if filter_too_costly(img.width(), size.1) {
+        img.thumbnail_exact(size.0, size.1)
+    } else {
+        img.resize_exact(size.0, size.1, image::imageops::FilterType::CatmullRom)
+    }
 }
 
 fn encode(img: &DynamicImage, format: Format, quality: u8, icc: Option<Vec<u8>>) -> Option<Vec<u8>> {
@@ -681,6 +702,16 @@ mod tests {
         assert_eq!(plan(100, 10, &opts(None, Some(4096), Contain)).size, (4096, 410));
         assert_eq!(plan(10_000, 1, &opts(Some(10), None, ScaleDown)).size, (10, 1));
         assert_eq!(plan(1, 10_000, &opts(Some(4096), Some(4096), Cover)), Plan { crop: (0, 4999, 1, 1), size: (4096, 4096), canvas: None }, "a thin cut, never a huge middle step");
+    }
+
+    #[test]
+    fn a_resize_past_the_memory_budget_takes_the_box_filter() {
+        assert!(!filter_too_costly(4096, 2048), "an ordinary large result keeps the filter");
+        assert!(filter_too_costly(7071, 4096), "a huge original to a tall result does not");
+        let big = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(3200, 4000, image::Rgba([9, 99, 199, 255])));
+        let out = resize(&big, (3277, 4096));
+        assert_eq!((out.width(), out.height()), (3277, 4096));
+        assert_eq!(out.to_rgba8().get_pixel(1000, 1000), &image::Rgba([9, 99, 199, 255]));
     }
 
     #[test]
