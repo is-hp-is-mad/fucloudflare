@@ -275,6 +275,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .merge(custom_hostname_routes())
         .merge(api_gateway_routes())
         .merge(hyperdrive_routes())
+        .merge(auth_service_routes())
         .merge(analytics_engine_routes())
         .route("/zones/{zone_id}/origins/health", get(origin_health))
         .route("/zones/{zone_id}/dns_analytics", get(dns_analytics))
@@ -585,7 +586,9 @@ pub(crate) fn permitted(role: Role, method: &axum::http::Method, path: &str) -> 
         // a Hyperdrive config names a database and logs in to it
         || under("/hyperdrive")
         // what Workers wrote to Analytics Engine, whatever it holds about visitors
-        || under("/analytics_engine");
+        || under("/analytics_engine")
+        // the fleet's own identity provider: its sign-in secrets, its users' data and its host
+        || under("/auth_service");
     match role {
         Role::Admin => true,
         Role::Editor => own || !admins,
@@ -2180,6 +2183,137 @@ async fn delete_hyperdrive_config(State(st): St, Path(id): Path<String>) -> ApiR
     ok(crate::workers::hyperdrive::delete(&st.store, &id).await?)
 }
 
+/// The built-in OAuth 2.0 / OIDC provider (crate::workers::auth_service):
+/// the administrators' alone (`permitted`), reads included, since its
+/// settings name its storage and its secrets. No API token reaches it
+/// (`tokens::need` files it under no permission group): it is the fleet's
+/// own identity service, changed by a person signed in to the panel (or the
+/// node's own token).
+fn auth_service_routes() -> Router<Arc<ApiState>> {
+    Router::new()
+        .route("/auth_service", get(get_auth_service).put(put_auth_service))
+        .route("/auth_service/migrate", post(migrate_auth_service))
+        .route("/auth_service/rollback", post(rollback_auth_service))
+}
+
+/// `https://<panel host>` of this node, if it has one: the provider's
+/// `PANEL_ORIGIN` when the settings have none yet.
+fn panel_origin(st: &ApiState) -> Option<String> {
+    st.panel_host.as_deref().map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase()).filter(|h| !h.is_empty()).map(|h| format!("https://{h}"))
+}
+
+/// The provider's host is never the panel's own.
+fn not_the_panel_host(st: &ApiState, host: &str) -> Result<(), ApiError> {
+    if !host.is_empty() && st.panel_host.as_deref().is_some_and(|p| p.trim().trim_end_matches('.').eq_ignore_ascii_case(host)) {
+        return Err(bad(format!("'{host}' is the panel's host name")));
+    }
+    Ok(())
+}
+
+/// A blocking job on the KV and D1 stores, with their errors as the API's.
+async fn on_storage<T: Send + 'static>(
+    st: &ApiState,
+    job: impl FnOnce(&crate::workers::kv::KvStore, &crate::workers::db::D1Store) -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let (kv, d1) = (kv_store(st)?, d1_store(st)?);
+    Ok(tokio::task::spawn_blocking(move || job(&kv, &d1)).await.map_err(|e| bad(e.to_string()))??)
+}
+
+async fn get_auth_service(State(st): St) -> ApiResult {
+    ok(st.store.with_data(crate::workers::auth_service::view))
+}
+
+/// `PUT /auth_service`: turn the provider on or off, move its host, set its
+/// variables and secrets. Turning it on makes its reserved KV namespace and
+/// D1 database if they are not there yet (after a trial of the change, so a
+/// refused change makes nothing).
+async fn put_auth_service(State(st): St, bytes: Bytes) -> ApiResult {
+    use crate::workers::auth_service as svc;
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let u = svc::parse_update(&body::<Value>(&bytes)?).map_err(bad)?;
+    let cur = st.store.auth_service();
+    not_the_panel_host(&st, u.host.as_deref().unwrap_or(cur.as_ref().map_or("", |s| s.host.as_str())))?;
+    {
+        let u = u.clone();
+        st.store.with_data(move |d| svc::trial_update(d, &u))?;
+    }
+    let storage = if svc::turns_on(cur.as_ref(), &u) {
+        let workers = st.store.list_workers();
+        Some(on_storage(&st, move |kv, d1| svc::ensure_storage(kv, d1, cur.as_ref(), &workers)).await?)
+    } else {
+        None
+    };
+    let origin = panel_origin(&st);
+    st.store.auth_service_async(move |d, clock, node| svc::apply_update(d, clock, node, u, storage, origin)).await?;
+    wake_push(&st);
+    ok(st.store.with_data(svc::view))
+}
+
+/// `POST /auth_service/migrate`: copy the provider deployed as an ordinary
+/// Worker into the built-in one (crate::workers::auth_service). A dry run
+/// (the default) says what would be copied and what stands in the way;
+/// otherwise the old KV entries and D1 database are copied into the
+/// reserved storage, then the settings and the host change in one write.
+async fn migrate_auth_service(State(st): St, bytes: Bytes) -> ApiResult {
+    use crate::workers::auth_service as svc;
+    let m = svc::parse_migrate(&body::<Value>(&bytes)?).map_err(bad)?;
+    if !m.dry_run && st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let src = st.store.with_data(|d| svc::source(d, &m))?;
+    if let Some((host, _)) = &src.host {
+        not_the_panel_host(&st, host)?;
+    }
+    let cur = st.store.auth_service();
+    let survey = {
+        let (src, cur) = (src.clone(), cur.clone());
+        on_storage(&st, move |kv, d1| svc::survey(kv, d1, &src, cur.as_ref())).await?
+    };
+    let blocked = st.store.with_data(|d| svc::blockers(d, &src, &m, &survey, cur.as_ref()));
+    if m.dry_run {
+        return ok(svc::migration_report(&src, &m, &survey, &blocked, cur.as_ref()));
+    }
+    if !blocked.is_empty() {
+        return Err(ApiError(StatusCode::CONFLICT, 81057, format!("nothing was changed: {}", blocked.join("; "))));
+    }
+    let workers = st.store.list_workers();
+    let storage = {
+        let (src, cur) = (src.clone(), cur.clone());
+        on_storage(&st, move |kv, d1| {
+            let (kv_id, db_id) = svc::ensure_storage(kv, d1, cur.as_ref(), &workers)?;
+            kv.copy_namespace(&src.kv_namespace_id, &kv_id).map_err(StoreError::Conflict)?;
+            d1.copy_database(&src.d1_database_id, &db_id).map_err(StoreError::Conflict)?;
+            Ok((kv_id, db_id))
+        })
+        .await?
+    };
+    let origin = panel_origin(&st);
+    let (src2, m2) = (src.clone(), m.clone());
+    let saved = st.store.auth_service_async(move |d, clock, node| svc::apply_migration(d, clock, node, &src2, &m2, storage, origin)).await?;
+    wake_push(&st);
+    let mut report = svc::migration_report(&src, &m, &survey, &[], Some(&saved));
+    report["service"] = st.store.with_data(svc::view);
+    ok(report)
+}
+
+/// `POST /auth_service/rollback`: the host back to the old Worker (the one
+/// migrated from, unless `to_script` names another) and the built-in
+/// provider off, in one write. Its storage keeps what it holds.
+async fn rollback_auth_service(State(st): St, bytes: Bytes) -> ApiResult {
+    use crate::workers::auth_service as svc;
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let b = if bytes.iter().all(u8::is_ascii_whitespace) { Value::Null } else { body::<Value>(&bytes)? };
+    let (to, override_dns) = svc::parse_rollback(&b).map_err(bad)?;
+    let to = to.or_else(|| st.store.auth_service().map(|s| s.migrated_from)).unwrap_or_default();
+    st.store.auth_service_async(move |d, clock, node| svc::apply_rollback(d, clock, node, &to, override_dns)).await?;
+    wake_push(&st);
+    ok(st.store.with_data(svc::view))
+}
+
 /// Workers Analytics Engine (crate::workers::analytics_engine): SQL over
 /// the points this node's Workers wrote, for administrators (and their
 /// tokens with Account Analytics Read). Writes come only from Workers.
@@ -3130,6 +3264,20 @@ fn wake_push(st: &ApiState) {
     }
 }
 
+/// The built-in auth service's reserved storage (crate::workers::auth_service)
+/// is not deleted or renamed through the ordinary endpoints while its
+/// settings exist.
+fn not_reserved(st: &ApiState, id: &str, what: &str) -> Result<(), ApiError> {
+    if st.store.with_data(|d| crate::workers::auth_service::is_reserved(d, id)) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            81057,
+            format!("this {what} is the built-in auth service's own storage: it stays while the service is set up"),
+        ));
+    }
+    Ok(())
+}
+
 async fn kv_list_namespaces(State(st): St) -> ApiResult {
     let kv = kv_store(&st)?;
     let list = tokio::task::spawn_blocking(move || kv.list_namespaces())
@@ -3171,6 +3319,7 @@ async fn kv_rename_namespace(State(st): St, Path(ns_id): Path<String>, bytes: By
         return Err(StoreError::ReadOnly.into());
     }
     let inp: KvNamespaceInput = body(&bytes)?;
+    not_reserved(&st, &ns_id, "KV namespace")?;
     let kv = kv_store(&st)?;
     let ns = tokio::task::spawn_blocking(move || kv.rename_namespace(&ns_id, &inp.title))
         .await
@@ -3184,6 +3333,7 @@ async fn kv_delete_namespace(State(st): St, Path(ns_id): Path<String>) -> ApiRes
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
+    not_reserved(&st, &ns_id, "KV namespace")?;
     let kv = kv_store(&st)?;
     let id = ns_id.clone();
     tokio::task::spawn_blocking(move || kv.delete_namespace(&id))
@@ -3306,6 +3456,7 @@ async fn d1_delete_database(State(st): St, Path(db_id): Path<String>) -> ApiResu
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
+    not_reserved(&st, &db_id, "D1 database")?;
     let d1 = d1_store(&st)?;
     let id = db_id.clone();
     tokio::task::spawn_blocking(move || d1.delete_database(&id))
@@ -8043,6 +8194,487 @@ pub(crate) mod tests {
         let (sc, _, _) = call_raw(&mut app, "GET", &format!("/client/v4/zones/{mine}/"), as_alice(), vec![]).await;
         assert_eq!(sc, StatusCode::OK);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What a Worker answers for `host` and `path_and_query`, found as the
+    /// edge finds it (the host's custom domain, else a route) and run as the
+    /// edge runs it: None when no Worker serves the host.
+    async fn worker_answer(st: &Arc<ApiState>, method: &str, host: &str, path_and_query: &str, headers: &[(&str, &str)], body: &str) -> Option<(u16, String)> {
+        let snap = st.store.snapshot();
+        let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+        let name = snap.edge_zone(host)?.worker_for(host, path)?.to_string();
+        let script = snap.workers.get(&name)?.clone();
+        let info = crate::expr::ReqInfo {
+            method: method.into(),
+            host: host.into(),
+            path: path.into(),
+            query: query.into(),
+            ssl: true,
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        };
+        let resp = crate::workers::run(st.edge.clone(), snap.clone(), script, info, Bytes::from(body.to_string())).await.ok()?;
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        Some((status, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    #[tokio::test]
+    async fn the_built_in_auth_service_is_turned_on_on_a_host_of_the_fleet_and_never_shows_its_secrets() {
+        use crate::workers::auth_service::{SCRIPT_NAME, STORAGE_TITLE};
+        let dir = std::env::temp_dir().join(format!("fucf-api-authsvc-{}", uuid::Uuid::new_v4().simple()));
+        let mut st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        Arc::get_mut(&mut st).expect("no other handle yet").panel_host = Some("panel.example.com".into());
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let zone = st.store.create_zone("example.com").unwrap().id;
+        let records_at = |host: &str| st.store.list_records(&zone).unwrap().1.into_iter().filter(|r| r.name == host).collect::<Vec<_>>();
+        let svc = "/client/v4/auth_service";
+        let kv_titles = |st: &Arc<ApiState>| st.edge.kv.get().unwrap().list_namespaces().into_iter().map(|n| n.title).collect::<Vec<_>>();
+        let d1_names = |st: &Arc<ApiState>| st.edge.d1.get().unwrap().list_databases().into_iter().map(|d| d.name).collect::<Vec<_>>();
+
+        let (sc, b) = call(&mut app, "GET", svc, vec![]).await;
+        let v = json_of(&b)["result"].clone();
+        assert_eq!((sc, v["enabled"].clone(), v["status"].clone(), v["secrets"].clone()), (StatusCode::OK, json!(false), json!("disabled"), json!([])));
+
+        // refused before anything is made: a host outside the fleet's zones, the panel's own, none, bad bodies
+        for body in [
+            json!({ "enabled": true, "host": "auth.example.org" }),
+            json!({ "enabled": true, "host": "panel.example.com" }),
+            json!({ "enabled": true }),
+            json!({ "enabled": true, "host": "*.example.com" }),
+            json!({ "enabled": true, "host": "auth.example.com", "secrets": { "AUTH_KV": "x" } }),
+            json!({ "enabled": true, "host": "auth.example.com", "vars": { "ISSUER": "auth.example.com" } }),
+            json!({ "enabled": true, "host": "auth.example.com", "secrets": { "S": "x".repeat(5000) } }),
+            json!({ "enabled": "yes", "host": "auth.example.com" }),
+            json!({ "host": "auth.example.com", "nope": 1 }),
+        ] {
+            let (sc, b) = call(&mut app, "PUT", svc, body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{body}: {}", String::from_utf8_lossy(&b));
+            assert!(!String::from_utf8_lossy(&b).contains("xxxxxxxxxx"), "an error never repeats a secret");
+        }
+        let (sc, _) = call(&mut app, "PUT", svc, b"not json".to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        // records in the way, as for any custom domain
+        let (sc, _) = call(&mut app, "POST", &format!("/client/v4/zones/{zone}/dns_records"), json!({ "type": "A", "name": "auth", "content": "192.0.2.5", "proxied": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, b) = call(&mut app, "PUT", svc, json!({ "enabled": true, "host": "auth.example.com" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        assert!(json_of(&b)["errors"][0]["message"].as_str().unwrap().contains("override_existing_dns_record"));
+        assert!(kv_titles(&st).is_empty() && d1_names(&st).is_empty(), "a refused change makes no storage");
+        assert!(st.store.auth_service().is_none());
+
+        // on: storage made, the host bound like a custom domain, secrets by name only
+        let on = json!({
+            "enabled": true, "host": "Auth.Example.com", "override_existing_dns_record": true,
+            "vars": { "GITHUB_CLIENT_ID": "gh-client-id" },
+            "secrets": { "GITHUB_CLIENT_SECRET": "test-only-github-secret" },
+        });
+        let (sc, b) = call(&mut app, "PUT", svc, on.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(!String::from_utf8_lossy(&b).contains("test-only-github-secret"));
+        let v = json_of(&b)["result"].clone();
+        assert_eq!((v["enabled"].clone(), v["status"].clone(), v["host"].clone()), (json!(true), json!("active"), json!("auth.example.com")));
+        assert_eq!((v["issuer"].clone(), v["admin_url"].clone()), (json!("https://auth.example.com"), json!("https://auth.example.com/admin")));
+        assert_eq!((v["vars"].clone(), v["secrets"].clone()), (json!({ "GITHUB_CLIENT_ID": "gh-client-id" }), json!(["GITHUB_CLIENT_SECRET"])));
+        assert_eq!(v["panel_origin"], json!("https://panel.example.com"));
+        assert_eq!(v["domain"]["service"], json!(SCRIPT_NAME));
+        let (kv_id, db_id) = (v["kv_namespace_id"].as_str().unwrap().to_string(), v["d1_database_id"].as_str().unwrap().to_string());
+        assert_eq!((kv_titles(&st), d1_names(&st)), (vec![STORAGE_TITLE.to_string()], vec![STORAGE_TITLE.to_string()]));
+        let rec = records_at("auth.example.com");
+        assert_eq!((rec.len(), rec[0].rtype.as_str(), rec[0].content.as_str(), rec[0].proxied), (1, "AAAA", "100::", true));
+        // the storage is listed where the owner looks for it, named for what it is
+        let (_, b) = call(&mut app, "GET", "/client/v4/kv/namespaces", vec![]).await;
+        assert_eq!(json_of(&b)["result"][0]["title"], json!(STORAGE_TITLE));
+        let (_, b) = call(&mut app, "GET", "/client/v4/d1/database", vec![]).await;
+        assert_eq!(json_of(&b)["result"][0]["name"], json!(STORAGE_TITLE));
+
+        // the edge runs the provider for every path of the host, with its own issuer
+        let (code, body) = worker_answer(&st, "GET", "auth.example.com", "/.well-known/openid-configuration", &[], "").await.expect("served");
+        assert_eq!(code, 200, "{body}");
+        let conf: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((conf["issuer"].clone(), conf["token_endpoint"].clone()), (json!("https://auth.example.com"), json!("https://auth.example.com/token")));
+        assert_eq!(worker_answer(&st, "GET", "auth.example.com", "/healthz", &[], "").await.unwrap().0, 200);
+        let script = st.store.snapshot().workers.get(SCRIPT_NAME).cloned().unwrap();
+        assert_eq!((script.vars["GITHUB_CLIENT_SECRET"].as_str(), script.vars["PANEL_ORIGIN"].as_str()), ("test-only-github-secret", "https://panel.example.com"));
+        assert_eq!((script.kv_bindings["AUTH_KV"].as_str(), script.d1_bindings["AUTH_DB"].as_str()), (kv_id.as_str(), db_id.as_str()));
+
+        // secrets: set and cleared one by one, never answered, not both a variable and a secret
+        let (sc, b) = call(&mut app, "PUT", svc, json!({ "secrets": { "GOOGLE_CLIENT_SECRET": "test-only-google-secret", "GITHUB_CLIENT_SECRET": null } }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!((json_of(&b)["result"]["secrets"].clone(), json_of(&b)["result"]["vars"].clone()), (json!(["GOOGLE_CLIENT_SECRET"]), json!({ "GITHUB_CLIENT_ID": "gh-client-id" })));
+        let (sc, _) = call(&mut app, "PUT", svc, json!({ "vars": { "GOOGLE_CLIENT_SECRET": "x" } }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        assert_eq!(st.store.snapshot().workers[SCRIPT_NAME].vars["GOOGLE_CLIENT_SECRET"], "test-only-google-secret");
+        assert!(!st.store.snapshot().workers[SCRIPT_NAME].vars.contains_key("GITHUB_CLIENT_SECRET"));
+        for path in [svc.to_string(), "/client/v4/workers/scripts".into(), "/client/v4/workers/domains".into(), format!("/client/v4/accounts/{}/workers/domains", crate::tokens::account_id())] {
+            let (sc, b) = call(&mut app, "GET", &path, vec![]).await;
+            assert_eq!(sc, StatusCode::OK, "{path}");
+            assert!(!String::from_utf8_lossy(&b).contains("test-only-"), "{path} shows a secret");
+        }
+        // the built-in script is nobody's to read or change as an ordinary Worker
+        for (method, path) in [("GET", "/client/v4/workers/scripts/builtin:auth"), ("GET", "/client/v4/workers/scripts/builtin:auth/settings")] {
+            let (sc, b) = call(&mut app, method, path, vec![]).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{path}");
+            assert!(!String::from_utf8_lossy(&b).contains("test-only-"));
+        }
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/workers/scripts/builtin:auth", b"export default {}".to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+
+        // the reserved storage and the host are kept from the ordinary endpoints
+        for (method, path, body) in [
+            ("DELETE", format!("/client/v4/kv/namespaces/{kv_id}"), vec![]),
+            ("PATCH", format!("/client/v4/kv/namespaces/{kv_id}"), br#"{"title":"mine now"}"#.to_vec()),
+            ("DELETE", format!("/client/v4/d1/database/{db_id}"), vec![]),
+        ] {
+            let (sc, b) = call(&mut app, method, &path, body).await;
+            assert_eq!(sc, StatusCode::CONFLICT, "{method} {path}: {}", String::from_utf8_lossy(&b));
+        }
+        assert_eq!((kv_titles(&st), d1_names(&st)), (vec![STORAGE_TITLE.to_string()], vec![STORAGE_TITLE.to_string()]));
+        let domain_id = v["domain"]["id"].as_str().unwrap().to_string();
+        let (sc, _) = call(&mut app, "DELETE", &format!("/client/v4/workers/domains/{domain_id}"), vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/workers/scripts/w1", b"export default { fetch() { return new Response('w1'); } }".to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        for (body, status) in [
+            (json!({ "hostname": "auth.example.com", "service": "w1", "override_existing_origin": true }), StatusCode::CONFLICT),
+            (json!({ "hostname": "other.example.com", "service": SCRIPT_NAME }), StatusCode::BAD_REQUEST),
+        ] {
+            let (sc, b) = call(&mut app, "PUT", "/client/v4/workers/domains", body.to_string().into_bytes()).await;
+            assert_eq!(sc, status, "{body}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/workers/scripts/w1/domains/records", json!({ "override_scope": true, "override_existing_origin": true, "origins": [{ "hostname": "auth.example.com" }] }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        assert_eq!(st.store.with_data(|d| d.worker_domains.iter().find(|w| w.hostname == "auth.example.com").map(|w| w.service.clone())), Some(SCRIPT_NAME.to_string()));
+        let (sc, _) = call(&mut app, "POST", &format!("/client/v4/zones/{zone}/workers/routes"), json!({ "pattern": "x.example.com/*", "script": SCRIPT_NAME }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "no route names the built-in script");
+
+        // nobody but an administrator, signed in, reads or changes it: not an editor, not an API token
+        let editor = signed_in_editor(&st, &mut app, "erin").await;
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let Login::Session(session, _) = st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() else { panic!("expected signed in") };
+        let as_admin = format!("Bearer {session}");
+        let account = json!({ format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" });
+        let spec = json!({ "name": "everything", "policies": [{ "effect": "allow", "resources": account, "permission_groups": [{ "name": "Workers Scripts Write" }, { "name": "Workers KV Storage Write" }, { "name": "D1 Write" }] }] });
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", vec![("authorization", &as_admin), ("content-type", "application/json")], spec.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let token = format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap());
+        for bearer in [editor.as_str(), token.as_str()] {
+            for (method, path, body) in [
+                ("GET", svc.to_string(), String::new()),
+                ("PUT", svc.to_string(), json!({ "enabled": false }).to_string()),
+                ("POST", format!("{svc}/migrate"), json!({ "from_script": "w1" }).to_string()),
+                ("POST", format!("{svc}/rollback"), json!({ "to_script": "w1" }).to_string()),
+                ("GET", format!("/client/v4/accounts/{}/auth_service", crate::tokens::account_id()), String::new()),
+            ] {
+                let (sc, _, b) = call_raw(&mut app, method, &path, vec![("authorization", bearer), ("content-type", "application/json")], body.into_bytes()).await;
+                assert!(matches!(sc, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{method} {path}: {sc}");
+                assert!(!String::from_utf8_lossy(&b).contains("test-only-"));
+            }
+        }
+        let (sc, _, b) = call_raw(&mut app, "GET", svc, vec![("authorization", &as_admin)], vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["secrets"].clone()), (StatusCode::OK, json!(["GOOGLE_CLIENT_SECRET"])));
+        assert!(st.store.auth_service().unwrap().enabled, "nothing changed");
+
+        // a new host: the old one's record goes, the new one is served with its own issuer
+        let (sc, b) = call(&mut app, "PUT", svc, json!({ "host": "id.example.com" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(records_at("auth.example.com").is_empty());
+        assert_eq!(records_at("id.example.com").len(), 1);
+        assert!(worker_answer(&st, "GET", "auth.example.com", "/healthz", &[], "").await.is_none());
+        let (_, body) = worker_answer(&st, "GET", "id.example.com", "/.well-known/openid-configuration", &[], "").await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["issuer"], json!("https://id.example.com"));
+
+        // off: the host is served by it no more, its record goes, its settings and storage stay
+        let (sc, b) = call(&mut app, "PUT", svc, json!({ "enabled": false }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!((json_of(&b)["result"]["status"].clone(), json_of(&b)["result"]["domain"].clone()), (json!("disabled"), Value::Null));
+        assert!(records_at("id.example.com").is_empty());
+        assert!(worker_answer(&st, "GET", "id.example.com", "/healthz", &[], "").await.is_none());
+        assert!(!st.store.snapshot().workers.contains_key(SCRIPT_NAME));
+        let (sc, _) = call(&mut app, "DELETE", &format!("/client/v4/kv/namespaces/{kv_id}"), vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "still reserved while the settings exist");
+        // and on again with the same storage
+        let (sc, b) = call(&mut app, "PUT", svc, json!({ "enabled": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!((json_of(&b)["result"]["kv_namespace_id"].clone(), json_of(&b)["result"]["d1_database_id"].clone()), (json!(kv_id), json!(db_id)));
+        assert_eq!(kv_titles(&st).len(), 1);
+        assert!(worker_answer(&st, "GET", "id.example.com", "/healthz", &[], "").await.is_some());
+
+        // an accelerate node changes nothing
+        let dir_acc = std::env::temp_dir().join(format!("fucf-api-authsvc-acc-{}", uuid::Uuid::new_v4().simple()));
+        let mut acc = router(make_test_state(&dir_acc, crate::sync::NodeRole::Accelerate));
+        for (path, body) in [(svc.to_string(), json!({ "enabled": false })), (format!("{svc}/migrate"), json!({ "from_script": "w1", "dry_run": false })), (format!("{svc}/rollback"), json!({}))] {
+            let (sc, _) = call(&mut acc, if path == svc { "PUT" } else { "POST" }, &path, body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::CONFLICT, "{path}");
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir_acc);
+    }
+
+    #[tokio::test]
+    async fn the_provider_deployed_as_a_worker_is_migrated_into_the_built_in_one_and_rolled_back() {
+        use crate::workers::auth_service::SCRIPT_NAME;
+        let dir = std::env::temp_dir().join(format!("fucf-api-authmig-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let zone = st.store.create_zone("example.com").unwrap().id;
+        let records_at = |host: &str| st.store.list_records(&zone).unwrap().1.into_iter().filter(|r| r.name == host).collect::<Vec<_>>();
+        let domain_of = |host: &str| st.store.with_data(|d| d.worker_domains.iter().find(|w| w.hostname == host).map(|w| (w.meta.id.clone(), w.service.clone())));
+        let migrate = "/client/v4/auth_service/migrate";
+        let (kv, d1) = (st.edge.kv.get().unwrap().clone(), st.edge.d1.get().unwrap().clone());
+
+        // the provider as it runs today: a Worker with its KV namespace, its database, its variables and its host
+        let old_kv = kv.create_namespace("auth-kv").unwrap().id;
+        let old_db = d1.create_database("auth-db").unwrap().id;
+        let later = crate::sync::clock::unix_ms() / 1000 + 3600;
+        kv.put(&old_kv, "session:abc", br#"{"user_id":"u1"}"#, Some(later), None, Some(json!({ "ua": "test" }))).unwrap();
+        kv.put(&old_kv, "signing_key", b"k", None, None, None).unwrap();
+        kv.put(&old_kv, "expired", b"x", Some(1), None, None).unwrap();
+        // (the clients table as the provider makes it, since the provider reads it once it runs on the copy)
+        d1.exec(&old_db, &format!("CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE); {}
+            INSERT INTO users VALUES ('u1', 'a@example.com'), ('u2', 'b@example.com');
+            INSERT INTO oauth_clients (client_id, name, redirect_uris, created_at) VALUES ('panel', 'Panel', '[]', 0);", crate::workers::auth_service::CLIENTS_DDL)).unwrap();
+        let old_js = b"export default { fetch() { return new Response('old provider'); } }".to_vec();
+        let settings = json!({
+            "vars": { "ISSUER": "https://auth.example.com", "GITHUB_CLIENT_ID": "gh-client-id", "GITHUB_CLIENT_SECRET": "test-only-old-secret" },
+            "kv_bindings": { "AUTH_KV": old_kv }, "d1_bindings": { "AUTH_DB": old_db },
+        });
+        for (name, settings) in [("auth-old", settings.clone()), ("bare", json!({ "kv_bindings": { "AUTH_KV": old_kv } })), ("empty", json!({}))] {
+            let (sc, _) = call(&mut app, "PUT", &format!("/client/v4/workers/scripts/{name}"), old_js.clone()).await;
+            assert_eq!(sc, StatusCode::OK);
+            let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/workers/scripts/{name}/settings"), settings.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::OK);
+        }
+        let (sc, b) = call(&mut app, "PUT", "/client/v4/workers/domains", json!({ "hostname": "auth.example.com", "service": "auth-old" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let (domain_id, _) = domain_of("auth.example.com").unwrap();
+        let record_id = records_at("auth.example.com")[0].id.clone();
+        assert_eq!(worker_answer(&st, "GET", "auth.example.com", "/", &[], "").await.unwrap().1, "old provider");
+
+        // what is missing is named, and nothing is done
+        for (body, needle) in [
+            (json!({ "from_script": "bare", "dry_run": false }), "AUTH_DB (a D1 database binding)"),
+            (json!({ "from_script": "empty" }), "AUTH_KV (a KV namespace binding) and AUTH_DB"),
+            (json!({ "from_script": "nope" }), "no Worker script 'nope'"),
+            (json!({ "from_script": "auth-old", "host": "other.example.com" }), "does not serve 'other.example.com'"),
+            (json!({}), "from_script"),
+            (json!({ "from_script": "auth-old", "dry_run": "no" }), "dry_run"),
+        ] {
+            let (sc, b) = call(&mut app, "POST", migrate, body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{body}");
+            let msg = json_of(&b)["errors"][0]["message"].as_str().unwrap().to_string();
+            assert!(msg.contains(needle), "{body}: {msg}");
+        }
+        let (sc, b) = call(&mut app, "POST", migrate, json!({ "from_script": "empty", "move_host": false }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&b));
+
+        // a dry run (the default) says what would happen, names secrets only by name, and changes nothing
+        let (sc, b) = call(&mut app, "POST", migrate, json!({ "from_script": "auth-old" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(!String::from_utf8_lossy(&b).contains("test-only-old-secret"));
+        let plan = json_of(&b)["result"].clone();
+        assert_eq!(plan["dry_run"], json!(true));
+        assert_eq!(plan["bindings"], json!({ "AUTH_KV": old_kv, "AUTH_DB": old_db }));
+        assert_eq!(plan["kv"]["keys"], json!(2), "the expired entry is not copied");
+        assert_eq!(plan["d1"], json!({ "tables": [{ "name": "users", "rows": 2 }, { "name": "oauth_clients", "rows": 1 }], "rows": 3 }));
+        assert_eq!((plan["vars"].clone(), plan["secrets"].clone()), (json!(["GITHUB_CLIENT_ID", "ISSUER"]), json!(["GITHUB_CLIENT_SECRET"])));
+        assert_eq!(plan["host"], json!({ "hostname": "auth.example.com", "served_by": "custom_domain", "routes_removed": [] }));
+        assert_eq!(plan["blocked_by"], json!([]));
+        assert!(st.store.auth_service().is_none());
+        assert_eq!(domain_of("auth.example.com").unwrap().1, "auth-old");
+        assert_eq!(kv.list_namespaces().len(), 1, "no storage made by a dry run");
+        assert_eq!(d1.list_databases().len(), 1);
+
+        // the run: data copied, variables split, the host re-pointed in place
+        let (sc, b) = call(&mut app, "POST", migrate, json!({ "from_script": "auth-old", "dry_run": false }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(!String::from_utf8_lossy(&b).contains("test-only-old-secret"));
+        let done = json_of(&b)["result"].clone();
+        assert_eq!((done["dry_run"].clone(), done["service"]["status"].clone()), (json!(false), json!("active")));
+        assert_eq!(domain_of("auth.example.com").unwrap(), (domain_id.clone(), SCRIPT_NAME.to_string()), "the same custom domain, re-pointed");
+        assert_eq!(records_at("auth.example.com").iter().map(|r| r.id.clone()).collect::<Vec<_>>(), vec![record_id.clone()], "its record never went");
+        let s = st.store.auth_service().unwrap();
+        assert!(s.enabled && s.host == "auth.example.com" && s.migrated_from == "auth-old");
+        assert_eq!(s.vars, std::collections::BTreeMap::from([("GITHUB_CLIENT_ID".to_string(), "gh-client-id".to_string()), ("ISSUER".to_string(), "https://auth.example.com".to_string())]));
+        assert_eq!(s.secrets, std::collections::BTreeMap::from([("GITHUB_CLIENT_SECRET".to_string(), "test-only-old-secret".to_string())]));
+        assert_eq!(kv.get_with_metadata(&s.kv_namespace_id, "session:abc").unwrap().unwrap(), (Bytes::from_static(br#"{"user_id":"u1"}"#), Some(json!({ "ua": "test" }))));
+        let listed = kv.list(&s.kv_namespace_id, Some("session:"), None, None).unwrap();
+        assert_eq!(listed["keys"][0]["expiration"], json!(later));
+        assert_eq!(kv.live_count(&s.kv_namespace_id).unwrap(), 2);
+        assert_eq!(d1.table_counts(&s.d1_database_id).unwrap(), vec![("users".to_string(), 2), ("oauth_clients".to_string(), 1)]);
+        let emails = d1.query(&s.d1_database_id, "SELECT email FROM users ORDER BY id", vec![], true, false, None).unwrap();
+        assert_eq!(emails, json!([["a@example.com"], ["b@example.com"]]));
+        // the old Worker and its storage are as they were
+        assert!(st.store.get_worker("auth-old").is_ok());
+        assert_eq!(kv.live_count(&old_kv).unwrap(), 2);
+        assert_eq!(d1.table_counts(&old_db).unwrap(), vec![("users".to_string(), 2), ("oauth_clients".to_string(), 1)]);
+        // the edge now runs the built-in provider there, on the copied data
+        let (code, body) = worker_answer(&st, "GET", "auth.example.com", "/.well-known/openid-configuration", &[], "").await.unwrap();
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["issuer"], json!("https://auth.example.com"));
+        assert_eq!(d1.table_counts(&s.d1_database_id).unwrap().iter().find(|(t, _)| t == "users").unwrap().1, 2, "the provider's own schema check kept the rows");
+
+        // again: the built-in storage holds data now, so only with overwrite
+        kv.put(&old_kv, "late", b"login during the move", None, None, None).unwrap();
+        let again = json!({ "from_script": "auth-old", "move_host": false, "dry_run": false });
+        let (sc, b) = call(&mut app, "POST", migrate, again.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        assert!(json_of(&b)["errors"][0]["message"].as_str().unwrap().contains("overwrite"));
+        let (_, b) = call(&mut app, "POST", migrate, json!({ "from_script": "auth-old", "move_host": false }).to_string().into_bytes()).await;
+        assert!(json_of(&b)["result"]["blocked_by"][0].as_str().unwrap().contains("overwrite"));
+        assert_eq!(kv.live_count(&s.kv_namespace_id).unwrap(), 2, "nothing copied");
+        let (sc, b) = call(&mut app, "POST", migrate, json!({ "from_script": "auth-old", "move_host": false, "dry_run": false, "overwrite": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(kv.live_count(&s.kv_namespace_id).unwrap(), 3);
+        assert_eq!(domain_of("auth.example.com").unwrap().1, SCRIPT_NAME);
+
+        // rollback: the host back to the old Worker in one change, the built-in provider off, its storage kept
+        let (sc, b) = call(&mut app, "POST", "/client/v4/auth_service/rollback", vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!((json_of(&b)["result"]["enabled"].clone(), json_of(&b)["result"]["status"].clone()), (json!(false), json!("disabled")));
+        assert_eq!(domain_of("auth.example.com").unwrap(), (domain_id.clone(), "auth-old".to_string()));
+        assert_eq!(records_at("auth.example.com")[0].id, record_id);
+        assert_eq!(worker_answer(&st, "GET", "auth.example.com", "/", &[], "").await.unwrap().1, "old provider");
+        assert_eq!(kv.live_count(&s.kv_namespace_id).unwrap(), 3);
+        for (body, status) in [(json!({ "to_script": "nope" }), StatusCode::BAD_REQUEST), (json!({ "to_script": 7 }), StatusCode::BAD_REQUEST), (json!({ "x": 1 }), StatusCode::BAD_REQUEST)] {
+            let (sc, _) = call(&mut app, "POST", "/client/v4/auth_service/rollback", body.to_string().into_bytes()).await;
+            assert_eq!(sc, status, "{body}");
+        }
+
+        // a provider served through a route: its records are in the way until overridden, the route goes with the move
+        let (sc, _) = call(&mut app, "POST", &format!("/client/v4/zones/{zone}/dns_records"), json!({ "type": "A", "name": "id", "content": "192.0.2.7", "proxied": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/workers/scripts/auth-routed", old_js.clone()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _) = call(&mut app, "PATCH", "/client/v4/workers/scripts/auth-routed/settings", settings.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, b) = call(&mut app, "POST", &format!("/client/v4/zones/{zone}/workers/routes"), json!({ "pattern": "id.example.com/*", "script": "auth-routed" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let routed = json!({ "from_script": "auth-routed", "overwrite": true });
+        let (_, b) = call(&mut app, "POST", migrate, routed.to_string().into_bytes()).await;
+        let plan = json_of(&b)["result"].clone();
+        assert_eq!(plan["host"], json!({ "hostname": "id.example.com", "served_by": "route", "routes_removed": ["id.example.com/*"] }));
+        assert!(plan["blocked_by"].as_array().unwrap().iter().any(|m| m.as_str().unwrap().contains("override_existing_dns_record")), "{plan}");
+        let (sc, _) = call(&mut app, "POST", migrate, json!({ "from_script": "auth-routed", "overwrite": true, "dry_run": false }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        assert_eq!(records_at("id.example.com")[0].content, "192.0.2.7", "nothing changed");
+        let (sc, b) = call(&mut app, "POST", migrate, json!({ "from_script": "auth-routed", "overwrite": true, "dry_run": false, "override_existing_dns_record": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(domain_of("id.example.com").unwrap().1, SCRIPT_NAME);
+        assert_eq!(domain_of("auth.example.com").unwrap().1, "auth-old", "the other host stays the old Worker's");
+        assert!(st.store.with_data(|d| d.worker_routes.iter().all(|r| r.pattern != "id.example.com/*")));
+        let rec = records_at("id.example.com");
+        assert_eq!((rec.len(), rec[0].content.as_str()), (1, "100::"));
+        assert_eq!(st.store.auth_service().unwrap().migrated_from, "auth-routed");
+        // and back: the host becomes the old Worker's custom domain
+        let (sc, _) = call(&mut app, "POST", "/client/v4/auth_service/rollback", json!({ "to_script": "auth-routed" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(domain_of("id.example.com").unwrap().1, "auth-routed");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_client_makes_an_oauth_client_once_whose_secret_the_providers_token_endpoint_accepts() {
+        use crate::workers::auth_service::{ensure_client, secret_hash};
+        let dir = std::env::temp_dir().join(format!("fucf-api-authcli-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let (kv, d1) = (st.edge.kv.get().unwrap().clone(), st.edge.d1.get().unwrap().clone());
+        st.store.create_zone("example.com").unwrap();
+        let callback = "https://auth.example.com/cdn-cgi/access/callback".to_string();
+        let scopes = "openid profile email";
+        assert!(ensure_client(&st.store, &d1, "fucf-access", "fucf Access", &[callback.clone()], scopes, true).unwrap_err().contains("enable"));
+        let (sc, b) = call(&mut app, "PUT", "/client/v4/auth_service", json!({ "enabled": true, "host": "auth.example.com" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let db = st.store.auth_service().unwrap().d1_database_id;
+
+        let secret = ensure_client(&st.store, &d1, "fucf-access", "fucf Access", &[callback.clone()], scopes, true).unwrap().expect("made now");
+        assert!(secret.starts_with("sec_"));
+        assert_eq!(ensure_client(&st.store, &d1, "fucf-access", "fucf Access", &[callback.clone()], scopes, true).unwrap(), None, "made once");
+        let other = "https://id.example.com/cdn-cgi/access/callback".to_string();
+        assert_eq!(ensure_client(&st.store, &d1, "fucf-access", "fucf Access", &[other.clone()], scopes, true).unwrap(), None);
+        let row = d1.query(&db, "SELECT * FROM oauth_clients WHERE client_id = 'fucf-access'", vec![], false, false, Some("")).unwrap();
+        assert_eq!(row["client_secret_hash"], json!(secret_hash(&secret)));
+        assert_eq!(serde_json::from_str::<Vec<String>>(row["redirect_uris"].as_str().unwrap()).unwrap(), vec![callback.clone(), other], "a missing redirect is added");
+        assert_eq!((row["scopes"].clone(), row["trusted"].clone(), row["require_pkce"].clone(), row["name"].clone()), (json!(scopes), json!(1), json!(0), json!("fucf Access")));
+        for (id, name, uris, sc) in [
+            ("", "n", vec![callback.clone()], scopes),
+            ("bad id!", "n", vec![callback.clone()], scopes),
+            (&*"x".repeat(65), "n", vec![callback.clone()], scopes),
+            ("c", "", vec![callback.clone()], scopes),
+            ("c", "n", vec![], scopes),
+            ("c", "n", vec!["http://example.com/cb".to_string()], scopes),
+            ("c", "n", vec!["javascript:alert(1)".to_string()], scopes),
+            ("c", "n", vec![callback.clone()], "OPENID"),
+            ("c", "n", vec![callback.clone()], ""),
+        ] {
+            assert!(ensure_client(&st.store, &d1, id, name, &uris, sc, false).is_err(), "{id} {name} {uris:?} {sc}");
+        }
+        assert!(ensure_client(&st.store, &d1, "local-dev", "Local", &["http://localhost:8080/cb".to_string()], "openid", false).unwrap().is_some());
+
+        // the provider's own /token checks the secret against that hash
+        let (code, body) = worker_answer(&st, "GET", "auth.example.com", "/.well-known/openid-configuration", &[], "").await.unwrap();
+        assert_eq!(code, 200, "{body}");
+        d1.query(&db, "INSERT INTO users (id, email, username, name, role, created_at, updated_at) VALUES ('u1', 'a@example.com', 'alice', 'Alice', 'user', 0, 0)", vec![], false, false, None).unwrap();
+        let ns = st.store.auth_service().unwrap().kv_namespace_id;
+        let now = crate::sync::clock::unix_ms() / 1000;
+        let code_for = |code: &str| {
+            let data = json!({ "code": code, "client_id": "fucf-access", "redirect_uri": callback, "user_id": "u1", "scope": "openid email", "nonce": null, "code_challenge": null, "code_challenge_method": null, "auth_time": now, "amr": ["pwd"] });
+            kv.put(&ns, &format!("auth_code:{code}"), data.to_string().as_bytes(), None, Some(300), None).unwrap();
+        };
+        let json_ct = [("content-type", "application/json")];
+        code_for("c1");
+        let wrong = json!({ "grant_type": "authorization_code", "code": "c1", "redirect_uri": callback, "client_id": "fucf-access", "client_secret": "sec_wrong" });
+        let (code, body) = worker_answer(&st, "POST", "auth.example.com", "/token", &json_ct, &wrong.to_string()).await.unwrap();
+        assert_eq!((code, serde_json::from_str::<Value>(&body).unwrap()["error"].clone()), (401, json!("invalid_client")), "{body}");
+        code_for("c2");
+        let right = json!({ "grant_type": "authorization_code", "code": "c2", "redirect_uri": callback, "client_id": "fucf-access", "client_secret": secret });
+        let (code, body) = worker_answer(&st, "POST", "auth.example.com", "/token", &json_ct, &right.to_string()).await.unwrap();
+        assert_eq!(code, 200, "{body}");
+        let tokens: Value = serde_json::from_str(&body).unwrap();
+        assert!(tokens["access_token"].is_string() && tokens["id_token"].is_string(), "{body}");
+        // and as client_secret_basic
+        code_for("c3");
+        let basic = format!("Basic {}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("fucf-access:{secret}")));
+        let form = json!({ "grant_type": "authorization_code", "code": "c3", "redirect_uri": callback });
+        let (code, body) = worker_answer(&st, "POST", "auth.example.com", "/token", &[("content-type", "application/json"), ("authorization", &basic)], &form.to_string()).await.unwrap();
+        assert_eq!(code, 200, "{body}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The built-in provider is a 123 KB script that the runtime parses and
+    /// compiles anew for every request (crate::workers::invoke): how long a
+    /// request takes, at least. Run with `--ignored --nocapture`; the
+    /// numbers are in the README's section on the auth service.
+    #[tokio::test]
+    #[ignore = "a measurement, not a check"]
+    async fn how_long_a_request_to_the_built_in_provider_takes() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-authperf-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        st.store.create_zone("example.com").unwrap();
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/auth_service", json!({ "enabled": true, "host": "auth.example.com" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let source = crate::workers::auth_service::SOURCE;
+        let t = std::time::Instant::now();
+        for _ in 0..5 {
+            crate::workers::check_syntax(source).unwrap();
+        }
+        eprintln!("parse only ({} bytes): {:?} per parse", source.len(), t.elapsed() / 5);
+        for path in ["/healthz", "/.well-known/openid-configuration", "/.well-known/jwks.json"] {
+            let _ = worker_answer(&st, "GET", "auth.example.com", path, &[], "").await.unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..5 {
+                assert_eq!(worker_answer(&st, "GET", "auth.example.com", path, &[], "").await.unwrap().0, 200);
+            }
+            eprintln!("{path}: {:?} per request", t.elapsed() / 5);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

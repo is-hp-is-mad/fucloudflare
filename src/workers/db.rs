@@ -198,6 +198,31 @@ fn sql_val_to_json(v: ValueRef<'_>) -> Value {
     }
 }
 
+/// One table, index, trigger or view of a database, as `sqlite_master` has it.
+struct SchemaObject {
+    kind: String,
+    name: String,
+    sql: String,
+}
+
+/// The objects a database's own SQL made, in the order it made them:
+/// SQLite's own (`sqlite_*`, indexes it makes for constraints, which have
+/// no SQL) are left out.
+fn user_objects(conn: &Connection) -> Result<Vec<SchemaObject>, String> {
+    let mut stmt = conn
+        .prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid")
+        .map_err(|e| format!("D1_ERROR: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| Ok(SchemaObject { kind: r.get(0)?, name: r.get(1)?, sql: r.get(2)? }))
+        .map_err(|e| format!("D1_ERROR: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("D1_ERROR: {e}"))
+}
+
+/// An SQL identifier in double quotes.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 fn strip_leading_sql_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
@@ -626,6 +651,123 @@ impl D1Store {
             "count": count,
             "duration": started.elapsed().as_secs_f64() * 1000.0,
         }))
+    }
+
+    /// The tables of a database (not SQLite's own) with their numbers of
+    /// rows, in the order they were made.
+    pub fn table_counts(&self, db_id: &str) -> Result<Vec<(String, u64)>, String> {
+        let lock = self.db_lock(db_id);
+        let _g = lock.lock().unwrap();
+        self.with_conn(db_id, |conn| {
+            let tables = user_objects(conn)?.into_iter().filter(|o| o.kind == "table").map(|o| o.name);
+            tables
+                .map(|name| {
+                    let n: i64 = conn
+                        .query_row(&format!("SELECT COUNT(*) FROM {}", quote_ident(&name)), [], |r| r.get(0))
+                        .map_err(|e| format!("D1_ERROR: {e}"))?;
+                    Ok((name, n.max(0) as u64))
+                })
+                .collect()
+        })
+    }
+
+    /// Make the database `to` a copy of `from`: every table, index, trigger
+    /// and view of `to` is dropped, then those of `from` are made again from
+    /// their own SQL and every row of every table is inserted. All of it is
+    /// one `batch` (one transaction, one entry of the oplog), so it lands
+    /// whole or not at all and replicates to the peers like any other write.
+    /// Triggers are made after the rows are in, so none fires for them.
+    /// Only stored columns are copied (generated ones are computed again);
+    /// tables are filled in the order they were made, which is the order
+    /// their foreign keys allow unless a table names one made after it (the
+    /// copy then fails as a whole). A virtual table is refused. `from` is
+    /// only read. The tables copied with their numbers of rows.
+    pub fn copy_database(&self, from: &str, to: &str) -> Result<Vec<(String, u64)>, String> {
+        if self.read_only.load(Ordering::Relaxed) {
+            return Err("read-only accelerate node".into());
+        }
+        if from == to {
+            return Err("a database cannot be copied into itself".into());
+        }
+        let source = {
+            let lock = self.db_lock(from);
+            let _g = lock.lock().unwrap();
+            self.with_conn(from, |conn| {
+                let objects = user_objects(conn)?;
+                if let Some(v) = objects.iter().find(|o| o.kind == "table" && o.sql.trim_start().to_ascii_uppercase().starts_with("CREATE VIRTUAL")) {
+                    return Err(format!("the table '{}' is a virtual table, which is not copied", v.name));
+                }
+                let mut rows: Vec<(String, Vec<String>, Vec<Vec<D1Param>>)> = Vec::new();
+                for o in objects.iter().filter(|o| o.kind == "table") {
+                    // the stored columns: generated ones are computed again by the copy
+                    let mut info = conn.prepare(&format!("PRAGMA table_xinfo({})", quote_ident(&o.name))).map_err(|e| format!("D1_ERROR: {e}"))?;
+                    let cols = info
+                        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(6)?)))
+                        .map_err(|e| format!("D1_ERROR: {e}"))?
+                        .filter_map(|c| match c {
+                            Ok((name, 0)) => Some(Ok(name)),
+                            Ok(_) => None,
+                            Err(e) => Some(Err(format!("D1_ERROR: {e}"))),
+                        })
+                        .collect::<Result<Vec<String>, String>>()?;
+                    let list = cols.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+                    let mut stmt = conn.prepare(&format!("SELECT {list} FROM {}", quote_ident(&o.name))).map_err(|e| format!("D1_ERROR: {e}"))?;
+                    let mut q = stmt.query([]).map_err(|e| format!("D1_ERROR: {e}"))?;
+                    let mut table = Vec::new();
+                    while let Some(row) = q.next().map_err(|e| format!("D1_ERROR: {e}"))? {
+                        let mut values = Vec::with_capacity(cols.len());
+                        for i in 0..cols.len() {
+                            values.push(match row.get_ref(i).map_err(|e| format!("D1_ERROR: {e}"))? {
+                                ValueRef::Null => D1Param::Null,
+                                ValueRef::Integer(n) => D1Param::Integer(n),
+                                ValueRef::Real(f) => D1Param::Real(f),
+                                ValueRef::Text(t) => D1Param::Text(String::from_utf8_lossy(t).into_owned()),
+                                ValueRef::Blob(b) => D1Param::Blob(B64.encode(b)),
+                            });
+                        }
+                        table.push(values);
+                    }
+                    rows.push((o.name.clone(), cols, table));
+                }
+                Ok((objects, rows))
+            })?
+        };
+        let existing = {
+            let lock = self.db_lock(to);
+            let _g = lock.lock().unwrap();
+            self.with_conn(to, user_objects)?
+        };
+        let (objects, rows) = source;
+        let mut stmts: Vec<(String, Vec<D1Param>)> = Vec::new();
+        // views and triggers first, then the tables newest first (a table
+        // that names another in a foreign key was made after it)
+        for kind in ["view", "trigger", "table"] {
+            for o in existing.iter().rev().filter(|o| o.kind == kind) {
+                stmts.push((format!("DROP {} IF EXISTS {}", kind.to_ascii_uppercase(), quote_ident(&o.name)), Vec::new()));
+            }
+        }
+        for o in objects.iter().filter(|o| o.kind == "table") {
+            stmts.push((o.sql.clone(), Vec::new()));
+        }
+        let mut counts = Vec::new();
+        for (table, cols, values) in rows {
+            counts.push((table.clone(), values.len() as u64));
+            let list = cols.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+            let marks = vec!["?"; cols.len()].join(", ");
+            let insert = format!("INSERT INTO {} ({list}) VALUES ({marks})", quote_ident(&table));
+            for row in values {
+                stmts.push((insert.clone(), row));
+            }
+        }
+        for kind in ["index", "trigger", "view"] {
+            for o in objects.iter().filter(|o| o.kind == kind) {
+                stmts.push((o.sql.clone(), Vec::new()));
+            }
+        }
+        if !stmts.is_empty() {
+            self.batch(to, stmts)?;
+        }
+        Ok(counts)
     }
 
     fn export_sqlite_bytes(&self, db_id: &str) -> Result<Option<Vec<u8>>, String> {
@@ -1124,5 +1266,82 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(dir_a);
+    }
+
+    #[test]
+    fn a_database_is_copied_whole_in_one_replicated_write() {
+        let dir_a = std::env::temp_dir().join(format!("fucf-d1-ca-{}", uuid::Uuid::new_v4().simple()));
+        let dir_b = std::env::temp_dir().join(format!("fucf-d1-cb-{}", uuid::Uuid::new_v4().simple()));
+        let clk_b = Arc::new(HlcClock::default());
+        let a = D1Store::open(dir_a.clone(), Arc::new(HlcClock::default()), "au".into()).unwrap();
+        let b = D1Store::open(dir_b.clone(), clk_b.clone(), "eu".into()).unwrap();
+        let from = a.create_database("old").unwrap().id;
+        let to = a.create_database("new").unwrap().id;
+        a.exec(
+            &from,
+            "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE, score REAL, avatar BLOB, n INTEGER, twice INTEGER GENERATED ALWAYS AS (n * 2) VIRTUAL);
+             CREATE TABLE \"odd \"\"name\" (k INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT REFERENCES users(id));
+             CREATE INDEX users_score ON users(score);
+             CREATE TABLE log (msg TEXT);
+             CREATE TRIGGER users_log AFTER INSERT ON users BEGIN INSERT INTO log (msg) VALUES ('added ' || NEW.id); END;
+             CREATE VIEW emails AS SELECT email FROM users;",
+        )
+        .unwrap();
+        a.batch(
+            &from,
+            vec![
+                ("INSERT INTO users (id, email, score, avatar, n) VALUES (?, ?, ?, ?, ?)".into(), vec![D1Param::Text("u1".into()), D1Param::Text("a@example.com".into()), D1Param::Real(1.5), D1Param::Blob(B64.encode([0u8, 1, 255])), D1Param::Integer(21)]),
+                ("INSERT INTO users (id, email, score, avatar, n) VALUES (?, ?, ?, ?, ?)".into(), vec![D1Param::Text("u2".into()), D1Param::Null, D1Param::Null, D1Param::Null, D1Param::Null]),
+                ("INSERT INTO \"odd \"\"name\" (user_id) VALUES ('u1')".into(), vec![]),
+            ],
+        )
+        .unwrap();
+        // the target holds something of its own, which goes
+        a.exec(&to, "CREATE TABLE mine (x); CREATE VIEW v AS SELECT x FROM mine; INSERT INTO mine VALUES (1);").unwrap();
+        let d0 = a.export_since(0, None).unwrap();
+        assert!(b.merge_delta(&d0, &clk_b).unwrap());
+
+        let counts = a.copy_database(&from, &to).unwrap();
+        assert_eq!(counts, vec![("users".to_string(), 2), ("odd \"name".to_string(), 1), ("log".to_string(), 2)]);
+        assert_eq!(a.table_counts(&to).unwrap(), counts);
+        assert_eq!(a.table_counts(&from).unwrap(), counts, "the source is only read");
+        let check = |s: &D1Store| {
+            let rows = s.query(&to, "SELECT id, email, score, avatar, n, twice FROM users ORDER BY id", vec![], true, false, None).unwrap();
+            assert_eq!(rows, json!([["u1", "a@example.com", 1.5, { "__d1_blob": B64.encode([0u8, 1, 255]) }, 21, 42], ["u2", null, null, null, null, null]]));
+            let objects: Vec<String> = s
+                .query(&to, "SELECT type || ':' || name AS o FROM sqlite_master WHERE name NOT LIKE 'sqlite%' ORDER BY type, name", vec![], true, false, None)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(objects, ["index:users_score", "table:log", "table:odd \"name", "table:users", "trigger:users_log", "view:emails"]);
+            // the copied trigger did not fire for the copied rows, and works afterwards
+            assert_eq!(s.query(&to, "SELECT COUNT(*) AS n FROM log", vec![], false, false, Some("n")).unwrap(), 2);
+        };
+        check(&a);
+        a.query(&to, "INSERT INTO users (id) VALUES ('u3')", vec![], false, false, None).unwrap();
+        assert_eq!(a.query(&to, "SELECT COUNT(*) AS n FROM log", vec![], false, false, Some("n")).unwrap(), 3);
+        // the autoincrement counter came along with the rows
+        a.query(&to, "INSERT INTO \"odd \"\"name\" (user_id) VALUES ('u2')", vec![], false, false, None).unwrap();
+        assert_eq!(a.query(&to, "SELECT MAX(k) AS k FROM \"odd \"\"name\"", vec![], false, false, Some("k")).unwrap(), 2);
+
+        // the peer gets the copy through the oplog, like any other write
+        let d1 = a.export_since(d0.to_rev, Some(&d0.epoch)).unwrap();
+        assert!(!d1.full_resync);
+        assert!(b.merge_delta(&d1, &clk_b).unwrap());
+        assert_eq!(b.table_counts(&to).unwrap(), vec![("users".to_string(), 3), ("odd \"name".to_string(), 2), ("log".to_string(), 3)]);
+
+        // refusals change nothing
+        assert!(a.copy_database(&from, &from).is_err());
+        a.exec(&from, "CREATE VIRTUAL TABLE docs USING fts5(body);").ok();
+        if a.table_counts(&from).unwrap().iter().any(|(t, _)| t == "docs") {
+            assert!(a.copy_database(&from, &to).unwrap_err().contains("virtual"));
+            assert_eq!(a.table_counts(&to).unwrap()[0], ("users".to_string(), 3));
+        }
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 }

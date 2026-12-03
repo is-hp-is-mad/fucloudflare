@@ -2232,7 +2232,7 @@ GET    /kv/namespaces
 POST   /kv/namespaces                     {"title"}
 GET    /kv/namespaces/{id}
 PATCH  /kv/namespaces/{id}                {"title"}
-DELETE /kv/namespaces/{id}
+DELETE /kv/namespaces/{id}                409 for the built-in auth service's own namespace
 GET    /kv/namespaces/{id}/keys           ?prefix=&limit=&cursor=
 GET    /kv/namespaces/{id}/values/{key}   the value as it was stored
 PUT    /kv/namespaces/{id}/values/{key}   the body is the value; ?expiration= (unix seconds), ?expiration_ttl=, ?metadata= (JSON)
@@ -2245,13 +2245,120 @@ DELETE /kv/namespaces/{id}/values/{key}
 GET    /d1/database
 POST   /d1/database                       {"name"}
 GET    /d1/database/{id}
-DELETE /d1/database/{id}
+DELETE /d1/database/{id}                 409 for the built-in auth service's own database
 POST   /d1/database/{id}/query            {"sql", "params": [...]}: rows as objects
 POST   /d1/database/{id}/raw              the same; rows as arrays
 ```
 
 ```sh
 curl -s -X POST $BASE/d1/database/$DB/query -H "Authorization: Bearer $TOKEN" -d '{"sql": "SELECT * FROM users WHERE id = ?", "params": [1]}'
+```
+
+### The built-in auth service (OAuth 2.0 / OIDC)
+
+The OAuth 2.0 / OpenID Connect provider of `workers/auth/worker.js` is built
+into the binary and runs on the fleet's own Workers runtime, as the system
+script `builtin:auth` (no uploaded script can have that name). Its code
+updates with the binary. Its settings are one account-level object,
+replicated like the rest of the configuration. Only administrators signed in
+to the panel (or the node's own token, or an administrator's Global API Key)
+read or change it; no API token reaches it, whatever its permissions.
+
+```
+GET  /auth_service
+PUT  /auth_service             {"enabled", "host", "vars": {...}, "secrets": {"NAME": "value" | null},
+                                "override_existing_origin", "override_existing_dns_record"}
+POST /auth_service/migrate     {"from_script", "dry_run": true, "overwrite": false, "move_host": true,
+                                "host", "override_existing_dns_record": false}
+POST /auth_service/rollback    {"to_script", "override_existing_dns_record": false}
+```
+
+`GET` answers `enabled`, `status` (`active`, `disabled`, or `unbound` when it
+is on but its custom domain is gone, e.g. with its zone), `host`, `issuer`,
+`admin_url` (the provider's own admin page, `https://<host>/admin`), `vars`,
+`secrets` (the names only: a secret's value is never answered by any
+endpoint), `panel_origin`, `kv_namespace_id`, `d1_database_id`,
+`script_name`, `migrated_from` and `domain` (the custom domain, as
+`/workers/domains` shows it).
+
+`PUT` changes what it names; every field may be left out. `vars` replaces
+all the variables; `secrets` sets each named secret, or clears it with
+`null`, leaving the others. Names are a letter or `_` then letters, digits
+and `_` (at most 64 of each, values at most 4096 bytes); `AUTH_KV` and
+`AUTH_DB` are taken by the storage bindings; `ISSUER` and `PANEL_ORIGIN`
+must be http(s) URLs; a name cannot be both a variable and a secret.
+
+Turning it on needs a `host` in one of the fleet's zones (not the panel's
+own host name). The host is bound like a Worker custom domain (proxied
+`AAAA 100::` record, a certificate when none covers the name, the same
+refusals: records in the way need `override_existing_dns_record`, another
+Worker's custom domain needs `override_existing_origin`). Every path of the
+host then goes to the provider, ahead of routes; `/cdn-cgi/` stays the
+edge's. The first time, a KV namespace and a D1 database titled
+`fucf-auth (built-in)` are made for it; they are listed by `/kv/namespaces`
+and `/d1/database` like any other, but `DELETE` (and renaming the namespace)
+answers 409 while the settings exist. The ordinary custom domain endpoints
+cannot remove or re-point its host either (409). Turning it off removes the
+custom domain and its record; settings, secrets and storage stay. A refused
+change makes nothing (the change is tried first, then the storage is made).
+
+The script's `env`: `ISSUER` = `https://<host>`, `PANEL_ORIGIN` = the panel's
+address of the node that first saved the settings (when it has a panel
+host), then the variables, then the secrets (each may override the ones
+before), and the bindings `AUTH_KV` and `AUTH_DB`.
+
+**Migration** from the provider deployed as an ordinary Worker.
+`from_script` must have the bindings `AUTH_KV` (KV) and `AUTH_DB` (D1); a
+400 names what is missing. With `move_host` (the default) the script must
+serve exactly one host name, through a custom domain or a route to one name
+(name it with `host` when there are several). The run:
+
+1. copies every live entry of its `AUTH_KV` (value, expiration, metadata;
+   expired entries are not copied) into the reserved namespace, after
+   deleting what that held;
+2. makes the reserved database a copy of its `AUTH_DB` (all tables,
+   indexes, triggers, views and rows) in one D1 transaction, which
+   replicates to the peers as one write;
+3. in one configuration change: copies its `vars` into the settings (those
+   whose name holds `SECRET`, `PASSWORD`, `TOKEN`, `PRIVATE` or ends in
+   `_KEY` become secrets), and, with `move_host`, turns the service on with
+   that host: the old custom domain is re-pointed in place (same record,
+   same certificate), or the old routes on the host are removed and a
+   custom domain is made (records in the way then need
+   `override_existing_dns_record`).
+
+`dry_run` (the default!) answers the plan and changes nothing: `bindings`,
+`kv.keys`, `d1.tables` (name and rows) and `d1.rows`, `vars` and `secrets`
+(names only), `host` (`hostname`, `served_by`: `custom_domain` or `route`,
+`routes_removed`), `target` (what the reserved storage holds now and whether
+it would be overwritten) and `blocked_by` (why a run would be refused). A
+run is refused with 409, changing nothing, when the reserved storage already
+holds data and `overwrite` is not set, or when the configuration change would
+fail. The old script, its namespace and its database are never changed.
+Logins and token refreshes that happen between the copy and the switch are
+lost (they land in the old storage): migrate when it is quiet. The copy is
+one pass over the data (the KV index and the D1 transaction are each written
+once), so the window is short.
+
+**Rollback** turns the service off and makes its host a custom domain of
+`to_script` (default: the script migrated from, which must still exist) in
+one configuration change. The reserved storage keeps what it holds, so
+turning the service on again later resumes where it was (re-run the
+migration with `overwrite` to take newer data from the old Worker). A host
+that was served through a route comes back as a custom domain, not as the
+route, and DNS records the migration replaced are not restored.
+
+Step by step:
+
+```sh
+# 1. what would happen
+curl -s -X POST $BASE/auth_service/migrate -H "Authorization: Bearer $TOKEN" -d '{"from_script": "auth"}'
+# 2. the run
+curl -s -X POST $BASE/auth_service/migrate -H "Authorization: Bearer $TOKEN" -d '{"from_script": "auth", "dry_run": false}'
+# 3. check: the issuer, a sign-in, the panel's single sign-on
+curl -s https://auth.example.com/.well-known/openid-configuration
+# 4. if something is wrong: the host back to the old Worker
+curl -s -X POST $BASE/auth_service/rollback -H "Authorization: Bearer $TOKEN" -d '{}'
 ```
 
 ### Hyperdrive (PostgreSQL)

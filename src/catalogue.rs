@@ -358,6 +358,12 @@ routes! {
         GET "/workflows/{name}/instances/{id}" "One instance: status, params, output, error and steps";
         PATCH "/workflows/{name}/instances/{id}/status" "Pause, resume, terminate or restart an instance";
     }
+    "The built-in auth service (OAuth 2.0 / OIDC)" {
+        GET "/auth_service" "The built-in OIDC provider's settings and status (secret names only, never values)";
+        PUT "/auth_service" "Turn the built-in OIDC provider on or off, set its host, vars and secrets";
+        POST "/auth_service/migrate" "Copy an auth Worker's KV, D1, vars and secrets into the built-in provider and move its host (dry_run first)";
+        POST "/auth_service/rollback" "Give the host back to the Worker the provider was migrated from";
+    }
     "Workers Analytics Engine" {
         POST "/analytics_engine/sql" "Query this node's Analytics Engine data points with SQL (read-only)";
         GET "/analytics_engine/status" "This node's Analytics Engine: datasets, retention, size, counters";

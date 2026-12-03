@@ -142,7 +142,9 @@ impl Item for WorkerDomain {
         if self.environment != ENVIRONMENT {
             return Err(StoreError::Invalid(format!("a Worker here has only the environment '{ENVIRONMENT}'")));
         }
-        if !d.workers.iter().any(|w| w.name == self.service) {
+        if self.service == crate::workers::auth_service::SCRIPT_NAME {
+            crate::workers::auth_service::check_bind(d, &self.hostname)?;
+        } else if !d.workers.iter().any(|w| w.name == self.service) {
             return Err(StoreError::Invalid(format!("worker script '{}' does not exist", self.service)));
         }
         let others = || d.worker_domains.iter().filter(|o| o.meta.id != self.meta.id);
@@ -345,7 +347,9 @@ fn in_the_way<'a>(d: &'a Data, zone_id: &str, host: &str, except: Option<&str>) 
 /// way need `override_existing_dns_record`.
 pub fn plan_bind(d: &Data, b: &Bind) -> Result<Plan, StoreError> {
     let zone = zone_for(b, &d.zones)?;
-    if !d.workers.iter().any(|w| w.name == b.service) {
+    if b.service == crate::workers::auth_service::SCRIPT_NAME {
+        crate::workers::auth_service::check_bind(d, &b.hostname)?;
+    } else if !d.workers.iter().any(|w| w.name == b.service) {
         return Err(StoreError::Invalid(format!("worker script '{}' does not exist", b.service)));
     }
     let existing = d.worker_domains.iter().find(|w| w.hostname == b.hostname);
@@ -353,6 +357,8 @@ pub fn plan_bind(d: &Data, b: &Bind) -> Result<Plan, StoreError> {
         if e.meta.zone_id != zone.id {
             return Err(StoreError::Conflict(format!("'{}' is a custom domain in another zone: remove it there first", b.hostname)));
         }
+        // the built-in OAuth provider's host moves only through its own endpoints
+        crate::workers::auth_service::check_take(d, e, &b.service)?;
         if e.service != b.service && !b.override_existing_origin {
             return Err(StoreError::Conflict(format!(
                 "'{}' is already the custom domain of the Worker '{}' (set override_existing_origin to move it)",

@@ -247,6 +247,9 @@ pub struct Tombstones {
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub workflow_instances: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub auth_services: BTreeMap<String, SyncMeta>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -295,6 +298,11 @@ pub struct Data {
     /// instance id (`Instance::key`); left out while empty, like waiting rooms.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_instances: Vec<crate::workers::workflows::Instance>,
+    /// The built-in OAuth 2.0 / OIDC provider (crate::workers::auth_service):
+    /// at most one, with the id `auth_service::ID`; left out while empty,
+    /// like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_services: Vec<crate::workers::auth_service::AuthService>,
     pub nodes: Vec<EdgeNode>,
     pub steering: Vec<SteerRule>,
     pub local_proxy_rules: Vec<LocalProxyRule>,
@@ -596,7 +604,13 @@ impl Snapshot {
             limited_offload,
             gfw_status,
             zones: by_id.into_values().map(|zs| (zs.zone.name.clone(), zs)).collect(),
-            workers: data.workers.iter().map(|w| (w.name.clone(), Arc::new(w.clone()))).collect(),
+            workers: data
+                .workers
+                .iter()
+                .map(|w| (w.name.clone(), Arc::new(w.clone())))
+                // the built-in OAuth provider runs as a script of its own (crate::workers::auth_service)
+                .chain(crate::workers::auth_service::builtin_script(data).map(|w| (w.name.clone(), Arc::new(w))))
+                .collect(),
             spectrum_apps: data.spectrum_apps.clone(),
             certs,
             nodes: data.nodes.iter().filter(|n| n.enabled).cloned().collect(),
@@ -823,6 +837,9 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     for i in &mut d.workflow_instances {
         bump(&mut i.sync);
     }
+    for a in &mut d.auth_services {
+        bump(&mut a.sync);
+    }
     if let Some(l) = &mut d.acme_lease {
         bump(&mut l.sync);
     }
@@ -891,6 +908,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         worker_domains,
         workflows,
         workflow_instances,
+        auth_services,
     );
     sync_telemetry_projections(d);
     clock.advance_floor(max_ver.0, max_ver.1);
@@ -936,6 +954,7 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.hyperdrive_configs, durable_ttl_ms);
     prune(&mut d.tombstones.workflows, durable_ttl_ms);
     prune(&mut d.tombstones.workflow_instances, durable_ttl_ms);
+    prune(&mut d.tombstones.auth_services, durable_ttl_ms);
     prune(&mut d.tombstones.purges, ephemeral_ttl_ms);
     prune(&mut d.tombstones.acme_challenges, ephemeral_ttl_ms);
 }
@@ -1009,6 +1028,8 @@ struct ConfigDeltaPayload {
     workflows: Vec<crate::workers::workflows::Workflow>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     workflow_instances: Vec<crate::workers::workflows::Instance>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    auth_services: Vec<crate::workers::auth_service::AuthService>,
     /// In a full snapshot, the collections it covers (all those named in
     /// [`SNAPSHOT_COLLECTIONS`] that the sender knows): an empty collection
     /// is not written out, so without this a collection the sender has none
@@ -1023,7 +1044,7 @@ struct ConfigDeltaPayload {
 /// whole truth for each of them: what is not in it was deleted, possibly so
 /// long ago that the sender no longer keeps the tombstone. Telemetry and the
 /// ACME lease are not among them: each is newest-wins by itself.
-const SNAPSHOT_COLLECTIONS: [&str; 31] = [
+const SNAPSHOT_COLLECTIONS: [&str; 32] = [
     "zones",
     "records",
     "firewall_rules",
@@ -1055,6 +1076,7 @@ const SNAPSHOT_COLLECTIONS: [&str; 31] = [
     "hyperdrive_configs",
     "workflows",
     "workflow_instances",
+    "auth_services",
 ];
 
 /// What a full snapshot from a sender that does not list its collections
@@ -1125,6 +1147,7 @@ fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
     keep!(hyperdrive_configs, |c| c.id.clone());
     keep!(workflows, |w| w.name.clone());
     keep!(workflow_instances, crate::workers::workflows::Instance::key);
+    keep!(auth_services, |a| a.id.clone());
     changed
 }
 
@@ -2211,12 +2234,34 @@ impl Store {
             for op in plan(d)? {
                 match op {
                     DomainOp::Bind(b) => bound.push(apply_bind_worker_domain(d, clock, sync_node, &b)?),
-                    DomainOp::Unbind(id) => apply_unbind_worker_domain(d, clock, sync_node, &id)?,
+                    DomainOp::Unbind(id) => {
+                        // the built-in auth service's host goes only through its own endpoints
+                        crate::workers::auth_service::check_unbind(d, &id)?;
+                        apply_unbind_worker_domain(d, clock, sync_node, &id)?
+                    }
                 }
             }
             Ok(bound)
         })
         .await
+    }
+
+    /// The built-in OAuth provider's settings (crate::workers::auth_service), if
+    /// it was ever set up.
+    pub fn auth_service(&self) -> Option<crate::workers::auth_service::AuthService> {
+        self.data.lock().unwrap().auth_services.iter().find(|a| a.id == crate::workers::auth_service::ID).cloned()
+    }
+
+    /// Change the built-in OAuth provider's settings, its custom domain and
+    /// what goes with it (crate::workers::auth_service, which holds every
+    /// rule about them) as one write: either all of `f`'s changes land or,
+    /// if it fails, none does.
+    pub async fn auth_service_async<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Data, &HlcClock, &str) -> Result<T, StoreError> + Send + 'static,
+    {
+        self.mutate_async(f).await
     }
 
     /// Change workflow definitions, instances or Worker workflow bindings
@@ -2248,7 +2293,7 @@ impl Store {
 /// what that takes): the records in the way go, the custom domain's own
 /// record is made unless it is there already, and the custom domain is
 /// saved (re-pointed, keeping its id, if the host name had one).
-fn apply_bind_worker_domain(
+pub(crate) fn apply_bind_worker_domain(
     d: &mut Data,
     clock: &HlcClock,
     sync_node: &str,
@@ -2289,7 +2334,7 @@ fn apply_bind_worker_domain(
 
 /// Remove a custom domain, then its record and the certificate pack binding
 /// ordered for it (each if it is still there; never a pack it did not order).
-fn apply_unbind_worker_domain(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
+pub(crate) fn apply_unbind_worker_domain(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
     use crate::workers::domains::WorkerDomain;
     let w = d.worker_domains.iter().find(|w| w.meta.id == id).cloned().ok_or(StoreError::NotFound)?;
     apply_delete_item::<WorkerDomain>(d, clock, sync_node, &w.meta.zone_id, id)?;
@@ -2664,7 +2709,7 @@ fn apply_save_item<T: Item>(
     Ok(item)
 }
 
-fn apply_delete_item<T: Item>(
+pub(crate) fn apply_delete_item<T: Item>(
     d: &mut Data,
     clock: &HlcClock,
     sync_node: &str,
@@ -3155,6 +3200,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         hyperdrive_configs: d.hyperdrive_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         workflows: d.workflows.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         workflow_instances: d.workflow_instances.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        auth_services: d.auth_services.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
         tombstones: Tombstones {
             zones: filter_tombs(&d.tombstones.zones, since),
@@ -3189,6 +3235,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             hyperdrive_configs: filter_tombs(&d.tombstones.hyperdrive_configs, since),
             workflows: filter_tombs(&d.tombstones.workflows, since),
             workflow_instances: filter_tombs(&d.tombstones.workflow_instances, since),
+            auth_services: filter_tombs(&d.tombstones.auth_services, since),
         },
     };
     Ok(DomainDelta {
@@ -3386,6 +3433,7 @@ fn merge_delta_data(
     changed |= merge_collection(&mut rev, clock, &mut d.hyperdrive_configs, &mut d.tombstones.hyperdrive_configs, payload.hyperdrive_configs, payload.tombstones.hyperdrive_configs, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.workflows, &mut d.tombstones.workflows, payload.workflows, payload.tombstones.workflows, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.workflow_instances, &mut d.tombstones.workflow_instances, payload.workflow_instances, payload.tombstones.workflow_instances, crate::workers::workflows::Instance::key, |i| &i.sync, |i| &mut i.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.auth_services, &mut d.tombstones.auth_services, payload.auth_services, payload.tombstones.auth_services, |a| a.id.clone(), |a| &a.sync, |a| &mut a.sync);
 
     // Keep purge ring bounded by newest `updated_ms`.
     if d.purges.len() > 50 {
