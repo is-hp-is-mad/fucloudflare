@@ -1417,7 +1417,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
       <div><b>${escapeHtml(c.name)} ${builtin ? `<span class="tag">${t("内置", "Built-in")}</span>` : ""} <span class="tag">${c.client_secret_hash ? t("机密客户端", "Confidential") : t("公开客户端 + PKCE", "Public + PKCE")}</span>${c.trusted ? ` <span class="tag ok">${t("免确认", "No consent screen")}</span>` : ""}</b>
         <small><span class="mono">${escapeHtml(c.client_id)}</span> · ${escapeHtml(c.scopes)}</small>
         <small class="mono">${uris.map(escapeHtml).join("<br>")}</small>
-        ${policySummary(c)}</div>
+        ${policySummary(c, users.filter((u) => u.role === "admin"))}</div>
       <div style="display:flex;gap:6px"><button type="button" class="sm" data-act="policy-edit" data-id="${escapeHtml(c.client_id)}">${t("访问与登录", "Access & sign-in")}</button>
       ${builtin ? "" : `<button type="button" class="outbad sm" data-act="client-delete" data-id="${escapeHtml(c.client_id)}">${t("删除", "Delete")}</button>`}</div>
     </div>`;
@@ -1452,6 +1452,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
       ${check("pol-all", t("所有注册用户", "Everybody with an account"))}
       <div id="pol-lists">
         <label for="pol-list">${t("白名单（每行一个：邮箱、用户名或用户 ID）", "Allowed (one per line: email, user name or user id)")}</label>
+        <small style="color:var(--sub)">${t("管理员不受白名单限制。", "Administrators are not limited by the list.")}</small>
         <textarea id="pol-list" rows="4" style="width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);color:var(--fg);font:13px/1.5 var(--mono)"></textarea>
         <label for="pol-url">${t("应用提供的名单地址（可选，HTTPS，返回 JSON 数组或每行一个）", "The app's own list (optional, HTTPS: a JSON array, or one per line)")}</label>
         <input id="pol-url" type="url" placeholder="https://app.example.com/allowlist">
@@ -1702,7 +1703,9 @@ async function handleAdminApi(request, env, url) {
           .bind(...cols.map((c) => upd.set[c]), id).run();
       }
       await env.AUTH_KV.delete("allow_cache:" + id);
-      return jsonResponse({ ok: true });
+      const now_ = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(id).first();
+      const admins = (await db.prepare("SELECT id, email, username FROM users WHERE role = 'admin'").all()).results || [];
+      return jsonResponse(adminsUnlisted(now_, admins) ? { ok: true, warning: "admins_not_listed", message: ADMIN_HINT_EN } : { ok: true });
     }
     case "user-reset-mfa": {
       await db.prepare("UPDATE users SET totp_secret = NULL, totp_enabled = 0, backup_codes = '[]', mfa_always = 0, updated_at = ? WHERE id = ?").bind(now, id).run();
@@ -1852,6 +1855,8 @@ async function remoteAllowList(env, client) {
 async function accessAllowed(env, client, user) {
   const p = clientPolicy(client);
   if (p.allowAll) return true;
+  // administrators are never kept out by an app's list
+  if (user && user.role === "admin") return true;
   if (identMatches(p.allowList, user)) return true;
   const remote = await remoteAllowList(env, client);
   return !!(remote && identMatches(remote, user));
@@ -2516,14 +2521,24 @@ const TWO_STEP_SCRIPT = `
   })();
 `;
 
-function policySummary(c) {
+// Whether an app's list leaves every administrator off it (they still get in).
+function adminsUnlisted(c, admins) {
+  const p = clientPolicy(c);
+  return !p.allowAll && !admins.some((a) => identMatches(p.allowList, a));
+}
+
+const ADMIN_HINT_ZH = "名单里没有管理员，不过管理员不受名单限制，仍然可以登录";
+const ADMIN_HINT_EN = "No administrator is on the list; administrators still get in, the list does not apply to them";
+
+function policySummary(c, admins = []) {
   const p = clientPolicy(c);
   const who = p.allowAll
     ? t("所有注册用户", "Everybody with an account")
     : t(`白名单 ${p.allowList.length} 项${p.allowUrl ? " + 应用提供的名单" : ""}`, `${p.allowList.length} listed${p.allowUrl ? " + the app's list" : ""}`);
   const mfa = { off: t("两步验证：用户自选", "Second step: user's choice"), if_present: t("两步验证：有则验证", "Second step: if set up"), required: t("两步验证：强制", "Second step: required") }[p.mfa];
   const ways = p.loginMethods.length ? t(`登录方式：${p.loginMethods.join("、")}`, `Sign-in: ${p.loginMethods.join(", ")}`) : t("登录方式：全部", "Sign-in: any");
-  return `<small>${who} · ${ways} · ${mfa}${p.passkeySkips ? "" : " · " + t("通行密钥也需两步", "passkeys need it too")}</small>`;
+  const hint = adminsUnlisted(c, admins) ? `<br><small class="admin-hint" style="color:var(--warn,#b7791f)">${t(ADMIN_HINT_ZH, ADMIN_HINT_EN)}</small>` : "";
+  return `<small>${who} · ${ways} · ${mfa}${p.passkeySkips ? "" : " · " + t("通行密钥也需两步", "passkeys need it too")}</small>${hint}`;
 }
 
 // ---- OAuth2 / OIDC Core Logic ----

@@ -2665,6 +2665,10 @@ Who:
   be read, it lets nobody in, and only `allow_list` counts.
 - `allow_url_auth` is never answered again (the page shows only whether it
   is set): send `""` to keep it, `"-"` to clear it.
+- Administrators of the provider are never kept out by the lists. When
+  `allow_all` is off and no administrator is on `allow_list`, the answer
+  carries `"warning": "admins_not_listed"` and the admin page says so under
+  the app (they still get in).
 - With `allow_all` off, a user on neither list gets a 403 page at
   `/authorize` (`error=access_denied` with `prompt=none`), and their refresh
   tokens for that app answer `invalid_grant` (`access_revoked`). A policy

@@ -1187,7 +1187,11 @@ test("Apps: everybody by default, a list kept here, the app's own list behind an
 
   // a list kept here
   assert.equal((await admin({ action: "client-policy", allow_all: false, allow_list: [] })).status, 400, "a list that lets nobody in is refused");
-  assert.equal((await admin({ action: "client-policy", allow_all: false, allow_list: ["Alice@Example.com"] })).status, 200);
+  const listed = await admin({ action: "client-policy", allow_all: false, allow_list: ["Alice@Example.com"] });
+  assert.equal(listed.status, 200);
+  assert.equal((await listed.json()).warning, "admins_not_listed", "told that no administrator is on it");
+  assert.ok((await (await w.call("/admin", { headers: { cookie: boss } })).text()).includes("名单里没有管理员"));
+  assert.ok(w.codeOf(await w.authorize(boss)), "administrators are not kept out by the list");
   assert.ok(w.codeOf(await w.authorize(alice)), "on the list (addresses match whatever their case)");
   const no = await w.authorize(carol);
   assert.equal(no.status, 403);
@@ -1228,7 +1232,9 @@ test("Apps: everybody by default, a list kept here, the app's own list behind an
   }
 
   // taken off the list: the refresh token stops working
-  await admin({ action: "client-policy", allow_list: ["boss"], allow_url: "" });
+  const withBoss = await admin({ action: "client-policy", allow_list: ["boss"], allow_url: "" });
+  assert.equal((await withBoss.json()).warning, undefined, "an administrator is on it now");
+  assert.ok(!(await (await w.call("/admin", { headers: { cookie: boss } })).text()).includes("名单里没有管理员"));
   const rt = await w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: "dashboard-fucloudflare" }).toString() });
   assert.equal(rt.status, 400);
   assert.equal((await rt.json()).error_description, "access_revoked");
