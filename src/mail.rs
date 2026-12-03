@@ -539,6 +539,9 @@ pub struct Mail {
     store: Arc<Store>,
     /// Signs rewritten sender addresses; the same on every node of a fleet.
     secret: Vec<u8>,
+    /// What rewritten senders were signed with before (the fleet's token,
+    /// see crate::fleetkey): their bounces are still taken.
+    former: Option<Vec<u8>>,
     /// The names this server is known by (MX targets); the first one is how it greets.
     pub hosts: Vec<String>,
     pub relay: Option<Relay>,
@@ -566,6 +569,7 @@ impl Mail {
             tls: crate::edge::tls::server_config(store.clone()).ok(),
             store,
             secret: secret.to_vec(),
+            former: None,
             hosts,
             relay,
             verified: crate::edge::tls::client_config(true)?,
@@ -578,6 +582,22 @@ impl Mail {
             edge: std::sync::OnceLock::new(),
             listening: Mutex::default(),
         })
+    }
+
+    /// The same, also taking bounces to senders rewritten with `former`.
+    pub fn also_taking(mut self, former: Option<Vec<u8>>) -> Mail {
+        self.former = former;
+        self
+    }
+
+    /// Where mail for `recipient` goes (see [`route`]): a bounce to a sender
+    /// rewritten with the former secret still finds its way back.
+    fn route(&self, recipient: &str) -> Route {
+        let snap = self.store.snapshot();
+        match (route(&snap, &self.secret, recipient, today()), &self.former) {
+            (Route::Reject(_), Some(former)) if recipient.to_ascii_lowercase().starts_with("srs0=") => route(&snap, former, recipient, today()),
+            (found, _) => found,
+        }
     }
 
     fn name(&self) -> &str {
@@ -871,7 +891,7 @@ impl Mail {
                 "RCPT" => match address_of(rest, "TO:") {
                     _ if sender.is_none() => "503 5.5.1 MAIL first".into(),
                     _ if routes.len() >= MAX_RECIPIENTS => "452 4.5.3 too many recipients".into(),
-                    Some((address, _)) => match route(&self.store.snapshot(), &self.secret, &address, today()) {
+                    Some((address, _)) => match self.route(&address) {
                         Route::Bounce { .. } if sender.as_deref() != Some("") => {
                             errors += 1;
                             let reply = "550 5.7.1 SRS addresses only accept bounces";
@@ -1108,6 +1128,20 @@ mod tests {
         assert!(matches!(back(&srs_forward(b"another secret", "alice@sender.example", "example.com", 100), 100), Route::Reject(_)));
         assert_ne!(srs_stamp(1023), srs_stamp(1024));
         assert_eq!(srs_stamp(0), srs_stamp(1024));
+    }
+
+    #[test]
+    fn bounces_to_senders_rewritten_before_the_upgrade_still_lead_back() {
+        let (store, _) = routed();
+        let upgraded = Mail::new(store.clone(), b"edge secret's", vec!["mx.cdn.example".into()], None).unwrap().also_taking(Some(SECRET.to_vec()));
+        let credential_only = Mail::new(store, b"edge secret's", vec!["mx.cdn.example".into()], None).unwrap();
+        let before = srs_forward(SECRET, "alice@sender.example", "example.com", today());
+        let after = srs_forward(b"edge secret's", "alice@sender.example", "example.com", today());
+        let alice = Route::Bounce { to: "alice@sender.example".into() };
+        assert_eq!((upgraded.route(&before), upgraded.route(&after)), (alice.clone(), alice.clone()));
+        assert_eq!(credential_only.route(&after), alice);
+        assert!(matches!(credential_only.route(&before), Route::Reject(_)));
+        assert!(matches!(upgraded.route(&srs_forward(b"another secret", "alice@sender.example", "example.com", today())), Route::Reject(_)));
     }
 
     #[test]

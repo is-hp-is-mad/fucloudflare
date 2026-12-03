@@ -11,6 +11,7 @@ mod dns;
 mod edge;
 mod expr;
 mod fleet;
+mod fleetkey;
 mod geo;
 mod geo_cn;
 mod gfw;
@@ -436,6 +437,17 @@ struct Args {
 /// Tools that go with the server.
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Print the credential of the accelerate node NODE: what it is started
+    /// with as `--api-token` instead of the fleet's token. Run where the
+    /// token is: it is read as the server reads it (`--api-token`,
+    /// FUCF_API_TOKEN, or <data-dir>/api_token). The credential lets that
+    /// node sync as NODE and nothing else, and cannot be turned into the
+    /// token (see the fleet's security settings to revoke it).
+    AccelerateKey {
+        /// The node's name in the fleet.
+        #[arg(long)]
+        node: String,
+    },
     /// Create a key pair for signing releases. Prints the private key (keep
     /// it where releases are built) and the public key (for every node).
     ReleaseKeygen,
@@ -585,8 +597,24 @@ fn run_command(command: &Command) -> anyhow::Result<()> {
             let legacy = release::sign_legacy(&key, &sha256).map_err(anyhow::Error::msg)?;
             println!("sha256={sha256}\nsignature={signature}\nlegacy_signature={legacy}");
         }
-        Command::H3Get { .. } | Command::Mcp { .. } | Command::Tunnel { .. } => unreachable!("handled by main"),
+        Command::H3Get { .. } | Command::Mcp { .. } | Command::Tunnel { .. } | Command::AccelerateKey { .. } => unreachable!("handled by main"),
     }
+    Ok(())
+}
+
+/// `fucf accelerate-key --node NODE`: the fleet's token as the server
+/// reads it (never a new one), and the credential made from it.
+fn accelerate_key(args: &Args, node: &str) -> anyhow::Result<()> {
+    let token = match args.api_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => t.to_string(),
+        None => {
+            let path = args.data_dir.join("api_token");
+            let t = std::fs::read_to_string(&path).with_context(|| format!("no --api-token and cannot read {}", path.display()))?;
+            t.trim().to_string()
+        }
+    };
+    anyhow::ensure!(!token.is_empty(), "the fleet's token is empty");
+    println!("{}", fleetkey::issue(&token, node).map_err(anyhow::Error::msg)?);
     Ok(())
 }
 
@@ -612,7 +640,7 @@ fn load_token(args: &Args, accel: bool) -> anyhow::Result<String> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
     // stdout is the MCP client's: nothing may be logged to it
     if let Some(Command::Mcp { url, login }) = &args.command {
         if *login {
@@ -624,6 +652,7 @@ async fn main() -> anyhow::Result<()> {
     match &args.command {
         Some(Command::H3Get { url, connect, insecure }) => return h3_get(url, connect.as_deref(), *insecure).await,
         Some(Command::Tunnel { action }) => return tunnel_run(action).await,
+        Some(Command::AccelerateKey { node }) => return accelerate_key(&args, node),
         Some(command) => return run_command(command),
         None => {}
     }
@@ -657,6 +686,16 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(store::Store::open(&args.data_dir.join("state.json"), name_servers.clone())?)
     };
     let token = load_token(&args, accel)?;
+    // the fleet's token, or an accelerate node's credential (crate::fleetkey)
+    let secrets = fleetkey::Secrets::new(&token);
+    if let Some(node) = secrets.accelerate_as.clone() {
+        anyhow::ensure!(accel, "--api-token is the accelerate credential of node {node}: start this node with --role accelerate, or give it the fleet's token");
+        match args.node_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            Some(n) if !n.eq_ignore_ascii_case(&node) => anyhow::bail!("--node-name {n}, but --api-token is the accelerate credential of node {node}"),
+            _ => args.node_name = Some(node.clone()),
+        }
+        tracing::info!("accelerate node {node}: started with its credential, not the fleet's token");
+    }
     let mut peer_specs = args.peers.clone();
     if let Some(primary) = &args.primary {
         tracing::warn!("--primary is deprecated; use --peers <url,...> and --role <peer|accelerate>");
@@ -707,7 +746,11 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(auth::Accounts::open(args.data_dir.join("accounts.json"), panel_host.clone()))
     };
     accounts.set_sync_identity(store.clock(), sync_node_id.clone());
-    accounts.set_api_token_secret(&token);
+    match &secrets.token {
+        Some(token) => accounts.set_api_token_secret(token),
+        // nothing of the accounts reaches a node with a credential: a secret of its own
+        None => accounts.set_api_token_secret(&format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())),
+    }
     if !accel {
         accounts.spawn_writer();
     }
@@ -734,9 +777,13 @@ async fn main() -> anyhow::Result<()> {
         }
         Arc::new(cache)
     };
-    // Challenge clearances are derived from the token: the nodes of a fleet
-    // share it, so they accept each other's, and restarts do not void them.
-    let waf = Arc::new(edge::waf::Waf::with_secret(token.as_bytes()));
+    // Challenge clearances are derived from the edge secret: the nodes of a
+    // fleet share it, so they accept each other's, and restarts do not void
+    // them. Full nodes also take those made from the token itself (before the upgrade).
+    let waf = {
+        let (secret, former) = secrets.clearance();
+        Arc::new(edge::waf::Waf::with_secret(&secret).also_taking(former.as_deref()))
+    };
     // TLS session tickets are this node's own (random keys, in memory only)
     edge::tls::share_tickets();
     if let (Some(cert), Some(key)) = (&args.origin_client_cert, &args.origin_client_key) {
@@ -1091,10 +1138,12 @@ async fn main() -> anyhow::Result<()> {
                 .iter()
                 .map(|h| dns::wire::normalize_name(h).map_err(|e| anyhow::anyhow!("--mail-host '{h}': {e}")))
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            // SRS sender rewriting is signed with the API token: every node
-            // of a fleet shares it, so a bounce for what one node forwarded
-            // can come back to any of them.
-            let mail = Arc::new(mail::Mail::new(store.clone(), token.as_bytes(), hosts, relay)?);
+            // SRS sender rewriting is signed with a secret from the edge
+            // secret: every node of a fleet shares it, so a bounce for what
+            // one node forwarded can come back to any of them (full nodes
+            // also take what was signed with the token before the upgrade).
+            let (secret, former) = secrets.mail();
+            let mail = Arc::new(mail::Mail::new(store.clone(), &secret, hosts, relay)?.also_taking(former));
             let _ = mail.edge.set(edge.clone());
             let listener = handoff::tcp(&addr.to_string()).await.with_context(|| format!("cannot bind the SMTP listener on {addr}"))?;
             tracing::info!("SMTP listening on {}", listener.local_addr()?);
@@ -1114,7 +1163,10 @@ async fn main() -> anyhow::Result<()> {
     let _ = edge.internal_listeners.set(internal_listeners);
     if let Some(host) = &panel_host {
         let _ = edge.panel.set((host.clone(), args.api_listen));
-        let _ = edge.panel_seal.set(release::sha256_hex(format!("fucf panel hop\n{token}").as_bytes()));
+        let _ = edge.panel_seal.set(secrets.panel_seal());
+        if let Some(other) = secrets.other_panel_seal() {
+            let _ = edge.panel_seal_also.set(other);
+        }
         if let Some(origin) = panel_origin.clone() {
             tracing::info!("the panel {host} is served by {}:{}: its requests go there", origin.host, origin.port);
             let _ = edge.panel_origin.set(origin);
@@ -1123,7 +1175,10 @@ async fn main() -> anyhow::Result<()> {
     // tunnels (crate::tunnel): relays and presence between the nodes are
     // signed with a key derived from the fleet's token, and go to the
     // other nodes' addresses at this node's HTTPS port
-    edge.tunnels.set_secret(&token);
+    match &secrets.token {
+        Some(token) => edge.use_fleet_token(token),
+        None => edge.use_edge_secret(&secrets.edge),
+    }
     edge.tunnels.set_port(args.https_listen.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(443));
     tokio::spawn(edge.clone().announce_tunnels());
     let fleet = Arc::new(fleet::Fleet::default());

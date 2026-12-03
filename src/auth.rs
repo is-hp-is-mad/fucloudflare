@@ -668,6 +668,9 @@ pub enum Via {
     ApiKey,
     /// An agent's grant (crate::mcp_auth): what its owner may do, through MCP only.
     Agent,
+    /// An accelerate node's credential (crate::fleetkey): its own sync, as
+    /// the node it names, and nothing else (see [`Principal::accelerate_node`]).
+    Accelerate,
 }
 
 impl Principal {
@@ -679,6 +682,24 @@ impl Principal {
             Via::Agent => self.grant.as_ref().is_some_and(|g| !g.policies.is_empty()),
             _ => false,
         }
+    }
+
+    /// The accelerate node `node`, by its credential.
+    pub fn accelerate(node: String) -> Principal {
+        Principal {
+            user_id: None,
+            email: format!("accelerate:{node}"),
+            role: Role::Admin,
+            session_id: None,
+            must_change_password: false,
+            via: Via::Accelerate,
+            grant: None,
+        }
+    }
+
+    /// The node an accelerate credential binds this caller to.
+    pub fn accelerate_node(&self) -> Option<&str> {
+        (self.via == Via::Accelerate).then(|| self.email.strip_prefix("accelerate:")).flatten()
     }
 
     /// The API token: the fleet's own tooling.

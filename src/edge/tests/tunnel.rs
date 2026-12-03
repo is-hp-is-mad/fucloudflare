@@ -170,7 +170,7 @@ fn shape(r: &Reply) -> (u16, Vec<String>, String) {
 #[tokio::test]
 async fn a_tunnel_reaches_the_local_service_and_streams_both_ways() {
     let env = setup().await;
-    env.edge.tunnels.set_secret(FLEET_TOKEN);
+    env.edge.use_fleet_token(FLEET_TOKEN);
     let svc = service(Arc::new(AtomicUsize::new(0))).await;
     let (id, token) = tunnel(&env, svc).await;
     route(&env, "only", &id, "only", vec![]);
@@ -209,7 +209,7 @@ async fn a_tunnel_reaches_the_local_service_and_streams_both_ways() {
 #[tokio::test]
 async fn a_websocket_goes_through_the_tunnel() {
     let env = setup().await;
-    env.edge.tunnels.set_secret(FLEET_TOKEN);
+    env.edge.use_fleet_token(FLEET_TOKEN);
     // a raw service that takes the upgrade and echoes
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws_port = listener.local_addr().unwrap().port();
@@ -258,7 +258,7 @@ async fn a_websocket_goes_through_the_tunnel() {
 #[tokio::test]
 async fn probes_learn_nothing_and_a_rotated_token_is_refused() {
     let env = setup().await;
-    env.edge.tunnels.set_secret(FLEET_TOKEN);
+    env.edge.use_fleet_token(FLEET_TOKEN);
     let svc = service(Arc::new(AtomicUsize::new(0))).await;
     let (id, token) = tunnel(&env, svc).await;
 
@@ -295,7 +295,7 @@ async fn probes_learn_nothing_and_a_rotated_token_is_refused() {
 #[tokio::test]
 async fn without_a_connection_the_visitor_is_told_the_tunnel_is_offline() {
     let env = setup().await;
-    env.edge.tunnels.set_secret(FLEET_TOKEN);
+    env.edge.use_fleet_token(FLEET_TOKEN);
     let (id, _) = tunnel(&env, closed_port().await).await;
     route(&env, "only", &id, "only", vec![]);
     let r = send(&env, "GET", "only.example.com", "/", "Accept: text/html\r\nAccept-Language: en\r\n", "").await;
@@ -309,7 +309,7 @@ async fn without_a_connection_the_visitor_is_told_the_tunnel_is_offline() {
 #[tokio::test]
 async fn a_fallback_record_goes_through_the_tunnel_when_its_origin_fails() {
     let env = setup().await;
-    env.edge.tunnels.set_secret(FLEET_TOKEN);
+    env.edge.use_fleet_token(FLEET_TOKEN);
     let svc = service(Arc::new(AtomicUsize::new(0))).await;
     let (id, token) = tunnel(&env, svc).await;
     let rule = |host: &str, port: u16| json!({ "expression": format!("http.host eq \"{host}\""), "origin_port": port, "priority": 1 });
@@ -367,7 +367,7 @@ async fn a_fallback_record_goes_through_the_tunnel_when_its_origin_fails() {
 #[tokio::test]
 async fn at_most_four_connections_of_a_tunnel_per_node() {
     let env = setup().await;
-    env.edge.tunnels.set_secret(FLEET_TOKEN);
+    env.edge.use_fleet_token(FLEET_TOKEN);
     let svc = service(Arc::new(AtomicUsize::new(0))).await;
     let (id, token) = tunnel(&env, svc).await;
     let clients: Vec<_> = (0..4).map(|_| start_client(&token, env.tls_port, 1)).collect();
@@ -381,7 +381,7 @@ async fn at_most_four_connections_of_a_tunnel_per_node() {
 #[tokio::test]
 async fn protocol_headers_from_visitors_are_dropped_and_relays_must_be_signed() {
     let env = setup().await;
-    env.edge.tunnels.set_secret(FLEET_TOKEN);
+    env.edge.use_fleet_token(FLEET_TOKEN);
     let svc = service(Arc::new(AtomicUsize::new(0))).await;
     let (id, token) = tunnel(&env, svc).await;
     let _client = start_client(&token, env.tls_port, 1);
@@ -413,7 +413,7 @@ async fn a_node_without_a_connection_relays_to_the_node_that_has_one() {
     env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2" })).unwrap();
     for (edge, name) in [(&a, "a"), (&b, "b")] {
         let _ = edge.node_name.set(name.into());
-        edge.tunnels.set_secret(FLEET_TOKEN);
+        edge.use_fleet_token(FLEET_TOKEN);
         edge.tunnels.addrs.lock().unwrap().insert("a".into(), ([127, 0, 0, 1], env.tls_port).into());
         edge.tunnels.addrs.lock().unwrap().insert("b".into(), ([127, 0, 0, 1], b_tls_port).into());
         tokio::spawn(edge.clone().announce_tunnels());
@@ -493,7 +493,7 @@ async fn tunnels_and_records_have_one_owner() {
     assert!(env.store.delete_tunnel_async(&own.id).await.is_err());
     // a zone that changes hands keeps no route to the former owner's network
     env.store.set_zone_owner_async(&theirs, Some("u2".into()), true).await.unwrap();
-    env.edge.tunnels.set_secret(FLEET_TOKEN);
+    env.edge.use_fleet_token(FLEET_TOKEN);
     let r = get(&env, "app.users.example.net", "/").await;
     assert_eq!(r.status, 530, "{}", r.body);
 }

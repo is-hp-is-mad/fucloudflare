@@ -59,7 +59,7 @@ impl WarpUpstream {
                 h2,
                 block_private_ips: false,
                 block_fleet: false,
-                relay: None,
+                relay: Vec::new(),
             },
             base_path,
         })

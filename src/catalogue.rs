@@ -52,9 +52,9 @@ pub static INTERNAL: &[Internal] = &[
     },
     Internal { method: "GET", path: "/replication/state", reason: "between nodes, with the fleet token (\"Between nodes\")" },
     Internal { method: "POST", path: "/replication/report", reason: "between nodes, with the fleet token (\"Between nodes\")" },
-    Internal { method: "GET", path: "/replication/sync", reason: "between nodes, with the fleet token (\"Between nodes\")" },
-    Internal { method: "POST", path: "/replication/sync", reason: "between nodes, with the fleet token (\"Between nodes\")" },
-    Internal { method: "GET", path: "/replication/whoami", reason: "between nodes, with the fleet token (\"Between nodes\")" },
+    Internal { method: "GET", path: "/replication/sync", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
+    Internal { method: "POST", path: "/replication/sync", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
+    Internal { method: "GET", path: "/replication/whoami", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
 ];
 
 macro_rules! routes {
@@ -473,6 +473,9 @@ routes! {
         POST "/fleet/{node}/detect/apply" "Take fields a node detected about itself (colo, ipv4, ipv6, continents, dc) into its record";
         GET "/fleet/airports" "Look up an airport by IATA code (?code=) or the nearest ones to a point (?lat=&lon=)";
         POST "/fleet/locate" "Where an address is: place, nearest airport, suggested colo, dc and continents";
+        GET "/fleet/security" "The fleet's security settings: strict relays and revoked accelerate credentials";
+        PUT "/fleet/security" "Change the fleet's security settings";
+        PATCH "/fleet/security" "Change the fleet's security settings";
         GET "/nodes" "List the configured nodes";
         POST "/nodes" "Add a node";
         GET "/nodes/{node_id}" "One configured node";

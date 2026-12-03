@@ -122,6 +122,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/fleet/{node}/detect/apply", post(fleet_detect_apply))
         .route("/fleet/airports", get(fleet_airports))
         .route("/fleet/locate", post(fleet_locate))
+        .route("/fleet/security", get(get_fleet_security).put(put_fleet_security).patch(put_fleet_security))
         .route("/user", get(user_details))
         .route("/user/tokens", get(list_tokens).post(create_token))
         .route("/user/tokens/verify", get(verify_token))
@@ -639,6 +640,25 @@ pub(crate) fn permitted(role: Role, method: &axum::http::Method, path: &str) -> 
     }
 }
 
+/// What an accelerate node calls on its peers (crate::sync::PeerSync), and so
+/// all that its credential opens: its sync, the address its peers see, the
+/// binary of a release, and (`--auto-register`) its own node record. The
+/// handlers keep it to its own name.
+fn accelerate_may(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    let one_segment = |prefix: &str| path.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
+    match *method {
+        Method::GET => {
+            path == "/replication/sync"
+                || path == "/replication/whoami"
+                || path.strip_prefix("/releases/").and_then(|rest| rest.strip_suffix("/binary")).is_some_and(|sha| !sha.is_empty() && !sha.contains('/'))
+        }
+        Method::POST => path == "/replication/sync" || path == "/nodes",
+        Method::PATCH => one_segment("/nodes/"),
+        _ => false,
+    }
+}
+
 /// Who is asking: the API token (the fleet's own tooling), or somebody
 /// signed in to the panel.
 async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
@@ -650,6 +670,10 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
         let presented = text(header::AUTHORIZATION.as_str()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
         let who = match presented {
             Some(t) if ct_eq(t.as_bytes(), st.token.as_bytes()) => Ok(Some(Principal::system())),
+            // an accelerate node's credential (crate::fleetkey), unless its name was revoked
+            Some(t) if t.starts_with(crate::fleetkey::PREFIX) => Ok(crate::fleetkey::verify(&st.token, t)
+                .filter(|node| !st.store.snapshot().fleet_security.is_revoked(node))
+                .map(Principal::accelerate)),
             Some(t) if t.starts_with("fucf_s_") => Ok(st.accounts.session(t)),
             // a user's API token, Cloudflare style
             Some(t) => st.accounts.token(t, from.ip.parse().ok()).transpose(),
@@ -686,6 +710,8 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
         // the key opens what its owner may do, but not the owner's credentials
         Via::ApiKey => !(path == "/account" || path.starts_with("/account/") || path.starts_with("/replication")),
         Via::Session | Via::System => true,
+        // an accelerate node: what it calls of its peers, and nothing else
+        Via::Accelerate => accelerate_may(req.method(), path),
         // an agent's grant: the MCP endpoint and the requests its tool calls
         // make, as its owner, but never the owner's sign-in, credentials or users
         Via::Agent => {
@@ -4317,12 +4343,27 @@ fn record_peer_query(st: &ApiState, q: &HashMap<String, String>) {
 
 /// `GET /replication/whoami`: the address this request came from, as this
 /// node sees it. Nodes behind NAT learn their public addresses so (see
-/// crate::detect); only for the fleet token.
+/// crate::detect); only for the fleet token and accelerate credentials.
 async fn replication_whoami(axum::Extension(who): Who, axum::Extension(from): Caller) -> ApiResult {
-    if who.via != Via::System {
+    if !matches!(who.via, Via::System | Via::Accelerate) {
         return Err(ApiError(StatusCode::FORBIDDEN, 9109, "only the fleet's token may ask this".into()));
     }
     ok(json!({ "ip": from.ip.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical()) }))
+}
+
+/// The fleet's security settings (crate::fleetkey::FleetSecurity).
+async fn get_fleet_security(State(st): St) -> ApiResult {
+    ok(st.store.fleet_security().view())
+}
+
+/// Change them: the fields given.
+async fn put_fleet_security(State(st): St, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let patch: Value = body(&bytes)?;
+    let next = st.store.set_fleet_security_async(move |cur| cur.patched(&patch).map_err(StoreError::Invalid)).await?;
+    ok(next.view())
 }
 
 /// Legacy state endpoint (compat for older tools/replicas).
@@ -4347,10 +4388,33 @@ fn caller_is_accelerate(headers: &axum::http::HeaderMap, role_hint: Option<&str>
         || role_hint.is_some_and(|s| s.eq_ignore_ascii_case("accelerate"))
 }
 
+/// What an accelerate credential is refused when it speaks for another node.
+fn not_its_node(node: &str) -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, 9109, format!("this credential is the accelerate node {node}'s: it speaks for no other node"))
+}
+
+/// What peers sync of the replicated storage besides the configuration and
+/// the accounts, for an accelerate credential: what an accelerate node serves.
+const ACCELERATE_DOMAINS: [&str; 2] = ["kv", "d1"];
+
 /// Incremental (or epoch-mismatch full-resync) peer sync pull endpoint.
-async fn replication_sync(State(st): St, headers: axum::http::HeaderMap, Query(q): Params) -> ApiResult {
+///
+/// An accelerate credential (crate::fleetkey) is its node: `node=` is that
+/// name or left out, the role recorded is `accelerate`, and the accounts
+/// are never sent. A caller with the fleet's token that says it is an
+/// accelerate node (`x-fucf-node-role` or `role=`, what nodes before the
+/// credential send) gets no accounts either, which takes nothing from it.
+async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axum::http::HeaderMap, Query(mut q): Params) -> ApiResult {
+    let bound = who.accelerate_node().map(str::to_string);
+    if let Some(node) = &bound {
+        if q.get("node").is_some_and(|n| !n.is_empty() && !n.eq_ignore_ascii_case(node)) {
+            return Err(not_its_node(node));
+        }
+        q.insert("node".into(), node.clone());
+        q.insert("role".into(), "accelerate".into());
+    }
     record_peer_query(&st, &q);
-    let is_accel_caller = caller_is_accelerate(&headers, q.get("role").map(|s| s.as_str()));
+    let is_accel_caller = bound.is_some() || caller_is_accelerate(&headers, q.get("role").map(|s| s.as_str()));
     let (release, commands) = match q.get("node").filter(|n| !n.is_empty()) {
         Some(node) if !st.role.is_accelerate() => (st.releases.directive(node), st.fleet.take_commands(node)),
         _ => (Value::Null, Vec::new()),
@@ -4390,6 +4454,9 @@ async fn replication_sync(State(st): St, headers: axum::http::HeaderMap, Query(q
         if let Ok(cursors) = serde_json::from_str::<HashMap<String, (String, u64)>>(dom_json) {
             for p in st.synced() {
                 if p.passive() && !cursors.contains_key(p.domain()) {
+                    continue;
+                }
+                if bound.is_some() && !ACCELERATE_DOMAINS.contains(&p.domain()) {
                     continue;
                 }
                 let (ep, since) = cursors.get(p.domain()).map(|(e, r)| (Some(e.clone()), *r)).unwrap_or((None, 0));
@@ -4474,12 +4541,19 @@ struct SyncPushBody {
 }
 
 /// Peer push-notify & telemetry absorption endpoint.
-async fn replication_sync_push(State(st): St, headers: axum::http::HeaderMap, bytes: Bytes) -> ApiResult {
+async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers: axum::http::HeaderMap, bytes: Bytes) -> ApiResult {
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
-    let req: SyncPushBody = body(&bytes)?;
-    if caller_is_accelerate(&headers, Some(req.role.as_str()))
+    let mut req: SyncPushBody = body(&bytes)?;
+    let bound = who.accelerate_node();
+    if let Some(node) = bound {
+        if !req.node.trim().is_empty() && !req.node.trim().eq_ignore_ascii_case(node) {
+            return Err(not_its_node(node));
+        }
+        (req.node, req.role) = (node.to_string(), "accelerate".into());
+    }
+    if (bound.is_some() || caller_is_accelerate(&headers, Some(req.role.as_str())))
         && (req.config.is_some() || req.accounts.is_some() || !req.domains.is_empty())
     {
         return Err(ApiError(
@@ -5100,8 +5174,63 @@ async fn delete_proxy_rule(State(st): St, Path(id): Path<String>) -> ApiResult {
     ok(json!({ "id": id }))
 }
 
-async fn create_node(State(st): St, bytes: Bytes) -> ApiResult {
-    ok(serde_json::to_value(st.store.save_node_async(None, body(&bytes)?).await?).unwrap_or_default())
+async fn create_node(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> ApiResult {
+    let mut node: Value = body(&bytes)?;
+    if let Some(me) = who.accelerate_node() {
+        accelerate_registers(&st, me, &mut node)?;
+    }
+    ok(serde_json::to_value(st.store.save_node_async(None, node).await?).unwrap_or_default())
+}
+
+/// What an accelerate node adds of itself with `--auto-register`
+/// (crate::detect::register): its own record, new, as an accelerate node
+/// waiting for the probes, with what it detected and nothing an
+/// administrator sets.
+fn accelerate_registers(st: &ApiState, me: &str, node: &mut Value) -> Result<(), ApiError> {
+    const MAY: [&str; 10] = ["name", "dc", "enabled", "auto_registered", "awaiting_probe", "ipv4", "ipv6", "colo", "continents", "role"];
+    let refused = |why: &str| ApiError(StatusCode::FORBIDDEN, 9109, format!("an accelerate credential {why}"));
+    let obj = node.as_object_mut().ok_or_else(|| bad("the body must be a JSON object"))?;
+    if let Some(key) = obj.keys().find(|k| !MAY.contains(&k.as_str())) {
+        return Err(refused(&format!("does not set '{key}' of a node")));
+    }
+    if !obj.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(me)) {
+        return Err(not_its_node(me));
+    }
+    if obj.get("role").is_some_and(|r| r != "accelerate") {
+        return Err(refused("adds only an accelerate node"));
+    }
+    if obj.get("auto_registered") != Some(&json!(true)) || obj.get("awaiting_probe") != Some(&json!(true)) {
+        return Err(refused("adds only a node that registered itself and waits for the probes"));
+    }
+    if st.store.list_nodes().iter().any(|n| n.name.eq_ignore_ascii_case(me)) {
+        return Err(refused("adds its node once: fill in its empty fields instead"));
+    }
+    obj.insert("name".into(), json!(me));
+    obj.insert("role".into(), json!("accelerate"));
+    Ok(())
+}
+
+/// What an accelerate node fills in of its own record: colo and, on a
+/// record it made itself, its addresses, where they are empty.
+fn accelerate_fills(st: &ApiState, me: &str, id: &str, patch: &Value) -> Result<(), ApiError> {
+    let refused = |why: String| ApiError(StatusCode::FORBIDDEN, 9109, format!("an accelerate credential {why}"));
+    let node = st.store.list_nodes().into_iter().find(|n| n.id == id).ok_or(StoreError::NotFound)?;
+    if !node.name.eq_ignore_ascii_case(me) {
+        return Err(not_its_node(me));
+    }
+    let obj = patch.as_object().ok_or_else(|| bad("the body must be a JSON object"))?;
+    for key in obj.keys() {
+        let empty = match key.as_str() {
+            "colo" => node.colo.is_none(),
+            "ipv4" => node.auto_registered && node.ipv4.is_none(),
+            "ipv6" => node.auto_registered && node.ipv6.is_none(),
+            _ => return Err(refused(format!("does not set '{key}' of a node"))),
+        };
+        if !empty {
+            return Err(refused(format!("fills in '{key}' only while it is empty")));
+        }
+    }
+    Ok(())
 }
 
 async fn get_node(State(st): St, Path(id): Path<String>) -> ApiResult {
@@ -5109,8 +5238,12 @@ async fn get_node(State(st): St, Path(id): Path<String>) -> ApiResult {
     ok(serde_json::to_value(node).unwrap_or_default())
 }
 
-async fn update_node(State(st): St, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
-    ok(serde_json::to_value(st.store.save_node_async(Some(&id), body(&bytes)?).await?).unwrap_or_default())
+async fn update_node(State(st): St, axum::Extension(who): Who, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
+    let patch: Value = body(&bytes)?;
+    if let Some(me) = who.accelerate_node() {
+        accelerate_fills(&st, me, &id, &patch)?;
+    }
+    ok(serde_json::to_value(st.store.save_node_async(Some(&id), patch).await?).unwrap_or_default())
 }
 
 async fn delete_node(State(st): St, Path(id): Path<String>) -> ApiResult {
@@ -6433,6 +6566,116 @@ pub(crate) mod tests {
         ).await;
         assert_eq!(sc, StatusCode::FORBIDDEN);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An accelerate node started with its credential (crate::fleetkey), not
+    /// the fleet's token: it syncs as the one node the credential names and
+    /// reaches nothing else of the API, whatever role it says it has.
+    #[tokio::test]
+    async fn an_accelerate_credential_syncs_as_its_own_node_and_reaches_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-acc-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        st.store.create_zone("example.com").unwrap();
+        let mut app = router(st.clone());
+        let cred = crate::fleetkey::issue("test-token", "tyo1").unwrap();
+        let bearer = format!("Bearer {cred}");
+        let get = |uri: &str| (uri.to_string(), vec![("authorization", bearer.as_str())]);
+
+        // its sync: the configuration, never the accounts, even when it says it is a peer
+        let (uri, h) = get("/client/v4/replication/sync?since=0&since_accounts=0&node=tyo1&role=peer&version=x&domains=%7B%7D");
+        let (sc, _, b) = call_raw(&mut app, "GET", &uri, h, vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert!(v["result"]["accounts"].is_null(), "no accounts for an accelerate credential");
+        assert!(!v["result"]["config"].is_null(), "the configuration it serves");
+        let domains: Vec<&str> = v["result"]["domains"].as_array().unwrap().iter().filter_map(|d| d["domain"].as_str()).collect();
+        assert!(!domains.contains(&"reports"), "{domains:?}");
+        assert_eq!(st.fleet.role("tyo1"), "accelerate", "recorded as what the credential says, not as it claims");
+        // without a name it is its own; another name is refused
+        let (uri, h) = get("/client/v4/replication/sync?since=0&since_accounts=0");
+        assert_eq!(call_raw(&mut app, "GET", &uri, h, vec![]).await.0, StatusCode::OK);
+        let (uri, h) = get("/client/v4/replication/sync?since=0&since_accounts=0&node=au&version=x");
+        assert_eq!(call_raw(&mut app, "GET", &uri, h, vec![]).await.0, StatusCode::FORBIDDEN, "another node's directives are not its");
+        // what an accelerate node asks besides: its address, a release's binary (none here)
+        let (uri, h) = get("/client/v4/replication/whoami");
+        assert_eq!(call_raw(&mut app, "GET", &uri, h, vec![]).await.0, StatusCode::OK);
+        let (uri, h) = get(&format!("/client/v4/releases/{}/binary", "0".repeat(64)));
+        assert_eq!(call_raw(&mut app, "GET", &uri, h, vec![]).await.0, StatusCode::NOT_FOUND);
+        // nothing of the rest of the API
+        for uri in ["/client/v4/zones", "/client/v4/users", "/client/v4/backup", "/client/v4/system", "/client/v4/nodes", "/client/v4/replication/state", "/client/v4/fleet/security"] {
+            let (uri, h) = get(uri);
+            let (sc, _, b) = call_raw(&mut app, "GET", &uri, h, vec![]).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{uri}: {}", String::from_utf8_lossy(&b));
+        }
+        let mut h = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
+        let (sc, _, _) = call_raw(&mut app, "POST", "/client/v4/zones", h.clone(), br#"{"name":"evil.example"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+        // it pushes no state, and its reports are its own
+        let push = serde_json::to_vec(&json!({ "node": "tyo1", "role": "peer", "config": st.store.export_since_async(0, None).await.unwrap() })).unwrap();
+        assert_eq!(call_raw(&mut app, "POST", "/client/v4/replication/sync", h.clone(), push).await.0, StatusCode::FORBIDDEN);
+        let push = serde_json::to_vec(&json!({ "node": "au", "role": "accelerate", "telemetry": { "boot": "b", "seq": 0 } })).unwrap();
+        assert_eq!(call_raw(&mut app, "POST", "/client/v4/replication/sync", h.clone(), push).await.0, StatusCode::FORBIDDEN, "not as another node");
+        let push = serde_json::to_vec(&json!({ "node": "tyo1", "role": "peer", "telemetry": { "boot": "b", "seq": 0 } })).unwrap();
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/replication/sync", h.clone(), push).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(st.fleet.role("tyo1"), "accelerate");
+        // a credential the fleet's token did not make, or made for another name, opens nothing
+        let forged = crate::fleetkey::issue("another-fleet", "tyo1").unwrap();
+        let renamed = cred.replacen("tyo1", "tyo2", 1);
+        for c in [forged, renamed] {
+            let auth = format!("Bearer {c}");
+            let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/replication/sync?since=0", vec![("authorization", auth.as_str())], vec![]).await;
+            assert_eq!(sc, StatusCode::UNAUTHORIZED);
+        }
+        // the fleet's token can revoke it
+        h[0] = ("authorization", "Bearer test-token");
+        let (sc, _, b) = call_raw(&mut app, "PUT", "/client/v4/fleet/security", h.clone(), br#"{"revoked_accelerate":["tyo1"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let (uri, h2) = get("/client/v4/replication/sync?since=0&since_accounts=0");
+        assert_eq!(call_raw(&mut app, "GET", &uri, h2, vec![]).await.0, StatusCode::UNAUTHORIZED, "revoked");
+        let other = format!("Bearer {}", crate::fleetkey::issue("test-token", "tyo2").unwrap());
+        let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/replication/sync?since=0", vec![("authorization", other.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "the other nodes' credentials still work");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `--auto-register` on an accelerate node with a credential: it may add
+    /// its own record, as an accelerate node, and fill in the empty fields
+    /// of that record only.
+    #[tokio::test]
+    async fn an_accelerate_credential_registers_only_its_own_node() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-acc-reg-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let bearer = format!("Bearer {}", crate::fleetkey::issue("test-token", "tyo1").unwrap());
+        let h = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
+        let other = st.store.save_node(None, json!({ "name": "au", "ipv4": "192.0.2.1" })).unwrap();
+        // not another name, not a peer, nothing an administrator sets
+        for body in [
+            json!({ "name": "tyo2", "enabled": true, "auto_registered": true, "awaiting_probe": true }),
+            json!({ "name": "tyo1", "role": "peer", "auto_registered": true, "awaiting_probe": true }),
+            json!({ "name": "tyo1", "accel_hosts": ["*"], "auto_registered": true, "awaiting_probe": true }),
+            json!({ "name": "tyo1", "auto_registered": true, "awaiting_probe": false }),
+        ] {
+            let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/nodes", h.clone(), serde_json::to_vec(&body).unwrap()).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{body}: {}", String::from_utf8_lossy(&b));
+        }
+        let body = json!({ "name": "tyo1", "dc": 1, "enabled": true, "auto_registered": true, "awaiting_probe": true, "ipv4": "192.0.2.9", "colo": "NRT", "continents": ["AS"], "role": "accelerate" });
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/nodes", h.clone(), serde_json::to_vec(&body).unwrap()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let mine = st.store.list_nodes().into_iter().find(|n| n.name == "tyo1").unwrap();
+        assert_eq!(mine.role, "accelerate");
+        // once there, not again
+        assert_eq!(call_raw(&mut app, "POST", "/client/v4/nodes", h.clone(), serde_json::to_vec(&body).unwrap()).await.0, StatusCode::FORBIDDEN);
+        // its own empty fields; not a field that is set, not another node's
+        let (sc, _, b) = call_raw(&mut app, "PATCH", &format!("/client/v4/nodes/{}", mine.id), h.clone(), br#"{"ipv6":"2001:db8::9"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(call_raw(&mut app, "PATCH", &format!("/client/v4/nodes/{}", mine.id), h.clone(), br#"{"ipv4":"198.51.100.1"}"#.to_vec()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call_raw(&mut app, "PATCH", &format!("/client/v4/nodes/{}", mine.id), h.clone(), br#"{"enabled":false}"#.to_vec()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call_raw(&mut app, "PATCH", &format!("/client/v4/nodes/{}", other.id), h.clone(), br#"{"ipv6":"2001:db8::1"}"#.to_vec()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call_raw(&mut app, "DELETE", &format!("/client/v4/nodes/{}", other.id), h.clone(), vec![]).await.0, StatusCode::FORBIDDEN);
         let _ = std::fs::remove_dir_all(dir);
     }
 
