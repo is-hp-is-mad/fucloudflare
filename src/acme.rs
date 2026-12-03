@@ -373,7 +373,11 @@ impl Acme {
     async fn issue(&self, pack: &CertificatePack) -> Result<(String, String), String> {
         let zone = self.edge.store.get_zone(&pack.meta.zone_id).map_err(|_| "its zone no longer exists")?;
         let (method, zone_kind) = (pack.validation_method.clone(), zone.kind);
-        self.issue_fleet(&pack.meta.id, &pack.hosts, false, move |host, wildcard| (challenge_kind(&method, wildcard, &zone_kind), host.to_string())).await
+        // a user's zone proves its names afresh: the fleet's one CA account
+        // remembers validations an earlier zone of that name (another user's,
+        // since deleted) made, which would hand its certificate to this one
+        let fresh = zone.owner.is_some();
+        self.issue_fleet(&pack.meta.id, &pack.hosts, fresh, move |host, wildcard| (challenge_kind(&method, wildcard, &zone_kind), host.to_string())).await
     }
 
     /// Obtain a certificate for `hosts`, the challenges answered by the whole
@@ -1276,6 +1280,29 @@ mod tests {
         // deleting a zone takes its packs along
         env.store.delete_zone(&env.partial).unwrap();
         assert_eq!(env.store.all_packs().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_users_zone_proves_its_names_afresh_whatever_the_ca_remembers() {
+        let env = setup().await;
+        let first = env.order(&env.full, json!({ "hosts": ["h.example.com"], "validation_method": "http" }));
+        env.acme.tick().await;
+        assert_eq!(env.pack(&first).status, "active");
+        // the zone goes, and somebody else makes one of that name: the CA
+        // would answer its order from the validation the first zone made
+        env.ca.remember.store(true, SeqCst);
+        env.store.delete_zone(&env.full).unwrap();
+        let theirs = env.store.create_zone_owned("example.com", "full", Some("u1".into()), false).unwrap();
+        let taken = env.order(&theirs.id, json!({ "hosts": ["h.example.com"], "validation_method": "http" }));
+        env.acme.tick().await;
+        let p = env.pack(&taken);
+        assert_eq!((p.status.as_str(), p.certificate.as_str()), ("failed", ""), "{}", p.error);
+        assert!(p.error.contains("remembered an earlier validation"), "{}", p.error);
+        // proven by this zone itself, it is issued
+        env.retry_now(&taken);
+        env.acme.tick().await;
+        assert_eq!(env.pack(&taken).status, "active", "{}", env.pack(&taken).error);
+        assert_eq!(env.ca.state.lock().unwrap().validated, ["http-01 h.example.com"], "the earlier validation withdrawn, this zone's own one stands");
     }
 
     #[tokio::test]
