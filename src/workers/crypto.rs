@@ -222,6 +222,8 @@ pub fn host_crypto_sign(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
         "HMAC" => {
             let hash = req.hash.as_deref().unwrap_or("SHA-256").to_ascii_uppercase();
             let halg = match hash.as_str() {
+                // what TOTP (RFC 6238) authenticators use
+                "SHA-1" => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
                 "SHA-256" => hmac::HMAC_SHA256,
                 "SHA-384" => hmac::HMAC_SHA384,
                 "SHA-512" => hmac::HMAC_SHA512,
@@ -277,6 +279,8 @@ pub fn host_crypto_verify(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
         "HMAC" => {
             let hash = req.hash.as_deref().unwrap_or("SHA-256").to_ascii_uppercase();
             let halg = match hash.as_str() {
+                // what TOTP (RFC 6238) authenticators use
+                "SHA-1" => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
                 "SHA-256" => hmac::HMAC_SHA256,
                 "SHA-384" => hmac::HMAC_SHA384,
                 "SHA-512" => hmac::HMAC_SHA512,

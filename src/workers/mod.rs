@@ -1143,6 +1143,11 @@ mod tests {
                         const hKey = await crypto.subtle.importKey("raw", enc.encode("secret"), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
                         const hSig = await crypto.subtle.sign("HMAC", hKey, bytes);
                         const hOk = await crypto.subtle.verify("HMAC", hKey, hSig, bytes);
+                        // RFC 6238's SHA-1 key at T=59: the counter 1
+                        const tKey = await crypto.subtle.importKey("raw", enc.encode("12345678901234567890"), { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+                        const tMac = new Uint8Array(await crypto.subtle.sign("HMAC", tKey, new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1])));
+                        const tOff = tMac[19] & 15;
+                        const totp = (((tMac[tOff] & 127) << 24) | (tMac[tOff + 1] << 16) | (tMac[tOff + 2] << 8) | tMac[tOff + 3]) % 100000000;
 
                         const ec = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
                         const eSig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, ec.privateKey, bytes);
@@ -1163,6 +1168,7 @@ mod tests {
                             d1UndefinedErr: undErr,
                             shaLen: sha.length,
                             hmacOk: hOk,
+                            totp,
                             ecdsaOk: eOk,
                             aesRoundTrip: pt,
                             uuidLen: uuid.length,
@@ -1206,6 +1212,7 @@ mod tests {
         assert_eq!(v["d1UndefinedErr"], true);
         assert_eq!(v["shaLen"], 32);
         assert_eq!(v["hmacOk"], true);
+        assert_eq!(v["totp"], 94287082, "RFC 6238 SHA-1 vector");
         assert_eq!(v["ecdsaOk"], true);
         assert_eq!(v["aesRoundTrip"], "hello-fucf");
         assert_eq!(v["uuidLen"], 36);
