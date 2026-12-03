@@ -6,7 +6,6 @@ use crate::items::{LocalProxyRule, ProxyUpstream};
 use bytes::Bytes;
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -254,8 +253,8 @@ pub async fn forward(
         .map(str::to_string)
         .unwrap_or_else(|| host.to_string());
 
-    let is_upgrade = req.version() == hyper::Version::HTTP_11 && req.headers().contains_key(header::UPGRADE);
-    let on_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut req));
+    let is_upgrade = super::websocket::is_upgrade(&req);
+    let on_upgrade = super::websocket::client_side(&mut req);
     let upgrade_proto = req.headers().get(header::UPGRADE).cloned().filter(|_| is_upgrade);
 
     let (parts, body) = req.into_parts();
@@ -366,16 +365,8 @@ pub async fn forward(
             return Err(EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, "unexpected protocol switch by upstream"));
         };
         let origin_side = hyper::upgrade::on(&mut resp);
-        tokio::spawn(async move {
-            if let (Ok(c), Ok(o)) = tokio::join!(client_side, origin_side) {
-                let _ = super::copy_bidirectional_idle(
-                    &mut TokioIo::new(c),
-                    &mut TokioIo::new(o),
-                    std::time::Duration::from_secs(300),
-                )
-                .await;
-            }
-        });
+        let ws = upgrade_proto.as_ref().is_some_and(|p| p.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        tokio::spawn(super::join_upgraded(client_side, origin_side, ws, edge.ws_opts(true)));
         let (mut rparts, _) = resp.into_parts();
         for name in &rule.strip_response_headers {
             if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
@@ -415,6 +406,7 @@ pub async fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper_util::rt::TokioIo;
     use crate::edge::cache::Cache;
     use crate::edge::waf::Waf;
     use crate::store::Store;

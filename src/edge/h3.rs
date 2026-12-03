@@ -15,6 +15,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 type RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+type SendStream = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+type RecvStream = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
 
 /// Request body fed from the QUIC receive stream.
 struct ChannelBody(mpsc::Receiver<Result<Bytes, BoxError>>);
@@ -35,6 +37,9 @@ pub fn endpoint(addr: SocketAddr, store: Arc<Store>) -> anyhow::Result<quinn::En
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams(200u32.into());
     transport.max_idle_timeout(Some(Duration::from_secs(60).try_into()?));
+    // a quiet connection (a WebSocket with nothing to say, a long poll) is not
+    // given up on: PINGs well inside the idle limit, also through NATs
+    transport.keep_alive_interval(Some(Duration::from_secs(20)));
     // Visitors are often on long, lossy paths: BBR keeps its rate under random
     // loss where the default (loss-based) controller collapses, and larger
     // windows let a high-latency connection fill its bandwidth.
@@ -98,15 +103,29 @@ async fn serve_request(
 ) -> Result<(), BoxError> {
     // QUIC is always TLS 1.3, and has no handshake without a server name to speak of
     req.extensions_mut().insert(super::TlsInfo { version: "TLSv1.3", sni: true, kex: String::new(), ja4: String::new(), client_cert_verified });
-    if req.method() == hyper::Method::CONNECT
-        && req
-            .extensions()
-            .get::<h3::ext::Protocol>()
-            .is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"))
-    {
-        return serve_h3_websocket(edge, peer, port, is_proxy, req, stream).await;
+    // a WebSocket (RFC 9220): what the visitor sends goes through a pipe whose
+    // other end takes the way of any upgrade (see crate::edge::websocket)
+    let websocket = req.method() == hyper::Method::CONNECT
+        && req.extensions().get::<h3::ext::Protocol>().is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"));
+    let mut pipe = None;
+    if websocket {
+        let (edge_end, stream_end) = tokio::io::duplex(64 * 1024);
+        req.extensions_mut().insert(hyper::ext::Protocol::from_static("websocket"));
+        req.extensions_mut().insert(super::websocket::H3Side(Arc::new(std::sync::Mutex::new(Some(edge_end)))));
+        pipe = Some(stream_end);
     }
     let (mut send, mut recv) = stream.split();
+    if let Some(pipe) = pipe {
+        let mut req = req.map(|_| super::full(Bytes::new()));
+        req.extensions_mut().insert(super::proxy::ListenerInfo { port, is_proxy, is_front: false });
+        let resp = respond(edge, peer, true, req).await;
+        if resp.status() == hyper::StatusCode::OK {
+            let (parts, _) = resp.into_parts();
+            send.send_response(Response::from_parts(parts, ())).await?;
+            return pump_websocket(send, recv, pipe).await;
+        }
+        return send_answer(send, resp).await;
+    }
     let (tx, rx) = mpsc::channel(8);
     tokio::spawn(async move {
         loop {
@@ -125,7 +144,10 @@ async fn serve_request(
     let mut req = req.map(|_| body);
     req.extensions_mut().insert(super::proxy::ListenerInfo { port, is_proxy, is_front: false });
     let resp = respond(edge, peer, true, req).await;
+    send_answer(send, resp).await
+}
 
+async fn send_answer(mut send: SendStream, resp: Response<Body>) -> Result<(), BoxError> {
     let (parts, mut body) = resp.into_parts();
     send.send_response(Response::from_parts(parts, ())).await?;
     while let Some(frame) = body.frame().await {
@@ -142,57 +164,39 @@ async fn serve_request(
     Ok(())
 }
 
-async fn serve_h3_websocket(
-    edge: Arc<Edge>,
-    peer: SocketAddr,
-    port: u16,
-    is_proxy: bool,
-    req: Request<()>,
-    stream: RequestStream,
-) -> Result<(), BoxError> {
+/// Between a WebSocket's HTTP/3 stream and the pipe the relay has the other
+/// end of: until the relay is done (the visitor may have finished sending first).
+async fn pump_websocket(mut send: SendStream, mut recv: RecvStream, pipe: tokio::io::DuplexStream) -> Result<(), BoxError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut send, mut recv) = stream.split();
-    let listener = super::proxy::ListenerInfo { port, is_proxy, is_front: false };
-    let (parts, _) = req.into_parts();
-    let (ws_headers, origin_ws) = match super::open_upstream_websocket(&edge, peer.ip(), true, Some(&listener), &parts).await {
-        Ok(res) => res,
-        Err(e) => {
-            let mut resp = Response::new(());
-            *resp.status_mut() = hyper::StatusCode::from_u16(e.status).unwrap_or(hyper::StatusCode::BAD_GATEWAY);
-            send.send_response(resp).await?;
-            send.finish().await?;
-            return Ok(());
-        }
-    };
-    let mut ok_resp = Response::new(());
-    *ok_resp.status_mut() = hyper::StatusCode::OK;
-    if let Some(proto) = ws_headers.get("sec-websocket-protocol") {
-        ok_resp.headers_mut().insert("sec-websocket-protocol", proto.clone());
-    }
-    send.send_response(ok_resp).await?;
-
-    let (mut o_read, mut o_write) = tokio::io::split(hyper_util::rt::TokioIo::new(origin_ws));
-    let idle = Duration::from_secs(300);
-    let c2o = async {
-        while let Ok(Some(mut buf)) = tokio::time::timeout(idle, recv.recv_data()).await? {
+    let (mut from_relay, mut to_relay) = tokio::io::split(pipe);
+    let up = async move {
+        while let Ok(Some(mut buf)) = recv.recv_data().await {
             let chunk = buf.copy_to_bytes(buf.remaining());
-            o_write.write_all(&chunk).await?;
-        }
-        let _ = o_write.shutdown().await;
-        Ok::<_, BoxError>(())
-    };
-    let o2c = async {
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            let n = tokio::time::timeout(idle, o_read.read(&mut buf)).await??;
-            if n == 0 {
+            if to_relay.write_all(&chunk).await.is_err() {
                 break;
             }
-            send.send_data(Bytes::copy_from_slice(&buf[..n])).await?;
+        }
+        let _ = to_relay.shutdown().await;
+        // the visitor finished: the rest of the answer still comes
+        std::future::pending::<()>().await;
+    };
+    let down = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match from_relay.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if send.send_data(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                        break;
+                    }
+                }
+            }
         }
         let _ = send.finish().await;
-        Ok::<_, BoxError>(())
     };
-    let _ = tokio::join!(c2o, o2c);
+    tokio::select! {
+        _ = up => {}
+        _ = down => {}
+    }
     Ok(())
 }

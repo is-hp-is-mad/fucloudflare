@@ -3855,3 +3855,5 @@ mod tunnel;
 /// Origins inside the fleet (NODE records) and zones whose origins may not
 /// be private (crate::store::Zone::restricted_origins).
 mod node_origin;
+/// WebSockets over HTTP/1.1, HTTP/2 and HTTP/3 (crate::edge::websocket).
+mod websocket;

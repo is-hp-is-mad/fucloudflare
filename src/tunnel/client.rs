@@ -363,7 +363,13 @@ async fn answer(shared: &Shared, mut req: Request<Incoming>) -> Response<Body> {
             Err(e) => return text(StatusCode::BAD_GATEWAY, &format!("the service did not answer: {e:?}")),
         };
         if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-            return text(StatusCode::BAD_GATEWAY, &format!("the service refused the WebSocket ({})", resp.status()));
+            if resp.status().is_success() {
+                return text(StatusCode::BAD_GATEWAY, &format!("the service refused the WebSocket ({})", resp.status()));
+            }
+            // its own refusal (401, 404...): the visitor gets that, not a 502
+            let (mut parts, body) = resp.into_parts();
+            strip_hop_by_hop(&mut parts.headers);
+            return Response::from_parts(parts, body.map_err(Into::into).boxed());
         }
         let mut back = HeaderMap::new();
         for name in ["sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions"] {
@@ -374,7 +380,8 @@ async fn answer(shared: &Shared, mut req: Request<Incoming>) -> Response<Body> {
         let service_side = hyper::upgrade::on(&mut resp);
         tokio::spawn(async move {
             if let (Ok(a), Ok(b)) = tokio::join!(edge_side, service_side) {
-                let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b)).await;
+                // a service that goes away is told to the visitor with a Close frame
+                crate::edge::websocket::relay(TokioIo::new(a), TokioIo::new(b), Default::default()).await;
             }
         });
         let mut ok = Response::new(empty());

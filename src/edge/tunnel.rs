@@ -31,7 +31,7 @@ use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -509,7 +509,7 @@ impl Edge {
         };
         let grpc = req.headers().get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
         let target = origin.local_target(grpc);
-        let upgrade = req.headers().get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        let upgrade = super::websocket::is_websocket(req.headers());
         let visitor_side = upgrade.then(|| hyper::upgrade::on(&mut *req));
         let mut out = Request::new(full(Bytes::new()));
         *out.method_mut() = req.method().clone();
@@ -535,7 +535,7 @@ impl Edge {
         let (parts, body) = answer.into_parts();
         if let Some(visitor_side) = visitor_side.filter(|_| parts.status == StatusCode::SWITCHING_PROTOCOLS) {
             let origin_side = hyper::upgrade::on(Response::from_parts(parts.clone(), body));
-            tokio::spawn(splice(visitor_side, origin_side));
+            tokio::spawn(super::join_upgraded(super::websocket::ClientSide::Hyper(visitor_side), origin_side, true, self.ws_opts(false)));
             return Some(Response::from_parts(parts, full(Bytes::new())));
         }
         Some(Response::from_parts(parts, streaming(body)))
@@ -699,7 +699,7 @@ impl Edge {
             Some("http") => "http",
             _ => "https",
         };
-        let upgrade = req.headers().get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        let upgrade = super::websocket::is_websocket(req.headers());
         let visitor_side = upgrade.then(|| hyper::upgrade::on(&mut *req));
         let mut out = Request::new(full(Bytes::new()));
         *out.method_mut() = if upgrade { Method::CONNECT } else { req.method().clone() };
@@ -731,12 +731,12 @@ impl Edge {
         let (mut parts, body) = answer.into_parts();
         if let Some(visitor_side) = visitor_side {
             if parts.status != StatusCode::OK {
-                let mut resp = Response::new(full(Bytes::new()));
-                *resp.status_mut() = StatusCode::BAD_GATEWAY;
-                return Some(resp);
+                // the service's own refusal (401, 404...), as the tunnel client passed it on
+                strip_hop_by_hop(&mut parts.headers);
+                return Some(Response::from_parts(parts, streaming(body)));
             }
             let tunnel_side = hyper::upgrade::on(Response::from_parts(parts.clone(), body));
-            tokio::spawn(splice(visitor_side, tunnel_side));
+            tokio::spawn(super::join_upgraded(super::websocket::ClientSide::Hyper(visitor_side), tunnel_side, true, self.ws_opts(false)));
             parts.status = StatusCode::SWITCHING_PROTOCOLS;
             parts.headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
             parts.headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
@@ -854,7 +854,12 @@ impl Edge {
         req.extensions_mut().insert(hyper::ext::Protocol::from_static("websocket"));
         let mut resp = self.through_tunnel(tunnel, fallback, req).await?;
         if resp.status() != StatusCode::OK && resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-            return Err(EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, format!("the tunnel's service refused the WebSocket ({})", resp.status())));
+            if resp.status().is_success() {
+                return Err(EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, format!("the tunnel's service refused the WebSocket ({})", resp.status())));
+            }
+            // the service's own refusal (401, 404...): the visitor gets it as it is
+            strip_hop_by_hop(resp.headers_mut());
+            return Ok(resp);
         }
         *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
         resp.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
@@ -920,13 +925,6 @@ async fn push_config(sender: &hyper::client::conn::http2::SendRequest<Body>, tun
     match answer.status() {
         StatusCode::OK | StatusCode::NO_CONTENT => Ok(json),
         other => Err(format!("answered {other}")),
-    }
-}
-
-/// Copy between two upgraded streams until either side ends or both are quiet for 5 minutes.
-async fn splice(a: hyper::upgrade::OnUpgrade, b: hyper::upgrade::OnUpgrade) {
-    if let (Ok(a), Ok(b)) = tokio::join!(a, b) {
-        let _ = super::copy_bidirectional_idle(&mut TokioIo::new(a), &mut TokioIo::new(b), Duration::from_secs(300)).await;
     }
 }
 

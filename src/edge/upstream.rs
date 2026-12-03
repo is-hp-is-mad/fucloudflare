@@ -263,6 +263,7 @@ impl tower_service::Service<Uri> for Connector {
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
             let _ = tcp.set_nodelay(true);
+            super::websocket::tcp_keepalive(&tcp);
             let stream = match tls {
                 None => Stream::Plain(tcp),
                 Some((connector, name)) => {
