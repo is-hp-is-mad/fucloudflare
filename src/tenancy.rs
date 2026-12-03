@@ -135,7 +135,7 @@ pub fn admins_only(reads: bool, path: &str) -> bool {
     if reads || zone_of(path).is_some() {
         return false;
     }
-    matches!(crate::tokens::need(path), Need::Account(area) if !matches!(area, Area::Tunnels | Area::WorkersScripts | Area::WorkersKv | Area::D1))
+    matches!(crate::tokens::need(path), Need::Account(area) if !matches!(area, Area::Tunnels | Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::EmailAddresses))
 }
 
 /// Is this a write to a zone's e-mail rules or Worker routes, whose body

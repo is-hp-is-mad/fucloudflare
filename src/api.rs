@@ -100,6 +100,8 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/mcp/authorize", get(crate::mcp_auth::authorize_page))
         .route("/mcp/authorize.js", get(crate::mcp_auth::authorize_js))
         .route("/mcp/token", post(crate::mcp_auth::token))
+        // the link in the mail that verifies a forwarding destination (crate::mail_addresses)
+        .route("/email/verify", get(email_verify_page).post(email_verify))
         .layer(middleware::from_fn(client_of));
     let v4 = Router::new()
         .route("/account", get(account))
@@ -258,7 +260,13 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/signed_urls", get(get_signed_urls).patch(patch_signed_urls))
         .route("/zones/{zone_id}/signed_urls/keys", get(list_signing_keys).post(create_signing_key))
         .route("/zones/{zone_id}/signed_urls/keys/{key_id}", get(get_signing_key).patch(patch_signing_key).delete(delete_signing_key))
-        .merge(crud::<EmailRule>("/zones/{zone_id}/email/rules"))
+        .route("/zones/{zone_id}/email/rules", get(list_items::<EmailRule>).post(create_email_rule))
+        .route(
+            "/zones/{zone_id}/email/rules/{item_id}",
+            get(get_item::<EmailRule>).put(put_email_rule).patch(patch_email_rule).delete(delete_item::<EmailRule>),
+        )
+        .route("/email/routing/addresses", get(list_email_addresses).post(create_email_address))
+        .route("/email/routing/addresses/{id}", get(get_email_address).patch(patch_email_address).delete(delete_email_address))
         .route("/zones/{zone_id}/rulesets", get(list_rulesets).post(create_ruleset))
         .route("/zones/{zone_id}/rulesets/phases/{phase}/entrypoint", get(get_entrypoint).put(put_entrypoint))
         .route("/zones/{zone_id}/rulesets/{ruleset_id}", get(get_ruleset).put(put_ruleset).delete(delete_ruleset))
@@ -321,7 +329,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .layer(middleware::from_fn(security_headers))
         .with_state(state);
     // Cloudflare's account-level paths (`/accounts/{id}/workers/...`, `.../storage/kv/...`,
-    // `.../d1/...`, `.../tokens`, `.../rules/lists`, `.../challenges/widgets`) are the same as the ones here without the account
+    // `.../d1/...`, `.../tokens`, `.../rules/lists`, `.../challenges/widgets`, `.../email/routing/addresses`) are the same as the ones here without the account
     let inner = app.clone();
     let by_account = axum::routing::any(move |req: Request| {
         let mut inner = inner.clone();
@@ -421,6 +429,8 @@ pub(crate) fn account_path(mut req: Request) -> Result<Request, ApiError> {
     } else if under("analytics_engine") {
         format!("/{rest}")
     } else if under("cfd_tunnel") {
+        format!("/{rest}")
+    } else if under("email/routing/addresses") {
         format!("/{rest}")
     } else {
         return Err(ApiError(StatusCode::NOT_FOUND, 7000, "No route for that URI".into()));
@@ -2406,6 +2416,168 @@ async fn patch_item<T: Item>(State(st): St, Path((zone_id, id)): Path<(String, S
 async fn delete_item<T: Item>(State(st): St, Path((zone_id, id)): Path<(String, String)>) -> ApiResult {
     st.store.delete_item_async::<T>(&zone_id, &id).await?;
     ok(json!({ "id": id }))
+}
+
+// ------------------------------------------- forwarding destinations ----
+
+/// Whose addresses a caller has (crate::mail_addresses): the administrators'
+/// (`None`) or the user's own.
+fn address_owner(who: &Principal) -> Result<Option<String>, ApiError> {
+    Ok(crate::tenancy::Reach::of(who).maker().map_err(|_| bad("only a user has destination addresses"))?)
+}
+
+fn own_email_address(st: &ApiState, who: &Principal, id: &str) -> Result<crate::mail_addresses::EmailAddress, ApiError> {
+    st.store.get_email_address(id).filter(|a| crate::tenancy::Reach::of(who).sees(a.owner.as_deref())).ok_or_else(|| StoreError::NotFound.into())
+}
+
+async fn list_email_addresses(State(st): St, axum::Extension(who): Who, Query(q): Params) -> ApiResult {
+    let reach = crate::tenancy::Reach::of(&who);
+    let mut all: Vec<_> = st.store.list_email_addresses().into_iter().filter(|a| reach.sees(a.owner.as_deref())).collect();
+    all.sort_by(|a, b| a.created.cmp(&b.created));
+    paginated(all.iter().map(|a| a.public()).collect(), &q, 50)
+}
+
+async fn get_email_address(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    ok(own_email_address(&st, &who, &id)?.public())
+}
+
+/// `{"email": ...}`: the address, and a mail with the link that verifies
+/// it (again, for a pending one, if the last went out a while ago). An
+/// administrator may add `"verified": true` instead, and no mail goes.
+async fn create_email_address(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> ApiResult {
+    let request: Value = body(&bytes)?;
+    let email = request.get("email").and_then(Value::as_str).ok_or_else(|| bad("'email' is required"))?.to_string();
+    let verified = match request.get("verified") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) if who.role == Role::Admin => true,
+        Some(Value::Bool(true)) => return Err(bad("only administrators set an address verified: the link in the mail does")),
+        Some(_) => return Err(bad("'verified' is true or false")),
+    };
+    let owner = address_owner(&who)?;
+    let (address, sent) = request_destination(&st, owner, &email, verified).await?;
+    let mut v = address.public();
+    v["verification"] = sent;
+    ok(v)
+}
+
+/// Add an address of `owner` and, when it needs one, send the link: what
+/// became of the mail, for the answer (`null` when none was due).
+async fn request_destination(st: &ApiState, owner: Option<String>, email: &str, verified: bool) -> Result<(crate::mail_addresses::EmailAddress, Value), ApiError> {
+    let now = chrono::Utc::now().timestamp();
+    let (address, token) = st.store.request_email_address_async(owner.clone(), email.to_string(), verified, now).await?;
+    let Some(token) = token else {
+        let state = if address.is_verified() { Value::Null } else { json!({ "sent": false, "reason": "a link went out a few minutes ago: ask again later for another" }) };
+        return Ok((address, state));
+    };
+    let id = address.id.clone();
+    let failed = |why: String| {
+        let id = id.clone();
+        async move {
+            let _ = st.store.forget_email_link_async(&id).await;
+            json!({ "sent": false, "reason": why })
+        }
+    };
+    let (Some(mail), Some(origin)) = (st.mail.as_ref(), panel_origin(st)) else {
+        let why = if st.mail.is_none() { "this node sends no mail (it has no --smtp-listen)" } else { "the panel's host name is not set, so there is no link to send" };
+        return Ok((address.clone(), failed(why.into()).await));
+    };
+    let Some(zone) = mail.sending_zone(st.panel_host.as_deref()) else {
+        return Ok((address.clone(), failed("no zone of the administrators has a DKIM key to sign the mail with".into()).await));
+    };
+    let link = format!("{origin}/client/v4/email/verify?id={}&token={token}", address.id);
+    let account = owner.as_deref().unwrap_or("administrators");
+    match mail.send_verification(account, &zone, &address.email, &link).await {
+        Ok(()) => Ok((address, json!({ "sent": true, "from": format!("noreply@{zone}") }))),
+        Err(why) => Ok((address.clone(), failed(why).await)),
+    }
+}
+
+/// `{"verified": true|false}`: administrators only.
+async fn patch_email_address(State(st): St, axum::Extension(who): Who, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
+    let address = own_email_address(&st, &who, &id)?;
+    if who.role != Role::Admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, 2010, "only administrators set an address verified: the link in the mail does".into()));
+    }
+    let request: Value = body(&bytes)?;
+    let verified = request.get("verified").and_then(Value::as_bool).ok_or_else(|| bad("the body is {\"verified\": true} or false"))?;
+    ok(st.store.set_email_address_verified_async(&address.id, verified).await?.public())
+}
+
+async fn delete_email_address(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    own_email_address(&st, &who, &id)?;
+    st.store.delete_email_address_async(&id).await?;
+    ok(json!({ "id": id }))
+}
+
+fn html(status: StatusCode, page: String) -> Response {
+    let mut resp = (status, axum::response::Html(page)).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"));
+    resp
+}
+
+/// The link only shows a button: opening it does nothing yet.
+async fn email_verify_page(State(st): St, Query(q): Params) -> Response {
+    use crate::mail_addresses::page;
+    let (Some(id), Some(token)) = (q.get("id"), q.get("token")) else {
+        return html(StatusCode::BAD_REQUEST, page("Not a verification link", "This link is incomplete.", false));
+    };
+    match st.store.get_email_address(id) {
+        Some(a) if a.is_verified() => html(StatusCode::OK, page("Verified", &format!("{} is verified: mail can be forwarded to it.", a.email), false)),
+        Some(a) if a.opens(token, chrono::Utc::now().timestamp()) => {
+            html(StatusCode::OK, page("Verify this address", &format!("Press Verify to let mail be forwarded to {}.", a.email), true))
+        }
+        _ => html(StatusCode::NOT_FOUND, page("This link does not work", "It may be too old, or a newer one was sent. Ask for a new one in the panel.", false)),
+    }
+}
+
+async fn email_verify(State(st): St, Query(q): Params) -> Response {
+    use crate::mail_addresses::page;
+    let (Some(id), Some(token)) = (q.get("id"), q.get("token")) else {
+        return html(StatusCode::BAD_REQUEST, page("Not a verification link", "This link is incomplete.", false));
+    };
+    match st.store.verify_email_address_async(id, token, chrono::Utc::now().timestamp()).await {
+        Ok(a) => html(StatusCode::OK, page("Verified", &format!("{} is verified: mail can be forwarded to it.", a.email), false)),
+        Err(_) => html(StatusCode::NOT_FOUND, page("This link does not work", "It may be too old, or a newer one was sent. Ask for a new one in the panel.", false)),
+    }
+}
+
+/// E-mail rules as the generic routes save them; then each destination the
+/// zone's owner does not have yet is added and sent its link, as Cloudflare
+/// does, and the answer says which still wait for one (`destinations_pending`).
+async fn create_email_rule(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let rule = st.store.save_item_async::<EmailRule>(&zone_id, None, body(&bytes)?, true).await?;
+    email_rule_answer(&st, &zone_id, rule).await
+}
+
+async fn put_email_rule(State(st): St, Path((zone_id, id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
+    let rule = st.store.save_item_async::<EmailRule>(&zone_id, Some(&id), body(&bytes)?, true).await?;
+    email_rule_answer(&st, &zone_id, rule).await
+}
+
+async fn patch_email_rule(State(st): St, Path((zone_id, id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
+    let rule = st.store.save_item_async::<EmailRule>(&zone_id, Some(&id), body(&bytes)?, false).await?;
+    email_rule_answer(&st, &zone_id, rule).await
+}
+
+async fn email_rule_answer(st: &ApiState, zone_id: &str, rule: EmailRule) -> ApiResult {
+    let owner = st.store.get_zone(zone_id)?.owner;
+    let mut pending = Vec::new();
+    for to in &rule.destinations {
+        if st.store.is_verified_destination(owner.as_deref(), to) {
+            continue;
+        }
+        let sent = match request_destination(st, owner.clone(), to, false).await {
+            Ok((_, sent)) => sent,
+            Err(ApiError(_, _, why)) => json!({ "sent": false, "reason": why }),
+        };
+        pending.push(json!({ "email": to, "verification": sent }));
+    }
+    let mut v = rule.public();
+    if !pending.is_empty() {
+        v["destinations_pending"] = Value::Array(pending);
+    }
+    ok(v)
 }
 
 // ---------------------------------------------------- custom hostnames ----
@@ -6987,6 +7159,97 @@ pub(crate) mod tests {
         assert_eq!(left, ["other"]);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_destination_is_verified_by_the_link_mailed_to_it_and_users_see_only_theirs() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-dest-{}", uuid::Uuid::new_v4().simple()));
+        let (mx, taken) = crate::mail::tests::exchanger().await;
+        let mut inner = Arc::try_unwrap(make_test_state(&dir, crate::sync::NodeRole::Peer)).ok().unwrap();
+        inner.panel_host = Some("panel.example.com".into());
+        inner.mail = Some(Arc::new(crate::mail::Mail::new(inner.store.clone(), b"secret", vec!["mx.example.com".into()], None).unwrap().sending_to(mx)));
+        let st = Arc::new(inner);
+        for (email, role) in [("admin@example.com", Role::Admin), ("alice@example.com", Role::Editor), ("bob@example.com", Role::Editor)] {
+            st.accounts.create_user(email, role, Some("strong-pass-123"), email, &Client::default()).unwrap();
+        }
+        let session = |email: &str| match st.accounts.login(email, "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let admins_zone = st.store.create_zone("example.com").unwrap().id;
+        let alice_zone = st.store.create_zone("alice.example").unwrap().id;
+        give(&st, &alice_zone, "alice@example.com").await;
+        let (alice, bob, admin) = (session("alice@example.com"), session("bob@example.com"), session("admin@example.com"));
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let mut ask = async |bearer: &str, method: &str, path: &str, body: Value| {
+            let body = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
+            let headers = if bearer.is_empty() { vec![] } else { vec![("authorization", bearer), ("content-type", "application/json")] };
+            let (sc, _, b) = call_raw(&mut app, method, path, headers, body).await;
+            (sc, b)
+        };
+        let base = format!("/client/v4/accounts/{}/email/routing/addresses", crate::tokens::account_id());
+
+        // with no key to sign it, no mail goes: the address waits, and the answer says why
+        let (sc, b) = ask(&alice, "POST", &base, json!({ "email": "Alice@Home.example" })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((r["status"].clone(), r["verified"].clone(), r["verification"]["sent"].clone()), (json!("pending"), Value::Null, json!(false)));
+        assert!(r["verification"]["reason"].as_str().unwrap().contains("DKIM"), "{r}");
+        assert!(r.get("token_sha256").is_none() && taken.lock().unwrap().is_empty());
+        let body = json!({ "dkim_selector": "fucf", "dkim_private_key": crate::dkim::test_keys::rsa_2048() });
+        crate::dkim::patch(&st.store, &admins_zone, &body).await.unwrap();
+        // asking again sends it at once (the link that could not go was forgotten)
+        let (sc, b) = ask(&alice, "POST", &base, json!({ "email": "alice@home.example" })).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((sc, r["verification"]["sent"].clone(), r["verification"]["from"].clone()), (StatusCode::OK, json!(true), json!("noreply@example.com")), "{r}");
+        let id = r["id"].as_str().unwrap().to_string();
+        let (_, to, data) = taken.lock().unwrap().pop().unwrap();
+        assert_eq!(to, ["Alice@home.example"]);
+        let link = data.lines().find(|l| l.starts_with("https://panel.example.com/client/v4/email/verify?")).unwrap().to_string();
+        let path = link.strip_prefix("https://panel.example.com").unwrap().to_string();
+        // and not again right away
+        let (_, b) = ask(&alice, "POST", &base, json!({ "email": "alice@home.example" })).await;
+        assert_eq!(json_of(&b)["result"]["verification"]["sent"], json!(false));
+
+        // only the owner sees it; nobody but an administrator sets it verified by saying so
+        let (_, b) = ask(&bob, "GET", &base, Value::Null).await;
+        assert_eq!(json_of(&b)["result"], json!([]));
+        for (method, body) in [("GET", Value::Null), ("DELETE", Value::Null), ("PATCH", json!({ "verified": true }))] {
+            assert_eq!(ask(&bob, method, &format!("{base}/{id}"), body).await.0, StatusCode::NOT_FOUND, "{method}");
+        }
+        assert_eq!(ask(&alice, "PATCH", &format!("{base}/{id}"), json!({ "verified": true })).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&alice, "POST", &base, json!({ "email": "x@y.example", "verified": true })).await.0, StatusCode::BAD_REQUEST);
+        assert!(!st.store.is_verified_destination(st.store.get_email_address(&id).unwrap().owner.as_deref(), "alice@home.example"));
+
+        // opening the link only shows a button; pressing it verifies; a wrong secret does nothing
+        let (sc, b) = ask("", "GET", &path, Value::Null).await;
+        let page = String::from_utf8_lossy(&b).to_string();
+        assert!(sc == StatusCode::OK && page.contains("method=\"post\"") && page.contains("Alice@home.example"), "{page}");
+        assert_eq!(st.store.get_email_address(&id).unwrap().verified, None);
+        let wrong = path.rsplit_once("token=").map(|(a, _)| format!("{a}token=wrong")).unwrap();
+        assert_eq!(ask("", "POST", &wrong, Value::Null).await.0, StatusCode::NOT_FOUND);
+        let (sc, b) = ask("", "POST", &path, Value::Null).await;
+        assert!(sc == StatusCode::OK && String::from_utf8_lossy(&b).contains("is verified"));
+        let (_, b) = ask(&alice, "GET", &format!("{base}/{id}"), Value::Null).await;
+        assert_eq!(json_of(&b)["result"]["status"], json!("verified"));
+
+        // a rule to a new destination adds it and sends its link, as Cloudflare does
+        let (sc, b) = ask(&alice, "POST", &format!("/client/v4/zones/{alice_zone}/email/rules"), json!({ "address": "hi", "destinations": ["alice@home.example", "friend@else.example"] })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let pending = json_of(&b)["result"]["destinations_pending"].clone();
+        assert_eq!((pending[0]["email"].clone(), pending[0]["verification"]["sent"].clone(), pending.as_array().unwrap().len()), (json!("friend@else.example"), json!(true), 1));
+        assert_eq!(taken.lock().unwrap().pop().unwrap().1, ["friend@else.example"]);
+        let (_, b) = ask(&alice, "GET", &base, Value::Null).await;
+        assert_eq!(json_of(&b)["result"].as_array().unwrap().len(), 2);
+
+        // an administrator's own: verified by saying so, with no mail; a token for addresses alone
+        let (_, b) = ask(&admin, "POST", &base, json!({ "email": "ops@else.example", "verified": true })).await;
+        assert_eq!((json_of(&b)["result"]["status"].clone(), json_of(&b)["result"]["verification"].clone()), (json!("verified"), Value::Null));
+        assert!(taken.lock().unwrap().is_empty());
+        assert_eq!(crate::tokens::need("/email/routing/addresses/x"), crate::tokens::Need::Account(crate::tokens::Area::EmailAddresses));
+        assert!(!crate::tenancy::admins_only(false, "/email/routing/addresses"));
+        assert_eq!(ask(&alice, "DELETE", &format!("{base}/{id}"), Value::Null).await.0, StatusCode::OK);
     }
 
     #[tokio::test]

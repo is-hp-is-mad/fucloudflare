@@ -417,6 +417,13 @@ routes! {
         PUT "/zones/{zone_id}/email/rules/{item_id}" "Replace an e-mail routing rule";
         PATCH "/zones/{zone_id}/email/rules/{item_id}" "Change the given fields of an e-mail routing rule";
         DELETE "/zones/{zone_id}/email/rules/{item_id}" "Delete an e-mail routing rule";
+        GET "/email/routing/addresses" "List the addresses mail may be forwarded to (also under /accounts/{account_id})";
+        POST "/email/routing/addresses" "Add a destination address and mail it the link that verifies it";
+        GET "/email/routing/addresses/{id}" "One destination address";
+        PATCH "/email/routing/addresses/{id}" "Set an address verified or not (administrators)";
+        DELETE "/email/routing/addresses/{id}" "Remove a destination address";
+        GET "/email/verify" "The page the verification link opens: a button";
+        POST "/email/verify" "Verify a destination address (the link's id and secret)";
     }
     "Spectrum" {
         GET "/zones/{zone_id}/spectrum/apps" "List Spectrum applications (TCP/UDP proxying)";
@@ -555,7 +562,7 @@ pub fn anchor(heading: &str) -> String {
 /// What a request with this method and path needs, from the API's own checks.
 pub fn permission(method: &str, path: &str) -> Value {
     use crate::auth::Role;
-    if path.starts_with("/auth/") || matches!(path, "/mcp/register" | "/mcp/authorize" | "/mcp/token") {
+    if path.starts_with("/auth/") || matches!(path, "/mcp/register" | "/mcp/authorize" | "/mcp/token" | "/email/verify") {
         return json!({ "credentials": "none", "token": null, "role": null, "scope": null });
     }
     let token = match crate::tokens::need(path) {

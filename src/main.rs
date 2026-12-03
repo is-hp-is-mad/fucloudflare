@@ -25,6 +25,7 @@ mod limits;
 mod lists;
 mod log;
 mod mail;
+mod mail_addresses;
 mod mcp;
 mod mcp_auth;
 mod node;

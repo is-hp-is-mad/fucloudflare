@@ -727,6 +727,38 @@ impl Mail {
         Err(last)
     }
 
+    /// Tests: all mail goes to this exchanger.
+    #[cfg(test)]
+    pub(crate) fn sending_to(mut self, exchanger: SocketAddr) -> Self {
+        self.exchanger = Some(exchanger);
+        self
+    }
+
+    /// The zone verification mails come from: one of the administrators'
+    /// with a DKIM key (unsigned mail from a forwarding service is what spam
+    /// filters look for), the one the panel's host name is in if it has one.
+    pub fn sending_zone(&self, panel_host: Option<&str>) -> Option<String> {
+        let snap = self.store.snapshot();
+        let mut zones: Vec<&str> = snap.zones.values().filter(|z| z.zone.owner.is_none() && z.zone.email_dkim.is_some()).map(|z| z.zone.name.as_str()).collect();
+        zones.sort();
+        let host = panel_host.map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase()).unwrap_or_default();
+        let under = |z: &str| host == z || host.ends_with(&format!(".{z}"));
+        zones.iter().filter(|z| under(z)).max_by_key(|z| z.len()).or(zones.first()).map(|z| z.to_string())
+    }
+
+    /// Send the link that verifies a destination address (crate::mail_addresses),
+    /// from `noreply@` the zone, signed by its key. `account` names whose
+    /// allowance of such mails it uses.
+    pub async fn send_verification(&self, account: &str, zone: &str, to: &str, link: &str) -> Result<(), String> {
+        if !self.allow(&format!("verify {account}"), 1, crate::mail_addresses::SENDS_PER_HOUR) {
+            return Err("too many verification mails were sent for this account this hour: try again later".into());
+        }
+        let message = crate::mail_addresses::verification_message(zone, to, link, chrono::Utc::now());
+        let data = crate::dkim::sign_forwarded(&self.store.snapshot(), zone, &message, chrono::Utc::now().timestamp().max(0) as u64);
+        let domain = to.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
+        self.send(&domain, &format!("noreply@{zone}"), &[to.to_string()], &data).await.map_err(|e| e.message)
+    }
+
     /// Pass a message on along its routes. The SMTP reply for the sender.
     async fn hand_on(&self, sender: &str, routes: &[(String, Route)], data: &[u8]) -> String {
         let digest = crate::release::sha256_hex(data);
@@ -734,7 +766,7 @@ impl Mail {
         let mut batches: Vec<(String, String, Vec<String>, String, Option<String>)> = Vec::new();
         let (mut delivered, mut temporary, mut permanent) = (0, None, None);
         for (recipient, route) in routes {
-            let (from, to, signer) = match route {
+            let (from, mut to, signer) = match route {
                 Route::Forward { to, zone } => (srs_forward(&self.secret, sender, zone, today()), to.clone(), Some(zone.clone())),
                 Route::Worker { script, zone } => {
                     let snap = self.store.snapshot();
@@ -800,6 +832,20 @@ impl Mail {
                 }
                 Route::Reject(_) => continue,
             };
+            // a zone forwards only to addresses its owner has verified (crate::mail_addresses)
+            if let Some(zone) = &signer {
+                let owner = self.store.snapshot().find_zone(zone).and_then(|z| z.zone.owner.clone());
+                let (verified, not): (Vec<String>, Vec<String>) = to.into_iter().partition(|d| self.store.is_verified_destination(owner.as_deref(), d));
+                if !not.is_empty() {
+                    self.note(sender, recipient, "refused", &format!("{}: not a verified destination address", not.join(", ")));
+                    tracing::info!("mail for {recipient} not handed on to {}: not a verified destination address", not.join(", "));
+                }
+                if verified.is_empty() {
+                    permanent = Some("the destination address is not verified".into());
+                    continue;
+                }
+                to = verified;
+            }
             // a zone of a non-administrator sends out only so many copies an hour
             if let Some(zone) = &signer {
                 let owned = self.store.snapshot().find_zone(zone).is_some_and(|z| z.zone.owner.is_some());
@@ -1099,7 +1145,7 @@ impl Conn {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::items::EmailRule;
     use crate::store::testutil::temp_store;
@@ -1116,6 +1162,10 @@ mod tests {
         rule(json!({ "address": "spam", "action": "drop", "destinations": ["x@y.example"] }));
         rule(json!({ "address": "old@example.com", "destinations": ["gone@two.example"] }));
         rule(json!({ "address": "off", "destinations": ["a@one.example"], "enabled": false }));
+        // the administrators have verified these (crate::mail_addresses)
+        for to in ["owner@mailbox.example", "a@one.example", "b@two.example", "full@two.example", "gone@two.example"] {
+            store.add_verified_email_address(None, to);
+        }
         (store, zone)
     }
 
@@ -1235,11 +1285,11 @@ mod tests {
         assert_eq!((address_of("TO:<@relay.example:a@b.example>", "TO:").unwrap().0.as_str(), address_of("TO:a@b.example", "TO:"), address_of("TO:<nobody>", "TO:")), ("a@b.example", None, None));
     }
 
-    type Taken = Arc<Mutex<Vec<(String, Vec<String>, String)>>>;
+    pub(crate) type Taken = Arc<Mutex<Vec<(String, Vec<String>, String)>>>;
 
     /// A mail exchanger that takes everything -- except for "full@" (not
     /// now) and "gone@" (never) -- and remembers what it got.
-    async fn exchanger() -> (SocketAddr, Taken) {
+    pub(crate) async fn exchanger() -> (SocketAddr, Taken) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (addr, taken) = (listener.local_addr().unwrap(), Taken::default());
         let seen = taken.clone();
@@ -1328,6 +1378,7 @@ mod tests {
         let send = || async { talk(server, &["EHLO x", "MAIL FROM:<a@b.example>", "RCPT TO:<hello@example.com>", "DATA", "Subject: hi\r\n\r\n.\r\n."]).await };
         // ... a user's zone only up to its hourly allowance
         store.set_zone_owner_async(&zone, Some("user-1".into()), false).await.unwrap();
+        store.add_verified_email_address(Some("user-1"), "owner@mailbox.example");
         mail.allow("zone example.com", USER_ZONE_COPIES_PER_HOUR - 1, USER_ZONE_COPIES_PER_HOUR);
         assert!(send().await[5].starts_with("250"));
         assert!(send().await[5].starts_with("451"));
@@ -1394,6 +1445,66 @@ mod tests {
         let said = talk(server, &["EHLO x", "MAIL FROM:<a@b.example>", "RCPT TO:<hello@example.com>", "DATA", &looping]).await;
         assert!(said[5].starts_with("554"), "{said:?}");
         assert_eq!(mail.status()["hosts"][0], "mx.cdn.example");
+    }
+
+    #[tokio::test]
+    async fn mail_is_forwarded_only_to_addresses_the_zones_owner_verified() {
+        let (store, zone) = routed();
+        let (mx, taken) = exchanger().await;
+        let mail = Arc::new(Mail::new(store.clone(), SECRET, vec!["mx.cdn.example".into()], None).unwrap().sending_to(mx));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        tokio::spawn(mail.clone().serve(listener));
+        let rule = |v| store.save_item::<EmailRule>(&zone, None, v, true).unwrap();
+        rule(json!({ "address": "new", "destinations": ["stranger@else.example"] }));
+        rule(json!({ "address": "mixed", "destinations": ["a@one.example", "stranger@else.example"] }));
+        let mut n = 0;
+        let mut send = |to: &str| {
+            n += 1;
+            let (to, message) = (to.to_string(), format!("Message-ID: <{n}@sender.example>\r\nSubject: hi\r\n\r\nhello\r\n."));
+            async move { talk(server, &["EHLO x", "MAIL FROM:<a@b.example>", &format!("RCPT TO:<{to}>"), "DATA", &message]).await }
+        };
+
+        // a stranger's mailbox gets nothing, and the sender hears so for good
+        let said = send("new@example.com").await;
+        assert!(said[5].starts_with("550") && said[5].contains("not verified"), "{said:?}");
+        assert!(taken.lock().unwrap().is_empty());
+        assert!(mail.activity().iter().any(|a| a["result"] == "refused" && a["detail"].as_str().is_some_and(|d| d.contains("stranger@else.example"))), "{:?}", mail.activity());
+        // of several, the verified ones get it
+        assert!(send("mixed@example.com").await[5].starts_with("250"));
+        assert_eq!(taken.lock().unwrap().pop().unwrap().1, ["a@one.example"]);
+        // the administrators' addresses are not a user's
+        store.set_zone_owner_async(&zone, Some("user-2".into()), false).await.unwrap();
+        assert!(send("hello@example.com").await[5].starts_with("550"));
+        store.add_verified_email_address(Some("user-2"), "Owner@mailbox.example");
+        assert!(send("hello@example.com").await[5].starts_with("250"));
+        assert_eq!(taken.lock().unwrap().pop().unwrap().1, ["Owner@mailbox.example"]);
+    }
+
+    #[tokio::test]
+    async fn the_link_that_verifies_an_address_goes_out_signed_by_an_administrators_zone() {
+        let (store, zone) = routed();
+        let (mx, taken) = exchanger().await;
+        let mail = Mail::new(store.clone(), SECRET, vec!["mx.cdn.example".into()], None).unwrap().sending_to(mx);
+        assert_eq!(mail.sending_zone(Some("panel.example.com")), None, "no zone has a key");
+        let body = json!({ "dkim_selector": "fucf", "dkim_private_key": crate::dkim::test_keys::rsa_2048() });
+        crate::dkim::patch(&store, &zone, &body).await.unwrap();
+        assert_eq!(mail.sending_zone(Some("panel.example.com")).as_deref(), Some("example.com"));
+        mail.send_verification("u1", "example.com", "new@else.example", "https://panel.example.com/client/v4/email/verify?id=1&token=t").await.unwrap();
+        let (from, to, data) = taken.lock().unwrap().pop().unwrap();
+        assert_eq!((from.as_str(), to), ("noreply@example.com", vec!["new@else.example".to_string()]));
+        assert!(data.starts_with("DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com;"), "{data}");
+        crate::dkim::verify(data.as_bytes(), &crate::dkim::test_keys::rsa_2048_public()).unwrap();
+        assert!(data.contains("https://panel.example.com/client/v4/email/verify?id=1&token=t"));
+        // a user's account sends only so many
+        for _ in 1..crate::mail_addresses::SENDS_PER_HOUR {
+            mail.send_verification("u1", "example.com", "new@else.example", "https://x/").await.unwrap();
+        }
+        assert!(mail.send_verification("u1", "example.com", "new@else.example", "https://x/").await.is_err());
+        assert!(mail.send_verification("u2", "example.com", "new@else.example", "https://x/").await.is_ok());
+        // a user's own zone is never the sender
+        store.set_zone_owner_async(&zone, Some("user-1".into()), false).await.unwrap();
+        assert_eq!(mail.sending_zone(None), None);
     }
 
     #[tokio::test]

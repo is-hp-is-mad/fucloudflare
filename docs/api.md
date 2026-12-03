@@ -192,6 +192,8 @@ come back the same way, so the agent can correct them.
 | `fucf_fleet_status` | `GET /fleet` | read-only |
 | `fucf_system_info` | `GET /system` | read-only |
 | `fucf_tunnels_list` | `GET /cfd_tunnel` | read-only |
+| `fucf_email_addresses_list` | `GET /email/routing/addresses` | read-only |
+| `fucf_email_address_add` | `POST /email/routing/addresses` (email) | sends the address a mail |
 | `fucf_tunnel_create` | `POST /cfd_tunnel` (tunnel) | |
 | `fucf_certificates_list` | `GET /zones/{zone_id}/ssl/certificate_packs` | read-only |
 | `fucf_request_logs` | `GET /zones/{zone_id}/logs/requests` (since, limit, status, host, path, ip) | read-only |
@@ -3288,15 +3290,53 @@ PATCH  /zones/{id}/email                  {"dkim_selector", "dkim_private_key"}:
                                            answers what GET does
 CRUD   /zones/{id}/email/rules            {"address", "action": "forward|drop|worker", "destinations": [...], "worker",
                                            "enabled", "description"}
+GET    /email/routing/addresses           the addresses your zones may forward to (also under /accounts/{account_id})
+POST   /email/routing/addresses           {"email"}: add one and mail it its link; administrators may add "verified": true
+GET    /email/routing/addresses/{id}
+PATCH  /email/routing/addresses/{id}      {"verified": true|false}: administrators only
+DELETE /email/routing/addresses/{id}
+GET    /email/verify?id=&token=           the page the link opens (no sign-in): a Verify button
+POST   /email/verify?id=&token=           what the button sends: the address is verified
 ```
 
 `address` is a local part (`postmaster`), a full address in the zone, or `*` for every address no
 other rule is for. A forwarding rule has 1 to 10 destinations outside the zones routed here.
 
-Nobody confirms these destinations yet (that needs outgoing mail of fucf's own), so a node limits
-what it passes on: a zone of a user who is not an administrator sends out at most 500 copies an
-hour (each destination of each message counts; over that, senders hear `451` and try again
-later). A bounce to a rewritten (SRS) sender goes back to one original sender, is at most 1 MiB,
+#### Destination addresses
+
+Mail is forwarded, by a rule or by an Email Worker's `message.forward()`, only to an address the
+zone's owner has verified, as with Cloudflare's destination addresses. An address belongs to an
+account: the administrators' (every zone without an owner may use it) or one user's (that user's
+zones). Mail for an address that is not verified is refused with `550 5.7.1 ... the destination
+address is not verified` and the activity log says which; of several destinations, the verified
+ones still get it.
+
+Adding an address (`POST /email/routing/addresses`, or a rule that names one the owner does not
+have yet: the rule's answer then lists it in `destinations_pending`) mails it a link to
+`https://<panel host>/client/v4/email/verify?id=...&token=...`. Opening the link shows a button
+(so a mail program that looks at links by itself verifies nothing); pressing it verifies the
+address. The link works for 24 hours, on whichever node serves the panel (only the secret's
+SHA-256 is kept, and replicated). Asking again for a pending address sends a new link, at most
+every 5 minutes; an account has at most 200 addresses, and one node mails at most 10 links an
+hour per account. API tokens need Email Routing Addresses Read or Write. The answer's `verification` says whether the mail went (`{"sent": true,
+"from": ...}`) or why not (`{"sent": false, "reason": ...}`).
+
+The link is mailed from `noreply@<zone>`, signed with that zone's DKIM key: one of the
+administrators' zones with a key, the one the panel's host name is in if it has one. It goes out
+from the node that answered the request, as forwarded mail does (straight to the destination's
+mail exchanger on port 25, or through `--mail-relay`), so that node needs `--smtp-listen`, the
+panel host (`--panel-host`), outgoing port 25 or a relay, and the sending zone's SPF has to allow
+it. Where none of that is there, administrators mark addresses verified themselves
+(`PATCH {"verified": true}`, or `"verified": true` when adding).
+
+When a node first runs this version, the destinations of the forwarding rules it has are taken as
+verified, once, each for its rule's zone's owner, so that what was forwarded before still is. A
+rule a node of an older version adds while the fleet is upgraded is not taken over; addresses an
+Email Worker forwards to never are (add them).
+
+A node still limits what it passes on: a zone of a user who is not an administrator sends out at
+most 500 copies an hour (each destination of each message counts; over that, senders hear `451`
+and try again later). A bounce to a rewritten (SRS) sender goes back to one original sender, is at most 1 MiB,
 and one original sender gets at most 10 bounces an hour from a node.
 
 ```json

@@ -782,6 +782,22 @@ function colFmt(k, f) {
   if (f && f.type === "select" && Array.isArray(f.options[0])) return r => { const o = f.options.find(o => o[0] === r[k]); return `<span class="tag ${TONE[r[k]] || ""}">${esc(o ? o[1].replace(/并.*/, "") : r[k])}</span>`; };
   if (f && f.type === "number") return r => (r[k] === null || r[k] === undefined ? '<span class="hint">—</span>' : esc(r[k]));
 }
+// the mailboxes mail may be forwarded to: the account's, shared by its zones
+function destCard(dests) {
+  const admin = me.role === "admin";
+  const rows = table([{ label: "邮箱", fmt: d => `<code>${esc(d.email)}</code>` },
+    { label: "状态", fmt: d => (d.verified ? '<span class="st ok">已验证</span>' : '<span class="st warn">待验证</span>') },
+    { label: "验证时间", fmt: d => (d.verified ? when(d.verified) : '<span class="hint">—</span>') }], dests,
+    d => (d.verified ? "" : lk("destResend", "重发验证信", { email: d.email }) + (admin ? lk("destVerify", "标为已验证", { id: d.id }) : "")) + lk("destDel", "删除", { id: d.id, email: d.email }, "bad"),
+    "<b>还没有目标地址</b>转发规则里写的新邮箱会自动加进来，并收到一封验证信。");
+  return card(`转发目标地址 <span class="cnt">${dests.length}</span>`, btn("destAdd", "添加地址", {}, "sm"),
+    `<p class="hint" style="margin:10px 20px">邮件只会转发到已验证的地址：对方收到一封带链接的信，打开后按“Verify”才算数，链接 24 小时有效。这些地址属于账户，你的所有域名共用。</p>` + rows);
+}
+function destSent(r) {
+  const v = r && r.verification;
+  const msg = !v ? "地址已验证" : v.sent ? `验证信已发到 ${r.email}` : `验证信没发出去：${v.reason}`;
+  setTimeout(() => toast(msg), 300);
+}
 async function ruleSection(zid, key) {
   const R = RULES[key];
   const rows = (await api("GET", `/zones/${zid}/${R.path}?per_page=1000`)).map(r => (R.load ? R.load(r) : r));
@@ -1136,7 +1152,7 @@ const ZONE = {
     return { sub: "把匹配的请求交给 Worker 脚本处理。脚本本身在账户主页的 Workers 里管理。", acts: '<a class="btn" href="#/workers">管理脚本</a>', body: await ruleSection(z.id, "route") };
   },
   async email(z) {
-    const e = await api("GET", `/zones/${z.id}/email`);
+    const [e, dests] = await Promise.all([api("GET", `/zones/${z.id}/email`), api("GET", "/email/routing/addresses?per_page=200").catch(() => [])]);
     const missing = e.needed_records || [];
     const dns = missing.length
       ? `<div class="note bad" style="margin:14px 20px">邮件要正常收发，DNS 还缺这些记录：<dl class="kv" style="margin-top:8px">${missing.map(r => `<dt>${esc(r.type)}</dt><dd><code>${esc(r.name)}${r.priority ? " 优先级 " + r.priority : ""} → ${esc(r.content)}</code></dd>`).join("")}</dl><div style="margin-top:10px">${btn("emailDns", "添加这些记录", {}, "pri sm")}</div></div>`
@@ -1147,7 +1163,7 @@ const ZONE = {
     return { sub: "这个域名的收件开关与转发规则；由开启了 SMTP 监听的节点收取并按规则转发。", body:
       card("邮件路由", "", setRow("接收邮件", `开启后，发件服务器按 MX 记录把 ${esc(z.name)} 的邮件交给本平台节点，按下面的规则处理。`, sw("email_routing", z.settings.email_routing, "接收邮件")) +
         setRow("DKIM 签名", dkim, btn("dkimEdit", e.has_dkim_private_key ? "更换" : "设置", {}, "sm") + (e.has_dkim_private_key ? btn("dkimDel", "移除", {}, "danger sm") : "")) + dkimRecord + dns) +
-      await ruleSection(z.id, "email") };
+      await ruleSection(z.id, "email") + destCard(dests) };
   },
   async analytics(z) {
     const [a, all] = await Promise.all([api("GET", `/zones/${z.id}/analytics`), api("GET", `/zones/${z.id}/security/events?limit=200`)]);
@@ -2650,6 +2666,14 @@ const A = {
         hint: "未加密的 RSA 私钥，PKCS#8 格式，2048 到 4096 位，如 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 的输出；保存后不再显示" }],
       { dkim_selector: e.dkim_selector || "fucf" },
       v => { if (!v.dkim_selector) throw new Error("请填写选择器"); return api("PATCH", `/zones/${S.zone}/email`, v); });
+  },
+  destAdd: () => openForm("添加转发目标地址", [{ k: "email", label: "邮箱", hint: "会收到一封带链接的信，点开后按“Verify”，邮件才会转发过去" }], {},
+    async v => destSent(await api("POST", "/email/routing/addresses", v))),
+  destResend: async d => { destSent(await api("POST", "/email/routing/addresses", { email: d.email })); render(); },
+  destVerify: async d => { await api("PATCH", `/email/routing/addresses/${d.id}`, { verified: true }); toast("已标为已验证"); render(); },
+  destDel: async d => {
+    if (!(await confirmBox(`删除 ${d.email}？`, "之后转发到这个地址的邮件会被退回，直到重新添加并验证。", "删除"))) return;
+    await api("DELETE", `/email/routing/addresses/${d.id}`); toast("已删除"); render();
   },
   dkimDel: async () => {
     if (!(await confirmBox("移除 DKIM 密钥？", "转发出去的信将不再带这个域名的签名；DNS 里的公钥记录需要另行删除。", "移除"))) return;

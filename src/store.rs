@@ -279,6 +279,9 @@ pub struct Tombstones {
     pub hyperdrive_configs: BTreeMap<String, SyncMeta>,
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub email_addresses: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tunnels: BTreeMap<String, SyncMeta>,
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -403,6 +406,15 @@ pub struct Data {
     /// passwords included; left out while empty, like the widgets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
+    /// The mailboxes mail may be forwarded to (crate::mail_addresses);
+    /// left out while empty, like the widgets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub email_addresses: Vec<crate::mail_addresses::EmailAddress>,
+    /// Whether the forwarding destinations of the rules this node had when
+    /// destinations began to need verifying were taken as verified (once,
+    /// see [`adopt_email_destinations`]). This node's own, not replicated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub email_destinations_adopted: bool,
     /// The hosts and paths of zones that need a sign-in (crate::edge::access);
     /// left out while empty, like the widgets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -959,6 +971,9 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     for c in &mut d.hyperdrive_configs {
         bump(&mut c.sync);
     }
+    for a in &mut d.email_addresses {
+        bump(&mut a.sync);
+    }
     for t in &mut d.tunnels {
         bump(&mut t.sync);
     }
@@ -1052,6 +1067,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         alert_channels,
         challenge_widgets,
         hyperdrive_configs,
+        email_addresses,
         tunnels,
         custom_hostnames,
         api_operations,
@@ -1066,6 +1082,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     );
     sync_telemetry_projections(d);
     clock.advance_floor(max_ver.0, max_ver.1);
+    adopt_email_destinations(d, clock, "adopted");
 }
 
 fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_ms: u64) {
@@ -1107,6 +1124,7 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.alert_channels, durable_ttl_ms);
     prune(&mut d.tombstones.challenge_widgets, durable_ttl_ms);
     prune(&mut d.tombstones.hyperdrive_configs, durable_ttl_ms);
+    prune(&mut d.tombstones.email_addresses, durable_ttl_ms);
     prune(&mut d.tombstones.tunnels, durable_ttl_ms);
     prune(&mut d.tombstones.workflows, durable_ttl_ms);
     prune(&mut d.tombstones.workflow_instances, durable_ttl_ms);
@@ -1183,6 +1201,8 @@ struct ConfigDeltaPayload {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    email_addresses: Vec<crate::mail_addresses::EmailAddress>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     tunnels: Vec<crate::tunnel::Tunnel>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     workflows: Vec<crate::workers::workflows::Workflow>,
@@ -1217,7 +1237,7 @@ struct ConfigDeltaPayload {
 /// whole truth for each of them: what is not in it was deleted, possibly so
 /// long ago that the sender no longer keeps the tombstone. Telemetry and the
 /// ACME lease are not among them: each is newest-wins by itself.
-const SNAPSHOT_COLLECTIONS: [&str; 36] = [
+const SNAPSHOT_COLLECTIONS: [&str; 37] = [
     "zones",
     "records",
     "firewall_rules",
@@ -1247,6 +1267,7 @@ const SNAPSHOT_COLLECTIONS: [&str; 36] = [
     "alert_channels",
     "challenge_widgets",
     "hyperdrive_configs",
+    "email_addresses",
     "tunnels",
     "workflows",
     "workflow_instances",
@@ -1322,6 +1343,7 @@ fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
     keep!(alert_channels, |c| c.id.clone());
     keep!(challenge_widgets, |w| w.id.clone());
     keep!(hyperdrive_configs, |c| c.id.clone());
+    keep!(email_addresses, |a| a.id.clone());
     keep!(tunnels, |t| t.id.clone());
     keep!(workflows, |w| w.name.clone());
     keep!(workflow_instances, crate::workers::workflows::Instance::key);
@@ -1957,6 +1979,109 @@ impl Store {
     pub async fn delete_challenge_widget_async(&self, id: &str) -> Result<(), StoreError> {
         let id_owned = id.to_string();
         self.mutate_async(move |d, clock, sync_node| apply_delete_challenge_widget(d, clock, sync_node, &id_owned)).await
+    }
+
+    // ---- forwarding destinations (see crate::mail_addresses) ----
+
+    pub fn list_email_addresses(&self) -> Vec<crate::mail_addresses::EmailAddress> {
+        self.data.lock().unwrap().email_addresses.clone()
+    }
+
+    pub fn get_email_address(&self, id: &str) -> Option<crate::mail_addresses::EmailAddress> {
+        self.data.lock().unwrap().email_addresses.iter().find(|a| a.id == id).cloned()
+    }
+
+    /// May a zone of `owner` forward to `email`: is it one of that owner's
+    /// verified addresses?
+    pub fn is_verified_destination(&self, owner: Option<&str>, email: &str) -> bool {
+        self.data.lock().unwrap().email_addresses.iter().any(|a| a.owner.as_deref() == owner && a.email.eq_ignore_ascii_case(email) && a.is_verified())
+    }
+
+    /// Add an address of `owner` (or find it again): verified at once when
+    /// `verified` (an administrator says so), otherwise pending with a new
+    /// link secret, which is returned, unless a link went out less than
+    /// [`crate::mail_addresses::RESEND_AFTER_SECS`] ago.
+    pub async fn request_email_address_async(
+        &self,
+        owner: Option<String>,
+        email: String,
+        verified: bool,
+        now: i64,
+    ) -> Result<(crate::mail_addresses::EmailAddress, Option<String>), StoreError> {
+        self.mutate_async(move |d, clock, sync_node| apply_request_email_address(d, clock, sync_node, owner, &email, verified, now)).await
+    }
+
+    /// Tests: an address of `owner` that is verified already.
+    #[cfg(test)]
+    pub fn add_verified_email_address(&self, owner: Option<&str>, email: &str) -> crate::mail_addresses::EmailAddress {
+        let owner = owner.map(str::to_string);
+        self.mutate(move |d, clock, sync_node| apply_request_email_address(d, clock, sync_node, owner, email, true, 0)).unwrap().0
+    }
+
+    /// A link that was made but could not be sent: forget it, so that
+    /// asking again sends one at once.
+    pub async fn forget_email_link_async(&self, id: &str) -> Result<(), StoreError> {
+        let id = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            let Some(i) = d.email_addresses.iter().position(|a| a.id == id && a.verified.is_none()) else { return Ok(()) };
+            let sync = stamp_next(d, clock, sync_node, false);
+            let a = &mut d.email_addresses[i];
+            (a.token_sha256, a.sent_at, a.modified, a.sync) = (None, None, now(), sync);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Follow a link: the address is verified if the secret opens it.
+    pub async fn verify_email_address_async(&self, id: &str, token: &str, now_secs: i64) -> Result<crate::mail_addresses::EmailAddress, StoreError> {
+        let (id, token) = (id.to_string(), token.to_string());
+        self.mutate_async(move |d, clock, sync_node| {
+            let i = d.email_addresses.iter().position(|a| a.id == id).ok_or(StoreError::NotFound)?;
+            if d.email_addresses[i].is_verified() {
+                return Ok(d.email_addresses[i].clone());
+            }
+            if !d.email_addresses[i].opens(&token, now_secs) {
+                return invalid("this link does not verify the address (it may be too old: ask for a new one)");
+            }
+            let sync = stamp_next(d, clock, sync_node, false);
+            let a = &mut d.email_addresses[i];
+            let ts = now();
+            (a.verified, a.token_sha256, a.sent_at, a.modified, a.sync) = (Some(ts.clone()), None, None, ts, sync);
+            Ok(a.clone())
+        })
+        .await
+    }
+
+    /// An administrator says an address is verified, or no longer is.
+    pub async fn set_email_address_verified_async(&self, id: &str, verified: bool) -> Result<crate::mail_addresses::EmailAddress, StoreError> {
+        let id = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            let i = d.email_addresses.iter().position(|a| a.id == id).ok_or(StoreError::NotFound)?;
+            if d.email_addresses[i].is_verified() == verified {
+                return Ok(d.email_addresses[i].clone());
+            }
+            let sync = stamp_next(d, clock, sync_node, false);
+            let a = &mut d.email_addresses[i];
+            let ts = now();
+            a.verified = verified.then(|| ts.clone());
+            (a.token_sha256, a.sent_at, a.modified, a.sync) = (None, None, ts, sync);
+            Ok(a.clone())
+        })
+        .await
+    }
+
+    pub async fn delete_email_address_async(&self, id: &str) -> Result<(), StoreError> {
+        let id = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            if !d.email_addresses.iter().any(|a| a.id == id) {
+                return Err(StoreError::NotFound);
+            }
+            d.email_addresses.retain(|a| a.id != id);
+            let tomb = stamp_next(d, clock, sync_node, true);
+            d.tombstones.email_addresses.insert(id, tomb);
+            Ok(())
+        })
+        .await
     }
 
     // ---- Hyperdrive configs (see crate::workers::hyperdrive) ----
@@ -3014,6 +3139,95 @@ fn apply_delete_hyperdrive_config(d: &mut Data, clock: &HlcClock, sync_node: &st
     Ok(())
 }
 
+fn apply_request_email_address(
+    d: &mut Data,
+    clock: &HlcClock,
+    sync_node: &str,
+    owner: Option<String>,
+    email: &str,
+    verified: bool,
+    now_secs: i64,
+) -> Result<(crate::mail_addresses::EmailAddress, Option<String>), StoreError> {
+    use crate::mail_addresses as ma;
+    let email = crate::items::check_mailbox("email", email)?;
+    let domain = email.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
+    // (forwarding into a zone routed here would only go in circles)
+    if d.zones.iter().any(|z| z.settings.email_routing && (domain == z.name || domain.ends_with(&format!(".{}", z.name)))) {
+        return invalid(format!("email: {email} is an address of a zone whose mail is routed here"));
+    }
+    let id = ma::id_of(owner.as_deref(), &email);
+    let ts = now();
+    let i = match d.email_addresses.iter().position(|a| a.id == id) {
+        Some(i) => i,
+        None => {
+            if d.email_addresses.iter().filter(|a| a.owner == owner).count() >= ma::MAX_PER_ACCOUNT {
+                return invalid(format!("an account has at most {} destination addresses", ma::MAX_PER_ACCOUNT));
+            }
+            d.tombstones.email_addresses.remove(&id);
+            d.email_addresses.push(ma::EmailAddress { id: id.clone(), owner, email, created: ts.clone(), modified: ts.clone(), ..Default::default() });
+            d.email_addresses.len() - 1
+        }
+    };
+    let a = &d.email_addresses[i];
+    if a.is_verified() {
+        return Ok((a.clone(), None));
+    }
+    let token = if verified {
+        None
+    } else if a.sent_at.is_some_and(|at| now_secs - at < ma::RESEND_AFTER_SECS) {
+        return Ok((a.clone(), None));
+    } else {
+        Some(ma::new_token())
+    };
+    let sync = stamp_next(d, clock, sync_node, false);
+    let a = &mut d.email_addresses[i];
+    match &token {
+        Some((_, kept)) => (a.token_sha256, a.sent_at) = (Some(kept.clone()), Some(now_secs)),
+        None => (a.verified, a.token_sha256, a.sent_at) = (Some(ts.clone()), None, None),
+    }
+    (a.modified, a.sync) = (ts, sync);
+    Ok((a.clone(), token.map(|(t, _)| t)))
+}
+
+/// Once per node, when it first runs a version that forwards only to
+/// verified addresses: the destinations of the forwarding rules it has are
+/// taken as verified, each for the owner of its rule's zone, so that what
+/// was forwarded before goes on being forwarded. (A rule a node of an older
+/// version adds later is not adopted: its destinations need verifying.)
+fn adopt_email_destinations(d: &mut Data, clock: &HlcClock, node: &str) {
+    if d.email_destinations_adopted {
+        return;
+    }
+    d.email_destinations_adopted = true;
+    let mut wanted: Vec<(Option<String>, String)> = Vec::new();
+    for r in d.email_rules.iter().filter(|r| r.action == "forward") {
+        let Some(zone) = d.zones.iter().find(|z| z.id == r.meta.zone_id) else { continue };
+        for to in &r.destinations {
+            if !wanted.iter().any(|(o, e)| *o == zone.owner && e.eq_ignore_ascii_case(to)) {
+                wanted.push((zone.owner.clone(), to.clone()));
+            }
+        }
+    }
+    let ts = now();
+    for (owner, email) in wanted {
+        let id = crate::mail_addresses::id_of(owner.as_deref(), &email);
+        if d.email_addresses.iter().any(|a| a.id == id) {
+            continue;
+        }
+        let sync = stamp_next(d, clock, node, false);
+        d.email_addresses.push(crate::mail_addresses::EmailAddress {
+            id,
+            owner,
+            email,
+            verified: Some(ts.clone()),
+            created: ts.clone(),
+            modified: ts.clone(),
+            sync,
+            ..Default::default()
+        });
+    }
+}
+
 fn apply_save_proxy_rule(
     d: &mut Data,
     clock: &HlcClock,
@@ -3654,6 +3868,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         alert_channels: d.alert_channels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         challenge_widgets: d.challenge_widgets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         hyperdrive_configs: d.hyperdrive_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        email_addresses: d.email_addresses.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         tunnels: d.tunnels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         workflows: d.workflows.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         workflow_instances: d.workflow_instances.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
@@ -3697,6 +3912,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             alert_channels: filter_tombs(&d.tombstones.alert_channels, since),
             challenge_widgets: filter_tombs(&d.tombstones.challenge_widgets, since),
             hyperdrive_configs: filter_tombs(&d.tombstones.hyperdrive_configs, since),
+            email_addresses: filter_tombs(&d.tombstones.email_addresses, since),
             tunnels: filter_tombs(&d.tombstones.tunnels, since),
             workflows: filter_tombs(&d.tombstones.workflows, since),
             workflow_instances: filter_tombs(&d.tombstones.workflow_instances, since),
@@ -3900,6 +4116,7 @@ fn merge_delta_data(
     changed |= merge_collection(&mut rev, clock, &mut d.alert_channels, &mut d.tombstones.alert_channels, payload.alert_channels, payload.tombstones.alert_channels, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.challenge_widgets, &mut d.tombstones.challenge_widgets, payload.challenge_widgets, payload.tombstones.challenge_widgets, |w| w.id.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.hyperdrive_configs, &mut d.tombstones.hyperdrive_configs, payload.hyperdrive_configs, payload.tombstones.hyperdrive_configs, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.email_addresses, &mut d.tombstones.email_addresses, payload.email_addresses, payload.tombstones.email_addresses, |a| a.id.clone(), |a| &a.sync, |a| &mut a.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.tunnels, &mut d.tombstones.tunnels, payload.tunnels, payload.tombstones.tunnels, |t| t.id.clone(), |t| &t.sync, |t| &mut t.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.workflows, &mut d.tombstones.workflows, payload.workflows, payload.tombstones.workflows, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.workflow_instances, &mut d.tombstones.workflow_instances, payload.workflow_instances, payload.tombstones.workflow_instances, crate::workers::workflows::Instance::key, |i| &i.sync, |i| &mut i.sync);
@@ -4471,6 +4688,59 @@ mod tests {
 
     /// A peer with a zone, two firewall rules, a Worker with a route and an
     /// IP list, and an accelerate node that has taken all of it.
+    #[tokio::test]
+    async fn forwarding_destinations_are_adopted_once_then_need_their_link() {
+        use crate::items::EmailRule;
+        let path = std::env::temp_dir().join(format!("fucf-test-{}.json", new_id()));
+        let store = Store::open(&path, vec![]).unwrap();
+        let admins = store.create_zone("example.com").unwrap();
+        let theirs = store.create_zone("example.org").unwrap();
+        store.set_zone_owner_async(&theirs.id, Some("u1".into()), false).await.unwrap();
+        store.save_item::<EmailRule>(&admins.id, None, serde_json::json!({ "address": "a", "destinations": ["Boss@Mail.example", "x@y.example"] }), true).unwrap();
+        store.save_item::<EmailRule>(&theirs.id, None, serde_json::json!({ "address": "b", "destinations": ["x@y.example"] }), true).unwrap();
+        assert!(store.list_email_addresses().is_empty() && !store.is_verified_destination(None, "x@y.example"), "a new node adopts nothing");
+        drop(store);
+        // as written by a version before destinations were verified
+        let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("email_destinations_adopted");
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let store = Store::open(&path, vec![]).unwrap();
+        assert!(store.is_verified_destination(None, "boss@mail.example") && store.is_verified_destination(None, "X@y.example"));
+        assert!(store.is_verified_destination(Some("u1"), "x@y.example") && !store.is_verified_destination(Some("u1"), "boss@mail.example"), "each for its zone's owner");
+        assert_eq!(store.list_email_addresses().len(), 3);
+        let once = store.list_email_addresses();
+        store.delete_email_address_async(&crate::mail_addresses::id_of(Some("u1"), "x@y.example")).await.unwrap();
+        drop(store);
+        let store = Store::open(&path, vec![]).unwrap();
+        assert!(!store.is_verified_destination(Some("u1"), "x@y.example"), "only once");
+        assert_eq!(store.list_email_addresses().len(), 2);
+        assert!(once.iter().all(|a| a.id == crate::mail_addresses::id_of(a.owner.as_deref(), &a.email)), "the same ids on every node");
+
+        // a new one waits for its link; asking again soon sends none
+        let (a, token) = store.request_email_address_async(Some("u1".into()), "new@y.example".into(), false, 1000).await.unwrap();
+        let token = token.unwrap();
+        assert!(!a.is_verified() && !store.is_verified_destination(Some("u1"), "new@y.example"));
+        assert!(store.request_email_address_async(Some("u1".into()), "NEW@y.example".into(), false, 1100).await.unwrap().1.is_none());
+        assert!(store.verify_email_address_async(&a.id, "wrong", 1200).await.is_err());
+        assert!(store.verify_email_address_async(&a.id, &token, 1000 + crate::mail_addresses::LINK_VALID_SECS + 1).await.is_err(), "too old");
+        // a peer gets it, and the link works on whichever node it is followed
+        let peer = temp_store();
+        assert!(peer.merge_delta(&store.export_since(0, None).unwrap(), &peer.clock()).unwrap());
+        assert!(peer.verify_email_address_async(&a.id, &token, 1300).await.unwrap().is_verified());
+        assert!(store.merge_delta(&peer.export_since(0, None).unwrap(), &store.clock()).unwrap());
+        assert!(store.is_verified_destination(Some("u1"), "new@y.example"));
+        assert!(store.verify_email_address_async(&a.id, &token, 1400).await.unwrap().is_verified(), "a second click changes nothing");
+        assert!(store.get_email_address(&a.id).unwrap().token_sha256.is_none(), "the link is spent");
+        // what cannot be a destination
+        assert!(store.request_email_address_async(None, "not an address".into(), false, 0).await.is_err());
+        store.update_setting(&admins.id, "email_routing", serde_json::json!(true)).unwrap();
+        assert!(store.request_email_address_async(None, "me@sub.example.com".into(), false, 0).await.is_err(), "mail routed here would go in circles");
+        // an administrator's word
+        let b = store.request_email_address_async(None, "trusted@y.example".into(), true, 0).await.unwrap();
+        assert!(b.0.is_verified() && b.1.is_none());
+        assert!(!store.set_email_address_verified_async(&b.0.id, false).await.unwrap().is_verified());
+    }
+
     async fn peer_and_accelerate_node() -> (Store, Store, String) {
         let peer = temp_store();
         peer.set_sync_node_id("au".into());

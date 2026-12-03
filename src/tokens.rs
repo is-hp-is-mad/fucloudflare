@@ -105,12 +105,15 @@ pub enum Area {
     /// The account's WAF rules kept for every zone: the vulnerability
     /// patches (crate::vulnpatch).
     AccountWaf,
+    /// The mailboxes e-mail may be forwarded to (crate::mail_addresses).
+    /// Users who are not administrators have their own, as with tunnels.
+    EmailAddresses,
 }
 
 impl Area {
     fn scope(self) -> Scope {
         match self {
-            Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::Fleet | Area::AccountAnalytics | Area::AuditLogs | Area::Backup | Area::Lists | Area::Notifications | Area::Turnstile | Area::Hyperdrive | Area::AccessSettings | Area::Tunnels | Area::AccountWaf => {
+            Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::Fleet | Area::AccountAnalytics | Area::AuditLogs | Area::Backup | Area::Lists | Area::Notifications | Area::Turnstile | Area::Hyperdrive | Area::AccessSettings | Area::Tunnels | Area::AccountWaf | Area::EmailAddresses => {
                 Scope::Account
             }
             Area::Tokens => Scope::User,
@@ -193,6 +196,8 @@ groups! {
     "3c07d4b298994a9397d3f2df9c6efe4e" "Turnstile Sites Write" Turnstile true "Create, change and delete human-check widgets and rotate their secrets";
     "2b9e0f5c7d184a6e93c1a4f8d6e07b52" "Hyperdrive Read" Hyperdrive false "Read Hyperdrive configs (never their database passwords)";
     "e4d71a3c95b2406f8c0e2b9a7f13d6c8" "Hyperdrive Write" Hyperdrive true "Create, change and delete Hyperdrive configs, the databases Workers are bound to";
+    "5bc3f8b21c554832afc660159ab75fa4" "Email Routing Addresses Read" EmailAddresses false "Read the addresses e-mail may be forwarded to";
+    "e4589eb09e63436686cd64252a3aebeb" "Email Routing Addresses Write" EmailAddresses true "Add and remove the addresses e-mail may be forwarded to and send the mails that verify them";
     "1ab03909f7fb4d43ad8970bf29561833" "Access: Organizations, Identity Providers, and Groups Read" AccessSettings false "Read the Access settings (never the client secret) and the ids of its signing keys";
     "611b776ff84c4e9e9ec31805576ae7d5" "Access: Organizations, Identity Providers, and Groups Write" AccessSettings true "Change the Access settings (identity provider, client) and rotate its signing key";
     "efea2ab8357b47888938f101ae5e053f" "Cloudflare Tunnel Read" Tunnels false "Read tunnels, their ingress rules and connections (never their tokens)";
@@ -327,6 +332,7 @@ fn need_segs(segs: &[&str]) -> Need {
         ["hyperdrive", "configs", ..] => Need::Account(Area::Hyperdrive),
         ["access", ..] => Need::Account(Area::AccessSettings),
         ["cfd_tunnel", ..] => Need::Account(Area::Tunnels),
+        ["email", "routing", "addresses", ..] => Need::Account(Area::EmailAddresses),
         ["vuln_patches", ..] => Need::Account(Area::AccountWaf),
         ["fleet", ..] | ["nodes", ..] | ["steering", ..] | ["proxy", ..] | ["system", ..] | ["releases", ..] | ["warp", ..] | ["email", "status"] => {
             Need::Account(Area::Fleet)
