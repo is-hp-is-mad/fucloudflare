@@ -417,8 +417,12 @@ def accounts():
     others = [z["id"] for z in call("GET", "/zones", token=owner)[1] if z["name"] != "editor.test"]
     check([z["name"] for z in call("GET", "/zones", token=viewer)[1]] == ["editor.test"]
           and all(call("GET", f"/zones/{z}", token=viewer)[0] == 404 for z in others)
-          and call("POST", "/kv/namespaces", {"title": "x"}, token=viewer)[0] == 403,
-          "an editor sees only the zones they made, and changes no account-level objects")
+          and call("POST", "/hyperdrive/configs", {"name": "x", "origin": {"host": "db.example.test", "port": 5432, "database": "d", "user": "u", "password": "p", "scheme": "postgres"}}, token=viewer)[0] == 403,
+          "an editor sees only the zones they made, and changes no administrators' objects")
+    # Workers objects are per user now: an editor makes their own, within a quota
+    st, r, _ = call("POST", "/kv/namespaces", {"title": "editors"}, token=viewer)
+    check(st == 200 and [n["title"] for n in call("GET", "/kv/namespaces", token=viewer)[1]] == ["editors"],
+          "an editor makes a KV namespace of their own and sees only theirs")
     owner_id = me["id"]
     check(call("PATCH", f"/users/{owner_id}", {"role": "viewer"}, token=owner)[0] == 409 and call("DELETE", f"/users/{owner_id}", token=owner)[0] == 409, "the last administrator stays one")
     check(call("PATCH", f"/users/{uid}", {"disabled": True}, token=owner)[0] == 200 and call("GET", "/zones", token=viewer)[0] == 401
@@ -920,7 +924,7 @@ def run():
     check(api("DELETE", f"{packs}/{pack['id']}")[0] == 200 and api("GET", packs)[1]["result"] == [], "order withdrawn")
 
     print("misc")
-    check(api("GET", f"/zones/{zid}/settings")[1]["result"][0]["id"] == "always_use_https", "settings listed")
+    check("always_use_https" in [s["id"] for s in api("GET", f"/zones/{zid}/settings")[1]["result"]], "settings listed")
     c = http.client.HTTPConnection("127.0.0.1", API, timeout=5)
     c.request("GET", "/client/v4/zones")
     r = c.getresponse()

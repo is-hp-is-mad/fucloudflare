@@ -102,7 +102,7 @@ def t3_003(ctx: TestContext) -> None:
         kv_bindings={"KV": kv_id},
         crons=["* * * * *"],
     )
-    assert c.edge("peer_a", "/__scheduled", host=f"{tag}.test")[0] == 200
+    assert c.api("peer_a", "POST", ContractConfig.WORKER_CRON_TRIGGER_PATH.format(name=f"ckv-{tag}"), {})[0] == 200
     d = json.loads(c.edge("peer_a", "/check", host=f"{tag}.test")[2])
     assert d["last"] and int(d["last"]) > 1_700_000_000_000
 
@@ -125,7 +125,7 @@ def t3_004(ctx: TestContext) -> None:
         c.api("peer_a", "PUT", f"{ContractConfig.WORKER_SCRIPTS_PATH}/cd1-{tag}", raw=code)
         c.api("peer_a", "PATCH", f"{ContractConfig.WORKER_SCRIPTS_PATH}/cd1-{tag}/settings", {"d1_bindings": {"DB": db_id}, "crons": ["* * * * *"]})
         c.api("peer_a", "POST", f"/zones/{z['id']}/workers/routes", {"pattern": f"{tag}.test/*", "script": f"cd1-{tag}"})
-        assert c.edge("peer_a", "/__scheduled", host=f"{tag}.test")[0] == 200
+        assert c.api("peer_a", "POST", ContractConfig.WORKER_CRON_TRIGGER_PATH.format(name=f"cd1-{tag}"), {})[0] == 200
         c.restart("peer_a")
         st, _, body = c.edge("peer_a", "/read", host=f"{tag}.test")
         assert st == 200 and json.loads(body)["c"] == 1
