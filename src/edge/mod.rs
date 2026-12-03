@@ -328,7 +328,7 @@ pub fn panel_origin(origin: &str, panel_host: &str) -> anyhow::Result<Target> {
         h2: false,
         block_private_ips: false,
         block_fleet: false,
-        relay: None,
+        relay: Vec::new(),
     })
 }
 
@@ -1177,6 +1177,11 @@ pub struct Edge {
     /// What a node that passes a panel request on sets [`PANEL_HOP`] to
     /// (derived from the fleet's API token, which all nodes share).
     pub panel_seal: std::sync::OnceLock<String>,
+    /// The other seal [`PANEL_HOP`] and [`SYNC_DIRECT`] are taken with: a
+    /// full node sends the token's form (what nodes before the edge secret
+    /// know) and takes the edge secret's too, which accelerate nodes started
+    /// with a credential send (crate::fleetkey).
+    pub panel_seal_also: std::sync::OnceLock<String>,
     /// Internal loopback listeners of this node (API, HTTP/3 front) that
     /// worker subrequests must not reach directly.
     pub internal_listeners: std::sync::OnceLock<Vec<SocketAddr>>,
@@ -1383,6 +1388,7 @@ impl Edge {
             panel: Default::default(),
             panel_origin: Default::default(),
             panel_seal: Default::default(),
+            panel_seal_also: Default::default(),
             internal_listeners: Default::default(),
             geo: Default::default(),
             reputation: Default::default(),
@@ -1672,7 +1678,7 @@ impl Edge {
             // (the upper tier is a node of the fleet, asked as a visitor would ask it)
             block_private_ips: restricted && !tiered,
             block_fleet: restricted && !tiered,
-            relay: None,
+            relay: Vec::new(),
         })
     }
 
@@ -2150,7 +2156,7 @@ impl Edge {
                     h2: false,
                     block_private_ips,
                     block_fleet: false,
-                    relay: None,
+                    relay: Vec::new(),
                 };
                 strip_hop_by_hop(&mut map);
                 map.append("cdn-loop", HeaderValue::from_static(LOOP_TOKEN));
@@ -2205,13 +2211,13 @@ impl Edge {
         // it holds. Whatever does not prove to be one of these goes on as any
         // other request (an unknown `/cdn-cgi/` path, for the last two), and
         // the protocol's headers are never taken from a visitor.
-        if req.headers().contains_key(tunnel::RELAY_HEADER) {
+        if req.headers().contains_key(tunnel::RELAY2_HEADER) || req.headers().contains_key(tunnel::RELAY_HEADER) {
             if let Some(resp) = self.clone().tunnel_relayed(ip, &mut req).await {
                 return Ok(resp);
             }
         }
         // the same for a NODE record (an origin inside the fleet) that names this node
-        if req.headers().contains_key(tunnel::NODE_RELAY_HEADER) {
+        if req.headers().contains_key(tunnel::NODE_RELAY2_HEADER) || req.headers().contains_key(tunnel::NODE_RELAY_HEADER) {
             if let Some(resp) = self.clone().node_relayed(ip, &mut req).await {
                 return Ok(resp);
             }
@@ -2331,10 +2337,11 @@ impl Edge {
                 }
                 return Ok(resp);
             }
-            // passed on by another node of the fleet: it proves that with a value derived from the fleet's token
+            // passed on by another node of the fleet: it proves that with a value derived from the fleet's token or edge secret
             // (a node's address alone is not enough: other programs on that host can connect from it too)
             let seal = self.panel_seal.get();
-            let sealed = |name: &str| req.headers().get(name).is_some_and(|v| seal.is_some_and(|seal| crate::auth::ct_eq(v.as_bytes(), seal.as_bytes())));
+            let seals = [seal, self.panel_seal_also.get()];
+            let sealed = |name: &str| req.headers().get(name).is_some_and(|v| seals.iter().flatten().any(|seal| crate::auth::ct_eq(v.as_bytes(), seal.as_bytes())));
             let hopped = sealed(PANEL_HOP);
             let is_node = cgi::is_fucf_node(ip, &self.store.snapshot().nodes);
             let from_node = hopped && is_node;
@@ -2350,7 +2357,7 @@ impl Edge {
                 h2: false,
                 block_private_ips: false,
                 block_fleet: false,
-                relay: None,
+                relay: Vec::new(),
             };
             let target = match self.panel_origin.get() {
                 _ if direct => local.clone(),

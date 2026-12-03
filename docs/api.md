@@ -381,8 +381,9 @@ curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" 
   name, and the record is left out of zone exports and transfers.
 - A request that reaches the named node goes to the address straight away. One that reaches another
   node is handed to the named node over HTTPS, under the visitor's host name, with a header signed
-  with a key derived from the fleet's API token (only taken from the fleet's node addresses, within
-  60 seconds); that node sends it on to the address. WebSockets and gRPC go along.
+  with a key derived from the fleet's edge secret (only taken from the fleet's node addresses, within
+  60 seconds), over TLS pinned to the fleet's relay identity (see "Between nodes"); that node sends it
+  on to the address. WebSockets and gRPC go along.
 - Several `NODE` records at a name share its requests by their weights; a name has `NODE` records or
   `A` / `AAAA` / `CNAME` records, not both (`409`).
 - The node must be in the node list when the record is written (`400` otherwise). A record whose node
@@ -3688,6 +3689,9 @@ POST   /fleet/{node}/detect/apply         {"fields": ["colo", "ipv4", "ipv6", "c
 GET    /fleet/airports?code=NRT           one airport of the embedded table
 GET    /fleet/airports?lat=..&lon=..      the airport a place is named after, and the five nearest
 POST   /fleet/locate                      {"ip": "..."}: GeoIP place of a public address and the airport it is named after
+GET    /fleet/security                    {"strict_relays", "revoked_accelerate", "modified_on"}: see "Between nodes"
+PUT    /fleet/security  PATCH             {"strict_relays": true|false, "revoked_accelerate": ["node name", ...]}: the fields
+                                           given are changed (admins; 409 on an accelerate node)
 GET    /nodes
 POST   /nodes                             {"name", "ipv4", "ipv6", "continents", "enabled", "traffic_dns_gb", "traffic_throttle_gb",
                                            "traffic_limit_gb", "traffic_period": "month|day", "traffic_reset_day", "rate_limit_mbps",
@@ -3790,7 +3794,9 @@ its country, `role` = `accelerate` on an accelerate node, `auto_registered: true
 true`. A record with `awaiting_probe` is not handed out in DNS answers (nor in zone transfers, nor
 as a decoy target) until the health probes of the answering node have seen it up; the first peer
 whose probes see it up twice clears the mark. An accelerate node writes through a peer
-(`POST /nodes`, `PATCH /nodes/{id}` with the fleet token). A node that has a record only fills empty
+(`POST /nodes`, `PATCH /nodes/{id}` with its accelerate credential or the fleet token; with a
+credential it may add only its own record, as an accelerate node, and fill only its own empty
+`colo`, `ipv4` and `ipv6`). A node that has a record only fills empty
 fields: `colo` when it is `null`, the name does not already spell an airport code (`nrt2`) and the
 confidence is `high` or `medium`; `ipv4`/`ipv6` when empty, only on a record it added itself.
 Nothing set by an administrator is overwritten.
@@ -4081,19 +4087,79 @@ token, or from an address that failed 20 times within 10 minutes, the answer is 
 (more are answered 429).
 
 A node with no connection of a tunnel sends the visitor's request over HTTPS to a node that has one,
-with a `fucf-tunnel-relay` header signed with a key derived from the fleet's API token; nodes tell
-each other which tunnels they hold every 5 seconds with a signed `POST /cdn-cgi/tunnel/presence`.
-Neither is stored. Headers starting `fucf-tunnel-` that visitors send are removed.
+with a `fucf-tunnel-relay2` header signed with a key derived from the fleet's edge secret, over TLS
+pinned to the fleet's relay identity; nodes tell each other which tunnels they hold every 5 seconds
+with a signed `POST /cdn-cgi/tunnel/presence`. Neither is stored. Headers starting `fucf-tunnel-`
+that visitors send are removed. See "Between nodes" for the relays of nodes not upgraded yet.
 
 ### Between nodes
 
-These are for the fleet itself (the API token or a peer's credentials), not for tools:
+These are for the fleet itself (the API token, an accelerate credential or a peer's credentials), not
+for tools:
 
 ```
-GET    /replication/state                 what a node reports, and what it should run
-GET    /replication/whoami                {"ip": "..."}: the address this request came from (only the fleet token, 403 for
-                                           anything else; null when the API was reached without the edge)
-POST   /replication/report                a node's traffic, security events and status
+GET    /replication/state                 what a node reports, and what it should run (the fleet token)
+GET    /replication/whoami                {"ip": "..."}: the address this request came from (the fleet token or an
+                                           accelerate credential, 403 for anything else; null when the API was reached
+                                           without the edge)
+POST   /replication/report                a node's traffic, security events and status (the fleet token)
 GET    /replication/sync                  ?since=&epoch=&since_accounts=&epoch_accounts=: what changed since then
 POST   /replication/sync                  changes pushed by a peer
 ```
+
+#### Accelerate credentials
+
+The fleet token (`--api-token`, `<data-dir>/api_token`) can do everything, so it belongs on the
+peers only. An accelerate node is started with a credential made for its name instead:
+
+```sh
+fucf accelerate-key --node tyo1            # on a peer: reads --api-token or <data-dir>/api_token
+fucf --role accelerate --api-token fucf_acc1.tyo1.<...> --peers peer.example.com ...
+```
+
+- The credential is `fucf_acc1.<node>.<edge secret>.<mac>`: the fleet's edge secret (an HMAC of the
+  token, which the token cannot be worked back from) and a MAC over the name made with the token.
+  Only the token makes one; the peers check it with the token. Names are lowercase letters, digits
+  and `-`, at most 63.
+- A node started with one is an accelerate node under that name: `--role` must be `accelerate`, and a
+  different `--node-name` is refused at start. The peers take its role and name from the credential,
+  not from the `role=` or `node=` it sends (another `node=` is `403`, code 9109).
+- It reaches only `GET`/`POST /replication/sync` (the configuration and the `kv` and `d1` domains,
+  never the accounts or the other domains; it pushes only its own reports), `GET /replication/whoami`,
+  `GET /releases/{sha256}/binary`, `POST /nodes` (only its own record, `role` `accelerate`,
+  `auto_registered` and `awaiting_probe` true, while there is none) and `PATCH /nodes/{id}` (only its
+  own empty `colo`, `ipv4`, `ipv6`). Everything else is `403`.
+- It still gets the configuration in full, secrets included (certificate keys, Access keys, origin
+  passwords), as it needs them to serve.
+- `PUT /fleet/security {"revoked_accelerate": ["tyo1"]}` revokes a name: its credential is answered
+  `401` from then on. The host still knows the edge secret, so also remove it from the node list
+  (relays and presence are only taken from node addresses); to shut it out of everything, change the
+  token and give every accelerate node a new credential.
+- An accelerate node still started with the token works as before (it says it is accelerate).
+
+#### The edge secret and relays between nodes
+
+Secrets the whole edge needs come from the edge secret, not the token: the keys of tunnel relays,
+presence and NODE hand-overs, the relay identity, the seal of panel hops and of syncs sent straight
+to a node, WAF clearances (challenges, widget tokens, waiting room admissions) and SRS addresses.
+
+- Relays (tunnel relays, `POST /cdn-cgi/tunnel/presence`, NODE and `origin_node` hand-overs) go over
+  TLS pinned to the relay identity: an Ed25519 key derived from the edge secret, which a node shows
+  to a client that offers ALPN `fucf-relay/1`. A party in the way can neither read nor change them,
+  body included. The headers (`fucf-tunnel-relay2`, `fucf-tunnel-presence2`, `fucf-node-relay2`)
+  are signed with a key derived from the edge secret.
+- While `strict_relays` is off, an upgraded full node also sends the token-signed headers of nodes
+  not upgraded yet (`fucf-tunnel-relay`, `fucf-tunnel-presence`, `fucf-node-relay`) and takes them;
+  when a node does not show the relay identity it falls back to unverified TLS to it for 60 seconds.
+  An active attacker on the path can force that fallback, as before.
+- `PUT /fleet/security {"strict_relays": true}` (synced to every node): relays go only pinned and
+  signed with the edge secret; the token-signed headers are ignored. Turn it on once no node runs an
+  older build: nodes not upgraded can then neither relay to nor take relays from the others.
+- Clearances and SRS addresses made with the token before the upgrade are still taken by full nodes.
+  New ones are made with the edge secret, which nodes not upgraded yet do not take: during the
+  roll-out a visitor may see a challenge again when moved to such a node.
+
+Roll-out order: 1) upgrade every peer; 2) upgrade every accelerate node (still with the token);
+3) on a peer, `fucf accelerate-key --node <name>` for each accelerate node and restart it with that
+credential in place of the token (`--api-token`); 4) when every node
+runs the new build, `PUT /fleet/security {"strict_relays": true}`.

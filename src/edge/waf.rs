@@ -226,6 +226,8 @@ pub struct Waf {
     /// The rate limit counts of the other nodes, and the hottest here for them.
     fleet: super::fleetrate::FleetRate,
     key: hmac::Key,
+    /// A key whose clearances are still taken, not made (see [`Waf::also_taking`]).
+    former: Option<hmac::Key>,
 }
 
 fn unix_now() -> u64 {
@@ -247,8 +249,25 @@ impl Waf {
     /// A WAF whose challenge clearances are derived from `secret`: every node
     /// started with the same secret accepts them, and they survive restarts.
     pub fn with_secret(secret: &[u8]) -> Self {
+        Waf::with_key(Self::derive(secret))
+    }
+
+    fn derive(secret: &[u8]) -> hmac::Key {
         let derived = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, b"fucf challenge clearance"), secret);
-        Waf::with_key(hmac::Key::new(hmac::HMAC_SHA256, derived.as_ref()))
+        hmac::Key::new(hmac::HMAC_SHA256, derived.as_ref())
+    }
+
+    /// The same, also taking (never making) what was made with `former`:
+    /// the clearances, widget tokens and admissions nodes made with the
+    /// fleet's token before they had the edge secret (crate::fleetkey).
+    pub fn also_taking(mut self, former: Option<&[u8]>) -> Self {
+        self.former = former.map(Self::derive);
+        self
+    }
+
+    /// The keys a MAC is checked with: this node's, then the former one.
+    fn keys(&self) -> impl Iterator<Item = &hmac::Key> {
+        std::iter::once(&self.key).chain(self.former.as_ref())
     }
 
     fn with_key(key: hmac::Key) -> Self {
@@ -261,6 +280,7 @@ impl Waf {
             origin_logged: Mutex::default(),
             fleet: Default::default(),
             key,
+            former: None,
         }
     }
 
@@ -459,7 +479,7 @@ impl Waf {
     /// Whether `mac_hex` is [`Waf::mac`] of `data`.
     pub fn mac_ok(&self, data: &str, mac_hex: &str) -> bool {
         let bytes: Option<Vec<u8>> = (0..mac_hex.len() / 2).map(|i| mac_hex.get(i * 2..i * 2 + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
-        mac_hex.len() == 64 && bytes.is_some_and(|m| hmac::verify(&self.key, data.as_bytes(), &m).is_ok())
+        mac_hex.len() == 64 && bytes.is_some_and(|m| self.keys().any(|key| hmac::verify(key, data.as_bytes(), &m).is_ok()))
     }
 
     pub fn clearance_token(&self, zone_id: &str, ip: IpAddr) -> String {
@@ -480,7 +500,7 @@ impl Waf {
                     .collect();
                 expiry > unix_now()
                     && mac_bytes
-                        .is_some_and(|m| hmac::verify(&self.key, format!("{zone_id}|{ip}|{expiry}").as_bytes(), &m).is_ok())
+                        .is_some_and(|m| self.keys().any(|key| hmac::verify(key, format!("{zone_id}|{ip}|{expiry}").as_bytes(), &m).is_ok()))
             })
     }
 
@@ -893,6 +913,15 @@ mod tests {
         let mut req = info("/");
         req.headers.push(("cookie".into(), format!("{CLEARANCE_COOKIE}={}", a.clearance_token("z", req.ip.unwrap()))));
         assert!(a.has_clearance("z", &req) && b.has_clearance("z", &req) && !c.has_clearance("z", &req));
+        // an upgraded full node makes clearances with the new secret and still takes the old ones;
+        // an accelerate node with a credential knows only the new one
+        let full = Waf::with_secret(b"edge").also_taking(Some(b"fleet"));
+        let accel = Waf::with_secret(b"edge");
+        assert!(full.has_clearance("z", &req) && !accel.has_clearance("z", &req), "made with the token before the upgrade");
+        let mut req = info("/");
+        req.headers.push(("cookie".into(), format!("{CLEARANCE_COOKIE}={}", full.clearance_token("z", req.ip.unwrap()))));
+        assert!(accel.has_clearance("z", &req) && !a.has_clearance("z", &req));
+        assert!(accel.mac_ok("x", &full.mac("x")) && full.mac_ok("x", &a.mac("x")) && !accel.mac_ok("x", &a.mac("x")));
     }
 
     #[test]

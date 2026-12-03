@@ -31,6 +31,13 @@ pub enum Tls {
     /// Encrypt, but accept any certificate.
     NoVerify,
     Verify,
+    /// Another node of the fleet: offer the relay ALPN and take only the
+    /// fleet's relay identity (see crate::edge::tls::relay_identity).
+    Pinned,
+    /// The same, but a node that does not answer with the relay identity
+    /// (one not upgraded yet) is spoken to as with [`Tls::NoVerify`]: what
+    /// relays do until the fleet's relays are strict (crate::fleetkey).
+    PinnedFirst,
 }
 
 /// Where and how to reach an origin.
@@ -54,10 +61,10 @@ pub struct Target {
     /// zones of users who are not administrators, whose origins may not be
     /// inside the fleet (crate::store::Zone::restricted_origins).
     pub block_fleet: bool,
-    /// The value of the header that has another node of the fleet send the
-    /// request on to an origin of its own (crate::store::NODE records; see
-    /// `Edge::node_relayed`): the target is then that node.
-    pub relay: Option<String>,
+    /// The headers (and their values) that have another node of the fleet
+    /// send the request on to an origin of its own (crate::store::NODE records;
+    /// see `Edge::node_relayed`): the target is then that node.
+    pub relay: Vec<(&'static str, String)>,
 }
 
 impl Target {
@@ -105,7 +112,7 @@ impl Target {
                 h2,
                 block_private_ips: false,
                 block_fleet: false,
-                relay: None,
+                relay: Vec::new(),
             },
             base_path,
         ))
@@ -235,6 +242,33 @@ struct Connector {
     block_private_ips: bool,
     /// Set for a target that may not be a node of the fleet.
     fleet: Option<FleetCheck>,
+    /// [`Tls::PinnedFirst`]: how to speak to a node that does not answer with the relay identity.
+    fallback: Option<Fallback>,
+}
+
+/// Unverified TLS for nodes that do not answer relays with the fleet's relay
+/// identity yet, and which of them did not lately (tried that way first for
+/// [`UNPINNED_FOR`], not again with the identity each time).
+#[derive(Clone)]
+struct Fallback {
+    connector: TlsConnector,
+    unpinned: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+}
+
+const UNPINNED_FOR: Duration = Duration::from_secs(60);
+
+impl Fallback {
+    fn lately(&self, at: &str) -> bool {
+        self.unpinned.lock().unwrap().get(at).is_some_and(|since| since.elapsed() < UNPINNED_FOR)
+    }
+
+    fn note(&self, at: &str) {
+        let mut unpinned = self.unpinned.lock().unwrap();
+        if unpinned.len() > 1024 {
+            unpinned.retain(|_, since| since.elapsed() < UNPINNED_FOR);
+        }
+        unpinned.insert(at.to_string(), std::time::Instant::now());
+    }
 }
 
 impl tower_service::Service<Uri> for Connector {
@@ -247,7 +281,7 @@ impl tower_service::Service<Uri> for Connector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let (tls, h2_to, block_private_ips, fleet) = (self.tls.clone(), self.h2_to.clone(), self.block_private_ips, self.fleet.clone());
+        let (tls, h2_to, block_private_ips, fleet, fallback) = (self.tls.clone(), self.h2_to.clone(), self.block_private_ips, self.fleet.clone(), self.fallback.clone());
         Box::pin(async move {
             let h2 = h2_to.is_some();
             let (host, port) = h2_to.unwrap_or_else(|| {
@@ -274,17 +308,37 @@ impl tower_service::Service<Uri> for Connector {
             if fleet.is_some_and(|in_fleet| addrs.iter().any(|a| in_fleet(a.ip().to_canonical()))) {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to connect to a node of the fleet"));
             }
-            let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addrs.as_slice()))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
-            let _ = tcp.set_nodelay(true);
+            let connect = || async {
+                let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addrs.as_slice()))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+                let _ = tcp.set_nodelay(true);
+                Ok::<TcpStream, io::Error>(tcp)
+            };
+            let shake = |connector: TlsConnector, name: ServerName<'static>, tcp: TcpStream| async move {
+                tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, tcp))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))?
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS: {e}")))
+            };
+            let tcp = connect().await?;
             let stream = match tls {
                 None => Stream::Plain(tcp),
                 Some((connector, name)) => {
-                    let s = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, tcp))
-                        .await
-                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))?
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS: {e}")))?;
+                    let at = format!("{host}:{port}");
+                    let s = match fallback {
+                        // a node not upgraded yet, lately: as it was
+                        Some(f) if f.lately(&at) => shake(f.connector.clone(), name, tcp).await?,
+                        Some(f) => match shake(connector, name.clone(), tcp).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::debug!(node = %at, "no relay identity there ({e}): unverified TLS, as before the edge secret");
+                                f.note(&at);
+                                shake(f.connector.clone(), name, connect().await?).await?
+                            }
+                        },
+                        None => shake(connector, name, tcp).await?,
+                    };
                     if h2 && s.get_ref().1.alpn_protocol() != Some(b"h2") {
                         return Err(io::Error::other("the origin does not offer HTTP/2, which gRPC needs"));
                     }
@@ -308,6 +362,10 @@ pub struct Upstream {
     /// The same, offering only HTTP/2.
     verify_h2: Arc<ClientConfig>,
     no_verify_h2: Arc<ClientConfig>,
+    /// For [`Tls::Pinned`], once the edge secret is known.
+    pinned: std::sync::RwLock<Option<Arc<ClientConfig>>>,
+    /// The nodes [`Tls::PinnedFirst`] found without the relay identity lately.
+    unpinned: Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 fn only_h2(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
@@ -344,8 +402,20 @@ impl Upstream {
             verify,
             no_verify,
             fleet: None,
+            pinned: Default::default(),
+            unpinned: Default::default(),
         })
     }
+
+    /// Relay to the other nodes of the fleet whose edge secret is `edge`
+    /// over TLS pinned to its relay identity ([`Tls::Pinned`]).
+    pub fn pin_relays(&self, edge: &str) -> anyhow::Result<()> {
+        let cfg = super::tls::relay_client_config(edge)?;
+        *self.pinned.write().unwrap() = Some(cfg);
+        self.clients.lock().unwrap().retain(|key, _| !matches!(key.0, Tls::Pinned | Tls::PinnedFirst));
+        Ok(())
+    }
+
 
     /// The same, refusing what `in_fleet` says is an address of the fleet
     /// for the targets that set `block_fleet`.
@@ -368,6 +438,11 @@ impl Upstream {
         }
         let tls = match t.tls {
             Tls::Off => None,
+            Tls::Pinned | Tls::PinnedFirst => {
+                let cfg = self.pinned.read().unwrap().clone().ok_or_else(|| UpstreamError::Tls("this node knows no relay identity of the fleet".into()))?;
+                let name = ServerName::try_from(t.sni.clone()).map_err(|_| UpstreamError::Tls(format!("invalid server name '{}'", t.sni)))?;
+                Some((TlsConnector::from(cfg), name))
+            }
             mode => {
                 let cfg = match (mode == Tls::Verify, t.h2) {
                     (true, false) => &self.verify,
@@ -391,11 +466,13 @@ impl Upstream {
                 .http2_keep_alive_interval(Duration::from_secs(30))
                 .http2_keep_alive_timeout(Duration::from_secs(20));
         }
+        let fallback = (t.tls == Tls::PinnedFirst).then(|| Fallback { connector: TlsConnector::from(self.no_verify.clone()), unpinned: self.unpinned.clone() });
         let client = builder.build(Connector {
             tls,
             h2_to,
             block_private_ips: t.block_private_ips,
             fleet: self.fleet.clone().filter(|_| t.block_fleet),
+            fallback,
         });
         if clients.len() > 512 {
             clients.clear(); // unbounded SNI variety: drop the pools and start over
@@ -427,8 +504,10 @@ impl Upstream {
         let host_value = hyper::header::HeaderValue::from_str(&target.host_header)
             .map_err(|_| UpstreamError::Other("invalid host header".into()))?;
         req.headers_mut().insert(hyper::header::HOST, host_value);
-        if let Some(relay) = target.relay.as_deref().and_then(|v| hyper::header::HeaderValue::from_str(v).ok()) {
-            req.headers_mut().insert(super::tunnel::NODE_RELAY_HEADER, relay);
+        for (name, value) in &target.relay {
+            if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
+                req.headers_mut().insert(*name, value);
+            }
         }
         match tokio::time::timeout(RESPONSE_TIMEOUT, client.request(req)).await {
             Err(_) => Err(UpstreamError::Timeout),

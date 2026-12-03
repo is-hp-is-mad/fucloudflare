@@ -420,6 +420,11 @@ pub struct Data {
     /// whole; left out while unset (the defaults apply).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_limits: Option<crate::workers::quota::WorkerLimits>,
+    /// The fleet's own security settings (crate::fleetkey): strict relays,
+    /// revoked accelerate credentials. Newest wins as a whole; left out
+    /// while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_security: Option<crate::fleetkey::FleetSecurity>,
     /// Tunnels to private networks (crate::tunnel), with the digests of
     /// their secrets; left out while empty, like the widgets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -580,6 +585,8 @@ pub struct Snapshot {
     pub vuln_patches: Option<Arc<crate::vulnpatch::matcher::Compiled>>,
     /// The Workers limits in effect (crate::workers::quota).
     pub worker_limits: crate::workers::quota::WorkerLimits,
+    /// The fleet's security settings in effect (crate::fleetkey).
+    pub fleet_security: crate::fleetkey::FleetSecurity,
 }
 
 /// Enabled rules of one zone, compiled, sorted by `key`. `$name` in an
@@ -749,6 +756,7 @@ impl Snapshot {
                 data.vuln_rule_sets.iter().find(|v| v.id == crate::vulnpatch::SET_ID),
             ),
             worker_limits: crate::workers::quota::current(data),
+            fleet_security: data.fleet_security.clone().unwrap_or_default(),
         }
     }
 
@@ -981,6 +989,9 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     if let Some(l) = &mut d.worker_limits {
         bump(&mut l.sync);
     }
+    if let Some(f) = &mut d.fleet_security {
+        bump(&mut f.sync);
+    }
     macro_rules! bump_items {
         ($($field:ident),* $(,)?) => {
             $(for x in &mut d.$field { bump(&mut x.meta.sync); })*
@@ -1186,6 +1197,8 @@ struct ConfigDeltaPayload {
     access_keys: Option<crate::edge::access::keys::AccessKeys>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worker_limits: Option<crate::workers::quota::WorkerLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fleet_security: Option<crate::fleetkey::FleetSecurity>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     vuln_configs: Vec<crate::vulnpatch::VulnConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1599,6 +1612,26 @@ impl Store {
             l.sync = stamp_next(d, clock, node, false);
             d.worker_limits = Some(l.clone());
             Ok(l)
+        })
+        .await
+    }
+
+    /// The fleet's security settings in effect (crate::fleetkey).
+    pub fn fleet_security(&self) -> crate::fleetkey::FleetSecurity {
+        self.data.lock().unwrap().fleet_security.clone().unwrap_or_default()
+    }
+
+    /// Replace the fleet's security settings with what `update` makes of those in effect.
+    pub async fn set_fleet_security_async<F>(&self, update: F) -> Result<crate::fleetkey::FleetSecurity, StoreError>
+    where
+        F: FnOnce(&crate::fleetkey::FleetSecurity) -> Result<crate::fleetkey::FleetSecurity, StoreError> + Send + 'static,
+    {
+        self.mutate_async(move |d, clock, node| {
+            let mut f = update(&d.fleet_security.clone().unwrap_or_default())?;
+            f.modified_on = now();
+            f.sync = stamp_next(d, clock, node, false);
+            d.fleet_security = Some(f.clone());
+            Ok(f)
         })
         .await
     }
@@ -3629,6 +3662,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         access_settings: d.access_settings.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         access_keys: d.access_keys.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         worker_limits: d.worker_limits.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
+        fleet_security: d.fleet_security.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         vuln_configs: d.vuln_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         vuln_rule_sets: d.vuln_rule_sets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
@@ -3958,6 +3992,15 @@ fn merge_delta_data(
             rev = rev.saturating_add(1);
             l.sync.local_rev = rev;
             d.worker_limits = Some(l);
+            changed = true;
+        }
+    }
+    if let Some(mut f) = payload.fleet_security {
+        observe_meta(clock, &mut f.sync, now_ms);
+        if d.fleet_security.as_ref().is_none_or(|cur| f.sync.wins_over(&cur.sync)) {
+            rev = rev.saturating_add(1);
+            f.sync.local_rev = rev;
+            d.fleet_security = Some(f);
             changed = true;
         }
     }

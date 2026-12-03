@@ -64,7 +64,7 @@ async fn a_node_record_reaches_the_loopback_of_this_node_and_of_another_one() {
     env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2" })).unwrap();
     for (edge, name) in [(&env.edge, "a"), (&b, "b")] {
         let _ = edge.node_name.set(name.into());
-        edge.tunnels.set_secret(FLEET_TOKEN);
+        edge.use_fleet_token(FLEET_TOKEN);
         edge.tunnels.addrs.lock().unwrap().insert("a".into(), ([127, 0, 0, 1], env.tls_port).into());
         edge.tunnels.addrs.lock().unwrap().insert("b".into(), ([127, 0, 0, 1], b_tls_port).into());
     }
@@ -110,7 +110,7 @@ async fn a_node_record_reaches_the_loopback_of_this_node_and_of_another_one() {
 #[tokio::test]
 async fn a_node_record_to_a_node_that_is_not_there_is_a_530() {
     let env = setup().await;
-    env.edge.tunnels.set_secret(FLEET_TOKEN);
+    env.edge.use_fleet_token(FLEET_TOKEN);
     let _ = env.edge.node_name.set("a".into());
     env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
     let gone = env.store.save_node(None, json!({ "name": "gone", "ipv4": "192.0.2.9" })).unwrap();
@@ -231,7 +231,7 @@ async fn a_websocket_reaches_a_node_records_origin_through_another_node() {
     env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2" })).unwrap();
     for (edge, name) in [(&env.edge, "a"), (&b, "b")] {
         let _ = edge.node_name.set(name.into());
-        edge.tunnels.set_secret(FLEET_TOKEN);
+        edge.use_fleet_token(FLEET_TOKEN);
         edge.tunnels.addrs.lock().unwrap().insert("a".into(), ([127, 0, 0, 1], env.tls_port).into());
     }
     // a raw service on a's loopback that takes the upgrade and echoes
@@ -285,7 +285,7 @@ async fn a_node_records_origin_that_fails_through_another_node_shows_visitors_no
     env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2" })).unwrap();
     for (edge, name) in [(&env.edge, "a"), (&b, "b")] {
         let _ = edge.node_name.set(name.into());
-        edge.tunnels.set_secret(FLEET_TOKEN);
+        edge.use_fleet_token(FLEET_TOKEN);
         edge.tunnels.addrs.lock().unwrap().insert("a".into(), ([127, 0, 0, 1], env.tls_port).into());
         edge.tunnels.addrs.lock().unwrap().insert("b".into(), ([127, 0, 0, 1], b_tls_port).into());
     }
@@ -366,4 +366,117 @@ async fn a_users_zone_cannot_send_its_visitors_to_nodes_of_the_fleet() {
     let snap = env.store.snapshot();
     let info = ReqInfo { host: "www.admin.example".into(), path: "/".into(), method: "GET".into(), ..Default::default() };
     assert_eq!(env.edge.resolve_target(&snap, snap.edge_zone("www.admin.example").unwrap(), &info).unwrap().host, "203.0.113.7");
+}
+
+/// A hand-over header for the origin at `port` on this node's loopback,
+/// signed the way nodes before the edge secret sign it (`v2` false: the
+/// token's key) or the way nodes sign it now (the edge secret's).
+fn hand_over(v2: bool, port: u16, host: &str) -> String {
+    let now = chrono::Utc::now().timestamp().to_string();
+    let port = port.to_string();
+    let fields = [now.as_str(), "127.0.0.1", &port, "http", "-", host];
+    let (seed, label, name) = if v2 {
+        (crate::fleetkey::relay_key_seed(&crate::fleetkey::edge_secret(FLEET_TOKEN)), "node-origin2", "Fucf-Node-Relay2")
+    } else {
+        (crate::acme::sha256(format!("fucf tunnel relay\n{FLEET_TOKEN}").as_bytes()), "node-origin", "Fucf-Node-Relay")
+    };
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &seed);
+    let signed = [&[label][..], &fields[..]].concat().join("\n");
+    let tag: String = ring::hmac::sign(&key, signed.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{name}: {} {tag}\r\n", fields.join(" "))
+}
+
+/// Turn the fleet's strict relays on or off.
+async fn strict_relays(store: &Store, on: bool) {
+    store
+        .set_fleet_security_async(move |cur| cur.patched(&json!({ "strict_relays": on })).map_err(StoreError::Invalid))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_hand_over_signed_with_the_token_counts_only_until_relays_are_strict() {
+    let env = setup().await;
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    let _ = env.edge.node_name.set("a".into());
+    env.edge.use_fleet_token(FLEET_TOKEN);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let svc = service(hits.clone()).await;
+
+    // a node not upgraded yet signs with the token's key; an upgraded one with the edge secret's
+    for v2 in [false, true] {
+        let r = ask_at(env.port, "GET", "app.inside.example", "/handed", &hand_over(v2, svc, "app.inside.example"), "").await;
+        assert!(r.status == 200 && r.body.contains("svc GET /handed"), "v2 {v2}: {} {}", r.status, r.body);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // strict: the token's form is no hand-over any more, the edge secret's still is
+    strict_relays(&env.store, true).await;
+    let r = ask_at(env.port, "GET", "www.example.com", "/echo-headers", &hand_over(false, svc, "www.example.com"), "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("host: www.example.com") && !r.body.to_ascii_lowercase().contains("fucf-node"), "{}", r.body);
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "the token's hand-over reached nothing");
+    let r = ask_at(env.port, "GET", "app.inside.example", "/strict", &hand_over(true, svc, "app.inside.example"), "").await;
+    assert!(r.status == 200 && r.body.contains("svc GET /strict"), "{} {}", r.status, r.body);
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_node_started_with_only_an_accelerate_credential_hands_over_to_a_full_node() {
+    let env = setup().await;
+    let (b, b_port, b_tls_port) = second_edge(&env).await;
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2", "role": "accelerate" })).unwrap();
+    let credential = crate::fleetkey::issue(FLEET_TOKEN, "b").unwrap();
+    let b_secrets = crate::fleetkey::Secrets::new(&credential);
+    assert!(b_secrets.token.is_none(), "the credential does not carry the token");
+    let _ = env.edge.node_name.set("a".into());
+    env.edge.use_fleet_token(FLEET_TOKEN);
+    let _ = b.node_name.set("b".into());
+    b.use_edge_secret(&b_secrets.edge);
+    for edge in [&env.edge, &b] {
+        edge.tunnels.addrs.lock().unwrap().insert("a".into(), ([127, 0, 0, 1], env.tls_port).into());
+        edge.tunnels.addrs.lock().unwrap().insert("b".into(), ([127, 0, 0, 1], b_tls_port).into());
+    }
+    let zone = env.store.create_zone("inside.example").unwrap().id;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let svc = service(hits.clone()).await;
+    node_record(&env.store, &zone, "app", "a", svc);
+
+    // b holds the edge secret only: pinned TLS, signed with the edge secret's key, before and after strict
+    let r = ask_at(b_port, "POST", "app.inside.example", "/from-b", "", "relayed body").await;
+    assert!(r.status == 200 && r.body.contains("relayed body"), "{} {}", r.status, r.body);
+    strict_relays(&env.store, true).await;
+    let r = ask_at(b_port, "GET", "app.inside.example", "/strict", "", "").await;
+    assert!(r.status == 200 && r.body.contains("svc GET /strict"), "{} {}", r.status, r.body);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_hand_over_goes_only_to_a_node_that_shows_the_fleets_relay_identity() {
+    let env = setup().await;
+    let (b, b_port, b_tls_port) = second_edge(&env).await;
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2" })).unwrap();
+    for (edge, name) in [(&env.edge, "a"), (&b, "b")] {
+        let _ = edge.node_name.set(name.into());
+        edge.use_fleet_token(FLEET_TOKEN);
+        edge.tunnels.addrs.lock().unwrap().insert("a".into(), ([127, 0, 0, 1], env.tls_port).into());
+        edge.tunnels.addrs.lock().unwrap().insert("b".into(), ([127, 0, 0, 1], b_tls_port).into());
+    }
+    // b expects another identity: what it meets at a is, to b, somebody in the way
+    b.upstream.pin_relays("an edge secret of another fleet").unwrap();
+    let zone = env.store.create_zone("inside.example").unwrap().id;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let svc = service(hits.clone()).await;
+    node_record(&env.store, &zone, "app", "a", svc);
+
+    // while relays are not strict, b falls back to what nodes not upgraded yet do
+    let r = ask_at(b_port, "GET", "app.inside.example", "/compat", "", "").await;
+    assert!(r.status == 200 && r.body.contains("svc GET /compat"), "{} {}", r.status, r.body);
+    // strict: no relay over TLS b cannot pin
+    strict_relays(&env.store, true).await;
+    let r = ask_at(b_port, "GET", "app.inside.example", "/strict", "", "").await;
+    assert!(r.status >= 500, "{} {}", r.status, r.body);
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "nothing went on to the origin");
 }

@@ -66,6 +66,110 @@ pub fn parse_cert(cert_pem: &str, key_pem: &str) -> Result<Arc<CertifiedKey>, St
 /// ALPN protocol of a CA validating a TLS-ALPN-01 challenge (RFC 8737).
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
+/// ALPN protocol a node offers (beside `http/1.1`) when it relays a request
+/// to another node of the fleet: the node there answers with the fleet's
+/// relay identity (see [`relay_identity`]) instead of the certificate of the
+/// server name, which is the visitor's. A node that does not know it picks
+/// `http/1.1` and shows the visitor's certificate, which the relay refuses.
+pub const RELAY_ALPN: &[u8] = b"fucf-relay/1";
+
+/// The relay identity this node answers [`RELAY_ALPN`] with (see [`serve_relays`]).
+static RELAY_CERT: RwLock<Option<Arc<CertifiedKey>>> = RwLock::new(None);
+
+/// The Ed25519 public key of the fleet's relay identity, as the
+/// subjectPublicKeyInfo of its certificate.
+fn relay_spki(edge: &str) -> Option<Vec<u8>> {
+    use ring::signature::KeyPair;
+    let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&crate::fleetkey::relay_tls_seed(edge)).ok()?;
+    let mut spki = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+    spki.extend_from_slice(pair.public_key().as_ref());
+    Some(spki)
+}
+
+/// The relay identity of the fleet whose edge secret is `edge`
+/// (crate::fleetkey): an Ed25519 key made from the secret, in a
+/// self-signed certificate. Every node of the fleet makes the same key, and
+/// nobody without the secret can, so a node relaying to another one checks
+/// that it reached a node of its fleet by the key alone (no CA, no name, no
+/// dates: nodes are often reached by address and their names change).
+pub fn relay_identity(edge: &str) -> Option<Arc<CertifiedKey>> {
+    // PKCS#8 v1 of an Ed25519 key: a fixed header, then the seed
+    let mut pkcs8 = vec![0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+    pkcs8.extend_from_slice(&crate::fleetkey::relay_tls_seed(edge));
+    let der = rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8);
+    let key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&der, &rcgen::PKCS_ED25519).ok()?;
+    let mut params = rcgen::CertificateParams::new(vec!["relay.fucf.invalid".to_string()]).ok()?;
+    params.serial_number = Some(rcgen::SerialNumber::from(1u64));
+    params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+    params.not_after = rcgen::date_time_ymd(4000, 1, 1);
+    let cert = params.self_signed(&key).ok()?;
+    let signing = provider::sign::any_supported_type(&PrivateKeyDer::Pkcs8(der)).ok()?;
+    Some(Arc::new(CertifiedKey::new(vec![cert.der().clone()], signing)))
+}
+
+/// Answer relays from the other nodes with the relay identity of the edge
+/// secret `edge` (all TLS configurations of this process, made before or after).
+pub fn serve_relays(edge: &str) {
+    if let Some(identity) = relay_identity(edge) {
+        *RELAY_CERT.write().unwrap() = Some(identity);
+    }
+}
+
+/// The subjectPublicKeyInfo of a DER certificate, whole.
+fn spki_of(cert: &[u8]) -> Option<&[u8]> {
+    let (_, cert, _) = der(cert)?;
+    let (_, tbs, _) = der(cert)?;
+    let mut rest = tbs;
+    let (tag, _, after) = der(rest)?;
+    if tag == 0xA0 {
+        rest = after; // the optional version
+    }
+    for _ in 0..5 {
+        rest = der(rest)?.2; // serial number, signature algorithm, issuer, validity, subject
+    }
+    let (tag, _, after) = der(rest)?;
+    (tag == 0x30).then(|| &rest[..rest.len() - after.len()])
+}
+
+/// Takes only a server that holds the fleet's relay key (see [`relay_identity`]).
+#[derive(Debug)]
+struct RelayPin {
+    spki: Vec<u8>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for RelayPin {
+    fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+        match spki_of(end_entity) {
+            Some(spki) if crate::auth::ct_eq(spki, &self.spki) => Ok(ServerCertVerified::assertion()),
+            _ => Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure)),
+        }
+    }
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ED25519]
+    }
+}
+
+/// The client configuration of relays to the other nodes of the fleet whose
+/// edge secret is `edge`: it offers [`RELAY_ALPN`] and takes only a server
+/// with the fleet's relay key. HTTP/1.1.
+pub fn relay_client_config(edge: &str) -> anyhow::Result<Arc<ClientConfig>> {
+    let spki = relay_spki(edge).ok_or_else(|| anyhow::anyhow!("cannot make the relay key"))?;
+    let mut cfg = ClientConfig::builder_with_provider(crypto())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(RelayPin { spki, provider: crypto() }))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![RELAY_ALPN.to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 /// The self-signed certificate that answers a TLS-ALPN-01 challenge for
 /// `host`: it carries the digest of the key authorization.
 pub fn acme_challenge_cert(host: &str, digest: &[u8; 32]) -> Option<Arc<CertifiedKey>> {
@@ -217,6 +321,12 @@ impl CertResolver {
 impl ResolvesServerCert for CertResolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let sni = hello.server_name().map(str::to_ascii_lowercase);
+        // another node relaying a request (crate::edge::tunnel): the fleet's relay identity
+        if hello.alpn().is_some_and(|mut offered| offered.any(|p| p == RELAY_ALPN)) {
+            if let Some(identity) = RELAY_CERT.read().unwrap().clone() {
+                return Some(identity);
+            }
+        }
         if hello.alpn().is_some_and(|mut offered| offered.any(|p| p == ACME_TLS_ALPN)) {
             // A CA validating a challenge: only the challenge certificate will do.
             let sni = sni?;
@@ -642,5 +752,44 @@ mod kex_tests {
         // a real handshake against the edge's own server config (its fallback certificate)
         let (c, s) = shake((*blind).clone(), (*tcp).clone()).unwrap();
         assert_eq!(groups(&c, &s), (Some(NamedGroup::X25519MLKEM768), Some(NamedGroup::X25519MLKEM768)));
+    }
+
+    /// Answers every handshake with one certificate.
+    #[derive(Debug)]
+    struct Always(Arc<CertifiedKey>);
+
+    impl ResolvesServerCert for Always {
+        fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn serving(identity: Arc<CertifiedKey>) -> ServerConfig {
+        let mut cfg = ServerConfig::builder_with_provider(crypto()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_cert_resolver(Arc::new(Always(identity)));
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        cfg
+    }
+
+    #[test]
+    fn a_relay_reaches_only_a_node_that_holds_the_fleets_relay_key() {
+        let (ours, theirs) = (crate::fleetkey::edge_secret("test-only-fleet-token"), crate::fleetkey::edge_secret("another-fleet"));
+        let identity = relay_identity(&ours).unwrap();
+        assert_eq!(identity.cert, relay_identity(&ours).unwrap().cert, "every node makes the same one");
+        assert_eq!(spki_of(&identity.cert[0]), relay_spki(&ours).as_deref());
+        let client = (*relay_client_config(&ours).unwrap()).clone();
+        // a node of the fleet: HTTP/1.1, whatever the server name
+        let (c, _) = shake(client.clone(), serving(identity)).unwrap();
+        assert_eq!(c.alpn_protocol(), Some(b"http/1.1".as_slice()));
+        // another fleet's key, or a certificate for the name (anyone on the path can show a valid one of their own)
+        assert!(shake(client.clone(), serving(relay_identity(&theirs).unwrap())).is_err());
+        let (_, visitor_cert) = configs(None);
+        assert!(shake(client.clone(), visitor_cert).is_err());
+        // the edge's own listeners answer the relay ALPN with it, and visitors as before
+        serve_relays(&ours);
+        let store = Arc::new(crate::store::Store::open_ephemeral(vec![]));
+        let edge = server_config(store).unwrap();
+        let (c, _) = shake(client, (*edge).clone()).unwrap();
+        assert_eq!(c.alpn_protocol(), Some(b"http/1.1".as_slice()));
+        assert!(shake((*client_config(false).unwrap()).clone(), (*edge).clone()).is_ok());
     }
 }
