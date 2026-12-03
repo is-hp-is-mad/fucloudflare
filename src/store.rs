@@ -523,6 +523,13 @@ pub fn reserve_names(names: Vec<String>) {
     let _ = RESERVED.set(names.into_iter().map(|n| n.trim_end_matches('.').to_ascii_lowercase()).filter(|n| !n.is_empty()).collect());
 }
 
+/// Whether a zone named `name` would take in, or sit inside, a name in
+/// `names` (what this node answers for itself).
+fn overlaps_names(names: &[String], name: &str) -> bool {
+    let under = |child: &str, parent: &str| child == parent || child.strip_suffix(parent).is_some_and(|rest| rest.ends_with('.'));
+    names.iter().any(|n| under(n, name) || under(name, n))
+}
+
 pub(crate) fn reserved(host: &str) -> bool {
     RESERVED.get().is_some_and(|names| names.iter().any(|n| host == n || host.strip_suffix(n.as_str()).is_some_and(|rest| rest.ends_with('.'))))
 }
@@ -3247,6 +3254,11 @@ fn create_owned(
     if guarded {
         let normalized = normalize_name(name).map_err(StoreError::Invalid)?;
         crate::tenancy::may_create(&d.zones, &normalized, owner.as_deref()).map_err(StoreError::Conflict)?;
+        // the panel and the CNAME base are the fleet's: a user's zone of
+        // that name (or above it) would answer for them
+        if RESERVED.get().is_some_and(|names| overlaps_names(names, &normalized)) {
+            return Err(StoreError::Conflict(format!("'{normalized}' holds names the fleet itself answers for: ask an administrator")));
+        }
     }
     let zone = apply_create_zone(d, clock, sync_node, name, kind, default_ns)?;
     let z = d.zones.iter_mut().find(|z| z.id == zone.id).ok_or(StoreError::ZoneNotFound)?;
@@ -4620,4 +4632,16 @@ mod tests {
         other.merge_delta(&peer.export_since(0, None).unwrap(), &other.clock()).unwrap();
         assert_eq!(other.items::<FirewallRule>(&zone).unwrap().len(), 2);
     }
+
+    #[test]
+    fn a_users_zone_never_takes_in_the_names_of_the_fleet() {
+        let names = vec!["cdn.example.com".to_string(), "panel.example.com".to_string()];
+        for name in ["example.com", "cdn.example.com", "x.cdn.example.com", "panel.example.com", "com"] {
+            assert!(overlaps_names(&names, name), "{name}");
+        }
+        for name in ["example.org", "shop.example.com", "notcdn.example.com", "xample.com"] {
+            assert!(!overlaps_names(&names, name), "{name}");
+        }
+    }
+
 }
