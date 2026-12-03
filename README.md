@@ -1507,6 +1507,7 @@ echo "https://example.com${path}?verify=${exp}-${mac}"
 GET    /access/settings          {"team_host", "issuer", "client_id", "has_client_secret", "scopes", "effective": {...}}
 PUT    /access/settings          整体替换；PATCH 只改给出的字段
 POST   /access/settings/test     读一遍身份提供方的发现文档（不缓存、不保存），可带要试的字段
+POST   /access/settings/builtin  {"team_host": 可选}：直接用机群内置的认证服务做身份提供方（见下）
 GET    /access/keys              签名密钥的 ID 和时间（不含私钥）
 POST   /access/keys/rotate       {"grace_seconds": 86400}：换新的当前密钥，旧的在宽限期内仍然有效（默认 1 天，最长 30 天）
 ```
@@ -1518,7 +1519,18 @@ POST   /access/keys/rotate       {"grace_seconds": 86400}：换新的当前密�
 - 回调地址是 `https://<team_host>/cdn-cgi/access/callback`，在身份提供方那边登记这个地址（`effective.redirect_uri` 给出完整的值）。
 - 签名密钥（ES256，P-256）在第一次保存设置时生成，在节点之间同步；会话 Cookie 和发给源站的令牌都用它签。公钥在任何代理主机的 `/cdn-cgi/access/certs`。
 
-用机群自己的认证 Worker 做身份提供方的例子（主机名都是示意）：认证 Worker 在 `auth.example.com` 上运行，issuer 是 `https://auth.example.com`。
+最省事的是用内置的认证服务（"认证服务"一节）：开启它之后，在面板 Access 设置里点"用内置认证服务"，或者
+
+```bash
+curl -X POST https://<面板>/client/v4/access/settings/builtin -H "Authorization: Bearer $TOKEN" -d '{}'
+```
+
+它会在认证服务里登记客户端 `fucf-access`（回调 `https://<登录主机>/cdn-cgi/access/callback`，受信任，不弹授权页），
+再把 issuer、客户端 ID 和密钥写进 Access 设置。登录主机默认是认证服务自己的主机名，也可以用 `team_host` 换一个；
+再跑一次只会补上新的回调地址，密钥不变。认证服务里已经有 `fucf-access` 但 Access 设置里没有它的密钥时回 409，
+在认证服务的管理页删掉那个客户端再跑。认证服务没开启时回 400。
+
+用机群自己的认证 Worker（或者别的 OIDC 服务）做身份提供方的例子（主机名都是示意）：认证 Worker 在 `auth.example.com` 上运行，issuer 是 `https://auth.example.com`。
 在它那里注册一个客户端，回调地址填 `https://auth.example.com/cdn-cgi/access/callback`，然后：
 
 ```bash

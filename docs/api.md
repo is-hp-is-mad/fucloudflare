@@ -1897,6 +1897,12 @@ GET    /access/settings          {"team_host", "issuer", "client_id", "has_clien
 PUT|PATCH /access/settings        PUT replaces the settings; PATCH changes only the fields given
 POST   /access/settings/test     fetches the provider's discovery document now (uncached, nothing saved);
                                  the body may carry fields to try before saving them
+POST   /access/settings/builtin  {"team_host": optional}: use the fleet's built-in auth service as the
+                                 provider: registers the client fucf-access there (redirect URI
+                                 https://<team host>/cdn-cgi/access/callback, no consent screen) and saves
+                                 issuer, client_id and secret; run again it adds the redirect URI and
+                                 keeps the secret; 409 if that client exists with a secret these
+                                 settings do not hold, 400 while the auth service is off
 GET    /access/keys              {"keys": [{"kid", "created_on", "current", "retires_at"}]}, never a private key
 POST   /access/keys/rotate       {"grace_seconds": 86400}: a new current key; the one it replaces
                                  stays valid for the grace (default 1 day, at most 30 days)

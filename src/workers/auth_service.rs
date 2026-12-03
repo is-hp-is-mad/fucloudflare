@@ -853,11 +853,8 @@ fn valid_redirect(uri: &str) -> bool {
 /// `Some(secret)` when the client was made now: the only time the secret
 /// is known, so the caller keeps it. `None` when it was there already: its
 /// secret is left alone and only the redirect URIs it lacks are added to it.
-/// The writes are ordinary D1 writes and replicate to the peers.
-///
-/// (Nothing in the binary calls it yet: the Access login gate will, for its
-/// client `fucf-access`.)
-#[cfg_attr(not(test), allow(dead_code))]
+/// The writes are ordinary D1 writes and replicate to the peers. Access
+/// registers its client `fucf-access` with it (`POST /access/settings/builtin`).
 pub fn ensure_client(
     store: &crate::store::Store,
     d1: &D1Store,

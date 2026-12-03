@@ -256,6 +256,7 @@ routes! {
         PUT "/access/settings" "Replace the Access settings";
         PATCH "/access/settings" "Change some Access settings (an absent client secret keeps the stored one)";
         POST "/access/settings/test" "Fetch the provider's discovery document now, to check the settings (nothing saved)";
+        POST "/access/settings/builtin" "Use the fleet's built-in auth service as the provider: register the client fucf-access there and save the settings";
         GET "/access/keys" "The public keys Access signs sessions with";
         POST "/access/keys/rotate" "A new signing key; the old one stays valid for a grace period";
         GET "/zones/{zone_id}/access/apps" "List the zone's Access applications (hosts and paths that need a sign-in)";

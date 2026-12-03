@@ -3242,7 +3242,7 @@ async function viewAccess() {
   const e = s.effective || {};
   const row = (label, value) => `<dt>${esc(label)}</dt><dd>${value}</dd>`;
   const val = v => (v ? `<span class="mono">${esc(v)}</span>` : '<span class="hint">—</span>');
-  const settings = card("身份提供方（OpenID Connect）", btn("accessTest", "测试连接", {}, "sm") + btn("accessEdit", "编辑", {}, "pri sm"),
+  const settings = card("身份提供方（OpenID Connect）", btn("accessBuiltin", "用内置认证服务", {}, "sm") + btn("accessTest", "测试连接", {}, "sm") + btn("accessEdit", "编辑", {}, "pri sm"),
     (e.team_host ? "" : '<div class="note warn">还没配置完：填好发行方（issuer）和客户端 ID 之后，Access 应用才能让人登录；在此之前要求登录的路径一律回 503。</div>') +
     `<dl class="kv pad">${row("登录主机（team host）", val(e.team_host || s.team_host) + (s.team_host ? "" : ' <span class="hint">（默认：发行方的主机名）</span>'))
       + row("发行方（issuer）", val(s.issuer)) + row("客户端 ID", val(s.client_id))
@@ -3273,6 +3273,16 @@ Object.assign(A, {
       if (v.client_secret) body.client_secret = v.client_secret;
       C.accessTest = "";
       await api("PATCH", "/access/settings", body);
+    });
+  },
+  accessBuiltin: async () => {
+    const s = C.accessSettings || {};
+    openForm("用内置认证服务登录", [
+      { k: "team_host", label: "登录主机（可选）", opt: 1, hint: "留空用认证服务自己的主机名。会在认证服务里登记客户端 fucf-access（回调 https://登录主机/cdn-cgi/access/callback，不弹授权页），并把发行方、客户端 ID 和密钥填进这里的设置；要先在“认证服务”里开启它" },
+    ], { team_host: s.team_host || "" }, async v => {
+      C.accessTest = "";
+      await api("POST", "/access/settings/builtin", { team_host: (v.team_host || "").trim() });
+      toast("已改用内置认证服务");
     });
   },
   accessTest: async () => {

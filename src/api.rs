@@ -2457,6 +2457,7 @@ fn access_routes() -> Router<Arc<ApiState>> {
         .merge(crud::<crate::edge::access::app::AccessApp>("/zones/{zone_id}/access/apps"))
         .route("/access/settings", get(get_access_settings).put(put_access_settings).patch(patch_access_settings))
         .route("/access/settings/test", post(test_access_settings))
+        .route("/access/settings/builtin", post(use_builtin_access_provider))
         .route("/access/keys", get(get_access_keys))
         .route("/access/keys/rotate", post(rotate_access_keys))
 }
@@ -2532,6 +2533,63 @@ async fn test_access_settings(State(st): St, bytes: Bytes) -> ApiResult {
         "end_session_endpoint": d.end_session_endpoint,
         "redirect_uri": effective.map(|e| e.redirect_uri()),
     }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct BuiltinAccessBody {
+    /// The host sign-ins run on; empty: the provider's own host.
+    #[serde(default)]
+    team_host: String,
+}
+
+/// The OAuth client Access signs people in with at the built-in provider.
+const ACCESS_CLIENT_ID: &str = "fucf-access";
+
+/// Point Access at the fleet's built-in OIDC provider
+/// (crate::workers::auth_service): register the client `fucf-access` there,
+/// with the team host's callback as its redirect URI and no consent screen,
+/// and save the issuer, client and secret as the Access settings. Run again
+/// (another team host, say), it adds the redirect URI and keeps the secret
+/// the settings already hold; a client whose secret only the provider knows
+/// is refused, since Access could not use it.
+async fn use_builtin_access_provider(State(st): St, bytes: Bytes) -> ApiResult {
+    let b: BuiltinAccessBody = if bytes.iter().all(u8::is_ascii_whitespace) { BuiltinAccessBody::default() } else { body(&bytes)? };
+    let svc = st.store.auth_service().filter(|s| s.enabled && !s.host.is_empty()).ok_or_else(|| bad("the built-in auth service is not on: turn it on and give it a host first"))?;
+    let issuer = svc.vars.get("ISSUER").map(|i| i.trim().trim_end_matches('/').to_string()).filter(|i| !i.is_empty()).unwrap_or_else(|| format!("https://{}", svc.host));
+    let team_host = b.team_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let team_host = if team_host.is_empty() { svc.host.to_ascii_lowercase() } else { team_host };
+    if team_host.len() > 253 || !team_host.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')) || !team_host.contains('.') {
+        return Err(bad(format!("team_host: '{team_host}' is not a host name")));
+    }
+    let redirect = format!("https://{team_host}/cdn-cgi/access/callback");
+    let stored = st.store.access_settings().unwrap_or_default();
+    let mut s = crate::edge::access::keys::AccessSettings {
+        team_host: if team_host == svc.host.to_ascii_lowercase() { String::new() } else { team_host },
+        issuer,
+        client_id: ACCESS_CLIENT_ID.into(),
+        client_secret: String::new(),
+        scopes: String::new(),
+        ..stored.clone()
+    };
+    // checked before the client is made, so a refusal leaves nothing behind
+    crate::edge::access::keys::validate(&mut s).map_err(bad)?;
+    let d1 = d1_store(&st)?;
+    let made = crate::workers::auth_service::ensure_client(&st.store, &d1, ACCESS_CLIENT_ID, "fucf Access", &[redirect], crate::edge::access::keys::DEFAULT_SCOPES, true).map_err(bad)?;
+    s.client_secret = match made {
+        Some(secret) => secret,
+        None if stored.client_id == ACCESS_CLIENT_ID && !stored.client_secret.is_empty() => stored.client_secret.clone(),
+        None => {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                1004,
+                format!("the built-in auth service already has a client '{ACCESS_CLIENT_ID}' whose secret these settings do not hold: delete that client in the auth service's admin page and run this again"),
+            ))
+        }
+    };
+    let saved = st.store.set_access_settings_async(move |_| Ok(s)).await?;
+    wake_push(&st);
+    ok(crate::edge::access::keys::public(Some(&saved)))
 }
 
 async fn get_access_keys(State(st): St) -> ApiResult {
@@ -9098,6 +9156,57 @@ pub(crate) mod tests {
         assert_eq!(sc, StatusCode::OK);
         assert_eq!(domain_of("id.example.com").unwrap().1, "auth-routed");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn access_is_pointed_at_the_built_in_provider_in_one_call() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-accbuiltin-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let d1 = st.edge.d1.get().unwrap().clone();
+        st.store.create_zone("example.com").unwrap();
+        let path = "/client/v4/access/settings/builtin";
+        let (sc, b) = call(&mut app, "POST", path, vec![]).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "the provider is not on yet: {}", String::from_utf8_lossy(&b));
+        assert!(st.store.access_settings().is_none());
+        let (sc, b) = call(&mut app, "PUT", "/client/v4/auth_service", json!({ "enabled": true, "host": "auth.example.com" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let db = st.store.auth_service().unwrap().d1_database_id;
+        for bad_body in [json!({ "team_host": "not a host" }), json!({ "team_host": "x" }), json!({ "other": 1 })] {
+            let (sc, _) = call(&mut app, "POST", path, bad_body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad_body}");
+        }
+        let clients = |d1: &crate::workers::db::D1Store| d1.query(&db, "SELECT COUNT(*) AS n FROM oauth_clients", vec![], false, false, Some("")).map(|r| r["n"].clone()).unwrap_or(json!(0));
+        assert_eq!(clients(&d1), json!(0), "a refused call makes no client");
+
+        let (sc, b) = call(&mut app, "POST", path, vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r = serde_json::from_slice::<Value>(&b).unwrap()["result"].clone();
+        assert_eq!((r["issuer"].clone(), r["client_id"].clone(), r["has_client_secret"].clone()), (json!("https://auth.example.com"), json!("fucf-access"), json!(true)));
+        assert!(!String::from_utf8_lossy(&b).contains("sec_"), "the secret is never shown");
+        let saved = st.store.access_settings().unwrap();
+        assert!(saved.client_secret.starts_with("sec_"));
+        let row = d1.query(&db, "SELECT * FROM oauth_clients WHERE client_id = 'fucf-access'", vec![], false, false, Some("")).unwrap();
+        assert_eq!(row["client_secret_hash"], json!(crate::workers::auth_service::secret_hash(&saved.client_secret)));
+        assert_eq!(serde_json::from_str::<Vec<String>>(row["redirect_uris"].as_str().unwrap()).unwrap(), vec!["https://auth.example.com/cdn-cgi/access/callback".to_string()]);
+        assert!(st.store.access_keys().is_some_and(|k| !k.keys.is_empty()), "a signing key comes with the settings");
+
+        // another team host: its callback is added, the secret kept
+        let (sc, b) = call(&mut app, "POST", path, json!({ "team_host": "ID.example.com." }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let again = st.store.access_settings().unwrap();
+        assert_eq!((again.team_host.as_str(), again.client_secret.as_str()), ("id.example.com", saved.client_secret.as_str()));
+        let row = d1.query(&db, "SELECT redirect_uris FROM oauth_clients WHERE client_id = 'fucf-access'", vec![], false, false, Some("")).unwrap();
+        assert!(row["redirect_uris"].as_str().unwrap().contains("https://id.example.com/cdn-cgi/access/callback"));
+        assert_eq!(clients(&d1), json!(1));
+
+        // settings that lost the secret cannot take the client over
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/access/settings", json!({ "issuer": "https://idp.example.org", "client_id": "other" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, b) = call(&mut app, "POST", path, vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(st.store.access_settings().unwrap().client_id, "other", "nothing changed");
         let _ = std::fs::remove_dir_all(dir);
     }
 
