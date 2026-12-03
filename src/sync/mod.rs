@@ -8,6 +8,7 @@
 
 pub mod acme_lease;
 pub mod clock;
+pub mod storage;
 
 pub use acme_lease::AcmeLease;
 pub use clock::{resolve_sync_node_id, unix_ms, HlcClock, SyncMeta};

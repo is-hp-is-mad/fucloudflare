@@ -1174,6 +1174,11 @@ async fn main() -> anyhow::Result<()> {
             s.register_provider(reports.clone());
             let _ = s.reports.set(reports.clone());
         }
+        // one writer for each KV namespace and D1 database (sync::storage)
+        let fwd: Arc<dyn sync::storage::Forward> = sync::storage::NetForward::new(s.clone(), sync_node_id.clone());
+        kv_store.set_forward(fwd.clone());
+        d1_store.set_forward(fwd.clone());
+        sync::storage::spawn(kv_store.clone(), d1_store.clone(), fwd, !accel);
         tokio::spawn(s.clone().run());
         Some(s)
     } else {

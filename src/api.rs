@@ -138,6 +138,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/replication/state", get(replication_state))
         .route("/replication/whoami", get(replication_whoami))
         .route("/replication/report", post(replication_report).layer(axum::extract::DefaultBodyLimit::max(32 << 20)))
+        .route("/replication/storage", post(replication_storage).layer(axum::extract::DefaultBodyLimit::max(48 << 20)))
         .route(
             "/replication/sync",
             get(replication_sync)
@@ -226,10 +227,12 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/workflows/{name}/instances/{id}/status", axum::routing::patch(patch_workflow_instance_status))
         .route("/kv/namespaces", get(kv_list_namespaces).post(kv_create_namespace))
         .route("/kv/namespaces/{ns_id}", get(kv_get_namespace).patch(kv_rename_namespace).delete(kv_delete_namespace))
+        .route("/kv/namespaces/{ns_id}/primary", get(kv_get_primary).put(kv_put_primary))
         .route("/kv/namespaces/{ns_id}/keys", get(kv_list_keys))
         .route("/kv/namespaces/{ns_id}/values/{key}", get(kv_get_value).put(kv_put_value).delete(kv_delete_value))
         .route("/d1/database", get(d1_list_databases).post(d1_create_database))
         .route("/d1/database/{db_id}", get(d1_get_database).delete(d1_delete_database))
+        .route("/d1/database/{db_id}/primary", get(d1_get_primary).put(d1_put_primary))
         .route("/d1/database/{db_id}/query", post(d1_query))
         .route("/d1/database/{db_id}/raw", post(d1_raw))
         .merge(crud::<FirewallRule>("/zones/{zone_id}/firewall/rules"))
@@ -3605,9 +3608,23 @@ fn not_reserved(st: &ApiState, id: &str, what: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// A namespace as the API shows it: with where its primary is
+/// (crate::sync::storage), `null` until it has one.
+fn kv_ns_view(kv: &crate::workers::kv::KvStore, ns: &crate::workers::kv::KvNamespace) -> Value {
+    let mut v = json!(ns);
+    v["primary"] = kv.placement(&ns.id).map(|p| p.view()).unwrap_or(Value::Null);
+    v
+}
+
+fn d1_db_view(d1: &crate::workers::db::D1Store, db: &crate::workers::db::D1Database) -> Value {
+    let mut v = json!(db);
+    v["primary"] = d1.placement(&db.id).map(|p| p.view()).unwrap_or(Value::Null);
+    v
+}
+
 async fn kv_list_namespaces(State(st): St) -> ApiResult {
     let kv = kv_store(&st)?;
-    let list = tokio::task::spawn_blocking(move || kv.list_namespaces())
+    let list = tokio::task::spawn_blocking(move || kv.list_namespaces().iter().map(|ns| kv_ns_view(&kv, ns)).collect::<Vec<_>>())
         .await
         .map_err(|e| bad(e.to_string()))?;
     ok(json!(list))
@@ -3616,6 +3633,20 @@ async fn kv_list_namespaces(State(st): St) -> ApiResult {
 #[derive(Deserialize)]
 struct KvNamespaceInput {
     title: String,
+    /// (On create) the node that takes this namespace's writes; by
+    /// default the node that makes it.
+    #[serde(default)]
+    primary: Option<String>,
+}
+
+/// The node to make a primary, as named in a request: one of the fleet's.
+fn primary_node(st: &ApiState, name: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else { return Ok(None) };
+    let name = name.to_ascii_lowercase();
+    if !st.store.list_nodes().iter().any(|n| n.name.eq_ignore_ascii_case(&name)) && name != st.node().to_ascii_lowercase() {
+        return Err(bad(format!("no node named '{name}'")));
+    }
+    Ok(Some(name))
 }
 
 async fn kv_create_namespace(State(st): St, bytes: Bytes) -> ApiResult {
@@ -3623,22 +3654,63 @@ async fn kv_create_namespace(State(st): St, bytes: Bytes) -> ApiResult {
         return Err(StoreError::ReadOnly.into());
     }
     let inp: KvNamespaceInput = body(&bytes)?;
+    let primary = primary_node(&st, inp.primary.as_deref())?;
     let kv = kv_store(&st)?;
-    let ns = tokio::task::spawn_blocking(move || kv.create_namespace(&inp.title))
-        .await
-        .map_err(|e| bad(e.to_string()))?
-        .map_err(bad)?;
+    let view = tokio::task::spawn_blocking(move || {
+        kv.create_namespace_on(&inp.title, primary.as_deref()).map(|ns| kv_ns_view(&kv, &ns))
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(bad)?;
     wake_push(&st);
-    ok(json!(ns))
+    ok(view)
 }
 
 async fn kv_get_namespace(State(st): St, Path(ns_id): Path<String>) -> ApiResult {
     let kv = kv_store(&st)?;
-    let ns = tokio::task::spawn_blocking(move || kv.get_namespace(&ns_id))
+    let ns = tokio::task::spawn_blocking(move || kv.get_namespace(&ns_id).map(|ns| kv_ns_view(&kv, &ns)))
         .await
         .map_err(|e| bad(e.to_string()))?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, 1001, "KV namespace not found".into()))?;
-    ok(json!(ns))
+    ok(ns)
+}
+
+#[derive(Deserialize)]
+struct PrimaryInput {
+    node: String,
+    /// (D1) Move without the current primary: it is gone, and the writes
+    /// the new primary does not have yet are lost.
+    #[serde(default)]
+    force: bool,
+}
+
+/// `GET /kv/namespaces/{id}/primary`: where the namespace's writes go.
+async fn kv_get_primary(State(st): St, Path(ns_id): Path<String>) -> ApiResult {
+    let kv = kv_store(&st)?;
+    if kv.get_namespace(&ns_id).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, 1001, "KV namespace not found".into()));
+    }
+    ok(kv.placement(&ns_id).map(|p| p.view()).unwrap_or(Value::Null))
+}
+
+/// `PUT /kv/namespaces/{id}/primary` `{"node"}`: send the namespace's
+/// writes to another node from now on.
+async fn kv_put_primary(State(st): St, Path(ns_id): Path<String>, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let inp: PrimaryInput = body(&bytes)?;
+    let node = primary_node(&st, Some(&inp.node))?.ok_or_else(|| bad("name the node"))?;
+    let kv = kv_store(&st)?;
+    if kv.get_namespace(&ns_id).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, 1001, "KV namespace not found".into()));
+    }
+    let p = tokio::task::spawn_blocking(move || kv.set_primary(&ns_id, &node))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
+    wake_push(&st);
+    ok(p.view())
 }
 
 async fn kv_rename_namespace(State(st): St, Path(ns_id): Path<String>, bytes: Bytes) -> ApiResult {
@@ -3648,12 +3720,12 @@ async fn kv_rename_namespace(State(st): St, Path(ns_id): Path<String>, bytes: By
     let inp: KvNamespaceInput = body(&bytes)?;
     not_reserved(&st, &ns_id, "KV namespace")?;
     let kv = kv_store(&st)?;
-    let ns = tokio::task::spawn_blocking(move || kv.rename_namespace(&ns_id, &inp.title))
+    let ns = tokio::task::spawn_blocking(move || kv.rename_namespace(&ns_id, &inp.title).map(|ns| kv_ns_view(&kv, &ns)))
         .await
         .map_err(|e| bad(e.to_string()))?
         .map_err(bad)?;
     wake_push(&st);
-    ok(json!(ns))
+    ok(ns)
 }
 
 async fn kv_delete_namespace(State(st): St, Path(ns_id): Path<String>) -> ApiResult {
@@ -3745,7 +3817,7 @@ async fn kv_delete_value(State(st): St, Path((ns_id, key)): Path<(String, String
 
 async fn d1_list_databases(State(st): St) -> ApiResult {
     let d1 = d1_store(&st)?;
-    let list = tokio::task::spawn_blocking(move || d1.list_databases())
+    let list = tokio::task::spawn_blocking(move || d1.list_databases().iter().map(|db| d1_db_view(&d1, db)).collect::<Vec<_>>())
         .await
         .map_err(|e| bad(e.to_string()))?;
     ok(json!(list))
@@ -3754,6 +3826,11 @@ async fn d1_list_databases(State(st): St) -> ApiResult {
 #[derive(Deserialize)]
 struct D1CreateInput {
     name: String,
+    /// The node that takes this database's writes (by default the node
+    /// that makes it). Cloudflare's `primary_location_hint` is a region;
+    /// here a node's name is taken under either name.
+    #[serde(default, alias = "primary_location_hint")]
+    primary: Option<String>,
 }
 
 async fn d1_create_database(State(st): St, bytes: Bytes) -> ApiResult {
@@ -3761,22 +3838,53 @@ async fn d1_create_database(State(st): St, bytes: Bytes) -> ApiResult {
         return Err(StoreError::ReadOnly.into());
     }
     let inp: D1CreateInput = body(&bytes)?;
+    let primary = primary_node(&st, inp.primary.as_deref())?;
     let d1 = d1_store(&st)?;
-    let db = tokio::task::spawn_blocking(move || d1.create_database(&inp.name))
+    let db = tokio::task::spawn_blocking(move || d1.create_database_on(&inp.name, primary.as_deref()).map(|db| d1_db_view(&d1, &db)))
         .await
         .map_err(|e| bad(e.to_string()))?
         .map_err(bad)?;
     wake_push(&st);
-    ok(json!(db))
+    ok(db)
 }
 
 async fn d1_get_database(State(st): St, Path(db_id): Path<String>) -> ApiResult {
     let d1 = d1_store(&st)?;
-    let db = tokio::task::spawn_blocking(move || d1.get_database(&db_id))
+    let db = tokio::task::spawn_blocking(move || d1.get_database(&db_id).map(|db| d1_db_view(&d1, &db)))
         .await
         .map_err(|e| bad(e.to_string()))?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, 1002, "D1 database not found".into()))?;
-    ok(json!(db))
+    ok(db)
+}
+
+/// `GET /d1/database/{id}/primary`: where the database's writes run.
+async fn d1_get_primary(State(st): St, Path(db_id): Path<String>) -> ApiResult {
+    let d1 = d1_store(&st)?;
+    if d1.get_database(&db_id).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, 1002, "D1 database not found".into()));
+    }
+    ok(d1.placement(&db_id).map(|p| p.view()).unwrap_or(Value::Null))
+}
+
+/// `PUT /d1/database/{id}/primary` `{"node", "force"}`: move the
+/// database's primary. Without `force` the current primary hands over
+/// (and must be reachable); with it, `node` takes over as it is.
+async fn d1_put_primary(State(st): St, Path(db_id): Path<String>, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let inp: PrimaryInput = body(&bytes)?;
+    let node = primary_node(&st, Some(&inp.node))?.ok_or_else(|| bad("name the node"))?;
+    let d1 = d1_store(&st)?;
+    if d1.get_database(&db_id).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, 1002, "D1 database not found".into()));
+    }
+    let p = tokio::task::spawn_blocking(move || d1.move_primary(&db_id, &node, inp.force))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
+    wake_push(&st);
+    ok(p.view())
 }
 
 async fn d1_delete_database(State(st): St, Path(db_id): Path<String>) -> ApiResult {
@@ -4278,6 +4386,31 @@ async fn replication_report(State(st): St, bytes: Bytes) -> ApiResult {
         true,
     );
     ok(json!({ "accepted": fresh, "version": st.store.version() }))
+}
+
+/// `POST /replication/storage`: a request for this node as the primary of
+/// a KV namespace or D1 database, or as the leader that makes them
+/// (crate::sync::storage). Always 200 with `{"ok"}` or `{"err", "kind"}`
+/// in `result`, so that an older build's 404 tells it apart.
+async fn replication_storage(State(st): St, headers: axum::http::HeaderMap, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let req: Value = body(&bytes)?;
+    // an accelerate node sends on its Workers' writes, and reads copies
+    let from_accelerate_ok = matches!(
+        (req["store"].as_str(), req["op"].as_str()),
+        (Some("kv"), Some("put" | "delete")) | (Some("d1"), Some("run" | "snapshot"))
+    );
+    if caller_is_accelerate(&headers, None) && !from_accelerate_ok {
+        return Err(ApiError(StatusCode::FORBIDDEN, 2010, "accelerate nodes only send writes on".into()));
+    }
+    let (kv, d1) = (kv_store(&st)?, d1_store(&st)?);
+    let answer = tokio::task::spawn_blocking(move || crate::sync::storage::serve(&kv, &d1, &req))
+        .await
+        .map_err(|e| bad(e.to_string()))?;
+    wake_push(&st);
+    ok(answer)
 }
 
 /// Nodes with their health as probed from this node and what each peer last reported.

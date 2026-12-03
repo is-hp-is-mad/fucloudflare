@@ -50,6 +50,7 @@ pub static INTERNAL: &[Internal] = &[
     Internal { method: "GET", path: "/replication/sync", reason: "between nodes, with the fleet token (\"Between nodes\")" },
     Internal { method: "POST", path: "/replication/sync", reason: "between nodes, with the fleet token (\"Between nodes\")" },
     Internal { method: "GET", path: "/replication/whoami", reason: "between nodes, with the fleet token (\"Between nodes\")" },
+    Internal { method: "POST", path: "/replication/storage", reason: "between nodes, with the fleet token (\"Between nodes\")" },
 ];
 
 macro_rules! routes {
@@ -356,6 +357,8 @@ routes! {
         GET "/kv/namespaces/{ns_id}/values/{key}" "A value, as it was stored";
         PUT "/kv/namespaces/{ns_id}/values/{key}" "Store a value (the body); ?expiration=, ?expiration_ttl=, ?metadata=";
         DELETE "/kv/namespaces/{ns_id}/values/{key}" "Delete a key";
+        GET "/kv/namespaces/{ns_id}/primary" "Which node takes the namespace's writes";
+        PUT "/kv/namespaces/{ns_id}/primary" "Send the namespace's writes to another node";
     }
     "D1" {
         GET "/d1/database" "List D1 databases";
@@ -364,6 +367,8 @@ routes! {
         DELETE "/d1/database/{db_id}" "Delete a D1 database";
         POST "/d1/database/{db_id}/query" "Run SQL; rows as objects";
         POST "/d1/database/{db_id}/raw" "Run SQL; rows as arrays";
+        GET "/d1/database/{db_id}/primary" "Which node is the database's primary";
+        PUT "/d1/database/{db_id}/primary" "Move the database's primary to another node";
     }
     "Hyperdrive (PostgreSQL)" {
         GET "/hyperdrive/configs" "List Hyperdrive configs (never their passwords)";
