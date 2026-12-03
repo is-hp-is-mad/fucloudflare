@@ -173,6 +173,7 @@ come back the same way, so the agent can correct them.
 | `fucf_ruleset_put` | `PUT /zones/{zone_id}/rulesets/phases/{phase}/entrypoint` (rules) | destructive, idempotent |
 | `fucf_workers_list` | `GET /workers/scripts` | read-only |
 | `fucf_workers_limits` | `GET /workers/limits` | read-only |
+| `fucf_workers_limits_update` | `PATCH /workers/limits` | changes (administrators) |
 | `fucf_worker_get` | `GET /workers/scripts/{name}` | read-only |
 | `fucf_worker_upload` | `PUT /workers/scripts/{name}` (script: the JavaScript source) | destructive, idempotent |
 | `fucf_worker_routes_list` | `GET /zones/{zone_id}/workers/routes` | read-only |
@@ -2653,7 +2654,7 @@ snippet may spend so much CPU, and is ended there and then when it has:
 
 | Limit | Default | For |
 | --- | --- | --- |
-| `cpu_ms` | 50 | each invocation of a user's Worker |
+| `cpu_ms` | 15000 | each invocation of a user's Worker (times `multiplier`, at most 30000) |
 | `admin_cpu_ms` | 30000 | each invocation of an administrators' Worker (the built-in auth service's too) |
 | `snippet_cpu_ms` | 100 | each snippet, whoever owns its zone |
 
@@ -2679,37 +2680,48 @@ waiting included) stays as it was.
 
 **Quotas.** A user's account may have at most:
 
-| Quota | Default | Over it (`400`) |
-| --- | --- | --- |
-| `scripts` | 10 Worker scripts | `10037` |
-| `script_bytes` | 262144 bytes per script (at most 1048576) | `10027` |
-| `crons` | 5 cron triggers, all scripts together | `10049` |
-| `routes` | 20 Worker routes, all its zones together | `10050` |
-| `custom_domains` | 5 custom domains, all its zones together | `10051` |
-| `workflows` | 5 workflows | `10052` |
-| `kv_namespaces` | 10 KV namespaces | `10053` |
-| `kv_keys` | 10000 keys, all namespaces together | `10057` |
-| `kv_bytes` | 67108864 bytes of values, all namespaces together | `10057` |
-| `d1_databases` | 5 D1 databases | `7501` |
-| `d1_bytes` | 67108864 bytes per database | `7502` |
+| Quota | Default | Cloudflare Workers Paid | Over it (`400`) |
+| --- | --- | --- | --- |
+| `scripts` | 250 Worker scripts | 500 | `10037` |
+| `script_bytes` | 33554432 bytes per script, in effect at most 1048576 | 64 MiB | `10027` |
+| `crons` | 500 cron triggers, all scripts together | 1,000 | `10049` |
+| `routes` | 500 Worker routes, all its zones together | 1,000 per zone | `10050` |
+| `custom_domains` | 50 custom domains, all its zones together | 100 per zone | `10051` |
+| `workflows` | 250 workflows | (500 scripts, Workflows included) | `10052` |
+| `kv_namespaces` | 500 KV namespaces | 1,000 | `10053` |
+| `kv_keys` | 1000000 keys, all namespaces together | no limit | `10057` |
+| `kv_bytes` | 1073741824 bytes of values, all namespaces together | no limit | `10057` |
+| `d1_databases` | 500000 D1 databases | 1,000,000 | `7501` |
+| `d1_bytes` | 5368709120 bytes per database | 10 GB | `7502` |
+
+The defaults are half of Cloudflare's Workers Paid limits as published in November 2026 (where Cloudflare
+has none, a finite value). `multiplier` (default 1, a number above 0 and at most 100) scales `cpu_ms` and
+every quota at once: 2 gives Cloudflare's own values, 0.5 a quarter of them. Each value can also be set on
+its own; what holds is the value times the multiplier, rounded down, within what the platform can do: a
+user's CPU limit of at most 30000 ms (an invocation's wall-clock limit is 30 seconds) and a script of at
+most 1 MiB (scripts are part of the configuration every node keeps). `admin_cpu_ms` and `snippet_cpu_ms`
+are not scaled.
 
 The message names the quota and says that an administrator can raise it. A change that frees something
 (deleting, overwriting a value with a smaller one) is always allowed. The administrators' account has no
 quotas beyond the platform's own (a script of 1 MiB, ...).
 
 ```
-GET   /workers/limits     {"limits": {...every limit above...}, "limited": true|false (quotas hold for you),
-                           "cpu_ms": your Workers' CPU limit, "usage": {"scripts", "crons", "routes",
-                           "custom_domains", "workflows", "kv": {"namespaces", "keys", "bytes"},
+GET   /workers/limits     {"limits": {...every limit above, as set, "multiplier",
+                           "effective": {...each limit as it holds}}, "limited": true|false (quotas hold
+                           for you), "cpu_ms": your Workers' CPU limit, "usage": {"scripts", "crons",
+                           "routes", "custom_domains", "workflows", "kv": {"namespaces", "keys", "bytes"},
                            "d1": {"databases", "bytes"}}, "modified_on"}
-PATCH /workers/limits     administrators: {"<limit>": <whole number>, ...}; PUT takes the same body
+PATCH /workers/limits     administrators: {"<limit>": <whole number>, "multiplier": <number>, ...};
+                          PUT takes the same body
 ```
 
 Anybody signed in reads the limits, with their own account's usage (an administrator's is the
 administrators' account). A change is checked as a whole: an unknown name, a value that is not a whole
-number, a CPU limit outside 1 to 30000 ms and `script_bytes` above 1048576 are a `400`, and nothing
-changes. The limits are kept in the replicated configuration, so every node applies the same ones; lowering
-a quota removes nothing, it only refuses what would go over it. Also under `/accounts/{account_id}`.
+number, a CPU limit outside 1 to 30000 ms and a multiplier that is not above 0 and at most 100 are a
+`400`, and nothing changes. The limits are kept in the replicated configuration, so every node applies the
+same ones; lowering a quota removes nothing, it only refuses what would go over it. Also under
+`/accounts/{account_id}`. MCP: `fucf_workers_limits` reads them, `fucf_workers_limits_update` changes them.
 
 ### The built-in auth service (OAuth 2.0 / OIDC)
 

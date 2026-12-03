@@ -1607,7 +1607,7 @@ impl Store {
         F: FnOnce(&crate::workers::quota::WorkerLimits) -> Result<crate::workers::quota::WorkerLimits, StoreError> + Send + 'static,
     {
         self.mutate_async(move |d, clock, node| {
-            let mut l = update(&crate::workers::quota::current(d))?;
+            let mut l = update(&crate::workers::quota::stored(d))?;
             l.modified_on = now();
             l.sync = stamp_next(d, clock, node, false);
             d.worker_limits = Some(l.clone());

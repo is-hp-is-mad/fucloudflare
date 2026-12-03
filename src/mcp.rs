@@ -371,6 +371,15 @@ pub static TOOLS: &[Tool] = &[
         hints: READ,
     },
     Tool {
+        name: "fucf_workers_limits_update",
+        title: "Change Workers limits",
+        description: "Administrators: change some of the CPU limits and quotas of users' accounts, or the multiplier that scales them all (1 = half of Cloudflare Workers Paid, 2 = all of it). Values not given stay as they are.",
+        method: "PATCH",
+        path: "/workers/limits",
+        args: &[body("changes", Ty::Obj, "The limits to change, such as {\"multiplier\": 2} or {\"scripts\": 100, \"cpu_ms\": 5000}.")],
+        hints: CHANGE,
+    },
+    Tool {
         name: "fucf_worker_get",
         title: "Get a Worker's source",
         description: "A Worker script's JavaScript source (not for panel viewers).",

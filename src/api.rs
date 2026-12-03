@@ -3388,7 +3388,7 @@ async fn get_worker_limits(State(st): St, axum::Extension(who): Who) -> ApiResul
         Reach::Own(me) => Some(me.clone()),
         Reach::Nothing => return Err(StoreError::NotFound.into()),
     };
-    let (limits, mut usage) = st.store.with_data(|d| (crate::workers::quota::current(d), crate::workers::quota::usage(d, owner.as_deref())));
+    let (limits, mut usage) = st.store.with_data(|d| (crate::workers::quota::stored(d), crate::workers::quota::usage(d, owner.as_deref())));
     let (kv, d1) = (st.edge.kv.get().cloned(), st.edge.d1.get().cloned());
     let of = owner.clone();
     let (kv, d1) = tokio::task::spawn_blocking(move || (kv.map(|k| k.usage(of.as_deref())), d1.map(|d| d.usage(of.as_deref()))))
@@ -3399,7 +3399,7 @@ async fn get_worker_limits(State(st): St, axum::Extension(who): Who) -> ApiResul
     ok(json!({
         "limits": limits.view(),
         "limited": owner.is_some(),
-        "cpu_ms": limits.cpu_ms_for(owner.as_deref()),
+        "cpu_ms": limits.effective().cpu_ms_for(owner.as_deref()),
         "usage": usage,
         "modified_on": limits.modified_on,
     }))
