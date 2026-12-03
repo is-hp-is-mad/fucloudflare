@@ -135,6 +135,9 @@ pub struct Tunnels {
     health: OnceLock<Arc<crate::geo::Health>>,
     /// Wakes the presence loop when this node's connections change.
     changed: tokio::sync::Notify,
+    /// Per tunnel: connections accepted and not held yet (upgrading, starting
+    /// HTTP/2), so that [`MAX_PER_NODE`] holds however many arrive at once.
+    pending: Mutex<HashMap<String, usize>>,
     /// Tests: where a node is, in place of its address and the HTTPS port.
     #[cfg(test)]
     pub addrs: Mutex<HashMap<String, SocketAddr>>,
@@ -265,6 +268,32 @@ impl Tunnels {
         entry.1 += 1;
     }
 
+    /// Take one of the tunnel's [`MAX_PER_NODE`] places on this node for a
+    /// connection about to start, if one is free.
+    fn reserve(&self, tunnel: &str) -> bool {
+        let held = self.conns.lock().unwrap().get(tunnel).map_or(0, Vec::len);
+        let mut pending = self.pending.lock().unwrap();
+        let p = pending.entry(tunnel.to_string()).or_default();
+        if held + *p >= MAX_PER_NODE {
+            if *p == 0 {
+                pending.remove(tunnel);
+            }
+            return false;
+        }
+        *p += 1;
+        true
+    }
+
+    fn release(&self, tunnel: &str) {
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(p) = pending.get_mut(tunnel) {
+            *p = p.saturating_sub(1);
+            if *p == 0 {
+                pending.remove(tunnel);
+            }
+        }
+    }
+
     fn add(&self, tunnel: &str, conn: Arc<Conn>) {
         self.conns.lock().unwrap().entry(tunnel.to_string()).or_default().push(conn);
         self.changed.notify_one();
@@ -352,6 +381,19 @@ pub fn falls_back(e: &super::upstream::UpstreamError, connecting: bool) -> bool 
             let m = m.to_ascii_lowercase();
             m.contains("connection closed before message completed") || m.contains("reset") || m.contains("incomplete") || m.contains("failed to lookup address")
         }
+    }
+}
+
+/// A place taken with [`Tunnels::reserve`], given back when the connection
+/// is held or has failed to start.
+struct Place {
+    edge: Arc<Edge>,
+    tunnel: String,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.edge.tunnels.release(&self.tunnel);
     }
 }
 
@@ -570,7 +612,7 @@ impl Edge {
             tracing::info!(client = %ip, "tunnel connect refused: no such tunnel or a wrong secret");
             return None;
         };
-        if self.tunnels.local(&tunnel.id).len() >= MAX_PER_NODE {
+        if !self.tunnels.reserve(&tunnel.id) {
             let mut resp = Response::new(full(format!("this node already holds {MAX_PER_NODE} connections of the tunnel\n")));
             *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
             return Some(resp);
@@ -590,9 +632,10 @@ impl Edge {
             headers.insert(tunnel::EDGES_HEADER, v);
         }
         let edge = self.clone();
+        let place = Place { edge: self.clone(), tunnel: tunnel.id.clone() };
         tokio::spawn(async move {
             match on_upgrade.await {
-                Ok(io) => edge.hold(tunnel, ip, version, io).await,
+                Ok(io) => edge.hold(tunnel, ip, version, io, place).await,
                 Err(e) => tracing::debug!(client = %ip, "tunnel upgrade failed: {e}"),
             }
         });
@@ -617,7 +660,7 @@ impl Edge {
     /// Run one client connection until it ends: HTTP/2 over it, the
     /// ingress rules sent first and again when they change, gone when the
     /// tunnel is deleted or its secret rotated.
-    async fn hold(self: Arc<Self>, tunnel: Tunnel, ip: IpAddr, version: String, io: hyper::upgrade::Upgraded) {
+    async fn hold(self: Arc<Self>, tunnel: Tunnel, ip: IpAddr, version: String, io: hyper::upgrade::Upgraded, place: Place) {
         let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
         builder
             .timer(TokioTimer::new())
@@ -648,6 +691,7 @@ impl Edge {
             stop: tokio::sync::Notify::new(),
         });
         self.tunnels.add(&tunnel.id, conn.clone());
+        drop(place);
         tracing::info!(client = %ip, tunnel = %tunnel.id, name = %tunnel.name, "tunnel connected");
         let mut changes = self.store.subscribe();
         loop {
@@ -948,6 +992,25 @@ pub fn strip_protocol_headers(headers: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connections_arriving_at_once_still_get_only_max_per_node_places() {
+        let t = Tunnels::default();
+        // all accepted before any is held: the places count, not only the held ones
+        for _ in 0..MAX_PER_NODE {
+            assert!(t.reserve("tun"));
+        }
+        assert!(!t.reserve("tun"), "a fifth at the same moment is refused");
+        assert!(t.reserve("other"), "per tunnel");
+        t.release("tun");
+        assert!(t.reserve("tun"), "a place given back is free again");
+        assert!(!t.reserve("tun"));
+        for _ in 0..MAX_PER_NODE {
+            t.release("tun");
+        }
+        t.release("tun");
+        assert!(t.pending.lock().unwrap().get("tun").is_none(), "nothing left over");
+    }
 
     #[test]
     fn signatures_verify_only_what_was_signed() {

@@ -2334,7 +2334,7 @@ impl Edge {
             // passed on by another node of the fleet: it proves that with a value derived from the fleet's token
             // (a node's address alone is not enough: other programs on that host can connect from it too)
             let seal = self.panel_seal.get();
-            let sealed = |name: &str| req.headers().get(name).is_some_and(|v| seal.is_some_and(|seal| v.as_bytes() == seal.as_bytes()));
+            let sealed = |name: &str| req.headers().get(name).is_some_and(|v| seal.is_some_and(|seal| crate::auth::ct_eq(v.as_bytes(), seal.as_bytes())));
             let hopped = sealed(PANEL_HOP);
             let is_node = cgi::is_fucf_node(ip, &self.store.snapshot().nodes);
             let from_node = hopped && is_node;
