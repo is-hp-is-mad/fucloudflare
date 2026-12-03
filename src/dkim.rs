@@ -342,11 +342,17 @@ impl Signer {
         signed.push("from");
 
         let mut data = Vec::new();
-        let mut used = vec![false; fields.len()];
+        // where each name occurs, top to bottom; instances are taken from the
+        // bottom up (RFC 6376 5.4.2). One pass, whatever the number of fields
+        // (a scan per instance made thousands of To: lines cost hours).
+        let mut left: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+        for (i, name) in names.iter().enumerate() {
+            if let Some(name) = name.as_deref() {
+                left.entry(name).or_default().push(i);
+            }
+        }
         for name in &signed {
-            // instances are taken from the bottom up (RFC 6376 5.4.2)
-            if let Some(i) = (0..fields.len()).rev().find(|&i| !used[i] && names[i].as_deref() == Some(*name)) {
-                used[i] = true;
+            if let Some(i) = left.get_mut(*name).and_then(Vec::pop) {
                 data.extend(relaxed_header(fields[i]).unwrap_or_default());
             }
         }
@@ -676,6 +682,23 @@ mod tests {
 
     fn sign(message: &[u8]) -> Vec<u8> {
         key().signer("example.com").unwrap().sign(message, NOW).unwrap()
+    }
+
+    /// Thousands of repeated fields (all signed) cost one pass, not a scan
+    /// per instance: a message with 200 000 To: lines once held a CPU for
+    /// minutes, and a mail server takes such a message from anyone.
+    #[test]
+    fn many_repeated_fields_sign_in_linear_time() {
+        let mut message = b"From: a@sender.example\r\n".to_vec();
+        for _ in 0..200_000 {
+            message.extend_from_slice(b"To: x\r\n");
+        }
+        message.extend_from_slice(b"\r\nbody\r\n");
+        let started = std::time::Instant::now();
+        let signed = sign(&message);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
+        // the bottom-most instances first, all of them, then From once more
+        assert!(signature_of(&signed).contains("h=from:to:to:"));
     }
 
     /// The signature header field at the top of a signed message, unfolded.
