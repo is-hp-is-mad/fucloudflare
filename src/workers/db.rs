@@ -137,7 +137,7 @@ fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-fn configure_conn(conn: &Connection, wal: bool) -> Result<(), String> {
+fn configure_conn(conn: &mut Connection, wal: bool) -> Result<(), String> {
     conn.pragma_update(None, "cache_size", -2000i64)
         .map_err(|e| e.to_string())?;
     conn.pragma_update(None, "foreign_keys", "ON")
@@ -158,9 +158,11 @@ fn configure_conn(conn: &Connection, wal: bool) -> Result<(), String> {
                     name.as_str(),
                     "table_info" | "table_xinfo" | "index_list" | "index_info" | "foreign_key_list"
                 );
+                // data_version: FTS5 reads it to know whether its cached
+                // structure is still current (a counter, nothing else)
                 let safe_read = matches!(
                     name.as_str(),
-                    "cache_size" | "foreign_keys" | "user_version" | "collation_list"
+                    "cache_size" | "foreign_keys" | "user_version" | "collation_list" | "data_version"
                 );
                 if inspect_schema || (safe_read && pragma_value.is_none()) {
                     Authorization::Allow
@@ -184,7 +186,8 @@ fn configure_conn(conn: &Connection, wal: bool) -> Result<(), String> {
                 }
             }
         }
-    }));
+    }))
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -446,20 +449,20 @@ impl D1Store {
             }
         }
         if let Some(path) = self.db_path(db_id) {
-            let conn = Connection::open_with_flags(
+            let mut conn = Connection::open_with_flags(
                 &path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
             )
             .map_err(|e| e.to_string())?;
-            configure_conn(&conn, true)?;
+            configure_conn(&mut conn, true)?;
             f(&conn)
         } else {
             let mc = {
                 let mut map = self.mem_conns.lock().unwrap();
                 map.entry(db_id.to_string())
                     .or_insert_with(|| {
-                        let c = Connection::open_in_memory().expect("in-memory sqlite");
-                        let _ = configure_conn(&c, false);
+                        let mut c = Connection::open_in_memory().expect("in-memory sqlite");
+                        let _ = configure_conn(&mut c, false);
                         Arc::new(Mutex::new(c))
                     })
                     .clone()
@@ -521,8 +524,8 @@ impl D1Store {
             sync,
         };
         if let Some(path) = self.db_path(&db.id) {
-            let conn = Connection::open(&path).map_err(|e| e.to_string())?;
-            configure_conn(&conn, true)?;
+            let mut conn = Connection::open(&path).map_err(|e| e.to_string())?;
+            configure_conn(&mut conn, true)?;
         }
         idx.db_tombstones.remove(&db.id);
         idx.databases.insert(db.id.clone(), db.clone());
@@ -808,8 +811,8 @@ impl D1Store {
                 let mut map = self.mem_conns.lock().unwrap();
                 map.entry(db_id.to_string())
                     .or_insert_with(|| {
-                        let c = Connection::open_in_memory().expect("in-memory sqlite");
-                        let _ = configure_conn(&c, false);
+                        let mut c = Connection::open_in_memory().expect("in-memory sqlite");
+                        let _ = configure_conn(&mut c, false);
                         Arc::new(Mutex::new(c))
                     })
                     .clone()
