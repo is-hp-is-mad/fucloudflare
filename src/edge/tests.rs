@@ -910,6 +910,31 @@ async fn workers_generate_and_transform_responses() {
 }
 
 #[tokio::test]
+async fn a_users_worker_runs_only_in_that_users_zones_and_within_its_cpu_time() {
+    let env = setup().await;
+    let user = |src: &str| crate::store::WorkerChange { script: Some(src.to_string()), ..Default::default() };
+    env.store.change_worker_async(Some("user-1".into()), "theirs", user("export default { fetch() { return new Response('users'); } }")).await.unwrap();
+    env.store.change_worker_async(Some("user-1".into()), "spin", user("export default { async fetch() { await null; while (true) {} } }")).await.unwrap();
+    for (pattern, script) in [("example.com/u/*", "theirs"), ("example.com/spin", "spin")] {
+        env.store.save_item::<WorkerRoute>(&env.zone, None, json!({ "pattern": pattern, "script": script }), true).unwrap();
+    }
+    // the administrators' zone does not run it, whoever wrote the route
+    let r = get(&env, "example.com", "/u/page").await;
+    assert_ne!(r.body, "users");
+    // in the user's own zone it runs
+    env.store.set_zone_owner_async(&env.zone, Some("user-1".into()), false).await.unwrap();
+    let r = get(&env, "example.com", "/u/page").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "users"));
+    // and an endless loop ends at the CPU limit, not at the wall-clock one, and the node goes on
+    let started = std::time::Instant::now();
+    let r = get(&env, "example.com", "/spin").await;
+    assert_eq!(r.status, 500, "{}", r.body);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    let r = get(&env, "example.com", "/u/again").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "users"));
+}
+
+#[tokio::test]
 async fn workers_proxy_route_and_fail_safely() {
     let env = setup().await;
     let second = origin(Arc::new(AtomicUsize::new(0)), "second").await;

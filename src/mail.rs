@@ -85,6 +85,10 @@ pub fn route(snap: &Snapshot, secret: &[u8], recipient: &str, today: i64) -> Rou
     match rule {
         Some(rule) if rule.action == "drop" => Route::Drop,
         Some(rule) if rule.action == "worker" => match &rule.worker {
+            // a user's Worker takes mail only for that user's zones (crate::tenancy::may_reference)
+            Some(script) if snap.workers.get(script).is_some_and(|w| !crate::tenancy::may_reference(w.owner.as_deref(), zone.zone.owner.as_deref())) => {
+                Route::Reject("550 5.1.1 email worker not configured")
+            }
             Some(script) => Route::Worker { script: script.clone(), zone: zone.zone.name.clone() },
             None => Route::Reject("550 5.1.1 email worker not configured"),
         },
@@ -1068,6 +1072,26 @@ mod tests {
         // switched off for the zone, nothing is taken
         store.update_setting(&zone, "email_routing", json!(false)).unwrap();
         assert!(matches!(to("hello@example.com"), Route::Reject(_)));
+    }
+
+    #[test]
+    fn mail_goes_to_a_users_worker_only_in_that_users_zones() {
+        let (store, zone) = routed();
+        let user = |name: &str| store.put_worker(name, Some("export default { email() {} }".into()), None).unwrap();
+        user("admins");
+        let change = crate::store::WorkerChange { script: Some("export default { email() {} }".into()), ..Default::default() };
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(store.change_worker_async(Some("user-1".into()), "theirs", change)).unwrap();
+        for (address, worker) in [("a", "admins"), ("u", "theirs")] {
+            store.save_item::<EmailRule>(&zone, None, json!({ "address": address, "action": "worker", "worker": worker }), true).unwrap();
+        }
+        let to = |address: &str| route(&store.snapshot(), SECRET, address, 100);
+        let worker = |script: &str| Route::Worker { script: script.into(), zone: "example.com".into() };
+        assert_eq!(to("a@example.com"), worker("admins"));
+        assert!(matches!(to("u@example.com"), Route::Reject(_)), "not in the administrators' zone");
+        rt.block_on(store.set_zone_owner_async(&zone, Some("user-1".into()), false)).unwrap();
+        assert_eq!(to("u@example.com"), worker("theirs"));
+        assert_eq!(to("a@example.com"), worker("admins"), "the administrators' Workers serve any zone");
     }
 
     #[test]
