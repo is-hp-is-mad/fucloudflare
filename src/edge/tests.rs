@@ -2373,6 +2373,104 @@ async fn serves_http2_websocket_rfc8441() {
 }
 
 #[tokio::test]
+async fn http2_websockets_pass_the_zones_rules_and_carry_the_edges_headers() {
+    let env = setup().await;
+    // a raw origin that keeps each request head it is sent, takes the upgrade and echoes
+    let heads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = listener.local_addr().unwrap().port();
+    let kept = heads.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let kept = kept.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut seen = Vec::new();
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                kept.lock().unwrap().push(String::from_utf8_lossy(&seen).to_ascii_lowercase());
+                s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    env.store
+        .save_item::<OriginRule>(&env.zone, None, json!({ "expression": "starts_with(http.request.uri.path, \"/ws\")", "origin_port": ws_port, "priority": 0 }), true)
+        .unwrap();
+    env.store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "starts_with(http.request.uri.path, \"/ws-blocked\")", "action": "block" }), true)
+        .unwrap();
+
+    let tcp = TcpStream::connect(("127.0.0.1", env.tls_port)).await.unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls(b"h2")));
+    let stream = connector.connect(rustls::pki_types::ServerName::try_from("example.com").unwrap(), tcp).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await.unwrap();
+    tokio::spawn(conn);
+    let connect = |path: &str| {
+        let mut req = Request::builder()
+            .method(hyper::Method::CONNECT)
+            .uri(format!("https://example.com{path}"))
+            .header("cf-connecting-ip", "192.0.2.66")
+            .header("true-client-ip", "192.0.2.66")
+            .header("cf-ipcountry", "ZZ")
+            .header("fucf-node-relay", "forged")
+            .header("cf-access-authenticated-user-email", "root@example.com")
+            .body(full(""))
+            .unwrap();
+        req.extensions_mut().insert(hyper::ext::Protocol::from_static("websocket"));
+        req
+    };
+
+    // the firewall rule stops it as it stops any other request
+    let resp = sender.send_request(connect("/ws-blocked/chat")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(heads.lock().unwrap().is_empty(), "the origin never heard of it");
+    // and so do the managed rules
+    let resp = sender.send_request(connect("/ws/chat?q=%3Cscript%3Ealert(1)%3C/script%3E")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(heads.lock().unwrap().is_empty());
+
+    // what the visitor claims about itself never reaches the origin
+    let mut resp = sender.send_request(connect("/ws/chat")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut io = TokioIo::new(hyper::upgrade::on(&mut resp).await.unwrap());
+    let mut buf = vec![0u8; 256];
+    io.write_all(b"h2-ping").await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(3), io.read(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf[..n], b"h2-ping");
+    let head = heads.lock().unwrap().first().cloned().unwrap();
+    assert!(head.starts_with("get /ws/chat http/1.1") && head.contains("upgrade: websocket"), "{head}");
+    assert!(head.contains("cf-connecting-ip: 127.0.0.1") && !head.contains("192.0.2.66"), "{head}");
+    assert!(!head.contains("cf-ipcountry: zz") && !head.contains("fucf-node-relay") && !head.contains("root@example.com"), "{head}");
+
+    // an origin that answers without switching opens nothing
+    let resp = sender.send_request(connect("/plain")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    // a proxy rule takes it as it takes one over HTTP/1.1
+    env.store
+        .save_proxy_rule(None, json!({ "name": "ws", "hosts": ["ws.example.net"], "path_prefix": "/", "upstreams": [{ "url": format!("http://127.0.0.1:{ws_port}") }] }))
+        .unwrap();
+    let mut req = connect("/proxied");
+    *req.uri_mut() = "https://ws.example.net/proxied".parse().unwrap();
+    let mut resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut io = TokioIo::new(hyper::upgrade::on(&mut resp).await.unwrap());
+    io.write_all(b"via-rule").await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(3), io.read(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf[..n], b"via-rule");
+    assert!(heads.lock().unwrap().last().unwrap().starts_with("get /proxied http/1.1"));
+}
+
+#[tokio::test]
 async fn origin_that_is_the_edge_itself_is_explained_on_the_dashboard_only() {
     let env = setup().await;
     // an edge whose own address is the one the records point at (127.0.0.1)
