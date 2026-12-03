@@ -447,6 +447,8 @@ TLS 1.3 下按访客客户端的偏好选：支持它的浏览器就用它，TLS
 | `/cdn-cgi/script_monitor/report` | 浏览器上报 CSP 违规的地址，只对开了 Page Shield 的域名记录（见"Page Shield 脚本监控"） |
 | `/cdn-cgi/scripts/email-decode.js`、`/cdn-cgi/l/email-protection` | 邮箱地址混淆的还原脚本，和没有脚本时混淆过的 mailto 链接打开的说明页（见"Scrape Shield"） |
 | `/cdn-cgi/scripts/web-analytics.js`、`/cdn-cgi/rum` | 网页分析的统计脚本，和浏览器发送统计的地址，只对开了网页分析的域名记录（见"网页分析（Web Analytics）"） |
+| `/cdn-cgi/access/login`、`callback` | Access 登录的发起和身份提供方的回调，只在 Access 设置的登录主机上应答，其他主机 404（见"Access：要求登录才能访问"） |
+| `/cdn-cgi/access/authorized`、`logout`、`get-identity`、`certs` | Access 在应用主机上写入会话 Cookie、退出、查当前登录者；`certs` 是签名公钥（JWKS），任何主机都应答 |
 
 `fucf-trace` 的字段：前面是 Cloudflare 的键，含义相同——`fl`（`<dc>f<进程号>`）、`h`（主机名）、`ip`、`ts`、`visit_scheme`、`uag`、
 `colo`（节点的 `colo`，没设时取节点名去掉末尾数字后大写）、`dc`（节点的 `dc`，没设时取节点名末尾的数字，默认 1）、`http`（`http/1.0` / `http/1.1` / `http/2` / `http/3`）、
@@ -533,7 +535,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 
 ## 请求处理顺序
 
-区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → 签名 URL（`paths` 里的路径没有有效签名则 403；算出规则字段）→ `always_use_https` → 去掉 `verify` 参数 → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → AI 爬虫拦截 → Under Attack 质询 → 限速 → 托管规则 → 防盗链 → 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站 → 托管 robots.txt → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
+区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → 签名 URL（`paths` 里的路径没有有效签名则 403；算出规则字段）→ `always_use_https` → 去掉 `verify` 参数 → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → AI 爬虫拦截 → Under Attack 质询 → 限速 → 托管规则 → 防盗链 → Access（没登录、被拒绝或不在名单里则到此为止；暂停代理的域名也检查）→ 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站 → 托管 robots.txt → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
 
 - HTTP/3：与 HTTPS 同端口号的 UDP 上提供，HTTPS 响应带 `Alt-Svc` 头引导客户端升级；三种协议共用同一条处理链路。
 - 压缩：客户端支持时对 1 KiB–8 MiB 的文本类响应做 brotli、zstd 或 gzip（源站已压缩的不动）。固定按 brotli → zstd → gzip 的顺序选，`q=0` 的不用；同时支持 br 和 zstd 的浏览器照旧拿 brotli，只支持 zstd 不支持 br 的才拿 zstd（级别 3）。zstd 用的是 C 库（zstd-sys），编译要有 C 编译器，静态（musl）构建照 aws-lc-rs 的设置用 `musl-gcc` 就够。
@@ -1368,6 +1370,94 @@ echo "https://example.com${path}?verify=${exp}-${mac}"
 - 令牌权限是 Firewall Services Read / Write。普通用户能管理自己域名的密钥，只读用户只能看（看不到密钥本身）。Cloudflare 没有这样的接口（它用规则函数
   `is_timed_hmac_valid_v0` 或 Worker 做），接口形状是 fucf 自己的。
 
+## Access：要求登录才能访问
+
+像 Cloudflare Access 那样，让某个主机名或某些路径先登录才能打开：边缘自己跑 OpenID Connect 授权码流程（带 PKCE、state 和 nonce），
+身份提供方用机群自己的（比如随仓的 `workers/auth/` 认证 Worker，或任何标准的 OIDC 服务），登录后按应用的规则决定谁能进，
+再把登录者的邮箱和一个签名过的令牌交给源站。面板：账户 → Access 设置（管理员）；域名 → 安全 → Access 应用。
+
+### 配置身份提供方（账户级，只有管理员）
+
+```
+GET    /access/settings          {"team_host", "issuer", "client_id", "has_client_secret", "scopes", "effective": {...}}
+PUT    /access/settings          整体替换；PATCH 只改给出的字段
+POST   /access/settings/test     读一遍身份提供方的发现文档（不缓存、不保存），可带要试的字段
+GET    /access/keys              签名密钥的 ID 和时间（不含私钥）
+POST   /access/keys/rotate       {"grace_seconds": 86400}：换新的当前密钥，旧的在宽限期内仍然有效（默认 1 天，最长 30 天）
+```
+
+- `issuer`：身份提供方的 issuer，`https://` 开头（只有回环地址才能用 `http://`），边缘读它的 `/.well-known/openid-configuration`（缓存一小时）。
+- `client_id`、`client_secret`：在身份提供方注册的客户端。密钥只写不读：任何回答里只有 `has_client_secret`；PATCH 不带它（或给 `null`）保持原样，给空串清掉（公开客户端，只靠 PKCE）。
+- `team_host`：登录回调落在哪个主机名上，默认是 issuer 的主机名。它必须是本机群代理的主机名（经过本边缘），因为 `/cdn-cgi/access/callback` 由边缘自己应答。
+- `scopes`：默认 `openid email profile`，必须含 `openid`。
+- 回调地址是 `https://<team_host>/cdn-cgi/access/callback`，在身份提供方那边登记这个地址（`effective.redirect_uri` 给出完整的值）。
+- 签名密钥（ES256，P-256）在第一次保存设置时生成，在节点之间同步；会话 Cookie 和发给源站的令牌都用它签。公钥在任何代理主机的 `/cdn-cgi/access/certs`。
+
+用机群自己的认证 Worker 做身份提供方的例子（主机名都是示意）：认证 Worker 在 `auth.example.com` 上运行，issuer 是 `https://auth.example.com`。
+在它那里注册一个客户端，回调地址填 `https://auth.example.com/cdn-cgi/access/callback`，然后：
+
+```bash
+curl -X PUT https://<面板>/client/v4/access/settings -H "Authorization: Bearer $TOKEN" \
+  -d '{"issuer": "https://auth.example.com", "client_id": "fucf-access", "client_secret": "<注册时拿到的密钥>"}'
+curl -X POST https://<面板>/client/v4/access/settings/test -H "Authorization: Bearer $TOKEN"   # 看发现文档读不读得到
+```
+
+登录主机和认证 Worker 是同一个主机名时也没关系：`/cdn-cgi/access/` 下的路径在 Worker 路由之前由边缘应答，Worker 看不到它们。
+
+### Access 应用（每个域名）
+
+```
+GET|POST              /zones/{id}/access/apps
+GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
+```
+
+```json
+{ "name": "后台", "domain": "app.example.com", "paths": ["/admin"], "decision": "allow",
+  "include": { "email_domains": ["example.com"] }, "exclude": { "emails": ["contractor@example.com"] },
+  "groups_claim": "groups", "session_duration": "24h", "enabled": true }
+```
+
+- `domain`：这个域名下的一个主机名，或 `*.sub.example.com`（它下面所有的名字，不含它自己）。`paths`：路径前缀，按整段匹配：`/admin` 包括 `/admin`、`/admin/x`，
+  不包括 `/administrator`；留空表示整个主机。比较前先把路径规范化（解码百分号编码，去掉 `.`、`..` 和空段，`;` 之后的参数不算），区分大小写，
+  所以 `//admin`、`/%61dmin`、`/x/../admin` 都算 `/admin`。
+- 一个请求只看最具体的那个应用：精确主机名优先于通配，同一主机上路径最长的优先。两个应用一样具体（同一主机、同一路径）在保存时就报错。
+- `decision`：`allow` 要登录并按规则放行；`bypass` 不要求登录（在受保护的路径里开口子，如 `/admin/healthz`）；`deny` 一律 403。
+- 规则：`include` 至少命中一条才放行，命中 `exclude` 的一条就拒绝（排除优先）。每组可以有 `everyone`（任何登录了的人）、`emails`（不分大小写）、
+  `email_domains`（`example.com` 只算 `a@example.com`）、`groups`（身份提供方在 `groups_claim` 字段里给的值，区分大小写）。
+  身份提供方明确说邮箱没验证过（`email_verified: false`）时，邮箱按没有算。
+- `session_duration`：会话时长，如 `30m`、`8h`，默认 `24h`，最长 `720h`（30 天）。
+- 规则在每个请求上按当前配置重新判断：改了规则、停用或删除应用，下一个请求就生效，不用等会话过期。
+- 普通用户管理自己域名的应用，只读用户只能看。令牌权限：应用是 Access: Apps and Policies Read / Write（域名级），
+  设置和密钥是 Access: Organizations, Identity Providers, and Groups Read / Write（账户级）。
+
+### 访客看到什么
+
+- 没有有效会话的页面访问（GET / HEAD，`Accept` 含 `text/html` 或 `Sec-Fetch-Mode: navigate`，不是 WebSocket 升级）：302 到登录主机，
+  登录后回到原来的路径和查询串。其他请求（API 调用、POST、WebSocket，包括 HTTP/2、HTTP/3 和 HTTP/3 前置上的）回 401 JSON
+  `{"success": false, "error": "access_required"}`，不跳转。
+- 登录成功但规则不放行：403 页面，写明登录的是哪个账户，带退出链接（`/cdn-cgi/access/logout`）。`deny` 应用：403。还没配置身份提供方：503。
+- 会话 Cookie 是 `fucf_access`：只属于这个主机名（没有 `Domain`）、`Secure`、`HttpOnly`、`SameSite=Lax`、`Path=/`，内容是 ES256 签名的 JWT。
+  它只对签发时的主机名和应用有效：同一主机上另一个应用要另外登录（之后两个应用共用一个 Cookie），别的主机名完全不认。
+- 登录流程里的中间值（发往登录主机的请求、state、回到应用主机的一次性授权）都用 Access 密钥签过，改一个字就作废；授权 60 秒内有效、
+  只能用于签发时的主机名和应用、每个节点上只能用一次；登录后只会跳回同一主机名下的路径。
+- `/cdn-cgi/access/get-identity` 返回当前主机上的登录者（`sub`、`email`、`name`、`groups`、`apps`），没登录 401。
+  `/cdn-cgi/access/logout` 清掉本主机的 Cookie，如果身份提供方有 `end_session_endpoint` 还给一个同时退出的链接。
+
+### 源站看到什么
+
+- 访客自己发来的 `Cf-Access-*` 请求头总是去掉（不管这个路径受不受保护），`Cookie` 里的 `fucf_access` 和登录流程的 Cookie 也去掉。
+- 登录了的请求加上 `Cf-Access-Authenticated-User-Email` 和 `Cf-Access-Jwt-Assertion`（就是会话令牌）。源站可以用 `/cdn-cgi/access/certs` 的公钥验它：
+  `iss` 是 `https://<team_host>`，`aud` 是应用 ID 的列表，`host` 是主机名，还有 `email`、`sub`、`exp`。
+- 带登录身份的请求不走共享缓存（不读也不写），所以一个人登录后看到的内容不会给别人；没登录的请求在 Access 这一步就停下，也到不了缓存。
+  `bypass` 的路径照常缓存。
+
+### 注意
+
+- 先把所有节点升级到带 Access 的版本，再建应用：旧版本的节点不认识 Access 应用，会照常放行。
+- 授权只在每个节点上限用一次；同一个授权在 60 秒内被拿到另一个节点上还能再用一次（它仍然只对原来的主机名、应用和登录者有效）。
+- 两个节点几乎同时第一次生成签名密钥时，同步后只留下一把，另一把签的会话要重新登录（只在刚开始配置的那一刻）。
+- 不覆盖原生反向代理（Caddy 式）规则和 Spectrum 转发；Worker 发给域名的子请求不经过 Access（Worker 是管理员写的代码，能拿到受保护路径的内容）。
+
 ## 托管改写（Managed Transforms）
 
 一组固定的请求头 / 响应头改动，逐个开关，接口和 id 照 Cloudflare 的 Managed Transforms。面板：域名 → 规则 → 托管改写；
@@ -1710,6 +1800,7 @@ python scripts\dnsq.py 127.0.0.1 53 www.example.com A   # 手动查询 DNS
   再部署要先 `--dry-run --outdir` 打包再用 curl 上传），不支持 workers.dev、自定义域名、secrets 和 `wrangler versions` / `rollback` / `delete`；不支持流式 API；
   单请求最多 50 个子请求，体积上限 16 MiB。
   CPU 限制靠循环次数上限，墙钟超时 30 秒后向客户端返回 500，但脚本线程要到自身结束才释放。
+- Access：只支持 OpenID Connect 身份提供方（没有 SAML、一次性 PIN、服务令牌和设备姿态）；授权的一次性只在单个节点上保证；不保护原生反向代理规则和 Spectrum。
 - Spectrum：所有应用共用边缘 IP，同一协议端口只能被一个应用占用；UDP 会话空闲 60 秒回收。
 
 ## 致谢

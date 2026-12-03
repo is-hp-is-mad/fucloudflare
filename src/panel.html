@@ -717,6 +717,36 @@ const RULES = {
       { k: "script", label: "脚本（最多 32 KiB）", type: "textarea", tall: true, def: 'export default {\n  request(request) {\n    request.headers.set("x-from-edge", "1");\n  },\n  response(response, request) {\n    response.headers.delete("x-powered-by");\n  },\n};\n',
         hint: "request(request) 在回源前改请求头和 request.url（只能改路径和查询串）；response(response, request) 改响应头。fetch、定时器、请求体和绑定都不能用；每个 Snippet 每次最多 100 毫秒。" },
       { k: "on_error", label: "出错时", type: "select", options: [["fail", "回 500"], ["continue", "跳过这个 Snippet，继续处理"]], def: "fail" }, ...COMMON] },
+  // Access: who may open a host or path (crate::edge::access); include / exclude flattened for the form
+  access: { path: "access/apps", title: "Access 应用", wide: true,
+    empty: "<b>还没有 Access 应用</b>让某个主机名或路径要先登录（经账户的 Access 设置里的身份提供方），按邮箱、邮箱域名或组决定谁能进。",
+    cols: ["name", "domain", "paths", "decision", "session_duration", "enabled"],
+    fields: [{ k: "name", label: "名称" },
+      { k: "domain", label: "主机名", hint: "这个域名下的一个主机名，如 app.example.com；或 *.sub.example.com 表示它下面的所有名字。精确的主机名优先于通配。" },
+      { k: "paths", label: "路径（留空 = 整个主机）", type: "list", hint: "如 /admin，按整段匹配：/admin 包含 /admin/x，不包含 /administrator。路径先规范化（解码、去掉 . 和 ..、合并 //）再比，区分大小写。同一主机名下路径最长的应用说了算。" },
+      { k: "decision", label: "动作", type: "select", options: [["allow", "登录后按规则放行"], ["bypass", "放行，不要求登录"], ["deny", "拒绝（403）"]], def: "allow",
+        hint: "放行适合在受保护的路径里开个口子，如 /admin 下的 /admin/healthz" },
+      { k: "inc_everyone", label: "包含：所有登录了的人", type: "check" },
+      { k: "inc_emails", label: "包含：邮箱", type: "list", hint: "逗号或空格分隔，不分大小写" },
+      { k: "inc_email_domains", label: "包含：邮箱域名", type: "list", hint: "如 example.com（只算 a@example.com，不算 a@sub.example.com）" },
+      { k: "inc_groups", label: "包含：组（每行一个）", type: "textarea", hint: "身份提供方在下面的组声明里给出的值，区分大小写" },
+      { k: "exc_emails", label: "排除：邮箱", type: "list", hint: "排除优先于包含" },
+      { k: "exc_email_domains", label: "排除：邮箱域名", type: "list" },
+      { k: "exc_groups", label: "排除：组（每行一个）", type: "textarea" },
+      { k: "groups_claim", label: "组声明", def: "groups", hint: "ID 令牌或 userinfo 里装组名的字段" },
+      { k: "session_duration", label: "会话时长", def: "24h", hint: "如 30m、8h、24h，最长 720h（30 天）" },
+      { k: "enabled", label: "启用", type: "check", def: true }],
+    load: v => {
+      const i = v.include || {}, x = v.exclude || {};
+      return { ...v, inc_everyone: !!i.everyone, inc_emails: i.emails, inc_email_domains: i.email_domains, inc_groups: (i.groups || []).join("\n"),
+        exc_emails: x.emails, exc_email_domains: x.email_domains, exc_groups: (x.groups || []).join("\n") };
+    },
+    save: v => {
+      const lines = t => (t || "").split("\n").map(s => s.trim()).filter(Boolean);
+      return { name: v.name, domain: v.domain, paths: v.paths, decision: v.decision, groups_claim: v.groups_claim, session_duration: v.session_duration, enabled: v.enabled,
+        include: { everyone: v.inc_everyone, emails: v.inc_emails, email_domains: v.inc_email_domains, groups: lines(v.inc_groups) },
+        exclude: { emails: v.exc_emails, email_domains: v.exc_email_domains, groups: lines(v.exc_groups) } };
+    } },
   cache: { path: "cache_rules", title: "缓存规则", empty: "<b>还没有缓存规则</b>默认只缓存静态文件；用规则缓存更多内容或强制不缓存。", cols: ["description", "expression", "cache", "edge_ttl", "priority", "enabled"],
     fields: [DESC, EXPR, { k: "cache", label: "缓存匹配的响应（关闭 = 强制不缓存）", type: "check", def: true }, { k: "edge_ttl", label: "边缘 TTL（秒，留空遵循源站）", type: "number", opt: 1 }, { k: "ignore_query", label: "忽略查询串（不同查询串共用一份缓存）", type: "check" }, { k: "cache_key_headers", label: "按请求头区分缓存（头名，逗号分隔，最多 8 个）", type: "list", hint: "如 Accept-Language；每个取值各存一份" }, { k: "cache_key_cookies", label: "按 Cookie 区分缓存（Cookie 名，逗号分隔，最多 8 个，区分大小写）", type: "list" }, ...COMMON] },
   cert: { path: "custom_certificates", title: "边缘证书", empty: "<b>还没有上传证书</b>没有证书的主机名使用即时生成的自签名证书。", cols: ["hosts", "modified_on"],
@@ -1059,7 +1089,8 @@ const ZONE = {
           setRow("攻击潮时自动进入受攻击模式", "统计窗口内攻击地址数达到这个数，就自动开启受攻击模式一小时，攻击停了再恢复原来的级别。", nsel("auto_firewall_surge", z.settings.auto_firewall_surge, [[0, "不自动"], [20, "20 个地址"], [50, "50 个地址"], [100, "100 个地址"], [500, "500 个地址"]], "攻击潮")) : "")) +
       card("伪装子域", "", setRow("伪装子域", `开启后，${esc(z.name)} 下任何没有记录的子域都能解析（指向没有流量限制、其次流量配额最大的节点，不用仅加速节点），但都无法访问：HTTPS 握手失败，HTTP 直接断开。靠解析枚举子域就没有意义了。已有的记录和通配记录不受影响。`, sw("decoy_subdomains", z.settings.decoy_subdomains, "伪装子域"))) + scrapeShieldCard(z) + await aiCrawlersCard(z) + errPagesSection(z) + await pageShieldCard(z) +
       `<div class="note">按地区或运营商屏蔽：<code>ip.geoip.country in {"RU" "KP"}</code>　<code>ip.geoip.asnum eq 4134</code>　<code>ip.geoip.as_org contains "telecom"</code><br>按 Bot 分（1 几乎肯定是程序，99 几乎肯定是真人；搜索引擎爬虫固定 50）：<code>fcf.bot_score lt 30</code><span class="hint">要在 DNS 层面拒绝解析，使用账户主页的 <a href="#/steering">调度与 DNS 屏蔽</a>。</span></div>` +
-      await ruleSection(z.id, "firewall") + await ruleSection(z.id, "rate") + await apiShieldCard(z) + await leakedCredCard(z) + await signedUrlCard(z) };
+      await ruleSection(z.id, "firewall") + await ruleSection(z.id, "rate") + await ruleSection(z.id, "access") +
+      `<p class="hint">Access 应用在防火墙规则之后、缓存和 Worker 之前检查；登录用的身份提供方在账户的 <a href="#/access">Access 设置</a> 里配置（管理员）。</p>` + await apiShieldCard(z) + await leakedCredCard(z) + await signedUrlCard(z) };
   },
   async rules(z) {
     let body = "";
@@ -2032,6 +2063,7 @@ const NAV = [
   ["challenges", "人机验证", "shield"],
   ["hyperdrive", "Hyperdrive", "db", "admin"],
   ["authsvc", "认证服务", "key", "admin"],
+  ["access", "Access 设置", "lock", "admin"],
   ["account", "账户与安全", "lock"],
   ["users", "用户与审计", "shield", "admin"],
 ];
@@ -3184,6 +3216,63 @@ Object.assign(A, {
     ], { to_script: s.migrated_from || "" }, async v => {
       await api("POST", "/auth_service/rollback", { to_script: v.to_script.trim() || null, override_existing_dns_record: v.override_existing_dns_record });
     });
+  },
+});
+
+// ---------------------------------------------------------------- access ----
+// The account's Access settings: the OpenID Connect provider the edge signs
+// people in with, and the keys it signs their sessions with. The client
+// secret is written, never read back: an empty field keeps the stored one.
+async function viewAccess() {
+  const [s, k] = await Promise.all([api("GET", "/access/settings"), api("GET", "/access/keys")]);
+  C.accessSettings = s;
+  const e = s.effective || {};
+  const row = (label, value) => `<dt>${esc(label)}</dt><dd>${value}</dd>`;
+  const val = v => (v ? `<span class="mono">${esc(v)}</span>` : '<span class="hint">—</span>');
+  const settings = card("身份提供方（OpenID Connect）", btn("accessTest", "测试连接", {}, "sm") + btn("accessEdit", "编辑", {}, "pri sm"),
+    (e.team_host ? "" : '<div class="note warn">还没配置完：填好发行方（issuer）和客户端 ID 之后，Access 应用才能让人登录；在此之前要求登录的路径一律回 503。</div>') +
+    `<dl class="kv pad">${row("登录主机（team host）", val(e.team_host || s.team_host) + (s.team_host ? "" : ' <span class="hint">（默认：发行方的主机名）</span>'))
+      + row("发行方（issuer）", val(s.issuer)) + row("客户端 ID", val(s.client_id))
+      + row("客户端密钥", s.has_client_secret ? '<span class="st ok">已设置</span>' : '<span class="st">未设置（公开客户端，只用 PKCE）</span>')
+      + row("scope", val(e.scopes || s.scopes)) + row("回调地址（在身份提供方登记）", e.redirect_uri ? `${val(e.redirect_uri)} <button type="button" class="lk" data-copy="${esc(e.redirect_uri)}">复制</button>` : val(""))}</dl>` +
+    (C.accessTest ? `<div class="note">${esc(C.accessTest)}</div>` : ""));
+  const keys = card(`签名密钥 <span class="cnt">${k.keys.length}</span>`, btn("accessRotate", "轮换密钥", {}, "sm"), table([
+    { label: "Key ID", fmt: x => `<span class="mono">${esc(x.kid)}</span>` },
+    { label: "状态", fmt: x => (x.current ? '<span class="st ok">当前</span>' : `<span class="st">${x.retires_at ? "到 " + when(new Date(x.retires_at * 1000).toISOString()) + " 为止仍有效" : "已退役"}</span>`) },
+    { label: "创建于", fmt: x => when(x.created_on) },
+  ], k.keys, null, "<b>还没有签名密钥</b>保存设置时自动生成。") +
+    '<p class="hint">会话 Cookie 和发给源站的 <code>Cf-Access-Jwt-Assertion</code> 用当前密钥签名（ES256）；公钥在任何代理主机的 <code>/cdn-cgi/access/certs</code>。轮换后旧密钥在宽限期内仍然有效，已登录的人不会被踢出。私钥只在节点之间同步，任何接口都不返回。</p>');
+  return { title: "Access 设置", sub: "让 Access 应用要求访客登录：边缘自己跑 OpenID Connect 授权码流程（PKCE），按应用的规则决定谁能进，再把登录者的邮箱和签名过的令牌交给源站。",
+    body: settings + keys };
+}
+Object.assign(VIEWS, { access: viewAccess });
+Object.assign(A, {
+  accessEdit: () => {
+    const s = C.accessSettings || {};
+    openForm("编辑 Access 设置", [
+      { k: "issuer", label: "发行方（issuer）", hint: "身份提供方的 issuer URL，如 https://idp.example.com；会读取它的 /.well-known/openid-configuration" },
+      { k: "client_id", label: "客户端 ID" },
+      { k: "client_secret", label: "客户端密钥", type: "password", auto: "new-password", hint: s.has_client_secret ? "留空则沿用已保存的密钥" : "公开客户端可以不填" },
+      { k: "team_host", label: "登录主机（可选）", opt: 1, hint: "回调落在哪个主机名上：要是本机群代理的主机名。留空用发行方的主机名" },
+      { k: "scopes", label: "scope（可选）", opt: 1, hint: "空格分隔，必须含 openid；留空为 openid email profile" },
+    ], { issuer: s.issuer, client_id: s.client_id, team_host: s.team_host, scopes: s.scopes }, async v => {
+      const body = { issuer: v.issuer.trim(), client_id: v.client_id.trim(), team_host: (v.team_host || "").trim(), scopes: (v.scopes || "").trim() };
+      if (v.client_secret) body.client_secret = v.client_secret;
+      C.accessTest = "";
+      await api("PATCH", "/access/settings", body);
+    });
+  },
+  accessTest: async () => {
+    const d = await api("POST", "/access/settings/test");
+    C.accessTest = `连接正常：发行方 ${d.issuer}，令牌端点 ${d.token_endpoint}，公钥 ${d.jwks_uri}${d.userinfo_endpoint ? "，userinfo " + d.userinfo_endpoint : ""}。`;
+    toast("身份提供方可以访问");
+    render();
+  },
+  accessRotate: async () => {
+    if (!(await confirmBox("轮换签名密钥？", "生成新的当前密钥；旧密钥在 24 小时宽限期内仍然有效，之后用它签的会话要重新登录。", "轮换", false))) return;
+    await api("POST", "/access/keys/rotate", {});
+    toast("已轮换");
+    render();
   },
 });
 

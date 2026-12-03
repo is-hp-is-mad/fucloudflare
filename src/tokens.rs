@@ -76,6 +76,9 @@ pub enum Area {
     /// Snippets (crate::workers::snippets): scripts of the zone that change
     /// its requests and responses, with no bindings of the account.
     Snippets,
+    /// Access applications (crate::edge::access): which hosts and paths of
+    /// the zone need a sign-in, and who passes.
+    AccessApps,
     WorkersScripts,
     WorkersKv,
     D1,
@@ -93,12 +96,15 @@ pub enum Area {
     Turnstile,
     /// The databases Workers are bound to (crate::workers::hyperdrive).
     Hyperdrive,
+    /// The account's Access settings (the identity provider, its client
+    /// secret) and signing keys (crate::edge::access).
+    AccessSettings,
 }
 
 impl Area {
     fn scope(self) -> Scope {
         match self {
-            Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::Fleet | Area::AccountAnalytics | Area::AuditLogs | Area::Backup | Area::Lists | Area::Notifications | Area::Turnstile | Area::Hyperdrive => {
+            Area::WorkersScripts | Area::WorkersKv | Area::D1 | Area::Fleet | Area::AccountAnalytics | Area::AuditLogs | Area::Backup | Area::Lists | Area::Notifications | Area::Turnstile | Area::Hyperdrive | Area::AccessSettings => {
                 Scope::Account
             }
             Area::Tokens => Scope::User,
@@ -160,6 +166,8 @@ groups! {
     "b2e7a4c90d3f4e15a8c6b1d7e9f02a34" "Web Analytics Write" WebAnalytics true "Turn Web Analytics on or off: the beacon script in the zone's pages";
     "c5d3bf2a008a439484cf16a1244f10ac" "Snippets Read" Snippets false "Read the zone's snippets and their scripts";
     "aefc4bc8697e43288797c7ba3d5684f2" "Snippets Write" Snippets true "Change the zone's snippets: scripts that change its requests' headers and URLs and its responses' headers";
+    "49e763fc56e540848d86f9de74c8c198" "Access: Apps and Policies Read" AccessApps false "Read the zone's Access applications: which hosts and paths need a sign-in, and who passes";
+    "d3c6a8645ff84540bbb81241cf979c5a" "Access: Apps and Policies Write" AccessApps true "Change the zone's Access applications, which decide who may open its hosts and paths";
     "1a71c399035b4950a1bd1466bbe4f420" "Workers Scripts Read" WorkersScripts false "Read Workers scripts, their settings and workflows";
     "e086da7e2179491d91ee5f35b3ca210a" "Workers Scripts Write" WorkersScripts true "Upload, configure, run and delete Workers scripts and workflows";
     "8b47d2786a534c08a1f94ee8f9f599ef" "Workers KV Storage Read" WorkersKv false "Read Workers KV namespaces and values";
@@ -179,6 +187,8 @@ groups! {
     "3c07d4b298994a9397d3f2df9c6efe4e" "Turnstile Sites Write" Turnstile true "Create, change and delete human-check widgets and rotate their secrets";
     "2b9e0f5c7d184a6e93c1a4f8d6e07b52" "Hyperdrive Read" Hyperdrive false "Read Hyperdrive configs (never their database passwords)";
     "e4d71a3c95b2406f8c0e2b9a7f13d6c8" "Hyperdrive Write" Hyperdrive true "Create, change and delete Hyperdrive configs, the databases Workers are bound to";
+    "1ab03909f7fb4d43ad8970bf29561833" "Access: Organizations, Identity Providers, and Groups Read" AccessSettings false "Read the Access settings (never the client secret) and the ids of its signing keys";
+    "611b776ff84c4e9e9ec31805576ae7d5" "Access: Organizations, Identity Providers, and Groups Write" AccessSettings true "Change the Access settings (identity provider, client) and rotate its signing key";
     "0cc3a61731504c89b99ec1be78b77aa0" "API Tokens Read" Tokens false "List your API tokens";
     "686d18d5ac6c441c867cbf6771e58a0a" "API Tokens Write" Tokens true "Create, change, roll and delete your API tokens";
 }
@@ -273,6 +283,7 @@ pub fn need(path: &str) -> Need {
                 "page_shield" => Area::PageShield,
                 "web_analytics" => Area::WebAnalytics,
                 "snippets" => Area::Snippets,
+                "access" => Area::AccessApps,
                 _ => return Need::Closed,
             };
             Need::Zone(area, Some(z.to_string()))
@@ -290,6 +301,7 @@ pub fn need(path: &str) -> Need {
         ["rules", "lists", ..] => Need::Account(Area::Lists),
         ["challenges", "widgets", ..] => Need::Account(Area::Turnstile),
         ["hyperdrive", "configs", ..] => Need::Account(Area::Hyperdrive),
+        ["access", ..] => Need::Account(Area::AccessSettings),
         ["fleet", ..] | ["nodes", ..] | ["steering", ..] | ["proxy", ..] | ["system", ..] | ["releases", ..] | ["warp", ..] | ["email", "status"] => {
             Need::Account(Area::Fleet)
         }
@@ -547,6 +559,10 @@ mod tests {
         assert_eq!(need("/logpush/jobs"), Need::Closed);
         assert_eq!(need("/zones/z1/waiting_rooms"), Need::Zone(Area::WaitingRooms, Some("z1".into())));
         assert_eq!(need("/zones/z1/waiting_rooms/w1"), Need::Zone(Area::WaitingRooms, Some("z1".into())));
+        assert_eq!(need("/zones/z1/access/apps"), Need::Zone(Area::AccessApps, Some("z1".into())));
+        assert_eq!(need("/zones/z1/access/apps/a1"), Need::Zone(Area::AccessApps, Some("z1".into())));
+        assert_eq!(need("/access/settings"), Need::Account(Area::AccessSettings));
+        assert_eq!(need("/access/keys/rotate"), Need::Account(Area::AccessSettings));
         assert_eq!(need("/zones/z1/page_shield"), Need::Zone(Area::PageShield, Some("z1".into())));
         assert_eq!(need("/zones/z1/managed_headers"), Need::Zone(Area::TransformRules, Some("z1".into())));
         assert_eq!(need("/managed_headers"), Need::Closed);

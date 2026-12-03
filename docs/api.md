@@ -266,6 +266,8 @@ by `id` or by `name`:
 | Page Shield Read / Write | zone | `/zones/{id}/page_shield…` (settings and the scripts list) |
 | Web Analytics Read / Write | zone | `/zones/{id}/web_analytics…` (the setting and the daily page views) |
 | Snippets Read / Write | zone | `/zones/{id}/snippets` |
+| Access: Apps and Policies Read / Write | zone | `/zones/{id}/access/apps` |
+| Access: Organizations, Identity Providers, and Groups Read / Write | account | `/access/settings`, `/access/keys` (an administrator's token only) |
 | Turnstile Sites Read / Write | account | `/challenges/widgets…` (human-check widgets) |
 | API Tokens Read / Write | user | `/user/tokens…` |
 
@@ -1876,6 +1878,124 @@ curl -s -X POST $BASE/zones/$ZONE/signed_urls/keys -H "Authorization: Bearer $TO
 curl -s -X PATCH $BASE/zones/$ZONE/signed_urls -H "Authorization: Bearer $TOKEN" -d '{"paths": ["/private/*"]}'
 curl -s -X PATCH $BASE/zones/$ZONE/signed_urls/keys/$KEY -H "Authorization: Bearer $TOKEN" -d '{"state": "retired"}'
 ```
+
+### Access
+
+Hosts and paths that only signed-in visitors reach, the way Cloudflare Access does it. The edge
+runs the OpenID Connect authorization code flow itself (PKCE, `state`, `nonce`) against the
+account's own identity provider, applies the application's rules to whoever signed in, and
+tells the origin who it is. Panel: Account → Access 设置 (administrators); zone → 安全 → Access 应用.
+
+#### Settings (administrators only)
+
+```
+GET    /access/settings          {"team_host", "issuer", "client_id", "has_client_secret", "scopes", "effective": {...}}
+PUT|PATCH /access/settings        PUT replaces the settings; PATCH changes only the fields given
+POST   /access/settings/test     fetches the provider's discovery document now (uncached, nothing saved);
+                                 the body may carry fields to try before saving them
+GET    /access/keys              {"keys": [{"kid", "created_on", "current", "retires_at"}]}, never a private key
+POST   /access/keys/rotate       {"grace_seconds": 86400}: a new current key; the one it replaces
+                                 stays valid for the grace (default 1 day, at most 30 days)
+```
+
+- `issuer`: the provider's issuer URL, `https://` (plain `http://` only on a loopback address),
+  without query or fragment. Its `/.well-known/openid-configuration` is read and cached for an hour.
+- `client_id`, `client_secret`: the client registered at the provider. The secret is
+  write-only: answers carry `has_client_secret` instead. A body that leaves `client_secret` out
+  (or sends `null`) keeps the stored one; an empty string clears it (a public client, PKCE only).
+- `team_host`: the host the provider sends the browser back to; by default the issuer's host. It
+  must be a host this fleet proxies, because the edge itself answers
+  `/cdn-cgi/access/callback`. Register `https://<team_host>/cdn-cgi/access/callback` as the
+  redirect URI at the provider (`effective.redirect_uri` spells it out).
+- `scopes`: space-separated, must include `openid`; default `openid email profile`.
+- Unknown fields are refused. The fields GET adds (`has_client_secret`, `effective`) may be sent
+  back and are ignored.
+- The signing key (ES256 on P-256) is made when the settings are first saved, and replicated to
+  every node. It signs the session cookies, the `Cf-Access-Jwt-Assertion` header and the sealed
+  values of a sign-in. Its public keys are at `/cdn-cgi/access/certs` on any proxied host.
+- Token permissions: Access: Organizations, Identity Providers, and Groups Read / Write
+  (account scope). Editors and viewers get 403 on all of these.
+
+#### Applications (per zone)
+
+```
+GET|POST              /zones/{id}/access/apps
+GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
+```
+
+```json
+{ "name": "admin", "domain": "app.example.com", "paths": ["/admin"], "decision": "allow",
+  "include": { "email_domains": ["example.com"] }, "exclude": { "emails": ["contractor@example.com"] },
+  "groups_claim": "groups", "session_duration": "24h", "enabled": true }
+```
+
+- `domain`: a host of the zone, or `*.sub.example.com` for every name below `sub.example.com`
+  (not the name itself). A host that another, more specific zone serves is refused.
+- `paths`: up to 32 path prefixes (each starting with `/`, no `?`, `#`, `*`, `\` or spaces) that match whole segments: `/admin` covers `/admin` and
+  `/admin/x`, not `/administrator`. Empty (or `/`) covers the whole host. Request paths are
+  normalised before matching: percent-decoded, `.`, `..` and empty segments resolved, `;`
+  parameters dropped; the comparison is case-sensitive. So `//admin`, `/%61dmin` and
+  `/x/../admin` all count as `/admin`.
+- The most specific application decides: an exact host beats a wildcard, then the longest
+  matching path wins. Two applications equally specific for some request (same host, same path)
+  are refused when saved. A zone has at most 50 applications; a rule list at most 200 entries.
+- `decision`: `allow` (sign in, then the rules decide), `bypass` (no sign-in: a carve-out inside a
+  protected path, such as `/admin/healthz`), `deny` (403 for everyone).
+- `include` / `exclude`: each has `everyone` (anybody signed in), `emails` (case-insensitive),
+  `email_domains` (`example.com` matches `a@example.com`, not `a@sub.example.com`) and `groups`
+  (values of the `groups_claim` claim, exact). A visitor passes when an `include` entry matches
+  and no `exclude` entry does. An `allow` application needs a non-empty `include`. An address
+  the provider marks `email_verified: false` counts as no address.
+- `session_duration`: `30m`, `8h` and the like; default `24h`, at most `720h` (30 days).
+- Rules are applied again on every request, to what the cookie says: a change to an
+  application (or disabling or deleting it) counts from the next request.
+- Zone owners write their zones' applications; viewers read them; other users see a 404, as for
+  every zone collection. Token permissions: Access: Apps and Policies Read / Write (zone scope).
+
+#### What a visitor gets
+
+- No valid session, and a page load (GET or HEAD, `Accept` with `text/html` or
+  `Sec-Fetch-Mode: navigate`, no `Upgrade`): 302 to
+  `https://<team_host>/cdn-cgi/access/login?request=...`, and after the sign-in back to the path
+  and query first asked for. Anything else (API calls, POST, WebSocket upgrades on HTTP/1.1, HTTP/2
+  and HTTP/3): `401 {"success": false, "error": "access_required", ...}`, no redirect.
+- Signed in, but the rules say no: a 403 page naming the account, with a link to
+  `/cdn-cgi/access/logout` (JSON for non-page requests). A `deny` application: 403. No settings
+  yet: 503.
+- The session cookie `fucf_access`: host-only (no `Domain`), `Secure`, `HttpOnly`,
+  `SameSite=Lax`, `Path=/`, an ES256 JWS. It holds for the host and the applications it was issued
+  for (signing in to a second application on the same host adds it to the same cookie); another
+  application or another host does not accept it.
+- Every value passed along a sign-in (the request to the team host, the `state`, the grant back to
+  the application's host) is sealed with the Access key. A grant is good for 60 seconds, for its
+  host and application only, and once per node; the return path must be a path of the same host.
+
+The edge's own endpoints (before Worker routes, so a Worker on the team host never sees them):
+
+| Path | Host | |
+|------|------|---|
+| `/cdn-cgi/access/login`, `/callback` | the team host only (404 elsewhere) | start a sign-in; the provider's redirect target |
+| `/cdn-cgi/access/authorized` | the application's host | turns a grant into the session cookie |
+| `/cdn-cgi/access/logout` | any | clears this host's cookie; links to the provider's `end_session_endpoint` if it has one |
+| `/cdn-cgi/access/get-identity` | any | `{"sub", "email", "name", "groups", "apps", "iss", "iat", "exp"}` of this host's session, or 401 |
+| `/cdn-cgi/access/certs` | any | the public signing keys (JWKS) |
+
+#### What the origin gets
+
+- `Cf-Access-*` request headers a visitor sends are always removed, on every proxied request;
+  so are the `fucf_access` cookie and the sign-in's flow cookies from `Cookie`.
+- A signed-in request carries `Cf-Access-Authenticated-User-Email` and `Cf-Access-Jwt-Assertion`
+  (the session token). Check it with the keys at `/cdn-cgi/access/certs`: `iss` is
+  `https://<team_host>`, `aud` the list of application ids, plus `host`, `email`, `sub`, `exp`.
+- Signed-in requests skip the shared cache (neither read nor stored), so what one person sees is
+  never served to another; requests without a session stop at Access and never reach the cache.
+  `bypass` paths are cached as usual.
+
+Order: Access runs after the firewall rules, rate limits, managed rules and hotlink protection
+(on a paused zone too), and before redirect rules, the waiting room, transform rules, snippets,
+Workers, the cache and the origin. It does not cover the native reverse proxy rules, Spectrum or
+Worker subrequests. Upgrade every node before creating applications: an older node does not
+know them and lets everybody through.
 
 ### Snippets
 

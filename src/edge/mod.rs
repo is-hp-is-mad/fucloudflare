@@ -1,6 +1,7 @@
 //! The edge data plane: HTTP/HTTPS listeners and the per-request pipeline
 //! (host lookup -> WAF -> worker -> cache -> origin).
 
+pub mod access;
 pub mod aibots;
 pub mod cache;
 pub mod cachekey;
@@ -1249,6 +1250,8 @@ pub(crate) async fn open_upstream_websocket(
     let mut headers = req_parts.headers.clone();
     strip_hop_by_hop(&mut headers);
     headers.remove(header::HOST);
+    // never what the visitor claims about an Access sign-in (see the zone branch below)
+    access::to_origin(&mut headers, None);
     headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     if !headers.contains_key("sec-websocket-key") {
@@ -1286,6 +1289,17 @@ pub(crate) async fn open_upstream_websocket(
         // as in `process`: a path that needs a signed URL needs it here too, and `verify` comes off
         let query = req_parts.uri.query().unwrap_or("");
         let signature = signedurl::check(&zone.zone, path, query, signedurl::unix_now())?;
+        // and Access: a WebSocket is never a page load, so no cookie means 401
+        let asked = access::Asked { host: &host, path, query, method: &Method::GET, headers: &req_parts.headers };
+        match access::gate(edge, zone, &asked).await {
+            access::Gate::Stop(resp) => {
+                let status = resp.status().as_u16();
+                let title = if status == 401 { "Sign-in required" } else { "Access denied" };
+                return Err(EdgeError::new(status, title, "this address needs a sign-in (Access)"));
+            }
+            access::Gate::Signed(who) => access::to_origin(&mut headers, Some(&who)),
+            access::Gate::Open => {}
+        }
         let info = ReqInfo {
             ip: Some(ip),
             ssl,
@@ -2090,6 +2104,11 @@ impl Edge {
         // The edge's own `/cdn-cgi/*` endpoints: allow explicit LocalProxyRule
         // (per-node or global) or WorkerRoute overrides before built-in fallback.
         if let Some(endpoint) = cgi::endpoint(req.uri().path()).map(str::to_string) {
+            // Access sign-ins (crate::edge::access) are the edge's alone: a Worker
+            // routed on the team host (the identity provider itself, often) never sees them
+            if access::handles(&endpoint) {
+                return Ok(access::serve(self.clone(), endpoint, req, host).await);
+            }
             let snap_cgi = self.store.snapshot();
             let listener_cgi = req.extensions().get::<proxy::ListenerInfo>().cloned();
             let node_name_cgi = self.node_name.get().map(String::as_str);
@@ -2273,6 +2292,8 @@ impl Edge {
             asn: u32::try_from(info.asn).unwrap_or(0),
             user_agent: reqlog::clip(info.header("user-agent"), reqlog::UA_MAX).to_string(),
         });
+        // the query as the visitor sent it: where an Access sign-in returns to
+        let asked_query = info.query.clone();
         // a signed URL (crate::edge::signedurl), checked on the URL as the visitor
         // sent it: a path that needs one is refused here, before any rule
         let signature = signedurl::check(&zone.zone, &info.path, &info.query, signedurl::unix_now())?;
@@ -2329,6 +2350,26 @@ impl Edge {
         // the Web Analytics beacon goes into the zone's pages (crate::edge::webanalytics)
         let wants_beacon = webanalytics::wanted(settings, zone.zone.paused, &parts.method);
         let mut headers = parts.headers;
+        // Access (crate::edge::access): after the firewall rules (where they run: a paused
+        // zone has none), before the waiting room, the cache, snippets, Workers and the origin
+        let access_host = info.host.clone();
+        let gate_access = |headers: &HeaderMap, path: &str| {
+            let edge = self.clone();
+            let (host, path, method, headers) = (access_host.clone(), path.to_string(), parts.method.clone(), headers.clone());
+            let query = asked_query.clone();
+            async move {
+                let asked = access::Asked { host: &host, path: &path, query: &query, method: &method, headers: &headers };
+                access::gate(&edge, zone, &asked).await
+            }
+        };
+        if zone.zone.paused {
+            match gate_access(&headers, &info.path).await {
+                access::Gate::Stop(resp) => return Ok(resp),
+                access::Gate::Signed(who) => access::to_origin(&mut headers, Some(&who)),
+                access::Gate::Open => access::to_origin(&mut headers, None),
+            }
+            info.headers = header_pairs(&headers);
+        }
         let mut response_rules = Vec::new();
         let mut snippets = None;
         let mut worker = None;
@@ -2384,6 +2425,14 @@ impl Edge {
             }
             // hotlink protection (crate::edge::scrape): before the cache, so a cached image is refused too
             hotlinked = scrape::hotlink(settings, &zone.zone.name, &info)?;
+
+            // Access: a sign-in, a 401 or a 403 here; the origin hears who signed in
+            match gate_access(&headers, &info.path).await {
+                access::Gate::Stop(resp) => return Ok(resp),
+                access::Gate::Signed(who) => access::to_origin(&mut headers, Some(&who)),
+                access::Gate::Open => access::to_origin(&mut headers, None),
+            }
+            info.headers = header_pairs(&headers);
 
             if let Some((rule, _)) = zone.redirects.iter().find(|(_, e)| e.matches(&info)) {
                 let mut location = rule.target_url.clone();

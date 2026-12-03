@@ -3848,3 +3848,5 @@ async fn web_analytics_puts_its_beacon_into_the_zones_pages_and_counts_what_the_
     }
     assert!(env.store.update_setting(&env.zone, "web_analytics", json!(true)).is_err());
 }
+
+mod access;

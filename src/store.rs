@@ -250,6 +250,7 @@ pub struct Tombstones {
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub auth_services: BTreeMap<String, SyncMeta>,
+    pub access_apps: BTreeMap<String, SyncMeta>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -335,6 +336,18 @@ pub struct Data {
     /// passwords included; left out while empty, like the widgets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
+    /// The hosts and paths of zones that need a sign-in (crate::edge::access);
+    /// left out while empty, like the widgets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub access_apps: Vec<crate::edge::access::app::AccessApp>,
+    /// The account's Access settings (identity provider, client), newest
+    /// wins as a whole; left out while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_settings: Option<crate::edge::access::keys::AccessSettings>,
+    /// The keys Access signs with (private keys included), newest wins as a
+    /// whole; left out while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_keys: Option<crate::edge::access::keys::AccessKeys>,
     /// Replication epoch UUID (changes if state is re-initialized).
     #[serde(default)]
     pub epoch: String,
@@ -384,6 +397,9 @@ pub struct ZoneSnap {
     /// The zone's Worker custom domains: host name to the script that
     /// answers all of it, ahead of the routes (see [`ZoneSnap::worker_for`]).
     pub worker_domains: HashMap<String, String>,
+    /// The zone's enabled Access applications (crate::edge::access::app::pick
+    /// chooses among them).
+    pub access: Vec<Arc<crate::edge::access::app::AccessApp>>,
 }
 
 impl ZoneSnap {
@@ -469,6 +485,11 @@ pub struct Snapshot {
     /// Custom hostnames by name: which zone serves the active ones, which
     /// ones wait for their first visitor (crate::custom_hostnames).
     pub custom_hostnames: crate::custom_hostnames::Index,
+    /// The Access settings in effect (crate::edge::access::keys::effective);
+    /// none: no sign-in can run.
+    pub access_settings: Option<crate::edge::access::keys::Effective>,
+    /// The Access signing keys, parsed.
+    pub access_keys: Arc<crate::edge::access::keys::Keyring>,
 }
 
 /// Enabled rules of one zone, compiled, sorted by `key`. `$name` in an
@@ -522,6 +543,7 @@ impl Snapshot {
                     api_shield: Default::default(),
                     snippets: compile(&data.snippets, id, &lists, |r| r.enabled, |r| &r.expression, |r| r.priority).into_iter().map(|(s, e)| (Arc::new(s), e)).collect(),
                     worker_domains: crate::workers::domains::by_host(&data.worker_domains, id),
+                    access: data.access_apps.iter().filter(|a| a.enabled && a.meta.zone_id == id).cloned().map(Arc::new).collect(),
                 };
                 (id, snap)
             })
@@ -629,6 +651,8 @@ impl Snapshot {
             },
             purges: data.purges.clone(),
             custom_hostnames,
+            access_settings: crate::edge::access::keys::effective(data.access_settings.as_ref()),
+            access_keys: Arc::new(crate::edge::access::keys::Keyring::build(data.access_keys.as_ref())),
         }
     }
 
@@ -843,6 +867,12 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     if let Some(l) = &mut d.acme_lease {
         bump(&mut l.sync);
     }
+    if let Some(s) = &mut d.access_settings {
+        bump(&mut s.sync);
+    }
+    if let Some(k) = &mut d.access_keys {
+        bump(&mut k.sync);
+    }
     macro_rules! bump_items {
         ($($field:ident),* $(,)?) => {
             $(for x in &mut d.$field { bump(&mut x.meta.sync); })*
@@ -866,6 +896,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         api_operations,
         snippets,
         worker_domains,
+        access_apps,
     );
     macro_rules! bump_tombs {
         ($($field:ident),* $(,)?) => {
@@ -909,6 +940,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         workflows,
         workflow_instances,
         auth_services,
+        access_apps,
     );
     sync_telemetry_projections(d);
     clock.advance_floor(max_ver.0, max_ver.1);
@@ -944,6 +976,7 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.api_operations, durable_ttl_ms);
     prune(&mut d.tombstones.snippets, durable_ttl_ms);
     prune(&mut d.tombstones.worker_domains, durable_ttl_ms);
+    prune(&mut d.tombstones.access_apps, durable_ttl_ms);
     prune(&mut d.tombstones.nodes, durable_ttl_ms);
     prune(&mut d.tombstones.steering, durable_ttl_ms);
     prune(&mut d.tombstones.local_proxy_rules, durable_ttl_ms);
@@ -1030,6 +1063,11 @@ struct ConfigDeltaPayload {
     workflow_instances: Vec<crate::workers::workflows::Instance>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     auth_services: Vec<crate::workers::auth_service::AuthService>,
+    access_apps: Vec<crate::edge::access::app::AccessApp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_settings: Option<crate::edge::access::keys::AccessSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_keys: Option<crate::edge::access::keys::AccessKeys>,
     /// In a full snapshot, the collections it covers (all those named in
     /// [`SNAPSHOT_COLLECTIONS`] that the sender knows): an empty collection
     /// is not written out, so without this a collection the sender has none
@@ -1044,7 +1082,7 @@ struct ConfigDeltaPayload {
 /// whole truth for each of them: what is not in it was deleted, possibly so
 /// long ago that the sender no longer keeps the tombstone. Telemetry and the
 /// ACME lease are not among them: each is newest-wins by itself.
-const SNAPSHOT_COLLECTIONS: [&str; 32] = [
+const SNAPSHOT_COLLECTIONS: [&str; 33] = [
     "zones",
     "records",
     "firewall_rules",
@@ -1077,6 +1115,7 @@ const SNAPSHOT_COLLECTIONS: [&str; 32] = [
     "workflows",
     "workflow_instances",
     "auth_services",
+    "access_apps",
 ];
 
 /// What a full snapshot from a sender that does not list its collections
@@ -1148,6 +1187,7 @@ fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
     keep!(workflows, |w| w.name.clone());
     keep!(workflow_instances, crate::workers::workflows::Instance::key);
     keep!(auth_services, |a| a.id.clone());
+    keep!(access_apps, |x| x.meta.id.clone());
     changed
 }
 
@@ -1411,6 +1451,68 @@ impl Store {
             l.sync = stamp_next(d, clock, node, false);
             d.acme_lease = Some(l);
             Ok(())
+        })
+        .await
+    }
+
+    /// The account's Access settings as stored (crate::edge::access::keys),
+    /// client secret included.
+    pub fn access_settings(&self) -> Option<crate::edge::access::keys::AccessSettings> {
+        self.data.lock().unwrap().access_settings.clone()
+    }
+
+    /// Replace the account's Access settings with what `update` makes of the
+    /// stored ones (it keeps a secret the caller did not send). The first
+    /// signing key is made along, so that sign-ins do not have to.
+    pub async fn set_access_settings_async<F>(&self, update: F) -> Result<crate::edge::access::keys::AccessSettings, StoreError>
+    where
+        F: FnOnce(Option<&crate::edge::access::keys::AccessSettings>) -> Result<crate::edge::access::keys::AccessSettings, StoreError> + Send + 'static,
+    {
+        self.mutate_async(move |d, clock, node| {
+            let mut s = update(d.access_settings.as_ref())?;
+            s.modified_on = now();
+            s.sync = stamp_next(d, clock, node, false);
+            d.access_settings = Some(s.clone());
+            if d.access_keys.as_ref().is_none_or(|k| !k.keys.iter().any(|k| k.retires_at == 0)) {
+                let key = crate::edge::access::keys::new_key(now()).ok_or_else(|| StoreError::Io("no randomness for a signing key".into()))?;
+                let sync = stamp_next(d, clock, node, false);
+                d.access_keys = Some(crate::edge::access::keys::AccessKeys { keys: vec![key], sync });
+            }
+            Ok(s)
+        })
+        .await
+    }
+
+    /// The Access signing keys as stored, private keys included.
+    pub fn access_keys(&self) -> Option<crate::edge::access::keys::AccessKeys> {
+        self.data.lock().unwrap().access_keys.clone()
+    }
+
+    /// Make the first Access signing key, unless there is a current one
+    /// already (made here or replicated meanwhile). Whether one was made.
+    pub async fn ensure_access_keys_async(&self) -> Result<bool, StoreError> {
+        self.mutate_async(|d, clock, node| {
+            if d.access_keys.as_ref().is_some_and(|k| k.keys.iter().any(|k| k.retires_at == 0)) {
+                return Ok(false);
+            }
+            let key = crate::edge::access::keys::new_key(now()).ok_or_else(|| StoreError::Io("no randomness for a signing key".into()))?;
+            let sync = stamp_next(d, clock, node, false);
+            d.access_keys = Some(crate::edge::access::keys::AccessKeys { keys: vec![key], sync });
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Put a new Access signing key in place; the one it replaces keeps
+    /// checking out for `grace` seconds.
+    pub async fn rotate_access_keys_async(&self, grace: u64) -> Result<crate::edge::access::keys::AccessKeys, StoreError> {
+        self.mutate_async(move |d, clock, node| {
+            let now_secs = crate::edge::access::unix_now();
+            let current = d.access_keys.clone().unwrap_or_default();
+            let mut keys = crate::edge::access::keys::rotate(&current, now_secs, grace, now()).ok_or_else(|| StoreError::Io("no randomness for a signing key".into()))?;
+            keys.sync = stamp_next(d, clock, node, false);
+            d.access_keys = Some(keys.clone());
+            Ok(keys)
         })
         .await
     }
@@ -3042,6 +3144,7 @@ fn apply_delete_zone(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) 
     cascade_items!(api_operations);
     cascade_items!(snippets);
     cascade_items!(worker_domains);
+    cascade_items!(access_apps);
 
     // challenges belong to a pack or to a custom hostname (by its id)
     let packs: HashSet<String> = d.certificate_packs.iter().map(|p| p.meta.id.clone()).chain(d.custom_hostnames.iter().map(|h| h.meta.id.clone())).collect();
@@ -3201,6 +3304,9 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         workflows: d.workflows.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         workflow_instances: d.workflow_instances.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         auth_services: d.auth_services.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        access_apps: d.access_apps.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
+        access_settings: d.access_settings.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
+        access_keys: d.access_keys.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
         tombstones: Tombstones {
             zones: filter_tombs(&d.tombstones.zones, since),
@@ -3236,6 +3342,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             workflows: filter_tombs(&d.tombstones.workflows, since),
             workflow_instances: filter_tombs(&d.tombstones.workflow_instances, since),
             auth_services: filter_tombs(&d.tombstones.auth_services, since),
+            access_apps: filter_tombs(&d.tombstones.access_apps, since),
         },
     };
     Ok(DomainDelta {
@@ -3420,6 +3527,7 @@ fn merge_delta_data(
     merge_items!(api_operations);
     merge_items!(snippets);
     merge_items!(worker_domains);
+    merge_items!(access_apps);
 
     changed |= merge_collection(&mut rev, clock, &mut d.workers, &mut d.tombstones.workers, payload.workers, payload.tombstones.workers, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.nodes, &mut d.tombstones.nodes, payload.nodes, payload.tombstones.nodes, |n| n.id.clone(), |n| &n.sync, |n| &mut n.sync);
@@ -3494,6 +3602,26 @@ fn merge_delta_data(
         }
     }
 
+    // The account's Access settings and keys, each newest-wins as a whole.
+    if let Some(mut s) = payload.access_settings {
+        observe_meta(clock, &mut s.sync, now_ms);
+        if d.access_settings.as_ref().is_none_or(|cur| s.sync.wins_over(&cur.sync)) {
+            rev = rev.saturating_add(1);
+            s.sync.local_rev = rev;
+            d.access_settings = Some(s);
+            changed = true;
+        }
+    }
+    if let Some(mut k) = payload.access_keys {
+        observe_meta(clock, &mut k.sync, now_ms);
+        if d.access_keys.as_ref().is_none_or(|cur| k.sync.wins_over(&cur.sync)) {
+            rev = rev.saturating_add(1);
+            k.sync.local_rev = rev;
+            d.access_keys = Some(k);
+            changed = true;
+        }
+    }
+
     // Natural-key collision resolution (deterministic LWW across all peers).
     changed |= resolve_natural_key_collisions(&mut rev, &mut d.zones, &mut d.tombstones.zones, |z| z.id.clone(), |z| z.name.clone(), |z| &z.sync);
     changed |= resolve_natural_key_collisions(&mut rev, &mut d.nodes, &mut d.tombstones.nodes, |n| n.id.clone(), |n| n.name.clone(), |n| &n.sync);
@@ -3559,6 +3687,7 @@ fn merge_delta_data(
         cascade_tomb!(api_operations);
         cascade_tomb!(snippets);
         cascade_tomb!(worker_domains);
+        cascade_tomb!(access_apps);
     }
 
     // Bump SOA serial locally when records changed without the zone itself changing.
@@ -3955,6 +4084,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn access_apps_settings_and_keys_replicate_and_the_newest_settings_win() {
+        use crate::edge::access::app::AccessApp;
+        use crate::edge::access::keys::AccessSettings;
+        let (peer, accel, zone) = peer_and_accelerate_node().await;
+        for (name, path) in [("keep", "/admin"), ("drop", "/old")] {
+            peer.save_item::<AccessApp>(&zone, None, serde_json::json!({ "name": name, "domain": "accel.test", "paths": [path], "include": { "everyone": true } }), true).unwrap();
+        }
+        let settings = AccessSettings { issuer: "https://idp.example.com".into(), client_id: "fucf".into(), client_secret: "test-only-secret".into(), ..Default::default() };
+        peer.set_access_settings_async(move |_| Ok(settings)).await.unwrap();
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        assert_eq!(accel.snapshot().zones["accel.test"].access.len(), 2, "enforced on the accelerate node");
+        assert_eq!(accel.access_settings().unwrap().client_secret, "test-only-secret");
+        assert_eq!(accel.access_keys(), peer.access_keys(), "one signing key for the fleet");
+        assert!(!accel.snapshot().access_keys.keys.is_empty());
+
+        // a newer change wins, an older one does not come back
+        peer.set_access_settings_async(|s| Ok(AccessSettings { client_id: "newer".into(), ..s.cloned().unwrap() })).await.unwrap();
+        let rotated = peer.rotate_access_keys_async(600).await.unwrap();
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        assert_eq!(accel.access_settings().unwrap().client_id, "newer");
+        assert_eq!(accel.access_keys().unwrap().keys, rotated.keys);
+        assert!(!accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap(), "nothing new the second time");
+
+        // deletions travel, and a full resync drops what lost its tombstone
+        let gone = peer.items::<AccessApp>(&zone).unwrap().into_iter().find(|a| a.name == "drop").unwrap().meta.id;
+        peer.delete_item::<AccessApp>(&zone, &gone).unwrap();
+        peer.force_tombstone_gc_for_test(DURABLE_TOMBSTONE_TTL_MS + 10_000);
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        let left: Vec<String> = accel.items::<AccessApp>(&zone).unwrap().into_iter().map(|a| a.name).collect();
+        assert_eq!(left, ["keep"]);
+        peer.delete_zone(&zone).unwrap();
+        assert!(peer.data.lock().unwrap().access_apps.is_empty());
+    }
+
+    #[tokio::test]
     async fn hyperdrive_configs_replicate_with_their_password_and_a_bound_one_is_not_deleted() {
         let (peer, accel, _) = peer_and_accelerate_node().await;
         let origin = |host: &str| serde_json::json!({ "scheme": "postgres", "host": host, "port": 5432, "database": "shop", "user": "app", "password": "test-only-password" });
@@ -4043,7 +4207,7 @@ mod tests {
         accel.merge_delta(&full, &accel.clock()).unwrap();
         assert_eq!(accel.data.lock().unwrap().ip_lists.len(), 1);
         // and one that lists IP lists but sends none has deleted them all
-        full.payload.as_object_mut().unwrap().insert("collections".into(), serde_json::json!(SNAPSHOT_COLLECTIONS));
+        full.payload.as_object_mut().unwrap().insert("collections".into(), serde_json::json!(SNAPSHOT_COLLECTIONS.as_slice()));
         assert!(accel.merge_delta(&full, &accel.clock()).unwrap());
         assert!(accel.data.lock().unwrap().ip_lists.is_empty());
     }

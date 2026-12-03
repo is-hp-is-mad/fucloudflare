@@ -251,6 +251,20 @@ routes! {
     "Security events" {
         GET "/zones/{zone_id}/security/events" "The zone's newest security events from the whole fleet";
     }
+    "Access" {
+        GET "/access/settings" "The account's Access settings: the OpenID Connect provider visitors sign in with (the client secret is never returned)";
+        PUT "/access/settings" "Replace the Access settings";
+        PATCH "/access/settings" "Change some Access settings (an absent client secret keeps the stored one)";
+        POST "/access/settings/test" "Fetch the provider's discovery document now, to check the settings (nothing saved)";
+        GET "/access/keys" "The public keys Access signs sessions with";
+        POST "/access/keys/rotate" "A new signing key; the old one stays valid for a grace period";
+        GET "/zones/{zone_id}/access/apps" "List the zone's Access applications (hosts and paths that need a sign-in)";
+        POST "/zones/{zone_id}/access/apps" "Create an Access application";
+        GET "/zones/{zone_id}/access/apps/{item_id}" "One Access application";
+        PUT "/zones/{zone_id}/access/apps/{item_id}" "Replace an Access application";
+        PATCH "/zones/{zone_id}/access/apps/{item_id}" "Change an Access application";
+        DELETE "/zones/{zone_id}/access/apps/{item_id}" "Delete an Access application";
+    }
     "Page Shield" {
         GET "/zones/{zone_id}/page_shield" "Page Shield settings";
         PATCH "/zones/{zone_id}/page_shield" "Change Page Shield settings";
@@ -616,7 +630,7 @@ mod tests {
     fn routes_in_source() -> BTreeSet<(String, String)> {
         let src = include_str!("api.rs");
         // the tests below the router are not routes
-        let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap_or(src.len())];
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").or_else(|| src.find("#[cfg(test)]\npub(crate) mod tests")).expect("the tests module of src/api.rs")];
         let crud_fn = src.find("fn crud<").expect("fn crud");
         let crud_end = crud_fn + src[crud_fn..].find("\n}\n").expect("end of fn crud");
         let mut found = BTreeSet::new();

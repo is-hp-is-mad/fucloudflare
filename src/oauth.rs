@@ -167,7 +167,13 @@ pub fn token_form(x: &Exchange<'_>) -> String {
 /// short code for the panel (see the module comment); the details are
 /// logged here.
 pub async fn exchange(edge: &Edge, x: &Exchange<'_>, retries_ms: &[u64]) -> Result<Value, String> {
-    let url = endpoint(x.issuer, "token");
+    exchange_at(edge, &endpoint(x.issuer, "token"), x, retries_ms).await
+}
+
+/// [`exchange`] at a token endpoint named by the issuer's discovery
+/// document (Access, crate::edge::access) instead of `{issuer}/token`.
+pub async fn exchange_at(edge: &Edge, url: &str, x: &Exchange<'_>, retries_ms: &[u64]) -> Result<Value, String> {
+    let url = url.to_string();
     let host = Target::from_url(&url).map(|t| t.host).unwrap_or_default();
     let form = token_form(x);
     let mut waits = retries_ms.iter();
