@@ -736,7 +736,7 @@ impl Resolver {
             // A CNAME at the apex never shows: its target's addresses do.
             if let Some(c) = records.iter().find(|r| r.rtype == "CNAME").filter(|_| is_addr) {
                 let rr = |data| RR { name: owner.to_string(), ttl: FLATTENED_TTL, data };
-                out.extend(self.flattened(&c.content, qtype, edges).into_iter().map(rr));
+                out.extend(self.flattened(&c.content, qtype, edges, zone.restricted_origins).into_iter().map(rr));
             }
             let wanted = records.iter().filter(|r| r.rtype != "CNAME" && wire::type_from_str(&r.rtype) == Some(qtype));
             out.extend(wanted.filter_map(|r| to_rr(r, owner)));
@@ -748,7 +748,10 @@ impl Resolver {
     /// The addresses (of the family `qtype` asks for) that `target` leads
     /// to: through the zones we host as far as it stays in them, else as
     /// last looked up in the background.
-    fn flattened(&self, target: &str, qtype: u16, edges: &Edges) -> Vec<RData> {
+    /// `public_only` (a zone of a user who is no administrator): what the
+    /// node's own resolver finds counts only where it is a public address,
+    /// so the zone cannot read out names only this machine resolves.
+    fn flattened(&self, target: &str, qtype: u16, edges: &Edges, public_only: bool) -> Vec<RData> {
         let pick = |ip: IpAddr| match ip {
             IpAddr::V4(a) if qtype == rtype::A => Some(RData::A(a)),
             IpAddr::V6(a) if qtype == rtype::AAAA => Some(RData::Aaaa(a)),
@@ -759,7 +762,8 @@ impl Resolver {
         let mut name = target.to_string();
         for _ in 0..MAX_CNAME_CHAIN {
             let Some(z) = snap.find_zone(&name) else {
-                return self.flat.lookup(&name).into_iter().filter_map(pick).collect();
+                let found = self.flat.lookup(&name).into_iter();
+                return found.filter(|ip| !public_only || !crate::edge::upstream::is_private_or_reserved_ip(*ip)).filter_map(pick).collect();
             };
             let records = z.records_for(&name);
             if has_edge && !z.zone.paused && records.iter().any(|r| r.proxied) {
@@ -982,6 +986,12 @@ mod tests {
         r.flat.table.write().unwrap().insert("gone.invalid".into(), vec!["192.0.2.99".parse().unwrap()]);
         r.flat.refresh(&r.store.snapshot()).await;
         assert!(r.flat.lookup("gone.invalid").is_empty() && !r.flat.lookup("localhost").is_empty());
+        // a user's zone gets no address only this machine's resolver knows
+        let theirs = zone("theirs.org", "localhost", false);
+        r.store.set_zone_owner_async(&theirs, Some("u1".into()), true).await.unwrap();
+        r.flat.refresh(&r.store.snapshot()).await;
+        assert_eq!(ask(&r, "theirs.org", rtype::A).an, 0, "no loopback address for a user's zone");
+        assert_eq!(ask(&r, "outside.org", rtype::A).an, 1, "an administrator's zone still gets it");
 
         // into a zone we host: followed there (www -> apex -> 192.0.2.1), no lookup needed
         zone("inside.org", "www.example.com", false);

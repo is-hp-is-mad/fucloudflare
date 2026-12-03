@@ -113,7 +113,10 @@ pub async fn notify(store: Arc<Store>) {
             if serials.insert(z.zone.id.clone(), z.zone.serial) == Some(z.zone.serial) {
                 continue;
             }
-            for to in z.zone.settings.dns_transfer_to.iter().filter_map(|entry| entry.parse::<IpAddr>().ok()) {
+            // a user's zone tells only public addresses: not a way to send
+            // packets into the fleet's own networks
+            let reachable = |to: &IpAddr| !z.zone.restricted_origins || !crate::edge::upstream::is_private_or_reserved_ip(*to);
+            for to in z.zone.settings.dns_transfer_to.iter().filter_map(|entry| entry.parse::<IpAddr>().ok()).filter(reachable) {
                 let Ok(sock) = tokio::net::UdpSocket::bind(if to.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await else { continue };
                 let _ = sock.send_to(&notify_message(z.zone.serial as u16, &z.zone.name), (to, 53)).await;
             }
