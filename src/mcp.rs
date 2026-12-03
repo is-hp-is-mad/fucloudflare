@@ -355,9 +355,18 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "fucf_workers_list",
         title: "List Workers",
-        description: "List the Worker scripts.",
+        description: "List the Worker scripts of your account (administrators: of every account).",
         method: "GET",
         path: "/workers/scripts",
+        args: &[],
+        hints: READ,
+    },
+    Tool {
+        name: "fucf_workers_limits",
+        title: "Workers limits and usage",
+        description: "The CPU limits and the quotas of Workers, workflows, KV and D1, and what your account uses of them (only administrators change them).",
+        method: "GET",
+        path: "/workers/limits",
         args: &[],
         hints: READ,
     },
@@ -391,7 +400,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "fucf_worker_route_create",
         title: "Route a URL pattern to a Worker",
-        description: "Route a URL pattern of a zone to a Worker script (administrators only).",
+        description: "Route a URL pattern of a zone of yours to a Worker script of yours (a user's Worker runs only in that user's zones).",
         method: "POST",
         path: "/zones/{zone_id}/workers/routes",
         args: &[ZONE, field("pattern", Ty::Str, true, "The URL pattern, such as example.com/api/*."), field("script", Ty::Str, true, "The script's name.")],

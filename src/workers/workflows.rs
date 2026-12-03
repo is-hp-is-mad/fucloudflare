@@ -82,6 +82,7 @@
 use crate::edge::Edge;
 use crate::items::WorkerScript;
 use crate::store::{Data, Store, StoreError};
+use crate::tenancy::Reach;
 use crate::sync::clock::{unix_ms, HlcClock, SyncMeta};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -143,6 +144,10 @@ pub struct Workflow {
     pub name: String,
     pub script_name: String,
     pub class_name: String,
+    /// Whose workflow it is (crate::tenancy::Reach), as for scripts: `None`,
+    /// the administrators'. Left out while `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(default)]
     pub created_on: String,
     #[serde(default)]
@@ -547,8 +552,11 @@ fn remove(d: &mut Data, clock: &HlcClock, node: &str, key: &str) {
     }
 }
 
-/// Create or change a workflow (`PUT /workflows/{name}`).
-pub fn put_workflow(d: &mut Data, clock: &HlcClock, node: &str, name: &str, body: &Value) -> Result<Workflow, StoreError> {
+/// Create or change a workflow (`PUT /workflows/{name}`) as `actor`: `None`
+/// for an administrator, `Some(user id)` for a user, who changes only their
+/// own, names only their own script and stays within the account's quota
+/// (crate::workers::quota).
+pub fn put_workflow(d: &mut Data, clock: &HlcClock, node: &str, actor: Option<&str>, name: &str, body: &Value) -> Result<Workflow, StoreError> {
     if !valid_name(name) {
         return invalid("workflow names are 1 to 64 characters of a-z, 0-9, '-' and '_'");
     }
@@ -559,8 +567,18 @@ pub fn put_workflow(d: &mut Data, clock: &HlcClock, node: &str, name: &str, body
     if !valid_ident(&class) {
         return invalid("class_name must be the name of the exported class (a JavaScript identifier)");
     }
-    if !d.workers.iter().any(|w| w.name == script) {
+    let existing = d.workflows.iter().find(|w| w.name == name);
+    if actor.is_some() && existing.is_some_and(|w| w.owner.as_deref() != actor) {
+        return Err(StoreError::Conflict(format!("the workflow name '{name}' is taken: choose another")));
+    }
+    // the workflow's own account: who runs the script's code through it
+    let owner = existing.map_or(actor, |w| w.owner.as_deref()).map(str::to_string);
+    if !d.workers.iter().any(|w| w.name == script && crate::tenancy::may_reference(owner.as_deref(), w.owner.as_deref())) {
         return invalid(format!("there is no Worker script named '{script}'"));
+    }
+    if let (None, Some(me)) = (existing, actor) {
+        let l = crate::workers::quota::current(d);
+        crate::workers::quota::Quota::Workflows.check(d.workflows.iter().filter(|w| w.owner.as_deref() == Some(me)).count() as u64 + 1, l.workflows)?;
     }
     let ts = crate::store::now();
     let sync = stamp(d, clock, node, false);
@@ -572,13 +590,17 @@ pub fn put_workflow(d: &mut Data, clock: &HlcClock, node: &str, name: &str, body
     if d.workflows.len() >= MAX_WORKFLOWS {
         return Err(StoreError::Conflict(format!("at most {MAX_WORKFLOWS} workflows")));
     }
-    let w = Workflow { name: name.to_string(), script_name: script, class_name: class, created_on: ts.clone(), modified_on: ts, sync };
+    let w = Workflow { name: name.to_string(), script_name: script, class_name: class, owner, created_on: ts.clone(), modified_on: ts, sync };
     d.workflows.push(w.clone());
     Ok(w)
 }
 
-/// Delete a workflow and all its instances; how many instances went.
-pub fn delete_workflow(d: &mut Data, clock: &HlcClock, node: &str, name: &str) -> Result<usize, StoreError> {
+/// Delete a workflow and all its instances, as `actor` (a user deletes
+/// only their own); how many instances went.
+pub fn delete_workflow(d: &mut Data, clock: &HlcClock, node: &str, actor: Option<&str>, name: &str) -> Result<usize, StoreError> {
+    if actor.is_some() && d.workflows.iter().any(|w| w.name == name && w.owner.as_deref() != actor) {
+        return Err(StoreError::NotFound);
+    }
     let before = d.workflows.len();
     d.workflows.retain(|w| w.name != name);
     if d.workflows.len() == before {
@@ -1054,33 +1076,42 @@ pub fn instance_view(i: &Instance, redact: bool) -> Value {
     })
 }
 
-/// `GET /workflows`: every workflow with its instances counted by status.
-pub fn list(store: &Store) -> Vec<Value> {
-    store.with_data(|d| d.workflows.iter().map(|w| workflow_view(w, d)).collect())
+/// The workflow `name` if `reach` sees it (crate::tenancy::Reach): another
+/// account's is not there.
+fn visible<'a>(d: &'a Data, reach: &Reach, name: &str) -> Result<&'a Workflow, StoreError> {
+    d.workflows.iter().find(|w| w.name == name && reach.sees(w.owner.as_deref())).ok_or(StoreError::NotFound)
+}
+
+/// `GET /workflows`: every workflow `reach` sees, with its instances
+/// counted by status.
+pub fn list(store: &Store, reach: &Reach) -> Vec<Value> {
+    store.with_data(|d| d.workflows.iter().filter(|w| reach.sees(w.owner.as_deref())).map(|w| workflow_view(w, d)).collect())
 }
 
 /// `GET /workflows/{name}`.
-pub fn get(store: &Store, name: &str) -> Result<Value, StoreError> {
-    store.with_data(|d| d.workflows.iter().find(|w| w.name == name).map(|w| workflow_view(w, d)).ok_or(StoreError::NotFound))
+pub fn get(store: &Store, reach: &Reach, name: &str) -> Result<Value, StoreError> {
+    store.with_data(|d| visible(d, reach, name).map(|w| workflow_view(w, d)))
 }
 
 /// `PUT /workflows/{name}` (what `wrangler deploy` sends for `[[workflows]]`).
-pub async fn put(store: &Store, name: &str, body: Value) -> Result<Value, StoreError> {
+pub async fn put(store: &Store, reach: &Reach, name: &str, body: Value) -> Result<Value, StoreError> {
     let name = name.to_string();
+    let actor = reach.maker()?;
     store
         .workflows_async(move |d, clock, node| {
-            let w = put_workflow(d, clock, node, &name, &body)?;
+            let w = put_workflow(d, clock, node, actor.as_deref(), &name, &body)?;
             Ok(workflow_view(&w, d))
         })
         .await
 }
 
 /// `DELETE /workflows/{name}`: the workflow and all its instances.
-pub async fn delete(store: &Store, name: &str) -> Result<Value, StoreError> {
+pub async fn delete(store: &Store, reach: &Reach, name: &str) -> Result<Value, StoreError> {
     let name = name.to_string();
+    let actor = reach.maker()?;
     store
         .workflows_async(move |d, clock, node| {
-            let gone = delete_workflow(d, clock, node, &name)?;
+            let gone = delete_workflow(d, clock, node, actor.as_deref(), &name)?;
             Ok(json!({ "id": workflow_id(&name), "name": name, "instances_deleted": gone }))
         })
         .await
@@ -1088,15 +1119,13 @@ pub async fn delete(store: &Store, name: &str) -> Result<Value, StoreError> {
 
 /// `GET /workflows/{name}/instances`, newest first, optionally only those
 /// with one status.
-pub fn list_instances(store: &Store, name: &str, status: Option<&str>) -> Result<Vec<Value>, StoreError> {
+pub fn list_instances(store: &Store, reach: &Reach, name: &str, status: Option<&str>) -> Result<Vec<Value>, StoreError> {
     let want = match status {
         None | Some("") => None,
         Some(s) => Some(Status::parse(s).ok_or_else(|| StoreError::Invalid(format!("'{s}' is not a status: queued, running, waiting, paused, complete, errored or terminated")))?),
     };
     store.with_data(|d| {
-        if !d.workflows.iter().any(|w| w.name == name) {
-            return Err(StoreError::NotFound);
-        }
+        visible(d, reach, name)?;
         let mut v: Vec<&Instance> = d.workflow_instances.iter().filter(|i| i.workflow == name && want.is_none_or(|w| i.status == w)).collect();
         v.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then_with(|| b.id.cmp(&a.id)));
         Ok(v.into_iter().map(instance_summary).collect())
@@ -1105,7 +1134,7 @@ pub fn list_instances(store: &Store, name: &str, status: Option<&str>) -> Result
 
 /// `POST /workflows/{name}/instances`: `{"instance_id"?, "params"?}`
 /// (Cloudflare's body; `id` is taken too).
-pub async fn create(store: &Store, name: &str, body: Value) -> Result<Value, StoreError> {
+pub async fn create(store: &Store, reach: &Reach, name: &str, body: Value) -> Result<Value, StoreError> {
     let o = match body {
         Value::Null => serde_json::Map::new(),
         Value::Object(o) => o,
@@ -1117,9 +1146,10 @@ pub async fn create(store: &Store, name: &str, body: Value) -> Result<Value, Sto
         Some(_) => return invalid("instance_id must be a string"),
     };
     let new = NewInstance { id, params: o.get("params").cloned().unwrap_or(Value::Null) };
-    let name = name.to_string();
+    let (name, reach) = (name.to_string(), reach.clone());
     store
         .workflows_async(move |d, clock, node| {
+            visible(d, &reach, &name)?;
             let made = create_instances(d, clock, node, &name, vec![new], "api", unix_ms())?;
             let i = &made[0];
             Ok(json!({ "id": i.id, "status": i.status.name(), "workflow_id": workflow_id(&i.workflow), "version_id": Value::Null }))
@@ -1128,29 +1158,36 @@ pub async fn create(store: &Store, name: &str, body: Value) -> Result<Value, Sto
 }
 
 /// `GET /workflows/{name}/instances/{id}`.
-pub fn get_instance(store: &Store, name: &str, id: &str, redact: bool) -> Result<Value, StoreError> {
-    store.with_data(|d| find(d, &key_of(name, id)).map(|i| instance_view(i, redact)).ok_or(StoreError::NotFound))
+pub fn get_instance(store: &Store, reach: &Reach, name: &str, id: &str, redact: bool) -> Result<Value, StoreError> {
+    store.with_data(|d| {
+        visible(d, reach, name)?;
+        find(d, &key_of(name, id)).map(|i| instance_view(i, redact)).ok_or(StoreError::NotFound)
+    })
 }
 
 /// `PATCH /workflows/{name}/instances/{id}/status`: `{"status": "pause" |
 /// "resume" | "terminate" | "restart"}`.
-pub async fn set_status(store: &Store, name: &str, id: &str, body: Value) -> Result<Value, StoreError> {
+pub async fn set_status(store: &Store, reach: &Reach, name: &str, id: &str, body: Value) -> Result<Value, StoreError> {
     let Some(action) = body.get("status").and_then(Value::as_str).map(str::to_string) else {
         return invalid("the body must be {\"status\": \"pause\" | \"resume\" | \"terminate\" | \"restart\"}");
     };
-    let (name, id) = (name.to_string(), id.to_string());
+    let (name, id, reach) = (name.to_string(), id.to_string(), reach.clone());
     store
         .workflows_async(move |d, clock, node| {
+            visible(d, &reach, &name)?;
             let i = control(d, clock, node, &name, &id, &action, unix_ms())?;
             Ok(json!({ "id": i.id, "status": i.status.name(), "timestamp": rfc3339_ms(i.modified_ms) }))
         })
         .await
 }
 
-/// Replace a script's workflow bindings (binding name -> workflow name). A
-/// workflow need not exist yet (wrangler uploads the script before it puts
-/// the workflow); a binding that names none fails when it is used.
-pub async fn set_bindings(store: &Store, script: &str, bindings: BTreeMap<String, String>) -> Result<WorkerScript, StoreError> {
+/// Replace a script's workflow bindings (binding name -> workflow name), as
+/// `reach` (a user changes only their own script). A workflow need not
+/// exist yet (wrangler uploads the script before it puts the workflow); a
+/// binding that names none fails when it is used, and so does one that
+/// names another account's (crate::tenancy::may_reference), which is
+/// refused here when it is there already.
+pub async fn set_bindings(store: &Store, reach: &Reach, script: &str, bindings: BTreeMap<String, String>) -> Result<WorkerScript, StoreError> {
     if bindings.len() > MAX_BINDINGS {
         return invalid(format!("at most {MAX_BINDINGS} workflow bindings"));
     }
@@ -1162,11 +1199,14 @@ pub async fn set_bindings(store: &Store, script: &str, bindings: BTreeMap<String
             return invalid(format!("'{workflow}': workflow names are 1 to 64 characters of a-z, 0-9, '-' and '_'"));
         }
     }
-    let script = script.to_string();
+    let (script, reach) = (script.to_string(), reach.clone());
     store
         .workflows_async(move |d, clock, node| {
-            let pos = d.workers.iter().position(|w| w.name == script).ok_or(StoreError::NotFound)?;
+            let pos = d.workers.iter().position(|w| w.name == script && reach.sees(w.owner.as_deref())).ok_or(StoreError::NotFound)?;
             let w = &d.workers[pos];
+            if let Some(f) = bindings.values().find(|f| d.workflows.iter().any(|wf| &wf.name == *f && !crate::tenancy::may_reference(w.owner.as_deref(), wf.owner.as_deref()))) {
+                return invalid(format!("there is no workflow named '{f}' this script may be bound to"));
+            }
             if let Some(b) = bindings.keys().find(|b| w.vars.contains_key(*b) || w.kv_bindings.contains_key(*b) || w.d1_bindings.contains_key(*b) || w.hyperdrive_bindings.contains_key(*b) || w.analytics_engine_bindings.contains_key(*b)) {
                 return invalid(format!("'{b}' is already a variable or binding of the script"));
             }
@@ -1271,7 +1311,8 @@ async fn execute(edge: &Arc<Edge>, inst: &Instance, now: u64) -> Option<Result<O
     let Some(wf) = edge.store.with_data(|d| d.workflows.iter().find(|w| w.name == inst.workflow).cloned()) else {
         return Some(Err("the workflow was deleted".into()));
     };
-    let Some(script) = snap.workers.get(&wf.script_name).cloned() else {
+    // (a script of another account, should one have taken the name since, is not this workflow's)
+    let Some(script) = snap.workers.get(&wf.script_name).filter(|w| crate::tenancy::may_reference(wf.owner.as_deref(), w.owner.as_deref())).cloned() else {
         return Some(Err(format!("there is no Worker script named '{}'", wf.script_name)));
     };
     match super::run_workflow(edge.clone(), snap, script, input(&wf, inst, now)).await {
@@ -1463,7 +1504,7 @@ export default {
             rt.block_on(async {
                 store.put_worker_async("wf", Some(SCRIPT.into()), None).await.unwrap();
                 store.patch_worker_bindings_async("wf", None, Some(BTreeMap::from([("KV".into(), ns.clone())])), None, None, None, None).await.unwrap();
-                put(&store, "flow", json!({ "script_name": "wf", "class_name": class })).await.unwrap();
+                put(&store, &Reach::All, "flow", json!({ "script_name": "wf", "class_name": class })).await.unwrap();
             });
             Rig { dir, store, edge: Arc::new(edge), kv, ns, rt, time: Arc::new(AtomicU64::new(T0)) }
         }
@@ -1744,7 +1785,7 @@ export default {
         assert!(i.error.unwrap().message.contains("3 executions in a row failed"));
 
         // a class the script does not export errors the instance at once
-        rig.rt.block_on(put(&rig.store, "other", json!({ "script_name": "wf", "class_name": "Missing" }))).unwrap();
+        rig.rt.block_on(put(&rig.store, &Reach::All, "other", json!({ "script_name": "wf", "class_name": "Missing" }))).unwrap();
         rig.create_in("other", "m", Value::Null).unwrap();
         rig.run_due();
         let m = rig.store.with_data(|d| find(d, "other/m").cloned()).unwrap();
@@ -1796,8 +1837,8 @@ export default {
         assert!(rig.store.with_data(|d| d.tombstones.workflow_instances.contains_key("flow/i3")));
 
         // the cap on all workflows together
-        rig.rt.block_on(put(&rig.store, "flow2", json!({ "script_name": "wf", "class_name": "Counter" }))).unwrap();
-        rig.rt.block_on(put(&rig.store, "flow3", json!({ "script_name": "wf", "class_name": "Counter" }))).unwrap();
+        rig.rt.block_on(put(&rig.store, &Reach::All, "flow2", json!({ "script_name": "wf", "class_name": "Counter" }))).unwrap();
+        rig.rt.block_on(put(&rig.store, &Reach::All, "flow3", json!({ "script_name": "wf", "class_name": "Counter" }))).unwrap();
         let t = rig.now();
         rig.write(move |d, c, n| create_instances(d, c, n, "flow2", (0..MAX_INSTANCES_PER_WORKFLOW).map(|_| NewInstance::default()).collect(), "api", t)).unwrap();
         assert!(matches!(rig.create_in("flow3", "x", Value::Null), Err(StoreError::Conflict(m)) if m.contains("all workflows together")));
@@ -1813,20 +1854,20 @@ export default {
             ("ok", json!({ "script_name": "wf" })),
             ("ok", json!("not an object")),
         ] {
-            assert!(matches!(rig.rt.block_on(put(&rig.store, name, body.clone())), Err(StoreError::Invalid(_))), "{name} {body}");
+            assert!(matches!(rig.rt.block_on(put(&rig.store, &Reach::All, name, body.clone())), Err(StoreError::Invalid(_))), "{name} {body}");
         }
         for k in 1..MAX_WORKFLOWS {
-            rig.rt.block_on(put(&rig.store, &format!("w{k}"), json!({ "script_name": "wf", "class_name": "Counter" }))).unwrap();
+            rig.rt.block_on(put(&rig.store, &Reach::All, &format!("w{k}"), json!({ "script_name": "wf", "class_name": "Counter" }))).unwrap();
         }
-        assert!(matches!(rig.rt.block_on(put(&rig.store, "too-many", json!({ "script_name": "wf", "class_name": "Counter" }))), Err(StoreError::Conflict(_))));
+        assert!(matches!(rig.rt.block_on(put(&rig.store, &Reach::All, "too-many", json!({ "script_name": "wf", "class_name": "Counter" }))), Err(StoreError::Conflict(_))));
         // changing one is not making one
-        rig.rt.block_on(put(&rig.store, "flow", json!({ "script_name": "wf", "class_name": "Flaky" }))).unwrap();
+        rig.rt.block_on(put(&rig.store, &Reach::All, "flow", json!({ "script_name": "wf", "class_name": "Flaky" }))).unwrap();
         // the script cannot go while a workflow runs it
         assert!(matches!(rig.rt.block_on(rig.store.delete_worker_async("wf")), Err(StoreError::Conflict(_))));
         rig.create("c", Value::Null);
-        assert_eq!(rig.rt.block_on(delete(&rig.store, "flow")).unwrap()["instances_deleted"], json!(1));
+        assert_eq!(rig.rt.block_on(delete(&rig.store, &Reach::All, "flow")).unwrap()["instances_deleted"], json!(1));
         assert!(rig.store.with_data(|d| d.workflow_instances.is_empty() && d.tombstones.workflows.contains_key("flow")));
-        assert!(matches!(get(&rig.store, "flow"), Err(StoreError::NotFound)));
+        assert!(matches!(get(&rig.store, &Reach::All, "flow"), Err(StoreError::NotFound)));
     }
 
     #[test]
@@ -1977,15 +2018,15 @@ export default {
     #[test]
     fn a_worker_makes_and_controls_instances_through_its_binding_and_no_other() {
         let rig = Rig::new("Counter");
-        rig.rt.block_on(put(&rig.store, "other", json!({ "script_name": "wf", "class_name": "Counter" }))).unwrap();
+        rig.rt.block_on(put(&rig.store, &Reach::All, "other", json!({ "script_name": "wf", "class_name": "Counter" }))).unwrap();
         let one = |b: &str, w: &str| BTreeMap::from([(b.to_string(), w.to_string())]);
         for bad in [one("KV", "flow"), one("not ok", "flow"), one("FLOW", "Not Ok")] {
-            assert!(matches!(rig.rt.block_on(set_bindings(&rig.store, "wf", bad.clone())), Err(StoreError::Invalid(_))), "{bad:?}");
+            assert!(matches!(rig.rt.block_on(set_bindings(&rig.store, &Reach::All, "wf", bad.clone())), Err(StoreError::Invalid(_))), "{bad:?}");
         }
         let many: BTreeMap<String, String> = (0..=MAX_BINDINGS).map(|k| (format!("F{k}"), "flow".to_string())).collect();
-        assert!(matches!(rig.rt.block_on(set_bindings(&rig.store, "wf", many)), Err(StoreError::Invalid(_))));
-        assert!(matches!(rig.rt.block_on(set_bindings(&rig.store, "missing", BTreeMap::new())), Err(StoreError::NotFound)));
-        let script = rig.rt.block_on(set_bindings(&rig.store, "wf", one("FLOW", "flow"))).unwrap();
+        assert!(matches!(rig.rt.block_on(set_bindings(&rig.store, &Reach::All, "wf", many)), Err(StoreError::Invalid(_))));
+        assert!(matches!(rig.rt.block_on(set_bindings(&rig.store, &Reach::All, "missing", BTreeMap::new())), Err(StoreError::NotFound)));
+        let script = rig.rt.block_on(set_bindings(&rig.store, &Reach::All, "wf", one("FLOW", "flow"))).unwrap();
         assert_eq!(script.workflow_bindings.get("FLOW").map(String::as_str), Some("flow"));
 
         let info = crate::workers::ReqInfo { method: "GET".into(), host: "w.example.com".into(), path: "/".into(), ssl: true, ..Default::default() };
@@ -2020,7 +2061,7 @@ export default {
         assert_eq!(rig.write(|d, c, n| Ok(prune_expired(d, c, n, T0 + RETENTION_MS))).unwrap(), 1);
         let left: Vec<String> = rig.store.with_data(|d| d.workflow_instances.iter().map(|i| i.id.clone()).collect());
         assert_eq!(left, ["live"]);
-        assert_eq!(list_instances(&rig.store, "flow", Some("queued")).unwrap().len(), 1);
-        assert!(matches!(list_instances(&rig.store, "flow", Some("sleeping")), Err(StoreError::Invalid(_))));
+        assert_eq!(list_instances(&rig.store, &Reach::All, "flow", Some("queued")).unwrap().len(), 1);
+        assert!(matches!(list_instances(&rig.store, &Reach::All, "flow", Some("sleeping")), Err(StoreError::Invalid(_))));
     }
 }

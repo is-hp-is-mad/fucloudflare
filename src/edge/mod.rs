@@ -2639,12 +2639,15 @@ impl Edge {
             }
             response_rules = matching;
             // snippets: after the transform rules, before the route to a Worker (crate::workers::snippets)
-            snippets = crate::workers::snippets::on_request(zone, &mut info, &mut headers).await?;
+            snippets = crate::workers::snippets::on_request(zone, snap.worker_limits.snippet_cpu_ms, &mut info, &mut headers).await?;
 
             // the Worker custom domain of the host, else the most specific route (crate::workers::domains);
             // for a `/cdn-cgi/` path, a route written for it
             let name = if cdn_cgi { cdn_cgi_worker(zone, &info.host, &info.path) } else { zone.worker_for(&info.host, &info.path) };
-            worker = name.and_then(|name| snap.workers.get(name));
+            // a user's Worker runs only in that user's zones (crate::tenancy::may_reference)
+            worker = name
+                .and_then(|name| snap.workers.get(name))
+                .filter(|script| crate::tenancy::may_reference(script.owner.as_deref(), zone.zone.owner.as_deref()));
             if worker.is_none() && zone.is_worker_domain(&info.host) {
                 // a custom domain has no origin to fall back on
                 return Err(EdgeError::new(500, "Worker not found", "the Worker of this custom domain is not on this node"));

@@ -172,6 +172,7 @@ come back the same way, so the agent can correct them.
 | `fucf_ruleset_get` | `GET /zones/{zone_id}/rulesets/phases/{phase}/entrypoint` | read-only |
 | `fucf_ruleset_put` | `PUT /zones/{zone_id}/rulesets/phases/{phase}/entrypoint` (rules) | destructive, idempotent |
 | `fucf_workers_list` | `GET /workers/scripts` | read-only |
+| `fucf_workers_limits` | `GET /workers/limits` | read-only |
 | `fucf_worker_get` | `GET /workers/scripts/{name}` | read-only |
 | `fucf_worker_upload` | `PUT /workers/scripts/{name}` (script: the JavaScript source) | destructive, idempotent |
 | `fucf_worker_routes_list` | `GET /zones/{zone_id}/workers/routes` | read-only |
@@ -763,9 +764,12 @@ POST   /zones                             a zone made by somebody who is not an 
 ```
 
 On top of their role, users who are not administrators may only read account-level objects
-(Workers, KV, D1, IP lists, steering, proxy rules, nodes, ...): any other method there is `403`
-(code `2010`). A user's API tokens and Global API Key reach no further than the user, whatever
-zones the token names.
+(IP lists, steering, proxy rules, nodes, ...): any other method there is `403` (code `2010`).
+Workers, workflows, KV namespaces and D1 databases are different: each belongs to an account, as a
+zone does, and a user sees and changes only their own (see
+[Workers accounts: owners, CPU time and quotas](#workers-accounts-owners-cpu-time-and-quotas)).
+A user's API tokens and Global API Key reach no further than the user, whatever zones the token
+names.
 
 ### Zone settings
 
@@ -2266,11 +2270,13 @@ export default {
   half runs on the answer of the Worker, the cache or the origin, after the response header transforms and
   the zone's own headers (HSTS, browser cache TTL). Answers the edge makes itself (firewall blocks, rate
   limits, redirects, waiting rooms, error pages) run no snippet; neither does a paused zone.
-- Limits, all well below a Worker's: 32 KiB of source; 25 snippets per zone; 100 ms per snippet and handler
-  run, enforced by the engine (it hands control back every few thousand instructions and is stopped once the
-  time is up); 10 000 loop iterations per call (`String.prototype.repeat` counts its own) and a call depth of 64. Code that runs inside a built-in (a
-  callback of `Array.prototype.map`, a getter called by `JSON.stringify`) cannot be stopped mid-way; there
-  only the loop and depth limits hold, the request stops waiting 250 ms after the snippets' time, and the
+- Limits, all well below a Worker's: 32 KiB of source; 25 snippets per zone; the CPU time of one snippet and
+  handler run (`snippet_cpu_ms`, 100 ms unless an administrator changes it, see
+  [Workers accounts](#workers-accounts-owners-cpu-time-and-quotas)), enforced by the engine (it hands control
+  back every few thousand instructions and is stopped once the time is up, and an instruction budget stops
+  code that never hands control back, such as callbacks of `Array.prototype.map`); 10 000 loop iterations per
+  call (`String.prototype.repeat` counts its own) and a call depth of 64. Should a run still go on past its
+  time (inside a single built-in call), the request stops waiting 250 ms after the snippets' time, and the
   run keeps its slot until it ends. A node runs at most 8 snippet runs at once and at most 4 for the zones
   of one owner; with no slot free within 50 ms the run counts as failed (503 when a matching snippet says
   `fail`). There is no memory limit beyond these.
@@ -2278,7 +2284,7 @@ export default {
   prototypes) reaches the next request or another snippet.
 - Who may write them: a zone's owner, also one who is not an administrator, can create, change and delete
   the zone's snippets (viewers read them). A snippet has none of the account's bindings and sees only the
-  requests of the zone it belongs to, unlike a route to a Worker, which only administrators make. Tokens need
+  requests of the zone it belongs to, unlike a Worker, which carries its account's bindings. Tokens need
   `Snippets Read` or `Snippets Write` for the zone.
 - Not Cloudflare's API shape: Cloudflare keeps the code (`/snippets/{name}`, multipart) and the rules
   (`/snippets/snippet_rules`) apart and a snippet calls `fetch()` itself; here one object holds both, the
@@ -2361,12 +2367,19 @@ GET    /workers/scripts/{name}            the script (not for viewers)
 PUT    /workers/scripts/{name}            the body is the JavaScript source, or a wrangler-style multipart
                                           upload with one module (below); it is syntax-checked
 DELETE /workers/scripts/{name}
-GET    /workers/scripts/{name}/settings   {"vars", "kv_bindings", "d1_bindings", "crons"}
+GET    /workers/scripts/{name}/settings   {"vars", "kv_bindings", "d1_bindings", "hyperdrive_bindings",
+                                          "analytics_engine_bindings", "workflow_bindings", "crons"}
 PATCH  /workers/scripts/{name}/settings   any of those; bindings map a name in env to a namespace / database id
 POST   /workers/scripts/{name}/scheduled  {"cron": "*/5 * * * *"}: run scheduled() now
 CRUD   /zones/{id}/workers/routes         {"pattern": "example.com/api/*", "script": "name"} ("script": null turns
                                           Workers off for what matches)
+GET    /workers/limits                    the CPU limits and quotas, and what your account uses of them
+PATCH  /workers/limits                    administrators: change some of them (below)
+PUT    /workers/limits                    the same as PATCH
 ```
+
+Every script belongs to an account, and so do its vars, bindings, crons, routes and custom domains:
+see [Workers accounts: owners, CPU time and quotas](#workers-accounts-owners-cpu-time-and-quotas).
 
 What `wrangler deploy` asks around the upload (below) is answered too, on the same paths with or without
 `/accounts/{id}`:
@@ -2389,8 +2402,8 @@ POST   /workers/scripts/{name}/deployments  400: no versions (below)
 
 Each of these answers Cloudflare's `404` with code `10007` ("This Worker does not exist on your account.")
 while there is no script of that name, which is how wrangler tells a first deploy. Reading them follows the
-rules of `GET /workers/scripts`; the writes are for administrators (and their tokens with Workers Scripts
-Write), like every other change to a Worker. The service's `tag` is derived from the name, so it is the same
+rules of `GET /workers/scripts` (another account's script is not there: `10007` too); the writes are for
+the script's own account (and its tokens with Workers Scripts Write), like every other change to a Worker. The service's `tag` is derived from the name, so it is the same
 on every node and after every upload; fucf does not record where a script came from and says `"api"`.
 
 `PUT .../routes` resolves each pattern to a zone: the one `zone_id` or `zone_name` names (the host must be in
@@ -2548,11 +2561,15 @@ their records), and the answer is the script's custom domains. `enabled: false` 
 `previews_enabled: true` are a `400`: there are no previews here, and a custom domain is always on.
 `PUT .../routes` with `custom_domain: true` is still a `400` that points here.
 
-**Who.** Custom domains are account-level objects: only administrators bind and remove them (anyone else gets
-`403` with code `2010`, in zones of their own too, since a Worker carries the account's bindings). Non-admin
-users see the custom domains of the zones they may see, and nothing else. An API token needs Workers Scripts
-Write, and also Workers Routes Write and DNS Write in each zone touched (bound, re-pointed or removed), as the
-routes and records paths would ask; without them the answer is `403` with code `10000`.
+**Who.** A user who is not an administrator binds only their own Workers, and only to host names of their
+own zones: another user's zone, or the administrators', is `404` (code `1001`), another account's Worker
+`404` (code `10007`), and the account's quota of custom domains (in all its zones together) is a `400` with
+code `10051`. A user's Worker is never bound to a host name of a zone of another account, not even by an
+administrator (`400`): it would not run there (see
+[Workers accounts](#workers-accounts-owners-cpu-time-and-quotas)). Users see the custom domains of the zones
+they may see, and nothing else. An API token needs Workers Scripts Write, and also Workers Routes Write and
+DNS Write in each zone touched (bound, re-pointed or removed), as the routes and records paths would ask;
+without them the answer is `403` with code `10000`.
 
 ### Workers KV
 
@@ -2568,6 +2585,11 @@ PUT    /kv/namespaces/{id}/values/{key}   the body is the value; ?expiration= (u
 DELETE /kv/namespaces/{id}/values/{key}
 ```
 
+A namespace belongs to the account that made it: a user lists and reaches only their own (another's is
+`404`, code `1001`), titles are unique within an account, and a user's namespaces count against the
+account's quotas of namespaces, keys and bytes (`400`, codes `10053` and `10057`). Viewers list keys but
+never read values.
+
 ### D1
 
 ```
@@ -2582,6 +2604,111 @@ POST   /d1/database/{id}/raw              the same; rows as arrays
 ```sh
 curl -s -X POST $BASE/d1/database/$DB/query -H "Authorization: Bearer $TOKEN" -d '{"sql": "SELECT * FROM users WHERE id = ?", "params": [1]}'
 ```
+
+A database belongs to the account that made it, as a KV namespace does (another's is `404`, code `1002`;
+names are unique within an account). A user's databases count against the account's quota of databases
+(`400`, code `7501`), and each is held to the quota of bytes per database: a write that would make it bigger
+fails with `400`, code `7502`, and the database stays as it was.
+
+### Workers accounts: owners, CPU time and quotas
+
+Every Worker script (with its vars, bindings, crons, routes and custom domains), workflow (with its
+instances), KV namespace and D1 database has an owner: the account of the user who made it, or the
+administrators' when an administrator or the fleet's own token made it. Everything from before owners
+existed is the administrators'. The rules are those of zones
+([Who a zone belongs to](#who-a-zone-belongs-to)):
+
+- Administrators see and change every account's objects; what they make is the administrators'.
+- An editor sees and changes only their own: lists leave the others out, and every path of another
+  account's object answers `404`, as if it were not there. What they make is theirs.
+- A viewer reads only their own, and never a secret: vars show as `"***"`, a script's source and KV values
+  are `403`, and workflow instances come without their params, step results and output.
+- Script and workflow names are unique on the whole fleet (as the edge finds a script by name): a name
+  another account holds is a `409` ("is taken") for an upload or a workflow, and a `404` for anything else.
+  KV titles and D1 names are unique within an account.
+- The built-in auth service's script and storage are the administrators', so nobody else reaches them, and
+  no API token reaches its storage at all.
+
+**Nothing of one account reaches another's.** A user's Worker is bound only to that user's own KV
+namespaces (`400`, code `10041`), D1 databases (`400`, code `7404`) and workflows, and a user's workflow runs
+only that user's script. The edge checks again on every run, so a binding left over from before an object
+changed hands reaches nothing. Routes, custom domains and e-mail rules of a user go only in that user's
+zones and only to that user's Workers (another account's Worker answers `404`, code `10007`). A user's
+Worker runs only in its own account's zones: a route or custom domain in another account's zone does not
+run it, even one an administrator wrote. An administrators' Worker may use anybody's objects and run in
+any zone, as administrators set it up.
+
+Two kinds of binding are for the administrators' Workers only (`400` on a user's Worker, whoever binds
+it): **Hyperdrive**, whose config logs in to a database with credentials the administrators hold, and
+**Analytics Engine**, whose datasets are shared by the whole fleet and read only by administrators (one
+account's Worker could read or skew what another's wrote). The configs and the SQL endpoint stay
+administrators only, as do `/auth_service` and `/hyperdrive` themselves.
+
+**API tokens.** Workers Scripts, Workers KV Storage, D1 and (per zone) Workers Routes keep working for a
+user's own tokens, reaching what that user owns and nothing else.
+
+**CPU time.** Every invocation of a Worker (a request, an e-mail, a cron run, a workflow step) and every
+snippet may spend so much CPU, and is ended there and then when it has:
+
+| Limit | Default | For |
+| --- | --- | --- |
+| `cpu_ms` | 50 | each invocation of a user's Worker |
+| `admin_cpu_ms` | 30000 | each invocation of an administrators' Worker (the built-in auth service's too) |
+| `snippet_cpu_ms` | 100 | each snippet, whoever owns its zone |
+
+The engine (Boa) cannot be interrupted from outside, so the limit is enforced from inside it in two ways.
+The runtime reads the thread's CPU clock every few thousand instructions of the top-level code and of a
+handler's first, synchronous part, and before every promise job (the code after each `await`); time spent
+waiting for a subrequest, KV or D1 is not CPU time and does not count. And every invocation gets an
+instruction budget of 50 000 instructions per millisecond of its limit, which the engine counts for every
+instruction it runs, the callbacks that built-ins such as `Array.prototype.map` call included, so code the
+clock never gets to look at (an endless loop inside one promise job) is stopped too. Either way the
+engine throws an error that no `try` catches, the invocation fails ("exceeded the CPU time limit", a `500`
+for a request), and the thread is free again at once. The runtime's own setup of an invocation (the
+prelude that provides `fetch`, `Request`, `Response` and the bindings) is not counted against either
+measure. Instructions are a rough measure of time: a plain
+loop runs some 300 000 of them in a millisecond of a release build, code that lives in built-ins
+(`JSON.parse`, regular expressions) far fewer, so a script of simple instructions can be stopped before
+its CPU time is spent, and one that spends its time in built-ins inside one promise job can overrun it.
+Time inside a single built-in call is not counted at all; the loop limits (20 000 000 iterations per loop
+for a Worker, 10 000 for a snippet), the depth limits and the size limits on bodies bound it. The
+environment variable `FUCF_INSTRUCTIONS_PER_MS` (1000 to 10000000) changes the budget per millisecond on
+one node, for hardware much faster or slower than usual. The wall-clock limit of an invocation (30 seconds,
+waiting included) stays as it was.
+
+**Quotas.** A user's account may have at most:
+
+| Quota | Default | Over it (`400`) |
+| --- | --- | --- |
+| `scripts` | 10 Worker scripts | `10037` |
+| `script_bytes` | 262144 bytes per script (at most 1048576) | `10027` |
+| `crons` | 5 cron triggers, all scripts together | `10049` |
+| `routes` | 20 Worker routes, all its zones together | `10050` |
+| `custom_domains` | 5 custom domains, all its zones together | `10051` |
+| `workflows` | 5 workflows | `10052` |
+| `kv_namespaces` | 10 KV namespaces | `10053` |
+| `kv_keys` | 10000 keys, all namespaces together | `10057` |
+| `kv_bytes` | 67108864 bytes of values, all namespaces together | `10057` |
+| `d1_databases` | 5 D1 databases | `7501` |
+| `d1_bytes` | 67108864 bytes per database | `7502` |
+
+The message names the quota and says that an administrator can raise it. A change that frees something
+(deleting, overwriting a value with a smaller one) is always allowed. The administrators' account has no
+quotas beyond the platform's own (a script of 1 MiB, ...).
+
+```
+GET   /workers/limits     {"limits": {...every limit above...}, "limited": true|false (quotas hold for you),
+                           "cpu_ms": your Workers' CPU limit, "usage": {"scripts", "crons", "routes",
+                           "custom_domains", "workflows", "kv": {"namespaces", "keys", "bytes"},
+                           "d1": {"databases", "bytes"}}, "modified_on"}
+PATCH /workers/limits     administrators: {"<limit>": <whole number>, ...}; PUT takes the same body
+```
+
+Anybody signed in reads the limits, with their own account's usage (an administrator's is the
+administrators' account). A change is checked as a whole: an unknown name, a value that is not a whole
+number, a CPU limit outside 1 to 30000 ms and `script_bytes` above 1048576 are a `400`, and nothing
+changes. The limits are kept in the replicated configuration, so every node applies the same ones; lowering
+a quota removes nothing, it only refuses what would go over it. Also under `/accounts/{account_id}`.
 
 ### The built-in auth service (OAuth 2.0 / OIDC)
 
@@ -2885,7 +3012,9 @@ export default {
 
 - Binding a config, and changing the code or bindings of a Worker that has
   one, takes an administrator (its code runs SQL as the database user); an
-  API token needs Hyperdrive Write besides Workers Scripts Write.
+  API token needs Hyperdrive Write besides Workers Scripts Write. Only an
+  administrators' Worker can have a Hyperdrive binding at all (`400` on a
+  user's, see [Workers accounts](#workers-accounts-owners-cpu-time-and-quotas)).
 - `connectionString`, `host`, `port`, `user`, `password` and `database` are
   there for code that reads them, but the host (`<id>.hyperdrive.local`) and
   the password are placeholders; the real password never enters the Worker.
@@ -2955,9 +3084,12 @@ PATCH  /workers/scripts/{name}/settings                 {"workflow_bindings": {"
 
 The same paths answer under `/accounts/{account_id}/workflows`. Reading takes
 what reading Workers scripts takes (a viewer sees an instance without its
-params, step results, output and error messages); every write is
-account-level, so only administrators (and admin tokens with Workers Scripts
-Write) make one. `wrangler deploy` with a `[[workflows]]` entry works: the
+params, step results, output and error messages). A workflow belongs to an
+account as a script does: a user sees and changes only their own (another
+account's answers `404`, and its name, which is unique on the fleet, `409` to
+a `PUT`), runs only a script of their own, and has at most `workflows` of
+them (see [Workers accounts](#workers-accounts-owners-cpu-time-and-quotas)).
+Tokens need Workers Scripts Read or Write. `wrangler deploy` with a `[[workflows]]` entry works: the
 upload's `{"type": "workflow", "name", "workflow_name"}` bindings are kept
 (any other binding in the metadata is still refused), and the workflow is put
 right after. A binding to another script's workflow (`script_name` in the
@@ -3034,6 +3166,11 @@ receives it, from its own points, and the answer names that node; adding
 up several nodes is the caller's job, as with the request log. (Merging
 answers from every node would be right for a sum but not for an average or
 a quantile, and merged numbers could not be told from local ones.)
+
+Datasets are the fleet's, not an account's, and only administrators read
+them, so only an administrators' Worker can have an Analytics Engine binding
+(`400` on a user's Worker, see
+[Workers accounts](#workers-accounts-owners-cpu-time-and-quotas)).
 
 ```
 PATCH /workers/scripts/{name}/settings                {"analytics_engine_bindings": {"CLICKS": "clicks"}}

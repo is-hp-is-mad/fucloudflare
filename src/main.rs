@@ -813,6 +813,11 @@ async fn main() -> anyhow::Result<()> {
         let every = std::time::Duration::from_secs(args.backup_every_hours * 3600);
         backup::spawn(dir, every, args.backup_keep, replicated.clone(), fleet::self_name(&store, &args.edge_ips, args.node_name.as_deref()));
     }
+    // a user's KV and D1 are held to the account's quotas (crate::workers::quota)
+    let limits_of = store.clone();
+    kv_store.set_limits(move || limits_of.worker_limits());
+    let limits_of = store.clone();
+    d1_store.set_limits(move || limits_of.worker_limits());
     let _ = edge.kv.set(kv_store.clone());
     let _ = edge.d1.set(d1_store.clone());
     edge.hyperdrive.set_allow_private(args.hyperdrive_private_origins);
