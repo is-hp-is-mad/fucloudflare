@@ -4022,3 +4022,7 @@ mod tunnel;
 /// Origins inside the fleet (NODE records) and zones whose origins may not
 /// be private (crate::store::Zone::restricted_origins).
 mod node_origin;
+/// Accelerate nodes started with a credential, which are not sent the
+/// configuration's secrets (crate::withheld), and the full nodes they hand
+/// what needs them to.
+mod withheld;

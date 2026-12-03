@@ -226,6 +226,13 @@ fn split_query(query: &str) -> (Vec<String>, String) {
     (values, rest.join("&"))
 }
 
+/// Whether checking this request takes the zone's keys: a path that
+/// needs a signature, or a query that carries one (what an accelerate node
+/// whose keys were withheld hands to a full node, see crate::withheld).
+pub fn needs_key(zone: &Zone, path: &str, query: &str) -> bool {
+    zone.signed_urls.as_ref().is_some_and(|s| !s.keys.is_empty() && (required(&s.paths, path) || !split_query(query).0.is_empty()))
+}
+
 /// Does a zone that asks a signature for `paths` ask one for `path`?
 fn required(paths: &[String], path: &str) -> bool {
     !paths.is_empty() && super::credcheck::covers(paths, path)
