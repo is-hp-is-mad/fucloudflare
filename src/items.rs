@@ -116,6 +116,13 @@ pub struct Settings {
     pub always_use_https: bool,
     /// Managed WAF ruleset: `off`, `log` or `block`.
     pub waf: String,
+    /// The score the managed ruleset acts at (crate::edge::wafscore):
+    /// `high` (5), `medium` (10) or `low` (20).
+    pub waf_sensitivity: String,
+    /// Count the body of a JSON request with API credentials a quarter (see crate::edge::wafscore).
+    pub waf_relax_authenticated: bool,
+    /// Managed rules left out for some hosts, paths and parts of the request.
+    pub waf_exceptions: Vec<crate::edge::wafscore::Exception>,
     /// Bypass the edge cache.
     pub development_mode: bool,
     /// Names of the edge nodes that serve this zone; empty means all nodes,
@@ -257,6 +264,9 @@ impl Default for Settings {
             ssl: "flexible".into(),
             always_use_https: false,
             waf: "block".into(),
+            waf_sensitivity: "medium".into(),
+            waf_relax_authenticated: true,
+            waf_exceptions: Vec::new(),
             development_mode: false,
             edge_nodes: Vec::new(),
             http2: true,
@@ -312,6 +322,8 @@ impl Settings {
     pub fn validate(&self) -> Result<(), StoreError> {
         one_of("ssl", &self.ssl, &["flexible", "full", "strict"])?;
         one_of("waf", &self.waf, &["off", "log", "block"])?;
+        one_of("waf_sensitivity", &self.waf_sensitivity, &crate::edge::wafscore::SENSITIVITIES)?;
+        crate::edge::wafscore::validate(&self.waf_exceptions)?;
         one_of("security_level", &self.security_level, &["off", "essentially_off", "low", "medium", "high", "under_attack"])?;
         one_of("auto_firewall_action", &self.auto_firewall_action, &["block", "managed_challenge", "js_challenge"])?;
         one_of("mtls", &self.mtls, &["off", crate::edge::mtls::ON])?;

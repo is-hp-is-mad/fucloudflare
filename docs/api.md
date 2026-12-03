@@ -121,6 +121,7 @@ come back the same way, so the agent can correct them.
 | `fucf_cache_purge` | `POST /zones/{zone_id}/purge_cache` | destructive, idempotent |
 | `fucf_zone_settings_get` | `GET /zones/{zone_id}/settings` | read-only |
 | `fucf_zone_setting_patch` | `PATCH /zones/{zone_id}/settings/{name}` (value) | destructive, idempotent |
+| `fucf_waf_score` | `POST /zones/{zone_id}/firewall/waf/score` (url, method, headers, body, waf_sensitivity, waf_relax_authenticated, waf_exceptions) | idempotent |
 | `fucf_firewall_rules_list` | `GET /zones/{zone_id}/firewall/rules` | read-only |
 | `fucf_firewall_rule_create` | `POST /zones/{zone_id}/firewall/rules` (rule) | |
 | `fucf_firewall_rule_update` | `PATCH /zones/{zone_id}/firewall/rules/{item_id}` (changes) | destructive, idempotent |
@@ -437,7 +438,8 @@ Settings that belong here:
 | --- | --- |
 | `security_level` | `off` (also `essentially_off`, the same here), `low` (threat score ≥ 80 is challenged), `medium` (≥ 50), `high` (≥ 25: data centres too), `under_attack` (everybody). Higher levels also ask for more work and tolerate less doubt. |
 | `challenge_script` | `true`: the fcf script goes into the site's HTML pages. It passes the check quietly in the background, and settles challenged `fetch` requests in place (a click box over the page, then the request is sent again: no reload). |
-| `waf` | managed ruleset: `block`, `log`, `off` |
+| `waf` | managed ruleset: `block`, `log`, `off` (see [The managed ruleset](#the-managed-ruleset)) |
+| `waf_sensitivity`, `waf_relax_authenticated`, `waf_exceptions` | how readily the managed ruleset acts, whether API calls' bodies are relaxed, and where rules are left out (same section) |
 | `vuln_patches` | the [vulnerability patches](#vulnerability-patches): `default` (as the account has them) or `off` (this zone opts out) |
 | `auto_firewall` | ban addresses from recent security events (see below) |
 | `decoy_subdomains` | every name without records resolves, and nothing answers there |
@@ -479,16 +481,123 @@ behind Cloudflare sends that does is dropped. Origins receive `fcf-connecting-ip
 (and, for software written for Cloudflare, `cf-connecting-ip` and `cf-ipcountry`); more, or fewer,
 with [Managed Transforms](#managed-transforms).
 
+### The managed ruleset
+
+The managed ruleset scores a request rather than matching it whole, so that real attacks are
+blocked while an API whose bodies are full of shell commands, SQL and HTML (prompts to a model,
+tool calls and their output) is left alone.
+
+The request is taken apart into fields, each with the part it came from: the path, every query
+argument (name and value), the headers, and the body as its `Content-Type` says: the fields of a
+urlencoded or multipart form (an uploaded file's name as a field, its content as text), every
+string of a JSON body (keys too; a body cut short at 1 MiB is still read), or the whole body as
+text. A binary body (a NUL byte or invalid UTF-8 in its first 4 KiB: images, archives, protobuf)
+is not read. The `Content-Type` is believed where the content fits it; a body without one, or
+one that does not fit it (a "JSON" body that does not start like JSON, an "image" that is text), is
+taken as JSON when it starts with `{` or `[`, as a form when it looks like `a=b&c=d`, otherwise as
+text, since an origin may read it so whatever it claims.
+
+Each field is looked at alone, as it is and, for the URI and form fields, URL-decoded once more.
+A rule's signatures are worth 20 (certain: `${jndi:`, `../../etc/passwd`, `union select … from`,
+`<script>…</script>`, `curl … | sh`, `/.env`, a scanner's User-Agent), 10 (strong: `' or '1'='1`,
+`;cat`, `&& whoami`, `$(id)`, `<svg onload=`, `../../`) or 5 (weak: a single `../`, a bare
+`javascript:`, a command in backticks). In one field the strongest signature of each rule counts,
+several rules add up, and a field where they only show after the second decoding counts half as
+much again. Then where the field is decides how much of that counts:
+
+| Field | Counts |
+| --- | --- |
+| the path, a query argument, a header, a form field | in full |
+| a multi-line form field of 64 bytes or more (a textarea) | half |
+| a JSON string or a text body that reads as prose: 64 bytes or more and a line break, ten words, or over 256 bytes | a quarter, and only its strongest rule |
+| an uploaded file's content | a quarter, and only its strongest rule |
+| with `waf_relax_authenticated` (default `true`): the body, unless it is a form, of a request sent with `Authorization`, `x-api-key`, `x-goog-api-key` or `api-key` | a quarter of the above, and only its strongest rule |
+
+The request's score is that of its worst field, not their sum: a long conversation scores no more
+than its worst line. It is blocked (or, with `waf: log`, logged) when the score reaches the zone's
+`waf_sensitivity`:
+
+| `waf_sensitivity` | Acts at | So |
+| --- | --- | --- |
+| `high` | 5 | one weak signature in an argument; a certain one in a prose body |
+| `medium` (default) | 10 | one strong signature in an argument |
+| `low` | 20 | one certain signature in an argument, or two strong ones in the same argument |
+
+With the defaults, a model API's requests pass (a coding agent's conversation full of
+`npm test && bash deploy.sh`, `cat ../../etc/passwd`, `' OR '1'='1` and `<script>`), while
+`/.env`, `?file=../../etc/passwd`, `?host=1;cat /etc/passwd`, a form field `user=admin' or '1'='1`,
+a short JSON field `{"host":"x; cat /etc/passwd"}` without credentials, `${jndi:…}` in any
+header and scanners are blocked. Credentials only relax the body: the URI and headers of such a
+request are looked at as any other's, and so are form bodies. Anyone can send an `Authorization`
+header, so an attack in the JSON or text body of a request with one gets through unless it is
+certain and in a short field at `high`; the origin's own checks of the credentials are what stands
+behind that (`waf_relax_authenticated: false` looks at such bodies in full).
+
+The rules keep the ids of the earlier regex ruleset, and a hit's description says the score and
+where it was found:
+
+| Rule | | Looked for in |
+| --- | --- | --- |
+| `100001` | SQL injection | path, query, body |
+| `100002` | Cross-site scripting | path, query, body |
+| `100003` | Path traversal / file inclusion | path, query, body |
+| `100004` | Command injection | path, query, body |
+| `100005` | Sensitive file probe | path |
+| `100006` | Vulnerability scanner | User-Agent |
+| `100007` | Log4Shell / JNDI injection | everywhere, every header |
+
+`waf_exceptions` (at most 64) leave rules out where they say. Each is an object: `hosts`
+(lowercase host names; `*.example.com` is the names under it, not itself), `paths` (`/v1/messages`
+exactly, `/v1/*` for `/v1` and below; decoded, case-insensitive), `rules` (rule ids), `parts`
+(`uri`, `headers`, `body`), `description` and `enabled` (default `true`). An empty list means
+all of them; an exception with neither rules nor parts turns the ruleset off for its hosts and
+paths. A firewall rule with the action `skip` still skips the managed ruleset as a whole.
+
+```
+curl -X PATCH …/zones/$ZONE/settings/waf_exceptions -d '{"value": [
+  {"description": "agent tool calls", "hosts": ["api.example.com"], "paths": ["/v1/*"], "rules": ["100004"], "parts": ["body"]}
+]}'
+```
+
+`POST /zones/{id}/firewall/waf/score` shows what the ruleset makes of a request without sending
+it anywhere or logging it (Firewall Services Write, as it is a POST):
+
+```
+curl …/zones/$ZONE/firewall/waf/score -d '{
+  "method": "POST", "url": "/v1/messages?beta=true",
+  "headers": {"content-type": "application/json", "x-api-key": "…"},
+  "body": "{\"messages\": [{\"role\": \"user\", \"content\": \"run ls; cat /etc/passwd\"}]}"
+}'
+→ {"action": "pass", "rule_id": null, "description": null, "counts_for_auto_firewall": false,
+   "evaluation": {"score": 5, "threshold": 10, "sensitivity": "medium", "relaxed": true,
+                  "fields": [{"part": "json", "name": "content", "rules": [["100003", 10], ["100004", 20]], "weight": 25, "score": 5}]}}
+```
+
+With `"waf_sensitivity": "high"` the same request comes back `"action": "block"`, rule `100004`.
+`fields` lists the fields that matched anything, worst first (at most 20), each with its rules'
+points before weighing, its weight in percent and its score; `excepted` names rules an exception
+left out there.
+
+`url` is a path with its query or a whole URL (its host then decides the exceptions), `headers`
+an object or `[name, value]` pairs, `body` text or `body_base64` bytes (at most 1 MiB).
+`waf_sensitivity`, `waf_relax_authenticated` and `waf_exceptions` try other settings than the
+zone's. `action` is `block`, `log` or `pass`, as the zone's `waf` would have it.
+
 ### The automatic firewall
 
-With `auto_firewall` on, every 30 seconds the zone's recent security events (managed rule hits,
-firewall blocks, rate limit hits) are counted, and the zone's own rules are kept up to date:
+With `auto_firewall` on, every 30 seconds the zone's recent security events (managed rule blocks
+it is sure of, firewall blocks, rate limit hits) are counted, and the zone's own rules are kept up to date:
 
 | Rule | When | Does |
 | --- | --- | --- |
 | addresses (`managed_by: auto_firewall`) | `auto_firewall_threshold` attacks (default 10) within `auto_firewall_window` seconds (600) | `auto_firewall_action` (`block`, `managed_challenge` or `js_challenge`) for `auto_firewall_ban` seconds (86400), extended while it goes on; IPv6 by /64 |
 | networks (`managed_by: auto_firewall_networks`) | `auto_firewall_networks` on and at least `auto_firewall_network_ips` (10) data centre / VPN / listed addresses of one ASN attacked | `managed_challenge` for the whole ASN (the fleet's own addresses excepted); home ISPs are never taken as a whole |
 | security level | `auto_firewall_surge` (50; 0 off) different attackers within the window | `under_attack` for an hour after the surge was last seen, then back to the level before |
+
+A managed rule block is sure enough when it was found in the path, a query argument, a header or
+a form field, or was certain (20 or more) wherever it was: a prompt that only looked like an
+attack, or one blocked at `high` in a JSON body, never gets its sender banned. Hits only logged
+(`waf: log`) do not count either; an event carries `"weak": true` when it does not count.
 
 Banned addresses also count against their threat score on every zone.
 
@@ -726,6 +835,9 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `mtls` | `off`, `on`: only visitors with a verified client certificate, see [Visitor client certificates](#visitor-client-certificates-mtls) |
 | `always_use_https` | `false`, `true`: 301 from HTTP to HTTPS |
 | `waf` | `block`, `log`, `off`: the managed ruleset |
+| `waf_sensitivity` | `medium` (score 10), `high` (5), `low` (20): see [The managed ruleset](#the-managed-ruleset) |
+| `waf_relax_authenticated` | `true`, `false`: the body (not a form) of a request with API credentials counts a quarter |
+| `waf_exceptions` | `[]`: at most 64 of `{"hosts": [], "paths": [], "rules": [], "parts": [], "description": "", "enabled": true}` |
 | `development_mode` | `false`, `true`: bypass the cache |
 | `http2`, `http3` | `true`, `false` |
 | `edge_nodes` | `[]` (every node) or node names |
@@ -1642,6 +1754,7 @@ curl -s -X DELETE $BASE/rules/lists/$L/items -H "Authorization: Bearer $TOKEN" \
 
 ```
 GET    /zones/{id}/security/events?limit=100      newest first (at most 5000), from the whole fleet
+POST   /zones/{id}/firewall/waf/score             score a request with the managed ruleset (see The managed ruleset)
 GET    /steering/test?ip=&ua=                     where an address is placed, and its threat score
 ```
 

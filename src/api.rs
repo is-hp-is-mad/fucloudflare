@@ -186,6 +186,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/cache/cache_reserve", get(get_cache_reserve).patch(patch_cache_reserve))
         .route("/zones/{zone_id}/purge_cache", post(purge_cache))
         .route("/zones/{zone_id}/security/events", get(security_events))
+        .route("/zones/{zone_id}/firewall/waf/score", post(waf_score))
         .route("/zones/{zone_id}/ssl/certificate_packs", get(list_packs).post(create_pack))
         .route(
             "/zones/{zone_id}/ssl/certificate_packs/{pack_id}",
@@ -3093,6 +3094,14 @@ async fn purge(st: &ApiState, scope: &str, mut b: PurgeBody) -> ApiResult {
         st.cache.purge_urls(scope, &b.files, false) + st.cache.purge_urls(scope, &b.prefixes, true) + st.cache.purge_tags(scope, &b.tags)
     };
     ok(json!({ "id": scope, "purged": purged }))
+}
+
+/// Score a request with the zone's managed ruleset (crate::edge::wafscore):
+/// nothing is sent anywhere, nothing logged.
+async fn waf_score(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let zone = st.store.get_zone(&zone_id)?;
+    let t = body::<crate::edge::wafscore::Try>(&bytes)?;
+    ok(crate::edge::wafscore::try_request(&zone.name, &zone.settings, t).map_err(bad)?)
 }
 
 async fn security_events(State(st): St, Path(zone_id): Path<String>, Query(q): Params) -> ApiResult {

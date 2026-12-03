@@ -250,6 +250,7 @@ routes! {
     }
     "Security events" {
         GET "/zones/{zone_id}/security/events" "The zone's newest security events from the whole fleet";
+        POST "/zones/{zone_id}/firewall/waf/score" "Score a request with the zone's managed ruleset (sensitivity, exceptions), sending nothing";
     }
     "Access" {
         GET "/access/settings" "The account's Access settings: the OpenID Connect provider visitors sign in with (the client secret is never returned)";

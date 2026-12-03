@@ -290,6 +290,25 @@ pub static TOOLS: &[Tool] = &[
         hints: CHANGE,
     },
     Tool {
+        name: "fucf_waf_score",
+        title: "Score a request with the managed WAF",
+        description: "Show what a zone's managed WAF ruleset makes of a request, without sending it: the score, the threshold of the zone's sensitivity, which fields matched which rules, and whether the zone would block or log it. Use it to check that an API's requests (prompts with shell commands, SQL or HTML in their bodies) pass, and to try another sensitivity or exceptions before setting them.",
+        method: "POST",
+        path: "/zones/{zone_id}/firewall/waf/score",
+        args: &[
+            ZONE,
+            field("url", Ty::Str, true, "The path with its query (/v1/messages?beta=true), or a whole URL."),
+            field("method", Ty::Str, false, "The method; POST when not given."),
+            field("headers", Ty::Obj, false, "Header names and values, such as content-type and authorization."),
+            field("body", Ty::Str, false, "The body as text."),
+            field("waf_sensitivity", Ty::Str, false, "Try another sensitivity: high, medium or low."),
+            field("waf_relax_authenticated", Ty::Bool, false, "Try with relaxing API bodies on or off."),
+            field("waf_exceptions", Ty::Arr, false, "Try other exceptions (the zone setting's format)."),
+        ],
+        // a POST that changes nothing
+        hints: Hints { read_only: false, destructive: false, idempotent: true },
+    },
+    Tool {
         name: "fucf_firewall_rules_list",
         title: "List firewall rules",
         description: "List a zone's firewall rules (expression, action, priority, enabled).",
