@@ -737,8 +737,8 @@ async fn main() -> anyhow::Result<()> {
     // Challenge clearances are derived from the token: the nodes of a fleet
     // share it, so they accept each other's, and restarts do not void them.
     let waf = Arc::new(edge::waf::Waf::with_secret(token.as_bytes()));
-    // so are TLS session tickets: a visitor the DNS moves to another node resumes there
-    edge::tls::share_tickets(token.as_bytes());
+    // TLS session tickets are this node's own (random keys, in memory only)
+    edge::tls::share_tickets();
     if let (Some(cert), Some(key)) = (&args.origin_client_cert, &args.origin_client_key) {
         let read = |p: &PathBuf| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
         edge::tls::present_to_origins(&read(cert)?, &read(key)?).map_err(|e| anyhow::anyhow!("--origin-client-cert: {e}"))?;

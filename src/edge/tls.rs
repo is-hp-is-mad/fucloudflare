@@ -275,84 +275,25 @@ pub(crate) fn crypto() -> Arc<CryptoProvider> {
         .clone()
 }
 
-/// For how long a session ticket is good, and how often its key changes.
-const TICKET_SECS: u64 = 12 * 3600;
-
-/// Session tickets every node of the fleet can open: the key comes from the
-/// fleet's token and the half day, so a visitor the DNS sends to another node
-/// (or who comes back after this one started again) resumes its TLS session
-/// instead of shaking hands in full. A ticket of the half day before is still
-/// taken; older keys are not derived any more.
-struct FleetTickets {
-    secret: Vec<u8>,
-}
-
-impl std::fmt::Debug for FleetTickets {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("FleetTickets")
-    }
-}
-
-impl FleetTickets {
-    fn key(&self, period: u64) -> Option<ring::aead::LessSafeKey> {
-        let mac = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.secret);
-        let derived = ring::hmac::sign(&mac, &[b"fucf tls session tickets".as_slice(), &period.to_be_bytes()].concat());
-        ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, derived.as_ref()).ok().map(ring::aead::LessSafeKey::new)
-    }
-
-    /// `period (8) | nonce (12) | sealed`.
-    fn seal(&self, period: u64, plain: &[u8]) -> Option<Vec<u8>> {
-        use ring::rand::SecureRandom;
-        let mut nonce = [0u8; 12];
-        ring::rand::SystemRandom::new().fill(&mut nonce).ok()?;
-        let mut sealed = plain.to_vec();
-        self.key(period)?
-            .seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(period.to_be_bytes()), &mut sealed)
-            .ok()?;
-        Some([period.to_be_bytes().as_slice(), &nonce, &sealed].concat())
-    }
-
-    fn open(&self, now: u64, ticket: &[u8]) -> Option<Vec<u8>> {
-        let (head, sealed) = ticket.split_at_checked(20)?;
-        let period = u64::from_be_bytes(head[..8].try_into().ok()?);
-        if period != now && period + 1 != now {
-            return None;
-        }
-        let nonce = ring::aead::Nonce::try_assume_unique_for_key(&head[8..]).ok()?;
-        let mut sealed = sealed.to_vec();
-        let plain = self.key(period)?.open_in_place(nonce, ring::aead::Aad::from(period.to_be_bytes()), &mut sealed).ok()?;
-        Some(plain.to_vec())
-    }
-
-    fn period() -> u64 {
-        crate::edge::stats::now_secs() / TICKET_SECS
-    }
-}
-
-impl rustls::server::ProducesTickets for FleetTickets {
-    fn enabled(&self) -> bool {
-        true
-    }
-
-    fn lifetime(&self) -> u32 {
-        TICKET_SECS as u32
-    }
-
-    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
-        self.seal(Self::period(), plain)
-    }
-
-    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
-        self.open(Self::period(), cipher)
-    }
-}
-
-static TICKETS: OnceLock<Arc<FleetTickets>> = OnceLock::new();
+/// The keys that seal TLS session tickets: random, made by this node, kept
+/// only in memory and replaced every few hours (rustls' `Ticketer`). They
+/// used to be derived from the fleet's token, which let anyone holding the
+/// token open every ticket of every node, past ones included; now a visitor
+/// the DNS sends to another node shakes hands in full there.
+static TICKETS: OnceLock<Arc<dyn rustls::server::ProducesTickets>> = OnceLock::new();
 
 /// Have the TLS configurations made from now on hand out session tickets
-/// that every node holding `secret` (the fleet's token) can open.
-pub fn share_tickets(secret: &[u8]) {
-    let _ = TICKETS.set(Arc::new(FleetTickets { secret: secret.to_vec() }));
+/// (one set of keys for all of them, so a visitor resumes across the
+/// configurations this node rebuilds).
+pub fn share_tickets() {
+    if TICKETS.get().is_none() {
+        match rustls::crypto::aws_lc_rs::Ticketer::new() {
+            Ok(t) => {
+                let _ = TICKETS.set(t);
+            }
+            Err(e) => tracing::warn!("tls: no session tickets: {e}"),
+        }
+    }
 }
 
 /// Checks the client certificates visitors present (`--mtls-ca`); unset:
@@ -541,22 +482,19 @@ mod tests {
 #[cfg(test)]
 mod ticket_tests {
     use super::*;
-    use rustls::server::ProducesTickets;
 
     #[test]
-    fn every_node_of_the_fleet_opens_a_session_ticket_and_nobody_else() {
-        let (here, there, other) = (FleetTickets { secret: b"fleet token".to_vec() }, FleetTickets { secret: b"fleet token".to_vec() }, FleetTickets { secret: b"another fleet".to_vec() });
-        let ticket = here.seal(100, b"session state").unwrap();
-        assert_eq!(there.open(100, &ticket).as_deref(), Some(b"session state".as_slice()), "another node, same token");
-        assert_eq!(there.open(101, &ticket).as_deref(), Some(b"session state".as_slice()), "the half day after");
-        assert_eq!((there.open(102, &ticket), there.open(99, &ticket), other.open(100, &ticket)), (None, None, None));
-        let mut bent = ticket.clone();
-        *bent.last_mut().unwrap() ^= 1;
-        assert_eq!((there.open(100, &bent), there.open(100, &ticket[..19]), there.open(100, b"")), (None, None, None));
-        assert_ne!(here.seal(100, b"session state").unwrap(), ticket, "sealed anew each time");
-        // as rustls uses it
-        let sealed = here.encrypt(b"abc").unwrap();
-        assert_eq!((there.decrypt(&sealed).as_deref(), here.enabled(), here.lifetime()), (Some(b"abc".as_slice()), true, 43200));
+    fn session_tickets_are_sealed_with_this_nodes_own_keys() {
+        share_tickets();
+        let here = TICKETS.get().unwrap().clone();
+        let sealed = here.encrypt(b"session state").unwrap();
+        assert_eq!(here.decrypt(&sealed).as_deref(), Some(b"session state".as_slice()));
+        assert!(here.enabled() && here.lifetime() > 0);
+        // another node (another set of keys) cannot open it, whatever token the two share
+        let there = rustls::crypto::aws_lc_rs::Ticketer::new().unwrap();
+        assert_eq!(there.decrypt(&sealed), None);
+        share_tickets();
+        assert!(Arc::ptr_eq(&here, TICKETS.get().unwrap()), "one set for the whole process");
     }
 }
 

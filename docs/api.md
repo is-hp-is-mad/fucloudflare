@@ -1442,8 +1442,9 @@ without it gets `X25519`; nothing to configure. Origin pulls offer the hybrid fi
 
 #### 0-RTT (early data)
 
-Not offered, on HTTPS nor HTTP/3, and there is no switch for it. Session tickets are the fleet's
-stateless ones (a visitor resumes on any node), and rustls only accepts early data with stateful,
+Not offered, on HTTPS nor HTTP/3, and there is no switch for it. Session tickets are stateless,
+sealed with keys each node makes at random, keeps in memory only and replaces every few hours (a
+visitor resumes on the node that served it; another node shakes hands in full), and rustls only accepts early data with stateful,
 single-use resumption, as a guard against replays. Over TCP the TLS layer also hands the connection
 to HTTP only once the whole handshake is done and never reads early data out, so accepting it would
 lose the request, and reading it after the handshake would save no round trip. Doing it soundly
