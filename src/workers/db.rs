@@ -22,6 +22,10 @@ const MAX_OPLOG: usize = 2000;
 pub struct D1Database {
     pub id: String,
     pub name: String,
+    /// Whose database it is (crate::tenancy::Reach): `None`, the
+    /// administrators'. Left out while `None`, so older nodes read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(default)]
     pub created_on: String,
     #[serde(default)]
@@ -127,6 +131,8 @@ pub struct D1Store {
     mem_conns: Mutex<HashMap<String, Arc<Mutex<Connection>>>>,
     /// Deduplication of applied remote ops `(node, updated_ms, seq)`.
     seen_ops: Mutex<HashSet<(String, u64, u64)>>,
+    /// Where the quotas of users' databases come from; none: no quotas.
+    limits: std::sync::OnceLock<Box<dyn Fn() -> crate::workers::quota::WorkerLimits + Send + Sync>>,
 }
 
 fn now_iso() -> String {
@@ -143,9 +149,16 @@ const QUERY_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(test)]
 const QUERY_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn configure_conn(conn: &mut Connection, wal: bool) -> Result<(), String> {
+/// `max_bytes`: how large the file may grow (a user's database, see
+/// crate::workers::quota); set before the authorizer, which refuses the
+/// pragma to the queries that follow.
+fn configure_conn(conn: &mut Connection, wal: bool, max_bytes: Option<u64>) -> Result<(), String> {
     conn.pragma_update(None, "cache_size", -2000i64)
         .map_err(|e| e.to_string())?;
+    if let Some(max) = max_bytes {
+        let page: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0)).map_err(|e| e.to_string())?;
+        conn.pragma_update(None, "max_page_count", (max / page.max(512) as u64).max(1) as i64).map_err(|e| e.to_string())?;
+    }
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|e| e.to_string())?;
     if wal {
@@ -393,6 +406,7 @@ impl D1Store {
             db_locks: Mutex::new(HashMap::new()),
             mem_conns: Mutex::new(HashMap::new()),
             seen_ops: Mutex::new(HashSet::new()),
+            limits: std::sync::OnceLock::new(),
         }))
     }
 
@@ -409,6 +423,7 @@ impl D1Store {
             db_locks: Mutex::new(HashMap::new()),
             mem_conns: Mutex::new(HashMap::new()),
             seen_ops: Mutex::new(HashSet::new()),
+            limits: std::sync::OnceLock::new(),
         })
     }
 
@@ -444,7 +459,41 @@ impl D1Store {
         self.clock.stamp(&node, deleted, idx.local_rev)
     }
 
+    /// Hold users' databases to the quotas `limits` gives
+    /// (crate::workers::quota), asked for at each query.
+    pub fn set_limits(&self, limits: impl Fn() -> crate::workers::quota::WorkerLimits + Send + Sync + 'static) {
+        let _ = self.limits.set(Box::new(limits));
+    }
+
+    /// How large a database may grow by a query, if it is a user's.
+    fn size_limit(&self, db_id: &str) -> Option<u64> {
+        let owned = self.index.lock().unwrap().databases.get(db_id).is_some_and(|db| db.owner.is_some());
+        owned.then(|| self.limits.get().map(|l| l().d1_bytes)).flatten()
+    }
+
+    /// What the account `owner` keeps: `{databases, bytes}`.
+    pub fn usage(&self, owner: Option<&str>) -> Value {
+        let ids: Vec<String> = self.index.lock().unwrap().databases.values().filter(|db| db.owner.as_deref() == owner).map(|db| db.id.clone()).collect();
+        let bytes: u64 = ids.iter().filter_map(|id| self.db_path(id)).filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+        json!({ "databases": ids.len(), "bytes": bytes })
+    }
+
+    /// Run `f` on a connection to the database, held to its size quota if
+    /// it is a user's (what replication applies is not: the node that
+    /// took the write held it to the quota already).
     fn with_conn<T>(&self, db_id: &str, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        self.with_conn_limited(db_id, None, f)
+    }
+
+    fn with_query_conn<T>(&self, db_id: &str, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        let limit = self.size_limit(db_id);
+        self.with_conn_limited(db_id, limit, f).map_err(|e| match limit {
+            Some(max) if e.contains("database or disk is full") => crate::workers::quota::Quota::D1Bytes.message(max),
+            _ => e,
+        })
+    }
+
+    fn with_conn_limited<T>(&self, db_id: &str, max_bytes: Option<u64>, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
         // every statement within a time limit: a recursive CTE that never
         // ends would hold the database (and a blocking thread) for good
         let bounded = |conn: &mut Connection| {
@@ -470,7 +519,7 @@ impl D1Store {
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
             )
             .map_err(|e| e.to_string())?;
-            configure_conn(&mut conn, true)?;
+            configure_conn(&mut conn, true, max_bytes)?;
             f(&mut conn)
         } else {
             let mc = {
@@ -478,7 +527,7 @@ impl D1Store {
                 map.entry(db_id.to_string())
                     .or_insert_with(|| {
                         let mut c = Connection::open_in_memory().expect("in-memory sqlite");
-                        let _ = configure_conn(&mut c, false);
+                        let _ = configure_conn(&mut c, false, None);
                         Arc::new(Mutex::new(c))
                     })
                     .clone()
@@ -518,6 +567,13 @@ impl D1Store {
     }
 
     pub fn create_database(&self, name: &str) -> Result<D1Database, String> {
+        self.create_database_for(name, None)
+    }
+
+    /// Make a database of the account `owner` (`None`: the
+    /// administrators'); a user's account stays within its quota of
+    /// databases. Names are unique within an account.
+    pub fn create_database_for(&self, name: &str, owner: Option<String>) -> Result<D1Database, String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("read-only accelerate node".into());
         }
@@ -527,21 +583,26 @@ impl D1Store {
         }
         let _w = self.write_lock.lock().unwrap();
         let mut idx = self.index.lock().unwrap().clone();
-        if idx.databases.values().any(|d| d.name == name) {
+        if idx.databases.values().any(|d| d.name == name && d.owner == owner) {
             return Err(format!("D1 database '{name}' already exists"));
+        }
+        if let (Some(me), Some(limits)) = (&owner, self.limits.get()) {
+            let have = idx.databases.values().filter(|d| d.owner.as_ref() == Some(me)).count() as u64;
+            crate::workers::quota::Quota::D1Databases.within(have + 1, limits().d1_databases)?;
         }
         let ts = now_iso();
         let sync = self.stamp(&mut idx, false);
         let db = D1Database {
             id: new_id(),
             name: name.to_string(),
+            owner,
             created_on: ts.clone(),
             modified_on: ts,
             sync,
         };
         if let Some(path) = self.db_path(&db.id) {
             let mut conn = Connection::open(&path).map_err(|e| e.to_string())?;
-            configure_conn(&mut conn, true)?;
+            configure_conn(&mut conn, true, None)?;
         }
         idx.db_tombstones.remove(&db.id);
         idx.databases.insert(db.id.clone(), db.clone());
@@ -591,7 +652,7 @@ impl D1Store {
         if ro && !is_read_only_sql(sql) {
             return Err("D1_READ_ONLY: write queries are not allowed on accelerate nodes".into());
         }
-        let (out, wrote) = self.with_conn(db_id, |conn| {
+        let (out, wrote) = self.with_query_conn(db_id, |conn| {
             let val = exec_query_on_conn(conn, sql, &params, raw, column_names, first_col, ro)?;
             let wrote = val["meta"]["changes"].as_u64().unwrap_or(0) > 0
                 || !sql.trim_start().to_ascii_uppercase().starts_with("SELECT");
@@ -624,7 +685,7 @@ impl D1Store {
         }
         let lock = self.db_lock(db_id);
         let _g = lock.lock().unwrap();
-        let results = self.with_conn(db_id, |conn| {
+        let results = self.with_query_conn(db_id, |conn| {
             conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("D1_ERROR: {e}"))?;
             let mut out = Vec::with_capacity(stmts.len());
             for (sql, params) in &stmts {
@@ -654,7 +715,7 @@ impl D1Store {
         let lock = self.db_lock(db_id);
         let _g = lock.lock().unwrap();
         let started = Instant::now();
-        let count = self.with_conn(db_id, |conn| {
+        let count = self.with_query_conn(db_id, |conn| {
             conn.execute_batch(sql).map_err(|e| format!("D1_ERROR: {e}"))?;
             Ok(sql.split(';').filter(|s| !s.trim().is_empty()).count())
         })?;
@@ -829,7 +890,7 @@ impl D1Store {
                 map.entry(db_id.to_string())
                     .or_insert_with(|| {
                         let mut c = Connection::open_in_memory().expect("in-memory sqlite");
-                        let _ = configure_conn(&mut c, false);
+                        let _ = configure_conn(&mut c, false, None);
                         Arc::new(Mutex::new(c))
                     })
                     .clone()

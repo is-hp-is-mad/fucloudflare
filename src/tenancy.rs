@@ -1,10 +1,14 @@
 //! Zones belong to the user who made them (`Zone.owner`): somebody who is
 //! not an administrator sees and changes only their own zones, and only
-//! administrators change account-level objects (nodes, steering, Workers,
-//! KV, D1, lists, ...), except tunnels, which are their makers' (a tunnel
-//! serves only names of its owner's zones, see crate::store). Zones without
-//! an owner, those from before owners existed and those the fleet's own API
-//! token made, are the administrators'.
+//! administrators change account-level objects (nodes, steering, lists,
+//! ...), except tunnels (a tunnel serves only names of its owner's zones,
+//! see crate::store) and the Workers platform's objects: scripts, KV
+//! namespaces, D1 databases and workflows have an owner too ([`Reach`]),
+//! and a user's may be bound only to what is that user's, routed only in
+//! that user's zones ([`may_reference`]) and kept within the account's
+//! quotas (crate::workers::quota). Zones and those objects without an
+//! owner, those from before owners existed and those administrators or
+//! the fleet's own API token made, are the administrators'.
 //!
 //! The check is in one place, the API's `auth` middleware, and covers
 //! every `/zones/{zone_id}/...` path whatever the handler behind it does;
@@ -30,6 +34,59 @@ pub enum Denied {
 /// everybody else only those whose owner is their own user id.
 pub fn may_see(who: &Principal, owner: Option<&str>) -> bool {
     who.role == Role::Admin || who.user_id.as_deref().is_some_and(|me| owner == Some(me))
+}
+
+/// Whose account-level Workers objects (scripts, KV namespaces, D1
+/// databases, workflows: each with an `owner` as zones have) a caller
+/// reaches. Administrators reach every account's, and what they make is
+/// the administrators' (`owner: None`); a user reaches their own, and what
+/// they make is theirs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    All,
+    Own(String),
+    /// Somebody who is not an administrator and is no user (no user id):
+    /// they own nothing and may make nothing.
+    Nothing,
+}
+
+impl Reach {
+    pub fn of(who: &Principal) -> Reach {
+        match (&who.role, &who.user_id) {
+            (Role::Admin, _) => Reach::All,
+            (_, Some(id)) => Reach::Own(id.clone()),
+            (_, None) => Reach::Nothing,
+        }
+    }
+
+    /// Does an object with this owner count as there for the caller?
+    /// Others' are answered as not there, as other users' zones are.
+    pub fn sees(&self, owner: Option<&str>) -> bool {
+        match self {
+            Reach::All => true,
+            Reach::Own(me) => owner == Some(me.as_str()),
+            Reach::Nothing => false,
+        }
+    }
+
+    /// The owner of what the caller makes: `Ok(None)` for administrators,
+    /// `Ok(Some(user id))` for a user, whose quotas then apply.
+    pub fn maker(&self) -> Result<Option<String>, crate::store::StoreError> {
+        match self {
+            Reach::All => Ok(None),
+            Reach::Own(me) => Ok(Some(me.clone())),
+            Reach::Nothing => Err(crate::store::StoreError::Invalid("only a user can make Workers, KV namespaces, D1 databases or workflows".into())),
+        }
+    }
+}
+
+/// May something of the account `from` use something of the account `to`:
+/// a script a KV namespace, D1 database or workflow it is bound to, a
+/// workflow the script it runs, a script the zone it runs in (its routes,
+/// custom domains and e-mail rules)? What is the administrators' may use
+/// anybody's, as administrators set it up; a user's only that user's own.
+pub fn may_reference(from: Option<&str>, to: Option<&str>) -> bool {
+    from.is_none() || from == to
 }
 
 /// The zone id a path is about, for `/zones/{zone_id}` and everything
@@ -68,35 +125,40 @@ pub fn check(who: &Principal, reads: bool, path: &str, store: &Store) -> Result<
     Ok(())
 }
 
-/// Is this a change only administrators may make, whoever owns the zone:
-/// one to an account-level object, or a zone's route to a Worker?
+/// Is this a change only administrators may make: one to an account-level
+/// object? Tunnels, Workers, workflows, KV and D1 are their makers' (the
+/// handlers answer others' as not there, see [`Reach`]); in a zone, the
+/// owner changes everything, and what a route or an e-mail rule names
+/// is checked by [`worker_named`].
 pub fn admins_only(reads: bool, path: &str) -> bool {
-    if reads {
+    use crate::tokens::Area;
+    if reads || zone_of(path).is_some() {
         return false;
     }
-    if zone_of(path).is_some() {
-        // a route to a Worker runs the administrators' code, with its bindings, on this zone
-        return path.trim_start_matches('/').split('/').nth(2) == Some("workers");
-    }
-    // tunnels are their makers' (the handlers answer others' as not there)
-    matches!(crate::tokens::need(path), Need::Account(area) if area != crate::tokens::Area::Tunnels)
+    matches!(crate::tokens::need(path), Need::Account(area) if !matches!(area, Area::Tunnels | Area::WorkersScripts | Area::WorkersKv | Area::D1))
 }
 
-/// Is this a write to a zone's e-mail rules, whose body [`binds_worker`]
-/// must be looked at?
-pub fn is_email_rule(path: &str) -> bool {
+/// Is this a write to a zone's e-mail rules or Worker routes, whose body
+/// names a Worker ([`worker_named`]) that must be the caller's?
+pub fn names_worker(path: &str) -> bool {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    matches!(segs.as_slice(), ["zones", _, "email", "rules", ..])
+    matches!(segs.as_slice(), ["zones", _, "email", "rules", ..] | ["zones", _, "workers", "routes", ..])
 }
 
-/// Does an e-mail rule body hand mail to a Worker (`"action": "worker"` or
-/// a `worker` name)? Those are the administrators' to make, as routes to
-/// Workers are. A body that is not JSON is not looked at: the handler
-/// refuses it anyway.
-pub fn binds_worker(body: &[u8]) -> bool {
-    let Ok(serde_json::Value::Object(o)) = serde_json::from_slice::<serde_json::Value>(body) else { return false };
-    o.get("action").and_then(|a| a.as_str()).is_some_and(|a| a.trim().eq_ignore_ascii_case("worker"))
-        || o.get("worker").is_some_and(|w| !w.is_null() && w.as_str() != Some(""))
+/// The Worker a route or e-mail rule body names: a route's `script`, an
+/// e-mail rule's `worker` (`Some("")` for `"action": "worker"` with no
+/// name, which the handler refuses anyway). A body that is not JSON is
+/// not looked at: the handler refuses it too.
+pub fn worker_named(body: &[u8]) -> Option<String> {
+    let Ok(serde_json::Value::Object(o)) = serde_json::from_slice::<serde_json::Value>(body) else { return None };
+    let named = |k: &str| match o.get(k) {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(serde_json::Value::Null) | Some(serde_json::Value::String(_)) | None => None,
+        // not a name: no Worker of anybody's, which the handler refuses
+        Some(_) => Some(String::new()),
+    };
+    let to_worker = o.get("action").and_then(|a| a.as_str()).is_some_and(|a| a.trim().eq_ignore_ascii_case("worker"));
+    named("script").or_else(|| named("worker")).or_else(|| to_worker.then(String::new))
 }
 
 /// May a zone called `name` be made for `owner` by somebody who is not an
@@ -162,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn other_users_zones_are_hidden_and_account_writes_are_the_administrators() {
+    fn other_users_zones_are_hidden_and_account_writes_but_their_own_objects_are_the_administrators() {
         let store = store();
         let mine = store.create_zone_owned("mine.example.com", "full", Some("alice".into()), false).unwrap();
         let theirs = store.create_zone_owned("theirs.example.com", "full", Some("bob".into()), false).unwrap();
@@ -178,13 +240,15 @@ mod tests {
         assert_eq!(check(&alice, true, &format!("/zones/{encoded}/dns_records"), &store), Err(Denied::Zone), "an encoded id is still theirs");
         assert_eq!(check(&alice, true, "/zones/%ff/dns_records", &store), Err(Denied::Zone));
         assert_eq!(check(&alice, false, "/zones", &store), Ok(()), "anybody who may write may add a zone");
-        for path in ["/workers/scripts/w", "/kv/namespaces", "/d1/database", "/steering", "/rules/lists", "/nodes", "/warp/purge_cache"] {
+        for path in ["/steering", "/rules/lists", "/nodes", "/warp/purge_cache"] {
             assert_eq!(check(&alice, false, path, &store), Err(Denied::Account), "{path}");
             assert_eq!(check(&alice, true, path, &store), Ok(()), "{path}");
         }
+        for path in ["/workers/scripts/w", "/workflows/wf", "/kv/namespaces", "/d1/database", "/tunnels"] {
+            assert_eq!(check(&alice, false, path, &store), Ok(()), "{path} is theirs to make; the handler keeps to their own");
+        }
         assert_eq!(check(&alice, false, "/user/tokens", &store), Ok(()), "their own tokens");
-        assert_eq!(check(&alice, false, &format!("/zones/{}/workers/routes", mine.id), &store), Err(Denied::Account), "routes to the administrators' Workers");
-        assert_eq!(check(&alice, true, &format!("/zones/{}/workers/routes", mine.id), &store), Ok(()));
+        assert_eq!(check(&alice, false, &format!("/zones/{}/workers/routes", mine.id), &store), Ok(()), "routes in their own zone (to their own Workers)");
         assert_eq!(check(&alice, false, &format!("/zones/{}/workers/routes", theirs.id), &store), Err(Denied::Zone), "not even told it is a Worker path");
         assert_eq!(check(&alice, false, &format!("/zones/{}/snippets", mine.id), &store), Ok(()), "snippets have no bindings: the owner writes them");
         assert_eq!(check(&alice, false, &format!("/zones/{}/snippets", theirs.id), &store), Err(Denied::Zone));
@@ -194,15 +258,37 @@ mod tests {
     }
 
     #[test]
-    fn e_mail_rules_that_hand_mail_to_a_worker_are_found() {
-        assert!(is_email_rule("/zones/z1/email/rules") && is_email_rule("/zones/z1/email/rules/r1"));
-        assert!(!is_email_rule("/zones/z1/email") && !is_email_rule("/zones/z1/dns_records"));
-        for body in [r#"{"action":"worker","worker":"w"}"#, r#"{"action":" Worker "}"#, r#"{"worker":"w"}"#, r#"{"action":"forward","worker":"w"}"#, r#"{"worker":{"name":"w"}}"#] {
-            assert!(binds_worker(body.as_bytes()), "{body}");
+    fn the_worker_a_route_or_an_e_mail_rule_names_is_found() {
+        for path in ["/zones/z1/email/rules", "/zones/z1/email/rules/r1", "/zones/z1/workers/routes", "/zones/z1/workers/routes/r1"] {
+            assert!(names_worker(path), "{path}");
         }
-        for body in [r#"{"action":"forward","destinations":["a@example.net"]}"#, r#"{"worker":null}"#, r#"{"worker":""}"#, r#"{"description":"worker"}"#, "not json", "[]", ""] {
-            assert!(!binds_worker(body.as_bytes()), "{body}");
+        for path in ["/zones/z1/email", "/zones/z1/dns_records", "/workers/scripts/w", "/zones/z1/workers/domains"] {
+            assert!(!names_worker(path), "{path}");
         }
+        let named = |body: &str| worker_named(body.as_bytes());
+        assert_eq!(named(r#"{"action":"worker","worker":"w"}"#), Some("w".into()));
+        assert_eq!(named(r#"{"pattern":"example.com/*","script":" w "}"#), Some("w".into()));
+        assert_eq!(named(r#"{"action":"forward","worker":"w"}"#), Some("w".into()), "a name is a name whatever the action");
+        assert_eq!(named(r#"{"action":" Worker "}"#), Some(String::new()), "to a Worker with no name: nobody's");
+        assert_eq!(named(r#"{"worker":{"name":"w"}}"#), Some(String::new()), "not a name: nobody's");
+        for body in [r#"{"action":"forward","destinations":["a@example.net"]}"#, r#"{"worker":null}"#, r#"{"worker":""}"#, r#"{"pattern":"example.com/*","script":null}"#, r#"{"description":"worker"}"#, "not json", "[]", ""] {
+            assert_eq!(named(body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_users_object_reaches_only_that_users_objects() {
+        assert!(may_reference(None, None) && may_reference(None, Some("alice")), "the administrators' reach everything");
+        assert!(may_reference(Some("alice"), Some("alice")));
+        assert!(!may_reference(Some("alice"), Some("bob")));
+        assert!(!may_reference(Some("alice"), None), "not the administrators' either");
+        let (alice, viewer, admin, nobody) = (user(Some("alice"), Role::Editor), user(Some("vic"), Role::Viewer), user(None, Role::Admin), user(None, Role::Editor));
+        assert!(Reach::of(&admin).sees(None) && Reach::of(&admin).sees(Some("alice")));
+        assert!(Reach::of(&alice).sees(Some("alice")) && !Reach::of(&alice).sees(Some("bob")) && !Reach::of(&alice).sees(None));
+        assert!(Reach::of(&viewer).sees(Some("vic")));
+        assert!(!Reach::of(&nobody).sees(None) && Reach::of(&nobody).maker().is_err(), "no user id owns nothing and makes nothing");
+        assert_eq!(Reach::of(&alice).maker().unwrap(), Some("alice".into()));
+        assert_eq!(Reach::of(&admin).maker().unwrap(), None, "what administrators make is the administrators'");
     }
 
     #[test]

@@ -415,6 +415,11 @@ pub struct Data {
     /// whole; left out while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_keys: Option<crate::edge::access::keys::AccessKeys>,
+    /// What users' accounts may have of the Workers platform, and the CPU
+    /// limits of invocations (crate::workers::quota), newest wins as a
+    /// whole; left out while unset (the defaults apply).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_limits: Option<crate::workers::quota::WorkerLimits>,
     /// Tunnels to private networks (crate::tunnel), with the digests of
     /// their secrets; left out while empty, like the widgets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -573,6 +578,8 @@ pub struct Snapshot {
     /// The vulnerability patches, compiled (crate::vulnpatch::matcher);
     /// `None` when they are off for the account or there are no rules.
     pub vuln_patches: Option<Arc<crate::vulnpatch::matcher::Compiled>>,
+    /// The Workers limits in effect (crate::workers::quota).
+    pub worker_limits: crate::workers::quota::WorkerLimits,
 }
 
 /// Enabled rules of one zone, compiled, sorted by `key`. `$name` in an
@@ -741,6 +748,7 @@ impl Snapshot {
                 data.vuln_configs.iter().find(|c| c.id == crate::vulnpatch::CONFIG_ID),
                 data.vuln_rule_sets.iter().find(|v| v.id == crate::vulnpatch::SET_ID),
             ),
+            worker_limits: crate::workers::quota::current(data),
         }
     }
 
@@ -970,6 +978,9 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     if let Some(k) = &mut d.access_keys {
         bump(&mut k.sync);
     }
+    if let Some(l) = &mut d.worker_limits {
+        bump(&mut l.sync);
+    }
     macro_rules! bump_items {
         ($($field:ident),* $(,)?) => {
             $(for x in &mut d.$field { bump(&mut x.meta.sync); })*
@@ -1173,6 +1184,8 @@ struct ConfigDeltaPayload {
     access_settings: Option<crate::edge::access::keys::AccessSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     access_keys: Option<crate::edge::access::keys::AccessKeys>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_limits: Option<crate::workers::quota::WorkerLimits>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     vuln_configs: Vec<crate::vulnpatch::VulnConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1566,6 +1579,26 @@ impl Store {
             l.sync = stamp_next(d, clock, node, false);
             d.acme_lease = Some(l);
             Ok(())
+        })
+        .await
+    }
+
+    /// The Workers limits in effect (crate::workers::quota).
+    pub fn worker_limits(&self) -> crate::workers::quota::WorkerLimits {
+        crate::workers::quota::current(&self.data.lock().unwrap())
+    }
+
+    /// Replace the Workers limits with what `update` makes of those in effect.
+    pub async fn set_worker_limits_async<F>(&self, update: F) -> Result<crate::workers::quota::WorkerLimits, StoreError>
+    where
+        F: FnOnce(&crate::workers::quota::WorkerLimits) -> Result<crate::workers::quota::WorkerLimits, StoreError> + Send + 'static,
+    {
+        self.mutate_async(move |d, clock, node| {
+            let mut l = update(&crate::workers::quota::current(d))?;
+            l.modified_on = now();
+            l.sync = stamp_next(d, clock, node, false);
+            d.worker_limits = Some(l.clone());
+            Ok(l)
         })
         .await
     }
@@ -2197,25 +2230,13 @@ impl Store {
     }
 
     /// Create or update a script; `None` leaves that part unchanged.
-    pub fn put_worker(
-        &self,
-        name: &str,
-        script: Option<String>,
-        vars: Option<BTreeMap<String, String>>,
-    ) -> Result<WorkerScript, StoreError> {
+    pub fn put_worker(&self, name: &str, script: Option<String>, vars: Option<BTreeMap<String, String>>) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
-        self.mutate(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None, None, None))
+        self.mutate(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, None, &name_owned, WorkerChange { script, vars, ..Default::default() }))
     }
 
-    pub async fn put_worker_async(
-        &self,
-        name: &str,
-        script: Option<String>,
-        vars: Option<BTreeMap<String, String>>,
-    ) -> Result<WorkerScript, StoreError> {
-        let name_owned = name.to_string();
-        self.mutate_async(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None, None, None))
-            .await
+    pub async fn put_worker_async(&self, name: &str, script: Option<String>, vars: Option<BTreeMap<String, String>>) -> Result<WorkerScript, StoreError> {
+        self.change_worker_async(None, name, WorkerChange { script, vars, ..Default::default() }).await
     }
 
     pub async fn patch_worker_bindings_async(
@@ -2228,22 +2249,29 @@ impl Store {
         analytics_engine_bindings: Option<BTreeMap<String, String>>,
         crons: Option<Vec<String>>,
     ) -> Result<WorkerScript, StoreError> {
+        self.change_worker_async(None, name, WorkerChange { script: None, vars, kv_bindings, d1_bindings, hyperdrive_bindings, analytics_engine_bindings, crons }).await
+    }
+
+    /// Create or change a script as `actor` (see `apply_put_worker`: `None`
+    /// for an administrator, `Some(user id)` for a user).
+    pub async fn change_worker_async(&self, actor: Option<String>, name: &str, change: WorkerChange) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
-        self.mutate_async(move |d, clock, sync_node| {
-            apply_put_worker(d, clock, sync_node, &name_owned, None, vars, kv_bindings, d1_bindings, hyperdrive_bindings, analytics_engine_bindings, crons)
-        })
-        .await
+        self.mutate_async(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, actor.as_deref(), &name_owned, change)).await
     }
 
     pub fn delete_worker(&self, name: &str) -> Result<(), StoreError> {
         let name_owned = name.to_string();
-        self.mutate(move |d, clock, sync_node| apply_delete_worker(d, clock, sync_node, &name_owned))
+        self.mutate(move |d, clock, sync_node| apply_delete_worker(d, clock, sync_node, None, &name_owned))
     }
 
     pub async fn delete_worker_async(&self, name: &str) -> Result<(), StoreError> {
+        self.delete_worker_as_async(None, name).await
+    }
+
+    /// Delete a script as `actor`: a user's own only.
+    pub async fn delete_worker_as_async(&self, actor: Option<String>, name: &str) -> Result<(), StoreError> {
         let name_owned = name.to_string();
-        self.mutate_async(move |d, clock, sync_node| apply_delete_worker(d, clock, sync_node, &name_owned))
-            .await
+        self.mutate_async(move |d, clock, sync_node| apply_delete_worker(d, clock, sync_node, actor.as_deref(), &name_owned)).await
     }
 
     // ---- zones ----
@@ -3147,80 +3175,95 @@ fn apply_update_settings(
     Ok(z.clone())
 }
 
-fn apply_put_worker(
-    d: &mut Data,
-    clock: &HlcClock,
-    sync_node: &str,
-    name: &str,
-    script: Option<String>,
-    vars: Option<BTreeMap<String, String>>,
-    kv_bindings: Option<BTreeMap<String, String>>,
-    d1_bindings: Option<BTreeMap<String, String>>,
-    hyperdrive_bindings: Option<BTreeMap<String, String>>,
-    analytics_engine_bindings: Option<BTreeMap<String, String>>,
-    crons: Option<Vec<String>>,
-) -> Result<WorkerScript, StoreError> {
+/// What a write changes of a script: each part that is `Some` replaces
+/// the script's own, the rest stays as it is.
+#[derive(Default)]
+pub struct WorkerChange {
+    pub script: Option<String>,
+    pub vars: Option<BTreeMap<String, String>>,
+    pub kv_bindings: Option<BTreeMap<String, String>>,
+    pub d1_bindings: Option<BTreeMap<String, String>>,
+    pub hyperdrive_bindings: Option<BTreeMap<String, String>>,
+    pub analytics_engine_bindings: Option<BTreeMap<String, String>>,
+    pub crons: Option<Vec<String>>,
+}
+
+/// Create or change a script. `actor`: `None` for an administrator, who
+/// changes anybody's script and whose new ones are the administrators';
+/// `Some(user id)` for a user, who changes only their own (another
+/// account's is not there for them, except that its name is taken), whose
+/// new ones are theirs, and whose account stays within its quotas
+/// (crate::workers::quota).
+fn apply_put_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, actor: Option<&str>, name: &str, c: WorkerChange) -> Result<WorkerScript, StoreError> {
     let valid_name = !name.is_empty()
         && name.len() <= 63
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
     if !valid_name {
         return invalid("script names may contain a-z, 0-9, '-' and '_' (max 63 characters)");
     }
-    if script.as_ref().is_some_and(|s| s.len() > 1024 * 1024) {
+    if c.script.as_ref().is_some_and(|s| s.len() > 1024 * 1024) {
         return invalid("script exceeds 1 MiB");
     }
     let ts = now();
-    if let Some(pos) = d.workers.iter().position(|w| w.name == name) {
-        let sync = stamp_next(d, clock, sync_node, false);
-        d.tombstones.workers.remove(name);
-        let w = &mut d.workers[pos];
-        if let Some(s) = script {
-            w.script = s;
+    let pos = d.workers.iter().position(|w| w.name == name);
+    let mut w = match pos {
+        Some(pos) => {
+            let w = &d.workers[pos];
+            if actor.is_some() && w.owner.as_deref() != actor {
+                // the name is taken all the same: an upload says so, anything else does not find it
+                return match c.script {
+                    Some(_) => Err(StoreError::Conflict(format!("the script name '{name}' is taken: choose another"))),
+                    None => Err(StoreError::NotFound),
+                };
+            }
+            w.clone()
         }
-        if let Some(v) = vars {
-            w.vars = v;
-        }
-        if let Some(kv) = kv_bindings {
-            w.kv_bindings = kv;
-        }
-        if let Some(d1) = d1_bindings {
-            w.d1_bindings = d1;
-        }
-        if let Some(hd) = hyperdrive_bindings {
-            w.hyperdrive_bindings = hd;
-        }
-        if let Some(ae) = analytics_engine_bindings {
-            w.analytics_engine_bindings = ae;
-        }
-        if let Some(c) = crons {
-            w.crons = c;
-        }
-        w.modified_on = ts;
-        w.sync = sync;
-        return Ok(w.clone());
-    }
-    let script = script.ok_or(StoreError::NotFound)?;
-    let sync = stamp_next(d, clock, sync_node, false);
-    d.tombstones.workers.remove(name);
-    let w = WorkerScript {
-        name: name.to_string(),
-        script,
-        vars: vars.unwrap_or_default(),
-        kv_bindings: kv_bindings.unwrap_or_default(),
-        d1_bindings: d1_bindings.unwrap_or_default(),
-        hyperdrive_bindings: hyperdrive_bindings.unwrap_or_default(),
-        analytics_engine_bindings: analytics_engine_bindings.unwrap_or_default(),
-        crons: crons.unwrap_or_default(),
-        workflow_bindings: BTreeMap::new(),
-        created_on: ts.clone(),
-        modified_on: ts,
-        sync,
+        None => WorkerScript {
+            owner: actor.map(str::to_string),
+            name: name.to_string(),
+            script: c.script.clone().ok_or(StoreError::NotFound)?,
+            created_on: ts.clone(),
+            ..Default::default()
+        },
     };
-    d.workers.push(w.clone());
+    if let Some(s) = c.script {
+        w.script = s;
+    }
+    if let Some(v) = c.vars {
+        w.vars = v;
+    }
+    if let Some(kv) = c.kv_bindings {
+        w.kv_bindings = kv;
+    }
+    if let Some(d1) = c.d1_bindings {
+        w.d1_bindings = d1;
+    }
+    if let Some(hd) = c.hyperdrive_bindings {
+        w.hyperdrive_bindings = hd;
+    }
+    if let Some(ae) = c.analytics_engine_bindings {
+        w.analytics_engine_bindings = ae;
+    }
+    if let Some(crons) = c.crons {
+        w.crons = crons;
+    }
+    if let Some(me) = actor {
+        crate::workers::quota::check_script(d, me, &w)?;
+    }
+    w.modified_on = ts;
+    w.sync = stamp_next(d, clock, sync_node, false);
+    d.tombstones.workers.remove(name);
+    match pos {
+        Some(pos) => d.workers[pos] = w.clone(),
+        None => d.workers.push(w.clone()),
+    }
     Ok(w)
 }
 
-fn apply_delete_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, name: &str) -> Result<(), StoreError> {
+fn apply_delete_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, actor: Option<&str>, name: &str) -> Result<(), StoreError> {
+    if actor.is_some() && d.workers.iter().any(|w| w.name == name && w.owner.as_deref() != actor) {
+        return Err(StoreError::NotFound);
+    }
     if d.worker_routes.iter().any(|r| r.script.as_deref() == Some(name)) {
         return Err(StoreError::Conflict("script is still referenced by a route".into()));
     }
@@ -3585,6 +3628,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         access_apps: d.access_apps.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
         access_settings: d.access_settings.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         access_keys: d.access_keys.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
+        worker_limits: d.worker_limits.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         vuln_configs: d.vuln_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         vuln_rule_sets: d.vuln_rule_sets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
@@ -3904,6 +3948,16 @@ fn merge_delta_data(
             rev = rev.saturating_add(1);
             k.sync.local_rev = rev;
             d.access_keys = Some(k);
+            changed = true;
+        }
+    }
+    // The Workers limits, newest-wins as a whole.
+    if let Some(mut l) = payload.worker_limits {
+        observe_meta(clock, &mut l.sync, now_ms);
+        if d.worker_limits.as_ref().is_none_or(|cur| l.sync.wins_over(&cur.sync)) {
+            rev = rev.saturating_add(1);
+            l.sync.local_rev = rev;
+            d.worker_limits = Some(l);
             changed = true;
         }
     }

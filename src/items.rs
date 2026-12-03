@@ -812,11 +812,18 @@ impl Item for SpectrumApp {
 
 // ------------------------------------------------------------ workers ----
 
-/// A script (global, like Cloudflare's account-level scripts).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A script (its name is unique across the fleet, like Cloudflare's
+/// account-level scripts).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkerScript {
     pub name: String,
     pub script: String,
+    /// Whose script it is (crate::tenancy::Reach): `None`, the
+    /// administrators' (every script from before owners existed);
+    /// `Some(user id)`, that user's. Left out while `None`, so the
+    /// configuration version stays the one older nodes compute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// Plain-text bindings exposed to the script as `env`.
     #[serde(default)]
     pub vars: BTreeMap<String, String>,

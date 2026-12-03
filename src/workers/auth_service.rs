@@ -140,6 +140,7 @@ impl AuthService {
             return None;
         }
         Some(WorkerScript {
+            owner: None,
             name: SCRIPT_NAME.to_string(),
             script: SOURCE.to_string(),
             vars: self.env(),
@@ -438,19 +439,21 @@ pub fn trial_update(d: &Data, u: &Update) -> Result<(), StoreError> {
 
 /// The reserved storage: the ids the settings name if both are still there,
 /// else a namespace and a database titled [`STORAGE_TITLE`] that no script
-/// is bound to (left from earlier settings), else new ones.
+/// is bound to (left from earlier settings), else new ones. Only the
+/// administrators' storage is ever taken: a user may well call theirs
+/// [`STORAGE_TITLE`], and must not have it become the service's.
 pub fn ensure_storage(kv: &KvStore, d1: &D1Store, cur: Option<&AuthService>, workers: &[WorkerScript]) -> Result<(String, String), StoreError> {
     let bound = |id: &str| workers.iter().any(|w| w.kv_bindings.values().chain(w.d1_bindings.values()).any(|b| b == id));
-    let kv_id = match cur.map(|s| s.kv_namespace_id.as_str()).filter(|id| !id.is_empty() && kv.get_namespace(id).is_some()) {
+    let kv_id = match cur.map(|s| s.kv_namespace_id.as_str()).filter(|id| !id.is_empty() && kv.get_namespace(id).is_some_and(|n| n.owner.is_none())) {
         Some(id) => id.to_string(),
-        None => match kv.list_namespaces().into_iter().find(|n| n.title == STORAGE_TITLE && !bound(&n.id)) {
+        None => match kv.list_namespaces().into_iter().find(|n| n.title == STORAGE_TITLE && n.owner.is_none() && !bound(&n.id)) {
             Some(n) => n.id,
             None => kv.create_namespace(STORAGE_TITLE).map_err(StoreError::Conflict)?.id,
         },
     };
-    let db_id = match cur.map(|s| s.d1_database_id.as_str()).filter(|id| !id.is_empty() && d1.get_database(id).is_some()) {
+    let db_id = match cur.map(|s| s.d1_database_id.as_str()).filter(|id| !id.is_empty() && d1.get_database(id).is_some_and(|db| db.owner.is_none())) {
         Some(id) => id.to_string(),
-        None => match d1.list_databases().into_iter().find(|db| db.name == STORAGE_TITLE && !bound(&db.id)) {
+        None => match d1.list_databases().into_iter().find(|db| db.name == STORAGE_TITLE && db.owner.is_none() && !bound(&db.id)) {
             Some(db) => db.id,
             None => d1.create_database(STORAGE_TITLE).map_err(StoreError::Conflict)?.id,
         },
