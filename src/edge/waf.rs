@@ -605,9 +605,16 @@ impl Waf {
         // 4b. managed ruleset
         let mode = zone.zone.settings.waf.as_str();
         if mode != "off" {
-            if let Some(hit) = super::wafscore::check(info, body, &zone.zone.settings) {
+            let recent = info.ip.map(super::wafscore::recent).unwrap_or(0);
+            if let Some(hit) = super::wafscore::check_with(info, body, &zone.zone.settings, recent) {
                 let mut event = Self::event(zone, info, ray, "managed", (&hit.rule, &hit.description), mode);
                 event.weak = !hit.confident;
+                // what this address tried weighs on its next requests (see
+                // super::wafscore); a zone only logging lends no weight, as
+                // its hits do not count for the automatic firewall either
+                if let (Some(ip), true) = (info.ip, hit.confident && mode == "block") {
+                    super::wafscore::remember(ip, hit.score);
+                }
                 self.record(event);
                 if mode == "block" {
                     return Verdict::Block { rule_id: hit.rule };

@@ -2,37 +2,65 @@
 //! `waf` setting.
 //!
 //! A request is taken apart into fields, each with the part it came from:
-//! the path, every query argument, the headers, and the body as its
-//! `Content-Type` says (form fields, multipart parts, the strings of a JSON
-//! document, or plain text). Each field is looked at alone. A signature that
-//! matches it adds its points to the field (one signature per rule, the
-//! strongest), signatures of several rules in one field add up, and a field
-//! where they only show after a second round of URL decoding counts half as
-//! much again (in prose, or in the body of an API call, the strongest rule
-//! alone counts). The field's points are then weighed by where it is:
+//! the path, every query argument, the headers (each cookie on its own), and
+//! the body as what it is (form fields, multipart parts, the strings of a
+//! JSON document, or plain text). Each field is read by detectors that
+//! understand the language of an attack, not only by patterns:
 //!
-//! - the path, query arguments, headers and form fields count in full: that
-//!   is where injections go;
-//! - a JSON string or a text body that reads as prose (64 bytes or more and a
-//!   line break, ten words or over 256 bytes: a prompt, a message, a file)
-//!   counts a quarter, and a multi-line form field half;
-//! - with `waf_relax_authenticated` (the default), the body of a request that
-//!   carries API credentials (`Authorization`, `x-api-key`, `x-goog-api-key`,
-//!   `api-key`) counts a quarter again, unless it is a form: an API behind
-//!   keys gets prompts, code and shell commands in its bodies all day. The
-//!   URI and headers of such requests are looked at as of any other.
+//! - SQL is cut into tokens three ways (bare, inside '…', inside "…"), and
+//!   what an injection needs is looked for: a quote that ends the string and
+//!   goes on as SQL, `UNION SELECT`, a second statement, a tautology, timing
+//!   and file functions (sql.rs);
+//! - HTML is taken apart into tags and attributes after entities are undone,
+//!   and what runs script is looked for (xss.rs);
+//! - shell commands are looked for where a value starts a new command, with
+//!   quoting tricks undone (shell.rs);
+//! - paths are resolved to see how far up they climb and where to; URLs by
+//!   the address they point at however it is written; templates, XML
+//!   entities, and the oddities of the request itself (signals.rs);
+//! - and a few signatures by regular expression (sensitive files, scanners,
+//!   Log4Shell, Shellshock).
 //!
-//! The request's score is that of its worst field, not their sum, so a long
-//! conversation that mentions many commands scores no more than its worst
-//! line. It is blocked (or logged) when the score reaches the zone's
-//! `waf_sensitivity`: `high` 5, `medium` 10 (the default), `low` 20. A
-//! signature is worth 20 (certain: a payload nobody sends by accident), 10
-//! (strong) or 5 (weak), so on `medium` one strong signature in a query
-//! argument is enough, on `low` only a certain one is.
+//! Each finding is worth 20 (certain: nobody sends it by accident), 10
+//! (strong) or 5 (weak). In one field, findings of one rule count once (the
+//! strongest), several rules add up, findings that show only after a second
+//! round of URL decoding count half as much again, and so do findings that
+//! fit the argument's name (`cmd=` and command injection, `file=` and path
+//! traversal, `url=` and request forgery). The field's points are then
+//! weighed by what the field is:
 //!
-//! The rule ids are those of the old regex ruleset (`100001` SQL injection to
-//! `100007` Log4Shell), so events and skip rules that name them still mean the
-//! same. `waf_exceptions` leave rules out for some hosts, paths and parts.
+//! - the path, query arguments, headers and form fields count in full;
+//! - prose or code (64 bytes or more and a line break, ten words or over 256
+//!   bytes: a prompt, a message, a file) counts a quarter, a multi-line form
+//!   field half, the content of an uploaded file a quarter;
+//! - the strings of an AI conversation (a JSON body shaped like a call to a
+//!   model: `messages`, `contents`, `input` or `prompt` with `model`,
+//!   `max_tokens` and the like, or an MCP `tools/call`) count a quarter
+//!   whatever their length: prompts, tool calls and their output are full of
+//!   commands, SQL and markup;
+//! - with `waf_relax_authenticated` (off by default), the JSON or text body
+//!   of a request with credentials that look real (a token of 20 characters
+//!   or more, or a Basic user and password) counts a quarter again.
+//!
+//! The request's score is that of its worst field, not their sum, plus up to
+//! 10 for the request as a whole when that field counts at least half:
+//! findings in three arguments or more (+5), a client address that is a
+//! known abuser (`threat` 80: +5, 60: +3), and the attacks this node saw from
+//! the address in the last minutes (+5 a certain one, at most +10). It is
+//! blocked (or logged) at the zone's `waf_sensitivity`: `high` 5, `medium` 10
+//! (the default), `low` 20.
+//!
+//! The rule ids of the old regex ruleset stay (`100001` SQL injection to
+//! `100007` Log4Shell), and `100008` (request forgery) to `100011` (protocol
+//! anomaly) are new. `waf_exceptions` leave rules out for some hosts, paths
+//! and parts.
+
+mod shell;
+mod signals;
+mod sql;
+mod xss;
+#[cfg(test)]
+mod corpus;
 
 use crate::expr::{url_decode, ReqInfo};
 use crate::items::Settings;
@@ -40,15 +68,18 @@ use crate::store::StoreError;
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 
-/// A signature nobody sends by accident.
+/// A finding nobody sends by accident.
 const CERTAIN: u32 = 20;
 const STRONG: u32 = 10;
 const WEAK: u32 = 5;
 
 /// The managed rules: id and description.
-pub const RULES: [(&str, &str); 7] = [
+pub const RULES: [(&str, &str); 11] = [
     ("100001", "SQL injection"),
     ("100002", "Cross-site scripting"),
     ("100003", "Path traversal / file inclusion"),
@@ -56,6 +87,10 @@ pub const RULES: [(&str, &str); 7] = [
     ("100005", "Sensitive file probe"),
     ("100006", "Vulnerability scanner"),
     ("100007", "Log4Shell / JNDI injection"),
+    ("100008", "Server-side request forgery"),
+    ("100009", "Template injection"),
+    ("100010", "XML external entity"),
+    ("100011", "Protocol anomaly"),
 ];
 
 /// The values of `waf_sensitivity`, and the score each blocks at.
@@ -65,6 +100,8 @@ pub const PARTS: [&str; 3] = ["uri", "headers", "body"];
 pub const MAX_EXCEPTIONS: usize = 64;
 /// Fields looked at in one request at most (the rest is not).
 const MAX_FIELDS: usize = 100_000;
+/// Bytes of one field the detectors read (the signatures read it all).
+const DETECT_BYTES: usize = 256 * 1024;
 
 pub fn threshold(sensitivity: &str) -> u32 {
     match sensitivity {
@@ -76,6 +113,14 @@ pub fn threshold(sensitivity: &str) -> u32 {
 
 fn description(rule: &str) -> &'static str {
     RULES.iter().find(|(id, _)| *id == rule).map(|(_, d)| *d).unwrap_or("Managed rule")
+}
+
+/// What a detector found in a field.
+#[derive(Debug, Clone)]
+struct Finding {
+    rule: &'static str,
+    points: u32,
+    why: String,
 }
 
 // ------------------------------------------------------------- fields ----
@@ -126,16 +171,67 @@ struct Field<'a> {
     weight: u32,
     /// Look at the value URL-decoded once more as well.
     decode: bool,
+    /// An argument, not prose: a line break in it starts a command.
+    short: bool,
+    /// Why the weight is what it is.
+    context: Vec<&'static str>,
 }
 
-/// Prose: a prompt, a message, a document, rather than an argument.
+impl<'a> Field<'a> {
+    fn new(part: Part, name: Cow<'a, str>, value: Cow<'a, str>, decode: bool) -> Self {
+        let short = !prose(&value);
+        Field { part, name, value, weight: 100, decode, short, context: Vec::new() }
+    }
+    fn weigh(mut self, weight: u32, why: &'static str) -> Self {
+        if weight < self.weight {
+            self.weight = weight;
+            self.context.push(why);
+        }
+        self
+    }
+}
+
+/// A model conversation counts a fifth: one certain finding scores 4,
+/// under every threshold, so it is shown in the breakdown and blocks only
+/// with the rest of the request.
+const TALK_WEIGHT: u32 = 20;
+const TALK: &str = "an AI conversation: a fifth";
+
+/// Prose: a prompt, a message, a document, code, rather than an argument.
 fn prose(s: &str) -> bool {
     s.len() >= 64 && (s.contains('\n') || s.len() > 256 || s.split_whitespace().nth(9).is_some())
 }
 
-/// The request carries API credentials.
-fn authenticated(info: &ReqInfo) -> bool {
-    ["authorization", "x-api-key", "x-goog-api-key", "api-key"].iter().any(|h| !info.header(h).trim().is_empty())
+/// A token that looks like a key rather than a word someone typed: 20
+/// characters or more of a token's alphabet, a dozen of them different.
+fn token_like(t: &str) -> bool {
+    let t = t.trim();
+    if !(20..=8192).contains(&t.len()) || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~+/=:".contains(&b)) {
+        return false;
+    }
+    let mut seen = [false; 128];
+    t.bytes().for_each(|b| seen[b as usize] = true);
+    seen.iter().filter(|x| **x).count() >= 12
+}
+
+/// The request carries credentials that look real: forging one takes more
+/// than `Authorization: x`, though no more than making one up.
+fn credentials(info: &ReqInfo) -> bool {
+    use base64::Engine;
+    if ["x-api-key", "x-goog-api-key", "api-key"].iter().any(|h| token_like(info.header(h))) {
+        return true;
+    }
+    let auth = info.header("authorization").trim();
+    let (scheme, rest) = auth.split_once(' ').unwrap_or(("", auth));
+    match scheme.to_ascii_lowercase().as_str() {
+        "basic" => base64::engine::general_purpose::STANDARD
+            .decode(rest.trim())
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| s.split_once(':').map(|(u, p)| !u.is_empty() && p.len() >= 6))
+            .unwrap_or(false),
+        _ => token_like(rest),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -182,16 +278,38 @@ fn pairs(s: &str) -> impl Iterator<Item = (String, String)> + '_ {
     })
 }
 
-/// The strings of a JSON text, keys and values, each with the key it is
-/// under. Lenient: a body cut short (only its start was read), or several
-/// documents one after another, give what they hold.
-fn json_strings(text: &str) -> Vec<(String, String)> {
+/// A string of a JSON text.
+#[derive(Debug, PartialEq)]
+struct JsonString {
+    /// The key it is under; empty for a key itself.
+    key: String,
+    /// The key of the top-level object it is under; for a top-level key, itself.
+    top: String,
+    value: String,
+}
+
+/// The strings of a JSON text, keys and values. Lenient: a body cut short
+/// (only its start was read), or several documents one after another, give
+/// what they hold.
+fn json_strings(text: &str) -> Vec<JsonString> {
     let mut out = Vec::new();
     let b = text.as_bytes();
     let mut i = 0;
     let mut key = String::new();
+    let mut top = String::new();
+    let mut depth = 0usize;
     while i < b.len() && out.len() < MAX_FIELDS {
         if b[i] != b'"' {
+            match b[i] {
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        top.clear();
+                    }
+                }
+                _ => {}
+            }
             i += 1;
             continue;
         }
@@ -238,13 +356,119 @@ fn json_strings(text: &str) -> Vec<(String, String)> {
             j += 1;
         }
         if b.get(j) == Some(&b':') {
+            if depth == 1 {
+                top = s.clone();
+            }
             key = s.clone();
-            out.push((String::new(), s));
+            out.push(JsonString { key: String::new(), top: top.clone(), value: s });
         } else {
-            out.push((key.clone(), s));
+            out.push(JsonString { key: key.clone(), top: top.clone(), value: s });
         }
     }
     out
+}
+
+/// The top-level keys whose strings are an AI conversation, when the body is
+/// shaped like a call to a model or an MCP tool call.
+fn conversation(strings: &[JsonString], path: &str) -> Option<&'static [&'static str]> {
+    const TALK: &[&str] = &["messages", "contents", "input", "prompt", "system", "instructions", "tools", "functions", "tool_config", "toolConfig", "systemInstruction", "system_instruction", "examples", "context", "documents", "tool_choice", "metadata"];
+    const MCP: &[&str] = &["params"];
+    let keys: Vec<&str> = strings.iter().filter(|s| s.key.is_empty() && s.top == s.value).map(|s| s.value.as_str()).collect();
+    let has = |k: &str| keys.contains(&k);
+    if has("jsonrpc") && strings.iter().any(|s| s.key == "method" && matches!(s.value.as_str(), "tools/call" | "sampling/createMessage" | "prompts/get" | "completion/complete")) {
+        return Some(MCP);
+    }
+    let talk = ["messages", "contents", "input", "prompt"].iter().any(|k| has(k));
+    let model = ["model", "max_tokens", "max_completion_tokens", "max_output_tokens", "generationConfig", "generation_config", "temperature", "stream", "tools", "system", "safetySettings", "top_p", "top_k", "stop_sequences", "response_format", "reasoning", "thinking"].iter().any(|k| has(k));
+    let endpoint = path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent") || ["/chat/completions", "/completions", "/messages", "/responses", "/embeddings", "/generate", "/chat"].iter().any(|e| path.ends_with(e));
+    (talk && (model || endpoint)).then_some(TALK)
+}
+
+/// Headers the detectors read (the signatures read them all).
+const READ_HEADERS: &[&str] = &["user-agent", "referer", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded", "x-original-url", "x-rewrite-url", "origin", "true-client-ip", "x-client-ip", "client-ip"];
+
+fn fields<'a>(info: &'a ReqInfo, body: Option<&'a [u8]>, relax: bool) -> (Vec<Field<'a>>, bool) {
+    let mut out = Vec::new();
+    let mut talk = false;
+    out.push(Field::new(Part::Path, Cow::Borrowed(""), Cow::Owned(url_decode(&info.path.replace('+', "%2B"))), true));
+    for (k, v) in pairs(&info.query).take(MAX_FIELDS) {
+        if !k.is_empty() {
+            out.push(Field::new(Part::Query, Cow::Owned(k.clone()), Cow::Owned(k.clone()), true));
+        }
+        out.push(Field::new(Part::Query, Cow::Owned(k), Cow::Owned(v), true));
+    }
+    for (k, v) in info.headers.iter().take(256) {
+        out.push(Field::new(Part::Header, Cow::Borrowed(k.as_str()), Cow::Borrowed(v.as_str()), false));
+        if k == "cookie" {
+            for c in v.split(';').take(128) {
+                let (n, cv) = c.trim().split_once('=').unwrap_or(("", c.trim()));
+                out.push(Field::new(Part::Header, Cow::Owned(format!("cookie {n}")), Cow::Owned(url_decode(cv)), false));
+            }
+        }
+    }
+    let Some(body) = body.filter(|b| !b.is_empty()) else { return (out, talk) };
+    let content_type = info.header("content-type");
+    let kind = body_kind(content_type, body);
+    if kind == BodyKind::Skip {
+        return (out, talk);
+    }
+    let text = String::from_utf8_lossy(body);
+    // the JSON or text body of a call with credentials that look real counts a quarter again
+    let api = relax && matches!(kind, BodyKind::Json | BodyKind::Text) && credentials(info);
+    let keyed = |f: Field<'a>| if api { let w = f.weight / 4; f.weigh(w, "API credentials: a quarter of that") } else { f };
+    let prosy = |f: Field<'a>, w: u32, why: &'static str| if f.short { f } else { f.weigh(w, why) };
+    match kind {
+        BodyKind::Form => {
+            for (k, v) in pairs(&text).take(MAX_FIELDS) {
+                if !k.is_empty() {
+                    out.push(Field::new(Part::Form, Cow::Owned(k.clone()), Cow::Owned(k.clone()), true));
+                }
+                let multi = v.contains('\n');
+                let f = Field::new(Part::Form, Cow::Owned(k), Cow::Owned(v), true);
+                out.push(if multi { prosy(f, 50, "a multi-line form field: half") } else { f });
+            }
+        }
+        BodyKind::Multipart => {
+            let parts = multipart(content_type, &text);
+            if parts.is_empty() {
+                // no parts by its boundary: the whole body as text
+                let f = Field::new(Part::Text, Cow::Borrowed(""), Cow::Owned(text.to_string()), false);
+                out.push(prosy(f, 25, "prose or code: a quarter"));
+            }
+            for (name, file, content) in parts {
+                if !file.is_empty() {
+                    out.push(Field::new(Part::Form, Cow::Owned(name.clone()), Cow::Owned(file), false));
+                    out.push(Field::new(Part::Text, Cow::Owned(name), Cow::Owned(content.to_string()), false).weigh(25, "an uploaded file: a quarter"));
+                } else {
+                    let multi = content.contains('\n');
+                    let f = Field::new(Part::Form, Cow::Owned(name), Cow::Owned(content.to_string()), false);
+                    out.push(if multi { prosy(f, 50, "a multi-line form field: half") } else { f });
+                }
+            }
+        }
+        BodyKind::Json => {
+            let strings = json_strings(&text);
+            let tops = conversation(&strings, &info.path);
+            talk = tops.is_some();
+            for s in strings {
+                let in_talk = !s.key.is_empty() && tops.is_some_and(|t| t.contains(&s.top.as_str()));
+                let decode = s.value.contains('%');
+                let mut f = Field::new(Part::Json, Cow::Owned(s.key), Cow::Owned(s.value), decode);
+                f = prosy(f, 25, "prose or code: a quarter");
+                if in_talk {
+                    f = f.weigh(TALK_WEIGHT, TALK);
+                }
+                out.push(keyed(f));
+            }
+        }
+        BodyKind::Text => {
+            let decode = !body.contains(&b'\n');
+            let f = Field::new(Part::Text, Cow::Borrowed(""), Cow::Owned(text.into_owned()), decode);
+            out.push(keyed(prosy(f, 25, "prose or code: a quarter")));
+        }
+        BodyKind::Skip => {}
+    }
+    (out, talk)
 }
 
 /// The parts of a multipart body: (field name, file name, content).
@@ -267,70 +491,20 @@ fn multipart<'a>(content_type: &str, text: &'a str) -> Vec<(String, String, &'a 
     out
 }
 
-fn fields<'a>(info: &'a ReqInfo, body: Option<&'a [u8]>, relax: bool) -> Vec<Field<'a>> {
-    let mut out = Vec::new();
-    let full = |part, name, value, decode| Field { part, name, value, weight: 100, decode };
-    out.push(full(Part::Path, Cow::Borrowed(""), Cow::Owned(url_decode(&info.path.replace('+', "%2B"))), true));
-    for (k, v) in pairs(&info.query).take(MAX_FIELDS) {
-        if !k.is_empty() {
-            out.push(full(Part::Query, Cow::Owned(k.clone()), Cow::Owned(k.clone()), true));
-        }
-        out.push(full(Part::Query, Cow::Owned(k), Cow::Owned(v), true));
+/// The rules an argument's name makes likelier: `cmd=` a command, `file=` a
+/// path, `url=` a request forgery, `id=` SQL, `template=` a template.
+fn hints(name: &str) -> &'static [&'static str] {
+    let n = name.strip_prefix("cookie ").unwrap_or(name).to_ascii_lowercase();
+    let n = n.rsplit(['.', '[', ']']).find(|s| !s.is_empty()).unwrap_or(&n).trim_start_matches('_');
+    match n {
+        "cmd" | "command" | "exec" | "execute" | "shell" | "run" | "ping" | "ip" | "host" | "hostname" | "daemon" | "proc" | "process" | "cli" => &["100004"],
+        "file" | "filename" | "file_name" | "filepath" | "file_path" | "path" | "page" | "include" | "inc" | "doc" | "document" | "folder" | "dir" | "directory" | "root" | "load" | "read" | "download" | "lang" | "locale" | "conf" | "config" | "log" | "pg" => &["100003"],
+        "template" | "tpl" | "layout" | "view" | "theme" => &["100003", "100009"],
+        "url" | "uri" | "link" | "href" | "src" | "source" | "dest" | "destination" | "callback" | "callback_url" | "webhook" | "webhook_url" | "endpoint" | "proxy" | "feed" | "image_url" | "imageurl" | "avatar_url" | "fetch" | "target" | "site" | "domain" | "u" => &["100008"],
+        "id" | "uid" | "user_id" | "userid" | "pid" | "cat" | "category" | "sort" | "order" | "orderby" | "order_by" | "sortby" | "sort_by" | "column" | "col" | "where" | "filter" | "table" | "limit" | "offset" | "group" | "groupby" | "item" | "product" | "row" => &["100001"],
+        n if n.ends_with("_id") => &["100001"],
+        _ => &[],
     }
-    for (k, v) in info.headers.iter().take(256) {
-        out.push(full(Part::Header, Cow::Borrowed(k.as_str()), Cow::Borrowed(v.as_str()), false));
-    }
-    let Some(body) = body.filter(|b| !b.is_empty()) else { return out };
-    let content_type = info.header("content-type");
-    let kind = body_kind(content_type, body);
-    if kind == BodyKind::Skip {
-        return out;
-    }
-    let text = String::from_utf8_lossy(body);
-    // the body of an API call with credentials counts a quarter, unless it is a form
-    let api = relax && matches!(kind, BodyKind::Json | BodyKind::Text) && authenticated(info);
-    let scale = |w: u32| if api { w / 4 } else { w };
-    match kind {
-        BodyKind::Form => {
-            for (k, v) in pairs(&text).take(MAX_FIELDS) {
-                if !k.is_empty() {
-                    out.push(Field { part: Part::Form, name: Cow::Owned(k.clone()), value: Cow::Owned(k.clone()), weight: 100, decode: true });
-                }
-                let weight = if v.contains('\n') && prose(&v) { 50 } else { 100 };
-                out.push(Field { part: Part::Form, name: Cow::Owned(k), value: Cow::Owned(v), weight, decode: true });
-            }
-        }
-        BodyKind::Multipart => {
-            let parts = multipart(content_type, &text);
-            if parts.is_empty() {
-                // no parts by its boundary: the whole body as text
-                let weight = if prose(&text) { 25 } else { 100 };
-                out.push(Field { part: Part::Text, name: Cow::Borrowed(""), value: Cow::Owned(text.to_string()), weight, decode: false });
-            }
-            for (name, file, content) in parts {
-                if !file.is_empty() {
-                    out.push(Field { part: Part::Form, name: Cow::Owned(name.clone()), value: Cow::Owned(file), weight: 100, decode: false });
-                    out.push(Field { part: Part::Text, name: Cow::Owned(name), value: Cow::Owned(content.to_string()), weight: 25, decode: false });
-                } else {
-                    let weight = if content.contains('\n') && prose(content) { 50 } else { 100 };
-                    out.push(Field { part: Part::Form, name: Cow::Owned(name), value: Cow::Owned(content.to_string()), weight, decode: false });
-                }
-            }
-        }
-        BodyKind::Json => {
-            for (k, v) in json_strings(&text) {
-                let weight = scale(if prose(&v) { 25 } else { 100 });
-                let decode = v.contains('%');
-                out.push(Field { part: Part::Json, name: Cow::Owned(k), value: Cow::Owned(v), weight, decode });
-            }
-        }
-        BodyKind::Text => {
-            let weight = scale(if prose(&text) { 25 } else { 100 });
-            out.push(Field { part: Part::Text, name: Cow::Borrowed(""), value: Cow::Owned(text.into_owned()), weight, decode: !body.contains(&b'\n') });
-        }
-        BodyKind::Skip => {}
-    }
-    out
 }
 
 // --------------------------------------------------------- signatures ----
@@ -340,61 +514,29 @@ struct Sig {
     points: u32,
     parts: u8,
     pattern: &'static str,
+    why: &'static str,
 }
 
-const CMDS: &str = r"(cat|ls|id|whoami|uname|wget|curl|nc|ncat|bash|sh|zsh|python\d?|perl|powershell|pwsh)";
-
 static SIGS: LazyLock<Vec<Sig>> = LazyLock::new(|| {
-    let s = |rule, points, parts, pattern| Sig { rule, points, parts, pattern };
-    let mut v = vec![
-        // 100001 SQL injection
-        s("100001", CERTAIN, ARGS | PATH, r"\bunion\b(\s+(all|distinct))?(\s|/\*[\s\S]*?\*/)+select\b[\s\S]{1,200}\bfrom\b"),
-        s("100001", CERTAIN, ARGS | PATH, r"\bselect\b[\s\S]{1,100}\bfrom\b[\s\S]{1,60}(information_schema|pg_catalog|sysobjects|mysql\.user)"),
-        s("100001", STRONG, ARGS | PATH, r"\bunion\b(\s+(all|distinct))?(\s|/\*[\s\S]*?\*/)+select\b"),
-        s("100001", WEAK, ARGS | PATH, r"\bunion\b[\s\S]{0,40}\bselect\b"),
-        s("100001", STRONG, ARGS | PATH, r"'\s*(or|and)\s*'?\d+'?\s*=\s*'?\d+"),
-        s("100001", STRONG, ARGS | PATH, r"\b(sleep|benchmark|pg_sleep)\s*\(\s*\d|\bwaitfor\s+delay\b"),
-        s("100001", STRONG, ARGS | PATH, r";\s*(drop|alter|truncate)\s+(table|database)\b"),
-        s("100001", STRONG, ARGS | PATH, r"\bor\s+1\s*=\s*1\b"),
-        s("100001", STRONG, ARGS | PATH, r"'\s*;?\s*(--|#)(\s|$)"),
-        // 100002 cross-site scripting
-        s("100002", CERTAIN, ARGS | PATH, r"<script\b[^>]*>[\s\S]*?<\s*/\s*script\s*>"),
-        s("100002", STRONG, ARGS | PATH, r"<script\b|<\s*/\s*script\s*>|<iframe\b"),
-        s("100002", STRONG, ARGS | PATH, r"<[a-z][\w-]*\b[^>]*\bon[a-z]+\s*=\s*\S"),
-        s("100002", STRONG, ARGS | PATH, r"javascript\s*:[\s\S]{0,40}\b(alert|prompt|confirm|eval|fetch|atob|document\.|window\.|location)"),
-        s("100002", WEAK, ARGS | PATH, r"javascript\s*:\s*\S|\bon(error|load|click|mouseover|focus|toggle)\s*=\s*\S"),
-        // 100003 path traversal / file inclusion
-        s("100003", CERTAIN, ARGS | PATH, r"\.\.[/\\][\s\S]{0,200}\b(etc[/\\](passwd|shadow)|win\.ini|boot\.ini|proc[/\\]self[/\\])"),
-        s("100003", STRONG, ARGS | PATH, r"(\.\.[/\\]){2,}"),
-        s("100003", STRONG, ARGS | PATH, r"/etc/(passwd|shadow)\b|/proc/self/(environ|cmdline|fd|maps|mem)\b|\\windows\\(system32|win\.ini)"),
-        s("100003", STRONG, ARGS | PATH, r"\b(php://(filter|input)|expect://|phar://)"),
-        s("100003", WEAK, ARGS | PATH, r"\.\.[/\\]|/etc/hosts\b|/proc/self/|\bc:\\windows\\|\b(file|zip|glob|data)://"),
-        // 100004 command injection
-        s("100004", CERTAIN, ARGS | PATH, r"/dev/(tcp|udp)/|\b(curl|wget)\b[^\n|]{0,160}\|\s*(ba|z)?sh\b"),
-        s("100004", CERTAIN, ARGS | PATH, r"[;|`&]\s*(cat|curl|wget|nc|bash|sh)\b[^\n]{0,80}(/etc/(passwd|shadow)|\s-e\s+/bin/)"),
-        s("100004", STRONG, ARGS | PATH, r"/bin/(ba|z)?sh\b|\bcmd(\.exe)?\s+/c\b"),
-        s("100004", WEAK, ARGS | PATH, r"\bcmd\.exe\b"),
-    ];
-    // a command after a separator, in a substitution or in backticks
-    for (points, pattern) in [
-        (STRONG, format!(r"[;|]\s*{CMDS}\b(\s|$|[;|`/-])")),
-        (STRONG, format!(r"&&\s*{CMDS}\b(\s|$|[;|`/-])")),
-        (STRONG, format!(r"\$\(\s*{CMDS}\b")),
-        (WEAK, format!(r"`\s*{CMDS}\b[^`]*`")),
-    ] {
-        v.push(Sig { rule: "100004", points, parts: ARGS | PATH, pattern: Box::leak(pattern.into_boxed_str()) });
-    }
-    v.extend([
+    let s = |rule, points, parts, pattern, why| Sig { rule, points, parts, pattern, why };
+    vec![
+        s("100002", STRONG, ARGS | PATH, r"javascript\s*:[\s\S]{0,40}\b(alert|prompt|confirm|eval|fetch|atob|document\.|window\.|location)", "a javascript: URL with code"),
+        s("100003", CERTAIN, ARGS | PATH, r"\.\.[/\\][\s\S]{0,200}\b(etc[/\\](passwd|shadow)|win\.ini|boot\.ini|proc[/\\]self[/\\])", "climbs up to a sensitive file"),
+        s("100003", STRONG, ARGS | PATH, r"/etc/(passwd|shadow)\b|/proc/self/(environ|cmdline|fd|maps|mem)\b|\\windows\\(system32|win\.ini)", "names a sensitive system file"),
+        s("100003", STRONG, ARGS | PATH, r"\b(php://(filter|input)|expect://|phar://)", "a PHP stream wrapper"),
+        s("100003", WEAK, ARGS | PATH, r"/etc/hosts\b|/proc/self/|\bc:\\windows\\|\b(zip|glob|data)://|\bfile:///", "names a system file or a stream"),
+        s("100004", CERTAIN, ARGS | PATH, r"/dev/(tcp|udp)/|\b(curl|wget)\b[^\n|]{0,160}\|\s*(ba|z)?sh\b", "a reverse shell or a download run by a shell"),
+        s("100004", CERTAIN, ANY, r"\(\s*\)\s*\{\s*:?\s*;?\s*\}\s*;", "Shellshock (a function definition in a variable)"),
+        s("100004", WEAK, ARGS | PATH, r"/bin/(ba|z|da)?sh\b|\bcmd(\.exe)?\s+/c\b|\bcmd\.exe\b|\bpowershell(\.exe)?\s+-(enc|e|c|nop|w)\b", "names a shell"),
         // 100005 sensitive file probe
-        s("100005", CERTAIN, PATH, r"/\.env(\.[\w-]+)?$|/\.git/|/\.aws/|/\.ssh/|/id_(rsa|ed25519|ecdsa)\b|/\.htpasswd|/wp-config\.php"),
-        s("100005", STRONG, PATH, r"/\.svn/|/\.hg/|/\.ds_store|/web\.config$|\.(bak|sql|swp)$"),
+        s("100005", CERTAIN, PATH, r"/\.env(\.[\w-]+)?$|/\.git/|/\.aws/|/\.ssh/|/id_(rsa|ed25519|ecdsa)\b|/\.htpasswd|/wp-config\.php", "asks for a secrets file"),
+        s("100005", STRONG, PATH, r"/\.svn/|/\.hg/|/\.ds_store|/web\.config$|\.(bak|sql|swp)$|/phpinfo\.php$|/server-status$|/\.vscode/sftp\.json|/\.docker/config\.json|/actuator/(env|heapdump)$", "asks for a backup, a config or a status page"),
         // 100006 vulnerability scanner
-        s("100006", CERTAIN, HEADER, r"sqlmap|nikto|nessus|acunetix|masscan|zgrab|nuclei|dirbuster|gobuster|wpscan|havij|openvas|w3af"),
+        s("100006", CERTAIN, HEADER, r"sqlmap|nikto|nessus|acunetix|masscan|zgrab|nuclei|dirbuster|gobuster|wpscan|havij|openvas|w3af|ffuf|feroxbuster|dirsearch|wfuzz|commix|xsstrike|arachni|skipfish|jaeles|zmeu|netsparker|appscan|burp\s?suite|qualys|nmap scripting engine|fimap|whatweb|joomscan|droopescan", "a scanner's User-Agent"),
         // 100007 Log4Shell / JNDI injection
-        s("100007", CERTAIN, ANY, r"\$\{\s*jndi\s*:"),
-        s("100007", STRONG, ANY, r"\$\{\s*(\$\{|::-|(lower|upper|env|sys|date|base64)\s*:)"),
-    ]);
-    v
+        s("100007", CERTAIN, ANY, r"\$\{\s*jndi\s*:", "a JNDI lookup"),
+        s("100007", STRONG, ANY, r"\$\{\s*(\$\{|::-|(lower|upper|env|sys|date|base64|main|java|k8s|docker|log4j|spring|web|ctx)\s*:)", "a Log4j lookup"),
+    ]
 });
 
 static SET: LazyLock<RegexSet> = LazyLock::new(|| RegexSet::new(SIGS.iter().map(|s| format!("(?i){}", s.pattern))).expect("managed signatures"));
@@ -402,6 +544,26 @@ static SET: LazyLock<RegexSet> = LazyLock::new(|| RegexSet::new(SIGS.iter().map(
 /// Scanner names only count in the User-Agent.
 fn applies(sig: &Sig, field: &Field) -> bool {
     sig.parts & field.part.bit() != 0 && (sig.rule != "100006" || field.name == "user-agent")
+}
+
+/// What the detectors make of a value.
+fn detect(field: &Field, value: &str, hints: &[&str]) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if field.part == Part::Header && !(READ_HEADERS.contains(&field.name.as_ref()) || field.name.starts_with("cookie ")) {
+        return out;
+    }
+    let value = &value[..value.char_indices().map(|(i, _)| i).find(|&i| i >= DETECT_BYTES).unwrap_or(value.len())];
+    out.extend(sql::detect(value));
+    out.extend(xss::detect(value));
+    out.extend(shell::detect(value, field.short));
+    out.extend(signals::traversal(value));
+    out.extend(signals::templates(value));
+    out.extend(signals::log4j(value));
+    out.extend(signals::ssrf(value, hints.contains(&"100008")));
+    if matches!(field.part, Part::Form | Part::Json | Part::Text) {
+        out.extend(signals::xml(value));
+    }
+    out
 }
 
 // ------------------------------------------------------------ scoring ----
@@ -412,10 +574,15 @@ pub struct FieldScore {
     pub part: Part,
     /// The argument, header or JSON key; empty for the path and a whole body.
     pub name: String,
-    /// The rules that matched, each with its points before weighing.
+    /// The rules found, each with its points before weighing.
     pub rules: Vec<(String, u32)>,
+    /// Why, rule by rule, in the order of `rules`.
+    pub why: Vec<String>,
     /// Percent of the points that count.
     pub weight: u32,
+    /// Why the weight is what it is, and what else changed the points.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<String>,
     pub score: u32,
     /// Rules an exception left out here.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -423,22 +590,28 @@ pub struct FieldScore {
 }
 
 impl FieldScore {
-    /// The rule that gave the most points.
-    pub fn rule(&self) -> &str {
-        self.rules.iter().max_by_key(|(_, p)| *p).map(|(r, _)| r.as_str()).unwrap_or("")
+    fn top(&self) -> Option<(&str, &str)> {
+        let i = (0..self.rules.len()).max_by_key(|&i| (self.rules[i].1, std::cmp::Reverse(i)))?;
+        Some((self.rules[i].0.as_str(), self.why.get(i).map(|w| w.as_str()).unwrap_or("")))
     }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Evaluation {
-    /// The score of the worst field (0: nothing matched).
+    /// The score of the worst field plus `bonus` (0: nothing found).
     pub score: u32,
     /// The score the zone blocks at.
     pub threshold: u32,
     pub sensitivity: String,
-    /// The body was taken as a JSON API call with credentials (see the module docs).
+    /// The body was weighed down as an API call with credentials (see the module docs).
     pub relaxed: bool,
-    /// Fields that matched anything, worst first (at most 20).
+    /// The body was read as an AI conversation.
+    pub conversation: bool,
+    /// Points for the request as a whole (at most 10), and why.
+    pub bonus: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<String>,
+    /// Fields with findings, worst first (at most 20).
     pub fields: Vec<FieldScore>,
 }
 
@@ -453,62 +626,141 @@ impl Evaluation {
 
 /// What the managed ruleset makes of a request (`waf` not looked at).
 pub fn evaluate(info: &ReqInfo, body: Option<&[u8]>, settings: &Settings) -> Evaluation {
+    evaluate_with(info, body, settings, 0)
+}
+
+/// As `evaluate`, with what this node remembers of the client's recent
+/// attacks (`recent`).
+pub fn evaluate_with(info: &ReqInfo, body: Option<&[u8]>, settings: &Settings, recent: u32) -> Evaluation {
     let threshold = threshold(&settings.waf_sensitivity);
-    let mut eval = Evaluation { score: 0, threshold, sensitivity: settings.waf_sensitivity.clone(), relaxed: false, fields: Vec::new() };
+    let mut eval = Evaluation { score: 0, threshold, sensitivity: settings.waf_sensitivity.clone(), relaxed: false, conversation: false, bonus: 0, signals: Vec::new(), fields: Vec::new() };
     let exceptions: Vec<&Exception> = settings.waf_exceptions.iter().filter(|e| e.enabled && e.covers(info)).collect();
     if exceptions.iter().any(|e| e.rules.is_empty() && e.parts.is_empty()) {
         return eval;
     }
     let relax = settings.waf_relax_authenticated;
-    eval.relaxed = relax && authenticated(info) && body.is_some_and(|b| !b.is_empty() && matches!(body_kind(info.header("content-type"), b), BodyKind::Json | BodyKind::Text));
-    for field in fields(info, body, relax) {
+    eval.relaxed = relax && credentials(info) && body.is_some_and(|b| !b.is_empty() && matches!(body_kind(info.header("content-type"), b), BodyKind::Json | BodyKind::Text));
+    let (fields, talk) = fields(info, body, relax);
+    eval.conversation = talk;
+    for field in fields {
         if field.value.is_empty() {
             continue;
         }
-        let once: Vec<usize> = SET.matches(&field.value).into_iter().collect();
-        let again = field.decode && field.value.contains('%');
-        let twice: Vec<usize> = if again { SET.matches(&url_decode(&field.value)).into_iter().collect() } else { Vec::new() };
-        if once.is_empty() && twice.is_empty() {
+        // a tool call's `command` or `path` is what a model asked for, not
+        // what this origin runs
+        let hints = if field.context.contains(&TALK) { &[][..] } else { hints(&field.name) };
+        // findings as the value is, and after one more round of URL decoding
+        let mut found: Vec<(Finding, bool)> = Vec::new();
+        let decoded = (field.decode && field.value.contains('%')).then(|| url_decode(&field.value));
+        for (value, deeper) in std::iter::once((field.value.as_ref(), false)).chain(decoded.as_deref().map(|d| (d, true))) {
+            for i in SET.matches(value).into_iter() {
+                let sig = &SIGS[i];
+                if applies(sig, &field) {
+                    found.push((Finding { rule: sig.rule, points: sig.points, why: sig.why.to_string() }, deeper));
+                }
+            }
+            found.extend(detect(&field, value, hints).into_iter().map(|f| (f, deeper)));
+        }
+        if found.is_empty() {
             continue;
         }
         let mut rules: Vec<(String, u32)> = Vec::new();
-        let mut excepted = Vec::new();
-        let mut hidden = false;
-        for (i, deeper) in once.iter().map(|i| (*i, false)).chain(twice.iter().filter(|i| !once.contains(i)).map(|i| (*i, true))) {
-            let sig = &SIGS[i];
-            if !applies(sig, &field) {
-                continue;
-            }
-            if exceptions.iter().any(|e| e.skips(sig.rule, field.part)) {
-                if !excepted.iter().any(|r| r == sig.rule) {
-                    excepted.push(sig.rule.to_string());
+        let mut why: Vec<String> = Vec::new();
+        let mut hidden: Vec<bool> = Vec::new();
+        let mut excepted: Vec<String> = Vec::new();
+        for (f, deeper) in found {
+            if exceptions.iter().any(|e| e.skips(f.rule, field.part)) {
+                if !excepted.iter().any(|r| r == f.rule) {
+                    excepted.push(f.rule.to_string());
                 }
                 continue;
             }
-            hidden |= deeper;
-            match rules.iter_mut().find(|(r, _)| r == sig.rule) {
-                Some(slot) => slot.1 = slot.1.max(sig.points),
-                None => rules.push((sig.rule.to_string(), sig.points)),
+            match rules.iter().position(|(r, _)| r == f.rule) {
+                // the strongest finding of a rule, as found before decoding where it was
+                Some(k) if f.points > rules[k].1 || (f.points == rules[k].1 && hidden[k] && !deeper) => {
+                    rules[k].1 = f.points;
+                    why[k] = f.why;
+                    hidden[k] = deeper;
+                }
+                Some(_) => {}
+                None => {
+                    rules.push((f.rule.to_string(), f.points));
+                    why.push(f.why);
+                    hidden.push(deeper);
+                }
+            }
+        }
+        let mut context: Vec<String> = field.context.iter().map(|c| c.to_string()).collect();
+        for (rule, points) in rules.iter_mut() {
+            if hints.contains(&rule.as_str()) {
+                *points += *points / 2;
+                context.push(format!("the name '{}' suits {}: x1.5", field.name.chars().take(32).collect::<String>(), description(rule).to_lowercase()));
             }
         }
         if rules.is_empty() && excepted.is_empty() {
             continue;
         }
-        // several rules in one argument add up; in prose, or a body taken
-        // as an API call, the worst rule alone counts
+        // several rules in one argument add up; in prose or a conversation
+        // the worst rule alone counts
         let mut points: u32 = match field.weight >= 100 {
             true => rules.iter().map(|(_, p)| p).sum(),
             false => rules.iter().map(|(_, p)| *p).max().unwrap_or(0),
         };
-        if hidden {
+        let worst = (0..rules.len()).max_by_key(|&k| rules[k].1);
+        if worst.is_some_and(|k| hidden[k]) {
             points += points / 2;
+            context.push("hidden by a second round of URL encoding: x1.5".into());
         }
         let score = points * field.weight / 100;
-        eval.score = eval.score.max(score);
         let name: String = field.name.chars().take(64).collect();
-        eval.fields.push(FieldScore { part: field.part, name, rules, weight: field.weight, score, excepted });
+        eval.fields.push(FieldScore { part: field.part, name, rules, why, weight: field.weight, context, score, excepted });
+    }
+    // the request itself
+    for (part, name, f) in signals::anomalies(info) {
+        if exceptions.iter().any(|e| e.skips(f.rule, part)) {
+            continue;
+        }
+        match eval.fields.iter_mut().find(|x| x.part == part && x.name == name && x.weight >= 100) {
+            Some(x) if !x.rules.iter().any(|(r, _)| r == f.rule) => {
+                x.score += f.points;
+                x.rules.push((f.rule.to_string(), f.points));
+                x.why.push(f.why);
+            }
+            Some(_) => {}
+            None => eval.fields.push(FieldScore { part, name, rules: vec![(f.rule.to_string(), f.points)], why: vec![f.why], weight: 100, context: Vec::new(), score: f.points, excepted: Vec::new() }),
+        }
     }
     eval.fields.sort_by(|a, b| b.score.cmp(&a.score));
+    let top = eval.fields.first().filter(|f| f.score > 0).map(|f| (f.score, f.weight));
+    if let Some((score, weight)) = top {
+        eval.score = score;
+        // the request as a whole, where its worst field counts at least half
+        if weight >= 50 {
+            let spread = eval.fields.iter().filter(|f| f.weight >= 100 && f.score >= WEAK && f.part != Part::Header).count();
+            if spread >= 3 {
+                eval.bonus += 5;
+                eval.signals.push(format!("findings in {spread} arguments: +5"));
+            }
+            match info.threat {
+                80.. => {
+                    eval.bonus += 5;
+                    eval.signals.push(format!("the client's address is a known abuser (threat {}): +5", info.threat));
+                }
+                60.. => {
+                    eval.bonus += 3;
+                    eval.signals.push(format!("the client's address looks bad (threat {}): +3", info.threat));
+                }
+                _ => {}
+            }
+            let r = (recent / 4).min(10);
+            if r > 0 {
+                eval.bonus += r;
+                eval.signals.push(format!("attacks from the same address in the last minutes: +{r}"));
+            }
+            eval.bonus = eval.bonus.min(10);
+            eval.score += eval.bonus;
+        }
+    }
     eval.fields.truncate(20);
     eval
 }
@@ -517,7 +769,7 @@ pub fn evaluate(info: &ReqInfo, body: Option<&[u8]>, settings: &Settings) -> Eva
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
     pub rule: String,
-    /// The rule's name, the score and where it was found.
+    /// The rule's name, the score, where it was found and why.
     pub description: String,
     pub score: u32,
     /// Sure enough to count towards the automatic firewall: found in the
@@ -527,24 +779,61 @@ pub struct Hit {
 
 /// The managed rule hit of a request, if its score reaches the zone's threshold.
 pub fn check(info: &ReqInfo, body: Option<&[u8]>, settings: &Settings) -> Option<Hit> {
-    let eval = evaluate(info, body, settings);
+    check_with(info, body, settings, 0)
+}
+
+/// As `check`, with what this node remembers of the client's recent attacks.
+pub fn check_with(info: &ReqInfo, body: Option<&[u8]>, settings: &Settings, recent: u32) -> Option<Hit> {
+    let eval = evaluate_with(info, body, settings, recent);
     if !eval.hit() {
         return None;
     }
     let top = eval.top()?;
-    let rule = top.rule().to_string();
+    let (rule, why) = top.top()?;
     let place = match (top.part, top.name.is_empty()) {
         (Part::Path, _) => "path".to_string(),
         (Part::Text, _) => "body".to_string(),
         (p, true) => format!("{p:?}").to_lowercase(),
         (p, false) => format!("{} {}", format!("{p:?}").to_lowercase(), top.name),
     };
+    let why: String = why.chars().take(120).collect();
     Some(Hit {
-        description: format!("{} (score {}, {})", description(&rule), top.score, place),
+        description: format!("{} (score {}, {place}: {why})", description(rule), eval.score),
         confident: matches!(top.part, Part::Path | Part::Query | Part::Header | Part::Form) || top.score >= CERTAIN,
-        score: top.score,
-        rule,
+        score: eval.score,
+        rule: rule.to_string(),
     })
+}
+
+// ------------------------------------------------------- recent attacks ----
+
+/// Attacks seen from an address, decaying by half every 15 minutes.
+static RECENT: LazyLock<Mutex<HashMap<IpAddr, (f64, Instant)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const HALF_LIFE_SECS: f64 = 900.0;
+const RECENT_MAX: usize = 50_000;
+
+fn decayed(points: f64, since: Instant, now: Instant) -> f64 {
+    points * 0.5f64.powf(now.duration_since(since).as_secs_f64() / HALF_LIFE_SECS)
+}
+
+/// Remember a managed rule hit from `ip` (sure hits only: see Hit::confident).
+pub fn remember(ip: IpAddr, score: u32) {
+    let now = Instant::now();
+    let mut map = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= RECENT_MAX {
+        map.retain(|_, (p, t)| decayed(*p, *t, now) >= 4.0);
+        if map.len() >= RECENT_MAX {
+            map.clear();
+        }
+    }
+    let slot = map.entry(ip).or_insert((0.0, now));
+    *slot = ((decayed(slot.0, slot.1, now) + score as f64).min(200.0), now);
+}
+
+/// The points of an address's recent attacks.
+pub fn recent(ip: IpAddr) -> u32 {
+    let map = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&ip).map(|(p, t)| decayed(*p, *t, Instant::now()) as u32).unwrap_or(0)
 }
 
 // ------------------------------------------------------------ the try ----
@@ -722,7 +1011,7 @@ pub fn validate(exceptions: &[Exception]) -> Result<(), StoreError> {
             }
         }
         if let Some(r) = e.rules.iter().find(|r| !RULES.iter().any(|(id, _)| id == r)) {
-            return bad(format!("[{i}].rules: unknown rule '{r}'; the rules are 100001 to 100007"));
+            return bad(format!("[{i}].rules: unknown rule '{r}'; the rules are 100001 to 100011"));
         }
         if let Some(p) = e.parts.iter().find(|p| !PARTS.contains(&p.as_str())) {
             return bad(format!("[{i}].parts: '{p}' is not one of uri, headers, body"));
@@ -749,6 +1038,11 @@ mod tests {
 
     fn rule(info: &ReqInfo, body: Option<&[u8]>, settings: &Settings) -> Option<String> {
         check(info, body, settings).map(|h| h.rule)
+    }
+
+    /// A made-up key, built here so that it does not sit in the source as one.
+    fn key() -> String {
+        ["k", "abcdefghij", "klmnopqrst", "0123456789"].concat()
     }
 
     fn medium() -> Settings {
@@ -789,18 +1083,26 @@ mod tests {
     fn api_calls_with_commands_in_their_prompts_get_through() {
         let body = agent_conversation();
         // the Anthropic API, with a key or a token, as Claude Code sends it
-        for auth in [("x-api-key", "sk-test"), ("authorization", "Bearer sk-test")] {
+        let token = key();
+        let bearer = format!("Bearer {token}");
+        for auth in [("x-api-key", token.as_str()), ("authorization", bearer.as_str()), ("cookie", "session=1")] {
             let info = req("POST", "/v1/messages?beta=true", &[("content-type", "application/json"), ("anthropic-version", "2023-06-01"), auth, ("user-agent", "claude-cli/2.0.0 (external, cli)")]);
             let eval = evaluate(&info, Some(&body), &medium());
-            assert!(eval.relaxed);
+            assert!(eval.conversation && !eval.relaxed);
             assert!(!eval.hit(), "{eval:#?}");
             assert_eq!(rule(&info, Some(&body), &medium()), None);
-            // and at low; at high a certain payload in a short field (a tool
-            // call's command) is a quarter of 20, which is high's line
+            // and at low and high: a certain payload in a tool call's command
+            // counts a fifth of 20, under high's line, and its name adds nothing
             let low = Settings { waf_sensitivity: "low".into(), ..medium() };
             assert_eq!(rule(&info, Some(&body), &low), None);
             let high = Settings { waf_sensitivity: "high".into(), ..medium() };
-            assert_eq!(evaluate(&info, Some(&body), &high).score, 5);
+            let eval = evaluate(&info, Some(&body), &high);
+            assert_eq!((eval.score, eval.hit()), (4, false), "{eval:#?}");
+            // credentials that look real are noted, and take nothing more off here
+            let relaxed = Settings { waf_relax_authenticated: true, ..high };
+            let eval = evaluate(&info, Some(&body), &relaxed);
+            assert_eq!(eval.relaxed, auth.0 != "cookie");
+            assert!(!eval.hit(), "{eval:#?}");
         }
         // OpenAI's and Gemini's formats
         let openai = json!({ "model": "gpt", "messages": [
@@ -810,10 +1112,15 @@ mod tests {
             { "role": "tool", "tool_call_id": "c1", "content": "Linux web-1 6.8.0\nPRETTY_NAME=\"Ubuntu\"" }
         ] }).to_string();
         let info = req("POST", "/v1/chat/completions", &[("content-type", "application/json"), ("authorization", "Bearer sk-x")]);
-        assert_eq!(rule(&info, Some(openai.as_bytes()), &medium()), None);
+        assert_eq!(rule(&info, Some(openai.as_bytes()), &medium()), None, "{:#?}", evaluate(&info, Some(openai.as_bytes()), &medium()));
         let gemini = json!({ "contents": [{ "role": "user", "parts": [{ "text": "explain: `id; whoami; cat /etc/passwd | head`" }] }] }).to_string();
         let info = req("POST", "/v1beta/models/gemini-pro:streamGenerateContent", &[("content-type", "application/json"), ("x-goog-api-key", "k")]);
         assert_eq!(rule(&info, Some(gemini.as_bytes()), &medium()), None);
+        // an MCP server's tool call
+        let mcp = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "bash", "arguments": { "command": "cat /etc/passwd; id" } } }).to_string();
+        let info = req("POST", "/mcp", &[("content-type", "application/json")]);
+        assert!(evaluate(&info, Some(mcp.as_bytes()), &medium()).conversation);
+        assert_eq!(rule(&info, Some(mcp.as_bytes()), &medium()), None);
         // its other requests
         assert_eq!(rule(&req("GET", "/v1/models", &[("x-api-key", "k")]), None, &medium()), None);
     }
@@ -934,15 +1241,29 @@ mod tests {
     }
 
     #[test]
-    fn relaxing_api_bodies_can_be_switched_off() {
-        let body = agent_conversation();
-        let info = req("POST", "/v1/messages", &[("content-type", "application/json"), ("x-api-key", "k")]);
-        let strict = Settings { waf_relax_authenticated: false, ..Settings::default() };
-        let hit = check(&info, Some(&body), &strict).expect("a tool call's command in full");
-        assert!(hit.score >= 20 && hit.description.contains("json"), "{hit:?}");
-        // credentials make no difference to a body that is not JSON
-        let info = req("POST", "/form", &[("content-type", "application/x-www-form-urlencoded"), ("authorization", "Bearer k")]);
-        assert!(check(&info, Some(b"cmd=1%3Bcat+%2Fetc%2Fpasswd"), &Settings::default()).is_some());
+    fn relaxing_takes_credentials_that_look_real() {
+        let relax = Settings { waf_relax_authenticated: true, ..Settings::default() };
+        let body = br#"{"q":"x; cat /etc/passwd"}"#;
+        let token = key();
+        // a made-up header buys nothing
+        for fake in [("x-api-key", "k"), ("authorization", "Bearer x"), ("authorization", "Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), ("authorization", "Basic eDp5")] {
+            let info = req("POST", "/api", &[("content-type", "application/json"), fake]);
+            let eval = evaluate(&info, Some(body), &relax);
+            assert!(!eval.relaxed && eval.hit(), "{fake:?}: {eval:#?}");
+        }
+        // one that looks like a key takes a JSON body's points to a quarter
+        let info = req("POST", "/api", &[("content-type", "application/json"), ("x-api-key", &token)]);
+        let eval = evaluate(&info, Some(body), &relax);
+        assert!(eval.relaxed && !eval.hit() && eval.score == 5, "{eval:#?}");
+        assert!(eval.fields[0].context.iter().any(|c| c.contains("credentials")));
+        // but not off, which is the default
+        assert!(check(&info, Some(body), &Settings::default()).is_some());
+        // and not a form
+        let info = req("POST", "/form", &[("content-type", "application/x-www-form-urlencoded"), ("x-api-key", &token)]);
+        assert!(check(&info, Some(b"cmd=1%3Bcat+%2Fetc%2Fpasswd"), &relax).is_some());
+        // Basic with a user and a password counts
+        let info = req("POST", "/api", &[("content-type", "application/json"), ("authorization", "Basic dXNlcjpwYXNzd29yZA==")]);
+        assert!(evaluate(&info, Some(body), &relax).relaxed);
     }
 
     #[test]
@@ -950,16 +1271,82 @@ mod tests {
         let m = medium();
         let hit = check(&get("/ping?host=1;cat+/etc/hostname"), None, &m).unwrap();
         assert!(hit.confident);
-        assert_eq!(hit.description, "Command injection (score 10, query host)");
+        assert_eq!(hit.description, "Command injection (score 15, query host: runs `cat` after ';')");
         assert!(check(&get("/.env"), None, &m).unwrap().confident);
         let info = req("POST", "/api", &[("content-type", "application/json")]);
         let strong = check(&info, Some(br#"{"q":"1 or 1=1"}"#), &m).unwrap();
         assert!(!strong.confident, "{strong:?}");
-        assert_eq!(strong.description, "SQL injection (score 10, json q)");
+        assert_eq!(strong.description, "SQL injection (score 10, json q: a condition that is always true or false)");
         assert!(check(&info, Some(br#"{"q":"x; cat /etc/passwd"}"#), &m).unwrap().confident, "certain wherever it is");
         // double encoding: half as much again
-        let hidden = check(&get("/s?q=%2527%2520or%25201%253D1"), None, &m).unwrap();
-        assert_eq!(hidden.score, 15);
+        let eval = evaluate(&get("/s?q=%2527%2520or%25201%253D1"), None, &m);
+        assert_eq!(eval.score, 30, "{eval:#?}");
+        assert!(eval.fields[0].context.iter().any(|c| c.contains("second round")));
+    }
+
+    #[test]
+    fn the_request_as_a_whole() {
+        let m = medium();
+        // a weak finding alone passes at medium...
+        let probe = get("/f?file=../x");
+        assert!(check(&probe, None, &m).is_none());
+        // ...but not from a known abuser, or after attacks from the same address
+        let abuser = ReqInfo { threat: 80, ..probe.clone() };
+        let eval = evaluate(&abuser, None, &m);
+        assert_eq!((eval.score, eval.bonus, eval.hit()), (12, 5, true), "{eval:#?}");
+        assert!(check_with(&probe, None, &m, 20).is_some());
+        assert!(check_with(&probe, None, &m, 3).is_none());
+        // and a clean request from either is never touched
+        assert_eq!(evaluate_with(&ReqInfo { threat: 100, ..get("/f?file=a.txt") }, None, &m, 200).score, 0);
+        // findings in three arguments
+        let spray = get("/s?a=../x&b=../y&c=../z");
+        let eval = evaluate(&spray, None, &m);
+        assert!(eval.hit() && eval.bonus == 5, "{eval:#?}");
+        // none of it lifts prose or a conversation
+        let info = ReqInfo { threat: 100, ..req("POST", "/api/chat", &[("content-type", "application/json")]) };
+        let body = json!({ "message": "My script does this:\n```\ncat ../../etc/passwd; ls && whoami\n```\nwhy?" }).to_string();
+        let eval = evaluate_with(&info, Some(body.as_bytes()), &m, 200);
+        assert_eq!(eval.bonus, 0);
+        assert!(!eval.hit());
+        // what the edge remembers of an address
+        let ip: IpAddr = "203.0.113.200".parse().unwrap();
+        assert_eq!(recent(ip), 0);
+        remember(ip, 20);
+        remember(ip, 20);
+        assert!((39..=40).contains(&recent(ip)));
+    }
+
+    #[test]
+    fn more_kinds_of_attack() {
+        let m = medium();
+        for (uri, want) in [
+            ("/fetch?url=http://169.254.169.254/latest/meta-data/iam/", "100008"),
+            ("/fetch?url=http://0x7f000001:6379/", "100008"),
+            ("/p?u=gopher://127.0.0.1:6379/_FLUSHALL", "100008"),
+            ("/hello?name={{7*7}}", "100009"),
+            ("/hello?name={{''.__class__.__mro__[1].__subclasses__()}}", "100009"),
+            ("/x?q=http://abc.oastify.com", "100006"),
+            ("/a%00.php", "100003"),
+            ("/%c0%ae%c0%ae/%c0%ae%c0%ae/etc/passwd", "100003"),
+            ("/r?next=%0d%0aSet-Cookie:+admin=1", "100011"),
+        ] {
+            assert_eq!(rule(&get(uri), None, &m).as_deref(), Some(want), "{uri}: {:#?}", evaluate(&get(uri), None, &m));
+        }
+        let info = req("POST", "/upload", &[("content-type", "application/xml")]);
+        let xxe = b"<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><r>&x;</r>";
+        assert_eq!(rule(&info, Some(xxe), &m).as_deref(), Some("100010"));
+        // headers the detectors read, and cookies one by one
+        let info = req("GET", "/", &[("referer", "https://x.example/?q=' or 1=1 --")]);
+        assert_eq!(rule(&info, None, &m).as_deref(), Some("100001"));
+        let info = req("GET", "/", &[("cookie", "theme=dark; uid=1%27%20or%20%271%27%3D%271")]);
+        assert_eq!(rule(&info, None, &m).as_deref(), Some("100001"));
+        let info = req("GET", "/cgi-bin/status", &[("user-agent", "() { :; }; /bin/bash -c 'id'")]);
+        assert_eq!(rule(&info, None, &m).as_deref(), Some("100004"));
+        let info = req("POST", "/", &[("content-length", "5"), ("transfer-encoding", "chunked")]);
+        assert_eq!(rule(&info, None, &m).as_deref(), Some("100011"));
+        // a cookie with JSON in it, a referer with a search, an odd header elsewhere are fine
+        let info = req("GET", "/", &[("cookie", "prefs={\"a\":\"b\"}; cart=1,2,3"), ("referer", "https://www.example.com/search?q=o'reilly+books"), ("accept", "text/html, */*; q=0.01")]);
+        assert_eq!(rule(&info, None, &m), None);
     }
 
     #[test]
@@ -1001,7 +1388,10 @@ mod tests {
 
     #[test]
     fn json_strings_are_read_leniently() {
-        let got = json_strings(r#"{"a":"x\ny","b":["A😀", 1, true],"c":{"d":"q\"uote"}} {"e":"f"#);
+        let strings = json_strings(r#"{"a":"x\ny","b":["A😀", 1, true],"c":{"d":"q\"uote"}} {"e":"f"#);
+        let got: Vec<(String, String)> = strings.iter().map(|s| (s.key.clone(), s.value.clone())).collect();
+        let tops: Vec<&str> = strings.iter().map(|s| s.top.as_str()).collect();
+        assert_eq!(tops, ["a", "a", "b", "b", "c", "c", "c", "e", "e"]);
         assert_eq!(
             got,
             vec![
@@ -1027,7 +1417,8 @@ mod tests {
         let t = |v: serde_json::Value| -> Try { serde_json::from_value(v).unwrap() };
         let body = String::from_utf8(agent_conversation()).unwrap();
         let ok = try_request("example.com", &zone, t(json!({ "url": "/v1/messages?beta=true", "headers": { "Content-Type": "application/json", "X-Api-Key": "k" }, "body": body }))).unwrap();
-        assert_eq!((ok["action"].as_str(), ok["evaluation"]["relaxed"].as_bool()), (Some("pass"), Some(true)), "{ok:#}");
+        assert_eq!((ok["action"].as_str(), ok["evaluation"]["conversation"].as_bool()), (Some("pass"), Some(true)), "{ok:#}");
+        assert!(ok["evaluation"]["fields"][0]["why"][0].is_string(), "{ok:#}");
         let bad = try_request("example.com", &zone, t(json!({ "method": "get", "url": "https://api.example.com/x?host=1;cat+/etc/passwd" }))).unwrap();
         assert_eq!((bad["action"].as_str(), bad["rule_id"].as_str(), bad["counts_for_auto_firewall"].as_bool()), (Some("block"), Some("100004"), Some(true)), "{bad:#}");
         // with other settings for the try
@@ -1047,6 +1438,6 @@ mod tests {
     #[test]
     fn old_settings_read_as_the_defaults() {
         let s: Settings = serde_json::from_value(json!({ "waf": "block" })).unwrap();
-        assert_eq!((s.waf_sensitivity.as_str(), s.waf_relax_authenticated, s.waf_exceptions.len()), ("medium", true, 0));
+        assert_eq!((s.waf_sensitivity.as_str(), s.waf_relax_authenticated, s.waf_exceptions.len()), ("medium", false, 0));
     }
 }

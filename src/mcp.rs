@@ -292,7 +292,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "fucf_waf_score",
         title: "Score a request with the managed WAF",
-        description: "Show what a zone's managed WAF ruleset makes of a request, without sending it: the score, the threshold of the zone's sensitivity, which fields matched which rules, and whether the zone would block or log it. Use it to check that an API's requests (prompts with shell commands, SQL or HTML in their bodies) pass, and to try another sensitivity or exceptions before setting them.",
+        description: "Show what a zone's managed WAF ruleset makes of a request, without sending it: the score, the threshold of the zone's sensitivity, which fields matched which rules and why, how much each field counts and why (an AI conversation, prose, an argument's name), what the request as a whole added (the client's threat score, recent attacks, several arguments hit), and whether the zone would block or log it. Use it to check that an API's requests (prompts with shell commands, SQL or HTML in their bodies) pass, to see why one was blocked, and to try another sensitivity or exceptions before setting them.",
         method: "POST",
         path: "/zones/{zone_id}/firewall/waf/score",
         args: &[
@@ -302,7 +302,7 @@ pub static TOOLS: &[Tool] = &[
             field("headers", Ty::Obj, false, "Header names and values, such as content-type and authorization."),
             field("body", Ty::Str, false, "The body as text."),
             field("waf_sensitivity", Ty::Str, false, "Try another sensitivity: high, medium or low."),
-            field("waf_relax_authenticated", Ty::Bool, false, "Try with relaxing API bodies on or off."),
+            field("waf_relax_authenticated", Ty::Bool, false, "Try with relaxing the bodies of requests with real-looking API credentials on or off (off by default)."),
             field("waf_exceptions", Ty::Arr, false, "Try other exceptions (the zone setting's format)."),
         ],
         // a POST that changes nothing

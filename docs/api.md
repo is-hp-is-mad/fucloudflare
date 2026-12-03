@@ -498,53 +498,115 @@ taken as JSON when it starts with `{` or `[`, as a form when it looks like `a=b&
 text, since an origin may read it so whatever it claims.
 
 Each field is looked at alone, as it is and, for the URI and form fields, URL-decoded once more.
-A rule's signatures are worth 20 (certain: `${jndi:`, `../../etc/passwd`, `union select … from`,
-`<script>…</script>`, `curl … | sh`, `/.env`, a scanner's User-Agent), 10 (strong: `' or '1'='1`,
-`;cat`, `&& whoami`, `$(id)`, `<svg onload=`, `../../`) or 5 (weak: a single `../`, a bare
-`javascript:`, a command in backticks). In one field the strongest signature of each rule counts,
-several rules add up, and a field where they only show after the second decoding counts half as
-much again. Then where the field is decides how much of that counts:
+Most rules are not lists of words. A value is read the way the thing it would be pasted into
+reads it, and the shape an attack needs is looked for:
+
+- SQL (`100001`): the value is split into SQL tokens three times, as if it were put into a query
+  bare, inside `'…'` and inside `"…"`. A quote that ends the string and goes on as SQL
+  (`' OR '1'='1`, `admin'--`), `UNION SELECT` with columns, a second statement after `;`, a
+  condition that is always true, a timing, file or error-based function, reads of the catalogue
+  count; "O'Brien", "the kids' and parents'" and "select a union card" do not.
+- HTML (`100002`): entities are undone and the value is read as tags and attributes, as a browser
+  does: a script element, an event handler with script, a `javascript:` or `data:` URL in an
+  attribute, a quote that ends the page's attribute and adds a handler or a tag, a quote that ends
+  a script string. `<b>`, `<a href="…">` and a video embedded from an `https://` site do not
+  count; `<script>` named in a sentence counts little.
+- Commands (`100004`): wherever a value starts a new command (`;`, `|`, `&&`, `||`, `&`, a line
+  break in an argument, `$(…)`, backticks), the word there is taken with the shell's quoting and
+  `${IFS}` undone (`c'a't`, `/???/c?t`, `{cat,/etc/passwd}`) and looked up among the commands an
+  attacker runs. A command that is also a word ("id", "cat", "ping") counts only with what a
+  command has after it, so "Note; id card" and "Tom & Jerry" are sentences. Reverse shells and
+  downloads piped into a shell are certain.
+- Paths (`100003`): how far a path climbs above where it starts, a sensitive target
+  (`/etc/passwd`, `win.ini`, `/proc/self/`), traversal written to get past a filter (`....//`,
+  overlong UTF-8), a NUL byte, PHP stream wrappers.
+- Request forgery (`100008`): a URL to a cloud metadata service, an internal address written to
+  hide it (`http://2130706433/`, `0x7f000001`), `gopher://` and `dict://`, an internal address
+  in an argument named like a URL (`url=`, `webhook=`, `callback=`).
+- Template injection (`100009`), XML external entities (`100010`, form fields and bodies),
+  Log4Shell (`100007`, also spelled with nested lookups), scanners (`100006`, by User-Agent and by
+  out-of-band callback domains), probes for secrets and backups (`100005`, path only) and protocol
+  anomalies (`100011`: a line break that starts a response header, both `Content-Length` and
+  `Transfer-Encoding`, odd encodings, NUL bytes, TRACE).
+
+Headers are read for attacks only where an origin commonly uses them (`Cookie`, one field per
+cookie, `Referer`, `User-Agent`, `X-Forwarded-For` and the like); Log4Shell is looked for in all.
+
+A finding is worth 20 (certain), 10 (strong) or 5 (weak). An argument named like what it carries
+(`cmd=` for commands, `file=` or `page=` for paths, `url=` for forgery, `id=` or `sort=` for SQL,
+`template=`) counts half as much again for that rule, and so does a finding that only shows after
+the second decoding. In one field the strongest finding of each rule counts, and several rules add
+up. Then where the field is decides how much of that counts:
 
 | Field | Counts |
 | --- | --- |
-| the path, a query argument, a header, a form field | in full |
-| a multi-line form field of 64 bytes or more (a textarea) | half |
-| a JSON string or a text body that reads as prose: 64 bytes or more and a line break, ten words, or over 256 bytes | a quarter, and only its strongest rule |
+| the path, a query argument, a header, a cookie, a form field, a short JSON string | in full |
+| a multi-line form field of 64 bytes or more (a textarea) | half, and only its strongest rule |
+| a JSON string or a text body that reads as prose or code: 64 bytes or more and a line break, ten words, or over 256 bytes | a quarter, and only its strongest rule |
 | an uploaded file's content | a quarter, and only its strongest rule |
-| with `waf_relax_authenticated` (default `true`): the body, unless it is a form, of a request sent with `Authorization`, `x-api-key`, `x-goog-api-key` or `api-key` | a quarter of the above, and only its strongest rule |
+| the messages, system prompt, tools and tool calls of a model API's request (Anthropic's, OpenAI's chat, responses and embeddings, Gemini's, Ollama's) or an MCP `tools/call` | a fifth, and only its strongest rule; an argument's name adds nothing there |
+| with `waf_relax_authenticated` (default `false`): the JSON or text body of a request with API credentials that look real | a quarter of the above, and only its strongest rule |
 
-The request's score is that of its worst field, not their sum: a long conversation scores no more
-than its worst line. It is blocked (or, with `waf: log`, logged) when the score reaches the zone's
-`waf_sensitivity`:
+A model conversation is told by its shape (`messages` with roles, `contents` with parts, `input`,
+`prompt`, `tools`), not by its path, so a gateway in front of a model is recognised too. One
+certain finding there scores 4, under every threshold: a coding agent's tool calls full of
+`cat /etc/passwd`, `curl … | sh` and `' OR '1'='1` pass at any sensitivity and are still shown in
+the breakdown. The rest of such a request (its URI, headers, and the JSON outside the
+conversation, like `model`) is looked at in full.
+
+Credentials look real when they are a token of at least 20 characters with at least 12 different
+ones (`Bearer x` is not), or Basic with a user and a password of 6 or more. Anyone can send such a
+header, which is why relaxing on it is off by default and meant for an internal API whose bodies
+are full of code but not shaped as a conversation.
+
+The request's score is that of its worst field, not their sum, plus up to 10 for the request as a
+whole, counted only where the worst field counts at least half:
+
+- +5 when three or more arguments counted in full have findings (a scanner spraying a form);
+- +5 when the client's address has a threat score of 80 or more, +3 at 60 or more (see the
+  security level);
+- up to +10 for confident hits from the same address on the same node in the last minutes (a
+  quarter of their number, halving every 15 minutes).
+
+It is blocked (or, with `waf: log`, logged) when the score reaches the zone's `waf_sensitivity`:
 
 | `waf_sensitivity` | Acts at | So |
 | --- | --- | --- |
-| `high` | 5 | one weak signature in an argument; a certain one in a prose body |
-| `medium` (default) | 10 | one strong signature in an argument |
-| `low` | 20 | one certain signature in an argument, or two strong ones in the same argument |
+| `high` | 5 | one weak finding in an argument; a certain one in prose (not in a model conversation) |
+| `medium` (default) | 10 | one strong finding in an argument |
+| `low` | 20 | one certain finding in an argument, or strong findings of two rules in the same argument |
 
-With the defaults, a model API's requests pass (a coding agent's conversation full of
-`npm test && bash deploy.sh`, `cat ../../etc/passwd`, `' OR '1'='1` and `<script>`), while
-`/.env`, `?file=../../etc/passwd`, `?host=1;cat /etc/passwd`, a form field `user=admin' or '1'='1`,
-a short JSON field `{"host":"x; cat /etc/passwd"}` without credentials, `${jndi:…}` in any
-header and scanners are blocked. Credentials only relax the body: the URI and headers of such a
-request are looked at as any other's, and so are form bodies. Anyone can send an `Authorization`
-header, so an attack in the JSON or text body of a request with one gets through unless it is
-certain and in a short field at `high`; the origin's own checks of the credentials are what stands
-behind that (`waf_relax_authenticated: false` looks at such bodies in full).
+The ruleset is tested against a corpus kept with the code (`src/edge/wafscore/corpus.rs`): 94
+ordinary requests (Claude Code, OpenAI, Gemini, Ollama and MCP calls with commands, SQL, HTML and
+file paths in them, OAuth redirects to localhost, forms with apostrophes, CMS posts, webhooks,
+uploads, XML, cookies) and 181 attacks of every rule, in the query, JSON, forms, multipart, headers,
+cookies, encoded twice and obfuscated. At `medium` none of the ordinary requests is blocked and
+none of the attacks gets through; `high` also blocks 9 of the ordinary ones (code and logs posted
+to non-model APIs, `?page=../about`), `low` lets through 46 of the attacks (single strong findings,
+like `?host=x;ls -la /`). A short field that holds a raw payload is blocked at every sensitivity,
+even when it is a bug report's title; an exception is the way for an origin that takes those.
 
-The rules keep the ids of the earlier regex ruleset, and a hit's description says the score and
-where it was found:
+The rules keep the ids of the earlier regex ruleset, and a hit's description says the score,
+where it was found and why, as `Command injection (score 40, query host: runs `cat` after ';' on a
+sensitive target)`:
 
 | Rule | | Looked for in |
 | --- | --- | --- |
-| `100001` | SQL injection | path, query, body |
-| `100002` | Cross-site scripting | path, query, body |
-| `100003` | Path traversal / file inclusion | path, query, body |
-| `100004` | Command injection | path, query, body |
+| `100001` | SQL injection | path, query, cookies, read headers, body |
+| `100002` | Cross-site scripting | path, query, cookies, read headers, body |
+| `100003` | Path traversal / file inclusion | path, query, cookies, read headers, body |
+| `100004` | Command injection | path, query, cookies, read headers, body |
 | `100005` | Sensitive file probe | path |
-| `100006` | Vulnerability scanner | User-Agent |
+| `100006` | Vulnerability scanner | User-Agent, out-of-band callback domains anywhere |
 | `100007` | Log4Shell / JNDI injection | everywhere, every header |
+| `100008` | Server-side request forgery | query, cookies, read headers, body |
+| `100009` | Template injection | path, query, cookies, read headers, body |
+| `100010` | XML external entity | form fields, body |
+| `100011` | Protocol anomaly | path, query, headers |
+
+Hits that are only logged (`waf: log`) count neither toward the automatic firewall nor toward
+the same address's next requests, and neither do blocks whose worst field is in a JSON or text
+body and scores under 20 (those are logged as weak).
 
 `waf_exceptions` (at most 64) leave rules out where they say. Each is an object: `hosts`
 (lowercase host names; `*.example.com` is the names under it, not itself), `paths` (`/v1/messages`
@@ -555,7 +617,7 @@ paths. A firewall rule with the action `skip` still skips the managed ruleset as
 
 ```
 curl -X PATCH …/zones/$ZONE/settings/waf_exceptions -d '{"value": [
-  {"description": "agent tool calls", "hosts": ["api.example.com"], "paths": ["/v1/*"], "rules": ["100004"], "parts": ["body"]}
+  {"description": "issue titles", "hosts": ["tracker.example.com"], "paths": ["/api/issues"], "rules": ["100002"], "parts": ["body"]}
 ]}'
 ```
 
@@ -566,17 +628,23 @@ it anywhere or logging it (Firewall Services Write, as it is a POST):
 curl …/zones/$ZONE/firewall/waf/score -d '{
   "method": "POST", "url": "/v1/messages?beta=true",
   "headers": {"content-type": "application/json", "x-api-key": "…"},
-  "body": "{\"messages\": [{\"role\": \"user\", \"content\": \"run ls; cat /etc/passwd\"}]}"
+  "body": "{\"model\": \"claude-sonnet\", \"messages\": [{\"role\": \"user\", \"content\": \"run ls; cat /etc/passwd\"}]}"
 }'
 → {"action": "pass", "rule_id": null, "description": null, "counts_for_auto_firewall": false,
-   "evaluation": {"score": 5, "threshold": 10, "sensitivity": "medium", "relaxed": true,
-                  "fields": [{"part": "json", "name": "content", "rules": [["100003", 10], ["100004", 20]], "weight": 25, "score": 5}]}}
+   "evaluation": {"score": 4, "threshold": 10, "sensitivity": "medium", "relaxed": false, "conversation": true, "bonus": 0,
+                  "fields": [{"part": "json", "name": "content", "rules": [["100003", 10], ["100004", 20]],
+                              "why": ["names a sensitive system file", "runs `cat` after ';' on a sensitive target"],
+                              "weight": 20, "context": ["an AI conversation: a fifth"], "score": 4}]}}
 ```
 
-With `"waf_sensitivity": "high"` the same request comes back `"action": "block"`, rule `100004`.
-`fields` lists the fields that matched anything, worst first (at most 20), each with its rules'
-points before weighing, its weight in percent and its score; `excepted` names rules an exception
-left out there.
+The same command in `GET /item?host=127.0.0.1;cat+/etc/passwd` scores 40 (20 for the command,
+half again for an argument named `host`, 10 for naming `/etc/passwd`) and is blocked as
+`100004` at any sensitivity. `fields` lists the fields that matched anything, worst first (at most
+20), each with its rules' points before weighing, `why` for each rule, its weight in percent,
+`context` saying why the weight and the points are what they are, and its score; `excepted` names
+rules an exception left out there. `conversation` says the body was read as a model's
+conversation, `relaxed` that it was weighed down for credentials, `bonus` and `signals` what the
+request as a whole added.
 
 `url` is a path with its query or a whole URL (its host then decides the exceptions), `headers`
 an object or `[name, value]` pairs, `body` text or `body_base64` bytes (at most 1 MiB).
@@ -836,7 +904,7 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `always_use_https` | `false`, `true`: 301 from HTTP to HTTPS |
 | `waf` | `block`, `log`, `off`: the managed ruleset |
 | `waf_sensitivity` | `medium` (score 10), `high` (5), `low` (20): see [The managed ruleset](#the-managed-ruleset) |
-| `waf_relax_authenticated` | `true`, `false`: the body (not a form) of a request with API credentials counts a quarter |
+| `waf_relax_authenticated` | `false` (default), `true`: the JSON or text body of a request with API credentials that look real counts a quarter |
 | `waf_exceptions` | `[]`: at most 64 of `{"hosts": [], "paths": [], "rules": [], "parts": [], "description": "", "enabled": true}` |
 | `development_mode` | `false`, `true`: bypass the cache |
 | `http2`, `http3` | `true`, `false` |

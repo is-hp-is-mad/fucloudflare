@@ -119,7 +119,8 @@ pub struct Settings {
     /// The score the managed ruleset acts at (crate::edge::wafscore):
     /// `high` (5), `medium` (10) or `low` (20).
     pub waf_sensitivity: String,
-    /// Count the body of a JSON request with API credentials a quarter (see crate::edge::wafscore).
+    /// Count the JSON or text body of a request with credentials that look
+    /// real a quarter (off by default; see crate::edge::wafscore).
     pub waf_relax_authenticated: bool,
     /// Managed rules left out for some hosts, paths and parts of the request.
     pub waf_exceptions: Vec<crate::edge::wafscore::Exception>,
@@ -265,7 +266,7 @@ impl Default for Settings {
             always_use_https: false,
             waf: "block".into(),
             waf_sensitivity: "medium".into(),
-            waf_relax_authenticated: true,
+            waf_relax_authenticated: false,
             waf_exceptions: Vec::new(),
             development_mode: false,
             edge_nodes: Vec::new(),
