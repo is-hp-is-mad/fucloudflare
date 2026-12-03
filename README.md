@@ -1723,10 +1723,15 @@ curl -s -X PATCH "http://127.0.0.1:8787/client/v4/zones/$ZONE/managed_headers" -
 
 ```bash
 fucf release-keygen                       # 生成发布密钥：private= 留在构建机，public= 配给每个节点（--release-key）
-fucf release-sign KEY_FILE BINARY         # 输出 sha256= 和 signature=
+fucf release-sign KEY_FILE BINARY         # 输出 sha256=、signature= 和 legacy_signature=
 # 交给主节点，开始滚动：
 curl -X PUT -T BINARY -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8787/client/v4/releases/$SHA256?signature=$SIGNATURE"
 ```
+
+签名里带着签名时间（`2.<秒>.<签名>`）。一个版本在节点上试运行通过后，这个节点就不再安装签名时间更早的版本，
+也不再接受不带时间的旧式签名：拿到 API 令牌的人不能把机群换回某个已知有漏洞的旧版本。要回退，就撤回新版本
+（节点会自己退回上一个版本），或者给要回去的那个二进制重新签名。`legacy_signature=` 只用在一种情况：机群里还有
+不认识带时间签名的旧节点，这次发布要把它们带到新版本上。
 
 | 接口 | 作用 |
 |------|------|

@@ -580,8 +580,10 @@ fn run_command(command: &Command) -> anyhow::Result<()> {
         Command::ReleaseSign { key_file, binary } => {
             let bytes = std::fs::read(binary).with_context(|| format!("reading {}", binary.display()))?;
             let sha256 = release::sha256_hex(&bytes);
-            let signature = release::sign(&read_key(key_file)?, &sha256).map_err(anyhow::Error::msg)?;
-            println!("sha256={sha256}\nsignature={signature}");
+            let key = read_key(key_file)?;
+            let signature = release::sign(&key, &sha256).map_err(anyhow::Error::msg)?;
+            let legacy = release::sign_legacy(&key, &sha256).map_err(anyhow::Error::msg)?;
+            println!("sha256={sha256}\nsignature={signature}\nlegacy_signature={legacy}");
         }
         Command::H3Get { .. } | Command::Mcp { .. } | Command::Tunnel { .. } => unreachable!("handled by main"),
     }

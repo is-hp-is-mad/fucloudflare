@@ -3565,7 +3565,9 @@ POST   /proxy/rules                       {"name", "nodes", "listen_port", "host
                                            "is_fallback", "priority"}
 GET    /proxy/rules/{id}  PUT  PATCH  DELETE
 GET    /releases                          the binary each node runs, and the roll-out
-PUT    /releases/{sha256}?signature=      the body is the signed binary: start rolling it out
+PUT    /releases/{sha256}?signature=      the body is the signed binary: start rolling it out. A node that has
+                                          passed the trial of a release signed with a time (signature=2.<secs>.<sig>)
+                                          refuses one signed earlier, and the old kind without a time
 DELETE /releases/{sha256}                 take it back (nodes return to what they ran); ?forget=true only drops it
 GET    /releases/{sha256}/binary          for peers
 GET    /backup                            see "Backups"
