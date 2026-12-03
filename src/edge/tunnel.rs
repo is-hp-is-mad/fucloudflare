@@ -435,6 +435,7 @@ impl Edge {
             host_header: host,
             h2: false,
             block_private_ips: false,
+            block_fleet: false,
             relay: None,
         };
         let mut resp = self.upstream.send(&target, relayed).await.map_err(|e| {
@@ -474,6 +475,7 @@ impl Edge {
             host_header: visitor_host.to_string(),
             h2: false,
             block_private_ips: false,
+            block_fleet: false,
             relay: Some(format!("{} {signature}", fields.join(" "))),
         })
     }
@@ -527,7 +529,9 @@ impl Edge {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::warn!(origin = %origin.address, port = origin.port, "the origin of a NODE record failed: {e:?}");
-                let mut resp = Response::new(full(format!("the origin {}:{} on this node: {e:?}", origin.address, origin.port)));
+                // the answer goes back to the visitor through the node that handed the
+                // request over: where the origin is on this node, and why it failed, stay in the log
+                let mut resp = Response::new(full("the origin on this node did not answer"));
                 *resp.status_mut() = StatusCode::BAD_GATEWAY;
                 return Some(resp);
             }
@@ -818,6 +822,7 @@ impl Edge {
                 host_header: "fucf.invalid".into(),
                 h2: false,
                 block_private_ips: false,
+                block_fleet: false,
                 relay: None,
             };
             let mut req = Request::new(full(body.clone()));
@@ -888,6 +893,7 @@ impl NodeOrigin {
             host_header: self.host_header.clone(),
             h2,
             block_private_ips: false,
+            block_fleet: false,
             relay: None,
         }
     }

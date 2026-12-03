@@ -49,6 +49,11 @@ pub struct Target {
     /// Block loopback, unspecified, link-local/metadata, RFC 1918, CGNAT, and
     /// IPv6 ULA addresses after DNS resolution (enabled for Worker subrequests).
     pub block_private_ips: bool,
+    /// Also block the addresses of the fleet's nodes and of this node (what
+    /// [`Upstream::refusing_fleet`] names), after DNS resolution: for the
+    /// zones of users who are not administrators, whose origins may not be
+    /// inside the fleet (crate::store::Zone::restricted_origins).
+    pub block_fleet: bool,
     /// The value of the header that has another node of the fleet send the
     /// request on to an origin of its own (crate::store::NODE records; see
     /// `Edge::node_relayed`): the target is then that node.
@@ -99,6 +104,7 @@ impl Target {
                 host_header: authority.as_str().to_ascii_lowercase(),
                 h2,
                 block_private_ips: false,
+                block_fleet: false,
                 relay: None,
             },
             base_path,
@@ -214,6 +220,9 @@ pub fn is_private_or_reserved_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether an address is one of the fleet's (see [`Upstream::refusing_fleet`]).
+pub type FleetCheck = Arc<dyn Fn(std::net::IpAddr) -> bool + Send + Sync>;
+
 /// Connects to the URI's host:port and optionally wraps the socket in TLS
 /// using a fixed server name (one connector per distinct SNI).
 #[derive(Clone)]
@@ -224,6 +233,8 @@ struct Connector {
     /// becomes the request's `:authority`.)
     h2_to: Option<(String, u16)>,
     block_private_ips: bool,
+    /// Set for a target that may not be a node of the fleet.
+    fleet: Option<FleetCheck>,
 }
 
 impl tower_service::Service<Uri> for Connector {
@@ -236,7 +247,7 @@ impl tower_service::Service<Uri> for Connector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let (tls, h2_to, block_private_ips) = (self.tls.clone(), self.h2_to.clone(), self.block_private_ips);
+        let (tls, h2_to, block_private_ips, fleet) = (self.tls.clone(), self.h2_to.clone(), self.block_private_ips, self.fleet.clone());
         Box::pin(async move {
             let h2 = h2_to.is_some();
             let (host, port) = h2_to.unwrap_or_else(|| {
@@ -258,6 +269,10 @@ impl tower_service::Service<Uri> for Connector {
                     io::ErrorKind::PermissionDenied,
                     "refusing to connect to private, loopback, or reserved address",
                 ));
+            }
+            // every address the name has, as with private ones: any of them may be the one connected to
+            if fleet.is_some_and(|in_fleet| addrs.iter().any(|a| in_fleet(a.ip().to_canonical()))) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to connect to a node of the fleet"));
             }
             let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addrs.as_slice()))
                 .await
@@ -284,8 +299,10 @@ impl tower_service::Service<Uri> for Connector {
 type HttpClient = Client<Connector, Body>;
 
 pub struct Upstream {
-    /// One client per TLS mode, server name, h2 target, and SSRF guard mode.
-    clients: Mutex<HashMap<(Tls, String, Option<(String, u16)>, bool), HttpClient>>,
+    /// One client per TLS mode, server name, h2 target, and SSRF guard modes.
+    clients: Mutex<HashMap<(Tls, String, Option<(String, u16)>, bool, bool), HttpClient>>,
+    /// The fleet's addresses, for targets with `block_fleet`.
+    fleet: Option<FleetCheck>,
     verify: Arc<ClientConfig>,
     no_verify: Arc<ClientConfig>,
     /// The same, offering only HTTP/2.
@@ -326,7 +343,14 @@ impl Upstream {
             no_verify_h2: only_h2(&no_verify),
             verify,
             no_verify,
+            fleet: None,
         })
+    }
+
+    /// The same, refusing what `in_fleet` says is an address of the fleet
+    /// for the targets that set `block_fleet`.
+    pub fn refusing_fleet(self, in_fleet: FleetCheck) -> Self {
+        Upstream { fleet: Some(in_fleet), ..self }
     }
 
     fn client(&self, t: &Target) -> Result<HttpClient, UpstreamError> {
@@ -336,6 +360,7 @@ impl Upstream {
             if t.tls == Tls::Off { String::new() } else { t.sni.clone() },
             h2_to.clone(),
             t.block_private_ips,
+            t.block_fleet,
         );
         let mut clients = self.clients.lock().unwrap();
         if let Some(c) = clients.get(&key) {
@@ -370,6 +395,7 @@ impl Upstream {
             tls,
             h2_to,
             block_private_ips: t.block_private_ips,
+            fleet: self.fleet.clone().filter(|_| t.block_fleet),
         });
         if clients.len() > 512 {
             clients.clear(); // unbounded SNI variety: drop the pools and start over
@@ -470,5 +496,28 @@ mod tests {
         for a in ["1.1.1.1", "100.128.0.1", "198.20.0.1", "223.255.255.1", "2606:4700::1111", "64:ff9b::101:101", "2002:101:101::1", "192.0.2.10", "2001:db8::1"] {
             assert!(!is_private_or_reserved_ip(ip(a)), "{a} is a public address");
         }
+    }
+
+    #[tokio::test]
+    async fn a_target_that_may_not_be_in_the_fleet_is_refused_after_dns() {
+        // an origin on the loopback, which the check takes for the fleet's here
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await;
+            }
+        });
+        let up = Upstream::new().unwrap().refusing_fleet(Arc::new(|a: IpAddr| a == ip("127.0.0.1")));
+        let (mut target, _) = Target::from_proxy_url(&format!("http://localhost:{port}"), false).unwrap();
+        let ask = || Request::get("/").body(super::super::full("")).unwrap();
+        assert_eq!(up.send(&target, ask()).await.unwrap().status(), 204);
+        // a name, looked up when connecting
+        target.block_fleet = true;
+        let e = up.send(&target, ask()).await.unwrap_err();
+        assert!(matches!(&e, UpstreamError::Other(m) if m.contains("node of the fleet")), "{e:?}");
     }
 }

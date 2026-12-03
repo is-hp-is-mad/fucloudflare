@@ -276,3 +276,94 @@ async fn a_websocket_reaches_a_node_records_origin_through_another_node() {
         assert_eq!(&buf[..n], msg);
     }
 }
+
+#[tokio::test]
+async fn a_node_records_origin_that_fails_through_another_node_shows_visitors_no_address() {
+    let env = setup().await;
+    let (b, b_port, b_tls_port) = second_edge(&env).await;
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2" })).unwrap();
+    for (edge, name) in [(&env.edge, "a"), (&b, "b")] {
+        let _ = edge.node_name.set(name.into());
+        edge.tunnels.set_secret(FLEET_TOKEN);
+        edge.tunnels.addrs.lock().unwrap().insert("a".into(), ([127, 0, 0, 1], env.tls_port).into());
+        edge.tunnels.addrs.lock().unwrap().insert("b".into(), ([127, 0, 0, 1], b_tls_port).into());
+    }
+    // a port on a's loopback where nothing listens
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let zone = env.store.create_zone("inside.example").unwrap().id;
+    node_record(&env.store, &zone, "app", "a", closed);
+    let r = ask_at(b_port, "GET", "app.inside.example", "/", "", "").await;
+    assert!(r.status >= 500, "{} {}", r.status, r.body);
+    // where the origin is on the node, and why it failed, is for the node's log
+    let shown = r.body.to_ascii_lowercase();
+    assert!(!shown.contains(&format!(":{closed}")) && !shown.contains("refused") && !shown.contains("down("), "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_cname_is_followed_only_into_zones_of_the_same_owner() {
+    let env = setup().await;
+    let proxied = |name: &str, t: &str, content: &str| {
+        let mut r = rec(name, t, content);
+        r.proxied = true;
+        r
+    };
+    // somebody's site, its origin behind its own rules
+    let victim_hits = Arc::new(AtomicUsize::new(0));
+    let victim_origin = service(victim_hits.clone()).await;
+    let victim = env.store.create_zone_owned("victim.example", "full", Some("u2".into()), false).unwrap().id;
+    env.store.create_record(&victim, proxied("www", "A", "127.0.0.1")).unwrap();
+    env.store.save_item::<OriginRule>(&victim, None, json!({ "expression": "", "origin_port": victim_origin, "origin_scheme": "http" }), true).unwrap();
+    env.store.save_item::<FirewallRule>(&victim, None, json!({ "expression": "starts_with(http.request.uri.path, \"/\")", "action": "block" }), true).unwrap();
+    assert_eq!(ask_at(env.port, "GET", "www.victim.example", "/", "", "").await.status, 403);
+    // another user's name pointed at it, with the port of that origin
+    let other = env.store.create_zone_owned("attacker.example", "full", Some("u1".into()), false).unwrap().id;
+    env.store.create_record(&other, proxied("x", "CNAME", "www.victim.example")).unwrap();
+    env.store.save_item::<OriginRule>(&other, None, json!({ "expression": "http.host eq \"x.attacker.example\"", "origin_port": victim_origin, "origin_scheme": "http" }), true).unwrap();
+    let r = ask_at(env.port, "GET", "x.attacker.example", "/", "", "").await;
+    assert!(r.status >= 500, "{} {}", r.status, r.body);
+    assert_eq!(victim_hits.load(Ordering::SeqCst), 0, "the other user's origin was not reached");
+    // the same user's own zones are followed as ever
+    let mine_hits = Arc::new(AtomicUsize::new(0));
+    let mine_origin = service(mine_hits.clone()).await;
+    let mine = env.store.create_zone_owned("mine.example", "full", Some("u1".into()), false).unwrap().id;
+    env.store.create_record(&mine, proxied("www", "A", "127.0.0.1")).unwrap();
+    env.store.create_record(&other, proxied("y", "CNAME", "www.mine.example")).unwrap();
+    env.store.save_item::<OriginRule>(&other, None, json!({ "expression": "http.host eq \"y.attacker.example\"", "origin_port": mine_origin, "origin_scheme": "http" }), true).unwrap();
+    let r = ask_at(env.port, "GET", "y.attacker.example", "/", "", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(mine_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(victim_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_users_zone_cannot_send_its_visitors_to_nodes_of_the_fleet() {
+    let env = setup().await;
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "203.0.113.7" })).unwrap();
+    env.store.save_node(None, json!({ "name": "c", "ipv6": "2001:db8::7" })).unwrap();
+    let zone = env.store.create_zone_owned("user.example", "full", Some("u1".into()), true).unwrap().id;
+    // public addresses as far as the records go, one of them a node's, behind another one
+    for (name, t, content) in [("www", "A", "198.51.100.20"), ("www", "A", "203.0.113.7"), ("v6", "AAAA", "2001:db8::7")] {
+        let mut r = rec(name, t, content);
+        r.proxied = true;
+        env.store.create_record(&zone, r).unwrap();
+    }
+    let snap = env.store.snapshot();
+    let z = snap.edge_zone("www.user.example").unwrap();
+    for host in ["www.user.example", "v6.user.example"] {
+        // whichever of the addresses comes first
+        for _ in 0..4 {
+            let info = ReqInfo { host: host.into(), path: "/".into(), method: "GET".into(), ..Default::default() };
+            let e = env.edge.resolve_target(&snap, z, &info).unwrap_err();
+            assert_eq!(e.status, 530, "{host}: {}", e.detail);
+        }
+    }
+    // the administrators' zones keep reaching what they name
+    let admin = env.store.create_zone("admin.example").unwrap().id;
+    let mut r = rec("www", "A", "203.0.113.7");
+    r.proxied = true;
+    env.store.create_record(&admin, r).unwrap();
+    let snap = env.store.snapshot();
+    let info = ReqInfo { host: "www.admin.example".into(), path: "/".into(), method: "GET".into(), ..Default::default() };
+    assert_eq!(env.edge.resolve_target(&snap, snap.edge_zone("www.admin.example").unwrap(), &info).unwrap().host, "203.0.113.7");
+}

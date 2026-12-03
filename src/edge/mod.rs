@@ -90,7 +90,146 @@ const HOP_BY_HOP: &[&str] = &[
     "trailer",
     "transfer-encoding",
     "upgrade",
+    // h2c's (RFC 7540 3.2.1), hop-by-hop whether or not `Connection` names it
+    "http2-settings",
 ];
+
+/// Whether a request path has `.` or `..` segments, read as an origin, a
+/// Worker's URL parser or another server behind the edge may read it (`%2e`
+/// for a dot, `%2f`, `%5c` and a backslash for a slash). The edge matches its rules,
+/// Access applications and routes against the path as written, while those
+/// resolve it to another one: `/cdn-cgi/../admin` is `/admin` to them.
+fn has_dot_segments(path: &str) -> bool {
+    let read = path.to_ascii_lowercase().replace("%2e", ".").replace("%2f", "/").replace("%5c", "/").replace('\\', "/");
+    read.split('/').any(|segment| segment == "." || segment == "..")
+}
+
+/// The Worker a zone's route sends a `/cdn-cgi/` path to: only a route
+/// written for `/cdn-cgi/` (its pattern names it), never one that covers
+/// the whole host, which leaves the edge's own endpoints to the edge. Not on
+/// a Worker custom domain, whose `/cdn-cgi/` stays the edge's too.
+fn cdn_cgi_worker<'a>(zone: &'a ZoneSnap, host: &str, path: &str) -> Option<&'a str> {
+    if zone.is_worker_domain(host) {
+        return None;
+    }
+    zone.routes.iter().filter(|r| r.pattern.contains("/cdn-cgi/")).find(|r| r.matches(host, path)).and_then(|r| r.script.as_deref())
+}
+
+/// Whether a request asks to switch to WebSocket, the one protocol the edge
+/// switches to: any other (`h2c` above all) would have the origin speak a
+/// protocol of its choosing on a connection the edge then only copies, past
+/// every rule (request smuggling). Their `Upgrade` is dropped as hop-by-hop.
+pub(crate) fn wants_websocket(headers: &HeaderMap) -> bool {
+    headers.get(header::UPGRADE).is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"websocket"))
+}
+
+/// The visitor's side of a WebSocket, spliced with the origin's once the
+/// origin agrees (101) by [`switch_to_websocket`].
+pub enum ClientUpgrade {
+    /// HTTP/1.1 `Upgrade`: the visitor gets the origin's 101 as it came.
+    Http1(OnUpgrade),
+    /// Extended CONNECT over HTTP/2 (RFC 8441): the visitor gets a 200, on
+    /// which hyper hands over the stream.
+    Connect(OnUpgrade),
+    /// Extended CONNECT over HTTP/3 (RFC 9220): the visitor gets a 200, and
+    /// the listener the origin's side, left in the slot, to splice with its
+    /// stream itself (crate::edge::h3).
+    H3(H3WebSocket),
+}
+
+/// The slot an HTTP/3 listener marks a WebSocket's extended CONNECT with
+/// (see [`ClientUpgrade::H3`]).
+#[derive(Clone, Default)]
+pub(crate) struct H3WebSocket(pub Arc<std::sync::Mutex<Option<OnUpgrade>>>);
+
+/// A WebSocket's extended CONNECT, made into the GET with `Upgrade:
+/// websocket` it stands for (see [`websocket_connect`]).
+#[derive(Clone, Copy)]
+struct WebSocketConnect;
+
+/// An answer that switched the visitor to a WebSocket: for an extended
+/// CONNECT, the only 2xx that may go back (a 2xx opens the tunnel).
+#[derive(Clone, Copy)]
+struct Switched;
+
+/// Whether a request is a WebSocket's extended CONNECT (RFC 8441 over
+/// HTTP/2, RFC 9220 over HTTP/3).
+fn is_websocket_connect<B>(req: &Request<B>) -> bool {
+    req.method() == Method::CONNECT
+        && (req.extensions().get::<hyper::ext::Protocol>().is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"))
+            || req.extensions().get::<H3WebSocket>().is_some())
+}
+
+/// Make a WebSocket's extended CONNECT the GET with `Upgrade: websocket`
+/// an HTTP/1.1 visitor sends, so that it goes through the zone's rules,
+/// Access and the rest as that one does, and the origin is asked the same
+/// (it never speaks HTTP/2 or HTTP/3 to the edge); its key, which extended
+/// CONNECT does without, is made up.
+fn websocket_connect(req: &mut Request<Body>) {
+    use base64::Engine;
+    if !is_websocket_connect(req) {
+        return;
+    }
+    *req.method_mut() = Method::GET;
+    let headers = req.headers_mut();
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    if !headers.contains_key(header::SEC_WEBSOCKET_VERSION) {
+        headers.insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
+    }
+    if !headers.contains_key(header::SEC_WEBSOCKET_KEY) {
+        let key = base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::new_v4().as_bytes());
+        if let Ok(v) = HeaderValue::from_str(&key) {
+            headers.insert(header::SEC_WEBSOCKET_KEY, v);
+        }
+    }
+    req.extensions_mut().insert(WebSocketConnect);
+}
+
+/// The visitor's side of the WebSocket a request asks for, if it asks for
+/// one: an HTTP/1.1 `Upgrade: websocket` (see [`wants_websocket`]) or an
+/// extended CONNECT made into one by [`websocket_connect`].
+pub(crate) fn client_upgrade(req: &mut Request<Body>) -> Option<ClientUpgrade> {
+    if req.extensions().get::<WebSocketConnect>().is_some() {
+        return Some(match req.extensions_mut().remove::<H3WebSocket>() {
+            Some(slot) => ClientUpgrade::H3(slot),
+            None => ClientUpgrade::Connect(hyper::upgrade::on(req)),
+        });
+    }
+    (req.version() == hyper::Version::HTTP_11 && wants_websocket(req.headers())).then(|| ClientUpgrade::Http1(hyper::upgrade::on(req)))
+}
+
+/// The origin took the WebSocket (`origin` is its 101): splice its side
+/// with the visitor's, and the answer for the visitor (its headers are the
+/// caller's to change).
+pub(crate) fn switch_to_websocket<B>(client: ClientUpgrade, origin: &mut Response<B>) -> Response<Body> {
+    let origin_side = hyper::upgrade::on(&mut *origin);
+    let mut out = Response::new(full(Bytes::new()));
+    out.extensions_mut().insert(Switched);
+    if let ClientUpgrade::Http1(_) = client {
+        *out.status_mut() = origin.status();
+        *out.headers_mut() = origin.headers().clone();
+    } else {
+        // what was agreed on, in the terms of an extended CONNECT (RFC 8441 5)
+        for name in [header::SEC_WEBSOCKET_PROTOCOL, header::SEC_WEBSOCKET_EXTENSIONS] {
+            if let Some(v) = origin.headers().get(&name) {
+                out.headers_mut().insert(name, v.clone());
+            }
+        }
+    }
+    let client_side = match client {
+        ClientUpgrade::Http1(c) | ClientUpgrade::Connect(c) => c,
+        ClientUpgrade::H3(slot) => {
+            *slot.0.lock().unwrap() = Some(origin_side);
+            return out;
+        }
+    };
+    tokio::spawn(async move {
+        if let (Ok(c), Ok(o)) = tokio::join!(client_side, origin_side) {
+            let _ = copy_bidirectional_idle(&mut TokioIo::new(c), &mut TokioIo::new(o), Duration::from_secs(300)).await;
+        }
+    });
+    out
+}
 
 pub fn full(data: impl Into<Bytes>) -> Body {
     Full::new(data.into()).map_err(|e| match e {}).boxed()
@@ -188,6 +327,7 @@ pub fn panel_origin(origin: &str, panel_host: &str) -> anyhow::Result<Target> {
         host_header: panel_host.to_string(),
         h2: false,
         block_private_ips: false,
+        block_fleet: false,
         relay: None,
     })
 }
@@ -1003,7 +1143,8 @@ pub struct Outgoing {
     pub info: ReqInfo,
     pub headers: HeaderMap,
     pub body: ReqBody,
-    pub on_upgrade: Option<OnUpgrade>,
+    /// The visitor's side of a WebSocket (see [`client_upgrade`]).
+    pub on_upgrade: Option<ClientUpgrade>,
     /// A gRPC call: goes to the origin over HTTP/2, trailers and all.
     pub grpc: bool,
     /// Fetching anew what was just answered stale: not answered stale again.
@@ -1214,153 +1355,6 @@ where
     tokio::io::copy_bidirectional(&mut a_idle, &mut b_idle).await
 }
 
-pub(crate) async fn open_upstream_websocket(
-    edge: &Edge,
-    ip: IpAddr,
-    ssl: bool,
-    listener: Option<&proxy::ListenerInfo>,
-    req_parts: &hyper::http::request::Parts,
-) -> Result<(HeaderMap, hyper::upgrade::Upgraded), EdgeError> {
-    let raw_host = req_parts
-        .uri
-        .host()
-        .map(str::to_string)
-        .or_else(|| req_parts.headers.get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string))
-        .ok_or_else(|| EdgeError::new(400, "Bad request", "missing Host header"))?;
-    let host = request_host(&raw_host);
-
-    let hops: u8 = req_parts
-        .headers
-        .get("fucf-loop")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    if hops >= 4 {
-        return Err(EdgeError::new(508, "Loop detected", "maximum internal forwarding hops exceeded"));
-    }
-    if edge.accelerate.load(Ordering::Relaxed)
-        && !accelerate_allows(edge, &edge.store.snapshot(), &host, req_parts.uri.path(), req_parts.extensions.get::<proxy::ListenerInfo>())
-    {
-        return Err(EdgeError::new(403, "Forbidden", "host is not in this accelerate node's allowlist"));
-    }
-    // WebSockets over HTTP/2 and HTTP/3 come here without passing `process`'s check
-    mtls::check(edge, &host, &req_parts.extensions)?;
-
-    let snap = edge.store.snapshot();
-    let node_name = edge.node_name.get().map(String::as_str);
-    let path = req_parts.uri.path();
-    let pq = req_parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-
-    let mut headers = req_parts.headers.clone();
-    strip_hop_by_hop(&mut headers);
-    headers.remove(header::HOST);
-    // never what the visitor claims about an Access sign-in (see the zone branch below)
-    access::to_origin(&mut headers, None);
-    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
-    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-    if !headers.contains_key("sec-websocket-key") {
-        headers.insert("sec-websocket-key", HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="));
-    }
-    if !headers.contains_key("sec-websocket-version") {
-        headers.insert("sec-websocket-version", HeaderValue::from_static("13"));
-    }
-    if let Ok(v) = HeaderValue::from_str(&(hops.saturating_add(1)).to_string()) {
-        headers.insert("fucf-loop", v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&ip.to_string()) {
-        headers.insert("x-forwarded-for", v);
-    }
-    headers.insert("x-forwarded-proto", HeaderValue::from_static(if ssl { "https" } else { "http" }));
-
-    let (target, upstream_pq) = if let Some(rule) = proxy::match_rule(&snap.local_proxy_rules, node_name, listener, &host, path)
-        .or_else(|| proxy::match_fallback(&snap.local_proxy_rules, node_name, listener, &host, path))
-    {
-        let up = rule.upstreams.first().ok_or_else(|| EdgeError::origin(502, ORIGIN_NOT_CONFIGURED, "no upstream available"))?;
-        let (mut target, base_path) = upstream::Target::from_proxy_url(&up.url, up.tls_insecure)
-            .map_err(|e| EdgeError::origin(502, ORIGIN_MISCONFIGURED, e))?;
-        if rule.preserve_host {
-            target.host_header = raw_host;
-        }
-        let joined = if base_path.is_empty() {
-            pq.to_string()
-        } else if pq == "/" {
-            base_path
-        } else {
-            format!("{base_path}{pq}")
-        };
-        (target, joined)
-    } else if let Some(zone) = snap.edge_zone(&host) {
-        // as in `process`: a path that needs a signed URL needs it here too, and `verify` comes off
-        let query = req_parts.uri.query().unwrap_or("");
-        let signature = signedurl::check(&zone.zone, path, query, signedurl::unix_now())?;
-        // and Access: a WebSocket is never a page load, so no cookie means 401
-        let asked = access::Asked { host: &host, path, query, method: &Method::GET, headers: &req_parts.headers };
-        match access::gate(edge, zone, &asked).await {
-            access::Gate::Stop(resp) => {
-                let status = resp.status().as_u16();
-                let title = if status == 401 { "Sign-in required" } else { "Access denied" };
-                return Err(EdgeError::new(status, title, "this address needs a sign-in (Access)"));
-            }
-            access::Gate::Signed(who) => access::to_origin(&mut headers, Some(&who)),
-            access::Gate::Open => {}
-        }
-        let info = ReqInfo {
-            ip: Some(ip),
-            ssl,
-            method: "GET".into(),
-            host: host.clone(),
-            path: path.to_string(),
-            query: signature.query.clone().unwrap_or_else(|| query.to_string()),
-            headers: header_pairs(&req_parts.headers),
-            signed_url: signature.outcome,
-            ..Default::default()
-        };
-        let upstream_pq = match &signature.query {
-            None => pq.to_string(),
-            Some(rest) if rest.is_empty() => path.to_string(),
-            Some(rest) => format!("{path}?{rest}"),
-        };
-        // a record whose origin is reached through a tunnel, now (see `Edge::fetch`)
-        let breaker = format!("{}|{}", zone.zone.id, host);
-        if let Some(route) = edge.tunnel_route(&snap, zone, &info).filter(|r| r.only || edge.tunnels.tripped(&breaker)) {
-            if !route.allowed {
-                return Err(tunnel::offline(&route.tunnel));
-            }
-            let uri = format!("{}://{host}{upstream_pq}", if ssl { "https" } else { "http" })
-                .parse()
-                .map_err(|_| EdgeError::new(400, "Bad request", "invalid request URI"))?;
-            let mut resp = edge.tunnel_websocket(&route.tunnel, !route.only, uri, headers).await?;
-            let ws_headers = resp.headers().clone();
-            let io = hyper::upgrade::on(&mut resp)
-                .await
-                .map_err(|e| EdgeError::origin(502, ORIGIN_BAD_RESPONSE, format!("websocket upgrade through the tunnel failed: {e}")))?;
-            return Ok((ws_headers, io));
-        }
-        let target = edge.resolve_target(&snap, zone, &info)?;
-        (target, upstream_pq)
-    } else {
-        return Err(EdgeError::new(404, "Unknown host", "this host name is not proxied by this edge"));
-    };
-
-    let uri: hyper::Uri = upstream_pq
-        .parse()
-        .map_err(|_| EdgeError::new(400, "Bad request", "invalid request URI"))?;
-    let mut out_req = Request::new(full(Bytes::new()));
-    *out_req.method_mut() = Method::GET;
-    *out_req.uri_mut() = uri;
-    *out_req.headers_mut() = headers;
-
-    let mut resp = edge.upstream.send(&target, out_req).await?;
-    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-        return Err(EdgeError::origin(502, ORIGIN_BAD_RESPONSE, "upstream rejected WebSocket upgrade"));
-    }
-    let ws_headers = resp.headers().clone();
-    let origin_ws = hyper::upgrade::on(&mut resp)
-        .await
-        .map_err(|e| EdgeError::origin(502, ORIGIN_BAD_RESPONSE, format!("websocket upgrade failed: {e}")))?;
-    Ok((ws_headers, origin_ws))
-}
-
 fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
     headers.iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect()
 }
@@ -1372,11 +1366,17 @@ fn is_addr(rtype: &str) -> bool {
 impl Edge {
     pub fn new(store: Arc<Store>, cache: Arc<Cache>, waf: Arc<Waf>, edge_ips: Vec<IpAddr>) -> anyhow::Result<Self> {
         let (refresh_tx, refresh_rx) = tokio::sync::mpsc::channel(256);
+        // where the zones of users who are not administrators may not send their visitors:
+        // this node and every node of the fleet (see `Edge::resolve_target`)
+        let in_fleet: upstream::FleetCheck = {
+            let (store, mine) = (store.clone(), edge_ips.clone());
+            Arc::new(move |ip: IpAddr| mine.iter().any(|m| m.to_canonical() == ip) || cgi::is_fucf_node(ip, &store.snapshot().nodes))
+        };
         Ok(Edge {
             store,
             cache,
             waf,
-            upstream: Upstream::new()?,
+            upstream: Upstream::new()?.refusing_fleet(in_fleet),
             edge_ips,
             alt_svc: Default::default(),
             front: Default::default(),
@@ -1580,7 +1580,7 @@ impl Edge {
                         list.retain(|addr| crate::store::RecordOrigin::way(of(addr)) == way);
                         list
                     } else {
-                        // CNAME: follow it through zones we host, else leave it to system DNS.
+                        // CNAME: follow it through zones we host of the same owner, else leave it to system DNS.
                         let cname = records
                             .iter()
                             .find(|r| r.rtype == "CNAME")
@@ -1590,6 +1590,21 @@ impl Edge {
                         let mut resolved = None;
                         for _ in 0..8 {
                             let Some(z) = snap.find_zone(&name) else { break };
+                            // Another account's records are not this zone's to borrow: through
+                            // them its origin would be reached past its own rules and Access.
+                            // Its name is then any other name, to look up in DNS, unless DNS
+                            // answers this fleet for it (proxied): that would only come back here.
+                            if z.zone.owner != zone.zone.owner {
+                                if snap.edge_zone(&name).is_some() {
+                                    return Err(EdgeError::origin(
+                                        530,
+                                        ORIGIN_MISCONFIGURED,
+                                        format!("CNAME target {name} is a site of another account on this edge"),
+                                    )
+                                    .hint("CNAME 指向的是本 CDN 上另一个账户的站点：只能指向同一账户的域名，或者改成源站自己的地址。"));
+                                }
+                                break;
+                            }
                             let recs = z.records_for(&name);
                             let addrs: Vec<(&str, u32)> = recs.iter().filter(|r| is_addr(&r.rtype)).map(|r| (r.content.as_str(), 1)).collect();
                             if !addrs.is_empty() {
@@ -1611,11 +1626,20 @@ impl Edge {
                     }
                 }
             };
-            let host = candidates.remove(0);
-            if host.parse::<IpAddr>().is_ok_and(|ip| self.edge_ips.contains(&ip)) {
-                return Err(EdgeError::origin(530, ORIGIN_MISCONFIGURED, format!("the origin {host} is this edge node's own address"))
-                    .hint(HINT_ORIGIN_IS_EDGE));
+            // Whichever of the addresses comes first, or is tried next: none may be this
+            // node's own, and for a zone of somebody who is not an administrator none may
+            // be any node's. (Names are looked up when connecting, where `block_fleet`
+            // refuses the same addresses.)
+            for addr in candidates.iter().filter_map(|c| c.parse::<IpAddr>().ok()).map(|ip| ip.to_canonical()) {
+                if self.edge_ips.iter().any(|mine| mine.to_canonical() == addr) {
+                    return Err(EdgeError::origin(530, ORIGIN_MISCONFIGURED, format!("the origin {addr} is this edge node's own address"))
+                        .hint(HINT_ORIGIN_IS_EDGE));
+                }
+                if restricted && cgi::is_fucf_node(addr, &snap.nodes) {
+                    return Err(refused(&format!("the origin {addr} is a node of the fleet")));
+                }
             }
+            let host = candidates.remove(0);
             (host, candidates)
         };
 
@@ -1647,6 +1671,7 @@ impl Edge {
             h2: false,
             // (the upper tier is a node of the fleet, asked as a visitor would ask it)
             block_private_ips: restricted && !tiered,
+            block_fleet: restricted && !tiered,
             relay: None,
         })
     }
@@ -1804,8 +1829,8 @@ impl Edge {
             other => other,
         };
 
-        // Build the origin request.
-        let upgrade = headers.get(header::UPGRADE).cloned().filter(|_| on_upgrade.is_some());
+        // Build the origin request (`on_upgrade`: only ever a WebSocket's, see `wants_websocket`).
+        let upgrade = on_upgrade.is_some().then(|| HeaderValue::from_static("websocket"));
         strip_hop_by_hop(&mut headers);
         headers.remove(header::HOST);
         if grpc {
@@ -1964,22 +1989,12 @@ impl Edge {
         }
         let mut resp = outcome?;
 
-        // WebSocket and other protocol upgrades: splice the two connections.
+        // A WebSocket (the one upgrade passed on): splice the two connections.
         if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-            let Some(client_side) = on_upgrade else {
+            let Some(client) = on_upgrade else {
                 return Err(EdgeError::origin(502, ORIGIN_BAD_RESPONSE, "unexpected protocol switch by the origin"));
             };
-            let origin_side = hyper::upgrade::on(&mut resp);
-            tokio::spawn(async move {
-                if let (Ok(c), Ok(o)) = tokio::join!(client_side, origin_side) {
-                    let _ = copy_bidirectional_idle(&mut TokioIo::new(c), &mut TokioIo::new(o), Duration::from_secs(300)).await;
-                }
-            });
-            let (parts, _) = resp.into_parts();
-            let mut out = Response::new(full(Bytes::new()));
-            *out.status_mut() = parts.status;
-            *out.headers_mut() = parts.headers;
-            return Ok(out);
+            return Ok(switch_to_websocket(client, &mut resp));
         }
 
         // The origin confirmed our stale copy: renew it and serve it.
@@ -2134,6 +2149,7 @@ impl Edge {
                     host_header: authority,
                     h2: false,
                     block_private_ips,
+                    block_fleet: false,
                     relay: None,
                 };
                 strip_hop_by_hop(&mut map);
@@ -2170,6 +2186,10 @@ impl Edge {
             .or_else(|| req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string))
             .ok_or_else(|| EdgeError::new(400, "Bad request", "missing Host header"))?;
         let host = request_host(&host);
+        // before anything is matched against the path (see `has_dot_segments`)
+        if has_dot_segments(req.uri().path()) {
+            return Err(EdgeError::new(400, "Bad request", "the path has . or .. segments"));
+        }
 
         // This node proving a name of its own (automatic HTTPS): whatever the
         // node's role or rules, the CA has to get its answer.
@@ -2230,40 +2250,10 @@ impl Edge {
             return Err(EdgeError::new(403, "Forbidden", "host is not in this accelerate node's allowlist"));
         }
 
-        // HTTP/2 WebSocket Extended CONNECT (RFC 8441)
-        if req.method() == Method::CONNECT
-            && req
-                .extensions()
-                .get::<hyper::ext::Protocol>()
-                .is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"))
-        {
-            let client_upgrade = hyper::upgrade::on(&mut req);
-            let (parts, _) = req.into_parts();
-            let (ws_headers, origin_ws) = open_upstream_websocket(
-                &self,
-                ip,
-                ssl,
-                parts.extensions.get::<proxy::ListenerInfo>(),
-                &parts,
-            )
-            .await?;
-            tokio::spawn(async move {
-                if let Ok(client_ws) = client_upgrade.await {
-                    let _ = copy_bidirectional_idle(
-                        &mut TokioIo::new(client_ws),
-                        &mut TokioIo::new(origin_ws),
-                        Duration::from_secs(300),
-                    )
-                    .await;
-                }
-            });
-            let mut resp = Response::new(full(Bytes::new()));
-            *resp.status_mut() = StatusCode::OK;
-            if let Some(proto) = ws_headers.get("sec-websocket-protocol") {
-                resp.headers_mut().insert("sec-websocket-protocol", proto.clone());
-            }
-            return Ok(resp);
-        }
+        // A WebSocket over HTTP/2 or HTTP/3 (extended CONNECT) goes on as the
+        // GET with `Upgrade: websocket` it stands for: through everything an
+        // HTTP/1.1 one goes through, to the same origin (see `websocket_connect`)
+        websocket_connect(&mut req);
 
         // A CA validating an ACME HTTP-01 challenge, for whatever host.
         if let Some(token) = req.uri().path().strip_prefix("/.well-known/acme-challenge/") {
@@ -2297,6 +2287,7 @@ impl Edge {
 
         // The edge's own `/cdn-cgi/*` endpoints: allow explicit LocalProxyRule
         // (per-node or global) or WorkerRoute overrides before built-in fallback.
+        let cdn_cgi = cgi::endpoint(req.uri().path()).is_some();
         if let Some(endpoint) = cgi::endpoint(req.uri().path()).map(str::to_string) {
             // Access sign-ins (crate::edge::access) are the edge's alone: a Worker
             // routed on the team host (the identity provider itself, often) never sees them
@@ -2317,35 +2308,15 @@ impl Edge {
             {
                 return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
             }
-            // (a Worker custom domain leaves them to the edge: routes do not apply on its host)
-            if let Some(zone) = snap_cgi.edge_zone(&host).filter(|z| !z.is_worker_domain(&host)) {
-                let path = req.uri().path().to_string();
-                if let Some(route) = zone.routes.iter().find(|r| r.matches(&host, &path)) {
-                    if let Some(script_name) = &route.script {
-                        if let Some(script) = snap_cgi.workers.get(script_name).cloned() {
-                            let query = req.uri().query().unwrap_or("").to_string();
-                            let info = ReqInfo {
-                                ip: Some(ip),
-                                ssl,
-                                method: req.method().as_str().to_string(),
-                                host: host.clone(),
-                                path,
-                                query,
-                                headers: header_pairs(req.headers()),
-                                ..Default::default()
-                            };
-                            let (_, body) = req.into_parts();
-                            let bytes = body
-                                .collect()
-                                .await
-                                .map_err(|_| EdgeError::new(400, "Bad request", "could not read the request body"))?
-                                .to_bytes();
-                            return crate::workers::run(self.clone(), snap_cgi.clone(), script, info, bytes).await;
-                        }
-                    }
-                }
+            // A Worker route written for this path answers it instead (`cdn_cgi_worker`),
+            // after the zone's rules, Access and the rest, as any other request (below)
+            let routed = snap_cgi
+                .edge_zone(&host)
+                .and_then(|z| cdn_cgi_worker(z, &host, req.uri().path()))
+                .is_some_and(|name| snap_cgi.workers.contains_key(name));
+            if !routed {
+                return self.cdn_cgi(&endpoint, ip, ssl, req, &host, ray).await;
             }
-            return self.cdn_cgi(&endpoint, ip, ssl, req, &host, ray).await;
         }
 
         if let Some((_, api)) = self.panel.get().filter(|(panel_host, _)| *panel_host == host) {
@@ -2378,6 +2349,7 @@ impl Edge {
                 host_header: host.clone(),
                 h2: false,
                 block_private_ips: false,
+                block_fleet: false,
                 relay: None,
             };
             let target = match self.panel_origin.get() {
@@ -2510,8 +2482,8 @@ impl Edge {
             info.query = query;
         }
 
-        let is_upgrade = req.version() == hyper::Version::HTTP_11 && req.headers().contains_key(header::UPGRADE);
-        let on_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut req));
+        let on_upgrade = client_upgrade(&mut req);
+        let is_upgrade = on_upgrade.is_some();
         let grpc = settings.grpc && req.version() >= hyper::Version::HTTP_2 && is_grpc(req.headers());
         let (parts, incoming) = req.into_parts();
         let page_lang = Lang::from_headers(&parts.headers);
@@ -2669,14 +2641,20 @@ impl Edge {
             // snippets: after the transform rules, before the route to a Worker (crate::workers::snippets)
             snippets = crate::workers::snippets::on_request(zone, &mut info, &mut headers).await?;
 
-            // the Worker custom domain of the host, else the most specific route (crate::workers::domains)
-            worker = zone.worker_for(&info.host, &info.path).and_then(|name| snap.workers.get(name));
+            // the Worker custom domain of the host, else the most specific route (crate::workers::domains);
+            // for a `/cdn-cgi/` path, a route written for it
+            let name = if cdn_cgi { cdn_cgi_worker(zone, &info.host, &info.path) } else { zone.worker_for(&info.host, &info.path) };
+            worker = name.and_then(|name| snap.workers.get(name));
             if worker.is_none() && zone.is_worker_domain(&info.host) {
                 // a custom domain has no origin to fall back on
                 return Err(EdgeError::new(500, "Worker not found", "the Worker of this custom domain is not on this node"));
             }
         }
 
+        // a `/cdn-cgi/` path is the edge's or a Worker's, never the origin's (a paused zone runs no Worker)
+        if cdn_cgi && worker.is_none() {
+            return Err(EdgeError::new(404, "Not found", "there is no such endpoint on this edge"));
+        }
         // the managed robots.txt needs the origin's whole file, uncompressed (a HEAD is fetched as a GET)
         let robots_head = robots.then(|| {
             let head = aibots::ask_whole(&mut headers, &mut info.method);
@@ -2688,35 +2666,11 @@ impl Edge {
         // what Scrape Shield does to the zone's pages for this visitor (crate::edge::scrape)
         let pages = scrape::Pages::of(settings, zone.zone.paused, info.threat);
         let mut resp = match worker {
+            // (a visitor never runs a Worker's scheduled handler: the authenticated
+            // API's `POST /workers/scripts/{name}/scheduled` does, for the panel's "run now")
             Some(script) => {
-                if info.path == "/__scheduled" {
-                    let q = info.query.trim_start_matches('?');
-                    let cron_expr = if q.is_empty() {
-                        None
-                    } else {
-                        q.split('&').find_map(|kv| {
-                            let (k, v) = kv.split_once('=')?;
-                            if k == "cron" {
-                                let plus_fixed = v.replace('+', " ");
-                                Some(percent_encoding::percent_decode_str(&plus_fixed).decode_utf8_lossy().into_owned())
-                            } else {
-                                None
-                            }
-                        })
-                    }
-                    .unwrap_or_else(|| script.crons.first().cloned().unwrap_or_else(|| "* * * * *".into()));
-                    if let Err(e) = crate::workers::cron::CronExpr::parse(&cron_expr) {
-                        return Err(EdgeError::new(400, "Invalid cron expression", e));
-                    }
-                    let ms = crate::sync::clock::unix_ms();
-                    crate::workers::run_scheduled(self.clone(), snap.clone(), script.clone(), &cron_expr, ms)
-                        .await
-                        .map_err(|e| EdgeError::new(500, "Scheduled worker failed", e))?;
-                    Response::new(full(Bytes::from_static(b"ok")))
-                } else {
-                    let body = body.collect(WORKER_BODY_LIMIT).await?;
-                    crate::workers::run(self.clone(), snap.clone(), script.clone(), info, body).await?
-                }
+                let body = body.collect(WORKER_BODY_LIMIT).await?;
+                crate::workers::run(self.clone(), snap.clone(), script.clone(), info, body).await?
             }
             None => self.fetch(&snap, zone, Outgoing { info, headers, body, on_upgrade, grpc, refresh: false }).await?,
         };
@@ -2967,6 +2921,8 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, req: Request<
     let mut seen = None;
     // `/cdn-cgi/image/...` of a zone that resizes: the pipeline runs for the original, whose answer is then transformed
     let (req, image) = images::take(&edge, req);
+    // a 2xx opens an extended CONNECT's tunnel: only a WebSocket the origin took may
+    let connect = is_websocket_connect(&req);
     let processed = match image {
         Some(Err(e)) => Err(e),
         image => {
@@ -2976,6 +2932,12 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, req: Request<
                 _ => answer,
             }
         }
+    };
+    let processed = match processed {
+        Ok(r) if connect && r.status().is_success() && r.extensions().get::<Switched>().is_none() => {
+            Err(EdgeError::origin(502, ORIGIN_BAD_RESPONSE, "the answer to a WebSocket was no switch to it"))
+        }
+        other => other,
     };
     // `refusal`: why the edge answered by itself instead of passing on the origin's answer
     let (resp, refusal) = match processed {

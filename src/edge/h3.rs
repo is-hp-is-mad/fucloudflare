@@ -98,36 +98,44 @@ async fn serve_request(
 ) -> Result<(), BoxError> {
     // QUIC is always TLS 1.3, and has no handshake without a server name to speak of
     req.extensions_mut().insert(super::TlsInfo { version: "TLSv1.3", sni: true, kex: String::new(), ja4: String::new(), client_cert_verified });
-    if req.method() == hyper::Method::CONNECT
-        && req
-            .extensions()
-            .get::<h3::ext::Protocol>()
-            .is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"))
-    {
-        return serve_h3_websocket(edge, peer, port, is_proxy, req, stream).await;
-    }
-    let (mut send, mut recv) = stream.split();
-    let (tx, rx) = mpsc::channel(8);
-    tokio::spawn(async move {
-        loop {
-            let item = match recv.recv_data().await {
-                Ok(Some(mut buf)) => Ok(buf.copy_to_bytes(buf.remaining())),
-                Ok(None) => break,
-                Err(e) => Err(BoxError::from(e.to_string())),
-            };
-            let failed = item.is_err();
-            if tx.send(item).await.is_err() || failed {
-                break;
+    // A WebSocket (extended CONNECT, RFC 9220) goes through the pipeline as any
+    // request; the origin's side comes back in the slot if the origin took it.
+    let websocket = req.method() == hyper::Method::CONNECT
+        && req.extensions().get::<h3::ext::Protocol>().is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"));
+    let slot = super::H3WebSocket::default();
+    let (mut send, recv) = stream.split();
+    let mut recv = Some(recv);
+    let body: Body = if websocket {
+        req.extensions_mut().insert(slot.clone());
+        super::full(Bytes::new())
+    } else {
+        let mut recv = recv.take().expect("the receive side is still here");
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            loop {
+                let item = match recv.recv_data().await {
+                    Ok(Some(mut buf)) => Ok(buf.copy_to_bytes(buf.remaining())),
+                    Ok(None) => break,
+                    Err(e) => Err(BoxError::from(e.to_string())),
+                };
+                let failed = item.is_err();
+                if tx.send(item).await.is_err() || failed {
+                    break;
+                }
             }
-        }
-    });
-    let body: Body = ChannelBody(rx).boxed();
+        });
+        ChannelBody(rx).boxed()
+    };
     let mut req = req.map(|_| body);
     req.extensions_mut().insert(super::proxy::ListenerInfo { port, is_proxy, is_front: false });
     let resp = respond(edge, peer, true, req).await;
 
+    let origin_side = slot.0.lock().unwrap().take().filter(|_| resp.status() == hyper::StatusCode::OK);
     let (parts, mut body) = resp.into_parts();
     send.send_response(Response::from_parts(parts, ())).await?;
+    if let (Some(origin_side), Some(recv)) = (origin_side, recv) {
+        return splice_websocket(send, recv, origin_side.await?).await;
+    }
     while let Some(frame) = body.frame().await {
         match frame?.into_data() {
             Ok(data) => send.send_data(data).await?,
@@ -142,35 +150,14 @@ async fn serve_request(
     Ok(())
 }
 
-async fn serve_h3_websocket(
-    edge: Arc<Edge>,
-    peer: SocketAddr,
-    port: u16,
-    is_proxy: bool,
-    req: Request<()>,
-    stream: RequestStream,
+/// Copy between a WebSocket's HTTP/3 stream and the origin's connection
+/// until either side ends or both are quiet for 5 minutes.
+async fn splice_websocket(
+    mut send: h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    mut recv: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
+    origin_ws: hyper::upgrade::Upgraded,
 ) -> Result<(), BoxError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut send, mut recv) = stream.split();
-    let listener = super::proxy::ListenerInfo { port, is_proxy, is_front: false };
-    let (parts, _) = req.into_parts();
-    let (ws_headers, origin_ws) = match super::open_upstream_websocket(&edge, peer.ip(), true, Some(&listener), &parts).await {
-        Ok(res) => res,
-        Err(e) => {
-            let mut resp = Response::new(());
-            *resp.status_mut() = hyper::StatusCode::from_u16(e.status).unwrap_or(hyper::StatusCode::BAD_GATEWAY);
-            send.send_response(resp).await?;
-            send.finish().await?;
-            return Ok(());
-        }
-    };
-    let mut ok_resp = Response::new(());
-    *ok_resp.status_mut() = hyper::StatusCode::OK;
-    if let Some(proto) = ws_headers.get("sec-websocket-protocol") {
-        ok_resp.headers_mut().insert("sec-websocket-protocol", proto.clone());
-    }
-    send.send_response(ok_resp).await?;
-
     let (mut o_read, mut o_write) = tokio::io::split(hyper_util::rt::TokioIo::new(origin_ws));
     let idle = Duration::from_secs(300);
     let c2o = async {
