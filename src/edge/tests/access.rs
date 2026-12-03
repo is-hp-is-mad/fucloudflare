@@ -1,0 +1,535 @@
+//! Access end to end: the edge, the test origin and an identity provider
+//! of the test's own (discovery, keys, token and userinfo endpoints), with
+//! sign-ins run the way a browser runs them.
+
+use super::*;
+use crate::edge::access::app::AccessApp;
+use crate::edge::access::keys::{b64, AccessSettings, SESSION_TYP};
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+use serde_json::Value;
+use std::collections::HashMap;
+
+const TEAM: &str = "team.example.com";
+const CLIENT: &str = "fucf-access";
+const HTML: &str = "Accept: text/html,application/xhtml+xml\r\n";
+
+/// What the test provider hands out for one code: the token answer, and
+/// the PKCE challenge the code was issued for.
+type Codes = Arc<std::sync::Mutex<HashMap<String, (Value, String)>>>;
+
+struct Provider {
+    issuer: String,
+    key: EcdsaKeyPair,
+    codes: Codes,
+    /// Userinfo answers by access token.
+    userinfo: Arc<std::sync::Mutex<HashMap<String, Value>>>,
+}
+
+impl Provider {
+    /// An ID token signed with the provider's key.
+    fn id_token(&self, claims: &Value) -> String {
+        let input = format!("{}.{}", b64(br#"{"alg":"ES256","kid":"p1","typ":"JWT"}"#), b64(claims.to_string().as_bytes()));
+        let sig = self.key.sign(&ring::rand::SystemRandom::new(), input.as_bytes()).unwrap();
+        format!("{input}.{}", b64(sig.as_ref()))
+    }
+
+    /// The claims of a good ID token for `nonce`.
+    fn claims(&self, nonce: &str, email: &str) -> Value {
+        let now = crate::edge::access::unix_now();
+        json!({ "iss": self.issuer, "aud": CLIENT, "sub": format!("sub-{email}"), "email": email, "name": "Test User", "groups": ["staff"], "exp": now + 300, "iat": now, "nonce": nonce })
+    }
+
+    fn issue(&self, code: &str, answer: Value, challenge: &str) {
+        self.codes.lock().unwrap().insert(code.to_string(), (answer, challenge.to_string()));
+    }
+}
+
+fn form_param(body: &str, name: &str) -> Option<String> {
+    body.split('&').find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        (k == name).then(|| percent_encoding::percent_decode_str(&v.replace('+', " ")).decode_utf8_lossy().into_owned())
+    })
+}
+
+async fn provider() -> Provider {
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let p = key.public_key().as_ref().to_vec();
+    let jwks = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "p1", "use": "sig", "x": b64(&p[1..33]), "y": b64(&p[33..]) }] });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let codes: Codes = Default::default();
+    let userinfo: Arc<std::sync::Mutex<HashMap<String, Value>>> = Default::default();
+    let discovery = json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/authorize"),
+        "token_endpoint": format!("{issuer}/token"),
+        "jwks_uri": format!("{issuer}/jwks"),
+        "userinfo_endpoint": format!("{issuer}/userinfo"),
+        "end_session_endpoint": format!("{issuer}/logout"),
+    });
+    let (c, u) = (codes.clone(), userinfo.clone());
+    let app = axum::Router::new()
+        .route("/.well-known/openid-configuration", axum::routing::get(move || async move { axum::Json(discovery) }))
+        .route("/jwks", axum::routing::get(move || async move { axum::Json(jwks) }))
+        .route(
+            "/token",
+            axum::routing::post(move |body: String| async move {
+                use axum::response::IntoResponse;
+                let refuse = || (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "invalid_grant", "error_description": "invalid or expired code" }))).into_response();
+                let code = form_param(&body, "code").unwrap_or_default();
+                let Some((answer, challenge)) = c.lock().unwrap().remove(&code) else { return refuse() };
+                let verifier = form_param(&body, "code_verifier").unwrap_or_default();
+                let made = b64(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref());
+                let right = made == challenge
+                    && form_param(&body, "client_id").as_deref() == Some(CLIENT)
+                    && form_param(&body, "redirect_uri").as_deref() == Some(&format!("https://{TEAM}/cdn-cgi/access/callback"));
+                if !right {
+                    return refuse();
+                }
+                axum::Json(answer).into_response()
+            }),
+        )
+        .route(
+            "/userinfo",
+            axum::routing::get(move |headers: axum::http::HeaderMap| async move {
+                use axum::response::IntoResponse;
+                let token = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_default().to_string();
+                match u.lock().unwrap().get(&token) {
+                    Some(v) => axum::Json(v.clone()).into_response(),
+                    None => axum::http::StatusCode::UNAUTHORIZED.into_response(),
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Provider { issuer, key, codes, userinfo }
+}
+
+/// The test environment with Access set up: the provider, the settings,
+/// and one application on example.com.
+async fn setup_access(app: Value) -> (Env, Provider, String) {
+    let env = setup().await;
+    let p = provider().await;
+    let s = AccessSettings { team_host: TEAM.into(), issuer: p.issuer.clone(), client_id: CLIENT.into(), client_secret: "test-client-secret".into(), ..Default::default() };
+    env.store.set_access_settings_async(move |_| Ok(s)).await.unwrap();
+    let id = env.store.save_item::<AccessApp>(&env.zone, None, app, true).unwrap().meta.id;
+    (env, p, id)
+}
+
+fn admin_app() -> Value {
+    json!({ "name": "admin", "domain": "example.com", "paths": ["/admin", "/echo-headers"], "include": { "email_domains": ["example.com"] }, "exclude": { "emails": ["mallory@example.com"] } })
+}
+
+fn set_cookies(r: &Reply) -> Vec<String> {
+    r.head.lines().filter_map(|l| l.split_once(':')).filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).map(|(_, v)| v.trim().to_string()).collect()
+}
+
+/// The value of cookie `name` that a reply sets.
+fn cookie_set(r: &Reply, name: &str) -> Option<String> {
+    set_cookies(r).into_iter().find_map(|c| c.split(';').next()?.trim().strip_prefix(&format!("{name}=")).map(str::to_string))
+}
+
+fn query_of(url: &str, name: &str) -> String {
+    form_param(url.split_once('?').map(|(_, q)| q).unwrap_or(""), name).unwrap_or_default()
+}
+
+/// `https://host/path?query` as (host, path and query).
+fn split_url(url: &str) -> (String, String) {
+    let rest = url.strip_prefix("https://").expect("an https URL");
+    let (host, path) = rest.split_once('/').unwrap();
+    (host.to_string(), format!("/{path}"))
+}
+
+/// What a sign-in got to: the provider's authorize URL and the flow cookie
+/// (`name=value`), from a page load of `path` on `host`.
+async fn start(env: &Env, host: &str, path: &str) -> (String, String) {
+    let r = send(env, "GET", host, path, HTML, "").await;
+    assert_eq!(r.status, 302, "{path}: {}", r.head);
+    let login = r.header("location").unwrap().to_string();
+    let (team, login_path) = split_url(&login);
+    assert_eq!(team, TEAM);
+    assert!(login_path.starts_with("/cdn-cgi/access/login?request="), "{login}");
+    let r = get(env, TEAM, &login_path).await;
+    assert_eq!(r.status, 302, "{}", r.body);
+    let flow = set_cookies(&r).into_iter().find(|c| c.starts_with("fucf_access_flow_")).expect("a flow cookie");
+    assert!(flow.contains("HttpOnly") && flow.contains("Secure") && flow.contains("SameSite=Lax") && flow.contains("Path=/cdn-cgi/access/"), "{flow}");
+    (r.header("location").unwrap().to_string(), flow.split(';').next().unwrap().to_string())
+}
+
+/// The callback with what the provider answers for this sign-in; the reply.
+async fn finish(env: &Env, p: &Provider, authorize: &str, flow: &str, answer: Value) -> Reply {
+    let code = format!("code-{}", uuid::Uuid::new_v4().simple());
+    p.issue(&code, answer, &query_of(authorize, "code_challenge"));
+    let state = query_of(authorize, "state");
+    let path = format!("/cdn-cgi/access/callback?code={code}&state={}", percent_encoding::utf8_percent_encode(&state, percent_encoding::NON_ALPHANUMERIC));
+    send(env, "GET", TEAM, &path, &format!("Cookie: {flow}\r\n"), "").await
+}
+
+/// A whole sign-in as `email` to `path` on example.com: the session cookie.
+async fn sign_in(env: &Env, p: &Provider, path: &str, email: &str) -> String {
+    let (authorize, flow) = start(env, "example.com", path).await;
+    let nonce = query_of(&authorize, "nonce");
+    let r = finish(env, p, &authorize, &flow, json!({ "access_token": format!("at-{email}"), "token_type": "Bearer", "id_token": p.id_token(&p.claims(&nonce, email)) })).await;
+    assert_eq!(r.status, 302, "{}", r.body);
+    let (host, back) = split_url(r.header("location").unwrap());
+    assert_eq!(host, "example.com");
+    let r = get(env, "example.com", &back).await;
+    assert_eq!(r.status, 302, "{}", r.body);
+    assert_eq!(r.header("location"), Some(path));
+    cookie_set(&r, "fucf_access").expect("the session cookie")
+}
+
+#[tokio::test]
+async fn a_sign_in_runs_to_the_provider_and_back_and_the_origin_hears_who_signed_in() {
+    let (env, p, app_id) = setup_access(admin_app()).await;
+
+    let (authorize, flow) = start(&env, "example.com", "/admin/page?x=1").await;
+    // the provider is asked by the book: code flow, PKCE, state and nonce, our redirect
+    assert!(authorize.starts_with(&format!("{}/authorize?", p.issuer)), "{authorize}");
+    assert_eq!(query_of(&authorize, "response_type"), "code");
+    assert_eq!(query_of(&authorize, "client_id"), CLIENT);
+    assert_eq!(query_of(&authorize, "redirect_uri"), format!("https://{TEAM}/cdn-cgi/access/callback"));
+    assert_eq!(query_of(&authorize, "scope"), "openid email profile");
+    assert_eq!(query_of(&authorize, "code_challenge_method"), "S256");
+    assert!(!query_of(&authorize, "nonce").is_empty() && !query_of(&authorize, "state").is_empty());
+    assert!(!authorize.contains("test-client-secret"));
+
+    let nonce = query_of(&authorize, "nonce");
+    let r = finish(&env, &p, &authorize, &flow, json!({ "access_token": "at", "id_token": p.id_token(&p.claims(&nonce, "Alice@Example.com")) })).await;
+    assert_eq!(r.status, 302, "{}", r.body);
+    assert!(set_cookies(&r).iter().any(|c| c.starts_with("fucf_access_flow_") && c.contains("Max-Age=0")), "the flow cookie goes");
+    let grant_url = r.header("location").unwrap().to_string();
+    assert!(grant_url.starts_with("https://example.com/cdn-cgi/access/authorized?grant="), "{grant_url}");
+    let (_, back) = split_url(&grant_url);
+    let r = get(&env, "example.com", &back).await;
+    assert_eq!((r.status, r.header("location")), (302, Some("/admin/page?x=1")), "{}", r.body);
+    let set = set_cookies(&r).into_iter().find(|c| c.starts_with("fucf_access=")).unwrap();
+    for part in ["Path=/", "Secure", "HttpOnly", "SameSite=Lax", "Max-Age=86400"] {
+        assert!(set.split(';').any(|p| p.trim() == part), "{part} in {set}");
+    }
+    assert!(!set.to_ascii_lowercase().contains("domain="), "host-only: {set}");
+    let session = cookie_set(&r, "fucf_access").unwrap();
+    // the same grant once more: used
+    assert_eq!(get(&env, "example.com", &back).await.status, 400, "a grant opens one session");
+
+    // signed in: the origin gets who it is, never the visitor's own claims or our cookie
+    let hits = env.hits.load(Ordering::SeqCst);
+    let r = send(&env, "GET", "example.com", "/echo-headers", &format!("Cookie: a=1; fucf_access={session}; b=2\r\nCf-Access-Authenticated-User-Email: root@example.com\r\nCf-Access-Client-Id: forged\r\n"), "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits + 1);
+    assert!(r.body.contains("cf-access-authenticated-user-email: alice@example.com"), "{}", r.body);
+    assert!(r.body.contains(&format!("cf-access-jwt-assertion: {session}")), "{}", r.body);
+    assert!(r.body.contains("cookie: a=1; b=2"), "{}", r.body);
+    assert!(!r.body.contains("root@example.com") && !r.body.contains("forged") && !r.body.contains("fucf_access="), "{}", r.body);
+    // and the assertion checks out against the published keys
+    let r = get(&env, "www.example.com", "/cdn-cgi/access/certs").await;
+    assert_eq!(r.status, 200);
+    let jwks: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(jwks["keys"][0]["alg"], "ES256");
+    assert!(!r.body.contains("pkcs8") && !r.body.contains("\"d\""), "no private key: {}", r.body);
+    let claims = env.store.snapshot().access_keys.verify_jws(&session, crate::edge::access::unix_now()).unwrap();
+    assert_eq!((claims["email"].clone(), claims["host"].clone(), claims["typ"].clone()), (json!("alice@example.com"), json!("example.com"), json!(SESSION_TYP)));
+    assert_eq!(claims["aud"], json!([app_id]));
+
+    // the identity, for the site's own scripts
+    let r = send(&env, "GET", "example.com", "/cdn-cgi/access/get-identity", &format!("Cookie: fucf_access={session}\r\n"), "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let id: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!((id["email"].clone(), id["name"].clone(), id["groups"].clone()), (json!("alice@example.com"), json!("Test User"), json!(["staff"])));
+    assert_eq!(get(&env, "example.com", "/cdn-cgi/access/get-identity").await.status, 401);
+    let r = send(&env, "GET", "www.example.com", "/cdn-cgi/access/get-identity", &format!("Cookie: fucf_access={session}\r\n"), "").await;
+    assert_eq!(r.status, 401, "a cookie of one host says nothing on another");
+
+    // signing out clears the cookie, and offers the provider's sign-out
+    let r = get(&env, "example.com", "/cdn-cgi/access/logout").await;
+    assert_eq!(r.status, 200);
+    assert!(set_cookies(&r).iter().any(|c| c.starts_with("fucf_access=;") && c.contains("Max-Age=0")), "{}", r.head);
+    assert!(r.body.contains(&format!("{}/logout?client_id=", p.issuer)), "{}", r.body);
+
+    // an ID token without an e-mail address: /userinfo fills it in
+    let (authorize, flow) = start(&env, "example.com", "/admin").await;
+    let mut claims = p.claims(&query_of(&authorize, "nonce"), "x@example.com");
+    claims.as_object_mut().unwrap().remove("email");
+    p.userinfo.lock().unwrap().insert("at-ui".into(), json!({ "sub": claims["sub"], "email": "bob@example.com" }));
+    let r = finish(&env, &p, &authorize, &flow, json!({ "access_token": "at-ui", "id_token": p.id_token(&claims) })).await;
+    assert_eq!(r.status, 302, "{}", r.body);
+    // no ID token at all: /userinfo says who it is
+    let (authorize, flow) = start(&env, "example.com", "/admin").await;
+    p.userinfo.lock().unwrap().insert("at-only".into(), json!({ "sub": "u-only", "email": "carol@example.com" }));
+    let r = finish(&env, &p, &authorize, &flow, json!({ "access_token": "at-only" })).await;
+    assert_eq!(r.status, 302, "{}", r.body);
+}
+
+#[tokio::test]
+async fn without_a_cookie_page_loads_are_sent_to_sign_in_and_everything_else_gets_401() {
+    let (env, _p, _) = setup_access(admin_app()).await;
+    let hits = env.hits.load(Ordering::SeqCst);
+    let r = send(&env, "GET", "example.com", "/admin", HTML, "").await;
+    assert_eq!(r.status, 302);
+    assert!(r.header("location").unwrap().starts_with(&format!("https://{TEAM}/cdn-cgi/access/login?request=")));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert_eq!(send(&env, "HEAD", "example.com", "/admin", "Sec-Fetch-Mode: navigate\r\n", "").await.status, 302);
+    for (method, extra) in [
+        ("GET", "Accept: application/json\r\n"),
+        ("GET", ""),
+        ("POST", HTML),
+        ("PUT", "Accept: application/json\r\n"),
+        ("DELETE", ""),
+        ("GET", "Accept: text/html\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"),
+    ] {
+        let r = send(&env, method, "example.com", "/admin/api", extra, if method == "GET" || method == "DELETE" { "" } else { "{}" }).await;
+        assert_eq!(r.status, 401, "{method} {extra}: {}", r.head);
+        assert!(r.header("location").is_none());
+        assert!(r.body.contains("access_required"), "{}", r.body);
+    }
+    // forged identities do not get anybody in
+    for cookie in ["fucf_access=garbage", "fucf_access=a.b.c", "fucf_access="] {
+        assert_eq!(send(&env, "GET", "example.com", "/admin", &format!("Cookie: {cookie}\r\nAccept: application/json\r\n"), "").await.status, 401);
+    }
+    assert_eq!(send(&env, "GET", "example.com", "/admin", "Cf-Access-Jwt-Assertion: x\r\nCf-Access-Authenticated-User-Email: a@example.com\r\n", "").await.status, 401);
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits, "nothing reached the origin");
+    // what no application covers is served as ever
+    assert_eq!(get(&env, "example.com", "/public").await.status, 200);
+    assert_eq!(get(&env, "www.example.com", "/admin").await.status, 200, "another host");
+}
+
+#[tokio::test]
+async fn forged_expired_and_foreign_cookies_open_nothing() {
+    let (env, p, app_id) = setup_access(admin_app()).await;
+    let other = env.store.save_item::<AccessApp>(&env.zone, None, json!({ "name": "billing", "domain": "example.com", "paths": ["/billing"], "include": { "everyone": true } }), true).unwrap().meta.id;
+    let session = sign_in(&env, &p, "/admin", "alice@example.com").await;
+    let ask = async |path: &str, cookie: &str| send(&env, "GET", "example.com", path, &format!("Cookie: fucf_access={cookie}\r\nAccept: application/json\r\n"), "").await.status;
+    assert_eq!(ask("/admin/x", &session).await, 200);
+    assert_eq!(ask("/billing", &session).await, 401, "a cookie for one application does not open another");
+
+    let ring = env.store.snapshot().access_keys.clone();
+    let now = crate::edge::access::unix_now();
+    let mint = |change: &dyn Fn(&mut Value)| {
+        let mut c = json!({ "iss": format!("https://{TEAM}"), "aud": [app_id], "sub": "u1", "email": "alice@example.com", "app": app_id, "apps": { app_id.clone(): now + 3600 }, "host": "example.com", "iat": now, "exp": now + 3600, "typ": SESSION_TYP });
+        change(&mut c);
+        ring.sign_jws(&c).unwrap()
+    };
+    assert_eq!(ask("/admin", &mint(&|_| {})).await, 200, "the key signs what it signs");
+    assert_eq!(ask("/admin", &mint(&|c| c["host"] = json!("www.example.com"))).await, 401, "another host");
+    assert_eq!(ask("/admin", &mint(&|c| c["aud"] = json!([other.clone()]))).await, 401, "another application");
+    assert_eq!(ask("/admin", &mint(&|c| c["exp"] = json!(now - 1))).await, 401, "expired");
+    assert_eq!(ask("/admin", &mint(&|c| c["apps"] = json!({ app_id.clone(): now - 1 }))).await, 401, "its own session over");
+    assert_eq!(ask("/admin", &mint(&|c| c["typ"] = json!("grant"))).await, 401, "not a session");
+    assert_eq!(ask("/admin", &mint(&|c| c["sub"] = json!(""))).await, 401, "nobody");
+    assert_eq!(ask("/admin", &mint(&|c| c["email"] = json!("mallory@example.com"))).await, 403, "excluded");
+    // tampered: the claims changed, the signature kept
+    let good = mint(&|_| {});
+    let parts: Vec<&str> = good.split('.').collect();
+    let evil = json!({ "iss": "x", "aud": [app_id], "sub": "root", "email": "root@example.com", "app": app_id, "host": "example.com", "iat": now, "exp": now + 99999, "typ": SESSION_TYP });
+    assert_eq!(ask("/admin", &format!("{}.{}.{}", parts[0], b64(evil.to_string().as_bytes()), parts[2])).await, 401);
+    // signed by a key that is not ours
+    let stranger = crate::edge::access::keys::Keyring::build(Some(&crate::edge::access::keys::AccessKeys { keys: vec![crate::edge::access::keys::new_key("t".into()).unwrap()], ..Default::default() }));
+    let c = env.store.snapshot().access_keys.verify_jws(&good, now).unwrap();
+    assert_eq!(ask("/admin", &stranger.sign_jws(&c).unwrap()).await, 401);
+    // alg none
+    assert_eq!(ask("/admin", &format!("{}.{}.", b64(br#"{"alg":"none","kid":"x"}"#), parts[1])).await, 401);
+
+    // a rotated key keeps its sessions for the grace; one rotated with no grace does not
+    env.store.rotate_access_keys_async(3600).await.unwrap();
+    assert_eq!(ask("/admin", &session).await, 200);
+    let second = env.store.snapshot().access_keys.clone();
+    let by_second = second.sign_jws(&second.verify_jws(&session, now).unwrap()).unwrap();
+    assert_eq!(ask("/admin", &by_second).await, 200);
+    env.store.rotate_access_keys_async(0).await.unwrap();
+    assert_eq!(ask("/admin", &by_second).await, 401, "retired at once");
+    assert_eq!(ask("/admin", &session).await, 200, "the first key is still in its grace");
+}
+
+#[tokio::test]
+async fn states_grants_and_return_paths_cannot_be_bent() {
+    let (env, p, app_id) = setup_access(admin_app()).await;
+    let env = &env;
+    let callback = async |q: &str, cookie: &str| {
+        let extra = if cookie.is_empty() { String::new() } else { format!("Cookie: {cookie}\r\n") };
+        send(env, "GET", TEAM, &format!("/cdn-cgi/access/callback?{q}"), &extra, "").await
+    };
+    let (authorize, flow) = start(&env, "example.com", "/admin").await;
+    let state = query_of(&authorize, "state");
+    let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+    // a state that was changed, one without its flow cookie, another browser's cookie
+    let (body, tag) = state.split_once('.').unwrap();
+    let mut bent: Value = serde_json::from_slice(&crate::edge::access::keys::unb64(body).unwrap()).unwrap();
+    bent["host"] = json!("evil.example.com");
+    let bent = format!("{}.{tag}", b64(bent.to_string().as_bytes()));
+    assert_eq!(callback(&format!("code=c&state={}", enc(&bent)), &flow).await.status, 400);
+    assert_eq!(callback(&format!("code=c&state={}", enc(&state)), "").await.status, 400, "no flow cookie");
+    let (_, other_flow) = start(&env, "example.com", "/admin").await;
+    let other_value = other_flow.split_once('=').unwrap().1;
+    let my_name = flow.split_once('=').unwrap().0;
+    assert_eq!(callback(&format!("code=c&state={}", enc(&state)), &format!("{my_name}={other_value}")).await.status, 400, "another sign-in's cookie");
+    assert_eq!(callback("code=c", &flow).await.status, 400, "no state");
+    // the login endpoint only on the team host, only with a request it sealed
+    assert_eq!(get(&env, "example.com", "/cdn-cgi/access/login?request=x").await.status, 404);
+    assert_eq!(get(&env, TEAM, "/cdn-cgi/access/login?request=x").await.status, 400);
+    assert_eq!(get(&env, "example.com", &format!("/cdn-cgi/access/callback?code=c&state={}", enc(&state))).await.status, 404);
+    // the provider said no
+    let r = callback(&format!("error=access_denied&state={}", enc(&state)), &flow).await;
+    assert_eq!(r.status, 403);
+    assert!(r.body.contains("access_denied"));
+
+    // grants: sealed by us, for this host and application, fresh, back to a path of the same host
+    let ring = env.store.snapshot().access_keys.clone();
+    let now = crate::edge::access::unix_now();
+    let grant = |host: &str, ret: &str, iat: u64| {
+        let g = crate::edge::access::Grant {
+            app: app_id.clone(),
+            host: host.into(),
+            ret: ret.into(),
+            id: crate::edge::access::app::Identity { sub: "u".into(), email: "alice@example.com".into(), ..Default::default() },
+            iat,
+            exp: iat + crate::edge::access::GRANT_SECS,
+            jti: uuid::Uuid::new_v4().simple().to_string(),
+        };
+        format!("/cdn-cgi/access/authorized?grant={}", enc(&ring.seal(crate::edge::access::GRANT, &g).unwrap()))
+    };
+    let r = get(&env, "example.com", &grant("example.com", "/admin/ok", now)).await;
+    assert_eq!((r.status, r.header("location")), (302, Some("/admin/ok")));
+    let replayed = grant("example.com", "/admin", now);
+    assert_eq!(get(&env, "www.example.com", &replayed).await.status, 400, "a grant for one host on another");
+    assert_eq!(get(&env, "example.com", &grant("example.com", "/admin", now - 61)).await.status, 400, "older than a minute");
+    for ret in ["//evil.example.com/", "/\\evil.example.com", "https://evil.example.com/", "evil.example.com", "/%0d%0aSet-Cookie:x=1\r\n", "/\\/evil.example.com"] {
+        let r = get(&env, "example.com", &grant("example.com", ret, now)).await;
+        assert_eq!(r.status, 400, "{ret:?}: {:?}", r.header("location"));
+        assert!(r.header("location").is_none());
+    }
+    let sealed = query_of(&replayed, "grant");
+    let (body, tag) = sealed.split_once('.').unwrap();
+    let mut bent: Value = serde_json::from_slice(&crate::edge::access::keys::unb64(body).unwrap()).unwrap();
+    bent["id"]["email"] = json!("root@example.com");
+    let bent = format!("{}.{tag}", b64(bent.to_string().as_bytes()));
+    assert_eq!(get(&env, "example.com", &format!("/cdn-cgi/access/authorized?grant={}", enc(&bent))).await.status, 400, "tampered");
+    // a state is no grant
+    assert_eq!(get(&env, "example.com", &format!("/cdn-cgi/access/authorized?grant={}", enc(&state))).await.status, 400);
+    // a return path that could leave the host is never put in a sign-in
+    let r = send(&env, "GET", "example.com", "//admin/x", HTML, "").await;
+    assert_eq!(r.status, 302, "//admin is /admin: {}", r.head);
+    let _ = p;
+}
+
+#[tokio::test]
+async fn the_most_specific_application_decides_segment_by_segment() {
+    let (env, _p, _) = setup_access(admin_app()).await;
+    let save = |v: Value| env.store.save_item::<AccessApp>(&env.zone, None, v, true).unwrap();
+    save(json!({ "name": "health", "domain": "example.com", "paths": ["/admin/healthz"], "decision": "bypass" }));
+    save(json!({ "name": "vault", "domain": "example.com", "paths": ["/vault"], "decision": "deny" }));
+    save(json!({ "name": "subs", "domain": "*.example.com", "decision": "deny" }));
+    save(json!({ "name": "www", "domain": "www.example.com", "paths": ["/open"], "decision": "bypass" }));
+    let status = async |host: &str, path: &str| send(&env, "GET", host, path, "Accept: application/json\r\n", "").await.status;
+    for (path, want) in [
+        ("/admin", 401),
+        ("/admin/", 401),
+        ("/admin/x", 401),
+        ("/administrator", 200),
+        ("/Admin", 200),
+        ("/%2e%2e/admin", 401),
+        ("/x/..%2Fadmin", 401),
+        ("//admin", 401),
+        ("/admin/../admin", 401),
+        ("/%61dmin", 401),
+        ("/admin;x=1", 401),
+        ("/admin/healthz", 200),
+        ("/admin/healthz/deep", 200),
+        ("/admin/healthz/..%2Fsecret", 401),
+        ("/vault", 403),
+        ("/vault/x", 403),
+        ("/public", 200),
+    ] {
+        let hits = env.hits.load(Ordering::SeqCst);
+        let got = status("example.com", path).await;
+        if want == 401 {
+            // refused: by the gate, or before it by the firewall's own traversal check
+            assert!(got == 401 || got == 403, "{path}: {got}");
+            assert_eq!(env.hits.load(Ordering::SeqCst), hits, "{path} reached the origin");
+        } else {
+            assert_eq!(got, want, "{path}");
+        }
+    }
+    // a wildcard below the zone, and an exact host over it
+    assert_eq!(status("www.example.com", "/x").await, 403);
+    assert_eq!(status("www.example.com", "/open/x").await, 200);
+    assert_eq!(status("WWW.Example.COM", "/x").await, 403, "hosts without regard to case");
+    let r = send(&env, "GET", "www.example.com", "/x", HTML, "").await;
+    assert_eq!(r.status, 403);
+    assert!(r.body.contains("Access denied"));
+}
+
+#[tokio::test]
+async fn protected_answers_stay_out_of_the_cache_and_policy_changes_count_at_once() {
+    let (env, p, app_id) = setup_access(admin_app()).await;
+    // public before it was protected: cached, then nobody unsigned gets it
+    assert_eq!(get(&env, "example.com", "/later/app.js").await.header("fcf-cache-status"), Some("MISS"));
+    assert_eq!(get(&env, "example.com", "/later/app.js").await.header("fcf-cache-status"), Some("HIT"));
+    env.store.save_item::<AccessApp>(&env.zone, None, json!({ "name": "later", "domain": "example.com", "paths": ["/later"], "include": { "everyone": true } }), true).unwrap();
+    assert_eq!(send(&env, "GET", "example.com", "/later/app.js", HTML, "").await.status, 302);
+    let r = get(&env, "example.com", "/later/app.js").await;
+    assert_eq!(r.status, 401);
+    assert_ne!(r.header("fcf-cache-status"), Some("HIT"));
+
+    // signed in: from the origin every time, and never kept for anybody else
+    let session = sign_in(&env, &p, "/admin/cached", "alice@example.com").await;
+    let hits = env.hits.load(Ordering::SeqCst);
+    for _ in 0..2 {
+        let r = send(&env, "GET", "example.com", "/admin/cached", &format!("Cookie: fucf_access={session}\r\n"), "").await;
+        assert_eq!(r.status, 200);
+        assert_ne!(r.header("fcf-cache-status"), Some("HIT"));
+    }
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits + 2);
+    assert_eq!(get(&env, "example.com", "/admin/cached").await.status, 401);
+
+    // the policy changes: the same cookie is refused on the next request, with the account named
+    let asked = format!("Cookie: fucf_access={session}\r\nAccept: text/html\r\n");
+    let ok = || send(&env, "GET", "example.com", "/admin", &asked, "");
+    assert_eq!(ok().await.status, 200);
+    env.store.save_item::<AccessApp>(&env.zone, Some(&app_id), json!({ "exclude": { "emails": ["alice@example.com"] } }), false).unwrap();
+    let r = ok().await;
+    assert_eq!(r.status, 403);
+    assert!(r.body.contains("alice@example.com") && r.body.contains("/cdn-cgi/access/logout"), "{}", r.body);
+    env.store.save_item::<AccessApp>(&env.zone, Some(&app_id), json!({ "exclude": {} }), false).unwrap();
+    assert_eq!(ok().await.status, 200);
+    env.store.save_item::<AccessApp>(&env.zone, Some(&app_id), json!({ "decision": "deny" }), false).unwrap();
+    assert_eq!(ok().await.status, 403);
+    env.store.save_item::<AccessApp>(&env.zone, Some(&app_id), json!({ "enabled": false, "decision": "allow" }), false).unwrap();
+    assert_eq!(get(&env, "example.com", "/admin").await.status, 200, "a disabled application protects nothing");
+}
+
+#[tokio::test]
+async fn id_tokens_must_come_from_the_issuer_for_us_with_our_nonce() {
+    let (env, p, _) = setup_access(admin_app()).await;
+    let attempt = async |change: &dyn Fn(&mut Value)| {
+        let (authorize, flow) = start(&env, "example.com", "/admin").await;
+        let mut claims = p.claims(&query_of(&authorize, "nonce"), "alice@example.com");
+        change(&mut claims);
+        finish(&env, &p, &authorize, &flow, json!({ "access_token": "at", "id_token": p.id_token(&claims) })).await
+    };
+    assert_eq!(attempt(&|_| {}).await.status, 302);
+    assert_eq!(attempt(&|c| c["aud"] = json!("someone-else")).await.status, 403, "another client's token");
+    assert_eq!(attempt(&|c| c["iss"] = json!("https://evil.example.com")).await.status, 403, "another issuer");
+    assert_eq!(attempt(&|c| c["nonce"] = json!("not-ours")).await.status, 403, "another sign-in's token");
+    assert_eq!(attempt(&|c| c["exp"] = json!(1)).await.status, 403, "expired");
+    // signed by somebody else
+    let (authorize, flow) = start(&env, "example.com", "/admin").await;
+    let stranger = provider().await;
+    let token = stranger.id_token(&p.claims(&query_of(&authorize, "nonce"), "alice@example.com"));
+    assert_eq!(finish(&env, &p, &authorize, &flow, json!({ "access_token": "at", "id_token": token })).await.status, 403);
+    // a code the provider does not know, or a verifier that is not the sign-in's
+    let (authorize, flow) = start(&env, "example.com", "/admin").await;
+    let code = "code-wrong-challenge";
+    p.issue(code, json!({ "access_token": "at" }), "not-the-challenge");
+    let r = send(&env, "GET", TEAM, &format!("/cdn-cgi/access/callback?code={code}&state={}", percent_encoding::utf8_percent_encode(&query_of(&authorize, "state"), percent_encoding::NON_ALPHANUMERIC)), &format!("Cookie: {flow}\r\n"), "").await;
+    assert_eq!(r.status, 502, "{}", r.body);
+    // signed in fine, but the policy does not let the account through
+    let r = attempt(&|c| c["email"] = json!("mallory@example.com")).await;
+    assert_eq!(r.status, 403);
+    assert!(r.body.contains("mallory@example.com") && r.body.contains("Sign out"), "{}", r.body);
+    let r = attempt(&|c| c["email"] = json!("eve@elsewhere.example")).await;
+    assert_eq!(r.status, 403);
+    // an unverified address counts as none
+    let r = attempt(&|c| c["email_verified"] = json!(false)).await;
+    assert_eq!(r.status, 403);
+}

@@ -95,6 +95,9 @@ pub struct Entry {
     /// What the security rules did to the request: `block`, `challenge`,
     /// `rate_limit`, or empty when they let it through.
     pub action: &'static str,
+    /// The origin was reached through a tunnel (crate::tunnel): `tunnel`
+    /// (the record's way) or `tunnel_fallback` (the origin had failed); empty otherwise.
+    pub via: &'static str,
 }
 
 impl Entry {
@@ -122,6 +125,7 @@ impl Entry {
             "user_agent": self.user_agent,
             "protocol": self.protocol,
             "action": self.action,
+            "origin_via": (!self.via.is_empty()).then_some(self.via),
         })
     }
 }
@@ -177,6 +181,7 @@ pub(super) fn record(edge: &Edge, seen: &Seen, ray: &str, ip: IpAddr, version: V
         user_agent: clip(&seen.user_agent, UA_MAX).to_string(),
         protocol: protocol(version),
         action: action(resp.extensions().get::<WafHit>().is_some(), status, headers.get("fcf-mitigated")),
+        via: resp.extensions().get::<super::tunnel::ViaTunnel>().map_or("", |v| v.0),
     });
 }
 
@@ -675,6 +680,7 @@ pub(crate) fn sample(zone_id: &str, status: u16, path: &str) -> Entry {
         user_agent: "test-agent/1.0".into(),
         protocol: "HTTP/1.1",
         action: "",
+        via: "",
     }
 }
 

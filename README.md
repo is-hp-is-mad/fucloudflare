@@ -48,7 +48,8 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 | `--panel-origin` | 无 | 多节点承载面板：本节点把面板主机名的请求转给运行面板的节点（`ip[:port]`，HTTPS，按面板主机名校验证书），访客地址随 `X-Forwarded-For` 带过去；以面板主机名配置的同步对端也直连这里。这样面板的 DNS 记录可以开代理、解析到任意节点 |
 | `--role` | `peer` | `peer`：可读写的控制面，与 `--peers` 双向同步；`accelerate`：只读的纯加速节点（见"无主对等同步与纯加速节点"） |
 | `--peers` | 无 | 逗号分隔的同步对端：面板主机名或节点主机名（走 HTTPS），或 `http(s)://host:port`。旧的 `--primary` 仍被接受（并入 `--peers`），已不推荐 |
-| `--node-name` | 自动 | 本节点在机群里的名字；默认取 `--edge-ip` 所属的已登记节点 |
+| `--node-name` | 自动 | 本节点在机群里的名字；默认取 `--edge-ip` 所属的已登记节点，没有 `--edge-ip` 时取本机探测到的公网地址所属的节点 |
+| `--auto-register` | `true` | 有 `--peers` 时，没有任何已登记节点与本机对得上（按 `--node-name`、`--edge-ip` 或探测到的公网地址）就把自己登记进机群，并补上自己记录里空着的 `colo`；机群里还没有别的节点时从不登记。`false` 关闭（见"节点自动探测与自动登记"） |
 | `--acme-directory` | Let's Encrypt | 签发托管证书的 CA 的 ACME 目录地址；`off` 关闭。使用即表示同意该 CA 的服务条款 |
 | `--acme-email` | 无 | 留给 CA 的联系邮箱（到期提醒） |
 | `--edge-ip` | 无 | 边缘节点公网 IP；代理记录和 Spectrum 域名解析到它 |
@@ -136,7 +137,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 
 ### 高级回源（记录上的 `origin`）
 
-已代理的 A / AAAA / CNAME 记录可以带一组回源选项，说明"连到这条记录的内容之后，怎么跟它说话"：
+已代理的 A / AAAA / CNAME 记录可以带一组回源选项（`NODE` 记录另见下面），说明"连到这条记录的内容之后，怎么跟它说话"：
 
 ```json
 { "type": "A", "name": "app", "content": "203.0.113.5", "proxied": true,
@@ -150,6 +151,9 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `port` | HTTPS 443 / HTTP 80 | 源站端口 |
 | `scheme` | 跟随区域的 `ssl` 模式 | `http` 或 `https` |
 | `weight` | 1 | 1–100：同名的多个地址按权重轮流分请求（如 3 和 1：每 4 个请求里前一个地址拿 3 个），见区域设置 `session_affinity` |
+| `tunnel` | 无 | 隧道 id：经这个隧道回源（见"隧道"）；只能用记录所在区域的所有者的隧道 |
+| `tunnel_mode` | `fallback` | `only`（总是经隧道，记录内容只是占位）或 `fallback`（源站连不上时才经隧道）；只和 `tunnel` 一起用 |
+| `tunnel_fallback_status` | 无 | `fallback` 时也当作失败、改走隧道的源站状态码（500、502–504、520–527、530，最多 8 个） |
 
 典型用途：源站自己也在别的 CDN 后面（例如用了 Cloudflare 自定义主机名，再配一个优选地址）——记录内容填要连的地址，
 `sni` 填握手用的域名，`host_header` 填真正要访问的域名，两者可以不同。证书是否校验仍由区域的 `ssl` 模式决定
@@ -160,6 +164,36 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
   记录上的选项不再适用（它们描述的是记录内容那个源站）。
 - 同名的多条地址记录各带各的选项；故障转移只在选项相同（`weight` 不算）的地址之间进行。CNAME 记录的选项对它最终解析到的地址生效（这些地址的权重都按 1）。
 - 不影响 DNS 应答，也不影响缓存键（仍按访客访问的域名）。
+- 旧的 `node` 字段（经某个节点回源）不再接受新设置，已有的记录不改就照常工作；要回源到机群里的节点，用下面的 `NODE` 记录。
+
+### 内部回源（`NODE` 记录）
+
+把一个名字回源到机群里某个节点自己身上的服务（它的 127.0.0.1、::1，或只有它连得到的地址）。这是一种单独的记录类型，
+不和 A / AAAA 混在一起：
+
+```json
+{ "type": "NODE", "name": "grafana", "content": "jp", "origin": { "address": "127.0.0.1", "port": 3000 } }
+```
+
+- `content` 是节点名（`GET /nodes` 里的名字），写入时节点必须存在；`origin.address` 默认 `127.0.0.1`，可选 `::1` 或任意地址 / 主机名。
+- 协议默认 HTTP（本机服务很少有证书），`https` 时不校验证书；`port`、`host_header`、`sni`、`weight` 和回源规则照常生效。
+- 总是代理，DNS 应答边缘的地址，不出现在区域导出里；同名不能再有 A / AAAA / CNAME。多条 `NODE` 记录按权重分请求。
+- 请求落在指定节点就直接连地址；落在别的节点时，经 HTTPS 转给指定节点，带一个用机群令牌派生的密钥签名的请求头（只认机群节点的来源地址、60 秒内有效），由它去连。WebSocket、gRPC 都能过。节点之后从列表里删掉的，访问回 530。
+- 面板“DNS 记录”页的“添加内部回源”按钮：下拉选节点，下拉选 127.0.0.1 / ::1 / 其他地址。
+- 只有管理员的区域能用（见下一节）。所有节点升级到这个版本之后再用：旧节点不认识 `NODE`，会把它当成不存在的记录。
+
+### 非管理员区域的回源限制
+
+所有者不是管理员的区域（没有所有者的区域算管理员的）不能回源到机群内部或私有网络：
+
+- 不能建 `NODE` 记录，不能用记录的 `origin.node` 和回源规则的 `origin_node`；
+- 已代理的 A / AAAA 记录、回源规则的 `origin_host`、Spectrum 应用的源站不能是回环、私有、链路本地、CGNAT 等保留地址
+  （`127.0.0.1`、`10.0.0.0/8`、`192.168.0.0/16`、`100.64.0.0/10`、`::1`、`fc00::/7` 等），写入时返回 400；只做 DNS 不代理的记录不限。
+- 回源时解析完名字还会再查一次：CNAME、`origin_host` 或 Spectrum 源站的域名解析到这类地址，以及区域换手前写下的记录，都会被拒绝。
+  分层缓存的上层节点不受影响。
+
+区域是否受限（存在区域上的 `restricted_origins`）跟着所有者的角色走：非管理员建的区域、管理员把区域交给非管理员时立刻设上，
+账户变化（改角色、删用户）时和每 5 分钟在持有账户数据的节点上重新核对一次，并同步到所有节点。
 
 ### 区域设置
 
@@ -169,6 +203,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `mtls` | `off`(默认) / `on` | 只接受出示了有效客户端证书的访客，其余一律 403，见"访客客户端证书（mTLS）" |
 | `always_use_https` | bool（默认关） | HTTP 301 到 HTTPS |
 | `waf` | `block`(默认) / `log` / `off` | 托管规则集模式 |
+| `vuln_patches` | `default`(默认) / `off` | 漏洞虚拟补丁：`default` 跟随账户设置，`off` 这个域名不检查（见"漏洞虚拟补丁"）；和 `waf` 无关 |
 | `development_mode` | bool（默认关） | 绕过缓存 |
 | `http2` | bool（默认开） | 向访客提供 HTTP/2；关闭后 TCP 上只有 HTTP/1.1 |
 | `http3` | bool（默认开） | 提供 HTTP/3 (QUIC)，通过 `Alt-Svc` 头和 HTTPS DNS 记录通告；关闭后两者都不再通告 |
@@ -446,6 +481,9 @@ TLS 1.3 下按访客客户端的偏好选：支持它的浏览器就用它，TLS
 | `/cdn-cgi/script_monitor/report` | 浏览器上报 CSP 违规的地址，只对开了 Page Shield 的域名记录（见"Page Shield 脚本监控"） |
 | `/cdn-cgi/scripts/email-decode.js`、`/cdn-cgi/l/email-protection` | 邮箱地址混淆的还原脚本，和没有脚本时混淆过的 mailto 链接打开的说明页（见"Scrape Shield"） |
 | `/cdn-cgi/scripts/web-analytics.js`、`/cdn-cgi/rum` | 网页分析的统计脚本，和浏览器发送统计的地址，只对开了网页分析的域名记录（见"网页分析（Web Analytics）"） |
+| `/cdn-cgi/access/login`、`callback` | Access 登录的发起和身份提供方的回调，只在 Access 设置的登录主机上应答，其他主机 404（见"Access：要求登录才能访问"） |
+| `/cdn-cgi/access/authorized`、`logout`、`get-identity`、`certs` | Access 在应用主机上写入会话 Cookie、退出、查当前登录者；`certs` 是签名公钥（JWKS），任何主机都应答 |
+| `/cdn-cgi/tunnel/connect`、`/cdn-cgi/tunnel/presence` | 隧道客户端的连接入口和节点之间的在线通告（见"隧道"）；没有有效令牌或签名时和不存在的路径一样回 404 |
 
 `fucf-trace` 的字段：前面是 Cloudflare 的键，含义相同——`fl`（`<dc>f<进程号>`）、`h`（主机名）、`ip`、`ts`、`visit_scheme`、`uag`、
 `colo`（节点的 `colo`，没设时取节点名去掉末尾数字后大写）、`dc`（节点的 `dc`，没设时取节点名末尾的数字，默认 1）、`http`（`http/1.0` / `http/1.1` / `http/2` / `http/3`）、
@@ -532,7 +570,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 
 ## 请求处理顺序
 
-区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → 签名 URL（`paths` 里的路径没有有效签名则 403；算出规则字段）→ `always_use_https` → 去掉 `verify` 参数 → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → AI 爬虫拦截 → Under Attack 质询 → 限速 → 托管规则 → 防盗链 → 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站 → 托管 robots.txt → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
+区域设置 `mtls`（没有经验证的客户端证书则 403，到此为止）→ `/cdn-cgi/`（节点自己应答，到此为止）→ 节点硬限流（超限则到此为止）→ Host 匹配代理记录 → 签名 URL（`paths` 里的路径没有有效签名则 403；算出规则字段）→ `always_use_https` → 去掉 `verify` 参数 → 泄露凭据检测（只算出规则字段）→ 防火墙规则 → API Shield → AI 爬虫拦截 → Under Attack 质询 → 限速 → 漏洞虚拟补丁 → 托管规则 → 防盗链 → Access（没登录、被拒绝或不在名单里则到此为止；暂停代理的域名也检查）→ 重定向规则 → 等候室 → 改写规则（请求侧）→ Snippet（请求侧）→ Worker 路由 → 缓存（缓存规则）→ 回源规则 → 托管改写（请求侧）→ 源站（记录 `origin.tunnel` 为 `only` 时是隧道；`fallback` 时源站连不上才走隧道）→ 托管 robots.txt → 区域设置的响应头（HSTS、浏览器缓存时间）→ 托管改写（响应侧）→ 改写规则（响应侧）→ Snippet（响应侧）→ 邮箱混淆与服务端排除、页面内验证脚本 → 压缩。
 
 - HTTP/3：与 HTTPS 同端口号的 UDP 上提供，HTTPS 响应带 `Alt-Svc` 头引导客户端升级；三种协议共用同一条处理链路。
 - 压缩：客户端支持时对 1 KiB–8 MiB 的文本类响应做 brotli、zstd 或 gzip（源站已压缩的不动）。固定按 brotli → zstd → gzip 的顺序选，`q=0` 的不用；同时支持 br 和 zstd 的浏览器照旧拿 brotli，只支持 zstd 不支持 br 的才拿 zstd（级别 3）。zstd 用的是 C 库（zstd-sys），编译要有 C 编译器，静态（musl）构建照 aws-lc-rs 的设置用 `musl-gcc` 就够。
@@ -585,7 +623,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 - HTTPS：优先使用上传的证书，其次是自动签发的托管证书，都没有则为托管域名即时生成自签名证书（见"证书"一节）。
 - DNS：根域名可以建 CNAME（CNAME 拉平）：应答时不返回 CNAME，而是目标的 A/AAAA；目标在本服务托管的区域内时直接查，
   否则由后台每分钟用系统解析器解析一次。根域名的 CNAME 可以和 MX/TXT 等记录并存，但不能和 A/AAAA 并存。
-- 回源失败返回 Cloudflare 风格状态码：521（连接被拒）、522（超时）、525（TLS 失败）、530（无可用源站）。
+- 回源失败返回 Cloudflare 风格状态码：521（连接被拒）、522（超时）、525（TLS 失败）、530（无可用源站，或经隧道回源而隧道没有在线的连接）。
 
 ## Workers
 
@@ -757,6 +795,22 @@ API 令牌照旧可用（运维脚本、节点间同步、应急），拥有全�
 
 管理员可以在同一页添加 / 删除节点、编辑节点的调度大洲与三档流量限制（摘除 DNS / 开始限速 / 停服及周期与重置日），对节点下指令（`POST /fleet/{节点}/actions {"action": "restart" | "purge_cache"}`：本机立即执行，副本在 5 秒内取走执行），以及发布新版本、撤回并回退或仅忘掉当前发布，见下节。
 
+### 节点自动探测与自动登记
+
+每个节点启动时和此后每小时探测一次自己：公网 IPv4 / IPv6，以及所在地对应的机场三字码（`colo`），结果随状态上报，机群页（`GET /fleet` 的 `detected`）逐台显示，并注明每一项的来源和可信度。
+
+- 地址：`--edge-ip` 优先（原样采用）；其次是本机网卡上的全局单播地址；位于 1:1 NAT 之后的云主机（如 AWS Lightsail）网卡上只有内网地址，就问云的实例元数据服务（AWS EC2 / Lightsail 用 IMDSv2，另支持 GCP、Azure、Oracle、DigitalOcean、Vultr、Hetzner；每个请求 500 毫秒超时，不跟随跳转）；最后问对端（`GET /replication/whoami`，只认机群令牌，IPv4 和 IPv6 分开问）看到的来源地址。内网、回环、链路本地、ULA、CGNAT、文档保留等地址一律不算公网地址。
+- 位置：先看云区域（如 `ap-southeast-5` → `KUL`，`ap-northeast-1` → `NRT`，`eu-north-1` → `ARN`，可信度高）；其次用 `--geoip-db`（GeoLite2-City）里公网地址的坐标找机场：150 公里内有该国主机场就用它，否则用 150 公里内最近的大型机场，否则 100 公里内最近的中型机场（可信度中），再否则最近的大型机场（可信度低）；只知道国家时用该国主机场（可信度低）。机场表来自 OurAirports（公有领域），收有 IATA 代码且有定期航班的大型、中型机场，由 `scripts/gen_airports.py` 生成为 `src/detect/airports.csv`。没有 GeoIP 库时只用云区域，探测不到就留空。
+- `dc` 建议值：节点名末尾的数字；没有数字时取同一 `colo` 下其他节点没用过的最小编号（同在 IAD 的第二台得 2）。
+
+面板每一项探测值旁边有"采用"按钮（`POST /fleet/{节点}/detect/apply`），由管理员逐项决定覆盖配置；添加节点时填好 IP 会按 GeoIP 自动填空着的位置代号、dc 和大洲（`POST /fleet/locate`）。
+
+自动登记（`--auto-register`，默认开启）：带 `--peers` 的节点在第一次与对端同步之后，如果机群里没有与它对得上的记录、且机群里已有别的节点，就自己登记：名字取 `--node-name`，没有时取 `<colo 小写><dc>`（如 `iad2`，与已有名字冲突时顺延），填入探测到的地址、`colo`、`dc`、按国家所在大洲填 `continents`，加速节点的 `role` 为 `accelerate`。新登记的节点带 `awaiting_probe` 标记：在健康探测确认它可达之前，DNS 解析、区域传送和伪装子域都不会给出它的地址；第一个探测到它连续两次可达的对等节点清除这个标记。加速节点自己不写配置，经对端（用机群令牌调 `POST /nodes`、`PATCH /nodes/{id}`）登记。没有 `--node-name` 的节点登记后建议以那个名字重启一次，让所有部分都用上它。
+
+已有记录的节点从不覆盖管理员设置的字段，只补空项：`colo` 为空、节点名本身也不是机场代码（如 `nrt2`）、且探测可信度为高或中时补上 `colo`；IPv4 / IPv6 只在节点自己登记的记录上补空。现有机群的节点都已登记，所以升级后唯一的变化是：`colo` 为空的节点被补上机场代码（错误页和 `/cdn-cgi/fucf-trace` 里的 `colo` 随之从节点名变成机场代码），其余一概不动；不希望这样就用 `--auto-register false`。
+
+滚动升级期间：旧版本节点不认识 `awaiting_probe`，会立即解析到新登记的节点，而且在旧版面板里编辑节点会丢掉 `awaiting_probe` / `auto_registered`。所以在机群全部升级之前，不要启动会自动登记的新节点（新节点加 `--auto-register false`，或手动登记）。
+
 ## 更新时不断连
 
 进程换成另一个二进制（滚动发布、面板的"重启"、或替换 `/usr/local/bin/fucf` 后发 `SIGUSR2`）时，监听的套接字（边缘、HTTP/3、DNS、API、SMTP）
@@ -804,6 +858,87 @@ DNS 记录的 Cloudflare 兼容补充：
   之后若某一步失败，它之前的修改保留（错误信息说明停在哪）——这一点和 Cloudflare 的原子批量不同
 - `GET /zones/{id}/dns_records/export`：BIND 文件（已代理的带 `cf_tags=cf-proxied:true`）；`POST /zones/{id}/dns_records/import`：multipart 字段 `file`（或直接把文件当请求体），`proxied=true` 把能代理的都代理
 - 代理（`proxied`）和自定义回源（`origin`：端口、SNI、Host、协议、节点内回源）照常可用，见上面的“高级回源”
+
+## MCP 接入（给 AI agent 用）
+
+每个节点都内置一个 MCP（Model Context Protocol）服务端：`POST https://<面板域名>/client/v4/mcp`，Streamable HTTP 传输，
+协议版本 2025-06-18（客户端要 2025-03-26 也行），每个请求直接回一个 JSON（不开事件流，也不需要 `Mcp-Session-Id`）。
+Claude Code、Claude Desktop、Cursor 之类的 agent 接上以后，可以直接查域名、改 DNS、清缓存、看/改防火墙规则和 Rulesets、
+上传 Worker、读写 KV、跑 D1 查询、看流量、看机群状态、查请求日志；没有专门工具的，用通用工具 `fucf_api_request`
+调任意 API（先用 `fucf_api_catalogue` 查路由和所需权限）。资源里有完整的 API 文档 `fucf://docs/api.md` 和路由目录
+`fucf://api/catalogue.json`。工具列表、参数和返回格式见 [docs/api.md 的 For agents 一节](docs/api.md#for-agents)。
+
+它不是新的特权入口：agent 的每次工具调用都会变成一次普通 API 请求，带着 agent 自己的凭据经过同一个路由，
+令牌的策略、面板角色、域名归属和请求体校验与直接调用 API 完全相同。没有凭据时和 API 一样回 401；
+权限不够时工具结果是 `isError: true`，里面带 API 原样的错误码（9109、2010……），agent 能看懂并换个做法。
+`GET /client/v4/api_catalogue`（任何有效令牌都能读）给出每条路由的方法、路径、所需的令牌权限组和最低面板角色，
+以及它在 API 文档里的章节；它和路由表、文档由测试对齐，不会漂移。
+
+先给 agent 建一个只够用的令牌（面板：账户与安全 → API 令牌，或者用 API）。例如只读一个域名的 DNS、流量和日志：
+
+```sh
+curl -s -X POST https://panel.example.com/client/v4/user/tokens -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" -d '{
+  "name": "agent (read only)",
+  "policies": [{
+    "effect": "allow",
+    "resources": { "com.cloudflare.api.account.zone.<zone id>": "*" },
+    "permission_groups": [{ "name": "Zone Read" }, { "name": "DNS Read" }, { "name": "Analytics Read" }, { "name": "Logs Read" }]
+  }],
+  "expires_on": "2027-06-30T23:59:59Z"
+}'
+```
+
+要让它改 DNS 再加 `DNS Write`，清缓存加 `Cache Purge`；Workers、KV、D1、机群这些账户级的东西要在资源里写
+`com.cloudflare.api.account.<account id>`，而且写操作只有管理员的令牌才行。还可以加 `condition` 限定来源 IP。
+
+Claude Code（直接走 HTTP，令牌放在请求头里）：
+
+```sh
+claude mcp add --transport http fucf https://panel.example.com/client/v4/mcp \
+  --header "Authorization: Bearer $FUCF_AGENT_TOKEN"
+```
+
+Claude Desktop 等只会启动本地进程、走 stdio 的客户端，用 fucf 自带的桥：`fucf mcp --url <MCP 地址>`，
+令牌只从环境变量 `FUCF_MCP_TOKEN` 读（不做成命令行参数，免得出现在进程列表里）。它从 stdin 逐行读 JSON-RPC，
+POST 给面板，再把应答逐行写到 stdout；`http://` 只允许连本机，令牌不会明文过网络。`claude_desktop_config.json`：
+
+```json
+{
+  "mcpServers": {
+    "fucf": {
+      "command": "/usr/local/bin/fucf",
+      "args": ["mcp", "--url", "https://panel.example.com/client/v4/mcp"],
+      "env": { "FUCF_MCP_TOKEN": "<agent 的令牌>" }
+    }
+  }
+}
+```
+
+Cursor（`~/.cursor/mcp.json` 或项目里的 `.cursor/mcp.json`）可以直接连 HTTP：
+
+```json
+{
+  "mcpServers": {
+    "fucf": {
+      "url": "https://panel.example.com/client/v4/mcp",
+      "headers": { "Authorization": "Bearer <agent 的令牌>" }
+    }
+  }
+}
+```
+
+其他支持 Streamable HTTP 的客户端同理：地址 + `Authorization` 头；只支持 stdio 的就用上面的桥。
+
+安全上要注意：
+- agent 能做的就是这个令牌能做的，一点不多也一点不少。能只读就只读；要写就只给需要的权限组、只给需要的域名，
+  设好过期时间，用完删掉。别把管理员的会话或 Global API Key 给 agent。
+- 工具都标了 `readOnlyHint` / `destructiveHint` / `idempotentHint`。删除记录、覆盖规则、上传 Worker、写 KV、
+  跑 D1 SQL、`fucf_api_request` 都算破坏性操作，让客户端在调用前问你（多数客户端默认如此，别全局放行）。
+- 浏览器发来的请求必须来自面板自己的域名（`--panel-host`）或本机（localhost），否则 403，防 DNS 重绑定。
+- `fucf_api_request` 只能访问 `/client/v4/` 下的路径，`.`、`..`、空段（编码过的也算）和 MCP 端点自己都会被拒绝。
+- 工具读到的内容（请求日志里的 User-Agent、KV 里的值、Worker 源码）可能是别人写的，agent 应当把它们当数据，不当指令。
+- 令牌在面板里随时可以停用、轮换或删除，agent 立刻失去访问。
 
 ## Rulesets API（兼容 Cloudflare）
 
@@ -920,6 +1055,60 @@ DNS 记录的 Cloudflare 兼容补充：
   （`managed_by: auto_firewall_networks`；家庭宽带不会被整网处理；机群节点自己的地址除外）。`auto_firewall_networks=false` 关闭。
 - 攻击潮：窗口内攻击地址数达到 `auto_firewall_surge`（默认 50，0 关闭）时自动进入受攻击模式，攻击停止一小时后恢复原来的级别。
 
+## 漏洞虚拟补丁
+
+按公开漏洞自动更新的防火墙规则（面板：账户主页 → 漏洞虚拟补丁；域名 → 安全 → 托管 WAF 规则集里可以单独关闭）。
+机群里同一时间只有一个节点（在线对等节点里的领头者，和 ACME、Workers Cron 是同一个）每 `interval_hours` 小时（默认 6）获取：
+
+- CISA 的 [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) 目录（JSON；美国政府作品，公有领域）：哪些 CVE 正在被在野利用，从什么时候开始；
+- ProjectDiscovery 的 [nuclei-templates](https://github.com/projectdiscovery/nuclei-templates)（MIT 许可）里的 CVE 模板：先读索引 `cves.json`，再读要用的每个 CVE 的模板。
+
+每个模板里的请求被转成**利用请求**的特征，从不看响应：方法、路径（模板变量那一段可以是除 `/` 以外的任何内容）、
+以及查询串、请求体或请求头里最多三段标志着利用的片段（`../`、`${jndi:`、`<?php`、OGNL 表达式、shell 命令等）。
+路径和片段都先解码（一次和两次）、转小写、去掉空白再比较，路径里连续的 `../` 不管有几层都算一样。
+没法有把握地转成这种特征的模板直接跳过，原因记在状态里：只读版本号的（readme、`compare_versions`），
+路径是每个网站都有的（`/`、`/login`、`/wp-login.php` 等）而又没有利用片段的，只在响应里判断的。
+有利用片段又在专门路径上的特征可信度是 `high`，其余是 `medium`。每条规则记着来源：CVE、模板 ID、读取的 URL、列入 KEV 的日期。
+
+规则是一个随配置同步、带版本号的集合，整个机群只存一份（不按域名存），在限速之后、托管规则之前检查，
+对 `vuln_patches` 不是 `off` 的所有域名生效，和 `waf` 设置无关（关掉托管 WAF 不会关掉它）。
+命中记成安全事件，来源 `vuln_patch`，规则 ID 是 CVE 编号；拦截时和防火墙一样回 403。每条规则的动作：
+
+- KEV 目录里的、可信度 `high` 的：`kev_action`（默认 `block` 拦截）；其他：`other_action`（默认 `log` 只记录）；
+- **观察期**：新加进来的规则先只记录 `probation_hours` 小时（默认 24，0 表示立即按默认动作），之后才拦截。
+  这样一条写坏了的特征会先出现在安全事件里，而不是先拦下正常访客；获取到新规则后留意来源为 `vuln_patch` 的安全事件；
+- 单条规则可以单独设置：停用，或者指定动作（立即生效，不走观察期）。
+
+```
+GET    /vuln_patches                         设置、规则源状态、负责获取的节点
+PATCH  /vuln_patches                         {"enabled", "kev_action", "other_action", "kev_urls", "index_url", "templates_url",
+                                              "interval_hours", "probation_hours", "include_non_kev", "max_rules"}
+GET    /vuln_patches/status                  上次尝试和成功的时间、节点、各种计数、跳过的模板、错误
+POST   /vuln_patches/refresh                 立即获取（负责获取的节点一分钟内开始）
+GET    /vuln_patches/rules?search=&cve=&kev=&action=&hits=&on_probation=&page=&per_page=
+GET    /vuln_patches/rules/{rule_id}         一条规则：特征、来源、动作、命中
+PATCH  /vuln_patches/rules/{rule_id}         {"enabled": false} 或 {"action": "block" | "log" | "default"}
+```
+
+- 设置：`enabled`（默认开：获取并检查），`kev_urls`（1–4 个，依次尝试；默认 CISA 自己的和它在 GitHub 上的副本），
+  `index_url`、`templates_url`（默认 GitHub 上的 nuclei-templates；模板的 `file_path` 接在 `templates_url` 后面），
+  `interval_hours`（1–168），`probation_hours`（0–720），`include_non_kev`（默认关：只收 KEV 目录里的 CVE；开了收录全部 CVE 模板，用 `other_action`），
+  `max_rules`（1–10000，默认 2000；先 KEV 的、列入越晚越靠前，再按严重程度）。规则源地址只能是不带用户名密码的 `https://`。
+- 读要 Account WAF Read 权限（面板的所有角色都能看）；改设置、单条规则和立即获取要管理员（Account WAF Write）。
+  命中次数来自应答的节点保存的安全事件，只算调用者看得到的域名。
+- 规则源是不可信的输入：下载有大小上限（目录 16 MiB、索引 32 MiB、每个模板 256 KiB）和时间上限（每次 30 秒，每轮 15 分钟），
+  只连公网地址（解析后再检查），不跟随跳转。模板用有上限的 YAML 读取器解析，里面的东西一律不执行，模板自己的正则从不编译：
+  边缘用的模式由转义后的字面片段拼成，用线性时间的 `regex` 库并限制大小。规则数、每条规则的特征数（16）、每个特征的片段数（3 个，每个 64 字节）、
+  路径长度（512 字节）和每轮读取的模板数（1500）都有上限。
+- 获取失败时保留上一次的规则；索引比上次少了一半以上也当作失败。模板读过之后一周再重读；跳过的模板一周内不再看。
+- 检查很便宜：特征按路径的第一段归档，先比方法，再比路径，最后才比片段；有 1000 条规则时每个请求的开销由测试 `a_thousand_rules_cost_little_per_request` 量出来。
+- 有 KEV 规则命中时可以发告警 `vuln_patch_kev`（见"告警"）。
+
+**它做不到的**：它不能代替打补丁。特征只能认出和公开的利用代码长得像的请求（攻击者把路径或编码改得超出这里的规范化范围就会漏过），
+多步的模板按每一步单独匹配，没有公开 nuclei 模板的漏洞它一无所知。源站后面的软件还是要及时升级。
+
+滚动升级时：老版本的节点不认识这些规则和域名设置 `vuln_patches`，在所有节点都升级之前，不要指望这些规则在老节点上生效，也不要在老节点上改域名设置（老节点改别的设置时会把 `vuln_patches` 丢掉）。
+
 ## 告警
 
 出事时主动通知（面板：告警）。通道有两种：Webhook（POST 一段 JSON）和 Telegram 机器人（机器人令牌加 chat id）。
@@ -935,6 +1124,7 @@ DNS 记录的 Cloudflare 兼容补充：
 | `under_attack` | 域名被自动防火墙切到受攻击模式（手动开的不算） |
 | `origin_errors` | 某域名 5 分钟内有 3 次回源错误事件；之后整整 5 分钟没有回源错误才算恢复 |
 | `new_script` | 开了 Page Shield 告警的域名一小时内出现第一次见到的脚本；消息里列出前 5 个，其余只计数。之后的小时里又有新脚本会再通知，所以一个域名最多一小时通知一次；一小时没有新脚本算恢复 |
+| `vuln_patch_kev` | 域名一小时内有请求命中了 KEV 目录里的 CVE 的漏洞虚拟补丁（拦截或只记录都算，见"漏洞虚拟补丁"）；消息里列出前 5 个 CVE，其余只计数。一个域名最多一小时通知一次；一小时没有这样的命中算恢复 |
 
 ```
 /alerts/channels[/{id}]       GET POST PUT PATCH DELETE   {"name", "kind": "webhook|telegram", "enabled", "events": [...], "url", "bot_token", "chat_id"}
@@ -946,6 +1136,127 @@ DNS 记录的 Cloudflare 兼容补充：
 - `events` 至少选一个；未知的事件名会被拒绝。最多 20 个通道。改通道要管理员；API 令牌要 Notifications Read / Write（Fleet 权限不包括它）。
 - 接口返回里令牌显示为 `***`、Webhook 地址只显示到域名（`https://host/***`）；原样送回打码后的值（或留空）会保留原来的，
   所以面板里改别的字段不会弄丢密钥。通道随配置同步、也在备份里，密钥一起。
+
+## 隧道（内网穿透，类似 Cloudflare Tunnel）
+
+把内网里的服务（没有公网 IP、不能开端口）经边缘发布出去：内网的机器上运行 `fucf tunnel run`，它主动连到边缘节点，
+访客的请求再顺着这条连接送进内网（面板：隧道）。和 cloudflared 一样是"远程管理"的：路由规则存在边缘上，客户端连上时由边缘下发，改了马上推送。
+
+### 建隧道、跑客户端
+
+1. 面板“隧道”页（或 `POST /accounts/{account_id}/cfd_tunnel`）创建隧道，填名称和路由规则。**令牌只显示这一次**；
+   存下来的只是密钥的 SHA-256，丢了只能轮换（`POST …/cfd_tunnel/{id}/token`，旧令牌立即失效，用它的连接马上断开）。
+2. 在内网机器上运行（同一个 `fucf` 二进制；不带子命令时 `fucf` 的行为和以前完全一样）：
+
+```bash
+fucf tunnel run --token <令牌>                                # 按边缘下发的路由规则转发
+fucf tunnel run --token <令牌> --url http://127.0.0.1:8080    # 规则都不命中的请求交给这个服务
+FUCF_TUNNEL_TOKEN=<令牌> fucf tunnel run                       # 令牌也可以放环境变量，不出现在进程列表里
+fucf tunnel run --token <令牌> --edge 192.0.2.10,192.0.2.20:8443   # 直连这些节点（不查 DNS、不用边缘告知的节点）
+```
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `--token` / `FUCF_TUNNEL_TOKEN` | — | 隧道令牌：base64url 的 `{"t": 隧道 id, "s": 密钥, "e": 连接地址}` |
+| `--url` | 无 | `http://主机:端口` 或 `https://主机:端口`：没有路由规则命中的请求都交给它；不给时这些请求得到 404 |
+| `--edge` | 无 | 逗号分隔的节点地址（`ip`、`ip:端口`、`[ipv6]:端口`）；给了就只连这些，SNI 仍是令牌里的连接地址 |
+| `--edge-connections` | 2 | 同时保持几条连接（1–8），每条连不同的节点 |
+| `--edge-port` | 443 | 节点地址没写端口时用的端口 |
+
+客户端只是一个连接器：不打开配置库，不起 DNS、监听端口或其他节点的功能。断线后按 1 秒到 60 秒的随机退避重连。
+
+systemd 示例（`/etc/fucf/tunnel.env` 里写 `FUCF_TUNNEL_TOKEN=…`，权限 600）：
+
+```ini
+[Unit]
+Description=fucf tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/fucf/tunnel.env
+ExecStart=/usr/local/bin/fucf tunnel run
+Restart=always
+RestartSec=5
+DynamicUser=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### 路由规则（ingress）
+
+按顺序匹配，第一条命中的决定交给哪个内网服务；只有最后一条可以不写 `hostname`（兜底）。最多 64 条。
+
+```json
+{ "config": { "ingress": [
+  { "hostname": "app.example.com", "service": "http://127.0.0.1:8080" },
+  { "hostname": "*.example.com", "path": "/api", "service": "https://192.0.2.5:8443",
+    "originRequest": { "noTLSVerify": true, "originServerName": "api.internal.example", "httpHostHeader": "api.internal.example" } },
+  { "service": "http_status:404" }
+] } }
+```
+
+- `hostname`：精确的主机名，或 `*.example.com`（其下任意一级或多级名字，不含 `example.com` 本身）。用户自己的隧道只能写自己的域名下的名字。
+- `path`：路径前缀，按整段匹配（`/api` 匹配 `/api` 和 `/api/x`，不匹配 `/apix`）。
+- `service`：`http://主机[:端口]`、`https://主机[:端口]`（不带路径），或 `http_status:<状态码>`（客户端自己应答）。
+- `originRequest`（也可写成 `origin_request`，字段 `no_tls_verify` 等）：`noTLSVerify` 不校验服务的证书，`originServerName` 是握手时的 SNI（也按它校验证书），
+  `httpHostHeader` 替换发给服务的 `Host`（默认是访客访问的主机名）。
+- 客户端只把请求发往这些规则或它自己的 `--url` 里的服务，边缘发来别的目标也不会去连。
+
+### 让记录走隧道
+
+已代理的 A / AAAA / CNAME 记录的 `origin` 里加 `tunnel`（见"高级回源"）：
+
+```json
+{ "type": "AAAA", "name": "app", "content": "100::", "proxied": true, "origin": { "tunnel": "<隧道 id>", "tunnel_mode": "only" } }
+{ "type": "A", "name": "www", "content": "203.0.113.5", "proxied": true,
+  "origin": { "tunnel": "<隧道 id>", "tunnel_mode": "fallback", "tunnel_fallback_status": [502, 503, 504] } }
+```
+
+- `only`：总是经隧道，记录的内容只是占位（像 Cloudflare 的 `<id>.cfargotunnel.com`），建议写 AAAA `100::`（丢弃前缀，不会被访问）。
+- `fallback`（默认）：先照常连记录里的源站；**连不上**时改走隧道。"连不上"指：DNS 解析失败、连接被拒、连接或 TLS 握手超时、TLS 失败、收到响应头之前连接被重置。
+  源站回 5xx 不算失败，访客照样拿到这个 5xx；除非记录的 `tunnel_fallback_status` 列出了这个状态码（可选 500、502–504、520–527、530，最多 8 个，只用于 `fallback`）。
+- 断路器：一次失败后，这个节点上这条记录（区域 + 主机名）的请求 30 秒内直接走隧道，之后再试源站。
+- 请求体：`fallback` 的记录在回源前先读入不超过 1 MiB 的请求体，失败时原样经隧道重发；更大的请求体边收边发，失败了不能重发，访客得到源站的错误（521/522 等）。
+  WebSocket 升级只在 `only` 或断路器打开时走隧道（第一次失败照常报错，之后 30 秒内走隧道）。
+- 只改"回源"这一步：缓存、WAF、规则、Worker 等照旧。请求日志里这类请求的 `origin_via` 是 `tunnel` 或 `tunnel_fallback`；每次回退都以 warn 级别记日志。
+- 归属：记录所在区域的所有者和隧道的所有者必须相同（管理员的隧道只给管理员的区域，用户的隧道只给自己的区域），在配置层面检查，导入和批量修改也一样；
+  区域易主后，原所有者的隧道不再接这个域名的请求（访客看到隧道离线页）。有记录在用的隧道不能删除。
+- 没有任何节点连着这个隧道时，访客得到 **530**"隧道当前没有在线的连接"错误页（中英文，和其他边缘错误页一样）。
+
+### 节点之间
+
+- 客户端连上任一节点即可。节点每 5 秒（连接有变化时立刻）用签名的 `POST /cdn-cgi/tunnel/presence` 告诉其他节点自己连着哪些隧道，15 秒没再说就忘掉；不写进配置。
+- 访客落在没有连接的节点上时，这个节点用 HTTPS 把请求转给有连接的节点（SNI 是访客的主机名，带 `fucf-tunnel-relay` 签名头，密钥由机群的 API 令牌派生，
+  只接受来自机群节点地址的转发），那边直接送进隧道，不再走一遍处理链路。访客自己带的 `fucf-tunnel-*` 头一律去掉。
+- 每个隧道在每个节点上最多 4 条连接，再多的连接请求得到 429。连接建立时边缘在 101 应答里告诉客户端其他健康、启用的节点的地址，客户端用同一个 SNI 去连，凑够 `--edge-connections` 条。
+- 纯加速节点（随机令牌）不能和其他节点互相转发；在加速节点上连着的隧道只服务落在这个节点上的访客。
+
+### 防封锁：线上看起来是什么，保证不了什么
+
+客户端连节点的 TCP 443，TLS 1.3，SNI 是令牌里的连接地址，ALPN `http/1.1`，正常校验证书；然后发一个和 WebSocket 升级一模一样的
+`GET /cdn-cgi/tunnel/connect`（`Upgrade: websocket`、`Sec-WebSocket-Key`，令牌在 `Authorization: Bearer` 里），边缘回 `101`。
+之后这条连接里跑 HTTP/2（边缘是客户端，内网的客户端是服务端），每 20 秒一个 HTTP/2 PING 保活。
+
+- 主动探测：令牌不对、被轮换、格式错、没有升级头时，边缘的应答和任何不存在的 `/cdn-cgi/` 路径完全一样（同样的 404 页面和响应头）；同一个地址 10 分钟内失败 20 次后，
+  即使令牌正确也这样应答（同一出口地址后面的探测会连累正经客户端，注意）。
+- 能做到的：外观是一条到 443、证书正常的 HTTPS 长连接（WebSocket 式），不是自定义协议；SNI 和证书都是真实站点。
+- 做不到的：
+  - TLS 指纹是 rustls 的，不是浏览器的；JA3/JA4 指纹识别能把它和浏览器区分开。
+  - 流量形态：一条长期存在、双向持续有数据的连接，统计特征和普通网页浏览不同，"长连接 + 大流量"的识别策略可能命中。
+  - SNI 是明文：连接地址必须是没被封锁的域名（可以换成机群服务的任何一个有真实证书的主机名，改 `connect_host` 后重新生成令牌，或直接用 `--edge` 连 IP 同时保留 SNI）。
+  - 节点 IP 本身可以被封；多准备几个节点，或者用 `--edge` 指定没被封的节点地址。
+  - 只走 TCP：不经 HTTP/3 前置和 QUIC，也没有 ECH。
+- 令牌等同密码：谁拿到它谁就能把这个隧道接到自己的机器上（接管访客流量）；泄露就轮换。
+
+### 限制
+
+- 只支持 HTTP(S) 服务（含 WebSocket，经 RFC 8441 扩展 CONNECT 在 HTTP/2 里转发）；不支持任意 TCP/UDP（ssh、rdp 等）、gRPC 经隧道未专门测试。
+- 访客请求经转发节点时多一跳 HTTPS；转发节点之间不复用连接池。
+- 连接、在线状态、请求和回退计数都只在各节点内存里（`GET …/connections` 返回本节点的计数），重启清零。
+- 滚动升级：旧版本的节点不认识 `tunnels` 集合和记录上的隧道字段，按后写者胜同步时可能把它们丢掉；所有节点升级到新版本之前不要建隧道或给记录配隧道。
 
 ## 人机验证组件（兼容 Turnstile 的用法）
 
@@ -1270,6 +1581,106 @@ echo "https://example.com${path}?verify=${exp}-${mac}"
 - 令牌权限是 Firewall Services Read / Write。普通用户能管理自己域名的密钥，只读用户只能看（看不到密钥本身）。Cloudflare 没有这样的接口（它用规则函数
   `is_timed_hmac_valid_v0` 或 Worker 做），接口形状是 fucf 自己的。
 
+## Access：要求登录才能访问
+
+像 Cloudflare Access 那样，让某个主机名或某些路径先登录才能打开：边缘自己跑 OpenID Connect 授权码流程（带 PKCE、state 和 nonce），
+身份提供方用机群自己的（比如随仓的 `workers/auth/` 认证 Worker，或任何标准的 OIDC 服务），登录后按应用的规则决定谁能进，
+再把登录者的邮箱和一个签名过的令牌交给源站。面板：账户 → Access 设置（管理员）；域名 → 安全 → Access 应用。
+
+### 配置身份提供方（账户级，只有管理员）
+
+```
+GET    /access/settings          {"team_host", "issuer", "client_id", "has_client_secret", "scopes", "effective": {...}}
+PUT    /access/settings          整体替换；PATCH 只改给出的字段
+POST   /access/settings/test     读一遍身份提供方的发现文档（不缓存、不保存），可带要试的字段
+POST   /access/settings/builtin  {"team_host": 可选}：直接用机群内置的认证服务做身份提供方（见下）
+GET    /access/keys              签名密钥的 ID 和时间（不含私钥）
+POST   /access/keys/rotate       {"grace_seconds": 86400}：换新的当前密钥，旧的在宽限期内仍然有效（默认 1 天，最长 30 天）
+```
+
+- `issuer`：身份提供方的 issuer，`https://` 开头（只有回环地址才能用 `http://`），边缘读它的 `/.well-known/openid-configuration`（缓存一小时）。
+- `client_id`、`client_secret`：在身份提供方注册的客户端。密钥只写不读：任何回答里只有 `has_client_secret`；PATCH 不带它（或给 `null`）保持原样，给空串清掉（公开客户端，只靠 PKCE）。
+- `team_host`：登录回调落在哪个主机名上，默认是 issuer 的主机名。它必须是本机群代理的主机名（经过本边缘），因为 `/cdn-cgi/access/callback` 由边缘自己应答。
+- `scopes`：默认 `openid email profile`，必须含 `openid`。
+- 回调地址是 `https://<team_host>/cdn-cgi/access/callback`，在身份提供方那边登记这个地址（`effective.redirect_uri` 给出完整的值）。
+- 签名密钥（ES256，P-256）在第一次保存设置时生成，在节点之间同步；会话 Cookie 和发给源站的令牌都用它签。公钥在任何代理主机的 `/cdn-cgi/access/certs`。
+
+最省事的是用内置的认证服务（"认证服务"一节）：开启它之后，在面板 Access 设置里点"用内置认证服务"，或者
+
+```bash
+curl -X POST https://<面板>/client/v4/access/settings/builtin -H "Authorization: Bearer $TOKEN" -d '{}'
+```
+
+它会在认证服务里登记客户端 `fucf-access`（回调 `https://<登录主机>/cdn-cgi/access/callback`，受信任，不弹授权页），
+再把 issuer、客户端 ID 和密钥写进 Access 设置。登录主机默认是认证服务自己的主机名，也可以用 `team_host` 换一个；
+再跑一次只会补上新的回调地址，密钥不变。认证服务里已经有 `fucf-access` 但 Access 设置里没有它的密钥时回 409，
+在认证服务的管理页删掉那个客户端再跑。认证服务没开启时回 400。
+
+用机群自己的认证 Worker（或者别的 OIDC 服务）做身份提供方的例子（主机名都是示意）：认证 Worker 在 `auth.example.com` 上运行，issuer 是 `https://auth.example.com`。
+在它那里注册一个客户端，回调地址填 `https://auth.example.com/cdn-cgi/access/callback`，然后：
+
+```bash
+curl -X PUT https://<面板>/client/v4/access/settings -H "Authorization: Bearer $TOKEN" \
+  -d '{"issuer": "https://auth.example.com", "client_id": "fucf-access", "client_secret": "<注册时拿到的密钥>"}'
+curl -X POST https://<面板>/client/v4/access/settings/test -H "Authorization: Bearer $TOKEN"   # 看发现文档读不读得到
+```
+
+登录主机和认证 Worker 是同一个主机名时也没关系：`/cdn-cgi/access/` 下的路径在 Worker 路由之前由边缘应答，Worker 看不到它们。
+
+### Access 应用（每个域名）
+
+```
+GET|POST              /zones/{id}/access/apps
+GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
+```
+
+```json
+{ "name": "后台", "domain": "app.example.com", "paths": ["/admin"], "decision": "allow",
+  "include": { "email_domains": ["example.com"] }, "exclude": { "emails": ["contractor@example.com"] },
+  "groups_claim": "groups", "session_duration": "24h", "enabled": true }
+```
+
+- `domain`：这个域名下的一个主机名，或 `*.sub.example.com`（它下面所有的名字，不含它自己）。`paths`：路径前缀，按整段匹配：`/admin` 包括 `/admin`、`/admin/x`，
+  不包括 `/administrator`；留空表示整个主机。比较前先把路径规范化（解码百分号编码，去掉 `.`、`..` 和空段，`;` 之后的参数不算），区分大小写，
+  所以 `//admin`、`/%61dmin`、`/x/../admin` 都算 `/admin`。
+- 一个请求只看最具体的那个应用：精确主机名优先于通配，同一主机上路径最长的优先。两个应用一样具体（同一主机、同一路径）在保存时就报错。
+- `decision`：`allow` 要登录并按规则放行；`bypass` 不要求登录（在受保护的路径里开口子，如 `/admin/healthz`）；`deny` 一律 403。
+- 规则：`include` 至少命中一条才放行，命中 `exclude` 的一条就拒绝（排除优先）。每组可以有 `everyone`（任何登录了的人）、`emails`（不分大小写）、
+  `email_domains`（`example.com` 只算 `a@example.com`）、`groups`（身份提供方在 `groups_claim` 字段里给的值，区分大小写）。
+  身份提供方明确说邮箱没验证过（`email_verified: false`）时，邮箱按没有算。
+- `session_duration`：会话时长，如 `30m`、`8h`，默认 `24h`，最长 `720h`（30 天）。
+- 规则在每个请求上按当前配置重新判断：改了规则、停用或删除应用，下一个请求就生效，不用等会话过期。
+- 普通用户管理自己域名的应用，只读用户只能看。令牌权限：应用是 Access: Apps and Policies Read / Write（域名级），
+  设置和密钥是 Access: Organizations, Identity Providers, and Groups Read / Write（账户级）。
+
+### 访客看到什么
+
+- 没有有效会话的页面访问（GET / HEAD，`Accept` 含 `text/html` 或 `Sec-Fetch-Mode: navigate`，不是 WebSocket 升级）：302 到登录主机，
+  登录后回到原来的路径和查询串。其他请求（API 调用、POST、WebSocket，包括 HTTP/2、HTTP/3 和 HTTP/3 前置上的）回 401 JSON
+  `{"success": false, "error": "access_required"}`，不跳转。
+- 登录成功但规则不放行：403 页面，写明登录的是哪个账户，带退出链接（`/cdn-cgi/access/logout`）。`deny` 应用：403。还没配置身份提供方：503。
+- 会话 Cookie 是 `fucf_access`：只属于这个主机名（没有 `Domain`）、`Secure`、`HttpOnly`、`SameSite=Lax`、`Path=/`，内容是 ES256 签名的 JWT。
+  它只对签发时的主机名和应用有效：同一主机上另一个应用要另外登录（之后两个应用共用一个 Cookie），别的主机名完全不认。
+- 登录流程里的中间值（发往登录主机的请求、state、回到应用主机的一次性授权）都用 Access 密钥签过，改一个字就作废；授权 60 秒内有效、
+  只能用于签发时的主机名和应用、每个节点上只能用一次；登录后只会跳回同一主机名下的路径。
+- `/cdn-cgi/access/get-identity` 返回当前主机上的登录者（`sub`、`email`、`name`、`groups`、`apps`），没登录 401。
+  `/cdn-cgi/access/logout` 清掉本主机的 Cookie，如果身份提供方有 `end_session_endpoint` 还给一个同时退出的链接。
+
+### 源站看到什么
+
+- 访客自己发来的 `Cf-Access-*` 请求头总是去掉（不管这个路径受不受保护），`Cookie` 里的 `fucf_access` 和登录流程的 Cookie 也去掉。
+- 登录了的请求加上 `Cf-Access-Authenticated-User-Email` 和 `Cf-Access-Jwt-Assertion`（就是会话令牌）。源站可以用 `/cdn-cgi/access/certs` 的公钥验它：
+  `iss` 是 `https://<team_host>`，`aud` 是应用 ID 的列表，`host` 是主机名，还有 `email`、`sub`、`exp`。
+- 带登录身份的请求不走共享缓存（不读也不写），所以一个人登录后看到的内容不会给别人；没登录的请求在 Access 这一步就停下，也到不了缓存。
+  `bypass` 的路径照常缓存。
+
+### 注意
+
+- 先把所有节点升级到带 Access 的版本，再建应用：旧版本的节点不认识 Access 应用，会照常放行。
+- 授权只在每个节点上限用一次；同一个授权在 60 秒内被拿到另一个节点上还能再用一次（它仍然只对原来的主机名、应用和登录者有效）。
+- 两个节点几乎同时第一次生成签名密钥时，同步后只留下一把，另一把签的会话要重新登录（只在刚开始配置的那一刻）。
+- 不覆盖原生反向代理（Caddy 式）规则和 Spectrum 转发；Worker 发给域名的子请求不经过 Access（Worker 是管理员写的代码，能拿到受保护路径的内容）。
+
 ## 托管改写（Managed Transforms）
 
 一组固定的请求头 / 响应头改动，逐个开关，接口和 id 照 Cloudflare 的 Managed Transforms。面板：域名 → 规则 → 托管改写；
@@ -1538,11 +1949,17 @@ env.CLICKS.writeDataPoint({ blobs: [new URL(request.url).pathname], doubles: [1]
 - **原生反向代理**：通过 `--proxy-listen`（HTTP/1.1 + h2c）、`--proxy-tls-listen`（TLS + HTTP/2 + HTTP/1.1）与 `--proxy-h3-listen`（QUIC / HTTP/3）直接承担反代；支持 HTTP/2 WebSocket（RFC 8441 Extended CONNECT）与 HTTP/3 WebSocket（RFC 9220）。
 - **Hysteria 2 回落与 QUIC SNI 分流**：支持与 Hysteria 2 共存——既可通过 `--quic-fallback` 与 `--quic-fallback-sni` 在同一 UDP 443 端口解密 QUIC Initial SNI 并分流非托管流量，也可通过 `/client/v4/proxy/rules` 配置 `is_fallback: true` 兜底规则为 Hysteria 2 masquerade（`--h3-front-listen`）或未匹配的反代主机提供回落响应。
 - **`/cdn-cgi/*` 可定制路由**：内置 `/cdn-cgi/fucf-trace`、`/cdn-cgi/limit/*` 与 `/cdn-cgi/fucf-warp`（配置 `--warp-upstream` 时可同时路由 `/cdn-cgi/warp` 至本地流式后端）；此外，`/client/v4/proxy/rules` 优先于内置 `/cdn-cgi/*` 处理器匹配，可按主机与路径前缀自定义任意 `/cdn-cgi/*` 路由。
-- **CDN 节点内回源（`origin_node`）**：回源规则（`origin_rules`）及 DNS 记录回源选项支持指定 `origin_node`，将匹配流量经由机群内部指定节点回源。
+- **CDN 节点内回源**：`NODE` 记录把名字回源到指定节点的 127.0.0.1 / ::1 或指定地址（见“内部回源”）；回源规则的 `origin_node` 把匹配流量经由指定节点回源。两者都只限管理员的区域。
 
-### OAuth 2.0 / OIDC Worker 与 Kumo 主题界面
+### OAuth 2.0 / OIDC 认证服务与 Kumo 主题界面
 
-- **OAuth 2.0 / OIDC Worker（`workers/auth/`）**：随仓提供自托管认证 Worker，基于 KV、D1 与 WebCrypto 实现完整的 OIDC Discovery / JWKS / Authorization Code + PKCE 流程，支持 Passkeys（WebAuthn）、Linux.do Connect / GitHub / Google 等第三方登录，以及与管理面板集成的 SSO（`/client/v4/oauth/config`、`/client/v4/auth/oauth/login`）。
+- **OAuth 2.0 / OIDC 认证服务（`workers/auth/`）**：随仓提供的自托管认证程序，基于 KV、D1 与 WebCrypto 实现完整的 OIDC Discovery / JWKS / Authorization Code + PKCE 流程，支持 Passkeys（WebAuthn）、Linux.do Connect / GitHub / Google 等第三方登录，以及与管理面板集成的 SSO（`/client/v4/oauth/config`、`/client/v4/auth/oauth/login`）。它既能当普通 Worker 部署，也内置在二进制里（下一条）。
+- **内置认证服务**：`workers/auth/worker.js` 编进二进制，作为系统脚本 `builtin:auth` 跑在机群自己的 Workers 运行时上，代码随二进制更新，行为和 JS 测试与单独部署时相同。设置是账户级的一个对象（随配置同步）：开关、主机、变量、密钥（只写不读，接口只列名字）和它专用的 KV 命名空间与 D1 数据库（都叫 `fucf-auth (built-in)`，开启时自动创建，在 Workers & 存储里能看到，服务存在时删不掉）。主机必须在本机群托管的区域里，绑定方式与 Worker 自定义域相同（代理的 `AAAA 100::` 记录、没有证书覆盖时自动申请、同样的“替换已有记录”选项和拒绝条件）；主机的全部路径都交给它，先于路由，`/cdn-cgi/` 仍归边缘。脚本拿到的 `env`：`ISSUER`（默认 `https://主机`）、`PANEL_ORIGIN`（首次保存设置的节点的面板地址）、变量、密钥，以及绑定 `AUTH_KV`、`AUTH_DB`。只有管理员（面板登录、节点令牌或管理员的 Global API Key）能看和改，API 令牌一律不行。面板入口：账户导航里的“认证服务”。接口见 `docs/api.md` 的 “The built-in auth service”。
+- **从 Worker 迁移到内置服务**：`POST /client/v4/auth_service/migrate`。来源 Worker 要有 `AUTH_KV` 和 `AUTH_DB` 两个绑定（缺哪个就报哪个）。默认只预演（`dry_run`），列出要复制的 KV 键数、每张表的行数、变量和密钥的名字、主机怎么改，什么都不动。正式执行：复制 KV 里没过期的键（值、过期时间、元数据）和整个 D1 数据库（表、索引、触发器、视图、所有行，一次事务，像普通写入一样同步到对端），再在同一次配置变更里写入变量（名字含 `SECRET`、`PASSWORD`、`TOKEN`、`PRIVATE` 或以 `_KEY` 结尾的变成密钥）并把主机改指内置服务（原来是自定义域的原地改指，记录不断；原来走路由的删掉路由、建自定义域，挡路的记录要 `override_existing_dns_record`）。内置存储里已有数据时要 `overwrite` 才执行。旧 Worker、它的 KV 和 D1 都不动；`POST /client/v4/auth_service/rollback` 在一次变更里关掉内置服务、把主机交还给旧 Worker（默认是迁移来源）。复制和切换之间发生的登录、刷新令牌会丢（写进了旧存储），请挑空闲时迁移。
+  - 迁移步骤：1）预演 `{"from_script": "auth"}`，核对键数、行数和主机；2）执行 `{"from_script": "auth", "dry_run": false}`；3）检查 `https://主机/.well-known/openid-configuration` 的 issuer、登录一次、试一次面板单点登录；4）有问题就 `rollback`，旧 Worker 原样接手（迁移后在内置服务里产生的新数据不会回到旧存储）。
+  - 混合版本：开启前所有节点都要升级到带内置服务的版本。旧节点不认识 `builtin:auth`，它的主机在旧节点上会回 500（自定义域找不到 Worker），也会丢掉它不认识的 `auth_services` 设置。
+  - 性能：运行时每个请求都新建 JS 上下文、重新解析编译整个脚本（约 123 KB），没有缓存编译结果。调试构建下实测解析约 160 ms、`/healthz` 约 230 ms、`/.well-known/jwks.json` 约 300 ms 一个请求（发布构建会快很多，但没有实测）。登录这类低频请求可以接受，不适合当高频接口用。
+- 给别的模块用的 `auth_service::ensure_client`：确保内置服务的 `oauth_clients` 表里有某个机密客户端（`client_secret_hash` 与 worker.js 一样是密钥的 SHA-256 十六进制），新建时返回唯一一次可见的密钥，已存在时只补上缺的回调地址。
 - **面板单点登录的交接**：回调换到令牌后不再把会话令牌放进地址栏（会进浏览器历史、可能随 Referer 泄露），而是写一个只有发起登录的浏览器才有的一次性交接码 Cookie（`fucf_handoff`，HttpOnly、只发往 `/client/v4/auth/oauth/handoff`、60 秒有效），面板拿它 `POST /auth/oauth/handoff` 换会话。登录失败时地址栏是 `/#/?oauth_error=<代码>`，面板把代码翻成中文说明（授权码已失效、回调地址不匹配、PKCE 校验失败、连不上认证服务等），详情写进节点日志；代码表见 `docs/api.md`。
 - **自托管认证 Worker 在本机群上时**：授权码存在浏览器所到节点的 Workers KV 里，面板节点换令牌时可能被解析到另一个节点，那里要等同步（约 3 秒一轮）才看得到这个码。回调遇到我们自己的认证 Worker 回答"invalid or expired code"时会在约 8 秒内重试几次；码没找到就没被用掉，重试不放松一次性校验。
 - **Cloudflare Kumo 风格界面**：管理面板采用 Cloudflare Kumo 视觉风格，支持亮色 / 暗色主题切换。
@@ -1606,7 +2023,9 @@ python scripts\dnsq.py 127.0.0.1 53 www.example.com A   # 手动查询 DNS
   再部署要先 `--dry-run --outdir` 打包再用 curl 上传），不支持 workers.dev、自定义域名、secrets 和 `wrangler versions` / `rollback` / `delete`；不支持流式 API；
   单请求最多 50 个子请求，体积上限 16 MiB。
   CPU 限制靠循环次数上限，墙钟超时 30 秒后向客户端返回 500，但脚本线程要到自身结束才释放。
+- Access：只支持 OpenID Connect 身份提供方（没有 SAML、一次性 PIN、服务令牌和设备姿态）；授权的一次性只在单个节点上保证；不保护原生反向代理规则和 Spectrum。
 - Spectrum：所有应用共用边缘 IP，同一协议端口只能被一个应用占用；UDP 会话空闲 60 秒回收。
+- 隧道：只转发 HTTP(S) 和 WebSocket，不支持任意 TCP/UDP；只走 TCP 上的 TLS（指纹是 rustls 的），防封锁能力见"隧道"一节；连接和计数只在各节点内存里。
 
 ## 致谢
 

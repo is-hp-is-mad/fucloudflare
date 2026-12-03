@@ -17,6 +17,169 @@ like `GET $BASE/zones?name=example.com`), for every method, and is checked as th
 does not depend on the slash. The one exception is Workers KV, where a key is part of the path
 (`.../values/{key}`) and may itself end in `/`.
 
+## For agents
+
+What a program, or an AI agent, needs to use this API without a person reading along:
+
+- Base URL: `https://panel.example.com/client/v4` (on a node itself, `http://127.0.0.1:8787/client/v4`).
+  Bodies and answers are JSON (`Content-Type: application/json`) unless a route says otherwise
+  (a Worker's source, a KV value, a BIND zone file).
+- Authentication: `Authorization: Bearer <API token>`. Give an agent a token of its own with only the
+  permission groups it needs (see [API tokens](#api-tokens)); it can never do more than its owner's
+  panel role either. The Global API Key headers and panel sessions work too.
+- Envelope: every answer is `{"success": true|false, "errors": [{"code", "message"}], "messages": [...],
+  "result": ...}`. `success` and the HTTP status agree.
+- Pagination: lists take `page` (from 1) and `per_page` (1 to 5000) and answer
+  `"result_info": {"page", "per_page", "count", "total_count", "total_pages"}`. The KV key list and the
+  request log page with a `cursor` instead (their sections say how).
+- What each route needs: `GET /api_catalogue` (below) gives, for every route, the token permission
+  group, the lowest panel role and the section of this document that describes it. The tests of the
+  server check that the catalogue, the router and this document name the same routes.
+- Idempotency: `GET` only reads. `PUT`, `PATCH` and `DELETE` can be repeated with the same outcome (a
+  second `DELETE` answers 404). A `POST` that creates makes one more object each time it is sent: after
+  a timeout, list before you send it again. There is no `Idempotency-Key` header. `POST`s that are
+  actions (`purge_cache`, a D1 query, an Analytics Engine query) do what they say each time.
+- Changes reach every node through replication within seconds. An accelerate node answers every write
+  with 409 (code 1003): make changes on a peer.
+
+Errors (HTTP status, `errors[].code`):
+
+| Status | Code | Means |
+| --- | --- | --- |
+| 400 | 1004 | the body or a parameter does not check out; the message names the field |
+| 401 | 10000 | no credentials, or not valid ones |
+| 403 | 9109 | the API token's policies do not allow this route (or this zone) |
+| 403 | 2010 | the panel role does not allow it (viewers only read; some things are the administrators') |
+| 403 | 2016 | the user must change their password first |
+| 404 | 1001 | no such zone, or not one you may see |
+| 404 | 1002, 81044 | no such object, no such DNS record |
+| 404 | 7000, 7003 | no such route; an account id that is not this panel's |
+| 409 | 1003 | this node is read-only (accelerate) |
+| 409 | 81057 | a conflict, such as a name already taken |
+| 413 | | the body is too large for the route |
+| 429 | 2002 | too many attempts: wait a minute |
+| 500 | 1000 | the change could not be saved |
+
+```
+GET    /api_catalogue                     every route: method, path, permission, summary and section; ?method=, ?search=
+                                          (words found in the path, summary or section), page, per_page; any valid token
+POST   /mcp                               the MCP endpoint (below); any valid token, each tool call checked as itself
+GET    /mcp  DELETE                       405 (Allow: POST): no event stream, no sessions
+```
+
+```sh
+curl -s "$BASE/api_catalogue?search=dns+records&method=POST" -H "Authorization: Bearer $TOKEN"
+# {"success":true,"result":[{"method":"POST","path":"/client/v4/zones/{zone_id}/dns_records",
+#   "summary":"Create a DNS record",
+#   "permission":{"credentials":"token","token":"DNS Write","role":"editor","scope":"com.cloudflare.api.account.zone"},
+#   "section":"Zones and DNS records","doc":"fucf://docs/api.md#zones-and-dns-records"}, ...],"result_info":{...}}
+```
+
+`permission.credentials` is `token` (tokens, keys and sessions), `session` (a panel session only:
+`token` is then `null`) or `none` (signing in). `role` is the lowest panel role that may make the
+request, `scope` the kind of resource a token's policy has to name. `doc` is the section of this
+document, as the MCP resource names it (the part after `#` is the heading's anchor here).
+
+### MCP
+
+`POST /client/v4/mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server built into
+every node: the Streamable HTTP transport, protocol version `2025-06-18` (`2025-03-26` is agreed to
+when a client asks for it), answering each POST with one JSON body (no event stream). It takes the
+same credentials as the rest of the API, and a request without them gets the API's own 401.
+
+- Methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`
+  (and `resources/templates/list`, empty). Notifications (`notifications/initialized`, ...) and
+  responses are answered `202` with no body. Batches (2025-03-26) of up to 32 messages are taken.
+- `Mcp-Session-Id` is neither given nor needed: every request stands alone. An
+  `MCP-Protocol-Version` header naming a version not spoken is a 400.
+- A body that is not JSON is a 400 with JSON-RPC error `-32700`; a message that is not JSON-RPC 2.0
+  (no `"jsonrpc": "2.0"`, an `id` that is not a string or an integer, no method) a 400 with
+  `-32600`; an unknown method `-32601`; an unknown tool or malformed params `-32602`; an unknown
+  resource `-32002`. A message is at most 4 MiB (413).
+- `Origin`: a request a browser sends must come from the panel's own host (`--panel-host`) or from
+  the node itself (`localhost`, `127.0.0.1`, `[::1]`); any other is refused with 403, so a page whose
+  name was pointed at a node (DNS rebinding) cannot use it. Programs send no `Origin`.
+
+A tool call is one API request, made through the API's own router with the caller's credentials: the
+token's policies, the panel role, who owns the zone and every check of the body apply exactly as to a
+request from outside, and nothing can be done through MCP that the same token cannot do directly.
+The answer becomes a tool result of two text parts: a one-line summary (status, how many items, which
+page of how many) and the API's `result` as JSON (text as it is, such as a Worker's source; base64
+for bytes that are not UTF-8). A refusal or failure is a result with `"isError": true`, carrying the
+HTTP status and the API's `errors` (codes as above), not a JSON-RPC error. Results longer than 48 KiB
+are cut, and the summary says so and how to ask for less. Arguments that do not fit the tool's schema
+come back the same way, so the agent can correct them.
+
+| Tool | Request | Hints |
+| --- | --- | --- |
+| `fucf_zones_list` | `GET /zones` (name, status, page, per_page) | read-only |
+| `fucf_zone_get` | `GET /zones/{zone_id}` | read-only |
+| `fucf_dns_records_list` | `GET /zones/{zone_id}/dns_records` (type, name, content, proxied, search, params, page, per_page) | read-only |
+| `fucf_dns_record_create` | `POST /zones/{zone_id}/dns_records` (record) | |
+| `fucf_dns_record_update` | `PATCH /zones/{zone_id}/dns_records/{record_id}` (changes) | destructive, idempotent |
+| `fucf_dns_record_delete` | `DELETE /zones/{zone_id}/dns_records/{record_id}` | destructive, idempotent |
+| `fucf_cache_purge` | `POST /zones/{zone_id}/purge_cache` | destructive, idempotent |
+| `fucf_zone_settings_get` | `GET /zones/{zone_id}/settings` | read-only |
+| `fucf_zone_setting_patch` | `PATCH /zones/{zone_id}/settings/{name}` (value) | destructive, idempotent |
+| `fucf_firewall_rules_list` | `GET /zones/{zone_id}/firewall/rules` | read-only |
+| `fucf_firewall_rule_create` | `POST /zones/{zone_id}/firewall/rules` (rule) | |
+| `fucf_firewall_rule_update` | `PATCH /zones/{zone_id}/firewall/rules/{item_id}` (changes) | destructive, idempotent |
+| `fucf_firewall_rule_delete` | `DELETE /zones/{zone_id}/firewall/rules/{item_id}` | destructive, idempotent |
+| `fucf_rulesets_list` | `GET /zones/{zone_id}/rulesets` | read-only |
+| `fucf_ruleset_get` | `GET /zones/{zone_id}/rulesets/phases/{phase}/entrypoint` | read-only |
+| `fucf_ruleset_put` | `PUT /zones/{zone_id}/rulesets/phases/{phase}/entrypoint` (rules) | destructive, idempotent |
+| `fucf_workers_list` | `GET /workers/scripts` | read-only |
+| `fucf_worker_get` | `GET /workers/scripts/{name}` | read-only |
+| `fucf_worker_upload` | `PUT /workers/scripts/{name}` (script: the JavaScript source) | destructive, idempotent |
+| `fucf_worker_routes_list` | `GET /zones/{zone_id}/workers/routes` | read-only |
+| `fucf_worker_route_create` | `POST /zones/{zone_id}/workers/routes` (pattern, script) | |
+| `fucf_worker_route_delete` | `DELETE /zones/{zone_id}/workers/routes/{item_id}` | destructive, idempotent |
+| `fucf_worker_domains_list` | `GET /workers/domains` | read-only |
+| `fucf_worker_domain_attach` | `PUT /workers/domains` (hostname, service, zone_id, override_existing_dns_record) | destructive, idempotent |
+| `fucf_worker_domain_detach` | `DELETE /workers/domains/{domain_id}` | destructive, idempotent |
+| `fucf_kv_keys_list` | `GET /kv/namespaces/{ns_id}/keys` (prefix, limit, cursor) | read-only |
+| `fucf_kv_get` | `GET /kv/namespaces/{ns_id}/values/{key}` | read-only |
+| `fucf_kv_put` | `PUT /kv/namespaces/{ns_id}/values/{key}` (value, expiration_ttl, expiration, metadata) | destructive, idempotent |
+| `fucf_kv_delete` | `DELETE /kv/namespaces/{ns_id}/values/{key}` | destructive, idempotent |
+| `fucf_d1_query` | `POST /d1/database/{db_id}/query` (sql, params) | destructive |
+| `fucf_analytics_summary` | `GET /analytics` (since) | read-only |
+| `fucf_zone_analytics` | `GET /zones/{zone_id}/analytics` (since, step) | read-only |
+| `fucf_fleet_status` | `GET /fleet` | read-only |
+| `fucf_system_info` | `GET /system` | read-only |
+| `fucf_tunnels_list` | `GET /cfd_tunnel` | read-only |
+| `fucf_tunnel_create` | `POST /cfd_tunnel` (tunnel) | |
+| `fucf_certificates_list` | `GET /zones/{zone_id}/ssl/certificate_packs` | read-only |
+| `fucf_request_logs` | `GET /zones/{zone_id}/logs/requests` (since, limit, status, host, path, ip) | read-only |
+| `fucf_vuln_patches_list` | `GET /vuln_patches/rules` (search, cve, kev, action, hits, page, per_page) | read-only |
+| `fucf_vuln_patch_override` | `PATCH /vuln_patches/rules/{rule_id}` (changes) | destructive, idempotent |
+| `fucf_api_catalogue` | `GET /api_catalogue` (search, method, page, per_page) | read-only |
+| `fucf_api_request` | any route: method, path (starting with `/client/v4/`), query, body | destructive |
+
+`fucf_api_request` takes a path below `/client/v4/` only (the account-level form
+`/client/v4/accounts/{account_id}/...` included), with no `.` or `..` segment, empty segment, query
+or fragment in it, encoded or not, and never the MCP endpoint itself. Each tool's description names
+the route, the permission it needs and its section here. Path arguments (ids, a KV key) are encoded
+as one path segment each.
+
+Resources: `fucf://docs/api.md` (this document, `text/markdown`) and `fucf://api/catalogue.json` (what
+`GET /api_catalogue` answers, every route, as one JSON array).
+
+```sh
+curl -s -X POST $BASE/mcp -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fucf_dns_records_list","arguments":{"zone_id":"<zone id>","type":"A"}}}'
+# {"jsonrpc":"2.0","id":1,"result":{"content":[
+#   {"type":"text","text":"GET /client/v4/zones/<zone id>/dns_records: HTTP 200, 2 item(s); page 1 of 1, 2 in all"},
+#   {"type":"text","text":"[{\"id\":\"…\",\"type\":\"A\",\"name\":\"www.example.com\",\"content\":\"192.0.2.10\",…}]"}],"isError":false}}
+```
+
+For clients that only start a process and speak MCP over stdio, `fucf mcp --url
+https://panel.example.com/client/v4/mcp` bridges: it reads JSON-RPC lines from stdin, POSTs each to
+the endpoint with the token from the environment variable `FUCF_MCP_TOKEN`, and writes the answers to
+stdout, one per line. It refuses `http://` except to the node itself, so the token does not cross the
+network in clear text. An HTTP error that is not JSON-RPC (a 401 of the API, say) becomes a JSON-RPC
+error (`-32000`) for that request.
+
 ## Authentication
 
 | How | Header | For |
@@ -107,6 +270,8 @@ by `id` or by `name`:
 | Page Shield Read / Write | zone | `/zones/{id}/page_shield…` (settings and the scripts list) |
 | Web Analytics Read / Write | zone | `/zones/{id}/web_analytics…` (the setting and the daily page views) |
 | Snippets Read / Write | zone | `/zones/{id}/snippets` |
+| Access: Apps and Policies Read / Write | zone | `/zones/{id}/access/apps` |
+| Access: Organizations, Identity Providers, and Groups Read / Write | account | `/access/settings`, `/access/keys` (an administrator's token only) |
 | Turnstile Sites Read / Write | account | `/challenges/widgets…` (human-check widgets) |
 | API Tokens Read / Write | user | `/user/tokens…` |
 
@@ -132,7 +297,7 @@ POST   /zones/{id}/dns_records/import     multipart field "file" (or the file as
 ```
 
 A record proxied through the edge, with its own way to the origin (a port, HTTPS, the TLS name and
-Host header the origin wants, or one of the fleet's nodes as the origin):
+Host header the origin wants):
 
 ```sh
 curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{
@@ -142,9 +307,61 @@ curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" 
 ```
 
 `origin` fields (all optional): `port`, `scheme` (`http` / `https`, whatever the zone's SSL mode),
-`sni`, `host_header`, `node` (route to that edge node's local port), `weight` (1 to 100, 1 when not
-given: this address's share of the requests among the name's addresses, see
-[Origins](#origins-health-checks-weights-and-session-affinity)). An empty object removes them.
+`sni`, `host_header`, `weight` (1 to 100, 1 when not given: this address's share of the requests
+among the name's addresses, see [Origins](#origins-health-checks-weights-and-session-affinity)), and
+`tunnel`, `tunnel_mode`, `tunnel_fallback_status` (reach the origin through a tunnel, see
+[Tunnels](#tunnels)). An empty object removes them. `node` (an edge node as the origin) is no longer
+taken: a record that has it keeps it while it is not changed, and new ones are `NODE` records (below).
+
+### NODE records: an origin inside the fleet
+
+A `NODE` record sends a name to a service on one of the fleet's nodes, on that node's own loopback or
+on a network only it reaches. `content` is the node's name (as in `GET /nodes`); `origin.address` is
+the address the node connects to on itself: `127.0.0.1` when not given, `::1`, another IP or a host
+name the node resolves. `origin.port`, `scheme` (plain `http` when not given: what listens on a
+loopback rarely has a certificate; an `https` origin's certificate is not checked), `host_header`,
+`sni` and `weight` apply as for other records; origin rules that set a port, scheme, Host header or
+server name apply too, and one that sets `origin_host` or `origin_node` takes the request elsewhere.
+
+```sh
+curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{
+  "type": "NODE", "name": "grafana", "content": "jp", "origin": { "address": "127.0.0.1", "port": 3000 }
+}'
+```
+
+- A `NODE` record is always proxied; DNS answers the name with the edge's addresses like any proxied
+  name, and the record is left out of zone exports and transfers.
+- A request that reaches the named node goes to the address straight away. One that reaches another
+  node is handed to the named node over HTTPS, under the visitor's host name, with a header signed
+  with a key derived from the fleet's API token (only taken from the fleet's node addresses, within
+  60 seconds); that node sends it on to the address. WebSockets and gRPC go along.
+- Several `NODE` records at a name share its requests by their weights; a name has `NODE` records or
+  `A` / `AAAA` / `CNAME` records, not both (`409`).
+- The node must be in the node list when the record is written (`400` otherwise). A record whose node
+  later leaves the list answers `530`.
+- Only zones of administrators may have them (see the next section). The panel's records page has
+  "添加内部回源" for it, with the node and the address picked from lists.
+
+### Zones of users who are not administrators
+
+A zone whose owner (see [Users](#users-and-roles)) is not an administrator may have no origin inside
+the fleet and none on a private network. Refused with `400` when written:
+
+- a `NODE` record, a record's `origin.node`, an origin rule's `origin_node`;
+- a proxied `A` / `AAAA` record whose address is loopback, private, link-local, CGNAT or otherwise
+  reserved (`127.0.0.1`, `10.0.0.0/8`, `192.168.0.0/16`, `100.64.0.0/10`, `::1`, `fc00::/7`, ...), an
+  origin rule's `origin_host` that is such an address, a Spectrum app's origin that is one.
+
+A record that is only DNS (not proxied) may hold any address: the edge never connects to it. And when
+a request is sent on, such a zone's origins are checked again after the name is resolved, so a
+`CNAME` or `origin_host` whose name resolves to such an address, a record written before the zone
+changed hands, and a Spectrum app's origin name are refused too (the visitor gets a `5xx`). The
+fleet's upper-tier node of the tiered cache is not affected.
+
+Whether a zone is such a zone (`restricted_origins` in the stored zone) follows its owner's role: set
+when a user who is not an administrator makes a zone or an administrator gives one to such a user,
+and brought up to date on every node that holds the accounts when they change (a role, a deleted
+user) and every five minutes. A zone of no owner is the administrators'.
 
 Record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SRV`, `CAA`, `PTR`, and these, written in
 `content` as in a zone file (a word in double quotes may hold spaces; the content is kept as written):
@@ -158,7 +375,7 @@ Record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SRV`, `CAA`, `PTR`, and 
 | `NAPTR` | `order preference "flags" "services" "regexp" replacement` (`.` for no replacement) |
 | `URI` | `priority weight "target"` |
 
-Only `A`, `AAAA` and `CNAME` can be proxied. At a proxied name the edge answers `HTTPS` queries with
+Only `A`, `AAAA` and `CNAME` can be proxied (and `NODE`, see below, always is). At a proxied name the edge answers `HTTPS` queries with
 its own record (HTTP/3 and HTTP/2), not with the zone's.
 
 SRV and CAA (and only they) can be written as `data`, the way Cloudflare takes them:
@@ -221,6 +438,7 @@ Settings that belong here:
 | `security_level` | `off` (also `essentially_off`, the same here), `low` (threat score ≥ 80 is challenged), `medium` (≥ 50), `high` (≥ 25: data centres too), `under_attack` (everybody). Higher levels also ask for more work and tolerate less doubt. |
 | `challenge_script` | `true`: the fcf script goes into the site's HTML pages. It passes the check quietly in the background, and settles challenged `fetch` requests in place (a click box over the page, then the request is sent again: no reload). |
 | `waf` | managed ruleset: `block`, `log`, `off` |
+| `vuln_patches` | the [vulnerability patches](#vulnerability-patches): `default` (as the account has them) or `off` (this zone opts out) |
 | `auto_firewall` | ban addresses from recent security events (see below) |
 | `decoy_subdomains` | every name without records resolves, and nothing answers there |
 
@@ -1203,7 +1421,7 @@ CRUD   /zones/{id}/snippets               {"name", "expression", "script", "on_e
 | redirect rules | `target_url`: an `http(s)://` URL or a path; `status_code`: 301, 302 (default), 303, 307, 308 |
 | transform rules | at least one action; `rewrite_path` starts with `/` and has no query; `host`, `content-length`, `transfer-encoding`, `connection` and `upgrade` cannot be set or removed. Every matching rule applies. |
 | cache rules | `cache`: `true` caches whatever the file type, `false` never caches; `edge_ttl` 1 to 31536000 s; `ignore_query`: `true` keys the cache on the path alone, one copy whatever the query string (the origin still gets the query of the request that fetches it); `cache_key_headers` / `cache_key_cookies`: one copy per value of these request headers / cookies (see below). The first matching rule wins. |
-| origin rules | at least one of the overrides; `origin_scheme`: `http`, `https`; `origin_node`: an edge node to go through |
+| origin rules | at least one of the overrides; `origin_scheme`: `http`, `https`; `origin_node`: an edge node to go through (zones of administrators only, as a private `origin_host`, see [Zones of users who are not administrators](#zones-of-users-who-are-not-administrators)) |
 
 A rate limit's clients:
 
@@ -1373,7 +1591,7 @@ Named lists of addresses and networks for the whole account, used in the rules o
 GET    /rules/lists                                   every list, by name
 POST   /rules/lists                                   {"name", "description", "kind": "ip"}
 GET    /rules/lists/{list_id}
-PUT    /rules/lists/{list_id}                         {"name", "description"}: what is given changes (PATCH too)
+PUT|PATCH /rules/lists/{list_id}                      {"name", "description"}: what is given changes
 DELETE /rules/lists/{list_id}                         refused (409) while a rule uses the list
 GET    /rules/lists/{list_id}/items?search=           every item; search: in the address or the comment
 POST   /rules/lists/{list_id}/items                   [{"ip", "comment"}, …]: added
@@ -1426,6 +1644,91 @@ curl -s -X DELETE $BASE/rules/lists/$L/items -H "Authorization: Bearer $TOKEN" \
 GET    /zones/{id}/security/events?limit=100      newest first (at most 5000), from the whole fleet
 GET    /steering/test?ip=&ua=                     where an address is placed, and its threat score
 ```
+
+An event's `source` is `firewall`, `api_shield`, `ai_bots`, `ratelimit`, `security_level`,
+`vuln_patch` (its `rule_id` is the CVE, see [Vulnerability patches](#vulnerability-patches)),
+`managed` or `origin`.
+
+### Vulnerability patches
+
+WAF signatures that keep themselves up to date from public disclosures. One node at a time (the
+leader among the online peers, as for ACME and Workers cron triggers) fetches, every
+`interval_hours` (6 by default):
+
+- CISA's [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)
+  catalogue (JSON; a work of the US government, public domain): which CVEs are exploited in the wild,
+  and since when;
+- the CVE templates of ProjectDiscovery's
+  [nuclei-templates](https://github.com/projectdiscovery/nuclei-templates) (MIT licence): first their
+  index (`cves.json`), then the template of each CVE wanted.
+
+Each template's requests become signatures of the exploit *request*, never of the response: the
+method, the path (a template variable becomes a part that may be anything but `/`) and up to three
+fragments of the query, the body or a header that mark an exploit (`../`, `${jndi:`, `<?php`, an
+OGNL expression, a shell command, ...). Paths and fragments are compared decoded once and twice,
+lowercase and without white space. A template that cannot be turned into such a signature with
+confidence is skipped, with the reason in the status: one that only reads a version (a readme, a
+`compare_versions` matcher), one on a path every site has (`/`, `/login`, `/wp-login.php`, ...)
+without an exploit marker, one whose only test is in the response. Signatures with an exploit
+marker on a specific path are of `high` confidence, the others `medium`.
+
+The rules are one replicated, versioned set, stored once for the fleet (not per zone), and evaluated
+in the managed-rules step of every zone whose `vuln_patches` setting is not `off`, before the managed
+ruleset (independently of the `waf` setting). A hit is a security event with the source `vuln_patch`
+and the CVE as its `rule_id`; a rule that blocks answers 403, as the firewall does. What a rule does:
+
+- CVEs in the KEV catalogue whose signature is of high confidence: `kev_action` (default `block`);
+  every other rule: `other_action` (default `log`);
+- a rule new to the set only logs for `probation_hours` (default 24, 0: its action at once) before a
+  `block` applies, so that a bad signature shows in the security events before it blocks anybody.
+  Watch the events of the `vuln_patch` source after a fetch brought new rules;
+- an override of one rule disables it or gives it an action of its own, at once (no probation).
+
+```
+GET    /vuln_patches                         the settings, the feeds' status and the node that fetches
+PATCH  /vuln_patches                         {"enabled", "kev_action", "other_action", "kev_urls", "index_url",
+                                              "templates_url", "interval_hours", "probation_hours",
+                                              "include_non_kev", "max_rules"}
+GET    /vuln_patches/status                  last attempt and success, node, counts, skipped templates, errors
+POST   /vuln_patches/refresh                 fetch now (the fetching node picks it up within a minute)
+GET    /vuln_patches/rules?search=&cve=&kev=&action=&hits=&on_probation=&page=&per_page=
+GET    /vuln_patches/rules/{rule_id}         one rule: signatures, provenance, action, hits
+PATCH  /vuln_patches/rules/{rule_id}         {"enabled": false} | {"action": "block" | "log" | "default"}
+```
+
+- Settings: `enabled` (default `true`: fetch and apply), `kev_action` and `other_action` (`block` or
+  `log`), `kev_urls` (1 to 4 URLs tried in order; CISA's own and its copy on GitHub by default),
+  `index_url` and `templates_url` (nuclei-templates on GitHub by default; the template's
+  `file_path` is appended to `templates_url`, which ends with `/`), `interval_hours` (1 to 168),
+  `probation_hours` (0 to 720), `include_non_kev` (default `false`: only CVEs in the KEV catalogue;
+  `true` adds every CVE template, with `other_action`), `max_rules` (1 to 10000, default 2000; KEV
+  CVEs first, the newest listed first, then by severity). Feed URLs are `https://` without a user name
+  or password.
+- A rule: `id` (the template's id, which is the CVE id), `cve`, `description`, `severity`, `kev` and
+  `kev_date`, `confidence`, `template`, `source` (the URL it was read from), `added` and
+  `probation_until`, `default_action`, `enabled`, `action` (what it does now), `on_probation`,
+  `override`, `signatures` (`method`, `path` with `*` for a variable part, `fragments`), `hits` and
+  `last_hit` (in the security events the answering node keeps, of the zones the caller may see).
+- Reading needs the Account WAF Read permission (any panel role); changing the settings, an
+  override or asking for a fetch is for administrators (Account WAF Write).
+- The feeds are untrusted input: downloads are capped (16 MiB for the catalogue, 32 MiB for the
+  index, 256 KiB per template), time-limited (30 s each, 15 minutes a run), go only to public
+  addresses (checked after DNS resolution) and follow no redirect. Templates are read by a bounded
+  YAML reader; nothing of them is executed, and no regular expression of theirs is ever compiled:
+  the edge's patterns are built from literal pieces, escaped, with the linear-time `regex` crate and
+  size limits. Rules, signatures (16 per rule), fragments (3 per signature, 64 bytes each) and paths
+  (512 bytes) are capped, and so is the number of templates read per run (1500).
+- A fetch that fails keeps the last good rules; so does an index that shrank to less than half of the
+  last one. A template is read again a week after it was last read; a skipped one is not looked at
+  again for as long.
+- Matching stays cheap: signatures are filed by the first segment of their path, the method is
+  compared first, then the path, and only then the fragments.
+
+What it does not do: it is no replacement for patching. A signature only catches requests that look
+like the published exploit (an attacker who changes the path or the encoding beyond what is
+normalized here gets through), templates that need several steps are matched step by step, and
+nothing is known of vulnerabilities without a public nuclei template. Keep the software behind the
+edge up to date.
 
 ### Page Shield
 
@@ -1717,6 +2020,130 @@ curl -s -X POST $BASE/zones/$ZONE/signed_urls/keys -H "Authorization: Bearer $TO
 curl -s -X PATCH $BASE/zones/$ZONE/signed_urls -H "Authorization: Bearer $TOKEN" -d '{"paths": ["/private/*"]}'
 curl -s -X PATCH $BASE/zones/$ZONE/signed_urls/keys/$KEY -H "Authorization: Bearer $TOKEN" -d '{"state": "retired"}'
 ```
+
+### Access
+
+Hosts and paths that only signed-in visitors reach, the way Cloudflare Access does it. The edge
+runs the OpenID Connect authorization code flow itself (PKCE, `state`, `nonce`) against the
+account's own identity provider, applies the application's rules to whoever signed in, and
+tells the origin who it is. Panel: Account → Access 设置 (administrators); zone → 安全 → Access 应用.
+
+#### Settings (administrators only)
+
+```
+GET    /access/settings          {"team_host", "issuer", "client_id", "has_client_secret", "scopes", "effective": {...}}
+PUT|PATCH /access/settings        PUT replaces the settings; PATCH changes only the fields given
+POST   /access/settings/test     fetches the provider's discovery document now (uncached, nothing saved);
+                                 the body may carry fields to try before saving them
+POST   /access/settings/builtin  {"team_host": optional}: use the fleet's built-in auth service as the
+                                 provider: registers the client fucf-access there (redirect URI
+                                 https://<team host>/cdn-cgi/access/callback, no consent screen) and saves
+                                 issuer, client_id and secret; run again it adds the redirect URI and
+                                 keeps the secret; 409 if that client exists with a secret these
+                                 settings do not hold, 400 while the auth service is off
+GET    /access/keys              {"keys": [{"kid", "created_on", "current", "retires_at"}]}, never a private key
+POST   /access/keys/rotate       {"grace_seconds": 86400}: a new current key; the one it replaces
+                                 stays valid for the grace (default 1 day, at most 30 days)
+```
+
+- `issuer`: the provider's issuer URL, `https://` (plain `http://` only on a loopback address),
+  without query or fragment. Its `/.well-known/openid-configuration` is read and cached for an hour.
+- `client_id`, `client_secret`: the client registered at the provider. The secret is
+  write-only: answers carry `has_client_secret` instead. A body that leaves `client_secret` out
+  (or sends `null`) keeps the stored one; an empty string clears it (a public client, PKCE only).
+- `team_host`: the host the provider sends the browser back to; by default the issuer's host. It
+  must be a host this fleet proxies, because the edge itself answers
+  `/cdn-cgi/access/callback`. Register `https://<team_host>/cdn-cgi/access/callback` as the
+  redirect URI at the provider (`effective.redirect_uri` spells it out).
+- `scopes`: space-separated, must include `openid`; default `openid email profile`.
+- Unknown fields are refused. The fields GET adds (`has_client_secret`, `effective`) may be sent
+  back and are ignored.
+- The signing key (ES256 on P-256) is made when the settings are first saved, and replicated to
+  every node. It signs the session cookies, the `Cf-Access-Jwt-Assertion` header and the sealed
+  values of a sign-in. Its public keys are at `/cdn-cgi/access/certs` on any proxied host.
+- Token permissions: Access: Organizations, Identity Providers, and Groups Read / Write
+  (account scope). Editors and viewers get 403 on all of these.
+
+#### Applications (per zone)
+
+```
+GET|POST              /zones/{id}/access/apps
+GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
+```
+
+```json
+{ "name": "admin", "domain": "app.example.com", "paths": ["/admin"], "decision": "allow",
+  "include": { "email_domains": ["example.com"] }, "exclude": { "emails": ["contractor@example.com"] },
+  "groups_claim": "groups", "session_duration": "24h", "enabled": true }
+```
+
+- `domain`: a host of the zone, or `*.sub.example.com` for every name below `sub.example.com`
+  (not the name itself). A host that another, more specific zone serves is refused.
+- `paths`: up to 32 path prefixes (each starting with `/`, no `?`, `#`, `*`, `\` or spaces) that match whole segments: `/admin` covers `/admin` and
+  `/admin/x`, not `/administrator`. Empty (or `/`) covers the whole host. Request paths are
+  normalised before matching: percent-decoded, `.`, `..` and empty segments resolved, `;`
+  parameters dropped; the comparison is case-sensitive. So `//admin`, `/%61dmin` and
+  `/x/../admin` all count as `/admin`.
+- The most specific application decides: an exact host beats a wildcard, then the longest
+  matching path wins. Two applications equally specific for some request (same host, same path)
+  are refused when saved. A zone has at most 50 applications; a rule list at most 200 entries.
+- `decision`: `allow` (sign in, then the rules decide), `bypass` (no sign-in: a carve-out inside a
+  protected path, such as `/admin/healthz`), `deny` (403 for everyone).
+- `include` / `exclude`: each has `everyone` (anybody signed in), `emails` (case-insensitive),
+  `email_domains` (`example.com` matches `a@example.com`, not `a@sub.example.com`) and `groups`
+  (values of the `groups_claim` claim, exact). A visitor passes when an `include` entry matches
+  and no `exclude` entry does. An `allow` application needs a non-empty `include`. An address
+  the provider marks `email_verified: false` counts as no address.
+- `session_duration`: `30m`, `8h` and the like; default `24h`, at most `720h` (30 days).
+- Rules are applied again on every request, to what the cookie says: a change to an
+  application (or disabling or deleting it) counts from the next request.
+- Zone owners write their zones' applications; viewers read them; other users see a 404, as for
+  every zone collection. Token permissions: Access: Apps and Policies Read / Write (zone scope).
+
+#### What a visitor gets
+
+- No valid session, and a page load (GET or HEAD, `Accept` with `text/html` or
+  `Sec-Fetch-Mode: navigate`, no `Upgrade`): 302 to
+  `https://<team_host>/cdn-cgi/access/login?request=...`, and after the sign-in back to the path
+  and query first asked for. Anything else (API calls, POST, WebSocket upgrades on HTTP/1.1, HTTP/2
+  and HTTP/3): `401 {"success": false, "error": "access_required", ...}`, no redirect.
+- Signed in, but the rules say no: a 403 page naming the account, with a link to
+  `/cdn-cgi/access/logout` (JSON for non-page requests). A `deny` application: 403. No settings
+  yet: 503.
+- The session cookie `fucf_access`: host-only (no `Domain`), `Secure`, `HttpOnly`,
+  `SameSite=Lax`, `Path=/`, an ES256 JWS. It holds for the host and the applications it was issued
+  for (signing in to a second application on the same host adds it to the same cookie); another
+  application or another host does not accept it.
+- Every value passed along a sign-in (the request to the team host, the `state`, the grant back to
+  the application's host) is sealed with the Access key. A grant is good for 60 seconds, for its
+  host and application only, and once per node; the return path must be a path of the same host.
+
+The edge's own endpoints (before Worker routes, so a Worker on the team host never sees them):
+
+| Path | Host | |
+|------|------|---|
+| `/cdn-cgi/access/login`, `/callback` | the team host only (404 elsewhere) | start a sign-in; the provider's redirect target |
+| `/cdn-cgi/access/authorized` | the application's host | turns a grant into the session cookie |
+| `/cdn-cgi/access/logout` | any | clears this host's cookie; links to the provider's `end_session_endpoint` if it has one |
+| `/cdn-cgi/access/get-identity` | any | `{"sub", "email", "name", "groups", "apps", "iss", "iat", "exp"}` of this host's session, or 401 |
+| `/cdn-cgi/access/certs` | any | the public signing keys (JWKS) |
+
+#### What the origin gets
+
+- `Cf-Access-*` request headers a visitor sends are always removed, on every proxied request;
+  so are the `fucf_access` cookie and the sign-in's flow cookies from `Cookie`.
+- A signed-in request carries `Cf-Access-Authenticated-User-Email` and `Cf-Access-Jwt-Assertion`
+  (the session token). Check it with the keys at `/cdn-cgi/access/certs`: `iss` is
+  `https://<team_host>`, `aud` the list of application ids, plus `host`, `email`, `sub`, `exp`.
+- Signed-in requests skip the shared cache (neither read nor stored), so what one person sees is
+  never served to another; requests without a session stop at Access and never reach the cache.
+  `bypass` paths are cached as usual.
+
+Order: Access runs after the firewall rules, rate limits, managed rules and hotlink protection
+(on a paused zone too), and before redirect rules, the waiting room, transform rules, snippets,
+Workers, the cache and the origin. It does not cover the native reverse proxy rules, Spectrum or
+Worker subrequests. Upgrade every node before creating applications: an older node does not
+know them and lets everybody through.
 
 ### Snippets
 
@@ -2073,7 +2500,7 @@ GET    /kv/namespaces
 POST   /kv/namespaces                     {"title"}
 GET    /kv/namespaces/{id}
 PATCH  /kv/namespaces/{id}                {"title"}
-DELETE /kv/namespaces/{id}
+DELETE /kv/namespaces/{id}                409 for the built-in auth service's own namespace
 GET    /kv/namespaces/{id}/keys           ?prefix=&limit=&cursor=
 GET    /kv/namespaces/{id}/values/{key}   the value as it was stored
 PUT    /kv/namespaces/{id}/values/{key}   the body is the value; ?expiration= (unix seconds), ?expiration_ttl=, ?metadata= (JSON)
@@ -2086,13 +2513,120 @@ DELETE /kv/namespaces/{id}/values/{key}
 GET    /d1/database
 POST   /d1/database                       {"name"}
 GET    /d1/database/{id}
-DELETE /d1/database/{id}
+DELETE /d1/database/{id}                 409 for the built-in auth service's own database
 POST   /d1/database/{id}/query            {"sql", "params": [...]}: rows as objects
 POST   /d1/database/{id}/raw              the same; rows as arrays
 ```
 
 ```sh
 curl -s -X POST $BASE/d1/database/$DB/query -H "Authorization: Bearer $TOKEN" -d '{"sql": "SELECT * FROM users WHERE id = ?", "params": [1]}'
+```
+
+### The built-in auth service (OAuth 2.0 / OIDC)
+
+The OAuth 2.0 / OpenID Connect provider of `workers/auth/worker.js` is built
+into the binary and runs on the fleet's own Workers runtime, as the system
+script `builtin:auth` (no uploaded script can have that name). Its code
+updates with the binary. Its settings are one account-level object,
+replicated like the rest of the configuration. Only administrators signed in
+to the panel (or the node's own token, or an administrator's Global API Key)
+read or change it; no API token reaches it, whatever its permissions.
+
+```
+GET  /auth_service
+PUT  /auth_service             {"enabled", "host", "vars": {...}, "secrets": {"NAME": "value" | null},
+                                "override_existing_origin", "override_existing_dns_record"}
+POST /auth_service/migrate     {"from_script", "dry_run": true, "overwrite": false, "move_host": true,
+                                "host", "override_existing_dns_record": false}
+POST /auth_service/rollback    {"to_script", "override_existing_dns_record": false}
+```
+
+`GET` answers `enabled`, `status` (`active`, `disabled`, or `unbound` when it
+is on but its custom domain is gone, e.g. with its zone), `host`, `issuer`,
+`admin_url` (the provider's own admin page, `https://<host>/admin`), `vars`,
+`secrets` (the names only: a secret's value is never answered by any
+endpoint), `panel_origin`, `kv_namespace_id`, `d1_database_id`,
+`script_name`, `migrated_from` and `domain` (the custom domain, as
+`/workers/domains` shows it).
+
+`PUT` changes what it names; every field may be left out. `vars` replaces
+all the variables; `secrets` sets each named secret, or clears it with
+`null`, leaving the others. Names are a letter or `_` then letters, digits
+and `_` (at most 64 of each, values at most 4096 bytes); `AUTH_KV` and
+`AUTH_DB` are taken by the storage bindings; `ISSUER` and `PANEL_ORIGIN`
+must be http(s) URLs; a name cannot be both a variable and a secret.
+
+Turning it on needs a `host` in one of the fleet's zones (not the panel's
+own host name). The host is bound like a Worker custom domain (proxied
+`AAAA 100::` record, a certificate when none covers the name, the same
+refusals: records in the way need `override_existing_dns_record`, another
+Worker's custom domain needs `override_existing_origin`). Every path of the
+host then goes to the provider, ahead of routes; `/cdn-cgi/` stays the
+edge's. The first time, a KV namespace and a D1 database titled
+`fucf-auth (built-in)` are made for it; they are listed by `/kv/namespaces`
+and `/d1/database` like any other, but `DELETE` (and renaming the namespace)
+answers 409 while the settings exist. The ordinary custom domain endpoints
+cannot remove or re-point its host either (409). Turning it off removes the
+custom domain and its record; settings, secrets and storage stay. A refused
+change makes nothing (the change is tried first, then the storage is made).
+
+The script's `env`: `ISSUER` = `https://<host>`, `PANEL_ORIGIN` = the panel's
+address of the node that first saved the settings (when it has a panel
+host), then the variables, then the secrets (each may override the ones
+before), and the bindings `AUTH_KV` and `AUTH_DB`.
+
+**Migration** from the provider deployed as an ordinary Worker.
+`from_script` must have the bindings `AUTH_KV` (KV) and `AUTH_DB` (D1); a
+400 names what is missing. With `move_host` (the default) the script must
+serve exactly one host name, through a custom domain or a route to one name
+(name it with `host` when there are several). The run:
+
+1. copies every live entry of its `AUTH_KV` (value, expiration, metadata;
+   expired entries are not copied) into the reserved namespace, after
+   deleting what that held;
+2. makes the reserved database a copy of its `AUTH_DB` (all tables,
+   indexes, triggers, views and rows) in one D1 transaction, which
+   replicates to the peers as one write;
+3. in one configuration change: copies its `vars` into the settings (those
+   whose name holds `SECRET`, `PASSWORD`, `TOKEN`, `PRIVATE` or ends in
+   `_KEY` become secrets), and, with `move_host`, turns the service on with
+   that host: the old custom domain is re-pointed in place (same record,
+   same certificate), or the old routes on the host are removed and a
+   custom domain is made (records in the way then need
+   `override_existing_dns_record`).
+
+`dry_run` (the default!) answers the plan and changes nothing: `bindings`,
+`kv.keys`, `d1.tables` (name and rows) and `d1.rows`, `vars` and `secrets`
+(names only), `host` (`hostname`, `served_by`: `custom_domain` or `route`,
+`routes_removed`), `target` (what the reserved storage holds now and whether
+it would be overwritten) and `blocked_by` (why a run would be refused). A
+run is refused with 409, changing nothing, when the reserved storage already
+holds data and `overwrite` is not set, or when the configuration change would
+fail. The old script, its namespace and its database are never changed.
+Logins and token refreshes that happen between the copy and the switch are
+lost (they land in the old storage): migrate when it is quiet. The copy is
+one pass over the data (the KV index and the D1 transaction are each written
+once), so the window is short.
+
+**Rollback** turns the service off and makes its host a custom domain of
+`to_script` (default: the script migrated from, which must still exist) in
+one configuration change. The reserved storage keeps what it holds, so
+turning the service on again later resumes where it was (re-run the
+migration with `overwrite` to take newer data from the old Worker). A host
+that was served through a route comes back as a custom domain, not as the
+route, and DNS records the migration replaced are not restored.
+
+Step by step:
+
+```sh
+# 1. what would happen
+curl -s -X POST $BASE/auth_service/migrate -H "Authorization: Bearer $TOKEN" -d '{"from_script": "auth"}'
+# 2. the run
+curl -s -X POST $BASE/auth_service/migrate -H "Authorization: Bearer $TOKEN" -d '{"from_script": "auth", "dry_run": false}'
+# 3. check: the issuer, a sign-in, the panel's single sign-on
+curl -s https://auth.example.com/.well-known/openid-configuration
+# 4. if something is wrong: the host back to the old Worker
+curl -s -X POST $BASE/auth_service/rollback -H "Authorization: Bearer $TOKEN" -d '{}'
 ```
 
 ### Hyperdrive (PostgreSQL)
@@ -2630,7 +3164,8 @@ address. Parameters of `GET …/logs/requests`, all optional; an unknown, empty 
 - `path` has no query string and is cut to 512 bytes, `user_agent` to 256 bytes (at a character
   boundary). `bytes` is the size the response declared, `null` for a body streamed without a length;
   `duration_ms` runs until the response head was ready. `asn` is `null` when unknown. `action` is
-  `block`, `challenge` or `rate_limit` when the security rules stopped the request.
+  `block`, `challenge` or `rate_limit` when the security rules stopped the request. `origin_via` is `tunnel` or
+  `tunnel_fallback` when the answer came through a [tunnel](#tunnels), `null` otherwise.
 - Tokens need `Logs Read` (reading the log and the jobs) or `Logs Write` (changing jobs) for the zone;
   `Analytics Read` is not enough. In the panel only admins may create, change or delete jobs.
 
@@ -2822,11 +3357,16 @@ settings (`Zone Settings Write`).
 GET    /system                            this node: role, build, configuration version, name servers, the peers' sync state
 GET    /fleet                             every node in detail (what it runs, its traffic, its sync and release state)
 POST   /fleet/{node}/actions              {"action": "restart|purge_cache"}: this node at once, a peer when it next gets in touch
+POST   /fleet/{node}/detect/apply         {"fields": ["colo", "ipv4", "ipv6", "continents", "dc"]}: overwrite those fields of
+                                           the node's record with what it last detected (admins)
+GET    /fleet/airports?code=NRT           one airport of the embedded table
+GET    /fleet/airports?lat=..&lon=..      the airport a place is named after, and the five nearest
+POST   /fleet/locate                      {"ip": "..."}: GeoIP place of a public address and the airport it is named after
 GET    /nodes
 POST   /nodes                             {"name", "ipv4", "ipv6", "continents", "enabled", "traffic_dns_gb", "traffic_throttle_gb",
                                            "traffic_limit_gb", "traffic_period": "month|day", "traffic_reset_day", "rate_limit_mbps",
                                            "dns_offload_mode": "drop|linear", "dns_silent_on_limit", "dc", "colo",
-                                           "role": "peer|accelerate", "accel_hosts"}
+                                           "role": "peer|accelerate", "accel_hosts", "auto_registered", "awaiting_probe"}
 GET    /nodes/{id}  PUT  PATCH  DELETE
 GET    /steering
 POST   /steering                          {"name", "priority", "countries", "regions", "continents", "asns", "as_orgs",
@@ -2857,6 +3397,75 @@ curl -s -X POST $BASE/nodes -H "Authorization: Bearer $TOKEN" -d '{
   "traffic_dns_gb": 1000, "traffic_throttle_gb": 1250, "traffic_limit_gb": 1400, "rate_limit_mbps": 10
 }'
 ```
+
+#### Where a node is: detection and auto-registration
+
+Every node finds out about itself, at start and then every hour: its public IPv4 and IPv6 address
+and the airport its location is named after (`colo`). `GET /fleet` shows it per node as
+`detected` (also inside `status.detected`, what the node reports), `null` while a node has not
+reported it (an older build):
+
+```json
+"detected": {
+  "ipv4": "203.0.113.7", "ipv4_source": "metadata:aws",
+  "ipv6": "2001:db8::7",  "ipv6_source": "peer:peer.example.com",
+  "colo": "KUL", "colo_source": "metadata", "confidence": "high",
+  "city": "Kuala Lumpur", "country": "MY", "continent": "AS",
+  "cloud": "aws", "region": "ap-southeast-5",
+  "dc_suggestion": 2, "detected_at": "2026-12-02T10:00:00Z"
+}
+```
+
+Addresses, first found wins per family: `flag` (`--edge-ip`, as given), `interface` (a global
+unicast address of a local interface), `metadata:<cloud>` (the cloud's instance metadata service:
+AWS EC2 and Lightsail with IMDSv2, GCP, Azure, Oracle, DigitalOcean, Vultr, Hetzner; plain HTTP to
+169.254.169.254, 500 ms per request, no redirects followed), `peer:<host>` (what a peer sees the
+node's request come from, `GET /replication/whoami`, asked over IPv4 and IPv6 apart). Private,
+loopback, link-local, ULA, CGNAT (100.64/10), documentation, benchmarking, 6to4, Teredo and other
+reserved addresses never count as public.
+
+`colo`, first found wins: `metadata` (the cloud region through a table, e.g. `ap-southeast-5` →
+`KUL`; confidence `high`), `geoip` (the airport nearest to the GeoIP City coordinates of the public
+address: a country's main airport within 150 km, else the nearest large airport within 150 km,
+else the nearest medium one within 100 km, else the nearest large airport anywhere; confidence
+`medium`, `low` when that last step was needed), `country` (the country's main airport; `low`).
+The table holds the airports with an IATA code and scheduled service that OurAirports (public
+domain) calls large or medium (`scripts/gen_airports.py` makes it). `dc_suggestion` is the trailing
+digits of the node's name, else the lowest `dc` no other node with that colo uses.
+
+`POST /fleet/{node}/detect/apply` copies chosen fields from the node's latest detection into its
+record (`colo`, `ipv4`, `ipv6`, `continents` = `[continent]`, `dc` = `dc_suggestion`). Errors: 400
+for an empty or unknown field list, 404 for a node that has no record, 409 when the node has not
+reported a detection or detected nothing usable for a field (no value, a non-public address, a
+colo that is no airport of the table), or when the address is another node's; 409 on an
+accelerate node, which writes no configuration. The answer is `{"node": <the record>, "applied":
+{...}}`.
+
+```sh
+curl -s -X POST $BASE/fleet/us2/detect/apply -H "Authorization: Bearer $TOKEN" -d '{"fields": ["colo"]}'
+curl -s "$BASE/fleet/airports?lat=1.29&lon=103.85" -H "Authorization: Bearer $TOKEN"
+# {"airport": {"iata": "SIN", ...}, "km": 18, "close": true, "nearby": [{"airport": {...}, "km": 18}, ...]}
+curl -s -X POST $BASE/fleet/locate -H "Authorization: Bearer $TOKEN" -d '{"ip": "203.0.113.7"}'
+# {"ip", "geoip": true|false, "latitude", "longitude", "accuracy_km", "city", "country", "continent",
+#  "continents": ["AS"], "colo", "colo_source", "confidence", "airport", "dc_suggestion", "used_by"}
+```
+
+`/fleet/locate` refuses (400) an address that is not public; without a GeoIP database (or one
+that does not know the address) it answers with `geoip: false` or `colo: null` rather than an
+error. `used_by` names a node that already has the address.
+
+With `--auto-register` (`FUCF_AUTO_REGISTER`, default `true`; `false` turns it off) and `--peers`,
+a node that no record matches (by `--node-name`, `--edge-ip` or a detected address) adds one once it
+has heard from a peer, but never as the first node of a fleet: `name` = `--node-name`, else
+`<colo><dc>` (`iad2`), `ipv4`/`ipv6` as detected, `colo`, `dc`, `continents` = the continent of
+its country, `role` = `accelerate` on an accelerate node, `auto_registered: true`, `awaiting_probe:
+true`. A record with `awaiting_probe` is not handed out in DNS answers (nor in zone transfers, nor
+as a decoy target) until the health probes of the answering node have seen it up; the first peer
+whose probes see it up twice clears the mark. An accelerate node writes through a peer
+(`POST /nodes`, `PATCH /nodes/{id}` with the fleet token). A node that has a record only fills empty
+fields: `colo` when it is `null`, the name does not already spell an airport code (`nrt2`) and the
+confidence is `high` or `medium`; `ipv4`/`ipv6` when empty, only on a record it added itself.
+Nothing set by an administrator is overwritten.
 
 #### Steering by measured round trips
 
@@ -2908,6 +3517,7 @@ is told again.
 | `under_attack` | the automatic firewall switched a zone to under attack mode (not when it was set by hand) | the zone is switched back |
 | `origin_errors` | 3 origin error events of one zone within 5 minutes (each failing host is logged at most once a minute per status and node) | 5 minutes pass without one |
 | `new_script` | a zone with Page Shield and its `alerts` on has scripts its pages loaded for the first time within the last hour. The message names up to 5 and counts the rest. A new script in a later hour is told again, so a flood is told at most once an hour per zone | an hour passes without a new script |
+| `vuln_patch_kev` | a [vulnerability patch](#vulnerability-patches) of a CVE in the KEV catalogue hit a request of the zone (logged or blocked) within the last hour. The message names up to 5 CVEs and counts the rest; told at most once an hour per zone | an hour passes without such a hit |
 
 ```
 GET    /alerts/channels
@@ -3042,12 +3652,119 @@ curl -s https://shop.example.com/cdn-cgi/challenge-platform/siteverify \
 - A token is no clearance for the zone's own challenge, and the zone's clearance cookie is no
   token: each is signed under a prefix of its own.
 
+### Tunnels
+
+A tunnel (like a Cloudflare Tunnel) lets a machine with no public address publish services on its
+network: `fucf tunnel run --token …` there connects out to the edge, and visitors' requests for
+records that route to the tunnel come back down that connection. The edge keeps the routing rules
+(remote-managed, as with cloudflared) and sends them to the client when it connects and whenever
+they change.
+
+```
+GET    /cfd_tunnel                            (also /accounts/{account_id}/cfd_tunnel[...])
+POST   /cfd_tunnel                            {"name", "connect_host", "ingress": [...]}; the answer holds
+                                              "token": the only time it is shown
+GET    /cfd_tunnel/{id}
+PUT|PATCH /cfd_tunnel/{id}                   the fields given change (PUT and PATCH alike); the secret stays
+DELETE /cfd_tunnel/{id}                       409 while a DNS record routes to it; ends its connections
+GET    /cfd_tunnel/{id}/configurations        {"tunnel_id", "config": {"ingress": [...]}, "source": "cloudflare", "version"}
+PUT    /cfd_tunnel/{id}/configurations        {"config": {"ingress": [...]}}; connected clients get it at once
+GET    /cfd_tunnel/{id}/token                 400: the token is not kept (see below)
+POST   /cfd_tunnel/{id}/token                 a new secret: the answer ("result") is the new token; the old
+                                              one stops working and connections made with it end
+GET    /cfd_tunnel/{id}/connections           [{"id": tunnel id, "conns": [...]}], with this node's request
+                                              and fallback counts in "result_info"
+```
+
+A tunnel reads back as `{"id", "name", "owner", "connect_host", "config_src": "cloudflare",
+"remote_config": true, "created_at", "modified_on", "tun_type": "cfd_tunnel", "status",
+"connections", "conns_active_at"}`. `status` is `healthy` when some node holds a connection of it
+and `inactive` otherwise. A connection is `{"id", "colo_name" (the node), "opened_at",
+"client_version", "origin_ip" (the client's address), "is_pending_reconnect": false}`, as the nodes
+last told each other (within about 15 seconds).
+
+- The token is base64url (no padding) of `{"t": "<tunnel id>", "s": "<secret>", "e": "<connect host>"}`.
+  Only the secret's SHA-256 is stored (and synced, and kept in backups); a lost token can only be
+  replaced by rotating it. `tunnel_secret`, `secret`, `token` and `secret_sha256` in a body are refused.
+- `name`: 1 to 100 characters, no control characters, unique among the tunnels of one owner.
+- `connect_host`: the host name the client connects to and presents as its TLS server name: one
+  the fleet serves with a real certificate, and that is not blocked where the client runs. It
+  defaults to the panel's host name. Changing it does not change a token already given out: rotate
+  the token for one that names the new host.
+- `ingress`: at most 64 rules, tried in order; the first that takes the request's host and path
+  says where it goes. `hostname` is exact or `*.example.com` (any name below it, not the name
+  itself); only the last rule may leave it out (a catch-all). `path` is a prefix matched on whole
+  segments (`/api` takes `/api` and `/api/x`, not `/apix`). `service` is `http://host[:port]`,
+  `https://host[:port]` (no path) or `http_status:<code>` (the client answers it itself).
+  `originRequest` (or `origin_request`) takes `noTLSVerify` / `no_tls_verify`,
+  `originServerName` / `origin_server_name` (the TLS server name for an `https` service, and the
+  name its certificate is checked against) and `httpHostHeader` / `http_host_header` (the `Host`
+  the service gets; the visitor's otherwise). A request no rule takes goes to the client's `--url`
+  service if it has one, and is answered 404 otherwise. The client sends requests nowhere else.
+- Ownership: a tunnel belongs to the user who made it, or to the administrators when one of them
+  did (`owner` null). Other users are answered 404 for it on every path, and their lists do not
+  hold it. The hostnames of a user's tunnel must be in that user's zones. Viewers read only.
+- At most 1000 tunnels. API tokens need Cloudflare Tunnel Read or Cloudflare Tunnel Write for the
+  account.
+
+#### Routing a record to a tunnel
+
+A proxied `A`, `AAAA` or `CNAME` record takes three more `origin` fields:
+
+| Field | Meaning |
+|---|---|
+| `tunnel` | the tunnel's id |
+| `tunnel_mode` | `only`: every request goes through the tunnel and the record's content is only a placeholder (an AAAA `100::` does). `fallback` (the default): the record's own origin first, the tunnel when that cannot be reached |
+| `tunnel_fallback_status` | `fallback` only: origin statuses that count as a failure too (from 500, 502 to 504, 520 to 527 and 530; at most 8) |
+
+```json
+{ "type": "A", "name": "www", "content": "203.0.113.5", "proxied": true,
+  "origin": { "tunnel": "<tunnel id>", "tunnel_mode": "fallback", "tunnel_fallback_status": [502, 503, 504] } }
+```
+
+- The tunnel must exist and belong to the zone's owner (the administrators' tunnels for the
+  administrators' zones, a user's for that user's zones). This is checked for every write of
+  records, imports and batches included; `tunnel_mode` without `tunnel`, an unknown mode and a
+  record that is not proxied are refused (400).
+- In `fallback`, the origin has failed when its name did not resolve, the connection was refused,
+  the connection or the TLS handshake timed out, TLS failed, or the connection was reset before a
+  response head came. Any status the origin answers goes to the visitor, unless
+  `tunnel_fallback_status` lists it. After a failure that node sends the record's requests (per
+  zone and host name) to the tunnel for 30 seconds, then tries the origin again. A request body up
+  to 1 MiB is read first, so that it can be sent again through the tunnel; a larger one cannot, and
+  the visitor gets the origin's error (521, 522, ...). A WebSocket upgrade goes through the tunnel
+  in `only` mode, and in `fallback` mode only while the 30 seconds run.
+- With no node holding a connection of the tunnel, the visitor gets the edge's error page with
+  status 530 ("the tunnel has no connection").
+- The request log's entries have `"origin_via"`: `"tunnel"`, `"tunnel_fallback"` (the origin had
+  failed), or `null`.
+
+#### The connection
+
+The client opens TLS 1.3 to port 443 of a node (SNI the token's connect host, ALPN `http/1.1`, the
+certificate checked as usual) and sends what looks like a WebSocket upgrade:
+`GET /cdn-cgi/tunnel/connect` with `Connection: Upgrade`, `Upgrade: websocket`,
+`Sec-WebSocket-Version: 13`, `Sec-WebSocket-Key` and `Authorization: Bearer <token>`. The edge
+answers `101` with the matching `Sec-WebSocket-Accept` and `fucf-tunnel-edges` (the addresses of the
+fleet's other healthy, enabled nodes, comma separated); the connection then carries HTTP/2, the edge
+being the client. Visitors' WebSockets go over it as RFC 8441 extended CONNECT. Without a valid
+token, or from an address that failed 20 times within 10 minutes, the answer is that of any unknown
+`/cdn-cgi/` path (404), so probes learn nothing. A tunnel takes at most 4 connections on a node
+(more are answered 429).
+
+A node with no connection of a tunnel sends the visitor's request over HTTPS to a node that has one,
+with a `fucf-tunnel-relay` header signed with a key derived from the fleet's API token; nodes tell
+each other which tunnels they hold every 5 seconds with a signed `POST /cdn-cgi/tunnel/presence`.
+Neither is stored. Headers starting `fucf-tunnel-` that visitors send are removed.
+
 ### Between nodes
 
 These are for the fleet itself (the API token or a peer's credentials), not for tools:
 
 ```
 GET    /replication/state                 what a node reports, and what it should run
+GET    /replication/whoami                {"ip": "..."}: the address this request came from (only the fleet token, 403 for
+                                           anything else; null when the API was reached without the edge)
 POST   /replication/report                a node's traffic, security events and status
 GET    /replication/sync                  ?since=&epoch=&since_accounts=&epoch_accounts=: what changed since then
 POST   /replication/sync                  changes pushed by a peer

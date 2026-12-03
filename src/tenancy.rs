@@ -1,9 +1,10 @@
 //! Zones belong to the user who made them (`Zone.owner`): somebody who is
 //! not an administrator sees and changes only their own zones, and only
 //! administrators change account-level objects (nodes, steering, Workers,
-//! KV, D1, lists, ...). Zones without an owner, those from before owners
-//! existed and those the fleet's own API token made, are the
-//! administrators'.
+//! KV, D1, lists, ...), except tunnels, which are their makers' (a tunnel
+//! serves only names of its owner's zones, see crate::store). Zones without
+//! an owner, those from before owners existed and those the fleet's own API
+//! token made, are the administrators'.
 //!
 //! The check is in one place, the API's `auth` middleware, and covers
 //! every `/zones/{zone_id}/...` path whatever the handler behind it does;
@@ -56,16 +57,29 @@ pub fn check(who: &Principal, reads: bool, path: &str, store: &Store) -> Result<
         if store.get_zone(&zone_id).is_ok_and(|z| !may_see(who, z.owner.as_deref())) {
             return Err(Denied::Zone);
         }
-        // a route to a Worker runs the administrators' code, with its bindings, on this zone
-        if !reads && path.trim_start_matches('/').split('/').nth(2) == Some("workers") {
+        if admins_only(reads, path) {
             return Err(Denied::Account);
         }
         return Ok(());
     }
-    if !reads && matches!(crate::tokens::need(path), Need::Account(_)) {
+    if admins_only(reads, path) {
         return Err(Denied::Account);
     }
     Ok(())
+}
+
+/// Is this a change only administrators may make, whoever owns the zone:
+/// one to an account-level object, or a zone's route to a Worker?
+pub fn admins_only(reads: bool, path: &str) -> bool {
+    if reads {
+        return false;
+    }
+    if zone_of(path).is_some() {
+        // a route to a Worker runs the administrators' code, with its bindings, on this zone
+        return path.trim_start_matches('/').split('/').nth(2) == Some("workers");
+    }
+    // tunnels are their makers' (the handlers answer others' as not there)
+    matches!(crate::tokens::need(path), Need::Account(area) if area != crate::tokens::Area::Tunnels)
 }
 
 /// Is this a write to a zone's e-mail rules, whose body [`binds_worker`]

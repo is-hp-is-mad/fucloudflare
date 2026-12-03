@@ -1,0 +1,29 @@
+id: CVE-2099-0003
+
+info:
+  name: Example Server - Information Disclosure
+  author: fucf-tests
+  severity: medium
+  description: |
+    Written for fucf's tests in the shape of a nuclei template: requests
+    the root page and looks only at the response.
+  classification:
+    cve-id: CVE-2099-0003
+  tags: cve,cve2099,exposure
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    headers:
+      Accept: "*/*"
+
+    matchers-condition: and
+    matchers:
+      - type: regex
+        part: header
+        regex:
+          - "Server: ExampleServer/1\\.[0-4]\\."
+      - type: status
+        status:
+          - 200

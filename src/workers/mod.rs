@@ -13,6 +13,7 @@
 //! (`upload` takes wrangler's multipart form with a single module).
 
 pub mod analytics_engine;
+pub mod auth_service;
 pub mod cron;
 pub mod crypto;
 pub mod db;

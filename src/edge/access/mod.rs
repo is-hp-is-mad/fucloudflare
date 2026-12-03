@@ -1,0 +1,833 @@
+//! Access: hosts and paths of a zone that only signed-in visitors reach, the
+//! way Cloudflare Access does it, with the account's own OpenID Connect
+//! provider.
+//!
+//! The pieces:
+//! - [`app`]: the per-zone applications (which host and paths, who passes)
+//!   and how a request is matched against them;
+//! - [`keys`]: the account's settings, the replicated signing keys, the
+//!   `fucf_access` session cookie and the sealed values a sign-in passes on;
+//! - [`oidc`]: the identity provider's discovery document, keys and ID token;
+//! - this module: the gate in the request pipeline ([`gate`], [`to_origin`])
+//!   and the edge's own endpoints under `/cdn-cgi/access/` ([`serve`]).
+//!
+//! A sign-in goes from the application's host to the team host and back:
+//!
+//! 1. `app host /anything`: no valid cookie, a page load: 302 to
+//!    `https://<team host>/cdn-cgi/access/login?request=<sealed start>`
+//!    (anything else, API calls and WebSocket upgrades included: 401).
+//! 2. `team host /cdn-cgi/access/login`: a flow cookie (PKCE verifier,
+//!    nonce, a random `s`) and 302 to the provider, `state` sealed with
+//!    the same `s`.
+//! 3. `team host /cdn-cgi/access/callback`: state and flow cookie checked,
+//!    the code exchanged, the ID token checked (or `/userinfo` asked), the
+//!    policy applied, then 302 to `https://<app host>/cdn-cgi/access/authorized?grant=<sealed grant>`
+//!    (good for 60 seconds, for that host and application, once per node).
+//! 4. `app host /cdn-cgi/access/authorized`: the `fucf_access` cookie (a
+//!    JWS of the Access key) and 302 back to the path asked for first.
+//!
+//! On every later request the cookie is checked (signature, host, app,
+//! expiry) and the policy applied again to what it says, so a change to
+//! an application takes effect at once.
+
+pub mod app;
+pub mod keys;
+pub mod oidc;
+
+use self::app::{AccessApp, Identity, Pick, ALLOW, BYPASS, DENY};
+use self::keys::{Keyring, Session, SESSION_TYP};
+use super::{full, Body, Edge};
+use crate::store::{Snapshot, ZoneSnap};
+use bytes::Bytes;
+use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// The session cookie on an application's host.
+pub const COOKIE: &str = "fucf_access";
+/// The flow cookie on the team host is this and a tag of its sign-in.
+const FLOW_COOKIE: &str = "fucf_access_flow_";
+/// How long a grant (team host to application host) is good for.
+pub const GRANT_SECS: u64 = 60;
+/// How long a sign-in may take, from the first redirect to the callback.
+const FLOW_SECS: u64 = 600;
+/// The longest return path kept.
+const MAX_RETURN: usize = 2048;
+/// Roughly how much of a cookie the visitor's groups may take.
+const GROUPS_BUDGET: usize = 1500;
+/// At most so many applications in one host's cookie.
+const MAX_APPS_PER_COOKIE: usize = 16;
+
+/// Seconds since the Unix epoch.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// ------------------------------------------------------- sealed values ----
+
+/// What the application's host hands the team host (`login?request=`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Start {
+    app: String,
+    host: String,
+    ret: String,
+    exp: u64,
+}
+
+/// The OpenID Connect `state`: the start, bound to the flow cookie by `s`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct State {
+    s: String,
+    app: String,
+    host: String,
+    ret: String,
+    exp: u64,
+}
+
+/// The flow cookie on the team host: what only the browser that started
+/// the sign-in holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Flow {
+    s: String,
+    /// The PKCE code verifier.
+    v: String,
+    /// The nonce the ID token must carry.
+    n: String,
+    exp: u64,
+}
+
+/// What the team host hands the application's host (`authorized?grant=`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Grant {
+    pub(crate) app: String,
+    pub(crate) host: String,
+    pub(crate) ret: String,
+    pub(crate) id: Identity,
+    pub(crate) iat: u64,
+    pub(crate) exp: u64,
+    pub(crate) jti: String,
+}
+
+const START: &str = "access-start";
+const STATE: &str = "access-state";
+const FLOW: &str = "access-flow";
+/// What a grant is sealed for.
+pub(crate) const GRANT: &str = "access-grant";
+
+/// Grants this node took already (by `jti`, with their expiry): a grant
+/// opens one session, not one per click on a link that leaked.
+static USED_GRANTS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
+
+/// Note a grant as used; false when it was used before.
+fn first_use(jti: &str, exp: u64, now: u64) -> bool {
+    let mut used = USED_GRANTS.lock().unwrap();
+    if used.len() > 10_000 {
+        used.retain(|_, e| *e >= now);
+    }
+    used.insert(jti.to_string(), exp).is_none()
+}
+
+// ------------------------------------------------------------- helpers ----
+
+/// Is `ret` a path on the same host, and nothing a browser could read as
+/// another site (`//evil`, `/\evil`, `https://evil`, control characters)?
+pub fn local_path(ret: &str) -> bool {
+    let bytes = ret.as_bytes();
+    ret.len() <= MAX_RETURN
+        && bytes.first() == Some(&b'/')
+        && bytes.get(1).is_none_or(|b| *b != b'/' && *b != b'\\')
+        && !ret.contains('\\')
+        && !ret.chars().any(|c| c.is_control() || c.is_whitespace())
+        && ret.parse::<hyper::Uri>().is_ok_and(|u| u.scheme().is_none() && u.authority().is_none())
+}
+
+fn enc(s: &str) -> String {
+    percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+/// One parameter of a query string, decoded.
+fn param(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (k == name).then(|| percent_encoding::percent_decode_str(&v.replace('+', " ")).decode_utf8_lossy().into_owned())
+    })
+}
+
+/// Every value of the cookie `name` the request carries.
+fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(move |pair| {
+            let (k, v) = pair.trim().split_once('=')?;
+            (k.trim() == name).then_some(v.trim())
+        })
+}
+
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn no_store(resp: &mut Response<Body>) {
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
+/// A small page of the edge's own. `body` is HTML written here.
+fn page(status: u16, title: &str, body: &str) -> Response<Body> {
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<meta name=\"robots\" content=\"noindex\"><title>{t}</title><style>body{{font-family:system-ui,sans-serif;max-width:36rem;margin:12vh auto;padding:0 1rem;color:#222}}\
+h1{{font-size:1.4rem}}p{{line-height:1.5}}a{{color:#0051c3}}small{{color:#666}}</style></head><body><h1>{t}</h1>{body}</body></html>",
+        t = esc(title)
+    );
+    let mut resp = Response::new(full(html));
+    *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    resp.headers_mut().insert("x-frame-options", HeaderValue::from_static("DENY"));
+    resp.headers_mut().insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    no_store(&mut resp);
+    resp
+}
+
+/// A small JSON answer.
+fn json_answer(status: u16, v: &Value) -> Response<Body> {
+    let mut resp = Response::new(full(v.to_string()));
+    *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    no_store(&mut resp);
+    resp
+}
+
+/// A 302 to `location` (the caller made sure it is one of ours).
+fn redirect(location: &str) -> Response<Body> {
+    let mut resp = Response::new(full(Bytes::new()));
+    *resp.status_mut() = StatusCode::FOUND;
+    if let Ok(v) = HeaderValue::from_str(location) {
+        resp.headers_mut().insert(header::LOCATION, v);
+    }
+    resp.headers_mut().insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    no_store(&mut resp);
+    resp
+}
+
+fn set_cookie(resp: &mut Response<Body>, value: &str) {
+    if let Ok(v) = HeaderValue::from_str(value) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+}
+
+/// The `fucf_access` cookie: host-only (no Domain), Secure, HttpOnly, Lax.
+fn session_cookie(token: &str, max_age: u64) -> String {
+    format!("{COOKIE}={token}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Lax")
+}
+
+fn refused(what: &str) -> Response<Body> {
+    page(400, "Sign-in failed · 登录失败", &format!("<p>{}</p><p><small>Go back to the page you wanted and try again. · 请返回原页面重试。</small></p>", esc(what)))
+}
+
+/// Is this a page load (an answer it can follow to a sign-in page), not an
+/// API call, a form post or a WebSocket?
+pub fn is_navigation(method: &Method, headers: &HeaderMap) -> bool {
+    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    (method == Method::GET || method == Method::HEAD)
+        && !headers.contains_key(header::UPGRADE)
+        && (h("accept").contains("text/html") || h("sec-fetch-mode").eq_ignore_ascii_case("navigate"))
+}
+
+/// An application of `snap` by id.
+fn find_app<'a>(snap: &'a Snapshot, id: &str) -> Option<&'a AccessApp> {
+    snap.zones.values().flat_map(|z| z.access.iter()).find(|a| a.meta.id == id).map(|a| &**a)
+}
+
+/// The keys to seal and sign with: the first one is made when there is
+/// none yet (an accelerate node, which writes nothing, waits for one).
+async fn keyring(edge: &Edge) -> Option<Arc<Keyring>> {
+    let ring = edge.store.snapshot().access_keys.clone();
+    if ring.current().is_some() {
+        return Some(ring);
+    }
+    if let Err(e) = edge.store.ensure_access_keys_async().await {
+        tracing::warn!("access: no signing key and none could be made here: {e:?}");
+        return None;
+    }
+    let ring = edge.store.snapshot().access_keys.clone();
+    ring.current().is_some().then_some(ring)
+}
+
+// ---------------------------------------------------------------- gate ----
+
+/// A request as the gate sees it.
+pub struct Asked<'a> {
+    /// Lowercase, without port.
+    pub host: &'a str,
+    /// The path as the visitor sent it.
+    pub path: &'a str,
+    /// The query as the visitor sent it.
+    pub query: &'a str,
+    pub method: &'a Method,
+    pub headers: &'a HeaderMap,
+}
+
+/// A signed-in visitor, as the origin is told.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Signed {
+    pub email: String,
+    /// The cookie's JWS, for `Cf-Access-Jwt-Assertion`.
+    pub token: String,
+}
+
+/// What the gate says about a request.
+#[derive(Debug)]
+pub enum Gate {
+    /// No application covers it, or one that lets everybody through.
+    Open,
+    /// A signed-in visitor the application lets through.
+    Signed(Signed),
+    /// Answered here: a redirect to the sign-in, a 401, a 403 or a 503.
+    Stop(Response<Body>),
+}
+
+/// Decide a request for a host of `zone` (see the module notes).
+pub async fn gate(edge: &Edge, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate {
+    if zone.access.is_empty() {
+        return Gate::Open;
+    }
+    let app = match app::pick(&zone.access, asked.host, asked.path) {
+        Pick::None => return Gate::Open,
+        Pick::Ambiguous => return Gate::Stop(denied(asked, "this address is covered by two Access applications")),
+        Pick::App(a) => a,
+    };
+    match app.decision.as_str() {
+        BYPASS => return Gate::Open,
+        DENY => return Gate::Stop(denied(asked, "nobody may open this address")),
+        ALLOW => {}
+        // (validation lets nothing else in; whatever it is, it does not open)
+        _ => return Gate::Stop(denied(asked, "this address is not open")),
+    }
+    let snap = edge.store.snapshot();
+    let now = unix_now();
+    let ring = &snap.access_keys;
+    let session = cookies(asked.headers, COOKIE).find_map(|token| keys::check_session(ring, token, &app.meta.id, asked.host, now).map(|s| (s, token)));
+    if let Some((session, token)) = session {
+        // the policy as it is now, against what the cookie says
+        if app.admits(&session.identity) {
+            return Gate::Signed(Signed { email: session.identity.email.clone(), token: token.to_string() });
+        }
+        return Gate::Stop(not_admitted(is_navigation(asked.method, asked.headers), &session.identity, "/cdn-cgi/access/logout"));
+    }
+    if !is_navigation(asked.method, asked.headers) {
+        return Gate::Stop(json_answer(401, &json!({ "success": false, "error": "access_required", "message": "sign in to this site first" })));
+    }
+    let Some(settings) = snap.access_settings.clone() else {
+        return Gate::Stop(page(503, "Sign-in unavailable · 无法登录", "<p>This site needs a sign-in, but sign-in is not set up yet. · 此站点需要登录，但登录尚未配置。</p>"));
+    };
+    let Some(ring) = keyring(edge).await else {
+        return Gate::Stop(page(503, "Sign-in unavailable · 无法登录", "<p>Sign-in is not ready on this server yet: try again in a minute. · 登录暂不可用，请稍后重试。</p>"));
+    };
+    let ret = match asked.query {
+        "" => asked.path.to_string(),
+        q => format!("{}?{q}", asked.path),
+    };
+    let ret = if local_path(&ret) { ret } else { "/".to_string() };
+    let start = Start { app: app.meta.id.clone(), host: asked.host.to_string(), ret, exp: now + FLOW_SECS };
+    let Some(sealed) = ring.seal(START, &start) else { return Gate::Stop(page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>")) };
+    Gate::Stop(redirect(&format!("https://{}/cdn-cgi/access/login?request={}", settings.team_host, enc(&sealed))))
+}
+
+/// 403: nobody passes here.
+fn denied(asked: &Asked<'_>, why: &str) -> Response<Body> {
+    if is_navigation(asked.method, asked.headers) {
+        page(403, "Access denied · 拒绝访问", &format!("<p>{}</p>", esc(why)))
+    } else {
+        json_answer(403, &json!({ "success": false, "error": "access_denied", "message": why }))
+    }
+}
+
+/// 403: signed in, but the policy does not let this account through.
+fn not_admitted(nav: bool, who: &Identity, logout: &str) -> Response<Body> {
+    let account = if who.email.is_empty() { &who.sub } else { &who.email };
+    if nav {
+        page(
+            403,
+            "Access denied · 拒绝访问",
+            &format!(
+                "<p>You are signed in as <b>{}</b>, and this account may not open this site. · 你当前以 <b>{0}</b> 登录，此账号无权访问此站点。</p><p><a href=\"{}\">Sign out · 退出登录</a> and sign in with another account. · 退出后可换用其他账号登录。</p>",
+                esc(account),
+                esc(logout)
+            ),
+        )
+    } else {
+        json_answer(403, &json!({ "success": false, "error": "access_denied", "message": "this account may not open this site", "account": account }))
+    }
+}
+
+/// The request headers as the origin, a Worker or a snippet gets them:
+/// `Cf-Access-*` that the visitor sent never pass, nor do the Access
+/// cookies; for a signed-in visitor, who they are.
+pub fn to_origin(headers: &mut HeaderMap, signed: Option<&Signed>) {
+    let theirs: Vec<header::HeaderName> = headers.keys().filter(|k| k.as_str().starts_with("cf-access-")).cloned().collect();
+    for name in theirs {
+        headers.remove(name);
+    }
+    let ours = |name: &str| name == COOKIE || name.starts_with(FLOW_COOKIE);
+    if headers.get_all(header::COOKIE).iter().any(|v| v.to_str().map_or(true, |v| v.split(';').any(|p| ours(p.trim().split('=').next().unwrap_or("").trim())))) {
+        let kept: Vec<String> = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !ours(p.split('=').next().unwrap_or("").trim()))
+            .map(str::to_string)
+            .collect();
+        headers.remove(header::COOKIE);
+        if let Ok(v) = HeaderValue::from_str(&kept.join("; ")) {
+            if !kept.is_empty() {
+                headers.insert(header::COOKIE, v);
+            }
+        }
+    }
+    if let Some(s) = signed {
+        if let Ok(v) = HeaderValue::from_str(&s.email) {
+            if !s.email.is_empty() {
+                headers.insert("cf-access-authenticated-user-email", v);
+            }
+        }
+        if let Ok(v) = HeaderValue::from_str(&s.token) {
+            headers.insert("cf-access-jwt-assertion", v);
+        }
+    }
+}
+
+// ----------------------------------------------------------- endpoints ----
+
+/// Is this one of the edge's Access endpoints (`/cdn-cgi/<endpoint>`)?
+pub fn handles(endpoint: &str) -> bool {
+    endpoint.strip_prefix("access/").is_some_and(|e| matches!(e, "login" | "callback" | "authorized" | "logout" | "get-identity" | "certs"))
+}
+
+/// Answer `/cdn-cgi/access/<name>`, on any host.
+pub async fn serve(edge: Arc<Edge>, endpoint: String, req: Request<Body>, host: String) -> Response<Body> {
+    let name = endpoint.strip_prefix("access/").unwrap_or_default();
+    let query = req.uri().query().unwrap_or("").to_string();
+    let (parts, _) = req.into_parts();
+    let headers = parts.headers;
+    let mut resp = match name {
+        "login" => login(&edge, &host, &query).await,
+        "callback" => callback(&edge, &host, &query, &headers).await,
+        "authorized" => authorized(&edge, &host, &query, &headers).await,
+        "logout" => logout(&edge),
+        "get-identity" => identity(&edge, &host, &headers),
+        "certs" => {
+            let mut r = json_answer(200, &edge.store.snapshot().access_keys.jwks(unix_now()));
+            r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
+            r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            r
+        }
+        _ => page(404, "Not found", ""),
+    };
+    if parts.method == Method::HEAD {
+        *resp.body_mut() = full(Bytes::new());
+    }
+    resp
+}
+
+/// The team host's settings, or the answer for a host that is not it.
+fn on_team_host(snap: &Snapshot, host: &str) -> Result<keys::Effective, Response<Body>> {
+    match &snap.access_settings {
+        Some(s) if s.team_host == host => Ok(s.clone()),
+        Some(_) => Err(page(404, "Not found", "<p>Sign-ins run on the team host. · 登录在团队域名上进行。</p>")),
+        None => Err(page(503, "Sign-in unavailable · 无法登录", "<p>Sign-in is not set up. · 登录尚未配置。</p>")),
+    }
+}
+
+/// The application a sign-in is for, as it is now: still there, still
+/// asking for a sign-in, still covering the host.
+fn signing_into<'a>(snap: &'a Snapshot, id: &str, host: &str) -> Option<&'a AccessApp> {
+    find_app(snap, id).filter(|a| a.decision == ALLOW && a.host_rank(host).is_some() && snap.edge_zone(host).is_some_and(|z| z.access.iter().any(|x| x.meta.id == id)))
+}
+
+/// `login?request=`: off to the identity provider.
+async fn login(edge: &Edge, host: &str, query: &str) -> Response<Body> {
+    let snap = edge.store.snapshot();
+    let settings = match on_team_host(&snap, host) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(ring) = keyring(edge).await else { return page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>") };
+    let now = unix_now();
+    let Some(start) = param(query, "request").and_then(|r| ring.open::<Start>(START, &r, now)) else {
+        return refused("This sign-in link is not valid.");
+    };
+    if start.exp <= now {
+        return refused("This sign-in link has expired.");
+    }
+    if signing_into(&snap, &start.app, &start.host).is_none() || !local_path(&start.ret) {
+        return refused("This sign-in link is for a site that no longer asks for one.");
+    }
+    let disc = match oidc::discovery(edge, &settings.issuer).await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!("access: the identity provider's discovery document: {e}");
+            return page(502, "Sign-in unavailable · 无法登录", "<p>The identity provider could not be reached. · 无法连接身份提供方。</p>");
+        }
+    };
+    let (Some(s), Some(v), Some(n)) = (keys::random(18), keys::random(32), keys::random(18)) else {
+        return page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>");
+    };
+    let challenge = keys::b64(ring::digest::digest(&ring::digest::SHA256, v.as_bytes()).as_ref());
+    let state = State { s: s.clone(), app: start.app, host: start.host, ret: start.ret, exp: now + FLOW_SECS };
+    let flow = Flow { s: s.clone(), v, n: n.clone(), exp: now + FLOW_SECS };
+    let (Some(state), Some(flow)) = (ring.seal(STATE, &state), ring.seal(FLOW, &flow)) else {
+        return page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>");
+    };
+    let sep = if disc.authorization_endpoint.contains('?') { '&' } else { '?' };
+    let url = format!(
+        "{}{sep}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
+        disc.authorization_endpoint,
+        enc(&settings.client_id),
+        enc(&settings.redirect_uri()),
+        enc(&settings.scopes),
+        enc(&state),
+        enc(&n),
+        enc(&challenge),
+    );
+    let mut resp = redirect(&url);
+    set_cookie(&mut resp, &format!("{FLOW_COOKIE}{}={flow}; Path=/cdn-cgi/access/; Max-Age={FLOW_SECS}; Secure; HttpOnly; SameSite=Lax", tag(&s)));
+    resp
+}
+
+/// The flow cookie's name tag for a sign-in (several tabs may sign in at once).
+fn tag(s: &str) -> String {
+    s.chars().take(12).collect()
+}
+
+/// `callback?code=&state=`: the provider sent the visitor back.
+async fn callback(edge: &Edge, host: &str, query: &str, headers: &HeaderMap) -> Response<Body> {
+    let snap = edge.store.snapshot();
+    let settings = match on_team_host(&snap, host) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(ring) = keyring(edge).await else { return page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>") };
+    let now = unix_now();
+    let Some(state) = param(query, "state").and_then(|s| ring.open::<State>(STATE, &s, now)) else {
+        return refused("This sign-in did not start here, or it was changed on the way.");
+    };
+    let flow = cookies(headers, &format!("{FLOW_COOKIE}{}", tag(&state.s)))
+        .filter_map(|c| ring.open::<Flow>(FLOW, c, now))
+        .find(|f| crate::auth::ct_eq(f.s.as_bytes(), state.s.as_bytes()));
+    let Some(flow) = flow else { return refused("This sign-in was started in another browser, or it took too long.") };
+    let clear_flow = |mut resp: Response<Body>| {
+        set_cookie(&mut resp, &format!("{FLOW_COOKIE}{}=; Path=/cdn-cgi/access/; Max-Age=0; Secure; HttpOnly; SameSite=Lax", tag(&state.s)));
+        resp
+    };
+    if state.exp <= now || flow.exp <= now {
+        return clear_flow(refused("This sign-in took too long."));
+    }
+    if let Some(error) = param(query, "error") {
+        let word = crate::oauth::plain_word(&error).unwrap_or_else(|| "error".into());
+        return clear_flow(page(403, "Not signed in · 未登录", &format!("<p>The identity provider did not sign you in ({}). · 身份提供方未完成登录。</p>", esc(&word))));
+    }
+    let Some(app) = signing_into(&snap, &state.app, &state.host) else {
+        return clear_flow(refused("This sign-in is for a site that no longer asks for one."));
+    };
+    let Some(code) = param(query, "code").filter(|c| !c.is_empty() && c.len() <= 2048) else { return clear_flow(refused("The identity provider sent no code.")) };
+    let disc = match oidc::discovery(edge, &settings.issuer).await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!("access: the identity provider's discovery document: {e}");
+            return clear_flow(page(502, "Sign-in unavailable · 无法登录", "<p>The identity provider could not be reached. · 无法连接身份提供方。</p>"));
+        }
+    };
+    let redirect_uri = settings.redirect_uri();
+    let x = crate::oauth::Exchange {
+        issuer: &settings.issuer,
+        client_id: &settings.client_id,
+        client_secret: &settings.client_secret,
+        code: &code,
+        redirect_uri: &redirect_uri,
+        code_verifier: &flow.v,
+    };
+    let tokens = match crate::oauth::exchange_at(edge, &disc.token_endpoint, &x, &crate::oauth::NOT_YET_VISIBLE_RETRIES_MS).await {
+        Ok(t) => t,
+        Err(code) => {
+            tracing::warn!("access: the code exchange failed: {code}");
+            return clear_flow(page(502, "Sign-in failed · 登录失败", "<p>The identity provider did not accept the sign-in. · 身份提供方拒绝了此次登录。</p>"));
+        }
+    };
+    let claims = match who_signed_in(edge, &disc, &settings, &flow.n, &tokens, now).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("access: the sign-in's identity was refused: {e}");
+            return clear_flow(page(403, "Sign-in failed · 登录失败", "<p>The identity the provider sent could not be checked. · 无法校验身份提供方返回的身份。</p>"));
+        }
+    };
+    let mut id = oidc::identity(&claims, &app.groups_claim);
+    if !app.admits(&id) {
+        // (a callback is always a page load)
+        return clear_flow(not_admitted(true, &id, "/cdn-cgi/access/logout"));
+    }
+    id.groups = cookie_groups(&id.groups, &[app]);
+    let Some(jti) = keys::random(16) else { return clear_flow(page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>")) };
+    let grant = Grant { app: app.meta.id.clone(), host: state.host.clone(), ret: state.ret.clone(), id, iat: now, exp: now + GRANT_SECS, jti };
+    let Some(sealed) = ring.seal(GRANT, &grant) else { return clear_flow(page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>")) };
+    clear_flow(redirect(&format!("https://{}/cdn-cgi/access/authorized?grant={}", state.host, enc(&sealed))))
+}
+
+/// The claims of whoever signed in: the ID token's, checked against the
+/// issuer's keys, or (without one) what `/userinfo` says for the access
+/// token; `/userinfo` fills in an e-mail address the ID token left out.
+async fn who_signed_in(edge: &Edge, disc: &oidc::Discovery, s: &keys::Effective, nonce: &str, tokens: &Value, now: u64) -> Result<Value, String> {
+    let access_token = tokens["access_token"].as_str().filter(|t| !t.is_empty());
+    let mut claims = match tokens["id_token"].as_str() {
+        Some(id_token) => {
+            let x = oidc::Expect { issuer: &s.issuer, client_id: &s.client_id, nonce, now };
+            oidc::verify_id_token(edge, disc, id_token, &x).await?
+        }
+        None => {
+            let token = access_token.ok_or("the token answer has neither an ID token nor an access token")?;
+            return oidc::userinfo(edge, disc, token).await;
+        }
+    };
+    if claims["email"].as_str().is_none_or(str::is_empty) && disc.userinfo_endpoint.is_some() {
+        if let Some(token) = access_token {
+            match oidc::userinfo(edge, disc, token).await {
+                Ok(info) if info["sub"] == claims["sub"] => {
+                    if let (Some(o), Some(extra)) = (claims.as_object_mut(), info.as_object()) {
+                        for (k, v) in extra {
+                            o.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                }
+                Ok(_) => return Err("userinfo names another subject than the ID token".into()),
+                Err(e) => tracing::debug!("access: userinfo: {e}"),
+            }
+        }
+    }
+    Ok(claims)
+}
+
+/// The groups a cookie keeps: those the applications' rules name first,
+/// then others while they fit.
+fn cookie_groups(all: &[String], apps: &[&AccessApp]) -> Vec<String> {
+    let named: Vec<&str> = apps.iter().flat_map(|a| a.named_groups()).collect();
+    let mut kept: Vec<String> = all.iter().filter(|g| named.contains(&g.as_str())).cloned().collect();
+    let mut size: usize = kept.iter().map(|g| g.len() + 3).sum();
+    for g in all.iter().filter(|g| !named.contains(&g.as_str())) {
+        if size + g.len() + 3 > GROUPS_BUDGET {
+            break;
+        }
+        size += g.len() + 3;
+        kept.push(g.clone());
+    }
+    kept
+}
+
+/// `authorized?grant=`: the session cookie on the application's host.
+async fn authorized(edge: &Edge, host: &str, query: &str, headers: &HeaderMap) -> Response<Body> {
+    let Some(ring) = keyring(edge).await else { return page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>") };
+    let snap = edge.store.snapshot();
+    let now = unix_now();
+    let Some(grant) = param(query, "grant").and_then(|g| ring.open::<Grant>(GRANT, &g, now)) else {
+        return refused("This sign-in is not valid.");
+    };
+    if grant.host != host {
+        return refused("This sign-in is for another site.");
+    }
+    if grant.exp <= now || grant.iat + GRANT_SECS < now || grant.iat > now + 5 {
+        return refused("This sign-in has expired.");
+    }
+    if !local_path(&grant.ret) {
+        return refused("This sign-in names a page on another site.");
+    }
+    let Some(app) = signing_into(&snap, &grant.app, host) else { return refused("This sign-in is for a site that no longer asks for one.") };
+    if !app.admits(&grant.id) {
+        return not_admitted(true, &grant.id, "/cdn-cgi/access/logout");
+    }
+    if !first_use(&grant.jti, grant.exp, now) {
+        return refused("This sign-in was used already.");
+    }
+    let Some(settings) = &snap.access_settings else { return page(503, "Sign-in unavailable · 无法登录", "<p>Sign-in is not set up. · 登录尚未配置。</p>") };
+    // the sessions this host's cookie holds for other applications of the same visitor stay
+    let mut apps: BTreeMap<String, u64> = BTreeMap::new();
+    if let Some(old) = cookies(headers, COOKIE).find_map(|t| keys::read_session(&ring, t, host, now)).filter(|s| s.identity.sub == grant.id.sub) {
+        for a in &old.aud {
+            let end = old.ends(a);
+            if *a != app.meta.id && end > now && signing_into(&snap, a, host).is_some() {
+                apps.insert(a.clone(), end);
+            }
+        }
+    }
+    while apps.len() >= MAX_APPS_PER_COOKIE {
+        let Some(first) = apps.iter().min_by_key(|(_, e)| **e).map(|(k, _)| k.clone()) else { break };
+        apps.remove(&first);
+    }
+    let secs = app.session_secs();
+    apps.insert(app.meta.id.clone(), now + secs);
+    let exp = apps.values().copied().max().unwrap_or(now + secs);
+    let session = Session {
+        iss: format!("https://{}", settings.team_host),
+        aud: apps.keys().cloned().collect(),
+        identity: grant.id.clone(),
+        app: app.meta.id.clone(),
+        apps,
+        host: host.to_string(),
+        iat: now,
+        exp,
+        typ: SESSION_TYP.into(),
+    };
+    let Some(token) = serde_json::to_value(&session).ok().and_then(|claims| ring.sign_jws(&claims)) else {
+        return page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>");
+    };
+    let mut resp = redirect(&grant.ret);
+    set_cookie(&mut resp, &session_cookie(&token, exp - now));
+    resp
+}
+
+/// `logout`: the cookie goes; a link to sign out at the provider too.
+fn logout(edge: &Edge) -> Response<Body> {
+    let snap = edge.store.snapshot();
+    let provider = snap.access_settings.as_ref().and_then(|s| {
+        let d = oidc::cached_discovery(&s.issuer)?;
+        let end = d.end_session_endpoint.clone()?;
+        let sep = if end.contains('?') { '&' } else { '?' };
+        Some(format!("{end}{sep}client_id={}", enc(&s.client_id)))
+    });
+    let more = match provider {
+        Some(url) => format!("<p><a href=\"{}\">Also sign out at the identity provider · 同时退出身份提供方</a></p>", esc(&url)),
+        None => String::new(),
+    };
+    let mut resp = page(200, "Signed out · 已退出登录", &format!("<p>You are signed out of this site. · 你已退出此站点。</p>{more}"));
+    set_cookie(&mut resp, &format!("{COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"));
+    resp
+}
+
+/// `get-identity`: who the visitor is signed in as on this host.
+fn identity(edge: &Edge, host: &str, headers: &HeaderMap) -> Response<Body> {
+    let snap = edge.store.snapshot();
+    let now = unix_now();
+    let session = cookies(headers, COOKIE).find_map(|t| keys::read_session(&snap.access_keys, t, host, now));
+    let Some(s) = session else {
+        return json_answer(401, &json!({ "success": false, "error": "access_required", "message": "not signed in on this site" }));
+    };
+    let apps: Vec<&String> = s.aud.iter().filter(|a| s.ends(a) > now).collect();
+    let mut v = json!({
+        "sub": s.identity.sub,
+        "email": s.identity.email,
+        "name": s.identity.name,
+        "groups": s.identity.groups,
+        "apps": apps,
+        "iss": s.iss,
+        "iat": s.iat,
+        "exp": s.exp,
+    });
+    if s.identity.name.is_empty() {
+        v.as_object_mut().map(|o| o.remove("name"));
+    }
+    json_answer(200, &v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_paths_of_the_same_host_are_returned_to() {
+        for good in ["/", "/admin", "/a/b?x=1&y=%2F%2Fevil.example", "/x#frag"] {
+            assert!(local_path(good), "{good}");
+        }
+        for bad in [
+            "",
+            "//evil.example/",
+            "/\\evil.example",
+            "\\\\evil.example",
+            "https://evil.example/",
+            "http:/evil.example",
+            "evil.example",
+            "/a\\b",
+            "/\t/evil.example",
+            "/a b",
+            "/a\r\nSet-Cookie: x=1",
+            &format!("/{}", "a".repeat(MAX_RETURN)),
+        ] {
+            assert!(!local_path(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_origin_never_sees_the_visitors_own_access_headers_or_cookies() {
+        let mut h = HeaderMap::new();
+        h.insert("cf-access-authenticated-user-email", HeaderValue::from_static("root@example.com"));
+        h.insert("cf-access-jwt-assertion", HeaderValue::from_static("forged"));
+        h.insert("cf-access-client-id", HeaderValue::from_static("x"));
+        h.append(header::COOKIE, HeaderValue::from_static("a=1; fucf_access=tok; b=2"));
+        h.append(header::COOKIE, HeaderValue::from_static("fucf_access_flow_abc=f"));
+        h.insert("x-other", HeaderValue::from_static("kept"));
+        to_origin(&mut h, None);
+        assert!(h.keys().all(|k| !k.as_str().starts_with("cf-access-")));
+        assert_eq!(h.get_all(header::COOKIE).iter().map(|v| v.to_str().unwrap()).collect::<Vec<_>>(), vec!["a=1; b=2"]);
+        assert_eq!(h.get("x-other").unwrap(), "kept");
+
+        let mut h = HeaderMap::new();
+        h.insert("cf-access-authenticated-user-email", HeaderValue::from_static("root@example.com"));
+        h.insert(header::COOKIE, HeaderValue::from_static("fucf_access=tok"));
+        to_origin(&mut h, Some(&Signed { email: "alice@example.com".into(), token: "jws".into() }));
+        assert_eq!(h.get("cf-access-authenticated-user-email").unwrap(), "alice@example.com");
+        assert_eq!(h.get("cf-access-jwt-assertion").unwrap(), "jws");
+        assert!(h.get(header::COOKIE).is_none(), "nothing but our cookie: no Cookie header at all");
+    }
+
+    #[test]
+    fn page_loads_are_told_from_api_calls() {
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.insert(*k, HeaderValue::from_static(v));
+            }
+            m
+        };
+        assert!(is_navigation(&Method::GET, &h(&[("accept", "text/html,application/xhtml+xml")])));
+        assert!(is_navigation(&Method::HEAD, &h(&[("sec-fetch-mode", "navigate")])));
+        assert!(!is_navigation(&Method::GET, &h(&[("accept", "application/json")])));
+        assert!(!is_navigation(&Method::GET, &h(&[])));
+        assert!(!is_navigation(&Method::POST, &h(&[("accept", "text/html")])));
+        assert!(!is_navigation(&Method::GET, &h(&[("accept", "text/html"), ("upgrade", "websocket")])));
+    }
+
+    #[test]
+    fn query_parameters_and_cookies_are_read_exactly() {
+        assert_eq!(param("a=1&grant=x%2By&b", "grant").as_deref(), Some("x+y"));
+        assert_eq!(param("agrant=1", "grant"), None);
+        let mut h = HeaderMap::new();
+        h.append(header::COOKIE, HeaderValue::from_static("xfucf_access=no; fucf_access=one"));
+        h.append(header::COOKIE, HeaderValue::from_static("fucf_access = two"));
+        assert_eq!(cookies(&h, COOKIE).collect::<Vec<_>>(), vec!["one", "two"]);
+    }
+
+    #[test]
+    fn a_cookie_keeps_the_groups_its_rules_name_first() {
+        let mut a: AccessApp = serde_json::from_value(json!({ "id": "a", "name": "a", "domain": "app.example.com", "include": { "groups": ["needed"] } })).unwrap();
+        a.unknown.clear();
+        let all: Vec<String> = (0..500).map(|i| format!("group-{i:03}")).chain(["needed".to_string()]).collect();
+        let kept = cookie_groups(&all, &[&a]);
+        assert_eq!(kept[0], "needed");
+        assert!(kept.iter().map(|g| g.len() + 3).sum::<usize>() <= GROUPS_BUDGET + 20);
+    }
+}

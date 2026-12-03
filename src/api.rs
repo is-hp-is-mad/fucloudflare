@@ -112,6 +112,9 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/audit", get(audit))
         .route("/fleet", get(fleet_overview))
         .route("/fleet/{node}/actions", post(fleet_action))
+        .route("/fleet/{node}/detect/apply", post(fleet_detect_apply))
+        .route("/fleet/airports", get(fleet_airports))
+        .route("/fleet/locate", post(fleet_locate))
         .route("/user", get(user_details))
         .route("/user/tokens", get(list_tokens).post(create_token))
         .route("/user/tokens/verify", get(verify_token))
@@ -121,9 +124,19 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/account/api_key", post(roll_api_key))
         .route("/accounts", get(list_accounts))
         .route("/accounts/{account_id}", get(get_account))
+        // for agents: the routes as data (crate::catalogue), and MCP (crate::mcp)
+        .route("/api_catalogue", get(api_catalogue))
+        .route(
+            "/mcp",
+            post(crate::mcp::post)
+                .get(crate::mcp::not_allowed)
+                .delete(crate::mcp::not_allowed)
+                .layer(axum::extract::DefaultBodyLimit::max(crate::mcp::MAX_BODY)),
+        )
         .route("/system", get(system))
         .route("/backup", get(get_backup))
         .route("/replication/state", get(replication_state))
+        .route("/replication/whoami", get(replication_whoami))
         .route("/replication/report", post(replication_report).layer(axum::extract::DefaultBodyLimit::max(32 << 20)))
         .route(
             "/replication/sync",
@@ -266,7 +279,11 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .merge(custom_hostname_routes())
         .merge(api_gateway_routes())
         .merge(hyperdrive_routes())
+        .merge(auth_service_routes())
+        .merge(access_routes())
+        .merge(tunnel_routes())
         .merge(analytics_engine_routes())
+        .merge(vuln_patch_routes())
         .route("/zones/{zone_id}/origins/health", get(origin_health))
         .route("/zones/{zone_id}/dns_analytics", get(dns_analytics))
         .route("/zones/{zone_id}/page_shield", get(get_page_shield).patch(patch_page_shield).put(patch_page_shield))
@@ -304,8 +321,35 @@ pub fn router(state: Arc<ApiState>) -> Router {
     // the path has to stand in front of it, as this fallback-only router does)
     Router::new().fallback(move |req: Request| {
         let mut routes = routes.clone();
-        async move { tower_service::Service::call(&mut routes, without_trailing_slash(req)).await.unwrap_or_else(|never| match never {}) }
+        let mut req = without_trailing_slash(req);
+        if req.uri().path() == "/client/v4/mcp" {
+            req.extensions_mut().insert(Dispatch(routes.clone()));
+        }
+        async move { tower_service::Service::call(&mut routes, req).await.unwrap_or_else(|never| match never {}) }
     })
+}
+
+/// The API's routes, as the MCP endpoint (crate::mcp) sends each tool call
+/// through them: a request of the caller's own, with the caller's
+/// credentials, checked and answered exactly as if it came from outside.
+/// Only a request to the MCP endpoint is given one, so a tool call that
+/// names the MCP endpoint itself finds none.
+#[derive(Clone)]
+pub(crate) struct Dispatch(Router);
+
+impl Dispatch {
+    /// Answer `req` (a path below `/client/v4/`) as the API would.
+    pub(crate) async fn call(&self, req: Request) -> Response {
+        let mut routes = self.0.clone();
+        tower_service::Service::call(&mut routes, without_trailing_slash(req)).await.unwrap_or_else(|never| match never {})
+    }
+}
+
+/// `GET /api_catalogue`: every route of the API with what it needs
+/// (crate::catalogue); `?method=` and `?search=` (words found in the path,
+/// summary or section) narrow it down.
+async fn api_catalogue(Query(q): Params) -> ApiResult {
+    paginated(crate::catalogue::find(q.get("method").map(String::as_str), q.get("search").map(String::as_str)), &q, 5000)
 }
 
 /// An API path with trailing slashes as the same path without them: some
@@ -332,7 +376,7 @@ fn without_trailing_slash(mut req: Request) -> Request {
 }
 
 /// `/client/v4/accounts/{account}/{rest}` as the path it stands for here.
-fn account_path(mut req: Request) -> Result<Request, ApiError> {
+pub(crate) fn account_path(mut req: Request) -> Result<Request, ApiError> {
     let path = req.uri().path().to_string();
     let rest = path.strip_prefix("/client/v4/accounts/").unwrap_or_default();
     let (account, rest) = rest.split_once('/').unwrap_or((rest, ""));
@@ -359,6 +403,8 @@ fn account_path(mut req: Request) -> Result<Request, ApiError> {
     } else if under("workflows") {
         format!("/{rest}")
     } else if under("analytics_engine") {
+        format!("/{rest}")
+    } else if under("cfd_tunnel") {
         format!("/{rest}")
     } else {
         return Err(ApiError(StatusCode::NOT_FOUND, 7000, "No route for that URI".into()));
@@ -529,10 +575,12 @@ async fn client_of(mut req: Request, next: Next) -> Response {
 /// their own account; viewers only read; users, the audit trail, releases,
 /// nodes, spectrum listeners, what nodes are told to do and where alerts go
 /// are the administrators', and so are changes to the human-check widgets.
-fn permitted(role: Role, method: &axum::http::Method, path: &str) -> bool {
+pub(crate) fn permitted(role: Role, method: &axum::http::Method, path: &str) -> bool {
     let under = |prefix: &str| path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));
     let reads = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
-    let own = under("/account") || under("/user");
+    // the route list, and the MCP endpoint: a POST for everybody, since each
+    // tool call it makes is a request of its own, checked here as that request
+    let own = under("/account") || under("/user") || path == "/api_catalogue" || path == "/mcp";
     let admins = under("/users")
         || under("/oauth")
         || under("/audit")
@@ -546,8 +594,12 @@ fn permitted(role: Role, method: &axum::http::Method, path: &str) -> bool {
         || (!reads && under("/challenges"))
         // a Hyperdrive config names a database and logs in to it
         || under("/hyperdrive")
+        // the account's sign-in for Access: its provider, client secret and signing keys
+        || under("/access")
         // what Workers wrote to Analytics Engine, whatever it holds about visitors
-        || under("/analytics_engine");
+        || under("/analytics_engine")
+        // the fleet's own identity provider: its sign-in secrets, its users' data and its host
+        || under("/auth_service");
     match role {
         Role::Admin => true,
         Role::Editor => own || !admins,
@@ -1157,7 +1209,28 @@ async fn update_user(State(st): St, axum::Extension(who): Who, axum::Extension(f
     let (user, generated) =
         hashing(&st, move |accounts| accounts.update_user(&id, b.role, b.disabled, b.reset_password, b.reset_two_factor, &who, &from)).await?;
     push_auth_critical(&st).await;
+    // a new role: the zones of that user may or may not have private origins now
+    restrict_origins(&st).await;
     ok(json!({ "user": user, "password": generated }))
+}
+
+/// The ids of the users who are administrators.
+fn admin_ids(st: &ApiState) -> std::collections::HashSet<String> {
+    st.accounts.users().iter().filter(|u| u["role"] == "admin").filter_map(|u| u["id"].as_str().map(str::to_string)).collect()
+}
+
+/// Bring the zones' `restricted_origins` in line with the accounts (see
+/// `Store::restrict_origins_async`); on a node that does not hold the
+/// accounts, nothing.
+pub async fn restrict_origins(st: &ApiState) {
+    if st.role.is_accelerate() || st.accounts.users().is_empty() {
+        return;
+    }
+    match st.store.restrict_origins_async(admin_ids(st)).await {
+        Ok(0) | Err(StoreError::ReadOnly) => {}
+        Ok(n) => tracing::info!("{n} zone(s) changed whether their origins may be private (their owners' roles)"),
+        Err(e) => tracing::warn!("could not update which zones may have private origins: {e:?}"),
+    }
 }
 
 async fn delete_user(State(st): St, axum::Extension(who): Who, axum::Extension(from): Caller, Path(id): Path<String>) -> ApiResult {
@@ -1167,6 +1240,7 @@ async fn delete_user(State(st): St, axum::Extension(who): Who, axum::Extension(f
     let del_id = id.clone();
     accounts_blocking(&st, move |accounts| Ok(accounts.delete_user(&del_id, &who, &from)?)).await?;
     push_auth_critical(&st).await;
+    restrict_origins(&st).await;
     ok(json!({ "id": id }))
 }
 
@@ -1202,7 +1276,7 @@ async fn fleet_overview(State(st): St) -> ApiResult {
                 "self": own,
                 "role": node_role,
                 "configured": configured.iter().find(|n| n.name == *name),
-                "healthy": st.health.is_up(name),
+                "healthy": configured.iter().find(|n| n.name == *name).map_or_else(|| st.health.is_up(name), |n| st.health.is_up_node(n)),
                 "online": own || peer.as_ref().is_some_and(|p| p["online"] == true),
                 "in_sync": own || peer.as_ref().is_some_and(|p| p["in_sync"] == true),
                 "config_version": if own { json!(version) } else { peer.as_ref().map(|p| p["version"].clone()).unwrap_or(Value::Null) },
@@ -1212,6 +1286,7 @@ async fn fleet_overview(State(st): St) -> ApiResult {
                 "takes_releases": if own { st.info.updater.enabled() } else { !exe.is_empty() },
                 "on_release": target.as_ref().is_some_and(|(_, sha)| *sha == exe),
                 "traffic": usage,
+                "detected": crate::detect::summary(&status),
                 "status": status,
             })
         })
@@ -1266,6 +1341,128 @@ async fn fleet_action(State(st): St, axum::Extension(who): Who, axum::Extension(
     })
     .await;
     ok(json!({ "node": node, "action": b.action, "message": said }))
+}
+
+#[derive(Deserialize)]
+struct DetectApplyBody {
+    fields: Vec<String>,
+}
+
+/// What `POST /fleet/{node}/detect/apply` may copy from a node's detection.
+const DETECT_FIELDS: [&str; 5] = ["colo", "ipv4", "ipv6", "continents", "dc"];
+
+/// Overwrite the chosen fields of a node's record with what the node last
+/// detected about itself (see crate::detect): the administrator's explicit
+/// choice, field by field.
+async fn fleet_detect_apply(State(st): St, axum::Extension(who): Who, axum::Extension(from): Caller, Path(node): Path<String>, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let b: DetectApplyBody = body(&bytes)?;
+    if b.fields.is_empty() || b.fields.len() > DETECT_FIELDS.len() {
+        return Err(bad(format!("fields: name one or more of {}", DETECT_FIELDS.join(", "))));
+    }
+    if let Some(f) = b.fields.iter().find(|f| !DETECT_FIELDS.contains(&f.as_str())) {
+        return Err(bad(format!("'{f}' cannot be taken from the detection (use {})", DETECT_FIELDS.join(", "))));
+    }
+    let nodes = st.store.list_nodes();
+    let record = nodes.iter().find(|n| n.name == node).ok_or(StoreError::NotFound)?;
+    let status = if node == st.node() {
+        st.info.status_async().await
+    } else {
+        st.fleet.status(&node, &st.store.version()).map(|p| p["status"].clone()).unwrap_or(Value::Null)
+    };
+    // what a node says of itself is checked as anything else that comes from outside
+    let det = serde_json::from_value::<crate::detect::Detection>(status["detected"].clone()).ok().filter(|_| status["detected"].is_object());
+    let Some(det) = det else {
+        return Err(ApiError(StatusCode::CONFLICT, 1006, format!("{node} has not reported what it detected (yet)")));
+    };
+    let missing = |field: &str| ApiError(StatusCode::CONFLICT, 1006, format!("{node} detected no usable {field}"));
+    let taken_by_other = |ip: std::net::IpAddr| nodes.iter().find(|n| n.id != record.id && (n.ipv4.map(Into::into) == Some(ip) || n.ipv6.map(Into::into) == Some(ip)));
+    let mut patch = serde_json::Map::new();
+    for field in &b.fields {
+        let value = match field.as_str() {
+            "colo" => json!(det.colo.as_deref().and_then(crate::detect::airports::by_code).ok_or_else(|| missing("colo"))?.iata),
+            "ipv4" | "ipv6" => {
+                let ip = if field == "ipv4" { det.ipv4.map(std::net::IpAddr::V4) } else { det.ipv6.map(std::net::IpAddr::V6) };
+                let ip = ip.filter(|ip| crate::detect::is_public(*ip)).ok_or_else(|| missing(field))?;
+                if let Some(other) = taken_by_other(ip) {
+                    return Err(ApiError(StatusCode::CONFLICT, 1006, format!("{ip} is {}'s address", other.name)));
+                }
+                json!(ip)
+            }
+            "continents" => json!([det.continent.as_deref().filter(|c| crate::geo::CONTINENTS.contains(c)).ok_or_else(|| missing("continent"))?]),
+            _ => json!(det.dc_suggestion.filter(|d| (1..=999).contains(d)).ok_or_else(|| missing("dc"))?),
+        };
+        patch.insert(field.clone(), value);
+    }
+    let patch = Value::Object(patch);
+    let saved = st.store.save_node_async(Some(&record.id), patch.clone()).await?;
+    if let Some(sync) = &st.sync {
+        sync.wake_push();
+    }
+    let note_text = format!("{node}: {patch}");
+    let _ = accounts_blocking(&st, move |accounts| {
+        accounts.note(&who, "node.detect_apply", note_text, &from);
+        Ok(())
+    })
+    .await;
+    ok(json!({ "node": saved, "applied": patch }))
+}
+
+/// `GET /fleet/airports?code=NRT` (one airport) or `?lat=..&lon=..` (the
+/// airport a place would be named after, and the nearest few).
+async fn fleet_airports(Query(q): Params) -> ApiResult {
+    use crate::detect::airports;
+    if let Some(code) = q.get("code") {
+        let a = airports::by_code(code).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, 1003, format!("no airport with IATA code '{}'", code.chars().take(8).collect::<String>())))?;
+        return ok(json!(a));
+    }
+    let coord = |key: &str| q.get(key).and_then(|v| v.trim().parse::<f64>().ok());
+    let (Some(lat), Some(lon)) = (coord("lat"), coord("lon")) else {
+        return Err(bad("give code=<IATA>, or lat=<degrees>&lon=<degrees>"));
+    };
+    let near = airports::nearest(lat, lon).ok_or_else(|| bad("lat must be within -90..90 and lon within -180..180"))?;
+    let nearby: Vec<Value> = airports::nearest_list(lat, lon, 5).into_iter().map(|(a, km)| json!({ "airport": a, "km": km.round() })).collect();
+    ok(json!({ "airport": near.airport, "km": near.km.round(), "close": near.close, "nearby": nearby }))
+}
+
+#[derive(Deserialize)]
+struct LocateBody {
+    ip: String,
+}
+
+/// `POST /fleet/locate {"ip": ".."}`: where GeoIP puts an address and the
+/// airport that place is named after, as a new node there would be (the
+/// panel's add-node dialog).
+async fn fleet_locate(State(st): St, bytes: Bytes) -> ApiResult {
+    let b: LocateBody = body(&bytes)?;
+    let ip = b.ip.trim().parse::<std::net::IpAddr>().map_err(|_| bad("ip: not an IP address"))?.to_canonical();
+    if !crate::detect::is_public(ip) {
+        return Err(bad(format!("{ip} is not a public address")));
+    }
+    let geo = st.edge.geo.get();
+    let place = geo.and_then(|g| crate::detect::place_of(g, ip));
+    let located = crate::detect::locate(None, place.as_ref());
+    let nodes = st.store.list_nodes();
+    let dc = located.colo.as_deref().map(|colo| crate::detect::register::dc_for(&nodes, None, colo, None));
+    ok(json!({
+        "ip": ip,
+        "geoip": geo.is_some_and(|g| g.has_country_db()),
+        "latitude": place.as_ref().filter(|p| p.city.is_some()).map(|p| p.latitude),
+        "longitude": place.as_ref().filter(|p| p.city.is_some()).map(|p| p.longitude),
+        "accuracy_km": place.as_ref().and_then(|p| p.accuracy_km),
+        "city": located.city,
+        "country": located.country,
+        "continent": located.continent,
+        "continents": located.continent.iter().collect::<Vec<_>>(),
+        "colo": located.colo,
+        "colo_source": located.source,
+        "confidence": located.confidence,
+        "airport": located.colo.as_deref().and_then(crate::detect::airports::by_code),
+        "dc_suggestion": dc,
+        "used_by": nodes.iter().find(|n| n.ipv4.map(Into::into) == Some(ip) || n.ipv6.map(Into::into) == Some(ip)).map(|n| &n.name),
+    }))
 }
 
 async fn verify_token(State(st): St, axum::Extension(who): Who) -> ApiResult {
@@ -1485,7 +1682,8 @@ async fn patch_zone(State(st): St, axum::Extension(who): Who, Path(zone_id): Pat
     };
     st.store.get_zone(&zone_id)?;
     if let Some(owner) = owner {
-        st.store.set_zone_owner_async(&zone_id, owner).await?;
+        let restricted = owner.as_ref().is_some_and(|o| !admin_ids(&st).contains(o));
+        st.store.set_zone_owner_async(&zone_id, owner, restricted).await?;
     }
     if let Some(kind) = &b.kind {
         st.store.set_zone_kind_async(&zone_id, kind).await?;
@@ -1739,7 +1937,8 @@ fn dotted(name: &str) -> String {
 async fn export_records(State(st): St, Path(zone_id): Path<String>) -> Result<Response, ApiError> {
     let (zone, records) = st.store.list_records(&zone_id)?;
     let mut out = format!(";;\n;; Domain:     {}.\n;; Exported:   {}\n;;\n$ORIGIN {}.\n", zone.name, crate::store::now(), zone.name);
-    for r in &records {
+    // (a NODE record names a node of the fleet: no BIND record)
+    for r in records.iter().filter(|r| r.rtype != crate::store::NODE) {
         let ttl = if r.ttl == 1 { 300 } else { r.ttl };
         let content = match r.rtype.as_str() {
             "CNAME" | "NS" | "PTR" => dotted(&r.content),
@@ -2140,6 +2339,306 @@ async fn patch_hyperdrive_config(State(st): St, Path(id): Path<String>, bytes: B
 
 async fn delete_hyperdrive_config(State(st): St, Path(id): Path<String>) -> ApiResult {
     ok(crate::workers::hyperdrive::delete(&st.store, &id).await?)
+}
+
+/// The built-in OAuth 2.0 / OIDC provider (crate::workers::auth_service):
+/// the administrators' alone (`permitted`), reads included, since its
+/// settings name its storage and its secrets. No API token reaches it
+/// (`tokens::need` files it under no permission group): it is the fleet's
+/// own identity service, changed by a person signed in to the panel (or the
+/// node's own token).
+fn auth_service_routes() -> Router<Arc<ApiState>> {
+    Router::new()
+        .route("/auth_service", get(get_auth_service).put(put_auth_service))
+        .route("/auth_service/migrate", post(migrate_auth_service))
+        .route("/auth_service/rollback", post(rollback_auth_service))
+}
+
+/// `https://<panel host>` of this node, if it has one: the provider's
+/// `PANEL_ORIGIN` when the settings have none yet.
+fn panel_origin(st: &ApiState) -> Option<String> {
+    st.panel_host.as_deref().map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase()).filter(|h| !h.is_empty()).map(|h| format!("https://{h}"))
+}
+
+/// The provider's host is never the panel's own.
+fn not_the_panel_host(st: &ApiState, host: &str) -> Result<(), ApiError> {
+    if !host.is_empty() && st.panel_host.as_deref().is_some_and(|p| p.trim().trim_end_matches('.').eq_ignore_ascii_case(host)) {
+        return Err(bad(format!("'{host}' is the panel's host name")));
+    }
+    Ok(())
+}
+
+/// A blocking job on the KV and D1 stores, with their errors as the API's.
+async fn on_storage<T: Send + 'static>(
+    st: &ApiState,
+    job: impl FnOnce(&crate::workers::kv::KvStore, &crate::workers::db::D1Store) -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let (kv, d1) = (kv_store(st)?, d1_store(st)?);
+    Ok(tokio::task::spawn_blocking(move || job(&kv, &d1)).await.map_err(|e| bad(e.to_string()))??)
+}
+
+async fn get_auth_service(State(st): St) -> ApiResult {
+    ok(st.store.with_data(crate::workers::auth_service::view))
+}
+
+/// `PUT /auth_service`: turn the provider on or off, move its host, set its
+/// variables and secrets. Turning it on makes its reserved KV namespace and
+/// D1 database if they are not there yet (after a trial of the change, so a
+/// refused change makes nothing).
+async fn put_auth_service(State(st): St, bytes: Bytes) -> ApiResult {
+    use crate::workers::auth_service as svc;
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let u = svc::parse_update(&body::<Value>(&bytes)?).map_err(bad)?;
+    let cur = st.store.auth_service();
+    not_the_panel_host(&st, u.host.as_deref().unwrap_or(cur.as_ref().map_or("", |s| s.host.as_str())))?;
+    {
+        let u = u.clone();
+        st.store.with_data(move |d| svc::trial_update(d, &u))?;
+    }
+    let storage = if svc::turns_on(cur.as_ref(), &u) {
+        let workers = st.store.list_workers();
+        Some(on_storage(&st, move |kv, d1| svc::ensure_storage(kv, d1, cur.as_ref(), &workers)).await?)
+    } else {
+        None
+    };
+    let origin = panel_origin(&st);
+    st.store.auth_service_async(move |d, clock, node| svc::apply_update(d, clock, node, u, storage, origin)).await?;
+    wake_push(&st);
+    ok(st.store.with_data(svc::view))
+}
+
+/// `POST /auth_service/migrate`: copy the provider deployed as an ordinary
+/// Worker into the built-in one (crate::workers::auth_service). A dry run
+/// (the default) says what would be copied and what stands in the way;
+/// otherwise the old KV entries and D1 database are copied into the
+/// reserved storage, then the settings and the host change in one write.
+async fn migrate_auth_service(State(st): St, bytes: Bytes) -> ApiResult {
+    use crate::workers::auth_service as svc;
+    let m = svc::parse_migrate(&body::<Value>(&bytes)?).map_err(bad)?;
+    if !m.dry_run && st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let src = st.store.with_data(|d| svc::source(d, &m))?;
+    if let Some((host, _)) = &src.host {
+        not_the_panel_host(&st, host)?;
+    }
+    let cur = st.store.auth_service();
+    let survey = {
+        let (src, cur) = (src.clone(), cur.clone());
+        on_storage(&st, move |kv, d1| svc::survey(kv, d1, &src, cur.as_ref())).await?
+    };
+    let blocked = st.store.with_data(|d| svc::blockers(d, &src, &m, &survey, cur.as_ref()));
+    if m.dry_run {
+        return ok(svc::migration_report(&src, &m, &survey, &blocked, cur.as_ref()));
+    }
+    if !blocked.is_empty() {
+        return Err(ApiError(StatusCode::CONFLICT, 81057, format!("nothing was changed: {}", blocked.join("; "))));
+    }
+    let workers = st.store.list_workers();
+    let storage = {
+        let (src, cur) = (src.clone(), cur.clone());
+        on_storage(&st, move |kv, d1| {
+            let (kv_id, db_id) = svc::ensure_storage(kv, d1, cur.as_ref(), &workers)?;
+            kv.copy_namespace(&src.kv_namespace_id, &kv_id).map_err(StoreError::Conflict)?;
+            d1.copy_database(&src.d1_database_id, &db_id).map_err(StoreError::Conflict)?;
+            Ok((kv_id, db_id))
+        })
+        .await?
+    };
+    let origin = panel_origin(&st);
+    let (src2, m2) = (src.clone(), m.clone());
+    let saved = st.store.auth_service_async(move |d, clock, node| svc::apply_migration(d, clock, node, &src2, &m2, storage, origin)).await?;
+    wake_push(&st);
+    let mut report = svc::migration_report(&src, &m, &survey, &[], Some(&saved));
+    report["service"] = st.store.with_data(svc::view);
+    ok(report)
+}
+
+/// `POST /auth_service/rollback`: the host back to the old Worker (the one
+/// migrated from, unless `to_script` names another) and the built-in
+/// provider off, in one write. Its storage keeps what it holds.
+async fn rollback_auth_service(State(st): St, bytes: Bytes) -> ApiResult {
+    use crate::workers::auth_service as svc;
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let b = if bytes.iter().all(u8::is_ascii_whitespace) { Value::Null } else { body::<Value>(&bytes)? };
+    let (to, override_dns) = svc::parse_rollback(&b).map_err(bad)?;
+    let to = to.or_else(|| st.store.auth_service().map(|s| s.migrated_from)).unwrap_or_default();
+    st.store.auth_service_async(move |d, clock, node| svc::apply_rollback(d, clock, node, &to, override_dns)).await?;
+    wake_push(&st);
+    ok(st.store.with_data(svc::view))
+}
+
+// --------------------------------------------------------------- access ----
+
+/// Access (crate::edge::access): the zones' applications (generic zone
+/// items, so their owners change them), and the account's settings and
+/// signing keys, which are the administrators' alone.
+fn access_routes() -> Router<Arc<ApiState>> {
+    Router::new()
+        .merge(crud::<crate::edge::access::app::AccessApp>("/zones/{zone_id}/access/apps"))
+        .route("/access/settings", get(get_access_settings).put(put_access_settings).patch(patch_access_settings))
+        .route("/access/settings/test", post(test_access_settings))
+        .route("/access/settings/builtin", post(use_builtin_access_provider))
+        .route("/access/keys", get(get_access_keys))
+        .route("/access/keys/rotate", post(rotate_access_keys))
+}
+
+async fn get_access_settings(State(st): St) -> ApiResult {
+    ok(crate::edge::access::keys::public(st.store.access_settings().as_ref()))
+}
+
+/// Settings from a request body over `base`: a `client_secret` the body
+/// leaves out (or sends as null) stays as it was, an empty one clears it.
+/// What the GET answers besides the settings may come back and is ignored.
+fn access_settings_from(base: crate::edge::access::keys::AccessSettings, stored_secret: &str, bytes: &Bytes) -> Result<crate::edge::access::keys::AccessSettings, ApiError> {
+    let Value::Object(body) = body::<Value>(bytes)? else { return Err(bad("request body must be a JSON object")) };
+    let mut s = base;
+    s.client_secret = stored_secret.to_string();
+    for (k, v) in body {
+        let text = || -> Result<String, ApiError> {
+            match &v {
+                Value::String(t) => Ok(t.clone()),
+                Value::Null => Ok(String::new()),
+                _ => Err(bad(format!("{k} must be a string"))),
+            }
+        };
+        match k.as_str() {
+            "team_host" => s.team_host = text()?,
+            "issuer" => s.issuer = text()?,
+            "client_id" => s.client_id = text()?,
+            "scopes" => s.scopes = text()?,
+            "client_secret" if v.is_null() => {}
+            "client_secret" => s.client_secret = text()?,
+            "has_client_secret" | "effective" | "modified_on" => {}
+            other => return Err(bad(format!("unknown field '{other}'"))),
+        }
+    }
+    crate::edge::access::keys::validate(&mut s).map_err(bad)?;
+    Ok(s)
+}
+
+async fn save_access_settings(st: &Arc<ApiState>, bytes: Bytes, replace: bool) -> ApiResult {
+    let stored = st.store.access_settings().unwrap_or_default();
+    let base = if replace { crate::edge::access::keys::AccessSettings::default() } else { stored.clone() };
+    let s = access_settings_from(base, &stored.client_secret, &bytes)?;
+    let saved = st.store.set_access_settings_async(move |_| Ok(s)).await?;
+    ok(crate::edge::access::keys::public(Some(&saved)))
+}
+
+async fn put_access_settings(State(st): St, bytes: Bytes) -> ApiResult {
+    save_access_settings(&st, bytes, true).await
+}
+
+async fn patch_access_settings(State(st): St, bytes: Bytes) -> ApiResult {
+    save_access_settings(&st, bytes, false).await
+}
+
+/// Read the provider's discovery document now (not from the cache): the
+/// stored issuer, or one the body names (before it is saved).
+async fn test_access_settings(State(st): St, bytes: Bytes) -> ApiResult {
+    let stored = st.store.access_settings().unwrap_or_default();
+    let s = if bytes.is_empty() { stored.clone() } else { access_settings_from(stored.clone(), &stored.client_secret, &bytes)? };
+    let mut checked = s.clone();
+    crate::edge::access::keys::validate(&mut checked).map_err(bad)?;
+    if checked.issuer.is_empty() {
+        return Err(bad("no issuer to test: set one first"));
+    }
+    let d = crate::edge::access::oidc::fetch_discovery(&st.edge, &checked.issuer).await.map_err(bad)?;
+    let effective = crate::edge::access::keys::effective(Some(&checked));
+    ok(json!({
+        "issuer": d.issuer,
+        "authorization_endpoint": d.authorization_endpoint,
+        "token_endpoint": d.token_endpoint,
+        "jwks_uri": d.jwks_uri,
+        "userinfo_endpoint": d.userinfo_endpoint,
+        "end_session_endpoint": d.end_session_endpoint,
+        "redirect_uri": effective.map(|e| e.redirect_uri()),
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct BuiltinAccessBody {
+    /// The host sign-ins run on; empty: the provider's own host.
+    #[serde(default)]
+    team_host: String,
+}
+
+/// The OAuth client Access signs people in with at the built-in provider.
+const ACCESS_CLIENT_ID: &str = "fucf-access";
+
+/// Point Access at the fleet's built-in OIDC provider
+/// (crate::workers::auth_service): register the client `fucf-access` there,
+/// with the team host's callback as its redirect URI and no consent screen,
+/// and save the issuer, client and secret as the Access settings. Run again
+/// (another team host, say), it adds the redirect URI and keeps the secret
+/// the settings already hold; a client whose secret only the provider knows
+/// is refused, since Access could not use it.
+async fn use_builtin_access_provider(State(st): St, bytes: Bytes) -> ApiResult {
+    let b: BuiltinAccessBody = if bytes.iter().all(u8::is_ascii_whitespace) { BuiltinAccessBody::default() } else { body(&bytes)? };
+    let svc = st.store.auth_service().filter(|s| s.enabled && !s.host.is_empty()).ok_or_else(|| bad("the built-in auth service is not on: turn it on and give it a host first"))?;
+    let issuer = svc.vars.get("ISSUER").map(|i| i.trim().trim_end_matches('/').to_string()).filter(|i| !i.is_empty()).unwrap_or_else(|| format!("https://{}", svc.host));
+    let team_host = b.team_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let team_host = if team_host.is_empty() { svc.host.to_ascii_lowercase() } else { team_host };
+    if team_host.len() > 253 || !team_host.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')) || !team_host.contains('.') {
+        return Err(bad(format!("team_host: '{team_host}' is not a host name")));
+    }
+    let redirect = format!("https://{team_host}/cdn-cgi/access/callback");
+    let stored = st.store.access_settings().unwrap_or_default();
+    let mut s = crate::edge::access::keys::AccessSettings {
+        team_host: if team_host == svc.host.to_ascii_lowercase() { String::new() } else { team_host },
+        issuer,
+        client_id: ACCESS_CLIENT_ID.into(),
+        client_secret: String::new(),
+        scopes: String::new(),
+        ..stored.clone()
+    };
+    // checked before the client is made, so a refusal leaves nothing behind
+    crate::edge::access::keys::validate(&mut s).map_err(bad)?;
+    let d1 = d1_store(&st)?;
+    let made = crate::workers::auth_service::ensure_client(&st.store, &d1, ACCESS_CLIENT_ID, "fucf Access", &[redirect], crate::edge::access::keys::DEFAULT_SCOPES, true).map_err(bad)?;
+    s.client_secret = match made {
+        Some(secret) => secret,
+        None if stored.client_id == ACCESS_CLIENT_ID && !stored.client_secret.is_empty() => stored.client_secret.clone(),
+        None => {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                1004,
+                format!("the built-in auth service already has a client '{ACCESS_CLIENT_ID}' whose secret these settings do not hold: delete that client in the auth service's admin page and run this again"),
+            ))
+        }
+    };
+    let saved = st.store.set_access_settings_async(move |_| Ok(s)).await?;
+    wake_push(&st);
+    ok(crate::edge::access::keys::public(Some(&saved)))
+}
+
+async fn get_access_keys(State(st): St) -> ApiResult {
+    ok(crate::edge::access::keys::keys_public(st.store.access_keys().as_ref()))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RotateBody {
+    /// How long the replaced key keeps checking out, in seconds.
+    #[serde(default)]
+    grace_seconds: Option<u64>,
+}
+
+/// A new signing key; the one it replaces counts for the grace (sessions
+/// it signed stay valid until then, or until they end).
+async fn rotate_access_keys(State(st): St, bytes: Bytes) -> ApiResult {
+    let b: RotateBody = if bytes.is_empty() { RotateBody::default() } else { body(&bytes)? };
+    let grace = b.grace_seconds.unwrap_or(crate::edge::access::keys::DEFAULT_GRACE_SECS);
+    if grace > crate::edge::access::keys::MAX_GRACE_SECS {
+        return Err(bad(format!("grace_seconds: at most {}", crate::edge::access::keys::MAX_GRACE_SECS)));
+    }
+    let keys = st.store.rotate_access_keys_async(grace).await?;
+    ok(crate::edge::access::keys::keys_public(Some(&keys)))
 }
 
 /// Workers Analytics Engine (crate::workers::analytics_engine): SQL over
@@ -3092,6 +3591,20 @@ fn wake_push(st: &ApiState) {
     }
 }
 
+/// The built-in auth service's reserved storage (crate::workers::auth_service)
+/// is not deleted or renamed through the ordinary endpoints while its
+/// settings exist.
+fn not_reserved(st: &ApiState, id: &str, what: &str) -> Result<(), ApiError> {
+    if st.store.with_data(|d| crate::workers::auth_service::is_reserved(d, id)) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            81057,
+            format!("this {what} is the built-in auth service's own storage: it stays while the service is set up"),
+        ));
+    }
+    Ok(())
+}
+
 async fn kv_list_namespaces(State(st): St) -> ApiResult {
     let kv = kv_store(&st)?;
     let list = tokio::task::spawn_blocking(move || kv.list_namespaces())
@@ -3133,6 +3646,7 @@ async fn kv_rename_namespace(State(st): St, Path(ns_id): Path<String>, bytes: By
         return Err(StoreError::ReadOnly.into());
     }
     let inp: KvNamespaceInput = body(&bytes)?;
+    not_reserved(&st, &ns_id, "KV namespace")?;
     let kv = kv_store(&st)?;
     let ns = tokio::task::spawn_blocking(move || kv.rename_namespace(&ns_id, &inp.title))
         .await
@@ -3146,6 +3660,7 @@ async fn kv_delete_namespace(State(st): St, Path(ns_id): Path<String>) -> ApiRes
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
+    not_reserved(&st, &ns_id, "KV namespace")?;
     let kv = kv_store(&st)?;
     let id = ns_id.clone();
     tokio::task::spawn_blocking(move || kv.delete_namespace(&id))
@@ -3268,6 +3783,7 @@ async fn d1_delete_database(State(st): St, Path(db_id): Path<String>) -> ApiResu
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
+    not_reserved(&st, &db_id, "D1 database")?;
     let d1 = d1_store(&st)?;
     let id = db_id.clone();
     tokio::task::spawn_blocking(move || d1.delete_database(&id))
@@ -3415,6 +3931,16 @@ fn record_peer_query(st: &ApiState, q: &HashMap<String, String>) {
             );
         }
     }
+}
+
+/// `GET /replication/whoami`: the address this request came from, as this
+/// node sees it. Nodes behind NAT learn their public addresses so (see
+/// crate::detect); only for the fleet token.
+async fn replication_whoami(axum::Extension(who): Who, axum::Extension(from): Caller) -> ApiResult {
+    if who.via != Via::System {
+        return Err(ApiError(StatusCode::FORBIDDEN, 9109, "only the fleet's token may ask this".into()));
+    }
+    ok(json!({ "ip": from.ip.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical()) }))
 }
 
 /// Legacy state endpoint (compat for older tools/replicas).
@@ -3760,7 +4286,7 @@ async fn list_nodes(State(st): St) -> ApiResult {
     let (me, version, accel) = (st.node(), st.store.version(), st.role.is_accelerate());
     let nodes = list.iter().map(|n| {
         let mut v = serde_json::to_value(n).unwrap_or_default();
-        v["healthy"] = json!(st.health.is_up(&n.name));
+        v["healthy"] = json!(st.health.is_up_node(n));
         v["self"] = json!(n.name == me);
         v["replica"] = if accel || n.name == me { Value::Null } else { st.fleet.status(&n.name, &version).unwrap_or(Value::Null) };
         let usage = if n.name == me { Some(st.limits.usage()) } else { st.fleet.usage(&n.name) };
@@ -4041,6 +4567,122 @@ async fn rotate_challenge_widget_secret(State(st): St, Path(sitekey): Path<Strin
     ok(st.store.save_challenge_widget_async(Some(&sitekey), json!({}), Some(digest)).await?.with_secret(&secret))
 }
 
+// ------------------------------------------------------------ tunnels ----
+// (crate::tunnel; the edge's side: crate::edge::tunnel). Cloudflare's
+// `/accounts/{id}/cfd_tunnel` paths. A tunnel belongs to whoever made it
+// (none: the administrators'): everybody else is answered as if it did not
+// exist. Only a digest of its secret is kept; the token is in the answer to
+// its creation and to a rotation, and nowhere else.
+
+fn tunnel_routes() -> Router<Arc<ApiState>> {
+    Router::new()
+        .route("/cfd_tunnel", get(list_tunnels).post(create_tunnel))
+        .route("/cfd_tunnel/{tunnel_id}", get(get_tunnel).patch(update_tunnel).put(update_tunnel).delete(delete_tunnel))
+        .route("/cfd_tunnel/{tunnel_id}/configurations", get(get_tunnel_config).put(put_tunnel_config))
+        .route("/cfd_tunnel/{tunnel_id}/token", get(get_tunnel_token).post(rotate_tunnel_token))
+        .route("/cfd_tunnel/{tunnel_id}/connections", get(tunnel_connections))
+}
+
+/// The tunnel, if `who` may see it; otherwise as if it did not exist.
+fn own_tunnel(st: &ApiState, who: &Principal, id: &str) -> Result<crate::tunnel::Tunnel, ApiError> {
+    st.store.get_tunnel(id).filter(|t| crate::tenancy::may_see(who, t.owner.as_deref())).ok_or_else(|| StoreError::NotFound.into())
+}
+
+/// A tunnel as listed: with its connections across the fleet and how it is.
+fn tunnel_json(st: &ApiState, t: &crate::tunnel::Tunnel) -> Value {
+    let conns = st.edge.tunnels.connections(&t.id);
+    let mut v = t.public();
+    v["status"] = json!(if conns.is_empty() { "inactive" } else { "healthy" });
+    v["connections"] = json!(conns.iter().map(connection_json).collect::<Vec<_>>());
+    v["conns_active_at"] = json!(conns.iter().map(|c| c.opened_at.clone()).min());
+    v
+}
+
+fn connection_json(c: &crate::edge::tunnel::ConnInfo) -> Value {
+    json!({ "id": c.id, "colo_name": c.node, "opened_at": c.opened_at, "client_version": c.client_version, "origin_ip": c.origin_ip, "is_pending_reconnect": false })
+}
+
+/// The token a client connects with, for `secret`.
+fn tunnel_token(t: &crate::tunnel::Tunnel, secret: &str) -> String {
+    crate::tunnel::Token { tunnel: t.id.clone(), secret: secret.to_string(), host: t.connect_host.clone() }.encode()
+}
+
+async fn list_tunnels(State(st): St, axum::Extension(who): Who) -> ApiResult {
+    let all = st.store.list_tunnels();
+    ok(Value::Array(all.iter().filter(|t| crate::tenancy::may_see(&who, t.owner.as_deref())).map(|t| tunnel_json(&st, t)).collect()))
+}
+
+async fn get_tunnel(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    ok(tunnel_json(&st, &own_tunnel(&st, &who, &id)?))
+}
+
+/// A new tunnel of whoever asks (the administrators' when they ask). Its
+/// `connect_host` is the panel's host name unless the body names another.
+async fn create_tunnel(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> ApiResult {
+    let mut request: Value = body(&bytes)?;
+    if let (Value::Object(o), Some(host)) = (&mut request, st.panel_host.as_ref()) {
+        o.entry("connect_host").or_insert_with(|| json!(host));
+    }
+    let owner = if who.role == Role::Admin { None } else { Some(who.user_id.clone().ok_or_else(|| bad("only a user owns a tunnel"))?) };
+    let (secret, digest) = crate::tunnel::new_secret();
+    let t = st.store.save_tunnel_async(None, owner, request, Some(digest)).await?;
+    let mut v = tunnel_json(&st, &t);
+    v["token"] = json!(tunnel_token(&t, &secret));
+    ok(v)
+}
+
+/// PUT and PATCH alike: the fields given change, the secret stays.
+async fn update_tunnel(State(st): St, axum::Extension(who): Who, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
+    own_tunnel(&st, &who, &id)?;
+    let t = st.store.save_tunnel_async(Some(&id), None, body(&bytes)?, None).await?;
+    ok(tunnel_json(&st, &t))
+}
+
+async fn delete_tunnel(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    own_tunnel(&st, &who, &id)?;
+    st.store.delete_tunnel_async(&id).await?;
+    st.edge.tunnels.close(&id, None);
+    ok(json!({ "id": id }))
+}
+
+async fn get_tunnel_config(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    ok(own_tunnel(&st, &who, &id)?.configuration())
+}
+
+/// Cloudflare's `{"config": {"ingress": [...]}}`; the clients get it at once.
+async fn put_tunnel_config(State(st): St, axum::Extension(who): Who, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
+    own_tunnel(&st, &who, &id)?;
+    let request: Value = body(&bytes)?;
+    let config = request.get("config").cloned().ok_or_else(|| bad("the body is {\"config\": {\"ingress\": [...]}}"))?;
+    let t = st.store.save_tunnel_async(Some(&id), None, json!({ "config": config }), None).await?;
+    ok(t.configuration())
+}
+
+/// The token exists only in the answers to a creation and to a rotation.
+async fn get_tunnel_token(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    own_tunnel(&st, &who, &id)?;
+    Err(bad("the token is shown once, when the tunnel is made or its token rotated: POST to this path for a new one (the old one stops working)"))
+}
+
+/// A new secret: the old token stops working, and connections made with it end.
+async fn rotate_tunnel_token(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    own_tunnel(&st, &who, &id)?;
+    let (secret, digest) = crate::tunnel::new_secret();
+    let t = st.store.save_tunnel_async(Some(&id), None, json!({}), Some(digest.clone())).await?;
+    st.edge.tunnels.close(&id, Some(&digest));
+    ok(json!(tunnel_token(&t, &secret)))
+}
+
+/// The connections of the tunnel on every node, as the nodes last told.
+async fn tunnel_connections(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    let t = own_tunnel(&st, &who, &id)?;
+    let conns = st.edge.tunnels.connections(&t.id);
+    let (requests, fallbacks) = st.edge.tunnels.counts(&t.id);
+    let mut v = ok(json!([{ "id": t.id, "conns": conns.iter().map(connection_json).collect::<Vec<_>>() }]))?;
+    v.0["result_info"] = json!({ "requests_from_this_node": requests, "fallbacks_from_this_node": fallbacks });
+    Ok(v)
+}
+
 // ------------------------------------------------ local proxy rules ----
 
 async fn list_proxy_rules(State(st): St) -> ApiResult {
@@ -4094,13 +4736,135 @@ async fn delete_node(State(st): St, Path(id): Path<String>) -> ApiResult {
     ok(json!({ "id": id }))
 }
 
+// ------------------------------------------------- vulnerability patches ----
+// (the feeds, the rules and how they match: crate::vulnpatch; settings and
+// overrides are the administrators', see crate::tenancy::admins_only)
+
+fn vuln_patch_routes() -> Router<Arc<ApiState>> {
+    Router::new()
+        .route("/vuln_patches", get(get_vuln_patches).patch(patch_vuln_patches))
+        .route("/vuln_patches/status", get(vuln_patch_status))
+        .route("/vuln_patches/refresh", post(refresh_vuln_patches))
+        .route("/vuln_patches/rules", get(list_vuln_patch_rules))
+        .route("/vuln_patches/rules/{rule_id}", get(get_vuln_patch_rule).patch(patch_vuln_patch_rule))
+}
+
+/// The node that fetches the feeds now: the leader among the online peers.
+fn vuln_fetching_node(st: &ApiState) -> String {
+    crate::sync::acme_lease::preferred_leader(&st.node(), &st.fleet.online_peers())
+}
+
+/// How often each vulnerability patch hit, by CVE, in the security events
+/// this node keeps, of the zones `who` may see.
+fn vuln_hits(st: &ApiState, who: &Principal) -> HashMap<String, (u64, String)> {
+    let zones: Vec<String> = st.store.list_zones().into_iter().filter(|z| crate::tenancy::may_see(who, z.owner.as_deref())).map(|z| z.id).collect();
+    st.waf.rule_hits("vuln_patch", &zones)
+}
+
+async fn get_vuln_patches(State(st): St) -> ApiResult {
+    let (cfg, set) = (st.store.vuln_config(), st.store.vuln_rule_set());
+    let mut out = cfg.public();
+    out["status"] = set.status.public(&set);
+    out["fetching_node"] = json!(vuln_fetching_node(&st));
+    ok(out)
+}
+
+async fn patch_vuln_patches(State(st): St, bytes: Bytes) -> ApiResult {
+    let patch: Value = body(&bytes)?;
+    let (cfg, ()) = st.store.update_vuln_config_async(move |cfg| cfg.patch(&patch)).await?;
+    ok(cfg.public())
+}
+
+async fn vuln_patch_status(State(st): St) -> ApiResult {
+    let set = st.store.vuln_rule_set();
+    let mut out = set.status.public(&set);
+    out["fetching_node"] = json!(vuln_fetching_node(&st));
+    ok(out)
+}
+
+/// Ask for a fetch now: the node that fetches picks it up within a minute.
+async fn refresh_vuln_patches(State(st): St) -> ApiResult {
+    let now = crate::edge::stats::now_secs();
+    let (cfg, ()) = st
+        .store
+        .update_vuln_config_async(move |cfg| {
+            if !cfg.enabled {
+                return Err(StoreError::Invalid("the vulnerability patches are switched off: switch them on first".into()));
+            }
+            cfg.refresh_requested = now;
+            Ok(())
+        })
+        .await?;
+    ok(json!({ "refresh_requested": cfg.public()["refresh_requested"], "fetching_node": vuln_fetching_node(&st) }))
+}
+
+/// `?search=` (id, CVE or description), `?cve=`, `?kev=true|false`,
+/// `?action=block|log|disabled`, `?hits=true` (only rules that hit),
+/// `?on_probation=true|false`, `?page=`, `?per_page=`.
+async fn list_vuln_patch_rules(State(st): St, axum::Extension(who): Who, Query(q): Params) -> ApiResult {
+    let (cfg, set) = (st.store.vuln_config(), st.store.vuln_rule_set());
+    let hits = vuln_hits(&st, &who);
+    let now = crate::edge::stats::now_secs();
+    let flag = |k: &str| match q.get(k).map(String::as_str) {
+        None | Some("") => Ok(None),
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some(_) => Err(bad(format!("{k} is true or false"))),
+    };
+    let (kev, with_hits, probation) = (flag("kev")?, flag("hits")?, flag("on_probation")?);
+    let action = q.get("action").map(String::as_str).filter(|a| !a.is_empty());
+    if action.is_some_and(|a| !["block", "log", "disabled"].contains(&a)) {
+        return Err(bad("action is block, log or disabled"));
+    }
+    let search = q.get("search").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let cve = q.get("cve").map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty());
+    if search.as_ref().is_some_and(|s| s.len() > 200) || cve.as_ref().is_some_and(|s| s.len() > 64) {
+        return Err(bad("search is at most 200 bytes, cve at most 64"));
+    }
+    let items = set
+        .rules
+        .iter()
+        .filter(|r| kev.is_none_or(|k| r.kev == k))
+        .filter(|r| cve.as_ref().is_none_or(|c| r.cve.contains(c.as_str())))
+        .filter(|r| search.as_ref().is_none_or(|s| r.id.to_lowercase().contains(s) || r.cve.to_lowercase().contains(s) || r.description.to_lowercase().contains(s)))
+        .filter(|r| with_hits.is_none_or(|h| hits.contains_key(&r.cve) == h))
+        .filter(|r| {
+            let eff = crate::vulnpatch::effective(r, &cfg, now);
+            let now_action = eff.map_or("disabled", |(a, _)| a);
+            action.is_none_or(|a| a == now_action) && probation.is_none_or(|p| eff.is_some_and(|(_, on)| on) == p)
+        })
+        .map(|r| crate::vulnpatch::rule_json(r, &cfg, now, hits.get(&r.cve)))
+        .collect();
+    paginated(items, &q, 50)
+}
+
+async fn get_vuln_patch_rule(State(st): St, axum::Extension(who): Who, Path(rule_id): Path<String>) -> ApiResult {
+    let (cfg, set) = (st.store.vuln_config(), st.store.vuln_rule_set());
+    let rule = set.rules.iter().find(|r| r.id == rule_id).ok_or(StoreError::NotFound)?;
+    let hits = vuln_hits(&st, &who);
+    ok(crate::vulnpatch::rule_json(rule, &cfg, crate::edge::stats::now_secs(), hits.get(&rule.cve)))
+}
+
+/// `{"enabled": false}` disables a rule, `{"action": "block" | "log"}`
+/// gives it an action of its own (at once, probation or not),
+/// `{"action": "default"}` takes that back.
+async fn patch_vuln_patch_rule(State(st): St, axum::Extension(who): Who, Path(rule_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let patch: Value = body(&bytes)?;
+    let set = st.store.vuln_rule_set();
+    let rule = set.rules.iter().find(|r| r.id == rule_id).ok_or(StoreError::NotFound)?.clone();
+    let id = rule_id.clone();
+    let (cfg, _) = st.store.update_vuln_config_async(move |cfg| cfg.set_override(&id, &patch)).await?;
+    let hits = vuln_hits(&st, &who);
+    ok(crate::vulnpatch::rule_json(&rule, &cfg, crate::edge::stats::now_secs(), hits.get(&rule.cve)))
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use http_body_util::BodyExt;
     use tower_service::Service;
 
-    fn make_test_state(dir: &std::path::Path, role: crate::sync::NodeRole) -> Arc<ApiState> {
+    pub(crate) fn make_test_state(dir: &std::path::Path, role: crate::sync::NodeRole) -> Arc<ApiState> {
         let store = Arc::new(Store::open(&dir.join("store.json"), vec![]).unwrap());
         let cache = Arc::new(Cache::new(1 << 20));
         let waf = Arc::new(Waf::new());
@@ -4135,6 +4899,7 @@ mod tests {
             gfw,
             updater,
             front: None,
+            detected: Arc::default(),
         });
         Arc::new(ApiState {
             reports: Arc::new(crate::reports::Reports::new(stats.clone(), waf.clone(), fleet.clone(), edge.rtt.clone(), edge.page_shield.clone(), || "au".to_string())),
@@ -4849,12 +5614,13 @@ mod tests {
 
     /// Give a test zone to the user with this e-mail (crate::tenancy), so
     /// their role, not ownership, is what a test looks at.
-    async fn give(st: &ApiState, zone_id: &str, email: &str) {
+    pub(crate) async fn give(st: &ApiState, zone_id: &str, email: &str) {
         let id = st.accounts.users().iter().find(|u| u["email"] == email).unwrap()["id"].as_str().unwrap().to_string();
-        st.store.set_zone_owner_async(zone_id, Some(id)).await.unwrap();
+        let restricted = !admin_ids(st).contains(&id);
+        st.store.set_zone_owner_async(zone_id, Some(id), restricted).await.unwrap();
     }
 
-    async fn call_raw(
+    pub(crate) async fn call_raw(
         app: &mut Router,
         method: &str,
         uri: &str,
@@ -5117,6 +5883,20 @@ mod tests {
         let err = crate::oauth::exchange(&st.edge, &x, &[5, 5]).await.unwrap_err();
         assert_eq!(err, "token_exchange_rejected:invalid_grant:expired");
         assert_eq!(seen.lock().unwrap().len(), 3, "the first try and one per wait");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_issuer_that_answers_without_end_is_not_read_into_memory() {
+        let dir = std::env::temp_dir().join(format!("fucf-oauth-huge-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let (port, _) = fake_issuer(|_, _, _| (200, "x".repeat(crate::oauth::MAX_ANSWER + 1))).await;
+        let url = format!("http://127.0.0.1:{port}/token");
+        let got = crate::oauth::send(&st.edge, &url, axum::http::Method::POST, vec![], Bytes::new()).await;
+        assert!(matches!(got, Err(crate::oauth::Trouble::Transport("read", _))), "an answer over the cap is refused: {:?}", got.map(|(s, b)| (s, b.len())));
+        let (port, _) = fake_issuer(|_, _, _| (200, r#"{"access_token":"t"}"#.into())).await;
+        let (status, body) = crate::oauth::send(&st.edge, &format!("http://127.0.0.1:{port}/token"), axum::http::Method::POST, vec![], Bytes::new()).await.unwrap();
+        assert_eq!((status, &body[..]), (StatusCode::OK, &br#"{"access_token":"t"}"#[..]));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -5576,6 +6356,158 @@ mod tests {
         assert_eq!(ask(&write, "DELETE", &format!("{list}/{id}"), Value::Null).await.0, StatusCode::OK);
         let left: Vec<String> = st.store.items::<Snippet>(&alice_zone).unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(left, ["other"]);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn tunnels_belong_to_whoever_made_them_and_their_token_is_shown_once() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-tunnels-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        for (email, role) in [("admin@example.com", Role::Admin), ("alice@example.com", Role::Editor), ("bob@example.com", Role::Editor), ("viewer@example.com", Role::Viewer)] {
+            st.accounts.create_user(email, role, Some("strong-pass-123"), email, &Client::default()).unwrap();
+        }
+        let session = |email: &str| match st.accounts.login(email, "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let alice_zone = st.store.create_zone("example.com").unwrap().id;
+        let bob_zone = st.store.create_zone("example.org").unwrap().id;
+        give(&st, &alice_zone, "alice@example.com").await;
+        give(&st, &bob_zone, "bob@example.com").await;
+        let (alice, bob, admin, viewer) = (session("alice@example.com"), session("bob@example.com"), session("admin@example.com"), session("viewer@example.com"));
+        let mut ask = async |bearer: &str, method: &str, path: &str, body: Value| {
+            let body = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
+            let (sc, _, b) = call_raw(&mut app, method, &format!("/client/v4{path}"), vec![("authorization", bearer), ("content-type", "application/json")], body).await;
+            (sc, b)
+        };
+        let base = format!("/accounts/{}/cfd_tunnel", crate::tokens::account_id());
+        let ingress = json!([{ "hostname": "home.example.com", "service": "http://127.0.0.1:8080" }, { "service": "http_status:404" }]);
+
+        // a user makes one: the token once, its secret's digest nowhere
+        let (sc, b) = ask(&alice, "POST", &base, json!({ "name": "home", "connect_host": "edge.example.com", "ingress": ingress })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let created = json_of(&b)["result"].clone();
+        let id = created["id"].as_str().unwrap().to_string();
+        let token = created["token"].as_str().unwrap().to_string();
+        let decoded = crate::tunnel::Token::decode(&token).unwrap();
+        assert_eq!((decoded.tunnel.as_str(), decoded.host.as_str()), (id.as_str(), "edge.example.com"));
+        assert_eq!(crate::tunnel::digest(&decoded.secret), st.store.get_tunnel(&id).unwrap().secret_sha256);
+        assert_eq!(created["status"], json!("inactive"));
+        for path in [format!("{base}/{id}"), base.clone(), format!("{base}/{id}/configurations"), format!("{base}/{id}/connections")] {
+            let (sc, b) = ask(&alice, "GET", &path, Value::Null).await;
+            let text = String::from_utf8_lossy(&b);
+            assert_eq!(sc, StatusCode::OK, "{path}: {text}");
+            assert!(!text.contains(&decoded.secret) && !text.contains(&st.store.get_tunnel(&id).unwrap().secret_sha256) && !text.contains("\"token\""), "{path}: {text}");
+        }
+        let (sc, b) = ask(&alice, "GET", &format!("{base}/{id}/configurations"), Value::Null).await;
+        assert_eq!((sc, json_of(&b)["result"]["config"]["ingress"][0]["hostname"].clone()), (StatusCode::OK, json!("home.example.com")));
+        let (sc, _) = ask(&alice, "GET", &format!("{base}/{id}/token"), Value::Null).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "shown once");
+        // a rotation: a new token, the old one no longer matches
+        let (sc, b) = ask(&alice, "POST", &format!("{base}/{id}/token"), Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
+        let rotated = crate::tunnel::Token::decode(json_of(&b)["result"].as_str().unwrap()).unwrap();
+        assert_ne!(rotated.secret, decoded.secret);
+        assert_eq!(crate::tunnel::digest(&rotated.secret), st.store.get_tunnel(&id).unwrap().secret_sha256);
+        // the plain path works as the account path does
+        let (sc, b) = ask(&alice, "GET", "/cfd_tunnel", Value::Null).await;
+        assert_eq!((sc, json_of(&b)["result"].as_array().unwrap().len()), (StatusCode::OK, 1));
+        let (sc, _) = ask(&alice, "GET", "/accounts/0000/cfd_tunnel", Value::Null).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND, "another account");
+
+        // what a tunnel may not be
+        for bad in [
+            json!({ "name": "", "connect_host": "edge.example.com" }),
+            json!({ "name": "home", "connect_host": "edge.example.com" }),
+            json!({ "name": "x", "connect_host": "not a host" }),
+            json!({ "name": "x" }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "tunnel_secret": "AAAA" }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "config_src": "local" }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "colour": "red" }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "ingress": [{ "hostname": "a.example.com", "service": "ftp://127.0.0.1" }] }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "ingress": [{ "hostname": "a.example.com", "path": "(", "service": "http://127.0.0.1" }] }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "ingress": (0..=crate::tunnel::MAX_RULES).map(|i| json!({ "hostname": format!("h{i}.example.com"), "service": "http://127.0.0.1:1" })).collect::<Vec<_>>() }),
+            // a name of another user's zone
+            json!({ "name": "x", "connect_host": "edge.example.com", "ingress": [{ "hostname": "www.example.org", "service": "http://127.0.0.1:1" }] }),
+            json!({ "name": "x", "connect_host": "edge.example.com", "ingress": [{ "hostname": "*.example.org", "service": "http://127.0.0.1:1" }] }),
+        ] {
+            let (sc, b) = ask(&alice, "POST", &base, bad.clone()).await;
+            assert!(sc == StatusCode::BAD_REQUEST || sc == StatusCode::CONFLICT, "{bad}: {sc} {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, _) = ask(&alice, "PUT", &format!("{base}/{id}/configurations"), json!({ "config": { "ingress": [{ "hostname": "x.example.org", "service": "http://127.0.0.1:1" }] } })).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let (sc, b) = ask(&alice, "PUT", &format!("{base}/{id}/configurations"), json!({ "config": { "ingress": [{ "hostname": "*.example.com", "service": "https://127.0.0.1:8443", "originRequest": { "noTLSVerify": true } }] } })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+
+        // another user: none of it exists; a viewer does not write
+        for (method, path) in [("GET", format!("{base}/{id}")), ("PATCH", format!("{base}/{id}")), ("DELETE", format!("{base}/{id}")), ("GET", format!("{base}/{id}/configurations")), ("PUT", format!("{base}/{id}/configurations")), ("POST", format!("{base}/{id}/token")), ("GET", format!("{base}/{id}/connections"))] {
+            let (sc, _) = ask(&bob, method, &path, json!({ "name": "mine", "config": { "ingress": [] } })).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        let (sc, b) = ask(&bob, "GET", &base, Value::Null).await;
+        assert_eq!((sc, json_of(&b)["result"].as_array().unwrap().len()), (StatusCode::OK, 0));
+        for (method, path) in [("POST", base.clone()), ("PATCH", format!("{base}/{id}")), ("POST", format!("{base}/{id}/token")), ("DELETE", format!("{base}/{id}"))] {
+            let (sc, _) = ask(&viewer, method, &path, json!({ "name": "v", "connect_host": "edge.example.com" })).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        // the administrators see it
+        let (sc, b) = ask(&admin, "GET", &base, Value::Null).await;
+        assert_eq!((sc, json_of(&b)["result"].as_array().unwrap().len()), (StatusCode::OK, 1));
+        assert_eq!(json_of(&b)["result"][0]["owner"]["id"], json!(st.accounts.users().iter().find(|u| u["email"] == "alice@example.com").unwrap()["id"]));
+
+        // records: the owner's tunnel for the owner's zone only
+        let record = |tunnel: &str, mode: &str| json!({ "type": "A", "name": "home", "content": "192.0.2.10", "proxied": true, "origin": { "tunnel": tunnel, "tunnel_mode": mode } });
+        let (sc, b) = ask(&bob, "POST", &format!("/zones/{bob_zone}/dns_records"), record(&id, "only")).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "another user's tunnel: {}", String::from_utf8_lossy(&b));
+        let (sc, b) = ask(&alice, "POST", &format!("/zones/{alice_zone}/dns_records"), record(&id, "only")).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let rec_id = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+        assert_eq!(json_of(&b)["result"]["origin"]["tunnel"], json!(id));
+        let (sc, _) = ask(&alice, "POST", &format!("/zones/{alice_zone}/dns_records"), json!({ "type": "A", "name": "x", "content": "192.0.2.10", "proxied": true, "origin": { "tunnel": id, "tunnel_mode": "only", "tunnel_fallback_status": [502] } })).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "statuses are for fallback");
+        let (sc, _) = ask(&alice, "POST", &format!("/zones/{alice_zone}/dns_records"), json!({ "type": "A", "name": "y", "content": "192.0.2.10", "proxied": true, "origin": { "tunnel": "0".repeat(32) } })).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "no such tunnel");
+        // an administrators' tunnel is not for a user's zone either
+        let (sc, b) = ask(&admin, "POST", &base, json!({ "name": "fleet", "connect_host": "edge.example.com" })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let fleet = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+        assert!(json_of(&b)["result"]["owner"].is_null());
+        let (sc, _) = ask(&alice, "POST", &format!("/zones/{alice_zone}/dns_records"), record(&fleet, "fallback")).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let (sc, _) = ask(&alice, "GET", &format!("{base}/{fleet}"), Value::Null).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        // in use: not deleted; once the record is gone, it is
+        let (sc, _) = ask(&alice, "DELETE", &format!("{base}/{id}"), Value::Null).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        let (sc, _) = ask(&alice, "DELETE", &format!("/zones/{alice_zone}/dns_records/{rec_id}"), Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _) = ask(&alice, "DELETE", &format!("{base}/{id}"), Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(st.store.get_tunnel(&id).is_none());
+
+        // tokens: Cloudflare Tunnel Read reads, Write writes, others neither
+        let mut token = async |group: &str| {
+            let spec = json!({
+                "name": group,
+                "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" }, "permission_groups": [{ "name": group }] }],
+            });
+            let (sc, b) = ask(&admin, "POST", "/user/tokens", spec).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap())
+        };
+        let read = token("Cloudflare Tunnel Read").await;
+        let write = token("Cloudflare Tunnel Write").await;
+        let other = token("Account Filter Lists Read").await;
+        let new = json!({ "name": "by-token", "connect_host": "edge.example.com" });
+        assert_eq!(ask(&other, "GET", &base, Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&read, "GET", &base, Value::Null).await.0, StatusCode::OK);
+        assert_eq!(ask(&read, "POST", &base, new.clone()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&read, "POST", &format!("{base}/{fleet}/token"), Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&write, "POST", &base, new).await.0, StatusCode::OK);
+        assert_eq!(ask(&write, "DELETE", &format!("{base}/{fleet}"), Value::Null).await.0, StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7499,6 +8431,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn private_origins_and_node_records_are_for_zones_of_administrators() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-private-origins-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        st.store.save_node(None, json!({ "name": "jp", "ipv4": "192.0.2.50" })).unwrap();
+        let bearer = signed_in_editor(&st, &mut app, "carol").await;
+        let carol = st.accounts.users().iter().find(|u| u["email"] == "carol@example.com").unwrap()["id"].as_str().unwrap().to_string();
+        let mut as_carol = app.clone();
+        let mut ask = async move |method: &str, path: &str, body: Value| {
+            let headers = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
+            let (sc, _, b) = call_raw(&mut as_carol, method, &format!("/client/v4{path}"), headers, body.to_string().into_bytes()).await;
+            (sc, b)
+        };
+
+        // carol is an editor: her zone's origins are public ones
+        let (sc, b) = ask("POST", "/zones", json!({ "name": "carol.example.com" })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let hers = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+        assert!(st.store.get_zone(&hers).unwrap().restricted_origins);
+        let records = format!("/zones/{hers}/dns_records");
+        for body in [
+            json!({ "type": "A", "name": "app", "content": "10.0.0.5", "proxied": true }),
+            json!({ "type": "AAAA", "name": "app", "content": "::1", "proxied": true }),
+            json!({ "type": "NODE", "name": "in", "content": "jp" }),
+        ] {
+            let (sc, b) = ask("POST", &records, body.clone()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{body}: {}", String::from_utf8_lossy(&b));
+            assert!(String::from_utf8_lossy(&b).contains("administrator"), "{}", String::from_utf8_lossy(&b));
+        }
+        for body in [json!({ "type": "A", "name": "lan", "content": "10.0.0.5", "proxied": false }), json!({ "type": "A", "name": "app", "content": "203.0.113.7", "proxied": true })] {
+            let (sc, b) = ask("POST", &records, body.clone()).await;
+            assert_eq!(sc, StatusCode::OK, "{body}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, _) = ask("POST", &format!("/zones/{hers}/origin_rules"), json!({ "expression": "", "origin_node": "jp" })).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+
+        // an administrator's zone: a NODE record, the node chosen by name
+        let (sc, b) = call(&mut app, "POST", "/client/v4/zones", json!({ "name": "admin.example.org" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let ours = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+        let ours_records = format!("/client/v4/zones/{ours}/dns_records");
+        let (sc, b) = call(&mut app, "POST", &ours_records, json!({ "type": "NODE", "name": "in", "content": "JP", "origin": { "address": "::1", "port": 8080 } }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r = &json_of(&b)["result"];
+        assert_eq!((r["type"].clone(), r["content"].clone(), r["proxied"].clone(), r["proxiable"].clone()), (json!("NODE"), json!("jp"), json!(true), json!(true)));
+        assert_eq!(r["origin"], json!({ "address": "::1", "port": 8080 }));
+        let (sc, _) = call(&mut app, "POST", &ours_records, json!({ "type": "NODE", "name": "x", "content": "nowhere" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        // a NODE record is no BIND record: left out of the export
+        let (sc, b) = call(&mut app, "GET", &format!("{ours_records}/export"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(!String::from_utf8_lossy(&b).contains("NODE"), "{}", String::from_utf8_lossy(&b));
+
+        // carol becomes an administrator, and an editor again (there being another one)
+        st.accounts.create_user("root@example.com", Role::Admin, Some("first-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/users/{carol}"), json!({ "role": "admin" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(!st.store.get_zone(&hers).unwrap().restricted_origins);
+        let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/users/{carol}"), json!({ "role": "editor" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(st.store.get_zone(&hers).unwrap().restricted_origins);
+        // the administrators' zone given to her is hers, with her limits
+        let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/zones/{ours}"), json!({ "owner": carol }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(st.store.get_zone(&ours).unwrap().restricted_origins);
+        let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/zones/{ours}"), json!({ "owner": null }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(!st.store.get_zone(&ours).unwrap().restricted_origins);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// An editor past the first password, and the bearer header for them.
     async fn signed_in_editor(st: &Arc<ApiState>, app: &mut Router, who: &str) -> String {
         let email = format!("{who}@example.com");
@@ -8005,6 +9011,1156 @@ mod tests {
         let (sc, _, _) = call_raw(&mut app, "GET", &format!("/client/v4/zones/{mine}/"), as_alice(), vec![]).await;
         assert_eq!(sc, StatusCode::OK);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What a Worker answers for `host` and `path_and_query`, found as the
+    /// edge finds it (the host's custom domain, else a route) and run as the
+    /// edge runs it: None when no Worker serves the host.
+    async fn worker_answer(st: &Arc<ApiState>, method: &str, host: &str, path_and_query: &str, headers: &[(&str, &str)], body: &str) -> Option<(u16, String)> {
+        let snap = st.store.snapshot();
+        let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+        let name = snap.edge_zone(host)?.worker_for(host, path)?.to_string();
+        let script = snap.workers.get(&name)?.clone();
+        let info = crate::expr::ReqInfo {
+            method: method.into(),
+            host: host.into(),
+            path: path.into(),
+            query: query.into(),
+            ssl: true,
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        };
+        let resp = crate::workers::run(st.edge.clone(), snap.clone(), script, info, Bytes::from(body.to_string())).await.ok()?;
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        Some((status, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    #[tokio::test]
+    async fn the_built_in_auth_service_is_turned_on_on_a_host_of_the_fleet_and_never_shows_its_secrets() {
+        use crate::workers::auth_service::{SCRIPT_NAME, STORAGE_TITLE};
+        let dir = std::env::temp_dir().join(format!("fucf-api-authsvc-{}", uuid::Uuid::new_v4().simple()));
+        let mut st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        Arc::get_mut(&mut st).expect("no other handle yet").panel_host = Some("panel.example.com".into());
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let zone = st.store.create_zone("example.com").unwrap().id;
+        let records_at = |host: &str| st.store.list_records(&zone).unwrap().1.into_iter().filter(|r| r.name == host).collect::<Vec<_>>();
+        let svc = "/client/v4/auth_service";
+        let kv_titles = |st: &Arc<ApiState>| st.edge.kv.get().unwrap().list_namespaces().into_iter().map(|n| n.title).collect::<Vec<_>>();
+        let d1_names = |st: &Arc<ApiState>| st.edge.d1.get().unwrap().list_databases().into_iter().map(|d| d.name).collect::<Vec<_>>();
+
+        let (sc, b) = call(&mut app, "GET", svc, vec![]).await;
+        let v = json_of(&b)["result"].clone();
+        assert_eq!((sc, v["enabled"].clone(), v["status"].clone(), v["secrets"].clone()), (StatusCode::OK, json!(false), json!("disabled"), json!([])));
+
+        // refused before anything is made: a host outside the fleet's zones, the panel's own, none, bad bodies
+        for body in [
+            json!({ "enabled": true, "host": "auth.example.org" }),
+            json!({ "enabled": true, "host": "panel.example.com" }),
+            json!({ "enabled": true }),
+            json!({ "enabled": true, "host": "*.example.com" }),
+            json!({ "enabled": true, "host": "auth.example.com", "secrets": { "AUTH_KV": "x" } }),
+            json!({ "enabled": true, "host": "auth.example.com", "vars": { "ISSUER": "auth.example.com" } }),
+            json!({ "enabled": true, "host": "auth.example.com", "secrets": { "S": "x".repeat(5000) } }),
+            json!({ "enabled": "yes", "host": "auth.example.com" }),
+            json!({ "host": "auth.example.com", "nope": 1 }),
+        ] {
+            let (sc, b) = call(&mut app, "PUT", svc, body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{body}: {}", String::from_utf8_lossy(&b));
+            assert!(!String::from_utf8_lossy(&b).contains("xxxxxxxxxx"), "an error never repeats a secret");
+        }
+        let (sc, _) = call(&mut app, "PUT", svc, b"not json".to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        // records in the way, as for any custom domain
+        let (sc, _) = call(&mut app, "POST", &format!("/client/v4/zones/{zone}/dns_records"), json!({ "type": "A", "name": "auth", "content": "192.0.2.5", "proxied": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, b) = call(&mut app, "PUT", svc, json!({ "enabled": true, "host": "auth.example.com" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        assert!(json_of(&b)["errors"][0]["message"].as_str().unwrap().contains("override_existing_dns_record"));
+        assert!(kv_titles(&st).is_empty() && d1_names(&st).is_empty(), "a refused change makes no storage");
+        assert!(st.store.auth_service().is_none());
+
+        // on: storage made, the host bound like a custom domain, secrets by name only
+        let on = json!({
+            "enabled": true, "host": "Auth.Example.com", "override_existing_dns_record": true,
+            "vars": { "GITHUB_CLIENT_ID": "gh-client-id" },
+            "secrets": { "GITHUB_CLIENT_SECRET": "test-only-github-secret" },
+        });
+        let (sc, b) = call(&mut app, "PUT", svc, on.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(!String::from_utf8_lossy(&b).contains("test-only-github-secret"));
+        let v = json_of(&b)["result"].clone();
+        assert_eq!((v["enabled"].clone(), v["status"].clone(), v["host"].clone()), (json!(true), json!("active"), json!("auth.example.com")));
+        assert_eq!((v["issuer"].clone(), v["admin_url"].clone()), (json!("https://auth.example.com"), json!("https://auth.example.com/admin")));
+        assert_eq!((v["vars"].clone(), v["secrets"].clone()), (json!({ "GITHUB_CLIENT_ID": "gh-client-id" }), json!(["GITHUB_CLIENT_SECRET"])));
+        assert_eq!(v["panel_origin"], json!("https://panel.example.com"));
+        assert_eq!(v["domain"]["service"], json!(SCRIPT_NAME));
+        let (kv_id, db_id) = (v["kv_namespace_id"].as_str().unwrap().to_string(), v["d1_database_id"].as_str().unwrap().to_string());
+        assert_eq!((kv_titles(&st), d1_names(&st)), (vec![STORAGE_TITLE.to_string()], vec![STORAGE_TITLE.to_string()]));
+        let rec = records_at("auth.example.com");
+        assert_eq!((rec.len(), rec[0].rtype.as_str(), rec[0].content.as_str(), rec[0].proxied), (1, "AAAA", "100::", true));
+        // the storage is listed where the owner looks for it, named for what it is
+        let (_, b) = call(&mut app, "GET", "/client/v4/kv/namespaces", vec![]).await;
+        assert_eq!(json_of(&b)["result"][0]["title"], json!(STORAGE_TITLE));
+        let (_, b) = call(&mut app, "GET", "/client/v4/d1/database", vec![]).await;
+        assert_eq!(json_of(&b)["result"][0]["name"], json!(STORAGE_TITLE));
+
+        // the edge runs the provider for every path of the host, with its own issuer
+        let (code, body) = worker_answer(&st, "GET", "auth.example.com", "/.well-known/openid-configuration", &[], "").await.expect("served");
+        assert_eq!(code, 200, "{body}");
+        let conf: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((conf["issuer"].clone(), conf["token_endpoint"].clone()), (json!("https://auth.example.com"), json!("https://auth.example.com/token")));
+        assert_eq!(worker_answer(&st, "GET", "auth.example.com", "/healthz", &[], "").await.unwrap().0, 200);
+        let script = st.store.snapshot().workers.get(SCRIPT_NAME).cloned().unwrap();
+        assert_eq!((script.vars["GITHUB_CLIENT_SECRET"].as_str(), script.vars["PANEL_ORIGIN"].as_str()), ("test-only-github-secret", "https://panel.example.com"));
+        assert_eq!((script.kv_bindings["AUTH_KV"].as_str(), script.d1_bindings["AUTH_DB"].as_str()), (kv_id.as_str(), db_id.as_str()));
+
+        // secrets: set and cleared one by one, never answered, not both a variable and a secret
+        let (sc, b) = call(&mut app, "PUT", svc, json!({ "secrets": { "GOOGLE_CLIENT_SECRET": "test-only-google-secret", "GITHUB_CLIENT_SECRET": null } }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!((json_of(&b)["result"]["secrets"].clone(), json_of(&b)["result"]["vars"].clone()), (json!(["GOOGLE_CLIENT_SECRET"]), json!({ "GITHUB_CLIENT_ID": "gh-client-id" })));
+        let (sc, _) = call(&mut app, "PUT", svc, json!({ "vars": { "GOOGLE_CLIENT_SECRET": "x" } }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        assert_eq!(st.store.snapshot().workers[SCRIPT_NAME].vars["GOOGLE_CLIENT_SECRET"], "test-only-google-secret");
+        assert!(!st.store.snapshot().workers[SCRIPT_NAME].vars.contains_key("GITHUB_CLIENT_SECRET"));
+        for path in [svc.to_string(), "/client/v4/workers/scripts".into(), "/client/v4/workers/domains".into(), format!("/client/v4/accounts/{}/workers/domains", crate::tokens::account_id())] {
+            let (sc, b) = call(&mut app, "GET", &path, vec![]).await;
+            assert_eq!(sc, StatusCode::OK, "{path}");
+            assert!(!String::from_utf8_lossy(&b).contains("test-only-"), "{path} shows a secret");
+        }
+        // the built-in script is nobody's to read or change as an ordinary Worker
+        for (method, path) in [("GET", "/client/v4/workers/scripts/builtin:auth"), ("GET", "/client/v4/workers/scripts/builtin:auth/settings")] {
+            let (sc, b) = call(&mut app, method, path, vec![]).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{path}");
+            assert!(!String::from_utf8_lossy(&b).contains("test-only-"));
+        }
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/workers/scripts/builtin:auth", b"export default {}".to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+
+        // the reserved storage and the host are kept from the ordinary endpoints
+        for (method, path, body) in [
+            ("DELETE", format!("/client/v4/kv/namespaces/{kv_id}"), vec![]),
+            ("PATCH", format!("/client/v4/kv/namespaces/{kv_id}"), br#"{"title":"mine now"}"#.to_vec()),
+            ("DELETE", format!("/client/v4/d1/database/{db_id}"), vec![]),
+        ] {
+            let (sc, b) = call(&mut app, method, &path, body).await;
+            assert_eq!(sc, StatusCode::CONFLICT, "{method} {path}: {}", String::from_utf8_lossy(&b));
+        }
+        assert_eq!((kv_titles(&st), d1_names(&st)), (vec![STORAGE_TITLE.to_string()], vec![STORAGE_TITLE.to_string()]));
+        let domain_id = v["domain"]["id"].as_str().unwrap().to_string();
+        let (sc, _) = call(&mut app, "DELETE", &format!("/client/v4/workers/domains/{domain_id}"), vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/workers/scripts/w1", b"export default { fetch() { return new Response('w1'); } }".to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        for (body, status) in [
+            (json!({ "hostname": "auth.example.com", "service": "w1", "override_existing_origin": true }), StatusCode::CONFLICT),
+            (json!({ "hostname": "other.example.com", "service": SCRIPT_NAME }), StatusCode::BAD_REQUEST),
+        ] {
+            let (sc, b) = call(&mut app, "PUT", "/client/v4/workers/domains", body.to_string().into_bytes()).await;
+            assert_eq!(sc, status, "{body}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/workers/scripts/w1/domains/records", json!({ "override_scope": true, "override_existing_origin": true, "origins": [{ "hostname": "auth.example.com" }] }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        assert_eq!(st.store.with_data(|d| d.worker_domains.iter().find(|w| w.hostname == "auth.example.com").map(|w| w.service.clone())), Some(SCRIPT_NAME.to_string()));
+        let (sc, _) = call(&mut app, "POST", &format!("/client/v4/zones/{zone}/workers/routes"), json!({ "pattern": "x.example.com/*", "script": SCRIPT_NAME }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "no route names the built-in script");
+
+        // nobody but an administrator, signed in, reads or changes it: not an editor, not an API token
+        let editor = signed_in_editor(&st, &mut app, "erin").await;
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let Login::Session(session, _) = st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() else { panic!("expected signed in") };
+        let as_admin = format!("Bearer {session}");
+        let account = json!({ format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" });
+        let spec = json!({ "name": "everything", "policies": [{ "effect": "allow", "resources": account, "permission_groups": [{ "name": "Workers Scripts Write" }, { "name": "Workers KV Storage Write" }, { "name": "D1 Write" }] }] });
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", vec![("authorization", &as_admin), ("content-type", "application/json")], spec.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let token = format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap());
+        for bearer in [editor.as_str(), token.as_str()] {
+            for (method, path, body) in [
+                ("GET", svc.to_string(), String::new()),
+                ("PUT", svc.to_string(), json!({ "enabled": false }).to_string()),
+                ("POST", format!("{svc}/migrate"), json!({ "from_script": "w1" }).to_string()),
+                ("POST", format!("{svc}/rollback"), json!({ "to_script": "w1" }).to_string()),
+                ("GET", format!("/client/v4/accounts/{}/auth_service", crate::tokens::account_id()), String::new()),
+            ] {
+                let (sc, _, b) = call_raw(&mut app, method, &path, vec![("authorization", bearer), ("content-type", "application/json")], body.into_bytes()).await;
+                assert!(matches!(sc, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{method} {path}: {sc}");
+                assert!(!String::from_utf8_lossy(&b).contains("test-only-"));
+            }
+        }
+        let (sc, _, b) = call_raw(&mut app, "GET", svc, vec![("authorization", &as_admin)], vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["secrets"].clone()), (StatusCode::OK, json!(["GOOGLE_CLIENT_SECRET"])));
+        assert!(st.store.auth_service().unwrap().enabled, "nothing changed");
+
+        // a new host: the old one's record goes, the new one is served with its own issuer
+        let (sc, b) = call(&mut app, "PUT", svc, json!({ "host": "id.example.com" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(records_at("auth.example.com").is_empty());
+        assert_eq!(records_at("id.example.com").len(), 1);
+        assert!(worker_answer(&st, "GET", "auth.example.com", "/healthz", &[], "").await.is_none());
+        let (_, body) = worker_answer(&st, "GET", "id.example.com", "/.well-known/openid-configuration", &[], "").await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["issuer"], json!("https://id.example.com"));
+
+        // off: the host is served by it no more, its record goes, its settings and storage stay
+        let (sc, b) = call(&mut app, "PUT", svc, json!({ "enabled": false }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!((json_of(&b)["result"]["status"].clone(), json_of(&b)["result"]["domain"].clone()), (json!("disabled"), Value::Null));
+        assert!(records_at("id.example.com").is_empty());
+        assert!(worker_answer(&st, "GET", "id.example.com", "/healthz", &[], "").await.is_none());
+        assert!(!st.store.snapshot().workers.contains_key(SCRIPT_NAME));
+        let (sc, _) = call(&mut app, "DELETE", &format!("/client/v4/kv/namespaces/{kv_id}"), vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "still reserved while the settings exist");
+        // and on again with the same storage
+        let (sc, b) = call(&mut app, "PUT", svc, json!({ "enabled": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!((json_of(&b)["result"]["kv_namespace_id"].clone(), json_of(&b)["result"]["d1_database_id"].clone()), (json!(kv_id), json!(db_id)));
+        assert_eq!(kv_titles(&st).len(), 1);
+        assert!(worker_answer(&st, "GET", "id.example.com", "/healthz", &[], "").await.is_some());
+
+        // an accelerate node changes nothing
+        let dir_acc = std::env::temp_dir().join(format!("fucf-api-authsvc-acc-{}", uuid::Uuid::new_v4().simple()));
+        let mut acc = router(make_test_state(&dir_acc, crate::sync::NodeRole::Accelerate));
+        for (path, body) in [(svc.to_string(), json!({ "enabled": false })), (format!("{svc}/migrate"), json!({ "from_script": "w1", "dry_run": false })), (format!("{svc}/rollback"), json!({}))] {
+            let (sc, _) = call(&mut acc, if path == svc { "PUT" } else { "POST" }, &path, body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::CONFLICT, "{path}");
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir_acc);
+    }
+
+    #[tokio::test]
+    async fn the_provider_deployed_as_a_worker_is_migrated_into_the_built_in_one_and_rolled_back() {
+        use crate::workers::auth_service::SCRIPT_NAME;
+        let dir = std::env::temp_dir().join(format!("fucf-api-authmig-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let zone = st.store.create_zone("example.com").unwrap().id;
+        let records_at = |host: &str| st.store.list_records(&zone).unwrap().1.into_iter().filter(|r| r.name == host).collect::<Vec<_>>();
+        let domain_of = |host: &str| st.store.with_data(|d| d.worker_domains.iter().find(|w| w.hostname == host).map(|w| (w.meta.id.clone(), w.service.clone())));
+        let migrate = "/client/v4/auth_service/migrate";
+        let (kv, d1) = (st.edge.kv.get().unwrap().clone(), st.edge.d1.get().unwrap().clone());
+
+        // the provider as it runs today: a Worker with its KV namespace, its database, its variables and its host
+        let old_kv = kv.create_namespace("auth-kv").unwrap().id;
+        let old_db = d1.create_database("auth-db").unwrap().id;
+        let later = crate::sync::clock::unix_ms() / 1000 + 3600;
+        kv.put(&old_kv, "session:abc", br#"{"user_id":"u1"}"#, Some(later), None, Some(json!({ "ua": "test" }))).unwrap();
+        kv.put(&old_kv, "signing_key", b"k", None, None, None).unwrap();
+        kv.put(&old_kv, "expired", b"x", Some(1), None, None).unwrap();
+        // (the clients table as the provider makes it, since the provider reads it once it runs on the copy)
+        d1.exec(&old_db, &format!("CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE); {}
+            INSERT INTO users VALUES ('u1', 'a@example.com'), ('u2', 'b@example.com');
+            INSERT INTO oauth_clients (client_id, name, redirect_uris, created_at) VALUES ('panel', 'Panel', '[]', 0);", crate::workers::auth_service::CLIENTS_DDL)).unwrap();
+        let old_js = b"export default { fetch() { return new Response('old provider'); } }".to_vec();
+        let settings = json!({
+            "vars": { "ISSUER": "https://auth.example.com", "GITHUB_CLIENT_ID": "gh-client-id", "GITHUB_CLIENT_SECRET": "test-only-old-secret" },
+            "kv_bindings": { "AUTH_KV": old_kv }, "d1_bindings": { "AUTH_DB": old_db },
+        });
+        for (name, settings) in [("auth-old", settings.clone()), ("bare", json!({ "kv_bindings": { "AUTH_KV": old_kv } })), ("empty", json!({}))] {
+            let (sc, _) = call(&mut app, "PUT", &format!("/client/v4/workers/scripts/{name}"), old_js.clone()).await;
+            assert_eq!(sc, StatusCode::OK);
+            let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/workers/scripts/{name}/settings"), settings.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::OK);
+        }
+        let (sc, b) = call(&mut app, "PUT", "/client/v4/workers/domains", json!({ "hostname": "auth.example.com", "service": "auth-old" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let (domain_id, _) = domain_of("auth.example.com").unwrap();
+        let record_id = records_at("auth.example.com")[0].id.clone();
+        assert_eq!(worker_answer(&st, "GET", "auth.example.com", "/", &[], "").await.unwrap().1, "old provider");
+
+        // what is missing is named, and nothing is done
+        for (body, needle) in [
+            (json!({ "from_script": "bare", "dry_run": false }), "AUTH_DB (a D1 database binding)"),
+            (json!({ "from_script": "empty" }), "AUTH_KV (a KV namespace binding) and AUTH_DB"),
+            (json!({ "from_script": "nope" }), "no Worker script 'nope'"),
+            (json!({ "from_script": "auth-old", "host": "other.example.com" }), "does not serve 'other.example.com'"),
+            (json!({}), "from_script"),
+            (json!({ "from_script": "auth-old", "dry_run": "no" }), "dry_run"),
+        ] {
+            let (sc, b) = call(&mut app, "POST", migrate, body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{body}");
+            let msg = json_of(&b)["errors"][0]["message"].as_str().unwrap().to_string();
+            assert!(msg.contains(needle), "{body}: {msg}");
+        }
+        let (sc, b) = call(&mut app, "POST", migrate, json!({ "from_script": "empty", "move_host": false }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&b));
+
+        // a dry run (the default) says what would happen, names secrets only by name, and changes nothing
+        let (sc, b) = call(&mut app, "POST", migrate, json!({ "from_script": "auth-old" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(!String::from_utf8_lossy(&b).contains("test-only-old-secret"));
+        let plan = json_of(&b)["result"].clone();
+        assert_eq!(plan["dry_run"], json!(true));
+        assert_eq!(plan["bindings"], json!({ "AUTH_KV": old_kv, "AUTH_DB": old_db }));
+        assert_eq!(plan["kv"]["keys"], json!(2), "the expired entry is not copied");
+        assert_eq!(plan["d1"], json!({ "tables": [{ "name": "users", "rows": 2 }, { "name": "oauth_clients", "rows": 1 }], "rows": 3 }));
+        assert_eq!((plan["vars"].clone(), plan["secrets"].clone()), (json!(["GITHUB_CLIENT_ID", "ISSUER"]), json!(["GITHUB_CLIENT_SECRET"])));
+        assert_eq!(plan["host"], json!({ "hostname": "auth.example.com", "served_by": "custom_domain", "routes_removed": [] }));
+        assert_eq!(plan["blocked_by"], json!([]));
+        assert!(st.store.auth_service().is_none());
+        assert_eq!(domain_of("auth.example.com").unwrap().1, "auth-old");
+        assert_eq!(kv.list_namespaces().len(), 1, "no storage made by a dry run");
+        assert_eq!(d1.list_databases().len(), 1);
+
+        // the run: data copied, variables split, the host re-pointed in place
+        let (sc, b) = call(&mut app, "POST", migrate, json!({ "from_script": "auth-old", "dry_run": false }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(!String::from_utf8_lossy(&b).contains("test-only-old-secret"));
+        let done = json_of(&b)["result"].clone();
+        assert_eq!((done["dry_run"].clone(), done["service"]["status"].clone()), (json!(false), json!("active")));
+        assert_eq!(domain_of("auth.example.com").unwrap(), (domain_id.clone(), SCRIPT_NAME.to_string()), "the same custom domain, re-pointed");
+        assert_eq!(records_at("auth.example.com").iter().map(|r| r.id.clone()).collect::<Vec<_>>(), vec![record_id.clone()], "its record never went");
+        let s = st.store.auth_service().unwrap();
+        assert!(s.enabled && s.host == "auth.example.com" && s.migrated_from == "auth-old");
+        assert_eq!(s.vars, std::collections::BTreeMap::from([("GITHUB_CLIENT_ID".to_string(), "gh-client-id".to_string()), ("ISSUER".to_string(), "https://auth.example.com".to_string())]));
+        assert_eq!(s.secrets, std::collections::BTreeMap::from([("GITHUB_CLIENT_SECRET".to_string(), "test-only-old-secret".to_string())]));
+        assert_eq!(kv.get_with_metadata(&s.kv_namespace_id, "session:abc").unwrap().unwrap(), (Bytes::from_static(br#"{"user_id":"u1"}"#), Some(json!({ "ua": "test" }))));
+        let listed = kv.list(&s.kv_namespace_id, Some("session:"), None, None).unwrap();
+        assert_eq!(listed["keys"][0]["expiration"], json!(later));
+        assert_eq!(kv.live_count(&s.kv_namespace_id).unwrap(), 2);
+        assert_eq!(d1.table_counts(&s.d1_database_id).unwrap(), vec![("users".to_string(), 2), ("oauth_clients".to_string(), 1)]);
+        let emails = d1.query(&s.d1_database_id, "SELECT email FROM users ORDER BY id", vec![], true, false, None).unwrap();
+        assert_eq!(emails, json!([["a@example.com"], ["b@example.com"]]));
+        // the old Worker and its storage are as they were
+        assert!(st.store.get_worker("auth-old").is_ok());
+        assert_eq!(kv.live_count(&old_kv).unwrap(), 2);
+        assert_eq!(d1.table_counts(&old_db).unwrap(), vec![("users".to_string(), 2), ("oauth_clients".to_string(), 1)]);
+        // the edge now runs the built-in provider there, on the copied data
+        let (code, body) = worker_answer(&st, "GET", "auth.example.com", "/.well-known/openid-configuration", &[], "").await.unwrap();
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["issuer"], json!("https://auth.example.com"));
+        assert_eq!(d1.table_counts(&s.d1_database_id).unwrap().iter().find(|(t, _)| t == "users").unwrap().1, 2, "the provider's own schema check kept the rows");
+
+        // again: the built-in storage holds data now, so only with overwrite
+        kv.put(&old_kv, "late", b"login during the move", None, None, None).unwrap();
+        let again = json!({ "from_script": "auth-old", "move_host": false, "dry_run": false });
+        let (sc, b) = call(&mut app, "POST", migrate, again.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        assert!(json_of(&b)["errors"][0]["message"].as_str().unwrap().contains("overwrite"));
+        let (_, b) = call(&mut app, "POST", migrate, json!({ "from_script": "auth-old", "move_host": false }).to_string().into_bytes()).await;
+        assert!(json_of(&b)["result"]["blocked_by"][0].as_str().unwrap().contains("overwrite"));
+        assert_eq!(kv.live_count(&s.kv_namespace_id).unwrap(), 2, "nothing copied");
+        let (sc, b) = call(&mut app, "POST", migrate, json!({ "from_script": "auth-old", "move_host": false, "dry_run": false, "overwrite": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(kv.live_count(&s.kv_namespace_id).unwrap(), 3);
+        assert_eq!(domain_of("auth.example.com").unwrap().1, SCRIPT_NAME);
+
+        // rollback: the host back to the old Worker in one change, the built-in provider off, its storage kept
+        let (sc, b) = call(&mut app, "POST", "/client/v4/auth_service/rollback", vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!((json_of(&b)["result"]["enabled"].clone(), json_of(&b)["result"]["status"].clone()), (json!(false), json!("disabled")));
+        assert_eq!(domain_of("auth.example.com").unwrap(), (domain_id.clone(), "auth-old".to_string()));
+        assert_eq!(records_at("auth.example.com")[0].id, record_id);
+        assert_eq!(worker_answer(&st, "GET", "auth.example.com", "/", &[], "").await.unwrap().1, "old provider");
+        assert_eq!(kv.live_count(&s.kv_namespace_id).unwrap(), 3);
+        for (body, status) in [(json!({ "to_script": "nope" }), StatusCode::BAD_REQUEST), (json!({ "to_script": 7 }), StatusCode::BAD_REQUEST), (json!({ "x": 1 }), StatusCode::BAD_REQUEST)] {
+            let (sc, _) = call(&mut app, "POST", "/client/v4/auth_service/rollback", body.to_string().into_bytes()).await;
+            assert_eq!(sc, status, "{body}");
+        }
+
+        // a provider served through a route: its records are in the way until overridden, the route goes with the move
+        let (sc, _) = call(&mut app, "POST", &format!("/client/v4/zones/{zone}/dns_records"), json!({ "type": "A", "name": "id", "content": "192.0.2.7", "proxied": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/workers/scripts/auth-routed", old_js.clone()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _) = call(&mut app, "PATCH", "/client/v4/workers/scripts/auth-routed/settings", settings.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, b) = call(&mut app, "POST", &format!("/client/v4/zones/{zone}/workers/routes"), json!({ "pattern": "id.example.com/*", "script": "auth-routed" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let routed = json!({ "from_script": "auth-routed", "overwrite": true });
+        let (_, b) = call(&mut app, "POST", migrate, routed.to_string().into_bytes()).await;
+        let plan = json_of(&b)["result"].clone();
+        assert_eq!(plan["host"], json!({ "hostname": "id.example.com", "served_by": "route", "routes_removed": ["id.example.com/*"] }));
+        assert!(plan["blocked_by"].as_array().unwrap().iter().any(|m| m.as_str().unwrap().contains("override_existing_dns_record")), "{plan}");
+        let (sc, _) = call(&mut app, "POST", migrate, json!({ "from_script": "auth-routed", "overwrite": true, "dry_run": false }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        assert_eq!(records_at("id.example.com")[0].content, "192.0.2.7", "nothing changed");
+        let (sc, b) = call(&mut app, "POST", migrate, json!({ "from_script": "auth-routed", "overwrite": true, "dry_run": false, "override_existing_dns_record": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(domain_of("id.example.com").unwrap().1, SCRIPT_NAME);
+        assert_eq!(domain_of("auth.example.com").unwrap().1, "auth-old", "the other host stays the old Worker's");
+        assert!(st.store.with_data(|d| d.worker_routes.iter().all(|r| r.pattern != "id.example.com/*")));
+        let rec = records_at("id.example.com");
+        assert_eq!((rec.len(), rec[0].content.as_str()), (1, "100::"));
+        assert_eq!(st.store.auth_service().unwrap().migrated_from, "auth-routed");
+        // and back: the host becomes the old Worker's custom domain
+        let (sc, _) = call(&mut app, "POST", "/client/v4/auth_service/rollback", json!({ "to_script": "auth-routed" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(domain_of("id.example.com").unwrap().1, "auth-routed");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn access_is_pointed_at_the_built_in_provider_in_one_call() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-accbuiltin-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let d1 = st.edge.d1.get().unwrap().clone();
+        st.store.create_zone("example.com").unwrap();
+        let path = "/client/v4/access/settings/builtin";
+        let (sc, b) = call(&mut app, "POST", path, vec![]).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "the provider is not on yet: {}", String::from_utf8_lossy(&b));
+        assert!(st.store.access_settings().is_none());
+        let (sc, b) = call(&mut app, "PUT", "/client/v4/auth_service", json!({ "enabled": true, "host": "auth.example.com" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let db = st.store.auth_service().unwrap().d1_database_id;
+        for bad_body in [json!({ "team_host": "not a host" }), json!({ "team_host": "x" }), json!({ "other": 1 })] {
+            let (sc, _) = call(&mut app, "POST", path, bad_body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad_body}");
+        }
+        let clients = |d1: &crate::workers::db::D1Store| d1.query(&db, "SELECT COUNT(*) AS n FROM oauth_clients", vec![], false, false, Some("")).map(|r| r["n"].clone()).unwrap_or(json!(0));
+        assert_eq!(clients(&d1), json!(0), "a refused call makes no client");
+
+        let (sc, b) = call(&mut app, "POST", path, vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r = serde_json::from_slice::<Value>(&b).unwrap()["result"].clone();
+        assert_eq!((r["issuer"].clone(), r["client_id"].clone(), r["has_client_secret"].clone()), (json!("https://auth.example.com"), json!("fucf-access"), json!(true)));
+        assert!(!String::from_utf8_lossy(&b).contains("sec_"), "the secret is never shown");
+        let saved = st.store.access_settings().unwrap();
+        assert!(saved.client_secret.starts_with("sec_"));
+        let row = d1.query(&db, "SELECT * FROM oauth_clients WHERE client_id = 'fucf-access'", vec![], false, false, Some("")).unwrap();
+        assert_eq!(row["client_secret_hash"], json!(crate::workers::auth_service::secret_hash(&saved.client_secret)));
+        assert_eq!(serde_json::from_str::<Vec<String>>(row["redirect_uris"].as_str().unwrap()).unwrap(), vec!["https://auth.example.com/cdn-cgi/access/callback".to_string()]);
+        assert!(st.store.access_keys().is_some_and(|k| !k.keys.is_empty()), "a signing key comes with the settings");
+
+        // another team host: its callback is added, the secret kept
+        let (sc, b) = call(&mut app, "POST", path, json!({ "team_host": "ID.example.com." }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let again = st.store.access_settings().unwrap();
+        assert_eq!((again.team_host.as_str(), again.client_secret.as_str()), ("id.example.com", saved.client_secret.as_str()));
+        let row = d1.query(&db, "SELECT redirect_uris FROM oauth_clients WHERE client_id = 'fucf-access'", vec![], false, false, Some("")).unwrap();
+        assert!(row["redirect_uris"].as_str().unwrap().contains("https://id.example.com/cdn-cgi/access/callback"));
+        assert_eq!(clients(&d1), json!(1));
+
+        // settings that lost the secret cannot take the client over
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/access/settings", json!({ "issuer": "https://idp.example.org", "client_id": "other" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, b) = call(&mut app, "POST", path, vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(st.store.access_settings().unwrap().client_id, "other", "nothing changed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_client_makes_an_oauth_client_once_whose_secret_the_providers_token_endpoint_accepts() {
+        use crate::workers::auth_service::{ensure_client, secret_hash};
+        let dir = std::env::temp_dir().join(format!("fucf-api-authcli-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let (kv, d1) = (st.edge.kv.get().unwrap().clone(), st.edge.d1.get().unwrap().clone());
+        st.store.create_zone("example.com").unwrap();
+        let callback = "https://auth.example.com/cdn-cgi/access/callback".to_string();
+        let scopes = "openid profile email";
+        assert!(ensure_client(&st.store, &d1, "fucf-access", "fucf Access", &[callback.clone()], scopes, true).unwrap_err().contains("enable"));
+        let (sc, b) = call(&mut app, "PUT", "/client/v4/auth_service", json!({ "enabled": true, "host": "auth.example.com" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let db = st.store.auth_service().unwrap().d1_database_id;
+
+        let secret = ensure_client(&st.store, &d1, "fucf-access", "fucf Access", &[callback.clone()], scopes, true).unwrap().expect("made now");
+        assert!(secret.starts_with("sec_"));
+        assert_eq!(ensure_client(&st.store, &d1, "fucf-access", "fucf Access", &[callback.clone()], scopes, true).unwrap(), None, "made once");
+        let other = "https://id.example.com/cdn-cgi/access/callback".to_string();
+        assert_eq!(ensure_client(&st.store, &d1, "fucf-access", "fucf Access", &[other.clone()], scopes, true).unwrap(), None);
+        let row = d1.query(&db, "SELECT * FROM oauth_clients WHERE client_id = 'fucf-access'", vec![], false, false, Some("")).unwrap();
+        assert_eq!(row["client_secret_hash"], json!(secret_hash(&secret)));
+        assert_eq!(serde_json::from_str::<Vec<String>>(row["redirect_uris"].as_str().unwrap()).unwrap(), vec![callback.clone(), other], "a missing redirect is added");
+        assert_eq!((row["scopes"].clone(), row["trusted"].clone(), row["require_pkce"].clone(), row["name"].clone()), (json!(scopes), json!(1), json!(0), json!("fucf Access")));
+        for (id, name, uris, sc) in [
+            ("", "n", vec![callback.clone()], scopes),
+            ("bad id!", "n", vec![callback.clone()], scopes),
+            (&*"x".repeat(65), "n", vec![callback.clone()], scopes),
+            ("c", "", vec![callback.clone()], scopes),
+            ("c", "n", vec![], scopes),
+            ("c", "n", vec!["http://example.com/cb".to_string()], scopes),
+            ("c", "n", vec!["javascript:alert(1)".to_string()], scopes),
+            ("c", "n", vec![callback.clone()], "OPENID"),
+            ("c", "n", vec![callback.clone()], ""),
+        ] {
+            assert!(ensure_client(&st.store, &d1, id, name, &uris, sc, false).is_err(), "{id} {name} {uris:?} {sc}");
+        }
+        assert!(ensure_client(&st.store, &d1, "local-dev", "Local", &["http://localhost:8080/cb".to_string()], "openid", false).unwrap().is_some());
+
+        // the provider's own /token checks the secret against that hash
+        let (code, body) = worker_answer(&st, "GET", "auth.example.com", "/.well-known/openid-configuration", &[], "").await.unwrap();
+        assert_eq!(code, 200, "{body}");
+        d1.query(&db, "INSERT INTO users (id, email, username, name, role, created_at, updated_at) VALUES ('u1', 'a@example.com', 'alice', 'Alice', 'user', 0, 0)", vec![], false, false, None).unwrap();
+        let ns = st.store.auth_service().unwrap().kv_namespace_id;
+        let now = crate::sync::clock::unix_ms() / 1000;
+        let code_for = |code: &str| {
+            let data = json!({ "code": code, "client_id": "fucf-access", "redirect_uri": callback, "user_id": "u1", "scope": "openid email", "nonce": null, "code_challenge": null, "code_challenge_method": null, "auth_time": now, "amr": ["pwd"] });
+            kv.put(&ns, &format!("auth_code:{code}"), data.to_string().as_bytes(), None, Some(300), None).unwrap();
+        };
+        let json_ct = [("content-type", "application/json")];
+        code_for("c1");
+        let wrong = json!({ "grant_type": "authorization_code", "code": "c1", "redirect_uri": callback, "client_id": "fucf-access", "client_secret": "sec_wrong" });
+        let (code, body) = worker_answer(&st, "POST", "auth.example.com", "/token", &json_ct, &wrong.to_string()).await.unwrap();
+        assert_eq!((code, serde_json::from_str::<Value>(&body).unwrap()["error"].clone()), (401, json!("invalid_client")), "{body}");
+        code_for("c2");
+        let right = json!({ "grant_type": "authorization_code", "code": "c2", "redirect_uri": callback, "client_id": "fucf-access", "client_secret": secret });
+        let (code, body) = worker_answer(&st, "POST", "auth.example.com", "/token", &json_ct, &right.to_string()).await.unwrap();
+        assert_eq!(code, 200, "{body}");
+        let tokens: Value = serde_json::from_str(&body).unwrap();
+        assert!(tokens["access_token"].is_string() && tokens["id_token"].is_string(), "{body}");
+        // and as client_secret_basic
+        code_for("c3");
+        let basic = format!("Basic {}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("fucf-access:{secret}")));
+        let form = json!({ "grant_type": "authorization_code", "code": "c3", "redirect_uri": callback });
+        let (code, body) = worker_answer(&st, "POST", "auth.example.com", "/token", &[("content-type", "application/json"), ("authorization", &basic)], &form.to_string()).await.unwrap();
+        assert_eq!(code, 200, "{body}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The built-in provider is a 123 KB script that the runtime parses and
+    /// compiles anew for every request (crate::workers::invoke): how long a
+    /// request takes, at least. Run with `--ignored --nocapture`; the
+    /// numbers are in the README's section on the auth service.
+    #[tokio::test]
+    #[ignore = "a measurement, not a check"]
+    async fn how_long_a_request_to_the_built_in_provider_takes() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-authperf-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        st.store.create_zone("example.com").unwrap();
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/auth_service", json!({ "enabled": true, "host": "auth.example.com" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let source = crate::workers::auth_service::SOURCE;
+        let t = std::time::Instant::now();
+        for _ in 0..5 {
+            crate::workers::check_syntax(source).unwrap();
+        }
+        eprintln!("parse only ({} bytes): {:?} per parse", source.len(), t.elapsed() / 5);
+        for path in ["/healthz", "/.well-known/openid-configuration", "/.well-known/jwks.json"] {
+            let _ = worker_answer(&st, "GET", "auth.example.com", path, &[], "").await.unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..5 {
+                assert_eq!(worker_answer(&st, "GET", "auth.example.com", path, &[], "").await.unwrap().0, 200);
+            }
+            eprintln!("{path}: {:?} per request", t.elapsed() / 5);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A node's own detection, as crate::detect leaves it for the status report.
+    fn detection(ipv4: &str, colo: &str) -> crate::detect::Detection {
+        crate::detect::Detection {
+            ipv4: Some(ipv4.parse().unwrap()),
+            ipv4_source: Some("metadata:aws".into()),
+            ipv6: Some("2606:4700:4700::1111".parse().unwrap()),
+            ipv6_source: Some("peer:peer.example.com".into()),
+            colo: Some(colo.into()),
+            colo_source: Some("metadata".into()),
+            confidence: Some("high".into()),
+            city: Some("Tokyo".into()),
+            country: Some("JP".into()),
+            continent: Some("AS".into()),
+            dc_suggestion: Some(2),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn whoami_answers_only_the_fleet_token() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-whoami-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let admin = match st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let path = "/client/v4/replication/whoami";
+        // the edge puts the connecting address in X-Forwarded-For (crate::edge)
+        let (sc, _, b) = call_raw(&mut app, "GET", path, vec![("authorization", "Bearer test-token"), ("x-forwarded-for", "198.51.100.7")], vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["ip"].clone()), (StatusCode::OK, json!("198.51.100.7")));
+        let (sc, _, b) = call_raw(&mut app, "GET", path, vec![("authorization", "Bearer test-token"), ("x-forwarded-for", "::ffff:198.51.100.8")], vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["ip"].clone()), (StatusCode::OK, json!("198.51.100.8")), "an IPv4-mapped address is IPv4");
+        let (sc, _, b) = call_raw(&mut app, "GET", path, vec![("authorization", "Bearer test-token")], vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["ip"].clone()), (StatusCode::OK, Value::Null), "reached without the edge: nothing to say");
+        // nobody else
+        let (sc, _, _) = call_raw(&mut app, "GET", path, vec![("x-forwarded-for", "198.51.100.7")], vec![]).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
+        let (sc, _, _) = call_raw(&mut app, "GET", path, vec![("authorization", "Bearer not-the-token")], vec![]).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
+        let (sc, _, _) = call_raw(&mut app, "GET", path, vec![("authorization", admin.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "an administrator's session is not the fleet token");
+        let spec = json!({ "name": "fleet", "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" }, "permission_groups": [{ "name": "Fleet Write" }] }] });
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", vec![("authorization", admin.as_str()), ("content-type", "application/json")], spec.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let fleet_write = format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap());
+        let (sc, _, _) = call_raw(&mut app, "GET", path, vec![("authorization", fleet_write.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "nor is an API token, whatever it may do");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn applies_detected_fields_only_when_asked_and_checks_them() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-detect-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let au = st.store.save_node(None, json!({ "name": "au", "ipv4": "198.51.100.1", "continents": ["OC"] })).unwrap();
+        st.store.save_node(None, json!({ "name": "eu", "ipv4": "9.9.9.9" })).unwrap();
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let base = "/client/v4/fleet/au/detect/apply";
+
+        // nothing detected yet
+        let (sc, b) = call(&mut app, "POST", base, br#"{"fields": ["colo"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        st.info.detected.set(detection("1.0.0.1", "NRT"));
+        // /fleet shows it next to the configuration, which is unchanged
+        let (sc, b) = call(&mut app, "GET", "/client/v4/fleet", vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let me = json_of(&b)["result"]["nodes"].as_array().unwrap().iter().find(|n| n["name"] == "au").unwrap().clone();
+        assert_eq!((me["detected"]["colo"].clone(), me["detected"]["ipv4"].clone(), me["detected"]["dc_suggestion"].clone()), (json!("NRT"), json!("1.0.0.1"), json!(2)));
+        assert!(me["configured"]["colo"].is_null());
+
+        // refused: no fields, unknown fields, a body that is not one, a node that is not configured
+        for bad in [&br#"{"fields": []}"#[..], br#"{"fields": ["name"]}"#, br#"{"fields": ["colo", "enabled"]}"#, br#"{"fields": "colo"}"#, b"[]", b"nope"] {
+            let (sc, _) = call(&mut app, "POST", base, bad.to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(bad));
+        }
+        let (sc, _) = call(&mut app, "POST", "/client/v4/fleet/nowhere/detect/apply", br#"{"fields": ["colo"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        // a peer that never reported: nothing to take
+        let (sc, _) = call(&mut app, "POST", "/client/v4/fleet/eu/detect/apply", br#"{"fields": ["colo"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        assert_eq!(st.store.list_nodes().iter().find(|n| n.name == "au").unwrap().modified_on, au.modified_on, "nothing written");
+
+        // the chosen fields, and only those
+        let (sc, b) = call(&mut app, "POST", base, br#"{"fields": ["colo", "dc", "continents"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["result"]["applied"], json!({ "colo": "NRT", "dc": 2, "continents": ["AS"] }));
+        let saved = st.store.list_nodes().into_iter().find(|n| n.name == "au").unwrap();
+        assert_eq!((saved.colo.as_deref(), saved.dc, saved.continents.clone(), saved.ipv4), (Some("NRT"), Some(2), vec!["AS".to_string()], Some("198.51.100.1".parse().unwrap())));
+        let (sc, _) = call(&mut app, "POST", base, br#"{"fields": ["ipv4", "ipv6"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let saved = st.store.list_nodes().into_iter().find(|n| n.name == "au").unwrap();
+        assert_eq!((saved.ipv4, saved.ipv6), (Some("1.0.0.1".parse().unwrap()), Some("2606:4700:4700::1111".parse().unwrap())));
+
+        // what a node says is checked: another node's address, a private address, a colo that is no airport
+        st.info.detected.set(detection("9.9.9.9", "NRT"));
+        let (sc, b) = call(&mut app, "POST", base, br#"{"fields": ["ipv4"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        assert!(String::from_utf8_lossy(&b).contains("eu"));
+        st.info.detected.set(detection("10.0.0.5", "ZZZ"));
+        for field in ["ipv4", "colo"] {
+            let (sc, _) = call(&mut app, "POST", base, json!({ "fields": [field] }).to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::CONFLICT, "{field}");
+        }
+        let saved_after = st.store.list_nodes().into_iter().find(|n| n.name == "au").unwrap();
+        assert_eq!((saved_after.ipv4, saved_after.colo), (saved.ipv4, saved.colo.clone()), "a refused change changes nothing");
+
+        // a viewer, or a Fleet Read token, may not
+        st.accounts.create_user("viewer@example.com", Role::Viewer, Some("strong-pass-123"), "viewer@example.com", &Client::default()).unwrap();
+        let viewer = match st.accounts.login("viewer@example.com", "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let (sc, _, _) = call_raw(&mut app, "POST", base, vec![("authorization", viewer.as_str()), ("content-type", "application/json")], br#"{"fields": ["colo"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+        let (sc, _, _) = call_raw(&mut app, "POST", base, vec![("content-type", "application/json")], br#"{"fields": ["colo"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
+
+        // an accelerate node writes no configuration
+        let dir2 = std::env::temp_dir().join(format!("fucf-api-detect-acc-{}", uuid::Uuid::new_v4().simple()));
+        let acc = make_test_state(&dir2, crate::sync::NodeRole::Accelerate);
+        acc.store.save_node(None, json!({ "name": "au", "ipv4": "198.51.100.1" })).unwrap();
+        acc.info.detected.set(detection("1.0.0.1", "NRT"));
+        let mut acc_app = router(acc.clone());
+        let (sc, _) = call(&mut acc_app, "POST", base, br#"{"fields": ["colo"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        assert!(acc.store.list_nodes()[0].colo.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[tokio::test]
+    async fn looks_up_airports_and_addresses_for_the_add_node_dialog() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-airports-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.store.save_node(None, json!({ "name": "sin1", "ipv4": "1.0.0.1", "colo": "SIN" })).unwrap();
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+
+        let (sc, b) = call(&mut app, "GET", "/client/v4/fleet/airports?code=nrt", vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["iata"].clone(), json_of(&b)["result"]["country"].clone()), (StatusCode::OK, json!("NRT"), json!("JP")));
+        let (sc, _) = call(&mut app, "GET", "/client/v4/fleet/airports?code=ZZZ", vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        let (sc, b) = call(&mut app, "GET", "/client/v4/fleet/airports?lat=59.33&lon=18.07", vec![]).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((sc, r["airport"]["iata"].clone(), r["close"].clone(), r["nearby"].as_array().unwrap().len()), (StatusCode::OK, json!("ARN"), json!(true), 5));
+        for bad in ["", "?lat=91&lon=0", "?lat=1", "?lat=x&lon=y", "?lat=NaN&lon=0", "?lat=0&lon=inf"] {
+            let (sc, _) = call(&mut app, "GET", &format!("/client/v4/fleet/airports{bad}"), vec![]).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        // no GeoIP database: an answer without a place, not a failure
+        let (sc, b) = call(&mut app, "POST", "/client/v4/fleet/locate", br#"{"ip": "1.0.0.1"}"#.to_vec()).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((sc, r["geoip"].clone(), r["colo"].clone()), (StatusCode::OK, json!(false), Value::Null));
+        // with one
+        let mut geo = crate::geo::Geo::default();
+        let singapore = crate::geo::Place { latitude: 1.29, longitude: 103.85, accuracy_km: Some(5), city: Some("Singapore".into()), country: Some("SG".into()), continent: Some("AS".into()) };
+        geo.fixed_places.insert("1.0.0.1".parse().unwrap(), singapore);
+        geo.fixed.insert("8.8.8.8".parse().unwrap(), crate::geo::Location { country: Some("SE".into()), continent: Some("EU".into()), ..Default::default() });
+        let _ = st.edge.geo.set(Arc::new(geo));
+        let (sc, b) = call(&mut app, "POST", "/client/v4/fleet/locate", br#"{"ip": " 1.0.0.1 "}"#.to_vec()).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!(sc, StatusCode::OK, "{r}");
+        assert_eq!((r["colo"].clone(), r["continents"].clone(), r["dc_suggestion"].clone(), r["confidence"].clone()), (json!("SIN"), json!(["AS"]), json!(2), json!("medium")));
+        assert_eq!((r["city"].clone(), r["country"].clone(), r["airport"]["iata"].clone()), (json!("Singapore"), json!("SG"), json!("SIN")));
+        assert_eq!(r["used_by"], json!("sin1"), "the address of a configured node says so");
+        // a country alone: its main airport, with little confidence
+        let (_, b) = call(&mut app, "POST", "/client/v4/fleet/locate", br#"{"ip": "8.8.8.8"}"#.to_vec()).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((r["colo"].clone(), r["colo_source"].clone(), r["confidence"].clone(), r["latitude"].clone()), (json!("ARN"), json!("country"), json!("low"), Value::Null));
+        for bad in [&br#"{"ip": "10.0.0.1"}"#[..], br#"{"ip": "198.51.100.1"}"#, br#"{"ip": "127.0.0.1"}"#, br#"{"ip": "fe80::1"}"#, br#"{"ip": "100.64.1.1"}"#, br#"{"ip": "example.com"}"#, br#"{"ip": 1}"#, b"{}"] {
+            let (sc, _) = call(&mut app, "POST", "/client/v4/fleet/locate", bad.to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(bad));
+        }
+        let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/fleet/airports?code=NRT", vec![], vec![]).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An accelerate node keeps no configuration: it adds itself through a
+    /// peer with the fleet token, and learns its address from the peers.
+    #[tokio::test]
+    async fn an_accelerate_node_registers_through_a_peer() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-reg-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("peer")).unwrap();
+        std::fs::create_dir_all(dir.join("acc")).unwrap();
+        let peer = make_test_state(&dir.join("peer"), crate::sync::NodeRole::Peer);
+        peer.store.save_node(None, json!({ "name": "us", "ipv4": "198.51.100.1", "colo": "IAD" })).unwrap();
+        // the edge in front of the API names the connecting address; here, one stand-in for it
+        let app = router(peer.clone()).layer(axum::middleware::from_fn(|mut req: Request, next: Next| async move {
+            req.headers_mut().insert("x-forwarded-for", header::HeaderValue::from_static("192.0.2.55"));
+            next.run(req).await
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let acc = make_test_state(&dir.join("acc"), crate::sync::NodeRole::Accelerate);
+        let make_sync = |token: &str| {
+            crate::sync::PeerSync::new(
+                crate::sync::NodeRole::Accelerate,
+                vec![crate::edge::upstream::Target::from_url(&format!("http://{addr}")).unwrap()],
+                acc.edge.clone(),
+                acc.store.clone(),
+                acc.accounts.clone(),
+                acc.fleet.clone(),
+                acc.store.clock(),
+                token.to_string(),
+                vec![],
+                None,
+                acc.info.updater.clone(),
+                acc.info.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            )
+        };
+        let sync = make_sync("test-token");
+        // the peers' word on its address: only the family it asked over
+        assert_eq!(sync.echo_addresses().await, vec![("192.0.2.55".parse().unwrap(), "127.0.0.1".to_string())]);
+        assert!(make_sync("wrong-token").echo_addresses().await.is_empty(), "without the fleet token the peer says nothing");
+
+        let cfg = crate::detect::Config {
+            edge_ips: vec![],
+            node_name: None,
+            role: crate::sync::NodeRole::Accelerate,
+            auto_register: true,
+            metadata: crate::detect::cloud::METADATA_ADDR,
+        };
+        let det = crate::detect::Detection { ipv4: Some("1.0.0.1".parse().unwrap()), colo: Some("IAD".into()), confidence: Some("high".into()), continent: Some("NA".into()), ..Default::default() };
+        // what the accelerate node knows of the fleet: what it pulled from its peers
+        acc.store.save_node(None, json!({ "name": "us", "ipv4": "198.51.100.1", "colo": "IAD" })).unwrap();
+        let said = crate::detect::register::run_once(&cfg, &acc.store, &sync, &det).await;
+        assert!(said.is_some_and(|s| s.contains("iad2")));
+        let added = peer.store.list_nodes().into_iter().find(|n| n.name == "iad2").expect("written on the peer");
+        assert_eq!((added.role.as_str(), added.dc, added.awaiting_probe, added.auto_registered), ("accelerate", Some(2), true, true));
+        assert_eq!(added.ipv4, Some("1.0.0.1".parse().unwrap()));
+        assert!(!acc.store.list_nodes().iter().any(|n| n.name == "iad2"), "nothing written on the accelerate node itself");
+        // a fleet token the peer does not know: nothing written
+        let other = crate::detect::Detection { ipv4: Some("1.1.1.1".parse().unwrap()), ..det };
+        assert!(crate::detect::register::run_once(&cfg, &acc.store, &make_sync("wrong-token"), &other).await.is_none());
+        assert_eq!(peer.store.list_nodes().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn access_apps_are_the_zones_and_access_settings_the_administrators() {
+        use crate::edge::access::app::AccessApp;
+        let dir = std::env::temp_dir().join(format!("fucf-api-access-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        for (email, role) in [("admin@example.com", Role::Admin), ("alice@example.com", Role::Editor), ("bob@example.com", Role::Editor), ("viewer@example.com", Role::Viewer)] {
+            st.accounts.create_user(email, role, Some("strong-pass-123"), email, &Client::default()).unwrap();
+        }
+        let session = |email: &str| match st.accounts.login(email, "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let alice_zone = st.store.create_zone("example.com").unwrap().id;
+        let bob_zone = st.store.create_zone("example.org").unwrap().id;
+        give(&st, &alice_zone, "alice@example.com").await;
+        give(&st, &bob_zone, "bob@example.com").await;
+        let (alice, bob, admin, viewer) = (session("alice@example.com"), session("bob@example.com"), session("admin@example.com"), session("viewer@example.com"));
+        let mut ask = async |bearer: &str, method: &str, path: &str, body: Value| {
+            let body = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
+            let (sc, _, b) = call_raw(&mut app, method, &format!("/client/v4{path}"), vec![("authorization", bearer), ("content-type", "application/json")], body).await;
+            (sc, b)
+        };
+        let list = format!("/zones/{alice_zone}/access/apps");
+
+        // the zone's owner writes its applications
+        let (sc, b) = ask(&alice, "POST", &list, json!({ "name": "admin", "domain": "Example.COM.", "paths": ["/admin/", "/admin/./x/.."], "include": { "emails": ["Ann@Example.com"] } })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let a = json_of(&b)["result"].clone();
+        let id = a["id"].as_str().unwrap().to_string();
+        assert_eq!((a["domain"].clone(), a["paths"].clone(), a["decision"].clone(), a["session_duration"].clone(), a["enabled"].clone()), (json!("example.com"), json!(["/admin"]), json!("allow"), json!("24h"), json!(true)));
+        assert_eq!(a["include"]["emails"], json!(["ann@example.com"]));
+        for bad in [
+            json!({ "name": "x", "domain": "example.org", "include": { "everyone": true } }),
+            json!({ "name": "x", "domain": "*.*.example.com", "include": { "everyone": true } }),
+            json!({ "name": "x", "domain": "example.com", "paths": ["admin"], "include": { "everyone": true } }),
+            json!({ "name": "x", "domain": "example.com", "paths": ["/a?b"], "include": { "everyone": true } }),
+            json!({ "name": "x", "domain": "example.com", "paths": ["/a*"], "include": { "everyone": true } }),
+            json!({ "name": "x", "domain": "example.com", "decision": "maybe", "include": { "everyone": true } }),
+            json!({ "name": "x", "domain": "example.com" }),
+            json!({ "name": "x", "domain": "example.com", "include": { "emails": ["not-an-address"] } }),
+            json!({ "name": "x", "domain": "example.com", "include": { "everyone": true, "who": 1 } }),
+            json!({ "name": "x", "domain": "example.com", "include": { "everyone": true }, "session_duration": "721h" }),
+            json!({ "name": "x", "domain": "example.com", "include": { "everyone": true }, "session_duration": "soon" }),
+            json!({ "name": "x", "domain": "example.com", "include": { "everyone": true }, "groups_claim": "a b" }),
+            json!({ "name": "x", "domain": "example.com", "include": { "everyone": true }, "policy": "x" }),
+            json!({ "name": "", "domain": "example.com", "include": { "everyone": true } }),
+            // the same host and path as one there: which one decides would be a guess
+            json!({ "name": "twin", "domain": "example.com", "paths": ["/admin"], "decision": "deny" }),
+        ] {
+            let (sc, b) = ask(&alice, "POST", &list, bad.clone()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, b) = ask(&alice, "PATCH", &format!("{list}/{id}"), json!({ "session_duration": "720h", "exclude": { "email_domains": ["@Contractors.Example.com"] } })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["result"]["exclude"]["email_domains"], json!(["contractors.example.com"]));
+        assert_eq!(st.store.snapshot().zones["example.com"].access.len(), 1);
+        let (sc, b) = ask(&alice, "GET", &list, Value::Null).await;
+        assert_eq!((sc, json_of(&b)["result"].as_array().unwrap().len()), (StatusCode::OK, 1));
+
+        // another user: neither the zone nor its applications, under any id
+        for (method, path) in [("GET", list.clone()), ("POST", list.clone()), ("GET", format!("{list}/{id}")), ("PATCH", format!("{list}/{id}")), ("PUT", format!("{list}/{id}")), ("DELETE", format!("{list}/{id}"))] {
+            let (sc, _) = ask(&bob, method, &path, json!({ "name": "bob", "domain": "example.com", "include": { "everyone": true } })).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        for method in ["GET", "PATCH", "DELETE"] {
+            let (sc, _) = ask(&bob, method, &format!("/zones/{bob_zone}/access/apps/{id}"), json!({ "enabled": false })).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "an id of another zone in one's own: {method}");
+        }
+        let (sc, _) = ask(&bob, "POST", &format!("/zones/{bob_zone}/access/apps"), json!({ "name": "bob", "domain": "example.com", "include": { "everyone": true } })).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "a host of another zone");
+
+        // a viewer of the zone reads and does not write
+        give(&st, &alice_zone, "viewer@example.com").await;
+        assert_eq!(ask(&viewer, "GET", &list, Value::Null).await.0, StatusCode::OK);
+        for (method, path) in [("POST", list.clone()), ("PATCH", format!("{list}/{id}")), ("DELETE", format!("{list}/{id}"))] {
+            assert_eq!(ask(&viewer, method, &path, json!({ "enabled": false })).await.0, StatusCode::FORBIDDEN, "{method}");
+        }
+        give(&st, &alice_zone, "alice@example.com").await;
+
+        // the settings: administrators only, the client secret never shown
+        for bearer in [&alice, &bob, &viewer] {
+            for (method, path) in [("GET", "/access/settings"), ("PUT", "/access/settings"), ("PATCH", "/access/settings"), ("POST", "/access/settings/test"), ("GET", "/access/keys"), ("POST", "/access/keys/rotate")] {
+                let (sc, _) = ask(bearer, method, path, json!({ "issuer": "https://idp.example.com" })).await;
+                assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}");
+            }
+        }
+        assert!(st.store.access_settings().is_none());
+        let (sc, b) = ask(&admin, "PUT", "/access/settings", json!({ "issuer": "https://idp.example.com/", "client_id": "fucf", "client_secret": "s3cret-value" })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let s = json_of(&b)["result"].clone();
+        assert!(!String::from_utf8_lossy(&b).contains("s3cret-value"));
+        assert_eq!((s["issuer"].clone(), s["has_client_secret"].clone(), s["scopes"].clone()), (json!("https://idp.example.com"), json!(true), json!("")));
+        assert_eq!(s["effective"]["team_host"], json!("idp.example.com"), "the issuer's host by default");
+        assert_eq!(s["effective"]["redirect_uri"], json!("https://idp.example.com/cdn-cgi/access/callback"));
+        assert_eq!(s["effective"]["scopes"], json!("openid email profile"));
+        // a change that leaves the secret out keeps it; what GET answered may come back
+        let (sc, b) = ask(&admin, "PATCH", "/access/settings", json!({ "team_host": "Team.Example.com", "has_client_secret": true, "effective": {} })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(st.store.access_settings().unwrap().client_secret, "s3cret-value");
+        assert_eq!(st.store.access_settings().unwrap().team_host, "team.example.com");
+        let (sc, b) = ask(&admin, "GET", "/access/settings", Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(!String::from_utf8_lossy(&b).contains("s3cret-value"));
+        for bad in [
+            json!({ "issuer": "http://idp.example.com" }),
+            json!({ "issuer": "https://idp.example.com/?x=1" }),
+            json!({ "scopes": "email profile" }),
+            json!({ "client_id": "has space" }),
+            json!({ "team_host": "*.example.com" }),
+            json!({ "issuer": 5 }),
+            json!({ "secret": "x" }),
+        ] {
+            let (sc, b) = ask(&admin, "PATCH", "/access/settings", bad.clone()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+        }
+        assert_eq!(st.store.access_settings().unwrap().issuer, "https://idp.example.com", "a refused change changes nothing");
+
+        // the signing keys: made with the settings, ids only, rotated with a grace
+        let (sc, b) = ask(&admin, "GET", "/access/keys", Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
+        let keys = json_of(&b)["result"]["keys"].clone();
+        assert_eq!(keys.as_array().unwrap().len(), 1);
+        assert!(!String::from_utf8_lossy(&b).contains("pkcs8"));
+        let first = keys[0]["kid"].clone();
+        for bad in [json!({ "grace_seconds": 999_999_999 }), json!({ "grace": 5 })] {
+            assert_eq!(ask(&admin, "POST", "/access/keys/rotate", bad).await.0, StatusCode::BAD_REQUEST);
+        }
+        let (sc, b) = ask(&admin, "POST", "/access/keys/rotate", json!({ "grace_seconds": 600 })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let keys = json_of(&b)["result"]["keys"].clone();
+        assert_eq!((keys[0]["current"].clone(), keys[1]["kid"].clone(), keys[1]["current"].clone()), (json!(true), first, json!(false)));
+
+        // the test button reads the provider's discovery document
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let doc = json!({ "issuer": issuer, "authorization_endpoint": format!("{issuer}/authorize"), "token_endpoint": format!("{issuer}/token"), "jwks_uri": format!("{issuer}/jwks") });
+        let idp = Router::new().route("/.well-known/openid-configuration", get(move || async move { Json(doc) }));
+        tokio::spawn(async move { axum::serve(listener, idp).await.unwrap() });
+        let (sc, b) = ask(&admin, "POST", "/access/settings/test", json!({ "issuer": issuer })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let t = json_of(&b)["result"].clone();
+        assert_eq!((t["token_endpoint"].clone(), t["redirect_uri"].clone()), (json!(format!("{issuer}/token")), json!("https://team.example.com/cdn-cgi/access/callback")));
+        assert_eq!(st.store.access_settings().unwrap().issuer, "https://idp.example.com", "a test saves nothing");
+        let (sc, _) = ask(&admin, "POST", "/access/settings/test", json!({ "issuer": format!("{issuer}/elsewhere") })).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "no discovery there");
+
+        // tokens: their own permission, read is not write, one zone is not another
+        let mut token = async |group: &str, resource: String| {
+            let spec = json!({ "name": group, "policies": [{ "effect": "allow", "resources": { resource: "*" }, "permission_groups": [{ "name": group }] }] });
+            let (sc, b) = ask(&admin, "POST", "/user/tokens", spec).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap())
+        };
+        let zone_res = format!("com.cloudflare.api.account.zone.{alice_zone}");
+        let account_res = format!("com.cloudflare.api.account.{}", crate::tokens::account_id());
+        let apps_read = token("Access: Apps and Policies Read", zone_res.clone()).await;
+        let apps_write = token("Access: Apps and Policies Write", zone_res.clone()).await;
+        let dns = token("DNS Write", zone_res.clone()).await;
+        let org_read = token("Access: Organizations, Identity Providers, and Groups Read", account_res.clone()).await;
+        let org_write = token("Access: Organizations, Identity Providers, and Groups Write", account_res).await;
+        let new = json!({ "name": "billing", "domain": "example.com", "paths": ["/billing"], "include": { "everyone": true } });
+        assert_eq!(ask(&apps_read, "GET", &list, Value::Null).await.0, StatusCode::OK);
+        assert_eq!(ask(&apps_read, "POST", &list, new.clone()).await.0, StatusCode::FORBIDDEN);
+        for bearer in [&dns, &org_write] {
+            assert_eq!(ask(bearer, "GET", &list, Value::Null).await.0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(ask(&apps_write, "GET", &format!("/zones/{bob_zone}/access/apps"), Value::Null).await.0, StatusCode::FORBIDDEN, "another zone");
+        assert_eq!(ask(&apps_write, "GET", "/access/settings", Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&apps_write, "POST", &list, new).await.0, StatusCode::OK);
+        assert_eq!(ask(&org_read, "GET", "/access/settings", Value::Null).await.0, StatusCode::OK);
+        assert_eq!(ask(&org_read, "PATCH", "/access/settings", json!({ "client_id": "y" })).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&org_read, "POST", "/access/keys/rotate", Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&org_write, "PATCH", "/access/settings", json!({ "client_id": "y" })).await.0, StatusCode::OK);
+        assert_eq!(st.store.access_settings().unwrap().client_id, "y");
+
+        assert_eq!(ask(&alice, "DELETE", &format!("{list}/{id}"), Value::Null).await.0, StatusCode::OK);
+        let left: Vec<String> = st.store.items::<AccessApp>(&alice_zone).unwrap().into_iter().map(|a| a.name).collect();
+        assert_eq!(left, ["billing"]);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The vulnerability patches through the API: settings, rules with their
+    /// filters and hits, overrides, a fetch on request, the zone opt-out,
+    /// and who may do what.
+    #[tokio::test]
+    async fn vulnerability_patches_are_read_by_everybody_changed_by_administrators_and_hit_per_zone() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-vulnpatch-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let (editor_user, _) = st.accounts.create_user("edit@example.com", Role::Editor, Some("editor-pass-123"), "edit@example.com", &Client::default()).unwrap();
+        let editor = match st.accounts.login("edit@example.com", "editor-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let base = "/client/v4/vuln_patches";
+
+        // before any fetch: the defaults, no rules
+        let (sc, b) = call(&mut app, "GET", base, vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let got = json_of(&b)["result"].clone();
+        assert_eq!((got["enabled"].clone(), got["kev_action"].clone(), got["other_action"].clone(), got["probation_hours"].clone()), (json!(true), json!("block"), json!("log"), json!(24)));
+        assert_eq!(got["status"]["rules"], 0);
+
+        // a rule set as the fetching node stores it: a KEV rule out of probation, a non-KEV one
+        let rule = |template: &str, kev: bool| {
+            let c = crate::vulnpatch::nuclei::convert(crate::vulnpatch::feed::tests::fixture(template)).unwrap();
+            crate::vulnpatch::VulnRule {
+                id: c.id.clone(),
+                cve: c.cve,
+                description: c.name,
+                severity: c.severity,
+                kev,
+                kev_date: if kev { "2021-11-03".into() } else { String::new() },
+                confidence: c.confidence,
+                template: c.id,
+                source: format!("https://templates.example.com/{template}"),
+                added: 1_000_000,
+                fetched: 1_000_000,
+                signatures: c.signatures,
+            }
+        };
+        let set = crate::vulnpatch::VulnRuleSet { version: 1, rules: vec![rule("CVE-2021-41773.yaml", true), rule("CVE-2019-9082.yaml", false)], ..Default::default() };
+        st.store.put_vuln_rule_set_async(set).await.unwrap();
+
+        let (sc, b) = call(&mut app, "GET", &format!("{base}/rules"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let page = json_of(&b);
+        assert_eq!(page["result_info"]["total_count"], 2);
+        let apache = page["result"].as_array().unwrap().iter().find(|r| r["id"] == "CVE-2021-41773").unwrap().clone();
+        assert_eq!((apache["action"].clone(), apache["kev"].clone(), apache["on_probation"].clone()), (json!("block"), json!(true), json!(false)));
+        assert!(apache["signatures"][0]["path"].as_str().unwrap().contains("/etc/passwd"));
+        for (query, want) in [("kev=true", 1), ("kev=false", 1), ("action=block", 1), ("action=log", 1), ("action=disabled", 0), ("cve=2019", 1), ("search=apache", 1), ("hits=true", 0)] {
+            let (sc, b) = call(&mut app, "GET", &format!("{base}/rules?{query}"), vec![]).await;
+            assert_eq!((sc, json_of(&b)["result_info"]["total_count"].clone()), (StatusCode::OK, json!(want)), "{query}");
+        }
+        for query in ["kev=maybe", "action=allow", &format!("search={}", "a".repeat(201))] {
+            let (sc, _) = call(&mut app, "GET", &format!("{base}/rules?{query}"), vec![]).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{query}");
+        }
+        let (sc, _) = call(&mut app, "GET", &format!("{base}/rules/CVE-1999-0001"), vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        // the edge: two zones, one an editor's that opts out later
+        let mine = st.store.create_zone("example.com").unwrap().id;
+        let theirs = st.store.create_zone_owned("example.net", "full", editor_user["id"].as_str().map(str::to_string), false).unwrap().id;
+        // (the managed ruleset off: the patches apply whatever `waf` says, and only they are seen here)
+        for zone in [&mine, &theirs] {
+            st.store.update_setting_async(zone, "waf", json!("off")).await.unwrap();
+        }
+        let attack = crate::expr::ReqInfo { ip: Some("198.51.100.7".parse().unwrap()), method: "GET".into(), path: "/icons/.%2e/%2e%2e/etc/passwd".into(), ..Default::default() };
+        let check = |host: &str, ray: &str| {
+            let snap = st.store.snapshot();
+            let zone = snap.find_zone(host).unwrap();
+            let info = crate::expr::ReqInfo { host: host.into(), ..attack.clone() };
+            st.waf.check_patched(zone, &info, None, ray, snap.vuln_patches.as_deref())
+        };
+        assert_eq!(check("example.com", "ray1"), crate::edge::waf::Verdict::Block { rule_id: "CVE-2021-41773".into() });
+        let events = st.waf.events(&mine, 10);
+        assert_eq!((events[0].source.as_str(), events[0].rule_id.as_str(), events[0].action.as_str()), ("vuln_patch", "CVE-2021-41773", "block"));
+        assert!(events[0].description.contains("[KEV]"), "{}", events[0].description);
+        // hits: of the zones the caller may see
+        let (_, b) = call(&mut app, "GET", &format!("{base}/rules/CVE-2021-41773"), vec![]).await;
+        assert_eq!(json_of(&b)["result"]["hits"], 1);
+        let as_editor = || vec![("authorization", editor.as_str()), ("content-type", "application/json")];
+        let (sc, _, b) = call_raw(&mut app, "GET", &format!("{base}/rules/CVE-2021-41773"), as_editor(), vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"]["hits"].clone()), (StatusCode::OK, json!(0)), "the administrators' zone is not the editor's");
+        assert_eq!(check("example.net", "ray2"), crate::edge::waf::Verdict::Block { rule_id: "CVE-2021-41773".into() });
+        let (_, _, b) = call_raw(&mut app, "GET", &format!("{base}/rules?hits=true"), as_editor(), vec![]).await;
+        assert_eq!(json_of(&b)["result"][0]["hits"], 1);
+        // the zone opts out: nothing is checked there
+        let (sc, _, b) = call_raw(&mut app, "PATCH", &format!("/client/v4/zones/{theirs}/settings/vuln_patches"), as_editor(), br#"{"value": "off"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(check("example.net", "ray3"), crate::edge::waf::Verdict::Pass);
+        assert_eq!(st.waf.events(&theirs, 10).len(), 1, "no event either");
+        let (sc, _, _) = call_raw(&mut app, "PATCH", &format!("/client/v4/zones/{theirs}/settings/vuln_patches"), as_editor(), br#"{"value": "maybe"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+
+        // an editor reads but changes nothing
+        for (method, path, body) in [
+            ("PATCH", base.to_string(), json!({ "enabled": false })),
+            ("POST", format!("{base}/refresh"), json!({})),
+            ("PATCH", format!("{base}/rules/CVE-2021-41773"), json!({ "enabled": false })),
+        ] {
+            let (sc, _, _) = call_raw(&mut app, method, &path, as_editor(), body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        assert!(st.store.vuln_config().enabled && st.store.vuln_config().overrides.is_empty());
+
+        // overrides: off, then log at once, then back to the default
+        let rule_path = format!("{base}/rules/CVE-2021-41773");
+        let (sc, b) = call(&mut app, "PATCH", &rule_path, br#"{"enabled": false}"#.to_vec()).await;
+        assert_eq!((sc, json_of(&b)["result"]["action"].clone()), (StatusCode::OK, Value::Null));
+        assert_eq!(check("example.com", "ray4"), crate::edge::waf::Verdict::Pass, "a disabled rule is not evaluated");
+        let (_, b) = call(&mut app, "PATCH", &rule_path, br#"{"enabled": true, "action": "log"}"#.to_vec()).await;
+        assert_eq!(json_of(&b)["result"]["action"], "log");
+        assert_eq!(check("example.com", "ray5"), crate::edge::waf::Verdict::Pass);
+        assert_eq!(st.waf.events(&mine, 10)[0].action, "log");
+        let (_, b) = call(&mut app, "PATCH", &rule_path, br#"{"action": "default"}"#.to_vec()).await;
+        assert_eq!((json_of(&b)["result"]["action"].clone(), json_of(&b)["result"]["override"].clone()), (json!("block"), Value::Null));
+        for bad_body in [&br#"{"action": "allow"}"#[..], br#"{"enabled": "no"}"#, br#"{"colour": 1}"#, b"[1]", b"not json"] {
+            let (sc, _) = call(&mut app, "PATCH", &rule_path, bad_body.to_vec()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(bad_body));
+        }
+        let (sc, _) = call(&mut app, "PATCH", &format!("{base}/rules/CVE-1999-0001"), br#"{"enabled": false}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND, "only rules that exist get an override");
+
+        // settings, refused ones changing nothing
+        let (sc, b) = call(&mut app, "PATCH", base, br#"{"probation_hours": 0, "interval_hours": 12}"#.to_vec()).await;
+        assert_eq!((sc, json_of(&b)["result"]["interval_hours"].clone()), (StatusCode::OK, json!(12)));
+        for bad_body in [
+            json!({ "kev_urls": ["http://kev.example.com/kev.json"] }),
+            json!({ "index_url": "https://user:pw@example.com/cves.json" }),
+            json!({ "templates_url": "https://example.com/no-slash" }),
+            json!({ "interval_hours": 0 }),
+            json!({ "max_rules": 1_000_000 }),
+            json!({ "unknown": true }),
+        ] {
+            let (sc, _) = call(&mut app, "PATCH", base, bad_body.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad_body}");
+        }
+        assert_eq!(st.store.vuln_config().interval_hours, 12);
+
+        // a fetch on request: marked for the fetching node; refused while switched off
+        let (sc, b) = call(&mut app, "POST", &format!("{base}/refresh"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(st.store.vuln_config().refresh_requested > 0);
+        assert!(crate::vulnpatch::feed::due(&st.store.vuln_config(), &crate::vulnpatch::VulnRuleSet { status: crate::vulnpatch::FeedStatus { last_attempt: 1, last_success: 1, ..Default::default() }, ..Default::default() }, 2));
+        let (_, b) = call(&mut app, "GET", &format!("{base}/status"), vec![]).await;
+        assert_eq!(json_of(&b)["result"]["rules"], 2);
+        call(&mut app, "PATCH", base, br#"{"enabled": false}"#.to_vec()).await;
+        let (sc, _) = call(&mut app, "POST", &format!("{base}/refresh"), vec![]).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        assert!(st.store.snapshot().vuln_patches.is_none(), "switched off for the account: nothing is evaluated");
+        assert_eq!(check("example.com", "ray6"), crate::edge::waf::Verdict::Pass);
+
+        // tokens: Account WAF Read reads, Write is needed to change
+        let token_with = |group: &str| {
+            json!({
+                "name": group,
+                "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" }, "permission_groups": [{ "name": group }] }],
+            })
+        };
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let admin = match st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let mut bearer = HashMap::new();
+        for group in ["Firewall Services Write", "Account WAF Read", "Account WAF Write"] {
+            let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/user/tokens", vec![("authorization", admin.as_str()), ("content-type", "application/json")], token_with(group).to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            bearer.insert(group, format!("Bearer {}", json_of(&b)["result"]["value"].as_str().unwrap()));
+        }
+        for (group, method, path, want) in [
+            ("Firewall Services Write", "GET", format!("{base}/rules"), StatusCode::FORBIDDEN),
+            ("Account WAF Read", "GET", format!("{base}/rules"), StatusCode::OK),
+            ("Account WAF Read", "PATCH", base.to_string(), StatusCode::FORBIDDEN),
+            ("Account WAF Write", "PATCH", base.to_string(), StatusCode::OK),
+        ] {
+            let (sc, _, b) = call_raw(&mut app, method, &path, vec![("authorization", bearer[group].as_str()), ("content-type", "application/json")], br#"{"enabled": true}"#.to_vec()).await;
+            assert_eq!(sc, want, "{group} {method} {path}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, _, _) = call_raw(&mut app, "GET", base, vec![("authorization", "Bearer fucf_forged_token")], vec![]).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

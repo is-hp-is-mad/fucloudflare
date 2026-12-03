@@ -246,6 +246,9 @@ pub struct Settings {
     /// Web Analytics (crate::edge::webanalytics), `on` / `off`: the edge's
     /// own beacon script in the zone's HTML pages, its views counted per day.
     pub web_analytics: String,
+    /// The vulnerability patches (crate::vulnpatch) for this zone:
+    /// `default` follows the account's setting, `off` opts the zone out.
+    pub vuln_patches: String,
 }
 
 impl Default for Settings {
@@ -300,6 +303,7 @@ impl Default for Settings {
             ai_bots_scope: "all".into(),
             is_robots_txt_managed: false,
             web_analytics: "off".into(),
+            vuln_patches: "default".into(),
         }
     }
 }
@@ -357,6 +361,7 @@ impl Settings {
         one_of("ai_bots_protection", &self.ai_bots_protection, &crate::edge::aibots::PROTECTION)?;
         one_of("ai_bots_scope", &self.ai_bots_scope, &crate::edge::aibots::SCOPES)?;
         one_of("web_analytics", &self.web_analytics, &crate::edge::webanalytics::VALUES)?;
+        one_of("vuln_patches", &self.vuln_patches, &crate::vulnpatch::ZONE_VALUES)?;
         Ok(())
     }
 }
@@ -526,7 +531,7 @@ pub struct OriginRule {
 
 impl Item for OriginRule {
     item_boilerplate!(origin_rules);
-    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
+    fn validate(&mut self, zone: &Zone, d: &Data) -> Result<(), StoreError> {
         check_expr(&self.expression, d)?;
         for (what, field) in
             [("host_header", &mut self.host_header), ("sni", &mut self.sni), ("origin_host", &mut self.origin_host)]
@@ -548,6 +553,13 @@ impl Item for OriginRule {
         }
         if self.origin_port == Some(0) {
             return invalid("origin_port must be between 1 and 65535");
+        }
+        // origins inside the fleet and on private networks are the administrators' (crate::tenancy)
+        if zone.restricted_origins && self.origin_node.is_some() {
+            return invalid("this zone belongs to a user who is not an administrator: origin_node (an origin inside the fleet) is for zones of administrators");
+        }
+        if zone.restricted_origins && self.origin_host.as_deref().is_some_and(crate::store::is_internal_address) {
+            return invalid("this zone belongs to a user who is not an administrator: origin_host cannot be a loopback, private or reserved address");
         }
         let any = self.host_header.is_some()
             || self.sni.is_some()
@@ -784,6 +796,10 @@ impl Item for SpectrumApp {
             });
             if !ok {
                 return invalid(format!("origin '{o}' must look like '{scheme}://host:port'"));
+            }
+            let host = parts.map(|(h, _)| h.trim_start_matches('[').trim_end_matches(']')).unwrap_or_default();
+            if zone.restricted_origins && crate::store::is_internal_address(host) {
+                return invalid(format!("this zone belongs to a user who is not an administrator: origin '{o}' cannot be a loopback, private or reserved address"));
             }
         }
         one_of("proxy_protocol", &self.proxy_protocol, &["off", "v1"])?;
@@ -1258,6 +1274,15 @@ pub struct EdgeNode {
     /// (exact or `*.domain` wildcard; empty = never returned in DNS / 403 on edge).
     #[serde(default)]
     pub accel_hosts: Vec<String>,
+    /// The node added itself to the fleet (`--auto-register`, see
+    /// crate::detect): its empty addresses may be filled from what it detects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_registered: bool,
+    /// Not handed out in DNS answers until the health probes of a node have
+    /// seen it up; set on a node that added itself, cleared by the first
+    /// node whose probes see it up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_probe: bool,
     #[serde(default)]
     pub created_on: String,
     #[serde(default)]
@@ -1359,6 +1384,17 @@ impl EdgeNode {
         self.accel_hosts = normalized_accel;
         Ok(())
     }
+}
+
+/// Where a node is, as visitors are told (trace, error pages): `(COLO, dc)`.
+/// Without a configured colo, the name without its trailing digits; without
+/// a configured dc, those digits (1 when there are none): `us2` -> `("US", 2)`.
+pub fn colo_and_dc(node: &str, configured_colo: Option<&str>, configured_dc: Option<u32>) -> (String, u32) {
+    let trimmed = node.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = &node[trimmed.len()..];
+    let colo = configured_colo.unwrap_or(if trimmed.is_empty() { node } else { trimmed }).to_ascii_uppercase();
+    let dc = configured_dc.unwrap_or_else(|| digits.parse::<u32>().ok().filter(|&n| n >= 1).unwrap_or(1));
+    (colo, dc)
 }
 
 /// Returns true if `host` matches any entry in `allowlist` (exact, `*.domain`, or `*`).

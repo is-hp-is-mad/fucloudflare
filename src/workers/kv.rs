@@ -417,6 +417,74 @@ impl KvStore {
         Ok(())
     }
 
+    /// How many entries of a namespace have not expired.
+    pub fn live_count(&self, ns_id: &str) -> Result<usize, String> {
+        let now = now_secs();
+        let idx = self.index.lock().unwrap();
+        if !idx.namespaces.contains_key(ns_id) {
+            return Err(format!("KV namespace '{ns_id}' not found"));
+        }
+        Ok(idx.entries.get(ns_id).map_or(0, |m| m.values().filter(|e| !e.expiration.is_some_and(|exp| exp <= now)).count()))
+    }
+
+    /// Make the namespace `to` hold what `from` holds: every entry of `to`
+    /// is deleted, then every entry of `from` that has not expired is put
+    /// there with its value, expiration and metadata. Each change is
+    /// stamped like a single put or delete, so it replicates the same way;
+    /// the index is written once. `from` is only read. The number of
+    /// entries copied.
+    pub fn copy_namespace(&self, from: &str, to: &str) -> Result<usize, String> {
+        if self.read_only.load(Ordering::Relaxed) {
+            return Err("read-only accelerate node".into());
+        }
+        if from == to {
+            return Err("a namespace cannot be copied into itself".into());
+        }
+        let _w = self.write_lock.lock().unwrap();
+        let mut idx = self.index.lock().unwrap().clone();
+        for id in [from, to] {
+            if !idx.namespaces.contains_key(id) {
+                return Err(format!("KV namespace '{id}' not found"));
+            }
+        }
+        let now = now_secs();
+        let source: Vec<KvEntryMeta> = idx
+            .entries
+            .get(from)
+            .map(|m| m.values().filter(|e| !e.expiration.is_some_and(|exp| exp <= now)).cloned().collect())
+            .unwrap_or_default();
+        let mut copied: Vec<(KvEntryMeta, Bytes)> = Vec::with_capacity(source.len());
+        for e in source {
+            // an entry whose value is gone is not there for a reader either
+            if let Some(bytes) = self.read_blob(from, &e.key)? {
+                copied.push((e, bytes));
+            }
+        }
+        let old_keys: Vec<String> = idx.entries.get(to).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        for key in &old_keys {
+            idx.entries.get_mut(to).and_then(|m| m.remove(key));
+            let tomb = self.stamp(&mut idx, true);
+            idx.entry_tombstones.entry(to.to_string()).or_default().insert(key.clone(), tomb);
+        }
+        for (e, bytes) in &copied {
+            self.write_blob(to, &e.key, bytes)?;
+            let sync = self.stamp(&mut idx, false);
+            if let Some(tombs) = idx.entry_tombstones.get_mut(to) {
+                tombs.remove(&e.key);
+            }
+            idx.entries.entry(to.to_string()).or_default().insert(
+                e.key.clone(),
+                KvEntryMeta { key: e.key.clone(), expiration: e.expiration, metadata: e.metadata.clone(), sync },
+            );
+        }
+        self.save_index_snapshot(&idx)?;
+        *self.index.lock().unwrap() = idx;
+        for key in old_keys.iter().filter(|k| !copied.iter().any(|(e, _)| &e.key == *k)) {
+            self.remove_blob(to, key);
+        }
+        Ok(copied.len())
+    }
+
     pub fn list(
         &self,
         ns_id: &str,
@@ -835,6 +903,60 @@ mod tests {
         assert!(accel.create_namespace("ro").is_err());
         assert!(accel.merge_delta(&a.export_since(0, None).unwrap(), &clk_b).unwrap());
         assert_eq!(accel.get_with_metadata(&ns.id, "user:2").unwrap().unwrap().0.as_ref(), b"bob");
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn a_namespace_is_copied_with_expiration_and_metadata_and_the_copy_replicates() {
+        let dir_a = std::env::temp_dir().join(format!("fucf-kv-ca-{}", uuid::Uuid::new_v4().simple()));
+        let dir_b = std::env::temp_dir().join(format!("fucf-kv-cb-{}", uuid::Uuid::new_v4().simple()));
+        let clk_b = Arc::new(HlcClock::default());
+        let a = KvStore::open(dir_a.clone(), Arc::new(HlcClock::default()), "au".into()).unwrap();
+        let b = KvStore::open(dir_b.clone(), clk_b.clone(), "eu".into()).unwrap();
+        let from = a.create_namespace("old").unwrap().id;
+        let to = a.create_namespace("new").unwrap().id;
+        let later = now_secs() + 3600;
+        a.put(&from, "session:1", b"{\"u\":1}", Some(later), None, Some(json!({ "ip": "192.0.2.1" }))).unwrap();
+        a.put(&from, "plain", &[0u8, 255, 7], None, None, None).unwrap();
+        a.put(&from, "gone", b"old", Some(1), None, None).unwrap();
+        a.put(&to, "stale", b"x", None, None, None).unwrap();
+        a.put(&to, "plain", b"replaced", None, None, None).unwrap();
+        // the peer has the target's old entries
+        let d0 = a.export_since(0, None).unwrap();
+        assert!(b.merge_delta(&d0, &clk_b).unwrap());
+        assert_eq!(a.live_count(&from).unwrap(), 2, "the expired entry does not count");
+
+        assert_eq!(a.copy_namespace(&from, &to).unwrap(), 2);
+        let listed = a.list(&to, None, None, None).unwrap();
+        let keys: Vec<(String, Option<u64>, Option<Value>)> = listed["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| (k["name"].as_str().unwrap().to_string(), k["expiration"].as_u64(), k.get("metadata").cloned().filter(|m| !m.is_null())))
+            .collect();
+        assert_eq!(keys, vec![("plain".to_string(), None, None), ("session:1".to_string(), Some(later), Some(json!({ "ip": "192.0.2.1" })))]);
+        assert_eq!(a.get_with_metadata(&to, "plain").unwrap().unwrap().0.as_ref(), &[0u8, 255, 7]);
+        assert!(a.get_with_metadata(&to, "stale").unwrap().is_none(), "what the target held is gone");
+        assert!(a.get_with_metadata(&to, "gone").unwrap().is_none(), "expired entries are not copied");
+        assert_eq!(a.live_count(&from).unwrap(), 2, "the source is only read");
+        assert_eq!(a.get_with_metadata(&from, "plain").unwrap().unwrap().0.as_ref(), &[0u8, 255, 7]);
+
+        // the copy reaches the peer as ordinary puts and deletes
+        let d1 = a.export_since(d0.to_rev, Some(&d0.epoch)).unwrap();
+        assert!(!d1.full_resync);
+        assert!(b.merge_delta(&d1, &clk_b).unwrap());
+        assert_eq!(b.get_with_metadata(&to, "session:1").unwrap().unwrap(), (Bytes::from_static(b"{\"u\":1}"), Some(json!({ "ip": "192.0.2.1" }))));
+        assert!(b.get_with_metadata(&to, "stale").unwrap().is_none());
+        assert_eq!(b.live_count(&to).unwrap(), 2);
+
+        // refusals
+        assert!(a.copy_namespace(&from, &from).is_err());
+        assert!(a.copy_namespace(&from, "0123456789abcdef0123456789abcdef").unwrap_err().contains("not found"));
+        assert!(a.live_count("0123456789abcdef0123456789abcdef").is_err());
+        let accel = KvStore::open_ephemeral(Arc::new(HlcClock::default()), "jp".into());
+        assert!(accel.copy_namespace(&from, &to).is_err());
 
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);

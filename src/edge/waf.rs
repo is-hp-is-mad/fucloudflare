@@ -25,7 +25,8 @@ pub struct Event {
     pub ray_id: String,
     pub occurred_at: String,
     pub zone_id: String,
-    /// `firewall`, `api_shield`, `ai_bots`, `ratelimit`, `managed` or `security_level`.
+    /// `firewall`, `api_shield`, `ai_bots`, `ratelimit`, `managed`,
+    /// `vuln_patch` (crate::vulnpatch; the rule id is the CVE) or `security_level`.
     pub source: String,
     pub rule_id: String,
     pub description: String,
@@ -249,6 +250,21 @@ impl Waf {
         // events of other nodes arrive in batches: order by time, not by arrival
         out.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at));
         out.into_iter().take(limit).cloned().collect()
+    }
+
+    /// How often each rule of `source` hit in the events kept here for
+    /// `zones`, by rule id: the count and when it last hit.
+    pub fn rule_hits(&self, source: &str, zones: &[String]) -> HashMap<String, (u64, String)> {
+        let journal = self.journal.lock().unwrap();
+        let mut out: HashMap<String, (u64, String)> = HashMap::new();
+        for e in journal.events.iter().filter(|e| e.source == source && zones.contains(&e.zone_id)) {
+            let entry = out.entry(e.rule_id.clone()).or_default();
+            entry.0 += 1;
+            if e.occurred_at > entry.1 {
+                entry.1 = e.occurred_at.clone();
+            }
+        }
+        out
     }
 
     /// Start keeping an outbox of what is logged, for [`Waf::take_outbox`].
@@ -559,8 +575,16 @@ impl Waf {
         Some(secs.max(1))
     }
 
-    /// Run all security phases for one request.
+    /// Run all security phases for one request, without the vulnerability
+    /// patches (see [`Waf::check_patched`]).
     pub fn check(&self, zone: &ZoneSnap, info: &ReqInfo, body: Option<&[u8]>, ray: &str) -> Verdict {
+        self.check_patched(zone, info, body, ray, None)
+    }
+
+    /// Run all security phases for one request; `patches` are the
+    /// vulnerability patches of the account (crate::vulnpatch), applied in
+    /// the managed-rules step unless the zone opts out.
+    pub fn check_patched(&self, zone: &ZoneSnap, info: &ReqInfo, body: Option<&[u8]>, ray: &str, patches: Option<&crate::vulnpatch::matcher::Compiled>) -> Verdict {
         // 1. custom firewall rules
         for (rule, expr) in &zone.firewall {
             if !expr.matches(info) {
@@ -644,7 +668,18 @@ impl Waf {
             }
         }
 
-        // 4. managed ruleset
+        // 4a. the vulnerability patches: signatures of published exploits,
+        // each with its own action (crate::vulnpatch), unless the zone opts out
+        if let Some(patches) = patches.filter(|_| zone.zone.settings.vuln_patches != "off") {
+            for hit in patches.check(info, body, unix_now()) {
+                self.log(zone, info, ray, "vuln_patch", (hit.cve.as_str(), hit.description.as_str()), hit.action);
+                if hit.action == "block" {
+                    return Verdict::Block { rule_id: hit.cve };
+                }
+            }
+        }
+
+        // 4b. managed ruleset
         let mode = zone.zone.settings.waf.as_str();
         if mode != "off" {
             if let Some(hit) = managed_match(info, body) {

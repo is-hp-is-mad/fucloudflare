@@ -709,11 +709,12 @@ impl AnalyticsEngine {
         if !(starts_with_keyword(start, "SELECT") || starts_with_keyword(start, "WITH")) {
             return Err(refused("only a SELECT (or WITH ... SELECT) or SHOW TABLES is answered here"));
         }
-        let conn = open_reader(&b.path).map_err(QueryError::Refused)?;
+        let mut conn = open_reader(&b.path).map_err(QueryError::Refused)?;
         let tables: HashSet<String> = dataset_tables(&conn).map_err(QueryError::Refused)?.into_iter().collect();
-        lock_down(&conn, tables, cte_names(sql));
+        // without the lock or the clock, the query is not run
+        lock_down(&mut conn, tables, cte_names(sql)).map_err(|e| QueryError::Refused(sql_err(e)))?;
         let deadline = Instant::now() + time;
-        conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
+        conn.progress_handler(1000, Some(move || Instant::now() >= deadline)).map_err(|e| QueryError::Refused(sql_err(e)))?;
         let timed_out = |e: rusqlite::Error| match e {
             rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::OperationInterrupted => QueryError::TimedOut,
             e => QueryError::Refused(sql_err(e)),
@@ -795,7 +796,7 @@ fn open_reader(path: &Path) -> Result<Connection, String> {
 /// that touch nothing outside the query. SQLite names no database for a
 /// read of no column (`count(*)`) or of a CTE, so `main` or none is taken;
 /// a temporary table cannot be there, since nothing may be created.
-fn lock_down(conn: &Connection, tables: HashSet<String>, ctes: HashSet<String>) {
+fn lock_down(conn: &mut Connection, tables: HashSet<String>, ctes: HashSet<String>) -> rusqlite::Result<()> {
     conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
         use rusqlite::hooks::{AuthAction, Authorization};
         let main_or_none = matches!(ctx.database_name, None | Some("main"));
@@ -813,7 +814,7 @@ fn lock_down(conn: &Connection, tables: HashSet<String>, ctes: HashSet<String>) 
             }
             _ => Authorization::Deny,
         }
-    }));
+    }))
 }
 
 /// The names a query gives its own common table expressions (and its

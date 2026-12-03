@@ -123,6 +123,9 @@ pub fn request_cacheable(method: &Method, headers: &HeaderMap) -> bool {
     (method == Method::GET || method == Method::HEAD)
         && !headers.contains_key(header::AUTHORIZATION)
         && !headers.contains_key(header::UPGRADE)
+        // a signed-in Access visitor (crate::edge::access, which alone sets it):
+        // what they get may be theirs alone, and is kept from every other visitor
+        && !headers.contains_key("cf-access-jwt-assertion")
 }
 
 /// What a `Range` header asks for, of an object of `len` bytes.

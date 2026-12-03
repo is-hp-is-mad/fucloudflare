@@ -343,16 +343,17 @@ pub async fn publish_limits(store: Arc<Store>, fleet: Arc<Fleet>, limits: Arc<Li
 }
 
 /// The name of the node this process runs on: the one given on the command
-/// line, else the configured edge node that owns one of our addresses.
+/// line, else the configured edge node that owns one of our addresses
+/// (`--edge-ip`, else the public addresses this process detected, see
+/// crate::detect).
 pub fn self_name(store: &Store, edge_ips: &[IpAddr], explicit: Option<&str>) -> String {
     if let Some(name) = explicit.map(str::trim).filter(|n| !n.is_empty()) {
         return name.to_ascii_lowercase();
     }
-    let owns = |n: &crate::items::EdgeNode| {
-        n.ipv4.is_some_and(|a| edge_ips.contains(&IpAddr::V4(a))) || n.ipv6.is_some_and(|a| edge_ips.contains(&IpAddr::V6(a)))
-    };
-    match store.list_nodes().into_iter().find(owns) {
-        Some(node) => node.name,
+    let nodes = store.list_nodes();
+    let detected = if edge_ips.is_empty() { crate::detect::own_ips() } else { Vec::new() };
+    match crate::detect::register::find_own(&nodes, None, edge_ips, &detected) {
+        Some(node) => node.name.clone(),
         None => "local".into(),
     }
 }

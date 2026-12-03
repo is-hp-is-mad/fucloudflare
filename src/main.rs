@@ -3,7 +3,9 @@ mod alerts;
 mod api;
 mod auth;
 mod backup;
+mod catalogue;
 mod custom_hostnames;
+mod detect;
 mod dkim;
 mod dns;
 mod edge;
@@ -22,6 +24,7 @@ mod limits;
 mod lists;
 mod log;
 mod mail;
+mod mcp;
 mod node;
 mod oauth;
 mod origin_ca;
@@ -35,6 +38,8 @@ mod site_acme;
 mod sync;
 mod tenancy;
 mod tokens;
+mod tunnel;
+mod vulnpatch;
 mod workers;
 
 use anyhow::Context;
@@ -417,6 +422,14 @@ struct Args {
     /// instead of their origin. Without any, proxied records resolve to the origin.
     #[arg(long = "edge-ip", env = "FUCF_EDGE_IPS", value_delimiter = ',')]
     edge_ips: Vec<IpAddr>,
+
+    /// Add this node to the fleet when no node record matches it (by
+    /// --node-name, --edge-ip or the public address it detects), and fill
+    /// in the empty colo of its own record. Only with --peers, and never as
+    /// the first node of a fleet; a node it adds stays out of DNS answers
+    /// until the health probes have seen it up.
+    #[arg(long, env = "FUCF_AUTO_REGISTER", default_value_t = true, action = clap::ArgAction::Set)]
+    auto_register: bool,
 }
 
 /// Tools that go with the server.
@@ -441,6 +454,62 @@ enum Command {
         #[arg(long)]
         insecure: bool,
     },
+    /// Bridge an MCP client that speaks stdio to a panel's MCP endpoint:
+    /// JSON-RPC lines from stdin are POSTed to URL, the answers written to
+    /// stdout. The API token is read from FUCF_MCP_TOKEN (never a flag, so it
+    /// stays out of process lists).
+    Mcp {
+        /// The MCP endpoint, such as https://panel.example.com/client/v4/mcp.
+        #[arg(long)]
+        url: String,
+    },
+    /// A tunnel client: reach services of this network through the edge.
+    Tunnel {
+        #[command(subcommand)]
+        action: TunnelCommand,
+    },
+}
+
+/// `fucf tunnel ...`.
+#[derive(clap::Subcommand)]
+enum TunnelCommand {
+    /// Connect to the edge and answer its requests until stopped. Nothing
+    /// of a node runs (no store, DNS or listeners).
+    Run {
+        /// The tunnel's token, as the panel or the API showed it.
+        #[arg(long, env = "FUCF_TUNNEL_TOKEN", hide_env_values = true)]
+        token: String,
+        /// The service (`http://host:port` or `https://host:port`) that takes
+        /// every request no ingress rule of the edge takes.
+        #[arg(long)]
+        url: Option<String>,
+        /// Connect to these edge addresses (`ip`, `ip:port`, `[ip6]:port`)
+        /// instead of the token's host name and the nodes the edge names.
+        #[arg(long, value_delimiter = ',')]
+        edge: Vec<String>,
+        /// How many connections to keep, each to another node (1 to 8).
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
+        edge_connections: u8,
+        /// The port of edge addresses that name none.
+        #[arg(long, default_value_t = 443)]
+        edge_port: u16,
+    },
+}
+
+/// `fucf tunnel run`.
+async fn tunnel_run(action: &TunnelCommand) -> anyhow::Result<()> {
+    let TunnelCommand::Run { token, url, edge, edge_connections, edge_port } = action;
+    let token = tunnel::Token::decode(token).context("--token: not a tunnel token (copy it again from the panel, or rotate it)")?;
+    tracing::info!(tunnel = %token.tunnel, host = %token.host, "tunnel client starting");
+    tunnel::client::run(tunnel::client::Options {
+        token,
+        url: url.clone(),
+        edges: edge.clone(),
+        connections: usize::from(*edge_connections),
+        port: *edge_port,
+        tls: None,
+    })
+    .await
 }
 
 /// One request over HTTP/3, the way a browser would make it.
@@ -509,7 +578,7 @@ fn run_command(command: &Command) -> anyhow::Result<()> {
             let signature = release::sign(&read_key(key_file)?, &sha256).map_err(anyhow::Error::msg)?;
             println!("sha256={sha256}\nsignature={signature}");
         }
-        Command::H3Get { .. } => unreachable!("handled by main"),
+        Command::H3Get { .. } | Command::Mcp { .. } | Command::Tunnel { .. } => unreachable!("handled by main"),
     }
     Ok(())
 }
@@ -536,10 +605,15 @@ fn load_token(args: &Args, accel: bool) -> anyhow::Result<String> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _log_guard = log::init_stdout();
     let args = Args::parse();
+    // stdout is the MCP client's: nothing may be logged to it
+    if let Some(Command::Mcp { url }) = &args.command {
+        return mcp::bridge(url).await;
+    }
+    let _log_guard = log::init_stdout();
     match &args.command {
         Some(Command::H3Get { url, connect, insecure }) => return h3_get(url, connect.as_deref(), *insecure).await,
+        Some(Command::Tunnel { action }) => return tunnel_run(action).await,
         Some(command) => return run_command(command),
         None => {}
     }
@@ -609,6 +683,10 @@ async fn main() -> anyhow::Result<()> {
         .filter(|t| !t.host.parse::<IpAddr>().is_ok_and(|ip| args.edge_ips.contains(&ip)) || panel_host.as_deref().is_some_and(|h| t.sni != *h))
         .collect();
 
+    // a node told neither its name nor its addresses finds its record by the addresses it can detect
+    if args.edge_ips.is_empty() && args.node_name.is_none() {
+        detect::early_addresses(detect::cloud::METADATA_ADDR).await;
+    }
     let fleet_self = fleet::self_name(&store, &args.edge_ips, args.node_name.as_deref());
     let sync_node_id = sync::resolve_sync_node_id(if accel { None } else { Some(args.data_dir.as_path()) }, &fleet_self);
     store.set_sync_node_id(sync_node_id.clone());
@@ -948,6 +1026,7 @@ async fn main() -> anyhow::Result<()> {
     }
     tokio::spawn(gfw::run(gfw.clone(), geo.clone(), node_limits.clone(), args.edge_ips.clone()));
     let health = Arc::new(geo::Health::default());
+    edge.tunnels.set_health(health.clone());
     // Probing with a name of ours gets the check through an SNI-routing proxy.
     tokio::spawn(geo::health_checker(store.clone(), health.clone(), cname_base.clone()));
     let flat = Arc::new(dns::resolver::Flattener::default());
@@ -1026,6 +1105,12 @@ async fn main() -> anyhow::Result<()> {
             let _ = edge.panel_origin.set(origin);
         }
     }
+    // tunnels (crate::tunnel): relays and presence between the nodes are
+    // signed with a key derived from the fleet's token, and go to the
+    // other nodes' addresses at this node's HTTPS port
+    edge.tunnels.set_secret(&token);
+    edge.tunnels.set_port(args.https_listen.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(443));
+    tokio::spawn(edge.clone().announce_tunnels());
     let fleet = Arc::new(fleet::Fleet::default());
     // what the nodes report is taken here and kept for the peers: every peer has the whole fleet's
     let reports = {
@@ -1041,6 +1126,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let releases = Arc::new(release::Releases::new(updater.clone(), !accel));
     let listeners = dns_listeners.iter().map(|a| format!("dns {a} (udp+tcp)")).chain(edge_listeners.iter().map(|a| format!("edge {a} (tcp)"))).collect();
+    let detected = Arc::new(detect::Detected::default());
     let info = Arc::new(node::NodeInfo {
         started: std::time::Instant::now(),
         started_at: store::now(),
@@ -1050,6 +1136,7 @@ async fn main() -> anyhow::Result<()> {
         gfw: gfw.clone(),
         updater: updater.clone(),
         front: edge.front.get().cloned(),
+        detected: detected.clone(),
     });
     if !accel {
         tokio::spawn(fleet::publish_limits(store.clone(), fleet.clone(), node_limits.clone(), gfw.clone()));
@@ -1092,9 +1179,21 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    // where this node is, for the fleet page; and with --auto-register, its own record
+    let detect_cfg = detect::Config {
+        edge_ips: args.edge_ips.clone(),
+        node_name: args.node_name.clone(),
+        role,
+        auto_register: args.auto_register,
+        metadata: detect::cloud::METADATA_ADDR,
+    };
+    tokio::spawn(detect::run(detect_cfg, detected, store.clone(), geo.clone(), sync.clone()));
     if !accel {
         workers::cron::spawn_scheduler(edge.clone(), store.clone(), fleet.clone(), fleet_self.clone());
         workers::workflows::spawn(edge.clone(), fleet.clone(), fleet_self.clone());
+        // the vulnerability patches' feeds, fetched by the leader among the peers
+        let fetcher: Arc<dyn vulnpatch::feed::Fetcher> = Arc::new(vulnpatch::feed::HttpFetcher { edge: edge.clone() });
+        vulnpatch::feed::spawn(store.clone(), fleet.clone(), fetcher, fleet_self.clone());
     }
     if !accel && args.acme_directory != "off" {
         let account = args.data_dir.join("acme_account.json");
@@ -1166,7 +1265,7 @@ async fn main() -> anyhow::Result<()> {
     // every node checks the origins itself: what it can reach is what it sends requests to
     tokio::spawn(edge::origins::run(edge.clone()));
     let edge_at_stop = edge.clone();
-    let app = api::router(Arc::new(api::ApiState {
+    let state = Arc::new(api::ApiState {
         store,
         token,
         cache,
@@ -1191,7 +1290,24 @@ async fn main() -> anyhow::Result<()> {
         sync,
         providers: vec![kv_store.clone(), d1_store.clone()],
         edge,
-    }));
+    });
+    // whether a zone may have private origins follows its owner's role
+    // (store::Zone::restricted_origins): at the start, when the accounts
+    // change (here or by sync), and every few minutes
+    {
+        let (state, mut changed) = (state.clone(), accounts.subscribe());
+        tokio::spawn(async move {
+            loop {
+                api::restrict_origins(&state).await;
+                tokio::select! {
+                    r = changed.changed() => if r.is_err() { return },
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        });
+    }
+    let app = api::router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;

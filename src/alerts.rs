@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The events a channel can ask for, in the order they are listed.
-pub const EVENTS: [&str; 7] = ["node_offline", "sync_lagging", "certificate_failing", "traffic_limit", "under_attack", "origin_errors", "new_script"];
+pub const EVENTS: [&str; 8] = ["node_offline", "sync_lagging", "certificate_failing", "traffic_limit", "under_attack", "origin_errors", "new_script", "vuln_patch_kev"];
 
 /// How often the fleet is looked at.
 const CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -62,6 +62,10 @@ const MAX_TEXT: usize = 4000;
 pub const MASK: &str = "***";
 /// New scripts named in one alert (the rest are counted).
 const NEW_SCRIPTS_LISTED: usize = 5;
+/// The window in which hits of vulnerability patches of KEV CVEs are counted.
+const VULN_WINDOW: u64 = 3600;
+/// CVEs named in one alert (the rest are counted).
+const VULN_CVES_LISTED: usize = 5;
 
 fn yes() -> bool {
     true
@@ -301,6 +305,10 @@ pub struct Observed {
     /// time within the last hour, newest first, with when (see
     /// crate::edge::pageshield::new_scripts).
     pub new_scripts: BTreeMap<String, Vec<(String, u64)>>,
+    /// Per zone: the CVEs in CISA's KEV catalogue whose vulnerability
+    /// patches (crate::vulnpatch) hit within [`VULN_WINDOW`], with the
+    /// time of the newest hit of each, newest first.
+    pub vuln_hits: BTreeMap<String, Vec<(String, u64)>>,
 }
 
 /// An alert that fires.
@@ -455,6 +463,21 @@ pub fn evaluate(prev: &AlertState, seen: &Observed, now: u64, started: u64) -> (
         add(firing("new_script", zone, zone.clone(), &level, format!("{zone} 的页面一小时内加载了 {n} 个新脚本 · pages of {zone} loaded {n} new scripts within the hour: {}{more}", shown.join(", "))));
     }
 
+    for (zone, cves) in &seen.vuln_hits {
+        let Some(newest) = cves.iter().map(|(_, at)| *at).max() else { continue };
+        // the hour of the newest hit: told at most once an hour per zone, like new scripts
+        let level = crate::store::rfc3339((newest - newest % 3600) as i64);
+        let shown: Vec<&str> = cves.iter().take(VULN_CVES_LISTED).map(|(cve, _)| cve.as_str()).collect();
+        let more = if cves.len() > shown.len() { format!(" (+{})", cves.len() - shown.len()) } else { String::new() };
+        add(firing(
+            "vuln_patch_kev",
+            zone,
+            zone.clone(),
+            &level,
+            format!("{zone} 一小时内有已知被利用漏洞（KEV）的攻击请求 · {zone} saw requests exploiting known exploited vulnerabilities within the hour: {}{more}", shown.join(", ")),
+        ));
+    }
+
     let mut notices = Vec::new();
     for (key, f) in found {
         let alert = match prev.active.get(&key) {
@@ -545,6 +568,21 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// The CVEs in the KEV catalogue whose vulnerability patches hit within
+/// [`VULN_WINDOW`] before `now` (logged or blocked, on probation or not),
+/// each with its newest hit, newest first.
+fn vuln_kev_hits(events: &[crate::edge::waf::Event], now: u64) -> Vec<(String, u64)> {
+    let mut newest: BTreeMap<String, u64> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.source == "vuln_patch" && e.description.contains("[KEV]")) {
+        let Some(at) = secs(&e.occurred_at).filter(|at| at.saturating_add(VULN_WINDOW) >= now && *at <= now.saturating_add(60)) else { continue };
+        let slot = newest.entry(e.rule_id.clone()).or_default();
+        *slot = (*slot).max(at);
+    }
+    let mut out: Vec<(String, u64)> = newest.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
 /// Gather what the checks look at: the fleet as this node knows it (`me`
 /// is this node, never checked against itself), the certificate packs and
 /// zone settings in the store, and the security events.
@@ -583,6 +621,10 @@ pub fn observe(store: &Store, fleet: &Fleet, waf: &Waf, me: &str, now: u64) -> O
             .count();
         if errors > 0 {
             seen.origin_errors.insert(zone.name.clone(), errors);
+        }
+        let kev = vuln_kev_hits(&waf.events(&zone.id, usize::MAX), now);
+        if !kev.is_empty() {
+            seen.vuln_hits.insert(zone.name.clone(), kev);
         }
     }
     seen
@@ -910,6 +952,47 @@ mod tests {
         assert_eq!(told(&got[0]), vec![("origin_errors example.com".to_string(), "resolved", false)]);
         // and a count below the threshold does not start it again
         assert!(rounds(&mut state, &errors(1), [NOW + 120], STARTED)[0].is_empty());
+    }
+
+    #[test]
+    fn hits_of_kev_vulnerability_patches_fire_once_an_hour_per_zone() {
+        let hour = NOW - NOW % 3600;
+        let event = |at: u64, rule: &str, description: &str| crate::edge::waf::Event {
+            ray_id: "r".into(),
+            occurred_at: crate::store::rfc3339(at as i64),
+            zone_id: "z".into(),
+            source: "vuln_patch".into(),
+            rule_id: rule.into(),
+            description: description.into(),
+            action: "block".into(),
+            client_ip: "198.51.100.7".into(),
+            country: String::new(),
+            node: String::new(),
+            host: "example.com".into(),
+            method: "GET".into(),
+            uri: "/".into(),
+            user_agent: String::new(),
+            asn: 0,
+            threat: 0,
+        };
+        let events = vec![
+            event(hour + 10, "CVE-2021-41773", "CVE-2021-41773: Apache [KEV]"),
+            event(hour + 20, "CVE-2021-41773", "CVE-2021-41773: Apache [KEV] (probation)"),
+            event(hour + 15, "CVE-2019-9082", "CVE-2019-9082: ThinkPHP"),
+            event(hour - 7200, "CVE-2017-5638", "CVE-2017-5638: Struts [KEV]"),
+        ];
+        let hits = vuln_kev_hits(&events, hour + 30);
+        assert_eq!(hits, vec![("CVE-2021-41773".to_string(), hour + 20)], "KEV only, within the window, newest hit");
+        let mut state = AlertState::default();
+        let seen = |hits: Vec<(String, u64)>| Observed { vuln_hits: [("example.com".to_string(), hits)].into(), ..Observed::default() };
+        let got = rounds(&mut state, &seen(hits.clone()), [hour + 40], STARTED);
+        assert_eq!(told(&got[0]), vec![("vuln_patch_kev example.com".to_string(), "firing", false)]);
+        assert!(state.active["vuln_patch_kev:example.com"].message.contains("CVE-2021-41773"));
+        assert!(rounds(&mut state, &seen(hits), [hour + 70], STARTED)[0].is_empty(), "the same hour: told once");
+        let got = rounds(&mut state, &Observed::default(), [hour + 7300], STARTED);
+        assert_eq!(told(&got[0]), vec![("vuln_patch_kev example.com".to_string(), "resolved", false)]);
+        let mut c = webhook("https://hooks.example.com/x", &["vuln_patch_kev"]);
+        assert!(c.validate(None).is_ok());
     }
 
     #[test]

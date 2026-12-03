@@ -1,0 +1,728 @@
+//! Fetching the feeds and turning them into a [`VulnRuleSet`].
+//!
+//! Both feeds are untrusted input. Every download is capped in size and
+//! time, goes only to `https://` URLs on public addresses (checked after
+//! DNS resolution) and follows no redirect; the KEV catalogue and the
+//! index are read with serde into fixed shapes, the templates with the
+//! bounded reader of [`super::yaml`]; the number of rules, signatures and
+//! fragments, and their lengths, are capped ([`super::nuclei`]). When a
+//! fetch fails, the last good rules are kept: a failing feed never empties
+//! the set.
+//!
+//! Templates are not fetched again on every run: a rule is kept as it is
+//! for [`REFETCH_SECS`] after its template was read, and a template that
+//! could not be turned into a signature is not looked at again for as
+//! long. So a run after the first one fetches the catalogue, the index and
+//! the few templates that are new.
+
+use super::{nuclei, valid_rule_id, FeedStatus, VulnConfig, VulnRule, VulnRuleSet};
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The largest KEV catalogue read (the real one is about 1.5 MiB).
+pub const MAX_KEV_BYTES: usize = 16 << 20;
+/// The largest template index read (the real one is a few MiB).
+pub const MAX_INDEX_BYTES: usize = 32 << 20;
+/// The largest template read.
+pub const MAX_TEMPLATE_BYTES: usize = super::yaml::MAX_BYTES;
+/// Entries of the catalogue or the index beyond this are ignored.
+const MAX_ENTRIES: usize = 200_000;
+/// How long one download may take.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a whole run may take; past it, the last good set is kept.
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Templates downloaded at the same time.
+const PARALLEL: usize = 8;
+/// Templates downloaded in one run at most (the rest wait for the next).
+pub const MAX_FETCHES_PER_RUN: usize = 1500;
+/// A template read this long ago is read again (it may have been improved).
+pub const REFETCH_SECS: u64 = 7 * 86400;
+/// Reasons of skipped templates and errors kept in the status.
+const MAX_REASONS: usize = 50;
+const MAX_ERRORS: usize = 20;
+/// After a failed run, the next one comes this soon (or at the interval, if sooner).
+const RETRY_SECS: u64 = 3600;
+
+/// What the KEV catalogue says of one CVE.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KevEntry {
+    /// `YYYY-MM-DD`: when CISA listed it.
+    pub date_added: String,
+}
+
+#[derive(Deserialize)]
+struct KevFile {
+    #[serde(default)]
+    vulnerabilities: Vec<KevItem>,
+}
+
+#[derive(Deserialize)]
+struct KevItem {
+    #[serde(default, rename = "cveID")]
+    cve_id: String,
+    #[serde(default, rename = "dateAdded")]
+    date_added: String,
+}
+
+/// A plain date `YYYY-MM-DD` (anything else is dropped).
+fn plain_date(s: &str) -> String {
+    let b = s.as_bytes();
+    let ok = b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
+    if ok {
+        s.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// The CVEs of CISA's Known Exploited Vulnerabilities catalogue (JSON).
+pub fn parse_kev(bytes: &[u8]) -> Result<BTreeMap<String, KevEntry>, String> {
+    if bytes.len() > MAX_KEV_BYTES {
+        return Err(format!("the KEV catalogue is larger than {MAX_KEV_BYTES} bytes"));
+    }
+    let file: KevFile = serde_json::from_slice(bytes).map_err(|e| format!("the KEV catalogue is not the expected JSON: {e}"))?;
+    let mut out = BTreeMap::new();
+    for item in file.vulnerabilities.into_iter().take(MAX_ENTRIES) {
+        let cve = item.cve_id.trim().to_ascii_uppercase();
+        if nuclei::is_cve(&cve) {
+            out.insert(cve, KevEntry { date_added: plain_date(item.date_added.trim()) });
+        }
+    }
+    if out.is_empty() {
+        return Err("the KEV catalogue lists no CVE".into());
+    }
+    Ok(out)
+}
+
+/// One template the index lists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexEntry {
+    pub id: String,
+    /// Relative to the templates' base URL: `http/cves/2021/CVE-2021-41773.yaml`.
+    pub file_path: String,
+    /// Lowercase, as the index has it.
+    pub severity: String,
+}
+
+#[derive(Deserialize)]
+struct IndexLine {
+    #[serde(default, rename = "ID")]
+    id: String,
+    #[serde(default, rename = "Info")]
+    info: IndexInfo,
+    #[serde(default)]
+    file_path: String,
+}
+
+#[derive(Deserialize, Default)]
+struct IndexInfo {
+    #[serde(default, rename = "Severity")]
+    severity: String,
+}
+
+/// A template path the index may name: relative, plain characters, under
+/// `http/`, a `.yaml` file, no `..`.
+pub fn valid_template_path(p: &str) -> bool {
+    p.len() <= 200
+        && p.starts_with("http/")
+        && p.ends_with(".yaml")
+        && !p.contains("..")
+        && !p.contains("//")
+        && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+}
+
+/// The index of nuclei's CVE templates: one JSON object per line. Lines
+/// that are not what is expected (or name an odd path) are skipped.
+pub fn parse_index(bytes: &[u8]) -> Result<Vec<IndexEntry>, String> {
+    if bytes.len() > MAX_INDEX_BYTES {
+        return Err(format!("the template index is larger than {MAX_INDEX_BYTES} bytes"));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| "the template index is not UTF-8".to_string())?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()).take(MAX_ENTRIES) {
+        let Ok(l) = serde_json::from_str::<IndexLine>(line) else { continue };
+        let id = l.id.trim().to_string();
+        if !valid_rule_id(&id) || !valid_template_path(&l.file_path) || !seen.insert(id.clone()) {
+            continue;
+        }
+        let severity = l.info.severity.trim().to_ascii_lowercase().chars().take(16).collect();
+        out.push(IndexEntry { id, file_path: l.file_path, severity });
+    }
+    if out.is_empty() {
+        return Err("the template index lists no usable template".into());
+    }
+    Ok(out)
+}
+
+/// Downloads a URL, at most `max` bytes. Behind a trait so that the tests
+/// can hand out fixtures instead of the network.
+pub trait Fetcher: Send + Sync {
+    fn get<'a>(&'a self, url: &'a str, max: usize) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
+}
+
+/// Downloads through the edge's own upstream client: `https://` only,
+/// never to a private, loopback or link-local address (checked after the
+/// name is resolved), no redirects, [`FETCH_TIMEOUT`] per download.
+pub struct HttpFetcher {
+    pub edge: Arc<crate::edge::Edge>,
+}
+
+impl Fetcher for HttpFetcher {
+    fn get<'a>(&'a self, url: &'a str, max: usize) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            use http_body_util::BodyExt;
+            super::check_url("feed URL", url).map_err(|e| format!("{e:?}"))?;
+            let mut target = crate::edge::upstream::Target::from_url(url)?;
+            target.block_private_ips = true;
+            let uri: hyper::Uri = url.parse().map_err(|_| "invalid URL".to_string())?;
+            let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+            let req = hyper::Request::builder()
+                .method(hyper::Method::GET)
+                .uri(path)
+                .header("user-agent", concat!("fucf/", env!("CARGO_PKG_VERSION"), " (vulnerability patches)"))
+                .header("accept", "application/json, text/plain, */*")
+                .body(crate::edge::full(bytes::Bytes::new()))
+                .map_err(|e| e.to_string())?;
+            let exchange = async {
+                let resp = self.edge.upstream.send(&target, req).await.map_err(|e| format!("{e:?}"))?;
+                let status = resp.status();
+                if status != hyper::StatusCode::OK {
+                    return Err(format!("HTTP {status}"));
+                }
+                let declared = resp.headers().get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+                if declared.is_some_and(|n| n > max as u64) {
+                    return Err(format!("larger than {max} bytes"));
+                }
+                let body = http_body_util::Limited::new(resp.into_body(), max).collect().await.map_err(|_| format!("larger than {max} bytes, or cut off"))?;
+                Ok(body.to_bytes().to_vec())
+            };
+            tokio::time::timeout(FETCH_TIMEOUT, exchange).await.map_err(|_| "timed out".to_string())?
+        })
+    }
+}
+
+fn push_capped(list: &mut Vec<String>, cap: usize, line: String) {
+    if list.len() < cap {
+        list.push(line.chars().take(300).collect());
+    }
+}
+
+/// Fetch the first catalogue that answers.
+async fn fetch_kev(cfg: &VulnConfig, fetcher: &dyn Fetcher, errors: &mut Vec<String>) -> Option<BTreeMap<String, KevEntry>> {
+    for url in &cfg.kev_urls {
+        match fetcher.get(url, MAX_KEV_BYTES).await.and_then(|b| parse_kev(&b)) {
+            Ok(kev) => return Some(kev),
+            Err(e) => push_capped(errors, MAX_ERRORS, format!("KEV catalogue {url}: {e}")),
+        }
+    }
+    None
+}
+
+fn severity_rank(s: &str) -> u8 {
+    match s {
+        "critical" => 0,
+        "high" => 1,
+        "medium" => 2,
+        "low" => 3,
+        _ => 4,
+    }
+}
+
+/// What a rule set is made of, for telling whether a run changed it.
+fn rules_key(rules: &[VulnRule]) -> Vec<(&str, bool, &str, &str, &str, &[super::Signature])> {
+    rules.iter().map(|r| (r.id.as_str(), r.kev, r.kev_date.as_str(), r.confidence.as_str(), r.description.as_str(), r.signatures.as_slice())).collect()
+}
+
+/// One run: the set that follows `old`, with the status of the run. On a
+/// failure of the catalogue or the index, the old rules stay as they are
+/// (only the status changes).
+pub async fn refresh(cfg: &VulnConfig, old: &VulnRuleSet, fetcher: Arc<dyn Fetcher>, now: u64, node: &str) -> VulnRuleSet {
+    let run = refresh_inner(cfg, old, fetcher.clone(), now, node);
+    match tokio::time::timeout(RUN_TIMEOUT, run).await {
+        Ok(set) => set,
+        Err(_) => {
+            let mut set = old.clone();
+            set.status.last_attempt = now;
+            set.status.node = node.to_string();
+            set.status.errors = vec![format!("the run took longer than {} minutes; the last good rules are kept", RUN_TIMEOUT.as_secs() / 60)];
+            set
+        }
+    }
+}
+
+async fn refresh_inner(cfg: &VulnConfig, old: &VulnRuleSet, fetcher: Arc<dyn Fetcher>, now: u64, node: &str) -> VulnRuleSet {
+    let mut status = FeedStatus { last_attempt: now, last_success: old.status.last_success, node: node.to_string(), ..Default::default() };
+    let keep_old = |mut status: FeedStatus| {
+        let mut set = old.clone();
+        status.index_entries = status.index_entries.max(old.status.index_entries);
+        set.status = status;
+        set
+    };
+
+    let Some(kev) = fetch_kev(cfg, fetcher.as_ref(), &mut status.errors).await else {
+        push_capped(&mut status.errors, MAX_ERRORS, "no KEV catalogue could be read; the last good rules are kept".into());
+        return keep_old(status);
+    };
+    status.kev_entries = kev.len() as u32;
+    let index = match fetcher.get(&cfg.index_url, MAX_INDEX_BYTES).await.and_then(|b| parse_index(&b)) {
+        Ok(index) => index,
+        Err(e) => {
+            push_capped(&mut status.errors, MAX_ERRORS, format!("template index {}: {e}; the last good rules are kept", cfg.index_url));
+            return keep_old(status);
+        }
+    };
+    // an index that shrank to less than half is more likely broken than real
+    if old.status.index_entries >= 100 && (index.len() as u32) < old.status.index_entries / 2 {
+        push_capped(
+            &mut status.errors,
+            MAX_ERRORS,
+            format!("the template index lists {} templates, last time {}: the last good rules are kept", index.len(), old.status.index_entries),
+        );
+        return keep_old(status);
+    }
+    status.index_entries = index.len() as u32;
+
+    // the templates wanted: those of KEV CVEs first (newest listing first), then by severity
+    let mut wanted: Vec<&IndexEntry> = index.iter().filter(|e| cfg.include_non_kev || kev.contains_key(&e.id.to_ascii_uppercase())).collect();
+    let kev_date = |e: &IndexEntry| kev.get(&e.id.to_ascii_uppercase()).map(|k| k.date_added.clone());
+    wanted.sort_by(|a, b| {
+        let (ka, kb) = (kev_date(a), kev_date(b));
+        (ka.is_none(), std::cmp::Reverse(ka), severity_rank(&a.severity), &a.id).cmp(&(kb.is_none(), std::cmp::Reverse(kb), severity_rank(&b.severity), &b.id))
+    });
+    wanted.truncate(cfg.max_rules as usize);
+    status.templates_wanted = wanted.len() as u32;
+
+    let old_rules: HashMap<&str, &VulnRule> = old.rules.iter().map(|r| (r.template.as_str(), r)).collect();
+    let mut skipped_cache: BTreeMap<String, u64> = old.skipped_templates.iter().filter(|(_, at)| now.saturating_sub(**at) < REFETCH_SECS).map(|(k, v)| (k.clone(), *v)).collect();
+    let fresh = |at: u64| now.saturating_sub(at) < REFETCH_SECS;
+    let mut to_fetch: Vec<&IndexEntry> = Vec::new();
+    for e in &wanted {
+        let cached = old_rules.get(e.id.as_str()).is_some_and(|r| fresh(r.fetched));
+        if !cached && !skipped_cache.contains_key(&e.id) {
+            to_fetch.push(e);
+        }
+    }
+    to_fetch.truncate(MAX_FETCHES_PER_RUN);
+
+    // download the templates, a few at a time
+    let mut fetched: HashMap<String, Result<String, String>> = HashMap::new();
+    for chunk in to_fetch.chunks(PARALLEL) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for e in chunk {
+            let (f, url, id) = (fetcher.clone(), format!("{}{}", cfg.templates_url, e.file_path), e.id.clone());
+            tasks.spawn(async move {
+                let got = f.get(&url, MAX_TEMPLATE_BYTES).await.and_then(|b| String::from_utf8(b).map_err(|_| "not UTF-8".to_string()));
+                (id, got)
+            });
+        }
+        while let Some(done) = tasks.join_next().await {
+            if let Ok((id, got)) = done {
+                fetched.insert(id, got);
+            }
+        }
+    }
+
+    let mut rules = Vec::new();
+    for e in &wanted {
+        let kev_entry = kev.get(&e.id.to_ascii_uppercase());
+        let source = format!("{}{}", cfg.templates_url, e.file_path);
+        let previous = old_rules.get(e.id.as_str()).copied();
+        let rule = match fetched.remove(&e.id) {
+            Some(Ok(text)) => {
+                status.templates_fetched += 1;
+                match nuclei::convert(&text) {
+                    Ok(c) if c.id == e.id => {
+                        status.templates_converted += 1;
+                        skipped_cache.remove(&e.id);
+                        Some(VulnRule {
+                            id: c.id.clone(),
+                            cve: c.cve,
+                            description: c.name,
+                            severity: if c.severity.is_empty() { e.severity.clone() } else { c.severity },
+                            kev: false,
+                            kev_date: String::new(),
+                            confidence: c.confidence,
+                            template: c.id,
+                            source,
+                            // a rule that was there keeps its probation start
+                            added: previous.map_or(now, |p| p.added),
+                            fetched: now,
+                            signatures: c.signatures,
+                        })
+                    }
+                    Ok(c) => {
+                        push_capped(&mut status.skipped, MAX_REASONS, format!("{}: the template's id is {}", e.id, c.id));
+                        skipped_cache.insert(e.id.clone(), now);
+                        None
+                    }
+                    Err(why) => {
+                        push_capped(&mut status.skipped, MAX_REASONS, format!("{}: {why}", e.id));
+                        skipped_cache.insert(e.id.clone(), now);
+                        None
+                    }
+                }
+            }
+            Some(Err(why)) => {
+                push_capped(&mut status.errors, MAX_ERRORS, format!("template {}: {why}", e.id));
+                // a template that cannot be fetched now keeps its last rule
+                previous.cloned()
+            }
+            None => previous.cloned(),
+        };
+        if let Some(mut rule) = rule {
+            rule.kev = kev_entry.is_some();
+            rule.kev_date = kev_entry.map(|k| k.date_added.clone()).unwrap_or_default();
+            rules.push(rule);
+        }
+    }
+    // skipped: this time or in an earlier run, and not looked at again yet
+    status.templates_skipped = wanted.iter().filter(|e| skipped_cache.contains_key(&e.id)).count() as u32;
+    status.last_success = now;
+    // keep the skip cache bounded
+    while skipped_cache.len() > 20_000 {
+        let oldest = skipped_cache.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => skipped_cache.remove(&k),
+            None => break,
+        };
+    }
+
+    let changed = rules_key(&rules) != rules_key(&old.rules);
+    VulnRuleSet {
+        id: super::SET_ID.into(),
+        version: if changed { old.version + 1 } else { old.version },
+        updated_on: if changed || old.updated_on.is_empty() { crate::store::rfc3339(now as i64) } else { old.updated_on.clone() },
+        rules,
+        status,
+        skipped_templates: skipped_cache,
+        sync: old.sync.clone(),
+    }
+}
+
+/// Whether a run is due: the patches are on, and the interval passed since
+/// the last attempt (an hour after a failed one), or somebody asked for one.
+pub fn due(cfg: &VulnConfig, set: &VulnRuleSet, now: u64) -> bool {
+    if !cfg.enabled {
+        return false;
+    }
+    let last = set.status.last_attempt;
+    if last == 0 || cfg.refresh_requested > last {
+        return true;
+    }
+    let mut every = u64::from(cfg.interval_hours) * 3600;
+    if set.status.last_success < last {
+        every = every.min(RETRY_SECS);
+    }
+    now >= last.saturating_add(every) || now + 300 < last
+}
+
+/// Whether this node fetches: a peer that writes (not a replica or an
+/// accelerate node), and the deterministic leader among the online peers
+/// (the same choice as for the ACME lease and the Workers cron triggers).
+pub fn fetches_here(me: &str, online_peers: &[String], read_only: bool) -> bool {
+    !read_only && !me.is_empty() && crate::sync::acme_lease::preferred_leader(me, online_peers) == me
+}
+
+/// The background job: every minute, the leader checks whether a run is
+/// due, runs it and stores the result (replicated to every node).
+pub fn spawn(store: Arc<crate::store::Store>, fleet: Arc<crate::fleet::Fleet>, fetcher: Arc<dyn Fetcher>, me: String) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if !fetches_here(&me, &fleet.online_peers(), store.is_read_only()) {
+                continue;
+            }
+            let (cfg, set) = (store.vuln_config(), store.vuln_rule_set());
+            let now = crate::edge::stats::now_secs();
+            if !due(&cfg, &set, now) {
+                continue;
+            }
+            let new = refresh(&cfg, &set, fetcher.clone(), now, &me).await;
+            let (version, rules, errors) = (new.version, new.rules.len(), new.status.errors.len());
+            match store.put_vuln_rule_set_async(new).await {
+                Ok(()) => tracing::info!("vulnerability patches: version {version}, {rules} rules, {errors} errors"),
+                Err(e) => tracing::warn!("vulnerability patches: could not store the rule set: {e:?}"),
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Real templates of ProjectDiscovery's nuclei-templates (MIT licence,
+    /// see fixtures/NOTICE), and a few written for the tests in the same
+    /// shape (the ones that must be skipped).
+    pub const FIXTURE_TEMPLATES: [&str; 17] = [
+        "CVE-2014-6271.yaml",
+        "CVE-2017-5638.yaml",
+        "CVE-2017-9841.yaml",
+        "CVE-2018-13379.yaml",
+        "CVE-2018-7600.yaml",
+        "CVE-2019-11510.yaml",
+        "CVE-2019-9082.yaml",
+        "CVE-2020-25213.yaml",
+        "CVE-2020-5902.yaml",
+        "CVE-2021-21972.yaml",
+        "CVE-2021-41773.yaml",
+        "CVE-2021-44228.yaml",
+        "CVE-2022-1388.yaml",
+        "CVE-2022-22965.yaml",
+        "CVE-2023-22515.yaml",
+        "CVE-2023-23752.yaml",
+        "CVE-2024-21887.yaml",
+    ];
+
+    pub fn fixture(name: &str) -> &'static str {
+        match name {
+            "CVE-2014-6271.yaml" => include_str!("fixtures/CVE-2014-6271.yaml"),
+            "CVE-2017-5638.yaml" => include_str!("fixtures/CVE-2017-5638.yaml"),
+            "CVE-2017-9841.yaml" => include_str!("fixtures/CVE-2017-9841.yaml"),
+            "CVE-2018-13379.yaml" => include_str!("fixtures/CVE-2018-13379.yaml"),
+            "CVE-2018-7600.yaml" => include_str!("fixtures/CVE-2018-7600.yaml"),
+            "CVE-2019-11510.yaml" => include_str!("fixtures/CVE-2019-11510.yaml"),
+            "CVE-2019-9082.yaml" => include_str!("fixtures/CVE-2019-9082.yaml"),
+            "CVE-2020-25213.yaml" => include_str!("fixtures/CVE-2020-25213.yaml"),
+            "CVE-2020-5902.yaml" => include_str!("fixtures/CVE-2020-5902.yaml"),
+            "CVE-2021-21972.yaml" => include_str!("fixtures/CVE-2021-21972.yaml"),
+            "CVE-2021-41773.yaml" => include_str!("fixtures/CVE-2021-41773.yaml"),
+            "CVE-2021-44228.yaml" => include_str!("fixtures/CVE-2021-44228.yaml"),
+            "CVE-2022-1388.yaml" => include_str!("fixtures/CVE-2022-1388.yaml"),
+            "CVE-2022-22965.yaml" => include_str!("fixtures/CVE-2022-22965.yaml"),
+            "CVE-2023-22515.yaml" => include_str!("fixtures/CVE-2023-22515.yaml"),
+            "CVE-2023-23752.yaml" => include_str!("fixtures/CVE-2023-23752.yaml"),
+            "CVE-2024-21887.yaml" => include_str!("fixtures/CVE-2024-21887.yaml"),
+            "version-check.yaml" => include_str!("fixtures/version-check.yaml"),
+            "generic-login.yaml" => include_str!("fixtures/generic-login.yaml"),
+            "root-response-only.yaml" => include_str!("fixtures/root-response-only.yaml"),
+            "kev.json" => include_str!("fixtures/kev.json"),
+            "cves.json" => include_str!("fixtures/cves.json"),
+            other => panic!("no fixture {other}"),
+        }
+    }
+
+    const KEV_URL: &str = "https://kev.example.com/kev.json";
+    const INDEX_URL: &str = "https://templates.example.com/cves.json";
+    const BASE: &str = "https://templates.example.com/";
+
+    /// Answers from a map of URL to body (or error); counts what was asked.
+    #[derive(Default)]
+    pub struct FakeFetcher {
+        pub answers: Mutex<HashMap<String, Result<Vec<u8>, String>>>,
+        pub asked: Mutex<Vec<String>>,
+    }
+
+    impl FakeFetcher {
+        fn with_fixtures() -> FakeFetcher {
+            let f = FakeFetcher::default();
+            f.set(KEV_URL, Ok(fixture("kev.json").as_bytes().to_vec()));
+            f.set(INDEX_URL, Ok(fixture("cves.json").as_bytes().to_vec()));
+            for name in FIXTURE_TEMPLATES {
+                let year = &name[4..8];
+                f.set(&format!("{BASE}http/cves/{year}/{name}"), Ok(fixture(name).as_bytes().to_vec()));
+            }
+            f
+        }
+
+        fn set(&self, url: &str, answer: Result<Vec<u8>, String>) {
+            self.answers.lock().unwrap().insert(url.to_string(), answer);
+        }
+
+        fn asked_for(&self, part: &str) -> usize {
+            self.asked.lock().unwrap().iter().filter(|u| u.contains(part)).count()
+        }
+    }
+
+    impl Fetcher for FakeFetcher {
+        fn get<'a>(&'a self, url: &'a str, max: usize) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>> {
+            Box::pin(async move {
+                self.asked.lock().unwrap().push(url.to_string());
+                let answer = self.answers.lock().unwrap().get(url).cloned().unwrap_or_else(|| Err("HTTP 404 Not Found".into()))?;
+                if answer.len() > max {
+                    return Err(format!("larger than {max} bytes"));
+                }
+                Ok(answer)
+            })
+        }
+    }
+
+    fn cfg() -> VulnConfig {
+        VulnConfig { kev_urls: vec![KEV_URL.into()], index_url: INDEX_URL.into(), templates_url: BASE.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn the_kev_catalogue_is_read_defensively() {
+        let kev = parse_kev(fixture("kev.json").as_bytes()).unwrap();
+        assert_eq!(kev["CVE-2021-41773"].date_added, "2021-11-03");
+        assert!(kev.len() >= 15, "{}", kev.len());
+        assert!(parse_kev(b"not json").is_err());
+        assert!(parse_kev(br#"{"vulnerabilities": []}"#).is_err());
+        assert!(parse_kev(br#"{"vulnerabilities": [{"cveID": "<script>", "dateAdded": "x"}]}"#).is_err());
+        let odd = parse_kev(br#"{"vulnerabilities": [{"cveID": " cve-2020-1234 ", "dateAdded": "2020-01-01T00:00:00Z"}, {"cveID": 5}]}"#);
+        assert!(odd.is_err(), "a field of the wrong type fails the whole catalogue: {odd:?}");
+        let k = parse_kev(br#"{"vulnerabilities": [{"cveID": " cve-2020-1234 ", "dateAdded": "2020-01-01T00:00:00Z"}]}"#).unwrap();
+        assert_eq!(k["CVE-2020-1234"].date_added, "", "an odd date is dropped");
+        assert!(parse_kev(&vec![b' '; MAX_KEV_BYTES + 1]).unwrap_err().contains("larger"));
+        // deeply nested JSON is refused by serde's own limit, not by the stack
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        assert!(parse_kev(deep.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn the_index_keeps_only_plain_template_paths() {
+        let index = parse_index(fixture("cves.json").as_bytes()).unwrap();
+        assert_eq!(index.len(), 17);
+        assert!(index.iter().any(|e| e.id == "CVE-2021-41773" && e.file_path == "http/cves/2021/CVE-2021-41773.yaml" && e.severity == "high"));
+        let evil = [
+            r#"{"ID":"CVE-2020-0001","file_path":"../../etc/passwd.yaml"}"#,
+            r#"{"ID":"CVE-2020-0002","file_path":"/http/cves/x.yaml"}"#,
+            r#"{"ID":"CVE-2020-0003","file_path":"http/cves/x.yaml?token=1"}"#,
+            r#"{"ID":"CVE-2020-0004","file_path":"http/cves/x.php"}"#,
+            r#"{"ID":"../x","file_path":"http/cves/x.yaml"}"#,
+            r#"{"ID":"CVE-2020-0005","file_path":"https://evil.example/x.yaml"}"#,
+            r#"not json"#,
+            r#"{"ID":"CVE-2020-0006","file_path":"http/cves/2020/CVE-2020-0006.yaml"}"#,
+        ]
+        .join("\n");
+        let index = parse_index(evil.as_bytes()).unwrap();
+        assert_eq!(index.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["CVE-2020-0006"]);
+        assert!(parse_index(b"").is_err());
+        assert!(parse_index(&[0xff, 0xfe]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_run_turns_the_feeds_into_rules_with_their_provenance() {
+        let f = Arc::new(FakeFetcher::with_fixtures());
+        let set = refresh(&cfg(), &VulnRuleSet::default(), f.clone(), 1_700_000_000, "node-a").await;
+        assert!(set.status.errors.is_empty(), "{:?}", set.status.errors);
+        assert_eq!(set.version, 1);
+        assert!(set.rules.len() >= 12, "{} rules, skipped {:?}", set.rules.len(), set.status.skipped);
+        let r = set.rules.iter().find(|r| r.id == "CVE-2021-41773").unwrap();
+        assert_eq!((r.cve.as_str(), r.kev, r.kev_date.as_str(), r.confidence.as_str()), ("CVE-2021-41773", true, "2021-11-03", "high"));
+        assert_eq!(r.source, format!("{BASE}http/cves/2021/CVE-2021-41773.yaml"));
+        assert_eq!((r.added, r.fetched), (1_700_000_000, 1_700_000_000));
+        assert_eq!(set.status.kev_entries as usize, parse_kev(fixture("kev.json").as_bytes()).unwrap().len());
+        assert_eq!((set.status.node.as_str(), set.status.last_success), ("node-a", 1_700_000_000));
+        assert_eq!(set.status.templates_fetched, 17);
+        assert_eq!(set.status.templates_converted as usize + set.status.templates_skipped as usize, 17);
+        // KEV first, newest listing first
+        assert!(set.rules.iter().all(|r| r.kev));
+
+        // the next run: the same rules, the same version, nothing fetched again but the feeds
+        let later = refresh(&cfg(), &set, f.clone(), 1_700_000_000 + 6 * 3600, "node-a").await;
+        assert_eq!((later.version, later.rules.len()), (1, set.rules.len()));
+        assert_eq!(f.asked_for("/http/cves/"), 17, "templates are not fetched again within a week");
+        assert_eq!(later.rules.iter().find(|r| r.id == "CVE-2021-41773").unwrap().added, 1_700_000_000);
+        // a week later they are, and the rules keep their probation start
+        let week = refresh(&cfg(), &later, f.clone(), 1_700_000_000 + REFETCH_SECS + 1, "node-a").await;
+        assert_eq!(f.asked_for("/http/cves/"), 34);
+        assert_eq!(week.rules.iter().find(|r| r.id == "CVE-2021-41773").unwrap().added, 1_700_000_000);
+        assert_eq!(week.version, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_keeps_the_last_good_rules() {
+        let f = Arc::new(FakeFetcher::with_fixtures());
+        let good = refresh(&cfg(), &VulnRuleSet::default(), f.clone(), 1_000_000, "a").await;
+        let n = good.rules.len();
+        // the catalogue is gone
+        f.set(KEV_URL, Err("HTTP 503".into()));
+        let after = refresh(&cfg(), &good, f.clone(), 1_100_000, "a").await;
+        assert_eq!((after.rules.len(), after.version, after.status.last_attempt, after.status.last_success), (n, good.version, 1_100_000, 1_000_000));
+        assert!(after.status.errors.iter().any(|e| e.contains("KEV")), "{:?}", after.status.errors);
+        // a second catalogue URL is tried
+        let two = VulnConfig { kev_urls: vec![KEV_URL.into(), "https://mirror.example.com/kev.json".into()], ..cfg() };
+        f.set("https://mirror.example.com/kev.json", Ok(fixture("kev.json").as_bytes().to_vec()));
+        assert_eq!(refresh(&two, &good, f.clone(), 1_100_000, "a").await.status.last_success, 1_100_000);
+        // garbage instead of the catalogue, or of the index
+        f.set(KEV_URL, Ok(b"<html>maintenance</html>".to_vec()));
+        assert_eq!(refresh(&cfg(), &good, f.clone(), 1_100_000, "a").await.rules.len(), n);
+        f.set(KEV_URL, Ok(fixture("kev.json").as_bytes().to_vec()));
+        f.set(INDEX_URL, Err("timed out".into()));
+        let after = refresh(&cfg(), &good, f.clone(), 1_100_000, "a").await;
+        assert_eq!(after.rules, good.rules);
+        assert!(after.status.errors.iter().any(|e| e.contains("index")));
+        // a template that fails now keeps its last rule
+        f.set(INDEX_URL, Ok(fixture("cves.json").as_bytes().to_vec()));
+        f.set(&format!("{BASE}http/cves/2021/CVE-2021-41773.yaml"), Err("HTTP 500".into()));
+        let after = refresh(&cfg(), &good, f.clone(), 1_000_000 + REFETCH_SECS + 1, "a").await;
+        assert!(after.rules.iter().any(|r| r.id == "CVE-2021-41773"));
+        assert!(after.status.errors.iter().any(|e| e.contains("CVE-2021-41773")));
+    }
+
+    #[tokio::test]
+    async fn a_shrunken_index_is_not_trusted() {
+        let f = Arc::new(FakeFetcher::with_fixtures());
+        let mut good = refresh(&cfg(), &VulnRuleSet::default(), f.clone(), 1_000_000, "a").await;
+        good.status.index_entries = 5000;
+        let after = refresh(&cfg(), &good, f.clone(), 1_100_000, "a").await;
+        assert_eq!(after.rules, good.rules);
+        assert!(after.status.errors[0].contains("last time 5000"), "{:?}", after.status.errors);
+    }
+
+    #[tokio::test]
+    async fn malicious_feeds_are_capped() {
+        let f = Arc::new(FakeFetcher::with_fixtures());
+        // a huge template, and thousands of index entries
+        f.set(&format!("{BASE}http/cves/2021/CVE-2021-41773.yaml"), Ok(vec![b'a'; MAX_TEMPLATE_BYTES + 1]));
+        let mut index = String::new();
+        let mut kev = String::from(r#"{"vulnerabilities":["#);
+        for i in 0..5000 {
+            index.push_str(&format!("{{\"ID\":\"CVE-2020-{i:05}\",\"Info\":{{\"Severity\":\"high\"}},\"file_path\":\"http/cves/2020/CVE-2020-{i:05}.yaml\"}}\n"));
+            kev.push_str(&format!("{}{{\"cveID\":\"CVE-2020-{i:05}\",\"dateAdded\":\"2020-01-01\"}}", if i > 0 { "," } else { "" }));
+            // a regex bomb in each matcher: never compiled
+            f.set(
+                &format!("{BASE}http/cves/2020/CVE-2020-{i:05}.yaml"),
+                Ok(format!("id: CVE-2020-{i:05}\ninfo:\n  name: n\n  severity: high\nhttp:\n  - method: GET\n    path:\n      - \"{{{{BaseURL}}}}/app{i}/x/../../etc/passwd\"\n    matchers:\n      - type: regex\n        regex:\n          - \"(a+)+$\"\n").into_bytes()),
+            );
+        }
+        kev.push_str("]}");
+        f.set(KEV_URL, Ok(kev.into_bytes()));
+        f.set(INDEX_URL, Ok(index.into_bytes()));
+        let small = VulnConfig { max_rules: 300, ..cfg() };
+        let set = refresh(&small, &VulnRuleSet::default(), f.clone(), 1_000_000, "a").await;
+        assert_eq!(set.rules.len(), 300, "capped by max_rules");
+        assert_eq!(f.asked_for("/http/cves/"), 300);
+        // compiling a few thousand of them stays quick and bounded
+        let big = VulnConfig { max_rules: 5000, ..cfg() };
+        let set = refresh(&big, &VulnRuleSet::default(), f.clone(), 1_000_000, "a").await;
+        assert_eq!(set.rules.len(), MAX_FETCHES_PER_RUN, "the rest waits for the next run");
+        let started = std::time::Instant::now();
+        let c = super::super::matcher::Compiled::build(&set, &big);
+        assert_eq!(c.len(), MAX_FETCHES_PER_RUN);
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn runs_are_due_at_the_interval_on_request_and_sooner_after_a_failure() {
+        let c = cfg();
+        let mut set = VulnRuleSet::default();
+        assert!(due(&c, &set, 1000), "never fetched");
+        set.status.last_attempt = 1000;
+        set.status.last_success = 1000;
+        assert!(!due(&c, &set, 1000 + 3600));
+        assert!(due(&c, &set, 1000 + 6 * 3600));
+        assert!(due(&VulnConfig { refresh_requested: 1001, ..c.clone() }, &set, 1002), "asked for");
+        assert!(!due(&VulnConfig { refresh_requested: 999, ..c.clone() }, &set, 1002));
+        set.status.last_success = 0;
+        assert!(due(&c, &set, 1000 + 3600), "a failed run is tried again within the hour");
+        assert!(!due(&VulnConfig { enabled: false, ..c.clone() }, &VulnRuleSet::default(), 1000), "switched off: nothing is fetched");
+    }
+
+    #[test]
+    fn only_the_leader_among_the_online_peers_fetches() {
+        let online = vec!["b-node".to_string(), "c-node".to_string()];
+        assert!(!fetches_here("c-node", &online, false));
+        assert!(fetches_here("a-node", &online, false));
+        assert!(fetches_here("b-node", &["c-node".to_string()], false), "b takes over when a is gone");
+        assert!(!fetches_here("a-node", &online, true), "a replica never fetches");
+        assert!(!fetches_here("", &online, false));
+    }
+}

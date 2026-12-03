@@ -21,8 +21,20 @@ const MAX_TCP_CONNS: usize = 10_000;
 const MAX_UDP_SESSIONS: usize = 1_024;
 
 /// Everything that requires restarting a listener when it changes.
-fn fingerprint(app: &SpectrumApp) -> String {
-    format!("{}|{:?}|{}", app.protocol, app.origin_direct, app.proxy_protocol)
+fn fingerprint(app: &SpectrumApp, restricted: bool) -> String {
+    format!("{}|{:?}|{}|{restricted}", app.protocol, app.origin_direct, app.proxy_protocol)
+}
+
+/// Does the app belong to a zone whose origins may not be private
+/// (`Zone::restricted_origins`)?
+fn restricted(snap: &crate::store::Snapshot, app: &SpectrumApp) -> bool {
+    snap.zones.values().any(|z| z.zone.id == app.meta.zone_id && z.zone.restricted_origins)
+}
+
+/// An address the app may not be sent to: a metadata address, and for a
+/// zone of somebody who is not an administrator any address no public host has.
+fn refused(a: &SocketAddr, restricted: bool) -> bool {
+    crate::edge::upstream::is_blocked_metadata_ip(a.ip()) || (restricted && crate::edge::upstream::is_private_or_reserved_ip(a.ip()))
 }
 
 pub async fn run(store: Arc<Store>, bind: IpAddr) {
@@ -35,7 +47,7 @@ pub async fn run(store: Arc<Store>, bind: IpAddr) {
         let stale: Vec<String> = running
             .iter()
             .filter(|(id, (fp, task))| {
-                task.is_finished() || wanted.get(id.as_str()).map(|a| fingerprint(a)) != Some(fp.clone())
+                task.is_finished() || wanted.get(id.as_str()).map(|a| fingerprint(a, restricted(&snap, a))) != Some(fp.clone())
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -53,15 +65,16 @@ pub async fn run(store: Arc<Store>, bind: IpAddr) {
             }
             let Some((udp, port)) = app.listener() else { continue };
             let addr = SocketAddr::new(bind, port);
+            let limited = restricted(&snap, app);
             let started = if udp {
-                UdpSocket::bind(addr).await.map(|s| tokio::spawn(serve_udp(Arc::new(s), app.clone())))
+                UdpSocket::bind(addr).await.map(|s| tokio::spawn(serve_udp(Arc::new(s), app.clone(), limited)))
             } else {
-                TcpListener::bind(addr).await.map(|l| tokio::spawn(serve_tcp(l, app.clone())))
+                TcpListener::bind(addr).await.map(|l| tokio::spawn(serve_tcp(l, app.clone(), limited)))
             };
             match started {
                 Ok(task) => {
                     tracing::info!("spectrum {} ({}) listening on {addr}", app.dns.name, app.protocol);
-                    running.insert(id.to_string(), (fingerprint(app), task));
+                    running.insert(id.to_string(), (fingerprint(app, limited), task));
                 }
                 Err(e) => {
                     failed = true;
@@ -88,14 +101,14 @@ pub async fn run(store: Arc<Store>, bind: IpAddr) {
 // ---------------------------------------------------------------- tcp ----
 
 /// Connect to one of the origins, starting at a rotating offset.
-async fn connect_origin(origins: &[String], start: usize) -> Option<TcpStream> {
+async fn connect_origin(origins: &[String], start: usize, restricted: bool) -> Option<TcpStream> {
     for i in 0..origins.len() {
         let addr = &origins[(start + i) % origins.len()];
         let Ok(Ok(resolved)) = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host(addr.as_str())).await else {
             continue;
         };
         let addrs: Vec<SocketAddr> = resolved.collect();
-        if addrs.is_empty() || addrs.iter().any(|a| crate::edge::upstream::is_blocked_metadata_ip(a.ip())) {
+        if addrs.is_empty() || addrs.iter().any(|a| refused(a, restricted)) {
             continue;
         }
         if let Ok(Ok(s)) = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addrs.as_slice())).await {
@@ -116,7 +129,7 @@ pub fn proxy_v1(client: SocketAddr, local: SocketAddr) -> String {
     }
 }
 
-async fn serve_tcp(listener: TcpListener, app: SpectrumApp) {
+async fn serve_tcp(listener: TcpListener, app: SpectrumApp, restricted: bool) {
     let origins = Arc::new(app.origins());
     let send_proxy = app.proxy_protocol == "v1";
     let limit = Arc::new(Semaphore::new(MAX_TCP_CONNS));
@@ -138,7 +151,7 @@ async fn serve_tcp(listener: TcpListener, app: SpectrumApp) {
         tokio::spawn(async move {
             let _permit = permit;
             let _ = client.set_nodelay(true);
-            let Some(mut origin) = connect_origin(&origins, next.fetch_add(1, Ordering::Relaxed)).await else {
+            let Some(mut origin) = connect_origin(&origins, next.fetch_add(1, Ordering::Relaxed), restricted).await else {
                 return;
             };
             if send_proxy {
@@ -161,10 +174,10 @@ struct Session {
 
 type Sessions = Arc<Mutex<HashMap<SocketAddr, Arc<Session>>>>;
 
-async fn open_session(origins: &[String], start: usize) -> Option<UdpSocket> {
+async fn open_session(origins: &[String], start: usize, restricted: bool) -> Option<UdpSocket> {
     let origin = &origins[start % origins.len()];
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host(origin.as_str()).await.ok()?.collect();
-    if addrs.is_empty() || addrs.iter().any(|a| crate::edge::upstream::is_blocked_metadata_ip(a.ip())) {
+    if addrs.is_empty() || addrs.iter().any(|a| refused(a, restricted)) {
         return None;
     }
     let addr = addrs[0];
@@ -176,7 +189,7 @@ async fn open_session(origins: &[String], start: usize) -> Option<UdpSocket> {
 
 /// Each client address gets its own upstream socket, so replies from the
 /// origin can be routed back; sessions end after `UDP_IDLE` of silence.
-async fn serve_udp(sock: Arc<UdpSocket>, app: SpectrumApp) {
+async fn serve_udp(sock: Arc<UdpSocket>, app: SpectrumApp, restricted: bool) {
     let origins = app.origins();
     let sessions: Sessions = Arc::default();
     let mut next = 0usize;
@@ -201,7 +214,7 @@ async fn serve_udp(sock: Arc<UdpSocket>, app: SpectrumApp) {
                     continue;
                 }
                 next = next.wrapping_add(1);
-                let Some(upstream) = open_session(&origins, next).await else { continue };
+                let Some(upstream) = open_session(&origins, next, restricted).await else { continue };
                 let session = Arc::new(Session { upstream: Arc::new(upstream), last_seen: Mutex::new(Instant::now()) });
                 sessions.lock().unwrap().insert(client, session.clone());
                 tokio::spawn(relay_replies(sock.clone(), client, session.clone(), sessions.clone()));

@@ -3848,3 +3848,10 @@ async fn web_analytics_puts_its_beacon_into_the_zones_pages_and_counts_what_the_
     }
     assert!(env.store.update_setting(&env.zone, "web_analytics", json!(true)).is_err());
 }
+
+mod access;
+/// Tunnels end to end (crate::tunnel, crate::edge::tunnel).
+mod tunnel;
+/// Origins inside the fleet (NODE records) and zones whose origins may not
+/// be private (crate::store::Zone::restricted_origins).
+mod node_origin;

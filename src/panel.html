@@ -705,7 +705,7 @@ const RULES = {
   rate: { path: "rate_limits", title: "限速规则", empty: "<b>还没有限速规则</b>限制单个 IP 在统计周期内的请求数。", cols: ["description", "expression", "threshold", "period", "action", "enabled"],
     fields: [DESC, EXPR, { k: "threshold", label: "阈值（请求数 / 每 IP）", type: "number", def: 100 }, { k: "period", label: "统计周期（秒）", type: "number", def: 60 }, { k: "mitigation_timeout", label: "超限后封禁时长（秒）", type: "number" }, { k: "characteristics", label: "区分客户端的依据（默认 ip；可选 asn、country、host、path、header:名称、cookie:名称）", type: "list", opt: 1 }, { k: "status_codes", label: "只统计这些响应状态码（留空统计所有请求）", type: "list", opt: 1 }, { k: "action", label: "动作", type: "select", options: [["block", "拦截"], ["log", "仅记录"]] }, { k: "enabled", label: "启用", type: "check", def: true }] },
   origin: { path: "origin_rules", title: "回源规则", empty: "<b>还没有回源规则</b>按表达式改写回源地址、端口、协议、Host 头或 SNI。", cols: ["description", "expression", "origin_host", "origin_node", "origin_port", "host_header", "priority", "enabled"],
-    fields: [DESC, EXPR, { k: "origin_host", label: "回源地址（域名或 IP）", opt: 1 }, { k: "origin_node", label: "内部回源节点（可选，如 jp）", opt: 1 }, { k: "origin_port", label: "回源端口", type: "number", opt: 1 }, { k: "origin_scheme", label: "回源协议", type: "select", options: ["", "http", "https"], opt: 1 }, { k: "host_header", label: "Host 头", opt: 1 }, { k: "sni", label: "TLS SNI", opt: 1 }, ...COMMON] },
+    fields: [DESC, EXPR, { k: "origin_host", label: "回源地址（域名或 IP）", opt: 1 }, { k: "origin_node", label: "内部回源节点（可选，如 jp；仅管理员的域名）", opt: 1 }, { k: "origin_port", label: "回源端口", type: "number", opt: 1 }, { k: "origin_scheme", label: "回源协议", type: "select", options: ["", "http", "https"], opt: 1 }, { k: "host_header", label: "Host 头", opt: 1 }, { k: "sni", label: "TLS SNI", opt: 1 }, ...COMMON] },
   redirect: { path: "redirect_rules", title: "重定向规则", empty: "<b>还没有重定向规则</b>把匹配的请求跳转到另一个 URL。", cols: ["description", "expression", "target_url", "status_code", "enabled"],
     fields: [DESC, EXPR, { k: "target_url", label: "目标 URL（或以 / 开头的路径）" }, { k: "status_code", label: "状态码", type: "select", options: ["302", "301", "303", "307", "308"], def: 302 }, { k: "preserve_query_string", label: "保留查询串", type: "check" }, ...COMMON],
     save: v => ({ ...v, status_code: Number(v.status_code) }) },
@@ -717,6 +717,36 @@ const RULES = {
       { k: "script", label: "脚本（最多 32 KiB）", type: "textarea", tall: true, def: 'export default {\n  request(request) {\n    request.headers.set("x-from-edge", "1");\n  },\n  response(response, request) {\n    response.headers.delete("x-powered-by");\n  },\n};\n',
         hint: "request(request) 在回源前改请求头和 request.url（只能改路径和查询串）；response(response, request) 改响应头。fetch、定时器、请求体和绑定都不能用；每个 Snippet 每次最多 100 毫秒。" },
       { k: "on_error", label: "出错时", type: "select", options: [["fail", "回 500"], ["continue", "跳过这个 Snippet，继续处理"]], def: "fail" }, ...COMMON] },
+  // Access: who may open a host or path (crate::edge::access); include / exclude flattened for the form
+  access: { path: "access/apps", title: "Access 应用", wide: true,
+    empty: "<b>还没有 Access 应用</b>让某个主机名或路径要先登录（经账户的 Access 设置里的身份提供方），按邮箱、邮箱域名或组决定谁能进。",
+    cols: ["name", "domain", "paths", "decision", "session_duration", "enabled"],
+    fields: [{ k: "name", label: "名称" },
+      { k: "domain", label: "主机名", hint: "这个域名下的一个主机名，如 app.example.com；或 *.sub.example.com 表示它下面的所有名字。精确的主机名优先于通配。" },
+      { k: "paths", label: "路径（留空 = 整个主机）", type: "list", hint: "如 /admin，按整段匹配：/admin 包含 /admin/x，不包含 /administrator。路径先规范化（解码、去掉 . 和 ..、合并 //）再比，区分大小写。同一主机名下路径最长的应用说了算。" },
+      { k: "decision", label: "动作", type: "select", options: [["allow", "登录后按规则放行"], ["bypass", "放行，不要求登录"], ["deny", "拒绝（403）"]], def: "allow",
+        hint: "放行适合在受保护的路径里开个口子，如 /admin 下的 /admin/healthz" },
+      { k: "inc_everyone", label: "包含：所有登录了的人", type: "check" },
+      { k: "inc_emails", label: "包含：邮箱", type: "list", hint: "逗号或空格分隔，不分大小写" },
+      { k: "inc_email_domains", label: "包含：邮箱域名", type: "list", hint: "如 example.com（只算 a@example.com，不算 a@sub.example.com）" },
+      { k: "inc_groups", label: "包含：组（每行一个）", type: "textarea", hint: "身份提供方在下面的组声明里给出的值，区分大小写" },
+      { k: "exc_emails", label: "排除：邮箱", type: "list", hint: "排除优先于包含" },
+      { k: "exc_email_domains", label: "排除：邮箱域名", type: "list" },
+      { k: "exc_groups", label: "排除：组（每行一个）", type: "textarea" },
+      { k: "groups_claim", label: "组声明", def: "groups", hint: "ID 令牌或 userinfo 里装组名的字段" },
+      { k: "session_duration", label: "会话时长", def: "24h", hint: "如 30m、8h、24h，最长 720h（30 天）" },
+      { k: "enabled", label: "启用", type: "check", def: true }],
+    load: v => {
+      const i = v.include || {}, x = v.exclude || {};
+      return { ...v, inc_everyone: !!i.everyone, inc_emails: i.emails, inc_email_domains: i.email_domains, inc_groups: (i.groups || []).join("\n"),
+        exc_emails: x.emails, exc_email_domains: x.email_domains, exc_groups: (x.groups || []).join("\n") };
+    },
+    save: v => {
+      const lines = t => (t || "").split("\n").map(s => s.trim()).filter(Boolean);
+      return { name: v.name, domain: v.domain, paths: v.paths, decision: v.decision, groups_claim: v.groups_claim, session_duration: v.session_duration, enabled: v.enabled,
+        include: { everyone: v.inc_everyone, emails: v.inc_emails, email_domains: v.inc_email_domains, groups: lines(v.inc_groups) },
+        exclude: { emails: v.exc_emails, email_domains: v.exc_email_domains, groups: lines(v.exc_groups) } };
+    } },
   cache: { path: "cache_rules", title: "缓存规则", empty: "<b>还没有缓存规则</b>默认只缓存静态文件；用规则缓存更多内容或强制不缓存。", cols: ["description", "expression", "cache", "edge_ttl", "priority", "enabled"],
     fields: [DESC, EXPR, { k: "cache", label: "缓存匹配的响应（关闭 = 强制不缓存）", type: "check", def: true }, { k: "edge_ttl", label: "边缘 TTL（秒，留空遵循源站）", type: "number", opt: 1 }, { k: "ignore_query", label: "忽略查询串（不同查询串共用一份缓存）", type: "check" }, { k: "cache_key_headers", label: "按请求头区分缓存（头名，逗号分隔，最多 8 个）", type: "list", hint: "如 Accept-Language；每个取值各存一份" }, { k: "cache_key_cookies", label: "按 Cookie 区分缓存（Cookie 名，逗号分隔，最多 8 个，区分大小写）", type: "list" }, ...COMMON] },
   cert: { path: "custom_certificates", title: "边缘证书", empty: "<b>还没有上传证书</b>没有证书的主机名使用即时生成的自签名证书。", cols: ["hosts", "modified_on"],
@@ -744,7 +774,7 @@ const RULES = {
 };
 const TONE = { block: "bad", js_challenge: "warn", managed_challenge: "warn", skip: "ok" };
 const ACT = { block: "拦截", js_challenge: "JS 质询", managed_challenge: "人机验证", log: "仅记录", skip: "放行", challenge: "质询", allow: "放行" };
-const SRC = { firewall: "防火墙", waf: "托管 WAF", rate_limit: "限速", ratelimit: "限速", api_shield: "API Shield" };
+const SRC = { firewall: "防火墙", waf: "托管 WAF", rate_limit: "限速", ratelimit: "限速", api_shield: "API Shield", vuln_patch: "漏洞虚拟补丁" };
 function colFmt(k, f) {
   if (k === "expression") return r => (r.expression ? `<code class="expr">${esc(r.expression)}</code>` : '<span class="hint">全部请求</span>');
   if (k === "enabled") return r => (r.enabled ? '<span class="st ok">启用</span>' : '<span class="st">停用</span>');
@@ -1016,12 +1046,12 @@ const ZONE = {
           <dt>Digest</dt><dd><code class="mono">${esc(ds.digest)}</code></dd>
           <dt>DS 记录</dt><dd><code class="mono">${esc(ds.ds)}</code></dd></dl>`
       : `<div class="empty"><b>DNSSEC 未启用</b>启用后会生成 ECDSA P-256（Algorithm 13）签名密钥并自动为解析记录签发 RRSIG；把生成的 DS 记录填到域名注册商即可生效。</div>`;
-    return { sub: "“已代理”的 A / AAAA / CNAME 记录对外解析到边缘节点，访问经过 CDN 与 WAF；“仅 DNS”按原值解析。", acts: btn("recEdit", "添加记录", {}, "pri"), body:
+    return { sub: "“已代理”的 A / AAAA / CNAME 记录对外解析到边缘节点，访问经过 CDN 与 WAF；“仅 DNS”按原值解析。", acts: (me.role === "admin" ? btn("recNodeEdit", "添加内部回源", {}) : "") + btn("recEdit", "添加记录", {}, "pri"), body:
       `<div class="note">${how}</div>` + card(`记录 <span class="cnt">${recs.length}</span>`,
         recs.length ? `<input type="search" placeholder="搜索记录" data-filter="records" value="${esc(F.records || "")}" aria-label="搜索记录">` : "", table([
         { label: "类型", fmt: r => `<span class="tag blue">${esc(r.type)}</span>` },
         { label: "名称", fmt: r => `<b>${esc(r.name)}</b>` + (z.type !== "full" && r.proxied && base ? `<span class="sub">CNAME → <span class="mono">${esc((r.name === z.name ? "@" : r.name.slice(0, -z.name.length - 1)) + "." + base)}</span></span>` : "") },
-        { label: "内容 / 源站", fmt: r => `<span class="mono">${esc(r.content)}</span>` + (r.proxied && r.origin ? `<span class="sub">回源${[["sni", "SNI"], ["host_header", "Host"], ["port", "端口"], ["scheme", "协议"]].filter(([k]) => r.origin[k]).map(([k, t]) => ` ${t} <span class="mono">${esc(r.origin[k])}</span>`).join(" ·")}</span>` : "") },
+        { label: "内容 / 源站", fmt: r => (r.type === "NODE" ? `节点 <span class="mono">${esc(r.content)}</span> 上的 <span class="mono">${esc((r.origin && r.origin.address) || "127.0.0.1")}</span>` : `<span class="mono">${esc(r.content)}</span>`) + (r.proxied && r.origin ? `<span class="sub">回源${[["sni", "SNI"], ["host_header", "Host"], ["port", "端口"], ["scheme", "协议"]].filter(([k]) => r.origin[k]).map(([k, t]) => ` ${t} <span class="mono">${esc(r.origin[k])}</span>`).join(" ·")}${r.origin.tunnel ? ` 隧道${r.origin.tunnel_mode === "only" ? "（只经隧道）" : "（回退）"}` : ""}</span>` : "") },
         { label: "代理状态", fmt: r => (r.proxied ? '<span class="st px">已代理</span>' : '<span class="st">仅 DNS</span>') },
         { label: "TTL", fmt: r => (r.ttl === 1 ? "自动" : esc(r.ttl)), cls: "num" }, { k: "comment", label: "备注" },
       ], recs, r => rowActs("recEdit", "recDel", { id: r.id }), "<b>还没有记录</b>添加 A、AAAA 或 CNAME 记录，并选择是否经 CDN 代理。", "records")) +
@@ -1044,7 +1074,8 @@ const ZONE = {
   },
   async security(z) {
     return { sub: "托管规则集、自定义防火墙规则和限速。防火墙规则可按国家或运营商屏蔽访问（CDN 屏蔽）。", body:
-      card("托管 WAF 规则集", "", setRow("规则集模式", "检测 SQL 注入、XSS、路径穿越等常见攻击特征。", sel("waf", z.settings.waf, [["block", "拦截"], ["log", "仅记录"], ["off", "关闭"]], "托管 WAF 规则集"))) +
+      card("托管 WAF 规则集", "", setRow("规则集模式", "检测 SQL 注入、XSS、路径穿越等常见攻击特征。", sel("waf", z.settings.waf, [["block", "拦截"], ["log", "仅记录"], ["off", "关闭"]], "托管 WAF 规则集")) +
+        setRow("漏洞虚拟补丁", `账户级的 <a href="#/vulnpatch">漏洞虚拟补丁</a>：拦截看起来像公开漏洞利用代码的请求（规则随 CISA KEV 和 nuclei-templates 自动更新）。和上面的模式无关，关闭托管 WAF 不会关闭它。`, sel("vuln_patches", z.settings.vuln_patches || "default", [["default", "跟随账户设置"], ["off", "这个域名关闭"]], "漏洞虚拟补丁"))) +
       card("安全级别", "", setRow("安全级别", "按访客 IP 的威胁分（IP 纯净度库：滥用名单、近期攻击、Tor、VPN、机房）决定谁要先过人机验证；级别越高，验证要做的计算越多、对可疑环境越不宽容。受攻击模式：所有人都要验证。", sel("security_level", z.settings.security_level, [["off", "关闭"], ["low", "简易：威胁分 ≥ 80"], ["medium", "中等：威胁分 ≥ 50"], ["high", "严格：威胁分 ≥ 25（含机房 IP）"], ["under_attack", "受攻击模式：所有人"]], "安全级别")) +
         (z.settings.auto_level_until ? `<div class="note warn">自动防火墙检测到大量攻击，暂时开启了受攻击模式，到 ${when(new Date(z.settings.auto_level_until * 1000).toISOString())} 恢复为“${esc(z.settings.auto_level_restore)}”。</div>` : "") +
         setRow("页面内人机验证脚本", "在站点的 HTML 页面里加一行脚本：空闲时在后台悄悄完成验证；页面里的 fetch 请求被要求验证时，就地弹出验证框，通过后自动重发，不用刷新页面。只在这个域名可能要求验证时才加。", sw("challenge_script", z.settings.challenge_script, "页面内人机验证脚本"))) +
@@ -1059,7 +1090,8 @@ const ZONE = {
           setRow("攻击潮时自动进入受攻击模式", "统计窗口内攻击地址数达到这个数，就自动开启受攻击模式一小时，攻击停了再恢复原来的级别。", nsel("auto_firewall_surge", z.settings.auto_firewall_surge, [[0, "不自动"], [20, "20 个地址"], [50, "50 个地址"], [100, "100 个地址"], [500, "500 个地址"]], "攻击潮")) : "")) +
       card("伪装子域", "", setRow("伪装子域", `开启后，${esc(z.name)} 下任何没有记录的子域都能解析（指向没有流量限制、其次流量配额最大的节点，不用仅加速节点），但都无法访问：HTTPS 握手失败，HTTP 直接断开。靠解析枚举子域就没有意义了。已有的记录和通配记录不受影响。`, sw("decoy_subdomains", z.settings.decoy_subdomains, "伪装子域"))) + scrapeShieldCard(z) + await aiCrawlersCard(z) + errPagesSection(z) + await pageShieldCard(z) +
       `<div class="note">按地区或运营商屏蔽：<code>ip.geoip.country in {"RU" "KP"}</code>　<code>ip.geoip.asnum eq 4134</code>　<code>ip.geoip.as_org contains "telecom"</code><br>按 Bot 分（1 几乎肯定是程序，99 几乎肯定是真人；搜索引擎爬虫固定 50）：<code>fcf.bot_score lt 30</code><span class="hint">要在 DNS 层面拒绝解析，使用账户主页的 <a href="#/steering">调度与 DNS 屏蔽</a>。</span></div>` +
-      await ruleSection(z.id, "firewall") + await ruleSection(z.id, "rate") + await apiShieldCard(z) + await leakedCredCard(z) + await signedUrlCard(z) };
+      await ruleSection(z.id, "firewall") + await ruleSection(z.id, "rate") + await ruleSection(z.id, "access") +
+      `<p class="hint">Access 应用在防火墙规则之后、缓存和 Worker 之前检查；登录用的身份提供方在账户的 <a href="#/access">Access 设置</a> 里配置（管理员）。</p>` + await apiShieldCard(z) + await leakedCredCard(z) + await signedUrlCard(z) };
   },
   async rules(z) {
     let body = "";
@@ -1936,6 +1968,23 @@ async function viewFleet() {
     }).join("");
     return `<div class="board"><div class="hint" style="margin-bottom:8px">${admin ? "拖拽节点胶囊到下方大洲区域即可分配调度范围；点击 × 移除大洲，点击 ⚙ 快速调整三档流量限流与 53 端口静默策略。" : "当前各节点的大洲调度与限流拓扑（管理员可拖拽编辑）。"}</div><div class="palette">${palette}</div><div class="lanes">${lanes}</div></div>`;
   })();
+  // what the node found out about itself, next to what is configured: "采用" copies one field over
+  const detectedRow = (n, c) => {
+    const d = n.detected;
+    if (!d) return '<span class="hint">未上报（节点版本较旧或尚未完成探测）</span>';
+    const SRC = { flag: "--edge-ip", interface: "网卡", metadata: "云元数据", geoip: "GeoIP 坐标", country: "国家主机场" };
+    const CONF = { high: "高", medium: "中", low: "低" };
+    const src = x => x ? esc(SRC[String(x).split(":")[0]] || x) + (String(x).includes(":") ? `（${esc(String(x).split(":").slice(1).join(":"))}）` : "") : "";
+    const take = (field, differs) => admin && c && differs ? " " + lk("nodeDetectApply", "采用", { node: n.name, field }) : "";
+    const same = '<span class="hint">与配置一致</span>';
+    const parts = [];
+    if (d.colo) parts.push(`位置 <b>${esc(d.colo)}</b><span class="hint">　${[src(d.colo_source), d.confidence && `可信度${esc(CONF[d.confidence] || d.confidence)}`, [d.city, d.country].filter(Boolean).map(esc).join(", "), d.cloud && `${esc(d.cloud)} ${esc(d.region || "")}`].filter(Boolean).join(" · ")}</span>${c && c.colo === d.colo ? " " + same : take("colo", true)}`);
+    if (d.ipv4) parts.push(`IPv4 <span class="mono">${esc(d.ipv4)}</span><span class="hint">　${src(d.ipv4_source)}</span>${c && c.ipv4 === d.ipv4 ? " " + same : take("ipv4", true)}`);
+    if (d.ipv6) parts.push(`IPv6 <span class="mono">${esc(d.ipv6)}</span><span class="hint">　${src(d.ipv6_source)}</span>${c && c.ipv6 === d.ipv6 ? " " + same : take("ipv6", true)}`);
+    if (d.continent) parts.push(`大洲 ${esc(CONT[d.continent] || d.continent)}${c && (c.continents || []).length === 1 && c.continents[0] === d.continent ? " " + same : take("continents", true)}`);
+    if (d.dc_suggestion) parts.push(`dc ${esc(d.dc_suggestion)}${c && c.dc === d.dc_suggestion ? " " + same : take("dc", true)}`);
+    return parts.length ? parts.join("<br>") : '<span class="hint">没有探测到公网地址与位置</span>';
+  };
   const nodeCard = n => {
     const s = n.status || {}, c = n.configured, u = n.traffic || {}, cap = c && (c.traffic_limit_gb || c.traffic_throttle_gb || c.traffic_dns_gb), r = s.releases;
     const off = c && !c.enabled;
@@ -1953,7 +2002,8 @@ async function viewFleet() {
       : ' <span class="tag ok">正常</span>';
     const rows = [
       ["角色", (n.role === "accelerate" ? '<span class="tag warn">加速节点 (accelerate)</span>' : '<span class="tag pri">对等节点 (peer)</span>') + (n.self ? ' <span class="tag ok">本机</span>' : "")],
-      ["地址", c ? `<span class="mono">${esc([c.ipv4, c.ipv6].filter(Boolean).join("　"))}</span>` : '<span class="hint">未登记为边缘节点</span>'],
+      ["地址", c ? `<span class="mono">${esc([c.ipv4, c.ipv6].filter(Boolean).join("　"))}</span>${c.colo ? ` <span class="tag">${esc(c.colo)}</span>` : ""}${c.auto_registered ? ' <span class="tag blue" title="节点用 --auto-register 自行登记">自动登记</span>' : ""}${c.awaiting_probe ? ' <span class="tag warn" title="健康探测确认可达之前不出现在解析结果中">等待首次探测</span>' : ""}` : '<span class="hint">未登记为边缘节点</span>'],
+      ["自动探测", detectedRow(n, c)],
       ["负责大洲", c ? (c.continents.length ? chips(c.continents.map(x => CONT[x] || x)) : '<span class="hint">仅作兜底</span>') + (c.enabled ? "" : ' <span class="tag bad">已停用</span>') : "—"],
       ["分档限流", c ? (tiers.length ? `${chips(tiers)}<span class="hint">　${period}</span>` : '<span class="hint">未设置</span>') : "—"],
       ["本周期流量", u.used_bytes !== undefined ? (cap ? meter(u.used_bytes, cap * 1e9) : bytes(u.used_bytes) + '<span class="hint">　未设上限</span>') + limitTag : "—"],
@@ -2012,7 +2062,11 @@ const NAV = [
   ["proxy", "反向代理 (Caddy)", "proxy"],
   ["alerts", "告警", "bolt"],
   ["challenges", "人机验证", "shield"],
+  ["vulnpatch", "漏洞虚拟补丁", "ban"],
   ["hyperdrive", "Hyperdrive", "db", "admin"],
+  ["authsvc", "认证服务", "key", "admin"],
+  ["access", "Access 设置", "lock", "admin"],
+  ["tunnels", "隧道", "network"],
   ["account", "账户与安全", "lock"],
   ["users", "用户与审计", "shield", "admin"],
 ];
@@ -2058,7 +2112,10 @@ function applyFilters() {
     document.querySelectorAll(`#${id} tbody tr`).forEach(tr => { tr.hidden = !!q && !tr.textContent.toLowerCase().includes(q); });
   }
 }
-async function render() {
+async function render(opts) {
+  // quiet: the background refresh of live pages. No loading bar, and the new page replaces the old
+  // one only between two scrolls, keeping where the reader is (see swapQuietly).
+  const quiet = !!(opts && opts.quiet);
   const qs = new URLSearchParams(location.search);
   // "#/?oauth_handoff=1": the callback's parameters are after the "?" inside the fragment
   const h = location.hash.replace(/^#/, ""), hq = h.indexOf("?");
@@ -2082,7 +2139,7 @@ async function render() {
   if (!token) return renderAuth(app);
   const my = ++seq;
   S = parseHash();
-  busy(true);
+  if (!quiet) busy(true);
   try {
     me = await api("GET", "/account");
     if (my !== seq) return;
@@ -2092,13 +2149,86 @@ async function render() {
     if (NAV.some(n => n[0] === S.view && n[3] && n[3] !== me.role)) S = { view: "zones" };
     const v = await VIEWS[S.view]();
     if (my !== seq) return;
-    app.innerHTML = shell(v);
+    const html = shell(v);
+    if (quiet) {
+      if (!(await settled(my))) return;
+      if (html !== lastHtml) swapQuietly(app, html);
+    } else app.innerHTML = html;
+    lastHtml = html;
     applyFilters();
     lastRender = Date.now();
   } catch (e) {
     if (my !== seq || !token) return;
+    if (quiet) return; // a background refresh that failed leaves the page as it was; the next one tries again
     app.innerHTML = shell({ title: "加载失败", body: `<div class="errbox"><span class="code">出错了</span><h2>这一页没能加载出来</h2><p>${esc(e.message)}</p><div class="acts"><button class="pri" data-act="retry">重试</button><a class="btn" href="#/zones">返回账户主页</a></div></div>` });
   } finally { if (my === seq) busy(false); }
+}
+// The last page written into #app, so that a background refresh that brings nothing new touches nothing.
+let lastHtml = "";
+// When the reader last scrolled or touched the screen; a quiet refresh waits until that has calmed down,
+// because replacing the page under a moving finger stops a fling and can throw the page back.
+let lastMove = 0, touching = 0;
+addEventListener("scroll", () => { lastMove = Date.now(); }, { passive: true, capture: true });
+addEventListener("wheel", () => { lastMove = Date.now(); }, { passive: true });
+addEventListener("touchstart", () => { touching++; lastMove = Date.now(); }, { passive: true });
+addEventListener("touchend", () => { touching = Math.max(0, touching - 1); lastMove = Date.now(); }, { passive: true });
+addEventListener("touchcancel", () => { touching = 0; lastMove = Date.now(); }, { passive: true });
+// Wait (up to 10 s) until nobody has scrolled or touched for 700 ms. False when another render took over
+// meanwhile, or the reader kept moving the whole time: then this refresh is dropped and the next one tries.
+async function settled(my) {
+  const until = Date.now() + 10000;
+  while (touching || Date.now() - lastMove < 700) {
+    if (Date.now() > until) return false;
+    await new Promise(r => setTimeout(r, 150));
+    if (my !== seq) return false;
+  }
+  return my === seq;
+}
+// A short address of an element inside root, for finding "the same" element in the new page:
+// its id when it has one, otherwise the tag and position under the nearest ancestor with an id.
+function elPath(el, root) {
+  const parts = [];
+  for (let n = el; n && n !== root; n = n.parentElement) {
+    if (n.id) { parts.unshift("#" + n.id); break; }
+    const p = n.parentElement;
+    parts.unshift(n.tagName + ":" + (p ? Array.prototype.indexOf.call(p.children, n) : 0));
+  }
+  return parts.join(">");
+}
+function byPath(root, path) {
+  let n = root;
+  for (const part of path.split(">")) {
+    if (!n) return null;
+    if (part[0] === "#") { n = document.getElementById(part.slice(1)); if (n && !root.contains(n)) return null; continue; }
+    const [tag, i] = part.split(":");
+    const c = n.children[+i];
+    n = c && c.tagName === tag ? c : null;
+  }
+  return n;
+}
+// Replace the page and put back what the reader had: where the window and every scrolled box
+// (sidebar, wide tables) were, which <details> were open, and the focused field with its caret.
+function swapQuietly(app, html) {
+  const scrolled = [], open = [];
+  app.querySelectorAll("*").forEach(el => {
+    if (el.scrollTop || el.scrollLeft) scrolled.push([elPath(el, app), el.scrollTop, el.scrollLeft]);
+  });
+  app.querySelectorAll("details").forEach(d => open.push([elPath(d, app), d.open]));
+  const f = document.activeElement, fp = f && f !== document.body && app.contains(f) ? elPath(f, app) : "";
+  const sel = f && typeof f.selectionStart === "number" ? [f.selectionStart, f.selectionEnd] : null;
+  // read the window's position at the last moment: the reader may have scrolled while the data loaded
+  const x = window.scrollX, y = window.scrollY;
+  app.innerHTML = html;
+  for (const [p, open_] of open) { const d = byPath(app, p); if (d && d.tagName === "DETAILS") d.open = open_; }
+  for (const [p, top, left] of scrolled) { const el = byPath(app, p); if (el) { el.scrollTop = top; el.scrollLeft = left; } }
+  window.scrollTo(x, y);
+  if (fp) {
+    const el = byPath(app, fp);
+    if (el && el.focus) {
+      el.focus({ preventScroll: true });
+      if (sel && typeof el.setSelectionRange === "function") try { el.setSelectionRange(sel[0], sel[1]); } catch {}
+    }
+  }
 }
 
 // -------------------------------------------------------------- actions ----
@@ -2268,27 +2398,68 @@ const A = {
     if (!files.length) throw new Error("请填写要清除的 URL");
     const r = await api("POST", `/zones/${S.zone}/purge_cache`, { files }); box.value = ""; toast(`已清除（本节点 ${r.purged} 个对象）`);
   },
-  recEdit: d => {
+  // an origin inside the fleet: a NODE record, the node from a list, an
+  // address on that node (its loopback unless another is given)
+  recNodeEdit: async d => {
     const r = byId("records", d.id), o = r.origin || {};
+    const nodes = await api("GET", "/nodes").catch(() => []), names = (Array.isArray(nodes) ? nodes : []).map(n => n && n.name).filter(Boolean);
+    if (!names.length) throw new Error("还没有节点：先到“节点”页登记");
+    const preset = ["127.0.0.1", "::1"], addr = o.address || "127.0.0.1";
+    openForm(d.id ? "编辑内部回源" : "添加内部回源", [
+      { k: "name", label: "名称", hint: "@ 表示根域；可写前缀（app）或完整域名" },
+      { k: "content", label: "回源节点", type: "select", options: [...names.map(n => [n.toLowerCase(), n]), ...(r.content && !names.some(n => n.toLowerCase() === r.content) ? [[r.content, r.content + "（已不在节点列表里）"]] : [])],
+        hint: "访客的请求不管落到哪个节点，都由这台节点去连下面的地址；落在别的节点时会先签名转给它" },
+      { k: "addr", label: "节点上的地址", type: "select", options: [["127.0.0.1", "127.0.0.1（本机 IPv4）"], ["::1", "::1（本机 IPv6）"], ["other", "指定地址"]] },
+      { k: "addr_other", label: "指定地址", opt: 1, hint: "选“指定地址”时填，IP 或这台节点能解析的域名，比如内网的 10.0.0.5" },
+      { k: "port", label: "端口", type: "number", opt: 1, hint: "不填：HTTP 用 80，HTTPS 用 443" },
+      { k: "scheme", label: "协议", type: "select", options: [["", "HTTP（默认）"], ["https", "HTTPS（不校验证书）"]] },
+      { k: "host_header", label: "回源 Host", opt: 1, hint: "不填就用访客访问的域名" },
+      { k: "weight", label: "权重（同名多条时按权重分）", type: "number", opt: 1 },
+      { k: "comment", label: "备注", opt: 1 },
+    ], { ...r, content: r.content || names[0].toLowerCase(), addr: preset.includes(addr) ? addr : "other", addr_other: preset.includes(addr) ? "" : addr, port: o.port, scheme: o.scheme || "", host_header: o.host_header, weight: o.weight }, v => {
+      const address = v.addr === "other" ? (v.addr_other || "").trim() : v.addr;
+      if (v.addr === "other" && !address) throw new Error("请填指定地址");
+      const origin = {};
+      if (address && address !== "127.0.0.1") origin.address = address;
+      for (const k of ["port", "scheme", "host_header", "weight"]) if (v[k] !== null && v[k] !== undefined && v[k] !== "") origin[k] = v[k];
+      const body = { type: "NODE", name: v.name, content: v.content, proxied: true, ttl: 1, comment: v.comment, origin };
+      return api(d.id ? "PUT" : "POST", `/zones/${S.zone}/dns_records` + (d.id ? "/" + d.id : ""), body);
+    });
+  },
+  recEdit: async d => {
+    const r = byId("records", d.id), o = r.origin || {};
+    if (r.type === "NODE") return A.recNodeEdit(d);
+    // a user sees their own tunnels; the zone's owner's are the ones a record may use
+    const tunnels = await api("GET", "/cfd_tunnel").catch(() => []);
     openForm(d.id ? "编辑记录" : "添加记录", [
       { k: "type", label: "类型", type: "select", options: ["A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "CAA", "PTR", "HTTPS", "SVCB", "TLSA", "SSHFP", "DS", "NAPTR", "URI"] },
       { k: "name", label: "名称", hint: "@ 表示根域；可写前缀（www）或完整域名；支持 *.前缀" },
       { k: "content", label: "内容", hint: "A/AAAA 填 IP；已代理时这里是源站地址" },
-      { k: "proxied", label: "经 CDN 代理（仅 A / AAAA / CNAME）", type: "check" },
+      { k: "proxied", label: "经 CDN 代理（仅 A / AAAA / CNAME）", type: "check", hint: "域名的所有者不是管理员时，已代理的记录不能指向 127.0.0.1、内网等非公网地址" },
       { k: "ttl", label: "TTL（1 = 自动）", type: "number", def: 1 },
       { k: "priority", label: "优先级（MX / SRV）", type: "number", opt: 1 },
       { k: "comment", label: "备注", opt: 1 },
-      { type: "head", label: "高级回源（仅对已代理的记录生效）" },
-      { k: "origin_node", label: "内部回源节点（可选，如 jp）", opt: 1 },
+      { type: "head", label: "高级回源（仅对已代理的记录生效）", hint: "要回源到 CDN 节点自己的 127.0.0.1 或内网，用“添加内部回源”（仅管理员）" },
+      ...(o.node ? [{ k: "origin_node", label: "内部回源节点（旧写法，清空后请改用“添加内部回源”）", opt: 1 }] : []),
       { k: "origin_sni", label: "回源 SNI", opt: 1 },
       { k: "origin_host_header", label: "回源 Host", opt: 1 },
       { k: "origin_port", label: "回源端口", type: "number", opt: 1 },
       { k: "origin_scheme", label: "回源协议", type: "select", options: [["", "跟随 SSL 模式"], ["https", "HTTPS"], ["http", "HTTP"]] },
-    ], { ...r, origin_node: o.node || "", origin_sni: o.sni, origin_host_header: o.host_header, origin_port: o.port, origin_scheme: o.scheme || "" }, v => {
+      { type: "head", label: "经隧道回源（仅对已代理的记录生效）", hint: tunnels.length ? "只能选这个域名所有者的隧道。“只经隧道”时内容里的地址不会被访问（可填 192.0.2.1 之类的占位地址）" : "还没有可用的隧道：先到“隧道”页创建" },
+      { k: "origin_tunnel", label: "隧道", type: "select", options: [["", "不经隧道"], ...tunnels.map(t => [t.id, `${t.name}（${t.connections.length ? "在线" : "离线"}）`]), ...(o.tunnel && !tunnels.some(t => t.id === o.tunnel) ? [[o.tunnel, o.tunnel]] : [])] },
+      { k: "origin_tunnel_mode", label: "方式", type: "select", options: [["fallback", "回退：直连源站失败时才经隧道"], ["only", "只经隧道"]] },
+      { k: "origin_tunnel_fallback_status", label: "也算失败的状态码（回退方式，可选）", type: "numlist", hint: "源站回了这些状态码也改走隧道，如 502, 503, 504；可选 500、502–504、520–527、530，最多 8 个。连不上、超时、TLS 失败总会回退" },
+    ], { ...r, origin_node: o.node || "", origin_sni: o.sni, origin_host_header: o.host_header, origin_port: o.port, origin_scheme: o.scheme || "", origin_tunnel: o.tunnel || "", origin_tunnel_mode: o.tunnel_mode || "fallback", origin_tunnel_fallback_status: o.tunnel_fallback_status || [] }, v => {
       const origin = {};
-      for (const k of ["node", "sni", "host_header", "port", "scheme"]) {
+      for (const k of ["node", "sni", "host_header", "port", "scheme", "tunnel"]) {
         const x = v["origin_" + k]; delete v["origin_" + k];
         if (x !== null && x !== undefined && x !== "") origin[k] = x;
+      }
+      const mode = v.origin_tunnel_mode, statuses = v.origin_tunnel_fallback_status;
+      delete v.origin_tunnel_mode; delete v.origin_tunnel_fallback_status;
+      if (origin.tunnel) {
+        origin.tunnel_mode = mode;
+        if (mode === "fallback" && statuses.length) origin.tunnel_fallback_status = statuses;
       }
       return api(d.id ? "PUT" : "POST", `/zones/${S.zone}/dns_records` + (d.id ? "/" + d.id : ""), { ...v, origin });
     });
@@ -2478,8 +2649,9 @@ const A = {
     if (!(await confirmBox("移除 DKIM 密钥？", "转发出去的信将不再带这个域名的签名；DNS 里的公钥记录需要另行删除。", "移除"))) return;
     await api("PATCH", `/zones/${S.zone}/email`, { dkim_selector: null }); toast("已移除"); render();
   },
-  nodeEdit: d => openForm(d.id ? "编辑节点" : "添加节点", [
+  nodeEdit: d => { openForm(d.id ? "编辑节点" : "添加节点", [
     { k: "name", label: "名称", hint: "小写字母、数字、-" }, { k: "colo", label: "位置代号（机场三字码，如 NRT、CMH）", opt: 1, hint: "显示在报错页与 fucf-trace 的 colo；同一地点的多台机器用相同代号、不同 dc 区分（fl 以 dc 开头）" }, { k: "dc", label: "同地点机器编号（dc）", type: "number", min: 1, opt: 1 }, { k: "ipv4", label: "IPv4", opt: 1 }, { k: "ipv6", label: "IPv6", opt: 1 },
+    { type: "html", html: '<button type="button" class="lk" id="nodeLocate">按 IP 识别位置</button> <small id="nodeLocateHint">填好 IP 后自动按 GeoIP 填写位置代号、dc 与大洲（只填空着的项）</small>' },
     { k: "role", label: "节点角色", type: "select", def: "peer", options: [["peer", "Peer (完整控制面)"], ["accelerate", "Accelerate (纯加速节点)"]] },
     { k: "accel_hosts", label: "Accelerate 允许域名（逗号分隔，支持 *.domain）", type: "list" },
     { k: "continents", label: "负责的大洲", type: "multi", options: Object.entries(CONT) },
@@ -2493,7 +2665,35 @@ const A = {
     { k: "traffic_throttle_gb", label: "开始限速阈值（GB）", type: "number", step: "any", opt: 1 },
     { k: "rate_limit_mbps", label: "限速上限（Mbps）", type: "number", step: "any", opt: 1 },
     { k: "traffic_limit_gb", label: "第三档：停止服务阈值（GB）", type: "number", step: "any", opt: 1 },
-  ], d.id ? byId("nodes", d.id) : (d.name ? { name: d.name } : {}), v => api(d.id ? "PUT" : "POST", "/nodes" + (d.id ? "/" + d.id : ""), v)),
+  ], d.id ? byId("nodes", d.id) : (d.name ? { name: d.name } : {}), v => api(d.id ? "PUT" : "POST", "/nodes" + (d.id ? "/" + d.id : ""), v));
+    // the add-node dialog: where the typed address is, by GeoIP, fills what is still empty
+    const form = document.querySelector("#modal form"), hint = document.getElementById("nodeLocateHint");
+    if (!form || !hint) return;
+    const field = k => form.querySelector(`[name="${k}"]`);
+    let last = "";
+    const locate = async force => {
+      const ip = (field("ipv4").value || field("ipv6").value).trim();
+      if (!ip || (ip === last && !force)) return;
+      last = ip;
+      try {
+        const r = await api("POST", "/fleet/locate", { ip });
+        if (!r.colo) { hint.textContent = r.geoip ? "GeoIP 不知道这个地址在哪里" : "本节点没有加载 GeoIP 数据库（--geoip-db）"; return; }
+        if (!field("colo").value) field("colo").value = r.colo;
+        if (!field("dc").value && r.dc_suggestion) field("dc").value = r.dc_suggestion;
+        const conts = [...form.querySelectorAll('[name="continents"]')];
+        if (!conts.some(e => e.checked)) for (const e of conts) e.checked = (r.continents || []).includes(e.value);
+        hint.textContent = `${r.colo}${r.airport && r.airport.city ? "（" + r.airport.city + "）" : ""} · ${[r.city, r.country].filter(Boolean).join(", ")} · 可信度 ${({ medium: "中", low: "低" })[r.confidence] || r.confidence || "—"}${r.used_by ? ` · 注意：这个地址已属于节点 ${r.used_by}` : ""}`;
+      } catch (ex) { hint.textContent = ex.message; }
+    };
+    for (const k of ["ipv4", "ipv6"]) field(k).addEventListener("change", () => locate(false));
+    document.getElementById("nodeLocate").onclick = () => locate(true);
+  },
+  nodeDetectApply: async d => {
+    const what = { colo: "位置代号", ipv4: "IPv4", ipv6: "IPv6", continents: "负责的大洲", dc: "dc 编号" }[d.field] || d.field;
+    if (!(await confirmBox(`采用 ${d.node} 探测到的${what}？`, "将用节点最近一次自动探测的结果覆盖当前配置的这一项。", "采用", false))) return;
+    await api("POST", `/fleet/${encodeURIComponent(d.node)}/detect/apply`, { fields: [d.field] });
+    toast("已采用"); render();
+  },
   nodeDel: d => del("/nodes/" + d.id, "这个节点"),
   nodeContRm: async d => {
     const n = byId("nodes", d.id); if (!n.id) return;
@@ -2819,7 +3019,7 @@ Object.assign(A, {
 const ALERT_EVENTS = [
   ["node_offline", "节点离线（连续 3 次检查）"], ["sync_lagging", "同步落后（在线但 5 分钟未同步）"], ["certificate_failing", "证书签发失败或 14 天内到期"],
   ["traffic_limit", "节点流量到档"], ["under_attack", "被自动切到受攻击模式"], ["origin_errors", "5 分钟内回源错误达到阈值"],
-  ["new_script", "页面加载了新脚本（区域需在 Page Shield 里开启告警）"]];
+  ["new_script", "页面加载了新脚本（区域需在 Page Shield 里开启告警）"], ["vuln_patch_kev", "一小时内有 KEV 漏洞虚拟补丁命中"]];
 const ALERT_EV = Object.fromEntries(ALERT_EVENTS);
 async function viewAlerts() {
   const [channels, act] = await Promise.all([api("GET", "/alerts/channels"), api("GET", "/alerts/active")]);
@@ -2898,6 +3098,77 @@ Object.assign(A, {
   },
 });
 
+// ------------------------------------------------- vulnerability patches ----
+// Request signatures made from public exploit templates for CVEs (CISA KEV and
+// nuclei-templates), fetched by one node and replicated. Everything that comes
+// from the feeds is untrusted text: it is only ever shown through esc().
+const VUI = { f: "" };
+const VACT = { block: "拦截", log: "仅记录" };
+const VFILTERS = [["", "全部规则"], ["kev", "KEV 在野利用"], ["block", "正在拦截"], ["log", "仅记录"], ["probation", "观察期内"], ["disabled", "已停用"], ["hits", "有命中"]];
+const vulnShown = r => !VUI.f || (VUI.f === "kev" ? r.kev : VUI.f === "probation" ? r.on_probation : VUI.f === "disabled" ? !r.enabled : VUI.f === "hits" ? r.hits > 0 : r.action === VUI.f);
+const vulnAction = r => !r.enabled ? '<span class="st">已停用</span>'
+  : `<span class="tag ${r.action === "block" ? "bad" : ""}">${esc(VACT[r.action] || r.action)}</span>${r.on_probation ? ` <span class="tag warn" title="观察期到 ${esc(when(r.probation_until))}，之后按默认动作“${esc(VACT[r.default_action] || r.default_action)}”">观察期</span>` : ""}${r.override ? ' <span class="tag pri">单独设置</span>' : ""}`;
+async function viewVulnPatches() {
+  const [cfg, rules] = await Promise.all([api("GET", "/vuln_patches"), api("GET", "/vuln_patches/rules?per_page=5000")]);
+  C.vulnCfg = cfg;
+  C.vulnRules = rules;
+  const admin = me.role === "admin", st = cfg.status || {};
+  const shown = rules.filter(vulnShown);
+  const errs = (st.errors || []).length ? `<div class="note warn" style="margin:0 16px 14px">上次获取有问题，已有的规则照常生效：<ul>${st.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>` : "";
+  const status = card("规则源", admin ? btn("vulnRefresh", "立即获取", {}, "sm") + btn("vulnSettings", "设置", {}, "pri sm") : "",
+    `<div class="tiles">${tile("规则", num(st.rules), `其中 ${num(st.kev_rules)} 条是 KEV 在野利用`, "", "shield")}${tile("上次成功获取", st.last_success ? when(st.last_success) : "还没有", st.node ? "由节点 " + st.node : "", "", "data")}${
+      tile("模板", num(st.templates_converted), `${num(st.templates_skipped)} 个无法可靠转换，已跳过`, "", "code")}${tile("状态", cfg.enabled ? "开启" : "已关闭", cfg.enabled ? `每 ${cfg.interval_hours} 小时由 ${cfg.fetching_node || "—"} 获取` : "不获取也不检查", "", "bolt")}</div>` + errs +
+    setRow("默认动作", `KEV 列出的 CVE：<b>${esc(VACT[cfg.kev_action] || cfg.kev_action)}</b>；其他：<b>${esc(VACT[cfg.other_action] || cfg.other_action)}</b>${cfg.include_non_kev ? "" : "（不收录 KEV 之外的 CVE）"}。新规则先在观察期内只记录 ${esc(cfg.probation_hours)} 小时，再按默认动作执行。`, "") +
+    setRow("数据来源", `CISA KEV（公有领域）与 ProjectDiscovery nuclei-templates（MIT 许可）。${cfg.refresh_requested ? "已请求在 " + when(cfg.refresh_requested) + " 立即获取。" : ""}`, ""));
+  const list = card(`规则 <span class="cnt">${shown.length}</span>`,
+    `<select id="vulnFilter" aria-label="筛选规则">${VFILTERS.map(([v, t]) => `<option value="${v}" ${v === VUI.f ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>` +
+    (rules.length ? `<input type="search" placeholder="搜索 CVE 或说明" data-filter="vulnRules" value="${esc(F.vulnRules || "")}" aria-label="搜索漏洞虚拟补丁">` : ""),
+    table([
+      { label: "CVE", fmt: r => `<b class="mono">${esc(r.cve)}</b>${r.kev ? ` <span class="tag bad" title="${esc(r.kev_date ? "列入 KEV：" + r.kev_date : "KEV")}">KEV</span>` : ""}` },
+      { label: "说明", fmt: r => `<div style="white-space:normal;max-width:36em">${esc(r.description)}</div>` },
+      { label: "严重程度", fmt: r => show(r.severity) },
+      { label: "动作", fmt: vulnAction },
+      { label: "命中", fmt: r => (r.hits ? `<span title="${esc("最近一次 " + when(r.last_hit))}">${num(r.hits)}</span>` : '<span class="hint">0</span>'), cls: "num" },
+      { label: "加入于", fmt: r => when(r.added) },
+    ], shown, r => lk("vulnRule", "详情", { id: r.id }) + (admin ? lk("vulnOverride", "设置", { id: r.id }) : ""),
+    rules.length ? "<b>没有符合筛选的规则</b>" : `<b>还没有规则</b>${cfg.enabled ? "开启后由一个节点获取 KEV 目录和 nuclei 模板，几分钟内会出现在这里。" : "漏洞虚拟补丁已关闭。"}`, "vulnRules"));
+  return { title: "漏洞虚拟补丁", sub: "按公开漏洞自动更新的防火墙规则：从正被在野利用的 CVE（CISA KEV）和公开的漏洞利用模板（nuclei-templates）生成请求特征，只拦截看起来像公开利用代码的请求。它不能代替打补丁。命中记在安全事件里，来源 <code>vuln_patch</code>，规则 ID 是 CVE 编号；域名可以在自己的安全设置里关闭。",
+    acts: admin ? btn("vulnSettings", "设置", {}, "pri") : "", body: status + list };
+}
+Object.assign(VIEWS, { vulnpatch: viewVulnPatches });
+Object.assign(A, {
+  vulnSettings: () => openForm("漏洞虚拟补丁设置", [
+    { k: "enabled", label: "开启（关闭后不再获取，也不检查请求）", type: "check" },
+    { k: "kev_action", label: "KEV 列出的 CVE 的默认动作", type: "select", options: [["block", "拦截"], ["log", "仅记录"]] },
+    { k: "other_action", label: "其他 CVE 的默认动作", type: "select", options: [["block", "拦截"], ["log", "仅记录"]] },
+    { k: "include_non_kev", label: "也收录 KEV 之外的 CVE 模板", type: "check" },
+    { k: "probation_hours", label: "观察期（小时，0 = 立即按默认动作）", type: "number", min: 0, hint: "新规则在观察期内只记录不拦截，误报先出现在安全事件里" },
+    { k: "interval_hours", label: "获取间隔（小时）", type: "number", min: 1 },
+    { k: "max_rules", label: "规则数上限", type: "number", min: 1 },
+    { k: "kev_urls", label: "KEV 目录地址（https，多个用逗号分隔，依次尝试）", type: "list" },
+    { k: "index_url", label: "nuclei 模板索引地址（https）" },
+    { k: "templates_url", label: "nuclei 模板文件地址前缀（https）" },
+  ], C.vulnCfg || {}, v => api("PATCH", "/vuln_patches", v), true),
+  vulnRefresh: async () => { await api("POST", "/vuln_patches/refresh"); toast("已请求，获取的节点会在一分钟内开始"); render(); },
+  vulnOverride: d => {
+    const r = byId("vulnRules", d.id), o = r.override || {};
+    openForm("规则 " + (r.cve || d.id), [
+      { type: "head", label: `默认动作：${VACT[r.default_action] || r.default_action || "—"}${r.on_probation ? "（观察期内先只记录）" : ""}` },
+      { k: "enabled", label: "启用这条规则", type: "check" },
+      { k: "action", label: "动作", type: "select", options: [["default", "按默认（含观察期）"], ["block", "拦截（立即生效）"], ["log", "仅记录"]] },
+    ], { enabled: r.override ? o.enabled : true, action: o.action || "default" }, v => api("PATCH", "/vuln_patches/rules/" + encodeURIComponent(d.id), v));
+  },
+  vulnRule: d => {
+    const r = byId("vulnRules", d.id);
+    const sigs = (r.signatures || []).map(s => `<li><span class="mono">${esc(s.method)} ${esc(s.path || "（任意路径）")}</span>${(s.fragments || []).map(f => `<br><span class="hint">${esc(f.part)} 含</span> <code>${esc(f.value)}</code>`).join("")}</li>`).join("");
+    showBox(r.cve || d.id, `<p>${esc(r.description)}</p><dl class="kv">
+      <dt>规则 ID</dt><dd class="mono">${esc(r.id)}</dd><dt>KEV</dt><dd>${r.kev ? "是" + (r.kev_date ? "，" + esc(r.kev_date) + " 列入" : "") : "否"}</dd>
+      <dt>模板</dt><dd class="mono">${esc(r.template)}</dd><dt>来源</dt><dd class="mono" style="word-break:break-all">${esc(r.source)}</dd>
+      <dt>可信度</dt><dd>${esc(r.confidence)}</dd><dt>加入于</dt><dd>${when(r.added)}</dd><dt>观察期到</dt><dd>${when(r.probation_until)}</dd></dl>
+      <p class="hint">匹配下面任一种请求（路径不分大小写，查询串、请求体和请求头先解码再比较）：</p><ul>${sigs}</ul>`);
+  },
+});
+
 // ----------------------------------------------------------- hyperdrive ----
 // PostgreSQL databases that Workers query through each node's connection pool.
 // The password is written, never read back: the form leaves it empty, and an
@@ -2943,6 +3214,256 @@ Object.assign(A, {
   hdDel: d => del("/hyperdrive/configs/" + d.id, "这个 Hyperdrive 配置"),
 });
 
+// --------------------------------------------------------- auth service ----
+// The built-in OAuth 2.0 / OIDC provider (workers/auth/worker.js run by the
+// binary itself). Secrets are written, never read back: the API names them
+// only. Migration from the provider deployed as an ordinary Worker is a dry
+// run first; its plan is shown, and a second press runs it.
+const AUTH_STATUS = { active: ["ok", "运行中"], disabled: ["", "未开启"], unbound: ["warn", "已开启，但主机没有绑定（区域被删了？）"] };
+function confirmHtml(title, html, okText, danger) {
+  return new Promise(resolve => {
+    const m = document.getElementById("modal");
+    m.innerHTML = `<div class="ov center"><div class="dialog wide" role="alertdialog" aria-modal="true"><h2>${esc(title)}</h2><div class="boxb">${html}</div>
+      <div class="btns"><button type="button" data-x="0">取消</button>${okText ? `<button type="button" class="${danger ? "danger" : "pri"}" data-x="1">${esc(okText)}</button>` : ""}</div></div></div>`;
+    const done = v => { m.innerHTML = ""; document.removeEventListener("keydown", key); resolve(v); };
+    const key = e => { if (e.key === "Escape") done(false); };
+    document.addEventListener("keydown", key);
+    const ov = m.querySelector(".ov");
+    ov.onclick = e => { if (e.target.dataset.x) done(e.target.dataset.x === "1"); else if (e.target === ov) done(false); };
+    m.querySelector("[data-x]").focus();
+  });
+}
+async function viewAuthService() {
+  const s = await api("GET", "/auth_service");
+  C.authsvc = s;
+  const [cls, text] = AUTH_STATUS[s.status] || ["", s.status];
+  const admin = s.admin_url ? `<a class="btn sm" href="${esc(s.admin_url)}" target="_blank" rel="noopener">打开认证服务的管理页</a>` : "";
+  const settings = card("设置", btn("authEdit", "编辑", {}, "sm") + (s.enabled ? btn("authToggle", "关闭", { on: "" }, "danger sm") : btn("authToggle", "开启", { on: "1" }, "pri sm")),
+    setRow("状态", "", `<span class="st ${cls}">${esc(text)}</span>`) +
+    setRow("主机", "服务的全部路径都交给内置的 worker.js（/cdn-cgi/ 仍归边缘）。主机必须在本机群托管的区域里。", `<span class="mono">${esc(s.host || "—")}</span>`) +
+    setRow("签发者 (issuer)", "默认 https://主机；变量 ISSUER 可以改。", `<span class="mono">${esc(s.issuer || "—")}</span>`) +
+    setRow("PANEL_ORIGIN", "面板地址，给面板单点登录的回调用；变量 PANEL_ORIGIN 可以改。", `<span class="mono">${esc(s.panel_origin || "—")}</span>`) +
+    setRow("保留的存储", `KV 命名空间和 D1 数据库都叫 “fucf-auth (built-in)”，在 Workers & 存储里能看到，服务存在时不能删。`, `<span class="mono">KV ${esc(s.kv_namespace_id || "—")}<br>D1 ${esc(s.d1_database_id || "—")}</span>`) +
+    (s.migrated_from ? setRow("迁移自", "回滚时主机会交还给这个 Worker。", `<span class="mono">${esc(s.migrated_from)}</span>`) : ""));
+  const vars = card(`变量 <span class="cnt">${Object.keys(s.vars).length}</span>`, btn("authEdit", "编辑", {}, "sm"), table([
+    { label: "名称", fmt: r => `<span class="mono">${esc(r[0])}</span>` },
+    { label: "值", fmt: r => `<span class="mono">${esc(r[1])}</span>` },
+  ], Object.entries(s.vars), null, "没有变量。常用的有 LINUXDO_CLIENT_ID、GITHUB_CLIENT_ID、GOOGLE_CLIENT_ID、ISSUER。"));
+  const secrets = card(`密钥 <span class="cnt">${s.secrets.length}</span>`, btn("authSecret", "设置密钥", {}, "sm"), table([
+    { label: "名称", fmt: n => `<span class="mono">${esc(n)}</span>` },
+    { label: "值", fmt: () => '<span class="hint">已设置（只写不读）</span>' },
+  ], s.secrets, n => lk("authSecret", "改", { name: n }) + lk("authSecretDel", "清除", { name: n }, "bad"), "没有密钥。常用的有 LINUXDO_CLIENT_SECRET、GITHUB_CLIENT_SECRET、GOOGLE_CLIENT_SECRET。"));
+  const migrate = card("从 Worker 迁移", btn("authMigrate", "迁移（先预演）", {}, "pri sm") + (s.host ? btn("authRollback", "回滚", {}, "danger sm") : ""),
+    `<p class="hint">把以普通 Worker 部署的认证服务搬进来：复制它 AUTH_KV 里没过期的键（值、过期时间、元数据）、整个 AUTH_DB 数据库和它的变量（名字像密钥的变成密钥），再把它的主机在同一次配置变更里改指内置服务。旧 Worker 和它的存储原样保留，回滚就是把主机交还给它并关掉内置服务。迁移进行中发生的登录可能丢失，请挑空闲时做。</p>`);
+  return { title: "认证服务", sub: "内置的 OAuth 2.0 / OIDC 提供方（workers/auth/worker.js 随二进制更新），面板单点登录可以用它做签发者。只有管理员能看和改。",
+    acts: admin, body: settings + vars + secrets + migrate };
+}
+Object.assign(VIEWS, { authsvc: viewAuthService });
+const authPut = body => api("PUT", "/auth_service", body);
+function authPlanHtml(p) {
+  const li = (k, v) => `<li><b>${esc(k)}</b>：${v}</li>`;
+  const names = l => l.length ? l.map(n => `<span class="tag">${esc(n)}</span>`).join(" ") : '<span class="hint">无</span>';
+  const host = p.host ? `<span class="mono">${esc(p.host.hostname)}</span>（现在${p.host.served_by === "route" ? "通过路由" : "是自定义域"}${p.host.routes_removed.length ? "，会删掉路由 " + esc(p.host.routes_removed.join(", ")) : ""}）改指内置服务` : "不动";
+  return `<ul>${
+    li("来源 Worker", `<span class="mono">${esc(p.from_script)}</span>`) +
+    li("KV", `${num(p.kv.keys)} 个键`) +
+    li("D1", `${num(p.d1.rows)} 行：` + (p.d1.tables.map(t => `${esc(t.name)} ${num(t.rows)}`).join("，") || "没有表")) +
+    li("变量", names(p.vars)) + li("密钥（只列名字）", names(p.secrets)) + li("主机", host) +
+    li("内置存储现有", `${num(p.target.kv_keys)} 个键、${num(p.target.d1_rows)} 行${p.target.overwritten ? "，会被覆盖" : ""}`)
+  }</ul>` + (p.blocked_by.length ? `<p class="ferr">不能执行：${esc(p.blocked_by.join("；"))}</p>` : "");
+}
+async function authRunMigration(body) {
+  const plan = await api("POST", "/auth_service/migrate", Object.assign({}, body, { dry_run: true }));
+  const ok = await confirmHtml("迁移预演", authPlanHtml(plan), plan.blocked_by.length ? "" : "执行迁移", false);
+  if (!ok) return;
+  busy(true);
+  try { await api("POST", "/auth_service/migrate", Object.assign({}, body, { dry_run: false })); toast("已迁移"); }
+  finally { busy(false); render(); }
+}
+Object.assign(A, {
+  authEdit: () => {
+    const s = C.authsvc;
+    openForm("认证服务设置", [
+      { k: "enabled", label: "开启", type: "check" },
+      { k: "host", label: "主机", hint: "例如 auth.example.com：必须在本机群托管的区域里，不能是面板的主机名" },
+      { k: "vars", label: "变量 (JSON)", type: "json", hint: "不是机密的设置，整体替换；机密请用“设置密钥”" },
+      { k: "override_existing_origin", label: "主机已是别的 Worker 的自定义域时改指过来", type: "check" },
+      { k: "override_existing_dns_record", label: "替换主机上已有的 A / AAAA / CNAME 记录", type: "check" },
+    ], { enabled: s.enabled || !s.host, host: s.host, vars: s.vars }, async v => {
+      await authPut({ enabled: v.enabled, host: v.host.trim(), vars: v.vars, override_existing_origin: v.override_existing_origin, override_existing_dns_record: v.override_existing_dns_record });
+    });
+  },
+  authToggle: async d => {
+    if (!d.on && !(await confirmBox("关闭认证服务？", "主机会解绑、它的 DNS 记录会删掉，依赖它登录的地方（比如面板单点登录）会失效。设置、密钥和存储都保留。", "关闭"))) return;
+    await authPut({ enabled: !!d.on }); toast(d.on ? "已开启" : "已关闭"); render();
+  },
+  authSecret: d => openForm(d.name ? "修改密钥" : "设置密钥", [
+    { k: "name", label: "名称", readonly: !!d.name, hint: "例如 GITHUB_CLIENT_SECRET" },
+    { k: "value", label: "值", type: "password", auto: "new-password", hint: "保存后不会再显示" },
+  ], { name: d.name || "" }, async v => {
+    if (!v.value) throw new Error("值不能为空；要去掉请用“清除”");
+    await authPut({ secrets: { [v.name.trim()]: v.value } });
+  }),
+  authSecretDel: async d => {
+    if (!(await confirmBox(`清除密钥 ${d.name}？`, "认证服务从下一个请求起就读不到它了。", "清除"))) return;
+    await authPut({ secrets: { [d.name]: null } }); toast("已清除"); render();
+  },
+  authMigrate: async () => {
+    const workers = (await api("GET", "/workers/scripts")).map(w => w.id);
+    openForm("从 Worker 迁移认证服务", [
+      { k: "from_script", label: "来源 Worker", type: "select", options: workers.length ? workers : [""], hint: "它要有 AUTH_KV 和 AUTH_DB 两个绑定" },
+      { k: "move_host", label: "把它的主机改指内置服务", type: "check" },
+      { k: "host", label: "主机（它服务多个主机时才要填）", opt: true },
+      { k: "overwrite", label: "覆盖内置存储里已有的数据", type: "check" },
+      { k: "override_existing_dns_record", label: "替换主机上已有的记录（来源通过路由服务时需要）", type: "check" },
+    ], { move_host: true }, async v => {
+      const body = { from_script: v.from_script, move_host: v.move_host, overwrite: v.overwrite, override_existing_dns_record: v.override_existing_dns_record };
+      if (v.host) body.host = v.host.trim();
+      // the plan opens once this form has closed
+      setTimeout(() => run(() => authRunMigration(body)), 0);
+    });
+  },
+  authRollback: () => {
+    const s = C.authsvc;
+    openForm("回滚认证服务", [
+      { k: "to_script", label: "交还给哪个 Worker", hint: "默认是迁移来源；这个 Worker 必须还在" },
+      { k: "override_existing_dns_record", label: "替换主机上已有的记录", type: "check" },
+    ], { to_script: s.migrated_from || "" }, async v => {
+      await api("POST", "/auth_service/rollback", { to_script: v.to_script.trim() || null, override_existing_dns_record: v.override_existing_dns_record });
+    });
+  },
+});
+
+// ---------------------------------------------------------------- access ----
+// The account's Access settings: the OpenID Connect provider the edge signs
+// people in with, and the keys it signs their sessions with. The client
+// secret is written, never read back: an empty field keeps the stored one.
+async function viewAccess() {
+  const [s, k] = await Promise.all([api("GET", "/access/settings"), api("GET", "/access/keys")]);
+  C.accessSettings = s;
+  const e = s.effective || {};
+  const row = (label, value) => `<dt>${esc(label)}</dt><dd>${value}</dd>`;
+  const val = v => (v ? `<span class="mono">${esc(v)}</span>` : '<span class="hint">—</span>');
+  const settings = card("身份提供方（OpenID Connect）", btn("accessBuiltin", "用内置认证服务", {}, "sm") + btn("accessTest", "测试连接", {}, "sm") + btn("accessEdit", "编辑", {}, "pri sm"),
+    (e.team_host ? "" : '<div class="note warn">还没配置完：填好发行方（issuer）和客户端 ID 之后，Access 应用才能让人登录；在此之前要求登录的路径一律回 503。</div>') +
+    `<dl class="kv pad">${row("登录主机（team host）", val(e.team_host || s.team_host) + (s.team_host ? "" : ' <span class="hint">（默认：发行方的主机名）</span>'))
+      + row("发行方（issuer）", val(s.issuer)) + row("客户端 ID", val(s.client_id))
+      + row("客户端密钥", s.has_client_secret ? '<span class="st ok">已设置</span>' : '<span class="st">未设置（公开客户端，只用 PKCE）</span>')
+      + row("scope", val(e.scopes || s.scopes)) + row("回调地址（在身份提供方登记）", e.redirect_uri ? `${val(e.redirect_uri)} <button type="button" class="lk" data-copy="${esc(e.redirect_uri)}">复制</button>` : val(""))}</dl>` +
+    (C.accessTest ? `<div class="note">${esc(C.accessTest)}</div>` : ""));
+  const keys = card(`签名密钥 <span class="cnt">${k.keys.length}</span>`, btn("accessRotate", "轮换密钥", {}, "sm"), table([
+    { label: "Key ID", fmt: x => `<span class="mono">${esc(x.kid)}</span>` },
+    { label: "状态", fmt: x => (x.current ? '<span class="st ok">当前</span>' : `<span class="st">${x.retires_at ? "到 " + when(new Date(x.retires_at * 1000).toISOString()) + " 为止仍有效" : "已退役"}</span>`) },
+    { label: "创建于", fmt: x => when(x.created_on) },
+  ], k.keys, null, "<b>还没有签名密钥</b>保存设置时自动生成。") +
+    '<p class="hint">会话 Cookie 和发给源站的 <code>Cf-Access-Jwt-Assertion</code> 用当前密钥签名（ES256）；公钥在任何代理主机的 <code>/cdn-cgi/access/certs</code>。轮换后旧密钥在宽限期内仍然有效，已登录的人不会被踢出。私钥只在节点之间同步，任何接口都不返回。</p>');
+  return { title: "Access 设置", sub: "让 Access 应用要求访客登录：边缘自己跑 OpenID Connect 授权码流程（PKCE），按应用的规则决定谁能进，再把登录者的邮箱和签名过的令牌交给源站。",
+    body: settings + keys };
+}
+Object.assign(VIEWS, { access: viewAccess });
+Object.assign(A, {
+  accessEdit: () => {
+    const s = C.accessSettings || {};
+    openForm("编辑 Access 设置", [
+      { k: "issuer", label: "发行方（issuer）", hint: "身份提供方的 issuer URL，如 https://idp.example.com；会读取它的 /.well-known/openid-configuration" },
+      { k: "client_id", label: "客户端 ID" },
+      { k: "client_secret", label: "客户端密钥", type: "password", auto: "new-password", hint: s.has_client_secret ? "留空则沿用已保存的密钥" : "公开客户端可以不填" },
+      { k: "team_host", label: "登录主机（可选）", opt: 1, hint: "回调落在哪个主机名上：要是本机群代理的主机名。留空用发行方的主机名" },
+      { k: "scopes", label: "scope（可选）", opt: 1, hint: "空格分隔，必须含 openid；留空为 openid email profile" },
+    ], { issuer: s.issuer, client_id: s.client_id, team_host: s.team_host, scopes: s.scopes }, async v => {
+      const body = { issuer: v.issuer.trim(), client_id: v.client_id.trim(), team_host: (v.team_host || "").trim(), scopes: (v.scopes || "").trim() };
+      if (v.client_secret) body.client_secret = v.client_secret;
+      C.accessTest = "";
+      await api("PATCH", "/access/settings", body);
+    });
+  },
+  accessBuiltin: async () => {
+    const s = C.accessSettings || {};
+    openForm("用内置认证服务登录", [
+      { k: "team_host", label: "登录主机（可选）", opt: 1, hint: "留空用认证服务自己的主机名。会在认证服务里登记客户端 fucf-access（回调 https://登录主机/cdn-cgi/access/callback，不弹授权页），并把发行方、客户端 ID 和密钥填进这里的设置；要先在“认证服务”里开启它" },
+    ], { team_host: s.team_host || "" }, async v => {
+      C.accessTest = "";
+      await api("POST", "/access/settings/builtin", { team_host: (v.team_host || "").trim() });
+      toast("已改用内置认证服务");
+    });
+  },
+  accessTest: async () => {
+    const d = await api("POST", "/access/settings/test");
+    C.accessTest = `连接正常：发行方 ${d.issuer}，令牌端点 ${d.token_endpoint}，公钥 ${d.jwks_uri}${d.userinfo_endpoint ? "，userinfo " + d.userinfo_endpoint : ""}。`;
+    toast("身份提供方可以访问");
+    render();
+  },
+  accessRotate: async () => {
+    if (!(await confirmBox("轮换签名密钥？", "生成新的当前密钥；旧密钥在 24 小时宽限期内仍然有效，之后用它签的会话要重新登录。", "轮换", false))) return;
+    await api("POST", "/access/keys/rotate", {});
+    toast("已轮换");
+    render();
+  },
+});
+
+// -------------------------------------------------------------- tunnels ----
+// Like Cloudflare Tunnel: `fucf tunnel run --token …` on a machine inside a
+// network connects out to the edge, and records route to it (DNS record
+// editor: “经隧道回源”). The token is in the answer to a creation or a
+// rotation only, so it is shown once.
+const TUN_INGRESS = [{ hostname: "app.example.com", service: "http://127.0.0.1:8080" }, { service: "http_status:404" }];
+const tunTokenBox = (title, token) => showBox(title, `<p>令牌<b>只显示这一次</b>，请马上存好（它就是连接隧道的凭据，泄露了就轮换）：</p><div class="secret">${esc(token)}</div><button type="button" data-copy="${esc(token)}">复制令牌</button>
+  <p>在内网的机器上运行：</p><div class="secret">fucf tunnel run --token ${esc(token)}</div><button type="button" data-copy="fucf tunnel run --token ${esc(token)}">复制命令</button>
+  <p class="hint">也可以把令牌放进环境变量 FUCF_TUNNEL_TOKEN（systemd 的 EnvironmentFile），避免出现在进程列表里。连接地址被封时，加 --edge 节点IP 直接连指定节点。</p>`, "我已保存");
+async function viewTunnels() {
+  const tunnels = await api("GET", "/cfd_tunnel");
+  C.tunnels = tunnels;
+  const write = me.role !== "viewer";
+  const conns = t => t.connections.length
+    ? `<span class="st ok">在线 ${t.connections.length} 条</span><span class="sub">${esc([...new Set(t.connections.map(c => c.colo_name))].join("、"))}</span>`
+    : '<span class="st">离线</span>';
+  const list = card(`隧道 <span class="cnt">${tunnels.length}</span>`, "", table([
+    { label: "名称", fmt: t => `<b>${esc(t.name)}</b>` },
+    { label: "ID", fmt: t => `<span class="mono">${esc(t.id)}</span> <button type="button" class="lk" data-copy="${esc(t.id)}">复制</button>` },
+    { label: "状态", fmt: conns },
+    { label: "连接地址", fmt: t => `<span class="mono">${esc(t.connect_host)}</span>` },
+    { label: "客户端版本", fmt: t => show([...new Set(t.connections.map(c => c.client_version))]) },
+    { label: "创建于", fmt: t => when(t.created_at) },
+  ], tunnels, write ? t => lk("tunRules", "路由规则", { id: t.id }) + lk("tunRotate", "轮换令牌", { id: t.id }) + rowActs("tunEdit", "tunDel", { id: t.id }) : null,
+    `<b>还没有隧道</b>建一个隧道，在内网机器上运行客户端，再在 DNS 记录里选“经隧道回源”。${write ? "<br><br>" + btn("tunEdit", "创建隧道", {}, "pri") : ""}`));
+  return { title: "隧道", sub: "内网机器主动连到边缘（TLS 443，外观是普通 HTTPS），不需要公网 IP 或开端口。记录可以“只经隧道”回源，或在直连源站失败时“回退到隧道”。客户端连上任一节点即可，其他节点会转给它。",
+    acts: write ? btn("tunEdit", "创建隧道", {}, "pri") : "", body: list };
+}
+Object.assign(VIEWS, { tunnels: viewTunnels });
+Object.assign(A, {
+  tunEdit: d => {
+    const t = d.id ? byId("tunnels", d.id) : null;
+    const fields = [
+      { k: "name", label: "名称", hint: "同一个所有者下不能重名" },
+      { k: "connect_host", label: "连接地址（可选）", opt: 1, hint: "客户端连接的主机名（TLS SNI），要能解析到节点、并有有效证书；留空为面板的主机名。被封锁时换一个未被封的域名" },
+    ];
+    if (!t) fields.push({ k: "ingress", label: "路由规则（JSON，可以之后再改）", type: "json", defJson: TUN_INGRESS, hint: "按顺序匹配：hostname（精确或 *.前缀）、path（路径前缀，按整段匹配，可选）→ service（http://主机:端口、https://主机:端口 或 http_status:404）。只有最后一条可以不写 hostname，作为兜底" });
+    openForm(t ? "编辑隧道" : "创建隧道", fields, t ? { name: t.name, connect_host: t.connect_host } : {}, async v => {
+      const body = { name: v.name };
+      if (v.connect_host) body.connect_host = v.connect_host.trim();
+      if (!t) body.ingress = v.ingress;
+      const r = await api(t ? "PATCH" : "POST", "/cfd_tunnel" + (t ? "/" + t.id : ""), body);
+      if (!t) setTimeout(() => tunTokenBox("隧道已创建", r.token), 50);
+    });
+  },
+  tunRules: async d => {
+    const cfg = await api("GET", `/cfd_tunnel/${d.id}/configurations`);
+    openForm("路由规则", [
+      { type: "head", label: "按顺序匹配访问的主机名和路径，命中的第一条决定交给哪个内网服务；都不命中时，客户端用 --url 指定的服务，没有就是 404。保存后马上推送给在线的客户端。" },
+      { k: "ingress", label: "ingress（JSON 数组）", type: "json", hint: "例：[{\"hostname\":\"app.example.com\",\"service\":\"http://127.0.0.1:8080\"},{\"hostname\":\"*.example.com\",\"path\":\"/api\",\"service\":\"https://192.0.2.5:8443\",\"originRequest\":{\"noTLSVerify\":true,\"originServerName\":\"api.internal.example\",\"httpHostHeader\":\"api.internal.example\"}},{\"service\":\"http_status:404\"}]" },
+    ], { ingress: (cfg.config && cfg.config.ingress) || [] }, v => {
+      if (!Array.isArray(v.ingress)) throw new Error("ingress 是一个 JSON 数组");
+      return api("PUT", `/cfd_tunnel/${d.id}/configurations`, { config: { ingress: v.ingress } });
+    }, true);
+  },
+  tunRotate: async d => {
+    if (!(await confirmBox("轮换这个隧道的令牌？", "会生成新的令牌，旧令牌立即失效，用旧令牌的客户端会断开，要换上新令牌重新运行。", "轮换", false))) return;
+    const token = await api("POST", `/cfd_tunnel/${d.id}/token`);
+    await tunTokenBox("令牌已轮换", token); render();
+  },
+  tunDel: d => del("/cfd_tunnel/" + d.id, "这个隧道（还有记录在用时不能删除）"),
+});
+
 document.addEventListener("click", e => {
   const copy = e.target.closest("[data-copy]");
   if (copy) { navigator.clipboard.writeText(copy.dataset.copy).then(() => toast("已复制"), () => toast("复制失败", true)); return; }
@@ -2956,6 +3477,7 @@ document.addEventListener("click", e => {
 });
 document.addEventListener("change", e => {
   const el = e.target;
+  if (el.id === "vulnFilter") { VUI.f = el.value; return render(); }
   if (el.id === "zsw") return go(el.value ? `#/zone/${el.value}/${S.view === "zone" ? S.tab : "overview"}` : "#/zones");
   const key = el.dataset && el.dataset.set;
   if (!key) return;
@@ -3049,16 +3571,15 @@ document.addEventListener("drop", e => {
 // Pages showing live numbers refresh by themselves, unless that would get in the way.
 function autoOn() { try { return localStorage.getItem("fucf_autorefresh") !== "0"; } catch { return true; } }
 function AUTO_VIEWS(s) { return s && (s.view === "overview" || s.view === "fleet" || (s.view === "zone" && (s.tab === "overview" || s.tab === "analytics"))); }
-let lastRender = Date.now();
+let lastRender = Date.now(), refreshing = false;
 setInterval(async () => {
-  if (!token || !autoOn() || !AUTO_VIEWS(S) || document.hidden || Date.now() - lastRender < 25000) return;
+  if (refreshing || !token || !autoOn() || !AUTO_VIEWS(S) || document.hidden || Date.now() - lastRender < 25000) return;
   if (document.getElementById("modal").innerHTML.trim()) return; // a form or dialog is open
   const f = document.activeElement;
   if (f && /^(INPUT|SELECT|TEXTAREA)$/.test(f.tagName) && f.id !== "zsw") return;
   if (String(window.getSelection() || "")) return; // someone is copying something
-  const y = window.scrollY;
-  await render();
-  window.scrollTo(0, y);
+  refreshing = true;
+  try { await render({ quiet: true }); } finally { refreshing = false; }
 }, 5000);
 window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); });
 render();

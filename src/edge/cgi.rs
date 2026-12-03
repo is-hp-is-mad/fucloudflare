@@ -18,6 +18,7 @@
 //! - anything else: 404.
 
 use super::{full, warp, Body, Edge, EdgeError, TlsInfo};
+use crate::items::colo_and_dc;
 use crate::limits::{self, State};
 use hyper::header::{self, HeaderValue};
 use hyper::{Request, Response};
@@ -180,8 +181,6 @@ pub(super) fn plain(status: u16, body: &str) -> Response<Body> {
     resp
 }
 
-/// Split a node name into `(COLO, dc)`: trailing digits become `dc` (default 1),
-/// e.g. `us` -> `("US", 1)`, `us2` -> `("US", 2)`, unless overridden by `configured_dc`.
 /// Where this node is, as visitors are told (trace, error pages).
 pub struct Here {
     /// Airport code of the location.
@@ -201,14 +200,6 @@ impl Edge {
         let (colo, dc) = colo_and_dc(&node, me.and_then(|n| n.colo.as_deref()), me.and_then(|n| n.dc));
         Here { fl: format!("{dc}f{}", std::process::id()), colo, dc }
     }
-}
-
-fn colo_and_dc(node: &str, configured_colo: Option<&str>, configured_dc: Option<u32>) -> (String, u32) {
-    let trimmed = node.trim_end_matches(|c: char| c.is_ascii_digit());
-    let digits = &node[trimmed.len()..];
-    let colo = configured_colo.unwrap_or(if trimmed.is_empty() { node } else { trimmed }).to_ascii_uppercase();
-    let dc = configured_dc.unwrap_or_else(|| digits.parse::<u32>().ok().filter(|&n| n >= 1).unwrap_or(1));
-    (colo, dc)
 }
 
 /// Whether `ip` belongs to one of our own configured fucf edge nodes (`warp=fucf`),

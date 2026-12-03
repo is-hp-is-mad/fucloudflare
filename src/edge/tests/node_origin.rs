@@ -1,0 +1,278 @@
+//! NODE records end to end: the origin on a node of the fleet, reached by
+//! that node itself, from it or from another node that hands the request
+//! over; and the zones of users who are not administrators, whose origins
+//! may be neither inside the fleet nor on a private network.
+
+use super::*;
+use crate::store::{RecordOrigin, StoreError};
+
+const FLEET_TOKEN: &str = "test-only-fleet-token";
+
+/// A service on a node's loopback: says what it was asked, with the names
+/// of the headers that came, and echoes what is posted.
+async fn service(hits: Arc<AtomicUsize>) -> u16 {
+    let app = axum::Router::new().fallback(move |req: AxRequest| {
+        let hits = hits.clone();
+        async move {
+            use axum::response::IntoResponse;
+            hits.fetch_add(1, Ordering::SeqCst);
+            let host = req.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+            let fleet = req.headers().keys().any(|k| k.as_str().starts_with("fucf-node") || k.as_str().starts_with("fucf-tunnel"));
+            if req.method() == axum::http::Method::POST {
+                let body = axum::body::Body::from_stream(req.into_body().into_data_stream());
+                return ([("x-svc", "echo")], body).into_response();
+            }
+            format!("svc {} {} host={host} fleet-headers={fleet}", req.method(), req.uri()).into_response()
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+/// A plain-HTTP request to the listener at `port`.
+async fn ask_at(port: u16, method: &str, host: &str, uri: &str, extra: &str, body: &str) -> Reply {
+    let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    exchange(s, raw(method, host, uri, extra, body)).await
+}
+
+/// A NODE record `name` of `zone` that sends to `node`, port `port` there.
+fn node_record(store: &Store, zone: &str, name: &str, node: &str, port: u16) {
+    let mut r = rec(name, "NODE", node);
+    r.origin = Some(RecordOrigin { port: Some(port), ..Default::default() });
+    store.create_record(zone, r).unwrap();
+}
+
+/// A second edge of the same fleet (the same store): it and its plain-HTTP
+/// and HTTPS ports.
+async fn second_edge(env: &Env) -> (Arc<Edge>, u16, u16) {
+    let b = Arc::new(Edge::new(env.store.clone(), Arc::new(Cache::new(16 << 20)), Arc::new(Waf::new()), vec![]).unwrap());
+    let b_tls = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tls_port, port) = (b_tls.local_addr().unwrap().port(), b_http.local_addr().unwrap().port());
+    tokio::spawn(serve(b_tls, b.clone(), Some(tls::server_config(env.store.clone()).unwrap()), false));
+    tokio::spawn(serve(b_http, b.clone(), None, false));
+    (b, port, tls_port)
+}
+
+#[tokio::test]
+async fn a_node_record_reaches_the_loopback_of_this_node_and_of_another_one() {
+    let env = setup().await;
+    let (b, b_port, b_tls_port) = second_edge(&env).await;
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2" })).unwrap();
+    for (edge, name) in [(&env.edge, "a"), (&b, "b")] {
+        let _ = edge.node_name.set(name.into());
+        edge.tunnels.set_secret(FLEET_TOKEN);
+        edge.tunnels.addrs.lock().unwrap().insert("a".into(), ([127, 0, 0, 1], env.tls_port).into());
+        edge.tunnels.addrs.lock().unwrap().insert("b".into(), ([127, 0, 0, 1], b_tls_port).into());
+    }
+    // a zone of its own: the test zone's rules send everything to the test origin
+    let zone = env.store.create_zone("inside.example").unwrap().id;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let svc = service(hits.clone()).await;
+    node_record(&env.store, &zone, "app", "A", svc);
+    let r = env.store.list_records(&zone).unwrap().1.into_iter().find(|r| r.rtype == "NODE").unwrap();
+    assert_eq!((r.content.as_str(), r.proxied), ("a", true), "the node's name, always proxied");
+
+    // a itself: straight to its loopback
+    let r = ask_at(env.port, "GET", "app.inside.example", "/here?q=1", "", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("svc GET /here?q=1 host=app.inside.example fleet-headers=false"), "{}", r.body);
+    // b: handed over to a, signed, which sends it on to its loopback
+    let r = ask_at(b_port, "GET", "app.inside.example", "/via-b", "", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("svc GET /via-b host=app.inside.example fleet-headers=false"), "{}", r.body);
+    let posted = ask_at(b_port, "POST", "app.inside.example", "/up", "", "handed-over body").await;
+    assert!(posted.status == 200 && posted.body.contains("handed-over body"), "{} {}", posted.status, posted.body);
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    // another address on the node, and a port a rule sets
+    let other = service(Arc::new(AtomicUsize::new(0))).await;
+    let mut r = rec("api", "NODE", "b");
+    r.origin = Some(RecordOrigin { address: Some(" 127.0.0.1 ".into()), port: Some(1), ..Default::default() });
+    env.store.create_record(&zone, r).unwrap();
+    env.store.save_item::<OriginRule>(&zone, None, json!({ "expression": "http.host eq \"api.inside.example\"", "origin_port": other }), true).unwrap();
+    let r = ask_at(env.port, "GET", "api.inside.example", "/x", "", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("svc GET /x host=api.inside.example"), "{}", r.body);
+
+    // a forged hand-over from a visitor is no hand-over: dropped, and the request is a visitor's
+    let now = chrono::Utc::now().timestamp();
+    let forged = format!("Fucf-Node-Relay: {now} 127.0.0.1 {svc} http - app.inside.example {}\r\n", "ab".repeat(32));
+    let r = ask_at(env.port, "GET", "www.example.com", "/echo-headers", &forged, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("host: www.example.com") && !r.body.to_ascii_lowercase().contains("fucf-node"), "{}", r.body);
+    assert_eq!(hits.load(Ordering::SeqCst), 3, "the forged header reached nothing");
+}
+
+#[tokio::test]
+async fn a_node_record_to_a_node_that_is_not_there_is_a_530() {
+    let env = setup().await;
+    env.edge.tunnels.set_secret(FLEET_TOKEN);
+    let _ = env.edge.node_name.set("a".into());
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    let gone = env.store.save_node(None, json!({ "name": "gone", "ipv4": "192.0.2.9" })).unwrap();
+    let zone = env.store.create_zone("inside.example").unwrap().id;
+    node_record(&env.store, &zone, "app", "gone", 8080);
+    // the node leaves the fleet; its record stays
+    env.store.delete_node(&gone.id).unwrap();
+    let r = ask_at(env.port, "GET", "app.inside.example", "/", "", "").await;
+    assert_eq!(r.status, 530, "{}", r.body);
+}
+
+#[tokio::test]
+async fn records_and_rules_of_a_users_zone_cannot_name_private_origins_or_nodes() {
+    let env = setup().await;
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    let zone = env.store.create_zone_owned("user.example", "full", Some("u1".into()), true).unwrap();
+    assert!(zone.restricted_origins, "made by somebody who is not an administrator");
+    let zone = zone.id;
+    let proxied = |name: &str, t: &str, content: &str| {
+        let mut r = rec(name, t, content);
+        r.proxied = true;
+        r
+    };
+    for (t, content) in [("A", "127.0.0.1"), ("A", "10.1.2.3"), ("A", "169.254.169.254"), ("AAAA", "::1"), ("AAAA", "fd00::1"), ("A", "100.64.0.1")] {
+        let e = env.store.create_record(&zone, proxied("www", t, content)).unwrap_err();
+        assert!(matches!(&e, StoreError::Invalid(m) if m.contains("administrator")), "{t} {content}: {e:?}");
+    }
+    // a public origin is fine; so is a private address the edge never fetches (DNS only)
+    env.store.create_record(&zone, proxied("www", "A", "203.0.113.7")).unwrap();
+    env.store.create_record(&zone, rec("lan", "A", "10.1.2.3")).unwrap();
+    let e = env.store.create_record(&zone, proxied("in", "NODE", "a")).unwrap_err();
+    assert!(matches!(&e, StoreError::Invalid(m) if m.contains("administrator")), "{e:?}");
+    for rule in [json!({ "expression": "", "origin_node": "a" }), json!({ "expression": "", "origin_host": "192.168.1.1" })] {
+        let e = env.store.save_item::<OriginRule>(&zone, None, rule.clone(), true).unwrap_err();
+        assert!(matches!(&e, StoreError::Invalid(m) if m.contains("administrator")), "{rule}: {e:?}");
+    }
+    env.store.save_item::<OriginRule>(&zone, None, json!({ "expression": "", "origin_host": "origin.example.net" }), true).unwrap();
+    let e = env
+        .store
+        .save_item::<crate::items::SpectrumApp>(&zone, None, json!({ "protocol": "tcp/2222", "dns": { "name": "ssh" }, "origin_direct": ["tcp://127.0.0.1:22"] }), true)
+        .unwrap_err();
+    assert!(matches!(&e, StoreError::Invalid(m) if m.contains("administrator")), "{e:?}");
+}
+
+#[tokio::test]
+async fn a_zone_given_to_a_user_stops_reaching_private_origins_it_had() {
+    let env = setup().await;
+    // the test zone's origin is on 127.0.0.1: fine while it is the administrators'
+    assert_eq!(get(&env, "example.com", "/").await.status, 200);
+    let before = env.hits.load(Ordering::SeqCst);
+    // its owner becomes somebody who is no administrator (here, no longer exists)
+    env.store.set_zone_owner_async(&env.zone, Some("u1".into()), false).await.unwrap();
+    assert_eq!(env.store.restrict_origins_async(["root".to_string()].into()).await.unwrap(), 1);
+    assert!(env.store.get_zone(&env.zone).unwrap().restricted_origins);
+    let r = get(&env, "example.com", "/").await;
+    assert!(r.status >= 500, "{} {}", r.status, r.body);
+    // a name that leads to a private address through a CNAME is refused as well
+    let r = get(&env, "alias.example.com", "/").await;
+    assert!(r.status >= 500, "{} {}", r.status, r.body);
+    assert_eq!(env.hits.load(Ordering::SeqCst), before, "the origin on the loopback was not reached");
+    // given back to an administrator: as before
+    assert_eq!(env.store.restrict_origins_async(["root".to_string(), "u1".to_string()].into()).await.unwrap(), 1);
+    assert_eq!(env.store.restrict_origins_async(["root".to_string(), "u1".to_string()].into()).await.unwrap(), 0, "nothing more to change");
+    assert_eq!(get(&env, "example.com", "/").await.status, 200);
+}
+
+#[tokio::test]
+async fn which_zones_may_have_private_origins_follows_their_owners_roles() {
+    let store = temp_store();
+    let admins: std::collections::HashSet<String> = ["root".to_string()].into();
+    let theirs = store.create_zone("nobody.example").unwrap().id;
+    let root = store.create_zone_owned("root.example", "full", Some("root".into()), false).unwrap().id;
+    let user = store.create_zone_owned("user.example", "full", Some("u1".into()), false).unwrap().id;
+    assert_eq!(store.restrict_origins_async(admins.clone()).await.unwrap(), 1);
+    let flag = |id: &str| store.get_zone(id).unwrap().restricted_origins;
+    assert_eq!((flag(&theirs), flag(&root), flag(&user)), (false, false, true));
+    // the user becomes an administrator, root does not stay one
+    assert_eq!(store.restrict_origins_async(["u1".to_string()].into()).await.unwrap(), 2);
+    assert_eq!((flag(&theirs), flag(&root), flag(&user)), (false, true, false));
+}
+
+#[test]
+fn node_records_name_a_node_and_stand_alone() {
+    let store = temp_store();
+    store.save_node(None, json!({ "name": "jp", "ipv4": "192.0.2.50" })).unwrap();
+    let zone = store.create_zone("admin.example").unwrap().id;
+    let mut node = rec("in", "NODE", " JP ");
+    node.proxied = false;
+    let (_, r) = store.create_record(&zone, node).unwrap();
+    assert_eq!((r.content.as_str(), r.proxied), ("jp", true));
+    let e = store.create_record(&zone, rec("x", "NODE", "nowhere")).unwrap_err();
+    assert!(matches!(&e, StoreError::Invalid(m) if m.contains("no node 'nowhere'")), "{e:?}");
+    // not with addresses of elsewhere at the same name
+    let mut a = rec("in", "A", "203.0.113.7");
+    a.proxied = true;
+    assert!(matches!(store.create_record(&zone, a).unwrap_err(), StoreError::Conflict(_)));
+    // origin.address is a NODE record's; origin.node is now one
+    let mut a = rec("www", "A", "203.0.113.7");
+    a.proxied = true;
+    a.origin = Some(RecordOrigin { address: Some("::1".into()), ..Default::default() });
+    assert!(matches!(store.create_record(&zone, a.clone()).unwrap_err(), StoreError::Invalid(m) if m.contains("origin.address")));
+    a.origin = Some(RecordOrigin { node: Some("jp".into()), ..Default::default() });
+    assert!(matches!(store.create_record(&zone, a).unwrap_err(), StoreError::Invalid(m) if m.contains("NODE")));
+    let mut n = rec("in6", "NODE", "jp");
+    n.origin = Some(RecordOrigin { address: Some("[::1]".into()), tunnel: None, ..Default::default() });
+    let (_, r) = store.create_record(&zone, n).unwrap();
+    assert_eq!(r.origin.unwrap().address.as_deref(), Some("::1"));
+    let mut n = rec("in7", "NODE", "jp");
+    n.origin = Some(RecordOrigin { node: Some("jp".into()), ..Default::default() });
+    assert!(store.create_record(&zone, n).is_err());
+}
+
+#[tokio::test]
+async fn a_websocket_reaches_a_node_records_origin_through_another_node() {
+    let env = setup().await;
+    let (b, b_port, _) = second_edge(&env).await;
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2" })).unwrap();
+    for (edge, name) in [(&env.edge, "a"), (&b, "b")] {
+        let _ = edge.node_name.set(name.into());
+        edge.tunnels.set_secret(FLEET_TOKEN);
+        edge.tunnels.addrs.lock().unwrap().insert("a".into(), ([127, 0, 0, 1], env.tls_port).into());
+    }
+    // a raw service on a's loopback that takes the upgrade and echoes
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let mut seen = Vec::new();
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut buf).await.unwrap();
+            seen.extend_from_slice(&buf[..n]);
+        }
+        let head = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+        assert!(head.contains("upgrade: websocket") && !head.contains("fucf-node"), "{head}");
+        s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n").await.unwrap();
+        loop {
+            let n = s.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            s.write_all(&buf[..n]).await.unwrap();
+        }
+    });
+    let zone = env.store.create_zone("inside.example").unwrap().id;
+    node_record(&env.store, &zone, "ws", "a", ws_port);
+
+    let mut s = TcpStream::connect(("127.0.0.1", b_port)).await.unwrap();
+    s.write_all(b"GET /chat HTTP/1.1\r\nHost: ws.inside.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let mut head = Vec::new();
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await.unwrap().unwrap();
+        assert!(n > 0, "closed before the upgrade: {}", String::from_utf8_lossy(&head));
+        head.extend_from_slice(&buf[..n]);
+    }
+    let head = String::from_utf8_lossy(&head).to_string();
+    assert!(head.starts_with("HTTP/1.1 101") && head.to_ascii_lowercase().contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="), "{head}");
+    for msg in [&b"ping"[..], b"second message"] {
+        s.write_all(msg).await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], msg);
+    }
+}

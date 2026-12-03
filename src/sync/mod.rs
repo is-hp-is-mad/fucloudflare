@@ -179,7 +179,6 @@ impl PeerSync {
         crate::fleet::self_name(&self.store, &self.edge_ips, self.node_name.as_deref())
     }
 
-    #[allow(dead_code)]
     pub fn wake_push(&self) {
         self.push_notify.notify_one();
     }
@@ -241,6 +240,56 @@ impl PeerSync {
         let bytes = self.exchange(target, method, path, body, Duration::from_secs(30)).await?;
         let mut reply: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         Ok(reply["result"].take())
+    }
+
+    /// Call the API of the first peer that answers (in the order of
+    /// `--peers`) with the fleet token: how an accelerate node, which keeps
+    /// no configuration, changes the fleet's (see crate::detect::register).
+    pub async fn call_peers(&self, method: hyper::Method, path: &str, body: Value) -> Result<Value, String> {
+        let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+        let mut failures = Vec::new();
+        for target in &self.peers {
+            match self.call_peer(target, method.clone(), path, Some(bytes.clone())).await {
+                Ok(v) => return Ok(v),
+                Err(e) => failures.push(format!("{}: {e}", target.host)),
+            }
+        }
+        Err(if failures.is_empty() { "no peers".into() } else { failures.join("; ") })
+    }
+
+    /// The addresses the peers see this node's requests come from
+    /// (`GET /replication/whoami`), asked over IPv4 and over IPv6 apart:
+    /// what a host behind NAT can learn of its public addresses. Each with
+    /// the peer that said it; only an answer in the family of the
+    /// connection counts. Stops once both families are known.
+    pub async fn echo_addresses(&self) -> Vec<(IpAddr, String)> {
+        let mut out: Vec<(IpAddr, String)> = Vec::new();
+        for target in self.peers.iter().take(4) {
+            let addrs: Vec<IpAddr> = match target.host.parse::<IpAddr>() {
+                Ok(ip) => vec![ip],
+                Err(_) => match tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((target.host.as_str(), target.port))).await {
+                    Ok(Ok(found)) => found.map(|a| a.ip()).collect(),
+                    _ => Vec::new(),
+                },
+            };
+            for v6 in [false, true] {
+                if out.iter().any(|(ip, _)| ip.is_ipv6() == v6) {
+                    continue;
+                }
+                let Some(addr) = addrs.iter().find(|a| a.is_ipv6() == v6) else { continue };
+                let mut via = target.clone();
+                (via.host, via.alternates) = (addr.to_string(), Vec::new());
+                let Ok(bytes) = self.exchange(&via, hyper::Method::GET, "/replication/whoami", None, Duration::from_secs(5)).await else { continue };
+                let seen = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v["result"]["ip"].as_str()?.parse::<IpAddr>().ok());
+                if let Some(seen) = seen.map(|ip| ip.to_canonical()).filter(|ip| ip.is_ipv6() == v6) {
+                    out.push((seen, target.host.clone()));
+                }
+            }
+            if out.len() == 2 {
+                break;
+            }
+        }
+        out
     }
 
     /// Pull deltas from peer `idx`. Returns `true` if a new state was adopted.

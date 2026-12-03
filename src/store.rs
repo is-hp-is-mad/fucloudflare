@@ -59,6 +59,13 @@ pub struct Zone {
     /// administrators' only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// The owner is somebody who is not an administrator: the zone's
+    /// origins may then be no loopback, private or reserved address and no
+    /// node of the fleet (no `NODE` record, no `origin_node`), when its
+    /// records and rules are written and again when a request is sent on.
+    /// Kept up to date from the accounts (see [`Store::restrict_origins_async`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restricted_origins: bool,
     pub created_on: String,
     pub modified_on: String,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
@@ -114,15 +121,33 @@ pub struct RecordOrigin {
     /// Port of the origin.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// Route internally to this edge node (`127.0.0.1:<port>` if self, else `<node_ip>:<port>`).
+    /// Route internally to this edge node (`127.0.0.1:<port>` if self, else
+    /// `<node_ip>:<port>`). Kept for the records that have it: new ones take
+    /// a `NODE` record instead.
     #[serde(default, alias = "origin_node", skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// `NODE` records: the address the node connects to, on itself (127.0.0.1
+    /// when not given; ::1, another address or a host name it resolves).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// http or https, whatever the zone's ssl mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
     /// Share of the requests among the addresses of the name (1 to 100; 1 when not given).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weight: Option<u32>,
+    /// The tunnel (crate::tunnel) that reaches the origin, by id: always
+    /// (`tunnel_mode` `only`) or when the origin cannot be reached
+    /// (`fallback`, the default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<String>,
+    /// `only` or `fallback`; only with `tunnel`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel_mode: Option<String>,
+    /// Origin answers (502, 503, 504) that also send a `fallback` record's
+    /// request through the tunnel; by default only failures to connect do.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tunnel_fallback_status: Vec<u16>,
 }
 
 impl RecordOrigin {
@@ -147,9 +172,32 @@ impl RecordOrigin {
             host_header: host("origin.host_header", self.host_header)?,
             port: self.port,
             node: self.node.map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()),
+            address: match self.address.map(|a| a.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()).filter(|a| !a.is_empty()) {
+                Some(a) => Some(match a.parse::<std::net::IpAddr>() {
+                    Ok(ip) => ip.to_string(),
+                    Err(_) => crate::items::check_host("origin.address", &a)?,
+                }),
+                None => None,
+            },
             scheme: self.scheme.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
             weight: self.weight,
+            tunnel: self.tunnel.map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()),
+            tunnel_mode: self.tunnel_mode.map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()),
+            tunnel_fallback_status: self.tunnel_fallback_status,
         };
+        match (&origin.tunnel, origin.tunnel_mode.as_deref()) {
+            (None, Some(_)) => return invalid("origin.tunnel_mode goes with origin.tunnel"),
+            (None, None) if !origin.tunnel_fallback_status.is_empty() => return invalid("origin.tunnel_fallback_status goes with origin.tunnel"),
+            (Some(_), None | Some("only" | "fallback")) => {}
+            (Some(_), Some(other)) => return invalid(format!("origin.tunnel_mode must be only or fallback, not '{other}'")),
+            (None, None) => {}
+        }
+        if origin.tunnel_fallback_status.iter().any(|s| !matches!(s, 500 | 502 | 503 | 504 | 520..=527 | 530)) || origin.tunnel_fallback_status.len() > 8 {
+            return invalid("origin.tunnel_fallback_status takes at most 8 of 500, 502, 503, 504 and 520 to 527, 530");
+        }
+        if origin.tunnel_mode.as_deref() == Some("only") && !origin.tunnel_fallback_status.is_empty() {
+            return invalid("origin.tunnel_fallback_status is for the fallback mode");
+        }
         if origin.weight.is_some_and(|w| !(1..=100).contains(&w)) {
             return invalid("origin.weight must be between 1 and 100");
         }
@@ -231,6 +279,9 @@ pub struct Tombstones {
     pub hyperdrive_configs: BTreeMap<String, SyncMeta>,
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tunnels: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_hostnames: BTreeMap<String, SyncMeta>,
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -247,6 +298,16 @@ pub struct Tombstones {
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub workflow_instances: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub auth_services: BTreeMap<String, SyncMeta>,
+    pub access_apps: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub vuln_configs: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub vuln_rule_sets: BTreeMap<String, SyncMeta>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -295,6 +356,21 @@ pub struct Data {
     /// instance id (`Instance::key`); left out while empty, like waiting rooms.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_instances: Vec<crate::workers::workflows::Instance>,
+    /// The built-in OAuth 2.0 / OIDC provider (crate::workers::auth_service):
+    /// at most one, with the id `auth_service::ID`; left out while empty,
+    /// like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_services: Vec<crate::workers::auth_service::AuthService>,
+    /// The account's settings of the vulnerability patches
+    /// (crate::vulnpatch): at most one, with the id `vulnpatch::CONFIG_ID`;
+    /// left out while empty, like waiting rooms (the defaults apply).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vuln_configs: Vec<crate::vulnpatch::VulnConfig>,
+    /// The vulnerability patches' rule set, written by the node that fetches
+    /// the feeds: at most one, with the id `vulnpatch::SET_ID`; left out
+    /// while empty, like waiting rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vuln_rule_sets: Vec<crate::vulnpatch::VulnRuleSet>,
     pub nodes: Vec<EdgeNode>,
     pub steering: Vec<SteerRule>,
     pub local_proxy_rules: Vec<LocalProxyRule>,
@@ -327,6 +403,22 @@ pub struct Data {
     /// passwords included; left out while empty, like the widgets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
+    /// The hosts and paths of zones that need a sign-in (crate::edge::access);
+    /// left out while empty, like the widgets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub access_apps: Vec<crate::edge::access::app::AccessApp>,
+    /// The account's Access settings (identity provider, client), newest
+    /// wins as a whole; left out while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_settings: Option<crate::edge::access::keys::AccessSettings>,
+    /// The keys Access signs with (private keys included), newest wins as a
+    /// whole; left out while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_keys: Option<crate::edge::access::keys::AccessKeys>,
+    /// Tunnels to private networks (crate::tunnel), with the digests of
+    /// their secrets; left out while empty, like the widgets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<crate::tunnel::Tunnel>,
     /// Replication epoch UUID (changes if state is re-initialized).
     #[serde(default)]
     pub epoch: String,
@@ -376,6 +468,9 @@ pub struct ZoneSnap {
     /// The zone's Worker custom domains: host name to the script that
     /// answers all of it, ahead of the routes (see [`ZoneSnap::worker_for`]).
     pub worker_domains: HashMap<String, String>,
+    /// The zone's enabled Access applications (crate::edge::access::app::pick
+    /// chooses among them).
+    pub access: Vec<Arc<crate::edge::access::app::AccessApp>>,
 }
 
 impl ZoneSnap {
@@ -461,6 +556,16 @@ pub struct Snapshot {
     /// Custom hostnames by name: which zone serves the active ones, which
     /// ones wait for their first visitor (crate::custom_hostnames).
     pub custom_hostnames: crate::custom_hostnames::Index,
+    /// The Access settings in effect (crate::edge::access::keys::effective);
+    /// none: no sign-in can run.
+    pub access_settings: Option<crate::edge::access::keys::Effective>,
+    /// The Access signing keys, parsed.
+    pub access_keys: Arc<crate::edge::access::keys::Keyring>,
+    /// Tunnels by id (crate::tunnel).
+    pub tunnels: HashMap<String, crate::tunnel::Tunnel>,
+    /// The vulnerability patches, compiled (crate::vulnpatch::matcher);
+    /// `None` when they are off for the account or there are no rules.
+    pub vuln_patches: Option<Arc<crate::vulnpatch::matcher::Compiled>>,
 }
 
 /// Enabled rules of one zone, compiled, sorted by `key`. `$name` in an
@@ -514,6 +619,7 @@ impl Snapshot {
                     api_shield: Default::default(),
                     snippets: compile(&data.snippets, id, &lists, |r| r.enabled, |r| &r.expression, |r| r.priority).into_iter().map(|(s, e)| (Arc::new(s), e)).collect(),
                     worker_domains: crate::workers::domains::by_host(&data.worker_domains, id),
+                    access: data.access_apps.iter().filter(|a| a.enabled && a.meta.zone_id == id).cloned().map(Arc::new).collect(),
                 };
                 (id, snap)
             })
@@ -596,7 +702,13 @@ impl Snapshot {
             limited_offload,
             gfw_status,
             zones: by_id.into_values().map(|zs| (zs.zone.name.clone(), zs)).collect(),
-            workers: data.workers.iter().map(|w| (w.name.clone(), Arc::new(w.clone()))).collect(),
+            workers: data
+                .workers
+                .iter()
+                .map(|w| (w.name.clone(), Arc::new(w.clone())))
+                // the built-in OAuth provider runs as a script of its own (crate::workers::auth_service)
+                .chain(crate::workers::auth_service::builtin_script(data).map(|w| (w.name.clone(), Arc::new(w))))
+                .collect(),
             spectrum_apps: data.spectrum_apps.clone(),
             certs,
             nodes: data.nodes.iter().filter(|n| n.enabled).cloned().collect(),
@@ -615,6 +727,13 @@ impl Snapshot {
             },
             purges: data.purges.clone(),
             custom_hostnames,
+            access_settings: crate::edge::access::keys::effective(data.access_settings.as_ref()),
+            access_keys: Arc::new(crate::edge::access::keys::Keyring::build(data.access_keys.as_ref())),
+            tunnels: data.tunnels.iter().map(|t| (t.id.clone(), t.clone())).collect(),
+            vuln_patches: crate::vulnpatch::matcher::compiled(
+                data.vuln_configs.iter().find(|c| c.id == crate::vulnpatch::CONFIG_ID),
+                data.vuln_rule_sets.iter().find(|v| v.id == crate::vulnpatch::SET_ID),
+            ),
         }
     }
 
@@ -817,14 +936,32 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     for c in &mut d.hyperdrive_configs {
         bump(&mut c.sync);
     }
+    for t in &mut d.tunnels {
+        bump(&mut t.sync);
+    }
     for w in &mut d.workflows {
         bump(&mut w.sync);
     }
     for i in &mut d.workflow_instances {
         bump(&mut i.sync);
     }
+    for a in &mut d.auth_services {
+        bump(&mut a.sync);
+    }
+    for c in &mut d.vuln_configs {
+        bump(&mut c.sync);
+    }
+    for v in &mut d.vuln_rule_sets {
+        bump(&mut v.sync);
+    }
     if let Some(l) = &mut d.acme_lease {
         bump(&mut l.sync);
+    }
+    if let Some(s) = &mut d.access_settings {
+        bump(&mut s.sync);
+    }
+    if let Some(k) = &mut d.access_keys {
+        bump(&mut k.sync);
     }
     macro_rules! bump_items {
         ($($field:ident),* $(,)?) => {
@@ -849,6 +986,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         api_operations,
         snippets,
         worker_domains,
+        access_apps,
     );
     macro_rules! bump_tombs {
         ($($field:ident),* $(,)?) => {
@@ -885,12 +1023,17 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         alert_channels,
         challenge_widgets,
         hyperdrive_configs,
+        tunnels,
         custom_hostnames,
         api_operations,
         snippets,
         worker_domains,
         workflows,
         workflow_instances,
+        auth_services,
+        access_apps,
+        vuln_configs,
+        vuln_rule_sets,
     );
     sync_telemetry_projections(d);
     clock.advance_floor(max_ver.0, max_ver.1);
@@ -926,6 +1069,7 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.api_operations, durable_ttl_ms);
     prune(&mut d.tombstones.snippets, durable_ttl_ms);
     prune(&mut d.tombstones.worker_domains, durable_ttl_ms);
+    prune(&mut d.tombstones.access_apps, durable_ttl_ms);
     prune(&mut d.tombstones.nodes, durable_ttl_ms);
     prune(&mut d.tombstones.steering, durable_ttl_ms);
     prune(&mut d.tombstones.local_proxy_rules, durable_ttl_ms);
@@ -934,8 +1078,12 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.alert_channels, durable_ttl_ms);
     prune(&mut d.tombstones.challenge_widgets, durable_ttl_ms);
     prune(&mut d.tombstones.hyperdrive_configs, durable_ttl_ms);
+    prune(&mut d.tombstones.tunnels, durable_ttl_ms);
     prune(&mut d.tombstones.workflows, durable_ttl_ms);
     prune(&mut d.tombstones.workflow_instances, durable_ttl_ms);
+    prune(&mut d.tombstones.auth_services, durable_ttl_ms);
+    prune(&mut d.tombstones.vuln_configs, durable_ttl_ms);
+    prune(&mut d.tombstones.vuln_rule_sets, durable_ttl_ms);
     prune(&mut d.tombstones.purges, ephemeral_ttl_ms);
     prune(&mut d.tombstones.acme_challenges, ephemeral_ttl_ms);
 }
@@ -1006,9 +1154,22 @@ struct ConfigDeltaPayload {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    tunnels: Vec<crate::tunnel::Tunnel>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     workflows: Vec<crate::workers::workflows::Workflow>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     workflow_instances: Vec<crate::workers::workflows::Instance>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    auth_services: Vec<crate::workers::auth_service::AuthService>,
+    access_apps: Vec<crate::edge::access::app::AccessApp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_settings: Option<crate::edge::access::keys::AccessSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_keys: Option<crate::edge::access::keys::AccessKeys>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    vuln_configs: Vec<crate::vulnpatch::VulnConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    vuln_rule_sets: Vec<crate::vulnpatch::VulnRuleSet>,
     /// In a full snapshot, the collections it covers (all those named in
     /// [`SNAPSHOT_COLLECTIONS`] that the sender knows): an empty collection
     /// is not written out, so without this a collection the sender has none
@@ -1023,7 +1184,7 @@ struct ConfigDeltaPayload {
 /// whole truth for each of them: what is not in it was deleted, possibly so
 /// long ago that the sender no longer keeps the tombstone. Telemetry and the
 /// ACME lease are not among them: each is newest-wins by itself.
-const SNAPSHOT_COLLECTIONS: [&str; 31] = [
+const SNAPSHOT_COLLECTIONS: [&str; 36] = [
     "zones",
     "records",
     "firewall_rules",
@@ -1053,8 +1214,13 @@ const SNAPSHOT_COLLECTIONS: [&str; 31] = [
     "alert_channels",
     "challenge_widgets",
     "hyperdrive_configs",
+    "tunnels",
     "workflows",
     "workflow_instances",
+    "auth_services",
+    "access_apps",
+    "vuln_configs",
+    "vuln_rule_sets",
 ];
 
 /// What a full snapshot from a sender that does not list its collections
@@ -1123,8 +1289,13 @@ fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
     keep!(alert_channels, |c| c.id.clone());
     keep!(challenge_widgets, |w| w.id.clone());
     keep!(hyperdrive_configs, |c| c.id.clone());
+    keep!(tunnels, |t| t.id.clone());
     keep!(workflows, |w| w.name.clone());
     keep!(workflow_instances, crate::workers::workflows::Instance::key);
+    keep!(auth_services, |a| a.id.clone());
+    keep!(access_apps, |x| x.meta.id.clone());
+    keep!(vuln_configs, |c| c.id.clone());
+    keep!(vuln_rule_sets, |v| v.id.clone());
     changed
 }
 
@@ -1388,6 +1559,68 @@ impl Store {
             l.sync = stamp_next(d, clock, node, false);
             d.acme_lease = Some(l);
             Ok(())
+        })
+        .await
+    }
+
+    /// The account's Access settings as stored (crate::edge::access::keys),
+    /// client secret included.
+    pub fn access_settings(&self) -> Option<crate::edge::access::keys::AccessSettings> {
+        self.data.lock().unwrap().access_settings.clone()
+    }
+
+    /// Replace the account's Access settings with what `update` makes of the
+    /// stored ones (it keeps a secret the caller did not send). The first
+    /// signing key is made along, so that sign-ins do not have to.
+    pub async fn set_access_settings_async<F>(&self, update: F) -> Result<crate::edge::access::keys::AccessSettings, StoreError>
+    where
+        F: FnOnce(Option<&crate::edge::access::keys::AccessSettings>) -> Result<crate::edge::access::keys::AccessSettings, StoreError> + Send + 'static,
+    {
+        self.mutate_async(move |d, clock, node| {
+            let mut s = update(d.access_settings.as_ref())?;
+            s.modified_on = now();
+            s.sync = stamp_next(d, clock, node, false);
+            d.access_settings = Some(s.clone());
+            if d.access_keys.as_ref().is_none_or(|k| !k.keys.iter().any(|k| k.retires_at == 0)) {
+                let key = crate::edge::access::keys::new_key(now()).ok_or_else(|| StoreError::Io("no randomness for a signing key".into()))?;
+                let sync = stamp_next(d, clock, node, false);
+                d.access_keys = Some(crate::edge::access::keys::AccessKeys { keys: vec![key], sync });
+            }
+            Ok(s)
+        })
+        .await
+    }
+
+    /// The Access signing keys as stored, private keys included.
+    pub fn access_keys(&self) -> Option<crate::edge::access::keys::AccessKeys> {
+        self.data.lock().unwrap().access_keys.clone()
+    }
+
+    /// Make the first Access signing key, unless there is a current one
+    /// already (made here or replicated meanwhile). Whether one was made.
+    pub async fn ensure_access_keys_async(&self) -> Result<bool, StoreError> {
+        self.mutate_async(|d, clock, node| {
+            if d.access_keys.as_ref().is_some_and(|k| k.keys.iter().any(|k| k.retires_at == 0)) {
+                return Ok(false);
+            }
+            let key = crate::edge::access::keys::new_key(now()).ok_or_else(|| StoreError::Io("no randomness for a signing key".into()))?;
+            let sync = stamp_next(d, clock, node, false);
+            d.access_keys = Some(crate::edge::access::keys::AccessKeys { keys: vec![key], sync });
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Put a new Access signing key in place; the one it replaces keeps
+    /// checking out for `grace` seconds.
+    pub async fn rotate_access_keys_async(&self, grace: u64) -> Result<crate::edge::access::keys::AccessKeys, StoreError> {
+        self.mutate_async(move |d, clock, node| {
+            let now_secs = crate::edge::access::unix_now();
+            let current = d.access_keys.clone().unwrap_or_default();
+            let mut keys = crate::edge::access::keys::rotate(&current, now_secs, grace, now()).ok_or_else(|| StoreError::Io("no randomness for a signing key".into()))?;
+            keys.sync = stamp_next(d, clock, node, false);
+            d.access_keys = Some(keys.clone());
+            Ok(keys)
         })
         .await
     }
@@ -1680,6 +1913,37 @@ impl Store {
     pub async fn delete_hyperdrive_config_async(&self, id: &str) -> Result<(), StoreError> {
         let id_owned = id.to_string();
         self.mutate_async(move |d, clock, sync_node| apply_delete_hyperdrive_config(d, clock, sync_node, &id_owned)).await
+    }
+
+    // ---- tunnels (see crate::tunnel) ----
+
+    pub fn list_tunnels(&self) -> Vec<crate::tunnel::Tunnel> {
+        self.data.lock().unwrap().tunnels.clone()
+    }
+
+    pub fn get_tunnel(&self, id: &str) -> Option<crate::tunnel::Tunnel> {
+        self.data.lock().unwrap().tunnels.iter().find(|t| t.id == id).cloned()
+    }
+
+    /// Create (`id` none, for `owner`) or change a tunnel. `secret_sha256`:
+    /// the digest of a new secret, for a creation or a rotation; otherwise
+    /// the stored one stays. Every host name of its ingress rules must be
+    /// in a zone of its owner (any zone, for the administrators' tunnels).
+    pub async fn save_tunnel_async(
+        &self,
+        id: Option<&str>,
+        owner: Option<String>,
+        body: serde_json::Value,
+        secret_sha256: Option<String>,
+    ) -> Result<crate::tunnel::Tunnel, StoreError> {
+        let id_owned = id.map(str::to_string);
+        self.mutate_async(move |d, clock, sync_node| apply_save_tunnel(d, clock, sync_node, id_owned.as_deref(), owner, body, secret_sha256)).await
+    }
+
+    /// Delete a tunnel no record uses any more.
+    pub async fn delete_tunnel_async(&self, id: &str) -> Result<(), StoreError> {
+        let id_owned = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| apply_delete_tunnel(d, clock, sync_node, &id_owned)).await
     }
 
     // ---- local proxy rules ----
@@ -2015,15 +2279,38 @@ impl Store {
         self.mutate(move |d, clock, sync_node| create_owned(d, clock, sync_node, &name_owned, &kind_owned, ns, owner, guarded))
     }
 
-    /// Give a zone to another user, or (none) to the administrators only.
-    pub async fn set_zone_owner_async(&self, id: &str, owner: Option<String>) -> Result<Zone, StoreError> {
+    /// Give a zone to another user, or (none) to the administrators only;
+    /// `restricted`: that user is no administrator (see `Zone::restricted_origins`).
+    pub async fn set_zone_owner_async(&self, id: &str, owner: Option<String>, restricted: bool) -> Result<Zone, StoreError> {
         let id = id.to_string();
         self.mutate_async(move |d, clock, sync_node| {
             let pos = d.zones.iter().position(|z| z.id == id).ok_or(StoreError::ZoneNotFound)?;
             let sync = stamp_next(d, clock, sync_node, false);
             let z = &mut d.zones[pos];
-            (z.owner, z.modified_on, z.sync) = (owner, now(), sync);
+            (z.owner, z.restricted_origins, z.modified_on, z.sync) = (owner.clone(), owner.is_some() && restricted, now(), sync);
             Ok(z.clone())
+        })
+        .await
+    }
+
+    /// Bring every zone's `restricted_origins` in line with who its owner
+    /// is: `admins` are the ids of the users who are administrators. A zone
+    /// of nobody (the administrators') is not restricted; one of a user who
+    /// is not in `admins`, or no longer exists, is. The number of zones changed.
+    pub async fn restrict_origins_async(&self, admins: std::collections::HashSet<String>) -> Result<usize, StoreError> {
+        let want = move |z: &Zone| z.owner.as_ref().is_some_and(|o| !admins.contains(o));
+        if self.data.lock().unwrap().zones.iter().all(|z| z.restricted_origins == want(z)) {
+            return Ok(0);
+        }
+        self.mutate_async(move |d, clock, sync_node| {
+            let ids: Vec<String> = d.zones.iter().filter(|z| z.restricted_origins != want(z)).map(|z| z.id.clone()).collect();
+            for id in &ids {
+                let sync = stamp_next(d, clock, sync_node, false);
+                if let Some(z) = d.zones.iter_mut().find(|z| &z.id == id) {
+                    (z.restricted_origins, z.modified_on, z.sync) = (!z.restricted_origins, now(), sync);
+                }
+            }
+            Ok(ids.len())
         })
         .await
     }
@@ -2211,12 +2498,83 @@ impl Store {
             for op in plan(d)? {
                 match op {
                     DomainOp::Bind(b) => bound.push(apply_bind_worker_domain(d, clock, sync_node, &b)?),
-                    DomainOp::Unbind(id) => apply_unbind_worker_domain(d, clock, sync_node, &id)?,
+                    DomainOp::Unbind(id) => {
+                        // the built-in auth service's host goes only through its own endpoints
+                        crate::workers::auth_service::check_unbind(d, &id)?;
+                        apply_unbind_worker_domain(d, clock, sync_node, &id)?
+                    }
                 }
             }
             Ok(bound)
         })
         .await
+    }
+
+    /// The built-in OAuth provider's settings (crate::workers::auth_service), if
+    /// it was ever set up.
+    pub fn auth_service(&self) -> Option<crate::workers::auth_service::AuthService> {
+        self.data.lock().unwrap().auth_services.iter().find(|a| a.id == crate::workers::auth_service::ID).cloned()
+    }
+
+    /// The account's settings of the vulnerability patches (the defaults
+    /// until somebody changes them).
+    pub fn vuln_config(&self) -> crate::vulnpatch::VulnConfig {
+        self.data.lock().unwrap().vuln_configs.iter().find(|c| c.id == crate::vulnpatch::CONFIG_ID).cloned().unwrap_or_default()
+    }
+
+    /// The vulnerability patches' rule set (empty before the first fetch).
+    pub fn vuln_rule_set(&self) -> crate::vulnpatch::VulnRuleSet {
+        self.data.lock().unwrap().vuln_rule_sets.iter().find(|v| v.id == crate::vulnpatch::SET_ID).cloned().unwrap_or_default()
+    }
+
+    /// Change the settings of the vulnerability patches: `f` gets them as
+    /// they are and either returns them changed (checked again here) or
+    /// refuses; the result is stored with a fresh replication stamp.
+    pub async fn update_vuln_config_async<T, F>(&self, f: F) -> Result<(crate::vulnpatch::VulnConfig, T), StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut crate::vulnpatch::VulnConfig) -> Result<T, StoreError> + Send + 'static,
+    {
+        self.mutate_async(move |d, clock, node| {
+            let mut cfg = d.vuln_configs.iter().find(|c| c.id == crate::vulnpatch::CONFIG_ID).cloned().unwrap_or_default();
+            let out = f(&mut cfg)?;
+            cfg.validate()?;
+            cfg.id = crate::vulnpatch::CONFIG_ID.into();
+            cfg.modified_on = now();
+            d.local_rev = d.local_rev.saturating_add(1);
+            cfg.sync = clock.stamp(node, false, d.local_rev);
+            d.tombstones.vuln_configs.remove(crate::vulnpatch::CONFIG_ID);
+            d.vuln_configs.retain(|c| c.id != crate::vulnpatch::CONFIG_ID);
+            d.vuln_configs.push(cfg.clone());
+            Ok((cfg, out))
+        })
+        .await
+    }
+
+    /// Store the rule set a fetch made (see crate::vulnpatch::feed).
+    pub async fn put_vuln_rule_set_async(&self, mut set: crate::vulnpatch::VulnRuleSet) -> Result<(), StoreError> {
+        self.mutate_async(move |d, clock, node| {
+            set.id = crate::vulnpatch::SET_ID.into();
+            d.local_rev = d.local_rev.saturating_add(1);
+            set.sync = clock.stamp(node, false, d.local_rev);
+            d.tombstones.vuln_rule_sets.remove(crate::vulnpatch::SET_ID);
+            d.vuln_rule_sets.retain(|v| v.id != crate::vulnpatch::SET_ID);
+            d.vuln_rule_sets.push(set);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Change the built-in OAuth provider's settings, its custom domain and
+    /// what goes with it (crate::workers::auth_service, which holds every
+    /// rule about them) as one write: either all of `f`'s changes land or,
+    /// if it fails, none does.
+    pub async fn auth_service_async<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Data, &HlcClock, &str) -> Result<T, StoreError> + Send + 'static,
+    {
+        self.mutate_async(f).await
     }
 
     /// Change workflow definitions, instances or Worker workflow bindings
@@ -2248,7 +2606,7 @@ impl Store {
 /// what that takes): the records in the way go, the custom domain's own
 /// record is made unless it is there already, and the custom domain is
 /// saved (re-pointed, keeping its id, if the host name had one).
-fn apply_bind_worker_domain(
+pub(crate) fn apply_bind_worker_domain(
     d: &mut Data,
     clock: &HlcClock,
     sync_node: &str,
@@ -2289,7 +2647,7 @@ fn apply_bind_worker_domain(
 
 /// Remove a custom domain, then its record and the certificate pack binding
 /// ordered for it (each if it is still there; never a pack it did not order).
-fn apply_unbind_worker_domain(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
+pub(crate) fn apply_unbind_worker_domain(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
     use crate::workers::domains::WorkerDomain;
     let w = d.worker_domains.iter().find(|w| w.meta.id == id).cloned().ok_or(StoreError::NotFound)?;
     apply_delete_item::<WorkerDomain>(d, clock, sync_node, &w.meta.zone_id, id)?;
@@ -2522,6 +2880,57 @@ fn apply_save_hyperdrive_config(
     Ok(config)
 }
 
+fn apply_save_tunnel(
+    d: &mut Data,
+    clock: &HlcClock,
+    sync_node: &str,
+    id: Option<&str>,
+    owner: Option<String>,
+    body: serde_json::Value,
+    secret_sha256: Option<String>,
+) -> Result<crate::tunnel::Tunnel, StoreError> {
+    let old = match id {
+        Some(id) => Some(d.tunnels.iter().find(|t| t.id == id).cloned().ok_or(StoreError::NotFound)?),
+        None => None,
+    };
+    let mut tunnel = crate::tunnel::Tunnel::build(old.as_ref(), body, secret_sha256, d.tunnels.len())?;
+    if old.is_none() {
+        tunnel.owner = owner;
+    }
+    if d.tunnels.iter().any(|t| t.name == tunnel.name && t.owner == tunnel.owner && Some(t.id.as_str()) != id) {
+        return Err(StoreError::Conflict(format!("a tunnel named '{}' already exists", tunnel.name)));
+    }
+    // a user's tunnel answers only for names in that user's zones
+    if let Some(owner) = tunnel.owner.as_deref() {
+        let theirs = |host: &str| {
+            let host = host.strip_prefix("*.").unwrap_or(host);
+            d.zones.iter().any(|z| z.owner.as_deref() == Some(owner) && (host == z.name || host.strip_suffix(z.name.as_str()).is_some_and(|rest| rest.ends_with('.'))))
+        };
+        if let Some(r) = tunnel.ingress.iter().find(|r| !r.hostname.is_empty() && !theirs(&r.hostname)) {
+            return invalid(format!("ingress hostname '{}' is not in one of your zones", r.hostname));
+        }
+    }
+    (tunnel.id, tunnel.created_on, tunnel.modified_on) = stamp(&d.tunnels, id, |t| &t.id, |t| &t.created_on);
+    tunnel.sync = stamp_next(d, clock, sync_node, false);
+    d.tombstones.tunnels.remove(&tunnel.id);
+    upsert(&mut d.tunnels, tunnel.clone(), |t| &t.id);
+    Ok(tunnel)
+}
+
+/// A tunnel a record routes to stays until the record no longer does.
+fn apply_delete_tunnel(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
+    if !d.tunnels.iter().any(|t| t.id == id) {
+        return Err(StoreError::NotFound);
+    }
+    if let Some(r) = d.records.iter().find(|r| r.origin.as_ref().and_then(|o| o.tunnel.as_deref()) == Some(id)) {
+        return Err(StoreError::Conflict(format!("the record '{}' ({}) still routes to this tunnel", r.name, r.rtype)));
+    }
+    d.tunnels.retain(|t| t.id != id);
+    let tomb = stamp_next(d, clock, sync_node, true);
+    d.tombstones.tunnels.insert(id.to_string(), tomb);
+    Ok(())
+}
+
 /// A config a Worker is bound to stays until the binding is gone, as a
 /// script stays while a route uses it.
 fn apply_delete_hyperdrive_config(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) -> Result<(), StoreError> {
@@ -2664,7 +3073,7 @@ fn apply_save_item<T: Item>(
     Ok(item)
 }
 
-fn apply_delete_item<T: Item>(
+pub(crate) fn apply_delete_item<T: Item>(
     d: &mut Data,
     clock: &HlcClock,
     sync_node: &str,
@@ -2842,6 +3251,8 @@ fn create_owned(
     let zone = apply_create_zone(d, clock, sync_node, name, kind, default_ns)?;
     let z = d.zones.iter_mut().find(|z| z.id == zone.id).ok_or(StoreError::ZoneNotFound)?;
     z.owner = owner;
+    // made by somebody who is not an administrator (crate::tenancy)
+    z.restricted_origins = guarded;
     Ok(z.clone())
 }
 
@@ -2879,6 +3290,7 @@ fn apply_create_zone(
         origin_ca: None,
         signed_urls: None,
         owner: None,
+        restricted_origins: false,
         created_on: ts.clone(),
         modified_on: ts,
         sync,
@@ -2997,6 +3409,7 @@ fn apply_delete_zone(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) 
     cascade_items!(api_operations);
     cascade_items!(snippets);
     cascade_items!(worker_domains);
+    cascade_items!(access_apps);
 
     // challenges belong to a pack or to a custom hostname (by its id)
     let packs: HashSet<String> = d.certificate_packs.iter().map(|p| p.meta.id.clone()).chain(d.custom_hostnames.iter().map(|h| h.meta.id.clone())).collect();
@@ -3153,8 +3566,15 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         alert_channels: d.alert_channels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         challenge_widgets: d.challenge_widgets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         hyperdrive_configs: d.hyperdrive_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        tunnels: d.tunnels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         workflows: d.workflows.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         workflow_instances: d.workflow_instances.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        auth_services: d.auth_services.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        access_apps: d.access_apps.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
+        access_settings: d.access_settings.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
+        access_keys: d.access_keys.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
+        vuln_configs: d.vuln_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        vuln_rule_sets: d.vuln_rule_sets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
         tombstones: Tombstones {
             zones: filter_tombs(&d.tombstones.zones, since),
@@ -3187,8 +3607,13 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             alert_channels: filter_tombs(&d.tombstones.alert_channels, since),
             challenge_widgets: filter_tombs(&d.tombstones.challenge_widgets, since),
             hyperdrive_configs: filter_tombs(&d.tombstones.hyperdrive_configs, since),
+            tunnels: filter_tombs(&d.tombstones.tunnels, since),
             workflows: filter_tombs(&d.tombstones.workflows, since),
             workflow_instances: filter_tombs(&d.tombstones.workflow_instances, since),
+            auth_services: filter_tombs(&d.tombstones.auth_services, since),
+            access_apps: filter_tombs(&d.tombstones.access_apps, since),
+            vuln_configs: filter_tombs(&d.tombstones.vuln_configs, since),
+            vuln_rule_sets: filter_tombs(&d.tombstones.vuln_rule_sets, since),
         },
     };
     Ok(DomainDelta {
@@ -3373,6 +3798,7 @@ fn merge_delta_data(
     merge_items!(api_operations);
     merge_items!(snippets);
     merge_items!(worker_domains);
+    merge_items!(access_apps);
 
     changed |= merge_collection(&mut rev, clock, &mut d.workers, &mut d.tombstones.workers, payload.workers, payload.tombstones.workers, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.nodes, &mut d.tombstones.nodes, payload.nodes, payload.tombstones.nodes, |n| n.id.clone(), |n| &n.sync, |n| &mut n.sync);
@@ -3384,8 +3810,12 @@ fn merge_delta_data(
     changed |= merge_collection(&mut rev, clock, &mut d.alert_channels, &mut d.tombstones.alert_channels, payload.alert_channels, payload.tombstones.alert_channels, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.challenge_widgets, &mut d.tombstones.challenge_widgets, payload.challenge_widgets, payload.tombstones.challenge_widgets, |w| w.id.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.hyperdrive_configs, &mut d.tombstones.hyperdrive_configs, payload.hyperdrive_configs, payload.tombstones.hyperdrive_configs, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.tunnels, &mut d.tombstones.tunnels, payload.tunnels, payload.tombstones.tunnels, |t| t.id.clone(), |t| &t.sync, |t| &mut t.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.workflows, &mut d.tombstones.workflows, payload.workflows, payload.tombstones.workflows, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.workflow_instances, &mut d.tombstones.workflow_instances, payload.workflow_instances, payload.tombstones.workflow_instances, crate::workers::workflows::Instance::key, |i| &i.sync, |i| &mut i.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.auth_services, &mut d.tombstones.auth_services, payload.auth_services, payload.tombstones.auth_services, |a| a.id.clone(), |a| &a.sync, |a| &mut a.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.vuln_configs, &mut d.tombstones.vuln_configs, payload.vuln_configs, payload.tombstones.vuln_configs, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.vuln_rule_sets, &mut d.tombstones.vuln_rule_sets, payload.vuln_rule_sets, payload.tombstones.vuln_rule_sets, |v| v.id.clone(), |v| &v.sync, |v| &mut v.sync);
 
     // Keep purge ring bounded by newest `updated_ms`.
     if d.purges.len() > 50 {
@@ -3442,6 +3872,26 @@ fn merge_delta_data(
             rev = rev.saturating_add(1);
             lease.sync.local_rev = rev;
             d.acme_lease = Some(lease);
+            changed = true;
+        }
+    }
+
+    // The account's Access settings and keys, each newest-wins as a whole.
+    if let Some(mut s) = payload.access_settings {
+        observe_meta(clock, &mut s.sync, now_ms);
+        if d.access_settings.as_ref().is_none_or(|cur| s.sync.wins_over(&cur.sync)) {
+            rev = rev.saturating_add(1);
+            s.sync.local_rev = rev;
+            d.access_settings = Some(s);
+            changed = true;
+        }
+    }
+    if let Some(mut k) = payload.access_keys {
+        observe_meta(clock, &mut k.sync, now_ms);
+        if d.access_keys.as_ref().is_none_or(|cur| k.sync.wins_over(&cur.sync)) {
+            rev = rev.saturating_add(1);
+            k.sync.local_rev = rev;
+            d.access_keys = Some(k);
             changed = true;
         }
     }
@@ -3511,6 +3961,7 @@ fn merge_delta_data(
         cascade_tomb!(api_operations);
         cascade_tomb!(snippets);
         cascade_tomb!(worker_domains);
+        cascade_tomb!(access_apps);
     }
 
     // Bump SOA serial locally when records changed without the zone itself changing.
@@ -3531,14 +3982,33 @@ fn merge_delta_data(
 }
 
 pub fn proxiable(rtype: &str) -> bool {
-    matches!(rtype, "A" | "AAAA" | "CNAME")
+    matches!(rtype, "A" | "AAAA" | "CNAME" | "NODE")
+}
+
+/// The record type of an origin inside the fleet: the content names a node,
+/// which connects to an address of its own (`origin.address`, 127.0.0.1 by
+/// default). Always proxied; answered in DNS with the edge's addresses like
+/// any proxied record; only for zones of the administrators.
+pub const NODE: &str = "NODE";
+
+/// Why a zone whose owner is not an administrator may not have an origin.
+const RESTRICTED: &str = "this zone belongs to a user who is not an administrator";
+
+/// Is `content` (an IP address) one no public host has: loopback, private,
+/// reserved (see crate::edge::upstream::is_private_or_reserved_ip)?
+pub fn is_internal_address(content: &str) -> bool {
+    content.parse::<std::net::IpAddr>().is_ok_and(crate::edge::upstream::is_private_or_reserved_ip)
 }
 
 /// Normalize and validate a record against the zone and its sibling records.
 fn validate(d: &Data, zone: &Zone, mut r: RecordInput, exclude: Option<&str>) -> Result<RecordInput, StoreError> {
     r.rtype = r.rtype.trim().to_ascii_uppercase();
-    if !wire::SUPPORTED_TYPES.contains(&r.rtype.as_str()) {
+    let node = r.rtype == NODE;
+    if !node && !wire::SUPPORTED_TYPES.contains(&r.rtype.as_str()) {
         return invalid(format!("unsupported record type '{}'", r.rtype));
+    }
+    if node && zone.restricted_origins {
+        return invalid(format!("{RESTRICTED}: NODE records (origins inside the fleet) are for zones of administrators"));
     }
 
     let raw = r.name.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -3559,7 +4029,18 @@ fn validate(d: &Data, zone: &Zone, mut r: RecordInput, exclude: Option<&str>) ->
     if !matches!(r.rtype.as_str(), "MX" | "SRV") {
         r.priority = None;
     }
-    r.content = wire::normalize_content(&r.rtype, &r.content, r.priority).map_err(StoreError::Invalid)?;
+    if node {
+        // the name of a node of the fleet
+        let name = r.content.trim().to_ascii_lowercase();
+        match d.nodes.iter().find(|n| n.name.eq_ignore_ascii_case(&name)) {
+            Some(n) => r.content = n.name.to_ascii_lowercase(),
+            None if name.is_empty() => return invalid("a NODE record's content is the name of a node of the fleet"),
+            None => return invalid(format!("there is no node '{name}' (a NODE record's content is the name of a node of the fleet)")),
+        }
+        r.proxied = true;
+    } else {
+        r.content = wire::normalize_content(&r.rtype, &r.content, r.priority).map_err(StoreError::Invalid)?;
+    }
 
     if r.ttl != 1 && !(30..=86400).contains(&r.ttl) {
         return invalid("ttl must be 1 (automatic) or between 30 and 86400");
@@ -3572,7 +4053,36 @@ fn validate(d: &Data, zone: &Zone, mut r: RecordInput, exclude: Option<&str>) ->
         None => None,
     };
     if r.origin.is_some() && !proxiable(&r.rtype) {
-        return invalid(format!("origin options are for records that can be proxied (A, AAAA, CNAME), not {}", r.rtype));
+        return invalid(format!("origin options are for records that can be proxied (A, AAAA, CNAME, NODE), not {}", r.rtype));
+    }
+    if let Some(o) = &r.origin {
+        if node && (o.tunnel.is_some() || o.node.is_some()) {
+            return invalid("a NODE record already names the node it goes to: origin.tunnel and origin.node are for the other records");
+        }
+        if !node && o.address.is_some() {
+            return invalid("origin.address is for NODE records");
+        }
+        // origin.node is now a record type of its own; a record that had it
+        // keeps it while it is not changed
+        let before = exclude.and_then(|id| d.records.iter().find(|o| o.id == id)).and_then(|o| o.origin.as_ref()).and_then(|o| o.node.as_ref());
+        if o.node.is_some() && (zone.restricted_origins || o.node.as_ref() != before) {
+            return invalid("origin.node is replaced by NODE records: make one, with the node as its content, for this name");
+        }
+    }
+    if zone.restricted_origins && r.proxied && matches!(r.rtype.as_str(), "A" | "AAAA") && is_internal_address(&r.content) {
+        return invalid(format!("{RESTRICTED}: a proxied record cannot point at a loopback, private or reserved address ({})", r.content));
+    }
+    if let Some(id) = r.origin.as_ref().and_then(|o| o.tunnel.as_deref()) {
+        if !r.proxied {
+            return invalid("origin.tunnel is for proxied records");
+        }
+        // a tunnel and the zone it serves have the same owner, both ways
+        // (crate::tenancy): nobody routes a name to another user's network
+        // or another user's name to their own
+        match d.tunnels.iter().find(|t| t.id == id) {
+            Some(t) if t.owner == zone.owner => {}
+            _ => return invalid(format!("origin.tunnel: there is no tunnel '{id}' of this zone's owner")),
+        }
     }
     if at_apex && r.rtype == "NS" {
         return invalid("apex NS records are managed by the platform");
@@ -3592,6 +4102,11 @@ fn validate(d: &Data, zone: &Zone, mut r: RecordInput, exclude: Option<&str>) ->
         // At the apex a CNAME is flattened into addresses when answering, so
         // it only excludes other sources of addresses (and a second CNAME).
         let both_addresses = [&o.rtype, &r.rtype].iter().all(|t| matches!(t.as_str(), "CNAME" | "A" | "AAAA"));
+        // a name goes to nodes of the fleet or to origins elsewhere, not both
+        let mixed = [&o.rtype, &r.rtype].iter().all(|t| matches!(t.as_str(), "CNAME" | "A" | "AAAA" | NODE)) && (o.rtype == NODE) != (r.rtype == NODE);
+        if mixed {
+            return Err(StoreError::Conflict(format!("NODE records cannot coexist with A, AAAA or CNAME records at '{}'", r.name)));
+        }
         if either_cname && at_apex && both_addresses {
             return Err(StoreError::Conflict("a CNAME at the zone apex cannot coexist with address records or another CNAME".into()));
         }
@@ -3907,6 +4422,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn access_apps_settings_and_keys_replicate_and_the_newest_settings_win() {
+        use crate::edge::access::app::AccessApp;
+        use crate::edge::access::keys::AccessSettings;
+        let (peer, accel, zone) = peer_and_accelerate_node().await;
+        for (name, path) in [("keep", "/admin"), ("drop", "/old")] {
+            peer.save_item::<AccessApp>(&zone, None, serde_json::json!({ "name": name, "domain": "accel.test", "paths": [path], "include": { "everyone": true } }), true).unwrap();
+        }
+        let settings = AccessSettings { issuer: "https://idp.example.com".into(), client_id: "fucf".into(), client_secret: "test-only-secret".into(), ..Default::default() };
+        peer.set_access_settings_async(move |_| Ok(settings)).await.unwrap();
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        assert_eq!(accel.snapshot().zones["accel.test"].access.len(), 2, "enforced on the accelerate node");
+        assert_eq!(accel.access_settings().unwrap().client_secret, "test-only-secret");
+        assert_eq!(accel.access_keys(), peer.access_keys(), "one signing key for the fleet");
+        assert!(!accel.snapshot().access_keys.keys.is_empty());
+
+        // a newer change wins, an older one does not come back
+        peer.set_access_settings_async(|s| Ok(AccessSettings { client_id: "newer".into(), ..s.cloned().unwrap() })).await.unwrap();
+        let rotated = peer.rotate_access_keys_async(600).await.unwrap();
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        assert_eq!(accel.access_settings().unwrap().client_id, "newer");
+        assert_eq!(accel.access_keys().unwrap().keys, rotated.keys);
+        assert!(!accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap(), "nothing new the second time");
+
+        // deletions travel, and a full resync drops what lost its tombstone
+        let gone = peer.items::<AccessApp>(&zone).unwrap().into_iter().find(|a| a.name == "drop").unwrap().meta.id;
+        peer.delete_item::<AccessApp>(&zone, &gone).unwrap();
+        peer.force_tombstone_gc_for_test(DURABLE_TOMBSTONE_TTL_MS + 10_000);
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        let left: Vec<String> = accel.items::<AccessApp>(&zone).unwrap().into_iter().map(|a| a.name).collect();
+        assert_eq!(left, ["keep"]);
+        peer.delete_zone(&zone).unwrap();
+        assert!(peer.data.lock().unwrap().access_apps.is_empty());
+    }
+
+    #[tokio::test]
     async fn hyperdrive_configs_replicate_with_their_password_and_a_bound_one_is_not_deleted() {
         let (peer, accel, _) = peer_and_accelerate_node().await;
         let origin = |host: &str| serde_json::json!({ "scheme": "postgres", "host": host, "port": 5432, "database": "shop", "user": "app", "password": "test-only-password" });
@@ -3934,6 +4484,63 @@ mod tests {
         let left: Vec<String> = accel.list_hyperdrive_configs().into_iter().map(|c| c.name).collect();
         assert_eq!(left, ["keep"]);
         assert_eq!(accel.get_worker("hd").unwrap().hyperdrive_bindings["DB"], keep.id);
+    }
+
+    #[tokio::test]
+    async fn tunnels_replicate_with_their_digest_and_a_deletion_travels() {
+        let (peer, accel, _) = peer_and_accelerate_node().await;
+        let (_, digest) = crate::tunnel::new_secret();
+        let body = |name: &str| serde_json::json!({ "name": name, "connect_host": "edge.example.com", "ingress": [{ "hostname": "app.accel.test", "service": "http://127.0.0.1:8080" }] });
+        let keep = peer.save_tunnel_async(None, None, body("keep"), Some(digest.clone())).await.unwrap();
+        let drop = peer.save_tunnel_async(None, None, body("drop"), Some(digest.clone())).await.unwrap();
+        assert!(matches!(peer.save_tunnel_async(None, None, body("keep"), Some(digest.clone())).await, Err(StoreError::Conflict(_))));
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        // every node checks a client's secret against the digest, and routes by the rules
+        let there = accel.get_tunnel(&keep.id).unwrap();
+        assert_eq!((there.secret_sha256.as_str(), there.ingress.len()), (digest.as_str(), 1));
+        assert_eq!(accel.snapshot().tunnels.len(), 2);
+        peer.delete_tunnel_async(&drop.id).await.unwrap();
+        peer.force_tombstone_gc_for_test(DURABLE_TOMBSTONE_TTL_MS + 10_000);
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        let left: Vec<String> = accel.list_tunnels().into_iter().map(|t| t.name).collect();
+        assert_eq!(left, ["keep"]);
+    }
+
+    #[tokio::test]
+    async fn the_vulnerability_patches_replicate_and_old_state_without_them_still_loads() {
+        let (peer, accel, _) = peer_and_accelerate_node().await;
+        peer.update_vuln_config_async(|c| c.set_override("CVE-2021-41773", &serde_json::json!({ "enabled": false })).map(|_| ())).await.unwrap();
+        let rule = crate::vulnpatch::VulnRule {
+            id: "CVE-2021-41773".into(),
+            cve: "CVE-2021-41773".into(),
+            description: "Apache 2.4.49 - Path Traversal".into(),
+            severity: "high".into(),
+            kev: true,
+            kev_date: "2021-11-03".into(),
+            confidence: "high".into(),
+            template: "CVE-2021-41773".into(),
+            source: "https://templates.example.com/x.yaml".into(),
+            added: 1,
+            fetched: 1,
+            signatures: vec![crate::vulnpatch::Signature { method: "GET".into(), path: vec!["/icons/../etc/passwd".into()], tokens: vec![] }],
+        };
+        peer.put_vuln_rule_set_async(crate::vulnpatch::VulnRuleSet { version: 3, rules: vec![rule], ..Default::default() }).await.unwrap();
+        assert!(peer.snapshot().vuln_patches.is_some());
+        assert!(accel.merge_delta(&peer.export_since(0, None).unwrap(), &accel.clock()).unwrap());
+        assert_eq!(accel.vuln_rule_set().version, 3);
+        assert!(accel.vuln_config().overrides.contains_key("CVE-2021-41773"));
+        assert!(accel.snapshot().vuln_patches.is_some(), "the accelerate node evaluates them too");
+        // state written before they existed has neither collection nor zone setting
+        let mut old = serde_json::to_value(&*peer.data.lock().unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("vuln_configs");
+        old.as_object_mut().unwrap().remove("vuln_rule_sets");
+        old["zones"][0]["settings"].as_object_mut().unwrap().remove("vuln_patches");
+        let back: Data = serde_json::from_value(old).unwrap();
+        assert!(back.vuln_rule_sets.is_empty() && back.vuln_configs.is_empty());
+        assert_eq!(back.zones[0].settings.vuln_patches, "default");
+        // and a node that has none writes none (the configuration version stays the old one)
+        let fresh = serde_json::to_value(Data::default()).unwrap();
+        assert!(fresh.get("vuln_configs").is_none() && fresh.get("vuln_rule_sets").is_none());
     }
 
     #[tokio::test]
@@ -3995,7 +4602,7 @@ mod tests {
         accel.merge_delta(&full, &accel.clock()).unwrap();
         assert_eq!(accel.data.lock().unwrap().ip_lists.len(), 1);
         // and one that lists IP lists but sends none has deleted them all
-        full.payload.as_object_mut().unwrap().insert("collections".into(), serde_json::json!(SNAPSHOT_COLLECTIONS));
+        full.payload.as_object_mut().unwrap().insert("collections".into(), serde_json::json!(SNAPSHOT_COLLECTIONS.as_slice()));
         assert!(accel.merge_delta(&full, &accel.clock()).unwrap());
         assert!(accel.data.lock().unwrap().ip_lists.is_empty());
     }

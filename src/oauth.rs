@@ -113,6 +113,10 @@ pub enum Trouble {
     Transport(&'static str, String),
 }
 
+/// The most of an issuer's answer that is read: token, user info and
+/// discovery answers are a few KiB.
+pub const MAX_ANSWER: usize = 1 << 20;
+
 /// One request to the issuer, through this node's own upstream client.
 pub async fn send(edge: &Edge, url: &str, method: Method, headers: Vec<(&str, String)>, body: Bytes) -> Result<(StatusCode, Bytes), Trouble> {
     use http_body_util::BodyExt;
@@ -131,7 +135,11 @@ pub async fn send(edge: &Edge, url: &str, method: Method, headers: Vec<(&str, St
     }
     let resp = edge.upstream.send(&target, req).await.map_err(|e| Trouble::Transport(transport_class(&e), format!("{e:?}")))?;
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.map_err(|e| Trouble::Transport("read", e.to_string()))?.to_bytes();
+    let bytes = http_body_util::Limited::new(resp.into_body(), MAX_ANSWER)
+        .collect()
+        .await
+        .map_err(|e| Trouble::Transport("read", e.to_string()))?
+        .to_bytes();
     Ok((status, bytes))
 }
 
@@ -167,7 +175,13 @@ pub fn token_form(x: &Exchange<'_>) -> String {
 /// short code for the panel (see the module comment); the details are
 /// logged here.
 pub async fn exchange(edge: &Edge, x: &Exchange<'_>, retries_ms: &[u64]) -> Result<Value, String> {
-    let url = endpoint(x.issuer, "token");
+    exchange_at(edge, &endpoint(x.issuer, "token"), x, retries_ms).await
+}
+
+/// [`exchange`] at a token endpoint named by the issuer's discovery
+/// document (Access, crate::edge::access) instead of `{issuer}/token`.
+pub async fn exchange_at(edge: &Edge, url: &str, x: &Exchange<'_>, retries_ms: &[u64]) -> Result<Value, String> {
+    let url = url.to_string();
     let host = Target::from_url(&url).map(|t| t.host).unwrap_or_default();
     let form = token_form(x);
     let mut waits = retries_ms.iter();
