@@ -254,9 +254,10 @@ pub async fn forward(
         .map(str::to_string)
         .unwrap_or_else(|| host.to_string());
 
-    let is_upgrade = req.version() == hyper::Version::HTTP_11 && req.headers().contains_key(header::UPGRADE);
+    // WebSocket only, as in `Edge::fetch` (see `wants_websocket`); any other `Upgrade` is dropped below
+    let is_upgrade = req.version() == hyper::Version::HTTP_11 && super::wants_websocket(req.headers());
     let on_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut req));
-    let upgrade_proto = req.headers().get(header::UPGRADE).cloned().filter(|_| is_upgrade);
+    let upgrade_proto = is_upgrade.then(|| HeaderValue::from_static("websocket"));
 
     let (parts, body) = req.into_parts();
     let method = parts.method;

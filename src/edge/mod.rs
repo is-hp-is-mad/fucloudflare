@@ -90,7 +90,17 @@ const HOP_BY_HOP: &[&str] = &[
     "trailer",
     "transfer-encoding",
     "upgrade",
+    // h2c's (RFC 7540 3.2.1), hop-by-hop whether or not `Connection` names it
+    "http2-settings",
 ];
+
+/// Whether a request asks to switch to WebSocket, the one protocol the edge
+/// switches to: any other (`h2c` above all) would have the origin speak a
+/// protocol of its choosing on a connection the edge then only copies, past
+/// every rule (request smuggling). Their `Upgrade` is dropped as hop-by-hop.
+pub(crate) fn wants_websocket(headers: &HeaderMap) -> bool {
+    headers.get(header::UPGRADE).is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"websocket"))
+}
 
 pub fn full(data: impl Into<Bytes>) -> Body {
     Full::new(data.into()).map_err(|e| match e {}).boxed()
@@ -1804,8 +1814,8 @@ impl Edge {
             other => other,
         };
 
-        // Build the origin request.
-        let upgrade = headers.get(header::UPGRADE).cloned().filter(|_| on_upgrade.is_some());
+        // Build the origin request (`on_upgrade`: only ever a WebSocket's, see `wants_websocket`).
+        let upgrade = on_upgrade.is_some().then(|| HeaderValue::from_static("websocket"));
         strip_hop_by_hop(&mut headers);
         headers.remove(header::HOST);
         if grpc {
@@ -1964,7 +1974,7 @@ impl Edge {
         }
         let mut resp = outcome?;
 
-        // WebSocket and other protocol upgrades: splice the two connections.
+        // A WebSocket (the one upgrade passed on): splice the two connections.
         if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
             let Some(client_side) = on_upgrade else {
                 return Err(EdgeError::origin(502, ORIGIN_BAD_RESPONSE, "unexpected protocol switch by the origin"));
@@ -2510,7 +2520,7 @@ impl Edge {
             info.query = query;
         }
 
-        let is_upgrade = req.version() == hyper::Version::HTTP_11 && req.headers().contains_key(header::UPGRADE);
+        let is_upgrade = req.version() == hyper::Version::HTTP_11 && wants_websocket(req.headers());
         let on_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut req));
         let grpc = settings.grpc && req.version() >= hyper::Version::HTTP_2 && is_grpc(req.headers());
         let (parts, incoming) = req.into_parts();

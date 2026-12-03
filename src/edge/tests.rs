@@ -789,8 +789,8 @@ async fn proxies_protocol_upgrades() {
             let n = s.read(&mut buf).await.unwrap();
             seen.extend_from_slice(&buf[..n]);
         }
-        assert!(String::from_utf8_lossy(&seen).to_ascii_lowercase().contains("upgrade: echo"));
-        s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n").await.unwrap();
+        assert!(String::from_utf8_lossy(&seen).to_ascii_lowercase().contains("upgrade: websocket"));
+        s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
         loop {
             let n = s.read(&mut buf).await.unwrap();
             if n == 0 {
@@ -804,7 +804,7 @@ async fn proxies_protocol_upgrades() {
         .unwrap();
 
     let mut s = TcpStream::connect(("127.0.0.1", env.port)).await.unwrap();
-    s.write_all(b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").await.unwrap();
+    s.write_all(b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: WebSocket\r\n\r\n").await.unwrap();
     let mut buf = vec![0u8; 4096];
     let mut head = Vec::new();
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -818,6 +818,25 @@ async fn proxies_protocol_upgrades() {
         let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf)).await.unwrap().unwrap();
         assert_eq!(&buf[..n], msg);
     }
+}
+
+#[tokio::test]
+async fn only_websocket_upgrades_reach_the_origin() {
+    let env = setup().await;
+    // h2c (or anything else) would have the origin speak another protocol on the edge's connection
+    let h2c = "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n";
+    let r = send(&env, "GET", "example.com", "/echo-headers", h2c, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let seen = r.body.to_ascii_lowercase();
+    assert!(!seen.contains("upgrade") && !seen.contains("http2-settings"), "{}", r.body);
+    // the same through a proxy rule
+    env.store
+        .save_proxy_rule(None, json!({ "name": "plain", "hosts": ["proxied.example.net"], "path_prefix": "/", "upstreams": [{ "url": format!("http://127.0.0.1:{}", env.origin_port) }] }))
+        .unwrap();
+    let r = send(&env, "GET", "proxied.example.net", "/echo-headers", h2c, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let seen = r.body.to_ascii_lowercase();
+    assert!(!seen.contains("upgrade") && !seen.contains("http2-settings"), "{}", r.body);
 }
 
 fn deploy(env: &Env, name: &str, pattern: &str, script: &str) {
