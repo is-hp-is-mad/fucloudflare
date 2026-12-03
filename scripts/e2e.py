@@ -225,6 +225,9 @@ def mail():
 
     st, r = api("POST", f"/zones/{zid}/email/rules", {"address": "postmaster", "destinations": ["Owner@Mailbox.example"]})
     check(st == 200 and r["result"]["address"] == "postmaster@example.test", "a bare local part is an address at the zone")
+    pending = r["result"].get("destinations_pending") or [{}]
+    check(pending[0].get("email") == "Owner@mailbox.example" and pending[0].get("verification", {}).get("sent") is False,
+          "a new destination waits for verification (no panel host here, so no link went out)")
     check(api("POST", f"/zones/{zid}/email/rules", {"address": "postmaster@example.test", "destinations": ["a@b.test"]})[0] == 409,
           "one rule per address")
     check(api("POST", f"/zones/{zid}/email/rules", {"address": "x", "destinations": ["someone@example.test"]})[0] == 400,
@@ -235,6 +238,13 @@ def mail():
     api("POST", f"/zones/{zid}/email/rules", {"address": "junk", "action": "drop", "destinations": ["a@b.test"]})
     st, r = api("PATCH", f"/zones/{zid}/settings/email_routing", {"value": True})
     check(st == 200 and r["result"]["value"] is True, "mail routing on")
+
+    said = smtp(["EHLO sender.test", "MAIL FROM:<alice@sender.test>", "RCPT TO:<postmaster@example.test>", "DATA",
+                 "Subject: early", "", "body", ".", "QUIT"])
+    check(said[-2].startswith("550") and "not verified" in said[-2] and not Relay.box, "nothing goes to a destination not verified yet")
+    for to in ["Owner@Mailbox.example", "rest@mailbox.example"]:
+        st, r = api("POST", "/email/routing/addresses", {"email": to, "verified": True})
+        check(st == 200 and r["result"]["status"] == "verified", f"an administrator verifies {to}")
 
     said = smtp(["EHLO sender.test", "MAIL FROM:<alice@sender.test>", "RCPT TO:<postmaster@example.test>", "DATA",
                  "Subject: hi", "", "body", ".", "QUIT"])
