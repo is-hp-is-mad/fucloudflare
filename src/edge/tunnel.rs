@@ -527,7 +527,9 @@ impl Edge {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::warn!(origin = %origin.address, port = origin.port, "the origin of a NODE record failed: {e:?}");
-                let mut resp = Response::new(full(format!("the origin {}:{} on this node: {e:?}", origin.address, origin.port)));
+                // the answer goes back to the visitor through the node that handed the
+                // request over: where the origin is on this node, and why it failed, stay in the log
+                let mut resp = Response::new(full("the origin on this node did not answer"));
                 *resp.status_mut() = StatusCode::BAD_GATEWAY;
                 return Some(resp);
             }

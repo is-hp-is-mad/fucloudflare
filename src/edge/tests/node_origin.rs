@@ -276,3 +276,26 @@ async fn a_websocket_reaches_a_node_records_origin_through_another_node() {
         assert_eq!(&buf[..n], msg);
     }
 }
+
+#[tokio::test]
+async fn a_node_records_origin_that_fails_through_another_node_shows_visitors_no_address() {
+    let env = setup().await;
+    let (b, b_port, b_tls_port) = second_edge(&env).await;
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2" })).unwrap();
+    for (edge, name) in [(&env.edge, "a"), (&b, "b")] {
+        let _ = edge.node_name.set(name.into());
+        edge.tunnels.set_secret(FLEET_TOKEN);
+        edge.tunnels.addrs.lock().unwrap().insert("a".into(), ([127, 0, 0, 1], env.tls_port).into());
+        edge.tunnels.addrs.lock().unwrap().insert("b".into(), ([127, 0, 0, 1], b_tls_port).into());
+    }
+    // a port on a's loopback where nothing listens
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let zone = env.store.create_zone("inside.example").unwrap().id;
+    node_record(&env.store, &zone, "app", "a", closed);
+    let r = ask_at(b_port, "GET", "app.inside.example", "/", "", "").await;
+    assert!(r.status >= 500, "{} {}", r.status, r.body);
+    // where the origin is on the node, and why it failed, is for the node's log
+    let shown = r.body.to_ascii_lowercase();
+    assert!(!shown.contains(&format!(":{closed}")) && !shown.contains("refused") && !shown.contains("down("), "{}", r.body);
+}
