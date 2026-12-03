@@ -449,6 +449,19 @@ fn local_char(b: u8) -> bool {
 fn domain_len(text: &[u8]) -> Option<usize> {
     let run = text.iter().take_while(|&&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-').count();
     let mut end = run;
+    // No domain is longer than 253 bytes: drop whole labels from the right
+    // until what is left could be one, each label looked at once (a long
+    // run of `1.1.1...` was split again for every label it lost, quadratic
+    // in a page an attacker can make 2 MB long).
+    loop {
+        while end > 0 && matches!(text[end - 1], b'.' | b'-') {
+            end -= 1;
+        }
+        if end <= 253 {
+            break;
+        }
+        end = text[..end].iter().rposition(|&b| b == b'.')?;
+    }
     loop {
         while end > 0 && matches!(text[end - 1], b'.' | b'-') {
             end -= 1;
@@ -573,6 +586,8 @@ pub fn rewrite_with(page: &[u8], pages: Pages, extra: &[&str], key: &mut dyn FnM
     let mut w = Writer { out: Vec::with_capacity(page.len() + 1024), dropping: false, hidden: false, cut: false };
     let mut email_off = false;
     let mut opaque: Vec<String> = Vec::new();
+    // how many of each name in `opaque` are open
+    let mut open = [0usize; OPAQUE.len()];
     let mut body_end = None;
     // where the output was when a token that runs to the end of the page
     // began, or when the outermost opaque element opened: the decoder has
@@ -652,8 +667,16 @@ pub fn rewrite_with(page: &[u8], pages: Pages, extra: &[&str], key: &mut dyn FnM
             if tag.name == "body" && !w.dropping && opaque.is_empty() {
                 body_end = Some(w.out.len());
             }
-            if let Some(at) = opaque.iter().rposition(|n| *n == tag.name) {
-                opaque.truncate(at);
+            // only a name that is open can close anything (and is looked for):
+            // a page of `<svg>` and `</p>` no longer costs a scan per tag
+            if OPAQUE.iter().position(|n| *n == tag.name).is_some_and(|k| open[k] > 0) {
+                if let Some(at) = opaque.iter().rposition(|n| *n == tag.name) {
+                    for gone in opaque.drain(at..) {
+                        if let Some(g) = OPAQUE.iter().position(|n| *n == gone) {
+                            open[g] -= 1;
+                        }
+                    }
+                }
             }
             w.markup(&page[i..tag.end]);
             (i, text) = (tag.end, tag.end);
@@ -665,6 +688,9 @@ pub fn rewrite_with(page: &[u8], pages: Pages, extra: &[&str], key: &mut dyn FnM
         if OPAQUE.contains(&tag.name.as_str()) && !tag.self_closing {
             if opaque.is_empty() {
                 opaque_from = token_out;
+            }
+            if let Some(k) = OPAQUE.iter().position(|n| *n == tag.name) {
+                open[k] += 1;
             }
             opaque.push(tag.name.clone());
         }
@@ -1076,6 +1102,23 @@ mod tests {
         // nested opaque elements close in order
         let out = obfuscated("<svg><svg></svg>a@example.com</svg>b@example.com").unwrap();
         assert_eq!(hidden_in(&out), ["b@example.com"], "{out}");
+    }
+
+    /// What an attacker can put in a page (a long run after an `@`, or many
+    /// opaque elements and closing tags) costs time in proportion to its
+    /// size; both once took minutes for a 2 MB page.
+    #[test]
+    fn hostile_pages_rewrite_in_linear_time() {
+        let started = std::time::Instant::now();
+        let dots = format!("<p>x@{}</p><p>a@example.com</p>", "1.".repeat(MAX_PAGE / 2 - 64));
+        assert_eq!(hidden_in(&obfuscated(&dots).unwrap()), ["a@example.com"]);
+        let tags = format!("{}{}<p>a@example.com</p>", "<svg>".repeat(MAX_PAGE / 20), "</p>".repeat(MAX_PAGE / 20));
+        let _ = obfuscated(&tags);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
+        // a domain that is too long is no address, a short one before junk still is
+        assert_eq!(domain_len(format!("{}.com", "a".repeat(260)).as_bytes()), None);
+        assert_eq!(domain_len(format!("example.com.{}", "1.".repeat(500)).as_bytes()), Some(11));
+        assert_eq!(domain_len(b"example.com.-"), Some(11));
     }
 
     #[test]

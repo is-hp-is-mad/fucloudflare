@@ -3855,3 +3855,5 @@ mod tunnel;
 /// Origins inside the fleet (NODE records) and zones whose origins may not
 /// be private (crate::store::Zone::restricted_origins).
 mod node_origin;
+#[cfg(test)]
+mod fuzz;
