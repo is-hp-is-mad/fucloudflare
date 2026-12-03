@@ -219,6 +219,7 @@ pub fn panel_origin(origin: &str, panel_host: &str) -> anyhow::Result<Target> {
         host_header: panel_host.to_string(),
         h2: false,
         block_private_ips: false,
+        block_fleet: false,
         relay: None,
     })
 }
@@ -1403,11 +1404,17 @@ fn is_addr(rtype: &str) -> bool {
 impl Edge {
     pub fn new(store: Arc<Store>, cache: Arc<Cache>, waf: Arc<Waf>, edge_ips: Vec<IpAddr>) -> anyhow::Result<Self> {
         let (refresh_tx, refresh_rx) = tokio::sync::mpsc::channel(256);
+        // where the zones of users who are not administrators may not send their visitors:
+        // this node and every node of the fleet (see `Edge::resolve_target`)
+        let in_fleet: upstream::FleetCheck = {
+            let (store, mine) = (store.clone(), edge_ips.clone());
+            Arc::new(move |ip: IpAddr| mine.iter().any(|m| m.to_canonical() == ip) || cgi::is_fucf_node(ip, &store.snapshot().nodes))
+        };
         Ok(Edge {
             store,
             cache,
             waf,
-            upstream: Upstream::new()?,
+            upstream: Upstream::new()?.refusing_fleet(in_fleet),
             edge_ips,
             alt_svc: Default::default(),
             front: Default::default(),
@@ -1657,11 +1664,20 @@ impl Edge {
                     }
                 }
             };
-            let host = candidates.remove(0);
-            if host.parse::<IpAddr>().is_ok_and(|ip| self.edge_ips.contains(&ip)) {
-                return Err(EdgeError::origin(530, ORIGIN_MISCONFIGURED, format!("the origin {host} is this edge node's own address"))
-                    .hint(HINT_ORIGIN_IS_EDGE));
+            // Whichever of the addresses comes first, or is tried next: none may be this
+            // node's own, and for a zone of somebody who is not an administrator none may
+            // be any node's. (Names are looked up when connecting, where `block_fleet`
+            // refuses the same addresses.)
+            for addr in candidates.iter().filter_map(|c| c.parse::<IpAddr>().ok()).map(|ip| ip.to_canonical()) {
+                if self.edge_ips.iter().any(|mine| mine.to_canonical() == addr) {
+                    return Err(EdgeError::origin(530, ORIGIN_MISCONFIGURED, format!("the origin {addr} is this edge node's own address"))
+                        .hint(HINT_ORIGIN_IS_EDGE));
+                }
+                if restricted && cgi::is_fucf_node(addr, &snap.nodes) {
+                    return Err(refused(&format!("the origin {addr} is a node of the fleet")));
+                }
             }
+            let host = candidates.remove(0);
             (host, candidates)
         };
 
@@ -1693,6 +1709,7 @@ impl Edge {
             h2: false,
             // (the upper tier is a node of the fleet, asked as a visitor would ask it)
             block_private_ips: restricted && !tiered,
+            block_fleet: restricted && !tiered,
             relay: None,
         })
     }
@@ -2180,6 +2197,7 @@ impl Edge {
                     host_header: authority,
                     h2: false,
                     block_private_ips,
+                    block_fleet: false,
                     relay: None,
                 };
                 strip_hop_by_hop(&mut map);
@@ -2409,6 +2427,7 @@ impl Edge {
                 host_header: host.clone(),
                 h2: false,
                 block_private_ips: false,
+                block_fleet: false,
                 relay: None,
             };
             let target = match self.panel_origin.get() {

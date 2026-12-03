@@ -335,3 +335,35 @@ async fn a_cname_is_followed_only_into_zones_of_the_same_owner() {
     assert_eq!(mine_hits.load(Ordering::SeqCst), 1);
     assert_eq!(victim_hits.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn a_users_zone_cannot_send_its_visitors_to_nodes_of_the_fleet() {
+    let env = setup().await;
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "203.0.113.7" })).unwrap();
+    env.store.save_node(None, json!({ "name": "c", "ipv6": "2001:db8::7" })).unwrap();
+    let zone = env.store.create_zone_owned("user.example", "full", Some("u1".into()), true).unwrap().id;
+    // public addresses as far as the records go, one of them a node's, behind another one
+    for (name, t, content) in [("www", "A", "198.51.100.20"), ("www", "A", "203.0.113.7"), ("v6", "AAAA", "2001:db8::7")] {
+        let mut r = rec(name, t, content);
+        r.proxied = true;
+        env.store.create_record(&zone, r).unwrap();
+    }
+    let snap = env.store.snapshot();
+    let z = snap.edge_zone("www.user.example").unwrap();
+    for host in ["www.user.example", "v6.user.example"] {
+        // whichever of the addresses comes first
+        for _ in 0..4 {
+            let info = ReqInfo { host: host.into(), path: "/".into(), method: "GET".into(), ..Default::default() };
+            let e = env.edge.resolve_target(&snap, z, &info).unwrap_err();
+            assert_eq!(e.status, 530, "{host}: {}", e.detail);
+        }
+    }
+    // the administrators' zones keep reaching what they name
+    let admin = env.store.create_zone("admin.example").unwrap().id;
+    let mut r = rec("www", "A", "203.0.113.7");
+    r.proxied = true;
+    env.store.create_record(&admin, r).unwrap();
+    let snap = env.store.snapshot();
+    let info = ReqInfo { host: "www.admin.example".into(), path: "/".into(), method: "GET".into(), ..Default::default() };
+    assert_eq!(env.edge.resolve_target(&snap, snap.edge_zone("www.admin.example").unwrap(), &info).unwrap().host, "203.0.113.7");
+}
