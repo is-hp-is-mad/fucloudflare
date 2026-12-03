@@ -137,6 +137,12 @@ fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+/// How long one query (or batch, or exec) may run.
+#[cfg(not(test))]
+const QUERY_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const QUERY_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn configure_conn(conn: &mut Connection, wal: bool) -> Result<(), String> {
     conn.pragma_update(None, "cache_size", -2000i64)
         .map_err(|e| e.to_string())?;
@@ -366,7 +372,7 @@ fn exec_query_on_conn(
 
 impl D1Store {
     pub fn open(dir: PathBuf, clock: Arc<HlcClock>, sync_node: String) -> anyhow::Result<Arc<Self>> {
-        std::fs::create_dir_all(&dir)?;
+        crate::auth::private_dir(&dir)?;
         let idx_path = dir.join("index.json");
         let mut idx: D1Index = match std::fs::read(&idx_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -439,6 +445,16 @@ impl D1Store {
     }
 
     fn with_conn<T>(&self, db_id: &str, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        // every statement within a time limit: a recursive CTE that never
+        // ends would hold the database (and a blocking thread) for good
+        let bounded = |conn: &mut Connection| {
+            let deadline = Instant::now() + QUERY_LIMIT;
+            conn.progress_handler(20_000, Some(move || Instant::now() > deadline));
+            let out = f(&*conn).map_err(|e| if e.contains("interrupted") { format!("D1_ERROR: the query ran longer than {}s and was stopped", QUERY_LIMIT.as_secs()) } else { e });
+            conn.progress_handler(0, None::<fn() -> bool>);
+            out
+        };
+        let f = bounded;
         if !crate::workers::kv::is_valid_id(db_id) {
             return Err("invalid database id".into());
         }
@@ -455,7 +471,7 @@ impl D1Store {
             )
             .map_err(|e| e.to_string())?;
             configure_conn(&mut conn, true)?;
-            f(&conn)
+            f(&mut conn)
         } else {
             let mc = {
                 let mut map = self.mem_conns.lock().unwrap();
@@ -467,8 +483,8 @@ impl D1Store {
                     })
                     .clone()
             };
-            let conn = mc.lock().unwrap();
-            f(&conn)
+            let mut conn = mc.lock().unwrap();
+            f(&mut conn)
         }
     }
 
@@ -798,14 +814,15 @@ impl D1Store {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-            std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+            crate::auth::write_private(&tmp, bytes).map_err(|e| e.to_string())?;
             let _ = std::fs::remove_file(format!("{}-wal", path.display()));
             let _ = std::fs::remove_file(format!("{}-shm", path.display()));
             std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
         } else {
             // Write to temp file and use rusqlite::backup into in-memory DB.
+            // owner-only: another user on the machine would read the replica
             let tmp = std::env::temp_dir().join(format!("fucf-d1-sync-{}.sqlite", uuid::Uuid::new_v4().simple()));
-            std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+            crate::auth::write_private(&tmp, bytes).map_err(|e| e.to_string())?;
             let src = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
             let mc = {
                 let mut map = self.mem_conns.lock().unwrap();
@@ -1230,6 +1247,25 @@ mod tests {
         let trav_err = d1.query("../evil", "SELECT 1", vec![], false, false, None).unwrap_err();
         assert!(trav_err.contains("invalid database id"), "path traversal must be rejected: {trav_err}");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_query_that_never_ends_is_stopped_and_files_stay_private() {
+        let dir = std::env::temp_dir().join(format!("fucf-d1-long-{}", uuid::Uuid::new_v4().simple()));
+        let d1 = D1Store::open(dir.clone(), Arc::new(HlcClock::default()), "au".into()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700, "only the owner reads tenants' databases");
+        }
+        let db = d1.create_database("long").unwrap();
+        let started = std::time::Instant::now();
+        let err = d1.query(&db.id, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c", vec![], false, false, None).unwrap_err();
+        assert!(err.contains("ran longer than"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        // and the database still answers afterwards
+        assert!(d1.query(&db.id, "SELECT 1 AS one", vec![], false, false, None).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 

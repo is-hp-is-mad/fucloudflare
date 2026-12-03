@@ -125,7 +125,7 @@ fn validate_key(key: &str) -> Result<(), String> {
 
 impl KvStore {
     pub fn open(dir: PathBuf, clock: Arc<HlcClock>, sync_node: String) -> anyhow::Result<Arc<Self>> {
-        std::fs::create_dir_all(&dir)?;
+        crate::auth::private_dir(&dir)?;
         let idx_path = dir.join("index.json");
         let mut idx: KvIndex = match std::fs::read(&idx_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -844,6 +844,16 @@ pub fn host_kv_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_kv_directory_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fucf-kv-mode-{}", uuid::Uuid::new_v4().simple()));
+        let _kv = KvStore::open(dir.clone(), Arc::new(HlcClock::default()), "au".into()).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn kv_crud_ttl_bounds_list_and_sync() {

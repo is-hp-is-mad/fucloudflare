@@ -72,6 +72,15 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     file.write_all(bytes)
 }
 
+/// Make `dir` (and its parents) and keep it to its owner: the stores keep
+/// tenants' data in it, which nobody else on the machine reads.
+pub fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
+}
+
 // ------------------------------------------------------------ passwords ----
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
