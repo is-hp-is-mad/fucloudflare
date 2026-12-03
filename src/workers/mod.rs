@@ -22,6 +22,7 @@ pub mod hyperdrive;
 pub mod kv;
 pub mod services;
 pub mod snippets;
+pub mod text;
 pub mod upload;
 pub mod workflows;
 
@@ -393,7 +394,7 @@ fn host_ae_write(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
 }
 
 fn register_natives(ctx: &mut Context) -> Result<(), String> {
-    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 26] = [
+    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 32] = [
         (js_string!("__fetch"), 1, host_fetch),
         (js_string!("__bodyText"), 1, host_body_text),
         (js_string!("__bodyBytes"), 1, host_body_bytes),
@@ -420,6 +421,12 @@ fn register_natives(ctx: &mut Context) -> Result<(), String> {
         (js_string!("__wfStatus"), 1, host_wf_status),
         (js_string!("__wfControl"), 1, host_wf_control),
         (js_string!("__aeWrite"), 1, host_ae_write),
+        (js_string!("__b64enc"), 1, text::host_b64enc),
+        (js_string!("__b64dec"), 1, text::host_b64dec),
+        (js_string!("__btoa"), 1, text::host_btoa),
+        (js_string!("__atob"), 1, text::host_atob),
+        (js_string!("__encodingName"), 1, text::host_encoding_name),
+        (js_string!("__textDecode"), 4, text::host_text_decode),
     ];
     for (name, len, f) in natives {
         ctx.register_global_callable(name, len, NativeFunction::from_fn_ptr(f))
@@ -1279,6 +1286,72 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["ok"], true);
         assert_eq!(v["bad"], false);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn text_decoder_encodings_and_native_base64() {
+        let dir = std::env::temp_dir().join(format!("fucf-text-{}", uuid::Uuid::new_v4().simple()));
+        let store = Arc::new(crate::store::Store::open(&dir.join("s.json"), vec![]).unwrap());
+        let edge = Arc::new(Edge::new(store.clone(), Arc::new(crate::edge::cache::Cache::new(1 << 20)), Arc::new(crate::edge::waf::Waf::new()), vec![]).unwrap());
+        let script = WorkerScript {
+            name: "text-test".into(),
+            script: r#"
+                export default {
+                    async fetch() {
+                        const r = {};
+                        r.gbk = new TextDecoder("gb2312").decode(new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]));
+                        r.gbkName = new TextDecoder("GBK").encoding;
+                        r.big5 = new TextDecoder("big5").decode(new Uint8Array([0xb4, 0xfa, 0xb8, 0xd5]));
+                        r.utf8 = new TextDecoder().decode(new Uint8Array([0xef, 0xbb, 0xbf, 0xe4, 0xb8, 0xad]));
+                        try { new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([0xff])); r.fatal = "no"; } catch (e) { r.fatal = e.name; }
+                        try { new TextDecoder("no-such"); r.unknown = "no"; } catch (e) { r.unknown = e.name; }
+                        r.btoa = btoa("ÿ\u0000hi");
+                        r.atob = atob(" /w Bo aQ== ").length;
+                        try { btoa("中"); r.btoaWide = "no"; } catch (e) { r.btoaWide = "threw"; }
+                        const big = new Uint8Array(256 * 1024); for (let i = 0; i < big.length; i += 4096) big[i + 4095] = 255;
+                        const t = Date.now();
+                        const b64 = big.toBase64();
+                        const back = Uint8Array.fromBase64(b64);
+                        r.roundTrip = back.length === big.length && back[4095] === 255 && back[262143] === 255;
+                        r.ms = Date.now() - t;
+                        r.url = new Uint8Array([251, 255]).toBase64({ alphabet: "base64url", omitPadding: true });
+                        r.fromUrl = Array.from(Uint8Array.fromBase64("-_8", { alphabet: "base64url" })).join(",");
+                        r.encodeInto = new TextEncoder().encodeInto("中a", new Uint8Array(8)).written;
+                        return Response.json(r);
+                    }
+                }
+            "#.into(),
+            vars: Default::default(),
+            kv_bindings: Default::default(),
+            d1_bindings: Default::default(),
+            hyperdrive_bindings: Default::default(),
+            analytics_engine_bindings: Default::default(),
+            crons: Vec::new(),
+            workflow_bindings: Default::default(),
+            created_on: String::new(),
+            modified_on: String::new(),
+            sync: Default::default(),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let info = ReqInfo { method: "GET".into(), host: "t.example".into(), path: "/".into(), ssl: true, ..Default::default() };
+        let resp = rt.block_on(run(edge, store.snapshot(), Arc::new(script), info, Bytes::new())).unwrap();
+        let body = rt.block_on(http_body_util::BodyExt::collect(resp.into_body())).unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["gbk"], "中文");
+        assert_eq!(v["gbkName"], "gbk");
+        assert_eq!(v["big5"], "測試");
+        assert_eq!(v["utf8"], "中");
+        assert_eq!(v["fatal"], "TypeError");
+        assert_eq!(v["unknown"], "RangeError");
+        assert_eq!(v["btoa"], "/wBoaQ==");
+        assert_eq!(v["atob"], 4);
+        assert_eq!(v["btoaWide"], "threw");
+        assert_eq!(v["roundTrip"], true, "{v}");
+        assert!(v["ms"].as_u64().unwrap() < 5_000, "256 KiB of base64 took {} ms", v["ms"]);
+        assert_eq!(v["url"], "-_8");
+        assert_eq!(v["fromUrl"], "251,255");
+        assert_eq!(v["encodeInto"], 4);
         let _ = std::fs::remove_dir_all(dir);
     }
 

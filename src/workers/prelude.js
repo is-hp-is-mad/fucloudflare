@@ -2,7 +2,7 @@
 // surface (Headers, Request, Response, URL, fetch) on top of host functions:
 // __fetch(json) -> json, __bodyText(id) -> string, __bodyBytes(id) ->
 // ArrayBuffer, __bodyPut(ArrayBuffer) -> id, __textBytes(string) ->
-// ArrayBuffer, __log(string), and the crypto / KV / D1 / Hyperdrive / workflow /
+// ArrayBuffer, __log(string), base64 and text decoding (text.rs), and the crypto / KV / D1 / Hyperdrive / workflow /
 // Analytics Engine ones (see mod.rs).
 (function () {
   "use strict";
@@ -226,34 +226,17 @@
 
   let listener = null;
   // ---- Base64 / UTF-8 / TypedArray helpers ----
-  const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  // Base64 and text decoding are done by the host (text.rs): in JS they were
+  // loops over every byte, far too slow in this engine for anything big.
+  function exactBuffer(u8) {
+    const whole = u8.buffer instanceof ArrayBuffer && u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength;
+    return whole ? u8.buffer : u8.slice().buffer;
+  }
   function bytesToB64(bytes) {
-    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    let out = "";
-    for (let i = 0; i < u8.length; i += 3) {
-      const a = u8[i], b = i + 1 < u8.length ? u8[i + 1] : 0, c = i + 2 < u8.length ? u8[i + 2] : 0;
-      const n = (a << 16) | (b << 8) | c;
-      out += B64_CHARS[(n >> 18) & 63] + B64_CHARS[(n >> 12) & 63] +
-        (i + 1 < u8.length ? B64_CHARS[(n >> 6) & 63] : "=") +
-        (i + 2 < u8.length ? B64_CHARS[n & 63] : "=");
-    }
-    return out;
+    return __b64enc(exactBuffer(bytes instanceof Uint8Array ? bytes : toUint8(bytes)));
   }
   function b64ToBytes(b64) {
-    const s = String(b64).replace(/[\r\n\s]/g, "").replace(/=+$/, "");
-    const out = new Uint8Array(Math.floor((s.length * 3) / 4));
-    let p = 0;
-    for (let i = 0; i < s.length; i += 4) {
-      const c1 = B64_CHARS.indexOf(s[i]), c2 = B64_CHARS.indexOf(s[i + 1]);
-      const c3 = i + 2 < s.length ? B64_CHARS.indexOf(s[i + 2]) : 0;
-      const c4 = i + 3 < s.length ? B64_CHARS.indexOf(s[i + 3]) : 0;
-      if (c1 < 0 || c2 < 0 || c3 < 0 || c4 < 0) throw new TypeError("Invalid base64");
-      const n = (c1 << 18) | (c2 << 12) | (c3 << 6) | c4;
-      out[p++] = (n >> 16) & 255;
-      if (i + 2 < s.length) out[p++] = (n >> 8) & 255;
-      if (i + 3 < s.length) out[p++] = n & 255;
-    }
-    return out.subarray(0, p);
+    return new Uint8Array(__b64dec(String(b64)));
   }
   function toUint8(data) {
     if (data instanceof Uint8Array) return data;
@@ -265,64 +248,60 @@
   class TextEncoder {
     constructor() { this.encoding = "utf-8"; }
     encode(input) {
-      const s = input === undefined ? "" : String(input);
-      const out = [];
-      for (let i = 0; i < s.length; i++) {
-        let cp = s.charCodeAt(i);
-        if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length) {
-          const lo = s.charCodeAt(i + 1);
-          if (lo >= 0xdc00 && lo <= 0xdfff) {
-            cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
-            i++;
-          }
-        }
-        if (cp < 0x80) out.push(cp);
-        else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
-        else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-        else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-      }
-      return new Uint8Array(out);
+      return new Uint8Array(__textBytes(input === undefined ? "" : String(input)));
+    }
+    encodeInto(input, dest) {
+      const bytes = this.encode(input);
+      // whole characters only, as the standard has it
+      let n = Math.min(bytes.length, dest.length);
+      while (n > 0 && n < bytes.length && (bytes[n] & 0xc0) === 0x80) n--;
+      dest.set(bytes.subarray(0, n));
+      const read = new TextDecoder().decode(bytes.subarray(0, n)).length;
+      return { read, written: n };
     }
   }
   class TextDecoder {
-    constructor(label) {
-      this.encoding = (label || "utf-8").toLowerCase();
-      if (this.encoding !== "utf-8" && this.encoding !== "utf8") {
-        throw new RangeError("Unsupported encoding: " + label);
-      }
+    constructor(label, options) {
+      const name = __encodingName(label === undefined ? "utf-8" : String(label));
+      if (name === null) throw new RangeError("The encoding label provided ('" + label + "') is invalid.");
+      this.encoding = name;
+      this.fatal = !!(options && options.fatal);
+      this.ignoreBOM = !!(options && options.ignoreBOM);
     }
     decode(input) {
       if (input === undefined || input === null) return "";
-      const u8 = toUint8(input);
-      let out = "";
-      for (let i = 0; i < u8.length;) {
-        const b0 = u8[i++];
-        if (b0 < 0x80) { out += String.fromCharCode(b0); continue; }
-        let cp;
-        if ((b0 & 0xe0) === 0xc0 && i < u8.length) {
-          cp = ((b0 & 0x1f) << 6) | (u8[i++] & 0x3f);
-        } else if ((b0 & 0xf0) === 0xe0 && i + 1 < u8.length) {
-          cp = ((b0 & 0x0f) << 12) | ((u8[i++] & 0x3f) << 6) | (u8[i++] & 0x3f);
-        } else if ((b0 & 0xf8) === 0xf0 && i + 2 < u8.length) {
-          cp = ((b0 & 0x07) << 18) | ((u8[i++] & 0x3f) << 12) | ((u8[i++] & 0x3f) << 6) | (u8[i++] & 0x3f);
-        } else { out += "\ufffd"; continue; }
-        if (cp <= 0xffff) out += String.fromCharCode(cp);
-        else {
-          cp -= 0x10000;
-          out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
-        }
-      }
-      return out;
+      return __textDecode(this.encoding, exactBuffer(toUint8(input)), this.fatal, this.ignoreBOM);
     }
   }
   const _enc = new TextEncoder();
   const _dec = new TextDecoder();
 
-  if (typeof globalThis.btoa !== "function") {
-    globalThis.btoa = (s) => bytesToB64(new Uint8Array(String(s).split("").map((c) => c.charCodeAt(0) & 255)));
+  if (typeof globalThis.btoa !== "function") globalThis.btoa = (s) => __btoa(String(s));
+  if (typeof globalThis.atob !== "function") globalThis.atob = (s) => __atob(String(s));
+  // Uint8Array.fromBase64 / toBase64 (ES2026), where the engine has not got them
+  if (typeof Uint8Array.fromBase64 !== "function") {
+    Object.defineProperty(Uint8Array, "fromBase64", {
+      value(s, options) {
+        if (typeof s !== "string") throw new TypeError("expected a string");
+        if (options && options.alphabet === "base64url") {
+          if (/[+/]/.test(s)) throw new SyntaxError("not base64url");
+          s = s.replace(/-/g, "+").replace(/_/g, "/");
+        } else if (/[-_]/.test(s)) throw new SyntaxError("not base64");
+        try { return b64ToBytes(s); } catch (e) { throw new SyntaxError(String(e && e.message || e)); }
+      },
+      writable: true, configurable: true,
+    });
   }
-  if (typeof globalThis.atob !== "function") {
-    globalThis.atob = (s) => Array.from(b64ToBytes(s)).map((b) => String.fromCharCode(b)).join("");
+  if (typeof Uint8Array.prototype.toBase64 !== "function") {
+    Object.defineProperty(Uint8Array.prototype, "toBase64", {
+      value(options) {
+        let s = bytesToB64(this);
+        if (options && options.alphabet === "base64url") s = s.replace(/\+/g, "-").replace(/\//g, "_");
+        if (options && options.omitPadding) s = s.replace(/=+$/, "");
+        return s;
+      },
+      writable: true, configurable: true,
+    });
   }
 
   // ---- WebCrypto ----
