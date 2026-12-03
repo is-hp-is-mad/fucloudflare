@@ -709,6 +709,17 @@ pub(crate) fn request_host(raw: &str) -> String {
     host.parse::<IpAddr>().map(|ip| ip.to_string()).unwrap_or(host)
 }
 
+/// Is `host` (as [`request_host`] gives it) a name or an address at all?
+/// The `Host` header of HTTP/1 is not checked by the parser: a value such
+/// as `victim.example/?a=.mine.example` would find the zone `mine.example`
+/// by its last labels and still make the same cache key as a page of
+/// `victim.example`.
+pub(crate) fn host_is_valid(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && (host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')) || host.parse::<IpAddr>().is_ok())
+}
+
 /// May an `accelerate` node serve `host`? It serves the hosts on its
 /// allowlist (`accel_hosts`) and its own sites: proxy rules scoped to this
 /// node by name. Rules for every node do not count -- the allowlist is what
@@ -1228,6 +1239,9 @@ pub(crate) async fn open_upstream_websocket(
         .or_else(|| req_parts.headers.get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string))
         .ok_or_else(|| EdgeError::new(400, "Bad request", "missing Host header"))?;
     let host = request_host(&raw_host);
+    if !host_is_valid(&host) {
+        return Err(EdgeError::new(400, "Bad request", "invalid Host header"));
+    }
 
     let hops: u8 = req_parts
         .headers
@@ -1727,7 +1741,10 @@ impl Edge {
         // answers this time must be stored whole (the chunks could not be had).
         let (mut chunk_refill, mut chunk_fallback, mut no_chunk) = (None, None, false);
         if use_cache {
-            let (found, chunked_meta) = chunked::split(self.cache.lookup(&key).await, settings.cache_chunking > 0);
+            // a copy is only ever this zone's: one kept for another zone under
+            // the same key is no copy at all (and is replaced by this one)
+            let mine = self.cache.lookup(&key).await.filter(|e| e.zone_id == zone.zone.id);
+            let (found, chunked_meta) = chunked::split(mine, settings.cache_chunking > 0);
             match found {
                 Some(entry) if entry.fresh() => return Ok(cached_response(&entry, &method, &conditional, "HIT")),
                 // A part is cut from what we have; otherwise the request goes
@@ -2170,6 +2187,9 @@ impl Edge {
             .or_else(|| req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string))
             .ok_or_else(|| EdgeError::new(400, "Bad request", "missing Host header"))?;
         let host = request_host(&host);
+        if !host_is_valid(&host) {
+            return Err(EdgeError::new(400, "Bad request", "invalid Host header"));
+        }
 
         // This node proving a name of its own (automatic HTTPS): whatever the
         // node's role or rules, the CA has to get its answer.
