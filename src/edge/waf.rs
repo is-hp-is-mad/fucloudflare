@@ -158,12 +158,38 @@ pub fn managed_match(info: &ReqInfo, body: Option<&[u8]>) -> Option<(&'static st
 
 // ---------------------------------------------------------------- waf ----
 
+const MAX_COUNTERS: usize = 100_000;
+
+/// Make room among the rate limit counters: first those whose window is
+/// over (each by its own rule's period), then, when a flood of keys still
+/// fills them, only the counters of the rule with the most of them, so that
+/// a flood against one zone's rule never resets another zone's counts.
+fn prune_counters(counters: &mut HashMap<(String, String), Counter>, now: Instant) {
+    let live = |c: &Counter| c.blocked_until.is_some_and(|b| b > now) || now.saturating_duration_since(c.window_start) < c.period;
+    counters.retain(|_, c| live(c));
+    if counters.len() <= MAX_COUNTERS {
+        return;
+    }
+    let mut per_rule: HashMap<&str, usize> = HashMap::new();
+    for (rule, _) in counters.keys() {
+        *per_rule.entry(rule.as_str()).or_default() += 1;
+    }
+    let Some(top) = per_rule.into_iter().max_by_key(|(_, n)| *n).map(|(r, _)| r.to_string()) else { return };
+    // its clients over the limit stay blocked, unless they alone are too many
+    counters.retain(|(rule, _), c| *rule != top || c.blocked_until.is_some_and(|b| b > now));
+    if counters.len() > MAX_COUNTERS {
+        counters.retain(|(rule, _), _| *rule != top);
+    }
+}
+
 struct Counter {
     window_start: Instant,
     /// When the window started (unix seconds): the other nodes are told when it ends.
     started: u64,
     count: u32,
     blocked_until: Option<Instant>,
+    /// The rule's period (zero for a block another node told of).
+    period: Duration,
 }
 
 /// A client over a rate limit, as the nodes tell each other: the rule, what
@@ -495,11 +521,11 @@ impl Waf {
         let mut counters = self.counters.lock().unwrap();
         for block in blocks {
             let left = block.until.saturating_sub(unix).min(86400);
-            if left == 0 || counters.len() > 100_000 {
+            if left == 0 || counters.len() > MAX_COUNTERS {
                 continue;
             }
             let until = now + Duration::from_secs(left);
-            let c = counters.entry((block.rule.clone(), block.key.clone())).or_insert(Counter { window_start: now, started: unix, count: 0, blocked_until: None });
+            let c = counters.entry((block.rule.clone(), block.key.clone())).or_insert(Counter { window_start: now, started: unix, count: 0, blocked_until: None, period: Duration::ZERO });
             if c.blocked_until.is_none_or(|have| have < until) {
                 c.blocked_until = Some(until);
             }
@@ -531,24 +557,18 @@ impl Waf {
         let period_secs = u64::from(period);
         let period = Duration::from_secs(period_secs);
         let mut counters = self.counters.lock().unwrap();
-        if counters.len() > 100_000 {
-            counters.retain(|_, c| c.blocked_until.is_some_and(|b| b > now) || now - c.window_start < period);
-            if counters.len() > 100_000 {
-                // bound memory even under a distributed IP flood within the active window
-                counters.retain(|_, c| c.blocked_until.is_some_and(|b| b > now));
-                if counters.len() > 100_000 {
-                    counters.clear();
-                }
-            }
+        if counters.len() > MAX_COUNTERS {
+            prune_counters(&mut counters, now);
         }
         let c = counters
             .entry((rule_id.to_string(), key.to_string()))
-            .or_insert(Counter { window_start: now, started: unix, count: 0, blocked_until: None });
+            .or_insert(Counter { window_start: now, started: unix, count: 0, blocked_until: None, period });
+        c.period = period;
         if let Some(until) = c.blocked_until {
             if until > now {
                 return Some((until - now).as_secs().max(1));
             }
-            *c = Counter { window_start: now, started: unix, count: 0, blocked_until: None };
+            *c = Counter { window_start: now, started: unix, count: 0, blocked_until: None, period };
         }
         if now - c.window_start >= period {
             c.window_start = now;
@@ -829,6 +849,27 @@ mod tests {
         // other clients and other rules are unaffected
         assert_eq!(waf.count("r", "198.51.100.8", 3, 60, 0), None);
         assert_eq!(waf.count("r2", &ip.to_string(), 3, 60, 0), None);
+    }
+
+    #[test]
+    fn a_flood_of_keys_on_one_rule_does_not_reset_another_rules_counts() {
+        let waf = Waf::new();
+        let victim = "198.51.100.7";
+        assert_eq!(waf.count("zone-b-login", victim, 3, 600, 600), None);
+        assert_eq!(waf.count("zone-b-login", victim, 3, 600, 600), None);
+        assert_eq!(waf.count("zone-b-login", victim, 3, 600, 600), None);
+        // one more is over: blocked; a second client is near its limit
+        assert!(waf.count("zone-b-login", victim, 3, 600, 600).is_some());
+        assert_eq!(waf.count("zone-b-login", "198.51.100.8", 3, 600, 600), None);
+        assert_eq!(waf.count("zone-b-login", "198.51.100.8", 3, 600, 600), None);
+        // a flood of fresh keys against another zone's rule, all in their window
+        for i in 0..(MAX_COUNTERS as u32 + 10) {
+            waf.count("zone-a-flood", &format!("k{i}"), 1000, 600, 0);
+        }
+        assert!(waf.count("zone-b-login", victim, 3, 600, 600).is_some(), "still blocked");
+        assert_eq!(waf.count("zone-b-login", "198.51.100.8", 3, 600, 600), None);
+        assert!(waf.count("zone-b-login", "198.51.100.8", 3, 600, 600).is_some(), "its count was kept");
+        assert!(waf.counters.lock().unwrap().len() <= MAX_COUNTERS + 1, "memory stays bounded");
     }
 
     #[test]
