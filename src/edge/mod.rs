@@ -74,6 +74,12 @@ pub type Body = BoxBody<Bytes, BoxError>;
 const MAX_CONNECTIONS: usize = 20_000;
 /// Request bodies up to this size are buffered so the WAF can inspect them.
 const INSPECT_LIMIT: u64 = 1024 * 1024;
+/// How long the part of a request body held for inspection may take to arrive.
+const INSPECT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+
+fn slow_body() -> EdgeError {
+    EdgeError::new(408, "Request timeout", "the request body came too slowly")
+}
 /// Largest body a worker may read or produce.
 pub const WORKER_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const LOOP_TOKEN: &str = "fucf";
@@ -2541,12 +2547,16 @@ impl Edge {
             // messages of a gRPC call are passed on as they come, in both directions
             _ if grpc || is_upgrade => (ReqBody::Stream(incoming), None),
             Some(0) => (ReqBody::Buffered(Bytes::new()), None),
+            // what is held for inspection has to arrive soon: a body sent a
+            // byte at a time would otherwise hold its memory and its
+            // connection for as long as the sender likes
             Some(n) if n <= INSPECT_LIMIT => {
-                (ReqBody::Buffered(ReqBody::Stream(incoming).collect(INSPECT_LIMIT as usize).await?), None)
+                let read = tokio::time::timeout(INSPECT_WITHIN, ReqBody::Stream(incoming).collect(INSPECT_LIMIT as usize));
+                (ReqBody::Buffered(read.await.map_err(|_| slow_body())??), None)
             }
             None if has_body_method && !zone.zone.paused => {
                 // Chunked / unknown-length bodies still get WAF inspection up to INSPECT_LIMIT.
-                match read_up_to(incoming, INSPECT_LIMIT as usize).await {
+                match tokio::time::timeout(INSPECT_WITHIN, read_up_to(incoming, INSPECT_LIMIT as usize)).await.map_err(|_| slow_body())? {
                     Ok((chunks, None)) => (ReqBody::Buffered(Bytes::from(chunks.concat())), None),
                     Ok((chunks, Some(rest))) => {
                         let prefix = Bytes::from(chunks.concat());

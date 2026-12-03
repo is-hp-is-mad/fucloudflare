@@ -139,3 +139,19 @@ async fn a_cached_copy_is_served_only_for_its_own_zone() {
     let r = get(&env, "example.com", "/static/elsewhere.css").await;
     assert!(!r.body.contains("planted"), "{}", r.body);
 }
+
+/// A body held for inspection that trickles in is cut off, not waited for.
+#[tokio::test]
+async fn a_body_that_trickles_in_is_cut_off() {
+    let env = setup().await;
+    for framing in ["Content-Length: 100\r\n\r\na", "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n"] {
+        let mut s = TcpStream::connect(("127.0.0.1", env.port)).await.unwrap();
+        s.write_all(format!("POST /form HTTP/1.1\r\nHost: example.com\r\n{framing}").as_bytes()).await.unwrap();
+        let started = std::time::Instant::now();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("HTTP/1.1 408"), "{framing}: {text}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+}
