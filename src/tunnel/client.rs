@@ -337,6 +337,7 @@ async fn answer(shared: &Shared, mut req: Request<Incoming>) -> Response<Body> {
         block_private_ips: false,
         block_fleet: false,
         relay: Vec::new(),
+        upper_tier: false,
     };
     let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
     let websocket = req.method() == Method::CONNECT && req.extensions().get::<hyper::ext::Protocol>().is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"));

@@ -60,6 +60,7 @@ impl WarpUpstream {
                 block_private_ips: false,
                 block_fleet: false,
                 relay: Vec::new(),
+                upper_tier: false,
             },
             base_path,
         })

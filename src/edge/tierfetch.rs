@@ -190,6 +190,7 @@ impl Edge {
             block_private_ips: false,
             block_fleet: false,
             relay: vec![(EDGE_TIER2_HEADER, format!("{now} {visitor} {over_tls} {} {ids} {signature}", zone.zone.id))],
+            upper_tier: false,
         };
         Ok((node, target))
     }

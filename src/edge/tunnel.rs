@@ -490,7 +490,7 @@ impl Edge {
         let mut nodes: Vec<&crate::items::EdgeNode> = snap
             .nodes
             .iter()
-            .filter(|n| !n.role.eq_ignore_ascii_case("accelerate") && !n.name.eq_ignore_ascii_case(&me))
+            .filter(|n| n.enabled && !n.role.eq_ignore_ascii_case("accelerate") && !n.name.eq_ignore_ascii_case(&me))
             .filter(|n| health.is_none_or(|h| h.is_up_node(n)))
             .collect();
         nodes.sort_by(|a, b| a.name.cmp(&b.name));
@@ -542,6 +542,7 @@ impl Edge {
             block_private_ips: false,
             block_fleet: false,
             relay: Vec::new(),
+            upper_tier: false,
         };
         let answer = self.upstream.send(&target, out).await.map_err(|e| unavailable(format!("handing the request to node {node}: {e:?}")))?;
         let (mut parts, body) = answer.into_parts();
@@ -686,6 +687,7 @@ impl Edge {
             block_private_ips: false,
             block_fleet: false,
             relay: Vec::new(),
+            upper_tier: false,
         };
         let mut resp = self.upstream.send(&target, relayed).await.map_err(|e| {
             EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, format!("relaying to node {node} for tunnel {tunnel}: {e:?}"))
@@ -730,6 +732,7 @@ impl Edge {
             block_private_ips: false,
             block_fleet: false,
             relay,
+            upper_tier: false,
         })
     }
 
@@ -1091,6 +1094,7 @@ impl Edge {
                 block_private_ips: false,
                 block_fleet: false,
                 relay: Vec::new(),
+                upper_tier: false,
             };
             let mut req = Request::new(full(body.clone()));
             *req.method_mut() = Method::POST;
@@ -1165,6 +1169,7 @@ impl NodeOrigin {
             block_private_ips: false,
             block_fleet: false,
             relay: Vec::new(),
+            upper_tier: false,
         }
     }
 }

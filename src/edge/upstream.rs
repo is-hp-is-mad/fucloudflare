@@ -65,6 +65,11 @@ pub struct Target {
     /// send the request on to an origin of its own (crate::store::NODE records;
     /// see `Edge::node_relayed`): the target is then that node.
     pub relay: Vec<(&'static str, String)>,
+    /// The target is the zone's upper-tier node (`cache_tier_node`), asked
+    /// as a visitor would ask it: the request then carries no `CDN-Loop`
+    /// mark of ours, which that node would refuse (the fleet's own hop
+    /// count, `fucf-loop`, still bounds it).
+    pub upper_tier: bool,
 }
 
 impl Target {
@@ -113,6 +118,7 @@ impl Target {
                 block_private_ips: false,
                 block_fleet: false,
                 relay: Vec::new(),
+                upper_tier: false,
             },
             base_path,
         ))

@@ -331,6 +331,7 @@ pub fn panel_origin(origin: &str, panel_host: &str) -> anyhow::Result<Target> {
         block_private_ips: false,
         block_fleet: false,
         relay: Vec::new(),
+        upper_tier: false,
     })
 }
 
@@ -1696,6 +1697,7 @@ impl Edge {
             block_private_ips: restricted && !tiered,
             block_fleet: restricted && !tiered,
             relay: Vec::new(),
+            upper_tier: tiered,
         })
     }
 
@@ -1914,7 +1916,10 @@ impl Edge {
             // Managed Transforms: after the rules and the Worker, so neither can set the edge's headers
             managedheaders::request(&mut headers, &settings.managed_headers, &info);
             headers.insert("x-forwarded-proto", HeaderValue::from_static(if info.ssl { "https" } else { "http" }));
-            headers.append("cdn-loop", HeaderValue::from_static(LOOP_TOKEN));
+            // (not to the zone's upper tier, a node of this fleet, which would take it for a loop)
+            if !target.as_ref().is_some_and(|t| t.upper_tier) {
+                headers.append("cdn-loop", HeaderValue::from_static(LOOP_TOKEN));
+            }
         }
         if let Some(entry) = &stale {
             // Revalidate our stale copy instead of downloading it again.
@@ -2205,6 +2210,7 @@ impl Edge {
                     block_private_ips,
                     block_fleet: false,
                     relay: Vec::new(),
+                    upper_tier: false,
                 };
                 strip_hop_by_hop(&mut map);
                 map.append("cdn-loop", HeaderValue::from_static(LOOP_TOKEN));
@@ -2410,6 +2416,7 @@ impl Edge {
                 block_private_ips: false,
                 block_fleet: false,
                 relay: Vec::new(),
+                upper_tier: false,
             };
             let target = match self.panel_origin.get() {
                 _ if direct => local.clone(),

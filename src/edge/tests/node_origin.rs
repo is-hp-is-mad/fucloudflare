@@ -506,3 +506,40 @@ async fn a_hand_over_goes_only_to_a_node_that_shows_the_fleets_relay_identity() 
     assert!(r.status >= 500, "{} {}", r.status, r.body);
     assert_eq!(hits.load(Ordering::SeqCst), 1, "nothing went on to the origin");
 }
+
+/// The zone's upper tier (`cache_tier_node`) takes what another node fetches
+/// through it as a visitor's request, not as a loop: the lower node marks it
+/// with the fleet's hop count only, and the upper node adds the `CDN-Loop`
+/// mark for the origin. (The upper tier is asked on its port 443, so the test
+/// gives it a loopback address of its own there; where that port cannot be
+/// taken, it says so and stops.)
+#[tokio::test]
+async fn a_fetch_through_the_zones_upper_tier_is_not_taken_for_a_loop() {
+    let env = setup().await;
+    let upper = match TcpListener::bind("127.0.0.77:443").await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("skipped: port 443 on 127.0.0.77 is not ours ({e})");
+            return;
+        }
+    };
+    let b = Arc::new(Edge::new(env.store.clone(), Arc::new(Cache::new(16 << 20)), Arc::new(Waf::new()), vec![]).unwrap());
+    tokio::spawn(serve(upper, b.clone(), Some(tls::server_config(env.store.clone()).unwrap()), false));
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.77" })).unwrap();
+    for (edge, name) in [(&env.edge, "a"), (&b, "b")] {
+        let _ = edge.node_name.set(name.into());
+        edge.use_fleet_token(FLEET_TOKEN);
+    }
+    let zone = env.store.list_zones().into_iter().find(|z| z.name == "example.com").unwrap().id;
+    env.store.update_setting(&zone, "cache_tier_node", json!("b")).unwrap();
+
+    let r = ask_at(env.port, "GET", "www.example.com", "/echo-headers?tier", "", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let seen = r.body.to_ascii_lowercase();
+    assert!(seen.contains("fucf-loop: 2"), "through a, then b: {}", r.body);
+    assert_eq!(seen.matches("cdn-loop").count(), 1, "{}", r.body);
+    // a visitor's own mark still stops it at the first node
+    let r = ask_at(env.port, "GET", "www.example.com", "/echo-headers?looped", "CDN-Loop: fucf\r\n", "").await;
+    assert_eq!(r.status, 508, "{}", r.body);
+}
