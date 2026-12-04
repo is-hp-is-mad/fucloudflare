@@ -406,7 +406,7 @@ def t2_022(ctx: TestContext) -> None:
         f"{tag}.test/*",
         crons=["* * * * *"],
     )
-    c.edge("peer_a", "/__scheduled", host=f"{tag}.test")
+    c.api("peer_a", "POST", ContractConfig.WORKER_CRON_TRIGGER_PATH.format(name=sname), {})
     st, _, body = c.edge("peer_a", "/", host=f"{tag}.test")
     assert st == 200 and body == b"alive"
 
@@ -423,8 +423,9 @@ def t2_023(ctx: TestContext) -> None:
         f"{tag}.test/*",
         crons=["* * * * *"],
     )
-    st, _, _ = c.edge("peer_a", "/__scheduled", host=f"{tag}.test")
-    assert st in (200, 500, 502)
+    st, r = c.api("peer_a", "POST", ContractConfig.WORKER_CRON_TRIGGER_PATH.format(name=f"infcron-{tag}"), {})
+    # the loop is cut off and the API reports the runtime's error
+    assert st in (200, 400, 500, 502), (st, r)
     assert c.api("peer_a", "GET", "/system")[0] == 200
 
 

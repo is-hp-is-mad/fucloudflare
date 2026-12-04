@@ -34,7 +34,7 @@ ring = "0.17.14"
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
-boa_engine = "0.22.0"
+boa_engine = { version = "0.22.0", features = ["fuzz"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
@@ -47,8 +47,13 @@ maxminddb = { version = "0.33.0", features = ["mmap"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup", "hooks"] }
 base64 = "0.22"
+encoding_rs = "0.8"
 libc = "0.2"
 memmap2 = "0.9"
 
 [profile.release]
 lto = "thin"
+
+# h3 with `:protocol: websocket` (RFC 9220); see vendor/h3/PATCHED.md
+[patch.crates-io]
+h3 = { path = "vendor/h3" }

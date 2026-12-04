@@ -279,6 +279,9 @@ pub struct Tombstones {
     pub hyperdrive_configs: BTreeMap<String, SyncMeta>,
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub email_addresses: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tunnels: BTreeMap<String, SyncMeta>,
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -403,6 +406,15 @@ pub struct Data {
     /// passwords included; left out while empty, like the widgets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
+    /// The mailboxes mail may be forwarded to (crate::mail_addresses);
+    /// left out while empty, like the widgets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub email_addresses: Vec<crate::mail_addresses::EmailAddress>,
+    /// Whether the forwarding destinations of the rules this node had when
+    /// destinations began to need verifying were taken as verified (once,
+    /// see [`adopt_email_destinations`]). This node's own, not replicated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub email_destinations_adopted: bool,
     /// The hosts and paths of zones that need a sign-in (crate::edge::access);
     /// left out while empty, like the widgets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -415,6 +427,16 @@ pub struct Data {
     /// whole; left out while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_keys: Option<crate::edge::access::keys::AccessKeys>,
+    /// What users' accounts may have of the Workers platform, and the CPU
+    /// limits of invocations (crate::workers::quota), newest wins as a
+    /// whole; left out while unset (the defaults apply).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_limits: Option<crate::workers::quota::WorkerLimits>,
+    /// The fleet's own security settings (crate::fleetkey): strict relays,
+    /// revoked accelerate credentials. Newest wins as a whole; left out
+    /// while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_security: Option<crate::fleetkey::FleetSecurity>,
     /// Tunnels to private networks (crate::tunnel), with the digests of
     /// their secrets; left out while empty, like the widgets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -523,6 +545,13 @@ pub fn reserve_names(names: Vec<String>) {
     let _ = RESERVED.set(names.into_iter().map(|n| n.trim_end_matches('.').to_ascii_lowercase()).filter(|n| !n.is_empty()).collect());
 }
 
+/// Whether a zone named `name` would take in, or sit inside, a name in
+/// `names` (what this node answers for itself).
+fn overlaps_names(names: &[String], name: &str) -> bool {
+    let under = |child: &str, parent: &str| child == parent || child.strip_suffix(parent).is_some_and(|rest| rest.ends_with('.'));
+    names.iter().any(|n| under(n, name) || under(name, n))
+}
+
 pub(crate) fn reserved(host: &str) -> bool {
     RESERVED.get().is_some_and(|names| names.iter().any(|n| host == n || host.strip_suffix(n.as_str()).is_some_and(|rest| rest.ends_with('.'))))
 }
@@ -566,6 +595,10 @@ pub struct Snapshot {
     /// The vulnerability patches, compiled (crate::vulnpatch::matcher);
     /// `None` when they are off for the account or there are no rules.
     pub vuln_patches: Option<Arc<crate::vulnpatch::matcher::Compiled>>,
+    /// The Workers limits in effect (crate::workers::quota).
+    pub worker_limits: crate::workers::quota::WorkerLimits,
+    /// The fleet's security settings in effect (crate::fleetkey).
+    pub fleet_security: crate::fleetkey::FleetSecurity,
 }
 
 /// Enabled rules of one zone, compiled, sorted by `key`. `$name` in an
@@ -734,6 +767,8 @@ impl Snapshot {
                 data.vuln_configs.iter().find(|c| c.id == crate::vulnpatch::CONFIG_ID),
                 data.vuln_rule_sets.iter().find(|v| v.id == crate::vulnpatch::SET_ID),
             ),
+            worker_limits: crate::workers::quota::current(data),
+            fleet_security: data.fleet_security.clone().unwrap_or_default(),
         }
     }
 
@@ -762,6 +797,9 @@ pub struct Store {
     read_only: AtomicBool,
     /// Hash of the current configuration.
     version: RwLock<String>,
+    /// The version an accelerate node with a credential computes of its copy
+    /// (crate::withheld), by the version it goes with: worked out once a change.
+    withheld_version: Mutex<Option<(String, String)>>,
     clock: Arc<HlcClock>,
     sync_node_id: RwLock<String>,
 }
@@ -808,6 +846,7 @@ fn fingerprint(data: &Data) -> String {
     normalized.epoch.clear();
     normalized.local_rev = 0;
     normalized.gc_floor_rev = 0;
+    normalized.email_destinations_adopted = false; // node-local: whether this node adopted forwarding rules' destinations
     let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
     ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -936,6 +975,9 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     for c in &mut d.hyperdrive_configs {
         bump(&mut c.sync);
     }
+    for a in &mut d.email_addresses {
+        bump(&mut a.sync);
+    }
     for t in &mut d.tunnels {
         bump(&mut t.sync);
     }
@@ -962,6 +1004,12 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     }
     if let Some(k) = &mut d.access_keys {
         bump(&mut k.sync);
+    }
+    if let Some(l) = &mut d.worker_limits {
+        bump(&mut l.sync);
+    }
+    if let Some(f) = &mut d.fleet_security {
+        bump(&mut f.sync);
     }
     macro_rules! bump_items {
         ($($field:ident),* $(,)?) => {
@@ -1023,6 +1071,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         alert_channels,
         challenge_widgets,
         hyperdrive_configs,
+        email_addresses,
         tunnels,
         custom_hostnames,
         api_operations,
@@ -1037,6 +1086,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     );
     sync_telemetry_projections(d);
     clock.advance_floor(max_ver.0, max_ver.1);
+    adopt_email_destinations(d, clock, "adopted");
 }
 
 fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_ms: u64) {
@@ -1078,6 +1128,7 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.alert_channels, durable_ttl_ms);
     prune(&mut d.tombstones.challenge_widgets, durable_ttl_ms);
     prune(&mut d.tombstones.hyperdrive_configs, durable_ttl_ms);
+    prune(&mut d.tombstones.email_addresses, durable_ttl_ms);
     prune(&mut d.tombstones.tunnels, durable_ttl_ms);
     prune(&mut d.tombstones.workflows, durable_ttl_ms);
     prune(&mut d.tombstones.workflow_instances, durable_ttl_ms);
@@ -1154,6 +1205,8 @@ struct ConfigDeltaPayload {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hyperdrive_configs: Vec<crate::workers::hyperdrive::HyperdriveConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    email_addresses: Vec<crate::mail_addresses::EmailAddress>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     tunnels: Vec<crate::tunnel::Tunnel>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     workflows: Vec<crate::workers::workflows::Workflow>,
@@ -1166,6 +1219,10 @@ struct ConfigDeltaPayload {
     access_settings: Option<crate::edge::access::keys::AccessSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     access_keys: Option<crate::edge::access::keys::AccessKeys>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_limits: Option<crate::workers::quota::WorkerLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fleet_security: Option<crate::fleetkey::FleetSecurity>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     vuln_configs: Vec<crate::vulnpatch::VulnConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1184,7 +1241,7 @@ struct ConfigDeltaPayload {
 /// whole truth for each of them: what is not in it was deleted, possibly so
 /// long ago that the sender no longer keeps the tombstone. Telemetry and the
 /// ACME lease are not among them: each is newest-wins by itself.
-const SNAPSHOT_COLLECTIONS: [&str; 36] = [
+const SNAPSHOT_COLLECTIONS: [&str; 37] = [
     "zones",
     "records",
     "firewall_rules",
@@ -1214,6 +1271,7 @@ const SNAPSHOT_COLLECTIONS: [&str; 36] = [
     "alert_channels",
     "challenge_widgets",
     "hyperdrive_configs",
+    "email_addresses",
     "tunnels",
     "workflows",
     "workflow_instances",
@@ -1289,6 +1347,7 @@ fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
     keep!(alert_channels, |c| c.id.clone());
     keep!(challenge_widgets, |w| w.id.clone());
     keep!(hyperdrive_configs, |c| c.id.clone());
+    keep!(email_addresses, |a| a.id.clone());
     keep!(tunnels, |t| t.id.clone());
     keep!(workflows, |w| w.name.clone());
     keep!(workflow_instances, crate::workers::workflows::Instance::key);
@@ -1325,6 +1384,7 @@ impl Store {
             version,
             clock,
             sync_node_id: RwLock::new(sync_node_id),
+            withheld_version: Mutex::new(None),
         })
     }
 
@@ -1350,6 +1410,7 @@ impl Store {
             version,
             clock,
             sync_node_id: RwLock::new(sync_node_id),
+            withheld_version: Mutex::new(None),
         }
     }
 
@@ -1506,6 +1567,46 @@ impl Store {
         Ok(())
     }
 
+    /// As [`Store::export_since_async`], less what an accelerate node started
+    /// with its credential is not sent (crate::withheld).
+    pub async fn export_withheld_since_async(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
+        let mut d = self.data.lock().unwrap().clone();
+        let peer_epoch = peer_epoch.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            crate::withheld::config(&mut d);
+            export_since_data(&d, since_rev, peer_epoch.as_deref())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// The KV namespaces and D1 databases an accelerate node with a
+    /// credential is not sent (crate::withheld::storage).
+    pub fn withheld_storage(&self) -> (Vec<String>, Vec<String>) {
+        crate::withheld::storage(&self.data.lock().unwrap())
+    }
+
+    /// The configuration version of an accelerate node with a credential
+    /// that holds what this node holds (crate::withheld), and the version it
+    /// goes with: an accelerate node that reports the first is as far as
+    /// one that reports the second.
+    pub async fn withheld_version_async(&self) -> (String, String) {
+        let current = self.version();
+        if let Some(known) = self.withheld_version.lock().unwrap().clone().filter(|(full, _)| *full == current) {
+            return known;
+        }
+        let mut d = self.data.lock().unwrap().clone();
+        let withheld = tokio::task::spawn_blocking(move || {
+            crate::withheld::config(&mut d);
+            fingerprint(&d)
+        })
+        .await
+        .unwrap_or_default();
+        let pair = (current, withheld);
+        *self.withheld_version.lock().unwrap() = Some(pair.clone());
+        pair
+    }
+
     pub async fn export_since_async(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
         let d = self.data.lock().unwrap().clone();
         let peer_epoch = peer_epoch.map(str::to_string);
@@ -1559,6 +1660,46 @@ impl Store {
             l.sync = stamp_next(d, clock, node, false);
             d.acme_lease = Some(l);
             Ok(())
+        })
+        .await
+    }
+
+    /// The Workers limits in effect (crate::workers::quota).
+    pub fn worker_limits(&self) -> crate::workers::quota::WorkerLimits {
+        crate::workers::quota::current(&self.data.lock().unwrap())
+    }
+
+    /// Replace the Workers limits with what `update` makes of those in effect.
+    pub async fn set_worker_limits_async<F>(&self, update: F) -> Result<crate::workers::quota::WorkerLimits, StoreError>
+    where
+        F: FnOnce(&crate::workers::quota::WorkerLimits) -> Result<crate::workers::quota::WorkerLimits, StoreError> + Send + 'static,
+    {
+        self.mutate_async(move |d, clock, node| {
+            let mut l = update(&crate::workers::quota::stored(d))?;
+            l.modified_on = now();
+            l.sync = stamp_next(d, clock, node, false);
+            d.worker_limits = Some(l.clone());
+            Ok(l)
+        })
+        .await
+    }
+
+    /// The fleet's security settings in effect (crate::fleetkey).
+    pub fn fleet_security(&self) -> crate::fleetkey::FleetSecurity {
+        self.data.lock().unwrap().fleet_security.clone().unwrap_or_default()
+    }
+
+    /// Replace the fleet's security settings with what `update` makes of those in effect.
+    pub async fn set_fleet_security_async<F>(&self, update: F) -> Result<crate::fleetkey::FleetSecurity, StoreError>
+    where
+        F: FnOnce(&crate::fleetkey::FleetSecurity) -> Result<crate::fleetkey::FleetSecurity, StoreError> + Send + 'static,
+    {
+        self.mutate_async(move |d, clock, node| {
+            let mut f = update(&d.fleet_security.clone().unwrap_or_default())?;
+            f.modified_on = now();
+            f.sync = stamp_next(d, clock, node, false);
+            d.fleet_security = Some(f.clone());
+            Ok(f)
         })
         .await
     }
@@ -1886,6 +2027,109 @@ impl Store {
         self.mutate_async(move |d, clock, sync_node| apply_delete_challenge_widget(d, clock, sync_node, &id_owned)).await
     }
 
+    // ---- forwarding destinations (see crate::mail_addresses) ----
+
+    pub fn list_email_addresses(&self) -> Vec<crate::mail_addresses::EmailAddress> {
+        self.data.lock().unwrap().email_addresses.clone()
+    }
+
+    pub fn get_email_address(&self, id: &str) -> Option<crate::mail_addresses::EmailAddress> {
+        self.data.lock().unwrap().email_addresses.iter().find(|a| a.id == id).cloned()
+    }
+
+    /// May a zone of `owner` forward to `email`: is it one of that owner's
+    /// verified addresses?
+    pub fn is_verified_destination(&self, owner: Option<&str>, email: &str) -> bool {
+        self.data.lock().unwrap().email_addresses.iter().any(|a| a.owner.as_deref() == owner && a.email.eq_ignore_ascii_case(email) && a.is_verified())
+    }
+
+    /// Add an address of `owner` (or find it again): verified at once when
+    /// `verified` (an administrator says so), otherwise pending with a new
+    /// link secret, which is returned, unless a link went out less than
+    /// [`crate::mail_addresses::RESEND_AFTER_SECS`] ago.
+    pub async fn request_email_address_async(
+        &self,
+        owner: Option<String>,
+        email: String,
+        verified: bool,
+        now: i64,
+    ) -> Result<(crate::mail_addresses::EmailAddress, Option<String>), StoreError> {
+        self.mutate_async(move |d, clock, sync_node| apply_request_email_address(d, clock, sync_node, owner, &email, verified, now)).await
+    }
+
+    /// Tests: an address of `owner` that is verified already.
+    #[cfg(test)]
+    pub fn add_verified_email_address(&self, owner: Option<&str>, email: &str) -> crate::mail_addresses::EmailAddress {
+        let owner = owner.map(str::to_string);
+        self.mutate(move |d, clock, sync_node| apply_request_email_address(d, clock, sync_node, owner, email, true, 0)).unwrap().0
+    }
+
+    /// A link that was made but could not be sent: forget it, so that
+    /// asking again sends one at once.
+    pub async fn forget_email_link_async(&self, id: &str) -> Result<(), StoreError> {
+        let id = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            let Some(i) = d.email_addresses.iter().position(|a| a.id == id && a.verified.is_none()) else { return Ok(()) };
+            let sync = stamp_next(d, clock, sync_node, false);
+            let a = &mut d.email_addresses[i];
+            (a.token_sha256, a.sent_at, a.modified, a.sync) = (None, None, now(), sync);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Follow a link: the address is verified if the secret opens it.
+    pub async fn verify_email_address_async(&self, id: &str, token: &str, now_secs: i64) -> Result<crate::mail_addresses::EmailAddress, StoreError> {
+        let (id, token) = (id.to_string(), token.to_string());
+        self.mutate_async(move |d, clock, sync_node| {
+            let i = d.email_addresses.iter().position(|a| a.id == id).ok_or(StoreError::NotFound)?;
+            if d.email_addresses[i].is_verified() {
+                return Ok(d.email_addresses[i].clone());
+            }
+            if !d.email_addresses[i].opens(&token, now_secs) {
+                return invalid("this link does not verify the address (it may be too old: ask for a new one)");
+            }
+            let sync = stamp_next(d, clock, sync_node, false);
+            let a = &mut d.email_addresses[i];
+            let ts = now();
+            (a.verified, a.token_sha256, a.sent_at, a.modified, a.sync) = (Some(ts.clone()), None, None, ts, sync);
+            Ok(a.clone())
+        })
+        .await
+    }
+
+    /// An administrator says an address is verified, or no longer is.
+    pub async fn set_email_address_verified_async(&self, id: &str, verified: bool) -> Result<crate::mail_addresses::EmailAddress, StoreError> {
+        let id = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            let i = d.email_addresses.iter().position(|a| a.id == id).ok_or(StoreError::NotFound)?;
+            if d.email_addresses[i].is_verified() == verified {
+                return Ok(d.email_addresses[i].clone());
+            }
+            let sync = stamp_next(d, clock, sync_node, false);
+            let a = &mut d.email_addresses[i];
+            let ts = now();
+            a.verified = verified.then(|| ts.clone());
+            (a.token_sha256, a.sent_at, a.modified, a.sync) = (None, None, ts, sync);
+            Ok(a.clone())
+        })
+        .await
+    }
+
+    pub async fn delete_email_address_async(&self, id: &str) -> Result<(), StoreError> {
+        let id = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            if !d.email_addresses.iter().any(|a| a.id == id) {
+                return Err(StoreError::NotFound);
+            }
+            d.email_addresses.retain(|a| a.id != id);
+            let tomb = stamp_next(d, clock, sync_node, true);
+            d.tombstones.email_addresses.insert(id, tomb);
+            Ok(())
+        })
+        .await
+    }
+
     // ---- Hyperdrive configs (see crate::workers::hyperdrive) ----
 
     pub fn list_hyperdrive_configs(&self) -> Vec<crate::workers::hyperdrive::HyperdriveConfig> {
@@ -2190,25 +2434,13 @@ impl Store {
     }
 
     /// Create or update a script; `None` leaves that part unchanged.
-    pub fn put_worker(
-        &self,
-        name: &str,
-        script: Option<String>,
-        vars: Option<BTreeMap<String, String>>,
-    ) -> Result<WorkerScript, StoreError> {
+    pub fn put_worker(&self, name: &str, script: Option<String>, vars: Option<BTreeMap<String, String>>) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
-        self.mutate(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None, None, None))
+        self.mutate(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, None, &name_owned, WorkerChange { script, vars, ..Default::default() }))
     }
 
-    pub async fn put_worker_async(
-        &self,
-        name: &str,
-        script: Option<String>,
-        vars: Option<BTreeMap<String, String>>,
-    ) -> Result<WorkerScript, StoreError> {
-        let name_owned = name.to_string();
-        self.mutate_async(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, &name_owned, script, vars, None, None, None, None, None))
-            .await
+    pub async fn put_worker_async(&self, name: &str, script: Option<String>, vars: Option<BTreeMap<String, String>>) -> Result<WorkerScript, StoreError> {
+        self.change_worker_async(None, name, WorkerChange { script, vars, ..Default::default() }).await
     }
 
     pub async fn patch_worker_bindings_async(
@@ -2221,22 +2453,29 @@ impl Store {
         analytics_engine_bindings: Option<BTreeMap<String, String>>,
         crons: Option<Vec<String>>,
     ) -> Result<WorkerScript, StoreError> {
+        self.change_worker_async(None, name, WorkerChange { script: None, vars, kv_bindings, d1_bindings, hyperdrive_bindings, analytics_engine_bindings, crons, ..Default::default() }).await
+    }
+
+    /// Create or change a script as `actor` (see `apply_put_worker`: `None`
+    /// for an administrator, `Some(user id)` for a user).
+    pub async fn change_worker_async(&self, actor: Option<String>, name: &str, change: WorkerChange) -> Result<WorkerScript, StoreError> {
         let name_owned = name.to_string();
-        self.mutate_async(move |d, clock, sync_node| {
-            apply_put_worker(d, clock, sync_node, &name_owned, None, vars, kv_bindings, d1_bindings, hyperdrive_bindings, analytics_engine_bindings, crons)
-        })
-        .await
+        self.mutate_async(move |d, clock, sync_node| apply_put_worker(d, clock, sync_node, actor.as_deref(), &name_owned, change)).await
     }
 
     pub fn delete_worker(&self, name: &str) -> Result<(), StoreError> {
         let name_owned = name.to_string();
-        self.mutate(move |d, clock, sync_node| apply_delete_worker(d, clock, sync_node, &name_owned))
+        self.mutate(move |d, clock, sync_node| apply_delete_worker(d, clock, sync_node, None, &name_owned))
     }
 
     pub async fn delete_worker_async(&self, name: &str) -> Result<(), StoreError> {
+        self.delete_worker_as_async(None, name).await
+    }
+
+    /// Delete a script as `actor`: a user's own only.
+    pub async fn delete_worker_as_async(&self, actor: Option<String>, name: &str) -> Result<(), StoreError> {
         let name_owned = name.to_string();
-        self.mutate_async(move |d, clock, sync_node| apply_delete_worker(d, clock, sync_node, &name_owned))
-            .await
+        self.mutate_async(move |d, clock, sync_node| apply_delete_worker(d, clock, sync_node, actor.as_deref(), &name_owned)).await
     }
 
     // ---- zones ----
@@ -2946,6 +3185,95 @@ fn apply_delete_hyperdrive_config(d: &mut Data, clock: &HlcClock, sync_node: &st
     Ok(())
 }
 
+fn apply_request_email_address(
+    d: &mut Data,
+    clock: &HlcClock,
+    sync_node: &str,
+    owner: Option<String>,
+    email: &str,
+    verified: bool,
+    now_secs: i64,
+) -> Result<(crate::mail_addresses::EmailAddress, Option<String>), StoreError> {
+    use crate::mail_addresses as ma;
+    let email = crate::items::check_mailbox("email", email)?;
+    let domain = email.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
+    // (forwarding into a zone routed here would only go in circles)
+    if d.zones.iter().any(|z| z.settings.email_routing && (domain == z.name || domain.ends_with(&format!(".{}", z.name)))) {
+        return invalid(format!("email: {email} is an address of a zone whose mail is routed here"));
+    }
+    let id = ma::id_of(owner.as_deref(), &email);
+    let ts = now();
+    let i = match d.email_addresses.iter().position(|a| a.id == id) {
+        Some(i) => i,
+        None => {
+            if d.email_addresses.iter().filter(|a| a.owner == owner).count() >= ma::MAX_PER_ACCOUNT {
+                return invalid(format!("an account has at most {} destination addresses", ma::MAX_PER_ACCOUNT));
+            }
+            d.tombstones.email_addresses.remove(&id);
+            d.email_addresses.push(ma::EmailAddress { id: id.clone(), owner, email, created: ts.clone(), modified: ts.clone(), ..Default::default() });
+            d.email_addresses.len() - 1
+        }
+    };
+    let a = &d.email_addresses[i];
+    if a.is_verified() {
+        return Ok((a.clone(), None));
+    }
+    let token = if verified {
+        None
+    } else if a.sent_at.is_some_and(|at| now_secs - at < ma::RESEND_AFTER_SECS) {
+        return Ok((a.clone(), None));
+    } else {
+        Some(ma::new_token())
+    };
+    let sync = stamp_next(d, clock, sync_node, false);
+    let a = &mut d.email_addresses[i];
+    match &token {
+        Some((_, kept)) => (a.token_sha256, a.sent_at) = (Some(kept.clone()), Some(now_secs)),
+        None => (a.verified, a.token_sha256, a.sent_at) = (Some(ts.clone()), None, None),
+    }
+    (a.modified, a.sync) = (ts, sync);
+    Ok((a.clone(), token.map(|(t, _)| t)))
+}
+
+/// Once per node, when it first runs a version that forwards only to
+/// verified addresses: the destinations of the forwarding rules it has are
+/// taken as verified, each for the owner of its rule's zone, so that what
+/// was forwarded before goes on being forwarded. (A rule a node of an older
+/// version adds later is not adopted: its destinations need verifying.)
+fn adopt_email_destinations(d: &mut Data, clock: &HlcClock, node: &str) {
+    if d.email_destinations_adopted {
+        return;
+    }
+    d.email_destinations_adopted = true;
+    let mut wanted: Vec<(Option<String>, String)> = Vec::new();
+    for r in d.email_rules.iter().filter(|r| r.action == "forward") {
+        let Some(zone) = d.zones.iter().find(|z| z.id == r.meta.zone_id) else { continue };
+        for to in &r.destinations {
+            if !wanted.iter().any(|(o, e)| *o == zone.owner && e.eq_ignore_ascii_case(to)) {
+                wanted.push((zone.owner.clone(), to.clone()));
+            }
+        }
+    }
+    let ts = now();
+    for (owner, email) in wanted {
+        let id = crate::mail_addresses::id_of(owner.as_deref(), &email);
+        if d.email_addresses.iter().any(|a| a.id == id) {
+            continue;
+        }
+        let sync = stamp_next(d, clock, node, false);
+        d.email_addresses.push(crate::mail_addresses::EmailAddress {
+            id,
+            owner,
+            email,
+            verified: Some(ts.clone()),
+            created: ts.clone(),
+            modified: ts.clone(),
+            sync,
+            ..Default::default()
+        });
+    }
+}
+
 fn apply_save_proxy_rule(
     d: &mut Data,
     clock: &HlcClock,
@@ -3134,86 +3462,130 @@ fn apply_update_settings(
     };
     let sync = stamp_next(d, clock, sync_node, false);
     let z = d.zones.iter_mut().find(|z| z.id == zone_id).ok_or(StoreError::ZoneNotFound)?;
+    let unwithheld = z.settings.non_secret_request_headers != settings.non_secret_request_headers;
     z.settings = settings;
     z.modified_on = ts;
-    z.sync = sync;
-    Ok(z.clone())
+    z.sync = sync.clone();
+    let zone = z.clone();
+    if unwithheld {
+        // what accelerate nodes with a credential hold of the zone's transform rules changes
+        // with it (crate::withheld): they are sent again, as the peers now take them out
+        for t in d.transform_rules.iter_mut().filter(|t| t.meta.zone_id == zone_id) {
+            t.meta.sync = sync.clone();
+        }
+    }
+    Ok(zone)
 }
 
-fn apply_put_worker(
-    d: &mut Data,
-    clock: &HlcClock,
-    sync_node: &str,
-    name: &str,
-    script: Option<String>,
-    vars: Option<BTreeMap<String, String>>,
-    kv_bindings: Option<BTreeMap<String, String>>,
-    d1_bindings: Option<BTreeMap<String, String>>,
-    hyperdrive_bindings: Option<BTreeMap<String, String>>,
-    analytics_engine_bindings: Option<BTreeMap<String, String>>,
-    crons: Option<Vec<String>>,
-) -> Result<WorkerScript, StoreError> {
+/// What a write changes of a script: each part that is `Some` replaces
+/// the script's own, the rest stays as it is.
+#[derive(Default)]
+pub struct WorkerChange {
+    pub script: Option<String>,
+    pub vars: Option<BTreeMap<String, String>>,
+    /// Which vars hold secrets; once given, a var's name no longer decides.
+    pub secret_vars: Option<std::collections::BTreeSet<String>>,
+    pub kv_bindings: Option<BTreeMap<String, String>>,
+    pub d1_bindings: Option<BTreeMap<String, String>>,
+    pub hyperdrive_bindings: Option<BTreeMap<String, String>>,
+    pub analytics_engine_bindings: Option<BTreeMap<String, String>>,
+    pub crons: Option<Vec<String>>,
+}
+
+/// Create or change a script. `actor`: `None` for an administrator, who
+/// changes anybody's script and whose new ones are the administrators';
+/// `Some(user id)` for a user, who changes only their own (another
+/// account's is not there for them, except that its name is taken), whose
+/// new ones are theirs, and whose account stays within its quotas
+/// (crate::workers::quota).
+fn apply_put_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, actor: Option<&str>, name: &str, c: WorkerChange) -> Result<WorkerScript, StoreError> {
     let valid_name = !name.is_empty()
         && name.len() <= 63
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
     if !valid_name {
         return invalid("script names may contain a-z, 0-9, '-' and '_' (max 63 characters)");
     }
-    if script.as_ref().is_some_and(|s| s.len() > 1024 * 1024) {
+    if c.script.as_ref().is_some_and(|s| s.len() > 1024 * 1024) {
         return invalid("script exceeds 1 MiB");
     }
     let ts = now();
-    if let Some(pos) = d.workers.iter().position(|w| w.name == name) {
-        let sync = stamp_next(d, clock, sync_node, false);
-        d.tombstones.workers.remove(name);
-        let w = &mut d.workers[pos];
-        if let Some(s) = script {
-            w.script = s;
+    let pos = d.workers.iter().position(|w| w.name == name);
+    let mut w = match pos {
+        Some(pos) => {
+            let w = &d.workers[pos];
+            if actor.is_some() && w.owner.as_deref() != actor {
+                // the name is taken all the same: an upload says so, anything else does not find it
+                return match c.script {
+                    Some(_) => Err(StoreError::Conflict(format!("the script name '{name}' is taken: choose another"))),
+                    None => Err(StoreError::NotFound),
+                };
+            }
+            w.clone()
         }
-        if let Some(v) = vars {
-            w.vars = v;
-        }
-        if let Some(kv) = kv_bindings {
-            w.kv_bindings = kv;
-        }
-        if let Some(d1) = d1_bindings {
-            w.d1_bindings = d1;
-        }
-        if let Some(hd) = hyperdrive_bindings {
-            w.hyperdrive_bindings = hd;
-        }
-        if let Some(ae) = analytics_engine_bindings {
-            w.analytics_engine_bindings = ae;
-        }
-        if let Some(c) = crons {
-            w.crons = c;
-        }
-        w.modified_on = ts;
-        w.sync = sync;
-        return Ok(w.clone());
-    }
-    let script = script.ok_or(StoreError::NotFound)?;
-    let sync = stamp_next(d, clock, sync_node, false);
-    d.tombstones.workers.remove(name);
-    let w = WorkerScript {
-        name: name.to_string(),
-        script,
-        vars: vars.unwrap_or_default(),
-        kv_bindings: kv_bindings.unwrap_or_default(),
-        d1_bindings: d1_bindings.unwrap_or_default(),
-        hyperdrive_bindings: hyperdrive_bindings.unwrap_or_default(),
-        analytics_engine_bindings: analytics_engine_bindings.unwrap_or_default(),
-        crons: crons.unwrap_or_default(),
-        workflow_bindings: BTreeMap::new(),
-        created_on: ts.clone(),
-        modified_on: ts,
-        sync,
+        None => WorkerScript {
+            owner: actor.map(str::to_string),
+            name: name.to_string(),
+            script: c.script.clone().ok_or(StoreError::NotFound)?,
+            created_on: ts.clone(),
+            ..Default::default()
+        },
     };
-    d.workers.push(w.clone());
+    if let Some(s) = c.script {
+        w.script = s;
+    }
+    if let Some(v) = c.vars {
+        // vars kept their marks; new ones are marked as their names say,
+        // until the owner marks them (see WorkerScript::is_secret_var)
+        if let Some(marked) = &mut w.secret_vars {
+            for name in v.keys().filter(|n| !w.vars.contains_key(*n)) {
+                if crate::withheld::secret_name(name) {
+                    marked.insert(name.clone());
+                }
+            }
+        }
+        w.vars = v;
+    }
+    if let Some(s) = c.secret_vars {
+        if let Some(stray) = s.iter().find(|n| !w.vars.contains_key(*n)) {
+            return invalid(format!("secret_vars names '{stray}', which is not one of the script's vars"));
+        }
+        w.secret_vars = Some(s);
+    }
+    if let Some(marked) = &mut w.secret_vars {
+        marked.retain(|n| w.vars.contains_key(n));
+    }
+    if let Some(kv) = c.kv_bindings {
+        w.kv_bindings = kv;
+    }
+    if let Some(d1) = c.d1_bindings {
+        w.d1_bindings = d1;
+    }
+    if let Some(hd) = c.hyperdrive_bindings {
+        w.hyperdrive_bindings = hd;
+    }
+    if let Some(ae) = c.analytics_engine_bindings {
+        w.analytics_engine_bindings = ae;
+    }
+    if let Some(crons) = c.crons {
+        w.crons = crons;
+    }
+    if let Some(me) = actor {
+        crate::workers::quota::check_script(d, me, &w)?;
+    }
+    w.modified_on = ts;
+    w.sync = stamp_next(d, clock, sync_node, false);
+    d.tombstones.workers.remove(name);
+    match pos {
+        Some(pos) => d.workers[pos] = w.clone(),
+        None => d.workers.push(w.clone()),
+    }
     Ok(w)
 }
 
-fn apply_delete_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, name: &str) -> Result<(), StoreError> {
+fn apply_delete_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, actor: Option<&str>, name: &str) -> Result<(), StoreError> {
+    if actor.is_some() && d.workers.iter().any(|w| w.name == name && w.owner.as_deref() != actor) {
+        return Err(StoreError::NotFound);
+    }
     if d.worker_routes.iter().any(|r| r.script.as_deref() == Some(name)) {
         return Err(StoreError::Conflict("script is still referenced by a route".into()));
     }
@@ -3247,6 +3619,11 @@ fn create_owned(
     if guarded {
         let normalized = normalize_name(name).map_err(StoreError::Invalid)?;
         crate::tenancy::may_create(&d.zones, &normalized, owner.as_deref()).map_err(StoreError::Conflict)?;
+        // the panel and the CNAME base are the fleet's: a user's zone of
+        // that name (or above it) would answer for them
+        if RESERVED.get().is_some_and(|names| overlaps_names(names, &normalized)) {
+            return Err(StoreError::Conflict(format!("'{normalized}' holds names the fleet itself answers for: ask an administrator")));
+        }
     }
     let zone = apply_create_zone(d, clock, sync_node, name, kind, default_ns)?;
     let z = d.zones.iter_mut().find(|z| z.id == zone.id).ok_or(StoreError::ZoneNotFound)?;
@@ -3566,6 +3943,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         alert_channels: d.alert_channels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         challenge_widgets: d.challenge_widgets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         hyperdrive_configs: d.hyperdrive_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        email_addresses: d.email_addresses.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         tunnels: d.tunnels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         workflows: d.workflows.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         workflow_instances: d.workflow_instances.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
@@ -3573,6 +3951,8 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         access_apps: d.access_apps.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
         access_settings: d.access_settings.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         access_keys: d.access_keys.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
+        worker_limits: d.worker_limits.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
+        fleet_security: d.fleet_security.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         vuln_configs: d.vuln_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         vuln_rule_sets: d.vuln_rule_sets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
@@ -3607,6 +3987,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
             alert_channels: filter_tombs(&d.tombstones.alert_channels, since),
             challenge_widgets: filter_tombs(&d.tombstones.challenge_widgets, since),
             hyperdrive_configs: filter_tombs(&d.tombstones.hyperdrive_configs, since),
+            email_addresses: filter_tombs(&d.tombstones.email_addresses, since),
             tunnels: filter_tombs(&d.tombstones.tunnels, since),
             workflows: filter_tombs(&d.tombstones.workflows, since),
             workflow_instances: filter_tombs(&d.tombstones.workflow_instances, since),
@@ -3810,6 +4191,7 @@ fn merge_delta_data(
     changed |= merge_collection(&mut rev, clock, &mut d.alert_channels, &mut d.tombstones.alert_channels, payload.alert_channels, payload.tombstones.alert_channels, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.challenge_widgets, &mut d.tombstones.challenge_widgets, payload.challenge_widgets, payload.tombstones.challenge_widgets, |w| w.id.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.hyperdrive_configs, &mut d.tombstones.hyperdrive_configs, payload.hyperdrive_configs, payload.tombstones.hyperdrive_configs, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.email_addresses, &mut d.tombstones.email_addresses, payload.email_addresses, payload.tombstones.email_addresses, |a| a.id.clone(), |a| &a.sync, |a| &mut a.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.tunnels, &mut d.tombstones.tunnels, payload.tunnels, payload.tombstones.tunnels, |t| t.id.clone(), |t| &t.sync, |t| &mut t.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.workflows, &mut d.tombstones.workflows, payload.workflows, payload.tombstones.workflows, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.workflow_instances, &mut d.tombstones.workflow_instances, payload.workflow_instances, payload.tombstones.workflow_instances, crate::workers::workflows::Instance::key, |i| &i.sync, |i| &mut i.sync);
@@ -3892,6 +4274,25 @@ fn merge_delta_data(
             rev = rev.saturating_add(1);
             k.sync.local_rev = rev;
             d.access_keys = Some(k);
+            changed = true;
+        }
+    }
+    // The Workers limits, newest-wins as a whole.
+    if let Some(mut l) = payload.worker_limits {
+        observe_meta(clock, &mut l.sync, now_ms);
+        if d.worker_limits.as_ref().is_none_or(|cur| l.sync.wins_over(&cur.sync)) {
+            rev = rev.saturating_add(1);
+            l.sync.local_rev = rev;
+            d.worker_limits = Some(l);
+            changed = true;
+        }
+    }
+    if let Some(mut f) = payload.fleet_security {
+        observe_meta(clock, &mut f.sync, now_ms);
+        if d.fleet_security.as_ref().is_none_or(|cur| f.sync.wins_over(&cur.sync)) {
+            rev = rev.saturating_add(1);
+            f.sync.local_rev = rev;
+            d.fleet_security = Some(f);
             changed = true;
         }
     }
@@ -4362,6 +4763,59 @@ mod tests {
 
     /// A peer with a zone, two firewall rules, a Worker with a route and an
     /// IP list, and an accelerate node that has taken all of it.
+    #[tokio::test]
+    async fn forwarding_destinations_are_adopted_once_then_need_their_link() {
+        use crate::items::EmailRule;
+        let path = std::env::temp_dir().join(format!("fucf-test-{}.json", new_id()));
+        let store = Store::open(&path, vec![]).unwrap();
+        let admins = store.create_zone("example.com").unwrap();
+        let theirs = store.create_zone("example.org").unwrap();
+        store.set_zone_owner_async(&theirs.id, Some("u1".into()), false).await.unwrap();
+        store.save_item::<EmailRule>(&admins.id, None, serde_json::json!({ "address": "a", "destinations": ["Boss@Mail.example", "x@y.example"] }), true).unwrap();
+        store.save_item::<EmailRule>(&theirs.id, None, serde_json::json!({ "address": "b", "destinations": ["x@y.example"] }), true).unwrap();
+        assert!(store.list_email_addresses().is_empty() && !store.is_verified_destination(None, "x@y.example"), "a new node adopts nothing");
+        drop(store);
+        // as written by a version before destinations were verified
+        let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("email_destinations_adopted");
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let store = Store::open(&path, vec![]).unwrap();
+        assert!(store.is_verified_destination(None, "boss@mail.example") && store.is_verified_destination(None, "X@y.example"));
+        assert!(store.is_verified_destination(Some("u1"), "x@y.example") && !store.is_verified_destination(Some("u1"), "boss@mail.example"), "each for its zone's owner");
+        assert_eq!(store.list_email_addresses().len(), 3);
+        let once = store.list_email_addresses();
+        store.delete_email_address_async(&crate::mail_addresses::id_of(Some("u1"), "x@y.example")).await.unwrap();
+        drop(store);
+        let store = Store::open(&path, vec![]).unwrap();
+        assert!(!store.is_verified_destination(Some("u1"), "x@y.example"), "only once");
+        assert_eq!(store.list_email_addresses().len(), 2);
+        assert!(once.iter().all(|a| a.id == crate::mail_addresses::id_of(a.owner.as_deref(), &a.email)), "the same ids on every node");
+
+        // a new one waits for its link; asking again soon sends none
+        let (a, token) = store.request_email_address_async(Some("u1".into()), "new@y.example".into(), false, 1000).await.unwrap();
+        let token = token.unwrap();
+        assert!(!a.is_verified() && !store.is_verified_destination(Some("u1"), "new@y.example"));
+        assert!(store.request_email_address_async(Some("u1".into()), "NEW@y.example".into(), false, 1100).await.unwrap().1.is_none());
+        assert!(store.verify_email_address_async(&a.id, "wrong", 1200).await.is_err());
+        assert!(store.verify_email_address_async(&a.id, &token, 1000 + crate::mail_addresses::LINK_VALID_SECS + 1).await.is_err(), "too old");
+        // a peer gets it, and the link works on whichever node it is followed
+        let peer = temp_store();
+        assert!(peer.merge_delta(&store.export_since(0, None).unwrap(), &peer.clock()).unwrap());
+        assert!(peer.verify_email_address_async(&a.id, &token, 1300).await.unwrap().is_verified());
+        assert!(store.merge_delta(&peer.export_since(0, None).unwrap(), &store.clock()).unwrap());
+        assert!(store.is_verified_destination(Some("u1"), "new@y.example"));
+        assert!(store.verify_email_address_async(&a.id, &token, 1400).await.unwrap().is_verified(), "a second click changes nothing");
+        assert!(store.get_email_address(&a.id).unwrap().token_sha256.is_none(), "the link is spent");
+        // what cannot be a destination
+        assert!(store.request_email_address_async(None, "not an address".into(), false, 0).await.is_err());
+        store.update_setting(&admins.id, "email_routing", serde_json::json!(true)).unwrap();
+        assert!(store.request_email_address_async(None, "me@sub.example.com".into(), false, 0).await.is_err(), "mail routed here would go in circles");
+        // an administrator's word
+        let b = store.request_email_address_async(None, "trusted@y.example".into(), true, 0).await.unwrap();
+        assert!(b.0.is_verified() && b.1.is_none());
+        assert!(!store.set_email_address_verified_async(&b.0.id, false).await.unwrap().is_verified());
+    }
+
     async fn peer_and_accelerate_node() -> (Store, Store, String) {
         let peer = temp_store();
         peer.set_sync_node_id("au".into());
@@ -4419,6 +4873,114 @@ mod tests {
         // and deleting the zone takes its snippets with it
         peer.delete_zone(&zone).unwrap();
         assert!(peer.data.lock().unwrap().snippets.is_empty());
+    }
+
+    /// Every kind of secret crate::withheld takes out, planted in a peer's
+    /// configuration with a value that says what it is.
+    async fn plant_secrets(peer: &Store, zone: &str) {
+        use crate::edge::access::keys::AccessSettings;
+        let settings = AccessSettings { issuer: "https://idp.example.com".into(), client_id: "fucf".into(), client_secret: "test-only-secret-access".into(), ..Default::default() };
+        peer.set_access_settings_async(move |_| Ok(settings)).await.unwrap();
+        peer.save_item::<TransformRule>(zone, None, serde_json::json!({ "expression": "", "set_request_headers": { "x-origin-auth": "test-only-secret-header" } }), true).unwrap();
+        let vars = BTreeMap::from([("API_TOKEN".to_string(), "test-only-secret-var".to_string()), ("GREETING".to_string(), "hello".to_string())]);
+        peer.put_worker("w2", Some("export default {};".into()), Some(vars)).unwrap();
+        let zone = zone.to_string();
+        peer.mutate_async(move |d, clock, node| {
+            let sync = stamp_next(d, clock, node, false);
+            let z = d.zones.iter_mut().find(|z| z.id == zone).unwrap();
+            z.dnssec = Some(crate::dns::dnssec::DnssecConfig { enabled: true, algorithm: 13, flags: 257, key_tag: 1, public_key_b64: String::new(), private_key_pkcs8_b64: "test-only-secret-dnssec".into(), digest: String::new(), ds_record: String::new() });
+            z.email_dkim = Some(crate::dkim::DkimKey { selector: "s1".into(), private_key: "test-only-secret-dkim".into() });
+            z.origin_ca = Some(crate::origin_ca::OriginCa { certificate: "c".into(), private_key: "test-only-secret-ca".into(), common_name: "ca".into(), created_on: now() });
+            let key = crate::edge::signedurl::SigningKey { id: "k1".into(), secret: "test-only-secret-url".into(), state: "active".into(), created_on: now(), modified_on: now() };
+            z.signed_urls = Some(crate::edge::signedurl::SignedUrls { keys: vec![key], paths: vec!["/private/*".into()] });
+            z.sync = sync.clone();
+            let mut hyperdrive = crate::workers::hyperdrive::HyperdriveConfig { id: "h1".into(), name: "db".into(), ..Default::default() };
+            hyperdrive.origin.password = "test-only-secret-hyperdrive".into();
+            hyperdrive.sync = sync.clone();
+            d.hyperdrive_configs.push(hyperdrive);
+            let mut service = crate::workers::auth_service::AuthService { id: crate::workers::auth_service::ID.into(), host: "auth.accel.test".into(), ..Default::default() };
+            service.secrets.insert("GITHUB_CLIENT_SECRET".into(), "test-only-secret-auth".into());
+            service.sync = sync.clone();
+            d.auth_services.push(service);
+            let channel = serde_json::json!({ "id": "c1", "name": "ops", "kind": "telegram", "url": "https://hooks.example.com/test-only-secret-hook", "bot_token": "test-only-secret-bot", "chat_id": "1", "created_on": now(), "modified_on": now() });
+            let mut channel: crate::alerts::AlertChannel = serde_json::from_value(channel).unwrap();
+            channel.sync = sync.clone();
+            d.alert_channels.push(channel);
+            let instance = serde_json::json!({ "workflow": "wf", "id": "i1", "status": "complete", "params": { "card": "test-only-secret-params" }, "steps": [], "output": "test-only-secret-output", "error": null, "source": "api", "failures": 0, "executions": 1, "wake_ms": 0, "lease_node": "", "lease_until_ms": 0, "created_ms": 1, "started_ms": 1, "ended_ms": 1, "modified_ms": 1 });
+            let mut instance: crate::workers::workflows::Instance = serde_json::from_value(instance).unwrap();
+            instance.sync = sync;
+            d.workflow_instances.push(instance);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_accelerate_node_with_a_credential_is_sent_no_secret_and_its_version_counts_as_in_step() {
+        let (peer, accel, zone) = peer_and_accelerate_node().await;
+        assert_eq!(accel.version(), peer.version(), "before: the whole configuration, the same version");
+        plant_secrets(&peer, &zone).await;
+        let full = serde_json::to_string(&peer.export_since(0, None).unwrap()).unwrap();
+        assert_eq!(full.matches("test-only-secret").count(), 13, "the whole configuration holds them all: {full}");
+
+        // what such a node gets: none of them, and everything else
+        let delta = peer.export_withheld_since_async(0, None).await.unwrap();
+        let sent = serde_json::to_string(&delta).unwrap();
+        assert!(!sent.contains("test-only-secret"), "{sent}");
+        assert!(accel.merge_delta(&delta, &accel.clock()).unwrap());
+        let copy = serde_json::to_string(&*accel.data.lock().unwrap()).unwrap();
+        assert!(!copy.contains("test-only-secret"));
+        let snap = accel.snapshot();
+        assert_eq!(snap.workers["w2"].vars["GREETING"], "hello", "a variable that is no secret is kept");
+        assert!(snap.workers["w2"].vars["API_TOKEN"].is_empty());
+        assert!(crate::withheld::worker_needs_full_node(&snap.workers["w2"]) && !crate::withheld::worker_needs_full_node(&snap.workers["w1"]));
+        assert!(crate::withheld::withheld_origin_headers(&snap.zones["accel.test"].transforms, &[]));
+        // Access: the accelerate node checks what a full node signed, and signs nothing
+        let claims = serde_json::json!({ "sub": "someone" });
+        let token = peer.snapshot().access_keys.sign_jws(&claims).unwrap();
+        assert_eq!(snap.access_keys.verify_jws(&token, crate::edge::access::unix_now()), Some(claims));
+        assert!(snap.access_keys.current().is_none() && snap.access_keys.sign_jws(&serde_json::json!({})).is_none());
+        assert!(snap.access_keys.seal("purpose", &1).is_none());
+
+        // its version is the one the peer works out for such a copy, which stands for the peer's
+        let (current, withheld) = peer.withheld_version_async().await;
+        assert_eq!((current.as_str(), accel.version()), (peer.version().as_str(), withheld.clone()));
+        assert_ne!(withheld, current);
+        // and the same again changes nothing: it does not sync over and over
+        assert!(!accel.merge_delta(&peer.export_withheld_since_async(0, None).await.unwrap(), &accel.clock()).unwrap());
+        assert_eq!(accel.version(), withheld);
+        let mut d = accel.data.lock().unwrap().clone();
+        crate::withheld::config(&mut d);
+        assert_eq!(fingerprint(&d), withheld, "taking out twice changes nothing");
+    }
+
+    /// A zone's `non_secret_request_headers`: such a node holds those values,
+    /// gets them when a name is listed and loses them when it is taken off,
+    /// and its version stays the one the peer works out.
+    #[tokio::test]
+    async fn the_request_headers_a_zone_says_are_no_secret_reach_an_accelerate_node_and_go_again() {
+        let (peer, accel, zone) = peer_and_accelerate_node().await;
+        let headers = serde_json::json!({ "x-origin-auth": "test-only-secret-header", "x-tenant": "acme" });
+        peer.save_item::<TransformRule>(&zone, None, serde_json::json!({ "expression": "", "set_request_headers": headers }), true).unwrap();
+        async fn sync(peer: &Store, accel: &Store, since: u64) {
+            let delta = peer.export_withheld_since_async(since, Some(&peer.epoch())).await.unwrap();
+            accel.merge_delta(&delta, &accel.clock()).unwrap();
+        }
+        let held = |accel: &Store, name: &str| accel.data.lock().unwrap().transform_rules[0].set_request_headers[name].clone();
+        sync(&peer, &accel, 0).await;
+        assert_eq!((held(&accel, "x-origin-auth"), held(&accel, "x-tenant")), (String::new(), String::new()));
+        for (listed, tenant) in [(serde_json::json!(["X-Tenant"]), "acme"), (serde_json::json!([]), "")] {
+            let since = peer.current_rev();
+            peer.update_setting(&zone, "non_secret_request_headers", listed).unwrap();
+            sync(&peer, &accel, since).await;
+            assert_eq!((held(&accel, "x-origin-auth"), held(&accel, "x-tenant")), (String::new(), tenant.to_string()));
+            let (_, withheld) = peer.withheld_version_async().await;
+            assert_eq!(accel.version(), withheld);
+            let mut d = accel.data.lock().unwrap().clone();
+            crate::withheld::config(&mut d);
+            assert_eq!(fingerprint(&d), withheld, "taking out twice changes nothing");
+        }
     }
 
     #[tokio::test]
@@ -4620,4 +5182,16 @@ mod tests {
         other.merge_delta(&peer.export_since(0, None).unwrap(), &other.clock()).unwrap();
         assert_eq!(other.items::<FirewallRule>(&zone).unwrap().len(), 2);
     }
+
+    #[test]
+    fn a_users_zone_never_takes_in_the_names_of_the_fleet() {
+        let names = vec!["cdn.example.com".to_string(), "panel.example.com".to_string()];
+        for name in ["example.com", "cdn.example.com", "x.cdn.example.com", "panel.example.com", "com"] {
+            assert!(overlaps_names(&names, name), "{name}");
+        }
+        for name in ["example.org", "shop.example.com", "notcdn.example.com", "xample.com"] {
+            assert!(!overlaps_names(&names, name), "{name}");
+        }
+    }
+
 }

@@ -116,6 +116,14 @@ pub struct Settings {
     pub always_use_https: bool,
     /// Managed WAF ruleset: `off`, `log` or `block`.
     pub waf: String,
+    /// The score the managed ruleset acts at (crate::edge::wafscore):
+    /// `high` (5), `medium` (10) or `low` (20).
+    pub waf_sensitivity: String,
+    /// Count the JSON or text body of a request with credentials that look
+    /// real a quarter (off by default; see crate::edge::wafscore).
+    pub waf_relax_authenticated: bool,
+    /// Managed rules left out for some hosts, paths and parts of the request.
+    pub waf_exceptions: Vec<crate::edge::wafscore::Exception>,
     /// Bypass the edge cache.
     pub development_mode: bool,
     /// Names of the edge nodes that serve this zone; empty means all nodes,
@@ -190,6 +198,11 @@ pub struct Settings {
     /// Tiered cache: the node the others fetch cacheable requests through (empty: every
     /// node asks the origin itself).
     pub cache_tier_node: String,
+    /// Names of request headers the zone's transform rules set whose values
+    /// are no secret (any case): accelerate nodes started with their
+    /// credential are sent them (crate::withheld), and need no full node for
+    /// them. At most [`MAX_NON_SECRET_HEADERS`].
+    pub non_secret_request_headers: Vec<String>,
     /// Objects of at least this many bytes are kept in the edge cache in
     /// chunks of crate::edge::chunked::CHUNK bytes (0: never): a range
     /// request then reads only the chunks it covers, and a chunk the cache
@@ -257,6 +270,9 @@ impl Default for Settings {
             ssl: "flexible".into(),
             always_use_https: false,
             waf: "block".into(),
+            waf_sensitivity: "medium".into(),
+            waf_relax_authenticated: false,
+            waf_exceptions: Vec::new(),
             development_mode: false,
             edge_nodes: Vec::new(),
             http2: true,
@@ -285,6 +301,7 @@ impl Default for Settings {
             session_affinity: false,
             dns_transfer_to: Vec::new(),
             cache_tier_node: String::new(),
+            non_secret_request_headers: Vec::new(),
             cache_chunking: 0,
             cache_reserve: "off".into(),
             mtls: "off".into(),
@@ -312,6 +329,8 @@ impl Settings {
     pub fn validate(&self) -> Result<(), StoreError> {
         one_of("ssl", &self.ssl, &["flexible", "full", "strict"])?;
         one_of("waf", &self.waf, &["off", "log", "block"])?;
+        one_of("waf_sensitivity", &self.waf_sensitivity, &crate::edge::wafscore::SENSITIVITIES)?;
+        crate::edge::wafscore::validate(&self.waf_exceptions)?;
         one_of("security_level", &self.security_level, &["off", "essentially_off", "low", "medium", "high", "under_attack"])?;
         one_of("auto_firewall_action", &self.auto_firewall_action, &["block", "managed_challenge", "js_challenge"])?;
         one_of("mtls", &self.mtls, &["off", crate::edge::mtls::ON])?;
@@ -339,6 +358,7 @@ impl Settings {
         if self.cache_tier_node.len() > 64 {
             return invalid("cache_tier_node is the name of a node, or empty");
         }
+        validate_header_names(&self.non_secret_request_headers)?;
         if self.cache_chunking != 0 && !(crate::edge::chunked::CHUNK..=crate::edge::cache::MAX_OBJECT).contains(&self.cache_chunking) {
             return invalid("cache_chunking is 0 (off), or 524288 to 33554432 bytes");
         }
@@ -364,6 +384,27 @@ impl Settings {
         one_of("vuln_patches", &self.vuln_patches, &crate::vulnpatch::ZONE_VALUES)?;
         Ok(())
     }
+}
+
+/// At most this many names in the zone setting `non_secret_request_headers`.
+pub const MAX_NON_SECRET_HEADERS: usize = 64;
+
+/// `non_secret_request_headers`: HTTP header names (tokens, RFC 9110), each
+/// once whatever its case.
+fn validate_header_names(names: &[String]) -> Result<(), StoreError> {
+    if names.len() > MAX_NON_SECRET_HEADERS {
+        return invalid(format!("non_secret_request_headers holds at most {MAX_NON_SECRET_HEADERS} header names"));
+    }
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    for (i, name) in names.iter().enumerate() {
+        if name.is_empty() || name.len() > 128 || !name.bytes().all(tchar) {
+            return invalid(format!("non_secret_request_headers[{i}]: '{name}' is not a header name"));
+        }
+        if names[..i].iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            return invalid(format!("non_secret_request_headers[{i}]: '{name}' is listed twice"));
+        }
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------- firewall rules ----
@@ -812,14 +853,28 @@ impl Item for SpectrumApp {
 
 // ------------------------------------------------------------ workers ----
 
-/// A script (global, like Cloudflare's account-level scripts).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A script (its name is unique across the fleet, like Cloudflare's
+/// account-level scripts).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkerScript {
     pub name: String,
     pub script: String,
+    /// Whose script it is (crate::tenancy::Reach): `None`, the
+    /// administrators' (every script from before owners existed);
+    /// `Some(user id)`, that user's. Left out while `None`, so the
+    /// configuration version stays the one older nodes compute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// Plain-text bindings exposed to the script as `env`.
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
+    /// Which of `vars` hold secrets (crate::withheld: not sent to
+    /// accelerate nodes with a credential, the Worker runs on a full node).
+    /// `None` until the owner says which: then the names decide
+    /// ([`crate::withheld::secret_name`]). Left out while `None`, so the
+    /// configuration version stays the one older nodes compute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_vars: Option<std::collections::BTreeSet<String>>,
     /// KV namespace bindings: binding name -> kv_namespace_id.
     #[serde(default)]
     pub kv_bindings: BTreeMap<String, String>,
@@ -848,6 +903,22 @@ pub struct WorkerScript {
     pub modified_on: String,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
     pub sync: SyncMeta,
+}
+
+impl WorkerScript {
+    /// Whether the variable `name` holds a secret: as the owner marked it,
+    /// or, until they did, as its name says.
+    pub fn is_secret_var(&self, name: &str) -> bool {
+        match &self.secret_vars {
+            Some(marked) => marked.contains(name),
+            None => crate::withheld::secret_name(name),
+        }
+    }
+
+    /// The names of the variables that hold secrets ([`Self::is_secret_var`]).
+    pub fn secret_var_names(&self) -> Vec<&str> {
+        self.vars.keys().map(String::as_str).filter(|n| self.is_secret_var(n)).collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

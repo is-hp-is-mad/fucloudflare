@@ -40,6 +40,11 @@ pub struct Internal {
 pub static INTERNAL: &[Internal] = &[
     Internal { method: "GET", path: "/", reason: "the panel's page, not part of the API" },
     Internal { method: "GET", path: "/fonts/{name}", reason: "the panel's typefaces" },
+    Internal { method: "GET", path: "/mcp/authorize.js", reason: "the script of the agent authorize page" },
+    Internal { method: "GET", path: "/.well-known/oauth-protected-resource", reason: "OAuth metadata for MCP clients (\"MCP\" in docs/api.md)" },
+    Internal { method: "GET", path: "/.well-known/oauth-protected-resource/client/v4/mcp", reason: "OAuth metadata for MCP clients (\"MCP\" in docs/api.md)" },
+    Internal { method: "GET", path: "/.well-known/oauth-authorization-server", reason: "OAuth metadata for MCP clients (\"MCP\" in docs/api.md)" },
+    Internal { method: "GET", path: "/.well-known/oauth-authorization-server/client/v4/mcp", reason: "OAuth metadata for MCP clients (\"MCP\" in docs/api.md)" },
     Internal {
         method: "ANY",
         path: "/client/v4/accounts/{account_id}/{*rest}",
@@ -47,9 +52,10 @@ pub static INTERNAL: &[Internal] = &[
     },
     Internal { method: "GET", path: "/replication/state", reason: "between nodes, with the fleet token (\"Between nodes\")" },
     Internal { method: "POST", path: "/replication/report", reason: "between nodes, with the fleet token (\"Between nodes\")" },
-    Internal { method: "GET", path: "/replication/sync", reason: "between nodes, with the fleet token (\"Between nodes\")" },
-    Internal { method: "POST", path: "/replication/sync", reason: "between nodes, with the fleet token (\"Between nodes\")" },
-    Internal { method: "GET", path: "/replication/whoami", reason: "between nodes, with the fleet token (\"Between nodes\")" },
+    Internal { method: "GET", path: "/replication/sync", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
+    Internal { method: "POST", path: "/replication/sync", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
+    Internal { method: "GET", path: "/replication/whoami", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
+    Internal { method: "POST", path: "/replication/storage", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
 ];
 
 macro_rules! routes {
@@ -65,6 +71,10 @@ routes! {
         POST "/mcp" "The MCP endpoint (Streamable HTTP, JSON answers): tools that call this API with the caller's credentials";
         GET "/mcp" "Answered 405: the MCP endpoint keeps no event stream";
         DELETE "/mcp" "Answered 405: the MCP endpoint keeps no sessions";
+        POST "/mcp/register" "An MCP client registers itself (RFC 7591): its name and where to send the browser back";
+        GET "/mcp/authorize" "The page where an agent's owner signs in to the panel again and allows the agent";
+        POST "/mcp/authorize/approve" "Allow (or turn away) an agent, with a panel session opened in the last ten minutes";
+        POST "/mcp/token" "Trade the code and its PKCE verifier for the agent's grant (90 days, MCP only)";
     }
     "API tokens" {
         GET "/user/tokens" "List your API tokens";
@@ -250,6 +260,7 @@ routes! {
     }
     "Security events" {
         GET "/zones/{zone_id}/security/events" "The zone's newest security events from the whole fleet";
+        POST "/zones/{zone_id}/firewall/waf/score" "Score a request with the zone's managed ruleset (sensitivity, exceptions), sending nothing";
     }
     "Access" {
         GET "/access/settings" "The account's Access settings: the OpenID Connect provider visitors sign in with (the client secret is never returned)";
@@ -311,6 +322,9 @@ routes! {
     }
     "Workers" {
         GET "/workers/scripts" "List Workers scripts";
+        GET "/workers/limits" "The CPU limits and quotas, and what your account uses of them";
+        PATCH "/workers/limits" "Change some of the CPU limits and quotas (administrators)";
+        PUT "/workers/limits" "Change some of the CPU limits and quotas (administrators)";
         GET "/workers/scripts/{name}" "A script's JavaScript source (not for viewers)";
         PUT "/workers/scripts/{name}" "Upload a script: JavaScript source, or a wrangler-style multipart form";
         DELETE "/workers/scripts/{name}" "Delete a script";
@@ -356,6 +370,8 @@ routes! {
         GET "/kv/namespaces/{ns_id}/values/{key}" "A value, as it was stored";
         PUT "/kv/namespaces/{ns_id}/values/{key}" "Store a value (the body); ?expiration=, ?expiration_ttl=, ?metadata=";
         DELETE "/kv/namespaces/{ns_id}/values/{key}" "Delete a key";
+        GET "/kv/namespaces/{ns_id}/primary" "Which node takes the namespace's writes";
+        PUT "/kv/namespaces/{ns_id}/primary" "Send the namespace's writes to another node";
     }
     "D1" {
         GET "/d1/database" "List D1 databases";
@@ -364,6 +380,8 @@ routes! {
         DELETE "/d1/database/{db_id}" "Delete a D1 database";
         POST "/d1/database/{db_id}/query" "Run SQL; rows as objects";
         POST "/d1/database/{db_id}/raw" "Run SQL; rows as arrays";
+        GET "/d1/database/{db_id}/primary" "Which node is the database's primary";
+        PUT "/d1/database/{db_id}/primary" "Move the database's primary to another node";
     }
     "Hyperdrive (PostgreSQL)" {
         GET "/hyperdrive/configs" "List Hyperdrive configs (never their passwords)";
@@ -388,6 +406,8 @@ routes! {
         PUT "/auth_service" "Turn the built-in OIDC provider on or off, set its host, vars and secrets";
         POST "/auth_service/migrate" "Copy an auth Worker's KV, D1, vars and secrets into the built-in provider and move its host (dry_run first)";
         POST "/auth_service/rollback" "Give the host back to the Worker the provider was migrated from";
+        GET "/auth_service/clients" "The provider's apps, with who may sign in to each and how";
+        PATCH "/auth_service/clients/{client_id}/policy" "Change who may sign in to one app (list, URL), with which methods and second step";
     }
     "Workers Analytics Engine" {
         POST "/analytics_engine/sql" "Query this node's Analytics Engine data points with SQL (read-only)";
@@ -403,6 +423,13 @@ routes! {
         PUT "/zones/{zone_id}/email/rules/{item_id}" "Replace an e-mail routing rule";
         PATCH "/zones/{zone_id}/email/rules/{item_id}" "Change the given fields of an e-mail routing rule";
         DELETE "/zones/{zone_id}/email/rules/{item_id}" "Delete an e-mail routing rule";
+        GET "/email/routing/addresses" "List the addresses mail may be forwarded to (also under /accounts/{account_id})";
+        POST "/email/routing/addresses" "Add a destination address and mail it the link that verifies it";
+        GET "/email/routing/addresses/{id}" "One destination address";
+        PATCH "/email/routing/addresses/{id}" "Set an address verified or not (administrators)";
+        DELETE "/email/routing/addresses/{id}" "Remove a destination address";
+        GET "/email/verify" "The page the verification link opens: a button";
+        POST "/email/verify" "Verify a destination address (the link's id and secret)";
     }
     "Spectrum" {
         GET "/zones/{zone_id}/spectrum/apps" "List Spectrum applications (TCP/UDP proxying)";
@@ -459,6 +486,9 @@ routes! {
         POST "/fleet/{node}/detect/apply" "Take fields a node detected about itself (colo, ipv4, ipv6, continents, dc) into its record";
         GET "/fleet/airports" "Look up an airport by IATA code (?code=) or the nearest ones to a point (?lat=&lon=)";
         POST "/fleet/locate" "Where an address is: place, nearest airport, suggested colo, dc and continents";
+        GET "/fleet/security" "The fleet's security settings: strict relays and revoked accelerate credentials";
+        PUT "/fleet/security" "Change the fleet's security settings";
+        PATCH "/fleet/security" "Change the fleet's security settings";
         GET "/nodes" "List the configured nodes";
         POST "/nodes" "Add a node";
         GET "/nodes/{node_id}" "One configured node";
@@ -538,7 +568,7 @@ pub fn anchor(heading: &str) -> String {
 /// What a request with this method and path needs, from the API's own checks.
 pub fn permission(method: &str, path: &str) -> Value {
     use crate::auth::Role;
-    if path.starts_with("/auth/") {
+    if path.starts_with("/auth/") || matches!(path, "/mcp/register" | "/mcp/authorize" | "/mcp/token" | "/email/verify") {
         return json!({ "credentials": "none", "token": null, "role": null, "scope": null });
     }
     let token = match crate::tokens::need(path) {
@@ -909,8 +939,11 @@ mod tests {
         assert_eq!(p("GET", "/zones/{zone_id}/dns_records")["role"], "viewer");
         assert_eq!(p("POST", "/zones/{zone_id}/purge_cache")["token"], "Cache Purge");
         assert_eq!(p("PUT", "/workers/scripts/{name}")["token"], "Workers Scripts Write");
-        assert_eq!(p("PUT", "/workers/scripts/{name}")["role"], "admin", "account-level writes are the administrators'");
-        assert_eq!(p("POST", "/zones/{zone_id}/workers/routes")["role"], "admin", "a zone's route to a Worker is the administrators'");
+        assert_eq!(p("PUT", "/workers/scripts/{name}")["role"], "editor", "a user's own Workers are theirs to change");
+        assert_eq!(p("POST", "/zones/{zone_id}/workers/routes")["role"], "editor", "routes to their own Workers in their own zones");
+        assert_eq!(p("GET", "/workers/limits")["role"], "viewer");
+        assert_eq!(p("PATCH", "/workers/limits")["role"], "admin", "the limits are the administrators' to change");
+        assert_eq!(p("PUT", "/steering/{rule_id}")["role"], "admin", "other account-level writes are still the administrators'");
         assert_eq!(p("POST", "/analytics_engine/sql")["token"], "Account Analytics Read", "a query is a read sent as a POST");
         assert_eq!(p("GET", "/users")["token"], Value::Null);
         assert_eq!(p("GET", "/users")["credentials"], "session");

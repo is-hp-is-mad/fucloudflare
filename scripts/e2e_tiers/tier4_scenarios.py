@@ -88,7 +88,7 @@ def t4_001(ctx: TestContext) -> None:
         c.api("peer_b", "POST", ContractConfig.PROXY_RULES_PATH, {"name": "hy2-fb", "hosts": [], "path_prefix": "/", "upstreams": [{"url": ctx.origin1.url}], "is_fallback": True, "priority": -100, "enabled": True}, token=tok)
 
         assert c.edge("peer_a", "/app/write", host="prod.test")[0] == 200
-        assert c.edge("peer_a", "/__scheduled", host="prod.test")[0] == 200
+        assert c.api("peer_a", "POST", ContractConfig.WORKER_CRON_TRIGGER_PATH.format(name="prod-app"), {}, token=tok)[0] == 200
 
         # 3. Verify full convergence on peer_b and read-only edge serving on accel_jp
         c.wait_converged(
@@ -289,7 +289,7 @@ def t4_004(ctx: TestContext) -> None:
         crons=["*/5 * * * *"],
     )
     assert c.edge("peer_a", "/tx?amt=25", host=f"{tag}.test")[0] == 200
-    assert c.edge("peer_a", "/__scheduled", host=f"{tag}.test")[0] == 200
+    assert c.api("peer_a", "POST", ContractConfig.WORKER_CRON_TRIGGER_PATH.format(name=f"app-{tag}"), {})[0] == 200
     c.wait_converged(
         lambda: (lambda s, _, b: s == 200 and json.loads(b).get("latest") == "50" and json.loads(b).get("sess") == "active")(
             *c.edge("peer_b", "/state", host=f"{tag}.test")

@@ -259,11 +259,17 @@ impl AccessApp {
 
     /// How well this app's paths cover a normalized path: 0 for the whole
     /// host, else one more than the length of the longest covering prefix.
-    pub fn path_rank(&self, path: &str) -> Option<usize> {
+    /// With `fold`, paths are compared without regard to case (`path` is
+    /// then lowercase already), as some origins read them.
+    fn rank_of(&self, path: &str, fold: bool) -> Option<usize> {
         if self.paths.is_empty() {
             return Some(0);
         }
-        self.paths.iter().filter(|p| covers(p, path)).map(|p| p.len() + 1).max()
+        self.paths
+            .iter()
+            .filter(|p| if fold { covers(&p.to_lowercase(), path) } else { covers(p, path) })
+            .map(|p| p.len() + 1)
+            .max()
     }
 
     /// The groups the rules of this app name, for a cookie that cannot hold
@@ -347,7 +353,9 @@ pub fn normalize(raw: &str) -> String {
 
 /// A request path the loosest way an origin may read it: every escape
 /// decoded, `\` taken for `/`, `;params` cut off each segment, then as
-/// [`normalize`] leaves it.
+/// [`normalize`] leaves it. [`pick`] also compares this reading without
+/// regard to case, since some origins (IIS, a Windows or macOS file system)
+/// serve `/Admin` as `/admin`.
 pub fn loose(raw: &str) -> String {
     let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().replace('\\', "/");
     let cut: Vec<&str> = decoded.split('/').map(|seg| seg.split(';').next().unwrap_or("")).collect();
@@ -487,10 +495,10 @@ pub enum Pick<'a> {
 }
 
 /// The most specific of `apps` for one normalized path.
-fn best<'a>(apps: &'a [std::sync::Arc<AccessApp>], host: &str, path: &str) -> Option<&'a AccessApp> {
+fn best<'a>(apps: &'a [std::sync::Arc<AccessApp>], host: &str, path: &str, fold: bool) -> Option<&'a AccessApp> {
     apps.iter()
         .filter(|a| a.enabled)
-        .filter_map(|a| Some(((a.host_rank(host)?, a.path_rank(path)?), a)))
+        .filter_map(|a| Some(((a.host_rank(host)?, a.rank_of(path, fold)?), a)))
         // most specific first; between equals (only a race between nodes makes them) the smaller id
         .max_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| b.meta.id.cmp(&a.meta.id)))
         .map(|(_, a)| &**a)
@@ -511,8 +519,8 @@ pub fn pick<'a>(apps: &'a [std::sync::Arc<AccessApp>], host: &str, raw_path: &st
     if apps.is_empty() {
         return Pick::None;
     }
-    let strict = best(apps, host, &normalize(raw_path));
-    let other = best(apps, host, &loose(raw_path));
+    let strict = best(apps, host, &normalize(raw_path), false);
+    let other = best(apps, host, &loose(raw_path).to_lowercase(), true);
     let chosen = match (strict, other) {
         (a, b) if a.map(|x| &x.meta.id) == b.map(|x| &x.meta.id) => a,
         (a, b) if severity(a) != severity(b) => {
@@ -586,7 +594,10 @@ mod tests {
         assert_eq!(p("/admin/"), Some("a"));
         assert_eq!(p("/admin/x"), Some("a"));
         assert_eq!(p("/administrator"), None);
-        assert_eq!(p("/Admin"), None, "paths are case-sensitive");
+        assert_eq!(p("/Admin"), Some("a"), "an origin that ignores case serves /Admin as /admin");
+        assert_eq!(p("/ADMIN/x"), Some("a"));
+        assert_eq!(p("/%41dmin"), Some("a"));
+        assert_eq!(p("/Administrator"), None);
         assert_eq!(p("/%2e%2e/admin"), Some("a"));
         assert_eq!(p("//admin"), Some("a"));
         assert_eq!(p("/admin/../admin"), Some("a"));
@@ -595,6 +606,16 @@ mod tests {
         assert_eq!(p("/admin%2Fx"), Some("a"));
         assert_eq!(p("/public"), None);
         assert_eq!(picked(&apps, "other.example.com", "/admin"), None);
+    }
+
+    #[test]
+    fn reading_paths_without_case_only_ever_asks_more() {
+        let apps = [app("whole", "app.example.com", &[], ALLOW), app("health", "app.example.com", &["/healthz"], BYPASS)];
+        let p = |path| picked(&apps, "app.example.com", path);
+        assert_eq!(p("/healthz"), Some("health"));
+        assert_eq!(p("/HEALTHZ"), Some("whole"), "a bypass is taken only as written");
+        let apps = [app("open", "app.example.com", &["/Public"], BYPASS), app("vault", "app.example.com", &["/public/vault"], DENY)];
+        assert_eq!(picked(&apps, "app.example.com", "/Public/Vault"), Some("vault"));
     }
 
     #[test]

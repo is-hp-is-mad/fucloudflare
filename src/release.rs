@@ -75,18 +75,52 @@ pub fn public_key(private_key: &str) -> Result<String, String> {
     Ok(b64(pair.public_key().as_ref()))
 }
 
-pub fn sign(private_key: &str, sha256: &str) -> Result<String, String> {
+/// The statement of a signature that also says when it was made, so that a
+/// node can refuse a release signed before the one it trusts already.
+fn statement_at(sha256: &str, at: u64) -> Vec<u8> {
+    format!("fucf release v2 {sha256} signed {at}").into_bytes()
+}
+
+fn key_pair(private_key: &str) -> Result<Ed25519KeyPair, String> {
     let pkcs8 = unb64(private_key.trim()).ok_or("the private key is not base64url")?;
-    let pair = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| "the private key is not an Ed25519 key")?;
-    Ok(b64(pair.sign(&statement(sha256)).as_ref()))
+    Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| "the private key is not an Ed25519 key".to_string())
+}
+
+/// A signature with its time: `2.<unix seconds>.<signature>`.
+pub fn sign(private_key: &str, sha256: &str) -> Result<String, String> {
+    sign_at(private_key, sha256, crate::auth::unix_now() as u64)
+}
+
+pub fn sign_at(private_key: &str, sha256: &str, at: u64) -> Result<String, String> {
+    let pair = key_pair(private_key)?;
+    Ok(format!("2.{at}.{}", b64(pair.sign(&statement_at(sha256, at)).as_ref())))
+}
+
+/// The old kind of signature, without a time: the only kind builds before
+/// the timed one take, for the release that brings this build to them.
+pub fn sign_legacy(private_key: &str, sha256: &str) -> Result<String, String> {
+    Ok(b64(key_pair(private_key)?.sign(&statement(sha256)).as_ref()))
+}
+
+/// When a signature says it was made (`None` for the old kind).
+pub fn signed_at(signature: &str) -> Option<u64> {
+    let rest = signature.trim().strip_prefix("2.")?;
+    rest.split_once('.')?.0.parse().ok()
 }
 
 pub fn verify(public_key: &str, sha256: &str, signature: &str) -> Result<(), String> {
     let key = unb64(public_key.trim()).filter(|k| k.len() == 32).ok_or("the release key is not a 32-byte base64url public key")?;
-    let signature = unb64(signature.trim()).ok_or("the signature is not base64url")?;
-    UnparsedPublicKey::new(&ED25519, key)
-        .verify(&statement(sha256), &signature)
-        .map_err(|_| "the signature does not match the release key".to_string())
+    let signature = signature.trim();
+    let (statement, sig) = match signature.strip_prefix("2.") {
+        Some(rest) => {
+            let (at, sig) = rest.split_once('.').ok_or("the signature is malformed")?;
+            let at: u64 = at.parse().map_err(|_| "the signature's time is not a number")?;
+            (statement_at(sha256, at), sig)
+        }
+        None => (statement(sha256), signature),
+    };
+    let sig = unb64(sig).ok_or("the signature is not base64url")?;
+    UnparsedPublicKey::new(&ED25519, key).verify(&statement, &sig).map_err(|_| "the signature does not match the release key".to_string())
 }
 
 // ---------------------------------------------------------- on a node ----
@@ -109,6 +143,10 @@ struct Local {
     base: Option<String>,
     /// The last submission this node heard of (see `Updater::forgive`).
     submission: Option<String>,
+    /// When the newest release that passed its trial here was signed: a
+    /// release signed earlier, or with the old kind of signature once there
+    /// is such a time, is not installed (no going back to a known hole).
+    floor: u64,
 }
 
 impl Local {
@@ -274,6 +312,16 @@ impl Updater {
             return Err("the release is not the one announced: its digest differs".into());
         }
         verify(key, sha256, signature)?;
+        let floor = self.local.lock().unwrap().floor;
+        if floor > 0 {
+            match signed_at(signature) {
+                None => return Err("the release has the old kind of signature, and this node already runs a release signed with a time: sign it again with fucf release-sign".into()),
+                Some(at) if at < floor => {
+                    return Err("the release was signed before the one this node trusts already: fleets do not go back to older releases this way (withdraw the newer one to go back)".into())
+                }
+                Some(_) => {}
+            }
+        }
         let path = self.dir.join(sha256);
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(&self.dir)?;
@@ -404,6 +452,8 @@ impl Updater {
             match verdict {
                 Ok(()) => {
                     (state.committed, state.starts) = (true, 0);
+                    let sig = std::fs::read_to_string(self.dir.join(format!("{}.sig", self.own))).unwrap_or_default();
+                    state.floor = state.floor.max(signed_at(&sig).unwrap_or(0));
                     tracing::info!("release {} has passed its trial", self.own);
                 }
                 Err(reason) => {
@@ -1034,6 +1084,35 @@ mod tests {
         assert!(sign("not a key", &sha).is_err() && public_key("not a key").is_err());
     }
 
+    #[tokio::test]
+    async fn a_node_does_not_go_back_to_a_release_signed_before_the_one_it_trusts() {
+        let dir = temp_dir();
+        let (private, public) = keygen().unwrap();
+        let (r1, r2, r3) = (b"#!/bin/sh\nexit 1\n".to_vec(), b"#!/bin/sh\nexit 2\n".to_vec(), b"#!/bin/sh\nexit 3\n".to_vec());
+        let (s1, s2, s3) = (sha256_hex(&r1), sha256_hex(&r2), sha256_hex(&r3));
+        assert_eq!(signed_at(&sign_at(&private, &s1, 1000).unwrap()), Some(1000));
+        assert_eq!(signed_at(&sign_legacy(&private, &s1).unwrap()), None);
+        assert!(verify(&public, &s1, &sign_legacy(&private, &s1).unwrap()).is_ok());
+        // the time is part of what is signed
+        let forged = sign_at(&private, &s1, 1000).unwrap().replacen("2.1000.", "2.9000.", 1);
+        assert!(verify(&public, &s1, &forged).is_err());
+        // before any timed release has passed its trial, both kinds are taken
+        let mut running = Updater::with(dir.clone(), Some(public.clone()), s2.clone());
+        (running.launched, running.trial) = (true, Duration::from_millis(20));
+        let running = Arc::new(running);
+        running.install(&s1, &sign_legacy(&private, &s1).unwrap(), &r1).unwrap();
+        running.install(&s2, &sign_at(&private, &s2, 2000).unwrap(), &r2).unwrap();
+        running.activate(&s2).unwrap();
+        running.clone().settle(|| async { Ok(()) }).await;
+        assert_eq!(running.load().floor, 2000);
+        // now neither the old kind nor anything signed earlier
+        assert!(running.install(&s1, &sign_legacy(&private, &s1).unwrap(), &r1).unwrap_err().contains("old kind"));
+        assert!(running.install(&s1, &sign_at(&private, &s1, 1999).unwrap(), &r1).unwrap_err().contains("signed before"));
+        running.install(&s3, &sign_at(&private, &s3, 2000).unwrap(), &r3).unwrap();
+        running.install(&s3, &sign_at(&private, &s3, 3000).unwrap(), &r3).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_release_gets_two_starts_to_prove_itself() {
         let all = |_: &str| true;
@@ -1122,7 +1201,7 @@ mod tests {
         // a newer one on top: the proven one is where to go back to
         let newer = sha256_hex(b"newer");
         running.activate(&newer).unwrap();
-        assert_eq!(running.load(), Local { current: Some(newer.clone()), previous: Some(sha.clone()), ..Default::default() });
+        assert_eq!(running.load(), Local { current: Some(newer.clone()), previous: Some(sha.clone()), floor: running.load().floor, ..Default::default() });
         // ... which happens at once here, since that newer release is not even on disk
         assert_eq!(running.launch(), None);
         assert_eq!((running.rejected(), running.load().current), (vec![newer.clone()], Some(sha.clone())));

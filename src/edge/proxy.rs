@@ -4,9 +4,8 @@
 use super::{full, set_headers, streaming, strip_hop_by_hop, Body, Edge, EdgeError, ORIGIN_COOLDOWN};
 use crate::items::{LocalProxyRule, ProxyUpstream};
 use bytes::Bytes;
-use hyper::header::{self, HeaderName, HeaderValue};
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -140,6 +139,32 @@ fn ordered_upstreams(edge: &Edge, rule: &LocalProxyRule) -> Vec<ProxyUpstream> {
     healthy
 }
 
+/// Does `path` hold a `.` or `..` segment, written plainly or percent-encoded?
+pub(crate) fn has_dot_segment(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        let decoded = seg.replace("%2e", ".").replace("%2E", ".");
+        decoded == "." || decoded == ".."
+    })
+}
+
+/// Take off what only the edge may say about a visitor: their address
+/// (`cf-connecting-ip` and kin), where they are (`cf-ip*`), their client
+/// certificate (`cf-cert-*`), their Access identity (`cf-access-*`) and the
+/// rest of the `cf-`/`fcf-` headers an edge sets.
+pub(crate) fn scrub_edge_headers(headers: &mut HeaderMap) {
+    let gone: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let n = name.as_str();
+            n == "true-client-ip" || n.starts_with("fcf-") || (n.starts_with("cf-") && !matches!(n, "cf-turnstile-response"))
+        })
+        .cloned()
+        .collect();
+    for name in gone {
+        headers.remove(name);
+    }
+}
+
 fn join_upstream_path(base: &str, req_pq: &str) -> String {
     if base.is_empty() {
         return req_pq.to_string();
@@ -247,25 +272,40 @@ pub async fn forward(
         return Ok(out);
     }
 
+    // the host the rule matched: the request target's authority when it has
+    // one (absolute form, `:authority`), else the Host header -- never a Host
+    // header that names another site than the one matched
     let orig_host_header = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
+        .uri()
+        .authority()
+        .map(|a| a.as_str().rsplit_once('@').map_or(a.as_str(), |(_, h)| h).to_string())
+        .or_else(|| req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).map(str::to_string))
         .unwrap_or_else(|| host.to_string());
 
-    let is_upgrade = req.version() == hyper::Version::HTTP_11 && req.headers().contains_key(header::UPGRADE);
-    let on_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut req));
-    let upgrade_proto = req.headers().get(header::UPGRADE).cloned().filter(|_| is_upgrade);
+    let is_upgrade = super::websocket::is_upgrade(&req);
+    let on_upgrade = super::websocket::client_side(&mut req);
+    let upgrade_proto = is_upgrade.then(|| HeaderValue::from_static("websocket"));
 
     let (parts, body) = req.into_parts();
     let method = parts.method;
     let raw_pq = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    // the rule matched the path as written; `..` in it would take the
+    // upstream (which resolves it) outside the rule's prefix or base path
+    if has_dot_segment(parts.uri.path()) {
+        return Err(EdgeError::new(400, "Bad request", "the path has . or .. segments"));
+    }
     let req_pq = rewrite_proxy_pq(rule, raw_pq);
 
     let mut headers = parts.headers;
     strip_hop_by_hop(&mut headers);
     headers.remove(header::HOST);
+    // what the edge vouches for (the visitor's address, country, client
+    // certificate, Access identity) is the edge's to say, never the visitor's
+    scrub_edge_headers(&mut headers);
+    if let Ok(v) = HeaderValue::from_str(&ip.to_string()) {
+        headers.insert("cf-connecting-ip", v.clone());
+        headers.insert("fcf-connecting-ip", v);
+    }
     if let Some(proto) = &upgrade_proto {
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         headers.insert(header::UPGRADE, proto.clone());
@@ -366,26 +406,18 @@ pub async fn forward(
             return Err(EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, "unexpected protocol switch by upstream"));
         };
         let origin_side = hyper::upgrade::on(&mut resp);
-        tokio::spawn(async move {
-            if let (Ok(c), Ok(o)) = tokio::join!(client_side, origin_side) {
-                let _ = super::copy_bidirectional_idle(
-                    &mut TokioIo::new(c),
-                    &mut TokioIo::new(o),
-                    std::time::Duration::from_secs(300),
-                )
-                .await;
-            }
-        });
-        let (mut rparts, _) = resp.into_parts();
-        for name in &rule.strip_response_headers {
-            if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
-                rparts.headers.remove(hn);
-            }
-        }
-        set_headers(&mut rparts.headers, &rule.set_response_headers);
+        let ws = upgrade_proto.as_ref().is_some_and(|p| p.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        tokio::spawn(super::join_upgraded(client_side, origin_side, ws, edge.ws_opts(true)));
+        let (rparts, _) = resp.into_parts();
         let mut out = Response::new(full(Bytes::new()));
         *out.status_mut() = rparts.status;
         *out.headers_mut() = rparts.headers;
+        for name in &rule.strip_response_headers {
+            if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
+                out.headers_mut().remove(hn);
+            }
+        }
+        set_headers(out.headers_mut(), &rule.set_response_headers);
         return Ok(out);
     }
 
@@ -419,7 +451,7 @@ mod tests {
     use crate::edge::waf::Waf;
     use crate::store::Store;
     use http_body_util::BodyExt;
-    use hyper_util::rt::TokioTimer;
+    use hyper_util::rt::{TokioIo, TokioTimer};
     use serde_json::json;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
@@ -621,6 +653,45 @@ mod tests {
         // Verify dead_addr was cooled down
         assert!(edge.down.lock().unwrap().contains_key(&format!("http://{dead_addr}")));
         let _ = r1;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A visitor cannot speak for the edge (their address, their Access
+    /// identity), send a matched rule's request to another virtual host, or
+    /// climb out of the rule's path with dot segments.
+    #[tokio::test]
+    async fn visitors_cannot_speak_for_the_edge_or_leave_the_rule() {
+        let up = spawn_http_server(|req: Request<hyper::body::Incoming>| async move {
+            let h = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+            Response::new(full(format!("{}|{}|{}|{}|{}", h("host"), h("cf-connecting-ip"), h("cf-access-authenticated-user-email"), h("true-client-ip"), req.uri().path())))
+        })
+        .await;
+        let (store, dir) = make_store();
+        store
+            .save_proxy_rule(None, json!({ "name": "app", "hosts": ["svc.example.com"], "path_prefix": "/app/", "upstreams": [{"url": format!("http://{up}")}], "preserve_host": true }))
+            .unwrap();
+        let edge = make_edge(store.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(crate::edge::serve(listener, edge, None, false));
+        let ask = |raw: String| async move {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out).await;
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let forged = "CF-Connecting-IP: 203.0.113.9\r\nCf-Access-Authenticated-User-Email: admin@example.com\r\nTrue-Client-IP: 203.0.113.9\r\nConnection: close\r\n\r\n";
+        let got = ask(format!("GET /app/x HTTP/1.1\r\nHost: svc.example.com\r\n{forged}")).await;
+        assert!(got.ends_with("svc.example.com|127.0.0.1|-|-|/app/x"), "{got}");
+        // the rule matched the request target's host: that is the host the upstream gets
+        let got = ask(format!("GET http://svc.example.com/app/x HTTP/1.1\r\nHost: internal.example.com\r\n{forged}")).await;
+        assert!(got.ends_with("svc.example.com|127.0.0.1|-|-|/app/x"), "{got}");
+        for path in ["/app/../admin", "/app/%2e%2e/admin", "/app/./x", "/app/%2E%2e/admin"] {
+            let got = ask(format!("GET {path} HTTP/1.1\r\nHost: svc.example.com\r\nConnection: close\r\n\r\n")).await;
+            assert!(got.starts_with("HTTP/1.1 400"), "{path}: {got}");
+        }
+        assert!(!has_dot_segment("/app/..x/.y/%2e%2ex"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

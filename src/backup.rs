@@ -29,7 +29,7 @@ pub struct Bundle {
 pub fn take(providers: &[Arc<dyn SyncProvider>], node: &str) -> Result<Vec<u8>, String> {
     let mut domains = Vec::new();
     for p in providers {
-        domains.push(p.export_since(0, None)?);
+        domains.push(p.export_for_backup()?);
     }
     let bundle = Bundle { format: FORMAT.into(), created: crate::store::now(), node: node.into(), build: env!("CARGO_PKG_VERSION").into(), domains };
     let json = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
@@ -143,8 +143,14 @@ mod tests {
         let accounts = Arc::new(crate::auth::Accounts::open(dir.join("accounts.json"), None));
         accounts.set_sync_identity(store.clock(), "au".into());
         accounts.create_user("owner@example.com", crate::auth::Role::Admin, Some("a good password"), "owner@example.com", &Default::default()).unwrap();
+        accounts.set_api_token_secret("test-fleet-token");
         let providers: Vec<Arc<dyn SyncProvider>> = vec![store.clone(), accounts.clone()];
         let bytes = take(&providers, "au").unwrap();
+        // the secret that seals sign-in tickets and hand-off codes stays behind
+        let taken = read(&bytes).unwrap();
+        let text = serde_json::to_string(&taken).unwrap();
+        assert!(!text.contains("cluster_secret"), "a backup holds no cluster secret");
+        assert!(accounts.export_since(0, None).unwrap().payload.get("cluster_secret").is_some(), "peers still get it");
 
         // kept on disk, the newest so many
         let kept = dir.join("backups");

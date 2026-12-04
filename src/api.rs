@@ -10,6 +10,7 @@ use crate::items::{
     TransformRule, WorkerRoute, WorkerScript,
 };
 use crate::auth::{Accounts, Assertion, AuthError, Client, Login, Principal, Proof, Registration, Role, TokenSpec, Via};
+use crate::tenancy::Reach;
 use crate::store::{proxiable, Record, RecordInput, RecordOrigin, Store, StoreError, Zone};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
@@ -93,6 +94,14 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/auth/oauth/login", get(oauth_login))
         .route("/auth/oauth/callback", get(oauth_callback))
         .route("/auth/oauth/handoff", post(oauth_handoff))
+        // an agent's first connection (crate::mcp_auth): it registers, its owner signs in afresh on
+        // the authorize page and allows it, and it trades the code for its grant
+        .route("/mcp/register", post(crate::mcp_auth::register))
+        .route("/mcp/authorize", get(crate::mcp_auth::authorize_page))
+        .route("/mcp/authorize.js", get(crate::mcp_auth::authorize_js))
+        .route("/mcp/token", post(crate::mcp_auth::token))
+        // the link in the mail that verifies a forwarding destination (crate::mail_addresses)
+        .route("/email/verify", get(email_verify_page).post(email_verify))
         .layer(middleware::from_fn(client_of));
     let v4 = Router::new()
         .route("/account", get(account))
@@ -115,6 +124,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/fleet/{node}/detect/apply", post(fleet_detect_apply))
         .route("/fleet/airports", get(fleet_airports))
         .route("/fleet/locate", post(fleet_locate))
+        .route("/fleet/security", get(get_fleet_security).put(put_fleet_security).patch(put_fleet_security))
         .route("/user", get(user_details))
         .route("/user/tokens", get(list_tokens).post(create_token))
         .route("/user/tokens/verify", get(verify_token))
@@ -126,6 +136,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/accounts/{account_id}", get(get_account))
         // for agents: the routes as data (crate::catalogue), and MCP (crate::mcp)
         .route("/api_catalogue", get(api_catalogue))
+        .route("/mcp/authorize/approve", post(crate::mcp_auth::approve))
         .route(
             "/mcp",
             post(crate::mcp::post)
@@ -138,6 +149,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/replication/state", get(replication_state))
         .route("/replication/whoami", get(replication_whoami))
         .route("/replication/report", post(replication_report).layer(axum::extract::DefaultBodyLimit::max(32 << 20)))
+        .route("/replication/storage", post(replication_storage).layer(axum::extract::DefaultBodyLimit::max(48 << 20)))
         .route(
             "/replication/sync",
             get(replication_sync)
@@ -186,12 +198,15 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/cache/cache_reserve", get(get_cache_reserve).patch(patch_cache_reserve))
         .route("/zones/{zone_id}/purge_cache", post(purge_cache))
         .route("/zones/{zone_id}/security/events", get(security_events))
+        .route("/zones/{zone_id}/firewall/waf/score", post(waf_score))
         .route("/zones/{zone_id}/ssl/certificate_packs", get(list_packs).post(create_pack))
         .route(
             "/zones/{zone_id}/ssl/certificate_packs/{pack_id}",
             get(get_pack).patch(retry_pack).delete(delete_item::<CertificatePack>),
         )
         .route("/workers/scripts", get(list_workers))
+        // the account's CPU limits and quotas (crate::workers::quota)
+        .route("/workers/limits", get(get_worker_limits).patch(patch_worker_limits).put(patch_worker_limits))
         .route(
             "/workers/scripts/{name}",
             get(get_worker)
@@ -226,10 +241,12 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/workflows/{name}/instances/{id}/status", axum::routing::patch(patch_workflow_instance_status))
         .route("/kv/namespaces", get(kv_list_namespaces).post(kv_create_namespace))
         .route("/kv/namespaces/{ns_id}", get(kv_get_namespace).patch(kv_rename_namespace).delete(kv_delete_namespace))
+        .route("/kv/namespaces/{ns_id}/primary", get(kv_get_primary).put(kv_put_primary))
         .route("/kv/namespaces/{ns_id}/keys", get(kv_list_keys))
         .route("/kv/namespaces/{ns_id}/values/{key}", get(kv_get_value).put(kv_put_value).delete(kv_delete_value))
         .route("/d1/database", get(d1_list_databases).post(d1_create_database))
         .route("/d1/database/{db_id}", get(d1_get_database).delete(d1_delete_database))
+        .route("/d1/database/{db_id}/primary", get(d1_get_primary).put(d1_put_primary))
         .route("/d1/database/{db_id}/query", post(d1_query))
         .route("/d1/database/{db_id}/raw", post(d1_raw))
         .merge(crud::<FirewallRule>("/zones/{zone_id}/firewall/rules"))
@@ -247,7 +264,13 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/signed_urls", get(get_signed_urls).patch(patch_signed_urls))
         .route("/zones/{zone_id}/signed_urls/keys", get(list_signing_keys).post(create_signing_key))
         .route("/zones/{zone_id}/signed_urls/keys/{key_id}", get(get_signing_key).patch(patch_signing_key).delete(delete_signing_key))
-        .merge(crud::<EmailRule>("/zones/{zone_id}/email/rules"))
+        .route("/zones/{zone_id}/email/rules", get(list_items::<EmailRule>).post(create_email_rule))
+        .route(
+            "/zones/{zone_id}/email/rules/{item_id}",
+            get(get_item::<EmailRule>).put(put_email_rule).patch(patch_email_rule).delete(delete_item::<EmailRule>),
+        )
+        .route("/email/routing/addresses", get(list_email_addresses).post(create_email_address))
+        .route("/email/routing/addresses/{id}", get(get_email_address).patch(patch_email_address).delete(delete_email_address))
         .route("/zones/{zone_id}/rulesets", get(list_rulesets).post(create_ruleset))
         .route("/zones/{zone_id}/rulesets/phases/{phase}/entrypoint", get(get_entrypoint).put(put_entrypoint))
         .route("/zones/{zone_id}/rulesets/{ruleset_id}", get(get_ruleset).put(put_ruleset).delete(delete_ruleset))
@@ -300,12 +323,17 @@ pub fn router(state: Arc<ApiState>) -> Router {
     let app: Router = Router::new()
         .route("/", get(panel_html))
         .route("/fonts/{name}", get(font))
+        // where an MCP client learns how to ask for a grant (crate::mcp_auth)
+        .route("/.well-known/oauth-protected-resource", get(crate::mcp_auth::protected_resource))
+        .route("/.well-known/oauth-protected-resource/client/v4/mcp", get(crate::mcp_auth::protected_resource))
+        .route("/.well-known/oauth-authorization-server", get(crate::mcp_auth::authorization_server))
+        .route("/.well-known/oauth-authorization-server/client/v4/mcp", get(crate::mcp_auth::authorization_server))
         .nest("/client/v4", open.merge(v4))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, 7000, "No route for that URI".into()) })
         .layer(middleware::from_fn(security_headers))
         .with_state(state);
     // Cloudflare's account-level paths (`/accounts/{id}/workers/...`, `.../storage/kv/...`,
-    // `.../d1/...`, `.../tokens`, `.../rules/lists`, `.../challenges/widgets`) are the same as the ones here without the account
+    // `.../d1/...`, `.../tokens`, `.../rules/lists`, `.../challenges/widgets`, `.../email/routing/addresses`) are the same as the ones here without the account
     let inner = app.clone();
     let by_account = axum::routing::any(move |req: Request| {
         let mut inner = inner.clone();
@@ -406,6 +434,8 @@ pub(crate) fn account_path(mut req: Request) -> Result<Request, ApiError> {
         format!("/{rest}")
     } else if under("cfd_tunnel") {
         format!("/{rest}")
+    } else if under("email/routing/addresses") {
+        format!("/{rest}")
     } else {
         return Err(ApiError(StatusCode::NOT_FOUND, 7000, "No route for that URI".into()));
     };
@@ -417,7 +447,12 @@ pub(crate) fn account_path(mut req: Request) -> Result<Request, ApiError> {
     // would be handed three. Nothing else here needs them: the client is
     // read from headers, the server adds no ConnectInfo, and no API route
     // upgrades the connection (hyper's upgrade handle goes with the rest).
+    // (all but the mark of a tool call, which an agent's grant needs: crate::mcp::McpCall)
+    let tool_call = req.extensions().get::<crate::mcp::McpCall>().copied();
     *req.extensions_mut() = axum::http::Extensions::new();
+    if let Some(mark) = tool_call {
+        req.extensions_mut().insert(mark);
+    }
     Ok(req)
 }
 
@@ -487,7 +522,7 @@ impl From<StoreError> for ApiError {
                 "this node is in accelerate mode; make changes on a peer node".into(),
             ),
             StoreError::Conflict(m) => ApiError(StatusCode::CONFLICT, 81057, m),
-            StoreError::Invalid(m) => ApiError(StatusCode::BAD_REQUEST, 1004, m),
+            StoreError::Invalid(m) => bad(m),
             StoreError::Io(m) => {
                 tracing::error!("state persistence failed: {m}");
                 ApiError(StatusCode::INTERNAL_SERVER_ERROR, 1000, "failed to persist state".into())
@@ -503,7 +538,11 @@ fn ok(result: Value) -> ApiResult {
 }
 
 fn bad(msg: impl Into<String>) -> ApiError {
-    ApiError(StatusCode::BAD_REQUEST, 1004, msg.into())
+    let msg = msg.into();
+    // a quota of a user's account (crate::workers::quota), from whichever
+    // store refused: its own code, so clients can tell it from a bad request
+    let code = crate::workers::quota::Quota::from_message(&msg).map_or(1004, |q| q.code());
+    ApiError(StatusCode::BAD_REQUEST, code, msg)
 }
 
 fn body<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, ApiError> {
@@ -580,7 +619,7 @@ pub(crate) fn permitted(role: Role, method: &axum::http::Method, path: &str) -> 
     let reads = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
     // the route list, and the MCP endpoint: a POST for everybody, since each
     // tool call it makes is a request of its own, checked here as that request
-    let own = under("/account") || under("/user") || path == "/api_catalogue" || path == "/mcp";
+    let own = under("/account") || under("/user") || path == "/api_catalogue" || under("/mcp");
     let admins = under("/users")
         || under("/oauth")
         || under("/audit")
@@ -599,11 +638,41 @@ pub(crate) fn permitted(role: Role, method: &axum::http::Method, path: &str) -> 
         // what Workers wrote to Analytics Engine, whatever it holds about visitors
         || under("/analytics_engine")
         // the fleet's own identity provider: its sign-in secrets, its users' data and its host
-        || under("/auth_service");
+        || under("/auth_service")
+        // the limits every account's Workers keep to (crate::workers::quota);
+        // everybody reads them with their own usage
+        || (!reads && path == "/workers/limits");
+    // Workers, workflows, KV and D1 are open to editors and viewers: each
+    // object belongs to an account, and the handlers show and change only
+    // the caller's own (crate::tenancy::Reach), so the administrators'
+    // scripts, vars and storage (the identity provider's sessions and
+    // signing key among them) answer 404 to everybody else.
     match role {
         Role::Admin => true,
         Role::Editor => own || !admins,
         Role::Viewer => own || (reads && !admins),
+    }
+}
+
+/// What an accelerate node calls on its peers (crate::sync::PeerSync), and so
+/// all that its credential opens: its sync, the address its peers see, the
+/// binary of a release, (`--auto-register`) its own node record, and the
+/// writes of its Workers to KV and D1. The handlers keep it to its own name
+/// and to those writes.
+fn accelerate_may(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    let one_segment = |prefix: &str| path.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
+    match *method {
+        Method::GET => {
+            path == "/replication/sync"
+                || path == "/replication/whoami"
+                || path.strip_prefix("/releases/").and_then(|rest| rest.strip_suffix("/binary")).is_some_and(|sha| !sha.is_empty() && !sha.contains('/'))
+        }
+        // its Workers' KV and D1 writes, sent on to their primaries
+        // (crate::sync::storage; the handler keeps it to those)
+        Method::POST => path == "/replication/sync" || path == "/replication/storage" || path == "/nodes",
+        Method::PATCH => one_segment("/nodes/"),
+        _ => false,
     }
 }
 
@@ -618,6 +687,10 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
         let presented = text(header::AUTHORIZATION.as_str()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
         let who = match presented {
             Some(t) if ct_eq(t.as_bytes(), st.token.as_bytes()) => Ok(Some(Principal::system())),
+            // an accelerate node's credential (crate::fleetkey), unless its name was revoked
+            Some(t) if t.starts_with(crate::fleetkey::PREFIX) => Ok(crate::fleetkey::verify(&st.token, t)
+                .filter(|node| !st.store.snapshot().fleet_security.is_revoked(node))
+                .map(Principal::accelerate)),
             Some(t) if t.starts_with("fucf_s_") => Ok(st.accounts.session(t)),
             // a user's API token, Cloudflare style
             Some(t) => st.accounts.token(t, from.ip.parse().ok()).transpose(),
@@ -629,13 +702,18 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
         };
         who
     };
+    let path = req.uri().path().to_string();
+    let path = path.as_str();
+    // the MCP endpoint takes only an agent's grant, which its owner gives by
+    // signing in afresh (crate::mcp_auth); without one the agent is told where to ask
+    if path == "/mcp" && !matches!(who, Ok(Some(Principal { via: Via::Agent, .. }))) {
+        return crate::mcp_auth::unauthorized(req.headers(), st.panel_host.as_deref());
+    }
     let who = match who {
         Ok(Some(who)) => who,
         Ok(None) => return ApiError(StatusCode::UNAUTHORIZED, 10000, "Authentication error".into()).into_response(),
         Err(e) => return ApiError::from(e).into_response(),
     };
-    let path = req.uri().path().to_string();
-    let path = path.as_str();
     if who.must_change_password
         && !matches!((req.method().as_str(), path), ("GET", "/account") | ("POST", "/account/password") | ("POST", "/account/logout"))
     {
@@ -649,8 +727,27 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
         // the key opens what its owner may do, but not the owner's credentials
         Via::ApiKey => !(path == "/account" || path.starts_with("/account/") || path.starts_with("/replication")),
         Via::Session | Via::System => true,
+        // an accelerate node: what it calls of its peers, and nothing else
+        Via::Accelerate => accelerate_may(req.method(), path),
+        // an agent's grant: the MCP endpoint and the requests its tool calls
+        // make, as its owner, but never the owner's sign-in, credentials or users
+        Via::Agent => {
+            let narrowed = !who.scoped() || who.grant.as_ref().is_some_and(|g| g.allows(req.method().as_str(), path, who.user_id.as_deref().unwrap_or_default()));
+            let under = |prefix: &str| path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));
+            (path == "/mcp" || path == "/user/tokens/verify" || req.extensions().get::<crate::mcp::McpCall>().is_some())
+                && !(under("/account") || under("/users") || under("/oauth") || under("/replication") || under("/backup"))
+                && !(under("/user/tokens") && path != "/user/tokens/verify")
+                && !(under("/auth_service") && !under("/auth_service/clients"))
+                && (narrowed || path == "/mcp" || path == "/user/tokens/verify")
+        }
     };
     if !token_allows {
+        return ApiError(StatusCode::FORBIDDEN, 9109, "Unauthorized to access requested resource".into()).into_response();
+    }
+    // the built-in auth service's own KV namespace and D1 database hold its
+    // live sessions, codes and signing key: like `/auth_service` itself they
+    // are never an API token's, whatever KV or D1 rights it was given
+    if matches!(who.via, Via::Token | Via::Agent) && reserved_storage(path).is_some_and(|id| st.store.with_data(|d| crate::workers::auth_service::is_reserved(d, &id))) {
         return ApiError(StatusCode::FORBIDDEN, 9109, "Unauthorized to access requested resource".into()).into_response();
     }
     // zones are their owners' (crate::tenancy), for every path under /zones/{zone_id}
@@ -662,14 +759,25 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
             return ApiError(StatusCode::FORBIDDEN, 2010, "only administrators change account-level objects".into()).into_response();
         }
     }
-    // an e-mail rule that hands mail to a Worker is the administrators', as a route to one is
-    if who.role != Role::Admin && !reads && crate::tenancy::is_email_rule(path) {
+    // a user's routes and e-mail rules hand requests and mail only to that user's own Workers
+    // (crate::tenancy::may_reference), and a new route counts against the account's quota
+    if who.role != Role::Admin && !reads && crate::tenancy::names_worker(path) {
         let (parts, body) = req.into_parts();
         let Ok(bytes) = axum::body::to_bytes(body, 64 << 10).await else {
-            return ApiError(StatusCode::PAYLOAD_TOO_LARGE, 1000, "an e-mail rule is at most 64 KiB".into()).into_response();
+            return ApiError(StatusCode::PAYLOAD_TOO_LARGE, 1000, "a route or an e-mail rule is at most 64 KiB".into()).into_response();
         };
-        if crate::tenancy::binds_worker(&bytes) {
-            return ApiError(StatusCode::FORBIDDEN, 2010, "only administrators hand mail to Workers".into()).into_response();
+        if let Some(name) = crate::tenancy::worker_named(&bytes) {
+            let me = who.user_id.as_deref();
+            let mine = me.is_some() && st.store.snapshot().workers.get(&name).is_some_and(|w| w.owner.as_deref() == me);
+            if !mine {
+                return ApiError(StatusCode::NOT_FOUND, 10007, format!("workers.api.error.script_not_found: there is no Worker script named '{name}'")).into_response();
+            }
+        }
+        let new_route = parts.method == axum::http::Method::POST && path.ends_with("/workers/routes");
+        if let (true, Some(me)) = (new_route, who.user_id.as_deref()) {
+            if let Err(e) = st.store.with_data(|d| crate::workers::quota::check_routes(d, me, 1)) {
+                return ApiError::from(e).into_response();
+            }
         }
         req = Request::from_parts(parts, axum::body::Body::from(bytes));
     }
@@ -881,7 +989,20 @@ fn extract_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<String>
     None
 }
 
-async fn oauth_login(State(st): St, headers: axum::http::HeaderMap) -> Response {
+/// Where single sign-on started from the page that allows an agent in (crate::mcp_auth) goes back to.
+const THEN_COOKIE: &str = "fucf_oauth_then";
+
+/// A `then` the sign-on may go back to: the agent authorize page of this node, and nothing else.
+fn sign_on_then(then: &str) -> Option<&str> {
+    let ok = then.len() <= 4000
+        && then.starts_with("/client/v4/mcp/authorize?")
+        && then.bytes().all(|b| b.is_ascii_graphic())
+        && !then.contains("//")
+        && !then.contains('\\');
+    ok.then_some(then)
+}
+
+async fn oauth_login(State(st): St, headers: axum::http::HeaderMap, Query(q): Params) -> Response {
     let cfg = st.accounts.oauth_config();
     if !cfg.enabled || cfg.issuer_url.is_empty() || cfg.client_id.is_empty() {
         return oauth_error_redirect("oauth_not_configured", false);
@@ -901,7 +1022,8 @@ async fn oauth_login(State(st): St, headers: axum::http::HeaderMap) -> Response 
     let (redirect_uri, secure) = oauth_redirect_uri(&cfg, &headers, st.panel_host.as_deref());
     let scopes = if cfg.scopes.is_empty() { "openid profile email" } else { cfg.scopes.as_str() };
     let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
-    let auth_url = format!(
+    let then = q.get("then").and_then(|t| sign_on_then(t));
+    let mut auth_url = format!(
         "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
         crate::oauth::endpoint(&cfg.issuer_url, "authorize"),
         enc(&cfg.client_id),
@@ -911,11 +1033,17 @@ async fn oauth_login(State(st): St, headers: axum::http::HeaderMap) -> Response 
         enc(&nonce),
         enc(&challenge),
     );
-    let mut cookie = format!("fucf_oauth={sealed}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600");
-    if secure {
-        cookie.push_str("; Secure");
+    // allowing an agent in takes a fresh sign-in at the provider too
+    if then.is_some() {
+        auth_url.push_str("&prompt=login&max_age=0");
     }
-    oauth_redirect_response(&auth_url, &[cookie])
+    let flags = if secure { "; Secure" } else { "" };
+    let cookie = format!("fucf_oauth={sealed}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600{flags}");
+    let then_cookie = match then {
+        Some(t) => format!("{THEN_COOKIE}={}; Path=/client/v4/auth/oauth/callback; HttpOnly; SameSite=Lax; Max-Age=600{flags}", enc(t)),
+        None => format!("{THEN_COOKIE}=; Path=/client/v4/auth/oauth/callback; HttpOnly; SameSite=Lax; Max-Age=0"),
+    };
+    oauth_redirect_response(&auth_url, &[cookie, then_cookie])
 }
 
 async fn oauth_callback(
@@ -939,7 +1067,7 @@ async fn oauth_callback(
     let Some(cookie_val) = extract_cookie(&headers, "fucf_oauth") else {
         return oauth_error_redirect("missing_oauth_cookie", true);
     };
-    let Ok((code_verifier, _nonce)) = st.accounts.verify_oauth_state(&cookie_val, state) else {
+    let Ok((code_verifier, nonce)) = st.accounts.verify_oauth_state(&cookie_val, state) else {
         return oauth_error_redirect("invalid_or_expired_state", true);
     };
 
@@ -963,10 +1091,10 @@ async fn oauth_callback(
 
     let mut email = None;
     if let Some(access_token) = tok_json["access_token"].as_str().filter(|t| !t.is_empty()) {
-        email = crate::oauth::userinfo_email(&st.edge, &cfg.issuer_url, access_token).await;
+        email = crate::oauth::userinfo_email(&st.edge, &cfg.issuer_url, access_token, cfg.trust_email).await;
     }
     if email.is_none() {
-        email = tok_json["id_token"].as_str().and_then(crate::oauth::id_token_email);
+        email = tok_json["id_token"].as_str().and_then(|t| crate::oauth::id_token_email(t, &nonce, cfg.trust_email));
     }
     let Some(email) = email else {
         return oauth_error_redirect("userinfo_missing_email", true);
@@ -994,7 +1122,14 @@ async fn oauth_callback(
     if secure {
         cookie.push_str("; Secure");
     }
-    oauth_redirect_response("/#/?oauth_handoff=1", &[clear_oauth, cookie])
+    let then = extract_cookie(&headers, THEN_COOKIE)
+        .and_then(|t| percent_encoding::percent_decode_str(&t).decode_utf8().ok().map(|t| t.into_owned()))
+        .filter(|t| sign_on_then(t).is_some());
+    let clear_then = format!("{THEN_COOKIE}=; Path=/client/v4/auth/oauth/callback; HttpOnly; SameSite=Lax; Max-Age=0");
+    match then {
+        Some(then) => oauth_redirect_response(&format!("{then}&sso=1"), &[clear_oauth, clear_then, cookie]),
+        None => oauth_redirect_response("/#/?oauth_handoff=1", &[clear_oauth, clear_then, cookie]),
+    }
 }
 
 /// The cookie that carries an OAuth sign-in from the callback to the panel, and where it is sent.
@@ -1006,9 +1141,14 @@ const HANDOFF_PATH: &str = "/client/v4/auth/oauth/handoff";
 async fn oauth_handoff(State(st): St, axum::Extension(from): Caller, headers: axum::http::HeaderMap) -> Response {
     let code = extract_cookie(&headers, HANDOFF_COOKIE).unwrap_or_default();
     let mut res = match accounts_blocking(&st, move |accounts| Ok(accounts.oauth_redeem(&code, &from)?)).await {
-        Ok(res) => {
+        Ok(Login::Session(token, user)) => {
             push_auth_critical(&st).await;
-            signed_in(res).into_response()
+            signed_in((token, user)).into_response()
+        }
+        // two-step verification is on for this user: the same second step as after a password
+        Ok(Login::SecondStep { ticket, methods }) => {
+            push_auth_critical(&st).await;
+            ok(json!({ "second_step": { "ticket": ticket, "methods": methods } })).into_response()
         }
         Err(e) => e.into_response(),
     };
@@ -1079,6 +1219,8 @@ struct PasswordBody {
     password: String,
     #[serde(default)]
     code: String,
+    #[serde(default)]
+    keep_tokens: bool,
 }
 
 async fn account_password(State(st): St, axum::Extension(who): Who, axum::Extension(from): Caller, bytes: Bytes) -> ApiResult {
@@ -1086,9 +1228,9 @@ async fn account_password(State(st): St, axum::Extension(who): Who, axum::Extens
         return Err(StoreError::ReadOnly.into());
     }
     let b: PasswordBody = body(&bytes)?;
-    hashing(&st, move |accounts| accounts.change_password(&who, &b.current, &b.new, &from)).await?;
+    let revoked = hashing(&st, move |accounts| accounts.change_password(&who, &b.current, &b.new, b.keep_tokens, &from)).await?;
     push_auth_critical(&st).await;
-    ok(json!({}))
+    ok(json!({ "revoked_tokens": revoked }))
 }
 
 /// Start setting up an authenticator app: the secret, as text and as a QR code.
@@ -1608,7 +1750,7 @@ async fn list_zones(State(st): St, axum::Extension(who): Who, Query(q): Params) 
         .filter(|z| name.as_ref().is_none_or(|n| &z.name == n))
         .filter(|z| status.is_none_or(|s| &z.status == s))
         // a token sees the zones it names; nobody but administrators sees other users' zones
-        .filter(|z| who.grant.as_ref().is_none_or(|g| g.sees_zone(&z.id)))
+        .filter(|z| !who.scoped() || who.grant.as_ref().is_some_and(|g| g.sees_zone(&z.id)))
         .filter(|z| crate::tenancy::may_see(&who, z.owner.as_deref()))
         .map(zone_json)
         .collect();
@@ -2283,6 +2425,168 @@ async fn delete_item<T: Item>(State(st): St, Path((zone_id, id)): Path<(String, 
     ok(json!({ "id": id }))
 }
 
+// ------------------------------------------- forwarding destinations ----
+
+/// Whose addresses a caller has (crate::mail_addresses): the administrators'
+/// (`None`) or the user's own.
+fn address_owner(who: &Principal) -> Result<Option<String>, ApiError> {
+    Ok(crate::tenancy::Reach::of(who).maker().map_err(|_| bad("only a user has destination addresses"))?)
+}
+
+fn own_email_address(st: &ApiState, who: &Principal, id: &str) -> Result<crate::mail_addresses::EmailAddress, ApiError> {
+    st.store.get_email_address(id).filter(|a| crate::tenancy::Reach::of(who).sees(a.owner.as_deref())).ok_or_else(|| StoreError::NotFound.into())
+}
+
+async fn list_email_addresses(State(st): St, axum::Extension(who): Who, Query(q): Params) -> ApiResult {
+    let reach = crate::tenancy::Reach::of(&who);
+    let mut all: Vec<_> = st.store.list_email_addresses().into_iter().filter(|a| reach.sees(a.owner.as_deref())).collect();
+    all.sort_by(|a, b| a.created.cmp(&b.created));
+    paginated(all.iter().map(|a| a.public()).collect(), &q, 50)
+}
+
+async fn get_email_address(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    ok(own_email_address(&st, &who, &id)?.public())
+}
+
+/// `{"email": ...}`: the address, and a mail with the link that verifies
+/// it (again, for a pending one, if the last went out a while ago). An
+/// administrator may add `"verified": true` instead, and no mail goes.
+async fn create_email_address(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> ApiResult {
+    let request: Value = body(&bytes)?;
+    let email = request.get("email").and_then(Value::as_str).ok_or_else(|| bad("'email' is required"))?.to_string();
+    let verified = match request.get("verified") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) if who.role == Role::Admin => true,
+        Some(Value::Bool(true)) => return Err(bad("only administrators set an address verified: the link in the mail does")),
+        Some(_) => return Err(bad("'verified' is true or false")),
+    };
+    let owner = address_owner(&who)?;
+    let (address, sent) = request_destination(&st, owner, &email, verified).await?;
+    let mut v = address.public();
+    v["verification"] = sent;
+    ok(v)
+}
+
+/// Add an address of `owner` and, when it needs one, send the link: what
+/// became of the mail, for the answer (`null` when none was due).
+async fn request_destination(st: &ApiState, owner: Option<String>, email: &str, verified: bool) -> Result<(crate::mail_addresses::EmailAddress, Value), ApiError> {
+    let now = chrono::Utc::now().timestamp();
+    let (address, token) = st.store.request_email_address_async(owner.clone(), email.to_string(), verified, now).await?;
+    let Some(token) = token else {
+        let state = if address.is_verified() { Value::Null } else { json!({ "sent": false, "reason": "a link went out a few minutes ago: ask again later for another" }) };
+        return Ok((address, state));
+    };
+    let id = address.id.clone();
+    let failed = |why: String| {
+        let id = id.clone();
+        async move {
+            let _ = st.store.forget_email_link_async(&id).await;
+            json!({ "sent": false, "reason": why })
+        }
+    };
+    let (Some(mail), Some(origin)) = (st.mail.as_ref(), panel_origin(st)) else {
+        let why = if st.mail.is_none() { "this node sends no mail (it has no --smtp-listen)" } else { "the panel's host name is not set, so there is no link to send" };
+        return Ok((address.clone(), failed(why.into()).await));
+    };
+    let Some(zone) = mail.sending_zone(st.panel_host.as_deref()) else {
+        return Ok((address.clone(), failed("no zone of the administrators has a DKIM key to sign the mail with".into()).await));
+    };
+    let link = format!("{origin}/client/v4/email/verify?id={}&token={token}", address.id);
+    let account = owner.as_deref().unwrap_or("administrators");
+    match mail.send_verification(account, &zone, &address.email, &link).await {
+        Ok(()) => Ok((address, json!({ "sent": true, "from": format!("noreply@{zone}") }))),
+        Err(why) => Ok((address.clone(), failed(why).await)),
+    }
+}
+
+/// `{"verified": true|false}`: administrators only.
+async fn patch_email_address(State(st): St, axum::Extension(who): Who, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
+    let address = own_email_address(&st, &who, &id)?;
+    if who.role != Role::Admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, 2010, "only administrators set an address verified: the link in the mail does".into()));
+    }
+    let request: Value = body(&bytes)?;
+    let verified = request.get("verified").and_then(Value::as_bool).ok_or_else(|| bad("the body is {\"verified\": true} or false"))?;
+    ok(st.store.set_email_address_verified_async(&address.id, verified).await?.public())
+}
+
+async fn delete_email_address(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    own_email_address(&st, &who, &id)?;
+    st.store.delete_email_address_async(&id).await?;
+    ok(json!({ "id": id }))
+}
+
+fn html(status: StatusCode, page: String) -> Response {
+    let mut resp = (status, axum::response::Html(page)).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"));
+    resp
+}
+
+/// The link only shows a button: opening it does nothing yet.
+async fn email_verify_page(State(st): St, Query(q): Params) -> Response {
+    use crate::mail_addresses::page;
+    let (Some(id), Some(token)) = (q.get("id"), q.get("token")) else {
+        return html(StatusCode::BAD_REQUEST, page("Not a verification link", "This link is incomplete.", false));
+    };
+    match st.store.get_email_address(id) {
+        Some(a) if a.is_verified() => html(StatusCode::OK, page("Verified", &format!("{} is verified: mail can be forwarded to it.", a.email), false)),
+        Some(a) if a.opens(token, chrono::Utc::now().timestamp()) => {
+            html(StatusCode::OK, page("Verify this address", &format!("Press Verify to let mail be forwarded to {}.", a.email), true))
+        }
+        _ => html(StatusCode::NOT_FOUND, page("This link does not work", "It may be too old, or a newer one was sent. Ask for a new one in the panel.", false)),
+    }
+}
+
+async fn email_verify(State(st): St, Query(q): Params) -> Response {
+    use crate::mail_addresses::page;
+    let (Some(id), Some(token)) = (q.get("id"), q.get("token")) else {
+        return html(StatusCode::BAD_REQUEST, page("Not a verification link", "This link is incomplete.", false));
+    };
+    match st.store.verify_email_address_async(id, token, chrono::Utc::now().timestamp()).await {
+        Ok(a) => html(StatusCode::OK, page("Verified", &format!("{} is verified: mail can be forwarded to it.", a.email), false)),
+        Err(_) => html(StatusCode::NOT_FOUND, page("This link does not work", "It may be too old, or a newer one was sent. Ask for a new one in the panel.", false)),
+    }
+}
+
+/// E-mail rules as the generic routes save them; then each destination the
+/// zone's owner does not have yet is added and sent its link, as Cloudflare
+/// does, and the answer says which still wait for one (`destinations_pending`).
+async fn create_email_rule(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let rule = st.store.save_item_async::<EmailRule>(&zone_id, None, body(&bytes)?, true).await?;
+    email_rule_answer(&st, &zone_id, rule).await
+}
+
+async fn put_email_rule(State(st): St, Path((zone_id, id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
+    let rule = st.store.save_item_async::<EmailRule>(&zone_id, Some(&id), body(&bytes)?, true).await?;
+    email_rule_answer(&st, &zone_id, rule).await
+}
+
+async fn patch_email_rule(State(st): St, Path((zone_id, id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
+    let rule = st.store.save_item_async::<EmailRule>(&zone_id, Some(&id), body(&bytes)?, false).await?;
+    email_rule_answer(&st, &zone_id, rule).await
+}
+
+async fn email_rule_answer(st: &ApiState, zone_id: &str, rule: EmailRule) -> ApiResult {
+    let owner = st.store.get_zone(zone_id)?.owner;
+    let mut pending = Vec::new();
+    for to in &rule.destinations {
+        if st.store.is_verified_destination(owner.as_deref(), to) {
+            continue;
+        }
+        let sent = match request_destination(st, owner.clone(), to, false).await {
+            Ok((_, sent)) => sent,
+            Err(ApiError(_, _, why)) => json!({ "sent": false, "reason": why }),
+        };
+        pending.push(json!({ "email": to, "verification": sent }));
+    }
+    let mut v = rule.public();
+    if !pending.is_empty() {
+        v["destinations_pending"] = Value::Array(pending);
+    }
+    ok(v)
+}
+
 // ---------------------------------------------------- custom hostnames ----
 
 // The generic item routes, except that every answer carries the DCV
@@ -2352,6 +2656,80 @@ fn auth_service_routes() -> Router<Arc<ApiState>> {
         .route("/auth_service", get(get_auth_service).put(put_auth_service))
         .route("/auth_service/migrate", post(migrate_auth_service))
         .route("/auth_service/rollback", post(rollback_auth_service))
+        // who may sign in to each of its apps, and how (also an agent's, through MCP: crate::mcp_auth)
+        .route("/auth_service/clients", get(list_auth_clients))
+        .route("/auth_service/clients/{client_id}/policy", axum::routing::patch(patch_auth_client_policy))
+}
+
+/// One of the provider's administrators' actions on its apps, asked of the
+/// provider's own script as fucf: the key it takes is a variable set for
+/// this one run (crate::workers::auth_service::INTERNAL_VAR).
+async fn auth_service_call(st: &Arc<ApiState>, body: Value) -> Result<Value, ApiError> {
+    use crate::workers::auth_service as svc;
+    let snap = st.store.snapshot();
+    let found = st.store.with_data(|d| svc::current(d).and_then(|a| a.script().map(|s| (a.host.clone(), s))));
+    let Some((host, mut script)) = found else {
+        return Err(ApiError(StatusCode::CONFLICT, 1000, "the built-in sign-in service is not on".into()));
+    };
+    let key = {
+        use ring::rand::SecureRandom;
+        let mut bytes = [0u8; 32];
+        ring::rand::SystemRandom::new().fill(&mut bytes).map_err(|_| bad("no randomness"))?;
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    script.vars.insert(svc::INTERNAL_VAR.to_string(), key.clone());
+    let info = crate::expr::ReqInfo {
+        method: "POST".into(),
+        host,
+        path: "/admin/api".into(),
+        ssl: true,
+        headers: vec![("content-type".into(), "application/json".into()), ("x-fucf-internal".into(), key)],
+        ..Default::default()
+    };
+    let resp = crate::workers::run(st.edge.clone(), snap, Arc::new(script), info, Bytes::from(body.to_string()))
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, 1000, format!("the sign-in service did not answer: {e:?}")))?;
+    let status = resp.status();
+    let bytes = {
+        let body: axum::body::Body = axum::body::Body::new(resp.into_body());
+        axum::body::to_bytes(body, 8 << 20).await.map_err(|_| bad("the sign-in service's answer is too long"))?
+    };
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| ApiError(StatusCode::BAD_GATEWAY, 1000, "the sign-in service did not answer JSON".into()))?;
+    if !status.is_success() {
+        let why = match v["error"].as_str().unwrap_or("error") {
+            "empty_allow_list" => "nobody could sign in: allow everyone, or give a list or a URL".to_string(),
+            "invalid_request" if status == StatusCode::NOT_FOUND => "no such app".to_string(),
+            "invalid_request" => "a value is not valid (see the doc: allow_list, allow_url, login_methods, mfa_policy, mfa_methods)".to_string(),
+            other => other.to_string(),
+        };
+        let status = if status == StatusCode::NOT_FOUND { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+        return Err(ApiError(status, 1000, why));
+    }
+    Ok(v)
+}
+
+/// `GET /auth_service/clients`: the provider's apps, with who may sign in to each and how.
+async fn list_auth_clients(State(st): St) -> ApiResult {
+    let v = auth_service_call(&st, json!({ "action": "clients-list" })).await?;
+    ok(v["clients"].clone())
+}
+
+/// `PATCH /auth_service/clients/{client_id}/policy`: change who may sign in to one app, and how.
+async fn patch_auth_client_policy(State(st): St, Path(client_id): Path<String>, bytes: Bytes) -> ApiResult {
+    const FIELDS: &[&str] = &["allow_all", "allow_list", "allow_url", "allow_url_auth", "login_methods", "mfa_policy", "mfa_methods", "passkey_skips_mfa"];
+    let Value::Object(mut b) = body::<Value>(&bytes)? else { return Err(bad("the body must be an object")) };
+    if let Some(k) = b.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+        return Err(bad(format!("unknown field '{k}' (known: {})", FIELDS.join(", "))));
+    }
+    b.insert("action".into(), json!("client-policy"));
+    b.insert("id".into(), json!(client_id));
+    let v = auth_service_call(&st, Value::Object(b)).await?;
+    Ok(Json(json!({
+        "success": true,
+        "errors": [],
+        "messages": v["warning"].as_str().map(|w| vec![json!({ "code": w, "message": v["message"] })]).unwrap_or_default(),
+        "result": v["client"],
+    })))
 }
 
 /// `https://<panel host>` of this node, if it has one: the provider's
@@ -2511,6 +2889,7 @@ fn access_settings_from(base: crate::edge::access::keys::AccessSettings, stored_
             "issuer" => s.issuer = text()?,
             "client_id" => s.client_id = text()?,
             "scopes" => s.scopes = text()?,
+            "trust_email" => s.trust_email = v.as_bool().ok_or_else(|| bad("trust_email must be true or false"))?,
             "client_secret" if v.is_null() => {}
             "client_secret" => s.client_secret = text()?,
             "has_client_secret" | "effective" | "modified_on" => {}
@@ -2744,7 +3123,7 @@ async fn create_ruleset(State(st): St, Extension(who): Who, Path(zone_id): Path<
     let phase = crate::rulesets::phase_in(&b)?;
     // the path (no phase in it) only asks a token for the firewall permission;
     // what is created needs the phase's own as well
-    if who.via == Via::Token {
+    if who.scoped() {
         let path = format!("/zones/{zone_id}/rulesets/phases/{phase}/entrypoint");
         if !who.grant.as_ref().is_some_and(|g| g.allows("PUT", &path, who.user_id.as_deref().unwrap_or_default())) {
             return Err(ApiError(StatusCode::FORBIDDEN, 9109, "Unauthorized to access requested resource".into()));
@@ -3095,6 +3474,14 @@ async fn purge(st: &ApiState, scope: &str, mut b: PurgeBody) -> ApiResult {
     ok(json!({ "id": scope, "purged": purged }))
 }
 
+/// Score a request with the zone's managed ruleset (crate::edge::wafscore):
+/// nothing is sent anywhere, nothing logged.
+async fn waf_score(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let zone = st.store.get_zone(&zone_id)?;
+    let t = body::<crate::edge::wafscore::Try>(&bytes)?;
+    ok(crate::edge::wafscore::try_request(&zone.name, &zone.settings, t).map_err(bad)?)
+}
+
 async fn security_events(State(st): St, Path(zone_id): Path<String>, Query(q): Params) -> ApiResult {
     st.store.get_zone(&zone_id)?;
     let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100usize).min(5000);
@@ -3121,14 +3508,105 @@ fn worker_json(w: &WorkerScript) -> Value {
     })
 }
 
-async fn list_workers(State(st): St) -> ApiResult {
-    ok(Value::Array(st.store.list_workers().iter().map(worker_json).collect()))
+async fn list_workers(State(st): St, axum::Extension(who): Who) -> ApiResult {
+    let reach = Reach::of(&who);
+    ok(Value::Array(st.store.list_workers().iter().filter(|w| reach.sees(w.owner.as_deref())).map(worker_json).collect()))
+}
+
+/// A script the caller reaches (crate::tenancy::Reach); another account's
+/// is answered as not there.
+fn own_worker(st: &ApiState, who: &Principal, name: &str) -> Result<WorkerScript, ApiError> {
+    let w = st.store.get_worker(name)?;
+    if !Reach::of(who).sees(w.owner.as_deref()) {
+        return Err(StoreError::NotFound.into());
+    }
+    Ok(w)
+}
+
+/// The owner of what the caller makes or changes: `None` for
+/// administrators, the user's id for a user (crate::tenancy::Reach::maker).
+fn actor(who: &Principal) -> Result<Option<String>, ApiError> {
+    Ok(Reach::of(who).maker()?)
+}
+
+/// A script of `owner` may be bound only to that account's KV namespaces
+/// and D1 databases (crate::tenancy::may_reference), and only an
+/// administrators' script to Hyperdrive and Analytics Engine: a Hyperdrive
+/// config logs in to a database with the administrators' credentials, and
+/// an Analytics Engine dataset is one for the whole fleet, which only
+/// administrators read, so neither can be given to one account alone.
+/// Workflow bindings are checked where they are set
+/// (crate::workers::workflows::set_bindings).
+fn check_bindings(
+    st: &ApiState,
+    owner: Option<&str>,
+    kv: Option<&std::collections::BTreeMap<String, String>>,
+    d1: Option<&std::collections::BTreeMap<String, String>>,
+    hyperdrive: Option<&std::collections::BTreeMap<String, String>>,
+    analytics_engine: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<(), ApiError> {
+    let Some(owner) = owner else { return Ok(()) };
+    if hyperdrive.is_some_and(|b| !b.is_empty()) || analytics_engine.is_some_and(|b| !b.is_empty()) {
+        return Err(bad("Hyperdrive and Analytics Engine bindings are for the administrators' Workers only"));
+    }
+    let fits = |of: Option<&str>| crate::tenancy::may_reference(Some(owner), of);
+    for id in kv.into_iter().flat_map(|b| b.values()) {
+        let kv = kv_store(st)?;
+        if !kv.get_namespace(id).is_some_and(|ns| fits(ns.owner.as_deref())) {
+            return Err(ApiError(StatusCode::BAD_REQUEST, 10041, format!("there is no KV namespace '{id}' on this account")));
+        }
+    }
+    for id in d1.into_iter().flat_map(|b| b.values()) {
+        let d1 = d1_store(st)?;
+        if !d1.get_database(id).is_some_and(|db| fits(db.owner.as_deref())) {
+            return Err(ApiError(StatusCode::BAD_REQUEST, 7404, format!("there is no D1 database '{id}' on this account")));
+        }
+    }
+    Ok(())
+}
+
+/// The limits in effect and what the caller's account uses of them: the
+/// Workers objects of the configuration, its KV namespaces and D1
+/// databases. `limited`: whether the quotas hold for this account (they
+/// hold for every user's, not for the administrators').
+async fn get_worker_limits(State(st): St, axum::Extension(who): Who) -> ApiResult {
+    let reach = Reach::of(&who);
+    let owner = match &reach {
+        Reach::All => None,
+        Reach::Own(me) => Some(me.clone()),
+        Reach::Nothing => return Err(StoreError::NotFound.into()),
+    };
+    let (limits, mut usage) = st.store.with_data(|d| (crate::workers::quota::stored(d), crate::workers::quota::usage(d, owner.as_deref())));
+    let (kv, d1) = (st.edge.kv.get().cloned(), st.edge.d1.get().cloned());
+    let of = owner.clone();
+    let (kv, d1) = tokio::task::spawn_blocking(move || (kv.map(|k| k.usage(of.as_deref())), d1.map(|d| d.usage(of.as_deref()))))
+        .await
+        .map_err(|e| bad(e.to_string()))?;
+    usage["kv"] = kv.unwrap_or(Value::Null);
+    usage["d1"] = d1.unwrap_or(Value::Null);
+    ok(json!({
+        "limits": limits.view(),
+        "limited": owner.is_some(),
+        "cpu_ms": limits.effective().cpu_ms_for(owner.as_deref()),
+        "usage": usage,
+        "modified_on": limits.modified_on,
+    }))
+}
+
+/// Change some of the limits (administrators only, see `permitted`):
+/// a body of `{name: whole number}` for any of them.
+async fn patch_worker_limits(State(st): St, bytes: Bytes) -> ApiResult {
+    let changes: Value = body(&bytes)?;
+    let limits = st.store.set_worker_limits_async(move |l| l.changed(&changes).map_err(StoreError::Invalid)).await?;
+    wake_push(&st);
+    ok(json!({ "limits": limits.view(), "modified_on": limits.modified_on }))
 }
 
 /// Upload a script: the request body is the JavaScript source, or wrangler's
 /// `multipart/form-data` upload holding one module (see `workers::upload`).
 async fn put_worker(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, headers: header::HeaderMap, bytes: Bytes) -> ApiResult {
-    if st.store.get_worker(&name).is_ok_and(|w| !w.hyperdrive_bindings.is_empty()) {
+    let reach = Reach::of(&who);
+    if st.store.get_worker(&name).is_ok_and(|w| reach.sees(w.owner.as_deref()) && !w.hyperdrive_bindings.is_empty()) {
         may_use_hyperdrive(&who)?;
     }
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -3142,30 +3620,34 @@ async fn put_worker(State(st): St, axum::Extension(who): Who, Path(name): Path<S
         return Err(bad("script is empty"));
     }
     crate::workers::check_syntax(&script).map_err(bad)?;
-    let mut w = st.store.put_worker_async(&name, Some(script), None).await?;
+    // a user's new script is theirs; another account's name is taken (crate::store::apply_put_worker)
+    let change = crate::store::WorkerChange { script: Some(script), ..Default::default() };
+    let mut w = st.store.change_worker_async(actor(&who)?, &name, change).await?;
     // an upload without workflow bindings keeps those set before, as it
     // keeps the vars and the KV and D1 bindings
     if !workflow_bindings.is_empty() {
-        w = crate::workers::workflows::set_bindings(&st.store, &name, workflow_bindings).await?;
+        w = crate::workers::workflows::set_bindings(&st.store, &reach, &name, workflow_bindings).await?;
     }
     ok(worker_json(&w))
 }
 
 async fn get_worker(State(st): St, Extension(who): Extension<Principal>, Path(name): Path<String>) -> Result<Response, ApiError> {
+    let w = own_worker(&st, &who, &name)?;
+    // the source may hold what the vars would (a viewer sees those as "***")
     if who.role == Role::Viewer {
         return Err(ApiError(StatusCode::FORBIDDEN, 2010, "your role does not allow this".into()));
     }
-    let w = st.store.get_worker(&name)?;
     Ok(([(header::CONTENT_TYPE, "application/javascript")], w.script).into_response())
 }
 
-async fn delete_worker(State(st): St, Path(name): Path<String>) -> ApiResult {
-    st.store.delete_worker_async(&name).await?;
+async fn delete_worker(State(st): St, axum::Extension(who): Who, Path(name): Path<String>) -> ApiResult {
+    st.store.delete_worker_as_async(actor(&who)?, &name).await?;
     ok(json!({ "id": name }))
 }
 
 async fn get_worker_settings(State(st): St, Extension(who): Extension<Principal>, Path(name): Path<String>) -> ApiResult {
-    let w = st.store.get_worker(&name)?;
+    let w = own_worker(&st, &who, &name)?;
+    let secret_vars: Vec<String> = w.secret_var_names().into_iter().map(str::to_string).collect();
     let vars = if who.role == Role::Viewer {
         w.vars.keys().map(|k| (k.clone(), "***".to_string())).collect()
     } else {
@@ -3173,6 +3655,7 @@ async fn get_worker_settings(State(st): St, Extension(who): Extension<Principal>
     };
     ok(json!({
         "vars": vars,
+        "secret_vars": secret_vars,
         "kv_bindings": w.kv_bindings,
         "d1_bindings": w.d1_bindings,
         "hyperdrive_bindings": w.hyperdrive_bindings,
@@ -3186,6 +3669,9 @@ async fn get_worker_settings(State(st): St, Extension(who): Extension<Principal>
 struct WorkerSettings {
     #[serde(default)]
     vars: Option<std::collections::BTreeMap<String, String>>,
+    /// The names of the vars that hold secrets (all of them, each time).
+    #[serde(default)]
+    secret_vars: Option<std::collections::BTreeSet<String>>,
     #[serde(default)]
     kv_bindings: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
@@ -3205,7 +3691,7 @@ struct WorkerSettings {
 /// administrators only, and their API tokens need Hyperdrive Write too.
 fn may_use_hyperdrive(who: &Principal) -> Result<(), ApiError> {
     let token_may = || who.grant.as_ref().is_some_and(|g| g.allows("PUT", "/hyperdrive/configs", who.user_id.as_deref().unwrap_or_default()));
-    if who.role != Role::Admin || (matches!(who.via, Via::Token) && !token_may()) {
+    if who.role != Role::Admin || (who.scoped() && !token_may()) {
         return Err(ApiError(StatusCode::FORBIDDEN, 2010, "only administrators change Workers bound to Hyperdrive (an API token also needs Hyperdrive Write)".into()));
     }
     Ok(())
@@ -3222,7 +3708,8 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
         // the Hyperdrive and Analytics Engine bindings and the names the
         // Worker's env will hold besides each, after this change: a new var
         // must not hide one either
-        let w = st.store.get_worker(&name)?;
+        let w = own_worker(&st, &who, &name)?;
+        check_bindings(&st, w.owner.as_deref(), b.kv_bindings.as_ref(), b.d1_bindings.as_ref(), b.hyperdrive_bindings.as_ref(), b.analytics_engine_bindings.as_ref())?;
         let hd = b.hyperdrive_bindings.as_ref().unwrap_or(&w.hyperdrive_bindings);
         let ae = b.analytics_engine_bindings.as_ref().unwrap_or(&w.analytics_engine_bindings);
         if !hd.is_empty() || !w.hyperdrive_bindings.is_empty() {
@@ -3239,16 +3726,24 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
         crate::workers::hyperdrive::check_bindings(&st.store, hd, &besides_hd).map_err(bad)?;
         crate::workers::analytics_engine::check_bindings(ae, &besides_ae).map_err(bad)?;
     }
-    let mut w = st
-        .store
-        .patch_worker_bindings_async(&name, b.vars, b.kv_bindings, b.d1_bindings, b.hyperdrive_bindings, b.analytics_engine_bindings, b.crons)
-        .await?;
+    let change = crate::store::WorkerChange {
+        script: None,
+        vars: b.vars,
+        secret_vars: b.secret_vars,
+        kv_bindings: b.kv_bindings,
+        d1_bindings: b.d1_bindings,
+        hyperdrive_bindings: b.hyperdrive_bindings,
+        analytics_engine_bindings: b.analytics_engine_bindings,
+        crons: b.crons,
+    };
+    let mut w = st.store.change_worker_async(actor(&who)?, &name, change).await?;
     if let Some(bindings) = b.workflow_bindings {
-        w = crate::workers::workflows::set_bindings(&st.store, &name, bindings).await?;
+        w = crate::workers::workflows::set_bindings(&st.store, &Reach::of(&who), &name, bindings).await?;
     }
     wake_push(&st);
     ok(json!({
         "vars": w.vars,
+        "secret_vars": w.secret_var_names(),
         "kv_bindings": w.kv_bindings,
         "d1_bindings": w.d1_bindings,
         "hyperdrive_bindings": w.hyperdrive_bindings,
@@ -3259,8 +3754,8 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
 }
 
 // ----------------------------------------------------------- workflows ----
-// Thin handlers: the rules live in crate::workers::workflows. Writes are
-// account-level (tokens::need), so only admins make them (tenancy::check).
+// Thin handlers: the rules live in crate::workers::workflows, which keeps
+// every caller to the workflows of their own account (tenancy::Reach).
 
 /// A request body as JSON, an empty one as null.
 fn json_body(bytes: &Bytes) -> Result<Value, ApiError> {
@@ -3270,43 +3765,43 @@ fn json_body(bytes: &Bytes) -> Result<Value, ApiError> {
     body(bytes)
 }
 
-async fn list_workflows(State(st): St, Query(q): Params) -> ApiResult {
-    paginated(crate::workers::workflows::list(&st.store), &q, 50)
+async fn list_workflows(State(st): St, axum::Extension(who): Who, Query(q): Params) -> ApiResult {
+    paginated(crate::workers::workflows::list(&st.store, &Reach::of(&who)), &q, 50)
 }
 
-async fn get_workflow(State(st): St, Path(name): Path<String>) -> ApiResult {
-    ok(crate::workers::workflows::get(&st.store, &name)?)
+async fn get_workflow(State(st): St, axum::Extension(who): Who, Path(name): Path<String>) -> ApiResult {
+    ok(crate::workers::workflows::get(&st.store, &Reach::of(&who), &name)?)
 }
 
-async fn put_workflow(State(st): St, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
-    let w = crate::workers::workflows::put(&st.store, &name, json_body(&bytes)?).await?;
+async fn put_workflow(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
+    let w = crate::workers::workflows::put(&st.store, &Reach::of(&who), &name, json_body(&bytes)?).await?;
     wake_push(&st);
     ok(w)
 }
 
-async fn delete_workflow(State(st): St, Path(name): Path<String>) -> ApiResult {
-    let gone = crate::workers::workflows::delete(&st.store, &name).await?;
+async fn delete_workflow(State(st): St, axum::Extension(who): Who, Path(name): Path<String>) -> ApiResult {
+    let gone = crate::workers::workflows::delete(&st.store, &Reach::of(&who), &name).await?;
     wake_push(&st);
     ok(gone)
 }
 
-async fn list_workflow_instances(State(st): St, Path(name): Path<String>, Query(q): Params) -> ApiResult {
-    let list = crate::workers::workflows::list_instances(&st.store, &name, q.get("status").map(String::as_str))?;
+async fn list_workflow_instances(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, Query(q): Params) -> ApiResult {
+    let list = crate::workers::workflows::list_instances(&st.store, &Reach::of(&who), &name, q.get("status").map(String::as_str))?;
     paginated(list, &q, 50)
 }
 
-async fn create_workflow_instance(State(st): St, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
-    let made = crate::workers::workflows::create(&st.store, &name, json_body(&bytes)?).await?;
+async fn create_workflow_instance(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
+    let made = crate::workers::workflows::create(&st.store, &Reach::of(&who), &name, json_body(&bytes)?).await?;
     wake_push(&st);
     ok(made)
 }
 
 async fn get_workflow_instance(State(st): St, Extension(who): Extension<Principal>, Path((name, id)): Path<(String, String)>) -> ApiResult {
-    ok(crate::workers::workflows::get_instance(&st.store, &name, &id, who.role == Role::Viewer)?)
+    ok(crate::workers::workflows::get_instance(&st.store, &Reach::of(&who), &name, &id, who.role == Role::Viewer)?)
 }
 
-async fn patch_workflow_instance_status(State(st): St, Path((name, id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
-    let done = crate::workers::workflows::set_status(&st.store, &name, &id, json_body(&bytes)?).await?;
+async fn patch_workflow_instance_status(State(st): St, axum::Extension(who): Who, Path((name, id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
+    let done = crate::workers::workflows::set_status(&st.store, &Reach::of(&who), &name, &id, json_body(&bytes)?).await?;
     wake_push(&st);
     ok(done)
 }
@@ -3317,13 +3812,13 @@ struct TriggerScheduledBody {
     cron: Option<String>,
 }
 
-async fn trigger_worker_scheduled(State(st): St, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
+async fn trigger_worker_scheduled(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
     let req: TriggerScheduledBody = if bytes.is_empty() {
         TriggerScheduledBody::default()
     } else {
         body(&bytes)?
     };
-    let w = std::sync::Arc::new(st.store.get_worker(&name)?);
+    let w = std::sync::Arc::new(own_worker(&st, &who, &name)?);
     let cron_expr = req
         .cron
         .or_else(|| w.crons.first().cloned())
@@ -3340,19 +3835,28 @@ async fn trigger_worker_scheduled(State(st): St, Path(name): Path<String>, bytes
 
 /// The script, or Cloudflare's "no such Worker" (code 10007), the one
 /// answer wrangler takes for "not there yet" (`workers::services`).
-fn deployed_worker(st: &ApiState, name: &str) -> Result<WorkerScript, ApiError> {
-    st.store.get_worker(name).map_err(|e| match e {
-        StoreError::NotFound => ApiError(StatusCode::NOT_FOUND, 10007, "This Worker does not exist on your account.".into()),
-        other => other.into(),
+fn deployed_worker(st: &ApiState, who: &Principal, name: &str) -> Result<WorkerScript, ApiError> {
+    own_worker(st, who, name).map_err(|e| match e {
+        ApiError(StatusCode::NOT_FOUND, ..) => ApiError(StatusCode::NOT_FOUND, 10007, "This Worker does not exist on your account.".into()),
+        other => other,
     })
 }
 
-async fn get_worker_service(State(st): St, Path(name): Path<String>) -> ApiResult {
-    ok(crate::workers::services::service(&deployed_worker(&st, &name)?))
+/// [`deployed_worker`] as the store answers it, for a change made after
+/// the script was found (deleted meanwhile: 10007).
+fn worker_gone(e: StoreError) -> ApiError {
+    match e {
+        StoreError::NotFound => ApiError(StatusCode::NOT_FOUND, 10007, "This Worker does not exist on your account.".into()),
+        other => other.into(),
+    }
 }
 
-async fn get_worker_view(State(st): St, Path(name): Path<String>) -> ApiResult {
-    ok(crate::workers::services::worker(&deployed_worker(&st, &name)?))
+async fn get_worker_service(State(st): St, axum::Extension(who): Who, Path(name): Path<String>) -> ApiResult {
+    ok(crate::workers::services::service(&deployed_worker(&st, &who, &name)?))
+}
+
+async fn get_worker_view(State(st): St, axum::Extension(who): Who, Path(name): Path<String>) -> ApiResult {
+    ok(crate::workers::services::worker(&deployed_worker(&st, &who, &name)?))
 }
 
 /// The account's `workers.dev` subdomain: there is none, and saying "not
@@ -3361,42 +3865,39 @@ async fn get_workers_subdomain() -> ApiResult {
     Err(ApiError(StatusCode::NOT_FOUND, 1002, crate::workers::services::NO_WORKERS_DEV.into()))
 }
 
-async fn get_worker_subdomain(State(st): St, Path(name): Path<String>) -> ApiResult {
-    deployed_worker(&st, &name)?;
+async fn get_worker_subdomain(State(st): St, axum::Extension(who): Who, Path(name): Path<String>) -> ApiResult {
+    deployed_worker(&st, &who, &name)?;
     ok(crate::workers::services::subdomain())
 }
 
-async fn post_worker_subdomain(State(st): St, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
-    deployed_worker(&st, &name)?;
+async fn post_worker_subdomain(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
+    deployed_worker(&st, &who, &name)?;
     crate::workers::services::check_subdomain(&body::<Value>(&bytes)?).map_err(bad)?;
     ok(crate::workers::services::subdomain())
 }
 
 /// Secrets are none here (variables are plain text, set in the settings).
-async fn list_worker_secrets(State(st): St, Path(name): Path<String>) -> ApiResult {
-    deployed_worker(&st, &name)?;
+async fn list_worker_secrets(State(st): St, axum::Extension(who): Who, Path(name): Path<String>) -> ApiResult {
+    deployed_worker(&st, &who, &name)?;
     ok(json!([]))
 }
 
-async fn get_worker_schedules(State(st): St, Path(name): Path<String>) -> ApiResult {
-    ok(crate::workers::services::schedules(&deployed_worker(&st, &name)?))
+async fn get_worker_schedules(State(st): St, axum::Extension(who): Who, Path(name): Path<String>) -> ApiResult {
+    ok(crate::workers::services::schedules(&deployed_worker(&st, &who, &name)?))
 }
 
-async fn put_worker_schedules(State(st): St, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
-    deployed_worker(&st, &name)?;
+async fn put_worker_schedules(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
+    deployed_worker(&st, &who, &name)?;
     let crons = crate::workers::services::parse_schedules(&body::<Value>(&bytes)?).map_err(bad)?;
-    let w = st.store.patch_worker_bindings_async(&name, None, None, None, None, None, Some(crons)).await.map_err(|e| match e {
-        // deleted meanwhile
-        StoreError::NotFound => ApiError(StatusCode::NOT_FOUND, 10007, "This Worker does not exist on your account.".into()),
-        other => other.into(),
-    })?;
+    let change = crate::store::WorkerChange { crons: Some(crons), ..Default::default() };
+    let w = st.store.change_worker_async(actor(&who)?, &name, change).await.map_err(worker_gone)?;
     wake_push(&st);
     ok(crate::workers::services::schedules(&w))
 }
 
 /// Nothing here keeps deployments (one script is what runs).
-async fn list_worker_deployments(State(st): St, Path(name): Path<String>) -> ApiResult {
-    deployed_worker(&st, &name)?;
+async fn list_worker_deployments(State(st): St, axum::Extension(who): Who, Path(name): Path<String>) -> ApiResult {
+    deployed_worker(&st, &who, &name)?;
     ok(json!({ "deployments": [] }))
 }
 
@@ -3416,13 +3917,23 @@ async fn worker_versions_refused() -> ApiResult {
 /// which wrangler goes on route by route through the zones' own paths.
 async fn put_worker_routes(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
     use crate::workers::services;
-    deployed_worker(&st, &name)?;
+    let w = deployed_worker(&st, &who, &name)?;
     let specs = services::parse_routes(&name, &body::<Value>(&bytes)?).map_err(bad)?;
     let zones = st.store.list_zones();
     let mut wanted: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for spec in &specs {
         let zone = services::zone_for(spec, &zones).map_err(bad)?;
+        // routes go only in the caller's zones, and a user's Worker only in that user's
+        if !crate::tenancy::may_see(&who, zone.owner.as_deref()) {
+            return Err(StoreError::ZoneNotFound.into());
+        }
+        if !crate::tenancy::may_reference(w.owner.as_deref(), zone.owner.as_deref()) {
+            return Err(bad(format!("'{}': a user's Worker runs only in that user's own zones", spec.pattern)));
+        }
         wanted.entry(zone.id.clone()).or_default().push(spec.pattern.clone());
+    }
+    if let Some(owner) = w.owner.as_deref() {
+        st.store.with_data(|d| crate::workers::quota::check_script_routes(d, owner, &name, specs.len()))?;
     }
     let mine = |r: &WorkerRoute| r.script.as_deref() == Some(name.as_str());
     let mut touched: std::collections::BTreeSet<String> = wanted.keys().cloned().collect();
@@ -3430,7 +3941,7 @@ async fn put_worker_routes(State(st): St, axum::Extension(who): Who, Path(name):
     let user = who.user_id.clone().unwrap_or_default();
     for z in &touched {
         let path = format!("/zones/{z}/workers/routes");
-        if matches!(who.via, Via::Token) && !who.grant.as_ref().is_some_and(|g| g.allows("PUT", &path, &user)) {
+        if who.scoped() && !who.grant.as_ref().is_some_and(|g| g.allows("PUT", &path, &user)) {
             return Err(ApiError(StatusCode::FORBIDDEN, 10000, format!("Authentication error: this token may not change the Worker routes of the zone {z}")));
         }
     }
@@ -3466,10 +3977,10 @@ fn sees_domain(who: &Principal, d: &crate::store::Data, w: &crate::workers::doma
 /// A custom domain changes a zone's Worker routing and its DNS records, so
 /// an API token needs the right to change both in each zone touched, as
 /// those paths ask; without it the answer is Cloudflare's authentication
-/// error. (Who may write at all, administrators only, the `auth`
-/// middleware has already decided: these are account-level paths.)
+/// error. (Which zones and Workers the caller may use at all,
+/// [`may_bind`] decides.)
 fn may_bind_in(who: &Principal, zones: &std::collections::BTreeSet<String>) -> Result<(), ApiError> {
-    if !matches!(who.via, Via::Token) {
+    if !who.scoped() {
         return Ok(());
     }
     let user = who.user_id.clone().unwrap_or_default();
@@ -3492,6 +4003,32 @@ fn not_the_panel(st: &ApiState, binds: &[crate::workers::domains::Bind]) -> Resu
         Some(b) => Err(bad(format!("'{}' is the panel's host name", b.hostname))),
         None => Ok(()),
     }
+}
+
+/// May `who` bind the host names of `binds`, each to its Worker: only in
+/// the caller's own zones (others' answer as not there), only the caller's
+/// own Workers, and a user's Worker only in that user's zones
+/// (crate::tenancy::may_reference), whoever binds it.
+fn may_bind(st: &ApiState, who: &Principal, binds: &[crate::workers::domains::Bind]) -> Result<(), ApiError> {
+    let zones = st.store.list_zones();
+    for b in binds {
+        let zone = crate::workers::domains::zone_for(b, &zones)?;
+        if !crate::tenancy::may_see(who, zone.owner.as_deref()) {
+            return Err(StoreError::ZoneNotFound.into());
+        }
+        // The built-in auth service is the administrators' and hidden from
+        // the script endpoints; where it may be bound is its own check
+        // (crate::workers::auth_service::check_bind).
+        let owner = if b.service == crate::workers::auth_service::SCRIPT_NAME && matches!(Reach::of(who), Reach::All) {
+            None
+        } else {
+            deployed_worker(st, who, &b.service)?.owner
+        };
+        if !crate::tenancy::may_reference(owner.as_deref(), zone.owner.as_deref()) {
+            return Err(bad(format!("'{}': a user's Worker runs only in that user's own zones", b.hostname)));
+        }
+    }
+    Ok(())
 }
 
 /// The zones that binding `binds` touches, each found as the binding will.
@@ -3517,8 +4054,19 @@ async fn put_worker_domain(State(st): St, axum::Extension(who): Who, bytes: Byte
     let b = domains::parse_bind(&body::<Value>(&bytes)?).map_err(bad)?;
     let binds = vec![b];
     not_the_panel(&st, &binds)?;
+    may_bind(&st, &who, &binds)?;
     may_bind_in(&who, &zones_of(&st, &binds)?)?;
-    let bound = st.store.worker_domains_async(move |_| Ok(binds.into_iter().map(DomainOp::Bind).collect())).await?;
+    let me = who.user_id.clone().filter(|_| who.role != Role::Admin);
+    let bound = st
+        .store
+        .worker_domains_async(move |d| {
+            if let Some(me) = &me {
+                let hosts: Vec<String> = binds.iter().map(|b| b.hostname.clone()).collect();
+                crate::workers::quota::check_domains(d, me, &binds[0].service, &hosts, false)?;
+            }
+            Ok(binds.into_iter().map(DomainOp::Bind).collect())
+        })
+        .await?;
     wake_push(&st);
     ok(st.store.with_data(|d| bound.first().map(|w| domains::view(w, d))).unwrap_or(Value::Null))
 }
@@ -3526,7 +4074,10 @@ async fn put_worker_domain(State(st): St, axum::Extension(who): Who, bytes: Byte
 /// `DELETE /workers/domains/{id}`: remove a custom domain and its record.
 async fn delete_worker_domain(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
     use crate::workers::domains::DomainOp;
-    let zone = st.store.with_data(|d| d.worker_domains.iter().find(|w| w.meta.id == id).map(|w| w.meta.zone_id.clone())).ok_or(StoreError::NotFound)?;
+    let zone = st
+        .store
+        .with_data(|d| d.worker_domains.iter().find(|w| w.meta.id == id && sees_domain(&who, d, w)).map(|w| w.meta.zone_id.clone()))
+        .ok_or(StoreError::NotFound)?;
     may_bind_in(&who, &std::collections::BTreeSet::from([zone]))?;
     let step = DomainOp::Unbind(id.clone());
     st.store.worker_domains_async(move |_| Ok(vec![step])).await?;
@@ -3535,11 +4086,12 @@ async fn delete_worker_domain(State(st): St, axum::Extension(who): Who, Path(id)
 }
 
 /// wrangler's dry run (crate::workers::domains::changeset).
-async fn worker_domains_changeset(State(st): St, Path(name): Path<String>, Query(q): Params, bytes: Bytes) -> ApiResult {
+async fn worker_domains_changeset(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, Query(q): Params, bytes: Bytes) -> ApiResult {
     use crate::workers::domains;
-    deployed_worker(&st, &name)?;
+    deployed_worker(&st, &who, &name)?;
     let binds = domains::parse_origins(&name, &body::<Value>(&bytes)?, false, false).map_err(bad)?;
     not_the_panel(&st, &binds)?;
+    may_bind(&st, &who, &binds)?;
     let replace = q.get("replace_state").is_some_and(|v| v == "true");
     ok(st.store.with_data(|d| domains::changeset(d, &name, &binds, replace))?)
 }
@@ -3549,9 +4101,10 @@ async fn worker_domains_changeset(State(st): St, Path(name): Path<String>, Query
 /// domains afterwards.
 async fn put_worker_domain_records(State(st): St, axum::Extension(who): Who, Path(name): Path<String>, bytes: Bytes) -> ApiResult {
     use crate::workers::domains;
-    deployed_worker(&st, &name)?;
+    deployed_worker(&st, &who, &name)?;
     let (binds, scope) = domains::parse_records(&name, &body::<Value>(&bytes)?).map_err(bad)?;
     not_the_panel(&st, &binds)?;
+    may_bind(&st, &who, &binds)?;
     let mut touched = zones_of(&st, &binds)?;
     if scope {
         let dropped: Vec<String> = st.store.with_data(|d| {
@@ -3561,7 +4114,16 @@ async fn put_worker_domain_records(State(st): St, axum::Extension(who): Who, Pat
     }
     may_bind_in(&who, &touched)?;
     let script = name.clone();
-    st.store.worker_domains_async(move |d| Ok(domains::records_ops(d, &script, binds, scope))).await?;
+    let me = who.user_id.clone().filter(|_| who.role != Role::Admin);
+    st.store
+        .worker_domains_async(move |d| {
+            if let Some(me) = &me {
+                let hosts: Vec<String> = binds.iter().map(|b| b.hostname.clone()).collect();
+                crate::workers::quota::check_domains(d, me, &script, &hosts, scope)?;
+            }
+            Ok(domains::records_ops(d, &script, binds, scope))
+        })
+        .await?;
     wake_push(&st);
     let out = st.store.with_data(|d| d.worker_domains.iter().filter(|w| w.service == name).map(|w| domains::view(w, d)).collect());
     ok(Value::Array(out))
@@ -3591,6 +4153,17 @@ fn wake_push(st: &ApiState) {
     }
 }
 
+/// The KV namespace or D1 database a path is about, percent-decoded as the
+/// router decodes it for the handler.
+fn reserved_storage(path: &str) -> Option<String> {
+    let mut segs = path.trim_start_matches('/').split('/');
+    let id = match (segs.next(), segs.next(), segs.next()) {
+        (Some("kv"), Some("namespaces"), Some(id)) | (Some("d1"), Some("database"), Some(id)) if !id.is_empty() => id,
+        _ => return None,
+    };
+    Some(percent_encoding::percent_decode_str(id).decode_utf8_lossy().into_owned())
+}
+
 /// The built-in auth service's reserved storage (crate::workers::auth_service)
 /// is not deleted or renamed through the ordinary endpoints while its
 /// settings exist.
@@ -3605,63 +4178,155 @@ fn not_reserved(st: &ApiState, id: &str, what: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn kv_list_namespaces(State(st): St) -> ApiResult {
+/// A KV namespace the caller reaches (crate::tenancy::Reach); another
+/// account's is answered as not there.
+fn own_namespace(kv: &crate::workers::kv::KvStore, who: &Principal, id: &str) -> Result<crate::workers::kv::KvNamespace, ApiError> {
+    kv.get_namespace(id)
+        .filter(|ns| Reach::of(who).sees(ns.owner.as_deref()))
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, 1001, "KV namespace not found".into()))
+}
+
+/// A D1 database the caller reaches, as [`own_namespace`].
+fn own_database(d1: &crate::workers::db::D1Store, who: &Principal, id: &str) -> Result<crate::workers::db::D1Database, ApiError> {
+    d1.get_database(id)
+        .filter(|db| Reach::of(who).sees(db.owner.as_deref()))
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, 1002, "D1 database not found".into()))
+}
+
+/// A namespace as the API shows it: with where its primary is
+/// (crate::sync::storage), `null` until it has one.
+fn kv_ns_view(kv: &crate::workers::kv::KvStore, ns: &crate::workers::kv::KvNamespace) -> Value {
+    let mut v = json!(ns);
+    v["primary"] = kv.placement(&ns.id).map(|p| p.view()).unwrap_or(Value::Null);
+    v
+}
+
+fn d1_db_view(d1: &crate::workers::db::D1Store, db: &crate::workers::db::D1Database) -> Value {
+    let mut v = json!(db);
+    v["primary"] = d1.placement(&db.id).map(|p| p.view()).unwrap_or(Value::Null);
+    v
+}
+
+async fn kv_list_namespaces(State(st): St, axum::Extension(who): Who) -> ApiResult {
     let kv = kv_store(&st)?;
-    let list = tokio::task::spawn_blocking(move || kv.list_namespaces())
-        .await
-        .map_err(|e| bad(e.to_string()))?;
+    let reach = Reach::of(&who);
+    let list: Vec<_> = tokio::task::spawn_blocking(move || {
+        kv.list_namespaces().iter().filter(|ns| reach.sees(ns.owner.as_deref())).map(|ns| kv_ns_view(&kv, ns)).collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?;
     ok(json!(list))
 }
 
 #[derive(Deserialize)]
 struct KvNamespaceInput {
     title: String,
+    /// (On create) the node that takes this namespace's writes; by
+    /// default the node that makes it.
+    #[serde(default)]
+    primary: Option<String>,
 }
 
-async fn kv_create_namespace(State(st): St, bytes: Bytes) -> ApiResult {
+/// The node to make a primary, as named in a request: one of the fleet's
+/// full nodes (an accelerate node writes nothing of its own).
+fn primary_node(st: &ApiState, name: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else { return Ok(None) };
+    let name = name.to_ascii_lowercase();
+    let nodes = st.store.list_nodes();
+    let known = nodes.iter().find(|n| n.name.eq_ignore_ascii_case(&name));
+    if known.is_none() && name != st.node().to_ascii_lowercase() {
+        return Err(bad(format!("no node named '{name}'")));
+    }
+    if known.is_some_and(|n| n.role.eq_ignore_ascii_case("accelerate")) {
+        return Err(bad(format!("'{name}' is an accelerate node: a primary is a full node")));
+    }
+    Ok(Some(name))
+}
+
+async fn kv_create_namespace(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let inp: KvNamespaceInput = body(&bytes)?;
+    let owner = actor(&who)?;
+    let primary = primary_node(&st, inp.primary.as_deref())?;
+    let kv = kv_store(&st)?;
+    let view = tokio::task::spawn_blocking(move || {
+        kv.create_namespace_on(&inp.title, owner, primary.as_deref()).map(|ns| kv_ns_view(&kv, &ns))
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(bad)?;
+    wake_push(&st);
+    ok(view)
+}
+
+async fn kv_get_namespace(State(st): St, axum::Extension(who): Who, Path(ns_id): Path<String>) -> ApiResult {
+    let kv = kv_store(&st)?;
+    let ns = tokio::task::spawn_blocking(move || own_namespace(&kv, &who, &ns_id).map(|ns| kv_ns_view(&kv, &ns)))
+        .await
+        .map_err(|e| bad(e.to_string()))??;
+    ok(ns)
+}
+
+#[derive(Deserialize)]
+struct PrimaryInput {
+    node: String,
+    /// (D1) Move without the current primary: it is gone, and the writes
+    /// the new primary does not have yet are lost.
+    #[serde(default)]
+    force: bool,
+}
+
+/// `GET /kv/namespaces/{id}/primary`: where the namespace's writes go.
+async fn kv_get_primary(State(st): St, axum::Extension(who): Who, Path(ns_id): Path<String>) -> ApiResult {
+    let kv = kv_store(&st)?;
+    own_namespace(&kv, &who, &ns_id)?;
+    ok(kv.placement(&ns_id).map(|p| p.view()).unwrap_or(Value::Null))
+}
+
+/// `PUT /kv/namespaces/{id}/primary` `{"node"}`: send the namespace's
+/// writes to another node from now on (the namespace's owner, or an
+/// administrator for the administrators' namespaces).
+async fn kv_put_primary(State(st): St, axum::Extension(who): Who, Path(ns_id): Path<String>, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let inp: PrimaryInput = body(&bytes)?;
+    let node = primary_node(&st, Some(&inp.node))?.ok_or_else(|| bad("name the node"))?;
+    let kv = kv_store(&st)?;
+    own_namespace(&kv, &who, &ns_id)?;
+    let p = tokio::task::spawn_blocking(move || kv.set_primary(&ns_id, &node))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
+    wake_push(&st);
+    ok(p.view())
+}
+
+async fn kv_rename_namespace(State(st): St, axum::Extension(who): Who, Path(ns_id): Path<String>, bytes: Bytes) -> ApiResult {
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
     let inp: KvNamespaceInput = body(&bytes)?;
     let kv = kv_store(&st)?;
-    let ns = tokio::task::spawn_blocking(move || kv.create_namespace(&inp.title))
+    own_namespace(&kv, &who, &ns_id)?;
+    not_reserved(&st, &ns_id, "KV namespace")?;
+    let ns = tokio::task::spawn_blocking(move || kv.rename_namespace(&ns_id, &inp.title).map(|ns| kv_ns_view(&kv, &ns)))
         .await
         .map_err(|e| bad(e.to_string()))?
         .map_err(bad)?;
     wake_push(&st);
-    ok(json!(ns))
+    ok(ns)
 }
 
-async fn kv_get_namespace(State(st): St, Path(ns_id): Path<String>) -> ApiResult {
-    let kv = kv_store(&st)?;
-    let ns = tokio::task::spawn_blocking(move || kv.get_namespace(&ns_id))
-        .await
-        .map_err(|e| bad(e.to_string()))?
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, 1001, "KV namespace not found".into()))?;
-    ok(json!(ns))
-}
-
-async fn kv_rename_namespace(State(st): St, Path(ns_id): Path<String>, bytes: Bytes) -> ApiResult {
+async fn kv_delete_namespace(State(st): St, axum::Extension(who): Who, Path(ns_id): Path<String>) -> ApiResult {
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
-    let inp: KvNamespaceInput = body(&bytes)?;
-    not_reserved(&st, &ns_id, "KV namespace")?;
     let kv = kv_store(&st)?;
-    let ns = tokio::task::spawn_blocking(move || kv.rename_namespace(&ns_id, &inp.title))
-        .await
-        .map_err(|e| bad(e.to_string()))?
-        .map_err(bad)?;
-    wake_push(&st);
-    ok(json!(ns))
-}
-
-async fn kv_delete_namespace(State(st): St, Path(ns_id): Path<String>) -> ApiResult {
-    if st.role.is_accelerate() {
-        return Err(StoreError::ReadOnly.into());
-    }
+    own_namespace(&kv, &who, &ns_id)?;
     not_reserved(&st, &ns_id, "KV namespace")?;
-    let kv = kv_store(&st)?;
     let id = ns_id.clone();
     tokio::task::spawn_blocking(move || kv.delete_namespace(&id))
         .await
@@ -3671,8 +4336,9 @@ async fn kv_delete_namespace(State(st): St, Path(ns_id): Path<String>) -> ApiRes
     ok(json!({ "id": ns_id }))
 }
 
-async fn kv_list_keys(State(st): St, Path(ns_id): Path<String>, Query(q): Params) -> ApiResult {
+async fn kv_list_keys(State(st): St, axum::Extension(who): Who, Path(ns_id): Path<String>, Query(q): Params) -> ApiResult {
     let kv = kv_store(&st)?;
+    own_namespace(&kv, &who, &ns_id)?;
     let prefix = q.get("prefix").cloned();
     let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok());
     let cursor = q.get("cursor").cloned();
@@ -3690,10 +4356,12 @@ async fn kv_get_value(
     Extension(who): Extension<Principal>,
     Path((ns_id, key)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
+    let kv = kv_store(&st)?;
+    own_namespace(&kv, &who, &ns_id)?;
+    // values are what a viewer never sees, as a Worker's vars
     if who.role == Role::Viewer {
         return Err(ApiError(StatusCode::FORBIDDEN, 2010, "your role does not allow this".into()));
     }
-    let kv = kv_store(&st)?;
     let got = tokio::task::spawn_blocking(move || kv.get_with_metadata(&ns_id, &key))
         .await
         .map_err(|e| bad(e.to_string()))?
@@ -3706,6 +4374,7 @@ async fn kv_get_value(
 
 async fn kv_put_value(
     State(st): St,
+    axum::Extension(who): Who,
     Path((ns_id, key)): Path<(String, String)>,
     Query(q): Params,
     bytes: Bytes,
@@ -3720,6 +4389,7 @@ async fn kv_put_value(
         None => None,
     };
     let kv = kv_store(&st)?;
+    own_namespace(&kv, &who, &ns_id)?;
     tokio::task::spawn_blocking(move || kv.put(&ns_id, &key, &bytes, expiration, expiration_ttl, metadata))
         .await
         .map_err(|e| bad(e.to_string()))?
@@ -3728,11 +4398,12 @@ async fn kv_put_value(
     ok(json!({ "saved": true }))
 }
 
-async fn kv_delete_value(State(st): St, Path((ns_id, key)): Path<(String, String)>) -> ApiResult {
+async fn kv_delete_value(State(st): St, axum::Extension(who): Who, Path((ns_id, key)): Path<(String, String)>) -> ApiResult {
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
     let kv = kv_store(&st)?;
+    own_namespace(&kv, &who, &ns_id)?;
     tokio::task::spawn_blocking(move || kv.delete(&ns_id, &key))
         .await
         .map_err(|e| bad(e.to_string()))?
@@ -3743,48 +4414,85 @@ async fn kv_delete_value(State(st): St, Path((ns_id, key)): Path<(String, String
 
 // ------------------------------------------------------------------ d1 ----
 
-async fn d1_list_databases(State(st): St) -> ApiResult {
+async fn d1_list_databases(State(st): St, axum::Extension(who): Who) -> ApiResult {
     let d1 = d1_store(&st)?;
-    let list = tokio::task::spawn_blocking(move || d1.list_databases())
-        .await
-        .map_err(|e| bad(e.to_string()))?;
+    let reach = Reach::of(&who);
+    let list: Vec<_> = tokio::task::spawn_blocking(move || {
+        d1.list_databases().iter().filter(|db| reach.sees(db.owner.as_deref())).map(|db| d1_db_view(&d1, db)).collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?;
     ok(json!(list))
 }
 
 #[derive(Deserialize)]
 struct D1CreateInput {
     name: String,
+    /// The node that takes this database's writes (by default the node
+    /// that makes it). Cloudflare's `primary_location_hint` is a region;
+    /// here a node's name is taken under either name.
+    #[serde(default, alias = "primary_location_hint")]
+    primary: Option<String>,
 }
 
-async fn d1_create_database(State(st): St, bytes: Bytes) -> ApiResult {
+async fn d1_create_database(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> ApiResult {
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
     let inp: D1CreateInput = body(&bytes)?;
+    let owner = actor(&who)?;
+    let primary = primary_node(&st, inp.primary.as_deref())?;
     let d1 = d1_store(&st)?;
-    let db = tokio::task::spawn_blocking(move || d1.create_database(&inp.name))
+    let db = tokio::task::spawn_blocking(move || d1.create_database_on(&inp.name, owner, primary.as_deref()).map(|db| d1_db_view(&d1, &db)))
         .await
         .map_err(|e| bad(e.to_string()))?
         .map_err(bad)?;
     wake_push(&st);
-    ok(json!(db))
+    ok(db)
 }
 
-async fn d1_get_database(State(st): St, Path(db_id): Path<String>) -> ApiResult {
+async fn d1_get_database(State(st): St, axum::Extension(who): Who, Path(db_id): Path<String>) -> ApiResult {
     let d1 = d1_store(&st)?;
-    let db = tokio::task::spawn_blocking(move || d1.get_database(&db_id))
+    let db = tokio::task::spawn_blocking(move || own_database(&d1, &who, &db_id).map(|db| d1_db_view(&d1, &db)))
         .await
-        .map_err(|e| bad(e.to_string()))?
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, 1002, "D1 database not found".into()))?;
-    ok(json!(db))
+        .map_err(|e| bad(e.to_string()))??;
+    ok(db)
 }
 
-async fn d1_delete_database(State(st): St, Path(db_id): Path<String>) -> ApiResult {
+/// `GET /d1/database/{id}/primary`: where the database's writes run.
+async fn d1_get_primary(State(st): St, axum::Extension(who): Who, Path(db_id): Path<String>) -> ApiResult {
+    let d1 = d1_store(&st)?;
+    own_database(&d1, &who, &db_id)?;
+    ok(d1.placement(&db_id).map(|p| p.view()).unwrap_or(Value::Null))
+}
+
+/// `PUT /d1/database/{id}/primary` `{"node", "force"}`: move the
+/// database's primary (the database's owner, or an administrator for the
+/// administrators' databases). Without `force` the current primary hands
+/// over (and must be reachable); with it, `node` takes over as it is.
+async fn d1_put_primary(State(st): St, axum::Extension(who): Who, Path(db_id): Path<String>, bytes: Bytes) -> ApiResult {
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
-    not_reserved(&st, &db_id, "D1 database")?;
+    let inp: PrimaryInput = body(&bytes)?;
+    let node = primary_node(&st, Some(&inp.node))?.ok_or_else(|| bad("name the node"))?;
     let d1 = d1_store(&st)?;
+    own_database(&d1, &who, &db_id)?;
+    let p = tokio::task::spawn_blocking(move || d1.move_primary(&db_id, &node, inp.force))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
+    wake_push(&st);
+    ok(p.view())
+}
+
+async fn d1_delete_database(State(st): St, axum::Extension(who): Who, Path(db_id): Path<String>) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let d1 = d1_store(&st)?;
+    own_database(&d1, &who, &db_id)?;
+    not_reserved(&st, &db_id, "D1 database")?;
     let id = db_id.clone();
     tokio::task::spawn_blocking(move || d1.delete_database(&id))
         .await
@@ -3801,7 +4509,7 @@ struct D1QueryBody {
     params: Vec<Value>,
 }
 
-async fn d1_query(State(st): St, Path(db_id): Path<String>, bytes: Bytes) -> ApiResult {
+async fn d1_query(State(st): St, axum::Extension(who): Who, Path(db_id): Path<String>, bytes: Bytes) -> ApiResult {
     let req: D1QueryBody = body(&bytes)?;
     let params = req
         .params
@@ -3810,6 +4518,7 @@ async fn d1_query(State(st): St, Path(db_id): Path<String>, bytes: Bytes) -> Api
         .collect::<Result<Vec<_>, _>>()
         .map_err(bad)?;
     let d1 = d1_store(&st)?;
+    own_database(&d1, &who, &db_id)?;
     let res = tokio::task::spawn_blocking(move || d1.query(&db_id, &req.sql, params, false, false, None))
         .await
         .map_err(|e| bad(e.to_string()))?
@@ -3820,7 +4529,7 @@ async fn d1_query(State(st): St, Path(db_id): Path<String>, bytes: Bytes) -> Api
     ok(json!([res]))
 }
 
-async fn d1_raw(State(st): St, Path(db_id): Path<String>, bytes: Bytes) -> ApiResult {
+async fn d1_raw(State(st): St, axum::Extension(who): Who, Path(db_id): Path<String>, bytes: Bytes) -> ApiResult {
     let req: D1QueryBody = body(&bytes)?;
     let params = req
         .params
@@ -3829,6 +4538,7 @@ async fn d1_raw(State(st): St, Path(db_id): Path<String>, bytes: Bytes) -> ApiRe
         .collect::<Result<Vec<_>, _>>()
         .map_err(bad)?;
     let d1 = d1_store(&st)?;
+    own_database(&d1, &who, &db_id)?;
     let res = tokio::task::spawn_blocking(move || d1.query(&db_id, &req.sql, params, true, true, None))
         .await
         .map_err(|e| bad(e.to_string()))?
@@ -3912,6 +4622,18 @@ async fn system(State(st): St) -> ApiResult {
     }))
 }
 
+/// The configuration version an accelerate node with a credential reports,
+/// as the version of the whole configuration it stands for: its copy lacks
+/// what it is not sent (crate::withheld), so its own version is another.
+async fn as_full_version(st: &ApiState, theirs: &str) -> String {
+    let (full, withheld) = st.store.withheld_version_async().await;
+    if !theirs.is_empty() && theirs == withheld {
+        full
+    } else {
+        theirs.to_string()
+    }
+}
+
 fn record_peer_query(st: &ApiState, q: &HashMap<String, String>) {
     if let (Some(node), Some(theirs)) = (q.get("node").filter(|n| !n.is_empty()), q.get("version")) {
         st.fleet.seen(node, theirs, q.get("build").map(String::as_str).unwrap_or(""));
@@ -3935,12 +4657,27 @@ fn record_peer_query(st: &ApiState, q: &HashMap<String, String>) {
 
 /// `GET /replication/whoami`: the address this request came from, as this
 /// node sees it. Nodes behind NAT learn their public addresses so (see
-/// crate::detect); only for the fleet token.
+/// crate::detect); only for the fleet token and accelerate credentials.
 async fn replication_whoami(axum::Extension(who): Who, axum::Extension(from): Caller) -> ApiResult {
-    if who.via != Via::System {
+    if !matches!(who.via, Via::System | Via::Accelerate) {
         return Err(ApiError(StatusCode::FORBIDDEN, 9109, "only the fleet's token may ask this".into()));
     }
     ok(json!({ "ip": from.ip.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical()) }))
+}
+
+/// The fleet's security settings (crate::fleetkey::FleetSecurity).
+async fn get_fleet_security(State(st): St) -> ApiResult {
+    ok(st.store.fleet_security().view())
+}
+
+/// Change them: the fields given.
+async fn put_fleet_security(State(st): St, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let patch: Value = body(&bytes)?;
+    let next = st.store.set_fleet_security_async(move |cur| cur.patched(&patch).map_err(StoreError::Invalid)).await?;
+    ok(next.view())
 }
 
 /// Legacy state endpoint (compat for older tools/replicas).
@@ -3965,10 +4702,36 @@ fn caller_is_accelerate(headers: &axum::http::HeaderMap, role_hint: Option<&str>
         || role_hint.is_some_and(|s| s.eq_ignore_ascii_case("accelerate"))
 }
 
+/// What an accelerate credential is refused when it speaks for another node.
+fn not_its_node(node: &str) -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, 9109, format!("this credential is the accelerate node {node}'s: it speaks for no other node"))
+}
+
+/// What peers sync of the replicated storage besides the configuration and
+/// the accounts, for an accelerate credential: what an accelerate node serves.
+const ACCELERATE_DOMAINS: [&str; 2] = ["kv", "d1"];
+
 /// Incremental (or epoch-mismatch full-resync) peer sync pull endpoint.
-async fn replication_sync(State(st): St, headers: axum::http::HeaderMap, Query(q): Params) -> ApiResult {
+///
+/// An accelerate credential (crate::fleetkey) is its node: `node=` is that
+/// name or left out, the role recorded is `accelerate`, and the accounts
+/// are never sent. A caller with the fleet's token that says it is an
+/// accelerate node (`x-fucf-node-role` or `role=`, what nodes before the
+/// credential send) gets no accounts either, which takes nothing from it.
+async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axum::http::HeaderMap, Query(mut q): Params) -> ApiResult {
+    let bound = who.accelerate_node().map(str::to_string);
+    if let Some(node) = &bound {
+        if q.get("node").is_some_and(|n| !n.is_empty() && !n.eq_ignore_ascii_case(node)) {
+            return Err(not_its_node(node));
+        }
+        q.insert("node".into(), node.clone());
+        q.insert("role".into(), "accelerate".into());
+        if let Some(theirs) = q.get("version").cloned() {
+            q.insert("version".into(), as_full_version(&st, &theirs).await);
+        }
+    }
     record_peer_query(&st, &q);
-    let is_accel_caller = caller_is_accelerate(&headers, q.get("role").map(|s| s.as_str()));
+    let is_accel_caller = bound.is_some() || caller_is_accelerate(&headers, q.get("role").map(|s| s.as_str()));
     let (release, commands) = match q.get("node").filter(|n| !n.is_empty()) {
         Some(node) if !st.role.is_accelerate() => (st.releases.directive(node), st.fleet.take_commands(node)),
         _ => (Value::Null, Vec::new()),
@@ -3979,7 +4742,10 @@ async fn replication_sync(State(st): St, headers: axum::http::HeaderMap, Query(q
     let cfg_cur_ep = st.store.epoch();
     let need_cfg = st.store.current_rev() > since_cfg
         || ep_cfg.as_deref() != Some(cfg_cur_ep.as_str());
-    let config_delta = if need_cfg {
+    let config_delta = if need_cfg && bound.is_some() {
+        // the configuration less what such a node is not sent (crate::withheld)
+        Some(st.store.export_withheld_since_async(since_cfg, ep_cfg.as_deref()).await.map_err(bad)?)
+    } else if need_cfg {
         Some(st.store.export_since_async(since_cfg, ep_cfg.as_deref()).await.map_err(bad)?)
     } else {
         None
@@ -4004,18 +4770,27 @@ async fn replication_sync(State(st): St, headers: axum::http::HeaderMap, Query(q
     };
 
     let mut domains_out: Vec<crate::sync::DomainDelta> = Vec::new();
+    let (withheld_kv, withheld_d1) = if bound.is_some() { st.store.withheld_storage() } else { Default::default() };
     if let Some(dom_json) = q.get("domains") {
         if let Ok(cursors) = serde_json::from_str::<HashMap<String, (String, u64)>>(dom_json) {
             for p in st.synced() {
                 if p.passive() && !cursors.contains_key(p.domain()) {
                     continue;
                 }
+                if bound.is_some() && !ACCELERATE_DOMAINS.contains(&p.domain()) {
+                    continue;
+                }
                 let (ep, since) = cursors.get(p.domain()).map(|(e, r)| (Some(e.clone()), *r)).unwrap_or((None, 0));
                 if p.current_rev() > since || ep.as_deref() != Some(p.epoch().as_str()) {
-                    let delta = tokio::task::spawn_blocking(move || p.export_since(since, ep.as_deref()))
+                    let mut delta = tokio::task::spawn_blocking(move || p.export_since(since, ep.as_deref()))
                         .await
                         .map_err(|e| bad(e.to_string()))?
                         .map_err(bad)?;
+                    match delta.domain.as_str() {
+                        "kv" => crate::withheld::storage_delta(&mut delta, &withheld_kv),
+                        "d1" => crate::withheld::storage_delta(&mut delta, &withheld_d1),
+                        _ => {}
+                    }
                     domains_out.push(delta);
                 }
             }
@@ -4092,12 +4867,20 @@ struct SyncPushBody {
 }
 
 /// Peer push-notify & telemetry absorption endpoint.
-async fn replication_sync_push(State(st): St, headers: axum::http::HeaderMap, bytes: Bytes) -> ApiResult {
+async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers: axum::http::HeaderMap, bytes: Bytes) -> ApiResult {
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
-    let req: SyncPushBody = body(&bytes)?;
-    if caller_is_accelerate(&headers, Some(req.role.as_str()))
+    let mut req: SyncPushBody = body(&bytes)?;
+    let bound = who.accelerate_node();
+    if let Some(node) = bound {
+        if !req.node.trim().is_empty() && !req.node.trim().eq_ignore_ascii_case(node) {
+            return Err(not_its_node(node));
+        }
+        (req.node, req.role) = (node.to_string(), "accelerate".into());
+        req.version = as_full_version(&st, &req.version).await;
+    }
+    if (bound.is_some() || caller_is_accelerate(&headers, Some(req.role.as_str())))
         && (req.config.is_some() || req.accounts.is_some() || !req.domains.is_empty())
     {
         return Err(ApiError(
@@ -4278,6 +5061,55 @@ async fn replication_report(State(st): St, bytes: Bytes) -> ApiResult {
         true,
     );
     ok(json!({ "accepted": fresh, "version": st.store.version() }))
+}
+
+/// `POST /replication/storage`: a request for this node as the primary of
+/// a KV namespace or D1 database, or as the leader that makes them
+/// (crate::sync::storage). Always 200 with `{"ok"}` or `{"err", "kind"}`
+/// in `result`, so that an older build's 404 tells it apart.
+///
+/// Only for the fleet: its token, or an accelerate node's credential. An
+/// accelerate node (by its credential, or saying so with the token) only
+/// sends on its Workers' writes and reads copies, and never of the storage
+/// it is not sent (crate::withheld::storage).
+async fn replication_storage(State(st): St, axum::Extension(who): Who, headers: axum::http::HeaderMap, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    if !matches!(who.via, Via::System | Via::Accelerate) {
+        return Err(ApiError(StatusCode::FORBIDDEN, 9109, "only the fleet's nodes send storage requests".into()));
+    }
+    let req: Value = body(&bytes)?;
+    if who.via == Via::Accelerate || caller_is_accelerate(&headers, None) {
+        // an accelerate node sends on its Workers' writes, and reads copies
+        let (store, op) = (req["store"].as_str(), req["op"].as_str());
+        let id = match (store, op) {
+            (Some("kv"), Some("put" | "delete")) => req["ns_id"].as_str(),
+            (Some("d1"), Some("run" | "snapshot")) => req["db_id"].as_str(),
+            _ => return Err(ApiError(StatusCode::FORBIDDEN, 2010, "accelerate nodes only send writes on".into())),
+        };
+        let (kv_ids, d1_ids) = st.store.withheld_storage();
+        let withheld = if store == Some("kv") { kv_ids } else { d1_ids };
+        let id = id.unwrap_or_default();
+        // a write (or a read at the primary) only for a namespace or
+        // database bound to a Worker that accelerate nodes run
+        let bound = op == Some("snapshot")
+            || st.store.with_data(|d| {
+                d.workers.iter().filter(|w| !crate::withheld::worker_needs_full_node(w)).any(|w| {
+                    let ids = if store == Some("kv") { &w.kv_bindings } else { &w.d1_bindings };
+                    ids.values().any(|v| v == id)
+                })
+            });
+        if id.is_empty() || withheld.iter().any(|w| w == id) || !bound {
+            return Err(ApiError(StatusCode::FORBIDDEN, 2010, "accelerate nodes do not reach this storage".into()));
+        }
+    }
+    let (kv, d1) = (kv_store(&st)?, d1_store(&st)?);
+    let answer = tokio::task::spawn_blocking(move || crate::sync::storage::serve(&kv, &d1, &req))
+        .await
+        .map_err(|e| bad(e.to_string()))?;
+    wake_push(&st);
+    ok(answer)
 }
 
 /// Nodes with their health as probed from this node and what each peer last reported.
@@ -4718,8 +5550,63 @@ async fn delete_proxy_rule(State(st): St, Path(id): Path<String>) -> ApiResult {
     ok(json!({ "id": id }))
 }
 
-async fn create_node(State(st): St, bytes: Bytes) -> ApiResult {
-    ok(serde_json::to_value(st.store.save_node_async(None, body(&bytes)?).await?).unwrap_or_default())
+async fn create_node(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> ApiResult {
+    let mut node: Value = body(&bytes)?;
+    if let Some(me) = who.accelerate_node() {
+        accelerate_registers(&st, me, &mut node)?;
+    }
+    ok(serde_json::to_value(st.store.save_node_async(None, node).await?).unwrap_or_default())
+}
+
+/// What an accelerate node adds of itself with `--auto-register`
+/// (crate::detect::register): its own record, new, as an accelerate node
+/// waiting for the probes, with what it detected and nothing an
+/// administrator sets.
+fn accelerate_registers(st: &ApiState, me: &str, node: &mut Value) -> Result<(), ApiError> {
+    const MAY: [&str; 10] = ["name", "dc", "enabled", "auto_registered", "awaiting_probe", "ipv4", "ipv6", "colo", "continents", "role"];
+    let refused = |why: &str| ApiError(StatusCode::FORBIDDEN, 9109, format!("an accelerate credential {why}"));
+    let obj = node.as_object_mut().ok_or_else(|| bad("the body must be a JSON object"))?;
+    if let Some(key) = obj.keys().find(|k| !MAY.contains(&k.as_str())) {
+        return Err(refused(&format!("does not set '{key}' of a node")));
+    }
+    if !obj.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(me)) {
+        return Err(not_its_node(me));
+    }
+    if obj.get("role").is_some_and(|r| r != "accelerate") {
+        return Err(refused("adds only an accelerate node"));
+    }
+    if obj.get("auto_registered") != Some(&json!(true)) || obj.get("awaiting_probe") != Some(&json!(true)) {
+        return Err(refused("adds only a node that registered itself and waits for the probes"));
+    }
+    if st.store.list_nodes().iter().any(|n| n.name.eq_ignore_ascii_case(me)) {
+        return Err(refused("adds its node once: fill in its empty fields instead"));
+    }
+    obj.insert("name".into(), json!(me));
+    obj.insert("role".into(), json!("accelerate"));
+    Ok(())
+}
+
+/// What an accelerate node fills in of its own record: colo and, on a
+/// record it made itself, its addresses, where they are empty.
+fn accelerate_fills(st: &ApiState, me: &str, id: &str, patch: &Value) -> Result<(), ApiError> {
+    let refused = |why: String| ApiError(StatusCode::FORBIDDEN, 9109, format!("an accelerate credential {why}"));
+    let node = st.store.list_nodes().into_iter().find(|n| n.id == id).ok_or(StoreError::NotFound)?;
+    if !node.name.eq_ignore_ascii_case(me) {
+        return Err(not_its_node(me));
+    }
+    let obj = patch.as_object().ok_or_else(|| bad("the body must be a JSON object"))?;
+    for key in obj.keys() {
+        let empty = match key.as_str() {
+            "colo" => node.colo.is_none(),
+            "ipv4" => node.auto_registered && node.ipv4.is_none(),
+            "ipv6" => node.auto_registered && node.ipv6.is_none(),
+            _ => return Err(refused(format!("does not set '{key}' of a node"))),
+        };
+        if !empty {
+            return Err(refused(format!("fills in '{key}' only while it is empty")));
+        }
+    }
+    Ok(())
 }
 
 async fn get_node(State(st): St, Path(id): Path<String>) -> ApiResult {
@@ -4727,8 +5614,12 @@ async fn get_node(State(st): St, Path(id): Path<String>) -> ApiResult {
     ok(serde_json::to_value(node).unwrap_or_default())
 }
 
-async fn update_node(State(st): St, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
-    ok(serde_json::to_value(st.store.save_node_async(Some(&id), body(&bytes)?).await?).unwrap_or_default())
+async fn update_node(State(st): St, axum::Extension(who): Who, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
+    let patch: Value = body(&bytes)?;
+    if let Some(me) = who.accelerate_node() {
+        accelerate_fills(&st, me, &id, &patch)?;
+    }
+    ok(serde_json::to_value(st.store.save_node_async(Some(&id), patch).await?).unwrap_or_default())
 }
 
 async fn delete_node(State(st): St, Path(id): Path<String>) -> ApiResult {
@@ -4879,6 +5770,10 @@ pub(crate) mod tests {
         } else {
             crate::workers::db::D1Store::open(dir.join("d1"), store.clock(), "au".into()).unwrap()
         };
+        let limits_of = store.clone();
+        kv.set_limits(move || limits_of.worker_limits());
+        let limits_of = store.clone();
+        d1.set_limits(move || limits_of.worker_limits());
         let _ = edge_val.kv.set(kv);
         let _ = edge_val.d1.set(d1);
         let edge = Arc::new(edge_val);
@@ -5657,7 +6552,7 @@ pub(crate) mod tests {
                         let body = r#"{"access_token":"tok123","token_type":"Bearer"}"#;
                         format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
                     } else if req_str.starts_with("GET /userinfo") {
-                        let body = r#"{"sub":"u1","email":"sso@example.com"}"#;
+                        let body = r#"{"sub":"u1","email":"sso@example.com","email_verified":true}"#;
                         format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
                     } else {
                         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
@@ -5843,7 +6738,7 @@ pub(crate) mod tests {
             } else if line.starts_with("POST /token") {
                 (200, r#"{"access_token":"test-access","token_type":"Bearer"}"#.into())
             } else if line.starts_with("GET /userinfo") {
-                (200, r#"{"sub":"u1","email":"retry@example.com"}"#.into())
+                (200, r#"{"sub":"u1","email":"retry@example.com","email_verified":true}"#.into())
             } else {
                 (404, "{}".into())
             }
@@ -6047,6 +6942,229 @@ pub(crate) mod tests {
         ).await;
         assert_eq!(sc, StatusCode::FORBIDDEN);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An accelerate node started with its credential (crate::fleetkey), not
+    /// the fleet's token: it syncs as the one node the credential names and
+    /// reaches nothing else of the API, whatever role it says it has.
+    #[tokio::test]
+    async fn an_accelerate_credential_syncs_as_its_own_node_and_reaches_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-acc-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        st.store.create_zone("example.com").unwrap();
+        let mut app = router(st.clone());
+        let cred = crate::fleetkey::issue("test-token", "tyo1").unwrap();
+        let bearer = format!("Bearer {cred}");
+        let get = |uri: &str| (uri.to_string(), vec![("authorization", bearer.as_str())]);
+
+        // its sync: the configuration, never the accounts, even when it says it is a peer
+        let (uri, h) = get("/client/v4/replication/sync?since=0&since_accounts=0&node=tyo1&role=peer&version=x&domains=%7B%7D");
+        let (sc, _, b) = call_raw(&mut app, "GET", &uri, h, vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert!(v["result"]["accounts"].is_null(), "no accounts for an accelerate credential");
+        assert!(!v["result"]["config"].is_null(), "the configuration it serves");
+        let domains: Vec<&str> = v["result"]["domains"].as_array().unwrap().iter().filter_map(|d| d["domain"].as_str()).collect();
+        assert!(!domains.contains(&"reports"), "{domains:?}");
+        assert_eq!(st.fleet.role("tyo1"), "accelerate", "recorded as what the credential says, not as it claims");
+        // without a name it is its own; another name is refused
+        let (uri, h) = get("/client/v4/replication/sync?since=0&since_accounts=0");
+        assert_eq!(call_raw(&mut app, "GET", &uri, h, vec![]).await.0, StatusCode::OK);
+        let (uri, h) = get("/client/v4/replication/sync?since=0&since_accounts=0&node=au&version=x");
+        assert_eq!(call_raw(&mut app, "GET", &uri, h, vec![]).await.0, StatusCode::FORBIDDEN, "another node's directives are not its");
+        // what an accelerate node asks besides: its address, a release's binary (none here)
+        let (uri, h) = get("/client/v4/replication/whoami");
+        assert_eq!(call_raw(&mut app, "GET", &uri, h, vec![]).await.0, StatusCode::OK);
+        let (uri, h) = get(&format!("/client/v4/releases/{}/binary", "0".repeat(64)));
+        assert_eq!(call_raw(&mut app, "GET", &uri, h, vec![]).await.0, StatusCode::NOT_FOUND);
+        // nothing of the rest of the API
+        for uri in ["/client/v4/zones", "/client/v4/users", "/client/v4/backup", "/client/v4/system", "/client/v4/nodes", "/client/v4/replication/state", "/client/v4/fleet/security"] {
+            let (uri, h) = get(uri);
+            let (sc, _, b) = call_raw(&mut app, "GET", &uri, h, vec![]).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{uri}: {}", String::from_utf8_lossy(&b));
+        }
+        let mut h = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
+        let (sc, _, _) = call_raw(&mut app, "POST", "/client/v4/zones", h.clone(), br#"{"name":"evil.example"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+        // it pushes no state, and its reports are its own
+        let push = serde_json::to_vec(&json!({ "node": "tyo1", "role": "peer", "config": st.store.export_since_async(0, None).await.unwrap() })).unwrap();
+        assert_eq!(call_raw(&mut app, "POST", "/client/v4/replication/sync", h.clone(), push).await.0, StatusCode::FORBIDDEN);
+        let push = serde_json::to_vec(&json!({ "node": "au", "role": "accelerate", "telemetry": { "boot": "b", "seq": 0 } })).unwrap();
+        assert_eq!(call_raw(&mut app, "POST", "/client/v4/replication/sync", h.clone(), push).await.0, StatusCode::FORBIDDEN, "not as another node");
+        let push = serde_json::to_vec(&json!({ "node": "tyo1", "role": "peer", "telemetry": { "boot": "b", "seq": 0 } })).unwrap();
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/replication/sync", h.clone(), push).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(st.fleet.role("tyo1"), "accelerate");
+        // a credential the fleet's token did not make, or made for another name, opens nothing
+        let forged = crate::fleetkey::issue("another-fleet", "tyo1").unwrap();
+        let renamed = cred.replacen("tyo1", "tyo2", 1);
+        for c in [forged, renamed] {
+            let auth = format!("Bearer {c}");
+            let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/replication/sync?since=0", vec![("authorization", auth.as_str())], vec![]).await;
+            assert_eq!(sc, StatusCode::UNAUTHORIZED);
+        }
+        // the fleet's token can revoke it
+        h[0] = ("authorization", "Bearer test-token");
+        let (sc, _, b) = call_raw(&mut app, "PUT", "/client/v4/fleet/security", h.clone(), br#"{"revoked_accelerate":["tyo1"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let (uri, h2) = get("/client/v4/replication/sync?since=0&since_accounts=0");
+        assert_eq!(call_raw(&mut app, "GET", &uri, h2, vec![]).await.0, StatusCode::UNAUTHORIZED, "revoked");
+        let other = format!("Bearer {}", crate::fleetkey::issue("test-token", "tyo2").unwrap());
+        let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/replication/sync?since=0", vec![("authorization", other.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "the other nodes' credentials still work");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What a peer sends an accelerate node started with its credential has
+    /// none of the configuration's secrets (crate::withheld); one that still
+    /// holds the fleet's token (not upgraded yet) gets them all, as before.
+    /// The credential node's version, of its copy less the secrets, counts
+    /// as the peer's own.
+    #[tokio::test]
+    async fn an_accelerate_credential_is_sent_no_secret_and_counts_as_in_sync() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-withheld-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let zone = st.store.create_zone("example.com").unwrap().id;
+        st.store.put_worker("w", Some("export default { fetch() { return new Response('x'); } }".into()), Some([("API_TOKEN".to_string(), "test-only-secret-var".to_string())].into())).unwrap();
+        st.store
+            .save_item::<crate::items::TransformRule>(&zone, None, json!({ "expression": "", "set_request_headers": { "x-origin-auth": "test-only-secret-header" } }), true)
+            .unwrap();
+        let settings = crate::edge::access::keys::AccessSettings { issuer: "https://idp.example.com".into(), client_id: "fucf".into(), client_secret: "test-only-secret-access".into(), ..Default::default() };
+        st.store.set_access_settings_async(move |_| Ok(settings)).await.unwrap();
+        let mut app = router(st.clone());
+        let sync = |auth: String, node: &str, version: &str| (format!("/client/v4/replication/sync?since=0&since_accounts=0&node={node}&role=accelerate&version={version}&domains=%7B%7D"), auth);
+
+        // with its credential: nothing secret, private signing keys included
+        let cred = format!("Bearer {}", crate::fleetkey::issue("test-token", "tyo1").unwrap());
+        let (uri, auth) = sync(cred.clone(), "tyo1", "x");
+        let (sc, _, b) = call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let text = String::from_utf8_lossy(&b).into_owned();
+        assert!(!text.contains("test-only-secret"), "{text}");
+        assert!(!text.contains("pkcs8\":\"M"), "no private Access key: {text}");
+        assert!(text.contains("x-origin-auth") && text.contains("API_TOKEN"), "the rest is there: {text}");
+        // with the fleet's token (an accelerate node not upgraded yet): all of it, as before
+        let (uri, auth) = sync("Bearer test-token".into(), "old1", "x");
+        let (sc, _, b) = call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let text = String::from_utf8_lossy(&b).into_owned();
+        assert!(text.contains("test-only-secret-var") && text.contains("test-only-secret-header") && text.contains("test-only-secret-access"));
+        assert!(text.contains("pkcs8\":\"M"), "the private Access key: {text}");
+
+        // what the credential node runs counts as in step with this node; anything else does not
+        let (full, withheld) = st.store.withheld_version_async().await;
+        assert_ne!(full, withheld);
+        assert_eq!(full, st.store.version());
+        let (uri, auth) = sync(cred.clone(), "tyo1", &withheld);
+        assert_eq!(call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await.0, StatusCode::OK);
+        assert_eq!(st.fleet.status("tyo1", &full).unwrap()["in_sync"], true);
+        let (uri, auth) = sync(cred.clone(), "tyo1", "0123456789abcdef01234567");
+        assert_eq!(call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await.0, StatusCode::OK);
+        assert_eq!(st.fleet.status("tyo1", &full).unwrap()["in_sync"], false);
+        // the token's node is not translated: its copy is the full one
+        let (uri, auth) = sync("Bearer test-token".into(), "old1", &withheld);
+        assert_eq!(call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await.0, StatusCode::OK);
+        assert_eq!(st.fleet.status("old1", &full).unwrap()["in_sync"], false);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `POST /replication/storage` is the fleet's: an administrator signed in
+    /// to the panel is refused; an accelerate credential sends on only puts,
+    /// deletes and queries of storage bound to a Worker accelerate nodes run
+    /// (never the auth service's, never making or moving anything), and
+    /// copies; the fleet's token does the rest.
+    #[tokio::test]
+    async fn storage_requests_are_the_fleets_and_an_accelerate_credential_only_sends_its_workers_writes() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-storage-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let admin = match st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let kv = st.edge.kv.get().unwrap().clone();
+        let (bound, loose) = (kv.create_namespace("bound").unwrap(), kv.create_namespace("loose").unwrap());
+        st.store.put_worker_async("site", Some("export default { fetch() { return new Response('ok') } }".into()), None).await.unwrap();
+        // a Worker that needs a full node: its storage stays out of reach
+        st.store.put_worker_async("vault", Some("export default { fetch() { return new Response('ok') } }".into()), None).await.unwrap();
+        let secret_ns = kv.create_namespace("vaulted").unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("API_SECRET".to_string(), "x".to_string());
+        st.store.patch_worker_bindings_async("vault", Some(vars), Some(std::collections::BTreeMap::from([("KV".into(), secret_ns.id.clone())])), None, None, None, None).await.unwrap();
+        st.store.patch_worker_bindings_async("site", None, Some(std::collections::BTreeMap::from([("KV".into(), bound.id.clone())])), None, None, None, None).await.unwrap();
+        let mut app = router(st.clone());
+        let cred = format!("Bearer {}", crate::fleetkey::issue("test-token", "tyo1").unwrap());
+        let put = |ns: &str| serde_json::to_vec(&json!({ "store": "kv", "op": "put", "ns_id": ns, "key": "k", "value_b64": "dg==" })).unwrap();
+        async fn send(app: &mut Router, auth: String, body: Vec<u8>) -> (StatusCode, Value) {
+            let h = vec![("authorization", auth.as_str()), ("content-type", "application/json")];
+            let (sc, _, b) = call_raw(app, "POST", "/client/v4/replication/storage", h, body).await;
+            (sc, serde_json::from_slice::<Value>(&b).unwrap_or_default())
+        }
+        // not for a panel session, even an administrator's
+        assert_eq!(send(&mut app, admin.clone(), put(&bound.id)).await.0, StatusCode::FORBIDDEN);
+        // the credential: its Workers' writes
+        let (sc, v) = send(&mut app, cred.clone(), put(&bound.id)).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        assert!(v["result"]["ok"]["sync"].is_object(), "{v}");
+        assert_eq!(kv.get_with_metadata(&bound.id, "k").unwrap().unwrap().0.as_ref(), b"v");
+        // not storage no Worker it runs is bound to, nor a full node's Worker's
+        for ns in [&loose.id, &secret_ns.id] {
+            assert_eq!(send(&mut app, cred.clone(), put(ns)).await.0, StatusCode::FORBIDDEN, "{ns}");
+        }
+        // nothing but writes and copies
+        for body in [
+            json!({ "store": "kv", "op": "create_ns", "title": "mine" }),
+            json!({ "store": "kv", "op": "delete_ns", "ns_id": bound.id }),
+            json!({ "store": "kv", "op": "copy_ns", "from": loose.id, "to": bound.id }),
+            json!({ "store": "d1", "op": "create_db", "name": "mine" }),
+            json!({ "store": "d1", "op": "takeover", "db_id": "x", "force": true }),
+        ] {
+            assert_eq!(send(&mut app, cred.clone(), serde_json::to_vec(&body).unwrap()).await.0, StatusCode::FORBIDDEN, "{body}");
+        }
+        // the fleet's token: everything, here a namespace made for the leader
+        let (sc, v) = send(&mut app, "Bearer test-token".into(), serde_json::to_vec(&json!({ "store": "kv", "op": "create_ns", "title": "made", "owner": "u1" })).unwrap()).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        assert_eq!(v["result"]["ok"]["namespace"]["owner"], "u1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `--auto-register` on an accelerate node with a credential: it may add
+    /// its own record, as an accelerate node, and fill in the empty fields
+    /// of that record only.
+    #[tokio::test]
+    async fn an_accelerate_credential_registers_only_its_own_node() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-acc-reg-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let bearer = format!("Bearer {}", crate::fleetkey::issue("test-token", "tyo1").unwrap());
+        let h = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
+        let other = st.store.save_node(None, json!({ "name": "au", "ipv4": "192.0.2.1" })).unwrap();
+        // not another name, not a peer, nothing an administrator sets
+        for body in [
+            json!({ "name": "tyo2", "enabled": true, "auto_registered": true, "awaiting_probe": true }),
+            json!({ "name": "tyo1", "role": "peer", "auto_registered": true, "awaiting_probe": true }),
+            json!({ "name": "tyo1", "accel_hosts": ["*"], "auto_registered": true, "awaiting_probe": true }),
+            json!({ "name": "tyo1", "auto_registered": true, "awaiting_probe": false }),
+        ] {
+            let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/nodes", h.clone(), serde_json::to_vec(&body).unwrap()).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{body}: {}", String::from_utf8_lossy(&b));
+        }
+        let body = json!({ "name": "tyo1", "dc": 1, "enabled": true, "auto_registered": true, "awaiting_probe": true, "ipv4": "192.0.2.9", "colo": "NRT", "continents": ["AS"], "role": "accelerate" });
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/nodes", h.clone(), serde_json::to_vec(&body).unwrap()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let mine = st.store.list_nodes().into_iter().find(|n| n.name == "tyo1").unwrap();
+        assert_eq!(mine.role, "accelerate");
+        // once there, not again
+        assert_eq!(call_raw(&mut app, "POST", "/client/v4/nodes", h.clone(), serde_json::to_vec(&body).unwrap()).await.0, StatusCode::FORBIDDEN);
+        // its own empty fields; not a field that is set, not another node's
+        let (sc, _, b) = call_raw(&mut app, "PATCH", &format!("/client/v4/nodes/{}", mine.id), h.clone(), br#"{"ipv6":"2001:db8::9"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(call_raw(&mut app, "PATCH", &format!("/client/v4/nodes/{}", mine.id), h.clone(), br#"{"ipv4":"198.51.100.1"}"#.to_vec()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call_raw(&mut app, "PATCH", &format!("/client/v4/nodes/{}", mine.id), h.clone(), br#"{"enabled":false}"#.to_vec()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call_raw(&mut app, "PATCH", &format!("/client/v4/nodes/{}", other.id), h.clone(), br#"{"ipv6":"2001:db8::1"}"#.to_vec()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call_raw(&mut app, "DELETE", &format!("/client/v4/nodes/{}", other.id), h.clone(), vec![]).await.0, StatusCode::FORBIDDEN);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6302,9 +7420,9 @@ pub(crate) mod tests {
         assert_eq!((sc, json_of(&b)["result"].as_array().unwrap().len()), (StatusCode::OK, 1));
         let (sc, _) = ask(&alice, "GET", &format!("{list}/no-such-snippet"), Value::Null).await;
         assert_eq!(sc, StatusCode::NOT_FOUND);
-        // unlike a route to a Worker, which runs the administrators' code with the account's bindings
+        // unlike a route to the administrators' Worker, which is not there for her
         let (sc, _) = ask(&alice, "POST", &format!("/zones/{alice_zone}/workers/routes"), json!({ "pattern": "example.com/*", "script": "w" })).await;
-        assert_eq!(sc, StatusCode::FORBIDDEN);
+        assert_eq!(sc, StatusCode::NOT_FOUND);
 
         // another user: neither the zone nor its snippets are there, under any id
         for (method, path) in [("GET", list.clone()), ("POST", list.clone()), ("GET", format!("{list}/{id}")), ("PATCH", format!("{list}/{id}")), ("DELETE", format!("{list}/{id}"))] {
@@ -6358,6 +7476,97 @@ pub(crate) mod tests {
         assert_eq!(left, ["other"]);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_destination_is_verified_by_the_link_mailed_to_it_and_users_see_only_theirs() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-dest-{}", uuid::Uuid::new_v4().simple()));
+        let (mx, taken) = crate::mail::tests::exchanger().await;
+        let mut inner = Arc::try_unwrap(make_test_state(&dir, crate::sync::NodeRole::Peer)).ok().unwrap();
+        inner.panel_host = Some("panel.example.com".into());
+        inner.mail = Some(Arc::new(crate::mail::Mail::new(inner.store.clone(), b"secret", vec!["mx.example.com".into()], None).unwrap().sending_to(mx)));
+        let st = Arc::new(inner);
+        for (email, role) in [("admin@example.com", Role::Admin), ("alice@example.com", Role::Editor), ("bob@example.com", Role::Editor)] {
+            st.accounts.create_user(email, role, Some("strong-pass-123"), email, &Client::default()).unwrap();
+        }
+        let session = |email: &str| match st.accounts.login(email, "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let admins_zone = st.store.create_zone("example.com").unwrap().id;
+        let alice_zone = st.store.create_zone("alice.example").unwrap().id;
+        give(&st, &alice_zone, "alice@example.com").await;
+        let (alice, bob, admin) = (session("alice@example.com"), session("bob@example.com"), session("admin@example.com"));
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let mut ask = async |bearer: &str, method: &str, path: &str, body: Value| {
+            let body = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
+            let headers = if bearer.is_empty() { vec![] } else { vec![("authorization", bearer), ("content-type", "application/json")] };
+            let (sc, _, b) = call_raw(&mut app, method, path, headers, body).await;
+            (sc, b)
+        };
+        let base = format!("/client/v4/accounts/{}/email/routing/addresses", crate::tokens::account_id());
+
+        // with no key to sign it, no mail goes: the address waits, and the answer says why
+        let (sc, b) = ask(&alice, "POST", &base, json!({ "email": "Alice@Home.example" })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((r["status"].clone(), r["verified"].clone(), r["verification"]["sent"].clone()), (json!("pending"), Value::Null, json!(false)));
+        assert!(r["verification"]["reason"].as_str().unwrap().contains("DKIM"), "{r}");
+        assert!(r.get("token_sha256").is_none() && taken.lock().unwrap().is_empty());
+        let body = json!({ "dkim_selector": "fucf", "dkim_private_key": crate::dkim::test_keys::rsa_2048() });
+        crate::dkim::patch(&st.store, &admins_zone, &body).await.unwrap();
+        // asking again sends it at once (the link that could not go was forgotten)
+        let (sc, b) = ask(&alice, "POST", &base, json!({ "email": "alice@home.example" })).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((sc, r["verification"]["sent"].clone(), r["verification"]["from"].clone()), (StatusCode::OK, json!(true), json!("noreply@example.com")), "{r}");
+        let id = r["id"].as_str().unwrap().to_string();
+        let (_, to, data) = taken.lock().unwrap().pop().unwrap();
+        assert_eq!(to, ["Alice@home.example"]);
+        let link = data.lines().find(|l| l.starts_with("https://panel.example.com/client/v4/email/verify?")).unwrap().to_string();
+        let path = link.strip_prefix("https://panel.example.com").unwrap().to_string();
+        // and not again right away
+        let (_, b) = ask(&alice, "POST", &base, json!({ "email": "alice@home.example" })).await;
+        assert_eq!(json_of(&b)["result"]["verification"]["sent"], json!(false));
+
+        // only the owner sees it; nobody but an administrator sets it verified by saying so
+        let (_, b) = ask(&bob, "GET", &base, Value::Null).await;
+        assert_eq!(json_of(&b)["result"], json!([]));
+        for (method, body) in [("GET", Value::Null), ("DELETE", Value::Null), ("PATCH", json!({ "verified": true }))] {
+            assert_eq!(ask(&bob, method, &format!("{base}/{id}"), body).await.0, StatusCode::NOT_FOUND, "{method}");
+        }
+        assert_eq!(ask(&alice, "PATCH", &format!("{base}/{id}"), json!({ "verified": true })).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask(&alice, "POST", &base, json!({ "email": "x@y.example", "verified": true })).await.0, StatusCode::BAD_REQUEST);
+        assert!(!st.store.is_verified_destination(st.store.get_email_address(&id).unwrap().owner.as_deref(), "alice@home.example"));
+
+        // opening the link only shows a button; pressing it verifies; a wrong secret does nothing
+        let (sc, b) = ask("", "GET", &path, Value::Null).await;
+        let page = String::from_utf8_lossy(&b).to_string();
+        assert!(sc == StatusCode::OK && page.contains("method=\"post\"") && page.contains("Alice@home.example"), "{page}");
+        assert_eq!(st.store.get_email_address(&id).unwrap().verified, None);
+        let wrong = path.rsplit_once("token=").map(|(a, _)| format!("{a}token=wrong")).unwrap();
+        assert_eq!(ask("", "POST", &wrong, Value::Null).await.0, StatusCode::NOT_FOUND);
+        let (sc, b) = ask("", "POST", &path, Value::Null).await;
+        assert!(sc == StatusCode::OK && String::from_utf8_lossy(&b).contains("is verified"));
+        let (_, b) = ask(&alice, "GET", &format!("{base}/{id}"), Value::Null).await;
+        assert_eq!(json_of(&b)["result"]["status"], json!("verified"));
+
+        // a rule to a new destination adds it and sends its link, as Cloudflare does
+        let (sc, b) = ask(&alice, "POST", &format!("/client/v4/zones/{alice_zone}/email/rules"), json!({ "address": "hi", "destinations": ["alice@home.example", "friend@else.example"] })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let pending = json_of(&b)["result"]["destinations_pending"].clone();
+        assert_eq!((pending[0]["email"].clone(), pending[0]["verification"]["sent"].clone(), pending.as_array().unwrap().len()), (json!("friend@else.example"), json!(true), 1));
+        assert_eq!(taken.lock().unwrap().pop().unwrap().1, ["friend@else.example"]);
+        let (_, b) = ask(&alice, "GET", &base, Value::Null).await;
+        assert_eq!(json_of(&b)["result"].as_array().unwrap().len(), 2);
+
+        // an administrator's own: verified by saying so, with no mail; a token for addresses alone
+        let (_, b) = ask(&admin, "POST", &base, json!({ "email": "ops@else.example", "verified": true })).await;
+        assert_eq!((json_of(&b)["result"]["status"].clone(), json_of(&b)["result"]["verification"].clone()), (json!("verified"), Value::Null));
+        assert!(taken.lock().unwrap().is_empty());
+        assert_eq!(crate::tokens::need("/email/routing/addresses/x"), crate::tokens::Need::Account(crate::tokens::Area::EmailAddresses));
+        assert!(!crate::tenancy::admins_only(false, "/email/routing/addresses"));
+        assert_eq!(ask(&alice, "DELETE", &format!("{base}/{id}"), Value::Null).await.0, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -7043,11 +8252,57 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_owner_marks_which_worker_vars_are_secrets_and_names_only_guess_until_then() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-secretvars-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let mut app = router(st.clone());
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/workers/scripts/sv", b"export default { fetch() { return new Response('ok'); } }".to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let settings = "/client/v4/workers/scripts/sv/settings";
+        let secrets = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap()["result"]["secret_vars"].clone();
+        let withheld = |st: &ApiState| {
+            let mut d = st.store.with_data(|d| d.clone());
+            crate::withheld::config(&mut d);
+            let w = d.workers.iter().find(|w| w.name == "sv").unwrap().clone();
+            (w.vars.clone(), crate::withheld::worker_needs_full_node(&w))
+        };
+
+        // nothing marked yet: the names guess, and the script is as older nodes keep it
+        let (sc, b) = call(&mut app, "PATCH", settings, json!({ "vars": { "API_KEY": "test-only-k", "REGION": "test-only-r" } }).to_string().into_bytes()).await;
+        assert_eq!((sc, secrets(&b)), (StatusCode::OK, json!(["API_KEY"])));
+        assert!(st.store.get_worker("sv").unwrap().secret_vars.is_none());
+        let (vars, full) = withheld(&st);
+        assert_eq!((vars["API_KEY"].as_str(), vars["REGION"].as_str(), full), ("", "test-only-r", true));
+
+        // marked: the marks decide, whatever the names say
+        let (sc, b) = call(&mut app, "PATCH", settings, json!({ "secret_vars": ["REGION"] }).to_string().into_bytes()).await;
+        assert_eq!((sc, secrets(&b)), (StatusCode::OK, json!(["REGION"])));
+        let (vars, full) = withheld(&st);
+        assert_eq!((vars["API_KEY"].as_str(), vars["REGION"].as_str(), full), ("test-only-k", "", true));
+        let (sc, b) = call(&mut app, "PATCH", settings, json!({ "secret_vars": [] }).to_string().into_bytes()).await;
+        assert_eq!((sc, secrets(&b)), (StatusCode::OK, json!([])));
+        assert!(!withheld(&st).1, "no secret: the Worker runs on accelerate nodes too");
+
+        // a name that is not a var is refused; a new var is marked as its name says; a var gone loses its mark
+        let (sc, _) = call(&mut app, "PATCH", settings, json!({ "secret_vars": ["NOPE"] }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let (sc, b) = call(&mut app, "PATCH", settings, json!({ "vars": { "API_KEY": "test-only-k", "NEW_TOKEN": "test-only-t" } }).to_string().into_bytes()).await;
+        assert_eq!((sc, secrets(&b)), (StatusCode::OK, json!(["NEW_TOKEN"])));
+        let (sc, b) = call(&mut app, "PATCH", settings, json!({ "vars": { "PLAIN_KEY": "x" }, "secret_vars": [] }).to_string().into_bytes()).await;
+        assert_eq!((sc, secrets(&b)), (StatusCode::OK, json!([])), "both in one change: the marks given win");
+        let (sc, b) = call(&mut app, "GET", settings, vec![]).await;
+        assert_eq!((sc, secrets(&b)), (StatusCode::OK, json!([])));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn viewer_redaction_for_workers_and_kv() {
         let dir = std::env::temp_dir().join(format!("fucf-api-viewer-{}", uuid::Uuid::new_v4().simple()));
         let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
         st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
-        st.accounts.create_user("view@example.com", Role::Viewer, Some("viewer-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let (viewer, _) = st.accounts.create_user("view@example.com", Role::Viewer, Some("viewer-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let viewer_id = viewer["id"].as_str().unwrap().to_string();
         let viewer_tok = match st.accounts.login("view@example.com", "viewer-pass-123", &Client::default()).unwrap() {
             Login::Session(token, _) => token,
             _ => panic!("expected signed in"),
@@ -7074,16 +8329,207 @@ pub(crate) mod tests {
         ).await;
         assert_eq!(sc, StatusCode::OK);
 
-        let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/workers/scripts/secw", vec![("authorization", &auth_hdr)], vec![]).await;
-        assert_eq!(sc, StatusCode::FORBIDDEN);
+        // the administrators' script and namespace are not there for the viewer at all
+        for path in ["/client/v4/workers/scripts/secw".to_string(), "/client/v4/workers/scripts/secw/settings".to_string(), format!("/client/v4/kv/namespaces/{ns_id}/values/tok")] {
+            let (sc, _, _) = call_raw(&mut app, "GET", &path, vec![("authorization", &auth_hdr)], vec![]).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{path}");
+        }
 
-        let (sc, _, _) = call_raw(&mut app, "GET", &format!("/client/v4/kv/namespaces/{ns_id}/values/tok"), vec![("authorization", &auth_hdr)], vec![]).await;
-        assert_eq!(sc, StatusCode::FORBIDDEN);
-
-        let (sc, _, b) = call_raw(&mut app, "GET", "/client/v4/workers/scripts/secw/settings", vec![("authorization", &auth_hdr)], vec![]).await;
+        // their own (from when they could still write): settings with the vars hidden, no source, no values
+        let change = crate::store::WorkerChange {
+            script: Some("export default { fetch() { return new Response('mine'); } }".into()),
+            vars: Some(std::collections::BTreeMap::from([("TOKEN".to_string(), "hidden".to_string())])),
+            ..Default::default()
+        };
+        st.store.change_worker_async(Some(viewer_id.clone()), "vw", change).await.unwrap();
+        let (sc, _, b) = call_raw(&mut app, "GET", "/client/v4/workers/scripts/vw/settings", vec![("authorization", &auth_hdr)], vec![]).await;
         assert_eq!(sc, StatusCode::OK);
-        let settings: Value = serde_json::from_slice(&b).unwrap();
-        assert_eq!(settings["result"]["vars"]["API_KEY"], "***");
+        assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["result"]["vars"]["TOKEN"], "***");
+        let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/workers/scripts/vw", vec![("authorization", &auth_hdr)], vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+        let (sc, _, b) = call_raw(&mut app, "GET", "/client/v4/workers/scripts", vec![("authorization", &auth_hdr)], vec![]).await;
+        assert_eq!((sc, serde_json::from_slice::<Value>(&b).unwrap()["result"].as_array().unwrap().len()), (StatusCode::OK, 1), "their own only");
+        let kv = st.edge.kv.get().unwrap().clone();
+        let own_ns = kv.create_namespace_for("viewer-ns", Some(viewer_id.clone())).unwrap();
+        kv.put(&own_ns.id, "k", b"v", None, None, None).unwrap();
+        let (sc, _, b) = call_raw(&mut app, "GET", &format!("/client/v4/kv/namespaces/{}/keys", own_ns.id), vec![("authorization", &auth_hdr)], vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let (sc, _, _) = call_raw(&mut app, "GET", &format!("/client/v4/kv/namespaces/{}/values/k", own_ns.id), vec![("authorization", &auth_hdr)], vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_users_workers_and_storage_are_their_own_bound_only_to_their_own_and_kept_to_the_quotas() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-accounts-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let alice = signed_in_editor(&st, &mut app, "alice").await;
+        let bob = signed_in_editor(&st, &mut app, "bob").await;
+        let admin = "Bearer test-token".to_string();
+        let mut ask = async |bearer: &str, method: &str, path: &str, body: &[u8]| {
+            let h = vec![("authorization", bearer), ("content-type", "application/json")];
+            let (sc, _, b) = call_raw(&mut app, method, &format!("/client/v4{path}"), h, body.to_vec()).await;
+            (sc, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+        };
+        let code = |v: &Value| v["errors"][0]["code"].clone();
+        let id = |v: &Value| v["result"]["id"].as_str().unwrap().to_string();
+        let ids = |v: &Value| v["result"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let script = b"export default { fetch() { return new Response('hi'); } }";
+
+        // each account makes its own storage, which the others do not see
+        let (sc, v) = ask(&alice, "POST", "/kv/namespaces", br#"{"title":"cache"}"#).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let alice_ns = id(&v);
+        let (sc, v) = ask(&bob, "POST", "/kv/namespaces", br#"{"title":"cache"}"#).await;
+        assert_eq!(sc, StatusCode::OK, "a title is the account's own: {v}");
+        let bob_ns = id(&v);
+        let (_, v) = ask(&admin, "POST", "/kv/namespaces", br#"{"title":"admins"}"#).await;
+        let admin_ns = id(&v);
+        let (_, v) = ask(&alice, "GET", "/kv/namespaces", b"").await;
+        assert_eq!(ids(&v), [alice_ns.clone()]);
+        let (_, v) = ask(&admin, "GET", "/kv/namespaces", b"").await;
+        assert_eq!(ids(&v).len(), 3, "administrators see every account's");
+        for (method, path) in [
+            ("GET", format!("/kv/namespaces/{bob_ns}")),
+            ("GET", format!("/kv/namespaces/{bob_ns}/keys")),
+            ("PUT", format!("/kv/namespaces/{bob_ns}/values/k")),
+            ("PATCH", format!("/kv/namespaces/{bob_ns}")),
+            ("DELETE", format!("/kv/namespaces/{bob_ns}")),
+            ("GET", format!("/kv/namespaces/{admin_ns}/keys")),
+        ] {
+            let (sc, _) = ask(&alice, method, &path, br#"{"title":"mine now"}"#).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        let (sc, v) = ask(&alice, "POST", "/d1/database", br#"{"name":"main"}"#).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let alice_db = id(&v);
+        let (sc, _) = ask(&alice, "POST", &format!("/d1/database/{alice_db}/query"), br#"{"sql":"CREATE TABLE t (v TEXT)"}"#).await;
+        assert_eq!(sc, StatusCode::OK);
+        for (method, path) in [("GET", format!("/d1/database/{alice_db}")), ("POST", format!("/d1/database/{alice_db}/query")), ("DELETE", format!("/d1/database/{alice_db}"))] {
+            let (sc, _) = ask(&bob, method, &path, br#"{"sql":"SELECT * FROM t"}"#).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+
+        // a user's Worker is bound only to that user's storage, and never to Hyperdrive or Analytics Engine
+        let (sc, v) = ask(&alice, "PUT", "/workers/scripts/aw", script).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let settings = "/workers/scripts/aw/settings";
+        let (sc, v) = ask(&alice, "PATCH", settings, json!({ "kv_bindings": { "KV": alice_ns }, "d1_bindings": { "DB": alice_db } }).to_string().as_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        for ns in [&bob_ns, &admin_ns, &"no-such-namespace".to_string()] {
+            let (sc, v) = ask(&alice, "PATCH", settings, json!({ "kv_bindings": { "KV": ns } }).to_string().as_bytes()).await;
+            assert_eq!((sc, code(&v)), (StatusCode::BAD_REQUEST, json!(10041)), "{ns}");
+        }
+        for body in [json!({ "hyperdrive_bindings": { "HD": "0123456789abcdef0123456789abcdef" } }), json!({ "analytics_engine_bindings": { "AE": "events" } })] {
+            let (sc, _) = ask(&alice, "PATCH", settings, body.to_string().as_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{body}");
+        }
+        // whoever binds it: an administrator neither
+        let (sc, _) = ask(&admin, "PATCH", settings, json!({ "kv_bindings": { "KV": admin_ns } }).to_string().as_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        assert_eq!(st.store.get_worker("aw").unwrap().kv_bindings.get("KV"), Some(&alice_ns), "unchanged");
+        // the administrators' own Workers may use anybody's
+        let (sc, _) = ask(&admin, "PUT", "/workers/scripts/adm", script).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, v) = ask(&admin, "PATCH", "/workers/scripts/adm/settings", json!({ "kv_bindings": { "KV": alice_ns } }).to_string().as_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+
+        // a workflow runs only its account's script, and is bound only to its account's scripts
+        let (sc, _) = ask(&alice, "PUT", "/workflows/flow", br#"{"script_name":"adm","class_name":"Flow"}"#).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "the administrators' script is not there for her");
+        let (sc, v) = ask(&alice, "PUT", "/workflows/flow", br#"{"script_name":"aw","class_name":"Flow"}"#).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let (sc, _) = ask(&bob, "GET", "/workflows/flow", b"").await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        let (sc, _) = ask(&bob, "PUT", "/workers/scripts/bw", script).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _) = ask(&bob, "PATCH", "/workers/scripts/bw/settings", br#"{"workflow_bindings":{"FLOW":"flow"}}"#).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+
+        // everybody reads the limits with their own usage; only administrators change them
+        let (sc, v) = ask(&alice, "GET", "/workers/limits", b"").await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let r = &v["result"];
+        assert_eq!((r["limited"].clone(), r["cpu_ms"].clone()), (json!(true), r["limits"]["cpu_ms"].clone()));
+        assert_eq!((r["usage"]["scripts"].clone(), r["usage"]["workflows"].clone()), (json!(1), json!(1)));
+        assert_eq!((r["usage"]["kv"]["namespaces"].clone(), r["usage"]["d1"]["databases"].clone()), (json!(1), json!(1)));
+        let (_, v) = ask(&admin, "GET", "/workers/limits", b"").await;
+        assert_eq!((v["result"]["limited"].clone(), v["result"]["cpu_ms"].clone()), (json!(false), v["result"]["limits"]["admin_cpu_ms"].clone()));
+        let (sc, _) = ask(&alice, "PATCH", "/workers/limits", br#"{"scripts":100}"#).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+        for bad in [r#"{"scripts":-1}"#, r#"{"cpu_ms":0}"#, r#"{"nope":1}"#] {
+            let (sc, _) = ask(&admin, "PATCH", "/workers/limits", bad.as_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let tight = json!({ "scripts": 2, "script_bytes": 200, "kv_namespaces": 1, "kv_keys": 1, "d1_databases": 1, "workflows": 1, "crons": 1, "routes": 1 });
+        let (sc, v) = ask(&admin, "PATCH", "/workers/limits", tight.to_string().as_bytes()).await;
+        assert_eq!((sc, v["result"]["limits"]["scripts"].clone()), (StatusCode::OK, json!(2)));
+
+        // going over answers a 400 with the quota's own code
+        let (sc, _) = ask(&alice, "PUT", "/workers/scripts/aw2", script).await;
+        assert_eq!(sc, StatusCode::OK);
+        let big = format!("export default {{ fetch() {{ return new Response('{}'); }} }}", "x".repeat(200));
+        let (sc, _) = ask(&alice, "PUT", "/workers/scripts/aw2", big.as_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let over = [
+            ("PUT", "/workers/scripts/aw3".to_string(), script.to_vec(), 10037),
+            ("PUT", "/workers/scripts/aw2".to_string(), big.into_bytes(), 10027),
+            ("POST", "/kv/namespaces".to_string(), br#"{"title":"second"}"#.to_vec(), 10053),
+            ("POST", "/d1/database".to_string(), br#"{"name":"second"}"#.to_vec(), 7501),
+            ("PUT", "/workflows/flow2".to_string(), br#"{"script_name":"aw","class_name":"Flow"}"#.to_vec(), 10052),
+            ("PATCH", settings.to_string(), br#"{"crons":["* * * * *","0 * * * *"]}"#.to_vec(), 10049),
+        ];
+        for (method, path, body, want) in over {
+            let (sc, v) = ask(&alice, method, &path, &body).await;
+            assert_eq!((sc, code(&v)), (StatusCode::BAD_REQUEST, json!(want)), "{method} {path}: {v}");
+            assert!(v["errors"][0]["message"].as_str().unwrap().contains("PATCH /workers/limits"), "{v}");
+        }
+        let (sc, _) = ask(&alice, "PUT", &format!("/kv/namespaces/{alice_ns}/values/one"), b"1").await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, v) = ask(&alice, "PUT", &format!("/kv/namespaces/{alice_ns}/values/two"), b"2").await;
+        assert_eq!((sc, code(&v)), (StatusCode::BAD_REQUEST, json!(10057)), "{v}");
+        let (sc, _) = ask(&alice, "PUT", &format!("/kv/namespaces/{alice_ns}/values/one"), b"one").await;
+        assert_eq!(sc, StatusCode::OK, "a key that is there may change");
+        let (sc, v) = ask(&alice, "POST", "/zones", br#"{"name":"alice.example.com"}"#).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let zone = id(&v);
+        let (sc, v) = ask(&alice, "POST", &format!("/zones/{zone}/workers/routes"), br#"{"pattern":"alice.example.com/a/*","script":"aw"}"#).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let (sc, v) = ask(&alice, "POST", &format!("/zones/{zone}/workers/routes"), br#"{"pattern":"alice.example.com/b/*","script":"aw"}"#).await;
+        assert_eq!((sc, code(&v)), (StatusCode::BAD_REQUEST, json!(10050)), "{v}");
+        // nor the script's own routes
+        let (sc, v) = ask(&alice, "PUT", "/workers/scripts/aw/routes", br#"[{"pattern":"alice.example.com/a/*"},{"pattern":"alice.example.com/b/*"}]"#).await;
+        assert_eq!((sc, code(&v)), (StatusCode::BAD_REQUEST, json!(10050)), "{v}");
+        // bob's quota is his own
+        let (sc, _) = ask(&bob, "POST", "/d1/database", br#"{"name":"main"}"#).await;
+        assert_eq!(sc, StatusCode::OK);
+        // and administrators have none
+        for name in ["adm2", "adm3"] {
+            let (sc, _) = ask(&admin, "PUT", &format!("/workers/scripts/{name}"), script).await;
+            assert_eq!(sc, StatusCode::OK, "{name}");
+        }
+        let (sc, _) = ask(&admin, "POST", "/kv/namespaces", br#"{"title":"more"}"#).await;
+        assert_eq!(sc, StatusCode::OK);
+
+        // a user's API token with the Workers permissions reaches what its user owns, nothing else
+        let account = json!({ format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" });
+        let spec = json!({ "name": "deploy", "policies": [{ "effect": "allow", "resources": account,
+            "permission_groups": [{ "name": "Workers Scripts Write" }, { "name": "Workers KV Storage Write" }, { "name": "D1 Write" }] }] });
+        let (sc, v) = ask(&alice, "POST", "/user/tokens", spec.to_string().as_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let token = format!("Bearer {}", v["result"]["value"].as_str().unwrap());
+        let (_, v) = ask(&token, "GET", "/workers/scripts", b"").await;
+        assert_eq!(ids(&v), ["aw", "aw2"]);
+        let (sc, _) = ask(&token, "PUT", "/workers/scripts/aw2", script).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _) = ask(&token, "GET", &format!("/kv/namespaces/{alice_ns}/keys"), b"").await;
+        assert_eq!(sc, StatusCode::OK);
+        for path in ["/workers/scripts/adm/settings".to_string(), "/workers/scripts/bw/settings".to_string(), format!("/kv/namespaces/{bob_ns}/keys")] {
+            let (sc, _) = ask(&token, "GET", &path, b"").await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{path}");
+        }
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7325,19 +8771,22 @@ pub(crate) mod tests {
         assert_eq!(sc, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
         assert!(String::from_utf8_lossy(&b).contains("hd-worker"));
         // the code of a bound Worker runs SQL as the database user: an editor may
-        // neither bind a config nor change such a Worker (Workers are the
-        // administrators' already; this holds even if that changes)
+        // neither change the administrators' Workers (not there for them, and
+        // their names taken) nor bind a config to a Worker of their own
         st.store.put_worker_async("plain-worker", Some("export default {};".into()), None).await.unwrap();
         let eh = as_who(&editor);
-        for (method, path, body) in [
-            ("PATCH", "/client/v4/workers/scripts/plain-worker/settings".to_string(), json!({ "hyperdrive_bindings": { "DB": id } }).to_string()),
-            ("PATCH", settings.to_string(), json!({ "hyperdrive_bindings": {} }).to_string()),
-            ("PATCH", settings.to_string(), json!({ "vars": { "X": "1" } }).to_string()),
-            ("PUT", "/client/v4/workers/scripts/hd-worker".to_string(), "export default { fetch() { return new Response('mine') } }".to_string()),
+        for (method, path, body, status) in [
+            ("PATCH", "/client/v4/workers/scripts/plain-worker/settings".to_string(), json!({ "hyperdrive_bindings": { "DB": id } }).to_string(), StatusCode::NOT_FOUND),
+            ("PATCH", settings.to_string(), json!({ "hyperdrive_bindings": {} }).to_string(), StatusCode::NOT_FOUND),
+            ("PATCH", settings.to_string(), json!({ "vars": { "X": "1" } }).to_string(), StatusCode::NOT_FOUND),
+            ("PUT", "/client/v4/workers/scripts/hd-worker".to_string(), "export default { fetch() { return new Response('mine') } }".to_string(), StatusCode::CONFLICT),
+            ("PUT", "/client/v4/workers/scripts/editors-worker".to_string(), "export default { fetch() { return new Response('mine') } }".to_string(), StatusCode::OK),
+            ("PATCH", "/client/v4/workers/scripts/editors-worker/settings".to_string(), json!({ "hyperdrive_bindings": { "DB": id } }).to_string(), StatusCode::BAD_REQUEST),
         ] {
             let (sc, _, b) = call_raw(&mut app, method, &path, eh.iter().map(|(k, v)| (*k, v.as_str())).collect(), body.into_bytes()).await;
-            assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}: {}", String::from_utf8_lossy(&b));
+            assert_eq!(sc, status, "{method} {path}: {}", String::from_utf8_lossy(&b));
         }
+        assert!(st.store.get_worker("editors-worker").unwrap().hyperdrive_bindings.is_empty());
         assert_eq!(st.store.get_worker("hd-worker").unwrap().hyperdrive_bindings["DB"], id);
         assert!(st.store.get_worker("plain-worker").unwrap().hyperdrive_bindings.is_empty());
 
@@ -7461,26 +8910,28 @@ pub(crate) mod tests {
         let (sc, _) = call(&mut app, "PATCH", "/client/v4/workers/scripts/wfw/settings", br#"{"workflow_bindings":{"not ok":"orders"}}"#.to_vec()).await;
         assert_eq!(sc, StatusCode::BAD_REQUEST);
 
-        // roles: editors and viewers read (a viewer without the data), only administrators change
+        // roles: the administrators' workflow is nobody else's to read (instances carry their payloads) or change
         let with = |auth: &str| vec![("authorization", auth.to_string()), ("content-type", "application/json".to_string())];
-        for who in [&editor, &viewer] {
+        for (who, writes) in [(&editor, true), (&viewer, false)] {
             let h = with(who);
-            let (sc, _, b) = call_raw(&mut app, "GET", &format!("{base}/orders/instances/o1"), h.iter().map(|(k, v)| (*k, v.as_str())).collect(), vec![]).await;
-            assert_eq!(sc, StatusCode::OK);
-            assert_eq!(json_of(&b)["result"]["redacted"], json!(who == &viewer));
-            assert_eq!(json_of(&b)["result"]["params"].is_null(), who == &viewer);
-            for (method, path, body) in [
-                ("PUT", format!("{base}/orders"), r#"{"script_name":"wfw","class_name":"Orders"}"#),
-                ("DELETE", format!("{base}/orders"), ""),
-                ("POST", format!("{base}/orders/instances"), r#"{"instance_id":"x1"}"#),
-                ("PATCH", format!("{base}/orders/instances/o1/status"), r#"{"status":"terminate"}"#),
+            let (sc, _, _) = call_raw(&mut app, "GET", &format!("{base}/orders/instances/o1"), h.iter().map(|(k, v)| (*k, v.as_str())).collect(), vec![]).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND);
+            let (sc, _, b) = call_raw(&mut app, "GET", &base, h.iter().map(|(k, v)| (*k, v.as_str())).collect(), vec![]).await;
+            assert_eq!((sc, json_of(&b)["result"].clone()), (StatusCode::OK, json!([])), "none of theirs");
+            for (method, path, body, theirs) in [
+                // the name is the fleet's: taken
+                ("PUT", format!("{base}/orders"), r#"{"script_name":"wfw","class_name":"Orders"}"#, StatusCode::CONFLICT),
+                ("DELETE", format!("{base}/orders"), "", StatusCode::NOT_FOUND),
+                ("POST", format!("{base}/orders/instances"), r#"{"instance_id":"x1"}"#, StatusCode::NOT_FOUND),
+                ("PATCH", format!("{base}/orders/instances/o1/status"), r#"{"status":"terminate"}"#, StatusCode::NOT_FOUND),
             ] {
                 let (sc, _, _) = call_raw(&mut app, method, &path, h.iter().map(|(k, v)| (*k, v.as_str())).collect(), body.as_bytes().to_vec()).await;
-                assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}");
+                assert_eq!(sc, if writes { theirs } else { StatusCode::FORBIDDEN }, "{method} {path}");
             }
         }
-        assert_eq!(crate::workers::workflows::list_instances(&st.store, "orders", None).unwrap().len(), 2);
-        assert_eq!(crate::workers::workflows::get_instance(&st.store, "orders", "o1", false).unwrap()["status"], json!("queued"));
+        let all = crate::tenancy::Reach::All;
+        assert_eq!(crate::workers::workflows::list_instances(&st.store, &all, "orders", None).unwrap().len(), 2);
+        assert_eq!(crate::workers::workflows::get_instance(&st.store, &all, "orders", "o1", false).unwrap()["status"], json!("queued"));
 
         // the script stays while a workflow runs it; the workflow goes with its instances
         let (sc, _) = call(&mut app, "DELETE", "/client/v4/workers/scripts/wfw", vec![]).await;
@@ -7635,7 +9086,7 @@ pub(crate) mod tests {
         let (_, b) = call(&mut app, "GET", "/client/v4/workers/scripts", vec![]).await;
         assert_eq!(json_of(&b)["result"][0]["analytics_engine_bindings"]["AE"], "clicks");
         let (sc, _, _) = call_raw(&mut app, "PATCH", settings, vec![("authorization", editor.as_str()), ("content-type", "application/json")], json!({ "analytics_engine_bindings": {} }).to_string().into_bytes()).await;
-        assert_eq!(sc, StatusCode::FORBIDDEN, "Workers are the administrators'");
+        assert_eq!(sc, StatusCode::NOT_FOUND, "the administrators' Worker is not there for an editor");
         assert_eq!(st.store.get_worker("ae-worker").unwrap().analytics_engine_bindings["AE"], "clicks");
 
         // a node with the engine off says so
@@ -8368,25 +9819,55 @@ pub(crate) mod tests {
         assert_eq!(sc, StatusCode::FORBIDDEN);
         assert!(st.store.get_zone(&mine).unwrap().owner.is_some());
 
-        // account-level objects: they read, administrators change
-        let (sc, _) = ask("alice", "GET", "/kv/namespaces", Value::Null).await;
+        // Workers, KV, D1 and workflows: each account sees its own (none yet);
+        // the administrators', whose Workers keep the identity provider's
+        // secrets, answer as not there
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/workers/scripts/w", b"export default { fetch() { return new Response('admins'); } }".to_vec()).await;
         assert_eq!(sc, StatusCode::OK);
-        for (method, path) in [("POST", "/kv/namespaces"), ("POST", "/d1/database"), ("POST", "/rules/lists"), ("PUT", "/workers/scripts/w")] {
-            let (sc, b) = ask("alice", method, path, json!({ "title": "x", "name": "x", "kind": "ip" })).await;
-            assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}: {}", String::from_utf8_lossy(&b));
+        for path in ["/kv/namespaces", "/d1/database", "/workers/scripts", "/workflows"] {
+            let (sc, b) = ask("alice", "GET", path, Value::Null).await;
+            assert_eq!((sc, json_of(&b)["result"].clone()), (StatusCode::OK, json!([])), "{path}");
         }
+        for path in ["/workers/scripts/w/settings", "/workers/scripts/w", "/workers/services/w"] {
+            let (sc, _) = ask("alice", "GET", path, Value::Null).await;
+            assert_eq!(sc, StatusCode::NOT_FOUND, "{path}");
+        }
+        let (sc, _) = ask("alice", "GET", "/rules/lists", Value::Null).await;
+        assert_eq!(sc, StatusCode::OK, "lists, which their rules name, they still read");
+        let (sc, b) = ask("alice", "POST", "/rules/lists", json!({ "name": "x", "kind": "ip" })).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&b));
+        let (sc, _, _) = call_raw(&mut app, "PUT", "/client/v4/workers/scripts/w", as_user("alice"), b"export default {}".to_vec()).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "a name is the fleet's: taken");
+        let (sc, _, _) = call_raw(&mut app, "DELETE", "/client/v4/workers/scripts/w", as_user("alice"), vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        assert!(st.store.get_worker("w").is_ok_and(|w| w.owner.is_none() && w.script.contains("admins")), "untouched");
 
-        // Workers run the administrators' code: no routes or e-mail rules to them from users
-        let (sc, _) = ask("alice", "POST", &format!("/zones/{mine}/workers/routes"), json!({ "pattern": "alice.example.com/*", "script": "w" })).await;
-        assert_eq!(sc, StatusCode::FORBIDDEN);
+        // their own Worker, which only they see
+        let (sc, _, b) = call_raw(&mut app, "PUT", "/client/v4/workers/scripts/aw", as_user("alice"), b"export default { fetch() { return new Response('alice'); } }".to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(st.store.get_worker("aw").unwrap().owner, alice_id.as_str().map(str::to_string));
+        let (_, b) = ask("alice", "GET", "/workers/scripts", Value::Null).await;
+        assert_eq!(json_of(&b)["result"].as_array().unwrap().iter().map(|w| w["id"].clone()).collect::<Vec<_>>(), [json!("aw")]);
+        let (sc, _) = ask("bob", "GET", "/workers/scripts/aw/settings", Value::Null).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        // routes and e-mail rules hand requests and mail only to their own Workers, in their own zones
+        let (sc, _) = ask("alice", "POST", &format!("/zones/{mine}/workers/routes"), json!({ "pattern": "alice.example.com/admins/*", "script": "w" })).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND, "the administrators' Worker is not there for them");
+        let (sc, b) = ask("alice", "POST", &format!("/zones/{mine}/workers/routes"), json!({ "pattern": "alice.example.com/*", "script": "aw" })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let (sc, _) = ask("bob", "POST", &format!("/zones/{theirs}/workers/routes"), json!({ "pattern": "bob.example.net/*", "script": "aw" })).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND, "nor alice's for bob");
         let rules = format!("/zones/{mine}/email/rules");
         let (sc, _) = ask("alice", "POST", &rules, json!({ "address": "hi", "action": "worker", "worker": "w" })).await;
-        assert_eq!(sc, StatusCode::FORBIDDEN);
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        let (sc, b) = ask("alice", "POST", &rules, json!({ "address": "mail", "action": "worker", "worker": "aw" })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         let (sc, b) = ask("alice", "POST", &rules, json!({ "address": "hi", "action": "forward", "destinations": ["owner@example.net"] })).await;
         assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         let rule = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
         let (sc, _) = ask("alice", "PATCH", &format!("{rules}/{rule}"), json!({ "worker": "w" })).await;
-        assert_eq!(sc, StatusCode::FORBIDDEN, "nor turned into one");
+        assert_eq!(sc, StatusCode::NOT_FOUND, "nor turned into one");
         let (sc, _) = ask("alice", "PATCH", &format!("{rules}/{rule}"), json!({ "description": "mine" })).await;
         assert_eq!(sc, StatusCode::OK);
 
@@ -8632,18 +10113,18 @@ pub(crate) mod tests {
         assert!(st.store.items::<WorkerRoute>(&com).unwrap().is_empty());
         assert_eq!(st.store.items::<WorkerRoute>(&net).unwrap().len(), 1);
 
-        // users read these, but only administrators change them
+        // the administrators' Worker is not there for anybody else, with wrangler's "no such Worker"
         let editor = signed_in_editor(&st, &mut app, "carol").await;
         let as_editor = || vec![("authorization", editor.as_str()), ("content-type", "application/json")];
-        let (sc, _, _) = call_raw(&mut app, "GET", &format!("{acct}/services/w1"), as_editor(), vec![]).await;
-        assert_eq!(sc, StatusCode::OK);
+        let (sc, _, b) = call_raw(&mut app, "GET", &format!("{acct}/services/w1"), as_editor(), vec![]).await;
+        assert_eq!((sc, code(&b)), (StatusCode::NOT_FOUND, json!(10007)));
         for (method, path, body) in [
             ("POST", "/scripts/w1/subdomain", r#"{"enabled":false}"#),
             ("PUT", "/scripts/w1/schedules", r#"[{"cron":"* * * * *"}]"#),
             ("PUT", "/scripts/w1/routes", r#"[{"pattern":"example.com/*"}]"#),
         ] {
-            let (sc, _, _) = call_raw(&mut app, method, &format!("{acct}{path}"), as_editor(), body.as_bytes().to_vec()).await;
-            assert_eq!(sc, StatusCode::FORBIDDEN, "{method} {path}");
+            let (sc, _, b) = call_raw(&mut app, method, &format!("{acct}{path}"), as_editor(), body.as_bytes().to_vec()).await;
+            assert_eq!((sc, code(&b)), (StatusCode::NOT_FOUND, json!(10007)), "{method} {path}");
         }
         assert!(st.store.get_worker("w1").unwrap().crons.is_empty() && st.store.items::<WorkerRoute>(&com).unwrap().is_empty());
 
@@ -8760,7 +10241,7 @@ pub(crate) mod tests {
             (json!({ "hostname": "x.example.org", "service": "w1" }), StatusCode::BAD_REQUEST),
             (json!({ "hostname": "x.example.com", "service": "w1", "zone_id": net }), StatusCode::BAD_REQUEST),
             (json!({ "hostname": "x.example.com", "service": "w1", "zone_id": "no-such-zone" }), StatusCode::BAD_REQUEST),
-            (json!({ "hostname": "x.example.com", "service": "missing" }), StatusCode::BAD_REQUEST),
+            (json!({ "hostname": "x.example.com", "service": "missing" }), StatusCode::NOT_FOUND),
             (json!({ "hostname": "*.example.com", "service": "w1" }), StatusCode::BAD_REQUEST),
             (json!({ "hostname": "x.example.com", "service": "w1", "environment": "staging" }), StatusCode::BAD_REQUEST),
             (json!({ "hostname": "panel.example.com", "service": "w1" }), StatusCode::BAD_REQUEST),
@@ -8775,29 +10256,47 @@ pub(crate) mod tests {
         let (sc, _) = call(&mut app, "DELETE", "/client/v4/workers/scripts/w2", vec![]).await;
         assert_eq!(sc, StatusCode::CONFLICT);
 
-        // nobody but an administrator binds or removes one, not even in a zone of their own
+        // a user binds only their own Workers, only in zones of their own
         let editor = signed_in_editor(&st, &mut app, "dana").await;
         let as_editor = || vec![("authorization", editor.as_str()), ("content-type", "application/json")];
         let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/zones", as_editor(), json!({ "name": "example.org" }).to_string().into_bytes()).await;
         assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         let own = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
-        for (method, path, body) in [
-            ("PUT", "/domains".to_string(), json!({ "hostname": "app.example.org", "service": "w1" }).to_string()),
-            ("PUT", "/domains".to_string(), json!({ "hostname": "shop.example.com", "service": "w2" }).to_string()),
-            ("DELETE", format!("/domains/{id}"), String::new()),
-            ("POST", "/scripts/w1/domains/changeset".to_string(), json!([{ "hostname": "app.example.org" }]).to_string()),
-            ("PUT", "/scripts/w1/domains/records".to_string(), json!({ "override_scope": true, "origins": [] }).to_string()),
+        for (method, path, body, theirs) in [
+            ("PUT", "/domains".to_string(), json!({ "hostname": "app.example.org", "service": "w1" }).to_string(), json!(10007)),
+            ("PUT", "/domains".to_string(), json!({ "hostname": "shop.example.com", "service": "w2" }).to_string(), json!(1001)),
+            ("DELETE", format!("/domains/{id}"), String::new(), json!(1002)),
+            ("POST", "/scripts/w1/domains/changeset".to_string(), json!([{ "hostname": "app.example.org" }]).to_string(), json!(10007)),
+            ("PUT", "/scripts/w1/domains/records".to_string(), json!({ "override_scope": true, "origins": [] }).to_string(), json!(10007)),
         ] {
             let (sc, _, b) = call_raw(&mut app, method, &format!("{acct}{path}"), as_editor(), body.into_bytes()).await;
-            assert_eq!((sc, code(&b)), (StatusCode::FORBIDDEN, json!(2010)), "{method} {path}");
+            assert_eq!((sc, code(&b)), (StatusCode::NOT_FOUND, theirs), "{method} {path}");
         }
         assert_eq!(st.store.all_items::<crate::workers::domains::WorkerDomain>().len(), 2, "nothing changed");
         assert!(st.store.list_records(&own).unwrap().1.iter().all(|r| r.name != "app.example.org"));
-        // and sees only those in zones of their own: none
+        // and sees only those in zones of their own: none yet
         let (sc, _, b) = call_raw(&mut app, "GET", &format!("{acct}/domains"), as_editor(), vec![]).await;
         assert_eq!((sc, json_of(&b)["result"].clone()), (StatusCode::OK, json!([])));
         let (sc, _, _) = call_raw(&mut app, "GET", &format!("{acct}/domains/{id}"), as_editor(), vec![]).await;
         assert_eq!(sc, StatusCode::NOT_FOUND);
+        // their own Worker on a name of their own zone, as many as the quota allows
+        let (sc, _, b) = call_raw(&mut app, "PUT", &format!("{acct}/scripts/dw"), as_editor(), b"export default { fetch() { return new Response('dana'); } }".to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let (sc, _, b) = call_raw(&mut app, "PUT", &format!("{acct}/domains"), as_editor(), json!({ "hostname": "shop.example.com", "service": "dw" }).to_string().into_bytes()).await;
+        assert_eq!((sc, code(&b)), (StatusCode::NOT_FOUND, json!(1001)), "not in the administrators' zone");
+        let (sc, _) = call(&mut app, "PATCH", "/client/v4/workers/limits", br#"{"custom_domains":1}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _, b) = call_raw(&mut app, "PUT", &format!("{acct}/domains"), as_editor(), json!({ "hostname": "app.example.org", "service": "dw" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let (sc, _, b) = call_raw(&mut app, "PUT", &format!("{acct}/domains"), as_editor(), json!({ "hostname": "api.example.org", "service": "dw" }).to_string().into_bytes()).await;
+        assert_eq!((sc, code(&b)), (StatusCode::BAD_REQUEST, json!(10051)), "{}", String::from_utf8_lossy(&b));
+        let (sc, _, b) = call_raw(&mut app, "GET", &format!("{acct}/domains"), as_editor(), vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"].as_array().unwrap().len()), (StatusCode::OK, 1));
+        // an administrator may not put the user's Worker on a name of the administrators' zone either
+        let (sc, b) = call(&mut app, "PUT", &format!("{acct}/domains"), json!({ "hostname": "dana.example.com", "service": "dw" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&b));
+        let (sc, _) = call(&mut app, "PATCH", "/client/v4/workers/limits", br#"{"custom_domains":5}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
 
         // a token needs the Workers permission and, in each zone, Workers routes and DNS
         st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
@@ -9038,6 +10537,49 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_apps_sign_in_policies_are_read_and_changed_through_the_fleets_api_and_no_visitor_can_ask_as_fucf() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-authpol-{}", uuid::Uuid::new_v4().simple()));
+        let mut st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        Arc::get_mut(&mut st).expect("no other handle yet").panel_host = Some("panel.example.com".into());
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        st.store.create_zone("example.com").unwrap();
+        let (sc, _) = call(&mut app, "GET", "/client/v4/auth_service/clients", vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT, "the provider is off");
+        // the key's variable is fucf's alone
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/auth_service", json!({ "enabled": true, "host": "auth.example.com", "vars": { "FUCF_INTERNAL_KEY": "x".repeat(40) } }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let (sc, b) = call(&mut app, "PUT", "/client/v4/auth_service", json!({ "enabled": true, "host": "auth.example.com" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+
+        let (sc, b) = call(&mut app, "GET", "/client/v4/auth_service/clients", vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let clients = json_of(&b)["result"].clone();
+        let dash = clients.as_array().unwrap().iter().find(|c| c["client_id"] == "dashboard-fucloudflare").cloned().expect("the panel's app");
+        assert_eq!((dash["allow_all"].clone(), dash["mfa_policy"].clone(), dash["allow_url_auth"].clone()), (json!(true), json!("off"), json!(false)));
+        assert!(dash.get("client_secret_hash").is_none(), "no secret of the app is answered");
+
+        let policy = "/client/v4/auth_service/clients/dashboard-fucloudflare/policy";
+        for bad in [json!({ "allow_all": false, "allow_list": [] }), json!({ "mfa_policy": "sometimes" }), json!({ "action": "role" }), json!({ "login_methods": ["telepathy"] })] {
+            let (sc, b) = call(&mut app, "PATCH", policy, bad.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, b) = call(&mut app, "PATCH", policy, json!({ "allow_all": false, "allow_list": ["bob"], "mfa_policy": "required", "allow_url_auth": "Bearer s3cret" }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v = json_of(&b);
+        assert_eq!((v["result"]["allow_list"].clone(), v["result"]["mfa_policy"].clone(), v["result"]["allow_url_auth"].clone()), (json!(["bob"]), json!("required"), json!(true)));
+        assert!(!String::from_utf8_lossy(&b).contains("s3cret"), "the list's Authorization is never answered");
+        let (sc, _) = call(&mut app, "PATCH", "/client/v4/auth_service/clients/nope/policy", json!({ "allow_all": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        // a visitor of the provider's host who presents the header is not fucf
+        let (status, body) = worker_answer(&st, "POST", "auth.example.com", "/admin/api", &[("content-type", "application/json"), ("x-fucf-internal", &"0".repeat(64)), ("origin", "https://auth.example.com")], r#"{"action":"clients-list"}"#).await.expect("the provider answers");
+        assert_ne!(status, 200, "{body}");
+        assert!(!body.contains("dashboard-fucloudflare"), "{body}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn the_built_in_auth_service_is_turned_on_on_a_host_of_the_fleet_and_never_shows_its_secrets() {
         use crate::workers::auth_service::{SCRIPT_NAME, STORAGE_TITLE};
         let dir = std::env::temp_dir().join(format!("fucf-api-authsvc-{}", uuid::Uuid::new_v4().simple()));
@@ -9190,6 +10732,29 @@ pub(crate) mod tests {
                 assert!(!String::from_utf8_lossy(&b).contains("test-only-"));
             }
         }
+        // nor its storage, which holds its live sessions, codes and signing key:
+        // not by listing keys, reading values or querying, not with the id encoded
+        // (the administrators' storage is not there for an editor; an API token,
+        // even an administrator's, is refused it outright)
+        let encoded_kv: String = kv_id.bytes().map(|b| format!("%{b:02X}")).collect();
+        for (bearer, refused) in [(editor.as_str(), StatusCode::NOT_FOUND), (token.as_str(), StatusCode::FORBIDDEN)] {
+            for (method, path, body) in [
+                ("GET", format!("/client/v4/kv/namespaces/{kv_id}"), String::new()),
+                ("GET", format!("/client/v4/kv/namespaces/{kv_id}/keys"), String::new()),
+                ("GET", format!("/client/v4/kv/namespaces/{encoded_kv}/keys?prefix=session:"), String::new()),
+                ("GET", format!("/client/v4/kv/namespaces/{kv_id}/values/jwks:signing_key:v1"), String::new()),
+                ("GET", format!("/client/v4/d1/database/{db_id}"), String::new()),
+                ("POST", format!("/client/v4/d1/database/{db_id}/query"), json!({ "sql": "SELECT 1" }).to_string()),
+            ] {
+                let (sc, _, _) = call_raw(&mut app, method, &path, vec![("authorization", bearer), ("content-type", "application/json")], body.into_bytes()).await;
+                assert_eq!(sc, refused, "{method} {path}");
+            }
+        }
+        // an editor's list holds none of it; the administrator still reads it
+        let (sc, _, b) = call_raw(&mut app, "GET", "/client/v4/kv/namespaces", vec![("authorization", &editor)], vec![]).await;
+        assert_eq!((sc, json_of(&b)["result"].clone()), (StatusCode::OK, json!([])));
+        let (sc, _, _) = call_raw(&mut app, "GET", &format!("/client/v4/kv/namespaces/{kv_id}/keys"), vec![("authorization", &as_admin)], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
         let (sc, _, b) = call_raw(&mut app, "GET", svc, vec![("authorization", &as_admin)], vec![]).await;
         assert_eq!((sc, json_of(&b)["result"]["secrets"].clone()), (StatusCode::OK, json!(["GOOGLE_CLIENT_SECRET"])));
         assert!(st.store.auth_service().unwrap().enabled, "nothing changed");
@@ -9898,7 +11463,15 @@ pub(crate) mod tests {
         let (sc, b) = ask(&admin, "GET", "/access/settings", Value::Null).await;
         assert_eq!(sc, StatusCode::OK);
         assert!(!String::from_utf8_lossy(&b).contains("s3cret-value"));
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        assert_eq!(json_of(&b)["result"]["trust_email"], json!(false), "the issuer's addresses are not trusted by default");
+        let (sc, b) = ask(&admin, "PATCH", "/access/settings", json!({ "trust_email": true })).await;
+        assert_eq!((sc, json_of(&b)["result"]["trust_email"].clone()), (StatusCode::OK, json!(true)));
+        assert!(crate::edge::access::keys::effective(st.store.access_settings().as_ref()).unwrap().trust_email);
+        let (sc, _) = ask(&admin, "PATCH", "/access/settings", json!({ "trust_email": false })).await;
+        assert_eq!(sc, StatusCode::OK);
         for bad in [
+            json!({ "trust_email": "yes" }),
             json!({ "issuer": "http://idp.example.com" }),
             json!({ "issuer": "https://idp.example.com/?x=1" }),
             json!({ "scopes": "email profile" }),

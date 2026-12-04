@@ -789,8 +789,8 @@ async fn proxies_protocol_upgrades() {
             let n = s.read(&mut buf).await.unwrap();
             seen.extend_from_slice(&buf[..n]);
         }
-        assert!(String::from_utf8_lossy(&seen).to_ascii_lowercase().contains("upgrade: echo"));
-        s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n").await.unwrap();
+        assert!(String::from_utf8_lossy(&seen).to_ascii_lowercase().contains("upgrade: websocket"));
+        s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
         loop {
             let n = s.read(&mut buf).await.unwrap();
             if n == 0 {
@@ -804,7 +804,7 @@ async fn proxies_protocol_upgrades() {
         .unwrap();
 
     let mut s = TcpStream::connect(("127.0.0.1", env.port)).await.unwrap();
-    s.write_all(b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").await.unwrap();
+    s.write_all(b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: WebSocket\r\n\r\n").await.unwrap();
     let mut buf = vec![0u8; 4096];
     let mut head = Vec::new();
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -818,6 +818,25 @@ async fn proxies_protocol_upgrades() {
         let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf)).await.unwrap().unwrap();
         assert_eq!(&buf[..n], msg);
     }
+}
+
+#[tokio::test]
+async fn only_websocket_upgrades_reach_the_origin() {
+    let env = setup().await;
+    // h2c (or anything else) would have the origin speak another protocol on the edge's connection
+    let h2c = "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n";
+    let r = send(&env, "GET", "example.com", "/echo-headers", h2c, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let seen = r.body.to_ascii_lowercase();
+    assert!(!seen.contains("upgrade") && !seen.contains("http2-settings"), "{}", r.body);
+    // the same through a proxy rule
+    env.store
+        .save_proxy_rule(None, json!({ "name": "plain", "hosts": ["proxied.example.net"], "path_prefix": "/", "upstreams": [{ "url": format!("http://127.0.0.1:{}", env.origin_port) }] }))
+        .unwrap();
+    let r = send(&env, "GET", "proxied.example.net", "/echo-headers", h2c, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let seen = r.body.to_ascii_lowercase();
+    assert!(!seen.contains("upgrade") && !seen.contains("http2-settings"), "{}", r.body);
 }
 
 fn deploy(env: &Env, name: &str, pattern: &str, script: &str) {
@@ -891,6 +910,31 @@ async fn workers_generate_and_transform_responses() {
 }
 
 #[tokio::test]
+async fn a_users_worker_runs_only_in_that_users_zones_and_within_its_cpu_time() {
+    let env = setup().await;
+    let user = |src: &str| crate::store::WorkerChange { script: Some(src.to_string()), ..Default::default() };
+    env.store.change_worker_async(Some("user-1".into()), "theirs", user("export default { fetch() { return new Response('users'); } }")).await.unwrap();
+    env.store.change_worker_async(Some("user-1".into()), "spin", user("export default { async fetch() { await null; while (true) {} } }")).await.unwrap();
+    for (pattern, script) in [("example.com/u/*", "theirs"), ("example.com/spin", "spin")] {
+        env.store.save_item::<WorkerRoute>(&env.zone, None, json!({ "pattern": pattern, "script": script }), true).unwrap();
+    }
+    // the administrators' zone does not run it, whoever wrote the route
+    let r = get(&env, "example.com", "/u/page").await;
+    assert_ne!(r.body, "users");
+    // in the user's own zone it runs
+    env.store.set_zone_owner_async(&env.zone, Some("user-1".into()), false).await.unwrap();
+    let r = get(&env, "example.com", "/u/page").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "users"));
+    // and an endless loop ends at the CPU limit, not at the wall-clock one, and the node goes on
+    let started = std::time::Instant::now();
+    let r = get(&env, "example.com", "/spin").await;
+    assert_eq!(r.status, 500, "{}", r.body);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    let r = get(&env, "example.com", "/u/again").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "users"));
+}
+
+#[tokio::test]
 async fn workers_proxy_route_and_fail_safely() {
     let env = setup().await;
     let second = origin(Arc::new(AtomicUsize::new(0)), "second").await;
@@ -948,6 +992,30 @@ async fn workers_proxy_route_and_fail_safely() {
     assert!(env.store.delete_worker("proxy").is_err());
     assert!(env.store.save_item::<WorkerRoute>(&env.zone, None, json!({ "pattern": "other.org/*", "script": "proxy" }), true).is_err());
     assert!(env.store.save_item::<WorkerRoute>(&env.zone, None, json!({ "pattern": "example.com/zz", "script": "missing" }), true).is_err());
+}
+
+#[tokio::test]
+async fn a_visitor_cannot_run_a_workers_scheduled_handler() {
+    let env = setup().await;
+    // its scheduled handler would reach the origin, then fail with what only the owner may read
+    deploy(
+        &env,
+        "cron",
+        "example.com/c/*",
+        r#"export default {
+             async fetch(request) { return new Response("fetch " + new URL(request.url).pathname); },
+             async scheduled(controller) {
+               await fetch("http://example.com/scheduled-ran");
+               throw new Error("cron-internal-detail");
+             }
+           }"#,
+    );
+    env.store.save_item::<WorkerRoute>(&env.zone, None, json!({ "pattern": "example.com/__scheduled*", "script": "cron" }), true).unwrap();
+    for uri in ["/__scheduled", "/__scheduled?cron=*+*+*+*+*"] {
+        let r = get(&env, "example.com", uri).await;
+        assert_eq!((r.status, r.body.as_str()), (200, "fetch /__scheduled"), "{uri}: the fetch handler answers it like any path");
+    }
+    assert_eq!(env.hits.load(Ordering::SeqCst), 0, "the scheduled handler never ran");
 }
 
 fn client_tls(alpn: &[u8]) -> rustls::ClientConfig {
@@ -2330,6 +2398,104 @@ async fn serves_http2_websocket_rfc8441() {
 }
 
 #[tokio::test]
+async fn http2_websockets_pass_the_zones_rules_and_carry_the_edges_headers() {
+    let env = setup().await;
+    // a raw origin that keeps each request head it is sent, takes the upgrade and echoes
+    let heads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = listener.local_addr().unwrap().port();
+    let kept = heads.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let kept = kept.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut seen = Vec::new();
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                kept.lock().unwrap().push(String::from_utf8_lossy(&seen).to_ascii_lowercase());
+                s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    env.store
+        .save_item::<OriginRule>(&env.zone, None, json!({ "expression": "starts_with(http.request.uri.path, \"/ws\")", "origin_port": ws_port, "priority": 0 }), true)
+        .unwrap();
+    env.store
+        .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "starts_with(http.request.uri.path, \"/ws-blocked\")", "action": "block" }), true)
+        .unwrap();
+
+    let tcp = TcpStream::connect(("127.0.0.1", env.tls_port)).await.unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls(b"h2")));
+    let stream = connector.connect(rustls::pki_types::ServerName::try_from("example.com").unwrap(), tcp).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await.unwrap();
+    tokio::spawn(conn);
+    let connect = |path: &str| {
+        let mut req = Request::builder()
+            .method(hyper::Method::CONNECT)
+            .uri(format!("https://example.com{path}"))
+            .header("cf-connecting-ip", "192.0.2.66")
+            .header("true-client-ip", "192.0.2.66")
+            .header("cf-ipcountry", "ZZ")
+            .header("fucf-node-relay", "forged")
+            .header("cf-access-authenticated-user-email", "root@example.com")
+            .body(full(""))
+            .unwrap();
+        req.extensions_mut().insert(hyper::ext::Protocol::from_static("websocket"));
+        req
+    };
+
+    // the firewall rule stops it as it stops any other request
+    let resp = sender.send_request(connect("/ws-blocked/chat")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(heads.lock().unwrap().is_empty(), "the origin never heard of it");
+    // and so do the managed rules
+    let resp = sender.send_request(connect("/ws/chat?q=%3Cscript%3Ealert(1)%3C/script%3E")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(heads.lock().unwrap().is_empty());
+
+    // what the visitor claims about itself never reaches the origin
+    let mut resp = sender.send_request(connect("/ws/chat")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut io = TokioIo::new(hyper::upgrade::on(&mut resp).await.unwrap());
+    let mut buf = vec![0u8; 256];
+    io.write_all(b"h2-ping").await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(3), io.read(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf[..n], b"h2-ping");
+    let head = heads.lock().unwrap().first().cloned().unwrap();
+    assert!(head.starts_with("get /ws/chat http/1.1") && head.contains("upgrade: websocket"), "{head}");
+    assert!(head.contains("cf-connecting-ip: 127.0.0.1") && !head.contains("192.0.2.66"), "{head}");
+    assert!(!head.contains("cf-ipcountry: zz") && !head.contains("fucf-node-relay") && !head.contains("root@example.com"), "{head}");
+
+    // an origin that answers without switching opens nothing
+    let resp = sender.send_request(connect("/plain")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    // a proxy rule takes it as it takes one over HTTP/1.1
+    env.store
+        .save_proxy_rule(None, json!({ "name": "ws", "hosts": ["ws.example.net"], "path_prefix": "/", "upstreams": [{ "url": format!("http://127.0.0.1:{ws_port}") }] }))
+        .unwrap();
+    let mut req = connect("/proxied");
+    *req.uri_mut() = "https://ws.example.net/proxied".parse().unwrap();
+    let mut resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut io = TokioIo::new(hyper::upgrade::on(&mut resp).await.unwrap());
+    io.write_all(b"via-rule").await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(3), io.read(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf[..n], b"via-rule");
+    assert!(heads.lock().unwrap().last().unwrap().starts_with("get /proxied http/1.1"));
+}
+
+#[tokio::test]
 async fn origin_that_is_the_edge_itself_is_explained_on_the_dashboard_only() {
     let env = setup().await;
     // an edge whose own address is the one the records point at (127.0.0.1)
@@ -2382,7 +2548,8 @@ async fn proxy_rules_answer_by_themselves_and_serve_files() {
     assert_eq!((r.status, r.header("content-type"), r.body.as_str()), (200, Some("text/javascript; charset=utf-8"), "console.log(1)"));
     let r = get(&env, "example.com", "/static/docs/").await;
     assert_eq!((r.status, r.body.as_str()), (200, "<p>docs</p>"));
-    assert_eq!(get(&env, "example.com", "/static/../Cargo.toml").await.status, 404);
+    // (the edge refuses a path with dot segments before any rule sees it; the file server would not serve it either)
+    assert_eq!(get(&env, "example.com", "/static/../Cargo.toml").await.status, 400);
     // what no rule covers still goes to the origin
     assert!(get(&env, "example.com", "/hello").await.body.contains("origin=main"));
     let _ = std::fs::remove_dir_all(base);
@@ -3855,3 +4022,11 @@ mod tunnel;
 /// Origins inside the fleet (NODE records) and zones whose origins may not
 /// be private (crate::store::Zone::restricted_origins).
 mod node_origin;
+/// Accelerate nodes started with a credential, which are not sent the
+/// configuration's secrets (crate::withheld), and the full nodes they hand
+/// what needs them to.
+mod withheld;
+#[cfg(test)]
+mod fuzz;
+/// WebSockets over HTTP/1.1, HTTP/2 and HTTP/3 (crate::edge::websocket).
+mod websocket;

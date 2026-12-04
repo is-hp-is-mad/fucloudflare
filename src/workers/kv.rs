@@ -2,6 +2,7 @@
 //! TTL, metadata, prefix/cursor pagination, and HLC/LWW peer sync.
 
 use crate::sync::clock::{unix_ms, HlcClock, SyncMeta};
+use crate::sync::storage::{self, Forward, Fwd, Placement};
 use crate::sync::{DomainDelta, SyncProvider};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -24,6 +25,10 @@ const DEFAULT_LIST_LIMIT: usize = 1000;
 pub struct KvNamespace {
     pub id: String,
     pub title: String,
+    /// Whose namespace it is (crate::tenancy::Reach): `None`, the
+    /// administrators'. Left out while `None`, so older nodes read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(default)]
     pub created_on: String,
     #[serde(default)]
@@ -39,9 +44,18 @@ pub struct KvEntryMeta {
     pub expiration: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// Bytes of the value, for the quotas of users' namespaces
+    /// (crate::workers::quota); entries from before it was kept have none,
+    /// and their blob is measured instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
     pub sync: SyncMeta,
 }
+
+/// The limits in effect, which the store asks for when a user's namespace
+/// is made or written (set once by whoever opens the store).
+type LimitsSource = Box<dyn Fn() -> crate::workers::quota::WorkerLimits + Send + Sync>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -53,6 +67,8 @@ struct KvIndex {
     /// `(namespace_id, key)` -> entry metadata
     entries: BTreeMap<String, BTreeMap<String, KvEntryMeta>>,
     entry_tombstones: BTreeMap<String, BTreeMap<String, SyncMeta>>,
+    /// Where each namespace's primary is (crate::sync::storage).
+    placements: BTreeMap<String, Placement>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +88,8 @@ struct KvDeltaPayload {
     ns_tombstones: Vec<(String, SyncMeta)>,
     entries: Vec<KvSyncEntry>,
     entry_tombstones: Vec<(String, String, SyncMeta)>,
+    /// (Not known to older builds, which leave it out.)
+    placements: Vec<(String, Placement)>,
 }
 
 pub struct KvStore {
@@ -83,6 +101,10 @@ pub struct KvStore {
     write_lock: Mutex<()>,
     /// In-memory blob fallback for `open_ephemeral` (`--role accelerate`).
     mem_blobs: Mutex<HashMap<(String, String), Bytes>>,
+    /// Where the quotas of users' namespaces come from; none: no quotas.
+    limits: std::sync::OnceLock<LimitsSource>,
+    /// How writes reach a namespace's primary on another node.
+    forward: std::sync::OnceLock<Arc<dyn Forward>>,
 }
 
 fn now_iso() -> String {
@@ -113,6 +135,22 @@ pub(crate) fn is_valid_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// What a put must keep to, wherever it is made: checked again by the
+/// primary for a put another node sent it.
+fn validate_put(key: &str, value: &[u8], metadata: Option<&Value>) -> Result<(), String> {
+    validate_key(key)?;
+    if value.len() > MAX_VALUE_BYTES {
+        return Err(format!("KV value exceeds {MAX_VALUE_BYTES} bytes"));
+    }
+    if let Some(m) = metadata {
+        let serialized = serde_json::to_vec(m).map_err(|e| e.to_string())?;
+        if serialized.len() > MAX_METADATA_BYTES {
+            return Err(format!("KV metadata exceeds {MAX_METADATA_BYTES} bytes"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_key(key: &str) -> Result<(), String> {
     if key.is_empty() || key.len() > MAX_KEY_BYTES {
         return Err(format!("KV key length must be 1..={MAX_KEY_BYTES} bytes"));
@@ -125,7 +163,7 @@ fn validate_key(key: &str) -> Result<(), String> {
 
 impl KvStore {
     pub fn open(dir: PathBuf, clock: Arc<HlcClock>, sync_node: String) -> anyhow::Result<Arc<Self>> {
-        std::fs::create_dir_all(&dir)?;
+        crate::auth::private_dir(&dir)?;
         let idx_path = dir.join("index.json");
         let mut idx: KvIndex = match std::fs::read(&idx_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -144,6 +182,8 @@ impl KvStore {
             index: Mutex::new(idx),
             write_lock: Mutex::new(()),
             mem_blobs: Mutex::new(HashMap::new()),
+            limits: std::sync::OnceLock::new(),
+            forward: std::sync::OnceLock::new(),
         }))
     }
 
@@ -158,7 +198,52 @@ impl KvStore {
             index: Mutex::new(idx),
             write_lock: Mutex::new(()),
             mem_blobs: Mutex::new(HashMap::new()),
+            limits: std::sync::OnceLock::new(),
+            forward: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Hold users' namespaces to the quotas `limits` gives
+    /// (crate::workers::quota), asked for at each write.
+    pub fn set_limits(&self, limits: impl Fn() -> crate::workers::quota::WorkerLimits + Send + Sync + 'static) {
+        let _ = self.limits.set(Box::new(limits));
+    }
+
+    /// Bytes of an entry's value: as kept, or measured.
+    fn entry_size(&self, ns_id: &str, e: &KvEntryMeta) -> u64 {
+        if let Some(n) = e.size {
+            return n;
+        }
+        match &self.dir {
+            Some(dir) => std::fs::metadata(dir.join("blobs").join(ns_id).join(key_blob_name(&e.key))).map_or(0, |m| m.len()),
+            None => self.mem_blobs.lock().unwrap().get(&(ns_id.to_string(), e.key.clone())).map_or(0, |b| b.len() as u64),
+        }
+    }
+
+    /// What the account `owner` keeps: namespaces, keys that have not
+    /// expired, and the bytes of their values; `skip` (a namespace and a
+    /// key) is left out, as a put is about to replace it.
+    fn usage_in(&self, idx: &KvIndex, owner: Option<&str>, skip: Option<(&str, &str)>) -> (u64, u64, u64) {
+        let now = now_secs();
+        let mut out = (0, 0, 0);
+        for ns in idx.namespaces.values().filter(|n| n.owner.as_deref() == owner) {
+            out.0 += 1;
+            for e in idx.entries.get(&ns.id).into_iter().flat_map(|m| m.values()) {
+                if e.expiration.is_some_and(|exp| exp <= now) || skip == Some((ns.id.as_str(), e.key.as_str())) {
+                    continue;
+                }
+                out.1 += 1;
+                out.2 += self.entry_size(&ns.id, e);
+            }
+        }
+        out
+    }
+
+    /// What the account `owner` keeps: `{namespaces, keys, bytes}`.
+    pub fn usage(&self, owner: Option<&str>) -> Value {
+        let idx = self.index.lock().unwrap();
+        let (namespaces, keys, bytes) = self.usage_in(&idx, owner, None);
+        json!({ "namespaces": namespaces, "keys": keys, "bytes": bytes })
     }
 
     fn save_index_snapshot(&self, idx: &KvIndex) -> Result<(), String> {
@@ -222,6 +307,152 @@ impl KvStore {
         self.clock.stamp(&node, deleted, idx.local_rev)
     }
 
+    // ---- Primaries (crate::sync::storage) ----
+
+    /// Writes to a namespace whose primary is another node are sent there.
+    pub fn set_forward(&self, forward: Arc<dyn Forward>) {
+        let _ = self.forward.set(forward);
+    }
+
+    fn me(&self) -> String {
+        self.sync_node.read().unwrap().clone()
+    }
+
+    pub fn placement(&self, ns_id: &str) -> Option<Placement> {
+        self.index.lock().unwrap().placements.get(ns_id).cloned()
+    }
+
+    /// Where a write to `ns_id` goes, when not here: its primary; for a
+    /// namespace with none yet, made here unless this node writes nothing
+    /// (accelerate), which asks the leader.
+    fn primary_route(&self, ns_id: &str) -> Option<(Arc<dyn Forward>, String)> {
+        let f = self.forward.get()?.clone();
+        let node = match self.placement(ns_id) {
+            Some(p) => p.node,
+            None if self.read_only.load(Ordering::Relaxed) => f.leader(),
+            None => return None,
+        };
+        (!node.is_empty() && node != f.me()).then_some((f, node))
+    }
+
+    fn leader_route(&self) -> Option<(Arc<dyn Forward>, String)> {
+        let f = self.forward.get()?.clone();
+        let leader = f.leader();
+        (!leader.is_empty() && leader != f.me()).then_some((f, leader))
+    }
+
+    /// Send a write to `node`: its answer; `None` when it is to be made here
+    /// after all (that node is down or runs an older build, and this one
+    /// may write: KV stays available, last write wins as before).
+    fn sent(&self, f: &Arc<dyn Forward>, node: &str, req: Value) -> Result<Option<Value>, String> {
+        match f.call(node, req) {
+            Ok(v) => Ok(Some(v)),
+            Err(Fwd::Refused(e)) => Err(e),
+            Err(e) if self.read_only.load(Ordering::Relaxed) => Err(format!("KV write not made: {e}")),
+            Err(e) => {
+                tracing::warn!("KV write made on this node instead of on {node}: {e}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Take what the primary did (`{"delta": KvDeltaPayload}`) at once.
+    fn adopt(&self, v: &Value) {
+        if v["delta"].is_null() {
+            return;
+        }
+        let delta = DomainDelta { domain: "kv".into(), epoch: String::new(), from_rev: 0, to_rev: 0, full_resync: false, payload: v["delta"].clone() };
+        if let Err(e) = self.merge_delta(&delta, &self.clock) {
+            tracing::warn!("KV write made on the primary, not yet here: {e}");
+        }
+    }
+
+    /// The namespaces without a primary (made by older builds).
+    pub fn unplaced(&self) -> Vec<String> {
+        let idx = self.index.lock().unwrap();
+        idx.namespaces.keys().filter(|id| !idx.placements.contains_key(*id)).cloned().collect()
+    }
+
+    /// Give `ns_id` its first primary, unless it has one.
+    pub fn place(&self, ns_id: &str, node: &str) {
+        let _w = self.write_lock.lock().unwrap();
+        let mut idx = self.index.lock().unwrap().clone();
+        if !idx.namespaces.contains_key(ns_id) || idx.placements.contains_key(ns_id) {
+            return;
+        }
+        let sync = self.stamp(&mut idx, false);
+        idx.placements.insert(ns_id.into(), Placement { node: node.into(), term: 1, sync, ..Default::default() });
+        if self.save_index_snapshot(&idx).is_ok() {
+            *self.index.lock().unwrap() = idx;
+        }
+    }
+
+    /// Make `node` the primary of `ns_id`. KV needs no hand-over: what the
+    /// old primary wrote last reaches the new one by gossip, and the newest
+    /// write of each key wins there as everywhere.
+    pub fn set_primary(&self, ns_id: &str, node: &str) -> Result<Placement, String> {
+        let node = node.trim().to_ascii_lowercase();
+        if node.is_empty() {
+            return Err("name the node that is to be the primary".into());
+        }
+        let _w = self.write_lock.lock().unwrap();
+        let mut idx = self.index.lock().unwrap().clone();
+        if !idx.namespaces.contains_key(ns_id) {
+            return Err(format!("KV namespace '{ns_id}' not found"));
+        }
+        let term = idx.placements.get(ns_id).map_or(0, |p| p.term) + 1;
+        let sync = self.stamp(&mut idx, false);
+        let p = Placement { node, term, sync, ..Default::default() };
+        idx.placements.insert(ns_id.into(), p.clone());
+        self.save_index_snapshot(&idx)?;
+        *self.index.lock().unwrap() = idx;
+        Ok(p)
+    }
+
+    /// A write another node sent here (`POST /replication/storage`).
+    pub fn serve(&self, req: &Value) -> Result<Value, Fwd> {
+        let s = |k: &str| req[k].as_str().unwrap_or_default().to_string();
+        let refused = Fwd::Refused;
+        let op = s("op");
+        // a write for a namespace whose primary this node is not: sent on
+        if matches!(op.as_str(), "put" | "delete" | "copy_ns") {
+            let ns = if op == "copy_ns" { s("to") } else { s("ns_id") };
+            if let Some((f, primary)) = self.placement(&ns).map(|p| p.node).filter(|n| *n != self.me()).and_then(|n| Some((self.forward.get()?.clone(), n))) {
+                return storage::pass_on(&*f, &primary, req);
+            }
+        }
+        match op.as_str() {
+            "put" => {
+                let value = B64.decode(s("value_b64")).map_err(|e| refused(e.to_string()))?;
+                let metadata = Some(req["metadata"].clone()).filter(|m| !m.is_null());
+                validate_put(&s("key"), &value, metadata.as_ref()).map_err(refused)?;
+                let sync = self.put_here(&s("ns_id"), &s("key"), &value, req["expiration"].as_u64(), metadata).map_err(refused)?;
+                Ok(json!({ "sync": sync }))
+            }
+            "delete" => {
+                validate_key(&s("key")).map_err(refused)?;
+                let sync = self.delete_here(&s("ns_id"), &s("key")).map_err(refused)?;
+                Ok(json!({ "sync": sync }))
+            }
+            "copy_ns" => Ok(json!({ "copied": self.copy_here(&s("from"), &s("to")).map_err(refused)? })),
+            "create_ns" => {
+                // the account it is made for, held to its quota here
+                let owner = req["owner"].as_str().filter(|o| !o.is_empty()).map(str::to_string);
+                let (ns, p) = self.create_here(&s("title"), owner, &s("primary")).map_err(refused)?;
+                Ok(json!({ "namespace": ns, "delta": { "namespaces": [&ns], "placements": [[&ns.id, p]] } }))
+            }
+            "rename_ns" => {
+                let ns = self.rename_here(&s("ns_id"), &s("title")).map_err(refused)?;
+                Ok(json!({ "namespace": ns, "delta": { "namespaces": [&ns] } }))
+            }
+            "delete_ns" => {
+                let tomb = self.delete_ns_here(&s("ns_id")).map_err(refused)?;
+                Ok(json!({ "delta": { "ns_tombstones": [[s("ns_id"), tomb]] } }))
+            }
+            other => Err(refused(format!("unknown KV request '{other}'"))),
+        }
+    }
+
     // ---- Namespace management ----
 
     pub fn list_namespaces(&self) -> Vec<KvNamespace> {
@@ -233,6 +464,37 @@ impl KvStore {
     }
 
     pub fn create_namespace(&self, title: &str) -> Result<KvNamespace, String> {
+        self.create_namespace_for(title, None)
+    }
+
+    /// Make a namespace of the account `owner` (`None`: the
+    /// administrators'); a user's account stays within its quota of
+    /// namespaces. Titles are unique within an account.
+    pub fn create_namespace_for(&self, title: &str, owner: Option<String>) -> Result<KvNamespace, String> {
+        self.create_namespace_on(title, owner, None)
+    }
+
+    /// Make a namespace of `owner` whose primary is `primary` (by default
+    /// this node). It is made on the leader, so that two nodes never make
+    /// two namespaces of one title, and the leader holds the account to its
+    /// quota.
+    pub fn create_namespace_on(&self, title: &str, owner: Option<String>, primary: Option<&str>) -> Result<KvNamespace, String> {
+        let primary = primary.map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()).unwrap_or_else(|| self.me());
+        if let Some((f, leader)) = self.leader_route() {
+            let req = json!({ "store": "kv", "op": "create_ns", "title": title, "owner": owner, "primary": primary });
+            match self.sent(&f, &leader, req) {
+                Ok(Some(v)) => {
+                    self.adopt(&v);
+                    return serde_json::from_value(v["namespace"].clone()).map_err(|e| e.to_string());
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.create_here(title, owner, &primary).map(|(ns, _)| ns)
+    }
+
+    fn create_here(&self, title: &str, owner: Option<String>, primary: &str) -> Result<(KvNamespace, Placement), String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("read-only accelerate node".into());
         }
@@ -242,26 +504,46 @@ impl KvStore {
         }
         let _w = self.write_lock.lock().unwrap();
         let mut idx = self.index.lock().unwrap().clone();
-        if idx.namespaces.values().any(|n| n.title == title) {
+        if idx.namespaces.values().any(|n| n.title == title && n.owner == owner) {
             return Err(format!("KV namespace '{title}' already exists"));
+        }
+        if let (Some(_), Some(limits)) = (&owner, self.limits.get()) {
+            let max = limits().kv_namespaces;
+            crate::workers::quota::Quota::KvNamespaces.within(self.usage_in(&idx, owner.as_deref(), None).0 + 1, max)?;
         }
         let ts = now_iso();
         let sync = self.stamp(&mut idx, false);
         let ns = KvNamespace {
             id: new_id(),
             title: title.to_string(),
+            owner,
             created_on: ts.clone(),
             modified_on: ts,
             sync,
         };
+        let placement = Placement { node: primary.to_string(), term: 1, sync: self.stamp(&mut idx, false), ..Default::default() };
         idx.ns_tombstones.remove(&ns.id);
         idx.namespaces.insert(ns.id.clone(), ns.clone());
+        idx.placements.insert(ns.id.clone(), placement.clone());
         self.save_index_snapshot(&idx)?;
         *self.index.lock().unwrap() = idx;
-        Ok(ns)
+        Ok((ns, placement))
     }
 
     pub fn rename_namespace(&self, id: &str, title: &str) -> Result<KvNamespace, String> {
+        if let Some((f, leader)) = self.leader_route() {
+            match self.sent(&f, &leader, json!({ "store": "kv", "op": "rename_ns", "ns_id": id, "title": title }))? {
+                Some(v) => {
+                    self.adopt(&v);
+                    return serde_json::from_value(v["namespace"].clone()).map_err(|e| e.to_string());
+                }
+                None => {}
+            }
+        }
+        self.rename_here(id, title)
+    }
+
+    fn rename_here(&self, id: &str, title: &str) -> Result<KvNamespace, String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("read-only accelerate node".into());
         }
@@ -271,10 +553,10 @@ impl KvStore {
         }
         let _w = self.write_lock.lock().unwrap();
         let mut idx = self.index.lock().unwrap().clone();
-        if !idx.namespaces.contains_key(id) {
+        let Some(owner) = idx.namespaces.get(id).map(|n| n.owner.clone()) else {
             return Err("namespace not found".into());
-        }
-        if idx.namespaces.values().any(|n| n.id != id && n.title == title) {
+        };
+        if idx.namespaces.values().any(|n| n.id != id && n.title == title && n.owner == owner) {
             return Err(format!("KV namespace '{title}' already exists"));
         }
         let sync = self.stamp(&mut idx, false);
@@ -289,6 +571,19 @@ impl KvStore {
     }
 
     pub fn delete_namespace(&self, id: &str) -> Result<(), String> {
+        if let Some((f, leader)) = self.leader_route() {
+            match self.sent(&f, &leader, json!({ "store": "kv", "op": "delete_ns", "ns_id": id }))? {
+                Some(v) => {
+                    self.adopt(&v);
+                    return Ok(());
+                }
+                None => {}
+            }
+        }
+        self.delete_ns_here(id).map(|_| ())
+    }
+
+    fn delete_ns_here(&self, id: &str) -> Result<SyncMeta, String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("read-only accelerate node".into());
         }
@@ -298,9 +593,10 @@ impl KvStore {
             return Err("namespace not found".into());
         }
         let tomb = self.stamp(&mut idx, true);
-        idx.ns_tombstones.insert(id.to_string(), tomb);
+        idx.ns_tombstones.insert(id.to_string(), tomb.clone());
         idx.entries.remove(id);
         idx.entry_tombstones.remove(id);
+        idx.placements.remove(id);
         self.save_index_snapshot(&idx)?;
         *self.index.lock().unwrap() = idx;
         if let Some(dir) = &self.dir {
@@ -310,7 +606,7 @@ impl KvStore {
         } else {
             self.mem_blobs.lock().unwrap().retain(|(ns, _), _| ns != id);
         }
-        Ok(())
+        Ok(tomb)
     }
 
     // ---- Key-Value Operations ----
@@ -346,19 +642,7 @@ impl KvStore {
         expiration_ttl: Option<u64>,
         metadata: Option<Value>,
     ) -> Result<(), String> {
-        if self.read_only.load(Ordering::Relaxed) {
-            return Err("read-only accelerate node".into());
-        }
-        validate_key(key)?;
-        if value.len() > MAX_VALUE_BYTES {
-            return Err(format!("KV value exceeds {MAX_VALUE_BYTES} bytes"));
-        }
-        if let Some(m) = &metadata {
-            let serialized = serde_json::to_vec(m).map_err(|e| e.to_string())?;
-            if serialized.len() > MAX_METADATA_BYTES {
-                return Err(format!("KV metadata exceeds {MAX_METADATA_BYTES} bytes"));
-            }
-        }
+        validate_put(key, value, metadata.as_ref())?;
         let exp = match (expiration, expiration_ttl) {
             (Some(_), Some(_)) => return Err("cannot specify both expiration and expirationTtl".into()),
             (Some(e), None) => Some(e),
@@ -370,12 +654,37 @@ impl KvStore {
             }
             (None, None) => None,
         };
+        if let Some((f, primary)) = self.primary_route(ns_id) {
+            let req = json!({
+                "store": "kv", "op": "put", "ns_id": ns_id, "key": key,
+                "value_b64": B64.encode(value), "expiration": exp, "metadata": metadata,
+            });
+            if let Some(v) = self.sent(&f, &primary, req)? {
+                let sync: SyncMeta = serde_json::from_value(v["sync"].clone()).map_err(|e| e.to_string())?;
+                let entry = KvSyncEntry { ns_id: ns_id.into(), key: key.into(), expiration: exp, metadata, value_b64: B64.encode(value), sync };
+                self.adopt(&json!({ "delta": { "entries": [entry] } }));
+                return Ok(());
+            }
+        }
+        self.put_here(ns_id, key, value, exp, metadata).map(|_| ())
+    }
 
+    fn put_here(&self, ns_id: &str, key: &str, value: &[u8], exp: Option<u64>, metadata: Option<Value>) -> Result<SyncMeta, String> {
+        if self.read_only.load(Ordering::Relaxed) {
+            return Err("read-only accelerate node".into());
+        }
         let _w = self.write_lock.lock().unwrap();
         {
             let idx = self.index.lock().unwrap();
-            if !idx.namespaces.contains_key(ns_id) {
+            let Some(ns) = idx.namespaces.get(ns_id) else {
                 return Err(format!("KV namespace '{ns_id}' not found"));
+            };
+            // a user's account keeps its keys and bytes within its quotas
+            if let (Some(owner), Some(limits)) = (ns.owner.as_deref(), self.limits.get()) {
+                let l = limits();
+                let (_, keys, bytes) = self.usage_in(&idx, Some(owner), Some((ns_id, key)));
+                crate::workers::quota::Quota::KvKeys.within(keys + 1, l.kv_keys)?;
+                crate::workers::quota::Quota::KvBytes.within(bytes + value.len() as u64, l.kv_bytes)?;
             }
         }
         self.write_blob(ns_id, key, value)?;
@@ -390,19 +699,31 @@ impl KvStore {
                 key: key.to_string(),
                 expiration: exp,
                 metadata,
-                sync,
+                size: Some(value.len() as u64),
+                sync: sync.clone(),
             },
         );
         self.save_index_snapshot(&idx)?;
         *self.index.lock().unwrap() = idx;
-        Ok(())
+        Ok(sync)
     }
 
     pub fn delete(&self, ns_id: &str, key: &str) -> Result<(), String> {
+        validate_key(key)?;
+        if let Some((f, primary)) = self.primary_route(ns_id) {
+            if let Some(v) = self.sent(&f, &primary, json!({ "store": "kv", "op": "delete", "ns_id": ns_id, "key": key }))? {
+                let tomb: SyncMeta = serde_json::from_value(v["sync"].clone()).map_err(|e| e.to_string())?;
+                self.adopt(&json!({ "delta": { "entry_tombstones": [[ns_id, key, tomb]] } }));
+                return Ok(());
+            }
+        }
+        self.delete_here(ns_id, key).map(|_| ())
+    }
+
+    fn delete_here(&self, ns_id: &str, key: &str) -> Result<SyncMeta, String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("read-only accelerate node".into());
         }
-        validate_key(key)?;
         let _w = self.write_lock.lock().unwrap();
         let mut idx = self.index.lock().unwrap().clone();
         if !idx.namespaces.contains_key(ns_id) {
@@ -410,11 +731,11 @@ impl KvStore {
         }
         idx.entries.get_mut(ns_id).and_then(|m| m.remove(key));
         let tomb = self.stamp(&mut idx, true);
-        idx.entry_tombstones.entry(ns_id.to_string()).or_default().insert(key.to_string(), tomb);
+        idx.entry_tombstones.entry(ns_id.to_string()).or_default().insert(key.to_string(), tomb.clone());
         self.save_index_snapshot(&idx)?;
         *self.index.lock().unwrap() = idx;
         self.remove_blob(ns_id, key);
-        Ok(())
+        Ok(tomb)
     }
 
     /// How many entries of a namespace have not expired.
@@ -434,6 +755,16 @@ impl KvStore {
     /// the index is written once. `from` is only read. The number of
     /// entries copied.
     pub fn copy_namespace(&self, from: &str, to: &str) -> Result<usize, String> {
+        // made by the primary of `to`, from what it holds of `from`
+        if let Some((f, primary)) = self.primary_route(to) {
+            if let Some(v) = self.sent(&f, &primary, json!({ "store": "kv", "op": "copy_ns", "from": from, "to": to }))? {
+                return Ok(v["copied"].as_u64().unwrap_or(0) as usize);
+            }
+        }
+        self.copy_here(from, to)
+    }
+
+    fn copy_here(&self, from: &str, to: &str) -> Result<usize, String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("read-only accelerate node".into());
         }
@@ -474,7 +805,7 @@ impl KvStore {
             }
             idx.entries.entry(to.to_string()).or_default().insert(
                 e.key.clone(),
-                KvEntryMeta { key: e.key.clone(), expiration: e.expiration, metadata: e.metadata.clone(), sync },
+                KvEntryMeta { key: e.key.clone(), expiration: e.expiration, metadata: e.metadata.clone(), size: e.size, sync },
             );
         }
         self.save_index_snapshot(&idx)?;
@@ -592,6 +923,11 @@ impl SyncProvider for KvStore {
                 }
             }
         }
+        for (id, p) in &idx.placements {
+            if full_resync || p.sync.local_rev > threshold {
+                payload.placements.push((id.clone(), p.clone()));
+            }
+        }
 
         Ok(DomainDelta {
             domain: "kv".into(),
@@ -655,12 +991,26 @@ impl SyncProvider for KvStore {
                 }
                 idx.entries.remove(&id);
                 idx.entry_tombstones.remove(&id);
+                idx.placements.remove(&id);
                 idx.ns_tombstones.insert(id.clone(), tomb);
                 if let Some(dir) = &self.dir {
                     let _ = std::fs::remove_dir_all(dir.join("blobs").join(&id));
                 } else {
                     self.mem_blobs.lock().unwrap().retain(|(ns, _), _| ns != &id);
                 }
+            }
+        }
+
+        for (id, mut p) in payload.placements {
+            if !is_valid_id(&id) || idx.ns_tombstones.contains_key(&id) {
+                continue;
+            }
+            observe(&mut p.sync);
+            if idx.placements.get(&id).is_none_or(|cur| p.wins_over(cur)) {
+                idx.local_rev = idx.local_rev.saturating_add(1);
+                p.sync.local_rev = idx.local_rev;
+                idx.placements.insert(id, p);
+                changed = true;
             }
         }
 
@@ -691,6 +1041,7 @@ impl SyncProvider for KvStore {
                         key: e.key,
                         expiration: e.expiration,
                         metadata: e.metadata,
+                        size: Some(bytes.len() as u64),
                         sync: e.sync,
                     },
                 );
@@ -844,6 +1195,16 @@ pub fn host_kv_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_kv_directory_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fucf-kv-mode-{}", uuid::Uuid::new_v4().simple()));
+        let _kv = KvStore::open(dir.clone(), Arc::new(HlcClock::default()), "au".into()).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn kv_crud_ttl_bounds_list_and_sync() {

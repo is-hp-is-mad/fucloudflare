@@ -130,6 +130,8 @@ impl AuthService {
         }
         env.extend(self.vars.clone());
         env.extend(self.secrets.clone());
+        // set by fucf alone, for one run (crate::api::auth_service_call)
+        env.remove(INTERNAL_VAR);
         env
     }
 
@@ -140,6 +142,8 @@ impl AuthService {
             return None;
         }
         Some(WorkerScript {
+            secret_vars: None,
+            owner: None,
             name: SCRIPT_NAME.to_string(),
             script: SOURCE.to_string(),
             vars: self.env(),
@@ -155,6 +159,11 @@ impl AuthService {
         })
     }
 }
+
+/// The variable that carries the key of a call fucf makes to the
+/// provider's administrators' API (crate::api::auth_service_call): set for
+/// that one run and never otherwise, so no visitor can present the key.
+pub const INTERNAL_VAR: &str = "FUCF_INTERNAL_KEY";
 
 /// The settings, if they were ever saved.
 pub fn current(d: &Data) -> Option<&AuthService> {
@@ -219,6 +228,9 @@ fn check_entry(kind: &str, name: &str, value: &str) -> Result<(), String> {
     }
     if name == KV_BINDING || name == D1_BINDING {
         return Err(format!("{kind} '{name}': that name is the binding to the reserved storage"));
+    }
+    if name == INTERNAL_VAR {
+        return Err(format!("{kind} '{name}': that name is fucf's own"));
     }
     if value.len() > MAX_VALUE_BYTES {
         return Err(format!("{kind} '{name}': at most {MAX_VALUE_BYTES} bytes"));
@@ -438,19 +450,21 @@ pub fn trial_update(d: &Data, u: &Update) -> Result<(), StoreError> {
 
 /// The reserved storage: the ids the settings name if both are still there,
 /// else a namespace and a database titled [`STORAGE_TITLE`] that no script
-/// is bound to (left from earlier settings), else new ones.
+/// is bound to (left from earlier settings), else new ones. Only the
+/// administrators' storage is ever taken: a user may well call theirs
+/// [`STORAGE_TITLE`], and must not have it become the service's.
 pub fn ensure_storage(kv: &KvStore, d1: &D1Store, cur: Option<&AuthService>, workers: &[WorkerScript]) -> Result<(String, String), StoreError> {
     let bound = |id: &str| workers.iter().any(|w| w.kv_bindings.values().chain(w.d1_bindings.values()).any(|b| b == id));
-    let kv_id = match cur.map(|s| s.kv_namespace_id.as_str()).filter(|id| !id.is_empty() && kv.get_namespace(id).is_some()) {
+    let kv_id = match cur.map(|s| s.kv_namespace_id.as_str()).filter(|id| !id.is_empty() && kv.get_namespace(id).is_some_and(|n| n.owner.is_none())) {
         Some(id) => id.to_string(),
-        None => match kv.list_namespaces().into_iter().find(|n| n.title == STORAGE_TITLE && !bound(&n.id)) {
+        None => match kv.list_namespaces().into_iter().find(|n| n.title == STORAGE_TITLE && n.owner.is_none() && !bound(&n.id)) {
             Some(n) => n.id,
             None => kv.create_namespace(STORAGE_TITLE).map_err(StoreError::Conflict)?.id,
         },
     };
-    let db_id = match cur.map(|s| s.d1_database_id.as_str()).filter(|id| !id.is_empty() && d1.get_database(id).is_some()) {
+    let db_id = match cur.map(|s| s.d1_database_id.as_str()).filter(|id| !id.is_empty() && d1.get_database(id).is_some_and(|db| db.owner.is_none())) {
         Some(id) => id.to_string(),
-        None => match d1.list_databases().into_iter().find(|db| db.name == STORAGE_TITLE && !bound(&db.id)) {
+        None => match d1.list_databases().into_iter().find(|db| db.name == STORAGE_TITLE && db.owner.is_none() && !bound(&db.id)) {
             Some(db) => db.id,
             None => d1.create_database(STORAGE_TITLE).map_err(StoreError::Conflict)?.id,
         },
