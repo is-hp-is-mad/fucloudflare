@@ -18,9 +18,12 @@ for (const scheme of ["light", "dark"]) {
       await page.goto(origin + "/login", { waitUntil: "networkidle" });
       await page.screenshot({ path: `${out}/auth-${tag}-login.png`, fullPage: true });
       if (vp === "desktop") {
-        await page.click("#tab-register"); await page.waitForTimeout(200);
-        await page.screenshot({ path: `${out}/auth-${tag}-register.png`, fullPage: true });
-        await page.click("#tab-login");
+        // registration closes once the first account exists: the tab is hidden then
+        if (await page.isVisible("#tab-register")) {
+          await page.click("#tab-register"); await page.waitForTimeout(200);
+          await page.screenshot({ path: `${out}/auth-${tag}-register.png`, fullPage: true });
+          await page.click("#tab-login");
+        }
         await page.fill("#login-id", "nobody"); await page.fill("#login-pw", "wrong password");
         await page.click("#form-login button[type=submit]"); await page.waitForTimeout(600);
         await page.screenshot({ path: `${out}/auth-${tag}-login-error.png`, fullPage: true });

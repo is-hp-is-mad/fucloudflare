@@ -8,3 +8,5 @@
 88f102d047020b4fa1d68e584c044238db725e52:src/api.rs:generic-api-key:4347
 # RFC 6455's sample Sec-WebSocket-Key ("the sample nonce" in base64), lowercased in a tunnel test, not a secret.
 65f5c0c2e3b450decf80b33d9c3a1524cbe4788a:src/edge/tests/tunnel.rs:generic-api-key:225
+# WAF benign-traffic corpus: a made-up bearer JWT ("signature-value" as its signature), a test sample, not a token.
+56a5f93736792aaee7aa578d0e6c79d825892118:src/edge/wafscore/corpus.rs:jwt:148
