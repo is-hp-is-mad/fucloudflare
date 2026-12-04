@@ -846,6 +846,7 @@ fn fingerprint(data: &Data) -> String {
     normalized.epoch.clear();
     normalized.local_rev = 0;
     normalized.gc_floor_rev = 0;
+    normalized.email_destinations_adopted = false; // node-local: whether this node adopted forwarding rules' destinations
     let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
     ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect()
 }
