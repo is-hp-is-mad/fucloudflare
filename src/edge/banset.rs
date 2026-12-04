@@ -336,6 +336,7 @@ mod tests {
             user_agent: String::new(),
             asn: 0,
             threat: 0,
+            weak: false,
         }
     }
 

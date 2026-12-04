@@ -2,8 +2,10 @@
 //! addresses that keep attacking it go into one firewall rule of the zone's
 //! own (`managed_by: auto_firewall`), each for a while, then out again.
 //!
-//! What counts: managed-rule hits (blocked or logged), firewall blocks and
-//! rate limit hits. Each address that has `threshold` of them within
+//! What counts: managed-rule blocks the ruleset is sure of (found in the
+//! URI, a header or a form field, or certain wherever: see
+//! super::wafscore::Hit::confident; not those only logged), firewall blocks
+//! and rate limit hits. Each address that has `threshold` of them within
 //! `window` seconds is banned for `ban` seconds (more attacks while banned
 //! extend it). IPv6 addresses are taken by /64, the size one gets. The
 //! fleet's own addresses and non-public ones are never banned.
@@ -54,7 +56,8 @@ fn culprit(ip: &str, spared: &HashSet<IpAddr>) -> Option<String> {
 /// Does the event tell of an attack?
 fn counts(e: &Event) -> bool {
     match e.source.as_str() {
-        "managed" | "ratelimit" => true,
+        "managed" => e.action == "block" && !e.weak,
+        "ratelimit" => true,
         "firewall" => e.action == "block",
         _ => false,
     }
@@ -305,6 +308,7 @@ mod tests {
             user_agent: String::new(),
             asn: 0,
             threat: 0,
+            weak: false,
         }
     }
 
@@ -333,6 +337,26 @@ mod tests {
         assert_eq!(expression(&out), "ip.src in {2001:4860::/64 4.4.4.4 8.8.4.4}");
         assert!(crate::expr::Expr::parse(&expression(&out)).is_ok());
         assert!(bans(&[], now + 4000, &settings, &out, &spared).is_empty(), "and then they are all gone");
+    }
+
+    #[test]
+    fn only_sure_managed_blocks_count() {
+        let now = 1_800_000_000;
+        let settings = Settings { auto_firewall: true, auto_firewall_threshold: 3, ..Settings::default() };
+        let mut events = Vec::new();
+        for _ in 0..5 {
+            // a prompt with shell commands in an API's body, and hits only logged
+            events.push(Event { weak: true, ..event("8.8.8.8", "managed", "block", now) });
+            events.push(event("8.8.4.4", "managed", "log", now));
+            // a scanner after .env
+            events.push(event("1.1.1.1", "managed", "block", now));
+        }
+        let out = bans(&events, now, &settings, &BTreeMap::new(), &HashSet::new());
+        assert_eq!(out.keys().map(String::as_str).collect::<Vec<_>>(), vec!["1.1.1.1"]);
+        // an event from a node before this (no `weak`) counts as it did
+        let old: Event = serde_json::from_value(serde_json::json!({ "ray_id": "r", "occurred_at": "2026-01-01T00:00:00Z", "zone_id": "z", "source": "managed", "rule_id": "100004", "description": "", "action": "block", "client_ip": "8.8.8.8", "host": "h", "method": "GET", "uri": "/", "user_agent": "" })).unwrap();
+        assert!(counts(&old));
+        assert!(!serde_json::to_string(&old).unwrap().contains("weak"), "and is sent as it came");
     }
 
     #[tokio::test]

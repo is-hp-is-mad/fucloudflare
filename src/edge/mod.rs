@@ -42,6 +42,7 @@ pub mod tierfetch;
 pub mod tunnel;
 pub mod upstream;
 pub mod waf;
+pub mod wafscore;
 pub mod waiting;
 pub mod warp;
 pub mod webanalytics;

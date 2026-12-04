@@ -974,6 +974,7 @@ mod tests {
             user_agent: String::new(),
             asn: 0,
             threat: 0,
+            weak: false,
         };
         let events = vec![
             event(hour + 10, "CVE-2021-41773", "CVE-2021-41773: Apache [KEV]"),
@@ -1306,6 +1307,7 @@ mod tests {
             user_agent: String::new(),
             asn: 0,
             threat: 0,
+            weak: false,
         };
         waf.absorb("eu", vec![event(now, "origin"), event(now - 60, "origin"), event(now - 400, "origin"), event(now, "firewall")]);
 

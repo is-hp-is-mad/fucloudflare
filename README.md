@@ -202,7 +202,10 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `ssl` | `flexible`(默认) / `full` / `strict` | 回源用 HTTP / HTTPS 不验证书 / HTTPS 验证书 |
 | `mtls` | `off`(默认) / `on` | 只接受出示了有效客户端证书的访客，其余一律 403，见"访客客户端证书（mTLS）" |
 | `always_use_https` | bool（默认关） | HTTP 301 到 HTTPS |
-| `waf` | `block`(默认) / `log` / `off` | 托管规则集模式 |
+| `waf` | `block`(默认) / `log` / `off` | 托管规则集模式（见"托管规则集"） |
+| `waf_sensitivity` | `medium`(默认) / `high` / `low` | 托管规则集多少分就动手：高 5 分、中 10 分、低 20 分 |
+| `waf_relax_authenticated` | bool（默认关） | 带像样 API 凭证（`Authorization`、`x-api-key` 等）的请求，JSON 或文本正文再按四分之一计分 |
+| `waf_exceptions` | 数组（默认空，最多 64 条） | 托管规则的例外：按主机名、路径、规则编号、请求位置跳过 |
 | `vuln_patches` | `default`(默认) / `off` | 漏洞虚拟补丁：`default` 跟随账户设置，`off` 这个域名不检查（见"漏洞虚拟补丁"）；和 `waf` 无关 |
 | `development_mode` | bool（默认关） | 绕过缓存 |
 | `http2` | bool（默认开） | 向访客提供 HTTP/2；关闭后 TCP 上只有 HTTP/1.1 |
@@ -1043,14 +1046,74 @@ Cursor（`~/.cursor/mcp.json` 或项目里的 `.cursor/mcp.json`）可以直接�
 - OpenAPI：`POST /zones/{id}/api_gateway/openapi` 的请求体就是 OpenAPI 3 文档，**只读 JSON**（依赖里没有 YAML 解析器，YAML 请先转换），最大 2 MiB。读 `servers`（得到主机名和路径前缀，相对地址和没有 servers 时用 `?host=` 或根域）、`paths` 和各方法、`requestBody`（`required` 和 JSON 媒体类型的 schema，跟随 `#/components/...` 引用）。参数不检查；schema 里不支持的部分、部分模板的路径（如 `/files/{name}.json`）、域名之外的 servers 都会跳过，并列在返回的 `upload_details.warnings` 里。跳过 schema 的部分只会让检查更宽松，不会误拦。已有的接口按方法、主机名和路径更新，导入不会删除接口；要么全部导入，要么一个也不导入。
 - 令牌权限是 `API Gateway Read` / `API Gateway Write`。和 Cloudflare 的区别：没有按流量自动发现接口，没有按接口单独设置的动作，不检查参数、`format` 和 `pattern`。
 
+## 托管规则集
+
+区域设置 `waf`（面板：域名 → 安全 → 托管 WAF 规则集）开启时，每个请求按字段打分，而不是整段原文去匹配正则：
+真实攻击照拦，正文里本来就满是 shell 命令、SQL、HTML 的请求（AI 接口的提示词、工具调用和输出）照常通过。
+
+- 拆字段：路径、每个查询参数（名和值）、请求头，正文按 `Content-Type` 拆：urlencoded 和 multipart 表单的每个字段
+  （上传文件的文件名算字段，内容算文本）、JSON 里的每个字符串（键也算；超过 1 MiB 只读到的前面部分也照样拆）、其他当一整段文本。
+  二进制正文（前 4 KiB 里有 NUL 字节或不是 UTF-8：图片、压缩包、protobuf 等）不看。`Content-Type` 和内容对得上才照它的说法读；
+  没有类型，或者内容和类型对不上（声称 JSON 却不像 JSON、声称图片却是文本），就以 `{` 或 `[` 开头当 JSON，像 `a=b&c=d` 当表单，其余当文本，
+  因为源站可能不管类型照样这么读。
+- 识别：大多数规则不是关键词表，而是按值会被塞进去的地方去读，看攻击需要的结构在不在。
+  SQL（`100001`）把值按 SQL 词法拆三遍（裸放、放进 `'…'`、放进 `"…"`），找引号闭合后接 SQL（`' OR '1'='1`、`admin'--`）、带列的 `UNION SELECT`、
+  分号后的第二条语句、恒真条件、延时 / 读写文件 / 报错注入函数、读系统表；O'Brien、"select a union card" 不算。
+  XSS（`100002`）先解实体，再按浏览器的读法拆标签和属性：script 元素、带脚本的事件属性、属性里的 `javascript:` / `data:`、闭合页面属性再加事件或标签、闭合脚本字符串；
+  `<b>`、`<a href>`、嵌入 `https://` 网站的视频不算，句子里提到 `<script>` 只算一点。
+  命令注入（`100004`）在每个能开始新命令的位置（`;`、`|`、`&&`、`||`、`&`、参数里的换行、`$(…)`、反引号）取出命令名，去掉 shell 的引号和 `${IFS}` 把戏
+  （`c'a't`、`/???/c?t`、`{cat,/etc/passwd}`）后查表；id、cat、ping 这种也是英文单词的，后面得跟着选项、路径之类才算，所以 "Note; id card"、"Tom & Jerry" 是句子；
+  反弹 shell、下载后管道给 shell 是确定的。路径穿越（`100003`）算往上爬了几层、目标敏不敏感、有没有绕过过滤的写法。
+  另外新加了 SSRF（`100008`：云元数据地址、改写过的内网地址、gopher/dict、URL 类参数指向内网）、模板注入（`100009`）、XXE（`100010`）、
+  协议异常（`100011`：参数里换行接响应头、同时带 Content-Length 和 Transfer-Encoding、怪编码、NUL、TRACE），Log4Shell 也认嵌套查找拼出来的 `jndi`。
+  请求头只在源站常用的几个里找攻击（Cookie 按每个 cookie 拆开、Referer、User-Agent、X-Forwarded-For 之类），Log4Shell 所有请求头都看。
+- 计分：确定 20 分、强 10 分、弱 5 分。参数名对得上的（`cmd=` 对命令、`file=`/`page=` 对路径、`url=` 对 SSRF、`id=`/`sort=` 对 SQL、`template=`）
+  这条规则多算一半；再解码一次才露出来的也多算一半。同一字段里每条规则取最强的发现，不同规则相加。
+- 看位置：路径、查询参数、请求头、cookie、表单字段、短 JSON 字符串全算；64 字节以上的多行表单字段（文本框）算一半；像正文或代码的 JSON 字符串或文本正文
+  （64 字节以上并且有换行、十个词以上或超过 256 字节）算四分之一；上传文件的内容同样四分之一；这几种只取最强的一条规则。
+  模型接口请求里的对话（Anthropic、OpenAI 的 chat / responses / embeddings、Gemini、Ollama 的消息、系统提示、工具和工具调用）和 MCP 的 `tools/call`
+  算五分之一，参数名也不加分：一个确定特征只有 4 分，任何灵敏度都不会因此拦，但试算里看得到。对话按 JSON 的形状认（`messages` 带角色、`contents` 带 parts 等），
+  不看路径，所以中间套一层网关也认得出；这类请求的 URI、请求头和对话以外的字段照常全算。
+  `waf_relax_authenticated`（默认关）开着时，带像样凭证（20 位以上、至少 12 种字符的 token，或用户名密码都在的 Basic；`Bearer x` 不算）的请求，
+  JSON 或文本正文再乘四分之一，给满是代码又不是对话格式的内部 API 用。
+- 整体加分：一个请求的分数是它最差那个字段的分数，再加最多 10 分（最差字段至少算一半时才加）：三个以上全额参数同时命中 +5，
+  访客 IP 威胁分 80 以上 +5、60 以上 +3，同一 IP 最近几分钟在这个节点上有把握的命中按次数的四分之一加（每 15 分钟减半，最多 10）。
+  只记录（`waf: log`）的命中不计入下次加分，也不计入自动防火墙。
+- 分数到 `waf_sensitivity` 的线就拦截（`waf: log` 时只记录）：`high` 5 分（参数里一个弱特征就算）、`medium` 10 分（默认，参数里一个强特征）、
+  `low` 20 分（参数里一个确定特征，或同一参数里两条规则的强特征）。
+
+默认设置下，Claude Code 之类发给模型接口的请求能过（对话里有 `npm test && bash deploy.sh`、`cat ../../etc/passwd`、`' OR '1'='1`、`<script>` 都没关系），
+`/.env` 探测、`?file=../../etc/passwd`、`?host=1;cat /etc/passwd`、表单里的 `user=admin' or '1'='1`、短 JSON 字段 `{"host":"x; cat /etc/passwd"}`（带不带凭证都一样）、
+任何请求头里的 `${jndi:…}`、扫描器照样拦。
+
+代码里带了一份语料（`src/edge/wafscore/corpus.rs`）：94 个正常请求（Claude Code、OpenAI、Gemini、Ollama、MCP 的调用，里面有命令、SQL、HTML、文件路径；
+OAuth 跳回 localhost、带撇号的表单、CMS 文章、webhook、上传、XML、cookie）和 181 个攻击（每条规则都有，放在查询参数、JSON、表单、multipart、请求头、cookie 里，
+有双重编码和混淆）。`medium` 下正常请求 0 个被拦、攻击 0 个漏过；`high` 会多拦 9 个正常请求（发给非模型接口的代码和日志、`?page=../about`），
+`low` 会漏 46 个攻击（参数里只有一个强特征的，比如 `?host=x;ls -la /`）。短字段里直接放攻击样例（比如漏洞报告的标题）在哪个灵敏度都会被拦，这种源站要加例外。
+
+规则编号沿用原来的正则规则集：`100001` SQL 注入、`100002` XSS、`100003` 路径穿越 / 文件包含、`100004` 命令注入、`100008` SSRF、`100009` 模板注入
+（这几条看路径、查询参数、cookie、常用请求头和正文），`100005` 敏感文件探测（只看路径）、`100006` 扫描器（User-Agent 和带外回连域名）、
+`100007` Log4Shell（哪里都看，包括所有请求头）、`100010` XXE（表单和正文）、`100011` 协议异常（路径、查询参数、请求头）。
+安全事件的描述里写着分数、位置和原因，例如 `Command injection (score 40, query host: runs `cat` after ';' on a sensitive target)`。
+
+例外 `waf_exceptions`（面板里同一张卡片可以增删）：每条有 `hosts`（小写主机名，`*.example.com` 表示它下面的名字、不含它本身）、
+`paths`（`/v1/messages` 精确匹配，`/v1/*` 表示 `/v1` 及以下；解码后比较、不分大小写）、`rules`（规则编号）、`parts`（`uri`、`headers`、`body`）、
+`description`、`enabled`；哪一项为空就表示全部。既没写规则也没写位置的例外，对它的主机名和路径整个关掉托管规则集。
+动作为 `skip` 的防火墙规则仍然整个跳过托管规则集。
+
+试算：`POST /zones/{id}/firewall/waf/score`（面板里同一张卡片的"试算请求"，MCP 工具 `fucf_waf_score`）把一个请求按这个域名的设置打分，
+不转发、不记日志；可以临时换灵敏度、开关放宽、换例外来试。格式见 `docs/api.md` 的 The managed ruleset。
+
 ## 自动防火墙
 
-区域设置 `auto_firewall`（面板：域名 → 安全 → 自动防火墙，默认关）：每 30 秒看一次最近的安全事件——托管规则命中（拦截或记录）、防火墙拦截、限速——
+区域设置 `auto_firewall`（面板：域名 → 安全 → 自动防火墙，默认关）：每 30 秒看一次最近的安全事件——有把握的托管规则拦截、防火墙拦截、限速——
 在 `auto_firewall_window` 秒（默认 600）内攻击达到 `auto_firewall_threshold` 次（默认 10）的地址，被加进这个域名的一条自动规则
 （`managed_by: auto_firewall`，表达式 `ip.src in {...}`，优先级 1000，动作 `auto_firewall_action`：block、managed_challenge 或 js_challenge），
 封 `auto_firewall_ban` 秒（默认 86400）；期间继续攻击会续期，到期自动移出，空了规则就删掉。IPv6 按 /64 封；机群节点自己的地址和内网地址从不封；
 最多 1000 个地址（保留最晚到期的）。只在面板所在的节点（没有 `--panel-origin` 的对等节点，每个对等节点都有全机群的安全事件）上运行，保证规则只有一个写入者，规则随配置同步到所有节点。
 取值范围：`auto_firewall_threshold` 1–100000，`auto_firewall_window` 60–86400 秒，`auto_firewall_ban` 60–2592000 秒，`auto_firewall_network_ips` 2–100000，`auto_firewall_surge` 0 或 5–1000000。
+"有把握"指托管规则在路径、查询参数、请求头或表单字段里命中，或者在哪里都够确定特征（20 分及以上）；正文里只是像攻击的提示词、
+`high` 灵敏度下 JSON 正文里的命中、只记录（`waf: log`）的命中都不算，这类事件带 `"weak": true`。
 
 另外两条自动维护的规则：
 - 按网络：同一个 ASN 里有 `auto_firewall_network_ips`（默认 10）个机房 / VPN / 黑名单地址在攻击时，整个 ASN 的访客先点一下人机验证
@@ -2118,7 +2181,8 @@ python scripts\dnsq.py 127.0.0.1 53 www.example.com A   # 手动查询 DNS
 - 源站：主动健康检查要给区域设了 `origin_check_path` 才有，各节点各查各的，只查已代理的 A/AAAA 地址（CNAME 指向的地址不查）；超时不会重发请求。
 - 分析：按国家 / 主机名 / 路径的拆分只保留 7 天，每小时每个维度只留排名靠前的若干项（其余并入"(other)"）；DNS 查询数（`dns_analytics`）不进时间序列，也不在节点之间汇总。
 - 封禁导出（`--ban-export`）：只导出动作为拦截的规则；规则里手写的 IPv4 网段和短于 /16 的 IPv6 网段不导出。
-- WAF：托管规则是一组正则，不是完整的 OWASP CRS；请求体只检查不超过 1 MiB 的。
+- WAF：托管规则是一组按位置加权打分的特征，不是完整的 OWASP CRS，也没有机器学习的攻击分数；请求体只检查前 1 MiB。
+  `waf_relax_authenticated` 打开后，带像样 API 凭证的请求正文放宽检查，伪造一个看起来像真的 token 就能少被查正文（默认关）。
 - Workers：每个请求新建 JS 上下文（无全局状态复用，每次都要重新编译前置脚本和用户脚本）；只支持单文件脚本，
   `wrangler deploy` 只能完成某个名字的第一次部署（已有的 Worker 要走 versions 接口，fucf 不保存版本，
   再部署要先 `--dry-run --outdir` 打包再用 curl 上传），不支持 workers.dev、自定义域名、secrets 和 `wrangler versions` / `rollback` / `delete`；不支持流式 API；

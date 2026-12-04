@@ -633,6 +633,22 @@ function collect(fields, form) {
   }
   return o;
 }
+async function wafExForm(i) {
+  const list = ((await api("GET", "/zones/" + S.zone)).settings.waf_exceptions || []).slice();
+  const cur = i >= 0 ? list[i] : { enabled: true };
+  openForm(i >= 0 ? "编辑例外" : "添加例外", [
+    { k: "description", label: "说明", opt: 1 },
+    { k: "hosts", label: "主机名（逗号分隔，留空 = 全部）", type: "list", opt: 1, hint: "小写，如 api.example.com；*.example.com 表示它下面的名字。最多 32 个。" },
+    { k: "paths", label: "路径（逗号分隔，留空 = 全部）", type: "list", opt: 1, hint: "/v1/messages 只匹配这一个；/v1/* 匹配 /v1 及以下。解码后比较，不分大小写。最多 32 个。" },
+    { k: "rules", label: "跳过的规则（都不选 = 全部）", type: "multi", options: WAF_RULES.map(([id, t]) => [id, `${t}（${id}）`]) },
+    { k: "parts", label: "只在这些位置跳过（都不选 = 全部）", type: "multi", options: WAF_PARTS },
+    { k: "enabled", label: "生效", type: "check" }],
+    cur, async v => {
+      const e = { description: v.description || "", hosts: v.hosts || [], paths: v.paths || [], rules: v.rules || [], parts: v.parts || [], enabled: v.enabled };
+      if (i >= 0) list[i] = e; else list.push(e);
+      await api("PATCH", `/zones/${S.zone}/settings/waf_exceptions`, { value: list });
+    });
+}
 function openForm(title, fields, values, onSave, wide) {
   const m = document.getElementById("modal");
   m.innerHTML = `<div class="ov"><aside class="drawer${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-label="${esc(title)}"><form novalidate>
@@ -891,6 +907,49 @@ function liveStart(zid) {
   tick();
 }
 // The zone's own HTML for the pages the edge writes by itself (setting error_pages, see errpages.rs).
+const WAF_RULES = [["100001", "SQL 注入"], ["100002", "XSS"], ["100003", "路径穿越"], ["100004", "命令注入"], ["100005", "敏感文件探测"], ["100006", "扫描器"], ["100007", "Log4Shell"], ["100008", "SSRF"], ["100009", "模板注入"], ["100010", "XXE"], ["100011", "协议异常"]];
+// the server explains each score in English; these read it in Chinese, anything unknown stays as it is
+const WAF_WHY = [
+  [/^runs `(.+)` after '(.*)' on a sensitive target$/, (m, c, s) => `“${s}”后面执行 ${c}，目标敏感`], [/^runs `(.+)` after '(.*)'$/, (m, c, s) => `“${s}”后面执行 ${c}`],
+  [/^a reverse shell or a download run by a shell$/, "反弹 shell，或下载后交给 shell 执行"], [/^an obfuscated command/, "混淆过的命令（通配符、花括号展开、$IFS）"], [/^names a shell$/, "提到 shell 程序"],
+  [/^a quote ends the string and a comment cuts the query$/, "引号闭合字符串，注释截断查询"], [/^a quote ends the string and a second statement follows$/, "引号闭合字符串，后面跟第二条语句"],
+  [/^a quote ends the string and goes on with OR or AND$/, "引号闭合字符串，后面接 OR / AND"], [/^a quote ends the string and goes on with a condition$/, "引号闭合字符串，后面接条件"], [/^a quote ends the string and the query goes on$/, "引号闭合字符串，查询继续"],
+  [/^UNION SELECT$/, "UNION SELECT"], [/^a condition that is always true or false$/, "恒真或恒假的条件"], [/^a second SQL statement after ';'$/, "分号后的第二条 SQL"], [/^a timing function/, "延时函数（盲注）"],
+  [/^a function that reads or writes files or runs commands$/, "读写文件或执行命令的函数"], [/^an error-based extraction function$/, "报错注入函数"], [/^reads the database's name, version or catalogue$/, "读数据库名、版本或系统表"], [/^ORDER BY a column number/, "ORDER BY 列号，后接注释"],
+  [/^a script element with code$/, "带代码的 script 元素"], [/^a script element$/, "script 元素"], [/^a script tag in text$/, "句子里提到 script 标签"], [/^closes a script element$/, "闭合 script 元素"],
+  [/^an event handler with script$/, "带脚本的事件属性"], [/^an event handler$/, "事件属性"], [/^a javascript: URL in an attribute$/, "属性里的 javascript: 链接"], [/^a javascript: URL with code$/, "带代码的 javascript: 链接"], [/^a javascript: URL$/, "javascript: 链接"],
+  [/^a data: URL with a document in an attribute$/, "属性里的 data: 文档"], [/^a data: URL with a document$/, "data: 文档"], [/^a frame showing another site$/, "嵌入其他网站的框架"], [/^a frame's srcdoc$/, "框架的 srcdoc"], [/^a frame, object or base element$/, "frame、object 或 base 元素"],
+  [/^a meta refresh$/, "meta 跳转"], [/^script in a style attribute$/, "style 属性里的脚本"], [/^ends an attribute and adds a handler or a tag$/, "闭合属性，再加事件或标签"], [/^ends a script string and goes on as code$/, "闭合脚本字符串，接着写代码"], [/^a client-side template expression/, "前端模板表达式调用 Function"],
+  [/^climbs (\d+|a) folders? up to a sensitive file$/, (m, n) => `往上 ${n === "a" ? 1 : n} 层到敏感文件`], [/^climbs (\d+) folder\(s\) up to a sensitive file$/, (m, n) => `往上 ${n} 层到敏感文件`], [/^climbs up to a sensitive file$/, "往上找敏感文件"], [/^climbs (\d+) folders up$/, (m, n) => `往上 ${n} 层`], [/^climbs a folder up$/, "往上 1 层"],
+  [/^a traversal written to get past a filter/, "绕过过滤的穿越写法（....//）"], [/^names a sensitive system file$/, "提到敏感系统文件"], [/^names a system file or a stream$/, "提到系统文件或流"], [/^a PHP stream wrapper$/, "PHP 流包装器"], [/^a NUL byte cuts a file name$/, "NUL 字节截断文件名"], [/^a NUL byte$/, "NUL 字节"],
+  [/^a URL to a cloud metadata service$/, "指向云元数据服务的 URL"], [/^an internal address written to hide what it is$/, "改写过的内网地址"], [/^a URL argument pointing at an internal address$/, "URL 参数指向内网地址"], [/^a file:\/\/ URL in a URL argument$/, "URL 参数里的 file://"], [/^a (\w+):\/\/ URL \(request forgery\)$/, (m, x) => `${x}:// 链接（请求伪造）`],
+  [/^template arithmetic/, "模板算式（探测）"], [/^a template expression that reaches the server$/, "能碰到服务端的模板表达式"], [/^reaches Python internals/, "碰到 Python 内部对象"], [/^a Jinja filter/, "碰到内部对象的 Jinja 过滤器"], [/^a Spring expression/, "执行 Java 的 Spring 表达式"], [/^a FreeMarker object/, "执行命令的 FreeMarker 对象"], [/^a Velocity template/, "碰到类的 Velocity 模板"], [/^an expression-language call$/, "表达式语言调用"], [/^Java that runs a command$/, "执行命令的 Java 代码"],
+  [/^an external XML entity$/, "外部 XML 实体"], [/^an XML entity that reads a file or a URL$/, "读文件或 URL 的 XML 实体"], [/^an XML parameter entity from outside$/, "外部参数实体"], [/^an XML include/, "XML include 外部文档"], [/^nested XML entities/, "嵌套 XML 实体（亿笑攻击）"],
+  [/^a JNDI lookup spelled with nested lookups$/, "用嵌套查找拼出的 JNDI"], [/^a JNDI lookup$/, "JNDI 查找"], [/^a Log4j lookup$/, "Log4j 查找"], [/^Shellshock/, "Shellshock（变量里的函数定义）"],
+  [/^a scanner's User-Agent$/, "扫描器的 User-Agent"], [/^an out-of-band callback domain/, "带外回连域名（扫描器探测）"], [/^asks for a secrets file$/, "请求密钥文件"], [/^asks for a backup, a config or a status page$/, "请求备份、配置或状态页"],
+  [/^a line break followed by a header/, "换行后接响应头（响应拆分）"], [/^a line break inside a header$/, "请求头里有换行"], [/^both Content-Length and Transfer-Encoding/, "同时有 Content-Length 和 Transfer-Encoding（请求走私）"], [/^an odd Transfer-Encoding/, "异常的 Transfer-Encoding（请求走私）"],
+  [/^conflicting or odd Content-Length/, "冲突或异常的 Content-Length（请求走私）"], [/^a TRACE or DEBUG request$/, "TRACE 或 DEBUG 请求"], [/^an odd method$/, "异常的请求方法"], [/^overlong UTF-8/, "超长 UTF-8（隐藏 . 和 / 的老办法）"], [/^a broken percent escape$/, "坏掉的百分号编码"], [/^a multipart body without its parts$/, "缺少分段的 multipart 正文"],
+  [/^prose or code: a quarter$/, "像正文或代码：四分之一"], [/^a multi-line form field: half$/, "多行表单字段：一半"], [/^an uploaded file: a quarter$/, "上传的文件：四分之一"], [/^an AI conversation: a fifth$/, "AI 对话：五分之一"], [/^API credentials: a quarter of that$/, "带像样的 API 凭证：再按四分之一"],
+  [/^the name '(.*)' suits (.*): x1\.5$/, (m, n, r) => `参数名 ${n} 和这类攻击对得上：×1.5`], [/^hidden by a second round of URL encoding: x1\.5$/, "多编码了一层：×1.5"],
+  [/^findings in (\d+) arguments: \+5$/, (m, n) => `${n} 个参数同时命中：+5`], [/^the client's address is a known abuser \(threat (\d+)\): \+5$/, (m, t) => `访客 IP 是已知滥用者（威胁分 ${t}）：+5`], [/^the client's address looks bad \(threat (\d+)\): \+3$/, (m, t) => `访客 IP 可疑（威胁分 ${t}）：+3`],
+  [/^attacks from the same address in the last minutes: \+(\d+)$/, (m, r) => `同一 IP 最近几分钟有攻击：+${r}`]];
+const wafWhy = w => { for (const [re, zh] of WAF_WHY) if (re.test(w)) return w.replace(re, zh); return w; };
+const WAF_PARTS = [["uri", "URI（路径和查询参数）"], ["headers", "请求头"], ["body", "正文"]];
+function wafExceptionsRow(z) {
+  const list = Array.isArray(z.settings.waf_exceptions) ? z.settings.waf_exceptions : [];
+  const names = (vals, all, opts) => vals && vals.length ? vals.map(v => (opts.find(o => o[0] === v) || [v, v])[1]).join("、") : all;
+  const rows = list.map((e, i) => ({ ...e, i }));
+  return setRow("例外", "按主机名、路径、规则和请求位置跳过托管规则，比整站关掉或写 skip 规则更细。主机名 *.example.com 表示它下面的名字（不含它本身）；路径 /v1/* 表示 /v1 及以下。哪一项不填就是全部。",
+    btn("wafExAdd", "添加例外", {}, "sm") + " " + btn("wafTry", "试算请求", {}, "sm"), "stack") +
+    (rows.length ? table([
+      { label: "说明", fmt: r => esc(r.description || "—") },
+      { label: "主机名", fmt: r => esc(names(r.hosts, "全部", [])) },
+      { label: "路径", fmt: r => `<span class="mono">${esc(names(r.paths, "全部", []))}</span>` },
+      { label: "规则", fmt: r => esc(names(r.rules, "全部", WAF_RULES)) },
+      { label: "位置", fmt: r => esc(names(r.parts, "全部", WAF_PARTS.map(([v, t]) => [v, t.split("（")[0]]))) },
+      { label: "状态", fmt: r => r.enabled === false ? '<span class="st">停用</span>' : '<span class="st ok">生效</span>' },
+    ], rows, r => rowActs("wafExEdit", "wafExDel", { i: r.i })) : "");
+}
 const ERR_PAGES = [["5xx", "回源错误", "边缘连不上源站或源站响应无效时（502、521、522、525、530）"], ["block", "防火墙拦截", "托管规则或防火墙规则拦截时（403）"],
   ["ratelimit", "限速", "限速规则生效时（429）"], ["1xxx", "节点的其他提示", "请求无效、请求体过大、没开 HTTP/3、Worker 出错等"]];
 const ERR_HINT = "占位符：::RAY_ID:: ::STATUS:: ::CLIENT_IP:: ::HOST:: ::NODE::（都会做 HTML 转义），::ERROR_BOX::（默认页的主体，原样插入）。每个最多 64 KiB，留空用默认页。";
@@ -1090,7 +1149,10 @@ const ZONE = {
   },
   async security(z) {
     return { sub: "托管规则集、自定义防火墙规则和限速。防火墙规则可按国家或运营商屏蔽访问（CDN 屏蔽）。", body:
-      card("托管 WAF 规则集", "", setRow("规则集模式", "检测 SQL 注入、XSS、路径穿越等常见攻击特征。", sel("waf", z.settings.waf, [["block", "拦截"], ["log", "仅记录"], ["off", "关闭"]], "托管 WAF 规则集")) +
+      card("托管 WAF 规则集", "", setRow("规则集模式", "检测 SQL 注入、XSS、路径穿越、命令注入、SSRF、模板注入、XXE、Log4Shell、协议异常等攻击。不靠关键词：SQL 按词法、HTML 按标签、命令按 shell 的读法去拆，看结构像不像注入，所以 O'Brien、“select a union card”、“Tom & Jerry”不会被拦。按字段打分：路径、查询参数、请求头、短字段全算；像正文或代码的长字符串、上传的文件算四分之一；AI 接口的对话（Anthropic、OpenAI、Gemini、MCP 的格式）算五分之一，所以提示词和工具调用里的 shell 命令不会被当成攻击。参数名对得上（cmd、file、url、id 之类）×1.5，多编码一层 ×1.5；同一个请求好几个参数同时命中、访客 IP 威胁分高、同一 IP 最近几分钟在攻击，再加最多 10 分。可以用下面的“试算请求”看每一分是怎么来的。", sel("waf", z.settings.waf, [["block", "拦截"], ["log", "仅记录"], ["off", "关闭"]], "托管 WAF 规则集")) +
+        setRow("灵敏度", "分数到多少就拦截或记录。高：参数里一个弱特征（单个 ../ 之类）就算，误伤最多。中：参数里一个强特征（' or '1'='1、;cat 之类）。低：只拦确定的攻击（/.env 探测、../../etc/passwd、${jndi: 之类）。", sel("waf_sensitivity", z.settings.waf_sensitivity || "medium", [["high", "高（5 分）"], ["medium", "中（10 分）"], ["low", "低（20 分）"]], "托管规则灵敏度")) +
+        setRow("放宽带 API 凭证的正文", "默认关闭。开启后，带像样的 API 凭证（Authorization、x-api-key、x-goog-api-key 或 api-key，值像真的密钥：20 位以上、字符够杂）的 JSON 或文本正文再按四分之一计分。随手写的 Bearer x 不算。AI 接口的对话不用开这个也会放行，开它是给满是代码和命令、又不是 AI 对话格式的内部 API 用的。URI、请求头和表单照常检查。", sw("waf_relax_authenticated", z.settings.waf_relax_authenticated === true, "放宽带 API 凭证的正文")) +
+        wafExceptionsRow(z) +
         setRow("漏洞虚拟补丁", `账户级的 <a href="#/vulnpatch">漏洞虚拟补丁</a>：拦截看起来像公开漏洞利用代码的请求（规则随 CISA KEV 和 nuclei-templates 自动更新）。和上面的模式无关，关闭托管 WAF 不会关闭它。`, sel("vuln_patches", z.settings.vuln_patches || "default", [["default", "跟随账户设置"], ["off", "这个域名关闭"]], "漏洞虚拟补丁"))) +
       card("安全级别", "", setRow("安全级别", "按访客 IP 的威胁分（IP 纯净度库：滥用名单、近期攻击、Tor、VPN、机房）决定谁要先过人机验证；级别越高，验证要做的计算越多、对可疑环境越不宽容。受攻击模式：所有人都要验证。", sel("security_level", z.settings.security_level, [["off", "关闭"], ["low", "简易：威胁分 ≥ 80"], ["medium", "中等：威胁分 ≥ 50"], ["high", "严格：威胁分 ≥ 25（含机房 IP）"], ["under_attack", "受攻击模式：所有人"]], "安全级别")) +
         (z.settings.auto_level_until ? `<div class="note warn">自动防火墙检测到大量攻击，暂时开启了受攻击模式，到 ${when(new Date(z.settings.auto_level_until * 1000).toISOString())} 恢复为“${esc(z.settings.auto_level_restore)}”。</div>` : "") +
@@ -2611,6 +2673,37 @@ const A = {
       await api("GET", `/zones/${S.zone}/web_analytics/summary?${waQuery(next)}`);
       Object.assign(WA, { zone: S.zone }, next);
     }),
+  wafExAdd: () => wafExForm(-1),
+  wafExEdit: d => wafExForm(Number(d.i)),
+  wafExDel: async d => {
+    const list = ((await api("GET", "/zones/" + S.zone)).settings.waf_exceptions || []).slice();
+    if (!(await confirmBox("删除这条例外？", "删除后这些请求重新按托管规则检查。", "删除"))) return;
+    list.splice(Number(d.i), 1);
+    await api("PATCH", `/zones/${S.zone}/settings/waf_exceptions`, { value: list });
+    toast("已删除"); render();
+  },
+  wafTry: () => openForm("试算请求", [
+    { k: "method", label: "方法", type: "select", options: ["POST", "GET", "PUT", "PATCH", "DELETE"] },
+    { k: "url", label: "路径和查询参数，或完整 URL", hint: "如 /v1/messages?beta=true；写完整 URL 时按它的主机名匹配例外。" },
+    { k: "headers", label: "请求头（每行一个：名字: 值）", type: "textarea", opt: 1, hint: "如 content-type: application/json 和 x-api-key: …（试算不会转发，也不会记录）。" },
+    { k: "body", label: "正文", type: "textarea", tall: 1, opt: 1 },
+    { k: "waf_sensitivity", label: "灵敏度", type: "select", options: [["", "这个域名的设置"], ["high", "高（5 分）"], ["medium", "中（10 分）"], ["low", "低（20 分）"]] }],
+    { method: "POST", url: "/", headers: "content-type: application/json" },
+    async v => {
+      const headers = (v.headers || "").split("\n").map(l => l.trim()).filter(Boolean).map(l => { const at = l.indexOf(":"); if (at < 1) throw new Error(`请求头“${l}”要写成 名字: 值`); return [l.slice(0, at).trim(), l.slice(at + 1).trim()]; });
+      const body = { method: v.method, url: v.url || "/", headers };
+      if (v.body) body.body = v.body;
+      if (v.waf_sensitivity) body.waf_sensitivity = v.waf_sensitivity;
+      const r = await api("POST", `/zones/${S.zone}/firewall/waf/score`, body);
+      const ev = r.evaluation, act = { block: "拦截", log: "记录", pass: "放行" }[r.action] || r.action;
+      const part = { path: "路径", query: "查询参数", header: "请求头", form: "表单字段", json: "JSON", text: "正文" };
+      const rule = id => (WAF_RULES.find(x => x[0] === id) || [id, id])[1];
+      const rows = ev.fields.map(f => `<tr><td>${esc(part[f.part] || f.part)}${f.name ? ` <span class="mono">${esc(f.name)}</span>` : ""}</td><td>${f.rules.map(([id, p], i) => `${esc(rule(id))} ${p}${f.why && f.why[i] ? `<br><span class="hint">${esc(wafWhy(f.why[i]))}</span>` : ""}`).join("<br>") || "—"}${f.excepted && f.excepted.length ? `<br><span class="hint">例外跳过：${esc(f.excepted.map(rule).join("、"))}</span>` : ""}</td><td>${f.weight}%${f.context && f.context.length ? `<br><span class="hint">${esc(f.context.map(wafWhy).join("；"))}</span>` : ""}</td><td>${f.score}</td></tr>`).join("");
+      const notes = [ev.conversation ? "正文是 AI 接口的对话，对话内容按五分之一计" : "", ev.relaxed ? "带像样的 API 凭证，正文再放宽" : "", ...(ev.signals || []).map(wafWhy)].filter(Boolean);
+      setTimeout(() => showBox(`结果：${act}`, `<p>分数 <b>${ev.score}</b>${ev.bonus ? `（含整体加分 ${ev.bonus}）` : ""}，${esc({ high: "高", medium: "中", low: "低" }[ev.sensitivity] || ev.sensitivity)}灵敏度的线是 ${ev.threshold} 分。${r.rule_id ? `命中 ${esc(rule(r.rule_id))}（${esc(r.rule_id)}）${r.counts_for_auto_firewall ? "，会计入自动防火墙" : "，不计入自动防火墙"}。` : ""}</p>` +
+        (notes.length ? `<ul class="hint">${notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : "") +
+        (rows ? `<div class="tw"><table><thead><tr><th>位置</th><th>规则、特征分和原因</th><th>权重</th><th>得分</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="hint">没有字段命中任何规则。</p>`)), 50);
+    }, true),
   pageShieldEdit: async () => {
     const s = await api("GET", `/zones/${S.zone}/page_shield`);
     openForm("Page Shield 脚本监控", [
