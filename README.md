@@ -1648,7 +1648,8 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
 - `decision`：`allow` 要登录并按规则放行；`bypass` 不要求登录（在受保护的路径里开口子，如 `/admin/healthz`）；`deny` 一律 403。
 - 规则：`include` 至少命中一条才放行，命中 `exclude` 的一条就拒绝（排除优先）。每组可以有 `everyone`（任何登录了的人）、`emails`（不分大小写）、
   `email_domains`（`example.com` 只算 `a@example.com`）、`groups`（身份提供方在 `groups_claim` 字段里给的值，区分大小写）。
-  身份提供方明确说邮箱没验证过（`email_verified: false`）时，邮箱按没有算。
+  身份提供方没说邮箱验证过（`email_verified` 不是 `true`）时，邮箱按没有算。设置里 `trust_email` 打开后，这个提供方给的邮箱都算验证过（默认关，只对确实核实邮箱的提供方打开）。
+  面板单点登录的 `/oauth/config` 和内置登录服务 `/admin` 里的每个第三方登录方（“信任它的邮箱”按钮，比如 GitHub 不发 `email_verified`）也有同样的开关，默认都关。
 - `session_duration`：会话时长，如 `30m`、`8h`，默认 `24h`，最长 `720h`（30 天）。
 - 规则在每个请求上按当前配置重新判断：改了规则、停用或删除应用，下一个请求就生效，不用等会话过期。
 - 普通用户管理自己域名的应用，只读用户只能看。令牌权限：应用是 Access: Apps and Policies Read / Write（域名级），

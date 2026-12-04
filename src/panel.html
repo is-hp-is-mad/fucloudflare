@@ -3381,7 +3381,7 @@ async function viewAccess() {
     `<dl class="kv pad">${row("登录主机（team host）", val(e.team_host || s.team_host) + (s.team_host ? "" : ' <span class="hint">（默认：发行方的主机名）</span>'))
       + row("发行方（issuer）", val(s.issuer)) + row("客户端 ID", val(s.client_id))
       + row("客户端密钥", s.has_client_secret ? '<span class="st ok">已设置</span>' : '<span class="st">未设置（公开客户端，只用 PKCE）</span>')
-      + row("scope", val(e.scopes || s.scopes)) + row("回调地址（在身份提供方登记）", e.redirect_uri ? `${val(e.redirect_uri)} <button type="button" class="lk" data-copy="${esc(e.redirect_uri)}">复制</button>` : val(""))}</dl>` +
+      + row("scope", val(e.scopes || s.scopes)) + row("信任它给的邮箱", s.trust_email ? '<span class="st warn">是</span>' : '<span class="st">否（要它说 email_verified）</span>') + row("回调地址（在身份提供方登记）", e.redirect_uri ? `${val(e.redirect_uri)} <button type="button" class="lk" data-copy="${esc(e.redirect_uri)}">复制</button>` : val(""))}</dl>` +
     (C.accessTest ? `<div class="note">${esc(C.accessTest)}</div>` : ""));
   const keys = card(`签名密钥 <span class="cnt">${k.keys.length}</span>`, btn("accessRotate", "轮换密钥", {}, "sm"), table([
     { label: "Key ID", fmt: x => `<span class="mono">${esc(x.kid)}</span>` },
@@ -3402,8 +3402,9 @@ Object.assign(A, {
       { k: "client_secret", label: "客户端密钥", type: "password", auto: "new-password", hint: s.has_client_secret ? "留空则沿用已保存的密钥" : "公开客户端可以不填" },
       { k: "team_host", label: "登录主机（可选）", opt: 1, hint: "回调落在哪个主机名上：要是本机群代理的主机名。留空用发行方的主机名" },
       { k: "scopes", label: "scope（可选）", opt: 1, hint: "空格分隔，必须含 openid；留空为 openid email profile" },
-    ], { issuer: s.issuer, client_id: s.client_id, team_host: s.team_host, scopes: s.scopes }, async v => {
-      const body = { issuer: v.issuer.trim(), client_id: v.client_id.trim(), team_host: (v.team_host || "").trim(), scopes: (v.scopes || "").trim() };
+      { k: "trust_email", label: "信任它给的邮箱", type: "check", hint: "身份提供方没说 email_verified 时，也把它给的邮箱当成已验证，按邮箱写的规则才能匹配。只对确实核实过用户邮箱的提供方打开" },
+    ], { issuer: s.issuer, client_id: s.client_id, team_host: s.team_host, scopes: s.scopes, trust_email: !!s.trust_email }, async v => {
+      const body = { issuer: v.issuer.trim(), client_id: v.client_id.trim(), team_host: (v.team_host || "").trim(), scopes: (v.scopes || "").trim(), trust_email: !!v.trust_email };
       if (v.client_secret) body.client_secret = v.client_secret;
       C.accessTest = "";
       await api("PATCH", "/access/settings", body);

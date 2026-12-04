@@ -597,7 +597,7 @@ async fn callback(edge: &Edge, host: &str, query: &str, headers: &HeaderMap) -> 
             return clear_flow(page(403, "Sign-in failed · 登录失败", "<p>The identity the provider sent could not be checked. · 无法校验身份提供方返回的身份。</p>"));
         }
     };
-    let mut id = oidc::identity(&claims, &app.groups_claim);
+    let mut id = oidc::identity(&claims, &app.groups_claim, settings.trust_email);
     if !app.admits(&id) {
         // (a callback is always a page load)
         return clear_flow(not_admitted(true, &id, "/cdn-cgi/access/logout"));

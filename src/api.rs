@@ -1084,10 +1084,10 @@ async fn oauth_callback(
 
     let mut email = None;
     if let Some(access_token) = tok_json["access_token"].as_str().filter(|t| !t.is_empty()) {
-        email = crate::oauth::userinfo_email(&st.edge, &cfg.issuer_url, access_token).await;
+        email = crate::oauth::userinfo_email(&st.edge, &cfg.issuer_url, access_token, cfg.trust_email).await;
     }
     if email.is_none() {
-        email = tok_json["id_token"].as_str().and_then(|t| crate::oauth::id_token_email(t, &nonce));
+        email = tok_json["id_token"].as_str().and_then(|t| crate::oauth::id_token_email(t, &nonce, cfg.trust_email));
     }
     let Some(email) = email else {
         return oauth_error_redirect("userinfo_missing_email", true);
@@ -2882,6 +2882,7 @@ fn access_settings_from(base: crate::edge::access::keys::AccessSettings, stored_
             "issuer" => s.issuer = text()?,
             "client_id" => s.client_id = text()?,
             "scopes" => s.scopes = text()?,
+            "trust_email" => s.trust_email = v.as_bool().ok_or_else(|| bad("trust_email must be true or false"))?,
             "client_secret" if v.is_null() => {}
             "client_secret" => s.client_secret = text()?,
             "has_client_secret" | "effective" | "modified_on" => {}
@@ -11231,7 +11232,15 @@ pub(crate) mod tests {
         let (sc, b) = ask(&admin, "GET", "/access/settings", Value::Null).await;
         assert_eq!(sc, StatusCode::OK);
         assert!(!String::from_utf8_lossy(&b).contains("s3cret-value"));
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        assert_eq!(json_of(&b)["result"]["trust_email"], json!(false), "the issuer's addresses are not trusted by default");
+        let (sc, b) = ask(&admin, "PATCH", "/access/settings", json!({ "trust_email": true })).await;
+        assert_eq!((sc, json_of(&b)["result"]["trust_email"].clone()), (StatusCode::OK, json!(true)));
+        assert!(crate::edge::access::keys::effective(st.store.access_settings().as_ref()).unwrap().trust_email);
+        let (sc, _) = ask(&admin, "PATCH", "/access/settings", json!({ "trust_email": false })).await;
+        assert_eq!(sc, StatusCode::OK);
         for bad in [
+            json!({ "trust_email": "yes" }),
             json!({ "issuer": "http://idp.example.com" }),
             json!({ "issuer": "https://idp.example.com/?x=1" }),
             json!({ "scopes": "email profile" }),

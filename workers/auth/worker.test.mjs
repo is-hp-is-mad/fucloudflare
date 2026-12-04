@@ -1471,6 +1471,17 @@ test("Addresses: a list matches a user name or a verified address, never one onl
   await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol@example.com", email_verified: true });
   assert.deepEqual(await emailsOf(w, "carol"), { "carol@example.com": [1, "register oauth:linuxdo"] });
   assert.equal((await claimsOf(w, carol)).email_verified, true);
+  // an administrator may trust a provider's addresses, off by default; then one it does not call verified counts
+  assert.equal((await adminApi({ action: "provider-trust-email", id: "linuxdo", trust: true }, "")).status, 403, "the CSRF token is required");
+  assert.equal((await adminApi({ action: "provider-trust-email", id: "Not An Id", trust: true })).status, 400);
+  assert.equal((await adminApi({ action: "provider-trust-email", id: "linuxdo", trust: true })).status, 200);
+  assert.ok((await (await w.call("/admin", { headers: { cookie: boss } })).text()).includes("Email trusted"));
+  await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol.trusted@example.com" });
+  assert.equal((await emailsOf(w, "carol"))["carol.trusted@example.com"][0], 1, "trusted: verified");
+  assert.equal((await adminApi({ action: "provider-trust-email", id: "linuxdo", trust: false })).status, 200);
+  await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol.untrusted@example.com" });
+  assert.equal((await emailsOf(w, "carol"))["carol.untrusted@example.com"][0], 0, "no longer trusted: not verified");
+  await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol@example.com", email_verified: true });
   // unlinking drops what came only from the provider and keeps what sign-up gave too
   await viaLinuxdo(w, carol, { id: 502, username: "carol-ld", email: "carol.other@example.com" });
   await w.post(carol, "/account/identity/unlink", { provider: "linuxdo" });

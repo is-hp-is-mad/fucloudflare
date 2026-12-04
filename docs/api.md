@@ -675,7 +675,8 @@ POST   /auth/oauth/handoff                the session for the sign-in the callba
 #### Single sign-on: how the session reaches the panel
 
 The provider's answer must say the address is verified (`email_verified: true`); an address it
-does not say it checked opens no panel account.
+does not say it checked opens no panel account, unless `/oauth/config` has `"trust_email": true`
+(default false: set it only for a provider that does check its users' addresses).
 
 `/auth/oauth/callback` trades the provider's code for its tokens (`{issuer}/token`, with the PKCE
 `code_verifier`; `client_secret` only when one is set), reads the e-mail address from
@@ -2095,7 +2096,8 @@ tells the origin who it is. Panel: Account → Access 设置 (administrators); z
 #### Settings (administrators only)
 
 ```
-GET    /access/settings          {"team_host", "issuer", "client_id", "has_client_secret", "scopes", "effective": {...}}
+GET    /access/settings          {"team_host", "issuer", "client_id", "has_client_secret", "scopes", "trust_email",
+                                  "effective": {...}}
 PUT|PATCH /access/settings        PUT replaces the settings; PATCH changes only the fields given
 POST   /access/settings/test     fetches the provider's discovery document now (uncached, nothing saved);
                                  the body may carry fields to try before saving them
@@ -2162,7 +2164,9 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
   counts only when the provider says it verified it (`email_verified: true`, in the ID token or
   from `/userinfo` for that same address); otherwise it counts as no address, and only
   `everyone` and `groups` can match. The built-in sign-in service says so for addresses it
-  verified; some providers (some Microsoft Entra ID setups among them) never send the claim.
+  verified; some providers (some Microsoft Entra ID setups among them) never send the claim. For
+  such a provider the settings' `trust_email` (default false) takes its addresses as verified:
+  set it only for one that does check them.
 - `session_duration`: `30m`, `8h` and the like; default `24h`, at most `720h` (30 days).
 - Rules are applied again on every request, to what the cookie says: a change to an
   application (or disabling or deleting it) counts from the next request.
@@ -2886,7 +2890,11 @@ Who:
   provider, an administrator). One is verified when the external provider
   reports `email_verified: true` for it (re-checked on every sign-in
   through it; unlinking drops what came only from that provider, except
-  the primary address) or when an administrator marks it (`email-verify`;
+  the primary address), when an administrator trusts that provider's
+  addresses (`provider-trust-email` with `trust`, the "Trust its email"
+  button on `/admin`; off by default, and only for a provider that does
+  check them: GitHub, for one, does not send `email_verified`), or when an
+  administrator marks it (`email-verify`;
   `email-add` adds one already verified; `email-remove` removes one, and a
   removed primary address is replaced by the user's oldest verified one,
   else their oldest, else none). Users see theirs on `/account`, may remove

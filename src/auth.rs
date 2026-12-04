@@ -593,6 +593,11 @@ pub struct OAuthConfig {
     pub auto_provision: bool,
     pub default_role: Role,
     pub redirect_base_url: String,
+    /// Take the issuer's `email` as verified even when it does not say
+    /// `email_verified: true` (off by default: only for an issuer that does
+    /// check its users' addresses). Left out while off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trust_email: bool,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
     pub sync: SyncMeta,
 }

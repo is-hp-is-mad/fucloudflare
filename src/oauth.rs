@@ -223,11 +223,11 @@ pub async fn exchange_at(edge: &Edge, url: &str, x: &Exchange<'_>, retries_ms: &
 
 /// The e-mail address `/userinfo` names for this access token, if it
 /// answers. A failure is logged, not fatal: the ID token may name it too.
-pub async fn userinfo_email(edge: &Edge, issuer: &str, access_token: &str) -> Option<String> {
+pub async fn userinfo_email(edge: &Edge, issuer: &str, access_token: &str, trust: bool) -> Option<String> {
     let url = endpoint(issuer, "userinfo");
     let headers = vec![("authorization", format!("Bearer {access_token}")), ("accept", "application/json".to_string())];
     match send(edge, &url, Method::GET, headers, Bytes::new()).await {
-        Ok((status, body)) if status.is_success() => verified_email(&serde_json::from_slice::<Value>(&body).ok()?),
+        Ok((status, body)) if status.is_success() => verified_email(&serde_json::from_slice::<Value>(&body).ok()?, trust),
         Ok((status, _)) => {
             tracing::warn!("oauth: the userinfo endpoint of the issuer answered {status}");
             None
@@ -243,8 +243,8 @@ pub async fn userinfo_email(edge: &Edge, issuer: &str, access_token: &str) -> Op
 /// it verified it (`email_verified` true): a provider that lets anybody
 /// claim an address must not open the panel account that has it, and one
 /// that says nothing either way has not said it checked.
-fn verified_email(claims: &Value) -> Option<String> {
-    if !email_verified(claims) {
+fn verified_email(claims: &Value, trust: bool) -> Option<String> {
+    if !trust && !email_verified(claims) {
         tracing::warn!("oauth: the issuer names an address it has not verified: not signing in with it");
         return None;
     }
@@ -266,7 +266,7 @@ pub fn email_verified(claims: &Value) -> bool {
 /// which is what OpenID Connect Core 3.1.3.7 allows in place of a check.
 /// Its `nonce` must be the one this sign-in sent (3.1.3.7, item 11), so an
 /// ID token from another sign-in is not taken for this one.
-pub fn id_token_email(id_token: &str, nonce: &str) -> Option<String> {
+pub fn id_token_email(id_token: &str, nonce: &str, trust: bool) -> Option<String> {
     use base64::Engine;
     let payload = id_token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
@@ -275,7 +275,7 @@ pub fn id_token_email(id_token: &str, nonce: &str) -> Option<String> {
         tracing::warn!("oauth: the ID token does not carry this sign-in's nonce");
         return None;
     }
-    verified_email(&claims)
+    verified_email(&claims, trust)
 }
 
 #[cfg(test)]
@@ -367,20 +367,21 @@ mod tests {
         let enc = |v: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
         let tok = |claims: &str| format!("{}.{}.sig", enc(r#"{"alg":"ES256"}"#), enc(claims));
         let plain = tok(r#"{"sub":"u1","email":"sso@example.com","nonce":"n1","email_verified":true}"#);
-        assert_eq!(id_token_email(&plain, "n1").as_deref(), Some("sso@example.com"));
-        assert_eq!(id_token_email(&tok(r#"{"sub":"u1","email":"sso@example.com","nonce":"n1"}"#), "n1"), None, "not said to be verified");
-        assert_eq!(id_token_email(&tok(r#"{"sub":"u1","nonce":"n1"}"#), "n1"), None);
-        assert_eq!(id_token_email("garbage", "n1"), None);
-        assert_eq!(id_token_email("a.!!!.c", "n1"), None);
+        assert_eq!(id_token_email(&plain, "n1", false).as_deref(), Some("sso@example.com"));
+        assert_eq!(id_token_email(&tok(r#"{"sub":"u1","email":"sso@example.com","nonce":"n1"}"#), "n1", false), None, "not said to be verified");
+        assert_eq!(id_token_email(&tok(r#"{"sub":"u1","nonce":"n1"}"#), "n1", false), None);
+        assert_eq!(id_token_email("garbage", "n1", false), None);
+        assert_eq!(id_token_email("a.!!!.c", "n1", false), None);
         // another sign-in's ID token, or one with no nonce, is not this one's
-        assert_eq!(id_token_email(&plain, "n2"), None);
-        assert_eq!(id_token_email(&tok(r#"{"sub":"u1","email":"sso@example.com"}"#), "n1"), None);
+        assert_eq!(id_token_email(&plain, "n2", false), None);
+        assert_eq!(id_token_email(&tok(r#"{"sub":"u1","email":"sso@example.com"}"#), "n1", false), None);
         // an address the provider says it has not verified opens nothing
-        assert_eq!(id_token_email(&tok(r#"{"email":"sso@example.com","nonce":"n1","email_verified":false}"#), "n1"), None);
-        assert_eq!(id_token_email(&tok(r#"{"email":"sso@example.com","nonce":"n1","email_verified":"false"}"#), "n1"), None);
-        assert_eq!(id_token_email(&tok(r#"{"email":"sso@example.com","nonce":"n1","email_verified":true}"#), "n1").as_deref(), Some("sso@example.com"));
-        assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com", "email_verified": false })), None);
-        assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com" })), None, "saying nothing is not saying it was checked");
-        assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com", "email_verified": "true" })).as_deref(), Some("a@example.com"));
+        assert_eq!(id_token_email(&tok(r#"{"email":"sso@example.com","nonce":"n1","email_verified":false}"#), "n1", false), None);
+        assert_eq!(id_token_email(&tok(r#"{"email":"sso@example.com","nonce":"n1","email_verified":"false"}"#), "n1", false), None);
+        assert_eq!(id_token_email(&tok(r#"{"email":"sso@example.com","nonce":"n1","email_verified":true}"#), "n1", false).as_deref(), Some("sso@example.com"));
+        assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com", "email_verified": false }), false), None);
+        assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com" }), false), None, "saying nothing is not saying it was checked");
+        assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com" }), true).as_deref(), Some("a@example.com"), "unless the issuer is trusted");
+        assert_eq!(verified_email(&serde_json::json!({ "email": "a@example.com", "email_verified": "true" }), false).as_deref(), Some("a@example.com"));
     }
 }

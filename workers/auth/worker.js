@@ -1597,7 +1597,7 @@ function adminEmailRows(u, providers) {
         <small><button type="button" class="sm" data-act="email-add" data-id="${escapeHtml(u.id)}">${t("添加已验证的邮箱", "Add a verified address")}</button></small>`;
 }
 
-function renderAdminPage({ me, users, clients, providers, envProviders, signInProviders = [], registration, csrfToken, origin }) {
+function renderAdminPage({ me, users, clients, providers, envProviders, signInProviders = [], trustedEmail = [], registration, csrfToken, origin }) {
   const userRows = users.map((u) => `
     <div class="row">
       <div><b>${escapeHtml(u.name || u.username || u.email)} ${u.role === "admin" ? `<span class="tag pri">${t("管理员", "Admin")}</span>` : ""} ${u.id === me.id ? `<span class="tag">${t("你", "You")}</span>` : ""}</b>
@@ -1624,15 +1624,20 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     </div>`;
   }).join("") || `<p class="empty">${t("还没有应用。", "No apps yet.")}</p>`;
 
+  const trusts = (id) => trustedEmail.includes(id);
+  const trustButton = (p) => `<button type="button" class="sm" data-act="provider-trust-email" data-id="${escapeHtml(p.id)}" data-on="${trusts(p.id) ? 0 : 1}" title="${escapeHtml(t("把它给的邮箱当作已验证。只对确实核实过邮箱的登录方打开。", "Take the addresses it gives as verified. Turn on only for a provider that does check them."))}">${trusts(p.id) ? t("不再信任它的邮箱", "Stop trusting its email") : t("信任它的邮箱", "Trust its email")}</button>`;
+  const trustTag = (p) => trusts(p.id) ? ` <span class="tag ok">${t("信任邮箱", "Email trusted")}</span>` : "";
   const envRows = envProviders.map((p) => `
-    <div class="row"><div><b>${escapeHtml(p.name)} <span class="tag">${t("来自环境变量", "From environment")}</span></b><small class="mono">${escapeHtml(p.client_id)}</small></div></div>`).join("");
+    <div class="row"><div><b>${escapeHtml(p.name)} <span class="tag">${t("来自环境变量", "From environment")}</span>${trustTag(p)}</b><small class="mono">${escapeHtml(p.client_id)}</small></div>
+      <div style="display:flex;gap:6px">${trustButton(p)}</div></div>`).join("");
   const providerRows = providers.map((p) => `
     <div class="row">
-      <div><b>${escapeHtml(p.name)} ${p.enabled ? `<span class="tag ok">${t("已启用", "Enabled")}</span>` : `<span class="tag">${t("已停用", "Disabled")}</span>`}</b>
+      <div><b>${escapeHtml(p.name)} ${p.enabled ? `<span class="tag ok">${t("已启用", "Enabled")}</span>` : `<span class="tag">${t("已停用", "Disabled")}</span>`}${trustTag(p)}</b>
         <small><span class="mono">${escapeHtml(p.id)}</span> · ${t("回调地址", "Callback")} <span class="mono">${escapeHtml(origin)}/login/oauth/${escapeHtml(p.id)}/callback</span></small></div>
       <div style="display:flex;gap:6px">
         <button type="button" class="sm" data-act="provider-edit" data-id="${escapeHtml(p.id)}">${t("编辑", "Edit")}</button>
         <button type="button" class="sm" data-act="provider-toggle" data-id="${escapeHtml(p.id)}" data-on="${p.enabled ? 0 : 1}">${p.enabled ? t("停用", "Disable") : t("启用", "Enable")}</button>
+        ${trustButton(p)}
         <button type="button" class="outbad sm" data-act="provider-delete" data-id="${escapeHtml(p.id)}">${t("删除", "Delete")}</button>
       </div>
     </div>`).join("");
@@ -1819,6 +1824,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     else if (act === "provider-edit") fillProvider(EXISTING[id] || {}, true);
     else if (act === "provider-cancel") pf.classList.add("hidden");
     else if (act === "provider-toggle") { if (await call({ action: "provider-toggle", id: id, enabled: b.getAttribute("data-on") === "1" })) location.reload(); }
+    else if (act === "provider-trust-email") { if (b.getAttribute("data-on") !== "1" || confirm(L("只有这个登录方确实核实过用户的邮箱时才打开：打开后它给的邮箱会匹配应用白名单和 Access 的邮箱规则。", "Turn this on only if the provider really checks its users' addresses: the addresses it gives will then match app allowlists and Access email rules."))) { if (await call({ action: "provider-trust-email", id: id, trust: b.getAttribute("data-on") === "1" })) location.reload(); } }
     else if (act === "provider-delete") { if (confirm(L("删除这个第三方登录？已绑定的账户会失去这种登录方式。", "Delete this provider? Linked accounts lose this way of signing in."))) if (await call({ action: "provider-delete", id: id })) location.reload(); }
   });
 })();
@@ -1852,6 +1858,7 @@ async function handleAdminPage(request, env, url) {
   const envProviders = (await listConfiguredOAuthProviders(env)).filter((p) => !dbIds.has(p.id));
   return htmlResponse(renderAdminPage({
     me: session.user, users, clients, providers, envProviders, signInProviders: await listConfiguredOAuthProviders(env),
+    trustedEmail: (((await env.AUTH_DB.prepare("SELECT key FROM settings WHERE key LIKE 'trust_email:%' AND value = '1'").all().catch(() => null)) || {}).results || []).map((r) => String(r.key).slice("trust_email:".length)),
     registration: (await registrationOpen(env)) ? "open" : "closed",
     csrfToken: session.sess.csrf_token || "", origin: url.origin,
   }));
@@ -2014,6 +2021,11 @@ async function handleAdminApi(request, env, url) {
     }
     case "provider-toggle": {
       await db.prepare("UPDATE oauth_providers SET enabled = ? WHERE id = ?").bind(body.enabled ? 1 : 0, id).run();
+      return jsonResponse({ ok: true });
+    }
+    case "provider-trust-email": {
+      if (!/^[a-z0-9_-]{1,32}$/.test(id)) return jsonResponse({ error: "invalid_request" }, 400);
+      await setSetting(env, "trust_email:" + id, body.trust ? "1" : "0");
       return jsonResponse({ ok: true });
     }
     case "provider-delete": {
@@ -3464,12 +3476,19 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
   });
 }
 
-function normalizeExternalProfile(providerId, raw) {
+// Whether an administrator said this provider's addresses are its users'
+// (/admin, "Trust its email"): for a provider that does not say
+// email_verified, such as GitHub. Off unless set.
+async function trustsProviderEmail(env, providerId) {
+  return (await getSetting(env, "trust_email:" + providerId)) === "1";
+}
+
+function normalizeExternalProfile(providerId, raw, trustEmail = false) {
   const id = String(raw.sub || raw.id || raw.user_id || raw.uid || "");
   const username = raw.username || raw.login || raw.preferred_username || raw.nickname || "";
   const name = raw.name || raw.display_name || username || "";
   const rawEmail = typeof raw.email === "string" ? raw.email.trim() : "";
-  const emailVerified = raw.email_verified === true;
+  const emailVerified = raw.email_verified === true || (trustEmail === true && rawEmail.includes("@"));
   const email = rawEmail || (username ? `${username}@${providerId}.local` : null);
   let avatar = raw.picture || raw.avatar_url || "";
   if (!avatar && raw.avatar_template && providerId === "linuxdo") {
@@ -3545,7 +3564,7 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
     return jsonResponse({ error: "userinfo_failed", status: userRes.status }, 502);
   }
   const rawUser = await userRes.json();
-  const profile = normalizeExternalProfile(providerId, rawUser);
+  const profile = normalizeExternalProfile(providerId, rawUser, await trustsProviderEmail(env, providerId));
   if (!profile.id) return jsonResponse({ error: "missing_provider_user_id" }, 502);
 
   const now = Math.floor(Date.now() / 1000);

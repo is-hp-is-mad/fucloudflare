@@ -61,6 +61,11 @@ pub struct AccessSettings {
     pub client_secret: String,
     /// Space-separated; empty: [`DEFAULT_SCOPES`].
     pub scopes: String,
+    /// Take the issuer's `email` as verified even when it does not say
+    /// `email_verified: true` (off by default: only for an issuer that does
+    /// check its users' addresses). Left out while off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trust_email: bool,
     pub modified_on: String,
     #[serde(skip_serializing_if = "SyncMeta::is_unset")]
     pub sync: SyncMeta,
@@ -75,6 +80,7 @@ impl std::fmt::Debug for AccessSettings {
             .field("client_id", &self.client_id)
             .field("client_secret", &if self.client_secret.is_empty() { "" } else { "<redacted>" })
             .field("scopes", &self.scopes)
+            .field("trust_email", &self.trust_email)
             .finish()
     }
 }
@@ -88,6 +94,7 @@ pub struct Effective {
     pub client_id: String,
     pub client_secret: String,
     pub scopes: String,
+    pub trust_email: bool,
 }
 
 impl std::fmt::Debug for Effective {
@@ -133,7 +140,7 @@ pub fn effective(stored: Option<&AccessSettings>) -> Option<Effective> {
         v if v.is_empty() => DEFAULT_SCOPES.to_string(),
         v => v.join(" "),
     };
-    Some(Effective { team_host, issuer, client_id, client_secret: s.client_secret.clone(), scopes })
+    Some(Effective { team_host, issuer, client_id, client_secret: s.client_secret.clone(), scopes, trust_email: s.trust_email })
 }
 
 /// Check and tidy settings about to be stored. Errors never repeat the secret.
@@ -182,6 +189,7 @@ pub fn public(s: Option<&AccessSettings>) -> Value {
         "client_id": s.client_id,
         "has_client_secret": !s.client_secret.is_empty(),
         "scopes": s.scopes,
+        "trust_email": s.trust_email,
         "modified_on": s.modified_on,
         "effective": eff.map(|e| serde_json::json!({
             "team_host": e.team_host,
