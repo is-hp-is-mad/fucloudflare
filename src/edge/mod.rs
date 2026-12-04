@@ -2270,6 +2270,7 @@ impl Edge {
         // before anything is matched against the path (see `has_dot_segments`)
         if has_dot_segments(req.uri().path()) {
             return Err(EdgeError::new(400, "Bad request", "the path has . or .. segments"));
+        }
         if !host_is_valid(&host) {
             return Err(EdgeError::new(400, "Bad request", "invalid Host header"));
         }

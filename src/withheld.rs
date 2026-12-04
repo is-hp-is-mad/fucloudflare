@@ -173,12 +173,16 @@ pub fn storage_delta(delta: &mut crate::sync::DomainDelta, ids: &[String]) {
             keep(p, "ns_tombstones", &|t| ours(&t[0]));
             keep(p, "entries", &|e| ours(&e["ns_id"]));
             keep(p, "entry_tombstones", &|t| ours(&t[0]));
+            // where their primaries are (crate::sync::storage)
+            keep(p, "placements", &|pl| ours(&pl[0]));
         }
         "d1" => {
             keep(p, "databases", &|db| ours(&db["id"]));
             keep(p, "db_tombstones", &|t| ours(&t[0]));
             keep(p, "ops", &|op| ours(&op["db_id"]));
             keep(p, "snapshots", &|s| ours(&s[0]));
+            keep(p, "placements", &|pl| ours(&pl[0]));
+            keep(p, "positions", &|pos| ours(&pos[0]));
         }
         _ => {}
     }

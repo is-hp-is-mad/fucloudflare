@@ -1394,7 +1394,9 @@ mod tests {
                     }
                 }
             "#.into(),
+            owner: None,
             vars: Default::default(),
+            secret_vars: None,
             kv_bindings: Default::default(),
             d1_bindings: Default::default(),
             hyperdrive_bindings: Default::default(),

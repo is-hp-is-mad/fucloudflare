@@ -2781,12 +2781,35 @@ GET    /kv/namespaces/{id}/keys           ?prefix=&limit=&cursor=
 GET    /kv/namespaces/{id}/values/{key}   the value as it was stored
 PUT    /kv/namespaces/{id}/values/{key}   the body is the value; ?expiration= (unix seconds), ?expiration_ttl=, ?metadata= (JSON)
 DELETE /kv/namespaces/{id}/values/{key}
+GET    /kv/namespaces/{id}/primary        {"node", "term"}: the node that takes the namespace's writes (null: none yet)
+PUT    /kv/namespaces/{id}/primary        {"node"}: send its writes to that node from now on
 ```
 
 A namespace belongs to the account that made it: a user lists and reaches only their own (another's is
 `404`, code `1001`), titles are unique within an account, and a user's namespaces count against the
 account's quotas of namespaces, keys and bytes (`400`, codes `10053` and `10057`). Viewers list keys but
 never read values.
+
+Each namespace has a primary node, named by `primary` in the answers above
+(`POST /kv/namespaces` takes `"primary": "<node>"`; by default it is the node
+that made it). Every write, from the API or from a Worker on any node, is
+sent to the primary and stamped there, so two nodes writing the same key at
+the same moment are put in one order instead of each keeping its own value.
+The node that sent the write takes the primary's result at once, so a Worker
+reads back what it just wrote; the other nodes get it through replication
+within seconds. Reads are answered by the node asked, from its copy, as on
+Cloudflare. A namespace title is made unique within its
+account by the fleet's leader, which also holds the account to its quota of
+namespaces; the primary holds it to its quotas of keys and bytes. Only the
+namespace's owner (an administrator for the administrators' namespaces)
+reads or moves its primary, and only to a full node: an accelerate node is
+never a primary.
+
+When the primary can't be reached (or still runs an older build), the write
+is made on the node asked, as before: KV stays writable when nodes are down,
+and the newest write wins once they are back. Namespaces made by older
+builds get the leader as their primary about 30 seconds after it starts on
+this version.
 
 ### D1
 
@@ -2797,7 +2820,50 @@ GET    /d1/database/{id}
 DELETE /d1/database/{id}                 409 for the built-in auth service's own database
 POST   /d1/database/{id}/query            {"sql", "params": [...]}: rows as objects
 POST   /d1/database/{id}/raw              the same; rows as arrays
+GET    /d1/database/{id}/primary          {"node", "term"}: the database's primary (null: none yet)
+PUT    /d1/database/{id}/primary          {"node", "force": false}: move it to another node
 ```
+
+Each database has one primary node (`POST /d1/database` takes `"primary"`,
+or Cloudflare's `"primary_location_hint"`, naming a node; by default the
+node that made it). Every statement that writes, from any node, runs on the
+primary, in one transaction per query, batch or exec. The primary numbers
+its writes and sends the rows each one changed; every other node applies
+them in that order, so all copies hold the same rows, including what
+`random()`, `CURRENT_TIMESTAMP`, triggers and `ON DELETE CASCADE` produced.
+A write that changes too much to send, or whose rows SQLite does not report
+(a `DELETE` without `WHERE`, an `UPDATE` of the rowid), makes the other nodes
+take a copy of the database instead. Databases with `WITHOUT ROWID` or
+virtual tables are sent statement by statement.
+
+Reads are answered by the node asked, from its copy, which can be a few
+seconds behind the primary. A Worker that needs to read at least what it has
+seen uses sessions, as on Cloudflare:
+
+```js
+const session = env.DB.withSession("first-primary");   // or "first-unconstrained", or a bookmark
+await session.prepare("INSERT INTO hits (path) VALUES (?)").bind(path).run();
+const { results } = await session.prepare("SELECT count(*) AS n FROM hits").all();
+const bookmark = session.getBookmark();                 // hand it to the next request
+```
+
+A query in a session is answered from the local copy when it has reached the
+session's bookmark, and by the primary otherwise. Each result's `meta` says
+`served_by_primary` and `served_by_node`.
+
+`BEGIN`, `COMMIT`, `ROLLBACK` and `SAVEPOINT` are refused in `prepare()`
+(use `batch()`, which is one transaction); `exec()` skips `BEGIN` and
+`COMMIT`, and keeps the statements that ran before one that failed.
+
+When the primary can't be reached, writes to the database fail with
+`D1_ERROR` until it is back or the primary is moved; reads go on. A move
+with `"force": false` asks the old primary to stop taking writes and hand
+over, so nothing is lost; it fails when the old primary is down. With
+`"force": true` the new node takes over with the copy it has, and writes the
+old primary made that had not reached it are lost. Databases made by older
+builds get the leader as their primary about 30 seconds after it starts on
+this version, and every other node replaces its copy with the leader's.
+While older builds run, writes made on them are run again by the primary.
 
 ```sh
 curl -s -X POST $BASE/d1/database/$DB/query -H "Authorization: Bearer $TOKEN" -d '{"sql": "SELECT * FROM users WHERE id = ?", "params": [1]}'
@@ -2807,6 +2873,10 @@ A database belongs to the account that made it, as a KV namespace does (another'
 names are unique within an account). A user's databases count against the account's quota of databases
 (`400`, code `7501`), and each is held to the quota of bytes per database: a write that would make it bigger
 fails with `400`, code `7502`, and the database stays as it was.
+These quotas are kept where the change is made: the leader makes databases, the primary runs the writes.
+As for KV, only the owner (an administrator for the administrators' databases) reads or moves a database's
+primary, and only to a full node. Every query, also the writes a node applies from its primary, runs within
+the query time limit.
 
 ### Workers accounts: owners, CPU time and quotas
 
@@ -4356,6 +4426,8 @@ GET    /replication/whoami                {"ip": "..."}: the address this reques
 POST   /replication/report                a node's traffic, security events and status (the fleet token)
 GET    /replication/sync                  ?since=&epoch=&since_accounts=&epoch_accounts=: what changed since then
 POST   /replication/sync                  changes pushed by a peer
+POST   /replication/storage               a KV or D1 write sent to its primary, a copy of a database, a primary moving
+                                           (the fleet token or an accelerate credential, 403 for anything else)
 ```
 
 #### Accelerate credentials
@@ -4379,7 +4451,10 @@ fucf --role accelerate --api-token fucf_acc1.tyo1.<...> --peers peer.example.com
   never the accounts or the other domains; it pushes only its own reports), `GET /replication/whoami`,
   `GET /releases/{sha256}/binary`, `POST /nodes` (only its own record, `role` `accelerate`,
   `auto_registered` and `awaiting_probe` true, while there is none) and `PATCH /nodes/{id}` (only its
-  own empty `colo`, `ipv4`, `ipv6`). Everything else is `403`.
+  own empty `colo`, `ipv4`, `ipv6`), and `POST /replication/storage` for its Workers' KV puts and
+  deletes and D1 queries (only to namespaces and databases bound to a Worker that accelerate nodes run,
+  never the storage it is not sent) and for copies of D1 databases. Everything else is `403`; an
+  accelerate node started with the token is held to the same storage requests.
 - It is not sent the configuration's secrets it does not need to serve and cache; what still needs
   one goes to a full node (see "What accelerate nodes are not sent" below). Certificate keys it does
   get: it terminates TLS.

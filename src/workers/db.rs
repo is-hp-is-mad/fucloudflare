@@ -3,6 +3,7 @@
 //! `undefined`, and HLC/LWW + oplog/snapshot peer sync.
 
 use crate::sync::clock::{unix_ms, HlcClock, SyncMeta};
+use crate::sync::storage::{Forward, Placement};
 use crate::sync::{DomainDelta, SyncProvider};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -15,6 +16,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+mod repl;
+pub use repl::{Served, Session};
+use repl::{Change, DbRepl, Pending};
 
 const MAX_OPLOG: usize = 2000;
 
@@ -95,8 +100,26 @@ struct D1Op {
     db_id: String,
     #[serde(default)]
     is_exec: bool,
+    /// The SQL as it was asked for: what older builds replay.
     statements: Vec<D1StmtSpec>,
     sync: SyncMeta,
+    /// Made by the database's primary in this term, as its `seq`-th write
+    /// (0: by an older build, or before the database had a primary).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    term: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    seq: u64,
+    /// What the write did, row by row: what the other nodes apply (`None`:
+    /// they replay `statements`, in order).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changes: Option<Vec<Change>>,
+    /// Too much changed to send: the other nodes take a copy instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    snapshot: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -107,6 +130,10 @@ struct D1Index {
     databases: BTreeMap<String, D1Database>,
     db_tombstones: BTreeMap<String, SyncMeta>,
     oplog: Vec<D1Op>,
+    /// Where each database's primary is (crate::sync::storage).
+    placements: BTreeMap<String, Placement>,
+    /// How far this node is in each database's history (not sent).
+    repl: BTreeMap<String, DbRepl>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -116,6 +143,10 @@ struct D1DeltaPayload {
     db_tombstones: Vec<(String, SyncMeta)>,
     ops: Vec<D1Op>,
     snapshots: Vec<(String, String)>, // (db_id, sqlite_bytes_b64)
+    /// (Not known to older builds.) Where the primaries are, and the
+    /// position `(db_id, term, seq)` each snapshot was taken at.
+    placements: Vec<(String, Placement)>,
+    positions: Vec<(String, u64, u64)>,
 }
 
 pub struct D1Store {
@@ -133,6 +164,16 @@ pub struct D1Store {
     seen_ops: Mutex<HashSet<(String, u64, u64)>>,
     /// Where the quotas of users' databases come from; none: no quotas.
     limits: std::sync::OnceLock<Box<dyn Fn() -> crate::workers::quota::WorkerLimits + Send + Sync>>,
+    /// How writes reach a database's primary on another node.
+    forward: std::sync::OnceLock<Arc<dyn Forward>>,
+    /// Writes that came before the ones they follow, kept until those come.
+    pending: Mutex<HashMap<String, Pending>>,
+    /// Databases whose primary is moving away from this node, until when.
+    frozen: Mutex<HashMap<String, Instant>>,
+    /// When a copy of each database was last asked for.
+    asked: Mutex<HashMap<String, Instant>>,
+    /// Since when this copy has been a term behind the primary.
+    behind: Mutex<HashMap<String, Instant>>,
 }
 
 fn now_iso() -> String {
@@ -167,8 +208,23 @@ fn configure_conn(conn: &mut Connection, wal: bool, max_bytes: Option<u64>) -> R
     }
     conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(|e| e.to_string())?;
-    conn.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+    install_authorizer(conn)
+}
+
+/// What the SQL a Worker sends may do: no other files, no pragmas that
+/// change anything, no extensions.
+fn install_authorizer(conn: &mut Connection) -> Result<(), String> {
+    install_authorizer_noting(conn, None)
+}
+
+/// The same, also noting each `(table, column)` a statement sets
+/// (crate::workers::db::repl watches for writes to the rowid).
+fn install_authorizer_noting(conn: &mut Connection, sets: Option<Arc<Mutex<Vec<(String, String)>>>>) -> Result<(), String> {
+    conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
         use rusqlite::hooks::{AuthAction, Authorization};
+        if let (Some(sets), AuthAction::Update { table_name, column_name }) = (&sets, &ctx.action) {
+            sets.lock().unwrap().push((table_name.to_string(), column_name.to_string()));
+        }
         match ctx.action {
             AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
             AuthAction::Pragma { pragma_name, pragma_value } => {
@@ -284,12 +340,24 @@ fn exec_query_on_conn(
     first_col: Option<&str>,
     enforce_read_only: bool,
 ) -> Result<Value, String> {
-    let started = Instant::now();
-    let sql_vals: Vec<SqlValue> = params.iter().map(|p| p.to_sql()).collect::<Result<_, _>>()?;
     let mut stmt = conn.prepare(sql).map_err(|e| format!("D1_ERROR: {e}"))?;
     if enforce_read_only && !stmt.readonly() {
         return Err("D1_READ_ONLY: write queries are not allowed on accelerate nodes".into());
     }
+    run_stmt(conn, &mut stmt, params, raw, column_names, first_col)
+}
+
+/// Run a prepared statement and shape its answer the way D1 does.
+fn run_stmt(
+    conn: &Connection,
+    stmt: &mut rusqlite::Statement<'_>,
+    params: &[D1Param],
+    raw: bool,
+    column_names: bool,
+    first_col: Option<&str>,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    let sql_vals: Vec<SqlValue> = params.iter().map(|p| p.to_sql()).collect::<Result<_, _>>()?;
     let col_count = stmt.column_count();
     let col_names: Vec<String> = (0..col_count)
         .map(|i| stmt.column_name(i).unwrap_or("").to_string())
@@ -407,6 +475,11 @@ impl D1Store {
             mem_conns: Mutex::new(HashMap::new()),
             seen_ops: Mutex::new(HashSet::new()),
             limits: std::sync::OnceLock::new(),
+            forward: std::sync::OnceLock::new(),
+            pending: Mutex::new(HashMap::new()),
+            frozen: Mutex::new(HashMap::new()),
+            asked: Mutex::new(HashMap::new()),
+            behind: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -424,6 +497,11 @@ impl D1Store {
             mem_conns: Mutex::new(HashMap::new()),
             seen_ops: Mutex::new(HashSet::new()),
             limits: std::sync::OnceLock::new(),
+            forward: std::sync::OnceLock::new(),
+            pending: Mutex::new(HashMap::new()),
+            frozen: Mutex::new(HashMap::new()),
+            asked: Mutex::new(HashMap::new()),
+            behind: Mutex::new(HashMap::new()),
         })
     }
 
@@ -481,11 +559,11 @@ impl D1Store {
     /// Run `f` on a connection to the database, held to its size quota if
     /// it is a user's (what replication applies is not: the node that
     /// took the write held it to the quota already).
-    fn with_conn<T>(&self, db_id: &str, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+    fn with_conn<T>(&self, db_id: &str, f: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
         self.with_conn_limited(db_id, None, f)
     }
 
-    fn with_query_conn<T>(&self, db_id: &str, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+    fn with_query_conn<T>(&self, db_id: &str, f: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
         let limit = self.size_limit(db_id);
         self.with_conn_limited(db_id, limit, f).map_err(|e| match limit {
             Some(max) if e.contains("database or disk is full") => crate::workers::quota::Quota::D1Bytes.message(max),
@@ -493,13 +571,13 @@ impl D1Store {
         })
     }
 
-    fn with_conn_limited<T>(&self, db_id: &str, max_bytes: Option<u64>, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+    fn with_conn_limited<T>(&self, db_id: &str, max_bytes: Option<u64>, f: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
         // every statement within a time limit: a recursive CTE that never
         // ends would hold the database (and a blocking thread) for good
         let bounded = |conn: &mut Connection| {
             let deadline = Instant::now() + QUERY_LIMIT;
             conn.progress_handler(20_000, Some(move || Instant::now() > deadline)).map_err(|e| format!("D1_ERROR: {e}"))?;
-            let out = f(&*conn).map_err(|e| if e.contains("interrupted") { format!("D1_ERROR: the query ran longer than {}s and was stopped", QUERY_LIMIT.as_secs()) } else { e });
+            let out = f(&mut *conn).map_err(|e| if e.contains("interrupted") { format!("D1_ERROR: the query ran longer than {}s and was stopped", QUERY_LIMIT.as_secs()) } else { e });
             let _ = conn.progress_handler(0, None::<fn() -> bool>);
             out
         };
@@ -541,12 +619,7 @@ impl D1Store {
         let _w = self.write_lock.lock().unwrap();
         let mut idx = self.index.lock().unwrap().clone();
         let sync = self.stamp(&mut idx, false);
-        idx.oplog.push(D1Op {
-            db_id: db_id.to_string(),
-            is_exec,
-            statements,
-            sync,
-        });
+        idx.oplog.push(D1Op { db_id: db_id.to_string(), is_exec, statements, sync, term: 0, seq: 0, changes: None, snapshot: false });
         if idx.oplog.len() > MAX_OPLOG {
             let drain = idx.oplog.len() - MAX_OPLOG;
             idx.oplog.drain(0..drain);
@@ -574,6 +647,22 @@ impl D1Store {
     /// administrators'); a user's account stays within its quota of
     /// databases. Names are unique within an account.
     pub fn create_database_for(&self, name: &str, owner: Option<String>) -> Result<D1Database, String> {
+        self.create_database_on(name, owner, None)
+    }
+
+    /// Make a database of `owner` whose primary is `primary` (by default
+    /// this node), on the leader, so that two nodes never make two of one
+    /// name, and the leader holds the account to its quota.
+    pub fn create_database_on(&self, name: &str, owner: Option<String>, primary: Option<&str>) -> Result<D1Database, String> {
+        let primary = primary.map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()).unwrap_or_else(|| self.me());
+        if let Some(v) = self.to_leader(json!({ "store": "d1", "op": "create_db", "name": name, "owner": owner, "primary": primary }))? {
+            self.adopt_meta(&v);
+            return serde_json::from_value(v["database"].clone()).map_err(|e| e.to_string());
+        }
+        self.create_here(name, owner, &primary).map(|(db, _)| db)
+    }
+
+    fn create_here(&self, name: &str, owner: Option<String>, primary: &str) -> Result<(D1Database, Placement), String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("read-only accelerate node".into());
         }
@@ -604,14 +693,26 @@ impl D1Store {
             let mut conn = Connection::open(&path).map_err(|e| e.to_string())?;
             configure_conn(&mut conn, true, None)?;
         }
+        // a new database's history starts empty everywhere: no copy needed to follow it
+        let placement = Placement { node: primary.to_string(), term: 1, sync: self.stamp(&mut idx, false), ..Default::default() };
+        idx.repl.insert(db.id.clone(), DbRepl { term: 1, ..Default::default() });
         idx.db_tombstones.remove(&db.id);
         idx.databases.insert(db.id.clone(), db.clone());
+        idx.placements.insert(db.id.clone(), placement.clone());
         self.save_index(&idx)?;
         *self.index.lock().unwrap() = idx;
-        Ok(db)
+        Ok((db, placement))
     }
 
     pub fn delete_database(&self, id: &str) -> Result<(), String> {
+        if let Some(v) = self.to_leader(json!({ "store": "d1", "op": "delete_db", "db_id": id }))? {
+            self.adopt_meta(&v);
+            return Ok(());
+        }
+        self.delete_here(id).map(|_| ())
+    }
+
+    fn delete_here(&self, id: &str) -> Result<SyncMeta, String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("read-only accelerate node".into());
         }
@@ -621,8 +722,10 @@ impl D1Store {
             return Err("database not found".into());
         }
         let tomb = self.stamp(&mut idx, true);
-        idx.db_tombstones.insert(id.to_string(), tomb);
+        idx.db_tombstones.insert(id.to_string(), tomb.clone());
         idx.oplog.retain(|op| op.db_id != id);
+        idx.placements.remove(id);
+        idx.repl.remove(id);
         self.save_index(&idx)?;
         *self.index.lock().unwrap() = idx;
         if let Some(path) = self.db_path(id) {
@@ -632,12 +735,60 @@ impl D1Store {
         } else {
             self.mem_conns.lock().unwrap().remove(id);
         }
-        Ok(())
+        Ok(tomb)
     }
 
     // ---- Query Execution ----
 
     pub fn query(
+        &self,
+        db_id: &str,
+        sql: &str,
+        params: Vec<D1Param>,
+        raw: bool,
+        column_names: bool,
+        first_col: Option<&str>,
+    ) -> Result<Value, String> {
+        let work = repl::Work::Query { sql: sql.into(), params, raw, column_names, first_col: first_col.map(String::from) };
+        self.run(db_id, work, &Session::default()).map(|(v, _)| v)
+    }
+
+    /// A query in a session (`env.DB.withSession()`): what it answered,
+    /// and where.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_in(
+        &self,
+        db_id: &str,
+        sql: &str,
+        params: Vec<D1Param>,
+        raw: bool,
+        column_names: bool,
+        first_col: Option<&str>,
+        session: &Session,
+    ) -> Result<(Value, Served), String> {
+        let work = repl::Work::Query { sql: sql.into(), params, raw, column_names, first_col: first_col.map(String::from) };
+        self.run(db_id, work, session)
+    }
+
+    pub fn batch(&self, db_id: &str, stmts: Vec<(String, Vec<D1Param>)>) -> Result<Value, String> {
+        self.run(db_id, repl::Work::Batch(stmts), &Session::default()).map(|(v, _)| v)
+    }
+
+    pub fn batch_in(&self, db_id: &str, stmts: Vec<(String, Vec<D1Param>)>, session: &Session) -> Result<(Value, Served), String> {
+        self.run(db_id, repl::Work::Batch(stmts), session)
+    }
+
+    pub fn exec(&self, db_id: &str, sql: &str) -> Result<Value, String> {
+        self.run(db_id, repl::Work::Exec(sql.into()), &Session::default()).map(|(v, _)| v)
+    }
+
+    pub fn exec_in(&self, db_id: &str, sql: &str, session: &Session) -> Result<(Value, Served), String> {
+        self.run(db_id, repl::Work::Exec(sql.into()), session)
+    }
+
+    /// A query the way it was made before primaries: here, then replayed
+    /// by every other node (a database without a primary yet).
+    fn legacy_query(
         &self,
         db_id: &str,
         sql: &str,
@@ -679,7 +830,7 @@ impl D1Store {
         Ok(out)
     }
 
-    pub fn batch(&self, db_id: &str, stmts: Vec<(String, Vec<D1Param>)>) -> Result<Value, String> {
+    fn legacy_batch(&self, db_id: &str, stmts: Vec<(String, Vec<D1Param>)>) -> Result<Value, String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("read-only accelerate node".into());
         }
@@ -708,7 +859,7 @@ impl D1Store {
         Ok(Value::Array(results))
     }
 
-    pub fn exec(&self, db_id: &str, sql: &str) -> Result<Value, String> {
+    fn legacy_exec(&self, db_id: &str, sql: &str) -> Result<Value, String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("read-only accelerate node".into());
         }
@@ -815,7 +966,7 @@ impl D1Store {
         let existing = {
             let lock = self.db_lock(to);
             let _g = lock.lock().unwrap();
-            self.with_conn(to, user_objects)?
+            self.with_conn(to, |c| user_objects(c))?
         };
         let (objects, rows) = source;
         let mut stmts: Vec<(String, Vec<D1Param>)> = Vec::new();
@@ -850,9 +1001,9 @@ impl D1Store {
         Ok(counts)
     }
 
-    fn export_sqlite_bytes(&self, db_id: &str) -> Result<Option<Vec<u8>>, String> {
-        let lock = self.db_lock(db_id);
-        let _g = lock.lock().unwrap();
+    /// The database as a file, with the position it is at; the caller
+    /// holds its lock.
+    fn export_unlocked(&self, db_id: &str) -> Result<Option<Vec<u8>>, String> {
         if let Some(path) = self.db_path(db_id) {
             if !path.exists() {
                 return Ok(None);
@@ -867,9 +1018,22 @@ impl D1Store {
         }
     }
 
+    /// The database as a file and the position `(term, seq)` it is at.
+    fn export_with_position(&self, db_id: &str) -> Result<Option<(Vec<u8>, u64, u64)>, String> {
+        let lock = self.db_lock(db_id);
+        let _g = lock.lock().unwrap();
+        let (term, seq) = self.position(db_id);
+        Ok(self.export_unlocked(db_id)?.map(|b| (b, term, seq)))
+    }
+
     fn restore_sqlite_bytes(&self, db_id: &str, bytes: &[u8]) -> Result<(), String> {
         let lock = self.db_lock(db_id);
         let _g = lock.lock().unwrap();
+        self.restore_unlocked(db_id, bytes)
+    }
+
+    /// Replace the database with `bytes`; the caller holds its lock.
+    fn restore_unlocked(&self, db_id: &str, bytes: &[u8]) -> Result<(), String> {
         if let Some(path) = self.db_path(db_id) {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -940,10 +1104,20 @@ impl SyncProvider for D1Store {
                 payload.db_tombstones.push((id.clone(), t.clone()));
             }
         }
+        for (id, p) in &idx.placements {
+            if full_resync || p.sync.local_rev > threshold {
+                payload.placements.push((id.clone(), p.clone()));
+            }
+        }
         if full_resync {
             for id in idx.databases.keys() {
-                if let Some(bytes) = self.export_sqlite_bytes(id)? {
+                // a node that is waiting for a copy has none to give
+                if idx.repl.get(id).is_some_and(|r| r.stale) {
+                    continue;
+                }
+                if let Some((bytes, term, seq)) = self.export_with_position(id)? {
                     payload.snapshots.push((id.clone(), B64.encode(&bytes)));
+                    payload.positions.push((id.clone(), term, seq));
                 }
             }
         } else {
@@ -969,129 +1143,29 @@ impl SyncProvider for D1Store {
             return Err("wrong domain for D1Store".into());
         }
         let payload: D1DeltaPayload = serde_json::from_value(delta.payload.clone()).map_err(|e| e.to_string())?;
-        let _w = self.write_lock.lock().unwrap();
-        let mut idx = self.index.lock().unwrap().clone();
-        let mut changed = false;
-        let mut adopted_dbs: HashSet<String> = HashSet::new();
-
-        let now_ms = unix_ms();
-        for mut db in payload.databases {
-            if !crate::workers::kv::is_valid_id(&db.id) {
-                continue;
-            }
-            db.sync.clamp_skew(now_ms);
-            clock.observe(db.sync.updated_ms, db.sync.seq);
-            let tomb = idx.db_tombstones.get(&db.id);
-            if tomb.is_some_and(|t| !db.sync.wins_over(t)) {
-                continue;
-            }
-            let cur = idx.databases.get(&db.id).map(|x| &x.sync);
-            if cur.is_none_or(|c| db.sync.wins_over(c)) {
-                idx.local_rev = idx.local_rev.saturating_add(1);
-                db.sync.local_rev = idx.local_rev;
-                idx.db_tombstones.remove(&db.id);
-                adopted_dbs.insert(db.id.clone());
-                idx.databases.insert(db.id.clone(), db);
-                changed = true;
-            }
-        }
-
-        for (id, mut tomb) in payload.db_tombstones {
-            if !crate::workers::kv::is_valid_id(&id) {
-                continue;
-            }
-            tomb.deleted = true;
-            tomb.clamp_skew(now_ms);
-            clock.observe(tomb.updated_ms, tomb.seq);
-            let cur_live = idx.databases.get(&id).map(|x| &x.sync);
-            let cur_tomb = idx.db_tombstones.get(&id);
-            if cur_live.is_none_or(|c| tomb.wins_over(c)) && cur_tomb.is_none_or(|c| tomb.wins_over(c)) {
-                idx.local_rev = idx.local_rev.saturating_add(1);
-                tomb.local_rev = idx.local_rev;
-                if idx.databases.remove(&id).is_some() {
-                    changed = true;
-                }
-                idx.oplog.retain(|op| op.db_id != id);
-                idx.db_tombstones.insert(id.clone(), tomb);
-                if let Some(path) = self.db_path(&id) {
-                    let _ = std::fs::remove_file(&path);
-                } else {
-                    self.mem_conns.lock().unwrap().remove(&id);
-                }
-            }
-        }
-
-        // Save updated database registry before applying snapshots / ops.
-        *self.index.lock().unwrap() = idx.clone();
-
-        for (db_id, b64) in payload.snapshots {
-            if !crate::workers::kv::is_valid_id(&db_id) || !idx.databases.contains_key(&db_id) {
-                continue;
-            }
-            if !adopted_dbs.contains(&db_id) && idx.oplog.iter().any(|op| op.db_id == db_id) {
-                continue;
-            }
-            let bytes = B64.decode(&b64).map_err(|e| e.to_string())?;
-            self.restore_sqlite_bytes(&db_id, &bytes)?;
-            changed = true;
-        }
-
-        for mut op in payload.ops {
-            if !crate::workers::kv::is_valid_id(&op.db_id) {
-                continue;
-            }
-            op.sync.clamp_skew(now_ms);
-            clock.observe(op.sync.updated_ms, op.sync.seq);
-            if !idx.databases.contains_key(&op.db_id) {
-                continue;
-            }
-            let key = (op.sync.node.clone(), op.sync.updated_ms, op.sync.seq);
-            if !self.seen_ops.lock().unwrap().insert(key) {
-                continue;
-            }
-            let lock = self.db_lock(&op.db_id);
-            let _g = lock.lock().unwrap();
-            self.with_conn(&op.db_id, |conn| {
-                if op.is_exec {
-                    for s in &op.statements {
-                        let _ = conn.execute_batch(&s.sql);
-                    }
-                } else {
-                    let _ = conn.execute_batch("BEGIN IMMEDIATE");
-                    let mut ok = true;
-                    for s in &op.statements {
-                        if exec_query_on_conn(conn, &s.sql, &s.params, false, false, None, false).is_err() {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        let _ = conn.execute_batch("COMMIT");
-                    } else {
-                        let _ = conn.execute_batch("ROLLBACK");
-                    }
-                }
-                Ok(())
-            })?;
-            idx.local_rev = idx.local_rev.saturating_add(1);
-            op.sync.local_rev = idx.local_rev;
-            idx.oplog.push(op);
-            if idx.oplog.len() > MAX_OPLOG {
-                let drain = idx.oplog.len() - MAX_OPLOG;
-                idx.oplog.drain(0..drain);
-            }
-            changed = true;
-        }
-
-        if changed {
-            self.save_index(&idx)?;
-            *self.index.lock().unwrap() = idx;
-        }
-        Ok(changed)
+        self.merge_payload(payload, clock)
     }
 }
 
 // ---- Worker Host Functions ----
+
+/// What the binding says of its session (`withSession`), and that it
+/// wants to know where the answer came from (`wrap`).
+#[derive(Deserialize, Default)]
+struct D1SessionReq {
+    #[serde(default)]
+    wrap: bool,
+    #[serde(default)]
+    constraint: Option<String>,
+    #[serde(default)]
+    bookmark: Option<String>,
+}
+
+impl D1SessionReq {
+    fn session(&self) -> Session {
+        Session::new(self.constraint.as_deref(), self.bookmark.as_deref())
+    }
+}
 
 #[derive(Deserialize)]
 struct D1QueryReq {
@@ -1104,6 +1178,8 @@ struct D1QueryReq {
     #[serde(default)]
     column_names: bool,
     first_col: Option<String>,
+    #[serde(default, flatten)]
+    session: D1SessionReq,
 }
 
 #[derive(Deserialize)]
@@ -1117,12 +1193,36 @@ struct D1BatchItem {
 struct D1BatchReq {
     db_id: String,
     statements: Vec<D1BatchItem>,
+    #[serde(default, flatten)]
+    session: D1SessionReq,
 }
 
 #[derive(Deserialize)]
 struct D1ExecReq {
     db_id: String,
     sql: String,
+    #[serde(default, flatten)]
+    session: D1SessionReq,
+}
+
+/// The answer for the binding: as it was, or (`wrap`) with the session's
+/// new bookmark, and in each result's `meta` where it was answered.
+fn d1_answer(v: Value, served: Served, wrap: bool) -> String {
+    if !wrap {
+        return v.to_string();
+    }
+    let mark = |r: &mut Value| {
+        if let Some(meta) = r.get_mut("meta").and_then(Value::as_object_mut) {
+            meta.insert("served_by_primary".into(), json!(served.primary));
+            meta.insert("served_by_node".into(), json!(served.node));
+        }
+    };
+    let mut v = v;
+    match &mut v {
+        Value::Array(list) => list.iter_mut().for_each(mark),
+        other => mark(other),
+    }
+    json!({ "v": v, "bm": served.bookmark }).to_string()
 }
 
 pub fn host_d1_query(
@@ -1139,15 +1239,16 @@ pub fn host_d1_query(
     let d1 = d1.clone();
     runtime.block_on(async move {
         tokio::task::spawn_blocking(move || {
-            let v = d1.query(
+            let (v, served) = d1.query_in(
                 &req.db_id,
                 &req.sql,
                 params,
                 req.raw,
                 req.column_names,
                 req.first_col.as_deref(),
+                &req.session.session(),
             )?;
-            Ok(v.to_string())
+            Ok(d1_answer(v, served, req.session.wrap))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -1166,10 +1267,11 @@ pub fn host_d1_batch(
         stmts.push((s.sql, p));
     }
     let d1 = d1.clone();
+    let session = req.session;
     runtime.block_on(async move {
         tokio::task::spawn_blocking(move || {
-            let v = d1.batch(&req.db_id, stmts)?;
-            Ok(v.to_string())
+            let (v, served) = d1.batch_in(&req.db_id, stmts, &session.session())?;
+            Ok(d1_answer(v, served, session.wrap))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -1185,8 +1287,8 @@ pub fn host_d1_exec(
     let d1 = d1.clone();
     runtime.block_on(async move {
         tokio::task::spawn_blocking(move || {
-            let v = d1.exec(&req.db_id, &req.sql)?;
-            Ok(v.to_string())
+            let (v, served) = d1.exec_in(&req.db_id, &req.sql, &req.session.session())?;
+            Ok(d1_answer(v, served, req.session.wrap))
         })
         .await
         .map_err(|e| e.to_string())?
