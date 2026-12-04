@@ -704,6 +704,21 @@ a{color:var(--accent)}
 .nav{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;cursor:pointer;color:var(--fg);text-decoration:none}
 .nav:hover{background:var(--hover)}.nav.on{background:var(--sel);font-weight:600}
 .nav .n{margin-left:auto;font-size:12px;color:var(--sub)}
+.sec{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--faint);padding:10px 8px 4px}
+.sec .grow{flex:1}
+.sec .btn{min-height:24px;padding:0 8px;font-size:15px;line-height:1;border-radius:7px}
+.boxrow{align-items:flex-start}
+.boxrow .bx{flex:1;min-width:0}
+.boxrow .bn,.boxrow .ba{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.boxrow .ba{font-size:12px;color:var(--faint);font-weight:400}
+.side details{margin:2px 0}
+.side summary{cursor:pointer;font-size:12px;color:var(--faint);padding:8px 10px;list-style-position:inside}
+.side .del{display:block;width:100%;text-align:left;border:0;background:none;color:var(--faint);font-size:12px;padding:8px 10px;cursor:pointer;border-radius:8px}
+.side .del:hover{color:var(--danger);background:var(--hover)}
+.pick{display:flex;align-items:stretch;border:1px solid var(--line);border-radius:8px;background:var(--bg);overflow:hidden}
+.pick input{flex:1;min-width:0;border:0;background:none;padding:8px 10px}
+.pick select{border:0;border-left:1px solid var(--line);background:var(--chip);padding:8px 10px;max-width:60%}
+.preview{font-size:13px;color:var(--sub);margin:6px 0 12px;word-break:break-all;min-height:20px}
 .list{width:380px;flex:none;border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0;background:var(--panel)}
 .listbar{display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid var(--line);min-height:44px;flex-wrap:wrap}
 .listbar .count{color:var(--faint);font-size:12px;margin-left:auto}
@@ -748,6 +763,8 @@ pre.text{white-space:pre-wrap;word-break:break-word;font:14px/1.6 ui-monospace,S
 .field label{font-size:12px;color:var(--faint)}
 .field input,.field textarea,.field select{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:8px 10px;width:100%}
 .field textarea{min-height:220px;resize:vertical}
+.field input[type=checkbox],.field input[type=radio]{width:auto;padding:0}
+.members label{color:var(--fg);font-size:13px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:10px;z-index:30;max-width:90vw;box-shadow:var(--shadow)}
 .admin{flex:1;overflow:auto;padding:16px}
@@ -757,6 +774,12 @@ pre.text{white-space:pre-wrap;word-break:break-word;font:14px/1.6 ui-monospace,S
 .users{width:100%;border-collapse:collapse;font-size:13px}.users td,.users th{text-align:left;padding:6px;border-bottom:1px solid var(--line);vertical-align:top}
 .members{display:flex;flex-wrap:wrap;gap:6px 14px;margin:6px 0}
 .tag{display:inline-block;font-size:11px;padding:1px 6px;border-radius:6px;background:var(--chip);color:var(--sub)}
+.users input.q{width:72px;border:1px solid var(--line);background:var(--bg);border-radius:6px;padding:4px 6px}
+.users select{border:1px solid var(--line);background:var(--bg);border-radius:6px;padding:4px 6px;max-width:140px}
+.roles{display:flex;flex-direction:column;gap:8px;margin:8px 0}
+.roles .row input{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:6px 8px}
+.roles .row input.nm{flex:1;min-width:120px}.roles .row input.q{width:90px}
+.checks{display:flex;flex-wrap:wrap;gap:6px 16px;margin:6px 0}
 .muted{color:var(--faint)}.small{font-size:12px}
 .back{display:none}
 .menu-btn{display:none}
@@ -778,7 +801,7 @@ const APP_JS = `(function(){"use strict";
 var USER=JSON.parse(document.getElementById("app").dataset.user||"{}");
 var S={me:null,box:null,folder:"inbox",q:"",unread:false,items:[],cursor:null,sel:new Set(),open:null,openMsg:null,loading:false};
 var FOLDERS=[["inbox","收件箱"],["flagged","星标"],["archive","归档"],["drafts","草稿"],["sent","已发送"],["spam","垃圾邮件"],["trash","回收站"],["all","全部邮件"]];
-var ERR={send_not_implemented:"发送功能还没做好，已经帮你存成草稿了",no_recipients:"还没填收件人",bad_recipient:"收件人地址看起来不对",bad_from:"发件地址不是这个邮箱的",too_many_recipients:"收件人太多了",address_in_use:"这个地址已经给别的邮箱用了",bad_address:"地址格式不对",name_required:"给邮箱起个名字吧",mailbox_not_empty:"邮箱里还有邮件，先删掉再删邮箱",domain_not_taken:"这个域名不在 MAIL_DOMAINS 里",unknown_user:"这个用户还没登录过邮箱",cannot_disable_yourself:"不能停用你自己",sign_in_required:"登录过期了，刷新一下重新登录"};
+var ERR={send_not_implemented:"发送功能还没做好，已经帮你存成草稿了",no_recipients:"还没填收件人",bad_recipient:"收件人地址看起来不对",bad_from:"发件地址不是这个邮箱的",too_many_recipients:"收件人太多了",address_in_use:"这个地址已经给别的邮箱用了",bad_address:"地址格式不对",name_required:"给邮箱起个名字吧",mailbox_not_empty:"邮箱里还有邮件，先删掉再删邮箱",domain_not_taken:"这个域名不在 MAIL_DOMAINS 里",unknown_user:"这个用户还没登录过邮箱",cannot_disable_yourself:"不能停用你自己",bad_prefix:"前缀只能用小写字母、数字和 . _ -，开头结尾要是字母或数字",domain_not_allowed:"这个域名现在不能选",quota_reached:"你能建的邮箱已经用完了",address_reserved:"这个前缀留着不让用，换一个吧",address_used_before:"这个地址以前收到过别人的信，为了安全不能再给别人用",no_such_role:"没有这个角色",bad_quota:"额度要填 -1 到 1000 的整数，-1 是不限",cannot_delete_default_role:"默认角色不能删",bad_reserved:"保留前缀的格式不对",sign_in_required:"登录过期了，刷新一下重新登录"};
 function $(s,r){return (r||document).querySelector(s)}
 function h(tag,attrs){var e=document.createElement(tag);if(attrs)for(var k in attrs){var v=attrs[k];if(v==null||v===false)continue;if(k==="class")e.className=v;else if(k==="text")e.textContent=v;else if(k.slice(0,2)==="on")e.addEventListener(k.slice(2),v);else if(k==="checked"||k==="value"||k==="disabled"||k==="selected")e[k]=v;else e.setAttribute(k,v===true?"":v)}for(var i=2;i<arguments.length;i++){var c=arguments[i];if(c==null||c===false)continue;if(Array.isArray(c))c.forEach(function(x){if(x!=null&&x!==false)e.append(x)});else e.append(c)}return e}
 function toast(t){var o=$(".toast");if(o)o.remove();var e=h("div",{class:"toast",text:t});document.body.append(e);setTimeout(function(){e.remove()},3500)}
@@ -792,13 +815,13 @@ function addrText(a){return a.name?a.name+" <"+a.address+">":a.address}
 function boxOf(id){return S.me&&S.me.mailboxes.filter(function(b){return b.id===id})[0]}
 function linkify(text){var out=[],re=/\\bhttps?:\\/\\/[^\\s<>"'\\u3000-\\u303f\\uff01-\\uff5e]+/g,last=0,m;while((m=re.exec(text))){var url=m[0].replace(/[).,;:!?\\]]+$/,"");if(m.index>last)out.push(document.createTextNode(text.slice(last,m.index)));out.push(h("a",{href:url,target:"_blank",rel:"noopener noreferrer nofollow",text:url}));last=m.index+url.length;re.lastIndex=last}if(last<text.length)out.push(document.createTextNode(text.slice(last)));return out}
 
-function route(){var p=location.hash.replace(/^#\\/?/,"").split("/").map(decodeURIComponent);if(p[0]==="admin")return{admin:true};return{box:p[0]||null,folder:p[1]||"inbox",msg:p[2]||null}}
+function route(){var p=location.hash.replace(/^#\\/?/,"").split("/").map(decodeURIComponent);if(p[0]==="admin")return{admin:true,section:p[1]||"boxes"};return{box:p[0]||null,folder:p[1]||"inbox",msg:p[2]||null}}
 function go(box,folder,msg){var hsh="#/"+encodeURIComponent(box||"")+"/"+encodeURIComponent(folder||"inbox")+(msg?"/"+encodeURIComponent(msg):"");if(location.hash!==hsh)location.hash=hsh;else render()}
 
 function load(){return api("GET","/api/me").then(function(me){S.me=me;render()}).catch(function(e){document.getElementById("app").textContent=errText(e)})}
 
 function render(){var r=route();var app=document.getElementById("app");if(r.admin){if(!USER.admin){location.hash="";return}app.replaceChildren(topbar(true),h("div",{class:"main"},sidebar(),h("div",{class:"admin"},h("div",{class:"inner",id:"admin"},h("p",{class:"muted",text:"加载中…"})))));renderAdmin();return}
- var boxes=S.me.mailboxes;if(!boxes.length){app.replaceChildren(topbar(false),h("div",{class:"empty"},h("p",{text:USER.admin?"还没有邮箱，先去建一个吧":"管理员还没给你分配邮箱"}),USER.admin?h("a",{class:"btn primary",href:"#/admin",text:"去管理页"}):null));return}
+ var boxes=S.me.mailboxes;if(!boxes.length){app.replaceChildren(topbar(false),h("div",{class:"empty"},h("p",{text:canCreate()?"你还没有邮箱，自己建一个吧":(USER.admin?"还没有邮箱，先去建一个吧":"管理员还没给你分配邮箱")}),h("div",{class:"row",style:"justify-content:center"},canCreate()?h("button",{class:"btn primary",onclick:newAddress,text:"建一个邮箱地址"}):null,USER.admin?h("a",{class:"btn",href:"#/admin",text:"去管理页"}):null)));return}
  var box=r.box&&boxOf(r.box)?r.box:boxes[0].id;var changed=box!==S.box||r.folder!==S.folder;S.box=box;S.folder=r.folder;
  if(!$(".list")||changed||!$(".side")){app.replaceChildren(topbar(false),h("div",{class:"main"+(r.msg?" reading":"")},sidebar(),h("section",{class:"list"},listbar(),h("div",{class:"items",id:"items"})),h("section",{class:"reader",id:"reader"},emptyReader())));if(changed){S.items=[];S.cursor=null;S.sel.clear()}refresh()}else{$(".main").classList.toggle("reading",!!r.msg);$(".side").replaceWith(sidebar())}
  if(r.msg){if(S.open!==r.msg)openMessage(r.msg)}else{S.open=null;var rd=$("#reader");if(rd)rd.replaceChildren(emptyReader());markSel()}}
@@ -810,12 +833,37 @@ function topbar(admin){var s=h("input",{class:"search",type:"search",placeholder
 function toggleScrim(){var open=$(".side")&&$(".side").classList.contains("open");var sc=$(".scrim");if(open&&!sc)document.body.append(h("div",{class:"scrim",onclick:function(){$(".side").classList.remove("open");toggleScrim()}}));if(!open&&sc)sc.remove()}
 function userMenu(){var f=h("form",{method:"post",action:"/logout",style:"margin:0"},h("button",{class:"btn",type:"submit",title:USER.email||USER.sub,text:"退出"}));return f}
 
+function canCreate(){var c=S.me&&S.me.create;return !!(c&&c.quota!==0&&c.domains.length)}
+function boxRow(b,r){var inbox=b.folders.inbox;var n=inbox&&inbox.unread||0;var extra=b.addresses.length===1&&b.addresses[0]===b.name?"":b.addresses.slice(0,3).join(", ")+(b.addresses.length>3?" …":"");
+ return h("a",{class:"nav boxrow"+(!r.admin&&b.id===S.box?" on":""),href:"#/"+encodeURIComponent(b.id)+"/"+(r.admin?"inbox":S.folder),title:b.addresses.join(", "),onclick:closeSide},h("span",{class:"bx"},h("span",{class:"bn",text:b.name}),extra?h("span",{class:"ba",text:extra}):null),n?h("span",{class:"n",text:String(n)}):null)}
+function closeSide(){var s=$(".side");if(s)s.classList.remove("open");toggleScrim()}
 function sidebar(){var r=route();var boxes=S.me.mailboxes;var cur=boxOf(S.box)||boxes[0];var nav=[];
- if(boxes.length>1){var sel=h("select",{"aria-label":"邮箱",onchange:function(){go(sel.value,"inbox")}},boxes.map(function(b){return h("option",{value:b.id,selected:cur&&b.id===cur.id,text:b.name})}));nav.push(sel)}else if(cur)nav.push(h("div",{class:"box",title:cur.addresses.join(", "),text:cur.name}));
- if(cur){var addrs=cur.addresses.slice(0,3).join(", ")+(cur.addresses.length>3?" …":"");nav.push(h("div",{class:"box small",text:addrs}))}
- FOLDERS.forEach(function(f){var c=cur&&cur.folders[f[0]];var n=f[0]==="inbox"||f[0]==="spam"?(c&&c.unread||0):(f[0]==="drafts"?(c&&c.total||0):0);nav.push(h("a",{class:"nav"+(!r.admin&&S.folder===f[0]?" on":""),href:"#/"+encodeURIComponent(cur?cur.id:"")+"/"+f[0],onclick:function(){var s=$(".side");if(s)s.classList.remove("open");toggleScrim()}},h("span",{text:f[1]}),n?h("span",{class:"n",text:String(n)}):null))});
- if(USER.admin)nav.push(h("div",{class:"box",text:"管理"}),h("a",{class:"nav"+(r.admin?" on":""),href:"#/admin",text:"邮箱和成员"}));
+ var mine=boxes.filter(function(b){return !USER.admin||!b.owner||b.mine});var others=USER.admin?boxes.filter(function(b){return b.owner&&!b.mine}):[];
+ nav.push(h("div",{class:"sec"},h("span",{text:"邮箱"}),h("span",{class:"grow"}),canCreate()?h("button",{class:"btn",title:"新建邮箱地址","aria-label":"新建邮箱地址",onclick:newAddress,text:"+"}):null));
+ mine.forEach(function(b){nav.push(boxRow(b,r))});
+ if(others.length){var open=others.some(function(b){return b.id===S.box});nav.push(h("details",{open:open},h("summary",{text:"大家自己建的（"+others.length+"）"}),others.map(function(b){return boxRow(b,r)})))}
+ nav.push(h("div",{class:"sec",text:"文件夹"}));
+ FOLDERS.forEach(function(f){var c=cur&&cur.folders[f[0]];var n=f[0]==="inbox"||f[0]==="spam"?(c&&c.unread||0):(f[0]==="drafts"?(c&&c.total||0):0);nav.push(h("a",{class:"nav"+(!r.admin&&S.folder===f[0]?" on":""),href:"#/"+encodeURIComponent(cur?cur.id:"")+"/"+f[0],onclick:closeSide},h("span",{text:f[1]}),n?h("span",{class:"n",text:String(n)}):null))});
+ if(cur&&cur.mine&&!r.admin)nav.push(h("button",{class:"del",onclick:function(){deleteOwn(cur)},text:"删除 "+cur.name}));
+ if(USER.admin){nav.push(h("div",{class:"sec",text:"管理"}));[["boxes","邮箱和成员"],["users","用户和额度"],["settings","设置"]].forEach(function(x){nav.push(h("a",{class:"nav"+(r.admin&&r.section===x[0]?" on":""),href:"#/admin"+(x[0]==="boxes"?"":"/"+x[0]),onclick:closeSide,text:x[1]}))})}
  return h("nav",{class:"side"},nav)}
+
+function newAddress(){var c=S.me.create;closeSide();
+ var pre=h("input",{placeholder:"前缀，比如 hello",autocomplete:"off",autocapitalize:"off",spellcheck:"false","aria-label":"前缀"});
+ var dom=h("select",{"aria-label":"域名"},c.domains.map(function(d,i){return h("option",{value:d,selected:i===0,text:"@"+d})}));
+ var preview=h("div",{class:"preview"});var upd=function(){var p=pre.value.trim().toLowerCase();preview.textContent=p?"会建成："+p+"@"+dom.value:""};pre.addEventListener("input",upd);dom.addEventListener("change",upd);
+ var left=c.quota<0?"你可以建很多个，不限数量":(c.used>=c.quota?"你的 "+c.quota+" 个都用完了，删掉一个才能再建":"还能建 "+(c.quota-c.used)+" 个（一共 "+c.quota+" 个）");
+ var close=function(){modal.remove()};
+ var create=function(){var p=pre.value.trim().toLowerCase();if(!p){toast("先填个前缀");return}api("POST","/api/mailboxes",{prefix:p,domain:dom.value}).then(function(j){close();toast("建好了："+j.address);return load().then(function(){go(j.id,"inbox")})}).catch(function(e){toast(errText(e))})};
+ pre.addEventListener("keydown",function(e){if(e.key==="Enter")create()});
+ var modal=h("div",{class:"modal",onclick:function(e){if(e.target===modal)close()}},h("div",{class:"sheet"},h("h3",{text:"新建邮箱地址"}),h("p",{class:"small muted",text:left}),
+  h("div",{class:"field"},h("label",{text:"地址"}),h("div",{class:"pick"},pre,dom)),preview,
+  h("p",{class:"small muted",text:"前缀用小写字母、数字和 . _ -。建好以后这个地址的信只有你能看到"}),
+  h("div",{class:"row"},h("button",{class:"btn primary",text:"建好",onclick:create,disabled:c.quota>=0&&c.used>=c.quota}),h("button",{class:"btn",text:"取消",onclick:close}))));
+ document.body.append(modal);pre.focus()}
+
+function deleteOwn(b){if(!confirm("删除邮箱 "+b.name+"？里面的邮件会一起删掉，找不回来"))return;var step=function(){return api("DELETE","/api/mailboxes/"+encodeURIComponent(b.id)).then(function(j){if(j.remaining>0)return step()})};
+ step().then(function(){toast("删好了");S.box=null;return load()}).then(function(){go(S.me.mailboxes[0]?S.me.mailboxes[0].id:"","inbox")}).catch(function(e){toast(errText(e))})}
 
 function listbar(){var b=h("div",{class:"listbar",id:"listbar"});fillListbar(b);return b}
 function fillListbar(b){b=b||$("#listbar");if(!b)return;var n=S.sel.size;var f=S.folder;var acts=[];
@@ -895,19 +943,45 @@ function compose(d){var b=boxOf(S.box);if(!b){toast("先选一个邮箱");return
    h("button",{class:"btn",text:"存草稿",onclick:function(){save(false).catch(function(e){toast(errText(e))})}}),h("span",{class:"grow",style:"flex:1"}),h("button",{class:"btn",text:"关闭",onclick:function(){close()}}),id?h("button",{class:"btn danger",text:"删除草稿",onclick:function(){if(confirm("删除这封草稿？"))api("DELETE","/api/messages/"+encodeURIComponent(id)).then(function(){close();S.items=[];refresh();load()}).catch(function(e){toast(errText(e))})}}):null)));
  document.body.append(modal);(d.to?f.text:f.to).focus()}
 
-function renderAdmin(){var root=$("#admin");api("GET","/api/admin").then(function(a){var users=a.users;var uname=function(sub){var u=users.filter(function(x){return x.sub===sub})[0];return u?(u.name||u.email||u.sub):sub};
- var cards=[h("div",{class:"card"},h("h4",{text:"怎么收信"}),h("p",{class:"small",text:"在 fucf 面板里，给域名打开 Email Routing，加一条规则：地址填 *（或某个地址），动作选 Worker，Worker 选这个邮箱的脚本。邮件进来后按下面每个邮箱的地址分进去；*@域名 是这个域名的 catch-all，name+tag@ 会进 name@。"}),a.domains.length?h("p",{class:"small muted",text:"只收这些域名的信："+a.domains.join(", ")}):null)];
- cards.push(mailboxCard(null,users,uname));a.mailboxes.forEach(function(b){cards.push(mailboxCard(b,users,uname))});
- var userRow=function(u){var tags=[u.admin?h("span",{class:"tag",text:"管理员"}):null,u.disabled?h("span",{class:"tag",text:"已停用"}):null];
-  var acts=u.sub===USER.sub?null:h("div",{class:"row"},act(u.disabled?"启用":"停用",function(){api("PATCH","/api/admin/users/"+encodeURIComponent(u.sub),{disabled:!u.disabled}).then(renderAdmin).catch(function(e){toast(errText(e))})}),act("踢下线",function(){api("PATCH","/api/admin/users/"+encodeURIComponent(u.sub),{sign_out:true}).then(function(){toast("好了，这个人得重新登录")}).catch(function(e){toast(errText(e))})}));
-  return h("tr",null,h("td",null,(u.name||"")+" ",tags),h("td",{class:"small"},h("div",{text:u.email||""}),h("div",{class:"muted",text:u.sub})),h("td",{class:"small",text:fmtWhen(u.last_login,true)}),h("td",null,acts))};
- var table=h("table",{class:"users"},h("tr",null,h("th",{text:"名字"}),h("th",{text:"邮箱 / sub"}),h("th",{text:"上次登录"}),h("th",null)),users.map(userRow));
- cards.push(h("div",{class:"card"},h("h4",{text:"登录过的人"}),h("p",{class:"small muted",text:"只有登录过一次的人才能被加进邮箱。按账户的 sub 认人，不按自己填的邮箱认。"}),h("div",{style:"overflow:auto"},table)));
+function quotaText(q){return q<0?"不限":(q===0?"不能自己建":q+" 个")}
+function renderAdmin(){var root=$("#admin");var sec=route().section;api("GET","/api/admin").then(function(a){var users=a.users;var uname=function(sub){var u=users.filter(function(x){return x.sub===sub})[0];return u?(u.name||u.email||u.sub):sub};
+ var cards=[];var again=function(){return load().then(renderAdmin)};var fail=function(e){toast(errText(e)+(e.data&&e.data.address?"："+e.data.address:""))};
+ if(sec==="users")cards=usersCards(a,again,fail);else if(sec==="settings")cards=settingsCards(a,again,fail);
+ else{cards.push(mailboxCard(null,users,uname));a.mailboxes.forEach(function(b){cards.push(mailboxCard(b,users,uname))})}
  root.replaceChildren.apply(root,cards)}).catch(function(e){root.replaceChildren(h("p",{text:errText(e)}))})}
+
+function usersCards(a,again,fail){var roles=a.roles;
+ var roleRow=function(r){var nm=h("input",{class:"nm",value:r?r.name:"",placeholder:"角色名字，比如 VIP"});var q=h("input",{class:"q",type:"number",min:"-1",max:"1000",value:r?String(r.quota):"10","aria-label":"额度"});
+  return h("div",{class:"row"},nm,q,h("span",{class:"small muted",text:r?(r.users+" 人"):""}),
+   h("button",{class:"btn"+(r?"":" primary"),text:r?"保存":"加角色",onclick:function(){api(r?"PATCH":"POST","/api/admin/roles"+(r?"/"+encodeURIComponent(r.id):""),{name:nm.value,quota:q.value}).then(function(){toast(r?"存好了":"加好了");return again()}).catch(fail)}}),
+   r&&r.id!=="user"?h("button",{class:"btn danger",text:"删除",onclick:function(){if(confirm("删除角色「"+r.name+"」？用这个角色的人会回到默认角色"))api("DELETE","/api/admin/roles/"+encodeURIComponent(r.id)).then(again).catch(fail)}}):null)};
+ var rc=h("div",{class:"card"},h("h4",{text:"角色和额度"}),h("p",{class:"small muted",text:"额度是每个人最多能自己建几个邮箱：-1 不限，0 不能自己建。没指定角色的人都用第一行的默认角色。管理员一直不限。"}),h("div",{class:"roles"},roles.map(roleRow),roleRow(null)));
+ var patchUser=function(u,body){return api("PATCH","/api/admin/users/"+encodeURIComponent(u.sub),body).then(function(){toast("存好了");return again()}).catch(fail)};
+ var userRow=function(u){var tags=[u.admin?h("span",{class:"tag",text:"管理员"}):null,u.disabled?h("span",{class:"tag",text:"已停用"}):null];
+  var role=u.admin?h("span",{class:"small muted",text:"管理员"}):h("select",{"aria-label":"角色",onchange:function(e){patchUser(u,{role:e.target.value})}},roles.map(function(r){return h("option",{value:r.id,selected:r.id===u.role,text:r.name+"（"+quotaText(r.quota)+"）"})}));
+  var q=u.admin?h("span",{class:"small muted",text:"不限"}):h("input",{class:"q",type:"number",min:"-1",max:"1000",value:u.quota==null?"":String(u.quota),placeholder:"跟角色","aria-label":"单独额度",onchange:function(e){patchUser(u,{quota:e.target.value===""?null:e.target.value})}});
+  var acts=u.sub===USER.sub?null:h("div",{class:"row"},act(u.disabled?"启用":"停用",function(){patchUser(u,{disabled:!u.disabled})}),act("踢下线",function(){api("PATCH","/api/admin/users/"+encodeURIComponent(u.sub),{sign_out:true}).then(function(){toast("好了，这个人得重新登录")}).catch(fail)}));
+  return h("tr",null,h("td",null,(u.name||"")+" ",tags,h("div",{class:"small muted",text:u.email||""})),h("td",null,role),h("td",null,q),h("td",{class:"small",text:String(u.owned)}),h("td",{class:"small",text:fmtWhen(u.last_login,true)}),h("td",null,acts))};
+ var table=h("table",{class:"users"},h("tr",null,h("th",{text:"名字"}),h("th",{text:"角色"}),h("th",{text:"单独额度"}),h("th",{text:"已建"}),h("th",{text:"上次登录"}),h("th",null)),a.users.map(userRow));
+ var uc=h("div",{class:"card"},h("h4",{text:"登录过的人"}),h("p",{class:"small muted",text:"单独额度空着就跟角色走，填了就只按这个人的来。按账户的 sub 认人，不按自己填的邮箱认。"}),h("div",{style:"overflow:auto"},table));
+ return [rc,uc]}
+
+function settingsCards(a,again,fail){var st=a.settings;
+ var boxes=st.available_domains.map(function(d){return h("label",{class:"row small"},h("input",{type:"checkbox",value:d,checked:st.user_domains.indexOf(d)>=0}),d)});
+ var allDom=h("input",{type:"checkbox",checked:st.user_domains_all});
+ var res=h("textarea",{style:"min-height:120px",placeholder:"一行一个"});res.value=st.reserved.join("\\n");
+ var save=function(){var body={reserved:res.value.split(/[\\s,;]+/).filter(Boolean)};body.user_domains=allDom.checked?null:boxes.map(function(l){return l.querySelector("input")}).filter(function(c){return c.checked}).map(function(c){return c.value});api("PUT","/api/admin/settings",body).then(function(){toast("存好了");return again()}).catch(fail)};
+ var dc=h("div",{class:"card"},h("h4",{text:"大家自己建邮箱"}),
+  h("div",{class:"field"},h("label",{text:"能选的域名"}),st.available_domains.length?h("div",{class:"checks"},boxes):h("p",{class:"small muted",text:"还没有域名：设置 MAIL_DOMAINS，或者先在管理页给邮箱加个地址"}),h("label",{class:"row small"},allDom,"全部都开放，以后加的域名也自动开放")),
+  h("div",{class:"field"},h("label",{text:"保留的前缀（普通用户不能用，管理员可以）"}),res),
+  h("p",{class:"small muted",text:"另外，以前收到过信的地址（比如进过 catch-all 的）普通用户也建不了，免得别人收到原本给你的信"}),
+  h("div",{class:"row"},h("button",{class:"btn primary",text:"保存",onclick:save})));
+ var how=h("div",{class:"card"},h("h4",{text:"怎么收信"}),h("p",{class:"small",text:"在 fucf 面板里，给域名打开 Email Routing，加一条规则：地址填 *（或某个地址），动作选 Worker，Worker 选这个邮箱的脚本。邮件进来后按每个邮箱的地址分进去；*@域名 是这个域名的 catch-all，name+tag@ 会进 name@。"}),a.domains.length?h("p",{class:"small muted",text:"只收这些域名的信："+a.domains.join(", ")}):null);
+ return [dc,how]}
 function mailboxCard(b,users,uname){var isNew=!b;b=b||{name:"",addresses:[],members:[]};var name=h("input",{value:b.name,placeholder:"比如：我的邮箱"});var addrs=h("textarea",{style:"min-height:70px",placeholder:"一行一个，比如\\nme@example.com\\n*@example.com"});addrs.value=b.addresses.join("\\n");
  var checks=users.map(function(u){var c=h("input",{type:"checkbox",value:u.sub,checked:b.members.indexOf(u.sub)>=0});return h("label",{class:"row small"},c,(u.name||u.email||u.sub)+(u.email&&u.name?" ("+u.email+")":""))});
  var save=function(){var body={name:name.value,addresses:addrs.value.split(/[\\s,;]+/).filter(Boolean),members:checks.map(function(l){return l.querySelector("input")}).filter(function(c){return c.checked}).map(function(c){return c.value})};api(isNew?"POST":"PATCH","/api/admin/mailboxes"+(isNew?"":"/"+encodeURIComponent(b.id)),body).then(function(){toast(isNew?"建好了":"存好了");return load()}).then(renderAdmin).catch(function(e){toast(errText(e)+(e.data&&e.data.address?"："+e.data.address:""))})};
- return h("div",{class:"card"},h("h4",{text:isNew?"新建邮箱":b.name}),h("div",{class:"field"},h("label",{text:"名字"}),name),h("div",{class:"field"},h("label",{text:"地址"}),addrs),h("div",{class:"field"},h("label",{text:"谁能看（管理员都能看）"}),users.length?h("div",{class:"members"},checks):h("p",{class:"small muted",text:"还没有人登录过"})),
+ return h("div",{class:"card"},h("h4",null,isNew?"新建邮箱":b.name,b.owner?" ":null,b.owner?h("span",{class:"tag",text:uname(b.owner)+" 自己建的"}):null),h("div",{class:"field"},h("label",{text:"名字"}),name),h("div",{class:"field"},h("label",{text:"地址"}),addrs),h("div",{class:"field"},h("label",{text:"谁能看（管理员都能看）"}),users.length?h("div",{class:"members"},checks):h("p",{class:"small muted",text:"还没有人登录过"})),
   h("div",{class:"row"},h("button",{class:"btn primary",text:isNew?"新建":"保存",onclick:save}),isNew?null:h("button",{class:"btn danger",text:"删除邮箱",onclick:function(){if(confirm("删除邮箱「"+b.name+"」？里面得先没有邮件"))api("DELETE","/api/admin/mailboxes/"+encodeURIComponent(b.id)).then(function(){return load()}).then(renderAdmin).catch(function(e){toast(errText(e))})}})))}
 
 window.addEventListener("hashchange",function(){if(S.me)render()});
@@ -935,6 +1009,11 @@ return { loginPage, appPage, APP_CSS, APP_JS };
 // people who may read it. People are known by their OAuth `sub`, never by
 // an e-mail address they could have typed in themselves.
 //
+// Everyone can also make mailboxes of their own: an address with a prefix
+// they choose at a domain the administrators open for it, as many as their
+// quota allows. A quota comes from a role (the default role "user" allows 3)
+// or is set for one person; administrators have no limit.
+//
 // Sending is not done yet: POST /api/send checks what it gets and answers
 // 501, and the compose window saves drafts.
 //
@@ -952,7 +1031,7 @@ return { loginPage, appPage, APP_CSS, APP_JS };
 const { LIMITS, parseMessage, htmlToText, snippetOf, bytesToBinary } = __mime;
 const { appPage, loginPage, APP_CSS, APP_JS } = __ui;
 
-const SCHEMA_VERSION = "3";
+const SCHEMA_VERSION = "4";
 const SESSION_COOKIE = "mail_session";
 const OAUTH_COOKIE = "mail_oauth";
 const SESSION_TTL = 7 * 86400;
@@ -965,6 +1044,11 @@ const BULK_MAX = 200;
 // the original message is kept for download only up to what a Worker response can carry
 const RAW_MAX = 16 * 1024 * 1024;
 const FOLDERS = ["inbox", "archive", "trash", "drafts", "sent", "spam"];
+// mailboxes people make themselves
+const DEFAULT_QUOTA = 3; // of the default role "user"
+const MAX_QUOTA = 1000; // -1 is "no limit"
+const DEFAULT_RESERVED = ["admin", "administrator", "root", "postmaster", "hostmaster", "webmaster", "abuse", "security",
+  "noreply", "no-reply", "mailer-daemon", "support", "info", "billing", "sales", "contact", "hr", "legal", "privacy"];
 
 // =================================================================== util ====
 
@@ -1127,6 +1211,15 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS attachments (message_id TEXT NOT NULL, idx INTEGER NOT NULL, filename TEXT, content_type TEXT,
      size INTEGER NOT NULL DEFAULT 0, content_id TEXT, inline INTEGER NOT NULL DEFAULT 0, kv_key TEXT, data BLOB,
      PRIMARY KEY (message_id, idx))`,
+  // version 4: mailboxes people make themselves, roles and quotas. Only new tables, so a database
+  // of version 3 keeps every mailbox and message as it is (ALTER TABLE would not be idempotent when
+  // two nodes upgrade the same replicated database at once).
+  `CREATE TABLE IF NOT EXISTS owners (mailbox_id TEXT PRIMARY KEY, sub TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS owners_sub ON owners (sub)`,
+  `CREATE TABLE IF NOT EXISTS roles (id TEXT PRIMARY KEY, name TEXT NOT NULL, quota INTEGER NOT NULL, created_at INTEGER NOT NULL)`,
+  `INSERT OR IGNORE INTO roles (id, name, quota, created_at) VALUES ('user', '普通用户', ${DEFAULT_QUOTA}, 0)`,
+  `CREATE TABLE IF NOT EXISTS user_limits (sub TEXT PRIMARY KEY, role TEXT, quota INTEGER, updated_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS retired (address TEXT PRIMARY KEY, sub TEXT, retired_at INTEGER)`,
 ];
 
 async function setting(env, key) {
@@ -1411,8 +1504,8 @@ function sameOrigin(request, url) {
 
 async function myMailboxes(env, user) {
   const sql = user.admin
-    ? "SELECT id, name FROM mailboxes ORDER BY name"
-    : "SELECT m.id, m.name FROM mailboxes m JOIN members x ON x.mailbox_id = m.id WHERE x.sub = ? ORDER BY m.name";
+    ? "SELECT m.id, m.name, o.sub AS owner FROM mailboxes m LEFT JOIN owners o ON o.mailbox_id = m.id ORDER BY m.name"
+    : "SELECT m.id, m.name, o.sub AS owner FROM mailboxes m JOIN members x ON x.mailbox_id = m.id LEFT JOIN owners o ON o.mailbox_id = m.id WHERE x.sub = ? ORDER BY m.name";
   const st = env.MAIL_DB.prepare(sql);
   return ((await (user.admin ? st : st.bind(user.sub)).all()).results) || [];
 }
@@ -1421,6 +1514,122 @@ async function canRead(env, user, mailboxId) {
   if (!mailboxId) return false;
   if (user.admin) return !!(await env.MAIL_DB.prepare("SELECT 1 AS x FROM mailboxes WHERE id = ?").bind(mailboxId).first());
   return !!(await env.MAIL_DB.prepare("SELECT 1 AS x FROM members WHERE mailbox_id = ? AND sub = ?").bind(mailboxId, user.sub).first());
+}
+
+// ------------------------------------------------- own mailboxes ----
+
+/** Domains mail is taken for: MAIL_DOMAINS, or else the domains the mailboxes' addresses have. */
+async function availableDomains(env) {
+  const set = list(env.MAIL_DOMAINS).map((d) => d.toLowerCase().replace(/\.$/, ""));
+  if (set.length) return set;
+  const rows = (await env.MAIL_DB.prepare("SELECT DISTINCT substr(address, instr(address, '@') + 1) AS d FROM addresses WHERE address != '*'").all()).results || [];
+  return rows.map((r) => r.d).filter((d) => DOMAIN_RE.test(d)).sort();
+}
+
+function jsonSetting(raw, dflt) {
+  if (raw == null) return dflt;
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? v.map(String) : dflt;
+  } catch (_) {
+    return dflt;
+  }
+}
+
+/** The domains people may pick for a mailbox of their own (all of them unless an administrator narrowed it). */
+async function userDomains(env, available) {
+  const avail = available || (await availableDomains(env));
+  const chosen = jsonSetting(await setting(env, "user_domains"), null);
+  return chosen ? avail.filter((d) => chosen.includes(d)) : avail;
+}
+
+async function reservedPrefixes(env) {
+  return jsonSetting(await setting(env, "reserved"), DEFAULT_RESERVED);
+}
+
+/** How many mailboxes of their own `user` may have, and has. quota -1 is no limit. */
+async function quotaOf(env, user) {
+  const used = ((await env.MAIL_DB.prepare("SELECT COUNT(*) AS n FROM owners WHERE sub = ?").bind(user.sub).first()) || {}).n || 0;
+  if (user.admin) return { quota: -1, used, role: "admin", role_name: "管理员", own_quota: null };
+  const lim = await env.MAIL_DB.prepare("SELECT role, quota FROM user_limits WHERE sub = ?").bind(user.sub).first();
+  let role = lim && lim.role ? await env.MAIL_DB.prepare("SELECT id, name, quota FROM roles WHERE id = ?").bind(lim.role).first() : null;
+  if (!role) role = (await env.MAIL_DB.prepare("SELECT id, name, quota FROM roles WHERE id = 'user'").first()) || { id: "user", name: "普通用户", quota: DEFAULT_QUOTA };
+  const own = lim && lim.quota != null ? lim.quota : null;
+  return { quota: own != null ? own : role.quota, used, role: role.id, role_name: role.name, own_quota: own };
+}
+
+const PREFIX_RE = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/;
+
+function likeEscape(s) {
+  return s.replace(/[\\%_]/g, (c) => "\\" + c);
+}
+
+/** POST /api/mailboxes {prefix, domain}: a mailbox of one's own, with that one address. */
+async function apiCreateOwn(env, user, request) {
+  const b = await readJson(request).catch(() => null);
+  if (!b || typeof b !== "object") return err(400, "bad_json");
+  const prefix = String(b.prefix || "").trim().toLowerCase();
+  const domain = String(b.domain || "").trim().toLowerCase().replace(/\.$/, "");
+  if (!PREFIX_RE.test(prefix) || prefix.includes("..")) return err(400, "bad_prefix");
+  const avail = await availableDomains(env);
+  const domains = user.admin ? avail : await userDomains(env, avail);
+  if (!domains.includes(domain)) return err(400, "domain_not_allowed");
+  const q = await quotaOf(env, user);
+  if (q.quota >= 0 && q.used >= q.quota) return err(403, "quota_reached", { quota: q.quota });
+  const address = prefix + "@" + domain;
+  if (!normalizeAddress(address)) return err(400, "bad_prefix");
+  if (await env.MAIL_DB.prepare("SELECT 1 AS x FROM addresses WHERE address = ?").bind(address).first()) return err(409, "address_in_use");
+  if (!user.admin) {
+    if ((await reservedPrefixes(env)).includes(prefix)) return err(409, "address_reserved");
+    // an address someone else gave up stays theirs, so nobody else gets mail meant for them
+    const gone = await env.MAIL_DB.prepare("SELECT sub FROM retired WHERE address = ?").bind(address).first();
+    if (gone && gone.sub !== user.sub) return err(409, "address_in_use");
+    // mail to it has come in before (to a catch-all, say): it may be someone's sign-in address somewhere
+    const seen = await env.MAIL_DB.prepare("SELECT 1 AS x FROM messages WHERE lower(envelope_to) = ? OR lower(envelope_to) LIKE ? ESCAPE '\\' LIMIT 1")
+      .bind(address, likeEscape(prefix) + "+%@" + likeEscape(domain)).first();
+    if (seen) return err(409, "address_used_before");
+  }
+  // the same address makes the same id, so two nodes making it at once end up with one mailbox
+  const id = "mb" + (await sha256Hex("own\n" + address)).slice(0, 16);
+  if (await env.MAIL_DB.prepare("SELECT 1 AS x FROM mailboxes WHERE id = ?").bind(id).first()) return err(409, "address_in_use");
+  const t = now();
+  await env.MAIL_DB.batch([
+    env.MAIL_DB.prepare("INSERT INTO mailboxes (id, name, created_at) VALUES (?, ?, ?)").bind(id, address, t),
+    env.MAIL_DB.prepare("INSERT INTO addresses (address, mailbox_id, created_at) VALUES (?, ?, ?)").bind(address, id, t),
+    env.MAIL_DB.prepare("INSERT OR REPLACE INTO members (mailbox_id, sub, created_at) VALUES (?, ?, ?)").bind(id, user.sub, t),
+    env.MAIL_DB.prepare("INSERT OR REPLACE INTO owners (mailbox_id, sub, created_at) VALUES (?, ?, ?)").bind(id, user.sub, t),
+    env.MAIL_DB.prepare("DELETE FROM retired WHERE address = ?").bind(address),
+  ]);
+  return json({ ok: true, id, address });
+}
+
+/**
+ * DELETE /api/mailboxes/:id: one's own mailbox with its mail. Deletes up to BULK_MAX messages a call
+ * and says how many are left; the mailbox itself goes with the call that finds it empty.
+ */
+async function apiDeleteOwn(env, user, id) {
+  const own = await env.MAIL_DB.prepare("SELECT sub FROM owners WHERE mailbox_id = ?").bind(id).first();
+  if (!own || own.sub !== user.sub) return err(404, "no_such_mailbox");
+  const rows = (await env.MAIL_DB.prepare("SELECT id FROM messages WHERE mailbox_id = ? LIMIT ?").bind(id, BULK_MAX).all()).results || [];
+  await deleteMessages(env, rows.map((r) => r.id));
+  const left = ((await env.MAIL_DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE mailbox_id = ?").bind(id).first()) || {}).n || 0;
+  if (left > 0) return json({ ok: true, deleted: rows.length, remaining: left });
+  const addrs = ((await env.MAIL_DB.prepare("SELECT address FROM addresses WHERE mailbox_id = ?").bind(id).all()).results || []).map((r) => r.address);
+  const t = now();
+  await env.MAIL_DB.batch([
+    ...dropMailbox(env, id),
+    ...addrs.map((a) => env.MAIL_DB.prepare("INSERT OR REPLACE INTO retired (address, sub, retired_at) VALUES (?, ?, ?)").bind(a, user.sub, t)),
+  ]);
+  return json({ ok: true, deleted: rows.length, remaining: 0 });
+}
+
+function dropMailbox(env, id) {
+  return [
+    env.MAIL_DB.prepare("DELETE FROM addresses WHERE mailbox_id = ?").bind(id),
+    env.MAIL_DB.prepare("DELETE FROM members WHERE mailbox_id = ?").bind(id),
+    env.MAIL_DB.prepare("DELETE FROM owners WHERE mailbox_id = ?").bind(id),
+    env.MAIL_DB.prepare("DELETE FROM mailboxes WHERE id = ?").bind(id),
+  ];
 }
 
 async function messageFor(env, user, id) {
@@ -1459,15 +1668,23 @@ async function body(env, m, kind) {
 
 async function apiMe(env, user) {
   const boxes = await myMailboxes(env, user);
-  const out = [];
-  for (const b of boxes) {
-    const addrs = ((await env.MAIL_DB.prepare("SELECT address FROM addresses WHERE mailbox_id = ? ORDER BY address").bind(b.id).all()).results || []).map((r) => r.address);
-    const counts = ((await env.MAIL_DB.prepare("SELECT folder, COUNT(*) AS n, SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END) AS unread FROM messages WHERE mailbox_id = ? GROUP BY folder").bind(b.id).all()).results) || [];
+  const join = user.admin ? "" : " JOIN members x ON x.mailbox_id = t.mailbox_id AND x.sub = ?";
+  const bindMe = (st) => (user.admin ? st : st.bind(user.sub));
+  const addrs = (await bindMe(env.MAIL_DB.prepare(`SELECT t.address, t.mailbox_id FROM addresses t${join} ORDER BY t.address`)).all()).results || [];
+  const counts = (await bindMe(env.MAIL_DB.prepare(
+    `SELECT t.mailbox_id, t.folder, COUNT(*) AS n, SUM(CASE WHEN t.seen = 0 THEN 1 ELSE 0 END) AS unread FROM messages t${join} GROUP BY t.mailbox_id, t.folder`
+  )).all()).results || [];
+  const out = boxes.map((b) => {
     const folders = {};
-    for (const c of counts) folders[c.folder] = { total: c.n || 0, unread: c.unread || 0 };
-    out.push({ id: b.id, name: b.name, addresses: addrs, folders });
-  }
-  return json({ user, mailboxes: out, send_enabled: false, max_message_bytes: maxMessageBytes(env) });
+    for (const c of counts) if (c.mailbox_id === b.id) folders[c.folder] = { total: c.n || 0, unread: c.unread || 0 };
+    const box = { id: b.id, name: b.name, addresses: addrs.filter((a) => a.mailbox_id === b.id).map((a) => a.address), folders, mine: !!b.owner && b.owner === user.sub };
+    if (user.admin) box.owner = b.owner || null;
+    return box;
+  });
+  const q = await quotaOf(env, user);
+  const avail = await availableDomains(env);
+  const create = { quota: q.quota, used: q.used, role: q.role_name, domains: user.admin ? avail : await userDomains(env, avail) };
+  return json({ user, mailboxes: out, create, send_enabled: false, max_message_bytes: maxMessageBytes(env) });
 }
 
 async function apiList(env, user, url) {
@@ -1733,15 +1950,82 @@ async function apiSaveDraft(env, user, request, id) {
 // ------------------------------------------------------------- admin ----
 
 async function apiAdmin(env) {
-  const boxes = (await env.MAIL_DB.prepare("SELECT id, name, created_at FROM mailboxes ORDER BY name").all()).results || [];
+  const boxes = (await env.MAIL_DB.prepare("SELECT m.id, m.name, m.created_at, o.sub AS owner FROM mailboxes m LEFT JOIN owners o ON o.mailbox_id = m.id ORDER BY m.name").all()).results || [];
   const addrs = (await env.MAIL_DB.prepare("SELECT address, mailbox_id FROM addresses ORDER BY address").all()).results || [];
   const mem = (await env.MAIL_DB.prepare("SELECT mailbox_id, sub FROM members").all()).results || [];
-  const users = (await env.MAIL_DB.prepare("SELECT sub, email, name, admin, disabled, first_login, last_login FROM users ORDER BY last_login DESC LIMIT 500").all()).results || [];
+  const users = (await env.MAIL_DB.prepare(
+    `SELECT u.sub, u.email, u.name, u.admin, u.disabled, u.first_login, u.last_login, l.role, l.quota,
+       (SELECT COUNT(*) FROM owners o WHERE o.sub = u.sub) AS owned
+     FROM users u LEFT JOIN user_limits l ON l.sub = u.sub ORDER BY u.last_login DESC LIMIT 500`
+  ).all()).results || [];
+  const roles = (await env.MAIL_DB.prepare("SELECT id, name, quota, created_at FROM roles ORDER BY created_at, name").all()).results || [];
+  const avail = await availableDomains(env);
+  const chosen = jsonSetting(await setting(env, "user_domains"), null);
   return json({
-    mailboxes: boxes.map((b) => ({ id: b.id, name: b.name, created_at: b.created_at, addresses: addrs.filter((a) => a.mailbox_id === b.id).map((a) => a.address), members: mem.filter((x) => x.mailbox_id === b.id).map((x) => x.sub) })),
-    users: users.map((u) => ({ sub: u.sub, email: u.email, name: u.name, admin: !!u.admin, disabled: !!u.disabled, first_login: u.first_login, last_login: u.last_login })),
+    mailboxes: boxes.map((b) => ({ id: b.id, name: b.name, created_at: b.created_at, owner: b.owner || null, addresses: addrs.filter((a) => a.mailbox_id === b.id).map((a) => a.address), members: mem.filter((x) => x.mailbox_id === b.id).map((x) => x.sub) })),
+    users: users.map((u) => ({ sub: u.sub, email: u.email, name: u.name, admin: !!u.admin, disabled: !!u.disabled, first_login: u.first_login, last_login: u.last_login,
+      role: roles.some((r) => r.id === u.role) ? u.role : "user", quota: u.quota == null ? null : u.quota, owned: u.owned || 0 })),
+    roles: roles.map((r) => ({ id: r.id, name: r.name, quota: r.quota, users: users.filter((u) => !u.admin && (roles.some((x) => x.id === u.role) ? u.role : "user") === r.id).length })),
     domains: list(env.MAIL_DOMAINS),
+    settings: { available_domains: avail, user_domains: chosen ? avail.filter((d) => chosen.includes(d)) : avail, user_domains_all: !chosen, reserved: await reservedPrefixes(env) },
   });
+}
+
+function quotaValue(v) {
+  if (v === null || v === "") return null;
+  const n = typeof v === "number" ? v : Number(String(v).trim());
+  if (!Number.isInteger(n) || n < -1 || n > MAX_QUOTA) return undefined;
+  return n;
+}
+
+async function saveSettings(env, b) {
+  const stmts = [];
+  if (b.user_domains !== undefined) {
+    if (b.user_domains === null) stmts.push(env.MAIL_DB.prepare("DELETE FROM settings WHERE key = 'user_domains'"));
+    else {
+      if (!Array.isArray(b.user_domains) || b.user_domains.length > 100) return err(400, "bad_domains");
+      const avail = await availableDomains(env);
+      const ds = [];
+      for (const d of b.user_domains) {
+        const n = String(d).trim().toLowerCase().replace(/\.$/, "");
+        if (!avail.includes(n)) return err(400, "domain_not_taken", { address: n });
+        if (!ds.includes(n)) ds.push(n);
+      }
+      stmts.push(env.MAIL_DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('user_domains', ?)").bind(JSON.stringify(ds)));
+    }
+  }
+  if (b.reserved !== undefined) {
+    if (!Array.isArray(b.reserved) || b.reserved.length > 500) return err(400, "bad_reserved");
+    const rs = [];
+    for (const r of b.reserved) {
+      const n = String(r).trim().toLowerCase();
+      if (!n) continue;
+      if (!/^[a-z0-9._-]{1,64}$/.test(n)) return err(400, "bad_prefix", { address: n.slice(0, 64) });
+      if (!rs.includes(n)) rs.push(n);
+    }
+    stmts.push(env.MAIL_DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('reserved', ?)").bind(JSON.stringify(rs)));
+  }
+  if (!stmts.length) return err(400, "nothing_to_change");
+  await env.MAIL_DB.batch(stmts);
+  return json({ ok: true });
+}
+
+async function saveRole(env, id, b, creating) {
+  const name = b.name === undefined ? undefined : String(b.name || "").trim().slice(0, 50);
+  if ((creating || name !== undefined) && !name) return err(400, "name_required");
+  const quota = b.quota === undefined ? undefined : quotaValue(b.quota);
+  if (b.quota !== undefined && (quota === undefined || quota === null)) return err(400, "bad_quota");
+  if (creating && quota === undefined) return err(400, "bad_quota");
+  if (creating) {
+    await env.MAIL_DB.prepare("INSERT INTO roles (id, name, quota, created_at) VALUES (?, ?, ?, ?)").bind(id, name, quota, now()).run();
+    return json({ ok: true, id });
+  }
+  const sets = [], args = [];
+  if (name !== undefined) { sets.push("name = ?"); args.push(name); }
+  if (quota !== undefined) { sets.push("quota = ?"); args.push(quota); }
+  if (!sets.length) return err(400, "nothing_to_change");
+  await env.MAIL_DB.prepare(`UPDATE roles SET ${sets.join(", ")} WHERE id = ?`).bind(...args, id).run();
+  return json({ ok: true, id });
 }
 
 async function saveMailbox(env, id, b, creating) {
@@ -1801,10 +2085,13 @@ async function routeAdmin(env, user, request, url, parts) {
     if (parts.length === 2 && method === "DELETE") {
       const n = await env.MAIL_DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE mailbox_id = ?").bind(id).first();
       if (n && n.n > 0) return err(409, "mailbox_not_empty", { messages: n.n });
+      // its exact addresses are kept from other people, as with a mailbox someone deletes themselves
+      const own = await env.MAIL_DB.prepare("SELECT sub FROM owners WHERE mailbox_id = ?").bind(id).first();
+      const addrs = ((await env.MAIL_DB.prepare("SELECT address FROM addresses WHERE mailbox_id = ? AND address NOT LIKE '*%'").bind(id).all()).results || []).map((r) => r.address);
+      const t = now();
       await env.MAIL_DB.batch([
-        env.MAIL_DB.prepare("DELETE FROM addresses WHERE mailbox_id = ?").bind(id),
-        env.MAIL_DB.prepare("DELETE FROM members WHERE mailbox_id = ?").bind(id),
-        env.MAIL_DB.prepare("DELETE FROM mailboxes WHERE id = ?").bind(id),
+        ...dropMailbox(env, id),
+        ...addrs.map((a) => env.MAIL_DB.prepare("INSERT OR REPLACE INTO retired (address, sub, retired_at) VALUES (?, ?, ?)").bind(a, own ? own.sub : null, t)),
       ]);
       return json({ ok: true });
     }
@@ -1816,9 +2103,45 @@ async function routeAdmin(env, user, request, url, parts) {
     if (sub === user.sub && b.disabled) return err(400, "cannot_disable_yourself");
     const u = await env.MAIL_DB.prepare("SELECT sub FROM users WHERE sub = ?").bind(sub).first();
     if (!u) return err(404, "no_such_user");
+    if ("role" in b || "quota" in b) {
+      const cur = (await env.MAIL_DB.prepare("SELECT role, quota FROM user_limits WHERE sub = ?").bind(sub).first()) || { role: null, quota: null };
+      let role = cur.role, quota = cur.quota;
+      if ("role" in b) {
+        role = b.role == null || b.role === "user" ? null : String(b.role);
+        if (role && !(await env.MAIL_DB.prepare("SELECT 1 AS x FROM roles WHERE id = ?").bind(role).first())) return err(400, "no_such_role");
+      }
+      if ("quota" in b) {
+        quota = quotaValue(b.quota);
+        if (quota === undefined) return err(400, "bad_quota");
+      }
+      await env.MAIL_DB.prepare(
+        "INSERT INTO user_limits (sub, role, quota, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(sub) DO UPDATE SET role = excluded.role, quota = excluded.quota, updated_at = excluded.updated_at"
+      ).bind(sub, role, quota, now()).run();
+    }
     if ("disabled" in b) await env.MAIL_DB.prepare("UPDATE users SET disabled = ?, epoch = epoch + 1 WHERE sub = ?").bind(b.disabled ? 1 : 0, sub).run();
     if (b.sign_out) await env.MAIL_DB.prepare("UPDATE users SET epoch = epoch + 1 WHERE sub = ?").bind(sub).run();
     return json({ ok: true });
+  }
+  if (parts[0] === "settings" && parts.length === 1 && method === "PUT") {
+    const b = await readJson(request).catch(() => null);
+    if (!b || typeof b !== "object") return err(400, "bad_json");
+    return saveSettings(env, b);
+  }
+  if (parts[0] === "roles") {
+    const b = method === "POST" || method === "PATCH" ? await readJson(request).catch(() => null) : {};
+    if (!b || typeof b !== "object") return err(400, "bad_json");
+    if (parts.length === 1 && method === "POST") return saveRole(env, "r" + randomToken(9).replace(/[^a-z0-9]/gi, "x").toLowerCase(), b, true);
+    const id = parts[1] || "";
+    if (!(await env.MAIL_DB.prepare("SELECT 1 AS x FROM roles WHERE id = ?").bind(id).first())) return err(404, "no_such_role");
+    if (parts.length === 2 && method === "PATCH") return saveRole(env, id, b, false);
+    if (parts.length === 2 && method === "DELETE") {
+      if (id === "user") return err(400, "cannot_delete_default_role");
+      await env.MAIL_DB.batch([
+        env.MAIL_DB.prepare("UPDATE user_limits SET role = NULL WHERE role = ?").bind(id),
+        env.MAIL_DB.prepare("DELETE FROM roles WHERE id = ?").bind(id),
+      ]);
+      return json({ ok: true });
+    }
   }
   return err(404, "not_found");
 }
@@ -1986,6 +2309,8 @@ export async function handleFetch(request, env) {
         return msg ? attachmentResponse(env, msg, +parts[3], url.searchParams.get("inline") === "1") : err(404, "no_such_message");
       }
     }
+    if (parts[0] === "mailboxes" && parts.length === 1 && method === "POST") return apiCreateOwn(env, user, request);
+    if (parts[0] === "mailboxes" && parts.length === 2 && method === "DELETE") return apiDeleteOwn(env, user, parts[1]);
     if (parts[0] === "send" && parts.length === 1 && method === "POST") return apiSend(env, user, request);
     if (parts[0] === "drafts" && method === "POST" && parts.length === 1) return apiSaveDraft(env, user, request, null);
     if (parts[0] === "drafts" && method === "PUT" && parts.length === 2) return apiSaveDraft(env, user, request, parts[1]);

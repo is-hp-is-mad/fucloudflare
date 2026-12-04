@@ -15,6 +15,11 @@
 // people who may read it. People are known by their OAuth `sub`, never by
 // an e-mail address they could have typed in themselves.
 //
+// Everyone can also make mailboxes of their own: an address with a prefix
+// they choose at a domain the administrators open for it, as many as their
+// quota allows. A quota comes from a role (the default role "user" allows 3)
+// or is set for one person; administrators have no limit.
+//
 // Sending is not done yet: POST /api/send checks what it gets and answers
 // 501, and the compose window saves drafts.
 //
@@ -32,7 +37,7 @@
 import { LIMITS, parseMessage, htmlToText, snippetOf, bytesToBinary } from "./mime.js";
 import { appPage, loginPage, APP_CSS, APP_JS } from "./ui.js";
 
-const SCHEMA_VERSION = "3";
+const SCHEMA_VERSION = "4";
 const SESSION_COOKIE = "mail_session";
 const OAUTH_COOKIE = "mail_oauth";
 const SESSION_TTL = 7 * 86400;
@@ -45,6 +50,11 @@ const BULK_MAX = 200;
 // the original message is kept for download only up to what a Worker response can carry
 const RAW_MAX = 16 * 1024 * 1024;
 const FOLDERS = ["inbox", "archive", "trash", "drafts", "sent", "spam"];
+// mailboxes people make themselves
+const DEFAULT_QUOTA = 3; // of the default role "user"
+const MAX_QUOTA = 1000; // -1 is "no limit"
+const DEFAULT_RESERVED = ["admin", "administrator", "root", "postmaster", "hostmaster", "webmaster", "abuse", "security",
+  "noreply", "no-reply", "mailer-daemon", "support", "info", "billing", "sales", "contact", "hr", "legal", "privacy"];
 
 // =================================================================== util ====
 
@@ -207,6 +217,15 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS attachments (message_id TEXT NOT NULL, idx INTEGER NOT NULL, filename TEXT, content_type TEXT,
      size INTEGER NOT NULL DEFAULT 0, content_id TEXT, inline INTEGER NOT NULL DEFAULT 0, kv_key TEXT, data BLOB,
      PRIMARY KEY (message_id, idx))`,
+  // version 4: mailboxes people make themselves, roles and quotas. Only new tables, so a database
+  // of version 3 keeps every mailbox and message as it is (ALTER TABLE would not be idempotent when
+  // two nodes upgrade the same replicated database at once).
+  `CREATE TABLE IF NOT EXISTS owners (mailbox_id TEXT PRIMARY KEY, sub TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS owners_sub ON owners (sub)`,
+  `CREATE TABLE IF NOT EXISTS roles (id TEXT PRIMARY KEY, name TEXT NOT NULL, quota INTEGER NOT NULL, created_at INTEGER NOT NULL)`,
+  `INSERT OR IGNORE INTO roles (id, name, quota, created_at) VALUES ('user', '普通用户', ${DEFAULT_QUOTA}, 0)`,
+  `CREATE TABLE IF NOT EXISTS user_limits (sub TEXT PRIMARY KEY, role TEXT, quota INTEGER, updated_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS retired (address TEXT PRIMARY KEY, sub TEXT, retired_at INTEGER)`,
 ];
 
 async function setting(env, key) {
@@ -491,8 +510,8 @@ function sameOrigin(request, url) {
 
 async function myMailboxes(env, user) {
   const sql = user.admin
-    ? "SELECT id, name FROM mailboxes ORDER BY name"
-    : "SELECT m.id, m.name FROM mailboxes m JOIN members x ON x.mailbox_id = m.id WHERE x.sub = ? ORDER BY m.name";
+    ? "SELECT m.id, m.name, o.sub AS owner FROM mailboxes m LEFT JOIN owners o ON o.mailbox_id = m.id ORDER BY m.name"
+    : "SELECT m.id, m.name, o.sub AS owner FROM mailboxes m JOIN members x ON x.mailbox_id = m.id LEFT JOIN owners o ON o.mailbox_id = m.id WHERE x.sub = ? ORDER BY m.name";
   const st = env.MAIL_DB.prepare(sql);
   return ((await (user.admin ? st : st.bind(user.sub)).all()).results) || [];
 }
@@ -501,6 +520,122 @@ async function canRead(env, user, mailboxId) {
   if (!mailboxId) return false;
   if (user.admin) return !!(await env.MAIL_DB.prepare("SELECT 1 AS x FROM mailboxes WHERE id = ?").bind(mailboxId).first());
   return !!(await env.MAIL_DB.prepare("SELECT 1 AS x FROM members WHERE mailbox_id = ? AND sub = ?").bind(mailboxId, user.sub).first());
+}
+
+// ------------------------------------------------- own mailboxes ----
+
+/** Domains mail is taken for: MAIL_DOMAINS, or else the domains the mailboxes' addresses have. */
+async function availableDomains(env) {
+  const set = list(env.MAIL_DOMAINS).map((d) => d.toLowerCase().replace(/\.$/, ""));
+  if (set.length) return set;
+  const rows = (await env.MAIL_DB.prepare("SELECT DISTINCT substr(address, instr(address, '@') + 1) AS d FROM addresses WHERE address != '*'").all()).results || [];
+  return rows.map((r) => r.d).filter((d) => DOMAIN_RE.test(d)).sort();
+}
+
+function jsonSetting(raw, dflt) {
+  if (raw == null) return dflt;
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? v.map(String) : dflt;
+  } catch (_) {
+    return dflt;
+  }
+}
+
+/** The domains people may pick for a mailbox of their own (all of them unless an administrator narrowed it). */
+async function userDomains(env, available) {
+  const avail = available || (await availableDomains(env));
+  const chosen = jsonSetting(await setting(env, "user_domains"), null);
+  return chosen ? avail.filter((d) => chosen.includes(d)) : avail;
+}
+
+async function reservedPrefixes(env) {
+  return jsonSetting(await setting(env, "reserved"), DEFAULT_RESERVED);
+}
+
+/** How many mailboxes of their own `user` may have, and has. quota -1 is no limit. */
+async function quotaOf(env, user) {
+  const used = ((await env.MAIL_DB.prepare("SELECT COUNT(*) AS n FROM owners WHERE sub = ?").bind(user.sub).first()) || {}).n || 0;
+  if (user.admin) return { quota: -1, used, role: "admin", role_name: "管理员", own_quota: null };
+  const lim = await env.MAIL_DB.prepare("SELECT role, quota FROM user_limits WHERE sub = ?").bind(user.sub).first();
+  let role = lim && lim.role ? await env.MAIL_DB.prepare("SELECT id, name, quota FROM roles WHERE id = ?").bind(lim.role).first() : null;
+  if (!role) role = (await env.MAIL_DB.prepare("SELECT id, name, quota FROM roles WHERE id = 'user'").first()) || { id: "user", name: "普通用户", quota: DEFAULT_QUOTA };
+  const own = lim && lim.quota != null ? lim.quota : null;
+  return { quota: own != null ? own : role.quota, used, role: role.id, role_name: role.name, own_quota: own };
+}
+
+const PREFIX_RE = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/;
+
+function likeEscape(s) {
+  return s.replace(/[\\%_]/g, (c) => "\\" + c);
+}
+
+/** POST /api/mailboxes {prefix, domain}: a mailbox of one's own, with that one address. */
+async function apiCreateOwn(env, user, request) {
+  const b = await readJson(request).catch(() => null);
+  if (!b || typeof b !== "object") return err(400, "bad_json");
+  const prefix = String(b.prefix || "").trim().toLowerCase();
+  const domain = String(b.domain || "").trim().toLowerCase().replace(/\.$/, "");
+  if (!PREFIX_RE.test(prefix) || prefix.includes("..")) return err(400, "bad_prefix");
+  const avail = await availableDomains(env);
+  const domains = user.admin ? avail : await userDomains(env, avail);
+  if (!domains.includes(domain)) return err(400, "domain_not_allowed");
+  const q = await quotaOf(env, user);
+  if (q.quota >= 0 && q.used >= q.quota) return err(403, "quota_reached", { quota: q.quota });
+  const address = prefix + "@" + domain;
+  if (!normalizeAddress(address)) return err(400, "bad_prefix");
+  if (await env.MAIL_DB.prepare("SELECT 1 AS x FROM addresses WHERE address = ?").bind(address).first()) return err(409, "address_in_use");
+  if (!user.admin) {
+    if ((await reservedPrefixes(env)).includes(prefix)) return err(409, "address_reserved");
+    // an address someone else gave up stays theirs, so nobody else gets mail meant for them
+    const gone = await env.MAIL_DB.prepare("SELECT sub FROM retired WHERE address = ?").bind(address).first();
+    if (gone && gone.sub !== user.sub) return err(409, "address_in_use");
+    // mail to it has come in before (to a catch-all, say): it may be someone's sign-in address somewhere
+    const seen = await env.MAIL_DB.prepare("SELECT 1 AS x FROM messages WHERE lower(envelope_to) = ? OR lower(envelope_to) LIKE ? ESCAPE '\\' LIMIT 1")
+      .bind(address, likeEscape(prefix) + "+%@" + likeEscape(domain)).first();
+    if (seen) return err(409, "address_used_before");
+  }
+  // the same address makes the same id, so two nodes making it at once end up with one mailbox
+  const id = "mb" + (await sha256Hex("own\n" + address)).slice(0, 16);
+  if (await env.MAIL_DB.prepare("SELECT 1 AS x FROM mailboxes WHERE id = ?").bind(id).first()) return err(409, "address_in_use");
+  const t = now();
+  await env.MAIL_DB.batch([
+    env.MAIL_DB.prepare("INSERT INTO mailboxes (id, name, created_at) VALUES (?, ?, ?)").bind(id, address, t),
+    env.MAIL_DB.prepare("INSERT INTO addresses (address, mailbox_id, created_at) VALUES (?, ?, ?)").bind(address, id, t),
+    env.MAIL_DB.prepare("INSERT OR REPLACE INTO members (mailbox_id, sub, created_at) VALUES (?, ?, ?)").bind(id, user.sub, t),
+    env.MAIL_DB.prepare("INSERT OR REPLACE INTO owners (mailbox_id, sub, created_at) VALUES (?, ?, ?)").bind(id, user.sub, t),
+    env.MAIL_DB.prepare("DELETE FROM retired WHERE address = ?").bind(address),
+  ]);
+  return json({ ok: true, id, address });
+}
+
+/**
+ * DELETE /api/mailboxes/:id: one's own mailbox with its mail. Deletes up to BULK_MAX messages a call
+ * and says how many are left; the mailbox itself goes with the call that finds it empty.
+ */
+async function apiDeleteOwn(env, user, id) {
+  const own = await env.MAIL_DB.prepare("SELECT sub FROM owners WHERE mailbox_id = ?").bind(id).first();
+  if (!own || own.sub !== user.sub) return err(404, "no_such_mailbox");
+  const rows = (await env.MAIL_DB.prepare("SELECT id FROM messages WHERE mailbox_id = ? LIMIT ?").bind(id, BULK_MAX).all()).results || [];
+  await deleteMessages(env, rows.map((r) => r.id));
+  const left = ((await env.MAIL_DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE mailbox_id = ?").bind(id).first()) || {}).n || 0;
+  if (left > 0) return json({ ok: true, deleted: rows.length, remaining: left });
+  const addrs = ((await env.MAIL_DB.prepare("SELECT address FROM addresses WHERE mailbox_id = ?").bind(id).all()).results || []).map((r) => r.address);
+  const t = now();
+  await env.MAIL_DB.batch([
+    ...dropMailbox(env, id),
+    ...addrs.map((a) => env.MAIL_DB.prepare("INSERT OR REPLACE INTO retired (address, sub, retired_at) VALUES (?, ?, ?)").bind(a, user.sub, t)),
+  ]);
+  return json({ ok: true, deleted: rows.length, remaining: 0 });
+}
+
+function dropMailbox(env, id) {
+  return [
+    env.MAIL_DB.prepare("DELETE FROM addresses WHERE mailbox_id = ?").bind(id),
+    env.MAIL_DB.prepare("DELETE FROM members WHERE mailbox_id = ?").bind(id),
+    env.MAIL_DB.prepare("DELETE FROM owners WHERE mailbox_id = ?").bind(id),
+    env.MAIL_DB.prepare("DELETE FROM mailboxes WHERE id = ?").bind(id),
+  ];
 }
 
 async function messageFor(env, user, id) {
@@ -539,15 +674,23 @@ async function body(env, m, kind) {
 
 async function apiMe(env, user) {
   const boxes = await myMailboxes(env, user);
-  const out = [];
-  for (const b of boxes) {
-    const addrs = ((await env.MAIL_DB.prepare("SELECT address FROM addresses WHERE mailbox_id = ? ORDER BY address").bind(b.id).all()).results || []).map((r) => r.address);
-    const counts = ((await env.MAIL_DB.prepare("SELECT folder, COUNT(*) AS n, SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END) AS unread FROM messages WHERE mailbox_id = ? GROUP BY folder").bind(b.id).all()).results) || [];
+  const join = user.admin ? "" : " JOIN members x ON x.mailbox_id = t.mailbox_id AND x.sub = ?";
+  const bindMe = (st) => (user.admin ? st : st.bind(user.sub));
+  const addrs = (await bindMe(env.MAIL_DB.prepare(`SELECT t.address, t.mailbox_id FROM addresses t${join} ORDER BY t.address`)).all()).results || [];
+  const counts = (await bindMe(env.MAIL_DB.prepare(
+    `SELECT t.mailbox_id, t.folder, COUNT(*) AS n, SUM(CASE WHEN t.seen = 0 THEN 1 ELSE 0 END) AS unread FROM messages t${join} GROUP BY t.mailbox_id, t.folder`
+  )).all()).results || [];
+  const out = boxes.map((b) => {
     const folders = {};
-    for (const c of counts) folders[c.folder] = { total: c.n || 0, unread: c.unread || 0 };
-    out.push({ id: b.id, name: b.name, addresses: addrs, folders });
-  }
-  return json({ user, mailboxes: out, send_enabled: false, max_message_bytes: maxMessageBytes(env) });
+    for (const c of counts) if (c.mailbox_id === b.id) folders[c.folder] = { total: c.n || 0, unread: c.unread || 0 };
+    const box = { id: b.id, name: b.name, addresses: addrs.filter((a) => a.mailbox_id === b.id).map((a) => a.address), folders, mine: !!b.owner && b.owner === user.sub };
+    if (user.admin) box.owner = b.owner || null;
+    return box;
+  });
+  const q = await quotaOf(env, user);
+  const avail = await availableDomains(env);
+  const create = { quota: q.quota, used: q.used, role: q.role_name, domains: user.admin ? avail : await userDomains(env, avail) };
+  return json({ user, mailboxes: out, create, send_enabled: false, max_message_bytes: maxMessageBytes(env) });
 }
 
 async function apiList(env, user, url) {
@@ -813,15 +956,82 @@ async function apiSaveDraft(env, user, request, id) {
 // ------------------------------------------------------------- admin ----
 
 async function apiAdmin(env) {
-  const boxes = (await env.MAIL_DB.prepare("SELECT id, name, created_at FROM mailboxes ORDER BY name").all()).results || [];
+  const boxes = (await env.MAIL_DB.prepare("SELECT m.id, m.name, m.created_at, o.sub AS owner FROM mailboxes m LEFT JOIN owners o ON o.mailbox_id = m.id ORDER BY m.name").all()).results || [];
   const addrs = (await env.MAIL_DB.prepare("SELECT address, mailbox_id FROM addresses ORDER BY address").all()).results || [];
   const mem = (await env.MAIL_DB.prepare("SELECT mailbox_id, sub FROM members").all()).results || [];
-  const users = (await env.MAIL_DB.prepare("SELECT sub, email, name, admin, disabled, first_login, last_login FROM users ORDER BY last_login DESC LIMIT 500").all()).results || [];
+  const users = (await env.MAIL_DB.prepare(
+    `SELECT u.sub, u.email, u.name, u.admin, u.disabled, u.first_login, u.last_login, l.role, l.quota,
+       (SELECT COUNT(*) FROM owners o WHERE o.sub = u.sub) AS owned
+     FROM users u LEFT JOIN user_limits l ON l.sub = u.sub ORDER BY u.last_login DESC LIMIT 500`
+  ).all()).results || [];
+  const roles = (await env.MAIL_DB.prepare("SELECT id, name, quota, created_at FROM roles ORDER BY created_at, name").all()).results || [];
+  const avail = await availableDomains(env);
+  const chosen = jsonSetting(await setting(env, "user_domains"), null);
   return json({
-    mailboxes: boxes.map((b) => ({ id: b.id, name: b.name, created_at: b.created_at, addresses: addrs.filter((a) => a.mailbox_id === b.id).map((a) => a.address), members: mem.filter((x) => x.mailbox_id === b.id).map((x) => x.sub) })),
-    users: users.map((u) => ({ sub: u.sub, email: u.email, name: u.name, admin: !!u.admin, disabled: !!u.disabled, first_login: u.first_login, last_login: u.last_login })),
+    mailboxes: boxes.map((b) => ({ id: b.id, name: b.name, created_at: b.created_at, owner: b.owner || null, addresses: addrs.filter((a) => a.mailbox_id === b.id).map((a) => a.address), members: mem.filter((x) => x.mailbox_id === b.id).map((x) => x.sub) })),
+    users: users.map((u) => ({ sub: u.sub, email: u.email, name: u.name, admin: !!u.admin, disabled: !!u.disabled, first_login: u.first_login, last_login: u.last_login,
+      role: roles.some((r) => r.id === u.role) ? u.role : "user", quota: u.quota == null ? null : u.quota, owned: u.owned || 0 })),
+    roles: roles.map((r) => ({ id: r.id, name: r.name, quota: r.quota, users: users.filter((u) => !u.admin && (roles.some((x) => x.id === u.role) ? u.role : "user") === r.id).length })),
     domains: list(env.MAIL_DOMAINS),
+    settings: { available_domains: avail, user_domains: chosen ? avail.filter((d) => chosen.includes(d)) : avail, user_domains_all: !chosen, reserved: await reservedPrefixes(env) },
   });
+}
+
+function quotaValue(v) {
+  if (v === null || v === "") return null;
+  const n = typeof v === "number" ? v : Number(String(v).trim());
+  if (!Number.isInteger(n) || n < -1 || n > MAX_QUOTA) return undefined;
+  return n;
+}
+
+async function saveSettings(env, b) {
+  const stmts = [];
+  if (b.user_domains !== undefined) {
+    if (b.user_domains === null) stmts.push(env.MAIL_DB.prepare("DELETE FROM settings WHERE key = 'user_domains'"));
+    else {
+      if (!Array.isArray(b.user_domains) || b.user_domains.length > 100) return err(400, "bad_domains");
+      const avail = await availableDomains(env);
+      const ds = [];
+      for (const d of b.user_domains) {
+        const n = String(d).trim().toLowerCase().replace(/\.$/, "");
+        if (!avail.includes(n)) return err(400, "domain_not_taken", { address: n });
+        if (!ds.includes(n)) ds.push(n);
+      }
+      stmts.push(env.MAIL_DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('user_domains', ?)").bind(JSON.stringify(ds)));
+    }
+  }
+  if (b.reserved !== undefined) {
+    if (!Array.isArray(b.reserved) || b.reserved.length > 500) return err(400, "bad_reserved");
+    const rs = [];
+    for (const r of b.reserved) {
+      const n = String(r).trim().toLowerCase();
+      if (!n) continue;
+      if (!/^[a-z0-9._-]{1,64}$/.test(n)) return err(400, "bad_prefix", { address: n.slice(0, 64) });
+      if (!rs.includes(n)) rs.push(n);
+    }
+    stmts.push(env.MAIL_DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('reserved', ?)").bind(JSON.stringify(rs)));
+  }
+  if (!stmts.length) return err(400, "nothing_to_change");
+  await env.MAIL_DB.batch(stmts);
+  return json({ ok: true });
+}
+
+async function saveRole(env, id, b, creating) {
+  const name = b.name === undefined ? undefined : String(b.name || "").trim().slice(0, 50);
+  if ((creating || name !== undefined) && !name) return err(400, "name_required");
+  const quota = b.quota === undefined ? undefined : quotaValue(b.quota);
+  if (b.quota !== undefined && (quota === undefined || quota === null)) return err(400, "bad_quota");
+  if (creating && quota === undefined) return err(400, "bad_quota");
+  if (creating) {
+    await env.MAIL_DB.prepare("INSERT INTO roles (id, name, quota, created_at) VALUES (?, ?, ?, ?)").bind(id, name, quota, now()).run();
+    return json({ ok: true, id });
+  }
+  const sets = [], args = [];
+  if (name !== undefined) { sets.push("name = ?"); args.push(name); }
+  if (quota !== undefined) { sets.push("quota = ?"); args.push(quota); }
+  if (!sets.length) return err(400, "nothing_to_change");
+  await env.MAIL_DB.prepare(`UPDATE roles SET ${sets.join(", ")} WHERE id = ?`).bind(...args, id).run();
+  return json({ ok: true, id });
 }
 
 async function saveMailbox(env, id, b, creating) {
@@ -881,10 +1091,13 @@ async function routeAdmin(env, user, request, url, parts) {
     if (parts.length === 2 && method === "DELETE") {
       const n = await env.MAIL_DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE mailbox_id = ?").bind(id).first();
       if (n && n.n > 0) return err(409, "mailbox_not_empty", { messages: n.n });
+      // its exact addresses are kept from other people, as with a mailbox someone deletes themselves
+      const own = await env.MAIL_DB.prepare("SELECT sub FROM owners WHERE mailbox_id = ?").bind(id).first();
+      const addrs = ((await env.MAIL_DB.prepare("SELECT address FROM addresses WHERE mailbox_id = ? AND address NOT LIKE '*%'").bind(id).all()).results || []).map((r) => r.address);
+      const t = now();
       await env.MAIL_DB.batch([
-        env.MAIL_DB.prepare("DELETE FROM addresses WHERE mailbox_id = ?").bind(id),
-        env.MAIL_DB.prepare("DELETE FROM members WHERE mailbox_id = ?").bind(id),
-        env.MAIL_DB.prepare("DELETE FROM mailboxes WHERE id = ?").bind(id),
+        ...dropMailbox(env, id),
+        ...addrs.map((a) => env.MAIL_DB.prepare("INSERT OR REPLACE INTO retired (address, sub, retired_at) VALUES (?, ?, ?)").bind(a, own ? own.sub : null, t)),
       ]);
       return json({ ok: true });
     }
@@ -896,9 +1109,45 @@ async function routeAdmin(env, user, request, url, parts) {
     if (sub === user.sub && b.disabled) return err(400, "cannot_disable_yourself");
     const u = await env.MAIL_DB.prepare("SELECT sub FROM users WHERE sub = ?").bind(sub).first();
     if (!u) return err(404, "no_such_user");
+    if ("role" in b || "quota" in b) {
+      const cur = (await env.MAIL_DB.prepare("SELECT role, quota FROM user_limits WHERE sub = ?").bind(sub).first()) || { role: null, quota: null };
+      let role = cur.role, quota = cur.quota;
+      if ("role" in b) {
+        role = b.role == null || b.role === "user" ? null : String(b.role);
+        if (role && !(await env.MAIL_DB.prepare("SELECT 1 AS x FROM roles WHERE id = ?").bind(role).first())) return err(400, "no_such_role");
+      }
+      if ("quota" in b) {
+        quota = quotaValue(b.quota);
+        if (quota === undefined) return err(400, "bad_quota");
+      }
+      await env.MAIL_DB.prepare(
+        "INSERT INTO user_limits (sub, role, quota, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(sub) DO UPDATE SET role = excluded.role, quota = excluded.quota, updated_at = excluded.updated_at"
+      ).bind(sub, role, quota, now()).run();
+    }
     if ("disabled" in b) await env.MAIL_DB.prepare("UPDATE users SET disabled = ?, epoch = epoch + 1 WHERE sub = ?").bind(b.disabled ? 1 : 0, sub).run();
     if (b.sign_out) await env.MAIL_DB.prepare("UPDATE users SET epoch = epoch + 1 WHERE sub = ?").bind(sub).run();
     return json({ ok: true });
+  }
+  if (parts[0] === "settings" && parts.length === 1 && method === "PUT") {
+    const b = await readJson(request).catch(() => null);
+    if (!b || typeof b !== "object") return err(400, "bad_json");
+    return saveSettings(env, b);
+  }
+  if (parts[0] === "roles") {
+    const b = method === "POST" || method === "PATCH" ? await readJson(request).catch(() => null) : {};
+    if (!b || typeof b !== "object") return err(400, "bad_json");
+    if (parts.length === 1 && method === "POST") return saveRole(env, "r" + randomToken(9).replace(/[^a-z0-9]/gi, "x").toLowerCase(), b, true);
+    const id = parts[1] || "";
+    if (!(await env.MAIL_DB.prepare("SELECT 1 AS x FROM roles WHERE id = ?").bind(id).first())) return err(404, "no_such_role");
+    if (parts.length === 2 && method === "PATCH") return saveRole(env, id, b, false);
+    if (parts.length === 2 && method === "DELETE") {
+      if (id === "user") return err(400, "cannot_delete_default_role");
+      await env.MAIL_DB.batch([
+        env.MAIL_DB.prepare("UPDATE user_limits SET role = NULL WHERE role = ?").bind(id),
+        env.MAIL_DB.prepare("DELETE FROM roles WHERE id = ?").bind(id),
+      ]);
+      return json({ ok: true });
+    }
   }
   return err(404, "not_found");
 }
@@ -1066,6 +1315,8 @@ export async function handleFetch(request, env) {
         return msg ? attachmentResponse(env, msg, +parts[3], url.searchParams.get("inline") === "1") : err(404, "no_such_message");
       }
     }
+    if (parts[0] === "mailboxes" && parts.length === 1 && method === "POST") return apiCreateOwn(env, user, request);
+    if (parts[0] === "mailboxes" && parts.length === 2 && method === "DELETE") return apiDeleteOwn(env, user, parts[1]);
     if (parts[0] === "send" && parts.length === 1 && method === "POST") return apiSend(env, user, request);
     if (parts[0] === "drafts" && method === "POST" && parts.length === 1) return apiSaveDraft(env, user, request, null);
     if (parts[0] === "drafts" && method === "PUT" && parts.length === 2) return apiSaveDraft(env, user, request, parts[1]);

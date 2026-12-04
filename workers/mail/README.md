@@ -28,6 +28,18 @@ PKCE works). Sending is not done yet: the compose window saves drafts, and
   the role `admin` there, or is listed in `ADMIN_SUBS`, is an administrator
   here: they make mailboxes and pick who may read each one, from the people
   who have signed in once. Administrators see every mailbox.
+- Everyone can also make mailboxes of their own, in the inbox's sidebar: an
+  address with a prefix they choose (lower-case letters, digits, `.`, `_`,
+  `-`) at one of the domains the administrators open for this (all of them
+  unless narrowed in 管理 → 设置). Only they read it, and they can delete it
+  with its mail. How many each person may have is a quota: it comes from
+  their role (the default role "普通用户" allows 3; more roles in 管理 →
+  用户和额度) or is set for that one person; `-1` is no limit, `0` none.
+  Administrators have no limit and may use any prefix. People cannot take
+  a reserved prefix (`admin`, `postmaster`, `abuse`, ... editable), an
+  address that has had mail before (say through a catch-all, where it may be
+  someone's sign-in address somewhere), or an address someone else had and
+  deleted.
 - Inbox, archive, flagged, drafts, spam, trash (emptied after `TRASH_DAYS` by
   the cron); read/unread, search (subject, sender, recipients, attachment
   names and the start of the text), bulk actions, attachment and `.eml`
@@ -85,6 +97,11 @@ In the panel (or with the API, `$BASE` and `$TOKEN` as in docs/api.md):
    records the zone's e-mail page lists. Nodes need `--smtp-listen`.
 7. Open `https://mail.example.com`, sign in as an administrator, make a
    mailbox with its addresses and members.
+
+Updating an existing deployment is uploading the new `worker.js` over the old
+one. The database is brought up to date on the first request; version 4
+(own mailboxes, roles, quotas) only adds tables, so every mailbox and
+message stays as it was.
 
 ## Tests
 

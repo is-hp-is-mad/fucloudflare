@@ -514,6 +514,147 @@ test("admin: addresses are unique, normalized, and a mailbox with mail cannot be
   assert.equal(normalizeAddress("a@-x.com"), null);
 });
 
+test("own mailboxes: prefix and domain, quota, who reads them, and where mail goes", async () => {
+  const { env, admin, alice, mallory, box } = await setup();
+  const make = (who, prefix, domain = "example.test") => api(env, who, "POST", "/api/mailboxes", { prefix, domain });
+  let me = (await api(env, alice, "GET", "/api/me")).body;
+  assert.deepEqual(me.create, { quota: 3, used: 0, role: "普通用户", domains: ["example.test"] });
+  const a = await make(alice, "Hello");
+  assert.equal(a.status, 200, JSON.stringify(a.body));
+  assert.equal(a.body.address, "hello@example.test");
+  // its mail goes there now, not to the catch-all, and only Alice reads it
+  await deliver(env, "hello@example.test", mail({ to: "hello@example.test", subject: "to hello" }));
+  await deliver(env, "hello+news@example.test", mail({ to: "hello+news@example.test", subject: "tagged" }));
+  assert.equal((await api(env, alice, "GET", `/api/messages?mailbox=${a.body.id}`)).body.messages.length, 2);
+  assert.equal((await api(env, alice, "GET", `/api/messages?mailbox=${box}`)).body.messages.length, 0);
+  assert.equal((await api(env, mallory, "GET", `/api/messages?mailbox=${a.body.id}`)).status, 404);
+  me = (await api(env, alice, "GET", "/api/me")).body;
+  const mine = me.mailboxes.find((b) => b.id === a.body.id);
+  assert.equal(mine.mine, true);
+  assert.equal(mine.owner, undefined, "people do not see owners' subs");
+  assert.equal(me.create.used, 1);
+  // what is refused
+  for (const bad of ["", "-x", "x-", "a..b", "a+b", "a b", "*", "x".repeat(65), "ä"]) assert.equal((await make(alice, bad)).body.error, "bad_prefix", bad);
+  assert.equal((await make(alice, "ok", "else.test")).body.error, "domain_not_allowed");
+  assert.equal((await make(alice, "postmaster")).body.error, "address_reserved");
+  assert.equal((await make(alice, "alice")).status, 409, "an address an administrator gave out");
+  assert.equal((await make(mallory, "hello")).body.error, "address_in_use");
+  // an address that took mail before (through the catch-all) is nobody's to take
+  await deliver(env, "shop@example.test", mail({ to: "shop@example.test" }));
+  await deliver(env, "Bank+Login@example.test", mail({ to: "Bank+Login@example.test" }));
+  assert.equal((await make(mallory, "shop")).body.error, "address_used_before");
+  assert.equal((await make(mallory, "bank")).body.error, "address_used_before");
+  assert.equal((await make(mallory, "ba_k")).status, 200, "the LIKE pattern is escaped");
+  // the quota
+  assert.equal((await make(alice, "two")).status, 200);
+  assert.equal((await make(alice, "three")).status, 200);
+  const over = await make(alice, "four");
+  assert.equal(over.status, 403);
+  assert.equal(over.body.error, "quota_reached");
+  // administrators: no limit, any prefix, and they see whose mailbox it is
+  for (const p of ["postmaster", "shop", "x1", "x2", "x3", "x4"]) assert.equal((await make(admin, p)).status, 200, p);
+  const adm = (await api(env, admin, "GET", "/api/me")).body;
+  assert.equal(adm.create.quota, -1);
+  assert.equal(adm.mailboxes.find((b) => b.id === a.body.id).owner, "u-alice");
+  assert.equal(adm.mailboxes.find((b) => b.name === "shop@example.test").mine, true);
+  // MAIL_DOMAINS, when set, is the list
+  const env2 = makeEnv({ MAIL_DOMAINS: "example.test, Second.test" });
+  const bob = await signIn(env2, ALICE);
+  assert.deepEqual((await api(env2, bob, "GET", "/api/me")).body.create.domains, ["example.test", "second.test"]);
+  assert.equal((await api(env2, bob, "POST", "/api/mailboxes", { prefix: "me", domain: "second.test" })).status, 200);
+});
+
+test("own mailboxes: roles, one person's quota, the domains and reserved prefixes", async () => {
+  const { env, admin, alice, mallory } = await setup({ MAIL_DOMAINS: "example.test,other.test" });
+  const make = (who, prefix, domain = "example.test") => api(env, who, "POST", "/api/mailboxes", { prefix, domain });
+  const vip = await api(env, admin, "POST", "/api/admin/roles", { name: "VIP", quota: 1 });
+  assert.equal(vip.status, 200);
+  assert.equal((await api(env, admin, "POST", "/api/admin/roles", { name: "x", quota: 1001 })).body.error, "bad_quota");
+  assert.equal((await api(env, admin, "POST", "/api/admin/roles", { name: "", quota: 1 })).body.error, "name_required");
+  assert.equal((await api(env, admin, "PATCH", "/api/admin/users/u-mallory", { role: "nope" })).body.error, "no_such_role");
+  assert.equal((await api(env, admin, "PATCH", "/api/admin/users/u-mallory", { role: vip.body.id })).status, 200);
+  assert.equal((await make(mallory, "m1")).status, 200);
+  assert.equal((await make(mallory, "m2")).body.error, "quota_reached");
+  // one person's own quota wins over the role's, and -1 is no limit
+  assert.equal((await api(env, admin, "PATCH", "/api/admin/users/u-mallory", { quota: "-1" })).status, 200);
+  for (let i = 2; i < 6; i++) assert.equal((await make(mallory, "m" + i)).status, 200);
+  assert.equal((await api(env, admin, "PATCH", "/api/admin/users/u-mallory", { quota: 2.5 })).body.error, "bad_quota");
+  // back to the role, then the role goes: the default role again
+  await api(env, admin, "PATCH", "/api/admin/users/u-mallory", { quota: null });
+  assert.equal((await api(env, mallory, "GET", "/api/me")).body.create.quota, 1);
+  assert.equal((await api(env, admin, "DELETE", `/api/admin/roles/${vip.body.id}`, undefined, { "x-requested-with": "fucf-mail" })).status, 200);
+  const view = (await api(env, admin, "GET", "/api/admin")).body;
+  const mu = view.users.find((u) => u.sub === "u-mallory");
+  assert.deepEqual([mu.role, mu.quota, mu.owned], ["user", null, 5]);
+  assert.deepEqual(view.roles.map((r) => [r.id, r.quota]), [["user", 3]]);
+  assert.equal((await api(env, admin, "DELETE", "/api/admin/roles/user", undefined, { "x-requested-with": "fucf-mail" })).body.error, "cannot_delete_default_role");
+  // the default role's quota, changed
+  await api(env, admin, "PATCH", "/api/admin/roles/user", { quota: 0 });
+  assert.equal((await make(alice, "a1")).body.error, "quota_reached");
+  await api(env, admin, "PATCH", "/api/admin/roles/user", { quota: 3 });
+  // which domains people may pick
+  assert.deepEqual(view.settings.available_domains, ["example.test", "other.test"]);
+  assert.equal(view.settings.user_domains_all, true);
+  assert.equal((await api(env, admin, "PUT", "/api/admin/settings", { user_domains: ["evil.test"] })).body.error, "domain_not_taken");
+  assert.equal((await api(env, admin, "PUT", "/api/admin/settings", { user_domains: ["other.test"], reserved: ["boss", "Ceo"] })).status, 200);
+  assert.deepEqual((await api(env, alice, "GET", "/api/me")).body.create.domains, ["other.test"]);
+  assert.equal((await make(alice, "a1")).body.error, "domain_not_allowed");
+  assert.equal((await make(alice, "a1", "other.test")).status, 200);
+  assert.equal((await make(alice, "ceo", "other.test")).body.error, "address_reserved");
+  assert.equal((await make(alice, "postmaster", "other.test")).status, 200, "the reserved list was replaced");
+  assert.equal((await make(admin, "boss", "example.test")).status, 200, "administrators may use any domain and prefix");
+  assert.equal((await api(env, admin, "PUT", "/api/admin/settings", { reserved: ["bad prefix"] })).body.error, "bad_prefix");
+  assert.equal((await api(env, admin, "PUT", "/api/admin/settings", { user_domains: null })).status, 200);
+  assert.deepEqual((await api(env, alice, "GET", "/api/me")).body.create.domains, ["example.test", "other.test"]);
+  // only administrators change any of it
+  assert.equal((await api(env, alice, "PUT", "/api/admin/settings", { user_domains: null })).status, 403);
+  assert.equal((await api(env, alice, "POST", "/api/admin/roles", { name: "me", quota: -1 })).status, 403);
+  assert.equal((await api(env, alice, "PATCH", "/api/admin/users/u-alice", { quota: -1 })).status, 403);
+});
+
+test("own mailboxes: deleting one takes its mail, and its address stays with its owner", async () => {
+  const { env, admin, alice, mallory, box } = await setup();
+  const a = (await api(env, alice, "POST", "/api/mailboxes", { prefix: "temp", domain: "example.test" })).body;
+  for (let i = 0; i < 3; i++) await deliver(env, "temp@example.test", mail({ to: "temp@example.test", subject: "n" + i, headers: "X-N: " + i + "\r\n" }));
+  const hdr = { "x-requested-with": "fucf-mail" };
+  assert.equal((await api(env, mallory, "DELETE", `/api/mailboxes/${a.id}`, undefined, hdr)).status, 404);
+  assert.equal((await api(env, admin, "DELETE", `/api/mailboxes/${a.id}`, undefined, hdr)).status, 404, "this route is for one's own");
+  assert.equal((await api(env, alice, "DELETE", `/api/mailboxes/${box}`, undefined, hdr)).status, 404, "a mailbox an administrator made is not hers to delete");
+  const kvBefore = env.MAIL_KV.store.size;
+  assert.ok(kvBefore > 0);
+  const del = await api(env, alice, "DELETE", `/api/mailboxes/${a.id}`, undefined, hdr);
+  assert.deepEqual(del.body, { ok: true, deleted: 3, remaining: 0 });
+  assert.equal(env.MAIL_DB.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE mailbox_id = ?").get(a.id).n, 0);
+  assert.equal(env.MAIL_DB.db.prepare("SELECT COUNT(*) AS n FROM owners").get().n, 0);
+  assert.ok(env.MAIL_KV.store.size < kvBefore, "the raw messages went too");
+  assert.equal((await api(env, alice, "GET", "/api/me")).body.create.used, 0);
+  // nobody else gets temp@ now; she can have it back
+  assert.equal((await api(env, mallory, "POST", "/api/mailboxes", { prefix: "temp", domain: "example.test" })).body.error, "address_in_use");
+  assert.equal((await api(env, alice, "POST", "/api/mailboxes", { prefix: "temp", domain: "example.test" })).status, 200);
+  // an administrator deleting an empty mailbox keeps its exact addresses from people too
+  const b = (await api(env, admin, "POST", "/api/admin/mailboxes", { name: "Ops", addresses: ["ops@example.test"] })).body;
+  assert.equal((await api(env, admin, "DELETE", `/api/admin/mailboxes/${b.id}`, undefined, hdr)).status, 200);
+  assert.equal((await api(env, alice, "POST", "/api/mailboxes", { prefix: "ops", domain: "example.test" })).body.error, "address_in_use");
+  assert.equal((await api(env, admin, "POST", "/api/mailboxes", { prefix: "ops", domain: "example.test" })).status, 200);
+});
+
+test("a version 3 database keeps its mailboxes and mail when the Worker is updated", async () => {
+  const { env, alice, box } = await setup();
+  await deliver(env, "alice@example.test", mail({ subject: "from before" }));
+  // what a database made by the previous version looks like: no tables for own mailboxes
+  env.MAIL_DB.db.exec("DROP TABLE owners; DROP TABLE roles; DROP TABLE user_limits; DROP TABLE retired; UPDATE settings SET value = '3' WHERE key = 'schema'");
+  const me = (await api(env, alice, "GET", "/api/me")).body;
+  assert.deepEqual(me.mailboxes.map((b) => [b.id, b.addresses]), [[box, ["*@example.test", "alice@example.test"]]]);
+  assert.equal(me.mailboxes[0].mine, false);
+  assert.equal(me.create.quota, 3);
+  assert.equal((await api(env, alice, "GET", `/api/messages?mailbox=${box}`)).body.messages[0].subject, "from before");
+  assert.equal(env.MAIL_DB.db.prepare("SELECT value FROM settings WHERE key = 'schema'").get().value, "4");
+  // and running the new schema twice changes nothing
+  env.MAIL_DB.db.exec("UPDATE settings SET value = '3' WHERE key = 'schema'");
+  assert.equal((await api(env, alice, "GET", "/api/me")).status, 200);
+  assert.equal(env.MAIL_DB.db.prepare("SELECT COUNT(*) AS n FROM roles").get().n, 1);
+});
+
 test("worker.js is built from src", () => {
   assert.equal(readFileSync(new URL("./worker.js", import.meta.url), "utf8"), build(), "run node workers/mail/build.mjs");
 });
@@ -586,12 +727,11 @@ function fakeDom() {
   return { El, body, document };
 }
 
-test("the inbox page renders the mailbox, a message, compose and the admin page", async () => {
-  const { env, admin, box } = await setup();
-  await deliver(env, "alice@example.test", mail({ subject: "page test", body: "see https://example.org/x for more" }));
-  const page = await (await worker.fetch(req("/", { cookie: admin }), env)).text();
+/** Run the inbox script as `cookie`, against the Worker itself. */
+async function runPage(env, cookie) {
+  const page = await (await worker.fetch(req("/", { cookie }), env)).text();
   const user = JSON.parse(/data-user="([^"]*)"/.exec(page)[1].replace(/&quot;/g, '"').replace(/&amp;/g, "&"));
-  const js = await (await worker.fetch(req("/app.js", { cookie: admin }), env)).text();
+  const js = await (await worker.fetch(req("/app.js", { cookie }), env)).text();
   const { body, document } = fakeDom();
   const app = document.createElement("div");
   app.setAttribute("id", "app");
@@ -603,21 +743,30 @@ test("the inbox page renders the mailbox, a message, compose and the admin page"
   const errors = [];
   const pageFetch = async (path, init = {}) => {
     const h = new Headers(init.headers || {});
-    h.set("cookie", admin);
+    h.set("cookie", cookie);
     const res = await worker.fetch(new Request(ORIGIN + path, { method: init.method || "GET", headers: h, body: init.body }), env);
     if (res.status >= 500 && res.status !== 501) errors.push(path + " " + res.status);
     return res;
   };
-  const settle = () => new Promise((r) => setTimeout(r, 30));
+  const settle = async () => { for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 20)); };
   const run = new Function("document", "window", "location", "fetch", "setInterval", "setTimeout", "confirm", "Node", js);
   run(document, window, location, pageFetch, () => 0, (f, ms) => (ms > 100 ? 0 : setTimeout(f, ms)), () => true, {});
-  await settle(); await settle();
+  await settle();
+  const find = (pred, root = body) => [...root.walk()].find(pred);
+  const button = (text, root = body) => find((e) => e.tagName === "BUTTON" && e.textContent === text, root);
+  return { body, document, location, settle, errors, find, button };
+}
+
+test("the inbox page renders the mailbox, a message, compose and the admin page", async () => {
+  const { env, admin, box } = await setup();
+  await deliver(env, "alice@example.test", mail({ subject: "page test", body: "see https://example.org/x for more" }));
+  const { body, document, location, settle, errors, button } = await runPage(env, admin);
   assert.deepEqual(errors, []);
   const rows = [...body.walk()].filter((e) => e.classList.contains("item"));
   assert.equal(rows.length, 1, "one message in the list");
   assert.match(rows[0].textContent, /page test/);
   rows[0].click();
-  await settle(); await settle();
+  await settle();
   assert.equal(location.hash, `#/${box}/inbox/${rows[0].dataset.id}`);
   const reader = document.getElementById("reader");
   assert.match(reader.textContent, /page test/);
@@ -625,27 +774,73 @@ test("the inbox page renders the mailbox, a message, compose and the admin page"
   const link = [...reader.walk()].find((e) => e.tagName === "A" && e.attrs.href === "https://example.org/x");
   assert.ok(link, "links in plain text are clickable");
   assert.equal(link.attrs.rel, "noopener noreferrer nofollow");
+  // the mailbox is listed with its name and addresses
+  const side = body.querySelector(".side");
+  assert.match(side.textContent, /Alice/);
+  assert.match(side.textContent, /\*@example\.test/);
   // reply opens the compose sheet, with the sender filled in
-  const replyBtn = [...reader.walk()].find((e) => e.tagName === "BUTTON" && e.textContent === "回复");
-  replyBtn.click();
+  button("回复", reader).click();
   const sheet = body.querySelector(".sheet");
   assert.ok(sheet, "compose opened");
   const inputs = [...sheet.walk()].filter((e) => e.tagName === "INPUT");
   assert.equal(inputs[1].value, "sender@else.test");
-  const sendBtn = [...sheet.walk()].find((e) => e.tagName === "BUTTON" && e.textContent === "发送");
-  sendBtn.click();
-  await settle(); await settle();
+  button("发送", sheet).click();
+  await settle();
   assert.match(body.querySelector(".toast").textContent, /发送功能还没做好/);
   assert.equal(body.querySelector(".modal"), null, "the sheet closed after saving the draft");
   const drafts = (await api(env, admin, "GET", `/api/messages?mailbox=${box}&folder=drafts`)).body.messages;
   assert.equal(drafts.length, 1);
   assert.match(drafts[0].subject, /^Re: page test/);
-  // the admin page
+  // the admin pages
   location.hash = "#/admin";
-  await settle(); await settle(); await settle();
-  const adminRoot = document.getElementById("admin");
-  assert.match(adminRoot.textContent, /新建邮箱/);
-  assert.match(adminRoot.textContent, /登录过的人/);
-  assert.match(adminRoot.textContent, /Alice/);
+  await settle();
+  assert.match(document.getElementById("admin").textContent, /新建邮箱/);
+  location.hash = "#/admin/users";
+  await settle();
+  const users = document.getElementById("admin");
+  assert.match(users.textContent, /角色和额度/);
+  assert.match(users.textContent, /登录过的人/);
+  assert.match(users.textContent, /Alice/);
+  // a new role from the page
+  const roleInputs = [...users.walk()].filter((e) => e.tagName === "INPUT" && e.classList.contains("nm"));
+  roleInputs[roleInputs.length - 1].value = "VIP";
+  button("加角色", users).click();
+  await settle();
+  assert.ok((await api(env, admin, "GET", "/api/admin")).body.roles.some((r) => r.name === "VIP" && r.quota === 10));
+  location.hash = "#/admin/settings";
+  await settle();
+  assert.match(document.getElementById("admin").textContent, /能选的域名/);
+  const reserved = [...document.getElementById("admin").walk()].find((e) => e.tagName === "TEXTAREA");
+  assert.match(reserved.value, /postmaster/);
   assert.deepEqual(errors, []);
+});
+
+test("the page: someone makes, opens and deletes a mailbox of their own", async () => {
+  const { env, mallory } = await setup();
+  const { body, document, location, settle, errors, button, find } = await runPage(env, mallory);
+  assert.match(body.textContent, /你还没有邮箱，自己建一个吧/);
+  button("建一个邮箱地址").click();
+  const sheet = body.querySelector(".sheet");
+  assert.match(sheet.textContent, /还能建 3 个（一共 3 个）/);
+  const prefix = find((e) => e.tagName === "INPUT", sheet);
+  const domain = find((e) => e.tagName === "SELECT", sheet);
+  assert.equal(domain.children[0].value, "example.test");
+  prefix.value = "Mallory.Box";
+  domain.value = "example.test";
+  button("建好", sheet).click();
+  await settle();
+  assert.equal(body.querySelector(".modal"), null);
+  const me = (await api(env, mallory, "GET", "/api/me")).body;
+  assert.deepEqual(me.mailboxes.map((b) => b.addresses), [["mallory.box@example.test"]]);
+  assert.equal(location.hash, `#/${me.mailboxes[0].id}/inbox`);
+  const side = body.querySelector(".side");
+  assert.match(side.textContent, /mallory\.box@example\.test/);
+  assert.ok(find((e) => e.tagName === "BUTTON" && e.textContent === "+", side), "the + button is there");
+  await deliver(env, "mallory.box@example.test", mail({ to: "mallory.box@example.test", subject: "for mallory" }));
+  location.hash = location.hash + "";
+  button("删除 mallory.box@example.test").click();
+  await settle();
+  assert.deepEqual((await api(env, mallory, "GET", "/api/me")).body.mailboxes, []);
+  assert.deepEqual(errors, []);
+  void document;
 });
