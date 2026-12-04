@@ -1367,8 +1367,6 @@ mod tests {
         let store = Arc::new(crate::store::Store::open(&dir.join("s.json"), vec![]).unwrap());
         let edge = Arc::new(Edge::new(store.clone(), Arc::new(crate::edge::cache::Cache::new(1 << 20)), Arc::new(crate::edge::waf::Waf::new()), vec![]).unwrap());
         let script = WorkerScript {
-            secret_vars: None,
-            owner: None,
             name: "text-test".into(),
             script: r#"
                 export default {
