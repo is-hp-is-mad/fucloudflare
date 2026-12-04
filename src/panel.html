@@ -782,6 +782,22 @@ function colFmt(k, f) {
   if (f && f.type === "select" && Array.isArray(f.options[0])) return r => { const o = f.options.find(o => o[0] === r[k]); return `<span class="tag ${TONE[r[k]] || ""}">${esc(o ? o[1].replace(/并.*/, "") : r[k])}</span>`; };
   if (f && f.type === "number") return r => (r[k] === null || r[k] === undefined ? '<span class="hint">—</span>' : esc(r[k]));
 }
+// the mailboxes mail may be forwarded to: the account's, shared by its zones
+function destCard(dests) {
+  const admin = me.role === "admin";
+  const rows = table([{ label: "邮箱", fmt: d => `<code>${esc(d.email)}</code>` },
+    { label: "状态", fmt: d => (d.verified ? '<span class="st ok">已验证</span>' : '<span class="st warn">待验证</span>') },
+    { label: "验证时间", fmt: d => (d.verified ? when(d.verified) : '<span class="hint">—</span>') }], dests,
+    d => (d.verified ? "" : lk("destResend", "重发验证信", { email: d.email }) + (admin ? lk("destVerify", "标为已验证", { id: d.id }) : "")) + lk("destDel", "删除", { id: d.id, email: d.email }, "bad"),
+    "<b>还没有目标地址</b>转发规则里写的新邮箱会自动加进来，并收到一封验证信。");
+  return card(`转发目标地址 <span class="cnt">${dests.length}</span>`, btn("destAdd", "添加地址", {}, "sm"),
+    `<p class="hint" style="margin:10px 20px">邮件只会转发到已验证的地址：对方收到一封带链接的信，打开后按“Verify”才算数，链接 24 小时有效。这些地址属于账户，你的所有域名共用。</p>` + rows);
+}
+function destSent(r) {
+  const v = r && r.verification;
+  const msg = !v ? "地址已验证" : v.sent ? `验证信已发到 ${r.email}` : `验证信没发出去：${v.reason}`;
+  setTimeout(() => toast(msg), 300);
+}
 async function ruleSection(zid, key) {
   const R = RULES[key];
   const rows = (await api("GET", `/zones/${zid}/${R.path}?per_page=1000`)).map(r => (R.load ? R.load(r) : r));
@@ -1124,6 +1140,8 @@ const ZONE = {
       card("分层缓存", "", setRow("上层节点", "其他节点的 GET / HEAD 请求经这个节点回源（回源规则另指了源站的除外），它的缓存供全机群共用，源站只被它请求；它刚失败过时各节点改为直接回源。建议选离源站近的节点。留空为不分层，每个节点各自回源。",
         `<input data-set="cache_tier_node" value="${esc(tier)}" list="tierNodes" placeholder="节点名" spellcheck="false" aria-label="分层缓存的上层节点"${ro}><datalist id="tierNodes">${names.map(n => `<option value="${esc(n)}">`).join("")}</datalist>` +
         (unknown ? '<span class="hint">没有这个名字的节点：各节点照常直接回源。</span>' : ""))) +
+      card("加速节点", "", setRow("不是密钥的请求头", "转换规则设的请求头的值默认不发给用加速凭据启动的加速节点（常常是源站的凭据），这种域名的请求由加速节点自己处理，回源时经完整节点。写在这里的请求头名（逗号分隔，不分大小写，最多 64 个）照发：转换规则只设了这些头的域名不再需要完整节点。",
+        `<input data-set="non_secret_request_headers" data-list value="${esc((Array.isArray(z.settings.non_secret_request_headers) ? z.settings.non_secret_request_headers : []).join(", "))}" placeholder="x-tenant, x-feature" spellcheck="false" aria-label="不是密钥的请求头"${ro}>`)) +
       card("大文件分片", "", setRow("分片缓存", "达到这个大小的对象按 512 KiB 一片缓存：Range 请求（视频拖动、断点续传）只读涉及的片，缓存按片淘汰，大文件不必整份放进内存；缺了的片只向源站补那几片（源站不支持 Range 时整份重取）。只对声明了长度、未压缩的 200 应答生效，单个对象仍以 32 MiB 为上限。",
         nsel("cache_chunking", chunking, sizes, "分片缓存的起始大小"))) +
       card("Cache Reserve", "", setRow("Cache Reserve", "开启后，节点磁盘缓存淘汰的这个域名的对象不直接删除，而是移进节点的 Cache Reserve 目录（节点用 <code>--cache-reserve-dir</code> 启动才有，可以放在另一块盘上）；以后再有人访问就从那里读出来，放回磁盘和内存缓存，不用回源。只收新鲜期至少 10 小时的对象（和 Cloudflare 一样），按节点设置的总大小、单个对象上限和保留天数（默认 30 天没人访问就删）淘汰。各种清除照样清掉这一层，包括分片缓存的分片。关闭后不再写入也不再读取，已存的对象到期或清除时删除。",
@@ -1136,7 +1154,7 @@ const ZONE = {
     return { sub: "把匹配的请求交给 Worker 脚本处理。脚本本身在账户主页的 Workers 里管理。", acts: '<a class="btn" href="#/workers">管理脚本</a>', body: await ruleSection(z.id, "route") };
   },
   async email(z) {
-    const e = await api("GET", `/zones/${z.id}/email`);
+    const [e, dests] = await Promise.all([api("GET", `/zones/${z.id}/email`), api("GET", "/email/routing/addresses?per_page=200").catch(() => [])]);
     const missing = e.needed_records || [];
     const dns = missing.length
       ? `<div class="note bad" style="margin:14px 20px">邮件要正常收发，DNS 还缺这些记录：<dl class="kv" style="margin-top:8px">${missing.map(r => `<dt>${esc(r.type)}</dt><dd><code>${esc(r.name)}${r.priority ? " 优先级 " + r.priority : ""} → ${esc(r.content)}</code></dd>`).join("")}</dl><div style="margin-top:10px">${btn("emailDns", "添加这些记录", {}, "pri sm")}</div></div>`
@@ -1147,7 +1165,7 @@ const ZONE = {
     return { sub: "这个域名的收件开关与转发规则；由开启了 SMTP 监听的节点收取并按规则转发。", body:
       card("邮件路由", "", setRow("接收邮件", `开启后，发件服务器按 MX 记录把 ${esc(z.name)} 的邮件交给本平台节点，按下面的规则处理。`, sw("email_routing", z.settings.email_routing, "接收邮件")) +
         setRow("DKIM 签名", dkim, btn("dkimEdit", e.has_dkim_private_key ? "更换" : "设置", {}, "sm") + (e.has_dkim_private_key ? btn("dkimDel", "移除", {}, "danger sm") : "")) + dkimRecord + dns) +
-      await ruleSection(z.id, "email") };
+      await ruleSection(z.id, "email") + destCard(dests) };
   },
   async analytics(z) {
     const [a, all] = await Promise.all([api("GET", `/zones/${z.id}/analytics`), api("GET", `/zones/${z.id}/security/events?limit=200`)]);
@@ -1653,7 +1671,7 @@ async function viewWorkers() {
       card(`定时触发器配置 <span class="cnt">${withSettings.length}</span>`, "", table([
         { label: "Worker 脚本", fmt: w => `<b class="mono">${esc(w.id)}</b>` },
         { label: "Cron 表达式 (UTC)", fmt: w => w.crons.length ? chips(w.crons, "blue") : '<span class="hint">未配置</span>' },
-      ], withSettings, w => lk("cronEdit", "配置 Cron", { name: w.id }) + lk("cronRun", "立即触发 (/__scheduled)", { name: w.id }),
+      ], withSettings, w => lk("cronEdit", "配置 Cron", { name: w.id }) + lk("cronRun", "立即触发", { name: w.id }),
       "<b>还没有 Worker 脚本</b>请先创建一个 Worker 脚本。")) };
   }
 
@@ -2130,7 +2148,13 @@ async function render(opts) {
   if (handoff) {
     // the callback left a single-use code that lives a minute in an HttpOnly cookie: trade it for the session
     busy(true);
-    return open("/auth/oauth/handoff", {}).then(r => { busy(false); signIn(r); }, e => {
+    return open("/auth/oauth/handoff", {}).then(r => {
+      busy(false);
+      if (r.token) return signIn(r);
+      // two-step verification is on for this account: asked after OAuth as after a password
+      AUTH = { step: "second", status: AUTH.status, ticket: r.second_step.ticket, methods: r.second_step.methods, backup: false };
+      renderAuth(app);
+    }, e => {
       busy(false);
       told(e.code === 2004 ? oauthText("handoff_expired") : "OAuth 登录失败：" + e.message);
       render();
@@ -2645,6 +2669,14 @@ const A = {
       { dkim_selector: e.dkim_selector || "fucf" },
       v => { if (!v.dkim_selector) throw new Error("请填写选择器"); return api("PATCH", `/zones/${S.zone}/email`, v); });
   },
+  destAdd: () => openForm("添加转发目标地址", [{ k: "email", label: "邮箱", hint: "会收到一封带链接的信，点开后按“Verify”，邮件才会转发过去" }], {},
+    async v => destSent(await api("POST", "/email/routing/addresses", v))),
+  destResend: async d => { destSent(await api("POST", "/email/routing/addresses", { email: d.email })); render(); },
+  destVerify: async d => { await api("PATCH", `/email/routing/addresses/${d.id}`, { verified: true }); toast("已标为已验证"); render(); },
+  destDel: async d => {
+    if (!(await confirmBox(`删除 ${d.email}？`, "之后转发到这个地址的邮件会被退回，直到重新添加并验证。", "删除"))) return;
+    await api("DELETE", `/email/routing/addresses/${d.id}`); toast("已删除"); render();
+  },
   dkimDel: async () => {
     if (!(await confirmBox("移除 DKIM 密钥？", "转发出去的信将不再带这个域名的签名；DNS 里的公钥记录需要另行删除。", "移除"))) return;
     await api("PATCH", `/zones/${S.zone}/email`, { dkim_selector: null }); toast("已移除"); render();
@@ -2708,7 +2740,8 @@ const A = {
   },
   pwChange: () => openForm("修改密码", [
     { k: "current", label: "当前密码", type: "password" }, { k: "new", label: "新密码（至少 8 位）", type: "password", auto: "new-password" }, { k: "again", label: "再输一遍新密码", type: "password", auto: "new-password" },
-  ], {}, async v => { if (v.new !== v.again) throw new Error("两次输入的新密码不一样"); try { await api("POST", "/account/password", { current: v.current, new: v.new }); } catch (e) { throw new Error(PW_TEXT(e.message)); } }),
+    { k: "keep_tokens", label: "保留我的 API 令牌（agent 的授权总会失效）", type: "check" },
+  ], {}, async v => { if (v.new !== v.again) throw new Error("两次输入的新密码不一样"); let r; try { r = await api("POST", "/account/password", { current: v.current, new: v.new, keep_tokens: !!v.keep_tokens }); } catch (e) { throw new Error(PW_TEXT(e.message)); } if (r && r.revoked_tokens) toast(`密码已修改，${r.revoked_tokens} 个令牌已失效`); }),
   tfaOn: async () => {
     const t = await api("POST", "/account/totp/begin");
     openForm("开启两步验证", [
@@ -2870,16 +2903,17 @@ const A = {
       { k: "name", label: "名称", readonly: !!d.name, hint: "小写字母、数字、-、_" },
       { k: "code", label: "代码", type: "textarea", tall: 1 },
       { k: "vars", label: "环境变量 env (JSON)", type: "json" },
+      { k: "secret_vars", label: "其中是密钥的变量（逗号分隔）", type: "list", hint: "这些变量不发给用凭据启动的加速节点，用到它们的脚本在完整节点上运行。没改过时按名字预填（含 SECRET、PASSWORD、TOKEN、KEY 等）" },
       { k: "kv_bindings", label: "KV 绑定 { BINDING: namespace_id } (JSON)", type: "json" },
       { k: "d1_bindings", label: "D1 绑定 { DB: database_id } (JSON)", type: "json" },
       { k: "hyperdrive_bindings", label: "Hyperdrive 绑定 { HYPERDRIVE: config_id } (JSON)", type: "json", hint: "脚本里用 env.HYPERDRIVE.query(sql, params) 查询" },
       { k: "analytics_engine_bindings", label: "Analytics Engine 绑定 { BINDING: dataset } (JSON)", type: "json", hint: "数据集名用小写字母、数字和 _；脚本里用 env.BINDING.writeDataPoint({ blobs, doubles, indexes })" },
       { k: "crons", label: "Cron 表达式（逗号分隔）", type: "list", hint: "例如 */5 * * * *" },
-    ], { name: d.name, code, vars: st.vars || {}, kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, analytics_engine_bindings: st.analytics_engine_bindings || {}, crons: st.crons || [] }, async v => {
+    ], { name: d.name, code, vars: st.vars || {}, secret_vars: st.secret_vars || [], kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, analytics_engine_bindings: st.analytics_engine_bindings || {}, crons: st.crons || [] }, async v => {
       const name = String(v.name || "").trim();
       if (!name) throw new Error("脚本名称不能为空");
       await api("PUT", "/workers/scripts/" + encodeURIComponent(name), v.code, true);
-      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, hyperdrive_bindings: v.hyperdrive_bindings, analytics_engine_bindings: v.analytics_engine_bindings, crons: v.crons });
+      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, secret_vars: (v.secret_vars || []).filter(n => Object.prototype.hasOwnProperty.call(v.vars || {}, n)), kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, hyperdrive_bindings: v.hyperdrive_bindings, analytics_engine_bindings: v.analytics_engine_bindings, crons: v.crons });
     }, true);
   },
   workerDel: d => del("/workers/scripts/" + d.name, "脚本 " + d.name),
@@ -3349,7 +3383,7 @@ async function viewAccess() {
     `<dl class="kv pad">${row("登录主机（team host）", val(e.team_host || s.team_host) + (s.team_host ? "" : ' <span class="hint">（默认：发行方的主机名）</span>'))
       + row("发行方（issuer）", val(s.issuer)) + row("客户端 ID", val(s.client_id))
       + row("客户端密钥", s.has_client_secret ? '<span class="st ok">已设置</span>' : '<span class="st">未设置（公开客户端，只用 PKCE）</span>')
-      + row("scope", val(e.scopes || s.scopes)) + row("回调地址（在身份提供方登记）", e.redirect_uri ? `${val(e.redirect_uri)} <button type="button" class="lk" data-copy="${esc(e.redirect_uri)}">复制</button>` : val(""))}</dl>` +
+      + row("scope", val(e.scopes || s.scopes)) + row("信任它给的邮箱", s.trust_email ? '<span class="st warn">是</span>' : '<span class="st">否（要它说 email_verified）</span>') + row("回调地址（在身份提供方登记）", e.redirect_uri ? `${val(e.redirect_uri)} <button type="button" class="lk" data-copy="${esc(e.redirect_uri)}">复制</button>` : val(""))}</dl>` +
     (C.accessTest ? `<div class="note">${esc(C.accessTest)}</div>` : ""));
   const keys = card(`签名密钥 <span class="cnt">${k.keys.length}</span>`, btn("accessRotate", "轮换密钥", {}, "sm"), table([
     { label: "Key ID", fmt: x => `<span class="mono">${esc(x.kid)}</span>` },
@@ -3370,8 +3404,9 @@ Object.assign(A, {
       { k: "client_secret", label: "客户端密钥", type: "password", auto: "new-password", hint: s.has_client_secret ? "留空则沿用已保存的密钥" : "公开客户端可以不填" },
       { k: "team_host", label: "登录主机（可选）", opt: 1, hint: "回调落在哪个主机名上：要是本机群代理的主机名。留空用发行方的主机名" },
       { k: "scopes", label: "scope（可选）", opt: 1, hint: "空格分隔，必须含 openid；留空为 openid email profile" },
-    ], { issuer: s.issuer, client_id: s.client_id, team_host: s.team_host, scopes: s.scopes }, async v => {
-      const body = { issuer: v.issuer.trim(), client_id: v.client_id.trim(), team_host: (v.team_host || "").trim(), scopes: (v.scopes || "").trim() };
+      { k: "trust_email", label: "信任它给的邮箱", type: "check", hint: "身份提供方没说 email_verified 时，也把它给的邮箱当成已验证，按邮箱写的规则才能匹配。只对确实核实过用户邮箱的提供方打开" },
+    ], { issuer: s.issuer, client_id: s.client_id, team_host: s.team_host, scopes: s.scopes, trust_email: !!s.trust_email }, async v => {
+      const body = { issuer: v.issuer.trim(), client_id: v.client_id.trim(), team_host: (v.team_host || "").trim(), scopes: (v.scopes || "").trim(), trust_email: !!v.trust_email };
       if (v.client_secret) body.client_secret = v.client_secret;
       C.accessTest = "";
       await api("PATCH", "/access/settings", body);

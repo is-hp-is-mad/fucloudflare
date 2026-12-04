@@ -28,6 +28,11 @@ const KDF_ROUNDS: u32 = 600_000;
 #[cfg(test)]
 const KDF_ROUNDS: u32 = 1_000;
 const SESSION_DAYS: i64 = 30;
+/// A session nobody used for this long ends, however long it had left.
+pub const SESSION_IDLE_SECS: i64 = 7 * 86400;
+/// How often a session in use tells the other nodes it is (its last use
+/// travels with replication, so an idle check anywhere sees it).
+const SESSION_SEEN_SYNC_SECS: i64 = 3600;
 const SESSION_PREFIX: &str = "fucf_s_";
 /// Wrong passwords in a row before an account is locked for a while.
 const FREE_ATTEMPTS: u32 = 5;
@@ -43,6 +48,16 @@ const AUDIT_KEPT: usize = 300;
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// The time now, in unix seconds.
+pub fn unix_now() -> i64 {
+    now()
+}
+
+/// SHA-256 of `bytes`, in hex.
+pub fn digest_hex(bytes: &[u8]) -> String {
+    hex(&sha256(bytes))
 }
 
 fn random(len: usize) -> Vec<u8> {
@@ -70,6 +85,15 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     #[cfg(unix)]
     std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     file.write_all(bytes)
+}
+
+/// Make `dir` (and its parents) and keep it to its owner: the stores keep
+/// tenants' data in it, which nobody else on the machine reads.
+pub fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
 }
 
 // ------------------------------------------------------------ passwords ----
@@ -479,6 +503,11 @@ struct ApiToken {
     modified_on: String,
     #[serde(default)]
     last_used: i64,
+    /// Set for an agent's grant (crate::mcp_auth): who asked for it, as the
+    /// agent named itself and where it was sent back to. Such a token is
+    /// taken only by the MCP endpoint and the API requests its tools make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
     sync: SyncMeta,
 }
@@ -489,7 +518,7 @@ impl ApiToken {
             "id": self.id, "name": self.name, "status": self.status, "issued_on": self.issued_on,
             "modified_on": self.modified_on, "not_before": self.not_before, "expires_on": self.expires_on,
             "last_used_on": (self.last_used > 0).then(|| crate::store::rfc3339(self.last_used)),
-            "policies": self.policies, "condition": self.condition,
+            "policies": self.policies, "condition": self.condition, "agent": self.agent,
         })
     }
 }
@@ -564,6 +593,11 @@ pub struct OAuthConfig {
     pub auto_provision: bool,
     pub default_role: Role,
     pub redirect_base_url: String,
+    /// Take the issuer's `email` as verified even when it does not say
+    /// `email_verified: true` (off by default: only for an issuer that does
+    /// check its users' addresses). Left out while off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trust_email: bool,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
     pub sync: SyncMeta,
 }
@@ -637,9 +671,42 @@ pub enum Via {
     Token,
     /// A user's Global API Key.
     ApiKey,
+    /// An agent's grant (crate::mcp_auth): what its owner may do, through MCP only.
+    Agent,
+    /// An accelerate node's credential (crate::fleetkey): its own sync, as
+    /// the node it names, and nothing else (see [`Principal::accelerate_node`]).
+    Accelerate,
 }
 
 impl Principal {
+    /// Whether what this may do is narrowed by a token's policies: an API
+    /// token, or an agent's grant that its owner gave policies to.
+    pub fn scoped(&self) -> bool {
+        match self.via {
+            Via::Token => true,
+            Via::Agent => self.grant.as_ref().is_some_and(|g| !g.policies.is_empty()),
+            _ => false,
+        }
+    }
+
+    /// The accelerate node `node`, by its credential.
+    pub fn accelerate(node: String) -> Principal {
+        Principal {
+            user_id: None,
+            email: format!("accelerate:{node}"),
+            role: Role::Admin,
+            session_id: None,
+            must_change_password: false,
+            via: Via::Accelerate,
+            grant: None,
+        }
+    }
+
+    /// The node an accelerate credential binds this caller to.
+    pub fn accelerate_node(&self) -> Option<&str> {
+        (self.via == Via::Accelerate).then(|| self.email.strip_prefix("accelerate:")).flatten()
+    }
+
     /// The API token: the fleet's own tooling.
     pub fn system() -> Principal {
         Principal {
@@ -1221,6 +1288,15 @@ impl Accounts {
                     (user.password, user.must_change_password, user.failed, user.locked_until) = (hash, true, 0, 0);
                     changes.push("password reset".into());
                 }
+            }
+            if reset_password {
+                let revoked = Self::revoke_tokens(&mut data, &self.clock, &node, id, false);
+                if revoked > 0 {
+                    changes.push(format!("{revoked} API token(s) revoked"));
+                }
+            }
+            {
+                let user = &mut data.users[idx];
                 if reset_two_factor {
                     (user.totp, user.backup_codes) = (None, Vec::new());
                     removed_passkeys = user.passkeys.drain(..).map(|p| p.id).collect();
@@ -1439,6 +1515,13 @@ impl Accounts {
                 .iter()
                 .position(|u| u.id == user_id && !u.disabled && u.two_factor())
                 .ok_or_else(AuthError::expired)?;
+            // a locked account takes no codes, not even on tickets fetched
+            // before it was locked: each ticket has wrong guesses of its own,
+            // so tickets gathered beforehand would otherwise go on guessing
+            let locked_until = data.users[idx].locked_until;
+            if locked_until > now() {
+                return Err(AuthError::locked(locked_until - now()));
+            }
             let passed: Result<&str, AuthError> = match proof {
                 Proof::Totp(code) => {
                     let totp = data.users[idx].totp.as_mut().expect("two-step verification is on");
@@ -1545,14 +1628,22 @@ impl Accounts {
             return None;
         }
         let digest = hex(&sha256(token.as_bytes()));
+        let node = self.sync_node();
+        let writable = !self.read_only.load(Ordering::Relaxed);
         let (principal, stale) = {
             let mut data = self.data.lock().unwrap();
             let at = now();
-            let session = data.sessions.iter_mut().find(|s| s.expires > at && ct_eq(s.digest.as_bytes(), digest.as_bytes()))?;
-            let stale = at - session.last_seen > 300;
+            let pos = data.sessions.iter().position(|s| s.expires > at && at - s.last_seen <= SESSION_IDLE_SECS && ct_eq(s.digest.as_bytes(), digest.as_bytes()))?;
+            let since = at - data.sessions[pos].last_seen;
+            let stale = since > 300;
             if stale {
-                session.last_seen = at;
+                data.sessions[pos].last_seen = at;
+                if writable && since >= SESSION_SEEN_SYNC_SECS {
+                    let t = stamp_acc(&mut data, &self.clock, &node, false);
+                    data.sessions[pos].sync = t;
+                }
             }
+            let session = &data.sessions[pos];
             let (user_id, session_id) = (session.user_id.clone(), session.id.clone());
             let user = data.users.iter().find(|u| u.id == user_id && !u.disabled)?;
             let principal = Principal {
@@ -1602,7 +1693,7 @@ impl Accounts {
         view["sessions"] = data
             .sessions
             .iter()
-            .filter(|s| s.user_id == user_id && s.expires > now())
+            .filter(|s| s.user_id == user_id && s.expires > now() && now() - s.last_seen <= SESSION_IDLE_SECS)
             .map(|s| {
                 json!({
                     "id": s.id, "current": Some(s.id.as_str()) == session_id, "ip": s.ip, "agent": s.agent, "method": s.method,
@@ -1636,8 +1727,23 @@ impl Accounts {
         actor.user_id.as_deref().ok_or_else(|| AuthError::invalid("the API token is not a user: sign in to the panel for this"))
     }
 
-    /// Change one's own password. Every other session of the user ends.
-    pub fn change_password(&self, actor: &Principal, current: &str, new: &str, client: &Client) -> Result<(), AuthError> {
+    /// Take away a user's API tokens: all of them, or (with `keep_plain`)
+    /// only the grants given to agents. Returns how many went.
+    fn revoke_tokens(data: &mut Data, clock: &HlcClock, node: &str, user_id: &str, keep_plain: bool) -> usize {
+        let gone: Vec<String> = data.tokens.iter().filter(|t| t.user_id == user_id && (!keep_plain || t.agent.is_some())).map(|t| t.id.clone()).collect();
+        data.tokens.retain(|t| !gone.contains(&t.id));
+        for tid in &gone {
+            let t = stamp_acc(data, clock, node, true);
+            data.deleted_tokens.insert(tid.clone(), t);
+        }
+        gone.len()
+    }
+
+    /// Change one's own password. Every other session of the user ends, and
+    /// so do the user's API tokens and agents' grants, since whoever knew the
+    /// old password may have made some; `keep_tokens` keeps the API tokens
+    /// (never the agents' grants). Returns how many tokens went.
+    pub fn change_password(&self, actor: &Principal, current: &str, new: &str, keep_tokens: bool, client: &Client) -> Result<usize, AuthError> {
         let user_id = Self::own_id(actor)?;
         check_password(new, &actor.email)?;
         if current == new {
@@ -1658,8 +1764,10 @@ impl Accounts {
                 let t = stamp_acc(data, clock, node, true);
                 data.deleted_sessions.insert(sid, t);
             }
-            Self::record(data, clock, node, &actor.email, "password.change", "", &client.ip);
-            Ok(())
+            let revoked = Self::revoke_tokens(data, clock, node, user_id, keep_tokens);
+            let note = if revoked > 0 { format!("{revoked} API token(s) revoked") } else { String::new() };
+            Self::record(data, clock, node, &actor.email, "password.change", note, &client.ip);
+            Ok(revoked)
         })
     }
 
@@ -2044,7 +2152,13 @@ impl Accounts {
     /// Open the panel session an [`Accounts::oauth_handoff`] code stands
     /// for. A code works once (its id joins the replicated spent list, as a
     /// second-step ticket's does) and only for [`OAUTH_HANDOFF_SECS`].
-    pub fn oauth_redeem(&self, code: &str, client: &Client) -> Result<(String, Value), AuthError> {
+    ///
+    /// A user who turned on two-step verification here is asked for it
+    /// after OAuth as after a password ([`Login::SecondStep`]): the
+    /// provider vouches for an address, which is not this user's second
+    /// factor, and a provider that lets anybody claim an address would
+    /// otherwise open the account without it.
+    pub fn oauth_redeem(&self, code: &str, client: &Client) -> Result<Login, AuthError> {
         self.check_writable()?;
         let Some(claims) = self.verify_pending(code.trim(), OAUTH_HANDOFF_KIND) else { return Err(AuthError::expired()) };
         let Some(user_id) = claims.uid.clone() else { return Err(AuthError::expired()) };
@@ -2062,12 +2176,23 @@ impl Accounts {
             let res = match data.users.iter().find(|u| u.id == user_id) {
                 None => Err(AuthError::expired()),
                 Some(u) if u.disabled => Err(AuthError::disabled()),
-                Some(_) => Ok(Self::open_session(&mut data, &self.clock, &node, &user_id, "oauth", client)),
+                Some(u) if u.locked_until > now() => Err(AuthError::locked(u.locked_until - now())),
+                Some(u) if u.two_factor() => {
+                    let mut methods = vec!["totp", "backup_code"];
+                    if !u.passkeys.is_empty() {
+                        methods.push("passkey");
+                    }
+                    Ok(Err(methods))
+                }
+                Some(_) => Ok(Ok(Self::open_session(&mut data, &self.clock, &node, &user_id, "oauth", client))),
             };
             (res, data.clone())
         };
         self.commit_snapshot(snap);
-        res
+        match res? {
+            Ok((token, view)) => Ok(Login::Session(token, view)),
+            Err(methods) => Ok(Login::SecondStep { ticket: self.hold_pending('t', Some(&user_id)), methods }),
+        }
     }
 
     // ------------------------------------------------------- API tokens ----
@@ -2101,7 +2226,9 @@ impl Accounts {
                 role: user.role,
                 session_id: None,
                 must_change_password: false,
-                via: Via::Token,
+                via: if t.agent.is_some() { Via::Agent } else { Via::Token },
+                // an agent's grant does what its owner may, through MCP only (crate::api::auth)
+                // (an agent's grant with no policies does what its owner may, through MCP only: crate::api::auth)
                 grant: Some(Arc::new(crate::tokens::Grant { token_id: t.id.clone(), policies: t.policies.clone() })),
             };
             let stale = at - t.last_used > 300;
@@ -2162,6 +2289,7 @@ impl Accounts {
             not_before,
             expires_on,
             issued_on: base.map(|b| b.issued_on.clone()).unwrap_or_else(|| at.clone()),
+            agent: base.and_then(|b| b.agent.clone()),
             modified_on: at,
             last_used: base.map(|b| b.last_used).unwrap_or(0),
             sync: SyncMeta::default(),
@@ -2193,6 +2321,110 @@ impl Accounts {
         Ok((view, value))
     }
 
+    /// An agent's grant for `user_id` (crate::mcp_auth), after they signed in
+    /// afresh and allowed it: what they may do, for `days`, through MCP only.
+    /// The value is shown this once.
+    pub fn create_agent_token(&self, user_id: &str, agent: &str, days: i64, client: &Client) -> Result<(Value, String), AuthError> {
+        self.check_writable()?;
+        let name: String = format!("Agent: {agent}").chars().take(120).collect();
+        let expires = chrono::Utc::now() + chrono::Duration::days(days);
+        let value = b64(&random(30));
+        let at = crate::store::now();
+        let mut token = ApiToken {
+            id: hex(&random(16)),
+            digest: hex(&sha256(value.as_bytes())),
+            user_id: user_id.to_string(),
+            name,
+            status: "active".into(),
+            policies: vec![],
+            condition: Default::default(),
+            not_before: None,
+            expires_on: Some(expires.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+            issued_on: at.clone(),
+            modified_on: at,
+            last_used: 0,
+            agent: Some(agent.chars().take(200).collect()),
+            sync: SyncMeta::default(),
+        };
+        let node = self.sync_node();
+        let (view, snap) = {
+            let mut data = self.data.lock().unwrap();
+            let Some(email) = data.users.iter().find(|u| u.id == user_id && !u.disabled).map(|u| u.email.clone()) else {
+                return Err(AuthError::disabled());
+            };
+            if data.tokens.iter().filter(|t| t.user_id == user_id).count() >= TOKENS_PER_USER {
+                return Err(AuthError::conflict("too many API tokens: delete some first"));
+            }
+            token.sync = stamp_acc(&mut data, &self.clock, &node, false);
+            data.deleted_tokens.remove(&token.id);
+            let view = token.view();
+            Self::record(&mut data, &self.clock, &node, &email, "agent.grant", token.name.clone(), &client.ip);
+            data.tokens.push(token);
+            (view, data.clone())
+        };
+        self.commit_snapshot(snap);
+        Ok((view, value))
+    }
+
+    /// Make the session `session_id` look `secs` older (tests of freshness).
+    #[cfg(test)]
+    pub fn age_session(&self, session_id: &str, secs: i64) {
+        if let Some(s) = self.data.lock().unwrap().sessions.iter_mut().find(|s| s.id == session_id) {
+            s.created -= secs;
+        }
+    }
+
+    /// When the session `session_id` was opened (unix seconds).
+    pub fn session_opened(&self, session_id: &str) -> Option<i64> {
+        self.data.lock().unwrap().sessions.iter().find(|s| s.id == session_id).map(|s| s.created)
+    }
+
+    /// Seal `claims` for an agent's sign-in (crate::mcp_auth): a client
+    /// registration (`kind` 'r', kept) or a code (`kind` 'c', good once).
+    /// Signed with a key of the fleet's own, so any node can read it.
+    pub fn seal_agent(&self, kind: char, claims: &Value, ttl: i64) -> String {
+        let secret = self.cluster_secret_bytes();
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &sha256(&[b"fucf-agent-v1:".as_slice(), &secret].concat()));
+        let body = json!({ "k": kind.to_string(), "jti": b64(&random(16)), "exp": now() + ttl, "c": claims });
+        let payload = b64(&serde_json::to_vec(&body).unwrap_or_default());
+        let tag = ring::hmac::sign(&key, format!("{kind}.{payload}").as_bytes());
+        format!("fucf_{kind}1.{payload}.{}", b64(tag.as_ref()))
+    }
+
+    /// The claims of a sealed value of `kind`, if it is ours and not expired;
+    /// a code ('c') is spent by reading it (the spent list replicates).
+    pub fn open_agent(&self, kind: char, sealed: &str) -> Option<Value> {
+        let rest = sealed.trim().strip_prefix(&format!("fucf_{kind}1."))?;
+        let (payload, sig) = rest.split_once('.')?;
+        let secret = self.cluster_secret_bytes();
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &sha256(&[b"fucf-agent-v1:".as_slice(), &secret].concat()));
+        ring::hmac::verify(&key, format!("{kind}.{payload}").as_bytes(), &unb64(sig)?).ok()?;
+        let body: Value = serde_json::from_slice(&unb64(payload)?).ok()?;
+        let (exp, jti) = (body["exp"].as_i64()?, body["jti"].as_str()?.to_string());
+        if body["k"].as_str() != Some(&kind.to_string()) || exp <= now() {
+            return None;
+        }
+        if kind == 'c' {
+            if self.check_writable().is_err() {
+                return None;
+            }
+            let snap = {
+                let mut data = self.data.lock().unwrap();
+                gc_account_state(&mut data, now(), unix_ms());
+                if data.spent_jti.contains_key(&jti) {
+                    return None;
+                }
+                data.local_rev = data.local_rev.saturating_add(1);
+                let rev = data.local_rev;
+                data.spent_jti.insert(jti.clone(), exp);
+                data.spent_jti_rev.insert(jti, rev);
+                data.clone()
+            };
+            self.commit_snapshot(snap);
+        }
+        Some(body["c"].clone())
+    }
+
     fn change_token<T>(&self, actor: &Principal, id: &str, what: &str, change: impl FnOnce(&mut ApiToken) -> Result<T, AuthError>, client: &Client) -> Result<T, AuthError> {
         self.check_writable()?;
         let node = self.sync_node();
@@ -2220,6 +2452,26 @@ impl Accounts {
             id,
             "token.update",
             |t| {
+                // an agent's grant (crate::mcp_auth) may be narrowed by policies, renamed or
+                // paused, but keeps its end: a longer one is asked for by signing in again
+                if t.agent.is_some() {
+                    let mut policies = spec.policies.clone().unwrap_or_else(|| t.policies.clone());
+                    let condition = spec.condition.clone().unwrap_or_else(|| t.condition.clone());
+                    if !policies.is_empty() {
+                        crate::tokens::validate(&mut policies, &condition).map_err(AuthError::invalid)?;
+                    }
+                    let name = spec.name.map(|n| n.trim().to_string()).unwrap_or_else(|| t.name.clone());
+                    if name.is_empty() || name.chars().count() > 120 {
+                        return Err(AuthError::invalid("a token needs a name (at most 120 characters)"));
+                    }
+                    let status = spec.status.unwrap_or_else(|| t.status.clone());
+                    if status != "active" && status != "disabled" {
+                        return Err(AuthError::invalid("status must be active or disabled"));
+                    }
+                    (t.name, t.status, t.policies, t.condition) = (name, status, policies, condition);
+                    t.modified_on = crate::store::now();
+                    return Ok(t.view());
+                }
                 *t = Self::token_fields(spec, Some(&*t))?;
                 Ok(t.view())
             },
@@ -2236,6 +2488,10 @@ impl Accounts {
             id,
             "token.roll",
             |t| {
+                // an agent's grant is given only by its owner signing in afresh (crate::mcp_auth)
+                if t.agent.is_some() {
+                    return Err(AuthError::conflict("an agent's grant is not rolled: the agent asks for a new one by signing in again"));
+                }
                 t.digest = digest;
                 t.modified_on = crate::store::now();
                 Ok(())
@@ -2321,6 +2577,18 @@ impl SyncProvider for Accounts {
 
     fn epoch(&self) -> String {
         self.data.lock().unwrap().epoch.clone()
+    }
+
+    /// Not the cluster secret: it seals sign-in tickets and OAuth hand-off
+    /// codes, so whoever held a backup could mint a session for any user,
+    /// with no password or second step. A restored fleet keeps its own (or
+    /// makes one).
+    fn export_for_backup(&self) -> Result<DomainDelta, String> {
+        let mut delta = self.export_since(0, None)?;
+        if let Value::Object(o) = &mut delta.payload {
+            o.remove("cluster_secret");
+        }
+        Ok(delta)
     }
 
     fn export_since(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
@@ -2767,6 +3035,36 @@ mod tests {
     }
 
     #[test]
+    fn a_new_password_ends_the_tokens_whoever_knew_the_old_one_may_have_made() {
+        let a = accounts();
+        let (first, _) = a.create_user("owner@example.com", Role::Admin, Some("a good password"), "owner@example.com", &client()).unwrap();
+        let (editor, _) = a.create_user("editor@example.com", Role::Editor, Some("editor password"), "owner@example.com", &client()).unwrap();
+        let owner = principal(&a, &sign_in(&a, "owner@example.com", "a good password"));
+        let ed = principal(&a, &sign_in(&a, "editor@example.com", "editor password"));
+        let spec = || -> TokenSpec {
+            serde_json::from_value(json!({ "name": "certbot", "policies": [{ "effect": "allow", "resources": { "com.cloudflare.api.account.zone.*": "*" }, "permission_groups": [{ "id": "4755a26eedb94da69e1066d98aa820be" }] }] })).unwrap()
+        };
+        let works = |v: &str| a.token(v, None).is_some_and(|r| r.is_ok());
+        let editor_id = editor["id"].as_str().unwrap();
+        let (_, plain) = a.create_token(&ed, spec(), &client()).unwrap();
+        let (_, agent) = a.create_agent_token(editor_id, "claude", 90, &client()).unwrap();
+        let (_, owners) = a.create_token(&owner, spec(), &client()).unwrap();
+        // asked to keep the API tokens: the agents' grants still go
+        assert_eq!(a.change_password(&ed, "editor password", "second password", true, &client()).unwrap(), 1);
+        assert!(works(&plain) && !works(&agent));
+        // by default every token of the user goes, and nobody else's
+        let (_, agent) = a.create_agent_token(editor_id, "claude", 90, &client()).unwrap();
+        assert_eq!(a.change_password(&ed, "second password", "third password", false, &client()).unwrap(), 2);
+        assert!(!works(&plain) && !works(&agent) && works(&owners));
+        assert!(a.tokens(&ed).is_empty());
+        // an administrator's reset of the password ends them too
+        let (_, plain) = a.create_token(&ed, spec(), &client()).unwrap();
+        a.update_user(editor_id, None, None, true, false, &owner, &client()).unwrap();
+        assert!(!works(&plain) && works(&owners));
+        assert!(first["id"].is_string());
+    }
+
+    #[test]
     fn api_tokens_sync_roll_expire_and_the_global_key() {
         let a = accounts();
         a.set_sync_identity(Arc::new(HlcClock::default()), "au".into());
@@ -2912,10 +3210,10 @@ mod tests {
         assert!(editor["must_change_password"] == true && generated.len() == 20);
         let editor_token = sign_in(&accounts, "editor@example.com", &generated);
         let editor_user = principal(&accounts, &editor_token);
-        assert_eq!(accounts.change_password(&editor_user, "wrong", "another password", &client()).unwrap_err().code, 2014);
-        assert!(accounts.change_password(&editor_user, &generated, "short", &client()).is_err());
+        assert_eq!(accounts.change_password(&editor_user, "wrong", "another password", false, &client()).unwrap_err().code, 2014);
+        assert!(accounts.change_password(&editor_user, &generated, "short", false, &client()).is_err());
         let second_session = sign_in(&accounts, "editor@example.com", &generated);
-        accounts.change_password(&editor_user, &generated, "another password", &client()).unwrap();
+        accounts.change_password(&editor_user, &generated, "another password", false, &client()).unwrap();
         assert!(accounts.session(&editor_token).is_some() && accounts.session(&second_session).is_none(), "the other sessions end");
         assert!(accounts.login("editor@example.com", &generated, &client()).is_err());
         let me = accounts.me(editor_user.user_id.as_deref().unwrap(), editor_user.session_id.as_deref()).unwrap();
@@ -3176,6 +3474,32 @@ mod tests {
     }
 
     #[test]
+    fn tickets_fetched_before_the_lock_take_no_more_codes() {
+        let accounts = accounts();
+        accounts.create_user("owner@example.com", Role::Admin, Some("a good password"), "owner@example.com", &client()).unwrap();
+        let owner = principal(&accounts, &sign_in(&accounts, "owner@example.com", "a good password"));
+        let (secret, _) = accounts.totp_begin(&owner).unwrap();
+        let secret = unbase32(&secret).unwrap();
+        accounts.totp_enable(&owner, &totp_code(&secret, (now() / 30) as u64), &client()).unwrap();
+        // the right password, asked for many times before any wrong code, locks nothing
+        let tickets: Vec<String> = (0..FREE_ATTEMPTS + 2)
+            .map(|_| {
+                let Login::SecondStep { ticket, .. } = accounts.login("owner@example.com", "a good password", &client()).unwrap() else { panic!() };
+                ticket
+            })
+            .collect();
+        for ticket in &tickets[..FREE_ATTEMPTS as usize] {
+            accounts.second_step(ticket, Proof::Totp("000000".into()), &client()).unwrap_err();
+        }
+        // locked now: the tickets kept back take no guesses, not even the right code
+        let spare = &tickets[FREE_ATTEMPTS as usize];
+        assert_eq!(accounts.second_step(spare, Proof::Totp("111111".into()), &client()).unwrap_err().code, 2002);
+        let right = totp_code(&secret, (now() / 30) as u64 + 1);
+        assert_eq!(accounts.second_step(&tickets[FREE_ATTEMPTS as usize + 1], Proof::Totp(right), &client()).unwrap_err().code, 2002);
+        std::fs::remove_file(accounts.path.as_ref().unwrap()).ok();
+    }
+
+    #[test]
     fn accounts_sync_users_passkeys_sessions_audit() {
         const ORIGIN: &str = "https://panel.example.net";
         let a = accounts();
@@ -3279,6 +3603,27 @@ mod tests {
         std::fs::remove_file(b.path.as_ref().unwrap()).ok();
     }
 
+    #[test]
+    fn a_session_left_unused_for_a_week_ends_and_one_in_use_says_so_to_the_other_nodes() {
+        let a = accounts();
+        a.create_user("owner@example.com", Role::Admin, Some("a good password"), "owner@example.com", &client()).unwrap();
+        let tok = sign_in(&a, "owner@example.com", "a good password");
+        let rev = |a: &Accounts| a.data.lock().unwrap().sessions[0].sync.local_rev;
+        // used a few minutes ago: nothing to tell
+        a.data.lock().unwrap().sessions[0].last_seen = now() - 400;
+        let before = rev(&a);
+        assert!(a.session(&tok).is_some());
+        assert_eq!(rev(&a), before);
+        // used two hours ago: the new last use goes out with replication
+        a.data.lock().unwrap().sessions[0].last_seen = now() - 7200;
+        assert!(a.session(&tok).is_some());
+        assert!(rev(&a) > before);
+        // a week and a bit without use: over, though it had weeks left
+        a.data.lock().unwrap().sessions[0].last_seen = now() - SESSION_IDLE_SECS - 60;
+        assert!(a.session(&tok).is_none());
+        assert!(a.data.lock().unwrap().sessions[0].expires > now());
+    }
+
     #[tokio::test]
     async fn coalesced_session_persistence_nonblocking() {
         let acc = Arc::new(accounts());
@@ -3344,7 +3689,7 @@ mod tests {
         let code = a.oauth_handoff("SSO@Example.com", &client()).unwrap();
         assert!(code.starts_with(PENDING_PREFIX) && !code.contains(SESSION_PREFIX));
         assert!(a.session(&code).is_none(), "the code is not a session");
-        let (token, user) = a.oauth_redeem(&code, &client()).unwrap();
+        let Login::Session(token, user) = a.oauth_redeem(&code, &client()).unwrap() else { panic!("no second step is on") };
         assert_eq!(user["email"], "sso@example.com");
         assert_eq!(a.session(&token).unwrap().role, Role::Viewer);
         assert_eq!(a.oauth_redeem(&code, &client()).unwrap_err().code, 2004, "a code is for one sign-in");
@@ -3397,6 +3742,25 @@ mod tests {
         assert_eq!(a.oauth_redeem(&code, &client()).unwrap_err().code, 2005);
         assert_eq!(a.oauth_handoff("member@example.com", &client()).unwrap_err().code, 2005);
         assert_eq!(a.oauth_handoff("not an address", &client()).unwrap_err().code, 2011);
+        std::fs::remove_file(a.path.as_ref().unwrap()).ok();
+    }
+
+    #[test]
+    fn oauth_asks_for_the_second_step_of_a_user_who_turned_it_on() {
+        let a = accounts();
+        sso_on(&a, false);
+        a.create_user("owner@example.com", Role::Admin, Some("a good password"), "owner@example.com", &client()).unwrap();
+        let owner = principal(&a, &sign_in(&a, "owner@example.com", "a good password"));
+        let (secret, _) = a.totp_begin(&owner).unwrap();
+        let secret = unbase32(&secret).unwrap();
+        a.totp_enable(&owner, &totp_code(&secret, (now() / 30) as u64), &client()).unwrap();
+        // the provider vouches for the address: that opens no session by itself
+        let code = a.oauth_handoff("owner@example.com", &client()).unwrap();
+        let Login::SecondStep { ticket, methods } = a.oauth_redeem(&code, &client()).unwrap() else { panic!("a session without the second step") };
+        assert!(methods.contains(&"totp"));
+        assert_eq!(a.oauth_redeem(&code, &client()).unwrap_err().code, 2004, "the code is spent all the same");
+        let (token, _) = a.second_step(&ticket, Proof::Totp(totp_code(&secret, (now() / 30) as u64 + 1)), &client()).unwrap();
+        assert!(a.session(&token).is_some());
         std::fs::remove_file(a.path.as_ref().unwrap()).ok();
     }
 }

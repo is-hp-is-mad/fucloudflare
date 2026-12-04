@@ -24,6 +24,10 @@ const DEFAULT_LIST_LIMIT: usize = 1000;
 pub struct KvNamespace {
     pub id: String,
     pub title: String,
+    /// Whose namespace it is (crate::tenancy::Reach): `None`, the
+    /// administrators'. Left out while `None`, so older nodes read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(default)]
     pub created_on: String,
     #[serde(default)]
@@ -39,9 +43,18 @@ pub struct KvEntryMeta {
     pub expiration: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// Bytes of the value, for the quotas of users' namespaces
+    /// (crate::workers::quota); entries from before it was kept have none,
+    /// and their blob is measured instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
     pub sync: SyncMeta,
 }
+
+/// The limits in effect, which the store asks for when a user's namespace
+/// is made or written (set once by whoever opens the store).
+type LimitsSource = Box<dyn Fn() -> crate::workers::quota::WorkerLimits + Send + Sync>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -83,6 +96,8 @@ pub struct KvStore {
     write_lock: Mutex<()>,
     /// In-memory blob fallback for `open_ephemeral` (`--role accelerate`).
     mem_blobs: Mutex<HashMap<(String, String), Bytes>>,
+    /// Where the quotas of users' namespaces come from; none: no quotas.
+    limits: std::sync::OnceLock<LimitsSource>,
 }
 
 fn now_iso() -> String {
@@ -125,7 +140,7 @@ fn validate_key(key: &str) -> Result<(), String> {
 
 impl KvStore {
     pub fn open(dir: PathBuf, clock: Arc<HlcClock>, sync_node: String) -> anyhow::Result<Arc<Self>> {
-        std::fs::create_dir_all(&dir)?;
+        crate::auth::private_dir(&dir)?;
         let idx_path = dir.join("index.json");
         let mut idx: KvIndex = match std::fs::read(&idx_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -144,6 +159,7 @@ impl KvStore {
             index: Mutex::new(idx),
             write_lock: Mutex::new(()),
             mem_blobs: Mutex::new(HashMap::new()),
+            limits: std::sync::OnceLock::new(),
         }))
     }
 
@@ -158,7 +174,51 @@ impl KvStore {
             index: Mutex::new(idx),
             write_lock: Mutex::new(()),
             mem_blobs: Mutex::new(HashMap::new()),
+            limits: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Hold users' namespaces to the quotas `limits` gives
+    /// (crate::workers::quota), asked for at each write.
+    pub fn set_limits(&self, limits: impl Fn() -> crate::workers::quota::WorkerLimits + Send + Sync + 'static) {
+        let _ = self.limits.set(Box::new(limits));
+    }
+
+    /// Bytes of an entry's value: as kept, or measured.
+    fn entry_size(&self, ns_id: &str, e: &KvEntryMeta) -> u64 {
+        if let Some(n) = e.size {
+            return n;
+        }
+        match &self.dir {
+            Some(dir) => std::fs::metadata(dir.join("blobs").join(ns_id).join(key_blob_name(&e.key))).map_or(0, |m| m.len()),
+            None => self.mem_blobs.lock().unwrap().get(&(ns_id.to_string(), e.key.clone())).map_or(0, |b| b.len() as u64),
+        }
+    }
+
+    /// What the account `owner` keeps: namespaces, keys that have not
+    /// expired, and the bytes of their values; `skip` (a namespace and a
+    /// key) is left out, as a put is about to replace it.
+    fn usage_in(&self, idx: &KvIndex, owner: Option<&str>, skip: Option<(&str, &str)>) -> (u64, u64, u64) {
+        let now = now_secs();
+        let mut out = (0, 0, 0);
+        for ns in idx.namespaces.values().filter(|n| n.owner.as_deref() == owner) {
+            out.0 += 1;
+            for e in idx.entries.get(&ns.id).into_iter().flat_map(|m| m.values()) {
+                if e.expiration.is_some_and(|exp| exp <= now) || skip == Some((ns.id.as_str(), e.key.as_str())) {
+                    continue;
+                }
+                out.1 += 1;
+                out.2 += self.entry_size(&ns.id, e);
+            }
+        }
+        out
+    }
+
+    /// What the account `owner` keeps: `{namespaces, keys, bytes}`.
+    pub fn usage(&self, owner: Option<&str>) -> Value {
+        let idx = self.index.lock().unwrap();
+        let (namespaces, keys, bytes) = self.usage_in(&idx, owner, None);
+        json!({ "namespaces": namespaces, "keys": keys, "bytes": bytes })
     }
 
     fn save_index_snapshot(&self, idx: &KvIndex) -> Result<(), String> {
@@ -233,6 +293,13 @@ impl KvStore {
     }
 
     pub fn create_namespace(&self, title: &str) -> Result<KvNamespace, String> {
+        self.create_namespace_for(title, None)
+    }
+
+    /// Make a namespace of the account `owner` (`None`: the
+    /// administrators'); a user's account stays within its quota of
+    /// namespaces. Titles are unique within an account.
+    pub fn create_namespace_for(&self, title: &str, owner: Option<String>) -> Result<KvNamespace, String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("read-only accelerate node".into());
         }
@@ -242,14 +309,19 @@ impl KvStore {
         }
         let _w = self.write_lock.lock().unwrap();
         let mut idx = self.index.lock().unwrap().clone();
-        if idx.namespaces.values().any(|n| n.title == title) {
+        if idx.namespaces.values().any(|n| n.title == title && n.owner == owner) {
             return Err(format!("KV namespace '{title}' already exists"));
+        }
+        if let (Some(_), Some(limits)) = (&owner, self.limits.get()) {
+            let max = limits().kv_namespaces;
+            crate::workers::quota::Quota::KvNamespaces.within(self.usage_in(&idx, owner.as_deref(), None).0 + 1, max)?;
         }
         let ts = now_iso();
         let sync = self.stamp(&mut idx, false);
         let ns = KvNamespace {
             id: new_id(),
             title: title.to_string(),
+            owner,
             created_on: ts.clone(),
             modified_on: ts,
             sync,
@@ -271,10 +343,10 @@ impl KvStore {
         }
         let _w = self.write_lock.lock().unwrap();
         let mut idx = self.index.lock().unwrap().clone();
-        if !idx.namespaces.contains_key(id) {
+        let Some(owner) = idx.namespaces.get(id).map(|n| n.owner.clone()) else {
             return Err("namespace not found".into());
-        }
-        if idx.namespaces.values().any(|n| n.id != id && n.title == title) {
+        };
+        if idx.namespaces.values().any(|n| n.id != id && n.title == title && n.owner == owner) {
             return Err(format!("KV namespace '{title}' already exists"));
         }
         let sync = self.stamp(&mut idx, false);
@@ -374,8 +446,15 @@ impl KvStore {
         let _w = self.write_lock.lock().unwrap();
         {
             let idx = self.index.lock().unwrap();
-            if !idx.namespaces.contains_key(ns_id) {
+            let Some(ns) = idx.namespaces.get(ns_id) else {
                 return Err(format!("KV namespace '{ns_id}' not found"));
+            };
+            // a user's account keeps its keys and bytes within its quotas
+            if let (Some(owner), Some(limits)) = (ns.owner.as_deref(), self.limits.get()) {
+                let l = limits();
+                let (_, keys, bytes) = self.usage_in(&idx, Some(owner), Some((ns_id, key)));
+                crate::workers::quota::Quota::KvKeys.within(keys + 1, l.kv_keys)?;
+                crate::workers::quota::Quota::KvBytes.within(bytes + value.len() as u64, l.kv_bytes)?;
             }
         }
         self.write_blob(ns_id, key, value)?;
@@ -390,6 +469,7 @@ impl KvStore {
                 key: key.to_string(),
                 expiration: exp,
                 metadata,
+                size: Some(value.len() as u64),
                 sync,
             },
         );
@@ -474,7 +554,7 @@ impl KvStore {
             }
             idx.entries.entry(to.to_string()).or_default().insert(
                 e.key.clone(),
-                KvEntryMeta { key: e.key.clone(), expiration: e.expiration, metadata: e.metadata.clone(), sync },
+                KvEntryMeta { key: e.key.clone(), expiration: e.expiration, metadata: e.metadata.clone(), size: e.size, sync },
             );
         }
         self.save_index_snapshot(&idx)?;
@@ -691,6 +771,7 @@ impl SyncProvider for KvStore {
                         key: e.key,
                         expiration: e.expiration,
                         metadata: e.metadata,
+                        size: Some(bytes.len() as u64),
                         sync: e.sync,
                     },
                 );
@@ -844,6 +925,16 @@ pub fn host_kv_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_kv_directory_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fucf-kv-mode-{}", uuid::Uuid::new_v4().simple()));
+        let _kv = KvStore::open(dir.clone(), Arc::new(HlcClock::default()), "au".into()).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn kv_crud_ttl_bounds_list_and_sync() {

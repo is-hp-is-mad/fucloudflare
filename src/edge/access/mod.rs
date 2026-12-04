@@ -350,6 +350,24 @@ pub async fn gate(edge: &Edge, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate {
     Gate::Stop(redirect(&format!("https://{}/cdn-cgi/access/login?request={}", settings.team_host, enc(&sealed))))
 }
 
+/// Whether [`gate`] would send this request to a sign-in, which seals with
+/// the private keys: an application that lets only some through, no session
+/// for it, a page load. A node the private keys were withheld from
+/// (crate::withheld) hands such a request to a full node.
+pub fn sign_in_needed(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, method: &Method, headers: &HeaderMap) -> bool {
+    let Pick::App(app) = app::pick(&zone.access, host, path) else { return false };
+    if app.decision != ALLOW || !is_navigation(method, headers) {
+        return false;
+    }
+    let now = unix_now();
+    !cookies(headers, COOKIE).any(|t| keys::check_session(&snap.access_keys, t, &app.meta.id, host, now).is_some())
+}
+
+/// The endpoints of [`handles`] that sign or seal with the private keys.
+pub fn signs(endpoint: &str) -> bool {
+    matches!(endpoint, "access/login" | "access/callback" | "access/authorized")
+}
+
 /// 403: nobody passes here.
 fn denied(asked: &Asked<'_>, why: &str) -> Response<Body> {
     if is_navigation(asked.method, asked.headers) {
@@ -579,7 +597,7 @@ async fn callback(edge: &Edge, host: &str, query: &str, headers: &HeaderMap) -> 
             return clear_flow(page(403, "Sign-in failed · 登录失败", "<p>The identity the provider sent could not be checked. · 无法校验身份提供方返回的身份。</p>"));
         }
     };
-    let mut id = oidc::identity(&claims, &app.groups_claim);
+    let mut id = oidc::identity(&claims, &app.groups_claim, settings.trust_email);
     if !app.admits(&id) {
         // (a callback is always a page load)
         return clear_flow(not_admitted(true, &id, "/cdn-cgi/access/logout"));
@@ -606,13 +624,21 @@ async fn who_signed_in(edge: &Edge, disc: &oidc::Discovery, s: &keys::Effective,
             return oidc::userinfo(edge, disc, token).await;
         }
     };
-    if claims["email"].as_str().is_none_or(str::is_empty) && disc.userinfo_endpoint.is_some() {
+    let unchecked = claims["email"].as_str().is_none_or(str::is_empty) || !crate::oauth::email_verified(&claims);
+    if unchecked && disc.userinfo_endpoint.is_some() {
         if let Some(token) = access_token {
             match oidc::userinfo(edge, disc, token).await {
                 Ok(info) if info["sub"] == claims["sub"] => {
                     if let (Some(o), Some(extra)) = (claims.as_object_mut(), info.as_object()) {
-                        for (k, v) in extra {
+                        for (k, v) in extra.iter().filter(|(k, _)| k.as_str() != "email_verified") {
                             o.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        // whether the address is verified holds only for the
+                        // address it was said of
+                        if o.get("email") == extra.get("email") {
+                            if let Some(v) = extra.get("email_verified") {
+                                o.insert("email_verified".into(), v.clone());
+                            }
                         }
                     }
                 }

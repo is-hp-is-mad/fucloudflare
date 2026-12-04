@@ -89,6 +89,8 @@ function makeEnv(extra = {}) {
       AUTH_DB: makeD1(),
       LINUXDO_CLIENT_ID: "ld-client-123",
       LINUXDO_CLIENT_SECRET: "ld-secret-456",
+      // these tests sign several people up; the default is tested on its own
+      REGISTRATION: "open",
     },
     extra
   );
@@ -422,7 +424,13 @@ test("Linux.do Connect OAuth2 login and account page Kumo UI + CSP", async () =>
     const state = loc.searchParams.get("state");
     assert.ok(state);
 
-    const cbRes = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=ldcode&state=${state}`), env, {});
+    // finished in another browser (the starter's link sent to somebody): nothing happens
+    const elsewhere = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=ldcode&state=${state}`), env, {});
+    assert.equal(elsewhere.status, 400);
+    assert.equal(extractCookie(elsewhere, "fucf_auth_sid"), "");
+    const binder = extractCookie(startRes, "fucf_auth_ext");
+    assert.ok(binder, "the browser that started it holds the binder");
+    const cbRes = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=ldcode&state=${state}`, { headers: { cookie: binder } }), env, {});
     assert.equal(cbRes.status, 302);
     const cookie = extractCookie(cbRes, "fucf_auth_sid");
     assert.ok(cookie.startsWith("fucf_auth_sid="));
@@ -780,7 +788,8 @@ test("Security audit fixes: IDOR session revoke, unverified OAuth email, duplica
     // Snapshot KV state to simulate concurrent replay before KV delete
     const savedState = await env.AUTH_KV.get("oauth_state:" + st);
 
-    const cb1 = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=c1&state=${st}`), env, {});
+    const binder = extractCookie(stRes, "fucf_auth_ext");
+    const cb1 = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=c1&state=${st}`, { headers: { cookie: binder } }), env, {});
     assert.equal(cb1.status, 302);
 
     // Attacker must NOT be linked to Alice's user_id
@@ -790,7 +799,7 @@ test("Security audit fixes: IDOR session revoke, unverified OAuth email, duplica
 
     // Restore KV state to simulate race condition; spent_tokens must still block replay
     await env.AUTH_KV.put("oauth_state:" + st, savedState, { expirationTtl: 600 });
-    const cbReplay = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=c1&state=${st}`), env, {});
+    const cbReplay = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=c1&state=${st}`, { headers: { cookie: binder } }), env, {});
     assert.equal(cbReplay.status, 400);
   } finally {
     globalThis.fetch = origFetch;
@@ -1066,4 +1075,493 @@ test("Signing out with the account page's form works under the page's referrer p
   // what a browser sends for our own form (older pages had a no-referrer policy)
   const out = await post({ origin: "null", "sec-fetch-site": "same-origin" });
   assert.equal(out.status, 302);
+});
+
+test("Registration: the first account may sign up, then nobody until an administrator opens it", async () => {
+  const env = makeEnv({ REGISTRATION: undefined, LINUXDO_CLIENT_ID: "", LINUXDO_CLIENT_SECRET: "" });
+  const base = "https://auth.fucloudflare.com";
+  const reg = (username) => worker.fetch(new Request(base + "/register", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: `${username}@example.com`, username, password: "a long password here" }),
+  }), env, {});
+  const first = await reg("owner");
+  assert.equal(first.status, 201, "the first account is made");
+  // anybody else claiming an address (say, an administrator's) is refused
+  const second = await reg("stranger");
+  assert.equal(second.status, 403);
+  assert.equal((await second.json()).error, "registration_closed");
+  const page = await (await worker.fetch(new Request(base + "/login"), env, {})).text();
+  assert.ok(page.includes('class="tabs hidden"'), "no sign-up tab");
+  // an administrator opens it on /admin
+  await env.AUTH_DB.prepare("INSERT INTO settings (key, value) VALUES ('registration', 'open')").run();
+  assert.equal((await reg("invited")).status, 201);
+  // and REGISTRATION=closed closes even the first
+  const closedEnv = makeEnv({ REGISTRATION: "closed" });
+  const r = await worker.fetch(new Request(base + "/register", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "a@example.com", username: "a", password: "a long password here" }),
+  }), closedEnv, {});
+  assert.equal(r.status, 403);
+});
+
+test("The trusted panel client sends codes only to this install's panel when it is known", async () => {
+  const env = makeEnv({ PANEL_ORIGIN: "https://panel.example.com/" });
+  await worker.fetch(new Request("https://auth.example.com/.well-known/openid-configuration"), env, {});
+  const row = await env.AUTH_DB.prepare("SELECT redirect_uris FROM oauth_clients WHERE client_id = ?").bind("dashboard-fucloudflare").first();
+  assert.deepEqual(JSON.parse(row.redirect_uris), ["https://panel.example.com/client/v4/auth/oauth/callback"]);
+});
+
+// ---- apps decide who may use them, how one signs in, and the second step ----
+
+function b32decode(s) {
+  const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = 0, value = 0;
+  const out = [];
+  for (const ch of s.replace(/[\s=]/g, "").toUpperCase()) {
+    value = (value << 5) | A.indexOf(ch);
+    bits += 5;
+    if (bits >= 8) { out.push((value >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return Buffer.from(out);
+}
+
+async function totpFor(secret, step) {
+  const { createHmac } = await import("node:crypto");
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(step));
+  const mac = createHmac("sha1", b32decode(secret)).update(msg).digest();
+  const off = mac[19] & 15;
+  return String((mac.readUInt32BE(off) & 0x7fffffff) % 1000000).padStart(6, "0");
+}
+
+function policyWorld(extra = {}) {
+  const env = makeEnv(Object.assign({ LINUXDO_CLIENT_ID: "", LINUXDO_CLIENT_SECRET: "" }, extra));
+  const base = "https://auth.fucloudflare.com";
+  const call = (path, init = {}) => worker.fetch(new Request(base + path, init), env, {});
+  const reg = async (username) => {
+    const r = await call("/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: `${username}@example.com`, username, password: "a long password here" }) });
+    assert.equal(r.status, 201);
+    return extractCookie(r, "fucf_auth_sid");
+  };
+  const login = async (username) => {
+    const r = await call("/login/password", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ identifier: username, password: "a long password here" }) });
+    assert.equal(r.status, 200);
+    return extractCookie(r, "fucf_auth_sid");
+  };
+  const csrfOf = async (cookie, page = "/account") => /var csrfToken = "([^"]+)"/.exec(await (await call(page, { headers: { cookie } })).text())[1];
+  const post = async (cookie, path, data) => {
+    const csrf = await csrfOf(cookie);
+    return call(path, { method: "POST", headers: { "content-type": "application/json", origin: base, cookie, "x-csrf-token": csrf }, body: JSON.stringify(data) });
+  };
+  const authorize = async (cookie, extra = {}) => {
+    const u = new URL(base + "/authorize");
+    const params = Object.assign({
+      response_type: "code", client_id: "dashboard-fucloudflare", redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback",
+      scope: "openid email offline_access", state: "s", code_challenge: await sha256B64u("verifier-verifier-verifier-verifier-1"), code_challenge_method: "S256",
+    }, extra);
+    for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
+    return call(u.pathname + u.search, { headers: cookie ? { cookie } : {} });
+  };
+  const follow = (cookie, res) => call(new URL(res.headers.get("location"), base).pathname + new URL(res.headers.get("location"), base).search, { headers: { cookie } });
+  const codeOf = (res) => res.status === 302 && new URL(res.headers.get("location")).origin === "https://dashboard.fucloudflare.com" ? new URL(res.headers.get("location")).searchParams.get("code") : null;
+  return { env, base, call, reg, login, csrfOf, post, authorize, follow, codeOf };
+}
+
+test("Apps: everybody by default, a list kept here, the app's own list behind an Authorization header, and a list that applies to refreshes too", async () => {
+  const w = policyWorld();
+  const boss = await w.reg("boss");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  const alice = await w.reg("alice");
+  const carol = await w.reg("carol");
+  const adminCsrf = await w.csrfOf(boss, "/admin");
+  const admin = (data) => w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: boss, "x-csrf-token": adminCsrf }, body: JSON.stringify(Object.assign({ id: "dashboard-fucloudflare" }, data)) });
+
+  // the panel takes every registered user unless told otherwise
+  assert.ok(w.codeOf(await w.authorize(carol)), "everybody with an account by default");
+  const before = await w.authorize(alice);
+  const tokRes = await w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({
+    grant_type: "authorization_code", code: w.codeOf(before), client_id: "dashboard-fucloudflare",
+    redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback", code_verifier: "verifier-verifier-verifier-verifier-1" }).toString() });
+  const tokens = await tokRes.json();
+  assert.ok(tokens.refresh_token);
+
+  // a list kept here
+  assert.equal((await admin({ action: "client-policy", allow_all: false, allow_list: [] })).status, 400, "a list that lets nobody in is refused");
+  const listed = await admin({ action: "client-policy", allow_all: false, allow_list: ["ALICE"] });
+  assert.equal(listed.status, 200);
+  assert.equal((await listed.json()).warning, "admins_not_listed", "told that no administrator is on it");
+  assert.ok((await (await w.call("/admin", { headers: { cookie: boss } })).text()).includes("名单里没有管理员"));
+  assert.ok(w.codeOf(await w.authorize(boss)), "administrators are not kept out by the list");
+  assert.ok(w.codeOf(await w.authorize(alice)), "on the list (names match whatever their case)");
+  const no = await w.authorize(carol);
+  assert.equal(no.status, 403);
+  assert.ok((await no.text()).includes("没有访问权限"));
+  const silent = await w.authorize(carol, { prompt: "none" });
+  assert.equal(new URL(silent.headers.get("location")).searchParams.get("error"), "access_denied");
+
+  // the app's own list, fetched with its Authorization value; that value never shows
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  let serve = (req) => new Response(JSON.stringify({ users: ["carol"] }), { headers: { "content-type": "application/json" } });
+  globalThis.fetch = async (input, init = {}) => {
+    const req = new Request(input, init);
+    seen.push([req.url, req.headers.get("authorization")]);
+    return serve(req);
+  };
+  try {
+    assert.equal((await admin({ action: "client-policy", allow_url: "http://lists.example/allow" })).status, 400, "HTTPS only");
+    assert.equal((await admin({ action: "client-policy", allow_url: "https://lists.example/allow", allow_url_auth: "Bearer s3cret" })).status, 200);
+    assert.ok(w.codeOf(await w.authorize(carol)), "on the app's list");
+    assert.deepEqual(seen.at(-1), ["https://lists.example/allow", "Bearer s3cret"]);
+    const page = await (await w.call("/admin", { headers: { cookie: boss } })).text();
+    assert.ok(!page.includes("s3cret") && page.includes('"has_auth":true'));
+    // what it serves is kept for a minute; a change of the settings drops it
+    const calls = seen.length;
+    assert.ok(w.codeOf(await w.authorize(carol)));
+    assert.equal(seen.length, calls, "kept, not fetched again");
+    serve = () => new Response("nope", { status: 500 });
+    assert.equal((await admin({ action: "client-policy", allow_url_auth: "" })).status, 200, "empty keeps the value");
+    assert.equal((await w.authorize(carol)).status, 403, "a list that cannot be read lets nobody in through it");
+    assert.ok(w.codeOf(await w.authorize(alice)), "the list kept here still does");
+    serve = () => new Response("someone\ncarol\n");
+    await admin({ action: "client-policy", allow_url_auth: "-" });
+    assert.ok(w.codeOf(await w.authorize(carol)), "one per line works too");
+    assert.equal(seen.at(-1)[1], null, "- cleared the Authorization value");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  // taken off the list: the refresh token stops working
+  const withBoss = await admin({ action: "client-policy", allow_list: ["boss"], allow_url: "" });
+  assert.equal((await withBoss.json()).warning, undefined, "an administrator is on it now");
+  assert.ok(!(await (await w.call("/admin", { headers: { cookie: boss } })).text()).includes("名单里没有管理员"));
+  const rt = await w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: "dashboard-fucloudflare" }).toString() });
+  assert.equal(rt.status, 400);
+  assert.equal((await rt.json()).error_description, "access_revoked");
+
+  // and everybody again
+  await admin({ action: "client-policy", allow_all: true });
+  assert.ok(w.codeOf(await w.authorize(alice)));
+});
+
+test("Apps: which ways of signing in they take, and the second step off, if set up, required; codes, backup codes and the lock", async () => {
+  const w = policyWorld();
+  const boss = await w.reg("boss");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  const alice = await w.reg("alice");
+  const carol = await w.reg("carol");
+  const adminCsrf = await w.csrfOf(boss, "/admin");
+  const admin = (data) => w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: boss, "x-csrf-token": adminCsrf }, body: JSON.stringify(Object.assign({ id: "dashboard-fucloudflare" }, data)) });
+
+  // passkeys only: a password session is sent to sign in again, and the page offers only a passkey
+  assert.equal((await admin({ action: "client-policy", login_methods: ["passkey"] })).status, 200);
+  const relogin = await w.authorize(alice);
+  assert.equal(relogin.status, 200);
+  const html = await relogin.text();
+  assert.ok(html.includes("这个应用要求用下面的方式登录") && html.includes('id="form-login" class="hidden"') && html.includes('id="btn-passkey"'));
+  assert.equal(new URL((await w.authorize(alice, { prompt: "none" })).headers.get("location")).searchParams.get("error"), "login_required");
+  assert.equal((await admin({ action: "client-policy", login_methods: ["sms"] })).status, 400);
+  await admin({ action: "client-policy", login_methods: [] });
+
+  // required: somebody with nothing sets an authenticator app up on the spot
+  await admin({ action: "client-policy", mfa_policy: "required" });
+  const toMfa = await w.authorize(alice);
+  assert.equal(toMfa.status, 302);
+  const mfaUrl = new URL(toMfa.headers.get("location"), w.base);
+  assert.equal(mfaUrl.pathname, "/mfa");
+  const pending = mfaUrl.searchParams.get("pending");
+  assert.ok((await (await w.follow(alice, toMfa)).text()).includes("设置验证器应用"));
+  assert.equal(new URL((await w.authorize(alice, { prompt: "none" })).headers.get("location")).searchParams.get("error"), "interaction_required");
+  // the consent form cannot be used to step around it
+  const consent = await w.post(alice, "/authorize/consent", { pending_id: pending, decision: "allow" });
+  assert.equal(consent.status, 403);
+
+  const setup = await (await w.post(alice, "/account/totp/setup", {})).json();
+  assert.match(setup.secret, /^[A-Z2-7]{32}$/);
+  assert.ok(setup.uri.startsWith("otpauth://totp/fucloudflare%3Aalice%40example.com?secret=" + setup.secret));
+  const step = Math.floor(Date.now() / 1000 / 30);
+  assert.equal((await w.post(alice, "/account/totp/confirm", { code: "000000", pending_id: pending })).status, 401);
+  const confirmed = await (await w.post(alice, "/account/totp/confirm", { code: await totpFor(setup.secret, step), pending_id: pending })).json();
+  assert.equal(confirmed.backup_codes.length, 10);
+  assert.equal(confirmed.redirect, "/authorize?pending=" + pending);
+  const done = await w.call(confirmed.redirect, { headers: { cookie: alice } });
+  assert.ok(w.codeOf(done), "set up counts as this sign-in's second step");
+
+  // a new sign-in asks for a code: each time step once, then backup codes once each
+  const alice2 = await w.login("alice");
+  const again = await w.authorize(alice2);
+  const p2 = new URL(again.headers.get("location"), w.base).searchParams.get("pending");
+  const page = await (await w.follow(alice2, again)).text();
+  assert.ok(page.includes("验证器应用中的 6 位数字") && page.includes("用备用码") && !page.includes('id="f-pw"'), "no password after a password");
+  const verify = (data) => w.post(alice2, "/mfa/verify", Object.assign({ pending_id: p2 }, data));
+  assert.equal((await verify({ method: "password", password: "a long password here" })).status, 400, "the first step is no second one");
+  assert.equal((await verify({ method: "totp", code: await totpFor(setup.secret, step) })).status, 401, "a step already used");
+  const ok = await verify({ method: "totp", code: await totpFor(setup.secret, step + 1) });
+  assert.equal(ok.status, 200);
+  const amrCode = w.codeOf(await w.call((await ok.json()).redirect, { headers: { cookie: alice2 } }));
+  const amrTok = await (await w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({
+    grant_type: "authorization_code", code: amrCode, client_id: "dashboard-fucloudflare",
+    redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback", code_verifier: "verifier-verifier-verifier-verifier-1" }).toString() })).json();
+  const claims = JSON.parse(Buffer.from(amrTok.id_token.split(".")[1], "base64url").toString());
+  assert.deepEqual(claims.amr, ["pwd", "mfa", "otp"], "the app sees how the user signed in");
+
+  const alice3 = await w.login("alice");
+  const third = await w.authorize(alice3);
+  const p3 = new URL(third.headers.get("location"), w.base).searchParams.get("pending");
+  const verify3 = (data) => w.post(alice3, "/mfa/verify", Object.assign({ pending_id: p3 }, data));
+  assert.equal((await verify3({ method: "backup", code: confirmed.backup_codes[0].toUpperCase() })).status, 200, "a backup code, whatever its case");
+  const alice4 = await w.login("alice");
+  const fourth = await w.authorize(alice4);
+  const p4 = new URL(fourth.headers.get("location"), w.base).searchParams.get("pending");
+  const verify4 = (data) => w.post(alice4, "/mfa/verify", Object.assign({ pending_id: p4 }, data));
+  assert.equal((await verify4({ method: "backup", code: confirmed.backup_codes[0] })).status, 401, "each backup code once");
+  for (let i = 0; i < 4; i++) assert.equal((await verify4({ method: "totp", code: "123456" })).status, 401);
+  const locked = await verify4({ method: "totp", code: "654321" });
+  assert.equal(locked.status, 429, "after five wrong tries it is locked for a while");
+  assert.equal((await locked.json()).error, "mfa_locked");
+  assert.equal((await verify4({ method: "backup", code: confirmed.backup_codes[1] })).status, 429, "backup codes too");
+  await w.env.AUTH_KV.delete("mfa_fail:" + (await w.env.AUTH_DB.prepare("SELECT id FROM users WHERE username = 'alice'").first()).id);
+
+  // if set up: only those who have one are asked
+  await admin({ action: "client-policy", mfa_policy: "if_present" });
+  assert.ok(w.codeOf(await w.authorize(carol)), "carol has none: straight in");
+  assert.equal(new URL((await w.authorize(await w.login("alice"))).headers.get("location"), w.base).pathname, "/mfa");
+
+  // off: only who asked for it on every sign-in
+  await admin({ action: "client-policy", mfa_policy: "off" });
+  assert.ok(w.codeOf(await w.authorize(await w.login("alice"))));
+  assert.equal((await w.post(carol, "/account/mfa/always", { on: true })).status, 409, "nothing to ask for yet");
+  assert.equal((await w.post(alice, "/account/mfa/always", { on: true })).status, 200);
+  assert.equal(new URL((await w.authorize(await w.login("alice"))).headers.get("location"), w.base).pathname, "/mfa");
+  assert.ok(w.codeOf(await w.authorize(carol)));
+
+  // a second step this app does not take does not count for it
+  await admin({ action: "client-policy", mfa_policy: "required", mfa_methods: ["passkey"] });
+  const passkeyOnly = await w.authorize(alice);
+  assert.equal(new URL(passkeyOnly.headers.get("location"), w.base).pathname, "/mfa", "alice's code counts for apps that take codes, not this one");
+  const pk = new URL(passkeyOnly.headers.get("location"), w.base).searchParams.get("pending");
+  assert.equal((await w.post(alice, "/mfa/verify", { pending_id: pk, method: "totp", code: await totpFor(setup.secret, step + 1) })).status, 400);
+  await admin({ action: "client-policy", mfa_policy: "off", mfa_methods: [] });
+
+  // off again with a code (or a backup code); an admin can also reset it
+  assert.equal((await w.post(alice, "/account/totp/disable", { code: "000000" })).status, 401);
+  assert.equal((await w.post(alice, "/account/totp/disable", { code: confirmed.backup_codes[2] })).status, 200);
+  const row = await w.env.AUTH_DB.prepare("SELECT totp_enabled, mfa_always, backup_codes FROM users WHERE username = 'alice'").first();
+  assert.deepEqual([row.totp_enabled, row.mfa_always, row.backup_codes], [0, 0, "[]"]);
+  assert.ok(w.codeOf(await w.authorize(await w.login("alice"))));
+});
+
+test("A passkey sign-in counts as both steps unless the app says otherwise; a password is then the second step", async () => {
+  const w = policyWorld();
+  const boss = await w.reg("boss");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  const adminCsrf = await w.csrfOf(boss, "/admin");
+  const admin = (data) => w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: boss, "x-csrf-token": adminCsrf }, body: JSON.stringify(Object.assign({ id: "dashboard-fucloudflare" }, data)) });
+  // a session opened with a passkey (how it was opened is what counts here)
+  const uid = (await w.env.AUTH_DB.prepare("SELECT id FROM users WHERE username = 'boss'").first()).id;
+  const sid = "pk-session-" + Date.now();
+  const now = Math.floor(Date.now() / 1000);
+  await w.env.AUTH_KV.put("session:" + sid, JSON.stringify({ sid, csrf_token: "pk-csrf", user_id: uid, amr: ["hwk", "pop"], created_at: now, expires_at: now + 3600 }));
+  const cookie = "fucf_auth_sid=" + sid;
+
+  await admin({ action: "client-policy", mfa_policy: "required" });
+  assert.ok(w.codeOf(await w.authorize(cookie)), "a passkey is both steps");
+  await admin({ action: "client-policy", passkey_skips_mfa: false, mfa_methods: ["password"] });
+  const asked = await w.authorize(cookie);
+  const pending = new URL(asked.headers.get("location"), w.base).searchParams.get("pending");
+  assert.ok((await (await w.follow(cookie, asked)).text()).includes('id="f-pw"'), "the password is offered");
+  const post = (data) => w.call("/mfa/verify", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie, "x-csrf-token": "pk-csrf" }, body: JSON.stringify(data) });
+  assert.equal((await post({ pending_id: pending, method: "password", password: "wrong one" })).status, 401);
+  assert.equal((await post({ pending_id: pending, method: "password", password: "a long password here" })).status, 200);
+  assert.ok(w.codeOf(await w.authorize(cookie)), "passkey + password");
+  // no CSRF token, no second step
+  assert.equal((await w.call("/mfa/verify", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie }, body: JSON.stringify({ pending_id: pending, method: "password", password: "a long password here" }) })).status, 403);
+});
+
+// Linux.do answers with `profile` for whoever finishes its sign-in; `cookie`
+// is the account linking it (or none: a sign-in through it).
+async function viaLinuxdo(w, cookie, profile) {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u === "https://connect.linux.do/oauth2/token") return new Response(JSON.stringify({ access_token: "ld-tok" }), { status: 200 });
+    if (u === "https://connect.linux.do/api/user") return new Response(JSON.stringify(profile), { status: 200 });
+    throw new Error("Unexpected fetch: " + u);
+  };
+  try {
+    const start = await w.call("/login/oauth/linuxdo?return_to=%2Faccount", { headers: cookie ? { cookie } : {} });
+    const state = new URL(start.headers.get("location")).searchParams.get("state");
+    const binder = extractCookie(start, "fucf_auth_ext");
+    const cb = await w.call(`/login/oauth/linuxdo/callback?code=c&state=${state}`, { headers: { cookie: [cookie, binder].filter(Boolean).join("; ") } });
+    assert.equal(cb.status, 302);
+    return extractCookie(cb, "fucf_auth_sid");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
+async function claimsOf(w, cookie) {
+  const code = w.codeOf(await w.authorize(cookie));
+  assert.ok(code, "signed in to the panel");
+  const tok = await (await w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({
+    grant_type: "authorization_code", code, client_id: "dashboard-fucloudflare",
+    redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback", code_verifier: "verifier-verifier-verifier-verifier-1" }).toString() })).json();
+  const id = JSON.parse(Buffer.from(tok.id_token.split(".")[1], "base64url").toString());
+  const info = await (await w.call("/userinfo", { headers: { authorization: "Bearer " + tok.access_token } })).json();
+  assert.equal(info.email, id.email);
+  assert.equal(info.email_verified, id.email_verified);
+  return id;
+}
+
+async function emailsOf(w, username) {
+  const res = await w.env.AUTH_DB.prepare("SELECT e.email, e.verified, e.source FROM user_emails e JOIN users u ON u.id = e.user_id WHERE u.username = ? ORDER BY e.email").bind(username).all();
+  return Object.fromEntries(res.results.map((r) => [r.email, [r.verified, r.source]]));
+}
+
+test("Addresses: a list matches a user name or a verified address, never one only given at sign-up; providers and administrators verify them; claims say which", async () => {
+  const w = policyWorld({ LINUXDO_CLIENT_ID: "ld-client-123", LINUXDO_CLIENT_SECRET: "ld-secret-456" });
+  const boss = await w.reg("boss");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  const alice = await w.reg("alice");
+  const carol = await w.reg("carol");
+  const dave = await w.reg("dave");
+  const ids = Object.fromEntries(((await w.env.AUTH_DB.prepare("SELECT id, username FROM users").all()).results).map((u) => [u.username, u.id]));
+  const adminCsrf = await w.csrfOf(boss, "/admin");
+  const adminApi = (data, token = adminCsrf) => w.call("/admin/api", { method: "POST", headers: Object.assign({ "content-type": "application/json", origin: w.base, cookie: boss }, token ? { "x-csrf-token": token } : {}), body: JSON.stringify(data) });
+  const policy = (list) => adminApi({ action: "client-policy", id: "dashboard-fucloudflare", allow_all: false, allow_list: list });
+
+  // sign-up keeps the address, not verified; it does not get anybody onto a list, the user name does
+  assert.deepEqual(await emailsOf(w, "alice"), { "alice@example.com": [0, "register"] });
+  assert.equal((await policy(["alice@example.com", "Carol"])).status, 200);
+  assert.equal((await w.authorize(alice)).status, 403, "an address nobody verified matches nothing");
+  const carolClaims = await claimsOf(w, carol);
+  assert.equal(carolClaims.email, "carol@example.com");
+  assert.equal(carolClaims.email_verified, false, "claims do not call it verified");
+
+  // a provider that says the address is verified: it counts
+  await viaLinuxdo(w, alice, { id: 501, username: "alice-ld", email: "Alice.Work@example.com", email_verified: true });
+  assert.deepEqual(await emailsOf(w, "alice"), { "alice@example.com": [0, "register"], "alice.work@example.com": [1, "oauth:linuxdo"] });
+  assert.equal((await w.authorize(alice)).status, 403, "still not by the sign-up address");
+  assert.equal((await policy(["alice.work@example.com", "carol"])).status, 200);
+  let claims = await claimsOf(w, alice);
+  assert.equal(claims.email, "alice@example.com", "the primary address stays until the user picks another");
+  assert.equal(claims.email_verified, false);
+
+  // the account page lists them; a verified one can be made primary, an unverified one cannot
+  const acc = await (await w.call("/account", { headers: { cookie: alice } })).text();
+  assert.ok(acc.includes("alice.work@example.com") && acc.includes("Verified") && acc.includes("Not verified") && acc.includes("given at sign-up"));
+  assert.ok(acc.includes("from Linux.do Connect"));
+  assert.equal((await w.post(alice, "/account/email/primary", { email: "alice.work@example.com" })).status, 200);
+  claims = await claimsOf(w, alice);
+  assert.equal(claims.email, "alice.work@example.com");
+  assert.equal(claims.email_verified, true);
+  assert.equal((await (await w.post(alice, "/account/email/primary", { email: "alice@example.com" })).json()).error, "email_not_verified");
+  assert.equal((await (await w.post(alice, "/account/email/remove", { email: "alice.work@example.com" })).json()).error, "primary_email");
+  assert.equal((await w.post(alice, "/account/email/remove", { email: "alice@example.com" })).status, 200, "an address they do not want");
+  assert.equal((await (await w.post(alice, "/account/email/remove", { email: "alice.work@example.com" })).json()).error, "last_email");
+  assert.equal((await w.call("/account/email/remove", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: alice }, body: JSON.stringify({ email: "alice.work@example.com" }) })).status, 403, "the CSRF token is required");
+  assert.equal((await w.post(carol, "/account/email/remove", { email: "alice.work@example.com" })).status, 404, "only their own");
+  // unlinking keeps the primary address
+  assert.equal((await w.post(alice, "/account/identity/unlink", { provider: "linuxdo" })).status, 200);
+  assert.deepEqual(await emailsOf(w, "alice"), { "alice.work@example.com": [1, "oauth:linuxdo"] });
+
+  // a provider that does not say verified: kept, not verified; a later sign-in with another address replaces it
+  await viaLinuxdo(w, carol, { id: 502, username: "carol-ld", email: "carol.ld@example.com" });
+  assert.deepEqual(await emailsOf(w, "carol"), { "carol.ld@example.com": [0, "oauth:linuxdo"], "carol@example.com": [0, "register"] });
+  await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol@example.com", email_verified: true });
+  assert.deepEqual(await emailsOf(w, "carol"), { "carol@example.com": [1, "register oauth:linuxdo"] });
+  assert.equal((await claimsOf(w, carol)).email_verified, true);
+  // an administrator may trust a provider's addresses, off by default; then one it does not call verified counts
+  assert.equal((await adminApi({ action: "provider-trust-email", id: "linuxdo", trust: true }, "")).status, 403, "the CSRF token is required");
+  assert.equal((await adminApi({ action: "provider-trust-email", id: "Not An Id", trust: true })).status, 400);
+  assert.equal((await adminApi({ action: "provider-trust-email", id: "linuxdo", trust: true })).status, 200);
+  assert.ok((await (await w.call("/admin", { headers: { cookie: boss } })).text()).includes("Email trusted"));
+  await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol.trusted@example.com" });
+  assert.equal((await emailsOf(w, "carol"))["carol.trusted@example.com"][0], 1, "trusted: verified");
+  assert.equal((await adminApi({ action: "provider-trust-email", id: "linuxdo", trust: false })).status, 200);
+  await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol.untrusted@example.com" });
+  assert.equal((await emailsOf(w, "carol"))["carol.untrusted@example.com"][0], 0, "no longer trusted: not verified");
+  await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol@example.com", email_verified: true });
+  // unlinking drops what came only from the provider and keeps what sign-up gave too
+  await viaLinuxdo(w, carol, { id: 502, username: "carol-ld", email: "carol.other@example.com" });
+  await w.post(carol, "/account/identity/unlink", { provider: "linuxdo" });
+  assert.deepEqual(await emailsOf(w, "carol"), { "carol@example.com": [1, "register"] });
+
+  // an administrator's mark makes an address count, and taking it away stops it
+  assert.equal((await policy(["dave@example.com"])).status, 200);
+  assert.equal((await w.authorize(dave)).status, 403);
+  assert.equal((await adminApi({ action: "email-verify", id: ids.dave, email: "dave@example.com", verified: true }, "")).status, 403, "the CSRF token is required");
+  assert.equal((await adminApi({ action: "email-verify", id: ids.dave, email: "Dave@Example.com", verified: true })).status, 200);
+  assert.ok(w.codeOf(await w.authorize(dave)), "verified by an administrator");
+  assert.equal((await adminApi({ action: "email-verify", id: ids.dave, email: "dave@example.com", verified: false })).status, 200);
+  assert.equal((await w.authorize(dave)).status, 403);
+  // adds one (verified), removes one; removing the primary one puts another in its place
+  assert.equal((await adminApi({ action: "email-add", id: ids.dave, email: "not an address" })).status, 400);
+  assert.equal((await adminApi({ action: "email-add", id: ids.dave, email: "dave.alt@example.com" })).status, 200);
+  assert.deepEqual(await emailsOf(w, "dave"), { "dave.alt@example.com": [1, "admin"], "dave@example.com": [0, "register"] });
+  assert.equal((await adminApi({ action: "email-remove", id: ids.dave, email: "dave@example.com" })).status, 200);
+  assert.deepEqual(await emailsOf(w, "dave"), { "dave.alt@example.com": [1, "admin"] });
+  assert.equal((await w.authorize(dave)).status, 403, "not on the list by the new address");
+  assert.equal((await policy(["dave.alt@example.com"])).status, 200);
+  const dc = await claimsOf(w, dave);
+  assert.equal(dc.email, "dave.alt@example.com");
+  assert.equal(dc.email_verified, true);
+
+  // the admin page lists each user's addresses and says what a list matches
+  const page = await (await w.call("/admin", { headers: { cookie: boss } })).text();
+  assert.ok(page.includes("dave.alt@example.com") && page.includes("added by an administrator") && page.includes("Mark verified"));
+  assert.ok(page.includes("verified email address") && page.includes("matches nothing"));
+  // a provider's verified address signs in to the one account that has it verified, never to one
+  // that only gave it at sign-up (whoever typed it there would get the account)
+  await w.reg("eve");
+  const eveId = (await w.env.AUTH_DB.prepare("SELECT id FROM users WHERE username = 'eve'").first()).id;
+  await w.env.AUTH_DB.prepare("UPDATE users SET email = 'victim@example.com' WHERE username = 'eve'").run();
+  await w.env.AUTH_DB.prepare("UPDATE user_emails SET email = 'victim@example.com' WHERE email = 'eve@example.com'").run();
+  await viaLinuxdo(w, null, { id: 701, username: "victim-ld", email: "victim@example.com", email_verified: true });
+  const victim = await w.env.AUTH_DB.prepare("SELECT user_id FROM federated_identities WHERE id = 'linuxdo:701'").first();
+  assert.notEqual(victim.user_id, eveId);
+  assert.deepEqual(await emailsOf(w, "eve"), { "victim@example.com": [0, "register"] }, "the squatter's address stays unverified");
+  const fresh = await w.env.AUTH_DB.prepare("SELECT email FROM users WHERE id = ?").bind(victim.user_id).first();
+  assert.equal(fresh.email, null, "the address stays the other account's primary; the new account has it verified");
+  await viaLinuxdo(w, null, { id: 702, username: "alice-2", email: "alice.work@example.com", email_verified: true });
+  assert.equal((await w.env.AUTH_DB.prepare("SELECT user_id FROM federated_identities WHERE id = 'linuxdo:702'").first()).user_id, ids.alice, "a verified one links");
+
+  // administrators match by a verified address too
+  assert.equal((await (await policy(["boss@example.com"])).json()).warning, "admins_not_listed");
+  await adminApi({ action: "email-verify", id: ids.boss, email: "boss@example.com", verified: true });
+  assert.equal((await (await policy(["boss@example.com"])).json()).warning, undefined);
+});
+
+test("A database from before addresses were kept gets each user's address, not verified, once", async () => {
+  const env = makeEnv();
+  // all the tables an earlier version made, and its users
+  await env.AUTH_DB.exec(`
+    CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE, username TEXT, name TEXT, picture TEXT, role TEXT NOT NULL DEFAULT 'user',
+      password_hash TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE oauth_clients (client_id TEXT PRIMARY KEY, client_secret_hash TEXT, name TEXT NOT NULL, redirect_uris TEXT NOT NULL,
+      scopes TEXT NOT NULL DEFAULT 'openid profile email', require_pkce INTEGER NOT NULL DEFAULT 1, trusted INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+    CREATE TABLE passkeys (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT 'Passkey', public_key_b64 TEXT NOT NULL,
+      alg INTEGER NOT NULL DEFAULT -7, sign_count INTEGER NOT NULL DEFAULT 0, transports TEXT, created_at INTEGER NOT NULL, last_used_at INTEGER);
+    CREATE TABLE federated_identities (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, provider_user_id TEXT NOT NULL, email TEXT,
+      username TEXT, name TEXT, avatar_url TEXT, raw_json TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE consents (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, client_id TEXT NOT NULL, scope TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE tokens (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, client_id TEXT NOT NULL, token_type TEXT NOT NULL, scope TEXT NOT NULL,
+      revoked INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE oauth_providers (id TEXT PRIMARY KEY, name TEXT NOT NULL, authorize_url TEXT NOT NULL, token_url TEXT NOT NULL, userinfo_url TEXT NOT NULL,
+      client_id TEXT NOT NULL, client_secret TEXT NOT NULL, scopes TEXT NOT NULL DEFAULT 'read', enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
+    CREATE TABLE spent_tokens (jti TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+    INSERT INTO users (id, email, username, name, role, created_at, updated_at) VALUES ('u-old', 'Old@Example.com', 'old', 'Old', 'user', 1700000000, 1700000000);
+    INSERT INTO users (id, email, username, name, role, created_at, updated_at) VALUES ('u-none', NULL, 'nomail', 'No Mail', 'user', 1700000001, 1700000001);
+  `);
+  assert.equal((await worker.fetch(new Request("https://auth.fucloudflare.com/login"), env, {})).status, 200);
+  const rows = async () => (await env.AUTH_DB.prepare("SELECT user_id, email, verified, source, created_at FROM user_emails ORDER BY user_id").all()).results;
+  assert.deepEqual(await rows(), [{ user_id: "u-old", email: "old@example.com", verified: 0, source: "register", created_at: 1700000000 }]);
+  const idx = await env.AUTH_DB.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'user_emails_email'").first();
+  assert.ok(idx, "addresses are indexed");
+  // the next start (another isolate, same database) changes nothing
+  const db = env.AUTH_DB;
+  const again = Object.assign({}, env, { AUTH_DB: { prepare: (sql) => db.prepare(sql), exec: (sql) => db.exec(sql) } });
+  assert.equal((await worker.fetch(new Request("https://auth.fucloudflare.com/login"), again, {})).status, 200);
+  assert.deepEqual(await rows(), [{ user_id: "u-old", email: "old@example.com", verified: 0, source: "register", created_at: 1700000000 }]);
 });

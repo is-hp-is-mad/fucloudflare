@@ -236,7 +236,15 @@ struct Parser<'a> {
     pos: usize,
     /// What `$name` stands for.
     lists: &'a ListSets,
+    /// How many `(` and `not` deep the parser is: bounded, since each level
+    /// is a frame of recursion here and in evaluating, and a rule is parsed
+    /// on every node whenever the snapshot is built, where a stack overflow
+    /// would abort the process.
+    depth: usize,
 }
+
+/// The deepest nesting of brackets and `not` an expression may have.
+const MAX_DEPTH: usize = 64;
 
 fn parse_net(s: &str) -> Option<Lit> {
     let (addr, prefix) = match s.split_once('/') {
@@ -289,6 +297,16 @@ impl Parser<'_> {
         }
     }
 
+    fn nested(&mut self, inner: fn(&mut Self) -> Result<Node, String>) -> Result<Node, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err(format!("expression nested more than {MAX_DEPTH} deep"));
+        }
+        self.depth += 1;
+        let node = inner(self);
+        self.depth -= 1;
+        node
+    }
+
     fn or(&mut self) -> Result<Node, String> {
         let mut left = self.and()?;
         while self.eat_word("or") || self.eat_sym("||") {
@@ -307,10 +325,11 @@ impl Parser<'_> {
 
     fn unary(&mut self) -> Result<Node, String> {
         if self.eat_word("not") || self.eat_sym("!") {
-            return Ok(Node::Not(Box::new(self.unary()?)));
+            let inner = self.nested(Self::unary)?;
+            return Ok(Node::Not(Box::new(inner)));
         }
         if self.eat_sym("(") {
-            let e = self.or()?;
+            let e = self.nested(Self::or)?;
             self.expect(")")?;
             return Ok(e);
         }
@@ -597,7 +616,7 @@ impl Expr {
         if toks.is_empty() {
             return Ok(Expr(None));
         }
-        let mut p = Parser { toks, pos: 0, lists };
+        let mut p = Parser { toks, pos: 0, lists, depth: 0 };
         let node = p.or()?;
         if p.pos != p.toks.len() {
             return Err(format!("unexpected token {:?}", p.toks[p.pos]));
@@ -624,6 +643,21 @@ impl Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_nesting_is_refused_not_a_stack_overflow() {
+        // run on the 2 MiB stack of the blocking threads that validate rules
+        let worker = std::thread::Builder::new().stack_size(2 << 20).spawn(|| {
+            let deep = format!("{}ssl{}", "(".repeat(2000), ")".repeat(2000));
+            assert!(Expr::parse(&deep).unwrap_err().contains("nested"));
+            assert!(Expr::parse(&format!("{}ssl", "not ".repeat(1000))).unwrap_err().contains("nested"));
+            assert!(Expr::parse(&format!("{}ssl", "!".repeat(4000))).unwrap_err().contains("nested"));
+            // ordinary depth is fine, and a long flat chain is not nesting
+            assert!(Expr::parse(&format!("{}ssl{}", "(".repeat(MAX_DEPTH - 1), ")".repeat(MAX_DEPTH - 1))).is_ok());
+            assert!(Expr::parse(&vec!["ssl"; 400].join(" and ")).is_ok());
+        });
+        worker.unwrap().join().unwrap();
+    }
 
     fn req() -> ReqInfo {
         ReqInfo {

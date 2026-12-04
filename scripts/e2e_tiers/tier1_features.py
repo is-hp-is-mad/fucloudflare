@@ -581,7 +581,7 @@ def t1_102(ctx: TestContext) -> None:
 # ===========================================================================
 
 
-@register_test("T1-021", "1", "r1", ("REQ-05",), "Cron scheduled() invoked via /__scheduled sets controller fields")
+@register_test("T1-021", "1", "r1", ("REQ-05",), "Cron scheduled() fired through the API sets controller fields")
 def t1_021(ctx: TestContext) -> None:
     tag = ctx.next_tag("t1021")
     c = ctx.ensure_cluster()
@@ -602,8 +602,8 @@ def t1_021(ctx: TestContext) -> None:
         kv_bindings={"KV": kv_id},
         crons=["* * * * *"],
     )
-    st, _, _ = c.edge("peer_a", "/__scheduled?cron=*%20*%20*%20*%20*", host=f"{tag}.test")
-    assert st == 200
+    st, r = c.api("peer_a", "POST", ContractConfig.WORKER_CRON_TRIGGER_PATH.format(name=f"cron-{tag}"), {"cron": "* * * * *"})
+    assert st == 200 and r.get("success")
     st2, _, body = c.edge("peer_a", "/read", host=f"{tag}.test")
     got = json.loads(body)
     assert st2 == 200 and got["type"] == "scheduled" and got["cron"] == "* * * * *"
@@ -628,8 +628,8 @@ def t1_022(ctx: TestContext) -> None:
         kv_bindings={"KV": kv_id},
         crons=["0 * * * *"],
     )
-    st, _, _ = c.edge("peer_a", "/__scheduled", host=f"{tag}.test")
-    assert st == 200
+    st, r = c.api("peer_a", "POST", ContractConfig.WORKER_CRON_TRIGGER_PATH.format(name=f"cronwu-{tag}"), {})
+    assert st == 200 and r.get("success")
     st2, _, body = c.edge("peer_a", "/check", host=f"{tag}.test")
     assert st2 == 200 and json.loads(body) == {"wu": "done"}
 
@@ -654,8 +654,8 @@ def t1_023(ctx: TestContext) -> None:
         kv_bindings={"KV": kv_id},
         crons=["*/5 * * * *"],
     )
-    st, _, _ = c.edge("peer_a", "/__scheduled", host=f"{tag}.test")
-    assert st == 200
+    st, r = c.api("peer_a", "POST", ContractConfig.WORKER_CRON_TRIGGER_PATH.format(name=f"cronnr-{tag}"), {})
+    assert st == 200 and r.get("success")
     st2, _, body = c.edge("peer_a", "/ts", host=f"{tag}.test")
     assert st2 == 200 and json.loads(body)["ts"] > 1_700_000_000_000
 

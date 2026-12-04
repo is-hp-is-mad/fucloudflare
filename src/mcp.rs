@@ -355,11 +355,29 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "fucf_workers_list",
         title: "List Workers",
-        description: "List the Worker scripts.",
+        description: "List the Worker scripts of your account (administrators: of every account).",
         method: "GET",
         path: "/workers/scripts",
         args: &[],
         hints: READ,
+    },
+    Tool {
+        name: "fucf_workers_limits",
+        title: "Workers limits and usage",
+        description: "The CPU limits and the quotas of Workers, workflows, KV and D1, and what your account uses of them (only administrators change them).",
+        method: "GET",
+        path: "/workers/limits",
+        args: &[],
+        hints: READ,
+    },
+    Tool {
+        name: "fucf_workers_limits_update",
+        title: "Change Workers limits",
+        description: "Administrators: change some of the CPU limits and quotas of users' accounts, or the multiplier that scales them all (1 = half of Cloudflare Workers Paid, 2 = all of it). Values not given stay as they are.",
+        method: "PATCH",
+        path: "/workers/limits",
+        args: &[body("changes", Ty::Obj, "The limits to change, such as {\"multiplier\": 2} or {\"scripts\": 100, \"cpu_ms\": 5000}.")],
+        hints: CHANGE,
     },
     Tool {
         name: "fucf_worker_get",
@@ -391,7 +409,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "fucf_worker_route_create",
         title: "Route a URL pattern to a Worker",
-        description: "Route a URL pattern of a zone to a Worker script (administrators only).",
+        description: "Route a URL pattern of a zone of yours to a Worker script of yours (a user's Worker runs only in that user's zones).",
         method: "POST",
         path: "/zones/{zone_id}/workers/routes",
         args: &[ZONE, field("pattern", Ty::Str, true, "The URL pattern, such as example.com/api/*."), field("script", Ty::Str, true, "The script's name.")],
@@ -575,6 +593,24 @@ pub static TOOLS: &[Tool] = &[
         hints: CREATE,
     },
     Tool {
+        name: "fucf_email_addresses_list",
+        title: "List e-mail destination addresses",
+        description: "The mailboxes your zones may forward mail to, and whether each is verified (mail goes only to verified ones).",
+        method: "GET",
+        path: "/email/routing/addresses",
+        args: &[PAGE, PER_PAGE],
+        hints: READ,
+    },
+    Tool {
+        name: "fucf_email_address_add",
+        title: "Add an e-mail destination address",
+        description: "Add a mailbox mail may be forwarded to: it gets a mail with a link, and mail is forwarded to it once somebody there follows the link. Asking again for a pending one sends a new link (at most every few minutes). The answer says whether the mail went, and why not.",
+        method: "POST",
+        path: "/email/routing/addresses",
+        args: &[field("email", Ty::Str, true, "The mailbox, such as someone@example.org.")],
+        hints: CREATE,
+    },
+    Tool {
         name: "fucf_vuln_patches_list",
         title: "List vulnerability patches",
         description: "The WAF signatures made from published exploits (CISA KEV and nuclei templates): CVE, what each does now (block, log, disabled; new ones log while on probation), and how often it hit on the answering node.",
@@ -600,6 +636,27 @@ pub static TOOLS: &[Tool] = &[
         args: &[
             path("rule_id", "The rule's id (the CVE id, such as CVE-2021-41773); fucf_vuln_patches_list finds it."),
             body("changes", Ty::Obj, "{\"enabled\": true|false} and/or {\"action\": \"block\"|\"log\"|\"default\"}."),
+        ],
+        hints: CHANGE,
+    },
+    Tool {
+        name: "fucf_auth_clients_list",
+        title: "List sign-in apps",
+        description: "The apps of the built-in sign-in service (OAuth clients), with who may sign in to each (allow_all, allow_list, allow_url) and how (login_methods, mfa_policy, mfa_methods, passkey_skips_mfa). admins_not_listed says no administrator is on the list (they still get in). Administrators only.",
+        method: "GET",
+        path: "/auth_service/clients",
+        args: &[],
+        hints: READ,
+    },
+    Tool {
+        name: "fucf_auth_client_policy_update",
+        title: "Change who may sign in to an app",
+        description: "Change one app's sign-in policy in the built-in sign-in service: {\"allow_all\": false, \"allow_list\": [user names, user ids or verified e-mail addresses], \"allow_url\": a URL answering who may, \"allow_url_auth\": its Authorization value (\"-\" clears it), \"login_methods\": [\"password\", \"passkey\", \"oauth\" or \"oauth:<provider>\"], \"mfa_policy\": \"off\" | \"if_present\" | \"required\", \"mfa_methods\": [\"totp\", \"passkey\", \"password\", \"oauth\" or \"oauth:<provider>\"], \"passkey_skips_mfa\": true}. Only what is given changes; an app nobody could sign in to is refused. Administrators only.",
+        method: "PATCH",
+        path: "/auth_service/clients/{client_id}/policy",
+        args: &[
+            path("client_id", "The app's client id; fucf_auth_clients_list finds it."),
+            body("changes", Ty::Obj, "The fields to change, as described above."),
         ],
         hints: CHANGE,
     },
@@ -851,12 +908,19 @@ fn credentials(headers: &HeaderMap) -> HeaderMap {
     out
 }
 
+/// A request a tool call makes: what an agent's grant (crate::mcp_auth) is
+/// good for, besides the MCP endpoint itself. Set only here, never from
+/// anything a request carries.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct McpCall;
+
 /// Make the API request of a call, as the caller, and turn the answer into
 /// a tool result.
 async fn run(dispatch: &Dispatch, creds: &HeaderMap, call: Call) -> Value {
     let shown = format!("{} /client/v4{}", call.method, call.path);
     let uri = if call.query.is_empty() { format!("/client/v4{}", call.path) } else { format!("/client/v4{}?{}", call.path, call.query) };
-    let mut builder = Request::builder().method(call.method.clone()).uri(&uri);
+    // the mark that lets an agent's grant through (crate::api::auth): only a tool call carries it
+    let mut builder = Request::builder().method(call.method.clone()).uri(&uri).extension(McpCall);
     for (k, v) in creds {
         builder = builder.header(k, v);
     }
@@ -1246,6 +1310,90 @@ impl Endpoint {
     }
 }
 
+/// Where `fucf mcp --login` keeps the grant it was given (readable only by its owner).
+fn grant_file() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    base.join("fucf").join("mcp-grant")
+}
+
+/// `fucf mcp --url URL --login`: ask the panel for an agent's grant
+/// (crate::mcp_auth) the way MCP clients do. Its owner opens the address
+/// printed, signs in again there and allows it; the browser comes back to
+/// this computer, and the grant is kept for the bridge.
+pub async fn login(url: &str) -> anyhow::Result<()> {
+    use base64::Engine;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    Endpoint::parse(url)?;
+    let base = url.strip_suffix("/client/v4/mcp").ok_or_else(|| anyhow::anyhow!("the URL must end in /client/v4/mcp"))?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let redirect = format!("http://127.0.0.1:{}/callback", listener.local_addr()?.port());
+    let json = vec![("content-type", "application/json".to_string()), ("accept", "application/json".to_string())];
+    let register = Endpoint { target: "/client/v4/mcp/register".into(), ..Endpoint::parse(url)? };
+    let (status, _, body) = register.post(&json, json!({ "client_name": "fucf mcp bridge", "redirect_uris": [redirect] }).to_string()).await?;
+    anyhow::ensure!(status == StatusCode::CREATED, "registering was refused: HTTP {status} {}", String::from_utf8_lossy(&body));
+    let client_id = serde_json::from_slice::<Value>(&body)?["client_id"].as_str().unwrap_or_default().to_string();
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let random = |n: usize| {
+        let mut bytes = vec![0u8; n];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).map(|_| b64(&bytes))
+    };
+    let (verifier, state) = (random(48).map_err(|_| anyhow::anyhow!("no randomness"))?, random(16).map_err(|_| anyhow::anyhow!("no randomness"))?);
+    let challenge = b64(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref());
+    let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let address = format!(
+        "{base}/client/v4/mcp/authorize?response_type=code&client_id={}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state={state}",
+        enc(&client_id),
+        enc(&redirect)
+    );
+    eprintln!("Open this address in a browser, sign in to the panel again and allow the bridge:\n\n  {address}\n");
+    // the browser comes back here; only the first answer with our state counts
+    let code = tokio::time::timeout(std::time::Duration::from_secs(600), async {
+        loop {
+            let (mut conn, _) = listener.accept().await?;
+            let mut buf = vec![0u8; 8192];
+            let n = conn.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let target = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+            let query: std::collections::HashMap<String, String> = target
+                .split_once('?')
+                .map(|(_, q)| q)
+                .unwrap_or_default()
+                .split('&')
+                .filter_map(|p| p.split_once('='))
+                .filter_map(|(k, v)| Some((k.to_string(), percent_encoding::percent_decode_str(v).decode_utf8().ok()?.into_owned())))
+                .collect();
+            if !target.starts_with("/callback") || query.get("state").map(String::as_str) != Some(state.as_str()) {
+                let _ = conn.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                continue;
+            }
+            let (text, code) = match query.get("code") {
+                Some(code) => ("Allowed. You can close this tab.", Ok(code.clone())),
+                None => ("Not allowed. You can close this tab.", Err(anyhow::anyhow!("the panel answered {}", query.get("error").map(String::as_str).unwrap_or("without a code")))),
+            };
+            let _ = conn.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).as_bytes()).await;
+            return code;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("nobody allowed the bridge within ten minutes"))??;
+    let token = Endpoint { target: "/client/v4/mcp/token".into(), ..Endpoint::parse(url)? };
+    let form = format!("grant_type=authorization_code&code={}&code_verifier={verifier}&client_id={}&redirect_uri={}", enc(&code), enc(&client_id), enc(&redirect));
+    let (status, _, body) = token.post(&[("content-type", "application/x-www-form-urlencoded".to_string())], form).await?;
+    anyhow::ensure!(status == StatusCode::OK, "the panel would not give the grant: HTTP {status} {}", String::from_utf8_lossy(&body));
+    let grant = serde_json::from_slice::<Value>(&body)?["access_token"].as_str().unwrap_or_default().to_string();
+    anyhow::ensure!(!grant.is_empty(), "the panel gave no grant");
+    let path = grant_file();
+    if let Some(dir) = path.parent() {
+        crate::auth::private_dir(dir)?;
+    }
+    crate::auth::write_private(&path, grant.as_bytes())?;
+    eprintln!("Done. The grant is kept in {} for `fucf mcp --url {url}`.", path.display());
+    Ok(())
+}
+
 /// What the bridge writes for one answer of the endpoint: the JSON-RPC
 /// messages in it, one per line, or an error for the request's id when the
 /// answer is not JSON-RPC (an HTTP error of the API, say).
@@ -1286,8 +1434,9 @@ pub fn bridge_lines(line: &str, status: StatusCode, content_type: &str, bytes: &
 pub async fn bridge(url: &str) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let endpoint = Arc::new(Endpoint::parse(url)?);
-    let token = std::env::var("FUCF_MCP_TOKEN").map(|t| t.trim().to_string()).unwrap_or_default();
-    anyhow::ensure!(!token.is_empty(), "set FUCF_MCP_TOKEN to the API token the agent may use");
+    let saved = || std::fs::read_to_string(grant_file()).ok().map(|t| t.trim().to_string());
+    let token = std::env::var("FUCF_MCP_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).or_else(saved).unwrap_or_default();
+    anyhow::ensure!(!token.is_empty(), "no grant yet: run `fucf mcp --url {url} --login` once (or set FUCF_MCP_TOKEN)");
     let token = Arc::new(token);
     // what initialize agreed on, and a session id should the server give one
     let agreed: Arc<std::sync::Mutex<(Option<String>, Option<String>)>> = Default::default();
@@ -1599,21 +1748,183 @@ mod tests {
             _ => panic!("expected signed in"),
         };
         let app = crate::api::router(st.clone());
-        let mcp = Mcp { app, auth: admin.clone(), next: 0 };
+        let mcp = Mcp { app, auth: agent(&st, &admin), next: 0 };
         (st, admin, mcp)
     }
 
-    /// A token of the admin's with these groups on this zone.
+    /// An agent's grant (crate::mcp_auth) for whoever holds this session, as if they had just allowed it.
+    fn agent(st: &ApiState, session: &str) -> String {
+        let who = st.accounts.session(session.trim_start_matches("Bearer ")).expect("a session");
+        let (_, value) = st.accounts.create_agent_token(who.user_id.as_deref().unwrap(), "test agent", 90, &Client::default()).unwrap();
+        format!("Bearer {value}")
+    }
+
+    /// An agent's grant of the admin's, narrowed in the panel to these groups on this zone.
     async fn token(mcp: &mut Mcp, admin: &str, zone: &str, groups: &[&str]) -> String {
+        let value = agent_of(mcp, admin).await;
+        let h = vec![("authorization", value.as_str())];
+        let (_, _, b) = call_raw(&mut mcp.app, "GET", "/client/v4/user/tokens/verify", h, vec![]).await;
+        let id = serde_json::from_slice::<Value>(&b).unwrap()["result"]["id"].as_str().unwrap().to_string();
         let spec = json!({
             "name": "agent",
             "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.zone.{zone}"): "*" },
                            "permission_groups": groups.iter().map(|g| json!({ "name": g })).collect::<Vec<_>>() }],
         });
         let h = vec![("authorization", admin), ("content-type", "application/json")];
-        let (sc, _, b) = call_raw(&mut mcp.app, "POST", "/client/v4/user/tokens", h, spec.to_string().into_bytes()).await;
+        let (sc, _, b) = call_raw(&mut mcp.app, "PUT", &format!("/client/v4/user/tokens/{id}"), h, spec.to_string().into_bytes()).await;
         assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-        format!("Bearer {}", serde_json::from_slice::<Value>(&b).unwrap()["result"]["value"].as_str().unwrap())
+        value
+    }
+
+    /// A new agent's grant for the holder of this session, made the way an agent gets one: the
+    /// session allows it on the authorize page and the agent trades the code with its verifier.
+    async fn agent_of(mcp: &mut Mcp, session: &str) -> String {
+        use base64::Engine;
+        let reg = json!({ "client_name": "Test agent", "redirect_uris": ["http://127.0.0.1:4321/cb"] });
+        let (sc, _, b) = call_raw(&mut mcp.app, "POST", "/client/v4/mcp/register", vec![("content-type", "application/json")], reg.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::CREATED, "{}", String::from_utf8_lossy(&b));
+        let client_id = serde_json::from_slice::<Value>(&b).unwrap()["client_id"].as_str().unwrap().to_string();
+        let verifier = "v".repeat(50);
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref());
+        let ask = json!({ "client_id": client_id, "redirect_uri": "http://127.0.0.1:9999/cb", "response_type": "code",
+                          "code_challenge": challenge, "code_challenge_method": "S256", "state": "s1", "decision": "allow" });
+        let h = vec![("authorization", session), ("content-type", "application/json")];
+        let (sc, _, b) = call_raw(&mut mcp.app, "POST", "/client/v4/mcp/authorize/approve", h, ask.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let redirect = serde_json::from_slice::<Value>(&b).unwrap()["result"]["redirect"].as_str().unwrap().to_string();
+        assert!(redirect.starts_with("http://127.0.0.1:9999/cb?code=") && redirect.ends_with("&state=s1"), "{redirect}");
+        let code = redirect.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
+        let form = format!("grant_type=authorization_code&code={code}&code_verifier={verifier}&client_id={}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb",
+            percent_encoding::utf8_percent_encode(&client_id, percent_encoding::NON_ALPHANUMERIC));
+        let h = vec![("content-type", "application/x-www-form-urlencoded")];
+        let (sc, _, b) = call_raw(&mut mcp.app, "POST", "/client/v4/mcp/token", h, form.into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        format!("Bearer {}", serde_json::from_slice::<Value>(&b).unwrap()["access_token"].as_str().unwrap())
+    }
+
+    #[tokio::test]
+    async fn only_an_agents_grant_given_by_a_fresh_sign_in_opens_the_endpoint() {
+        use base64::Engine;
+        let (st, admin, mut mcp) = setup().await;
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let grant = std::mem::take(&mut mcp.auth);
+        // a panel session, an ordinary API token and the fleet token are all turned away, with where to ask
+        let plain = {
+            let spec = json!({ "name": "t", "policies": [{ "effect": "allow", "resources": { "com.cloudflare.api.account.*": "*" }, "permission_groups": [{ "name": "Zone Read" }] }] });
+            let h = vec![("authorization", admin.as_str()), ("content-type", "application/json")];
+            let (_, _, b) = call_raw(&mut mcp.app, "POST", "/client/v4/user/tokens", h, spec.to_string().into_bytes()).await;
+            format!("Bearer {}", serde_json::from_slice::<Value>(&b).unwrap()["result"]["value"].as_str().unwrap())
+        };
+        for auth in [admin.clone(), plain.clone(), "Bearer test-token".to_string(), String::new()] {
+            mcp.auth = auth.clone();
+            let (sc, h, v) = mcp.raw(vec![], ping).await;
+            assert_eq!((sc, v["errors"][0]["code"].clone()), (StatusCode::UNAUTHORIZED, json!(10000)), "{auth}");
+            let challenge = h.get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or_default();
+            assert!(challenge.contains("resource_metadata=\"http://localhost/.well-known/oauth-protected-resource/client/v4/mcp\""), "{challenge}");
+        }
+        mcp.auth = grant.clone();
+        let (sc, _, _) = mcp.raw(vec![], ping).await;
+        assert_eq!(sc, StatusCode::OK);
+
+        // the metadata an MCP client follows
+        let (sc, _, b) = call_raw(&mut mcp.app, "GET", "/.well-known/oauth-protected-resource/client/v4/mcp", vec![], vec![]).await;
+        let meta: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!((sc, meta["resource"].clone(), meta["authorization_servers"][0].clone()), (StatusCode::OK, json!("http://localhost/client/v4/mcp"), json!("http://localhost")));
+        let (_, _, b) = call_raw(&mut mcp.app, "GET", "/.well-known/oauth-authorization-server", vec![], vec![]).await;
+        let meta: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(meta["token_endpoint"], "http://localhost/client/v4/mcp/token");
+        assert_eq!(meta["code_challenge_methods_supported"], json!(["S256"]));
+
+        // the grant is for MCP only: straight to the API it is refused, through a tool it works
+        let (sc, _, _) = call_raw(&mut mcp.app, "GET", "/client/v4/zones", vec![("authorization", grant.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+        let r = mcp.tool("fucf_zones_list", json!({})).await;
+        assert_eq!(r["isError"], false, "{r}");
+        // and never mints credentials, changes the owner's sign-in or reads the users
+        for (method, path) in [("POST", "/client/v4/user/tokens"), ("GET", "/client/v4/account"), ("POST", "/client/v4/account/api_key"), ("GET", "/client/v4/users"), ("GET", "/client/v4/backup")] {
+            let r = mcp.tool(GENERIC, json!({ "method": method, "path": path, "body": { "name": "x" } })).await;
+            assert_eq!(r["isError"], true, "{method} {path}: {r}");
+        }
+        let id = {
+            let (_, _, b) = call_raw(&mut mcp.app, "GET", "/client/v4/user/tokens/verify", vec![("authorization", grant.as_str())], vec![]).await;
+            serde_json::from_slice::<Value>(&b).unwrap()["result"]["id"].as_str().unwrap().to_string()
+        };
+        // nor is it rolled to a new value from the panel: only a fresh sign-in gives one
+        let (sc, _, _) = call_raw(&mut mcp.app, "PUT", &format!("/client/v4/user/tokens/{id}/value"), vec![("authorization", admin.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+
+        // the approval takes a fresh panel session, not an API token, an agent's grant or an old session
+        let reg = json!({ "client_name": "<b>Evil</b>", "redirect_uris": ["https://agent.example/cb"] });
+        let (_, _, b) = call_raw(&mut mcp.app, "POST", "/client/v4/mcp/register", vec![("content-type", "application/json")], reg.to_string().into_bytes()).await;
+        let client_id = serde_json::from_slice::<Value>(&b).unwrap()["client_id"].as_str().unwrap().to_string();
+        let verifier = "w".repeat(43);
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref());
+        let ask = json!({ "client_id": client_id, "redirect_uri": "https://agent.example/cb", "response_type": "code",
+                          "code_challenge": challenge, "code_challenge_method": "S256", "decision": "allow" });
+        let routes = mcp.app.clone();
+        let approve = |auth: String| {
+            let body = ask.to_string().into_bytes();
+            let mut app = routes.clone();
+            async move { call_raw(&mut app, "POST", "/client/v4/mcp/authorize/approve", vec![("authorization", auth.as_str()), ("content-type", "application/json")], body).await }
+        };
+        for auth in [plain.clone(), grant.clone()] {
+            let (sc, _, _) = approve(auth).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN);
+        }
+        let sid = st.accounts.session(admin.trim_start_matches("Bearer ")).unwrap().session_id.unwrap();
+        st.accounts.age_session(&sid, 11 * 60);
+        let (sc, _, b) = approve(admin.clone()).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&b));
+        let fresh = match st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!(),
+        };
+        // somewhere the client never registered is refused, and nothing is sent there
+        let mut wrong = ask.clone();
+        wrong["redirect_uri"] = json!("https://evil.example/cb");
+        let (sc, _, _) = call_raw(&mut mcp.app, "POST", "/client/v4/mcp/authorize/approve", vec![("authorization", fresh.as_str()), ("content-type", "application/json")], wrong.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let (sc, _, b) = approve(fresh.clone()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let redirect = serde_json::from_slice::<Value>(&b).unwrap()["result"]["redirect"].as_str().unwrap().to_string();
+        let code = redirect.split("code=").nth(1).unwrap().to_string();
+        let trade = |verifier: &str, uri: &str| {
+            format!("grant_type=authorization_code&code={code}&code_verifier={verifier}&client_id={}&redirect_uri={}",
+                percent_encoding::utf8_percent_encode(&client_id, percent_encoding::NON_ALPHANUMERIC),
+                percent_encoding::utf8_percent_encode(uri, percent_encoding::NON_ALPHANUMERIC))
+        };
+        let form = vec![("content-type", "application/x-www-form-urlencoded")];
+        // a wrong verifier spends the code too: it is good for one try
+        let (sc, _, b) = call_raw(&mut mcp.app, "POST", "/client/v4/mcp/token", form.clone(), trade(&"x".repeat(43), "https://agent.example/cb").into_bytes()).await;
+        assert_eq!((sc, serde_json::from_slice::<Value>(&b).unwrap()["error"].clone()), (StatusCode::BAD_REQUEST, json!("invalid_grant")));
+        let (sc, _, _) = call_raw(&mut mcp.app, "POST", "/client/v4/mcp/token", form.clone(), trade(&verifier, "https://agent.example/cb").into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "the code was spent");
+        // turning the agent away sends it back with access_denied, and no code
+        let mut deny = ask.clone();
+        deny["decision"] = json!("deny");
+        let (_, _, b) = call_raw(&mut mcp.app, "POST", "/client/v4/mcp/authorize/approve", vec![("authorization", fresh.as_str()), ("content-type", "application/json")], deny.to_string().into_bytes()).await;
+        assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["result"]["redirect"], "https://agent.example/cb?error=access_denied");
+
+        // the page: the agent's own name is shown as text, framing and inline scripts are refused
+        let q = format!("client_id={}&redirect_uri=https%3A%2F%2Fagent.example%2Fcb&response_type=code&code_challenge={challenge}&code_challenge_method=S256",
+            percent_encoding::utf8_percent_encode(&client_id, percent_encoding::NON_ALPHANUMERIC));
+        let (sc, h, b) = call_raw(&mut mcp.app, "GET", &format!("/client/v4/mcp/authorize?{q}"), vec![], vec![]).await;
+        let html = String::from_utf8_lossy(&b);
+        assert_eq!(sc, StatusCode::OK);
+        assert!(html.contains("&lt;b&gt;Evil&lt;/b&gt;") && !html.contains("<b>Evil"), "{html}");
+        let csp = h.get("content-security-policy").and_then(|v| v.to_str().ok()).unwrap_or_default();
+        assert!(csp.contains("frame-ancestors 'none'") && csp.contains("script-src 'self';"), "{csp}");
+        let (sc, _, _) = call_raw(&mut mcp.app, "GET", &format!("/client/v4/mcp/authorize?{}", q.replace("agent.example", "evil.example")), vec![], vec![]).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        // a registration that is not this fleet's is not one
+        let forged = format!("{}{}", &client_id[..client_id.len() - 2], if client_id.ends_with("AA") { "AB" } else { "AA" });
+        let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+        let (sc, _, _) = call_raw(&mut mcp.app, "GET", &format!("/client/v4/mcp/authorize?{}", q.replace(&enc(&client_id), &enc(&forged))), vec![], vec![]).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        // nor does registration take somewhere to send the browser that is not https or this computer
+        let reg = json!({ "redirect_uris": ["http://evil.example/cb"] });
+        let (sc, _, _) = call_raw(&mut mcp.app, "POST", "/client/v4/mcp/register", vec![("content-type", "application/json")], reg.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1777,14 +2088,14 @@ mod tests {
             Login::Session(token, _) => format!("Bearer {token}"),
             _ => panic!(),
         };
-        mcp.auth = viewer;
+        mcp.auth = agent_of(&mut mcp, &viewer).await;
         let r = mcp.tool("fucf_zone_get", json!({ "zone_id": z })).await;
         assert_eq!(r["isError"], true, "another user's zone: {r}");
         let r = mcp.tool("fucf_zones_list", json!({})).await;
         assert_eq!(text(&r, 1), "[]", "{r}");
 
         // the admin again: the generic tool and the account-level form, the catalogue's search
-        mcp.auth = admin;
+        mcp.auth = agent_of(&mut mcp, &admin).await;
         let r = mcp.tool(GENERIC, json!({ "method": "GET", "path": format!("/client/v4/accounts/{}/workers/scripts", crate::tokens::account_id()) })).await;
         assert_eq!(r["isError"], false, "{r}");
         let r = mcp.tool("fucf_api_catalogue", json!({ "search": "kv keys" })).await;

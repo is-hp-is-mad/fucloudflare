@@ -6,7 +6,6 @@ use crate::items::{LocalProxyRule, ProxyUpstream};
 use bytes::Bytes;
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -254,9 +253,10 @@ pub async fn forward(
         .map(str::to_string)
         .unwrap_or_else(|| host.to_string());
 
-    let is_upgrade = req.version() == hyper::Version::HTTP_11 && req.headers().contains_key(header::UPGRADE);
-    let on_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut req));
-    let upgrade_proto = req.headers().get(header::UPGRADE).cloned().filter(|_| is_upgrade);
+    // WebSocket only, as in `Edge::fetch` (see `wants_websocket`); any other `Upgrade` is dropped below
+    let on_upgrade = super::client_upgrade(&mut req);
+    let is_upgrade = on_upgrade.is_some();
+    let upgrade_proto = is_upgrade.then(|| HeaderValue::from_static("websocket"));
 
     let (parts, body) = req.into_parts();
     let method = parts.method;
@@ -362,30 +362,16 @@ pub async fn forward(
     };
 
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-        let Some(client_side) = on_upgrade else {
+        let Some(client) = on_upgrade else {
             return Err(EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, "unexpected protocol switch by upstream"));
         };
-        let origin_side = hyper::upgrade::on(&mut resp);
-        tokio::spawn(async move {
-            if let (Ok(c), Ok(o)) = tokio::join!(client_side, origin_side) {
-                let _ = super::copy_bidirectional_idle(
-                    &mut TokioIo::new(c),
-                    &mut TokioIo::new(o),
-                    std::time::Duration::from_secs(300),
-                )
-                .await;
-            }
-        });
-        let (mut rparts, _) = resp.into_parts();
+        let mut out = super::switch_to_websocket(client, &mut resp);
         for name in &rule.strip_response_headers {
             if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
-                rparts.headers.remove(hn);
+                out.headers_mut().remove(hn);
             }
         }
-        set_headers(&mut rparts.headers, &rule.set_response_headers);
-        let mut out = Response::new(full(Bytes::new()));
-        *out.status_mut() = rparts.status;
-        *out.headers_mut() = rparts.headers;
+        set_headers(out.headers_mut(), &rule.set_response_headers);
         return Ok(out);
     }
 
@@ -419,7 +405,7 @@ mod tests {
     use crate::edge::waf::Waf;
     use crate::store::Store;
     use http_body_util::BodyExt;
-    use hyper_util::rt::TokioTimer;
+    use hyper_util::rt::{TokioIo, TokioTimer};
     use serde_json::json;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;

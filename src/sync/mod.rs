@@ -71,6 +71,11 @@ pub trait SyncProvider: Send + Sync + 'static {
     fn epoch(&self) -> String;
     fn export_since(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String>;
     fn merge_delta(&self, delta: &DomainDelta, clock: &HlcClock) -> Result<bool, String>;
+    /// Everything, for a backup (crate::backup): what a full resync hands a
+    /// peer, less whatever only a live node may hold.
+    fn export_for_backup(&self) -> Result<DomainDelta, String> {
+        self.export_since(0, None)
+    }
     /// Handed out only to a peer that asks for the domain by name, and never
     /// pushed: a build that does not know it is not sent it over and over.
     fn passive(&self) -> bool {
@@ -108,6 +113,8 @@ pub struct PeerSync {
     pub accounts: Arc<Accounts>,
     pub fleet: Arc<Fleet>,
     pub clock: Arc<HlcClock>,
+    /// What this node presents to its peers: the fleet's token, or an
+    /// accelerate node's credential (crate::fleetkey).
     pub token: String,
     pub edge_ips: Vec<IpAddr>,
     pub node_name: Option<String>,
@@ -210,7 +217,7 @@ impl PeerSync {
             // a node spoken to by its address answers sync itself (see crate::edge::SYNC_DIRECT);
             // one found by a name is whichever node that resolves to, and passes sync on to the panel's node
             if target.host.parse::<IpAddr>().is_ok() {
-                req = req.header(crate::edge::SYNC_DIRECT, crate::release::sha256_hex(format!("fucf panel hop\n{}", self.token).as_bytes()));
+                req = req.header(crate::edge::SYNC_DIRECT, crate::fleetkey::direct_seal(&self.token));
             }
             if body.is_some() {
                 req = req.header("content-type", "application/json");
@@ -243,8 +250,10 @@ impl PeerSync {
     }
 
     /// Call the API of the first peer that answers (in the order of
-    /// `--peers`) with the fleet token: how an accelerate node, which keeps
-    /// no configuration, changes the fleet's (see crate::detect::register).
+    /// `--peers`) with the fleet token or this node's accelerate credential:
+    /// how an accelerate node, which keeps no configuration, changes the
+    /// fleet's (see crate::detect::register; a credential adds and fills in
+    /// only its own node's record).
     pub async fn call_peers(&self, method: hyper::Method, path: &str, body: Value) -> Result<Value, String> {
         let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
         let mut failures = Vec::new();

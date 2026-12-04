@@ -224,11 +224,13 @@ fn groups_of(v: &Value) -> Vec<String> {
     }
 }
 
-/// The identity in a provider's claims. An e-mail address the provider says
-/// is not verified (`email_verified: false`) is left out.
-pub fn identity(claims: &Value, groups_claim: &str) -> Identity {
+/// The identity in a provider's claims. An e-mail address is kept only when
+/// the provider says it verified it (`email_verified: true`), or the
+/// settings trust the provider's addresses (`trust_email`); without that,
+/// rules on addresses and domains cannot match, and groups still can.
+pub fn identity(claims: &Value, groups_claim: &str, trust_email: bool) -> Identity {
     let text = |k: &str| claims[k].as_str().map(str::trim).unwrap_or_default().to_string();
-    let verified = claims["email_verified"].as_bool() != Some(false);
+    let verified = trust_email || crate::oauth::email_verified(claims);
     let email = text("email").to_ascii_lowercase();
     let email = if verified && email.contains('@') && email.len() <= 254 && !email.chars().any(char::is_whitespace) { email } else { String::new() };
     let mut groups: Vec<String> = groups_of(&claims[groups_claim]).into_iter().filter(|g| !g.is_empty() && g.len() <= 128 && !g.chars().any(char::is_control)).collect();
@@ -263,9 +265,9 @@ mod tests {
         let (pair, jwks) = issuer_key();
         let now = 1_800_000_000;
         let x = Expect { issuer: "https://auth.example.com", client_id: "access", nonce: "n1", now };
-        let good = serde_json::json!({ "iss": "https://auth.example.com", "aud": "access", "sub": "u1", "exp": now + 300, "iat": now, "nonce": "n1", "email": "A@Example.com" });
+        let good = serde_json::json!({ "iss": "https://auth.example.com", "aud": "access", "sub": "u1", "exp": now + 300, "iat": now, "nonce": "n1", "email": "A@Example.com", "email_verified": true });
         let claims = check_id_token(&token(&pair, &good), &jwks, &x).unwrap();
-        assert_eq!(identity(&claims, "groups").email, "a@example.com");
+        assert_eq!(identity(&claims, "groups", false).email, "a@example.com");
         let with = |k: &str, v: Value| {
             let mut c = good.clone();
             c[k] = v;
@@ -290,10 +292,13 @@ mod tests {
 
     #[test]
     fn an_unverified_address_does_not_count_and_groups_come_from_the_named_claim() {
-        let id = identity(&serde_json::json!({ "sub": "u", "email": "a@example.com", "email_verified": false, "role": "admin" }), "role");
+        let id = identity(&serde_json::json!({ "sub": "u", "email": "a@example.com", "email_verified": false, "role": "admin" }), "role", false);
         assert_eq!(id.email, "");
         assert_eq!(id.groups, vec!["admin".to_string()]);
-        let id = identity(&serde_json::json!({ "sub": "u", "groups": ["a", "b", 3] }), "groups");
+        let id = identity(&serde_json::json!({ "sub": "u", "email": "a@example.com", "groups": ["a", "b", 3] }), "groups", false);
+        assert_eq!(id.email, "", "a provider that does not say it checked the address is not taken at its word");
         assert_eq!(id.groups, vec!["a".to_string(), "b".to_string()]);
+        let id = identity(&serde_json::json!({ "sub": "u", "email": "A@example.com" }), "groups", true);
+        assert_eq!(id.email, "a@example.com", "unless the settings trust the provider's addresses");
     }
 }

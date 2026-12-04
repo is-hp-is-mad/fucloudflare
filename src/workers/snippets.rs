@@ -37,19 +37,21 @@
 //! deadline) fails the request if any matched snippet says `fail`.
 //!
 //! Limits, all smaller than a Worker's (crate::workers): 32 KiB of source,
-//! 25 snippets per zone, 100 ms per snippet, checked by the engine itself:
-//! the script runs through Boa's budgeted evaluation, which hands control
-//! back to us every few thousand instructions, and we stop it once its time
-//! is up, so a runaway loop ends there and then instead of when its thread
-//! gives up. Code that Boa runs inside one of its own built-ins (a callback
-//! of `Array.prototype.map`, a getter called by `JSON.stringify`, ...)
-//! cannot be stopped that way; there the small loop (10 000 iterations per
-//! call, which `String.prototype.repeat` counts against too) and depth (64)
-//! limits still hold, the request stops waiting at the
-//! outer deadline, and the thread that keeps running holds its slot until
-//! it ends: 8 snippet slots on a node, at most 4 for one owner's zones, so a
-//! runaway snippet takes at most part of the node and none of the Workers'
-//! slots. Boa has no heap limit; memory is bounded only by these limits and
+//! 25 snippets per zone, and the CPU time of one snippet (`snippet_cpu_ms`
+//! of `PATCH /workers/limits`, 100 ms unless an administrator changes it),
+//! checked by the engine itself: the script runs through Boa's budgeted
+//! evaluation, which hands control back to us every few thousand
+//! instructions, and we stop it once its time is up, so a runaway loop ends
+//! there and then instead of when its thread gives up. Code that Boa runs
+//! inside one of its own built-ins (a callback of `Array.prototype.map`, a
+//! getter called by `JSON.stringify`, ...) never hands control back; there
+//! the instruction budget of crate::workers::cpu ends it, and the small
+//! loop (10 000 iterations per call, which `String.prototype.repeat` counts
+//! against too) and depth (64) limits still hold. Should a run still go on
+//! past its time, the request stops waiting at the outer deadline, and the
+//! thread holds its slot until it ends: 8 snippet slots on a node, at most
+//! 4 for one owner's zones, so a runaway snippet takes at most part of the
+//! node and none of the Workers' slots. Boa has no heap limit; memory is bounded only by these limits and
 //! the size of what goes in and out (headers, URL).
 //!
 //! Why someone who is not an administrator may write snippets in their own
@@ -61,7 +63,7 @@
 //! transform rules anyway. The new thing is the CPU it costs, which the
 //! limits above and the per-owner slots keep to that owner's share.
 
-use super::{describe, transform};
+use super::{cpu, describe, transform};
 use crate::edge::{Body, EdgeError};
 use crate::expr::{Expr, ReqInfo};
 use crate::items::{Item, Meta, PROTECTED_HEADERS};
@@ -70,16 +72,14 @@ use crate::sync::SyncMeta;
 use boa_engine::builtins::promise::PromiseState;
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::property::Attribute;
-use boa_engine::{js_string, Context, JsError, JsString, Script, Source};
+use boa_engine::{js_string, Context, JsError, JsString};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const PRELUDE: &str = include_str!("snippet.js");
 /// Bytes of a snippet's source.
@@ -88,7 +88,9 @@ pub const MAX_SOURCE: usize = 32 * 1024;
 pub const MAX_PER_ZONE: usize = 25;
 /// Bytes of a snippet's name, which is `[a-z0-9_]` as Cloudflare's are.
 const MAX_NAME: usize = 50;
-/// The time one snippet may run (Workers: 30 s).
+/// The time one snippet may run unless the account's limits say otherwise
+/// (crate::workers::quota, `snippet_cpu_ms`).
+#[cfg(test)]
 const SNIPPET_TIME: Duration = Duration::from_millis(100);
 /// How long a run waits for a free slot before it counts as failed.
 const SLOT_WAIT: Duration = Duration::from_millis(50);
@@ -101,8 +103,6 @@ const LOOP_LIMIT: u64 = 10_000;
 const RECURSION_LIMIT: usize = 64;
 /// Values on the engine's stack.
 const STACK_LIMIT: usize = 4096;
-/// The engine's "cycles" between two looks at the clock.
-const BUDGET: u32 = 4096;
 /// Snippet runs at once on a node, and for the zones of one owner.
 const SLOTS: usize = 8;
 const OWNER_SLOTS: usize = 4;
@@ -384,42 +384,30 @@ impl Phase {
 
 const TIMED_OUT: &str = "exceeded the time limit";
 
-/// Run `code` in `ctx` until it is done or `deadline` passes: Boa's
-/// budgeted evaluation yields every [`BUDGET`] cycles, and each time it
-/// does we look at the clock. A run stopped this way leaves the context
+/// Run `code` in `ctx` until it is done or its CPU time is spent
+/// (crate::workers::cpu). A run stopped this way leaves the context
 /// half-way through, so the context is never used again after an `Err`.
-fn eval_until(ctx: &mut Context, code: &str, deadline: Instant) -> Result<(), String> {
-    let script = Script::parse(Source::from_bytes(code), None, ctx).map_err(|e| describe(e, ctx))?;
-    let outcome = {
-        let mut run = std::pin::pin!(script.evaluate_async_with_budget(ctx, BUDGET));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        loop {
-            match run.as_mut().poll(&mut cx) {
-                Poll::Ready(result) => break Some(result),
-                Poll::Pending if Instant::now() >= deadline => break None,
-                Poll::Pending => {}
-            }
-        }
-    };
-    match outcome {
-        None => Err(TIMED_OUT.into()),
-        Some(Ok(_)) => Ok(()),
-        Some(Err(e)) => Err(describe(e, ctx)),
-    }
+fn eval_until(ctx: &mut Context, code: &str, meter: &cpu::Meter) -> Result<(), String> {
+    cpu::evaluate(ctx, code, meter).map_err(|e| if cpu::is_exceeded(&e) { cpu::EXCEEDED.to_string() } else { describe(e, ctx) })
 }
 
 /// Run one phase of one snippet in a context of its own. `Ok(None)`: the
 /// snippet has no handler for this phase. `Ok(Some(out))`: the JSON the
 /// prelude left (`url` and / or `headers`, and `logs`), not yet checked.
-fn run_one(source: &str, phase: Phase, input: &Value, deadline: Instant) -> Result<Option<Value>, String> {
-    let mut ctx = Context::default();
+fn run_one(source: &str, phase: Phase, input: &Value, cpu_ms: u64) -> Result<Option<Value>, String> {
+    // The prelude is the runtime's work, not the snippet's: its
+    // instructions are added to the budget and the clock starts after it.
+    static SETUP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| cpu::cost_of(|ctx, meter| eval_until(ctx, PRELUDE, meter)));
+    let meter = cpu::Meter::start(cpu_ms);
+    let mut ctx = cpu::context(cpu_ms, *SETUP, &meter)?;
     ctx.runtime_limits_mut().set_loop_iteration_limit(LOOP_LIMIT);
     ctx.runtime_limits_mut().set_recursion_limit(RECURSION_LIMIT);
     ctx.runtime_limits_mut().set_stack_size_limit(STACK_LIMIT);
-    eval_until(&mut ctx, PRELUDE, deadline).map_err(|e| format!("prelude: {e}"))?;
+    eval_until(&mut ctx, PRELUDE, &meter).map_err(|e| format!("prelude: {e}"))?;
+    meter.restart();
     ctx.register_global_property(js_string!("__input"), JsString::from(input.to_string()), Attribute::all()).map_err(|e| e.to_string())?;
-    eval_until(&mut ctx, &transform(source), deadline)?;
-    eval_until(&mut ctx, "__snippetRun()", deadline)?;
+    eval_until(&mut ctx, &transform(source), &meter)?;
+    eval_until(&mut ctx, "__snippetRun()", &meter)?;
 
     let global = ctx.global_object();
     let promise = global.get(js_string!("__promise"), &mut ctx).map_err(|e| describe(e, &mut ctx))?;
@@ -447,6 +435,8 @@ struct Run {
     phase: Phase,
     request: RequestView,
     response: Option<ResponseView>,
+    /// The CPU milliseconds of one snippet.
+    cpu_ms: u64,
 }
 
 /// Why a run gave no result.
@@ -473,8 +463,7 @@ fn run_steps(mut run: Run) -> Result<(RequestView, Option<ResponseView>), Failed
             "request": run.request.json(),
             "response": run.response.as_ref().map(|r| json!({ "status": r.status, "headers": r.headers })),
         });
-        let deadline = Instant::now() + SNIPPET_TIME;
-        let result = run_one(&step.script, run.phase, &input, deadline).and_then(|out| {
+        let result = run_one(&step.script, run.phase, &input, run.cpu_ms).and_then(|out| {
             let Some(out) = out else { return Ok(None) };
             for line in out.get("logs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                 tracing::info!(zone = %run.zone, snippet = %step.name, "{line}");
@@ -546,7 +535,7 @@ impl Drop for OwnerSlot {
 async fn run_blocking(owner: &str, run: Run) -> Result<(RequestView, Option<ResponseView>), Failed> {
     let owner_slot = OwnerSlot::take(owner).ok_or(Failed::Busy)?;
     let slot = tokio::time::timeout(SLOT_WAIT, RUN_SLOTS.acquire()).await.map_err(|_| Failed::Busy)?.map_err(|_| Failed::Busy)?;
-    let outer = SNIPPET_TIME * run.steps.len() as u32 + GRACE;
+    let outer = Duration::from_millis(run.cpu_ms) * run.steps.len() as u32 + GRACE;
     let task = tokio::task::spawn_blocking(move || {
         let _held = (slot, owner_slot);
         run_steps(run)
@@ -589,12 +578,14 @@ pub struct Matched {
     steps: Vec<Arc<Snippet>>,
     /// The request as the request half left it.
     request: RequestView,
+    cpu_ms: u64,
 }
 
 /// The request half (see the module docs): run the zone's snippets whose
 /// expression matches on `info` and `headers` and apply what they left.
 /// `None`: no snippet matched, and the response half has nothing to do.
-pub async fn on_request(zone: &ZoneSnap, info: &mut ReqInfo, headers: &mut HeaderMap) -> Result<Option<Matched>, EdgeError> {
+/// `cpu_ms` is the CPU time of one snippet (crate::workers::quota).
+pub async fn on_request(zone: &ZoneSnap, cpu_ms: u64, info: &mut ReqInfo, headers: &mut HeaderMap) -> Result<Option<Matched>, EdgeError> {
     let steps: Vec<Arc<Snippet>> = zone.snippets.iter().filter(|(_, e)| e.matches(info)).map(|(s, _)| s.clone()).collect();
     if steps.is_empty() {
         return Ok(None);
@@ -602,7 +593,7 @@ pub async fn on_request(zone: &ZoneSnap, info: &mut ReqInfo, headers: &mut Heade
     let zone_id = zone.zone.id.clone();
     let owner = zone.zone.owner.clone().unwrap_or_else(|| format!("zone:{zone_id}"));
     let before = RequestView::of(info, headers);
-    let run = Run { zone: zone_id.clone(), steps: steps.clone(), phase: Phase::Request, request: before.clone(), response: None };
+    let run = Run { zone: zone_id.clone(), steps: steps.clone(), phase: Phase::Request, request: before.clone(), response: None, cpu_ms };
     let result = run_blocking(&owner, run).await;
     let request = match settle(&zone_id, &steps, result)? {
         Some((after, _)) => {
@@ -614,13 +605,13 @@ pub async fn on_request(zone: &ZoneSnap, info: &mut ReqInfo, headers: &mut Heade
         }
         None => before,
     };
-    Ok(Some(Matched { zone: zone_id, owner, steps, request }))
+    Ok(Some(Matched { zone: zone_id, owner, steps, request, cpu_ms }))
 }
 
 /// The response half: the same snippets on the answer's headers.
 pub async fn on_response(m: &Matched, resp: &mut Response<Body>) -> Result<(), EdgeError> {
     let before = ResponseView { status: resp.status().as_u16(), headers: pairs(resp.headers()) };
-    let run = Run { zone: m.zone.clone(), steps: m.steps.clone(), phase: Phase::Response, request: m.request.clone(), response: Some(before.clone()) };
+    let run = Run { zone: m.zone.clone(), steps: m.steps.clone(), phase: Phase::Response, request: m.request.clone(), response: Some(before.clone()), cpu_ms: m.cpu_ms };
     let result = run_blocking(&m.owner, run).await;
     if let Some((_, Some(after))) = settle(&m.zone, &m.steps, result)? {
         apply_headers(resp.headers_mut(), &before.headers, &after.headers);
@@ -670,11 +661,11 @@ mod tests {
     }
 
     fn on_request_now(steps: Vec<Arc<Snippet>>) -> Result<RequestView, Failed> {
-        run_steps(Run { zone: "zone-1".into(), steps, phase: Phase::Request, request: request(), response: None }).map(|(r, _)| r)
+        run_steps(Run { zone: "zone-1".into(), steps, phase: Phase::Request, request: request(), response: None, cpu_ms: SNIPPET_TIME.as_millis() as u64 }).map(|(r, _)| r)
     }
 
     fn on_response_now(steps: Vec<Arc<Snippet>>) -> Result<ResponseView, Failed> {
-        run_steps(Run { zone: "zone-1".into(), steps, phase: Phase::Response, request: request(), response: Some(response()) }).map(|(_, r)| r.unwrap())
+        run_steps(Run { zone: "zone-1".into(), steps, phase: Phase::Response, request: request(), response: Some(response()), cpu_ms: SNIPPET_TIME.as_millis() as u64 }).map(|(_, r)| r.unwrap())
     }
 
     fn header<'a>(list: &'a [(String, String)], name: &str) -> Vec<&'a str> {
@@ -880,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn runaway_snippets_are_stopped_by_the_loop_limit_and_the_clock() {
+    fn runaway_snippets_are_stopped_by_the_loop_limit_and_their_cpu_time() {
         // one loop: the loop limit
         let why = failure(on_request_now(vec![snippet("spin", "export default { request(r) { while (true) {} } };")]));
         assert!(why.to_ascii_lowercase().contains("loop"), "{why}");
@@ -888,13 +879,23 @@ mod tests {
         let nested = "function inner() { for (let i = 0; i < 9000; i++) {} }
             function outer() { for (let i = 0; i < 9000; i++) inner(); }
             export default { request(r) { for (let i = 0; i < 9000; i++) outer(); } };";
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let why = failure(on_request_now(vec![snippet("nested", nested)]));
-        assert_eq!(why, TIMED_OUT);
+        assert_eq!(why, cpu::EXCEEDED);
         assert!(started.elapsed() < SNIPPET_TIME * 10, "stopped soon after its time: {:?}", started.elapsed());
         // the top level of the script counts too
         let why = failure(on_request_now(vec![snippet("top", &format!("{nested}\nfor (let i = 0; i < 9000; i++) outer();"))]));
-        assert_eq!(why, TIMED_OUT);
+        assert_eq!(why, cpu::EXCEEDED);
+        // a recursive function that is never too deep but never ends either
+        let why = failure(on_request_now(vec![snippet("fib", "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }\nexport default { request(r) { fib(60); } };")]));
+        assert_eq!(why, cpu::EXCEEDED);
+        // callbacks that a built-in calls never hand control back: the instruction budget ends them
+        let maps = "const a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+            export default { request(r) { a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => 0)))))))); } };";
+        let started = std::time::Instant::now();
+        let why = failure(on_request_now(vec![snippet("maps", maps)]));
+        assert_eq!(why, cpu::EXCEEDED);
+        assert!(started.elapsed() < Duration::from_secs(10), "the thread came back: {:?}", started.elapsed());
         // deep recursion: the depth limit
         let why = failure(on_request_now(vec![snippet("deep", "function f(n) { return f(n + 1); }\nexport default { request(r) { f(0); } };")]));
         assert!(why.contains("recursive calls"), "{why}");
@@ -906,7 +907,7 @@ mod tests {
     #[test]
     fn console_lines_are_kept_short_and_few_and_do_not_break_the_snippet() {
         let s = snippet("logs", "const long = 'x'.repeat(2000);\nexport default { request(r) { for (let i = 0; i < 50; i++) console.log('line', i, { a: 1 }, long); r.headers.set('x-ok', '1'); } };");
-        let out = run_one(&s.script, Phase::Request, &json!({ "phase": "request", "protect": PROTECTED_HEADERS, "request": request().json() }), Instant::now() + SNIPPET_TIME).unwrap().unwrap();
+        let out = run_one(&s.script, Phase::Request, &json!({ "phase": "request", "protect": PROTECTED_HEADERS, "request": request().json() }), SNIPPET_TIME.as_millis() as u64).unwrap().unwrap();
         let logs = out["logs"].as_array().unwrap();
         assert_eq!(logs.len(), 20);
         assert!(logs.iter().all(|l| l.as_str().unwrap().len() <= 512 + "log: ".len()));

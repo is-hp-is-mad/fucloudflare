@@ -14,6 +14,7 @@
 
 pub mod analytics_engine;
 pub mod auth_service;
+pub mod cpu;
 pub mod cron;
 pub mod crypto;
 pub mod db;
@@ -22,6 +23,7 @@ pub mod hyperdrive;
 pub mod kv;
 pub mod services;
 pub mod snippets;
+pub mod quota;
 pub mod upload;
 pub mod workflows;
 
@@ -83,20 +85,53 @@ struct State {
     /// wrote in this invocation (see [`host_ae_write`]).
     allowed_ae: HashSet<String>,
     ae_points: u32,
+    /// The CPU milliseconds of the invocation (crate::workers::cpu).
+    cpu_ms: u64,
 }
 
 impl State {
     /// The state for one invocation of `script`; must be called inside the
     /// tokio runtime, whose handle the host functions block on.
     fn new(edge: Arc<Edge>, snap: Arc<Snapshot>, script: &WorkerScript, info: ReqInfo, bodies: Vec<Bytes>) -> Self {
+        let cpu_ms = snap.worker_limits.cpu_ms_for(script.owner.as_deref());
+        // Bindings are checked when they are written (crate::api); here
+        // again, so that a binding left over from before an object changed
+        // hands reaches nothing of another account (crate::tenancy).
+        let owner = script.owner.as_deref();
+        let fits = |to: Option<&str>| crate::tenancy::may_reference(owner, to);
+        let kv = edge.kv.get().cloned();
+        let d1 = edge.d1.get().cloned();
+        let allowed_kv = script
+            .kv_bindings
+            .values()
+            .filter(|id| owner.is_none() || kv.as_ref().and_then(|k| k.get_namespace(id)).is_some_and(|ns| fits(ns.owner.as_deref())))
+            .cloned()
+            .collect();
+        let allowed_d1 = script
+            .d1_bindings
+            .values()
+            .filter(|id| owner.is_none() || d1.as_ref().and_then(|d| d.get_database(id)).is_some_and(|db| fits(db.owner.as_deref())))
+            .cloned()
+            .collect();
+        let allowed_workflows = edge.store.with_data(|d| {
+            script
+                .workflow_bindings
+                .values()
+                .filter(|name| owner.is_none() || d.workflows.iter().any(|wf| &wf.name == *name && fits(wf.owner.as_deref())))
+                .cloned()
+                .collect()
+        });
+        // Hyperdrive and Analytics Engine are the administrators' alone (see crate::api)
+        let admins = owner.is_none();
         let hyperdrive_env = script
             .hyperdrive_bindings
             .iter()
+            .filter(|_| admins)
             .map(|(name, id)| (name.clone(), hyperdrive::binding_env(id, edge.store.get_hyperdrive_config(id).as_ref())))
             .collect();
         State {
-            kv: edge.kv.get().cloned(),
-            d1: edge.d1.get().cloned(),
+            kv,
+            d1,
             edge,
             snap,
             info,
@@ -105,13 +140,14 @@ impl State {
             bodies,
             put_bytes: 0,
             subrequests: 0,
-            allowed_kv: script.kv_bindings.values().cloned().collect(),
-            allowed_d1: script.d1_bindings.values().cloned().collect(),
-            allowed_hyperdrive: script.hyperdrive_bindings.values().cloned().collect(),
+            allowed_kv,
+            allowed_d1,
+            allowed_hyperdrive: script.hyperdrive_bindings.values().filter(|_| admins).cloned().collect(),
             hyperdrive_env,
-            allowed_workflows: script.workflow_bindings.values().cloned().collect(),
-            allowed_ae: script.analytics_engine_bindings.values().cloned().collect(),
+            allowed_workflows,
+            allowed_ae: script.analytics_engine_bindings.values().filter(|_| admins).cloned().collect(),
             ae_points: 0,
+            cpu_ms,
         }
     }
 }
@@ -597,13 +633,28 @@ impl Handler {
 /// where a job left behind by a failed request could run inside the next one
 /// with that request's host state. Swapping the engine means rewriting this
 /// function and the host functions above, nothing else.
-fn invoke(script: &WorkerScript, handler: Handler, input: String) -> Result<String, String> {
-    let mut ctx = Context::default();
+///
+/// The invocation may spend `cpu_ms` of CPU (crate::workers::cpu), the
+/// prelude not counted; the clock is read between the instructions of the top-level code and before
+/// every promise job, and an instruction budget stops what runs in between.
+fn invoke(script: &WorkerScript, handler: Handler, input: String, cpu_ms: u64) -> Result<String, String> {
+    // What the prelude costs is the runtime's, not the script's: its
+    // instructions are added to the budget and the clock starts after it.
+    static SETUP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        cpu::cost_of(|ctx, meter| {
+            register_natives(ctx)?;
+            cpu::evaluate(ctx, PRELUDE, meter).map_err(|e| describe(e, ctx))
+        })
+    });
+    let meter = cpu::Meter::start(cpu_ms);
+    let mut ctx = cpu::context(cpu_ms, *SETUP, &meter)?;
     ctx.runtime_limits_mut().set_loop_iteration_limit(LOOP_LIMIT);
     ctx.runtime_limits_mut().set_recursion_limit(400);
+    let fail = |e: JsError, ctx: &mut Context| if cpu::is_exceeded(&e) { cpu::EXCEEDED.to_string() } else { describe(e, ctx) };
 
     register_natives(&mut ctx)?;
-    ctx.eval(Source::from_bytes(PRELUDE)).map_err(|e| format!("prelude: {}", describe(e, &mut ctx)))?;
+    cpu::evaluate(&mut ctx, PRELUDE, &meter).map_err(|e| format!("prelude: {}", fail(e, &mut ctx)))?;
+    meter.restart();
 
     let env = env_json(script);
     for (name, value) in [(js_string!("__input"), input), (js_string!("__env"), env)] {
@@ -611,9 +662,12 @@ fn invoke(script: &WorkerScript, handler: Handler, input: String) -> Result<Stri
     }
 
     let code = transform(&script.script);
-    ctx.eval(Source::from_bytes(&code)).map_err(|e| describe(e, &mut ctx))?;
-    ctx.eval(Source::from_bytes(handler.call())).map_err(|e| describe(e, &mut ctx))?;
-    ctx.run_jobs().map_err(|e| describe(e, &mut ctx))?;
+    cpu::evaluate(&mut ctx, &code, &meter).map_err(|e| fail(e, &mut ctx))?;
+    cpu::evaluate(&mut ctx, handler.call(), &meter).map_err(|e| fail(e, &mut ctx))?;
+    ctx.run_jobs().map_err(|e| fail(e, &mut ctx))?;
+    if cpu::ran_out(&ctx) {
+        return Err(cpu::EXCEEDED.to_string());
+    }
 
     if let Some(err) = global_string(&mut ctx, js_string!("__err")) {
         return Err(err);
@@ -671,10 +725,11 @@ async fn run_handler<T: Send + 'static>(
         .await
         .map_err(|_| RunError::Busy)?
         .map_err(|_| RunError::Closed)?;
+    let cpu_ms = state.cpu_ms;
     let task = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let _state = InstalledState::install(state);
-        finish(invoke(&script, handler, input)?)
+        finish(invoke(&script, handler, input, cpu_ms)?)
     });
     match tokio::time::timeout(WALL_LIMIT, task).await {
         Err(_) => Err(RunError::TimedOut),
@@ -862,6 +917,8 @@ mod tests {
         assert!(headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("subject") && v == "Hello"));
 
         let script = WorkerScript {
+            secret_vars: None,
+            owner: None,
             name: "mail-router".into(),
             script: r#"
                 export default {
@@ -953,6 +1010,8 @@ mod tests {
         let edge = Arc::new(edge_val);
 
         let script = WorkerScript {
+            secret_vars: None,
+            owner: None,
             name: "hd-worker".into(),
             script: r#"
                 export default {
@@ -1025,6 +1084,8 @@ mod tests {
         edge_val.analytics_engine.enable(&dir.join("analytics-engine.sqlite"), 90, 16).unwrap();
         let edge = Arc::new(edge_val);
         let script = WorkerScript {
+            secret_vars: None,
+            owner: None,
             name: "ae-worker".into(),
             script: r#"
                 export default {
@@ -1106,6 +1167,8 @@ mod tests {
         let edge = Arc::new(edge_val);
 
         let script = WorkerScript {
+            secret_vars: None,
+            owner: None,
             name: "m2-worker".into(),
             script: r#"
                 export default {
@@ -1143,6 +1206,11 @@ mod tests {
                         const hKey = await crypto.subtle.importKey("raw", enc.encode("secret"), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
                         const hSig = await crypto.subtle.sign("HMAC", hKey, bytes);
                         const hOk = await crypto.subtle.verify("HMAC", hKey, hSig, bytes);
+                        // RFC 6238's SHA-1 key at T=59: the counter 1
+                        const tKey = await crypto.subtle.importKey("raw", enc.encode("12345678901234567890"), { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+                        const tMac = new Uint8Array(await crypto.subtle.sign("HMAC", tKey, new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1])));
+                        const tOff = tMac[19] & 15;
+                        const totp = (((tMac[tOff] & 127) << 24) | (tMac[tOff + 1] << 16) | (tMac[tOff + 2] << 8) | tMac[tOff + 3]) % 100000000;
 
                         const ec = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
                         const eSig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, ec.privateKey, bytes);
@@ -1163,6 +1231,7 @@ mod tests {
                             d1UndefinedErr: undErr,
                             shaLen: sha.length,
                             hmacOk: hOk,
+                            totp,
                             ecdsaOk: eOk,
                             aesRoundTrip: pt,
                             uuidLen: uuid.length,
@@ -1206,6 +1275,7 @@ mod tests {
         assert_eq!(v["d1UndefinedErr"], true);
         assert_eq!(v["shaLen"], 32);
         assert_eq!(v["hmacOk"], true);
+        assert_eq!(v["totp"], 94287082, "RFC 6238 SHA-1 vector");
         assert_eq!(v["ecdsaOk"], true);
         assert_eq!(v["aesRoundTrip"], "hello-fucf");
         assert_eq!(v["uuidLen"], 36);
@@ -1243,6 +1313,8 @@ mod tests {
         let pkcs8_b64 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCm7Bz6h24lK4NcqPbzbSGty7tHeaGKRMO1Zwuf9Z9hkR2fQbYZvpS7ehvbnd9k3eLyYRiu1YG7E9yefj44omWpTGfxzdHMQIAD0ZRjScCUmc8OcQ2rQ3rHZasUv+i9koBw63H/2jEMq7TmmARwlcTJLy5/mNvRmBxG2FTA8rXWVm1TZlRsZlVnR0mzr66wFPncqtk3IDmG0CYcghb5Xnz2jC9eajyhQumymZO9EVvIgPwMX8oGBoXSTMKwbWTgV+OsbblljPFzegCmipZMnRcyF4se8fxN/tH3ufdbonNa0+2YLteTheZzBNPdx65GTHXLBDfG3qqEVUCw8ci74rg/AgMBAAECggEATshG3xmXa1SvscaPk5Gw4Rm0gQYPr7ZH1nDVpEAl4sM+g2FcxKbWBOwbhNpsyusMx4/7Od1MVxMHQAjebhV7vN1ye8ZEHE5e/S5oBjqTea9kcfD63hfBtaWvCuKOwxaHp4QAcJy3JL9P6Lvb8JVHZRrvK8rmCPTtd6R3z/9dwlSRb7a31QBGEkuba3UlwKoeDKK2oC3vwZJ5TXJGx1zQ2I5d4nAIOG5Q70/GOHdWPlaMYv0GI7zKgYnJw2btUVfJ4I/0TSj3YV+y3oltOLrmesCEtfcclgJQbG/AYsyh4uJnqDATvqH0fucErzmd9CrxJRSZ/mLLIXmjG4yZ1Qoe9QKBgQDhrDkL38QX1tbz/ScZCWirWyO2xSk+mnuZDnBUqKupGyTxteyENLGTmN9CKqefM8+I3yKwyYH/DE2k3Qx8NqpSh8NujDesCebXEsYo8bqskd03uFRZFVy7BrmVHw5uw9AC+kXuxktHTmJmxsQASri7K1VA9TaHTjyIeFXKCLELKwKBgQC9WrXcAM/qxWoNIP3gE+WtM6/E74mGo+1FfGFNG8ddFYwKyggdw6J4MJKstYmS9BaPbHEX/RepVB+5DA/Me9WbK9eaNs7iLzSJb6WXaxSLbY5OZd5EZvX7wXLBkT/QEnmyaD+Fn9kc3LExzvqIY6DT79JDHViF5XU1CQbhf/WtPQKBgQCuGa/o+TjPK2+pzCPdrOSTTjy/RFwNcCDqc7k1lurYC5j04OUXGY/lzopvAXlP2SjC72JUASHJIjTEe8SmD4ZXJWYgYwyQLRNp2ZIHBHZ/rAh+dDaeg1yG7Sk/YjZAPdC8e1h4XYK2AELqB24uy3a47zVWZ9cpi7Inlq6YrxvnAQKBgFn0Y/zWLfAcRNtj1vfCvBPiQBhQq4bZDXk7M4ZMMhPYjqT5gY2SSPbMLIH75BV5+9W68KcyxzDcFA322vKLydhjpZNPgk0Vm+HGtmYOqr3qF/bKkiLwvt8Q8ZFfjW8tt763o6W5YI1DkrJU39Q3cEn+3maf5FQHw/ykAy7ReUcJAoGAT0gHWzQ6eeSHqPOaBoj9geCYJIEW9+4hLUc+56Z5cpa2egm15VoIRCWcwDwflVPtJoRdgyGTYHWwYjmufixkqgFpYAh/XKrel2UCDyQWS6g4ktYH29YwRD3ClFr62dURJS8h+8zTdcBCqqjPC7i5hp6DwqkL1c6As+R12zDv6Oo=";
         let spki_b64 = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApuwc+oduJSuDXKj2820hrcu7R3mhikTDtWcLn/WfYZEdn0G2Gb6Uu3ob253fZN3i8mEYrtWBuxPcnn4+OKJlqUxn8c3RzECAA9GUY0nAlJnPDnENq0N6x2WrFL/ovZKAcOtx/9oxDKu05pgEcJXEyS8uf5jb0ZgcRthUwPK11lZtU2ZUbGZVZ0dJs6+usBT53KrZNyA5htAmHIIW+V589owvXmo8oULpspmTvRFbyID8DF/KBgaF0kzCsG1k4FfjrG25ZYzxc3oApoqWTJ0XMheLHvH8Tf7R97n3W6JzWtPtmC7Xk4XmcwTT3ceuRkx1ywQ3xt6qhFVAsPHIu+K4PwIDAQAB";
         let script = WorkerScript {
+            secret_vars: None,
+            owner: None,
             name: "rsa-test".into(),
             script: r#"
                 export default {
@@ -1299,6 +1371,8 @@ mod tests {
         let _ = edge.d1.set(d1_store);
 
         let script = WorkerScript {
+            secret_vars: None,
+            owner: None,
             name: "iso-test".into(),
             script: format!(
                 r#"
@@ -1364,6 +1438,8 @@ mod tests {
 
     fn script_named(name: &str, src: &str) -> Arc<WorkerScript> {
         Arc::new(WorkerScript {
+            secret_vars: None,
+            owner: None,
             name: name.into(),
             script: src.into(),
             vars: Default::default(),
@@ -1406,6 +1482,58 @@ mod tests {
             }
             Err(e) => (e.status, hyper::HeaderMap::new(), Bytes::new()),
         }
+    }
+
+    /// Run the scheduled handler of `src` as a script of `owner`: its error,
+    /// and how long the run took.
+    fn scheduled_as(rt: &tokio::runtime::Runtime, edge: &Arc<Edge>, store: &Arc<crate::store::Store>, owner: Option<&str>, src: &str) -> (Result<(), String>, Duration) {
+        let mut script = (*script_named("cpu", src)).clone();
+        script.owner = owner.map(str::to_string);
+        let started = std::time::Instant::now();
+        let out = rt.block_on(run_scheduled(edge.clone(), store.snapshot(), Arc::new(script), "* * * * *", 0));
+        (out, started.elapsed())
+    }
+
+    #[test]
+    fn runaway_scripts_are_stopped_at_their_cpu_limit_and_the_thread_comes_back() {
+        let (dir, store, edge) = test_edge("w-cpu");
+        let rt = one_thread_runtime();
+        let user = Some("user-1");
+        // (well under the default, so that the clock stops these before the loop counter does)
+        rt.block_on(store.set_worker_limits_async(|l| l.changed(&serde_json::json!({ "cpu_ms": 100 })).map_err(crate::store::StoreError::Invalid))).unwrap();
+        let runaway = [
+            // an endless loop in the handler's first, synchronous part: the clock
+            "export default { async scheduled() { while (true) {} } };",
+            // the same after an await, inside a promise job: the instruction budget
+            "export default { async scheduled() { await null; while (true) {} } };",
+            // at the top level of the script
+            "while (true) {}\nexport default { async scheduled() {} };",
+            // a recursive function that is never too deep but never ends either, before and after an await
+            "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }\nexport default { async scheduled() { fib(60); } };",
+            "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }\nexport default { async scheduled() { await null; fib(60); } };",
+            // callbacks a built-in calls, which never hand control back
+            "const a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];\nexport default { async scheduled() { await null; a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => 0)))))))); } };",
+            // one promise job after another, each short
+            "export default { async scheduled() { for (;;) { await null; for (let i = 0; i < 100; i++) {} } } };",
+        ];
+        for src in runaway {
+            let (out, took) = scheduled_as(&rt, &edge, &store, user, src);
+            assert_eq!(out, Err(cpu::EXCEEDED.to_string()), "{src}");
+            assert!(took < Duration::from_secs(10), "stopped soon, not at the wall-clock limit: {took:?} for {src}");
+        }
+        // no try catches it
+        let (out, _) = scheduled_as(&rt, &edge, &store, user, "export default { async scheduled() { try { while (true) {} } catch (e) {} for (;;) {} } };");
+        assert_eq!(out, Err(cpu::EXCEEDED.to_string()));
+        // the same (only) thread runs the next script, which ends normally
+        let (out, _) = scheduled_as(&rt, &edge, &store, user, "export default { async scheduled() { await null; let n = 0; for (let i = 0; i < 1000; i++) n += i; } };");
+        assert_eq!(out, Ok(()));
+
+        // the limit is the account setting: one millisecond for users stops what the administrators' scripts still run
+        rt.block_on(store.set_worker_limits_async(|l| l.changed(&serde_json::json!({ "cpu_ms": 1 })).map_err(crate::store::StoreError::Invalid))).unwrap();
+        let busy = "export default { async scheduled() { await null; let n = 0; for (let i = 0; i < 2000000; i++) n += i; } };";
+        assert_eq!(scheduled_as(&rt, &edge, &store, user, busy).0, Err(cpu::EXCEEDED.to_string()));
+        assert_eq!(scheduled_as(&rt, &edge, &store, None, busy).0, Ok(()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

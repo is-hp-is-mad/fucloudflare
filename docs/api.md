@@ -63,8 +63,12 @@ Errors (HTTP status, `errors[].code`):
 ```
 GET    /api_catalogue                     every route: method, path, permission, summary and section; ?method=, ?search=
                                           (words found in the path, summary or section), page, per_page; any valid token
-POST   /mcp                               the MCP endpoint (below); any valid token, each tool call checked as itself
+POST   /mcp                               the MCP endpoint (below); an agent's grant only, each tool call checked as itself
 GET    /mcp  DELETE                       405 (Allow: POST): no event stream, no sessions
+POST   /mcp/register                      an MCP client registers (no credentials)
+GET    /mcp/authorize                     the page where the owner signs in again and allows the agent
+POST   /mcp/authorize/approve             allow or turn away, with a panel session at most ten minutes old
+POST   /mcp/token                         the code and its verifier for the agent's grant (no credentials)
 ```
 
 ```sh
@@ -84,8 +88,46 @@ document, as the MCP resource names it (the part after `#` is the heading's anch
 
 `POST /client/v4/mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server built into
 every node: the Streamable HTTP transport, protocol version `2025-06-18` (`2025-03-26` is agreed to
-when a client asks for it), answering each POST with one JSON body (no event stream). It takes the
-same credentials as the rest of the API, and a request without them gets the API's own 401.
+when a client asks for it), answering each POST with one JSON body (no event stream).
+
+It takes only an agent's grant, which the agent's owner gives by signing in to the panel again,
+whatever session they already have, two-step verification included. A panel session, an API token,
+the Global API Key and the fleet token are all answered `401` with `WWW-Authenticate: Bearer
+resource_metadata="<base>/.well-known/oauth-protected-resource/client/v4/mcp"`, which MCP clients
+follow (OAuth 2.1 with PKCE, as the MCP authorization spec has it):
+
+```
+GET  /.well-known/oauth-protected-resource[/client/v4/mcp]     resource, authorization_servers
+GET  /.well-known/oauth-authorization-server[/client/v4/mcp]   the endpoints below; S256 only, no client secret
+POST /mcp/register             {"client_name", "redirect_uris": [...]}  (RFC 7591; 201, the client_id)
+GET  /mcp/authorize            ?response_type=code&client_id&redirect_uri&code_challenge&code_challenge_method=S256&state
+POST /mcp/authorize/approve    {the same, "decision": "allow" | "deny"}  with a panel session
+POST /mcp/token                grant_type=authorization_code&code&code_verifier&client_id&redirect_uri
+```
+
+- `<base>` is `https://` and the panel's host (`--panel-host`), else the host asked for (`http://` only
+  for `localhost` and `127.0.0.1`).
+- Registration keeps nothing: the `client_id` is the registration itself, sealed with the fleet's own
+  key, so every node knows it. `redirect_uris` are `https://` addresses, or `http://` to `localhost`,
+  `127.0.0.1` or `[::1]` (any port there, RFC 8252), one to five, no user part or fragment.
+- `/mcp/authorize` is a page of the node's own: it checks the client and the redirect first (an error
+  there is shown on the page, nothing goes back), names the agent and where it goes back to, and has
+  the owner sign in again: password and the second step, a passkey, or single sign-on (with
+  `prompt=login&max_age=0`, back to the page). Then it asks to allow the agent. The page cannot be
+  framed and runs no inline script.
+- Allowing takes a panel session opened in the last ten minutes (an API token, an agent's grant or an
+  older session gets 403); the page signs that session out again and sends the browser back with
+  `code` and `state` (or `error=access_denied`). The code lasts two minutes and is good for one try,
+  for that client, that `redirect_uri` and that verifier.
+- `/mcp/token` answers `{"access_token", "token_type": "Bearer", "expires_in"}`: the grant, an API
+  token of the owner's named `Agent: <client name>`, good for 90 days. It is shown with the other API
+  tokens; there it may be renamed, paused, narrowed with policies (then it does no more than those) or
+  deleted, but not rolled or made to last longer. When it runs out, the agent asks again the same way.
+  There is no refresh token.
+- The grant is taken by the MCP endpoint and by the API requests its tool calls make (and
+  `/user/tokens/verify`), never by the API directly. Through tools it does what its owner may, except
+  their sign-in and credentials (`/account/*`, `/user/tokens`), the panel's users, `/oauth`,
+  `/backup`, replication, and of `/auth_service` only `/auth_service/clients`.
 
 - Methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`
   (and `resources/templates/list`, empty). Notifications (`notifications/initialized`, ...) and
@@ -101,8 +143,9 @@ same credentials as the rest of the API, and a request without them gets the API
   name was pointed at a node (DNS rebinding) cannot use it. Programs send no `Origin`.
 
 A tool call is one API request, made through the API's own router with the caller's credentials: the
-token's policies, the panel role, who owns the zone and every check of the body apply exactly as to a
-request from outside, and nothing can be done through MCP that the same token cannot do directly.
+grant's policies, if any, the owner's panel role, who owns the zone and every check of the body apply
+exactly as to a request from outside, and nothing can be done through MCP that the owner cannot do
+directly.
 The answer becomes a tool result of two text parts: a one-line summary (status, how many items, which
 page of how many) and the API's `result` as JSON (text as it is, such as a Worker's source; base64
 for bytes that are not UTF-8). A refusal or failure is a result with `"isError": true`, carrying the
@@ -129,6 +172,8 @@ come back the same way, so the agent can correct them.
 | `fucf_ruleset_get` | `GET /zones/{zone_id}/rulesets/phases/{phase}/entrypoint` | read-only |
 | `fucf_ruleset_put` | `PUT /zones/{zone_id}/rulesets/phases/{phase}/entrypoint` (rules) | destructive, idempotent |
 | `fucf_workers_list` | `GET /workers/scripts` | read-only |
+| `fucf_workers_limits` | `GET /workers/limits` | read-only |
+| `fucf_workers_limits_update` | `PATCH /workers/limits` | changes (administrators) |
 | `fucf_worker_get` | `GET /workers/scripts/{name}` | read-only |
 | `fucf_worker_upload` | `PUT /workers/scripts/{name}` (script: the JavaScript source) | destructive, idempotent |
 | `fucf_worker_routes_list` | `GET /zones/{zone_id}/workers/routes` | read-only |
@@ -147,11 +192,15 @@ come back the same way, so the agent can correct them.
 | `fucf_fleet_status` | `GET /fleet` | read-only |
 | `fucf_system_info` | `GET /system` | read-only |
 | `fucf_tunnels_list` | `GET /cfd_tunnel` | read-only |
+| `fucf_email_addresses_list` | `GET /email/routing/addresses` | read-only |
+| `fucf_email_address_add` | `POST /email/routing/addresses` (email) | sends the address a mail |
 | `fucf_tunnel_create` | `POST /cfd_tunnel` (tunnel) | |
 | `fucf_certificates_list` | `GET /zones/{zone_id}/ssl/certificate_packs` | read-only |
 | `fucf_request_logs` | `GET /zones/{zone_id}/logs/requests` (since, limit, status, host, path, ip) | read-only |
 | `fucf_vuln_patches_list` | `GET /vuln_patches/rules` (search, cve, kev, action, hits, page, per_page) | read-only |
 | `fucf_vuln_patch_override` | `PATCH /vuln_patches/rules/{rule_id}` (changes) | destructive, idempotent |
+| `fucf_auth_clients_list` | `GET /auth_service/clients` | read-only |
+| `fucf_auth_client_policy_update` | `PATCH /auth_service/clients/{client_id}/policy` (changes) | destructive, idempotent |
 | `fucf_api_catalogue` | `GET /api_catalogue` (search, method, page, per_page) | read-only |
 | `fucf_api_request` | any route: method, path (starting with `/client/v4/`), query, body | destructive |
 
@@ -175,8 +224,10 @@ curl -s -X POST $BASE/mcp -H "Authorization: Bearer $TOKEN" -H "Content-Type: ap
 
 For clients that only start a process and speak MCP over stdio, `fucf mcp --url
 https://panel.example.com/client/v4/mcp` bridges: it reads JSON-RPC lines from stdin, POSTs each to
-the endpoint with the token from the environment variable `FUCF_MCP_TOKEN`, and writes the answers to
-stdout, one per line. It refuses `http://` except to the node itself, so the token does not cross the
+the endpoint with the grant, and writes the answers to stdout, one per line. Run it once with
+`--login` to get the grant: it prints the authorize page's address, takes the browser back on
+`127.0.0.1` and keeps the grant in `$XDG_CONFIG_HOME/fucf/mcp-grant` (else `~/.config/fucf/mcp-grant`,
+readable only by its owner); `FUCF_MCP_TOKEN`, when set, is used instead. It refuses `http://` except to the node itself, so the token does not cross the
 network in clear text. An HTTP error that is not JSON-RPC (a 401 of the API, say) becomes a JSON-RPC
 error (`-32000`) for that request.
 
@@ -333,8 +384,9 @@ curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" 
   name, and the record is left out of zone exports and transfers.
 - A request that reaches the named node goes to the address straight away. One that reaches another
   node is handed to the named node over HTTPS, under the visitor's host name, with a header signed
-  with a key derived from the fleet's API token (only taken from the fleet's node addresses, within
-  60 seconds); that node sends it on to the address. WebSockets and gRPC go along.
+  with a key derived from the fleet's edge secret (only taken from the fleet's node addresses, within
+  60 seconds), over TLS pinned to the fleet's relay identity (see "Between nodes"); that node sends it
+  on to the address. WebSockets and gRPC go along.
 - Several `NODE` records at a name share its requests by their weights; a name has `NODE` records or
   `A` / `AAAA` / `CNAME` records, not both (`409`).
 - The node must be in the node list when the record is written (`400` otherwise). A record whose node
@@ -622,6 +674,10 @@ POST   /auth/oauth/handoff                the session for the sign-in the callba
 
 #### Single sign-on: how the session reaches the panel
 
+The provider's answer must say the address is verified (`email_verified: true`); an address it
+does not say it checked opens no panel account, unless `/oauth/config` has `"trust_email": true`
+(default false: set it only for a provider that does check its users' addresses).
+
 `/auth/oauth/callback` trades the provider's code for its tokens (`{issuer}/token`, with the PKCE
 `code_verifier`; `client_secret` only when one is set), reads the e-mail address from
 `{issuer}/userinfo` (or the ID token) and then sends the browser to `/#/?oauth_handoff=1`. No
@@ -659,7 +715,7 @@ A code that is not found is not spent, so asking again weakens nothing; any othe
 ```
 GET    /account                           who is signed in, sessions, passkeys, whether two-step verification is on
 POST   /account/logout
-POST   /account/password                  {"current", "new"}
+POST   /account/password                  {"current", "new", "keep_tokens"?}: answers {"revoked_tokens"}
 POST   /account/totp/begin                {"secret", "uri", "qr_svg"} for an authenticator app
 POST   /account/totp/enable               {"code"}: answers ten {"backup_codes"}
 POST   /account/two_factor/disable        {"password"}
@@ -669,6 +725,11 @@ POST   /account/passkeys                  the WebAuthn registration
 DELETE /account/passkeys/{id}
 DELETE /account/sessions/{id}             sign one session out
 ```
+
+A panel session lasts 30 days, and ends sooner when unused for 7 days. A new password signs out every other session and revokes the user's API tokens and every grant
+given to an agent, since whoever knew the old password may have made some. With
+`"keep_tokens": true` the API tokens stay; the agents' grants go regardless. An administrator's
+reset of someone's password revokes all of that user's tokens too.
 
 ### Users, single sign-on and the audit trail (admins)
 
@@ -708,9 +769,12 @@ POST   /zones                             a zone made by somebody who is not an 
 ```
 
 On top of their role, users who are not administrators may only read account-level objects
-(Workers, KV, D1, IP lists, steering, proxy rules, nodes, ...): any other method there is `403`
-(code `2010`). A user's API tokens and Global API Key reach no further than the user, whatever
-zones the token names.
+(IP lists, steering, proxy rules, nodes, ...): any other method there is `403` (code `2010`).
+Workers, workflows, KV namespaces and D1 databases are different: each belongs to an account, as a
+zone does, and a user sees and changes only their own (see
+[Workers accounts: owners, CPU time and quotas](#workers-accounts-owners-cpu-time-and-quotas)).
+A user's API tokens and Global API Key reach no further than the user, whatever zones the token
+names.
 
 ### Zone settings
 
@@ -743,6 +807,7 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `origin_check_interval` | `30`: 10 to 3600 seconds between two checks of an address |
 | `session_affinity` | `false`, `true`: requests from one visitor address start with the same origin address |
 | `cache_tier_node` | `""`, or the name of a node (at most 64 bytes): tiered cache, see [Cache](#cache) |
+| `non_secret_request_headers` | `[]`, or at most 64 header names (any case, each once): the request headers the zone's transform rules set whose values are no secret, so accelerate nodes started with their credential are sent them; see [What accelerate nodes are not sent](#what-accelerate-nodes-are-not-sent) |
 | `cache_chunking` | `0` (off), or `524288` to `33554432` bytes: objects of at least this size are cached in 512 KiB chunks, see [Cache](#large-objects-in-chunks) |
 | `cache_reserve` | `off`, `on`: what the disk tier lets go of the zone is kept in the nodes' Cache Reserve, see [Cache Reserve](#cache-reserve) |
 | `early_hints_links` | `[]`, or at most 16 `Link` header entries added to the zone's HTML pages: see [Preload hints](#preload-hints-instead-of-early-hints) |
@@ -1387,8 +1452,9 @@ without it gets `X25519`; nothing to configure. Origin pulls offer the hybrid fi
 
 #### 0-RTT (early data)
 
-Not offered, on HTTPS nor HTTP/3, and there is no switch for it. Session tickets are the fleet's
-stateless ones (a visitor resumes on any node), and rustls only accepts early data with stateful,
+Not offered, on HTTPS nor HTTP/3, and there is no switch for it. Session tickets are stateless,
+sealed with keys each node makes at random, keeps in memory only and replaces every few hours (a
+visitor resumes on the node that served it; another node shakes hands in full), and rustls only accepts early data with stateful,
 single-use resumption, as a guard against replays. Over TCP the TLS layer also hands the connection
 to HTTP only once the whole handshake is done and never reads early data out, so accepting it would
 lose the request, and reading it after the handshake would save no round trip. Doing it soundly
@@ -2031,7 +2097,8 @@ tells the origin who it is. Panel: Account → Access 设置 (administrators); z
 #### Settings (administrators only)
 
 ```
-GET    /access/settings          {"team_host", "issuer", "client_id", "has_client_secret", "scopes", "effective": {...}}
+GET    /access/settings          {"team_host", "issuer", "client_id", "has_client_secret", "scopes", "trust_email",
+                                  "effective": {...}}
 PUT|PATCH /access/settings        PUT replaces the settings; PATCH changes only the fields given
 POST   /access/settings/test     fetches the provider's discovery document now (uncached, nothing saved);
                                  the body may carry fields to try before saving them
@@ -2082,8 +2149,10 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
 - `paths`: up to 32 path prefixes (each starting with `/`, no `?`, `#`, `*`, `\` or spaces) that match whole segments: `/admin` covers `/admin` and
   `/admin/x`, not `/administrator`. Empty (or `/`) covers the whole host. Request paths are
   normalised before matching: percent-decoded, `.`, `..` and empty segments resolved, `;`
-  parameters dropped; the comparison is case-sensitive. So `//admin`, `/%61dmin` and
-  `/x/../admin` all count as `/admin`.
+  parameters dropped. So `//admin`, `/%61dmin` and `/x/../admin` all count as `/admin`. Since
+  some origins ignore case, a path is also compared without regard to case, and where the two
+  readings pick different applications the stricter one decides: `/Admin` is behind the sign-in
+  of `/admin`, while a `bypass` on `/healthz` lets only `/healthz` as written through.
 - The most specific application decides: an exact host beats a wildcard, then the longest
   matching path wins. Two applications equally specific for some request (same host, same path)
   are refused when saved. A zone has at most 50 applications; a rule list at most 200 entries.
@@ -2093,7 +2162,12 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
   `email_domains` (`example.com` matches `a@example.com`, not `a@sub.example.com`) and `groups`
   (values of the `groups_claim` claim, exact). A visitor passes when an `include` entry matches
   and no `exclude` entry does. An `allow` application needs a non-empty `include`. An address
-  the provider marks `email_verified: false` counts as no address.
+  counts only when the provider says it verified it (`email_verified: true`, in the ID token or
+  from `/userinfo` for that same address); otherwise it counts as no address, and only
+  `everyone` and `groups` can match. The built-in sign-in service says so for addresses it
+  verified; some providers (some Microsoft Entra ID setups among them) never send the claim. For
+  such a provider the settings' `trust_email` (default false) takes its addresses as verified:
+  set it only for one that does check them.
 - `session_duration`: `30m`, `8h` and the like; default `24h`, at most `720h` (30 days).
 - Rules are applied again on every request, to what the cookie says: a change to an
   application (or disabling or deleting it) counts from the next request.
@@ -2205,11 +2279,13 @@ export default {
   half runs on the answer of the Worker, the cache or the origin, after the response header transforms and
   the zone's own headers (HSTS, browser cache TTL). Answers the edge makes itself (firewall blocks, rate
   limits, redirects, waiting rooms, error pages) run no snippet; neither does a paused zone.
-- Limits, all well below a Worker's: 32 KiB of source; 25 snippets per zone; 100 ms per snippet and handler
-  run, enforced by the engine (it hands control back every few thousand instructions and is stopped once the
-  time is up); 10 000 loop iterations per call (`String.prototype.repeat` counts its own) and a call depth of 64. Code that runs inside a built-in (a
-  callback of `Array.prototype.map`, a getter called by `JSON.stringify`) cannot be stopped mid-way; there
-  only the loop and depth limits hold, the request stops waiting 250 ms after the snippets' time, and the
+- Limits, all well below a Worker's: 32 KiB of source; 25 snippets per zone; the CPU time of one snippet and
+  handler run (`snippet_cpu_ms`, 100 ms unless an administrator changes it, see
+  [Workers accounts](#workers-accounts-owners-cpu-time-and-quotas)), enforced by the engine (it hands control
+  back every few thousand instructions and is stopped once the time is up, and an instruction budget stops
+  code that never hands control back, such as callbacks of `Array.prototype.map`); 10 000 loop iterations per
+  call (`String.prototype.repeat` counts its own) and a call depth of 64. Should a run still go on past its
+  time (inside a single built-in call), the request stops waiting 250 ms after the snippets' time, and the
   run keeps its slot until it ends. A node runs at most 8 snippet runs at once and at most 4 for the zones
   of one owner; with no slot free within 50 ms the run counts as failed (503 when a matching snippet says
   `fail`). There is no memory limit beyond these.
@@ -2217,7 +2293,7 @@ export default {
   prototypes) reaches the next request or another snippet.
 - Who may write them: a zone's owner, also one who is not an administrator, can create, change and delete
   the zone's snippets (viewers read them). A snippet has none of the account's bindings and sees only the
-  requests of the zone it belongs to, unlike a route to a Worker, which only administrators make. Tokens need
+  requests of the zone it belongs to, unlike a Worker, which carries its account's bindings. Tokens need
   `Snippets Read` or `Snippets Write` for the zone.
 - Not Cloudflare's API shape: Cloudflare keeps the code (`/snippets/{name}`, multipart) and the rules
   (`/snippets/snippet_rules`) apart and a snippet calls `fetch()` itself; here one object holds both, the
@@ -2300,12 +2376,20 @@ GET    /workers/scripts/{name}            the script (not for viewers)
 PUT    /workers/scripts/{name}            the body is the JavaScript source, or a wrangler-style multipart
                                           upload with one module (below); it is syntax-checked
 DELETE /workers/scripts/{name}
-GET    /workers/scripts/{name}/settings   {"vars", "kv_bindings", "d1_bindings", "crons"}
-PATCH  /workers/scripts/{name}/settings   any of those; bindings map a name in env to a namespace / database id
+GET    /workers/scripts/{name}/settings   {"vars", "secret_vars", "kv_bindings", "d1_bindings", "hyperdrive_bindings",
+                                          "analytics_engine_bindings", "workflow_bindings", "crons"}
+PATCH  /workers/scripts/{name}/settings   any of those; bindings map a name in env to a namespace / database id;
+                                          "secret_vars" names which vars hold secrets (all of them, each time)
 POST   /workers/scripts/{name}/scheduled  {"cron": "*/5 * * * *"}: run scheduled() now
 CRUD   /zones/{id}/workers/routes         {"pattern": "example.com/api/*", "script": "name"} ("script": null turns
                                           Workers off for what matches)
+GET    /workers/limits                    the CPU limits and quotas, and what your account uses of them
+PATCH  /workers/limits                    administrators: change some of them (below)
+PUT    /workers/limits                    the same as PATCH
 ```
+
+Every script belongs to an account, and so do its vars, bindings, crons, routes and custom domains:
+see [Workers accounts: owners, CPU time and quotas](#workers-accounts-owners-cpu-time-and-quotas).
 
 What `wrangler deploy` asks around the upload (below) is answered too, on the same paths with or without
 `/accounts/{id}`:
@@ -2328,8 +2412,8 @@ POST   /workers/scripts/{name}/deployments  400: no versions (below)
 
 Each of these answers Cloudflare's `404` with code `10007` ("This Worker does not exist on your account.")
 while there is no script of that name, which is how wrangler tells a first deploy. Reading them follows the
-rules of `GET /workers/scripts`; the writes are for administrators (and their tokens with Workers Scripts
-Write), like every other change to a Worker. The service's `tag` is derived from the name, so it is the same
+rules of `GET /workers/scripts` (another account's script is not there: `10007` too); the writes are for
+the script's own account (and its tokens with Workers Scripts Write), like every other change to a Worker. The service's `tag` is derived from the name, so it is the same
 on every node and after every upload; fucf does not record where a script came from and says `"api"`.
 
 `PUT .../routes` resolves each pattern to a zone: the one `zone_id` or `zone_name` names (the host must be in
@@ -2487,11 +2571,15 @@ their records), and the answer is the script's custom domains. `enabled: false` 
 `previews_enabled: true` are a `400`: there are no previews here, and a custom domain is always on.
 `PUT .../routes` with `custom_domain: true` is still a `400` that points here.
 
-**Who.** Custom domains are account-level objects: only administrators bind and remove them (anyone else gets
-`403` with code `2010`, in zones of their own too, since a Worker carries the account's bindings). Non-admin
-users see the custom domains of the zones they may see, and nothing else. An API token needs Workers Scripts
-Write, and also Workers Routes Write and DNS Write in each zone touched (bound, re-pointed or removed), as the
-routes and records paths would ask; without them the answer is `403` with code `10000`.
+**Who.** A user who is not an administrator binds only their own Workers, and only to host names of their
+own zones: another user's zone, or the administrators', is `404` (code `1001`), another account's Worker
+`404` (code `10007`), and the account's quota of custom domains (in all its zones together) is a `400` with
+code `10051`. A user's Worker is never bound to a host name of a zone of another account, not even by an
+administrator (`400`): it would not run there (see
+[Workers accounts](#workers-accounts-owners-cpu-time-and-quotas)). Users see the custom domains of the zones
+they may see, and nothing else. An API token needs Workers Scripts Write, and also Workers Routes Write and
+DNS Write in each zone touched (bound, re-pointed or removed), as the routes and records paths would ask;
+without them the answer is `403` with code `10000`.
 
 ### Workers KV
 
@@ -2507,6 +2595,11 @@ PUT    /kv/namespaces/{id}/values/{key}   the body is the value; ?expiration= (u
 DELETE /kv/namespaces/{id}/values/{key}
 ```
 
+A namespace belongs to the account that made it: a user lists and reaches only their own (another's is
+`404`, code `1001`), titles are unique within an account, and a user's namespaces count against the
+account's quotas of namespaces, keys and bytes (`400`, codes `10053` and `10057`). Viewers list keys but
+never read values.
+
 ### D1
 
 ```
@@ -2521,6 +2614,122 @@ POST   /d1/database/{id}/raw              the same; rows as arrays
 ```sh
 curl -s -X POST $BASE/d1/database/$DB/query -H "Authorization: Bearer $TOKEN" -d '{"sql": "SELECT * FROM users WHERE id = ?", "params": [1]}'
 ```
+
+A database belongs to the account that made it, as a KV namespace does (another's is `404`, code `1002`;
+names are unique within an account). A user's databases count against the account's quota of databases
+(`400`, code `7501`), and each is held to the quota of bytes per database: a write that would make it bigger
+fails with `400`, code `7502`, and the database stays as it was.
+
+### Workers accounts: owners, CPU time and quotas
+
+Every Worker script (with its vars, bindings, crons, routes and custom domains), workflow (with its
+instances), KV namespace and D1 database has an owner: the account of the user who made it, or the
+administrators' when an administrator or the fleet's own token made it. Everything from before owners
+existed is the administrators'. The rules are those of zones
+([Who a zone belongs to](#who-a-zone-belongs-to)):
+
+- Administrators see and change every account's objects; what they make is the administrators'.
+- An editor sees and changes only their own: lists leave the others out, and every path of another
+  account's object answers `404`, as if it were not there. What they make is theirs.
+- A viewer reads only their own, and never a secret: vars show as `"***"`, a script's source and KV values
+  are `403`, and workflow instances come without their params, step results and output.
+- Script and workflow names are unique on the whole fleet (as the edge finds a script by name): a name
+  another account holds is a `409` ("is taken") for an upload or a workflow, and a `404` for anything else.
+  KV titles and D1 names are unique within an account.
+- The built-in auth service's script and storage are the administrators', so nobody else reaches them, and
+  no API token reaches its storage at all.
+
+**Nothing of one account reaches another's.** A user's Worker is bound only to that user's own KV
+namespaces (`400`, code `10041`), D1 databases (`400`, code `7404`) and workflows, and a user's workflow runs
+only that user's script. The edge checks again on every run, so a binding left over from before an object
+changed hands reaches nothing. Routes, custom domains and e-mail rules of a user go only in that user's
+zones and only to that user's Workers (another account's Worker answers `404`, code `10007`). A user's
+Worker runs only in its own account's zones: a route or custom domain in another account's zone does not
+run it, even one an administrator wrote. An administrators' Worker may use anybody's objects and run in
+any zone, as administrators set it up.
+
+Two kinds of binding are for the administrators' Workers only (`400` on a user's Worker, whoever binds
+it): **Hyperdrive**, whose config logs in to a database with credentials the administrators hold, and
+**Analytics Engine**, whose datasets are shared by the whole fleet and read only by administrators (one
+account's Worker could read or skew what another's wrote). The configs and the SQL endpoint stay
+administrators only, as do `/auth_service` and `/hyperdrive` themselves.
+
+**API tokens.** Workers Scripts, Workers KV Storage, D1 and (per zone) Workers Routes keep working for a
+user's own tokens, reaching what that user owns and nothing else.
+
+**CPU time.** Every invocation of a Worker (a request, an e-mail, a cron run, a workflow step) and every
+snippet may spend so much CPU, and is ended there and then when it has:
+
+| Limit | Default | For |
+| --- | --- | --- |
+| `cpu_ms` | 15000 | each invocation of a user's Worker (times `multiplier`, at most 30000) |
+| `admin_cpu_ms` | 30000 | each invocation of an administrators' Worker (the built-in auth service's too) |
+| `snippet_cpu_ms` | 100 | each snippet, whoever owns its zone |
+
+The engine (Boa) cannot be interrupted from outside, so the limit is enforced from inside it in two ways.
+The runtime reads the thread's CPU clock every few thousand instructions of the top-level code and of a
+handler's first, synchronous part, and before every promise job (the code after each `await`); time spent
+waiting for a subrequest, KV or D1 is not CPU time and does not count. And every invocation gets an
+instruction budget of 50 000 instructions per millisecond of its limit, which the engine counts for every
+instruction it runs, the callbacks that built-ins such as `Array.prototype.map` call included, so code the
+clock never gets to look at (an endless loop inside one promise job) is stopped too. Either way the
+engine throws an error that no `try` catches, the invocation fails ("exceeded the CPU time limit", a `500`
+for a request), and the thread is free again at once. The runtime's own setup of an invocation (the
+prelude that provides `fetch`, `Request`, `Response` and the bindings) is not counted against either
+measure. Instructions are a rough measure of time: a plain
+loop runs some 300 000 of them in a millisecond of a release build, code that lives in built-ins
+(`JSON.parse`, regular expressions) far fewer, so a script of simple instructions can be stopped before
+its CPU time is spent, and one that spends its time in built-ins inside one promise job can overrun it.
+Time inside a single built-in call is not counted at all; the loop limits (20 000 000 iterations per loop
+for a Worker, 10 000 for a snippet), the depth limits and the size limits on bodies bound it. The
+environment variable `FUCF_INSTRUCTIONS_PER_MS` (1000 to 10000000) changes the budget per millisecond on
+one node, for hardware much faster or slower than usual. The wall-clock limit of an invocation (30 seconds,
+waiting included) stays as it was.
+
+**Quotas.** A user's account may have at most:
+
+| Quota | Default | Cloudflare Workers Paid | Over it (`400`) |
+| --- | --- | --- | --- |
+| `scripts` | 250 Worker scripts | 500 | `10037` |
+| `script_bytes` | 33554432 bytes per script, in effect at most 1048576 | 64 MiB | `10027` |
+| `crons` | 500 cron triggers, all scripts together | 1,000 | `10049` |
+| `routes` | 500 Worker routes, all its zones together | 1,000 per zone | `10050` |
+| `custom_domains` | 50 custom domains, all its zones together | 100 per zone | `10051` |
+| `workflows` | 250 workflows | (500 scripts, Workflows included) | `10052` |
+| `kv_namespaces` | 500 KV namespaces | 1,000 | `10053` |
+| `kv_keys` | 1000000 keys, all namespaces together | no limit | `10057` |
+| `kv_bytes` | 1073741824 bytes of values, all namespaces together | no limit | `10057` |
+| `d1_databases` | 500000 D1 databases | 1,000,000 | `7501` |
+| `d1_bytes` | 5368709120 bytes per database | 10 GB | `7502` |
+
+The defaults are half of Cloudflare's Workers Paid limits as published in November 2026 (where Cloudflare
+has none, a finite value). `multiplier` (default 1, a number above 0 and at most 100) scales `cpu_ms` and
+every quota at once: 2 gives Cloudflare's own values, 0.5 a quarter of them. Each value can also be set on
+its own; what holds is the value times the multiplier, rounded down, within what the platform can do: a
+user's CPU limit of at most 30000 ms (an invocation's wall-clock limit is 30 seconds) and a script of at
+most 1 MiB (scripts are part of the configuration every node keeps). `admin_cpu_ms` and `snippet_cpu_ms`
+are not scaled.
+
+The message names the quota and says that an administrator can raise it. A change that frees something
+(deleting, overwriting a value with a smaller one) is always allowed. The administrators' account has no
+quotas beyond the platform's own (a script of 1 MiB, ...).
+
+```
+GET   /workers/limits     {"limits": {...every limit above, as set, "multiplier",
+                           "effective": {...each limit as it holds}}, "limited": true|false (quotas hold
+                           for you), "cpu_ms": your Workers' CPU limit, "usage": {"scripts", "crons",
+                           "routes", "custom_domains", "workflows", "kv": {"namespaces", "keys", "bytes"},
+                           "d1": {"databases", "bytes"}}, "modified_on"}
+PATCH /workers/limits     administrators: {"<limit>": <whole number>, "multiplier": <number>, ...};
+                          PUT takes the same body
+```
+
+Anybody signed in reads the limits, with their own account's usage (an administrator's is the
+administrators' account). A change is checked as a whole: an unknown name, a value that is not a whole
+number, a CPU limit outside 1 to 30000 ms and a multiplier that is not above 0 and at most 100 are a
+`400`, and nothing changes. The limits are kept in the replicated configuration, so every node applies the
+same ones; lowering a quota removes nothing, it only refuses what would go over it. Also under
+`/accounts/{account_id}`. MCP: `fucf_workers_limits` reads them, `fucf_workers_limits_update` changes them.
 
 ### The built-in auth service (OAuth 2.0 / OIDC)
 
@@ -2629,6 +2838,132 @@ curl -s https://auth.example.com/.well-known/openid-configuration
 curl -s -X POST $BASE/auth_service/rollback -H "Authorization: Bearer $TOKEN" -d '{}'
 ```
 
+#### Who may sign in to each app, and how
+
+Every app registered with the provider (an OAuth client, the panel's own
+`dashboard-fucloudflare` among them) has a sign-in policy. Administrators of
+the provider set it on its admin page (`admin_url`, the "Sign-in policy"
+button of each app), or with that page's own API: `POST https://<host>/admin/api`
+with the page's session cookie, the same `Origin` and its `x-csrf-token`.
+The fleet's administrators also read and change it through the fleet's API
+(and so MCP: `fucf_auth_clients_list`, `fucf_auth_client_policy_update`),
+which asks the provider as fucf itself; no API token reaches these routes:
+
+```
+GET   /auth_service/clients                      the apps: client_id, name, redirect_uris, trusted, created_at,
+                                                 the fields below (allow_url_auth: whether it is set),
+                                                 admins_not_listed
+PATCH /auth_service/clients/{client_id}/policy   {"allow_all", "allow_list", "allow_url", "allow_url_auth",
+                                                 "login_methods", "mfa_policy", "mfa_methods", "passkey_skips_mfa"}
+```
+
+The `PATCH` answers the app as `GET` lists it, with the warning below in
+`messages` when it applies; 404 for an unknown app, 400 (with the reason)
+for a value the provider refuses, 409 while the provider is off. The admin
+page's own API takes:
+
+```
+{"action": "client-policy", "id": "<client_id>",
+ "allow_all": true, "allow_list": ["alice@example.com", "bob", "<user id>"],
+ "allow_url": "https://app.example.com/allowlist", "allow_url_auth": "Bearer …",
+ "login_methods": ["password", "passkey", "oauth", "oauth:github"],
+ "mfa_policy": "off" | "if_present" | "required",
+ "mfa_methods": ["totp", "passkey", "password", "oauth", "oauth:github"],
+ "passkey_skips_mfa": true}
+{"action": "user-reset-mfa", "id": "<user id>"}
+{"action": "email-verify", "id": "<user id>", "email": "a@example.com", "verified": true}
+{"action": "email-add",    "id": "<user id>", "email": "a@example.com"}
+{"action": "email-remove", "id": "<user id>", "email": "a@example.com"}
+```
+
+Every field may be left out (it keeps its value); an unknown method or
+policy answers 400 `invalid_request`.
+
+Who:
+
+- `allow_all` (the default, the panel included): everybody with an account.
+- `allow_list`: user names, user ids or verified email addresses (case
+  does not matter), at most 5000 of at most 200 characters each. The same
+  goes for `allow_url`'s entries. An address matches only when it is one
+  of the user's verified addresses: the provider sends no mail yet, so the
+  address given at sign-up is not verified and matches nothing.
+- A user may have several addresses (sign-up, each linked external
+  provider, an administrator). One is verified when the external provider
+  reports `email_verified: true` for it (re-checked on every sign-in
+  through it; unlinking drops what came only from that provider, except
+  the primary address), when an administrator trusts that provider's
+  addresses (`provider-trust-email` with `trust`, the "Trust its email"
+  button on `/admin`; off by default, and only for a provider that does
+  check them: GitHub, for one, does not send `email_verified`), or when an
+  administrator marks it (`email-verify`;
+  `email-add` adds one already verified; `email-remove` removes one, and a
+  removed primary address is replaced by the user's oldest verified one,
+  else their oldest, else none). Users see theirs on `/account`, may remove
+  one (not the last, not the primary) and make a verified one primary; they
+  cannot add one. The primary address is the `email` claim, and
+  `email_verified` says whether it is verified (the panel's single sign-on
+  and Access take no address the provider calls unverified). A provider
+  sign-in with a verified address joins the one account that has that
+  address verified, not one that only gave it at sign-up.
+- `allow_url`: an HTTPS address the app serves its own list at, fetched by
+  the provider with `allow_url_auth` as the `Authorization` header when set.
+  It may answer a JSON array, `{"users": [...]}` (or `emails`, `allow`,
+  `allowlist`), or one entry per line; at most 1 MB, no redirects. The
+  answer is kept for 60 seconds (a policy change drops it). When it cannot
+  be read, it lets nobody in, and only `allow_list` counts.
+- `allow_url_auth` is never answered again (the page shows only whether it
+  is set): send `""` to keep it, `"-"` to clear it.
+- Administrators of the provider are never kept out by the lists. When
+  `allow_all` is off and no administrator is on `allow_list`, the answer
+  carries `"warning": "admins_not_listed"` and the admin page says so under
+  the app (they still get in).
+- With `allow_all` off, a user on neither list gets a 403 page at
+  `/authorize` (`error=access_denied` with `prompt=none`), and their refresh
+  tokens for that app answer `invalid_grant` (`access_revoked`). A policy
+  that lets nobody in (`allow_all` off, empty list, no URL) answers 400
+  `empty_allow_list`.
+
+How (`login_methods`, empty = all): `password`, `passkey`, `oauth` (every
+external provider) or `oauth:<provider id>`. A session opened another way is
+sent to the sign-in page, which then offers only what the app takes
+(`error=login_required` with `prompt=none`).
+
+The second step (`mfa_policy`):
+
+- `off` (the default): only users who asked for it on every sign-in.
+- `if_present`: users who have one the app takes (an authenticator app, a
+  passkey, or a linked external provider) are asked for it.
+- `required`: everybody; a user who has none sets up an authenticator app
+  on the spot. With `prompt=none` the app gets `error=interaction_required`.
+
+`mfa_methods` (empty = all) limits what counts as the second step:
+`totp` (authenticator app codes, RFC 6238, SHA-1, 30 seconds, 6 digits; each
+time step is taken once; the user's single-use backup codes count as
+`totp`), `passkey`, `password` (only after a passkey or an external
+provider), `oauth` or `oauth:<id>` (an external provider the user has
+already linked). A first step is never its own second step. With
+`passkey_skips_mfa` (the default), a passkey sign-in counts as both. Five
+wrong codes lock the second step for 15 minutes; `user-reset-mfa` turns a
+user's authenticator app off (and clears their backup codes). The id token's
+`amr` names the first step (`pwd`, `hwk` or the provider's id), then `mfa`
+once a second step was taken (and `otp` when it was a code).
+
+The pages a user meets (all with the session cookie, `POST`s with the
+page's CSRF token as `x-csrf-token` and the same `Origin`):
+
+```
+GET  /mfa?pending=<id>              the second step
+POST /mfa/verify                    {"pending_id", "method": "totp" | "backup" | "password", "code" | "password"}
+POST /mfa/passkey/begin             {"pending_id"}
+POST /mfa/passkey/finish            {"pending_id", …the assertion, as for /login/passkey/finish}
+GET  /login/oauth/<id>?mfa=<pending id>         an external provider as the second step
+POST /account/totp/setup            -> {"secret", "uri"} (otpauth://, for a QR code; valid 10 minutes)
+POST /account/totp/confirm          {"code", "pending_id"?} -> {"backup_codes": [10], "redirect"?}
+POST /account/totp/disable          {"code"} (a current code or a backup code)
+POST /account/backup/regenerate     {"code"} -> {"backup_codes"}
+POST /account/mfa/always            {"on": true | false} (needs an authenticator app or a passkey)
+```
+
 ### Hyperdrive (PostgreSQL)
 
 A Hyperdrive config names one PostgreSQL database; every node keeps its own
@@ -2702,7 +3037,9 @@ export default {
 
 - Binding a config, and changing the code or bindings of a Worker that has
   one, takes an administrator (its code runs SQL as the database user); an
-  API token needs Hyperdrive Write besides Workers Scripts Write.
+  API token needs Hyperdrive Write besides Workers Scripts Write. Only an
+  administrators' Worker can have a Hyperdrive binding at all (`400` on a
+  user's, see [Workers accounts](#workers-accounts-owners-cpu-time-and-quotas)).
 - `connectionString`, `host`, `port`, `user`, `password` and `database` are
   there for code that reads them, but the host (`<id>.hyperdrive.local`) and
   the password are placeholders; the real password never enters the Worker.
@@ -2772,9 +3109,12 @@ PATCH  /workers/scripts/{name}/settings                 {"workflow_bindings": {"
 
 The same paths answer under `/accounts/{account_id}/workflows`. Reading takes
 what reading Workers scripts takes (a viewer sees an instance without its
-params, step results, output and error messages); every write is
-account-level, so only administrators (and admin tokens with Workers Scripts
-Write) make one. `wrangler deploy` with a `[[workflows]]` entry works: the
+params, step results, output and error messages). A workflow belongs to an
+account as a script does: a user sees and changes only their own (another
+account's answers `404`, and its name, which is unique on the fleet, `409` to
+a `PUT`), runs only a script of their own, and has at most `workflows` of
+them (see [Workers accounts](#workers-accounts-owners-cpu-time-and-quotas)).
+Tokens need Workers Scripts Read or Write. `wrangler deploy` with a `[[workflows]]` entry works: the
 upload's `{"type": "workflow", "name", "workflow_name"}` bindings are kept
 (any other binding in the metadata is still refused), and the workflow is put
 right after. A binding to another script's workflow (`script_name` in the
@@ -2851,6 +3191,11 @@ receives it, from its own points, and the answer names that node; adding
 up several nodes is the caller's job, as with the request log. (Merging
 answers from every node would be right for a sum but not for an average or
 a quantile, and merged numbers could not be told from local ones.)
+
+Datasets are the fleet's, not an account's, and only administrators read
+them, so only an administrators' Worker can have an Analytics Engine binding
+(`400` on a user's Worker, see
+[Workers accounts](#workers-accounts-owners-cpu-time-and-quotas)).
 
 ```
 PATCH /workers/scripts/{name}/settings                {"analytics_engine_bindings": {"CLICKS": "clicks"}}
@@ -2955,10 +3300,54 @@ PATCH  /zones/{id}/email                  {"dkim_selector", "dkim_private_key"}:
                                            answers what GET does
 CRUD   /zones/{id}/email/rules            {"address", "action": "forward|drop|worker", "destinations": [...], "worker",
                                            "enabled", "description"}
+GET    /email/routing/addresses           the addresses your zones may forward to (also under /accounts/{account_id})
+POST   /email/routing/addresses           {"email"}: add one and mail it its link; administrators may add "verified": true
+GET    /email/routing/addresses/{id}
+PATCH  /email/routing/addresses/{id}      {"verified": true|false}: administrators only
+DELETE /email/routing/addresses/{id}
+GET    /email/verify?id=&token=           the page the link opens (no sign-in): a Verify button
+POST   /email/verify?id=&token=           what the button sends: the address is verified
 ```
 
 `address` is a local part (`postmaster`), a full address in the zone, or `*` for every address no
 other rule is for. A forwarding rule has 1 to 10 destinations outside the zones routed here.
+
+#### Destination addresses
+
+Mail is forwarded, by a rule or by an Email Worker's `message.forward()`, only to an address the
+zone's owner has verified, as with Cloudflare's destination addresses. An address belongs to an
+account: the administrators' (every zone without an owner may use it) or one user's (that user's
+zones). Mail for an address that is not verified is refused with `550 5.7.1 ... the destination
+address is not verified` and the activity log says which; of several destinations, the verified
+ones still get it.
+
+Adding an address (`POST /email/routing/addresses`, or a rule that names one the owner does not
+have yet: the rule's answer then lists it in `destinations_pending`) mails it a link to
+`https://<panel host>/client/v4/email/verify?id=...&token=...`. Opening the link shows a button
+(so a mail program that looks at links by itself verifies nothing); pressing it verifies the
+address. The link works for 24 hours, on whichever node serves the panel (only the secret's
+SHA-256 is kept, and replicated). Asking again for a pending address sends a new link, at most
+every 5 minutes; an account has at most 200 addresses, and one node mails at most 10 links an
+hour per account. API tokens need Email Routing Addresses Read or Write. The answer's `verification` says whether the mail went (`{"sent": true,
+"from": ...}`) or why not (`{"sent": false, "reason": ...}`).
+
+The link is mailed from `noreply@<zone>`, signed with that zone's DKIM key: one of the
+administrators' zones with a key, the one the panel's host name is in if it has one. It goes out
+from the node that answered the request, as forwarded mail does (straight to the destination's
+mail exchanger on port 25, or through `--mail-relay`), so that node needs `--smtp-listen`, the
+panel host (`--panel-host`), outgoing port 25 or a relay, and the sending zone's SPF has to allow
+it. Where none of that is there, administrators mark addresses verified themselves
+(`PATCH {"verified": true}`, or `"verified": true` when adding).
+
+When a node first runs this version, the destinations of the forwarding rules it has are taken as
+verified, once, each for its rule's zone's owner, so that what was forwarded before still is. A
+rule a node of an older version adds while the fleet is upgraded is not taken over; addresses an
+Email Worker forwards to never are (add them).
+
+A node still limits what it passes on: a zone of a user who is not an administrator sends out at
+most 500 copies an hour (each destination of each message counts; over that, senders hear `451`
+and try again later). A bounce to a rewritten (SRS) sender goes back to one original sender, is at most 1 MiB,
+and one original sender gets at most 10 bounces an hour from a node.
 
 ```json
 { "address": "hello", "action": "forward", "destinations": ["someone@example.net"] }
@@ -3362,6 +3751,9 @@ POST   /fleet/{node}/detect/apply         {"fields": ["colo", "ipv4", "ipv6", "c
 GET    /fleet/airports?code=NRT           one airport of the embedded table
 GET    /fleet/airports?lat=..&lon=..      the airport a place is named after, and the five nearest
 POST   /fleet/locate                      {"ip": "..."}: GeoIP place of a public address and the airport it is named after
+GET    /fleet/security                    {"strict_relays", "revoked_accelerate", "modified_on"}: see "Between nodes"
+PUT    /fleet/security  PATCH             {"strict_relays": true|false, "revoked_accelerate": ["node name", ...]}: the fields
+                                           given are changed (admins; 409 on an accelerate node)
 GET    /nodes
 POST   /nodes                             {"name", "ipv4", "ipv6", "continents", "enabled", "traffic_dns_gb", "traffic_throttle_gb",
                                            "traffic_limit_gb", "traffic_period": "month|day", "traffic_reset_day", "rate_limit_mbps",
@@ -3383,7 +3775,9 @@ POST   /proxy/rules                       {"name", "nodes", "listen_port", "host
                                            "is_fallback", "priority"}
 GET    /proxy/rules/{id}  PUT  PATCH  DELETE
 GET    /releases                          the binary each node runs, and the roll-out
-PUT    /releases/{sha256}?signature=      the body is the signed binary: start rolling it out
+PUT    /releases/{sha256}?signature=      the body is the signed binary: start rolling it out. A node that has
+                                          passed the trial of a release signed with a time (signature=2.<secs>.<sig>)
+                                          refuses one signed earlier, and the old kind without a time
 DELETE /releases/{sha256}                 take it back (nodes return to what they ran); ?forget=true only drops it
 GET    /releases/{sha256}/binary          for peers
 GET    /backup                            see "Backups"
@@ -3462,7 +3856,9 @@ its country, `role` = `accelerate` on an accelerate node, `auto_registered: true
 true`. A record with `awaiting_probe` is not handed out in DNS answers (nor in zone transfers, nor
 as a decoy target) until the health probes of the answering node have seen it up; the first peer
 whose probes see it up twice clears the mark. An accelerate node writes through a peer
-(`POST /nodes`, `PATCH /nodes/{id}` with the fleet token). A node that has a record only fills empty
+(`POST /nodes`, `PATCH /nodes/{id}` with its accelerate credential or the fleet token; with a
+credential it may add only its own record, as an accelerate node, and fill only its own empty
+`colo`, `ipv4` and `ipv6`). A node that has a record only fills empty
 fields: `colo` when it is `null`, the name does not already spell an airport code (`nrt2`) and the
 confidence is `high` or `medium`; `ipv4`/`ipv6` when empty, only on a record it added itself.
 Nothing set by an administrator is overwritten.
@@ -3543,7 +3939,8 @@ GET    /alerts/active                     {"evaluating", "checked_at", "alerts":
   Notifications Read / Write, which Fleet permissions do not include.
 - Secrets never come back: `url` shows as `https://host/***` and `bot_token` as `***`. Sending the
   masked value back (or an empty one) keeps the stored secret, so a channel can be read, changed and
-  put back whole. Channels are part of the configuration (and of backups), secrets included.
+  put back whole. Channels are part of the configuration (and of backups), secrets included (accelerate nodes
+  started with a credential are not sent the secrets).
 
 A webhook gets:
 
@@ -3753,19 +4150,166 @@ token, or from an address that failed 20 times within 10 minutes, the answer is 
 (more are answered 429).
 
 A node with no connection of a tunnel sends the visitor's request over HTTPS to a node that has one,
-with a `fucf-tunnel-relay` header signed with a key derived from the fleet's API token; nodes tell
-each other which tunnels they hold every 5 seconds with a signed `POST /cdn-cgi/tunnel/presence`.
-Neither is stored. Headers starting `fucf-tunnel-` that visitors send are removed.
+with a `fucf-tunnel-relay2` header signed with a key derived from the fleet's edge secret, over TLS
+pinned to the fleet's relay identity; nodes tell each other which tunnels they hold every 5 seconds
+with a signed `POST /cdn-cgi/tunnel/presence`. Neither is stored. Headers starting `fucf-tunnel-`
+that visitors send are removed. See "Between nodes" for the relays of nodes not upgraded yet.
 
 ### Between nodes
 
-These are for the fleet itself (the API token or a peer's credentials), not for tools:
+These are for the fleet itself (the API token, an accelerate credential or a peer's credentials), not
+for tools:
 
 ```
-GET    /replication/state                 what a node reports, and what it should run
-GET    /replication/whoami                {"ip": "..."}: the address this request came from (only the fleet token, 403 for
-                                           anything else; null when the API was reached without the edge)
-POST   /replication/report                a node's traffic, security events and status
+GET    /replication/state                 what a node reports, and what it should run (the fleet token)
+GET    /replication/whoami                {"ip": "..."}: the address this request came from (the fleet token or an
+                                           accelerate credential, 403 for anything else; null when the API was reached
+                                           without the edge)
+POST   /replication/report                a node's traffic, security events and status (the fleet token)
 GET    /replication/sync                  ?since=&epoch=&since_accounts=&epoch_accounts=: what changed since then
 POST   /replication/sync                  changes pushed by a peer
 ```
+
+#### Accelerate credentials
+
+The fleet token (`--api-token`, `<data-dir>/api_token`) can do everything, so it belongs on the
+peers only. An accelerate node is started with a credential made for its name instead:
+
+```sh
+fucf accelerate-key --node tyo1            # on a peer: reads --api-token or <data-dir>/api_token
+fucf --role accelerate --api-token fucf_acc1.tyo1.<...> --peers peer.example.com ...
+```
+
+- The credential is `fucf_acc1.<node>.<edge secret>.<mac>`: the fleet's edge secret (an HMAC of the
+  token, which the token cannot be worked back from) and a MAC over the name made with the token.
+  Only the token makes one; the peers check it with the token. Names are lowercase letters, digits
+  and `-`, at most 63.
+- A node started with one is an accelerate node under that name: `--role` must be `accelerate`, and a
+  different `--node-name` is refused at start. The peers take its role and name from the credential,
+  not from the `role=` or `node=` it sends (another `node=` is `403`, code 9109).
+- It reaches only `GET`/`POST /replication/sync` (the configuration and the `kv` and `d1` domains,
+  never the accounts or the other domains; it pushes only its own reports), `GET /replication/whoami`,
+  `GET /releases/{sha256}/binary`, `POST /nodes` (only its own record, `role` `accelerate`,
+  `auto_registered` and `awaiting_probe` true, while there is none) and `PATCH /nodes/{id}` (only its
+  own empty `colo`, `ipv4`, `ipv6`). Everything else is `403`.
+- It is not sent the configuration's secrets it does not need to serve and cache; what still needs
+  one goes to a full node (see "What accelerate nodes are not sent" below). Certificate keys it does
+  get: it terminates TLS.
+- `PUT /fleet/security {"revoked_accelerate": ["tyo1"]}` revokes a name: its credential is answered
+  `401` from then on. The host still knows the edge secret, so also remove it from the node list
+  (relays and presence are only taken from node addresses); to shut it out of everything, change the
+  token and give every accelerate node a new credential.
+- An accelerate node still started with the token works as before (it says it is accelerate).
+
+#### What accelerate nodes are not sent
+
+A peer takes the secrets out of what it sends an accelerate node started with its credential (an
+accelerate node still started with the token, or one not upgraded yet, gets everything, as before).
+Each object stays, with its secret field empty:
+
+| Field | On a credential node | Why it can do without |
+|---|---|---|
+| DNSSEC private keys | withheld | an accelerate node answers DNS on its loopback only, unsigned |
+| DKIM private keys | withheld | such a node runs no SMTP listener: `--smtp-listen` is ignored there, with a warning |
+| Origin CA private keys | withheld | only the API, on a peer, signs with them |
+| Alert channel URLs and bot tokens | withheld | alerts go out from the panel's node only |
+| Hyperdrive passwords | withheld | Workers bound to Hyperdrive run on a full node (below) |
+| Workflow instances' params, outputs, step results and errors | withheld | workflows run on peers; Workers bound to one run on a full node |
+| The built-in auth service's secrets, and its KV namespace and D1 database (users, sessions, clients) | withheld | its Worker runs on a full node |
+| Signed URL keys | withheld; requests handed over | a request on a path that needs a signature, or that carries `verify=`, goes to a full node |
+| Transform rules' `set_request_headers` values | withheld, except names in the zone's `non_secret_request_headers`; origin fetches go through a full node | they are often the origin's credentials: the accelerate node serves the zone itself and asks a full node in place of the origin (the tier fetch, below) |
+| Worker variables marked secret (`secret_vars` in the script's settings; until the owner marks any, those whose name says secret: `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*PRIVATE*`, `*CREDENTIAL*`, `*AUTH*`, `*KEY`, ...) | withheld; requests handed over | the Worker runs on a full node; its other variables are sent. Once `secret_vars` is given the names no longer decide, except that a var added later is marked when its name says secret |
+| Access: the OIDC `client_secret` and the signing keys' private halves | withheld; sign-ins handed over | sessions are checked with the public keys, here; a page load that needs a sign-in, and `/cdn-cgi/access/login`, `/callback` and `/authorized`, go to a full node |
+
+Sent, because serving needs them: certificate, certificate pack and custom hostname private keys
+(TLS), the digests of tunnel and widget secrets, ACME key authorizations (public by design), the
+scripts of Workers and snippets (a secret written into a script cannot be told from code), local
+proxy rules with the headers they set (a rule is aimed at the nodes it names, accelerate nodes
+included), log job destinations, tokens in their URLs included (each node posts its own batches). The accounts
+(users, password hashes, API tokens, the panel's single sign-on secret) were never sent to
+accelerate nodes. Backups an accelerate node makes hold what it was sent.
+
+Header values that are no secret (a tenant name, a feature flag) can be sent all the same: list
+their names in the zone setting `non_secret_request_headers` (at most 64 HTTP header names,
+compared in any case; default empty, so every value is withheld). A zone whose transform rules set
+only listed headers needs no full node at all.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/settings/non_secret_request_headers -H "Authorization: Bearer $TOKEN" -d '{"value": ["x-tenant"]}'
+```
+
+When the list changes, the zone's transform rules are sent to accelerate nodes again, with the
+values the new list allows.
+
+The tier fetch, for a zone whose transform rules set request headers whose values the accelerate
+node lacks: the node serves the request itself (WAF, rate limits, Access, the rules, its cache) and,
+on a cache miss or for an answer that is not cached, asks a full node (the one a hand-over would go
+to) in place of the origin, over TLS pinned to the relay identity, with `fucf-edge-tier2: <unix
+time> <visitor address> <1|0 over TLS> <zone id> <ids of the transform rules that set such headers,
+by commas, or -> <signature>` (signed as `fucf-edge-relay2` is, over the method, host, path and query
+as well). The full node takes it only from a node's address, within 60 seconds, signed, removes it,
+gives those headers the values the rules leave (only where the accelerate node set them, empty) and
+asks the origin, with no cache and never through the zone's `cache_tier_node`; nothing of the
+visitor's pipeline runs again there (no WAF, rate limits, request log or statistics: they ran on
+the accelerate node). The accelerate node caches the answer as an origin's. This is for `GET` and
+`HEAD` requests without a body that no Worker, snippet or Access application of the zone sees; the
+others still go to a full node whole. A full node not upgraded yet answers a tier fetch `508`: the
+accelerate node then hands the request over whole, and does so straight away for that node's
+requests for 10 minutes (the WAF and rate limits of such a request count on both nodes). With no
+full node reached, a cached copy is still served, else `502`. A full node never fetches through
+another node for a tier fetch, and an accelerate node does not take one, so there is no loop.
+
+How a request is handed over whole: before any of the zone's rules run on it, the accelerate node sends
+the visitor's request, as it came, to the first full node by name that is enabled and up,
+over TLS pinned to the relay identity, with `fucf-edge-relay2: <unix time> <visitor address> <1|0
+over TLS> <signature>` (an HMAC with a key derived from the edge secret, over the method, host, path
+and query as well). The full node takes it only from a node's address, within 60 seconds, signed, and
+then serves the request as the visitor's: the zone's rules (WAF and rate limits included, against
+the visitor's address), its cache, its Worker, its origin. Anyone else's
+`fucf-edge-relay2` is removed and ignored. The response goes back as it is; WebSocket upgrades
+(HTTP/1.1) are passed through. With no full node up, the visitor gets a `502`. What is handed over is
+not cached on the accelerate node, a zone's mTLS client certificate does not reach the full node,
+and the request is logged on both nodes. A Worker that needs a secret, reached only after a rule
+rewrote the request, answers `502` on the accelerate node.
+
+The configuration version a credential node reports (its copy less the secrets) differs from the
+peers' own. A peer works out what that version should be (`withheld_version`) and counts a node
+that reports it as in sync, so `/system`, the node list and the alerts show no drift and the node
+is not re-synced from scratch.
+
+Roll-out: upgrade every peer and full node first, then the accelerate nodes, and only then restart
+them with their credentials (the order under "The edge secret and relays between nodes"). Until a
+node is restarted with its credential it gets everything, as before. A credential node hands over
+only to full nodes; one not upgraded yet would serve the request with its own secrets but take it
+as coming from the accelerate node's address (its WAF and logs would see that address).
+
+#### The edge secret and relays between nodes
+
+Secrets the whole edge needs come from the edge secret, not the token: the keys of tunnel relays,
+presence and NODE hand-overs, the relay identity, the seal of panel hops and of syncs sent straight
+to a node, WAF clearances (challenges, widget tokens, waiting room admissions) and SRS addresses.
+
+- Relays (tunnel relays, `POST /cdn-cgi/tunnel/presence`, NODE and `origin_node` hand-overs) go over
+  TLS pinned to the relay identity: an Ed25519 key derived from the edge secret, which a node shows
+  to a client that offers ALPN `fucf-relay/1`. A party in the way can neither read nor change them,
+  body included. The headers (`fucf-tunnel-relay2`, `fucf-tunnel-presence2`, `fucf-node-relay2`,
+  `fucf-edge-relay2`) are signed with a key derived from the edge secret.
+  A node that receives a `NODE` hand-over connects only to an origin its own configuration gives:
+  the address of a `NODE` record that names it, with that record's port (the scheme's default when
+  it has none) or a port one of the zone's origin rules sets. Anything else is a 403, so the edge
+  secret (which accelerate nodes hold) does not let a node be sent to arbitrary addresses.
+- While `strict_relays` is off, an upgraded full node also sends the token-signed headers of nodes
+  not upgraded yet (`fucf-tunnel-relay`, `fucf-tunnel-presence`, `fucf-node-relay`) and takes them;
+  when a node does not show the relay identity it falls back to unverified TLS to it for 60 seconds.
+  An active attacker on the path can force that fallback, as before.
+- `PUT /fleet/security {"strict_relays": true}` (synced to every node): relays go only pinned and
+  signed with the edge secret; the token-signed headers are ignored. Turn it on once no node runs an
+  older build: nodes not upgraded can then neither relay to nor take relays from the others.
+- Clearances and SRS addresses made with the token before the upgrade are still taken by full nodes.
+  New ones are made with the edge secret, which nodes not upgraded yet do not take: during the
+  roll-out a visitor may see a challenge again when moved to such a node.
+
+Roll-out order: 1) upgrade every peer; 2) upgrade every accelerate node (still with the token);
+3) on a peer, `fucf accelerate-key --node <name>` for each accelerate node and restart it with that
+credential in place of the token (`--api-token`); 4) when every node
+runs the new build, `PUT /fleet/security {"strict_relays": true}`.
