@@ -2228,11 +2228,15 @@ async function render(opts) {
   S = parseHash();
   if (!quiet) busy(true);
   try {
-    me = await api("GET", "/account");
+    // all three at once, one round trip instead of two (an account that must change its password is
+    // refused the other two; it gets the form, not their error)
+    const kept = p => p.then(v => ({ v }), e => ({ e }));
+    const [a, s, z] = await Promise.all([api("GET", "/account"), kept(api("GET", "/system")), kept(api("GET", "/zones?per_page=1000"))]);
+    me = a;
     if (my !== seq) return;
     if (me.must_change_password) { app.innerHTML = mustChange(); return; }
-    [sys, C.zones] = await Promise.all([api("GET", "/system"), api("GET", "/zones?per_page=1000")]);
-    if (my !== seq) return;
+    for (const r of [s, z]) if (r.e) throw r.e;
+    [sys, C.zones] = [s.v, z.v];
     if (NAV.some(n => n[0] === S.view && n[3] && n[3] !== me.role)) S = { view: "zones" };
     const v = await VIEWS[S.view]();
     if (my !== seq) return;
