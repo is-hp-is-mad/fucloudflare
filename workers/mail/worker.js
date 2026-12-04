@@ -654,6 +654,7 @@ const LOGIN_ERRORS = {
   unreachable: "连不上登录站。",
   userinfo: "读不到你的账户信息。",
   disabled: "这个账户在邮箱里被停用了，找管理员。",
+  signup_closed: "邮箱现在不开放注册，找管理员开一下。",
 };
 
 function loginPage({ error, returnTo } = {}) {
@@ -967,11 +968,14 @@ function usersCards(a,again,fail){var roles=a.roles;
  return [rc,uc]}
 
 function settingsCards(a,again,fail){var st=a.settings;
+ var signup=h("input",{type:"checkbox",checked:st.allow_signup});var dq=h("input",{type:"number",min:"-1",max:"1000",value:String(st.default_quota),style:"max-width:140px","aria-label":"默认额度"});
  var boxes=st.available_domains.map(function(d){return h("label",{class:"row small"},h("input",{type:"checkbox",value:d,checked:st.user_domains.indexOf(d)>=0}),d)});
  var allDom=h("input",{type:"checkbox",checked:st.user_domains_all});
  var res=h("textarea",{style:"min-height:120px",placeholder:"一行一个"});res.value=st.reserved.join("\\n");
- var save=function(){var body={reserved:res.value.split(/[\\s,;]+/).filter(Boolean)};body.user_domains=allDom.checked?null:boxes.map(function(l){return l.querySelector("input")}).filter(function(c){return c.checked}).map(function(c){return c.value});api("PUT","/api/admin/settings",body).then(function(){toast("存好了");return again()}).catch(fail)};
- var dc=h("div",{class:"card"},h("h4",{text:"大家自己建邮箱"}),
+ var save=function(){var body={allow_signup:signup.checked,default_quota:dq.value,reserved:res.value.split(/[\\s,;]+/).filter(Boolean)};body.user_domains=allDom.checked?null:boxes.map(function(l){return l.querySelector("input")}).filter(function(c){return c.checked}).map(function(c){return c.value});api("PUT","/api/admin/settings",body).then(function(){toast("存好了");return again()}).catch(fail)};
+ var dc=h("div",{class:"card"},h("h4",{text:"注册和自己建邮箱"}),
+  h("div",{class:"field"},h("label",{class:"row small",style:"color:var(--fg)"},signup,"允许新用户注册"),h("p",{class:"small muted",style:"margin:0",text:"关掉以后，没登录过邮箱的人就进不来了，已经登录过的人和管理员不受影响"})),
+  h("div",{class:"field"},h("label",{text:"默认额度：每人能自己建几个邮箱（-1 不限，0 不让建）"}),dq,h("p",{class:"small muted",style:"margin:0",text:"没单独设过的人都按这个来，管理员一直不限。想给某些人多给一点，去 用户和额度 里加角色或者单独设"})),
   h("div",{class:"field"},h("label",{text:"能选的域名"}),st.available_domains.length?h("div",{class:"checks"},boxes):h("p",{class:"small muted",text:"还没有域名：设置 MAIL_DOMAINS，或者先在管理页给邮箱加个地址"}),h("label",{class:"row small"},allDom,"全部都开放，以后加的域名也自动开放")),
   h("div",{class:"field"},h("label",{text:"保留的前缀（普通用户不能用，管理员可以）"}),res),
   h("p",{class:"small muted",text:"另外，以前收到过信的地址（比如进过 catch-all 的）普通用户也建不了，免得别人收到原本给你的信"}),
@@ -1468,6 +1472,10 @@ async function finishLogin(request, env, url) {
   await ensureSchema(env);
   const sub = String(info.sub).slice(0, 200);
   const admin = info.role === "admin" || list(env.ADMIN_SUBS).includes(sub);
+  // with sign-ups closed, only people who have signed in here before (and administrators) get in
+  if (!admin && (await setting(env, "allow_signup")) === "0" && !(await env.MAIL_DB.prepare("SELECT 1 AS x FROM users WHERE sub = ?").bind(sub).first())) {
+    return html(loginPage({ error: "signup_closed" }), 403);
+  }
   const t = now();
   await env.MAIL_DB.prepare(
     `INSERT INTO users (sub, email, name, admin, epoch, disabled, first_login, last_login) VALUES (?, ?, ?, ?, 0, 0, ?, ?)
@@ -1967,7 +1975,7 @@ async function apiAdmin(env) {
       role: roles.some((r) => r.id === u.role) ? u.role : "user", quota: u.quota == null ? null : u.quota, owned: u.owned || 0 })),
     roles: roles.map((r) => ({ id: r.id, name: r.name, quota: r.quota, users: users.filter((u) => !u.admin && (roles.some((x) => x.id === u.role) ? u.role : "user") === r.id).length })),
     domains: list(env.MAIL_DOMAINS),
-    settings: { available_domains: avail, user_domains: chosen ? avail.filter((d) => chosen.includes(d)) : avail, user_domains_all: !chosen, reserved: await reservedPrefixes(env) },
+    settings: { allow_signup: (await setting(env, "allow_signup")) !== "0", default_quota: (roles.find((r) => r.id === "user") || { quota: DEFAULT_QUOTA }).quota, available_domains: avail, user_domains: chosen ? avail.filter((d) => chosen.includes(d)) : avail, user_domains_all: !chosen, reserved: await reservedPrefixes(env) },
   });
 }
 
@@ -2004,6 +2012,14 @@ async function saveSettings(env, b) {
       if (!rs.includes(n)) rs.push(n);
     }
     stmts.push(env.MAIL_DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('reserved', ?)").bind(JSON.stringify(rs)));
+  }
+  if (b.allow_signup !== undefined) {
+    stmts.push(env.MAIL_DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('allow_signup', ?)").bind(b.allow_signup ? "1" : "0"));
+  }
+  if (b.default_quota !== undefined) {
+    const q = quotaValue(b.default_quota);
+    if (q === undefined || q === null) return err(400, "bad_quota");
+    stmts.push(env.MAIL_DB.prepare("UPDATE roles SET quota = ? WHERE id = 'user'").bind(q));
   }
   if (!stmts.length) return err(400, "nothing_to_change");
   await env.MAIL_DB.batch(stmts);

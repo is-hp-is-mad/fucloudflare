@@ -33,8 +33,11 @@ PKCE works). Sending is not done yet: the compose window saves drafts, and
   `-`) at one of the domains the administrators open for this (all of them
   unless narrowed in 管理 → 设置). Only they read it, and they can delete it
   with its mail. How many each person may have is a quota: it comes from
-  their role (the default role "普通用户" allows 3; more roles in 管理 →
-  用户和额度) or is set for that one person; `-1` is no limit, `0` none.
+  their role (the default role "普通用户" allows 3, changed in 管理 → 设置;
+  more roles in 管理 → 用户和额度) or is set for that one person; `-1` is
+  no limit, `0` none.
+- 管理 → 设置 can close sign-ups: then only people who have signed in here
+  before, and administrators, get in.
   Administrators have no limit and may use any prefix. People cannot take
   a reserved prefix (`admin`, `postmaster`, `abuse`, ... editable), an
   address that has had mail before (say through a catch-all, where it may be

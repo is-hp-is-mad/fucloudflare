@@ -612,6 +612,30 @@ test("own mailboxes: roles, one person's quota, the domains and reserved prefixe
   assert.equal((await api(env, alice, "PATCH", "/api/admin/users/u-alice", { quota: -1 })).status, 403);
 });
 
+test("settings: the default quota, and closing sign-ups to people who have not been here before", async () => {
+  const { env, admin, alice } = await setup();
+  let st = (await api(env, admin, "GET", "/api/admin")).body.settings;
+  assert.deepEqual([st.allow_signup, st.default_quota], [true, 3]);
+  assert.equal((await api(env, admin, "PUT", "/api/admin/settings", { default_quota: "x" })).body.error, "bad_quota");
+  assert.equal((await api(env, admin, "PUT", "/api/admin/settings", { default_quota: 5, allow_signup: false })).status, 200);
+  st = (await api(env, admin, "GET", "/api/admin")).body.settings;
+  assert.deepEqual([st.allow_signup, st.default_quota], [false, 5]);
+  assert.equal((await api(env, alice, "GET", "/api/me")).body.create.quota, 5);
+  // someone new is turned away; people who were here, and administrators, still get in
+  who = { sub: "u-new", email: "new@example.test", name: "New", role: "user" };
+  const start = await worker.fetch(req("/login"), env);
+  const state = new URL(start.headers.get("location")).searchParams.get("state");
+  const cb = await worker.fetch(req(`/auth/callback?code=c1&state=${state}`, { cookie: "mail_oauth=" + cookiesOf(start).mail_oauth }), env);
+  assert.equal(cb.status, 403);
+  assert.match(await cb.text(), /不开放注册/);
+  assert.equal(env.MAIL_DB.db.prepare("SELECT COUNT(*) AS n FROM users WHERE sub = 'u-new'").get().n, 0);
+  await signIn(env, ALICE);
+  await signIn(env, { sub: "u-boss2", email: "b2@example.test", name: "Boss 2", role: "admin" });
+  assert.equal((await api(env, admin, "PUT", "/api/admin/settings", { allow_signup: true })).status, 200);
+  await signIn(env, { sub: "u-new", email: "new@example.test", name: "New", role: "user" });
+  assert.equal((await api(env, alice, "PUT", "/api/admin/settings", { allow_signup: true })).status, 403);
+});
+
 test("own mailboxes: deleting one takes its mail, and its address stays with its owner", async () => {
   const { env, admin, alice, mallory, box } = await setup();
   const a = (await api(env, alice, "POST", "/api/mailboxes", { prefix: "temp", domain: "example.test" })).body;
@@ -810,6 +834,16 @@ test("the inbox page renders the mailbox, a message, compose and the admin page"
   location.hash = "#/admin/settings";
   await settle();
   assert.match(document.getElementById("admin").textContent, /能选的域名/);
+  assert.match(document.getElementById("admin").textContent, /允许新用户注册/);
+  const settingsRoot = document.getElementById("admin");
+  const [signupBox] = [...settingsRoot.walk()].filter((e) => e.tagName === "INPUT" && e.attrs.type === "checkbox");
+  const quotaBox = [...settingsRoot.walk()].find((e) => e.tagName === "INPUT" && e.attrs.type === "number");
+  signupBox.checked = false;
+  quotaBox.value = "7";
+  button("保存", settingsRoot).click();
+  await settle();
+  const saved = (await api(env, admin, "GET", "/api/admin")).body.settings;
+  assert.deepEqual([saved.allow_signup, saved.default_quota, saved.user_domains_all], [false, 7, true]);
   const reserved = [...document.getElementById("admin").walk()].find((e) => e.tagName === "TEXTAREA");
   assert.match(reserved.value, /postmaster/);
   assert.deepEqual(errors, []);

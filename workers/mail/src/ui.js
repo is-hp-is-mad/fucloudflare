@@ -15,6 +15,7 @@ const LOGIN_ERRORS = {
   unreachable: "连不上登录站。",
   userinfo: "读不到你的账户信息。",
   disabled: "这个账户在邮箱里被停用了，找管理员。",
+  signup_closed: "邮箱现在不开放注册，找管理员开一下。",
 };
 
 export function loginPage({ error, returnTo } = {}) {
@@ -328,11 +329,14 @@ function usersCards(a,again,fail){var roles=a.roles;
  return [rc,uc]}
 
 function settingsCards(a,again,fail){var st=a.settings;
+ var signup=h("input",{type:"checkbox",checked:st.allow_signup});var dq=h("input",{type:"number",min:"-1",max:"1000",value:String(st.default_quota),style:"max-width:140px","aria-label":"默认额度"});
  var boxes=st.available_domains.map(function(d){return h("label",{class:"row small"},h("input",{type:"checkbox",value:d,checked:st.user_domains.indexOf(d)>=0}),d)});
  var allDom=h("input",{type:"checkbox",checked:st.user_domains_all});
  var res=h("textarea",{style:"min-height:120px",placeholder:"一行一个"});res.value=st.reserved.join("\\n");
- var save=function(){var body={reserved:res.value.split(/[\\s,;]+/).filter(Boolean)};body.user_domains=allDom.checked?null:boxes.map(function(l){return l.querySelector("input")}).filter(function(c){return c.checked}).map(function(c){return c.value});api("PUT","/api/admin/settings",body).then(function(){toast("存好了");return again()}).catch(fail)};
- var dc=h("div",{class:"card"},h("h4",{text:"大家自己建邮箱"}),
+ var save=function(){var body={allow_signup:signup.checked,default_quota:dq.value,reserved:res.value.split(/[\\s,;]+/).filter(Boolean)};body.user_domains=allDom.checked?null:boxes.map(function(l){return l.querySelector("input")}).filter(function(c){return c.checked}).map(function(c){return c.value});api("PUT","/api/admin/settings",body).then(function(){toast("存好了");return again()}).catch(fail)};
+ var dc=h("div",{class:"card"},h("h4",{text:"注册和自己建邮箱"}),
+  h("div",{class:"field"},h("label",{class:"row small",style:"color:var(--fg)"},signup,"允许新用户注册"),h("p",{class:"small muted",style:"margin:0",text:"关掉以后，没登录过邮箱的人就进不来了，已经登录过的人和管理员不受影响"})),
+  h("div",{class:"field"},h("label",{text:"默认额度：每人能自己建几个邮箱（-1 不限，0 不让建）"}),dq,h("p",{class:"small muted",style:"margin:0",text:"没单独设过的人都按这个来，管理员一直不限。想给某些人多给一点，去 用户和额度 里加角色或者单独设"})),
   h("div",{class:"field"},h("label",{text:"能选的域名"}),st.available_domains.length?h("div",{class:"checks"},boxes):h("p",{class:"small muted",text:"还没有域名：设置 MAIL_DOMAINS，或者先在管理页给邮箱加个地址"}),h("label",{class:"row small"},allDom,"全部都开放，以后加的域名也自动开放")),
   h("div",{class:"field"},h("label",{text:"保留的前缀（普通用户不能用，管理员可以）"}),res),
   h("p",{class:"small muted",text:"另外，以前收到过信的地址（比如进过 catch-all 的）普通用户也建不了，免得别人收到原本给你的信"}),

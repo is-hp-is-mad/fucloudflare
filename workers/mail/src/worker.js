@@ -474,6 +474,10 @@ async function finishLogin(request, env, url) {
   await ensureSchema(env);
   const sub = String(info.sub).slice(0, 200);
   const admin = info.role === "admin" || list(env.ADMIN_SUBS).includes(sub);
+  // with sign-ups closed, only people who have signed in here before (and administrators) get in
+  if (!admin && (await setting(env, "allow_signup")) === "0" && !(await env.MAIL_DB.prepare("SELECT 1 AS x FROM users WHERE sub = ?").bind(sub).first())) {
+    return html(loginPage({ error: "signup_closed" }), 403);
+  }
   const t = now();
   await env.MAIL_DB.prepare(
     `INSERT INTO users (sub, email, name, admin, epoch, disabled, first_login, last_login) VALUES (?, ?, ?, ?, 0, 0, ?, ?)
@@ -973,7 +977,7 @@ async function apiAdmin(env) {
       role: roles.some((r) => r.id === u.role) ? u.role : "user", quota: u.quota == null ? null : u.quota, owned: u.owned || 0 })),
     roles: roles.map((r) => ({ id: r.id, name: r.name, quota: r.quota, users: users.filter((u) => !u.admin && (roles.some((x) => x.id === u.role) ? u.role : "user") === r.id).length })),
     domains: list(env.MAIL_DOMAINS),
-    settings: { available_domains: avail, user_domains: chosen ? avail.filter((d) => chosen.includes(d)) : avail, user_domains_all: !chosen, reserved: await reservedPrefixes(env) },
+    settings: { allow_signup: (await setting(env, "allow_signup")) !== "0", default_quota: (roles.find((r) => r.id === "user") || { quota: DEFAULT_QUOTA }).quota, available_domains: avail, user_domains: chosen ? avail.filter((d) => chosen.includes(d)) : avail, user_domains_all: !chosen, reserved: await reservedPrefixes(env) },
   });
 }
 
@@ -1010,6 +1014,14 @@ async function saveSettings(env, b) {
       if (!rs.includes(n)) rs.push(n);
     }
     stmts.push(env.MAIL_DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('reserved', ?)").bind(JSON.stringify(rs)));
+  }
+  if (b.allow_signup !== undefined) {
+    stmts.push(env.MAIL_DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('allow_signup', ?)").bind(b.allow_signup ? "1" : "0"));
+  }
+  if (b.default_quota !== undefined) {
+    const q = quotaValue(b.default_quota);
+    if (q === undefined || q === null) return err(400, "bad_quota");
+    stmts.push(env.MAIL_DB.prepare("UPDATE roles SET quota = ? WHERE id = 'user'").bind(q));
   }
   if (!stmts.length) return err(400, "nothing_to_change");
   await env.MAIL_DB.batch(stmts);
