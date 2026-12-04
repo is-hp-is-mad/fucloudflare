@@ -1633,3 +1633,60 @@ test("return_to cannot break out of the login page's script", async () => {
     assert.ok(!page.includes(" "), raw);
   }
 });
+
+test("Apps: an administrator turns the consent screen on and off for an existing app; turning it off clears earlier consents", async () => {
+  const w = policyWorld();
+  const boss = await w.reg("boss");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  const alice = await w.reg("alice");
+  const adminCsrf = await w.csrfOf(boss, "/admin");
+  const admin = (data) => w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: boss, "x-csrf-token": adminCsrf }, body: JSON.stringify(Object.assign({ id: "dashboard-fucloudflare" }, data)) });
+  const trustedOf = async () => (await w.env.AUTH_DB.prepare("SELECT trusted FROM oauth_clients WHERE client_id = 'dashboard-fucloudflare'").first()).trusted;
+  const consents = async () => (await w.env.AUTH_DB.prepare("SELECT COUNT(*) AS n FROM consents WHERE client_id = 'dashboard-fucloudflare'").first()).n;
+
+  // the panel's own app starts without a consent screen, and the form shows that
+  assert.equal(await trustedOf(), 1);
+  assert.ok(w.codeOf(await w.authorize(alice)));
+  const page = await (await w.call("/admin", { headers: { cookie: boss } })).text();
+  assert.ok(page.includes('id="pol-trusted"') && page.includes("跳过授权确认页"));
+  assert.match(page, /"dashboard-fucloudflare":\{[^}]*"trusted":true,"builtin":true/);
+
+  // other changes leave it as it is
+  assert.equal((await admin({ action: "client-policy", allow_all: true })).status, 200);
+  assert.equal(await trustedOf(), 1);
+
+  // a user who said yes once, while it was still asked
+  await w.env.AUTH_DB.prepare("INSERT INTO consents (id, user_id, client_id, scope, created_at, updated_at) SELECT u.id || ':dashboard-fucloudflare', u.id, 'dashboard-fucloudflare', 'openid email offline_access', 1, 1 FROM users u WHERE u.username = 'alice'").run();
+  assert.equal(await consents(), 1);
+
+  // off: the consent screen comes back, and the old yes no longer skips it
+  const off = await admin({ action: "client-policy", trusted: false });
+  assert.equal(off.status, 200);
+  assert.equal((await off.json()).client.trusted, false);
+  assert.equal(await trustedOf(), 0);
+  assert.equal(await consents(), 0, "earlier consents are cleared");
+  const asked = await w.authorize(alice);
+  assert.equal(asked.status, 200);
+  assert.ok((await asked.text()).includes("/authorize/consent"), "the consent screen is shown");
+  assert.equal(w.codeOf(asked), null);
+  const silent = await w.authorize(alice, { prompt: "none" });
+  assert.equal(new URL(silent.headers.get("location")).searchParams.get("error"), "consent_required");
+
+  // saving the form again with it still off keeps consents given since
+  await w.env.AUTH_DB.prepare("INSERT INTO consents (id, user_id, client_id, scope, created_at, updated_at) SELECT u.id || ':dashboard-fucloudflare', u.id, 'dashboard-fucloudflare', 'openid email offline_access', 2, 2 FROM users u WHERE u.username = 'alice'").run();
+  assert.equal((await admin({ action: "client-policy", trusted: false, allow_all: true })).status, 200);
+  assert.equal(await consents(), 1, "only a change from on to off clears them");
+
+  // on again: straight through, prompt=consent still asks
+  assert.equal((await admin({ action: "client-policy", trusted: true })).status, 200);
+  assert.equal(await trustedOf(), 1);
+  await w.env.AUTH_DB.prepare("DELETE FROM consents").run();
+  assert.ok(w.codeOf(await w.authorize(alice)));
+  assert.equal((await w.authorize(alice, { prompt: "consent" })).status, 200);
+
+  // only administrators may change it
+  const aliceCsrf = await w.csrfOf(alice);
+  const notAdmin = await w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: alice, "x-csrf-token": aliceCsrf }, body: JSON.stringify({ action: "client-policy", id: "dashboard-fucloudflare", trusted: false }) });
+  assert.ok(notAdmin.status === 403 || notAdmin.status === 401, "status " + notAdmin.status);
+  assert.equal(await trustedOf(), 1);
+});
