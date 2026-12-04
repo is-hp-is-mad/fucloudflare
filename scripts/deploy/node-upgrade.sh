@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # On a node, as root.
 #   node-upgrade.sh status               what runs here and how this node sees the others (read-only)
+#   node-upgrade.sh backup               export what the fleet replicates (configuration, accounts, KV, D1)
+#                                        as this node has it, into /root/fucf-pre-upgrade-*.json.gz
 #   node-upgrade.sh deploy TAG SHA256    binary-only upgrade to release TAG, whose binary has this SHA-256
+#                                        (takes the backup above first, and stops if it cannot)
 # The upgrade leaves /etc/fucf/fucf.env and the unit alone, keeps the build before as
 # /usr/local/bin/fucf.prev, turns the running process into the new binary with SIGUSR2 (its
 # listeners stay open), and puts the build before back when the node is not healthy on the new one.
@@ -12,6 +15,20 @@ trap 'echo "exit $?"' EXIT
 api() { curl -fsS -m 8 -K <(printf 'header = "Authorization: Bearer %s"\n' "$FUCF_API_TOKEN") "http://127.0.0.1:8787/client/v4$1"; }
 running() { api /system | python3 -c 'import sys, json; print(json.load(sys.stdin)["result"].get("exe") or "")'; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+# the fleet's GET /backup bundle, kept beside the last few, readable by root only
+backup() {
+    local f; f=/root/fucf-pre-upgrade-$(date -u +%Y%m%dT%H%M%SZ).json.gz
+    ( umask 077; curl -fsS -m 300 -K <(printf 'header = "Authorization: Bearer %s"\n' "$FUCF_API_TOKEN") \
+        -o "$f" "http://127.0.0.1:8787/client/v4/backup" ) && gzip -t "$f" || { rm -f "$f"; return 1; }
+    ls -1t /root/fucf-pre-upgrade-*.json.gz | tail -n +6 | xargs -r rm -f
+    echo "backup $f ($(du -h "$f" | cut -f1))"
+}
+
+if [ "${1:-}" = backup ]; then
+    backup || { echo "!!!! the backup failed"; exit 6; }
+    exit 0
+fi
 
 if [ "${1:-}" = status ]; then
     api /system | python3 -c '
@@ -25,12 +42,13 @@ for name, p in sorted((r.get("peers") or {}).items()):
 fi
 
 tag=${2:-} want=${3:-}
-[ "${1:-}" = deploy ] && [ -n "$tag" ] && [ "${#want}" = 64 ] || { echo "usage: $0 status | deploy TAG SHA256"; exit 2; }
+[ "${1:-}" = deploy ] && [ -n "$tag" ] && [ "${#want}" = 64 ] || { echo "usage: $0 status | backup | deploy TAG SHA256"; exit 2; }
 exec 9> /run/fucf-upgrade.lock
 flock -n 9 || { echo "!!!! another upgrade is under way here"; exit 4; }
 if [ "$(sha /usr/local/bin/fucf)" = "$want" ] && [ "$(running)" = "$want" ]; then
     echo "OK already running ${want:0:12}"; exit 0
 fi
+backup || { echo "!!!! the backup failed: nothing changed"; exit 6; }
 curl -fsSL --retry 3 -m 600 -o /tmp/fucf "https://github.com/is-hp-is-mad/fucloudflare/releases/download/$tag/fucf-linux-x86_64"
 [ "$(sha /tmp/fucf)" = "$want" ] || { echo "!!!! the download is not build ${want:0:12}"; rm -f /tmp/fucf; exit 3; }
 
