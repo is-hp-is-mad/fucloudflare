@@ -282,9 +282,8 @@ pub async fn forward(
         .or_else(|| req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).map(str::to_string))
         .unwrap_or_else(|| host.to_string());
 
-    // WebSocket only, as in `Edge::fetch` (see `wants_websocket`); any other `Upgrade` is dropped below
-    let on_upgrade = super::client_upgrade(&mut req);
-    let is_upgrade = on_upgrade.is_some();
+    let is_upgrade = super::websocket::is_upgrade(&req);
+    let on_upgrade = super::websocket::client_side(&mut req);
     let upgrade_proto = is_upgrade.then(|| HeaderValue::from_static("websocket"));
 
     let (parts, body) = req.into_parts();
@@ -403,10 +402,16 @@ pub async fn forward(
     };
 
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-        let Some(client) = on_upgrade else {
+        let Some(client_side) = on_upgrade else {
             return Err(EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, "unexpected protocol switch by upstream"));
         };
-        let mut out = super::switch_to_websocket(client, &mut resp);
+        let origin_side = hyper::upgrade::on(&mut resp);
+        let ws = upgrade_proto.as_ref().is_some_and(|p| p.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        tokio::spawn(super::join_upgraded(client_side, origin_side, ws, edge.ws_opts(true)));
+        let (rparts, _) = resp.into_parts();
+        let mut out = Response::new(full(Bytes::new()));
+        *out.status_mut() = rparts.status;
+        *out.headers_mut() = rparts.headers;
         for name in &rule.strip_response_headers {
             if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
                 out.headers_mut().remove(hn);

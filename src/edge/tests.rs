@@ -4028,3 +4028,5 @@ mod node_origin;
 mod withheld;
 #[cfg(test)]
 mod fuzz;
+/// WebSockets over HTTP/1.1, HTTP/2 and HTTP/3 (crate::edge::websocket).
+mod websocket;

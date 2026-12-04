@@ -1481,6 +1481,35 @@ GET    /zones/{id}/origins/health         what this node's checks say about the 
   check, or refused a connection in the last 10 seconds, go last either way; only addresses reached
   the same way (the same origin options, the weight aside) stand in for each other.
 
+### WebSockets
+
+No setting and no API of their own: a WebSocket is a request of the zone like any other.
+
+- Visitors open one over HTTP/1.1 (`Upgrade: websocket`), HTTP/2 (extended CONNECT, RFC 8441) or
+  HTTP/3 (extended CONNECT, RFC 9220). All three take the same way: firewall rules, the WAF, rate
+  limits, Access, origin rules, tunnels and `NODE` records apply, and the request counts in the
+  zone's stats and security events. `Sec-WebSocket-Protocol` and `Sec-WebSocket-Extensions` go to
+  the origin as they came, and its choice comes back.
+- The origin is always asked with an HTTP/1.1 upgrade (a `GET` with `Connection: Upgrade`,
+  `Upgrade: websocket`, `Sec-WebSocket-Version: 13` and a fresh `Sec-WebSocket-Key`), which any
+  WebSocket server understands. Its `101` becomes the `200` an HTTP/2 or HTTP/3 visitor expects; a
+  refusal (403, 426, ...) reaches the visitor as the origin wrote it; a 2xx that does not switch
+  protocols becomes a 502.
+- The edge follows the frames (RFC 6455). A side quiet for 30 seconds gets a Ping, whose Pong stays
+  at the edge; a side that answered before and then says nothing for 90 seconds is gone, and both
+  sides get a Close frame. Both sides quiet for 5 minutes: the connection ends with Close frames.
+- When one side goes away without a Close frame, the other gets one: `1014` (bad gateway) for the
+  visitor when the origin goes, `1001` (going away) for the origin when the visitor goes.
+- When the process hands over to a new binary (`SIGUSR2`, a restart from the panel) open WebSockets
+  get `1012` (service restart: reconnect now, the next process is listening), and `1001` when it
+  stops; it waits for them to close, at most 2 seconds.
+- TCP connections, the visitor's and the origin's, have keepalive on (probes after 60 seconds
+  without traffic); HTTP/3 connections send a QUIC keepalive every 20 seconds.
+- Bytes that are not WebSocket frames (another protocol under the same name) pass as they come,
+  with the 5 minute idle limit only. Pings and Close frames are only added on the node that faces
+  the visitor; nodes in between (`NODE` records reached through another node, tunnels) pass frames
+  on.
+
 ### Certificates
 
 ```

@@ -233,7 +233,8 @@ pub async fn serve_with_limit(listener: TcpListener, edge: Arc<Edge>, max_connec
             let mut http = hyper::server::conn::http1::Builder::new();
             // idle connections are the front's to close: it keeps them for reuse
             http.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(120));
-            let _ = http.serve_connection(TokioIo::new(stream), service).await;
+            // with upgrades: a WebSocket the front passes on as HTTP/1.1
+            let _ = http.serve_connection(TokioIo::new(stream), service).with_upgrades().await;
         });
     }
 }

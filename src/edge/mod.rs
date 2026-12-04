@@ -45,6 +45,7 @@ pub mod waf;
 pub mod wafscore;
 pub mod waiting;
 pub mod warp;
+pub mod websocket;
 pub mod webanalytics;
 pub mod widget;
 
@@ -130,114 +131,6 @@ fn cdn_cgi_worker<'a>(zone: &'a ZoneSnap, host: &str, path: &str) -> Option<&'a 
 /// every rule (request smuggling). Their `Upgrade` is dropped as hop-by-hop.
 pub(crate) fn wants_websocket(headers: &HeaderMap) -> bool {
     headers.get(header::UPGRADE).is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"websocket"))
-}
-
-/// The visitor's side of a WebSocket, spliced with the origin's once the
-/// origin agrees (101) by [`switch_to_websocket`].
-pub enum ClientUpgrade {
-    /// HTTP/1.1 `Upgrade`: the visitor gets the origin's 101 as it came.
-    Http1(OnUpgrade),
-    /// Extended CONNECT over HTTP/2 (RFC 8441): the visitor gets a 200, on
-    /// which hyper hands over the stream.
-    Connect(OnUpgrade),
-    /// Extended CONNECT over HTTP/3 (RFC 9220): the visitor gets a 200, and
-    /// the listener the origin's side, left in the slot, to splice with its
-    /// stream itself (crate::edge::h3).
-    H3(H3WebSocket),
-}
-
-/// The slot an HTTP/3 listener marks a WebSocket's extended CONNECT with
-/// (see [`ClientUpgrade::H3`]).
-#[derive(Clone, Default)]
-pub(crate) struct H3WebSocket(pub Arc<std::sync::Mutex<Option<OnUpgrade>>>);
-
-/// A WebSocket's extended CONNECT, made into the GET with `Upgrade:
-/// websocket` it stands for (see [`websocket_connect`]).
-#[derive(Clone, Copy)]
-struct WebSocketConnect;
-
-/// An answer that switched the visitor to a WebSocket: for an extended
-/// CONNECT, the only 2xx that may go back (a 2xx opens the tunnel).
-#[derive(Clone, Copy)]
-struct Switched;
-
-/// Whether a request is a WebSocket's extended CONNECT (RFC 8441 over
-/// HTTP/2, RFC 9220 over HTTP/3).
-fn is_websocket_connect<B>(req: &Request<B>) -> bool {
-    req.method() == Method::CONNECT
-        && (req.extensions().get::<hyper::ext::Protocol>().is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"))
-            || req.extensions().get::<H3WebSocket>().is_some())
-}
-
-/// Make a WebSocket's extended CONNECT the GET with `Upgrade: websocket`
-/// an HTTP/1.1 visitor sends, so that it goes through the zone's rules,
-/// Access and the rest as that one does, and the origin is asked the same
-/// (it never speaks HTTP/2 or HTTP/3 to the edge); its key, which extended
-/// CONNECT does without, is made up.
-fn websocket_connect(req: &mut Request<Body>) {
-    use base64::Engine;
-    if !is_websocket_connect(req) {
-        return;
-    }
-    *req.method_mut() = Method::GET;
-    let headers = req.headers_mut();
-    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-    if !headers.contains_key(header::SEC_WEBSOCKET_VERSION) {
-        headers.insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
-    }
-    if !headers.contains_key(header::SEC_WEBSOCKET_KEY) {
-        let key = base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::new_v4().as_bytes());
-        if let Ok(v) = HeaderValue::from_str(&key) {
-            headers.insert(header::SEC_WEBSOCKET_KEY, v);
-        }
-    }
-    req.extensions_mut().insert(WebSocketConnect);
-}
-
-/// The visitor's side of the WebSocket a request asks for, if it asks for
-/// one: an HTTP/1.1 `Upgrade: websocket` (see [`wants_websocket`]) or an
-/// extended CONNECT made into one by [`websocket_connect`].
-pub(crate) fn client_upgrade(req: &mut Request<Body>) -> Option<ClientUpgrade> {
-    if req.extensions().get::<WebSocketConnect>().is_some() {
-        return Some(match req.extensions_mut().remove::<H3WebSocket>() {
-            Some(slot) => ClientUpgrade::H3(slot),
-            None => ClientUpgrade::Connect(hyper::upgrade::on(req)),
-        });
-    }
-    (req.version() == hyper::Version::HTTP_11 && wants_websocket(req.headers())).then(|| ClientUpgrade::Http1(hyper::upgrade::on(req)))
-}
-
-/// The origin took the WebSocket (`origin` is its 101): splice its side
-/// with the visitor's, and the answer for the visitor (its headers are the
-/// caller's to change).
-pub(crate) fn switch_to_websocket<B>(client: ClientUpgrade, origin: &mut Response<B>) -> Response<Body> {
-    let origin_side = hyper::upgrade::on(&mut *origin);
-    let mut out = Response::new(full(Bytes::new()));
-    out.extensions_mut().insert(Switched);
-    if let ClientUpgrade::Http1(_) = client {
-        *out.status_mut() = origin.status();
-        *out.headers_mut() = origin.headers().clone();
-    } else {
-        // what was agreed on, in the terms of an extended CONNECT (RFC 8441 5)
-        for name in [header::SEC_WEBSOCKET_PROTOCOL, header::SEC_WEBSOCKET_EXTENSIONS] {
-            if let Some(v) = origin.headers().get(&name) {
-                out.headers_mut().insert(name, v.clone());
-            }
-        }
-    }
-    let client_side = match client {
-        ClientUpgrade::Http1(c) | ClientUpgrade::Connect(c) => c,
-        ClientUpgrade::H3(slot) => {
-            *slot.0.lock().unwrap() = Some(origin_side);
-            return out;
-        }
-    };
-    tokio::spawn(async move {
-        if let (Ok(c), Ok(o)) = tokio::join!(client_side, origin_side) {
-            let _ = copy_bidirectional_idle(&mut TokioIo::new(c), &mut TokioIo::new(o), Duration::from_secs(300)).await;
-        }
-    });
-    out
 }
 
 pub fn full(data: impl Into<Bytes>) -> Body {
@@ -1164,8 +1057,8 @@ pub struct Outgoing {
     pub info: ReqInfo,
     pub headers: HeaderMap,
     pub body: ReqBody,
-    /// The visitor's side of a WebSocket (see [`client_upgrade`]).
-    pub on_upgrade: Option<ClientUpgrade>,
+    /// The visitor's side of an upgrade (HTTP/1.1, or a WebSocket over HTTP/2 or HTTP/3).
+    pub on_upgrade: Option<websocket::ClientSide>,
     /// A gRPC call: goes to the origin over HTTP/2, trailers and all.
     pub grpc: bool,
     /// Fetching anew what was just answered stale: not answered stale again.
@@ -1274,6 +1167,10 @@ pub struct Edge {
     handing_over: tokio::sync::watch::Sender<bool>,
     /// Requests being answered right now.
     busy: AtomicUsize,
+    /// `Some(close code)` once open WebSockets are to end (see [`Edge::leave`]).
+    ws_stop: tokio::sync::watch::Sender<Option<u16>>,
+    /// WebSockets open right now.
+    ws_live: Arc<AtomicUsize>,
     /// Until when (unix seconds) the panel's node is taken as unreachable:
     /// panel requests are answered by this node's own API meanwhile.
     panel_down_until: std::sync::atomic::AtomicU64,
@@ -1451,6 +1348,8 @@ impl Edge {
             rr: AtomicUsize::new(0),
             leaving: std::sync::atomic::AtomicBool::new(false),
             handing_over: tokio::sync::watch::channel(false).0,
+            ws_stop: tokio::sync::watch::channel(None).0,
+            ws_live: Arc::new(AtomicUsize::new(0)),
             busy: AtomicUsize::new(0),
             panel_down_until: Default::default(),
         })
@@ -1466,15 +1365,30 @@ impl Edge {
         if handover {
             self.handing_over.send_replace(true);
         }
+        // open WebSockets end with a Close frame instead of a broken connection:
+        // "come back" (1012) when the next binary takes over, "going away" else
+        self.ws_stop.send_replace(Some(if handover { websocket::SERVICE_RESTART } else { websocket::GOING_AWAY }));
         let until = Instant::now() + grace;
-        while self.busy.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+        while (self.busy.load(Ordering::SeqCst) > 0 || self.ws_live.load(Ordering::SeqCst) > 0) && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// How a WebSocket relay of this node lives: `front` for the visitor's end
+    /// (it pings quiet sides), else a node in between.
+    pub(crate) fn ws_opts(&self, front: bool) -> websocket::Opts {
+        websocket::Opts {
+            keepalive: front.then_some(websocket::KEEPALIVE),
+            idle: websocket::IDLE,
+            stop: Some(self.ws_stop.subscribe()),
+            live: Some(self.ws_live.clone()),
         }
     }
 
     /// The handover did not happen: serve as before.
     pub fn resume(&self) {
         self.handing_over.send_replace(false);
+        self.ws_stop.send_replace(None);
         self.leaving.store(false, Ordering::SeqCst);
     }
 
@@ -2071,10 +1985,20 @@ impl Edge {
 
         // A WebSocket (the one upgrade passed on): splice the two connections.
         if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-            let Some(client) = on_upgrade else {
+            let Some(client_side) = on_upgrade else {
                 return Err(EdgeError::origin(502, ORIGIN_BAD_RESPONSE, "unexpected protocol switch by the origin"));
             };
-            return Ok(switch_to_websocket(client, &mut resp));
+            let origin_side = hyper::upgrade::on(&mut resp);
+            let ws = upgrade.as_ref().is_some_and(|p| p.as_bytes().eq_ignore_ascii_case(b"websocket"));
+            // the visitor's end of a WebSocket: this node keeps it alive (from another
+            // node of the fleet, that one does)
+            let opts = self.ws_opts(info.ip.is_none_or(|ip| !cgi::is_fucf_node(ip, &snap.nodes)));
+            tokio::spawn(join_upgraded(client_side, origin_side, ws, opts));
+            let (parts, _) = resp.into_parts();
+            let mut out = Response::new(full(Bytes::new()));
+            *out.status_mut() = parts.status;
+            *out.headers_mut() = parts.headers;
+            return Ok(out);
         }
 
         // The origin confirmed our stale copy: renew it and serve it.
@@ -2270,6 +2194,7 @@ impl Edge {
         // before anything is matched against the path (see `has_dot_segments`)
         if has_dot_segments(req.uri().path()) {
             return Err(EdgeError::new(400, "Bad request", "the path has . or .. segments"));
+        }
         if !host_is_valid(&host) {
             return Err(EdgeError::new(400, "Bad request", "invalid Host header"));
         }
@@ -2332,11 +2257,6 @@ impl Edge {
         {
             return Err(EdgeError::new(403, "Forbidden", "host is not in this accelerate node's allowlist"));
         }
-
-        // A WebSocket over HTTP/2 or HTTP/3 (extended CONNECT) goes on as the
-        // GET with `Upgrade: websocket` it stands for: through everything an
-        // HTTP/1.1 one goes through, to the same origin (see `websocket_connect`)
-        websocket_connect(&mut req);
 
         // A CA validating an ACME HTTP-01 challenge, for whatever host.
         if let Some(token) = req.uri().path().strip_prefix("/.well-known/acme-challenge/") {
@@ -2582,8 +2502,8 @@ impl Edge {
             info.query = query;
         }
 
-        let on_upgrade = client_upgrade(&mut req);
-        let is_upgrade = on_upgrade.is_some();
+        let is_upgrade = websocket::is_upgrade(&req);
+        let on_upgrade = websocket::client_side(&mut req);
         let grpc = settings.grpc && req.version() >= hyper::Version::HTTP_2 && is_grpc(req.headers());
         let (parts, incoming) = req.into_parts();
         let page_lang = Lang::from_headers(&parts.headers);
@@ -3084,6 +3004,8 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Requ
         Some((visitor, over_tls)) => (SocketAddr::new(visitor, 0), over_tls),
         None => (peer, ssl),
     };
+    // a WebSocket over HTTP/2 or HTTP/3 goes the way of an HTTP/1.1 one (see websocket)
+    let extended_connect = websocket::from_extended_connect(&mut req);
     let ray = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
     let started = Instant::now();
     let line = format!("{:?} {} {}", req.version(), req.method(), req.uri());
@@ -3115,8 +3037,6 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Requ
     let mut seen = None;
     // `/cdn-cgi/image/...` of a zone that resizes: the pipeline runs for the original, whose answer is then transformed
     let (req, image) = images::take(&edge, req);
-    // a 2xx opens an extended CONNECT's tunnel: only a WebSocket the origin took may
-    let connect = is_websocket_connect(&req);
     let processed = match image {
         Some(Err(e)) => Err(e),
         image => {
@@ -3126,12 +3046,6 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Requ
                 _ => answer,
             }
         }
-    };
-    let processed = match processed {
-        Ok(r) if connect && r.status().is_success() && r.extensions().get::<Switched>().is_none() => {
-            Err(EdgeError::origin(502, ORIGIN_BAD_RESPONSE, "the answer to a WebSocket was no switch to it"))
-        }
-        other => other,
     };
     // `refusal`: why the edge answered by itself instead of passing on the origin's answer
     let (resp, refusal) = match processed {
@@ -3217,7 +3131,21 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Requ
     if let Some(alt) = alt_svc {
         resp.headers_mut().insert(header::ALT_SVC, alt);
     }
+    if extended_connect {
+        resp = websocket::finish(resp);
+    }
     resp
+}
+
+/// Join the visitor's side of an upgrade and the origin's, once both are there.
+async fn join_upgraded(client: websocket::ClientSide, origin: OnUpgrade, ws: bool, opts: websocket::Opts) {
+    let (c, o) = tokio::join!(client.ready(), origin);
+    let (Some(c), Ok(o)) = (c, o) else { return };
+    if ws {
+        websocket::relay(c, TokioIo::new(o), opts).await;
+    } else {
+        let _ = copy_bidirectional_idle(&mut { c }, &mut TokioIo::new(o), opts.idle).await;
+    }
 }
 
 async fn handle(
@@ -3489,6 +3417,7 @@ async fn serve_with_options(
             continue;
         }
         let _ = stream.set_nodelay(true);
+        websocket::tcp_keepalive(&stream);
         let (edge, acceptor, linfo) = (edge.clone(), acceptor.clone(), listener_info.clone());
         tokio::spawn(async move {
             let _permit = permit;

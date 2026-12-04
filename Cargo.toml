@@ -53,3 +53,7 @@ memmap2 = "0.9"
 
 [profile.release]
 lto = "thin"
+
+# h3 with `:protocol: websocket` (RFC 9220); see vendor/h3/PATCHED.md
+[patch.crates-io]
+h3 = { path = "vendor/h3" }
