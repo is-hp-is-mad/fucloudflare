@@ -521,7 +521,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "fucf_d1_query",
         title: "Run SQL on D1",
-        description: "Run SQL (SQLite) on a D1 database, with ? parameters; rows come back as objects. A statement can change or drop data: read with SELECT first.",
+        description: "Run SQL (SQLite) on a D1 database, with ? parameters; rows come back as objects. A statement that writes runs on the database's primary node, whichever node is asked. A statement can change or drop data: read with SELECT first.",
         method: "POST",
         path: "/d1/database/{db_id}/query",
         args: &[

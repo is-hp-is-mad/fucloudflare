@@ -587,53 +587,84 @@
     }
     return v;
   }
+  // D1: a write runs on the database's primary node, wherever the Worker
+  // runs; a read is answered here unless a session asks for more. A session
+  // (withSession) keeps the bookmark of the newest copy it has read from, so
+  // that its later reads see at least that much.
   function makeD1Binding(dbId) {
+    function d1Call(fn, session, payload) {
+      payload.db_id = dbId;
+      payload.wrap = true;
+      if (session) {
+        if (session.bookmark) payload.bookmark = session.bookmark;
+        else if (session.constraint) payload.constraint = session.constraint;
+      }
+      const res = JSON.parse(fn(JSON.stringify(payload)));
+      if (session && res.bm && (!session.bookmark || res.bm > session.bookmark)) session.bookmark = res.bm;
+      return res.v;
+    }
     class D1PreparedStatement {
-      constructor(sql, params) {
+      constructor(sql, params, session) {
         this._sql = String(sql);
         this._params = params || [];
+        this._session = session || null;
       }
       bind(...vals) {
         const encoded = vals.map(encodeD1Param);
-        return new D1PreparedStatement(this._sql, encoded);
+        return new D1PreparedStatement(this._sql, encoded, this._session);
       }
       first(col) {
         try {
-          const res = JSON.parse(__d1Query(JSON.stringify({
-            db_id: dbId, sql: this._sql, params: this._params, first_col: col === undefined ? "" : String(col),
-          })));
+          const res = d1Call(__d1Query, this._session, {
+            sql: this._sql, params: this._params, first_col: col === undefined ? "" : String(col),
+          });
           return Promise.resolve(decodeD1Val(res));
         } catch (e) { return Promise.reject(e); }
       }
       run() {
         try {
-          const res = JSON.parse(__d1Query(JSON.stringify({ db_id: dbId, sql: this._sql, params: this._params })));
+          const res = d1Call(__d1Query, this._session, { sql: this._sql, params: this._params });
           return Promise.resolve(decodeD1Val(res));
         } catch (e) { return Promise.reject(e); }
       }
       all() { return this.run(); }
       raw(opts) {
         try {
-          const res = JSON.parse(__d1Query(JSON.stringify({
-            db_id: dbId, sql: this._sql, params: this._params, raw: true, column_names: !!(opts && opts.columnNames),
-          })));
+          const res = d1Call(__d1Query, this._session, {
+            sql: this._sql, params: this._params, raw: true, column_names: !!(opts && opts.columnNames),
+          });
           return Promise.resolve(decodeD1Val(res));
         } catch (e) { return Promise.reject(e); }
       }
     }
+    const batchOf = (session) => (stmts) => {
+      try {
+        const payload = stmts.map((s) => ({ sql: s._sql, params: s._params }));
+        const res = d1Call(__d1Batch, session, { statements: payload });
+        return Promise.resolve(decodeD1Val(res));
+      } catch (e) { return Promise.reject(e); }
+    };
     return {
-      prepare(sql) { return new D1PreparedStatement(sql, []); },
-      batch(stmts) {
-        try {
-          const payload = stmts.map((s) => ({ sql: s._sql, params: s._params }));
-          const res = JSON.parse(__d1Batch(JSON.stringify({ db_id: dbId, statements: payload })));
-          return Promise.resolve(decodeD1Val(res));
-        } catch (e) { return Promise.reject(e); }
-      },
+      prepare(sql) { return new D1PreparedStatement(sql, [], null); },
+      batch: batchOf(null),
       exec(sql) {
         try {
-          return Promise.resolve(JSON.parse(__d1Exec(JSON.stringify({ db_id: dbId, sql: String(sql) }))));
+          return Promise.resolve(d1Call(__d1Exec, null, { sql: String(sql) }));
         } catch (e) { return Promise.reject(e); }
+      },
+      // "first-unconstrained" (the default): the first read may be answered
+      // by any copy; "first-primary": by the primary; or a bookmark from
+      // getBookmark() of an earlier session: by a copy at least that new.
+      withSession(start) {
+        const s = String(start === undefined || start === null ? "first-unconstrained" : start);
+        const session = s === "first-primary" || s === "first-unconstrained"
+          ? { constraint: s, bookmark: null }
+          : { constraint: null, bookmark: s };
+        return {
+          prepare(sql) { return new D1PreparedStatement(sql, [], session); },
+          batch: batchOf(session),
+          getBookmark() { return session.bookmark; },
+        };
       },
     };
   }

@@ -149,6 +149,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/replication/state", get(replication_state))
         .route("/replication/whoami", get(replication_whoami))
         .route("/replication/report", post(replication_report).layer(axum::extract::DefaultBodyLimit::max(32 << 20)))
+        .route("/replication/storage", post(replication_storage).layer(axum::extract::DefaultBodyLimit::max(48 << 20)))
         .route(
             "/replication/sync",
             get(replication_sync)
@@ -240,10 +241,12 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/workflows/{name}/instances/{id}/status", axum::routing::patch(patch_workflow_instance_status))
         .route("/kv/namespaces", get(kv_list_namespaces).post(kv_create_namespace))
         .route("/kv/namespaces/{ns_id}", get(kv_get_namespace).patch(kv_rename_namespace).delete(kv_delete_namespace))
+        .route("/kv/namespaces/{ns_id}/primary", get(kv_get_primary).put(kv_put_primary))
         .route("/kv/namespaces/{ns_id}/keys", get(kv_list_keys))
         .route("/kv/namespaces/{ns_id}/values/{key}", get(kv_get_value).put(kv_put_value).delete(kv_delete_value))
         .route("/d1/database", get(d1_list_databases).post(d1_create_database))
         .route("/d1/database/{db_id}", get(d1_get_database).delete(d1_delete_database))
+        .route("/d1/database/{db_id}/primary", get(d1_get_primary).put(d1_put_primary))
         .route("/d1/database/{db_id}/query", post(d1_query))
         .route("/d1/database/{db_id}/raw", post(d1_raw))
         .merge(crud::<FirewallRule>("/zones/{zone_id}/firewall/rules"))
@@ -653,8 +656,9 @@ pub(crate) fn permitted(role: Role, method: &axum::http::Method, path: &str) -> 
 
 /// What an accelerate node calls on its peers (crate::sync::PeerSync), and so
 /// all that its credential opens: its sync, the address its peers see, the
-/// binary of a release, and (`--auto-register`) its own node record. The
-/// handlers keep it to its own name.
+/// binary of a release, (`--auto-register`) its own node record, and the
+/// writes of its Workers to KV and D1. The handlers keep it to its own name
+/// and to those writes.
 fn accelerate_may(method: &axum::http::Method, path: &str) -> bool {
     use axum::http::Method;
     let one_segment = |prefix: &str| path.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
@@ -664,7 +668,9 @@ fn accelerate_may(method: &axum::http::Method, path: &str) -> bool {
                 || path == "/replication/whoami"
                 || path.strip_prefix("/releases/").and_then(|rest| rest.strip_suffix("/binary")).is_some_and(|sha| !sha.is_empty() && !sha.contains('/'))
         }
-        Method::POST => path == "/replication/sync" || path == "/nodes",
+        // its Workers' KV and D1 writes, sent on to their primaries
+        // (crate::sync::storage; the handler keeps it to those)
+        Method::POST => path == "/replication/sync" || path == "/replication/storage" || path == "/nodes",
         Method::PATCH => one_segment("/nodes/"),
         _ => false,
     }
@@ -4187,21 +4193,54 @@ fn own_database(d1: &crate::workers::db::D1Store, who: &Principal, id: &str) -> 
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, 1002, "D1 database not found".into()))
 }
 
+/// A namespace as the API shows it: with where its primary is
+/// (crate::sync::storage), `null` until it has one.
+fn kv_ns_view(kv: &crate::workers::kv::KvStore, ns: &crate::workers::kv::KvNamespace) -> Value {
+    let mut v = json!(ns);
+    v["primary"] = kv.placement(&ns.id).map(|p| p.view()).unwrap_or(Value::Null);
+    v
+}
+
+fn d1_db_view(d1: &crate::workers::db::D1Store, db: &crate::workers::db::D1Database) -> Value {
+    let mut v = json!(db);
+    v["primary"] = d1.placement(&db.id).map(|p| p.view()).unwrap_or(Value::Null);
+    v
+}
+
 async fn kv_list_namespaces(State(st): St, axum::Extension(who): Who) -> ApiResult {
     let kv = kv_store(&st)?;
     let reach = Reach::of(&who);
-    let list: Vec<_> = tokio::task::spawn_blocking(move || kv.list_namespaces())
-        .await
-        .map_err(|e| bad(e.to_string()))?
-        .into_iter()
-        .filter(|ns| reach.sees(ns.owner.as_deref()))
-        .collect();
+    let list: Vec<_> = tokio::task::spawn_blocking(move || {
+        kv.list_namespaces().iter().filter(|ns| reach.sees(ns.owner.as_deref())).map(|ns| kv_ns_view(&kv, ns)).collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?;
     ok(json!(list))
 }
 
 #[derive(Deserialize)]
 struct KvNamespaceInput {
     title: String,
+    /// (On create) the node that takes this namespace's writes; by
+    /// default the node that makes it.
+    #[serde(default)]
+    primary: Option<String>,
+}
+
+/// The node to make a primary, as named in a request: one of the fleet's
+/// full nodes (an accelerate node writes nothing of its own).
+fn primary_node(st: &ApiState, name: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else { return Ok(None) };
+    let name = name.to_ascii_lowercase();
+    let nodes = st.store.list_nodes();
+    let known = nodes.iter().find(|n| n.name.eq_ignore_ascii_case(&name));
+    if known.is_none() && name != st.node().to_ascii_lowercase() {
+        return Err(bad(format!("no node named '{name}'")));
+    }
+    if known.is_some_and(|n| n.role.eq_ignore_ascii_case("accelerate")) {
+        return Err(bad(format!("'{name}' is an accelerate node: a primary is a full node")));
+    }
+    Ok(Some(name))
 }
 
 async fn kv_create_namespace(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> ApiResult {
@@ -4210,19 +4249,59 @@ async fn kv_create_namespace(State(st): St, axum::Extension(who): Who, bytes: By
     }
     let inp: KvNamespaceInput = body(&bytes)?;
     let owner = actor(&who)?;
+    let primary = primary_node(&st, inp.primary.as_deref())?;
     let kv = kv_store(&st)?;
-    let ns = tokio::task::spawn_blocking(move || kv.create_namespace_for(&inp.title, owner))
-        .await
-        .map_err(|e| bad(e.to_string()))?
-        .map_err(bad)?;
+    let view = tokio::task::spawn_blocking(move || {
+        kv.create_namespace_on(&inp.title, owner, primary.as_deref()).map(|ns| kv_ns_view(&kv, &ns))
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(bad)?;
     wake_push(&st);
-    ok(json!(ns))
+    ok(view)
 }
 
 async fn kv_get_namespace(State(st): St, axum::Extension(who): Who, Path(ns_id): Path<String>) -> ApiResult {
     let kv = kv_store(&st)?;
-    let ns = tokio::task::spawn_blocking(move || own_namespace(&kv, &who, &ns_id)).await.map_err(|e| bad(e.to_string()))??;
-    ok(json!(ns))
+    let ns = tokio::task::spawn_blocking(move || own_namespace(&kv, &who, &ns_id).map(|ns| kv_ns_view(&kv, &ns)))
+        .await
+        .map_err(|e| bad(e.to_string()))??;
+    ok(ns)
+}
+
+#[derive(Deserialize)]
+struct PrimaryInput {
+    node: String,
+    /// (D1) Move without the current primary: it is gone, and the writes
+    /// the new primary does not have yet are lost.
+    #[serde(default)]
+    force: bool,
+}
+
+/// `GET /kv/namespaces/{id}/primary`: where the namespace's writes go.
+async fn kv_get_primary(State(st): St, axum::Extension(who): Who, Path(ns_id): Path<String>) -> ApiResult {
+    let kv = kv_store(&st)?;
+    own_namespace(&kv, &who, &ns_id)?;
+    ok(kv.placement(&ns_id).map(|p| p.view()).unwrap_or(Value::Null))
+}
+
+/// `PUT /kv/namespaces/{id}/primary` `{"node"}`: send the namespace's
+/// writes to another node from now on (the namespace's owner, or an
+/// administrator for the administrators' namespaces).
+async fn kv_put_primary(State(st): St, axum::Extension(who): Who, Path(ns_id): Path<String>, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let inp: PrimaryInput = body(&bytes)?;
+    let node = primary_node(&st, Some(&inp.node))?.ok_or_else(|| bad("name the node"))?;
+    let kv = kv_store(&st)?;
+    own_namespace(&kv, &who, &ns_id)?;
+    let p = tokio::task::spawn_blocking(move || kv.set_primary(&ns_id, &node))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
+    wake_push(&st);
+    ok(p.view())
 }
 
 async fn kv_rename_namespace(State(st): St, axum::Extension(who): Who, Path(ns_id): Path<String>, bytes: Bytes) -> ApiResult {
@@ -4233,12 +4312,12 @@ async fn kv_rename_namespace(State(st): St, axum::Extension(who): Who, Path(ns_i
     let kv = kv_store(&st)?;
     own_namespace(&kv, &who, &ns_id)?;
     not_reserved(&st, &ns_id, "KV namespace")?;
-    let ns = tokio::task::spawn_blocking(move || kv.rename_namespace(&ns_id, &inp.title))
+    let ns = tokio::task::spawn_blocking(move || kv.rename_namespace(&ns_id, &inp.title).map(|ns| kv_ns_view(&kv, &ns)))
         .await
         .map_err(|e| bad(e.to_string()))?
         .map_err(bad)?;
     wake_push(&st);
-    ok(json!(ns))
+    ok(ns)
 }
 
 async fn kv_delete_namespace(State(st): St, axum::Extension(who): Who, Path(ns_id): Path<String>) -> ApiResult {
@@ -4338,18 +4417,22 @@ async fn kv_delete_value(State(st): St, axum::Extension(who): Who, Path((ns_id, 
 async fn d1_list_databases(State(st): St, axum::Extension(who): Who) -> ApiResult {
     let d1 = d1_store(&st)?;
     let reach = Reach::of(&who);
-    let list: Vec<_> = tokio::task::spawn_blocking(move || d1.list_databases())
-        .await
-        .map_err(|e| bad(e.to_string()))?
-        .into_iter()
-        .filter(|db| reach.sees(db.owner.as_deref()))
-        .collect();
+    let list: Vec<_> = tokio::task::spawn_blocking(move || {
+        d1.list_databases().iter().filter(|db| reach.sees(db.owner.as_deref())).map(|db| d1_db_view(&d1, db)).collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?;
     ok(json!(list))
 }
 
 #[derive(Deserialize)]
 struct D1CreateInput {
     name: String,
+    /// The node that takes this database's writes (by default the node
+    /// that makes it). Cloudflare's `primary_location_hint` is a region;
+    /// here a node's name is taken under either name.
+    #[serde(default, alias = "primary_location_hint")]
+    primary: Option<String>,
 }
 
 async fn d1_create_database(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> ApiResult {
@@ -4358,19 +4441,49 @@ async fn d1_create_database(State(st): St, axum::Extension(who): Who, bytes: Byt
     }
     let inp: D1CreateInput = body(&bytes)?;
     let owner = actor(&who)?;
+    let primary = primary_node(&st, inp.primary.as_deref())?;
     let d1 = d1_store(&st)?;
-    let db = tokio::task::spawn_blocking(move || d1.create_database_for(&inp.name, owner))
+    let db = tokio::task::spawn_blocking(move || d1.create_database_on(&inp.name, owner, primary.as_deref()).map(|db| d1_db_view(&d1, &db)))
         .await
         .map_err(|e| bad(e.to_string()))?
         .map_err(bad)?;
     wake_push(&st);
-    ok(json!(db))
+    ok(db)
 }
 
 async fn d1_get_database(State(st): St, axum::Extension(who): Who, Path(db_id): Path<String>) -> ApiResult {
     let d1 = d1_store(&st)?;
-    let db = tokio::task::spawn_blocking(move || own_database(&d1, &who, &db_id)).await.map_err(|e| bad(e.to_string()))??;
-    ok(json!(db))
+    let db = tokio::task::spawn_blocking(move || own_database(&d1, &who, &db_id).map(|db| d1_db_view(&d1, &db)))
+        .await
+        .map_err(|e| bad(e.to_string()))??;
+    ok(db)
+}
+
+/// `GET /d1/database/{id}/primary`: where the database's writes run.
+async fn d1_get_primary(State(st): St, axum::Extension(who): Who, Path(db_id): Path<String>) -> ApiResult {
+    let d1 = d1_store(&st)?;
+    own_database(&d1, &who, &db_id)?;
+    ok(d1.placement(&db_id).map(|p| p.view()).unwrap_or(Value::Null))
+}
+
+/// `PUT /d1/database/{id}/primary` `{"node", "force"}`: move the
+/// database's primary (the database's owner, or an administrator for the
+/// administrators' databases). Without `force` the current primary hands
+/// over (and must be reachable); with it, `node` takes over as it is.
+async fn d1_put_primary(State(st): St, axum::Extension(who): Who, Path(db_id): Path<String>, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let inp: PrimaryInput = body(&bytes)?;
+    let node = primary_node(&st, Some(&inp.node))?.ok_or_else(|| bad("name the node"))?;
+    let d1 = d1_store(&st)?;
+    own_database(&d1, &who, &db_id)?;
+    let p = tokio::task::spawn_blocking(move || d1.move_primary(&db_id, &node, inp.force))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
+    wake_push(&st);
+    ok(p.view())
 }
 
 async fn d1_delete_database(State(st): St, axum::Extension(who): Who, Path(db_id): Path<String>) -> ApiResult {
@@ -4948,6 +5061,55 @@ async fn replication_report(State(st): St, bytes: Bytes) -> ApiResult {
         true,
     );
     ok(json!({ "accepted": fresh, "version": st.store.version() }))
+}
+
+/// `POST /replication/storage`: a request for this node as the primary of
+/// a KV namespace or D1 database, or as the leader that makes them
+/// (crate::sync::storage). Always 200 with `{"ok"}` or `{"err", "kind"}`
+/// in `result`, so that an older build's 404 tells it apart.
+///
+/// Only for the fleet: its token, or an accelerate node's credential. An
+/// accelerate node (by its credential, or saying so with the token) only
+/// sends on its Workers' writes and reads copies, and never of the storage
+/// it is not sent (crate::withheld::storage).
+async fn replication_storage(State(st): St, axum::Extension(who): Who, headers: axum::http::HeaderMap, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    if !matches!(who.via, Via::System | Via::Accelerate) {
+        return Err(ApiError(StatusCode::FORBIDDEN, 9109, "only the fleet's nodes send storage requests".into()));
+    }
+    let req: Value = body(&bytes)?;
+    if who.via == Via::Accelerate || caller_is_accelerate(&headers, None) {
+        // an accelerate node sends on its Workers' writes, and reads copies
+        let (store, op) = (req["store"].as_str(), req["op"].as_str());
+        let id = match (store, op) {
+            (Some("kv"), Some("put" | "delete")) => req["ns_id"].as_str(),
+            (Some("d1"), Some("run" | "snapshot")) => req["db_id"].as_str(),
+            _ => return Err(ApiError(StatusCode::FORBIDDEN, 2010, "accelerate nodes only send writes on".into())),
+        };
+        let (kv_ids, d1_ids) = st.store.withheld_storage();
+        let withheld = if store == Some("kv") { kv_ids } else { d1_ids };
+        let id = id.unwrap_or_default();
+        // a write (or a read at the primary) only for a namespace or
+        // database bound to a Worker that accelerate nodes run
+        let bound = op == Some("snapshot")
+            || st.store.with_data(|d| {
+                d.workers.iter().filter(|w| !crate::withheld::worker_needs_full_node(w)).any(|w| {
+                    let ids = if store == Some("kv") { &w.kv_bindings } else { &w.d1_bindings };
+                    ids.values().any(|v| v == id)
+                })
+            });
+        if id.is_empty() || withheld.iter().any(|w| w == id) || !bound {
+            return Err(ApiError(StatusCode::FORBIDDEN, 2010, "accelerate nodes do not reach this storage".into()));
+        }
+    }
+    let (kv, d1) = (kv_store(&st)?, d1_store(&st)?);
+    let answer = tokio::task::spawn_blocking(move || crate::sync::storage::serve(&kv, &d1, &req))
+        .await
+        .map_err(|e| bad(e.to_string()))?;
+    wake_push(&st);
+    ok(answer)
 }
 
 /// Nodes with their health as probed from this node and what each peer last reported.
@@ -6905,6 +7067,66 @@ pub(crate) mod tests {
         let (uri, auth) = sync("Bearer test-token".into(), "old1", &withheld);
         assert_eq!(call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await.0, StatusCode::OK);
         assert_eq!(st.fleet.status("old1", &full).unwrap()["in_sync"], false);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `POST /replication/storage` is the fleet's: an administrator signed in
+    /// to the panel is refused; an accelerate credential sends on only puts,
+    /// deletes and queries of storage bound to a Worker accelerate nodes run
+    /// (never the auth service's, never making or moving anything), and
+    /// copies; the fleet's token does the rest.
+    #[tokio::test]
+    async fn storage_requests_are_the_fleets_and_an_accelerate_credential_only_sends_its_workers_writes() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-storage-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let admin = match st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let kv = st.edge.kv.get().unwrap().clone();
+        let (bound, loose) = (kv.create_namespace("bound").unwrap(), kv.create_namespace("loose").unwrap());
+        st.store.put_worker_async("site", Some("export default { fetch() { return new Response('ok') } }".into()), None).await.unwrap();
+        // a Worker that needs a full node: its storage stays out of reach
+        st.store.put_worker_async("vault", Some("export default { fetch() { return new Response('ok') } }".into()), None).await.unwrap();
+        let secret_ns = kv.create_namespace("vaulted").unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("API_SECRET".to_string(), "x".to_string());
+        st.store.patch_worker_bindings_async("vault", Some(vars), Some(std::collections::BTreeMap::from([("KV".into(), secret_ns.id.clone())])), None, None, None, None).await.unwrap();
+        st.store.patch_worker_bindings_async("site", None, Some(std::collections::BTreeMap::from([("KV".into(), bound.id.clone())])), None, None, None, None).await.unwrap();
+        let mut app = router(st.clone());
+        let cred = format!("Bearer {}", crate::fleetkey::issue("test-token", "tyo1").unwrap());
+        let put = |ns: &str| serde_json::to_vec(&json!({ "store": "kv", "op": "put", "ns_id": ns, "key": "k", "value_b64": "dg==" })).unwrap();
+        async fn send(app: &mut Router, auth: String, body: Vec<u8>) -> (StatusCode, Value) {
+            let h = vec![("authorization", auth.as_str()), ("content-type", "application/json")];
+            let (sc, _, b) = call_raw(app, "POST", "/client/v4/replication/storage", h, body).await;
+            (sc, serde_json::from_slice::<Value>(&b).unwrap_or_default())
+        }
+        // not for a panel session, even an administrator's
+        assert_eq!(send(&mut app, admin.clone(), put(&bound.id)).await.0, StatusCode::FORBIDDEN);
+        // the credential: its Workers' writes
+        let (sc, v) = send(&mut app, cred.clone(), put(&bound.id)).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        assert!(v["result"]["ok"]["sync"].is_object(), "{v}");
+        assert_eq!(kv.get_with_metadata(&bound.id, "k").unwrap().unwrap().0.as_ref(), b"v");
+        // not storage no Worker it runs is bound to, nor a full node's Worker's
+        for ns in [&loose.id, &secret_ns.id] {
+            assert_eq!(send(&mut app, cred.clone(), put(ns)).await.0, StatusCode::FORBIDDEN, "{ns}");
+        }
+        // nothing but writes and copies
+        for body in [
+            json!({ "store": "kv", "op": "create_ns", "title": "mine" }),
+            json!({ "store": "kv", "op": "delete_ns", "ns_id": bound.id }),
+            json!({ "store": "kv", "op": "copy_ns", "from": loose.id, "to": bound.id }),
+            json!({ "store": "d1", "op": "create_db", "name": "mine" }),
+            json!({ "store": "d1", "op": "takeover", "db_id": "x", "force": true }),
+        ] {
+            assert_eq!(send(&mut app, cred.clone(), serde_json::to_vec(&body).unwrap()).await.0, StatusCode::FORBIDDEN, "{body}");
+        }
+        // the fleet's token: everything, here a namespace made for the leader
+        let (sc, v) = send(&mut app, "Bearer test-token".into(), serde_json::to_vec(&json!({ "store": "kv", "op": "create_ns", "title": "made", "owner": "u1" })).unwrap()).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        assert_eq!(v["result"]["ok"]["namespace"]["owner"], "u1");
         let _ = std::fs::remove_dir_all(dir);
     }
 
