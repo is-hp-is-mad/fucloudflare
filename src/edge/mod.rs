@@ -1052,6 +1052,14 @@ impl ReqBody {
     }
 }
 
+/// The Worker making a subrequest (see [`Edge::subrequest_from`]): its name
+/// (empty for none) and how many Workers ran it through `fetch()`.
+#[derive(Debug, Clone, Copy)]
+pub struct Caller<'a> {
+    pub script: &'a str,
+    pub depth: u8,
+}
+
 /// A request on its way to the cache / origin.
 pub struct Outgoing {
     pub info: ReqInfo,
@@ -2087,10 +2095,34 @@ impl Edge {
 
     /// `fetch()` as seen by a worker: hosts served by this edge go through
     /// cache and origin selection, anything else is fetched directly.
+    #[cfg(test)]
     pub async fn subrequest(
-        &self,
-        snap: &Snapshot,
+        self: &Arc<Self>,
+        snap: &Arc<Snapshot>,
         parent: &ReqInfo,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+    ) -> Result<(u16, Vec<(String, String)>, Bytes), String> {
+        self.subrequest_from(snap, parent, Caller { script: "", depth: 0 }, method, url, headers, body).await
+    }
+
+    /// [`Edge::subrequest`] made by the Worker `caller`. A host of this edge
+    /// that is another Worker's runs that Worker, as a visitor would reach
+    /// it: a Worker custom domain always (as on Cloudflare, where one Worker
+    /// may call another's custom domain), a route when its Worker is not the
+    /// caller (a Worker fetching its own route reaches the origin behind it,
+    /// the usual way a Worker passes a request on). Without this, a Worker
+    /// signing its visitors in at an OAuth site that is a Worker of the same
+    /// fleet (`workers/mail` at `workers/auth`) got the origin behind the
+    /// OAuth site's host, which a custom domain does not even have.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn subrequest_from(
+        self: &Arc<Self>,
+        snap: &Arc<Snapshot>,
+        parent: &ReqInfo,
+        caller: Caller<'_>,
         method: &str,
         url: &str,
         headers: Vec<(String, String)>,
@@ -2121,7 +2153,21 @@ impl Edge {
             ..Default::default()
         };
 
-        let resp = match snap.edge_zone(&host) {
+        let zone = snap.edge_zone(&host);
+        let worker = zone.and_then(|zone| Self::worker_of_subrequest(snap, zone, &info, &caller));
+        let resp = match zone {
+            _ if worker.is_some() => {
+                let script = worker.expect("checked");
+                if caller.depth + 1 > crate::workers::MAX_WORKER_DEPTH {
+                    return Err(format!("{url}: too many Workers calling one another"));
+                }
+                if self.secrets_elsewhere() && crate::withheld::worker_needs_full_node(&script) {
+                    return Err(format!("{url}: its Worker runs on the fleet's full nodes only"));
+                }
+                crate::workers::run_at(self.clone(), snap.clone(), script, info, body, caller.depth + 1)
+                    .await
+                    .map_err(|e| format!("{} {}: {}", e.status, e.title, e.detail))?
+            }
             Some(zone) => {
                 let out = Outgoing { info, headers: map, body: ReqBody::Buffered(body), on_upgrade: None, grpc: false, refresh: false, leg: Leg::Origin };
                 self.fetch(snap, zone, out).await.map_err(|e| format!("{} {}: {}", e.status, e.title, e.detail))?
@@ -2173,6 +2219,23 @@ impl Edge {
         let (parts, body) = resp.into_parts();
         let data = collect_limited(body, WORKER_BODY_LIMIT).await.map_err(|e| format!("reading response body: {e}"))?;
         Ok((parts.status.as_u16(), header_pairs(&parts.headers), data))
+    }
+
+    /// The Worker a subrequest to a host of `zone` runs, see
+    /// [`Edge::subrequest_from`]; `None`: the request goes to the origin.
+    fn worker_of_subrequest(snap: &Snapshot, zone: &ZoneSnap, info: &ReqInfo, caller: &Caller<'_>) -> Option<Arc<crate::items::WorkerScript>> {
+        // a paused zone runs no Worker; a `/cdn-cgi/` path is left as it was
+        if zone.zone.paused || info.path.starts_with("/cdn-cgi/") {
+            return None;
+        }
+        let name = zone.worker_for(&info.host, &info.path)?;
+        if !zone.is_worker_domain(&info.host) && name == caller.script {
+            return None;
+        }
+        snap.workers
+            .get(name)
+            .filter(|script| crate::tenancy::may_reference(script.owner.as_deref(), zone.zone.owner.as_deref()))
+            .cloned()
     }
 
     /// The full pipeline for one client request.
