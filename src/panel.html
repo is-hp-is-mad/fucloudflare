@@ -536,11 +536,48 @@ osDark.addEventListener("change", applyTheme);
 applyTheme();
 
 // ------------------------------------------------------------------ api ----
+// <session-ends>
+// A 401 ends the panel session only when the API says the session is gone: code 10000, with
+// `fucf-session` saying why and `fucf-session-node` which node said so. Other 401s (a wrong code
+// while turning on two-step verification, a passkey challenge that ran out) are errors of that one
+// action. Before signing out: another tab may have signed in since (its token is the one kept now:
+// use it), and the node that answered may not have heard of the session yet (ask once more).
+const SESSION_WHY = { unknown: "这台节点上没有这个会话", no_accounts: "这台节点不保存账户", expired: "会话到期了", idle: "超过 7 天没用过", user: "账户已删除或停用" };
+const SESSION_RECHECK_MS = 4000; // a round of replication between the nodes (every 3 s), and a little
+const keptToken = () => { try { return localStorage.getItem("fucf_token") || ""; } catch { return ""; } };
+// "" when `r` does not end the session `used` was; "retry" when the request should go again (with
+// `token`, which may have changed); otherwise the words to sign out with. `again` asks the API once
+// more whether the session is there (left out on a second try).
+async function sessionGone(r, used, again) {
+  if (r.status !== 401 || !used) return "";
+  const code = await r.clone().json().then(d => d && d.errors && d.errors[0] && d.errors[0].code, () => 0);
+  if (code && code !== 10000) return "";
+  const kept = keptToken();
+  if (kept && kept !== used) { token = kept; return "retry"; }
+  if (!tokenWorked()) return AUTH_TEXT[2015];
+  if (again) {
+    await new Promise(ok => setTimeout(ok, SESSION_RECHECK_MS));
+    const check = await again().catch(() => null);
+    if (check && check.ok) return "retry";
+    if (check && check.status === 401) r = check;
+  }
+  const why = SESSION_WHY[r.headers.get("fucf-session")], node = r.headers.get("fucf-session-node");
+  return "登录已失效，请重新登录。" + (why ? `（${node ? "节点 " + node + "：" : ""}${why}）` : "");
+}
+// </session-ends>
+// fetch() for the API as whoever is signed in; a session that has ended signs out here
+async function authFetch(path, init, retried) {
+  const used = token;
+  const r = await fetch("/client/v4" + path, { ...init, headers: { ...(init.headers || {}), Authorization: "Bearer " + used } });
+  const gone = await sessionGone(r, used, !retried && (() => fetch("/client/v4/account", { headers: { Authorization: "Bearer " + used } })));
+  if (gone === "retry" && !retried) return authFetch(path, init, true);
+  if (gone && gone !== "retry") { endSession(gone, used); throw new Error(gone); }
+  return r;
+}
 async function api(method, path, body, raw) {
-  const headers = { Authorization: "Bearer " + token };
+  const headers = {};
   if (body !== undefined && !raw) headers["Content-Type"] = "application/json";
-  const r = await fetch("/client/v4" + path, { method, headers, body: body === undefined ? undefined : raw ? body : JSON.stringify(body) });
-  if (r.status === 401 && token) { loginError = tokenWorked() ? "登录已失效，请重新登录。" : AUTH_TEXT[2015]; logout(); throw new Error(loginError); }
+  const r = await authFetch(path, { method, headers, body: body === undefined ? undefined : raw ? body : JSON.stringify(body) });
   if (!(r.headers.get("content-type") || "").includes("json")) {
     if (!r.ok) throw new Error("HTTP " + r.status);
     return r.text();
@@ -558,6 +595,12 @@ function toast(msg, bad) {
 }
 const run = async f => { try { await f(); } catch (e) { toast(e.message, true); } };
 function logout() { token = ""; me = {}; AUTH = { step: "start" }; localStorage.removeItem("fucf_token"); localStorage.removeItem("fucf_token_ok"); render(); }
+// the session `used` has ended: signed out here, and in other tabs too unless one of them has signed in since
+function endSession(msg, used) {
+  loginError = msg;
+  if (keptToken() !== used) { if (token === used) { token = ""; me = {}; AUTH = { step: "start" }; } return render(); }
+  logout();
+}
 // only with a token the server has just issued or accepted: a 401 later means it ran out, not that it was mistyped
 function signIn(r) { token = r.token; me = {}; AUTH = { step: "start" }; loginError = ""; localStorage.setItem("fucf_token", token); localStorage.setItem("fucf_token_ok", "1"); render(); }
 // has this token ever worked here? (sessions are only ever handed out by the server)
@@ -2396,8 +2439,7 @@ const A = {
     WUI.aeSql = sql;
     if (!sql) throw new Error("请输入 SQL 语句");
     // the answer is ClickHouse JSON without the API envelope, so it does not go through api()
-    const r = await fetch("/client/v4/analytics_engine/sql", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "text/plain" }, body: sql });
-    if (r.status === 401 && token) { loginError = tokenWorked() ? "登录已失效，请重新登录。" : AUTH_TEXT[2015]; logout(); throw new Error(loginError); }
+    const r = await authFetch("/analytics_engine/sql", { method: "POST", headers: { "Content-Type": "text/plain" }, body: sql });
     const d = await r.json().catch(() => null);
     if (!d && r.ok) throw new Error("控制台只显示 FORMAT JSON 的结果");
     if (!r.ok || !d || d.success === false) throw new Error((d && d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status);

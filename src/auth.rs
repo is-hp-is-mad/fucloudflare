@@ -462,6 +462,33 @@ impl User {
     }
 }
 
+/// Why a panel session token was not taken ([`Accounts::session_miss`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMiss {
+    /// This node has no such session: never had it, or it was signed out.
+    Unknown,
+    /// This node holds no accounts at all (an accelerate node).
+    NoAccounts,
+    /// Past its last day.
+    Expired,
+    /// Unused for longer than [`SESSION_IDLE_SECS`].
+    Idle,
+    /// Its user is gone or disabled.
+    User,
+}
+
+impl SessionMiss {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionMiss::Unknown => "unknown",
+            SessionMiss::NoAccounts => "no_accounts",
+            SessionMiss::Expired => "expired",
+            SessionMiss::Idle => "idle",
+            SessionMiss::User => "user",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Session {
     /// What the session is called in lists (not the secret).
@@ -1661,6 +1688,30 @@ impl Accounts {
             self.writer.kick_async();
         }
         Some(principal)
+    }
+
+    /// Why [`Accounts::session`] took no one for this token: told with the
+    /// answer that ends a panel session (`fucf-session`), so that whoever
+    /// is signed out, and whoever looks into it, can see whether the session
+    /// ran out or this node never heard of it (a node whose copy of the
+    /// accounts is behind, or apart from the others).
+    pub fn session_miss(&self, token: &str) -> SessionMiss {
+        if !token.starts_with(SESSION_PREFIX) {
+            return SessionMiss::Unknown;
+        }
+        let digest = hex(&sha256(token.as_bytes()));
+        let data = self.data.lock().unwrap();
+        let at = now();
+        let Some(s) = data.sessions.iter().find(|s| ct_eq(s.digest.as_bytes(), digest.as_bytes())) else {
+            return if data.users.is_empty() { SessionMiss::NoAccounts } else { SessionMiss::Unknown };
+        };
+        if s.expires <= at {
+            SessionMiss::Expired
+        } else if at - s.last_seen > SESSION_IDLE_SECS {
+            SessionMiss::Idle
+        } else {
+            SessionMiss::User
+        }
     }
 
     pub fn logout(&self, session_id: &str) {
@@ -3622,6 +3673,29 @@ mod tests {
         a.data.lock().unwrap().sessions[0].last_seen = now() - SESSION_IDLE_SECS - 60;
         assert!(a.session(&tok).is_none());
         assert!(a.data.lock().unwrap().sessions[0].expires > now());
+    }
+
+    #[test]
+    fn a_session_not_taken_is_told_apart_from_one_this_node_never_heard_of() {
+        let a = accounts();
+        a.create_user("owner@example.com", Role::Admin, Some("a good password"), "owner@example.com", &client()).unwrap();
+        let tok = sign_in(&a, "owner@example.com", "a good password");
+        assert!(a.session(&tok).is_some());
+        // handed out by another node and not here (yet): what a lagging or separate copy of the accounts says
+        let elsewhere = format!("{SESSION_PREFIX}{}", b64(&random(32)));
+        assert_eq!(a.session_miss(&elsewhere), SessionMiss::Unknown);
+        assert_eq!(a.session_miss("not-a-session"), SessionMiss::Unknown);
+        a.data.lock().unwrap().sessions[0].last_seen = now() - SESSION_IDLE_SECS - 60;
+        assert_eq!(a.session_miss(&tok), SessionMiss::Idle);
+        a.data.lock().unwrap().sessions[0].last_seen = now();
+        a.data.lock().unwrap().sessions[0].expires = now() - 1;
+        assert_eq!(a.session_miss(&tok), SessionMiss::Expired);
+        a.data.lock().unwrap().sessions[0].expires = now() + 3600;
+        a.data.lock().unwrap().users[0].disabled = true;
+        assert!(a.session(&tok).is_none());
+        assert_eq!(a.session_miss(&tok), SessionMiss::User);
+        // a node with no accounts at all (an accelerate node's)
+        assert_eq!(Accounts::open_ephemeral(None).session_miss(&tok), SessionMiss::NoAccounts);
     }
 
     #[tokio::test]

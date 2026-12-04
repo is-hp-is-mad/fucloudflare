@@ -676,15 +676,29 @@ fn accelerate_may(method: &axum::http::Method, path: &str) -> bool {
     }
 }
 
+/// A panel session token that was not taken: the answer says why
+/// (`fucf-session`: `unknown`, `no_accounts`, `expired`, `idle` or `user`)
+/// and which node said so (`fucf-session-node`). The panel signs out on it
+/// and shows both, so that a session this node never heard of (its copy of
+/// the accounts behind or apart from the others') is told from one that ran out.
+fn session_ended(st: &ApiState, token: &str, headers: &mut axum::http::HeaderMap) {
+    let why = if st.role.is_accelerate() { crate::auth::SessionMiss::NoAccounts } else { st.accounts.session_miss(token) };
+    headers.insert("fucf-session", axum::http::HeaderValue::from_static(why.as_str()));
+    if let Ok(v) = axum::http::HeaderValue::from_str(&st.node()) {
+        headers.insert("fucf-session-node", v);
+    }
+}
+
 /// Who is asking: the API token (the fleet's own tooling), or somebody
 /// signed in to the panel.
 async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
     let from = client(req.headers());
     // (in a block: nothing borrowed from the request may live across the await below)
-    let who = {
+    let (who, session_token) = {
         let headers = req.headers();
         let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty());
         let presented = text(header::AUTHORIZATION.as_str()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
+        let session_token = presented.filter(|t| t.starts_with("fucf_s_")).map(str::to_string);
         let who = match presented {
             Some(t) if ct_eq(t.as_bytes(), st.token.as_bytes()) => Ok(Some(Principal::system())),
             // an accelerate node's credential (crate::fleetkey), unless its name was revoked
@@ -700,7 +714,7 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
                 _ => Ok(None),
             },
         };
-        who
+        (who, session_token)
     };
     let path = req.uri().path().to_string();
     let path = path.as_str();
@@ -711,7 +725,13 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
     }
     let who = match who {
         Ok(Some(who)) => who,
-        Ok(None) => return ApiError(StatusCode::UNAUTHORIZED, 10000, "Authentication error".into()).into_response(),
+        Ok(None) => {
+            let mut resp = ApiError(StatusCode::UNAUTHORIZED, 10000, "Authentication error".into()).into_response();
+            if let Some(t) = session_token {
+                session_ended(&st, &t, resp.headers_mut());
+            }
+            return resp;
+        }
         Err(e) => return ApiError::from(e).into_response(),
     };
     if who.must_change_password
@@ -9996,6 +10016,34 @@ pub(crate) mod tests {
             br#"{"current":"first-pass-123","new":"second-pass-456"}"#.to_vec()).await;
         assert_eq!(sc, StatusCode::OK);
         bearer
+    }
+
+    #[tokio::test]
+    async fn a_panel_session_that_is_not_taken_says_why_and_which_node_said_so() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-session-ends-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let bearer = signed_in_editor(&st, &mut app, "ed").await;
+        let code = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap()["errors"][0]["code"].clone();
+        let (sc, h, _) = call_raw(&mut app, "GET", "/client/v4/account", vec![("authorization", &bearer)], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(h.get("fucf-session").is_none());
+        // a session this node does not hold (handed out by a node whose accounts it has not heard from)
+        let elsewhere = "Bearer fucf_s_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let (sc, h, b) = call_raw(&mut app, "GET", "/client/v4/account", vec![("authorization", elsewhere)], vec![]).await;
+        assert_eq!((sc, code(&b)), (StatusCode::UNAUTHORIZED, json!(10000)));
+        assert_eq!(h["fucf-session"], "unknown");
+        assert_eq!(h["fucf-session-node"].to_str().unwrap(), st.node());
+        // signed out: the same
+        let (sc, _, _) = call_raw(&mut app, "POST", "/client/v4/account/logout", vec![("authorization", &bearer)], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, h, _) = call_raw(&mut app, "GET", "/client/v4/zones", vec![("authorization", &bearer)], vec![]).await;
+        assert_eq!((sc, h["fucf-session"].to_str().unwrap()), (StatusCode::UNAUTHORIZED, "unknown"));
+        // not a panel session: nothing said about one
+        let (sc, h, _) = call_raw(&mut app, "GET", "/client/v4/zones", vec![("authorization", "Bearer some-api-token")], vec![]).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
+        assert!(h.get("fucf-session").is_none() && h.get("fucf-session-node").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
