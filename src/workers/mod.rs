@@ -48,6 +48,9 @@ const PRELUDE: &str = include_str!("prelude.js");
 const WALL_LIMIT: Duration = Duration::from_secs(30);
 const LOOP_LIMIT: u64 = 20_000_000;
 const MAX_SUBREQUESTS: u32 = 50;
+/// A Worker's `fetch()` to another Worker's host runs that Worker (see
+/// `Edge::subrequest`); a chain of them stops at this many.
+pub const MAX_WORKER_DEPTH: u8 = 4;
 const MAX_CONCURRENT_WORKERS: usize = 16;
 /// Bytes one invocation may hand to the host as bodies (`new Response(bytes)`,
 /// a byte request body for `fetch`). Each body is also capped at
@@ -71,6 +74,9 @@ struct State {
     /// Bytes added to `bodies` from JS so far (see `BODY_PUT_BUDGET`).
     put_bytes: usize,
     subrequests: u32,
+    /// How many Workers ran this one through `fetch()` (0 for a visitor's
+    /// request, a cron or an email), see [`MAX_WORKER_DEPTH`].
+    depth: u8,
     kv: Option<Arc<kv::KvStore>>,
     d1: Option<Arc<db::D1Store>>,
     allowed_kv: HashSet<String>,
@@ -141,6 +147,7 @@ impl State {
             bodies,
             put_bytes: 0,
             subrequests: 0,
+            depth: 0,
             allowed_kv,
             allowed_d1,
             allowed_hyperdrive: script.hyperdrive_bindings.values().filter(|_| admins).cloned().collect(),
@@ -196,7 +203,7 @@ struct FetchCall {
 
 fn host_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let call: FetchCall = serde_json::from_str(&arg_string(args, ctx)?).map_err(|e| throw(e.to_string()))?;
-    let (edge, snap, info, runtime, body) = STATE.with_borrow_mut(|s| {
+    let (edge, snap, info, runtime, body, name, depth) = STATE.with_borrow_mut(|s| {
         let s = s.as_mut().ok_or_else(|| throw("no worker state"))?;
         s.subrequests += 1;
         if s.subrequests > MAX_SUBREQUESTS {
@@ -207,9 +214,10 @@ fn host_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
             (None, Some(id)) => s.bodies.get(id).cloned().unwrap_or_default(),
             (None, None) => Bytes::new(),
         };
-        Ok((s.edge.clone(), s.snap.clone(), s.info.clone(), s.runtime.clone(), body))
+        Ok((s.edge.clone(), s.snap.clone(), s.info.clone(), s.runtime.clone(), body, s.name.clone(), s.depth))
     })?;
-    let result = runtime.block_on(edge.subrequest(&snap, &info, &call.method, &call.url, call.headers, body));
+    let caller = crate::edge::Caller { script: &name, depth };
+    let result = runtime.block_on(edge.subrequest_from(&snap, &info, caller, &call.method, &call.url, call.headers, body));
     let (status, headers, data) = result.map_err(throw)?;
     let id = STATE.with_borrow_mut(|s| {
         let bodies = &mut s.as_mut().expect("worker state").bodies;
@@ -765,6 +773,19 @@ pub async fn run(
     info: ReqInfo,
     body: Bytes,
 ) -> Result<Response<Body>, EdgeError> {
+    run_at(edge, snap, script, info, body, 0).await
+}
+
+/// [`run`] for a Worker that another one reached with `fetch()`, `depth`
+/// Workers down the chain.
+pub async fn run_at(
+    edge: Arc<Edge>,
+    snap: Arc<Snapshot>,
+    script: Arc<WorkerScript>,
+    info: ReqInfo,
+    body: Bytes,
+    depth: u8,
+) -> Result<Response<Body>, EdgeError> {
     let request = serde_json::json!({
         "url": format!("{}://{}{}", if info.ssl { "https" } else { "http" }, info.host, info.uri()),
         "method": info.method,
@@ -774,7 +795,8 @@ pub async fn run(
     })
     .to_string();
     let name = script.name.clone();
-    let state = State::new(edge, snap, &script, info, vec![body]);
+    let mut state = State::new(edge, snap, &script, info, vec![body]);
+    state.depth = depth;
     let failed = |why: String| {
         tracing::warn!(worker = %name, "worker failed: {why}");
         EdgeError::new(500, "Worker threw exception", "the worker script for this route failed")

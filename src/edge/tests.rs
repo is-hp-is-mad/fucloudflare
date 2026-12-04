@@ -995,6 +995,74 @@ async fn workers_proxy_route_and_fail_safely() {
 }
 
 #[tokio::test]
+async fn a_workers_fetch_to_another_workers_host_runs_that_worker() {
+    let env = setup().await;
+    // an OAuth site that is a Worker of this edge (as workers/auth), on a route and on a custom domain
+    let site = r#"export default {
+        async fetch(request) {
+          const body = request.method === "POST" ? await request.text() : "";
+          return Response.json({ worker: "auth", method: request.method, path: new URL(request.url).pathname, body });
+        }
+      }"#;
+    deploy(&env, "auth", "www.example.com/oauth/*", site);
+    env.store.put_worker("authdomain", Some(site.replace("\"auth\"", "\"authdomain\"")), None).unwrap();
+    use crate::workers::domains::{Bind, DomainOp};
+    let bind = Bind {
+        hostname: "login.example.com".into(),
+        service: "authdomain".into(),
+        zone_id: None,
+        zone_name: None,
+        override_existing_origin: true,
+        override_existing_dns_record: false,
+    };
+    env.store.worker_domains_async(move |_| Ok(vec![DomainOp::Bind(bind)])).await.unwrap();
+    // its client (as workers/mail) changes a code for a token at it, server side
+    deploy(
+        &env,
+        "client",
+        "example.com/c/*",
+        r#"export default {
+             async fetch(request) {
+               const url = new URL(request.url);
+               const at = url.pathname === "/c/domain" ? "http://login.example.com/token" : "http://www.example.com/oauth/token";
+               try {
+                 const r = await fetch(at, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "code=abc" });
+                 return new Response(r.status + " " + await r.text());
+               } catch (e) {
+                 return new Response("unreachable: " + e.message, { status: 502 });
+               }
+             }
+           }"#,
+    );
+    let r = get(&env, "example.com", "/c/route").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.starts_with("200 ") && r.body.contains(r#""worker":"auth""#) && r.body.contains(r#""path":"/oauth/token""#) && r.body.contains("code=abc"), "{}", r.body);
+    let r = get(&env, "example.com", "/c/domain").await;
+    assert!(r.body.starts_with("200 ") && r.body.contains(r#""worker":"authdomain""#), "a custom domain has no origin to reach: {}", r.body);
+
+    // a Worker fetching its own route still reaches the origin behind it
+    deploy(&env, "own", "example.com/own/*", "export default { async fetch(request) { return fetch(request); } }");
+    assert!(get(&env, "example.com", "/own/x").await.body.contains("origin=main"));
+
+    // two Workers calling each other stop after a few rounds
+    let pingpong = |to: &str| {
+        format!(
+            r#"export default {{
+                 async fetch() {{
+                   try {{ const r = await fetch("{to}"); return new Response("via " + await r.text()); }}
+                   catch (e) {{ return new Response("stop: " + e.message); }}
+                 }}
+               }}"#
+        )
+    };
+    deploy(&env, "ping", "example.com/ping/*", &pingpong("http://www.example.com/pong/x"));
+    deploy(&env, "pong", "www.example.com/pong/*", &pingpong("http://example.com/ping/x"));
+    let r = get(&env, "example.com", "/ping/x").await;
+    assert_eq!(r.body.matches("via ").count(), crate::workers::MAX_WORKER_DEPTH as usize, "{}", r.body);
+    assert!(r.body.contains("stop: ") && r.body.contains("too many Workers"), "{}", r.body);
+}
+
+#[tokio::test]
 async fn a_visitor_cannot_run_a_workers_scheduled_handler() {
     let env = setup().await;
     // its scheduled handler would reach the origin, then fail with what only the owner may read

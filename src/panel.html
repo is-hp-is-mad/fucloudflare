@@ -626,7 +626,8 @@ function collect(fields, form) {
     if (f.type === "check") o[f.k] = el.checked;
     else if (f.type === "multi") o[f.k] = [...form.querySelectorAll(`[name="${f.k}"]:checked`)].map(e => e.value);
     else if (f.type === "number") o[f.k] = el.value === "" ? (f.opt ? null : f.def ?? 0) : Number(el.value);
-    else if (f.type === "list") o[f.k] = el.value.split(/[,\s]+/).filter(Boolean);
+    // a list whose items have spaces in them (cron expressions) is split on commas and newlines only
+    else if (f.type === "list") o[f.k] = el.value.split(f.spaced ? /[,\n]+/ : /[,\s]+/).map(x => x.trim()).filter(Boolean);
     else if (f.type === "numlist") o[f.k] = el.value.split(/[,\s]+/).filter(Boolean).map(Number);
     else if (f.type === "json") { try { o[f.k] = JSON.parse(el.value || "{}"); } catch { throw new Error(`“${f.label}”不是合法的 JSON`); } }
     else o[f.k] = el.value === "" && f.opt ? null : el.value;
@@ -3001,7 +3002,7 @@ const A = {
       { k: "d1_bindings", label: "D1 绑定 { DB: database_id } (JSON)", type: "json" },
       { k: "hyperdrive_bindings", label: "Hyperdrive 绑定 { HYPERDRIVE: config_id } (JSON)", type: "json", hint: "脚本里用 env.HYPERDRIVE.query(sql, params) 查询" },
       { k: "analytics_engine_bindings", label: "Analytics Engine 绑定 { BINDING: dataset } (JSON)", type: "json", hint: "数据集名用小写字母、数字和 _；脚本里用 env.BINDING.writeDataPoint({ blobs, doubles, indexes })" },
-      { k: "crons", label: "Cron 表达式（逗号分隔）", type: "list", hint: "例如 */5 * * * *" },
+      { k: "crons", label: "Cron 表达式（逗号分隔）", type: "list", spaced: 1, hint: "例如 */5 * * * *, 17 4 * * *" },
     ], { name: d.name, code, vars: st.vars || {}, secret_vars: st.secret_vars || [], kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, analytics_engine_bindings: st.analytics_engine_bindings || {}, crons: st.crons || [] }, async v => {
       const name = String(v.name || "").trim();
       if (!name) throw new Error("脚本名称不能为空");
