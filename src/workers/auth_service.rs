@@ -142,6 +142,7 @@ impl AuthService {
             return None;
         }
         Some(WorkerScript {
+            secret_vars: None,
             owner: None,
             name: SCRIPT_NAME.to_string(),
             script: SOURCE.to_string(),

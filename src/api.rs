@@ -3631,6 +3631,7 @@ async fn delete_worker(State(st): St, axum::Extension(who): Who, Path(name): Pat
 
 async fn get_worker_settings(State(st): St, Extension(who): Extension<Principal>, Path(name): Path<String>) -> ApiResult {
     let w = own_worker(&st, &who, &name)?;
+    let secret_vars: Vec<String> = w.secret_var_names().into_iter().map(str::to_string).collect();
     let vars = if who.role == Role::Viewer {
         w.vars.keys().map(|k| (k.clone(), "***".to_string())).collect()
     } else {
@@ -3638,6 +3639,7 @@ async fn get_worker_settings(State(st): St, Extension(who): Extension<Principal>
     };
     ok(json!({
         "vars": vars,
+        "secret_vars": secret_vars,
         "kv_bindings": w.kv_bindings,
         "d1_bindings": w.d1_bindings,
         "hyperdrive_bindings": w.hyperdrive_bindings,
@@ -3651,6 +3653,9 @@ async fn get_worker_settings(State(st): St, Extension(who): Extension<Principal>
 struct WorkerSettings {
     #[serde(default)]
     vars: Option<std::collections::BTreeMap<String, String>>,
+    /// The names of the vars that hold secrets (all of them, each time).
+    #[serde(default)]
+    secret_vars: Option<std::collections::BTreeSet<String>>,
     #[serde(default)]
     kv_bindings: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
@@ -3708,6 +3713,7 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
     let change = crate::store::WorkerChange {
         script: None,
         vars: b.vars,
+        secret_vars: b.secret_vars,
         kv_bindings: b.kv_bindings,
         d1_bindings: b.d1_bindings,
         hyperdrive_bindings: b.hyperdrive_bindings,
@@ -3721,6 +3727,7 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
     wake_push(&st);
     ok(json!({
         "vars": w.vars,
+        "secret_vars": w.secret_var_names(),
         "kv_bindings": w.kv_bindings,
         "d1_bindings": w.d1_bindings,
         "hyperdrive_bindings": w.hyperdrive_bindings,
@@ -8009,6 +8016,51 @@ pub(crate) mod tests {
         let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/zones", vec![("x-auth-email", "admin@example.com"), ("x-auth-key", "wrong")], vec![]).await;
         assert_eq!(sc, StatusCode::UNAUTHORIZED);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_owner_marks_which_worker_vars_are_secrets_and_names_only_guess_until_then() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-secretvars-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let mut app = router(st.clone());
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/workers/scripts/sv", b"export default { fetch() { return new Response('ok'); } }".to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let settings = "/client/v4/workers/scripts/sv/settings";
+        let secrets = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap()["result"]["secret_vars"].clone();
+        let withheld = |st: &ApiState| {
+            let mut d = st.store.with_data(|d| d.clone());
+            crate::withheld::config(&mut d);
+            let w = d.workers.iter().find(|w| w.name == "sv").unwrap().clone();
+            (w.vars.clone(), crate::withheld::worker_needs_full_node(&w))
+        };
+
+        // nothing marked yet: the names guess, and the script is as older nodes keep it
+        let (sc, b) = call(&mut app, "PATCH", settings, json!({ "vars": { "API_KEY": "test-only-k", "REGION": "test-only-r" } }).to_string().into_bytes()).await;
+        assert_eq!((sc, secrets(&b)), (StatusCode::OK, json!(["API_KEY"])));
+        assert!(st.store.get_worker("sv").unwrap().secret_vars.is_none());
+        let (vars, full) = withheld(&st);
+        assert_eq!((vars["API_KEY"].as_str(), vars["REGION"].as_str(), full), ("", "test-only-r", true));
+
+        // marked: the marks decide, whatever the names say
+        let (sc, b) = call(&mut app, "PATCH", settings, json!({ "secret_vars": ["REGION"] }).to_string().into_bytes()).await;
+        assert_eq!((sc, secrets(&b)), (StatusCode::OK, json!(["REGION"])));
+        let (vars, full) = withheld(&st);
+        assert_eq!((vars["API_KEY"].as_str(), vars["REGION"].as_str(), full), ("test-only-k", "", true));
+        let (sc, b) = call(&mut app, "PATCH", settings, json!({ "secret_vars": [] }).to_string().into_bytes()).await;
+        assert_eq!((sc, secrets(&b)), (StatusCode::OK, json!([])));
+        assert!(!withheld(&st).1, "no secret: the Worker runs on accelerate nodes too");
+
+        // a name that is not a var is refused; a new var is marked as its name says; a var gone loses its mark
+        let (sc, _) = call(&mut app, "PATCH", settings, json!({ "secret_vars": ["NOPE"] }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        let (sc, b) = call(&mut app, "PATCH", settings, json!({ "vars": { "API_KEY": "test-only-k", "NEW_TOKEN": "test-only-t" } }).to_string().into_bytes()).await;
+        assert_eq!((sc, secrets(&b)), (StatusCode::OK, json!(["NEW_TOKEN"])));
+        let (sc, b) = call(&mut app, "PATCH", settings, json!({ "vars": { "PLAIN_KEY": "x" }, "secret_vars": [] }).to_string().into_bytes()).await;
+        assert_eq!((sc, secrets(&b)), (StatusCode::OK, json!([])), "both in one change: the marks given win");
+        let (sc, b) = call(&mut app, "GET", settings, vec![]).await;
+        assert_eq!((sc, secrets(&b)), (StatusCode::OK, json!([])));
         let _ = std::fs::remove_dir_all(dir);
     }
 

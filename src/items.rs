@@ -827,6 +827,13 @@ pub struct WorkerScript {
     /// Plain-text bindings exposed to the script as `env`.
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
+    /// Which of `vars` hold secrets (crate::withheld: not sent to
+    /// accelerate nodes with a credential, the Worker runs on a full node).
+    /// `None` until the owner says which: then the names decide
+    /// ([`crate::withheld::secret_name`]). Left out while `None`, so the
+    /// configuration version stays the one older nodes compute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_vars: Option<std::collections::BTreeSet<String>>,
     /// KV namespace bindings: binding name -> kv_namespace_id.
     #[serde(default)]
     pub kv_bindings: BTreeMap<String, String>,
@@ -855,6 +862,22 @@ pub struct WorkerScript {
     pub modified_on: String,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
     pub sync: SyncMeta,
+}
+
+impl WorkerScript {
+    /// Whether the variable `name` holds a secret: as the owner marked it,
+    /// or, until they did, as its name says.
+    pub fn is_secret_var(&self, name: &str) -> bool {
+        match &self.secret_vars {
+            Some(marked) => marked.contains(name),
+            None => crate::withheld::secret_name(name),
+        }
+    }
+
+    /// The names of the variables that hold secrets ([`Self::is_secret_var`]).
+    pub fn secret_var_names(&self) -> Vec<&str> {
+        self.vars.keys().map(String::as_str).filter(|n| self.is_secret_var(n)).collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

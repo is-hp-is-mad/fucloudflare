@@ -19,7 +19,9 @@ use crate::store::Data;
 
 /// Whether a Worker variable's name says it holds a secret: what the
 /// built-in auth service's migration takes for one, and names that speak
-/// of credentials, authentication or keys besides.
+/// of credentials, authentication or keys besides. Only for a Worker whose
+/// owner has not marked its secrets (`WorkerScript::secret_vars`), and to
+/// mark them beforehand where they have not.
 pub fn secret_name(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     crate::workers::auth_service::looks_secret(name) || n.contains("CREDENTIAL") || n.contains("AUTH") || n.ends_with("KEY")
@@ -57,8 +59,9 @@ pub fn config(d: &mut Data) {
     }
     // a Worker that needs a secret runs on a full node
     for w in &mut d.workers {
-        for (name, v) in w.vars.iter_mut() {
-            if secret_name(name) {
+        let secret: Vec<String> = w.secret_var_names().into_iter().map(str::to_string).collect();
+        for name in secret {
+            if let Some(v) = w.vars.get_mut(&name) {
                 v.clear();
             }
         }
@@ -99,12 +102,13 @@ pub fn config(d: &mut Data) {
 
 /// A Worker that runs on a full node only: the built-in auth service,
 /// one bound to a database (Hyperdrive) or to a workflow, one with a
-/// variable whose name says it is a secret.
+/// variable marked secret (or, until its owner marked any, whose name says
+/// it is one).
 pub fn worker_needs_full_node(w: &crate::items::WorkerScript) -> bool {
     w.name == crate::workers::auth_service::SCRIPT_NAME
         || !w.hyperdrive_bindings.is_empty()
         || !w.workflow_bindings.is_empty()
-        || w.vars.keys().any(|n| secret_name(n))
+        || w.vars.keys().any(|n| w.is_secret_var(n))
 }
 
 /// Whether the zone's transform rules set request headers, whose values

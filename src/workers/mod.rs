@@ -917,6 +917,7 @@ mod tests {
         assert!(headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("subject") && v == "Hello"));
 
         let script = WorkerScript {
+            secret_vars: None,
             owner: None,
             name: "mail-router".into(),
             script: r#"
@@ -1009,6 +1010,7 @@ mod tests {
         let edge = Arc::new(edge_val);
 
         let script = WorkerScript {
+            secret_vars: None,
             owner: None,
             name: "hd-worker".into(),
             script: r#"
@@ -1082,6 +1084,7 @@ mod tests {
         edge_val.analytics_engine.enable(&dir.join("analytics-engine.sqlite"), 90, 16).unwrap();
         let edge = Arc::new(edge_val);
         let script = WorkerScript {
+            secret_vars: None,
             owner: None,
             name: "ae-worker".into(),
             script: r#"
@@ -1164,6 +1167,7 @@ mod tests {
         let edge = Arc::new(edge_val);
 
         let script = WorkerScript {
+            secret_vars: None,
             owner: None,
             name: "m2-worker".into(),
             script: r#"
@@ -1309,6 +1313,7 @@ mod tests {
         let pkcs8_b64 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCm7Bz6h24lK4NcqPbzbSGty7tHeaGKRMO1Zwuf9Z9hkR2fQbYZvpS7ehvbnd9k3eLyYRiu1YG7E9yefj44omWpTGfxzdHMQIAD0ZRjScCUmc8OcQ2rQ3rHZasUv+i9koBw63H/2jEMq7TmmARwlcTJLy5/mNvRmBxG2FTA8rXWVm1TZlRsZlVnR0mzr66wFPncqtk3IDmG0CYcghb5Xnz2jC9eajyhQumymZO9EVvIgPwMX8oGBoXSTMKwbWTgV+OsbblljPFzegCmipZMnRcyF4se8fxN/tH3ufdbonNa0+2YLteTheZzBNPdx65GTHXLBDfG3qqEVUCw8ci74rg/AgMBAAECggEATshG3xmXa1SvscaPk5Gw4Rm0gQYPr7ZH1nDVpEAl4sM+g2FcxKbWBOwbhNpsyusMx4/7Od1MVxMHQAjebhV7vN1ye8ZEHE5e/S5oBjqTea9kcfD63hfBtaWvCuKOwxaHp4QAcJy3JL9P6Lvb8JVHZRrvK8rmCPTtd6R3z/9dwlSRb7a31QBGEkuba3UlwKoeDKK2oC3vwZJ5TXJGx1zQ2I5d4nAIOG5Q70/GOHdWPlaMYv0GI7zKgYnJw2btUVfJ4I/0TSj3YV+y3oltOLrmesCEtfcclgJQbG/AYsyh4uJnqDATvqH0fucErzmd9CrxJRSZ/mLLIXmjG4yZ1Qoe9QKBgQDhrDkL38QX1tbz/ScZCWirWyO2xSk+mnuZDnBUqKupGyTxteyENLGTmN9CKqefM8+I3yKwyYH/DE2k3Qx8NqpSh8NujDesCebXEsYo8bqskd03uFRZFVy7BrmVHw5uw9AC+kXuxktHTmJmxsQASri7K1VA9TaHTjyIeFXKCLELKwKBgQC9WrXcAM/qxWoNIP3gE+WtM6/E74mGo+1FfGFNG8ddFYwKyggdw6J4MJKstYmS9BaPbHEX/RepVB+5DA/Me9WbK9eaNs7iLzSJb6WXaxSLbY5OZd5EZvX7wXLBkT/QEnmyaD+Fn9kc3LExzvqIY6DT79JDHViF5XU1CQbhf/WtPQKBgQCuGa/o+TjPK2+pzCPdrOSTTjy/RFwNcCDqc7k1lurYC5j04OUXGY/lzopvAXlP2SjC72JUASHJIjTEe8SmD4ZXJWYgYwyQLRNp2ZIHBHZ/rAh+dDaeg1yG7Sk/YjZAPdC8e1h4XYK2AELqB24uy3a47zVWZ9cpi7Inlq6YrxvnAQKBgFn0Y/zWLfAcRNtj1vfCvBPiQBhQq4bZDXk7M4ZMMhPYjqT5gY2SSPbMLIH75BV5+9W68KcyxzDcFA322vKLydhjpZNPgk0Vm+HGtmYOqr3qF/bKkiLwvt8Q8ZFfjW8tt763o6W5YI1DkrJU39Q3cEn+3maf5FQHw/ykAy7ReUcJAoGAT0gHWzQ6eeSHqPOaBoj9geCYJIEW9+4hLUc+56Z5cpa2egm15VoIRCWcwDwflVPtJoRdgyGTYHWwYjmufixkqgFpYAh/XKrel2UCDyQWS6g4ktYH29YwRD3ClFr62dURJS8h+8zTdcBCqqjPC7i5hp6DwqkL1c6As+R12zDv6Oo=";
         let spki_b64 = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApuwc+oduJSuDXKj2820hrcu7R3mhikTDtWcLn/WfYZEdn0G2Gb6Uu3ob253fZN3i8mEYrtWBuxPcnn4+OKJlqUxn8c3RzECAA9GUY0nAlJnPDnENq0N6x2WrFL/ovZKAcOtx/9oxDKu05pgEcJXEyS8uf5jb0ZgcRthUwPK11lZtU2ZUbGZVZ0dJs6+usBT53KrZNyA5htAmHIIW+V589owvXmo8oULpspmTvRFbyID8DF/KBgaF0kzCsG1k4FfjrG25ZYzxc3oApoqWTJ0XMheLHvH8Tf7R97n3W6JzWtPtmC7Xk4XmcwTT3ceuRkx1ywQ3xt6qhFVAsPHIu+K4PwIDAQAB";
         let script = WorkerScript {
+            secret_vars: None,
             owner: None,
             name: "rsa-test".into(),
             script: r#"
@@ -1366,6 +1371,7 @@ mod tests {
         let _ = edge.d1.set(d1_store);
 
         let script = WorkerScript {
+            secret_vars: None,
             owner: None,
             name: "iso-test".into(),
             script: format!(
@@ -1432,6 +1438,7 @@ mod tests {
 
     fn script_named(name: &str, src: &str) -> Arc<WorkerScript> {
         Arc::new(WorkerScript {
+            secret_vars: None,
             owner: None,
             name: name.into(),
             script: src.into(),

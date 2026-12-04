@@ -2453,7 +2453,7 @@ impl Store {
         analytics_engine_bindings: Option<BTreeMap<String, String>>,
         crons: Option<Vec<String>>,
     ) -> Result<WorkerScript, StoreError> {
-        self.change_worker_async(None, name, WorkerChange { script: None, vars, kv_bindings, d1_bindings, hyperdrive_bindings, analytics_engine_bindings, crons }).await
+        self.change_worker_async(None, name, WorkerChange { script: None, vars, kv_bindings, d1_bindings, hyperdrive_bindings, analytics_engine_bindings, crons, ..Default::default() }).await
     }
 
     /// Create or change a script as `actor` (see `apply_put_worker`: `None`
@@ -3474,6 +3474,8 @@ fn apply_update_settings(
 pub struct WorkerChange {
     pub script: Option<String>,
     pub vars: Option<BTreeMap<String, String>>,
+    /// Which vars hold secrets; once given, a var's name no longer decides.
+    pub secret_vars: Option<std::collections::BTreeSet<String>>,
     pub kv_bindings: Option<BTreeMap<String, String>>,
     pub d1_bindings: Option<BTreeMap<String, String>>,
     pub hyperdrive_bindings: Option<BTreeMap<String, String>>,
@@ -3523,7 +3525,25 @@ fn apply_put_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, actor: Opti
         w.script = s;
     }
     if let Some(v) = c.vars {
+        // vars kept their marks; new ones are marked as their names say,
+        // until the owner marks them (see WorkerScript::is_secret_var)
+        if let Some(marked) = &mut w.secret_vars {
+            for name in v.keys().filter(|n| !w.vars.contains_key(*n)) {
+                if crate::withheld::secret_name(name) {
+                    marked.insert(name.clone());
+                }
+            }
+        }
         w.vars = v;
+    }
+    if let Some(s) = c.secret_vars {
+        if let Some(stray) = s.iter().find(|n| !w.vars.contains_key(*n)) {
+            return invalid(format!("secret_vars names '{stray}', which is not one of the script's vars"));
+        }
+        w.secret_vars = Some(s);
+    }
+    if let Some(marked) = &mut w.secret_vars {
+        marked.retain(|n| w.vars.contains_key(n));
     }
     if let Some(kv) = c.kv_bindings {
         w.kv_bindings = kv;

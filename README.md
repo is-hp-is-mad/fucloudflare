@@ -1985,7 +1985,7 @@ peer 发给用加速凭据启动的节点的配置里去掉了密钥（仍用机
 | 内置认证服务的密钥，以及它的 KV 命名空间和 D1 数据库（用户、会话、客户端） | 不发 | 它的 Worker 在完整节点上运行 |
 | 签名 URL 的密钥 | 不发，请求转交 | 需要签名的路径、或带 `verify=` 的请求交给完整节点 |
 | 转换规则 `set_request_headers` 的值 | 不发，请求转交 | 这些常常就是源站的凭据：转换规则设了请求头的区域，所有请求都交给完整节点 |
-| 名字像密钥的 Worker 变量（含 `SECRET`、`TOKEN`、`PASSWORD`、`PRIVATE`、`CREDENTIAL`、`AUTH`，或以 `KEY` 结尾等） | 不发，请求转交 | 这个 Worker 在完整节点上运行；它的其他变量照发 |
+| 标成密钥的 Worker 变量（脚本设置里的 `secret_vars`，面板编辑脚本时可勾；没标过的按名字预判：含 `SECRET`、`TOKEN`、`PASSWORD`、`PRIVATE`、`CREDENTIAL`、`AUTH`，或以 `KEY` 结尾等） | 不发，请求转交 | 这个 Worker 在完整节点上运行；它的其他变量照发。标过之后就只看标记，之后新加的变量名字像密钥的会自动标上 |
 | Access 的 OIDC `client_secret` 和签名密钥的私钥部分 | 不发，登录转交 | 会话用公钥在本机验证；需要登录的页面请求，以及 `/cdn-cgi/access/login`、`/callback`、`/authorized` 交给完整节点 |
 
 照发的（提供服务要用）：证书、证书包和自定义主机名的私钥（TLS），隧道和人机验证组件密钥的摘要，ACME 质询的 key authorization（本来就公开），

@@ -2901,16 +2901,17 @@ const A = {
       { k: "name", label: "名称", readonly: !!d.name, hint: "小写字母、数字、-、_" },
       { k: "code", label: "代码", type: "textarea", tall: 1 },
       { k: "vars", label: "环境变量 env (JSON)", type: "json" },
+      { k: "secret_vars", label: "其中是密钥的变量（逗号分隔）", type: "list", hint: "这些变量不发给用凭据启动的加速节点，用到它们的脚本在完整节点上运行。没改过时按名字预填（含 SECRET、PASSWORD、TOKEN、KEY 等）" },
       { k: "kv_bindings", label: "KV 绑定 { BINDING: namespace_id } (JSON)", type: "json" },
       { k: "d1_bindings", label: "D1 绑定 { DB: database_id } (JSON)", type: "json" },
       { k: "hyperdrive_bindings", label: "Hyperdrive 绑定 { HYPERDRIVE: config_id } (JSON)", type: "json", hint: "脚本里用 env.HYPERDRIVE.query(sql, params) 查询" },
       { k: "analytics_engine_bindings", label: "Analytics Engine 绑定 { BINDING: dataset } (JSON)", type: "json", hint: "数据集名用小写字母、数字和 _；脚本里用 env.BINDING.writeDataPoint({ blobs, doubles, indexes })" },
       { k: "crons", label: "Cron 表达式（逗号分隔）", type: "list", hint: "例如 */5 * * * *" },
-    ], { name: d.name, code, vars: st.vars || {}, kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, analytics_engine_bindings: st.analytics_engine_bindings || {}, crons: st.crons || [] }, async v => {
+    ], { name: d.name, code, vars: st.vars || {}, secret_vars: st.secret_vars || [], kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, analytics_engine_bindings: st.analytics_engine_bindings || {}, crons: st.crons || [] }, async v => {
       const name = String(v.name || "").trim();
       if (!name) throw new Error("脚本名称不能为空");
       await api("PUT", "/workers/scripts/" + encodeURIComponent(name), v.code, true);
-      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, hyperdrive_bindings: v.hyperdrive_bindings, analytics_engine_bindings: v.analytics_engine_bindings, crons: v.crons });
+      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, secret_vars: (v.secret_vars || []).filter(n => Object.prototype.hasOwnProperty.call(v.vars || {}, n)), kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, hyperdrive_bindings: v.hyperdrive_bindings, analytics_engine_bindings: v.analytics_engine_bindings, crons: v.crons });
     }, true);
   },
   workerDel: d => del("/workers/scripts/" + d.name, "脚本 " + d.name),

@@ -2371,9 +2371,10 @@ GET    /workers/scripts/{name}            the script (not for viewers)
 PUT    /workers/scripts/{name}            the body is the JavaScript source, or a wrangler-style multipart
                                           upload with one module (below); it is syntax-checked
 DELETE /workers/scripts/{name}
-GET    /workers/scripts/{name}/settings   {"vars", "kv_bindings", "d1_bindings", "hyperdrive_bindings",
+GET    /workers/scripts/{name}/settings   {"vars", "secret_vars", "kv_bindings", "d1_bindings", "hyperdrive_bindings",
                                           "analytics_engine_bindings", "workflow_bindings", "crons"}
-PATCH  /workers/scripts/{name}/settings   any of those; bindings map a name in env to a namespace / database id
+PATCH  /workers/scripts/{name}/settings   any of those; bindings map a name in env to a namespace / database id;
+                                          "secret_vars" names which vars hold secrets (all of them, each time)
 POST   /workers/scripts/{name}/scheduled  {"cron": "*/5 * * * *"}: run scheduled() now
 CRUD   /zones/{id}/workers/routes         {"pattern": "example.com/api/*", "script": "name"} ("script": null turns
                                           Workers off for what matches)
@@ -4208,7 +4209,7 @@ Each object stays, with its secret field empty:
 | The built-in auth service's secrets, and its KV namespace and D1 database (users, sessions, clients) | withheld | its Worker runs on a full node |
 | Signed URL keys | withheld; requests handed over | a request on a path that needs a signature, or that carries `verify=`, goes to a full node |
 | Transform rules' `set_request_headers` values | withheld; requests handed over | they are often the origin's credentials: every request of a zone whose transform rules set request headers goes to a full node |
-| Worker variables whose name says secret (`*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*PRIVATE*`, `*CREDENTIAL*`, `*AUTH*`, `*KEY`, ...) | withheld; requests handed over | the Worker runs on a full node; its other variables are sent |
+| Worker variables marked secret (`secret_vars` in the script's settings; until the owner marks any, those whose name says secret: `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*PRIVATE*`, `*CREDENTIAL*`, `*AUTH*`, `*KEY`, ...) | withheld; requests handed over | the Worker runs on a full node; its other variables are sent. Once `secret_vars` is given the names no longer decide, except that a var added later is marked when its name says secret |
 | Access: the OIDC `client_secret` and the signing keys' private halves | withheld; sign-ins handed over | sessions are checked with the public keys, here; a page load that needs a sign-in, and `/cdn-cgi/access/login`, `/callback` and `/authorized`, go to a full node |
 
 Sent, because serving needs them: certificate, certificate pack and custom hostname private keys
