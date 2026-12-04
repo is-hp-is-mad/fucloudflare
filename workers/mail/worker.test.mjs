@@ -394,6 +394,21 @@ test("cross-site requests cannot change anything", async () => {
   assert.equal(noHeaders.status, 403);
   const logout = await worker.fetch(new Request(ORIGIN + "/logout", { method: "POST", headers: { cookie: alice, origin: "https://evil.test" } }), env);
   assert.equal(logout.status, 403);
+  // "Origin: null" (a no-referrer page, a sandboxed frame) is decided by Sec-Fetch-Site
+  const post = (path, method, headers) => worker.fetch(new Request(ORIGIN + path, { method, headers: { cookie: alice, origin: "null", ...headers } }), env);
+  assert.equal((await post("/logout", "POST", { "sec-fetch-site": "cross-site" })).status, 403);
+  assert.equal((await post("/logout", "POST", {})).status, 403);
+  assert.equal((await post(`/api/messages/${m.id}`, "DELETE", { "sec-fetch-site": "same-site" })).status, 403);
+  assert.equal((await post(`/api/messages/${m.id}`, "PATCH", { "sec-fetch-site": "cross-site", "x-requested-with": "fucf-mail" })).status, 403);
+  const ok = await worker.fetch(new Request(ORIGIN + `/api/messages/${m.id}`, { method: "PATCH", body: JSON.stringify({ seen: true }),
+    headers: { cookie: alice, origin: "null", "sec-fetch-site": "same-origin", "content-type": "application/json", "x-requested-with": "fucf-mail" } }), env);
+  assert.equal(ok.status, 200, "the page's own fetch with Origin: null");
+  const out = await post("/logout", "POST", { "sec-fetch-site": "same-origin", "content-type": "application/x-www-form-urlencoded" });
+  assert.equal(out.status, 303, "the 退出 button's form post with Origin: null");
+  assert.match(out.headers.get("set-cookie"), /mail_session=;/);
+  // and the page asks for its origin to be sent to itself
+  const page = await worker.fetch(req("/", { cookie: alice }), env);
+  assert.equal(page.headers.get("referrer-policy"), "same-origin");
 });
 
 test("folders, flags, bulk, search, paging and the trash purge", async () => {

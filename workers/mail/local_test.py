@@ -296,6 +296,8 @@ def main():
         check(st == 200 and r.get("deleted") == 4, f"empty the trash ({r})")
         st, h, _ = edge("/logout", "POST", headers={"Origin": "http://evil.test"})
         check(st == 403, "logout from another site is refused")
+        st, h, _ = edge("/logout", "POST", headers={"Origin": "null", "Sec-Fetch-Site": "same-origin"})
+        check(st == 303 and "mail_session=;" in h.get("set-cookie", ""), f"logout from the page itself (Origin: null) works ({st})")
     finally:
         p.kill()
         if failures:

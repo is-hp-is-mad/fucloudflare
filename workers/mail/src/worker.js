@@ -504,7 +504,9 @@ async function currentUser(request, env) {
 /** State-changing requests must come from our own page. */
 function sameOrigin(request, url) {
   const origin = request.headers.get("origin");
-  if (origin) return origin === url.origin;
+  // "null" says nothing either way (a page whose referrer policy is no-referrer sends it even to its
+  // own site): then Sec-Fetch-Site decides, or the header only our page's script sets
+  if (origin && origin !== "null") return origin === url.origin;
   const site = request.headers.get("sec-fetch-site");
   if (site) return site === "same-origin";
   return request.headers.get("x-requested-with") === "fucf-mail";
@@ -1265,6 +1267,8 @@ function securityHeaders(nonce, origin) {
       "object-src 'none'",
     ].join("; "),
     "x-frame-options": "DENY",
+    // the app's own requests carry its origin; other sites get nothing, as with no-referrer
+    "referrer-policy": "same-origin",
   };
 }
 
