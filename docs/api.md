@@ -2659,6 +2659,13 @@ must outlive a request goes in KV or D1. Request and response bodies are bytes: 
 copied when the response is made. A byte body gets no `Content-Type` of its own. Bodies are limited to 16 MiB
 each, and one invocation may hand at most 64 MiB of byte bodies to the edge in all.
 
+`TextDecoder` knows every encoding of the WHATWG Encoding Standard, as browsers and Cloudflare do
+(`utf-8`, `gbk`, `gb18030`, `big5`, `shift_jis`, `euc-kr`, `iso-8859-*`, `windows-125*`, `utf-16le`...; labels
+such as `gb2312` or `latin1` map as the standard says, an unknown label is a `RangeError`), with `fatal` and
+`ignoreBOM`. `atob`, `btoa`, `Uint8Array.fromBase64` and `Uint8Array.prototype.toBase64` (with
+`alphabet: "base64url"` and `omitPadding`) are there too. These, `TextEncoder` and the byte paths of KV and D1
+run natively: megabytes take milliseconds, where a loop over the bytes in JavaScript takes seconds.
+
 ### Worker custom domains
 
 A custom domain gives a whole host name of a zone to one Worker and makes the DNS record that brings its

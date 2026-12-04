@@ -45,14 +45,15 @@ jobs:
           if-no-files-found: ignore
 
   worker-auth:
-    name: workers/auth tests
+    name: workers/auth and workers/mail tests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node --test workers/auth/worker.test.mjs
+      - run: node --test workers/auth/worker.test.mjs workers/mail/worker.test.mjs
+      - run: node workers/mail/build.mjs --check
 
   build-musl:
     name: build x86_64-unknown-linux-musl
