@@ -1565,3 +1565,22 @@ test("A database from before addresses were kept gets each user's address, not v
   assert.equal((await worker.fetch(new Request("https://auth.fucloudflare.com/login"), again, {})).status, 200);
   assert.deepEqual(await rows(), [{ user_id: "u-old", email: "old@example.com", verified: 0, source: "register", created_at: 1700000000 }]);
 });
+
+test("return_to cannot break out of the login page's script", async () => {
+  const env = makeEnv();
+  const evil = "/account</script><script>alert(document.cookie)</script>";
+  const res = await worker.fetch(new Request("https://auth.fucloudflare.com/login?return_to=" + encodeURIComponent(evil)), env, {});
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.ok(!html.includes("<script>alert("), "attacker markup reached the page");
+  // every inline script still ends where the page meant it to
+  const scripts = html.split("<script>").length - 1;
+  const ends = html.split("</script>").length - 1;
+  assert.equal(scripts, ends);
+  for (const raw of ['/a"onload="x', "/a'b", "/a b", "/a b"]) {
+    const r = await worker.fetch(new Request("https://auth.fucloudflare.com/login?return_to=" + encodeURIComponent(raw)), env, {});
+    const page = await r.text();
+    assert.ok(!page.includes('"onload="'), raw);
+    assert.ok(!page.includes(" "), raw);
+  }
+});

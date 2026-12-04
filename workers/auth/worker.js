@@ -685,10 +685,24 @@ function safeReturnTo(val, fallback = "/account") {
   try {
     const parsed = new URL(trimmed, "https://placeholder.invalid");
     if (parsed.origin !== "https://placeholder.invalid") return fallback;
+    // the parsed form: quotes, angle brackets and spaces come back
+    // percent-encoded, so the value is safe wherever a page writes it
+    return parsed.pathname + parsed.search + parsed.hash;
   } catch (_) {
     return fallback;
   }
-  return trimmed;
+}
+
+// A value written into an inline <script>: JSON, with the characters that
+// could end the script element or the string escaped (`</script>` in a
+// value would otherwise close the script and start the attacker's HTML).
+function scriptJson(value) {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 }
 
 function verifySameOrigin(request, url) {
@@ -1157,7 +1171,7 @@ function errorText(code) {
 }
 
 // In the page: the same, for answers that arrive later.
-const ERROR_SCRIPT = `var ERR=${JSON.stringify(ERROR_TEXT)};function E(code,zh,en){var k=code&&ERR[code];return k?L(k[0],k[1]):(code||L(zh,en));}`;
+const ERROR_SCRIPT = `var ERR=${scriptJson(ERROR_TEXT)};function E(code,zh,en){var k=code&&ERR[code];return k?L(k[0],k[1]):(code||L(zh,en));}`;
 
 // Both languages; CSS shows the chosen one.
 function t(zh, en) {
@@ -1288,7 +1302,7 @@ ${withPassword ? `
 <p class="foot">${t("由 fucloudflare 提供的 OAuth 2.0 / OpenID Connect 登录", "OAuth 2.0 / OpenID Connect sign-in by fucloudflare")}</p>
 <script>
 (function() {
-  var nextUrl = ${JSON.stringify(nextTarget)};
+  var nextUrl = ${scriptJson(nextTarget)};
   var errBox = document.getElementById("auth-err");
   function showErr(msg) {
     errBox.textContent = msg;
@@ -1502,7 +1516,7 @@ ${twoStep ? renderTwoStepCard({ user: twoStep, hasPasskey: passkeys.length > 0 }
 
 <script>
 (function() {
-  var csrfToken = ${JSON.stringify(csrfToken)};
+  var csrfToken = ${scriptJson(csrfToken)};
   ${B64U_SCRIPT}
   ${ERROR_SCRIPT}
   var msgEl = document.getElementById("pk-msg");
@@ -1741,8 +1755,8 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
 
 <script>
 (function() {
-  var csrfToken = ${JSON.stringify(csrfToken)}, origin = ${JSON.stringify(origin)};
-  var PRESETS = ${JSON.stringify(PROVIDER_PRESETS)}, EXISTING = ${JSON.stringify(providerData)}, POLICY = ${JSON.stringify(policyData).replace(/</g, "\\u003c")};
+  var csrfToken = ${scriptJson(csrfToken)}, origin = ${scriptJson(origin)};
+  var PRESETS = ${scriptJson(PROVIDER_PRESETS)}, EXISTING = ${scriptJson(providerData)}, POLICY = ${scriptJson(policyData)};
   ${ERROR_SCRIPT}
   var msg = document.getElementById("msg");
   function say(text, ok) { msg.textContent = text; msg.className = "alert" + (ok ? " ok" : ""); window.scrollTo(0, 0); }

@@ -38,6 +38,19 @@ const MAX_RECIPIENTS: usize = 50;
 const MAX_LINE: usize = 4096;
 /// A message that passed through this many servers is going in circles.
 const MAX_HOPS: usize = 30;
+/// Header fields one message may have. Real mail has a few dozen; tens of
+/// thousands only make work (each is parsed, and signed when forwarded).
+const MAX_FIELDS: usize = 1000;
+
+/// The number of header fields at the top of a message (continuation lines
+/// belong to the field above them).
+fn header_fields(message: &[u8]) -> usize {
+    message
+        .split(|b| *b == b'\n')
+        .take_while(|l| !l.is_empty() && *l != b"\r")
+        .filter(|l| !matches!(l.first(), Some(b' ' | b'\t')))
+        .count()
+}
 const IDLE: Duration = Duration::from_secs(120);
 const ACTIVITY_KEPT: usize = 200;
 /// How long a rewritten sender address takes bounces.
@@ -1022,6 +1035,7 @@ impl Mail {
                     let taken = std::mem::take(&mut routes);
                     match conn.data(MAX_MESSAGE).await? {
                         None => "552 5.3.4 the message is too big".into(),
+                        Some(body) if header_fields(&body) > MAX_FIELDS => "552 5.3.4 the message has too many header fields".into(),
                         Some(body) if body.split(|b| *b == b'\n').take_while(|l| !l.is_empty() && *l != b"\r").filter(|l| l.len() >= 9 && l[..9].eq_ignore_ascii_case(b"received:")).count() > MAX_HOPS => {
                             "554 5.4.6 the message goes in circles".into()
                         }
@@ -1110,8 +1124,11 @@ impl Conn {
     /// SMTP smuggling across relays). None: more than the limit.
     async fn data(&mut self, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
         let (mut body, mut over) = (Vec::new(), false);
+        // how much of the buffer is known to hold no line end: a long line
+        // arriving in many reads is searched once, not once per read
+        let mut scanned = 0;
         loop {
-            let Some(end) = self.buf.iter().position(|b| *b == b'\n') else {
+            let Some(end) = self.buf[scanned..].iter().position(|b| *b == b'\n').map(|i| scanned + i) else {
                 if self.buf.len() > limit {
                     (over, self.buf) = (true, Vec::new());
                 } else if over && self.buf.len() > MAX_LINE {
@@ -1119,9 +1136,11 @@ impl Conn {
                     let drain = self.buf.len() - 2;
                     self.buf.drain(..drain);
                 }
+                scanned = self.buf.len();
                 self.fill().await?;
                 continue;
             };
+            scanned = 0;
             let line: Vec<u8> = self.buf.drain(..=end).collect();
             if line == b".\r\n" {
                 return Ok((!over).then_some(body));
@@ -1444,7 +1463,41 @@ pub(crate) mod tests {
         let looping = format!("{}Subject: x\r\n\r\n.\r\n.", "Received: by somewhere\r\n".repeat(MAX_HOPS + 1));
         let said = talk(server, &["EHLO x", "MAIL FROM:<a@b.example>", "RCPT TO:<hello@example.com>", "DATA", &looping]).await;
         assert!(said[5].starts_with("554"), "{said:?}");
+        // as is one with more header fields than any real mail has
+        let crowded = format!("{}Subject: x\r\n\r\n.\r\n.", "To: x\r\n".repeat(MAX_FIELDS));
+        let said = talk(server, &["EHLO x", "MAIL FROM:<a@b.example>", "RCPT TO:<hello@example.com>", "DATA", &crowded]).await;
+        assert!(said[5].starts_with("552"), "{said:?}");
         assert_eq!(mail.status()["hosts"][0], "mx.cdn.example");
+    }
+
+    #[test]
+    fn counts_header_fields_with_their_continuations() {
+        assert_eq!(header_fields(b"A: 1\r\nB: 2\r\n  more\r\n\tand more\r\n\r\nC: body\r\n"), 2);
+        assert_eq!(header_fields(b"\r\nbody"), 0);
+    }
+
+    /// A long line arriving in small pieces is searched once for its end, not
+    /// once per piece (a 25 MB line used to cost minutes of CPU).
+    #[tokio::test]
+    async fn a_long_line_in_many_pieces_is_read_in_linear_time() {
+        let (client, server) = tokio::io::duplex(64 << 10);
+        let mut conn = Conn::new(server);
+        let sender = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut client = client;
+            let piece = vec![b'a'; 4096];
+            for _ in 0..(6 << 20) / 4096 {
+                if client.write_all(&piece).await.is_err() {
+                    return;
+                }
+            }
+            let _ = client.write_all(b"\r\n.\r\n").await;
+        });
+        let started = std::time::Instant::now();
+        let got = conn.data(8 << 20).await.unwrap().unwrap();
+        assert_eq!(got.len(), (6 << 20) + 2);
+        assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+        sender.await.unwrap();
     }
 
     #[tokio::test]

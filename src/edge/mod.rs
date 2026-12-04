@@ -77,6 +77,12 @@ pub type Body = BoxBody<Bytes, BoxError>;
 const MAX_CONNECTIONS: usize = 20_000;
 /// Request bodies up to this size are buffered so the WAF can inspect them.
 const INSPECT_LIMIT: u64 = 1024 * 1024;
+/// How long the part of a request body held for inspection may take to arrive.
+const INSPECT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+
+fn slow_body() -> EdgeError {
+    EdgeError::new(408, "Request timeout", "the request body came too slowly")
+}
 /// Largest body a worker may read or produce.
 pub const WORKER_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const LOOP_TOKEN: &str = "fucf";
@@ -851,6 +857,17 @@ pub(crate) fn request_host(raw: &str) -> String {
     };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     host.parse::<IpAddr>().map(|ip| ip.to_string()).unwrap_or(host)
+}
+
+/// Is `host` (as [`request_host`] gives it) a name or an address at all?
+/// The `Host` header of HTTP/1 is not checked by the parser: a value such
+/// as `victim.example/?a=.mine.example` would find the zone `mine.example`
+/// by its last labels and still make the same cache key as a page of
+/// `victim.example`.
+pub(crate) fn host_is_valid(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && (host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')) || host.parse::<IpAddr>().is_ok())
 }
 
 /// May an `accelerate` node serve `host`? It serves the hosts on its
@@ -1779,7 +1796,10 @@ impl Edge {
         // answers this time must be stored whole (the chunks could not be had).
         let (mut chunk_refill, mut chunk_fallback, mut no_chunk) = (None, None, false);
         if use_cache {
-            let (found, chunked_meta) = chunked::split(self.cache.lookup(&key).await, settings.cache_chunking > 0);
+            // a copy is only ever this zone's: one kept for another zone under
+            // the same key is no copy at all (and is replaced by this one)
+            let mine = self.cache.lookup(&key).await.filter(|e| e.zone_id == zone.zone.id);
+            let (found, chunked_meta) = chunked::split(mine, settings.cache_chunking > 0);
             match found {
                 Some(entry) if entry.fresh() => return Ok(cached_response(&entry, &method, &conditional, "HIT")),
                 // A part is cut from what we have; otherwise the request goes
@@ -2250,6 +2270,8 @@ impl Edge {
         // before anything is matched against the path (see `has_dot_segments`)
         if has_dot_segments(req.uri().path()) {
             return Err(EdgeError::new(400, "Bad request", "the path has . or .. segments"));
+        if !host_is_valid(&host) {
+            return Err(EdgeError::new(400, "Bad request", "invalid Host header"));
         }
 
         // This node proving a name of its own (automatic HTTPS): whatever the
@@ -2571,12 +2593,16 @@ impl Edge {
             // messages of a gRPC call are passed on as they come, in both directions
             _ if grpc || is_upgrade => (ReqBody::Stream(incoming), None),
             Some(0) => (ReqBody::Buffered(Bytes::new()), None),
+            // what is held for inspection has to arrive soon: a body sent a
+            // byte at a time would otherwise hold its memory and its
+            // connection for as long as the sender likes
             Some(n) if n <= INSPECT_LIMIT => {
-                (ReqBody::Buffered(ReqBody::Stream(incoming).collect(INSPECT_LIMIT as usize).await?), None)
+                let read = tokio::time::timeout(INSPECT_WITHIN, ReqBody::Stream(incoming).collect(INSPECT_LIMIT as usize));
+                (ReqBody::Buffered(read.await.map_err(|_| slow_body())??), None)
             }
             None if has_body_method && !zone.zone.paused => {
                 // Chunked / unknown-length bodies still get WAF inspection up to INSPECT_LIMIT.
-                match read_up_to(incoming, INSPECT_LIMIT as usize).await {
+                match tokio::time::timeout(INSPECT_WITHIN, read_up_to(incoming, INSPECT_LIMIT as usize)).await.map_err(|_| slow_body())? {
                     Ok((chunks, None)) => (ReqBody::Buffered(Bytes::from(chunks.concat())), None),
                     Ok((chunks, Some(rest))) => {
                         let prefix = Bytes::from(chunks.concat());

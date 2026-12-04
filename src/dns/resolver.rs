@@ -1513,4 +1513,37 @@ mod tests {
         assert!(contains(&ask(&r, "sub.wild.accel.test", rtype::A), &[192, 0, 2, 2]));
         assert!(contains(&ask(&r, "blocked.accel.test", rtype::A), &[192, 0, 2, 1]));
     }
+
+    /// Whatever arrives on port 53 is answered or dropped, never a panic,
+    /// and an answer over UDP stays within what the query allows.
+    #[test]
+    fn fuzz_whatever_reaches_port_53() {
+        let r = setup();
+        let mut seeds = Vec::new();
+        for (name, t) in [("example.com", rtype::A), ("www.example.com", 28), ("x.wild.example.com", rtype::A), ("example.com", 255), ("example.com", 252), ("example.com", 16), ("sub.example.com", rtype::A), ("loop1.example.com", rtype::A), ("example.com", 48), ("nx.example.com", 6), ("example.com", 15)] {
+            seeds.push(query(7, name, t, false));
+            seeds.push(query(7, name, t, true));
+        }
+        // a name that points at itself, and one whose pointer leaves the packet
+        let mut looped = query(9, "a.example.com", rtype::A, false);
+        looped.splice(12..12, [0xc0, 12]);
+        seeds.push(looped);
+        let mut outside = query(9, "a.example.com", rtype::A, true);
+        outside.splice(12..12, [0xff, 0xff]);
+        seeds.push(outside);
+        let peer: IpAddr = "198.51.100.77".parse().unwrap();
+        let worst = std::sync::atomic::AtomicUsize::new(0);
+        crate::fuzz::run("dns", 53, &seeds, crate::fuzz::iters(20_000), 1500, |b| {
+            for udp in [true, false] {
+                if let Some(answer) = r.handle(b, udp, peer) {
+                    if udp {
+                        // a UDP answer never outgrows the largest buffer a client may claim
+                        assert!(answer.len() <= 4096, "UDP answer of {} bytes", answer.len());
+                        worst.fetch_max(answer.len() * 100 / b.len().max(1), std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+        eprintln!("dns fuzz: largest UDP answer/query ratio {}%", worst.into_inner());
+    }
 }

@@ -4026,3 +4026,5 @@ mod node_origin;
 /// configuration's secrets (crate::withheld), and the full nodes they hand
 /// what needs them to.
 mod withheld;
+#[cfg(test)]
+mod fuzz;

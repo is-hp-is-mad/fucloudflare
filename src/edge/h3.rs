@@ -27,6 +27,11 @@ impl hyper::body::Body for ChannelBody {
     }
 }
 
+/// The most a request's decoded header section may hold over HTTP/3.
+const MAX_FIELD_SECTION: u64 = 64 << 10;
+/// How long a request stream has to send its header section.
+const HEADERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Bind the QUIC endpoint (UDP) for HTTP/3.
 pub fn endpoint(addr: SocketAddr, store: Arc<Store>) -> anyhow::Result<quinn::Endpoint> {
     let tls = super::tls::quic_server_config(store)?;
@@ -70,6 +75,9 @@ pub async fn serve_with_proxy(endpoint: quinn::Endpoint, edge: Arc<Edge>, is_pro
             edge.measured(peer.ip(), conn.rtt());
             let Ok(mut h3) = h3::server::builder()
                 .enable_extended_connect(true)
+                // a request's header section, decoded, is bounded as HTTP/1's
+                // and HTTP/2's are (tens of thousands of fields made a task panic)
+                .max_field_section_size(MAX_FIELD_SECTION)
                 .build::<_, Bytes>(h3_quinn::Connection::new(conn))
                 .await
             else {
@@ -78,7 +86,9 @@ pub async fn serve_with_proxy(endpoint: quinn::Endpoint, edge: Arc<Edge>, is_pro
             while let Ok(Some(resolver)) = h3.accept().await {
                 let edge = edge.clone();
                 tokio::spawn(async move {
-                    if let Ok((req, stream)) = resolver.resolve_request().await {
+                    // the header section has to arrive whole and soon: a stream
+                    // that never finishes it holds nothing for long
+                    if let Ok(Ok((req, stream))) = tokio::time::timeout(HEADERS_WITHIN, resolver.resolve_request()).await {
                         let _ = serve_request(edge, peer, port, is_proxy, client_cert_verified, req, stream).await;
                     }
                 });

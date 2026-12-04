@@ -495,10 +495,11 @@ mod tests {
     async fn a_hostile_host_name_is_escaped_in_the_page() {
         let env = env();
         env.store.update_setting(&env.zone, "error_pages", json!({ "block": "<p>::HOST::</p>" })).unwrap();
-        // the wildcard record serves any name under the zone
+        // a name no host has is refused at the door, before any page is built
         let got = ask(&env, Version::HTTP_11, "a'b.example.com", "/admin", &[("accept", "text/html")]).await;
-        assert_eq!(got.status, 403);
-        assert_eq!(got.body, "<p>a&#39;b.example.com</p>");
+        assert_eq!(got.status, 400);
+        assert!(!got.body.contains("a'b"), "{}", got.body);
+        // (a page still escapes what it is given: every_placeholder_is_replaced_and_its_value_escaped)
     }
 
     #[tokio::test]

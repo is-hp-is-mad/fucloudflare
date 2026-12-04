@@ -130,7 +130,9 @@ pub async fn handle(edge: Arc<Edge>, visitor: Visitor<'_>, req: Request<Body>) -
     let mut out = Request::builder().method(parts.method).uri(uri);
     for (name, value) in &parts.headers {
         let lower = name.as_str();
-        if lower == "host" || HOP_BY_HOP.contains(&lower) {
+        // the visitor's own claims of who they are never reach the backend
+        // ahead of the edge's (it sees one X-Forwarded-For: the visitor's address)
+        if lower == "host" || HOP_BY_HOP.contains(&lower) || matches!(lower, "x-forwarded-for" | "x-real-ip" | "x-forwarded-proto" | "forwarded") {
             continue;
         }
         out = out.header(name, value);

@@ -10,6 +10,8 @@ mod dkim;
 mod dns;
 mod edge;
 mod expr;
+#[cfg(test)]
+mod fuzz;
 mod fleet;
 mod fleetkey;
 mod withheld;
