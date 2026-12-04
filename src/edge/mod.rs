@@ -38,6 +38,7 @@ pub mod scrape;
 pub mod signedurl;
 pub mod stats;
 pub mod tls;
+pub mod tierfetch;
 pub mod tunnel;
 pub mod upstream;
 pub mod waf;
@@ -66,6 +67,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use upstream::{Target, Tls, Upstream, UpstreamError};
+use tierfetch::Leg;
 use waf::{Verdict, Waf};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -1149,6 +1151,8 @@ pub struct Outgoing {
     pub grpc: bool,
     /// Fetching anew what was just answered stale: not answered stale again.
     pub refresh: bool,
+    /// Where what the cache does not have comes from (crate::edge::tierfetch).
+    pub leg: Leg,
 }
 
 /// A copy to fetch anew in the background (stale-while-revalidate).
@@ -1157,6 +1161,7 @@ struct Refresh {
     zone_id: String,
     info: ReqInfo,
     headers: HeaderMap,
+    leg: Leg,
 }
 
 pub struct Edge {
@@ -1473,6 +1478,13 @@ impl Edge {
 
     /// Decide where a request goes: DNS record, then origin rule overrides.
     pub fn resolve_target(&self, snap: &Snapshot, zone: &ZoneSnap, info: &ReqInfo) -> Result<Target, EdgeError> {
+        self.resolve_target_via(snap, zone, info, true)
+    }
+
+    /// The same; through the zone's upper tier (`cache_tier_node`) only with
+    /// `upper_tier` (never for an accelerate node's tier fetch, see
+    /// crate::edge::tierfetch: that node may be the upper tier itself).
+    fn resolve_target_via(&self, snap: &Snapshot, zone: &ZoneSnap, info: &ReqInfo, upper_tier: bool) -> Result<Target, EdgeError> {
         let (mut host_header, mut sni, mut origin_host, mut origin_node, mut port, mut scheme) =
             (None, None, None, None, None, None);
         for (rule, expr) in &zone.origin_rules {
@@ -1533,7 +1545,7 @@ impl Edge {
         // the origin is asked directly.
         let upper = zone.zone.settings.cache_tier_node.trim();
         let mut tiered = false;
-        if !upper.is_empty() && origin_node.is_none() && origin_host.is_none() && matches!(info.method.as_str(), "GET" | "HEAD") {
+        if upper_tier && !upper.is_empty() && origin_node.is_none() && origin_host.is_none() && matches!(info.method.as_str(), "GET" | "HEAD") {
             let me = crate::fleet::self_name(&self.store, &self.edge_ips, self.node_name.get().map(String::as_str));
             let node = snap.nodes.iter().find(|n| n.name.eq_ignore_ascii_case(upper)).filter(|n| !n.name.eq_ignore_ascii_case(&me));
             let failed = |n: &crate::items::EdgeNode| {
@@ -1735,7 +1747,7 @@ impl Edge {
 
     /// Serve from cache or pull from the origin (no WAF, no workers).
     pub async fn fetch(&self, snap: &Snapshot, zone: &ZoneSnap, out: Outgoing) -> Result<Response<Body>, EdgeError> {
-        let Outgoing { info, mut headers, body, on_upgrade, grpc, refresh } = out;
+        let Outgoing { info, mut headers, body, on_upgrade, grpc, refresh, leg } = out;
         let method = Method::from_bytes(info.method.as_bytes())
             .map_err(|_| EdgeError::new(400, "Bad request", "invalid method"))?;
         let uri = info.uri();
@@ -1743,7 +1755,8 @@ impl Edge {
         let rule = zone.cache_rules.iter().find(|(_, e)| e.matches(&info)).map(|(r, _)| r);
         let (force, ttl_override) = (rule.is_some_and(|r| r.cache), rule.and_then(|r| r.edge_ttl).map(u64::from));
         let keyed: &[String] = rule.map_or(&[], |r| &r.cache_key_headers);
-        let eligible = !zone.zone.paused && !settings.development_mode && cache::request_cacheable(&method, &headers);
+        // (a tier fetch is cached by the accelerate node that asked, not here)
+        let eligible = leg != Leg::ForNode && !zone.zone.paused && !settings.development_mode && cache::request_cacheable(&method, &headers);
         // a rule may keep one copy whatever the query string, and one per
         // value of the headers and cookies it names
         let custom = rule.map(|r| cachekey::part(&r.cache_key_headers, &r.cache_key_cookies, &headers)).unwrap_or_default();
@@ -1773,7 +1786,7 @@ impl Edge {
                 Some(entry)
                     if !refresh
                         && entry.stored.elapsed() < entry.ttl + cache::stale_while_revalidate(&entry.headers)
-                        && self.refresh_later(&key, &zone.zone.id, &info, &headers) =>
+                        && self.refresh_later(&key, &zone.zone.id, &info, &headers, &leg) =>
                 {
                     return Ok(cached_response(&entry, &method, &conditional, "UPDATING"));
                 }
@@ -1794,7 +1807,7 @@ impl Edge {
                 } else if conditional.range.is_none() {
                     if !refresh && meta.stored.elapsed() < meta.ttl + cache::stale_while_revalidate(&meta.headers) {
                         if let Some(resp) = chunked::serve(&self.cache, &key, &meta, &method, &conditional, "UPDATING").await {
-                            if self.refresh_later(&key, &zone.zone.id, &info, &headers) {
+                            if self.refresh_later(&key, &zone.zone.id, &info, &headers, &leg) {
                                 return Ok(resp);
                             }
                         }
@@ -1808,12 +1821,27 @@ impl Edge {
         // A record that reaches its origin through a tunnel (crate::tunnel):
         // always (`only`), or after the origin failed (`fallback`), and then
         // for a while on this node (the breaker) before the origin is tried again.
-        let tunnel_route = self.tunnel_route(snap, zone, &info);
+        // (through a full node for a tier fetch: it knows the way to the origin)
+        let tunnel_route = if matches!(leg, Leg::FullNode(_)) { None } else { self.tunnel_route(snap, zone, &info) };
         let breaker = format!("{}|{}", zone.zone.id, info.host);
         let mut tunnel_now = tunnel_route.as_ref().is_some_and(|r| r.only || self.tunnels.tripped(&breaker));
-        let mut target = match tunnel_route.as_ref() {
+        let upper_tier = leg != Leg::ForNode;
+        // A tier fetch (crate::edge::tierfetch): the full node a hand-over would go to
+        // stands in for the origin. When there is none, an expired copy may still do.
+        let (mut tier_node, mut no_tier) = (None, None);
+        let mut target = match (&leg, tunnel_route.as_ref()) {
+            (Leg::FullNode(rules), _) => match self.tier_target(zone, &info, rules, &uri) {
+                Ok((node, target)) => {
+                    tier_node = Some(node);
+                    Some(target)
+                }
+                Err(e) => {
+                    no_tier = Some(e);
+                    None
+                }
+            },
             _ if tunnel_now => None,
-            Some(_) => match self.resolve_target(snap, zone, &info) {
+            (_, Some(_)) => match self.resolve_target_via(snap, zone, &info, upper_tier) {
                 Ok(t) => Some(t),
                 // no address for the origin (DNS): as good as unreachable
                 Err(e) if e.status == 530 => {
@@ -1824,7 +1852,7 @@ impl Edge {
                 }
                 Err(e) => return Err(e),
             },
-            None => Some(self.resolve_target(snap, zone, &info)?),
+            (_, None) => Some(self.resolve_target_via(snap, zone, &info, upper_tier)?),
         };
         if let Some(t) = target.as_mut() {
             t.h2 = grpc;
@@ -1852,9 +1880,11 @@ impl Edge {
             headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
             headers.insert(header::UPGRADE, proto.clone());
         }
-        if let Some(ip) = info.ip {
+        // (for a tier fetch, the accelerate node that asked set the edge's own headers)
+        let for_node = leg == Leg::ForNode;
+        if let Some(ip) = info.ip.filter(|_| !for_node) {
             let ip = ip.to_string();
-            let xff = match headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let xff = match headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).filter(|v| !v.trim().is_empty()) {
                 Some(prev) => format!("{prev}, {ip}"),
                 None => ip.clone(),
             };
@@ -1873,17 +1903,19 @@ impl Edge {
         if let Ok(v) = HeaderValue::from_str(&(hops.saturating_add(1)).to_string()) {
             headers.insert("fucf-loop", v);
         }
-        // The visitor's country as the edge sees it, never as the client claims.
-        headers.remove("cf-ipcountry");
-        headers.remove("fcf-ipcountry");
-        if let Some(country) = HeaderValue::from_str(&info.country).ok().filter(|v| !v.is_empty()) {
-            headers.insert("fcf-ipcountry", country.clone());
-            headers.insert("cf-ipcountry", country);
+        if !for_node {
+            // The visitor's country as the edge sees it, never as the client claims.
+            headers.remove("cf-ipcountry");
+            headers.remove("fcf-ipcountry");
+            if let Some(country) = HeaderValue::from_str(&info.country).ok().filter(|v| !v.is_empty()) {
+                headers.insert("fcf-ipcountry", country.clone());
+                headers.insert("cf-ipcountry", country);
+            }
+            // Managed Transforms: after the rules and the Worker, so neither can set the edge's headers
+            managedheaders::request(&mut headers, &settings.managed_headers, &info);
+            headers.insert("x-forwarded-proto", HeaderValue::from_static(if info.ssl { "https" } else { "http" }));
+            headers.append("cdn-loop", HeaderValue::from_static(LOOP_TOKEN));
         }
-        // Managed Transforms: after the rules and the Worker, so neither can set the edge's headers
-        managedheaders::request(&mut headers, &settings.managed_headers, &info);
-        headers.insert("x-forwarded-proto", HeaderValue::from_static(if info.ssl { "https" } else { "http" }));
-        headers.append("cdn-loop", HeaderValue::from_static(LOOP_TOKEN));
         if let Some(entry) = &stale {
             // Revalidate our stale copy instead of downloading it again.
             headers.remove(header::IF_NONE_MATCH);
@@ -1919,7 +1951,7 @@ impl Edge {
                 break Ok(resp);
             }
             let Some(target) = target.as_ref().filter(|_| !tunnel_now) else {
-                break Err(EdgeError::origin(530, ORIGIN_NOT_CONFIGURED, "no origin available"));
+                break Err(no_tier.take().unwrap_or_else(|| EdgeError::origin(530, ORIGIN_NOT_CONFIGURED, "no origin available")));
             };
             let Some(host) = hosts.pop() else {
                 break Err(EdgeError::origin(530, ORIGIN_NOT_CONFIGURED, "no origin available"));
@@ -1951,9 +1983,20 @@ impl Edge {
                 }
             }
         };
+        // What a full node answered a tier fetch: the origin's answer, or the
+        // edge's error in reaching it there, or a word to hand the request over whole.
+        let mut outcome = match (outcome, tier_node.as_deref()) {
+            (Ok(resp), Some(node)) => match self.tier_answer(node, resp).await {
+                Err(e) if tierfetch::is_declined(&e) => return Err(e),
+                other => other,
+            },
+            // the full node is not reached: as for a hand-over
+            (Err(e), Some(node)) => Err(EdgeError::origin(502, ORIGIN_BAD_RESPONSE, format!("fetching through the full node {node}: {}", e.detail))
+                .hint("这个域名的转换规则给源站设了加速节点没有的请求头，要经完整节点回源；现在连不上完整节点。")),
+            (other, _) => other,
+        };
         // Through the tunnel: the record's way, or the origin failed (or
         // answered a status the record names) and the request can be sent again.
-        let mut outcome = outcome;
         if let Some(route) = tunnel_route.as_ref() {
             let replayable = matches!(body, Some(ReqBody::Buffered(_))) && on_upgrade.is_none();
             let by_status = matches!(&outcome, Ok(resp) if route.statuses.contains(&resp.status().as_u16())) && replayable;
@@ -2130,7 +2173,7 @@ impl Edge {
 
         let resp = match snap.edge_zone(&host) {
             Some(zone) => {
-                let out = Outgoing { info, headers: map, body: ReqBody::Buffered(body), on_upgrade: None, grpc: false, refresh: false };
+                let out = Outgoing { info, headers: map, body: ReqBody::Buffered(body), on_upgrade: None, grpc: false, refresh: false, leg: Leg::Origin };
                 self.fetch(snap, zone, out).await.map_err(|e| format!("{} {}: {}", e.status, e.title, e.detail))?
             }
             None => {
@@ -2434,10 +2477,16 @@ impl Edge {
         };
         let settings = &zone.zone.settings;
 
-        // what needs a secret this node was not sent is served by a full node, whole
-        if self.needs_full_node(&snap, zone, &host, &req) {
-            return self.clone().hand_to_full_node(ip, ssl, req).await;
-        }
+        // what needs a secret this node was not sent is served by a full node, whole; the
+        // origin's request headers it was not sent, by a full node asked in place of the
+        // origin (crate::edge::tierfetch), and the request as it came is kept in case that
+        // node does not take it after all
+        let mut whole_later = match self.needs_full_node(&snap, zone, &host, &req) {
+            FullNode::Whole => return self.clone().hand_to_full_node(ip, ssl, req).await,
+            FullNode::Tier => Some(tierfetch::Head::of(&req)),
+            FullNode::No => None,
+        };
+        let mut leg = Leg::Origin;
 
         let path = req.uri().path().to_string();
         let query = req.uri().query().unwrap_or("").to_string();
@@ -2658,6 +2707,12 @@ impl Edge {
             if !matching.is_empty() {
                 info.headers = header_pairs(&headers);
             }
+            if whole_later.is_some() {
+                let rules = Self::tier_rules(zone, &matching);
+                if !rules.is_empty() {
+                    leg = Leg::FullNode(rules);
+                }
+            }
             response_rules = matching;
             // snippets: after the transform rules, before the route to a Worker (crate::workers::snippets)
             snippets = crate::workers::snippets::on_request(zone, snap.worker_limits.snippet_cpu_ms, &mut info, &mut headers).await?;
@@ -2689,6 +2744,13 @@ impl Edge {
         let counted = zone.rate_limits.iter().any(|(r, _)| !r.status_codes.is_empty()).then(|| info.clone());
         // what Scrape Shield does to the zone's pages for this visitor (crate::edge::scrape)
         let pages = scrape::Pages::of(settings, zone.zone.paused, info.threat);
+        // a Worker reached only after a rule rewrote the request would see the headers
+        // without their values: the request goes to a full node whole after all
+        if let (Some(_), Leg::FullNode(_)) = (worker, &leg) {
+            if let Some(head) = whole_later.take() {
+                return self.clone().hand_to_full_node(ip, ssl, head.request()).await;
+            }
+        }
         let mut resp = match worker {
             // (a visitor never runs a Worker's scheduled handler: the authenticated
             // API's `POST /workers/scripts/{name}/scheduled` does, for the panel's "run now")
@@ -2701,7 +2763,14 @@ impl Edge {
                 let body = body.collect(WORKER_BODY_LIMIT).await?;
                 crate::workers::run(self.clone(), snap.clone(), script.clone(), info, body).await?
             }
-            None => self.fetch(&snap, zone, Outgoing { info, headers, body, on_upgrade, grpc, refresh: false }).await?,
+            None => match self.fetch(&snap, zone, Outgoing { info, headers, body, on_upgrade, grpc, refresh: false, leg }).await {
+                // the full node did not take the tier fetch: it gets the request whole
+                Err(e) if tierfetch::is_declined(&e) => match whole_later.take() {
+                    Some(head) => return self.clone().hand_to_full_node(ip, ssl, head.request()).await,
+                    None => return Err(e),
+                },
+                other => other?,
+            },
         };
         scrape::hotlink_answer(hotlinked, resp.headers())?;
         if let Some(head) = robots_head {
@@ -2875,12 +2944,12 @@ impl Edge {
 impl Edge {
     /// Have the copy under `key` fetched anew in the background. False when
     /// that cannot be queued: the request then asks the origin itself.
-    fn refresh_later(&self, key: &str, zone_id: &str, info: &ReqInfo, headers: &HeaderMap) -> bool {
+    fn refresh_later(&self, key: &str, zone_id: &str, info: &ReqInfo, headers: &HeaderMap, leg: &Leg) -> bool {
         let mut busy = self.refreshing.lock().unwrap();
         if busy.contains(key) {
             return true;
         }
-        let job = Refresh { key: key.to_string(), zone_id: zone_id.to_string(), info: info.clone(), headers: headers.clone() };
+        let job = Refresh { key: key.to_string(), zone_id: zone_id.to_string(), info: info.clone(), headers: headers.clone(), leg: leg.clone() };
         let queued = self.refresh_tx.try_send(job).is_ok();
         if queued {
             busy.insert(key.to_string());
@@ -2896,7 +2965,7 @@ impl Edge {
             tokio::spawn(async move {
                 let snap = edge.store.snapshot();
                 if let Some(zone) = snap.zones.values().find(|z| z.zone.id == job.zone_id) {
-                    let out = Outgoing { info: job.info, headers: job.headers, body: ReqBody::Buffered(Bytes::new()), on_upgrade: None, grpc: false, refresh: true };
+                    let out = Outgoing { info: job.info, headers: job.headers, body: ReqBody::Buffered(Bytes::new()), on_upgrade: None, grpc: false, refresh: true, leg: job.leg };
                     let _ = edge.fetch(&snap, zone, out).await;
                 }
                 edge.refreshing.lock().unwrap().remove(&job.key);
@@ -2906,12 +2975,16 @@ impl Edge {
 
     /// Whether a request for `zone` needs a secret this node was not sent
     /// (crate::withheld), and so goes to a full node before anything here
-    /// runs: a Worker that needs one, an Access sign-in, a signed URL, and
-    /// every request of a zone whose rules set headers on the way to the
-    /// origin (whose values may be the origin's credentials).
-    fn needs_full_node(&self, snap: &Snapshot, zone: &ZoneSnap, host: &str, req: &Request<Body>) -> bool {
+    /// runs (`Whole`): a Worker that needs one, an Access sign-in, a signed
+    /// URL. For a zone whose rules set headers on the way to the origin
+    /// whose values this node lacks (they may be the origin's credentials),
+    /// a full node stands in for the origin (`Tier`, crate::edge::tierfetch)
+    /// where the request is a `GET` or `HEAD` without a body that no Worker,
+    /// snippet or Access application of the zone sees, and that node did not
+    /// lately refuse; otherwise it too goes there whole.
+    fn needs_full_node(&self, snap: &Snapshot, zone: &ZoneSnap, host: &str, req: &Request<Body>) -> FullNode {
         if !self.secrets_elsewhere() {
-            return false;
+            return FullNode::No;
         }
         let (path, query) = (req.uri().path(), req.uri().query().unwrap_or(""));
         let name = if cgi::endpoint(path).is_some() { cdn_cgi_worker(zone, host, path) } else { zone.worker_for(host, path) };
@@ -2919,11 +2992,24 @@ impl Edge {
             .and_then(|name| snap.workers.get(name))
             .filter(|script| crate::tenancy::may_reference(script.owner.as_deref(), zone.zone.owner.as_deref()));
         if worker.is_some_and(|w| crate::withheld::worker_needs_full_node(w)) {
-            return true;
+            return FullNode::Whole;
         }
-        access::sign_in_needed(snap, zone, host, path, req.method(), req.headers())
-            || signedurl::needs_key(&zone.zone, path, query)
-            || crate::withheld::withheld_origin_headers(&zone.transforms)
+        if access::sign_in_needed(snap, zone, host, path, req.method(), req.headers()) || signedurl::needs_key(&zone.zone, path, query) {
+            return FullNode::Whole;
+        }
+        if !crate::withheld::withheld_origin_headers(&zone.transforms, &zone.zone.settings.non_secret_request_headers) {
+            return FullNode::No;
+        }
+        let here = tierfetch::bodiless_read(req.method(), req.headers())
+            && worker.is_none()
+            && zone.snippets.is_empty()
+            && matches!(access::app::pick(&zone.access, host, path), access::app::Pick::None)
+            && self.full_node().is_none_or(|(node, _)| !self.tier_declined_by(&node));
+        if here {
+            FullNode::Tier
+        } else {
+            FullNode::Whole
+        }
     }
 
     /// One round trip with the visitor at `ip`, as its handshake with this node
@@ -2939,8 +3025,26 @@ impl Edge {
     }
 }
 
+/// Where a request goes that needs a secret this node was not sent (see `Edge::needs_full_node`).
+enum FullNode {
+    /// Nowhere: served here.
+    No,
+    /// To a full node, whole.
+    Whole,
+    /// Served here, with a full node in place of the origin (crate::edge::tierfetch).
+    Tier,
+}
+
 /// Run the pipeline and stamp the edge's own response headers.
 pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Request<Body>) -> Response<Body> {
+    // an accelerate node's fetch in place of the origin: answered as an origin would,
+    // without the visitor's pipeline, which ran there (crate::edge::tierfetch)
+    if req.headers().contains_key(tierfetch::EDGE_TIER2_HEADER) {
+        let _busy = Busy::new(edge.clone());
+        if let Some(resp) = edge.clone().tier_fetched(peer.ip(), &mut req).await {
+            return resp;
+        }
+    }
     // a visitor's request an accelerate node handed over: served as the visitor's (crate::withheld)
     let (peer, ssl) = match req.headers().contains_key(tunnel::EDGE_RELAY2_HEADER).then(|| edge.handed_to_me(peer.ip(), &mut req)).flatten() {
         Some((visitor, over_tls)) => (SocketAddr::new(visitor, 0), over_tls),
