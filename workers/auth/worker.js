@@ -1661,7 +1661,8 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
   const policyData = Object.fromEntries(clients.map((c) => {
     const p = clientPolicy(c);
     return [c.client_id, { name: c.name, allow_all: p.allowAll, allow_list: p.allowList, allow_url: p.allowUrl, has_auth: p.hasAllowUrlAuth,
-      login_methods: p.loginMethods, mfa_policy: p.mfa, mfa_methods: p.mfaMethods, passkey_skips_mfa: p.passkeySkips }];
+      login_methods: p.loginMethods, mfa_policy: p.mfa, mfa_methods: p.mfaMethods, passkey_skips_mfa: p.passkeySkips,
+      trusted: Number(c.trusted) === 1, builtin: c.client_id === BUILTIN_CLIENT }];
   }));
   const check = (id, label, extra = "") => `<label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="checkbox" id="${id}" ${extra} style="width:auto;height:auto"> ${label}</label>`;
   const provChecks = (prefix) => signInProviders.map((pv) => check(`${prefix}-oauth-${escapeHtml(pv.id)}`, escapeHtml(pv.name), `data-m="oauth:${escapeHtml(pv.id)}" class="${prefix}-m"`)).join("");
@@ -1695,6 +1696,10 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
       ${check("mm-passkey", t("通行密钥", "Passkey"), 'data-m="passkey" class="mm-m"')}
       ${check("mm-password", t("密码（用第三方或通行密钥登录时）", "Password (after a provider or passkey)"), 'data-m="password" class="mm-m"')}
       ${check("mm-oauth", t("已绑定的第三方账户（用密码登录时）", "A linked provider account (after a password)"), 'data-m="oauth" class="mm-m"')}
+      <b style="display:block;margin-top:14px">${t("授权确认页", "Consent screen")}</b>
+      ${check("pol-trusted", t("跳过授权确认页（自家应用）", "Skip the consent screen (our own app)"))}
+      <small id="pol-trusted-hint" style="color:var(--sub)">${t("关掉后，用户下次登录这个应用会先看到“是否允许访问你的账号”，之前的同意记录一并清除。", "Turned off, users see the consent screen on their next sign-in to this app; earlier consents are cleared.")}</small>
+      <small id="pol-trusted-builtin" class="hidden" style="display:block;color:var(--sub)">${t("这是面板自己的应用，关掉后登录面板也会多一步确认。", "This is the panel's own app: turned off, signing in to the panel asks too.")}</small>
       <div style="display:flex;gap:8px;margin-top:14px"><button type="submit" class="pri">${t("保存", "Save")}</button><button type="button" data-act="policy-cancel">${t("取消", "Cancel")}</button></div>
     </form>`;
 
@@ -1779,6 +1784,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     tick("lm-m", p.login_methods); tick("mm-m", p.mfa_methods);
     Array.prototype.forEach.call(document.getElementsByName("pol-mfa"), function(r) { r.checked = r.value === p.mfa_policy; });
     $("pol-pk-skip").checked = p.passkey_skips_mfa;
+    $("pol-trusted").checked = p.trusted; $("pol-trusted-builtin").classList.toggle("hidden", !p.builtin);
     polf.classList.remove("hidden"); polf.scrollIntoView();
   }
   $("pol-all").onchange = function() { $("pol-lists").style.opacity = this.checked ? ".5" : "1"; };
@@ -1788,7 +1794,8 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     var d = await call({ action: "client-policy", id: polf.dataset.id, allow_all: $("pol-all").checked,
       allow_list: $("pol-list").value.split(/\\n+/).map(function(s) { return s.trim(); }).filter(Boolean),
       allow_url: $("pol-url").value.trim(), allow_url_auth: $("pol-auth").value,
-      login_methods: ticked("lm-m"), mfa_policy: mfa ? mfa.value : "off", mfa_methods: ticked("mm-m"), passkey_skips_mfa: $("pol-pk-skip").checked });
+      login_methods: ticked("lm-m"), mfa_policy: mfa ? mfa.value : "off", mfa_methods: ticked("mm-m"), passkey_skips_mfa: $("pol-pk-skip").checked,
+      trusted: $("pol-trusted").checked });
     if (d) location.reload();
   };
   function fillProvider(v, editing) {
@@ -1975,6 +1982,10 @@ async function handleAdminApi(request, env, url) {
           .bind(...cols.map((c) => upd.set[c]), id).run();
       }
       await env.AUTH_KV.delete("allow_cache:" + id);
+      // the consent screen back on: earlier consents go, so users see it again
+      if (upd.set.trusted === 0 && Number(existing.trusted) === 1) {
+        await db.prepare("DELETE FROM consents WHERE client_id = ?").bind(id).run();
+      }
       const now_ = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(id).first();
       const admins = await adminsWithEmails(env);
       const client = clientView(now_, admins);
@@ -2609,6 +2620,8 @@ function clientPolicyUpdate(body, existing) {
     out.mfa_methods = JSON.stringify([...new Set(list)]);
   }
   if (body.passkey_skips_mfa !== undefined) out.passkey_skips_mfa = body.passkey_skips_mfa ? 1 : 0;
+  // skipping the consent screen ("trusted"): set at creation, changed here
+  if (body.trusted !== undefined) out.trusted = body.trusted === true || body.trusted === 1 || body.trusted === "1" || body.trusted === "true" ? 1 : 0;
   const merged = Object.assign({}, existing, out);
   // an app that lets nobody in at all is a mistake, not a setting
   if (Number(merged.allow_all) === 0 && !parseList(merged.allow_list).length && !merged.allow_url) return { error: "empty_allow_list" };
