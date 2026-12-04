@@ -807,6 +807,7 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `origin_check_interval` | `30`: 10 to 3600 seconds between two checks of an address |
 | `session_affinity` | `false`, `true`: requests from one visitor address start with the same origin address |
 | `cache_tier_node` | `""`, or the name of a node (at most 64 bytes): tiered cache, see [Cache](#cache) |
+| `non_secret_request_headers` | `[]`, or at most 64 header names (any case, each once): the request headers the zone's transform rules set whose values are no secret, so accelerate nodes started with their credential are sent them; see [What accelerate nodes are not sent](#what-accelerate-nodes-are-not-sent) |
 | `cache_chunking` | `0` (off), or `524288` to `33554432` bytes: objects of at least this size are cached in 512 KiB chunks, see [Cache](#large-objects-in-chunks) |
 | `cache_reserve` | `off`, `on`: what the disk tier lets go of the zone is kept in the nodes' Cache Reserve, see [Cache Reserve](#cache-reserve) |
 | `early_hints_links` | `[]`, or at most 16 `Link` header entries added to the zone's HTML pages: see [Preload hints](#preload-hints-instead-of-early-hints) |
@@ -4216,18 +4217,49 @@ Each object stays, with its secret field empty:
 | Workflow instances' params, outputs, step results and errors | withheld | workflows run on peers; Workers bound to one run on a full node |
 | The built-in auth service's secrets, and its KV namespace and D1 database (users, sessions, clients) | withheld | its Worker runs on a full node |
 | Signed URL keys | withheld; requests handed over | a request on a path that needs a signature, or that carries `verify=`, goes to a full node |
-| Transform rules' `set_request_headers` values | withheld; requests handed over | they are often the origin's credentials: every request of a zone whose transform rules set request headers goes to a full node |
+| Transform rules' `set_request_headers` values | withheld, except names in the zone's `non_secret_request_headers`; origin fetches go through a full node | they are often the origin's credentials: the accelerate node serves the zone itself and asks a full node in place of the origin (the tier fetch, below) |
 | Worker variables marked secret (`secret_vars` in the script's settings; until the owner marks any, those whose name says secret: `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*PRIVATE*`, `*CREDENTIAL*`, `*AUTH*`, `*KEY`, ...) | withheld; requests handed over | the Worker runs on a full node; its other variables are sent. Once `secret_vars` is given the names no longer decide, except that a var added later is marked when its name says secret |
 | Access: the OIDC `client_secret` and the signing keys' private halves | withheld; sign-ins handed over | sessions are checked with the public keys, here; a page load that needs a sign-in, and `/cdn-cgi/access/login`, `/callback` and `/authorized`, go to a full node |
 
 Sent, because serving needs them: certificate, certificate pack and custom hostname private keys
 (TLS), the digests of tunnel and widget secrets, ACME key authorizations (public by design), the
 scripts of Workers and snippets (a secret written into a script cannot be told from code), local
-proxy rules, log job destinations (each node sends its own logs). The accounts (users, password
-hashes, API tokens, the panel's single sign-on secret) were never sent to accelerate nodes. Backups
-an accelerate node makes hold what it was sent.
+proxy rules with the headers they set (a rule is aimed at the nodes it names, accelerate nodes
+included), log job destinations, tokens in their URLs included (each node posts its own batches). The accounts
+(users, password hashes, API tokens, the panel's single sign-on secret) were never sent to
+accelerate nodes. Backups an accelerate node makes hold what it was sent.
 
-How a request is handed over: before any of the zone's rules run on it, the accelerate node sends
+Header values that are no secret (a tenant name, a feature flag) can be sent all the same: list
+their names in the zone setting `non_secret_request_headers` (at most 64 HTTP header names,
+compared in any case; default empty, so every value is withheld). A zone whose transform rules set
+only listed headers needs no full node at all.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/settings/non_secret_request_headers -H "Authorization: Bearer $TOKEN" -d '{"value": ["x-tenant"]}'
+```
+
+When the list changes, the zone's transform rules are sent to accelerate nodes again, with the
+values the new list allows.
+
+The tier fetch, for a zone whose transform rules set request headers whose values the accelerate
+node lacks: the node serves the request itself (WAF, rate limits, Access, the rules, its cache) and,
+on a cache miss or for an answer that is not cached, asks a full node (the one a hand-over would go
+to) in place of the origin, over TLS pinned to the relay identity, with `fucf-edge-tier2: <unix
+time> <visitor address> <1|0 over TLS> <zone id> <ids of the transform rules that set such headers,
+by commas, or -> <signature>` (signed as `fucf-edge-relay2` is, over the method, host, path and query
+as well). The full node takes it only from a node's address, within 60 seconds, signed, removes it,
+gives those headers the values the rules leave (only where the accelerate node set them, empty) and
+asks the origin, with no cache and never through the zone's `cache_tier_node`; nothing of the
+visitor's pipeline runs again there (no WAF, rate limits, request log or statistics: they ran on
+the accelerate node). The accelerate node caches the answer as an origin's. This is for `GET` and
+`HEAD` requests without a body that no Worker, snippet or Access application of the zone sees; the
+others still go to a full node whole. A full node not upgraded yet answers a tier fetch `508`: the
+accelerate node then hands the request over whole, and does so straight away for that node's
+requests for 10 minutes (the WAF and rate limits of such a request count on both nodes). With no
+full node reached, a cached copy is still served, else `502`. A full node never fetches through
+another node for a tier fetch, and an accelerate node does not take one, so there is no loop.
+
+How a request is handed over whole: before any of the zone's rules run on it, the accelerate node sends
 the visitor's request, as it came, to the first full node by name that is enabled and up,
 over TLS pinned to the relay identity, with `fucf-edge-relay2: <unix time> <visitor address> <1|0
 over TLS> <signature>` (an HMAC with a key derived from the edge secret, over the method, host, path

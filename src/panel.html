@@ -1140,6 +1140,8 @@ const ZONE = {
       card("分层缓存", "", setRow("上层节点", "其他节点的 GET / HEAD 请求经这个节点回源（回源规则另指了源站的除外），它的缓存供全机群共用，源站只被它请求；它刚失败过时各节点改为直接回源。建议选离源站近的节点。留空为不分层，每个节点各自回源。",
         `<input data-set="cache_tier_node" value="${esc(tier)}" list="tierNodes" placeholder="节点名" spellcheck="false" aria-label="分层缓存的上层节点"${ro}><datalist id="tierNodes">${names.map(n => `<option value="${esc(n)}">`).join("")}</datalist>` +
         (unknown ? '<span class="hint">没有这个名字的节点：各节点照常直接回源。</span>' : ""))) +
+      card("加速节点", "", setRow("不是密钥的请求头", "转换规则设的请求头的值默认不发给用加速凭据启动的加速节点（常常是源站的凭据），这种域名的请求由加速节点自己处理，回源时经完整节点。写在这里的请求头名（逗号分隔，不分大小写，最多 64 个）照发：转换规则只设了这些头的域名不再需要完整节点。",
+        `<input data-set="non_secret_request_headers" data-list value="${esc((Array.isArray(z.settings.non_secret_request_headers) ? z.settings.non_secret_request_headers : []).join(", "))}" placeholder="x-tenant, x-feature" spellcheck="false" aria-label="不是密钥的请求头"${ro}>`)) +
       card("大文件分片", "", setRow("分片缓存", "达到这个大小的对象按 512 KiB 一片缓存：Range 请求（视频拖动、断点续传）只读涉及的片，缓存按片淘汰，大文件不必整份放进内存；缺了的片只向源站补那几片（源站不支持 Range 时整份重取）。只对声明了长度、未压缩的 200 应答生效，单个对象仍以 32 MiB 为上限。",
         nsel("cache_chunking", chunking, sizes, "分片缓存的起始大小"))) +
       card("Cache Reserve", "", setRow("Cache Reserve", "开启后，节点磁盘缓存淘汰的这个域名的对象不直接删除，而是移进节点的 Cache Reserve 目录（节点用 <code>--cache-reserve-dir</code> 启动才有，可以放在另一块盘上）；以后再有人访问就从那里读出来，放回磁盘和内存缓存，不用回源。只收新鲜期至少 10 小时的对象（和 Cloudflare 一样），按节点设置的总大小、单个对象上限和保留天数（默认 30 天没人访问就删）淘汰。各种清除照样清掉这一层，包括分片缓存的分片。关闭后不再写入也不再读取，已存的对象到期或清除时删除。",

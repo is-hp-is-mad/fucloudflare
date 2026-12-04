@@ -8,7 +8,10 @@
 //!
 //! What still needs a withheld secret is done by a full node: the
 //! accelerate node hands the visitor's request over, whole, before anything
-//! of it runs here (`Edge::needs_full_node`, `Edge::hand_to_full_node`).
+//! of it runs here (`Edge::needs_full_node`, `Edge::hand_to_full_node`);
+//! for request headers the zone's transform rules set on the way to the
+//! origin, only the fetch from the origin goes through a full node, which
+//! sets them (crate::edge::tierfetch).
 //!
 //! Kept, because serving needs them: certificate keys, the digests of
 //! tunnel and widget secrets, ACME key authorizations, the scripts of
@@ -50,11 +53,17 @@ pub fn config(d: &mut Data) {
             }
         }
     }
-    // headers set on the way to the origin often are its credentials: the
-    // zone's requests go to a full node
+    // headers set on the way to the origin often are its credentials: a
+    // full node sets them (see `withheld_origin_headers`), except the names
+    // the zone says are no secret
+    let allowed: std::collections::HashMap<String, Vec<String>> =
+        d.zones.iter().map(|z| (z.id.clone(), z.settings.non_secret_request_headers.clone())).collect();
     for t in &mut d.transform_rules {
-        for v in t.set_request_headers.values_mut() {
-            v.clear();
+        let allow = allowed.get(&t.meta.zone_id).map(Vec::as_slice).unwrap_or(&[]);
+        for (name, v) in t.set_request_headers.iter_mut() {
+            if header_withheld(name, allow) {
+                v.clear();
+            }
         }
     }
     // a Worker that needs a secret runs on a full node
@@ -111,11 +120,21 @@ pub fn worker_needs_full_node(w: &crate::items::WorkerScript) -> bool {
         || w.vars.keys().any(|n| w.is_secret_var(n))
 }
 
-/// Whether the zone's transform rules set request headers, whose values
-/// an accelerate node with a credential is not sent: the zone's requests
-/// then go to a full node.
-pub fn withheld_origin_headers(transforms: &[(crate::items::TransformRule, crate::expr::Expr)]) -> bool {
-    transforms.iter().any(|(t, _)| !t.set_request_headers.is_empty())
+/// Whether the value of the request header `name`, set by a transform
+/// rule of a zone whose setting `non_secret_request_headers` is `allow`, is
+/// kept from an accelerate node with a credential: unless the zone lists
+/// the name (in any case).
+pub fn header_withheld(name: &str, allow: &[String]) -> bool {
+    !allow.iter().any(|a| a.eq_ignore_ascii_case(name))
+}
+
+/// Whether the zone's transform rules set request headers whose values an
+/// accelerate node with a credential is not sent (`allow`: the zone's
+/// `non_secret_request_headers`): the origin then hears from a full node,
+/// which sets them (crate::edge, the tier fetch), or the request goes to
+/// one whole.
+pub fn withheld_origin_headers(transforms: &[(crate::items::TransformRule, crate::expr::Expr)], allow: &[String]) -> bool {
+    transforms.iter().any(|(t, _)| t.set_request_headers.keys().any(|n| header_withheld(n, allow)))
 }
 
 /// The KV namespaces and D1 databases an accelerate node with a credential

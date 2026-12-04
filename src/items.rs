@@ -190,6 +190,11 @@ pub struct Settings {
     /// Tiered cache: the node the others fetch cacheable requests through (empty: every
     /// node asks the origin itself).
     pub cache_tier_node: String,
+    /// Names of request headers the zone's transform rules set whose values
+    /// are no secret (any case): accelerate nodes started with their
+    /// credential are sent them (crate::withheld), and need no full node for
+    /// them. At most [`MAX_NON_SECRET_HEADERS`].
+    pub non_secret_request_headers: Vec<String>,
     /// Objects of at least this many bytes are kept in the edge cache in
     /// chunks of crate::edge::chunked::CHUNK bytes (0: never): a range
     /// request then reads only the chunks it covers, and a chunk the cache
@@ -285,6 +290,7 @@ impl Default for Settings {
             session_affinity: false,
             dns_transfer_to: Vec::new(),
             cache_tier_node: String::new(),
+            non_secret_request_headers: Vec::new(),
             cache_chunking: 0,
             cache_reserve: "off".into(),
             mtls: "off".into(),
@@ -339,6 +345,7 @@ impl Settings {
         if self.cache_tier_node.len() > 64 {
             return invalid("cache_tier_node is the name of a node, or empty");
         }
+        validate_header_names(&self.non_secret_request_headers)?;
         if self.cache_chunking != 0 && !(crate::edge::chunked::CHUNK..=crate::edge::cache::MAX_OBJECT).contains(&self.cache_chunking) {
             return invalid("cache_chunking is 0 (off), or 524288 to 33554432 bytes");
         }
@@ -364,6 +371,27 @@ impl Settings {
         one_of("vuln_patches", &self.vuln_patches, &crate::vulnpatch::ZONE_VALUES)?;
         Ok(())
     }
+}
+
+/// At most this many names in the zone setting `non_secret_request_headers`.
+pub const MAX_NON_SECRET_HEADERS: usize = 64;
+
+/// `non_secret_request_headers`: HTTP header names (tokens, RFC 9110), each
+/// once whatever its case.
+fn validate_header_names(names: &[String]) -> Result<(), StoreError> {
+    if names.len() > MAX_NON_SECRET_HEADERS {
+        return invalid(format!("non_secret_request_headers holds at most {MAX_NON_SECRET_HEADERS} header names"));
+    }
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    for (i, name) in names.iter().enumerate() {
+        if name.is_empty() || name.len() > 128 || !name.bytes().all(tchar) {
+            return invalid(format!("non_secret_request_headers[{i}]: '{name}' is not a header name"));
+        }
+        if names[..i].iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            return invalid(format!("non_secret_request_headers[{i}]: '{name}' is listed twice"));
+        }
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------- firewall rules ----

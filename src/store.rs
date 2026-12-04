@@ -3462,10 +3462,19 @@ fn apply_update_settings(
     };
     let sync = stamp_next(d, clock, sync_node, false);
     let z = d.zones.iter_mut().find(|z| z.id == zone_id).ok_or(StoreError::ZoneNotFound)?;
+    let unwithheld = z.settings.non_secret_request_headers != settings.non_secret_request_headers;
     z.settings = settings;
     z.modified_on = ts;
-    z.sync = sync;
-    Ok(z.clone())
+    z.sync = sync.clone();
+    let zone = z.clone();
+    if unwithheld {
+        // what accelerate nodes with a credential hold of the zone's transform rules changes
+        // with it (crate::withheld): they are sent again, as the peers now take them out
+        for t in d.transform_rules.iter_mut().filter(|t| t.meta.zone_id == zone_id) {
+            t.meta.sync = sync.clone();
+        }
+    }
+    Ok(zone)
 }
 
 /// What a write changes of a script: each part that is `Some` replaces
@@ -4926,7 +4935,7 @@ mod tests {
         assert_eq!(snap.workers["w2"].vars["GREETING"], "hello", "a variable that is no secret is kept");
         assert!(snap.workers["w2"].vars["API_TOKEN"].is_empty());
         assert!(crate::withheld::worker_needs_full_node(&snap.workers["w2"]) && !crate::withheld::worker_needs_full_node(&snap.workers["w1"]));
-        assert!(crate::withheld::withheld_origin_headers(&snap.zones["accel.test"].transforms));
+        assert!(crate::withheld::withheld_origin_headers(&snap.zones["accel.test"].transforms, &[]));
         // Access: the accelerate node checks what a full node signed, and signs nothing
         let claims = serde_json::json!({ "sub": "someone" });
         let token = peer.snapshot().access_keys.sign_jws(&claims).unwrap();
@@ -4944,6 +4953,34 @@ mod tests {
         let mut d = accel.data.lock().unwrap().clone();
         crate::withheld::config(&mut d);
         assert_eq!(fingerprint(&d), withheld, "taking out twice changes nothing");
+    }
+
+    /// A zone's `non_secret_request_headers`: such a node holds those values,
+    /// gets them when a name is listed and loses them when it is taken off,
+    /// and its version stays the one the peer works out.
+    #[tokio::test]
+    async fn the_request_headers_a_zone_says_are_no_secret_reach_an_accelerate_node_and_go_again() {
+        let (peer, accel, zone) = peer_and_accelerate_node().await;
+        let headers = serde_json::json!({ "x-origin-auth": "test-only-secret-header", "x-tenant": "acme" });
+        peer.save_item::<TransformRule>(&zone, None, serde_json::json!({ "expression": "", "set_request_headers": headers }), true).unwrap();
+        async fn sync(peer: &Store, accel: &Store, since: u64) {
+            let delta = peer.export_withheld_since_async(since, Some(&peer.epoch())).await.unwrap();
+            accel.merge_delta(&delta, &accel.clock()).unwrap();
+        }
+        let held = |accel: &Store, name: &str| accel.data.lock().unwrap().transform_rules[0].set_request_headers[name].clone();
+        sync(&peer, &accel, 0).await;
+        assert_eq!((held(&accel, "x-origin-auth"), held(&accel, "x-tenant")), (String::new(), String::new()));
+        for (listed, tenant) in [(serde_json::json!(["X-Tenant"]), "acme"), (serde_json::json!([]), "")] {
+            let since = peer.current_rev();
+            peer.update_setting(&zone, "non_secret_request_headers", listed).unwrap();
+            sync(&peer, &accel, since).await;
+            assert_eq!((held(&accel, "x-origin-auth"), held(&accel, "x-tenant")), (String::new(), tenant.to_string()));
+            let (_, withheld) = peer.withheld_version_async().await;
+            assert_eq!(accel.version(), withheld);
+            let mut d = accel.data.lock().unwrap().clone();
+            crate::withheld::config(&mut d);
+            assert_eq!(fingerprint(&d), withheld, "taking out twice changes nothing");
+        }
     }
 
     #[tokio::test]

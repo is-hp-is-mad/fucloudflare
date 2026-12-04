@@ -86,7 +86,7 @@ async fn an_accelerate_node_without_the_secrets_hands_what_needs_them_to_a_full_
     let r = ask_at(b_port, "GET", "headers.example", "/echo-headers", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.body.contains("x-origin-auth: test-only-secret-header"), "{}", r.body);
-    assert!(!r.body.contains("fucf-edge-relay2"), "the hand-over's header goes no further: {}", r.body);
+    assert!(!r.body.contains("fucf-edge-relay2") && !r.body.contains("fucf-edge-tier2"), "the tier fetch's header goes no further: {}", r.body);
     // a signed URL is checked by a, a wrong one refused all the same
     let r = ask_at(b_port, "GET", "example.com", &signed("/private/doc", secret), "").await;
     assert_eq!(r.status, 200, "{}", r.body);
@@ -111,4 +111,152 @@ async fn a_hand_over_counts_only_from_a_node_that_holds_the_edge_secret() {
     assert_eq!(r.status, 200, "{}", r.body);
     let seen = r.body.to_ascii_lowercase();
     assert!(!seen.contains("203.0.113.9") && !seen.contains("fucf-edge-relay2"), "{}", r.body);
+}
+
+/// Nodes `a` (the test's edge, a full node) and `b` (accelerate).
+fn fleet(env: &Env) {
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2", "role": "accelerate" })).unwrap();
+    let _ = env.edge.node_name.set("a".into());
+    env.edge.use_fleet_token(FLEET_TOKEN);
+}
+
+/// A zone `name` whose transform rule sets `headers` on the way to the
+/// origin, every answer of it cached, `/blocked` refused by its WAF.
+fn origin_header_zone(env: &Env, name: &str, headers: serde_json::Value) -> String {
+    let zone = env.store.create_zone(name).unwrap().id;
+    let mut r = rec("@", "A", "127.0.0.1");
+    r.proxied = true;
+    env.store.create_record(&zone, r).unwrap();
+    env.store.save_item::<OriginRule>(&zone, None, json!({ "expression": "", "origin_port": env.origin_port }), true).unwrap();
+    env.store.save_item::<TransformRule>(&zone, None, json!({ "expression": "", "set_request_headers": headers }), true).unwrap();
+    env.store.save_item::<CacheRule>(&zone, None, json!({ "expression": "", "cache": true, "edge_ttl": 600 }), true).unwrap();
+    env.store.save_item::<FirewallRule>(&zone, None, json!({ "expression": "http.request.uri.path eq \"/blocked\"", "action": "block" }), true).unwrap();
+    zone
+}
+
+/// An address nothing listens on.
+async fn nowhere() -> std::net::SocketAddr {
+    TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap()
+}
+
+#[tokio::test]
+async fn an_accelerate_node_serves_a_zone_with_secret_origin_headers_itself_and_fetches_through_a_full_node() {
+    let env = setup().await;
+    fleet(&env);
+    origin_header_zone(&env, "headers.example", json!({ "x-origin-auth": "test-only-secret-header" }));
+    let (b, b_store, b_port) = accelerate_node(&env).await;
+    assert!(!serde_json::to_string(&b_store.export()).unwrap().contains("test-only-secret"));
+
+    // the zone's rules run here: what its WAF refuses reaches no other node
+    let hits = env.hits.load(Ordering::SeqCst);
+    let r = ask_at(b_port, "GET", "headers.example", "/blocked", "").await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits);
+    // the origin gets its credential from the full node, the answer is cached here
+    let r = ask_at(b_port, "GET", "headers.example", "/echo-headers", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("x-origin-auth: test-only-secret-header"), "{}", r.body);
+    assert!(!r.body.contains("fucf-edge-tier2") && !r.body.contains("fucf-edge-relay2"), "{}", r.body);
+    assert!(r.body.contains("cf-connecting-ip: 127.0.0.1"), "the edge's headers as this node set them: {}", r.body);
+    assert_eq!(r.header("fcf-cache-status"), Some("MISS"));
+    assert!(r.header("fucf-edge-tier2-answer").is_none());
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits + 1);
+
+    // a copy it has is served with no full node around
+    b.tunnels.addrs.lock().unwrap().insert("a".into(), nowhere().await);
+    let again = ask_at(b_port, "GET", "headers.example", "/echo-headers", "").await;
+    assert_eq!((again.status, again.header("fcf-cache-status"), again.body.as_str()), (200, Some("HIT"), r.body.as_str()));
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits + 1);
+    // what it does not have: 502, as for a hand-over
+    let r = ask_at(b_port, "GET", "headers.example", "/echo-headers?other", "").await;
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits + 1);
+}
+
+#[tokio::test]
+async fn a_tier_fetch_counts_only_from_a_node_with_the_edge_secret_and_never_comes_back() {
+    let env = setup().await;
+    fleet(&env);
+    let zone = origin_header_zone(&env, "headers.example", json!({ "x-origin-auth": "test-only-secret-header" }));
+    let (b, _, b_port) = accelerate_node(&env).await;
+    let now = chrono::Utc::now().timestamp().to_string();
+    let forged = format!("Fucf-Edge-Tier2: {now} 203.0.113.9 1 {zone} - {}\r\n", "ab".repeat(32));
+
+    // a visitor's word: the full node runs the visitor's pipeline (its WAF), the header goes no further
+    let r = send(&env, "GET", "headers.example", "/blocked", &forged, "").await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    let r = send(&env, "GET", "headers.example", "/echo-headers?direct", &forged, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.header("fucf-edge-tier2-answer").is_none());
+    let seen = r.body.to_ascii_lowercase();
+    assert!(!seen.contains("fucf-edge-tier2") && !seen.contains("203.0.113.9"), "{}", r.body);
+    // the zone's upper tier is now the accelerate node itself (where nothing answers
+    // HTTPS here): the full node's visitors go there, its tier fetches never do
+    env.store.update_setting(&zone, "cache_tier_node", json!("b")).unwrap();
+    assert_eq!(send(&env, "GET", "headers.example", "/echo-headers?upper", "", "").await.status, 521);
+    // the same at the accelerate node, whose own tier fetch does the rest
+    let r = ask_at(b_port, "GET", "headers.example", "/echo-headers", &forged).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("x-origin-auth: test-only-secret-header"), "{}", r.body);
+    assert!(!r.body.contains("203.0.113.9") && !r.body.to_ascii_lowercase().contains("fucf-edge-tier2"), "{}", r.body);
+
+    // signed with the edge secret, it is still not taken by a node without the secrets: no loop
+    let key2 = b.tunnels.key2.get().unwrap();
+    let signature = crate::edge::tunnel::sign(key2, &["edge-tier2", &now, "203.0.113.9", "0", &zone, "-", "GET", "headers.example", "/echo-headers?loop"]);
+    let extra = format!("Fucf-Edge-Tier2: {now} 203.0.113.9 0 {zone} - {signature}\r\nCDN-Loop: fucf\r\n");
+    let r = ask_at(b_port, "GET", "headers.example", "/echo-headers?loop", &extra).await;
+    assert_eq!(r.status, 508, "{}", r.body);
+    assert!(r.header("fucf-edge-tier2-answer").is_none());
+}
+
+#[tokio::test]
+async fn a_full_node_that_does_not_know_tier_fetches_gets_the_request_whole() {
+    let env = setup().await;
+    fleet(&env);
+    origin_header_zone(&env, "headers.example", json!({ "x-origin-auth": "test-only-secret-header" }));
+    let (b, _, b_port) = accelerate_node(&env).await;
+    env.edge.tunnels.tier_unknown.store(true, Ordering::Relaxed);
+    let r = ask_at(b_port, "GET", "headers.example", "/echo-headers", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("x-origin-auth: test-only-secret-header"), "{}", r.body);
+    assert!(!r.body.to_ascii_lowercase().contains("fucf-edge"), "{}", r.body);
+    // and the next ones go to it whole straight away, for a while
+    assert!(b.tier_declined_by("a"));
+    let r = ask_at(b_port, "GET", "headers.example", "/echo-headers", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("x-origin-auth: test-only-secret-header"), "{}", r.body);
+}
+
+#[tokio::test]
+async fn headers_the_zone_says_are_no_secret_are_sent_and_need_no_full_node() {
+    let env = setup().await;
+    fleet(&env);
+    let mixed = origin_header_zone(&env, "mixed.example", json!({ "x-origin-auth": "test-only-secret-header", "x-tenant": "acme" }));
+    env.store.update_setting(&mixed, "non_secret_request_headers", json!(["X-Tenant"])).unwrap();
+    let open = origin_header_zone(&env, "open.example", json!({ "x-tenant": "acme" }));
+    let too_many: Vec<String> = (0..65).map(|i| format!("x-h{i}")).collect();
+    for bad in [json!(["x tenant"]), json!(["x-tenant", "X-Tenant"]), json!([""]), json!(["x-tenant:"]), json!(too_many), json!("x-tenant")] {
+        assert!(env.store.update_setting(&open, "non_secret_request_headers", bad.clone()).is_err(), "{bad}");
+    }
+    env.store.update_setting(&open, "non_secret_request_headers", json!(["x-tenant"])).unwrap();
+
+    let (b, b_store, b_port) = accelerate_node(&env).await;
+    let held = serde_json::to_string(&b_store.export()).unwrap();
+    assert!(!held.contains("test-only-secret") && held.contains("acme"), "{held}");
+    let snap = b_store.snapshot();
+    let needs = |name: &str| crate::withheld::withheld_origin_headers(&snap.zones[name].transforms, &snap.zones[name].zone.settings.non_secret_request_headers);
+    assert!(needs("mixed.example") && !needs("open.example"));
+
+    // with no full node around, the zone whose headers are all no secret is served all the same
+    let a = b.tunnels.addrs.lock().unwrap().insert("a".into(), nowhere().await).unwrap();
+    let r = ask_at(b_port, "GET", "open.example", "/echo-headers", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("x-tenant: acme"), "{}", r.body);
+    assert_eq!(ask_at(b_port, "GET", "mixed.example", "/echo-headers", "").await.status, 502);
+    // the other one still needs it: the value this node holds goes along with the one it lacks
+    b.tunnels.addrs.lock().unwrap().insert("a".into(), a);
+    let r = ask_at(b_port, "GET", "mixed.example", "/echo-headers", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("x-tenant: acme") && r.body.contains("x-origin-auth: test-only-secret-header"), "{}", r.body);
 }

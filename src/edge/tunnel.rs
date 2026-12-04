@@ -66,7 +66,7 @@ pub const FALLBACK_BODY: usize = 1 << 20;
 const MAX_FAILS: u32 = 20;
 const FAIL_WINDOW: Duration = Duration::from_secs(600);
 /// How long a signed relay or presence message is good for.
-const SIGNED_FOR: i64 = 60;
+pub(super) const SIGNED_FOR: i64 = 60;
 /// How long the answer of a client may take to start (as for origins).
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(100);
 /// On a request one node passes to another: `<tunnel id>.<unix>.<signature>`
@@ -154,7 +154,7 @@ pub struct Tunnels {
     /// do (derived from the fleet's token; not on a node with a credential).
     key: OnceLock<ring::hmac::Key>,
     /// Signs them with the edge secret (crate::fleetkey).
-    key2: OnceLock<ring::hmac::Key>,
+    pub(super) key2: OnceLock<ring::hmac::Key>,
     /// The HTTPS port of the other nodes (this node's own).
     port: AtomicU16,
     /// Which nodes pass their health checks (the DNS's view).
@@ -164,23 +164,29 @@ pub struct Tunnels {
     /// Per tunnel: connections accepted and not held yet (upgrading, starting
     /// HTTP/2), so that [`MAX_PER_NODE`] holds however many arrive at once.
     pending: Mutex<HashMap<String, usize>>,
+    /// Full nodes that did not take a tier fetch (crate::edge::tierfetch),
+    /// and until when requests that need one are handed to them whole.
+    pub(super) tier_declined: Mutex<HashMap<String, Instant>>,
     /// Tests: where a node is, in place of its address and the HTTPS port.
     #[cfg(test)]
     pub addrs: Mutex<HashMap<String, SocketAddr>>,
+    /// Tests: this node does not know tier fetches (as before they were).
+    #[cfg(test)]
+    pub tier_unknown: std::sync::atomic::AtomicBool,
 }
 
 /// A signature, hex.
-fn sign(key: &ring::hmac::Key, parts: &[&str]) -> String {
+pub(super) fn sign(key: &ring::hmac::Key, parts: &[&str]) -> String {
     let tag = ring::hmac::sign(key, parts.join("\n").as_bytes());
     tag.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn verify(key: &ring::hmac::Key, parts: &[&str], hex: &str) -> bool {
+pub(super) fn verify(key: &ring::hmac::Key, parts: &[&str], hex: &str) -> bool {
     let Some(bytes) = (0..hex.len()).step_by(2).map(|i| hex.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect::<Option<Vec<u8>>>() else { return false };
     ring::hmac::verify(key, parts.join("\n").as_bytes(), &bytes).is_ok()
 }
 
-fn unix() -> i64 {
+pub(super) fn unix() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
@@ -1226,6 +1232,7 @@ pub fn strip_protocol_headers(headers: &mut HeaderMap) {
     headers.remove(NODE_RELAY_HEADER);
     headers.remove(NODE_RELAY2_HEADER);
     headers.remove(EDGE_RELAY2_HEADER);
+    headers.remove(super::tierfetch::EDGE_TIER2_HEADER);
 }
 
 #[cfg(test)]
