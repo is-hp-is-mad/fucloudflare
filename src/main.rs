@@ -4,6 +4,8 @@ mod api;
 mod auth;
 mod autoupdate;
 mod backup;
+mod bcrypt;
+mod caddyimport;
 mod catalogue;
 mod custom_hostnames;
 mod detect;
@@ -206,6 +208,28 @@ struct Args {
     /// rules are shared by the whole fleet, what a node exposes is its own call.
     #[arg(long = "file-root-allow", env = "FUCF_FILE_ROOT_ALLOW", value_delimiter = ',')]
     file_root_allow: Vec<PathBuf>,
+
+    /// Directory for the access logs of proxy rules that ask for one
+    /// (`access_log`): `<name>.log`, one JSON line per request. Without it
+    /// those rules log nothing.
+    #[arg(long = "proxy-log-dir", env = "FUCF_PROXY_LOG_DIR")]
+    proxy_log_dir: Option<PathBuf>,
+
+    /// Docker's API socket (e.g. `/var/run/docker.sock`). With it, a proxy
+    /// upstream whose host is one label (`http://app:8080`) is looked up as a
+    /// running container or compose service first, as Caddy in the same
+    /// compose network would reach it. Off without it.
+    #[arg(long = "docker-socket", env = "FUCF_DOCKER_SOCKET")]
+    docker_socket: Option<PathBuf>,
+
+    /// Hand TLS connections for these server names, still encrypted, to
+    /// another server, as HAProxy's SNI split in front of Caddy did:
+    /// `NAME=HOST:PORT[;proxy=v1|v2][;port=N]`, NAME a host name,
+    /// `*.domain` or `nosni` (clients that name no server). `proxy` sends a
+    /// PROXY protocol header first; `port` keeps the entry to the listener
+    /// on that local port. Every other connection is the edge's as before.
+    #[arg(long = "tls-passthrough", env = "FUCF_TLS_PASSTHROUGH", value_delimiter = ',')]
+    tls_passthrough: Vec<String>,
 
     /// UDP port of the HTTP/3 front, as visitors see it.
     #[arg(long, env = "FUCF_H3_FRONT_PORT", default_value_t = 443)]
@@ -487,6 +511,26 @@ enum Command {
         #[arg(long)]
         login: bool,
     },
+    /// Turn a Caddyfile into proxy rules: prints them as a JSON array (what
+    /// POST /client/v4/proxy/rules takes, one by one, or the panel's import),
+    /// and on stderr what could not be carried over. `{$VAR}` is read from
+    /// this environment; `import <file>` relative to the Caddyfile.
+    CaddyImport {
+        caddyfile: PathBuf,
+        /// Only for these nodes (repeat; none: every node).
+        #[arg(long)]
+        node: Vec<String>,
+        /// The first rule's priority; the rest follow one by one.
+        #[arg(long, default_value_t = 100)]
+        priority: i32,
+    },
+    /// Print the bcrypt hash of a password read from stdin (for basic_auth;
+    /// what `caddy hash-password` gives).
+    HashPassword {
+        /// Work factor, 4 to 16.
+        #[arg(long, default_value_t = 10)]
+        cost: u32,
+    },
     /// A tunnel client: reach services of this network through the edge.
     Tunnel {
         #[command(subcommand)]
@@ -603,6 +647,35 @@ fn run_command(command: &Command) -> anyhow::Result<()> {
             let signature = release::sign(&key, &sha256).map_err(anyhow::Error::msg)?;
             let legacy = release::sign_legacy(&key, &sha256).map_err(anyhow::Error::msg)?;
             println!("sha256={sha256}\nsignature={signature}\nlegacy_signature={legacy}");
+        }
+        Command::CaddyImport { caddyfile, node, priority } => {
+            let text = std::fs::read_to_string(caddyfile).with_context(|| format!("reading {}", caddyfile.display()))?;
+            let opts = caddyimport::Options {
+                nodes: node.clone(),
+                priority: *priority,
+                base_dir: Some(caddyfile.parent().map(|p| p.to_path_buf()).unwrap_or_default()),
+                env: true,
+            };
+            let out = caddyimport::import(&text, &opts).map_err(anyhow::Error::msg)?;
+            for w in &out.warnings {
+                eprintln!("warning: {w}");
+            }
+            for r in &out.rules {
+                let mut rule: items::LocalProxyRule = serde_json::from_value(r.clone()).context("a converted rule")?;
+                if let Err(e) = rule.validate() {
+                    eprintln!("warning: rule '{}' will be refused: {}", rule.name, match e { store::StoreError::Invalid(m) => m, other => format!("{other:?}") });
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&out.rules)?);
+            eprintln!("{} rule(s)", out.rules.len());
+        }
+        Command::HashPassword { cost } => {
+            anyhow::ensure!((4..=16).contains(cost), "cost must be 4 to 16");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let password = line.trim_end_matches(['\r', '\n']);
+            anyhow::ensure!(!password.is_empty(), "no password on stdin");
+            println!("{}", bcrypt::hash(password.as_bytes(), *cost).map_err(anyhow::Error::msg)?);
         }
         Command::H3Get { .. } | Command::Mcp { .. } | Command::Tunnel { .. } | Command::AccelerateKey { .. } => unreachable!("handled by main"),
     }
@@ -913,6 +986,15 @@ async fn main() -> anyhow::Result<()> {
         edge::tls::set_disk_certs(certs);
     }
     edge::files::set_allowed_roots(args.file_root_allow.iter().filter(|d| !d.as_os_str().is_empty()).cloned().collect());
+    if let Some(dir) = args.proxy_log_dir.as_ref().filter(|d| !d.as_os_str().is_empty()) {
+        if let Err(e) = edge::accesslog::start(dir.clone()) {
+            tracing::warn!("proxy access logs in {}: {e}", dir.display());
+        }
+    }
+    edge::passthrough::configure(edge::passthrough::parse(&args.tls_passthrough).map_err(anyhow::Error::msg)?);
+    if let Some(sock) = args.docker_socket.as_ref().filter(|d| !d.as_os_str().is_empty()) {
+        edge::docker::set_socket(sock.clone());
+    }
     if let Some(name) = &args.tls_default_sni {
         edge::tls::set_default_sni(name);
     }

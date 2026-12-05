@@ -36,6 +36,47 @@ pub fn disk_cert(host: &str) -> Option<Arc<CertifiedKey>> {
     DISK_CERTS.get()?.get(host)
 }
 
+/// The certificate for a TLS client that named no server, by the address
+/// it connected to: one issued for that IP address (on disk or in the
+/// configuration). IPv4 addresses written as IPv6 (`::ffff:a.b.c.d`) count as IPv4.
+pub fn local_ip_cert(store: &Store, local: std::net::SocketAddr) -> Option<Arc<CertifiedKey>> {
+    #[cfg(test)]
+    if let Some(c) = TEST_IP_CERTS.lock().unwrap().as_ref().and_then(|m| m.get(&local)) {
+        return Some(c.clone());
+    }
+    let local = local.ip();
+    let ip = match local {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(local, std::net::IpAddr::V4),
+        v4 => v4,
+    };
+    if ip.is_unspecified() {
+        return None;
+    }
+    let name = ip.to_string();
+    store.snapshot().certs.get(&name).cloned().or_else(|| disk_cert(&name))
+}
+
+/// Certificates the tests give the listeners they start (by the listener's address).
+#[cfg(test)]
+pub static TEST_IP_CERTS: std::sync::Mutex<Option<HashMap<std::net::SocketAddr, Arc<CertifiedKey>>>> = std::sync::Mutex::new(None);
+
+/// Always this certificate.
+#[derive(Debug)]
+struct Fixed(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for Fixed {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+/// `config`, answering every handshake with `cert`.
+pub fn with_cert(config: &ServerConfig, cert: Arc<CertifiedKey>) -> Arc<ServerConfig> {
+    let mut c = config.clone();
+    c.cert_resolver = Arc::new(Fixed(cert));
+    Arc::new(c)
+}
+
 /// `(not before, not after)` of the certificate on disk that would be used for `host`.
 pub fn disk_cert_validity(host: &str) -> Option<(i64, i64)> {
     DISK_CERTS.get()?.validity(host)

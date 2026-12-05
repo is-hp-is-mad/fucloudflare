@@ -2,6 +2,7 @@
 //! (host lookup -> WAF -> worker -> cache -> origin).
 
 pub mod access;
+pub mod accesslog;
 pub mod aibots;
 pub mod cache;
 pub mod cachekey;
@@ -16,6 +17,7 @@ pub mod botfight;
 pub mod botscore;
 pub mod challenge;
 pub mod credcheck;
+pub mod docker;
 pub mod errpages;
 pub mod origins;
 pub mod reputation;
@@ -31,8 +33,11 @@ pub mod managedheaders;
 pub mod mtls;
 pub mod openapi;
 pub mod pageshield;
+pub mod passthrough;
 pub mod probe;
 pub mod proxy;
+pub mod proxy_auth;
+pub mod proxy_match;
 pub mod quic_hello;
 pub mod quic_mux;
 pub mod reqlog;
@@ -2423,12 +2428,14 @@ impl Edge {
             let snap_cgi = self.store.snapshot();
             let listener_cgi = req.extensions().get::<proxy::ListenerInfo>().cloned();
             let node_name_cgi = self.node_name.get().map(String::as_str);
-            if let Some(rule) = proxy::match_rule(
+            let view = proxy_match::ReqView { method: req.method(), headers: req.headers(), query: req.uri().query(), ip };
+            if let Some(rule) = proxy::match_request(
                 &snap_cgi.local_proxy_rules,
                 node_name_cgi,
                 listener_cgi.as_ref(),
                 &host,
                 req.uri().path(),
+                &view,
             )
             .cloned()
             {
@@ -2530,7 +2537,8 @@ impl Edge {
 
         let listener = req.extensions().get::<proxy::ListenerInfo>().cloned();
         let node_name = self.node_name.get().map(String::as_str);
-        if let Some(rule) = proxy::match_rule(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path()).cloned() {
+        let view = proxy_match::ReqView { method: req.method(), headers: req.headers(), query: req.uri().query(), ip };
+        if let Some(rule) = proxy::match_request(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path(), &view).cloned() {
             return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
         }
 
@@ -2538,7 +2546,8 @@ impl Edge {
             if snap.find_zone(&host).is_some_and(|z| z.is_decoy(&host)) {
                 return Err(EdgeError::hang_up(format!("{host} is a decoy name")));
             }
-            if let Some(rule) = proxy::match_fallback(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path()).cloned() {
+            let view = proxy_match::ReqView { method: req.method(), headers: req.headers(), query: req.uri().query(), ip };
+            if let Some(rule) = proxy::match_fallback_request(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path(), &view).cloned() {
                 return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
             }
             crate::custom_hostnames::saw(&self.store, &snap, &host);
@@ -3438,7 +3447,8 @@ async fn serve_conn_with_timeout<IO>(
 
 /// Consume a PROXY protocol v1 line (`PROXY TCP4 src dst sport dport\r\n`)
 /// and return the client address it carries.
-async fn read_proxy_header(stream: &mut tokio::net::TcpStream) -> Option<SocketAddr> {
+/// The visitor a PROXY v1 header names, and the address they connected to.
+async fn read_proxy_header(stream: &mut tokio::net::TcpStream) -> Option<(SocketAddr, Option<SocketAddr>)> {
     use tokio::io::AsyncReadExt;
     let mut buf = [0u8; 108];
     let line_len = loop {
@@ -3461,8 +3471,11 @@ async fn read_proxy_header(stream: &mut tokio::net::TcpStream) -> Option<SocketA
         return None;
     }
     let source: IpAddr = fields.next()?.parse().ok()?;
-    let _destination = fields.next()?;
-    Some(SocketAddr::new(source, fields.next()?.parse().ok()?))
+    let destination: Option<IpAddr> = fields.next()?.parse().ok();
+    let source_port: u16 = fields.next()?.parse().ok()?;
+    let destination_port: Option<u16> = fields.next().and_then(|p| p.parse().ok());
+    let local = destination.zip(destination_port).map(|(ip, port)| SocketAddr::new(ip, port));
+    Some((SocketAddr::new(source, source_port), local))
 }
 
 /// Accept loop for plain HTTP (`tls` = None) or HTTPS. With `proxy_protocol`
@@ -3543,9 +3556,14 @@ async fn serve_with_options(
         let (edge, acceptor, linfo) = (edge.clone(), acceptor.clone(), listener_info.clone());
         tokio::spawn(async move {
             let _permit = permit;
+            // the address the visitor connected to (what a PROXY header says it was)
+            let mut local = stream.local_addr().ok();
             if proxy_protocol {
                 match tokio::time::timeout(Duration::from_secs(5), read_proxy_header(&mut stream)).await {
-                    Ok(Some(client)) => peer = client,
+                    Ok(Some((client, dest))) => {
+                        peer = client;
+                        local = dest.or(local);
+                    }
                     _ => return,
                 }
                 if !ddos::admit_tcp(peer.ip()) {
@@ -3555,6 +3573,13 @@ async fn serve_with_options(
             match acceptor {
                 None => serve_conn(stream, peer, None, false, linfo, edge).await,
                 Some((both, h1_only, acme, resolver)) => {
+                    // names another server answers for (--tls-passthrough): theirs, still encrypted
+                    if passthrough::enabled() {
+                        match passthrough::maybe_pass(stream, peer, local).await {
+                            Some(s) => stream = s,
+                            None => return,
+                        }
+                    }
                     let fingerprint = ja4::peek(&stream).await;
                     let hello = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
                     let Ok(Ok(start)) = tokio::time::timeout(Duration::from_secs(10), hello).await else {
@@ -3569,13 +3594,23 @@ async fn serve_with_options(
                         return;
                     }
                     let sni = start.client_hello().server_name().map(str::to_ascii_lowercase);
+                    let sni_absent = sni.is_none();
                     if let (Some(res), Some(name)) = (resolver.as_ref(), sni.as_deref()) {
                         res.warm_sni(name).await;
                     }
                     let http2 = sni
                         .and_then(|name| edge.store.snapshot().host_zone(&name).map(|z| z.zone.settings.http2))
                         .unwrap_or(true);
-                    let config = if http2 { both } else { h1_only };
+                    let mut config = if http2 { both } else { h1_only };
+                    // no server name (a visitor that came by address): the certificate for the
+                    // address it connected to, when there is one (an IPv4 and an IPv6 one, say);
+                    // else the --tls-default-sni name as before
+                    let relay = start.client_hello().alpn().is_some_and(|mut offered| offered.any(|p| p == tls::RELAY_ALPN));
+                    if sni_absent && !relay {
+                        if let Some(cert) = local.and_then(|l| tls::local_ip_cert(&edge.store, l)) {
+                            config = tls::with_cert(&config, cert);
+                        }
+                    }
                     // from here the handshake waits for the visitor once: one round trip
                     let asked = std::time::Instant::now();
                     if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), start.into_stream(config)).await {

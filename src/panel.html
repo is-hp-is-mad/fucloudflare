@@ -450,7 +450,7 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .drawer{animation:slidein .25s var(--ease-claude)}
 .dialog.wide{width:min(560px,100%)}
 .dialog h2{font-family:var(--serif);font-size:20px;font-weight:500;color:var(--text-color-kumo-strong);margin-bottom:8px}
-.dialog p{font-size:13.5px;color:var(--text-color-kumo-subtle);margin-bottom:16px}
+.dialog p{font-size:13.5px;color:var(--text-color-kumo-subtle);margin-bottom:16px;white-space:pre-line;max-height:50vh;overflow:auto}
 .dialog .btns{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:16px}
 .dialog,.drawer{min-width:0}
 .boxb{display:flex;flex-direction:column;gap:12px;min-width:0}
@@ -2327,6 +2327,33 @@ async function viewWorkers() {
 }
 
 // --------------------------------------------- Reverse Proxy (Caddy Repl.) ---
+// the rule as the form shows it: its match, basic_auth and forward_auth spread out
+function proxyFormValues(r) {
+  const m = r.match || {}, ba = r.basic_auth || {}, fa = r.forward_auth || {};
+  return {
+    ...r,
+    upstreams_txt: (r.upstreams || []).map(u => typeof u === "string" ? u : u.url).join("\n"),
+    respond_status: r.respond && r.respond.status, respond_body: r.respond && r.respond.body, respond_type: r.respond && r.respond.content_type,
+    m_methods: m.methods, m_paths: m.paths, m_path_regex: m.path_regex, m_headers: m.headers, m_header_regex: m.header_regex, m_query: m.query, m_remote_ip: m.remote_ip, m_not: m.not || [],
+    ba_users: ba.users, ba_realm: ba.realm, fa_url: fa.url, fa_uri: fa.uri, fa_copy: fa.copy_headers, fa_insecure: fa.tls_insecure,
+  };
+}
+// what else a rule asks of a request, as tags
+function proxyTags(r) {
+  const m = r.match || {}, t = [];
+  if ((m.methods || []).length) t.push(m.methods.join(" "));
+  if ((m.paths || []).length || m.path_regex) t.push("路径条件");
+  if (Object.keys(m.headers || {}).length || Object.keys(m.header_regex || {}).length) t.push("请求头");
+  if (Object.keys(m.query || {}).length) t.push("查询参数");
+  if ((m.remote_ip || []).length) t.push("IP");
+  if ((m.not || []).length) t.push("排除");
+  const out = t.map(x => `<span class="tag">${esc(x)}</span>`);
+  if (r.basic_auth) out.push('<span class="tag blue">Basic 认证</span>');
+  if (r.forward_auth) out.push('<span class="tag blue">forward_auth</span>');
+  if ((r.try_files || []).length) out.push('<span class="tag">try_files</span>');
+  if (r.access_log) out.push(`<span class="tag">日志 ${esc(r.access_log)}</span>`);
+  return out.join(" ") || '<span class="hint">—</span>';
+}
 async function viewProxy() {
   let rules = [], apiMissing = false;
   try {
@@ -2343,12 +2370,13 @@ async function viewProxy() {
   return {
     title: "反向代理 (Caddy 替代)",
     sub: "管理 LocalProxyRule：监听端口、域名/路径匹配、多上游协议（http / https / h2c / ws / wss）与 Hysteria 2 兜底回落。",
-    acts: btn("proxyEdit", "添加代理规则", {}, "pri"),
+    acts: btn("proxyImport", "从 Caddyfile 导入", {}) + btn("proxyEdit", "添加代理规则", {}, "pri"),
     body: note + card(`代理规则 <span class="cnt">${rules.length}</span>`, "", table([
       { label: "优先级", k: "priority", cls: "num" },
       { label: "名称", fmt: r => `<b>${esc(r.name || r.id)}</b>${r.is_fallback ? ' <span class="tag warn">Hy2 回落</span>' : ""}` },
       { label: "监听端口", fmt: r => r.listen_port ? `<code class="mono">:${esc(r.listen_port)}</code>` : '<span class="hint">全部</span>' },
       { label: "域名 / 路径", fmt: r => `<div>${(r.hosts && r.hosts.length) ? chips(r.hosts) : '<span class="hint">*</span>'}</div><span class="sub mono">${esc(r.path_prefix || "/")}${r.exact_path ? " (精确)" : ""}</span>` },
+      { label: "条件与验证", fmt: proxyTags },
       { label: "处理方式", fmt: r => r.redirect_url ? `<span class="tag blue">重定向</span> <code class="mono">${esc(r.redirect_url)}</code>` : r.respond ? `<span class="tag">固定响应 ${esc(r.respond.status)}</span>` : r.file_root ? `<span class="tag">静态文件</span> <code class="mono">${esc(r.file_root)}</code>` : (r.upstreams || []).map(u => `<code class="mono">${esc(u.url || u)}</code>`).join(" ") || '<span class="hint">—</span>' },
       { label: "状态", fmt: r => (r.enabled !== false ? '<span class="st ok">启用</span>' : '<span class="st">停用</span>') },
     ], rules, r => rowActs("proxyEdit", "proxyDel", { id: r.id }), `<b>还没有本地反向代理规则</b>点击右上角“添加代理规则”替代 Caddy vhost 或配置 Hysteria 2 伪装回落。`)),
@@ -3019,7 +3047,6 @@ const A = {
   },
   proxyEdit: d => {
     const r = byId("proxyRules", d.id);
-    const upstreams = (r.upstreams || []).map(u => typeof u === "string" ? u : u.url).join("\n");
     openForm(d.id ? "编辑反向代理规则" : "添加反向代理规则", [
       { k: "name", label: "规则名称" },
       { k: "listen_port", label: "监听端口（留空匹配所有端口）", type: "number", opt: 1 },
@@ -3042,18 +3069,56 @@ const A = {
       { k: "mask_upstream_errors", label: "上游 >= 400 错误伪装为 404 not found", type: "check" },
       { k: "is_fallback", label: "设为 Hysteria 2 兜底回落规则", type: "check" },
       { k: "nodes", label: "生效节点（留空 = 全部节点）", type: "list" },
+      { k: "try_files", label: "try_files：依次尝试的文件（配合静态文件目录，如 {path} {path}/ /index.html；=404 表示直接回这个状态码）", type: "list", opt: 1 },
+      { k: "_h_match", label: "附加匹配条件（相当于 Caddy 的命名匹配器，填了的都要满足才算命中，都不填 = 不限）", type: "head" },
+      { k: "m_methods", label: "请求方法（如 GET POST）", type: "list", opt: 1 },
+      { k: "m_paths", label: "路径通配（如 *.css /api/*/v2，任一命中即可）", type: "list", opt: 1 },
+      { k: "m_path_regex", label: "路径正则（捕获组在占位符里写 {re.1}）", opt: 1 },
+      { k: "m_headers", label: "请求头 (JSON)", type: "json", hint: '如 {"User-Agent": ["*bot*"], "!Cookie": []}：值可用 * 通配，名字前加 ! 表示必须没有这个头' },
+      { k: "m_header_regex", label: "请求头正则 (JSON)", type: "json", hint: '如 {"Accept-Language": "^zh"}' },
+      { k: "m_query", label: "查询参数 (JSON)", type: "json", hint: '如 {"debug": ["1"], "token": ["*"]}' },
+      { k: "m_remote_ip", label: "访客 IP 或网段（如 10.0.0.0/8 2001:db8::/32）", type: "list", opt: 1 },
+      { k: "m_not", label: "排除条件 (JSON 数组)", type: "json", defJson: [], hint: '每项是同样格式的一组条件，满足其中任何一项就不算命中，如 [{"remote_ip": ["10.0.0.0/8"]}]' },
+      { k: "_h_auth", label: "访问验证", type: "head" },
+      { k: "ba_users", label: "Basic 认证用户 (JSON)", type: "json", hint: '如 {"alice": "密码或 bcrypt 哈希"}：明文保存时会被哈希，Caddy 的哈希（含 base64 形式）可直接粘贴；空对象 = 不启用' },
+      { k: "ba_realm", label: "Basic 认证提示名（realm，默认 restricted）", opt: 1 },
+      { k: "fa_url", label: "forward_auth：验证服务地址（如 http://authelia:9091，留空 = 不启用）", opt: 1 },
+      { k: "fa_uri", label: "forward_auth：请求的路径（默认原始路径，如 /api/verify?rd=https://auth.example.com）", opt: 1 },
+      { k: "fa_copy", label: "forward_auth：验证通过后复制给上游的响应头（如 Remote-User Remote-Groups，改名写 A>B）", type: "list", opt: 1 },
+      { k: "fa_insecure", label: "forward_auth：不校验验证服务的证书", type: "check" },
+      { k: "_h_hdr", label: "请求头和响应头（值里可用占位符，如 {host} {path} {query} {remote_host} {http.request.header.X} {re.1}）", type: "head" },
       { k: "set_request_headers", label: "设置请求头 (JSON)", type: "json" },
+      { k: "strip_request_headers", label: "删除请求头（逗号分隔）", type: "list", opt: 1 },
       { k: "set_response_headers", label: "设置响应头 (JSON)", type: "json" },
       { k: "strip_response_headers", label: "删除响应头（逗号分隔）", type: "list" },
+      { k: "access_log", label: "访问日志名（写到节点 --proxy-log-dir 下的 名字.log，留空 = 不记）", opt: 1 },
       { k: "priority", label: "优先级", type: "number", def: 100 },
       { k: "enabled", label: "启用", type: "check", def: true },
-    ], { ...r, upstreams_txt: upstreams, respond_status: r.respond && r.respond.status, respond_body: r.respond && r.respond.body, respond_type: r.respond && r.respond.content_type }, v => {
+    ], proxyFormValues(r), v => {
       const ups = String(v.upstreams_txt || "").split(/[\n,\s]+/).filter(Boolean).map(url => ({ url }));
       const respond = v.respond_status || v.respond_body ? { status: Number(v.respond_status) || 200, body: v.respond_body || "", content_type: v.respond_type || null } : null;
-      for (const k of ["upstreams_txt", "respond_status", "respond_body", "respond_type"]) delete v[k];
-      return api(d.id ? "PUT" : "POST", "/proxy/rules" + (d.id ? "/" + d.id : ""), { ...v, upstreams: ups, respond, file_root: v.file_root || null });
-    });
+      const m = { methods: (v.m_methods || []).map(x => x.toUpperCase()), paths: v.m_paths || [], path_regex: v.m_path_regex || null, headers: v.m_headers || {}, header_regex: v.m_header_regex || {}, query: v.m_query || {}, remote_ip: v.m_remote_ip || [], not: Array.isArray(v.m_not) ? v.m_not : [] };
+      if (!Array.isArray(v.m_not)) throw new Error("“排除条件”应是 JSON 数组");
+      const users = v.ba_users && typeof v.ba_users === "object" ? v.ba_users : {};
+      const basic_auth = Object.keys(users).length ? { users, realm: v.ba_realm || null } : null;
+      const forward_auth = v.fa_url ? { url: v.fa_url, uri: v.fa_uri || null, copy_headers: v.fa_copy || [], tls_insecure: !!v.fa_insecure } : null;
+      for (const k of Object.keys(v)) if (/^(m|ba|fa)_|^upstreams_txt$|^respond_/.test(k)) delete v[k];
+      return api(d.id ? "PUT" : "POST", "/proxy/rules" + (d.id ? "/" + d.id : ""), { ...v, upstreams: ups, respond, file_root: v.file_root || null, access_log: v.access_log || null, match: m, basic_auth, forward_auth });
+    }, true);
   },
+  proxyImport: () => openForm("从 Caddyfile 导入", [
+    { k: "caddyfile", label: "Caddyfile 内容", type: "textarea", tall: 1, hint: "整份粘贴即可，import 的片段（snippet）会展开；import 文件需要把文件内容一起贴进来。{$变量} 不读服务器环境，只用写在里面的默认值。" },
+    { k: "nodes", label: "生效节点（留空 = 全部节点）", type: "list", opt: 1 },
+    { k: "priority", label: "第一条规则的优先级（后面的依次加一）", type: "number", def: 100 },
+  ], {}, async v => {
+    const body = { caddyfile: v.caddyfile || "", nodes: v.nodes || [], priority: v.priority };
+    const pre = await api("POST", "/proxy/rules/caddy_import", body);
+    const lines = (pre.rules || []).map(r => `· ${r.name}`).join("\n") || "（没有可导入的规则）";
+    const warn = [...(pre.problems || []).map(x => "无法保存：" + x), ...(pre.warnings || [])].join("\n");
+    if (!(pre.rules || []).length) throw new Error(warn || "没有可导入的规则");
+    if (!(await confirmBox(`导入 ${pre.rules.length} 条规则？`, lines + (warn ? "\n\n没能完全照搬的地方：\n" + warn : ""), "导入", false))) throw new Error("已取消");
+    await api("POST", "/proxy/rules/caddy_import", { ...body, apply: true });
+  }, true),
   proxyDel: d => del("/proxy/rules/" + d.id, "这条代理规则"),
   zoneAdd: () => openForm("添加域名", [
     { k: "name", label: "域名", hint: "如 example.com" },

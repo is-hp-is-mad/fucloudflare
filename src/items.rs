@@ -1678,6 +1678,170 @@ impl Default for StaticResponse {
     }
 }
 
+/// Further conditions on a request (Caddy's request matchers), besides the
+/// rule's hosts and path. Every condition given must hold; the values of one
+/// condition are alternatives (`methods: ["GET", "HEAD"]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProxyMatch {
+    /// HTTP methods, upper case.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    /// Path patterns with `*` wildcards (`/api/*`, `*.php`, `/u/*/edit`),
+    /// compared case-insensitively with the decoded path, as Caddy's `path`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// A regular expression the decoded path must match; its groups are
+    /// `{re.1}`, `{re.name}` in placeholders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_regex: Option<String>,
+    /// Header name -> accepted values (`*` wildcards). No values: the header
+    /// must be there. A name starting with `!`: the header must be absent.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, Vec<String>>,
+    /// Header name -> a regular expression one of its values must match.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub header_regex: BTreeMap<String, String>,
+    /// Query parameter -> accepted values (`*` wildcards; `*` alone: any value,
+    /// even empty). No values: the parameter must be there.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub query: BTreeMap<String, Vec<String>>,
+    /// Visitor addresses or networks (`203.0.113.0/24`, `2001:db8::/32`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remote_ip: Vec<String>,
+    /// Each of these must NOT match (Caddy's `not`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not: Vec<ProxyMatch>,
+}
+
+impl ProxyMatch {
+    pub fn is_empty(&self) -> bool {
+        *self == ProxyMatch::default()
+    }
+
+    fn validate(&mut self, depth: usize) -> Result<(), StoreError> {
+        if depth > 4 {
+            return invalid("match.not is nested too deeply");
+        }
+        for m in &mut self.methods {
+            *m = m.trim().to_ascii_uppercase();
+            if m.is_empty() || m.len() > 32 || !m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return invalid(format!("match.methods: '{m}' is not a method"));
+            }
+        }
+        self.methods.retain(|m| !m.is_empty());
+        self.methods.dedup();
+        for p in &mut self.paths {
+            *p = p.trim().to_string();
+            if p.is_empty() || p.len() > 512 || p.contains(['?', '#']) || !(p.starts_with('/') || p.starts_with('*')) {
+                return invalid(format!("match.paths: '{p}' must start with '/' or '*' and must not contain '?' or '#'"));
+            }
+        }
+        if let Some(re) = &mut self.path_regex {
+            *re = re.trim().to_string();
+            if re.is_empty() {
+                self.path_regex = None;
+            } else {
+                check_regex("match.path_regex", re)?;
+            }
+        }
+        let mut headers = BTreeMap::new();
+        for (k, v) in std::mem::take(&mut self.headers) {
+            let (bang, name) = match k.trim().strip_prefix('!') {
+                Some(n) => ("!", n.trim().to_ascii_lowercase()),
+                None => ("", k.trim().to_ascii_lowercase()),
+            };
+            if hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+                return invalid(format!("match.headers: '{k}' is not a header name"));
+            }
+            if !bang.is_empty() && !v.is_empty() {
+                return invalid(format!("match.headers: '{k}' means absent and takes no values"));
+            }
+            headers.insert(format!("{bang}{name}"), v);
+        }
+        self.headers = headers;
+        let mut header_regex = BTreeMap::new();
+        for (k, v) in std::mem::take(&mut self.header_regex) {
+            let name = k.trim().to_ascii_lowercase();
+            if hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+                return invalid(format!("match.header_regex: '{k}' is not a header name"));
+            }
+            check_regex("match.header_regex", &v)?;
+            header_regex.insert(name, v);
+        }
+        self.header_regex = header_regex;
+        if self.query.keys().any(|k| k.is_empty() || k.len() > 256) {
+            return invalid("match.query: parameter names are 1-256 characters");
+        }
+        for net in &mut self.remote_ip {
+            *net = net.trim().to_string();
+            if parse_net(net).is_none() {
+                return invalid(format!("match.remote_ip: '{net}' is not an address or network"));
+            }
+        }
+        for inner in &mut self.not {
+            inner.validate(depth + 1)?;
+            if inner.is_empty() {
+                return invalid("match.not: an empty condition would never let anything through");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `203.0.113.7`, `203.0.113.0/24`, `2001:db8::/32`: the network and its prefix length.
+pub fn parse_net(text: &str) -> Option<(std::net::IpAddr, u8)> {
+    let (ip, len) = match text.split_once('/') {
+        Some((ip, len)) => (ip.trim().parse::<std::net::IpAddr>().ok()?, Some(len.trim().parse::<u8>().ok()?)),
+        None => (text.trim().parse::<std::net::IpAddr>().ok()?, None),
+    };
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let len = len.unwrap_or(max);
+    (len <= max).then_some((ip, len))
+}
+
+fn check_regex(what: &str, re: &str) -> Result<(), StoreError> {
+    if re.len() > 1024 {
+        return invalid(format!("{what} is limited to 1024 characters"));
+    }
+    regex::RegexBuilder::new(re)
+        .size_limit(1 << 20)
+        .build()
+        .map(|_| ())
+        .map_err(|e| StoreError::Invalid(format!("{what}: {e}")))
+}
+
+/// Ask for a user name and password (Caddy's `basicauth`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BasicAuth {
+    /// Shown by the browser's prompt (default `restricted`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realm: Option<String>,
+    /// User name -> bcrypt hash (`$2a$`/`$2b$`/`$2y$`, as `fucf hash-password`,
+    /// `caddy hash-password` or `htpasswd -B` print them; Caddy's base64 form
+    /// too). A value that is not a hash is taken as the password and hashed
+    /// when the rule is saved.
+    pub users: BTreeMap<String, String>,
+}
+
+/// Ask another service whether the request may go on (Caddy's `forward_auth`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ForwardAuth {
+    /// The service (`http://`, `https://` or `h2c://`; a path in it is kept).
+    pub url: String,
+    /// Path (and query) asked of it, placeholders allowed (default: the request's own).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    /// Headers of its 2xx answer copied into the request (`Remote-User`, or
+    /// `Remote-User>X-User` to rename); the visitor's own are dropped first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub copy_headers: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tls_insecure: bool,
+}
+
 /// Native reverse-proxy rule (Caddy replacement) + Hysteria 2 masquerade fallback.
 ///
 /// What a matching request gets, in this order: `redirect_url`, `respond`,
@@ -1731,6 +1895,26 @@ pub struct LocalProxyRule {
     pub strip_response_headers: Vec<String>,
     pub set_response_headers: BTreeMap<String, String>,
     pub set_request_headers: BTreeMap<String, String>,
+    /// Request headers removed before forwarding (Caddy's `header_up -Name`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub strip_request_headers: Vec<String>,
+    /// Further conditions on the request (method, headers, query, visitor
+    /// address, path patterns, `not`).
+    #[serde(rename = "match", skip_serializing_if = "ProxyMatch::is_empty")]
+    pub matcher: ProxyMatch,
+    /// With `file_root`: the first of these that exists below it is served
+    /// (Caddy's `try_files`, e.g. `["{path}", "{path}/", "/index.html"]` for a
+    /// single-page app); `=404` (any status) answers with that status.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub try_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basic_auth: Option<BasicAuth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forward_auth: Option<ForwardAuth>,
+    /// Write an access log line per request to `<name>.log` in the node's
+    /// `--proxy-log-dir` (nodes without it write nothing).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_log: Option<String>,
     /// Catch-all fallback rule (used on Hysteria 2 masquerade front or unmatched proxy hosts).
     pub is_fallback: bool,
     /// Lower runs first.
@@ -1768,6 +1952,12 @@ impl Default for LocalProxyRule {
             strip_response_headers: Vec::new(),
             set_response_headers: BTreeMap::new(),
             set_request_headers: BTreeMap::new(),
+            strip_request_headers: Vec::new(),
+            matcher: ProxyMatch::default(),
+            try_files: Vec::new(),
+            basic_auth: None,
+            forward_auth: None,
+            access_log: None,
             is_fallback: false,
             priority: 0,
             enabled: true,
@@ -1824,8 +2014,8 @@ impl LocalProxyRule {
             let t = rp.trim().to_string();
             if t.is_empty() {
                 self.rewrite_path = None;
-            } else if !t.starts_with('/') || t.contains(['?', '#']) {
-                return invalid("rewrite_path must start with '/' and must not contain '?' or '#'");
+            } else if !t.starts_with('/') || t.contains('#') || (self.strip_prefix && t.contains('?')) {
+                return invalid("rewrite_path must start with '/' and must not contain '#' (nor '?' with strip_prefix)");
             } else {
                 *rp = t;
             }
@@ -1894,7 +2084,7 @@ impl LocalProxyRule {
             }
         }
 
-        for list in [&mut self.strip_response_headers] {
+        for list in [&mut self.strip_response_headers, &mut self.strip_request_headers] {
             for h in list.iter_mut() {
                 let name = h.trim().to_ascii_lowercase();
                 if hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
@@ -1917,6 +2107,102 @@ impl LocalProxyRule {
             }
             *map = normalized;
         }
+        self.matcher.validate(0)?;
+        for t in &mut self.try_files {
+            *t = t.trim().to_string();
+            let ok = match t.strip_prefix('=') {
+                Some(code) => code.parse::<u16>().is_ok_and(|c| (100..=599).contains(&c)),
+                None => !t.is_empty() && t.len() <= 512 && (t.starts_with('/') || t.starts_with('{')) && !t.contains('#'),
+            };
+            if !ok {
+                return invalid(format!("try_files: '{t}' is neither a path (starting with '/' or a placeholder) nor '=<status>'"));
+            }
+        }
+        if !self.try_files.is_empty() && self.file_root.is_none() {
+            return invalid("try_files needs a file_root to look in");
+        }
+        if let Some(ba) = &mut self.basic_auth {
+            if let Some(realm) = &mut ba.realm {
+                *realm = realm.trim().to_string();
+                if realm.is_empty() {
+                    ba.realm = None;
+                } else if realm.len() > 128 || realm.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
+                    return invalid("basic_auth.realm: up to 128 characters, no quotes or backslashes");
+                }
+            }
+            if ba.users.is_empty() {
+                return invalid("basic_auth needs at least one user");
+            }
+            let mut users = BTreeMap::new();
+            for (name, secret) in std::mem::take(&mut ba.users) {
+                let name = name.trim().to_string();
+                if name.is_empty() || name.len() > 128 || name.contains(':') || name.chars().any(char::is_control) {
+                    return invalid(format!("basic_auth: '{name}' is not a user name (1-128 characters, no ':')"));
+                }
+                users.insert(name, normalize_password_hash(&secret)?);
+            }
+            ba.users = users;
+        }
+        if let Some(fa) = &mut self.forward_auth {
+            fa.url = fa.url.trim().to_string();
+            let uri: hyper::Uri = fa.url.parse().map_err(|e| StoreError::Invalid(format!("forward_auth.url '{}': {e}", fa.url)))?;
+            if !matches!(uri.scheme_str().map(str::to_ascii_lowercase).as_deref(), Some("http" | "https" | "h2c")) || uri.authority().is_none() {
+                return invalid("forward_auth.url must be an http://, https:// or h2c:// URL with a host");
+            }
+            if let Some(u) = &mut fa.uri {
+                *u = u.trim().to_string();
+                if u.is_empty() {
+                    fa.uri = None;
+                } else if !(u.starts_with('/') || u.starts_with('{')) || u.contains('#') {
+                    return invalid("forward_auth.uri must start with '/' (or a placeholder) and must not contain '#'");
+                }
+            }
+            for h in &mut fa.copy_headers {
+                *h = h.trim().to_string();
+                let (from, to) = h.split_once('>').unwrap_or((h.as_str(), h.as_str()));
+                for name in [from.trim(), to.trim()] {
+                    if hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+                        return invalid(format!("forward_auth.copy_headers: '{h}' is not a header name (or From>To)"));
+                    }
+                }
+            }
+        }
+        if let Some(name) = &mut self.access_log {
+            *name = name.trim().trim_end_matches(".log").to_string();
+            if name.is_empty() {
+                self.access_log = None;
+            } else if name.len() > 64 || name.starts_with('.') || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+                return invalid("access_log is a file name (letters, digits, '.', '-', '_'), written in the node's --proxy-log-dir");
+            }
+        }
         Ok(())
     }
+}
+
+/// A password hash as kept in `basic_auth.users`: bcrypt as given, Caddy's
+/// base64-wrapped bcrypt unwrapped, anything else taken as the password itself.
+fn normalize_password_hash(secret: &str) -> Result<String, StoreError> {
+    use base64::Engine;
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return invalid("basic_auth: a user needs a password (or its bcrypt hash)");
+    }
+    let unwrapped = base64::engine::general_purpose::STANDARD
+        .decode(secret)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .filter(|s| s.starts_with("$2"));
+    let candidate = unwrapped.as_deref().unwrap_or(secret);
+    if candidate.starts_with("$2") {
+        if crate::bcrypt::is_hash(candidate) {
+            return Ok(candidate.to_string());
+        }
+        return invalid(format!(
+            "basic_auth: '{}…' is not a bcrypt hash this edge checks ($2a$/$2b$/$2y$, cost {}-{})",
+            &candidate[..candidate.len().min(7)],
+            crate::bcrypt::MIN_COST,
+            crate::bcrypt::MAX_COST
+        ));
+    }
+    crate::bcrypt::hash(secret.as_bytes(), 10).map_err(StoreError::Invalid)
 }

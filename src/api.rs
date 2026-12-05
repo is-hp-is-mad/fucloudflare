@@ -176,6 +176,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/steering/measured", get(measured_steering))
         .route("/steering/{rule_id}", axum::routing::put(update_steering).patch(update_steering).delete(delete_steering))
         .route("/proxy/rules", get(list_proxy_rules).post(create_proxy_rule))
+        .route("/proxy/rules/caddy_import", post(caddy_import))
         .route(
             "/proxy/rules/{rule_id}",
             get(get_proxy_rule)
@@ -5696,6 +5697,53 @@ async fn create_proxy_rule(State(st): St, bytes: Bytes) -> ApiResult {
     ok(serde_json::to_value(rule).unwrap_or_default())
 }
 
+/// A Caddyfile as proxy rules: `{caddyfile, nodes?, priority?, apply?}`.
+/// Without `apply` only shows what it would make (and what it cannot carry
+/// over); with it, saves them all, or none when one is refused. Neither
+/// files (`import <file>`) nor this server's environment (`{$VAR}`) are read.
+async fn caddy_import(State(st): St, bytes: Bytes) -> ApiResult {
+    #[derive(Deserialize)]
+    struct Req {
+        caddyfile: String,
+        #[serde(default)]
+        nodes: Vec<String>,
+        #[serde(default)]
+        priority: Option<i32>,
+        #[serde(default)]
+        apply: bool,
+    }
+    let req: Req = body(&bytes)?;
+    if req.caddyfile.len() > 1 << 20 {
+        return Err(bad("the Caddyfile is larger than 1 MB"));
+    }
+    let opts = crate::caddyimport::Options { nodes: req.nodes, priority: req.priority.unwrap_or(100), base_dir: None, env: false };
+    let out = crate::caddyimport::import(&req.caddyfile, &opts).map_err(|e| bad(format!("Caddyfile: {e}")))?;
+    let mut problems = Vec::new();
+    for r in &out.rules {
+        match serde_json::from_value::<crate::items::LocalProxyRule>(r.clone()) {
+            Ok(mut rule) => {
+                if let Err(e) = rule.validate() {
+                    problems.push(format!("{}: {}", rule.name, ApiError::from(e).2));
+                }
+            }
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
+    let mut saved = Vec::new();
+    if req.apply {
+        if !problems.is_empty() {
+            return Err(bad(format!("nothing saved: {}", problems.join("; "))));
+        }
+        for r in &out.rules {
+            saved.push(st.store.save_proxy_rule_async(None, r.clone()).await?);
+        }
+        if let Some(sync) = &st.sync {
+            sync.wake_push();
+        }
+    }
+    ok(json!({ "rules": out.rules, "warnings": out.warnings, "problems": problems, "saved": saved }))
+}
+
 async fn update_proxy_rule(State(st): St, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
     let rule = st.store.save_proxy_rule_async(Some(&id), body(&bytes)?).await?;
     if let Some(sync) = &st.sync {
@@ -6676,6 +6724,23 @@ pub(crate) mod tests {
         let delta2 = st_a.store.export_since_async(delta.to_rev, Some(&delta.epoch)).await.unwrap();
         assert!(st_b.store.merge_delta_async(&delta2).await.unwrap());
         assert!(st_b.store.list_proxy_rules().is_empty());
+
+        // a Caddyfile: shown first, then saved
+        let caddy = "a.example.com {\n  reverse_proxy /api/* 127.0.0.1:9000\n  respond \"ok {$HOME}\"\n  php_fastcgi x:9000\n}\n";
+        let req = |apply: bool| serde_json::to_vec(&json!({"caddyfile": caddy, "priority": 10, "apply": apply})).unwrap();
+        let (sc, b) = call(&mut app_a, "POST", "/client/v4/proxy/rules/caddy_import", req(false)).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["result"]["rules"].as_array().unwrap().len(), 2);
+        assert_eq!(v["result"]["rules"][0]["respond"]["body"], "ok ", "the server's environment is never read");
+        assert!(v["result"]["warnings"].to_string().contains("php_fastcgi"));
+        assert!(st_a.store.list_proxy_rules().is_empty());
+        let (sc, b) = call(&mut app_a, "POST", "/client/v4/proxy/rules/caddy_import", req(true)).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let mut saved = st_a.store.list_proxy_rules();
+        saved.sort_by_key(|r| r.priority);
+        assert_eq!(saved.iter().map(|r| r.priority).collect::<Vec<_>>(), vec![10, 11]);
+        assert_eq!(saved[1].path_prefix, "/api/");
 
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);

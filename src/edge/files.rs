@@ -117,6 +117,51 @@ pub fn relative_path(request_path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// What `try_files` settled on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Tried {
+    /// Serve this path instead (a file, or a directory when it ends in `/`).
+    Path(String),
+    /// Answer with this status (`=404`).
+    Status(u16),
+    /// Nothing there: serve the request as it is.
+    Nothing,
+}
+
+/// Caddy's `try_files`: the first candidate (a path below `root`, already
+/// with its placeholders filled in) that exists, or a `=status`.
+pub async fn try_files(root: &str, candidates: &[String]) -> Tried {
+    let Ok(root) = tokio::fs::canonicalize(root).await else { return Tried::Nothing };
+    if !allowed(&root) {
+        return Tried::Nothing;
+    }
+    for c in candidates {
+        if let Some(code) = c.strip_prefix('=') {
+            match code.trim().parse::<u16>() {
+                Ok(n) if (100..=599).contains(&n) => return Tried::Status(n),
+                _ => continue,
+            }
+        }
+        let p = c.split('?').next().unwrap_or("");
+        let p = if p.starts_with('/') { p.to_string() } else { format!("/{p}") };
+        let Some(rel) = relative_path(&p) else { continue };
+        let Ok(found) = tokio::fs::canonicalize(root.join(&rel)).await else { continue };
+        if !found.starts_with(&root) {
+            continue;
+        }
+        let Ok(m) = tokio::fs::metadata(&found).await else { continue };
+        if (p.ends_with('/') && m.is_dir()) || (!p.ends_with('/') && m.is_file()) {
+            return Tried::Path(p);
+        }
+    }
+    Tried::Nothing
+}
+
+/// A bare answer with this status.
+pub fn status_only(code: u16) -> Response<Body> {
+    status(StatusCode::from_u16(code).unwrap_or(StatusCode::NOT_FOUND))
+}
+
 /// `bytes=a-b`, `bytes=a-`, `bytes=-n` against a file of `len` bytes: the
 /// inclusive range to send, `Err` when it cannot be satisfied, `Ok(None)`
 /// when the header is absent or not understood (send the whole file).

@@ -4066,9 +4066,16 @@ POST   /proxy/rules                       {"name", "nodes", "listen_port", "host
                                            "strip_prefix", "redirect_url", "redirect_status", "upstreams": [{"url", "weight",
                                            "tls_insecure"}], "respond": {"status", "body", "content_type"}, "file_root",
                                            "index_files", "auto_https", "https_redirect", "preserve_host",
-                                           "set_request_headers", "set_response_headers", "strip_response_headers",
-                                           "is_fallback", "priority"}
+                                           "set_request_headers", "strip_request_headers", "set_response_headers",
+                                           "strip_response_headers", "is_fallback", "priority",
+                                           "match": {"methods", "paths", "path_regex", "headers", "header_regex", "query",
+                                           "remote_ip", "not": [match, ...]}, "try_files",
+                                           "basic_auth": {"users": {"name": "bcrypt hash"}, "realm"},
+                                           "forward_auth": {"url", "uri", "copy_headers", "tls_insecure"}, "access_log"}
 GET    /proxy/rules/{id}  PUT  PATCH  DELETE
+POST   /proxy/rules/caddy_import          {"caddyfile", "nodes", "priority", "apply"}: a Caddyfile as rules; answers
+                                           {"rules", "warnings", "problems", "saved"}; with "apply": true saves them all
+                                           (none when one is refused). Administrators
 GET    /releases                          the binary each node runs, and the roll-out
 PUT    /releases/{sha256}?signature=      the body is the signed binary: start rolling it out. A node that has
                                           passed the trial of a release signed with a time (signature=2.<secs>.<sig>)
@@ -4084,6 +4091,25 @@ POST   /fleet/updates/check               look at GitHub now (on the coordinator
 POST   /fleet/updates/retry               {"sha256"}: roll out again a release whose roll-out failed
 GET    /backup                            see "Backups"
 ```
+
+Proxy rules, what Caddy's directives became. `match` adds conditions to `hosts`, `listen_port` and
+the path: every field given must hold (`methods` any of; `paths` globs, any of; `path_regex` whose
+groups are `{re.N}`; `headers` name to values with `*` wildcards, a name written `!name` must be
+absent; `header_regex` name to pattern; `query` name to values, `*` for any; `remote_ip` addresses
+or networks; `not` a list of further `match`es none of which may hold). A rule with conditions comes
+before one without at the same priority and path. Values of `set_request_headers`,
+`set_response_headers`, `rewrite_path`, `redirect_url`, `respond.body` and `forward_auth.uri` take
+placeholders: `{host}`, `{hostport}`, `{scheme}`, `{method}`, `{uri}`, `{path}`, `{query}`, `{dir}`,
+`{file}`, `{orig_uri}`, `{remote_host}`, `{header.Name}`, `{query.name}`, `{cookie.name}`, `{re.N}`,
+`{upstream_hostport}`, `{http.auth.user.id}`, `{uuid}`, `{time.now.unix}` and Caddy's long names
+(`{http.request.uri.path}` and so on); an unknown one is left as written. `try_files` (with
+`file_root`) serves the first candidate that exists (`{path}`, `{path}/`, `/index.html`; `=404`
+answers that status). `basic_auth.users` holds bcrypt hashes (`fucf hash-password`; Caddy's, also
+in their base64 form; a plain password is hashed when saved). `forward_auth` asks `url` with a GET
+for `uri` (default the original URI) and the visitor's headers plus `X-Forwarded-Method/Uri/Host/
+Proto/For`: a 2xx lets the request on with the `copy_headers` (`Remote-User`, or `From>To`) taken
+from its answer, anything else is what the visitor gets. `access_log` names the file under the
+node's `--proxy-log-dir` that gets a JSON line per request (nothing without that flag).
 
 Rolling updates from GitHub releases. One node, the coordinator, looks at the repository's releases
 every `check_minutes` (15) and takes the newest of the channel (`stable` leaves out pre-releases,
