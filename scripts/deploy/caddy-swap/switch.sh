@@ -92,6 +92,12 @@ kept = []
 for r in rules:
     if not r.get("hosts"):
         r["hosts"] = hosts
+    # Caddy's port ("caddy :8443"): HAProxy sends these names to fucf's own HTTPS listener instead
+    r.pop("listen_port", None)
+    # a site that hides its server hides fucf's stamps too (Caddy never sent them)
+    strip = r.get("strip_response_headers", [])
+    if any(h.lower() == "server" for h in strip):
+        r["strip_response_headers"] = strip + [h for h in ("fucf-ray", "x-cache", "fcf-cache-status") if h not in [x.lower() for x in strip]]
     r["name"] = "caddy-swap " + r.get("name", "")
     # HAProxy only sends HOSTS to Caddy: a site for any other name is never reached
     # through it, and a rule for that name would take it over from fucf's own setup
