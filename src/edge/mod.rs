@@ -3446,7 +3446,8 @@ async fn serve_conn_with_timeout<IO>(
 
 /// Consume a PROXY protocol v1 line (`PROXY TCP4 src dst sport dport\r\n`)
 /// and return the client address it carries.
-async fn read_proxy_header(stream: &mut tokio::net::TcpStream) -> Option<SocketAddr> {
+/// The visitor a PROXY v1 header names, and the address they connected to.
+async fn read_proxy_header(stream: &mut tokio::net::TcpStream) -> Option<(SocketAddr, Option<SocketAddr>)> {
     use tokio::io::AsyncReadExt;
     let mut buf = [0u8; 108];
     let line_len = loop {
@@ -3469,8 +3470,11 @@ async fn read_proxy_header(stream: &mut tokio::net::TcpStream) -> Option<SocketA
         return None;
     }
     let source: IpAddr = fields.next()?.parse().ok()?;
-    let _destination = fields.next()?;
-    Some(SocketAddr::new(source, fields.next()?.parse().ok()?))
+    let destination: Option<IpAddr> = fields.next()?.parse().ok();
+    let source_port: u16 = fields.next()?.parse().ok()?;
+    let destination_port: Option<u16> = fields.next().and_then(|p| p.parse().ok());
+    let local = destination.zip(destination_port).map(|(ip, port)| SocketAddr::new(ip, port));
+    Some((SocketAddr::new(source, source_port), local))
 }
 
 /// Accept loop for plain HTTP (`tls` = None) or HTTPS. With `proxy_protocol`
@@ -3551,9 +3555,14 @@ async fn serve_with_options(
         let (edge, acceptor, linfo) = (edge.clone(), acceptor.clone(), listener_info.clone());
         tokio::spawn(async move {
             let _permit = permit;
+            // the address the visitor connected to (what a PROXY header says it was)
+            let mut local = stream.local_addr().ok();
             if proxy_protocol {
                 match tokio::time::timeout(Duration::from_secs(5), read_proxy_header(&mut stream)).await {
-                    Ok(Some(client)) => peer = client,
+                    Ok(Some((client, dest))) => {
+                        peer = client;
+                        local = dest.or(local);
+                    }
                     _ => return,
                 }
                 if !ddos::admit_tcp(peer.ip()) {
@@ -3577,13 +3586,23 @@ async fn serve_with_options(
                         return;
                     }
                     let sni = start.client_hello().server_name().map(str::to_ascii_lowercase);
+                    let sni_absent = sni.is_none();
                     if let (Some(res), Some(name)) = (resolver.as_ref(), sni.as_deref()) {
                         res.warm_sni(name).await;
                     }
                     let http2 = sni
                         .and_then(|name| edge.store.snapshot().host_zone(&name).map(|z| z.zone.settings.http2))
                         .unwrap_or(true);
-                    let config = if http2 { both } else { h1_only };
+                    let mut config = if http2 { both } else { h1_only };
+                    // no server name (a visitor that came by address): the certificate for the
+                    // address it connected to, when there is one (an IPv4 and an IPv6 one, say);
+                    // else the --tls-default-sni name as before
+                    let relay = start.client_hello().alpn().is_some_and(|mut offered| offered.any(|p| p == tls::RELAY_ALPN));
+                    if sni_absent && !relay {
+                        if let Some(cert) = local.and_then(|l| tls::local_ip_cert(&edge.store, l)) {
+                            config = tls::with_cert(&config, cert);
+                        }
+                    }
                     // from here the handshake waits for the visitor once: one round trip
                     let asked = std::time::Instant::now();
                     if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), start.into_stream(config)).await {

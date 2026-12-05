@@ -4263,3 +4263,70 @@ mod withheld;
 mod fuzz;
 /// WebSockets over HTTP/1.1, HTTP/2 and HTTP/3 (crate::edge::websocket).
 mod websocket;
+
+/// A TLS client that names no server gets the certificate of the address it
+/// connected to (an IPv4 and an IPv6 one on the same node), also through a
+/// PROXY header that names that address; with none, the default as before.
+#[tokio::test]
+async fn no_sni_gets_the_certificate_of_the_local_address() {
+    let store = Arc::new(temp_store());
+    let edge = Arc::new(Edge::new(store.clone(), Arc::new(Cache::new(1 << 20)), Arc::new(crate::edge::waf::Waf::new()), vec![]).unwrap());
+    let make = |name: &str| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap().self_signed(&key).unwrap();
+        tls::parse_cert(&cert.pem(), &key.serialize_pem()).unwrap()
+    };
+    let config = tls::server_config(store.clone()).unwrap();
+    let v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let v4_addr = v4.local_addr().unwrap();
+    let v4_cert = make("127.0.0.1");
+    let v6 = TcpListener::bind("[::1]:0").await.ok();
+    let v6_addr = v6.as_ref().map(|l| l.local_addr().unwrap());
+    let v6_cert = make("::1");
+    // behind a PROXY header: what it says the visitor connected to counts
+    let behind = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let behind_addr = behind.local_addr().unwrap();
+    let named: SocketAddr = "198.51.100.4:443".parse().unwrap();
+    let named_cert = make("198.51.100.4");
+    {
+        let mut m = tls::TEST_IP_CERTS.lock().unwrap();
+        let m = m.get_or_insert_with(std::collections::HashMap::new);
+        m.insert(v4_addr, v4_cert.clone());
+        if let Some(a) = v6_addr {
+            m.insert(a, v6_cert.clone());
+        }
+        m.insert(named, named_cert.clone());
+    }
+    tokio::spawn(serve(v4, edge.clone(), Some(config.clone()), false));
+    if let Some(l) = v6 {
+        tokio::spawn(serve(l, edge.clone(), Some(config.clone()), false));
+    }
+    tokio::spawn(serve(behind, edge.clone(), Some(config.clone()), true));
+    let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain_addr = plain.local_addr().unwrap();
+    tokio::spawn(serve(plain, edge.clone(), Some(config.clone()), false));
+
+    let leaf = |addr: SocketAddr, proxy: Option<String>, name: Option<&'static str>| async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        if let Some(line) = proxy {
+            s.write_all(line.as_bytes()).await.unwrap();
+        }
+        let server = match name {
+            Some(n) => rustls::pki_types::ServerName::try_from(n).unwrap(),
+            // an address: rustls sends no server name for it
+            None => rustls::pki_types::ServerName::IpAddress(addr.ip().into()),
+        };
+        let tls = tokio_rustls::TlsConnector::from(tls::client_config(false).unwrap()).connect(server, s).await.unwrap();
+        tls.get_ref().1.peer_certificates().unwrap()[0].as_ref().to_vec()
+    };
+    assert_eq!(leaf(v4_addr, None, None).await, v4_cert.cert[0].as_ref());
+    if let Some(a) = v6_addr {
+        assert_eq!(leaf(a, None, None).await, v6_cert.cert[0].as_ref());
+    }
+    let header = format!("PROXY TCP4 203.0.113.9 198.51.100.4 50000 443\r\n");
+    assert_eq!(leaf(behind_addr, Some(header), None).await, named_cert.cert[0].as_ref());
+    // a server name, or an address with no certificate: what it was before
+    assert_ne!(leaf(v4_addr, None, Some("other.example")).await, v4_cert.cert[0].as_ref());
+    let before = leaf(plain_addr, None, None).await;
+    assert_ne!(before, v4_cert.cert[0].as_ref());
+}
