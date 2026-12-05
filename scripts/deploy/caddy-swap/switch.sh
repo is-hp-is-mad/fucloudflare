@@ -7,7 +7,7 @@
 #   switch.sh try        create the rules for a moment and ask fucf directly (HAProxy, Caddy untouched)
 #   switch.sh rollback   undo the latest apply (or: bash /root/caddy-swap-<time>/rollback.sh)
 #
-# Settings (environment):
+# Settings (environment, or the flags --caddy-addr --hosts --certs --paths --base):
 #   CADDY_ADDR   where HAProxy sends Caddy's traffic now, e.g. 127.0.0.1:8443
 #   HOSTS        the names Caddy's site answers, comma separated; set on rules
 #                that name no host of their own (a ":8443 { }" site)
@@ -15,15 +15,30 @@
 #                fucf with cert-sync.sh, which follows renewals)
 #   Left out, the three are read from a one-site Caddyfile: ":PORT" + "bind",
 #   "tls CERT KEY" (CERTS: its directory, HOSTS: the names the certificate covers).
+#   PATHS        more paths to ask Caddy and fucf for, on every name, before HAProxy
+#                moves (comma separated; "/" and a probe path always are)
 #   CADDYFILE    default /etc/caddy/Caddyfile
-#   BASE         where cert-sync.sh is fetched from (default: this branch on GitHub)
+#   BASE         where cert-sync.sh is fetched from (default: master on GitHub)
 #
 # What it never does: uninstall Caddy, delete its configuration, touch other
 # services, reboot. Caddy is only stopped and disabled.
 set -euo pipefail
-CMD=${1:-check}
+CMD=${1:-check}; [ $# -gt 0 ] && shift
+# flags, for consoles that refuse a command starting with VAR=value
+while [ $# -gt 0 ]; do
+    case $1 in
+        --caddy-addr) CADDY_ADDR=$2 ;;
+        --hosts) HOSTS=$2 ;;
+        --certs) CERTS=$2 ;;
+        --paths) PATHS=$2 ;;
+        --base) BASE=$2 ;;
+        --caddyfile) CADDYFILE=$2 ;;
+        *) echo "ERROR: unknown flag $1" >&2; exit 1 ;;
+    esac
+    shift 2
+done
 CADDYFILE=${CADDYFILE:-/etc/caddy/Caddyfile}
-BASE=${BASE:-https://raw.githubusercontent.com/is-hp-is-mad/fucloudflare/claude/project-thread-bu30bm/scripts/deploy}
+BASE=${BASE:-https://raw.githubusercontent.com/is-hp-is-mad/fucloudflare/master/scripts/deploy}
 ENV=/etc/fucf/fucf.env
 HAP=/etc/haproxy/haproxy.cfg
 CERTDIR=/etc/fucf/certs
@@ -90,6 +105,14 @@ if ! "$EXE" caddy-import "$TMP/t.caddy" 2>/dev/null | grep -q '"mask_upstream_er
     msg="this fucf build cannot strip its own Server/fucf-ray/x-cache headers or mask dead upstreams yet: upgrade first"
     [ "$CMD" = check ] && echo "NOTE: $msg" || die "$msg"
 fi
+# ... and match what the Caddyfile matches (expression, vars, header_regexp)?
+if grep -qE '^\s*@\S+\s+(expression|vars|vars_regexp)\s|^\s*vars\s' "$CADDYFILE" 2>/dev/null; then
+    printf ':1 {\n @m expression {http.request.tls.server_name} == "a.example"\n reverse_proxy @m 127.0.0.1:9\n}\n' > "$TMP/e.caddy"
+    if ! "$EXE" caddy-import "$TMP/e.caddy" 2>/dev/null | grep -q '"expression"'; then
+        msg="this fucf build has no expression/vars matching, which this Caddyfile uses: upgrade first"
+        [ "$CMD" = check ] && echo "NOTE: $msg" || die "$msg"
+    fi
+fi
 
 # 2. the rules, for this node, with the site's host names
 "$EXE" caddy-import "$CADDYFILE" --node "$NODE" > "$TMP/rules.json" 2> "$TMP/warn.txt" || { cat "$TMP/warn.txt"; die "caddy-import failed"; }
@@ -128,6 +151,28 @@ echo "caddy-import warnings:"; sed 's/^/  /' "$TMP/warn.txt"
 grep -E "^\s*server\s.*\s${CADDY_ADDR//./\\.}(\s|$)" "$HAP" >/dev/null || die "no HAProxy server line sends to $CADDY_ADDR"
 echo "HAProxy lines that would point to fucf ($HTTPS):"; grep -nE "\s${CADDY_ADDR//./\\.}(\s|$)" "$HAP" | sed 's/^/  /'
 [ "$CMD" = check ] && { echo "check only: nothing changed"; exit 0; }
+# every name, "/" and the probe and PATHS: Caddy and fucf must answer alike (no certificate
+# check: Caddy may hand one certificate to names it does not cover, behind Cloudflare)
+compare_names() {
+    local h p c f bad=0 pp=()
+    [ "$(envval FUCF_PROXY_PROTOCOL)" = true ] && pp=(--haproxy-protocol)
+    IFS=, read -ra NAMES <<< "$HOSTS"; IFS=, read -ra EXTRA <<< "${PATHS:-}"
+    for h in "${NAMES[@]}"; do
+        for p in / "$PROBE" "${EXTRA[@]}"; do
+            [ -n "$p" ] || continue
+            c=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$h:${CADDY_ADDR##*:}:127.0.0.1" "https://$h:${CADDY_ADDR##*:}$p" 2>/dev/null) || c=000
+            f=$(curl -sk -o /dev/null -D "$TMP/hf" -w '%{http_code}' --max-time 10 "${pp[@]}" --resolve "$h:${HTTPS##*:}:127.0.0.1" "https://$h:${HTTPS##*:}$p" 2>/dev/null) || f=000
+            if grep -qiE '^(server: fucf|fucf-ray|x-cache|fcf-cache-status):' "$TMP/hf" 2>/dev/null; then
+                echo "  $h$p: caddy $c, fucf $f  <- fucf's own headers are showing"; bad=1
+            elif [ "$c" != "$f" ]; then
+                echo "  $h$p: caddy $c, fucf $f  <- differs"; bad=1
+            else
+                echo "  $h$p: caddy $c, fucf $f"
+            fi
+        done
+    done
+    return $bad
+}
 if [ "$CMD" = try ]; then
     # the rules for a moment, asked straight at fucf (no certificate check), then gone again:
     # HAProxy, Caddy and fucf.env stay as they are
@@ -155,6 +200,8 @@ for r in json.load(sys.stdin)["result"]:
         curl -sk $v -D - -o "$TMP/b" --max-time 10 "${PPARG[@]}" --resolve "$FIRST_HOST:${HTTPS##*:}:127.0.0.1" "https://$FIRST_HOST:${HTTPS##*:}$PROBE" | tr -d '\r'
         { grep -oE '<h1[^>]*>[^<]*|<p[^>]*>[^<]{0,120}' "$TMP/b" || head -c 120 "$TMP/b"; } | head -4; echo
     done
+    echo "== every name, Caddy vs fucf"
+    compare_names || echo "DIFFERENT: apply would stop here and roll back"
     for n in any local; do
         echo "== caddy-swap-$n.invalid: $(curl -sk --max-time 10 "${PPARG[@]}" --resolve "caddy-swap-$n.invalid:${HTTPS##*:}:127.0.0.1" "https://caddy-swap-$n.invalid:${HTTPS##*:}/" | head -c 200)"
     done
@@ -232,6 +279,7 @@ F0=$(probe "fucf direct " "${HTTPS##*:}" "${PPARG[@]}")
 [ "$F0" = leak ] && fail "fucf direct: its own headers are showing"
 [ "$F0" = 000 ] && fail "fucf does not answer $FIRST_HOST with a valid certificate"
 [ "$C0" = 000 ] || [ "$C0" = "$F0" ] || fail "fucf answers $F0 where Caddy answers $C0"
+compare_names || fail "fucf and Caddy answer differently"
 
 # 6. HAProxy: Caddy's server lines to fucf
 SP=""; [ "$PP" = true ] && SP=" send-proxy"
