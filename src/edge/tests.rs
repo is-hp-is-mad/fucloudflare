@@ -1095,6 +1095,48 @@ async fn a_workers_fetch_to_another_workers_host_runs_that_worker() {
 }
 
 #[tokio::test]
+async fn a_worker_checks_a_widget_token_at_its_own_hosts_siteverify() {
+    let env = setup().await;
+    let (secret, kept) = widget::new_secret().unwrap();
+    let w = env.store.save_challenge_widget_async(None, json!({ "name": "lab", "domains": ["example.com"] }), Some(kept)).await.unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let token = |nonce: &str| {
+        widget::Token { sitekey: w.id.clone(), host: "example.com".into(), ip: "198.51.100.7".parse().unwrap(), issued: now, nonce: nonce.into() }.seal(&env.edge.waf)
+    };
+    // the site's backend is a Worker on the site's own host: its siteverify never reaches the origin
+    let script = format!(
+        r#"export default {{
+             async fetch(request) {{
+               const u = new URL(request.url);
+               const r = await fetch("https://example.com/cdn-cgi/challenge-platform/siteverify", {{
+                 method: u.searchParams.get("m") || "POST",
+                 headers: {{ "content-type": "application/json" }},
+                 body: u.searchParams.get("m") ? undefined : JSON.stringify({{ secret: u.searchParams.get("s") || "{secret}", response: u.searchParams.get("t") }})
+               }});
+               return new Response(r.status + " " + await r.text());
+             }}
+           }}"#
+    );
+    deploy(&env, "lab", "example.com/lab/*", &script);
+    let ask = |query: String| {
+        let env = &env;
+        async move { get(env, "example.com", &format!("/lab/verify?{query}")).await.body }
+    };
+    let good = token("n1");
+    let r = ask(format!("t={good}")).await;
+    assert!(r.starts_with("200 ") && r.contains(r#""success":true"#) && r.contains(r#""hostname":"example.com""#) && !r.contains("origin="), "{r}");
+    // once only, and the secret must be the widget's
+    assert!(ask(format!("t={good}")).await.contains("timeout-or-duplicate"));
+    assert!(ask(format!("t={}&s=0x4AAAAAAAnotthesecret", token("n2"))).await.contains("invalid-input-secret"));
+    assert!(ask("t=forged".into()).await.contains("invalid-input-response"));
+    assert!(ask("m=GET".into()).await.starts_with("405 "));
+    // a host this node does not serve is not answered for: the request goes where it went before
+    let elsewhere = "export default { async fetch() { try { const r = await fetch(\"http://127.0.0.1:9/cdn-cgi/challenge-platform/siteverify\", { method: \"POST\", body: \"{}\" }); return new Response(\"got \" + r.status); } catch (e) { return new Response(\"left: \" + e.message); } } }";
+    deploy(&env, "elsewhere", "example.com/elsewhere/*", elsewhere);
+    assert!(get(&env, "example.com", "/elsewhere/x").await.body.starts_with("left: "));
+}
+
+#[tokio::test]
 async fn a_visitor_cannot_run_a_workers_scheduled_handler() {
     let env = setup().await;
     // its scheduled handler would reach the origin, then fail with what only the owner may read

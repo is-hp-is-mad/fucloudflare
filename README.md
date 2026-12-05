@@ -1358,6 +1358,8 @@ WantedBy=multi-user.target
   给了 `remoteip` 就必须和拿令牌时的地址一致，比 Turnstile 严。错误码同 Turnstile：`missing-input-secret`、`invalid-input-secret`、
   `missing-input-response`、`invalid-input-response`、`timeout-or-duplicate`、`bad-request`、`internal-error`。
 - siteverify 只走 HTTPS（本机回环除外），开了代理的主机名和面板域名上都能用；密钥不对时什么也不说，连 sitekey 存不存在都不说。
+- 后端是本机群的 Worker 时，直接 `fetch("https://<站点自己的主机名>/cdn-cgi/challenge-platform/siteverify", …)`：节点在本机就地回答，
+  不经源站也不出节点（Worker 对自己区域的子请求平常会去源站，`/cdn-cgi/` 又不归 Worker 管，所以单独处理）。
 - 令牌不能当区域验证的通行 Cookie 用，反过来也不行。改组件要管理员；API 令牌要 Turnstile Sites Read / Write。
 
 ## 安全级别、IP 纯净度与页面内人机验证

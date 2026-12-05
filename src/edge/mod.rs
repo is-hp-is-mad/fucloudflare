@@ -2200,6 +2200,12 @@ impl Edge {
             ..Default::default()
         };
 
+        // a Worker checking a widget token: answered here, see `widget::for_worker`
+        if info.path == widget::SITEVERIFY_PATH {
+            if let Some(answer) = widget::for_worker(self, &host, &info.method, &headers, &body) {
+                return Ok(answer);
+            }
+        }
         let zone = snap.edge_zone(&host);
         let worker = zone.and_then(|zone| Self::worker_of_subrequest(snap, zone, &info, &caller));
         let resp = match zone {

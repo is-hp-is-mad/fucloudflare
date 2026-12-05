@@ -905,6 +905,43 @@ async fn siteverify(edge: Arc<Edge>, ip: IpAddr, ssl: bool, req: Request<Body>, 
     answer(StatusCode::OK, v.json())
 }
 
+/// A Worker's `fetch()` of [`SITEVERIFY_PATH`] on `host`, answered by this
+/// node itself, as the same request from outside would be. A Worker is a
+/// site's backend, and a subrequest to its own zone's host goes to the
+/// origin (`/cdn-cgi/` is never a Worker's), where no siteverify is: without
+/// this, a site whose backend is a Worker of the fleet could not check its
+/// tokens. Nothing leaves the node, so `http://` is as good as `https://`.
+/// `None`: `host` is not one siteverify is answered on, and the request goes
+/// where it would have gone.
+#[allow(clippy::type_complexity)]
+pub fn for_worker(edge: &Edge, host: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Option<(u16, Vec<(String, String)>, bytes::Bytes)> {
+    if !verify_host(edge, host) {
+        return None;
+    }
+    let reply = |status: StatusCode, v: Value| {
+        let headers = vec![("content-type".to_string(), "application/json".to_string()), ("cache-control".to_string(), "no-store".to_string())];
+        Some((status.as_u16(), headers, bytes::Bytes::from(v.to_string())))
+    };
+    let failed = |status: StatusCode| reply(status, Verdict::fail(vec!["bad-request"], None).json());
+    if !method.eq_ignore_ascii_case("POST") {
+        return failed(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    if body.len() > MAX_SITEVERIFY {
+        return failed(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let media = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.split(';').next().unwrap_or_default().trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let Some(input) = parse_verify(&media, body) else { return failed(StatusCode::BAD_REQUEST) };
+    let v = check(&edge.store, &edge.waf, used_tokens(), &input, unix_now());
+    if let Some(sitekey) = &v.sitekey {
+        tracing::info!(%sitekey, success = v.success, errors = ?v.errors, "widget siteverify from a Worker");
+    }
+    reply(StatusCode::OK, v.json())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
