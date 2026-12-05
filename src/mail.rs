@@ -773,8 +773,10 @@ impl Mail {
     }
 
     /// Pass a message on along its routes. The SMTP reply for the sender.
-    async fn hand_on(&self, sender: &str, routes: &[(String, Route)], data: &[u8]) -> String {
-        let digest = crate::release::sha256_hex(data);
+    /// `digest` names the message as the sender sent it (without the trace
+    /// line we put on top, whose time changes from one attempt to the next),
+    /// so a retry is known as the same message.
+    async fn hand_on(&self, sender: &str, routes: &[(String, Route)], data: &[u8], digest: &str) -> String {
         // (envelope sender, destination domain, zone that signs) -> destinations, each with the address it was sent to
         let mut batches: Vec<(String, String, Vec<String>, String, Option<String>)> = Vec::new();
         let (mut delivered, mut temporary, mut permanent) = (0, None, None);
@@ -1049,7 +1051,7 @@ impl Mail {
                             )
                             .into_bytes();
                             message.extend_from_slice(&body);
-                            self.hand_on(&from, &taken, &message).await
+                            self.hand_on(&from, &taken, &message, &crate::release::sha256_hex(&body)).await
                         }
                     }
                 }
@@ -1453,6 +1455,10 @@ pub(crate) mod tests {
         // (two.example refused the whole transaction because of full@; one.example got its copy)
         assert_eq!(taken.lock().unwrap().iter().map(|(_, to, _)| to.join(",")).collect::<Vec<_>>(), ["a@one.example"]);
         // ... and when it does, who already has the message is not given it again
+        let said = talk(server, &team).await;
+        assert!(said[5].starts_with("451") && taken.lock().unwrap().len() == 1, "{said:?}");
+        // a retry comes later, under a trace line with another time: still the same message
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         let said = talk(server, &team).await;
         assert!(said[5].starts_with("451") && taken.lock().unwrap().len() == 1, "{said:?}");
         // a destination that never takes it: the sender is told so, for good
