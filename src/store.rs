@@ -437,6 +437,10 @@ pub struct Data {
     /// while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_security: Option<crate::fleetkey::FleetSecurity>,
+    /// Rolling updates from GitHub releases (crate::autoupdate). Newest wins
+    /// as a whole; left out while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<crate::autoupdate::AutoUpdate>,
     /// Tunnels to private networks (crate::tunnel), with the digests of
     /// their secrets; left out while empty, like the widgets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1027,6 +1031,9 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     if let Some(f) = &mut d.fleet_security {
         bump(&mut f.sync);
     }
+    if let Some(a) = &mut d.auto_update {
+        bump(&mut a.sync);
+    }
     macro_rules! bump_items {
         ($($field:ident),* $(,)?) => {
             $(for x in &mut d.$field { bump(&mut x.meta.sync); })*
@@ -1239,6 +1246,8 @@ struct ConfigDeltaPayload {
     worker_limits: Option<crate::workers::quota::WorkerLimits>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fleet_security: Option<crate::fleetkey::FleetSecurity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_update: Option<crate::autoupdate::AutoUpdate>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     vuln_configs: Vec<crate::vulnpatch::VulnConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1710,6 +1719,26 @@ impl Store {
             f.sync = stamp_next(d, clock, node, false);
             d.fleet_security = Some(f.clone());
             Ok(f)
+        })
+        .await
+    }
+
+    /// The settings of rolling updates from GitHub releases (crate::autoupdate).
+    pub fn auto_update(&self) -> crate::autoupdate::AutoUpdate {
+        self.data.lock().unwrap().auto_update.clone().unwrap_or_default()
+    }
+
+    /// Replace them with what `update` makes of those in effect.
+    pub async fn set_auto_update_async<F>(&self, update: F) -> Result<crate::autoupdate::AutoUpdate, StoreError>
+    where
+        F: FnOnce(&crate::autoupdate::AutoUpdate) -> Result<crate::autoupdate::AutoUpdate, StoreError> + Send + 'static,
+    {
+        self.mutate_async(move |d, clock, node| {
+            let mut a = update(&d.auto_update.clone().unwrap_or_default())?;
+            a.modified_on = now();
+            a.sync = stamp_next(d, clock, node, false);
+            d.auto_update = Some(a.clone());
+            Ok(a)
         })
         .await
     }
@@ -4016,6 +4045,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         access_keys: d.access_keys.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         worker_limits: d.worker_limits.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         fleet_security: d.fleet_security.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
+        auto_update: d.auto_update.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         vuln_configs: d.vuln_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         vuln_rule_sets: d.vuln_rule_sets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
@@ -4356,6 +4386,15 @@ fn merge_delta_data(
             rev = rev.saturating_add(1);
             f.sync.local_rev = rev;
             d.fleet_security = Some(f);
+            changed = true;
+        }
+    }
+    if let Some(mut a) = payload.auto_update {
+        observe_meta(clock, &mut a.sync, now_ms);
+        if d.auto_update.as_ref().is_none_or(|cur| a.sync.wins_over(&cur.sync)) {
+            rev = rev.saturating_add(1);
+            a.sync.local_rev = rev;
+            d.auto_update = Some(a);
             changed = true;
         }
     }

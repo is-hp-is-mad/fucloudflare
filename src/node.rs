@@ -44,7 +44,7 @@ impl NodeInfo {
         let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
         let (own, meminfo, load) = (read("/proc/self/status"), read("/proc/meminfo"), read("/proc/loadavg"));
         let (cache_bytes, cache_objects, cache_max) = self.cache.usage();
-        let (trusted, _, rejected) = self.updater.standing();
+        let (trusted, submission, rejected) = self.updater.standing();
         let (_, limit) = self.limits.own();
         let load: Vec<f64> = load.split_whitespace().take(3).filter_map(|v| v.parse().ok()).collect();
         json!({
@@ -67,7 +67,7 @@ impl NodeInfo {
             "limit_state": limit.as_str(),
             "usage": self.limits.usage(),
             "gfw": self.gfw.get(),
-            "releases": { "enabled": self.updater.enabled(), "on_trial": !trusted, "rejected": rejected },
+            "releases": { "enabled": self.updater.enabled(), "on_trial": !trusted, "rejected": rejected, "submission": submission },
             "http3_front": self.front.as_ref().map(|front| json!({ "port": front.port, "certificate_expires_on": front.expires().map(crate::store::rfc3339) })),
             "ddos": crate::edge::ddos::guard().status(crate::edge::stats::now_secs()),
             "detected": self.detected.to_json(),

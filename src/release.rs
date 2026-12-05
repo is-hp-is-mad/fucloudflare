@@ -251,6 +251,11 @@ impl Updater {
         self.key.is_some()
     }
 
+    /// The public key releases are checked against.
+    pub fn key(&self) -> Option<String> {
+        self.key.clone()
+    }
+
     pub fn on_exec(&self, hook: impl Fn() + Send + Sync + 'static) {
         let _ = self.before_exec.set(Box::new(hook));
     }
@@ -585,6 +590,9 @@ pub struct PeerView {
     pub trusted: bool,
     /// It tried the release and went back.
     pub rejected: bool,
+    /// An accelerate (edge) node: these take a release after the full nodes.
+    #[serde(default)]
+    pub accelerate: bool,
 }
 
 /// The primary itself, as the roll-out sees it.
@@ -604,8 +612,11 @@ pub enum Phase {
     Starting,
     /// `node` has leave to update: it is `updating`, or back and `settling`.
     Rolling { node: String, step: &'static str },
-    /// Every replica runs the release: now the primary itself.
+    /// Every full replica runs the release: now the primary itself.
     UpdatingPrimary,
+    /// The roll-out is paused by the operator: `next` waits for leave
+    /// (the node that had it when the pause came finishes first).
+    Paused { next: String },
     Done,
     /// The roll-out failed: `node` goes back to what it ran before.
     RollingBack { node: String, reason: String },
@@ -659,6 +670,12 @@ pub struct Rollout {
     accepted: Option<String>,
     /// Nodes that did not go back when told to: not waited for again.
     stuck: Vec<String>,
+    /// The order the nodes take a release in (names; those not listed come
+    /// after, by name). Full nodes always go before accelerate nodes, the
+    /// primary after the full nodes.
+    pub order: Vec<String>,
+    /// No node gets leave to update while this is set (going back still goes on).
+    pub paused: bool,
     pub phase: Phase,
 }
 
@@ -673,6 +690,8 @@ impl Default for Rollout {
             failed: None,
             accepted: None,
             stuck: Vec::new(),
+            order: Vec::new(),
+            paused: false,
             phase: Phase::Idle,
         }
     }
@@ -775,25 +794,47 @@ impl Rollout {
         }
         // replicas that do not say what they run do not take releases
         let mut waiting: Vec<&PeerView> = peers.iter().filter(|p| p.online && !p.exe.is_empty() && p.exe != target).collect();
-        waiting.sort_by(|a, b| a.name.cmp(&b.name));
-        if let Some(next) = waiting.first() {
-            tracing::info!("roll-out of release {target}: {} goes now", next.name);
-            self.granted = Some(Grant { node: next.name.clone(), sha256: target.to_string(), revert: false, at: now, back: None });
-            return Phase::Rolling { node: next.name.clone(), step: "updating" };
+        waiting.sort_by_key(|p| self.rank(p));
+        // the full replicas first, then the primary itself, then the accelerate nodes
+        if let Some(next) = waiting.iter().find(|p| !p.accelerate) {
+            return self.grant(next, target, now);
         }
-        if own.exe == target {
-            if !own.trusted {
-                return Phase::UpdatingPrimary; // on trial
+        if own.exe == target && !own.trusted {
+            return Phase::UpdatingPrimary; // on trial
+        }
+        if own.exe != target {
+            if own.rejected {
+                let reason = "the primary could not run the release and went back to what it ran before".to_string();
+                return self.fail_now(target, reason, own, peers, now);
             }
-            tracing::info!("release {target} runs on the whole fleet");
-            self.accepted = Some(target.to_string());
-            return Phase::Done;
+            if self.paused {
+                return Phase::Paused { next: String::new() };
+            }
+            return Phase::UpdatingPrimary;
         }
-        if own.rejected {
-            let reason = "the primary could not run the release and went back to what it ran before".to_string();
-            return self.fail_now(target, reason, own, peers, now);
+        if let Some(next) = waiting.first() {
+            return self.grant(next, target, now);
         }
-        Phase::UpdatingPrimary
+        tracing::info!("release {target} runs on the whole fleet");
+        self.accepted = Some(target.to_string());
+        Phase::Done
+    }
+
+    /// Where a node comes in the roll-out: accelerate nodes last, then the
+    /// configured order, then the name.
+    fn rank(&self, p: &PeerView) -> (bool, usize, String) {
+        let at = self.order.iter().position(|n| n.eq_ignore_ascii_case(&p.name)).unwrap_or(usize::MAX);
+        (p.accelerate, at, p.name.clone())
+    }
+
+    /// Give `next` leave to update -- unless the roll-out is paused.
+    fn grant(&mut self, next: &PeerView, target: &str, now: Instant) -> Phase {
+        if self.paused {
+            return Phase::Paused { next: next.name.clone() };
+        }
+        tracing::info!("roll-out of release {target}: {} goes now", next.name);
+        self.granted = Some(Grant { node: next.name.clone(), sha256: target.to_string(), revert: false, at: now, back: None });
+        Phase::Rolling { node: next.name.clone(), step: "updating" }
     }
 
     fn fail_now(&mut self, target: &str, reason: String, own: Own, peers: &[PeerView], now: Instant) -> Phase {
@@ -817,7 +858,7 @@ impl Rollout {
             }
         }
         let mut on_it: Vec<&PeerView> = peers.iter().filter(|p| p.online && p.exe == target && !self.stuck.contains(&p.name)).collect();
-        on_it.sort_by(|a, b| a.name.cmp(&b.name));
+        on_it.sort_by_key(|p| self.rank(p));
         if let Some(next) = on_it.first() {
             tracing::warn!("release {target} failed: {} goes back now", next.name);
             self.granted = Some(Grant { node: next.name.clone(), sha256: target.to_string(), revert: true, at: now, back: None });
@@ -839,8 +880,125 @@ pub struct Target {
     pub signature: String,
     pub size: u64,
     pub submitted_at: String,
+    /// The GitHub release it came from (`build-<commit>`), if it did.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tag: String,
+    /// `auto` (taken from GitHub by crate::autoupdate) or `manual` (uploaded).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trigger: String,
     #[serde(flatten)]
     pub outcome: Outcome,
+}
+
+/// How long a roll-out plan passed on by a peer counts (see [`Releases::relay`]).
+const RELAY_FRESH_MS: u64 = 30_000;
+/// Roll-outs kept in the history, and what happened to the nodes in each.
+const HISTORY_ROUNDS: usize = 30;
+const HISTORY_EVENTS: usize = 64;
+
+/// What the operator set for roll-outs (crate::autoupdate): the order the
+/// nodes go in, whether to go on at all, how long each node is watched.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Plan {
+    pub order: Vec<String>,
+    pub paused: bool,
+    /// How long a node has to stay up and in sync on the release, after its
+    /// trial, before the next one goes (`None`: a third of the trial).
+    pub soak: Option<Duration>,
+}
+
+/// One roll-out, as the history keeps it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Round {
+    pub id: String,
+    pub sha256: String,
+    pub tag: String,
+    pub trigger: String,
+    pub started_at: String,
+    pub finished_at: String,
+    /// `rolling`, `done`, `failed` or `forgotten`.
+    pub state: String,
+    pub reason: String,
+    /// What each node ran when the roll-out began.
+    pub before: std::collections::BTreeMap<String, String>,
+    pub events: Vec<RoundEvent>,
+}
+
+/// A node took the release (`updated`) or left it again (`went_back`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoundEvent {
+    pub at: String,
+    pub node: String,
+    pub what: String,
+    /// What it runs from then on.
+    pub exe: String,
+}
+
+#[derive(Default)]
+struct History {
+    rounds: Vec<Round>,
+    /// What each node was last seen running, to tell when that changes.
+    seen: std::collections::HashMap<String, String>,
+    dirty: bool,
+}
+
+impl History {
+    fn round(&mut self, id: &str) -> Option<&mut Round> {
+        self.rounds.iter_mut().rev().find(|r| r.id == id)
+    }
+
+    fn begin(&mut self, target: &Target) {
+        self.rounds.push(Round {
+            id: target.id.clone(),
+            sha256: target.sha256.clone(),
+            tag: target.tag.clone(),
+            trigger: target.trigger.clone(),
+            started_at: target.submitted_at.clone(),
+            state: "rolling".into(),
+            ..Default::default()
+        });
+        let excess = self.rounds.len().saturating_sub(HISTORY_ROUNDS);
+        self.rounds.drain(..excess);
+        self.dirty = true;
+    }
+
+    /// Take note of what the nodes run now (`nodes`: name and digest).
+    fn observe(&mut self, target: &Target, nodes: &[(String, String)]) {
+        let Some(round) = self.rounds.iter_mut().rev().find(|r| r.id == target.id) else { return };
+        let mut dirty = false;
+        if round.before.is_empty() && !nodes.is_empty() {
+            round.before = nodes.iter().cloned().collect();
+            dirty = true;
+        }
+        for (node, exe) in nodes {
+            let before = self.seen.insert(node.clone(), exe.clone());
+            let Some(before) = before.filter(|b| b != exe) else { continue };
+            let what = if *exe == target.sha256 {
+                "updated"
+            } else if before == target.sha256 {
+                "went_back"
+            } else {
+                continue;
+            };
+            if round.events.len() < HISTORY_EVENTS {
+                round.events.push(RoundEvent { at: crate::store::now(), node: node.clone(), what: what.into(), exe: exe.clone() });
+                dirty = true;
+            }
+        }
+        let (state, reason) = match &target.outcome {
+            Outcome::Rolling => ("rolling", String::new()),
+            Outcome::Done => ("done", String::new()),
+            Outcome::Failed { reason } => ("failed", reason.clone()),
+        };
+        if round.state != state && round.state != "forgotten" {
+            (round.state, round.reason) = (state.to_string(), reason);
+            round.finished_at = if state == "rolling" { String::new() } else { crate::store::now() };
+            dirty = true;
+        }
+        self.dirty |= dirty;
+    }
 }
 
 /// Everything about releases on one node: its own binaries and, on the
@@ -849,6 +1007,17 @@ pub struct Releases {
     pub updater: Arc<Updater>,
     target: Mutex<Option<Target>>,
     rollout: Mutex<Rollout>,
+    history: Mutex<History>,
+    /// The roll-out plan of the coordinator, as a peer passed it on (with
+    /// when the coordinator made it): handed to the nodes that do not get in
+    /// touch with the coordinator themselves.
+    relayed: Mutex<Option<Value>>,
+    /// This node's name in the fleet.
+    name: OnceLock<Box<dyn Fn() -> String + Send + Sync>>,
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 impl Releases {
@@ -861,7 +1030,91 @@ impl Releases {
         if let Some(target) = &target {
             rollout.resume(&target.sha256, &target.outcome);
         }
-        Releases { updater, target: Mutex::new(target), rollout: Mutex::new(rollout) }
+        let rounds: Vec<Round> = Some(updater.dir.join("history.json"))
+            .filter(|_| primary && updater.enabled())
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Releases {
+            updater,
+            target: Mutex::new(target),
+            rollout: Mutex::new(rollout),
+            history: Mutex::new(History { rounds, ..Default::default() }),
+            relayed: Mutex::new(None),
+            name: OnceLock::new(),
+        }
+    }
+
+    /// How to tell this node's name (it may change with the configuration).
+    pub fn named(&self, name: impl Fn() -> String + Send + Sync + 'static) {
+        let _ = self.name.set(Box::new(name));
+    }
+
+    pub fn me(&self) -> String {
+        self.name.get().map(|name| name()).unwrap_or_default()
+    }
+
+    /// The roll-outs this node ran, newest last.
+    pub fn history(&self) -> Vec<Round> {
+        self.history.lock().unwrap().rounds.clone()
+    }
+
+    fn persist_history(&self) {
+        let rounds = {
+            let mut history = self.history.lock().unwrap();
+            if !std::mem::take(&mut history.dirty) {
+                return;
+            }
+            history.rounds.clone()
+        };
+        let path = self.updater.dir.join("history.json");
+        let tmp = self.updater.dir.join("history.json.tmp");
+        let written = std::fs::create_dir_all(&self.updater.dir)
+            .and_then(|_| std::fs::write(&tmp, serde_json::to_vec(&rounds).unwrap_or_default()))
+            .and_then(|_| std::fs::rename(&tmp, &path));
+        if let Err(e) = written {
+            tracing::warn!("cannot write {}: {e}", path.display());
+        }
+    }
+
+    /// The whole of the fleet's release, with what became of it.
+    pub fn current(&self) -> Option<Target> {
+        self.target.lock().unwrap().clone()
+    }
+
+    /// The phase of this node's roll-out right now.
+    pub fn phase(&self) -> Phase {
+        self.rollout.lock().unwrap().phase.clone()
+    }
+
+    /// Apply what the operator set (order, pause, soak).
+    pub fn configure(&self, plan: &Plan) {
+        let mut rollout = self.rollout.lock().unwrap();
+        rollout.order = plan.order.clone();
+        rollout.paused = plan.paused;
+        if let Some(soak) = plan.soak {
+            rollout.soak = soak;
+        }
+    }
+
+    /// A peer passed on the coordinator's roll-out plan: kept if it is
+    /// fresh and newer than the one kept (so that plans passed round in a
+    /// circle die out).
+    pub fn relay(&self, plan: &Value) {
+        let Some(issued) = plan["issued_ms"].as_u64() else { return };
+        if issued + RELAY_FRESH_MS < unix_ms() || plan["sha256"].as_str().is_none_or(|sha| !is_digest(sha)) {
+            return;
+        }
+        let mut relayed = self.relayed.lock().unwrap();
+        if relayed.as_ref().and_then(|r| r["issued_ms"].as_u64()).is_none_or(|kept| kept < issued) {
+            *relayed = Some(plan.clone());
+        }
+    }
+
+    /// The coordinator's plan as passed on by a peer, while it is fresh.
+    fn relayed(&self) -> Option<Value> {
+        let relayed = self.relayed.lock().unwrap();
+        relayed.as_ref().filter(|r| r["issued_ms"].as_u64().is_some_and(|issued| issued + RELAY_FRESH_MS >= unix_ms())).cloned()
     }
 
     fn persist(&self, target: &Option<Target>) {
@@ -882,6 +1135,12 @@ impl Releases {
 
     /// Primary/Peer: a release is uploaded. It is checked, kept, and rolled out.
     pub fn submit(&self, sha256: &str, signature: &str, bytes: &[u8]) -> Result<Target, String> {
+        self.submit_as(sha256, signature, bytes, "", "manual")
+    }
+
+    /// [`Self::submit`], saying where the release came from (a GitHub tag)
+    /// and what submitted it (`auto` or `manual`).
+    pub fn submit_as(&self, sha256: &str, signature: &str, bytes: &[u8], tag: &str, trigger: &str) -> Result<Target, String> {
         {
             let rollout = self.rollout.lock().unwrap();
             if matches!(rollout.phase, Phase::RollingBack { .. } | Phase::RevertingPrimary { .. }) {
@@ -895,6 +1154,8 @@ impl Releases {
             signature: signature.trim().to_string(),
             size: bytes.len() as u64,
             submitted_at: crate::store::now(),
+            tag: tag.to_string(),
+            trigger: trigger.to_string(),
             outcome: Outcome::Rolling,
         };
         self.updater.forgive(&new.id, sha256);
@@ -907,9 +1168,11 @@ impl Releases {
             rollout.restart();
             tracing::info!("release {sha256} submitted ({} bytes): rolling it out", bytes.len());
             *target = Some(new.clone());
+            self.history.lock().unwrap().begin(&new);
             target.clone()
         };
         self.persist(&to_persist);
+        self.persist_history();
         Ok(new)
     }
 
@@ -925,6 +1188,12 @@ impl Releases {
             };
             if forget {
                 tracing::info!("release {sha256} is forgotten: the nodes stay on what they run");
+                let mut history = self.history.lock().unwrap();
+                if let Some(round) = history.round(&current.id).filter(|r| r.state == "rolling") {
+                    (round.state, round.finished_at) = ("forgotten".into(), crate::store::now());
+                    history.dirty = true;
+                }
+                drop(history);
                 rollout.restart();
                 *target = None;
             } else if !matches!(current.outcome, Outcome::Failed { .. }) {
@@ -934,23 +1203,42 @@ impl Releases {
             target.clone()
         };
         self.persist(&to_persist);
+        self.persist_history();
         Ok(())
     }
 
     /// The binary of the fleet's release, for the replicas to fetch.
     pub fn binary(&self, sha256: &str) -> Option<Vec<u8>> {
-        self.target().filter(|(_, sha)| sha == sha256)?;
+        let ours = self.target().is_some_and(|(_, sha)| sha == sha256);
+        // a node that passes on the coordinator's plan hands out the release too, if it has it
+        let passed_on = || self.relayed().is_some_and(|plan| plan["sha256"] == sha256);
+        if !ours && !passed_on() {
+            return None;
+        }
         self.updater.read(sha256).ok()
     }
 
-    /// What a replica is told about the release with every poll.
+    /// What a replica is told about the release with every poll: the
+    /// release, whether it is that node's turn, and (for the peers to pass
+    /// on) the whole plan: who coordinates, which node has leave, the phase.
     pub fn directive(&self, node: &str) -> Value {
         let target = self.target.lock().unwrap();
-        let Some(target) = target.as_ref() else { return Value::Null };
-        let leave = self.rollout.lock().unwrap().leave(node, &target.sha256);
+        let Some(target) = target.as_ref() else {
+            // not ours: the coordinator's, passed on
+            let Some(mut plan) = self.relayed() else { return Value::Null };
+            let turn = plan["grant"]["node"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(node));
+            let revert = plan["grant"]["revert"] == true;
+            (plan["go"], plan["revert"]) = (json!(turn && !revert), json!(turn && revert));
+            return plan;
+        };
+        let rollout = self.rollout.lock().unwrap();
+        let leave = rollout.leave(node, &target.sha256);
+        let grant = rollout.granted.as_ref().filter(|g| g.sha256 == target.sha256).map(|g| json!({ "node": g.node, "revert": g.revert }));
         json!({
             "id": target.id, "sha256": target.sha256, "signature": target.signature, "size": target.size,
             "go": leave == Leave::Update, "revert": leave == Leave::Revert,
+            "tag": target.tag, "coordinator": self.me(), "issued_ms": unix_ms(),
+            "grant": grant, "phase": rollout.phase,
         })
     }
 
@@ -976,6 +1264,8 @@ impl Releases {
             "target": target,
             "rollout": if target.is_some() { serde_json::to_value(&self.rollout.lock().unwrap().phase).unwrap_or_default() } else { Value::Null },
             "nodes": nodes,
+            // another node's roll-out, as passed on to this one
+            "relayed": if target.is_none() { self.relayed().map(|p| json!({ "coordinator": p["coordinator"], "sha256": p["sha256"], "tag": p["tag"], "phase": p["phase"] })) } else { None },
         })
     }
 
@@ -986,6 +1276,7 @@ impl Releases {
         if let Some(target_snap) = to_persist {
             self.persist(&target_snap);
         }
+        self.persist_history();
         action
     }
 
@@ -1004,12 +1295,15 @@ impl Releases {
             tracing::info!("roll-out of release {sha}: {}", serde_json::to_string(&phase).unwrap_or_default());
         }
         let outcome = rollout.outcome(&sha);
-        let to_persist = if outcome != current.outcome {
-            current.outcome = outcome;
-            Some(target.clone())
-        } else {
-            None
-        };
+        let changed = outcome != current.outcome;
+        current.outcome = outcome;
+        // the history: what each node runs now (those that say), the coordinator too
+        let me = self.me();
+        let nodes: Vec<(String, String)> = std::iter::once((if me.is_empty() { "this node".to_string() } else { me }, own.exe.to_string()))
+            .chain(peers.iter().filter(|p| p.online && !p.exe.is_empty()).map(|p| (p.name.clone(), p.exe.clone())))
+            .collect();
+        self.history.lock().unwrap().observe(current, &nodes);
+        let to_persist = changed.then(|| target.clone());
         let action = match phase {
             Phase::UpdatingPrimary if own.exe != sha => Some((Leave::Update, sha)),
             Phase::RevertingPrimary { .. } => Some((Leave::Revert, sha)),
@@ -1025,6 +1319,7 @@ impl Releases {
         }
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
+            self.configure(&store.auto_update().plan());
             let peers = match self.target() {
                 Some((id, sha)) => fleet.views(&store.version(), &id, &sha),
                 None => Vec::new(),
@@ -1033,6 +1328,10 @@ impl Releases {
             if let Some(snap) = to_persist {
                 let this = self.clone();
                 let _ = tokio::task::spawn_blocking(move || this.persist(&snap)).await;
+            }
+            if self.history.lock().unwrap().dirty {
+                let this = self.clone();
+                let _ = tokio::task::spawn_blocking(move || this.persist_history()).await;
             }
             let Some((leave, sha)) = action else { continue };
             let u = self.updater.clone();
@@ -1263,7 +1562,7 @@ mod tests {
     }
 
     fn peer(name: &str, exe: &str) -> PeerView {
-        PeerView { name: name.into(), online: true, in_sync: true, exe: exe.into(), trusted: true, rejected: false }
+        PeerView { name: name.into(), online: true, in_sync: true, exe: exe.into(), trusted: true, rejected: false, accelerate: false }
     }
 
     fn own(exe: &str) -> Own<'_> {
@@ -1483,4 +1782,96 @@ mod tests {
         assert!(restarted.target().is_none() && Releases::new(updater(&dir), true).target().is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn full_nodes_first_then_the_coordinator_then_accelerate_nodes_and_a_pause_holds_the_next() {
+        let mut rollout = Rollout { soak: Duration::ZERO, grace: Duration::ZERO, order: vec!["us".into()], ..Default::default() };
+        let t0 = rollout.started;
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let rolling = |node: &str| Phase::Rolling { node: node.into(), step: "updating" };
+        let accel = |name: &str| PeerView { accelerate: true, ..peer(name, "old") };
+        let mut fleet = vec![accel("au"), peer("eu", "old"), accel("jp"), peer("us", "old")];
+        // the order first (us), then by name (eu)
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(0)), rolling("us"));
+        fleet[3].exe = "new".into();
+        rollout.step(Some("new"), own("old"), &fleet, at(1));
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(2)), rolling("eu"));
+        // paused: eu finishes, nothing else goes
+        rollout.paused = true;
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(3)), rolling("eu"));
+        fleet[1].exe = "new".into();
+        rollout.step(Some("new"), own("old"), &fleet, at(4));
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(5)), Phase::Paused { next: String::new() }, "the coordinator is next");
+        assert_eq!(rollout.leave("au", "new"), Leave::None);
+        rollout.paused = false;
+        // the coordinator itself before any accelerate node
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(6)), Phase::UpdatingPrimary);
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(7)), rolling("au"));
+        rollout.paused = true;
+        fleet[0].exe = "new".into();
+        rollout.step(Some("new"), own("new"), &fleet, at(8));
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(9)), Phase::Paused { next: "jp".into() });
+        assert_eq!(rollout.leave("jp", "new"), Leave::None);
+        rollout.paused = false;
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(10)), rolling("jp"));
+        fleet[2].exe = "new".into();
+        rollout.step(Some("new"), own("new"), &fleet, at(11));
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(12)), Phase::Done);
+        assert_eq!(serde_json::to_value(Phase::Paused { next: "jp".into() }).unwrap(), json!({ "phase": "paused", "next": "jp" }));
+    }
+
+    #[test]
+    fn a_peer_passes_the_coordinators_plan_on_and_the_history_says_who_ran_what() {
+        let dir = temp_dir();
+        let (private, public) = keygen().unwrap();
+        let release = b"a release".to_vec();
+        let sha = sha256_hex(&release);
+        let signature = sign(&private, &sha).unwrap();
+        let coordinator = Releases::new(Arc::new(Updater::with(dir.join("c"), Some(public.clone()), "old".into())), true);
+        coordinator.named(|| "sgp".into());
+        coordinator.submit_as(&sha, &signature, &release, "build-1", "auto").unwrap();
+        let now = Instant::now() + Duration::from_secs(3600);
+        coordinator.turn(&[peer("eu", "old"), PeerView { accelerate: true, ..peer("jp", "old") }], now);
+        let plan = coordinator.directive("eu");
+        assert_eq!((&plan["coordinator"], &plan["tag"], &plan["grant"]["node"], &plan["go"]), (&json!("sgp"), &json!("build-1"), &json!("eu"), &json!(true)));
+
+        // eu passes it on to the nodes that poll it: jp is not told to go yet
+        let eu = Releases::new(Arc::new(Updater::with(dir.join("eu"), Some(public.clone()), "old".into())), true);
+        eu.relay(&plan);
+        let passed = eu.directive("jp");
+        assert_eq!((&passed["sha256"], &passed["coordinator"], &passed["go"]), (&json!(sha), &json!("sgp"), &json!(false)));
+        assert_eq!(eu.directive("eu")["go"], true);
+        assert_eq!(eu.status("eu", &[])["relayed"]["coordinator"], "sgp");
+        // it hands the binary out once it has it itself
+        assert!(eu.binary(&sha).is_none());
+        eu.updater.install(&sha, &signature, &release).unwrap();
+        assert_eq!(eu.binary(&sha).as_deref(), Some(&release[..]));
+        // an older plan does not replace a newer one, and a stale one is dropped
+        let mut old = plan.clone();
+        old["issued_ms"] = json!(plan["issued_ms"].as_u64().unwrap() - 1);
+        old["tag"] = json!("older");
+        eu.relay(&old);
+        assert_eq!(eu.directive("jp")["tag"], "build-1");
+        let mut stale = plan.clone();
+        stale["issued_ms"] = json!(1);
+        let other = Releases::new(Arc::new(Updater::with(dir.join("x"), Some(public.clone()), "old".into())), true);
+        other.relay(&stale);
+        assert_eq!(other.directive("jp"), Value::Null);
+
+        // the history: eu took it, then the coordinator itself
+        coordinator.turn(&[peer("eu", &sha), PeerView { accelerate: true, ..peer("jp", "old") }], now + Duration::from_secs(1));
+        let rounds = coordinator.history();
+        let round = rounds.last().unwrap();
+        assert_eq!((round.tag.as_str(), round.trigger.as_str(), round.state.as_str()), ("build-1", "auto", "rolling"));
+        assert_eq!((round.before.get("eu").map(String::as_str), round.before.get("jp").map(String::as_str)), (Some("old"), Some("old")));
+        assert_eq!(round.events.iter().map(|e| (e.node.as_str(), e.what.as_str())).collect::<Vec<_>>(), vec![("eu", "updated")]);
+        // kept across a restart
+        let restarted = Releases::new(Arc::new(Updater::with(dir.join("c"), Some(public.clone()), "old".into())), true);
+        assert_eq!(restarted.history().last().map(|r| r.events.len()), Some(1));
+        // forgotten: the round says so
+        coordinator.withdraw(&sha, true).unwrap();
+        assert_eq!(coordinator.history().last().unwrap().state, "forgotten");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }
