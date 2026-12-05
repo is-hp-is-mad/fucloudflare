@@ -223,3 +223,16 @@ test("the form: a new rule starts with one condition to fill; the action says wh
   const H = form({}, { pref: "hand" });
   assert.ok(H.$(".xb").classList.contains("hand"), "the way chosen last time");
 });
+
+test("the form: clicking a menu, a value or the space around them redraws nothing", { skip: !JSDOM && "jsdom is not installed" }, () => {
+  // a redraw on such a click put a new select in place of the one just opened: the dropdown closed at once
+  const F = form({ id: "1", expression: 'http.request.uri.path eq "/api/auth/login" or ip.geoip.country in {"CN"}' });
+  const before = F.$$(".xb-row select, .xb-row input, .xb-row textarea");
+  assert.ok(before.length >= 6);
+  const click = el => { for (const t of ["mousedown", "mouseup", "click"]) el.dispatchEvent(new F.w.MouseEvent(t, { bubbles: true, cancelable: true })); };
+  for (const el of [...before, ...F.$$(".xb-row, .xb-grp, .xb-or, .xb-note, .xb-vis, .xb-hd, .xb-out, .xb-msg"), F.$(".xb")]) click(el);
+  const after = F.$$(".xb-row select, .xb-row input, .xb-row textarea");
+  assert.equal(after.length, before.length);
+  assert.ok(after.every((el, i) => el === before[i]), "the same controls stay in place");
+  assert.equal(F.expr(), 'http.request.uri.path eq "/api/auth/login" or ip.geoip.country in {"CN"}');
+});
