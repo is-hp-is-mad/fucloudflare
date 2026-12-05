@@ -7,11 +7,13 @@
 #   switch.sh rollback   undo the latest apply (or: bash /root/caddy-swap-<time>/rollback.sh)
 #
 # Settings (environment):
-#   CADDY_ADDR   where HAProxy sends Caddy's traffic now, e.g. 127.0.0.1:8443   (required)
-#   HOSTS        the names Caddy's site answers, comma separated; set on rules   (required)
+#   CADDY_ADDR   where HAProxy sends Caddy's traffic now, e.g. 127.0.0.1:8443
+#   HOSTS        the names Caddy's site answers, comma separated; set on rules
 #                that name no host of their own (a ":8443 { }" site)
 #   CERTS        certificate directories Caddy uses, comma separated (copied for
-#                fucf with cert-sync.sh, which follows renewals)               (required)
+#                fucf with cert-sync.sh, which follows renewals)
+#   Left out, the three are read from a one-site Caddyfile: ":PORT" + "bind",
+#   "tls CERT KEY" (CERTS: its directory, HOSTS: the names the certificate covers).
 #   CADDYFILE    default /etc/caddy/Caddyfile
 #   BASE         where cert-sync.sh is fetched from (default: this branch on GitHub)
 #
@@ -49,7 +51,19 @@ if [ "$CMD" = rollback ]; then
     exec bash "$(readlink -f "$LATEST")/rollback.sh"
 fi
 
+[ -r "$CADDYFILE" ] || die "no $CADDYFILE"
+if [ -z "${CADDY_ADDR:-}" ]; then
+    port=$(grep -oE '^\s*:[0-9]+' "$CADDYFILE" | head -1 | tr -d ' :\t')
+    bind=$(grep -oE '^\s*bind\s+\S+' "$CADDYFILE" | head -1 | awk '{print $2}')
+    [ -n "$port" ] && CADDY_ADDR=${bind:-127.0.0.1}:$port
+fi
+CERT=$(grep -oE '^\s*tls\s+/\S+' "$CADDYFILE" | head -1 | awk '{print $2}')
+[ -z "${CERTS:-}" ] && [ -n "$CERT" ] && CERTS=$(dirname "$CERT")
+if [ -z "${HOSTS:-}" ] && [ -n "$CERT" ]; then
+    HOSTS=$(openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null | grep -oE 'DNS:[^, ]+' | cut -d: -f2 | paste -sd, -)
+fi
 : "${CADDY_ADDR:?set CADDY_ADDR}" "${HOSTS:?set HOSTS}" "${CERTS:?set CERTS}"
+echo "caddy at $CADDY_ADDR, names $HOSTS, certificates in $CERTS"
 NODE=$(envval FUCF_NODE_NAME); [ -n "$NODE" ] || die "FUCF_NODE_NAME is not set"
 HTTPS=$(envval FUCF_HTTPS_LISTEN); [ -n "$HTTPS" ] || die "FUCF_HTTPS_LISTEN is not set"
 PP=$(envval FUCF_PROXY_PROTOCOL)
