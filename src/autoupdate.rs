@@ -229,6 +229,8 @@ pub struct GhRelease {
     #[serde(default)]
     pub published_at: Option<String>,
     #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
     pub assets: Vec<GhAsset>,
 }
 
@@ -242,9 +244,20 @@ impl GhRelease {
     fn asset(&self, name: &str) -> Option<&GhAsset> {
         self.assets.iter().find(|a| a.name == name)
     }
+
+    /// When it was published (GitHub's times are all UTC, `…Z`, so they sort as text).
+    fn when(&self) -> &str {
+        self.published_at.as_deref().or(self.created_at.as_deref()).unwrap_or_default()
+    }
 }
 
-/// The release the settings call for (GitHub lists the newest first).
+/// Newest first, by when each was published. GitHub's list is not in that
+/// order: it can put an older release above a newer one.
+pub fn newest_first(releases: &mut [GhRelease]) {
+    releases.sort_by(|a, b| b.when().cmp(a.when()));
+}
+
+/// The release the settings call for (`releases` newest first, see [`newest_first`]).
 pub fn pick<'a>(releases: &'a [GhRelease], settings: &AutoUpdate) -> Result<&'a GhRelease, String> {
     let has_binary = |r: &&GhRelease| !r.draft && r.asset(ASSET).is_some();
     match settings.channel.as_str() {
@@ -256,6 +269,17 @@ pub fn pick<'a>(releases: &'a [GhRelease], settings: &AutoUpdate) -> Result<&'a 
         "prerelease" => releases.iter().find(has_binary).ok_or_else(|| format!("{} has no release with {ASSET}", settings.repo())),
         _ => releases.iter().filter(has_binary).find(|r| !r.prerelease).ok_or_else(|| format!("{} has no release with {ASSET}", settings.repo())),
     }
+}
+
+/// A release newer than `release` that some node already runs (by the
+/// digests named so far), so that rolling `release` out would go back.
+fn newer_running(releases: &[GhRelease], state: &State, release: &GhRelease, running: &[String]) -> Option<String> {
+    releases
+        .iter()
+        .take_while(|r| r.tag_name != release.tag_name)
+        .filter(|r| !r.draft && r.when() > release.when())
+        .find(|r| running.iter().any(|sha| state.tag_of(sha) == Some(r.tag_name.as_str())))
+        .map(|r| r.tag_name.clone())
 }
 
 /// The digest in a `.sha256` file (`sha256sum` output).
@@ -393,7 +417,7 @@ pub struct State {
     pub last_check: String,
     /// `up_to_date`, `rolling` (submitted, or under way), `waiting_rollout`
     /// (another roll-out first), `waiting_signature`, `paused`, `skipped`
-    /// (failed before) or `error`.
+    /// (failed before), `newer_running` (it would go back) or `error`.
     pub status: String,
     pub message: String,
     pub latest: Option<Seen>,
@@ -558,7 +582,8 @@ impl AutoUpdater {
         let key = self.releases.updater.key().ok_or("this node has no release key (--release-key)")?;
         let repo = settings.repo();
         let list = fetch(&*self.http, &format!("https://api.github.com/repos/{repo}/releases?per_page=20"), 4 << 20, "application/vnd.github+json").await?;
-        let releases: Vec<GhRelease> = serde_json::from_slice(&list).map_err(|e| format!("GitHub's list of releases of {repo} is not what was expected: {e}"))?;
+        let mut releases: Vec<GhRelease> = serde_json::from_slice(&list).map_err(|e| format!("GitHub's list of releases of {repo} is not what was expected: {e}"))?;
+        newest_first(&mut releases);
         self.learn_tags(&releases).await;
         let release = pick(&releases, settings)?;
         let tag = release.tag_name.clone();
@@ -588,6 +613,13 @@ impl AutoUpdater {
             return Ok(("skipped", format!("{tag} failed to roll out before: it is tried again only when retried")));
         }
         let views = self.fleet.views(&self.store.version(), "", "");
+        if settings.channel != "pinned" {
+            // never back to an older release by itself: only a pin does that
+            let running: Vec<String> = views.iter().map(|p| p.exe.clone()).chain([self.releases.updater.own().to_string()]).filter(|x| !x.is_empty()).collect();
+            if let Some(newer) = newer_running(&releases, &self.state.lock().unwrap(), release, &running) {
+                return Ok(("newer_running", format!("the fleet already runs {newer}, newer than {tag}: not rolled back (pin a release to go back on purpose)")));
+            }
+        }
         let everywhere = self.releases.updater.own() == sha256 && views.iter().filter(|p| p.online && !p.exe.is_empty()).all(|p| p.exe == sha256);
         if let Some(target) = self.releases.current() {
             if target.sha256 == sha256 && !matches!(target.outcome, crate::release::Outcome::Failed { .. }) {
@@ -618,7 +650,7 @@ impl AutoUpdater {
         Ok(("rolling", format!("{tag} downloaded, checked and submitted: rolling it out")))
     }
 
-    /// Name the binaries of the newest releases (a few digests per check).
+    /// Name the binaries of the newest releases (a few digests per check, newest first).
     async fn learn_tags(&self, releases: &[GhRelease]) {
         let unknown: Vec<(String, String)> = {
             let state = self.state.lock().unwrap();
@@ -681,6 +713,7 @@ mod tests {
             draft: false,
             prerelease,
             published_at: None,
+            created_at: None,
             assets: assets.iter().map(|a| GhAsset { name: a.to_string(), browser_download_url: format!("https://github.com/o/r/releases/download/{tag}/{a}") }).collect(),
         }
     }
@@ -735,6 +768,32 @@ mod tests {
         let mut draft = release("build-9", false, &all);
         draft.draft = true;
         assert_eq!(pick(&[draft], &AutoUpdate::default()).map(|r| r.tag_name.clone()).ok(), None);
+    }
+
+    /// GitHub listed build-abdb (04:28) above build-1460 (07:43): the newest is the one published last.
+    #[test]
+    fn the_newest_is_the_one_published_last_and_nothing_goes_back() {
+        let all = [ASSET, "fucf-linux-x86_64.sha256"];
+        let at = |tag: &str, when: &str| GhRelease { published_at: Some(when.into()), ..release(tag, false, &all) };
+        let mut releases = vec![at("build-abdb", "2026-12-05T04:28:07Z"), at("build-44a2", "2026-12-05T05:07:02Z"), at("build-1460", "2026-12-05T07:43:37Z"), at("build-5e4f", "2026-12-04T13:41:01Z")];
+        let mut unpublished = release("build-new", false, &all);
+        unpublished.created_at = Some("2026-12-05T09:00:00Z".into());
+        releases.push(unpublished);
+        newest_first(&mut releases);
+        let tags: Vec<&str> = releases.iter().map(|r| r.tag_name.as_str()).collect();
+        assert_eq!(tags, ["build-new", "build-1460", "build-44a2", "build-abdb", "build-5e4f"]);
+        releases.remove(0);
+        assert_eq!(pick(&releases, &AutoUpdate::default()).unwrap().tag_name, "build-1460");
+
+        let mut state = State::default();
+        state.name("sha-1460", "build-1460");
+        state.name("sha-abdb", "build-abdb");
+        let old = releases.iter().find(|r| r.tag_name == "build-abdb").unwrap();
+        let newest = &releases[0];
+        let fleet = ["sha-abdb".to_string(), "sha-1460".to_string(), "unknown".to_string()];
+        assert_eq!(newer_running(&releases, &state, old, &fleet).as_deref(), Some("build-1460"));
+        assert_eq!(newer_running(&releases, &state, newest, &fleet), None);
+        assert_eq!(newer_running(&releases, &state, old, &fleet[..1]), None);
     }
 
     #[test]
