@@ -66,13 +66,16 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 | `--ns` | `ns1.fucf.local,ns2.fucf.local` | 本部署的名称服务器主机名，分配给新建的区域 |
 | `--ip-reputation` | `true` | 按公开黑名单给访客地址打威胁分（每 12 小时拉取），供安全级别和 `fcf.threat_score` 使用；`false` 关闭 |
 | `--tls-cert-dir` | 无 | 别的工具签发、续期的证书所在目录（acme.sh、certbot、Caddy 的存储，或手写的 `名字.crt` + `名字.key`），可逗号分隔多个；配置里没有证书的名字用它们，每分钟重新看一次 |
-| `--tls-default-sni` | 无 | TLS 客户端不带 SNI（按 IP 连接）时当作的服务器名，例如本节点的公网地址 |
+| `--tls-default-sni` | 无 | TLS 客户端不带 SNI（按 IP 连接）、而连接到的本机地址又没有自己的 IP 证书时当作的服务器名，例如本节点的公网地址。有 IP 证书时（`--tls-cert-dir` 里或配置里，名字就是那个地址），IPv4 和 IPv6 各用各的 |
 | `--acme-webroot` | 无 | 外部 ACME HTTP-01 质询的 webroot 目录（`<目录>/.well-known/acme-challenge/<令牌>`），让 fucf 自己占 80 端口而不用 Caddy / nginx |
 | `--export-domains` | 无 | 域名列表变化时把全部托管域名（加面板主机名和 CNAME 基础域名）每行一个写进这个文件（给 HAProxy 的 `-m dom -f` 用） |
 | `--quic-fallback` / `--quic-fallback-sni` | 无 | 与另一个 QUIC 服务（如 Hysteria 2）共用 UDP 443：按 QUIC Initial 里的 SNI 分流，不属于托管区域（或在 `--quic-fallback-sni` 里列出）的转到这个本地地址，见"原生反向代理、Hysteria 2 回落、`/cdn-cgi/*` 与节点内回源" |
 | `--warp-upstream` | 无 | `/cdn-cgi/fucf-warp` 的本地流式后端（如 `h2c://127.0.0.1:10002/ray`） |
 | `--proxy-listen` / `--proxy-tls-listen` / `--proxy-h3-listen` | 无 | 原生反向代理的监听（HTTP/1.1 + h2c，`ip:port[=标签]`；TLS + HTTP/2；QUIC / HTTP/3），可逗号分隔多个，规则见 `/proxy/rules` |
 | `--file-root-allow` | 无 | 带 `file_root` 的反代规则可以提供文件的目录（含其下所有内容），可逗号分隔多个；不配置时一个文件都不提供 |
+| `--proxy-log-dir` | 无 | 反代规则的按站点访问日志目录：设了 `access_log` 的规则每个请求写一行 JSON 到 `<目录>/<名字>.log`，满 100 MB 换成 `.log.1`；不配置时不记 |
+| `--docker-socket` | 无 | Docker 的 API socket（如 `/var/run/docker.sock`）：给了它，反代上游里只有一段的主机名（`http://app:8080`）先当容器名、再当 compose 服务名去问 Docker，连它在容器网络里的地址（Host 头和 TLS 名字不变），和 Caddy 在同一个 compose 网络里一样；查不到的照常走 DNS |
+| `--tls-passthrough` | 无 | 按 SNI 把 TLS 连接原样（不解密）转给别的服务，相当于以前 HAProxy 在 443 前面做的四层分流：`名字=主机:端口[;proxy=v1\|v2][;port=本机端口]`，名字是主机名、`*.example.com` 或 `nosni`（不带 SNI 的连接），可逗号分隔多个；`proxy` 先发 PROXY 协议头，`port` 只在那个本机端口的监听上生效；其余连接照旧由 fucf 处理。只管 TCP，UDP 443 用 `--quic-fallback` |
 | `--backup-dir` / `--backup-every-hours` / `--backup-keep` | `<数据目录>/backups` / `6` / `28` | 本节点备份的位置、间隔（小时，`0` 为不备份）和保留份数，见"备份与恢复" |
 | `--hyperdrive-private-origins` | 关 | 允许 Hyperdrive 连回环、内网等保留地址上的数据库（环境变量 `FUCF_HYPERDRIVE_PRIVATE_ORIGINS`）；云元数据和链路本地地址开了也不连，见"Hyperdrive（PostgreSQL）" |
 | `--analytics-engine-retention-days` / `--analytics-engine-max-mb` | `90` / `1024` | Workers Analytics Engine 数据点的保留天数和本节点数据文件的上限（MiB，超过时从最旧的点删起；环境变量 `FUCF_ANALYTICS_ENGINE_RETENTION_DAYS` / `FUCF_ANALYTICS_ENGINE_MAX_MB`），见"Workers Analytics Engine" |
@@ -2126,6 +2129,7 @@ curl -s -X PATCH $BASE/zones/$ZONE/settings/non_secret_request_headers -H "Autho
 ### 原生反向代理、Hysteria 2 回落、`/cdn-cgi/*` 与节点内回源
 
 - **原生反向代理**：通过 `--proxy-listen`（HTTP/1.1 + h2c）、`--proxy-tls-listen`（TLS + HTTP/2 + HTTP/1.1）与 `--proxy-h3-listen`（QUIC / HTTP/3）直接承担反代；支持 HTTP/2 WebSocket（RFC 8441 Extended CONNECT）与 HTTP/3 WebSocket（RFC 9220）。
+- **从 Caddy 迁过来**：规则支持 Caddy 式的附加匹配（`match`：方法、请求头、查询参数、访客 IP、路径通配和正则、`not`）、占位符（`{host}`、`{remote_host}`、`{re.1}` 等）、`try_files`、Basic 认证、`forward_auth` 和按站点的访问日志；`fucf caddy-import /etc/caddy/Caddyfile [--node 名字] [--priority 100]` 把整份 Caddyfile 转成规则（JSON 数组，转不过来的写在 stderr），面板“反向代理”页也能粘贴导入（先预览再保存）。`fucf hash-password` 从标准输入读密码输出 bcrypt 哈希。对照表见 [docs/caddy-parity.md](docs/caddy-parity.md)，还缺什么见 [docs/caddy-migration-gaps.md](docs/caddy-migration-gaps.md)。
 - **Hysteria 2 回落与 QUIC SNI 分流**：支持与 Hysteria 2 共存——既可通过 `--quic-fallback` 与 `--quic-fallback-sni` 在同一 UDP 443 端口解密 QUIC Initial SNI 并分流非托管流量，也可通过 `/client/v4/proxy/rules` 配置 `is_fallback: true` 兜底规则为 Hysteria 2 masquerade（`--h3-front-listen`）或未匹配的反代主机提供回落响应。
 - **`/cdn-cgi/*` 可定制路由**：内置 `/cdn-cgi/fucf-trace`、`/cdn-cgi/limit/*` 与 `/cdn-cgi/fucf-warp`（配置 `--warp-upstream` 时可同时路由 `/cdn-cgi/warp` 至本地流式后端）；此外，`/client/v4/proxy/rules` 优先于内置 `/cdn-cgi/*` 处理器匹配，可按主机与路径前缀自定义任意 `/cdn-cgi/*` 路由。
 - **CDN 节点内回源**：`NODE` 记录把名字回源到指定节点的 127.0.0.1 / ::1 或指定地址（见“内部回源”）；回源规则的 `origin_node` 把匹配流量经由指定节点回源。两者都只限管理员的区域。

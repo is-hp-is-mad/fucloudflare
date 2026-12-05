@@ -509,6 +509,7 @@ routes! {
         DELETE "/steering/{rule_id}" "Delete a steering rule";
         GET "/proxy/rules" "List the nodes' local reverse proxy rules";
         POST "/proxy/rules" "Create a local proxy rule";
+        POST "/proxy/rules/caddy_import" "Turn a Caddyfile into proxy rules (apply: save them)";
         GET "/proxy/rules/{rule_id}" "One local proxy rule";
         PUT "/proxy/rules/{rule_id}" "Change a local proxy rule";
         PATCH "/proxy/rules/{rule_id}" "Change a local proxy rule";

@@ -5,6 +5,7 @@ mod auth;
 mod autoupdate;
 mod backup;
 mod bcrypt;
+mod caddyimport;
 mod catalogue;
 mod custom_hostnames;
 mod detect;
@@ -510,6 +511,26 @@ enum Command {
         #[arg(long)]
         login: bool,
     },
+    /// Turn a Caddyfile into proxy rules: prints them as a JSON array (what
+    /// POST /client/v4/proxy/rules takes, one by one, or the panel's import),
+    /// and on stderr what could not be carried over. `{$VAR}` is read from
+    /// this environment; `import <file>` relative to the Caddyfile.
+    CaddyImport {
+        caddyfile: PathBuf,
+        /// Only for these nodes (repeat; none: every node).
+        #[arg(long)]
+        node: Vec<String>,
+        /// The first rule's priority; the rest follow one by one.
+        #[arg(long, default_value_t = 100)]
+        priority: i32,
+    },
+    /// Print the bcrypt hash of a password read from stdin (for basic_auth;
+    /// what `caddy hash-password` gives).
+    HashPassword {
+        /// Work factor, 4 to 16.
+        #[arg(long, default_value_t = 10)]
+        cost: u32,
+    },
     /// A tunnel client: reach services of this network through the edge.
     Tunnel {
         #[command(subcommand)]
@@ -626,6 +647,35 @@ fn run_command(command: &Command) -> anyhow::Result<()> {
             let signature = release::sign(&key, &sha256).map_err(anyhow::Error::msg)?;
             let legacy = release::sign_legacy(&key, &sha256).map_err(anyhow::Error::msg)?;
             println!("sha256={sha256}\nsignature={signature}\nlegacy_signature={legacy}");
+        }
+        Command::CaddyImport { caddyfile, node, priority } => {
+            let text = std::fs::read_to_string(caddyfile).with_context(|| format!("reading {}", caddyfile.display()))?;
+            let opts = caddyimport::Options {
+                nodes: node.clone(),
+                priority: *priority,
+                base_dir: Some(caddyfile.parent().map(|p| p.to_path_buf()).unwrap_or_default()),
+                env: true,
+            };
+            let out = caddyimport::import(&text, &opts).map_err(anyhow::Error::msg)?;
+            for w in &out.warnings {
+                eprintln!("warning: {w}");
+            }
+            for r in &out.rules {
+                let mut rule: items::LocalProxyRule = serde_json::from_value(r.clone()).context("a converted rule")?;
+                if let Err(e) = rule.validate() {
+                    eprintln!("warning: rule '{}' will be refused: {}", rule.name, match e { store::StoreError::Invalid(m) => m, other => format!("{other:?}") });
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&out.rules)?);
+            eprintln!("{} rule(s)", out.rules.len());
+        }
+        Command::HashPassword { cost } => {
+            anyhow::ensure!((4..=16).contains(cost), "cost must be 4 to 16");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let password = line.trim_end_matches(['\r', '\n']);
+            anyhow::ensure!(!password.is_empty(), "no password on stdin");
+            println!("{}", bcrypt::hash(password.as_bytes(), *cost).map_err(anyhow::Error::msg)?);
         }
         Command::H3Get { .. } | Command::Mcp { .. } | Command::Tunnel { .. } | Command::AccelerateKey { .. } => unreachable!("handled by main"),
     }
