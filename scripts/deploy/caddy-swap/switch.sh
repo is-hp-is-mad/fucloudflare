@@ -122,6 +122,12 @@ if [ "$CMD" = try ]; then
         id=$(api POST /proxy/rules "$f" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["id"])') || continue
         ids+=("$id")
     done
+    # two harmless names nobody uses: one rule for any node, one for a node that calls itself "local"
+    for n in any local; do
+        nodes='[]'; [ $n = local ] && nodes='["local"]'
+        printf '{"name":"caddy-swap try %s","hosts":["caddy-swap-%s.invalid"],"nodes":%s,"respond":{"status":200,"body":"rule %s matched"}}' $n $n "$nodes" $n > "$TMP/t-$n.json"
+        id=$(api POST /proxy/rules "$TMP/t-$n.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["id"])') && ids+=("$id")
+    done
     echo "tried rule(s): ${ids[*]}"
     sleep 3
     api GET /proxy/rules | python3 -c 'import json,sys
@@ -131,7 +137,10 @@ for r in json.load(sys.stdin)["result"]:
     for v in --http1.1 --http2; do
         echo "== fucf direct $v"
         curl -sk $v -D - -o "$TMP/b" --max-time 10 "${PPARG[@]}" --resolve "$FIRST_HOST:${HTTPS##*:}:127.0.0.1" "https://$FIRST_HOST:${HTTPS##*:}$PROBE" | tr -d '\r'
-        head -c 200 "$TMP/b"; echo
+        grep -oE '<h1[^>]*>[^<]*|<p[^>]*>[^<]{0,120}' "$TMP/b" | head -4; echo
+    done
+    for n in any local; do
+        echo "== caddy-swap-$n.invalid: $(curl -sk --max-time 10 "${PPARG[@]}" --resolve "caddy-swap-$n.invalid:${HTTPS##*:}:127.0.0.1" "https://caddy-swap-$n.invalid:${HTTPS##*:}/" | head -c 200)"
     done
     for id in "${ids[@]}"; do api DELETE "/proxy/rules/$id" >/dev/null && echo "rule $id removed"; done
     exit 0
