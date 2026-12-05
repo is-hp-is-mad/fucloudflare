@@ -47,6 +47,15 @@ wait_fucf() {
 [ "$(id -u)" = 0 ] || die "run as root"
 [ -r "$ENV" ] || die "no $ENV"
 
+if [ "$CMD" = untry ]; then
+    # rules a "try" left behind: every caddy-swap rule but those of the latest apply
+    keep=$(cat "$LATEST/rule-ids" 2>/dev/null || true)
+    for id in $(api GET /proxy/rules | python3 -c 'import json,sys; print(" ".join(r["id"] for r in json.load(sys.stdin)["result"] if r["name"].startswith("caddy-swap")))'); do
+        grep -qx "$id" <<< "$keep" && continue
+        api DELETE "/proxy/rules/$id" >/dev/null && echo "rule $id removed"
+    done
+    exit 0
+fi
 if [ "$CMD" = rollback ]; then
     [ -e "$LATEST" ] || die "no $LATEST"
     exec bash "$(readlink -f "$LATEST")/rollback.sh"
@@ -124,6 +133,7 @@ if [ "$CMD" = try ]; then
     # HAProxy, Caddy and fucf.env stay as they are
     PPARG=(); [ "$(envval FUCF_PROXY_PROTOCOL)" = true ] && PPARG=(--haproxy-protocol)
     ids=()
+    trap 'for id in "${ids[@]}"; do api DELETE "/proxy/rules/$id" >/dev/null && echo "rule $id removed"; done; rm -rf "$TMP"' EXIT
     for f in "$TMP"/rule-*.json; do
         id=$(api POST /proxy/rules "$f" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["id"])') || continue
         ids+=("$id")
@@ -143,12 +153,11 @@ for r in json.load(sys.stdin)["result"]:
     for v in --http1.1 --http2; do
         echo "== fucf direct $v"
         curl -sk $v -D - -o "$TMP/b" --max-time 10 "${PPARG[@]}" --resolve "$FIRST_HOST:${HTTPS##*:}:127.0.0.1" "https://$FIRST_HOST:${HTTPS##*:}$PROBE" | tr -d '\r'
-        grep -oE '<h1[^>]*>[^<]*|<p[^>]*>[^<]{0,120}' "$TMP/b" | head -4; echo
+        { grep -oE '<h1[^>]*>[^<]*|<p[^>]*>[^<]{0,120}' "$TMP/b" || head -c 120 "$TMP/b"; } | head -4; echo
     done
     for n in any local; do
         echo "== caddy-swap-$n.invalid: $(curl -sk --max-time 10 "${PPARG[@]}" --resolve "caddy-swap-$n.invalid:${HTTPS##*:}:127.0.0.1" "https://caddy-swap-$n.invalid:${HTTPS##*:}/" | head -c 200)"
     done
-    for id in "${ids[@]}"; do api DELETE "/proxy/rules/$id" >/dev/null && echo "rule $id removed"; done
     exit 0
 fi
 [ "$CMD" = apply ] || die "unknown command $CMD"
