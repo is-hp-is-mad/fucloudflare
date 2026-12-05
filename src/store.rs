@@ -757,8 +757,9 @@ impl Snapshot {
             local_proxy_rules: {
                 let mut rules: Vec<LocalProxyRule> =
                     data.local_proxy_rules.iter().filter(|r| r.enabled).cloned().collect();
+                // at the same priority and prefix, a rule with conditions comes before one without
                 rules.sort_by_key(|r| {
-                    (r.priority, !r.exact_path, std::cmp::Reverse(r.path_prefix.len()), r.id.clone())
+                    (r.priority, !r.exact_path, std::cmp::Reverse(r.path_prefix.len()), r.matcher.is_empty(), r.id.clone())
                 });
                 rules
             },

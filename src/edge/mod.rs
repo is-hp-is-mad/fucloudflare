@@ -2,6 +2,7 @@
 //! (host lookup -> WAF -> worker -> cache -> origin).
 
 pub mod access;
+pub mod accesslog;
 pub mod aibots;
 pub mod cache;
 pub mod cachekey;
@@ -16,6 +17,7 @@ pub mod botfight;
 pub mod botscore;
 pub mod challenge;
 pub mod credcheck;
+pub mod docker;
 pub mod errpages;
 pub mod origins;
 pub mod reputation;
@@ -33,6 +35,8 @@ pub mod openapi;
 pub mod pageshield;
 pub mod probe;
 pub mod proxy;
+pub mod proxy_auth;
+pub mod proxy_match;
 pub mod quic_hello;
 pub mod quic_mux;
 pub mod reqlog;
@@ -2423,12 +2427,14 @@ impl Edge {
             let snap_cgi = self.store.snapshot();
             let listener_cgi = req.extensions().get::<proxy::ListenerInfo>().cloned();
             let node_name_cgi = self.node_name.get().map(String::as_str);
-            if let Some(rule) = proxy::match_rule(
+            let view = proxy_match::ReqView { method: req.method(), headers: req.headers(), query: req.uri().query(), ip };
+            if let Some(rule) = proxy::match_request(
                 &snap_cgi.local_proxy_rules,
                 node_name_cgi,
                 listener_cgi.as_ref(),
                 &host,
                 req.uri().path(),
+                &view,
             )
             .cloned()
             {
@@ -2530,7 +2536,8 @@ impl Edge {
 
         let listener = req.extensions().get::<proxy::ListenerInfo>().cloned();
         let node_name = self.node_name.get().map(String::as_str);
-        if let Some(rule) = proxy::match_rule(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path()).cloned() {
+        let view = proxy_match::ReqView { method: req.method(), headers: req.headers(), query: req.uri().query(), ip };
+        if let Some(rule) = proxy::match_request(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path(), &view).cloned() {
             return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
         }
 
@@ -2538,7 +2545,8 @@ impl Edge {
             if snap.find_zone(&host).is_some_and(|z| z.is_decoy(&host)) {
                 return Err(EdgeError::hang_up(format!("{host} is a decoy name")));
             }
-            if let Some(rule) = proxy::match_fallback(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path()).cloned() {
+            let view = proxy_match::ReqView { method: req.method(), headers: req.headers(), query: req.uri().query(), ip };
+            if let Some(rule) = proxy::match_fallback_request(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path(), &view).cloned() {
                 return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
             }
             crate::custom_hostnames::saw(&self.store, &snap, &host);

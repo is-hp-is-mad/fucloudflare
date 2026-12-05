@@ -1,7 +1,8 @@
 //! Native high-performance reverse proxy (`LocalProxyRule`) and Hysteria 2
 //! masquerade fallback.
 
-use super::{full, set_headers, streaming, strip_hop_by_hop, Body, Edge, EdgeError, ORIGIN_COOLDOWN};
+use super::proxy_match::{ReqView, Vars};
+use super::{full, streaming, strip_hop_by_hop, Body, Edge, EdgeError, ORIGIN_COOLDOWN};
 use crate::items::{LocalProxyRule, ProxyUpstream};
 use bytes::Bytes;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -65,12 +66,37 @@ fn rule_scope_ok(rule: &LocalProxyRule, node_name: Option<&str>, listener: Optio
 
 /// Match a non-fallback `LocalProxyRule` by node, port, host, and path.
 /// `rules` is expected to be pre-sorted by `(priority, !exact_path, Reverse(path_prefix.len()))`.
+/// A rule's further conditions (`match`) are not looked at: see [`match_request`].
 pub fn match_rule<'a>(
     rules: &'a [LocalProxyRule],
     node_name: Option<&str>,
     listener: Option<&ListenerInfo>,
     host: &str,
     path: &str,
+) -> Option<&'a LocalProxyRule> {
+    find_rule(rules, node_name, listener, host, path, None)
+}
+
+/// [`match_rule`] for a request, whose method, headers, query and address
+/// the rules' conditions (`match`) are held against.
+pub fn match_request<'a>(
+    rules: &'a [LocalProxyRule],
+    node_name: Option<&str>,
+    listener: Option<&ListenerInfo>,
+    host: &str,
+    path: &str,
+    req: &ReqView,
+) -> Option<&'a LocalProxyRule> {
+    find_rule(rules, node_name, listener, host, path, Some(req))
+}
+
+fn find_rule<'a>(
+    rules: &'a [LocalProxyRule],
+    node_name: Option<&str>,
+    listener: Option<&ListenerInfo>,
+    host: &str,
+    path: &str,
+    req: Option<&ReqView>,
 ) -> Option<&'a LocalProxyRule> {
     rules.iter().find(|r| {
         if r.is_fallback || !rule_scope_ok(r, node_name, listener) {
@@ -81,8 +107,15 @@ pub fn match_rule<'a>(
         } else {
             host_matches(&r.hosts, host)
         };
-        host_ok && path_matches(&r.path_prefix, r.exact_path, path)
+        host_ok && path_matches(&r.path_prefix, r.exact_path, path) && conditions_hold(r, path, req)
     })
+}
+
+fn conditions_hold(r: &LocalProxyRule, path: &str, req: Option<&ReqView>) -> bool {
+    match req {
+        Some(req) if !r.matcher.is_empty() => super::proxy_match::holds(&r.matcher, path, req),
+        _ => true,
+    }
 }
 
 /// Match a catch-all fallback rule (`is_fallback == true`) on Hysteria 2 front
@@ -94,6 +127,29 @@ pub fn match_fallback<'a>(
     host: &str,
     path: &str,
 ) -> Option<&'a LocalProxyRule> {
+    find_fallback(rules, node_name, listener, host, path, None)
+}
+
+/// [`match_fallback`] for a request, conditions (`match`) included.
+pub fn match_fallback_request<'a>(
+    rules: &'a [LocalProxyRule],
+    node_name: Option<&str>,
+    listener: Option<&ListenerInfo>,
+    host: &str,
+    path: &str,
+    req: &ReqView,
+) -> Option<&'a LocalProxyRule> {
+    find_fallback(rules, node_name, listener, host, path, Some(req))
+}
+
+fn find_fallback<'a>(
+    rules: &'a [LocalProxyRule],
+    node_name: Option<&str>,
+    listener: Option<&ListenerInfo>,
+    host: &str,
+    path: &str,
+    req: Option<&ReqView>,
+) -> Option<&'a LocalProxyRule> {
     let l = listener?;
     if !(l.is_front || l.is_proxy) {
         return None;
@@ -103,7 +159,7 @@ pub fn match_fallback<'a>(
             return false;
         }
         let host_ok = r.hosts.is_empty() || host_matches(&r.hosts, host);
-        host_ok && path_matches(&r.path_prefix, r.exact_path, path)
+        host_ok && path_matches(&r.path_prefix, r.exact_path, path) && conditions_hold(r, path, req)
     })
 }
 
@@ -175,8 +231,29 @@ fn join_upstream_path(base: &str, req_pq: &str) -> String {
     format!("{base}{req_pq}")
 }
 
-fn rewrite_proxy_pq(rule: &LocalProxyRule, req_pq: &str) -> String {
+/// Set `values` into `headers`, their placeholders filled in.
+fn set_expanded(headers: &mut HeaderMap, values: &std::collections::BTreeMap<String, String>, vars: &Vars) {
+    for (name, value) in values {
+        let value = vars.expand(value);
+        if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(&value)) {
+            headers.insert(n, v);
+        }
+    }
+}
+
+/// What a rule does to every answer: take some headers off, set others.
+fn finish(rule: &LocalProxyRule, vars: &Vars, headers: &mut HeaderMap) {
+    for name in &rule.strip_response_headers {
+        if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
+            headers.remove(hn);
+        }
+    }
+    set_expanded(headers, &rule.set_response_headers, vars);
+}
+
+fn rewrite_proxy_pq(rule: &LocalProxyRule, req_pq: &str, vars: &Vars) -> String {
     let (path, query) = req_pq.split_once('?').map_or((req_pq, None), |(p, q)| (p, Some(q)));
+    let mut query = query.map(str::to_string);
     let mut new_path = path.to_string();
     if rule.strip_prefix && rule.path_prefix != "/" {
         let prefix = rule.path_prefix.trim_end_matches('/');
@@ -191,6 +268,7 @@ fn rewrite_proxy_pq(rule: &LocalProxyRule, req_pq: &str) -> String {
         }
     }
     if let Some(rp) = &rule.rewrite_path {
+        let rp = vars.expand(rp);
         if rule.strip_prefix {
             let base = rp.trim_end_matches('/');
             new_path = if new_path == "/" {
@@ -199,7 +277,17 @@ fn rewrite_proxy_pq(rule: &LocalProxyRule, req_pq: &str) -> String {
                 format!("{base}{new_path}")
             };
         } else {
-            new_path = rp.clone();
+            // a query in the new address takes the place of the visitor's (as in Caddy)
+            match rp.split_once('?') {
+                Some((p, q)) => {
+                    new_path = p.to_string();
+                    query = (!q.is_empty()).then(|| q.to_string());
+                }
+                None => new_path = rp,
+            }
+        }
+        if !new_path.starts_with('/') {
+            new_path = format!("/{new_path}");
         }
     }
     match query {
@@ -209,14 +297,66 @@ fn rewrite_proxy_pq(rule: &LocalProxyRule, req_pq: &str) -> String {
 }
 
 /// Forward a request through a matched `LocalProxyRule` with streaming bodies,
-/// WebSocket `101` splicing, header manipulation, and multi-upstream failover.
+/// WebSocket `101` splicing, header manipulation, and multi-upstream failover;
+/// the rule's access log (`access_log`) gets a line for it.
 pub async fn forward(
     edge: &Edge,
     rule: &LocalProxyRule,
     ip: IpAddr,
     ssl: bool,
     host: &str,
+    req: Request<Body>,
+) -> Result<Response<Body>, EdgeError> {
+    let mut user = None;
+    let Some(log) = rule.access_log.as_deref().filter(|_| super::accesslog::enabled()) else {
+        return serve_rule(edge, rule, ip, ssl, host, req, &mut user).await;
+    };
+    let started = Instant::now();
+    let text = |name: header::HeaderName| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let (ua, referer) = (text(header::USER_AGENT), text(header::REFERER));
+    let method = req.method().as_str().to_string();
+    let uri = req.uri().path_and_query().map_or("/".to_string(), |p| p.as_str().to_string());
+    let proto = format!("{:?}", req.version());
+    let res = serve_rule(edge, rule, ip, ssl, host, req, &mut user).await;
+    let (status, size) = match &res {
+        Ok(r) => (
+            r.status().as_u16(),
+            r.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse().ok())
+                .or_else(|| hyper::body::Body::size_hint(r.body()).exact()),
+        ),
+        Err(e) => (e.status, None),
+    };
+    super::accesslog::record(
+        log,
+        &super::accesslog::Entry {
+            rule: &rule.name,
+            ip,
+            method: &method,
+            host,
+            uri: &uri,
+            proto: &proto,
+            status,
+            size,
+            duration: started.elapsed(),
+            user_agent: &ua,
+            referer: &referer,
+            user: user.as_deref(),
+        },
+    );
+    res
+}
+
+async fn serve_rule(
+    edge: &Edge,
+    rule: &LocalProxyRule,
+    ip: IpAddr,
+    ssl: bool,
+    host: &str,
     mut req: Request<Body>,
+    user_out: &mut Option<String>,
 ) -> Result<Response<Body>, EdgeError> {
     if rule.https_redirect && !ssl {
         let pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
@@ -226,49 +366,6 @@ pub async fn forward(
         if let Ok(hv) = HeaderValue::from_str(&format!("https://{authority}{pq}")) {
             out.headers_mut().insert(header::LOCATION, hv);
         }
-        return Ok(out);
-    }
-    if let Some(loc) = &rule.redirect_url {
-        let code = rule.redirect_status.unwrap_or(302);
-        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::FOUND);
-        let mut out = Response::new(full(Bytes::new()));
-        *out.status_mut() = status;
-        if let Ok(hv) = HeaderValue::from_str(loc) {
-            out.headers_mut().insert(header::LOCATION, hv);
-        }
-        for name in &rule.strip_response_headers {
-            if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
-                out.headers_mut().remove(hn);
-            }
-        }
-        set_headers(out.headers_mut(), &rule.set_response_headers);
-        return Ok(out);
-    }
-
-    // a fixed answer (Caddy's `respond`) or files (`file_server`): no upstream involved
-    let local = if let Some(r) = &rule.respond {
-        let mut out = Response::new(full(if req.method() == Method::HEAD { Bytes::new() } else { Bytes::from(r.body.clone()) }));
-        *out.status_mut() = StatusCode::from_u16(r.status).unwrap_or(StatusCode::OK);
-        let ct = r.content_type.as_deref().unwrap_or("text/plain; charset=utf-8");
-        if let Ok(v) = HeaderValue::from_str(ct) {
-            out.headers_mut().insert(header::CONTENT_TYPE, v);
-        }
-        Some(out)
-    } else if let Some(root) = &rule.file_root {
-        let raw_pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
-        let pq = rewrite_proxy_pq(rule, raw_pq);
-        let path = pq.split('?').next().unwrap_or("/");
-        Some(super::files::serve(root, &rule.index_files, path, req.method(), req.headers()).await)
-    } else {
-        None
-    };
-    if let Some(mut out) = local {
-        for name in &rule.strip_response_headers {
-            if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
-                out.headers_mut().remove(hn);
-            }
-        }
-        set_headers(out.headers_mut(), &rule.set_response_headers);
         return Ok(out);
     }
 
@@ -281,6 +378,78 @@ pub async fn forward(
         .map(|a| a.as_str().rsplit_once('@').map_or(a.as_str(), |(_, h)| h).to_string())
         .or_else(|| req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).map(str::to_string))
         .unwrap_or_else(|| host.to_string());
+    let mut vars = Vars::new(host, &orig_host_header, ssl, req.method(), req.uri().path(), req.uri().query(), req.headers(), ip);
+    vars.capture(&rule.matcher);
+
+    if let Some(ba) = &rule.basic_auth {
+        match super::proxy_auth::basic_user(ba, req.headers()).await {
+            Some(u) => {
+                *user_out = Some(u.clone());
+                vars.user = Some(u);
+            }
+            None => {
+                let mut out = super::proxy_auth::challenge(ba);
+                finish(rule, &vars, out.headers_mut());
+                return Ok(out);
+            }
+        }
+    }
+    if let Some(fa) = &rule.forward_auth {
+        match super::proxy_auth::forward_auth(edge, fa, &vars, ip, req.headers_mut()).await? {
+            Ok(()) => vars.headers = req.headers().clone(),
+            Err(out) => return Ok(out),
+        }
+    }
+
+    if let Some(loc) = &rule.redirect_url {
+        let code = rule.redirect_status.unwrap_or(302);
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::FOUND);
+        let mut out = Response::new(full(Bytes::new()));
+        *out.status_mut() = status;
+        if let Ok(hv) = HeaderValue::from_str(&vars.expand(loc)) {
+            out.headers_mut().insert(header::LOCATION, hv);
+        }
+        finish(rule, &vars, out.headers_mut());
+        return Ok(out);
+    }
+
+    // a fixed answer (Caddy's `respond`) or files (`file_server`): no upstream involved
+    let local = if let Some(r) = &rule.respond {
+        let body = if req.method() == Method::HEAD { Bytes::new() } else { Bytes::from(vars.expand(&r.body)) };
+        let mut out = Response::new(full(body));
+        *out.status_mut() = StatusCode::from_u16(r.status).unwrap_or(StatusCode::OK);
+        let ct = r.content_type.as_deref().unwrap_or("text/plain; charset=utf-8");
+        if let Ok(v) = HeaderValue::from_str(ct) {
+            out.headers_mut().insert(header::CONTENT_TYPE, v);
+        }
+        Some(out)
+    } else if let Some(root) = &rule.file_root {
+        let raw_pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        let pq = rewrite_proxy_pq(rule, raw_pq, &vars);
+        let mut path = pq.split('?').next().unwrap_or("/").to_string();
+        let mut answer = None;
+        if !rule.try_files.is_empty() {
+            // `{path}` in the candidates is the path below the rule's prefix
+            let mut v = vars.clone();
+            v.path = path.clone();
+            let candidates: Vec<String> = rule.try_files.iter().map(|t| v.expand(t)).collect();
+            match super::files::try_files(root, &candidates).await {
+                super::files::Tried::Path(p) => path = p,
+                super::files::Tried::Status(code) => answer = Some(super::files::status_only(code)),
+                super::files::Tried::Nothing => {}
+            }
+        }
+        Some(match answer {
+            Some(a) => a,
+            None => super::files::serve(root, &rule.index_files, &path, req.method(), req.headers()).await,
+        })
+    } else {
+        None
+    };
+    if let Some(mut out) = local {
+        finish(rule, &vars, out.headers_mut());
+        return Ok(out);
+    }
 
     let is_upgrade = super::websocket::is_upgrade(&req);
     let on_upgrade = super::websocket::client_side(&mut req);
@@ -294,7 +463,14 @@ pub async fn forward(
     if has_dot_segment(parts.uri.path()) {
         return Err(EdgeError::new(400, "Bad request", "the path has . or .. segments"));
     }
-    let req_pq = rewrite_proxy_pq(rule, raw_pq);
+    let req_pq = rewrite_proxy_pq(rule, raw_pq, &vars);
+    // nor may a rewritten one (with what the visitor sent filled in) leave it
+    let (new_path, new_query) = req_pq.split_once('?').map_or((req_pq.as_str(), None), |(p, q)| (p, Some(q)));
+    if has_dot_segment(new_path) {
+        return Err(EdgeError::new(400, "Bad request", "the rewritten path has . or .. segments"));
+    }
+    vars.path = new_path.to_string();
+    vars.query = new_query.map(str::to_string);
 
     let mut headers = parts.headers;
     strip_hop_by_hop(&mut headers);
@@ -331,6 +507,15 @@ pub async fn forward(
         headers.insert("x-real-ip", v);
     }
     headers.insert("x-forwarded-proto", HeaderValue::from_static(if ssl { "https" } else { "http" }));
+    // Caddy's `header_up -Name`; the fleet's loop counter stays
+    for name in &rule.strip_request_headers {
+        if name.eq_ignore_ascii_case("fucf-loop") {
+            continue;
+        }
+        if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
+            headers.remove(hn);
+        }
+    }
     let hops: u8 = headers
         .get("fucf-loop")
         .and_then(|v| v.to_str().ok())
@@ -339,7 +524,6 @@ pub async fn forward(
     if let Ok(v) = HeaderValue::from_str(&(hops.saturating_add(1)).to_string()) {
         headers.insert("fucf-loop", v);
     }
-    set_headers(&mut headers, &rule.set_request_headers);
 
     let empty_body = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS | Method::DELETE)
         && headers
@@ -359,12 +543,24 @@ pub async fn forward(
     for (idx, up) in candidates.iter().enumerate() {
         let (mut target, base_path) = super::upstream::Target::from_proxy_url(&up.url, up.tls_insecure)
             .map_err(|e| EdgeError::origin(502, super::ORIGIN_MISCONFIGURED, e))?;
+        // `{upstream_hostport}` is the upstream as written (`app:8080`)
+        vars.upstream = Some(if target.host.contains(':') { format!("[{}]:{}", target.host, target.port) } else { format!("{}:{}", target.host, target.port) });
         if rule.preserve_host {
             target.host_header = orig_host_header.clone();
         }
+        super::docker::resolve_target(&mut target).await;
         let upstream_uri: hyper::Uri = join_upstream_path(&base_path, &req_pq)
             .parse()
             .map_err(|_| EdgeError::new(400, "Bad request", "invalid request URI"))?;
+
+        let mut out_headers = headers.clone();
+        set_expanded(&mut out_headers, &rule.set_request_headers, &vars);
+        // a Host the rule sets (`header_up Host ...`) is the Host the upstream gets
+        if let Some(h) = out_headers.remove(header::HOST) {
+            if let Ok(h) = h.to_str() {
+                target.host_header = h.to_string();
+            }
+        }
 
         let attempt_body = if empty_body {
             full(Bytes::new())
@@ -375,7 +571,7 @@ pub async fn forward(
         let mut out_req = Request::new(attempt_body);
         *out_req.method_mut() = method.clone();
         *out_req.uri_mut() = upstream_uri;
-        *out_req.headers_mut() = headers.clone();
+        *out_req.headers_mut() = out_headers;
 
         match edge.upstream.send(&target, out_req).await {
             Ok(resp) => {
@@ -412,33 +608,18 @@ pub async fn forward(
         let mut out = Response::new(full(Bytes::new()));
         *out.status_mut() = rparts.status;
         *out.headers_mut() = rparts.headers;
-        for name in &rule.strip_response_headers {
-            if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
-                out.headers_mut().remove(hn);
-            }
-        }
-        set_headers(out.headers_mut(), &rule.set_response_headers);
+        finish(rule, &vars, out.headers_mut());
         return Ok(out);
     }
 
     let (mut rparts, rbody) = resp.into_parts();
     strip_hop_by_hop(&mut rparts.headers);
-    for name in &rule.strip_response_headers {
-        if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
-            rparts.headers.remove(hn);
-        }
-    }
-    set_headers(&mut rparts.headers, &rule.set_response_headers);
+    finish(rule, &vars, &mut rparts.headers);
     if rule.mask_upstream_errors && rparts.status.as_u16() >= 400 {
         let mut out = Response::new(full(Bytes::from_static(b"not found")));
         *out.status_mut() = StatusCode::NOT_FOUND;
         out.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
-        for name in &rule.strip_response_headers {
-            if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
-                out.headers_mut().remove(hn);
-            }
-        }
-        set_headers(out.headers_mut(), &rule.set_response_headers);
+        finish(rule, &vars, out.headers_mut());
         return Ok(out);
     }
     Ok(Response::from_parts(rparts, streaming(rbody)))
@@ -1149,5 +1330,132 @@ mod tests {
         T: bytes::Buf,
     {
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    }
+
+    /// Caddy's matchers, placeholders, `header_up`, `rewrite` with a query,
+    /// `basicauth`, `forward_auth`, `try_files` and per-site access logs.
+    #[tokio::test]
+    async fn caddy_matchers_placeholders_auth_try_files_and_logs() {
+        let up = spawn_http_server(|req: Request<hyper::body::Incoming>| async move {
+            let h = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+            let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+            Response::new(full(format!("up|{}|{}|{}|{}|{}|{}", pq, h("host"), h("x-who"), h("x-up"), h("x-secret"), h("remote-user"))))
+        })
+        .await;
+        // the auth service: lets in `Bearer good`, says who it is
+        let auth = spawn_http_server(|req: Request<hyper::body::Incoming>| async move {
+            let ok = req.headers().get("authorization").is_some_and(|v| v == "Bearer good");
+            let fwd = req.headers().get("x-forwarded-uri").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let mut r = Response::new(full(if ok { String::new() } else { format!("denied {fwd}") }));
+            if ok {
+                r.headers_mut().insert("x-auth-user", HeaderValue::from_static("carol"));
+            } else {
+                *r.status_mut() = StatusCode::UNAUTHORIZED;
+                r.headers_mut().insert("www-authenticate", HeaderValue::from_static("Bearer"));
+            }
+            r
+        })
+        .await;
+        let files = std::env::temp_dir().join(format!("fucf-tryfiles-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(files.join("assets")).unwrap();
+        std::fs::write(files.join("index.html"), "spa shell").unwrap();
+        std::fs::write(files.join("assets/app.js"), "js!").unwrap();
+        crate::edge::files::set_allowed_roots(vec![files.clone()]);
+        let logs = std::env::temp_dir().join(format!("fucf-logs-{}", uuid::Uuid::new_v4().simple()));
+        let _ = crate::edge::accesslog::start(logs.clone());
+        let hash = crate::bcrypt::hash(b"s3cret", 4).unwrap();
+
+        let (store, dir) = make_store();
+        let save = |v: serde_json::Value| store.save_proxy_rule(None, v).unwrap();
+        save(json!({ "name": "api-post", "hosts": ["m.example"], "path_prefix": "/api",
+            "match": {"methods": ["POST"], "headers": {"X-Kind": ["json*"]}},
+            "upstreams": [{"url": format!("http://{up}")}],
+            "rewrite_path": "/v2{path}?kind=post&{query}",
+            "set_request_headers": {"X-Who": "{remote_host} {method} {header.X-Kind}", "Host": "{upstream_hostport}"},
+            "set_response_headers": {"X-Seen": "{http.request.uri.path}"} }));
+        save(json!({ "name": "api-debug", "hosts": ["m.example"], "path_prefix": "/api",
+            "match": {"query": {"debug": ["1"]}, "not": [{"remote_ip": ["10.0.0.0/8"]}]},
+            "respond": {"status": 200, "body": "debug for {remote} at {path} q={query.debug}"} }));
+        save(json!({ "name": "api-other", "hosts": ["m.example"], "path_prefix": "/api",
+            "match": {"path_regex": "^/api/(?P<ver>v[0-9]+)/"},
+            "upstreams": [{"url": format!("http://{up}")}],
+            "set_request_headers": {"X-Up": "{re.ver}/{re.1}"}, "strip_request_headers": ["X-Secret"] }));
+        save(json!({ "name": "api", "hosts": ["m.example"], "path_prefix": "/api", "respond": {"status": 404, "body": "no"} }));
+        save(json!({ "name": "private", "hosts": ["m.example"], "path_prefix": "/private",
+            "basic_auth": {"realm": "team", "users": {"alice": hash}},
+            "upstreams": [{"url": format!("http://{up}")}], "set_request_headers": {"X-Who": "{http.auth.user.id}"},
+            "access_log": "m-private" }));
+        save(json!({ "name": "sso", "hosts": ["m.example"], "path_prefix": "/sso",
+            "forward_auth": {"url": format!("http://{auth}"), "uri": "/verify", "copy_headers": ["X-Auth-User>Remote-User"]},
+            "upstreams": [{"url": format!("http://{up}")}] }));
+        save(json!({ "name": "spa", "hosts": ["m.example"], "path_prefix": "/app", "strip_prefix": true,
+            "file_root": files.to_string_lossy(), "try_files": ["{path}", "/index.html"] }));
+        save(json!({ "name": "gone", "hosts": ["m.example"], "path_prefix": "/gone", "strip_prefix": true,
+            "file_root": files.to_string_lossy(), "try_files": ["{path}", "=410"] }));
+
+        let edge = make_edge(store.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(crate::edge::serve(listener, edge, None, false));
+        let ask = |raw: String| async move {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out).await;
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let get = |extra: &str, line: &str| format!("{line} HTTP/1.1\r\nHost: m.example\r\n{extra}Connection: close\r\n\r\n");
+
+        // method + header glob: the rewrite keeps the query after its own, Host is the upstream's
+        let got = ask(format!("POST /api/items?a=1 HTTP/1.1\r\nHost: m.example\r\nX-Kind: json-v1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+        assert!(got.ends_with(&format!("up|/v2/api/items?kind=post&a=1|{up}|127.0.0.1 POST json-v1|-|-|-")), "{got}");
+        // as in Caddy, the path is the rewritten one by now
+        assert!(got.contains("x-seen: /v2/api/items"), "{got}");
+        // a GET is not the POST rule's; the query one answers itself
+        let got = ask(get("", "GET /api/x?debug=1")).await;
+        assert!(got.ends_with("debug for 127.0.0.1 at /api/x q=1"), "{got}");
+        // regex groups as placeholders; the visitor's X-Secret does not go on
+        let got = ask(get("X-Secret: hush\r\n", "GET /api/v3/users")).await;
+        assert!(got.ends_with("|-|v3/v3|-|-"), "{got}");
+        // nothing else matches: the plain rule
+        assert!(ask(get("", "GET /api/zzz")).await.ends_with("no"));
+
+        // basic auth: asked for, refused, let in
+        let got = ask(get("", "GET /private/x")).await;
+        assert!(got.starts_with("HTTP/1.1 401") && got.contains("www-authenticate: Basic realm=\"team\""), "{got}");
+        let b64 = |s: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s);
+        let got = ask(get(&format!("Authorization: Basic {}\r\n", b64("alice:wrong")), "GET /private/x")).await;
+        assert!(got.starts_with("HTTP/1.1 401"), "{got}");
+        let got = ask(get(&format!("Authorization: Basic {}\r\n", b64("alice:s3cret")), "GET /private/x")).await;
+        assert!(got.starts_with("HTTP/1.1 200") && got.contains("|alice|"), "{got}");
+
+        // forward auth: the service's answer goes back as it is; its header goes up, never the visitor's
+        let got = ask(get("Remote-User: mallory\r\n", "GET /sso/page?x=1")).await;
+        assert!(got.starts_with("HTTP/1.1 401") && got.ends_with("denied /sso/page?x=1"), "{got}");
+        let got = ask(get("Authorization: Bearer good\r\nRemote-User: mallory\r\n", "GET /sso/page")).await;
+        assert!(got.ends_with("|carol"), "{got}");
+
+        // try_files: files that are there, else the SPA shell; or a status
+        assert!(ask(get("", "GET /app/assets/app.js")).await.ends_with("js!"));
+        assert!(ask(get("", "GET /app/some/route")).await.ends_with("spa shell"));
+        assert!(ask(get("", "GET /gone/nothing")).await.starts_with("HTTP/1.1 410"));
+        assert!(ask(get("", "GET /gone/index.html")).await.ends_with("spa shell"));
+
+        // the private rule's log has its lines (the writer is a thread: give it a moment)
+        let mut lines = 0;
+        for _ in 0..50 {
+            lines = std::fs::read_to_string(logs.join("m-private.log")).map_or(0, |t| t.lines().count());
+            if lines >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(lines, 3);
+        let last: serde_json::Value = serde_json::from_str(std::fs::read_to_string(logs.join("m-private.log")).unwrap().lines().last().unwrap()).unwrap();
+        assert_eq!(last["status"], 200);
+        assert_eq!(last["user_id"], "alice");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(files);
+        let _ = std::fs::remove_dir_all(logs);
     }
 }
