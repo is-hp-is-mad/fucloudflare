@@ -46,6 +46,7 @@
     (document.body || document.documentElement).appendChild(host);
     var box = root.querySelector ? root.querySelector("#x") : host.querySelector("#x"), err = root.querySelector ? root.querySelector("#e") : host.querySelector("#e");
     var shown = performance.now();
+    watchPress(box.parentNode || box);
     box.addEventListener("click", function (e) {
       box.disabled = true;
       post(cfg, report(cfg, n, ms, "click", s, clickOf(e, shown)), function (r) {

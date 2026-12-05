@@ -162,6 +162,11 @@ pub struct ChallengeWidget {
     /// Cloudflare's widget mode; only `managed` (a click when in doubt) is done here.
     #[serde(default = "managed")]
     pub mode: String,
+    /// How hard the check is: `auto` (the zone's security level, at least
+    /// medium), `high` (at least high), `max` (as under attack: the most
+    /// work, the longest probe, the least doubt forgiven). See [`widget_level`].
+    #[serde(default = "auto", skip_serializing_if = "is_auto")]
+    pub difficulty: String,
     /// SHA-256 of the secret. Never shown, never logged.
     #[serde(default)]
     pub secret_sha256: String,
@@ -183,6 +188,7 @@ impl ChallengeWidget {
             "name": self.name,
             "domains": self.domains,
             "mode": self.mode,
+            "difficulty": if self.difficulty.is_empty() { "auto" } else { self.difficulty.as_str() },
             "created_on": self.created_on,
             "modified_on": self.modified_on,
         })
@@ -213,7 +219,7 @@ impl ChallengeWidget {
         let mut w = match old {
             Some(old) => old.clone(),
             None if count >= MAX_WIDGETS => return invalid(format!("at most {MAX_WIDGETS} widgets")),
-            None => ChallengeWidget { mode: managed(), ..Default::default() },
+            None => ChallengeWidget { mode: managed(), difficulty: auto(), ..Default::default() },
         };
         let text = |key: &str, v: &Value| v.as_str().map(str::to_string).ok_or_else(|| StoreError::Invalid(format!("{key} must be a string")));
         for (key, value) in body {
@@ -221,6 +227,7 @@ impl ChallengeWidget {
                 "name" => w.name = text("name", &value)?.trim().to_string(),
                 "domains" => w.domains = domains(&value)?,
                 "mode" => w.mode = text("mode", &value)?.trim().to_string(),
+                "difficulty" => w.difficulty = text("difficulty", &value)?.trim().to_ascii_lowercase(),
                 // the server's own fields, sent back as they were shown
                 "id" | "sitekey" => match old {
                     Some(old) if value.as_str() == Some(old.id.as_str()) => {}
@@ -244,6 +251,12 @@ impl ChallengeWidget {
         }
         if w.domains.is_empty() {
             return invalid("domains must name at least one host name");
+        }
+        if w.difficulty.is_empty() {
+            w.difficulty = auto();
+        }
+        if !DIFFICULTIES.contains(&w.difficulty.as_str()) {
+            return invalid(format!("difficulty '{}': one of auto, high, max", w.difficulty));
         }
         if w.mode != "managed" {
             return invalid(format!("mode '{}': only managed is supported (a click is asked for when the browser looks doubtful)", w.mode));
@@ -381,9 +394,15 @@ impl WidgetTicket {
             issued,
             bits: level.bits(),
             click,
-            nonce: nonce(),
+            // `p` marks a ticket whose page answers the browser probe (nodes from before it take the ticket and ignore that)
+            nonce: format!("p{}", &nonce()[1..]),
             level,
         }
+    }
+
+    /// Does the page have to answer the browser probe? (See challenge::Ticket::probing.)
+    pub fn probing(&self) -> bool {
+        self.nonce.starts_with('p')
     }
 
     fn payload(&self) -> String {
@@ -440,6 +459,25 @@ pub fn widget_level(zone_level: Level) -> Level {
         Level::High | Level::UnderAttack => zone_level,
         _ => Level::Medium,
     }
+}
+
+/// [`widget_level`] with the widget's own `difficulty` on top.
+pub fn widget_level_for(zone_level: Level, difficulty: &str) -> Level {
+    match (difficulty, widget_level(zone_level)) {
+        ("max", _) => Level::UnderAttack,
+        ("high", Level::Medium) => Level::High,
+        (_, level) => level,
+    }
+}
+
+const DIFFICULTIES: [&str; 3] = ["auto", "high", "max"];
+
+fn auto() -> String {
+    "auto".to_string()
+}
+
+fn is_auto(d: &String) -> bool {
+    d.is_empty() || d == "auto"
 }
 
 /// What a node remembers of the tokens (or puzzles) it accepted, to accept
@@ -551,7 +589,8 @@ fn script() -> Response<Body> {
     let mut resp = Response::new(full(SCRIPT));
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+    // short: a change to what the page answers reaches browsers soon
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=600"));
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     resp
 }
@@ -598,7 +637,7 @@ fn ticket(edge: &Edge, ip: IpAddr, req: &Request<Body>, host: &str) -> Response<
     }
     let Some(sitekey) = query_param(req.uri().query(), "sitekey") else { return refuse(StatusCode::BAD_REQUEST, "missing_sitekey") };
     let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    let visitor = Visitor { ip, ssl: false, host, headers: req.headers(), threat: threat(edge, ip, ua) };
+    let visitor = Visitor { ip, ssl: false, host, headers: req.headers(), threat: threat(edge, ip, ua), ja4: None };
     match ticket_config(&edge.store, &edge.waf, sitekey, &visitor, unix_now()) {
         Ok(cfg) => answer(StatusCode::OK, cfg),
         Err(code) => refuse(StatusCode::FORBIDDEN, code),
@@ -614,6 +653,8 @@ pub struct Visitor<'a> {
     pub headers: &'a HeaderMap,
     /// How bad the address looks (see [`super::reputation`]).
     pub threat: i64,
+    /// The TLS fingerprint of the connection (see challenge::ja4_of).
+    pub ja4: Option<&'a str>,
 }
 
 impl Visitor<'_> {
@@ -632,14 +673,15 @@ pub fn ticket_config(store: &Store, waf: &Waf, sitekey: &str, visitor: &Visitor,
     }
     let snap = store.snapshot();
     let Some(zone) = snap.find_zone(host).filter(|z| Edge::serves(z, host)) else { return Err("not_allowed") };
-    if !store.get_challenge_widget(sitekey).is_some_and(|w| w.allows(host)) {
-        return Err("not_allowed");
-    }
-    let level = widget_level(Level::of(&zone.zone.settings.security_level));
-    // an address that looks bad is asked to click, as the zone's own challenge would ask it
+    let Some(widget) = store.get_challenge_widget(sitekey).filter(|w| w.allows(host)) else { return Err("not_allowed") };
+    let level = widget_level_for(Level::of(&zone.zone.settings.security_level), &widget.difficulty);
+    // an address that looks bad is asked to click, as the zone's own challenge would ask it;
+    // one that keeps failing is asked for more
     let click = level.challenge(visitor.threat) == Some(true);
+    let (level, click) = challenge::escalate(level, click, challenge::strikes(waf, visitor.ip));
     let t = WidgetTicket::at(sitekey, host, visitor.ip, visitor.user_agent(), click, level, now);
-    Ok(json!({ "t": t.seal(waf), "b": t.bits, "c": click, "v": ANSWER_PATH }))
+    let probe = challenge::probes(waf, &t.nonce, level).swap_remove(0);
+    Ok(json!({ "t": t.seal(waf), "b": t.bits, "c": click, "v": ANSWER_PATH, "p": super::probe::json(&probe) }))
 }
 
 enum ReadError {
@@ -688,7 +730,8 @@ async fn answer_puzzle(edge: Arc<Edge>, ip: IpAddr, ssl: bool, req: Request<Body
         Err(ReadError::Unreadable) => return refuse(StatusCode::BAD_REQUEST, "unreadable"),
     };
     let Ok(report) = serde_json::from_slice::<Value>(&bytes) else { return refuse(StatusCode::BAD_REQUEST, "unreadable") };
-    let visitor = Visitor { ip, ssl, host: &host, headers: &parts.headers, threat: 0 };
+    let ja4 = challenge::ja4_of(&parts.extensions);
+    let visitor = Visitor { ip, ssl, host: &host, headers: &parts.headers, threat: 0, ja4: ja4.as_deref() };
     judge(&edge.waf, &edge.store, used_tickets(), &visitor, &report, &ray, unix_now())
 }
 
@@ -723,7 +766,11 @@ pub fn judge(waf: &Waf, store: &Store, tickets: &Replay, visitor: &Visitor, repo
     if ticket.click && !clicked {
         return answer(StatusCode::OK, json!({ "ok": false, "need": "click" }));
     }
-    let (outcome, score, why) = challenge::assess_at(report, visitor.headers, visitor.ssl, clicked, ticket.level);
+    let (outcome, score, why) = if ticket.probing() && !challenge::probe_passed(waf, &ticket.nonce, ticket.level, &report["pv"], ray) {
+        (Outcome::Fail(if report["pv"].is_array() { "probe_failed" } else { "probe_missing" }), 0, Vec::new())
+    } else {
+        challenge::assess_at(report, visitor.headers, visitor.ssl, clicked, ticket.level, visitor.ja4)
+    };
     tracing::info!(%ray, client = %ip, sitekey = %ticket.sitekey, score, clicked, signals = ?why, "widget answer: {outcome:?}");
     if outcome == Outcome::NeedClick {
         return answer(StatusCode::OK, json!({ "ok": false, "need": "click" }));
@@ -732,6 +779,11 @@ pub fn judge(waf: &Waf, store: &Store, tickets: &Replay, visitor: &Visitor, repo
         Use::First => {}
         Use::Again => return refuse(StatusCode::FORBIDDEN, "used"),
         Use::Full => return refuse(StatusCode::SERVICE_UNAVAILABLE, "busy"),
+    }
+    match outcome {
+        Outcome::Pass => challenge::forgive(waf, ip),
+        Outcome::Fail(_) => challenge::strike(waf, ip),
+        Outcome::NeedClick => {}
     }
     match outcome {
         Outcome::Pass => {
@@ -966,9 +1018,11 @@ mod tests {
     }
 
     /// What a desktop Chrome that a person uses reports (the zone challenge's fixture).
-    fn person(sealed: &str, n: u64, mode: &str) -> Value {
+    /// What a desktop Chrome a person uses answers to the puzzle `sealed` (the probe too, when the ticket opens here).
+    fn person(waf: &Waf, sealed: &str, n: u64, mode: &str) -> Value {
+        let pv = WidgetTicket::open(waf, sealed).map(|t| super::super::probe::answer(&super::super::probe::json(&challenge::probes(waf, &t.nonce, t.level)[0])));
         json!({
-            "t": sealed, "n": n, "m": mode, "ms": 900,
+            "t": sealed, "n": n, "m": mode, "ms": 900, "pv": pv,
             "s": {
                 "wd": false, "auto": [], "ua": CHROME, "uad": { "m": false, "p": "Windows", "b": ["Chromium", "Google Chrome"] },
                 "langs": 3, "plug": 5, "hc": 8, "scr": [1920, 1080, 1920, 1040, 24], "win": [1536, 760, 1550, 870],
@@ -981,7 +1035,8 @@ mod tests {
         })
     }
 
-    fn solve(sealed: &str, bits: u8) -> u64 {
+    fn solve(waf: &Waf, sealed: &str) -> u64 {
+        let bits = WidgetTicket::open(waf, sealed).map(|t| t.bits).or_else(|| challenge::Ticket::open(waf, sealed).map(|t| t.bits)).unwrap();
         (0u64..).find(|n| challenge::work_done(sealed, *n, bits)).unwrap()
     }
 
@@ -1007,7 +1062,7 @@ mod tests {
 
     /// The test visitor, over HTTPS, at `host`.
     fn at<'a>(host: &'a str, headers: &'a HeaderMap, threat: i64) -> Visitor<'a> {
-        Visitor { ip: visitor(), ssl: true, host, headers, threat }
+        Visitor { ip: visitor(), ssl: true, host, headers, threat, ja4: None }
     }
 
     fn token(waf: &Waf, sitekey: &str, host: &str, issued: u64) -> String {
@@ -1048,6 +1103,12 @@ mod tests {
         let new = |body: Value| ChallengeWidget::build(None, body, Some(kept.clone()), 0);
         let w = new(json!({ "name": " signup ", "domains": [SHOP] })).unwrap();
         assert_eq!((w.name.as_str(), w.mode.as_str(), w.secret_sha256.as_str()), ("signup", "managed", kept.as_str()));
+        assert_eq!((w.difficulty.as_str(), w.public()["difficulty"].clone()), ("auto", json!("auto")));
+        let max = new(json!({ "name": "x", "domains": [SHOP], "difficulty": "MAX" })).unwrap();
+        assert_eq!((max.difficulty.as_str(), max.public()["difficulty"].clone()), ("max", json!("max")));
+        assert!(serde_json::to_value(&w).unwrap().get("difficulty").is_none(), "kept as before when not set");
+        assert_eq!(serde_json::from_value::<ChallengeWidget>(json!({ "id": "a", "name": "x" })).unwrap().public()["difficulty"], json!("auto"));
+        assert!(new(json!({ "name": "x", "domains": [SHOP], "difficulty": "hard" })).is_err());
         // Cloudflare's defaults are fine, anything else is refused, never left out
         assert!(new(json!({ "name": "x", "domains": [SHOP], "mode": "managed", "region": "world", "bot_fight_mode": false, "clearance_level": "no_clearance", "offlabel": false, "ephemeral_id": false })).is_ok());
         for body in [
@@ -1388,7 +1449,9 @@ mod tests {
         let h = chrome_headers();
         let cfg = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 0), now).unwrap();
         let t = WidgetTicket::open(&waf, cfg["t"].as_str().unwrap()).unwrap();
-        assert_eq!((t.sitekey.as_str(), t.host.as_str(), t.ip, t.bits, t.click, t.level), (w.id.as_str(), SHOP, visitor(), 17, false, Level::Medium));
+        assert_eq!((t.sitekey.as_str(), t.host.as_str(), t.ip, t.bits, t.click, t.level), (w.id.as_str(), SHOP, visitor(), 19, false, Level::Medium));
+        assert!(t.probing());
+        assert_eq!(cfg["p"].as_array().map(Vec::len), Some(Level::Medium.probe_steps()));
         assert_eq!(t.ua, challenge::ua_digest(CHROME));
         assert_eq!(cfg["v"], ANSWER_PATH);
         // an unknown sitekey, a host the widget does not list, a host that is not proxied, a name of no zone: all alike
@@ -1400,13 +1463,18 @@ mod tests {
         let zone = store.snapshot().find_zone(SHOP).unwrap().zone.id.clone();
         store.update_setting(&zone, "security_level", json!("off")).unwrap();
         let off = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 90), now).unwrap();
-        assert_eq!((off["b"].clone(), off["c"].clone()), (json!(17), json!(true)));
+        assert_eq!((off["b"].clone(), off["c"].clone()), (json!(19), json!(true)));
         store.update_setting(&zone, "security_level", json!("under_attack")).unwrap();
         let hard = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 0), now).unwrap();
         assert_eq!(WidgetTicket::open(&waf, hard["t"].as_str().unwrap()).unwrap().level, Level::UnderAttack);
         assert_eq!(widget_level(Level::Off), Level::Medium);
         assert_eq!(widget_level(Level::Low), Level::Medium);
         assert_eq!(widget_level(Level::High), Level::High);
+        // the widget's own difficulty on top
+        assert_eq!(widget_level_for(Level::Off, "high"), Level::High);
+        assert_eq!(widget_level_for(Level::UnderAttack, "high"), Level::UnderAttack);
+        assert_eq!(widget_level_for(Level::Low, "max"), Level::UnderAttack);
+        assert_eq!(widget_level_for(Level::High, "auto"), Level::High);
     }
 
     #[tokio::test]
@@ -1418,16 +1486,52 @@ mod tests {
         let h = chrome_headers();
         let cfg = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 0), now).unwrap();
         let sealed = cfg["t"].as_str().unwrap().to_string();
-        let n = solve(&sealed, 17);
-        let (status, r) = body_json(judge(&waf, &store, &tickets, &at(SHOP, &h, 0), &person(&sealed, n, "auto"), "ray", now + 1)).await;
+        let n = solve(&waf, &sealed);
+        let (status, r) = body_json(judge(&waf, &store, &tickets, &at(SHOP, &h, 0), &person(&waf, &sealed, n, "auto"), "ray", now + 1)).await;
         assert_eq!((status, r["ok"].clone()), (StatusCode::OK, json!(true)), "{r}");
         let tok = r["token"].as_str().unwrap().to_string();
         let v = check(&store, &waf, &tokens, &VerifyInput { remoteip: Some("198.51.100.7".into()), ..input(&secret, &tok) }, now + 2);
         assert_eq!((v.success, v.hostname.as_deref()), (true, Some(SHOP)), "{v:?}");
         assert_eq!(check(&store, &waf, &tokens, &input(&secret, &tok), now + 3).errors, vec!["timeout-or-duplicate"]);
         // the puzzle is spent: answering it again gets no second token
-        let (status, r) = body_json(judge(&waf, &store, &tickets, &at(SHOP, &h, 0), &person(&sealed, n, "auto"), "ray", now + 4)).await;
+        let (status, r) = body_json(judge(&waf, &store, &tickets, &at(SHOP, &h, 0), &person(&waf, &sealed, n, "auto"), "ray", now + 4)).await;
         assert_eq!((status, r["code"].clone()), (StatusCode::FORBIDDEN, json!("used")));
+    }
+
+    #[tokio::test]
+    async fn the_browser_probe_has_to_be_answered_right() {
+        let (store, w, _) = site().await;
+        let waf = Waf::new();
+        let tickets = Replay::new(100);
+        let now = unix_now();
+        let h = chrome_headers();
+        let fresh = || {
+            let cfg = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 0), now).unwrap();
+            let sealed = cfg["t"].as_str().unwrap().to_string();
+            let n = solve(&waf, &sealed);
+            (sealed, n)
+        };
+        let code = |r: (StatusCode, Value)| r.1["code"].as_str().unwrap_or_default().to_string();
+        let try_ = |report: Value| judge(&waf, &store, &tickets, &at(SHOP, &h, 0), &report, "ray", now);
+
+        // what layout rounds a pixel off is forgiven
+        let (sealed, n) = fresh();
+        let mut a = person(&waf, &sealed, n, "auto");
+        let steps = challenge::probes(&waf, &WidgetTicket::open(&waf, &sealed).unwrap().nonce, Level::Medium).swap_remove(0);
+        let i = (0..steps.len()).find(|i| !matches!(steps[*i], super::super::probe::Op::Select { .. } | super::super::probe::Op::Text { .. })).unwrap();
+        a["pv"][i] = json!(a["pv"][i].as_i64().unwrap() + 1);
+        assert_eq!(body_json(try_(a)).await.1["ok"], json!(true));
+        let (sealed, n) = fresh();
+        let mut a = person(&waf, &sealed, n, "auto");
+        a.as_object_mut().unwrap().remove("pv");
+        assert_eq!(code(body_json(try_(a)).await), "probe_missing", "an emulated DOM, or a script from before the probe");
+        let (sealed, n) = fresh();
+        let mut a = person(&waf, &sealed, n, "auto");
+        let first = a["pv"][0].as_i64().unwrap();
+        a["pv"][0] = json!(first + 40);
+        assert_eq!(code(body_json(try_(a)).await), "probe_failed");
+        // two failures from the address: the next puzzle asks for a click
+        assert_eq!(ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 0), now).unwrap()["c"], json!(true));
     }
 
     #[tokio::test]
@@ -1440,60 +1544,60 @@ mod tests {
         let fresh = |threat: i64| {
             let cfg = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, threat), now).unwrap();
             let sealed = cfg["t"].as_str().unwrap().to_string();
-            let n = solve(&sealed, 17);
+            let n = solve(&waf, &sealed);
             (sealed, n)
         };
         let judge_at = |headers: &HeaderMap, ip: IpAddr, host: &str, report: &Value, when: u64| {
-            judge(&waf, &store, &tickets, &Visitor { ip, ssl: true, host, headers, threat: 0 }, report, "ray", when)
+            judge(&waf, &store, &tickets, &Visitor { ip, ssl: true, host, headers, threat: 0, ja4: None }, report, "ray", when)
         };
         let code = |r: (StatusCode, Value)| r.1["code"].as_str().unwrap_or_default().to_string();
 
         let (sealed, n) = fresh(0);
         let wrong = (0u64..).find(|m| !challenge::work_done(&sealed, *m, 17)).unwrap();
-        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&sealed, wrong, "auto"), now)).await), "bad_work");
-        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&sealed, n, "auto"), now + TICKET_SECS + 1)).await), "expired");
-        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&sealed, n, "auto"), now - 60)).await), "expired", "from the future");
-        assert_eq!(code(body_json(judge_at(&h, "203.0.113.9".parse().unwrap(), SHOP, &person(&sealed, n, "auto"), now)).await), "other_visitor");
+        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&waf, &sealed, wrong, "auto"), now)).await), "bad_work");
+        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&waf, &sealed, n, "auto"), now + TICKET_SECS + 1)).await), "expired");
+        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&waf, &sealed, n, "auto"), now - 60)).await), "expired", "from the future");
+        assert_eq!(code(body_json(judge_at(&h, "203.0.113.9".parse().unwrap(), SHOP, &person(&waf, &sealed, n, "auto"), now)).await), "other_visitor");
         let mut other_ua = h.clone();
         other_ua.insert(header::USER_AGENT, HeaderValue::from_static("curl/8"));
-        assert_eq!(code(body_json(judge_at(&other_ua, visitor(), SHOP, &person(&sealed, n, "auto"), now)).await), "other_visitor");
-        assert_eq!(code(body_json(judge_at(&h, visitor(), "direct.example.com", &person(&sealed, n, "auto"), now)).await), "other_host");
-        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person("fcfwt1.x.y", n, "auto"), now)).await), "bad_ticket");
+        assert_eq!(code(body_json(judge_at(&other_ua, visitor(), SHOP, &person(&waf, &sealed, n, "auto"), now)).await), "other_visitor");
+        assert_eq!(code(body_json(judge_at(&h, visitor(), "direct.example.com", &person(&waf, &sealed, n, "auto"), now)).await), "other_host");
+        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&waf, "fcfwt1.x.y", n, "auto"), now)).await), "bad_ticket");
         let zone_ticket = challenge::Ticket::at("zone1", visitor(), CHROME, false, Level::Medium).seal(&waf);
-        let zone_n = solve(&zone_ticket, 17);
-        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&zone_ticket, zone_n, "auto"), now)).await), "bad_ticket");
+        let zone_n = solve(&waf, &zone_ticket);
+        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&waf, &zone_ticket, zone_n, "auto"), now)).await), "bad_ticket");
         // none of that spent the puzzle; automation does
-        let mut bot = person(&sealed, n, "auto");
+        let mut bot = person(&waf, &sealed, n, "auto");
         bot["s"]["wd"] = json!(true);
         assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &bot, now)).await), "webdriver");
-        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&sealed, n, "auto"), now)).await), "used");
+        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&waf, &sealed, n, "auto"), now)).await), "used");
 
         // doubt asks for a click, which does not spend the puzzle; a real click then passes
         let (sealed, n) = fresh(0);
-        let mut doubtful = person(&sealed, n, "auto");
+        let mut doubtful = person(&waf, &sealed, n, "auto");
         doubtful["s"]["cdp"] = json!(true);
         let (status, r) = body_json(judge_at(&h, visitor(), SHOP, &doubtful, now)).await;
         assert_eq!((status, r["need"].clone()), (StatusCode::OK, json!("click")));
-        let mut clicked = person(&sealed, n, "click");
+        let mut clicked = person(&waf, &sealed, n, "click");
         clicked["s"]["cdp"] = json!(true);
         let (_, r) = body_json(judge_at(&h, visitor(), SHOP, &clicked, now)).await;
         assert_eq!(r["ok"], json!(true), "{r}");
         // an untrusted click fails, and spends the puzzle
         let (sealed, n) = fresh(0);
-        let mut untrusted = person(&sealed, n, "click");
+        let mut untrusted = person(&waf, &sealed, n, "click");
         untrusted["c"]["trusted"] = json!(false);
         assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &untrusted, now)).await), "untrusted_click");
-        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&sealed, n, "click"), now)).await), "used");
+        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&waf, &sealed, n, "click"), now)).await), "used");
 
         // a puzzle that asks for a click is not passed without one
         let (sealed, n) = fresh(90);
-        assert_eq!(body_json(judge_at(&h, visitor(), SHOP, &person(&sealed, n, "auto"), now)).await.1["need"], json!("click"));
-        assert_eq!(body_json(judge_at(&h, visitor(), SHOP, &person(&sealed, n, "click"), now)).await.1["ok"], json!(true));
+        assert_eq!(body_json(judge_at(&h, visitor(), SHOP, &person(&waf, &sealed, n, "auto"), now)).await.1["need"], json!("click"));
+        assert_eq!(body_json(judge_at(&h, visitor(), SHOP, &person(&waf, &sealed, n, "click"), now)).await.1["ok"], json!(true));
 
         // a widget taken off the host since the puzzle was handed out
         let (sealed, n) = fresh(0);
         store.save_challenge_widget_async(Some(&w.id), json!({ "domains": ["www.example.com"] }), None).await.unwrap();
-        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&sealed, n, "auto"), now)).await), "not_allowed");
+        assert_eq!(code(body_json(judge_at(&h, visitor(), SHOP, &person(&waf, &sealed, n, "auto"), now)).await), "not_allowed");
     }
 
     #[test]
@@ -1578,8 +1682,9 @@ mod tests {
 
         // the answer: JSON only, same origin only, bounded
         let sealed = cfg["t"].as_str().unwrap().to_string();
-        let n = solve(&sealed, 17);
-        let report = person(&sealed, n, "auto").to_string();
+        let waf = &edge.waf;
+        let n = solve(waf, &sealed);
+        let report = person(waf, &sealed, n, "auto").to_string();
         let browser = [("user-agent", CHROME), ("content-type", "application/json"), ("accept-language", "en-US,en;q=0.9"), ("sec-ch-ua", "\"Chromium\";v=\"131\""), ("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "cors"), ("origin", "https://shop.example.com")];
         let as_text: Vec<(&str, &str)> = browser.iter().map(|(k, v)| if *k == "content-type" { (*k, "text/plain") } else { (*k, *v) }).collect();
         let (status, _, _) = call("challenge-platform/widget/verify", true, visitor(), req("POST", ANSWER_PATH, &as_text, &report), SHOP).await;

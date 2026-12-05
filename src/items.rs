@@ -432,6 +432,11 @@ pub struct FirewallRule {
     /// The automatic rule's addresses and until when (unix seconds) each is banned.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_bans: BTreeMap<String, u64>,
+    /// For the two challenge actions: every request the rule matches asks for
+    /// the check again, whatever the visitor passed before (a clearance earned
+    /// elsewhere on the site does not count); for a login or a form post.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub challenge_every_time: bool,
 }
 
 impl Item for FirewallRule {

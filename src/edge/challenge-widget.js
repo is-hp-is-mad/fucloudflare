@@ -94,6 +94,7 @@
     el.appendChild(input);
     var w = { el: el, sitekey: sitekey, input: input, box: q(".b"), cb: q("input"), err: q(".e"), timer: 0, cfg: null, sol: 0, ms: 0, sig: null, shown: 0 };
     el.__fcfWidget = w;
+    watchPress(w.box);
     w.cb.addEventListener("click", function (e) {
       if (w.cb.disabled || !w.cfg) { e.preventDefault(); return; }
       w.cb.disabled = true;

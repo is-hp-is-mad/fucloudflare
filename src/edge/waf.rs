@@ -19,6 +19,28 @@ pub const CLEARANCE_SECS: u64 = 1800;
 const ORIGIN_ERROR_EVERY: u64 = 60;
 pub const CLEARANCE_COOKIE: &str = "fucf_clearance";
 
+/// How long the pass of a rule that challenges every time waits for its request.
+pub const ONCE_SECS: u64 = 120;
+
+/// The cookie of the pass for one request of a rule (see [`Waf::once_cookie`]).
+pub fn once_cookie_name(rule_id: &str) -> String {
+    let id: String = rule_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(64).collect();
+    format!("fucf_once_{id}")
+}
+
+/// Passes of rules that challenge every time already used (on this node).
+fn once_spent() -> &'static super::widget::Replay {
+    static SPENT: std::sync::OnceLock<super::widget::Replay> = std::sync::OnceLock::new();
+    SPENT.get_or_init(|| super::widget::Replay::new(200_000))
+}
+
+fn unhex(h: &str) -> Option<Vec<u8>> {
+    if h.len() % 2 != 0 {
+        return None;
+    }
+    (0..h.len() / 2).map(|i| h.get(i * 2..i * 2 + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub ray_id: String,
@@ -62,8 +84,10 @@ pub enum Verdict {
     Skipped,
     Block { rule_id: String },
     RateLimited { retry_after: u64 },
-    /// The human check (see `super::challenge`); `click`: it always asks for a click.
-    Challenge { click: bool },
+    /// The human check (see `super::challenge`); `click`: it always asks for
+    /// a click; `once`: the rule that asks for it on every request (its id),
+    /// whose pass is good for the next request alone (see [`Waf::once_cookie`]).
+    Challenge { click: bool, once: Option<String> },
 }
 
 // ------------------------------------------------------ managed rules ----
@@ -146,6 +170,8 @@ pub struct Waf {
     key: hmac::Key,
     /// A key whose clearances are still taken, not made (see [`Waf::also_taking`]).
     former: Option<hmac::Key>,
+    /// Failed answers to the human check per address (see super::challenge::strike).
+    pub(super) strikes: Mutex<HashMap<IpAddr, (u32, u64)>>,
 }
 
 fn unix_now() -> u64 {
@@ -199,6 +225,7 @@ impl Waf {
             fleet: Default::default(),
             key,
             former: None,
+            strikes: Mutex::default(),
         }
     }
 
@@ -390,6 +417,7 @@ impl Waf {
 
     // ---- challenge clearance: `<expiry>.<hmac(zone|ip|expiry)>` ----
 
+    #[cfg(test)]
     fn sign(&self, zone_id: &str, ip: IpAddr, expiry: u64) -> String {
         hex(hmac::sign(&self.key, format!("{zone_id}|{ip}|{expiry}").as_bytes()).as_ref())
     }
@@ -399,31 +427,100 @@ impl Waf {
         hex(hmac::sign(&self.key, data.as_bytes()).as_ref())
     }
 
+    /// [`Waf::mac`] of `data` under each key this node checks with (its own
+    /// first): for values made again from a MAC, not checked against one.
+    pub fn macs(&self, data: &str) -> Vec<String> {
+        self.keys().map(|key| hex(hmac::sign(key, data.as_bytes()).as_ref())).collect()
+    }
+
     /// Whether `mac_hex` is [`Waf::mac`] of `data`.
     pub fn mac_ok(&self, data: &str, mac_hex: &str) -> bool {
         let bytes: Option<Vec<u8>> = (0..mac_hex.len() / 2).map(|i| mac_hex.get(i * 2..i * 2 + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
         mac_hex.len() == 64 && bytes.is_some_and(|m| self.keys().any(|key| hmac::verify(key, data.as_bytes(), &m).is_ok()))
     }
 
+    /// A clearance for the zone and the address alone, as nodes before the
+    /// browser-bound one made it (still accepted: see [`Waf::has_clearance`]).
+    #[cfg(test)]
     pub fn clearance_token(&self, zone_id: &str, ip: IpAddr) -> String {
         let expiry = unix_now() + CLEARANCE_SECS;
         format!("{expiry}.{}", self.sign(zone_id, ip, expiry))
     }
 
-    fn has_clearance(&self, zone_id: &str, info: &ReqInfo) -> bool {
+    /// A clearance for the zone, the address and the browser (its
+    /// User-Agent), of a grade: `managed` when the visitor passed with a
+    /// click (the managed challenge), else the JS challenge's. A managed
+    /// clearance also lets the visitor through JS challenges, a JS one does
+    /// not let it through managed ones; a cookie that a browser earned does
+    /// not let a script with another User-Agent through from the same
+    /// address. Same shape as [`Waf::clearance_token`] (nodes that know only
+    /// that one take it for a forgery, and challenge again).
+    pub fn clearance_for(&self, zone_id: &str, ip: IpAddr, ua: &str, managed: bool) -> String {
+        let expiry = unix_now() + CLEARANCE_SECS;
+        let data = Self::clearance_data(zone_id, ip, expiry, ua, managed);
+        format!("{expiry}.{}", hex(hmac::sign(&self.key, data.as_bytes()).as_ref()))
+    }
+
+    fn clearance_data(zone_id: &str, ip: IpAddr, expiry: u64, ua: &str, managed: bool) -> String {
+        format!("{zone_id}|{ip}|{expiry}|ua:{}|g:{}", super::challenge::ua_digest(ua), if managed { 'm' } else { 'j' })
+    }
+
+    /// Does the request carry a clearance good for a challenge of this
+    /// grade (`managed`: one that asks for a click)?
+    fn has_clearance(&self, zone_id: &str, info: &ReqInfo, managed: bool) -> bool {
         let Some(ip) = info.ip else { return false };
+        let ua = info.header("user-agent");
         info.header("cookie")
             .split(';')
             .filter_map(|c| c.trim().strip_prefix(CLEARANCE_COOKIE)?.strip_prefix('='))
             .any(|token| {
                 let Some((expiry, mac)) = token.split_once('.') else { return false };
                 let Ok(expiry) = expiry.parse::<u64>() else { return false };
-                let mac_bytes: Option<Vec<u8>> = (0..mac.len() / 2)
-                    .map(|i| mac.get(i * 2..i * 2 + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
-                    .collect();
-                expiry > unix_now()
-                    && mac_bytes
-                        .is_some_and(|m| self.keys().any(|key| hmac::verify(key, format!("{zone_id}|{ip}|{expiry}").as_bytes(), &m).is_ok()))
+                let Some(mac) = unhex(mac) else { return false };
+                // a managed pass is good for both; a JS one for JS challenges alone. A clearance of
+                // the address alone was made by a node from before the grades: taken for both until
+                // it expires, as that node would (every node made upgraded, none are made any more)
+                let mut good = vec![Self::clearance_data(zone_id, ip, expiry, ua, true), format!("{zone_id}|{ip}|{expiry}")];
+                if !managed {
+                    good.push(Self::clearance_data(zone_id, ip, expiry, ua, false));
+                }
+                expiry > unix_now() && self.keys().any(|key| good.iter().any(|d| hmac::verify(key, d.as_bytes(), &mac).is_ok()))
+            })
+    }
+
+    // ---- passes good for one request (rules that challenge every time) ----
+
+    /// The cookie a visitor gets for passing the challenge of a rule that
+    /// challenges every time: `name=value` with the value
+    /// `<expiry>.<nonce>.<hmac>`, good for one request the rule matches
+    /// within [`ONCE_SECS`], from this address and browser.
+    pub fn once_cookie(&self, zone_id: &str, rule_id: &str, ip: IpAddr, ua: &str) -> (String, String) {
+        let expiry = unix_now() + ONCE_SECS;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let mac = self.mac(&Self::once_data(zone_id, rule_id, ip, ua, expiry, &nonce));
+        (once_cookie_name(rule_id), format!("{expiry}.{nonce}.{mac}"))
+    }
+
+    fn once_data(zone_id: &str, rule_id: &str, ip: IpAddr, ua: &str, expiry: u64, nonce: &str) -> String {
+        format!("fcf-once|{zone_id}|{rule_id}|{ip}|{}|{expiry}|{nonce}", super::challenge::ua_digest(ua))
+    }
+
+    /// Does the request carry an unused pass for the rule? Using it spends it.
+    fn take_once(&self, zone_id: &str, rule_id: &str, info: &ReqInfo) -> bool {
+        let Some(ip) = info.ip else { return false };
+        let name = once_cookie_name(rule_id);
+        let now = unix_now();
+        info.header("cookie")
+            .split(';')
+            .filter_map(|c| c.trim().strip_prefix(name.as_str())?.strip_prefix('='))
+            .any(|token| {
+                let mut parts = token.splitn(3, '.');
+                let (Some(expiry), Some(nonce), Some(mac)) = (parts.next(), parts.next(), parts.next()) else { return false };
+                let Ok(expiry) = expiry.parse::<u64>() else { return false };
+                expiry > now
+                    && expiry <= now + ONCE_SECS
+                    && self.mac_ok(&Self::once_data(zone_id, rule_id, ip, info.header("user-agent"), expiry, nonce), mac)
+                    && once_spent().first_use(&format!("{zone_id}|{rule_id}|{nonce}"), expiry, now) == super::widget::Use::First
             })
     }
 
@@ -561,12 +658,18 @@ impl Waf {
                 }
                 "log" => self.log(zone, info, ray, "firewall", ident, "log"),
                 "js_challenge" | "managed_challenge" => {
-                    if !self.has_clearance(&zone.zone.id, info) {
+                    let managed = rule.action == "managed_challenge";
+                    let passed = if rule.challenge_every_time {
+                        self.take_once(&zone.zone.id, &rule.meta.id, info)
+                    } else {
+                        self.has_clearance(&zone.zone.id, info, managed)
+                    };
+                    if !passed {
                         self.log(zone, info, ray, "firewall", ident, &rule.action);
                         if info.ip.is_none() {
                             return Verdict::Block { rule_id: rule.meta.id.clone() };
                         }
-                        return Verdict::Challenge { click: rule.action == "managed_challenge" };
+                        return Verdict::Challenge { click: managed, once: rule.challenge_every_time.then(|| rule.meta.id.clone()) };
                     }
                 }
                 _ => {
@@ -598,12 +701,12 @@ impl Waf {
         let level = super::challenge::Level::of(&zone.zone.settings.security_level);
         let exempt = info.path.starts_with("/.well-known/acme-challenge/") || info.path.starts_with("/cdn-cgi/");
         if let Some(click) = level.challenge(info.threat).filter(|_| !exempt) {
-            if !self.has_clearance(&zone.zone.id, info) {
+            if !self.has_clearance(&zone.zone.id, info, click) {
                 let setting = zone.zone.settings.security_level.as_str();
                 let what = if setting == "under_attack" { "Under attack mode".to_string() } else { format!("Security level {setting}: threat score {}", info.threat) };
                 self.log(zone, info, ray, "security_level", (setting, &what), if click { "managed_challenge" } else { "js_challenge" });
                 return match info.ip {
-                    Some(_) => Verdict::Challenge { click },
+                    Some(_) => Verdict::Challenge { click, once: None },
                     None => Verdict::Block { rule_id: setting.to_string() },
                 };
             }
@@ -832,30 +935,52 @@ mod tests {
         let waf = Waf::new();
         let mut req = info("/");
         let token = waf.clearance_token("zone-a", req.ip.unwrap());
-        assert!(!waf.has_clearance("zone-a", &req));
+        assert!(!waf.has_clearance("zone-a", &req, false));
         req.headers.push(("cookie".into(), format!("a=b; {CLEARANCE_COOKIE}={token}")));
-        assert!(waf.has_clearance("zone-a", &req));
+        assert!(waf.has_clearance("zone-a", &req, false));
         // bound to the zone, the client IP, and tamper-proof
-        assert!(!waf.has_clearance("zone-b", &req));
+        assert!(!waf.has_clearance("zone-b", &req, false));
         req.ip = Some("198.51.100.99".parse().unwrap());
-        assert!(!waf.has_clearance("zone-a", &req));
+        assert!(!waf.has_clearance("zone-a", &req, false));
         let mut forged = info("/");
         forged.headers.push(("cookie".into(), format!("{CLEARANCE_COOKIE}=99999999999.{}", "ab".repeat(32))));
-        assert!(!waf.has_clearance("zone-a", &forged));
+        assert!(!waf.has_clearance("zone-a", &forged, false));
+
+        // bound to the browser: another User-Agent from the same address is challenged
+        let mut req = info("/");
+        req.headers.retain(|(k, _)| k != "user-agent");
+        req.headers.push(("user-agent".into(), "Mozilla/5.0 Firefox/133.0".into()));
+        let token = waf.clearance_for("zone-a", req.ip.unwrap(), "Mozilla/5.0 Firefox/133.0", true);
+        req.headers.push(("cookie".into(), format!("{CLEARANCE_COOKIE}={token}")));
+        assert!(waf.has_clearance("zone-a", &req, false) && waf.has_clearance("zone-a", &req, true));
+        let mut other = req.clone();
+        other.headers.retain(|(k, _)| k != "user-agent");
+        other.headers.push(("user-agent".into(), "python-requests/2.32".into()));
+        assert!(!waf.has_clearance("zone-a", &other, false));
+
+        // graded: a JS challenge's pass is not a managed challenge's; a managed one is good for both
+        req.headers.retain(|(k, _)| k != "cookie");
+        let js = waf.clearance_for("zone-a", req.ip.unwrap(), "Mozilla/5.0 Firefox/133.0", false);
+        req.headers.push(("cookie".into(), format!("{CLEARANCE_COOKIE}={js}")));
+        assert!(waf.has_clearance("zone-a", &req, false) && !waf.has_clearance("zone-a", &req, true));
+        // a node from before the grades made clearances of the address alone: taken for both while they last
+        let mut old = info("/");
+        old.headers.push(("cookie".into(), format!("{CLEARANCE_COOKIE}={}", waf.clearance_token("zone-a", old.ip.unwrap()))));
+        assert!(waf.has_clearance("zone-a", &old, true));
 
         // nodes started with the same secret accept each other's clearances
         let (a, b, c) = (Waf::with_secret(b"fleet"), Waf::with_secret(b"fleet"), Waf::with_secret(b"other"));
         let mut req = info("/");
         req.headers.push(("cookie".into(), format!("{CLEARANCE_COOKIE}={}", a.clearance_token("z", req.ip.unwrap()))));
-        assert!(a.has_clearance("z", &req) && b.has_clearance("z", &req) && !c.has_clearance("z", &req));
+        assert!(a.has_clearance("z", &req, false) && b.has_clearance("z", &req, false) && !c.has_clearance("z", &req, false));
         // an upgraded full node makes clearances with the new secret and still takes the old ones;
         // an accelerate node with a credential knows only the new one
         let full = Waf::with_secret(b"edge").also_taking(Some(b"fleet"));
         let accel = Waf::with_secret(b"edge");
-        assert!(full.has_clearance("z", &req) && !accel.has_clearance("z", &req), "made with the token before the upgrade");
+        assert!(full.has_clearance("z", &req, false) && !accel.has_clearance("z", &req, false), "made with the token before the upgrade");
         let mut req = info("/");
         req.headers.push(("cookie".into(), format!("{CLEARANCE_COOKIE}={}", full.clearance_token("z", req.ip.unwrap()))));
-        assert!(accel.has_clearance("z", &req) && !a.has_clearance("z", &req));
+        assert!(accel.has_clearance("z", &req, false) && !a.has_clearance("z", &req, false));
         assert!(accel.mac_ok("x", &full.mac("x")) && full.mac_ok("x", &a.mac("x")) && !accel.mac_ok("x", &a.mac("x")));
     }
 

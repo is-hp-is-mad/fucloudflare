@@ -761,7 +761,9 @@ const COMMON = [{ k: "priority", label: "优先级（小的先执行）", type: 
 const DESC = { k: "description", label: "说明" };
 const RULES = {
   firewall: { path: "firewall/rules", title: "防火墙规则", empty: "<b>还没有防火墙规则</b>按路径、IP、国家或运营商拦截、质询或放行请求。", cols: ["description", "expression", "action", "priority", "enabled"],
-    fields: [DESC, EXPR, { k: "action", label: "动作", type: "select", options: [["block", "拦截"], ["js_challenge", "JS 质询（可疑时要求点一下）"], ["managed_challenge", "人机验证（点一下）"], ["log", "仅记录"], ["skip", "放行并跳过后续检查"]] }, ...COMMON] },
+    fields: [DESC, EXPR, { k: "action", label: "动作", type: "select", options: [["block", "拦截"], ["js_challenge", "JS 质询（可疑时要求点一下）"], ["managed_challenge", "人机验证（点一下）"], ["log", "仅记录"], ["skip", "放行并跳过后续检查"]],
+        hint: "过了人机验证（点过一下）的访客也算过了 JS 质询；只过了 JS 质询的，遇到人机验证还要再点一下。通行 30 分钟，绑定 IP 和浏览器。" },
+      { k: "challenge_every_time", label: "每次都要验证", type: "check", hint: "只对两种质询生效：规则匹配到的每个请求都要重新验证，之前在站里过的验证不算。适合登录页、提交表单这类少量请求，别配在整站或静态资源上。" }, ...COMMON] },
   rate: { path: "rate_limits", title: "限速规则", empty: "<b>还没有限速规则</b>限制单个 IP 在统计周期内的请求数。", cols: ["description", "expression", "threshold", "period", "action", "enabled"],
     fields: [DESC, EXPR, { k: "threshold", label: "阈值（请求数 / 每 IP）", type: "number", def: 100 }, { k: "period", label: "统计周期（秒）", type: "number", def: 60 }, { k: "mitigation_timeout", label: "超限后封禁时长（秒）", type: "number" }, { k: "characteristics", label: "区分客户端的依据（默认 ip；可选 asn、country、host、path、header:名称、cookie:名称）", type: "list", opt: 1 }, { k: "status_codes", label: "只统计这些响应状态码（留空统计所有请求）", type: "list", opt: 1 }, { k: "action", label: "动作", type: "select", options: [["block", "拦截"], ["log", "仅记录"]] }, { k: "enabled", label: "启用", type: "check", def: true }] },
   origin: { path: "origin_rules", title: "回源规则", empty: "<b>还没有回源规则</b>按表达式改写回源地址、端口、协议、Host 头或 SNI。", cols: ["description", "expression", "origin_host", "origin_node", "origin_port", "host_header", "priority", "enabled"],
@@ -1198,7 +1200,7 @@ const ZONE = {
         setRow("放宽带 API 凭证的正文", "默认关闭。开启后，带像样的 API 凭证（Authorization、x-api-key、x-goog-api-key 或 api-key，值像真的密钥：20 位以上、字符够杂）的 JSON 或文本正文再按四分之一计分。随手写的 Bearer x 不算。AI 接口的对话不用开这个也会放行，开它是给满是代码和命令、又不是 AI 对话格式的内部 API 用的。URI、请求头和表单照常检查。", sw("waf_relax_authenticated", z.settings.waf_relax_authenticated === true, "放宽带 API 凭证的正文")) +
         wafExceptionsRow(z) +
         setRow("漏洞虚拟补丁", `账户级的 <a href="#/vulnpatch">漏洞虚拟补丁</a>：拦截看起来像公开漏洞利用代码的请求（规则随 CISA KEV 和 nuclei-templates 自动更新）。和上面的模式无关，关闭托管 WAF 不会关闭它。`, sel("vuln_patches", z.settings.vuln_patches || "default", [["default", "跟随账户设置"], ["off", "这个域名关闭"]], "漏洞虚拟补丁"))) +
-      card("安全级别", "", setRow("安全级别", "按访客 IP 的威胁分（IP 纯净度库：滥用名单、近期攻击、Tor、VPN、机房）决定谁要先过人机验证；级别越高，验证要做的计算越多、对可疑环境越不宽容。受攻击模式：所有人都要验证。", sel("security_level", z.settings.security_level, [["off", "关闭"], ["low", "简易：威胁分 ≥ 80"], ["medium", "中等：威胁分 ≥ 50"], ["high", "严格：威胁分 ≥ 25（含机房 IP）"], ["under_attack", "受攻击模式：所有人"]], "安全级别")) +
+      card("安全级别", "", setRow("安全级别", "按访客 IP 的威胁分（IP 纯净度库：滥用名单、近期攻击、Tor、VPN、机房）决定谁要先过人机验证；分数刚过线的做 JS 质询（可疑才点），更高的要点一下。级别越高，要做的计算越多、浏览器排版探针越长、对可疑环境越不宽容。受攻击模式：所有人都要验证。同一 IP 连续答错会自动加难。", sel("security_level", z.settings.security_level, [["off", "关闭"], ["low", "简易：威胁分 ≥ 80"], ["medium", "中等：威胁分 ≥ 50"], ["high", "严格：威胁分 ≥ 25（含机房 IP）"], ["under_attack", "受攻击模式：所有人"]], "安全级别")) +
         (z.settings.auto_level_until ? `<div class="note warn">自动防火墙检测到大量攻击，暂时开启了受攻击模式，到 ${when(new Date(z.settings.auto_level_until * 1000).toISOString())} 恢复为“${esc(z.settings.auto_level_restore)}”。</div>` : "") +
         setRow("页面内人机验证脚本", "在站点的 HTML 页面里加一行脚本：空闲时在后台悄悄完成验证；页面里的 fetch 请求被要求验证时，就地弹出验证框，通过后自动重发，不用刷新页面。只在这个域名可能要求验证时才加。", sw("challenge_script", z.settings.challenge_script, "页面内人机验证脚本"))) +
       card("自动防火墙", "", setRow("根据安全事件自动封禁", "每 30 秒看一次最近的安全事件（托管规则命中、防火墙拦截、限速），短时间内攻击够多次的 IP 自动加进一条防火墙规则，到期自动解封；期间再攻击会续期。IPv6 按 /64 封。节点自己的 IP 和内网地址不会被封。规则可以在下面的防火墙规则里看到。",
@@ -3239,6 +3241,7 @@ const widgetSnippet = w => `<script src="/cdn-cgi/challenge-platform/widget.js" 
 const widgetVerifyUrl = w => `https://${w.domains[0]}/cdn-cgi/challenge-platform/siteverify`;
 const secretBox = (title, w) => showBox(title, `<p>密钥<b>只显示这一次</b>，请马上存到网站后端：</p><div class="secret">${esc(w.secret)}</div><button type="button" data-copy="${esc(w.secret)}">复制</button>
   <p class="hint">后端校验：<span class="mono">curl -d secret=… -d response=… ${esc(widgetVerifyUrl(w))}</span></p>`, "我已保存");
+const WDIFF = { auto: "跟随域名", high: "较高", max: "最高" };
 async function viewChallenges() {
   const widgets = await api("GET", "/challenges/widgets");
   C.widgets = widgets;
@@ -3247,6 +3250,7 @@ async function viewChallenges() {
     { label: "名称", fmt: w => `<b>${esc(w.name)}</b>` },
     { label: "Sitekey", fmt: w => `<span class="mono">${esc(w.sitekey)}</span> <button type="button" class="lk" data-copy="${esc(w.sitekey)}">复制</button>` },
     { label: "域名", fmt: w => chips(w.domains) },
+    { label: "难度", fmt: w => esc(WDIFF[w.difficulty || "auto"] || w.difficulty) },
     { label: "嵌入代码", fmt: w => `<button type="button" class="lk" data-copy="${esc(widgetSnippet(w))}">复制嵌入代码</button>` },
     { label: "修改于", fmt: w => when(w.modified_on) },
   ], widgets, admin ? w => lk("widgetRotate", "轮换密钥", { id: w.id }) + rowActs("widgetEdit", "widgetDel", { id: w.id }) : null,
@@ -3259,9 +3263,11 @@ Object.assign(A, {
   widgetEdit: d => openForm(d.id ? "编辑人机验证组件" : "添加人机验证组件", [
     { k: "name", label: "名称" },
     { k: "domains", label: "域名", type: "list", hint: "完整的主机名，如 shop.example.com（不支持通配符），最多 10 个；必须是开了代理的域名" },
+    { k: "difficulty", label: "难度", type: "select", options: Object.entries(WDIFF), def: "auto",
+      hint: "跟随域名：按域名的安全级别，至少中等。较高：至少按严格。最高：按受攻击模式，计算最多、探针最长、最不宽容，慢的手机可能要等几秒。" },
   ], d.id ? byId("widgets", d.id) : {},
   async v => {
-    const w = await api(d.id ? "PUT" : "POST", "/challenges/widgets" + (d.id ? "/" + d.id : ""), { name: v.name, domains: v.domains });
+    const w = await api(d.id ? "PUT" : "POST", "/challenges/widgets" + (d.id ? "/" + d.id : ""), { name: v.name, domains: v.domains, difficulty: v.difficulty || "auto" });
     if (!d.id) setTimeout(() => secretBox("组件已创建", w), 50);
   }),
   widgetDel: d => del("/challenges/widgets/" + d.id, "这个人机验证组件"),

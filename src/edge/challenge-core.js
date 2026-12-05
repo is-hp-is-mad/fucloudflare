@@ -28,49 +28,56 @@
 
   // proof of work: sha256(ticket + ":" + n) with cfg.b leading zero bits
   var K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
-  function sha(m) {
-    var l = m.length, w = ((l + 9 + 63) >> 6) << 4, W = new Uint32Array(w), X = new Uint32Array(64), i;
-    for (i = 0; i < l; i++) W[i >> 2] |= m[i] << (24 - (i & 3) * 8);
-    W[l >> 2] |= 0x80 << (24 - (l & 3) * 8);
-    W[w - 1] = l * 8;
-    var H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    for (var o = 0; o < w; o += 16) {
-      for (i = 0; i < 16; i++) X[i] = W[o + i];
-      for (i = 16; i < 64; i++) {
-        var p = X[i - 15], q = X[i - 2];
-        var s0 = (p >>> 7 | p << 25) ^ (p >>> 18 | p << 14) ^ (p >>> 3), s1 = (q >>> 17 | q << 15) ^ (q >>> 19 | q << 13) ^ (q >>> 10);
-        X[i] = (X[i - 16] + s0 + X[i - 7] + s1) | 0;
-      }
-      var a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
-      for (i = 0; i < 64; i++) {
-        var S1 = (e >>> 6 | e << 26) ^ (e >>> 11 | e << 21) ^ (e >>> 25 | e << 7), ch = (e & f) ^ (~e & g);
-        var t1 = (h + S1 + ch + K[i] + X[i]) | 0;
-        var S0 = (a >>> 2 | a << 30) ^ (a >>> 13 | a << 19) ^ (a >>> 22 | a << 10), mj = (a & b) ^ (a & c) ^ (b & c);
-        var t2 = (S0 + mj) | 0;
-        h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
-      }
-      H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
-      H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+  var X = new Uint32Array(64);
+  function block(H, W, o) {
+    var i;
+    for (i = 0; i < 16; i++) X[i] = W[o + i];
+    for (i = 16; i < 64; i++) {
+      var p = X[i - 15], q = X[i - 2];
+      X[i] = (X[i - 16] + ((p >>> 7 | p << 25) ^ (p >>> 18 | p << 14) ^ (p >>> 3)) + X[i - 7] + ((q >>> 17 | q << 15) ^ (q >>> 19 | q << 13) ^ (q >>> 10))) | 0;
     }
-    return H;
+    var a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for (i = 0; i < 64; i++) {
+      var t1 = (h + ((e >>> 6 | e << 26) ^ (e >>> 11 | e << 21) ^ (e >>> 25 | e << 7)) + ((e & f) ^ (~e & g)) + K[i] + X[i]) | 0;
+      var t2 = (((a >>> 2 | a << 30) ^ (a >>> 13 | a << 19) ^ (a >>> 22 | a << 10)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
+    H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
   }
   function zeros(H) {
     var n = 0;
     for (var i = 0; i < 8; i++) { var z = Math.clz32(H[i]); n += z; if (z < 32) break; }
     return n;
   }
+  // sha256(prefix + digits(n)) with the prefix's whole blocks hashed once
+  function hasher(text) {
+    var pre = new TextEncoder().encode(text), full = pre.length & ~63, mid = new Int32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    var W = new Uint32Array(32), H = new Int32Array(8), tail = pre.subarray(full), i;
+    var head = new Uint32Array(16);
+    for (i = 0; i < full; i += 64) {
+      for (var j = 0; j < 16; j++) head[j] = (pre[i + 4 * j] << 24 | pre[i + 4 * j + 1] << 16 | pre[i + 4 * j + 2] << 8 | pre[i + 4 * j + 3]) >>> 0;
+      block(mid, head, 0);
+    }
+    return function (n) {
+      var s = String(n), l = tail.length + s.length, w = l + 9 > 64 ? 32 : 16, k;
+      for (k = 0; k < 32; k++) W[k] = 0;
+      for (k = 0; k < tail.length; k++) W[k >> 2] |= tail[k] << (24 - (k & 3) * 8);
+      for (var m = 0; m < s.length; m++, k++) W[k >> 2] |= s.charCodeAt(m) << (24 - (k & 3) * 8);
+      W[k >> 2] |= 0x80 << (24 - (k & 3) * 8);
+      W[w - 1] = (full + l) * 8;
+      H.set(mid);
+      block(H, W, 0);
+      if (w === 32) block(H, W, 16);
+      return H;
+    };
+  }
   function work(cfg, done) {
-    var pre = new TextEncoder().encode(cfg.t + ":");
-    var n = 0, start = performance.now();
+    var h = hasher(cfg.t + ":"), n = 0, start = performance.now();
     (function step() {
       var until = performance.now() + 40;
       while (performance.now() < until) {
-        for (var k = 0; k < 256; k++, n++) {
-          var s = String(n), m = new Uint8Array(pre.length + s.length);
-          m.set(pre);
-          for (var j = 0; j < s.length; j++) m[pre.length + j] = s.charCodeAt(j);
-          if (zeros(sha(m)) >= cfg.b) { done(n, performance.now() - start); return; }
-        }
+        for (var k = 0; k < 1024; k++, n++) if (zeros(h(n)) >= cfg.b) { done(n, performance.now() - start); return; }
       }
       setTimeout(step, 0);
     })();
@@ -174,9 +181,10 @@
     function one() { if (--left === 0 && !done) { done = true; next(); } }
     setTimeout(function () { if (!done) { done = true; next(); } }, 800);
     try {
-      var url = URL.createObjectURL(new Blob(["postMessage(navigator.userAgent)"], { type: "text/javascript" }));
+      // what a worker's navigator says (spoofing scripts tend to patch only the page's)
+      var url = URL.createObjectURL(new Blob(["var n=navigator;postMessage(JSON.stringify({ua:n.userAgent,hc:n.hardwareConcurrency||0,plat:n.platform||'',langs:(n.languages||[]).length,wd:n.webdriver===true}))"], { type: "text/javascript" }));
       var wk = new Worker(url);
-      wk.onmessage = function (e) { s.wk = String(e.data); wk.terminate(); URL.revokeObjectURL(url); one(); };
+      wk.onmessage = function (e) { try { s.wk = JSON.parse(String(e.data)); } catch (x) {} wk.terminate(); URL.revokeObjectURL(url); one(); };
       wk.onerror = function () { one(); };
     } catch (e) { one(); }
     try {
@@ -203,8 +211,87 @@
     x.send(JSON.stringify(body));
   }
   function report(cfg, n, ms, mode, s, clk) {
-    return { t: cfg.t, n: n, m: mode, ms: Math.round(ms), s: s, c: mode === "click" ? clk : null, ev: events() };
+    if (cfg.p && cfg.pr === undefined) cfg.pr = probe(cfg.p);
+    return { t: cfg.t, n: n, m: mode, ms: Math.round(ms), s: s, c: mode === "click" ? clk : null, ev: events(), pv: cfg.p ? cfg.pr : undefined };
+  }
+  // the press behind a click: how long the button was held, and whether it landed on the exact centre
+  // of what it hit (where automation clicks); a click from the keyboard or a screen reader has no press
+  var press = { t: 0, up: 0, ctr: false };
+  function watchPress(el) {
+    el.addEventListener("pointerdown", function (e) {
+      if (!e.isTrusted) return;
+      press.t = performance.now(); press.up = 0;
+      var r = e.target && e.target.getBoundingClientRect ? e.target.getBoundingClientRect() : null;
+      press.ctr = !!r && r.width > 4 && r.height > 4 && Math.abs(e.clientX - (r.left + r.width / 2)) < 0.5 && Math.abs(e.clientY - (r.top + r.height / 2)) < 0.5;
+    }, true);
+    el.addEventListener("pointerup", function (e) { if (e.isTrusted && press.t) press.up = performance.now(); }, true);
   }
   function clickOf(e, shown) {
-    return { trusted: e.isTrusted, dt: Math.round(performance.now() - shown), detail: e.detail, pt: e.pointerType || "", x: Math.round(e.offsetX || 0), y: Math.round(e.offsetY || 0) };
+    var now = performance.now(), pressed = press.t && press.up && now - press.t < 3000;
+    return { trusted: e.isTrusted, dt: Math.round(now - shown), detail: e.detail, pt: e.pointerType || "", x: Math.round(e.offsetX || 0), y: Math.round(e.offsetY || 0),
+      hold: pressed ? Math.round(press.up - press.t) : -1, ctr: pressed ? press.ctr : false };
+  }
+
+  // the probe (see probe.rs on the edge): steps that only an engine that lays pages out answers,
+  // in a blank frame of its own, so that the site's style sheets and zoom cannot change them
+  function fnv(t) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < t.length; i++) { h ^= t.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+    return h >>> 0;
+  }
+  var TAGS = ["span", "em", "b", "i"];
+  var BASE = "display:block;margin:0;padding:0;border:0 solid;box-sizing:content-box;float:none;position:static;min-width:0;max-width:none;zoom:1;";
+  function el(doc, parent, css) { var e = doc.createElement("div"); e.style.cssText = BASE + css; parent.appendChild(e); return e; }
+  function wid(e) { return Math.round(e.getBoundingClientRect().width); }
+  function step(doc, root, o) {
+    var k = o[0], i, p, c, sum = 0, box = el(doc, root, "width:3000px");
+    try {
+      if (k === 1) return wid(el(doc, box, "width:" + o[1] + "px;padding:0 " + o[2] + "px;border-width:" + o[3] + "px" + (o[4] ? ";box-sizing:border-box" : "")));
+      if (k === 2) { p = el(doc, box, "width:" + o[1] + "px;padding-left:" + o[4] + "px"); return wid(el(doc, p, "margin:0 " + o[3] + "px 0 " + o[2] + "px")); }
+      if (k === 3) {
+        p = el(doc, box, "display:flex;width:" + (o[1] * o[2] + (o[1] - 1) * o[3]) + "px");
+        for (i = 0; i < o[1]; i++) el(doc, p, "flex:1 1 0px" + (i ? ";margin-left:" + o[3] + "px" : ""));
+        for (i = 0; i < p.children.length; i++) sum += wid(p.children[i]);
+        return sum;
+      }
+      if (k === 4) { p = el(doc, box, "display:grid;width:" + o[1] + "px;grid-template-columns:" + o[2] + "px 1fr " + o[3] + "px"); el(doc, p, ""); c = el(doc, p, ""); el(doc, p, ""); return wid(c); }
+      if (k === 5) { p = el(doc, box, "width:" + 100 * o[1] + "px"); return wid(el(doc, p, "width:calc(" + o[2] + "% + " + o[3] + "px)")); }
+      if (k === 6) {
+        p = doc.createElement("div");
+        for (i = 0; i < o[1]; i++) { c = doc.createElement(TAGS[(i * o[2] + o[3]) % 4]); c.setAttribute("data-k", String((i * o[3] + o[2]) % o[4])); p.appendChild(c); }
+        return p.querySelectorAll(o[5]).length;
+      }
+      if (k === 7) { p = el(doc, box, "position:relative;width:" + o[1] + "px;height:10px"); return wid(el(doc, p, "position:absolute;top:0;left:" + o[2] + "px;right:" + o[3] + "px")); }
+      if (k === 8) return fnv(encodeURIComponent(o[1]));
+      return 0;
+    } finally { if (box.parentNode) box.parentNode.removeChild(box); }
+  }
+  function probe(ops) {
+    var f = null, doc = document, root = null, host = null;
+    try {
+      f = document.createElement("iframe");
+      f.setAttribute("aria-hidden", "true"); f.tabIndex = -1;
+      f.style.cssText = "position:absolute!important;left:-10000px!important;top:0!important;width:400px!important;height:200px!important;border:0!important;visibility:hidden!important;display:block!important";
+      (document.body || document.documentElement).appendChild(f);
+      doc = f.contentDocument;
+      root = doc && (doc.body || doc.documentElement);
+    } catch (e) { root = null; }
+    if (!root) {
+      // no frame (or none that can be reached): a box of our own on the page, out of the site's style sheets' reach
+      doc = document;
+      host = document.createElement("fcf-probe");
+      host.style.cssText = "position:absolute!important;left:-10000px!important;top:0!important;visibility:hidden!important;display:block!important";
+      (document.body || document.documentElement).appendChild(host);
+      root = host.attachShadow ? host.attachShadow({ mode: "closed" }) : host;
+    }
+    try {
+      var out = [];
+      for (var i = 0; i < ops.length; i++) out.push(step(doc, root, ops[i]));
+      return out;
+    } catch (e) {
+      return null;
+    } finally {
+      if (f && f.parentNode) f.parentNode.removeChild(f);
+      if (host && host.parentNode) host.parentNode.removeChild(host);
+    }
   }

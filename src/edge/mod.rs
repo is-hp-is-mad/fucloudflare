@@ -30,6 +30,7 @@ pub mod managedheaders;
 pub mod mtls;
 pub mod openapi;
 pub mod pageshield;
+pub mod probe;
 pub mod proxy;
 pub mod quic_mux;
 pub mod reqlog;
@@ -2713,15 +2714,16 @@ impl Edge {
                     resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
                     Some(resp)
                 }
-                Verdict::Challenge { click } => {
+                Verdict::Challenge { click, once } => {
                     let ip = info.ip.unwrap_or(IpAddr::from([0, 0, 0, 0]));
                     let (ua, colo, ray) = (info.header("user-agent").to_string(), self.here().colo, ray.to_string());
                     let level = challenge::Level::of(&settings.security_level);
+                    let once = once.as_deref();
                     // a page load gets the page; fetch / XHR / API clients a JSON answer the injected script settles
                     let page = if challenge::is_navigation(&headers) {
-                        challenge::page_at(&self.waf, &zone.zone.id, ip, &ua, click, &ray, page_lang, &colo, level)
+                        challenge::page_at(&self.waf, &zone.zone.id, ip, &ua, click, &ray, page_lang, &colo, level, once)
                     } else {
-                        challenge::for_script(&self.waf, &zone.zone.id, ip, &ua, click, level, &ray)
+                        challenge::for_script(&self.waf, &zone.zone.id, ip, &ua, click, level, &ray, once)
                     };
                     Some(page)
                 }
@@ -2898,7 +2900,7 @@ impl Edge {
 }
 
 /// The tag that brings the fcf script into a page.
-pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js\" async></script>";
+pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js?v=2\" async></script>";
 /// Pages larger than this are passed on as they are.
 const INJECT_LIMIT: usize = 4 << 20;
 
