@@ -456,9 +456,97 @@ pub(crate) fn account_path(mut req: Request) -> Result<Request, ApiError> {
     Ok(req)
 }
 
-async fn panel_html() -> Response {
-    let mut resp = axum::response::Html(include_str!("panel.html")).into_response();
-    resp.headers_mut().insert(
+/// The panel page as it goes out: compressed once (brotli 11, gzip 9) instead
+/// of on every load, and with a validator, so that a browser that already has
+/// this build's page gets a 304 and nothing more.
+mod panel_page {
+    use bytes::Bytes;
+    use std::io::Write;
+    use std::sync::{Once, OnceLock};
+
+    pub const PAGE: &str = include_str!("panel.html");
+
+    pub struct Packed {
+        pub br: Bytes,
+        pub gzip: Bytes,
+    }
+
+    static ETAG: OnceLock<String> = OnceLock::new();
+    static PACKED: OnceLock<Packed> = OnceLock::new();
+    static START: Once = Once::new();
+
+    /// Weak: the same page goes out in three codings.
+    pub fn etag() -> &'static str {
+        ETAG.get_or_init(|| {
+            let d = ring::digest::digest(&ring::digest::SHA256, PAGE.as_bytes());
+            let hex: String = d.as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect();
+            format!("W/\"{hex}\"")
+        })
+    }
+
+    pub fn pack() -> Packed {
+        let mut br = Vec::with_capacity(PAGE.len() / 4);
+        {
+            let mut w = brotli::CompressorWriter::new(&mut br, 4096, 11, 22);
+            let _ = w.write_all(PAGE.as_bytes());
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::with_capacity(PAGE.len() / 3), flate2::Compression::best());
+        let _ = gz.write_all(PAGE.as_bytes());
+        Packed { br: br.into(), gzip: gz.finish().unwrap_or_default().into() }
+    }
+
+    /// The packed page once it is ready; the first call starts packing it off
+    /// the request path (about half a second), and until then the page goes
+    /// out as before.
+    pub fn packed() -> Option<&'static Packed> {
+        START.call_once(|| {
+            let _ = std::thread::Builder::new().name("panel-pack".into()).spawn(|| {
+                let _ = PACKED.set(pack());
+            });
+        });
+        PACKED.get()
+    }
+
+    /// Whether `If-None-Match` names this page (weak comparison, RFC 9110 13.1.2).
+    pub fn matches(if_none_match: &str) -> bool {
+        let ours = etag().trim_start_matches("W/");
+        if_none_match.split(',').map(str::trim).any(|t| t == "*" || t.trim_start_matches("W/") == ours)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn panel_page_for_test() -> (usize, usize) {
+    let p = panel_page::pack();
+    (p.br.len(), p.gzip.len())
+}
+
+async fn panel_html(headers: axum::http::HeaderMap) -> Response {
+    let text = |name| headers.get(name).and_then(|v: &header::HeaderValue| v.to_str().ok()).unwrap_or("");
+    let fresh = panel_page::matches(text(header::IF_NONE_MATCH));
+    let accept = text(header::ACCEPT_ENCODING);
+    let packed = panel_page::packed();
+    let (body, coding) = match packed {
+        _ if fresh => (Bytes::new(), None),
+        Some(p) if crate::edge::compress::accepts(accept, "br") => (p.br.clone(), Some("br")),
+        Some(p) if crate::edge::compress::accepts(accept, "gzip") => (p.gzip.clone(), Some("gzip")),
+        _ => (Bytes::from_static(panel_page::PAGE.as_bytes()), None),
+    };
+    let mut resp = body.into_response();
+    if fresh {
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+    }
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("text/html; charset=utf-8"));
+    if let Some(c) = coding {
+        h.insert(header::CONTENT_ENCODING, header::HeaderValue::from_static(c));
+    }
+    if let Ok(v) = header::HeaderValue::from_str(panel_page::etag()) {
+        h.insert(header::ETAG, v);
+    }
+    // kept, but asked about again on every load: a new build is picked up at once
+    h.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache"));
+    h.insert(header::VARY, header::HeaderValue::from_static("accept-encoding"));
+    h.insert(
         header::CONTENT_SECURITY_POLICY,
         header::HeaderValue::from_static(
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
@@ -676,15 +764,29 @@ fn accelerate_may(method: &axum::http::Method, path: &str) -> bool {
     }
 }
 
+/// A panel session token that was not taken: the answer says why
+/// (`fucf-session`: `unknown`, `no_accounts`, `expired`, `idle` or `user`)
+/// and which node said so (`fucf-session-node`). The panel signs out on it
+/// and shows both, so that a session this node never heard of (its copy of
+/// the accounts behind or apart from the others') is told from one that ran out.
+fn session_ended(st: &ApiState, token: &str, headers: &mut axum::http::HeaderMap) {
+    let why = if st.role.is_accelerate() { crate::auth::SessionMiss::NoAccounts } else { st.accounts.session_miss(token) };
+    headers.insert("fucf-session", axum::http::HeaderValue::from_static(why.as_str()));
+    if let Ok(v) = axum::http::HeaderValue::from_str(&st.node()) {
+        headers.insert("fucf-session-node", v);
+    }
+}
+
 /// Who is asking: the API token (the fleet's own tooling), or somebody
 /// signed in to the panel.
 async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
     let from = client(req.headers());
     // (in a block: nothing borrowed from the request may live across the await below)
-    let who = {
+    let (who, session_token) = {
         let headers = req.headers();
         let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty());
         let presented = text(header::AUTHORIZATION.as_str()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
+        let session_token = presented.filter(|t| t.starts_with("fucf_s_")).map(str::to_string);
         let who = match presented {
             Some(t) if ct_eq(t.as_bytes(), st.token.as_bytes()) => Ok(Some(Principal::system())),
             // an accelerate node's credential (crate::fleetkey), unless its name was revoked
@@ -700,7 +802,7 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
                 _ => Ok(None),
             },
         };
-        who
+        (who, session_token)
     };
     let path = req.uri().path().to_string();
     let path = path.as_str();
@@ -711,7 +813,13 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
     }
     let who = match who {
         Ok(Some(who)) => who,
-        Ok(None) => return ApiError(StatusCode::UNAUTHORIZED, 10000, "Authentication error".into()).into_response(),
+        Ok(None) => {
+            let mut resp = ApiError(StatusCode::UNAUTHORIZED, 10000, "Authentication error".into()).into_response();
+            if let Some(t) = session_token {
+                session_ended(&st, &t, resp.headers_mut());
+            }
+            return resp;
+        }
         Err(e) => return ApiError::from(e).into_response(),
     };
     if who.must_change_password
@@ -9238,6 +9346,48 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn the_panel_page_goes_out_packed_once_and_a_browser_that_has_it_gets_a_304() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("fucf-panel-page-{}", uuid::Uuid::new_v4().simple()));
+        let mut app = router(make_test_state(&dir, crate::sync::NodeRole::Peer));
+        let (sc, h, b) = call_raw(&mut app, "GET", "/", vec![], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(b, panel_page::PAGE.as_bytes(), "plain clients get the page as it is");
+        assert!(h.get(header::CONTENT_SECURITY_POLICY).is_some());
+        assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+        assert!(etag.starts_with("W/\""));
+        // packed off the request path: wait for it
+        for _ in 0..200 {
+            if panel_page::packed().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let (sc, h, b) = call_raw(&mut app, "GET", "/", vec![("accept-encoding", "gzip, deflate, br, zstd")], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(h.get(header::CONTENT_ENCODING).unwrap(), "br");
+        assert_eq!(h.get(header::VARY).unwrap(), "accept-encoding");
+        assert!(b.len() < panel_page::PAGE.len() / 3, "{} bytes", b.len());
+        let mut page = Vec::new();
+        brotli::Decompressor::new(&b[..], 4096).read_to_end(&mut page).unwrap();
+        assert_eq!(page, panel_page::PAGE.as_bytes());
+        let (_, h, b) = call_raw(&mut app, "GET", "/", vec![("accept-encoding", "gzip")], vec![]).await;
+        assert_eq!(h.get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        let mut page = Vec::new();
+        flate2::read::GzDecoder::new(&b[..]).read_to_end(&mut page).unwrap();
+        assert_eq!(page, panel_page::PAGE.as_bytes());
+        // a reload of the same build: nothing but the answer that it is still good
+        let (sc, h, b) = call_raw(&mut app, "GET", "/", vec![("if-none-match", &etag), ("accept-encoding", "br")], vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_MODIFIED);
+        assert!(b.is_empty());
+        assert_eq!(h.get(header::ETAG).unwrap().to_str().unwrap(), etag);
+        let (sc, _, _) = call_raw(&mut app, "GET", "/", vec![("if-none-match", "W/\"0123\"")], vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "another build's page is sent whole");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn oauth_redirect_uri_prefers_panel_host() {
         let mut cfg = crate::auth::OAuthConfig::default();
@@ -9996,6 +10146,34 @@ pub(crate) mod tests {
             br#"{"current":"first-pass-123","new":"second-pass-456"}"#.to_vec()).await;
         assert_eq!(sc, StatusCode::OK);
         bearer
+    }
+
+    #[tokio::test]
+    async fn a_panel_session_that_is_not_taken_says_why_and_which_node_said_so() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-session-ends-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let bearer = signed_in_editor(&st, &mut app, "ed").await;
+        let code = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap()["errors"][0]["code"].clone();
+        let (sc, h, _) = call_raw(&mut app, "GET", "/client/v4/account", vec![("authorization", &bearer)], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(h.get("fucf-session").is_none());
+        // a session this node does not hold (handed out by a node whose accounts it has not heard from)
+        let elsewhere = "Bearer fucf_s_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let (sc, h, b) = call_raw(&mut app, "GET", "/client/v4/account", vec![("authorization", elsewhere)], vec![]).await;
+        assert_eq!((sc, code(&b)), (StatusCode::UNAUTHORIZED, json!(10000)));
+        assert_eq!(h["fucf-session"], "unknown");
+        assert_eq!(h["fucf-session-node"].to_str().unwrap(), st.node());
+        // signed out: the same
+        let (sc, _, _) = call_raw(&mut app, "POST", "/client/v4/account/logout", vec![("authorization", &bearer)], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, h, _) = call_raw(&mut app, "GET", "/client/v4/zones", vec![("authorization", &bearer)], vec![]).await;
+        assert_eq!((sc, h["fucf-session"].to_str().unwrap()), (StatusCode::UNAUTHORIZED, "unknown"));
+        // not a panel session: nothing said about one
+        let (sc, h, _) = call_raw(&mut app, "GET", "/client/v4/zones", vec![("authorization", "Bearer some-api-token")], vec![]).await;
+        assert_eq!(sc, StatusCode::UNAUTHORIZED);
+        assert!(h.get("fucf-session").is_none() && h.get("fucf-session-node").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

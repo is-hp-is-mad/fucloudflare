@@ -52,7 +52,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node --test workers/auth/worker.test.mjs workers/mail/worker.test.mjs
+      - run: node --test workers/auth/worker.test.mjs workers/mail/worker.test.mjs scripts/ui/panel-session.test.mjs
       - run: node workers/mail/build.mjs --check
 
   build-musl:

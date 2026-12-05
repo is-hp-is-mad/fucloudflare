@@ -1,6 +1,7 @@
 //! Edge response compression (brotli / zstd / gzip), negotiated per client.
 
 use super::{collect_limited, full, Body};
+use bytes::Bytes;
 use hyper::header::{self, HeaderValue};
 use hyper::{Response, StatusCode};
 use std::io::Write;
@@ -32,7 +33,7 @@ const COMPRESSIBLE: &[&str] = &[
 /// stays far below the 8 MiB browsers accept (RFC 9659).
 const ZSTD_LEVEL: i32 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
     Brotli,
     Zstd,
@@ -90,6 +91,85 @@ pub fn encode(encoding: Encoding, data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The `fcf-cache-status` of an answer whose body is a cached copy's.
+const CACHE_LABELS: [&[u8]; 6] = [b"HIT", b"MISS", b"EXPIRED", b"UPDATING", b"STALE", b"REVALIDATED"];
+
+/// What the bodies of cached copies came to, compressed: a hit is answered
+/// with what the first one in its coding was compressed to, without
+/// compressing it again (brotli of a 400 KB script takes milliseconds of
+/// CPU each time). Kept by the body's own allocation, which the memo holds
+/// on to: the same allocation and length are the same bytes (a cached
+/// body never changes), so nothing else can ever be taken for it. A copy
+/// purged or replaced is a new allocation, so a purge needs nothing here;
+/// what is no longer asked for goes as the memo fills.
+mod memo {
+    use super::Encoding;
+    use bytes::Bytes;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    /// What the memo may hold, bodies and their compressed forms together.
+    const BUDGET: usize = 64 << 20;
+
+    #[derive(Default)]
+    struct Memo {
+        map: HashMap<(usize, usize, Encoding), (Bytes, Bytes, u64)>,
+        bytes: usize,
+        clock: u64,
+    }
+
+    fn memo() -> &'static Mutex<Memo> {
+        static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
+        MEMO.get_or_init(Mutex::default)
+    }
+
+    fn key(body: &Bytes, encoding: Encoding) -> (usize, usize, Encoding) {
+        (body.as_ptr() as usize, body.len(), encoding)
+    }
+
+    pub(super) fn get(body: &Bytes, encoding: Encoding) -> Option<Bytes> {
+        let mut m = memo().lock().unwrap();
+        m.clock += 1;
+        let now = m.clock;
+        let (source, packed, used) = m.map.get_mut(&key(body, encoding))?;
+        // (the memo holds `source`, so its allocation is the body's own)
+        debug_assert!(source.as_ptr() == body.as_ptr() && source.len() == body.len());
+        *used = now;
+        Some(packed.clone())
+    }
+
+    pub(super) fn put(body: &Bytes, encoding: Encoding, packed: Bytes) {
+        let size = body.len() + packed.len();
+        if body.is_empty() || size > BUDGET / 8 {
+            return;
+        }
+        let mut m = memo().lock().unwrap();
+        m.clock += 1;
+        let now = m.clock;
+        if let Some((s, p, _)) = m.map.insert(key(body, encoding), (body.clone(), packed, now)) {
+            m.bytes -= s.len() + p.len();
+        }
+        m.bytes += size;
+        if m.bytes > BUDGET {
+            // the least recently used go, down to nine tenths
+            let mut all: Vec<_> = m.map.iter().map(|(k, (s, p, used))| (*used, *k, s.len() + p.len())).collect();
+            all.sort_unstable_by_key(|(used, _, _)| *used);
+            for (_, k, sz) in all {
+                if m.bytes <= BUDGET / 10 * 9 {
+                    break;
+                }
+                m.map.remove(&k);
+                m.bytes -= sz;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn holds(body: &Bytes, encoding: Encoding) -> bool {
+        memo().lock().unwrap().map.contains_key(&key(body, encoding))
+    }
+}
+
 fn compressible(resp: &Response<Body>) -> bool {
     let h = resp.headers();
     let text = |name| h.get(name).and_then(|v: &HeaderValue| v.to_str().ok()).unwrap_or("");
@@ -113,11 +193,22 @@ pub async fn apply(accept_encoding: Option<String>, head: bool, resp: Response<B
     let Ok(data) = collect_limited(body, MAX_SIZE as usize).await else {
         return super::page(502, super::ORIGIN_ERROR, "", "-", &ctx());
     };
-    let packed = if data.len() > 64 * 1024 {
-        let input = data.clone();
-        tokio::task::spawn_blocking(move || encode(encoding, &input)).await.unwrap_or_default()
-    } else {
-        encode(encoding, &data)
+    // A copy from the cache is compressed once per coding, not on every hit (see `memo`).
+    let from_cache = parts.headers.get("fcf-cache-status").is_some_and(|v| CACHE_LABELS.contains(&v.as_bytes()));
+    let packed = match from_cache.then(|| memo::get(&data, encoding)).flatten() {
+        Some(packed) => packed,
+        None => {
+            let packed = Bytes::from(if data.len() > 64 * 1024 {
+                let input = data.clone();
+                tokio::task::spawn_blocking(move || encode(encoding, &input)).await.unwrap_or_default()
+            } else {
+                encode(encoding, &data)
+            });
+            if from_cache && !packed.is_empty() {
+                memo::put(&data, encoding, packed.clone());
+            }
+            packed
+        }
     };
     parts.headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
     if packed.is_empty() || packed.len() >= data.len() {
@@ -181,6 +272,40 @@ mod tests {
         let zs = encode(Encoding::Zstd, data.as_bytes());
         assert!(zs.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]), "a zstd frame");
         assert!(zstd::stream::decode_all(&zs[..]).unwrap() == data.as_bytes() && zs.len() < data.len() / 5);
+    }
+
+    #[tokio::test]
+    async fn a_cached_body_is_compressed_once_per_coding() {
+        let text = Bytes::from("cached script body; ".repeat(300));
+        let resp = |status: &'static str, body: Bytes| {
+            Response::builder()
+                .header(header::CONTENT_TYPE, "application/javascript")
+                .header("fcf-cache-status", status)
+                .body(full(body))
+                .unwrap()
+        };
+        let unpack = |b: &[u8]| {
+            let mut out = Vec::new();
+            brotli::BrotliDecompress(&mut &b[..], &mut out).unwrap();
+            out
+        };
+        let body_of = |r: Response<Body>| async move { http_body_util::BodyExt::collect(r.into_body()).await.unwrap().to_bytes() };
+        let first = apply(Some("br".into()), false, resp("HIT", text.clone()), || unreachable!()).await;
+        assert_eq!(first.headers()[header::CONTENT_ENCODING], "br");
+        let first = body_of(first).await;
+        assert!(memo::holds(&text, Encoding::Brotli) && !memo::holds(&text, Encoding::Gzip));
+        let again = body_of(apply(Some("br".into()), false, resp("HIT", text.clone()), || unreachable!()).await).await;
+        assert_eq!(again.as_ptr(), first.as_ptr(), "the second hit got what the first was compressed to");
+        assert_eq!(unpack(&again), text.to_vec());
+        // the same bytes in another allocation (another copy): compressed afresh, and right
+        let other = Bytes::from(text.to_vec());
+        let fresh = body_of(apply(Some("br".into()), false, resp("HIT", other.clone()), || unreachable!()).await).await;
+        assert_ne!(fresh.as_ptr(), first.as_ptr());
+        assert_eq!(unpack(&fresh), text.to_vec());
+        // what is not a cached copy is never kept
+        let dynamic = Bytes::from("generated for this visitor; ".repeat(300));
+        let _ = body_of(apply(Some("br".into()), false, resp("DYNAMIC", dynamic.clone()), || unreachable!()).await).await;
+        assert!(!memo::holds(&dynamic, Encoding::Brotli));
     }
 
     #[tokio::test]

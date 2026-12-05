@@ -168,6 +168,9 @@ async fn origin(hits: Arc<AtomicUsize>, name: &'static str) -> u16 {
             );
             (path, line)
             };
+            if path.contains("slow") {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
             let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
             let text = format!("{line} body={}", String::from_utf8_lossy(&body));
             let cc = if path.contains("private") { "private" } else { "max-age=60" };
@@ -476,6 +479,35 @@ async fn caches_static_content() {
     // development mode bypasses the cache entirely
     env.store.update_setting(&env.zone, "development_mode", json!("on")).unwrap();
     assert_eq!(get(&env, "example.com", "/assets/app.js?v=2").await.header("fcf-cache-status"), Some("DYNAMIC"));
+}
+
+#[tokio::test]
+async fn visitors_missing_the_same_object_at_once_reach_the_origin_once() {
+    let env = Arc::new(setup().await);
+    let at_once = |uri: &'static str| {
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let env = env.clone();
+                tokio::spawn(async move { get(&env, "example.com", uri).await })
+            })
+            .collect();
+        async move {
+            let mut out = Vec::new();
+            for t in tasks {
+                out.push(t.await.unwrap());
+            }
+            out
+        }
+    };
+    let replies = at_once("/assets/slow.js").await;
+    assert_eq!(env.hits.load(Ordering::SeqCst), 1, "one fetch from the origin for all eight");
+    assert!(replies.iter().all(|r| r.status == 200 && r.body == replies[0].body));
+    let misses = replies.iter().filter(|r| r.header("fcf-cache-status") == Some("MISS")).count();
+    assert_eq!(misses, 1, "the others got the copy it brought");
+    // what may not be kept is not waited for: each goes to the origin itself
+    let replies = at_once("/private/slow.css").await;
+    assert!(replies.iter().all(|r| r.status == 200));
+    assert_eq!(env.hits.load(Ordering::SeqCst), 9, "each of the eight");
 }
 
 #[tokio::test]
@@ -1340,10 +1372,13 @@ async fn a_visitor_that_does_not_take_zstd_never_gets_a_zstd_body_from_the_cache
     assert_eq!((again.header("content-encoding"), again.header("fcf-cache-status")), (Some("zstd"), Some("HIT")));
     assert_eq!(hits(), 1);
     // a client that takes less gets the origin's plain answer, never the zstd copy;
-    // that plain copy then serves every client, zstd-only ones included
+    // that plain copy then serves every client that does not take zstd
     let r = send(&env, "GET", "example.com", "/zstd-origin/a.css", safari, "").await;
     assert!(r.header("content-encoding").is_none() && r.body == "plain hit=2" && r.header("fcf-cache-status") == Some("MISS"), "{} {}", r.head, r.body);
-    for extra in ["Accept-Encoding: zstd;q=0, gzip\r\n", "", "Accept-Encoding: ZSTD\r\n", safari] {
+    // (one that takes zstd alone gets the zstd copy: it is kept apart from the other codings)
+    let r = send(&env, "GET", "example.com", "/zstd-origin/a.css", "Accept-Encoding: ZSTD\r\n", "").await;
+    assert_eq!((r.header("content-encoding"), r.header("fcf-cache-status")), (Some("zstd"), Some("HIT")));
+    for extra in ["Accept-Encoding: zstd;q=0, gzip\r\n", "", safari] {
         let r = send(&env, "GET", "example.com", "/zstd-origin/a.css", extra, "").await;
         assert!(r.header("content-encoding").is_none() && r.body == "plain hit=2" && r.header("fcf-cache-status") == Some("HIT"), "{extra}: {} {}", r.head, r.body);
     }

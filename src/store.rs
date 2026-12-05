@@ -888,6 +888,22 @@ fn persist_to(path: Option<&Path>, data: &Data) -> Result<(), StoreError> {
     std::fs::rename(&tmp, path).map_err(io)
 }
 
+/// What follows every change: the snapshot the edge reads, the version, and the
+/// file on disk. The three only read the new configuration, so they are made
+/// side by side (together they were about two thirds of a change's time).
+fn settle(path: Option<&Path>, d: &Data) -> Result<(Snapshot, String), StoreError> {
+    std::thread::scope(|s| {
+        let snap = s.spawn(|| Snapshot::build(d));
+        let saved = path.map(|path| s.spawn(move || persist_to(Some(path), d)));
+        let ver = fingerprint(d);
+        let snap = snap.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        if let Some(saved) = saved {
+            saved.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+        }
+        Ok((snap, ver))
+    })
+}
+
 fn stamp_next(d: &mut Data, clock: &HlcClock, node: &str, deleted: bool) -> SyncMeta {
     d.local_rev = d.local_rev.saturating_add(1);
     clock.stamp(node, deleted, d.local_rev)
@@ -1454,9 +1470,7 @@ impl Store {
         let node = self.sync_node_id();
         let out = f(&mut candidate, &self.clock, &node)?;
         gc_tombstones(&mut candidate, unix_ms(), DURABLE_TOMBSTONE_TTL_MS, EPHEMERAL_TOMBSTONE_TTL_MS);
-        let snap = Snapshot::build(&candidate);
-        let ver = fingerprint(&candidate);
-        persist_to(self.path.as_deref(), &candidate)?;
+        let (snap, ver) = settle(self.path.as_deref(), &candidate)?;
         *self.data.lock().unwrap() = candidate;
         *self.snap.write().unwrap() = Arc::new(snap);
         *self.version.write().unwrap() = ver;
@@ -1483,9 +1497,7 @@ impl Store {
         let (candidate, snap, ver, out) = tokio::task::spawn_blocking(move || {
             let out = f(&mut candidate, &clock, &node)?;
             gc_tombstones(&mut candidate, unix_ms(), DURABLE_TOMBSTONE_TTL_MS, EPHEMERAL_TOMBSTONE_TTL_MS);
-            let snap = Snapshot::build(&candidate);
-            let ver = fingerprint(&candidate);
-            persist_to(path.as_deref(), &candidate)?;
+            let (snap, ver) = settle(path.as_deref(), &candidate)?;
             Ok::<_, StoreError>((candidate, snap, ver, out))
         })
         .await
@@ -1630,9 +1642,7 @@ impl Store {
                 return Ok::<_, StoreError>((candidate, None, None, false));
             }
             gc_tombstones(&mut candidate, unix_ms(), DURABLE_TOMBSTONE_TTL_MS, EPHEMERAL_TOMBSTONE_TTL_MS);
-            let snap = Snapshot::build(&candidate);
-            let ver = fingerprint(&candidate);
-            persist_to(path.as_deref(), &candidate)?;
+            let (snap, ver) = settle(path.as_deref(), &candidate)?;
             Ok((candidate, Some(snap), Some(ver), true))
         })
         .await
@@ -1826,6 +1836,61 @@ impl Store {
             Ok(())
         })
         .await
+    }
+
+    /// Copies of `record` (ids, names and zone changed) put in one mutation:
+    /// how the benchmarks (crate::perf) give a store a fleet's size.
+    #[cfg(test)]
+    pub fn add_records_for_test(&self, records: Vec<Record>) {
+        self.mutate(move |d, clock, node| {
+            for mut r in records {
+                r.sync = stamp_next(d, clock, node, false);
+                d.records.push(r);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// What one change costs, step by step, on the configuration as it is
+    /// (crate::perf): copying it, building the edge's snapshot, its
+    /// fingerprint, writing it out, and the delta a peer one change behind
+    /// is sent.
+    #[cfg(test)]
+    pub fn mutation_steps_for_test(&self) -> Vec<(&'static str, std::time::Duration, usize)> {
+        let t = std::time::Instant::now;
+        let mut out = Vec::new();
+        let start = t();
+        let d = self.data.lock().unwrap().clone();
+        out.push(("clone Data", start.elapsed(), 0));
+        let start = t();
+        let snap = Snapshot::build(&d);
+        out.push(("Snapshot::build", start.elapsed(), snap.zones.len()));
+        let start = t();
+        let _ = fingerprint(&d);
+        out.push(("fingerprint", start.elapsed(), 0));
+        let start = t();
+        let bytes = serde_json::to_vec_pretty(&d).unwrap();
+        out.push(("serialize for disk", start.elapsed(), bytes.len()));
+        let dir = std::env::temp_dir().join(format!("fucf-settle-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("store.json");
+        let start = t();
+        let _ = Snapshot::build(&d);
+        let _ = fingerprint(&d);
+        persist_to(Some(&file), &d).unwrap();
+        out.push(("all three, one by one", start.elapsed(), 0));
+        let start = t();
+        let _ = settle(Some(&file), &d).unwrap();
+        out.push(("all three, side by side", start.elapsed(), 0));
+        let _ = std::fs::remove_dir_all(dir);
+        let start = t();
+        let delta = export_since_data(&d, d.local_rev.saturating_sub(1), Some(&d.epoch)).unwrap();
+        out.push(("export_since(rev-1)", start.elapsed(), serde_json::to_vec(&delta).unwrap().len()));
+        let start = t();
+        let full = export_since_data(&d, 0, None).unwrap();
+        out.push(("export_since(0)", start.elapsed(), serde_json::to_vec(&full).unwrap().len()));
+        out
     }
 
     #[cfg(test)]
@@ -2927,9 +2992,7 @@ impl SyncProvider for Store {
             return Ok(false);
         }
         gc_tombstones(&mut candidate, unix_ms(), DURABLE_TOMBSTONE_TTL_MS, EPHEMERAL_TOMBSTONE_TTL_MS);
-        let snap = Snapshot::build(&candidate);
-        let ver = fingerprint(&candidate);
-        persist_to(self.path.as_deref(), &candidate).map_err(|e| format!("{e:?}"))?;
+        let (snap, ver) = settle(self.path.as_deref(), &candidate).map_err(|e| format!("{e:?}"))?;
         *self.data.lock().unwrap() = candidate;
         *self.snap.write().unwrap() = Arc::new(snap);
         *self.version.write().unwrap() = ver;
