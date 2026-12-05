@@ -13,14 +13,24 @@ for (const [path, name] of [["/guarded-js", "js"], ["/guarded-click", "click"]])
     const page = await browser.newPage({ colorScheme: scheme, locale: "zh-CN", viewport: { width: 900, height: 720 } });
     const answers = [];
     page.on("response", async r => { if (r.url().includes("/cdn-cgi/challenge-platform/verify")) answers.push({ status: r.status(), body: await r.text() }); });
+    // what the page did, printed when it gets stuck
+    const seen = [];
+    page.on("pageerror", e => seen.push("pageerror: " + e.message));
+    page.on("console", m => seen.push("console." + m.type() + ": " + m.text().slice(0, 300)));
+    page.on("requestfailed", r => seen.push("request failed: " + r.url() + " " + (r.failure() || {}).errorText));
+    const stuck = async e => {
+      const st = await page.evaluate(() => { const b = document.getElementById("box"), m = document.getElementById("msg"); return [b && b.getAttribute("data-state"), m && m.textContent]; }).catch(x => String(x));
+      console.error(`${path} ${scheme}: stuck at ${JSON.stringify(st)}; answers ${JSON.stringify(answers)}; ${JSON.stringify(seen)}`);
+      throw e;
+    };
     await page.goto(base + path);
     if (name === "click") {
-      await page.waitForSelector("#box[data-state=ready]", { timeout: 30000 });
+      await page.waitForSelector("#box[data-state=ready]", { timeout: 30000 }).catch(stuck);
       await page.screenshot({ path: `${out}/challenge-${name}-ready-${scheme}.png` });
       await page.mouse.move(120, 300); await page.mouse.move(160, 330, { steps: 8 });
       await page.click(".fc-cb");
     }
-    await page.waitForSelector("#box[data-state=fail], #box[data-state=done]", { timeout: 30000 });
+    await page.waitForSelector("#box[data-state=fail], #box[data-state=done]", { timeout: 30000 }).catch(stuck);
     await page.screenshot({ path: `${out}/challenge-${name}-result-${scheme}.png` });
     const last = answers[answers.length - 1] || {};
     console.log(name, scheme, JSON.stringify(answers));
