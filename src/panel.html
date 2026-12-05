@@ -194,6 +194,22 @@ main{flex:1;min-width:0;max-width:100%}
 .ch input[type="search"]{width:220px;height:32px;font-size:13px}
 .ch a{font-size:13px}
 .cb{padding:18px 20px}
+.cb>:last-child{margin-bottom:0}
+/* Card body: a paragraph, note, list or block that sits straight in a card (not in .cb, a settings row, a table
+   or an empty state) gets the card's own 20px gutter, so no card gives it margins or padding of its own */
+.card:not(.node)>:is(p,div.hint,.note,ul,ol,dl:not(.pad),pre,.secret,details,h4,.tiles,.grid2){margin:14px 20px}
+.card:not(.node)>.ch+:is(p,div.hint,.note,ul,ol,dl:not(.pad),pre,.secret,details,h4,.tiles,.grid2){margin-top:16px}
+.card:not(.node)>:is(p,div.hint,.note,ul,ol,dl:not(.pad),pre,.secret,details,h4,.tiles,.grid2):last-child{margin-bottom:18px}
+.card:not(.node)>:is(p,div.hint)+:is(p,div.hint){margin-top:-6px}
+.card:not(.node)>:is(p.hint,div.hint){font-size:13px;line-height:1.65}
+.card:not(.node)>:is(p,div.hint,.note)+.empty{padding-top:22px}
+.card:not(.node)>h4{margin-top:18px;margin-bottom:6px;font-size:13px;font-weight:600;color:var(--text-color-kumo-strong)}
+.card:not(.node)>details>summary{cursor:pointer;font-size:13px;font-weight:500;color:var(--text-color-kumo-strong)}
+.card:not(.node)>details>.secret{margin:10px 0 8px}
+.ch select{width:auto;max-width:100%;height:32px;font-size:13px}
+.ch input[type="search"]{max-width:100%}
+/* a hint between two cards on a page */
+.wrap>p.hint{margin:-6px 2px 18px;font-size:13px;line-height:1.65}
 .cnt{font-size:11.5px;font-weight:600;color:var(--text-color-kumo-subtle);background:var(--color-kumo-tint);border:1px solid var(--color-kumo-hairline);border-radius:var(--r-pill);padding:1px 8px;font-variant-numeric:tabular-nums}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;margin-bottom:18px}
 .grid2 .card{margin-bottom:0}
@@ -201,6 +217,7 @@ main{flex:1;min-width:0;max-width:100%}
 .note.warn{background:var(--color-kumo-warning-tint);border-color:color-mix(in srgb,var(--color-kumo-warning) 35%,transparent)}
 .note.bad{background:var(--color-kumo-danger-tint);border-color:color-mix(in srgb,var(--color-kumo-danger) 35%,transparent)}
 .note .hint{display:block;margin-top:4px}
+.note ul{margin:6px 0 0;padding-left:20px}
 
 /* Hero status banner (compact Kumo style) */
 .hero{position:relative;display:flex;align-items:center;justify-content:space-between;gap:20px;padding:22px 24px;margin-bottom:18px;background:var(--color-kumo-base);border:1px solid var(--color-kumo-hairline);border-radius:var(--r-xl);box-shadow:var(--shadow-card);flex-wrap:wrap}
@@ -432,7 +449,11 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .dialog p{font-size:13.5px;color:var(--text-color-kumo-subtle);margin-bottom:16px}
 .dialog .btns{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:16px}
 .dialog,.drawer{min-width:0}
-.boxb{display:flex;flex-direction:column;gap:12px}
+.boxb{display:flex;flex-direction:column;gap:12px;min-width:0}
+.dialog .boxb>p{margin:0}
+.boxb>button{align-self:flex-start}
+.boxb>ul{margin:0;padding-left:20px}
+.boxb>.secret{max-height:40vh;overflow:auto}
 .qr{background:#fff;padding:10px;border-radius:var(--r-md);align-self:center;border:1px solid var(--color-kumo-hairline)}
 .secret{font-family:var(--mono);font-size:13px;padding:10px 12px;background:var(--color-kumo-recessed);border:1px solid var(--color-kumo-hairline);border-radius:var(--r-md);word-break:break-all;user-select:all}
 .codes{display:grid;grid-template-columns:repeat(2,1fr);gap:6px;font-family:var(--mono);font-size:13px}
@@ -1346,7 +1367,7 @@ function destCard(dests) {
     d => (d.verified ? "" : lk("destResend", "重发验证信", { email: d.email }) + (admin ? lk("destVerify", "标为已验证", { id: d.id }) : "")) + lk("destDel", "删除", { id: d.id, email: d.email }, "bad"),
     "<b>还没有目标地址</b>转发规则里写的新邮箱会自动加进来，并收到一封验证信。");
   return card(`转发目标地址 <span class="cnt">${dests.length}</span>`, btn("destAdd", "添加地址", {}, "sm"),
-    `<p class="hint" style="margin:10px 20px">邮件只会转发到已验证的地址：对方收到一封带链接的信，打开后按“Verify”才算数，链接 24 小时有效。这些地址属于账户，你的所有域名共用。</p>` + rows);
+    `<p class="hint">邮件只会转发到已验证的地址：对方收到一封带链接的信，打开后按“Verify”才算数，链接 24 小时有效。这些地址属于账户，你的所有域名共用。</p>` + rows);
 }
 function destSent(r) {
   const v = r && r.verification;
@@ -1392,7 +1413,7 @@ function managedHeadersCard(z) {
   const on = Array.isArray(z.settings.managed_headers) ? z.settings.managed_headers : [];
   const ro = me.role === "viewer" ? "disabled" : "";
   return card(`托管改写（Managed Transforms） <span class="cnt">${on.length}</span>`, "",
-    `<p class="hint" style="padding:0 16px">一组固定的请求头 / 响应头改动，逐个开关（和 Cloudflare 的 Managed Transforms 同名同接口 <code>/zones/{id}/managed_headers</code>）。
+    `<p class="hint">一组固定的请求头 / 响应头改动，逐个开关（和 Cloudflare 的 Managed Transforms 同名同接口 <code>/zones/{id}/managed_headers</code>）。
     请求侧在改写规则和 Worker 之后、回源前生效：<code>True-Client-IP</code>、位置头和证书头只由边缘写，访客、改写规则和 Worker 自己带的同名头一律去掉，开关关着时源站也收不到。
     响应侧在改写规则（响应侧）之前，改写规则仍然可以改掉或删掉这里加的头。</p>` +
     MANAGED_HEADERS.map(([id, side, title, desc]) => setRow(`${esc(title)} <span class="tag">${side}</span>`, desc + ` <span class="hint mono">${esc(id)}</span>`,
@@ -1630,7 +1651,7 @@ const ZONE = {
       : `<p>域名的 DNS 留在原服务商。把要加速的主机名 CNAME 到 <code>主机前缀.${esc(base || "（未配置 cname-base）")}</code>，并在 DNS 记录里添加同名的“已代理”记录填写源站。</p>`;
     return { sub: "域名的接入状态和本节点的流量概况。", body:
       `<div class="tiles">${tile("请求数", num(a.requests), "边缘收到的全部请求", "", "chart")}${tile("流量", bytes(a.bytes), "发给访客的响应体", "", "data")}${tile("缓存命中率", a.requests ? (a.cached / a.requests * 100).toFixed(1) + "%" : "—", `${num(a.cached)} 次命中`, "", "bolt")}${tile("已拦截", num(a.threats), "防火墙、限速与 WAF", "", "shield")}</div>
-      <p class="hint" style="margin:-8px 0 16px">最近 24 小时，所有节点合计。</p>
+      <p class="hint">最近 24 小时，所有节点合计。</p>
       <div class="grid2">${card(`接入方式 ${modeTag(z)}`, `<a href="${zh("dns")}">DNS 记录</a>`, `<div class="cb">${how}</div>`)}
       ${card("当前配置", "", `<div class="cb"><dl class="kv">
         <dt>DNS 记录</dt><dd><a href="${zh("dns")}">${recs.length} 条</a>，其中 ${recs.filter(r => r.proxied).length} 条已代理</dd>
@@ -1759,11 +1780,11 @@ const ZONE = {
     const [e, dests] = await Promise.all([api("GET", `/zones/${z.id}/email`), api("GET", "/email/routing/addresses?per_page=200").catch(() => [])]);
     const missing = e.needed_records || [];
     const dns = missing.length
-      ? `<div class="note bad" style="margin:14px 20px">邮件要正常收发，DNS 还缺这些记录：<dl class="kv" style="margin-top:8px">${missing.map(r => `<dt>${esc(r.type)}</dt><dd><code>${esc(r.name)}${r.priority ? " 优先级 " + r.priority : ""} → ${esc(r.content)}</code></dd>`).join("")}</dl><div style="margin-top:10px">${btn("emailDns", "添加这些记录", {}, "pri sm")}</div></div>`
-      : `<div class="note" style="margin:14px 20px">MX：${e.mx.map(m => `<code>${esc(m)}</code>`).join(" ") || "—"}<br>SPF：${e.spf.map(t => `<code>${esc(t)}</code>`).join(" ") || "—"}</div>`;
+      ? `<div class="note bad">邮件要正常收发，DNS 还缺这些记录：<dl class="kv" style="margin-top:8px">${missing.map(r => `<dt>${esc(r.type)}</dt><dd><code>${esc(r.name)}${r.priority ? " 优先级 " + r.priority : ""} → ${esc(r.content)}</code></dd>`).join("")}</dl><div style="margin-top:10px">${btn("emailDns", "添加这些记录", {}, "pri sm")}</div></div>`
+      : `<div class="note">MX：${e.mx.map(m => `<code>${esc(m)}</code>`).join(" ") || "—"}<br>SPF：${e.spf.map(t => `<code>${esc(t)}</code>`).join(" ") || "—"}</div>`;
     const dkim = !e.has_dkim_private_key ? "转发出去的信用这个域名的密钥加 DKIM 签名，收件方能确认信由本域名转发、之后没被改动。私钥由你提供，保存后不再显示。"
       : `用选择器 <code>${esc(e.dkim_selector)}</code> 的 RSA ${esc(e.dkim_key_bits || "")} 位密钥签名（relaxed/relaxed，rsa-sha256）。${e.dkim_error ? "密钥读不出来，信会不带签名转发：" + esc(e.dkim_error) : e.dkim_published ? "DNS 里已有对应的公钥记录。" : "DNS 里还缺下面这条公钥记录。"}`;
-    const dkimRecord = e.dkim_record ? `<div style="margin:0 20px 14px"><p class="hint">公钥 TXT 记录 · 名称 <code>${esc(e.dkim_record.name)}</code></p><div class="secret">${esc(e.dkim_record.content)}</div></div>` : "";
+    const dkimRecord = e.dkim_record ? `<p class="hint">公钥 TXT 记录 · 名称 <code>${esc(e.dkim_record.name)}</code></p><div class="secret">${esc(e.dkim_record.content)}</div>` : "";
     return { sub: "这个域名的收件开关与转发规则；由开启了 SMTP 监听的节点收取并按规则转发。", body:
       card("邮件路由", "", setRow("接收邮件", `开启后，发件服务器按 MX 记录把 ${esc(z.name)} 的邮件交给本平台节点，按下面的规则处理。`, sw("email_routing", z.settings.email_routing, "接收邮件")) +
         setRow("DKIM 签名", dkim, btn("dkimEdit", e.has_dkim_private_key ? "更换" : "设置", {}, "sm") + (e.has_dkim_private_key ? btn("dkimDel", "移除", {}, "danger sm") : "")) + dkimRecord + dns) +
@@ -1798,7 +1819,7 @@ const ZONE = {
     return { sub: "这个域名最近的请求，每 2 秒刷新。只有应答这个页面的节点上的请求：每个节点在内存里各保留最近 5000 条（所有域名合计），含访客 IP。", body:
       card("实时日志", "", filters + '<div id="livelog"></div>') +
       card(`日志推送 <span class="cnt">${jobs.length}</span>`, btn("logJobEdit", "添加", {}, "pri sm"),
-        `<p class="hint" style="padding:0 16px">每个节点把自己收到的这个域名的请求按批以 NDJSON POST 到目标地址（只能是 https）。推送失败的那一批直接丢弃、不重试。只有管理员能添加和修改。</p>` +
+        `<p class="hint">每个节点把自己收到的这个域名的请求按批以 NDJSON POST 到目标地址（只能是 https）。推送失败的那一批直接丢弃、不重试。只有管理员能添加和修改。</p>` +
         table([{ k: "name", label: "名称" }, { label: "目标地址", fmt: j => `<span class="mono">${esc(j.destination)}</span>` },
           { label: "状态码下限", fmt: j => (j.status_min ? esc(j.status_min) : '<span class="hint">全部</span>') }, { label: "间隔", fmt: j => esc(j.batch_seconds) + " 秒" },
           { k: "enabled", label: "启用", fmt: colFmt("enabled") }], jobs, j => rowActs("logJobEdit", "logJobDel", { id: j.id }),
@@ -1843,7 +1864,7 @@ async function customHostCard(z) {
     : h.seen_at ? '<span class="st warn">签发中</span>' : '<span class="st">等待首次访问</span>';
   const dcv = h => isObj(h.dcv_delegation)
     ? `<code>${esc(h.dcv_delegation.name)}</code><span class="sub">CNAME → <code>${esc(h.dcv_delegation.content)}</code></span>` : '<span class="hint">—</span>';
-  const intro = `<p class="hint" style="padding:0 16px">把别人的域名（例如你的 SaaS 客户的 <code>shop.example.net</code>）当作 ${esc(z.name)} 来服务：防火墙、规则和缓存都按本域名生效，缓存按各自主机名分开。名字的所有者要加两条记录：主机名本身 CNAME 到“指向”一栏，以及验证用的 <code>_acme-challenge</code> CNAME。有人访问之后才会申请证书；只有那条 <code>_acme-challenge</code> 指向本条目时 CA 才会验证通过。</p>`;
+  const intro = `<p class="hint">把别人的域名（例如你的 SaaS 客户的 <code>shop.example.net</code>）当作 ${esc(z.name)} 来服务：防火墙、规则和缓存都按本域名生效，缓存按各自主机名分开。名字的所有者要加两条记录：主机名本身 CNAME 到“指向”一栏，以及验证用的 <code>_acme-challenge</code> CNAME。有人访问之后才会申请证书；只有那条 <code>_acme-challenge</code> 指向本条目时 CA 才会验证通过。</p>`;
   const empty = isObj(r) && typeof r.error === "string" ? `<b>读不到自定义主机名</b>${esc(r.error)}` : "<b>还没有自定义主机名</b>";
   return card("自定义主机名", write ? btn("customHostEdit", "添加", {}, "pri") : "", intro + table([
     { label: "主机名", fmt: h => `<b>${esc(h.hostname)}</b>${h.error ? `<span class="sub">${esc(h.error)}</span>` : ""}` },
@@ -1860,7 +1881,7 @@ async function apiShieldCard(z) {
   const list = C.apiOps = Array.isArray(r) ? r.filter(isObj) : [];
   const write = me.role !== "viewer", s = z.settings;
   const acts = [["none", "不处理（只给规则用）"], ["log", "仅记录"], ["block", "拦截"]];
-  const intro = `<p class="hint" style="padding:0 16px">登记 API 的接口（方法 + 主机名 + 路径模板，如 <code>GET /api/users/{id}</code>，<code>{id}</code> 匹配一段非空路径，固定路径优先）。有请求体 schema 的接口只收 JSON 请求体，并按 schema 检查（type、required、enum、长度和数值范围等）；超过 1 MiB、读不完整的请求体无法检查，算作不合规。规则里可用 <code>cf.api_gateway.request_violates_schema</code> 和 <code>cf.api_gateway.fallthrough_detected</code>（主机名登记了接口、但请求不匹配任何接口）。</p>`;
+  const intro = `<p class="hint">登记 API 的接口（方法 + 主机名 + 路径模板，如 <code>GET /api/users/{id}</code>，<code>{id}</code> 匹配一段非空路径，固定路径优先）。有请求体 schema 的接口只收 JSON 请求体，并按 schema 检查（type、required、enum、长度和数值范围等）；超过 1 MiB、读不完整的请求体无法检查，算作不合规。规则里可用 <code>cf.api_gateway.request_violates_schema</code> 和 <code>cf.api_gateway.fallthrough_detected</code>（主机名登记了接口、但请求不匹配任何接口）。</p>`;
   const empty = isObj(r) && typeof r.error === "string" ? `<b>读不到 API 接口</b>${esc(r.error)}` : "<b>还没有 API 接口</b>可以逐个添加，或上传 OpenAPI 3 文档（JSON）一次导入。";
   const ctl = write ? btn("apiOpEdit", "添加", {}, "pri") + btn("apiOpenapi", "上传 OpenAPI", {}) + (list.length ? btn("apiOpsClear", "全部删除", {}, "danger") : "") : "";
   return card("API Shield", ctl, intro +
@@ -1876,12 +1897,12 @@ async function apiShieldCard(z) {
 async function originCaCard(z) {
   const r = await api("GET", `/zones/${z.id}/origin_ca`).catch(e => ({ error: e.message }));
   const write = me.role !== "viewer";
-  const intro = `<p class="hint" style="padding:0 16px">这个域名自己的私有 CA，给源站签发证书（只能签 ${esc(z.name)} 及其下的名字，只作服务器证书）。源站装上签出的证书后，回源加密用 full；strict 只认公共 CA。</p>`;
+  const intro = `<p class="hint">这个域名自己的私有 CA，给源站签发证书（只能签 ${esc(z.name)} 及其下的名字，只作服务器证书）。源站装上签出的证书后，回源加密用 full；strict 只认公共 CA。</p>`;
   if (isObj(r) && typeof r.error === "string") return card("源站 CA", "", `<div class="empty"><b>读不到源站 CA</b>${esc(r.error)}</div>`);
   if (!isObj(r) || !r.present) return card("源站 CA", write ? btn("originCaCreate", "创建 CA", {}, "pri") : "", intro + '<div class="empty"><b>还没有源站 CA</b>创建后可以为源站签发证书；CA 私钥保存在配置里，任何接口都不返回。</div>');
   return card("源站 CA", write ? btn("originCaSign", "签发证书", {}, "pri") + btn("originCaDel", "删除 CA", {}, "danger") : "", intro +
     `<dl class="kv pad"><dt>名称</dt><dd>${esc(r.common_name || "—")}</dd><dt>创建于</dt><dd>${r.created_on ? when(r.created_on) : "—"}</dd><dt>有效期至</dt><dd>${r.expires_on ? when(r.expires_on) : "—"}</dd></dl>` +
-    (typeof r.certificate === "string" ? `<details style="margin:0 20px 14px"><summary>CA 证书（PEM，装到需要信任它的地方）</summary><div class="secret" style="white-space:pre-wrap">${esc(r.certificate)}</div><button type="button" data-copy="${esc(r.certificate)}">复制</button></details>` : ""));
+    (typeof r.certificate === "string" ? `<details><summary>CA 证书（PEM，装到需要信任它的地方）</summary><div class="secret" style="white-space:pre-wrap">${esc(r.certificate)}</div><button type="button" data-copy="${esc(r.certificate)}">复制</button></details>` : ""));
 }
 // What signing answered: the certificate, its key (shown this once, kept nowhere) and the CA.
 const signedBox = r => showBox("证书已签发", `<p>私钥<b>只显示这一次</b>，平台不保存，请马上存到源站：</p>
@@ -1897,7 +1918,7 @@ async function originHealthCard(z) {
   const empty = isObj(r) && typeof r.error === "string" ? `<b>读不到检查结果</b>${esc(r.error)}`
     : !z.settings.origin_check_path ? "<b>没有开启健康检查</b>在上面填写检查路径后，每个节点定期检查已代理的 A / AAAA 记录的每个源站地址。"
     : "<b>还没有检查结果</b>只检查已代理的 A / AAAA 记录（通配记录除外）；第一次结果在几秒内出现。";
-  return card(`源站健康 <span class="cnt">${list.length}</span>`, "", `<p class="hint" style="padding:0 16px">应答这个页面的节点自己的检查结果；每个节点各自检查，结果不在节点之间同步。</p>` + table([
+  return card(`源站健康 <span class="cnt">${list.length}</span>`, "", `<p class="hint">应答这个页面的节点自己的检查结果；每个节点各自检查，结果不在节点之间同步。</p>` + table([
     { label: "主机名", fmt: o => `<b>${esc(o.name || "—")}</b>` }, { label: "源站地址", fmt: o => `<span class="mono">${esc(o.address || "—")}</span>` },
     { label: "状态", fmt: state }, { label: "最近检查", fmt: o => (o.checked_at ? when(o.checked_at) : '<span class="hint">—</span>') },
     { label: "结果", fmt: o => (o.detail ? `<span class="mono">${esc(o.detail)}</span>` : '<span class="hint">—</span>') },
@@ -2052,7 +2073,7 @@ function dnsStatsCard(qa) {
   const head = "本节点自启动以来为这个域名应答的 DNS 查询（重启清零，各节点各自计数）。";
   if (isObj(qa) && typeof qa.error === "string") return card("查询统计", "", `<div class="empty"><b>读不到查询统计</b>${esc(qa.error)}</div>`);
   if (!total && !types.length) return card("查询统计", "", `<div class="empty"><b>还没有查询</b>${head}</div>`);
-  return card(`查询统计 <span class="cnt">${num(total)}</span>`, "", `<p class="hint" style="padding:0 16px">${head}</p>` +
+  return card(`查询统计 <span class="cnt">${num(total)}</span>`, "", `<p class="hint">${head}</p>` +
     (rcodes.length ? `<div class="cb">${rcodes.map(x => `<span class="tag ${x.k === "NOERROR" ? "ok" : x.k === "REFUSED" ? "bad" : x.k === "NXDOMAIN" ? "warn" : ""}">${esc(x.k)}${RC[x.k] ? "（" + RC[x.k] + "）" : ""} ${num(x.n)}</span>`).join(" ")}</div>` : "") +
     table([{ label: "查询类型", fmt: x => `<span class="tag blue">${esc(x.k)}</span>` }, { label: "次数", fmt: x => num(x.n), cls: "num" }, { label: "占比", fmt: x => pct(x.n), cls: "num" }],
       types, null, "<b>没有按类型的计数</b>", "dnsStats"));
@@ -2074,7 +2095,7 @@ function measuredCard(m) {
   const empty = isObj(m) && typeof m.error === "string" ? `<b>读不到实测数据</b>${esc(m.error)}` : "<b>还没有实测数据</b>节点在访客经 TLS 1.3 或 QUIC 握手时记录一次往返时间，按网络汇总并随上报同步；只列一天以内的数据。";
   return card(`实测延迟 <span class="cnt">${nodes} 个节点 · ${new Set(rows.map(r => r.net)).size} 个网络</span>`,
     rows.length ? `<input type="search" placeholder="搜索节点或网络" data-filter="measured" value="${esc(F.measured || "")}" aria-label="搜索实测延迟">` : "",
-    `<p class="hint" style="padding:0 16px">“实测最快”规则按这些数据选节点。访客网络从精确到粗略，如 <code>CN-JS/4134</code>（国家-省份/运营商 AS 号）、<code>CN/4134</code>、<code>CN-JS</code>、<code>CN</code>。</p>` + table([
+    `<p class="hint">“实测最快”规则按这些数据选节点。访客网络从精确到粗略，如 <code>CN-JS/4134</code>（国家-省份/运营商 AS 号）、<code>CN/4134</code>、<code>CN-JS</code>、<code>CN</code>。</p>` + table([
       { label: "节点", fmt: r => `<b>${esc(r.node)}</b>` }, { label: "访客网络", fmt: r => `<span class="mono">${esc(r.net)}</span>` },
       { label: "往返", fmt: r => `${(Math.round(r.ms * 10) / 10).toFixed(1)} ms` + (seen[r.net] > 1 && r.ms === best[r.net] ? ' <span class="tag ok">最快</span>' : ""), cls: "num" },
       { label: "样本", fmt: r => num(r.samples), cls: "num" }, { label: "更新", fmt: r => agoText(r.age) },
@@ -2487,10 +2508,10 @@ async function viewAccount() {
   return { title: "账户与安全", sub: `${esc(a.email)} · ${ROLE[a.role]}`, body:
     `<div class="grid2">` +
     card("密码", btn("pwChange", "修改密码", {}, ""), `<dl class="kv pad"><dt>上次登录</dt><dd>${when(a.last_login_on)}</dd><dt>账户创建</dt><dd>${when(a.created_on)}</dd></dl>
-      <p class="hint pad">修改密码后，其他设备上的登录会全部失效。</p>`) +
+      <p class="hint">修改密码后，其他设备上的登录会全部失效。</p>`) +
     card("两步验证", a.two_factor ? btn("tfaOff", "关闭", {}, "danger") : btn("tfaOn", "开启", {}, "pri"), `<dl class="kv pad"><dt>状态</dt><dd>${a.two_factor ? '<span class="st ok">已开启</span>（验证器 App，TOTP）' : '<span class="st">未开启</span>'}</dd>
       <dt>备用验证码</dt><dd>${a.two_factor ? `还剩 <b>${a.backup_codes_left}</b> / 10 个 ${btn("codesNew", "重新生成", {}, "lk")}` : '<span class="hint">开启两步验证后才有</span>'}</dd></dl>
-      <p class="hint pad">开启后，登录除了密码还要验证器 App 里的 6 位验证码。</p>`) + "</div>" +
+      <p class="hint">开启后，登录除了密码还要验证器 App 里的 6 位验证码。</p>`) + "</div>" +
     card(`通行密钥 <span class="cnt">${keys.length}</span>`, btn("pkAdd", "添加通行密钥", {}, "pri"), table([
       { label: "名称", fmt: k => `<b>${esc(k.name)}</b>` }, { label: "算法", fmt: k => ({ "-7": "ES256", "-8": "EdDSA", "-257": "RS256" }[k.alg] || esc(k.alg)) },
       { label: "添加时间", fmt: k => when(k.created_on) }, { label: "上次使用", fmt: k => (k.last_used_on ? when(k.last_used_on) : '<span class="hint">还没用过</span>') },
@@ -2499,7 +2520,7 @@ async function viewAccount() {
       { label: "设备", fmt: s => `<span title="${esc(s.agent)}">${esc(agentName(s.agent))}</span>${s.current ? ' <span class="tag ok">当前</span>' : ""}` }, { label: "IP", fmt: s => `<span class="mono">${esc(s.ip)}</span>` },
       { label: "登录方式", fmt: s => METHOD[s.method] || esc(s.method) }, { label: "登录时间", fmt: s => when(s.created_on) }, { label: "最近活动", fmt: s => when(s.last_seen_on) },
     ], ses, s => (s.current ? "" : lk("sesDel", "下线", { id: s.id }, "bad")), "")) +
-    card(`API 令牌 <span class="cnt">${toks.length}</span>`, btn("tokAdd", "创建令牌", {}, "pri"), `<p class="hint pad">和 Cloudflare 的 API 令牌一样用：<span class="mono">Authorization: Bearer &lt;令牌&gt;</span>，接口地址 <span class="mono">${esc(location.origin)}/client/v4</span>，账户 ID <span class="mono">${esc(acct)}</span>。令牌能做的不会超过你自己的角色。</p>` + table([
+    card(`API 令牌 <span class="cnt">${toks.length}</span>`, btn("tokAdd", "创建令牌", {}, "pri"), `<p class="hint">和 Cloudflare 的 API 令牌一样用：<span class="mono">Authorization: Bearer &lt;令牌&gt;</span>，接口地址 <span class="mono">${esc(location.origin)}/client/v4</span>，账户 ID <span class="mono">${esc(acct)}</span>。令牌能做的不会超过你自己的角色。</p>` + table([
       { label: "名称", fmt: t => `<b>${esc(t.name)}</b>` },
       { label: "权限", fmt: t => t.policies.map(p => `${p.effect === "deny" ? '<span class="tag bad">拒绝</span> ' : ""}${p.permission_groups.map(g => esc(GROUP_CN[g.name] || g.name)).join("、")}`).join("<br>") },
       { label: "范围", fmt: t => t.policies.map(p => esc(tokScope(p.resources))).join("<br>") },
@@ -2508,7 +2529,7 @@ async function viewAccount() {
       { label: "上次使用", fmt: t => (t.last_used_on ? when(t.last_used_on) : '<span class="hint">还没用过</span>') },
     ], toks, t => lk("tokRoll", "轮换", { id: t.id }) + lk("tokToggle", t.status === "active" ? "停用" : "启用", { id: t.id }) + lk("tokDel", "删除", { id: t.id, name: t.name }, "bad"), "<b>还没有 API 令牌</b>给 certbot、acme.sh、Terraform、DDNS 脚本之类的工具用，可以只给某个域名的 DNS 权限。")) +
     card("Global API Key", (a.api_key ? btn("apiKeyRoll", "重新生成", {}, "") + btn("apiKeyDel", "删除", {}, "danger") : btn("apiKeyRoll", "生成", {}, "")), `<dl class="kv pad"><dt>状态</dt><dd>${a.api_key ? '<span class="st ok">已生成</span>' : '<span class="st">未生成</span>'}</dd></dl>
-      <p class="hint pad">老工具用的认证方式：请求头 <span class="mono">X-Auth-Email: ${esc(a.email)}</span> 加 <span class="mono">X-Auth-Key</span>。它有你账户的全部权限（改密码、两步验证除外），能用 API 令牌就别用它。</p>`) };
+      <p class="hint">老工具用的认证方式：请求头 <span class="mono">X-Auth-Email: ${esc(a.email)}</span> 加 <span class="mono">X-Auth-Key</span>。它有你账户的全部权限（改密码、两步验证除外），能用 API 令牌就别用它。</p>`) };
 }
 const GROUP_CN = { "Zone Read": "域名：读", "Zone Write": "域名：增删改", "Zone Settings Read": "域名设置：读", "Zone Settings Write": "域名设置：改", "DNS Read": "DNS：读", "DNS Write": "DNS：改", "Cache Purge": "清除缓存",
   "Firewall Services Read": "防火墙：读", "Firewall Services Write": "防火墙：改", "SSL and Certificates Read": "证书：读", "SSL and Certificates Write": "证书：改", "Origin Rules Read": "回源规则：读", "Origin Rules Write": "回源规则：改",
@@ -2689,7 +2710,7 @@ async function viewFleet() {
       { label: "结果", fmt: r => (([cls, txt]) => `<span class="tag ${cls}">${txt}</span>`)(ROUND[r.state] || ["", esc(r.state)]) + (r.reason ? `<div class="hint">${esc(r.reason)}</div>` : "") + (r.finished_at ? `<div class="hint">结束 ${when(r.finished_at)}</div>` : "") },
       { label: "各节点", fmt: r => (r.events || []).map(e => `<div>${esc(e.node)} <span class="tag ${e.what === "updated" ? "ok" : "bad"}">${e.what === "updated" ? "已更新" : "已回退"}</span><span class="hint">　${tagOf(e.exe) ? esc(tagOf(e.exe)) + " " : ""}${esc(String(e.exe || "").slice(0, 12))} · ${when(e.at)}${r.before && r.before[e.node] ? `（之前 ${esc(tagOf(r.before[e.node]) || String(r.before[e.node]).slice(0, 12))}）` : ""}</span></div>`).join("") || '<span class="hint">还没有节点动过</span>' },
     ], hist, null, upd.is_coordinator ? "还没有更新记录" : "更新记录在协调节点的面板里");
-    return `<dl class="kv pad">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl><h4 style="margin:12px 16px 4px">更新记录</h4>${histTable}`;
+    return `<dl class="kv pad">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl><h4>更新记录</h4>${histTable}`;
   })();
   const autoActs = upd && admin && f.role !== "accelerate" ? btn("autoEdit", "设置", {}, "sm") + (upd.settings.enabled ? btn("autoPause", upd.settings.paused ? "继续" : "暂停", { paused: upd.settings.paused ? "" : "1" }, "sm") + (upd.is_coordinator ? btn("autoCheck", "立即检查", {}, "pri sm") : "") : "") : "";
   return { title: "机群与节点", sub: `${f.nodes.length} 个节点 · 本机 ${esc(f.node)}（${f.role === "accelerate" ? "加速节点 accelerate" : "对等节点 peer"}）· HLC 配置摘要 ${esc(String(f.config_version).slice(0, 8))} · dashboard.fucloudflare.com 多节点对等托管。`,
@@ -3842,7 +3863,7 @@ async function viewVulnPatches() {
   C.vulnRules = rules;
   const admin = me.role === "admin", st = cfg.status || {};
   const shown = rules.filter(vulnShown);
-  const errs = (st.errors || []).length ? `<div class="note warn" style="margin:0 16px 14px">上次获取有问题，已有的规则照常生效：<ul>${st.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>` : "";
+  const errs = (st.errors || []).length ? `<div class="note warn">上次获取有问题，已有的规则照常生效：<ul>${st.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>` : "";
   const status = card("规则源", admin ? btn("vulnRefresh", "立即获取", {}, "sm") + btn("vulnSettings", "设置", {}, "pri sm") : "",
     `<div class="tiles">${tile("规则", num(st.rules), `其中 ${num(st.kev_rules)} 条是 KEV 在野利用`, "", "shield")}${tile("上次成功获取", st.last_success ? when(st.last_success) : "还没有", st.node ? "由节点 " + st.node : "", "", "data")}${
       tile("模板", num(st.templates_converted), `${num(st.templates_skipped)} 个无法可靠转换，已跳过`, "", "code")}${tile("状态", cfg.enabled ? "开启" : "已关闭", cfg.enabled ? `每 ${cfg.interval_hours} 小时由 ${cfg.fetching_node || "—"} 获取` : "不获取也不检查", "", "bolt")}</div>` + errs +

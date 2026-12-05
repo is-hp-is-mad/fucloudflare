@@ -177,6 +177,8 @@ jobs:
           cd scripts/ui && npm init -y >/dev/null && npm i --no-audit --no-fund playwright@1.49.1 >/dev/null && npx playwright install --with-deps chromium >/dev/null
           node shots.mjs http://127.0.0.1:8787/ "$SESSION" "$ZONE" ../../shots ../../edge-pages/*.html
           node shots-auth.mjs http://auth.example.com:18080 "$AUTH_COOKIE" ../../shots
+      - name: panel layout (every page, desktop and phone)
+        run: cd scripts/ui && node layout-check.mjs http://127.0.0.1:8787/ "$SESSION" "$ZONE" ../../shots/layout
       - name: the human check catches headless Chromium
         run: |
           api() { curl -fsS -X "$1" -H "Authorization: Bearer $UI_TOKEN" -H "Content-Type: application/json" "http://127.0.0.1:8787/client/v4$2" ${3:+-d "$3"}; }
