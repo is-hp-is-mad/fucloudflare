@@ -87,16 +87,27 @@ HOSTS="$HOSTS" python3 - "$TMP/rules.json" "$TMP" <<'EOF'
 import json, os, sys
 rules = json.load(open(sys.argv[1]))
 hosts = [h.strip() for h in os.environ["HOSTS"].split(",") if h.strip()]
-for i, r in enumerate(rules):
+kept = []
+for r in rules:
     if not r.get("hosts"):
         r["hosts"] = hosts
-    r["name"] = "caddy-swap " + r.get("name", str(i))
+    r["name"] = "caddy-swap " + r.get("name", "")
+    # HAProxy only sends HOSTS to Caddy: a site for any other name is never reached
+    # through it, and a rule for that name would take it over from fucf's own setup
+    other = [h for h in r["hosts"] if h.lower() not in {x.lower() for x in hosts}]
+    if other:
+        print("  skipped (HAProxy does not send %s to Caddy): %s" % (",".join(other), r["name"]))
+        continue
+    kept.append(r)
+rules = kept
+for i, r in enumerate(rules):
     json.dump(r, open(os.path.join(sys.argv[2], "rule-%02d.json" % i), "w"))
 print("%d rule(s):" % len(rules))
 for r in rules:
     print("  %s hosts=%s prefix=%s upstreams=%s mask=%s strip=%s" % (r["name"], ",".join(r["hosts"]), r.get("path_prefix", "/"),
           ",".join(u["url"] for u in r.get("upstreams", [])), r.get("mask_upstream_errors", False), ",".join(r.get("strip_response_headers", []))))
 EOF
+ls "$TMP"/rule-*.json >/dev/null 2>&1 || die "no rule to create"
 echo "caddy-import warnings:"; sed 's/^/  /' "$TMP/warn.txt"
 grep -E "^\s*server\s.*\s${CADDY_ADDR//./\\.}(\s|$)" "$HAP" >/dev/null || die "no HAProxy server line sends to $CADDY_ADDR"
 echo "HAProxy lines that would point to fucf ($HTTPS):"; grep -nE "\s${CADDY_ADDR//./\\.}(\s|$)" "$HAP" | sed 's/^/  /'
