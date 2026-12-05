@@ -12,6 +12,7 @@ pub mod apishield;
 pub mod autofw;
 pub mod banset;
 pub mod ddos;
+pub mod botfight;
 pub mod botscore;
 pub mod challenge;
 pub mod credcheck;
@@ -30,7 +31,9 @@ pub mod managedheaders;
 pub mod mtls;
 pub mod openapi;
 pub mod pageshield;
+pub mod probe;
 pub mod proxy;
+pub mod quic_hello;
 pub mod quic_mux;
 pub mod reqlog;
 pub mod reserve;
@@ -2585,6 +2588,7 @@ impl Edge {
         info.bot_score = botscore::score(&botscore::Signals::of(&req, &info, verified_crawler));
         // fcf.bot.ai_crawler (crate::edge::aibots): by the User-Agent, never a search engine at home
         info.ai_crawler = aibots::detect(info.header("user-agent"), info.asn, verified_crawler);
+        info.verified_crawler = verified_crawler;
         *seen = Some(Seen {
             zone_id: zone.zone.id.clone(),
             http3: settings.http3,
@@ -2652,6 +2656,7 @@ impl Edge {
 
         // the fcf script goes into the site's pages where the zone can challenge at all
         let can_challenge = challenge::Level::of(&settings.security_level) != challenge::Level::Off
+            || botfight::MODES[1..].contains(&settings.bot_fight_mode.as_str())
             || zone.firewall.iter().any(|(r, _)| r.action == "js_challenge" || r.action == "managed_challenge");
         let wants_script = settings.challenge_script && can_challenge && parts.method == Method::GET && !zone.zone.paused;
         // the Web Analytics beacon goes into the zone's pages (crate::edge::webanalytics)
@@ -2713,15 +2718,16 @@ impl Edge {
                     resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
                     Some(resp)
                 }
-                Verdict::Challenge { click } => {
+                Verdict::Challenge { click, once } => {
                     let ip = info.ip.unwrap_or(IpAddr::from([0, 0, 0, 0]));
                     let (ua, colo, ray) = (info.header("user-agent").to_string(), self.here().colo, ray.to_string());
                     let level = challenge::Level::of(&settings.security_level);
+                    let once = once.as_deref();
                     // a page load gets the page; fetch / XHR / API clients a JSON answer the injected script settles
                     let page = if challenge::is_navigation(&headers) {
-                        challenge::page_at(&self.waf, &zone.zone.id, ip, &ua, click, &ray, page_lang, &colo, level)
+                        challenge::page_at(&self.waf, &zone.zone.id, ip, &ua, click, &ray, page_lang, &colo, level, once)
                     } else {
-                        challenge::for_script(&self.waf, &zone.zone.id, ip, &ua, click, level, &ray)
+                        challenge::for_script(&self.waf, &zone.zone.id, ip, &ua, click, level, &ray, once)
                     };
                     Some(page)
                 }
@@ -2898,7 +2904,7 @@ impl Edge {
 }
 
 /// The tag that brings the fcf script into a page.
-pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js\" async></script>";
+pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js?v=2\" async></script>";
 /// Pages larger than this are passed on as they are.
 const INJECT_LIMIT: usize = 4 << 20;
 

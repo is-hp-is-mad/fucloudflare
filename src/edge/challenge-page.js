@@ -10,6 +10,7 @@
     else { state("fail"); if (msg && r.code) msg.textContent = r.code; }
   }
   function ready() { state("ready"); shown = performance.now(); cb.disabled = false; }
+  watchPress(box);
   cb.addEventListener("click", function (e) {
     if (cb.disabled) { e.preventDefault(); return; }
     cb.disabled = true;

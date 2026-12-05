@@ -43,6 +43,34 @@ for (const [mode, scheme] of [["light", "light"], ["dark", "dark"]]) {
         await page.screenshot({ path: `${out}/${mode}-${vp}-drawer.png` });
       }
     }
+    // the rule editor: a new firewall rule with two groups of conditions, then the same by hand
+    try {
+      await page.goto(panel + `#/zone/${zone}/security`, { waitUntil: "networkidle" });
+      await page.reload({ waitUntil: "networkidle" });
+      await page.locator('button[data-act="ruleEdit"][data-key="firewall"]').click();
+      await page.waitForSelector(".xb-row");
+      await page.fill('input[name="description"]', "后台只给国内访问");
+      await page.fill('.xb-row[data-g="0"][data-c="0"] [data-k="v"]', "/admin");
+      await page.selectOption('.xb-row[data-g="0"][data-c="0"] [data-k="op"]', "sw");
+      await page.click('[data-xb="add"][data-g="0"]');
+      await page.selectOption('.xb-row[data-g="0"][data-c="1"] [data-k="f"]', "ip.geoip.country");
+      await page.selectOption('.xb-row[data-g="0"][data-c="1"] [data-k="op"]', "nin");
+      await page.fill('.xb-row[data-g="0"][data-c="1"] [data-k="v"]', "CN HK");
+      await page.click('[data-xb="addg"]');
+      await page.selectOption('.xb-row[data-g="1"][data-c="0"] [data-k="f"]', "fcf.bot_score");
+      await page.selectOption('.xb-row[data-g="1"][data-c="0"] [data-k="op"]', "lt");
+      await page.fill('.xb-row[data-g="1"][data-c="0"] [data-k="v"]', "20");
+      await page.selectOption('select[name="action"]', "managed_challenge");
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: `${out}/${mode}-${vp}-rule-builder.png`, fullPage: true });
+      await page.locator(".dbody").evaluate(e => { e.scrollTop = e.scrollHeight; });
+      await page.screenshot({ path: `${out}/${mode}-${vp}-rule-builder-end.png` });
+      await page.click('[data-xbm="hand"]');
+      await page.waitForTimeout(200);
+      await page.screenshot({ path: `${out}/${mode}-${vp}-rule-builder-hand.png` });
+      await page.click('[data-xbm="vis"]');
+      await page.evaluate(() => localStorage.removeItem("fucf_xb_mode"));
+    } catch (e) { console.log("rule builder screenshots:", e.message); }
     for (const f of pages) {
       await page.goto(pathToFileURL(resolve(f)).href);
       const base = f.split("/").pop().replace(/\.html$/, "");

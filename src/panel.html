@@ -325,6 +325,37 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .f{display:flex;flex-direction:column;gap:5px;margin-bottom:14px}
 .f>span,.fl{font-size:13px;font-weight:500;color:var(--text-color-kumo-strong)}
 .f small{font-size:12px;color:var(--text-color-kumo-subtle)}
+/* the visual editor of rule expressions (xbMount): groups of conditions over the expression that is saved */
+.xb-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.xb-mode{display:inline-flex;gap:2px;padding:2px;border-radius:var(--r-btn);background:var(--color-kumo-recessed)}
+.xb-mode button{height:26px;padding:0 12px;border-radius:calc(var(--r-btn) - 2px);background:transparent;box-shadow:none;color:var(--text-color-kumo-subtle);font-size:12.5px;font-weight:500}
+.xb-mode button[aria-pressed="true"]{background:var(--color-kumo-base);color:var(--text-color-kumo-strong);box-shadow:0 0 0 1px var(--color-kumo-line)}
+.xb-vis{display:flex;flex-direction:column;gap:8px}
+.xb.hand .xb-vis{display:none}
+.xb-grp{display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:10px;border:1px solid var(--color-kumo-hairline);border-radius:var(--r-lg);background:var(--color-kumo-elevated);min-width:0}
+.xb-ghd{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--text-color-kumo-subtle)}
+.xb-row{display:flex;flex-wrap:wrap;align-items:flex-start;gap:6px;min-width:0}
+.xb-row>select,.xb-row>input,.xb-row>textarea{width:auto;min-width:0;height:34px;padding:0 10px;font-size:13px}
+.xb-row>[data-k="f"]{flex:1 1 160px}
+.xb-row>[data-k="h"]{flex:1 1 120px}
+.xb-row>[data-k="fn"]{flex:0 1 112px}
+.xb-row>[data-k="op"]{flex:0 1 140px}
+.xb-row>[data-k="v"],.xb-gap{flex:2 1 170px;min-width:0}
+.xb-row>textarea[data-k="v"]{height:auto;min-height:34px;padding:7px 10px;resize:vertical}
+.xb-row>select.xb-quiet{color:var(--text-color-kumo-subtle)}
+.xb-row>.xb-del{flex:0 0 auto;width:34px;height:34px}
+.xb-note{flex:1 0 100%;font-size:12px;color:var(--text-color-kumo-subtle)}
+.xb-note:empty,.xb-msg:empty{display:none}
+.xb-note.bad,.xb-msg.bad{color:var(--text-color-kumo-danger)}
+.xb-and{padding-left:2px;font-size:11.5px;font-weight:600;color:var(--text-color-kumo-subtle)}
+.xb-or{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:var(--text-color-kumo-brand)}
+.xb-or::before,.xb-or::after{content:"";flex:1;border-top:1px dashed var(--color-kumo-line)}
+.xb-add{align-self:flex-start}
+.xb-empty{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:12px;border:1px dashed var(--color-kumo-line);border-radius:var(--r-lg);font-size:13px;color:var(--text-color-kumo-subtle)}
+.xb-out{display:flex;flex-direction:column;gap:4px;margin-top:4px}
+.xb-out>span{font-size:12px;color:var(--text-color-kumo-subtle)}
+.xb.hand .xb-out>span{display:none}
+.xb-out textarea[readonly]{min-height:56px;background:var(--color-kumo-recessed);color:var(--text-color-kumo-subtle)}
 .chk{display:flex;align-items:center;gap:10px;cursor:pointer;font-weight:500}
 .ferr{color:var(--text-color-kumo-danger);font-size:13px;min-height:18px;margin-bottom:6px}
 
@@ -453,6 +484,9 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 }
 /* Phones: the top bar's buttons keep only their icons (each has its name in aria-label and title) */
 @media (max-width:600px){
+  .xb-row>[data-k="f"],.xb-row>[data-k="h"]{flex-basis:100%}
+  .xb-row>[data-k="fn"],.xb-row>[data-k="op"]{flex:1 1 110px}
+  .xb-grp{padding:8px}
   .top .meta{gap:2px}
   .top .meta .lbl{display:none}
   .top .meta button.ghost{padding:0 8px}
@@ -645,6 +679,447 @@ function confirmBox(title, text, okText = "删除", danger = true) {
   });
 }
 
+// <rule-builder>
+// The visual editor of rule expressions: the fields and operators of src/expr.rs, a parser with the same grammar and
+// types, and the step between an expression and the editor's groups (OR of groups, AND inside a group). Pure: no DOM,
+// tested by scripts/ui/rule-builder.test.mjs, whose samples src/expr.rs parses in its own tests.
+const XB_COUNTRIES = [["CN", "中国大陆"], ["HK", "中国香港"], ["MO", "中国澳门"], ["TW", "中国台湾"], ["JP", "日本"], ["KR", "韩国"], ["SG", "新加坡"],
+  ["US", "美国"], ["CA", "加拿大"], ["GB", "英国"], ["DE", "德国"], ["FR", "法国"], ["NL", "荷兰"], ["RU", "俄罗斯"], ["UA", "乌克兰"], ["IN", "印度"],
+  ["VN", "越南"], ["TH", "泰国"], ["MY", "马来西亚"], ["ID", "印度尼西亚"], ["PH", "菲律宾"], ["AU", "澳大利亚"], ["BR", "巴西"], ["TR", "土耳其"],
+  ["IR", "伊朗"], ["KP", "朝鲜"]];
+// f: the name written; t: s (text), i (whole number), ip, b (yes / no); g: the group in the menu; l: what the menu says;
+// arg: takes a header name; ph: an example value; sug: values offered as you type; hint: shown under the row
+const XB_FIELDS = [
+  { f: "http.host", t: "s", g: "请求", l: "主机名", ph: "www.example.com" },
+  { f: "http.request.uri.path", t: "s", g: "请求", l: "路径", ph: "/admin" },
+  { f: "http.request.uri.query", t: "s", g: "请求", l: "查询串", ph: "id=1", hint: "? 后面的部分，不含 ?" },
+  { f: "http.request.uri", t: "s", g: "请求", l: "路径 + 查询串", ph: "/search?q=x" },
+  { f: "http.request.full_uri", t: "s", g: "请求", l: "完整 URL", ph: "https://www.example.com/a?b=1" },
+  { f: "http.request.method", t: "s", g: "请求", l: "请求方法", ph: "POST", sug: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].map(m => [m, ""]), hint: "大写，如 GET、POST" },
+  { f: "http.user_agent", t: "s", g: "请求头", l: "User-Agent", ph: "curl/8" },
+  { f: "http.referer", t: "s", g: "请求头", l: "Referer（来源页）", ph: "https://example.com/" },
+  { f: "http.cookie", t: "s", g: "请求头", l: "Cookie（整串）", ph: "session=" },
+  { f: "http.x_forwarded_for", t: "s", g: "请求头", l: "X-Forwarded-For", ph: "203.0.113.7" },
+  { f: "http.request.headers", t: "s", g: "请求头", l: "其他请求头…", arg: 1, ph: "值", hint: "填头名（不分大小写）；同名头有多个时按“, ”连起来比；没有这个头时当作空串" },
+  { f: "ip.src", t: "ip", g: "访客", l: "访客 IP", ph: "203.0.113.7 或 203.0.113.0/24", hint: "可以写网段，如 203.0.113.0/24、2001:db8::/32" },
+  { f: "ip.geoip.country", t: "s", g: "访客", l: "国家 / 地区", ph: "CN", sug: XB_COUNTRIES, hint: "两位大写代码，如 CN、HK、US" },
+  { f: "ip.geoip.continent", t: "s", g: "访客", l: "大洲", ph: "AS", sug: [["AS", "亚洲"], ["EU", "欧洲"], ["NA", "北美洲"], ["SA", "南美洲"], ["AF", "非洲"], ["OC", "大洋洲"], ["AN", "南极洲"]] },
+  { f: "ip.geoip.asnum", t: "i", g: "访客", l: "ASN（网络编号）", ph: "4134" },
+  { f: "ip.geoip.as_org", t: "s", g: "访客", l: "ASN 所属机构", ph: "Google LLC" },
+  { f: "fcf.threat_score", t: "i", g: "安全", l: "IP 威胁分", ph: "20", hint: "0 = 干净，100 = 很糟" },
+  { f: "fcf.bot_score", t: "i", g: "安全", l: "机器人分", ph: "30", hint: "1 = 几乎肯定是程序，99 = 几乎肯定是真人" },
+  { f: "fcf.ja4", t: "s", g: "安全", l: "JA4 TLS 指纹", ph: "t13d1516h2_8daaf6152771_e5627efa2ab1" },
+  { f: "fcf.bot.ai_crawler", t: "b", g: "安全", l: "是 AI 爬虫" },
+  { f: "fcf.bot.ai_crawler.purpose", t: "s", g: "安全", l: "AI 爬虫的用途", ph: "training", sug: [["training", "训练"], ["search", "搜索"], ["assistant", "助手"]], hint: "training 训练、search 搜索、assistant 助手；不是 AI 爬虫时为空" },
+  { f: "cf.waf.credential_check.password_leaked", t: "b", g: "安全", l: "登录用了已泄露的密码" },
+  { f: "cf.api_gateway.request_violates_schema", t: "b", g: "安全", l: "请求不符合 API 架构" },
+  { f: "cf.api_gateway.fallthrough_detected", t: "b", g: "安全", l: "请求了没登记的 API 路径" },
+  { f: "ssl", t: "b", g: "连接", l: "用 HTTPS 访问" },
+  { f: "fcf.client_cert_verified", t: "b", g: "连接", l: "客户端证书已验证" },
+  { f: "fcf.signed_url.valid", t: "b", g: "连接", l: "签名 URL 有效" },
+  { f: "fcf.signed_url.expired", t: "b", g: "连接", l: "签名 URL 已过期" },
+];
+// other names src/expr.rs takes for the same fields
+const XB_ALIAS = { "ip.src.country": "ip.geoip.country", "ip.src.continent": "ip.geoip.continent", "ip.src.asnum": "ip.geoip.asnum",
+  "cf.bot_management.ja4": "fcf.ja4", "cf.threat_score": "fcf.threat_score", "ip.threat_score": "fcf.threat_score",
+  "cf.bot_management.score": "fcf.bot_score", "cf.tls_client_auth.cert_verified": "fcf.client_cert_verified" };
+const XB_FN = [["", "原样"], ["lower", "转小写后"], ["upper", "转大写后"], ["url_decode", "URL 解码后"]];
+// operators by type; a "n" in front is the negation, written `not …`
+const XB_OPS = {
+  s: [["eq", "等于"], ["ne", "不等于"], ["contains", "包含"], ["ncontains", "不包含"], ["sw", "开头是"], ["nsw", "开头不是"], ["ew", "结尾是"], ["new", "结尾不是"],
+    ["in", "是其中之一"], ["nin", "不是其中任何一个"], ["matches", "匹配正则"], ["nmatches", "不匹配正则"]],
+  i: [["eq", "等于"], ["ne", "不等于"], ["gt", "大于"], ["ge", "大于等于"], ["lt", "小于"], ["le", "小于等于"], ["in", "是其中之一"], ["nin", "不是其中任何一个"]],
+  ip: [["eq", "是 / 在网段内"], ["ne", "不是 / 不在网段内"], ["in", "是其中之一"], ["nin", "不是其中任何一个"], ["list", "在 IP 列表中"], ["nlist", "不在 IP 列表中"]],
+  b: [["true", "是"], ["false", "否"]],
+};
+const xbField = f => XB_FIELDS.find(x => x.f === f);
+const xbMulti = op => op === "in" || op === "nin";
+const xbNeeds = op => op !== "true" && op !== "false";
+const XB_NEG = { eq: "ne", ne: "eq", contains: "ncontains", sw: "nsw", ew: "new", matches: "nmatches", in: "nin", list: "nlist", gt: "le", le: "gt", lt: "ge", ge: "lt", true: "false" };
+
+// ---- tokens and syntax, as src/expr.rs lexes and parses them
+const XB_SYMS = ["==", "!=", "<=", ">=", "&&", "||", "(", ")", "{", "}", "[", "]", ",", "~", "<", ">", "!"];
+function xbLex(src) {
+  const out = [];
+  let i = 0;
+  outer: while (i < src.length) {
+    const c = src[i];
+    if (/\s/.test(c)) { i++; continue; }
+    if (c === '"') {
+      let s = "";
+      i++;
+      for (;;) {
+        if (i >= src.length) throw new Error("引号没有闭合");
+        const ch = src[i];
+        if (ch === '"') break;
+        if (ch === "\\" && i + 1 < src.length) { const nx = src[i + 1]; s += nx === '"' || nx === "\\" ? nx : "\\" + nx; i += 2; continue; }
+        s += ch; i++;
+      }
+      i++;
+      out.push({ k: "str", v: s });
+      continue;
+    }
+    if (c === "$") {
+      const m = /^[A-Za-z0-9_]*/.exec(src.slice(i + 1))[0];
+      if (!/^[a-z0-9_]{1,50}$/.test(m)) throw new Error(`“$${m}”不是列表名：只能用小写字母、数字和下划线，最多 50 个字符`);
+      out.push({ k: "list", v: m });
+      i += 1 + m.length;
+      continue;
+    }
+    for (const s of XB_SYMS) if (src.startsWith(s, i)) { out.push({ k: "sym", v: s }); i += s.length; continue outer; }
+    const m = /^[A-Za-z0-9_.:/-]+/.exec(src.slice(i));
+    if (!m) throw new Error(`看不懂的字符“${src[i]}”`);
+    out.push({ k: "word", v: m[0] });
+    i += m[0].length;
+  }
+  return out;
+}
+function xbType(val) {
+  if (val.fn === "len") return "i";
+  if (val.fn === "starts_with" || val.fn === "ends_with") return "b";
+  return val.inner ? "s" : xbField(val.f).t;
+}
+function xbIsNet(w) {
+  const [addr, pre, more] = w.split("/");
+  if (more !== undefined || (pre !== undefined && !/^\d{1,3}$/.test(pre))) return false;
+  const v4 = a => /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(a) && a.split(".").every(n => Number(n) <= 255 && (n === "0" || !n.startsWith("0")));
+  const v6 = a => {
+    if (!/^[0-9a-fA-F:.]+$/.test(a) || !a.includes(":")) return false;
+    let tail = 0;
+    const last = a.slice(a.lastIndexOf(":") + 1);
+    if (last.includes(".")) { if (!v4(last)) return false; a = a.slice(0, a.lastIndexOf(":") + 1) + "0:0"; tail = 0; }
+    const halves = a.split("::");
+    if (halves.length > 2) return false;
+    const grp = h => (h === "" ? [] : h.split(":"));
+    const gs = halves.map(grp);
+    if (gs.flat().some(g => !/^[0-9a-fA-F]{1,4}$/.test(g))) return false;
+    const n = gs.flat().length + tail;
+    return halves.length === 2 ? n < 8 : n === 8;
+  };
+  const isV4 = v4(addr);
+  if (!isV4 && !v6(addr)) return false;
+  return pre === undefined || Number(pre) <= (isV4 ? 32 : 128);
+}
+function xbParse(src) {
+  if (src.length > 4096) throw new Error("表达式超过 4096 个字符");
+  const t = xbLex(src);
+  if (!t.length) return null;
+  let p = 0, depth = 0;
+  const peek = () => t[p];
+  const isSym = s => peek() && peek().k === "sym" && peek().v === s;
+  const isWord = w => peek() && peek().k === "word" && peek().v === w;
+  const eatSym = s => (isSym(s) ? (p++, true) : false);
+  const eatWord = w => (isWord(w) ? (p++, true) : false);
+  const expect = s => { if (!eatSym(s)) throw new Error(`这里少了“${s}”`); };
+  const str = () => { const x = t[p++]; if (!x || x.k !== "str") throw new Error("这里要一个带引号的字符串"); return x.v; };
+  const nested = f => { if (depth >= 64) throw new Error("括号或 not 嵌套超过 64 层"); depth++; try { return f(); } finally { depth--; } };
+  function or() {
+    const a = [and()];
+    while (eatWord("or") || eatSym("||")) a.push(and());
+    return a.length > 1 ? { k: "or", a } : a[0];
+  }
+  function and() {
+    const a = [unary()];
+    while (eatWord("and") || eatSym("&&")) a.push(unary());
+    return a.length > 1 ? { k: "and", a } : a[0];
+  }
+  function value() {
+    const w = t[p++];
+    if (!w || w.k !== "word") throw new Error("这里要一个字段名");
+    if (eatSym("(")) {
+      const fn = w.v;
+      if (!["lower", "upper", "url_decode", "len", "starts_with", "ends_with"].includes(fn)) throw new Error(`没有“${fn}”这个函数`);
+      const inner = value();
+      if (xbType(inner) !== "s") throw new Error(`${fn}() 只能用在文本字段上`);
+      let arg;
+      if (fn === "starts_with" || fn === "ends_with") { expect(","); arg = str(); }
+      expect(")");
+      return { fn, inner, arg };
+    }
+    const name = XB_ALIAS[w.v] || w.v;
+    if (name === "http.request.headers") { expect("["); const h = str().toLowerCase(); expect("]"); return { f: name, h }; }
+    if (!xbField(name)) throw new Error(`没有“${w.v}”这个字段`);
+    return { f: name };
+  }
+  function literal(ty) {
+    const x = t[p++];
+    if (ty === "s") { if (!x || x.k !== "str") throw new Error("这里要一个带引号的字符串"); return x.v; }
+    if (ty === "i") { if (!x || x.k !== "word" || !/^-?\d{1,18}$/.test(x.v)) throw new Error(`“${x ? x.v : ""}”不是整数`); return x.v; }
+    if (ty === "ip") { if (!x || x.k !== "word" || !xbIsNet(x.v)) throw new Error(`“${x ? x.v : ""}”不是 IP 地址或网段`); return x.v; }
+    throw new Error("是 / 否字段不能拿来比较，直接写字段名");
+  }
+  function unary() {
+    if (eatWord("not") || eatSym("!")) return { k: "not", x: nested(unary) };
+    if (eatSym("(")) { const e = nested(or); expect(")"); return e.k === "or" || e.k === "and" ? { ...e, paren: 1 } : e; }
+    const val = value(), ty = xbType(val), o = peek();
+    const ops = { eq: "eq", "==": "eq", ne: "ne", "!=": "ne", contains: "contains", matches: "matches", "~": "matches", in: "in", lt: "lt", "<": "lt", le: "le", "<=": "le", gt: "gt", ">": "gt", ge: "ge", ">=": "ge" };
+    const op = o && (o.k === "word" || o.k === "sym") ? ops[o.v] : undefined;
+    if (!op) { if (ty === "b") return { k: "truthy", val }; throw new Error("这里少了比较符（eq、contains、in 等）"); }
+    p++;
+    if (op === "eq" || op === "ne") return { k: "cmp", val, op, v: literal(ty) };
+    if ((op === "contains" || op === "matches") && ty === "s") {
+      const v = str();
+      if (op === "matches" && v.length > 2000) throw new Error("正则太长");
+      return { k: "cmp", val, op, v };
+    }
+    if (op === "in" && peek() && peek().k === "list") {
+      const name = t[p++].v;
+      if (ty !== "ip") throw new Error(`$${name} 是 IP 列表，只能跟在 ip.src in 后面`);
+      return { k: "cmp", val, op: "list", v: name };
+    }
+    if (op === "in") {
+      expect("{");
+      const items = [];
+      while (!eatSym("}")) { if (!peek()) throw new Error("这里少了“}”"); items.push(literal(ty)); eatSym(","); }
+      return { k: "cmp", val, op, v: items };
+    }
+    if (["lt", "le", "gt", "ge"].includes(op) && ty === "i") return { k: "cmp", val, op, v: literal("i") };
+    throw new Error(`“${o.v}”不能用在这个字段上`);
+  }
+  const node = or();
+  if (p !== t.length) throw new Error(`多出来的“${t[p].v}”`);
+  return node;
+}
+
+// ---- an expression as groups of conditions, and back
+// A condition: { f, h (header name), fn ("" | lower | upper | url_decode), op, v (text; a list for in / nin) }.
+function xbCond(node) {
+  let neg = false;
+  if (node.k === "not") { neg = true; node = node.x; }
+  if (node.k === "not") throw new Error("连着两个 not");
+  if (node.k === "or" || node.k === "and") throw new Error("对一组条件整体取反 not (…)");
+  let val = node.val, op = node.op, v = node.v ?? "";
+  if (node.k === "truthy") {
+    if (val.fn) { op = val.fn === "starts_with" ? "sw" : "ew"; v = val.arg; val = val.inner; } else op = "true";
+  }
+  let fn = "";
+  if (val.fn) {
+    if (!["lower", "upper", "url_decode"].includes(val.fn)) throw new Error(`${val.fn}() 函数`);
+    fn = val.fn; val = val.inner;
+    if (val.fn) throw new Error("函数套函数");
+  }
+  return { f: val.f, h: val.h || "", fn, op: neg ? XB_NEG[op] : op, v };
+}
+// null for an empty expression; throws (with what the editor cannot show) when it is not OR of ANDs of conditions
+function xbGroups(src) {
+  const node = xbParse(src);
+  if (!node) return [];
+  const flat = (n, k) => (n.k === k ? n.a.flatMap(x => flat(x, k)) : [n]);
+  return flat(node, "or").map(g => flat(g, "and").map(c => {
+    if (c.k === "or") throw new Error("括号里套着“或者”");
+    return xbCond(c);
+  }));
+}
+const xbQ = s => '"' + String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+function xbLit(t, v) { return t === "s" ? xbQ(v) : String(v).trim(); }
+function xbCondExpr(c) {
+  const fd = xbField(c.f), t = fd.t;
+  let x = c.f === "http.request.headers" ? `http.request.headers[${xbQ(String(c.h).trim().toLowerCase())}]` : c.f;
+  if (c.fn && t === "s") x = `${c.fn}(${x})`;
+  const neg = c.op[0] === "n" && c.op !== "ne" ? "not " : "";
+  const op = neg ? c.op.slice(1) : c.op;
+  switch (op) {
+    case "true": return x;
+    case "false": return `not ${x}`;
+    case "eq": case "ne": case "gt": case "ge": case "lt": case "le": return `${x} ${op} ${xbLit(t, c.v)}`;
+    case "contains": case "matches": return `${neg}${x} ${op} ${xbQ(c.v)}`;
+    case "sw": return `${neg}starts_with(${x}, ${xbQ(c.v)})`;
+    case "ew": return `${neg}ends_with(${x}, ${xbQ(c.v)})`;
+    case "in": return `${neg}${x} in {${xbItems(c.v, fd).map(v => xbLit(t, v)).join(" ")}}`;
+    case "list": return `${neg}${x} in $${String(c.v).trim().replace(/^\$/, "")}`;
+  }
+  throw new Error("unknown operator " + c.op);
+}
+// the items of an `in` box: one per line for text, split on spaces and commas as well for codes, numbers and addresses
+function xbItems(v, fd) {
+  if (Array.isArray(v)) return v;
+  const loose = fd.t !== "s" || fd.sug;
+  return String(v).split(loose ? /[\s,]+/ : /\r?\n/).filter(s => s.trim() !== "");
+}
+function xbExpr(groups) {
+  const gs = groups.filter(g => g.length);
+  return gs.map(g => { const s = g.map(xbCondExpr).join(" and "); return gs.length > 1 && g.length > 1 ? `(${s})` : s; }).join(" or ");
+}
+// fields that always have a value, where comparing with "" is a value forgotten
+const XB_NEVER_EMPTY = ["http.host", "http.request.uri.path", "http.request.uri", "http.request.full_uri", "http.request.method"];
+// what is wrong with a condition, in words for the person filling it in; "" when nothing
+function xbCheck(c) {
+  const fd = xbField(c.f);
+  if (!fd) return "选一个字段";
+  if (fd.arg && !/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(String(c.h).trim())) return "填请求头的名字（字母、数字和 - 等）";
+  if (!XB_OPS[fd.t].some(o => o[0] === c.op)) return "选一个比较方式";
+  if (!xbNeeds(c.op)) return "";
+  if (xbMulti(c.op)) {
+    const items = xbItems(c.v, fd);
+    if (!items.length) return "至少填一个值";
+    for (const v of items) { const e = xbCheckOne(fd.t, v); if (e) return e; }
+    return "";
+  }
+  if (c.op === "list" || c.op === "nlist") return /^\$?[a-z0-9_]{1,50}$/.test(String(c.v).trim()) ? "" : "选一个 IP 列表";
+  if (String(c.v) === "") return (c.op === "eq" || c.op === "ne") && fd.t === "s" && !XB_NEVER_EMPTY.includes(c.f) ? "" : "填一个值";
+  if (c.op === "matches" || c.op === "nmatches") return "";
+  return xbCheckOne(fd.t, c.v);
+}
+function xbCheckOne(t, v) {
+  v = String(v).trim();
+  if (t === "i") return /^-?\d{1,18}$/.test(v) ? "" : `“${v}”不是整数`;
+  if (t === "ip") return xbIsNet(v) ? "" : `“${v}”不是 IP 地址或网段`;
+  return "";
+}
+// </rule-builder>
+// The editor in a form (fieldHtml type "expr"): the groups of conditions, and under them the expression they make,
+// which is what is saved. 手写 makes the expression editable; going back reads it into the groups when it can.
+let XB_LISTS = null; // the account's IP list names, once asked for
+const xbBlank = () => ({ f: "http.request.uri.path", h: "", fn: "", op: "eq", v: "" });
+function xbHtml(f, v) {
+  return `<div class="f xb" data-xb><div class="xb-hd"><span class="fl">${esc(f.label)}</span><span class="xb-mode" role="group" aria-label="编辑方式">` +
+    `<button type="button" data-xbm="vis" aria-pressed="true">可视化</button><button type="button" data-xbm="hand" aria-pressed="false">手写</button></span></div>` +
+    `<div class="xb-vis"></div><label class="xb-out"><span>生成的表达式</span><textarea name="${esc(f.k)}" spellcheck="false" autocapitalize="off" autocomplete="off">${esc(v)}</textarea></label>` +
+    `<small class="xb-msg" aria-live="polite"></small></div>`;
+}
+const xbOpts = (list, cur) => list.map(([v, t]) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(t)}</option>`).join("");
+function xbRowHtml(c, gi, ci) {
+  const fd = xbField(c.f), at = `data-g="${gi}" data-c="${ci}"`;
+  const fields = [...new Set(XB_FIELDS.map(x => x.g))].map(g => `<optgroup label="${esc(g)}">${xbOpts(XB_FIELDS.filter(x => x.g === g).map(x => [x.f, x.l]), c.f)}</optgroup>`).join("");
+  let h = `<div class="xb-row" ${at}><select data-k="f" aria-label="字段" title="${esc(c.f)}">${fields}</select>`;
+  if (fd.arg) h += `<input data-k="h" value="${esc(c.h)}" placeholder="头名，如 x-api-key" aria-label="请求头的名字" autocomplete="off" autocapitalize="off" spellcheck="false">`;
+  if (fd.t === "s") h += `<select data-k="fn" aria-label="比较前先" class="${c.fn ? "" : "xb-quiet"}">${xbOpts(XB_FN, c.fn)}</select>`;
+  h += `<select data-k="op" aria-label="比较方式">${xbOpts(XB_OPS[fd.t], c.op)}</select>`;
+  const dl = fd.sug ? ` list="xbdl-${fd.f.replace(/\W/g, "_")}"` : "";
+  const common = `data-k="v" aria-label="值" autocomplete="off" autocapitalize="off" spellcheck="false"`;
+  if (!xbNeeds(c.op)) h += '<span class="xb-gap"></span>';
+  else if (xbMulti(c.op)) {
+    const loose = fd.t !== "s" || fd.sug;
+    h += `<textarea ${common} rows="2" placeholder="${esc(loose ? "多个值用空格、逗号或换行隔开" : "每行一个值")}">${esc(xbItems(c.v, fd).join(loose ? " " : "\n"))}</textarea>`;
+  } else if (c.op === "list" || c.op === "nlist") {
+    const names = (XB_LISTS || []).slice(), cur = String(c.v).replace(/^\$/, "");
+    if (cur && !names.includes(cur)) names.unshift(cur);
+    h += names.length ? `<select ${common}><option value="">（选一个列表）</option>${xbOpts(names.map(n => [n, "$" + n]), cur)}</select>`
+      : `<input ${common} value="${esc(cur)}" placeholder="${XB_LISTS ? "还没有 IP 列表，先到“IP 列表”里建一个" : "列表名"}">`;
+  } else h += `<input ${common}${dl} value="${esc(c.v)}" placeholder="${esc(fd.ph || "")}"${fd.t === "i" ? ' inputmode="numeric"' : ""}>`;
+  h += `<button type="button" class="icon xb-del" data-xb="del" ${at} aria-label="删除这个条件" title="删除这个条件">${IC.close}</button>`;
+  return h + `<small class="xb-note">${esc(fd.hint || "")}</small></div>`;
+}
+function xbVisHtml(groups) {
+  if (!groups.length) return '<div class="xb-empty"><span>没有条件：这条规则对所有请求生效。</span><button type="button" class="sm" data-xb="addg">添加条件</button></div>';
+  const used = new Set(groups.flat().map(c => c.f));
+  const lists = XB_FIELDS.filter(x => x.sug && used.has(x.f))
+    .map(x => `<datalist id="xbdl-${x.f.replace(/\W/g, "_")}">${x.sug.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("")}</datalist>`).join("");
+  return groups.map((g, gi) => (gi ? '<div class="xb-or"><span>或者</span></div>' : "") +
+    `<div class="xb-grp">${groups.length > 1 ? `<div class="xb-ghd"><span>第 ${gi + 1} 组 · 以下都满足</span><button type="button" class="lk bad" data-xb="delg" data-g="${gi}">删除这组</button></div>` : ""}` +
+    g.map((c, ci) => (ci ? '<div class="xb-and">并且</div>' : "") + xbRowHtml(c, gi, ci)).join("") +
+    `<button type="button" class="lk xb-add" data-xb="add" data-g="${gi}">＋ 并且</button></div>`).join("") +
+    `<button type="button" class="lk xb-add" data-xb="addg">＋ 或者（另一组条件）</button>${lists}`;
+}
+function xbMount(box, fresh) {
+  const ta = box.querySelector("textarea[name]"), vis = box.querySelector(".xb-vis"), msg = box.querySelector(".xb-msg");
+  const st = { groups: [], mode: "vis", shown: false };
+  const say = (text, bad) => { msg.textContent = text; msg.classList.toggle("bad", !!bad); };
+  const errs = () => st.groups.flatMap((g, gi) => g.map((c, ci) => ({ gi, ci, e: xbCheck(c) }))).filter(x => x.e);
+  const where = x => (st.groups.length > 1 ? `第 ${x.gi + 1} 组` : "") + `第 ${x.ci + 1} 个条件`;
+  // the notes under the rows: a field's hint, or what is wrong once the value was touched or saving was tried
+  function notes() {
+    for (const row of vis.querySelectorAll(".xb-row")) {
+      const c = st.groups[row.dataset.g][row.dataset.c], e = xbCheck(c), note = row.querySelector(".xb-note");
+      const show = e && (st.shown || row.dataset.touched);
+      note.textContent = show ? e : String(c.v) === "" && xbNeeds(c.op) && !xbMulti(c.op) && !e ? "值为空：匹配这一项为空的请求（比如没有这个头）" : xbField(c.f).hint || "";
+      note.classList.toggle("bad", !!show);
+    }
+  }
+  function status() {
+    if (st.mode === "hand") {
+      const src = ta.value;
+      try { xbParse(src); } catch (e) { return say("写法有问题：" + e.message, true); }
+      try { xbGroups(src); say(src.trim() ? "这条表达式可以切回可视化编辑。" : "留空：对所有请求生效。"); }
+      catch (e) { say(`可视化编辑表达不了这种写法（${e.message}），只能手写；保存不受影响。`); }
+      return;
+    }
+    notes();
+    const n = st.groups.flat().length, bad = errs();
+    say(!n ? "" : bad.length && st.shown ? `${where(bad[0])}：${bad[0].e}` : `${n} 个条件${st.groups.length > 1 ? `，分 ${st.groups.length} 组，满足任意一组即匹配` : ""}。`, bad.length && st.shown);
+  }
+  const write = () => { ta.value = xbExpr(st.groups); status(); };
+  function draw(focus) {
+    vis.innerHTML = xbVisHtml(st.groups);
+    if (focus) { const el = vis.querySelector(focus); if (el) el.focus(); }
+    status();
+    if (XB_LISTS === null && st.groups.flat().some(c => c.op === "list" || c.op === "nlist")) xbLoadLists().then(() => box.isConnected && st.mode === "vis" && draw());
+  }
+  function mode(m, quiet) {
+    if (m === "vis" && st.mode === "hand") {
+      try { st.groups = xbGroups(ta.value); }
+      catch (e) { if (!quiet) toast("这条表达式没法切到可视化：" + e.message, true); return false; }
+      st.shown = false;
+    }
+    st.mode = m;
+    box.classList.toggle("hand", m === "hand");
+    ta.readOnly = m === "vis";
+    box.querySelectorAll("[data-xbm]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.xbm === m)));
+    if (m === "vis") draw(); else status();
+    if (!quiet) { try { localStorage.setItem("fucf_xb_mode", m); } catch {} }
+    return true;
+  }
+  let pref = "";
+  try { pref = localStorage.getItem("fucf_xb_mode") || ""; } catch {}
+  st.mode = "hand";
+  if (pref === "hand" || !mode("vis", true)) mode("hand", true);
+  else if (fresh && !ta.value.trim()) { st.groups = [[xbBlank()]]; draw(); }
+  // saving: what stops it, if anything (collect asks)
+  box._xbErr = () => {
+    if (st.mode !== "vis") return "";
+    st.shown = true;
+    status();
+    const bad = errs();
+    return bad.length ? `匹配条件里${where(bad[0])}：${bad[0].e}` : "";
+  };
+  box.addEventListener("click", e => {
+    const m = e.target.closest("[data-xbm]");
+    if (m) return void mode(m.dataset.xbm);
+    const b = e.target.closest("[data-xb]");
+    if (!b) return;
+    const gi = Number(b.dataset.g), ci = Number(b.dataset.c), G = st.groups;
+    let focus = "";
+    if (b.dataset.xb === "add") { const last = G[gi][G[gi].length - 1]; G[gi].push({ ...xbBlank(), f: last ? last.f : xbBlank().f, op: last && XB_OPS[xbField(last.f).t][0][0] || "eq" }); focus = `.xb-row[data-g="${gi}"][data-c="${G[gi].length - 1}"] [data-k="f"]`; }
+    if (b.dataset.xb === "addg") { G.push([xbBlank()]); focus = `.xb-row[data-g="${G.length - 1}"][data-c="0"] [data-k="f"]`; }
+    if (b.dataset.xb === "del") { G[gi].splice(ci, 1); if (!G[gi].length) G.splice(gi, 1); }
+    if (b.dataset.xb === "delg") G.splice(gi, 1);
+    draw(focus);
+    write();
+  });
+  function edit(e) {
+    const el = e.target;
+    if (el === ta) return status();
+    const row = el.closest(".xb-row");
+    if (!row || !el.dataset.k) return;
+    const gi = Number(row.dataset.g), ci = Number(row.dataset.c), c = st.groups[gi][ci], k = el.dataset.k;
+    const again = `.xb-row[data-g="${gi}"][data-c="${ci}"] [data-k="${k}"]`;
+    if (k === "f") {
+      const was = xbField(c.f), fd = xbField(el.value);
+      c.f = el.value;
+      if (fd.t !== was.t || !XB_OPS[fd.t].some(o => o[0] === c.op)) { c.op = XB_OPS[fd.t][0][0]; c.v = ""; }
+      if (fd.t !== "s") c.fn = "";
+      if (!fd.arg) c.h = "";
+      draw(again);
+    } else if (k === "op") {
+      const fd = xbField(c.f), multi = xbMulti(el.value) !== xbMulti(c.op), list = (el.value === "list" || el.value === "nlist") !== (c.op === "list" || c.op === "nlist");
+      if (!xbNeeds(el.value) || list) c.v = "";
+      else if (multi) c.v = xbMulti(el.value) ? xbItems(c.v, fd) : xbItems(c.v, fd)[0] || "";
+      c.op = el.value;
+      draw(again);
+    } else {
+      c[k] = k === "v" && xbMulti(c.op) ? xbItems(el.value, xbField(c.f)) : el.value;
+      if (e.type === "change" || k === "v") row.dataset.touched = "1";
+    }
+    write();
+  }
+  box.addEventListener("input", e => { if (e.target.tagName !== "SELECT") edit(e); });
+  box.addEventListener("change", e => { if (e.target.tagName === "SELECT") edit(e); else if (e.target.dataset.k) { e.target.closest(".xb-row").dataset.touched = "1"; status(); } });
+}
+function xbLoadLists() {
+  if (C.ipLists) { XB_LISTS = C.ipLists.filter(l => !l.kind || l.kind === "ip").map(l => l.name); return Promise.resolve(); }
+  return api("GET", "/rules/lists").then(ls => { XB_LISTS = ls.filter(l => !l.kind || l.kind === "ip").map(l => l.name); }, () => { XB_LISTS = []; });
+}
+
 // ---------------------------------------------------------------- forms ----
 function fieldHtml(f, v) {
   const name = `name="${esc(f.k)}"`, hint = f.hint ? `<small>${esc(f.hint)}</small>` : "";
@@ -652,9 +1127,15 @@ function fieldHtml(f, v) {
   let input;
   if (f.type === "head") return `<div class="f"><span class="fl">${esc(f.label)}</span>${hint}</div>`;
   if (f.type === "html") return `<div class="f">${f.html}</div>`;
+  if (f.type === "expr") return xbHtml(f, v);
   if (f.type === "check") return `<div class="f"><label class="chk"><span class="sw"><input type="checkbox" ${name} ${v ? "checked" : ""}><i></i></span><span>${esc(f.label)}</span></label>${hint}</div>`;
   if (f.type === "multi") return `<div class="f"><span class="fl">${esc(f.label)}</span><div class="chks">${f.options.map(o => { const [val, text] = pair(o); return `<label><input type="checkbox" ${name} value="${esc(val)}" ${(v || []).includes(val) ? "checked" : ""}>${esc(text)}</label>`; }).join("") || '<span class="hint">（无可选项）</span>'}</div>${hint}</div>`;
   if (f.type === "select") input = `<select ${name}>${f.options.map(o => { const [val, text] = pair(o); return `<option value="${esc(val)}" ${String(v ?? "") === String(val) ? "selected" : ""}>${esc(text || "（默认）")}</option>`; }).join("")}</select>`;
+  // options [value, text, what it does]: what the chosen one does, under the menu (openForm keeps it current)
+  if (f.type === "select" && f.options.some(o => Array.isArray(o) && o[2])) {
+    const cur = f.options.find(o => String(o[0]) === String(v ?? "")) || f.options[0];
+    return `<label class="f"><span>${esc(f.label)}</span>${input}<small data-optdesc="${esc(f.k)}">${esc(cur[2] || "")}</small>${hint}</label>`;
+  }
   else if (f.type === "textarea") input = `<textarea ${name} class="${f.tall ? "tall" : ""}" spellcheck="false">${esc(v)}</textarea>`;
   else if (f.type === "json") input = `<textarea ${name} spellcheck="false">${esc(JSON.stringify(v ?? (f.defJson ?? {}), null, 2))}</textarea>`;
   else if (f.type === "list" || f.type === "numlist") input = `<input ${name} value="${esc((v || []).join(", "))}" autocomplete="off">`;
@@ -673,6 +1154,7 @@ function collect(fields, form) {
     else if (f.type === "list") o[f.k] = el.value.split(f.spaced ? /[,\n]+/ : /[,\s]+/).map(x => x.trim()).filter(Boolean);
     else if (f.type === "numlist") o[f.k] = el.value.split(/[,\s]+/).filter(Boolean).map(Number);
     else if (f.type === "json") { try { o[f.k] = JSON.parse(el.value || "{}"); } catch { throw new Error(`“${f.label}”不是合法的 JSON`); } }
+    else if (f.type === "expr") { const box = el.closest("[data-xb]"), bad = box && box._xbErr ? box._xbErr() : ""; if (bad) throw new Error(bad); o[f.k] = el.value.trim(); }
     else o[f.k] = el.value === "" && f.opt ? null : el.value;
   }
   return o;
@@ -713,6 +1195,11 @@ function openForm(title, fields, values, onSave, wide) {
     try { await onSave(collect(fields, form)); close(); toast("已保存"); render(); }
     catch (ex) { err.textContent = ex.message; save.disabled = false; }
   };
+  form.querySelectorAll("[data-xb]").forEach(box => xbMount(box, !values.id));
+  form.addEventListener("change", e => {
+    const d = form.querySelector(`[data-optdesc="${e.target.name}"]`), f = d && fields.find(f => f.k === e.target.name);
+    if (f) d.textContent = (f.options.find(o => String(o[0]) === e.target.value) || [])[2] || "";
+  });
   const first = form.querySelector("input:not([readonly]):not([type=checkbox]),select,textarea");
   if (first) first.focus();
 }
@@ -756,20 +1243,28 @@ function segBar(parts, what) {
 }
 
 // ------------------------------------------------- zone-scoped rule types ----
-const EXPR = { k: "expression", label: "匹配表达式", type: "textarea", hint: '留空匹配全部。例：http.request.uri.path contains "/admin" and ip.geoip.country eq "CN"' };
+const EXPR = { k: "expression", label: "匹配条件", type: "expr" };
+// what a firewall rule does to the requests it matches (src/edge/waf.rs)
+const FW_ACTIONS = [
+  ["block", "拦截", "直接回 403，后面不再检查"],
+  ["managed_challenge", "人机验证（要点一下）", "出验证页，访客要点一下证明是真人；通过后 30 分钟内这个 IP 和浏览器两种质询都不再被问"],
+  ["js_challenge", "JS 质询（一般不用点）", "浏览器自动跑一遍检查，看着正常就直接放行，可疑时才要点一下；通过后 30 分钟内这个 IP 和浏览器不再被 JS 质询问，遇到人机验证还要点一下"],
+  ["skip", "放行（跳过后续检查）", "直接放行：后面的防火墙规则、安全级别、限速、托管 WAF 和等候室都跳过"],
+  ["log", "仅记录", "只在安全事件里记一笔，请求照常往下走"]];
 const COMMON = [{ k: "priority", label: "优先级（小的先执行）", type: "number" }, { k: "enabled", label: "启用", type: "check", def: true }];
 const DESC = { k: "description", label: "说明" };
 const RULES = {
-  firewall: { path: "firewall/rules", title: "防火墙规则", empty: "<b>还没有防火墙规则</b>按路径、IP、国家或运营商拦截、质询或放行请求。", cols: ["description", "expression", "action", "priority", "enabled"],
-    fields: [DESC, EXPR, { k: "action", label: "动作", type: "select", options: [["block", "拦截"], ["js_challenge", "JS 质询（可疑时要求点一下）"], ["managed_challenge", "人机验证（点一下）"], ["log", "仅记录"], ["skip", "放行并跳过后续检查"]] }, ...COMMON] },
-  rate: { path: "rate_limits", title: "限速规则", empty: "<b>还没有限速规则</b>限制单个 IP 在统计周期内的请求数。", cols: ["description", "expression", "threshold", "period", "action", "enabled"],
+  firewall: { wide: true, path: "firewall/rules", title: "防火墙规则", empty: "<b>还没有防火墙规则</b>按路径、IP、国家或运营商拦截、质询或放行请求。", cols: ["description", "expression", "action", "priority", "enabled"],
+    fields: [DESC, EXPR, { k: "action", label: "动作", type: "select", options: FW_ACTIONS },
+      { k: "challenge_every_time", label: "每次都要验证", type: "check", hint: "只对两种质询生效：规则匹配到的每个请求都要重新验证，之前在站里过的验证不算。适合登录页、提交表单这类少量请求，别配在整站或静态资源上。" }, ...COMMON] },
+  rate: { wide: true, path: "rate_limits", title: "限速规则", empty: "<b>还没有限速规则</b>限制单个 IP 在统计周期内的请求数。", cols: ["description", "expression", "threshold", "period", "action", "enabled"],
     fields: [DESC, EXPR, { k: "threshold", label: "阈值（请求数 / 每 IP）", type: "number", def: 100 }, { k: "period", label: "统计周期（秒）", type: "number", def: 60 }, { k: "mitigation_timeout", label: "超限后封禁时长（秒）", type: "number" }, { k: "characteristics", label: "区分客户端的依据（默认 ip；可选 asn、country、host、path、header:名称、cookie:名称）", type: "list", opt: 1 }, { k: "status_codes", label: "只统计这些响应状态码（留空统计所有请求）", type: "list", opt: 1 }, { k: "action", label: "动作", type: "select", options: [["block", "拦截"], ["log", "仅记录"]] }, { k: "enabled", label: "启用", type: "check", def: true }] },
-  origin: { path: "origin_rules", title: "回源规则", empty: "<b>还没有回源规则</b>按表达式改写回源地址、端口、协议、Host 头或 SNI。", cols: ["description", "expression", "origin_host", "origin_node", "origin_port", "host_header", "priority", "enabled"],
+  origin: { wide: true, path: "origin_rules", title: "回源规则", empty: "<b>还没有回源规则</b>按表达式改写回源地址、端口、协议、Host 头或 SNI。", cols: ["description", "expression", "origin_host", "origin_node", "origin_port", "host_header", "priority", "enabled"],
     fields: [DESC, EXPR, { k: "origin_host", label: "回源地址（域名或 IP）", opt: 1 }, { k: "origin_node", label: "内部回源节点（可选，如 jp；仅管理员的域名）", opt: 1 }, { k: "origin_port", label: "回源端口", type: "number", opt: 1 }, { k: "origin_scheme", label: "回源协议", type: "select", options: ["", "http", "https"], opt: 1 }, { k: "host_header", label: "Host 头", opt: 1 }, { k: "sni", label: "TLS SNI", opt: 1 }, ...COMMON] },
-  redirect: { path: "redirect_rules", title: "重定向规则", empty: "<b>还没有重定向规则</b>把匹配的请求跳转到另一个 URL。", cols: ["description", "expression", "target_url", "status_code", "enabled"],
+  redirect: { wide: true, path: "redirect_rules", title: "重定向规则", empty: "<b>还没有重定向规则</b>把匹配的请求跳转到另一个 URL。", cols: ["description", "expression", "target_url", "status_code", "enabled"],
     fields: [DESC, EXPR, { k: "target_url", label: "目标 URL（或以 / 开头的路径）" }, { k: "status_code", label: "状态码", type: "select", options: ["302", "301", "303", "307", "308"], def: 302 }, { k: "preserve_query_string", label: "保留查询串", type: "check" }, ...COMMON],
     save: v => ({ ...v, status_code: Number(v.status_code) }) },
-  transform: { path: "transform_rules", title: "改写规则", empty: "<b>还没有改写规则</b>重写路径，增删请求头和响应头。", cols: ["description", "expression", "rewrite_path", "priority", "enabled"],
+  transform: { wide: true, path: "transform_rules", title: "改写规则", empty: "<b>还没有改写规则</b>重写路径，增删请求头和响应头。", cols: ["description", "expression", "rewrite_path", "priority", "enabled"],
     fields: [DESC, EXPR, { k: "rewrite_path", label: "重写路径", opt: 1 }, { k: "set_request_headers", label: "设置请求头 (JSON)", type: "json" }, { k: "remove_request_headers", label: "删除请求头", type: "list" }, { k: "set_response_headers", label: "设置响应头 (JSON)", type: "json" }, { k: "remove_response_headers", label: "删除响应头", type: "list" }, ...COMMON] },
   snippet: { path: "snippets", title: "Snippets", wide: true, empty: "<b>还没有 Snippet</b>一小段脚本，只改请求头、请求的路径和查询串、响应头；不能发子请求，也没有绑定。",
     cols: ["name", "description", "expression", "on_error", "priority", "enabled"],
@@ -807,7 +1302,7 @@ const RULES = {
         include: { everyone: v.inc_everyone, emails: v.inc_emails, email_domains: v.inc_email_domains, groups: lines(v.inc_groups) },
         exclude: { emails: v.exc_emails, email_domains: v.exc_email_domains, groups: lines(v.exc_groups) } };
     } },
-  cache: { path: "cache_rules", title: "缓存规则", empty: "<b>还没有缓存规则</b>默认只缓存静态文件；用规则缓存更多内容或强制不缓存。", cols: ["description", "expression", "cache", "edge_ttl", "priority", "enabled"],
+  cache: { wide: true, path: "cache_rules", title: "缓存规则", empty: "<b>还没有缓存规则</b>默认只缓存静态文件；用规则缓存更多内容或强制不缓存。", cols: ["description", "expression", "cache", "edge_ttl", "priority", "enabled"],
     fields: [DESC, EXPR, { k: "cache", label: "缓存匹配的响应（关闭 = 强制不缓存）", type: "check", def: true }, { k: "edge_ttl", label: "边缘 TTL（秒，留空遵循源站）", type: "number", opt: 1 }, { k: "ignore_query", label: "忽略查询串（不同查询串共用一份缓存）", type: "check" }, { k: "cache_key_headers", label: "按请求头区分缓存（头名，逗号分隔，最多 8 个）", type: "list", hint: "如 Accept-Language；每个取值各存一份" }, { k: "cache_key_cookies", label: "按 Cookie 区分缓存（Cookie 名，逗号分隔，最多 8 个，区分大小写）", type: "list" }, ...COMMON] },
   cert: { path: "custom_certificates", title: "边缘证书", empty: "<b>还没有上传证书</b>没有证书的主机名使用即时生成的自签名证书。", cols: ["hosts", "modified_on"],
     fields: [{ k: "hosts", label: "域名（留空 = 根域 + 通配）", type: "list" }, { k: "certificate", label: "证书链 PEM", type: "textarea" }, { k: "private_key", label: "私钥 PEM（不会回显）", type: "textarea" }] },
@@ -834,12 +1329,12 @@ const RULES = {
 };
 const TONE = { block: "bad", js_challenge: "warn", managed_challenge: "warn", skip: "ok" };
 const ACT = { block: "拦截", js_challenge: "JS 质询", managed_challenge: "人机验证", log: "仅记录", skip: "放行", challenge: "质询", allow: "放行" };
-const SRC = { firewall: "防火墙", waf: "托管 WAF", rate_limit: "限速", ratelimit: "限速", api_shield: "API Shield", vuln_patch: "漏洞虚拟补丁" };
+const SRC = { firewall: "防火墙", waf: "托管 WAF", rate_limit: "限速", ratelimit: "限速", api_shield: "API Shield", vuln_patch: "漏洞虚拟补丁", security_level: "安全级别", bot_fight: "自动质询可疑请求", ai_bots: "AI 爬虫" };
 function colFmt(k, f) {
   if (k === "expression") return r => (r.expression ? `<code class="expr">${esc(r.expression)}</code>` : '<span class="hint">全部请求</span>');
   if (k === "enabled") return r => (r.enabled ? '<span class="st ok">启用</span>' : '<span class="st">停用</span>');
   if (k === "modified_on") return r => when(r.modified_on);
-  if (f && f.type === "select" && Array.isArray(f.options[0])) return r => { const o = f.options.find(o => o[0] === r[k]); return `<span class="tag ${TONE[r[k]] || ""}">${esc(o ? o[1].replace(/并.*/, "") : r[k])}</span>`; };
+  if (f && f.type === "select" && Array.isArray(f.options[0])) return r => { const o = f.options.find(o => o[0] === r[k]); return `<span class="tag ${TONE[r[k]] || ""}">${esc(o ? o[1].replace(/[（(].*|并.*/, "") : r[k])}</span>`; };
   if (f && f.type === "number") return r => (r[k] === null || r[k] === undefined ? '<span class="hint">—</span>' : esc(r[k]));
 }
 // the mailboxes mail may be forwarded to: the account's, shared by its zones
@@ -1198,8 +1693,9 @@ const ZONE = {
         setRow("放宽带 API 凭证的正文", "默认关闭。开启后，带像样的 API 凭证（Authorization、x-api-key、x-goog-api-key 或 api-key，值像真的密钥：20 位以上、字符够杂）的 JSON 或文本正文再按四分之一计分。随手写的 Bearer x 不算。AI 接口的对话不用开这个也会放行，开它是给满是代码和命令、又不是 AI 对话格式的内部 API 用的。URI、请求头和表单照常检查。", sw("waf_relax_authenticated", z.settings.waf_relax_authenticated === true, "放宽带 API 凭证的正文")) +
         wafExceptionsRow(z) +
         setRow("漏洞虚拟补丁", `账户级的 <a href="#/vulnpatch">漏洞虚拟补丁</a>：拦截看起来像公开漏洞利用代码的请求（规则随 CISA KEV 和 nuclei-templates 自动更新）。和上面的模式无关，关闭托管 WAF 不会关闭它。`, sel("vuln_patches", z.settings.vuln_patches || "default", [["default", "跟随账户设置"], ["off", "这个域名关闭"]], "漏洞虚拟补丁"))) +
-      card("安全级别", "", setRow("安全级别", "按访客 IP 的威胁分（IP 纯净度库：滥用名单、近期攻击、Tor、VPN、机房）决定谁要先过人机验证；级别越高，验证要做的计算越多、对可疑环境越不宽容。受攻击模式：所有人都要验证。", sel("security_level", z.settings.security_level, [["off", "关闭"], ["low", "简易：威胁分 ≥ 80"], ["medium", "中等：威胁分 ≥ 50"], ["high", "严格：威胁分 ≥ 25（含机房 IP）"], ["under_attack", "受攻击模式：所有人"]], "安全级别")) +
+      card("安全级别", "", setRow("安全级别", "按访客 IP 的威胁分（IP 纯净度库：滥用名单、近期攻击、Tor、VPN、机房）决定谁要先过人机验证；分数刚过线的做 JS 质询（可疑才点），更高的要点一下。级别越高，要做的计算越多、浏览器排版探针越长、对可疑环境越不宽容。受攻击模式：所有人都要验证。同一 IP 连续答错会自动加难。", sel("security_level", z.settings.security_level, [["off", "关闭"], ["low", "简易：威胁分 ≥ 80"], ["medium", "中等：威胁分 ≥ 50"], ["high", "严格：威胁分 ≥ 25（含机房 IP）"], ["under_attack", "受攻击模式：所有人"]], "安全级别")) +
         (z.settings.auto_level_until ? `<div class="note warn">自动防火墙检测到大量攻击，暂时开启了受攻击模式，到 ${when(new Date(z.settings.auto_level_until * 1000).toISOString())} 恢复为“${esc(z.settings.auto_level_restore)}”。</div>` : "") +
+        setRow("自动质询可疑请求", "不用写规则：看起来是程序发的请求自动出 JS 质询，真浏览器在后台就过了，通过后 30 分钟内不再问。宽松（默认）：只管冒充浏览器的，比如 User-Agent 写着 Chrome 但 TLS 指纹是别的、无头浏览器、浏览器必带的请求头一个都没有，正常的 API 客户端和 webhook 不受影响。中等：再加上 curl、脚本这类机器人分低于 20 的 GET 请求，和缺 Sec-Fetch 头的新版 Chrome。严格：机器人分低于 35 的所有请求都要过，包括 POST。搜索引擎爬虫、/cdn-cgi/ 和证书验证路径永远不问；某个接口要放行就在防火墙里加一条 skip 规则。安全事件来源 <code>bot_fight</code>。", sel("bot_fight_mode", z.settings.bot_fight_mode || "low", [["off", "关闭"], ["low", "宽松：只管冒充浏览器的"], ["medium", "中等：再加上脚本的 GET"], ["high", "严格：机器人分低的都要过"]], "自动质询可疑请求")) +
         setRow("页面内人机验证脚本", "在站点的 HTML 页面里加一行脚本：空闲时在后台悄悄完成验证；页面里的 fetch 请求被要求验证时，就地弹出验证框，通过后自动重发，不用刷新页面。只在这个域名可能要求验证时才加。", sw("challenge_script", z.settings.challenge_script, "页面内人机验证脚本"))) +
       card("自动防火墙", "", setRow("根据安全事件自动封禁", "每 30 秒看一次最近的安全事件（托管规则命中、防火墙拦截、限速），短时间内攻击够多次的 IP 自动加进一条防火墙规则，到期自动解封；期间再攻击会续期。IPv6 按 /64 封。节点自己的 IP 和内网地址不会被封。规则可以在下面的防火墙规则里看到。",
           sw("auto_firewall", z.settings.auto_firewall, "自动防火墙")) +
@@ -2050,12 +2546,16 @@ async function viewUsers() {
 }
 
 // ---------------------------------------------------------------- fleet ----
-const PHASE = { idle: "空闲", starting: "主节点刚启动，等副本报到", rolling: "滚动中", updating_primary: "主节点更新中", done: "已完成", rolling_back: "失败，回退中", reverting_primary: "失败，主节点回退中", failed: "已失败并回退" };
+const PHASE = { idle: "空闲", starting: "主节点刚启动，等副本报到", rolling: "滚动中", updating_primary: "协调节点自己更新中", paused: "已暂停，点继续后接着下一台", done: "已完成", rolling_back: "失败，回退中", reverting_primary: "失败，主节点回退中", failed: "已失败并回退" };
 const LIMIT = { ok: "正常", dns_limited: "二档分流/摘除", throttled: "限速中", limited: "已停止服务" };
+const AUTO_STATUS = { up_to_date: ["ok", "已是最新"], rolling: ["warn", "滚动更新中"], waiting_rollout: ["warn", "等上一轮结束"], waiting_signature: ["warn", "等签名"], paused: ["warn", "已暂停"], skipped: ["bad", "上次失败，已跳过"], error: ["bad", "出错"] };
+const ROUND = { rolling: ["warn", "进行中"], done: ["ok", "完成"], failed: ["bad", "失败并回退"], forgotten: ["", "已忘掉"] };
 const NEARBY = { AS: "OC → EU → NA", OC: "AS → NA → EU", EU: "AF → NA → AS", NA: "SA → EU → OC", SA: "NA → EU → AF", AF: "EU → AS → SA" };
 async function viewFleet() {
-  const f = C.fleet = await api("GET", "/fleet");
+  const [f, upd] = await Promise.all([api("GET", "/fleet"), api("GET", "/fleet/updates").catch(() => null)]);
+  C.fleet = f; C.updates = upd;
   C.nodes = f.nodes.map(n => n.configured).filter(Boolean);
+  const tagOf = sha => (upd && upd.tags && sha && upd.tags[sha]) || "";
   const rel = f.release, tgt = rel.target, admin = me.role === "admin";
   const short = x => (x ? `<span class="mono" title="${esc(x)}">${esc(String(x).slice(0, 12))}</span>` : '<span class="hint">未上报</span>');
   const versions = [...new Set(f.nodes.map(n => n.exe).filter(Boolean))];
@@ -2131,7 +2631,7 @@ async function viewFleet() {
       ["负责大洲", c ? (c.continents.length ? chips(c.continents.map(x => CONT[x] || x)) : '<span class="hint">仅作兜底</span>') + (c.enabled ? "" : ' <span class="tag bad">已停用</span>') : "—"],
       ["分档限流", c ? (tiers.length ? `${chips(tiers)}<span class="hint">　${period}</span>` : '<span class="hint">未设置</span>') : "—"],
       ["本周期流量", u.used_bytes !== undefined ? (cap ? meter(u.used_bytes, cap * 1e9) : bytes(u.used_bytes) + '<span class="hint">　未设上限</span>') + limitTag : "—"],
-      ["程序版本", `${esc(n.build || "?")} · ${short(n.exe)}${versions.length > 1 && n.exe ? ` <span class="tag warn">机群里有 ${versions.length} 个版本</span>` : ""}`],
+      ["程序版本", `${esc(n.build || "?")} · ${tagOf(n.exe) ? `<span class="tag blue">${esc(tagOf(n.exe))}</span> ` : ""}${short(n.exe)}${versions.length > 1 && n.exe ? ` <span class="tag warn">机群里有 ${versions.length} 个版本</span>` : ""}`],
       ["配置同步 (HLC)", `${short(n.config_version)} ${n.in_sync ? '<span class="tag ok">已同步</span>' : '<span class="tag warn">落后</span>'}`],
       ["运行时长", s.uptime_seconds !== undefined ? `${dur(s.uptime_seconds)}<span class="hint">　启动于 ${when(s.started_at)}</span>` : '<span class="hint">未上报</span>'],
       ["进程 / 主机内存", `${s.memory_bytes ? bytes(s.memory_bytes) : "—"} / ${s.host_memory_bytes ? bytes(s.host_memory_bytes) : "—"}`],
@@ -2163,16 +2663,43 @@ async function viewFleet() {
   };
   const ph = rel.rollout || { phase: "idle" };
   const relBody = !rel.enabled ? `<div class="empty"><b>本节点没有配置发布公钥</b>配置 <code>--release-key</code> 后，机群才能滚动发布新版本并在失败时自动回退。</div>`
-    : `<dl class="kv pad"><dt>当前发布</dt><dd>${tgt ? `${short(tgt.sha256)}<span class="hint">　${bytes(tgt.size)}，提交于 ${when(tgt.submitted_at)}</span>` : '<span class="hint">没有：各节点运行的是手动安装的版本</span>'}</dd>
-      <dt>进度</dt><dd>${tgt ? `<span class="tag ${ph.phase === "done" ? "ok" : /fail|back|revert/.test(ph.phase) ? "bad" : "warn"}">${PHASE[ph.phase] || esc(ph.phase)}</span>${ph.node ? `　节点 <b>${esc(ph.node)}</b>` : ""}` : "—"}</dd>
-      <dt>试运行期</dt><dd>${rel.trial_seconds} 秒</dd></dl>`;
+    : `<dl class="kv pad"><dt>当前发布</dt><dd>${tgt ? `${tgt.tag ? `<span class="tag blue">${esc(tgt.tag)}</span> ` : ""}${short(tgt.sha256)}<span class="hint">　${bytes(tgt.size)}，提交于 ${when(tgt.submitted_at)}</span>` : '<span class="hint">没有：各节点运行的是手动安装的版本</span>'}</dd>
+      <dt>进度</dt><dd>${tgt ? `<span class="tag ${ph.phase === "done" ? "ok" : /fail|back|revert/.test(ph.phase) ? "bad" : "warn"}">${PHASE[ph.phase] || esc(ph.phase)}</span>${ph.node ? `　节点 <b>${esc(ph.node)}</b>` : ""}${ph.next ? `　下一台 <b>${esc(ph.next)}</b>` : ""}` : "—"}</dd>
+      <dt>试运行期</dt><dd>${rel.trial_seconds} 秒</dd>${!tgt && rel.relayed ? `<dt>协调节点的发布</dt><dd>${esc(rel.relayed.tag || "")} ${short(rel.relayed.sha256)}<span class="hint">　由 ${esc(rel.relayed.coordinator)} 协调，经本机转给轮询本机的节点</span></dd>` : ""}</dl>`;
+  const autoBody = (() => {
+    if (!upd) return '<div class="empty">本节点看不到自动更新设置（加速节点或旧版本）。</div>';
+    const st = upd.settings, a = upd.state, CH = { stable: "正式版", prerelease: "含预发布", pinned: "固定版本" };
+    if (!upd.release_key && !st.enabled) return `<div class="empty"><b>本节点没有配置发布公钥</b>先在每台节点的 fucf.env 里配好 <code>--release-key</code>（公钥），才能自动更新。</div>`;
+    const stTag = a && a.status ? (([cls, txt]) => `<span class="tag ${cls}">${txt}</span>`)(AUTO_STATUS[a.status] || ["", esc(a.status)]) : '<span class="hint">还没检查过</span>';
+    const latest = a && a.latest ? `${esc(a.latest.tag)} ${short(a.latest.sha256)}${a.latest.prerelease ? ' <span class="tag">预发布</span>' : ""}${a.latest.signed ? ' <span class="tag ok">签名有效</span>' : ' <span class="tag warn">未签名或签名无效</span>'}<span class="hint">　发布于 ${when(a.latest.published_at)}</span>` : "—";
+    const skipped = a && a.skipped && a.skipped.length ? a.skipped.map(x => `<div>${esc(x.tag)} ${short(x.sha256)}<span class="hint">　${when(x.at)}：${esc(x.reason)}</span>${admin && upd.is_coordinator ? " " + lk("autoRetry", "重试", { sha: x.sha256 }) : ""}</div>`).join("") : "";
+    const kv = [
+      ["开关", st.enabled ? `<span class="tag ok">已开启</span>${st.paused ? ' <span class="tag warn">已暂停</span>' : ""}` : '<span class="tag">关闭</span>'],
+      ["协调节点", st.coordinator ? `<b>${esc(st.coordinator)}</b>${upd.is_coordinator ? ' <span class="tag ok">本机</span>' : '<span class="hint">　只有它去 GitHub 检查、发起滚动更新</span>'}` : '<span class="hint">开启时默认用本机</span>'],
+      ["仓库与频道", `<span class="mono">${esc(st.repo)}</span>　${CH[st.channel] || esc(st.channel)}${st.channel === "pinned" ? ` <b>${esc(st.pin)}</b>` : ""}<span class="hint">　每 ${st.check_minutes} 分钟检查一次，每台观察 ${st.soak_seconds} 秒</span>`],
+      ["顺序", `${st.order.length ? chips(st.order) + '<span class="hint">　其余按名字，</span>' : '<span class="hint">全节点按名字，</span>'}<span class="hint">协调节点自己排在全节点之后，加速节点最后</span>`],
+      ["状态", st.enabled && upd.is_coordinator ? `${stTag}${a && a.message ? `<span class="hint">　${esc(a.message)}</span>` : ""}${a && a.last_check ? `<div class="hint">上次检查 ${when(a.last_check)}</div>` : ""}` : st.enabled ? `<span class="hint">在 ${esc(st.coordinator)} 的面板里看检查结果</span>` : "—"],
+      ["GitHub 上最新", upd.is_coordinator ? latest : '<span class="hint">—</span>'],
+    ];
+    if (skipped) kv.push(["已跳过", skipped]);
+    const hist = (upd.history || []).slice().reverse();
+    const histTable = table([
+      { label: "开始", fmt: r => when(r.started_at) },
+      { label: "版本", fmt: r => `${r.tag ? esc(r.tag) + " " : ""}${short(r.sha256)}<span class="hint">　${r.trigger === "auto" ? "自动" : "手动"}</span>` },
+      { label: "结果", fmt: r => (([cls, txt]) => `<span class="tag ${cls}">${txt}</span>`)(ROUND[r.state] || ["", esc(r.state)]) + (r.reason ? `<div class="hint">${esc(r.reason)}</div>` : "") + (r.finished_at ? `<div class="hint">结束 ${when(r.finished_at)}</div>` : "") },
+      { label: "各节点", fmt: r => (r.events || []).map(e => `<div>${esc(e.node)} <span class="tag ${e.what === "updated" ? "ok" : "bad"}">${e.what === "updated" ? "已更新" : "已回退"}</span><span class="hint">　${tagOf(e.exe) ? esc(tagOf(e.exe)) + " " : ""}${esc(String(e.exe || "").slice(0, 12))} · ${when(e.at)}${r.before && r.before[e.node] ? `（之前 ${esc(tagOf(r.before[e.node]) || String(r.before[e.node]).slice(0, 12))}）` : ""}</span></div>`).join("") || '<span class="hint">还没有节点动过</span>' },
+    ], hist, null, upd.is_coordinator ? "还没有更新记录" : "更新记录在协调节点的面板里");
+    return `<dl class="kv pad">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl><h4 style="margin:12px 16px 4px">更新记录</h4>${histTable}`;
+  })();
+  const autoActs = upd && admin && f.role !== "accelerate" ? btn("autoEdit", "设置", {}, "sm") + (upd.settings.enabled ? btn("autoPause", upd.settings.paused ? "继续" : "暂停", { paused: upd.settings.paused ? "" : "1" }, "sm") + (upd.is_coordinator ? btn("autoCheck", "立即检查", {}, "pri sm") : "") : "") : "";
   return { title: "机群与节点", sub: `${f.nodes.length} 个节点 · 本机 ${esc(f.node)}（${f.role === "accelerate" ? "加速节点 accelerate" : "对等节点 peer"}）· HLC 配置摘要 ${esc(String(f.config_version).slice(0, 8))} · dashboard.fucloudflare.com 多节点对等托管。`,
     acts: (admin ? btn("nodeEdit", "添加节点", {}, "pri") : "") + btn("retry", "刷新", {}, ""), body:
     `<div class="tiles">${tile("在线节点", `${f.nodes.filter(n => n.online).length} / ${f.nodes.length}`, "", "", "server")}${tile("Peer / Accel", `${f.nodes.filter(n => n.role !== "accelerate").length} / ${f.nodes.filter(n => n.role === "accelerate").length}`, "对等写节点 / 只读加速节点", "", "network")}${
       tile("配置同步", f.nodes.every(n => n.in_sync) ? "全部同步" : `${f.nodes.filter(n => !n.in_sync).length} 个落后`, "HLC/LWW 双向同步", "", "bolt")}${tile("滚动发布", tgt ? PHASE[ph.phase] || ph.phase : "无", tgt ? tgt.sha256.slice(0, 12) : "", "", "code")}</div>` +
     card("节点调度与限流画布", admin ? `<a class="btn sm" href="#/steering">编辑精细调度规则</a>` : "", boardBody) +
     `<div class="nodes">${f.nodes.map(nodeCard).join("")}</div>` +
-    card("版本与滚动发布", admin && rel.enabled && f.role !== "accelerate" ? btn("relNew", "发布新版本", {}, "pri sm") + (tgt ? btn("relWithdraw", "撤回并回退", { sha: tgt.sha256 }, "danger sm") + btn("relForget", "仅忘掉这次发布", { sha: tgt.sha256 }, "sm") : "") : "", relBody) };
+    card("版本与滚动发布", admin && rel.enabled && f.role !== "accelerate" ? btn("relNew", "发布新版本", {}, "pri sm") + (tgt ? btn("relWithdraw", "撤回并回退", { sha: tgt.sha256 }, "danger sm") + btn("relForget", "仅忘掉这次发布", { sha: tgt.sha256 }, "sm") : "") : "", relBody) +
+    card("自动更新（GitHub Releases）", autoActs, autoBody) };
 }
 
 // ---------------------------------------------------------------- shell ----
@@ -3004,6 +3531,29 @@ const A = {
     const sha = [...new Uint8Array(await crypto.subtle.digest("SHA-256", data))].map(b => b.toString(16).padStart(2, "0")).join("");
     await api("PUT", `/releases/${sha}?signature=${encodeURIComponent(v.signature.trim().replace(/^signature=/, ""))}`, data, true);
   }),
+  autoEdit: () => {
+    const st = C.updates.settings;
+    openForm("自动更新设置", [
+      { type: "html", html: '<p class="hint">开启后，协调节点定时看 GitHub 上的新 release，校验签名和 SHA-256 后逐台滚动更新：全节点先、协调节点自己其次、加速节点最后，每台更新后检查健康，失败就自动回退并停下。请在所有节点都升级到带这个功能的版本之后再开启。</p>' },
+      { k: "enabled", label: "开启自动更新", type: "check" },
+      { k: "coordinator", label: "协调节点（留空则用本机 " + (C.updates.this_node || "") + "）", opt: 1 },
+      { k: "channel", label: "频道", type: "select", options: [["stable", "正式版（不含预发布）"], ["prerelease", "含预发布"], ["pinned", "固定到一个版本"]] },
+      { k: "pin", label: "固定的版本 tag（频道为“固定”时必填，如 build-44a278207f07）", opt: 1 },
+      { k: "check_minutes", label: "检查间隔（分钟，5 到 1440）", type: "number", def: 15 },
+      { k: "soak_seconds", label: "每台更新后再观察多久（秒，0 为试运行期的三分之一）", type: "number", def: 60 },
+      { k: "order", label: "全节点的更新顺序（逗号分隔，没写的按名字排在后面）", type: "list", hint: "可用：" + (C.fleet.nodes || []).filter(n => n.role !== "accelerate").map(n => n.name).join(", ") },
+      { k: "repo", label: "仓库（owner/name）", opt: 1 },
+    ], { ...st, coordinator: st.coordinator || "", pin: st.pin || "", order: st.order.join(", ") }, async v => {
+      await api("PATCH", "/fleet/updates", { ...v, coordinator: v.coordinator || "", pin: v.pin || "", repo: v.repo || "" });
+    });
+  },
+  autoPause: async d => {
+    const pause = d.paused === "1";
+    if (pause && !(await confirmBox("暂停自动更新？", "正在更新的那台会走完，之后不再更新下一台，也不会发起新的更新；失败后的回退不受影响。", "暂停", false))) return;
+    await api("PATCH", "/fleet/updates", { paused: pause }); toast(pause ? "已暂停" : "已继续"); render();
+  },
+  autoCheck: async () => { const r = await api("POST", "/fleet/updates/check"); const a = r.state || {}; toast((AUTO_STATUS[a.status] || ["", a.status])[1] + (a.message ? "：" + a.message : "")); render(); },
+  autoRetry: async d => { if (await confirmBox("重试这个版本？", "会重新开始滚动更新这个版本。", "重试", false)) { await api("POST", "/fleet/updates/retry", { sha256: d.sha }); toast("已重新开始"); render(); } },
   relWithdraw: async d => { if (await confirmBox("撤回当前版本？", "节点将逐台回退到之前的版本。", "撤回并回退")) { await api("DELETE", "/releases/" + d.sha); toast("已撤回，回退中"); render(); } },
   relForget: async d => { if (await confirmBox("忘掉这次发布？", "各节点保持当前版本不变。", "忘掉", false)) { await api("DELETE", `/releases/${d.sha}?forget=true`); toast("已忘掉"); render(); } },
   steerEdit: d => openForm(d.id ? "编辑规则" : "添加规则", [
@@ -3239,6 +3789,7 @@ const widgetSnippet = w => `<script src="/cdn-cgi/challenge-platform/widget.js" 
 const widgetVerifyUrl = w => `https://${w.domains[0]}/cdn-cgi/challenge-platform/siteverify`;
 const secretBox = (title, w) => showBox(title, `<p>密钥<b>只显示这一次</b>，请马上存到网站后端：</p><div class="secret">${esc(w.secret)}</div><button type="button" data-copy="${esc(w.secret)}">复制</button>
   <p class="hint">后端校验：<span class="mono">curl -d secret=… -d response=… ${esc(widgetVerifyUrl(w))}</span></p>`, "我已保存");
+const WDIFF = { auto: "跟随域名", high: "较高", max: "最高" };
 async function viewChallenges() {
   const widgets = await api("GET", "/challenges/widgets");
   C.widgets = widgets;
@@ -3247,6 +3798,7 @@ async function viewChallenges() {
     { label: "名称", fmt: w => `<b>${esc(w.name)}</b>` },
     { label: "Sitekey", fmt: w => `<span class="mono">${esc(w.sitekey)}</span> <button type="button" class="lk" data-copy="${esc(w.sitekey)}">复制</button>` },
     { label: "域名", fmt: w => chips(w.domains) },
+    { label: "难度", fmt: w => esc(WDIFF[w.difficulty || "auto"] || w.difficulty) },
     { label: "嵌入代码", fmt: w => `<button type="button" class="lk" data-copy="${esc(widgetSnippet(w))}">复制嵌入代码</button>` },
     { label: "修改于", fmt: w => when(w.modified_on) },
   ], widgets, admin ? w => lk("widgetRotate", "轮换密钥", { id: w.id }) + rowActs("widgetEdit", "widgetDel", { id: w.id }) : null,
@@ -3259,9 +3811,11 @@ Object.assign(A, {
   widgetEdit: d => openForm(d.id ? "编辑人机验证组件" : "添加人机验证组件", [
     { k: "name", label: "名称" },
     { k: "domains", label: "域名", type: "list", hint: "完整的主机名，如 shop.example.com（不支持通配符），最多 10 个；必须是开了代理的域名" },
+    { k: "difficulty", label: "难度", type: "select", options: Object.entries(WDIFF), def: "auto",
+      hint: "跟随域名：按域名的安全级别，至少中等。较高：至少按严格。最高：按受攻击模式，计算最多、探针最长、最不宽容，慢的手机可能要等几秒。" },
   ], d.id ? byId("widgets", d.id) : {},
   async v => {
-    const w = await api(d.id ? "PUT" : "POST", "/challenges/widgets" + (d.id ? "/" + d.id : ""), { name: v.name, domains: v.domains });
+    const w = await api(d.id ? "PUT" : "POST", "/challenges/widgets" + (d.id ? "/" + d.id : ""), { name: v.name, domains: v.domains, difficulty: v.difficulty || "auto" });
     if (!d.id) setTimeout(() => secretBox("组件已创建", w), 50);
   }),
   widgetDel: d => del("/challenges/widgets/" + d.id, "这个人机验证组件"),

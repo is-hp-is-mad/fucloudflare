@@ -1223,6 +1223,11 @@ async fn serves_http3() {
     assert_eq!((resp.version(), resp.status()), (hyper::Version::HTTP_3, StatusCode::OK));
     assert!(body.contains("origin=main GET /h3/page?x=1 host=example.com") && body.contains("proto=https"), "{body}");
     assert_eq!(resp.headers()["server"], "fucf");
+    // the ClientHello was read off the Initial packets: a QUIC JA4 and the group taken (crate::edge::quic_hello)
+    let (_, trace) = call("GET", "/cdn-cgi/fucf-trace", "").await;
+    let field = |name: &str| trace.lines().find_map(|l| l.strip_prefix(&format!("{name}="))).unwrap_or("").to_string();
+    assert!(field("ja4").starts_with("q13d") && field("ja4").contains("h3_"), "{trace}");
+    assert!(field("kex").starts_with("X25519") || field("kex").starts_with("secp"), "{trace}");
 
     // request bodies, the cache and the WAF all work over HTTP/3
     let (_, body) = call("POST", "/h3/submit", "payload-over-quic").await;
@@ -1578,60 +1583,141 @@ async fn the_human_check_lets_a_person_through_and_keeps_automation_out() {
     let env = setup().await;
     let rule = json!({ "expression": "http.request.uri.path eq \"/guarded\"", "action": "managed_challenge" });
     env.store.save_item::<FirewallRule>(&env.zone, None, rule, true).unwrap();
+    let rule = json!({ "expression": "http.request.uri.path eq \"/js\"", "action": "js_challenge" });
+    env.store.save_item::<FirewallRule>(&env.zone, None, rule, true).unwrap();
+    let rule = json!({ "expression": "http.request.uri.path eq \"/login\"", "action": "js_challenge", "challenge_every_time": true });
+    let every = env.store.save_item::<FirewallRule>(&env.zone, None, rule, true).unwrap();
+    assert!(every.challenge_every_time);
     const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15";
     let browser = format!("User-Agent: {UA}\r\nAccept-Language: zh-CN,zh;q=0.9\r\n");
+    let env = &env;
+    let cookies_of = |r: &Reply| r.head.lines().filter_map(|l| l.strip_prefix("set-cookie: ").or_else(|| l.strip_prefix("Set-Cookie: "))).map(|c| c.split(';').next().unwrap().to_string()).collect::<Vec<_>>();
 
-    let r = send(&env, "GET", "example.com", "/guarded", &browser, "").await;
-    assert_eq!((r.status, r.header("fcf-mitigated")), (403, Some("challenge")));
-    assert!(r.body.contains("Verify you are human") && r.body.contains("challenge-platform/verify"), "{}", r.body);
-    assert_eq!(env.hits.load(Ordering::SeqCst), 0);
-    let config: serde_json::Value = {
-        let start = r.body.find("<script type=\"application/json\" id=\"fc\">").unwrap() + 40;
-        let end = start + r.body[start..].find("</script>").unwrap();
-        serde_json::from_str(&r.body[start..end]).unwrap()
+    // the page, its ticket, the work and the probe it asks for
+    let challenged = |path: &'static str, extra: String| {
+        let browser = browser.clone();
+        async move {
+            let r = send(env, "GET", "example.com", path, &format!("{browser}{extra}"), "").await;
+            assert_eq!((r.status, r.header("fcf-mitigated")), (403, Some("challenge")), "{}", r.body);
+            let start = r.body.find("<script type=\"application/json\" id=\"fc\">").unwrap() + 40;
+            let end = start + r.body[start..].find("</script>").unwrap();
+            let config: serde_json::Value = serde_json::from_str(&r.body[start..end]).unwrap();
+            let ticket = config["t"].as_str().unwrap().to_string();
+            let bits = config["b"].as_u64().unwrap() as u8;
+            let n = (0u64..).find(|n| challenge::work_done(&ticket, *n, bits)).unwrap();
+            (config, ticket, n, r)
+        }
     };
-    let ticket = config["t"].as_str().unwrap().to_string();
-    let bits = config["b"].as_u64().unwrap() as u8;
-    let n = (0u64..).find(|n| challenge::work_done(&ticket, *n, bits)).unwrap();
-
-    let report = |signals: serde_json::Value, mode: &str| {
-        json!({ "t": ticket, "n": n, "m": mode, "s": signals,
-            "c": { "trusted": true, "dt": 1200, "detail": 1, "pt": "mouse" },
+    let report = |config: &serde_json::Value, n: u64, signals: serde_json::Value, mode: &str| {
+        json!({ "t": config["t"], "n": n, "m": mode, "s": signals, "pv": crate::edge::probe::answer(&config["p"]),
+            "c": { "trusted": true, "dt": 1200, "detail": 1, "pt": "mouse", "hold": 90, "ctr": false },
             "ev": { "moves": 30, "dist": 500, "first": 200, "keys": 0, "touch": 0, "scroll": 0, "age": 1500 } })
         .to_string()
     };
     let safari = json!({ "wd": false, "auto": [], "ua": UA, "uad": null, "langs": 2, "plug": 5, "hc": 8, "scr": [1512, 982, 1512, 944, 30],
         "win": [1512, 860, 1512, 944], "tz": "Asia/Shanghai", "touch": 0, "chrome": false, "own": 0, "wdp": true, "nat": 0,
         "gl": "Apple Inc. / Apple GPU", "cdp": false, "notif": "default", "perm": "prompt" });
-    let env = &env;
     let post = |body: String| {
         let headers = format!("{browser}Content-Type: application/json\r\n");
-        async move { send(&env, "POST", "example.com", "/cdn-cgi/challenge-platform/verify", &headers, &body).await }
+        async move { send(env, "POST", "example.com", "/cdn-cgi/challenge-platform/verify", &headers, &body).await }
     };
 
-    // a managed challenge needs the click
-    let r = post(report(safari.clone(), "auto")).await;
+    let (config, ticket, n, r) = challenged("/guarded", String::new()).await;
+    assert!(r.body.contains("Verify you are human") && r.body.contains("challenge-platform/verify"), "{}", r.body);
+    assert_eq!(env.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(config["p"].as_array().map(Vec::len), Some(challenge::Level::Medium.probe_steps()));
+    // a managed challenge needs the click (asking for it spends nothing)
+    let r = post(report(&config, n, safari.clone(), "auto")).await;
     assert!(r.status == 200 && r.body.contains("\"need\":\"click\""), "{}", r.body);
-    // a driven browser fails, even with a click
+    // the work has to be done
+    let lazy = report(&config, n, safari.clone(), "click").replace(&format!("\"n\":{n}"), &format!("\"n\":{}", n + 1));
+    let r = post(lazy).await;
+    assert!(r.status == 403 && r.body.contains("bad_work") || challenge::work_done(&ticket, n + 1, config["b"].as_u64().unwrap() as u8), "{}", r.body);
+    // a driven browser fails, even with a click, and the ticket is spent
     let mut driven = safari.clone();
     driven["wd"] = json!(true);
-    let r = post(report(driven, "click")).await;
+    let r = post(report(&config, n, driven, "click")).await;
     assert!(r.status == 403 && r.body.contains("webdriver") && r.header("set-cookie").is_none(), "{}", r.body);
-    // the work has to be done
-    let lazy = report(safari.clone(), "click").replace(&format!("\"n\":{n}"), &format!("\"n\":{}", n + 1));
-    let r = post(lazy).await;
-    assert!(r.status == 403 && r.body.contains("bad_work") || challenge::work_done(&ticket, n + 1, bits), "{}", r.body);
-    // a person clicks: cleared
-    let r = post(report(safari, "click")).await;
+    let r = post(report(&config, n, safari.clone(), "click")).await;
+    assert!(r.status == 403 && r.body.contains("ticket_used"), "{}", r.body);
+    // what does not lay pages out cannot answer the probe
+    let (config, _, n, _) = challenged("/guarded", String::new()).await;
+    let mut emulated: serde_json::Value = serde_json::from_str(&report(&config, n, safari.clone(), "click")).unwrap();
+    emulated["pv"] = json!(vec![0; config["p"].as_array().unwrap().len()]);
+    let r = post(emulated.to_string()).await;
+    assert!(r.status == 403 && r.body.contains("probe_failed"), "{}", r.body);
+
+    // a person clicks: cleared, for this browser
+    let (config, _, n, _) = challenged("/guarded", String::new()).await;
+    assert_eq!(config["c"], json!(true), "two failures from the address: a click whatever the rule");
+    let r = post(report(&config, n, safari.clone(), "click")).await;
     assert_eq!(r.status, 200, "{}", r.body);
     let cookie = r.header("set-cookie").unwrap().to_string();
     assert!(cookie.starts_with("fucf_clearance=") && cookie.contains("HttpOnly"), "{cookie}");
-    let pair = cookie.split(';').next().unwrap();
-    let r = send(&env, "GET", "example.com", "/guarded", &format!("{browser}Cookie: {pair}\r\n"), "").await;
+    let managed = cookie.split(';').next().unwrap().to_string();
+    let r = send(env, "GET", "example.com", "/guarded", &format!("{browser}Cookie: {managed}\r\n"), "").await;
     assert_eq!(r.status, 200, "{}", r.body);
-    // another browser cannot use the ticket
-    let r = send(&env, "POST", "example.com", "/cdn-cgi/challenge-platform/verify", "User-Agent: curl/8\r\nContent-Type: application/json\r\n", &report(json!({}), "click")).await;
+    // ... which is good for a JS challenge too, but not for another browser at the same address
+    assert_eq!(send(env, "GET", "example.com", "/js", &format!("{browser}Cookie: {managed}\r\n"), "").await.status, 200);
+    let curl = send(env, "GET", "example.com", "/guarded", &format!("User-Agent: curl/8\r\nCookie: {managed}\r\n"), "").await;
+    assert_eq!(curl.status, 403);
+    // another browser cannot use a ticket either
+    let r = send(env, "POST", "example.com", "/cdn-cgi/challenge-platform/verify", "User-Agent: curl/8\r\nContent-Type: application/json\r\n", &report(&config, n, json!({}), "click")).await;
     assert!(r.status == 403 && r.body.contains("other_visitor"), "{}", r.body);
+
+    // a JS challenge's pass (no click) is not good for a managed one
+    let (config, _, n, _) = challenged("/js", String::new()).await;
+    assert_eq!(config["c"], json!(false), "a pass forgives the address");
+    let r = post(report(&config, n, safari.clone(), "auto")).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let js = cookies_of(&r).remove(0);
+    assert_eq!(send(env, "GET", "example.com", "/js", &format!("{browser}Cookie: {js}\r\n"), "").await.status, 200);
+    let (config, _, _, _) = challenged("/guarded", format!("Cookie: {js}\r\n")).await;
+    assert_eq!(config["c"], json!(true));
+
+    // a rule that challenges every time: no clearance counts, and its pass is good for one request
+    let (config, _, n, _) = challenged("/login", format!("Cookie: {managed}\r\n")).await;
+    let r = post(report(&config, n, safari.clone(), "auto")).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let set = cookies_of(&r);
+    let once = set.iter().find(|c| c.starts_with(&format!("fucf_once_{}=", every.meta.id))).expect("the rule's pass").clone();
+    assert!(r.head.contains("Max-Age=120"), "{}", r.head);
+    let with_once = format!("{browser}Cookie: {managed}; {once}\r\n");
+    assert_eq!(send(env, "GET", "example.com", "/login", &with_once, "").await.status, 200);
+    challenged("/login", format!("Cookie: {managed}; {once}\r\n")).await;
+    let r = send(env, "GET", "example.com", "/login", &format!("User-Agent: curl/8\r\nCookie: {once}\r\n"), "").await;
+    assert_eq!(r.status, 403);
+}
+
+#[tokio::test]
+async fn bot_fight_mode_asks_what_looks_automated_without_a_rule() {
+    let env = setup().await;
+    let set = |value: &str| env.store.update_setting(&env.zone, "bot_fight_mode", json!(value)).unwrap();
+    let chrome = "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n";
+    let browser = format!("{chrome}Accept: text/html\r\nAccept-Language: zh-CN\r\nAccept-Encoding: gzip\r\n");
+    let copied = format!("{chrome}Accept: */*\r\n");
+    // low, the default: a client with a browser's User-Agent but none of a browser's headers
+    assert_eq!(env.store.snapshot().edge_zone("example.com").unwrap().zone.settings.bot_fight_mode, "low");
+    let r = send(&env, "GET", "example.com", "/bf", &copied, "").await;
+    assert!(r.status == 403 && r.body.contains("\"c\":false"), "a JS challenge: {} {}", r.status, r.body);
+    assert!(env.edge.waf.events(&env.zone, 10).iter().any(|e| e.source == "bot_fight" && e.action == "js_challenge"));
+    assert_eq!(send(&env, "GET", "example.com", "/bf", &browser, "").await.status, 200);
+    assert_eq!(send(&env, "GET", "example.com", "/bf", "User-Agent: curl/8.5.0\r\nAccept: */*\r\n", "").await.status, 200, "honest clients at low");
+    // a JS pass lets it on
+    let cleared = format!("{copied}Cookie: {}={}\r\n", waf::CLEARANCE_COOKIE, env.edge.waf.clearance_for(&env.zone, "127.0.0.1".parse().unwrap(), chrome.trim_start_matches("User-Agent: ").trim_end(), false));
+    assert_eq!(send(&env, "GET", "example.com", "/bf", &cleared, "").await.status, 200);
+    // medium: scripts' GETs too, not their POSTs; the edge's own paths never
+    set("medium");
+    assert_eq!(send(&env, "GET", "example.com", "/bf", "User-Agent: curl/8.5.0\r\nAccept: */*\r\n", "").await.status, 403);
+    assert_eq!(send(&env, "POST", "example.com", "/hook", "User-Agent: curl/8.5.0\r\n", "x").await.status, 200);
+    assert_eq!(send(&env, "GET", "example.com", "/cdn-cgi/fucf-trace", "User-Agent: curl/8.5.0\r\n", "").await.status, 200);
+    // a skip rule lets an API through
+    let skip = json!({ "expression": "http.request.uri.path eq \"/bf\"", "action": "skip" });
+    env.store.save_item::<FirewallRule>(&env.zone, None, skip, true).unwrap();
+    assert_eq!(send(&env, "GET", "example.com", "/bf", "User-Agent: curl/8.5.0\r\n", "").await.status, 200);
+    set("off");
+    assert_eq!(send(&env, "GET", "example.com", "/other", &copied, "").await.status, 200);
+    assert!(env.store.update_setting(&env.zone, "bot_fight_mode", json!("max")).is_err());
 }
 
 #[tokio::test]
@@ -1644,7 +1730,7 @@ async fn zone_settings_shape_requests_and_responses() {
     let r = get(&env, "example.com", "/").await;
     assert!(r.status == 403 && r.body.contains("Checking your browser"), "{}", r.body);
     assert_eq!(env.hits.load(Ordering::SeqCst), 0);
-    let cleared = format!("Cookie: {}={}\r\n", waf::CLEARANCE_COOKIE, env.edge.waf.clearance_token(&env.zone, "127.0.0.1".parse().unwrap()));
+    let cleared = format!("Cookie: {}={}\r\n", waf::CLEARANCE_COOKIE, env.edge.waf.clearance_for(&env.zone, "127.0.0.1".parse().unwrap(), "", false));
     assert_eq!(send(&env, "GET", "example.com", "/", &cleared, "").await.status, 200);
     // a skip rule exempts clients that cannot run JavaScript
     let skip = json!({ "expression": "http.request.uri.path eq \"/api/hook\"", "action": "skip" });
@@ -3022,7 +3108,8 @@ async fn every_answered_request_lands_in_the_request_log() {
     let env = setup().await;
     let all = || reqlog::Filter { zone_id: env.zone.clone(), ..Default::default() };
     let ua = format!("Mozilla/5.0 {}", "中".repeat(100));
-    let r = send(&env, "POST", "www.example.com", "/submit/form?token=test-token", &format!("User-Agent: {ua}\r\n"), "a=1").await;
+    // with a browser's headers, or bot fight mode (crate::edge::botfight) would ask it first
+    let r = send(&env, "POST", "www.example.com", "/submit/form?token=test-token", &format!("User-Agent: {ua}\r\nAccept-Language: zh\r\nAccept-Encoding: gzip\r\n"), "a=1").await;
     assert_eq!(r.status, 200, "{}", r.body);
     let page = env.edge.reqlog.query(None, 10, &all());
     assert_eq!(page.entries.len(), 1);
@@ -3964,7 +4051,8 @@ const GPTBOT: &str = "User-Agent: Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Ge
 #[tokio::test]
 async fn ai_crawlers_are_refused_when_the_zone_blocks_them_and_search_engines_never_are() {
     let env = setup().await;
-    let ua = |s: &str| format!("User-Agent: {s}\r\n");
+    // with the headers browsers send, so that bot fight mode (crate::edge::botfight) leaves the visitors alone
+    let ua = |s: &str| format!("User-Agent: {s}\r\nAccept-Language: en\r\nAccept-Encoding: gzip\r\n");
     assert_eq!(send(&env, "GET", "example.com", "/page", GPTBOT, "").await.status, 200, "off by default");
     env.store.update_setting(&env.zone, "ai_bots_protection", json!("block")).unwrap();
 

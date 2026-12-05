@@ -85,11 +85,11 @@ fn hkdf_expand_label(prk: &hkdf::Prk, label: &[u8], out_len: usize) -> Option<Ve
 
 /// The largest ClientHello put together from Initial packets. A real one,
 /// even with a post-quantum key share, is a few kilobytes.
-const MAX_HELLO: usize = 16384;
+pub(super) const MAX_HELLO: usize = 16384;
 
 /// Does the datagram start with a QUIC v1/v2 long header of type Initial?
 /// (The type bits are not header-protected.)
-fn is_initial_header(pkt: &[u8]) -> bool {
+pub(super) fn is_initial_header(pkt: &[u8]) -> bool {
     if pkt.len() < 5 || (pkt[0] & 0x80) == 0 {
         return false;
     }
@@ -113,7 +113,7 @@ pub fn undersized_initial(datagram: &[u8]) -> bool {
 /// key share (X25519MLKEM768 adds 1216 bytes) no longer fits one packet, and
 /// clients split and reorder its CRYPTO frames, so the frames are returned as
 /// they are and put together by [`hello`].
-fn initial_crypto(pkt: &[u8]) -> Option<(Vec<u8>, Vec<(usize, Vec<u8>)>)> {
+pub(super) fn initial_crypto(pkt: &[u8]) -> Option<(Vec<u8>, Vec<(usize, Vec<u8>)>)> {
     if pkt.len() < 16 || (pkt[0] & 0x80) == 0 {
         return None; // short header or too short
     }
@@ -227,7 +227,7 @@ enum Hello {
 
 /// The bytes from offset 0 that the frames cover without a gap (frames may
 /// overlap and come in any order).
-fn contiguous(frames: &[(usize, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn contiguous(frames: &[(usize, Vec<u8>)]) -> Vec<u8> {
     let mut sorted: Vec<&(usize, Vec<u8>)> = frames.iter().collect();
     sorted.sort_by_key(|(off, _)| *off);
     let mut out: Vec<u8> = Vec::new();
@@ -352,6 +352,7 @@ impl AsyncUdpSocket for MuxUdpSocket {
                 let len = pkt.len().min(bufs[0].len());
                 bufs[0][..len].copy_from_slice(&pkt[..len]);
                 meta[0] = RecvMeta { addr, len, stride: len, ecn: None, dst_ip: None };
+                super::quic_hello::observe(addr, &pkt[..len]);
                 Poll::Ready(Ok(1))
             }
             Poll::Ready(None) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "quic mux closed"))),

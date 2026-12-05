@@ -52,7 +52,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node --test workers/auth/worker.test.mjs workers/mail/worker.test.mjs scripts/ui/panel-session.test.mjs
+      - run: cd scripts/ui && npm init -y >/dev/null && npm i --no-audit --no-fund jsdom@25.0.1 >/dev/null
+      - run: node --test workers/auth/worker.test.mjs workers/mail/worker.test.mjs scripts/ui/panel-session.test.mjs scripts/ui/rule-builder.test.mjs
       - run: node workers/mail/build.mjs --check
 
   build-musl:
@@ -119,6 +120,9 @@ jobs:
           SESSION=$(curl -fsS -X POST -H "Content-Type: application/json" http://127.0.0.1:8787/client/v4/auth/setup \
             -d "{\"token\":\"$UI_TOKEN\",\"email\":\"owner@example.com\",\"password\":\"a long ui check password\"}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["result"]["token"])')
           ZONE=$(api POST /zones '{"name":"example.com"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["result"]["id"])')
+          # the screenshots drive headless Chromium through the edge: like a site that tests itself with a
+          # headless browser, this zone turns bot fight mode off (its default asks headless browsers)
+          api PATCH /zones/$ZONE/bot_management '{"fight_mode":false}' | grep -q '"bot_fight_mode":"off"' || { echo "bot fight mode not turned off"; exit 1; }
           api POST /zones/$ZONE/dns_records '{"type":"A","name":"example.com","content":"127.0.0.1","proxied":true}' >/dev/null
           api POST /zones/$ZONE/dns_records '{"type":"A","name":"down.example.com","content":"192.0.2.1","proxied":true}' >/dev/null
           mkdir -p edge-pages
@@ -180,7 +184,7 @@ jobs:
           api POST /zones/$ZONE/firewall/rules '{"expression":"http.request.uri.path eq \"/guarded-click\"","action":"managed_challenge","description":"ci"}' >/dev/null
           sleep 1
           curl -s -D- -o /dev/null -H "Host: example.com" http://127.0.0.1:18080/guarded-click | grep -i "fcf-mitigated: challenge" || { echo "no challenge"; exit 1; }
-          cd scripts/ui && node challenge-check.mjs http://example.com:18080 ../../shots
+          cd scripts/ui && node challenge-check.mjs http://example.com:18080 ../../shots || { grep -i "challenge" /tmp/fucf-ui.log | tail -20; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

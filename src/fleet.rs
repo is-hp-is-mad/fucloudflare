@@ -126,7 +126,22 @@ impl Fleet {
                 self.gfw.lock().unwrap().insert(node.to_string(), g);
             }
         }
-        self.peers.lock().unwrap().entry(node.to_string()).or_default().status = status;
+        let mut peers = self.peers.lock().unwrap();
+        let peer = peers.entry(node.to_string()).or_default();
+        // what a node that does not get in touch with this one runs is known from its reports
+        // (that is how a roll-out run from here learns of the nodes that sync with other peers)
+        if !peer.direct() && status["releases"]["enabled"] == true {
+            if let Some(exe) = status["exe"].as_str().filter(|e| !e.is_empty()) {
+                let releases = &status["releases"];
+                peer.exe = PeerExe {
+                    sha256: exe.to_string(),
+                    trusted: releases["on_trial"] != true,
+                    submission: releases["submission"].as_str().unwrap_or_default().to_string(),
+                    rejected: releases["rejected"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(String::from)).collect(),
+                };
+            }
+        }
+        peer.status = status;
     }
 
     /// Have a replica do something when it next gets in touch (within seconds).
@@ -162,6 +177,7 @@ impl Fleet {
                 trusted: p.exe.trusted,
                 // what it said before it heard of this submission does not count
                 rejected: p.exe.submission == submission && p.exe.rejected.iter().any(|r| r == sha256),
+                accelerate: p.role == "accelerate",
             })
             .collect();
         views.sort_by(|a, b| a.name.cmp(&b.name));

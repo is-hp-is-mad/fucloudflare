@@ -124,6 +124,9 @@ pub struct PeerSync {
     pub polled: Arc<AtomicBool>,
     /// Where this node's reports are kept for the peers (not on accelerate nodes).
     pub reports: std::sync::OnceLock<Arc<crate::reports::Reports>>,
+    /// The roll-outs (crate::release): a full node passes the coordinator's
+    /// plan on to the nodes that poll it.
+    pub releases: std::sync::OnceLock<Arc<crate::release::Releases>>,
     /// Extra extensible domain providers (M2 KV / D1).
     pub providers: std::sync::RwLock<Vec<Arc<dyn SyncProvider>>>,
     cursors: Mutex<Vec<PeerCursor>>,
@@ -176,6 +179,7 @@ impl PeerSync {
             info,
             polled,
             reports: Default::default(),
+            releases: Default::default(),
             providers: std::sync::RwLock::new(Vec::new()),
             cursors: Mutex::new((0..n).map(|_| PeerCursor::default()).collect()),
             pushing: (0..n).map(|_| Mutex::new(())).collect(),
@@ -433,7 +437,7 @@ impl PeerSync {
         }
 
         let release = res["release"].take();
-        if !release.is_null() {
+        if !release.is_null() && self.from_coordinator(&release) {
             // another peer's pull may be taking it already: that one does it, this one looks again next time
             if let Ok(_one) = self.releasing.try_lock() {
                 self.follow_release(target, &release).await;
@@ -613,6 +617,27 @@ impl PeerSync {
                 self.edge.web_analytics.restore_outbox(serde_json::from_value(payload["web_analytics"].take()).unwrap_or_default());
             }
         }
+    }
+
+    /// With rolling updates from GitHub on (crate::autoupdate), only the
+    /// coordinator's roll-out is followed -- told by it, or passed on by a
+    /// peer, which then also hands it on to the nodes that poll this one.
+    fn from_coordinator(&self, release: &Value) -> bool {
+        let auto = self.store.auto_update();
+        if !auto.enabled {
+            return true;
+        }
+        let from = release["coordinator"].as_str().unwrap_or_default();
+        if from.is_empty() || !from.eq_ignore_ascii_case(&auto.coordinator) {
+            tracing::debug!("a roll-out from {from:?} is not followed: {} coordinates rolling updates", auto.coordinator);
+            return false;
+        }
+        if let Some(releases) = self.releases.get() {
+            if !auto.is_coordinator(&self.node()) {
+                releases.relay(release);
+            }
+        }
+        true
     }
 
     async fn follow_release(&self, target: &crate::edge::upstream::Target, release: &Value) {
