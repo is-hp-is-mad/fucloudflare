@@ -24,7 +24,10 @@ for (const [path, name] of [["/guarded-js", "js"], ["/guarded-click", "click"]])
       throw e;
     };
     await page.goto(base + path);
-    if (name === "click") {
+    // an address that already failed twice (earlier in the same job: headless Chromium gets caught)
+    // is asked for a click on a JS challenge too
+    await page.waitForSelector("#box[data-state=ready], #box[data-state=fail], #box[data-state=done]", { timeout: 30000 }).catch(stuck);
+    if (name === "click" || await page.$("#box[data-state=ready]")) {
       await page.waitForSelector("#box[data-state=ready]", { timeout: 30000 }).catch(stuck);
       await page.screenshot({ path: `${out}/challenge-${name}-ready-${scheme}.png` });
       await page.mouse.move(120, 300); await page.mouse.move(160, 330, { steps: 8 });
