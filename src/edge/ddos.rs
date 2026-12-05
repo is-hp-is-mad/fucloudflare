@@ -838,6 +838,7 @@ fn screen_datagrams(guard: &Guard, meta: &quinn::udp::RecvMeta, data: &[u8], now
         if super::quic_mux::undersized_initial(datagram) {
             guard.quic_invalid(ip, Invalid::Undersized, now);
         }
+        super::quic_hello::observe(meta.addr, datagram);
     }
     true
 }
