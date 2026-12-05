@@ -910,4 +910,28 @@ mod tests {
         assert!(e.contains("ip.src"), "{e}");
         assert!(Expr::parse(&format!("ip.src in ${}", "x".repeat(crate::lists::MAX_NAME))).is_ok());
     }
+
+    /// The panel's visual editor (the rule builder in src/panel.html) writes
+    /// every field with every operator it offers as in this file, which its
+    /// own test (scripts/ui/rule-builder.test.mjs) keeps up to date; each line
+    /// must be a rule the edge takes, and mean what the editor says it means.
+    #[test]
+    fn the_panels_editor_writes_what_the_edge_parses() {
+        let samples = include_str!("../scripts/ui/rule-builder-samples.txt");
+        let lines: Vec<&str> = samples.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        assert!(lines.len() > 200, "{}", lines.len());
+        for l in &lines {
+            Expr::parse(l).unwrap_or_else(|e| panic!("the editor wrote {l}: {e}"));
+        }
+        // its negations and functions, on the request of these tests (path /Admin/login.php, curl, CN, 4134)
+        assert!(m(r#"starts_with(lower(http.request.uri.path), "/admin")"#));
+        assert!(!m(r#"not starts_with(lower(http.request.uri.path), "/admin")"#));
+        assert!(m(r#"not ends_with(http.request.uri.path, ".asp") and ends_with(http.request.uri.path, ".php")"#));
+        assert!(m(r#"not http.request.uri.path contains "/admin" and http.request.uri.path contains "/Admin""#));
+        assert!(m(r#"not ip.geoip.country in {"HK" "US"} and ip.geoip.asnum in {4134 9808}"#));
+        assert!(m(r#"(http.host eq "nope" and ssl) or not ssl or http.request.headers["x-api-key"] eq "secret""#));
+        assert!(m(r#"http.referer eq "" and http.request.headers["x-none"] eq """#), "a header that is not there is empty");
+        assert!(m(r#"fcf.threat_score le 5 and not fcf.bot.ai_crawler"#));
+        assert!(m(r#"not http.user_agent matches "^Mozilla" and http.user_agent contains "say \"hi\" \\ bye" or ip.src eq 10.1.2.0/24"#));
+    }
 }

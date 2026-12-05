@@ -1,0 +1,252 @@
+# every expression the panel's rule editor can write (scripts/ui/rule-builder.test.mjs); src/expr.rs parses each
+http.host eq "www.example.com"
+http.host ne "www.example.com"
+http.host contains "www.example.com"
+not http.host contains "www.example.com"
+starts_with(http.host, "www.example.com")
+not starts_with(http.host, "www.example.com")
+ends_with(http.host, "www.example.com")
+not ends_with(http.host, "www.example.com")
+http.host in {"CN" "HK"}
+not http.host in {"CN" "HK"}
+http.host matches "www.example.com"
+not http.host matches "www.example.com"
+http.request.uri.path eq "/admin"
+http.request.uri.path ne "/admin"
+http.request.uri.path contains "/admin"
+not http.request.uri.path contains "/admin"
+starts_with(http.request.uri.path, "/admin")
+not starts_with(http.request.uri.path, "/admin")
+ends_with(http.request.uri.path, "/admin")
+not ends_with(http.request.uri.path, "/admin")
+http.request.uri.path in {"CN" "HK"}
+not http.request.uri.path in {"CN" "HK"}
+http.request.uri.path matches "/admin"
+not http.request.uri.path matches "/admin"
+http.request.uri.query eq "id=1"
+http.request.uri.query ne "id=1"
+http.request.uri.query contains "id=1"
+not http.request.uri.query contains "id=1"
+starts_with(http.request.uri.query, "id=1")
+not starts_with(http.request.uri.query, "id=1")
+ends_with(http.request.uri.query, "id=1")
+not ends_with(http.request.uri.query, "id=1")
+http.request.uri.query in {"CN" "HK"}
+not http.request.uri.query in {"CN" "HK"}
+http.request.uri.query matches "id=1"
+not http.request.uri.query matches "id=1"
+http.request.uri eq "/search?q=x"
+http.request.uri ne "/search?q=x"
+http.request.uri contains "/search?q=x"
+not http.request.uri contains "/search?q=x"
+starts_with(http.request.uri, "/search?q=x")
+not starts_with(http.request.uri, "/search?q=x")
+ends_with(http.request.uri, "/search?q=x")
+not ends_with(http.request.uri, "/search?q=x")
+http.request.uri in {"CN" "HK"}
+not http.request.uri in {"CN" "HK"}
+http.request.uri matches "/search?q=x"
+not http.request.uri matches "/search?q=x"
+http.request.full_uri eq "https://www.example.com/a?b=1"
+http.request.full_uri ne "https://www.example.com/a?b=1"
+http.request.full_uri contains "https://www.example.com/a?b=1"
+not http.request.full_uri contains "https://www.example.com/a?b=1"
+starts_with(http.request.full_uri, "https://www.example.com/a?b=1")
+not starts_with(http.request.full_uri, "https://www.example.com/a?b=1")
+ends_with(http.request.full_uri, "https://www.example.com/a?b=1")
+not ends_with(http.request.full_uri, "https://www.example.com/a?b=1")
+http.request.full_uri in {"CN" "HK"}
+not http.request.full_uri in {"CN" "HK"}
+http.request.full_uri matches "https://www.example.com/a?b=1"
+not http.request.full_uri matches "https://www.example.com/a?b=1"
+http.request.method eq "POST"
+http.request.method ne "POST"
+http.request.method contains "POST"
+not http.request.method contains "POST"
+starts_with(http.request.method, "POST")
+not starts_with(http.request.method, "POST")
+ends_with(http.request.method, "POST")
+not ends_with(http.request.method, "POST")
+http.request.method in {"CN" "HK"}
+not http.request.method in {"CN" "HK"}
+http.request.method matches "POST"
+not http.request.method matches "POST"
+http.user_agent eq "curl/8"
+http.user_agent ne "curl/8"
+http.user_agent contains "curl/8"
+not http.user_agent contains "curl/8"
+starts_with(http.user_agent, "curl/8")
+not starts_with(http.user_agent, "curl/8")
+ends_with(http.user_agent, "curl/8")
+not ends_with(http.user_agent, "curl/8")
+http.user_agent in {"CN" "HK"}
+not http.user_agent in {"CN" "HK"}
+http.user_agent matches "curl/8"
+not http.user_agent matches "curl/8"
+http.referer eq "https://example.com/"
+http.referer ne "https://example.com/"
+http.referer contains "https://example.com/"
+not http.referer contains "https://example.com/"
+starts_with(http.referer, "https://example.com/")
+not starts_with(http.referer, "https://example.com/")
+ends_with(http.referer, "https://example.com/")
+not ends_with(http.referer, "https://example.com/")
+http.referer in {"CN" "HK"}
+not http.referer in {"CN" "HK"}
+http.referer matches "https://example.com/"
+not http.referer matches "https://example.com/"
+http.cookie eq "session="
+http.cookie ne "session="
+http.cookie contains "session="
+not http.cookie contains "session="
+starts_with(http.cookie, "session=")
+not starts_with(http.cookie, "session=")
+ends_with(http.cookie, "session=")
+not ends_with(http.cookie, "session=")
+http.cookie in {"CN" "HK"}
+not http.cookie in {"CN" "HK"}
+http.cookie matches "session="
+not http.cookie matches "session="
+http.x_forwarded_for eq "203.0.113.7"
+http.x_forwarded_for ne "203.0.113.7"
+http.x_forwarded_for contains "203.0.113.7"
+not http.x_forwarded_for contains "203.0.113.7"
+starts_with(http.x_forwarded_for, "203.0.113.7")
+not starts_with(http.x_forwarded_for, "203.0.113.7")
+ends_with(http.x_forwarded_for, "203.0.113.7")
+not ends_with(http.x_forwarded_for, "203.0.113.7")
+http.x_forwarded_for in {"CN" "HK"}
+not http.x_forwarded_for in {"CN" "HK"}
+http.x_forwarded_for matches "203.0.113.7"
+not http.x_forwarded_for matches "203.0.113.7"
+http.request.headers["x-api-key"] eq "值"
+http.request.headers["x-api-key"] ne "值"
+http.request.headers["x-api-key"] contains "值"
+not http.request.headers["x-api-key"] contains "值"
+starts_with(http.request.headers["x-api-key"], "值")
+not starts_with(http.request.headers["x-api-key"], "值")
+ends_with(http.request.headers["x-api-key"], "值")
+not ends_with(http.request.headers["x-api-key"], "值")
+http.request.headers["x-api-key"] in {"CN" "HK"}
+not http.request.headers["x-api-key"] in {"CN" "HK"}
+http.request.headers["x-api-key"] matches "值"
+not http.request.headers["x-api-key"] matches "值"
+ip.src eq 203.0.113.0/24
+ip.src ne 203.0.113.0/24
+ip.src in {192.0.2.1 2001:db8::/32}
+not ip.src in {192.0.2.1 2001:db8::/32}
+ip.src in $office
+not ip.src in $office
+ip.geoip.country eq "CN"
+ip.geoip.country ne "CN"
+ip.geoip.country contains "CN"
+not ip.geoip.country contains "CN"
+starts_with(ip.geoip.country, "CN")
+not starts_with(ip.geoip.country, "CN")
+ends_with(ip.geoip.country, "CN")
+not ends_with(ip.geoip.country, "CN")
+ip.geoip.country in {"CN" "HK"}
+not ip.geoip.country in {"CN" "HK"}
+ip.geoip.country matches "CN"
+not ip.geoip.country matches "CN"
+ip.geoip.continent eq "AS"
+ip.geoip.continent ne "AS"
+ip.geoip.continent contains "AS"
+not ip.geoip.continent contains "AS"
+starts_with(ip.geoip.continent, "AS")
+not starts_with(ip.geoip.continent, "AS")
+ends_with(ip.geoip.continent, "AS")
+not ends_with(ip.geoip.continent, "AS")
+ip.geoip.continent in {"CN" "HK"}
+not ip.geoip.continent in {"CN" "HK"}
+ip.geoip.continent matches "AS"
+not ip.geoip.continent matches "AS"
+ip.geoip.asnum eq 42
+ip.geoip.asnum ne 42
+ip.geoip.asnum gt 42
+ip.geoip.asnum ge 42
+ip.geoip.asnum lt 42
+ip.geoip.asnum le 42
+ip.geoip.asnum in {4134 9808}
+not ip.geoip.asnum in {4134 9808}
+ip.geoip.as_org eq "Google LLC"
+ip.geoip.as_org ne "Google LLC"
+ip.geoip.as_org contains "Google LLC"
+not ip.geoip.as_org contains "Google LLC"
+starts_with(ip.geoip.as_org, "Google LLC")
+not starts_with(ip.geoip.as_org, "Google LLC")
+ends_with(ip.geoip.as_org, "Google LLC")
+not ends_with(ip.geoip.as_org, "Google LLC")
+ip.geoip.as_org in {"CN" "HK"}
+not ip.geoip.as_org in {"CN" "HK"}
+ip.geoip.as_org matches "Google LLC"
+not ip.geoip.as_org matches "Google LLC"
+fcf.threat_score eq 42
+fcf.threat_score ne 42
+fcf.threat_score gt 42
+fcf.threat_score ge 42
+fcf.threat_score lt 42
+fcf.threat_score le 42
+fcf.threat_score in {4134 9808}
+not fcf.threat_score in {4134 9808}
+fcf.bot_score eq 42
+fcf.bot_score ne 42
+fcf.bot_score gt 42
+fcf.bot_score ge 42
+fcf.bot_score lt 42
+fcf.bot_score le 42
+fcf.bot_score in {4134 9808}
+not fcf.bot_score in {4134 9808}
+fcf.ja4 eq "t13d1516h2_8daaf6152771_e5627efa2ab1"
+fcf.ja4 ne "t13d1516h2_8daaf6152771_e5627efa2ab1"
+fcf.ja4 contains "t13d1516h2_8daaf6152771_e5627efa2ab1"
+not fcf.ja4 contains "t13d1516h2_8daaf6152771_e5627efa2ab1"
+starts_with(fcf.ja4, "t13d1516h2_8daaf6152771_e5627efa2ab1")
+not starts_with(fcf.ja4, "t13d1516h2_8daaf6152771_e5627efa2ab1")
+ends_with(fcf.ja4, "t13d1516h2_8daaf6152771_e5627efa2ab1")
+not ends_with(fcf.ja4, "t13d1516h2_8daaf6152771_e5627efa2ab1")
+fcf.ja4 in {"CN" "HK"}
+not fcf.ja4 in {"CN" "HK"}
+fcf.ja4 matches "t13d1516h2_8daaf6152771_e5627efa2ab1"
+not fcf.ja4 matches "t13d1516h2_8daaf6152771_e5627efa2ab1"
+fcf.bot.ai_crawler
+not fcf.bot.ai_crawler
+fcf.bot.ai_crawler.purpose eq "training"
+fcf.bot.ai_crawler.purpose ne "training"
+fcf.bot.ai_crawler.purpose contains "training"
+not fcf.bot.ai_crawler.purpose contains "training"
+starts_with(fcf.bot.ai_crawler.purpose, "training")
+not starts_with(fcf.bot.ai_crawler.purpose, "training")
+ends_with(fcf.bot.ai_crawler.purpose, "training")
+not ends_with(fcf.bot.ai_crawler.purpose, "training")
+fcf.bot.ai_crawler.purpose in {"CN" "HK"}
+not fcf.bot.ai_crawler.purpose in {"CN" "HK"}
+fcf.bot.ai_crawler.purpose matches "training"
+not fcf.bot.ai_crawler.purpose matches "training"
+cf.waf.credential_check.password_leaked
+not cf.waf.credential_check.password_leaked
+cf.api_gateway.request_violates_schema
+not cf.api_gateway.request_violates_schema
+cf.api_gateway.fallthrough_detected
+not cf.api_gateway.fallthrough_detected
+ssl
+not ssl
+fcf.client_cert_verified
+not fcf.client_cert_verified
+fcf.signed_url.valid
+not fcf.signed_url.valid
+fcf.signed_url.expired
+not fcf.signed_url.expired
+lower(http.request.uri.path) eq "/Admin"
+not starts_with(lower(http.request.uri.path), "/Admin")
+lower(http.request.uri.path) matches "/Admin"
+not lower(http.request.uri.path) in {"/a" "/b c"}
+upper(http.request.uri.path) eq "/Admin"
+not starts_with(upper(http.request.uri.path), "/Admin")
+upper(http.request.uri.path) matches "/Admin"
+not upper(http.request.uri.path) in {"/a" "/b c"}
+url_decode(http.request.uri.path) eq "/Admin"
+not starts_with(url_decode(http.request.uri.path), "/Admin")
+url_decode(http.request.uri.path) matches "/Admin"
+not url_decode(http.request.uri.path) in {"/a" "/b c"}
+(http.user_agent contains "say \"hi\" \\ bye" and ssl) or not ip.src in $office
