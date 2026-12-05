@@ -120,6 +120,9 @@ jobs:
           SESSION=$(curl -fsS -X POST -H "Content-Type: application/json" http://127.0.0.1:8787/client/v4/auth/setup \
             -d "{\"token\":\"$UI_TOKEN\",\"email\":\"owner@example.com\",\"password\":\"a long ui check password\"}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["result"]["token"])')
           ZONE=$(api POST /zones '{"name":"example.com"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["result"]["id"])')
+          # the screenshots drive headless Chromium through the edge: like a site that tests itself with a
+          # headless browser, this zone turns bot fight mode off (its default asks headless browsers)
+          api PATCH /zones/$ZONE/bot_management '{"fight_mode":false}' | grep -q '"bot_fight_mode":"off"' || { echo "bot fight mode not turned off"; exit 1; }
           api POST /zones/$ZONE/dns_records '{"type":"A","name":"example.com","content":"127.0.0.1","proxied":true}' >/dev/null
           api POST /zones/$ZONE/dns_records '{"type":"A","name":"down.example.com","content":"192.0.2.1","proxied":true}' >/dev/null
           mkdir -p edge-pages
