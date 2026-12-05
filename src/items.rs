@@ -262,6 +262,10 @@ pub struct Settings {
     /// The vulnerability patches (crate::vulnpatch) for this zone:
     /// `default` follows the account's setting, `off` opts the zone out.
     pub vuln_patches: String,
+    /// Bot fight mode (crate::edge::botfight): a JS challenge for requests
+    /// that look automated, without a rule: `off`, `low` (clients that
+    /// pretend to be a browser), `medium` (and scripts' GETs), `high`.
+    pub bot_fight_mode: String,
 }
 
 impl Default for Settings {
@@ -321,6 +325,7 @@ impl Default for Settings {
             is_robots_txt_managed: false,
             web_analytics: "off".into(),
             vuln_patches: "default".into(),
+            bot_fight_mode: "low".into(),
         }
     }
 }
@@ -332,6 +337,7 @@ impl Settings {
         one_of("waf_sensitivity", &self.waf_sensitivity, &crate::edge::wafscore::SENSITIVITIES)?;
         crate::edge::wafscore::validate(&self.waf_exceptions)?;
         one_of("security_level", &self.security_level, &["off", "essentially_off", "low", "medium", "high", "under_attack"])?;
+        one_of("bot_fight_mode", &self.bot_fight_mode, &crate::edge::botfight::MODES)?;
         one_of("auto_firewall_action", &self.auto_firewall_action, &["block", "managed_challenge", "js_challenge"])?;
         one_of("mtls", &self.mtls, &["off", crate::edge::mtls::ON])?;
         one_of("api_shield_schema_action", &self.api_shield_schema_action, &crate::edge::apishield::ACTIONS)?;

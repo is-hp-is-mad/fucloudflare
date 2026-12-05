@@ -355,25 +355,34 @@ pub fn view(settings: &Settings) -> Value {
         "ai_bots_protection": settings.ai_bots_protection,
         "is_robots_txt_managed": settings.is_robots_txt_managed,
         "ai_bots_scope": settings.ai_bots_scope,
+        // Cloudflare's Bot Fight Mode is fucf's bot_fight_mode (crate::edge::botfight)
+        "fight_mode": settings.bot_fight_mode != "off",
+        "bot_fight_mode": settings.bot_fight_mode,
     })
 }
 
 /// The settings a `PUT` / `PATCH` body changes, as zone settings, for
 /// crate::store::Store::update_settings_async (which checks the values).
-/// Fields left out keep their value. Another field of Cloudflare's bot
-/// management (`fight_mode`, `enable_js`, ...) is refused unless it is
-/// `null`: fucf has none of them, and silently taking `fight_mode: true`
-/// would leave the zone believing it is on.
-pub fn patch(body: &Value) -> Result<Vec<(String, Value)>, StoreError> {
+/// Fields left out keep their value. `fight_mode` turns bot fight mode
+/// (crate::edge::botfight) on (at `low`, or the mode it had) or off;
+/// `bot_fight_mode` sets the mode itself. Another field of Cloudflare's bot
+/// management (`enable_js`, ...) is refused unless it is `null`: fucf has
+/// none of them, and silently taking one would leave the zone believing it is on.
+pub fn patch(body: &Value, current: &Settings) -> Result<Vec<(String, Value)>, StoreError> {
     let Some(fields) = body.as_object() else { return invalid("the body is a JSON object") };
     let mut changes = Vec::new();
     for (name, value) in fields {
         match name.as_str() {
             "ai_bots_protection" | "ai_bots_scope" if value.is_string() => changes.push((name.clone(), value.clone())),
             "is_robots_txt_managed" if value.is_boolean() => changes.push((name.clone(), value.clone())),
-            "ai_bots_protection" | "ai_bots_scope" | "is_robots_txt_managed" => return invalid(format!("{name}: wrong type")),
+            "bot_fight_mode" if value.is_string() => changes.push((name.clone(), value.clone())),
+            "fight_mode" if value.is_boolean() => {
+                let on = if current.bot_fight_mode == "off" { "low" } else { current.bot_fight_mode.as_str() };
+                changes.push(("bot_fight_mode".into(), json!(if value == &json!(true) { on } else { "off" })));
+            }
             _ if value.is_null() => {}
-            other => return invalid(format!("unsupported field '{other}' (supported: ai_bots_protection, is_robots_txt_managed, ai_bots_scope)")),
+            "ai_bots_protection" | "ai_bots_scope" | "is_robots_txt_managed" | "bot_fight_mode" | "fight_mode" => return invalid(format!("{name}: wrong type")),
+            other => return invalid(format!("unsupported field '{other}' (supported: ai_bots_protection, is_robots_txt_managed, ai_bots_scope, fight_mode, bot_fight_mode)")),
         }
     }
     Ok(changes)
@@ -707,22 +716,28 @@ mod tests {
 
     #[test]
     fn bot_management_bodies_change_only_what_they_name() {
-        assert_eq!(patch(&json!({})).unwrap(), vec![]);
-        let changes = patch(&json!({ "ai_bots_protection": "block", "is_robots_txt_managed": true, "fight_mode": null })).unwrap();
+        let d = Settings::default();
+        assert_eq!(patch(&json!({}), &d).unwrap(), vec![]);
+        let changes = patch(&json!({ "ai_bots_protection": "block", "is_robots_txt_managed": true, "fight_mode": null }), &d).unwrap();
         assert_eq!(changes, vec![("ai_bots_protection".to_string(), json!("block")), ("is_robots_txt_managed".to_string(), json!(true))]);
-        assert_eq!(patch(&json!({ "ai_bots_scope": "training" })).unwrap(), vec![("ai_bots_scope".to_string(), json!("training"))]);
+        assert_eq!(patch(&json!({ "ai_bots_scope": "training" }), &d).unwrap(), vec![("ai_bots_scope".to_string(), json!("training"))]);
         for bad in [
             json!([]),
             json!("block"),
             json!({ "ai_bots_protection": true }),
             json!({ "is_robots_txt_managed": "on" }),
             json!({ "ai_bots_scope": 1 }),
-            json!({ "fight_mode": true }),
+            json!({ "fight_mode": "on" }),
             json!({ "enable_js": false }),
         ] {
-            assert!(patch(&bad).is_err(), "{bad}");
+            assert!(patch(&bad, &d).is_err(), "{bad}");
         }
+        let off = Settings { bot_fight_mode: "off".into(), ..Settings::default() };
+        assert_eq!(patch(&json!({ "fight_mode": true }), &off).unwrap(), vec![("bot_fight_mode".to_string(), json!("low"))]);
+        let high = Settings { bot_fight_mode: "high".into(), ..Settings::default() };
+        assert_eq!(patch(&json!({ "fight_mode": true }), &high).unwrap(), vec![("bot_fight_mode".to_string(), json!("high"))]);
+        assert_eq!(patch(&json!({ "fight_mode": false }), &high).unwrap(), vec![("bot_fight_mode".to_string(), json!("off"))]);
         let view = view(&Settings::default());
-        assert_eq!(view, json!({ "ai_bots_protection": "disabled", "is_robots_txt_managed": false, "ai_bots_scope": "all" }));
+        assert_eq!(view, json!({ "ai_bots_protection": "disabled", "is_robots_txt_managed": false, "ai_bots_scope": "all", "fight_mode": true, "bot_fight_mode": "low" }));
     }
 }

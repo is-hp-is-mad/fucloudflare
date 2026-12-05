@@ -12,6 +12,7 @@ pub mod apishield;
 pub mod autofw;
 pub mod banset;
 pub mod ddos;
+pub mod botfight;
 pub mod botscore;
 pub mod challenge;
 pub mod credcheck;
@@ -32,6 +33,7 @@ pub mod openapi;
 pub mod pageshield;
 pub mod probe;
 pub mod proxy;
+pub mod quic_hello;
 pub mod quic_mux;
 pub mod reqlog;
 pub mod reserve;
@@ -2586,6 +2588,7 @@ impl Edge {
         info.bot_score = botscore::score(&botscore::Signals::of(&req, &info, verified_crawler));
         // fcf.bot.ai_crawler (crate::edge::aibots): by the User-Agent, never a search engine at home
         info.ai_crawler = aibots::detect(info.header("user-agent"), info.asn, verified_crawler);
+        info.verified_crawler = verified_crawler;
         *seen = Some(Seen {
             zone_id: zone.zone.id.clone(),
             http3: settings.http3,
@@ -2653,6 +2656,7 @@ impl Edge {
 
         // the fcf script goes into the site's pages where the zone can challenge at all
         let can_challenge = challenge::Level::of(&settings.security_level) != challenge::Level::Off
+            || botfight::MODES[1..].contains(&settings.bot_fight_mode.as_str())
             || zone.firewall.iter().any(|(r, _)| r.action == "js_challenge" || r.action == "managed_challenge");
         let wants_script = settings.challenge_script && can_challenge && parts.method == Method::GET && !zone.zone.paused;
         // the Web Analytics beacon goes into the zone's pages (crate::edge::webanalytics)

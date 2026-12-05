@@ -5330,7 +5330,8 @@ async fn get_bot_management(State(st): St, Path(zone_id): Path<String>) -> ApiRe
 
 /// Change the fields given (`PUT` and `PATCH` alike), all in one write or none.
 async fn set_bot_management(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
-    let changes = crate::edge::aibots::patch(&body::<Value>(&bytes)?)?;
+    let current = st.store.get_zone(&zone_id)?.settings;
+    let changes = crate::edge::aibots::patch(&body::<Value>(&bytes)?, &current)?;
     let zone = match changes.is_empty() {
         true => st.store.get_zone(&zone_id)?,
         false => st.store.update_settings_async(&zone_id, changes).await?,
@@ -6229,7 +6230,7 @@ pub(crate) mod tests {
 
         let (sc, b) = call(&mut app, "GET", &base, vec![]).await;
         assert_eq!(sc, StatusCode::OK);
-        assert_eq!(json_of(&b)["result"], json!({ "ai_bots_protection": "disabled", "is_robots_txt_managed": false, "ai_bots_scope": "all" }));
+        assert_eq!(json_of(&b)["result"], json!({ "ai_bots_protection": "disabled", "is_robots_txt_managed": false, "ai_bots_scope": "all", "fight_mode": true, "bot_fight_mode": "low" }));
         let (sc, b) = call(&mut app, "PUT", &base, br#"{"ai_bots_protection": "block", "is_robots_txt_managed": true, "fight_mode": null}"#.to_vec()).await;
         assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         assert_eq!(json_of(&b)["result"]["ai_bots_protection"], "block");
@@ -6246,7 +6247,8 @@ pub(crate) mod tests {
         for bad in [
             &br#"{"ai_bots_protection": "disabled", "ai_bots_scope": "search"}"#[..],
             br#"{"ai_bots_protection": "only_on_ad_pages"}"#,
-            br#"{"is_robots_txt_managed": false, "fight_mode": true}"#,
+            br#"{"is_robots_txt_managed": false, "fight_mode": "yes"}"#,
+            br#"{"bot_fight_mode": "max"}"#,
             br#"{"is_robots_txt_managed": "yes"}"#,
             br#"{"ai_bots_protection": null, "enable_js": false}"#,
             br#"[]"#,
@@ -6264,6 +6266,14 @@ pub(crate) mod tests {
         let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/zones/{z}/settings/is_robots_txt_managed"), br#"{"value": "off"}"#.to_vec()).await;
         assert_eq!(sc, StatusCode::OK);
         assert!(!now(&st, &z).2);
+
+        // Cloudflare's fight_mode is bot fight mode: off, back on at the mode it had
+        let mode = |st: &ApiState| st.store.get_zone(&z).unwrap().settings.bot_fight_mode;
+        for (body, expected) in [(r#"{"fight_mode": false}"#, "off"), (r#"{"fight_mode": true}"#, "low"), (r#"{"bot_fight_mode": "high"}"#, "high"), (r#"{"fight_mode": true}"#, "high")] {
+            let (sc, b) = call(&mut app, "PATCH", &base, body.as_bytes().to_vec()).await;
+            assert_eq!((sc, mode(&st)), (StatusCode::OK, expected.to_string()), "{body}");
+            assert_eq!(json_of(&b)["result"]["fight_mode"], json!(expected != "off"), "{body}");
+        }
 
         let (sc, b) = call(&mut app, "GET", &format!("{base}/ai_crawlers"), vec![]).await;
         assert_eq!(sc, StatusCode::OK);

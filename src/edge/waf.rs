@@ -712,6 +712,18 @@ impl Waf {
             }
         }
 
+        // 2b. bot fight mode (crate::edge::botfight): what looks automated
+        // gets a JS challenge, unless it already passed one
+        let mode = zone.zone.settings.bot_fight_mode.as_str();
+        let tcp_ja4 = Some(info.ja4.as_str()).filter(|j| j.starts_with('t'));
+        if let (Some(why), Some(_)) = (super::botfight::suspect(mode, info, tcp_ja4), info.ip) {
+            if !self.has_clearance(&zone.zone.id, info, false) {
+                let what = format!("Bot fight mode {mode}: {why} (bot score {})", info.bot_score);
+                self.log(zone, info, ray, "bot_fight", (why, &what), "js_challenge");
+                return Verdict::Challenge { click: false, once: None };
+            }
+        }
+
         // 3. rate limits
         if let Some(ip) = info.ip {
             for (rule, expr) in &zone.rate_limits {

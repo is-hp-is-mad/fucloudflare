@@ -1223,6 +1223,11 @@ async fn serves_http3() {
     assert_eq!((resp.version(), resp.status()), (hyper::Version::HTTP_3, StatusCode::OK));
     assert!(body.contains("origin=main GET /h3/page?x=1 host=example.com") && body.contains("proto=https"), "{body}");
     assert_eq!(resp.headers()["server"], "fucf");
+    // the ClientHello was read off the Initial packets: a QUIC JA4 and the group taken (crate::edge::quic_hello)
+    let (_, trace) = call("GET", "/cdn-cgi/fucf-trace", "").await;
+    let field = |name: &str| trace.lines().find_map(|l| l.strip_prefix(&format!("{name}="))).unwrap_or("").to_string();
+    assert!(field("ja4").starts_with("q13d") && field("ja4").contains("h3_"), "{trace}");
+    assert!(field("kex").starts_with("X25519") || field("kex").starts_with("secp"), "{trace}");
 
     // request bodies, the cache and the WAF all work over HTTP/3
     let (_, body) = call("POST", "/h3/submit", "payload-over-quic").await;
@@ -1682,6 +1687,37 @@ async fn the_human_check_lets_a_person_through_and_keeps_automation_out() {
     challenged("/login", format!("Cookie: {managed}; {once}\r\n")).await;
     let r = send(env, "GET", "example.com", "/login", &format!("User-Agent: curl/8\r\nCookie: {once}\r\n"), "").await;
     assert_eq!(r.status, 403);
+}
+
+#[tokio::test]
+async fn bot_fight_mode_asks_what_looks_automated_without_a_rule() {
+    let env = setup().await;
+    let set = |value: &str| env.store.update_setting(&env.zone, "bot_fight_mode", json!(value)).unwrap();
+    let chrome = "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n";
+    let browser = format!("{chrome}Accept: text/html\r\nAccept-Language: zh-CN\r\nAccept-Encoding: gzip\r\n");
+    let copied = format!("{chrome}Accept: */*\r\n");
+    // low, the default: a client with a browser's User-Agent but none of a browser's headers
+    assert_eq!(env.store.snapshot().edge_zone("example.com").unwrap().zone.settings.bot_fight_mode, "low");
+    let r = send(&env, "GET", "example.com", "/bf", &copied, "").await;
+    assert!(r.status == 403 && r.body.contains("\"c\":false"), "a JS challenge: {} {}", r.status, r.body);
+    assert!(env.edge.waf.events(&env.zone, 10).iter().any(|e| e.source == "bot_fight" && e.action == "js_challenge"));
+    assert_eq!(send(&env, "GET", "example.com", "/bf", &browser, "").await.status, 200);
+    assert_eq!(send(&env, "GET", "example.com", "/bf", "User-Agent: curl/8.5.0\r\nAccept: */*\r\n", "").await.status, 200, "honest clients at low");
+    // a JS pass lets it on
+    let cleared = format!("{copied}Cookie: {}={}\r\n", waf::CLEARANCE_COOKIE, env.edge.waf.clearance_for(&env.zone, "127.0.0.1".parse().unwrap(), chrome.trim_start_matches("User-Agent: ").trim_end(), false));
+    assert_eq!(send(&env, "GET", "example.com", "/bf", &cleared, "").await.status, 200);
+    // medium: scripts' GETs too, not their POSTs; the edge's own paths never
+    set("medium");
+    assert_eq!(send(&env, "GET", "example.com", "/bf", "User-Agent: curl/8.5.0\r\nAccept: */*\r\n", "").await.status, 403);
+    assert_eq!(send(&env, "POST", "example.com", "/hook", "User-Agent: curl/8.5.0\r\n", "x").await.status, 200);
+    assert_eq!(send(&env, "GET", "example.com", "/cdn-cgi/fucf-trace", "User-Agent: curl/8.5.0\r\n", "").await.status, 200);
+    // a skip rule lets an API through
+    let skip = json!({ "expression": "http.request.uri.path eq \"/bf\"", "action": "skip" });
+    env.store.save_item::<FirewallRule>(&env.zone, None, skip, true).unwrap();
+    assert_eq!(send(&env, "GET", "example.com", "/bf", "User-Agent: curl/8.5.0\r\n", "").await.status, 200);
+    set("off");
+    assert_eq!(send(&env, "GET", "example.com", "/other", &copied, "").await.status, 200);
+    assert!(env.store.update_setting(&env.zone, "bot_fight_mode", json!("max")).is_err());
 }
 
 #[tokio::test]
@@ -3072,7 +3108,8 @@ async fn every_answered_request_lands_in_the_request_log() {
     let env = setup().await;
     let all = || reqlog::Filter { zone_id: env.zone.clone(), ..Default::default() };
     let ua = format!("Mozilla/5.0 {}", "中".repeat(100));
-    let r = send(&env, "POST", "www.example.com", "/submit/form?token=test-token", &format!("User-Agent: {ua}\r\n"), "a=1").await;
+    // with a browser's headers, or bot fight mode (crate::edge::botfight) would ask it first
+    let r = send(&env, "POST", "www.example.com", "/submit/form?token=test-token", &format!("User-Agent: {ua}\r\nAccept-Language: zh\r\nAccept-Encoding: gzip\r\n"), "a=1").await;
     assert_eq!(r.status, 200, "{}", r.body);
     let page = env.edge.reqlog.query(None, 10, &all());
     assert_eq!(page.entries.len(), 1);
@@ -4014,7 +4051,8 @@ const GPTBOT: &str = "User-Agent: Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Ge
 #[tokio::test]
 async fn ai_crawlers_are_refused_when_the_zone_blocks_them_and_search_engines_never_are() {
     let env = setup().await;
-    let ua = |s: &str| format!("User-Agent: {s}\r\n");
+    // with the headers browsers send, so that bot fight mode (crate::edge::botfight) leaves the visitors alone
+    let ua = |s: &str| format!("User-Agent: {s}\r\nAccept-Language: en\r\nAccept-Encoding: gzip\r\n");
     assert_eq!(send(&env, "GET", "example.com", "/page", GPTBOT, "").await.status, 200, "off by default");
     env.store.update_setting(&env.zone, "ai_bots_protection", json!("block")).unwrap();
 

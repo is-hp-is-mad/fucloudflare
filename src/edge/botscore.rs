@@ -20,7 +20,9 @@
 //! fingerprint       TCP TLS whose ClientHello gave no JA4                  -25
 //!                   JA4 of a modern client: TLS 1.3, a server name, ALPN   +10
 //!                   any other JA4 (TLS 1.2 or older, no SNI, no ALPN)      -10
-//!                   no TLS, HTTP/3, the HTTP/3 front (no JA4 to expect)      0
+//!                   HTTP/3: the same, by the JA4 read off the QUIC Initial
+//!                   (crate::edge::quic_hello); none there, or no TLS, or
+//!                   the HTTP/3 front (no JA4 to expect)                      0
 //! reputation        threat score 0 (crate::edge::reputation)                +5
 //!                   threat score n > 0                                  -n / 3
 //! http_version      HTTP/2 or HTTP/3                                       +10
@@ -114,16 +116,18 @@ pub fn score(s: &Signals) -> i64 {
 /// not come whole and at once, which is how hand-rolled clients and slow
 /// scanners send it.
 fn fingerprint(ja4: &str, expected: bool) -> i64 {
-    if !expected {
-        return 0;
-    }
     if ja4.is_empty() {
-        return -25;
+        // over HTTP/3 one is read off the Initial packets when it can be
+        // (crate::edge::quic_hello); missing there, it counts for nothing
+        return if expected { -25 } else { 0 };
     }
-    // t13d1516h2_...: protocol, TLS version, SNI (d) or not (i), two
-    // counts, then the first and last character of the first ALPN ("00": none)
+    // t13d1516h2_...: protocol (t: TCP, q: QUIC), TLS version, SNI (d) or not
+    // (i), two counts, then the first and last character of the first ALPN ("00": none)
     let head = ja4.as_bytes();
-    let modern = head.len() >= 10 && head[..10].iter().all(u8::is_ascii_alphanumeric) && head.starts_with(b"t13d") && &head[8..10] != b"00";
+    let modern = head.len() >= 10
+        && head[..10].iter().all(u8::is_ascii_alphanumeric)
+        && (head.starts_with(b"t13d") || head.starts_with(b"q13d"))
+        && &head[8..10] != b"00";
     if modern { 10 } else { -10 }
 }
 
@@ -141,6 +145,11 @@ fn http_version(version: Version, ssl: bool) -> i64 {
         Version::HTTP_11 => if ssl { -5 } else { 0 },
         _ => -20,
     }
+}
+
+/// Does a lowercased User-Agent name a tool, library or crawler?
+pub fn names_a_tool(lower: &str) -> bool {
+    TOOLS.iter().any(|word| lower.contains(word))
 }
 
 /// Every browser sends a User-Agent starting "Mozilla/"; tools usually name
@@ -275,12 +284,14 @@ mod tests {
 
     #[test]
     fn a_fingerprint_counts_only_where_one_is_taken_and_tells_modern_clients_from_old() {
-        assert_eq!(fingerprint("", false), 0, "plain HTTP and HTTP/3 have none");
-        assert_eq!(fingerprint(CHROME_JA4, false), 0);
+        assert_eq!(fingerprint("", false), 0, "plain HTTP, the HTTP/3 front, or HTTP/3 whose Initial was not read");
+        // over HTTP/3 the fingerprint read off the Initial counts the same way
+        assert_eq!(fingerprint("q13d0312h3_55b375c5d22e_06cda9e17597", false), 10);
+        assert_eq!(fingerprint("q13d031200_55b375c5d22e_06cda9e17597", false), -10);
         assert_eq!(fingerprint("", true), -25);
         assert_eq!(fingerprint(CHROME_JA4, true), 10);
         assert_eq!(fingerprint("t13d1516h2", true), 10, "the head alone is enough");
-        for odd in ["t12d1516h2_x_y", "t13i1516h2_x_y", "t13d151600_x_y", "t13d15", "q13d1516h2_x_y"] {
+        for odd in ["t12d1516h2_x_y", "t13i1516h2_x_y", "t13d151600_x_y", "t13d15", "q12d1516h3_x_y"] {
             assert_eq!(fingerprint(odd, true), -10, "{odd}");
         }
         // something that is not ASCII at all does not trip the slicing

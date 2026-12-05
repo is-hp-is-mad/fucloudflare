@@ -57,6 +57,8 @@ pub struct ReqInfo {
     /// The AI crawler the User-Agent names, never a verified search engine
     /// (see crate::edge::aibots); `None` for everything else.
     pub ai_crawler: Option<&'static crate::edge::aibots::AiCrawler>,
+    /// A search engine crawler from its own network (crate::edge::reputation).
+    pub verified_crawler: bool,
 }
 
 impl ReqInfo {

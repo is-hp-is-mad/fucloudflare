@@ -19,8 +19,11 @@
 //! 3. `POST /cdn-cgi/challenge-platform/verify` checks the ticket and the
 //!    work, adds the request headers' story (client hints a Chromium browser
 //!    sends, `Accept-Language`) and scores it all. A clean browser passes at
-//!    once; a doubtful one is asked to click; an automated one fails. Passing
-//!    sets the clearance cookie (HttpOnly, for this zone and address).
+//!    once; a doubtful one is asked to click; an automated one fails. What
+//!    real browsers show too (a virtual machine without a GPU, a remote
+//!    desktop, privacy settings, DevTools open) only ever asks for a click:
+//!    failing takes a sign of a driven or disguised browser. Passing sets the
+//!    clearance cookie (HttpOnly, for this zone and address).
 
 use super::waf::{Waf, CLEARANCE_COOKIE};
 use super::{bi, escape, full, Body, EdgeError, Lang, LANG_SCRIPT, PAGE_CSS, PAGE_MARK};
@@ -506,19 +509,21 @@ pub fn assess(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool) -> 
 }
 
 /// The TLS fingerprint (JA4) of the connection a request came on, when this
-/// node made it: none behind a front, over HTTP/3, or without TLS.
+/// node made it: none behind a front or without TLS. Over HTTP/3 there is
+/// one (crate::edge::quic_hello), but browsers offer other ciphers over QUIC
+/// than the families below know, so it is left out of these checks.
 pub(super) fn ja4_of(ext: &hyper::http::Extensions) -> Option<String> {
     if ext.get::<super::front::ViaFront>().is_some() {
         return None;
     }
-    ext.get::<super::TlsInfo>().map(|t| t.ja4.clone()).filter(|j| !j.is_empty())
+    ext.get::<super::TlsInfo>().map(|t| t.ja4.clone()).filter(|j| j.starts_with('t'))
 }
 
 /// The browser family a JA4's cipher hash belongs to (the cipher suites a
 /// browser offers have stayed the same for years; extensions are shuffled,
 /// so only this part is compared): `v8` for Chromium-based browsers, `sm`
 /// for Firefox, `jsc` for Safari and everything on iOS.
-fn tls_family(ja4: &str) -> Option<&'static str> {
+pub(super) fn tls_family(ja4: &str) -> Option<&'static str> {
     match ja4.split('_').nth(1)? {
         "8daaf6152771" => Some("v8"),
         "5b57614c22b0" => Some("sm"),
@@ -528,7 +533,7 @@ fn tls_family(ja4: &str) -> Option<&'static str> {
 }
 
 /// The JavaScript engine a User-Agent claims: `v8`, `sm` (Firefox) or `jsc` (Safari, and everything on iOS).
-fn claimed_engine(ua: &str) -> Option<&'static str> {
+pub(super) fn claimed_engine(ua: &str) -> Option<&'static str> {
     if ua.contains("iPhone") || ua.contains("iPad") || ua.contains("iPod") {
         return Some("jsc");
     }
@@ -613,97 +618,120 @@ pub fn assess_at(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, 
         }
     }
 
-    let mut score = 0u32;
-    let mut doubt = |points: u32, reason: &'static str| {
-        score += points;
+    // Two kinds of doubt. A sign of automation (`doubt`) is what a browser a person drives does not
+    // show: a patched or driven browser, a page that says one browser and a TLS client, engine or
+    // worker that says another. A quirk (`quirk`) is what real browsers show too, in a virtual
+    // machine or behind a remote desktop (software WebGL, no GPU, no sound devices), with privacy
+    // settings (Firefox's resistFingerprinting: noisy canvas, coarse timers, UTC, two CPUs), with
+    // DevTools open, or with a click on a box that loaded under the pointer. Quirks may ask for a
+    // click but never fail a browser on their own: they add at most 2 to the signs of automation.
+    let (mut signs, mut quirks) = (0u32, 0u32);
+    let mut note = |points: u32, sign: bool, reason: &'static str| {
+        if sign {
+            signs += points;
+        } else {
+            quirks += points;
+        }
         why.push(reason);
     };
+    macro_rules! doubt {
+        ($p:expr, $r:expr) => {
+            note($p, true, $r)
+        };
+    }
+    macro_rules! quirk {
+        ($p:expr, $r:expr) => {
+            note($p, false, $r)
+        };
+    }
     let desktop_chromium = ua.contains("Chrome/") && !ua.contains("Mobile") && !ua.contains("Android");
     if desktop_chromium {
         if s["plug"].as_i64() == Some(0) {
-            doubt(2, "no_plugins");
+            quirk!(2, "no_plugins");
         }
         if s["chrome"] == false {
-            doubt(1, "no_window_chrome");
+            quirk!(1, "no_window_chrome");
         }
         // Chromium sends client hints on secure pages, and has navigator.userAgentData there
         if ssl && headers.get("sec-ch-ua").is_none() {
-            doubt(2, "no_client_hints");
+            doubt!(2, "no_client_hints");
         }
         if ssl && s["uad"].is_null() {
-            doubt(1, "no_user_agent_data");
+            doubt!(1, "no_user_agent_data");
         }
     }
     if s["langs"].as_i64() == Some(0) {
-        doubt(3, "no_languages");
+        doubt!(3, "no_languages");
     }
     if wk.is_object() && (wk["hc"] != s["hc"] || wk["plat"] != s["plat"] || wk["langs"] != s["langs"]) {
-        doubt(2, "worker_mismatch");
+        doubt!(2, "worker_mismatch");
     }
     // the TLS client behind the page: browsers always offer HTTP/2 or 1.1 by ALPN, and a browser's
     // cipher suites give its family away (a script with a browser's User-Agent keeps its own)
     if let Some(ja4) = ja4.filter(|_| ssl) {
         let claimed = claimed_engine(ua);
         if claimed.is_some() && ja4.split('_').next().is_some_and(|a| a.ends_with("00")) {
-            doubt(3, "tls_without_alpn");
+            doubt!(3, "tls_without_alpn");
         }
         match (claimed, tls_family(ja4)) {
-            (Some(c), Some(f)) if c != f => doubt(3, "tls_mismatch"),
-            (Some("v8") | Some("sm"), None) => doubt(1, "tls_unusual"),
+            (Some(c), Some(f)) if c != f => doubt!(3, "tls_mismatch"),
+            (Some("v8") | Some("sm"), None) => quirk!(1, "tls_unusual"),
             _ => {}
         }
     }
     let win = |i: usize| s["win"].get(i).and_then(Value::as_i64);
     if win(2) == Some(0) || win(3) == Some(0) {
-        doubt(3, "no_outer_window");
+        doubt!(3, "no_outer_window");
     }
     if s["scr"].get(0).and_then(Value::as_i64) == Some(0) {
-        doubt(3, "no_screen");
+        doubt!(3, "no_screen");
     }
-    if s["notif"] == "denied" && s["perm"] == "prompt" {
-        doubt(3, "permissions_contradict");
+    // headless Chromium's own contradiction (Firefox and Safari word their permissions otherwise)
+    if claimed_engine(ua) == Some("v8") && s["notif"] == "denied" && s["perm"] == "prompt" {
+        doubt!(3, "permissions_contradict");
     }
     if s["nat"].as_i64().unwrap_or(0) > 0 {
-        doubt(3, "patched_natives");
+        doubt!(3, "patched_natives");
     }
     if s["wdp"] == false {
-        doubt(3, "patched_webdriver");
+        doubt!(3, "patched_webdriver");
     }
     if s["own"].as_i64().unwrap_or(0) > 0 {
-        doubt(2, "navigator_own_properties");
+        doubt!(2, "navigator_own_properties");
     }
     let gl = s["gl"].as_str().unwrap_or_default().to_ascii_lowercase();
     if ["swiftshader", "llvmpipe", "softpipe", "mesa offscreen"].iter().any(|m| gl.contains(m)) {
-        doubt(2, "software_webgl");
+        quirk!(2, "software_webgl");
     }
     if s["cdp"] == true {
-        doubt(2, "debugger_attached");
+        quirk!(2, "debugger_attached");
     }
     if s["hc"].as_i64() == Some(0) {
-        doubt(1, "no_cpu_count");
+        quirk!(1, "no_cpu_count");
     }
     if s["tz"].as_str() == Some("") {
-        doubt(1, "no_time_zone");
+        quirk!(1, "no_time_zone");
     }
     if header("accept-language").is_empty() {
-        doubt(2, "no_accept_language");
+        doubt!(2, "no_accept_language");
     }
     if clicked && answer["c"]["pt"] == "mouse" && answer["ev"]["moves"].as_u64() == Some(0) {
-        doubt(2, "click_without_moving");
+        quirk!(2, "click_without_moving");
     }
     // how the button was pressed (a click from the keyboard or a screen reader has no press, and is not judged)
     if clicked && answer["c"]["pt"] == "mouse" {
         if answer["c"]["hold"].as_i64().is_some_and(|h| (0..8).contains(&h)) {
-            doubt(1, "instant_press");
+            quirk!(1, "instant_press");
         }
         if answer["c"]["ctr"] == true {
-            doubt(1, "center_click");
+            quirk!(1, "center_click");
         }
     }
     // the engine behind the page, from how it words errors and prints functions
-    if let (Some(claimed), Some(seen)) = (claimed_engine(ua), s["eng"].as_str()) {
+    // (an engine the page could not tell, "", is no evidence: browsers reword their errors)
+    if let (Some(claimed), Some(seen)) = (claimed_engine(ua), s["eng"].as_str().filter(|e| !e.is_empty())) {
         if claimed != seen {
-            doubt(4, "engine_mismatch");
+            doubt!(4, "engine_mismatch");
         }
     }
     if let Some(len) = s["evl"].as_i64() {
@@ -713,48 +741,50 @@ pub fn assess_at(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, 
             _ => None,
         };
         if expected.is_some_and(|e| e != len) {
-            doubt(2, "native_code_mismatch");
+            doubt!(2, "native_code_mismatch");
         }
     }
     if s["plat"].as_str().is_some_and(|p| !platform_fits(ua, p)) {
-        doubt(3, "platform_mismatch");
+        doubt!(3, "platform_mismatch");
     }
     let mobile = ua.contains("Mobile") || ua.contains("Android") || ua.contains("iPhone");
     if mobile && s["touch"].as_i64() == Some(0) {
-        doubt(2, "mobile_without_touch");
+        doubt!(2, "mobile_without_touch");
     }
     if s["cnv"] == false {
         // the same drawing twice, two different pictures: canvas noise of an anti-detect browser
-        doubt(2, "canvas_noise");
+        quirk!(2, "canvas_noise");
     }
     if !mobile && desktop_chromium && win(0).is_some() && win(0) == win(2) && win(1) == win(3) && win(1).unwrap_or(0) > 0 {
         // a desktop browser window has toolbars: outer taller than inner
-        doubt(1, "window_without_toolbars");
+        quirk!(1, "window_without_toolbars");
     }
     if desktop_chromium && ssl && headers.get("sec-fetch-site").is_none() && headers.get("sec-fetch-mode").is_none() {
-        doubt(2, "no_fetch_metadata");
+        doubt!(2, "no_fetch_metadata");
     }
     if s["dev"].as_i64() == Some(0) && desktop_chromium {
-        doubt(1, "no_media_devices");
+        quirk!(1, "no_media_devices");
     }
     if let (Some(n), Some(ms)) = (answer["n"].as_u64(), answer["ms"].as_u64()) {
         // a page's script does well under a few million hashes a second: faster work was done elsewhere
-        if n > 20_000 && ms * 8_000 < n {
-            doubt(3, "work_off_page");
+        // (with 100 ms to spare: Firefox's resistFingerprinting makes the page's clock that coarse)
+        if n > 20_000 && (ms + 100) * 8_000 < n {
+            doubt!(3, "work_off_page");
         }
     }
     if answer["ev"]["lin"] == true {
-        doubt(2, "linear_pointer");
+        doubt!(2, "linear_pointer");
     }
     let first_lang = header("accept-language").split([',', ';']).next().unwrap_or("").trim().to_ascii_lowercase();
     if let Some(l0) = s["l0"].as_str() {
         let l0 = l0.to_ascii_lowercase();
         if !first_lang.is_empty() && !l0.is_empty() && first_lang.split('-').next() != l0.split('-').next() {
-            doubt(1, "language_mismatch");
+            quirk!(1, "language_mismatch");
         }
     }
 
-    let outcome = if score >= level.fail_score() {
+    let score = signs + quirks;
+    let outcome = if signs + quirks.min(2) >= level.fail_score() {
         Outcome::Fail("automated")
     } else if score > level.click_above() && !clicked {
         Outcome::NeedClick
@@ -1041,7 +1071,7 @@ mod tests {
         assert_eq!(assess(&with("ifr", json!("Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131")), &h, true, false).0, Outcome::Fail("user_agent_spoofed"));
         assert_eq!(assess(&with("cnv", json!(false)), &h, true, false).2, vec!["canvas_noise"]);
         let mut fast = person();
-        fast["n"] = json!(400_000);
+        fast["n"] = json!(1_000_000);
         fast["ms"] = json!(3);
         assert_eq!(assess(&fast, &h, true, false).2, vec!["work_off_page"]);
         // the level decides how much doubt is too much
@@ -1069,6 +1099,68 @@ mod tests {
         assert!(!is_navigation(&old));
         let r = for_script(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, true, Level::Medium, "ray", None);
         assert_eq!((r.status(), r.headers().get("fcf-mitigated").unwrap().to_str().unwrap()), (StatusCode::FORBIDDEN, "challenge"));
+    }
+
+    #[test]
+    fn real_browsers_in_odd_places_pass_with_a_click_and_disguised_ones_still_fail() {
+        // Firefox on Linux in a virtual machine, seen through noVNC: no GPU (llvmpipe), DevTools
+        // open, resistFingerprinting on (noisy canvas, coarse clock, UTC, two CPUs), the box
+        // loaded under the pointer, and the press timed by that coarse clock
+        const FIREFOX: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0";
+        let mut h = HeaderMap::new();
+        h.insert(header::USER_AGENT, HeaderValue::from_static(FIREFOX));
+        h.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.5"));
+        h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        h.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+        let firefox_tls = Some("t13d1715h2_5b57614c22b0_5c2c66f702b0");
+        let vm = json!({
+            "m": "click", "n": 300_000, "ms": 0,
+            "s": {
+                "wd": false, "auto": [], "ua": FIREFOX, "uad": null, "langs": 1, "plug": 5, "hc": 2,
+                "scr": [1920, 1080, 1920, 1080, 24], "win": [1920, 960, 1920, 960], "tz": "UTC", "touch": 0,
+                "chrome": false, "own": 0, "wdp": true, "nat": 0, "gl": "Mesa / llvmpipe (LLVM 19.1.7, 256 bits)",
+                "cdp": true, "notif": "denied", "perm": "prompt", "eng": "sm", "evl": 37, "plat": "Linux x86_64",
+                "l0": "en-US", "cnv": false, "dev": 0,
+                "wk": { "ua": FIREFOX, "hc": 2, "plat": "Linux x86_64", "langs": 1, "wd": false }
+            },
+            "c": { "trusted": true, "dt": 1400, "detail": 1, "pt": "mouse", "hold": 0, "ctr": false },
+            "ev": { "moves": 0, "dist": 0, "first": 0, "keys": 0, "touch": 0, "scroll": 0, "age": 1500 }
+        });
+        for level in [Level::Low, Level::Medium, Level::High, Level::UnderAttack] {
+            let (outcome, score, why) = assess_at(&vm, &h, true, true, level, firefox_tls);
+            assert_eq!(outcome, Outcome::Pass, "{level:?}: {score} {why:?}");
+            assert!(score >= 7, "every quirk is still noted (and asks for a click): {why:?}");
+            let (outcome, _, _) = assess_at(&vm, &h, true, false, level, firefox_tls);
+            assert_eq!(outcome, Outcome::NeedClick, "{level:?}: without a click it is asked for one");
+        }
+        // and with an engine the page could not tell (a browser that rewords its errors)
+        let mut odd = vm.clone();
+        odd["s"]["eng"] = json!("");
+        assert_eq!(assess_at(&odd, &h, true, true, Level::UnderAttack, firefox_tls).0, Outcome::Pass);
+
+        // what is driven or disguised still fails, whatever the machine
+        let fails = |patch: &dyn Fn(&mut Value), level: Level| {
+            let mut a = vm.clone();
+            patch(&mut a);
+            assess_at(&a, &h, true, true, level, firefox_tls).0
+        };
+        assert_eq!(fails(&|a| a["s"]["wd"] = json!(true), Level::Low), Outcome::Fail("webdriver"), "geckodriver / Marionette");
+        assert_eq!(fails(&|a| a["s"]["eng"] = json!("v8"), Level::Medium), Outcome::Fail("automated"), "Chrome with a Firefox User-Agent");
+        assert_eq!(fails(&|a| a["s"]["nat"] = json!(2), Level::Medium), Outcome::Fail("automated"), "patched functions");
+        assert_eq!(fails(&|a| a["s"]["wk"]["plat"] = json!("Win32"), Level::High), Outcome::Fail("automated"), "a worker that tells another story");
+        assert_eq!(fails(&|a| a["c"]["trusted"] = json!(false), Level::Low), Outcome::Fail("untrusted_click"));
+        let mut not_firefox = h.clone();
+        not_firefox.insert(header::USER_AGENT, HeaderValue::from_static(FIREFOX));
+        assert_eq!(assess_at(&vm, &not_firefox, true, true, Level::Medium, Some("t13d1516h2_8daaf6152771_02713d6af862")).0, Outcome::Fail("automated"), "Chrome's TLS");
+        // headless Chrome in disguise on the same kind of machine: its own contradiction, no client hints
+        let mut ch = chrome_headers();
+        ch.remove("sec-ch-ua");
+        let mut stealth = person();
+        stealth["s"]["gl"] = json!("Google Inc. (Google) / ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)), SwiftShader driver)");
+        stealth["s"]["notif"] = json!("denied");
+        stealth["m"] = json!("click");
+        stealth["c"] = json!({ "trusted": true, "dt": 900, "detail": 1, "pt": "mouse", "hold": 0, "ctr": true });
+        assert_eq!(assess_at(&stealth, &ch, true, true, Level::Medium, None).0, Outcome::Fail("automated"));
     }
 
     #[test]
