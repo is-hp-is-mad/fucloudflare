@@ -242,6 +242,41 @@ fn set_expanded(headers: &mut HeaderMap, values: &std::collections::BTreeMap<Str
 }
 
 /// What a rule does to every answer: take some headers off, set others.
+/// The response headers a rule strips, carried on its response so that the
+/// edge strips them again after adding its own (`Server`, `fucf-ray`,
+/// `x-cache`, `fcf-cache-status`, `Alt-Svc`): a rule written to hide the
+/// server (Caddy's `header -Server -Alt-Svc`) must hide this one too.
+#[derive(Clone, Debug)]
+pub struct StripStamped(pub Vec<HeaderName>);
+
+fn mark_strip(rule: &LocalProxyRule, mut resp: Response<Body>) -> Response<Body> {
+    let names: Vec<HeaderName> = rule.strip_response_headers.iter().filter_map(|n| HeaderName::from_bytes(n.trim().as_bytes()).ok()).collect();
+    if !names.is_empty() {
+        resp.extensions_mut().insert(StripStamped(names));
+    }
+    resp
+}
+
+/// Strip again what the rule that answered asked to strip (see [`StripStamped`]).
+pub fn strip_stamped(resp: &mut Response<Body>) {
+    if let Some(StripStamped(names)) = resp.extensions_mut().remove::<StripStamped>() {
+        for name in names {
+            resp.headers_mut().remove(name);
+        }
+    }
+}
+
+/// The answer of a rule with `mask_upstream_errors` when no upstream could be
+/// reached: the same bare 404 as for an upstream's own error (Caddy's
+/// `handle_errors`), so a probe cannot tell a dead backend from a missing page.
+fn masked(rule: &LocalProxyRule, vars: &Vars) -> Response<Body> {
+    let mut out = Response::new(full(Bytes::from_static(b"not found")));
+    *out.status_mut() = StatusCode::NOT_FOUND;
+    out.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    finish(rule, vars, out.headers_mut());
+    out
+}
+
 fn finish(rule: &LocalProxyRule, vars: &Vars, headers: &mut HeaderMap) {
     for name in &rule.strip_response_headers {
         if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
@@ -309,7 +344,7 @@ pub async fn forward(
 ) -> Result<Response<Body>, EdgeError> {
     let mut user = None;
     let Some(log) = rule.access_log.as_deref().filter(|_| super::accesslog::enabled()) else {
-        return serve_rule(edge, rule, ip, ssl, host, req, &mut user).await;
+        return serve_rule(edge, rule, ip, ssl, host, req, &mut user).await.map(|r| mark_strip(rule, r));
     };
     let started = Instant::now();
     let text = |name: header::HeaderName| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
@@ -317,7 +352,7 @@ pub async fn forward(
     let method = req.method().as_str().to_string();
     let uri = req.uri().path_and_query().map_or("/".to_string(), |p| p.as_str().to_string());
     let proto = format!("{:?}", req.version());
-    let res = serve_rule(edge, rule, ip, ssl, host, req, &mut user).await;
+    let res = serve_rule(edge, rule, ip, ssl, host, req, &mut user).await.map(|r| mark_strip(rule, r));
     let (status, size) = match &res {
         Ok(r) => (
             r.status().as_u16(),
@@ -594,7 +629,14 @@ async fn serve_rule(
 
     let mut resp = match resp_opt {
         Some(r) => r,
-        None => return Err(last_err.unwrap_or_else(|| EdgeError::origin(502, super::ORIGIN_NOT_CONFIGURED, "no upstream available"))),
+        None => {
+            let err = last_err.unwrap_or_else(|| EdgeError::origin(502, super::ORIGIN_NOT_CONFIGURED, "no upstream available"));
+            if rule.mask_upstream_errors {
+                tracing::debug!(rule = %rule.name, status = err.status, detail = %err.detail, "upstream unreachable, masked");
+                return Ok(masked(rule, &vars));
+            }
+            return Err(err);
+        }
     };
 
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -616,11 +658,7 @@ async fn serve_rule(
     strip_hop_by_hop(&mut rparts.headers);
     finish(rule, &vars, &mut rparts.headers);
     if rule.mask_upstream_errors && rparts.status.as_u16() >= 400 {
-        let mut out = Response::new(full(Bytes::from_static(b"not found")));
-        *out.status_mut() = StatusCode::NOT_FOUND;
-        out.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
-        finish(rule, &vars, out.headers_mut());
-        return Ok(out);
+        return Ok(masked(rule, &vars));
     }
     Ok(Response::from_parts(rparts, streaming(rbody)))
 }
@@ -1198,6 +1236,76 @@ mod tests {
         assert_eq!(resp2.status(), StatusCode::OK);
         let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(String::from_utf8_lossy(&body2), "https-origin:/fb:https");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rule_strips_edge_stamped_headers_and_masks_dead_upstream() {
+        let dir = std::env::temp_dir().join(format!("fucf-proxy-strip-{}", uuid::Uuid::new_v4().simple()));
+        let store = Arc::new(Store::open(&dir.join("cfg.json"), vec![]).unwrap());
+        let cache = Arc::new(Cache::new(4 << 20));
+        let edge = Arc::new(Edge::new(store.clone(), cache, Arc::new(Waf::new()), vec![]).unwrap());
+        let _ = edge.node_name.set("us".into());
+
+        let up_addr = spawn_http_server(|_req| async move {
+            let mut r = Response::new(full(Bytes::from("hi")));
+            r.headers_mut().insert(header::SERVER, HeaderValue::from_static("upstream"));
+            r.headers_mut().insert("x-powered-by", HeaderValue::from_static("php"));
+            r
+        })
+        .await;
+        // a port nothing listens on
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+
+        let strip = json!(["Server", "Alt-Svc", "X-Powered-By", "fucf-ray", "x-cache", "fcf-cache-status"]);
+        store.save_proxy_rule(None, json!({
+            "name": "hidden", "hosts": ["hidden.example.com"], "path_prefix": "/",
+            "strip_response_headers": strip, "mask_upstream_errors": true,
+            "upstreams": [{"url": format!("http://{up_addr}")}], "priority": 1
+        })).unwrap();
+        store.save_proxy_rule(None, json!({
+            "name": "hidden-dead", "hosts": ["dead.example.com"], "path_prefix": "/",
+            "strip_response_headers": strip, "mask_upstream_errors": true,
+            "upstreams": [{"url": format!("http://{dead}")}], "priority": 1
+        })).unwrap();
+        store.save_proxy_rule(None, json!({
+            "name": "plain", "hosts": ["plain.example.com"], "path_prefix": "/",
+            "upstreams": [{"url": format!("http://{dead}")}], "priority": 1
+        })).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(crate::edge::serve_proxy_with_resolver(listener, edge.clone(), None, false));
+        let get = |host: &'static str| async move {
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.unwrap();
+            tokio::spawn(conn);
+            let mut r = Request::new(full(Bytes::new()));
+            *r.uri_mut() = "/x".parse().unwrap();
+            r.headers_mut().insert(header::HOST, HeaderValue::from_static(host));
+            let res = sender.send_request(r).await.unwrap();
+            let (parts, body) = res.into_parts();
+            (parts, String::from_utf8_lossy(&body.collect().await.unwrap().to_bytes()).to_string())
+        };
+
+        let (parts, body) = get("hidden.example.com").await;
+        assert_eq!((parts.status, body.as_str()), (StatusCode::OK, "hi"));
+        for name in ["server", "alt-svc", "x-powered-by", "fucf-ray", "x-cache", "fcf-cache-status"] {
+            assert!(parts.headers.get(name).is_none(), "{name} should be stripped");
+        }
+
+        // the upstream cannot be reached: the same bare 404, no fucf error page
+        let (parts, body) = get("dead.example.com").await;
+        assert_eq!((parts.status, body.as_str()), (StatusCode::NOT_FOUND, "not found"));
+        assert!(parts.headers.get("server").is_none());
+        assert!(parts.headers.get("fucf-ray").is_none());
+
+        // a rule that strips nothing keeps what the edge adds, and its error page
+        let (parts, _) = get("plain.example.com").await;
+        assert!(parts.status.as_u16() >= 500);
+        assert_eq!(parts.headers.get("server").unwrap(), "fucf");
+        assert!(parts.headers.get("fucf-ray").is_some());
 
         let _ = std::fs::remove_dir_all(dir);
     }

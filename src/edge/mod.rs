@@ -3269,6 +3269,7 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Requ
     if let Some(alt) = alt_svc {
         resp.headers_mut().insert(header::ALT_SVC, alt);
     }
+    proxy::strip_stamped(&mut resp);
     if extended_connect {
         resp = websocket::finish(resp);
     }

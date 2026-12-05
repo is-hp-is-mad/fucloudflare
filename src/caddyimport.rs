@@ -287,6 +287,9 @@ struct Mods {
     rewrite: Option<String>,
     strip_path: Option<String>,
     preserve_host: Option<bool>,
+    /// `handle_errors` answering with an error, or `reverse_proxy`'s
+    /// `handle_response` for 4xx/5xx doing so: `mask_upstream_errors`.
+    mask_errors: Option<bool>,
 }
 
 impl Mods {
@@ -309,6 +312,7 @@ impl Mods {
         take!(rewrite);
         take!(strip_path);
         take!(preserve_host);
+        take!(mask_errors);
         if !o.try_files.is_empty() {
             self.try_files = o.try_files.clone();
         }
@@ -939,12 +943,48 @@ fn modifier(ctx: &mut Ctx, d: &str, args: &[String], l: &Line) -> Option<Mods> {
             ctx.warn(line, "php_fastcgi: FastCGI is not supported; run PHP behind an HTTP server and reverse_proxy to it");
             return None;
         }
+        "handle_errors" => match l.block.as_deref().and_then(answer_status) {
+            Some(code) if code >= 400 => {
+                if code != 404 {
+                    ctx.warn(line, format!("handle_errors: answered with a bare 404 'not found' (not {code})"));
+                }
+                ctx.warn(line, "handle_errors: an upstream that cannot be reached, and an upstream's own 4xx/5xx, both get a bare 404 'not found' (mask_upstream_errors)");
+                m.mask_errors = Some(true);
+            }
+            _ => {
+                ctx.warn(line, "handle_errors: only an error answer (respond ... 4xx/5xx) has a counterpart: skipped");
+                return None;
+            }
+        },
         other => {
             ctx.warn(line, format!("'{other}' has no counterpart: skipped"));
             return None;
         }
     }
     Some(m)
+}
+
+/// The status a block answers with, when it is a `respond`/`error` (Caddy's
+/// way of hiding an error behind an answer of its own).
+fn answer_status(block: &[Line]) -> Option<u16> {
+    block.iter().find_map(|b| match b.args.first().map(String::as_str) {
+        Some("respond") => {
+            let a = &b.args[1..];
+            let code = a.iter().find(|t| t.len() == 3 && t.parse::<u16>().is_ok()).and_then(|t| t.parse().ok());
+            Some(code.unwrap_or(200))
+        }
+        Some("error") => Some(b.args.iter().skip(1).find_map(|t| t.parse::<u16>().ok()).unwrap_or(500)),
+        _ => None,
+    })
+}
+
+/// Whether a `status` matcher's codes (`4xx`, `5xx`, `404`...) are all errors.
+fn error_codes(codes: &[String]) -> bool {
+    !codes.is_empty()
+        && codes.iter().all(|c| match c.as_bytes() {
+            [d, b'x', b'x'] => matches!(d, b'4' | b'5'),
+            _ => c.parse::<u16>().is_ok_and(|n| n >= 400),
+        })
 }
 
 fn block_has(l: &Line, word: &str) -> bool {
@@ -1079,9 +1119,47 @@ fn handler(ctx: &mut Ctx, l: &Line, base: &Cond, mods: &Mods, named: &BTreeMap<S
             let mut h2c = false;
             let mut insecure = false;
             let mut tos: Vec<String> = args.to_vec();
+            // `@name status 4xx 5xx`, for `handle_response @name`
+            let mut status_matchers: BTreeMap<String, bool> = BTreeMap::new();
+            for b in l.block.iter().flatten() {
+                if let Some(name) = b.args.first().and_then(|a| a.strip_prefix('@')) {
+                    let errors = match (b.args.get(1).map(String::as_str), &b.block) {
+                        (Some("status"), None) => error_codes(&b.args[2..]),
+                        (None, Some(inner)) => {
+                            let mut lines = inner.iter().filter(|x| !x.args.is_empty());
+                            match (lines.next(), lines.next()) {
+                                (Some(x), None) if x.args[0] == "status" => error_codes(&x.args[1..]),
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    status_matchers.insert(name.to_string(), errors);
+                }
+            }
             for b in l.block.iter().flatten() {
                 let a = &b.args;
                 match a.first().map(String::as_str) {
+                    Some(n) if n.starts_with('@') => {
+                        if !status_matchers.get(&n[1..]).copied().unwrap_or(false) {
+                            ctx.warn(b.line, format!("reverse_proxy {n}: only a status matcher of error codes is supported"));
+                        }
+                    }
+                    Some("handle_response") => {
+                        let errors = a.get(1).and_then(|n| n.strip_prefix('@')).is_some_and(|n| status_matchers.get(n).copied().unwrap_or(false));
+                        match (errors, b.block.as_deref().and_then(answer_status)) {
+                            (true, Some(code)) if code >= 400 => {
+                                if code != 404 {
+                                    ctx.warn(b.line, format!("handle_response: answered with a bare 404 'not found' (not {code})"));
+                                }
+                                if b.block.iter().flatten().any(|x| x.args.first().is_some_and(|d| d == "header")) {
+                                    ctx.warn(b.line, "handle_response: headers set only on the error answer are not kept (set them for the whole site instead)");
+                                }
+                                m.mask_errors = Some(true);
+                            }
+                            _ => ctx.warn(b.line, "reverse_proxy handle_response: only answering an error status with an error of its own is supported (mask_upstream_errors)"),
+                        }
+                    }
                     Some("to") => tos.extend(a[1..].iter().cloned()),
                     Some("header_up") => {
                         let mut preserve = None;
@@ -1211,6 +1289,9 @@ fn emit(ctx: &mut Ctx, site: &Site, r: &Route, priority: i32) -> Option<Value> {
     v.insert("https_redirect".into(), json!(https_site && !hosts.is_empty()));
     match &r.action {
         Action::Proxy { upstreams } => {
+            if r.mods.mask_errors == Some(true) {
+                v.insert("mask_upstream_errors".into(), json!(true));
+            }
             v.insert("upstreams".into(), json!(upstreams));
             v.insert("preserve_host".into(), json!(r.mods.preserve_host.unwrap_or(true)));
         }
@@ -1278,6 +1359,59 @@ mod tests {
         let mut r: LocalProxyRule = serde_json::from_value(v.clone()).unwrap();
         r.validate().unwrap_or_else(|e| panic!("{v}: {e:?}"));
         r
+    }
+
+    #[test]
+    fn hidden_errors_become_masked_upstream_errors() {
+        let out = run(r#"
+{
+    admin off
+    auto_https off
+}
+:3443 {
+    bind 127.0.0.1
+    header -Server
+    header -Alt-Svc
+    header -Via
+    header -X-Powered-By
+    reverse_proxy 127.0.0.1:2443 {
+        flush_interval -1
+        @hidden_error status 4xx 5xx
+        handle_response @hidden_error {
+            header Cache-Control "private, no-store"
+            respond "not found" 404
+        }
+    }
+    handle_errors {
+        respond "not found" 404
+    }
+}
+"#);
+        assert_eq!(out.rules.len(), 1, "{:?}", out.warnings);
+        let r = valid(&out.rules[0]);
+        assert!(r.mask_upstream_errors);
+        for h in ["server", "alt-svc", "via", "x-powered-by"] {
+            assert!(r.strip_response_headers.iter().any(|x| x.eq_ignore_ascii_case(h)), "{h}: {:?}", r.strip_response_headers);
+        }
+        assert!(!out.warnings.iter().any(|w| w.contains("not supported")), "{:?}", out.warnings);
+
+        // a handle_response that does something else is not taken for hiding errors
+        let out = run(r#"
+:3443 {
+    reverse_proxy 127.0.0.1:2443 {
+        @ok status 2xx
+        handle_response @ok {
+            respond "fine" 200
+        }
+    }
+}
+"#);
+        assert!(!valid(&out.rules[0]).mask_upstream_errors);
+        assert!(out.warnings.iter().any(|w| w.contains("handle_response")), "{:?}", out.warnings);
+
+        // handle_errors alone hides errors too
+        let out = run(":8443 {\n reverse_proxy 127.0.0.1:10002\n handle_errors {\n respond \"\" 404\n }\n}\n");
+        assert!(valid(&out.rules[0]).mask_upstream_errors);
     }
 
     #[test]
