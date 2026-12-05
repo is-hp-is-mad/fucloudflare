@@ -2548,7 +2548,7 @@ async function viewUsers() {
 // ---------------------------------------------------------------- fleet ----
 const PHASE = { idle: "空闲", starting: "主节点刚启动，等副本报到", rolling: "滚动中", updating_primary: "协调节点自己更新中", paused: "已暂停，点继续后接着下一台", done: "已完成", rolling_back: "失败，回退中", reverting_primary: "失败，主节点回退中", failed: "已失败并回退" };
 const LIMIT = { ok: "正常", dns_limited: "二档分流/摘除", throttled: "限速中", limited: "已停止服务" };
-const AUTO_STATUS = { up_to_date: ["ok", "已是最新"], rolling: ["warn", "滚动更新中"], waiting_rollout: ["warn", "等上一轮结束"], waiting_signature: ["warn", "等签名"], paused: ["warn", "已暂停"], skipped: ["bad", "上次失败，已跳过"], error: ["bad", "出错"] };
+const AUTO_STATUS = { up_to_date: ["ok", "已是最新"], rolling: ["warn", "滚动更新中"], waiting_rollout: ["warn", "等上一轮结束"], waiting_signature: ["warn", "等签名"], paused: ["warn", "已暂停"], skipped: ["bad", "上次失败，已跳过"], newer_running: ["ok", "已有更新的版本，不回退"], error: ["bad", "出错"] };
 const ROUND = { rolling: ["warn", "进行中"], done: ["ok", "完成"], failed: ["bad", "失败并回退"], forgotten: ["", "已忘掉"] };
 const NEARBY = { AS: "OC → EU → NA", OC: "AS → NA → EU", EU: "AF → NA → AS", NA: "SA → EU → OC", SA: "NA → EU → AF", AF: "EU → AS → SA" };
 async function viewFleet() {
