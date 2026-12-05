@@ -4,6 +4,7 @@
 #
 #   switch.sh check      what would be imported, and whether this fucf can do it (changes nothing)
 #   switch.sh apply      back up, import, switch HAProxy to fucf, stop + disable Caddy, verify
+#   switch.sh try        create the rules for a moment and ask fucf directly (HAProxy, Caddy untouched)
 #   switch.sh rollback   undo the latest apply (or: bash /root/caddy-swap-<time>/rollback.sh)
 #
 # Settings (environment):
@@ -112,6 +113,29 @@ echo "caddy-import warnings:"; sed 's/^/  /' "$TMP/warn.txt"
 grep -E "^\s*server\s.*\s${CADDY_ADDR//./\\.}(\s|$)" "$HAP" >/dev/null || die "no HAProxy server line sends to $CADDY_ADDR"
 echo "HAProxy lines that would point to fucf ($HTTPS):"; grep -nE "\s${CADDY_ADDR//./\\.}(\s|$)" "$HAP" | sed 's/^/  /'
 [ "$CMD" = check ] && { echo "check only: nothing changed"; exit 0; }
+if [ "$CMD" = try ]; then
+    # the rules for a moment, asked straight at fucf (no certificate check), then gone again:
+    # HAProxy, Caddy and fucf.env stay as they are
+    PPARG=(); [ "$(envval FUCF_PROXY_PROTOCOL)" = true ] && PPARG=(--haproxy-protocol)
+    ids=()
+    for f in "$TMP"/rule-*.json; do
+        id=$(api POST /proxy/rules "$f" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["id"])') || continue
+        ids+=("$id")
+    done
+    echo "tried rule(s): ${ids[*]}"
+    sleep 3
+    api GET /proxy/rules | python3 -c 'import json,sys
+for r in json.load(sys.stdin)["result"]:
+    if r["name"].startswith("caddy-swap"):
+        print("  rule", r["name"], r["nodes"], r["hosts"], r["path_prefix"], r.get("strip_response_headers"), r.get("mask_upstream_errors"), r.get("enabled"))'
+    for v in --http1.1 --http2; do
+        echo "== fucf direct $v"
+        curl -sk $v -D - -o "$TMP/b" --max-time 10 "${PPARG[@]}" --resolve "$FIRST_HOST:${HTTPS##*:}:127.0.0.1" "https://$FIRST_HOST:${HTTPS##*:}$PROBE" | tr -d '\r'
+        head -c 200 "$TMP/b"; echo
+    done
+    for id in "${ids[@]}"; do api DELETE "/proxy/rules/$id" >/dev/null && echo "rule $id removed"; done
+    exit 0
+fi
 [ "$CMD" = apply ] || die "unknown command $CMD"
 
 # 3. backup + rollback script
