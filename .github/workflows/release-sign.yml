@@ -1,0 +1,67 @@
+name: release-sign
+
+# Sign a published release with the fleet's release key, so that the nodes
+# take it by themselves (rolling updates from GitHub, see docs/api.md).
+# The key is kept as the secret FUCF_RELEASE_SIGNING_KEY of the environment
+# release-signing: give that environment required reviewers, or limit it to
+# master, so that nothing else can use it. Without the secret nothing is
+# signed, and the nodes wait (the panel says so).
+#
+# Only a binary that the ci run of the release's commit built is signed:
+# the release asset must be that very file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release to sign (for example build-44a278207f07)"
+        required: true
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  sign:
+    runs-on: ubuntu-24.04
+    environment: release-signing
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+      - name: the release and the ci run that built it
+        run: |
+          case "$TAG" in ""|*[!A-Za-z0-9._+-]*) echo "not a release tag: $TAG"; exit 1;; esac
+          git fetch --tags --force origin
+          SHA=$(git rev-list -n1 "refs/tags/$TAG")
+          git merge-base --is-ancestor "$SHA" origin/master
+          RUN=$(gh run list --workflow ci.yml --commit "$SHA" --status success --json databaseId --jq '.[0].databaseId // empty')
+          [ -n "$RUN" ] || { echo "no successful ci run for $SHA: sign $TAG by hand (fucf release-sign)"; exit 1; }
+          gh run download "$RUN" -n fucf-linux-x86_64 -D built
+          (cd built && sha256sum -c fucf-linux-x86_64.sha256)
+          [ "$(cat built/COMMIT)" = "$SHA" ]
+          gh release download "$TAG" -p fucf-linux-x86_64 -D published
+          cmp built/fucf-linux-x86_64 published/fucf-linux-x86_64 || { echo "the binary of $TAG is not the one ci built: not signed"; exit 1; }
+      - name: sign
+        env:
+          FUCF_RELEASE_SIGNING_KEY: ${{ secrets.FUCF_RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$FUCF_RELEASE_SIGNING_KEY" ]; then
+            echo "::warning::FUCF_RELEASE_SIGNING_KEY is not set in the release-signing environment: $TAG is not signed, and the nodes will not take it by themselves"
+            exit 0
+          fi
+          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx fucf-linux-x86_64.sig; then
+            echo "$TAG is signed already"
+            exit 0
+          fi
+          sh scripts/sign-release.sh built/fucf-linux-x86_64 > fucf-linux-x86_64.sig
+          gh release upload "$TAG" fucf-linux-x86_64.sig

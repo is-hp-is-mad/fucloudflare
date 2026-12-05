@@ -1,0 +1,906 @@
+//! Rolling updates from GitHub releases: the fleet notices a new release of
+//! fucf on GitHub by itself and rolls it out (crate::release does the
+//! rolling: one node at a time, a trial and a soak on each, everyone back
+//! to what they ran when one node does not make it).
+//!
+//! One node, the coordinator (named in the settings; the node whose panel
+//! turned this on, unless another is chosen), looks at the repository's
+//! releases every so often. It takes the newest one of the chosen channel
+//! (`stable`: no pre-releases; `prerelease`; `pinned`: one tag and nothing
+//! else) when it has the three assets the release workflow makes:
+//!
+//! - `fucf-linux-x86_64`, the binary;
+//! - `fucf-linux-x86_64.sha256`, its digest;
+//! - `fucf-linux-x86_64.sig`, the digest signed with the fleet's release
+//!   key (`fucf release-sign`, Ed25519, with the time it was signed).
+//!
+//! The signature is what the nodes trust, not GitHub: they only know the
+//! public half of the key (`--release-key`), so whoever can only change
+//! the repository's releases (a token with write access, a workflow that
+//! went wrong) cannot make them run anything. A release without a valid
+//! signature waits, and says so. The binary is downloaded, its digest
+//! checked, and it is submitted to the roll-out as if it had been uploaded.
+//!
+//! A roll-out that fails is not tried again by itself: the release is
+//! skipped until the operator retries it. Nothing happens while the
+//! settings say `paused` (a roll-out under way stops before the next node).
+
+use crate::fleet::Fleet;
+use crate::release::{Plan, Releases};
+use crate::store::{Store, StoreError};
+use crate::sync::SyncMeta;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The binary the release workflow publishes, and what goes with it.
+pub const ASSET: &str = "fucf-linux-x86_64";
+const CHANNELS: [&str; 3] = ["stable", "prerelease", "pinned"];
+/// How often the coordinator looks whether it is its turn to check.
+const TICK: Duration = Duration::from_secs(30);
+/// The largest binary taken.
+const MAX_BINARY: usize = 200 << 20;
+/// Releases whose digest is looked up per check, to name what the nodes run.
+const TAG_LOOKUPS: usize = 3;
+const TAGS_KEPT: usize = 50;
+const SKIPPED_KEPT: usize = 20;
+
+/// The repository the build came from (`owner/name`).
+pub fn default_repo() -> String {
+    env!("CARGO_PKG_REPOSITORY").trim_end_matches('/').trim_start_matches("https://github.com/").to_string()
+}
+
+fn valid_repo(repo: &str) -> bool {
+    let part = |p: &str| !p.is_empty() && p.len() <= 100 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && p != "." && p != "..";
+    repo.split_once('/').is_some_and(|(owner, name)| part(owner) && part(name))
+}
+
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty() && tag.len() <= 100 && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+}
+
+/// The settings, part of the configuration (newest wins as a whole).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoUpdate {
+    pub enabled: bool,
+    /// The node that looks at GitHub and runs the roll-outs.
+    pub coordinator: String,
+    /// `stable`, `prerelease` or `pinned`.
+    pub channel: String,
+    /// The tag to stay on with `pinned`.
+    pub pin: String,
+    /// No new roll-out, and no further node in one under way.
+    pub paused: bool,
+    /// How often GitHub is looked at.
+    pub check_minutes: u32,
+    /// How long a node has to stay up and in sync on a release, after its
+    /// trial, before the next one goes (0: a third of the trial).
+    pub soak_seconds: u32,
+    /// The order the nodes go in (those not listed after them, by name);
+    /// full nodes always before accelerate nodes.
+    pub order: Vec<String>,
+    /// `owner/name`; empty: the repository the build came from.
+    pub repo: String,
+    pub modified_on: String,
+    #[serde(skip_serializing_if = "SyncMeta::is_unset")]
+    pub sync: SyncMeta,
+}
+
+impl Default for AutoUpdate {
+    fn default() -> Self {
+        AutoUpdate {
+            enabled: false,
+            coordinator: String::new(),
+            channel: "stable".into(),
+            pin: String::new(),
+            paused: false,
+            check_minutes: 15,
+            soak_seconds: 60,
+            order: Vec::new(),
+            repo: String::new(),
+            modified_on: String::new(),
+            sync: SyncMeta::default(),
+        }
+    }
+}
+
+impl AutoUpdate {
+    pub fn repo(&self) -> String {
+        if self.repo.is_empty() {
+            default_repo()
+        } else {
+            self.repo.clone()
+        }
+    }
+
+    pub fn is_coordinator(&self, node: &str) -> bool {
+        self.enabled && !node.is_empty() && self.coordinator.eq_ignore_ascii_case(node)
+    }
+
+    /// What the roll-outs keep to (only while this is on: without it they
+    /// go as they always did).
+    pub fn plan(&self) -> Plan {
+        if !self.enabled {
+            return Plan::default();
+        }
+        Plan { order: self.order.clone(), paused: self.paused, soak: (self.soak_seconds > 0).then(|| Duration::from_secs(self.soak_seconds as u64)) }
+    }
+
+    /// The settings with `patch` (the fields it has) applied; `me` becomes
+    /// the coordinator when it is turned on without one.
+    pub fn patched(&self, patch: &Value, me: &str) -> Result<AutoUpdate, String> {
+        let obj = patch.as_object().ok_or("the body must be a JSON object")?;
+        let mut next = self.clone();
+        let text = |key: &str, value: &Value| value.as_str().map(|s| s.trim().to_string()).ok_or(format!("{key} must be a string"));
+        for (key, value) in obj {
+            match key.as_str() {
+                "enabled" => next.enabled = value.as_bool().ok_or("enabled must be true or false")?,
+                "paused" => next.paused = value.as_bool().ok_or("paused must be true or false")?,
+                "coordinator" => {
+                    let name = text(key, value)?.to_ascii_lowercase();
+                    if !name.is_empty() && !crate::fleetkey::valid_node_name(&name) {
+                        return Err("coordinator must be a node name".into());
+                    }
+                    next.coordinator = name;
+                }
+                "channel" => {
+                    let channel = text(key, value)?;
+                    if !CHANNELS.contains(&channel.as_str()) {
+                        return Err("channel must be stable, prerelease or pinned".into());
+                    }
+                    next.channel = channel;
+                }
+                "pin" => {
+                    let tag = text(key, value)?;
+                    if !tag.is_empty() && !valid_tag(&tag) {
+                        return Err("pin must be a release tag".into());
+                    }
+                    next.pin = tag;
+                }
+                "check_minutes" => {
+                    next.check_minutes = value.as_u64().filter(|m| (5..=1440).contains(m)).ok_or("check_minutes must be 5 to 1440")? as u32;
+                }
+                "soak_seconds" => {
+                    next.soak_seconds = value.as_u64().filter(|s| *s <= 3600).ok_or("soak_seconds must be 0 to 3600")? as u32;
+                }
+                "order" => {
+                    let names = value.as_array().ok_or("order must be a list of node names")?;
+                    let mut order: Vec<String> = Vec::new();
+                    for n in names.iter().take(64) {
+                        let n = n.as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| crate::fleetkey::valid_node_name(s)).ok_or("order must be a list of node names")?;
+                        if !order.contains(&n) {
+                            order.push(n);
+                        }
+                    }
+                    next.order = order;
+                }
+                "repo" => {
+                    let repo = text(key, value)?;
+                    let repo = repo.trim_start_matches("https://github.com/").trim_end_matches('/').to_string();
+                    if !repo.is_empty() && !valid_repo(&repo) {
+                        return Err("repo must be owner/name".into());
+                    }
+                    next.repo = if repo == default_repo() { String::new() } else { repo };
+                }
+                "modified_on" | "repo_default" => {}
+                other => return Err(format!("unknown field '{other}'")),
+            }
+        }
+        if next.enabled && next.coordinator.is_empty() {
+            next.coordinator = me.to_ascii_lowercase();
+        }
+        if next.channel == "pinned" && next.pin.is_empty() {
+            return Err("the pinned channel needs a tag to pin (pin)".into());
+        }
+        Ok(next)
+    }
+
+    pub fn view(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "coordinator": self.coordinator,
+            "channel": self.channel,
+            "pin": self.pin,
+            "paused": self.paused,
+            "check_minutes": self.check_minutes,
+            "soak_seconds": self.soak_seconds,
+            "order": self.order,
+            "repo": self.repo(),
+            "repo_default": default_repo(),
+            "modified_on": if self.modified_on.is_empty() { Value::Null } else { self.modified_on.clone().into() },
+        })
+    }
+}
+
+// ------------------------------------------------------------- GitHub ----
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GhRelease {
+    pub tag_name: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub assets: Vec<GhAsset>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GhAsset {
+    pub name: String,
+    pub browser_download_url: String,
+}
+
+impl GhRelease {
+    fn asset(&self, name: &str) -> Option<&GhAsset> {
+        self.assets.iter().find(|a| a.name == name)
+    }
+}
+
+/// The release the settings call for (GitHub lists the newest first).
+pub fn pick<'a>(releases: &'a [GhRelease], settings: &AutoUpdate) -> Result<&'a GhRelease, String> {
+    let has_binary = |r: &&GhRelease| !r.draft && r.asset(ASSET).is_some();
+    match settings.channel.as_str() {
+        "pinned" => releases
+            .iter()
+            .filter(has_binary)
+            .find(|r| r.tag_name == settings.pin)
+            .ok_or_else(|| format!("the pinned release {} is not among the newest releases of {}, or has no {ASSET}", settings.pin, settings.repo())),
+        "prerelease" => releases.iter().find(has_binary).ok_or_else(|| format!("{} has no release with {ASSET}", settings.repo())),
+        _ => releases.iter().filter(has_binary).find(|r| !r.prerelease).ok_or_else(|| format!("{} has no release with {ASSET}", settings.repo())),
+    }
+}
+
+/// The digest in a `.sha256` file (`sha256sum` output).
+pub fn parse_digest(text: &str) -> Option<String> {
+    let digest = text.split_whitespace().next()?.to_ascii_lowercase();
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
+}
+
+/// The signature in a `.sig` file: the signature alone, or what `fucf
+/// release-sign` prints (its `signature=` line).
+pub fn parse_signature(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let line = lines.iter().find_map(|l| l.strip_prefix("signature=")).or_else(|| lines.first().copied().filter(|l| !l.contains('=') || l.starts_with("2.")))?;
+    let sig = line.trim();
+    (!sig.is_empty() && sig.len() <= 200 && sig.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-=".contains(&b))).then(|| sig.to_string())
+}
+
+/// An answer to one GET, redirects not followed.
+pub struct Reply {
+    pub status: u16,
+    pub location: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// One GET to GitHub. Behind a trait so that the tests can answer instead of GitHub.
+pub trait Http: Send + Sync {
+    fn get<'a>(&'a self, url: &'a str, max: usize, accept: &'a str) -> Pin<Box<dyn Future<Output = Result<Reply, String>> + Send + 'a>>;
+}
+
+/// Where a download may go: GitHub's API, its pages and where it keeps
+/// release assets, over https.
+fn allowed(url: &str) -> Result<(), String> {
+    let uri: hyper::Uri = url.parse().map_err(|_| format!("not a URL: {url}"))?;
+    let host = uri.host().unwrap_or_default().to_ascii_lowercase();
+    let github = host == "api.github.com" || host == "github.com" || host.ends_with(".githubusercontent.com");
+    if uri.scheme_str() != Some("https") || !github || uri.port().is_some() {
+        return Err(format!("will not download from {host}: only GitHub, over https"));
+    }
+    Ok(())
+}
+
+/// GET `url`, following GitHub's redirects (to where it keeps the assets).
+pub async fn fetch(http: &dyn Http, url: &str, max: usize, accept: &str) -> Result<Vec<u8>, String> {
+    let mut url = url.to_string();
+    for _ in 0..5 {
+        allowed(&url)?;
+        let reply = http.get(&url, max, accept).await?;
+        match reply.status {
+            200 => return Ok(reply.body),
+            301 | 302 | 303 | 307 | 308 => {
+                let to = reply.location.ok_or("a redirect without a location")?;
+                url = if to.starts_with('/') {
+                    let uri: hyper::Uri = url.parse().map_err(|_| "not a URL")?;
+                    format!("https://{}{to}", uri.host().unwrap_or_default())
+                } else {
+                    to
+                };
+            }
+            403 | 429 => return Err(format!("GitHub refused the request (HTTP {}): most likely its rate limit for this address, it is tried again later", reply.status)),
+            404 => return Err(format!("not found on GitHub: {url}")),
+            status => return Err(format!("HTTP {status} from {url}")),
+        }
+    }
+    Err("too many redirects".into())
+}
+
+/// GitHub through the edge's own upstream client (no private addresses).
+pub struct EdgeHttp {
+    pub edge: Arc<crate::edge::Edge>,
+}
+
+impl Http for EdgeHttp {
+    fn get<'a>(&'a self, url: &'a str, max: usize, accept: &'a str) -> Pin<Box<dyn Future<Output = Result<Reply, String>> + Send + 'a>> {
+        Box::pin(async move {
+            use http_body_util::BodyExt;
+            let mut target = crate::edge::upstream::Target::from_url(url)?;
+            target.block_private_ips = true;
+            let uri: hyper::Uri = url.parse().map_err(|_| "invalid URL".to_string())?;
+            let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+            let req = hyper::Request::builder()
+                .method(hyper::Method::GET)
+                .uri(path)
+                .header("user-agent", concat!("fucf/", env!("CARGO_PKG_VERSION"), " (rolling updates)"))
+                .header("accept", accept)
+                .header("x-github-api-version", "2022-11-28")
+                .body(crate::edge::full(bytes::Bytes::new()))
+                .map_err(|e| e.to_string())?;
+            let timeout = if max > (1 << 20) { Duration::from_secs(600) } else { Duration::from_secs(30) };
+            let exchange = async {
+                let resp = self.edge.upstream.send(&target, req).await.map_err(|e| format!("{e:?}"))?;
+                let status = resp.status().as_u16();
+                let location = resp.headers().get(hyper::header::LOCATION).and_then(|v| v.to_str().ok()).map(String::from);
+                if status != 200 {
+                    return Ok(Reply { status, location, body: Vec::new() });
+                }
+                let declared = resp.headers().get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+                if declared.is_some_and(|n| n > max as u64) {
+                    return Err(format!("larger than {max} bytes"));
+                }
+                let body = http_body_util::Limited::new(resp.into_body(), max).collect().await.map_err(|_| format!("larger than {max} bytes, or cut off"))?;
+                Ok(Reply { status, location, body: body.to_bytes().to_vec() })
+            };
+            tokio::time::timeout(timeout, exchange).await.map_err(|_| "timed out".to_string())?
+        })
+    }
+}
+
+// ----------------------------------------------------- the coordinator ----
+
+/// A release the coordinator saw on GitHub.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Seen {
+    pub tag: String,
+    pub sha256: String,
+    pub published_at: String,
+    pub prerelease: bool,
+    pub signed: bool,
+}
+
+/// A release whose roll-out failed: not tried again until the operator says so.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Skipped {
+    pub sha256: String,
+    pub tag: String,
+    pub reason: String,
+    pub at: String,
+}
+
+/// What the coordinator found out last (`releases/auto.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub last_check: String,
+    /// `up_to_date`, `rolling` (submitted, or under way), `waiting_rollout`
+    /// (another roll-out first), `waiting_signature`, `paused`, `skipped`
+    /// (failed before) or `error`.
+    pub status: String,
+    pub message: String,
+    pub latest: Option<Seen>,
+    pub skipped: Vec<Skipped>,
+    /// Release tags by the digest of their binary, newest first: what the nodes run, by name.
+    pub tags: Vec<(String, String)>,
+    /// The roll-outs whose failure was noted (one skip each, however often looked at).
+    pub noted: Vec<String>,
+    #[serde(skip)]
+    checked_at: Option<Instant>,
+}
+
+impl State {
+    fn tag_of(&self, sha256: &str) -> Option<&str> {
+        self.tags.iter().find(|(sha, _)| sha == sha256).map(|(_, tag)| tag.as_str())
+    }
+
+    fn name(&mut self, sha256: &str, tag: &str) {
+        if self.tag_of(sha256).is_none() {
+            self.tags.insert(0, (sha256.to_string(), tag.to_string()));
+            self.tags.truncate(TAGS_KEPT);
+        }
+    }
+}
+
+pub struct AutoUpdater {
+    store: Arc<Store>,
+    fleet: Arc<Fleet>,
+    releases: Arc<Releases>,
+    http: Arc<dyn Http>,
+    path: PathBuf,
+    state: Mutex<State>,
+    /// One check at a time.
+    checking: tokio::sync::Mutex<()>,
+}
+
+impl AutoUpdater {
+    pub fn new(store: Arc<Store>, fleet: Arc<Fleet>, releases: Arc<Releases>, http: Arc<dyn Http>, data_dir: &std::path::Path) -> Arc<AutoUpdater> {
+        let path = data_dir.join("releases").join("auto.json");
+        let state = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Arc::new(AutoUpdater { store, fleet, releases, http, path, state: Mutex::new(state), checking: tokio::sync::Mutex::new(()) })
+    }
+
+    pub fn state(&self) -> State {
+        self.state.lock().unwrap().clone()
+    }
+
+    async fn persist(&self) {
+        let (state, path) = (self.state(), self.path.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            let tmp = path.with_extension("json.tmp");
+            let written = std::fs::create_dir_all(path.parent().unwrap_or(&path))
+                .and_then(|_| std::fs::write(&tmp, serde_json::to_vec(&state).unwrap_or_default()))
+                .and_then(|_| std::fs::rename(&tmp, &path));
+            if let Err(e) = written {
+                tracing::warn!("cannot write {}: {e}", path.display());
+            }
+        })
+        .await;
+    }
+
+    fn set(&self, status: &str, message: impl Into<String>) {
+        let message = message.into();
+        let mut state = self.state.lock().unwrap();
+        if status == "error" && (state.status != "error" || state.message != message) {
+            tracing::error!("rolling updates from GitHub: {message}");
+        } else if state.status != status || state.message != message {
+            tracing::info!("rolling updates from GitHub: {status}: {message}");
+        }
+        (state.status, state.message, state.last_check, state.checked_at) = (status.into(), message, crate::store::now(), Some(Instant::now()));
+    }
+
+    /// A roll-out this node started from GitHub failed: its release is skipped from now on.
+    fn note_failure(&self) -> bool {
+        let Some(target) = self.releases.current() else { return false };
+        let crate::release::Outcome::Failed { reason } = &target.outcome else { return false };
+        if target.trigger != "auto" {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.noted.contains(&target.id) {
+            return false;
+        }
+        state.noted.insert(0, target.id.clone());
+        state.noted.truncate(SKIPPED_KEPT);
+        if state.skipped.iter().any(|s| s.sha256 == target.sha256) {
+            return true;
+        }
+        tracing::error!("rolling updates from GitHub: the roll-out of {} failed ({reason}): it is not tried again until retried by hand", target.tag);
+        state.skipped.insert(0, Skipped { sha256: target.sha256.clone(), tag: target.tag.clone(), reason: reason.clone(), at: crate::store::now() });
+        state.skipped.truncate(SKIPPED_KEPT);
+        true
+    }
+
+    /// Look at GitHub every so often, on the coordinator only.
+    pub async fn run(self: Arc<Self>) {
+        if !self.releases.updater.enabled() {
+            return;
+        }
+        loop {
+            tokio::time::sleep(TICK).await;
+            let settings = self.store.auto_update();
+            if !settings.is_coordinator(&self.releases.me()) {
+                continue;
+            }
+            if self.note_failure() {
+                self.persist().await;
+            }
+            let every = Duration::from_secs(settings.check_minutes.max(5) as u64 * 60);
+            let due = self.state.lock().unwrap().checked_at.is_none_or(|at| at.elapsed() >= every);
+            if due {
+                self.check().await;
+            }
+        }
+    }
+
+    /// Check now (from the API): only the coordinator does.
+    pub async fn check_now(&self) -> Result<State, String> {
+        let settings = self.store.auto_update();
+        let me = self.releases.me();
+        if !settings.enabled {
+            return Err("rolling updates from GitHub are off".into());
+        }
+        if !settings.is_coordinator(&me) {
+            return Err(format!("{} is the coordinator of rolling updates, not {me}: check there", settings.coordinator));
+        }
+        if !self.releases.updater.enabled() {
+            return Err("this node has no release key (--release-key)".into());
+        }
+        self.note_failure();
+        self.check().await;
+        Ok(self.state())
+    }
+
+    /// Take a skipped release off the list, so that it is rolled out again.
+    pub async fn retry(&self, sha256: &str) -> Result<State, String> {
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            let before = state.skipped.len();
+            state.skipped.retain(|s| s.sha256 != sha256);
+            before != state.skipped.len()
+        };
+        if !removed {
+            return Err("that release is not skipped".into());
+        }
+        self.persist().await;
+        self.check_now().await
+    }
+
+    async fn check(&self) {
+        let _one = self.checking.lock().await;
+        let settings = self.store.auto_update();
+        match self.look(&settings).await {
+            Ok((status, message)) => self.set(status, message),
+            Err(e) => self.set("error", e),
+        }
+        self.persist().await;
+    }
+
+    /// One look at GitHub, and a roll-out if one is due.
+    async fn look(&self, settings: &AutoUpdate) -> Result<(&'static str, String), String> {
+        let key = self.releases.updater.key().ok_or("this node has no release key (--release-key)")?;
+        let repo = settings.repo();
+        let list = fetch(&*self.http, &format!("https://api.github.com/repos/{repo}/releases?per_page=20"), 4 << 20, "application/vnd.github+json").await?;
+        let releases: Vec<GhRelease> = serde_json::from_slice(&list).map_err(|e| format!("GitHub's list of releases of {repo} is not what was expected: {e}"))?;
+        self.learn_tags(&releases).await;
+        let release = pick(&releases, settings)?;
+        let tag = release.tag_name.clone();
+        let digest_url = &release.asset(&format!("{ASSET}.sha256")).ok_or(format!("release {tag} has no {ASSET}.sha256"))?.browser_download_url;
+        let text = fetch(&*self.http, digest_url, 4096, "application/octet-stream").await?;
+        let sha256 = parse_digest(&String::from_utf8_lossy(&text)).ok_or(format!("{ASSET}.sha256 of {tag} holds no digest"))?;
+        let mut seen = Seen { tag: tag.clone(), sha256: sha256.clone(), published_at: release.published_at.clone().unwrap_or_default(), prerelease: release.prerelease, signed: false };
+        self.state.lock().unwrap().name(&sha256, &tag);
+        let signature = match release.asset(&format!("{ASSET}.sig")) {
+            None => {
+                self.state.lock().unwrap().latest = Some(seen);
+                return Ok(("waiting_signature", format!("{tag} has no signature ({ASSET}.sig) yet: it is rolled out once it is signed with the fleet's release key")));
+            }
+            Some(asset) => {
+                let text = fetch(&*self.http, &asset.browser_download_url, 4096, "application/octet-stream").await?;
+                parse_signature(&String::from_utf8_lossy(&text)).ok_or(format!("{ASSET}.sig of {tag} holds no signature"))?
+            }
+        };
+        if let Err(e) = crate::release::verify(&key, &sha256, &signature) {
+            self.state.lock().unwrap().latest = Some(seen);
+            return Err(format!("the signature of {tag} does not hold ({e}): it is not rolled out; is it signed with the key whose public half the nodes have?"));
+        }
+        seen.signed = true;
+        self.state.lock().unwrap().latest = Some(seen);
+
+        if self.state.lock().unwrap().skipped.iter().any(|s| s.sha256 == sha256) {
+            return Ok(("skipped", format!("{tag} failed to roll out before: it is tried again only when retried")));
+        }
+        let views = self.fleet.views(&self.store.version(), "", "");
+        let everywhere = self.releases.updater.own() == sha256 && views.iter().filter(|p| p.online && !p.exe.is_empty()).all(|p| p.exe == sha256);
+        if let Some(target) = self.releases.current() {
+            if target.sha256 == sha256 && !matches!(target.outcome, crate::release::Outcome::Failed { .. }) {
+                return Ok(("rolling", format!("{tag} is being rolled out, or has been")));
+            }
+            if matches!(target.outcome, crate::release::Outcome::Rolling) {
+                return Ok(("waiting_rollout", format!("{tag} is next, once the roll-out under way is over")));
+            }
+        }
+        if everywhere {
+            return Ok(("up_to_date", format!("every node runs {tag}")));
+        }
+        if settings.paused {
+            return Ok(("paused", format!("{tag} is waiting: rolling updates are paused")));
+        }
+        let binary_url = &release.asset(ASSET).ok_or(format!("release {tag} has no {ASSET}"))?.browser_download_url;
+        tracing::info!("rolling updates from GitHub: downloading {tag} ({sha256})");
+        let bytes = fetch(&*self.http, binary_url, MAX_BINARY, "application/octet-stream").await?;
+        if crate::release::sha256_hex(&bytes) != sha256 {
+            return Err(format!("the binary of {tag} downloaded from GitHub is not the one its .sha256 names: not rolled out"));
+        }
+        let releases = self.releases.clone();
+        let (sha, sig, tag_s) = (sha256.clone(), signature.clone(), tag.clone());
+        tokio::task::spawn_blocking(move || releases.submit_as(&sha, &sig, &bytes, &tag_s, "auto"))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{tag} cannot be rolled out: {e}"))?;
+        Ok(("rolling", format!("{tag} downloaded, checked and submitted: rolling it out")))
+    }
+
+    /// Name the binaries of the newest releases (a few digests per check).
+    async fn learn_tags(&self, releases: &[GhRelease]) {
+        let unknown: Vec<(String, String)> = {
+            let state = self.state.lock().unwrap();
+            releases
+                .iter()
+                .filter(|r| !r.draft && !state.tags.iter().any(|(_, t)| *t == r.tag_name))
+                .filter_map(|r| r.asset(&format!("{ASSET}.sha256")).map(|a| (r.tag_name.clone(), a.browser_download_url.clone())))
+                .take(TAG_LOOKUPS)
+                .collect()
+        };
+        for (tag, url) in unknown {
+            if let Ok(text) = fetch(&*self.http, &url, 4096, "application/octet-stream").await {
+                if let Some(sha) = parse_digest(&String::from_utf8_lossy(&text)) {
+                    self.state.lock().unwrap().name(&sha, &tag);
+                }
+            }
+        }
+    }
+
+    /// For the API: the settings, what the coordinator found out, the history.
+    pub fn view(&self, me: &str) -> Value {
+        let settings = self.store.auto_update();
+        let coordinator = settings.is_coordinator(me);
+        let state = self.state();
+        json!({
+            "settings": settings.view(),
+            "this_node": me,
+            "is_coordinator": coordinator,
+            "release_key": self.releases.updater.enabled(),
+            "asset": ASSET,
+            "state": if coordinator || !state.last_check.is_empty() { serde_json::to_value(&state).unwrap_or_default() } else { Value::Null },
+            "tags": state.tags.iter().map(|(sha, tag)| (sha.clone(), Value::from(tag.clone()))).collect::<serde_json::Map<String, Value>>(),
+            "history": self.releases.history(),
+        })
+    }
+
+    /// Change the settings (an admin, from this node).
+    pub async fn configure(&self, patch: Value) -> Result<AutoUpdate, StoreError> {
+        let me = self.releases.me();
+        let has_key = self.releases.updater.enabled();
+        self.store
+            .set_auto_update_async(move |cur| {
+                let next = cur.patched(&patch, &me).map_err(StoreError::Invalid)?;
+                if next.enabled && !cur.is_coordinator(&next.coordinator) && next.coordinator.eq_ignore_ascii_case(&me) && !has_key {
+                    return Err(StoreError::Invalid("this node has no release key (--release-key): it cannot coordinate rolling updates".into()));
+                }
+                Ok(next)
+            })
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(tag: &str, prerelease: bool, assets: &[&str]) -> GhRelease {
+        GhRelease {
+            tag_name: tag.into(),
+            draft: false,
+            prerelease,
+            published_at: None,
+            assets: assets.iter().map(|a| GhAsset { name: a.to_string(), browser_download_url: format!("https://github.com/o/r/releases/download/{tag}/{a}") }).collect(),
+        }
+    }
+
+    #[test]
+    fn settings_are_checked_and_the_node_that_turns_them_on_coordinates() {
+        let s = AutoUpdate::default();
+        assert!(!s.enabled && s.channel == "stable" && s.plan() == Plan::default());
+        let on = s.patched(&json!({ "enabled": true }), "SGP").unwrap();
+        assert_eq!((on.enabled, on.coordinator.as_str()), (true, "sgp"));
+        assert!(on.is_coordinator("sgp") && on.is_coordinator("SGP") && !on.is_coordinator("eu"));
+        // another coordinator stays
+        let moved = on.patched(&json!({ "coordinator": "eu" }), "sgp").unwrap();
+        assert!(moved.is_coordinator("eu"));
+        let plan = on.patched(&json!({ "order": ["My", "sgp", "my"], "paused": true, "soak_seconds": 0 }), "x").unwrap().plan();
+        assert_eq!(plan, Plan { order: vec!["my".into(), "sgp".into()], paused: true, soak: None });
+        assert_eq!(on.plan().soak, Some(Duration::from_secs(60)));
+        for bad in [
+            json!({ "channel": "nightly" }),
+            json!({ "channel": "pinned" }),
+            json!({ "pin": "../x" }),
+            json!({ "check_minutes": 1 }),
+            json!({ "order": ["a b"] }),
+            json!({ "repo": "x" }),
+            json!({ "repo": "a/b/c" }),
+            json!({ "enabled": "yes" }),
+            json!({ "whatever": 1 }),
+        ] {
+            assert!(s.patched(&bad, "sgp").is_err(), "{bad}");
+        }
+        let pinned = s.patched(&json!({ "channel": "pinned", "pin": "build-44a278207f07" }), "x").unwrap();
+        assert_eq!(pinned.pin, "build-44a278207f07");
+        assert_eq!(s.patched(&json!({ "repo": "https://github.com/someone/fork/" }), "x").unwrap().repo(), "someone/fork");
+        assert_eq!(s.patched(&json!({ "repo": default_repo() }), "x").unwrap().repo, "", "the default is not written down");
+        assert!(valid_repo(&default_repo()), "{}", default_repo());
+        // off, the roll-outs go as they always did
+        assert_eq!(s.patched(&json!({ "paused": true }), "x").unwrap().plan(), Plan::default());
+    }
+
+    #[test]
+    fn picks_the_newest_release_of_the_channel() {
+        let all = [ASSET, "fucf-linux-x86_64.sha256", "fucf-linux-x86_64.sig"];
+        let releases = vec![release("build-3", true, &all), release("build-2", false, &all), release("build-1", false, &all), release("build-0", false, &["other"])];
+        let mut s = AutoUpdate::default();
+        assert_eq!(pick(&releases, &s).unwrap().tag_name, "build-2");
+        s.channel = "prerelease".into();
+        assert_eq!(pick(&releases, &s).unwrap().tag_name, "build-3");
+        (s.channel, s.pin) = ("pinned".into(), "build-1".into());
+        assert_eq!(pick(&releases, &s).unwrap().tag_name, "build-1");
+        s.pin = "build-0".into();
+        assert!(pick(&releases, &s).unwrap_err().contains("build-0"), "no binary");
+        let mut draft = release("build-9", false, &all);
+        draft.draft = true;
+        assert_eq!(pick(&[draft], &AutoUpdate::default()).map(|r| r.tag_name.clone()).ok(), None);
+    }
+
+    #[test]
+    fn digests_and_signatures_are_read_strictly() {
+        let sha = "a".repeat(64);
+        assert_eq!(parse_digest(&format!("{sha}  fucf-linux-x86_64\n")), Some(sha.clone()));
+        assert_eq!(parse_digest(&format!("{}  x", "A".repeat(64))), Some(sha.clone()));
+        assert_eq!(parse_digest("abc fucf"), None);
+        assert_eq!(parse_signature("2.1700000000.abc_DEF-123\n").as_deref(), Some("2.1700000000.abc_DEF-123"));
+        assert_eq!(parse_signature(&format!("sha256={sha}\nsignature=2.1.xyz\nlegacy_signature=old\n")).as_deref(), Some("2.1.xyz"));
+        assert_eq!(parse_signature("<html>not found</html>"), None);
+        assert_eq!(parse_signature(""), None);
+    }
+
+    /// Answers like GitHub: the API, then a redirect to where the assets are.
+    struct FakeGitHub {
+        answers: Vec<(String, Reply)>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Http for FakeGitHub {
+        fn get<'a>(&'a self, url: &'a str, max: usize, _: &'a str) -> Pin<Box<dyn Future<Output = Result<Reply, String>> + Send + 'a>> {
+            self.asked.lock().unwrap().push(url.to_string());
+            let found = self.answers.iter().find(|(u, _)| u == url).map(|(_, r)| Reply { status: r.status, location: r.location.clone(), body: r.body.clone() });
+            Box::pin(async move {
+                let reply = found.unwrap_or(Reply { status: 404, location: None, body: Vec::new() });
+                if reply.body.len() > max {
+                    return Err("too large".into());
+                }
+                Ok(reply)
+            })
+        }
+    }
+
+    fn ok(body: &[u8]) -> Reply {
+        Reply { status: 200, location: None, body: body.to_vec() }
+    }
+
+    fn redirect(to: &str) -> Reply {
+        Reply { status: 302, location: Some(to.into()), body: Vec::new() }
+    }
+
+    #[tokio::test]
+    async fn downloads_follow_redirects_only_within_github() {
+        let fake = FakeGitHub {
+            answers: vec![
+                ("https://github.com/o/r/releases/download/t/a".into(), redirect("https://release-assets.githubusercontent.com/x?sig=1")),
+                ("https://release-assets.githubusercontent.com/x?sig=1".into(), ok(b"the asset")),
+                ("https://github.com/o/r/releases/download/t/b".into(), redirect("https://evil.example/x")),
+                ("https://github.com/o/r/releases/download/t/c".into(), redirect("/o/r/releases/download/t/a")),
+                ("https://api.github.com/limited".into(), Reply { status: 403, location: None, body: Vec::new() }),
+            ],
+            asked: Mutex::new(Vec::new()),
+        };
+        assert_eq!(fetch(&fake, "https://github.com/o/r/releases/download/t/a", 100, "*/*").await.unwrap(), b"the asset");
+        assert!(fetch(&fake, "https://github.com/o/r/releases/download/t/b", 100, "*/*").await.unwrap_err().contains("evil.example"));
+        assert_eq!(fetch(&fake, "https://github.com/o/r/releases/download/t/c", 100, "*/*").await.unwrap(), b"the asset");
+        assert!(fetch(&fake, "https://api.github.com/limited", 100, "*/*").await.unwrap_err().contains("rate limit"));
+        assert!(fetch(&fake, "http://github.com/x", 100, "*/*").await.is_err(), "https only");
+        assert!(fetch(&fake, "https://github.com:8443/x", 100, "*/*").await.is_err());
+        assert!(fetch(&fake, "https://github.com/o/r/releases/download/t/a", 3, "*/*").await.is_err(), "too large");
+        assert!(!fake.asked.lock().unwrap().iter().any(|u| u.contains("evil")), "never asked");
+    }
+
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("fucf-auto-{}", uuid::Uuid::new_v4().simple()))
+    }
+
+    /// GitHub with one release, signed with `private` (or not signed at all).
+    fn github(tag: &str, binary: &[u8], signature: Option<String>) -> FakeGitHub {
+        let sha = crate::release::sha256_hex(binary);
+        let base = format!("https://github.com/o/r/releases/download/{tag}");
+        let mut assets = vec![ASSET, "fucf-linux-x86_64.sha256"];
+        if signature.is_some() {
+            assets.push("fucf-linux-x86_64.sig");
+        }
+        let list = json!([{
+            "tag_name": tag, "draft": false, "prerelease": false, "published_at": "2026-12-05T00:00:00Z",
+            "assets": assets.iter().map(|a| json!({ "name": a, "browser_download_url": format!("{base}/{a}"), "size": 1 })).collect::<Vec<_>>(),
+        }]);
+        let mut answers = vec![
+            ("https://api.github.com/repos/o/r/releases?per_page=20".to_string(), ok(list.to_string().as_bytes())),
+            (format!("{base}/{ASSET}"), redirect("https://objects.githubusercontent.com/bin")),
+            ("https://objects.githubusercontent.com/bin".to_string(), ok(binary)),
+            (format!("{base}/fucf-linux-x86_64.sha256"), ok(format!("{sha}  {ASSET}\n").as_bytes())),
+        ];
+        if let Some(sig) = signature {
+            answers.push((format!("{base}/fucf-linux-x86_64.sig"), ok(format!("{sig}\n").as_bytes())));
+        }
+        FakeGitHub { answers, asked: Mutex::new(Vec::new()) }
+    }
+
+    async fn coordinator(dir: &std::path::Path, public: &str, http: FakeGitHub, settings: Value) -> (Arc<AutoUpdater>, Arc<Releases>) {
+        let dir = &dir.join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir_all(dir).unwrap();
+        let store = Arc::new(Store::open(&dir.join("state.json"), vec![]).unwrap());
+        let updater = Arc::new(crate::release::Updater::new(dir, Some(public.to_string())));
+        let releases = Arc::new(Releases::new(updater, true));
+        releases.named(|| "sgp".to_string());
+        let auto = AutoUpdater::new(store.clone(), Arc::new(Fleet::default()), releases.clone(), Arc::new(http), dir);
+        auto.configure(settings).await.unwrap();
+        (auto, releases)
+    }
+
+    #[tokio::test]
+    async fn the_coordinator_takes_a_signed_release_from_github_and_rolls_it_out() {
+        let dir = temp_dir();
+        let (private, public) = crate::release::keygen().unwrap();
+        let binary = b"#!/bin/sh\necho new build\n".to_vec();
+        let sha = crate::release::sha256_hex(&binary);
+        let settings = json!({ "enabled": true, "repo": "o/r" });
+
+        // not signed: it waits, and says why
+        let (auto, releases) = coordinator(&dir, &public, github("build-1", &binary, None), settings.clone()).await;
+        let state = auto.check_now().await.unwrap();
+        assert_eq!((state.status.as_str(), state.latest.as_ref().map(|l| l.signed)), ("waiting_signature", Some(false)), "{}", state.message);
+        assert!(releases.current().is_none());
+        // signed with another key: refused, loudly
+        let (other, _) = crate::release::keygen().unwrap();
+        let (auto, releases) = coordinator(&dir, &public, github("build-1", &binary, Some(crate::release::sign(&other, &sha).unwrap())), settings.clone()).await;
+        let state = auto.check_now().await.unwrap();
+        assert!(state.status == "error" && state.message.contains("signature"), "{}", state.message);
+        assert!(releases.current().is_none());
+        // signed with the fleet's key: downloaded, checked, rolled out
+        let (auto, releases) = coordinator(&dir, &public, github("build-1", &binary, Some(crate::release::sign(&private, &sha).unwrap())), settings.clone()).await;
+        let state = auto.check_now().await.unwrap();
+        assert_eq!(state.status, "rolling", "{}", state.message);
+        let target = releases.current().unwrap();
+        assert_eq!((target.sha256.as_str(), target.tag.as_str(), target.trigger.as_str()), (sha.as_str(), "build-1", "auto"));
+        assert_eq!(state.tags, vec![(sha.clone(), "build-1".to_string())]);
+        assert_eq!(releases.history().last().map(|r| (r.tag.clone(), r.state.clone())), Some(("build-1".into(), "rolling".into())));
+        // looked at again: nothing new
+        assert_eq!(auto.check_now().await.unwrap().status, "rolling");
+        // the roll-out fails: the release is skipped from then on, until retried
+        releases.withdraw(&sha, false).unwrap();
+        assert!(auto.note_failure() && !auto.note_failure());
+        assert_eq!(auto.check_now().await.unwrap().status, "skipped");
+        assert!(auto.retry(&"0".repeat(64)).await.is_err());
+        // retried: rolled out again
+        let state = auto.retry(&sha).await.unwrap();
+        assert_eq!(state.status, "rolling", "{}", state.message);
+        assert!(matches!(releases.current().unwrap().outcome, crate::release::Outcome::Rolling));
+        // only the coordinator looks
+        auto.configure(json!({ "coordinator": "eu" })).await.unwrap();
+        assert!(auto.check_now().await.unwrap_err().contains("eu is the coordinator"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_digest_that_does_not_match_the_binary_stops_it() {
+        let dir = temp_dir();
+        let (private, public) = crate::release::keygen().unwrap();
+        let binary = b"the real build".to_vec();
+        let sha = crate::release::sha256_hex(&binary);
+        let mut gh = github("build-2", &binary, Some(crate::release::sign(&private, &sha).unwrap()));
+        // the asset was swapped for another binary
+        gh.answers.retain(|(u, _)| u != "https://objects.githubusercontent.com/bin");
+        gh.answers.push(("https://objects.githubusercontent.com/bin".into(), ok(b"something else")));
+        let (auto, releases) = coordinator(&dir, &public, gh, json!({ "enabled": true, "repo": "o/r" })).await;
+        let state = auto.check_now().await.unwrap();
+        assert!(state.status == "error" && state.message.contains("not the one"), "{}", state.message);
+        assert!(releases.current().is_none());
+        // paused: it is seen, but not rolled out
+        let (auto, releases) = coordinator(&dir, &public, github("build-2", &binary, Some(crate::release::sign(&private, &sha).unwrap())), json!({ "enabled": true, "repo": "o/r", "paused": true })).await;
+        assert_eq!(auto.check_now().await.unwrap().status, "paused");
+        assert!(releases.current().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

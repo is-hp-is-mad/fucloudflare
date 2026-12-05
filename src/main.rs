@@ -2,6 +2,7 @@ mod acme;
 mod alerts;
 mod api;
 mod auth;
+mod autoupdate;
 mod backup;
 mod catalogue;
 mod custom_hostnames;
@@ -1209,6 +1210,15 @@ async fn main() -> anyhow::Result<()> {
         let _ = telemetry.reports.set(reports.clone());
     }
     let releases = Arc::new(release::Releases::new(updater.clone(), !accel));
+    {
+        let (store, ips, name) = (store.clone(), args.edge_ips.clone(), args.node_name.clone());
+        releases.named(move || fleet::self_name(&store, &ips, name.as_deref()));
+    }
+    // rolling updates from GitHub releases: the coordinator looks there
+    let auto_update = autoupdate::AutoUpdater::new(store.clone(), fleet.clone(), releases.clone(), Arc::new(autoupdate::EdgeHttp { edge: edge.clone() }), &args.data_dir);
+    if !accel {
+        tokio::spawn(auto_update.clone().run());
+    }
     let listeners = dns_listeners.iter().map(|a| format!("dns {a} (udp+tcp)")).chain(edge_listeners.iter().map(|a| format!("edge {a} (tcp)"))).collect();
     let detected = Arc::new(detect::Detected::default());
     let info = Arc::new(node::NodeInfo {
@@ -1257,6 +1267,7 @@ async fn main() -> anyhow::Result<()> {
         if !accel {
             s.register_provider(reports.clone());
             let _ = s.reports.set(reports.clone());
+            let _ = s.releases.set(releases.clone());
         }
         // one writer for each KV namespace and D1 database (sync::storage)
         let fwd: Arc<dyn sync::storage::Forward> = sync::storage::NetForward::new(s.clone(), sync_node_id.clone());
@@ -1371,6 +1382,7 @@ async fn main() -> anyhow::Result<()> {
         node_name: args.node_name.clone(),
         started_at: store::now(),
         releases,
+        auto_update,
         accounts: accounts.clone(),
         info,
         password_checks: tokio::sync::Semaphore::new(2),

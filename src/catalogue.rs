@@ -489,6 +489,11 @@ routes! {
         GET "/fleet/security" "The fleet's security settings: strict relays and revoked accelerate credentials";
         PUT "/fleet/security" "Change the fleet's security settings";
         PATCH "/fleet/security" "Change the fleet's security settings";
+        GET "/fleet/updates" "Rolling updates from GitHub releases: settings, what the coordinator found, the roll-outs";
+        PUT "/fleet/updates" "Change the settings of rolling updates from GitHub releases";
+        PATCH "/fleet/updates" "Change the settings of rolling updates from GitHub releases";
+        POST "/fleet/updates/check" "Look at GitHub for a new release now (on the coordinator)";
+        POST "/fleet/updates/retry" "Roll out again a release whose roll-out failed";
         GET "/nodes" "List the configured nodes";
         POST "/nodes" "Add a node";
         GET "/nodes/{node_id}" "One configured node";

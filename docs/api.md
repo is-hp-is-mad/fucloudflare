@@ -4075,8 +4075,34 @@ PUT    /releases/{sha256}?signature=      the body is the signed binary: start r
                                           refuses one signed earlier, and the old kind without a time
 DELETE /releases/{sha256}                 take it back (nodes return to what they ran); ?forget=true only drops it
 GET    /releases/{sha256}/binary          for peers
+GET    /fleet/updates                     rolling updates from GitHub releases: {"settings", "this_node", "is_coordinator",
+                                           "release_key", "state", "tags", "history"} (see below)
+PUT    /fleet/updates  PATCH              {"enabled", "coordinator", "channel": "stable|prerelease|pinned", "pin", "paused",
+                                           "check_minutes", "soak_seconds", "order": ["node", ...], "repo": "owner/name"}:
+                                           the fields given (admins; turned on without a coordinator, this node is it)
+POST   /fleet/updates/check               look at GitHub now (on the coordinator; 409 elsewhere)
+POST   /fleet/updates/retry               {"sha256"}: roll out again a release whose roll-out failed
 GET    /backup                            see "Backups"
 ```
+
+Rolling updates from GitHub releases. One node, the coordinator, looks at the repository's releases
+every `check_minutes` (15) and takes the newest of the channel (`stable` leaves out pre-releases,
+`pinned` stays on the tag `pin`) that has the assets `fucf-linux-x86_64`, `fucf-linux-x86_64.sha256`
+and `fucf-linux-x86_64.sig`. The `.sig` is the digest signed with the fleet's release key (`fucf
+release-sign`, or `scripts/sign-release.sh`; the workflow `release-sign.yml` signs every release
+with the secret `FUCF_RELEASE_SIGNING_KEY` of the environment `release-signing`). The nodes trust the
+signature, not GitHub: a release without a valid one waits (`state.status` `waiting_signature`, or
+`error` with the reason). The binary is downloaded from GitHub only (https, its own hosts), checked
+against the digest, and rolled out as an upload to `PUT /releases` would be: the full nodes one at a
+time (`order` first, then by name), the coordinator itself, then the accelerate nodes; each one has
+to come back up, in sync, through its trial and `soak_seconds` (60) more before the next one goes.
+When one does not, every node that took it goes back, the roll-out stops, and the release is skipped
+(`state.skipped`) until retried. `paused` lets the node being updated finish and stops there; nothing
+new starts while paused (going back after a failure goes on). While this is on, the nodes follow the
+coordinator's roll-outs only (`PUT /releases` elsewhere is answered 409), and a full node passes the
+coordinator's plan and binary on to the nodes that poll it rather than the coordinator. `history` is
+the roll-outs this node ran, with what each node ran before and after; `tags` names the digests of
+the newest releases. Turn it on only once every node runs a build that has it.
 
 A node with traffic limits:
 

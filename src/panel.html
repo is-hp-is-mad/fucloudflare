@@ -2546,12 +2546,16 @@ async function viewUsers() {
 }
 
 // ---------------------------------------------------------------- fleet ----
-const PHASE = { idle: "空闲", starting: "主节点刚启动，等副本报到", rolling: "滚动中", updating_primary: "主节点更新中", done: "已完成", rolling_back: "失败，回退中", reverting_primary: "失败，主节点回退中", failed: "已失败并回退" };
+const PHASE = { idle: "空闲", starting: "主节点刚启动，等副本报到", rolling: "滚动中", updating_primary: "协调节点自己更新中", paused: "已暂停，点继续后接着下一台", done: "已完成", rolling_back: "失败，回退中", reverting_primary: "失败，主节点回退中", failed: "已失败并回退" };
 const LIMIT = { ok: "正常", dns_limited: "二档分流/摘除", throttled: "限速中", limited: "已停止服务" };
+const AUTO_STATUS = { up_to_date: ["ok", "已是最新"], rolling: ["warn", "滚动更新中"], waiting_rollout: ["warn", "等上一轮结束"], waiting_signature: ["warn", "等签名"], paused: ["warn", "已暂停"], skipped: ["bad", "上次失败，已跳过"], error: ["bad", "出错"] };
+const ROUND = { rolling: ["warn", "进行中"], done: ["ok", "完成"], failed: ["bad", "失败并回退"], forgotten: ["", "已忘掉"] };
 const NEARBY = { AS: "OC → EU → NA", OC: "AS → NA → EU", EU: "AF → NA → AS", NA: "SA → EU → OC", SA: "NA → EU → AF", AF: "EU → AS → SA" };
 async function viewFleet() {
-  const f = C.fleet = await api("GET", "/fleet");
+  const [f, upd] = await Promise.all([api("GET", "/fleet"), api("GET", "/fleet/updates").catch(() => null)]);
+  C.fleet = f; C.updates = upd;
   C.nodes = f.nodes.map(n => n.configured).filter(Boolean);
+  const tagOf = sha => (upd && upd.tags && sha && upd.tags[sha]) || "";
   const rel = f.release, tgt = rel.target, admin = me.role === "admin";
   const short = x => (x ? `<span class="mono" title="${esc(x)}">${esc(String(x).slice(0, 12))}</span>` : '<span class="hint">未上报</span>');
   const versions = [...new Set(f.nodes.map(n => n.exe).filter(Boolean))];
@@ -2627,7 +2631,7 @@ async function viewFleet() {
       ["负责大洲", c ? (c.continents.length ? chips(c.continents.map(x => CONT[x] || x)) : '<span class="hint">仅作兜底</span>') + (c.enabled ? "" : ' <span class="tag bad">已停用</span>') : "—"],
       ["分档限流", c ? (tiers.length ? `${chips(tiers)}<span class="hint">　${period}</span>` : '<span class="hint">未设置</span>') : "—"],
       ["本周期流量", u.used_bytes !== undefined ? (cap ? meter(u.used_bytes, cap * 1e9) : bytes(u.used_bytes) + '<span class="hint">　未设上限</span>') + limitTag : "—"],
-      ["程序版本", `${esc(n.build || "?")} · ${short(n.exe)}${versions.length > 1 && n.exe ? ` <span class="tag warn">机群里有 ${versions.length} 个版本</span>` : ""}`],
+      ["程序版本", `${esc(n.build || "?")} · ${tagOf(n.exe) ? `<span class="tag blue">${esc(tagOf(n.exe))}</span> ` : ""}${short(n.exe)}${versions.length > 1 && n.exe ? ` <span class="tag warn">机群里有 ${versions.length} 个版本</span>` : ""}`],
       ["配置同步 (HLC)", `${short(n.config_version)} ${n.in_sync ? '<span class="tag ok">已同步</span>' : '<span class="tag warn">落后</span>'}`],
       ["运行时长", s.uptime_seconds !== undefined ? `${dur(s.uptime_seconds)}<span class="hint">　启动于 ${when(s.started_at)}</span>` : '<span class="hint">未上报</span>'],
       ["进程 / 主机内存", `${s.memory_bytes ? bytes(s.memory_bytes) : "—"} / ${s.host_memory_bytes ? bytes(s.host_memory_bytes) : "—"}`],
@@ -2659,16 +2663,43 @@ async function viewFleet() {
   };
   const ph = rel.rollout || { phase: "idle" };
   const relBody = !rel.enabled ? `<div class="empty"><b>本节点没有配置发布公钥</b>配置 <code>--release-key</code> 后，机群才能滚动发布新版本并在失败时自动回退。</div>`
-    : `<dl class="kv pad"><dt>当前发布</dt><dd>${tgt ? `${short(tgt.sha256)}<span class="hint">　${bytes(tgt.size)}，提交于 ${when(tgt.submitted_at)}</span>` : '<span class="hint">没有：各节点运行的是手动安装的版本</span>'}</dd>
-      <dt>进度</dt><dd>${tgt ? `<span class="tag ${ph.phase === "done" ? "ok" : /fail|back|revert/.test(ph.phase) ? "bad" : "warn"}">${PHASE[ph.phase] || esc(ph.phase)}</span>${ph.node ? `　节点 <b>${esc(ph.node)}</b>` : ""}` : "—"}</dd>
-      <dt>试运行期</dt><dd>${rel.trial_seconds} 秒</dd></dl>`;
+    : `<dl class="kv pad"><dt>当前发布</dt><dd>${tgt ? `${tgt.tag ? `<span class="tag blue">${esc(tgt.tag)}</span> ` : ""}${short(tgt.sha256)}<span class="hint">　${bytes(tgt.size)}，提交于 ${when(tgt.submitted_at)}</span>` : '<span class="hint">没有：各节点运行的是手动安装的版本</span>'}</dd>
+      <dt>进度</dt><dd>${tgt ? `<span class="tag ${ph.phase === "done" ? "ok" : /fail|back|revert/.test(ph.phase) ? "bad" : "warn"}">${PHASE[ph.phase] || esc(ph.phase)}</span>${ph.node ? `　节点 <b>${esc(ph.node)}</b>` : ""}${ph.next ? `　下一台 <b>${esc(ph.next)}</b>` : ""}` : "—"}</dd>
+      <dt>试运行期</dt><dd>${rel.trial_seconds} 秒</dd>${!tgt && rel.relayed ? `<dt>协调节点的发布</dt><dd>${esc(rel.relayed.tag || "")} ${short(rel.relayed.sha256)}<span class="hint">　由 ${esc(rel.relayed.coordinator)} 协调，经本机转给轮询本机的节点</span></dd>` : ""}</dl>`;
+  const autoBody = (() => {
+    if (!upd) return '<div class="empty">本节点看不到自动更新设置（加速节点或旧版本）。</div>';
+    const st = upd.settings, a = upd.state, CH = { stable: "正式版", prerelease: "含预发布", pinned: "固定版本" };
+    if (!upd.release_key && !st.enabled) return `<div class="empty"><b>本节点没有配置发布公钥</b>先在每台节点的 fucf.env 里配好 <code>--release-key</code>（公钥），才能自动更新。</div>`;
+    const stTag = a && a.status ? (([cls, txt]) => `<span class="tag ${cls}">${txt}</span>`)(AUTO_STATUS[a.status] || ["", esc(a.status)]) : '<span class="hint">还没检查过</span>';
+    const latest = a && a.latest ? `${esc(a.latest.tag)} ${short(a.latest.sha256)}${a.latest.prerelease ? ' <span class="tag">预发布</span>' : ""}${a.latest.signed ? ' <span class="tag ok">签名有效</span>' : ' <span class="tag warn">未签名或签名无效</span>'}<span class="hint">　发布于 ${when(a.latest.published_at)}</span>` : "—";
+    const skipped = a && a.skipped && a.skipped.length ? a.skipped.map(x => `<div>${esc(x.tag)} ${short(x.sha256)}<span class="hint">　${when(x.at)}：${esc(x.reason)}</span>${admin && upd.is_coordinator ? " " + lk("autoRetry", "重试", { sha: x.sha256 }) : ""}</div>`).join("") : "";
+    const kv = [
+      ["开关", st.enabled ? `<span class="tag ok">已开启</span>${st.paused ? ' <span class="tag warn">已暂停</span>' : ""}` : '<span class="tag">关闭</span>'],
+      ["协调节点", st.coordinator ? `<b>${esc(st.coordinator)}</b>${upd.is_coordinator ? ' <span class="tag ok">本机</span>' : '<span class="hint">　只有它去 GitHub 检查、发起滚动更新</span>'}` : '<span class="hint">开启时默认用本机</span>'],
+      ["仓库与频道", `<span class="mono">${esc(st.repo)}</span>　${CH[st.channel] || esc(st.channel)}${st.channel === "pinned" ? ` <b>${esc(st.pin)}</b>` : ""}<span class="hint">　每 ${st.check_minutes} 分钟检查一次，每台观察 ${st.soak_seconds} 秒</span>`],
+      ["顺序", `${st.order.length ? chips(st.order) + '<span class="hint">　其余按名字，</span>' : '<span class="hint">全节点按名字，</span>'}<span class="hint">协调节点自己排在全节点之后，加速节点最后</span>`],
+      ["状态", st.enabled && upd.is_coordinator ? `${stTag}${a && a.message ? `<span class="hint">　${esc(a.message)}</span>` : ""}${a && a.last_check ? `<div class="hint">上次检查 ${when(a.last_check)}</div>` : ""}` : st.enabled ? `<span class="hint">在 ${esc(st.coordinator)} 的面板里看检查结果</span>` : "—"],
+      ["GitHub 上最新", upd.is_coordinator ? latest : '<span class="hint">—</span>'],
+    ];
+    if (skipped) kv.push(["已跳过", skipped]);
+    const hist = (upd.history || []).slice().reverse();
+    const histTable = table([
+      { label: "开始", fmt: r => when(r.started_at) },
+      { label: "版本", fmt: r => `${r.tag ? esc(r.tag) + " " : ""}${short(r.sha256)}<span class="hint">　${r.trigger === "auto" ? "自动" : "手动"}</span>` },
+      { label: "结果", fmt: r => (([cls, txt]) => `<span class="tag ${cls}">${txt}</span>`)(ROUND[r.state] || ["", esc(r.state)]) + (r.reason ? `<div class="hint">${esc(r.reason)}</div>` : "") + (r.finished_at ? `<div class="hint">结束 ${when(r.finished_at)}</div>` : "") },
+      { label: "各节点", fmt: r => (r.events || []).map(e => `<div>${esc(e.node)} <span class="tag ${e.what === "updated" ? "ok" : "bad"}">${e.what === "updated" ? "已更新" : "已回退"}</span><span class="hint">　${tagOf(e.exe) ? esc(tagOf(e.exe)) + " " : ""}${esc(String(e.exe || "").slice(0, 12))} · ${when(e.at)}${r.before && r.before[e.node] ? `（之前 ${esc(tagOf(r.before[e.node]) || String(r.before[e.node]).slice(0, 12))}）` : ""}</span></div>`).join("") || '<span class="hint">还没有节点动过</span>' },
+    ], hist, null, upd.is_coordinator ? "还没有更新记录" : "更新记录在协调节点的面板里");
+    return `<dl class="kv pad">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl><h4 style="margin:12px 16px 4px">更新记录</h4>${histTable}`;
+  })();
+  const autoActs = upd && admin && f.role !== "accelerate" ? btn("autoEdit", "设置", {}, "sm") + (upd.settings.enabled ? btn("autoPause", upd.settings.paused ? "继续" : "暂停", { paused: upd.settings.paused ? "" : "1" }, "sm") + (upd.is_coordinator ? btn("autoCheck", "立即检查", {}, "pri sm") : "") : "") : "";
   return { title: "机群与节点", sub: `${f.nodes.length} 个节点 · 本机 ${esc(f.node)}（${f.role === "accelerate" ? "加速节点 accelerate" : "对等节点 peer"}）· HLC 配置摘要 ${esc(String(f.config_version).slice(0, 8))} · dashboard.fucloudflare.com 多节点对等托管。`,
     acts: (admin ? btn("nodeEdit", "添加节点", {}, "pri") : "") + btn("retry", "刷新", {}, ""), body:
     `<div class="tiles">${tile("在线节点", `${f.nodes.filter(n => n.online).length} / ${f.nodes.length}`, "", "", "server")}${tile("Peer / Accel", `${f.nodes.filter(n => n.role !== "accelerate").length} / ${f.nodes.filter(n => n.role === "accelerate").length}`, "对等写节点 / 只读加速节点", "", "network")}${
       tile("配置同步", f.nodes.every(n => n.in_sync) ? "全部同步" : `${f.nodes.filter(n => !n.in_sync).length} 个落后`, "HLC/LWW 双向同步", "", "bolt")}${tile("滚动发布", tgt ? PHASE[ph.phase] || ph.phase : "无", tgt ? tgt.sha256.slice(0, 12) : "", "", "code")}</div>` +
     card("节点调度与限流画布", admin ? `<a class="btn sm" href="#/steering">编辑精细调度规则</a>` : "", boardBody) +
     `<div class="nodes">${f.nodes.map(nodeCard).join("")}</div>` +
-    card("版本与滚动发布", admin && rel.enabled && f.role !== "accelerate" ? btn("relNew", "发布新版本", {}, "pri sm") + (tgt ? btn("relWithdraw", "撤回并回退", { sha: tgt.sha256 }, "danger sm") + btn("relForget", "仅忘掉这次发布", { sha: tgt.sha256 }, "sm") : "") : "", relBody) };
+    card("版本与滚动发布", admin && rel.enabled && f.role !== "accelerate" ? btn("relNew", "发布新版本", {}, "pri sm") + (tgt ? btn("relWithdraw", "撤回并回退", { sha: tgt.sha256 }, "danger sm") + btn("relForget", "仅忘掉这次发布", { sha: tgt.sha256 }, "sm") : "") : "", relBody) +
+    card("自动更新（GitHub Releases）", autoActs, autoBody) };
 }
 
 // ---------------------------------------------------------------- shell ----
@@ -3500,6 +3531,29 @@ const A = {
     const sha = [...new Uint8Array(await crypto.subtle.digest("SHA-256", data))].map(b => b.toString(16).padStart(2, "0")).join("");
     await api("PUT", `/releases/${sha}?signature=${encodeURIComponent(v.signature.trim().replace(/^signature=/, ""))}`, data, true);
   }),
+  autoEdit: () => {
+    const st = C.updates.settings;
+    openForm("自动更新设置", [
+      { type: "html", html: '<p class="hint">开启后，协调节点定时看 GitHub 上的新 release，校验签名和 SHA-256 后逐台滚动更新：全节点先、协调节点自己其次、加速节点最后，每台更新后检查健康，失败就自动回退并停下。请在所有节点都升级到带这个功能的版本之后再开启。</p>' },
+      { k: "enabled", label: "开启自动更新", type: "check" },
+      { k: "coordinator", label: "协调节点（留空则用本机 " + (C.updates.this_node || "") + "）", opt: 1 },
+      { k: "channel", label: "频道", type: "select", options: [["stable", "正式版（不含预发布）"], ["prerelease", "含预发布"], ["pinned", "固定到一个版本"]] },
+      { k: "pin", label: "固定的版本 tag（频道为“固定”时必填，如 build-44a278207f07）", opt: 1 },
+      { k: "check_minutes", label: "检查间隔（分钟，5 到 1440）", type: "number", def: 15 },
+      { k: "soak_seconds", label: "每台更新后再观察多久（秒，0 为试运行期的三分之一）", type: "number", def: 60 },
+      { k: "order", label: "全节点的更新顺序（逗号分隔，没写的按名字排在后面）", type: "list", hint: "可用：" + (C.fleet.nodes || []).filter(n => n.role !== "accelerate").map(n => n.name).join(", ") },
+      { k: "repo", label: "仓库（owner/name）", opt: 1 },
+    ], { ...st, coordinator: st.coordinator || "", pin: st.pin || "", order: st.order.join(", ") }, async v => {
+      await api("PATCH", "/fleet/updates", { ...v, coordinator: v.coordinator || "", pin: v.pin || "", repo: v.repo || "" });
+    });
+  },
+  autoPause: async d => {
+    const pause = d.paused === "1";
+    if (pause && !(await confirmBox("暂停自动更新？", "正在更新的那台会走完，之后不再更新下一台，也不会发起新的更新；失败后的回退不受影响。", "暂停", false))) return;
+    await api("PATCH", "/fleet/updates", { paused: pause }); toast(pause ? "已暂停" : "已继续"); render();
+  },
+  autoCheck: async () => { const r = await api("POST", "/fleet/updates/check"); const a = r.state || {}; toast((AUTO_STATUS[a.status] || ["", a.status])[1] + (a.message ? "：" + a.message : "")); render(); },
+  autoRetry: async d => { if (await confirmBox("重试这个版本？", "会重新开始滚动更新这个版本。", "重试", false)) { await api("POST", "/fleet/updates/retry", { sha256: d.sha }); toast("已重新开始"); render(); } },
   relWithdraw: async d => { if (await confirmBox("撤回当前版本？", "节点将逐台回退到之前的版本。", "撤回并回退")) { await api("DELETE", "/releases/" + d.sha); toast("已撤回，回退中"); render(); } },
   relForget: async d => { if (await confirmBox("忘掉这次发布？", "各节点保持当前版本不变。", "忘掉", false)) { await api("DELETE", `/releases/${d.sha}?forget=true`); toast("已忘掉"); render(); } },
   steerEdit: d => openForm(d.id ? "编辑规则" : "添加规则", [

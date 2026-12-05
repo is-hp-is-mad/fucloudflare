@@ -45,6 +45,8 @@ pub struct ApiState {
     pub started_at: String,
     /// The binaries this node runs and, on the primary, their roll-out.
     pub releases: Arc<crate::release::Releases>,
+    /// Rolling updates from GitHub releases (crate::autoupdate).
+    pub auto_update: Arc<crate::autoupdate::AutoUpdater>,
     /// The people who may use the panel.
     pub accounts: Arc<Accounts>,
     /// This node, as it describes itself.
@@ -125,6 +127,9 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/fleet/airports", get(fleet_airports))
         .route("/fleet/locate", post(fleet_locate))
         .route("/fleet/security", get(get_fleet_security).put(put_fleet_security).patch(put_fleet_security))
+        .route("/fleet/updates", get(get_auto_update).put(put_auto_update).patch(put_auto_update))
+        .route("/fleet/updates/check", post(check_auto_update))
+        .route("/fleet/updates/retry", post(retry_auto_update))
         .route("/user", get(user_details))
         .route("/user/tokens", get(list_tokens).post(create_token))
         .route("/user/tokens/verify", get(verify_token))
@@ -4788,6 +4793,48 @@ async fn put_fleet_security(State(st): St, bytes: Bytes) -> ApiResult {
     ok(next.view())
 }
 
+// ------------------------------------------- rolling updates from GitHub ----
+
+/// The settings, what the coordinator found on GitHub, and the roll-outs
+/// this node ran (with what each node ran before and after).
+async fn get_auto_update(State(st): St) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::NotFound.into());
+    }
+    ok(st.auto_update.view(&st.node()))
+}
+
+/// Change the settings (the fields given). Turned on without a coordinator,
+/// this node becomes it.
+async fn put_auto_update(State(st): St, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let patch: Value = body(&bytes)?;
+    st.auto_update.configure(patch).await?;
+    get_auto_update(State(st)).await
+}
+
+/// Look at GitHub now (on the coordinator).
+async fn check_auto_update(State(st): St) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    st.auto_update.check_now().await.map_err(|e| ApiError(StatusCode::CONFLICT, 1005, e))?;
+    get_auto_update(State(st)).await
+}
+
+/// Roll a release out again whose roll-out failed (`{"sha256": ...}`).
+async fn retry_auto_update(State(st): St, bytes: Bytes) -> ApiResult {
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let req: Value = body(&bytes)?;
+    let sha256 = req["sha256"].as_str().ok_or_else(|| bad("'sha256' is required"))?.to_ascii_lowercase();
+    st.auto_update.retry(&sha256).await.map_err(|e| ApiError(StatusCode::CONFLICT, 1005, e))?;
+    get_auto_update(State(st)).await
+}
+
 /// Legacy state endpoint (compat for older tools/replicas).
 async fn replication_state(State(st): St, Query(q): Params) -> ApiResult {
     let version = st.store.version();
@@ -5079,6 +5126,12 @@ async fn submit_release(State(st): St, Path(sha256): Path<String>, Query(q): Par
         return Err(StoreError::ReadOnly.into());
     }
     let signature = q.get("signature").cloned().ok_or_else(|| bad("'signature' is required"))?;
+    let auto = st.store.auto_update();
+    if auto.enabled && !auto.is_coordinator(&st.node()) {
+        // the nodes follow the coordinator's roll-outs only
+        let message = format!("rolling updates from GitHub are on and {} coordinates them: upload the release there", auto.coordinator);
+        return Err(ApiError(StatusCode::CONFLICT, 1005, message));
+    }
     let deaf: Vec<String> =
         st.fleet.views(&st.store.version(), "", "").into_iter().filter(|p| p.online && p.exe.is_empty()).map(|p| p.name).collect();
     if !deaf.is_empty() {
@@ -5905,6 +5958,8 @@ pub(crate) mod tests {
             front: None,
             detected: Arc::default(),
         });
+        let auto_update =
+            crate::autoupdate::AutoUpdater::new(store.clone(), fleet.clone(), releases.clone(), Arc::new(crate::autoupdate::EdgeHttp { edge: edge.clone() }), dir);
         Arc::new(ApiState {
             reports: Arc::new(crate::reports::Reports::new(stats.clone(), waf.clone(), fleet.clone(), edge.rtt.clone(), edge.page_shield.clone(), || "au".to_string())),
             store,
@@ -5921,6 +5976,7 @@ pub(crate) mod tests {
             edge_ips: vec![],
             node_name: Some("au".into()),
             started_at: "2026-01-01T00:00:00Z".into(),
+            auto_update,
             releases,
             accounts,
             info,
@@ -7132,6 +7188,44 @@ pub(crate) mod tests {
         let other = format!("Bearer {}", crate::fleetkey::issue("test-token", "tyo2").unwrap());
         let (sc, _, _) = call_raw(&mut app, "GET", "/client/v4/replication/sync?since=0", vec![("authorization", other.as_str())], vec![]).await;
         assert_eq!(sc, StatusCode::OK, "the other nodes' credentials still work");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Rolling updates from GitHub releases: the settings, checked; the
+    /// coordinator alone looks at GitHub and takes uploads.
+    #[tokio::test]
+    async fn rolling_updates_from_github_have_one_coordinator() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-autoupdate-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let h = vec![("authorization", "Bearer test-token"), ("content-type", "application/json")];
+        let (sc, _, b) = call_raw(&mut app, "GET", "/client/v4/fleet/updates", h.clone(), vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!((&v["result"]["settings"]["enabled"], &v["result"]["this_node"], &v["result"]["release_key"]), (&json!(false), &json!("au"), &json!(false)));
+        assert_eq!(v["result"]["settings"]["channel"], "stable");
+        // this node has no release key: it cannot coordinate
+        let (sc, _, b) = call_raw(&mut app, "PATCH", "/client/v4/fleet/updates", h.clone(), br#"{"enabled":true}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&b));
+        assert!(!st.store.auto_update().enabled);
+        let (sc, _, _) = call_raw(&mut app, "PATCH", "/client/v4/fleet/updates", h.clone(), br#"{"enabled":true,"coordinator":"sgp","channel":"pinned"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "pinned without a tag");
+        let (sc, _, b) = call_raw(&mut app, "PATCH", "/client/v4/fleet/updates", h.clone(), br#"{"enabled":true,"coordinator":"SGP","order":["eu","us"]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!((&v["result"]["settings"]["coordinator"], &v["result"]["is_coordinator"]), (&json!("sgp"), &json!(false)));
+        // only the coordinator looks, and takes uploads
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/fleet/updates/check", h.clone(), vec![]).await;
+        assert!(sc == StatusCode::CONFLICT && String::from_utf8_lossy(&b).contains("sgp"), "{sc} {}", String::from_utf8_lossy(&b));
+        let uri = format!("/client/v4/releases/{}?signature=x", "0".repeat(64));
+        let (sc, _, b) = call_raw(&mut app, "PUT", &uri, h.clone(), b"binary".to_vec()).await;
+        assert!(sc == StatusCode::CONFLICT && String::from_utf8_lossy(&b).contains("sgp"), "{sc} {}", String::from_utf8_lossy(&b));
+        let (sc, _, _) = call_raw(&mut app, "POST", "/client/v4/fleet/updates/retry", h.clone(), format!(r#"{{"sha256":"{}"}}"#, "0".repeat(64)).into_bytes()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        // viewers read, only admins change
+        assert!(permitted(Role::Viewer, &axum::http::Method::GET, "/fleet/updates"));
+        assert!(!permitted(Role::Viewer, &axum::http::Method::PATCH, "/fleet/updates"));
+        assert!(!permitted(Role::Editor, &axum::http::Method::POST, "/fleet/updates/check"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

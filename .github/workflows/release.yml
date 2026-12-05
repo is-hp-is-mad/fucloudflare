@@ -14,6 +14,8 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
     env:
       GH_TOKEN: ${{ github.token }}
       SHA: ${{ inputs.sha }}
@@ -33,7 +35,18 @@ jobs:
           (cd dist && sha256sum -c fucf-linux-x86_64.sha256)
           [ "$(cat dist/COMMIT)" = "$SHA" ]
       - name: publish
+        id: publish
         run: |
           TAG="build-${SHA:0:12}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           gh release view "$TAG" >/dev/null 2>&1 && { echo "$TAG is published already"; exit 0; }
           gh release create "$TAG" dist/fucf-linux-x86_64 dist/fucf-linux-x86_64.sha256 --target "$SHA" --title "$TAG" --notes "The binary built and tested by ci run $RUN."
+
+  # the nodes take a release by themselves only when it is signed with the
+  # fleet's key (rolling updates from GitHub): see release-sign.yml
+  sign:
+    needs: publish
+    uses: ./.github/workflows/release-sign.yml
+    with:
+      tag: ${{ needs.publish.outputs.tag }}
+    secrets: inherit
