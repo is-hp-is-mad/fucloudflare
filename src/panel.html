@@ -1096,8 +1096,10 @@ function xbMount(box, fresh) {
   box.addEventListener("click", e => {
     const m = e.target.closest("[data-xbm]");
     if (m) return void mode(m.dataset.xbm);
-    const b = e.target.closest("[data-xb]");
-    if (!b) return;
+    // the actions are buttons; the box itself also carries data-xb, and a redraw on any other click
+    // would throw away the select or input being clicked (an open dropdown closed at once)
+    const b = e.target.closest("button[data-xb]");
+    if (!b || !b.dataset.xb) return;
     const gi = Number(b.dataset.g), ci = Number(b.dataset.c), G = st.groups;
     let focus = "";
     if (b.dataset.xb === "add") { const last = G[gi][G[gi].length - 1]; G[gi].push({ ...xbBlank(), f: last ? last.f : xbBlank().f, op: last && XB_OPS[xbField(last.f).t][0][0] || "eq" }); focus = `.xb-row[data-g="${gi}"][data-c="${G[gi].length - 1}"] [data-k="f"]`; }
@@ -1175,7 +1177,7 @@ function collect(fields, form) {
     else if (f.type === "list") o[f.k] = el.value.split(f.spaced ? /[,\n]+/ : /[,\s]+/).map(x => x.trim()).filter(Boolean);
     else if (f.type === "numlist") o[f.k] = el.value.split(/[,\s]+/).filter(Boolean).map(Number);
     else if (f.type === "json") { try { o[f.k] = JSON.parse(el.value || "{}"); } catch { throw new Error(`“${f.label}”不是合法的 JSON`); } }
-    else if (f.type === "expr") { const box = el.closest("[data-xb]"), bad = box && box._xbErr ? box._xbErr() : ""; if (bad) throw new Error(bad); o[f.k] = el.value.trim(); }
+    else if (f.type === "expr") { const box = el.closest("div.xb[data-xb]"), bad = box && box._xbErr ? box._xbErr() : ""; if (bad) throw new Error(bad); o[f.k] = el.value.trim(); }
     else o[f.k] = el.value === "" && f.opt ? null : el.value;
   }
   return o;
@@ -1216,7 +1218,7 @@ function openForm(title, fields, values, onSave, wide) {
     try { await onSave(collect(fields, form)); close(); toast("已保存"); render(); }
     catch (ex) { err.textContent = ex.message; save.disabled = false; }
   };
-  form.querySelectorAll("[data-xb]").forEach(box => xbMount(box, !values.id));
+  form.querySelectorAll("div.xb[data-xb]").forEach(box => xbMount(box, !values.id));
   form.addEventListener("change", e => {
     const d = form.querySelector(`[data-optdesc="${e.target.name}"]`), f = d && fields.find(f => f.k === e.target.name);
     if (f) d.textContent = (f.options.find(o => String(o[0]) === e.target.value) || [])[2] || "";
