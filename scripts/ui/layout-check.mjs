@@ -19,6 +19,8 @@ const opens = [
   ["leaked-cred-form", `#/zone/${zone}/security`, 'button[data-act="leakedCredEdit"]'],
   ["signed-url-paths-form", `#/zone/${zone}/security`, 'button[data-act="signedUrlPaths"]'],
   ["token-form", "#/account", 'button[data-act="tokAdd"]'],
+  ["proxy-rule-form", "#/proxy", 'button[data-act="proxyEdit"]'],
+  ["proxy-import-form", "#/proxy", 'button[data-act="proxyImport"]'],
 ];
 
 // runs in the page: what is wrong with the layout of what is on screen now
