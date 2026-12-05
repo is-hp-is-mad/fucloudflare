@@ -1400,7 +1400,7 @@ const PHASES = [
 async function rulesetSection(zid) {
   const have = new Set((await api("GET", `/zones/${zid}/rulesets`)).map(r => r.phase));
   const rows = PHASES.map(([phase, label]) => ({ phase, label, used: have.has(phase) }));
-  const cols = [{ k: "label", label: "对应规则" }, { k: "phase", label: "阶段", fmt: r => `<code>${esc(r.phase)}</code>` }, { k: "used", label: "有规则" }];
+  const cols = [{ k: "label", label: "对应规则" }, { k: "phase", label: "阶段", cls: "nw", fmt: r => `<code>${esc(r.phase)}</code>` }, { k: "used", label: "有规则" }];
   return card("Rulesets（Cloudflare 格式）", "", `<p class="hint">与上面是同一批规则，按 Cloudflare Rulesets API 的写法查看或整体替换，可直接用于 Terraform 的 cloudflare_ruleset。这里写不了的字段会报错，不会被忽略。</p>` +
     table(cols, rows, r => lk("rulesetEdit", "查看 / 编辑 JSON", { phase: r.phase })));
 }
@@ -1611,7 +1611,7 @@ async function viewOverview() {
     { label: "本月 CDN 流量", fmt: limitCell },
     { label: "边缘缓存", fmt: n => { const ca = (n.status || {}).cache; return ca ? `${num(ca.objects)} · ${bytes(ca.bytes)}` : "—"; } },
     { label: "内存 / 负载", fmt: n => { const s = n.status || {}; const mem = s.memory_bytes ? bytes(s.memory_bytes) : "—"; const ld = s.load && s.load.length ? s.load[0].toFixed(2) : "—"; return `<span class="mono">${mem} · ${ld}</span>`; } },
-    { label: "运行", fmt: n => { const s = n.status || {}; return s.uptime_seconds !== undefined ? dur(s.uptime_seconds) : "—"; }, cls: "num" },
+    { label: "运行", fmt: n => { const s = n.status || {}; return s.uptime_seconds !== undefined ? dur(s.uptime_seconds) : "—"; }, cls: "num nw" },
   ], nodes, null, "<b>还没有节点</b>"));
 
   const zoneTable = card(`域名 24h 访问与缓存排行 <span class="cnt">${zones.length}</span>`, '<a href="#/zones">全部域名</a>', table([
@@ -2006,7 +2006,7 @@ async function aiCrawlersCard(z) {
       sw("is_robots_txt_managed", s.is_robots_txt_managed === true, "托管 robots.txt")) +
     `<p class="hint">规则里可以用 <code>fcf.bot.ai_crawler</code>（是不是名单里的 AI 爬虫）和 <code>fcf.bot.ai_crawler.purpose</code>（<code>training</code> / <code>search</code> / <code>assistant</code>）写自己的策略。只按 User-Agent 判断：伪装成浏览器的爬虫这里认不出来。</p>` +
     table([{ label: "名字", fmt: r => `<span class="mono">${esc(r.token || "—")}</span>` }, { label: "运营方", k: "operator" },
-      { label: "用途", fmt: r => esc(AI_PURPOSES[r.purpose] || r.purpose || "—") },
+      { label: "用途", cls: "nw", fmt: r => esc(AI_PURPOSES[r.purpose] || r.purpose || "—") },
       { label: "可拦截", fmt: r => r.user_agent === true ? show(true) : '<span class="hint">只在 robots.txt 里有效</span>' }], rows, null, empty, "aiCrawlers"));
 }
 async function pageShieldCard(z) {
