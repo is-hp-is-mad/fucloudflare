@@ -113,7 +113,7 @@ fn find_rule<'a>(
 
 fn conditions_hold(r: &LocalProxyRule, path: &str, req: Option<&ReqView>) -> bool {
     match req {
-        Some(req) if !r.matcher.is_empty() => super::proxy_match::holds(&r.matcher, path, req),
+        Some(req) if !r.matcher.is_empty() => super::proxy_match::holds_with(&r.matcher, path, req, &r.vars),
         _ => true,
     }
 }
@@ -269,10 +269,12 @@ pub fn strip_stamped(resp: &mut Response<Body>) {
 /// The answer of a rule with `mask_upstream_errors` when no upstream could be
 /// reached: the same bare 404 as for an upstream's own error (Caddy's
 /// `handle_errors`), so a probe cannot tell a dead backend from a missing page.
+/// Never kept by a cache in between, so it does not outlast the error.
 fn masked(rule: &LocalProxyRule, vars: &Vars) -> Response<Body> {
     let mut out = Response::new(full(Bytes::from_static(b"not found")));
     *out.status_mut() = StatusCode::NOT_FOUND;
     out.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    out.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     finish(rule, vars, out.headers_mut());
     out
 }
@@ -414,6 +416,8 @@ async fn serve_rule(
         .or_else(|| req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).map(str::to_string))
         .unwrap_or_else(|| host.to_string());
     let mut vars = Vars::new(host, &orig_host_header, ssl, req.method(), req.uri().path(), req.uri().query(), req.headers(), ip);
+    vars.server_name = req.extensions().get::<super::TlsInfo>().map(|t| t.server_name.clone()).unwrap_or_default();
+    vars.set_vars(&rule.vars);
     vars.capture(&rule.matcher);
 
     if let Some(ba) = &rule.basic_auth {
@@ -1299,6 +1303,7 @@ mod tests {
         let (parts, body) = get("dead.example.com").await;
         assert_eq!((parts.status, body.as_str()), (StatusCode::NOT_FOUND, "not found"));
         assert!(parts.headers.get("server").is_none());
+        assert_eq!(parts.headers.get("cache-control").map(|v| v.to_str().unwrap()), Some("private, no-store"));
         assert!(parts.headers.get("fucf-ray").is_none());
 
         // a rule that strips nothing keeps what the edge adds, and its error page
@@ -1500,6 +1505,15 @@ mod tests {
             "file_root": files.to_string_lossy(), "try_files": ["{path}", "/index.html"] }));
         save(json!({ "name": "gone", "hosts": ["m.example"], "path_prefix": "/gone", "strip_prefix": true,
             "file_root": files.to_string_lossy(), "try_files": ["{path}", "=410"] }));
+        // Caddy's `vars` and `vars @m ...`: the conditional one is its own rule, ahead
+        save(json!({ "name": "who-v6", "priority": 1, "hosts": ["m.example"], "path_prefix": "/who", "exact_path": true,
+            "match": {"header_regex": {"CF-Connecting-IP": "^(24[0-9]|25[0-5])\\."}, "expression": "{host}.endsWith('.example') && {vars.client_ip} != ''"},
+            "vars": {"client_ip": "{http.request.header.CF-Connecting-IPv6}"},
+            "respond": {"status": 200, "body": "v6 {http.vars.client_ip}"} }));
+        save(json!({ "name": "who", "priority": 2, "hosts": ["m.example"], "path_prefix": "/who", "exact_path": true,
+            "match": {"vars": {"{http.request.tls.server_name}": [""]}},
+            "vars": {"client_ip": "{http.request.header.CF-Connecting-IP}"},
+            "respond": {"status": 200, "body": "v4 {vars.client_ip}"} }));
 
         let edge = make_edge(store.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1562,6 +1576,12 @@ mod tests {
         let last: serde_json::Value = serde_json::from_str(std::fs::read_to_string(logs.join("m-private.log")).unwrap().lines().last().unwrap()).unwrap();
         assert_eq!(last["status"], 200);
         assert_eq!(last["user_id"], "alice");
+
+        // vars, a vars matcher on the (here empty) SNI, and an expression reading vars
+        let got = ask(get("CF-Connecting-IP: 250.1.2.3\r\nCF-Connecting-IPv6: 2001:db8::1\r\n", "GET /who")).await;
+        assert!(got.ends_with("v6 2001:db8::1"), "{got}");
+        let got = ask(get("CF-Connecting-IP: 203.0.113.9\r\n", "GET /who")).await;
+        assert!(got.ends_with("v4 203.0.113.9"), "{got}");
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(files);
         let _ = std::fs::remove_dir_all(logs);

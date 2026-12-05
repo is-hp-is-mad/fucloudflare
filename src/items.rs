@@ -1712,6 +1712,18 @@ pub struct ProxyMatch {
     /// Each of these must NOT match (Caddy's `not`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not: Vec<ProxyMatch>,
+    /// Caddy's `vars` matcher: a placeholder (`{http.request.tls.server_name}`)
+    /// or a variable of the rule's `vars` -> accepted values (`*` wildcards).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, Vec<String>>,
+    /// Caddy's `vars_regexp`: a placeholder or variable -> a regular
+    /// expression its value must match (groups: `{re.<name>.1}`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars_regex: BTreeMap<String, String>,
+    /// Caddy's `expression` matcher (a part of CEL, see `crate::celexpr`),
+    /// e.g. `{http.request.tls.server_name} in ['a.example', 'b.example']`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
 }
 
 impl ProxyMatch {
@@ -1770,6 +1782,26 @@ impl ProxyMatch {
             header_regex.insert(name, v);
         }
         self.header_regex = header_regex;
+        for (k, values) in &mut self.vars {
+            check_var_key("match.vars", k)?;
+            for v in values.iter_mut() {
+                if v.len() > 1024 {
+                    return invalid("match.vars: values are limited to 1024 characters");
+                }
+            }
+        }
+        for (k, v) in &self.vars_regex {
+            check_var_key("match.vars_regex", k)?;
+            check_regex("match.vars_regex", v)?;
+        }
+        if let Some(e) = &mut self.expression {
+            *e = e.trim().to_string();
+            if e.is_empty() {
+                self.expression = None;
+            } else if let Err(err) = crate::celexpr::parse(e) {
+                return invalid(format!("match.expression: {err}"));
+            }
+        }
         if self.query.keys().any(|k| k.is_empty() || k.len() > 256) {
             return invalid("match.query: parameter names are 1-256 characters");
         }
@@ -1787,6 +1819,18 @@ impl ProxyMatch {
         }
         Ok(())
     }
+}
+
+/// A `vars` key: a placeholder (`{host}`) or a variable name.
+fn check_var_key(what: &str, k: &str) -> Result<(), StoreError> {
+    let name = match k.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+        Some(inner) => inner,
+        None => k,
+    };
+    if name.is_empty() || name.len() > 128 || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':')) {
+        return invalid(format!("{what}: '{k}' is not a placeholder or variable name"));
+    }
+    Ok(())
 }
 
 /// `203.0.113.7`, `203.0.113.0/24`, `2001:db8::/32`: the network and its prefix length.
@@ -1915,6 +1959,11 @@ pub struct LocalProxyRule {
     /// `--proxy-log-dir` (nodes without it write nothing).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_log: Option<String>,
+    /// Variables set for each request the rule takes (Caddy's `vars`):
+    /// name -> value (placeholders allowed), read back as `{vars.<name>}`
+    /// and by the `vars` / `vars_regex` / `expression` conditions.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
     /// Catch-all fallback rule (used on Hysteria 2 masquerade front or unmatched proxy hosts).
     pub is_fallback: bool,
     /// Lower runs first.
@@ -1958,6 +2007,7 @@ impl Default for LocalProxyRule {
             basic_auth: None,
             forward_auth: None,
             access_log: None,
+            vars: BTreeMap::new(),
             is_fallback: false,
             priority: 0,
             enabled: true,
@@ -2108,6 +2158,17 @@ impl LocalProxyRule {
             *map = normalized;
         }
         self.matcher.validate(0)?;
+        if self.vars.len() > 32 {
+            return invalid("vars: at most 32 variables");
+        }
+        for (k, v) in &self.vars {
+            if k.is_empty() || k.len() > 64 || !k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+                return invalid(format!("vars: '{k}' is not a variable name (letters, digits, '_', '-', '.')"));
+            }
+            if v.len() > 1024 {
+                return invalid("vars: values are limited to 1024 characters");
+            }
+        }
         for t in &mut self.try_files {
             *t = t.trim().to_string();
             let ok = match t.strip_prefix('=') {

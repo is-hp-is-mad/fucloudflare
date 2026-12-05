@@ -715,6 +715,9 @@ pub struct TlsInfo {
     /// The visitor presented a client certificate that `--mtls-ca` verified
     /// (see [`mtls`]); false wherever that is not known.
     pub client_cert_verified: bool,
+    /// The server name the client asked for (lower case), empty when none
+    /// or not known (`{http.request.tls.server_name}`).
+    pub server_name: String,
 }
 
 /// Is this a gRPC request? (gRPC-Web is not: that one is plain HTTP.)
@@ -2428,7 +2431,7 @@ impl Edge {
             let snap_cgi = self.store.snapshot();
             let listener_cgi = req.extensions().get::<proxy::ListenerInfo>().cloned();
             let node_name_cgi = self.node_name.get().map(String::as_str);
-            let view = proxy_match::ReqView { method: req.method(), headers: req.headers(), query: req.uri().query(), ip };
+            let view = proxy_match::ReqView::of(&req, ip, &host);
             if let Some(rule) = proxy::match_request(
                 &snap_cgi.local_proxy_rules,
                 node_name_cgi,
@@ -2537,7 +2540,7 @@ impl Edge {
 
         let listener = req.extensions().get::<proxy::ListenerInfo>().cloned();
         let node_name = self.node_name.get().map(String::as_str);
-        let view = proxy_match::ReqView { method: req.method(), headers: req.headers(), query: req.uri().query(), ip };
+        let view = proxy_match::ReqView::of(&req, ip, &host);
         if let Some(rule) = proxy::match_request(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path(), &view).cloned() {
             return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
         }
@@ -2546,7 +2549,7 @@ impl Edge {
             if snap.find_zone(&host).is_some_and(|z| z.is_decoy(&host)) {
                 return Err(EdgeError::hang_up(format!("{host} is a decoy name")));
             }
-            let view = proxy_match::ReqView { method: req.method(), headers: req.headers(), query: req.uri().query(), ip };
+            let view = proxy_match::ReqView::of(&req, ip, &host);
             if let Some(rule) = proxy::match_fallback_request(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path(), &view).cloned() {
                 return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
             }
@@ -3634,6 +3637,7 @@ async fn serve_with_options(
                                 _ => "TLSv1.3",
                             },
                             sni: session.server_name().is_some(),
+                            server_name: session.server_name().map(str::to_ascii_lowercase).unwrap_or_default(),
                             kex: session.negotiated_key_exchange_group().map(|group| format!("{:?}", group.name())).unwrap_or_default(),
                             ja4: fingerprint,
                             // rustls keeps a client's certificates only once the verifier took them

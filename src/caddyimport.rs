@@ -35,6 +35,8 @@ struct Tok {
     line: usize,
     end: usize,
     quoted: bool,
+    /// The quote it was written in (`"` or a backtick), or a space.
+    raw_quote: char,
 }
 
 fn substitute_env(src: &str, opts: &Options, warnings: &mut Vec<String>) -> String {
@@ -96,7 +98,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 }
                 text.push(ch);
             }
-            out.push(Tok { text, line: start, end: line, quoted: true });
+            out.push(Tok { text, line: start, end: line, quoted: true, raw_quote: q });
             continue;
         }
         if c == '<' && chars.get(i + 1) == Some(&'<') {
@@ -106,7 +108,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             text.push(chars[i]);
             i += 1;
         }
-        out.push(Tok { text, line: start, end: line, quoted: false });
+        out.push(Tok { text, line: start, end: line, quoted: false, raw_quote: ' ' });
     }
     Ok(out)
 }
@@ -118,6 +120,9 @@ struct Line {
     args: Vec<String>,
     block: Option<Vec<Line>>,
     line: usize,
+    /// Which of the arguments were written in double quotes (an
+    /// expression keeps them as string literals); may be shorter than args.
+    quoted: Vec<bool>,
 }
 
 fn is(t: &Tok, s: &str) -> bool {
@@ -139,6 +144,7 @@ fn parse_lines(toks: &[Tok], i: &mut usize, nested: bool) -> Result<Vec<Line>, S
         }
         let line_no = t.line;
         let mut args = Vec::new();
+        let mut quoted = Vec::new();
         let mut last_end = t.line;
         let mut block = None;
         while let Some(t) = toks.get(*i) {
@@ -154,10 +160,11 @@ fn parse_lines(toks: &[Tok], i: &mut usize, nested: bool) -> Result<Vec<Line>, S
                 break;
             }
             args.push(t.text.clone());
+            quoted.push(t.quoted && t.raw_quote == '"');
             last_end = t.end;
             *i += 1;
         }
-        out.push(Line { args, block, line: line_no });
+        out.push(Line { args, block, line: line_no, quoted });
     }
 }
 
@@ -290,6 +297,8 @@ struct Mods {
     /// `handle_errors` answering with an error, or `reverse_proxy`'s
     /// `handle_response` for 4xx/5xx doing so: `mask_upstream_errors`.
     mask_errors: Option<bool>,
+    /// `vars`: variables of the rule.
+    vars: BTreeMap<String, String>,
 }
 
 impl Mods {
@@ -298,6 +307,7 @@ impl Mods {
         self.strip_req.extend(o.strip_req.iter().cloned());
         self.set_resp.extend(o.set_resp.clone());
         self.strip_resp.extend(o.strip_resp.iter().cloned());
+        self.vars.extend(o.vars.clone());
         macro_rules! take {
             ($f:ident) => {
                 if o.$f.is_some() {
@@ -406,7 +416,8 @@ pub fn import(text: &str, opts: &Options) -> Result<Imported, String> {
     let mut rules = Vec::new();
     let mut priority = opts.priority;
     for (addrs, block, line) in sites {
-        let block = expand_imports(&mut ctx, block, 0)?;
+        let mut block = expand_imports(&mut ctx, block, 0)?;
+        rename_captures(&mut block);
         for site in site_addresses(&mut ctx, &addrs, line) {
             let mut routes = Vec::new();
             let matchers = BTreeMap::new();
@@ -429,6 +440,64 @@ pub fn import(text: &str, opts: &Options) -> Result<Imported, String> {
         ctx.warnings.push("file_server rules serve files only from directories the node allows with --file-root-allow".into());
     }
     Ok(Imported { rules, warnings: ctx.warnings })
+}
+
+/// Caddy names the groups of `header_regexp` and `vars_regexp` after their
+/// matcher (`{re.<matcher>.1}`); a rule keeps them by header or variable
+/// (`{re.user-agent.1}`). Placeholders are renamed so.
+fn rename_captures(block: &mut [Line]) {
+    fn collect(lines: &[Line], names: &mut BTreeMap<String, String>) {
+        for l in lines {
+            if let Some(name) = l.args.first().and_then(|a| a.strip_prefix('@')) {
+                let defs: Vec<Vec<String>> = match &l.block {
+                    Some(b) => b.iter().map(|x| x.args.clone()).collect(),
+                    None => vec![l.args[1..].to_vec()],
+                };
+                for d in defs {
+                    let key = match d.as_slice() {
+                        [k, f, _] if k == "header_regexp" => Some((None, f.to_ascii_lowercase())),
+                        [k, cap, f, _] if k == "header_regexp" => Some((Some(cap.clone()), f.to_ascii_lowercase())),
+                        [k, v, _] if k == "vars_regexp" => Some((None, v.trim_start_matches('{').trim_end_matches('}').to_string())),
+                        [k, cap, v, _] if k == "vars_regexp" => Some((Some(cap.clone()), v.trim_start_matches('{').trim_end_matches('}').to_string())),
+                        _ => None,
+                    };
+                    if let Some((cap, key)) = key {
+                        names.insert(name.to_string(), key.clone());
+                        if let Some(c) = cap {
+                            names.insert(c, key);
+                        }
+                    }
+                }
+            }
+            if let Some(b) = &l.block {
+                collect(b, names);
+            }
+        }
+    }
+    fn rewrite(lines: &mut [Line], re: &regex::Regex, names: &BTreeMap<String, String>) {
+        for l in lines {
+            for a in &mut l.args {
+                if a.contains("{re.") || a.contains("{http.regexp.") {
+                    *a = re
+                        .replace_all(a, |c: &regex::Captures| match names.get(&c[2]) {
+                            Some(k) => format!("{{re.{k}.{}}}", &c[3]),
+                            None => c[0].to_string(),
+                        })
+                        .into_owned();
+                }
+            }
+            if let Some(b) = &mut l.block {
+                rewrite(b, re, names);
+            }
+        }
+    }
+    let mut names = BTreeMap::new();
+    collect(block, &mut names);
+    if names.is_empty() {
+        return;
+    }
+    let re = regex::Regex::new(r"\{(re|http\.regexp)\.([^.{}]+)\.([^{}]+)\}").expect("valid");
+    rewrite(block, &re, &names);
 }
 
 fn expand_imports(ctx: &mut Ctx, lines: Vec<Line>, depth: usize) -> Result<Vec<Line>, String> {
@@ -581,6 +650,47 @@ fn matcher_cond(ctx: &mut Ctx, tok: &str, named: &BTreeMap<String, Option<Cond>>
     Some(Cond::from_path(tok))
 }
 
+/// A `vars` matcher's key as the rule keeps it: `{placeholder}` or a variable name.
+fn var_key(k: &str) -> String {
+    k.to_string()
+}
+
+const MATCHER_KINDS: &[&str] = &[
+    "path", "path_regexp", "method", "header", "header_regexp", "query", "remote_ip", "client_ip", "host", "not", "expression", "protocol", "vars", "vars_regexp", "file",
+];
+
+/// `@name <...>` on one line: a matcher, or (Caddy's shorthand) an expression.
+fn inline_matcher(l: &Line) -> Vec<Line> {
+    let args = &l.args[1..];
+    let quoted = l.quoted.get(1..).unwrap_or(&[]).to_vec();
+    match args {
+        [one] if !MATCHER_KINDS.contains(&one.as_str()) && (one.contains(char::is_whitespace) || one.contains('(') || one.contains("==")) => {
+            vec![Line { args: vec!["expression".into(), one.clone()], block: None, line: l.line, quoted: vec![] }]
+        }
+        _ => vec![Line { args: args.to_vec(), block: None, line: l.line, quoted }],
+    }
+}
+
+/// The text of an `expression` matcher: one argument as it is, or the
+/// arguments with the double-quoted ones as string literals.
+fn expression_text(l: &Line) -> String {
+    let vals = &l.args[1..];
+    if let [one] = vals {
+        return one.clone();
+    }
+    vals.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            if l.quoted.get(i + 1).copied().unwrap_or(false) {
+                format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                v.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn define_matcher(ctx: &mut Ctx, lines: &[Line], line: usize) -> Option<Cond> {
     let mut c = Cond::all();
     let mut paths = Vec::new();
@@ -633,10 +743,52 @@ fn define_matcher(ctx: &mut Ctx, lines: &[Line], line: usize) -> Option<Cond> {
                 }
             }
             "host" => c.hosts = Some(vals.iter().map(|h| h.to_ascii_lowercase()).collect()),
+            "expression" => {
+                let src = expression_text(l);
+                if let Err(e) = crate::celexpr::parse(&src) {
+                    ctx.warn(l.line, format!("expression {src}: {e}; the directives that use it are skipped"));
+                    return None;
+                }
+                c.m.expression = Some(match c.m.expression.take() {
+                    Some(prev) => format!("({prev}) && ({src})"),
+                    None => src,
+                });
+            }
+            "protocol" => {
+                let p = vals.first().cloned().unwrap_or_default().to_ascii_lowercase();
+                let e = match p.as_str() {
+                    "https" | "http" | "grpc" => format!("protocol('{p}')"),
+                    _ => {
+                        ctx.warn(l.line, format!("protocol {p}: only http, https and grpc are told apart; the directives that use it are skipped"));
+                        return None;
+                    }
+                };
+                c.m.expression = Some(match c.m.expression.take() {
+                    Some(prev) => format!("({prev}) && {e}"),
+                    None => e,
+                });
+            }
+            "vars" => match vals.split_first() {
+                Some((key, values)) if !values.is_empty() => {
+                    c.m.vars.entry(var_key(key)).or_default().extend(values.iter().cloned());
+                }
+                _ => ctx.warn(l.line, "vars matcher needs a variable and a value"),
+            },
+            "vars_regexp" => {
+                let (key, re) = match vals {
+                    [_, k, re] => (k, re),
+                    [k, re] => (k, re),
+                    _ => {
+                        ctx.warn(l.line, "vars_regexp needs a variable and a pattern");
+                        continue;
+                    }
+                };
+                c.m.vars_regex.insert(var_key(key), re.clone());
+            }
             "not" => {
                 let inner = match &l.block {
                     Some(b) => define_matcher(ctx, b, l.line),
-                    None => define_matcher(ctx, &[Line { args: vals.to_vec(), block: None, line: l.line }], l.line),
+                    None => define_matcher(ctx, &[Line { args: vals.to_vec(), block: None, line: l.line, quoted: l.quoted.get(1..).unwrap_or(&[]).to_vec() }], l.line),
                 };
                 let Some(inner) = inner else { return None };
                 let mut m = inner.m.clone();
@@ -701,7 +853,7 @@ fn scope(ctx: &mut Ctx, lines: &[Line], base: &Cond, inherited: &Mods, outer: &B
         if let Some(name) = l.args.first().and_then(|a| a.strip_prefix('@')) {
             let def = match &l.block {
                 Some(b) => b.clone(),
-                None => vec![Line { args: l.args[1..].to_vec(), block: None, line: l.line }],
+                None => inline_matcher(l),
             };
             let c = define_matcher(ctx, &def, l.line);
             named.insert(name.to_string(), c);
@@ -918,6 +1070,29 @@ fn modifier(ctx: &mut Ctx, d: &str, args: &[String], l: &Line) -> Option<Mods> {
             }
             m.access_log = Some(name.unwrap_or_default());
         }
+        "vars" => {
+            let mut pairs: Vec<(Vec<String>, usize)> = Vec::new();
+            if !args.is_empty() {
+                pairs.push((args.to_vec(), line));
+            }
+            for b in l.block.iter().flatten() {
+                pairs.push((b.args.clone(), b.line));
+            }
+            for (p, ln) in pairs {
+                match p.as_slice() {
+                    [k, v] => {
+                        m.vars.insert(k.clone(), v.clone());
+                    }
+                    [k] => {
+                        m.vars.insert(k.clone(), String::new());
+                    }
+                    _ => ctx.warn(ln, format!("vars {}: a name and one value", p.join(" "))),
+                }
+            }
+            if m.vars.is_empty() {
+                return None;
+            }
+        }
         "root" => m.root = args.first().cloned(),
         "try_files" => m.try_files = args.to_vec(),
         "rewrite" => match args.first() {
@@ -939,6 +1114,10 @@ fn modifier(ctx: &mut Ctx, d: &str, args: &[String], l: &Line) -> Option<Mods> {
             }
             return None;
         }
+        "bind" => {
+            ctx.warn(line, format!("bind {}: the node's own listen addresses are used", args.join(" ")));
+            return None;
+        }
         "php_fastcgi" => {
             ctx.warn(line, "php_fastcgi: FastCGI is not supported; run PHP behind an HTTP server and reverse_proxy to it");
             return None;
@@ -949,6 +1128,9 @@ fn modifier(ctx: &mut Ctx, d: &str, args: &[String], l: &Line) -> Option<Mods> {
                     ctx.warn(line, format!("handle_errors: answered with a bare 404 'not found' (not {code})"));
                 }
                 ctx.warn(line, "handle_errors: an upstream that cannot be reached, and an upstream's own 4xx/5xx, both get a bare 404 'not found' (mask_upstream_errors)");
+                if !only_no_store(l.block.as_deref().unwrap_or_default()) {
+                    ctx.warn(line, "handle_errors: headers set only on the error answer are not kept (set them for the whole site instead)");
+                }
                 m.mask_errors = Some(true);
             }
             _ => {
@@ -975,6 +1157,15 @@ fn answer_status(block: &[Line]) -> Option<u16> {
         }
         Some("error") => Some(b.args.iter().skip(1).find_map(|t| t.parse::<u16>().ok()).unwrap_or(500)),
         _ => None,
+    })
+}
+
+/// Whether the error answer of a block sets no header beyond what the masked
+/// 404 already carries (`Cache-Control: private, no-store`).
+fn only_no_store(block: &[Line]) -> bool {
+    block.iter().filter(|x| x.args.first().is_some_and(|d| d == "header")).all(|x| match &x.args[1..] {
+        [name, value] => name.eq_ignore_ascii_case("cache-control") && value.contains("no-store"),
+        _ => false,
     })
 }
 
@@ -1152,7 +1343,7 @@ fn handler(ctx: &mut Ctx, l: &Line, base: &Cond, mods: &Mods, named: &BTreeMap<S
                                 if code != 404 {
                                     ctx.warn(b.line, format!("handle_response: answered with a bare 404 'not found' (not {code})"));
                                 }
-                                if b.block.iter().flatten().any(|x| x.args.first().is_some_and(|d| d == "header")) {
+                                if !only_no_store(b.block.as_deref().unwrap_or_default()) {
                                     ctx.warn(b.line, "handle_response: headers set only on the error answer are not kept (set them for the whole site instead)");
                                 }
                                 m.mask_errors = Some(true);
@@ -1201,7 +1392,12 @@ fn handler(ctx: &mut Ctx, l: &Line, base: &Cond, mods: &Mods, named: &BTreeMap<S
             }
             let mut ups = Vec::new();
             for t in &tos {
-                if let Some(urls) = upstream_urls(ctx, t, tls, h2c, line) {
+                // a variable with a fixed value, written into the upstream
+                let mut t = t.clone();
+                for (k, v) in m.vars.iter().filter(|(_, v)| !v.contains('{')) {
+                    t = t.replace(&format!("{{vars.{k}}}"), v).replace(&format!("{{http.vars.{k}}}"), v);
+                }
+                if let Some(urls) = upstream_urls(ctx, &t, tls, h2c, line) {
                     ups.extend(urls.into_iter().map(|u| json!({ "url": u, "tls_insecure": insecure })));
                 }
             }
@@ -1337,6 +1533,9 @@ fn emit(ctx: &mut Ctx, site: &Site, r: &Route, priority: i32) -> Option<Value> {
     }
     if let Some(f) = &r.mods.forward_auth {
         v.insert("forward_auth".into(), f.clone());
+    }
+    if !r.mods.vars.is_empty() {
+        v.insert("vars".into(), json!(r.mods.vars));
     }
     if let Some(name) = &r.mods.access_log {
         let base = if name.is_empty() { site.hosts.first().cloned().unwrap_or_else(|| "site".into()) } else { name.clone() };
@@ -1535,6 +1734,113 @@ site.example {
         let opts = Options { env: false, ..opts };
         let out = import("api.example\nreverse_proxy {$FUCF_TEST_CADDY_UP:1.2.3.4:80}\n", &opts).unwrap();
         assert_eq!(valid(&out.rules[0]).upstreams[0].url, "http://1.2.3.4:80");
+    }
+
+    #[test]
+    fn expressions_vars_and_header_groups() {
+        let out = run(r#"
+:443 {
+    vars upstream_port 9090
+    @ab expression `{http.request.tls.server_name} in ["a.example", "b.example"]`
+    @c {
+        expression {http.request.tls.server_name} == "c.example"
+        protocol https
+    }
+    @d `{host}.endsWith(".d.example")`
+    @sni vars {http.request.tls.server_name} e.example f.example
+    @ua header_regexp ua User-Agent ^Mozilla/(\d+)
+    @tag vars_regexp tag {http.request.tls.server_name} ^(\w+)\.g\.example$
+    header @ua X-Ver {re.ua.1}
+    respond @tag "tag {re.tag.1}" 200
+    reverse_proxy @ab 127.0.0.1:8080
+    reverse_proxy @c 127.0.0.1:8081
+    reverse_proxy @d 127.0.0.1:8082
+    reverse_proxy @sni 127.0.0.1:{vars.upstream_port}
+    reverse_proxy 127.0.0.1:8083
+}
+"#);
+        let rules: Vec<LocalProxyRule> = out.rules.iter().map(valid).collect();
+        let by_up = |port: &str| rules.iter().find(|r| r.upstreams.first().is_some_and(|u| u.url.ends_with(port))).unwrap_or_else(|| panic!("{port}: {:#?}", out.rules));
+        assert_eq!(by_up(":8080").matcher.expression.as_deref(), Some(r#"{http.request.tls.server_name} in ["a.example", "b.example"]"#));
+        assert_eq!(by_up(":8081").matcher.expression.as_deref(), Some(r#"({http.request.tls.server_name} == "c.example") && protocol('https')"#));
+        assert_eq!(by_up(":8082").matcher.expression.as_deref(), Some(r#"{host}.endsWith(".d.example")"#));
+        assert_eq!(by_up(":8082").vars.get("upstream_port").map(String::as_str), Some("9090"));
+        // a variable with a fixed value in an upstream is written into it
+        assert!(by_up(":9090").matcher.vars.contains_key("{http.request.tls.server_name}"));
+        let tag = rules.iter().find(|r| r.respond.is_some()).unwrap();
+        assert_eq!(tag.respond.as_ref().unwrap().body, "tag {re.http.request.tls.server_name.1}");
+        assert_eq!(tag.matcher.vars_regex.get("{http.request.tls.server_name}").map(String::as_str), Some(r"^(\w+)\.g\.example$"));
+        let ua = rules.iter().find(|r| !r.matcher.header_regex.is_empty()).unwrap_or_else(|| panic!("{rules:#?}"));
+        assert_eq!(ua.set_response_headers.get("x-ver").map(String::as_str), Some("{re.user-agent.1}"));
+        assert_eq!(ua.matcher.header_regex.get("user-agent").map(String::as_str), Some(r"^Mozilla/(\d+)"));
+        assert!(!out.warnings.iter().any(|w| w.contains("no counterpart")), "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn sni_vars_matcher() {
+        let out = run(":443 {\n @sni vars {http.request.tls.server_name} e.example\n reverse_proxy @sni 127.0.0.1:1\n}\n");
+        let r = valid(&out.rules[0]);
+        assert_eq!(r.matcher.vars.get("{http.request.tls.server_name}"), Some(&vec!["e.example".to_string()]));
+    }
+
+    #[test]
+    fn sni_routed_doh_behind_a_tcp_proxy() {
+        // the shape of a node where a TCP proxy hands one listener several SNIs
+        let out = run(r#"
+{
+    auto_https off
+    admin off
+}
+:3443 {
+    bind 127.0.0.1
+    header -Server
+    @pseudo_v4 header_regexp CF-Connecting-IP ^(24[0-9]|25[0-5])\.
+    @doh {
+        expression `{http.request.tls.server_name} == "doh.example"`
+        path /q
+    }
+    handle @doh {
+        route {
+            vars client_ip {http.request.header.CF-Connecting-IP}
+            vars @pseudo_v4 client_ip {http.request.header.CF-Connecting-IPv6}
+            rewrite * /dns-query
+            reverse_proxy 127.0.0.1:18053 {
+                @err status 4xx 5xx
+                handle_response @err {
+                    header Cache-Control "private, no-store"
+                    respond "not found" 404
+                }
+                header_up X-Forwarded-For {http.vars.client_ip}
+                header_up -CF-Connecting-IP
+            }
+        }
+    }
+    handle {
+        reverse_proxy 127.0.0.1:2443
+    }
+    handle_errors {
+        header Cache-Control "private, no-store"
+        respond "not found" 404
+    }
+}
+"#);
+        let rules: Vec<LocalProxyRule> = out.rules.iter().map(valid).collect();
+        assert_eq!(rules.len(), 3, "{rules:#?}");
+        let (v6, v4) = (&rules[0], &rules[1]);
+        for r in [v6, v4] {
+            assert_eq!(r.matcher.expression.as_deref(), Some(r#"{http.request.tls.server_name} == "doh.example""#));
+            assert_eq!(r.rewrite_path.as_deref(), Some("/dns-query"));
+            assert_eq!(r.set_request_headers.get("x-forwarded-for").map(String::as_str), Some("{http.vars.client_ip}"));
+            assert!(r.mask_upstream_errors);
+        }
+        // the conditional vars come first, so they win where both hold
+        assert_eq!(v6.vars.get("client_ip").map(String::as_str), Some("{http.request.header.CF-Connecting-IPv6}"));
+        assert_eq!(v4.vars.get("client_ip").map(String::as_str), Some("{http.request.header.CF-Connecting-IP}"));
+        assert!(v6.priority < v4.priority);
+        assert!(rules[2].mask_upstream_errors && rules[2].matcher.expression.is_none());
+        // the masked 404 already carries Cache-Control: private, no-store
+        assert!(!out.warnings.iter().any(|w| w.contains("headers set only")), "{:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w.starts_with("line 7: bind")) || out.warnings.iter().any(|w| w.contains("bind 127.0.0.1")), "{:?}", out.warnings);
     }
 
     #[test]

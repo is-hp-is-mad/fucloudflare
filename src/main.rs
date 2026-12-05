@@ -6,6 +6,7 @@ mod autoupdate;
 mod backup;
 mod bcrypt;
 mod caddyimport;
+mod celexpr;
 mod catalogue;
 mod custom_hostnames;
 mod detect;

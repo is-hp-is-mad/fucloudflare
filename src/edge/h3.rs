@@ -79,6 +79,13 @@ pub async fn serve_with_proxy(endpoint: quinn::Endpoint, edge: Arc<Edge>, is_pro
                 .peer_identity()
                 .and_then(|identity| identity.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok())
                 .is_some_and(|chain| !chain.is_empty());
+            let server_name: Arc<str> = conn
+                .handshake_data()
+                .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+                .and_then(|d| d.server_name)
+                .map(|n| n.to_ascii_lowercase())
+                .unwrap_or_default()
+                .into();
             edge.measured(peer.ip(), conn.rtt());
             let Ok(mut h3) = h3::server::builder()
                 .enable_extended_connect(true)
@@ -91,12 +98,12 @@ pub async fn serve_with_proxy(endpoint: quinn::Endpoint, edge: Arc<Edge>, is_pro
                 return;
             };
             while let Ok(Some(resolver)) = h3.accept().await {
-                let (edge, hello) = (edge.clone(), hello.clone());
+                let (edge, hello, server_name) = (edge.clone(), hello.clone(), server_name.clone());
                 tokio::spawn(async move {
                     // the header section has to arrive whole and soon: a stream
                     // that never finishes it holds nothing for long
                     if let Ok(Ok((req, stream))) = tokio::time::timeout(HEADERS_WITHIN, resolver.resolve_request()).await {
-                        let _ = serve_request(edge, peer, port, is_proxy, client_cert_verified, &hello, req, stream).await;
+                        let _ = serve_request(edge, peer, port, is_proxy, client_cert_verified, &hello, &server_name, req, stream).await;
                     }
                 });
             }
@@ -111,12 +118,13 @@ async fn serve_request(
     is_proxy: bool,
     client_cert_verified: bool,
     hello: &super::quic_hello::Seen,
+    server_name: &str,
     mut req: Request<()>,
     stream: RequestStream,
 ) -> Result<(), BoxError> {
     // QUIC is always TLS 1.3, and has no handshake without a server name to speak of
     let (kex, ja4) = (hello.kex.clone(), hello.ja4.clone());
-    req.extensions_mut().insert(super::TlsInfo { version: "TLSv1.3", sni: true, kex, ja4, client_cert_verified });
+    req.extensions_mut().insert(super::TlsInfo { version: "TLSv1.3", sni: true, kex, ja4, client_cert_verified, server_name: server_name.to_string() });
     // a WebSocket (RFC 9220): what the visitor sends goes through a pipe whose
     // other end takes the way of any upgrade (see crate::edge::websocket)
     let websocket = req.method() == hyper::Method::CONNECT

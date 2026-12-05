@@ -92,7 +92,7 @@ mod tests {
     use rustls::pki_types::{CertificateDer, UnixTime};
 
     fn tls(client_cert_verified: bool) -> TlsInfo {
-        TlsInfo { version: "TLSv1.3", sni: true, kex: String::new(), ja4: String::new(), client_cert_verified }
+        TlsInfo { version: "TLSv1.3", sni: true, kex: String::new(), ja4: String::new(), client_cert_verified, server_name: String::new() }
     }
 
     #[test]

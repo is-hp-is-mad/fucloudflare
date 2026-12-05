@@ -2335,6 +2335,7 @@ function proxyFormValues(r) {
     upstreams_txt: (r.upstreams || []).map(u => typeof u === "string" ? u : u.url).join("\n"),
     respond_status: r.respond && r.respond.status, respond_body: r.respond && r.respond.body, respond_type: r.respond && r.respond.content_type,
     m_methods: m.methods, m_paths: m.paths, m_path_regex: m.path_regex, m_headers: m.headers, m_header_regex: m.header_regex, m_query: m.query, m_remote_ip: m.remote_ip, m_not: m.not || [],
+    m_vars: m.vars, m_vars_regex: m.vars_regex, m_expression: m.expression,
     ba_users: ba.users, ba_realm: ba.realm, fa_url: fa.url, fa_uri: fa.uri, fa_copy: fa.copy_headers, fa_insecure: fa.tls_insecure,
   };
 }
@@ -2347,6 +2348,8 @@ function proxyTags(r) {
   if (Object.keys(m.query || {}).length) t.push("查询参数");
   if ((m.remote_ip || []).length) t.push("IP");
   if ((m.not || []).length) t.push("排除");
+  if (Object.keys(m.vars || {}).length || Object.keys(m.vars_regex || {}).length) t.push("变量");
+  if (m.expression) t.push("表达式");
   const out = t.map(x => `<span class="tag">${esc(x)}</span>`);
   if (r.basic_auth) out.push('<span class="tag blue">Basic 认证</span>');
   if (r.forward_auth) out.push('<span class="tag blue">forward_auth</span>');
@@ -3078,6 +3081,9 @@ const A = {
       { k: "m_header_regex", label: "请求头正则 (JSON)", type: "json", hint: '如 {"Accept-Language": "^zh"}' },
       { k: "m_query", label: "查询参数 (JSON)", type: "json", hint: '如 {"debug": ["1"], "token": ["*"]}' },
       { k: "m_remote_ip", label: "访客 IP 或网段（如 10.0.0.0/8 2001:db8::/32）", type: "list", opt: 1 },
+      { k: "m_vars", label: "变量或占位符的值 (JSON，相当于 Caddy 的 vars 匹配器)", type: "json", hint: '如 {"{http.request.tls.server_name}": ["a.example.com", "*.b.example.com"]}，键也可以是下面“变量”里的名字' },
+      { k: "m_vars_regex", label: "变量或占位符的正则 (JSON)", type: "json", hint: '如 {"{http.request.tls.server_name}": "^(\\w+)\\.example\\.com$"}，捕获组写 {re.http.request.tls.server_name.1}' },
+      { k: "m_expression", label: "表达式（Caddy 的 expression，CEL 写法）", type: "textarea", opt: 1, hint: '如 {http.request.tls.server_name} in ["a.example.com", "b.example.com"] && path(\'/api/*\')' },
       { k: "m_not", label: "排除条件 (JSON 数组)", type: "json", defJson: [], hint: '每项是同样格式的一组条件，满足其中任何一项就不算命中，如 [{"remote_ip": ["10.0.0.0/8"]}]' },
       { k: "_h_auth", label: "访问验证", type: "head" },
       { k: "ba_users", label: "Basic 认证用户 (JSON)", type: "json", hint: '如 {"alice": "密码或 bcrypt 哈希"}：明文保存时会被哈希，Caddy 的哈希（含 base64 形式）可直接粘贴；空对象 = 不启用' },
@@ -3091,19 +3097,20 @@ const A = {
       { k: "strip_request_headers", label: "删除请求头（逗号分隔）", type: "list", opt: 1 },
       { k: "set_response_headers", label: "设置响应头 (JSON)", type: "json" },
       { k: "strip_response_headers", label: "删除响应头（逗号分隔）", type: "list" },
+      { k: "vars", label: "变量 (JSON，相当于 Caddy 的 vars，值里可用占位符，用 {vars.名字} 读)", type: "json", hint: '如 {"site": "{http.request.tls.server_name}"}' },
       { k: "access_log", label: "访问日志名（写到节点 --proxy-log-dir 下的 名字.log，留空 = 不记）", opt: 1 },
       { k: "priority", label: "优先级", type: "number", def: 100 },
       { k: "enabled", label: "启用", type: "check", def: true },
     ], proxyFormValues(r), v => {
       const ups = String(v.upstreams_txt || "").split(/[\n,\s]+/).filter(Boolean).map(url => ({ url }));
       const respond = v.respond_status || v.respond_body ? { status: Number(v.respond_status) || 200, body: v.respond_body || "", content_type: v.respond_type || null } : null;
-      const m = { methods: (v.m_methods || []).map(x => x.toUpperCase()), paths: v.m_paths || [], path_regex: v.m_path_regex || null, headers: v.m_headers || {}, header_regex: v.m_header_regex || {}, query: v.m_query || {}, remote_ip: v.m_remote_ip || [], not: Array.isArray(v.m_not) ? v.m_not : [] };
+      const m = { methods: (v.m_methods || []).map(x => x.toUpperCase()), paths: v.m_paths || [], path_regex: v.m_path_regex || null, headers: v.m_headers || {}, header_regex: v.m_header_regex || {}, query: v.m_query || {}, remote_ip: v.m_remote_ip || [], not: Array.isArray(v.m_not) ? v.m_not : [], vars: v.m_vars || {}, vars_regex: v.m_vars_regex || {}, expression: v.m_expression || null };
       if (!Array.isArray(v.m_not)) throw new Error("“排除条件”应是 JSON 数组");
       const users = v.ba_users && typeof v.ba_users === "object" ? v.ba_users : {};
       const basic_auth = Object.keys(users).length ? { users, realm: v.ba_realm || null } : null;
       const forward_auth = v.fa_url ? { url: v.fa_url, uri: v.fa_uri || null, copy_headers: v.fa_copy || [], tls_insecure: !!v.fa_insecure } : null;
       for (const k of Object.keys(v)) if (/^(m|ba|fa)_|^upstreams_txt$|^respond_/.test(k)) delete v[k];
-      return api(d.id ? "PUT" : "POST", "/proxy/rules" + (d.id ? "/" + d.id : ""), { ...v, upstreams: ups, respond, file_root: v.file_root || null, access_log: v.access_log || null, match: m, basic_auth, forward_auth });
+      return api(d.id ? "PUT" : "POST", "/proxy/rules" + (d.id ? "/" + d.id : ""), { ...v, upstreams: ups, respond, file_root: v.file_root || null, access_log: v.access_log || null, vars: v.vars || {}, match: m, basic_auth, forward_auth });
     }, true);
   },
   proxyImport: () => openForm("从 Caddyfile 导入", [
