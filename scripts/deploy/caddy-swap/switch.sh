@@ -143,8 +143,9 @@ for i, r in enumerate(rules):
     json.dump(r, open(os.path.join(sys.argv[2], "rule-%02d.json" % i), "w"))
 print("%d rule(s):" % len(rules))
 for r in rules:
-    print("  %s hosts=%s prefix=%s upstreams=%s mask=%s strip=%s" % (r["name"], ",".join(r["hosts"]), r.get("path_prefix", "/"),
-          ",".join(u["url"] for u in r.get("upstreams", [])), r.get("mask_upstream_errors", False), ",".join(r.get("strip_response_headers", []))))
+    print("  %s hosts=%s prefix=%s upstreams=%s mask=%s%s strip=%s" % (r["name"], ",".join(r["hosts"]), r.get("path_prefix", "/"),
+          ",".join(u["url"] for u in r.get("upstreams", [])), r.get("mask_upstream_errors", False),
+          " (unreachable only)" if r.get("mask_unreachable") else "", ",".join(r.get("strip_response_headers", []))))
 EOF
 ls "$TMP"/rule-*.json >/dev/null 2>&1 || die "no rule to create"
 echo "caddy-import warnings:"; sed 's/^/  /' "$TMP/warn.txt"

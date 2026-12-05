@@ -635,7 +635,7 @@ async fn serve_rule(
         Some(r) => r,
         None => {
             let err = last_err.unwrap_or_else(|| EdgeError::origin(502, super::ORIGIN_NOT_CONFIGURED, "no upstream available"));
-            if rule.mask_upstream_errors {
+            if rule.mask_upstream_errors || rule.mask_unreachable {
                 tracing::debug!(rule = %rule.name, status = err.status, detail = %err.detail, "upstream unreachable, masked");
                 return Ok(masked(rule, &vars));
             }
@@ -1277,6 +1277,11 @@ mod tests {
             "name": "plain", "hosts": ["plain.example.com"], "path_prefix": "/",
             "upstreams": [{"url": format!("http://{dead}")}], "priority": 1
         })).unwrap();
+        store.save_proxy_rule(None, json!({
+            "name": "unreachable-only", "hosts": ["gone.example.com"], "path_prefix": "/",
+            "strip_response_headers": strip, "mask_unreachable": true,
+            "upstreams": [{"url": format!("http://{dead}")}], "priority": 1
+        })).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1304,6 +1309,11 @@ mod tests {
         assert_eq!((parts.status, body.as_str()), (StatusCode::NOT_FOUND, "not found"));
         assert!(parts.headers.get("server").is_none());
         assert_eq!(parts.headers.get("cache-control").map(|v| v.to_str().unwrap()), Some("private, no-store"));
+        assert!(parts.headers.get("fucf-ray").is_none());
+
+        // mask_unreachable: the same bare 404 for a dead upstream
+        let (parts, body) = get("gone.example.com").await;
+        assert_eq!((parts.status, body.as_str()), (StatusCode::NOT_FOUND, "not found"));
         assert!(parts.headers.get("fucf-ray").is_none());
 
         // a rule that strips nothing keeps what the edge adds, and its error page
@@ -1364,6 +1374,16 @@ mod tests {
             "priority": 3
         })).unwrap();
 
+        // 4. mask_unreachable: the upstream's own error passes
+        store.save_proxy_rule(None, json!({
+            "name": "unreachable-only",
+            "hosts": ["caddy.example.com"],
+            "path_prefix": "/err2",
+            "mask_unreachable": true,
+            "upstreams": [{"url": format!("http://{up_addr}")}],
+            "priority": 4
+        })).unwrap();
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_port = listener.local_addr().unwrap().port();
         tokio::spawn(crate::edge::serve_proxy_with_resolver(listener, edge.clone(), None, false));
@@ -1397,6 +1417,14 @@ mod tests {
         assert_eq!(res3.status(), StatusCode::NOT_FOUND);
         let b3 = res3.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(String::from_utf8_lossy(&b3), "not found");
+
+        let mut r4 = Request::new(full(Bytes::new()));
+        *r4.uri_mut() = "/err2/boom".parse().unwrap();
+        r4.headers_mut().insert(header::HOST, HeaderValue::from_static("caddy.example.com"));
+        let res4 = sender.send_request(r4).await.unwrap();
+        assert_eq!(res4.status(), StatusCode::BAD_GATEWAY);
+        let b4 = res4.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(String::from_utf8_lossy(&b4), "internal err");
 
         // Test h3::serve_with_proxy(..., is_proxy: true) routing through LocalProxyRule
         let z = store.create_zone("caddy.example.com").unwrap().id;

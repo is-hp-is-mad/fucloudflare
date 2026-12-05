@@ -3070,6 +3070,7 @@ const A = {
       { k: "https_redirect", label: "HTTP 请求永久重定向到 HTTPS（308）", type: "check" },
       { k: "preserve_host", label: "保留原始 Host 头", type: "check", def: true },
       { k: "mask_upstream_errors", label: "上游 >= 400 错误伪装为 404 not found", type: "check" },
+      { k: "mask_unreachable", label: "只有上游连不上时回 404 not found（上游自己的 4xx/5xx 照常返回）", type: "check" },
       { k: "is_fallback", label: "设为 Hysteria 2 兜底回落规则", type: "check" },
       { k: "nodes", label: "生效节点（留空 = 全部节点）", type: "list" },
       { k: "try_files", label: "try_files：依次尝试的文件（配合静态文件目录，如 {path} {path}/ /index.html；=404 表示直接回这个状态码）", type: "list", opt: 1 },

@@ -69,7 +69,7 @@
 ### 6. 静态文件和其他
 - 没有 `file_server browse`（目录列表）、`precompressed`、`encode` 的按规则开关和 zstd（压缩是全局的 gzip / br）。
 - 访问日志只有 JSON 文件这一种输出。
-- 没有 `templates`；`abort` 导入时转成 403。`handle_errors` 和 `reverse_proxy` 里按状态码的 `handle_response` 只支持“出错时回一个 404”这一种（规则的 `mask_upstream_errors`），这个 404 固定带 `Cache-Control: private, no-store`，其他只加在错误页上的头不保留。
+- 没有 `templates`；`abort` 导入时转成 403。`handle_errors` 和 `reverse_proxy` 里按状态码的 `handle_response` 只支持“出错时回一个 404”这一种（规则的 `mask_upstream_errors`），这个 404 固定带 `Cache-Control: private, no-store`，其他只加在错误页上的头不保留。没有主机名的站点（如 `:3443`）里的 `handle_errors` 在 Caddy 里也管同一端口上其他站点的错误，导入时这些站点的规则会带上 `mask_unreachable`：上游连不上回同样的 404，上游自己的 4xx/5xx 照常返回。
 
 ---
 

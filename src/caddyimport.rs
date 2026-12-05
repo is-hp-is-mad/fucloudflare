@@ -413,11 +413,17 @@ pub fn import(text: &str, opts: &Options) -> Result<Imported, String> {
         }
     }
 
-    let mut rules = Vec::new();
-    let mut priority = opts.priority;
+    let mut built = Vec::new();
+    // Caddy keeps the error routes of a listener together: the `handle_errors`
+    // of a site without a host answers the errors of every site on its port
+    // that has none of its own.
+    let mut catchall_errors = std::collections::BTreeSet::new();
     for (addrs, block, line) in sites {
         let mut block = expand_imports(&mut ctx, block, 0)?;
         rename_captures(&mut block);
+        let hides_errors = block.iter().any(|l| {
+            l.args.first().map(String::as_str) == Some("handle_errors") && l.block.as_deref().and_then(answer_status).is_some_and(|c| c >= 400)
+        });
         for site in site_addresses(&mut ctx, &addrs, line) {
             let mut routes = Vec::new();
             let matchers = BTreeMap::new();
@@ -425,11 +431,26 @@ pub fn import(text: &str, opts: &Options) -> Result<Imported, String> {
             if routes.is_empty() {
                 ctx.warn(line, format!("site {}: nothing answers its requests (no reverse_proxy, file_server, respond or redir): no rule", site.label));
             }
-            for r in routes {
-                if let Some(v) = emit(&mut ctx, &site, &r, priority) {
-                    rules.push(v);
-                    priority += 1;
+            if site.hosts.is_empty() && hides_errors {
+                catchall_errors.insert(site_port(&site));
+            }
+            built.push((site, routes, hides_errors, line));
+        }
+    }
+    let mut rules = Vec::new();
+    let mut priority = opts.priority;
+    for (site, routes, hides_errors, line) in built {
+        let inherits = !site.hosts.is_empty() && !hides_errors && catchall_errors.contains(&site_port(&site));
+        if inherits && routes.iter().any(|r| matches!(r.action, Action::Proxy { .. })) {
+            ctx.warn(line, format!("site {}: an upstream that cannot be reached gets the bare 404 of the :{} site's handle_errors; its own 4xx/5xx pass (mask_unreachable)", site.label, site_port(&site)));
+        }
+        for r in routes {
+            if let Some(mut v) = emit(&mut ctx, &site, &r, priority) {
+                if inherits && matches!(r.action, Action::Proxy { .. }) && r.mods.mask_errors != Some(true) {
+                    v["mask_unreachable"] = json!(true);
                 }
+                rules.push(v);
+                priority += 1;
             }
         }
     }
@@ -576,6 +597,11 @@ fn global_options(ctx: &mut Ctx, block: &[Line]) {
             Some(other) => ctx.warn(l.line, format!("global option '{other}' has no counterpart: ignored")),
         }
     }
+}
+
+/// The port of the listener a site is served on.
+fn site_port(site: &Site) -> u16 {
+    site.port.unwrap_or(if site.http_only { 80 } else { 443 })
 }
 
 fn site_addresses(ctx: &mut Ctx, args: &[String], line: usize) -> Vec<Site> {
@@ -1611,6 +1637,35 @@ mod tests {
         // handle_errors alone hides errors too
         let out = run(":8443 {\n reverse_proxy 127.0.0.1:10002\n handle_errors {\n respond \"\" 404\n }\n}\n");
         assert!(valid(&out.rules[0]).mask_upstream_errors);
+    }
+
+    #[test]
+    fn catchall_handle_errors_covers_other_sites_of_its_port() {
+        // Caddy answers the errors of a.example with the :3443 site's
+        // handle_errors (one listener, one list of error routes), but lets the
+        // upstream's own 4xx/5xx through
+        let out = run(r#"
+https://a.example:3443 {
+    reverse_proxy 127.0.0.1:28080
+}
+https://b.example:4443 {
+    reverse_proxy 127.0.0.1:28081
+}
+:3443 {
+    reverse_proxy 127.0.0.1:2443
+    handle_errors {
+        respond "not found" 404
+    }
+}
+"#);
+        let by = |h: &str| out.rules.iter().map(valid).find(|r| r.hosts == vec![h.to_string()]).unwrap();
+        let a = by("a.example");
+        assert!(a.mask_unreachable && !a.mask_upstream_errors);
+        let b = by("b.example");
+        assert!(!b.mask_unreachable && !b.mask_upstream_errors);
+        let any = out.rules.iter().map(valid).find(|r| r.hosts.is_empty()).unwrap();
+        assert!(any.mask_upstream_errors && !any.mask_unreachable);
+        assert!(out.warnings.iter().any(|w| w.contains("mask_unreachable")), "{:?}", out.warnings);
     }
 
     #[test]

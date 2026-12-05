@@ -1915,6 +1915,11 @@ pub struct LocalProxyRule {
     pub redirect_status: Option<u16>,
     /// Mask upstream >= 400 responses as `404 Not Found` (`"not found"`).
     pub mask_upstream_errors: bool,
+    /// Only an upstream that cannot be reached is answered with that bare 404;
+    /// its own 4xx/5xx pass (what a catch-all Caddy site's `handle_errors`
+    /// does to the other sites of its listener).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mask_unreachable: bool,
     pub upstreams: Vec<ProxyUpstream>,
     /// Answer with this instead of forwarding.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1991,6 +1996,7 @@ impl Default for LocalProxyRule {
             redirect_url: None,
             redirect_status: None,
             mask_upstream_errors: false,
+            mask_unreachable: false,
             upstreams: Vec::new(),
             respond: None,
             file_root: None,
