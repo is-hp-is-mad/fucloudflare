@@ -64,7 +64,10 @@ if [ -z "${HOSTS:-}" ] && [ -n "$CERT" ]; then
 fi
 : "${CADDY_ADDR:?set CADDY_ADDR}" "${HOSTS:?set HOSTS}" "${CERTS:?set CERTS}"
 echo "caddy at $CADDY_ADDR, names $HOSTS, certificates in $CERTS"
-NODE=$(envval FUCF_NODE_NAME); [ -n "$NODE" ] || die "FUCF_NODE_NAME is not set"
+NODE=$(envval FUCF_NODE_NAME)
+# no FUCF_NODE_NAME: fucf named itself from its edge IP, so ask it
+[ -n "$NODE" ] || NODE=$(api GET /nodes | python3 -c 'import json,sys; print(next((n["name"] for n in json.load(sys.stdin)["result"] if n.get("self")), ""))' || true)
+[ -n "$NODE" ] || die "cannot tell this node's name: set FUCF_NODE_NAME"
 HTTPS=$(envval FUCF_HTTPS_LISTEN); [ -n "$HTTPS" ] || die "FUCF_HTTPS_LISTEN is not set"
 PP=$(envval FUCF_PROXY_PROTOCOL)
 FIRST_HOST=${HOSTS%%,*}
