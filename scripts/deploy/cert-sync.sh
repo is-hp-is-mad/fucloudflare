@@ -32,7 +32,8 @@ copy() {
         n=$((n + 1))
         local into="$tmp/$n-$(basename "$src")"
         # certificates and keys only: no account keys or CA material of the tool itself
-        (cd "$src" && find . -maxdepth 6 -type f \( -name '*.crt' -o -name '*.cer' -o -name '*.pem' -o -name '*.key' \) \
+        # -L: certbot's live/<host>/ holds symlinks into archive/
+        (cd "$src" && find -L . -maxdepth 6 -type f \( -name '*.crt' -o -name '*.cer' -o -name '*.pem' -o -name '*.key' \) \
             -not -path '*/acme/*' -not -path '*/pki/*' -not -path '*/accounts/*' -not -name 'ca.cer' -print0) |
         while IFS= read -r -d '' f; do
             install -D -m 0640 -o root -g "$GROUP" "$src/$f" "$into/$f"
