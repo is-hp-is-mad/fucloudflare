@@ -33,6 +33,7 @@ pub mod managedheaders;
 pub mod mtls;
 pub mod openapi;
 pub mod pageshield;
+pub mod passthrough;
 pub mod probe;
 pub mod proxy;
 pub mod proxy_auth;
@@ -3572,6 +3573,13 @@ async fn serve_with_options(
             match acceptor {
                 None => serve_conn(stream, peer, None, false, linfo, edge).await,
                 Some((both, h1_only, acme, resolver)) => {
+                    // names another server answers for (--tls-passthrough): theirs, still encrypted
+                    if passthrough::enabled() {
+                        match passthrough::maybe_pass(stream, peer, local).await {
+                            Some(s) => stream = s,
+                            None => return,
+                        }
+                    }
                     let fingerprint = ja4::peek(&stream).await;
                     let hello = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
                     let Ok(Ok(start)) = tokio::time::timeout(Duration::from_secs(10), hello).await else {

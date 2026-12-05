@@ -221,6 +221,15 @@ struct Args {
     #[arg(long = "docker-socket", env = "FUCF_DOCKER_SOCKET")]
     docker_socket: Option<PathBuf>,
 
+    /// Hand TLS connections for these server names, still encrypted, to
+    /// another server, as HAProxy's SNI split in front of Caddy did:
+    /// `NAME=HOST:PORT[;proxy=v1|v2][;port=N]`, NAME a host name,
+    /// `*.domain` or `nosni` (clients that name no server). `proxy` sends a
+    /// PROXY protocol header first; `port` keeps the entry to the listener
+    /// on that local port. Every other connection is the edge's as before.
+    #[arg(long = "tls-passthrough", env = "FUCF_TLS_PASSTHROUGH", value_delimiter = ',')]
+    tls_passthrough: Vec<String>,
+
     /// UDP port of the HTTP/3 front, as visitors see it.
     #[arg(long, env = "FUCF_H3_FRONT_PORT", default_value_t = 443)]
     h3_front_port: u16,
@@ -932,6 +941,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!("proxy access logs in {}: {e}", dir.display());
         }
     }
+    edge::passthrough::configure(edge::passthrough::parse(&args.tls_passthrough).map_err(anyhow::Error::msg)?);
     if let Some(sock) = args.docker_socket.as_ref().filter(|d| !d.as_os_str().is_empty()) {
         edge::docker::set_socket(sock.clone());
     }
