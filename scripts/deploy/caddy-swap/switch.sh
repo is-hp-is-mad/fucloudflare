@@ -30,7 +30,7 @@ LATEST=/root/caddy-swap-latest
 PROBE=/caddy-swap-probe-$RANDOM
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-envval() { grep -E "^$1=" "$ENV" | tail -1 | cut -d= -f2- | tr -d '"'; }
+envval() { { grep -E "^$1=" "$ENV" || true; } | tail -1 | cut -d= -f2- | tr -d '"'; }
 api() { # method path [body-file]
     local tok; tok=$(envval FUCF_API_TOKEN)
     local listen; listen=$(envval FUCF_API_LISTEN); listen=${listen:-127.0.0.1:8787}
@@ -53,14 +53,14 @@ fi
 
 [ -r "$CADDYFILE" ] || die "no $CADDYFILE"
 if [ -z "${CADDY_ADDR:-}" ]; then
-    port=$(grep -oE '^\s*:[0-9]+' "$CADDYFILE" | head -1 | tr -d ' :\t')
-    bind=$(grep -oE '^\s*bind\s+\S+' "$CADDYFILE" | head -1 | awk '{print $2}')
+    port=$(grep -oE '^\s*:[0-9]+' "$CADDYFILE" | head -1 | tr -d ' :\t' || true)
+    bind=$(grep -oE '^\s*bind\s+\S+' "$CADDYFILE" | head -1 | awk '{print $2}' || true)
     [ -n "$port" ] && CADDY_ADDR=${bind:-127.0.0.1}:$port
 fi
-CERT=$(grep -oE '^\s*tls\s+/\S+' "$CADDYFILE" | head -1 | awk '{print $2}')
-[ -z "${CERTS:-}" ] && [ -n "$CERT" ] && CERTS=$(dirname "$CERT")
+CERT=$(grep -oE '^\s*tls\s+/\S+' "$CADDYFILE" | head -1 | awk '{print $2}' || true)
+[ -z "${CERTS:-}" ] && [ -n "$CERT" ] && CERTS=$(dirname "$CERT" || true)
 if [ -z "${HOSTS:-}" ] && [ -n "$CERT" ]; then
-    HOSTS=$(openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null | grep -oE 'DNS:[^, ]+' | cut -d: -f2 | paste -sd, -)
+    HOSTS=$(openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null | grep -oE 'DNS:[^, ]+' | cut -d: -f2 | paste -sd, - || true)
 fi
 : "${CADDY_ADDR:?set CADDY_ADDR}" "${HOSTS:?set HOSTS}" "${CERTS:?set CERTS}"
 echo "caddy at $CADDY_ADDR, names $HOSTS, certificates in $CERTS"
