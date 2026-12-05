@@ -127,6 +127,14 @@ pub struct PeerSync {
     /// Extra extensible domain providers (M2 KV / D1).
     pub providers: std::sync::RwLock<Vec<Arc<dyn SyncProvider>>>,
     cursors: Mutex<Vec<PeerCursor>>,
+    /// One push at a time to each peer: two that overlap would send the same
+    /// delta twice and could set the cursor back; a slow peer holds up only
+    /// its own pushes.
+    pushing: Vec<Mutex<()>>,
+    /// Wakes the push to one peer (see `run`).
+    push_to: Vec<Notify>,
+    /// One release taken at a time, whichever peer tells of it.
+    releasing: Mutex<()>,
     push_notify: Arc<Notify>,
     boot_id: String,
     report_seq: std::sync::atomic::AtomicU64,
@@ -170,6 +178,9 @@ impl PeerSync {
             reports: Default::default(),
             providers: std::sync::RwLock::new(Vec::new()),
             cursors: Mutex::new((0..n).map(|_| PeerCursor::default()).collect()),
+            pushing: (0..n).map(|_| Mutex::new(())).collect(),
+            push_to: (0..n).map(|_| Notify::new()).collect(),
+            releasing: Mutex::new(()),
             push_notify: Arc::new(Notify::new()),
             boot_id: uuid::Uuid::new_v4().simple().to_string(),
             report_seq: std::sync::atomic::AtomicU64::new(0),
@@ -423,7 +434,10 @@ impl PeerSync {
 
         let release = res["release"].take();
         if !release.is_null() {
-            self.follow_release(target, &release).await;
+            // another peer's pull may be taking it already: that one does it, this one looks again next time
+            if let Ok(_one) = self.releasing.try_lock() {
+                self.follow_release(target, &release).await;
+            }
         }
 
         Ok(adopted)
@@ -432,6 +446,7 @@ impl PeerSync {
     /// Push local deltas (and telemetry if due) to peer `idx`.
     async fn push_peer(&self, idx: usize, telemetry: Option<&Value>) -> Result<(), String> {
         let target = &self.peers[idx];
+        let _one = self.pushing[idx].lock().await;
         let (last_cfg, last_acc, last_doms) = {
             let cursors = self.cursors.lock().await;
             let c = &cursors[idx];
@@ -677,43 +692,71 @@ impl PeerSync {
             });
         }
 
-        // Initial pull on startup so accelerate / restarted peers converge immediately.
+        // Pushes on their own, to each peer apart: a change goes out as soon as it is
+        // made (after a short pause that gathers a burst of them), never behind a pull,
+        // nor behind a push to a peer that is slow or unreachable.
+        let fan = self.clone();
+        tokio::spawn(async move {
+            loop {
+                fan.push_notify.notified().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                fan.push_to.iter().for_each(Notify::notify_one);
+            }
+        });
+        for idx in 0..self.peers.len() {
+            let this = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    this.push_to[idx].notified().await;
+                    if let Err(e) = this.push_peer(idx, None).await {
+                        tracing::debug!("sync push to {} failed: {e}", this.peers[idx].host);
+                    }
+                }
+            });
+        }
+        // Each peer pulled from on its own: one that is slow or unreachable (up to the
+        // 30 s a call may take) holds up none of the others. The first pull is at once,
+        // so accelerate and restarted nodes converge immediately.
+        for idx in 0..self.peers.len() {
+            let this = self.clone();
+            tokio::spawn(async move { this.pull_loop(idx).await });
+        }
+        // Reports (and what a push missed) on a steady beat.
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            self.push_all(true).await;
+        }
+    }
+
+    /// Pull from peer `idx` every 3 s, and once more right after a pull that brought
+    /// something (a burst of changes is often still arriving).
+    async fn pull_loop(&self, idx: usize) {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut just_adopted = false;
         loop {
-            let mut adopted_any = false;
-            for idx in 0..self.peers.len() {
-                match self.pull_peer(idx).await {
-                    Ok(adopted) => {
-                        let mut cursors = self.cursors.lock().await;
-                        cursors[idx].failing = false;
-                        adopted_any |= adopted;
-                    }
-                    Err(e) => {
-                        let mut cursors = self.cursors.lock().await;
-                        if !cursors[idx].failing {
-                            tracing::warn!("sync pull from {} failing: {e}", self.peers[idx].host);
-                            cursors[idx].failing = true;
-                        }
-                    }
-                }
+            if !just_adopted {
+                interval.tick().await;
             }
-            self.push_all(true).await;
-
-            just_adopted = adopted_any && !just_adopted;
+            let adopted = match self.pull_peer(idx).await {
+                Ok(adopted) => {
+                    self.cursors.lock().await[idx].failing = false;
+                    adopted
+                }
+                Err(e) => {
+                    let mut cursors = self.cursors.lock().await;
+                    if !cursors[idx].failing {
+                        tracing::warn!("sync pull from {} failing: {e}", self.peers[idx].host);
+                        cursors[idx].failing = true;
+                    }
+                    false
+                }
+            };
+            just_adopted = adopted && !just_adopted;
             if just_adopted {
-                // Confirm adoption to peers quickly (helps ACME wait_for_fleet).
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-            tokio::select! {
-                _ = interval.tick() => {}
-                _ = self.push_notify.notified() => {
-                    // Debounce rapid bursts of mutations before pushing.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    self.push_all(false).await;
-                }
             }
         }
     }

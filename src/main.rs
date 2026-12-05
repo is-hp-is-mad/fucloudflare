@@ -12,6 +12,8 @@ mod edge;
 mod expr;
 #[cfg(test)]
 mod fuzz;
+#[cfg(test)]
+mod perf;
 mod fleet;
 mod fleetkey;
 mod withheld;

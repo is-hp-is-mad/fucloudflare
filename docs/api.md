@@ -60,6 +60,14 @@ Errors (HTTP status, `errors[].code`):
 | 429 | 2002 | too many attempts: wait a minute |
 | 500 | 1000 | the change could not be saved |
 
+A panel session token (`fucf_s_…`) that is not taken is answered 401, code 10000, with two
+headers: `fucf-session` says why (`unknown`: this node holds no such session, never had it or it
+was signed out; `no_accounts`: the node holds no accounts, an accelerate node; `expired`; `idle`:
+unused for a week; `user`: its user is gone or disabled) and `fucf-session-node` names the node
+that answered. Other 401s (code 2001, 2003, 2004: a wrong password or code, a challenge that ran
+out) are about the request they answer, not the session; the panel signs out only on code 10000,
+after asking `/account` once more.
+
 ```
 GET    /api_catalogue                     every route: method, path, permission, summary and section; ?method=, ?search=
                                           (words found in the path, summary or section), page, per_page; any valid token

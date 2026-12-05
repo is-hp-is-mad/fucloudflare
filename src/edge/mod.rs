@@ -667,17 +667,30 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
 }
 
 /// Read a whole body, failing once it exceeds `limit` bytes.
+/// A body read whole, up to `limit` bytes. A body in one piece (what the
+/// cache and most small answers send) is handed back as it is, not copied:
+/// the same allocation, which is what crate::edge::compress knows a cached
+/// copy by.
 async fn collect_limited(mut body: Body, limit: usize) -> Result<Bytes, String> {
+    let mut first: Option<Bytes> = None;
     let mut buf = bytes::BytesMut::new();
     while let Some(frame) = body.frame().await {
         if let Ok(data) = frame.map_err(|e| e.to_string())?.into_data() {
-            if buf.len() + data.len() > limit {
+            let held = first.as_ref().map_or(0, Bytes::len) + buf.len();
+            if held + data.len() > limit {
                 return Err("body too large".into());
             }
-            buf.extend_from_slice(&data);
+            match first.take() {
+                None if buf.is_empty() => first = Some(data),
+                None => buf.extend_from_slice(&data),
+                Some(head) => {
+                    buf.extend_from_slice(&head);
+                    buf.extend_from_slice(&data);
+                }
+            }
         }
     }
-    Ok(buf.freeze())
+    Ok(first.unwrap_or_else(|| buf.freeze()))
 }
 
 /// What is known of the TLS session a request came in on.
@@ -1717,11 +1730,38 @@ impl Edge {
         // gone, its expired entry to serve if the origin fails, and whether what the origin
         // answers this time must be stored whole (the chunks could not be had).
         let (mut chunk_refill, mut chunk_fallback, mut no_chunk) = (None, None, false);
-        if use_cache {
+        // This request's fetch from the origin, which others missing the same key wait for.
+        let mut fill = None;
+        let mut waited = 0;
+        while use_cache {
             // a copy is only ever this zone's: one kept for another zone under
             // the same key is no copy at all (and is replaced by this one)
             let mine = self.cache.lookup(&key).await.filter(|e| e.zone_id == zone.zone.id);
             let (found, chunked_meta) = chunked::split(mine, settings.cache_chunking > 0);
+            // Missed (or only an expired copy, not to be answered stale): when another
+            // request is fetching this from the origin, wait for it and look again,
+            // rather than all going to the origin at once.
+            let answered_stale = |e: &cache::Entry| !refresh && e.stored.elapsed() < e.ttl + cache::stale_while_revalidate(&e.headers);
+            let collapsible = fill.is_none()
+                && waited < 3
+                && !refresh
+                && method == Method::GET
+                && conditional.range.is_none()
+                && chunked_meta.is_none()
+                && found.as_ref().is_none_or(|e| !e.fresh() && !answered_stale(e));
+            if collapsible {
+                match self.cache.join_fill(&key) {
+                    cache::Join::Lead(guard) => fill = Some(guard),
+                    cache::Join::Wait(mut done) => {
+                        waited += 1;
+                        if tokio::time::timeout(cache::FILL_WAIT, done.changed()).await.is_ok() {
+                            continue;
+                        }
+                        // the other fetch takes too long: on to the origin without it
+                    }
+                    cache::Join::Alone => {}
+                }
+            }
             match found {
                 Some(entry) if entry.fresh() => return Ok(cached_response(&entry, &method, &conditional, "HIT")),
                 // A part is cut from what we have; otherwise the request goes
@@ -1761,6 +1801,7 @@ impl Edge {
                     chunk_fallback = Some(meta).filter(|e| e.stored.elapsed() < e.ttl + cache::STALE_IF_ERROR);
                 }
             }
+            break;
         }
 
         // A record that reaches its origin through a tunnel (crate::tunnel):
@@ -2033,6 +2074,9 @@ impl Edge {
             };
             let out = cached_response(&renewed, &method, &conditional, "REVALIDATED");
             self.cache.put(key, renewed);
+            if let Some(fill) = fill.as_mut() {
+                fill.kept();
+            }
             return Ok(out);
         }
 
@@ -2079,6 +2123,9 @@ impl Edge {
                         piece: None,
                     },
                 );
+                if let Some(fill) = fill.as_mut() {
+                    fill.kept();
+                }
                 full(data)
             }
             (_, _) => body.unwrap_or_else(|| full(Bytes::new())),

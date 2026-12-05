@@ -217,6 +217,38 @@ fn identity_key(key: &str) -> Option<String> {
     (!bucket.is_empty()).then(|| format!("{head}|{ENC}"))
 }
 
+/// The key under which an answer compressed in `coding` (one of
+/// [`BUCKET_CODINGS`]) is kept, for a request with this key: the
+/// compression part names that coding alone. `None` for keys not from
+/// [`cache_key`].
+fn coding_key(key: &str, coding: &str) -> Option<String> {
+    let (head, _) = key.rsplit_once(&format!("|{ENC}"))?;
+    BUCKET_CODINGS.contains(&coding).then(|| format!("{head}|{ENC}{coding}"))
+}
+
+/// Where a copy for a request with this key may be, best first: a copy in
+/// each coding the visitor takes (brotli, zstd, gzip: the order
+/// [`super::compress::negotiate`] prefers), the uncompressed copy every
+/// visitor shares, and the key itself (where builds before per-coding keys
+/// kept a compressed copy, under the visitor's whole set of codings). A
+/// visitor is never offered a copy in a coding it did not ask for.
+fn candidates(key: &str) -> Vec<String> {
+    let Some((head, bucket)) = key.rsplit_once(&format!("|{ENC}")) else {
+        return vec![key.to_string()];
+    };
+    let mut out = Vec::with_capacity(5);
+    for coding in ["br", "zstd", "gzip"] {
+        if bucket.split(',').any(|b| b == coding) {
+            out.push(format!("{head}|{ENC}{coding}"));
+        }
+    }
+    out.push(format!("{head}|{ENC}"));
+    if bucket.contains(',') {
+        out.push(key.to_string());
+    }
+    out
+}
+
 /// `force` makes any content type eligible ("cache everything"); `ttl`
 /// overrides the origin's freshness directives. `keyed`: the request
 /// headers a cache rule made part of the key (lower case), which the
@@ -281,6 +313,65 @@ pub struct Cache {
     inner: Mutex<Inner>,
     max_bytes: usize,
     disk: Option<Disk>,
+    fills: Mutex<Fills>,
+}
+
+/// How long a request waits for another one's fetch of the same object
+/// before it goes to the origin itself.
+pub const FILL_WAIT: Duration = Duration::from_secs(20);
+/// After a fetch whose answer was not kept (not cacheable, an error, a
+/// visitor gone): for how long requests for that key do not wait for one
+/// another, so that they are not queued one after the other behind it.
+const PASS_FOR: Duration = Duration::from_secs(10);
+
+/// The fetches from the origin under way, by key (see [`Cache::join_fill`]).
+#[derive(Default)]
+struct Fills {
+    running: HashMap<String, tokio::sync::watch::Receiver<()>>,
+    passed: HashMap<String, Instant>,
+}
+
+/// What a request that missed is to do (see [`Cache::join_fill`]).
+pub enum Join<'a> {
+    /// Fetch it: the others wait until this is dropped.
+    Lead(FillGuard<'a>),
+    /// Another request is fetching it: wait for it (the receiver's
+    /// `changed()` returns when that fetch is over), then look again.
+    Wait(tokio::sync::watch::Receiver<()>),
+    /// Fetch it without the others waiting (its last fetch was not kept).
+    Alone,
+}
+
+/// The fetch of one key by the request holding it. Dropped, it lets those
+/// waiting look again; unless [`FillGuard::kept`] was called, they then go
+/// to the origin each on their own for a while.
+pub struct FillGuard<'a> {
+    cache: &'a Cache,
+    key: String,
+    kept: bool,
+    _done: tokio::sync::watch::Sender<()>,
+}
+
+impl FillGuard<'_> {
+    /// What the origin answered was put in the cache: those waiting will find it.
+    pub fn kept(&mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for FillGuard<'_> {
+    fn drop(&mut self) {
+        let mut fills = self.cache.fills.lock().unwrap();
+        fills.running.remove(&self.key);
+        if !self.kept {
+            let now = Instant::now();
+            if fills.passed.len() >= 4096 {
+                fills.passed.retain(|_, until| *until > now);
+            }
+            fills.passed.insert(self.key.clone(), now + PASS_FOR);
+        }
+        // (the sender goes after this: those waiting wake with the key already free)
+    }
 }
 
 pub(super) fn unix_ms(t: SystemTime) -> u64 {
@@ -289,13 +380,30 @@ pub(super) fn unix_ms(t: SystemTime) -> u64 {
 
 impl Cache {
     pub fn new(max_bytes: usize) -> Self {
-        Cache { inner: Mutex::default(), max_bytes, disk: None }
+        Cache { inner: Mutex::default(), max_bytes, disk: None, fills: Mutex::default() }
     }
 
     /// With a disk tier of `disk_bytes` in `dir`: what is already there is
     /// loaded (its index; bodies are read when asked for).
     pub fn with_disk(max_bytes: usize, dir: PathBuf, disk_bytes: usize) -> std::io::Result<Self> {
-        Ok(Cache { inner: Mutex::default(), max_bytes, disk: Some(Disk::open(dir, disk_bytes)?) })
+        Ok(Cache { inner: Mutex::default(), max_bytes, disk: Some(Disk::open(dir, disk_bytes)?), fills: Mutex::default() })
+    }
+
+    /// Requests that miss the same key together go to the origin once: the
+    /// first leads, the others wait for it and are answered from what it
+    /// kept (request collapsing). Keys whose last fetch was not kept are
+    /// fetched by each request on its own for a while.
+    pub fn join_fill(&self, key: &str) -> Join<'_> {
+        let mut fills = self.fills.lock().unwrap();
+        if fills.passed.get(key).is_some_and(|until| *until > Instant::now()) {
+            return Join::Alone;
+        }
+        if let Some(rx) = fills.running.get(key) {
+            return Join::Wait(rx.clone());
+        }
+        let (tx, rx) = tokio::sync::watch::channel(());
+        fills.running.insert(key.to_string(), rx);
+        Join::Lead(FillGuard { cache: self, key: key.to_string(), kept: false, _done: tx })
     }
 
     /// Bytes and objects held, and the size it may grow to (the disk tier's
@@ -362,9 +470,20 @@ impl Cache {
         Some(slot.0.clone())
     }
 
-    /// From memory only; returns the entry even when stale (check [`Entry::fresh`]).
+    /// From memory only; returns the entry even when stale (check
+    /// [`Entry::fresh`]). Of the copies the visitor may have (see
+    /// [`candidates`]), the first fresh one, else the first there is.
     pub fn get(&self, key: &str) -> Option<Arc<Entry>> {
-        self.memory_get(key).or_else(|| self.memory_get(&identity_key(key)?))
+        let mut stale = None;
+        for k in candidates(key) {
+            if let Some(entry) = self.memory_get(&k) {
+                if entry.fresh() {
+                    return Some(entry);
+                }
+                stale.get_or_insert(entry);
+            }
+        }
+        stale
     }
 
     /// From memory, else from disk (then kept in memory again), else from
@@ -374,7 +493,7 @@ impl Cache {
             return Some(hit);
         }
         self.disk.as_ref()?;
-        let candidates: Vec<String> = [Some(key.to_string()), identity_key(key)].into_iter().flatten().collect();
+        let candidates = candidates(key);
         for k in &candidates {
             if let Some(entry) = self.from_disk(k.clone()).await {
                 return Some(entry);
@@ -454,6 +573,12 @@ impl Cache {
     /// origin that sends zstd, deflate or several codings to a visitor that
     /// did not ask for them (or gzip to one that sent no Accept-Encoding)
     /// must not have that body served to the next visitor from the cache.
+    ///
+    /// A compressed one is kept under the key of its coding alone
+    /// (`…|ae=br`), where every visitor that takes that coding finds it
+    /// (see [`candidates`]): not one copy per Accept-Encoding header, so
+    /// Chrome (`gzip, deflate, br, zstd`) and Safari (`gzip, deflate, br`)
+    /// share the brotli copy the origin made for either.
     pub fn put(&self, key: String, entry: Entry) {
         let coding = entry.headers.get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap_or("?").trim().to_ascii_lowercase());
         let key = match (identity_key(&key), &coding) {
@@ -461,11 +586,11 @@ impl Cache {
             (Some(shared), None) => shared,
             _ => key,
         };
-        if let Some(coding) = coding.filter(|c| c != "identity") {
-            if !bucket_allows(&key, &coding) {
-                return;
-            }
-        }
+        let key = match coding.filter(|c| c != "identity") {
+            Some(coding) if !bucket_allows(&key, &coding) => return,
+            Some(coding) => coding_key(&key, &coding).unwrap_or(key),
+            None => key,
+        };
         self.put_exact(key, entry);
     }
 
@@ -1185,9 +1310,61 @@ mod tests {
         }
         // a coding written in capitals is still the coding, and keys not made by cache_key take anything
         cache.put(key("/f.css", "gzip"), entry(" GZIP "));
-        assert!(cache.get(&key("/f.css", "gzip, br")).is_none() && cache.get(&key("/f.css", "gzip")).is_some());
+        assert!(cache.get(&key("/f.css", "br")).is_none() && cache.get(&key("/f.css", "gzip")).is_some());
+        assert!(cache.get(&key("/f.css", "gzip, br")).is_some(), "a visitor that takes gzip among others gets the gzip copy");
         cache.put("warp|x".into(), entry("zstd"));
         assert!(cache.get("warp|x").is_some());
+    }
+
+    #[test]
+    fn requests_missing_together_wait_for_the_first_unless_its_answer_was_not_kept() {
+        let cache = Cache::new(1 << 20);
+        let Join::Lead(mut lead) = cache.join_fill("k") else { panic!("the first leads") };
+        let Join::Wait(done) = cache.join_fill("k") else { panic!("the second waits") };
+        assert!(matches!(cache.join_fill("other"), Join::Lead(_)), "another key is its own fetch");
+        assert!(done.has_changed().is_ok(), "still fetching");
+        lead.kept();
+        drop(lead);
+        assert!(done.has_changed().is_err(), "woken when the first is done");
+        assert!(matches!(cache.join_fill("k"), Join::Lead(_)), "after a kept answer, the next miss leads again");
+        // an answer that was not kept: for a while nobody waits for anybody
+        let Join::Lead(lead) = cache.join_fill("p") else { panic!() };
+        drop(lead);
+        assert!(matches!(cache.join_fill("p"), Join::Alone));
+        assert!(matches!(cache.join_fill("p"), Join::Alone));
+    }
+
+    #[test]
+    fn browsers_with_different_accept_encodings_share_the_copy_in_a_coding_they_all_take() {
+        let key = |accept: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::ACCEPT_ENCODING, accept.parse().unwrap());
+            cache_key(true, "a.test", "/app.js", "", &h)
+        };
+        let packed = |coding: &'static str, body: &'static [u8]| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+            Entry { status: StatusCode::OK, headers, body: Bytes::from_static(body), stored: Instant::now(), ttl: Duration::from_secs(60), zone_id: "z".into(), url: "a.test/app.js".into(), piece: None }
+        };
+        let (chrome, safari, curl, plain) = ("gzip, deflate, br, zstd", "gzip, deflate, br", "gzip", "identity");
+        let cache = Cache::new(1 << 20);
+        // the origin answered Chrome in brotli: Safari takes brotli too
+        cache.put(key(chrome), packed("br", b"brotli"));
+        assert_eq!(&cache.get(&key(safari)).unwrap().body[..], b"brotli");
+        assert!(cache.get(&key(curl)).is_none() && cache.get(&key(plain)).is_none(), "never a coding the visitor did not ask for");
+        // a gzip copy serves gzip-only visitors; brotli visitors keep the brotli one
+        cache.put(key(curl), packed("gzip", b"gzip"));
+        assert_eq!(&cache.get(&key(curl)).unwrap().body[..], b"gzip");
+        assert_eq!(&cache.get(&key(chrome)).unwrap().body[..], b"brotli");
+        assert!(cache.get(&key("br")).is_some_and(|e| &e.body[..] == b"brotli") && cache.get(&key("zstd")).is_none());
+        // a stale copy gives way to a fresh one the visitor may have
+        cache.put(key(chrome), Entry { stored: Instant::now() - Duration::from_secs(120), ..packed("br", b"old") });
+        assert_eq!(&cache.get(&key(safari)).unwrap().body[..], b"gzip");
+        // a copy kept under a whole set of codings (before per-coding keys) is still found
+        cache.put_exact(format!("https|a.test/old.js|{ENC}br,gzip"), packed("br", b"kept before"));
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, br"));
+        assert!(cache.get(&cache_key(true, "a.test", "/old.js", "", &h)).is_some());
     }
 
     #[test]
