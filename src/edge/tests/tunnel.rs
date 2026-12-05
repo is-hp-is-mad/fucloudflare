@@ -497,3 +497,46 @@ async fn tunnels_and_records_have_one_owner() {
     let r = get(&env, "app.users.example.net", "/").await;
     assert_eq!(r.status, 530, "{}", r.body);
 }
+
+#[tokio::test]
+async fn the_node_keeps_what_became_of_each_connect_attempt_for_the_panel() {
+    let env = setup().await;
+    env.edge.use_fleet_token(FLEET_TOKEN);
+    let svc = service(Arc::new(AtomicUsize::new(0))).await;
+    let (id, token) = tunnel(&env, svc).await;
+    assert!(env.edge.tunnels.attempts(&id).is_empty());
+
+    // a token with the wrong secret: the probe still learns nothing, the panel learns why
+    let forged = Token { secret: "not-the-secret".into(), ..Token::decode(&token).unwrap() }.encode();
+    assert_eq!(connect_raw(env.tls_port, "/cdn-cgi/tunnel/connect", Some(&forged)).await.status, 404);
+    let seen = env.edge.tunnels.attempts(&id);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let last = seen[0].last.clone().unwrap();
+    assert_eq!((last.kind.as_str(), last.ok, last.client_ip.as_str()), ("wrong_secret", false, "127.0.0.1"));
+    assert!(last.detail.contains("令牌"), "{}", last.detail);
+    // garbage names no tunnel: nothing to tell anyone
+    connect_raw(env.tls_port, "/cdn-cgi/tunnel/connect", Some("garbage")).await;
+    assert_eq!(env.edge.tunnels.attempts(&id)[0].last.as_ref().unwrap().kind, "wrong_secret");
+
+    // the real client connects: the last attempt is that one, the failure stays
+    let client = start_client(&token, env.tls_port, 1);
+    connected(&env.edge, &id, 1).await;
+    let seen = env.edge.tunnels.attempts(&id);
+    assert_eq!(seen[0].last.as_ref().unwrap().kind, "connected");
+    assert_eq!(seen[0].last_failure.as_ref().unwrap().kind, "wrong_secret");
+
+    // the node ends it: that is kept as the last failure once the client is back
+    env.edge.tunnels.close(&id, None);
+    let mut failure = None;
+    for _ in 0..400 {
+        let seen = env.edge.tunnels.attempts(&id);
+        if seen[0].last.as_ref().unwrap().kind == "connected" && seen[0].last_failure.as_ref().unwrap().kind == "disconnected" {
+            failure = seen[0].last_failure.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let failure = failure.expect("the client came back after the disconnect was kept");
+    assert!(failure.detail.contains("连了"), "{}", failure.detail);
+    client.abort();
+}

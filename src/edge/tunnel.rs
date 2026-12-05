@@ -126,9 +126,93 @@ pub struct ConnInfo {
     pub origin_ip: String,
 }
 
+/// How long a node keeps (and keeps telling) what became of the connect
+/// attempts of a tunnel's client, for the panel to say why it is offline.
+pub const ATTEMPTS_KEPT: Duration = Duration::from_secs(24 * 3600);
+
+/// One connect attempt of a tunnel's client at a node, as far as the node
+/// could tell which tunnel it was for (its token named one that exists).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Attempt {
+    /// The node it reached.
+    pub node: String,
+    pub at: String,
+    pub client_ip: String,
+    #[serde(default)]
+    pub client_version: String,
+    /// Connected (the connection is or was held).
+    pub ok: bool,
+    /// What happened, as a short code (see [`AttemptKind`]).
+    pub kind: String,
+    /// What happened, for people (Chinese, as the panel is).
+    pub detail: String,
+}
+
+/// What became of a connect attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttemptKind {
+    Connected,
+    /// The connection was held and has ended.
+    Disconnected,
+    WrongSecret,
+    /// Too many failures from the client's address (see `MAX_FAILS`).
+    Barred,
+    /// It did not reach this node over TLS (a front ended TLS and passed it on in plain HTTP).
+    NotTls,
+    /// Not an HTTP/1.1 WebSocket-shaped upgrade (a proxy on the way changed it).
+    NotUpgrade,
+    TooMany,
+    NoHttp2,
+    ConfigRefused,
+}
+
+impl AttemptKind {
+    pub fn code(self) -> &'static str {
+        match self {
+            AttemptKind::Connected => "connected",
+            AttemptKind::Disconnected => "disconnected",
+            AttemptKind::WrongSecret => "wrong_secret",
+            AttemptKind::Barred => "barred",
+            AttemptKind::NotTls => "not_tls",
+            AttemptKind::NotUpgrade => "not_upgrade",
+            AttemptKind::TooMany => "too_many",
+            AttemptKind::NoHttp2 => "no_http2",
+            AttemptKind::ConfigRefused => "config_refused",
+        }
+    }
+
+    fn ok(self) -> bool {
+        self == AttemptKind::Connected
+    }
+
+    /// For people, with what to do about it.
+    pub fn explain(self) -> String {
+        match self {
+            AttemptKind::Connected => "已连接".into(),
+            AttemptKind::Disconnected => "连接已断开（客户端退出、网络中断，或心跳 20 秒没有回应）".into(),
+            AttemptKind::WrongSecret => "令牌里的密钥不对：令牌被轮换过，或复制时缺了字符。用面板上最新的令牌".into(),
+            AttemptKind::Barred => format!("这个地址 {} 分钟内失败了 {MAX_FAILS} 次以上，暂时一律拒绝；换对令牌后等 10 分钟再连", FAIL_WINDOW.as_secs() / 60),
+            AttemptKind::NotTls => "请求不是经 TLS 到达 fucf 的：前面的 Caddy/nginx 终结了 TLS 再用明文转给 fucf。让前置按 SNI 原样转发 TCP，或客户端用 --edge 直连 fucf".into(),
+            AttemptKind::NotUpgrade => "收到的不是 HTTP/1.1 的 WebSocket 升级请求：中间有代理改了请求（去掉了 Upgrade 头或换成了 HTTP/2）".into(),
+            AttemptKind::TooMany => format!("这个节点已经有 {MAX_PER_NODE} 条这个隧道的连接"),
+            AttemptKind::NoHttp2 => "升级成功后客户端没有开始 HTTP/2（客户端版本太旧，或中间有东西截断了连接）".into(),
+            AttemptKind::ConfigRefused => "客户端不接受下发的路由规则（客户端版本太旧？）".into(),
+        }
+    }
+}
+
+/// A node's last connect attempt of a tunnel and its last failed one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodeAttempts {
+    pub last: Option<Attempt>,
+    pub last_failure: Option<Attempt>,
+}
+
 struct Presence {
     at: Instant,
     tunnels: HashMap<String, Vec<ConnInfo>>,
+    /// What became of the connect attempts at that node, per tunnel.
+    attempts: HashMap<String, NodeAttempts>,
 }
 
 /// What `/cdn-cgi/tunnel/presence` carries.
@@ -136,6 +220,25 @@ struct Presence {
 struct PresenceMsg {
     node: String,
     tunnels: HashMap<String, Vec<ConnInfo>>,
+    /// Nodes before this was known send none.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    attempts: HashMap<String, NodeAttempts>,
+}
+
+/// The port other nodes take HTTPS on, for relays and presence: `explicit`
+/// (`--fleet-https-port`) if given; else 443 when this node's own HTTPS
+/// listener is on a loopback address (it sits behind a front, HAProxy or
+/// the like, that holds the public 443: so do the others); else the port
+/// of this node's listener (as before), 443 when it names none.
+pub fn fleet_https_port(https_listen: &str, explicit: Option<u16>) -> u16 {
+    if let Some(p) = explicit.filter(|p| *p != 0) {
+        return p;
+    }
+    match https_listen.trim().parse::<SocketAddr>() {
+        Ok(addr) if addr.ip().is_loopback() => 443,
+        Ok(addr) => addr.port(),
+        Err(_) => https_listen.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(443),
+    }
 }
 
 /// This node's tunnel connections and what it knows of the others'.
@@ -164,6 +267,11 @@ pub struct Tunnels {
     /// Per tunnel: connections accepted and not held yet (upgrading, starting
     /// HTTP/2), so that [`MAX_PER_NODE`] holds however many arrive at once.
     pending: Mutex<HashMap<String, usize>>,
+    /// Per tunnel: what became of the connect attempts its client made here
+    /// (the last and the last failed one), and when the last was.
+    attempts: Mutex<HashMap<String, (Instant, NodeAttempts)>>,
+    /// Per node: when this node last warned that its presence did not reach it.
+    presence_warned: Mutex<HashMap<String, Instant>>,
     /// Full nodes that did not take a tier fetch (crate::edge::tierfetch),
     /// and until when requests that need one are handed to them whole.
     pub(super) tier_declined: Mutex<HashMap<String, Instant>>,
@@ -360,6 +468,43 @@ impl Tunnels {
         }
     }
 
+    /// Note what became of a connect attempt of `tunnel`'s client here.
+    pub fn record(&self, tunnel: &str, attempt: Attempt) {
+        let mut all = self.attempts.lock().unwrap();
+        if all.len() > 2 * tunnel::MAX_TUNNELS {
+            all.retain(|_, (at, _)| at.elapsed() < ATTEMPTS_KEPT);
+        }
+        let entry = all.entry(tunnel.to_string()).or_insert_with(|| (Instant::now(), NodeAttempts::default()));
+        entry.0 = Instant::now();
+        if !attempt.ok {
+            entry.1.last_failure = Some(attempt.clone());
+        }
+        entry.1.last = Some(attempt);
+        drop(all);
+        self.changed.notify_one();
+    }
+
+    /// This node's own attempts of the last [`ATTEMPTS_KEPT`], per tunnel.
+    fn own_attempts(&self) -> HashMap<String, NodeAttempts> {
+        let mut all = self.attempts.lock().unwrap();
+        all.retain(|_, (at, _)| at.elapsed() < ATTEMPTS_KEPT);
+        all.iter().map(|(t, (_, a))| (t.clone(), a.clone())).collect()
+    }
+
+    /// What became of the connect attempts of `tunnel`'s client at every
+    /// node this node knows of (its own and as the others last told), the
+    /// newest first.
+    pub fn attempts(&self, tunnel: &str) -> Vec<NodeAttempts> {
+        let mut out: Vec<NodeAttempts> = self.own_attempts().remove(tunnel).into_iter().collect();
+        let remote = self.remote.lock().unwrap();
+        for p in remote.values().filter(|p| p.at.elapsed() < ATTEMPTS_KEPT) {
+            out.extend(p.attempts.get(tunnel).cloned());
+        }
+        let when = |a: &NodeAttempts| a.last.as_ref().map(|l| l.at.clone()).unwrap_or_default();
+        out.sort_by_key(|a| std::cmp::Reverse(when(a)));
+        out
+    }
+
     /// What this node holds, as presence tells it.
     fn summary(&self) -> HashMap<String, Vec<ConnInfo>> {
         self.conns.lock().unwrap().iter().map(|(t, c)| (t.clone(), c.iter().map(|c| c.info.clone()).collect())).collect()
@@ -456,6 +601,24 @@ impl Edge {
 
     fn me(&self) -> String {
         crate::fleet::self_name(&self.store, &self.edge_ips, self.node_name.get().map(String::as_str))
+    }
+
+    /// Note what became of a connect attempt of `tunnel`'s client (see [`Tunnels::record`]).
+    fn note_attempt(&self, tunnel: &str, ip: IpAddr, version: &str, kind: AttemptKind, extra: &str) {
+        let mut detail = kind.explain();
+        if !extra.is_empty() {
+            detail = format!("{detail}（{}）", extra.chars().take(200).collect::<String>());
+        }
+        let attempt = Attempt {
+            node: self.me(),
+            at: crate::store::now(),
+            client_ip: ip.to_string(),
+            client_version: version.to_string(),
+            ok: kind.ok(),
+            kind: kind.code().to_string(),
+            detail,
+        };
+        self.tunnels.record(tunnel, attempt);
     }
 
     /// A full node: relays and presence signed with keys of the fleet's
@@ -817,33 +980,45 @@ impl Edge {
     /// valid request (the caller then answers as for any unknown path).
     pub(super) async fn tunnel_connect(self: Arc<Self>, ip: IpAddr, ssl: bool, req: &mut Request<Body>) -> Option<Response<Body>> {
         let h = req.headers();
-        let shaped = ssl
-            && req.version() == hyper::Version::HTTP_11
+        let bearer = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(|v| v.trim())?;
+        let version = h.get(tunnel::CLIENT_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("unknown").chars().take(64).collect::<String>();
+        let snap = self.store.snapshot();
+        // the tunnel the token names, if it exists: what becomes of the attempt is told to its owner
+        let token = tunnel::Token::decode(bearer);
+        let named = token.as_ref().and_then(|t| snap.tunnels.get(&t.tunnel)).cloned();
+        let note = |kind: AttemptKind, extra: &str| {
+            if let Some(t) = &named {
+                self.note_attempt(&t.id, ip, &version, kind, extra);
+            }
+        };
+        let upgrade = req.version() == hyper::Version::HTTP_11
             && req.method() == Method::GET
             && h.get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
             && h.contains_key("sec-websocket-key");
-        let bearer = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(|v| v.trim());
-        let (true, Some(bearer)) = (shaped, bearer) else { return None };
+        if !ssl || !upgrade {
+            let kind = if !ssl { AttemptKind::NotTls } else { AttemptKind::NotUpgrade };
+            note(kind, &format!("{:?} {}", req.version(), req.method()));
+            tracing::info!(client = %ip, tunnel = named.as_ref().map(|t| t.id.as_str()).unwrap_or("-"), "tunnel connect refused: {}", kind.code());
+            return None;
+        }
         if self.tunnels.barred(ip) {
+            note(AttemptKind::Barred, "");
             tracing::debug!(client = %ip, "tunnel connect refused: too many failures from this address");
             return None;
         }
-        let snap = self.store.snapshot();
-        let found = tunnel::Token::decode(bearer).and_then(|t| {
-            let tunnel = snap.tunnels.get(&t.tunnel)?.clone();
-            crate::auth::ct_eq(tunnel::digest(&t.secret).as_bytes(), tunnel.secret_sha256.as_bytes()).then_some(tunnel)
-        });
+        let found = token.as_ref().zip(named.clone()).and_then(|(t, tunnel)| crate::auth::ct_eq(tunnel::digest(&t.secret).as_bytes(), tunnel.secret_sha256.as_bytes()).then_some(tunnel));
         let Some(tunnel) = found else {
             self.tunnels.failed(ip);
-            tracing::info!(client = %ip, "tunnel connect refused: no such tunnel or a wrong secret");
+            note(AttemptKind::WrongSecret, "");
+            tracing::info!(client = %ip, "tunnel connect refused: {}", if named.is_some() { "a wrong secret" } else { "no such tunnel" });
             return None;
         };
         if !self.tunnels.reserve(&tunnel.id) {
+            note(AttemptKind::TooMany, "");
             let mut resp = Response::new(full(format!("this node already holds {MAX_PER_NODE} connections of the tunnel\n")));
             *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
             return Some(resp);
         }
-        let version = h.get(tunnel::CLIENT_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("unknown").chars().take(64).collect::<String>();
         let accept = websocket_accept(h.get("sec-websocket-key").map(|v| v.as_bytes()).unwrap_or_default());
         let on_upgrade = hyper::upgrade::on(req);
         let mut resp = Response::new(full(Bytes::new()));
@@ -896,6 +1071,7 @@ impl Edge {
             .adaptive_window(true);
         let handshake = tokio::time::timeout(Duration::from_secs(10), builder.handshake::<_, Body>(io)).await;
         let Ok(Ok((sender, conn))) = handshake else {
+            self.note_attempt(&tunnel.id, ip, &version, AttemptKind::NoHttp2, "");
             tracing::info!(client = %ip, tunnel = %tunnel.id, "tunnel client did not start HTTP/2");
             return;
         };
@@ -903,6 +1079,7 @@ impl Edge {
         let mut pushed = match push_config(&sender, &tunnel).await {
             Ok(json) => json,
             Err(e) => {
+                self.note_attempt(&tunnel.id, ip, &version, AttemptKind::ConfigRefused, &e);
                 tracing::info!(client = %ip, tunnel = %tunnel.id, "tunnel client did not take its configuration: {e}");
                 driver.abort();
                 return;
@@ -913,11 +1090,13 @@ impl Edge {
             id,
             sender: sender.clone(),
             secret_sha256: tunnel.secret_sha256.clone(),
-            info: ConnInfo { id: format!("{}-{id}", self.me()), node: self.me(), opened_at: crate::store::now(), client_version: version, origin_ip: ip.to_string() },
+            info: ConnInfo { id: format!("{}-{id}", self.me()), node: self.me(), opened_at: crate::store::now(), client_version: version.clone(), origin_ip: ip.to_string() },
             stop: tokio::sync::Notify::new(),
         });
+        self.note_attempt(&tunnel.id, ip, &version, AttemptKind::Connected, "");
         self.tunnels.add(&tunnel.id, conn.clone());
         drop(place);
+        let since = Instant::now();
         tracing::info!(client = %ip, tunnel = %tunnel.id, name = %tunnel.name, "tunnel connected");
         let mut changes = self.store.subscribe();
         loop {
@@ -946,7 +1125,9 @@ impl Edge {
         }
         driver.abort();
         self.tunnels.remove(&tunnel.id, id);
-        tracing::info!(client = %ip, tunnel = %tunnel.id, "tunnel disconnected");
+        let lasted = since.elapsed().as_secs();
+        self.note_attempt(&tunnel.id, ip, &version, AttemptKind::Disconnected, &format!("连了 {}", human_secs(lasted)));
+        tracing::info!(client = %ip, tunnel = %tunnel.id, lasted_secs = lasted, "tunnel disconnected");
     }
 
     /// A request another node relayed for one of this node's tunnels: `None`
@@ -1045,11 +1226,21 @@ impl Edge {
             return None;
         }
         let mut remote = self.tunnels.remote.lock().unwrap();
-        if msg.tunnels.is_empty() {
+        if msg.tunnels.is_empty() && msg.attempts.is_empty() {
             remote.remove(&msg.node);
         } else {
             let tunnels = msg.tunnels.into_iter().filter(|(t, _)| snap.tunnels.contains_key(t)).collect();
-            remote.insert(msg.node, Presence { at: Instant::now(), tunnels });
+            // a node tells only of attempts at itself
+            let attempts = msg
+                .attempts
+                .into_iter()
+                .filter(|(t, _)| snap.tunnels.contains_key(t))
+                .map(|(t, a)| {
+                    let mine = |x: Option<Attempt>| x.filter(|x| x.node.eq_ignore_ascii_case(&msg.node));
+                    (t, NodeAttempts { last: mine(a.last), last_failure: mine(a.last_failure) })
+                })
+                .collect();
+            remote.insert(msg.node, Presence { at: Instant::now(), tunnels, attempts });
         }
         Some(super::cgi::plain(204, ""))
     }
@@ -1065,23 +1256,34 @@ impl Edge {
                 _ = self.tunnels.changed.notified() => {}
             }
             let held = self.tunnels.summary();
-            if held.is_empty() && !told_some {
+            let attempts = self.tunnels.own_attempts();
+            if held.is_empty() && attempts.is_empty() && !told_some {
                 continue;
             }
-            told_some = !held.is_empty();
-            self.tell_presence(held).await;
+            told_some = !held.is_empty() || !attempts.is_empty();
+            self.tell_presence(held, attempts).await;
         }
     }
 
-    async fn tell_presence(&self, held: HashMap<String, Vec<ConnInfo>>) {
+    /// The server name of presence messages: one the fronts of the fleet
+    /// (HAProxy splitting TCP 443 by name) pass to fucf. The panel's host
+    /// name is (clients of tunnels connect under it); the relay identity is
+    /// shown whatever the name (see crate::edge::tls::RELAY_ALPN).
+    fn presence_sni(&self) -> String {
+        self.panel.get().map(|(host, _)| host.clone()).unwrap_or_else(|| "fucf.invalid".into())
+    }
+
+    async fn tell_presence(self: &Arc<Self>, held: HashMap<String, Vec<ConnInfo>>, attempts: HashMap<String, NodeAttempts>) {
         let Some((key2, key, tls)) = self.relay_keys() else { return };
         let me = self.me();
-        let Ok(body) = serde_json::to_string(&PresenceMsg { node: me.clone(), tunnels: held }) else { return };
+        let Ok(body) = serde_json::to_string(&PresenceMsg { node: me.clone(), tunnels: held, attempts }) else { return };
         let at = unix().to_string();
         let signature2 = sign(key2, &["presence2", &at, &body]);
         let signature = key.map(|key| sign(key, &["presence", &at, &body]));
+        let sni = self.presence_sni();
         let names: HashSet<String> = self.store.snapshot().nodes.iter().filter(|n| n.enabled && !n.name.eq_ignore_ascii_case(&me)).map(|n| n.name.clone()).collect();
-        let mut sends = Vec::new();
+        // all at once: a node that does not answer holds up no other
+        let mut sends = tokio::task::JoinSet::new();
         for name in names {
             let Some(addr) = self.node_addr(&name) else { continue };
             let target = super::upstream::Target {
@@ -1089,8 +1291,8 @@ impl Edge {
                 alternates: Vec::new(),
                 port: addr.port(),
                 tls,
-                sni: "fucf.invalid".into(),
-                host_header: "fucf.invalid".into(),
+                sni: sni.clone(),
+                host_header: sni.clone(),
                 h2: false,
                 block_private_ips: false,
                 block_fleet: false,
@@ -1107,17 +1309,38 @@ impl Edge {
             if let Some(Ok(v)) = signature.as_ref().map(|s| HeaderValue::from_str(&format!("{at}.{s}"))) {
                 req.headers_mut().insert(PRESENCE_HEADER, v);
             }
-            sends.push(async move {
-                match tokio::time::timeout(Duration::from_secs(3), self.upstream.send(&target, req)).await {
-                    Ok(Ok(resp)) if resp.status() == StatusCode::NO_CONTENT => {}
-                    Ok(Ok(resp)) => tracing::debug!(node = %name, "tunnel presence answered {}", resp.status()),
-                    Ok(Err(e)) => tracing::debug!(node = %name, "tunnel presence not delivered: {e:?}"),
-                    Err(_) => tracing::debug!(node = %name, "tunnel presence timed out"),
-                }
+            let edge = self.clone();
+            sends.spawn(async move {
+                let failed = match tokio::time::timeout(Duration::from_secs(3), edge.upstream.send(&target, req)).await {
+                    Ok(Ok(resp)) if resp.status() == StatusCode::NO_CONTENT => None,
+                    Ok(Ok(resp)) => Some(format!("answered {} (not the fucf of that node, or it does not take this node's signature)", resp.status())),
+                    Ok(Err(e)) => Some(format!("not delivered: {e:?}")),
+                    Err(_) => Some("timed out".to_string()),
+                };
+                edge.presence_outcome(&name, addr, failed);
             });
         }
-        for send in sends {
-            send.await;
+        while sends.join_next().await.is_some() {}
+    }
+
+    /// Say, at most every 10 minutes per node, that presence does not reach
+    /// it: the panel's node then shows this node's tunnels as offline.
+    fn presence_outcome(&self, node: &str, addr: SocketAddr, failed: Option<String>) {
+        let mut warned = self.tunnels.presence_warned.lock().unwrap();
+        match failed {
+            None => {
+                if warned.remove(node).is_some() {
+                    tracing::info!(node, %addr, "tunnel presence reaches the node again");
+                }
+            }
+            Some(why) => {
+                if warned.get(node).is_none_or(|at| at.elapsed() >= Duration::from_secs(600)) {
+                    warned.insert(node.to_string(), Instant::now());
+                    tracing::warn!(node, %addr, "tunnel presence to the node failed ({why}): it does not know this node's tunnel connections; is fucf there reachable at that address (--fleet-https-port)?");
+                } else {
+                    tracing::debug!(node, %addr, "tunnel presence failed: {why}");
+                }
+            }
         }
     }
 
@@ -1197,6 +1420,16 @@ pub(crate) fn configured_node_origin(snap: &crate::store::Snapshot, me: &str, or
     })
 }
 
+/// `secs` as people say it: 45 秒, 3 分钟, 2 小时 5 分钟.
+fn human_secs(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs} 秒"),
+        60..=3599 => format!("{} 分钟", secs / 60),
+        _ if secs % 3600 / 60 == 0 => format!("{} 小时", secs / 3600),
+        _ => format!("{} 小时 {} 分钟", secs / 3600, secs % 3600 / 60),
+    }
+}
+
 fn or_dash(s: &str) -> &str {
     if s.is_empty() { "-" } else { s }
 }
@@ -1242,6 +1475,54 @@ pub fn strip_protocol_headers(headers: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_nodes_are_reached_on_the_public_port_when_this_one_sits_behind_a_front() {
+        // behind HAProxy (loopback listener): the others hold 443 too
+        assert_eq!(fleet_https_port("127.0.0.1:18443", None), 443);
+        assert_eq!(fleet_https_port("[::1]:18443", None), 443);
+        // a public listener: its own port, as before
+        assert_eq!(fleet_https_port("0.0.0.0:443", None), 443);
+        assert_eq!(fleet_https_port("0.0.0.0:8443", None), 8443);
+        assert_eq!(fleet_https_port("[::]:9443", None), 9443);
+        // the flag wins, 0 does not count
+        assert_eq!(fleet_https_port("127.0.0.1:18443", Some(8443)), 8443);
+        assert_eq!(fleet_https_port("0.0.0.0:8443", Some(0)), 8443);
+        assert_eq!(fleet_https_port("nonsense", None), 443);
+        assert_eq!(fleet_https_port("edge.local:7443", None), 7443);
+    }
+
+    #[test]
+    fn durations_read_as_people_say_them() {
+        assert_eq!(human_secs(5), "5 秒");
+        assert!(human_secs(125).contains("2 分"), "{}", human_secs(125));
+        assert!(human_secs(3 * 3600 + 60).contains("3 小时"), "{}", human_secs(3 * 3600 + 60));
+    }
+
+    fn attempt(node: &str, at: &str, kind: AttemptKind) -> Attempt {
+        Attempt { node: node.into(), at: at.into(), client_ip: "192.0.2.7".into(), client_version: "x".into(), ok: kind.ok(), kind: kind.code().into(), detail: kind.explain() }
+    }
+
+    #[test]
+    fn the_last_attempt_and_the_last_failure_are_kept_per_node() {
+        let t = Tunnels::default();
+        t.record("tun", attempt("a", "2026-12-05T10:00:00.000000Z", AttemptKind::WrongSecret));
+        t.record("tun", attempt("a", "2026-12-05T10:00:20.000000Z", AttemptKind::Connected));
+        let mine = t.attempts("tun");
+        assert_eq!(mine.len(), 1);
+        let last = mine[0].last.as_ref().unwrap();
+        assert_eq!((last.at.as_str(), last.kind.as_str(), last.ok), ("2026-12-05T10:00:20.000000Z", "connected", true));
+        let failure = mine[0].last_failure.as_ref().unwrap();
+        assert_eq!((failure.at.as_str(), failure.kind.as_str(), failure.ok), ("2026-12-05T10:00:00.000000Z", "wrong_secret", false));
+        assert!(t.attempts("other").is_empty());
+        // what another node told is listed too, newest first
+        let now = crate::store::now();
+        let theirs = NodeAttempts { last: Some(attempt("b", &now, AttemptKind::NotUpgrade)), last_failure: Some(attempt("b", &now, AttemptKind::NotUpgrade)) };
+        t.remote.lock().unwrap().insert("b".into(), Presence { at: Instant::now(), tunnels: HashMap::new(), attempts: HashMap::from([("tun".to_string(), theirs)]) });
+        let all = t.attempts("tun");
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!(all[0].last.as_ref().unwrap().node, "b");
+    }
 
     #[test]
     fn connections_arriving_at_once_still_get_only_max_per_node_places() {

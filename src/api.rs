@@ -5590,6 +5590,8 @@ fn tunnel_json(st: &ApiState, t: &crate::tunnel::Tunnel) -> Value {
     v["status"] = json!(if conns.is_empty() { "inactive" } else { "healthy" });
     v["connections"] = json!(conns.iter().map(connection_json).collect::<Vec<_>>());
     v["conns_active_at"] = json!(conns.iter().map(|c| c.opened_at.clone()).min());
+    // what became of the client's connect attempts at each node (the newest first), to say why it is offline
+    v["attempts"] = json!(st.edge.tunnels.attempts(&t.id));
     v
 }
 

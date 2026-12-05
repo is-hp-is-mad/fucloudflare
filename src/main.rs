@@ -163,6 +163,13 @@ struct Args {
     #[arg(long, env = "FUCF_HTTPS_LISTEN", default_value = "0.0.0.0:443")]
     https_listen: String,
 
+    /// The port the other nodes of the fleet take HTTPS on, for tunnel
+    /// relays and presence, NODE records and accelerate nodes. Default: 443
+    /// when the HTTPS listener is on a loopback address (behind HAProxy or
+    /// the like, which holds the public 443), else the listener's port.
+    #[arg(long, env = "FUCF_FLEET_HTTPS_PORT")]
+    fleet_https_port: Option<u16>,
+
     /// UDP address for HTTP/3 (QUIC). Defaults to the HTTPS address; "off" disables it.
     #[arg(long, env = "FUCF_HTTP3_LISTEN")]
     http3_listen: Option<String>,
@@ -1272,12 +1279,14 @@ async fn main() -> anyhow::Result<()> {
     }
     // tunnels (crate::tunnel): relays and presence between the nodes are
     // signed with a key derived from the fleet's token, and go to the
-    // other nodes' addresses at this node's HTTPS port
+    // other nodes' addresses at the fleet's HTTPS port (see fleet_https_port)
     match &secrets.token {
         Some(token) => edge.use_fleet_token(token),
         None => edge.use_edge_secret(&secrets.edge),
     }
-    edge.tunnels.set_port(args.https_listen.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(443));
+    let fleet_port = edge::tunnel::fleet_https_port(&args.https_listen, args.fleet_https_port);
+    tracing::info!(port = fleet_port, "other nodes are reached on this HTTPS port (tunnel relays and presence)");
+    edge.tunnels.set_port(fleet_port);
     tokio::spawn(edge.clone().announce_tunnels());
     let fleet = Arc::new(fleet::Fleet::default());
     // what the nodes report is taken here and kept for the peers: every peer has the whole fleet's

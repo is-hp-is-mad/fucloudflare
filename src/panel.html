@@ -4239,13 +4239,30 @@ const TUN_INGRESS = [{ hostname: "app.example.com", service: "http://127.0.0.1:8
 const tunTokenBox = (title, token) => showBox(title, `<p>令牌<b>只显示这一次</b>，请马上存好（它就是连接隧道的凭据，泄露了就轮换）：</p><div class="secret">${esc(token)}</div><button type="button" data-copy="${esc(token)}">复制令牌</button>
   <p>在内网的机器上运行：</p><div class="secret">fucf tunnel run --token ${esc(token)}</div><button type="button" data-copy="fucf tunnel run --token ${esc(token)}">复制命令</button>
   <p class="hint">也可以把令牌放进环境变量 FUCF_TUNNEL_TOKEN（systemd 的 EnvironmentFile），避免出现在进程列表里。连接地址被封时，加 --edge 节点IP 直接连指定节点。</p>`, "我已保存");
+// Why a tunnel is offline, in one line: the newest connect attempt any node told of.
+const TUN_NO_ATTEMPT = "还没有节点报告过这个隧道的连接尝试：客户端没在运行，或连不到任何节点（看客户端日志里的 stage=），或它连上的节点发的在线通告到不了这里（看那个节点日志里的 tunnel presence）";
+function tunLastWord(t) {
+  const a = (t.attempts || []).map(x => x.last).filter(Boolean)[0];
+  if (!a) return esc("没有连接记录");
+  const what = a.ok ? "报告过已连接，但超过 15 秒没再收到那个节点的在线通告（节点卡死，或通告送不到这里）" : a.detail;
+  return `${when(a.at)} ${esc(a.node)}：${esc(what)}`;
+}
+function tunAttemptsHtml(t) {
+  const rows = (t.attempts || []).flatMap(n => [n.last, n.last_failure && n.last_failure.at !== (n.last && n.last.at) ? n.last_failure : null]).filter(Boolean)
+    .sort((a, b) => (b.at > a.at ? 1 : -1));
+  if (!rows.length) return `<p>${esc(TUN_NO_ATTEMPT)}</p>`;
+  const tr = rows.map(a => `<tr><td>${when(a.at)}</td><td class="mono">${esc(a.node)}</td><td class="mono">${esc(a.client_ip)}</td><td>${esc(a.client_version || "—")}</td><td>${a.ok ? '<span class="st ok">已连接</span>' : esc(a.detail)}</td></tr>`).join("");
+  return `<p>每个节点最近一次连接尝试和最近一次失败（保留 24 小时）。连不上任何节点时这里不会有记录，要看客户端日志里每次失败的 stage=。</p>
+    <div class="tw"><table><thead><tr><th>时间</th><th>节点</th><th>客户端地址</th><th>版本</th><th>结果</th></tr></thead><tbody>${tr}</tbody></table></div>
+    ${t.connections.length ? "" : `<p class="hint">节点报告过“已连接”而这里仍显示离线：那个节点的在线通告到不了面板所在的节点，看它日志里的 tunnel presence 警告。</p>`}`;
+}
 async function viewTunnels() {
   const tunnels = await api("GET", "/cfd_tunnel");
   C.tunnels = tunnels;
   const write = me.role !== "viewer";
   const conns = t => t.connections.length
     ? `<span class="st ok">在线 ${t.connections.length} 条</span><span class="sub">${esc([...new Set(t.connections.map(c => c.colo_name))].join("、"))}</span>`
-    : '<span class="st">离线</span>';
+    : `<span class="st">离线</span><span class="sub">${tunLastWord(t)}</span>`;
   const list = card(`隧道 <span class="cnt">${tunnels.length}</span>`, "", table([
     { label: "名称", fmt: t => `<b>${esc(t.name)}</b>` },
     { label: "ID", fmt: t => `<span class="mono">${esc(t.id)}</span> <button type="button" class="lk" data-copy="${esc(t.id)}">复制</button>` },
@@ -4253,7 +4270,7 @@ async function viewTunnels() {
     { label: "连接地址", fmt: t => `<span class="mono">${esc(t.connect_host)}</span>` },
     { label: "客户端版本", fmt: t => show([...new Set(t.connections.map(c => c.client_version))]) },
     { label: "创建于", fmt: t => when(t.created_at) },
-  ], tunnels, write ? t => lk("tunRules", "路由规则", { id: t.id }) + lk("tunRotate", "轮换令牌", { id: t.id }) + rowActs("tunEdit", "tunDel", { id: t.id }) : null,
+  ], tunnels, write ? t => lk("tunDiag", "连接记录", { id: t.id }) + lk("tunRules", "路由规则", { id: t.id }) + lk("tunRotate", "轮换令牌", { id: t.id }) + rowActs("tunEdit", "tunDel", { id: t.id }) : null,
     `<b>还没有隧道</b>建一个隧道，在内网机器上运行客户端，再在 DNS 记录里选“经隧道回源”。${write ? "<br><br>" + btn("tunEdit", "创建隧道", {}, "pri") : ""}`));
   return { title: "隧道", sub: "内网机器主动连到边缘（TLS 443，外观是普通 HTTPS），不需要公网 IP 或开端口。记录可以“只经隧道”回源，或在直连源站失败时“回退到隧道”。客户端连上任一节点即可，其他节点会转给它。",
     acts: write ? btn("tunEdit", "创建隧道", {}, "pri") : "", body: list };
@@ -4284,6 +4301,10 @@ Object.assign(A, {
       if (!Array.isArray(v.ingress)) throw new Error("ingress 是一个 JSON 数组");
       return api("PUT", `/cfd_tunnel/${d.id}/configurations`, { config: { ingress: v.ingress } });
     }, true);
+  },
+  tunDiag: async d => {
+    const t = await api("GET", "/cfd_tunnel/" + d.id);
+    await showBox(`隧道 ${t.name} 的连接记录`, tunAttemptsHtml(t), "关闭");
   },
   tunRotate: async d => {
     if (!(await confirmBox("轮换这个隧道的令牌？", "会生成新的令牌，旧令牌立即失效，用旧令牌的客户端会断开，要换上新令牌重新运行。", "轮换", false))) return;

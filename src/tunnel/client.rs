@@ -63,7 +63,118 @@ struct Shared {
     busy: Mutex<HashSet<SocketAddr>>,
     upstream: Upstream,
     tls: Arc<rustls::ClientConfig>,
+    /// Addresses whose last connection failed, and when: tried after the others.
+    failed: Mutex<std::collections::HashMap<SocketAddr, Instant>>,
+    /// What the last lookup of the token's host name gave, to log only changes.
+    looked_up: Mutex<Option<Result<Vec<SocketAddr>, String>>>,
 }
+
+/// An address whose connection failed within this long goes after the others.
+const SHUN: Duration = Duration::from_secs(120);
+
+/// Where a connection failed, for the log: each has its own causes (see the
+/// tunnel section of the README, 排错).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The token's host name did not resolve.
+    Dns,
+    /// No TCP connection to the address.
+    Tcp,
+    /// TLS to the address did not work out.
+    Tls,
+    /// The connect request got no answer, or one that was not HTTP.
+    Http,
+    /// Something answered, not with the upgrade.
+    Refused,
+    /// The edge asked for a browser check.
+    Challenged,
+    /// The upgrade came, then the tunnel's HTTP/2 failed or ended.
+    Tunnel,
+}
+
+impl Stage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Dns => "dns",
+            Stage::Tcp => "tcp",
+            Stage::Tls => "tls",
+            Stage::Http => "http",
+            Stage::Refused => "refused",
+            Stage::Challenged => "challenged",
+            Stage::Tunnel => "tunnel",
+        }
+    }
+}
+
+/// A failed connection: where, and why with what to do about it.
+#[derive(Debug)]
+pub struct Failure {
+    pub stage: Stage,
+    pub why: String,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stage={} {}", self.stage.name(), self.why)
+    }
+}
+
+fn fail(stage: Stage, why: impl Into<String>) -> Failure {
+    Failure { stage, why: why.into() }
+}
+
+/// Why TLS to the edge failed, in words that say where to look.
+pub fn explain_tls(e: &std::io::Error, host: &str) -> String {
+    use rustls::{CertificateError, Error as E};
+    let inner = e.get_ref().and_then(|i| i.downcast_ref::<E>());
+    match inner {
+        Some(E::InvalidCertificate(CertificateError::Expired)) => "the certificate shown has expired (or this machine's clock is ahead: check it)".into(),
+        Some(E::InvalidCertificate(CertificateError::NotValidYet)) => "the certificate shown is not valid yet (this machine's clock is behind: check it)".into(),
+        Some(E::InvalidCertificate(CertificateError::NotValidForName)) | Some(E::InvalidCertificate(CertificateError::NotValidForNameContext { .. })) => {
+            format!("the certificate shown is not for {host}: what answers at this address does not serve {host} (a front such as HAProxy or Caddy sending this name elsewhere, or the wrong address)")
+        }
+        Some(E::InvalidCertificate(CertificateError::UnknownIssuer)) => {
+            "the certificate shown is not from a public CA: something on the way intercepts TLS (a proxy or firewall of this network), or the address is not an edge node".into()
+        }
+        Some(E::AlertReceived(alert)) => format!("the server ended TLS with the alert {alert:?}: it does not serve {host} with TLS 1.3 (an old front, or not an edge node)"),
+        Some(E::PeerIncompatible(p)) => format!("the server's TLS does not fit this client ({p:?}): the tunnel takes TLS 1.3"),
+        Some(other) => format!("TLS failed: {other}"),
+        None if e.kind() == std::io::ErrorKind::UnexpectedEof || e.kind() == std::io::ErrorKind::ConnectionReset => {
+            format!("the connection was closed during TLS: whatever answers at this address took TCP and dropped TLS for {host} (a front not passing this name on, or a firewall that filters TLS by name)")
+        }
+        None => format!("TLS failed: {e}"),
+    }
+}
+
+/// Why the edge's answer to the connect request was not the upgrade.
+pub fn explain_refusal(status: StatusCode, headers: &HeaderMap, body: &[u8], host: &str) -> Failure {
+    let server = headers.get(header::SERVER).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let fucf = server.eq_ignore_ascii_case("fucf") || headers.contains_key("fucf-ray");
+    let snippet: String = String::from_utf8_lossy(&body[..body.len().min(200)]).chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().to_string();
+    let said = if snippet.is_empty() { String::new() } else { format!(" (it said: {snippet})") };
+    if headers.get("fcf-mitigated").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("challenge")) {
+        return fail(Stage::Challenged, format!("the edge answered {status} with a browser check: a security rule of the zone of {host} challenges this request; the tunnel's connect request should never be (update the node), or make the zone's rules skip /cdn-cgi/tunnel/connect"));
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS && fucf {
+        return fail(Stage::Refused, format!("the node already holds {} connections of this tunnel: another client runs with the same token", crate::edge::tunnel::MAX_PER_NODE));
+    }
+    if !fucf {
+        let who = if server.is_empty() { "a server that is not fucf".to_string() } else { format!("'{server}', not fucf") };
+        return fail(Stage::Refused, format!("{who} answered {status}{said}: whatever holds this address does not pass {host} on to fucf (a front such as Caddy, nginx or HAProxy), or it is not an edge node"));
+    }
+    if status.is_redirection() {
+        let to = headers.get(header::LOCATION).and_then(|v| v.to_str().ok()).unwrap_or("?");
+        return fail(Stage::Refused, format!("fucf answered {status} to {to}: the request reached it without TLS (a front ending TLS and passing plain HTTP on)"));
+    }
+    if status == StatusCode::NOT_FOUND {
+        return fail(
+            Stage::Refused,
+            "fucf refused the tunnel (it answers as for an unknown path, on purpose): a wrong or rotated token, a deleted tunnel, this address barred for 10 minutes after 20 failures, or the request did not reach fucf as TLS + an HTTP/1.1 upgrade (a front in between); the panel's 隧道 > 连接记录 says which when the token names a tunnel".to_string(),
+        );
+    }
+    fail(Stage::Refused, format!("fucf answered {status}{said} instead of the upgrade: a rule of the zone of {host} (firewall, rate limit, Access) takes the connect request, or the node is updating"))
+}
+
 
 /// TLS 1.3 only, the public roots, HTTP/1.1 offered (as a browser opening a WebSocket would).
 fn default_tls() -> anyhow::Result<Arc<rustls::ClientConfig>> {
@@ -111,6 +222,8 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         busy: Mutex::new(HashSet::new()),
         upstream: Upstream::new()?,
         tls,
+        failed: Mutex::new(Default::default()),
+        looked_up: Mutex::new(None),
     });
     let mut slots = Vec::new();
     for slot in 0..connections {
@@ -150,8 +263,19 @@ async fn keep_up(shared: Arc<Shared>, slot: usize) {
         let outcome = connect_and_serve(&shared, addr).await;
         shared.busy.lock().unwrap().remove(&addr);
         match outcome {
-            Ok(()) => tracing::info!(edge = %addr, "tunnel connection closed"),
-            Err(e) => tracing::warn!(edge = %addr, "tunnel connection failed: {e:#}"),
+            Ok(()) => {
+                shared.failed.lock().unwrap().remove(&addr);
+                tracing::info!(edge = %addr, "tunnel connection closed by the edge (it restarts, updates, or the token was rotated)");
+            }
+            Err(e) => {
+                shared.failed.lock().unwrap().insert(addr, Instant::now());
+                let lasted = started.elapsed();
+                if e.stage == Stage::Tunnel {
+                    tracing::warn!(edge = %addr, lasted_secs = lasted.as_secs(), "tunnel connection lost: {e}");
+                } else {
+                    tracing::warn!(edge = %addr, "tunnel connection failed: {e}");
+                }
+            }
         }
         if started.elapsed() >= STABLE {
             backoff = MIN_BACKOFF;
@@ -169,16 +293,45 @@ async fn next_addr(shared: &Shared, slot: usize) -> Option<SocketAddr> {
     if candidates.is_empty() {
         let discovered = shared.discovered.lock().unwrap().clone();
         if slot == 0 || discovered.is_empty() {
-            if let Ok(Ok(found)) = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((opts.token.host.as_str(), opts.port))).await {
-                candidates.extend(found);
+            let host = opts.token.host.as_str();
+            let found = match tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host, opts.port))).await {
+                Ok(Ok(found)) => {
+                    let found: Vec<SocketAddr> = found.collect();
+                    if found.is_empty() { Err("no addresses".to_string()) } else { Ok(found) }
+                }
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("timed out after 10 s".to_string()),
+            };
+            let mut last = shared.looked_up.lock().unwrap();
+            if last.as_ref() != Some(&found) {
+                match &found {
+                    Ok(addrs) => tracing::info!(host, addresses = %addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(","), "tunnel edge host name resolved"),
+                    Err(e) => tracing::warn!(
+                        host,
+                        "tunnel connection failed: {}",
+                        fail(Stage::Dns, format!("{host} does not resolve ({e}): check this machine's DNS, or give edge addresses with --edge{}", if discovered.is_empty() { "" } else { " (the nodes an edge named are tried meanwhile)" }))
+                    ),
+                }
+                *last = Some(found.clone());
             }
+            candidates.extend(found.unwrap_or_default());
         }
         candidates.extend(discovered);
     }
-    let mut busy = shared.busy.lock().unwrap();
-    // spread the slots over the candidates
+    let failed = shared.failed.lock().unwrap().clone();
+    Some(pick_addr(&candidates, slot, &mut shared.busy.lock().unwrap(), &failed))
+        .flatten()
+}
+
+/// The address `slot` takes: one no other slot uses, spread over the
+/// candidates by slot, those whose last connection failed within [`SHUN`]
+/// after the others (the one that failed longest ago first).
+fn pick_addr(candidates: &[SocketAddr], slot: usize, busy: &mut HashSet<SocketAddr>, failed: &std::collections::HashMap<SocketAddr, Instant>) -> Option<SocketAddr> {
+    let mut seen = HashSet::new();
     let n = candidates.len();
-    let pick = (0..n).map(|i| candidates[(slot + i) % n]).find(|a| !busy.contains(a))?;
+    let ordered: Vec<SocketAddr> = (0..n).map(|i| candidates[(slot + i) % n]).filter(|a| !busy.contains(a) && seen.insert(*a)).collect();
+    let recent = |a: &SocketAddr| failed.get(a).filter(|at| at.elapsed() < SHUN).copied();
+    let pick = ordered.iter().find(|a| recent(a).is_none()).or_else(|| ordered.iter().min_by_key(|a| recent(a))).copied()?;
     busy.insert(pick);
     Some(pick)
 }
@@ -212,15 +365,28 @@ fn text(status: StatusCode, body: &str) -> Response<Body> {
 }
 
 /// Dial `addr`, open the tunnel, answer the edge's requests until the connection ends.
-async fn connect_and_serve(shared: &Arc<Shared>, addr: SocketAddr) -> anyhow::Result<()> {
+async fn connect_and_serve(shared: &Arc<Shared>, addr: SocketAddr) -> Result<(), Failure> {
     let opts = &shared.opts;
-    let tcp = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(addr)).await.map_err(|_| anyhow::anyhow!("connect timed out"))??;
+    let host_name = opts.token.host.as_str();
+    let tcp = match tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(addr)).await {
+        Err(_) => return Err(fail(Stage::Tcp, "no TCP connection within 10 s: the node is down or its port is filtered (a firewall here, there, or this network blocks the port)")),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Err(fail(Stage::Tcp, format!("connection refused: nothing listens on {addr} (fucf not running there, or the wrong port)"))),
+        Ok(Err(e)) => return Err(fail(Stage::Tcp, format!("cannot connect: {e} (no route: this network or the node has no IPv{} route?)", if addr.is_ipv6() { 6 } else { 4 }))),
+        Ok(Ok(tcp)) => tcp,
+    };
     let _ = tcp.set_nodelay(true);
-    let name = rustls::pki_types::ServerName::try_from(opts.token.host.clone())?;
-    let tls = tokio::time::timeout(Duration::from_secs(10), tokio_rustls::TlsConnector::from(shared.tls.clone()).connect(name, tcp))
-        .await
-        .map_err(|_| anyhow::anyhow!("TLS handshake timed out"))??;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(tls)).await?;
+    let name = rustls::pki_types::ServerName::try_from(opts.token.host.clone()).map_err(|_| fail(Stage::Tls, format!("the token's host name '{host_name}' is not a valid server name: make a new token")))?;
+    let tls = match tokio::time::timeout(Duration::from_secs(10), tokio_rustls::TlsConnector::from(shared.tls.clone()).connect(name, tcp)).await {
+        Err(_) => {
+            return Err(fail(
+                Stage::Tls,
+                format!("TLS handshake timed out (10 s): the node took TCP but did not answer TLS for {host_name}: fucf there is hung or overloaded, or a front holds this name and does not pass it on"),
+            ))
+        }
+        Ok(Err(e)) => return Err(fail(Stage::Tls, explain_tls(&e, host_name))),
+        Ok(Ok(tls)) => tls,
+    };
+    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(tls)).await.map_err(|e| fail(Stage::Http, format!("HTTP/1.1 over TLS did not start: {e}")))?;
     let driver = tokio::spawn(conn.with_upgrades());
     let key = websocket_key();
     let host = if opts.port == 443 { opts.token.host.clone() } else { format!("{}:{}", opts.token.host, opts.port) };
@@ -234,16 +400,29 @@ async fn connect_and_serve(shared: &Arc<Shared>, addr: SocketAddr) -> anyhow::Re
         .header("sec-websocket-key", &key)
         .header(header::AUTHORIZATION, format!("Bearer {}", opts.token.encode()))
         .header(CLIENT_HEADER, concat!("fucf/", env!("CARGO_PKG_VERSION")))
-        .body(Full::new(Bytes::new()))?;
-    let resp = tokio::time::timeout(Duration::from_secs(15), sender.send_request(req)).await.map_err(|_| anyhow::anyhow!("the edge did not answer"))??;
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| fail(Stage::Http, format!("cannot make the connect request: {e}")))?;
+    let resp = match tokio::time::timeout(Duration::from_secs(15), sender.send_request(req)).await {
+        Err(_) => {
+            driver.abort();
+            return Err(fail(Stage::Http, "the edge did not answer the connect request within 15 s (the node is hung or overloaded)"));
+        }
+        Ok(Err(e)) => {
+            driver.abort();
+            return Err(fail(Stage::Http, format!("the connect request failed: {e} (the connection was closed: a front dropped it, or the node restarted)")));
+        }
+        Ok(Ok(resp)) => resp,
+    };
     if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let (parts, body) = resp.into_parts();
+        let body = tokio::time::timeout(Duration::from_secs(5), http_body_util::Limited::new(body, 4096).collect()).await.ok().and_then(Result::ok).map(|b| b.to_bytes()).unwrap_or_default();
         driver.abort();
-        anyhow::bail!("the edge refused the tunnel ({}): a wrong or rotated token, or the node holds enough connections of it", resp.status());
+        return Err(explain_refusal(parts.status, &parts.headers, &body, host_name));
     }
     let accepted = resp.headers().get("sec-websocket-accept").and_then(|v| v.to_str().ok()) == Some(websocket_accept(&key).as_str());
     if !accepted {
         driver.abort();
-        anyhow::bail!("the edge's answer is not one to this connect request");
+        return Err(fail(Stage::Refused, "the answer is an upgrade, but not to this request (a proxy on the way answered it itself)"));
     }
     let named: Vec<SocketAddr> = resp
         .headers()
@@ -254,7 +433,8 @@ async fn connect_and_serve(shared: &Arc<Shared>, addr: SocketAddr) -> anyhow::Re
     if !named.is_empty() {
         *shared.discovered.lock().unwrap() = named;
     }
-    let io = hyper::upgrade::on(resp).await?;
+    let io = hyper::upgrade::on(resp).await.map_err(|e| fail(Stage::Http, format!("the upgrade did not complete: {e}")))?;
+    let since = Instant::now();
     tracing::info!(edge = %addr, "tunnel connected");
     let service = {
         let shared = shared.clone();
@@ -273,7 +453,22 @@ async fn connect_and_serve(shared: &Arc<Shared>, addr: SocketAddr) -> anyhow::Re
         .max_concurrent_streams(1000);
     let served = builder.serve_connection(io, service).await;
     driver.abort();
-    served.map_err(Into::into)
+    served.map_err(|e| {
+        let mut text = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(s) = source {
+            text = format!("{text}: {s}");
+            source = s.source();
+        }
+        let why = if e.is_timeout() || text.contains("keep-alive timed out") {
+            format!("the edge stopped answering pings ({}s): the network dropped the connection (NAT timeout, Wi-Fi) or the node hung", PING_TIMEOUT.as_secs())
+        } else if since.elapsed() < Duration::from_secs(10) && text.contains("connection") {
+            format!("the edge ended the tunnel right after the upgrade ({text}): it did not take this client (see the panel's 隧道 > 连接记录)")
+        } else {
+            format!("the tunnel ended: {text}")
+        };
+        fail(Stage::Tunnel, why)
+    })
 }
 
 /// Where a request goes: the first ingress rule that takes it, else `--url`.
@@ -443,6 +638,57 @@ mod tests {
         assert_eq!(svc("internal.example.net", None), None);
         assert_eq!(svc("169.254.169.254", None), None);
         assert_eq!(pick(&[], None, "app.example.com", "/"), None);
+    }
+
+    #[test]
+    fn an_address_that_just_failed_is_tried_after_the_others() {
+        let a: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let b: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        let c: SocketAddr = "192.0.2.3:443".parse().unwrap();
+        let mut failed = std::collections::HashMap::new();
+        failed.insert(a, Instant::now());
+        // slot 0 would take a, which just failed: b instead
+        assert_eq!(pick_addr(&[a, b, c], 0, &mut HashSet::new(), &failed), Some(b));
+        // all failed: the one that failed longest ago
+        failed.insert(b, Instant::now() - Duration::from_secs(30));
+        failed.insert(c, Instant::now() - Duration::from_secs(10));
+        assert_eq!(pick_addr(&[a, b, c], 0, &mut HashSet::new(), &failed), Some(b));
+        // a failure long ago does not count
+        let mut old = std::collections::HashMap::new();
+        old.insert(a, Instant::now() - SHUN - Duration::from_secs(1));
+        assert_eq!(pick_addr(&[a, b], 0, &mut HashSet::new(), &old), Some(a));
+        // busy ones are never shared
+        let mut busy = HashSet::from([b]);
+        assert_eq!(pick_addr(&[a, b], 1, &mut busy, &old), Some(a));
+        assert_eq!(pick_addr(&[a, b], 1, &mut busy, &old), None);
+    }
+
+    #[test]
+    fn a_refusal_says_where_it_came_from() {
+        let fucf = |extra: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            h.insert(header::SERVER, "fucf".parse().unwrap());
+            for (k, v) in extra {
+                h.insert(header::HeaderName::from_bytes(k.as_bytes()).unwrap(), v.parse().unwrap());
+            }
+            h
+        };
+        let host = "dashboard.example.com";
+        let r = explain_refusal(StatusCode::FORBIDDEN, &fucf(&[("fcf-mitigated", "challenge")]), b"", host);
+        assert_eq!(r.stage, Stage::Challenged);
+        let r = explain_refusal(StatusCode::NOT_FOUND, &fucf(&[]), b"not found", host);
+        assert!(r.why.contains("token"), "{}", r.why);
+        let r = explain_refusal(StatusCode::TOO_MANY_REQUESTS, &fucf(&[]), b"", host);
+        assert!(r.why.contains("same token"), "{}", r.why);
+        let r = explain_refusal(StatusCode::MOVED_PERMANENTLY, &fucf(&[("location", "https://x/")]), b"", host);
+        assert!(r.why.contains("without TLS"), "{}", r.why);
+        let mut caddy = HeaderMap::new();
+        caddy.insert(header::SERVER, "Caddy".parse().unwrap());
+        let r = explain_refusal(StatusCode::NOT_FOUND, &caddy, b"", host);
+        assert!(r.why.contains("'Caddy', not fucf"), "{}", r.why);
+        let r = explain_refusal(StatusCode::BAD_GATEWAY, &HeaderMap::new(), b"<html>\nbad gateway</html>", host);
+        assert!(r.why.contains("not fucf") && r.why.contains("bad gateway"), "{}", r.why);
+        assert_eq!(format!("{}", explain_refusal(StatusCode::FORBIDDEN, &fucf(&[]), b"", host)).split(' ').next(), Some("stage=refused"));
     }
 
     #[test]

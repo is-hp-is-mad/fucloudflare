@@ -4422,10 +4422,19 @@ GET    /cfd_tunnel/{id}/connections           [{"id": tunnel id, "conns": [...]}
 
 A tunnel reads back as `{"id", "name", "owner", "connect_host", "config_src": "cloudflare",
 "remote_config": true, "created_at", "modified_on", "tun_type": "cfd_tunnel", "status",
-"connections", "conns_active_at"}`. `status` is `healthy` when some node holds a connection of it
+"connections", "conns_active_at", "attempts"}`. `status` is `healthy` when some node holds a connection of it
 and `inactive` otherwise. A connection is `{"id", "colo_name" (the node), "opened_at",
 "client_version", "origin_ip" (the client's address), "is_pending_reconnect": false}`, as the nodes
 last told each other (within about 15 seconds).
+
+`attempts` says why a tunnel is offline: one item per node that saw its client in the last 24 hours,
+newest first, `{"last", "last_failure"}`, each `{"node", "at", "client_ip", "client_version", "ok",
+"kind", "detail"}` (`detail` in Chinese, with what to do). `kind` is `connected`, `disconnected`,
+`wrong_secret` (a rotated or mangled token), `barred` (20 failures from the address in 10 minutes),
+`not_tls` (a front ended TLS and passed plain HTTP on), `not_upgrade` (a proxy changed the
+upgrade request), `too_many` (4 connections at that node already), `no_http2` or `config_refused`
+(an old client). A client that reaches no node, or whose token names no tunnel, leaves none: its
+own log says why (`stage=dns|tcp|tls|http|refused|challenged|tunnel`).
 
 - The token is base64url (no padding) of `{"t": "<tunnel id>", "s": "<secret>", "e": "<connect host>"}`.
   Only the secret's SHA-256 is stored (and synced, and kept in backups); a lost token can only be
