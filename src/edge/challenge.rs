@@ -34,6 +34,37 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{json, Value};
 use std::net::IpAddr;
 
+/// Where a page that is told to pass the check (a link in the JSON answer,
+/// see [`for_script`]) can send the visitor: the check on its own, then back
+/// to `?to=` (a path on the same site).
+pub const PAGE_PATH: &str = "/cdn-cgi/challenge-platform/page";
+
+/// A path on this site to send the visitor back to: one slash and no more
+/// (`//host` and `/\host` are other sites to a browser), nothing a header
+/// or a page could be split with.
+pub fn same_site_path(to: &str) -> Option<&str> {
+    let ok = to.starts_with('/')
+        && !to.starts_with("//")
+        && !to.starts_with("/\\")
+        && to.len() <= 2048
+        && !to.chars().any(|c| c.is_control() || c == '\\');
+    ok.then_some(to)
+}
+
+/// The value of `name` in a query, percent-decoded.
+pub fn query_value(query: Option<&str>, name: &str) -> Option<String> {
+    let raw = query?.split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))?;
+    let raw = raw.replace('+', " ");
+    percent_encoding::percent_decode_str(&raw).decode_utf8().ok().map(|v| v.into_owned())
+}
+
+/// The link to the check on its own page, coming back to `back`.
+pub fn page_link(back: &str, click: bool) -> String {
+    let back = same_site_path(back).unwrap_or("/");
+    let to = percent_encoding::utf8_percent_encode(back, percent_encoding::NON_ALPHANUMERIC);
+    format!("{PAGE_PATH}?to={to}{}", if click { "&c=1" } else { "" })
+}
+
 /// Where the page sends its answer.
 pub const VERIFY_PATH: &str = "/cdn-cgi/challenge-platform/verify";
 /// How long a ticket may be answered.
@@ -378,13 +409,17 @@ pub fn config(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, level
 
 /// The answer to a request that is not a page load (fetch, XHR, an API
 /// client): JSON instead of a page, with `fcf-mitigated: challenge` and what
-/// the injected script needs to settle it without leaving the page.
+/// the injected script needs to settle it without leaving the page. `back`
+/// is the refused request's path and query: `page` in the answer is the
+/// check on its own page, coming back there, for a page without the fcf
+/// script (see docs/challenge.md).
 #[allow(clippy::too_many_arguments)]
-pub fn for_script(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, level: Level, ray: &str, once: Option<&str>) -> Response<Body> {
+pub fn for_script(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, level: Level, ray: &str, once: Option<&str>, back: &str) -> Response<Body> {
     let body = json!({
         "success": false,
         "errors": [{ "code": 1020, "message": "a human check is needed: load the page in a browser, or pass the challenge" }],
         "challenge": config(waf, zone_id, ip, ua, click, level, once),
+        "page": page_link(back, click),
         "ray": ray,
     });
     let mut resp = answer(StatusCode::FORBIDDEN, body);
@@ -409,13 +444,18 @@ pub fn is_navigation(headers: &HeaderMap) -> bool {
 /// The challenge page for a visitor of `zone_id`.
 #[cfg(test)]
 pub fn page(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray: &str, lang: Lang, colo: &str) -> Response<Body> {
-    page_at(waf, zone_id, ip, ua, click, ray, lang, colo, Level::Medium, None)
+    page_at(waf, zone_id, ip, ua, click, ray, lang, colo, Level::Medium, None, None)
 }
 
-/// The challenge page, at a security level.
+/// The challenge page, at a security level. With `to`, it is the check on
+/// its own ([`PAGE_PATH`]): once passed, the page goes there instead of
+/// loading itself again.
 #[allow(clippy::too_many_arguments)]
-pub fn page_at(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray: &str, lang: Lang, colo: &str, level: Level, once: Option<&str>) -> Response<Body> {
-    let config = config(waf, zone_id, ip, ua, click, level, once);
+pub fn page_at(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray: &str, lang: Lang, colo: &str, level: Level, once: Option<&str>, to: Option<&str>) -> Response<Body> {
+    let mut config = config(waf, zone_id, ip, ua, click, level, once);
+    if let Some(to) = to.and_then(same_site_path) {
+        config["r"] = json!(to);
+    }
     // the page asks for what the ticket asks for (an address that keeps failing is asked to click)
     let click = config["c"] == true;
     // in a <script> element: nothing in it may close the element
@@ -1097,8 +1137,35 @@ mod tests {
         let mut old = HeaderMap::new();
         old.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
         assert!(!is_navigation(&old));
-        let r = for_script(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, true, Level::Medium, "ray", None);
+        let r = for_script(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, true, Level::Medium, "ray", None, "/api/login?x=1");
         assert_eq!((r.status(), r.headers().get("fcf-mitigated").unwrap().to_str().unwrap()), (StatusCode::FORBIDDEN, "challenge"));
+        assert_eq!(r.headers().get("fcf-challenge").unwrap(), VERIFY_PATH);
+        let body: Value = serde_json::from_slice(&futures_body(r)).unwrap();
+        assert_eq!(body["page"], "/cdn-cgi/challenge-platform/page?to=%2Fapi%2Flogin%3Fx%3D1&c=1");
+        assert!(body["challenge"]["t"].is_string() && body["challenge"]["c"] == true);
+    }
+
+    fn futures_body(resp: Response<Body>) -> Vec<u8> {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(resp.into_body().collect()).unwrap().to_bytes().to_vec()
+    }
+
+    #[test]
+    fn the_page_on_its_own_only_goes_back_to_this_site() {
+        for bad in ["//evil.example/", "/\\evil.example", "https://evil.example/", "evil", "/a\nb", "/a\\b"] {
+            assert_eq!(same_site_path(bad), None, "{bad}");
+        }
+        for good in ["/", "/api/login", "/a?b=c&d=%2F"] {
+            assert_eq!(same_site_path(good), Some(good));
+        }
+        assert_eq!(query_value(Some("u=%2Fws%3Fa%3D1&ws=1"), "u").as_deref(), Some("/ws?a=1"));
+        assert_eq!(query_value(Some("xu=1"), "u"), None);
+        assert_eq!(page_link("//evil.example/", false), "/cdn-cgi/challenge-platform/page?to=%2F");
+        let waf = Waf::new();
+        let html = String::from_utf8(futures_body(page_at(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, false, "ray", Lang::En, "SIN", Level::Medium, None, Some("/back")))).unwrap();
+        assert!(html.contains("\"r\":\"/back\""));
+        let html = String::from_utf8(futures_body(page_at(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, false, "ray", Lang::En, "SIN", Level::Medium, None, Some("//evil")))).unwrap();
+        assert!(!html.contains("\"r\""));
     }
 
     #[test]

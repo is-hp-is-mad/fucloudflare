@@ -2566,38 +2566,7 @@ impl Edge {
         };
         let mut leg = Leg::Origin;
 
-        let path = req.uri().path().to_string();
-        let query = req.uri().query().unwrap_or("").to_string();
-        let mut info = ReqInfo {
-            ip: Some(ip),
-            ssl,
-            method: req.method().as_str().to_string(),
-            host,
-            path,
-            query,
-            headers: header_pairs(req.headers()),
-            ja4: req.extensions().get::<TlsInfo>().map(|t| t.ja4.clone()).unwrap_or_default(),
-            client_cert_verified: mtls::verified(req.extensions()),
-            ..Default::default()
-        };
-
-        if let Some(geo) = self.geo.get() {
-            let loc = geo.locate(ip);
-            info.country = loc.country.unwrap_or_default();
-            info.continent = loc.continent.unwrap_or_default();
-            info.region = loc.region.unwrap_or_default();
-            info.asn = loc.asn.unwrap_or(0) as i64;
-            info.as_org = loc.as_org.unwrap_or_default();
-        }
-        let mut verified_crawler = false;
-        if let Some(rep) = self.reputation.get() {
-            let assessment = rep.assess(ip, info.asn, &info.as_org, info.header("user-agent"));
-            (info.threat, verified_crawler) = (assessment.score as i64, assessment.verified_crawler());
-        }
-        info.bot_score = botscore::score(&botscore::Signals::of(&req, &info, verified_crawler));
-        // fcf.bot.ai_crawler (crate::edge::aibots): by the User-Agent, never a search engine at home
-        info.ai_crawler = aibots::detect(info.header("user-agent"), info.asn, verified_crawler);
-        info.verified_crawler = verified_crawler;
+        let mut info = self.visitor_info(&req, ip, ssl, host);
         *seen = Some(Seen {
             zone_id: zone.zone.id.clone(),
             http3: settings.http3,
@@ -2734,9 +2703,10 @@ impl Edge {
                     let once = once.as_deref();
                     // a page load gets the page; fetch / XHR / API clients a JSON answer the injected script settles
                     let page = if challenge::is_navigation(&headers) {
-                        challenge::page_at(&self.waf, &zone.zone.id, ip, &ua, click, &ray, page_lang, &colo, level, once)
+                        challenge::page_at(&self.waf, &zone.zone.id, ip, &ua, click, &ray, page_lang, &colo, level, once, None)
                     } else {
-                        challenge::for_script(&self.waf, &zone.zone.id, ip, &ua, click, level, &ray, once)
+                        let back = if info.query.is_empty() { info.path.clone() } else { format!("{}?{}", info.path, info.query) };
+                        challenge::for_script(&self.waf, &zone.zone.id, ip, &ua, click, level, &ray, once, &back)
                     };
                     Some(page)
                 }
@@ -2912,8 +2882,45 @@ impl Edge {
     }
 }
 
+impl Edge {
+    /// What the rules see of a request: the visitor's place, network,
+    /// threat and bot scores, its TLS fingerprint and headers.
+    pub(super) fn visitor_info<B>(&self, req: &Request<B>, ip: IpAddr, ssl: bool, host: String) -> ReqInfo {
+        let mut info = ReqInfo {
+            ip: Some(ip),
+            ssl,
+            method: req.method().as_str().to_string(),
+            host,
+            path: req.uri().path().to_string(),
+            query: req.uri().query().unwrap_or("").to_string(),
+            headers: header_pairs(req.headers()),
+            ja4: req.extensions().get::<TlsInfo>().map(|t| t.ja4.clone()).unwrap_or_default(),
+            client_cert_verified: mtls::verified(req.extensions()),
+            ..Default::default()
+        };
+        if let Some(geo) = self.geo.get() {
+            let loc = geo.locate(ip);
+            info.country = loc.country.unwrap_or_default();
+            info.continent = loc.continent.unwrap_or_default();
+            info.region = loc.region.unwrap_or_default();
+            info.asn = loc.asn.unwrap_or(0) as i64;
+            info.as_org = loc.as_org.unwrap_or_default();
+        }
+        let mut verified_crawler = false;
+        if let Some(rep) = self.reputation.get() {
+            let assessment = rep.assess(ip, info.asn, &info.as_org, info.header("user-agent"));
+            (info.threat, verified_crawler) = (assessment.score as i64, assessment.verified_crawler());
+        }
+        info.bot_score = botscore::score(&botscore::Signals::of(req, &info, verified_crawler));
+        // fcf.bot.ai_crawler (crate::edge::aibots): by the User-Agent, never a search engine at home
+        info.ai_crawler = aibots::detect(info.header("user-agent"), info.asn, verified_crawler);
+        info.verified_crawler = verified_crawler;
+        info
+    }
+}
+
 /// The tag that brings the fcf script into a page.
-pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js?v=2\" async></script>";
+pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js?v=3\" async></script>";
 /// Pages larger than this are passed on as they are.
 const INJECT_LIMIT: usize = 4 << 20;
 

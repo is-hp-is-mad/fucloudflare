@@ -2,7 +2,7 @@
   // ---- the script in a site's pages ----
   if (window.__fcf) return;
   window.__fcf = true;
-  var TICKET = "/cdn-cgi/challenge-platform/ticket", KEY = "fcf-pass", FRESH = 25 * 60 * 1000;
+  var TICKET = "/cdn-cgi/challenge-platform/ticket", CHECK = "/cdn-cgi/challenge-platform/check", KEY = "fcf-pass", FRESH = 25 * 60 * 1000;
   var zh = /^zh/i.test(navigator.language || "");
   function t(a, b) { return zh ? a : b; }
   function passedLately() { try { return Date.now() - Number(sessionStorage.getItem(KEY) || 0) < FRESH; } catch (e) { return false; } }
@@ -24,7 +24,11 @@
         });
       });
     });
-    pending.then(function () { pending = null; });
+    pending.then(function (ok) {
+      pending = null;
+      // the page may want to reconnect or send again at once (see docs/challenge.md)
+      if (ok) try { window.dispatchEvent(new CustomEvent("fcf:passed")); } catch (e) {}
+    });
     return pending;
   }
 
@@ -87,6 +91,59 @@
       } catch (e) {}
     });
     return send.apply(this, arguments);
+  };
+
+  // WebSocket: a refused handshake tells the page nothing, so the script asks
+  // the edge whether this socket meets the check, settles it, and says so with
+  // the fcf:passed event; the page's next attempt goes through
+  function pathOf(url) {
+    try {
+      var u = new URL(String(url), location.href);
+      return u.host === location.host ? u.pathname + u.search : null;
+    } catch (e) { return null; }
+  }
+  var lastFailed = 0;
+  // "ok": nothing in the way; "passed": the check was settled now; "blocked" or "failed"
+  function ready(url, ws) {
+    var path = pathOf(url);
+    if (!path || !of) return Promise.resolve("ok");
+    return of.call(window, CHECK + "?u=" + encodeURIComponent(path) + (ws ? "" : "&ws=0"), { credentials: "same-origin", cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (j && j.ok) return "ok";
+        if (!j || !j.challenge) return "blocked";
+        // a check that keeps failing is not put in front of the visitor again and again
+        if (Date.now() - lastFailed < 20000) return "failed";
+        return solve(j.challenge, true).then(function (ok) {
+          if (!ok) lastFailed = Date.now();
+          return ok ? "passed" : "failed";
+        });
+      }, function () { return "ok"; });
+  }
+  var WS = window.WebSocket;
+  if (WS && of) {
+    var Wrapped = function (url, protocols) {
+      var sock = protocols === undefined ? new WS(url) : new WS(url, protocols), opened = false;
+      sock.addEventListener("open", function () { opened = true; });
+      sock.addEventListener("close", function () { if (!opened) ready(url, true); });
+      return sock;
+    };
+    Wrapped.prototype = WS.prototype;
+    Wrapped.CONNECTING = 0; Wrapped.OPEN = 1; Wrapped.CLOSING = 2; Wrapped.CLOSED = 3;
+    window.WebSocket = Wrapped;
+  }
+
+  // for pages that want to ask first: fcf.ready(url) before a socket or a request,
+  // fcf.solve(json) with the JSON of a challenged answer they got themselves
+  window.fcf = {
+    ready: function (url, opts) {
+      var ws = opts && "ws" in opts ? !!opts.ws : /^wss?:/i.test(String(url));
+      return ready(url, ws).then(function (r) { return r === "ok" || r === "passed"; });
+    },
+    solve: function (j) {
+      var cfg = j && j.challenge ? j.challenge : j;
+      return cfg && cfg.t ? solve(cfg, true) : Promise.resolve(false);
+    }
   };
 
   // in the background, when the page is idle: passed before anything is asked

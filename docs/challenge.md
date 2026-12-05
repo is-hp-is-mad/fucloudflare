@@ -1,0 +1,89 @@
+# 浏览器怎么知道要做人机验证
+
+fucf 的人机验证（防火墙规则的 `js_challenge` / `managed_challenge`、安全级别、自动质询可疑请求）
+只给能显示验证的请求出验证。这里写的是浏览器的各种请求怎么得知“要验证了”，以及站点自己的前端怎么接。
+
+## 谁会被要求验证
+
+| 请求 | 被拦下时得到什么 |
+|------|------------------|
+| 打开网页（`Sec-Fetch-Mode: navigate`，或没有 Fetch Metadata 但 `Accept` 要 HTML） | 403 验证页，通过后自动重新加载这一页 |
+| 网页里的 `fetch` / XHR（有 `Sec-Fetch-Mode`、`X-Requested-With`，或 UA、`Accept-Language`、TLS 指纹三样都像同一个浏览器） | 403 JSON，见下面的“统一信号” |
+| WebSocket 握手 | 握手被拒（浏览器只看到连接关闭）。页面里的 fcf 脚本会去问一次，见“WebSocket” |
+| 不像浏览器的客户端（探针、RPC、API 客户端、curl） | 自动质询可疑请求永远不给它们出验证：露馅的（无头浏览器、TLS 指纹和 UA 不符、分数低于门槛）直接 403 拒绝，其余放行。防火墙规则写了验证的，照规则给 JSON |
+
+判断“像不像浏览器”不只看 `Sec-Fetch-*`：这些头好抄，但抄了也只换来一次验证，换不来放行。
+没有 Fetch Metadata 时，要 UA 是浏览器、带 `Accept-Language`、且 TLS 握手（JA4）正是 UA 自称的那个内核，才当它是浏览器。
+
+## 统一信号
+
+非页面请求被要求验证时：
+
+```
+HTTP/1.1 403 Forbidden
+content-type: application/json
+fcf-mitigated: challenge
+fcf-challenge: /cdn-cgi/challenge-platform/verify
+
+{
+  "success": false,
+  "errors": [{ "code": 1020, "message": "a human check is needed: ..." }],
+  "challenge": { "t": "<票据>", "b": 18, "c": false, "v": "/cdn-cgi/challenge-platform/verify", "p": [...] },
+  "page": "/cdn-cgi/challenge-platform/page?to=%2Fapi%2Flogin",
+  "ray": "<Ray ID>"
+}
+```
+
+- 判断标准只有一条：响应头 `fcf-mitigated: challenge`（验证页本身也带它）。不发任何 `cf-` 开头的头。
+- `challenge` 是给 fcf 脚本做验证用的（`c: true` 表示要点一下）。
+- `page` 是同站的独立验证页，通过后回到 `to` 指的路径（只接受本站路径，`//别的站` 一律回到 `/`）。
+  没装 fcf 脚本的前端，看到 `fcf-mitigated: challenge` 时 `location.href = j.page` 就行。
+- 通过后得到 `fucf_clearance` Cookie（HttpOnly，只对当前主机名，30 分钟）。每次都要验证的规则另发一次性 Cookie，只管下一次请求。
+
+## fcf 脚本
+
+区域开着 `challenge_script`（默认开）且可能出验证时，HTML 页面会自动插入 `/cdn-cgi/challenge-platform/fcf.js`，它会：
+
+- 空闲时在后台悄悄通过 JS 验证（不弹框），大部分请求根本碰不到验证；
+- 接住被要求验证的同站 `fetch`：弹出验证框（需要点击时），通过后自动重发，页面代码无感；
+- XHR 不能重发：就地验证，通过后触发 `fcf:passed` 事件，下一次请求就能过；
+- WebSocket：见下一节。
+
+也可以在自己的页面里手动引入：`<script src="/cdn-cgi/challenge-platform/fcf.js?v=3" async></script>`。
+
+脚本提供：
+
+```js
+// 发请求或开 WebSocket 之前先问一次；要验证就当场做完，返回能不能走
+const ok = await fcf.ready("/api/rpc2");          // ws:// / wss:// 开头的地址按 WebSocket 问
+const ok2 = await fcf.ready("/api/x", { ws: false });
+
+// 自己拿到了 403 JSON（比如用的不是 fetch 的库），交给脚本做验证
+const res = await fetch("/api/x");
+if (res.headers.get("fcf-mitigated") === "challenge") await fcf.solve(await res.json());
+
+// 任何一次验证通过后
+addEventListener("fcf:passed", () => reconnect());
+```
+
+## WebSocket
+
+握手被拒时浏览器不给页面看响应，所以：
+
+1. fcf 脚本包了一层 `window.WebSocket`：一个连接还没打开就关了，脚本去问
+   `GET /cdn-cgi/challenge-platform/check?u=<路径>`：这个访客、这个路径的 WebSocket 会不会被拦。
+2. 要验证就弹框做完，然后发 `fcf:passed` 事件，页面重连一次就过（大多数前端本来就有断线重连）。
+3. 想一次都不失败，开连接前 `await fcf.ready("wss://本站/路径")`。
+
+`check` 用的是这一页的 Cookie、TLS、IP 和 UA，模拟浏览器会发的握手去过一遍防火墙规则、安全级别、AI 爬虫和自动质询可疑请求，
+不记事件、不消耗一次性通行，也不看限速和托管规则。回答：
+
+- `200 {"ok":true}`：不会被拦；
+- `403` 加上面那份统一信号：会被要求验证，`challenge` 拿去做；
+- `403 {"ok":false,"blocked":true}`：会被直接拦，验证也没用。
+
+被“自动质询可疑请求”拦的 WebSocket，`check` 回答的是验证而不是拦截：页面能做验证，通过后同一个连接就放行了。
+不在页面里的客户端（探针 agent 等）不会去问，也永远不会被出验证。
+
+`check` 只问同一个主机名上的路径。WebSocket 在另一个子域名上时，通行 Cookie 带不过去，
+请把页面和 WebSocket 放在同一个主机名下，或者在那个主机名的页面上做验证。

@@ -45,5 +45,29 @@ for (const [path, name] of [["/guarded-js", "js"], ["/guarded-click", "click"]])
     await page.close();
   }
 }
+
+// a page's WebSocket meets a rule's challenge: the handshake is refused, the fcf script asks the edge
+// whether the socket meets the check, gets the challenge JSON and puts the check in front of the visitor
+{
+  const page = await browser.newPage({ locale: "zh-CN" });
+  await page.route(base + "/ws-page", r => r.fulfill({ contentType: "text/html", body: "<!doctype html><title>ws</title><script src=\"/cdn-cgi/challenge-platform/fcf.js?v=3\"></script>" }));
+  const checks = [];
+  page.on("response", async r => { if (r.url().includes("/cdn-cgi/challenge-platform/check")) checks.push({ url: r.url(), status: r.status(), mitigated: r.headers()["fcf-mitigated"] || "", body: await r.text().catch(() => "") }); });
+  await page.goto(base + "/ws-page");
+  await page.waitForFunction(() => window.fcf && typeof window.fcf.ready === "function", null, { timeout: 10000 });
+  await page.evaluate(() => { window.__closed = false; const s = new WebSocket(location.origin.replace(/^http/, "ws") + "/guarded-ws"); s.onclose = () => { window.__closed = true; }; });
+  await page.waitForFunction(() => window.__closed, null, { timeout: 10000 });
+  // the check was asked, and the script either works it or shows the box
+  await page.waitForFunction(() => document.querySelector("[data-fcf]") !== null || performance.getEntriesByType("resource").some(e => e.name.includes("/challenge-platform/verify")), null, { timeout: 30000 }).catch(() => {});
+  const asked = checks.find(c => c.url.includes("guarded-ws"));
+  const settled = await page.evaluate(() => document.querySelector("[data-fcf]") !== null || performance.getEntriesByType("resource").some(e => e.name.includes("/challenge-platform/verify")));
+  console.log("websocket", JSON.stringify({ asked: asked && { status: asked.status, mitigated: asked.mitigated }, settled }));
+  if (!asked || asked.status !== 403 || asked.mitigated !== "challenge" || !JSON.parse(asked.body).challenge || !settled) {
+    console.error("a refused WebSocket did not lead to the check: " + JSON.stringify(checks));
+    failed = true;
+  }
+  await page.screenshot({ path: `${out}/challenge-websocket.png` });
+  await page.close();
+}
 await browser.close();
 process.exit(failed ? 1 : 0);

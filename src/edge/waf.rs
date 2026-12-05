@@ -645,6 +645,25 @@ impl Waf {
     /// vulnerability patches of the account (crate::vulnpatch), applied in
     /// the managed-rules step unless the zone opts out.
     pub fn check_patched(&self, zone: &ZoneSnap, info: &ReqInfo, body: Option<&[u8]>, ray: &str, patches: Option<&crate::vulnpatch::matcher::Compiled>) -> Verdict {
+        self.run(zone, info, body, ray, patches, false)
+    }
+
+    /// Would the request be stopped before it reached anything, by a rule,
+    /// the security level or bot fight mode? Nothing is logged, counted or
+    /// spent: what the fcf script asks before it opens a WebSocket or after
+    /// one was refused (see crate::edge::challenge::check). Rate limits, the
+    /// vulnerability patches and the managed rules are not asked (they look
+    /// at what the request carries, not who sends it).
+    pub fn would_stop(&self, zone: &ZoneSnap, info: &ReqInfo) -> Verdict {
+        self.run(zone, info, None, "", None, true)
+    }
+
+    fn run(&self, zone: &ZoneSnap, info: &ReqInfo, body: Option<&[u8]>, ray: &str, patches: Option<&crate::vulnpatch::matcher::Compiled>, dry: bool) -> Verdict {
+        let log = |source: &'static str, ident: (&str, &str), action: &str| {
+            if !dry {
+                self.log(zone, info, ray, source, ident, action);
+            }
+        };
         // 1. custom firewall rules
         for (rule, expr) in &zone.firewall {
             if !expr.matches(info) {
@@ -653,19 +672,20 @@ impl Waf {
             let ident = (rule.meta.id.as_str(), rule.description.as_str());
             match rule.action.as_str() {
                 "skip" => {
-                    self.log(zone, info, ray, "firewall", ident, "skip");
+                    log("firewall", ident, "skip");
                     return Verdict::Skipped;
                 }
-                "log" => self.log(zone, info, ray, "firewall", ident, "log"),
+                "log" => log("firewall", ident, "log"),
                 "js_challenge" | "managed_challenge" => {
                     let managed = rule.action == "managed_challenge";
                     let passed = if rule.challenge_every_time {
-                        self.take_once(&zone.zone.id, &rule.meta.id, info)
+                        // asked ahead, a rule that challenges every time always will
+                        !dry && self.take_once(&zone.zone.id, &rule.meta.id, info)
                     } else {
                         self.has_clearance(&zone.zone.id, info, managed)
                     };
                     if !passed {
-                        self.log(zone, info, ray, "firewall", ident, &rule.action);
+                        log("firewall", ident, &rule.action);
                         if info.ip.is_none() {
                             return Verdict::Block { rule_id: rule.meta.id.clone() };
                         }
@@ -673,7 +693,7 @@ impl Waf {
                     }
                 }
                 _ => {
-                    self.log(zone, info, ray, "firewall", ident, "block");
+                    log("firewall", ident, "block");
                     return Verdict::Block { rule_id: rule.meta.id.clone() };
                 }
             }
@@ -682,7 +702,7 @@ impl Waf {
         // 1b. API Shield's own actions (crate::edge::apishield), after the
         // custom rules so that one of them can skip or act on the fields first
         if let Some((rule_id, what, action)) = super::apishield::mitigation(&zone.zone.settings, info) {
-            self.log(zone, info, ray, "api_shield", (rule_id, &what), action);
+            log("api_shield", (rule_id, &what), action);
             if action == "block" {
                 return Verdict::Block { rule_id: rule_id.to_string() };
             }
@@ -692,7 +712,7 @@ impl Waf {
         // `skip` rule above lets one in
         if let Some(crawler) = super::aibots::mitigation(&zone.zone.settings, info) {
             let what = format!("AI crawler {} ({}, {})", crawler.token, crawler.operator, crawler.purpose.name());
-            self.log(zone, info, ray, "ai_bots", (crawler.token, &what), "block");
+            log("ai_bots", (crawler.token, &what), "block");
             return Verdict::Block { rule_id: "ai_bots".to_string() };
         }
 
@@ -704,7 +724,7 @@ impl Waf {
             if !self.has_clearance(&zone.zone.id, info, click) {
                 let setting = zone.zone.settings.security_level.as_str();
                 let what = if setting == "under_attack" { "Under attack mode".to_string() } else { format!("Security level {setting}: threat score {}", info.threat) };
-                self.log(zone, info, ray, "security_level", (setting, &what), if click { "managed_challenge" } else { "js_challenge" });
+                log("security_level", (setting, &what), if click { "managed_challenge" } else { "js_challenge" });
                 return match info.ip {
                     Some(_) => Verdict::Challenge { click, once: None },
                     None => Verdict::Block { rule_id: setting.to_string() },
@@ -723,17 +743,23 @@ impl Waf {
                 let what = format!("Bot fight mode {mode}: {why} (bot score {})", info.bot_score);
                 match act {
                     super::botfight::Act::Challenge => {
-                        self.log(zone, info, ray, "bot_fight", (why, &what), "js_challenge");
+                        log("bot_fight", (why, &what), "js_challenge");
                         return Verdict::Challenge { click: false, once: None };
                     }
+                    // asked by a page (the fcf script, before a WebSocket opens): the page
+                    // can show the check, and a pass lets the socket through as it does here
+                    super::botfight::Act::Block if dry => return Verdict::Challenge { click: false, once: None },
                     super::botfight::Act::Block => {
-                        self.log(zone, info, ray, "bot_fight", (why, &what), "block");
+                        log("bot_fight", (why, &what), "block");
                         return Verdict::Block { rule_id: "bot_fight".to_string() };
                     }
                 }
             }
         }
 
+        if dry {
+            return Verdict::Pass;
+        }
         // 3. rate limits
         if let Some(ip) = info.ip {
             for (rule, expr) in &zone.rate_limits {

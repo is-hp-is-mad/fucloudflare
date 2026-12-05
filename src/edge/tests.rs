@@ -1725,6 +1725,51 @@ async fn bot_fight_mode_asks_what_looks_automated_without_a_rule() {
 }
 
 #[tokio::test]
+async fn a_page_asks_ahead_whether_its_websocket_meets_the_check() {
+    let env = setup().await;
+    let chrome = "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\nAccept-Language: zh-CN\r\nAccept-Encoding: gzip\r\nSec-Fetch-Mode: cors\r\nAccept: */*\r\n";
+    let rule = json!({ "expression": "http.request.uri.path eq \"/ws\"", "action": "js_challenge" });
+    env.store.save_item::<FirewallRule>(&env.zone, None, rule, true).unwrap();
+    let block = json!({ "expression": "http.request.uri.path eq \"/closed\"", "action": "block" });
+    env.store.save_item::<FirewallRule>(&env.zone, None, block, true).unwrap();
+    let logged = env.edge.waf.events(&env.zone, 1000).len();
+    // the socket would meet the rule's challenge: the JSON a page's fetch gets, to settle the same way
+    let r = send(&env, "GET", "example.com", "/cdn-cgi/challenge-platform/check?u=%2Fws", chrome, "").await;
+    assert_eq!((r.status, r.header("fcf-mitigated")), (403, Some("challenge")), "{}", r.body);
+    let j: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert!(j["challenge"]["t"].is_string() && j["challenge"]["c"] == false, "{}", r.body);
+    assert_eq!(j["page"], "/cdn-cgi/challenge-platform/page?to=%2Fws");
+    // nothing in the way, refused outright, a pass already made
+    let r = send(&env, "GET", "example.com", "/cdn-cgi/challenge-platform/check?u=%2Fopen", chrome, "").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "{\"ok\":true}"));
+    let r = send(&env, "GET", "example.com", "/cdn-cgi/challenge-platform/check?u=%2Fclosed", chrome, "").await;
+    assert!(r.status == 403 && r.body.contains("\"blocked\":true") && r.header("fcf-mitigated").is_none(), "{}", r.body);
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    let cleared = format!("{chrome}Cookie: {}={}\r\n", waf::CLEARANCE_COOKIE, env.edge.waf.clearance_for(&env.zone, "127.0.0.1".parse().unwrap(), ua, false));
+    assert_eq!(send(&env, "GET", "example.com", "/cdn-cgi/challenge-platform/check?u=%2Fws", &cleared, "").await.status, 200);
+    // asking logs nothing and spends nothing
+    assert_eq!(env.edge.waf.events(&env.zone, 1000).len(), logged);
+    // another site, or no zone here
+    assert_eq!(send(&env, "GET", "example.com", "/cdn-cgi/challenge-platform/check?u=%2F%2Fevil.example%2F", chrome, "").await.status, 400);
+    assert_eq!(send(&env, "GET", "nope.example.com", "/cdn-cgi/challenge-platform/check?u=%2Fws", chrome, "").await.status, 404);
+    // bot fight mode refuses a socket that gives itself away, a page can settle it by a pass instead
+    env.store.update_setting(&env.zone, "bot_fight_mode", json!("high")).unwrap();
+    let headless = chrome.replace("Chrome/", "HeadlessChrome/");
+    let r = send(&env, "GET", "example.com", "/cdn-cgi/challenge-platform/check?u=%2Fopen", &headless, "").await;
+    assert_eq!((r.status, r.header("fcf-mitigated")), (403, Some("challenge")), "{}", r.body);
+    let r = send(&env, "GET", "example.com", "/open", &headless.replace("Sec-Fetch-Mode: cors\r\nAccept: */*\r\n", "Upgrade: websocket\r\n"), "").await;
+    assert!(r.status == 403 && r.header("fcf-mitigated").is_none(), "the socket itself is refused: {} {}", r.status, r.body);
+    env.store.update_setting(&env.zone, "bot_fight_mode", json!("low")).unwrap();
+    // the check on a page of its own, going back to a path on this site and nowhere else
+    let chrome = chrome.replace("Accept-Encoding: gzip\r\n", "");
+    let chrome = chrome.as_str();
+    let r = send(&env, "GET", "example.com", "/cdn-cgi/challenge-platform/page?to=%2Fws%3Fa%3D1", chrome, "").await;
+    assert!(r.status == 200 && r.body.contains("<!doctype html>") && r.body.contains("\"r\":\"/ws?a=1\""), "{} {}", r.status, r.body);
+    let r = send(&env, "GET", "example.com", "/cdn-cgi/challenge-platform/page?to=%2F%2Fevil.example", chrome, "").await;
+    assert!(r.status == 200 && r.body.contains("\"r\":\"/\"") && !r.body.contains("evil"), "{}", r.body);
+}
+
+#[tokio::test]
 async fn zone_settings_shape_requests_and_responses() {
     let env = setup().await;
     let set = |name: &str, value: serde_json::Value| env.store.update_setting(&env.zone, name, value);
@@ -3057,6 +3102,8 @@ async fn pages_get_the_script_and_scripts_get_json() {
         assert_eq!((r.status, r.header("fcf-mitigated")), (403, Some("challenge")), "{mode}: {}", r.body);
         let j: serde_json::Value = serde_json::from_str(&r.body).unwrap();
         assert!(j["challenge"]["t"].is_string(), "{mode}: {}", r.body);
+        // for a page without the fcf script: the check on its own page, coming back here
+        assert_eq!(j["page"], "/cdn-cgi/challenge-platform/page?to=%2Fapi%2Flogin", "{mode}");
         let form = fetch.replace("Sec-Fetch-Mode: cors", "Sec-Fetch-Mode: navigate").replace("application/json\r\nAccept-Language", "text/html\r\nAccept-Language");
         let r = send(&env, "POST", "example.com", "/api/login", &form, "u=a").await;
         assert!(r.status == 403 && r.body.contains("<!doctype html>"), "{mode}: {}", r.body);

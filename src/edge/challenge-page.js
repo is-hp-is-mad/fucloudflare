@@ -5,7 +5,7 @@
   var shown = 0, sol = null, solMs = 0, sig = null;
   function state(st) { box.setAttribute("data-state", st); }
   function answered(r) {
-    if (r.ok) { state("done"); setTimeout(function () { location.reload(); }, 500); }
+    if (r.ok) { state("done"); setTimeout(function () { if (CFG.r) location.replace(CFG.r); else location.reload(); }, 500); }
     else if (r.need === "click") ready();
     else { state("fail"); if (msg && r.code) msg.textContent = r.code; }
   }

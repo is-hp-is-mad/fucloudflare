@@ -10,6 +10,8 @@
 //! - `/cdn-cgi/limit/*`: the resources of the over-limit notice, see [`crate::limits`];
 //! - `/cdn-cgi/challenge-platform/*`: the human check, see [`super::challenge`]
 //!   (a zone's) and [`super::widget`] (the one sites embed, and its siteverify);
+//!   `check` asks ahead whether a request would meet it, `page` shows it on a
+//!   page of its own (see docs/challenge.md);
 //! - `/cdn-cgi/script_monitor/report`: the zone's CSP reports, see [`super::pageshield`];
 //! - `/cdn-cgi/scripts/email-decode.js` and `/cdn-cgi/l/email-protection`:
 //!   what puts hidden addresses back, see [`super::scrape`];
@@ -86,6 +88,25 @@ impl Edge {
             let level = super::challenge::Level::of(&zone.zone.settings.security_level);
             return Ok(super::challenge::ticket_answer(&self.waf, &zone.zone.id, ip, ua, level));
         }
+        if endpoint == "challenge-platform/check" {
+            // would a request (a WebSocket, by default) meet the check? asked by the fcf script
+            return Ok(self.would_challenge(ip, ssl, &req, host, ray));
+        }
+        if endpoint == "challenge-platform/page" {
+            // the check on a page of its own, going back to ?to= once passed
+            let snap = self.store.snapshot();
+            let Some(zone) = snap.edge_zone(host) else { return Err(not_found()) };
+            let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+            let level = super::challenge::Level::of(&zone.zone.settings.security_level);
+            let query = req.uri().query();
+            let to = super::challenge::query_value(query, "to").filter(|to| super::challenge::same_site_path(to).is_some()).unwrap_or_else(|| "/".to_string());
+            let click = super::challenge::query_value(query, "c").as_deref() == Some("1");
+            let lang = super::Lang::from_headers(req.headers());
+            let mut resp = super::challenge::page_at(&self.waf, &zone.zone.id, ip, ua, click, ray, lang, &self.here().colo, level, None, Some(&to));
+            // asked for, not refused
+            *resp.status_mut() = hyper::StatusCode::OK;
+            return Ok(resp);
+        }
         let (name, below) = endpoint.split_once('/').map_or((endpoint, None), |(name, below)| (name, Some(below)));
         let internal = is_fucf_node(ip, &self.store.snapshot().nodes);
         let resp = match (name, below) {
@@ -105,6 +126,70 @@ impl Edge {
             self.limits.add(hyper::body::Body::size_hint(resp.body()).exact().unwrap_or(0));
         }
         Ok(resp)
+    }
+
+    /// `GET /cdn-cgi/challenge-platform/check?u=<path>[&ws=0]`: would the
+    /// request to `u` on this host stop at the check (or be refused) for
+    /// this visitor? Asked by a page's fcf script before it opens a WebSocket,
+    /// and after one was refused, since a refused handshake tells a page
+    /// nothing. The request is the one a browser would make from this page,
+    /// with this page's cookies, TLS and address; nothing is logged or spent.
+    /// `200 {"ok":true}`; `403` with the JSON of a challenge (as fetch gets
+    /// it, see `super::challenge::for_script`); `403 {"ok":false,"blocked":true}`.
+    fn would_challenge(&self, ip: IpAddr, ssl: bool, req: &Request<Body>, host: &str, ray: &str) -> Response<Body> {
+        use super::waf::Verdict;
+        let json = |status: u16, body: serde_json::Value| {
+            let mut resp = plain(status, &body.to_string());
+            resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            resp
+        };
+        let snap = self.store.snapshot();
+        let Some(zone) = snap.edge_zone(host) else { return json(404, serde_json::json!({ "ok": false, "code": "no_zone" })) };
+        if zone.zone.paused {
+            // a paused zone's requests go to the origin unchecked
+            return json(200, serde_json::json!({ "ok": true }));
+        }
+        let query = req.uri().query();
+        let target = super::challenge::query_value(query, "u").unwrap_or_else(|| "/".to_string());
+        let Some(target) = super::challenge::same_site_path(&target) else { return json(400, serde_json::json!({ "ok": false, "code": "bad_path" })) };
+        let ws = super::challenge::query_value(query, "ws").as_deref() != Some("0");
+        // the request as the browser would send it from this page
+        let Ok(mut asked) = Request::builder().method(hyper::Method::GET).uri(target).body(()) else {
+            return json(400, serde_json::json!({ "ok": false, "code": "bad_path" }));
+        };
+        *asked.version_mut() = req.version();
+        *asked.extensions_mut() = req.extensions().clone();
+        let h = asked.headers_mut();
+        for (name, value) in req.headers() {
+            if !name.as_str().starts_with("sec-fetch-") && name != header::ACCEPT && name != header::CONTENT_TYPE {
+                h.append(name.clone(), value.clone());
+            }
+        }
+        let set = |h: &mut hyper::HeaderMap, n: &'static str, v: &'static str| {
+            h.insert(n, HeaderValue::from_static(v));
+        };
+        set(h, "sec-fetch-site", "same-origin");
+        if ws {
+            set(h, "upgrade", "websocket");
+            set(h, "connection", "Upgrade");
+            set(h, "sec-websocket-version", "13");
+            set(h, "sec-fetch-mode", "websocket");
+            set(h, "sec-fetch-dest", "websocket");
+        } else {
+            set(h, "accept", "*/*");
+            set(h, "sec-fetch-mode", "cors");
+            set(h, "sec-fetch-dest", "empty");
+        }
+        let info = self.visitor_info(&asked, ip, ssl, host.to_string());
+        match self.waf.would_stop(zone, &info) {
+            Verdict::Challenge { click, once } => {
+                let ua = info.header("user-agent");
+                let level = super::challenge::Level::of(&zone.zone.settings.security_level);
+                super::challenge::for_script(&self.waf, &zone.zone.id, ip, ua, click, level, ray, once.as_deref(), target)
+            }
+            Verdict::Block { .. } => json(403, serde_json::json!({ "ok": false, "blocked": true, "ray": ray })),
+            _ => json(200, serde_json::json!({ "ok": true })),
+        }
     }
 
     /// What this node sees of the visitor.

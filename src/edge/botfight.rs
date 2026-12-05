@@ -107,7 +107,7 @@ pub enum Act {
 /// Why the request is held up under the zone's mode, and how; None to let it on.
 pub fn decide(mode: &str, info: &ReqInfo, tcp_ja4: Option<&str>) -> Option<(&'static str, Act)> {
     let why = suspect(mode, info, tcp_ja4)?;
-    if can_show_challenge(info) {
+    if can_show_challenge(info, tcp_ja4) {
         return Some((why, Act::Challenge));
     }
     match why {
@@ -118,9 +118,14 @@ pub fn decide(mode: &str, info: &ReqInfo, tcp_ja4: Option<&str>) -> Option<(&'st
 
 /// A page load, or a call made from a page (fetch / XHR): something a
 /// browser can show or settle a challenge for. Not a WebSocket handshake
-/// (a browser shows nothing of a refused one), not a client without fetch
-/// metadata that does not ask for HTML.
-pub fn can_show_challenge(info: &ReqInfo) -> bool {
+/// (a browser shows nothing of a refused one; the fcf script asks ahead
+/// instead, see crate::edge::challenge). Fetch metadata, `X-Requested-With`
+/// or asking for HTML say so; without them, all of a browser's other marks
+/// together: a browser's User-Agent, `Accept-Language`, and a TLS handshake
+/// of the engine the User-Agent names (a client that copied the headers
+/// rarely copies that too). Fetch metadata alone is easy to copy, but a
+/// copy of it only earns a challenge, never a pass.
+pub fn can_show_challenge(info: &ReqInfo, tcp_ja4: Option<&str>) -> bool {
     if info.header("upgrade").trim().eq_ignore_ascii_case("websocket") {
         return false;
     }
@@ -129,6 +134,17 @@ pub fn can_show_challenge(info: &ReqInfo) -> bool {
         || !info.header("x-requested-with").is_empty()
         || accept.contains("text/html")
         || accept.contains("application/xhtml+xml")
+        || looks_like_a_browser(info, tcp_ja4)
+}
+
+/// A browser by everything but fetch metadata (see [`can_show_challenge`]).
+fn looks_like_a_browser(info: &ReqInfo, tcp_ja4: Option<&str>) -> bool {
+    let ua = info.header("user-agent");
+    let engine_fits = tcp_ja4
+        .and_then(super::challenge::tls_family)
+        .zip(super::challenge::claimed_engine(ua))
+        .is_some_and(|(family, claimed)| family == claimed);
+    claims_browser(ua) && !info.header("accept-language").is_empty() && engine_fits
 }
 
 /// A User-Agent that says it is a browser: "Mozilla/...", naming no tool
@@ -258,16 +274,26 @@ mod tests {
         // a browser's own WebSocket says Sec-Fetch-Mode: websocket; it is never challenged either
         let browser_ws = ws(&headless, 55, &[("sec-fetch-mode", "websocket")]);
         assert_eq!(decide("high", &browser_ws, Some(CHROME_JA4)), Some(("headless", Act::Block)));
-        assert!(!can_show_challenge(&browser_ws));
+        assert!(!can_show_challenge(&browser_ws, Some(CHROME_JA4)));
 
         // RPC and API clients: never challenged; refused only for what gives them away
-        let rpc = |ua: &str, score: i64| req("POST", "/api/rpc", score, &[("user-agent", ua), ("content-type", "application/json"), ("accept-language", "en"), ("accept-encoding", "gzip")]);
+        let rpc = |ua: &str, score: i64| req("POST", "/api/rpc", score, &[("user-agent", ua), ("content-type", "application/json"), ("accept-encoding", "gzip")]);
         assert_eq!(decide("high", &rpc(CHROME, 55), Some(CHROME_JA4)), None);
+        assert_eq!(decide("high", &rpc(CHROME, 55), None), None);
         assert_eq!(decide("high", &rpc("python-requests/2.32", 20), None), Some(("bot_score", Act::Block)));
         let curl = req("GET", "/", 15, &[("user-agent", "curl/8.5.0"), ("accept", "*/*")]);
         assert_eq!(decide("medium", &curl, None), Some(("bot_score", Act::Block)));
-        let api = req("GET", "/api/x", 80, &[("user-agent", CHROME), ("accept", "application/json"), ("accept-language", "en"), ("accept-encoding", "gzip")]);
+        let api = req("GET", "/api/x", 80, &[("user-agent", CHROME), ("accept", "application/json"), ("accept-encoding", "gzip")]);
         assert_eq!(decide("high", &api, Some(CHROME_JA4)), None, "a Chrome User-Agent without fetch metadata on an API");
+        // everything of a browser but fetch metadata: Chrome's own TLS and Accept-Language too. Chrome
+        // sends fetch metadata, so this is a copy that also copied the handshake: a challenge, the
+        // JSON one, which only a browser can settle
+        let mut copied = api.clone();
+        copied.headers.push(("accept-language".into(), "zh-CN,zh;q=0.9".into()));
+        assert_eq!(decide("high", &copied, Some(CHROME_JA4)), Some(("fetch_metadata_missing", Act::Challenge)));
+        // its handshake another engine's, or not seen here (behind a front): not a browser, let on as before
+        assert_eq!(decide("high", &copied, Some(FIREFOX_JA4)), Some(("tls_mismatch", Act::Block)));
+        assert_eq!(decide("high", &copied, None), None);
 
         // page loads and a page's own calls are challenged as before
         let mut no_fetch = browser(CHROME);
