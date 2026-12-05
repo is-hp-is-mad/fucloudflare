@@ -284,6 +284,10 @@ tbody tr td{transition:background-color .15s ease}
 tbody tr:hover td{background:color-mix(in srgb,var(--color-kumo-tint) 60%,transparent)}
 td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 td.act,th.act{text-align:right;white-space:nowrap}
+td.nw{white-space:nowrap}
+td.txt{min-width:14em}
+td.req{min-width:16em}
+td.req .mono{word-break:break-all}
 .sub{display:block;font-size:12px;color:var(--text-color-kumo-subtle);margin-top:2px}
 .expr{font-size:12px;max-width:340px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .empty{padding:36px 20px;text-align:center;color:var(--text-color-kumo-subtle);font-size:13.5px}
@@ -1718,7 +1722,7 @@ const ZONE = {
         setRow("漏洞虚拟补丁", `账户级的 <a href="#/vulnpatch">漏洞虚拟补丁</a>：拦截看起来像公开漏洞利用代码的请求（规则随 CISA KEV 和 nuclei-templates 自动更新）。和上面的模式无关，关闭托管 WAF 不会关闭它。`, sel("vuln_patches", z.settings.vuln_patches || "default", [["default", "跟随账户设置"], ["off", "这个域名关闭"]], "漏洞虚拟补丁"))) +
       card("安全级别", "", setRow("安全级别", "按访客 IP 的威胁分（IP 纯净度库：滥用名单、近期攻击、Tor、VPN、机房）决定谁要先过人机验证；分数刚过线的做 JS 质询（可疑才点），更高的要点一下。级别越高，要做的计算越多、浏览器排版探针越长、对可疑环境越不宽容。受攻击模式：所有人都要验证。同一 IP 连续答错会自动加难。", sel("security_level", z.settings.security_level, [["off", "关闭"], ["low", "简易：威胁分 ≥ 80"], ["medium", "中等：威胁分 ≥ 50"], ["high", "严格：威胁分 ≥ 25（含机房 IP）"], ["under_attack", "受攻击模式：所有人"]], "安全级别")) +
         (z.settings.auto_level_until ? `<div class="note warn">自动防火墙检测到大量攻击，暂时开启了受攻击模式，到 ${when(new Date(z.settings.auto_level_until * 1000).toISOString())} 恢复为“${esc(z.settings.auto_level_restore)}”。</div>` : "") +
-        setRow("自动质询可疑请求", "不用写规则：看起来是程序发的请求自动出 JS 质询，真浏览器在后台就过了，通过后 30 分钟内不再问。宽松（默认）：只管冒充浏览器的，比如 User-Agent 写着 Chrome 但 TLS 指纹是别的、无头浏览器、浏览器必带的请求头一个都没有，正常的 API 客户端和 webhook 不受影响。中等：再加上 curl、脚本这类机器人分低于 20 的 GET 请求，和缺 Sec-Fetch 头的新版 Chrome。严格：机器人分低于 35 的所有请求都要过，包括 POST。搜索引擎爬虫、/cdn-cgi/ 和证书验证路径永远不问；某个接口要放行就在防火墙里加一条 skip 规则。安全事件来源 <code>bot_fight</code>。", sel("bot_fight_mode", z.settings.bot_fight_mode || "low", [["off", "关闭"], ["low", "宽松：只管冒充浏览器的"], ["medium", "中等：再加上脚本的 GET"], ["high", "严格：机器人分低的都要过"]], "自动质询可疑请求")) +
+        setRow("自动质询可疑请求", "不用写规则：看起来是程序发的请求自动出 JS 质询，真浏览器在后台就过了，通过后 30 分钟内不再问。宽松（默认）：只管冒充浏览器的，比如 User-Agent 写着 Chrome 但 TLS 指纹是别的、无头浏览器、浏览器必带的请求头一个都没有，正常的 API 客户端和 webhook 不受影响。中等：再加上 curl、脚本这类机器人分低于 20 的 GET 请求，和缺 Sec-Fetch 头的新版 Chrome。严格：机器人分低于 35 的所有请求都要过，包括 POST。只对能显示质询的请求出质询：打开网页，和网页里发出的 fetch、XHR（页面里的 fcf 脚本会接住，完成后自动重发）；WebSocket、RPC、API 这类不是浏览器发的请求永远不出质询，冒充浏览器的痕迹明显或机器人分低于本档门槛就直接拦截，否则放行。搜索引擎爬虫、/cdn-cgi/ 和证书验证路径永远不问；某个接口要整个放行就在防火墙里加一条 skip 规则。安全事件来源 <code>bot_fight</code>。", sel("bot_fight_mode", z.settings.bot_fight_mode || "low", [["off", "关闭"], ["low", "宽松：只管冒充浏览器的"], ["medium", "中等：再加上脚本的 GET"], ["high", "严格：机器人分低的都要过"]], "自动质询可疑请求")) +
         setRow("页面内人机验证脚本", "在站点的 HTML 页面里加一行脚本：空闲时在后台悄悄完成验证；页面里的 fetch 请求被要求验证时，就地弹出验证框，通过后自动重发，不用刷新页面。只在这个域名可能要求验证时才加。", sw("challenge_script", z.settings.challenge_script, "页面内人机验证脚本"))) +
       card("自动防火墙", "", setRow("根据安全事件自动封禁", "每 30 秒看一次最近的安全事件（托管规则命中、防火墙拦截、限速），短时间内攻击够多次的 IP 自动加进一条防火墙规则，到期自动解封；期间再攻击会续期。IPv6 按 /64 封。节点自己的 IP 和内网地址不会被封。规则可以在下面的防火墙规则里看到。",
           sw("auto_firewall", z.settings.auto_firewall, "自动防火墙")) +
@@ -1800,13 +1804,13 @@ const ZONE = {
       `<div class="tiles">${tile("请求数", num(a.requests), "边缘收到的全部请求", "", "chart")}${tile("流量", bytes(a.bytes), "发给访客的响应体", "", "data")}${tile("缓存命中", num(a.cached), a.requests ? (a.cached / a.requests * 100).toFixed(1) + "% 的请求" : "还没有请求", "", "bolt")}${tile("已拦截", num(a.threats), "防火墙、限速与 WAF", "", "shield")}</div>
       <div class="grid2">${card("状态码分布", "", `<div class="cb">${segBar([{ label: "2xx 成功", value: a.status_2xx, c: "--s1" }, { label: "3xx 跳转", value: a.status_3xx, c: "--s2" }, { label: "4xx 客户端错误", value: a.status_4xx, c: "--s3" }, { label: "5xx 服务端错误", value: a.status_5xx, c: "--s4" }], "状态码分布")}</div>`)}
       ${card("协议分布", "", `<div class="cb">${segBar([{ label: "HTTP/1.1", value: a.http1, c: "--s1" }, { label: "HTTP/2", value: a.http2, c: "--s2" }, { label: "HTTP/3", value: a.http3, c: "--s3" }], "协议分布")}</div>`)}</div>` + await webAnalyticsCard(z) +
-      card(`最近的安全事件 <span class="cnt">${ev.length}</span>`, "", table([{ label: "时间", fmt: e => when(e.occurred_at) }, { label: "来源", fmt: e => esc(SRC[e.source] || e.source) },
-        { label: "动作", fmt: e => `<span class="tag ${TONE[e.action] || ""}">${esc(ACT[e.action] || e.action)}</span>` }, { k: "description", label: "规则" },
-        { label: "客户端", fmt: e => `<span class="mono">${esc(e.client_ip)}</span>` }, { label: "请求", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.uri)}</span>` }], ev, null,
+      card(`最近的安全事件 <span class="cnt">${ev.length}</span>`, "", table([{ label: "时间", cls: "nw", fmt: e => when(e.occurred_at) }, { label: "来源", cls: "nw", fmt: e => esc(SRC[e.source] || e.source) },
+        { label: "动作", cls: "nw", fmt: e => `<span class="tag ${TONE[e.action] || ""}">${esc(ACT[e.action] || e.action)}</span>` }, { k: "description", label: "规则", cls: "txt" },
+        { label: "客户端", cls: "nw", fmt: e => `<span class="mono">${esc(e.client_ip)}</span>` }, { label: "请求", cls: "req", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.uri)}</span>` }], ev, null,
         "<b>没有安全事件</b>被防火墙、限速或托管规则处理的请求会出现在这里。")) +
-      card(`最近的回源错误 <span class="cnt">${oe.length}</span>`, "", table([{ label: "时间", fmt: e => when(e.occurred_at) }, { label: "节点", fmt: e => esc(e.node || "本节点") },
-        { label: "状态码", fmt: e => `<span class="tag bad">${esc(e.rule_id)}</span>` }, { label: "原因与修复", fmt: e => `<div style="white-space:normal;max-width:46em">${esc(e.description)}</div>` },
-        { label: "请求", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.uri)}</span>` }, { label: "Ray ID", fmt: e => `<span class="mono">${esc(e.ray_id)}</span>` }], oe, null,
+      card(`最近的回源错误 <span class="cnt">${oe.length}</span>`, "", table([{ label: "时间", cls: "nw", fmt: e => when(e.occurred_at) }, { label: "节点", cls: "nw", fmt: e => esc(e.node || "本节点") },
+        { label: "状态码", cls: "nw", fmt: e => `<span class="tag bad">${esc(e.rule_id)}</span>` }, { label: "原因与修复", cls: "txt", fmt: e => `<div style="white-space:normal;max-width:46em">${esc(e.description)}</div>` },
+        { label: "请求", cls: "req", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.uri)}</span>` }, { label: "Ray ID", cls: "nw", fmt: e => `<span class="mono">${esc(e.ray_id)}</span>` }], oe, null,
         "<b>没有回源错误</b>边缘连不上源站或源站配置有误时会记在这里（同一主机同一状态码每分钟最多一条），访客只看到错误类别；完整细节按 Ray ID 在节点日志（journalctl -u fucf）里查。")) };
   },
   async logs(z) {

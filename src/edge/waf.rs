@@ -713,14 +713,24 @@ impl Waf {
         }
 
         // 2b. bot fight mode (crate::edge::botfight): what looks automated
-        // gets a JS challenge, unless it already passed one
+        // gets a JS challenge where one can be shown (a page load, a call
+        // from a page), unless it already passed one; a WebSocket or a
+        // client that is no browser is let on or refused, never challenged
         let mode = zone.zone.settings.bot_fight_mode.as_str();
         let tcp_ja4 = Some(info.ja4.as_str()).filter(|j| j.starts_with('t'));
-        if let (Some(why), Some(_)) = (super::botfight::suspect(mode, info, tcp_ja4), info.ip) {
+        if let (Some((why, act)), Some(_)) = (super::botfight::decide(mode, info, tcp_ja4), info.ip) {
             if !self.has_clearance(&zone.zone.id, info, false) {
                 let what = format!("Bot fight mode {mode}: {why} (bot score {})", info.bot_score);
-                self.log(zone, info, ray, "bot_fight", (why, &what), "js_challenge");
-                return Verdict::Challenge { click: false, once: None };
+                match act {
+                    super::botfight::Act::Challenge => {
+                        self.log(zone, info, ray, "bot_fight", (why, &what), "js_challenge");
+                        return Verdict::Challenge { click: false, once: None };
+                    }
+                    super::botfight::Act::Block => {
+                        self.log(zone, info, ray, "bot_fight", (why, &what), "block");
+                        return Verdict::Block { rule_id: "bot_fight".to_string() };
+                    }
+                }
             }
         }
 

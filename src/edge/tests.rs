@@ -1698,9 +1698,13 @@ async fn bot_fight_mode_asks_what_looks_automated_without_a_rule() {
     let copied = format!("{chrome}Accept: */*\r\n");
     // low, the default: a client with a browser's User-Agent but none of a browser's headers
     assert_eq!(env.store.snapshot().edge_zone("example.com").unwrap().zone.settings.bot_fight_mode, "low");
-    let r = send(&env, "GET", "example.com", "/bf", &copied, "").await;
+    let r = send(&env, "GET", "example.com", "/bf", &format!("{chrome}Accept: text/html\r\n"), "").await;
     assert!(r.status == 403 && r.body.contains("\"c\":false"), "a JS challenge: {} {}", r.status, r.body);
     assert!(env.edge.waf.events(&env.zone, 10).iter().any(|e| e.source == "bot_fight" && e.action == "js_challenge"));
+    // not asking for a page (an API, RPC or WebSocket client) it could never pass one: refused outright
+    let r = send(&env, "GET", "example.com", "/bf", &copied, "").await;
+    assert!(r.status == 403 && r.header("fcf-mitigated").is_none() && !r.body.contains("\"c\":false"), "refused: {} {}", r.status, r.body);
+    assert!(env.edge.waf.events(&env.zone, 10).iter().any(|e| e.source == "bot_fight" && e.action == "block"));
     assert_eq!(send(&env, "GET", "example.com", "/bf", &browser, "").await.status, 200);
     assert_eq!(send(&env, "GET", "example.com", "/bf", "User-Agent: curl/8.5.0\r\nAccept: */*\r\n", "").await.status, 200, "honest clients at low");
     // a JS pass lets it on
@@ -3041,6 +3045,23 @@ async fn pages_get_the_script_and_scripts_get_json() {
     assert!(j["challenge"]["t"].is_string() && j["challenge"]["v"] == "/cdn-cgi/challenge-platform/verify", "{}", r.body);
     let r = send(&env, "GET", "example.com", "/api/x", "Sec-Fetch-Mode: navigate\r\n", "").await;
     assert!(r.status == 403 && r.body.contains("<!doctype html>"));
+    // a rule on a login API, the way a panel's sign-in is guarded: the page's fetch gets the JSON the fcf
+    // script settles (a click when asked) and sends again; a plain form post gets the page. Bot fight mode,
+    // which leaves clients that cannot show a challenge alone, changes nothing for a rule's challenge.
+    let rule = json!({ "expression": "http.request.uri.path eq \"/api/login\"", "action": "js_challenge" });
+    env.store.save_item::<FirewallRule>(&env.zone, None, rule, true).unwrap();
+    for mode in ["low", "high"] {
+        env.store.update_setting(&env.zone, "bot_fight_mode", json!(mode)).unwrap();
+        let fetch = "User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0\r\nSec-Fetch-Mode: cors\r\nAccept: application/json\r\nAccept-Language: zh-CN\r\nAccept-Encoding: gzip\r\nContent-Type: application/json\r\n";
+        let r = send(&env, "POST", "example.com", "/api/login", fetch, "{\"u\":\"a\"}").await;
+        assert_eq!((r.status, r.header("fcf-mitigated")), (403, Some("challenge")), "{mode}: {}", r.body);
+        let j: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+        assert!(j["challenge"]["t"].is_string(), "{mode}: {}", r.body);
+        let form = fetch.replace("Sec-Fetch-Mode: cors", "Sec-Fetch-Mode: navigate").replace("application/json\r\nAccept-Language", "text/html\r\nAccept-Language");
+        let r = send(&env, "POST", "example.com", "/api/login", &form, "u=a").await;
+        assert!(r.status == 403 && r.body.contains("<!doctype html>"), "{mode}: {}", r.body);
+    }
+    env.store.update_setting(&env.zone, "bot_fight_mode", json!("low")).unwrap();
     // the levels: high challenges a data centre address, medium does not
     env.store.update_setting(&env.zone, "security_level", json!("high")).unwrap();
     assert!(env.store.update_setting(&env.zone, "security_level", json!("bogus")).is_err());

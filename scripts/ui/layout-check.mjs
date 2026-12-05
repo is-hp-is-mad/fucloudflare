@@ -62,6 +62,17 @@ function inspect() {
       if (r.right > b.right + 1 || r.left < b.left - 1) { found.push({ what: "sticks out of its card", where: where(el), px: Math.round(Math.max(r.right - b.right, b.left - r.left)) }); break; }
     }
   }
+  // a table column squeezed so narrow that its words stand one character to a line
+  for (const cell of document.querySelectorAll(".tw td,.tw th")) {
+    const text = cell.textContent.trim();
+    if (text.length < 3) continue;
+    const r = document.createRange(); r.selectNodeContents(cell);
+    const lines = new Set([...r.getClientRects()].filter(t => t.width && t.height).map(t => Math.round(t.top)));
+    const em = parseFloat(getComputedStyle(cell).fontSize) || 14;
+    if (lines.size >= 3 && cell.getBoundingClientRect().width - 28 < 2.5 * em) {
+      found.push({ what: "table column squeezed to a character per line", where: where(cell), text: text.slice(0, 40) });
+    }
+  }
   return found;
 }
 

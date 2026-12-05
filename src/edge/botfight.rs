@@ -26,6 +26,22 @@
 //! client or webhook does, so it is safe to leave on everywhere; medium and
 //! high also ask honest scripts and belong on sites that are only visited
 //! with a browser.
+//!
+//! Only what can show a challenge is challenged ([`decide`]): a page load
+//! (the challenge page) or a call from a page, which says so with
+//! `Sec-Fetch-Mode` or `X-Requested-With` (a JSON answer with
+//! `fcf-mitigated: challenge` that the fcf script in the site's pages
+//! settles and sends again). A WebSocket handshake, or a client that is no
+//! browser (no fetch metadata, not asking for HTML: an agent, an RPC or API
+//! client), could never pass one, so it is refused outright for what gives a
+//! client away (headless, its TLS, missing headers, a bot score under the
+//! mode's floor) and let on for `fetch_metadata_missing` alone: a Chrome
+//! User-Agent on a tool that sends no Sec-Fetch headers is how many agents
+//! and SDKs present themselves, and it is weak evidence once the TLS
+//! already matched Chrome. A script that drops `Accept: text/html` to dodge
+//! the page's challenge gains nothing: it is refused by the same signs, and
+//! one that sends Sec-Fetch headers to look like a page's call only gets the
+//! JSON challenge it cannot settle.
 
 use crate::expr::ReqInfo;
 
@@ -77,6 +93,42 @@ pub fn suspect(mode: &str, info: &ReqInfo, tcp_ja4: Option<&str>) -> Option<&'st
         3 if info.bot_score < 35 => Some("bot_score"),
         _ => None,
     }
+}
+
+/// What bot fight mode does with a request it suspects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    /// A JS challenge (the page, or the JSON answer to a page's call).
+    Challenge,
+    /// Refused: the client could not show a challenge.
+    Block,
+}
+
+/// Why the request is held up under the zone's mode, and how; None to let it on.
+pub fn decide(mode: &str, info: &ReqInfo, tcp_ja4: Option<&str>) -> Option<(&'static str, Act)> {
+    let why = suspect(mode, info, tcp_ja4)?;
+    if can_show_challenge(info) {
+        return Some((why, Act::Challenge));
+    }
+    match why {
+        "fetch_metadata_missing" => None,
+        _ => Some((why, Act::Block)),
+    }
+}
+
+/// A page load, or a call made from a page (fetch / XHR): something a
+/// browser can show or settle a challenge for. Not a WebSocket handshake
+/// (a browser shows nothing of a refused one), not a client without fetch
+/// metadata that does not ask for HTML.
+pub fn can_show_challenge(info: &ReqInfo) -> bool {
+    if info.header("upgrade").trim().eq_ignore_ascii_case("websocket") {
+        return false;
+    }
+    let accept = info.header("accept").to_ascii_lowercase();
+    !info.header("sec-fetch-mode").is_empty()
+        || !info.header("x-requested-with").is_empty()
+        || accept.contains("text/html")
+        || accept.contains("application/xhtml+xml")
 }
 
 /// A User-Agent that says it is a browser: "Mozilla/...", naming no tool
@@ -180,6 +232,56 @@ mod tests {
             req("OPTIONS", "/api", 5, &browser(&headless)),
         ] {
             assert_eq!(suspect("high", &info, Some(FIREFOX_JA4)), None, "{} {}", info.method, info.path);
+        }
+    }
+
+    #[test]
+    fn only_what_can_show_a_challenge_is_challenged() {
+        let headless = CHROME.replace("Chrome/", "HeadlessChrome/");
+        let ws = |ua: &str, score: i64, extra: &[(&'static str, &'static str)]| {
+            let mut h = vec![("upgrade", "websocket"), ("connection", "Upgrade"), ("accept-language", "zh-CN"), ("accept-encoding", "gzip")];
+            h.extend_from_slice(extra);
+            let mut info = req("GET", "/api/rpc2", score, &h);
+            info.headers.push(("user-agent".into(), ua.into()));
+            info
+        };
+        // the probe agent of the report: a Chrome User-Agent, no Sec-Fetch headers, over a WebSocket
+        for mode in MODES {
+            assert_eq!(decide(mode, &ws(CHROME, 55, &[]), Some(CHROME_JA4)), None, "{mode}");
+        }
+        // what gives a WebSocket client away still keeps it out, without a challenge it could not pass
+        assert_eq!(decide("low", &ws(&headless, 55, &[]), Some(CHROME_JA4)), Some(("headless", Act::Block)));
+        assert_eq!(decide("low", &ws(CHROME, 55, &[]), Some(FIREFOX_JA4)), Some(("tls_mismatch", Act::Block)));
+        assert_eq!(decide("medium", &ws("Go-http-client/1.1", 10, &[]), None), Some(("bot_score", Act::Block)));
+        assert_eq!(decide("medium", &ws("Go-http-client/1.1", 40, &[]), None), None);
+        assert_eq!(decide("high", &ws("komari-agent", 30, &[]), None), Some(("bot_score", Act::Block)));
+        // a browser's own WebSocket says Sec-Fetch-Mode: websocket; it is never challenged either
+        let browser_ws = ws(&headless, 55, &[("sec-fetch-mode", "websocket")]);
+        assert_eq!(decide("high", &browser_ws, Some(CHROME_JA4)), Some(("headless", Act::Block)));
+        assert!(!can_show_challenge(&browser_ws));
+
+        // RPC and API clients: never challenged; refused only for what gives them away
+        let rpc = |ua: &str, score: i64| req("POST", "/api/rpc", score, &[("user-agent", ua), ("content-type", "application/json"), ("accept-language", "en"), ("accept-encoding", "gzip")]);
+        assert_eq!(decide("high", &rpc(CHROME, 55), Some(CHROME_JA4)), None);
+        assert_eq!(decide("high", &rpc("python-requests/2.32", 20), None), Some(("bot_score", Act::Block)));
+        let curl = req("GET", "/", 15, &[("user-agent", "curl/8.5.0"), ("accept", "*/*")]);
+        assert_eq!(decide("medium", &curl, None), Some(("bot_score", Act::Block)));
+        let api = req("GET", "/api/x", 80, &[("user-agent", CHROME), ("accept", "application/json"), ("accept-language", "en"), ("accept-encoding", "gzip")]);
+        assert_eq!(decide("high", &api, Some(CHROME_JA4)), None, "a Chrome User-Agent without fetch metadata on an API");
+
+        // page loads and a page's own calls are challenged as before
+        let mut no_fetch = browser(CHROME);
+        no_fetch.retain(|(n, _)| *n != "sec-fetch-mode");
+        assert_eq!(decide("medium", &req("GET", "/", 80, &no_fetch), Some(CHROME_JA4)), Some(("fetch_metadata_missing", Act::Challenge)));
+        let page_call = req("GET", "/api/x", 10, &[("user-agent", "x"), ("sec-fetch-mode", "cors"), ("accept", "application/json")]);
+        assert_eq!(decide("medium", &page_call, None), Some(("bot_score", Act::Challenge)));
+        let xhr = req("POST", "/api/x", 10, &[("user-agent", "x"), ("x-requested-with", "XMLHttpRequest")]);
+        assert_eq!(decide("high", &xhr, None), Some(("bot_score", Act::Challenge)));
+        let scraper = req("GET", "/", 10, &[("user-agent", "curl/8.5.0"), ("accept", "text/html,application/xhtml+xml")]);
+        assert_eq!(decide("medium", &scraper, None), Some(("bot_score", Act::Challenge)));
+        // and real browsers are never held up
+        for mode in MODES {
+            assert_eq!(decide(mode, &req("GET", "/", 90, &browser(CHROME)), Some(CHROME_JA4)), None, "{mode}");
         }
     }
 }
