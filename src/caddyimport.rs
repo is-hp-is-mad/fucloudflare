@@ -171,7 +171,7 @@ fn parse_lines(toks: &[Tok], i: &mut usize, nested: bool) -> Result<Vec<Line>, S
 // ------------------------------------------------------ the converter ----
 
 /// A condition: the rule's path prefix and further conditions.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Cond {
     prefix: String,
     exact: bool,
@@ -903,6 +903,13 @@ fn scope(ctx: &mut Ctx, lines: &[Line], base: &Cond, inherited: &Mods, outer: &B
         let Some(delta) = modifier(ctx, d, rest, l) else { continue };
         if cond.is_all() {
             mods.merge(&delta);
+        } else if let Some((_, same, names)) = scoped.iter_mut().find(|(c, _, _)| *c == cond) {
+            // the same matcher again (`header /p A 1` then `header /p B 2`): one set, as in Caddy
+            same.merge(&delta);
+            if !names.split(", ").any(|n| n == d) {
+                names.push_str(", ");
+                names.push_str(d);
+            }
         } else {
             scoped.push((cond, delta, d.to_string()));
         }
@@ -1829,6 +1836,28 @@ site.example {
         assert_eq!(ua.set_response_headers.get("x-ver").map(String::as_str), Some("{re.user-agent.1}"));
         assert_eq!(ua.matcher.header_regex.get("user-agent").map(String::as_str), Some(r"^Mozilla/(\d+)"));
         assert!(!out.warnings.iter().any(|w| w.contains("no counterpart")), "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn header_lines_with_one_matcher_are_one_set() {
+        // a Matrix server's well-known answers: both headers, on every answer under the path
+        let out = run(r#"
+chat.example {
+    header /.well-known/matrix/* Access-Control-Allow-Origin "*"
+    header /.well-known/matrix/* Content-Type application/json
+    respond /.well-known/matrix/server `{"m.server": "chat.example:443"}` 200
+    reverse_proxy conduit:6167
+}
+"#);
+        let rules: Vec<LocalProxyRule> = out.rules.iter().map(valid).collect();
+        let server: Vec<&LocalProxyRule> = rules.iter().filter(|r| r.path_prefix == "/.well-known/matrix/server").collect();
+        assert_eq!(server.len(), 2, "{rules:#?}");
+        assert_eq!(server[0].set_response_headers.len(), 2, "{rules:#?}");
+        assert_eq!(server[0].respond.as_ref().unwrap().body, r#"{"m.server": "chat.example:443"}"#);
+        assert!(server[1].set_response_headers.is_empty());
+        let proxied = rules.iter().find(|r| r.path_prefix == "/.well-known/matrix/").unwrap();
+        assert_eq!(proxied.set_response_headers.len(), 2);
+        assert!(!out.warnings.iter().any(|w| w.contains("matchers of their own")), "{:?}", out.warnings);
     }
 
     #[test]
