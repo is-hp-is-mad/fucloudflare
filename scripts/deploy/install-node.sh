@@ -6,7 +6,10 @@
 #   NODE       node name (us / eu / au)
 #   PRIMARY    name of the primary node (holds the configuration)
 #   EDGE_IPS   public addresses of this node, comma separated
-#   CACHE_MB   edge cache size
+#   CACHE_MB   edge cache size in MiB (optional; a quarter of MEMORY_HIGH,
+#              the most fucf takes under that limit anyway)
+#   MEMORY_HIGH / MEMORY_MAX  the unit's memory limits (optional; 450M / 550M
+#              on small hosts, 700M / 900M otherwise)
 #   API_TOKEN  management API token (shared by the fleet)
 #   NS_NAMES   name servers of the CDN domain, comma separated (optional)
 #   RELEASE_KEY  public key that releases are signed with (optional; with
@@ -27,7 +30,7 @@ for arg in "$@"; do
     esac
 done
 NODE=${NODE:-${FUCF_NODE_NAME:-}}
-: "${NODE:?}" "${PRIMARY:?}" "${EDGE_IPS:?}" "${CACHE_MB:?}" "${API_TOKEN:?}"
+: "${NODE:?}" "${PRIMARY:?}" "${EDGE_IPS:?}" "${API_TOKEN:?}"
 DOMAIN=${DOMAIN:-fucloudflare.com}
 PANEL_HOST=${PANEL_HOST:-dashboard.${DOMAIN}}
 CNAME_BASE=${CNAME_BASE:-cdn.${DOMAIN}}
@@ -43,15 +46,39 @@ PROXY_LISTEN=${PROXY_LISTEN:-${FUCF_PROXY_LISTEN:-}}
 PROXY_TLS_LISTEN=${PROXY_TLS_LISTEN:-${FUCF_PROXY_TLS_LISTEN:-}}
 # Where Hysteria (UDP 443) hands ordinary HTTP/3 visitors to fucf, see hy2-front.sh.
 FRONT=${FRONT:-127.0.0.1:18480}
-if [ "$ROLE" = "accelerate" ] || [ "$NODE" = "jp" ]; then
-    DEFAULT_MEM_HIGH=160M
-    DEFAULT_MEM_MAX=200M
+# Small hosts (accelerate nodes, jp, or less than about 1.5 GB of RAM) get
+# the lower limits. A busy node's working set is 300-470 MB: below that the
+# kernel throttles fucf at MemoryHigh until it stops answering.
+mem_kb=$(awk '$1 == "MemTotal:" { print $2; exit }' /proc/meminfo 2>/dev/null || true)
+if [ "$ROLE" = "accelerate" ] || [ "$NODE" = "jp" ] || [ "${mem_kb:-0}" -lt 1572864 ]; then
+    DEFAULT_MEM_HIGH=450M
+    DEFAULT_MEM_MAX=550M
 else
-    DEFAULT_MEM_HIGH=260M
-    DEFAULT_MEM_MAX=320M
+    DEFAULT_MEM_HIGH=700M
+    DEFAULT_MEM_MAX=900M
 fi
 MEMORY_HIGH=${MEMORY_HIGH:-$DEFAULT_MEM_HIGH}
 MEMORY_MAX=${MEMORY_MAX:-$DEFAULT_MEM_MAX}
+
+# MiB in a systemd size (450M, 1G, 471859200); nothing for one without a number (infinity).
+size_mib() {
+    local n=${1%[KkMmGgTt]}
+    local unit=${1#"$n"}
+    case "$n" in ''|*[!0-9]*) return 0 ;; esac
+    case "$unit" in
+        K|k) echo $(( n / 1024 )) ;;
+        M|m) echo "$n" ;;
+        G|g) echo $(( n * 1024 )) ;;
+        T|t) echo $(( n * 1024 * 1024 )) ;;
+        *) echo $(( n / 1048576 )) ;;
+    esac
+}
+# The edge cache's memory tier: fucf takes no more than a quarter of its memory limit.
+high_mib=$(size_mib "$MEMORY_HIGH")
+CACHE_MB=${CACHE_MB:-$(( ${high_mib:-512} / 4 ))}
+if [ -n "$high_mib" ] && [ "$CACHE_MB" -gt $(( high_mib / 4 )) ]; then
+    echo "note: CACHE_MB=${CACHE_MB} is more than a quarter of MemoryHigh=${MEMORY_HIGH}; fucf will use $(( high_mib / 4 )) MiB" >&2
+fi
 
 # What runs now, in case the new build does not work out.
 STATE=/var/lib/fucf/releases/state.json

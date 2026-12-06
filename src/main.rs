@@ -37,6 +37,7 @@ mod mail;
 mod mail_addresses;
 mod mcp;
 mod mcp_auth;
+mod memlimit;
 mod node;
 mod oauth;
 mod origin_ca;
@@ -61,6 +62,22 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// jemalloc on Linux: with many threads glibc's malloc keeps freed memory
+/// in its arenas, and a node's working set swings by a hundred MB and more.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// What jemalloc starts with (it reads this symbol before the first
+/// allocation; `_RJEM_MALLOC_CONF` in the environment still overrides it):
+/// a background thread purges, so memory freed while the node is idle goes
+/// back to the OS too, and freed pages are returned after about a second.
+#[cfg(target_os = "linux")]
+#[export_name = "_rjem_malloc_conf"]
+static JEMALLOC_CONF: &u8 = &JEMALLOC_OPTIONS[0];
+#[cfg(target_os = "linux")]
+const JEMALLOC_OPTIONS: &[u8] = b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0\0";
 
 /// fucloudflare: a self-hosted Cloudflare-style edge platform.
 #[derive(Parser)]
@@ -391,7 +408,9 @@ struct Args {
     #[arg(long, env = "FUCF_SPECTRUM_BIND", default_value = "0.0.0.0")]
     spectrum_bind: IpAddr,
 
-    /// Edge cache size in MiB.
+    /// Edge cache size in MiB (its memory tier). Never more than a quarter
+    /// of the process's memory limit (cgroup v2 `memory.high`, else
+    /// `memory.max`), when it has one.
     #[arg(long, env = "FUCF_CACHE_MB", default_value_t = 512)]
     cache_mb: usize,
 
@@ -745,6 +764,7 @@ async fn main() -> anyhow::Result<()> {
         None => {}
     }
 
+    tracing::info!("memory: allocator {}", memlimit::allocator());
     let role = args.role;
     let accel = role.is_accelerate();
     if !accel || args.release_key.is_some() {
@@ -844,7 +864,20 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let cache = {
-        let memory = args.cache_mb * 1024 * 1024;
+        let configured = args.cache_mb * 1024 * 1024;
+        let limit = memlimit::own_limit();
+        let memory = memlimit::cache_bytes(configured, limit);
+        match limit {
+            Some(limit) => tracing::info!(
+                "edge cache: {} MiB in memory (configured {} MiB, memory limit {} MiB)",
+                memory >> 20,
+                args.cache_mb,
+                limit >> 20
+            ),
+            None => tracing::info!("edge cache: {} MiB in memory (configured; no memory limit found)", memory >> 20),
+        }
+        // what the compressed copies of cached bodies may take goes with it
+        edge::compress::set_memo_budget(memory / 2);
         let dir = args.cache_disk_dir.clone().unwrap_or_else(|| args.data_dir.join("cache"));
         let disk = args.cache_disk_mb * 1024 * 1024;
         let disk_dir = dir.clone();
@@ -1357,6 +1390,7 @@ async fn main() -> anyhow::Result<()> {
         s.register_provider(kv_store.clone());
         s.register_provider(d1_store.clone());
         if !accel {
+            s.keep_cursors_in(args.data_dir.join("sync-cursors.json"));
             s.register_provider(reports.clone());
             let _ = s.reports.set(reports.clone());
             let _ = s.releases.set(releases.clone());

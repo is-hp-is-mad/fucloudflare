@@ -106,10 +106,13 @@ mod memo {
     use super::Encoding;
     use bytes::Bytes;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    /// What the memo may hold, bodies and their compressed forms together.
-    const BUDGET: usize = 64 << 20;
+    /// What the memo may hold, bodies and their compressed forms together
+    /// (see [`super::set_memo_budget`]).
+    pub(super) static BUDGET: AtomicUsize = AtomicUsize::new(MAX_BUDGET);
+    pub(super) const MAX_BUDGET: usize = 64 << 20;
 
     #[derive(Default)]
     struct Memo {
@@ -140,7 +143,8 @@ mod memo {
 
     pub(super) fn put(body: &Bytes, encoding: Encoding, packed: Bytes) {
         let size = body.len() + packed.len();
-        if body.is_empty() || size > BUDGET / 8 {
+        let budget = BUDGET.load(Ordering::Relaxed);
+        if body.is_empty() || size > budget / 8 {
             return;
         }
         let mut m = memo().lock().unwrap();
@@ -150,12 +154,12 @@ mod memo {
             m.bytes -= s.len() + p.len();
         }
         m.bytes += size;
-        if m.bytes > BUDGET {
+        if m.bytes > budget {
             // the least recently used go, down to nine tenths
             let mut all: Vec<_> = m.map.iter().map(|(k, (s, p, used))| (*used, *k, s.len() + p.len())).collect();
             all.sort_unstable_by_key(|(used, _, _)| *used);
             for (_, k, sz) in all {
-                if m.bytes <= BUDGET / 10 * 9 {
+                if m.bytes <= budget / 10 * 9 {
                     break;
                 }
                 m.map.remove(&k);
@@ -168,6 +172,13 @@ mod memo {
     pub(super) fn holds(body: &Bytes, encoding: Encoding) -> bool {
         memo().lock().unwrap().map.contains_key(&key(body, encoding))
     }
+}
+
+/// What the memo of compressed copies may hold: at most 64 MiB, less on a
+/// node whose cache is small (see crate::memlimit). The memo shrinks to it
+/// as it is next filled.
+pub fn set_memo_budget(bytes: usize) {
+    memo::BUDGET.store(bytes.clamp(4 << 20, memo::MAX_BUDGET), std::sync::atomic::Ordering::Relaxed);
 }
 
 fn compressible(resp: &Response<Body>) -> bool {

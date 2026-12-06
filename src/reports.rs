@@ -247,7 +247,7 @@ impl SyncProvider for Reports {
     }
 
     fn merge_delta(&self, delta: &DomainDelta, _: &HlcClock) -> Result<bool, String> {
-        let reports: Vec<Report> = serde_json::from_value(delta.payload["reports"].clone()).map_err(|e| e.to_string())?;
+        let reports = Vec::<Report>::deserialize(&delta.payload["reports"]).map_err(|e| e.to_string())?;
         Ok(reports.into_iter().fold(false, |any, report| self.take(report, false) | any))
     }
 }

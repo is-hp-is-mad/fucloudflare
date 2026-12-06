@@ -8,6 +8,7 @@
 
 pub mod acme_lease;
 pub mod clock;
+mod cursors;
 pub mod storage;
 
 pub use acme_lease::AcmeLease;
@@ -21,9 +22,11 @@ use crate::release::Updater;
 use crate::store::Store;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::value::RawValue;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -101,7 +104,100 @@ struct PeerCursor {
     last_pushed_config_rev: u64,
     last_pushed_accounts_rev: u64,
     last_pushed_domain_revs: HashMap<String, u64>,
+    /// Per domain (`config`, `accounts`, the providers'): the local epoch
+    /// and revision once what was pulled was merged, and the local epoch
+    /// of what was pushed; what the cursors on disk are checked against
+    /// (see crate::sync::cursors).
+    pulled_into: HashMap<String, (String, u64)>,
+    pushed_epoch: HashMap<String, String>,
     failing: bool,
+    /// Pushes that failed in a row, and until when the next one waits (see
+    /// [`push_pause`]); a pull that gets through ends the wait.
+    push_failures: u32,
+    push_after: Option<std::time::Instant>,
+}
+
+/// How long pushes to a peer wait after `failures` failed in a row: 3 s,
+/// doubling up to a minute. A peer that does not answer is not handed the
+/// same delta (exported, written and sent anew each time) every few seconds.
+fn push_pause(failures: u32) -> Duration {
+    PULL_EVERY.saturating_mul(1 << failures.saturating_sub(1).min(5)).min(Duration::from_secs(60))
+}
+
+/// How often a peer is pulled from while it has news, and at most how long
+/// the pulls are spaced out to while it has none (a change is pushed by the
+/// peer that makes it as it is made; the pull only makes sure of it).
+const PULL_EVERY: Duration = Duration::from_secs(3);
+const PULL_IDLE_MAX: Duration = Duration::from_secs(15);
+
+/// The pause before the next pull: back to [`PULL_EVERY`] after a pull that
+/// brought news, else a little longer each time, up to [`PULL_IDLE_MAX`].
+fn next_pull_pause(pause: Duration, busy: bool) -> Duration {
+    if busy {
+        PULL_EVERY
+    } else {
+        (pause + PULL_EVERY).min(PULL_IDLE_MAX)
+    }
+}
+
+/// The answer to a pull (`GET /replication/sync`), read as it comes: the
+/// deltas straight into their own type, the providers' domains each on
+/// its own (one this build cannot read is passed over, the others are still
+/// taken). Whatever else a peer sends is ignored.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PullReply<'a> {
+    node: Option<String>,
+    role: Option<String>,
+    version: Option<String>,
+    build: Option<String>,
+    hlc: Option<WireHlc>,
+    config: Option<DomainDelta>,
+    accounts: Option<DomainDelta>,
+    #[serde(borrow)]
+    domains: Option<Vec<&'a RawValue>>,
+    release: Value,
+    commands: Option<Vec<Value>>,
+}
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    #[serde(default = "Option::default")]
+    result: Option<T>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct WireHlc {
+    ms: u64,
+    seq: u64,
+}
+
+/// What a push (`POST /replication/sync`) sends, written as it is sent
+/// (the deltas are not copied into a `Value` first); the fields a push
+/// does not carry are left out, as before.
+#[derive(Serialize)]
+struct PushBody<'a> {
+    node: String,
+    role: &'a str,
+    version: String,
+    build: &'a str,
+    hlc: WireHlc,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<&'a DomainDelta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounts: Option<&'a DomainDelta>,
+    #[serde(skip_serializing_if = "<[DomainDelta]>::is_empty")]
+    domains: &'a [DomainDelta],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    telemetry: Option<&'a crate::reports::Report>,
+}
+
+/// A report of this node's that reached no peer: its traffic and security
+/// events, sent again with the next one (in their own types, and no more of
+/// them than the outboxes they came from keep).
+struct Unsent {
+    stats: HashMap<String, crate::edge::stats::Series>,
+    events: Vec<crate::edge::waf::Event>,
 }
 
 /// Coordinates periodic anti-entropy pull/push sync, immediate push-notify on
@@ -141,7 +237,11 @@ pub struct PeerSync {
     push_notify: Arc<Notify>,
     boot_id: String,
     report_seq: std::sync::atomic::AtomicU64,
-    pending_telemetry: Mutex<Option<(Value, Value)>>,
+    pending_telemetry: Mutex<Option<Unsent>>,
+    /// Where the cursors are kept (see crate::sync::cursors); none on an
+    /// accelerate node, which keeps nothing and so pulls everything anew.
+    cursor_file: std::sync::OnceLock<PathBuf>,
+    cursors_dirty: AtomicBool,
     last_told_usage: Mutex<Option<crate::limits::Usage>>,
     last_report_at: Mutex<std::time::Instant>,
 }
@@ -189,6 +289,8 @@ impl PeerSync {
             boot_id: uuid::Uuid::new_v4().simple().to_string(),
             report_seq: std::sync::atomic::AtomicU64::new(0),
             pending_telemetry: Mutex::new(None),
+            cursor_file: Default::default(),
+            cursors_dirty: AtomicBool::new(false),
             last_told_usage: Mutex::new(None),
             last_report_at: Mutex::new(std::time::Instant::now() - Duration::from_secs(60)),
         })
@@ -196,6 +298,112 @@ impl PeerSync {
 
     pub fn register_provider(&self, provider: Arc<dyn SyncProvider>) {
         self.providers.write().unwrap().push(provider);
+    }
+
+    /// Keep the cursors in `path` (see crate::sync::cursors): those found
+    /// there are taken up by [`PeerSync::run`], where they still hold.
+    pub fn keep_cursors_in(&self, path: PathBuf) {
+        let _ = self.cursor_file.set(path);
+    }
+
+    /// A peer as the cursors on disk know it.
+    fn peer_key(target: &crate::edge::upstream::Target) -> String {
+        format!("{}:{}", target.host, target.port)
+    }
+
+    /// Where a local domain stands (its epoch and revision).
+    fn local_state(&self, domain: &str) -> Option<(String, u64)> {
+        match domain {
+            "config" => Some((self.store.epoch(), self.store.current_rev())),
+            "accounts" => Some((self.accounts.epoch(), self.accounts.current_rev())),
+            _ => self.providers.read().unwrap().iter().find(|p| p.domain() == domain).map(|p| (p.epoch(), p.current_rev())),
+        }
+    }
+
+    /// Take up the cursors kept on disk, those that still hold.
+    async fn load_cursors(&self) {
+        let Some(path) = self.cursor_file.get().cloned() else { return };
+        let mut saved = tokio::task::spawn_blocking(move || cursors::load(&path)).await.unwrap_or_default();
+        let mut list = self.cursors.lock().await;
+        let mut taken = 0;
+        for (idx, target) in self.peers.iter().enumerate() {
+            let Some(state) = saved.peers.remove(&Self::peer_key(target)) else { continue };
+            let state = cursors::still_valid(state, |d| self.local_state(d));
+            let c = &mut list[idx];
+            for (domain, p) in state.pulled {
+                match domain.as_str() {
+                    "config" => (c.remote_config_epoch, c.remote_config_rev) = (p.epoch, p.rev),
+                    "accounts" => (c.remote_accounts_epoch, c.remote_accounts_rev) = (p.epoch, p.rev),
+                    _ => {
+                        c.remote_domain_cursors.insert(domain.clone(), (p.epoch, p.rev));
+                    }
+                }
+                c.pulled_into.insert(domain, (p.local_epoch, p.local_rev));
+                taken += 1;
+            }
+            for (domain, p) in state.pushed {
+                match domain.as_str() {
+                    "config" => c.last_pushed_config_rev = p.rev,
+                    "accounts" => c.last_pushed_accounts_rev = p.rev,
+                    _ => {
+                        c.last_pushed_domain_revs.insert(domain.clone(), p.rev);
+                    }
+                }
+                c.pushed_epoch.insert(domain, p.local_epoch);
+                taken += 1;
+            }
+        }
+        if taken > 0 {
+            tracing::info!("sync: taking up from {taken} cursors kept before the restart");
+        }
+    }
+
+    /// The cursors as they are kept on disk.
+    async fn cursors_to_keep(&self) -> cursors::Saved {
+        let list = self.cursors.lock().await;
+        let mut saved = cursors::Saved::default();
+        for (target, c) in self.peers.iter().zip(list.iter()) {
+            let mut state = cursors::PeerState::default();
+            let remote = [("config", &c.remote_config_epoch, c.remote_config_rev), ("accounts", &c.remote_accounts_epoch, c.remote_accounts_rev)];
+            let domains = c.remote_domain_cursors.iter().map(|(d, (e, r))| (d.as_str(), e, *r));
+            for (domain, epoch, rev) in remote.into_iter().chain(domains) {
+                let Some((local_epoch, local_rev)) = c.pulled_into.get(domain).cloned() else { continue };
+                if !epoch.is_empty() {
+                    state.pulled.insert(domain.to_string(), cursors::Pulled { epoch: epoch.clone(), rev, local_epoch, local_rev });
+                }
+            }
+            let pushed = [("config", c.last_pushed_config_rev), ("accounts", c.last_pushed_accounts_rev)];
+            let domains = c.last_pushed_domain_revs.iter().map(|(d, r)| (d.as_str(), *r));
+            for (domain, rev) in pushed.into_iter().chain(domains) {
+                let Some(local_epoch) = c.pushed_epoch.get(domain).cloned() else { continue };
+                if rev > 0 {
+                    state.pushed.insert(domain.to_string(), cursors::Pushed { local_epoch, rev });
+                }
+            }
+            if !state.pulled.is_empty() || !state.pushed.is_empty() {
+                saved.peers.insert(Self::peer_key(target), state);
+            }
+        }
+        saved
+    }
+
+    /// Write the cursors when they moved, at most every few seconds.
+    async fn keep_cursors(self: Arc<Self>) {
+        let Some(path) = self.cursor_file.get().cloned() else { return };
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if !self.cursors_dirty.swap(false, Ordering::Relaxed) {
+                continue;
+            }
+            let saved = self.cursors_to_keep().await;
+            let path = path.clone();
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || cursors::save(&path, &saved)).await {
+                tracing::debug!("sync: cannot keep the cursors: {e}");
+                self.cursors_dirty.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn node(&self) -> String {
@@ -212,6 +420,7 @@ impl PeerSync {
         if self.peers.is_empty() || self.role.is_accelerate() {
             return;
         }
+        // (to every peer, those that failed lately included: it is bounded, and must not wait)
         let _ = tokio::time::timeout(timeout, self.push_all(false)).await;
     }
 
@@ -317,8 +526,9 @@ impl PeerSync {
         out
     }
 
-    /// Pull deltas from peer `idx`. Returns `true` if a new state was adopted.
-    async fn pull_peer(&self, idx: usize) -> Result<bool, String> {
+    /// Pull deltas from peer `idx`. Returns whether a new state was adopted,
+    /// and whether the peer had anything new at all (see [`PeerSync::pull_loop`]).
+    async fn pull_peer(&self, idx: usize) -> Result<(bool, bool), String> {
         let target = &self.peers[idx];
         let (since_cfg, ep_cfg, since_acc, ep_acc, domain_cursors) = {
             let cursors = self.cursors.lock().await;
@@ -363,24 +573,30 @@ impl PeerSync {
             path += &format!("&domains={}", utf8_percent_encode(&encoded, NON_ALPHANUMERIC));
         }
 
-        let mut res = self.call_peer(target, hyper::Method::GET, &path, None).await?;
+        let bytes = self.exchange(target, hyper::Method::GET, &path, None, Duration::from_secs(30)).await?;
+        let reply: Envelope<PullReply<'_>> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let res = reply.result.unwrap_or_default();
         self.polled.store(true, Ordering::Relaxed);
 
-        if let (Some(ms), Some(seq)) = (res["hlc"]["ms"].as_u64(), res["hlc"]["seq"].as_u64()) {
-            self.clock.observe(ms, seq);
+        if let Some(hlc) = res.hlc {
+            self.clock.observe(hlc.ms, hlc.seq);
         }
 
-        if let Some(peer_node) = res["node"].as_str().filter(|s| !s.is_empty()) {
-            let peer_ver = res["version"].as_str().unwrap_or_default();
-            let peer_build = res["build"].as_str().unwrap_or_default();
+        if let Some(peer_node) = res.node.as_deref().filter(|s| !s.is_empty()) {
+            let peer_ver = res.version.as_deref().unwrap_or_default();
+            let peer_build = res.build.as_deref().unwrap_or_default();
             self.fleet.seen(peer_node, peer_ver, peer_build);
-            if let Some(role_str) = res["role"].as_str() {
+            if let Some(role_str) = res.role.as_deref() {
                 self.fleet.set_role(peer_node, role_str);
             }
         }
 
+        let commands = res.commands.unwrap_or_default();
+        // anything but the reports (handed out on request, never urgent) is news
+        let mut busy = !commands.is_empty() || res.config.is_some() || res.accounts.is_some();
+
         // Execute commands queued for this node.
-        for action in res["commands"].as_array().into_iter().flatten().filter_map(|a| a.as_str()) {
+        for action in commands.iter().filter_map(|a| a.as_str()) {
             match self.info.run(action).await {
                 Ok(said) => tracing::info!("asked from panel: {action}: {said}"),
                 Err(e) => tracing::warn!("asked from panel: {e}"),
@@ -389,19 +605,21 @@ impl PeerSync {
 
         let mut adopted = false;
 
-        if !res["config"].is_null() {
-            let delta: DomainDelta = serde_json::from_value(res["config"].take()).map_err(|e| format!("bad config delta: {e}"))?;
+        if let Some(delta) = res.config {
             let new_ep = delta.epoch.clone();
             let new_rev = delta.to_rev;
             let changed = self.store.merge_delta_async(&delta).await.map_err(|e| format!("{e:?}"))?;
+            drop(delta);
             adopted |= changed;
+            let local = (self.store.epoch(), self.store.current_rev());
             let mut cursors = self.cursors.lock().await;
             cursors[idx].remote_config_epoch = new_ep;
             cursors[idx].remote_config_rev = new_rev;
+            cursors[idx].pulled_into.insert("config".into(), local);
+            self.cursors_dirty.store(true, Ordering::Relaxed);
         }
 
-        if !res["accounts"].is_null() {
-            let delta: DomainDelta = serde_json::from_value(res["accounts"].take()).map_err(|e| format!("bad accounts delta: {e}"))?;
+        if let Some(delta) = res.accounts {
             let new_ep = delta.epoch.clone();
             let new_rev = delta.to_rev;
             let acc = self.accounts.clone();
@@ -410,47 +628,78 @@ impl PeerSync {
                 .await
                 .map_err(|e| e.to_string())??;
             adopted |= changed;
+            let local = (self.accounts.epoch(), self.accounts.current_rev());
             let mut cursors = self.cursors.lock().await;
             cursors[idx].remote_accounts_epoch = new_ep;
             cursors[idx].remote_accounts_rev = new_rev;
+            cursors[idx].pulled_into.insert("accounts".into(), local);
+            self.cursors_dirty.store(true, Ordering::Relaxed);
         }
 
-        if let Some(domains_arr) = res["domains"].as_array() {
+        if let Some(domains) = res.domains {
             let providers = self.providers.read().unwrap().clone();
-            for dv in domains_arr {
-                if let Ok(delta) = serde_json::from_value::<DomainDelta>(dv.clone()) {
-                    if let Some(p) = providers.iter().find(|p| p.domain() == delta.domain).cloned() {
-                        let dname = delta.domain.clone();
-                        let ep = delta.epoch.clone();
-                        let to_rev = delta.to_rev;
-                        let clk = self.clock.clone();
-                        let changed = tokio::task::spawn_blocking(move || p.merge_delta(&delta, &clk))
-                            .await
-                            .map_err(|e| e.to_string())??;
-                        if changed {
-                            adopted = true;
-                        }
-                        self.cursors.lock().await[idx].remote_domain_cursors.insert(dname, (ep, to_rev));
-                    }
+            for raw in domains {
+                // one at a time: each is read only now, and let go once merged
+                let Ok(delta) = serde_json::from_str::<DomainDelta>(raw.get()) else { continue };
+                let Some(p) = providers.iter().find(|p| p.domain() == delta.domain).cloned() else { continue };
+                busy |= !p.passive();
+                let dname = delta.domain.clone();
+                let ep = delta.epoch.clone();
+                let to_rev = delta.to_rev;
+                let clk = self.clock.clone();
+                let merging = p.clone();
+                let changed = tokio::task::spawn_blocking(move || merging.merge_delta(&delta, &clk))
+                    .await
+                    .map_err(|e| e.to_string())??;
+                if changed {
+                    adopted = true;
+                }
+                let local = (p.epoch(), p.current_rev());
+                let mut cursors = self.cursors.lock().await;
+                cursors[idx].pulled_into.insert(dname.clone(), local);
+                cursors[idx].remote_domain_cursors.insert(dname, (ep, to_rev));
+                self.cursors_dirty.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let release = res.release;
+        if !release.is_null() {
+            // a roll-out under way is news: the node's turn may come
+            busy |= release["go"] == true || release["revert"] == true || !release["grant"].is_null();
+            if self.from_coordinator(&release) {
+                // another peer's pull may be taking it already: that one does it, this one looks again next time
+                if let Ok(_one) = self.releasing.try_lock() {
+                    self.follow_release(target, &release).await;
                 }
             }
         }
 
-        let release = res["release"].take();
-        if !release.is_null() && self.from_coordinator(&release) {
-            // another peer's pull may be taking it already: that one does it, this one looks again next time
-            if let Ok(_one) = self.releasing.try_lock() {
-                self.follow_release(target, &release).await;
-            }
-        }
-
-        Ok(adopted)
+        Ok((adopted, busy))
     }
 
     /// Push local deltas (and telemetry if due) to peer `idx`.
-    async fn push_peer(&self, idx: usize, telemetry: Option<&Value>) -> Result<(), String> {
-        let target = &self.peers[idx];
+    async fn push_peer(&self, idx: usize, telemetry: Option<&crate::reports::Report>, patient: bool) -> Result<(), String> {
         let _one = self.pushing[idx].lock().await;
+        if patient && self.cursors.lock().await[idx].push_after.is_some_and(|at| std::time::Instant::now() < at) {
+            return Err("waiting after failed pushes".into());
+        }
+        let pushed = self.push_peer_now(idx, telemetry).await;
+        let mut cursors = self.cursors.lock().await;
+        let c = &mut cursors[idx];
+        match &pushed {
+            Ok(false) => {}
+            Ok(true) => (c.push_failures, c.push_after) = (0, None),
+            Err(_) => {
+                c.push_failures = c.push_failures.saturating_add(1);
+                c.push_after = Some(std::time::Instant::now() + push_pause(c.push_failures));
+            }
+        }
+        pushed.map(drop)
+    }
+
+    /// Push what there is to push to peer `idx`: true when something was sent.
+    async fn push_peer_now(&self, idx: usize, telemetry: Option<&crate::reports::Report>) -> Result<bool, String> {
+        let target = &self.peers[idx];
         let (last_cfg, last_acc, last_doms) = {
             let cursors = self.cursors.lock().await;
             let c = &cursors[idx];
@@ -497,31 +746,28 @@ impl PeerSync {
         }
 
         if cfg_delta.is_none() && acc_delta.is_none() && dom_deltas.is_empty() && telemetry.is_none() {
-            return Ok(());
+            return Ok(false);
         }
 
         let (ms, seq) = self.clock.current();
-        let mut body = json!({
-            "node": self.node(),
-            "role": self.role.as_str(),
-            "version": self.store.version(),
-            "build": env!("CARGO_PKG_VERSION"),
-            "hlc": { "ms": ms, "seq": seq },
-        });
-        if let Some(d) = cfg_delta {
-            body["config"] = serde_json::to_value(d).unwrap_or(Value::Null);
-        }
-        if let Some(d) = acc_delta {
-            body["accounts"] = serde_json::to_value(d).unwrap_or(Value::Null);
-        }
-        if !dom_deltas.is_empty() {
-            body["domains"] = serde_json::to_value(dom_deltas).unwrap_or(Value::Null);
-        }
-        if let Some(t) = telemetry {
-            body["telemetry"] = t.clone();
-        }
-
+        // the local epochs the deltas were taken in (see crate::sync::cursors)
+        let mut epochs: Vec<(String, String)> = Vec::new();
+        epochs.extend(cfg_delta.as_ref().map(|d| ("config".to_string(), d.epoch.clone())));
+        epochs.extend(acc_delta.as_ref().map(|d| ("accounts".to_string(), d.epoch.clone())));
+        epochs.extend(dom_deltas.iter().map(|d| (d.domain.clone(), d.epoch.clone())));
+        let body = PushBody {
+            node: self.node(),
+            role: self.role.as_str(),
+            version: self.store.version(),
+            build: env!("CARGO_PKG_VERSION"),
+            hlc: WireHlc { ms, seq },
+            config: cfg_delta.as_ref(),
+            accounts: acc_delta.as_ref(),
+            domains: &dom_deltas,
+            telemetry,
+        };
         let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+        drop((cfg_delta, acc_delta, dom_deltas));
         let res = self.call_peer(target, hyper::Method::POST, "/replication/sync", Some(bytes)).await?;
         if let Some(peer_node) = res["node"].as_str().filter(|s| !s.is_empty()) {
             let peer_ver = res["version"].as_str().unwrap_or_default();
@@ -536,54 +782,58 @@ impl PeerSync {
         cursors[idx].last_pushed_config_rev = new_cfg_rev;
         cursors[idx].last_pushed_accounts_rev = new_acc_rev;
         cursors[idx].last_pushed_domain_revs = new_dom_revs;
-        Ok(())
+        if !epochs.is_empty() {
+            cursors[idx].pushed_epoch.extend(epochs);
+            self.cursors_dirty.store(true, Ordering::Relaxed);
+        }
+        Ok(true)
     }
 
-    async fn build_telemetry_if_due(&self, force: bool) -> Option<(Value, Option<(Value, Value)>, crate::limits::Usage)> {
+    /// This node's report, when one is due, and the usage it tells of.
+    async fn build_telemetry_if_due(&self, force: bool) -> Option<(crate::reports::Report, crate::limits::Usage)> {
         let elapsed = self.last_report_at.lock().await.elapsed();
         if !force && elapsed < Duration::from_secs(15) {
             return None;
         }
         let seq = self.report_seq.load(Ordering::Relaxed);
+        // what the last report that reached no peer carried goes first, as it was (it has
+        // that report's number: a peer that took it after all does not count it twice);
+        // what came since waits in the outboxes, which keep no more than their retention
         let pending = self.pending_telemetry.lock().await.take();
-        let (stats, events) = match pending {
-            Some(p) => p,
-            None => (
-                serde_json::to_value(self.edge.stats.take_outbox()).unwrap_or_default(),
-                serde_json::to_value(self.edge.waf.take_outbox()).unwrap_or_default(),
-            ),
+        let Unsent { mut stats, events } = match pending {
+            Some(p) => {
+                self.edge.stats.prune_outbox();
+                p
+            }
+            None => Unsent { stats: self.edge.stats.take_outbox(), events: self.edge.waf.take_outbox() },
         };
+        crate::edge::stats::prune_series(&mut stats);
         let usage = self.edge.limits.usage();
-        let nothing_new =
-            stats.as_object().is_none_or(|o| o.is_empty()) && events.as_array().is_none_or(|a| a.is_empty());
+        let nothing_new = stats.is_empty() && events.is_empty();
         let same_usage = self.last_told_usage.lock().await.as_ref() == Some(&usage);
         if !force && seq > 0 && nothing_new && same_usage && elapsed < Duration::from_secs(60) {
             return None;
         }
         let status = self.info.status_async().await;
-        let payload = json!({
-            "boot": self.boot_id,
-            "seq": seq,
-            "at": crate::edge::stats::now_secs(),
-            "stats": &stats,
-            "events": &events,
-            "usage": &usage,
-            "status": status,
-            "rtt": self.edge.rtt.take_changed(),
-            "blocks": self.edge.waf.take_blocks(),
-            "rate": self.edge.waf.rate_report(),
-            "scripts": self.edge.page_shield.take_outbox(),
-            "web_analytics": self.edge.web_analytics.take_outbox(),
-        });
-        Some((payload, Some((stats, events)), usage))
-    }
-
-    /// This node's report as the peers keep it.
-    fn report(&self, payload: &Value) -> crate::reports::Report {
-        let mut report: crate::reports::Report = serde_json::from_value(payload.clone()).unwrap_or_default();
-        (report.node, report.role) = (self.node(), self.role.as_str().to_string());
-        (report.version, report.build) = (self.store.version(), env!("CARGO_PKG_VERSION").to_string());
-        report
+        let report = crate::reports::Report {
+            node: self.node(),
+            role: self.role.as_str().to_string(),
+            version: self.store.version(),
+            build: env!("CARGO_PKG_VERSION").to_string(),
+            boot: self.boot_id.clone(),
+            seq,
+            at: crate::edge::stats::now_secs(),
+            stats,
+            events,
+            usage: Some(usage.clone()),
+            status,
+            rtt: self.edge.rtt.take_changed(),
+            blocks: self.edge.waf.take_blocks(),
+            rate: self.edge.waf.rate_report(),
+            scripts: self.edge.page_shield.take_outbox(),
+            web_analytics: self.edge.web_analytics.take_outbox(),
+        };
+        Some((report, usage))
     }
 
     async fn push_all(&self, include_telemetry: bool) {
@@ -592,29 +842,29 @@ impl PeerSync {
         } else {
             None
         };
-        let tele_val = tele.as_ref().map(|(v, _, _)| v);
+        let report = tele.as_ref().map(|(r, _)| r);
         let mut futs = Vec::with_capacity(self.peers.len());
         for idx in 0..self.peers.len() {
-            futs.push(self.push_peer(idx, tele_val));
+            futs.push(self.push_peer(idx, report, include_telemetry));
         }
         let results = futures_join_all(futs).await;
         // a peer keeps its report for the others to fetch (see crate::reports): told, once it is kept
-        let kept = match (self.reports.get(), &tele) {
-            (Some(reports), Some((payload, _, _))) => reports.own(self.report(payload)),
+        let kept = match (self.reports.get(), report) {
+            (Some(reports), Some(report)) => reports.own(report.clone()),
             _ => false,
         };
         let any_ok = kept || results.iter().any(Result::is_ok);
-        if let Some((mut payload, raw, usage)) = tele {
+        if let Some((report, usage)) = tele {
             if any_ok {
                 self.report_seq.fetch_add(1, Ordering::Relaxed);
                 *self.last_told_usage.lock().await = Some(usage);
                 *self.last_report_at.lock().await = std::time::Instant::now();
             } else {
-                *self.pending_telemetry.lock().await = raw;
+                *self.pending_telemetry.lock().await = Some(Unsent { stats: report.stats, events: report.events });
                 // the scripts it told go with the next report (crate::edge::pageshield)
-                self.edge.page_shield.restore_outbox(serde_json::from_value(payload["scripts"].take()).unwrap_or_default());
+                self.edge.page_shield.restore_outbox(report.scripts);
                 // and the page views it counted (crate::edge::webanalytics)
-                self.edge.web_analytics.restore_outbox(serde_json::from_value(payload["web_analytics"].take()).unwrap_or_default());
+                self.edge.web_analytics.restore_outbox(report.web_analytics);
             }
         }
     }
@@ -699,6 +949,7 @@ impl PeerSync {
         if self.peers.is_empty() {
             return;
         }
+        self.load_cursors().await;
         // Wake push whenever local Store or Accounts mutate (only in peer role).
         if !self.role.is_accelerate() {
             let mut store_rx = self.store.subscribe();
@@ -733,7 +984,7 @@ impl PeerSync {
             tokio::spawn(async move {
                 loop {
                     this.push_to[idx].notified().await;
-                    if let Err(e) = this.push_peer(idx, None).await {
+                    if let Err(e) = this.push_peer(idx, None, true).await {
                         tracing::debug!("sync push to {} failed: {e}", this.peers[idx].host);
                     }
                 }
@@ -746,6 +997,8 @@ impl PeerSync {
             let this = self.clone();
             tokio::spawn(async move { this.pull_loop(idx).await });
         }
+        // Where each peer's sync stands, kept for after a restart.
+        tokio::spawn(self.clone().keep_cursors());
         // Reports (and what a push missed) on a steady beat.
         let mut interval = tokio::time::interval(Duration::from_secs(3));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -755,20 +1008,25 @@ impl PeerSync {
         }
     }
 
-    /// Pull from peer `idx` every 3 s, and once more right after a pull that brought
-    /// something (a burst of changes is often still arriving).
+    /// Pull from peer `idx` every 3 s while it has news, and once more right after a
+    /// pull that brought something (a burst of changes is often still arriving); a
+    /// little less often each time it has none or does not answer, down to every 15 s.
     async fn pull_loop(&self, idx: usize) {
-        let mut interval = tokio::time::interval(Duration::from_secs(3));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pause = PULL_EVERY;
         let mut just_adopted = false;
+        let mut first = true;
         loop {
-            if !just_adopted {
-                interval.tick().await;
+            if !just_adopted && !first {
+                tokio::time::sleep(pause).await;
             }
-            let adopted = match self.pull_peer(idx).await {
-                Ok(adopted) => {
-                    self.cursors.lock().await[idx].failing = false;
-                    adopted
+            first = false;
+            let (adopted, busy) = match self.pull_peer(idx).await {
+                Ok(pulled) => {
+                    let mut cursors = self.cursors.lock().await;
+                    cursors[idx].failing = false;
+                    // it answers again: what waits for it is pushed at the next chance
+                    cursors[idx].push_after = None;
+                    pulled
                 }
                 Err(e) => {
                     let mut cursors = self.cursors.lock().await;
@@ -776,9 +1034,10 @@ impl PeerSync {
                         tracing::warn!("sync pull from {} failing: {e}", self.peers[idx].host);
                         cursors[idx].failing = true;
                     }
-                    false
+                    (false, false)
                 }
             };
+            pause = next_pull_pause(pause, busy || adopted);
             just_adopted = adopted && !just_adopted;
             if just_adopted {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -813,4 +1072,97 @@ async fn futures_join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output
     })
     .await;
     out.into_iter().map(|o| o.expect("all futures completed")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pulls_space_out_while_a_peer_has_no_news() {
+        let mut pause = PULL_EVERY;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            pause = next_pull_pause(pause, false);
+            seen.push(pause.as_secs());
+        }
+        assert_eq!(seen, [6, 9, 12, 15, 15, 15]);
+        assert_eq!(next_pull_pause(pause, true), PULL_EVERY);
+    }
+
+    #[test]
+    fn pushes_to_a_peer_that_fails_wait_longer_each_time() {
+        let waits: Vec<u64> = (1..=8).map(|n| push_pause(n).as_secs()).collect();
+        assert_eq!(waits, [3, 6, 12, 24, 48, 60, 60, 60]);
+    }
+
+    fn delta(domain: &str, rev: u64) -> DomainDelta {
+        DomainDelta { domain: domain.into(), epoch: "e1".into(), from_rev: 0, to_rev: rev, full_resync: false, payload: json!({ "items": [1, 2, 3] }) }
+    }
+
+    #[test]
+    fn a_pull_is_read_as_older_builds_answer_it() {
+        // what crate::api::replication_sync answers, in its envelope
+        let answer = json!({
+            "success": true, "errors": [], "messages": [],
+            "result": {
+                "node": "eu", "role": "peer", "version": "v9", "build": "0.1.0",
+                "hlc": { "ms": 1700000000000u64, "seq": 4 },
+                "config": delta("config", 12), "accounts": null,
+                // a domain this build cannot read is passed over, not the whole answer
+                "domains": [delta("kv", 3), { "domain": "future", "shape": "unknown" }, delta("reports", 9)],
+                "release": null, "commands": ["restart"],
+                "something_newer": { "a": 1 },
+            }
+        });
+        let bytes = serde_json::to_vec(&answer).unwrap();
+        let reply: Envelope<PullReply<'_>> = serde_json::from_slice(&bytes).unwrap();
+        let res = reply.result.unwrap();
+        assert_eq!((res.node.as_deref(), res.role.as_deref(), res.version.as_deref()), (Some("eu"), Some("peer"), Some("v9")));
+        assert_eq!(res.hlc.map(|h| (h.ms, h.seq)), Some((1700000000000, 4)));
+        assert_eq!(res.config.unwrap().to_rev, 12);
+        assert!(res.accounts.is_none() && res.release.is_null());
+        assert_eq!(res.commands.unwrap(), [json!("restart")]);
+        let read: Vec<Option<String>> =
+            res.domains.unwrap().iter().map(|raw| serde_json::from_str::<DomainDelta>(raw.get()).ok().map(|d| d.domain)).collect();
+        assert_eq!(read, [Some("kv".to_string()), None, Some("reports".to_string())]);
+        // an answer with nothing in it, or no result at all
+        let empty: Envelope<PullReply<'_>> = serde_json::from_slice(br#"{"success":true,"result":{"node":"eu","config":null,"domains":[]}}"#).unwrap();
+        let empty = empty.result.unwrap();
+        assert!(empty.config.is_none() && empty.domains.unwrap().is_empty() && empty.commands.is_none());
+        let none: Envelope<PullReply<'_>> = serde_json::from_slice(br#"{"success":true,"result":null}"#).unwrap();
+        assert!(none.result.is_none());
+    }
+
+    #[test]
+    fn a_push_is_sent_as_before() {
+        let (cfg, kv) = (delta("config", 5), [delta("kv", 2)]);
+        let report = crate::reports::Report { node: "us".into(), boot: "b1".into(), seq: 3, at: 99, ..Default::default() };
+        let body = PushBody {
+            node: "us".into(),
+            role: "peer",
+            version: "v1".into(),
+            build: "0.1.0",
+            hlc: WireHlc { ms: 10, seq: 1 },
+            config: Some(&cfg),
+            accounts: None,
+            domains: &kv,
+            telemetry: Some(&report),
+        };
+        let sent: Value = serde_json::from_slice(&serde_json::to_vec(&body).unwrap()).unwrap();
+        // what the body was built as before (a `json!` with the fields a push carries)
+        let mut before = json!({ "node": "us", "role": "peer", "version": "v1", "build": "0.1.0", "hlc": { "ms": 10, "seq": 1 } });
+        before["config"] = serde_json::to_value(&cfg).unwrap();
+        before["domains"] = serde_json::to_value(&kv).unwrap();
+        before["telemetry"] = serde_json::to_value(&report).unwrap();
+        assert_eq!(sent, before);
+        // nothing to send of a kind: left out, as before (an older build takes no `domains: null`)
+        let bare = PushBody { config: None, domains: &[], telemetry: None, ..body };
+        let sent: Value = serde_json::from_slice(&serde_json::to_vec(&bare).unwrap()).unwrap();
+        assert_eq!(sent.as_object().unwrap().keys().collect::<Vec<_>>(), ["build", "hlc", "node", "role", "version"]);
+        // and the report reads as the telemetry older builds take (crate::api's TelemetryPush has the same fields)
+        let back: crate::reports::Report = serde_json::from_value(before["telemetry"].clone()).unwrap();
+        assert_eq!((back.boot.as_str(), back.seq, back.at), ("b1", 3, 99));
+    }
 }

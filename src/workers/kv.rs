@@ -943,7 +943,7 @@ impl SyncProvider for KvStore {
         if delta.domain != "kv" {
             return Err("wrong domain for KvStore".into());
         }
-        let payload: KvDeltaPayload = serde_json::from_value(delta.payload.clone()).map_err(|e| e.to_string())?;
+        let payload = KvDeltaPayload::deserialize(&delta.payload).map_err(|e| e.to_string())?;
         let _w = self.write_lock.lock().unwrap();
         let mut idx = self.index.lock().unwrap().clone();
         let mut changed = false;

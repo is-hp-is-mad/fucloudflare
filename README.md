@@ -57,11 +57,11 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 | `--smtp-listen` | 无（关闭） | SMTP 收信监听地址（如 `0.0.0.0:25`）；配置后本节点启用电子邮件路由 |
 | `--mail-host` | 无 | 本节点在 SMTP 问候语与 MX 建议里使用的主机名（可逗号分隔多个，第一个用于 banner） |
 | `--mail-relay` | 无 | 外发邮件中继（`smtp://[user:pass@]host[:587]` 强制 STARTTLS，或 `smtps://[user:pass@]host[:465]` 隐式 TLS）；出方向 25 端口受限的云主机必须配置 |
-| `--cache-mb` | `512` | 边缘缓存上限 |
+| `--cache-mb` | `512` | 边缘缓存内存层的上限（MiB）；进程有内存上限（cgroup v2 的 `memory.high`，没有就 `memory.max`，如 systemd 的 `MemoryHigh=`）时最多取它的四分之一（不低于 32 MiB），启动日志里有配置值、找到的上限和实际值 |
 | `--cache-disk-mb` / `--cache-disk-dir` | `150` / `<数据目录>/cache` | 边缘缓存的磁盘层大小（MiB，`0` 为只用内存）和目录：放内存里放不下的、以及重启前缓存的对象 |
 | `--cache-reserve-dir` | 无（关闭） | Cache Reserve 的目录：磁盘层淘汰的、开了 `cache_reserve` 的域名的对象移到这里，可以放在另一块盘上；要有磁盘层，不能和磁盘层同一个目录；要用专用目录，里面读不出来的 `.c`、`.k`、`.tmp` 文件会被删掉 |
 | `--cache-reserve-mb` / `--cache-reserve-max-object-mb` / `--cache-reserve-days` | `10240` / `32` / `30` | Cache Reserve 的总大小（MiB）、单个对象上限（MiB）和保留天数（这么多天没人访问就删，和 Cloudflare 默认的 30 天一样） |
-| `--data-dir` | `data` | 配置 `state.json`、`api_token`、分析数据 `analytics.json`、安全事件 `events.json`、ACME 账户 `acme_account.json`、本节点流量计数 `usage.json` |
+| `--data-dir` | `data` | 配置 `state.json`、`api_token`、分析数据 `analytics.json`、安全事件 `events.json`、ACME 账户 `acme_account.json`、本节点流量计数 `usage.json`、和各 peer 的同步进度 `sync-cursors.json`（重启后接着拉取，不再全部重拉） |
 | `--api-token` | 自动生成 | 机群自己的 API 令牌（节点之间、运维脚本用，拥有全部权限，只放在 peer 节点上）；不给时生成一个存进 `<数据目录>/api_token`。纯加速节点在这里给它的加速凭据（`fucf accelerate-key` 生成，见"加速凭据"） |
 | `--ns` | `ns1.fucf.local,ns2.fucf.local` | 本部署的名称服务器主机名，分配给新建的区域 |
 | `--ip-reputation` | `true` | 按公开黑名单给访客地址打威胁分（每 12 小时拉取），供安全级别和 `fcf.threat_score` 使用；`false` 关闭 |

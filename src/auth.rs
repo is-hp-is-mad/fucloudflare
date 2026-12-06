@@ -2688,7 +2688,7 @@ impl SyncProvider for Accounts {
     }
 
     fn merge_delta(&self, delta: &DomainDelta, clock: &HlcClock) -> Result<bool, String> {
-        let payload: AccountsDeltaPayload = serde_json::from_value(delta.payload.clone()).map_err(|e| e.to_string())?;
+        let payload = AccountsDeltaPayload::deserialize(&delta.payload).map_err(|e| e.to_string())?;
         let mut changed = false;
         let snap_opt = {
             let mut d = self.data.lock().unwrap();
