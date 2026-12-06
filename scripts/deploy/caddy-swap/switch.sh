@@ -346,29 +346,38 @@ wait_fucf
 
 # 5. the rules
 if [ -n "$ADOPT" ]; then
-    # made on a peer (this store is read-only): wait for them, one for each rule here,
-    # matched by name (without "caddy-swap "), node, host names, path and file root
-    want=$(ls "$TMP"/rule-*.json | wc -l)
+    # made on a peer (this store is read-only), perhaps by another build's importer, so
+    # not matched one for one: every rule here for $NODE on these names (file roots among
+    # the directories bound above), as long as each name has one; the comparison with
+    # Caddy below then decides, as for rules made here
     for _ in $(seq 1 60); do
-        api GET /proxy/rules > "$TMP/store.json" 2>/dev/null && python3 - "$TMP" "$NODE" > "$B/adopted-ids" <<'EOF' && break
+        api GET /proxy/rules > "$TMP/store.json" 2>/dev/null && HOSTS="$HOSTS" SRV="$SRV" python3 - "$TMP" "$NODE" > "$B/adopted-ids" <<'EOF' && break
 import glob, json, os, sys
 tmp, node = sys.argv[1], sys.argv[2]
-have = [r for r in json.load(open(os.path.join(tmp, "store.json")))["result"] if node in (r.get("nodes") or []) and r.get("enabled", True)]
-key = lambda r: (sorted(h.lower() for h in r.get("hosts") or []), r.get("path_prefix") or "/", r.get("file_root") or None)
-used, ids = set(), []
-for f in sorted(glob.glob(os.path.join(tmp, "rule-*.json"))):
-    want = json.load(open(f))
-    name = want["name"][len("caddy-swap "):]
-    hit = next((r for r in have if r["id"] not in used and (r["name"][len("caddy-swap "):] if r["name"].startswith("caddy-swap ") else r["name"]) == name and key(r) == key(want)), None)
-    if hit is None:
+hosts = {h.strip().lower() for h in os.environ["HOSTS"].split(",") if h.strip()}
+srv = os.environ["SRV"].rstrip("/") + "/"
+want = set()
+for f in glob.glob(os.path.join(tmp, "rule-*.json")):
+    want |= {h.lower() for h in json.load(open(f)).get("hosts", [])}
+ids, got = [], set()
+for r in json.load(open(os.path.join(tmp, "store.json")))["result"]:
+    rh = {h.lower() for h in r.get("hosts") or []}
+    if node not in (r.get("nodes") or []) or not r.get("enabled", True) or not rh or not rh <= hosts:
+        continue
+    if r.get("file_root") and not (r["file_root"] + "/").startswith(srv):
+        print("rule %s: file root %s is not under %s" % (r["name"], r["file_root"], srv), file=sys.stderr)
         sys.exit(1)
-    used.add(hit["id"]); ids.append(hit["id"])
+    ids.append(r["id"]); got |= rh
+missing = want - got
+if missing:
+    print("no rule yet for " + ",".join(sorted(missing)), file=sys.stderr)
+    sys.exit(1)
 print("\n".join(ids))
 EOF
         sleep 2
     done
-    [ "$(grep -c . "$B/adopted-ids")" = "$want" ] || fail "the $want rule(s) imported on a peer have not all reached $NODE (names, hosts and file roots as check prints them)"
-    echo "adopted $want rule(s) imported on a peer"
+    [ -s "$B/adopted-ids" ] || fail "the rules imported on a peer have not reached $NODE, or some name has none (file roots under $SRV, as check prints them)"
+    echo "adopted $(grep -c . "$B/adopted-ids") rule(s) imported on a peer (this Caddyfile makes $(ls "$TMP"/rule-*.json | wc -l))"
 else
 for f in "$TMP"/rule-*.json; do
     id=$(api POST /proxy/rules "$f" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["id"])') || fail "creating $(basename "$f")"
