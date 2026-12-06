@@ -4,6 +4,7 @@
 # names, counts and digests only, never a value.
 #   config-digest.py              one line per part of the configuration
 #   config-digest.py PART         one line per item of that part (by id or name)
+#   config-digest.py PART ID      one line per field of that item
 import hashlib, json, sys
 
 PATH = "/var/lib/fucf/state.json"
@@ -34,6 +35,12 @@ if part is None:
         print("%-26s %4d %s" % (k, n, h(v)))
     sys.exit(0)
 v = data.get(part)
+if len(sys.argv) > 2 and isinstance(v, list):
+    for i, item in enumerate(v):
+        if key(i, item) == sys.argv[2] and isinstance(item, dict):
+            for k in sorted(item):
+                print("%-26s %s" % (k, h(item[k])))
+    sys.exit(0)
 if isinstance(v, list):
     for i, item in sorted(((i, x) for i, x in enumerate(v)), key=lambda p: key(*p)):
         s = item.get("sync", {}) if isinstance(item, dict) else {}
