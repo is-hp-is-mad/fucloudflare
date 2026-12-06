@@ -2606,6 +2606,59 @@ async fn accel_hosts_forced_ip_returns_403() {
 }
 
 #[tokio::test]
+async fn accelerate_node_answers_acme_webroot_for_any_host() {
+    let env = setup().await;
+    let _ = env.edge.node_name.set("acc1".into());
+    env.edge.accelerate.store(true, std::sync::atomic::Ordering::Relaxed);
+    env.store.save_node(None, json!({
+        "name": "acc1", "ipv4": "192.0.2.10", "role": "accelerate", "accel_hosts": ["www.example.com"]
+    })).unwrap();
+    let root = std::env::temp_dir().join(format!("fucf-acme-{}", std::process::id()));
+    std::fs::create_dir_all(root.join(".well-known/acme-challenge")).unwrap();
+    std::fs::write(root.join(".well-known/acme-challenge/tok-1"), "tok-1.thumb").unwrap();
+    let _ = env.edge.acme_webroot.set(root.clone());
+
+    // an address this node holds a certificate for (acme.sh's webroot), outside the allowlist
+    let ok = get(&env, "192.0.2.10", "/.well-known/acme-challenge/tok-1").await;
+    assert_eq!((ok.status, ok.body.as_str()), (200, "tok-1.thumb"));
+    // a token nobody wrote still meets the allowlist
+    assert_eq!(get(&env, "192.0.2.10", "/.well-known/acme-challenge/nope").await.status, 403);
+    assert_eq!(get(&env, "192.0.2.10", "/").await.status, 403);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn loop_mark_allowed_for_a_backend_this_node_serves() {
+    let env = setup().await;
+    let _ = env.edge.node_name.set("n1".into());
+    env.store.save_node(None, json!({ "name": "n1", "ipv4": "192.0.2.11" })).unwrap();
+    env.store.save_proxy_rule(None, json!({
+        "name": "panel", "nodes": ["n1"], "hosts": ["panel.example.net"],
+        "respond": { "status": 200, "body": "panel" }
+    })).unwrap();
+    // a zone's origin that is a backend of this node: its second pass ends there
+    let r = send(&env, "GET", "panel.example.net", "/", "CDN-Loop: fucf\r\nfucf-loop: 1\r\n", "").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "panel"));
+    // a zone's own name coming back is still a loop
+    assert_eq!(send(&env, "GET", "example.com", "/", "CDN-Loop: fucf\r\n", "").await.status, 508);
+}
+
+#[tokio::test]
+async fn rule_error_page_keeps_stripped_headers_off() {
+    let env = setup().await;
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    env.store.save_proxy_rule(None, json!({
+        "name": "quiet", "hosts": ["quiet.example.net"], "path_prefix": "/",
+        "strip_response_headers": ["Server", "fucf-ray"],
+        "upstreams": [{"url": format!("http://{dead}")}], "priority": 1
+    })).unwrap();
+    let r = get(&env, "quiet.example.net", "/").await;
+    assert!(r.status >= 500, "{} {}", r.status, r.body);
+    assert_eq!(r.header("server"), None, "{}", r.head);
+    assert_eq!(r.header("fucf-ray"), None, "{}", r.head);
+}
+
+#[tokio::test]
 async fn cdn_cgi_local_proxy_rule_override() {
     let env = setup().await;
     let doh_port = origin(Arc::new(AtomicUsize::new(0)), "doh").await;

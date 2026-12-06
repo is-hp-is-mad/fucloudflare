@@ -249,12 +249,26 @@ fn set_expanded(headers: &mut HeaderMap, values: &std::collections::BTreeMap<Str
 #[derive(Clone, Debug)]
 pub struct StripStamped(pub Vec<HeaderName>);
 
-fn mark_strip(rule: &LocalProxyRule, mut resp: Response<Body>) -> Response<Body> {
-    let names: Vec<HeaderName> = rule.strip_response_headers.iter().filter_map(|n| HeaderName::from_bytes(n.trim().as_bytes()).ok()).collect();
-    if !names.is_empty() {
-        resp.extensions_mut().insert(StripStamped(names));
+fn strip_names(rule: &LocalProxyRule) -> Vec<HeaderName> {
+    rule.strip_response_headers.iter().filter_map(|n| HeaderName::from_bytes(n.trim().as_bytes()).ok()).collect()
+}
+
+fn mark_strip(rule: &LocalProxyRule, res: Result<Response<Body>, EdgeError>) -> Result<Response<Body>, EdgeError> {
+    let names = strip_names(rule);
+    if names.is_empty() {
+        return res;
     }
-    resp
+    match res {
+        Ok(mut resp) => {
+            resp.extensions_mut().insert(StripStamped(names));
+            Ok(resp)
+        }
+        // the edge's own error page for this rule (no upstream reached) hides them too
+        Err(mut e) => {
+            e.strip = names;
+            Err(e)
+        }
+    }
 }
 
 /// Strip again what the rule that answered asked to strip (see [`StripStamped`]).
@@ -346,7 +360,7 @@ pub async fn forward(
 ) -> Result<Response<Body>, EdgeError> {
     let mut user = None;
     let Some(log) = rule.access_log.as_deref().filter(|_| super::accesslog::enabled()) else {
-        return serve_rule(edge, rule, ip, ssl, host, req, &mut user).await.map(|r| mark_strip(rule, r));
+        return mark_strip(rule, serve_rule(edge, rule, ip, ssl, host, req, &mut user).await);
     };
     let started = Instant::now();
     let text = |name: header::HeaderName| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
@@ -354,7 +368,7 @@ pub async fn forward(
     let method = req.method().as_str().to_string();
     let uri = req.uri().path_and_query().map_or("/".to_string(), |p| p.as_str().to_string());
     let proto = format!("{:?}", req.version());
-    let res = serve_rule(edge, rule, ip, ssl, host, req, &mut user).await.map(|r| mark_strip(rule, r));
+    let res = mark_strip(rule, serve_rule(edge, rule, ip, ssl, host, req, &mut user).await);
     let (status, size) = match &res {
         Ok(r) => (
             r.status().as_u16(),

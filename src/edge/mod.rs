@@ -159,6 +159,9 @@ pub struct EdgeError {
     pub detail: String,
     /// Set for errors in reaching the origin, see [`OriginFault`].
     pub origin: Option<OriginFault>,
+    /// The response headers the local proxy rule that failed strips from its
+    /// answers: its error page must not show them either.
+    pub strip: Vec<HeaderName>,
 }
 
 /// Why the origin could not be reached, told without naming it.
@@ -248,7 +251,7 @@ const HANG_UP: u16 = 444;
 
 impl EdgeError {
     pub fn new(status: u16, title: &'static str, detail: impl Into<String>) -> Self {
-        EdgeError { status, title, detail: detail.into(), origin: None }
+        EdgeError { status, title, detail: detail.into(), origin: None, strip: Vec::new() }
     }
 
     /// Answer nothing at all: the connection is closed (decoy names).
@@ -259,7 +262,7 @@ impl EdgeError {
     /// The origin could not be reached or answered badly. `reason` is what the
     /// visitor is told; `detail` is only logged.
     pub fn origin(status: u16, reason: Reason, detail: impl Into<String>) -> Self {
-        EdgeError { status, title: ORIGIN_ERROR, detail: detail.into(), origin: Some(OriginFault { reason, hint: None }) }
+        EdgeError { status, title: ORIGIN_ERROR, detail: detail.into(), origin: Some(OriginFault { reason, hint: None }), strip: Vec::new() }
     }
 
     /// Add a note for the dashboard on how to fix this (never shown to visitors).
@@ -827,9 +830,14 @@ fn accelerate_allows(edge: &Edge, snap: &crate::store::Snapshot, host: &str, pat
     if snap.nodes.iter().find(|n| n.name == me).is_some_and(|n| crate::items::accel_host_matches(&n.accel_hosts, host)) {
         return true;
     }
-    proxy::match_rule(&snap.local_proxy_rules, Some(&me), listener, host, path)
-        .or_else(|| proxy::match_fallback(&snap.local_proxy_rules, Some(&me), listener, host, path))
-        .is_some_and(|rule| rule.nodes.iter().any(|n| n.eq_ignore_ascii_case(&me)))
+    node_rule_serves(snap, &me, host, path, listener)
+}
+
+/// A proxy rule made for this node (`nodes` names it) answers this host and path.
+fn node_rule_serves(snap: &crate::store::Snapshot, me: &str, host: &str, path: &str, listener: Option<&proxy::ListenerInfo>) -> bool {
+    proxy::match_rule(&snap.local_proxy_rules, Some(me), listener, host, path)
+        .or_else(|| proxy::match_fallback(&snap.local_proxy_rules, Some(me), listener, host, path))
+        .is_some_and(|rule| rule.nodes.iter().any(|n| n.eq_ignore_ascii_case(me)))
 }
 
 /// What the pipeline learned about a request before it finished or failed:
@@ -2396,7 +2404,15 @@ impl Edge {
         tunnel::strip_protocol_headers(req.headers_mut());
 
         let looped = req.headers().get_all("cdn-loop").iter().any(|v| v.to_str().is_ok_and(|v| v.contains(LOOP_TOKEN)));
-        if looped {
+        // A zone's origin may be a name this node serves with a proxy rule of
+        // its own (a backend that used to sit behind Caddy here): that second
+        // pass ends at the backend, not back at a zone. The hop count below
+        // still bounds a rule that points at the edge again.
+        let backend_here = || {
+            let me = crate::fleet::self_name(&self.store, &self.edge_ips, self.node_name.get().map(String::as_str));
+            node_rule_serves(&self.store.snapshot(), &me, &host, req.uri().path(), req.extensions().get::<proxy::ListenerInfo>())
+        };
+        if looped && !backend_here() {
             return Err(EdgeError::new(508, "Loop detected", "this request already passed through this edge"));
         }
         const MAX_FUCF_HOPS: u8 = 4;
@@ -2410,13 +2426,9 @@ impl Edge {
             return Err(EdgeError::new(508, "Loop detected", "maximum internal forwarding hops exceeded"));
         }
 
-        if self.accelerate.load(Ordering::Relaxed)
-            && !accelerate_allows(&self, &self.store.snapshot(), &host, req.uri().path(), req.extensions().get::<proxy::ListenerInfo>())
-        {
-            return Err(EdgeError::new(403, "Forbidden", "host is not in this accelerate node's allowlist"));
-        }
-
-        // A CA validating an ACME HTTP-01 challenge, for whatever host.
+        // A CA validating an ACME HTTP-01 challenge, for whatever host: before
+        // an accelerate node's allowlist, which would refuse a certificate for
+        // a name (or an address) it serves outside the fleet's rules.
         if let Some(token) = req.uri().path().strip_prefix("/.well-known/acme-challenge/") {
             if let Some(key_authorization) = self.store.snapshot().acme_http.get(token) {
                 let mut resp = Response::new(full(key_authorization.clone()));
@@ -2440,6 +2452,12 @@ impl Edge {
                     }
                 }
             }
+        }
+
+        if self.accelerate.load(Ordering::Relaxed)
+            && !accelerate_allows(&self, &self.store.snapshot(), &host, req.uri().path(), req.extensions().get::<proxy::ListenerInfo>())
+        {
+            return Err(EdgeError::new(403, "Forbidden", "host is not in this accelerate node's allowlist"));
         }
 
         // A zone that takes only visitors with a verified client certificate:
@@ -3245,7 +3263,11 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Requ
             }
             let host = seen.as_ref().map(|s| s.host.clone()).unwrap_or(asked_host);
             let ctx = PageCtx { hop: e.hop(), host, here: edge.here(), reason: e.origin.map(|f| f.reason), lang };
-            (errpages::mark(page(e.status, e.title, &public, &ray, &ctx), errpages::Kind::of(&e)), Some(e.public_line()))
+            let mut r = errpages::mark(page(e.status, e.title, &public, &ray, &ctx), errpages::Kind::of(&e));
+            if !e.strip.is_empty() {
+                r.extensions_mut().insert(proxy::StripStamped(e.strip.clone()));
+            }
+            (r, Some(e.public_line()))
         }
     };
     let zone_of = seen.as_ref().map(|s| (s.zone_id.as_str(), s.host.as_str()));
