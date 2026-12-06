@@ -101,14 +101,14 @@ TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
 # 1. can this fucf hide its own headers and dead upstreams? (shipped with caddy-import's handle_errors)
 printf ':1 {\n reverse_proxy 127.0.0.1:9\n handle_errors {\n  respond "" 404\n }\n}\n' > "$TMP/t.caddy"
-if ! "$EXE" caddy-import "$TMP/t.caddy" 2>/dev/null | grep -q '"mask_upstream_errors": true'; then
+if ! { "$EXE" caddy-import "$TMP/t.caddy" > "$TMP/t.json" 2>/dev/null && grep -q '"mask_upstream_errors": true' "$TMP/t.json"; }; then
     msg="this fucf build cannot strip its own Server/fucf-ray/x-cache headers or mask dead upstreams yet: upgrade first"
     [ "$CMD" = check ] && echo "NOTE: $msg" || die "$msg"
 fi
 # ... and match what the Caddyfile matches (expression, vars, header_regexp)?
 if grep -qE '^\s*@\S+\s+(expression|vars|vars_regexp)\s|^\s*vars\s' "$CADDYFILE" 2>/dev/null; then
     printf ':1 {\n @m expression {http.request.tls.server_name} == "a.example"\n reverse_proxy @m 127.0.0.1:9\n}\n' > "$TMP/e.caddy"
-    if ! "$EXE" caddy-import "$TMP/e.caddy" 2>/dev/null | grep -q '"expression"'; then
+    if ! { "$EXE" caddy-import "$TMP/e.caddy" > "$TMP/e.json" 2>/dev/null && grep -q '"expression"' "$TMP/e.json"; }; then
         msg="this fucf build has no expression/vars matching, which this Caddyfile uses: upgrade first"
         [ "$CMD" = check ] && echo "NOTE: $msg" || die "$msg"
     fi
