@@ -942,6 +942,46 @@ async fn workers_generate_and_transform_responses() {
 }
 
 #[tokio::test]
+async fn cookies_sent_in_several_fields_reach_a_worker_as_one() {
+    let env = setup().await;
+    // Firefox sends each cookie in a field of its own over HTTP/2 and HTTP/3: a
+    // sign-in that keeps its state in a cookie saw only the first one
+    deploy(
+        &env,
+        "cookies",
+        "example.com/w/cookies",
+        r#"export default {
+             async fetch(request) {
+               const h = new Headers({ "set-cookie": "sid=1; Path=/" });
+               h.append("set-cookie", "fucf_auth_ext=; Path=/; Max-Age=0");
+               return new Response(String(request.headers.get("cookie")), { headers: h });
+             }
+           }"#,
+    );
+    let r = send(&env, "GET", "example.com", "/w/cookies", "Cookie: fcf_clearance=1.ab\r\nCookie: fucf_auth_ext=xyz\r\n", "").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "fcf_clearance=1.ab; fucf_auth_ext=xyz"));
+    let set = r.head.lines().filter(|l| l.to_ascii_lowercase().starts_with("set-cookie:")).count();
+    assert_eq!(set, 2, "both of the worker's cookies go out: {}", r.head);
+    let r = send(&env, "GET", "example.com", "/w/cookies", "Cookie: a=1; b=2\r\n", "").await;
+    assert_eq!(r.body, "a=1; b=2", "one field stays as it came");
+}
+
+#[test]
+fn cookie_crumbs_join_with_a_semicolon() {
+    let mut h = HeaderMap::new();
+    h.append(header::COOKIE, HeaderValue::from_static("a=1"));
+    h.append(header::COOKIE, HeaderValue::from_static(" b=2 "));
+    h.append(header::COOKIE, HeaderValue::from_static(""));
+    h.append(header::COOKIE, HeaderValue::from_static("c=3; d=4"));
+    join_cookie_crumbs(&mut h);
+    assert_eq!(h.get_all(header::COOKIE).iter().collect::<Vec<_>>(), [HeaderValue::from_static("a=1; b=2; c=3; d=4")]);
+    let mut one = HeaderMap::new();
+    one.insert(header::COOKIE, HeaderValue::from_static("x=1"));
+    join_cookie_crumbs(&mut one);
+    assert_eq!(one.get(header::COOKIE).unwrap(), "x=1");
+}
+
+#[tokio::test]
 async fn a_users_worker_runs_only_in_that_users_zones_and_within_its_cpu_time() {
     let env = setup().await;
     let user = |src: &str| crate::store::WorkerChange { script: Some(src.to_string()), ..Default::default() };
