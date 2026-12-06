@@ -115,6 +115,34 @@ struct PeerCursor {
     /// [`push_pause`]); a pull that gets through ends the wait.
     push_failures: u32,
     push_after: Option<std::time::Instant>,
+    /// Since when this peer's configuration has stood apart from this
+    /// node's with nothing new to pull, and when it was last pulled whole
+    /// for that (see [`pull_whole_again`]).
+    apart_since: Option<std::time::Instant>,
+    pulled_whole_at: Option<std::time::Instant>,
+}
+
+/// How long a peer's configuration stands apart from this node's, with
+/// nothing new to pull, before it is pulled whole again, and how long
+/// after one such pull the next may be.
+const APART_FOR: Duration = Duration::from_secs(10 * 60);
+const WHOLE_AGAIN_AFTER: Duration = Duration::from_secs(6 * 3600);
+
+/// Whether to pull a peer's configuration whole again: the cursors say
+/// there is nothing new, yet the two stand apart (two copies of one item
+/// stamped alike that differ are sent again only in a whole pull, and
+/// settled there; see crate::store). `apart` is this pull's word.
+fn pull_whole_again(apart_since: &mut Option<std::time::Instant>, pulled_whole_at: &mut Option<std::time::Instant>, apart: bool, now: std::time::Instant) -> bool {
+    if !apart {
+        *apart_since = None;
+        return false;
+    }
+    let since = *apart_since.get_or_insert(now);
+    if now.duration_since(since) < APART_FOR || pulled_whole_at.is_some_and(|at| now.duration_since(at) < WHOLE_AGAIN_AFTER) {
+        return false;
+    }
+    (*apart_since, *pulled_whole_at) = (None, Some(now));
+    true
 }
 
 /// How long pushes to a peer wait after `failures` failed in a row: 3 s,
@@ -591,6 +619,11 @@ impl PeerSync {
             }
         }
 
+        // a fellow full node whose configuration is another than this one's
+        let peer_apart = !self.role.is_accelerate()
+            && res.role.as_deref() == Some("peer")
+            && res.version.as_deref().is_some_and(|v| !v.is_empty() && v != self.store.version());
+
         let commands = res.commands.unwrap_or_default();
         // anything but the reports (handed out on request, never urgent) is news
         let mut busy = !commands.is_empty() || res.config.is_some() || res.accounts.is_some();
@@ -604,6 +637,7 @@ impl PeerSync {
         }
 
         let mut adopted = false;
+        let mut config_changed = false;
 
         if let Some(delta) = res.config {
             let new_ep = delta.epoch.clone();
@@ -617,6 +651,18 @@ impl PeerSync {
             cursors[idx].remote_config_rev = new_rev;
             cursors[idx].pulled_into.insert("config".into(), local);
             self.cursors_dirty.store(true, Ordering::Relaxed);
+            config_changed = changed;
+        }
+        {
+            // compared again now that what was pulled is merged
+            let apart = peer_apart && !config_changed && res.version.as_deref() != Some(self.store.version().as_str());
+            let mut cursors = self.cursors.lock().await;
+            let c = &mut cursors[idx];
+            if pull_whole_again(&mut c.apart_since, &mut c.pulled_whole_at, apart, std::time::Instant::now()) {
+                tracing::info!("configuration still apart from {}'s with nothing new to pull: pulling it whole", target.host);
+                c.remote_config_rev = 0;
+                self.cursors_dirty.store(true, Ordering::Relaxed);
+            }
         }
 
         if let Some(delta) = res.accounts {
@@ -1076,6 +1122,25 @@ async fn futures_join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn apart_with_nothing_to_pull_is_pulled_whole_now_and_then() {
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let (mut since, mut whole) = (None, None);
+        assert!(!pull_whole_again(&mut since, &mut whole, true, t0), "apart only just now");
+        assert!(!pull_whole_again(&mut since, &mut whole, true, t0 + APART_FOR / 2));
+        assert!(!pull_whole_again(&mut since, &mut whole, false, t0 + APART_FOR), "alike again starts over");
+        assert_eq!(since, None);
+        assert!(!pull_whole_again(&mut since, &mut whole, true, t0 + APART_FOR));
+        assert!(pull_whole_again(&mut since, &mut whole, true, t0 + APART_FOR * 2), "apart long enough");
+        assert_eq!((since, whole), (None, Some(t0 + APART_FOR * 2)));
+        // not again soon after, however long it stays apart
+        assert!(!pull_whole_again(&mut since, &mut whole, true, t0 + APART_FOR * 3));
+        assert!(!pull_whole_again(&mut since, &mut whole, true, t0 + APART_FOR * 4));
+        assert!(pull_whole_again(&mut since, &mut whole, true, t0 + APART_FOR * 2 + WHOLE_AGAIN_AFTER));
+    }
+
     use super::*;
     use serde_json::json;
 
