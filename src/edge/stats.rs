@@ -191,6 +191,13 @@ pub fn served_from_cache(label: &str) -> bool {
     matches!(label, "HIT" | "REVALIDATED" | "STALE" | "UPDATING")
 }
 
+/// Drop from zones' buckets what is past retention, and the zones left with none.
+pub fn prune_series(series: &mut HashMap<String, Series>) {
+    let now = now_secs();
+    series.values_mut().for_each(|s| s.prune(now));
+    series.retain(|_, s| !s.is_empty());
+}
+
 impl Series {
     fn record(&mut self, now: u64, s: &Sample) {
         let mut c = Counters { requests: 1, bytes: s.bytes, ..Default::default() };
@@ -346,6 +353,14 @@ impl Stats {
         let mut inner = self.inner.lock().unwrap();
         inner.dirty |= !inner.outbox.is_empty();
         std::mem::take(&mut inner.outbox)
+    }
+
+    /// Drop from the outbox what is past retention: while no report gets
+    /// through (and on an accelerate node, which never saves), it is not
+    /// taken, and would grow for as long as that lasts.
+    pub fn prune_outbox(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        prune_series(&mut inner.outbox);
     }
 
     /// Primary side: add what `node` recorded.

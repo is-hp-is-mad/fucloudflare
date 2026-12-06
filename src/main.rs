@@ -1390,6 +1390,7 @@ async fn main() -> anyhow::Result<()> {
         s.register_provider(kv_store.clone());
         s.register_provider(d1_store.clone());
         if !accel {
+            s.keep_cursors_in(args.data_dir.join("sync-cursors.json"));
             s.register_provider(reports.clone());
             let _ = s.reports.set(reports.clone());
             let _ = s.releases.set(releases.clone());
