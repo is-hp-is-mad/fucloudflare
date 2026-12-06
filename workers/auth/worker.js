@@ -30,6 +30,9 @@ const SESSION_TTL = 86400 * 7; // 7 days
 const CODE_TTL = 300; // 5 minutes
 const CHALLENGE_TTL = 300; // 5 minutes
 const STATE_TTL = 600; // 10 minutes
+// sign-ins through a provider one browser may have under way at once (two
+// tabs, a second click): each keeps its own binder in the one cookie
+const EXT_BINDERS_KEPT = 4;
 const ACCESS_TTL = 3600; // 1 hour
 const REFRESH_TTL = 86400 * 30; // 30 days
 const PBKDF_ITERS = 10000;
@@ -613,15 +616,25 @@ async function ensureColumns(db) {
 
 // ---- HTTP / Cookie / Session Helpers ----
 
+// A browser may send its cookies in several Cookie fields (Firefox does over
+// HTTP/2 and HTTP/3); an edge that hands them on as one header joined with
+// ", " gave this only the first cookie. So a comma that starts the next
+// name=value splits too, and a value that is not proper %-encoding is taken
+// as it is rather than failing the request.
 function parseCookies(request) {
   const hdr = request.headers.get("cookie") || "";
   const out = {};
-  hdr.split(";").forEach((part) => {
+  hdr.split(/;|,(?=\s*[^\s;,=]+=)/).forEach((part) => {
     const idx = part.indexOf("=");
     if (idx > 0) {
       const k = part.slice(0, idx).trim();
       const v = part.slice(idx + 1).trim();
-      if (k) out[k] = decodeURIComponent(v);
+      if (!k) return;
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch (_) {
+        out[k] = v;
+      }
     }
   });
   return out;
@@ -1148,6 +1161,8 @@ const ERROR_TEXT = {
   session_not_found: ["这个会话已不存在。", "This session no longer exists."],
   invalid_request: ["请求不完整或格式有误。", "The request is incomplete or malformed."],
   registration_closed: ["注册已关闭，请联系管理员。", "Registration is closed. Ask an administrator."],
+  oauth_no_cookie: ["这次登录没接上：浏览器回来时没带上开始登录时的记录，可能是在另一个浏览器里打开了登录链接，或者浏览器拦掉了这个网站的 cookie。请在这里重新登录一次。", "This sign-in could not be matched: the browser came back without the note it got when the sign-in started (the link may have opened in another browser, or cookies for this site are blocked). Please sign in again here."],
+  oauth_other_browser: ["这次登录是在另一个浏览器或已经过期的页面里开始的，请在这里重新登录一次。", "This sign-in was started in another browser or on a page that has expired. Please sign in again here."],
   admin_only: ["只有管理员可以这样做。", "Only administrators can do this."],
   last_admin: ["至少要保留一位管理员。", "At least one administrator must remain."],
   invalid_code: ["验证码不对，或已经用过。", "That code is wrong or was already used."],
@@ -3484,10 +3499,25 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
   authUrl.searchParams.set("redirect_uri", callbackUrl);
   authUrl.searchParams.set("scope", prov.scopes || "read");
   authUrl.searchParams.set("state", state);
+  // the binders of sign-ins this browser started earlier stay: one started in another
+  // tab, or a click before this one, still finishes
+  const binders = extBinders(request).filter((b) => b !== binder).slice(-(EXT_BINDERS_KEPT - 1)).concat(binder);
   return new Response(null, {
     status: 302,
-    headers: securityHeaders({ location: authUrl.toString(), "set-cookie": makeCookie(COOKIE_EXT_STATE, binder, STATE_TTL, url) }),
+    headers: securityHeaders({ location: authUrl.toString(), "set-cookie": makeCookie(COOKIE_EXT_STATE, binders.join("."), STATE_TTL, url) }),
   });
+}
+
+// The binders this browser holds for sign-ins through a provider (see
+// handleExternalOAuthStart), oldest first.
+function extBinders(request) {
+  return String(parseCookies(request)[COOKIE_EXT_STATE] || "").split(".").filter((b) => /^[A-Za-z0-9_-]{16,64}$/.test(b));
+}
+
+// The cookie once `used` is done with: the other sign-ins under way keep theirs.
+function extBindersAfter(request, used, url) {
+  const left = extBinders(request).filter((b) => b !== used);
+  return left.length ? makeCookie(COOKIE_EXT_STATE, left.join("."), STATE_TTL, url) : clearCookie(COOKIE_EXT_STATE, url);
 }
 
 // Whether an administrator said this provider's addresses are its users'
@@ -3518,9 +3548,14 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
 
   const st = await env.AUTH_KV.get("oauth_state:" + state, { type: "json" });
   if (!st || st.provider !== providerId) return jsonResponse({ error: "invalid_state" }, 400);
-  const binder = parseCookies(request)[COOKIE_EXT_STATE] || "";
-  if (!st.binder || !timingSafeEqual(binder, st.binder)) {
-    return jsonResponse({ error: "invalid_state", error_description: "this sign-in was started in another browser" }, 400);
+  const held = extBinders(request);
+  if (!st.binder || !held.some((b) => timingSafeEqual(b, st.binder))) {
+    // back to the sign-in page, which says so: nobody is signed in, and the state stays for
+    // the browser that does hold its binder
+    const back = new URL("/login", url.origin);
+    back.searchParams.set("return_to", safeReturnTo(st.return_to, "/account"));
+    back.searchParams.set("error", held.length ? "oauth_other_browser" : "oauth_no_cookie");
+    return new Response(null, { status: 302, headers: securityHeaders({ location: back.toString() }) });
   }
   // linking an identity is for the account that asked for it, still signed in here
   if (st.link_user_id) {
@@ -3589,7 +3624,7 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
     // only the identity already linked to this very account counts
     if (!existingFed || existingFed.user_id !== st.mfa_user_id) return jsonResponse({ error: "method_not_allowed" }, 403);
     await markMfa(env, mfaSession, "oauth:" + providerId);
-    return new Response(null, { status: 302, headers: securityHeaders({ location: url.origin + st.return_to, "set-cookie": clearCookie(COOKIE_EXT_STATE, url) }) });
+    return new Response(null, { status: 302, headers: securityHeaders({ location: url.origin + st.return_to, "set-cookie": extBindersAfter(request, st.binder, url) }) });
   }
 
   if (existingFed && st.link_user_id && existingFed.user_id !== st.link_user_id) {
@@ -3643,13 +3678,12 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
 
   const sid = await createSession(env, request, userId, [providerId]);
   const redirPath = safeReturnTo(st.return_to, "/account");
-  return new Response(null, {
-    status: 302,
-    headers: securityHeaders({
-      location: url.origin + redirPath,
-      "set-cookie": makeCookie(COOKIE_SID, sid, SESSION_TTL, url),
-    }),
+  const headers = securityHeaders({
+    location: url.origin + redirPath,
+    "set-cookie": makeCookie(COOKIE_SID, sid, SESSION_TTL, url),
   });
+  headers.append("set-cookie", extBindersAfter(request, st.binder, url));
+  return new Response(null, { status: 302, headers });
 }
 
 // ---- Local Password, Register, Account, Logout ----

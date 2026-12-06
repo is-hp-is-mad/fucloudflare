@@ -426,11 +426,24 @@ test("Linux.do Connect OAuth2 login and account page Kumo UI + CSP", async () =>
 
     // finished in another browser (the starter's link sent to somebody): nothing happens
     const elsewhere = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=ldcode&state=${state}`), env, {});
-    assert.equal(elsewhere.status, 400);
+    assert.equal(elsewhere.status, 302);
+    const back = new URL(elsewhere.headers.get("location"));
+    assert.equal(back.pathname, "/login", "back to the sign-in page, which says why");
+    assert.equal(back.searchParams.get("error"), "oauth_no_cookie");
+    assert.equal(back.searchParams.get("return_to"), "/account");
     assert.equal(extractCookie(elsewhere, "fucf_auth_sid"), "");
+    const page = await (await worker.fetch(new Request(back.toString()), env, {})).text();
+    assert.ok(page.includes("这次登录没接上"), "the sign-in page explains it");
+    // another browser's binder: nothing either
+    const other = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=ldcode&state=${state}`, { headers: { cookie: "fucf_auth_ext=" + "A".repeat(32) } }), env, {});
+    assert.equal(new URL(other.headers.get("location")).searchParams.get("error"), "oauth_other_browser");
+    assert.equal(extractCookie(other, "fucf_auth_sid"), "");
     const binder = extractCookie(startRes, "fucf_auth_ext");
     assert.ok(binder, "the browser that started it holds the binder");
-    const cbRes = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=ldcode&state=${state}`, { headers: { cookie: binder } }), env, {});
+    // the cookies as an edge hands on a browser's several Cookie fields (Firefox, HTTP/2):
+    // joined with ", ", the binder last, after a clearance and another cookie
+    const crumbs = ["fcf_clearance=1765000000.abcdef", "bad=%E0%A4%A", binder].join(", ");
+    const cbRes = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=ldcode&state=${state}`, { headers: { cookie: crumbs } }), env, {});
     assert.equal(cbRes.status, 302);
     const cookie = extractCookie(cbRes, "fucf_auth_sid");
     assert.ok(cookie.startsWith("fucf_auth_sid="));
@@ -1376,6 +1389,42 @@ test("A passkey sign-in counts as both steps unless the app says otherwise; a pa
   assert.ok(w.codeOf(await w.authorize(cookie)), "passkey + password");
   // no CSRF token, no second step
   assert.equal((await w.call("/mfa/verify", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie }, body: JSON.stringify({ pending_id: pending, method: "password", password: "a long password here" }) })).status, 403);
+});
+
+test("Two sign-ins through a provider under way in one browser (two tabs, a second click) both finish", async () => {
+  const env = makeEnv();
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u === "https://connect.linux.do/oauth2/token") return new Response(JSON.stringify({ access_token: "ld-tok" }), { status: 200 });
+    if (u === "https://connect.linux.do/api/user") return new Response(JSON.stringify({ id: 77, username: "tabs", name: "Tabs" }), { status: 200 });
+    throw new Error("Unexpected fetch: " + u);
+  };
+  try {
+    const start = (cookie) => worker.fetch(new Request("https://auth.fucloudflare.com/login/oauth/linuxdo?return_to=%2Faccount", { headers: cookie ? { cookie } : {} }), env, {});
+    const s1 = await start("");
+    const c1 = extractCookie(s1, "fucf_auth_ext");
+    const s2 = await start(c1);
+    const c2 = extractCookie(s2, "fucf_auth_ext");
+    assert.equal(c2.split("=")[1].split(".").length, 2, "the second start keeps the first one's binder");
+    const st = (r) => new URL(r.headers.get("location")).searchParams.get("state");
+    // the first tab comes back after the second one started
+    const cb1 = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=a&state=${st(s1)}`, { headers: { cookie: c2 } }), env, {});
+    assert.equal(cb1.status, 302);
+    assert.ok(extractCookie(cb1, "fucf_auth_sid"), "signed in");
+    const left = /fucf_auth_ext=([^;]*)/.exec(cb1.headers.get("set-cookie"))[1];
+    assert.equal(left.split(".").length, 1, "only the finished sign-in's binder goes");
+    const cb2 = await worker.fetch(new Request(`https://auth.fucloudflare.com/login/oauth/linuxdo/callback?code=b&state=${st(s2)}`, { headers: { cookie: "fucf_auth_ext=" + left } }), env, {});
+    assert.equal(cb2.status, 302);
+    assert.ok(extractCookie(cb2, "fucf_auth_sid"), "the second one too");
+    assert.ok(/fucf_auth_ext=;/.test(cb2.headers.get("set-cookie")), "and then the cookie goes");
+    // a browser keeps a few at most
+    let c = "";
+    for (let i = 0; i < 6; i++) c = extractCookie(await start(c), "fucf_auth_ext");
+    assert.equal(c.split("=")[1].split(".").length, 4);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 // Linux.do answers with `profile` for whoever finishes its sign-in; `cookie`

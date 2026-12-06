@@ -657,6 +657,37 @@ fn capitalized(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
+/// One `Cookie` field for the cookies a browser sent as several: over
+/// HTTP/2 and HTTP/3 a browser may send each cookie in a field of its own
+/// (Firefox does), and those join back into one with `; ` (RFC 9113
+/// section 8.2.3, RFC 9114 section 4.2.1). Everything after the edge reads
+/// one field (Workers, rules, clearances, an HTTP/1.1 origin), and saw only
+/// the first cookie.
+fn join_cookie_crumbs(headers: &mut HeaderMap) {
+    if headers.get_all(header::COOKIE).iter().nth(1).is_none() {
+        return;
+    }
+    let mut joined: Vec<u8> = Vec::new();
+    for v in headers.get_all(header::COOKIE) {
+        let v = v.as_bytes().trim_ascii();
+        if v.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.extend_from_slice(b"; ");
+        }
+        joined.extend_from_slice(v);
+    }
+    match HeaderValue::from_bytes(&joined) {
+        Ok(v) => {
+            headers.insert(header::COOKIE, v);
+        }
+        Err(_) => {
+            headers.remove(header::COOKIE);
+        }
+    }
+}
+
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
     // Headers named by `Connection` are hop-by-hop too.
     let named: Vec<HeaderName> = headers
@@ -3132,6 +3163,7 @@ enum FullNode {
 
 /// Run the pipeline and stamp the edge's own response headers.
 pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Request<Body>) -> Response<Body> {
+    join_cookie_crumbs(req.headers_mut());
     // an accelerate node's fetch in place of the origin: answered as an origin would,
     // without the visitor's pipeline, which ran there (crate::edge::tierfetch)
     if req.headers().contains_key(tierfetch::EDGE_TIER2_HEADER) {
