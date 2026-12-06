@@ -29,6 +29,13 @@
 #                for fucf's HTTP listener once it is stopped
 #   ACME_WEBROOT a directory acme.sh (or another client) writes HTTP-01 answers
 #                into (--acme-webroot): fucf serves it on every name, as Caddy did
+#   ADOPT        (--adopt, no value) the rules are made elsewhere, not here: an
+#                accelerate node's store is read-only, so import the Caddyfile for
+#                this node on a peer (panel: 反向代理 > 导入 Caddyfile, nodes = this
+#                node, file roots as "check" prints them) and apply waits for those
+#                rules to reach this node instead of creating its own. Rollback
+#                leaves them in place (harmless once HAProxy sends the names back
+#                to Caddy): remove them on a peer
 #
 # What it never does: uninstall Caddy, delete its configuration, touch other
 # services, reboot. Caddy is only stopped and disabled.
@@ -45,12 +52,14 @@ while [ $# -gt 0 ]; do
         --caddyfile) CADDYFILE=$2 ;;
         --caddy-container) CADDY_CONTAINER=$2 ;;
         --acme-webroot) ACME_WEBROOT=$2 ;;
+        --adopt) ADOPT=1; shift; continue ;;
         *) echo "ERROR: unknown flag $1" >&2; exit 1 ;;
     esac
     shift 2
 done
 CADDY_CONTAINER=${CADDY_CONTAINER:-}
 ACME_WEBROOT=${ACME_WEBROOT:-}
+ADOPT=${ADOPT:-}
 DROPIN=/etc/systemd/system/fucf.service.d/caddy-swap.conf
 SRV=/srv/fucf/caddy-swap
 if [ -n "$CADDY_CONTAINER" ] && [ -z "${CADDYFILE:-}" ]; then
@@ -198,8 +207,8 @@ if docker_names:
     open(os.path.join(sys.argv[2], "docker-names"), "w").write(" ".join(sorted(docker_names)) + "\n")
 print("%d rule(s):" % len(rules))
 for r in rules:
-    print("  %s hosts=%s prefix=%s upstreams=%s mask=%s%s strip=%s" % (r["name"], ",".join(r["hosts"]), r.get("path_prefix", "/"),
-          ",".join(u["url"] for u in r.get("upstreams", [])), r.get("mask_upstream_errors", False),
+    print("  %s hosts=%s prefix=%s upstreams=%s%s mask=%s%s strip=%s" % (r["name"], ",".join(r["hosts"]), r.get("path_prefix", "/"),
+          ",".join(u["url"] for u in r.get("upstreams", [])), " root=" + r["file_root"] if r.get("file_root") else "", r.get("mask_upstream_errors", False),
           " (unreachable only)" if r.get("mask_unreachable") else "", ",".join(r.get("strip_response_headers", []))))
 EOF
 ls "$TMP"/rule-*.json >/dev/null 2>&1 || die "no rule to create"
@@ -297,6 +306,7 @@ cp -a "$B/haproxy.cfg" "$HAP" && haproxy -c -f "$HAP" >/dev/null && systemctl re
 $START_CADDY
 TOK=\$(grep -E '^FUCF_API_TOKEN=' "$B/fucf.env" | cut -d= -f2- | tr -d '"')
 API=\$(grep -E '^FUCF_API_LISTEN=' "$B/fucf.env" | cut -d= -f2- | tr -d '"'); API=\${API:-127.0.0.1:8787}
+[ -s "$B/adopted-ids" ] && echo "the rule(s) imported on a peer for $NODE stay: remove them there (ids in $B/adopted-ids)"
 while read -r id; do [ -n "\$id" ] && curl -fsS -X DELETE -H "Authorization: Bearer \$TOK" "http://\$API/client/v4/proxy/rules/\$id" >/dev/null && echo "rule \$id removed"; done < "$B/rule-ids"
 if ! cmp -s "$B/fucf.env" "$ENV"; then cp -a "$B/fucf.env" "$ENV"; systemctl restart fucf; fi
 $DROPIN_UNDO
@@ -335,11 +345,37 @@ if [ -n "$RELOAD" ] || ! cmp -s "$B/fucf.env" "$ENV"; then systemctl restart fuc
 wait_fucf
 
 # 5. the rules
+if [ -n "$ADOPT" ]; then
+    # made on a peer (this store is read-only): wait for them, one for each rule here,
+    # matched by name (without "caddy-swap "), node, host names, path and file root
+    want=$(ls "$TMP"/rule-*.json | wc -l)
+    for _ in $(seq 1 60); do
+        api GET /proxy/rules > "$TMP/store.json" 2>/dev/null && python3 - "$TMP" "$NODE" > "$B/adopted-ids" <<'EOF' && break
+import glob, json, os, sys
+tmp, node = sys.argv[1], sys.argv[2]
+have = [r for r in json.load(open(os.path.join(tmp, "store.json")))["result"] if node in (r.get("nodes") or []) and r.get("enabled", True)]
+key = lambda r: (sorted(h.lower() for h in r.get("hosts") or []), r.get("path_prefix") or "/", r.get("file_root") or None)
+used, ids = set(), []
+for f in sorted(glob.glob(os.path.join(tmp, "rule-*.json"))):
+    want = json.load(open(f))
+    name = want["name"][len("caddy-swap "):]
+    hit = next((r for r in have if r["id"] not in used and (r["name"][len("caddy-swap "):] if r["name"].startswith("caddy-swap ") else r["name"]) == name and key(r) == key(want)), None)
+    if hit is None:
+        sys.exit(1)
+    used.add(hit["id"]); ids.append(hit["id"])
+print("\n".join(ids))
+EOF
+        sleep 2
+    done
+    [ "$(grep -c . "$B/adopted-ids")" = "$want" ] || fail "the $want rule(s) imported on a peer have not all reached $NODE (names, hosts and file roots as check prints them)"
+    echo "adopted $want rule(s) imported on a peer"
+else
 for f in "$TMP"/rule-*.json; do
     id=$(api POST /proxy/rules "$f" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["id"])') || fail "creating $(basename "$f")"
     echo "$id" >> "$B/rule-ids"
 done
 echo "created $(wc -l < "$B/rule-ids") rule(s)"
+fi
 sleep 2
 
 LEAK='^(server: fucf|fucf-ray|x-cache|fcf-cache-status):'
