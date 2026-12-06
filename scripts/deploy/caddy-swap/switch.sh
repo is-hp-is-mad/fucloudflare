@@ -236,7 +236,13 @@ compare_names() {
             c=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$h:${CADDY_ADDR##*:}:127.0.0.1" "https://$h:${CADDY_ADDR##*:}$p" 2>/dev/null) || c=000
             f=$(curl -sk -o /dev/null -D "$TMP/hf" -w '%{http_code}' --max-time 10 "${pp[@]}" --resolve "$h:${HTTPS##*:}:127.0.0.1" "https://$h:${HTTPS##*:}$p" 2>/dev/null) || f=000
             if grep -qiE '^(server: fucf|fucf-ray|x-cache|fcf-cache-status):' "$TMP/hf" 2>/dev/null; then
-                echo "  $h$p: caddy $c, fucf $f  <- fucf's own headers are showing"; bad=1
+                if [ "$c" = "$f" ] && [ "${c:0:1}" = 5 ]; then
+                    # a backend that is not running: fucf's own error page (which the rule's
+                    # header stripping does not reach yet) until it is up, so not a failure
+                    echo "  $h$p: caddy $c, fucf $f  <- backend down on both: fucf's own error page until it is up"
+                else
+                    echo "  $h$p: caddy $c, fucf $f  <- fucf's own headers are showing"; bad=1
+                fi
             elif [ "$c" != "$f" ] && ! { [ "${c:0:1}" = 5 ] && [ "${f:0:1}" = 5 ]; }; then
                 # (both failing alike, e.g. a backend that is not running, counts as the same)
                 echo "  $h$p: caddy $c, fucf $f  <- differs"; bad=1
