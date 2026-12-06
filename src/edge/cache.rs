@@ -34,6 +34,16 @@ const STATIC_EXT: &[&str] = &[
     "tif", "tiff", "ttf", "webm", "webp", "woff", "woff2", "xls", "xlsx", "zip", "zst",
 ];
 
+/// What an entry, its `Arc` and its slot in the map take besides its own
+/// bytes; and each of its headers (the map's entry and its allocations).
+const ENTRY_OVERHEAD: usize = 512;
+const HEADER_OVERHEAD: usize = 64;
+
+/// What the entry under `key` counts for against the memory tier's size.
+fn slot_size(key: &str, entry: &Entry) -> usize {
+    key.len() + entry.size()
+}
+
 pub struct Entry {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -62,8 +72,15 @@ pub enum Piece {
 }
 
 impl Entry {
+    /// What it takes in memory: the body, its headers and strings, and
+    /// what the entry itself and its place in the cache come to.
     fn size(&self) -> usize {
-        self.body.len() + self.url.len() + 512
+        let headers: usize = self.headers.iter().map(|(name, value)| name.as_str().len() + value.len() + HEADER_OVERHEAD).sum();
+        let piece = match &self.piece {
+            Some(Piece::Meta { fill, .. } | Piece::Chunk { fill, .. }) => fill.len(),
+            None => 0,
+        };
+        self.body.len() + headers + self.url.len() + self.zone_id.len() + piece + ENTRY_OVERHEAD
     }
     /// Can the origin be asked "has this changed?" instead of refetching?
     pub fn has_validator(&self) -> bool {
@@ -611,29 +628,44 @@ impl Cache {
     }
 
     fn memory_put(&self, key: String, entry: Arc<Entry>) {
-        let size = entry.size();
+        let size = slot_size(&key, &entry);
         if size > self.max_bytes {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
         inner.clock += 1;
         let now = inner.clock;
-        if let Some((old, _)) = inner.map.insert(key, (entry, now)) {
-            inner.bytes -= old.size();
-        }
-        inner.bytes += size;
+        let old = inner.map.get(&key).map(|(old, _)| slot_size(&key, old));
+        inner.map.insert(key, (entry, now));
+        inner.bytes = inner.bytes - old.unwrap_or(0) + size;
         if inner.bytes > self.max_bytes {
-            // Drop expired entries first, then the least recently used until 10% is free.
-            let mut all: Vec<(String, bool, u64, usize)> =
-                inner.map.iter().map(|(k, (e, used))| (k.clone(), e.fresh(), *used, e.size())).collect();
-            all.sort_by_key(|(_, fresh, used, _)| (*fresh, *used));
+            // Drop expired entries first, then the least recently used until 10% is free:
+            // the entries in the order they go (no copy of their keys is made), up to
+            // the last one that has to, then all those up to it.
+            let mut all: Vec<(bool, u64, usize)> = inner.map.iter().map(|(k, (e, used))| (e.fresh(), *used, slot_size(k, e))).collect();
+            all.sort_unstable_by_key(|(fresh, used, _)| (*fresh, *used));
             let goal = self.max_bytes / 10 * 9;
-            for (k, _, _, sz) in all {
-                if inner.bytes <= goal {
+            let mut left = inner.bytes;
+            let mut last = None;
+            for (fresh, used, sz) in all {
+                if left <= goal {
                     break;
                 }
-                inner.map.remove(&k);
-                inner.bytes -= sz;
+                left -= sz;
+                last = Some((fresh, used));
+            }
+            if let Some(last) = last {
+                let inner = &mut *inner;
+                let mut bytes = inner.bytes;
+                // (an entry that went stale meanwhile may go too)
+                inner.map.retain(|k, (e, used)| {
+                    let goes = (e.fresh(), *used) <= last;
+                    if goes {
+                        bytes -= slot_size(k, e);
+                    }
+                    !goes
+                });
+                inner.bytes = bytes;
             }
         }
     }
@@ -643,7 +675,7 @@ impl Cache {
     pub fn remove(&self, key: &str) {
         let mut inner = self.inner.lock().unwrap();
         if let Some((old, _)) = inner.map.remove(key) {
-            inner.bytes -= old.size();
+            inner.bytes -= slot_size(key, &old);
         }
         drop(inner);
         if let Some(disk) = &self.disk {
@@ -662,7 +694,7 @@ impl Cache {
             gone += usize::from(doomed && is_object(&e.piece));
             !doomed
         });
-        inner.bytes = inner.map.values().map(|(e, _)| e.size()).sum();
+        inner.bytes = inner.map.iter().map(|(k, (e, _))| slot_size(k, e)).sum();
         drop(inner);
         if let Some(disk) = &self.disk {
             gone = gone.max(disk.remove_where(&|m| pred(&m.zone_id, &m.url)));
@@ -687,7 +719,7 @@ impl Cache {
             gone += usize::from(doomed && is_object(&e.piece));
             !doomed
         });
-        inner.bytes = inner.map.values().map(|(e, _)| e.size()).sum();
+        inner.bytes = inner.map.iter().map(|(k, (e, _))| slot_size(k, e)).sum();
         drop(inner);
         if let Some(disk) = &self.disk {
             gone = gone.max(disk.remove_where(&|m| m.zone_id == zone_id && hit(&m.tags)));
@@ -1224,6 +1256,41 @@ mod tests {
         let inner = cache.inner.lock().unwrap();
         assert!(inner.bytes <= 4000 && !inner.map.is_empty());
         assert!(inner.map.contains_key("big9"));
+    }
+
+    #[test]
+    fn keys_and_headers_count_against_the_size() {
+        let cache = Cache::new(64 * 1024);
+        let entry = |n: usize| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-big", HeaderValue::from_str(&"h".repeat(n)).unwrap());
+            Entry {
+                status: StatusCode::OK,
+                headers,
+                body: Bytes::from_static(b"tiny"),
+                stored: Instant::now(),
+                ttl: Duration::from_secs(60),
+                zone_id: "z".into(),
+                url: "u".into(),
+                piece: None,
+            }
+        };
+        let key = |i: usize| format!("{i}:{}", "k".repeat(2000));
+        cache.put_exact(key(0), entry(4000));
+        let one = cache.inner.lock().unwrap().bytes;
+        assert!(one >= 2000 + 4000 + 4, "{one}");
+        // replacing an entry counts the new one alone
+        cache.put_exact(key(0), entry(1000));
+        assert!(cache.inner.lock().unwrap().bytes < one - 2500);
+        for i in 0..100 {
+            cache.put_exact(key(i), entry(4000));
+        }
+        let inner = cache.inner.lock().unwrap();
+        let held: usize = inner.map.iter().map(|(k, (e, _))| k.len() + e.headers.iter().map(|(_, v)| v.len()).sum::<usize>()).sum();
+        assert!(held <= 64 * 1024 && inner.bytes <= 64 * 1024, "{held} {}", inner.bytes);
+        assert_eq!(inner.bytes, inner.map.iter().map(|(k, (e, _))| slot_size(k, e)).sum::<usize>());
+        // the most recent stay
+        assert!(inner.map.contains_key(&key(99)) && !inner.map.contains_key(&key(0)));
     }
 
     #[test]

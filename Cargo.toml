@@ -51,6 +51,12 @@ encoding_rs = "0.8"
 libc = "0.2"
 memmap2 = "0.9"
 
+# jemalloc on Linux (glibc and musl): it hands freed memory back to the OS
+# (see the `malloc_conf` in src/main.rs) where glibc's arenas keep it.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = "0.6"
+tikv-jemalloc-ctl = "0.6"
+
 [profile.release]
 lto = "thin"
 
