@@ -1630,7 +1630,15 @@ impl Store {
     }
 
     pub async fn export_since_async(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
-        let d = self.data.lock().unwrap().clone();
+        let d = {
+            let d = self.data.lock().unwrap();
+            // what changed since a revision the peer has: those few items, without a
+            // copy of the whole configuration (a full one is still made apart)
+            if !(since_rev == 0 || peer_epoch != Some(d.epoch.as_str()) || since_rev < d.gc_floor_rev) {
+                return export_since_data(&d, since_rev, peer_epoch);
+            }
+            d.clone()
+        };
         let peer_epoch = peer_epoch.map(str::to_string);
         tokio::task::spawn_blocking(move || export_since_data(&d, since_rev, peer_epoch.as_deref()))
             .await
@@ -1643,10 +1651,11 @@ impl Store {
         let path = self.path.clone();
         let clock = self.clock.clone();
         let node = self.sync_node_id();
-        let delta = delta.clone();
+        // read into its own types here, rather than the whole delta copied for the blocking task
+        let (payload, full_resync) = (read_config_payload(delta).map_err(StoreError::Invalid)?, delta.full_resync);
         let accel = self.read_only.load(Ordering::Relaxed);
         let (candidate, snap, ver, changed) = tokio::task::spawn_blocking(move || {
-            let changed = merge_delta_data(&mut candidate, &delta, &clock, &node, accel)
+            let changed = merge_payload_data(&mut candidate, payload, full_resync, &clock, &node, accel)
                 .map_err(StoreError::Invalid)?;
             if !changed {
                 return Ok::<_, StoreError>((candidate, None, None, false));
@@ -4220,16 +4229,31 @@ fn merge_delta_data(
     d: &mut Data,
     delta: &DomainDelta,
     clock: &HlcClock,
+    sync_node: &str,
+    is_accelerate: bool,
+) -> Result<bool, String> {
+    merge_payload_data(d, read_config_payload(delta)?, delta.full_resync, clock, sync_node, is_accelerate)
+}
+
+/// A configuration delta's payload, read from the delta as it is (not from a copy of it).
+fn read_config_payload(delta: &DomainDelta) -> Result<ConfigDeltaPayload, String> {
+    ConfigDeltaPayload::deserialize(&delta.payload).map_err(|e| e.to_string())
+}
+
+fn merge_payload_data(
+    d: &mut Data,
+    payload: ConfigDeltaPayload,
+    full_resync: bool,
+    clock: &HlcClock,
     _sync_node: &str,
     is_accelerate: bool,
 ) -> Result<bool, String> {
-    let payload: ConfigDeltaPayload = serde_json::from_value(delta.payload.clone()).map_err(|e| e.to_string())?;
     let mut changed = false;
 
     // On full_resync in `accelerate` mode, reconcile deleted items whose tombstones
     // may already have expired on the peer by removing items absent from the full
     // snapshot, in every collection the snapshot covers.
-    if delta.full_resync && is_accelerate {
+    if full_resync && is_accelerate {
         changed |= reconcile_full_snapshot(d, &payload);
     }
 

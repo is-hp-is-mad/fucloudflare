@@ -111,6 +111,17 @@ struct PeerCursor {
     pulled_into: HashMap<String, (String, u64)>,
     pushed_epoch: HashMap<String, String>,
     failing: bool,
+    /// Pushes that failed in a row, and until when the next one waits (see
+    /// [`push_pause`]); a pull that gets through ends the wait.
+    push_failures: u32,
+    push_after: Option<std::time::Instant>,
+}
+
+/// How long pushes to a peer wait after `failures` failed in a row: 3 s,
+/// doubling up to a minute. A peer that does not answer is not handed the
+/// same delta (exported, written and sent anew each time) every few seconds.
+fn push_pause(failures: u32) -> Duration {
+    PULL_EVERY.saturating_mul(1 << failures.saturating_sub(1).min(5)).min(Duration::from_secs(60))
 }
 
 /// How often a peer is pulled from while it has news, and at most how long
@@ -409,6 +420,7 @@ impl PeerSync {
         if self.peers.is_empty() || self.role.is_accelerate() {
             return;
         }
+        // (to every peer, those that failed lately included: it is bounded, and must not wait)
         let _ = tokio::time::timeout(timeout, self.push_all(false)).await;
     }
 
@@ -666,9 +678,28 @@ impl PeerSync {
     }
 
     /// Push local deltas (and telemetry if due) to peer `idx`.
-    async fn push_peer(&self, idx: usize, telemetry: Option<&crate::reports::Report>) -> Result<(), String> {
-        let target = &self.peers[idx];
+    async fn push_peer(&self, idx: usize, telemetry: Option<&crate::reports::Report>, patient: bool) -> Result<(), String> {
         let _one = self.pushing[idx].lock().await;
+        if patient && self.cursors.lock().await[idx].push_after.is_some_and(|at| std::time::Instant::now() < at) {
+            return Err("waiting after failed pushes".into());
+        }
+        let pushed = self.push_peer_now(idx, telemetry).await;
+        let mut cursors = self.cursors.lock().await;
+        let c = &mut cursors[idx];
+        match &pushed {
+            Ok(false) => {}
+            Ok(true) => (c.push_failures, c.push_after) = (0, None),
+            Err(_) => {
+                c.push_failures = c.push_failures.saturating_add(1);
+                c.push_after = Some(std::time::Instant::now() + push_pause(c.push_failures));
+            }
+        }
+        pushed.map(drop)
+    }
+
+    /// Push what there is to push to peer `idx`: true when something was sent.
+    async fn push_peer_now(&self, idx: usize, telemetry: Option<&crate::reports::Report>) -> Result<bool, String> {
+        let target = &self.peers[idx];
         let (last_cfg, last_acc, last_doms) = {
             let cursors = self.cursors.lock().await;
             let c = &cursors[idx];
@@ -715,7 +746,7 @@ impl PeerSync {
         }
 
         if cfg_delta.is_none() && acc_delta.is_none() && dom_deltas.is_empty() && telemetry.is_none() {
-            return Ok(());
+            return Ok(false);
         }
 
         let (ms, seq) = self.clock.current();
@@ -755,7 +786,7 @@ impl PeerSync {
             cursors[idx].pushed_epoch.extend(epochs);
             self.cursors_dirty.store(true, Ordering::Relaxed);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// This node's report, when one is due, and the usage it tells of.
@@ -814,7 +845,7 @@ impl PeerSync {
         let report = tele.as_ref().map(|(r, _)| r);
         let mut futs = Vec::with_capacity(self.peers.len());
         for idx in 0..self.peers.len() {
-            futs.push(self.push_peer(idx, report));
+            futs.push(self.push_peer(idx, report, include_telemetry));
         }
         let results = futures_join_all(futs).await;
         // a peer keeps its report for the others to fetch (see crate::reports): told, once it is kept
@@ -953,7 +984,7 @@ impl PeerSync {
             tokio::spawn(async move {
                 loop {
                     this.push_to[idx].notified().await;
-                    if let Err(e) = this.push_peer(idx, None).await {
+                    if let Err(e) = this.push_peer(idx, None, true).await {
                         tracing::debug!("sync push to {} failed: {e}", this.peers[idx].host);
                     }
                 }
@@ -991,7 +1022,10 @@ impl PeerSync {
             first = false;
             let (adopted, busy) = match self.pull_peer(idx).await {
                 Ok(pulled) => {
-                    self.cursors.lock().await[idx].failing = false;
+                    let mut cursors = self.cursors.lock().await;
+                    cursors[idx].failing = false;
+                    // it answers again: what waits for it is pushed at the next chance
+                    cursors[idx].push_after = None;
                     pulled
                 }
                 Err(e) => {
@@ -1055,6 +1089,12 @@ mod tests {
         }
         assert_eq!(seen, [6, 9, 12, 15, 15, 15]);
         assert_eq!(next_pull_pause(pause, true), PULL_EVERY);
+    }
+
+    #[test]
+    fn pushes_to_a_peer_that_fails_wait_longer_each_time() {
+        let waits: Vec<u64> = (1..=8).map(|n| push_pause(n).as_secs()).collect();
+        assert_eq!(waits, [3, 6, 12, 24, 48, 60, 60, 60]);
     }
 
     fn delta(domain: &str, rev: u64) -> DomainDelta {

@@ -1142,7 +1142,7 @@ impl SyncProvider for D1Store {
         if delta.domain != "d1" {
             return Err("wrong domain for D1Store".into());
         }
-        let payload: D1DeltaPayload = serde_json::from_value(delta.payload.clone()).map_err(|e| e.to_string())?;
+        let payload = D1DeltaPayload::deserialize(&delta.payload).map_err(|e| e.to_string())?;
         self.merge_payload(payload, clock)
     }
 }
