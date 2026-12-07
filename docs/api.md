@@ -3154,7 +3154,8 @@ GET   /auth_service/clients                      the apps: client_id, name, redi
                                                  the fields below (allow_url_auth: whether it is set),
                                                  admins_not_listed
 PATCH /auth_service/clients/{client_id}/policy   {"allow_all", "allow_list", "allow_url", "allow_url_auth",
-                                                 "login_methods", "mfa_policy", "mfa_methods", "passkey_skips_mfa"}
+                                                 "login_methods", "mfa_policy", "mfa_methods", "passkey_skips_mfa",
+                                                 "trusted"}
 ```
 
 The `PATCH` answers the app as `GET` lists it, with the warning below in
@@ -3169,7 +3170,8 @@ page's own API takes:
  "login_methods": ["password", "passkey", "oauth", "oauth:github"],
  "mfa_policy": "off" | "if_present" | "required",
  "mfa_methods": ["totp", "passkey", "password", "oauth", "oauth:github"],
- "passkey_skips_mfa": true}
+ "passkey_skips_mfa": true,
+ "trusted": true}
 {"action": "user-reset-mfa", "id": "<user id>"}
 {"action": "email-verify", "id": "<user id>", "email": "a@example.com", "verified": true}
 {"action": "email-add",    "id": "<user id>", "email": "a@example.com"}
@@ -3177,7 +3179,9 @@ page's own API takes:
 ```
 
 Every field may be left out (it keeps its value); an unknown method or
-policy answers 400 `invalid_request`.
+policy answers 400 `invalid_request`. `trusted` skips the consent screen
+for the app; turned off, the app's earlier consents are cleared, so its
+users see the screen on their next sign-in (the panel's own app too).
 
 Who:
 

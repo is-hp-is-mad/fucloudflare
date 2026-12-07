@@ -670,7 +670,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "fucf_auth_client_policy_update",
         title: "Change who may sign in to an app",
-        description: "Change one app's sign-in policy in the built-in sign-in service: {\"allow_all\": false, \"allow_list\": [user names, user ids or verified e-mail addresses], \"allow_url\": a URL answering who may, \"allow_url_auth\": its Authorization value (\"-\" clears it), \"login_methods\": [\"password\", \"passkey\", \"oauth\" or \"oauth:<provider>\"], \"mfa_policy\": \"off\" | \"if_present\" | \"required\", \"mfa_methods\": [\"totp\", \"passkey\", \"password\", \"oauth\" or \"oauth:<provider>\"], \"passkey_skips_mfa\": true}. Only what is given changes; an app nobody could sign in to is refused. Administrators only.",
+        description: "Change one app's sign-in policy in the built-in sign-in service: {\"allow_all\": false, \"allow_list\": [user names, user ids or verified e-mail addresses], \"allow_url\": a URL answering who may, \"allow_url_auth\": its Authorization value (\"-\" clears it), \"login_methods\": [\"password\", \"passkey\", \"oauth\" or \"oauth:<provider>\"], \"mfa_policy\": \"off\" | \"if_present\" | \"required\", \"mfa_methods\": [\"totp\", \"passkey\", \"password\", \"oauth\" or \"oauth:<provider>\"], \"passkey_skips_mfa\": true, \"trusted\": true (skip the consent screen; false shows it again and clears earlier consents)}. Only what is given changes; an app nobody could sign in to is refused. Administrators only.",
         method: "PATCH",
         path: "/auth_service/clients/{client_id}/policy",
         args: &[

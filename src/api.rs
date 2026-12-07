@@ -2852,7 +2852,7 @@ async fn list_auth_clients(State(st): St) -> ApiResult {
 
 /// `PATCH /auth_service/clients/{client_id}/policy`: change who may sign in to one app, and how.
 async fn patch_auth_client_policy(State(st): St, Path(client_id): Path<String>, bytes: Bytes) -> ApiResult {
-    const FIELDS: &[&str] = &["allow_all", "allow_list", "allow_url", "allow_url_auth", "login_methods", "mfa_policy", "mfa_methods", "passkey_skips_mfa"];
+    const FIELDS: &[&str] = &["allow_all", "allow_list", "allow_url", "allow_url_auth", "login_methods", "mfa_policy", "mfa_methods", "passkey_skips_mfa", "trusted"];
     let Value::Object(mut b) = body::<Value>(&bytes)? else { return Err(bad("the body must be an object")) };
     if let Some(k) = b.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(bad(format!("unknown field '{k}' (known: {})", FIELDS.join(", "))));
@@ -10972,6 +10972,12 @@ pub(crate) mod tests {
         let v = json_of(&b);
         assert_eq!((v["result"]["allow_list"].clone(), v["result"]["mfa_policy"].clone(), v["result"]["allow_url_auth"].clone()), (json!(["bob"]), json!("required"), json!(true)));
         assert!(!String::from_utf8_lossy(&b).contains("s3cret"), "the list's Authorization is never answered");
+        // the consent screen of an app, on and off
+        let (sc, b) = call(&mut app, "PATCH", policy, json!({ "trusted": false }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["result"]["trusted"], json!(false));
+        let (sc, b) = call(&mut app, "PATCH", policy, json!({ "trusted": true }).to_string().into_bytes()).await;
+        assert_eq!((sc, json_of(&b)["result"]["trusted"].clone()), (StatusCode::OK, json!(true)));
         let (sc, _) = call(&mut app, "PATCH", "/client/v4/auth_service/clients/nope/policy", json!({ "allow_all": true }).to_string().into_bytes()).await;
         assert_eq!(sc, StatusCode::NOT_FOUND);
 
