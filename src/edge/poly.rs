@@ -1025,7 +1025,16 @@ mod tests {
         assert_ne!(a, b);
         for s in [&a, &b] {
             assert!(!s.contains('$') || !s.contains("$work"), "no template names left");
-            assert!(!s.contains("#{") && !s.contains("#k{"));
+            // no slot left as written (`#{name}`, `#k{name}`); the encoded
+            // table may hold a '#' before a '{' by chance, so only a whole
+            // slot name counts
+            let slot_left = |open: &str| {
+                s.match_indices(open).any(|(at, _)| {
+                    let rest = &s[at + open.len()..];
+                    rest.find('}').is_some_and(|end| end > 0 && rest[..end].bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+                })
+            };
+            assert!(!slot_left("#{") && !slot_left("#k{"));
             assert!(!s.contains("abc.def"), "the ticket is in the table, encoded");
             assert!(!s.contains("challenge-platform"));
             assert!(!s.contains("getBoundingClientRect"));

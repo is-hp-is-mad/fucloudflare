@@ -628,7 +628,29 @@ impl From<StoreError> for ApiError {
 type ApiResult = Result<Json<Value>, ApiError>;
 
 fn ok(result: Value) -> ApiResult {
-    Ok(Json(json!({ "success": true, "errors": [], "messages": [], "result": result })))
+    // the result is moved in: json! would copy the whole tree first
+    let mut m = serde_json::Map::new();
+    m.insert("success".into(), Value::Bool(true));
+    m.insert("errors".into(), Value::Array(Vec::new()));
+    m.insert("messages".into(), Value::Array(Vec::new()));
+    m.insert("result".into(), result);
+    Ok(Json(Value::Object(m)))
+}
+
+/// A success envelope written straight to bytes from a typed result, for the
+/// large answers (replication) where building a Value tree first costs more
+/// than the answer itself.
+fn ok_typed<T: serde::Serialize>(result: &T) -> Result<Response, ApiError> {
+    #[derive(serde::Serialize)]
+    struct Envelope<'a, T> {
+        success: bool,
+        errors: [(); 0],
+        messages: [(); 0],
+        result: &'a T,
+    }
+    let bytes = serde_json::to_vec(&Envelope { success: true, errors: [], messages: [], result })
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, 1000, e.to_string()))?;
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
 fn bad(msg: impl Into<String>) -> ApiError {
@@ -4874,7 +4896,7 @@ const ACCELERATE_DOMAINS: [&str; 2] = ["kv", "d1"];
 /// are never sent. A caller with the fleet's token that says it is an
 /// accelerate node (`x-fucf-node-role` or `role=`, what nodes before the
 /// credential send) gets no accounts either, which takes nothing from it.
-async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axum::http::HeaderMap, Query(mut q): Params) -> ApiResult {
+async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axum::http::HeaderMap, Query(mut q): Params) -> Result<Response, ApiError> {
     let bound = who.accelerate_node().map(str::to_string);
     if let Some(node) = &bound {
         if q.get("node").is_some_and(|n| !n.is_empty() && !n.eq_ignore_ascii_case(node)) {
@@ -4954,18 +4976,42 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
     }
 
     let (hlc_ms, hlc_seq) = st.sync.as_ref().map(|s| s.clock.current()).unwrap_or_else(|| st.store.clock().current());
-    ok(json!({
-        "node": st.node(),
-        "role": st.role.as_str(),
-        "version": st.store.version(),
-        "build": env!("CARGO_PKG_VERSION"),
-        "hlc": { "ms": hlc_ms, "seq": hlc_seq },
-        "config": config_delta,
-        "accounts": accounts_delta,
-        "domains": domains_out,
-        "release": release,
-        "commands": commands,
-    }))
+    #[derive(serde::Serialize)]
+    struct Hlc {
+        ms: u64,
+        seq: u64,
+    }
+    #[derive(serde::Serialize)]
+    struct SyncAnswer<C> {
+        node: String,
+        role: &'static str,
+        version: String,
+        build: &'static str,
+        hlc: Hlc,
+        config: Option<crate::sync::DomainDelta>,
+        accounts: Option<crate::sync::DomainDelta>,
+        domains: Vec<crate::sync::DomainDelta>,
+        release: Value,
+        commands: C,
+    }
+    let answer = SyncAnswer {
+        node: st.node(),
+        role: st.role.as_str(),
+        version: st.store.version(),
+        build: env!("CARGO_PKG_VERSION"),
+        hlc: Hlc { ms: hlc_ms, seq: hlc_seq },
+        config: config_delta,
+        accounts: accounts_delta,
+        domains: domains_out,
+        release,
+        commands,
+    };
+    // big deltas are written on a blocking thread, straight to bytes
+    if answer.config.as_ref().is_some_and(|d| d.full_resync) || answer.domains.len() > 2 {
+        tokio::task::spawn_blocking(move || ok_typed(&answer)).await.map_err(|e| bad(e.to_string()))?
+    } else {
+        ok_typed(&answer)
+    }
 }
 
 #[derive(Deserialize)]

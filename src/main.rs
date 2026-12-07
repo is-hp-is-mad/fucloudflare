@@ -72,12 +72,15 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// What jemalloc starts with (it reads this symbol before the first
 /// allocation; `_RJEM_MALLOC_CONF` in the environment still overrides it):
 /// a background thread purges, so memory freed while the node is idle goes
-/// back to the OS too, and freed pages are returned after about a second.
+/// back to the OS too, and freed pages are returned after about five
+/// seconds: with one second, the pages a sync answer (every few seconds)
+/// had just freed were handed back and faulted in again each time, which
+/// on a small node cost more CPU than the answer itself.
 #[cfg(target_os = "linux")]
 #[export_name = "_rjem_malloc_conf"]
 static JEMALLOC_CONF: &u8 = &JEMALLOC_OPTIONS[0];
 #[cfg(target_os = "linux")]
-const JEMALLOC_OPTIONS: &[u8] = b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0\0";
+const JEMALLOC_OPTIONS: &[u8] = b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0\0";
 
 /// fucloudflare: a self-hosted Cloudflare-style edge platform.
 #[derive(Parser)]

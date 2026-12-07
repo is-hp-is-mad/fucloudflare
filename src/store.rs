@@ -3040,7 +3040,15 @@ impl SyncProvider for Store {
     }
 
     fn export_since(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
-        let d = self.data.lock().unwrap().clone();
+        let d = {
+            let d = self.data.lock().unwrap();
+            // a few changed items are copied under the lock; a full export
+            // works from a copy, so writers do not wait on it
+            if !(since_rev == 0 || peer_epoch != Some(d.epoch.as_str()) || since_rev < d.gc_floor_rev) {
+                return export_since_data(&d, since_rev, peer_epoch);
+            }
+            d.clone()
+        };
         export_since_data(&d, since_rev, peer_epoch)
     }
 

@@ -103,7 +103,7 @@ mod tests {
         if std::env::var_os("_RJEM_MALLOC_CONF").is_some() {
             return;
         }
-        assert_eq!(allocator(), "jemalloc (background_thread true, dirty_decay_ms 1000, muzzy_decay_ms 0)");
+        assert_eq!(allocator(), "jemalloc (background_thread true, dirty_decay_ms 5000, muzzy_decay_ms 0)");
     }
 
     const MIB: u64 = 1 << 20;
