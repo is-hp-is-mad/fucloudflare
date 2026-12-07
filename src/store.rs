@@ -4117,7 +4117,17 @@ fn observe_meta(clock: &HlcClock, m: &mut SyncMeta, now_ms: u64) {
     }
 }
 
-fn merge_collection<T>(
+/// Two copies of one item stamped alike that still differ (one was read by
+/// a build that did not know some of its fields, and lost them): the same
+/// one is kept everywhere, the longer (the one with more in it), then the
+/// greater, so that the copies come to agree instead of each node keeping
+/// its own for good.
+fn same_stamp_beats<T: Serialize>(incoming: &T, current: &T) -> bool {
+    let (Ok(a), Ok(b)) = (serde_json::to_vec(incoming), serde_json::to_vec(current)) else { return false };
+    (a.len(), &a) > (b.len(), &b)
+}
+
+fn merge_collection<T: Serialize>(
     d_local_rev: &mut u64,
     clock: &HlcClock,
     active: &mut Vec<T>,
@@ -4141,7 +4151,15 @@ fn merge_collection<T>(
             .into_iter()
             .chain(tombs.get(&k))
             .max_by(|a, b| a.version_key().cmp(&b.version_key()));
-        if cur_best.is_none_or(|b| in_meta.wins_over(b)) {
+        let wins = match cur_best {
+            None => true,
+            Some(b) if in_meta.wins_over(b) => true,
+            Some(b) if in_meta.version_key() == b.version_key() && !tombs.get(&k).is_some_and(|t| t.version_key() == b.version_key()) => {
+                active.iter().find(|x| key_of(x) == k).is_some_and(|cur| same_stamp_beats(&item, cur))
+            }
+            Some(_) => false,
+        };
+        if wins {
             *d_local_rev = d_local_rev.saturating_add(1);
             sync_mut(&mut item).local_rev = *d_local_rev;
             sync_mut(&mut item).deleted = false;
@@ -4743,6 +4761,55 @@ mod tests {
         assert!(reopened.snapshot().find_zone("a.b.example.com").is_some());
         assert!(reopened.snapshot().find_zone("example.org").is_none());
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn copies_stamped_alike_that_differ_come_to_agree() {
+        let a = temp_store();
+        a.set_sync_node_id("sgp".into());
+        let b = temp_store();
+        b.set_sync_node_id("us2".into());
+        let z = a.create_zone("alike.test").unwrap();
+        let mut input = rec("www", "A", "1.1.1.1");
+        input.comment = Some("kept".into());
+        let (_, r) = a.create_record(&z.id, input).unwrap();
+        assert!(b.merge_delta(&a.export_since(0, None).unwrap(), &b.clock()).unwrap());
+        assert!(!a.merge_delta(&b.export_since(0, None).unwrap(), &a.clock()).unwrap());
+        assert_eq!(a.version(), b.version());
+
+        // whole pulls both ways until neither takes anything more (a few rounds at most)
+        let settle = |a: &Store, b: &Store| {
+            for _ in 0..4 {
+                let took_b = b.merge_delta(&a.export_since(0, None).unwrap(), &b.clock()).unwrap();
+                let took_a = a.merge_delta(&b.export_since(0, None).unwrap(), &a.clock()).unwrap();
+                if !took_a && !took_b {
+                    return;
+                }
+            }
+            panic!("still taking each other's copies");
+        };
+        let comment = |s: &Store| s.get_record(&z.id, &r.id).unwrap().1.comment;
+        let stamp = |s: &Store| s.get_record(&z.id, &r.id).unwrap().1.sync.version_key().0;
+
+        // b read it with a build that did not know a field: same stamp, less in it
+        b.data.lock().unwrap().records.iter_mut().find(|x| x.id == r.id).unwrap().comment = None;
+        // the copy with less in it is not taken over the fuller one
+        a.merge_delta(&b.export_since(0, None).unwrap(), &a.clock()).unwrap();
+        assert_eq!(comment(&a).as_deref(), Some("kept"));
+        // the fuller one is taken over it, stamp and all, and the two come to agree
+        settle(&a, &b);
+        assert_eq!(comment(&b).as_deref(), Some("kept"));
+        assert_eq!(stamp(&a), stamp(&b));
+        assert_eq!(a.version(), b.version());
+
+        // two copies of one length: the same one is kept on both sides
+        let set = |s: &Store, c: &str| s.data.lock().unwrap().records.iter_mut().find(|x| x.id == r.id).unwrap().comment = Some(c.into());
+        set(&a, "aaaa");
+        set(&b, "bbbb");
+        settle(&a, &b);
+        assert_eq!(comment(&a).as_deref(), Some("bbbb"));
+        assert_eq!(comment(&b).as_deref(), Some("bbbb"));
+        assert_eq!(a.version(), b.version());
     }
 
     #[test]
