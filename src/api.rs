@@ -5642,7 +5642,15 @@ fn tunnel_json(st: &ApiState, t: &crate::tunnel::Tunnel) -> Value {
 }
 
 fn connection_json(c: &crate::edge::tunnel::ConnInfo) -> Value {
-    json!({ "id": c.id, "colo_name": c.node, "opened_at": c.opened_at, "client_version": c.client_version, "origin_ip": c.origin_ip, "is_pending_reconnect": false })
+    let mut v = json!({ "id": c.id, "colo_name": c.node, "opened_at": c.opened_at, "client_version": c.client_version, "origin_ip": c.origin_ip, "is_pending_reconnect": false });
+    // what the client runs and how it is, as it told its node (clients before that tell nothing)
+    if !c.client_exe.is_empty() {
+        v["client_exe"] = json!(c.client_exe);
+    }
+    if let Some(status) = &c.client_status {
+        v["client_status"] = status.clone();
+    }
+    v
 }
 
 /// The token a client connects with, for `secret`.

@@ -310,6 +310,29 @@ impl Updater {
         signed && std::fs::read(self.dir.join(sha256)).is_ok_and(|bytes| sha256_hex(&bytes) == sha256)
     }
 
+    /// The signature of a release on disk here, if it holds (a binary
+    /// rolled out to this node has one; one installed by hand has none).
+    pub fn signature_of(&self, sha256: &str) -> Option<String> {
+        let key = self.key.as_ref()?;
+        if !is_digest(sha256) {
+            return None;
+        }
+        let sig = std::fs::read_to_string(self.dir.join(format!("{sha256}.sig"))).ok()?;
+        verify(key, sha256, &sig).is_ok().then(|| sig.trim().to_string())
+    }
+
+    /// How long a release on trial has to stay up (tunnel clients take longer to prove themselves).
+    pub fn set_trial(&mut self, trial: Duration) {
+        if std::env::var_os("FUCF_RELEASE_TRIAL").is_none() {
+            self.trial = trial;
+        }
+    }
+
+    /// The binary the service manager starts (what is turned into to start over).
+    pub fn launcher(&self) -> &Path {
+        &self.launcher
+    }
+
     /// Check a release and put it on disk (running it is another matter).
     pub fn install(&self, sha256: &str, signature: &str, bytes: &[u8]) -> Result<(), String> {
         let key = self.key.as_ref().ok_or("no release key is configured on this node (--release-key): updates are off")?;

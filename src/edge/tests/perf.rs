@@ -127,7 +127,12 @@ async fn perf_edge_requests() {
     let mut tls = (*tls::client_config(false).unwrap()).clone();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let token = Token { tunnel: t.id.clone(), secret, host: "example.com".into() };
-    let opts = client::Options { token, url: None, edges: vec![format!("127.0.0.1:{}", env.tls_port)], connections: 1, port: env.tls_port, tls: Some(Arc::new(tls)) };
+    let mut opts = client::Options::new(token);
+    opts.edges = vec![format!("127.0.0.1:{}", env.tls_port)];
+    opts.connections = 1;
+    opts.port = env.tls_port;
+    opts.tls = Some(Arc::new(tls));
+    opts.relaunch = false;
     tokio::spawn(client::run(opts));
     for _ in 0..200 {
         if env.edge.tunnels.local(&t.id).len() == 1 {

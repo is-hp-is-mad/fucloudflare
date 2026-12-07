@@ -6,19 +6,36 @@
 //! HTTP/2 and this side answers: by the ingress rules the edge sends down
 //! the connection, else by `--url`. It opens nothing of a node's own (no
 //! store, no DNS, no listeners).
+//!
+//! Which nodes ([`super::select`]): every [`Options::probe_every`] each node
+//! it knows of is measured ([`super::PROBE_PATH`]); a connection goes to the
+//! best node no other one holds, moves at once when its node goes down and
+//! after a while when another is clearly better (the new connection is up
+//! before the old one is let go), and a connection that lasted and then
+//! drops is opened again at once, elsewhere. The nodes it learned are kept
+//! in the state directory for the next start.
+//!
+//! Updates ([`super::update`]): with a state directory and the release key,
+//! it takes the binary the fleet agrees on from a node, on trial.
 
-use super::{route, validate_ingress, IngressRule, Service, Token, CLIENT_HEADER, CONNECT_PATH, CONTROL_HEADER, EDGES_HEADER};
+use super::select::{Move, Selector};
+use super::update::{self, Decision, Facts, Offer, Tracker};
+use super::{route, validate_ingress, IngressRule, ProbeAnswer, Service, Token, CLIENT_HEADER, CONNECT_PATH, CONTROL_HEADER, EDGES_HEADER, EXE_HEADER, FEATURES_HEADER, NODES_HEADER, NODE_HEADER, PROBE_PATH, RELEASE_PATH};
 use crate::edge::upstream::{Target, Tls, Upstream};
+use crate::release::Updater;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::edge::Body;
 
@@ -27,11 +44,22 @@ pub const MAX_CONNECTIONS: usize = 8;
 /// The first wait before connecting again, doubled up to [`MAX_BACKOFF`].
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
-/// A connection that lasted this long starts the waits over.
+/// A connection that lasted this long is opened again at once when it drops,
+/// and starts the waits over.
 const STABLE: Duration = Duration::from_secs(60);
 /// HTTP/2 pings, and how long an answer to one may take.
-const PING_EVERY: Duration = Duration::from_secs(20);
-const PING_TIMEOUT: Duration = Duration::from_secs(20);
+const PING_EVERY: Duration = Duration::from_secs(15);
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+/// A connection that is let go (its slot moved) has this long for the requests on it.
+const DRAIN: Duration = Duration::from_secs(30);
+/// Before a new binary takes over, the connections have this long to end.
+const DRAIN_FOR_UPDATE: Duration = Duration::from_secs(5);
+/// A binary that could not be fetched is tried again after this long.
+const FETCH_AGAIN: Duration = Duration::from_secs(600);
+/// A probe takes at most this long.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// At most this many nodes are remembered and measured.
+const MAX_NODES: usize = 32;
 
 /// How the client runs.
 #[derive(Clone)]
@@ -48,6 +76,59 @@ pub struct Options {
     pub port: u16,
     /// TLS to the edge; none: TLS 1.3 checked against the public roots.
     pub tls: Option<Arc<rustls::ClientConfig>>,
+    /// Where the nodes it learned are kept for the next start.
+    pub state_dir: Option<PathBuf>,
+    /// What takes the fleet's releases (see [`super::update`]), or why nothing does.
+    pub updater: Result<Arc<Updater>, &'static str>,
+    /// How often each node is measured.
+    pub probe_every: Duration,
+    /// How long a release must have been the fleet's before it is taken.
+    pub soak: Duration,
+    /// Set once a connection got its configuration (what a new binary's trial asks).
+    pub configured: Arc<AtomicBool>,
+    /// Turn into a release once it is installed (tests: stop there instead).
+    pub relaunch: bool,
+}
+
+impl Options {
+    /// The defaults, for `token`: no `--url`, the edge's own nodes, two connections.
+    pub fn new(token: Token) -> Options {
+        Options {
+            token,
+            url: None,
+            edges: Vec::new(),
+            connections: 2,
+            port: 443,
+            tls: None,
+            state_dir: None,
+            updater: Err("updates are not set up"),
+            probe_every: super::select::PROBE_EVERY,
+            soak: update::SOAK,
+            configured: Arc::new(AtomicBool::new(false)),
+            relaunch: true,
+        }
+    }
+}
+
+/// The nodes the client knows of.
+#[derive(Default)]
+struct Nodes {
+    /// What the token's host name resolved to last.
+    resolved: Vec<SocketAddr>,
+    /// Named by an edge (or remembered from before), with their names.
+    named: Vec<(String, SocketAddr)>,
+    /// Named by an edge before nodes had names in the tunnel's protocol.
+    bare: Vec<SocketAddr>,
+}
+
+/// Where updates stand.
+#[derive(Default)]
+struct UpdateState {
+    tracker: Tracker,
+    last: Option<Decision>,
+    busy: bool,
+    /// The last attempt failed: why, and when.
+    failed: Option<(String, Instant)>,
 }
 
 /// What the connections share.
@@ -57,16 +138,39 @@ struct Shared {
     url: Option<Service>,
     /// The rules the edge sent last.
     ingress: RwLock<Vec<IngressRule>>,
-    /// Addresses the edge named, newest list last.
-    discovered: Mutex<Vec<SocketAddr>>,
+    /// The panel's switch, as the edge sent it last (nodes before it send nothing: on).
+    follow: AtomicBool,
+    nodes: Mutex<Nodes>,
+    selector: Mutex<Selector>,
     /// Addresses a connection is open (or opening) to.
     busy: Mutex<HashSet<SocketAddr>>,
+    /// Per slot: the node its connection is open to, and since when.
+    slots: Mutex<Vec<Option<(SocketAddr, Instant)>>>,
+    /// Per slot: where the probes say it should go.
+    moves: Vec<mpsc::Sender<Move>>,
     upstream: Upstream,
     tls: Arc<rustls::ClientConfig>,
     /// Addresses whose last connection failed, and when: tried after the others.
-    failed: Mutex<std::collections::HashMap<SocketAddr, Instant>>,
+    failed: Mutex<HashMap<SocketAddr, Instant>>,
     /// What the last lookup of the token's host name gave, to log only changes.
     looked_up: Mutex<Option<Result<Vec<SocketAddr>, String>>>,
+    /// The first probe round is done.
+    probed: watch::Sender<bool>,
+    /// A new binary is about to take over: connections end, none opens.
+    leaving: watch::Sender<bool>,
+    update: Mutex<UpdateState>,
+}
+
+impl Shared {
+    /// The digest of the running binary, when updates are set up (else not worth reading it).
+    fn exe(&self) -> Option<&str> {
+        self.opts.updater.as_ref().ok().map(|u| u.own()).filter(|e| !e.is_empty())
+    }
+
+    /// The name of a node, else its address.
+    fn name_of(&self, addr: &SocketAddr) -> String {
+        self.selector.lock().unwrap().stats(addr).and_then(|s| s.name.clone()).unwrap_or_else(|| addr.to_string())
+    }
 }
 
 /// An address whose connection failed within this long goes after the others.
@@ -214,25 +318,700 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         None => default_tls()?,
     };
     let connections = opts.connections.clamp(1, MAX_CONNECTIONS);
+    let (moves, receivers): (Vec<_>, Vec<_>) = (0..connections).map(|_| mpsc::channel(4)).unzip();
+    let mut nodes = Nodes::default();
+    let mut selector = Selector::default();
+    if opts.edges.is_empty() {
+        nodes.named = remembered(opts.state_dir.as_deref(), opts.port);
+        for (name, addr) in &nodes.named {
+            selector.name(*addr, name);
+        }
+    }
+    match &opts.updater {
+        Ok(u) => tracing::info!(exe = %short(u.own()), "tunnel client follows the fleet's releases (unless the panel turns it off for this tunnel)"),
+        Err(why) => tracing::info!("tunnel client does not update itself: {why}"),
+    }
     let shared = Arc::new(Shared {
         opts,
         url,
         ingress: RwLock::new(Vec::new()),
-        discovered: Mutex::new(Vec::new()),
+        follow: AtomicBool::new(true),
+        nodes: Mutex::new(nodes),
+        selector: Mutex::new(selector),
         busy: Mutex::new(HashSet::new()),
+        slots: Mutex::new(vec![None; connections]),
+        moves,
         upstream: Upstream::new()?,
         tls,
         failed: Mutex::new(Default::default()),
         looked_up: Mutex::new(None),
+        probed: watch::channel(false).0,
+        leaving: watch::channel(false).0,
+        update: Mutex::default(),
     });
+    tokio::spawn(probe_loop(shared.clone()));
     let mut slots = Vec::new();
-    for slot in 0..connections {
-        slots.push(tokio::spawn(keep_up(shared.clone(), slot)));
+    for (slot, moves) in receivers.into_iter().enumerate() {
+        slots.push(tokio::spawn(keep_up(shared.clone(), slot, moves)));
     }
     for s in slots {
         let _ = s.await;
     }
     Ok(())
+}
+
+/// The first 12 hex digits of a digest, as releases are named.
+fn short(exe: &str) -> &str {
+    &exe[..exe.len().min(12)]
+}
+
+/// The nodes remembered from before (`<state dir>/nodes.json`).
+fn remembered(dir: Option<&std::path::Path>, port: u16) -> Vec<(String, SocketAddr)> {
+    #[derive(serde::Deserialize)]
+    struct Kept {
+        node: String,
+        addr: String,
+    }
+    let Some(dir) = dir else { return Vec::new() };
+    let kept: Vec<Kept> = std::fs::read(dir.join("nodes.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    kept.into_iter().filter_map(|k| Some((k.node, parse_addr(&k.addr, port)?))).take(MAX_NODES).collect()
+}
+
+fn remember(dir: Option<&std::path::Path>, named: &[(String, SocketAddr)]) {
+    let Some(dir) = dir else { return };
+    let list: Vec<serde_json::Value> = named.iter().map(|(n, a)| serde_json::json!({ "node": n, "addr": a.to_string() })).collect();
+    let (path, tmp) = (dir.join("nodes.json"), dir.join("nodes.json.tmp"));
+    let written = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&tmp, serde_json::to_vec(&list).unwrap_or_default())).and_then(|_| std::fs::rename(&tmp, &path));
+    if let Err(e) = written {
+        tracing::debug!("cannot keep the nodes in {}: {e}", path.display());
+    }
+}
+
+/// Every address to measure and connect to: the `--edge` ones, else the
+/// token's host name's and the nodes named.
+fn candidates(shared: &Shared) -> Vec<SocketAddr> {
+    let opts = &shared.opts;
+    let fixed: Vec<SocketAddr> = opts.edges.iter().filter_map(|e| parse_addr(e, opts.port)).collect();
+    if !fixed.is_empty() {
+        return fixed;
+    }
+    let nodes = shared.nodes.lock().unwrap();
+    let mut seen = HashSet::new();
+    nodes.resolved.iter().chain(nodes.named.iter().map(|(_, a)| a)).chain(&nodes.bare).copied().filter(|a| seen.insert(*a)).take(MAX_NODES).collect()
+}
+
+/// Look the token's host name up (logging only changes).
+async fn resolve(shared: &Shared) {
+    let opts = &shared.opts;
+    let host = opts.token.host.as_str();
+    let found = match tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host, opts.port))).await {
+        Ok(Ok(found)) => {
+            let found: Vec<SocketAddr> = found.collect();
+            if found.is_empty() { Err("no addresses".to_string()) } else { Ok(found) }
+        }
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("timed out after 10 s".to_string()),
+    };
+    let others = !shared.nodes.lock().unwrap().named.is_empty();
+    let mut last = shared.looked_up.lock().unwrap();
+    if last.as_ref() != Some(&found) {
+        match &found {
+            Ok(addrs) => tracing::info!(host, addresses = %addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(","), "tunnel edge host name resolved"),
+            Err(e) => tracing::warn!(
+                host,
+                "tunnel connection failed: {}",
+                fail(Stage::Dns, format!("{host} does not resolve ({e}): check this machine's DNS, or give edge addresses with --edge{}", if others { " (the nodes an edge named are tried meanwhile)" } else { "" }))
+            ),
+        }
+        *last = Some(found.clone());
+    }
+    if let Ok(addrs) = found {
+        shared.nodes.lock().unwrap().resolved = addrs;
+    }
+}
+
+/// Until the flag behind `rx` is set (or its sender is gone).
+async fn until_set(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|set| *set).await;
+}
+
+/// A connection being served.
+struct Serving {
+    addr: SocketAddr,
+    since: Instant,
+    stop: Option<oneshot::Sender<()>>,
+    done: tokio::task::JoinHandle<Result<(), Failure>>,
+}
+
+impl Serving {
+    /// Let it go: no new requests, those on it may finish (see [`DRAIN`]).
+    fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+/// One connection slot: connect to the best free node, serve until the
+/// connection ends or the slot is told to move, again.
+async fn keep_up(shared: Arc<Shared>, slot: usize, mut moves: mpsc::Receiver<Move>) {
+    // the first probe round says which nodes are best: a moment for it
+    let _ = tokio::time::timeout(Duration::from_secs(3), until_set(&mut shared.probed.subscribe())).await;
+    let mut leaving = shared.leaving.subscribe();
+    let mut backoff = MIN_BACKOFF;
+    let mut current: Option<Serving> = None;
+    loop {
+        let left = *leaving.borrow();
+        if left {
+            if let Some(mut c) = current.take() {
+                c.stop();
+                let _ = c.done.await;
+            }
+            return;
+        }
+        let Some(cur) = current.as_mut() else {
+            match open_next(&shared, slot).await {
+                Some(Ok(serving)) => current = Some(serving),
+                Some(Err(())) => {
+                    tokio::time::sleep(jittered(backoff)).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                // nothing free to connect to (yet): the first connection names other nodes
+                None => tokio::time::sleep(jittered(Duration::from_secs(5))).await,
+            }
+            continue;
+        };
+        tokio::select! {
+            ended = &mut cur.done => {
+                let (addr, lasted) = (cur.addr, cur.since.elapsed());
+                current = None;
+                {
+                    let mut slots = shared.slots.lock().unwrap();
+                    if slots[slot].is_some_and(|(a, _)| a == addr) {
+                        slots[slot] = None;
+                    }
+                }
+                match ended.unwrap_or_else(|e| Err(fail(Stage::Tunnel, format!("the connection's task ended: {e}")))) {
+                    Ok(()) => {
+                        shared.failed.lock().unwrap().remove(&addr);
+                        tracing::info!(edge = %addr, node = %shared.name_of(&addr), "tunnel connection closed by the edge (it restarts, updates, or the token was rotated)");
+                    }
+                    Err(e) => {
+                        shared.failed.lock().unwrap().insert(addr, Instant::now());
+                        shared.selector.lock().unwrap().failed(addr);
+                        tracing::warn!(edge = %addr, node = %shared.name_of(&addr), lasted_secs = lasted.as_secs(), "tunnel connection lost: {e}");
+                    }
+                }
+                if lasted >= STABLE {
+                    // it had worked: open one again at once, on the best node left
+                    backoff = MIN_BACKOFF;
+                } else {
+                    tokio::time::sleep(jittered(backoff)).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+            }
+            Some(m) = moves.recv() => {
+                let to = m.to();
+                if to == cur.addr || !shared.busy.lock().unwrap().insert(to) {
+                    continue;
+                }
+                let from = cur.addr;
+                match open(&shared, to).await {
+                    Ok(opened) => {
+                        let mut old = current.replace(serve(shared.clone(), slot, to, opened)).expect("a connection");
+                        match m {
+                            Move::Failover(_) => tracing::warn!(from = %shared.name_of(&from), to = %shared.name_of(&to), "tunnel connection moved: its node is down"),
+                            Move::Better(_) => tracing::info!(from = %shared.name_of(&from), to = %shared.name_of(&to), "tunnel connection moved to a node that has been clearly faster"),
+                        }
+                        old.stop();
+                        tokio::spawn(async move {
+                            let _ = old.done.await;
+                        });
+                    }
+                    Err(e) => {
+                        shared.busy.lock().unwrap().remove(&to);
+                        shared.failed.lock().unwrap().insert(to, Instant::now());
+                        shared.selector.lock().unwrap().failed(to);
+                        tracing::warn!(edge = %to, node = %shared.name_of(&to), "tunnel connection failed (staying on {}): {e}", shared.name_of(&from));
+                    }
+                }
+            }
+            _ = until_set(&mut leaving) => {}
+        }
+    }
+}
+
+/// Open a connection on the best node free for `slot`: `None` when there is none.
+async fn open_next(shared: &Arc<Shared>, slot: usize) -> Option<Result<Serving, ()>> {
+    let mut cands = candidates(shared);
+    if cands.is_empty() && shared.opts.edges.is_empty() {
+        resolve(shared).await;
+        cands = candidates(shared);
+    }
+    let addr = {
+        let mut busy = shared.busy.lock().unwrap();
+        let failed = shared.failed.lock().unwrap();
+        let recent = |a: &SocketAddr| failed.get(a).is_some_and(|at| at.elapsed() < SHUN);
+        let addr = shared.selector.lock().unwrap().pick(&cands, &busy, recent)?;
+        busy.insert(addr);
+        addr
+    };
+    Some(match open(shared, addr).await {
+        Ok(opened) => Ok(serve(shared.clone(), slot, addr, opened)),
+        Err(e) => {
+            shared.busy.lock().unwrap().remove(&addr);
+            shared.failed.lock().unwrap().insert(addr, Instant::now());
+            shared.selector.lock().unwrap().failed(addr);
+            tracing::warn!(edge = %addr, node = %shared.name_of(&addr), "tunnel connection failed: {e}");
+            Err(())
+        }
+    })
+}
+
+/// TCP and TLS to `addr` under the token's host name: the stream, and how
+/// long TCP took to connect (in milliseconds).
+async fn dial(shared: &Shared, addr: SocketAddr, wait: Duration) -> Result<(tokio_rustls::client::TlsStream<tokio::net::TcpStream>, u32), Failure> {
+    let host_name = shared.opts.token.host.as_str();
+    let started = Instant::now();
+    let secs = wait.as_secs();
+    let tcp = match tokio::time::timeout(wait, tokio::net::TcpStream::connect(addr)).await {
+        Err(_) => return Err(fail(Stage::Tcp, format!("no TCP connection within {secs} s: the node is down or its port is filtered (a firewall here, there, or this network blocks the port)"))),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Err(fail(Stage::Tcp, format!("connection refused: nothing listens on {addr} (fucf not running there, or the wrong port)"))),
+        Ok(Err(e)) => return Err(fail(Stage::Tcp, format!("cannot connect: {e} (no route: this network or the node has no IPv{} route?)", if addr.is_ipv6() { 6 } else { 4 }))),
+        Ok(Ok(tcp)) => tcp,
+    };
+    let rtt = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX).max(1);
+    let _ = tcp.set_nodelay(true);
+    let name = rustls::pki_types::ServerName::try_from(shared.opts.token.host.clone()).map_err(|_| fail(Stage::Tls, format!("the token's host name '{host_name}' is not a valid server name: make a new token")))?;
+    match tokio::time::timeout(wait, tokio_rustls::TlsConnector::from(shared.tls.clone()).connect(name, tcp)).await {
+        Err(_) => Err(fail(
+            Stage::Tls,
+            format!("TLS handshake timed out ({secs} s): the node took TCP but did not answer TLS for {host_name}: fucf there is hung or overloaded, or a front holds this name and does not pass it on"),
+        )),
+        Ok(Err(e)) => Err(fail(Stage::Tls, explain_tls(&e, host_name))),
+        Ok(Ok(tls)) => Ok((tls, rtt)),
+    }
+}
+
+/// The `Host` of requests to the edge.
+fn host_header(opts: &Options) -> String {
+    if opts.port == 443 { opts.token.host.clone() } else { format!("{}:{}", opts.token.host, opts.port) }
+}
+
+/// `GET path` of the node at `addr` with the token, on a connection of its
+/// own: the TCP time (ms), the status, the headers and at most `limit` bytes.
+async fn get(shared: &Shared, addr: SocketAddr, path: &str, limit: usize, wait: Duration) -> Result<(u32, StatusCode, HeaderMap, Bytes), String> {
+    let exchange = async {
+        let (tls, rtt) = dial(shared, addr, wait.min(Duration::from_secs(10))).await.map_err(|e| e.to_string())?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(tls)).await.map_err(|e| format!("HTTP/1.1 over TLS did not start: {e}"))?;
+        let driver = tokio::spawn(conn);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header(header::HOST, host_header(&shared.opts))
+            .header(header::AUTHORIZATION, format!("Bearer {}", shared.opts.token.encode()))
+            .header(CLIENT_HEADER, concat!("fucf/", env!("CARGO_PKG_VERSION")))
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| e.to_string())?;
+        let result = async {
+            let resp = sender.send_request(req).await.map_err(|e| format!("the request failed: {e}"))?;
+            let (parts, body) = resp.into_parts();
+            let body = http_body_util::Limited::new(body, limit).collect().await.map_err(|e| format!("the answer did not arrive whole: {e}"))?.to_bytes();
+            Ok::<_, String>((rtt, parts.status, parts.headers, body))
+        }
+        .await;
+        driver.abort();
+        result
+    };
+    tokio::time::timeout(wait, exchange).await.map_err(|_| format!("no whole answer within {} s", wait.as_secs()))?
+}
+
+/// What opening a connection gave.
+struct Opened {
+    io: hyper::upgrade::Upgraded,
+    /// The HTTP/1.1 connection the upgrade came over.
+    driver: tokio::task::JoinHandle<Result<(), hyper::Error>>,
+}
+
+/// Dial `addr` and open the tunnel; learn the nodes the edge names.
+async fn open(shared: &Arc<Shared>, addr: SocketAddr) -> Result<Opened, Failure> {
+    let opts = &shared.opts;
+    let host_name = opts.token.host.as_str();
+    let (tls, _) = dial(shared, addr, Duration::from_secs(10)).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(tls)).await.map_err(|e| fail(Stage::Http, format!("HTTP/1.1 over TLS did not start: {e}")))?;
+    let driver = tokio::spawn(conn.with_upgrades());
+    let key = websocket_key();
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri(CONNECT_PATH)
+        .header(header::HOST, host_header(opts))
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", &key)
+        .header(header::AUTHORIZATION, format!("Bearer {}", opts.token.encode()))
+        .header(CLIENT_HEADER, concat!("fucf/", env!("CARGO_PKG_VERSION")))
+        .header(FEATURES_HEADER, "status");
+    if let Some(exe) = shared.exe() {
+        req = req.header(EXE_HEADER, exe);
+    }
+    let req = req.body(Full::new(Bytes::new())).map_err(|e| fail(Stage::Http, format!("cannot make the connect request: {e}")))?;
+    let resp = match tokio::time::timeout(Duration::from_secs(15), sender.send_request(req)).await {
+        Err(_) => {
+            driver.abort();
+            return Err(fail(Stage::Http, "the edge did not answer the connect request within 15 s (the node is hung or overloaded)"));
+        }
+        Ok(Err(e)) => {
+            driver.abort();
+            return Err(fail(Stage::Http, format!("the connect request failed: {e} (the connection was closed: a front dropped it, or the node restarted)")));
+        }
+        Ok(Ok(resp)) => resp,
+    };
+    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let (parts, body) = resp.into_parts();
+        let body = tokio::time::timeout(Duration::from_secs(5), http_body_util::Limited::new(body, 4096).collect()).await.ok().and_then(Result::ok).map(|b| b.to_bytes()).unwrap_or_default();
+        driver.abort();
+        return Err(explain_refusal(parts.status, &parts.headers, &body, host_name));
+    }
+    let accepted = resp.headers().get("sec-websocket-accept").and_then(|v| v.to_str().ok()) == Some(websocket_accept(&key).as_str());
+    if !accepted {
+        driver.abort();
+        return Err(fail(Stage::Refused, "the answer is an upgrade, but not to this request (a proxy on the way answered it itself)"));
+    }
+    learn_nodes(shared, addr, resp.headers());
+    let io = hyper::upgrade::on(resp).await.map_err(|e| fail(Stage::Http, format!("the upgrade did not complete: {e}")))?;
+    tracing::info!(edge = %addr, node = %shared.name_of(&addr), "tunnel connected");
+    Ok(Opened { io, driver })
+}
+
+/// The nodes an edge named when it took a connection (from `addr`): kept,
+/// with those named before that are still up.
+fn learn_nodes(shared: &Shared, addr: SocketAddr, headers: &HeaderMap) {
+    let opts = &shared.opts;
+    if !opts.edges.is_empty() {
+        return;
+    }
+    let value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let me = value(NODE_HEADER).trim().to_string();
+    let mut named: Vec<(String, SocketAddr)> = value(NODES_HEADER)
+        .split(',')
+        .filter_map(|pair| {
+            let (name, a) = pair.split_once('=')?;
+            Some((name.trim().to_string(), parse_addr(a, opts.port)?))
+        })
+        .filter(|(n, _)| !n.is_empty())
+        .take(MAX_NODES)
+        .collect();
+    let bare: Vec<SocketAddr> = value(EDGES_HEADER).split(',').filter_map(|a| parse_addr(a, opts.port)).take(MAX_NODES).collect();
+    let mut selector = shared.selector.lock().unwrap();
+    if !me.is_empty() {
+        selector.name(addr, &me);
+        if !named.iter().any(|(_, a)| *a == addr) {
+            named.insert(0, (me, addr));
+        }
+    }
+    for (n, a) in &named {
+        selector.name(*a, n);
+    }
+    let mut nodes = shared.nodes.lock().unwrap();
+    if named.is_empty() {
+        if !bare.is_empty() {
+            nodes.bare = bare;
+        }
+        return;
+    }
+    // a node down just now is not named: kept while its probes still answer
+    for (n, a) in &nodes.named {
+        let up = selector.stats(a).is_some_and(|s| s.up() && s.last_ok.is_some_and(|t| t.elapsed() < Duration::from_secs(600)));
+        if up && !named.iter().any(|(_, x)| x == a) && named.len() < MAX_NODES {
+            named.push((n.clone(), *a));
+        }
+    }
+    if nodes.named != named {
+        remember(opts.state_dir.as_deref(), &named);
+        nodes.named = named;
+    }
+    nodes.bare.clear();
+}
+
+/// Serve the edge's requests on an opened connection, in a task of its own.
+fn serve(shared: Arc<Shared>, slot: usize, addr: SocketAddr, opened: Opened) -> Serving {
+    let (stop, stopped) = oneshot::channel();
+    let since = Instant::now();
+    shared.slots.lock().unwrap()[slot] = Some((addr, since));
+    let done = tokio::spawn(async move {
+        let result = serve_h2(&shared, opened, stopped).await;
+        shared.busy.lock().unwrap().remove(&addr);
+        result
+    });
+    Serving { addr, since, stop: Some(stop), done }
+}
+
+async fn serve_h2(shared: &Arc<Shared>, opened: Opened, mut stopped: oneshot::Receiver<()>) -> Result<(), Failure> {
+    let since = Instant::now();
+    let service = {
+        let shared = shared.clone();
+        hyper::service::service_fn(move |req: Request<Incoming>| {
+            let shared = shared.clone();
+            async move { Ok::<_, std::convert::Infallible>(answer(&shared, req).await) }
+        })
+    };
+    let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+    builder
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(PING_EVERY))
+        .keep_alive_timeout(PING_TIMEOUT)
+        .enable_connect_protocol()
+        .adaptive_window(true)
+        .max_concurrent_streams(1000);
+    let conn = builder.serve_connection(opened.io, service);
+    tokio::pin!(conn);
+    let mut leaving = shared.leaving.subscribe();
+    let served = tokio::select! {
+        served = conn.as_mut() => served,
+        drain = async {
+            tokio::select! {
+                Ok(()) = &mut stopped => DRAIN,
+                _ = until_set(&mut leaving) => DRAIN_FOR_UPDATE,
+            }
+        } => {
+            conn.as_mut().graceful_shutdown();
+            // let go: whatever it ends with is no failure
+            let _ = tokio::time::timeout(drain, conn.as_mut()).await;
+            Ok(())
+        }
+    };
+    opened.driver.abort();
+    served.map_err(|e| {
+        let mut text = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(s) = source {
+            text = format!("{text}: {s}");
+            source = s.source();
+        }
+        let why = if e.is_timeout() || text.contains("keep-alive timed out") {
+            format!("the edge stopped answering pings ({}s): the network dropped the connection (NAT timeout, Wi-Fi) or the node hung", PING_TIMEOUT.as_secs())
+        } else if since.elapsed() < Duration::from_secs(10) && text.contains("connection") {
+            format!("the edge ended the tunnel right after the upgrade ({text}): it did not take this client (see the panel's 隧道 > 连接记录)")
+        } else {
+            format!("the tunnel ended: {text}")
+        };
+        fail(Stage::Tunnel, why)
+    })
+}
+
+/// Measure a node: the TCP time and what it answers about itself (nothing
+/// from nodes before the probe); `Err` when it cannot be reached with TLS.
+async fn probe(shared: &Shared, addr: SocketAddr) -> Result<(u32, Option<ProbeAnswer>), ()> {
+    let (rtt, status, _, body) = get(shared, addr, PROBE_PATH, 64 << 10, PROBE_TIMEOUT).await.map_err(|_| ())?;
+    let answer = if status == StatusCode::OK { serde_json::from_slice::<ProbeAnswer>(&body).ok() } else { None };
+    Ok((rtt, answer))
+}
+
+/// Every [`Options::probe_every`]: measure the nodes, move connections that
+/// should go elsewhere, and see about updates.
+async fn probe_loop(shared: Arc<Shared>) {
+    loop {
+        let left = *shared.leaving.borrow();
+        if left {
+            return;
+        }
+        if shared.opts.edges.is_empty() {
+            resolve(&shared).await;
+        }
+        let cands = candidates(&shared);
+        let mut probes = tokio::task::JoinSet::new();
+        for addr in cands.iter().copied() {
+            let shared = shared.clone();
+            probes.spawn(async move { (addr, probe(&shared, addr).await) });
+        }
+        let mut results = Vec::new();
+        while let Some(r) = probes.join_next().await {
+            if let Ok(r) = r {
+                results.push(r);
+            }
+        }
+        let now = Instant::now();
+        {
+            let mut selector = shared.selector.lock().unwrap();
+            for (addr, result) in results {
+                selector.observe(addr, result, now);
+            }
+            let slots = shared.slots.lock().unwrap().clone();
+            let busy = shared.busy.lock().unwrap().clone();
+            for (slot, held) in slots.iter().enumerate() {
+                let Some((addr, since)) = held else { continue };
+                if let Some(m) = selector.move_for(slot, *addr, since.elapsed(), &cands, &busy) {
+                    let _ = shared.moves[slot].try_send(m);
+                }
+            }
+        }
+        shared.probed.send_replace(true);
+        consider_update(&shared, &cands);
+        tokio::time::sleep(jittered(shared.opts.probe_every)).await;
+    }
+}
+
+/// When the file at `path` was written (Unix seconds).
+fn written(path: &std::path::Path) -> Option<u64> {
+    let at = std::fs::metadata(path).ok()?.modified().ok()?;
+    at.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+/// After a probe round: decide about updates, and start one when it is time.
+fn consider_update(shared: &Arc<Shared>, cands: &[SocketAddr]) {
+    let updater = match &shared.opts.updater {
+        Ok(u) => u.clone(),
+        Err(why) => {
+            shared.update.lock().unwrap().last = Some(Decision::Off(why));
+            return;
+        }
+    };
+    let up: Vec<(SocketAddr, Option<ProbeAnswer>)> = {
+        let selector = shared.selector.lock().unwrap();
+        cands.iter().filter_map(|a| selector.stats(a).filter(|s| s.up() && s.last_ok.is_some()).map(|s| (*a, s.answer.clone()))).collect()
+    };
+    let up_refs: Vec<(SocketAddr, Option<&ProbeAnswer>)> = up.iter().map(|(a, x)| (*a, x.as_ref())).collect();
+    let answers: Vec<&ProbeAnswer> = up.iter().filter_map(|(_, x)| x.as_ref()).collect();
+    let key = updater.key();
+    let own = updater.own().to_string();
+    let own_signed = key.as_deref().and_then(|k| update::own_signed(k, &own, updater.signature_of(&own).as_deref(), &answers, written(updater.launcher())));
+    let rejected = updater.rejected();
+    let facts = Facts { enabled: shared.follow.load(Ordering::Relaxed), key: key.as_deref(), own: &own, own_signed, rejected: &rejected, up: &up_refs, soak: shared.opts.soak };
+    let mut state = shared.update.lock().unwrap();
+    let decision = state.tracker.decide(&facts, Instant::now());
+    if state.last.as_ref().map(Decision::summary) != Some(decision.summary()) {
+        match &decision {
+            Decision::Off(why) => tracing::info!("tunnel client updates: off ({why})"),
+            Decision::Refused { exe, why } => tracing::info!("tunnel client updates: not taking the fleet's release {}: {why}", short(exe)),
+            Decision::Soaking { exe, left } => tracing::info!("tunnel client updates: the fleet runs release {}; taking it in {} s if that holds", short(exe), left.as_secs()),
+            Decision::Take(o) => tracing::info!("tunnel client updates: taking the fleet's release {} ({} of {} nodes up run it)", short(&o.exe), o.holders.len(), o.of),
+            Decision::Current | Decision::NoConsensus => {}
+        }
+    }
+    state.last = Some(decision.clone());
+    let Decision::Take(offer) = decision else { return };
+    let retry = state.failed.as_ref().is_none_or(|(_, at)| at.elapsed() >= FETCH_AGAIN);
+    if state.busy || !retry || updater.on_trial() {
+        return;
+    }
+    state.busy = true;
+    tokio::spawn(take(shared.clone(), updater, offer));
+}
+
+/// Fetch the fleet's binary, install it on trial, and turn into it.
+async fn take(shared: Arc<Shared>, updater: Arc<Updater>, offer: Offer) {
+    match fetch_and_install(&shared, &updater, &offer).await {
+        Ok(from) => {
+            tracing::warn!(from = %from, "tunnel client: release {} is installed; starting over as it (on trial: if no connection gets its configuration in {} s, back to {})", short(&offer.exe), update::TRIAL.as_secs(), short(updater.own()));
+            leave(&shared).await;
+            if !shared.opts.relaunch {
+                return;
+            }
+            let failed = tokio::task::spawn_blocking(move || updater.relaunch()).await.unwrap_or_else(|e| e.to_string());
+            tracing::error!("{failed}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            tracing::warn!("tunnel client: cannot take release {}: {e} (trying again in {} min)", short(&offer.exe), FETCH_AGAIN.as_secs() / 60);
+            let mut state = shared.update.lock().unwrap();
+            (state.busy, state.failed) = (false, Some((e, Instant::now())));
+        }
+    }
+}
+
+/// Fetch `offer` from a node that runs it (the best first), check it and
+/// install it as the release to run. Returns the node it came from.
+async fn fetch_and_install(shared: &Shared, updater: &Arc<Updater>, offer: &Offer) -> Result<String, String> {
+    let order = shared.selector.lock().unwrap().ranking(&offer.holders);
+    let mut last = "no node runs it".to_string();
+    for addr in order {
+        let node = shared.name_of(&addr);
+        let bytes = match get(shared, addr, &format!("{RELEASE_PATH}{}", offer.exe), update::MAX_BINARY, Duration::from_secs(900)).await {
+            Ok((_, StatusCode::OK, _, body)) => body,
+            Ok((_, status, ..)) => {
+                last = format!("{node} answered {status}");
+                continue;
+            }
+            Err(e) => {
+                last = format!("{node}: {e}");
+                continue;
+            }
+        };
+        if crate::release::sha256_hex(&bytes) != offer.exe {
+            last = format!("{node} sent a binary that is not the one it runs");
+            continue;
+        }
+        let (u, exe, sig) = (updater.clone(), offer.exe.clone(), offer.signature.clone());
+        tokio::task::spawn_blocking(move || u.install(&exe, &sig, &bytes).and_then(|_| u.activate(&exe))).await.map_err(|e| e.to_string())??;
+        return Ok(node);
+    }
+    Err(last)
+}
+
+/// Let the connections go before the process turns into another binary.
+async fn leave(shared: &Shared) {
+    shared.leaving.send_replace(true);
+    let until = Instant::now() + DRAIN_FOR_UPDATE + Duration::from_secs(1);
+    while Instant::now() < until && !shared.busy.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// How the client is, for the edge to show in the panel: what it runs, its
+/// connections, the nodes as measured (best first) and where updates stand.
+fn status_json(shared: &Shared) -> serde_json::Value {
+    let cands = candidates(shared);
+    let slots = shared.slots.lock().unwrap().clone();
+    let selector = shared.selector.lock().unwrap();
+    let name = |a: &SocketAddr| selector.stats(a).and_then(|s| s.name.clone()).unwrap_or_else(|| a.to_string());
+    let connections: Vec<serde_json::Value> = slots.iter().flatten().map(|(a, since)| serde_json::json!({ "node": name(a), "secs": since.elapsed().as_secs() })).collect();
+    let held: HashSet<SocketAddr> = slots.iter().flatten().map(|(a, _)| *a).collect();
+    let nodes: Vec<serde_json::Value> = selector
+        .ranking(&cands)
+        .iter()
+        .take(MAX_NODES)
+        .map(|a| {
+            let s = selector.stats(a);
+            serde_json::json!({
+                "node": name(a),
+                "up": s.is_none_or(|s| s.up()),
+                "rtt_ms": s.and_then(|s| s.rtt_ms()),
+                "load": s.and_then(|s| s.load()),
+                "exe": s.and_then(|s| s.answer.as_ref()).map(|x| short(&x.exe).to_string()).filter(|e| !e.is_empty()),
+                "connected": held.contains(a),
+            })
+        })
+        .collect();
+    drop(selector);
+    let state = shared.update.lock().unwrap();
+    // the panel's switch counts at once, not only from the next probe round
+    let off = Decision::Off("turned off for this tunnel in the panel");
+    let last = if shared.opts.updater.is_ok() && !shared.follow.load(Ordering::Relaxed) { Some(&off) } else { state.last.as_ref() };
+    let (word, exe) = last.map_or(("waiting", None), Decision::summary);
+    let why = match last {
+        Some(Decision::Off(why)) => Some(why.to_string()),
+        Some(Decision::Refused { why, .. }) => Some(why.to_string()),
+        _ => None,
+    };
+    let left = match last {
+        Some(Decision::Soaking { left, .. }) => Some(left.as_secs()),
+        _ => None,
+    };
+    let on_trial = shared.opts.updater.as_ref().is_ok_and(|u| u.on_trial());
+    serde_json::json!({
+        "exe": shared.exe().map(short),
+        "version": env!("CARGO_PKG_VERSION"),
+        "connections": connections,
+        "nodes": nodes,
+        "update": {
+            "state": if on_trial { "trial" } else { word },
+            "release": exe.map(short),
+            "why": why,
+            "left_secs": left,
+            "error": state.failed.as_ref().map(|(e, _)| e.clone()),
+        },
+    })
 }
 
 /// A random number, for the jitter of the waits.
@@ -248,92 +1027,6 @@ fn jittered(base: Duration) -> Duration {
     let ms = base.as_millis() as u64;
     let spread = ms / 2;
     Duration::from_millis(ms - ms / 4 + u64::from(random_u32()) % spread.max(1))
-}
-
-/// One connection slot: connect, serve until it ends, wait, again.
-async fn keep_up(shared: Arc<Shared>, slot: usize) {
-    let mut backoff = MIN_BACKOFF;
-    loop {
-        let Some(addr) = next_addr(&shared, slot).await else {
-            // nothing free to connect to (yet): the first connection names other nodes
-            tokio::time::sleep(jittered(Duration::from_secs(5))).await;
-            continue;
-        };
-        let started = Instant::now();
-        let outcome = connect_and_serve(&shared, addr).await;
-        shared.busy.lock().unwrap().remove(&addr);
-        match outcome {
-            Ok(()) => {
-                shared.failed.lock().unwrap().remove(&addr);
-                tracing::info!(edge = %addr, "tunnel connection closed by the edge (it restarts, updates, or the token was rotated)");
-            }
-            Err(e) => {
-                shared.failed.lock().unwrap().insert(addr, Instant::now());
-                let lasted = started.elapsed();
-                if e.stage == Stage::Tunnel {
-                    tracing::warn!(edge = %addr, lasted_secs = lasted.as_secs(), "tunnel connection lost: {e}");
-                } else {
-                    tracing::warn!(edge = %addr, "tunnel connection failed: {e}");
-                }
-            }
-        }
-        if started.elapsed() >= STABLE {
-            backoff = MIN_BACKOFF;
-        }
-        tokio::time::sleep(jittered(backoff)).await;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
-    }
-}
-
-/// An address no other slot uses: the `--edge` ones, else (slot 0) the
-/// token's host name and the nodes the edge named.
-async fn next_addr(shared: &Shared, slot: usize) -> Option<SocketAddr> {
-    let opts = &shared.opts;
-    let mut candidates: Vec<SocketAddr> = opts.edges.iter().filter_map(|e| parse_addr(e, opts.port)).collect();
-    if candidates.is_empty() {
-        let discovered = shared.discovered.lock().unwrap().clone();
-        if slot == 0 || discovered.is_empty() {
-            let host = opts.token.host.as_str();
-            let found = match tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host, opts.port))).await {
-                Ok(Ok(found)) => {
-                    let found: Vec<SocketAddr> = found.collect();
-                    if found.is_empty() { Err("no addresses".to_string()) } else { Ok(found) }
-                }
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err("timed out after 10 s".to_string()),
-            };
-            let mut last = shared.looked_up.lock().unwrap();
-            if last.as_ref() != Some(&found) {
-                match &found {
-                    Ok(addrs) => tracing::info!(host, addresses = %addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(","), "tunnel edge host name resolved"),
-                    Err(e) => tracing::warn!(
-                        host,
-                        "tunnel connection failed: {}",
-                        fail(Stage::Dns, format!("{host} does not resolve ({e}): check this machine's DNS, or give edge addresses with --edge{}", if discovered.is_empty() { "" } else { " (the nodes an edge named are tried meanwhile)" }))
-                    ),
-                }
-                *last = Some(found.clone());
-            }
-            candidates.extend(found.unwrap_or_default());
-        }
-        candidates.extend(discovered);
-    }
-    let failed = shared.failed.lock().unwrap().clone();
-    Some(pick_addr(&candidates, slot, &mut shared.busy.lock().unwrap(), &failed))
-        .flatten()
-}
-
-/// The address `slot` takes: one no other slot uses, spread over the
-/// candidates by slot, those whose last connection failed within [`SHUN`]
-/// after the others (the one that failed longest ago first).
-fn pick_addr(candidates: &[SocketAddr], slot: usize, busy: &mut HashSet<SocketAddr>, failed: &std::collections::HashMap<SocketAddr, Instant>) -> Option<SocketAddr> {
-    let mut seen = HashSet::new();
-    let n = candidates.len();
-    let ordered: Vec<SocketAddr> = (0..n).map(|i| candidates[(slot + i) % n]).filter(|a| !busy.contains(a) && seen.insert(*a)).collect();
-    let recent = |a: &SocketAddr| failed.get(a).filter(|at| at.elapsed() < SHUN).copied();
-    let pick = ordered.iter().find(|a| recent(a).is_none()).or_else(|| ordered.iter().min_by_key(|a| recent(a))).copied()?;
-    busy.insert(pick);
-    Some(pick)
 }
 
 /// The `Sec-WebSocket-Key` of a connect request.
@@ -364,113 +1057,6 @@ fn text(status: StatusCode, body: &str) -> Response<Body> {
     resp
 }
 
-/// Dial `addr`, open the tunnel, answer the edge's requests until the connection ends.
-async fn connect_and_serve(shared: &Arc<Shared>, addr: SocketAddr) -> Result<(), Failure> {
-    let opts = &shared.opts;
-    let host_name = opts.token.host.as_str();
-    let tcp = match tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(addr)).await {
-        Err(_) => return Err(fail(Stage::Tcp, "no TCP connection within 10 s: the node is down or its port is filtered (a firewall here, there, or this network blocks the port)")),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Err(fail(Stage::Tcp, format!("connection refused: nothing listens on {addr} (fucf not running there, or the wrong port)"))),
-        Ok(Err(e)) => return Err(fail(Stage::Tcp, format!("cannot connect: {e} (no route: this network or the node has no IPv{} route?)", if addr.is_ipv6() { 6 } else { 4 }))),
-        Ok(Ok(tcp)) => tcp,
-    };
-    let _ = tcp.set_nodelay(true);
-    let name = rustls::pki_types::ServerName::try_from(opts.token.host.clone()).map_err(|_| fail(Stage::Tls, format!("the token's host name '{host_name}' is not a valid server name: make a new token")))?;
-    let tls = match tokio::time::timeout(Duration::from_secs(10), tokio_rustls::TlsConnector::from(shared.tls.clone()).connect(name, tcp)).await {
-        Err(_) => {
-            return Err(fail(
-                Stage::Tls,
-                format!("TLS handshake timed out (10 s): the node took TCP but did not answer TLS for {host_name}: fucf there is hung or overloaded, or a front holds this name and does not pass it on"),
-            ))
-        }
-        Ok(Err(e)) => return Err(fail(Stage::Tls, explain_tls(&e, host_name))),
-        Ok(Ok(tls)) => tls,
-    };
-    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(tls)).await.map_err(|e| fail(Stage::Http, format!("HTTP/1.1 over TLS did not start: {e}")))?;
-    let driver = tokio::spawn(conn.with_upgrades());
-    let key = websocket_key();
-    let host = if opts.port == 443 { opts.token.host.clone() } else { format!("{}:{}", opts.token.host, opts.port) };
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri(CONNECT_PATH)
-        .header(header::HOST, host)
-        .header(header::CONNECTION, "Upgrade")
-        .header(header::UPGRADE, "websocket")
-        .header("sec-websocket-version", "13")
-        .header("sec-websocket-key", &key)
-        .header(header::AUTHORIZATION, format!("Bearer {}", opts.token.encode()))
-        .header(CLIENT_HEADER, concat!("fucf/", env!("CARGO_PKG_VERSION")))
-        .body(Full::new(Bytes::new()))
-        .map_err(|e| fail(Stage::Http, format!("cannot make the connect request: {e}")))?;
-    let resp = match tokio::time::timeout(Duration::from_secs(15), sender.send_request(req)).await {
-        Err(_) => {
-            driver.abort();
-            return Err(fail(Stage::Http, "the edge did not answer the connect request within 15 s (the node is hung or overloaded)"));
-        }
-        Ok(Err(e)) => {
-            driver.abort();
-            return Err(fail(Stage::Http, format!("the connect request failed: {e} (the connection was closed: a front dropped it, or the node restarted)")));
-        }
-        Ok(Ok(resp)) => resp,
-    };
-    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-        let (parts, body) = resp.into_parts();
-        let body = tokio::time::timeout(Duration::from_secs(5), http_body_util::Limited::new(body, 4096).collect()).await.ok().and_then(Result::ok).map(|b| b.to_bytes()).unwrap_or_default();
-        driver.abort();
-        return Err(explain_refusal(parts.status, &parts.headers, &body, host_name));
-    }
-    let accepted = resp.headers().get("sec-websocket-accept").and_then(|v| v.to_str().ok()) == Some(websocket_accept(&key).as_str());
-    if !accepted {
-        driver.abort();
-        return Err(fail(Stage::Refused, "the answer is an upgrade, but not to this request (a proxy on the way answered it itself)"));
-    }
-    let named: Vec<SocketAddr> = resp
-        .headers()
-        .get(EDGES_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(',').filter_map(|a| parse_addr(a, opts.port)).take(64).collect())
-        .unwrap_or_default();
-    if !named.is_empty() {
-        *shared.discovered.lock().unwrap() = named;
-    }
-    let io = hyper::upgrade::on(resp).await.map_err(|e| fail(Stage::Http, format!("the upgrade did not complete: {e}")))?;
-    let since = Instant::now();
-    tracing::info!(edge = %addr, "tunnel connected");
-    let service = {
-        let shared = shared.clone();
-        hyper::service::service_fn(move |req: Request<Incoming>| {
-            let shared = shared.clone();
-            async move { Ok::<_, std::convert::Infallible>(answer(&shared, req).await) }
-        })
-    };
-    let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
-    builder
-        .timer(TokioTimer::new())
-        .keep_alive_interval(Some(PING_EVERY))
-        .keep_alive_timeout(PING_TIMEOUT)
-        .enable_connect_protocol()
-        .adaptive_window(true)
-        .max_concurrent_streams(1000);
-    let served = builder.serve_connection(io, service).await;
-    driver.abort();
-    served.map_err(|e| {
-        let mut text = e.to_string();
-        let mut source = std::error::Error::source(&e);
-        while let Some(s) = source {
-            text = format!("{text}: {s}");
-            source = s.source();
-        }
-        let why = if e.is_timeout() || text.contains("keep-alive timed out") {
-            format!("the edge stopped answering pings ({}s): the network dropped the connection (NAT timeout, Wi-Fi) or the node hung", PING_TIMEOUT.as_secs())
-        } else if since.elapsed() < Duration::from_secs(10) && text.contains("connection") {
-            format!("the edge ended the tunnel right after the upgrade ({text}): it did not take this client (see the panel's 隧道 > 连接记录)")
-        } else {
-            format!("the tunnel ended: {text}")
-        };
-        fail(Stage::Tunnel, why)
-    })
-}
-
 /// Where a request goes: the first ingress rule that takes it, else `--url`.
 /// Nothing else: the host of the request's URL is never connected to.
 pub fn pick(rules: &[IngressRule], url: Option<&Service>, host: &str, path: &str) -> Option<(Service, IngressRule)> {
@@ -482,6 +1068,11 @@ pub fn pick(rules: &[IngressRule], url: Option<&Service>, host: &str, path: &str
 
 /// One request of the edge: its configuration, or a visitor's.
 async fn answer(shared: &Shared, mut req: Request<Incoming>) -> Response<Body> {
+    if req.headers().get(CONTROL_HEADER).is_some_and(|v| v == "status") {
+        let mut resp = Response::new(Full::new(Bytes::from(status_json(shared).to_string())).map_err(|e| match e {}).boxed());
+        resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        return resp;
+    }
     if req.headers().get(CONTROL_HEADER).is_some_and(|v| v == "config") {
         let body = match http_body_util::Limited::new(req.into_body(), 1 << 20).collect().await {
             Ok(b) => b.to_bytes(),
@@ -490,11 +1081,19 @@ async fn answer(shared: &Shared, mut req: Request<Incoming>) -> Response<Body> {
         #[derive(serde::Deserialize)]
         struct Config {
             ingress: Vec<IngressRule>,
+            /// The panel's switch (nodes before it send none: on).
+            #[serde(default = "on")]
+            auto_update: bool,
         }
-        return match serde_json::from_slice::<Config>(&body).map_err(|e| e.to_string()).and_then(|c| validate_ingress(c.ingress)) {
-            Ok(rules) => {
+        fn on() -> bool {
+            true
+        }
+        return match serde_json::from_slice::<Config>(&body).map_err(|e| e.to_string()).and_then(|c| Ok((validate_ingress(c.ingress)?, c.auto_update))) {
+            Ok((rules, follow)) => {
                 tracing::info!(rules = rules.len(), "tunnel configuration received");
                 *shared.ingress.write().unwrap() = rules;
+                shared.follow.store(follow, Ordering::Relaxed);
+                shared.opts.configured.store(true, Ordering::Relaxed);
                 Response::builder().status(StatusCode::NO_CONTENT).body(empty()).unwrap_or_else(|_| text(StatusCode::NO_CONTENT, ""))
             }
             Err(e) => {
@@ -638,29 +1237,6 @@ mod tests {
         assert_eq!(svc("internal.example.net", None), None);
         assert_eq!(svc("169.254.169.254", None), None);
         assert_eq!(pick(&[], None, "app.example.com", "/"), None);
-    }
-
-    #[test]
-    fn an_address_that_just_failed_is_tried_after_the_others() {
-        let a: SocketAddr = "192.0.2.1:443".parse().unwrap();
-        let b: SocketAddr = "192.0.2.2:443".parse().unwrap();
-        let c: SocketAddr = "192.0.2.3:443".parse().unwrap();
-        let mut failed = std::collections::HashMap::new();
-        failed.insert(a, Instant::now());
-        // slot 0 would take a, which just failed: b instead
-        assert_eq!(pick_addr(&[a, b, c], 0, &mut HashSet::new(), &failed), Some(b));
-        // all failed: the one that failed longest ago
-        failed.insert(b, Instant::now() - Duration::from_secs(30));
-        failed.insert(c, Instant::now() - Duration::from_secs(10));
-        assert_eq!(pick_addr(&[a, b, c], 0, &mut HashSet::new(), &failed), Some(b));
-        // a failure long ago does not count
-        let mut old = std::collections::HashMap::new();
-        old.insert(a, Instant::now() - SHUN - Duration::from_secs(1));
-        assert_eq!(pick_addr(&[a, b], 0, &mut HashSet::new(), &old), Some(a));
-        // busy ones are never shared
-        let mut busy = HashSet::from([b]);
-        assert_eq!(pick_addr(&[a, b], 1, &mut busy, &old), Some(a));
-        assert_eq!(pick_addr(&[a, b], 1, &mut busy, &old), None);
     }
 
     #[test]

@@ -4426,12 +4426,17 @@ GET    /cfd_tunnel/{id}/connections           [{"id": tunnel id, "conns": [...]}
                                               and fallback counts in "result_info"
 ```
 
-A tunnel reads back as `{"id", "name", "owner", "connect_host", "config_src": "cloudflare",
+A tunnel reads back as `{"id", "name", "owner", "connect_host", "auto_update", "config_src": "cloudflare",
 "remote_config": true, "created_at", "modified_on", "tun_type": "cfd_tunnel", "status",
-"connections", "conns_active_at", "attempts"}`. `status` is `healthy` when some node holds a connection of it
+"connections", "conns_active_at", "attempts"}`. `auto_update` (default `true`, settable with
+POST/PATCH) says whether its client takes the fleet's releases; it is sent with the configuration. `status` is `healthy` when some node holds a connection of it
 and `inactive` otherwise. A connection is `{"id", "colo_name" (the node), "opened_at",
 "client_version", "origin_ip" (the client's address), "is_pending_reconnect": false}`, as the nodes
-last told each other (within about 15 seconds).
+last told each other (within about 15 seconds). Clients that tell more add `client_exe` (the SHA-256
+of the binary) and `client_status`: `{"exe", "version", "connections": [{"node", "secs"}], "nodes":
+[{"node", "up", "rtt_ms", "load", "exe", "connected"}] (best first), "update": {"state": off |
+waiting | current | refused | soaking | updating | trial, "release", "why", "left_secs", "error"}}`,
+asked every 30 seconds and after each new configuration.
 
 `attempts` says why a tunnel is offline: one item per node that saw its client in the last 24 hours,
 newest first, `{"last", "last_failure"}`, each `{"node", "at", "client_ip", "client_version", "ok",
@@ -4504,9 +4509,22 @@ The client opens TLS 1.3 to port 443 of a node (SNI the token's connect host, AL
 certificate checked as usual) and sends what looks like a WebSocket upgrade:
 `GET /cdn-cgi/tunnel/connect` with `Connection: Upgrade`, `Upgrade: websocket`,
 `Sec-WebSocket-Version: 13`, `Sec-WebSocket-Key` and `Authorization: Bearer <token>`. The edge
-answers `101` with the matching `Sec-WebSocket-Accept` and `fucf-tunnel-edges` (the addresses of the
-fleet's other healthy, enabled nodes, comma separated); the connection then carries HTTP/2, the edge
-being the client. Visitors' WebSockets go over it as RFC 8441 extended CONNECT. Without a valid
+answers `101` with the matching `Sec-WebSocket-Accept`, `fucf-tunnel-edges` (the addresses of the
+fleet's other healthy, enabled nodes, comma separated), `fucf-tunnel-nodes` (the same as
+`name=address` pairs) and `fucf-tunnel-node` (its own name); the connection then carries HTTP/2, the edge
+being the client. The client may send `fucf-tunnel-exe` (the SHA-256 of its binary) and
+`fucf-tunnel-features: status`; to such a client the edge sends `GET` requests with
+`fucf-tunnel-control: status`, answered with the JSON above. The configuration (`fucf-tunnel-control:
+config`) is `{"ingress": [...], "auto_update": bool}`.
+
+With its token, a client also asks each node, on connections of their own:
+`GET /cdn-cgi/tunnel/probe` → `{"node", "exe", "trusted" (not a release on trial there), "load" (per
+CPU, last minute), "tunnels", "tag", "signature"}` (the signature from the node's own copy of the
+release, or found once by digest among the repository's newest GitHub releases), and
+`GET /cdn-cgi/tunnel/release/<sha256>` → the node's own binary when that is its digest (with
+`fucf-release-signature`; at most two at once, else 503 with `Retry-After`). Anything else, or a bad
+token, is answered as an unknown path. The client checks digest and signature with its own
+`FUCF_RELEASE_KEY` before it runs anything. Visitors' WebSockets go over it as RFC 8441 extended CONNECT. Without a valid
 token, or from an address that failed 20 times within 10 minutes, the answer is that of any unknown
 `/cdn-cgi/` path (404), so probes learn nothing. A tunnel takes at most 4 connections on a node
 (more are answered 429).

@@ -4256,6 +4256,35 @@ function tunAttemptsHtml(t) {
     <div class="tw"><table><thead><tr><th>时间</th><th>节点</th><th>客户端地址</th><th>版本</th><th>结果</th></tr></thead><tbody>${tr}</tbody></table></div>
     ${t.connections.length ? "" : `<p class="hint">节点报告过“已连接”而这里仍显示离线：那个节点的在线通告到不了面板所在的节点，看它日志里的 tunnel presence 警告。</p>`}`;
 }
+const TUN_UPDATE_WORDS = { off: "自动更新关", waiting: "等节点一致", current: "已是最新", refused: "不接受这个版本", soaking: "观察中", updating: "正在更新", trial: "新版本试运行" };
+/** What the client of a tunnel said of itself last (the newest connection that told). */
+function tunClient(t) {
+  return (t.connections || []).map(c => c.client_status).filter(Boolean)[0] || null;
+}
+function tunClientWord(t) {
+  const s = tunClient(t);
+  const ver = [...new Set((t.connections || []).map(c => c.client_version))];
+  if (!s) return show(ver);
+  const u = s.update || {};
+  const word = TUN_UPDATE_WORDS[u.state] || u.state || "";
+  const sub = [s.exe ? "build " + s.exe : "", word + (u.release && u.state !== "current" ? " " + u.release : "")].filter(Boolean).join(" · ");
+  return `${esc(ver.join("、") || "—")}<span class="sub">${esc(sub)}</span>`;
+}
+function tunClientHtml(t) {
+  const s = tunClient(t);
+  if (!s) return `<p>客户端没有报告状态：它是旧版本（升级后才会报告选了哪些节点、各节点延迟和自动更新状态），或者现在离线。</p>`;
+  const u = s.update || {};
+  const conns = (s.connections || []).map(c => `${esc(c.node)}（${Math.round(c.secs / 60)} 分钟）`).join("、") || "—";
+  const rows = (s.nodes || []).map(n => `<tr><td class="mono">${esc(n.node)}</td><td>${n.connected ? '<span class="st ok">已连</span>' : n.up ? "可用" : '<span class="st">不通</span>'}</td><td>${n.rtt_ms != null ? n.rtt_ms + " ms" : "—"}</td><td>${n.load != null ? Math.round(n.load * 100) + "%" : "—"}</td><td class="mono">${esc(n.exe || "—")}</td></tr>`).join("");
+  let upd = TUN_UPDATE_WORDS[u.state] || u.state || "—";
+  if (u.release && u.state !== "current") upd += " build " + u.release;
+  if (u.left_secs != null) upd += `，约 ${Math.ceil(u.left_secs / 60)} 分钟后更新`;
+  if (u.why) upd += `（${u.why}）`;
+  if (u.error) upd += `；上次失败：${u.error}`;
+  return `<p>客户端 build <span class="mono">${esc(s.exe || "未知")}</span>，fucf ${esc(s.version || "")}。<br>当前连着：${conns}<br>自动更新：${esc(upd)}</p>
+    <p class="hint">客户端每 30 秒测一次各节点（TCP 握手延迟和负载），连最快的、互相不同的节点；连着的节点挂了马上换，别的节点明显更快（快三成且至少 20 ms，连续三轮，连接已满 2 分钟）才会换过去。自动更新只取三分之二以上在线节点都在跑、签名对得上的版本，稳定 10 分钟后才取，新版本 2 分钟内连不上就退回旧版本。</p>
+    <div class="tw"><table><thead><tr><th>节点（按优先级）</th><th>状态</th><th>延迟</th><th>负载</th><th>版本</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
 async function viewTunnels() {
   const tunnels = await api("GET", "/cfd_tunnel");
   C.tunnels = tunnels;
@@ -4268,9 +4297,9 @@ async function viewTunnels() {
     { label: "ID", fmt: t => `<span class="mono">${esc(t.id)}</span> <button type="button" class="lk" data-copy="${esc(t.id)}">复制</button>` },
     { label: "状态", fmt: conns },
     { label: "连接地址", fmt: t => `<span class="mono">${esc(t.connect_host)}</span>` },
-    { label: "客户端版本", fmt: t => show([...new Set(t.connections.map(c => c.client_version))]) },
+    { label: "客户端", fmt: tunClientWord },
     { label: "创建于", fmt: t => when(t.created_at) },
-  ], tunnels, write ? t => lk("tunDiag", "连接记录", { id: t.id }) + lk("tunRules", "路由规则", { id: t.id }) + lk("tunRotate", "轮换令牌", { id: t.id }) + rowActs("tunEdit", "tunDel", { id: t.id }) : null,
+  ], tunnels, write ? t => lk("tunDiag", "连接记录", { id: t.id }) + lk("tunState", "客户端状态", { id: t.id }) + lk("tunRules", "路由规则", { id: t.id }) + lk("tunRotate", "轮换令牌", { id: t.id }) + rowActs("tunEdit", "tunDel", { id: t.id }) : null,
     `<b>还没有隧道</b>建一个隧道，在内网机器上运行客户端，再在 DNS 记录里选“经隧道回源”。${write ? "<br><br>" + btn("tunEdit", "创建隧道", {}, "pri") : ""}`));
   return { title: "隧道", sub: "内网机器主动连到边缘（TLS 443，外观是普通 HTTPS），不需要公网 IP 或开端口。记录可以“只经隧道”回源，或在直连源站失败时“回退到隧道”。客户端连上任一节点即可，其他节点会转给它。",
     acts: write ? btn("tunEdit", "创建隧道", {}, "pri") : "", body: list };
@@ -4283,9 +4312,10 @@ Object.assign(A, {
       { k: "name", label: "名称", hint: "同一个所有者下不能重名" },
       { k: "connect_host", label: "连接地址（可选）", opt: 1, hint: "客户端连接的主机名（TLS SNI），要能解析到节点、并有有效证书；留空为面板的主机名。被封锁时换一个未被封的域名" },
     ];
+    fields.push({ k: "auto_update", label: "客户端自动更新", type: "check", def: true, hint: "开着时，客户端跟着机群升级：多数节点都在跑同一个签好名的新版本并稳定 10 分钟后，从节点下载、校验签名，换上并试运行，连不上就退回。客户端要配了 FUCF_RELEASE_KEY 和状态目录才会更新" });
     if (!t) fields.push({ k: "ingress", label: "路由规则（JSON，可以之后再改）", type: "json", defJson: TUN_INGRESS, hint: "按顺序匹配：hostname（精确或 *.前缀）、path（路径前缀，按整段匹配，可选）→ service（http://主机:端口、https://主机:端口 或 http_status:404）。只有最后一条可以不写 hostname，作为兜底" });
-    openForm(t ? "编辑隧道" : "创建隧道", fields, t ? { name: t.name, connect_host: t.connect_host } : {}, async v => {
-      const body = { name: v.name };
+    openForm(t ? "编辑隧道" : "创建隧道", fields, t ? { name: t.name, connect_host: t.connect_host, auto_update: t.auto_update !== false } : { auto_update: true }, async v => {
+      const body = { name: v.name, auto_update: !!v.auto_update };
       if (v.connect_host) body.connect_host = v.connect_host.trim();
       if (!t) body.ingress = v.ingress;
       const r = await api(t ? "PATCH" : "POST", "/cfd_tunnel" + (t ? "/" + t.id : ""), body);
@@ -4301,6 +4331,10 @@ Object.assign(A, {
       if (!Array.isArray(v.ingress)) throw new Error("ingress 是一个 JSON 数组");
       return api("PUT", `/cfd_tunnel/${d.id}/configurations`, { config: { ingress: v.ingress } });
     }, true);
+  },
+  tunState: async d => {
+    const t = await api("GET", "/cfd_tunnel/" + d.id);
+    await showBox(`隧道 ${t.name} 的客户端`, tunClientHtml(t), "关闭");
   },
   tunDiag: async d => {
     const t = await api("GET", "/cfd_tunnel/" + d.id);

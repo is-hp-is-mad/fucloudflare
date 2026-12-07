@@ -46,6 +46,34 @@ impl hyper::body::Body for FileBody {
     }
 }
 
+/// A whole open file as a body, read as it is sent; `keep` lives until the
+/// file is sent (or the client went away).
+pub(crate) fn file_body<K: Send + 'static>(mut f: tokio::fs::File, keep: K) -> super::Body {
+    use http_body_util::BodyExt;
+    use tokio::io::AsyncReadExt;
+    let (tx, rx) = mpsc::channel::<Result<Bytes, BoxError>>(4);
+    tokio::spawn(async move {
+        let _keep = keep;
+        loop {
+            let mut buf = vec![0u8; CHUNK];
+            match f.read(&mut buf).await {
+                Ok(0) => return,
+                Ok(n) => {
+                    buf.truncate(n);
+                    if tx.send(Ok(Bytes::from(buf))).await.is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(Box::new(e))).await;
+                    return;
+                }
+            }
+        }
+    });
+    FileBody(rx).boxed()
+}
+
 pub fn content_type(path: &Path) -> &'static str {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     match ext.as_str() {

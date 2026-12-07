@@ -593,23 +593,66 @@ enum TunnelCommand {
         /// The port of edge addresses that name none.
         #[arg(long, default_value_t = 443)]
         edge_port: u16,
+        /// Where the client keeps the nodes it learned and the releases it
+        /// took (default: systemd's `$STATE_DIRECTORY`, from `StateDirectory=`).
+        #[arg(long, env = "FUCF_TUNNEL_STATE_DIR")]
+        state_dir: Option<std::path::PathBuf>,
+        /// Take the releases the fleet runs (`on`, the default; needs a state
+        /// directory and `FUCF_RELEASE_KEY`), or never (`off`). The panel can
+        /// also turn it off per tunnel.
+        #[arg(long, env = "FUCF_TUNNEL_AUTO_UPDATE", default_value = "on", value_parser = ["on", "off"])]
+        auto_update: String,
     },
 }
 
 /// `fucf tunnel run`.
-async fn tunnel_run(action: &TunnelCommand) -> anyhow::Result<()> {
-    let TunnelCommand::Run { token, url, edge, edge_connections, edge_port } = action;
+async fn tunnel_run(release_key: Option<&str>, action: &TunnelCommand) -> anyhow::Result<()> {
+    let TunnelCommand::Run { token, url, edge, edge_connections, edge_port, state_dir, auto_update } = action;
     let token = tunnel::Token::decode(token).context("--token: not a tunnel token (copy it again from the panel, or rotate it)")?;
+    // systemd's StateDirectory= (the first, if several)
+    let state_dir = state_dir.clone().or_else(|| std::env::var("STATE_DIRECTORY").ok().and_then(|d| d.split(':').next().filter(|d| !d.is_empty()).map(std::path::PathBuf::from)));
+    if let Some(dir) = &state_dir {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            tracing::warn!("the state directory {} cannot be made: {e}", dir.display());
+        }
+    }
+    let key = release_key.map(str::trim).filter(|k| !k.is_empty());
+    let updater: Result<Arc<release::Updater>, &'static str> = match (auto_update.as_str(), key, &state_dir) {
+        ("off", ..) => Err("turned off with --auto-update off"),
+        (_, None, _) => Err("no release key (FUCF_RELEASE_KEY)"),
+        (_, _, None) => Err("no state directory (--state-dir, or StateDirectory= in the systemd unit)"),
+        (_, Some(key), Some(dir)) => {
+            let mut updater = release::Updater::new(dir, Some(key.to_string()));
+            updater.set_trial(tunnel::update::TRIAL);
+            let updater = Arc::new(updater);
+            // a release taken before is what runs: this binary turns into it
+            if let Some(note) = updater.launch() {
+                tracing::warn!("{note}");
+            }
+            updater.watchdog();
+            Ok(updater)
+        }
+    };
     tracing::info!(tunnel = %token.tunnel, host = %token.host, "tunnel client starting");
-    tunnel::client::run(tunnel::client::Options {
-        token,
-        url: url.clone(),
-        edges: edge.clone(),
-        connections: usize::from(*edge_connections),
-        port: *edge_port,
-        tls: None,
-    })
-    .await
+    let mut opts = tunnel::client::Options::new(token);
+    opts.url = url.clone();
+    opts.edges = edge.clone();
+    opts.connections = usize::from(*edge_connections);
+    opts.port = *edge_port;
+    opts.state_dir = state_dir;
+    if let Ok(updater) = &updater {
+        // a release on trial stays only once a connection got its configuration
+        let configured = opts.configured.clone();
+        tokio::spawn(updater.clone().settle(move || async move {
+            if configured.load(std::sync::atomic::Ordering::Relaxed) {
+                Ok(())
+            } else {
+                Err("no connection got its configuration from the edge".to_string())
+            }
+        }));
+    }
+    opts.updater = updater;
+    tunnel::client::run(opts).await
 }
 
 /// One request over HTTP/3, the way a browser would make it.
@@ -763,7 +806,7 @@ async fn main() -> anyhow::Result<()> {
     let _log_guard = log::init_stdout();
     match &args.command {
         Some(Command::H3Get { url, connect, insecure }) => return h3_get(url, connect.as_deref(), *insecure).await,
-        Some(Command::Tunnel { action }) => return tunnel_run(action).await,
+        Some(Command::Tunnel { action }) => return tunnel_run(args.release_key.as_deref(), action).await,
         Some(Command::AccelerateKey { node }) => return accelerate_key(&args, node),
         Some(command) => return run_command(command),
         None => {}
@@ -1355,6 +1398,11 @@ async fn main() -> anyhow::Result<()> {
     let auto_update = autoupdate::AutoUpdater::new(store.clone(), fleet.clone(), releases.clone(), Arc::new(autoupdate::EdgeHttp { edge: edge.clone() }), &args.data_dir);
     if !accel {
         tokio::spawn(auto_update.clone().run());
+    }
+    // tunnel clients that follow the fleet learn what this node runs, and take it from here
+    {
+        let store = store.clone();
+        edge.tunnels.set_own_release(edge::tunnel::OwnRelease::of(updater.clone(), Arc::new(autoupdate::EdgeHttp { edge: edge.clone() }), move || store.auto_update().repo()));
     }
     let listeners = dns_listeners.iter().map(|a| format!("dns {a} (udp+tcp)")).chain(edge_listeners.iter().map(|a| format!("edge {a} (tcp)"))).collect();
     let detected = Arc::new(detect::Detected::default());

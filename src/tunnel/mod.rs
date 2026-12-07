@@ -19,6 +19,8 @@
 //! and how they are matched, and the names of the protocol's headers.
 
 pub mod client;
+pub mod select;
+pub mod update;
 
 use crate::store::StoreError;
 use crate::sync::SyncMeta;
@@ -36,9 +38,47 @@ pub const CLIENT_HEADER: &str = "fucf-tunnel-client";
 /// On requests the edge makes down a connection that are not a visitor's:
 /// `config` carries the ingress rules as JSON (`{"ingress": [...]}`).
 pub const CONTROL_HEADER: &str = "fucf-tunnel-control";
+/// On the `101`: the name of the node the client reached.
+pub const NODE_HEADER: &str = "fucf-tunnel-node";
+/// On the `101`: the other nodes by name, `name=ip` or `name=[ip6]`,
+/// comma-separated (the addresses of [`EDGES_HEADER`], named).
+pub const NODES_HEADER: &str = "fucf-tunnel-nodes";
+/// On the client's connect request: the SHA-256 of the binary it runs.
+pub const EXE_HEADER: &str = "fucf-tunnel-exe";
+/// On the client's connect request: what it understands beyond the
+/// basics, comma-separated (`status`: the edge may ask it how it is).
+pub const FEATURES_HEADER: &str = "fucf-tunnel-features";
+/// What a client asks a node, with its token, to measure it and learn what
+/// it runs (JSON, see crate::edge::tunnel::ProbeAnswer). Nodes before it
+/// answer as for any unknown path.
+pub const PROBE_PATH: &str = "/cdn-cgi/tunnel/probe";
+/// `<this>/<sha256>`: the binary the node runs, for a client to update
+/// itself to, if that is its digest (with its token; nothing else is sent).
+pub const RELEASE_PATH: &str = "/cdn-cgi/tunnel/release/";
+/// On a binary from [`RELEASE_PATH`]: its signature, as far as the node knows it.
+pub const SIGNATURE_HEADER: &str = "fucf-release-signature";
 /// Every header whose name starts with this is the protocol's own: the edge
 /// removes such headers from what visitors send before anything else sees it.
 pub const HEADER_PREFIX: &str = "fucf-tunnel-";
+
+/// What a node answers a client's probe ([`PROBE_PATH`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProbeAnswer {
+    /// The node's name.
+    pub node: String,
+    /// The SHA-256 of the binary it runs (empty: it does not say).
+    pub exe: String,
+    /// That binary is not a release still on trial there.
+    pub trusted: bool,
+    /// The load over the last minute per CPU, if known.
+    pub load: Option<f64>,
+    /// Tunnel connections the node holds.
+    pub tunnels: usize,
+    /// The release its binary is, if the node knows: tag and signature.
+    pub tag: Option<String>,
+    pub signature: Option<String>,
+}
 
 /// At most this many tunnels in the account.
 pub const MAX_TUNNELS: usize = 1000;
@@ -48,7 +88,7 @@ const MAX_NAME: usize = 100;
 const MAX_PATH: usize = 256;
 
 /// A tunnel as the configuration keeps it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tunnel {
     #[serde(default)]
     pub id: String,
@@ -67,12 +107,43 @@ pub struct Tunnel {
     /// Which service on the client's side gets which request; first match wins.
     #[serde(default)]
     pub ingress: Vec<IngressRule>,
+    /// Clients that can update themselves (a release key and a directory of
+    /// their own, see crate::tunnel::update) follow the release the fleet
+    /// runs. On unless turned off; written only when off, so that nodes
+    /// before it keep the same digest.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub auto_update: bool,
     #[serde(default)]
     pub created_on: String,
     #[serde(default)]
     pub modified_on: String,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
     pub sync: SyncMeta,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+impl Default for Tunnel {
+    fn default() -> Self {
+        Tunnel {
+            id: String::new(),
+            name: String::new(),
+            owner: None,
+            secret_sha256: String::new(),
+            connect_host: String::new(),
+            ingress: Vec::new(),
+            auto_update: true,
+            created_on: String::new(),
+            modified_on: String::new(),
+            sync: SyncMeta::default(),
+        }
+    }
 }
 
 /// One rule of a tunnel's ingress list.
@@ -249,6 +320,7 @@ impl Tunnel {
             "name": self.name,
             "owner": self.owner.as_ref().map(|id| json!({ "id": id })),
             "connect_host": self.connect_host,
+            "auto_update": self.auto_update,
             "config_src": "cloudflare",
             "remote_config": true,
             "created_at": self.created_on,
@@ -287,6 +359,7 @@ impl Tunnel {
                     t.connect_host = h;
                 }
                 "ingress" => t.ingress = ingress(value)?,
+                "auto_update" => t.auto_update = value.as_bool().ok_or_else(|| invalid("auto_update must be true or false".into()))?,
                 "config" => match value.get("ingress") {
                     Some(v) => t.ingress = ingress(v.clone())?,
                     None => return Err(invalid("config takes {\"ingress\": [...]}".into())),

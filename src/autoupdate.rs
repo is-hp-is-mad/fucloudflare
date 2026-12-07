@@ -346,6 +346,26 @@ pub async fn fetch(http: &dyn Http, url: &str, max: usize, accept: &str) -> Resu
     Err("too many redirects".into())
 }
 
+/// The release of `repo` whose binary has the digest `sha256`, among the
+/// newest ones: its tag and signature (`None`: no such release, or it is
+/// not signed). For nodes whose binary was installed by hand, which keep
+/// no signature of it, to tell tunnel clients.
+pub async fn find_release(http: &dyn Http, repo: &str, sha256: &str) -> Result<Option<(String, String)>, String> {
+    let list = fetch(http, &format!("https://api.github.com/repos/{repo}/releases?per_page=20"), 4 << 20, "application/vnd.github+json").await?;
+    let mut releases: Vec<GhRelease> = serde_json::from_slice(&list).map_err(|e| format!("GitHub's list of releases of {repo} is not what was expected: {e}"))?;
+    newest_first(&mut releases);
+    for r in releases.iter().filter(|r| !r.draft) {
+        let (Some(digest), Some(sig)) = (r.asset(&format!("{ASSET}.sha256")), r.asset(&format!("{ASSET}.sig"))) else { continue };
+        let text = fetch(http, &digest.browser_download_url, 4096, "application/octet-stream").await?;
+        if parse_digest(&String::from_utf8_lossy(&text)).as_deref() != Some(sha256) {
+            continue;
+        }
+        let text = fetch(http, &sig.browser_download_url, 4096, "application/octet-stream").await?;
+        return Ok(parse_signature(&String::from_utf8_lossy(&text)).map(|s| (r.tag_name.clone(), s)));
+    }
+    Ok(None)
+}
+
 /// GitHub through the edge's own upstream client (no private addresses).
 pub struct EdgeHttp {
     pub edge: Arc<crate::edge::Edge>,
@@ -884,6 +904,21 @@ mod tests {
             answers.push((format!("{base}/fucf-linux-x86_64.sig"), ok(format!("{sig}\n").as_bytes())));
         }
         FakeGitHub { answers, asked: Mutex::new(Vec::new()) }
+    }
+
+    #[tokio::test]
+    async fn a_node_finds_the_signed_release_its_binary_is() {
+        let (private, _) = crate::release::keygen().unwrap();
+        let binary = b"a build".to_vec();
+        let sha = crate::release::sha256_hex(&binary);
+        let sig = crate::release::sign(&private, &sha).unwrap();
+        let fake = github("build-abc", &binary, Some(sig.clone()));
+        assert_eq!(find_release(&fake, "o/r", &sha).await.unwrap(), Some(("build-abc".to_string(), sig)));
+        // another binary, or an unsigned release: nothing
+        assert_eq!(find_release(&fake, "o/r", &crate::release::sha256_hex(b"other")).await.unwrap(), None);
+        assert_eq!(find_release(&github("build-abc", &binary, None), "o/r", &sha).await.unwrap(), None);
+        // the binary itself is never downloaded for this
+        assert!(!fake.asked.lock().unwrap().iter().any(|u| u.contains("objects.githubusercontent.com")));
     }
 
     async fn coordinator(dir: &std::path::Path, public: &str, http: FakeGitHub, settings: Value) -> (Arc<AutoUpdater>, Arc<Releases>) {

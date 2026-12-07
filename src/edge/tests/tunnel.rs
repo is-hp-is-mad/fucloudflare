@@ -97,14 +97,11 @@ fn client_tls() -> Arc<rustls::ClientConfig> {
 
 /// Run the tunnel client against the edge at `port`, `n` connections.
 fn start_client(token: &str, port: u16, n: usize) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-    let opts = client::Options {
-        token: Token::decode(token).unwrap(),
-        url: None,
-        edges: vec![format!("127.0.0.1:{port}")],
-        connections: n,
-        port,
-        tls: Some(client_tls()),
-    };
+    let mut opts = client::Options::new(Token::decode(token).unwrap());
+    opts.edges = vec![format!("127.0.0.1:{port}")];
+    opts.connections = n;
+    opts.port = port;
+    opts.tls = Some(client_tls());
     tokio::spawn(client::run(opts))
 }
 
@@ -539,4 +536,174 @@ async fn the_node_keeps_what_became_of_each_connect_attempt_for_the_panel() {
     let failure = failure.expect("the client came back after the disconnect was kept");
     assert!(failure.detail.contains("连了"), "{}", failure.detail);
     client.abort();
+}
+
+/// A TCP relay to `to` on a port of its own, as a node of its own would be;
+/// setting the switch drops its connections and refuses new ones.
+async fn relay(to: u16) -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::AtomicBool;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cut = Arc::new(AtomicBool::new(false));
+    let c = cut.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut inbound, _)) = listener.accept().await else { return };
+            if c.load(Ordering::SeqCst) {
+                continue;
+            }
+            let c = c.clone();
+            tokio::spawn(async move {
+                let Ok(mut outbound) = TcpStream::connect(("127.0.0.1", to)).await else { return };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    _ = async { while !c.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(20)).await } } => {}
+                }
+            });
+        }
+    });
+    (port, cut)
+}
+
+/// A directory of its own under the system's temporary one.
+fn scratch(what: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("fucf-{what}-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The tunnel client against these edge ports, measuring often.
+fn client_opts(token: &str, ports: &[u16], n: usize) -> client::Options {
+    let mut opts = client::Options::new(Token::decode(token).unwrap());
+    opts.edges = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+    opts.connections = n;
+    opts.tls = Some(client_tls());
+    opts.probe_every = Duration::from_millis(200);
+    opts
+}
+
+/// A visitor's request through the tunnel works within a few seconds.
+async fn reaches(env: &Env) -> bool {
+    for _ in 0..100 {
+        if get(env, "only.example.com", "/up").await.status == 200 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_client_moves_to_another_node_at_once_when_its_node_goes_away() {
+    let env = setup().await;
+    env.edge.use_fleet_token(FLEET_TOKEN);
+    let svc = service(Arc::new(AtomicUsize::new(0))).await;
+    let (id, token) = tunnel(&env, svc).await;
+    route(&env, "only", &id, "only", vec![]);
+    let (a, cut_a) = relay(env.tls_port).await;
+    let (b, cut_b) = relay(env.tls_port).await;
+    let _client = tokio::spawn(client::run(client_opts(&token, &[a, b], 1)));
+    connected(&env.edge, &id, 1).await;
+    assert!(reaches(&env).await);
+    // whichever node it holds goes away: it is on the other one within seconds
+    cut_a.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(reaches(&env).await, "after node a went away");
+    cut_a.store(false, Ordering::SeqCst);
+    cut_b.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(reaches(&env).await, "after node b went away");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(env.edge.tunnels.local(&id).len(), 1);
+}
+
+#[tokio::test]
+async fn the_client_says_how_it_is_and_follows_the_panels_switch() {
+    let env = setup().await;
+    env.edge.use_fleet_token(FLEET_TOKEN);
+    let svc = service(Arc::new(AtomicUsize::new(0))).await;
+    let (id, token) = tunnel(&env, svc).await;
+    let dir = scratch("tunnel-client");
+    let (_, public) = crate::release::keygen().unwrap();
+    let mut opts = client_opts(&token, &[env.tls_port], 1);
+    opts.updater = Ok(Arc::new(crate::release::Updater::new(dir.as_path(), Some(public))));
+    let _client = tokio::spawn(client::run(opts));
+    connected(&env.edge, &id, 1).await;
+    let status = |want: &'static str| {
+        let edge = env.edge.clone();
+        let id = id.clone();
+        async move {
+            for _ in 0..200 {
+                let s = edge.tunnels.local(&id).first().and_then(|c| c.client_status.clone());
+                if let Some(s) = s.filter(|s| s["update"]["state"] == want) {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("no status {want}: {:?}", edge.tunnels.local(&id).first().map(|c| c.client_status.clone()));
+        }
+    };
+    let s = status("waiting").await;
+    assert_eq!(s["connections"].as_array().map(Vec::len), Some(1), "{s}");
+    assert!(s["exe"].as_str().is_some_and(|e| e.len() == 12), "{s}");
+    assert!(!env.edge.tunnels.local(&id)[0].client_exe.is_empty());
+    // the panel turns its updates off: the client is told with its configuration
+    env.store.save_tunnel_async(Some(&id), None, json!({ "auto_update": false }), None).await.unwrap();
+    let s = status("off").await;
+    assert!(s["update"]["why"].as_str().is_some_and(|w| w.contains("panel")), "{s}");
+    assert_eq!(env.store.snapshot().tunnels[&id].public()["auto_update"], json!(false));
+    env.store.save_tunnel_async(Some(&id), None, json!({ "auto_update": true }), None).await.unwrap();
+    status("waiting").await;
+}
+
+#[tokio::test]
+async fn a_client_takes_the_binary_the_fleet_runs_from_a_node_and_checks_it() {
+    let env = setup().await;
+    env.edge.use_fleet_token(FLEET_TOKEN);
+    let svc = service(Arc::new(AtomicUsize::new(0))).await;
+    let (id, token) = tunnel(&env, svc).await;
+    let (private, public) = crate::release::keygen().unwrap();
+    // the node runs a "binary" signed later than the client's own
+    let node_dir = scratch("tunnel-node");
+    let bin = node_dir.as_path().join("fucf");
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&bin, &bytes).unwrap();
+    let sha = crate::release::sha256_hex(&bytes);
+    let later = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
+    let sig = crate::release::sign_at(&private, &sha, later).unwrap();
+    env.edge.tunnels.set_own_release(crate::edge::tunnel::OwnRelease::fixed(&sha, bin.clone(), Some(sig.clone())));
+
+    // what a node answers: with the token only
+    let probe = connect_raw(env.tls_port, "/cdn-cgi/tunnel/probe", Some(&token)).await;
+    assert_eq!(probe.status, 200, "{}", probe.head);
+    let answer: crate::tunnel::ProbeAnswer = serde_json::from_str(&probe.body).unwrap();
+    assert_eq!((answer.exe.as_str(), answer.trusted, answer.signature.as_deref()), (sha.as_str(), true, Some(sig.as_str())));
+    let unknown = connect_raw(env.tls_port, "/cdn-cgi/tunnel/probe", Some("garbage")).await;
+    assert_eq!(unknown.status, 404);
+    let other = connect_raw(env.tls_port, &format!("/cdn-cgi/tunnel/release/{}", crate::release::sha256_hex(b"x")), Some(&token)).await;
+    assert_eq!(other.status, 404);
+
+    let client_dir = scratch("tunnel-client");
+    let updater = Arc::new(crate::release::Updater::new(client_dir.as_path(), Some(public)));
+    let mut opts = client_opts(&token, &[env.tls_port], 1);
+    opts.updater = Ok(updater.clone());
+    opts.soak = Duration::from_millis(500);
+    opts.relaunch = false;
+    let _client = tokio::spawn(client::run(opts));
+    connected(&env.edge, &id, 1).await;
+    // it soaks, fetches, checks, installs on trial, and lets its connections go to turn into it
+    let mut installed = false;
+    for _ in 0..200 {
+        if client_dir.as_path().join("releases").join(&sha).exists() && env.edge.tunnels.local(&id).is_empty() {
+            installed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(installed, "the release was not taken");
+    assert_eq!(std::fs::read(client_dir.as_path().join("releases").join(&sha)).unwrap(), bytes);
+    assert_eq!(std::fs::read_to_string(client_dir.as_path().join("releases").join(format!("{sha}.sig"))).unwrap().trim(), sig);
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(client_dir.as_path().join("releases/state.json")).unwrap()).unwrap();
+    assert_eq!(state["current"], json!(sha));
 }

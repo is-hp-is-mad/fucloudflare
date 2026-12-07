@@ -33,7 +33,7 @@
 //!   origin failed, the record's requests go to the tunnel for [`BREAKER`]
 //!   on this node, then the origin is tried again.
 
-pub use crate::tunnel::CONNECT_PATH;
+pub use crate::tunnel::{CONNECT_PATH, PROBE_PATH, RELEASE_PATH};
 
 use super::{full, streaming, strip_hop_by_hop, Body, Edge, EdgeError, Reason};
 use crate::tunnel::{self, Tunnel};
@@ -110,8 +110,19 @@ pub struct Conn {
     /// The digest of the secret it connected with: a rotation ends it.
     secret_sha256: String,
     pub info: ConnInfo,
+    /// What the client said of itself last (see [`ConnInfo::client_status`]).
+    status: Mutex<Option<serde_json::Value>>,
     /// Ends the connection (see [`Tunnels::close`]).
     stop: tokio::sync::Notify,
+}
+
+impl Conn {
+    /// The connection as the API and the other nodes see it, with what its client said last.
+    fn info(&self) -> ConnInfo {
+        let mut info = self.info.clone();
+        info.client_status = self.status.lock().unwrap().clone();
+        info
+    }
 }
 
 /// A connection as the API and the other nodes see it.
@@ -124,6 +135,14 @@ pub struct ConnInfo {
     pub client_version: String,
     /// The client's address (the tunnel owner's own network).
     pub origin_ip: String,
+    /// The digest of the binary the client runs (clients before it tell none).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_exe: String,
+    /// How the client is, as it last told (crate::tunnel::client::status_json):
+    /// its updates, the nodes it measures and which it holds. Clients
+    /// before it tell nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_status: Option<serde_json::Value>,
 }
 
 /// How long a node keeps (and keeps telling) what became of the connect
@@ -275,6 +294,9 @@ pub struct Tunnels {
     /// Full nodes that did not take a tier fetch (crate::edge::tierfetch),
     /// and until when requests that need one are handed to them whole.
     pub(super) tier_declined: Mutex<HashMap<String, Instant>>,
+    /// The binary this node runs, for tunnel clients that follow the fleet
+    /// (see [`OwnRelease`]); none: clients are told nothing of it.
+    own_release: OnceLock<Arc<OwnRelease>>,
     /// Tests: where a node is, in place of its address and the HTTPS port.
     #[cfg(test)]
     pub addrs: Mutex<HashMap<String, SocketAddr>>,
@@ -341,7 +363,12 @@ impl Tunnels {
 
     /// The connections this node holds for `tunnel`.
     pub fn local(&self, tunnel: &str) -> Vec<ConnInfo> {
-        self.conns.lock().unwrap().get(tunnel).map(|c| c.iter().map(|c| c.info.clone()).collect()).unwrap_or_default()
+        self.conns.lock().unwrap().get(tunnel).map(|c| c.iter().map(|c| c.info()).collect()).unwrap_or_default()
+    }
+
+    /// Tell tunnel clients what this node runs (see [`OwnRelease`]).
+    pub fn set_own_release(&self, own: Arc<OwnRelease>) {
+        let _ = self.own_release.set(own);
     }
 
     /// Every connection known for `tunnel`: this node's and, as they last
@@ -507,7 +534,7 @@ impl Tunnels {
 
     /// What this node holds, as presence tells it.
     fn summary(&self) -> HashMap<String, Vec<ConnInfo>> {
-        self.conns.lock().unwrap().iter().map(|(t, c)| (t.clone(), c.iter().map(|c| c.info.clone()).collect())).collect()
+        self.conns.lock().unwrap().iter().map(|(t, c)| (t.clone(), c.iter().map(|c| c.info()).collect())).collect()
     }
 
     /// Send `req` down one of this node's connections for `tunnel`. `Err`
@@ -982,6 +1009,8 @@ impl Edge {
         let h = req.headers();
         let bearer = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(|v| v.trim())?;
         let version = h.get(tunnel::CLIENT_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("unknown").chars().take(64).collect::<String>();
+        let exe = h.get(tunnel::EXE_HEADER).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_ascii_lowercase()).filter(|v| is_digest(v)).unwrap_or_default();
+        let asks_status = h.get(tunnel::FEATURES_HEADER).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|f| f.trim() == "status"));
         let snap = self.store.snapshot();
         // the tunnel the token names, if it exists: what becomes of the attempt is told to its owner
         let token = tunnel::Token::decode(bearer);
@@ -1029,39 +1058,48 @@ impl Edge {
         if let Ok(v) = HeaderValue::from_str(&accept) {
             headers.insert("sec-websocket-accept", v);
         }
-        if let Ok(v) = HeaderValue::from_str(&self.other_edges(&snap)) {
+        let others = self.other_edges(&snap);
+        if let Ok(v) = HeaderValue::from_str(&others.iter().map(|(_, a)| a.as_str()).collect::<Vec<_>>().join(",")) {
             headers.insert(tunnel::EDGES_HEADER, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&others.iter().map(|(n, a)| format!("{n}={a}")).collect::<Vec<_>>().join(",")) {
+            headers.insert(tunnel::NODES_HEADER, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&self.me()) {
+            headers.insert(tunnel::NODE_HEADER, v);
         }
         let edge = self.clone();
         let place = Place { edge: self.clone(), tunnel: tunnel.id.clone() };
+        let client = Client { ip, version, exe, asks_status };
         tokio::spawn(async move {
             match on_upgrade.await {
-                Ok(io) => edge.hold(tunnel, ip, version, io, place).await,
+                Ok(io) => edge.hold(tunnel, client, io, place).await,
                 Err(e) => tracing::debug!(client = %ip, "tunnel upgrade failed: {e}"),
             }
         });
         Some(resp)
     }
 
-    /// The other nodes' public addresses, for a client to connect to as well.
-    fn other_edges(&self, snap: &crate::store::Snapshot) -> String {
+    /// The other nodes' names and public addresses, for a client to connect to as well.
+    fn other_edges(&self, snap: &crate::store::Snapshot) -> Vec<(String, String)> {
         let me = self.me();
         let up = |name: &str| self.tunnels.health.get().is_none_or(|h| h.is_up(name));
         let mut out = Vec::new();
         for n in snap.nodes.iter().filter(|n| n.enabled && !n.name.eq_ignore_ascii_case(&me) && up(&n.name)) {
             if let Some(v4) = n.ipv4 {
-                out.push(v4.to_string());
+                out.push((n.name.clone(), v4.to_string()));
             } else if let Some(v6) = n.ipv6 {
-                out.push(format!("[{v6}]"));
+                out.push((n.name.clone(), format!("[{v6}]")));
             }
         }
-        out.join(",")
+        out
     }
 
     /// Run one client connection until it ends: HTTP/2 over it, the
     /// ingress rules sent first and again when they change, gone when the
     /// tunnel is deleted or its secret rotated.
-    async fn hold(self: Arc<Self>, tunnel: Tunnel, ip: IpAddr, version: String, io: hyper::upgrade::Upgraded, place: Place) {
+    async fn hold(self: Arc<Self>, tunnel: Tunnel, client: Client, io: hyper::upgrade::Upgraded, place: Place) {
+        let Client { ip, version, exe, asks_status } = client;
         let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
         builder
             .timer(TokioTimer::new())
@@ -1090,7 +1128,8 @@ impl Edge {
             id,
             sender: sender.clone(),
             secret_sha256: tunnel.secret_sha256.clone(),
-            info: ConnInfo { id: format!("{}-{id}", self.me()), node: self.me(), opened_at: crate::store::now(), client_version: version.clone(), origin_ip: ip.to_string() },
+            info: ConnInfo { id: format!("{}-{id}", self.me()), node: self.me(), opened_at: crate::store::now(), client_version: version.clone(), origin_ip: ip.to_string(), client_exe: exe, client_status: None },
+            status: Mutex::new(None),
             stop: tokio::sync::Notify::new(),
         });
         self.note_attempt(&tunnel.id, ip, &version, AttemptKind::Connected, "");
@@ -1099,20 +1138,32 @@ impl Edge {
         let since = Instant::now();
         tracing::info!(client = %ip, tunnel = %tunnel.id, name = %tunnel.name, "tunnel connected");
         let mut changes = self.store.subscribe();
+        let mut asked = Instant::now() - STATUS_EVERY;
         loop {
+            if asks_status && asked.elapsed() >= STATUS_EVERY {
+                asked = Instant::now();
+                if let Some(status) = ask_status(&sender).await {
+                    *conn.status.lock().unwrap() = Some(status);
+                    self.tunnels.changed.notify_one();
+                }
+            }
             tokio::select! {
                 _ = &mut driver => break,
                 _ = conn.stop.notified() => break,
                 changed = changes.changed() => if changed.is_err() { tokio::time::sleep(Duration::from_secs(5)).await },
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                _ = tokio::time::sleep(if asks_status { STATUS_EVERY } else { Duration::from_secs(30) }) => {}
             }
             let current = self.store.snapshot().tunnels.get(&tunnel.id).cloned();
             match current {
                 Some(t) if t.secret_sha256 == conn.secret_sha256 => {
-                    let now = serde_json::to_string(&t.ingress).unwrap_or_default();
+                    let now = config_json(&t);
                     if now != pushed {
                         match push_config(&sender, &t).await {
-                            Ok(json) => pushed = json,
+                            Ok(json) => {
+                                pushed = json;
+                                // how it is under the new configuration (its updates may be off now)
+                                asked = Instant::now() - STATUS_EVERY;
+                            }
                             Err(e) => {
                                 tracing::info!(tunnel = %tunnel.id, "the tunnel client did not take its new configuration: {e}");
                                 break;
@@ -1440,9 +1491,52 @@ pub fn offline(tunnel: &str) -> EdgeError {
 }
 
 /// Send the ingress rules down a connection; what was sent, as JSON.
+/// What a client is sent of its tunnel: the ingress rules and whether it
+/// follows the fleet's releases (clients before that know only the rules).
+fn config_json(tunnel: &Tunnel) -> String {
+    serde_json::json!({ "ingress": tunnel.ingress, "auto_update": tunnel.auto_update }).to_string()
+}
+
+/// How often a client that tells how it is (see [`Client::asks_status`]) is asked.
+const STATUS_EVERY: Duration = Duration::from_secs(30);
+
+/// Ask a client how it is: its JSON, small, or nothing.
+async fn ask_status(sender: &hyper::client::conn::http2::SendRequest<Body>) -> Option<serde_json::Value> {
+    let mut req = Request::new(full(Bytes::new()));
+    *req.uri_mut() = hyper::Uri::from_static("https://fucf-tunnel.invalid/status");
+    req.headers_mut().insert(tunnel::CONTROL_HEADER, HeaderValue::from_static("status"));
+    let mut sender = sender.clone();
+    let answer = tokio::time::timeout(Duration::from_secs(10), async {
+        sender.ready().await.ok()?;
+        let resp = sender.send_request(req).await.ok()?;
+        if resp.status() != StatusCode::OK {
+            return None;
+        }
+        use http_body_util::BodyExt;
+        http_body_util::Limited::new(resp.into_body(), 16 << 10).collect().await.ok().map(|b| b.to_bytes())
+    })
+    .await
+    .ok()??;
+    serde_json::from_slice::<serde_json::Value>(&answer).ok().filter(serde_json::Value::is_object)
+}
+
+/// Who opened a connection, as its connect request said.
+struct Client {
+    ip: IpAddr,
+    version: String,
+    /// The digest of the binary it runs, if it said.
+    exe: String,
+    /// It answers `status` control requests.
+    asks_status: bool,
+}
+
+fn is_digest(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 async fn push_config(sender: &hyper::client::conn::http2::SendRequest<Body>, tunnel: &Tunnel) -> Result<String, String> {
-    let json = serde_json::to_string(&tunnel.ingress).map_err(|e| e.to_string())?;
-    let mut req = Request::new(full(format!("{{\"ingress\":{json}}}")));
+    let json = config_json(tunnel);
+    let mut req = Request::new(full(json.clone()));
     *req.method_mut() = Method::POST;
     *req.uri_mut() = hyper::Uri::from_static("https://fucf-tunnel.invalid/config");
     req.headers_mut().insert(tunnel::CONTROL_HEADER, HeaderValue::from_static("config"));
@@ -1457,6 +1551,184 @@ async fn push_config(sender: &hyper::client::conn::http2::SendRequest<Body>, tun
     match answer.status() {
         StatusCode::OK | StatusCode::NO_CONTENT => Ok(json),
         other => Err(format!("answered {other}")),
+    }
+}
+
+/// The binary a node runs, as tunnel clients that follow the fleet learn
+/// it ([`tunnel::PROBE_PATH`]) and fetch it ([`tunnel::RELEASE_PATH`]): its
+/// digest, whether it is trusted here, and its signature, from the copy the
+/// node keeps of a release rolled out to it or else looked up once among
+/// the repository's releases (binaries installed by hand keep none). The
+/// client checks the signature with its own key: a node can only hand out
+/// what the release key signed.
+pub struct OwnRelease {
+    exe: String,
+    /// Where the binary's bytes are (`/proc/self/exe`).
+    path: std::path::PathBuf,
+    trusted: Box<dyn Fn() -> bool + Send + Sync>,
+    /// The signature kept on disk, if any.
+    kept: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    /// GitHub, and the repository to look in.
+    lookup: Option<(Arc<dyn crate::autoupdate::Http>, Box<dyn Fn() -> String + Send + Sync>)>,
+    found: Mutex<Found>,
+    /// Binaries sent at once.
+    sending: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Default)]
+struct Found {
+    signed: Option<(String, String)>,
+    tried: Option<Instant>,
+    busy: bool,
+}
+
+/// A lookup that found nothing is tried again after this long.
+const LOOKUP_AGAIN: Duration = Duration::from_secs(1800);
+
+impl OwnRelease {
+    /// This process's binary, as `updater` knows it.
+    pub fn of(updater: Arc<crate::release::Updater>, http: Arc<dyn crate::autoupdate::Http>, repo: impl Fn() -> String + Send + Sync + 'static) -> Arc<OwnRelease> {
+        let (u1, u2) = (updater.clone(), updater.clone());
+        Arc::new(OwnRelease {
+            exe: updater.own().to_string(),
+            path: "/proc/self/exe".into(),
+            trusted: Box::new(move || u1.standing().0),
+            kept: Box::new(move || u2.signature_of(u2.own())),
+            lookup: Some((http, Box::new(repo))),
+            found: Mutex::default(),
+            sending: Arc::new(tokio::sync::Semaphore::new(2)),
+        })
+    }
+
+    /// Tests: a binary at `path` with this digest and signature.
+    pub fn fixed(exe: &str, path: std::path::PathBuf, signature: Option<String>) -> Arc<OwnRelease> {
+        Arc::new(OwnRelease {
+            exe: exe.to_string(),
+            path,
+            trusted: Box::new(|| true),
+            kept: Box::new(move || signature.clone()),
+            lookup: None,
+            found: Mutex::default(),
+            sending: Arc::new(tokio::sync::Semaphore::new(2)),
+        })
+    }
+
+    /// The tag (empty when only the signature is known) and the signature,
+    /// if known by now: else looked up in the background, for the next probe.
+    fn signed(self: &Arc<Self>) -> Option<(String, String)> {
+        let mut found = self.found.lock().unwrap();
+        if let Some(s) = &found.signed {
+            return Some(s.clone());
+        }
+        if let Some(sig) = (self.kept)() {
+            found.signed = Some((String::new(), sig));
+            return found.signed.clone();
+        }
+        let due = found.tried.is_none_or(|at| at.elapsed() >= LOOKUP_AGAIN);
+        if self.lookup.is_some() && due && !found.busy && is_digest(&self.exe) {
+            found.busy = true;
+            let this = self.clone();
+            tokio::spawn(async move {
+                let Some((http, repo)) = &this.lookup else { return };
+                let result = crate::autoupdate::find_release(&**http, &repo(), &this.exe).await;
+                let mut found = this.found.lock().unwrap();
+                (found.busy, found.tried) = (false, Some(Instant::now()));
+                match result {
+                    Ok(Some(signed)) => found.signed = Some(signed),
+                    Ok(None) => tracing::info!("tunnel clients: this binary ({}) is not among the newest signed releases, so they are not told to take it", &this.exe[..12]),
+                    Err(e) => tracing::info!("tunnel clients: cannot look up the release of this binary: {e}"),
+                }
+            });
+        }
+        None
+    }
+}
+
+/// The load over the last minute per CPU (Linux).
+fn load_per_cpu() -> Option<f64> {
+    let text = std::fs::read_to_string("/proc/loadavg").ok()?;
+    let load: f64 = text.split_whitespace().next()?.parse().ok()?;
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    Some((load / cpus as f64 * 100.0).round() / 100.0)
+}
+
+impl Edge {
+    /// The tunnel a client's bearer token names, if its secret holds (and the
+    /// address is not barred); a wrong one counts as a failure of the address.
+    fn authorized(&self, ip: IpAddr, headers: &HeaderMap) -> Option<Tunnel> {
+        let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim)?;
+        if self.tunnels.barred(ip) {
+            return None;
+        }
+        let token = tunnel::Token::decode(bearer);
+        let found = token.as_ref().and_then(|t| {
+            let tunnel = self.store.snapshot().tunnels.get(&t.tunnel).cloned()?;
+            crate::auth::ct_eq(tunnel::digest(&t.secret).as_bytes(), tunnel.secret_sha256.as_bytes()).then_some(tunnel)
+        });
+        if found.is_none() {
+            self.tunnels.failed(ip);
+        }
+        found
+    }
+
+    /// `GET /cdn-cgi/tunnel/probe` of a tunnel's client over TLS: this node,
+    /// what it runs and how busy it is. `None` for anything else (it goes on
+    /// as an unknown path).
+    pub(super) fn tunnel_probe(self: &Arc<Self>, ip: IpAddr, ssl: bool, req: &Request<Body>) -> Option<Response<Body>> {
+        if !ssl || req.method() != Method::GET {
+            return None;
+        }
+        self.authorized(ip, req.headers())?;
+        let own = self.tunnels.own_release.get();
+        let (tag, signature) = match own.and_then(|o| o.signed()) {
+            Some((tag, sig)) => ((!tag.is_empty()).then_some(tag), Some(sig)),
+            None => (None, None),
+        };
+        let answer = tunnel::ProbeAnswer {
+            node: self.me(),
+            exe: own.map(|o| o.exe.clone()).unwrap_or_default(),
+            trusted: own.is_none_or(|o| (o.trusted)()),
+            load: load_per_cpu(),
+            tunnels: self.tunnels.conns.lock().unwrap().values().map(Vec::len).sum(),
+            tag,
+            signature,
+        };
+        let mut resp = Response::new(full(serde_json::to_vec(&answer).unwrap_or_default()));
+        resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        Some(resp)
+    }
+
+    /// `GET /cdn-cgi/tunnel/release/<sha256>` of a tunnel's client over TLS:
+    /// the binary this node runs, when that is its digest. `None` otherwise.
+    pub(super) async fn tunnel_release(self: &Arc<Self>, ip: IpAddr, ssl: bool, req: &Request<Body>) -> Option<Response<Body>> {
+        let sha = req.uri().path().strip_prefix(tunnel::RELEASE_PATH)?;
+        if !ssl || req.method() != Method::GET || !is_digest(sha) {
+            return None;
+        }
+        self.authorized(ip, req.headers())?;
+        let own = self.tunnels.own_release.get()?;
+        if own.exe != sha {
+            return None;
+        }
+        let Ok(permit) = own.sending.clone().try_acquire_owned() else {
+            let mut resp = Response::new(full("this node is sending its binary to other clients: try again in a minute\n"));
+            *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+            return Some(resp);
+        };
+        let file = tokio::fs::File::open(&own.path).await.ok()?;
+        let len = file.metadata().await.ok()?.len();
+        tracing::info!(client = %ip, "tunnel client fetches this node's binary ({})", &sha[..12]);
+        let mut resp = Response::new(super::files::file_body(file, permit));
+        let h = resp.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Some(sig) = own.signed().and_then(|(_, sig)| HeaderValue::from_str(&sig).ok()) {
+            h.insert(tunnel::SIGNATURE_HEADER, sig);
+        }
+        Some(resp)
     }
 }
 

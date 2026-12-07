@@ -1244,8 +1244,25 @@ fucf tunnel run --token <令牌> --edge 192.0.2.10,192.0.2.20:8443   # 直连这
 | `--edge` | 无 | 逗号分隔的节点地址（`ip`、`ip:端口`、`[ipv6]:端口`）；给了就只连这些，SNI 仍是令牌里的连接地址 |
 | `--edge-connections` | 2 | 同时保持几条连接（1–8），每条连不同的节点 |
 | `--edge-port` | 443 | 节点地址没写端口时用的端口 |
+| `--state-dir` / `FUCF_TUNNEL_STATE_DIR` | systemd 的 `$STATE_DIRECTORY` | 记住学到的节点（`nodes.json`）、放自动更新取来的版本（`releases/`） |
+| `--auto-update` / `FUCF_TUNNEL_AUTO_UPDATE` | `on` | `off` 时永远不自动更新；`on` 还要有状态目录和 `FUCF_RELEASE_KEY` |
+| `FUCF_RELEASE_KEY` | 无 | 发版公钥，和节点用的同一把；没有就不自动更新 |
 
-客户端只是一个连接器：不打开配置库，不起 DNS、监听端口或其他节点的功能。断线后按 1 秒到 60 秒的随机退避重连。
+客户端只是一个连接器：不打开配置库，不起 DNS、监听端口或其他节点的功能。
+
+**选节点**：客户端连上后，边缘告诉它机群里其他节点的名字和地址（记在状态目录里，下次启动直接用）。它每 30 秒测一次每个节点：
+TCP 握手的耗时（取最近 5 次的中位数）和节点报告的负载（每核超过 70% 的部分按比例算慢）。每条连接连到别的连接没占的、分最好的节点。
+连着的节点断了，马上换到下一个；断线前连了 1 分钟以上的立即重连，否则按 1 秒到 60 秒的随机退避；两轮测不通算节点挂了，也会马上换走。
+别的节点明显更快（耗时不到七成、且至少快 20 ms，连续三轮，当前连接已满 2 分钟）才换过去，差不多快的节点之间不会来回切；
+换的时候先连上新的，再让旧连接把请求处理完（最多 30 秒）。每 15 秒 ping 一次，10 秒没回就当断线。`--edge` 给了地址时只在这些地址里选。
+面板“隧道 > 客户端状态”能看到各节点的延迟、负载、版本和当前连着的节点。
+
+**自动更新**：客户端跟着机群走，不直接找 GitHub（内网机器可能连不上）。它从测节点的结果里看各节点在跑哪个版本、是否已过试运行、签名是什么，
+只有下面都满足才更新：面板里这个隧道的“客户端自动更新”开着；在线节点里至少三分之二在跑同一个版本、都已过试运行、签名能用本机的 `FUCF_RELEASE_KEY` 验过；
+签名时间晚于客户端自己的版本、这个版本没在本机失败过；而且已经这样持续了 10 分钟（滚动发版中途停下的版本不会被客户端拿走）。
+然后从一个在跑它的节点下载（`/cdn-cgi/tunnel/release/<sha256>`，要令牌），再核对摘要和签名，放进状态目录，让连接收尾（最多 5 秒），换成新版本运行。
+新版本试运行 2 分钟：期间没有任何连接收到边缘下发的配置，就退回之前的版本，以后也不再用它；启动两次都起不来也一样。
+手动换掉 `/usr/local/bin/fucf` 后，以手动装的为准，之前自动取来的版本作废。节点手动装的二进制没有留签名时，会去 GitHub 的 release 里按摘要找一次签名。
 
 systemd 示例（`/etc/fucf/tunnel.env` 里写 `FUCF_TUNNEL_TOKEN=…`，权限 600）：
 
@@ -1262,10 +1279,16 @@ Restart=always
 RestartSec=5
 DynamicUser=yes
 NoNewPrivileges=yes
+# 自动更新和记住节点要用：状态目录（/var/lib/fucf-tunnel）和发版公钥
+StateDirectory=fucf-tunnel
+Environment=FUCF_RELEASE_KEY=<发版公钥>
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+已经在跑的服务，加一个 drop-in 就行（`systemctl edit fucf-tunnel` 或写 `/etc/systemd/system/fucf-tunnel.service.d/autoupdate.conf`），
+内容是上面 `[Service]` 下的那两行，然后 `systemctl daemon-reload && systemctl restart fucf-tunnel`。不要给 `/var/lib` 加 `NoExecPaths=`：新版本从状态目录里运行。
 
 ### 路由规则（ingress）
 

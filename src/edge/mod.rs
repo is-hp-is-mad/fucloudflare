@@ -2402,6 +2402,16 @@ impl Edge {
                 return Ok(resp);
             }
         }
+        if req.uri().path() == tunnel::PROBE_PATH {
+            if let Some(resp) = self.tunnel_probe(ip, ssl, &req) {
+                return Ok(resp);
+            }
+        }
+        if req.uri().path().starts_with(tunnel::RELEASE_PATH) {
+            if let Some(resp) = self.tunnel_release(ip, ssl, &req).await {
+                return Ok(resp);
+            }
+        }
         tunnel::strip_protocol_headers(req.headers_mut());
 
         let looped = req.headers().get_all("cdn-loop").iter().any(|v| v.to_str().is_ok_and(|v| v.contains(LOOP_TOKEN)));
