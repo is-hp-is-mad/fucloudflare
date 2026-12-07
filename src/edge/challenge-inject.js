@@ -10,9 +10,18 @@
 
   // one check at a time, whoever asks for it
   var SCRIPTS = "/cdn-cgi/challenge-platform/s/";
-  var pending = null;
+  var pending = null, asking = null;
   function solve(cfg, mayAsk) {
-    if (pending) return pending;
+    if (pending) {
+      if (!mayAsk || !asking || asking.mayAsk) return pending;
+      // a check in the background that a request now waits for: it may ask for the
+      // click after all, and when it fails the request's own check comes next
+      var bg = asking;
+      bg.mayAsk = true;
+      return pending.then(function (ok) { return ok || (bg.asked ? false : solve(cfg, true)); });
+    }
+    // a click is never asked for in the background: nothing to run
+    if (cfg && cfg.c === true && !mayAsk) return Promise.resolve(false);
     pending = new Promise(function (resolve) {
       var box = null, wait = Number(cfg.w) || 15000;
       function end(ok, code) {
@@ -22,15 +31,16 @@
       var ui = {
         mayAsk: mayAsk,
         state: function (st) { if (box) box.state(st); },
-        ask: function (then) { if (!box) box = overlay(); box.ask(then); return box.hit; },
+        ask: function (then) { ui.asked = true; if (!box) box = overlay(); box.ask(then); return box.hit; },
         done: function (r) { end(!!(r && r.ok), r && r.code); },
         next: function (url, key) { if (ours(url)) stage(url, key, wait, ui, function (code) { end(false, code); }); else end(false, "unavailable"); }
       };
+      asking = ui;
       if (!ours(cfg.s) || typeof cfg.k !== "string") { end(false, "unavailable"); return; }
       stage(cfg.s, cfg.k, wait, ui, function (code) { end(false, code); });
     });
     pending.then(function (ok) {
-      pending = null;
+      pending = null; asking = null;
       // the page may want to reconnect or send again at once (see docs/challenge.md)
       if (ok) try { window.dispatchEvent(new CustomEvent("fcf:passed")); } catch (e) {}
     });

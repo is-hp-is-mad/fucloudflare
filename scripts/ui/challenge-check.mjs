@@ -54,6 +54,10 @@ for (const [path, name] of [["/guarded-js", "js"], ["/guarded-click", "click"]])
   await page.route(base + "/ws-page", r => r.fulfill({ contentType: "text/html", body: "<!doctype html><title>ws</title><script src=\"/cdn-cgi/challenge-platform/fcf.js?v=4\"></script>" }));
   const checks = [];
   page.on("response", async r => { if (r.url().includes("/cdn-cgi/challenge-platform/check")) checks.push({ url: r.url(), status: r.status(), mitigated: r.headers()["fcf-mitigated"] || "", body: await r.text().catch(() => "") }); });
+  const seen = [];
+  page.on("response", r => { if (r.url().includes("/challenge-platform/") && !r.url().includes("/check")) seen.push(r.request().method() + " " + r.url().replace(/[A-Za-z0-9_-]{40,}/g, "…") + " " + r.status()); });
+  page.on("console", m => { if (m.type() === "error") seen.push("console: " + m.text()); });
+  page.on("pageerror", e => seen.push("error: " + e.message));
   await page.goto(base + "/ws-page");
   await page.waitForFunction(() => window.fcf && typeof window.fcf.ready === "function", null, { timeout: 10000 });
   await page.evaluate(() => { window.__closed = false; const s = new WebSocket(location.origin.replace(/^http/, "ws") + "/guarded-ws"); s.onclose = () => { window.__closed = true; }; });
@@ -65,6 +69,7 @@ for (const [path, name] of [["/guarded-js", "js"], ["/guarded-click", "click"]])
   console.log("websocket", JSON.stringify({ asked: asked && { status: asked.status, mitigated: asked.mitigated }, settled }));
   if (!asked || asked.status !== 403 || asked.mitigated !== "challenge" || !JSON.parse(asked.body).challenge || !settled) {
     console.error("a refused WebSocket did not lead to the check: " + JSON.stringify(checks));
+    console.error("what the page did: " + JSON.stringify(seen));
     failed = true;
   }
   await page.screenshot({ path: `${out}/challenge-websocket.png` });
