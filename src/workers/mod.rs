@@ -1666,8 +1666,9 @@ mod tests {
         let (dir, store, edge) = test_edge("w-cpu");
         let rt = one_thread_runtime();
         let user = Some("user-1");
-        // (well under the default, so that the clock stops these before the loop counter does)
-        rt.block_on(store.set_worker_limits_async(|l| l.changed(&serde_json::json!({ "cpu_ms": 100 })).map_err(crate::store::StoreError::Invalid))).unwrap();
+        // (well under the default, so that the clock stops these before the loop counter does, and
+        // small: the instruction budget that stops the rest is slow to spend in a debug build)
+        rt.block_on(store.set_worker_limits_async(|l| l.changed(&serde_json::json!({ "cpu_ms": 20 })).map_err(crate::store::StoreError::Invalid))).unwrap();
         let runaway = [
             // an endless loop in the handler's first, synchronous part: the clock
             "export default { async scheduled() { while (true) {} } };",

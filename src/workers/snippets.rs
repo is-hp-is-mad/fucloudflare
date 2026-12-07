@@ -893,7 +893,9 @@ mod tests {
         let maps = "const a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
             export default { request(r) { a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => 0)))))))); } };";
         let started = std::time::Instant::now();
-        let why = failure(on_request_now(vec![snippet("maps", maps)]));
+        // (with a small CPU time: its instructions are slow to spend in a debug build)
+        let small = Run { zone: "zone-1".into(), steps: vec![snippet("maps", maps)], phase: Phase::Request, request: request(), response: None, cpu_ms: 20 };
+        let why = failure(run_steps(small).map(|(r, _)| r));
         assert_eq!(why, cpu::EXCEEDED);
         assert!(started.elapsed() < Duration::from_secs(10), "the thread came back: {:?}", started.elapsed());
         // deep recursion: the depth limit

@@ -998,10 +998,14 @@ async fn a_users_worker_runs_only_in_that_users_zones_and_within_its_cpu_time() 
     let r = get(&env, "example.com", "/u/page").await;
     assert_eq!((r.status, r.body.as_str()), (200, "users"));
     // and an endless loop ends at the CPU limit, not at the wall-clock one, and the node goes on
+    // (a small limit: the instruction budget that ends a loop inside a promise job is slow to spend in a debug build)
+    env.store.set_worker_limits_async(|l| l.changed(&json!({ "cpu_ms": 20 })).map_err(crate::store::StoreError::Invalid)).await.unwrap();
     let started = std::time::Instant::now();
     let r = get(&env, "example.com", "/spin").await;
     assert_eq!(r.status, 500, "{}", r.body);
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    // (back to the default, which a debug build under load needs for the script's top level)
+    env.store.set_worker_limits_async(|l| l.changed(&json!({ "cpu_ms": 15_000 })).map_err(crate::store::StoreError::Invalid)).await.unwrap();
     let r = get(&env, "example.com", "/u/again").await;
     assert_eq!((r.status, r.body.as_str()), (200, "users"));
 }
