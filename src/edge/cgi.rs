@@ -55,7 +55,7 @@ impl Edge {
         host: &str,
         ray: &str,
     ) -> Result<Response<Body>, EdgeError> {
-        if endpoint == "challenge-platform/verify" {
+        if endpoint == "challenge-platform/verify" || endpoint.starts_with("challenge-platform/v/") {
             // the human check's answer (see `super::challenge`)
             // nothing borrowed may live across the await (a `Send` that is not general enough)
             let (waf, ray) = (self.waf.clone(), ray.to_string());
@@ -75,6 +75,10 @@ impl Edge {
             // the page views of a zone's pages (see `super::webanalytics`)
             let (edge, host) = (self.clone(), host.to_string());
             return Ok(super::webanalytics::serve(edge, ip, req, host).await);
+        }
+        if let Some(sealed) = endpoint.strip_prefix("challenge-platform/s/") {
+            // a ticket's own script, made afresh (see `super::poly`)
+            return Ok(super::challenge::stage_script(&self.waf, ip, req.headers(), sealed));
         }
         if endpoint == "challenge-platform/fcf.js" {
             // the script put into the site's pages (see `super::with_script`)

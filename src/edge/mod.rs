@@ -35,6 +35,7 @@ pub mod openapi;
 pub mod pageshield;
 pub mod passthrough;
 pub mod probe;
+pub mod poly;
 pub mod proxy;
 pub mod proxy_auth;
 pub mod proxy_match;
@@ -2972,7 +2973,7 @@ impl Edge {
 }
 
 /// The tag that brings the fcf script into a page.
-pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js?v=3\" async></script>";
+pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js?v=4\" async></script>";
 /// Pages larger than this are passed on as they are.
 const INJECT_LIMIT: usize = 4 << 20;
 
@@ -3161,10 +3162,12 @@ impl Edge {
     /// fleet among themselves, nor this host.
     pub fn measured(&self, ip: IpAddr, rtt: Duration) {
         let ip = ip.to_canonical();
-        let Some(geo) = self.geo.get() else { return };
         if ip.is_loopback() || cgi::is_fucf_node(ip, &self.store.snapshot().nodes) {
             return;
         }
+        // how slow the network is now sets how long a human check waits (see challenge::Pace)
+        challenge::pace().note_rtt(rtt);
+        let Some(geo) = self.geo.get() else { return };
         self.rtt.sample(&geo.locate(ip), rtt);
     }
 }

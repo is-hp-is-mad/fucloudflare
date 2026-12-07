@@ -484,8 +484,8 @@ TLS 1.3 下按访客客户端的偏好选：支持它的浏览器就用它，TLS
 | `/cdn-cgi/fucf-trace` | 调试信息，格式同 Cloudflare 的 `/cdn-cgi/trace`（每行 `key=value`） |
 | `/cdn-cgi/fucf-warp`（及其下所有路径） | **预留**：由节点接管，目前一律返回 501。实现位置在 `src/edge/warp.rs`，处理函数拿到完整的请求（方法、子路径、头、流式请求体，HTTP/1.1 下可升级连接）和访客信息。它在边缘缓存里有自己的一块（`warp::cached` / `warp::store`，与各区域的缓存互不影响，共用节点的缓存上限），用 `POST /warp/purge_cache` 在所有节点上清除 |
 | `/cdn-cgi/limit/page.css`、`mark.svg` | 节点限流提示页的资源（见下一节） |
-| `/cdn-cgi/challenge-platform/widget.js`、`widget/ticket`、`widget/verify`、`siteverify` | 人机验证组件的脚本、出题、答题和后端校验（见“人机验证组件”） |
-| `/cdn-cgi/challenge-platform/fcf.js`、`ticket`、`verify`、`check`、`page` | 区域人机验证：注入页面的脚本、后台出题、答题、预先问某个请求（默认 WebSocket）会不会被拦、独立验证页（见 [docs/challenge.md](docs/challenge.md)） |
+| `/cdn-cgi/challenge-platform/widget.js`、`widget/ticket`、`widget/s/…`、`widget/v/…`、`siteverify` | 人机验证组件的脚本、出题、每张票据现做的脚本、答题和后端校验（见“人机验证组件”） |
+| `/cdn-cgi/challenge-platform/fcf.js`、`ticket`、`s/…`、`v/…`、`check`、`page` | 区域人机验证：注入页面的脚本、后台出题、每张票据现做的脚本、答题、预先问某个请求（默认 WebSocket）会不会被拦、独立验证页（见 [docs/challenge.md](docs/challenge.md)） |
 | `/cdn-cgi/script_monitor/report` | 浏览器上报 CSP 违规的地址，只对开了 Page Shield 的域名记录（见"Page Shield 脚本监控"） |
 | `/cdn-cgi/scripts/email-decode.js`、`/cdn-cgi/l/email-protection` | 邮箱地址混淆的还原脚本，和没有脚本时混淆过的 mailto 链接打开的说明页（见"Scrape Shield"） |
 | `/cdn-cgi/scripts/web-analytics.js`、`/cdn-cgi/rum` | 网页分析的统计脚本，和浏览器发送统计的地址，只对开了网页分析的域名记录（见"网页分析（Web Analytics）"） |
