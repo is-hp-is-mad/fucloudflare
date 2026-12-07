@@ -65,10 +65,14 @@ pub fn page_link(back: &str, click: bool) -> String {
     format!("{PAGE_PATH}?to={to}{}", if click { "&c=1" } else { "" })
 }
 
-/// Where the page sends its answer.
+/// Where pages of before the per-ticket scripts sent their answer: refused as stale.
 pub const VERIFY_PATH: &str = "/cdn-cgi/challenge-platform/verify";
-/// How long a ticket may be answered.
-const TICKET_SECS: u64 = 600;
+/// Where a ticket's own script comes from: `…/s/<sealed ticket>`.
+pub const SCRIPT_BASE: &str = "/cdn-cgi/challenge-platform/s";
+/// Where a ticket's script sends its answer: `…/v/<tag>/<sealed>` or `…/v/<sealed>/<tag>` (see super::poly).
+pub const ANSWER_BASE: &str = "/cdn-cgi/challenge-platform/v";
+/// The longest a ticket may be answered in, however loaded the node and the network.
+const TICKET_SECS: u64 = 1200;
 
 /// The zone's security level (Cloudflare's names): who is challenged at all
 /// (by the threat score of their address, see super::reputation), how much
@@ -180,14 +184,30 @@ impl Level {
 /// The answer is small; anything larger is not ours.
 const MAX_ANSWER: usize = 32 * 1024;
 
-/// The challenge page's script: what the page and the injected script share, then the page's own part.
-const SCRIPT: &str = concat!(include_str!("challenge-core.js"), include_str!("challenge-page.js"));
+/// How the box looks (and moves) on the page, over a site's page and in the widget.
+pub(super) const MARK_CSS: &str = include_str!("challenge-mark.css");
+
+/// What the page, the injected script and the widget share (challenge-host.js), then `own`.
+pub(super) fn host_script(own: &str) -> String {
+    let css = serde_json::to_string(MARK_CSS).unwrap_or_else(|_| "\"\"".into()).replace('<', "\\u003c");
+    format!("{}{own}", include_str!("challenge-host.js").replace("__FCF_MARK_CSS__", &css))
+}
+
+/// The challenge page's script (a ticket's own script follows it in the page).
+fn page_script() -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    S.get_or_init(|| host_script(include_str!("challenge-page.js")))
+}
+
 /// What is put into a site's pages (`/cdn-cgi/challenge-platform/fcf.js`).
-const INJECTED: &str = concat!(include_str!("challenge-core.js"), include_str!("challenge-inject.js"));
+fn injected() -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    S.get_or_init(|| host_script(include_str!("challenge-inject.js")))
+}
 
 /// `/cdn-cgi/challenge-platform/fcf.js`.
 pub fn injected_script() -> Response<Body> {
-    let mut resp = Response::new(full(INJECTED));
+    let mut resp = Response::new(full(injected()));
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=600"));
@@ -220,6 +240,8 @@ pub struct Ticket {
     pub click: bool,
     pub nonce: String,
     pub level: Level,
+    /// How long it may be answered in, in seconds (see [`Pace`]).
+    pub ttl: u32,
 }
 
 impl Ticket {
@@ -236,15 +258,46 @@ impl Ticket {
     /// A ticket that also answers for a rule that challenges every time
     /// (`once`: the rule's id, see [`once_cookie`]).
     pub fn once(zone: &str, ip: IpAddr, ua: &str, click: bool, level: Level, once: Option<&str>) -> Ticket {
-        let nonce = format!("{}{}", probe_nonce(), once.filter(|r| rule_id_ok(r)).map(|r| format!("-o{r}")).unwrap_or_default());
-        Ticket { zone: zone.to_string(), ip, ua: ua_digest(ua), issued: now(), bits: level.bits(), click, nonce, level }
+        // `v`: one script; `u`: a second follows it (see super::poly)
+        let first = if super::poly::wants_second(level) { 'u' } else { 'v' };
+        let nonce = format!("{first}{}{}", random_hex(), once_suffix(once));
+        Ticket { zone: zone.to_string(), ip, ua: ua_digest(ua), issued: now(), bits: level.bits(), click, nonce, level, ttl: pace().ttl(click) }
     }
 
-    /// Does the page have to answer the browser probe? Tickets made by
-    /// nodes from before the probe do not ask for it (their nonce is hex);
-    /// the format is otherwise the same, so those nodes take these tickets.
-    pub fn probing(&self) -> bool {
-        self.nonce.starts_with('p')
+    /// The ticket of the second script, after this one's was answered
+    /// (`clicked`: with a click; that is remembered for the clearance).
+    pub fn second(&self, clicked: bool) -> Ticket {
+        let once = self.once_rule().map(str::to_string);
+        Ticket {
+            nonce: format!("w{}{}{}", if clicked || self.clicked_before() { 'm' } else { 'j' }, random_hex(), once_suffix(once.as_deref())),
+            issued: now(),
+            bits: self.bits.saturating_sub(4).max(8),
+            click: false,
+            ttl: pace().ttl(false),
+            ..self.clone()
+        }
+    }
+
+    /// Which script of the ticket this is; `None` for a ticket made for
+    /// pages of before the per-ticket scripts (it is not answered any more).
+    pub fn stage(&self) -> Option<super::poly::Stage> {
+        match self.nonce.as_bytes().first() {
+            Some(b'v' | b'u') => Some(super::poly::Stage::First),
+            Some(b'w') => Some(super::poly::Stage::Second),
+            _ => None,
+        }
+    }
+
+    /// Past the time it may be answered in (or issued in the future)?
+    pub fn expired(&self) -> bool {
+        let t = now();
+        let age = t.saturating_sub(self.issued);
+        self.issued > t + 5 || age > u64::from(self.ttl) + 5 || age > TICKET_SECS
+    }
+
+    /// A second script's ticket after a first one answered with a click.
+    pub fn clicked_before(&self) -> bool {
+        self.nonce.starts_with("wm")
     }
 
     /// The rule that challenges every time this ticket also answers for.
@@ -253,7 +306,7 @@ impl Ticket {
     }
 
     fn payload(&self) -> String {
-        format!("2|{}|{}|{}|{}|{}|{}|{}|{}", self.zone, self.ip, self.ua, self.issued, self.bits, self.click as u8, self.nonce, self.level.code())
+        format!("3|{}|{}|{}|{}|{}|{}|{}|{}|{}", self.zone, self.ip, self.ua, self.issued, self.bits, self.click as u8, self.nonce, self.level.code(), self.ttl)
     }
 
     pub fn seal(&self, waf: &Waf) -> String {
@@ -269,9 +322,11 @@ impl Ticket {
             return None;
         }
         let f: Vec<&str> = payload.split('|').collect();
-        let level = match (f.len(), f.first().copied()) {
-            (8, Some("1")) => Level::Medium,
-            (9, Some("2")) => Level::from_code(f[8])?,
+        // tickets of before (versions 1 and 2) open, to be told they are stale
+        let (level, ttl) = match (f.len(), f.first().copied()) {
+            (8, Some("1")) => (Level::Medium, 600),
+            (9, Some("2")) => (Level::from_code(f[8])?, 600),
+            (10, Some("3")) => (Level::from_code(f[8])?, f[9].parse().ok()?),
             _ => return None,
         };
         Some(Ticket {
@@ -283,6 +338,7 @@ impl Ticket {
             click: f[6] == "1",
             nonce: f[7].to_string(),
             level,
+            ttl,
         })
     }
 }
@@ -300,9 +356,13 @@ pub fn work_done(sealed: &str, n: u64, bits: u8) -> bool {
     zeros >= bits as u32
 }
 
-/// A nonce that marks a ticket as asking for the probe: `p` and 11 hex digits.
-pub(super) fn probe_nonce() -> String {
-    format!("p{}", &uuid::Uuid::new_v4().simple().to_string()[..11])
+/// 11 random hex digits, for a nonce.
+pub(super) fn random_hex() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..11].to_string()
+}
+
+fn once_suffix(once: Option<&str>) -> String {
+    once.filter(|r| rule_id_ok(r)).map(|r| format!("-o{r}")).unwrap_or_default()
 }
 
 /// A rule id as it may go into a nonce (no `|`, nothing long).
@@ -310,29 +370,88 @@ fn rule_id_ok(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// The probe of a ticket (by its nonce and level), made from a MAC only the
-/// fleet can compute: one list per key this node checks with, its own first.
-pub(super) fn probes(waf: &Waf, nonce: &str, level: Level) -> Vec<Vec<super::probe::Op>> {
-    waf.macs(&format!("fcf-probe|{nonce}")).iter().map(|mac| super::probe::ops(mac.as_bytes(), level.probe_steps())).collect()
+// ---- how long a check waits ----
+
+/// How long tickets last and how long a browser waits for the edge's
+/// answer, by how loaded this node is (load average per CPU) and how slow
+/// the visitors' network is now (an average of their handshake round
+/// trips): a busy node or a slow network gets more time, not failures.
+pub struct Pace {
+    /// Round trip, in microseconds, averaged (0: none seen yet).
+    rtt_us: std::sync::atomic::AtomicU64,
+    /// Load average per CPU, in thousandths, and when it was read (seconds).
+    load_milli: std::sync::atomic::AtomicU64,
+    load_at: std::sync::atomic::AtomicU64,
 }
 
-/// Is `answer` the right one to the probe of a ticket? Logged when not.
-pub(super) fn probe_passed(waf: &Waf, nonce: &str, level: Level, answer: &Value, ray: &str) -> bool {
-    let tries = probes(waf, nonce, level);
-    let mut first = None;
-    for ops in &tries {
-        match super::probe::check(ops, answer) {
-            Ok(()) => return true,
-            Err(e) => {
-                first.get_or_insert(e);
+/// The node's [`Pace`].
+pub fn pace() -> &'static Pace {
+    static P: Pace = Pace {
+        rtt_us: std::sync::atomic::AtomicU64::new(0),
+        load_milli: std::sync::atomic::AtomicU64::new(0),
+        load_at: std::sync::atomic::AtomicU64::new(0),
+    };
+    &P
+}
+
+/// A round trip this slow is how a good network looks; more than it stretches the waits.
+const PACE_RTT_OK_MS: f64 = 120.0;
+/// Load per CPU from which a node counts as busy.
+const PACE_LOAD_OK: f64 = 0.75;
+/// The most the waits are stretched by.
+const PACE_MAX: f64 = 5.0;
+
+impl Pace {
+    /// A visitor's handshake took `rtt` (one round trip).
+    pub fn note_rtt(&self, rtt: std::time::Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let us = rtt.as_micros().min(10_000_000) as u64;
+        let old = self.rtt_us.load(Relaxed);
+        // an average that moves by an eighth of each sample
+        let new = if old == 0 { us } else { old - old / 8 + us / 8 };
+        self.rtt_us.store(new.max(1), Relaxed);
+    }
+
+    /// Load average (one minute) per CPU, read at most every 5 seconds.
+    fn load(&self) -> f64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = now();
+        if t.saturating_sub(self.load_at.load(Relaxed)) >= 5 {
+            self.load_at.store(t, Relaxed);
+            let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+            let one = std::fs::read_to_string("/proc/loadavg").ok().and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()));
+            if let Some(one) = one {
+                self.load_milli.store((one / cpus * 1000.0) as u64, Relaxed);
             }
         }
+        self.load_milli.load(Relaxed) as f64 / 1000.0
     }
-    match first.flatten() {
-        Some(i) => tracing::info!(%ray, step = i, expected = ?tries.first().map(|o| o[i].value()), got = %answer[i], "browser probe answered wrong"),
-        None => tracing::info!(%ray, "browser probe not answered"),
+
+    /// How much the waits are stretched now (1: not at all).
+    pub fn factor(&self) -> f64 {
+        Self::factor_of(self.load(), self.rtt_us.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0)
     }
-    false
+
+    fn factor_of(load: f64, rtt_ms: f64) -> f64 {
+        let cpu = 1.0 + (load - PACE_LOAD_OK).clamp(0.0, 3.0);
+        let net = (rtt_ms / PACE_RTT_OK_MS).clamp(1.0, 3.0);
+        (cpu * net).min(PACE_MAX)
+    }
+
+    /// How long a ticket may be answered in, in seconds: more when a person has to click.
+    pub fn ttl(&self, click: bool) -> u32 {
+        Self::ttl_at(self.factor(), click)
+    }
+
+    fn ttl_at(factor: f64, click: bool) -> u32 {
+        let base = if click { 300.0 } else { 180.0 };
+        ((base * factor) as u64).min(TICKET_SECS) as u32
+    }
+
+    /// How long a browser waits for a script or the edge's answer, in milliseconds.
+    pub fn wait_ms(&self) -> u32 {
+        (10_000.0 * self.factor()) as u32
+    }
 }
 
 // ---- addresses that keep failing ----
@@ -397,14 +516,72 @@ pub fn escalate(level: Level, click: bool, strikes: u32) -> (Level, bool) {
 }
 
 /// What the page (or the script injected into a site's pages) is told: the
-/// sealed ticket, the work, whether to ask for a click, where to answer, and
-/// the steps of the browser probe. An address that keeps failing is asked
-/// for more (see [`escalate`]).
+/// sealed ticket, whether to ask for a click, where the ticket's own script
+/// comes from and the key it registers under, and how long to wait for it
+/// (the page carries the script in it). An address that keeps failing is
+/// asked for more (see [`escalate`]).
 pub fn config(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, level: Level, once: Option<&str>) -> Value {
+    issue(waf, zone_id, ip, ua, click, level, once).0
+}
+
+/// The config and the ticket it is for.
+fn issue(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, level: Level, once: Option<&str>) -> (Value, Ticket, String) {
     let (level, click) = escalate(level, click, strikes(waf, ip));
     let ticket = Ticket::once(zone_id, ip, ua, click, level, once);
-    let probe = probes(waf, &ticket.nonce, level).swap_remove(0);
-    json!({ "t": ticket.seal(waf), "b": ticket.bits, "c": click, "v": VERIFY_PATH, "p": super::probe::json(&probe) })
+    let sealed = ticket.seal(waf);
+    let config = json!({
+        "t": sealed,
+        "s": format!("{SCRIPT_BASE}/{sealed}"),
+        "k": plan_of(waf, &ticket).map(|p| p.reg).unwrap_or_default(),
+        "c": click,
+        "w": pace().wait_ms(),
+    });
+    (config, ticket, sealed)
+}
+
+/// The plan a ticket's script is made from (this node's own key).
+fn plan_of(waf: &Waf, ticket: &Ticket) -> Option<super::poly::Plan> {
+    super::poly::Plan::of(waf, &ticket.nonce, ticket.level, ticket.stage()?).into_iter().next()
+}
+
+/// A ticket's own script, made afresh (see super::poly), answering under `answer_base`.
+pub(super) fn script_for(waf: &Waf, ticket: &Ticket, sealed: &str, answer_base: &str) -> Option<String> {
+    let plan = plan_of(waf, ticket)?;
+    let path = plan.path(answer_base, sealed);
+    let job = super::poly::Job { sealed, bits: ticket.bits, click: ticket.click, path: &path, wait_ms: pace().wait_ms() };
+    Some(super::poly::script(&plan, &job))
+}
+
+/// A script as a response: never stored, never sniffed.
+pub(super) fn script_response(js: String) -> Response<Body> {
+    let mut resp = Response::new(full(js));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store, max-age=0"));
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    resp
+}
+
+/// `GET /cdn-cgi/challenge-platform/s/<sealed ticket>`: the ticket's own
+/// script, for the visitor it was made for while it may be answered.
+pub fn stage_script(waf: &Waf, ip: IpAddr, headers: &HeaderMap, sealed: &str) -> Response<Body> {
+    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let refuse = |status: StatusCode, code: &str| {
+        let mut r = script_response(format!("/* {code} */"));
+        *r.status_mut() = status;
+        r
+    };
+    let Some(ticket) = Ticket::open(waf, sealed) else { return refuse(StatusCode::NOT_FOUND, "bad_ticket") };
+    if ticket.ip != ip || ticket.ua != ua_digest(ua) {
+        return refuse(StatusCode::FORBIDDEN, "other_visitor");
+    }
+    if ticket.expired() {
+        return refuse(StatusCode::GONE, "expired");
+    }
+    match script_for(waf, &ticket, sealed, ANSWER_BASE) {
+        Some(js) => script_response(js),
+        None => refuse(StatusCode::GONE, "stale"),
+    }
 }
 
 /// The answer to a request that is not a page load (fetch, XHR, an API
@@ -424,7 +601,7 @@ pub fn for_script(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, l
     });
     let mut resp = answer(StatusCode::FORBIDDEN, body);
     resp.headers_mut().insert("fcf-mitigated", HeaderValue::from_static("challenge"));
-    resp.headers_mut().insert("fcf-challenge", HeaderValue::from_static(VERIFY_PATH));
+    resp.headers_mut().insert("fcf-challenge", HeaderValue::from_static(ANSWER_BASE));
     resp
 }
 
@@ -452,14 +629,17 @@ pub fn page(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray: &s
 /// loading itself again.
 #[allow(clippy::too_many_arguments)]
 pub fn page_at(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray: &str, lang: Lang, colo: &str, level: Level, once: Option<&str>, to: Option<&str>) -> Response<Body> {
-    let mut config = config(waf, zone_id, ip, ua, click, level, once);
+    let (mut config, ticket, sealed) = issue(waf, zone_id, ip, ua, click, level, once);
     if let Some(to) = to.and_then(same_site_path) {
         config["r"] = json!(to);
     }
     // the page asks for what the ticket asks for (an address that keeps failing is asked to click)
-    let click = config["c"] == true;
+    let click = ticket.click;
     // in a <script> element: nothing in it may close the element
     let config = config.to_string().replace('<', "\\u003c");
+    // the ticket's own script comes in the page (made so that it cannot close the element)
+    let stage = script_for(waf, &ticket, &sealed, ANSWER_BASE).unwrap_or_default();
+    let script = page_script();
     let (html_lang, lang) = match lang {
         Lang::En => ("en", "en"),
         Lang::Zh => ("zh-CN", "zh"),
@@ -473,20 +653,20 @@ pub fn page_at(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray:
     let html = format!(
         "<!doctype html><html lang=\"{html_lang}\" data-lang=\"{lang}\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow\">\
-         <title>{title}</title><style>{PAGE_CSS}{CSS}</style></head><body><main>\
+         <title>{title}</title><style>{PAGE_CSS}{CSS}{MARK_CSS}</style></head><body><main>\
          <button type=\"button\" id=\"lang\" class=\"lang\" aria-label=\"Language / 语言\"><span data-l=\"zh\">English</span><span data-l=\"en\">中文</span></button>\
          {PAGE_MARK}<h1>{heading}</h1><p>{lead}</p>\
-         <div class=\"fc\" id=\"box\" data-state=\"working\">\
-           <label class=\"fc-cb\"><input type=\"checkbox\" id=\"cb\" disabled><i aria-hidden=\"true\"></i>\
-             <span class=\"fc-text\"><span class=\"s-working\">{working}</span><span class=\"s-ready\">{ready}</span>\
+         <div class=\"fc\" id=\"box\" data-state=\"working\" aria-live=\"polite\">\
+           <label class=\"fc-hit\"><input type=\"checkbox\" id=\"cb\" disabled>{MARK_SVG}\
+             <span class=\"fc-say\"><span class=\"s-working\">{working}</span><span class=\"s-ready\">{ready}</span>\
              <span class=\"s-verifying\">{verifying}</span><span class=\"s-done\">{done}</span><span class=\"s-fail\">{fail}</span></span></label>\
-           <span class=\"fc-brand\">fucf<small>{privacy}</small></span>\
+           <span class=\"fc-brand\">fucf<small>{privacy}</small></span><span class=\"fc-bar\"></span>\
          </div>\
          <p class=\"fc-msg\"><code id=\"msg\"></code></p>\
          <div class=\"acts fc-retry\"><button type=\"button\" id=\"retry\">{again}</button></div>\
          <noscript><p>{noscript}</p></noscript>\
          <footer><span>Ray ID <code>{ray}</code></span><span>{node} <code>{colo}</code></span><span>fucf</span></footer>\
-         </main><script type=\"application/json\" id=\"fc\">{config}</script><script>{SCRIPT}</script>{LANG_SCRIPT}</body></html>",
+         </main><script type=\"application/json\" id=\"fc\">{config}</script><script>{script}{stage}</script>{LANG_SCRIPT}</body></html>",
         title = if click { "请稍候… · Just a moment..." } else { "请稍候… · Just a moment..." },
         working = bi("正在验证…", "Verifying…"),
         ready = bi("确认您是真人", "Verify you are human"),
@@ -511,25 +691,23 @@ pub fn page_at(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray:
     resp
 }
 
+/// The box's mark (its look and motion are in challenge-mark.css; the same as `MARK` in challenge-host.js).
+const MARK_SVG: &str = "<span class=\"fc-mk\" aria-hidden=\"true\"><svg viewBox=\"0 0 28 28\"><rect class=\"fc-sq\" x=\"2\" y=\"2\" width=\"24\" height=\"24\" rx=\"6\"/>\
+<circle class=\"fc-ring\" cx=\"14\" cy=\"14\" r=\"11\"/><circle class=\"fc-dot\" cx=\"14\" cy=\"14\" r=\"13\"/>\
+<path class=\"fc-ok\" d=\"M8.6 14.6l3.6 3.6 7.2-7.8\"/><path class=\"fc-no\" d=\"M10.2 10.2l7.6 7.6M17.8 10.2l-7.6 7.6\"/></svg></span>";
+
 const CSS: &str = "\
-.fc{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:1.75rem 0 .5rem;padding:14px 16px;min-height:66px;\
-border:1px solid var(--line);border-radius:.75rem;background:var(--chip);max-width:22rem}\
-.fc-cb{display:flex;align-items:center;gap:12px;cursor:pointer;font-size:15px;color:var(--fg)}\
-.fc-cb input{position:absolute;opacity:0;width:1px;height:1px}\
-.fc-cb i{position:relative;flex:none;width:26px;height:26px;border:2px solid var(--sub);border-radius:6px;background:var(--bg);transition:border-color .15s}\
-.fc-cb:hover i{border-color:var(--clay)}\
-.fc-cb input:focus-visible+i{outline:2px solid #c46849;outline-offset:2px}\
-.fc[data-state=working] .fc-cb i,.fc[data-state=verifying] .fc-cb i{border:2.5px solid var(--line);border-top-color:var(--clay);border-radius:50%;animation:r .9s linear infinite}\
-.fc[data-state=done] .fc-cb i{border-color:#2f7a52;background:#2f7a52}\
-.fc[data-state=done] .fc-cb i::after{content:'';position:absolute;left:7px;top:2px;width:7px;height:13px;border:solid #fff;border-width:0 3px 3px 0;transform:rotate(45deg)}\
-.fc[data-state=fail] .fc-cb i{border-color:#b5462a}\
-.fc-text>span{display:none}\
-.fc[data-state=working] .s-working,.fc[data-state=ready] .s-ready,.fc[data-state=verifying] .s-verifying,.fc[data-state=done] .s-done,.fc[data-state=fail] .s-fail{display:inline}\
-.fc[data-state=working] .fc-cb,.fc[data-state=verifying] .fc-cb,.fc[data-state=done] .fc-cb{cursor:default}\
+.fc{position:relative;overflow:hidden;display:flex;align-items:center;justify-content:space-between;gap:12px;margin:1.75rem 0 .5rem;padding:14px 16px;min-height:66px;\
+border:1px solid var(--line);border-radius:.75rem;background:var(--chip);max-width:22rem;--fc-accent:var(--clay);--fc-bg:var(--bg);--fc-line:var(--sub);\
+transition:border-color .3s,box-shadow .3s}\
+.fc[data-state=ready]{border-color:var(--sub)}.fc[data-state=done]{border-color:#2f7a52}.fc[data-state=fail]{border-color:#b5462a}\
+.fc-hit{display:flex;align-items:center;gap:12px;font-size:15px;color:var(--fg);cursor:default}\
+.fc-hit input{position:absolute;opacity:0;width:1px;height:1px}\
 .fc-brand{display:flex;flex-direction:column;align-items:flex-end;font:600 13px/1.2 ui-monospace,'SF Mono',Consolas,monospace;color:var(--clay)}\
 .fc-brand small{font:11px/1.3 inherit;font-family:inherit;color:var(--faint);font-weight:400}\
 .fc-msg{min-height:1.5em;font-size:13px}.fc-msg code{font:12.5px ui-monospace,'SF Mono',Consolas,monospace;color:var(--faint)}\
-.fc-retry{display:none}.fc[data-state=fail]~.fc-retry{display:flex}";
+.fc-retry{display:none}.fc[data-state=fail]~.fc-retry{display:flex;animation:fc-in .3s ease-out}\
+@keyframes fc-in{from{opacity:0;transform:translateY(-4px)}}";
 
 /// How a browser's answer is judged.
 #[derive(Debug, PartialEq)]
@@ -842,7 +1020,8 @@ fn answer(status: StatusCode, body: Value) -> Response<Body> {
     resp
 }
 
-/// `POST /cdn-cgi/challenge-platform/verify`: the page's answer.
+/// `POST /cdn-cgi/challenge-platform/v/…`: the answer of a ticket's script
+/// (and `…/verify`, where pages of before those scripts answered: stale).
 pub fn verify(
     waf: std::sync::Arc<Waf>,
     ip: IpAddr,
@@ -853,25 +1032,82 @@ pub fn verify(
     async move { Ok(answer_of(waf, ip, ssl, req, ray).await) }
 }
 
+/// The sealed ticket in an answer's path (what follows the base), the tag
+/// beside it and whether the tag came first; a sealed ticket has a dot, a
+/// tag does not.
+pub(super) fn answer_parts(rest: &str) -> Option<(&str, &str, bool)> {
+    let (a, b) = rest.split_once('/')?;
+    let tag_ok = |t: &str| !t.is_empty() && t.len() <= 16 && t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+    if tag_ok(a) && b.contains('.') && !b.contains('/') {
+        Some((b, a, true))
+    } else if tag_ok(b) && a.contains('.') {
+        Some((a, b, false))
+    } else {
+        None
+    }
+}
+
+/// The report in an answer's body, read by the plan its path names (of `plans`).
+pub(super) fn open_report(plans: &[super::poly::Plan], tag: &str, tag_first: bool, body: &Value) -> Result<Value, &'static str> {
+    let plan = plans.iter().find(|p| p.tag == tag && p.tag_first == tag_first).ok_or("bad_path")?;
+    plan.open(body)
+}
+
+/// A request body of at most `max` bytes, frame by frame (http_body_util::Limited
+/// trips a higher-ranked lifetime bug of rustc here), as JSON.
+pub(super) async fn read_json(mut body: Body, max: usize) -> Result<Value, (StatusCode, &'static str)> {
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else { return Err((StatusCode::BAD_REQUEST, "unreadable")) };
+        if let Some(data) = frame.data_ref() {
+            bytes.extend_from_slice(data);
+        }
+        if bytes.len() > max {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "too_large"));
+        }
+    }
+    serde_json::from_slice::<Value>(&bytes).map_err(|_| (StatusCode::BAD_REQUEST, "unreadable"))
+}
+
 async fn answer_of(waf: std::sync::Arc<Waf>, ip: IpAddr, ssl: bool, req: Request<Body>, ray: String) -> Response<Body> {
     if req.method() != Method::POST {
         return answer(StatusCode::METHOD_NOT_ALLOWED, json!({ "ok": false, "code": "post_only" }));
     }
-    let (parts, mut body) = req.into_parts();
-    // frame by frame (http_body_util::Limited trips a higher-ranked lifetime bug of rustc here)
-    let mut bytes: Vec<u8> = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let Ok(frame) = frame else { return answer(StatusCode::BAD_REQUEST, json!({ "ok": false, "code": "unreadable" })) };
-        if let Some(data) = frame.data_ref() {
-            bytes.extend_from_slice(data);
-        }
-        if bytes.len() > MAX_ANSWER {
-            return answer(StatusCode::PAYLOAD_TOO_LARGE, json!({ "ok": false, "code": "too_large" }));
-        }
+    let refuse = |status: StatusCode, code: &'static str| answer(status, json!({ "ok": false, "code": code }));
+    let path = req.uri().path().to_string();
+    // a page of before the per-ticket scripts: loading it again gets one
+    if path == VERIFY_PATH {
+        return refuse(StatusCode::FORBIDDEN, "stale");
     }
-    let Ok(report) = serde_json::from_slice::<Value>(&bytes) else {
-        return answer(StatusCode::BAD_REQUEST, json!({ "ok": false, "code": "unreadable" }));
+    let Some((sealed, tag, tag_first)) = path.strip_prefix(ANSWER_BASE).and_then(|r| r.strip_prefix('/')).and_then(answer_parts) else {
+        return refuse(StatusCode::NOT_FOUND, "bad_path");
     };
+    let sealed = sealed.to_string();
+    let Some(ticket) = Ticket::open(&waf, &sealed) else { return refuse(StatusCode::FORBIDDEN, "bad_ticket") };
+    let Some(stage) = ticket.stage() else { return refuse(StatusCode::FORBIDDEN, "stale") };
+    let plans = super::poly::Plan::of(&waf, &ticket.nonce, ticket.level, stage);
+    let (parts, body) = req.into_parts();
+    let body = match read_json(body, MAX_ANSWER).await {
+        Ok(v) => v,
+        Err((status, code)) => return refuse(status, code),
+    };
+    let ua = parts.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    if ticket.ip != ip || ticket.ua != ua_digest(ua) {
+        return refuse(StatusCode::FORBIDDEN, "other_visitor");
+    }
+    let mut report = match open_report(&plans, tag, tag_first, &body) {
+        Ok(r) => r,
+        Err(code) => {
+            // what the script did not make: the ticket is spent and it counts against the address
+            tracing::info!(%ray, client = %ip, code, "challenge answer: not the ticket's script");
+            if !ticket.expired() {
+                spend(&ticket);
+                strike(&waf, ip);
+            }
+            return refuse(StatusCode::FORBIDDEN, code);
+        }
+    };
+    report["t"] = Value::from(sealed);
     let ja4 = ja4_of(&parts.extensions);
     judge(&waf, ip, ssl, &parts.headers, &report, &ray, ja4.as_deref())
 }
@@ -885,7 +1121,7 @@ fn spent_tickets() -> &'static super::widget::Replay {
 /// Spend a ticket; false when it was spent before (or no more can be told apart).
 fn spend(ticket: &Ticket) -> bool {
     let key = format!("{}|{}|{}", ticket.zone, ticket.ip, ticket.nonce);
-    spent_tickets().first_use(&key, ticket.issued + TICKET_SECS + 5, now()) == super::widget::Use::First
+    spent_tickets().first_use(&key, ticket.issued + u64::from(ticket.ttl).min(TICKET_SECS) + 5, now()) == super::widget::Use::First
 }
 
 /// The verdict on a page's answer (no awaiting from here on).
@@ -896,8 +1132,8 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
         answer(StatusCode::FORBIDDEN, json!({ "ok": false, "code": code }))
     }
     let Some(ticket) = Ticket::open(waf, sealed) else { return refuse("bad_ticket") };
-    let age = now().saturating_sub(ticket.issued);
-    if ticket.issued > now() + 5 || age > TICKET_SECS {
+    let Some(stage) = ticket.stage() else { return refuse("stale") };
+    if ticket.expired() {
         return refuse("expired");
     }
     if ticket.ip != ip || ticket.ua != ua_digest(ua) {
@@ -919,16 +1155,22 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
         strike(waf, ip);
         refuse(code)
     };
-    if ticket.probing() && !probe_passed(waf, &ticket.nonce, ticket.level, &report["pv"], ray) {
-        tracing::info!(%ray, client = %ip, "challenge answer: browser probe");
-        return failed(if report["pv"].is_array() { "probe_failed" } else { "probe_missing" });
-    }
     let (outcome, score, why) = assess_at(report, headers, ssl, clicked, ticket.level, ja4);
-    tracing::info!(%ray, client = %ip, score, clicked, signals = ?why, "challenge answer: {outcome:?}");
+    tracing::info!(%ray, client = %ip, score, clicked, ?stage, signals = ?why, "challenge answer: {outcome:?}");
+    // a click made for the first script counts for the second
+    let outcome = if outcome == Outcome::NeedClick && ticket.clicked_before() { Outcome::Pass } else { outcome };
+    let clicked = clicked || ticket.clicked_before();
     match outcome {
         Outcome::Pass => {
             if !spend(&ticket) {
                 return refuse("ticket_used");
+            }
+            // some first scripts are followed by a second, of another make
+            if stage == super::poly::Stage::First && plan_of(waf, &ticket).is_some_and(|p| p.second) {
+                let next = ticket.second(clicked);
+                let sealed = next.seal(waf);
+                let key = plan_of(waf, &next).map(|p| p.reg).unwrap_or_default();
+                return answer(StatusCode::OK, json!({ "ok": false, "more": format!("{SCRIPT_BASE}/{sealed}"), "k": key }));
             }
             forgive(waf, ip);
             let mut resp = answer(StatusCode::OK, json!({ "ok": true }));
@@ -1092,8 +1334,11 @@ mod tests {
         forgive(&waf, ip);
         assert_eq!(strikes(&waf, neighbour), 0);
         let cfg = config(&waf, "z", neighbour, CHROME, false, Level::Medium, None);
-        assert_eq!((cfg["c"].clone(), cfg["b"].clone()), (json!(false), json!(19)));
-        assert_eq!(cfg["p"].as_array().map(Vec::len), Some(Level::Medium.probe_steps()));
+        let t = Ticket::open(&waf, cfg["t"].as_str().unwrap()).unwrap();
+        assert_eq!((cfg["c"].clone(), t.bits, t.stage()), (json!(false), 19, Some(super::super::poly::Stage::First)));
+        assert_eq!(cfg["s"], format!("{SCRIPT_BASE}/{}", cfg["t"].as_str().unwrap()));
+        assert_eq!(cfg["k"].as_str(), plan_of(&waf, &t).map(|p| p.reg).as_deref());
+        assert!(cfg["w"].as_u64().is_some_and(|w| (10_000..=50_000).contains(&w)));
     }
 
     #[test]
@@ -1128,7 +1373,7 @@ mod tests {
         let t = Ticket::at("z", "198.51.100.7".parse().unwrap(), CHROME, false, Level::High);
         let opened = Ticket::open(&waf, &t.seal(&waf)).unwrap();
         assert_eq!((opened.level, opened.bits), (Level::High, 20));
-        assert!(opened.probing() && opened.once_rule().is_none());
+        assert!(opened.stage() == Some(super::super::poly::Stage::First) && opened.once_rule().is_none());
         let mut nav = HeaderMap::new();
         nav.insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
         assert!(is_navigation(&nav));
@@ -1139,7 +1384,7 @@ mod tests {
         assert!(!is_navigation(&old));
         let r = for_script(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, true, Level::Medium, "ray", None, "/api/login?x=1");
         assert_eq!((r.status(), r.headers().get("fcf-mitigated").unwrap().to_str().unwrap()), (StatusCode::FORBIDDEN, "challenge"));
-        assert_eq!(r.headers().get("fcf-challenge").unwrap(), VERIFY_PATH);
+        assert_eq!(r.headers().get("fcf-challenge").unwrap(), ANSWER_BASE);
         let body: Value = serde_json::from_slice(&futures_body(r)).unwrap();
         assert_eq!(body["page"], "/cdn-cgi/challenge-platform/page?to=%2Fapi%2Flogin%3Fx%3D1&c=1");
         assert!(body["challenge"]["t"].is_string() && body["challenge"]["c"] == true);
@@ -1165,7 +1410,8 @@ mod tests {
         let html = String::from_utf8(futures_body(page_at(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, false, "ray", Lang::En, "SIN", Level::Medium, None, Some("/back")))).unwrap();
         assert!(html.contains("\"r\":\"/back\""));
         let html = String::from_utf8(futures_body(page_at(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, false, "ray", Lang::En, "SIN", Level::Medium, None, Some("//evil")))).unwrap();
-        assert!(!html.contains("\"r\""));
+        let config: Value = serde_json::from_str(html.split("id=\"fc\">").nth(1).unwrap().split("</script>").next().unwrap()).unwrap();
+        assert!(config.get("r").is_none());
     }
 
     #[test]
@@ -1273,5 +1519,159 @@ mod tests {
         let r = page(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, true, "ray1", Lang::Zh, "SIN");
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         assert_eq!(r.headers().get("fcf-mitigated").unwrap(), "challenge");
+        let html = String::from_utf8(futures_body(r)).unwrap();
+        let config: Value = serde_json::from_str(html.split("id=\"fc\">").nth(1).unwrap().split("</script>").next().unwrap()).unwrap();
+        let ticket = Ticket::open(&waf, config["t"].as_str().unwrap()).unwrap();
+        let plan = plan_of(&waf, &ticket).unwrap();
+        // the page's script, then the ticket's own, in one element that nothing in them closes
+        let script = html.split("<script>").nth(1).unwrap().split("</script>").next().unwrap();
+        assert!(script.starts_with(page_script()) && script.len() > page_script().len() + 2000);
+        let own = script[page_script().len()..].to_ascii_lowercase();
+        assert!(!own.contains("</") && !own.contains("<!") && !own.contains("<script"));
+        assert!(!page_script().contains("__FCF_MARK_CSS__") && page_script().contains("fc-ring"));
+        assert!(html.contains("class=\"fc-mk\"") && html.contains("fc-bar"));
+        // its strings are not there to read
+        assert!(!script[page_script().len()..].contains(&plan.tag));
+        // a page of its own every time
+        let again = String::from_utf8(futures_body(page(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, true, "ray1", Lang::Zh, "SIN"))).unwrap();
+        assert_ne!(again.split("<script>").nth(1), html.split("<script>").nth(1));
+    }
+
+    #[test]
+    fn checks_wait_longer_on_a_busy_node_or_a_slow_network() {
+        assert_eq!(Pace::factor_of(0.2, 40.0), 1.0);
+        assert_eq!(Pace::factor_of(1.75, 40.0), 2.0, "one more than the load counted as fine");
+        assert_eq!(Pace::factor_of(0.2, 360.0), 3.0, "three times the round trip counted as fine");
+        assert_eq!(Pace::factor_of(9.0, 900.0), PACE_MAX);
+        assert_eq!((Pace::ttl_at(1.0, false), Pace::ttl_at(1.0, true)), (180, 300));
+        assert_eq!(Pace::ttl_at(5.0, true) as u64, TICKET_SECS);
+        let p = Pace { rtt_us: Default::default(), load_milli: Default::default(), load_at: Default::default() };
+        p.note_rtt(std::time::Duration::from_millis(400));
+        assert_eq!(p.rtt_us.load(std::sync::atomic::Ordering::Relaxed), 400_000);
+        for _ in 0..40 {
+            p.note_rtt(std::time::Duration::from_millis(40));
+        }
+        assert!(p.rtt_us.load(std::sync::atomic::Ordering::Relaxed) < 45_000, "an average that follows the network");
+        // a ticket lasts as long as it was given, whatever the node's pace is now
+        let waf = Waf::new();
+        let mut t = Ticket::at("z", "198.51.100.7".parse().unwrap(), CHROME, false, Level::Medium);
+        assert!(t.ttl >= 180 && !t.expired());
+        t.ttl = 60;
+        t.issued = now() - 70;
+        let t = Ticket::open(&waf, &t.seal(&waf)).unwrap();
+        assert_eq!(t.ttl, 60);
+        assert!(t.expired());
+    }
+
+    /// The edge's answer to `body` sent to `path`, from the browser of [`chrome_headers`] at `ip`.
+    fn post(waf: &std::sync::Arc<Waf>, ip: IpAddr, path: &str, body: &Value) -> (StatusCode, Value, Vec<String>) {
+        let mut req = Request::builder().method(Method::POST).uri(path).body(full(body.to_string())).unwrap();
+        *req.headers_mut() = chrome_headers();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let resp = rt.block_on(answer_of(waf.clone(), ip, true, req, "ray".into()));
+        let cookies = resp.headers().get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap().to_string()).collect();
+        let status = resp.status();
+        (status, serde_json::from_slice(&futures_body(resp)).unwrap(), cookies)
+    }
+
+    /// What a browser that ran the ticket's script sends: the work, done; the report, sealed by its plan.
+    fn answer_to(waf: &Waf, sealed: &str, report: &Value, answers: Option<&[u32]>) -> (String, Value) {
+        let t = Ticket::open(waf, sealed).unwrap();
+        let plan = plan_of(waf, &t).unwrap();
+        let mut report = report.clone();
+        report["n"] = json!((0u64..).find(|n| work_done(sealed, *n, t.bits)).unwrap());
+        report["ms"] = json!(900);
+        (plan.path(ANSWER_BASE, sealed), plan.seal_report(&report, answers))
+    }
+
+    /// A ticket that asks for little work (so that the tests are quick), sealed.
+    fn light(waf: &Waf, ip: IpAddr, level: Level, once: Option<&str>) -> String {
+        let mut t = Ticket::once("z", ip, CHROME, false, level, once);
+        t.bits = 8;
+        t.seal(waf)
+    }
+
+    #[test]
+    fn only_the_tickets_own_script_gets_an_answer_through() {
+        let waf = std::sync::Arc::new(Waf::new());
+        let ip: IpAddr = "198.51.100.20".parse().unwrap();
+        let sealed = light(&waf, ip, Level::Low, None);
+        let plan = plan_of(&waf, &Ticket::open(&waf, &sealed).unwrap()).unwrap();
+        assert!(!plan.second);
+        // its script: for the visitor it was made for, afresh every time
+        let resp = stage_script(&waf, ip, &chrome_headers(), &sealed);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "private, no-store, max-age=0");
+        let one = String::from_utf8(futures_body(resp)).unwrap();
+        let two = String::from_utf8(futures_body(stage_script(&waf, ip, &chrome_headers(), &sealed))).unwrap();
+        assert_ne!(one, two);
+        assert!(!one.contains(&plan.tag) && !one.contains(&plan.reg) && !one.contains("</"));
+        assert_eq!(stage_script(&waf, "198.51.100.21".parse().unwrap(), &chrome_headers(), &sealed).status(), StatusCode::FORBIDDEN);
+        assert_eq!(stage_script(&waf, ip, &chrome_headers(), "x.y").status(), StatusCode::NOT_FOUND);
+
+        // answers a script did not make: the wrong puzzle answers, another plan's path, a report in the clear
+        let (path, body) = answer_to(&waf, &sealed, &person(), Some(&vec![7; plan.puzzles.len()]));
+        assert_eq!(post(&waf, ip, &path, &body).1["code"], "bad_answer");
+        assert_eq!(strikes(&waf, ip), 1);
+        let sealed = light(&waf, ip, Level::Low, None);
+        let (_, body) = answer_to(&waf, &sealed, &person(), None);
+        let mut report = person();
+        report["t"] = json!(sealed);
+        assert_eq!(post(&waf, ip, &format!("{ANSWER_BASE}/abcdef/{sealed}"), &body).1["code"], "bad_path");
+        let (path, _) = answer_to(&waf, &sealed, &person(), None);
+        assert_eq!(post(&waf, ip, &path, &report).1["code"], "bad_shape");
+        assert_eq!(post(&waf, ip, VERIFY_PATH, &report).1["code"], "stale", "the old way of answering");
+        assert_eq!(strikes(&waf, ip), 3, "each answer the script did not make counts");
+
+        // the right answer: a pass, once
+        let sealed = light(&waf, ip, Level::Low, Some("rule1"));
+        let (path, body) = answer_to(&waf, &sealed, &person(), None);
+        let (status, r, cookies) = post(&waf, ip, &path, &body);
+        assert_eq!((status, r), (StatusCode::OK, json!({ "ok": true })));
+        assert!(cookies[0].starts_with(CLEARANCE_COOKIE) && cookies.len() == 2, "{cookies:?}");
+        assert_eq!(strikes(&waf, ip), 0);
+        assert_eq!(post(&waf, ip, &path, &body).1["code"], "ticket_used");
+        assert_eq!(post(&waf, "198.51.100.21".parse().unwrap(), &path, &body).1["code"], "other_visitor");
+
+        // a ticket of before the scripts is stale
+        let mut old = Ticket::at("z", ip, CHROME, false, Level::Low);
+        old.nonce = format!("p{}", random_hex());
+        let old = old.seal(&waf);
+        assert_eq!(post(&waf, ip, &format!("{ANSWER_BASE}/abcdef/{old}"), &body).1["code"], "stale");
+        assert_eq!(stage_script(&waf, ip, &chrome_headers(), &old).status(), StatusCode::GONE);
+    }
+
+    #[test]
+    fn under_attack_a_second_script_follows_and_the_click_carries_over() {
+        let waf = std::sync::Arc::new(Waf::new());
+        let ip: IpAddr = "198.51.100.30".parse().unwrap();
+        let mut t = Ticket::once("z", ip, CHROME, true, Level::UnderAttack, Some("rule9"));
+        t.bits = 8;
+        assert!(!plan_of(&waf, &t).unwrap().second, "never in tests, unless made so");
+        t.nonce.replace_range(..1, "u");
+        let sealed = t.seal(&waf);
+        assert!(plan_of(&waf, &t).unwrap().second);
+        let mut clicked = person();
+        clicked["m"] = json!("click");
+        clicked["c"] = json!({ "trusted": true, "dt": 900, "detail": 1, "pt": "mouse" });
+        let (path, body) = answer_to(&waf, &sealed, &clicked, None);
+        let (status, r, cookies) = post(&waf, ip, &path, &body);
+        assert_eq!((status, r["ok"].clone(), cookies.len()), (StatusCode::OK, json!(false), 0));
+        let more = r["more"].as_str().unwrap().strip_prefix(&format!("{SCRIPT_BASE}/")).unwrap().to_string();
+        let next = Ticket::open(&waf, &more).unwrap();
+        let plan = plan_of(&waf, &next).unwrap();
+        assert_eq!(r["k"], plan.reg);
+        assert!(next.clicked_before() && !next.click && !plan.second && next.once_rule() == Some("rule9"));
+        assert_eq!(next.stage(), Some(super::super::poly::Stage::Second));
+        assert_eq!(stage_script(&waf, ip, &chrome_headers(), &more).status(), StatusCode::OK);
+        // the first answer does not count twice
+        assert_eq!(post(&waf, ip, &path, &body).1["code"], "ticket_used");
+        // the second script's answer, without a click (doubt there is settled by the one made before)
+        let mut doubtful = person();
+        doubtful["s"]["cdp"] = json!(true);
+        let (path, body) = answer_to(&waf, &more, &doubtful, None);
+        let (status, r, cookies) = post(&waf, ip, &path, &body);
+        assert_eq!((status, r), (StatusCode::OK, json!({ "ok": true })));
+        assert_eq!(cookies.len(), 2);
     }
 }

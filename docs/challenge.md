@@ -23,22 +23,40 @@ fucf 的人机验证（防火墙规则的 `js_challenge` / `managed_challenge`�
 HTTP/1.1 403 Forbidden
 content-type: application/json
 fcf-mitigated: challenge
-fcf-challenge: /cdn-cgi/challenge-platform/verify
+fcf-challenge: /cdn-cgi/challenge-platform/v
 
 {
   "success": false,
   "errors": [{ "code": 1020, "message": "a human check is needed: ..." }],
-  "challenge": { "t": "<票据>", "b": 18, "c": false, "v": "/cdn-cgi/challenge-platform/verify", "p": [...] },
+  "challenge": { "t": "<票据>", "s": "/cdn-cgi/challenge-platform/s/<票据>", "k": "<登记名>", "c": false, "w": 10000 },
   "page": "/cdn-cgi/challenge-platform/page?to=%2Fapi%2Flogin",
   "ray": "<Ray ID>"
 }
 ```
 
 - 判断标准只有一条：响应头 `fcf-mitigated: challenge`（验证页本身也带它）。不发任何 `cf-` 开头的头。
-- `challenge` 是给 fcf 脚本做验证用的（`c: true` 表示要点一下）。
+- `challenge` 是给 fcf 脚本做验证用的（`c: true` 表示要点一下，`w` 是等脚本和回答的毫秒数）。
 - `page` 是同站的独立验证页，通过后回到 `to` 指的路径（只接受本站路径，`//别的站` 一律回到 `/`）。
   没装 fcf 脚本的前端，看到 `fcf-mitigated: challenge` 时 `location.href = j.page` 就行。
 - 通过后得到 `fucf_clearance` Cookie（HttpOnly，只对当前主机名，30 分钟）。每次都要验证的规则另发一次性 Cookie，只管下一次请求。
+
+## 每张票据一份脚本
+
+验证的逻辑不在 fcf.js 里，而在 `challenge.s` 这份脚本里：边缘按票据现做，每次请求都重新混淆一遍。
+
+- 每张票据的题不一样：排版题（盒模型、flex、grid、calc、绝对定位，要真的排版才算得出）、选择器题、`encodeURIComponent`、一串整数运算，都写成代码而不是数据下发；
+- 回答的格式也每张票据不一样：字段名、要带的暗号、加密用的混合函数、请求体的形状、回答的路径（`/cdn-cgi/challenge-platform/v/…`）都是票据自己的；报告用各题答案折出来的密钥加密，答错一道，边缘就读不出来（`bad_answer`，票据作废并记一次失败）；
+- 收集信息、做题、工作量证明、回答这几步的先后也不同，有的票据（中等 30%、高 60%、受攻击时每张）答对后还会再下发第二份脚本，之前点过的那一下会带过去；
+- 每次拉取脚本，变量名、字符串表的编码方式、函数顺序和掺进去的假函数都换一遍，同一张票据拉两次读起来也不一样；
+- 票据只给发给的那个浏览器（IP 和 UA 都对得上），只能回答一次，过期就没了。
+
+所以只抓协议、按格式拼请求过不去：没有跑过这张票据的脚本，就拿不出它要的回答。代码是开源的，用真浏览器去跑脚本的自动化依然要过浏览器信号、点击和 TLS 指纹这几关，这部分和以前一样。
+
+旧版页面用的 `/cdn-cgi/challenge-platform/verify` 会回 `stale`，刷新页面就会拿到新的。
+
+### 超时跟着负载走
+
+票据的有效期和浏览器等待的时间不是写死的：边缘看自己的负载（每个 CPU 的一分钟负载）和最近访客握手的往返时间，节点忙或者网络慢时放宽，最多放宽到 5 倍。自动验证的票据基础 3 分钟、要点击的 5 分钟，最长 20 分钟；浏览器基础等 10 秒。
 
 ## fcf 脚本
 
@@ -49,7 +67,7 @@ fcf-challenge: /cdn-cgi/challenge-platform/verify
 - XHR 不能重发：就地验证，通过后触发 `fcf:passed` 事件，下一次请求就能过；
 - WebSocket：见下一节。
 
-也可以在自己的页面里手动引入：`<script src="/cdn-cgi/challenge-platform/fcf.js?v=3" async></script>`。
+也可以在自己的页面里手动引入：`<script src="/cdn-cgi/challenge-platform/fcf.js?v=4" async></script>`。
 
 脚本提供：
 

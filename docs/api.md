@@ -528,11 +528,16 @@ without `text/html`) gets JSON rather than a page:
 ```
 HTTP/1.1 403 Forbidden
 fcf-mitigated: challenge
-fcf-challenge: /cdn-cgi/challenge-platform/verify
+fcf-challenge: /cdn-cgi/challenge-platform/v
 content-type: application/json
 
-{"success":false,"errors":[{"code":1020,"message":"a human check is needed…"}],"challenge":{"t":"…","b":17,"c":false,"v":"/cdn-cgi/challenge-platform/verify"},"ray":"…"}
+{"success":false,"errors":[{"code":1020,"message":"a human check is needed…"}],"challenge":{"t":"…","s":"/cdn-cgi/challenge-platform/s/…","k":"…","c":false,"w":10000},"ray":"…"}
 ```
+
+`challenge.s` is a script made for that ticket alone, and made again (reading differently) every time
+it is fetched; only it can send an answer the edge reads, to a path of its own under `fcf-challenge`.
+`w` is how long, in milliseconds, a browser waits for it and for the edge's answer: longer when the
+node is busy or the visitors' network slow. See [docs/challenge.md](challenge.md).
 
 Every response says whether it came from the cache: `fcf-cache-status` (Cloudflare's labels: `HIT`,
 `MISS`, `EXPIRED`, `STALE`, `UPDATING`, `REVALIDATED`, `BYPASS`, `DYNAMIC`, `NONE` for what the edge
@@ -4358,8 +4363,9 @@ The page:
 ```
 
 The script is loaded from the page's own host (every proxied host has it). It fetches its puzzle
-from `/cdn-cgi/challenge-platform/widget/ticket` and answers it at
-`/cdn-cgi/challenge-platform/widget/verify`, both on the page's own host: no CORS is offered,
+from `/cdn-cgi/challenge-platform/widget/ticket`, loads the puzzle's own script (made for that
+ticket, and made again on every fetch) from `/cdn-cgi/challenge-platform/widget/s/…`, which
+answers under `/cdn-cgi/challenge-platform/widget/v/…`, all on the page's own host: no CORS is offered,
 and requests a browser marks as cross-site are refused. A browser that passes gets a token, which
 the script writes into a hidden `fcf-challenge-response` field inside the element, and the element
 fires `fcf-challenge-success` (`event.detail.token`). A token is refreshed a little before its five

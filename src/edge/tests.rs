@@ -1633,7 +1633,12 @@ async fn the_human_check_lets_a_person_through_and_keeps_automation_out() {
     let env = &env;
     let cookies_of = |r: &Reply| r.head.lines().filter_map(|l| l.strip_prefix("set-cookie: ").or_else(|| l.strip_prefix("Set-Cookie: "))).map(|c| c.split(';').next().unwrap().to_string()).collect::<Vec<_>>();
 
-    // the page, its ticket, the work and the probe it asks for
+    // the page, its ticket and the work it asks for
+    let waf = &env.edge.waf;
+    let plan_for = |sealed: &str| {
+        let t = challenge::Ticket::open(waf, sealed).unwrap();
+        crate::edge::poly::Plan::of(waf, &t.nonce, t.level, t.stage().unwrap()).remove(0)
+    };
     let challenged = |path: &'static str, extra: String| {
         let browser = browser.clone();
         async move {
@@ -1643,36 +1648,50 @@ async fn the_human_check_lets_a_person_through_and_keeps_automation_out() {
             let end = start + r.body[start..].find("</script>").unwrap();
             let config: serde_json::Value = serde_json::from_str(&r.body[start..end]).unwrap();
             let ticket = config["t"].as_str().unwrap().to_string();
-            let bits = config["b"].as_u64().unwrap() as u8;
+            let bits = challenge::Ticket::open(waf, &ticket).unwrap().bits;
             let n = (0u64..).find(|n| challenge::work_done(&ticket, *n, bits)).unwrap();
             (config, ticket, n, r)
         }
     };
-    let report = |config: &serde_json::Value, n: u64, signals: serde_json::Value, mode: &str| {
-        json!({ "t": config["t"], "n": n, "m": mode, "s": signals, "pv": crate::edge::probe::answer(&config["p"]),
+    // what the ticket's script sends: where, and the report sealed by the ticket's plan (`puzzles`: other answers to its puzzles)
+    let report_with = |config: &serde_json::Value, n: u64, signals: serde_json::Value, mode: &str, puzzles: Option<&[u32]>| {
+        let sealed = config["t"].as_str().unwrap();
+        let plan = plan_for(sealed);
+        let r = json!({ "n": n, "m": mode, "ms": 900, "s": signals,
             "c": { "trusted": true, "dt": 1200, "detail": 1, "pt": "mouse", "hold": 90, "ctr": false },
-            "ev": { "moves": 30, "dist": 500, "first": 200, "keys": 0, "touch": 0, "scroll": 0, "age": 1500 } })
-        .to_string()
+            "ev": { "moves": 30, "dist": 500, "first": 200, "keys": 0, "touch": 0, "scroll": 0, "age": 1500 } });
+        (plan.path(challenge::ANSWER_BASE, sealed), plan.seal_report(&r, puzzles).to_string())
     };
+    let report = |config: &serde_json::Value, n: u64, signals: serde_json::Value, mode: &str| report_with(config, n, signals, mode, None);
     let safari = json!({ "wd": false, "auto": [], "ua": UA, "uad": null, "langs": 2, "plug": 5, "hc": 8, "scr": [1512, 982, 1512, 944, 30],
         "win": [1512, 860, 1512, 944], "tz": "Asia/Shanghai", "touch": 0, "chrome": false, "own": 0, "wdp": true, "nat": 0,
         "gl": "Apple Inc. / Apple GPU", "cdp": false, "notif": "default", "perm": "prompt" });
-    let post = |body: String| {
+    let post = |(path, body): (String, String)| {
         let headers = format!("{browser}Content-Type: application/json\r\n");
-        async move { send(env, "POST", "example.com", "/cdn-cgi/challenge-platform/verify", &headers, &body).await }
+        async move { send(env, "POST", "example.com", &path, &headers, &body).await }
     };
 
     let (config, ticket, n, r) = challenged("/guarded", String::new()).await;
-    assert!(r.body.contains("Verify you are human") && r.body.contains("challenge-platform/verify"), "{}", r.body);
+    let plan = plan_for(&ticket);
+    assert!(r.body.contains("Verify you are human") && !r.body.contains(&plan.tag) && !r.body.contains("challenge-platform/verify"), "{}", r.body);
     assert_eq!(env.hits.load(Ordering::SeqCst), 0);
-    assert_eq!(config["p"].as_array().map(Vec::len), Some(challenge::Level::Medium.probe_steps()));
+    assert_eq!(config["k"].as_str(), Some(plan.reg.as_str()));
+    // the ticket's script on its own, made afresh, for this browser only
+    let script = config["s"].as_str().unwrap();
+    let js = send(env, "GET", "example.com", script, &browser, "").await;
+    assert_eq!((js.status, js.header("content-type")), (200, Some("text/javascript; charset=utf-8")), "{}", js.body);
+    assert!(js.body.len() > 2000 && !js.body.contains(&plan.tag) && js.body != send(env, "GET", "example.com", script, &browser, "").await.body);
+    assert_eq!(send(env, "GET", "example.com", script, "User-Agent: curl/8\r\n", "").await.status, 403);
+    // the old way of answering is stale
+    let r = send(env, "POST", "example.com", "/cdn-cgi/challenge-platform/verify", &format!("{browser}Content-Type: application/json\r\n"), "{}").await;
+    assert!(r.status == 403 && r.body.contains("stale"), "{}", r.body);
     // a managed challenge needs the click (asking for it spends nothing)
     let r = post(report(&config, n, safari.clone(), "auto")).await;
     assert!(r.status == 200 && r.body.contains("\"need\":\"click\""), "{}", r.body);
     // the work has to be done
-    let lazy = report(&config, n, safari.clone(), "click").replace(&format!("\"n\":{n}"), &format!("\"n\":{}", n + 1));
-    let r = post(lazy).await;
-    assert!(r.status == 403 && r.body.contains("bad_work") || challenge::work_done(&ticket, n + 1, config["b"].as_u64().unwrap() as u8), "{}", r.body);
+    let bits = challenge::Ticket::open(waf, &ticket).unwrap().bits;
+    let r = post(report(&config, n + 1, safari.clone(), "click")).await;
+    assert!(r.status == 403 && r.body.contains("bad_work") || challenge::work_done(&ticket, n + 1, bits), "{}", r.body);
     // a driven browser fails, even with a click, and the ticket is spent
     let mut driven = safari.clone();
     driven["wd"] = json!(true);
@@ -1680,12 +1699,11 @@ async fn the_human_check_lets_a_person_through_and_keeps_automation_out() {
     assert!(r.status == 403 && r.body.contains("webdriver") && r.header("set-cookie").is_none(), "{}", r.body);
     let r = post(report(&config, n, safari.clone(), "click")).await;
     assert!(r.status == 403 && r.body.contains("ticket_used"), "{}", r.body);
-    // what does not lay pages out cannot answer the probe
+    // what did not run the ticket's own script (and lay out its page) cannot seal its report
     let (config, _, n, _) = challenged("/guarded", String::new()).await;
-    let mut emulated: serde_json::Value = serde_json::from_str(&report(&config, n, safari.clone(), "click")).unwrap();
-    emulated["pv"] = json!(vec![0; config["p"].as_array().unwrap().len()]);
-    let r = post(emulated.to_string()).await;
-    assert!(r.status == 403 && r.body.contains("probe_failed"), "{}", r.body);
+    let wrong = vec![0; plan_for(config["t"].as_str().unwrap()).puzzles.len()];
+    let r = post(report_with(&config, n, safari.clone(), "click", Some(&wrong))).await;
+    assert!(r.status == 403 && r.body.contains("bad_answer"), "{}", r.body);
 
     // a person clicks: cleared, for this browser
     let (config, _, n, _) = challenged("/guarded", String::new()).await;
@@ -1702,7 +1720,8 @@ async fn the_human_check_lets_a_person_through_and_keeps_automation_out() {
     let curl = send(env, "GET", "example.com", "/guarded", &format!("User-Agent: curl/8\r\nCookie: {managed}\r\n"), "").await;
     assert_eq!(curl.status, 403);
     // another browser cannot use a ticket either
-    let r = send(env, "POST", "example.com", "/cdn-cgi/challenge-platform/verify", "User-Agent: curl/8\r\nContent-Type: application/json\r\n", &report(&config, n, json!({}), "click")).await;
+    let (path, body) = report(&config, n, json!({}), "click");
+    let r = send(env, "POST", "example.com", &path, "User-Agent: curl/8\r\nContent-Type: application/json\r\n", &body).await;
     assert!(r.status == 403 && r.body.contains("other_visitor"), "{}", r.body);
 
     // a JS challenge's pass (no click) is not good for a managed one
@@ -3180,7 +3199,7 @@ async fn pages_get_the_script_and_scripts_get_json() {
     let r = send(&env, "GET", "example.com", "/api/x", "Sec-Fetch-Mode: cors\r\nAccept: application/json\r\n", "").await;
     assert_eq!((r.status, r.header("fcf-mitigated")), (403, Some("challenge")));
     let j: serde_json::Value = serde_json::from_str(&r.body).unwrap();
-    assert!(j["challenge"]["t"].is_string() && j["challenge"]["v"] == "/cdn-cgi/challenge-platform/verify", "{}", r.body);
+    assert!(j["challenge"]["t"].is_string() && j["challenge"]["s"].as_str().is_some_and(|s| s.starts_with("/cdn-cgi/challenge-platform/s/")), "{}", r.body);
     let r = send(&env, "GET", "example.com", "/api/x", "Sec-Fetch-Mode: navigate\r\n", "").await;
     assert!(r.status == 403 && r.body.contains("<!doctype html>"));
     // a rule on a login API, the way a panel's sign-in is guarded: the page's fetch gets the JSON the fcf

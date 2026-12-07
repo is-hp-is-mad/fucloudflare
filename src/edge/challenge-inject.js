@@ -9,55 +9,95 @@
   function remember() { try { sessionStorage.setItem(KEY, String(Date.now())); } catch (e) {} }
 
   // one check at a time, whoever asks for it
-  var pending = null;
+  var SCRIPTS = "/cdn-cgi/challenge-platform/s/";
+  var pending = null, asking = null;
   function solve(cfg, mayAsk) {
-    if (pending) return pending;
+    if (pending) {
+      if (!mayAsk || !asking || asking.mayAsk) return pending;
+      // a check in the background that a request now waits for: it may ask for the
+      // click after all, and when it fails the request's own check comes next
+      var bg = asking;
+      bg.mayAsk = true;
+      return pending.then(function (ok) { return ok || (bg.asked ? false : solve(cfg, true)); });
+    }
+    // a click is never asked for in the background: nothing to run
+    if (cfg && cfg.c === true && !mayAsk) return Promise.resolve(false);
     pending = new Promise(function (resolve) {
-      collect(function (s) {
-        work(cfg, function (n, ms) {
-          if (cfg.c && mayAsk) { widget(cfg, n, ms, s, resolve); return; }
-          post(cfg, report(cfg, n, ms, "auto", s, null), function (r) {
-            if (r.ok) { remember(); resolve(true); }
-            else if (r.need === "click" && mayAsk) widget(cfg, n, ms, s, resolve);
-            else resolve(false);
-          });
-        });
-      });
+      var box = null, wait = Number(cfg.w) || 15000;
+      function end(ok, code) {
+        if (ok) remember();
+        if (box) box.finish(ok, code, function () { resolve(ok); }); else resolve(ok);
+      }
+      var ui = {
+        mayAsk: mayAsk,
+        state: function (st) { if (box) box.state(st); },
+        ask: function (then) { ui.asked = true; if (!box) box = overlay(); box.ask(then); return box.hit; },
+        done: function (r) { end(!!(r && r.ok), r && r.code); },
+        next: function (url, key) { if (ours(url)) stage(url, key, wait, ui, function (code) { end(false, code); }); else end(false, "unavailable"); }
+      };
+      asking = ui;
+      if (!ours(cfg.s) || typeof cfg.k !== "string") { end(false, "unavailable"); return; }
+      stage(cfg.s, cfg.k, wait, ui, function (code) { end(false, code); });
     });
     pending.then(function (ok) {
-      pending = null;
+      pending = null; asking = null;
       // the page may want to reconnect or send again at once (see docs/challenge.md)
       if (ok) try { window.dispatchEvent(new CustomEvent("fcf:passed")); } catch (e) {}
     });
     return pending;
   }
+  // a ticket's script comes from this edge, never from what a page hands over
+  function ours(url) { return typeof url === "string" && url.indexOf(SCRIPTS) === 0 && url.indexOf("//") < 0; }
 
   // the box to click, over the page, in a shadow root of its own
-  function widget(cfg, n, ms, s, resolve) {
+  function overlay() {
     var host = document.createElement("div");
     host.setAttribute("data-fcf", "");
     var root = host.attachShadow ? host.attachShadow({ mode: "closed" }) : host;
-    root.innerHTML = "<style>" +
-      ":host,div{all:initial}.o{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;background:rgba(20,20,19,.45);font:15px/1.4 system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}" +
-      ".c{display:flex;flex-direction:column;gap:12px;background:#faf9f5;color:#141413;border-radius:14px;padding:20px 22px;min-width:280px;max-width:92vw;box-shadow:0 12px 40px rgba(0,0,0,.25)}" +
-      ".h{font-weight:600}.b{display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid #d9d6cc;border-radius:10px;padding:12px 14px;background:#fff}" +
-      "label{display:flex;align-items:center;gap:10px;cursor:pointer}input{width:24px;height:24px;accent-color:#c46849;cursor:pointer}" +
+    root.innerHTML = "<style>" + MARK_CSS +
+      ":host,.o{all:initial}.o{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;background:rgba(20,20,19,0);" +
+      "font:15px/1.4 system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;transition:background .3s}.o.in{background:rgba(20,20,19,.45)}" +
+      ".c{position:relative;display:flex;flex-direction:column;gap:12px;background:#faf9f5;color:#141413;border-radius:14px;padding:20px 22px;min-width:290px;max-width:92vw;" +
+      "box-shadow:0 18px 50px rgba(0,0,0,.28);opacity:0;transform:translateY(10px) scale(.97);transition:opacity .28s,transform .38s cubic-bezier(.2,.9,.3,1.1)}" +
+      ".o.in .c{opacity:1;transform:none}.o.out{background:rgba(20,20,19,0)}.o.out .c{opacity:0;transform:translateY(-6px) scale(.98)}" +
+      ".h{font-weight:600}.b{position:relative;overflow:hidden;display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid #d9d6cc;border-radius:10px;" +
+      "padding:12px 14px;background:#fff;transition:border-color .3s,background .3s}.b[data-state=done]{border-color:#9cc4ad;background:#f3f8f4}.b[data-state=fail]{border-color:#e0a89a}" +
+      "label{display:flex;align-items:center;gap:10px}input{position:absolute;opacity:0;width:1px;height:1px;margin:0}" +
       ".m{font:600 12px ui-monospace,Consolas,monospace;color:#c46849}.e{color:#b5462a;font-size:13px;min-height:1em}" +
-      "@media (prefers-color-scheme:dark){.c{background:#262624;color:#faf9f5}.b{background:#1f1e1d;border-color:#3d3d3a}}" +
+      "@media (prefers-color-scheme:dark){.c{background:#262624;color:#faf9f5}.b{background:#1f1e1d;border-color:#3d3d3a;--fc-bg:#1f1e1d;--fc-line:#6b6a64;--fc-hover:#2e2622}" +
+      ".b[data-state=done]{background:#1d2a22;border-color:#2f7a52}}" +
+      "@media (prefers-reduced-motion:reduce){.o,.c{transition:none}}" +
       "</style><div class=\"o\" role=\"dialog\" aria-modal=\"true\"><div class=\"c\"><div class=\"h\">" + t("请确认你是真人", "Verify you are human") + "</div>" +
-      "<div class=\"b\"><label><input type=\"checkbox\" id=\"x\"><span>" + t("确认您是真人", "I am human") + "</span></label><span class=\"m\">fucf</span></div>" +
+      "<div class=\"b\" data-state=\"working\" aria-live=\"polite\"><label class=\"fc-hit\"><input type=\"checkbox\" id=\"x\" disabled>" + MARK +
+      "<span class=\"fc-say\"><span class=\"s-working\">" + t("正在验证…", "Verifying…") + "</span><span class=\"s-ready\">" + t("确认您是真人", "I am human") + "</span>" +
+      "<span class=\"s-verifying\">" + t("正在验证…", "Verifying…") + "</span><span class=\"s-done\">" + t("成功", "Success") + "</span>" +
+      "<span class=\"s-fail\">" + t("验证失败", "Verification failed") + "</span></span></label><span class=\"m\">fucf</span><span class=\"fc-bar\"></span></div>" +
       "<div class=\"e\" id=\"e\"></div></div></div>";
     (document.body || document.documentElement).appendChild(host);
-    var box = root.querySelector ? root.querySelector("#x") : host.querySelector("#x"), err = root.querySelector ? root.querySelector("#e") : host.querySelector("#e");
-    var shown = performance.now();
-    watchPress(box.parentNode || box);
-    box.addEventListener("click", function (e) {
-      box.disabled = true;
-      post(cfg, report(cfg, n, ms, "click", s, clickOf(e, shown)), function (r) {
-        if (r.ok) { remember(); host.remove(); resolve(true); }
-        else { err.textContent = t("验证失败：", "Verification failed: ") + (r.code || "?"); setTimeout(function () { host.remove(); resolve(false); }, 2500); }
-      });
+    var q = function (sel) { return root.querySelector ? root.querySelector(sel) : host.querySelector(sel); };
+    var o = q(".o"), b = q(".b"), cb = q("#x"), err = q("#e"), onClick = null;
+    requestAnimationFrame(function () { requestAnimationFrame(function () { o.className = "o in"; }); });
+    cb.addEventListener("click", function (e) {
+      if (cb.disabled || !onClick) { e.preventDefault(); return; }
+      cb.disabled = true;
+      var then = onClick;
+      onClick = null;
+      then(e);
     });
+    var w = {
+      hit: b,
+      state: function (st) { b.setAttribute("data-state", st); },
+      ask: function (then) { onClick = then; w.state("ready"); cb.disabled = false; try { cb.focus({ preventScroll: true }); } catch (e) {} },
+      finish: function (ok, code, after) {
+        w.state(ok ? "done" : "fail");
+        if (!ok) err.textContent = t("验证失败：", "Verification failed: ") + (code || "?");
+        setTimeout(function () {
+          o.className = "o out";
+          setTimeout(function () { host.remove(); after(); }, 320);
+        }, ok ? 650 : 2400);
+      }
+    };
+    return w;
   }
 
   function sameOrigin(url) { try { return new URL(url, location.href).origin === location.origin; } catch (e) { return false; } }
@@ -142,7 +182,7 @@
     },
     solve: function (j) {
       var cfg = j && j.challenge ? j.challenge : j;
-      return cfg && cfg.t ? solve(cfg, true) : Promise.resolve(false);
+      return cfg && cfg.s ? solve(cfg, true) : Promise.resolve(false);
     }
   };
 
@@ -151,7 +191,7 @@
     if (passedLately()) return;
     of.call(window, TICKET, { credentials: "same-origin", cache: "no-store" })
       .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (cfg) { if (cfg && cfg.t) solve(cfg, false); }, function () {});
+      .then(function (cfg) { if (cfg && cfg.s) solve(cfg, false); }, function () {});
   }
   if (of) {
     var idle = window.requestIdleCallback || function (f) { setTimeout(f, 1500); };

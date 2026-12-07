@@ -2,30 +2,42 @@
   // ---- the challenge page ----
   var CFG = JSON.parse(document.getElementById("fc").textContent);
   var box = document.getElementById("box"), cb = document.getElementById("cb"), msg = document.getElementById("msg");
-  var shown = 0, sol = null, solMs = 0, sig = null;
+  var onClick = null, ended = false;
   function state(st) { box.setAttribute("data-state", st); }
-  function answered(r) {
-    if (r.ok) { state("done"); setTimeout(function () { if (CFG.r) location.replace(CFG.r); else location.reload(); }, 500); }
-    else if (r.need === "click") ready();
-    else { state("fail"); if (msg && r.code) msg.textContent = r.code; }
+  function failed(code) {
+    if (ended) return;
+    ended = true;
+    state("fail");
+    if (msg && code) msg.textContent = code;
   }
-  function ready() { state("ready"); shown = performance.now(); cb.disabled = false; }
-  watchPress(box);
+  var ui = {
+    mayAsk: true,
+    state: state,
+    ask: function (then) {
+      onClick = then;
+      state("ready");
+      cb.disabled = false;
+      try { cb.focus({ preventScroll: true }); } catch (e) {}
+      return box;
+    },
+    done: function (r) {
+      if (r && r.ok) {
+        ended = true;
+        state("done");
+        setTimeout(function () { if (CFG.r) location.replace(CFG.r); else location.reload(); }, 750);
+      } else failed((r && r.code) || "failed");
+    },
+    next: function (url, key) { state("working"); stage(url, key, CFG.w, ui, failed); }
+  };
   cb.addEventListener("click", function (e) {
-    if (cb.disabled) { e.preventDefault(); return; }
+    if (cb.disabled || !onClick) { e.preventDefault(); return; }
     cb.disabled = true;
-    var clk = clickOf(e, shown);
-    state("verifying");
-    post(CFG, report(CFG, sol, solMs, "click", sig, clk), answered);
+    var then = onClick;
+    onClick = null;
+    then(e);
   });
   var retry = document.getElementById("retry");
   if (retry) retry.addEventListener("click", function () { location.reload(); });
-
-  collect(function (s) {
-    sig = s;
-    work(CFG, function (found, ms) {
-      sol = found; solMs = ms;
-      if (CFG.c) ready(); else post(CFG, report(CFG, sol, solMs, "auto", sig, null), answered);
-    });
-  });
+  // the ticket's own script follows this one in the page
+  stage(null, CFG.k, CFG.w, ui, failed);
 })();

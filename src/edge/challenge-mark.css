@@ -1,0 +1,31 @@
+.fc-mk{position:relative;flex:none;display:inline-block;width:28px;height:28px}
+.fc-mk svg{display:block;width:28px;height:28px;overflow:visible}
+.fc-sq{fill:var(--fc-bg,#fff);stroke:var(--fc-line,#a8a59c);stroke-width:2;opacity:0;transform:scale(.6);transform-origin:14px 14px;transition:stroke .2s,fill .2s,opacity .25s,transform .3s cubic-bezier(.2,.8,.2,1)}
+.fc-ring{fill:none;stroke:var(--fc-accent,#c46849);stroke-width:2.6;stroke-linecap:round;stroke-dasharray:18 52;opacity:0;transform-origin:14px 14px;transition:opacity .25s}
+.fc-dot{opacity:0;transform:scale(.4);transform-origin:14px 14px;transition:opacity .2s,transform .4s cubic-bezier(.34,1.56,.64,1)}
+.fc-ok,.fc-no{fill:none;stroke:#fff;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:24;stroke-dashoffset:24}
+[data-state=working] .fc-ring,[data-state=verifying] .fc-ring{opacity:1;animation:fc-spin .85s linear infinite,fc-breathe 1.7s ease-in-out infinite}
+[data-state=ready] .fc-sq{opacity:1;transform:none}
+[data-state=ready] .fc-mk::after{content:"";position:absolute;inset:1px;border-radius:7px;pointer-events:none;animation:fc-pulse 1.6s ease-out .1s 2}
+[data-state=ready] .fc-hit{cursor:pointer}
+[data-state=ready] .fc-hit:hover .fc-sq{stroke:var(--fc-accent,#c46849);fill:var(--fc-hover,#fdf3ee)}
+[data-state=ready] .fc-hit:active .fc-sq{transform:scale(.9)}
+[data-state=ready] .fc-hit input:focus-visible~.fc-mk .fc-sq{stroke:var(--fc-accent,#c46849);stroke-width:2.6}
+[data-state=done] .fc-dot{opacity:1;transform:none;fill:var(--fc-good,#2f7a52)}
+[data-state=done] .fc-ok{animation:fc-draw .35s .18s cubic-bezier(.65,0,.35,1) forwards}
+[data-state=fail] .fc-dot{opacity:1;transform:none;fill:var(--fc-bad,#b5462a)}
+[data-state=fail] .fc-no{animation:fc-draw .3s .12s ease-out forwards}
+[data-state=fail] .fc-mk{animation:fc-shake .42s cubic-bezier(.36,.07,.19,.97)}
+.fc-say{position:relative;display:inline-grid}
+.fc-say>span{grid-area:1/1;opacity:0;visibility:hidden;transform:translateY(4px);transition:opacity .22s,transform .22s,visibility 0s .22s}
+[data-state=working] .s-working,[data-state=ready] .s-ready,[data-state=verifying] .s-verifying,[data-state=done] .s-done,[data-state=fail] .s-fail{opacity:1;visibility:visible;transform:none;transition:opacity .22s .05s,transform .22s .05s,visibility 0s}
+.fc-bar{position:absolute;left:0;right:0;bottom:0;height:2px;overflow:hidden;opacity:0;transition:opacity .3s;pointer-events:none}
+.fc-bar::before{content:"";position:absolute;top:0;bottom:0;left:0;width:38%;background:linear-gradient(90deg,transparent,var(--fc-accent,#c46849),transparent);animation:fc-slide 1.25s ease-in-out infinite}
+[data-state=working] .fc-bar,[data-state=verifying] .fc-bar{opacity:1}
+@keyframes fc-spin{to{transform:rotate(360deg)}}
+@keyframes fc-breathe{0%,100%{stroke-dasharray:10 60}50%{stroke-dasharray:40 30}}
+@keyframes fc-pulse{0%{box-shadow:0 0 0 0 rgba(196,104,73,.42)}100%{box-shadow:0 0 0 9px rgba(196,104,73,0)}}
+@keyframes fc-draw{to{stroke-dashoffset:0}}
+@keyframes fc-shake{0%,100%{transform:none}20%{transform:translateX(-4px)}40%{transform:translateX(4px)}60%{transform:translateX(-3px)}80%{transform:translateX(2px)}}
+@keyframes fc-slide{0%{transform:translateX(-100%)}100%{transform:translateX(270%)}}
+@media (prefers-reduced-motion:reduce){.fc-mk *,.fc-mk::after,.fc-say>span,.fc-bar::before{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}[data-state=working] .fc-ring,[data-state=verifying] .fc-ring{stroke-dasharray:30 40}.fc-ok,.fc-no{animation-fill-mode:forwards}}

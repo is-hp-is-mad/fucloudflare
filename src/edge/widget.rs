@@ -45,6 +45,10 @@ pub const SCRIPT_PATH: &str = "/cdn-cgi/challenge-platform/widget.js";
 pub const TICKET_PATH: &str = "/cdn-cgi/challenge-platform/widget/ticket";
 /// Where the script sends its answer (on the page's own host).
 pub const ANSWER_PATH: &str = "/cdn-cgi/challenge-platform/widget/verify";
+/// Where a widget ticket's own script comes from: `…/s/<sealed>` (see super::poly).
+pub const STAGE_BASE: &str = "/cdn-cgi/challenge-platform/widget/s";
+/// Where a widget ticket's script answers: `…/v/<tag>/<sealed>` or `…/v/<sealed>/<tag>`.
+pub const ANSWER_BASE: &str = "/cdn-cgi/challenge-platform/widget/v";
 /// Where a site's backend checks a token. (The form field the script fills
 /// in, `fcf-challenge-response`, is named in the script alone.)
 pub const SITEVERIFY_PATH: &str = "/cdn-cgi/challenge-platform/siteverify";
@@ -52,7 +56,7 @@ pub const SITEVERIFY_PATH: &str = "/cdn-cgi/challenge-platform/siteverify";
 /// How long a token may be checked (Turnstile's five minutes).
 pub const TOKEN_SECS: u64 = 300;
 /// How long a puzzle may be answered.
-const TICKET_SECS: u64 = 300;
+const TICKET_SECS: u64 = 1200;
 /// How far ahead of this node's clock another node's stamp may be.
 const SKEW_SECS: u64 = 5;
 /// Widgets in the whole account (each is looked through on every siteverify).
@@ -89,7 +93,10 @@ const TOKEN_TAG: &str = "fcfw1";
 const TICKET_TAG: &str = "fcfwt1";
 
 /// What the page runs: what the challenge page and the injected script share, then the widget's own part.
-const SCRIPT: &str = concat!(include_str!("challenge-core.js"), include_str!("challenge-widget.js"));
+fn script_text() -> &'static str {
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| challenge::host_script(include_str!("challenge-widget.js")))
+}
 
 fn invalid<T>(msg: impl Into<String>) -> Result<T, StoreError> {
     Err(StoreError::Invalid(msg.into()))
@@ -382,6 +389,8 @@ pub struct WidgetTicket {
     pub click: bool,
     pub nonce: String,
     pub level: Level,
+    /// How long it may be answered in, in seconds (see challenge::Pace).
+    pub ttl: u32,
 }
 
 impl WidgetTicket {
@@ -394,20 +403,53 @@ impl WidgetTicket {
             issued,
             bits: level.bits(),
             click,
-            // `p` marks a ticket whose page answers the browser probe (nodes from before it take the ticket and ignore that)
-            nonce: format!("p{}", &nonce()[1..]),
+            // `v`: answered by a script of its own, `u`: and a second after it (challenge::Ticket::stage)
+            nonce: format!("{}{}", if super::poly::wants_second(level) { 'u' } else { 'v' }, &nonce()[1..]),
             level,
+            ttl: challenge::pace().ttl(click),
         }
     }
 
-    /// Does the page have to answer the browser probe? (See challenge::Ticket::probing.)
-    pub fn probing(&self) -> bool {
-        self.nonce.starts_with('p')
+    /// Which script of the ticket this is (see challenge::Ticket::stage).
+    pub fn stage(&self) -> Option<super::poly::Stage> {
+        match self.nonce.as_bytes().first() {
+            Some(b'v' | b'u') => Some(super::poly::Stage::First),
+            Some(b'w') => Some(super::poly::Stage::Second),
+            _ => None,
+        }
+    }
+
+    /// A second script's ticket after a first one answered with a click.
+    pub fn clicked_before(&self) -> bool {
+        self.nonce.starts_with("wm")
+    }
+
+    /// The ticket of the second script, after this one's was answered.
+    pub fn second(&self, clicked: bool, now: u64) -> WidgetTicket {
+        WidgetTicket {
+            nonce: format!("w{}{}", if clicked || self.clicked_before() { 'm' } else { 'j' }, &nonce()[2..]),
+            issued: now,
+            bits: self.bits.saturating_sub(4).max(8),
+            click: false,
+            ttl: challenge::pace().ttl(false),
+            ..self.clone()
+        }
+    }
+
+    /// Past the time it may be answered in at `now` (or issued in the future)?
+    pub fn expired(&self, now: u64) -> bool {
+        let age = now.saturating_sub(self.issued);
+        self.issued > now + SKEW_SECS || age > u64::from(self.ttl) + SKEW_SECS || age > TICKET_SECS
+    }
+
+    /// The plan its script is made from (this node's own key).
+    fn plan(&self, waf: &Waf) -> Option<super::poly::Plan> {
+        super::poly::Plan::of(waf, &self.nonce, self.level, self.stage()?).into_iter().next()
     }
 
     fn payload(&self) -> String {
         format!(
-            "1|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.sitekey,
             self.host,
             self.ip,
@@ -416,7 +458,8 @@ impl WidgetTicket {
             self.bits,
             self.click as u8,
             self.nonce,
-            self.level.code()
+            self.level.code(),
+            self.ttl
         )
     }
 
@@ -435,7 +478,12 @@ impl WidgetTicket {
             return None;
         }
         let f: Vec<&str> = payload.split('|').collect();
-        let ["1", sitekey, host, ip, ua, issued, bits, click, nonce, level] = f.as_slice() else { return None };
+        // a ticket of before (version 1) opens, to be told it is stale
+        let (sitekey, host, ip, ua, issued, bits, click, nonce, level, ttl) = match f.as_slice() {
+            ["1", sitekey, host, ip, ua, issued, bits, click, nonce, level] => (sitekey, host, ip, ua, issued, bits, click, nonce, level, 300),
+            ["2", sitekey, host, ip, ua, issued, bits, click, nonce, level, ttl] => (sitekey, host, ip, ua, issued, bits, click, nonce, level, ttl.parse().ok()?),
+            _ => return None,
+        };
         Some(WidgetTicket {
             sitekey: sitekey.to_string(),
             host: host.to_string(),
@@ -446,6 +494,7 @@ impl WidgetTicket {
             click: *click == "1",
             nonce: nonce.to_string(),
             level: Level::from_code(level)?,
+            ttl,
         })
     }
 }
@@ -545,6 +594,7 @@ fn used_tickets() -> &'static Replay {
 /// Is `endpoint` (what follows `/cdn-cgi/`) one of the widget's?
 pub fn handles(endpoint: &str) -> bool {
     [SCRIPT_PATH, TICKET_PATH, ANSWER_PATH, SITEVERIFY_PATH].iter().any(|p| p.strip_prefix("/cdn-cgi/") == Some(endpoint))
+        || [STAGE_BASE, ANSWER_BASE].iter().any(|b| b.strip_prefix("/cdn-cgi/").and_then(|b| endpoint.strip_prefix(b)).is_some_and(|r| r.starts_with('/')))
 }
 
 fn answer(status: StatusCode, body: Value) -> Response<Body> {
@@ -576,8 +626,14 @@ pub fn serve(
             script()
         } else if Some(endpoint.as_str()) == TICKET_PATH.strip_prefix("/cdn-cgi/") {
             ticket(&edge, ip, &req, &host)
+        } else if let Some(sealed) = STAGE_BASE.strip_prefix("/cdn-cgi/").and_then(|b| endpoint.strip_prefix(b)).and_then(|r| r.strip_prefix('/')) {
+            stage_script(&edge.waf, ip, &req, &host, sealed)
         } else if Some(endpoint.as_str()) == ANSWER_PATH.strip_prefix("/cdn-cgi/") {
-            answer_puzzle(edge, ip, ssl, req, host, ray).await
+            // pages of before the per-ticket scripts
+            refuse(StatusCode::FORBIDDEN, "stale")
+        } else if let Some(rest) = ANSWER_BASE.strip_prefix("/cdn-cgi/").and_then(|b| endpoint.strip_prefix(b)).and_then(|r| r.strip_prefix('/')) {
+            let rest = rest.to_string();
+            answer_puzzle(edge, ip, ssl, req, host, rest, ray).await
         } else {
             siteverify(edge, ip, ssl, req, host, ray).await
         }
@@ -586,7 +642,7 @@ pub fn serve(
 
 /// `/cdn-cgi/challenge-platform/widget.js`.
 fn script() -> Response<Body> {
-    let mut resp = Response::new(full(SCRIPT));
+    let mut resp = Response::new(full(script_text()));
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
     // short: a change to what the page answers reaches browsers soon
@@ -680,8 +736,39 @@ pub fn ticket_config(store: &Store, waf: &Waf, sitekey: &str, visitor: &Visitor,
     let click = level.challenge(visitor.threat) == Some(true);
     let (level, click) = challenge::escalate(level, click, challenge::strikes(waf, visitor.ip));
     let t = WidgetTicket::at(sitekey, host, visitor.ip, visitor.user_agent(), click, level, now);
-    let probe = challenge::probes(waf, &t.nonce, level).swap_remove(0);
-    Ok(json!({ "t": t.seal(waf), "b": t.bits, "c": click, "v": ANSWER_PATH, "p": super::probe::json(&probe) }))
+    let sealed = t.seal(waf);
+    Ok(json!({
+        "t": sealed,
+        "s": format!("{STAGE_BASE}/{sealed}"),
+        "k": t.plan(waf).map(|p| p.reg).unwrap_or_default(),
+        "c": click,
+        "w": challenge::pace().wait_ms(),
+    }))
+}
+
+/// `GET /cdn-cgi/challenge-platform/widget/s/<sealed>`: a widget ticket's
+/// own script, made afresh, for the visitor and host it was made for.
+fn stage_script(waf: &Waf, ip: IpAddr, req: &Request<Body>, host: &str, sealed: &str) -> Response<Body> {
+    let fail = |status: StatusCode, code: &str| {
+        let mut r = challenge::script_response(format!("/* {code} */"));
+        *r.status_mut() = status;
+        r
+    };
+    if cross_site(req.headers(), host) {
+        return fail(StatusCode::FORBIDDEN, "cross_origin");
+    }
+    let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let Some(ticket) = WidgetTicket::open(waf, sealed) else { return fail(StatusCode::NOT_FOUND, "bad_ticket") };
+    if ticket.ip != ip || ticket.ua != challenge::ua_digest(ua) || ticket.host != host {
+        return fail(StatusCode::FORBIDDEN, "other_visitor");
+    }
+    if ticket.expired(unix_now()) {
+        return fail(StatusCode::GONE, "expired");
+    }
+    let Some(plan) = ticket.plan(waf) else { return fail(StatusCode::GONE, "stale") };
+    let path = plan.path(ANSWER_BASE, sealed);
+    let job = super::poly::Job { sealed, bits: ticket.bits, click: ticket.click, path: &path, wait_ms: challenge::pace().wait_ms() };
+    challenge::script_response(super::poly::script(&plan, &job))
 }
 
 enum ReadError {
@@ -711,8 +798,8 @@ fn media_type(headers: &HeaderMap) -> String {
     ct.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
 }
 
-/// `POST /cdn-cgi/challenge-platform/widget/verify`: the page's answer to its puzzle.
-async fn answer_puzzle(edge: Arc<Edge>, ip: IpAddr, ssl: bool, req: Request<Body>, host: String, ray: String) -> Response<Body> {
+/// `POST /cdn-cgi/challenge-platform/widget/v/…`: the answer of a widget ticket's script.
+async fn answer_puzzle(edge: Arc<Edge>, ip: IpAddr, ssl: bool, req: Request<Body>, host: String, rest: String, ray: String) -> Response<Body> {
     if req.method() != Method::POST {
         return refuse(StatusCode::METHOD_NOT_ALLOWED, "post_only");
     }
@@ -729,7 +816,29 @@ async fn answer_puzzle(edge: Arc<Edge>, ip: IpAddr, ssl: bool, req: Request<Body
         Err(ReadError::TooLarge) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
         Err(ReadError::Unreadable) => return refuse(StatusCode::BAD_REQUEST, "unreadable"),
     };
-    let Ok(report) = serde_json::from_slice::<Value>(&bytes) else { return refuse(StatusCode::BAD_REQUEST, "unreadable") };
+    let Ok(body) = serde_json::from_slice::<Value>(&bytes) else { return refuse(StatusCode::BAD_REQUEST, "unreadable") };
+    let Some((sealed, tag, tag_first)) = challenge::answer_parts(&rest) else { return refuse(StatusCode::NOT_FOUND, "bad_path") };
+    let Some(ticket) = WidgetTicket::open(&edge.waf, sealed) else { return refuse(StatusCode::FORBIDDEN, "bad_ticket") };
+    let Some(stage) = ticket.stage() else { return refuse(StatusCode::FORBIDDEN, "stale") };
+    let ua = parts.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    if ticket.ip != ip || ticket.ua != challenge::ua_digest(ua) || ticket.host != host {
+        return refuse(StatusCode::FORBIDDEN, "other_visitor");
+    }
+    let plans = super::poly::Plan::of(&edge.waf, &ticket.nonce, ticket.level, stage);
+    let mut report = match challenge::open_report(&plans, tag, tag_first, &body) {
+        Ok(r) => r,
+        Err(code) => {
+            // what the script did not make: the puzzle is spent and it counts against the address
+            tracing::info!(%ray, client = %ip, code, "widget answer: not the ticket's script");
+            let now = unix_now();
+            if !ticket.expired(now) {
+                let _ = used_tickets().first_use(&ticket.nonce, ticket.issued + u64::from(ticket.ttl) + SKEW_SECS, now);
+                challenge::strike(&edge.waf, ip);
+            }
+            return refuse(StatusCode::FORBIDDEN, code);
+        }
+    };
+    report["t"] = Value::from(sealed);
     let ja4 = challenge::ja4_of(&parts.extensions);
     let visitor = Visitor { ip, ssl, host: &host, headers: &parts.headers, threat: 0, ja4: ja4.as_deref() };
     judge(&edge.waf, &edge.store, used_tickets(), &visitor, &report, &ray, unix_now())
@@ -743,7 +852,8 @@ pub fn judge(waf: &Waf, store: &Store, tickets: &Replay, visitor: &Visitor, repo
     let sealed = report["t"].as_str().unwrap_or_default();
     let ua = visitor.user_agent();
     let Some(ticket) = WidgetTicket::open(waf, sealed) else { return refuse(StatusCode::FORBIDDEN, "bad_ticket") };
-    if ticket.issued > now + SKEW_SECS || now.saturating_sub(ticket.issued) > TICKET_SECS {
+    let Some(stage) = ticket.stage() else { return refuse(StatusCode::FORBIDDEN, "stale") };
+    if ticket.expired(now) {
         return refuse(StatusCode::FORBIDDEN, "expired");
     }
     if ticket.ip != ip || ticket.ua != challenge::ua_digest(ua) {
@@ -766,19 +876,24 @@ pub fn judge(waf: &Waf, store: &Store, tickets: &Replay, visitor: &Visitor, repo
     if ticket.click && !clicked {
         return answer(StatusCode::OK, json!({ "ok": false, "need": "click" }));
     }
-    let (outcome, score, why) = if ticket.probing() && !challenge::probe_passed(waf, &ticket.nonce, ticket.level, &report["pv"], ray) {
-        (Outcome::Fail(if report["pv"].is_array() { "probe_failed" } else { "probe_missing" }), 0, Vec::new())
-    } else {
-        challenge::assess_at(report, visitor.headers, visitor.ssl, clicked, ticket.level, visitor.ja4)
-    };
-    tracing::info!(%ray, client = %ip, sitekey = %ticket.sitekey, score, clicked, signals = ?why, "widget answer: {outcome:?}");
+    let (outcome, score, why) = challenge::assess_at(report, visitor.headers, visitor.ssl, clicked, ticket.level, visitor.ja4);
+    tracing::info!(%ray, client = %ip, sitekey = %ticket.sitekey, score, clicked, ?stage, signals = ?why, "widget answer: {outcome:?}");
+    // a click made for the first script counts for the second
+    let outcome = if outcome == Outcome::NeedClick && ticket.clicked_before() { Outcome::Pass } else { outcome };
     if outcome == Outcome::NeedClick {
         return answer(StatusCode::OK, json!({ "ok": false, "need": "click" }));
     }
-    match tickets.first_use(&ticket.nonce, ticket.issued + TICKET_SECS + SKEW_SECS, now) {
+    match tickets.first_use(&ticket.nonce, ticket.issued + u64::from(ticket.ttl).min(TICKET_SECS) + SKEW_SECS, now) {
         Use::First => {}
         Use::Again => return refuse(StatusCode::FORBIDDEN, "used"),
         Use::Full => return refuse(StatusCode::SERVICE_UNAVAILABLE, "busy"),
+    }
+    // some first scripts are followed by a second, of another make
+    if outcome == Outcome::Pass && stage == super::poly::Stage::First && ticket.plan(waf).is_some_and(|p| p.second) {
+        let next = ticket.second(clicked, now);
+        let sealed = next.seal(waf);
+        let key = next.plan(waf).map(|p| p.reg).unwrap_or_default();
+        return answer(StatusCode::OK, json!({ "ok": false, "more": format!("{STAGE_BASE}/{sealed}"), "k": key }));
     }
     match outcome {
         Outcome::Pass => challenge::forgive(waf, ip),
@@ -1017,12 +1132,11 @@ mod tests {
         h
     }
 
-    /// What a desktop Chrome that a person uses reports (the zone challenge's fixture).
-    /// What a desktop Chrome a person uses answers to the puzzle `sealed` (the probe too, when the ticket opens here).
+    /// What a desktop Chrome a person uses answers to the puzzle `sealed` (as its script reads it at the edge).
     fn person(waf: &Waf, sealed: &str, n: u64, mode: &str) -> Value {
-        let pv = WidgetTicket::open(waf, sealed).map(|t| super::super::probe::answer(&super::super::probe::json(&challenge::probes(waf, &t.nonce, t.level)[0])));
+        let _ = waf;
         json!({
-            "t": sealed, "n": n, "m": mode, "ms": 900, "pv": pv,
+            "t": sealed, "n": n, "m": mode, "ms": 900,
             "s": {
                 "wd": false, "auto": [], "ua": CHROME, "uad": { "m": false, "p": "Windows", "b": ["Chromium", "Google Chrome"] },
                 "langs": 3, "plug": 5, "hc": 8, "scr": [1920, 1080, 1920, 1040, 24], "win": [1536, 760, 1550, 870],
@@ -1450,10 +1564,10 @@ mod tests {
         let cfg = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 0), now).unwrap();
         let t = WidgetTicket::open(&waf, cfg["t"].as_str().unwrap()).unwrap();
         assert_eq!((t.sitekey.as_str(), t.host.as_str(), t.ip, t.bits, t.click, t.level), (w.id.as_str(), SHOP, visitor(), 19, false, Level::Medium));
-        assert!(t.probing());
-        assert_eq!(cfg["p"].as_array().map(Vec::len), Some(Level::Medium.probe_steps()));
+        assert_eq!(t.stage(), Some(super::super::poly::Stage::First));
+        assert_eq!(cfg["s"], format!("{STAGE_BASE}/{}", cfg["t"].as_str().unwrap()));
+        assert_eq!(cfg["k"].as_str(), t.plan(&waf).map(|p| p.reg).as_deref());
         assert_eq!(t.ua, challenge::ua_digest(CHROME));
-        assert_eq!(cfg["v"], ANSWER_PATH);
         // an unknown sitekey, a host the widget does not list, a host that is not proxied, a name of no zone: all alike
         for (key, host) in [("b".repeat(32), SHOP), (w.id.clone(), "www.example.com"), (w.id.clone(), "direct.example.com"), (w.id.clone(), "shop.example.net"), ("short".into(), SHOP), (w.id.to_ascii_uppercase(), SHOP)] {
             assert_eq!(ticket_config(&store, &waf, &key, &at(host, &h, 0), now), Err("not_allowed"), "{key} {host}");
@@ -1463,7 +1577,7 @@ mod tests {
         let zone = store.snapshot().find_zone(SHOP).unwrap().zone.id.clone();
         store.update_setting(&zone, "security_level", json!("off")).unwrap();
         let off = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 90), now).unwrap();
-        assert_eq!((off["b"].clone(), off["c"].clone()), (json!(19), json!(true)));
+        assert_eq!((WidgetTicket::open(&waf, off["t"].as_str().unwrap()).unwrap().bits, off["c"].clone()), (19, json!(true)));
         store.update_setting(&zone, "security_level", json!("under_attack")).unwrap();
         let hard = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 0), now).unwrap();
         assert_eq!(WidgetTicket::open(&waf, hard["t"].as_str().unwrap()).unwrap().level, Level::UnderAttack);
@@ -1499,39 +1613,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_browser_probe_has_to_be_answered_right() {
+    async fn a_second_script_may_follow_and_a_ticket_of_before_is_stale() {
         let (store, w, _) = site().await;
         let waf = Waf::new();
         let tickets = Replay::new(100);
         let now = unix_now();
         let h = chrome_headers();
-        let fresh = || {
-            let cfg = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 0), now).unwrap();
-            let sealed = cfg["t"].as_str().unwrap().to_string();
-            let n = solve(&waf, &sealed);
-            (sealed, n)
-        };
-        let code = |r: (StatusCode, Value)| r.1["code"].as_str().unwrap_or_default().to_string();
-        let try_ = |report: Value| judge(&waf, &store, &tickets, &at(SHOP, &h, 0), &report, "ray", now);
-
-        // what layout rounds a pixel off is forgiven
-        let (sealed, n) = fresh();
-        let mut a = person(&waf, &sealed, n, "auto");
-        let steps = challenge::probes(&waf, &WidgetTicket::open(&waf, &sealed).unwrap().nonce, Level::Medium).swap_remove(0);
-        let i = (0..steps.len()).find(|i| !matches!(steps[*i], super::super::probe::Op::Select { .. } | super::super::probe::Op::Text { .. })).unwrap();
-        a["pv"][i] = json!(a["pv"][i].as_i64().unwrap() + 1);
-        assert_eq!(body_json(try_(a)).await.1["ok"], json!(true));
-        let (sealed, n) = fresh();
-        let mut a = person(&waf, &sealed, n, "auto");
-        a.as_object_mut().unwrap().remove("pv");
-        assert_eq!(code(body_json(try_(a)).await), "probe_missing", "an emulated DOM, or a script from before the probe");
-        let (sealed, n) = fresh();
-        let mut a = person(&waf, &sealed, n, "auto");
-        let first = a["pv"][0].as_i64().unwrap();
-        a["pv"][0] = json!(first + 40);
-        assert_eq!(code(body_json(try_(a)).await), "probe_failed");
-        // two failures from the address: the next puzzle asks for a click
-        assert_eq!(ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 0), now).unwrap()["c"], json!(true));
+        let mut t = WidgetTicket::at(&w.id, SHOP, visitor(), CHROME, true, Level::Medium, now);
+        t.bits = 8;
+        t.nonce.replace_range(..1, "u");
+        let sealed = t.seal(&waf);
+        let n = solve(&waf, &sealed);
+        let (status, r) = body_json(judge(&waf, &store, &tickets, &at(SHOP, &h, 0), &person(&waf, &sealed, n, "click"), "ray", now)).await;
+        assert_eq!((status, r["ok"].clone()), (StatusCode::OK, json!(false)), "{r}");
+        let more = r["more"].as_str().unwrap().strip_prefix(&format!("{STAGE_BASE}/")).unwrap().to_string();
+        let next = WidgetTicket::open(&waf, &more).unwrap();
+        assert_eq!(r["k"].as_str(), next.plan(&waf).map(|p| p.reg).as_deref());
+        assert!(next.clicked_before() && !next.click && next.host == SHOP && next.stage() == Some(super::super::poly::Stage::Second));
+        // the second answer: a click before settles doubt now
+        let n = solve(&waf, &more);
+        let mut doubtful = person(&waf, &more, n, "auto");
+        doubtful["s"]["cdp"] = json!(true);
+        let (_, r) = body_json(judge(&waf, &store, &tickets, &at(SHOP, &h, 0), &doubtful, "ray", now)).await;
+        assert!(r["token"].is_string(), "{r}");
+        // a ticket of the pages of before
+        let mut old = WidgetTicket::at(&w.id, SHOP, visitor(), CHROME, false, Level::Medium, now);
+        old.nonce.replace_range(..1, "p");
+        let old = old.seal(&waf);
+        let (_, r) = body_json(judge(&waf, &store, &tickets, &at(SHOP, &h, 0), &person(&waf, &old, 0, "auto"), "ray", now)).await;
+        assert_eq!(r["code"], "stale");
     }
 
     #[tokio::test]
@@ -1623,16 +1733,17 @@ mod tests {
 
     #[test]
     fn the_endpoints_are_known_by_their_exact_paths() {
-        for e in ["challenge-platform/widget.js", "challenge-platform/widget/ticket", "challenge-platform/widget/verify", "challenge-platform/siteverify"] {
+        for e in ["challenge-platform/widget.js", "challenge-platform/widget/ticket", "challenge-platform/widget/verify", "challenge-platform/siteverify", "challenge-platform/widget/s/x.y", "challenge-platform/widget/v/a/b"] {
             assert!(handles(e), "{e}");
         }
-        for e in ["challenge-platform/verify", "challenge-platform/fcf.js", "challenge-platform/ticket", "challenge-platform/widget", "challenge-platform/siteverify/", "challenge-platform/widget.js.map"] {
+        for e in ["challenge-platform/verify", "challenge-platform/fcf.js", "challenge-platform/ticket", "challenge-platform/widget", "challenge-platform/siteverify/", "challenge-platform/widget.js.map", "challenge-platform/widget/s", "challenge-platform/widget/sx/y", "challenge-platform/s/x"] {
             assert!(!handles(e), "{e}");
         }
         assert_eq!(query_param(Some("a=1&sitekey=abc"), "sitekey"), Some("abc"));
         assert_eq!(query_param(Some("xsitekey=abc"), "sitekey"), None);
         assert_eq!(query_param(None, "sitekey"), None);
-        assert!(SCRIPT.contains("fcf-challenge-response") && SCRIPT.contains("data-sitekey") && SCRIPT.contains(TICKET_PATH) && SCRIPT.contains(ANSWER_PATH));
+        let js = script_text();
+        assert!(js.contains("fcf-challenge-response") && js.contains("data-sitekey") && js.contains(TICKET_PATH) && js.contains(STAGE_BASE) && js.contains("fc-ring"));
     }
 
     /// The whole way, through the edge's `/cdn-cgi/` dispatch.
@@ -1680,21 +1791,39 @@ mod tests {
         let (status, _, _) = call("challenge-platform/widget/ticket", true, visitor(), req("POST", &ticket_uri, &[], ""), SHOP).await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 
-        // the answer: JSON only, same origin only, bounded
+        // the ticket's own script: for this browser on this host only, afresh every time
         let sealed = cfg["t"].as_str().unwrap().to_string();
         let waf = &edge.waf;
+        let stage_uri = format!("{STAGE_BASE}/{sealed}");
+        let stage_endpoint = stage_uri.trim_start_matches("/cdn-cgi/").to_string();
+        let page = [("user-agent", CHROME), ("sec-fetch-site", "same-origin")];
+        let (status, ct, js) = call(&stage_endpoint, true, visitor(), req("GET", &stage_uri, &page, ""), SHOP).await;
+        assert_eq!((status, ct.as_str()), (StatusCode::OK, "text/javascript; charset=utf-8"), "{js}");
+        assert_ne!(js, call(&stage_endpoint, true, visitor(), req("GET", &stage_uri, &page, ""), SHOP).await.2);
+        assert_eq!(call(&stage_endpoint, true, visitor(), req("GET", &stage_uri, &[("user-agent", "curl/8")], ""), SHOP).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&stage_endpoint, true, visitor(), req("GET", &stage_uri, &page, ""), "www.example.com").await.0, StatusCode::FORBIDDEN);
+
+        // the answer: JSON only, same origin only, bounded, sealed as the script seals it
         let n = solve(waf, &sealed);
-        let report = person(waf, &sealed, n, "auto").to_string();
+        let plan = WidgetTicket::open(waf, &sealed).unwrap().plan(waf).unwrap();
+        let mut canonical = person(waf, &sealed, n, "auto");
+        canonical.as_object_mut().unwrap().remove("t");
+        let report = plan.seal_report(&canonical, None).to_string();
+        let answer_uri = plan.path(ANSWER_BASE, &sealed);
+        let answer_endpoint = answer_uri.trim_start_matches("/cdn-cgi/").to_string();
+        assert!(handles(&answer_endpoint) && handles(&stage_endpoint));
         let browser = [("user-agent", CHROME), ("content-type", "application/json"), ("accept-language", "en-US,en;q=0.9"), ("sec-ch-ua", "\"Chromium\";v=\"131\""), ("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "cors"), ("origin", "https://shop.example.com")];
         let as_text: Vec<(&str, &str)> = browser.iter().map(|(k, v)| if *k == "content-type" { (*k, "text/plain") } else { (*k, *v) }).collect();
-        let (status, _, _) = call("challenge-platform/widget/verify", true, visitor(), req("POST", ANSWER_PATH, &as_text, &report), SHOP).await;
+        let (status, _, _) = call(&answer_endpoint, true, visitor(), req("POST", &answer_uri, &as_text, &report), SHOP).await;
         assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         let foreign: Vec<(&str, &str)> = browser.iter().map(|(k, v)| if *k == "origin" { (*k, "https://evil.example.net") } else { (*k, *v) }).collect();
-        let (status, _, _) = call("challenge-platform/widget/verify", true, visitor(), req("POST", ANSWER_PATH, &foreign, &report), SHOP).await;
+        let (status, _, _) = call(&answer_endpoint, true, visitor(), req("POST", &answer_uri, &foreign, &report), SHOP).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let (status, _, _) = call("challenge-platform/widget/verify", true, visitor(), req("POST", ANSWER_PATH, &browser, &"x".repeat(MAX_ANSWER + 1)), SHOP).await;
+        let (status, _, _) = call(&answer_endpoint, true, visitor(), req("POST", &answer_uri, &browser, &"x".repeat(MAX_ANSWER + 1)), SHOP).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         let (status, _, body) = call("challenge-platform/widget/verify", true, visitor(), req("POST", ANSWER_PATH, &browser, &report), SHOP).await;
+        assert!(status == StatusCode::FORBIDDEN && body.contains("stale"), "the old way of answering: {body}");
+        let (status, _, body) = call(&answer_endpoint, true, visitor(), req("POST", &answer_uri, &browser, &report), SHOP).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let tok = serde_json::from_str::<Value>(&body).unwrap()["token"].as_str().unwrap().to_string();
 
