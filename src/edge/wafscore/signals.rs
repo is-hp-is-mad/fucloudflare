@@ -172,7 +172,7 @@ pub fn ssrf(value: &str, url_arg: bool) -> Vec<Finding> {
             out.push(finding("100008", CERTAIN, "a URL to a cloud metadata service"));
             continue;
         }
-        if OAST.iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))) {
+        if OAST.iter().any(|d| host.strip_suffix(d).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))) {
             out.push(finding("100006", STRONG, "an out-of-band callback domain (a scanner's probe)"));
             continue;
         }

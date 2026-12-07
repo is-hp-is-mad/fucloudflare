@@ -416,8 +416,10 @@ struct Args {
 
     /// Size of the edge cache's disk tier in MiB (0: memory only). It keeps
     /// what does not fit in memory, and what was cached before a restart.
-    #[arg(long, env = "FUCF_CACHE_DISK_MB", default_value_t = 150)]
-    cache_disk_mb: usize,
+    /// Unset: a tenth of the free space where it is kept, between 150 MiB
+    /// and 1 GiB.
+    #[arg(long, env = "FUCF_CACHE_DISK_MB")]
+    cache_disk_mb: Option<usize>,
 
     /// Directory of the disk tier (default: `<data dir>/cache`).
     #[arg(long, env = "FUCF_CACHE_DISK_DIR")]
@@ -879,7 +881,14 @@ async fn main() -> anyhow::Result<()> {
         // what the compressed copies of cached bodies may take goes with it
         edge::compress::set_memo_budget(memory / 2);
         let dir = args.cache_disk_dir.clone().unwrap_or_else(|| args.data_dir.join("cache"));
-        let disk = args.cache_disk_mb * 1024 * 1024;
+        let disk = match args.cache_disk_mb {
+            Some(mb) => mb * 1024 * 1024,
+            None => {
+                let disk = default_disk_tier(&dir);
+                tracing::info!("edge cache: disk tier of {} MiB (a tenth of the free space in {})", disk >> 20, dir.display());
+                disk
+            }
+        };
         let disk_dir = dir.clone();
         let tiered = if disk > 0 {
             match tokio::task::spawn_blocking(move || edge::cache::Cache::with_disk(memory, dir, disk)).await? {
@@ -1702,11 +1711,41 @@ impl Telemetry {
     }
 }
 
+/// The disk tier's size when none is given: a tenth of the space free where
+/// it is kept (that of the nearest directory that exists), no less than the
+/// 150 MiB it always had and no more than 1 GiB.
+fn default_disk_tier(dir: &std::path::Path) -> usize {
+    const FLOOR: usize = 150 << 20;
+    const CEILING: usize = 1 << 30;
+    let free = dir.ancestors().find(|d| d.exists()).and_then(free_bytes).unwrap_or(0);
+    usize::try_from(free / 10).unwrap_or(CEILING).clamp(FLOOR, CEILING)
+}
+
+/// Bytes free to an unprivileged writer on the file system holding `path`.
+fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c` is a NUL-terminated path and `st` a statvfs to fill
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Put Cache Reserve below the cache's disk tier. A reserve that cannot be
 /// had (no disk tier, the disk tier's own directory, a directory that cannot
 /// be opened) is logged and left out: the cache works without it.
 async fn open_reserve(cache: &edge::cache::Cache, args: &Args, dir: PathBuf, disk_dir: PathBuf) -> anyhow::Result<()> {
-    if args.cache_disk_mb == 0 {
+    if args.cache_disk_mb == Some(0) {
         tracing::warn!("edge cache reserve: needs the disk tier (--cache-disk-mb above 0); no reserve");
         return Ok(());
     }

@@ -180,7 +180,8 @@ const CATALOG: &[&str] = &["information_schema", "pg_catalog", "sysobjects", "sy
 const STATEMENTS: &[&str] = &["select", "insert", "update", "delete", "drop", "create", "alter", "truncate", "exec", "execute", "declare", "shutdown", "waitfor", "grant", "revoke", "rename", "replace", "load", "call", "set", "handler", "copy"];
 
 fn catalog(t: &Tok) -> bool {
-    CATALOG.iter().any(|c| t.text == *c || t.text.starts_with(&format!("{c}.")))
+    // (no string is built: this runs for every word of every value looked at)
+    CATALOG.iter().any(|c| t.text.strip_prefix(c).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')))
 }
 
 /// The worst shape in one reading of the value.

@@ -196,7 +196,7 @@ const BUCKET_CODINGS: [&str; 3] = ["br", "gzip", "zstd"];
 /// the coding is one of the key's compression part. Keys without one
 /// (not from [`cache_key`]) take anything.
 fn bucket_allows(key: &str, coding: &str) -> bool {
-    match key.rsplit_once(&format!("|{ENC}")) {
+    match key.rsplit_once(ENC_SEP) {
         Some((_, bucket)) => bucket.split(',').any(|b| b == coding),
         None => true,
     }
@@ -226,11 +226,13 @@ pub fn cache_key(ssl: bool, host: &str, uri: &str, custom: &str, req_headers: &H
 
 /// Marks the compression part of a key from [`cache_key`].
 const ENC: &str = "ae=";
+/// The same with the separator before it (no string built on every lookup).
+const ENC_SEP: &str = "|ae=";
 
 /// The key under which an uncompressed answer is kept: one copy serves
 /// every client, whatever it accepts (the edge compresses on the way out).
 fn identity_key(key: &str) -> Option<String> {
-    let (head, bucket) = key.rsplit_once(&format!("|{ENC}"))?;
+    let (head, bucket) = key.rsplit_once(ENC_SEP)?;
     (!bucket.is_empty()).then(|| format!("{head}|{ENC}"))
 }
 
@@ -239,7 +241,7 @@ fn identity_key(key: &str) -> Option<String> {
 /// compression part names that coding alone. `None` for keys not from
 /// [`cache_key`].
 fn coding_key(key: &str, coding: &str) -> Option<String> {
-    let (head, _) = key.rsplit_once(&format!("|{ENC}"))?;
+    let (head, _) = key.rsplit_once(ENC_SEP)?;
     BUCKET_CODINGS.contains(&coding).then(|| format!("{head}|{ENC}{coding}"))
 }
 
@@ -250,7 +252,7 @@ fn coding_key(key: &str, coding: &str) -> Option<String> {
 /// kept a compressed copy, under the visitor's whole set of codings). A
 /// visitor is never offered a copy in a coding it did not ask for.
 fn candidates(key: &str) -> Vec<String> {
-    let Some((head, bucket)) = key.rsplit_once(&format!("|{ENC}")) else {
+    let Some((head, bucket)) = key.rsplit_once(ENC_SEP) else {
         return vec![key.to_string()];
     };
     let mut out = Vec::with_capacity(5);

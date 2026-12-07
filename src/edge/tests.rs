@@ -4411,6 +4411,8 @@ async fn web_analytics_puts_its_beacon_into_the_zones_pages_and_counts_what_the_
 }
 
 mod access;
+/// Measurements of the request path, not run by default.
+mod perf;
 /// Tunnels end to end (crate::tunnel, crate::edge::tunnel).
 mod tunnel;
 /// Origins inside the fleet (NODE records) and zones whose origins may not

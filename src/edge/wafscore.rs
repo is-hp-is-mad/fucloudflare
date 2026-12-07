@@ -546,6 +546,52 @@ fn applies(sig: &Sig, field: &Field) -> bool {
     sig.parts & field.part.bit() != 0 && (sig.rule != "100006" || field.name == "user-agent")
 }
 
+/// The findings of header values already read (see [`evaluate_with`]).
+mod memo {
+    use super::{Field, Finding, Part};
+    use std::collections::HashMap;
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    /// Values longer than this are read every time.
+    const MAX_VALUE: usize = 1024;
+    const SHARDS: usize = 16;
+    /// Entries per shard; a full shard starts over.
+    const PER_SHARD: usize = 256;
+
+    /// By the hash of name and value; the name and value kept, to tell a
+    /// collision from the same header.
+    type Shard = Mutex<HashMap<u64, (String, String, Arc<Vec<Finding>>)>>;
+    static MEMO: LazyLock<(RandomState, Vec<Shard>)> = LazyLock::new(|| (RandomState::new(), (0..SHARDS).map(|_| Mutex::default()).collect()));
+
+    /// A field whose findings depend on its name and value alone: a header
+    /// (never URL-decoded, never part of a conversation), not too long.
+    pub(super) fn takes(field: &Field) -> bool {
+        field.part == Part::Header && !field.decode && field.context.is_empty() && field.value.len() <= MAX_VALUE
+    }
+
+    fn slot(name: &str, value: &str) -> (u64, &'static Shard) {
+        let (hasher, shards) = &*MEMO;
+        let h = hasher.hash_one((name, value));
+        (h, &shards[h as usize % SHARDS])
+    }
+
+    pub(super) fn get(name: &str, value: &str) -> Option<Arc<Vec<Finding>>> {
+        let (h, shard) = slot(name, value);
+        let shard = shard.lock().unwrap();
+        shard.get(&h).filter(|(n, v, _)| n == name && v == value).map(|(_, _, f)| f.clone())
+    }
+
+    pub(super) fn put(name: &str, value: &str, found: Vec<Finding>) {
+        let (h, shard) = slot(name, value);
+        let mut shard = shard.lock().unwrap();
+        if shard.len() >= PER_SHARD {
+            shard.clear();
+        }
+        shard.insert(h, (name.to_string(), value.to_string(), Arc::new(found)));
+    }
+}
+
 /// What the detectors make of a value.
 fn detect(field: &Field, value: &str, hints: &[&str]) -> Vec<Finding> {
     let mut out = Vec::new();
@@ -652,7 +698,7 @@ pub fn evaluate_with(info: &ReqInfo, body: Option<&[u8]>, settings: &Settings, r
         // findings as the value is, and after one more round of URL decoding
         let mut found: Vec<(Finding, bool)> = Vec::new();
         let decoded = (field.decode && field.value.contains('%')).then(|| url_decode(&field.value));
-        for (value, deeper) in std::iter::once((field.value.as_ref(), false)).chain(decoded.as_deref().map(|d| (d, true))) {
+        let scan = |value: &str, deeper: bool, found: &mut Vec<(Finding, bool)>| {
             for i in SET.matches(value).into_iter() {
                 let sig = &SIGS[i];
                 if applies(sig, &field) {
@@ -660,6 +706,22 @@ pub fn evaluate_with(info: &ReqInfo, body: Option<&[u8]>, settings: &Settings, r
                 }
             }
             found.extend(detect(&field, value, hints).into_iter().map(|f| (f, deeper)));
+        };
+        if memo::takes(&field) {
+            // a header's findings depend on its name and value alone, and
+            // the same few values (a browser's User-Agent, a visitor's
+            // cookies) come again and again: read once, remembered
+            match memo::get(&field.name, &field.value) {
+                Some(f) => found.extend(f.iter().cloned().map(|f| (f, false))),
+                None => {
+                    scan(&field.value, false, &mut found);
+                    memo::put(&field.name, &field.value, found.iter().map(|(f, _)| f.clone()).collect());
+                }
+            }
+        } else {
+            for (value, deeper) in std::iter::once((field.value.as_ref(), false)).chain(decoded.as_deref().map(|d| (d, true))) {
+                scan(value, deeper, &mut found);
+            }
         }
         if found.is_empty() {
             continue;

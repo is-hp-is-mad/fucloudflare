@@ -77,14 +77,19 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// Write a file holding secrets so that only its owner can read it on Unix.
 pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    create_private(path)?.write_all(bytes)
+}
+
+/// The file [`write_private`] writes, opened (emptied) for whoever writes it a piece at a time.
+pub fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let mut file = opts.open(path)?;
+    let file = opts.open(path)?;
     #[cfg(unix)]
     std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    file.write_all(bytes)
+    Ok(file)
 }
 
 /// Make `dir` (and its parents) and keep it to its owner: the stores keep

@@ -852,8 +852,28 @@ fn fingerprint(data: &Data) -> String {
     normalized.local_rev = 0;
     normalized.gc_floor_rev = 0;
     normalized.email_destinations_adopted = false; // node-local: whether this node adopted forwarding rules' destinations
-    let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
-    ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect()
+    // hashed as it is written: the whole configuration is never held as one
+    // buffer (a megabyte or more, grown by copying) just to be hashed
+    struct Hasher(ring::digest::Context);
+    impl std::io::Write for Hasher {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, Hasher(ring::digest::Context::new(&ring::digest::SHA256)));
+    if serde_json::to_writer(&mut out, &normalized).is_err() {
+        // as before: what could not be written hashes as nothing
+        out = std::io::BufWriter::with_capacity(64 * 1024, Hasher(ring::digest::Context::new(&ring::digest::SHA256)));
+    }
+    let ctx = match out.into_inner() {
+        Ok(Hasher(ctx)) => ctx,
+        Err(_) => unreachable!("writing to a hash cannot fail"),
+    };
+    ctx.finish().as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn now() -> String {
@@ -888,8 +908,11 @@ fn persist_to(path: Option<&Path>, data: &Data) -> Result<(), StoreError> {
     let Some(path) = path else { return Ok(()) };
     let io = |e: std::io::Error| StoreError::Io(e.to_string());
     let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(data).map_err(|e| StoreError::Io(e.to_string()))?;
-    crate::auth::write_private(&tmp, &bytes).map_err(io)?;
+    // written as it is made, not built whole in memory first (a megabyte or more)
+    let mut out = std::io::BufWriter::with_capacity(256 * 1024, crate::auth::create_private(&tmp).map_err(io)?);
+    serde_json::to_writer_pretty(&mut out, data).map_err(|e| StoreError::Io(e.to_string()))?;
+    std::io::Write::flush(&mut out).map_err(io)?;
+    drop(out);
     std::fs::rename(&tmp, path).map_err(io)
 }
 

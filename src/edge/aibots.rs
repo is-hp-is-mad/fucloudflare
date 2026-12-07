@@ -158,22 +158,21 @@ pub const END_MARK: &str = "# END fucf managed AI crawler rules";
 
 // ------------------------------------------------------------ matching ----
 
-/// Does `user_agent` name `token` as a whole word (any case)? A word ends
+/// A User-Agent names a token as a whole word (any case): a word ends
 /// where a letter, digit, `-` or `_` does not follow, so `GPTBot/1.2` and
 /// `(compatible; GPTBot)` name GPTBot, `NotGPTBot`, `GPTBotX` and
 /// `GPTBot-Fake` do not. Bytes of other scripts count as word bytes, so a
-/// look-alike glued to a non-ASCII letter does not match either.
-fn names(user_agent: &[u8], token: &[u8]) -> bool {
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80;
-    let n = token.len();
-    if n == 0 || user_agent.len() < n {
-        return false;
-    }
-    (0..=user_agent.len() - n).any(|i| {
-        user_agent[i..i + n].eq_ignore_ascii_case(token)
-            && (i == 0 || !word(user_agent[i - 1]))
-            && user_agent.get(i + n).is_none_or(|&b| !word(b))
-    })
+/// look-alike glued to a non-ASCII letter does not match either. Every
+/// token is made of word bytes only, so it is named when it is one whole
+/// run of word bytes: the User-Agent is cut into such runs once (this runs
+/// for every request).
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80
+}
+
+/// The runs of word bytes of `s`.
+fn words(s: &[u8]) -> impl Iterator<Item = &[u8]> {
+    s.split(|&b| !is_word(b)).filter(|w| !w.is_empty())
 }
 
 /// A search engine's crawler from that engine's own network, by the
@@ -194,7 +193,15 @@ pub fn detect(user_agent: &str, asn: i64, verified_crawler: bool) -> Option<&'st
     if user_agent.is_empty() || (verified_crawler && search_engine_at_home(user_agent, asn)) {
         return None;
     }
-    AI_CRAWLERS.iter().filter(|c| c.in_user_agent).find(|c| names(user_agent.as_bytes(), c.token.as_bytes()))
+    debug_assert!(AI_CRAWLERS.iter().all(|c| c.token.bytes().all(is_word)));
+    // the first crawler in the list that the User-Agent names
+    let mut first: Option<usize> = None;
+    for w in words(user_agent.as_bytes()) {
+        if let Some(i) = AI_CRAWLERS.iter().position(|c| c.in_user_agent && c.token.len() == w.len() && w.eq_ignore_ascii_case(c.token.as_bytes())) {
+            first = Some(first.map_or(i, |f| f.min(i)));
+        }
+    }
+    first.map(|i| &AI_CRAWLERS[i])
 }
 
 /// Is `crawler` covered by the zone's scope?
