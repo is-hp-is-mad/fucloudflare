@@ -20,6 +20,7 @@ pub mod crypto;
 pub mod db;
 pub mod domains;
 pub mod hyperdrive;
+mod isolate;
 pub mod kv;
 pub mod services;
 pub mod snippets;
@@ -69,8 +70,12 @@ struct State {
     info: ReqInfo,
     name: String,
     runtime: tokio::runtime::Handle,
-    /// Byte buffers referenced from JS by index; 0 is the request body.
+    /// Byte buffers referenced from JS by number: `body_base` plus their
+    /// index, the request body first. A kept context (crate::workers::isolate)
+    /// numbers on from its last invocation, so a body kept in a global
+    /// from an earlier request names nothing of this one.
     bodies: Vec<Bytes>,
+    body_base: usize,
     /// Bytes added to `bodies` from JS so far (see `BODY_PUT_BUDGET`).
     put_bytes: usize,
     subrequests: u32,
@@ -94,6 +99,9 @@ struct State {
     ae_points: u32,
     /// The CPU milliseconds of the invocation (crate::workers::cpu).
     cpu_ms: u64,
+    /// Whether the script's context is kept for its next invocation
+    /// (crate::workers::isolate, `warm_isolates` of the Worker limits).
+    keeps_isolate: bool,
 }
 
 impl State {
@@ -101,6 +109,7 @@ impl State {
     /// tokio runtime, whose handle the host functions block on.
     fn new(edge: Arc<Edge>, snap: Arc<Snapshot>, script: &WorkerScript, info: ReqInfo, bodies: Vec<Bytes>) -> Self {
         let cpu_ms = snap.worker_limits.cpu_ms_for(script.owner.as_deref());
+        let keeps_isolate = snap.worker_limits.keeps_isolate(script.owner.as_deref());
         // Bindings are checked when they are written (crate::api); here
         // again, so that a binding left over from before an object changed
         // hands reaches nothing of another account (crate::tenancy).
@@ -145,6 +154,7 @@ impl State {
             name: script.name.clone(),
             runtime: tokio::runtime::Handle::current(),
             bodies,
+            body_base: 0,
             put_bytes: 0,
             subrequests: 0,
             depth: 0,
@@ -156,7 +166,21 @@ impl State {
             allowed_ae: script.analytics_engine_bindings.values().filter(|_| admins).cloned().collect(),
             ae_points: 0,
             cpu_ms,
+            keeps_isolate,
         }
+    }
+}
+
+impl State {
+    /// The body JS knows as `id`.
+    fn body(&self, id: usize) -> Option<Bytes> {
+        self.bodies.get(id.checked_sub(self.body_base)?).cloned()
+    }
+
+    /// Hand a body to JS: the number it knows it by.
+    fn push_body(&mut self, body: Bytes) -> usize {
+        self.bodies.push(body);
+        self.body_base + self.bodies.len() - 1
     }
 }
 
@@ -211,7 +235,7 @@ fn host_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
         }
         let body = match (call.body, call.body_id) {
             (Some(text), _) => Bytes::from(text),
-            (None, Some(id)) => s.bodies.get(id).cloned().unwrap_or_default(),
+            (None, Some(id)) => s.body(id).unwrap_or_default(),
             (None, None) => Bytes::new(),
         };
         Ok((s.edge.clone(), s.snap.clone(), s.info.clone(), s.runtime.clone(), body, s.name.clone(), s.depth))
@@ -219,20 +243,14 @@ fn host_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
     let caller = crate::edge::Caller { script: &name, depth };
     let result = runtime.block_on(edge.subrequest_from(&snap, &info, caller, &call.method, &call.url, call.headers, body));
     let (status, headers, data) = result.map_err(throw)?;
-    let id = STATE.with_borrow_mut(|s| {
-        let bodies = &mut s.as_mut().expect("worker state").bodies;
-        bodies.push(data);
-        bodies.len() - 1
-    });
+    let id = STATE.with_borrow_mut(|s| s.as_mut().expect("worker state").push_body(data));
     let out = serde_json::json!({ "status": status, "headers": headers, "bodyId": id });
     Ok(JsString::from(out.to_string()).into())
 }
 
 fn body_of(args: &[JsValue], ctx: &mut Context) -> JsResult<Bytes> {
     let id = args.first().cloned().unwrap_or_default().to_u32(ctx)? as usize;
-    STATE
-        .with_borrow(|s| s.as_ref().and_then(|s| s.bodies.get(id).cloned()))
-        .ok_or_else(|| throw("unknown body"))
+    STATE.with_borrow(|s| s.as_ref().and_then(|s| s.body(id))).ok_or_else(|| throw("unknown body"))
 }
 
 fn host_body_text(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -276,8 +294,7 @@ fn host_body_put(_: &JsValue, args: &[JsValue], _ctx: &mut Context) -> JsResult<
             return Err(throw("too many body bytes in one invocation"));
         }
         s.put_bytes += bytes.len();
-        s.bodies.push(Bytes::from(bytes));
-        Ok(s.bodies.len() - 1)
+        Ok(s.push_body(Bytes::from(bytes)))
     })?;
     Ok(JsValue::from(id as u32))
 }
@@ -479,8 +496,8 @@ fn register_natives(ctx: &mut Context) -> Result<(), String> {
     Ok(())
 }
 
-fn env_json(script: &WorkerScript) -> String {
-    let hyperdrive = STATE.with_borrow(|s| s.as_ref().map(|s| s.hyperdrive_env.clone())).unwrap_or_default();
+/// The `env` the prelude builds the script's bindings from.
+fn env_json(script: &WorkerScript, hyperdrive: &serde_json::Map<String, serde_json::Value>) -> String {
     serde_json::json!({
         "__vars": script.vars,
         "__kv": script.kv_bindings,
@@ -610,6 +627,11 @@ enum Handler {
 }
 
 impl Handler {
+    /// Whether an invocation may run in a kept context (see [`invoke`]).
+    fn keeps_context(self) -> bool {
+        !matches!(self, Handler::Workflow)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Handler::Fetch => "fetch",
@@ -631,30 +653,20 @@ impl Handler {
     }
 }
 
-/// Run one handler of `script` and return the JSON the prelude left in
-/// `__out`; blocking, with the invocation's `State` installed.
+/// Set up a context for `script`: the host functions, the prelude, the
+/// bindings (`env`) and the script's top level. The prelude is the
+/// runtime's work: its instructions are added to the budget and the meter
+/// starts after it, so the script's top level counts against the
+/// invocation that loads it. `kept`: a context that may be kept for more
+/// invocations (crate::workers::isolate), with room in its budget for them.
 ///
-/// Every call builds its own `Context`, which is the isolation guarantee:
-/// globals, prototypes, module-level variables and pending promises of one
-/// request (one visitor) cannot reach the next, and two scripts never share
-/// anything. Reuse was checked against Boa 0.22 and left out on purpose:
-/// a parsed `Script` is tied to the realm and the string interner of the
-/// context that parsed it, and its `Gc` handles cannot leave the thread while
-/// requests land on any pooled blocking thread. Resetting only the realm in a
-/// kept context would save little (`Context::create_realm` builds the same
-/// intrinsics and global bindings a new context does, and the prelude and the
-/// script would still be compiled again for the new realm; not measured) and
-/// would keep the context's job queue,
-/// where a job left behind by a failed request could run inside the next one
-/// with that request's host state. Swapping the engine means rewriting this
-/// function and the host functions above, nothing else.
-///
-/// The invocation may spend `cpu_ms` of CPU (crate::workers::cpu), the
-/// prelude not counted; the clock is read between the instructions of the top-level code and before
-/// every promise job, and an instruction budget stops what runs in between.
-fn invoke(script: &WorkerScript, handler: Handler, input: String, cpu_ms: u64) -> Result<String, String> {
-    // What the prelude costs is the runtime's, not the script's: its
-    // instructions are added to the budget and the clock starts after it.
+/// Every context is its own: globals, prototypes, module-level variables
+/// and pending promises of one script never reach another. A parsed
+/// `Script` is tied to the realm of the context that parsed it and its `Gc`
+/// handles to the thread, so what is kept is the whole context, on its
+/// thread. Swapping the engine means rewriting this, [`invoke`] and the host
+/// functions above, nothing else.
+fn load(script: &WorkerScript, env: String, cpu_ms: u64, kept: bool) -> Result<isolate::Isolate, String> {
     static SETUP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         cpu::cost_of(|ctx, meter| {
             register_natives(ctx)?;
@@ -662,32 +674,83 @@ fn invoke(script: &WorkerScript, handler: Handler, input: String, cpu_ms: u64) -
         })
     });
     let meter = cpu::Meter::start(cpu_ms);
-    let mut ctx = cpu::context(cpu_ms, *SETUP, &meter)?;
+    let mut ctx = if kept { cpu::kept_context(cpu_ms, *SETUP, &meter)? } else { cpu::context(cpu_ms, *SETUP, &meter)? };
     ctx.runtime_limits_mut().set_loop_iteration_limit(LOOP_LIMIT);
     ctx.runtime_limits_mut().set_recursion_limit(400);
-    let fail = |e: JsError, ctx: &mut Context| if cpu::is_exceeded(&e) { cpu::EXCEEDED.to_string() } else { describe(e, ctx) };
 
     register_natives(&mut ctx)?;
     cpu::evaluate(&mut ctx, PRELUDE, &meter).map_err(|e| format!("prelude: {}", fail(e, &mut ctx)))?;
-    meter.restart();
+    meter.restart(&ctx);
 
-    let env = env_json(script);
-    for (name, value) in [(js_string!("__input"), input), (js_string!("__env"), env)] {
+    for (name, value) in [(js_string!("__input"), String::new()), (js_string!("__env"), env)] {
         ctx.register_global_property(name, JsString::from(value), Attribute::all()).map_err(|e| e.to_string())?;
     }
-
     let code = transform(&script.script);
     cpu::evaluate(&mut ctx, &code, &meter).map_err(|e| fail(e, &mut ctx))?;
-    cpu::evaluate(&mut ctx, handler.call(), &meter).map_err(|e| fail(e, &mut ctx))?;
-    ctx.run_jobs().map_err(|e| fail(e, &mut ctx))?;
-    if cpu::ran_out(&ctx) {
-        return Err(cpu::EXCEEDED.to_string());
+    Ok(isolate::Isolate { ctx, meter, next_body: 0 })
+}
+
+/// The error an invocation ends with: the CPU limit's own message when that
+/// is what stopped it.
+fn fail(e: JsError, ctx: &mut Context) -> String {
+    if cpu::is_exceeded(&e) {
+        cpu::EXCEEDED.to_string()
+    } else {
+        describe(e, ctx)
+    }
+}
+
+/// Run one handler of `script` and return the JSON the prelude left in
+/// `__out`; blocking, with the invocation's `State` installed.
+///
+/// The context is the one this thread keeps for the script, when it keeps
+/// one, else a new one (see [`load`]); after an invocation that ended well
+/// it is kept for the next (crate::workers::isolate, which says what that
+/// means for what a script sees). Workflows get a new context every time:
+/// an execution leaves promises pending on purpose.
+///
+/// The invocation may spend `cpu_ms` of CPU (crate::workers::cpu), the
+/// prelude not counted; the clock is read between the instructions of the
+/// top-level code and before every promise job, and an instruction budget
+/// stops what runs in between.
+fn invoke(script: &WorkerScript, handler: Handler, input: String, env: String, cpu_ms: u64, key: Option<&isolate::Key>) -> Result<String, String> {
+    let warm = key.and_then(isolate::take);
+    let mut iso = match warm {
+        Some(iso) => {
+            iso.meter.restart(&iso.ctx);
+            iso
+        }
+        None => load(script, env, cpu_ms, key.is_some())?,
+    };
+    let base = iso.next_body;
+    STATE.with_borrow_mut(|s| s.as_mut().map(|s| s.body_base = base));
+    let ctx = &mut iso.ctx;
+    let global = ctx.global_object();
+    for (name, value) in [
+        (js_string!("__input"), JsValue::from(JsString::from(input))),
+        (js_string!("__bodyBase"), JsValue::from(base as f64)),
+        (js_string!("__out"), JsValue::undefined()),
+        (js_string!("__err"), JsValue::undefined()),
+    ] {
+        global.set(name, value, true, ctx).map_err(|e| e.to_string())?;
     }
 
-    if let Some(err) = global_string(&mut ctx, js_string!("__err")) {
+    cpu::evaluate(ctx, handler.call(), &iso.meter).map_err(|e| fail(e, ctx))?;
+    ctx.run_jobs().map_err(|e| fail(e, ctx))?;
+    if cpu::ran_out(ctx) || iso.meter.over_instructions(ctx) {
+        return Err(cpu::EXCEEDED.to_string());
+    }
+    if let Some(err) = global_string(ctx, js_string!("__err")) {
         return Err(err);
     }
-    global_string(&mut ctx, js_string!("__out")).ok_or_else(|| format!("the {} handler never settled", handler.name()))
+    let out = global_string(ctx, js_string!("__out")).ok_or_else(|| format!("the {} handler never settled", handler.name()))?;
+    if let Some(key) = key.filter(|_| cpu::reusable(&iso.ctx, cpu_ms)) {
+        // what this invocation's bodies took of the numbers (crate::workers::isolate)
+        let taken = STATE.with_borrow(|s| s.as_ref().map_or(0, |s| s.bodies.len()));
+        iso.next_body = base + taken.max(1);
+        isolate::keep(key.clone(), iso);
+    }
+    Ok(out)
 }
 
 /// Why an invocation produced no result.
@@ -741,14 +804,21 @@ async fn run_handler<T: Send + 'static>(
         .map_err(|_| RunError::Busy)?
         .map_err(|_| RunError::Closed)?;
     let cpu_ms = state.cpu_ms;
-    let task = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        let _state = InstalledState::install(state);
-        finish(invoke(&script, handler, input, cpu_ms)?)
-    });
-    match tokio::time::timeout(WALL_LIMIT, task).await {
+    let env = env_json(&script, &state.hyperdrive_env);
+    let key = (state.keeps_isolate && handler.keeps_context() && isolate::cap() > 0).then(|| isolate::Key::new(&script.name, script.owner.as_deref(), cpu_ms, &env, &script.script));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let thread_key = key.clone();
+    isolate::run(
+        thread_key.as_ref(),
+        Box::new(move || {
+            let _slot = slot;
+            let _state = InstalledState::install(state);
+            let _ = tx.send(invoke(&script, handler, input, env, cpu_ms, key.as_ref()).and_then(finish));
+        }),
+    );
+    match tokio::time::timeout(WALL_LIMIT, rx).await {
         Err(_) => Err(RunError::TimedOut),
-        Ok(Err(join)) => Err(RunError::Crashed(join.to_string())),
+        Ok(Err(_)) => Err(RunError::Crashed("the worker thread panicked".into())),
         Ok(Ok(res)) => res.map_err(RunError::Failed),
     }
 }
@@ -760,7 +830,7 @@ fn finish_fetch(out: String) -> Result<(Output, Bytes), String> {
     let out: Output = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let body = match (&out.body, out.body_id) {
         (Some(text), _) => Bytes::from(text.clone()),
-        (None, Some(id)) => STATE.with_borrow(|s| s.as_ref().and_then(|s| s.bodies.get(id).cloned())).unwrap_or_default(),
+        (None, Some(id)) => STATE.with_borrow(|s| s.as_ref().and_then(|s| s.body(id))).unwrap_or_default(),
         (None, None) => Bytes::new(),
     };
     Ok((out, body))
@@ -1633,9 +1703,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Worker limits with `warm_isolates` at `mode`.
+    fn warm_isolates(rt: &tokio::runtime::Runtime, store: &Arc<crate::store::Store>, mode: u64) {
+        rt.block_on(store.set_worker_limits_async(move |l| l.changed(&serde_json::json!({ "warm_isolates": mode })).map_err(crate::store::StoreError::Invalid))).unwrap();
+    }
+
     #[test]
     fn nothing_one_request_leaves_behind_reaches_the_next_request_to_the_same_script() {
         let (dir, store, edge) = test_edge("w-iso1");
+        warm_isolates(&one_thread_runtime(), &store, 0);
         let script = script_named(
             "iso-state",
             r#"
@@ -1695,8 +1771,80 @@ mod tests {
         assert_eq!(status, 200);
         assert!(!String::from_utf8_lossy(&third).contains("secret"), "{third:?}");
         clean(&serde_json::from_slice(&third).unwrap(), "visitor-c");
-        let parked = rt.block_on(rt.spawn_blocking(|| STATE.with_borrow(|s| s.is_some()))).unwrap();
-        assert!(!parked, "the worker thread keeps no state once an invocation is over");
+        let (tx, rx) = std::sync::mpsc::channel();
+        isolate::run(None, Box::new(move || tx.send(STATE.with_borrow(|s| s.is_some())).unwrap()));
+        assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap(), "the worker thread keeps no state once an invocation is over");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_kept_context_keeps_the_scripts_state_but_no_earlier_body_and_nothing_after_a_failure() {
+        let (dir, store, edge) = test_edge("w-warm1");
+        let script = script_named(
+            "warm-state",
+            r#"
+            let calls = 0;
+            let kept = null;
+            let lastEnv = null;
+            export default {
+                async fetch(request, env) {
+                    calls++;
+                    let stale = "none";
+                    if (kept) {
+                        try { await kept.text(); stale = "read"; } catch (e) { stale = "gone"; }
+                    }
+                    const text = await request.text();
+                    kept = new Response(new TextEncoder().encode(text));
+                    const sameEnv = lastEnv === env;
+                    lastEnv = env;
+                    if (new URL(request.url).pathname === "/throw") {
+                        globalThis.poisoned = true;
+                        throw new Error("after poisoning");
+                    }
+                    return Response.json({ calls, stale, sameEnv, poisoned: !!globalThis.poisoned, own: text });
+                }
+            }
+            "#,
+        );
+        let rt = one_thread_runtime();
+        // Other tests run Workers on the same threads at the same time, so a request may land
+        // on a thread that does not keep this script warm: what must hold holds for every
+        // request, and being kept shows within a few.
+        let get = |s: &Arc<WorkerScript>, path: &str, body: &str| {
+            let (status, _, out) = post(&rt, &edge, &store, s, path, body.as_bytes());
+            assert_eq!(status, 200, "{out:?}");
+            let v = serde_json::from_slice::<serde_json::Value>(&out).unwrap();
+            assert_eq!(v["own"], body, "every request reads its own body: {v}");
+            assert_ne!(v["stale"], "read", "a body an earlier request made is gone: {v}");
+            assert_eq!(v["poisoned"], false, "a request that failed left nothing behind: {v}");
+            v
+        };
+        let kept = |s: &Arc<WorkerScript>| (0..20).any(|i| get(s, "/", &format!("visitor-{i}"))["calls"].as_u64() > Some(1));
+        let fresh = |s: &Arc<WorkerScript>| (0..4).all(|i| get(s, "/", &format!("visitor-{i}"))["calls"] == 1);
+
+        let first = get(&script, "/a", "visitor-a");
+        assert_eq!(first["stale"], "none");
+        // the administrators' scripts are kept warm by default: the module state lives on,
+        // the same env, but not a body an earlier request made
+        assert!(kept(&script));
+        let again = (0..20).map(|_| get(&script, "/b", "b")).find(|v| v["calls"].as_u64() > Some(1)).unwrap();
+        assert_eq!((again["sameEnv"].as_bool(), again["stale"].as_str()), (Some(true), Some("gone")), "{again}");
+        // a request that fails drops the context and what it did to it
+        assert_eq!(post(&rt, &edge, &store, &script, "/throw", b"visitor-c").0, 500);
+        for i in 0..8 {
+            get(&script, "/d", &format!("d{i}"));
+        }
+
+        // a user's script is not kept unless every account's are
+        let mut theirs = (*script).clone();
+        theirs.owner = Some("u-1".into());
+        let theirs = Arc::new(theirs);
+        assert!(fresh(&theirs));
+        warm_isolates(&rt, &store, 2);
+        assert!(kept(&theirs));
+        // and none is when none are
+        warm_isolates(&rt, &store, 0);
+        assert!(fresh(&script));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1890,5 +2038,166 @@ mod tests {
         assert!(check_syntax("import { DurableObject } from \"cloudflare:workers\";\nexport default {};").is_err());
         assert!(check_syntax("import { WorkflowEntrypoint } from \"cloudflare:sockets\";\nexport default {};").is_err());
         assert!(check_syntax("export { a b };").is_err());
+    }
+}
+
+/// What one invocation of a large Worker costs, step by step, and end to end
+/// for the auth and mail Workers in this repository. Not run by default:
+///
+/// ```text
+/// cargo test --release perf_worker -- --ignored --nocapture --test-threads=1
+/// ```
+#[cfg(test)]
+mod perf {
+    use super::*;
+    use std::time::Instant;
+
+    fn median(mut v: Vec<Duration>) -> Duration {
+        v.sort();
+        v[v.len() / 2]
+    }
+
+    fn script(name: &str, src: &str, kv: &str, d1: &str) -> WorkerScript {
+        WorkerScript {
+            secret_vars: None,
+            owner: None,
+            name: name.into(),
+            script: src.into(),
+            vars: std::collections::BTreeMap::from([("ISSUER".into(), "https://auth.example".into())]),
+            kv_bindings: std::collections::BTreeMap::from([("AUTH_KV".into(), kv.into()), ("MAIL_KV".into(), kv.into())]),
+            d1_bindings: std::collections::BTreeMap::from([("AUTH_DB".into(), d1.into()), ("MAIL_DB".into(), d1.into())]),
+            hyperdrive_bindings: Default::default(),
+            analytics_engine_bindings: Default::default(),
+            crons: Vec::new(),
+            workflow_bindings: Default::default(),
+            created_on: String::new(),
+            modified_on: String::new(),
+            sync: Default::default(),
+        }
+    }
+
+    /// The steps of [`invoke`] one by one, for a script of `src`.
+    fn steps(src: &str) -> Vec<(&'static str, Duration)> {
+        let mut out = Vec::new();
+        let mut t = Instant::now();
+        let mut lap = |name, out: &mut Vec<(&'static str, Duration)>| {
+            out.push((name, t.elapsed()));
+            t = Instant::now();
+        };
+        let meter = cpu::Meter::start(1_000_000);
+        let mut ctx = cpu::context(1_000_000, 0, &meter).unwrap();
+        lap("context", &mut out);
+        register_natives(&mut ctx).unwrap();
+        lap("natives", &mut out);
+        let prelude = Script::parse(Source::from_bytes(PRELUDE), None, &mut ctx).unwrap();
+        lap("prelude parse+compile", &mut out);
+        prelude.evaluate(&mut ctx).unwrap();
+        lap("prelude run", &mut out);
+        let code = transform(src);
+        lap("transform", &mut out);
+        let parsed = Script::parse(Source::from_bytes(&code), None, &mut ctx).unwrap();
+        lap("script parse+compile", &mut out);
+        let _ = parsed.evaluate(&mut ctx);
+        lap("script top level", &mut out);
+        out
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_worker_steps() {
+        for (name, src) in [("auth", include_str!("../../workers/auth/worker.js")), ("mail", include_str!("../../workers/mail/worker.js"))] {
+            let _ = steps(src);
+            let mut rows: Vec<(&str, Vec<Duration>)> = Vec::new();
+            for _ in 0..9 {
+                for (i, (step, took)) in steps(src).into_iter().enumerate() {
+                    if rows.len() <= i {
+                        rows.push((step, Vec::new()));
+                    }
+                    rows[i].1.push(took);
+                }
+            }
+            println!("\n== {name} Worker ({} KB), one invocation step by step (median of 9) ==", src.len() / 1024);
+            let mut total = Duration::ZERO;
+            for (step, took) in rows {
+                let m = median(took);
+                total += m;
+                println!("{step:<24} {m:>9.2?}");
+            }
+            println!("{:<24} {total:>9.2?}", "total before the handler");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_worker_requests() {
+        let dir = std::env::temp_dir().join(format!("fucf-perf-w-{}", uuid::Uuid::new_v4().simple()));
+        let store = Arc::new(crate::store::Store::open(&dir.join("s.json"), vec![]).unwrap());
+        let kv_store = kv::KvStore::open(dir.join("kv"), store.clock(), "au".into()).unwrap();
+        let d1_store = db::D1Store::open(dir.join("d1"), store.clock(), "au".into()).unwrap();
+        let ns = kv_store.create_namespace("ns").unwrap();
+        let d1 = d1_store.create_database("db").unwrap();
+        let edge = Edge::new(store.clone(), Arc::new(crate::edge::cache::Cache::new(1 << 20)), Arc::new(crate::edge::waf::Waf::new()), vec![]).unwrap();
+        let _ = edge.kv.set(kv_store);
+        let _ = edge.d1.set(d1_store);
+        let edge = Arc::new(edge);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let auth = Arc::new(script("auth", include_str!("../../workers/auth/worker.js"), &ns.id, &d1.id));
+        let mail = Arc::new(script("mail", include_str!("../../workers/mail/worker.js"), &ns.id, &d1.id));
+        for mode in [0u64, 1] {
+        rt.block_on(store.set_worker_limits_async(move |l| l.changed(&serde_json::json!({ "warm_isolates": mode })).map_err(crate::store::StoreError::Invalid))).unwrap();
+        println!("\n== Worker requests end to end, wall and CPU time (median of 9), warm_isolates {mode} ==");
+        for (w, path) in [(&auth, "/healthz"), (&auth, "/.well-known/openid-configuration"), (&auth, "/login"), (&auth, "/.well-known/jwks.json"), (&mail, "/"), (&mail, "/nope")] {
+            let info = ReqInfo { method: "GET".into(), host: "auth.example".into(), path: path.into(), ssl: true, ..Default::default() };
+            let once = || {
+                let started = Instant::now();
+                let cpu = process_cpu();
+                let resp = rt.block_on(run(edge.clone(), store.snapshot(), w.clone(), info.clone(), Bytes::new()));
+                (started.elapsed(), process_cpu() - cpu, resp.map(|r| r.status().as_u16()).unwrap_or(0))
+            };
+            let (_, _, status) = once();
+            let mut walls = Vec::new();
+            let mut cpus = Vec::new();
+            for _ in 0..9 {
+                let (wall, cpu, _) = once();
+                walls.push(wall);
+                cpus.push(cpu);
+            }
+            println!("{:<6} {path:<36} {status}  wall {:>9.2?}  cpu {:>9.2?}", w.name, median(walls), median(cpus));
+        }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_worker_memory() {
+        let rss = || {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            statm.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 4096
+        };
+        for (name, src) in [("auth", include_str!("../../workers/auth/worker.js")), ("mail", include_str!("../../workers/mail/worker.js"))] {
+            let before = rss();
+            let mut held = Vec::new();
+            for _ in 0..8 {
+                let meter = cpu::Meter::start(1_000_000);
+                let mut ctx = cpu::context(1_000_000, 0, &meter).unwrap();
+                register_natives(&mut ctx).unwrap();
+                cpu::evaluate(&mut ctx, PRELUDE, &meter).unwrap();
+                let _ = cpu::evaluate(&mut ctx, &transform(src), &meter);
+                ctx.run_jobs().unwrap();
+                held.push(ctx);
+            }
+            boa_engine::gc::force_collect();
+            let after = rss();
+            drop(held);
+            println!("{name}: a context with the script loaded holds about {:.1} MB", (after - before) as f64 / 8.0 / 1e6);
+        }
+    }
+
+    fn process_cpu() -> Duration {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime writes one timespec to a live local.
+        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
     }
 }

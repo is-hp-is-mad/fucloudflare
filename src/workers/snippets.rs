@@ -404,7 +404,7 @@ fn run_one(source: &str, phase: Phase, input: &Value, cpu_ms: u64) -> Result<Opt
     ctx.runtime_limits_mut().set_recursion_limit(RECURSION_LIMIT);
     ctx.runtime_limits_mut().set_stack_size_limit(STACK_LIMIT);
     eval_until(&mut ctx, PRELUDE, &meter).map_err(|e| format!("prelude: {e}"))?;
-    meter.restart();
+    meter.restart(&ctx);
     ctx.register_global_property(js_string!("__input"), JsString::from(input.to_string()), Attribute::all()).map_err(|e| e.to_string())?;
     eval_until(&mut ctx, &transform(source), &meter)?;
     eval_until(&mut ctx, "__snippetRun()", &meter)?;

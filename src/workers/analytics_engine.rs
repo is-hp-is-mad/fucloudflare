@@ -635,8 +635,13 @@ impl AnalyticsEngine {
                     _ = tick.tick() => {}
                     _ = self.wake.notified() => {}
                 }
-                let engine = self.clone();
                 let clean = last_cleanup.is_none_or(|t| t.elapsed() >= CLEANUP_EVERY);
+                // Nothing to write and no cleanup due: skip the hop to a
+                // blocking thread, which idle nodes paid every second.
+                if !clean && self.queued() == 0 {
+                    continue;
+                }
+                let engine = self.clone();
                 if clean {
                     last_cleanup = Some(Instant::now());
                 }

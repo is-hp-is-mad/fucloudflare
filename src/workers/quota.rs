@@ -76,6 +76,12 @@ pub struct WorkerLimits {
     pub d1_databases: u64,
     /// Bytes of one D1 database (its file).
     pub d1_bytes: u64,
+    /// Which Workers keep their context from one invocation to the next
+    /// (crate::workers::isolate): 0 none, each invocation sets up a new one
+    /// and sees nothing an earlier one left; 1 the administrators'
+    /// (Cloudflare's way: module-level state lives on, and an invocation
+    /// costs a fraction of the CPU); 2 every account's.
+    pub warm_isolates: u64,
     /// What every limit of a user's account is multiplied by (`cpu_ms` and
     /// the quotas; not `admin_cpu_ms` or `snippet_cpu_ms`).
     pub multiplier: f64,
@@ -110,6 +116,7 @@ impl Default for WorkerLimits {
             // 1,000,000 D1 databases of 10 GB each
             d1_databases: 500_000,
             d1_bytes: 5 << 30,
+            warm_isolates: 1,
             multiplier: 1.0,
             modified_on: String::new(),
             sync: SyncMeta::default(),
@@ -134,7 +141,7 @@ const SCALED: [&str; 12] = [
 ];
 
 /// Every setting by name, for the API's view and its partial changes.
-const FIELDS: [&str; 15] = [
+const FIELDS: [&str; 16] = [
     "cpu_ms",
     "admin_cpu_ms",
     "snippet_cpu_ms",
@@ -149,6 +156,7 @@ const FIELDS: [&str; 15] = [
     "kv_bytes",
     "d1_databases",
     "d1_bytes",
+    "warm_isolates",
     "multiplier",
 ];
 
@@ -173,6 +181,16 @@ impl WorkerLimits {
             d1_bytes: scale(self.d1_bytes),
             multiplier: 1.0,
             ..self.clone()
+        }
+    }
+
+    /// Whether a script with this owner keeps its context between
+    /// invocations (see `warm_isolates`).
+    pub fn keeps_isolate(&self, owner: Option<&str>) -> bool {
+        match self.warm_isolates {
+            0 => false,
+            1 => owner.is_none(),
+            _ => true,
         }
     }
 
@@ -205,6 +223,9 @@ impl WorkerLimits {
             v[k] = json!(n);
         }
         let out: WorkerLimits = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        if out.warm_isolates > 2 {
+            return Err("'warm_isolates' must be 0 (none), 1 (the administrators' Workers) or 2 (every account's)".into());
+        }
         for (k, ms) in [("cpu_ms", out.cpu_ms), ("admin_cpu_ms", out.admin_cpu_ms), ("snippet_cpu_ms", out.snippet_cpu_ms)] {
             if !(1..=MAX_CPU_MS).contains(&ms) {
                 return Err(format!("'{k}' must be 1 to {MAX_CPU_MS} milliseconds"));
@@ -399,6 +420,20 @@ pub fn check_domains(d: &Data, owner: &str, service: &str, hostnames: &[String],
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_isolates_name_whose_workers_keep_their_context() {
+        let l = WorkerLimits::default();
+        assert!(l.keeps_isolate(None) && !l.keeps_isolate(Some("u")), "the administrators' by default");
+        let none = l.changed(&json!({ "warm_isolates": 0 })).unwrap();
+        assert!(!none.keeps_isolate(None) && !none.keeps_isolate(Some("u")));
+        let all = l.changed(&json!({ "warm_isolates": 2 })).unwrap();
+        assert!(all.keeps_isolate(None) && all.keeps_isolate(Some("u")));
+        assert!(l.changed(&json!({ "warm_isolates": 3 })).is_err());
+        // a setting kept from before there was one reads as the default
+        let old: WorkerLimits = serde_json::from_value(json!({ "cpu_ms": 100 })).unwrap();
+        assert_eq!(old.warm_isolates, 1);
+    }
 
     #[test]
     fn a_quota_is_read_back_from_its_message() {

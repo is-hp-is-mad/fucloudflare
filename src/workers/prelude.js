@@ -835,7 +835,18 @@
       },
     };
   }
+  // A kept context (crate::workers::isolate) hands every invocation the same
+  // `env`, as Cloudflare does: a script may key a cache on its bindings.
+  let builtEnv = null;
+  let builtEnvJson = null;
   function buildEnv(envJson) {
+    if (builtEnv === null || builtEnvJson !== envJson) {
+      builtEnv = makeEnv(envJson);
+      builtEnvJson = envJson;
+    }
+    return builtEnv;
+  }
+  function makeEnv(envJson) {
     const raw = JSON.parse(envJson);
     // Backward compatibility: if __env is a plain { KEY: "val" } object without __vars, return it directly.
     if (!raw || typeof raw !== "object" || (!raw.__vars && !raw.__kv && !raw.__d1 && !raw.__hd && !raw.__wf && !raw.__ae)) return raw;
@@ -862,7 +873,7 @@
   globalThis.__run = function (reqJson, envJson) {
     const r = JSON.parse(reqJson);
     const request = new Request(r.url, { method: r.method, headers: r.headers });
-    if (r.hasBody) request._bodyId = 0;
+    if (r.hasBody) request._bodyId = globalThis.__bodyBase || 0;
     request.cf = r.cf;
     const env = buildEnv(envJson);
     const waits = [];
@@ -898,7 +909,8 @@
     const ctx = { waitUntil(x) { waits.push(Promise.resolve(x)); }, passThroughOnException() {} };
     const forwards = [];
     let rejectReason = null;
-    const rawHolder = { _text: null, _bodyId: 0 };
+    const rawId = globalThis.__bodyBase || 0;
+    const rawHolder = { _text: null, _bodyId: rawId };
     const message = {
       from: m.from,
       to: m.to,
@@ -906,7 +918,7 @@
       rawSize: m.rawSize,
       raw: {
         __bodyOf: rawHolder,
-        text() { return Promise.resolve(__bodyText(0)); },
+        text() { return Promise.resolve(__bodyText(rawId)); },
       },
       forward(rcptTo) {
         forwards.push(String(rcptTo));

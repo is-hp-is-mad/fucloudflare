@@ -94,18 +94,32 @@ fn thread_cpu() -> Duration {
 pub struct Meter {
     start: Rc<Cell<Duration>>,
     limit: Duration,
+    /// The context's instructions left at the last [`Meter::restart`], and
+    /// how many of them one invocation may spend: a context kept for the
+    /// next invocation (crate::workers::isolate) has more than one
+    /// invocation's budget left in the engine, so the meter counts each
+    /// invocation's share itself, where it looks at the clock.
+    instr_start: Rc<Cell<Option<usize>>>,
+    instr_limit: usize,
 }
 
 impl Meter {
     /// Start counting `ms` of CPU on the current thread.
     pub fn start(ms: u64) -> Meter {
-        Meter { start: Rc::new(Cell::new(thread_cpu())), limit: Duration::from_millis(ms.max(1)) }
+        Meter {
+            start: Rc::new(Cell::new(thread_cpu())),
+            limit: Duration::from_millis(ms.max(1)),
+            instr_start: Rc::new(Cell::new(None)),
+            instr_limit: instructions(ms),
+        }
     }
 
     /// Count from now on: the prelude a context is set up with is the
-    /// runtime's work, not the script's, and does not count.
-    pub fn restart(&self) {
+    /// runtime's work, not the script's, and does not count; nor does what
+    /// an earlier invocation in the same context spent.
+    pub fn restart(&self, ctx: &Context) {
         self.start.set(thread_cpu());
+        self.instr_start.set(Some(ctx.instructions_remaining()));
     }
 
     /// Whether the limit is spent.
@@ -113,9 +127,23 @@ impl Meter {
         thread_cpu().saturating_sub(self.start.get()) > self.limit
     }
 
+    /// Whether the instructions spent since the last restart are more than
+    /// one invocation's budget.
+    pub fn over_instructions(&self, ctx: &Context) -> bool {
+        self.instr_start.get().is_some_and(|at| at.saturating_sub(ctx.instructions_remaining()) > self.instr_limit)
+    }
+
     /// The error that ends the invocation once the limit is spent: the
     /// engine's own, which no `try` catches.
-    fn check(&self) -> JsResult<()> {
+    fn check(&self, ctx: &Context) -> JsResult<()> {
+        if self.over_instructions(ctx) {
+            return Err(EngineError::NoInstructionsRemain.into());
+        }
+        self.check_clock()
+    }
+
+    /// [`Meter::check`] on the clock alone.
+    fn check_clock(&self) -> JsResult<()> {
         if self.over() {
             return Err(EngineError::NoInstructionsRemain.into());
         }
@@ -150,7 +178,7 @@ impl JobExecutor for MeteredJobs {
             Job::PromiseJob(job) => {
                 let meter = self.meter.clone();
                 Job::PromiseJob(PromiseJob::new(move |ctx| {
-                    meter.check()?;
+                    meter.check(ctx)?;
                     job.call(ctx)
                 }))
             }
@@ -171,6 +199,22 @@ impl JobExecutor for MeteredJobs {
 /// budget of nothing and fails on its first instruction.
 pub fn context(ms: u64, setup: usize, meter: &Meter) -> Result<Context, String> {
     build(instructions(ms).saturating_add(setup), meter)
+}
+
+/// [`context`] for one that is kept for more invocations of the same
+/// script (crate::workers::isolate): twice the instructions of one, so
+/// that the next invocation still has a whole budget of its own left
+/// ([`reusable`]). The meter holds each invocation to its own share where
+/// it looks at the clock; only code that runs past every look (one long
+/// stretch inside a single promise job) may spend up to the second share
+/// before the engine stops it, and the context is not kept after that.
+pub fn kept_context(ms: u64, setup: usize, meter: &Meter) -> Result<Context, String> {
+    build(instructions(ms).saturating_mul(2).saturating_add(setup), meter)
+}
+
+/// Whether a kept context still has one invocation's whole budget left.
+pub fn reusable(ctx: &Context, ms: u64) -> bool {
+    ctx.instructions_remaining() >= instructions(ms)
 }
 
 fn build(budget: usize, meter: &Meter) -> Result<Context, String> {
@@ -206,7 +250,9 @@ pub fn evaluate(ctx: &mut Context, code: &str, meter: &Meter) -> JsResult<()> {
     loop {
         match run.as_mut().poll(&mut cx) {
             Poll::Ready(result) => return result.map(|_| ()),
-            Poll::Pending => meter.check()?,
+            // (the clock alone: the run holds the context; the instructions are
+            // counted where it is handed back, before every promise job)
+            Poll::Pending => meter.check_clock()?,
         }
     }
 }
@@ -236,8 +282,27 @@ mod tests {
         while !meter.over() {
             assert!(started.elapsed() < Duration::from_secs(10), "the meter never ran out");
         }
-        shared.restart();
+        let ctx = context(5, 0, &meter).unwrap();
+        shared.restart(&ctx);
         assert!(!meter.over(), "a clone restarts the meter it was cloned from");
+    }
+
+    #[test]
+    fn each_invocation_of_a_kept_context_has_its_own_budget() {
+        let meter = Meter::start(20);
+        let mut ctx = kept_context(20, 0, &meter).unwrap();
+        assert_eq!(ctx.instructions_remaining(), 2 * instructions(20));
+        meter.restart(&ctx);
+        evaluate(&mut ctx, "let n = 0; for (let i = 0; i < 100; i++) n += i;", &meter).unwrap();
+        assert!(!meter.over_instructions(&ctx));
+        assert!(reusable(&ctx, 20), "a short run leaves a whole budget");
+        // promise jobs past one share are stopped where the meter looks, though the engine has more
+        meter.restart(&ctx);
+        evaluate(&mut ctx, "function step() { return Promise.resolve().then(step); } step();", &meter).unwrap();
+        let e = ctx.run_jobs().unwrap_err();
+        assert!(is_exceeded(&e));
+        assert!(ctx.instructions_remaining() > 0, "stopped by the meter, not the engine");
+        assert!(meter.over_instructions(&ctx) || meter.over());
     }
 
     #[test]
