@@ -223,8 +223,34 @@ fn session_cookie(token: &str, max_age: u64) -> String {
 }
 
 fn refused(what: &str) -> Response<Body> {
-    page(400, "Sign-in failed · 登录失败", &format!("<p>{}</p><p><small>Go back to the page you wanted and try again. · 请返回原页面重试。</small></p>", esc(what)))
+    page(400, "Sign-in failed · 登录失败", &format!("<p>{}</p><p><small>Go back to the page you wanted and try again. · 请返回原页面重试。</small></p>", both(what)))
 }
+
+/// The page's words in both languages, escaped: the English, then its Chinese where there is one.
+fn both(en: &str) -> String {
+    let zh = match en {
+        "This sign-in link is not valid." => "这个登录链接无效。",
+        "This sign-in link has expired." => "这个登录链接已过期。",
+        "This sign-in link is for a site that no longer asks for one." | "This sign-in is for a site that no longer asks for one." => "这个站点已经不需要登录了。",
+        "This sign-in did not start here, or it was changed on the way." => "这次登录不是从这里发起的，或者途中被改动过。",
+        "This sign-in was started in another browser, or it took too long." => "这次登录是在另一个浏览器里发起的，或者耗时太久。",
+        "This sign-in took too long." => "这次登录耗时太久。",
+        "The identity provider sent no code." => "身份提供方没有返回授权码。",
+        "This sign-in is not valid." => "这次登录无效。",
+        "This sign-in is for another site." => "这次登录属于另一个站点。",
+        "This sign-in has expired." => "这次登录已过期。",
+        "This sign-in names a page on another site." => "这次登录指向了另一个站点的页面。",
+        "This sign-in was used already." => "这次登录已经用过了。",
+        "this address is covered by two Access applications" => "这个地址同时属于两个 Access 应用。",
+        "nobody may open this address" => "任何人都不能打开这个地址。",
+        "this address is not open" => "这个地址不对外开放。",
+        _ => return esc(en),
+    };
+    format!("{} · {}", esc(en), esc(zh))
+}
+
+/// For what is temporary.
+const TRY_LATER: &str = "<p>Try again in a minute. · 请稍后重试。</p>";
 
 /// Is this a page load (an answer it can follow to a sign-in page), not an
 /// API call, a form post or a WebSocket?
@@ -331,7 +357,7 @@ pub async fn gate(edge: &Edge, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate {
     };
     let ret = if local_path(&ret) { ret } else { "/".to_string() };
     let start = Start { app: app.meta.id.clone(), host: asked.host.to_string(), ret, exp: now + FLOW_SECS };
-    let Some(sealed) = ring.seal(START, &start) else { return Gate::Stop(page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>")) };
+    let Some(sealed) = ring.seal(START, &start) else { return Gate::Stop(page(503, "Sign-in unavailable · 无法登录", TRY_LATER)) };
     Gate::Stop(redirect(&format!("https://{}/cdn-cgi/access/login?request={}", settings.team_host, enc(&sealed))))
 }
 
@@ -356,7 +382,7 @@ pub fn signs(endpoint: &str) -> bool {
 /// 403: nobody passes here.
 fn denied(asked: &Asked<'_>, why: &str) -> Response<Body> {
     if is_navigation(asked.method, asked.headers) {
-        page(403, "Access denied · 拒绝访问", &format!("<p>{}</p>", esc(why)))
+        page(403, "Access denied · 拒绝访问", &format!("<p>{}</p>", both(why)))
     } else {
         json_answer(403, &json!({ "success": false, "error": "access_denied", "message": why }))
     }
@@ -455,7 +481,7 @@ pub async fn serve(edge: Arc<Edge>, endpoint: String, req: Request<Body>, host: 
 fn on_team_host(snap: &Snapshot, host: &str) -> Result<keys::Effective, Response<Body>> {
     match &snap.access_settings {
         Some(s) if s.team_host == host => Ok(s.clone()),
-        Some(_) => Err(page(404, "Not found", "<p>Sign-ins run on the team host. · 登录在团队域名上进行。</p>")),
+        Some(_) => Err(page(404, "Not found · 未找到", "<p>Sign-ins run on the team host. · 登录在团队域名上进行。</p>")),
         None => Err(page(503, "Sign-in unavailable · 无法登录", "<p>Sign-in is not set up. · 登录尚未配置。</p>")),
     }
 }
@@ -473,7 +499,7 @@ async fn login(edge: &Edge, host: &str, query: &str) -> Response<Body> {
         Ok(s) => s,
         Err(r) => return r,
     };
-    let Some(ring) = keyring(edge).await else { return page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>") };
+    let Some(ring) = keyring(edge).await else { return page(503, "Sign-in unavailable · 无法登录", TRY_LATER) };
     let now = unix_now();
     let Some(start) = param(query, "request").and_then(|r| ring.open::<Start>(START, &r, now)) else {
         return refused("This sign-in link is not valid.");
@@ -492,13 +518,13 @@ async fn login(edge: &Edge, host: &str, query: &str) -> Response<Body> {
         }
     };
     let (Some(s), Some(v), Some(n)) = (keys::random(18), keys::random(32), keys::random(18)) else {
-        return page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>");
+        return page(503, "Sign-in unavailable · 无法登录", TRY_LATER);
     };
     let challenge = keys::b64(ring::digest::digest(&ring::digest::SHA256, v.as_bytes()).as_ref());
     let state = State { s: s.clone(), app: start.app, host: start.host, ret: start.ret, exp: now + FLOW_SECS };
     let flow = Flow { s: s.clone(), v, n: n.clone(), exp: now + FLOW_SECS };
     let (Some(state), Some(flow)) = (ring.seal(STATE, &state), ring.seal(FLOW, &flow)) else {
-        return page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>");
+        return page(503, "Sign-in unavailable · 无法登录", TRY_LATER);
     };
     let sep = if disc.authorization_endpoint.contains('?') { '&' } else { '?' };
     let url = format!(
@@ -528,7 +554,7 @@ async fn callback(edge: &Edge, host: &str, query: &str, headers: &HeaderMap) -> 
         Ok(s) => s,
         Err(r) => return r,
     };
-    let Some(ring) = keyring(edge).await else { return page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>") };
+    let Some(ring) = keyring(edge).await else { return page(503, "Sign-in unavailable · 无法登录", TRY_LATER) };
     let now = unix_now();
     let Some(state) = param(query, "state").and_then(|s| ring.open::<State>(STATE, &s, now)) else {
         return refused("This sign-in did not start here, or it was changed on the way.");
@@ -588,9 +614,9 @@ async fn callback(edge: &Edge, host: &str, query: &str, headers: &HeaderMap) -> 
         return clear_flow(not_admitted(true, &id, "/cdn-cgi/access/logout"));
     }
     id.groups = cookie_groups(&id.groups, &[app]);
-    let Some(jti) = keys::random(16) else { return clear_flow(page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>")) };
+    let Some(jti) = keys::random(16) else { return clear_flow(page(503, "Sign-in unavailable · 无法登录", TRY_LATER)) };
     let grant = Grant { app: app.meta.id.clone(), host: state.host.clone(), ret: state.ret.clone(), id, iat: now, exp: now + GRANT_SECS, jti };
-    let Some(sealed) = ring.seal(GRANT, &grant) else { return clear_flow(page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>")) };
+    let Some(sealed) = ring.seal(GRANT, &grant) else { return clear_flow(page(503, "Sign-in unavailable · 无法登录", TRY_LATER)) };
     clear_flow(redirect(&format!("https://{}/cdn-cgi/access/authorized?grant={}", state.host, enc(&sealed))))
 }
 
@@ -653,7 +679,7 @@ fn cookie_groups(all: &[String], apps: &[&AccessApp]) -> Vec<String> {
 
 /// `authorized?grant=`: the session cookie on the application's host.
 async fn authorized(edge: &Edge, host: &str, query: &str, headers: &HeaderMap) -> Response<Body> {
-    let Some(ring) = keyring(edge).await else { return page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>") };
+    let Some(ring) = keyring(edge).await else { return page(503, "Sign-in unavailable · 无法登录", TRY_LATER) };
     let snap = edge.store.snapshot();
     let now = unix_now();
     let Some(grant) = param(query, "grant").and_then(|g| ring.open::<Grant>(GRANT, &g, now)) else {
@@ -705,7 +731,7 @@ async fn authorized(edge: &Edge, host: &str, query: &str, headers: &HeaderMap) -
         typ: SESSION_TYP.into(),
     };
     let Some(token) = serde_json::to_value(&session).ok().and_then(|claims| ring.sign_jws(&claims)) else {
-        return page(503, "Sign-in unavailable · 无法登录", "<p>Try again in a minute.</p>");
+        return page(503, "Sign-in unavailable · 无法登录", TRY_LATER);
     };
     let mut resp = redirect(&grant.ret);
     set_cookie(&mut resp, &session_cookie(&token, exp - now));

@@ -368,6 +368,31 @@ fn zh(en: &str) -> Option<&'static str> {
         "Access denied" => "访问被拒绝",
         "Too many requests" => "请求过于频繁",
         "Bad gateway" => "网关错误",
+        "Request timeout" => "请求超时",
+        "Method not allowed" => "请求方法不允许",
+        "Worker not found" => "找不到 Worker",
+        "Worker unavailable here" => "这里不能运行 Worker",
+        "Bad forward_auth uri" => "forward_auth 地址无效",
+        "Snippet failed" => "Snippet 运行出错",
+        "Snippet busy" => "Snippet 繁忙",
+        "the request body came too slowly" => "请求体传得太慢。",
+        "the path has . or .. segments" | "the rewritten path has . or .. segments" => "路径里有 . 或 .. 段。",
+        "invalid Host header" => "Host 头无效。",
+        "the panel request went from node to node" => "面板请求在节点之间来回转发。",
+        "reading the request body failed" => "无法读取请求体。",
+        "the Worker of this custom domain is not on this node" => "这个自定义域名的 Worker 不在本节点上。",
+        "this Worker runs on the fleet's full nodes only" => "这个 Worker 只在机群的完整节点上运行。",
+        "this site takes only visitors with a valid client certificate" => "这个站点只接受带有效客户端证书的访客。",
+        "the forward_auth uri is not a valid path" => "forward_auth 的地址不是有效的路径。",
+        "images are fetched with GET or HEAD" => "图片只能用 GET 或 HEAD 获取。",
+        "invalid image path" => "图片路径无效。",
+        "no image path after the options" => "选项后面没有图片路径。",
+        "only images of this host can be resized" => "只能缩放本主机名下的图片。",
+        "the image cannot be one of the edge's own paths" => "图片不能是边缘自身的路径。",
+        "The images of this site may only be shown on its own pages (hotlink protection)." => "这个网站的图片只能在它自己的页面上显示（防盗链）。",
+        "this link has expired" => "这个链接已过期。",
+        "this URL needs a valid signature" => "这个地址需要有效的签名。",
+        "too many snippets running" => "同时运行的 Snippet 太多。",
         "Invalid cron expression" => "Cron 表达式无效",
         "Scheduled worker failed" => "定时 Worker 运行失败",
         "could not read the request body" | "reading request body failed" => "无法读取请求体。",
@@ -387,6 +412,15 @@ fn zh(en: &str) -> Option<&'static str> {
         "You are being rate limited." => "你的请求过于频繁，已被限速。",
         _ => return None,
     })
+}
+
+/// The Chinese of a detail, also of the ones that carry a value; the
+/// English as it is where there is none.
+fn zh_detail(en: &str) -> String {
+    if let Some(rule) = en.strip_prefix("This request was blocked by the security rules of this site (rule ").and_then(|r| r.strip_suffix(").")) {
+        return format!("这个请求被本站的安全规则拦截（规则 {rule}）。");
+    }
+    zh(en).unwrap_or(en).to_string()
 }
 
 /// Both languages of a text; CSS shows the one chosen (escaped here).
@@ -612,7 +646,7 @@ fn page_with(status: u16, title: &str, detail: &str, ray: &str, ctx: &PageCtx, s
             format!("{}。边缘节点工作正常，但没能从源站得到有效的响应。", r.zh),
             format!("{}: the edge is working, but could not get a valid response from the origin.", capitalized(r.en)),
         ),
-        None => (zh(title).unwrap_or(title).to_string(), title.to_string(), zh(detail).unwrap_or(detail).to_string(), detail.to_string()),
+        None => (zh(title).unwrap_or(title).to_string(), title.to_string(), zh_detail(detail), detail.to_string()),
         },
     };
     // a retry helps with what is temporary; a 4xx will not change by itself
@@ -2045,7 +2079,7 @@ impl Edge {
             },
             // the full node is not reached: as for a hand-over
             (Err(e), Some(node)) => Err(EdgeError::origin(502, ORIGIN_BAD_RESPONSE, format!("fetching through the full node {node}: {}", e.detail))
-                .hint("这个域名的转换规则给源站设了加速节点没有的请求头，要经完整节点回源；现在连不上完整节点。")),
+                .hint("这个域名的改写规则给源站设了加速节点没有的请求头，要经完整节点回源；现在连不上完整节点。")),
             (other, _) => other,
         };
         // Through the tunnel: the record's way, or the origin failed (or
