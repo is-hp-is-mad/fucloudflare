@@ -80,6 +80,8 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 | `--hyperdrive-private-origins` | 关 | 允许 Hyperdrive 连回环、内网等保留地址上的数据库（环境变量 `FUCF_HYPERDRIVE_PRIVATE_ORIGINS`）；云元数据和链路本地地址开了也不连，见"Hyperdrive（PostgreSQL）" |
 | `--analytics-engine-retention-days` / `--analytics-engine-max-mb` | `90` / `1024` | Workers Analytics Engine 数据点的保留天数和本节点数据文件的上限（MiB，超过时从最旧的点删起；环境变量 `FUCF_ANALYTICS_ENGINE_RETENTION_DAYS` / `FUCF_ANALYTICS_ENGINE_MAX_MB`），见"Workers Analytics Engine" |
 | `--restore-from` | 无 | 启动时并入这份备份（这里更新的保留），用于从备份恢复机群 |
+| `--write-copies` / `--write-wait-ms` / `--write-strict` | `2` / `5000` / 关 | 一次修改要在几个节点上（含本节点）存好才回答、最多等多久、等不到时是否回 503，见"备份与恢复" |
+| `--failover-after-mins` | `10` | KV 命名空间或 D1 数据库的主节点这么久没消息时，由 leader 换一个主节点（`0` 不换），见"备份与恢复" |
 
 所有参数都有 `FUCF_*` 环境变量，见 `fucf --help`。
 
@@ -1441,6 +1443,16 @@ WantedBy=multi-user.target
   需要 secret `FUCF_BACKUP_URL`、`FUCF_BACKUP_TOKEN` 和变量 `FUCF_BACKUP_AGE_RECIPIENT`，私钥自己离线保管。
 - 恢复：拿任意一份备份（`age -d -i key.txt x.json.gz.age > x.json.gz`），在一台新机器（或幸存的节点上改成 `FUCF_ROLE=peer`）
   用 `FUCF_RESTORE_FROM=/path/x.json.gz` 启动一次，再把注册商那里的 NS 记录指向还活着的节点。
+
+### 节点永久离线也不丢已回答的修改
+
+- 每次修改（配置、账户、KV、D1，包括 Worker 自己写 KV 和 D1）要等至少另一个节点存盘确认后才回答，回答带 `fucf-copies: <几份>`。
+  默认 `--write-copies 2`（本节点加一个 peer），最多等 `--write-wait-ms 5000` 毫秒；本机两节点实测每次修改多 10 ms 左右，跨地区是到最近一个节点的往返时间。
+- 等不到（所有 peer 都连不上）时照样回答、之后再推，`/system` 的 `durability.short` 会计数；要宁可报错也不回答，加 `--write-strict`（返回 503，修改仍在本节点，之后照样推送）。
+- KV 命名空间和 D1 数据库各有一个主节点。主节点 `--failover-after-mins`（默认 10 分钟）没消息时，leader（在线节点里名字最小的）自动换主：
+  KV 换到 leader 自己，D1 换到进度最靠前的副本，和它同进度的副本直接接着写，落后的取一份副本。只有 leader 能看到过半数完整节点、且自己已运行满这段时间才会换，
+  所以只有两个节点的机群不会自己换（可以手动 `PUT /accounts/{id}/d1/database/{db}/primary`）。
+- 仍然只在单个节点上的：Workers Analytics Engine 数据点、请求日志、节点自己的计数器（统计会每几分钟并进其他节点的报告）。
 
 ## 伪装子域
 

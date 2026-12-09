@@ -411,6 +411,30 @@ struct Args {
     #[arg(long, env = "FUCF_SPECTRUM_BIND", default_value = "0.0.0.0")]
     spectrum_bind: IpAddr,
 
+    /// On how many nodes a change must be (this one included) before it
+    /// is answered: a peer's word that it saved it (config, accounts, KV,
+    /// D1), so that losing this node for good loses nothing answered.
+    /// 1: answered at once, as before.
+    #[arg(long, env = "FUCF_WRITE_COPIES", default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
+    write_copies: u8,
+
+    /// How long a change waits for those copies (milliseconds), after
+    /// which it is answered anyway and pushed once a peer answers (unless
+    /// --write-strict).
+    #[arg(long, env = "FUCF_WRITE_WAIT_MS", default_value_t = 5000)]
+    write_wait_ms: u64,
+
+    /// Answer a change that no other node took in time with an error (503)
+    /// instead (it stays made here, and is still pushed later).
+    #[arg(long, env = "FUCF_WRITE_STRICT")]
+    write_strict: bool,
+
+    /// Minutes after which the leader gives a KV namespace or D1 database
+    /// whose primary node has not been heard of another primary (0: never;
+    /// a primary can still be moved by hand, PUT .../d1/database/{id}/primary).
+    #[arg(long, env = "FUCF_FAILOVER_AFTER_MINS", default_value_t = 10)]
+    failover_after_mins: u64,
+
     /// Edge cache size in MiB (its memory tier). Never more than a quarter
     /// of the process's memory limit (cgroup v2 `memory.high`, else
     /// `memory.max`), when it has one.
@@ -1455,8 +1479,16 @@ async fn main() -> anyhow::Result<()> {
             let _ = s.reports.set(reports.clone());
             let _ = s.releases.set(releases.clone());
         }
+        // a change is answered once another node holds it too
+        s.set_durability(sync::Durability {
+            peers: usize::from(args.write_copies.saturating_sub(1)),
+            wait: std::time::Duration::from_millis(args.write_wait_ms.clamp(100, 60_000)),
+            strict: args.write_strict,
+        });
         // one writer for each KV namespace and D1 database (sync::storage)
-        let fwd: Arc<dyn sync::storage::Forward> = sync::storage::NetForward::new(s.clone(), sync_node_id.clone());
+        let net = sync::storage::NetForward::new(s.clone(), sync_node_id.clone());
+        net.set_failover_after(std::time::Duration::from_secs(args.failover_after_mins.saturating_mul(60)));
+        let fwd: Arc<dyn sync::storage::Forward> = net;
         kv_store.set_forward(fwd.clone());
         d1_store.set_forward(fwd.clone());
         sync::storage::spawn(kv_store.clone(), d1_store.clone(), fwd, !accel);

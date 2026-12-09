@@ -706,7 +706,10 @@ impl D1Store {
             return Ok((v, Served { bookmark: String::new(), primary: false, node: me }));
         };
         if p.node == me {
-            let (v, _, (t, s)) = self.primary_run(db_id, &work)?;
+            let (v, op, (t, s)) = self.primary_run(db_id, &work)?;
+            if op.is_some() {
+                self.durable()?;
+            }
             return Ok((v, Served { bookmark: bookmark(t, s), primary: true, node: me }));
         }
         let kind = self.with_conn(db_id, |c| Ok(kind_on(c, &work)))?;
@@ -1298,6 +1301,71 @@ impl D1Store {
         Ok(placed)
     }
 
+    /// Wait until another node holds the write just made here (see
+    /// crate::sync::Durability).
+    fn durable(&self) -> Result<(), String> {
+        match self.forward.get() {
+            Some(fwd) => fwd.replicated().map_err(|e| d1_err(format!("the write was made but is not on another node yet: {e}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// The placed databases with their primaries.
+    pub fn primaries(&self) -> Vec<(String, String)> {
+        let idx = self.index.lock().unwrap();
+        idx.placements.iter().filter(|(id, _)| idx.databases.contains_key(*id)).map(|(id, p)| (id.clone(), p.node.clone())).collect()
+    }
+
+    /// On the leader, the primary `gone` having been silent for long (see
+    /// crate::sync::storage::spawn): the copy furthest along among the
+    /// nodes online, this one included, becomes the primary, and the
+    /// copies as far along carry on from it. A write is answered only once
+    /// another node holds it (crate::sync::Durability), so the furthest
+    /// copy holds every write that was answered.
+    pub fn fail_over(&self, db_id: &str, gone: &str) -> Result<Placement, String> {
+        let fwd = self.forward.get().ok_or("no way to reach the other nodes")?.clone();
+        let me = self.me();
+        let mut best: Option<((u64, u64), String)> = None;
+        let mut consider = |node: String, v: &Value| {
+            if !v["has"].as_bool().unwrap_or(false) || v["stale"].as_bool().unwrap_or(true) {
+                return;
+            }
+            let at = (v["term"].as_u64().unwrap_or(0), v["seq"].as_u64().unwrap_or(0));
+            // furthest along; among equals this node (nothing to send), then the lowest name
+            let better = match &best {
+                None => true,
+                Some((b, n)) => at > *b || (at == *b && *n != me && (node == me || node < *n)),
+            };
+            if better {
+                best = Some((at, node));
+            }
+        };
+        if !self.read_only.load(Ordering::Relaxed) {
+            let here = self.serve(&json!({ "op": "position", "db_id": db_id })).map_err(|e| e.to_string())?;
+            consider(me.clone(), &here);
+        }
+        for node in fwd.online() {
+            if node == me || node == gone {
+                continue;
+            }
+            match fwd.call(&node, json!({ "store": "d1", "op": "position", "db_id": db_id })) {
+                Ok(v) => consider(node, &v),
+                Err(e) => tracing::debug!(db = %db_id, "D1: where {node}'s copy is: {e}"),
+            }
+        }
+        let (_, node) = best.ok_or("no node online holds an up-to-date copy")?;
+        let placed = if node == me {
+            self.take_over_as(db_id, None, true)?
+        } else {
+            let v = fwd
+                .call(&node, json!({ "store": "d1", "op": "takeover", "db_id": db_id, "force": true, "keep": true }))
+                .map_err(|e| e.to_string())?;
+            serde_json::from_value::<Placement>(v["placement"].clone()).map_err(|e| e.to_string())?
+        };
+        self.adopt_placement(db_id, placed.clone());
+        Ok(placed)
+    }
+
     fn adopt_placement(&self, db_id: &str, p: Placement) {
         let payload = D1DeltaPayload { placements: vec![(db_id.to_string(), p)], ..Default::default() };
         let clock = self.clock.clone();
@@ -1330,6 +1398,13 @@ impl D1Store {
     /// Become the primary. `from`: the primary handing over, and how far
     /// it is (this node catches up first); `None`: a forced move.
     fn take_over(&self, db_id: &str, from: Option<(u64, u64, String)>) -> Result<Placement, String> {
+        self.take_over_as(db_id, from, false)
+    }
+
+    /// `keep`: a forced takeover by the copy that is furthest along (see
+    /// `fail_over`): the copies at the same position carry on from it
+    /// instead of all taking a fresh copy.
+    fn take_over_as(&self, db_id: &str, from: Option<(u64, u64, String)>, keep: bool) -> Result<Placement, String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("an accelerate node can't be a primary".into());
         }
@@ -1355,7 +1430,7 @@ impl D1Store {
             node: self.me(),
             term: cur.term.max(r.term) + 1,
             from_seq: r.seq,
-            resync: from.is_none(),
+            resync: from.is_none() && !(keep && !r.stale),
             sync: self.stamp(&mut idx, false),
         };
         idx.repl.insert(db_id.to_string(), DbRepl { term: p.term, seq: r.seq, stale: false });
@@ -1382,14 +1457,29 @@ impl D1Store {
                 None => Err(Fwd::Refused("the database has no primary".into())),
             }
         };
-        match req["op"].as_str().unwrap_or_default() {
+        let op = req["op"].as_str().unwrap_or_default();
+        // asked of one node in particular: not answered by another on its way
+        if matches!(op, "position" | "takeover") && req["for_node"].as_str().is_some_and(|to| !to.is_empty() && to != me) {
+            return Err(Fwd::Unreachable(format!("asked of {}, not of {me}", req["for_node"].as_str().unwrap_or_default())));
+        }
+        match op {
             "run" => {
                 if let Some(v) = to_primary(self.placement(db_id))? {
                     return Ok(v);
                 }
                 let work: Work = serde_json::from_value(req["work"].clone()).map_err(|e| refused(e.to_string()))?;
                 let (value, op, (t, s)) = self.primary_run(db_id, &work).map_err(refused)?;
+                if op.is_some() {
+                    self.durable().map_err(refused)?;
+                }
                 Ok(json!({ "value": value, "op": op, "bm": bookmark(t, s), "node": me }))
+            }
+            // how far this copy is, for the leader choosing a new primary
+            // when the old one is gone (see `fail_over`)
+            "position" => {
+                let idx = self.index.lock().unwrap();
+                let r = idx.repl.get(db_id).cloned().unwrap_or_default();
+                Ok(json!({ "term": r.term, "seq": r.seq, "stale": r.stale, "has": idx.databases.contains_key(db_id) }))
             }
             "snapshot" => {
                 if let Some(v) = to_primary(self.placement(db_id))? {
@@ -1411,7 +1501,8 @@ impl D1Store {
                     _ if req["force"].as_bool().unwrap_or(false) => None,
                     _ => return Err(refused("a takeover names the primary handing over".into())),
                 };
-                self.take_over(db_id, from).map(|p| json!({ "placement": p })).map_err(refused)
+                let keep = from.is_none() && req["keep"].as_bool().unwrap_or(false);
+                self.take_over_as(db_id, from, keep).map(|p| json!({ "placement": p })).map_err(refused)
             }
             "create_db" => {
                 let name = req["name"].as_str().unwrap_or_default();

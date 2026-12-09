@@ -830,6 +830,32 @@ Every node also writes one every 6 hours into `<data dir>/backups` (the last 28 
 `--restore-from <bundle>` (`FUCF_RESTORE_FROM`) merges one in (what is newer there stays).
 `.github/workflows/backup.yml` keeps an encrypted copy away from every node.
 
+### A node lost for good loses nothing answered
+
+A change (anything but `GET`/`HEAD`/`OPTIONS` that succeeds: configuration, accounts, Workers KV,
+D1, also a Worker's own KV and D1 writes) is answered only once another node has saved it too. The
+answer then carries `fucf-copies: <n>`, the number of nodes that hold it (this one included).
+
+| Flag (env) | Default | |
+|---|---|---|
+| `--write-copies` (`FUCF_WRITE_COPIES`) | `2` | nodes that must hold a change before it is answered; `1` answers at once, as before |
+| `--write-wait-ms` (`FUCF_WRITE_WAIT_MS`) | `5000` | how long a change waits for them; past it the change is answered anyway (it stays made, and is pushed as soon as a peer answers) |
+| `--write-strict` (`FUCF_WRITE_STRICT`) | off | answer such a change `503` (code `1099`) instead; it is still made here and pushed later, so retrying it is safe only where it is idempotent |
+| `--failover-after-mins` (`FUCF_FAILOVER_AFTER_MINS`) | `10` | after this long without a word from the primary node of a KV namespace or D1 database, the leader (the lowest-named node online) gives it another one: KV to itself, D1 to the copy furthest along; `0` never |
+
+A change waits only when some peer answers at all: a node cut off from every other one answers at
+once (counted in `durability.short`). Failover happens only on a leader that sees more than half of
+the full nodes (configured, or heard of since it started) and has been running for the whole window,
+so a fleet of two never fails over by itself (move a D1 primary by hand: `PUT
+/accounts/{id}/d1/database/{db}/primary`).
+
+`GET /system` → `durability`: `{copies, wait_ms, strict, held, short, max_wait_ms}` (`held`: changes
+that had to wait and got their copy; `short`: those answered without one; `max_wait_ms`: the longest
+wait).
+
+Not replicated, so still lost with their node: Workers Analytics Engine points, request logs and
+the node's own counters (analytics are merged into the peers' reports every few minutes).
+
 ## Reference
 
 Every route below sits under `$BASE` (`/client/v4`). What a call needs beyond the route is given as

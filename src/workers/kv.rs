@@ -367,6 +367,21 @@ impl KvStore {
         }
     }
 
+    /// Wait until another node holds the write just made here (see
+    /// crate::sync::Durability).
+    fn durable(&self) -> Result<(), String> {
+        match self.forward.get() {
+            Some(f) => f.replicated().map_err(|e| format!("the KV write was made but is not on another node yet: {e}")),
+            None => Ok(()),
+        }
+    }
+
+    /// The namespaces with their primaries.
+    pub fn primaries(&self) -> Vec<(String, String)> {
+        let idx = self.index.lock().unwrap();
+        idx.placements.iter().filter(|(id, _)| idx.namespaces.contains_key(*id)).map(|(id, p)| (id.clone(), p.node.clone())).collect()
+    }
+
     /// The namespaces without a primary (made by older builds).
     pub fn unplaced(&self) -> Vec<String> {
         let idx = self.index.lock().unwrap();
@@ -427,14 +442,20 @@ impl KvStore {
                 let metadata = Some(req["metadata"].clone()).filter(|m| !m.is_null());
                 validate_put(&s("key"), &value, metadata.as_ref()).map_err(refused)?;
                 let sync = self.put_here(&s("ns_id"), &s("key"), &value, req["expiration"].as_u64(), metadata).map_err(refused)?;
+                self.durable().map_err(refused)?;
                 Ok(json!({ "sync": sync }))
             }
             "delete" => {
                 validate_key(&s("key")).map_err(refused)?;
                 let sync = self.delete_here(&s("ns_id"), &s("key")).map_err(refused)?;
+                self.durable().map_err(refused)?;
                 Ok(json!({ "sync": sync }))
             }
-            "copy_ns" => Ok(json!({ "copied": self.copy_here(&s("from"), &s("to")).map_err(refused)? })),
+            "copy_ns" => {
+                let copied = self.copy_here(&s("from"), &s("to")).map_err(refused)?;
+                self.durable().map_err(refused)?;
+                Ok(json!({ "copied": copied }))
+            }
             "create_ns" => {
                 // the account it is made for, held to its quota here
                 let owner = req["owner"].as_str().filter(|o| !o.is_empty()).map(str::to_string);
@@ -666,7 +687,8 @@ impl KvStore {
                 return Ok(());
             }
         }
-        self.put_here(ns_id, key, value, exp, metadata).map(|_| ())
+        self.put_here(ns_id, key, value, exp, metadata)?;
+        self.durable()
     }
 
     fn put_here(&self, ns_id: &str, key: &str, value: &[u8], exp: Option<u64>, metadata: Option<Value>) -> Result<SyncMeta, String> {
@@ -717,7 +739,8 @@ impl KvStore {
                 return Ok(());
             }
         }
-        self.delete_here(ns_id, key).map(|_| ())
+        self.delete_here(ns_id, key)?;
+        self.durable()
     }
 
     fn delete_here(&self, ns_id: &str, key: &str) -> Result<SyncMeta, String> {
@@ -761,7 +784,9 @@ impl KvStore {
                 return Ok(v["copied"].as_u64().unwrap_or(0) as usize);
             }
         }
-        self.copy_here(from, to)
+        let copied = self.copy_here(from, to)?;
+        self.durable()?;
+        Ok(copied)
     }
 
     fn copy_here(&self, from: &str, to: &str) -> Result<usize, String> {

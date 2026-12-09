@@ -228,6 +228,71 @@ struct Unsent {
     events: Vec<crate::edge::waf::Event>,
 }
 
+/// How long a write waits for a second copy, and what happens if none
+/// comes (`--write-copies`, `--write-wait-ms`, `--write-strict`).
+///
+/// A write a node makes (the configuration, the accounts, a Workers KV key,
+/// a D1 statement on its primary) is pushed to the peers at once, and the
+/// answer to the write waits until `peers` of them took it (each saves what
+/// it takes before it answers a push). So once a write is answered, losing
+/// the node for good loses nothing: another node holds it, and hands it on
+/// to the rest as any change. If no peer takes it within `wait`, the write
+/// stays here and is pushed as usual once a peer answers; `strict` then
+/// answers the write with an error rather than as made, so that whoever
+/// made it knows only this node has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Durability {
+    /// Peers that must hold a write before it is answered (0: none, the
+    /// old way).
+    pub peers: usize,
+    pub wait: Duration,
+    pub strict: bool,
+}
+
+impl Default for Durability {
+    fn default() -> Self {
+        Durability { peers: 1, wait: Duration::from_secs(5), strict: false }
+    }
+}
+
+/// What the writes that waited for a second copy came to (for `/system`).
+#[derive(Default)]
+pub struct DurableCounts {
+    /// Held by enough peers in time.
+    pub held: std::sync::atomic::AtomicU64,
+    /// Not held by another node in time (pushed later).
+    pub short: std::sync::atomic::AtomicU64,
+    /// The longest a write waited, in milliseconds.
+    pub max_wait_ms: std::sync::atomic::AtomicU64,
+}
+
+/// The local revisions a write must reach the peers with: the
+/// configuration, the accounts, and the Workers storage (`kv`, `d1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DurableRevs {
+    pub config: u64,
+    pub accounts: u64,
+    pub domains: Vec<(String, u64)>,
+}
+
+/// The domains whose writes are waited for (reports and other passive or
+/// telemetry domains are not: they change all the time, and are counters).
+pub fn durable_domain(domain: &str) -> bool {
+    matches!(domain, "kv" | "d1")
+}
+
+/// How many peers already hold `want`, by what was last pushed to each.
+fn holding(cursors: &[PeerCursor], want: &DurableRevs) -> usize {
+    cursors
+        .iter()
+        .filter(|c| {
+            c.last_pushed_config_rev >= want.config
+                && c.last_pushed_accounts_rev >= want.accounts
+                && want.domains.iter().all(|(d, rev)| c.last_pushed_domain_revs.get(d).copied().unwrap_or(0) >= *rev)
+        })
+        .count()
+}
+
 /// Coordinates periodic anti-entropy pull/push sync, immediate push-notify on
 /// mutations, telemetry reporting, and rolling-update directive following.
 pub struct PeerSync {
@@ -272,6 +337,9 @@ pub struct PeerSync {
     cursors_dirty: AtomicBool,
     last_told_usage: Mutex<Option<crate::limits::Usage>>,
     last_report_at: Mutex<std::time::Instant>,
+    /// How writes wait for a second copy (see [`Durability`]).
+    durability: std::sync::RwLock<Durability>,
+    pub durable_counts: DurableCounts,
 }
 
 impl PeerSync {
@@ -321,6 +389,8 @@ impl PeerSync {
             cursors_dirty: AtomicBool::new(false),
             last_told_usage: Mutex::new(None),
             last_report_at: Mutex::new(std::time::Instant::now() - Duration::from_secs(60)),
+            durability: std::sync::RwLock::new(Durability::default()),
+            durable_counts: DurableCounts::default(),
         })
     }
 
@@ -440,6 +510,94 @@ impl PeerSync {
 
     pub fn wake_push(&self) {
         self.push_notify.notify_one();
+    }
+
+    pub fn set_durability(&self, d: Durability) {
+        *self.durability.write().unwrap() = d;
+    }
+
+    pub fn durability(&self) -> Durability {
+        *self.durability.read().unwrap()
+    }
+
+    /// Whether writes on this node wait for other copies at all.
+    pub fn waits_for_copies(&self) -> bool {
+        self.durability().peers > 0 && !self.peers.is_empty() && !self.role.is_accelerate()
+    }
+
+    /// Where this node's writes stand now (see [`DurableRevs`]).
+    pub fn durable_revs(&self) -> DurableRevs {
+        let domains = self
+            .providers
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|p| !p.passive() && durable_domain(p.domain()))
+            .map(|p| (p.domain().to_string(), p.current_rev()))
+            .collect();
+        DurableRevs { config: self.store.current_rev(), accounts: self.accounts.current_rev(), domains }
+    }
+
+    /// Wait until enough peers hold every write this node has made so far
+    /// (see [`Durability`]): `Ok(n)` with the peers that do, `Err(n)` when
+    /// fewer than asked for took them in time. Answers at once when the
+    /// peers already have them (a read, or a write pushed meanwhile).
+    pub async fn replicated(&self) -> Result<usize, usize> {
+        let d = self.durability();
+        if !self.waits_for_copies() {
+            return Ok(0);
+        }
+        let want = d.peers.min(self.peers.len());
+        let target = self.durable_revs();
+        let started = std::time::Instant::now();
+        let (mut kicked, mut last_kick) = (false, started);
+        loop {
+            let (have, answering) = {
+                let cursors = self.cursors.lock().await;
+                (holding(&cursors, &target), cursors.iter().filter(|c| c.push_failures == 0).count())
+            };
+            if have >= want {
+                if kicked {
+                    self.durable_counts.held.fetch_add(1, Ordering::Relaxed);
+                    self.durable_counts.max_wait_ms.fetch_max(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+                return Ok(have);
+            }
+            if !kicked || last_kick.elapsed() >= Duration::from_millis(250) {
+                // straight to every peer, without the pause that gathers a
+                // burst (again now and then: a push under way may have
+                // taken what was there before this write)
+                self.push_to.iter().for_each(Notify::notify_one);
+                (kicked, last_kick) = (true, std::time::Instant::now());
+            }
+            let waited = started.elapsed();
+            // no peer answers at all (this node is cut off, or every other is
+            // down): waiting would only slow every write down, unless asked to
+            let cut_off = answering == 0 && !d.strict;
+            if waited >= d.wait || cut_off {
+                self.durable_counts.short.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    "a write is held by {have} other node(s) after {} ms, not {want}: it stays here and is pushed once a peer answers",
+                    waited.as_millis()
+                );
+                return Err(have);
+            }
+            tokio::time::sleep((d.wait - waited).min(Duration::from_millis(10))).await;
+        }
+    }
+
+    /// For `/system`: how writes wait for copies here, and how that went.
+    pub fn durability_view(&self) -> Value {
+        let d = self.durability();
+        let c = &self.durable_counts;
+        serde_json::json!({
+            "copies": if self.waits_for_copies() { d.peers + 1 } else { 1 },
+            "wait_ms": d.wait.as_millis() as u64,
+            "strict": d.strict,
+            "held": c.held.load(Ordering::Relaxed),
+            "short": c.short.load(Ordering::Relaxed),
+            "max_wait_ms": c.max_wait_ms.load(Ordering::Relaxed),
+        })
     }
 
     /// Push pending local deltas to all peers immediately, bounded by `timeout`
@@ -1122,6 +1280,20 @@ async fn futures_join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_write_is_held_by_the_peers_whose_cursor_passed_it() {
+        let at = |config, accounts, kv| {
+            let mut c = PeerCursor { last_pushed_config_rev: config, last_pushed_accounts_rev: accounts, ..Default::default() };
+            c.last_pushed_domain_revs.insert("kv".into(), kv);
+            c
+        };
+        let want = DurableRevs { config: 10, accounts: 3, domains: vec![("kv".into(), 7), ("d1".into(), 0)] };
+        let cursors = vec![at(10, 3, 7), at(12, 3, 9), at(10, 2, 7), at(10, 3, 6), at(9, 9, 9)];
+        assert_eq!(holding(&cursors, &want), 2, "behind on accounts, on kv, on config: not held");
+        assert_eq!(holding(&[], &want), 0);
+        assert!(durable_domain("kv") && durable_domain("d1") && !durable_domain("reports"));
+    }
 
     #[test]
     fn apart_with_nothing_to_pull_is_pulled_whole_now_and_then() {

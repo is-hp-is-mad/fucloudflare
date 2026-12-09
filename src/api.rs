@@ -14,7 +14,7 @@ use crate::tenancy::Reach;
 use crate::store::{proxiable, Record, RecordInput, RecordOrigin, Store, StoreError, Zone};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -325,7 +325,8 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/bot_management", get(get_bot_management).put(set_bot_management).patch(set_bot_management))
         .route("/zones/{zone_id}/bot_management/ai_crawlers", get(list_ai_crawlers))
         .route("/zones/{zone_id}/analytics", get(analytics))
-        .layer(middleware::from_fn_with_state(state.clone(), auth));
+        .layer(middleware::from_fn_with_state(state.clone(), auth))
+        .layer(middleware::from_fn_with_state(state.clone(), durable));
     let app: Router = Router::new()
         .route("/", get(panel_html))
         .route("/fonts/{name}", get(font))
@@ -807,6 +808,39 @@ fn session_ended(st: &ApiState, token: &str, headers: &mut axum::http::HeaderMap
 
 /// Who is asking: the API token (the fleet's own tooling), or somebody
 /// signed in to the panel.
+/// A change made through the API is answered once another node holds it
+/// too (crate::sync::Durability), so that losing this node for good right
+/// after loses nothing; `fucf-copies` tells on how many nodes it is.
+async fn durable(State(st): St, req: Request, next: Next) -> Response {
+    let changes = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    let path = req.uri().path();
+    // what nodes send each other, and release binaries, are not such changes
+    let between_nodes = ["/replication", "/releases", "/backup"].iter().any(|p| path == *p || path.starts_with(&format!("{p}/")));
+    let mut resp = next.run(req).await;
+    let Some(sync) = st.sync.clone().filter(|s| changes && !between_nodes && s.waits_for_copies()) else {
+        return resp;
+    };
+    if !resp.status().is_success() {
+        return resp;
+    }
+    let (copies, held) = match sync.replicated().await {
+        Ok(n) => (n + 1, true),
+        Err(n) => (n + 1, false),
+    };
+    if !held && sync.durability().strict {
+        resp = ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            1099,
+            "the change was made on this node, but no other node holds it yet; it is sent to them once one answers".into(),
+        )
+        .into_response();
+    }
+    if let Ok(v) = HeaderValue::from_str(&copies.to_string()) {
+        resp.headers_mut().insert("fucf-copies", v);
+    }
+    resp
+}
+
 async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
     let from = client(req.headers());
     // (in a block: nothing borrowed from the request may live across the await below)
@@ -4755,6 +4789,8 @@ async fn system(State(st): St) -> ApiResult {
         "continents": crate::geo::CONTINENTS,
         "peers": fleet,
         "replicas": fleet,
+        // how changes wait for a copy on another node (crate::sync::Durability)
+        "durability": st.sync.as_ref().map(|s| s.durability_view()),
     }))
 }
 
@@ -5132,7 +5168,15 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
     }
     if let Some(acc) = req.accounts {
         let clk = clock.clone();
-        adopted |= accounts_blocking(&st, move |accounts| accounts.merge_delta(&acc, &clk).map_err(bad)).await?;
+        // saved before the push is answered: the sender counts this node as holding it
+        adopted |= accounts_blocking(&st, move |accounts| {
+            let changed = accounts.merge_delta(&acc, &clk).map_err(bad)?;
+            if changed {
+                accounts.flush_blocking();
+            }
+            Ok(changed)
+        })
+        .await?;
     }
     for d in req.domains {
         if let Some(p) = st.synced().into_iter().find(|p| p.domain() == d.domain) {
@@ -5151,6 +5195,8 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
         "build": env!("CARGO_PKG_VERSION"),
         "adopted": adopted,
         "accepted": true,
+        // what was pushed is on this node's disk (crate::sync::Durability)
+        "saved": true,
     }))
 }
 

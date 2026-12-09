@@ -107,6 +107,25 @@ impl Fleet {
             .unwrap_or_else(|| "peer".into())
     }
 
+    /// How long since `node` was last heard of, itself or through another
+    /// peer (`None`: not heard of since this node started).
+    pub fn silence(&self, node: &str) -> Option<Duration> {
+        let peers = self.peers.lock().unwrap();
+        peers.iter().find(|(n, _)| n.eq_ignore_ascii_case(node)).map(|(_, p)| p.age()).filter(|a| *a != Duration::MAX)
+    }
+
+    /// Every full (not accelerate) node heard of since this node started.
+    pub fn known_peers(&self) -> Vec<String> {
+        let peers = self.peers.lock().unwrap();
+        peers.iter().filter(|(_, p)| p.role != "accelerate").map(|(n, _)| n.to_ascii_lowercase()).collect()
+    }
+
+    /// The nodes known here as accelerate nodes.
+    pub fn accelerate_nodes(&self) -> Vec<String> {
+        let peers = self.peers.lock().unwrap();
+        peers.iter().filter(|(_, p)| p.role == "accelerate").map(|(n, _)| n.to_ascii_lowercase()).collect()
+    }
+
     /// Names of recently seen `peer` nodes (excluding `accelerate` nodes).
     pub fn online_peers(&self) -> Vec<String> {
         let peers = self.peers.lock().unwrap();
