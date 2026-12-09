@@ -148,3 +148,105 @@ async fn perf_edge_requests() {
         println!("{what:<36} {wall:>9.2?} {cpu:>9.2?}   {st} {size} B");
     }
 }
+
+/// An origin for [`perf_edge_origin_trips`]: `/sim/<n>.js`, 2000 bytes,
+/// fresh for ten minutes, with an entity tag and a date; it answers
+/// `If-None-Match`, `HEAD` and `Range` as nginx does, and counts requests
+/// and the body bytes it sends.
+async fn sim_origin(trips: Arc<AtomicUsize>, bytes: Arc<AtomicUsize>) -> u16 {
+    let app = axum::Router::new().fallback(move |req: AxRequest| {
+        let (trips, bytes) = (trips.clone(), bytes.clone());
+        async move {
+            use axum::response::IntoResponse;
+            trips.fetch_add(1, Ordering::SeqCst);
+            let etag = format!("\"{}\"", req.uri().path().len());
+            let mut b = axum::http::Response::builder()
+                .header("etag", &etag)
+                .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                .header("cache-control", "public, max-age=600")
+                .header("content-type", "text/javascript");
+            if req.headers().get("if-none-match").is_some_and(|v| v.as_bytes() == etag.as_bytes()) {
+                return b.status(304).body(axum::body::Body::empty()).unwrap().into_response();
+            }
+            let data = vec![b'x'; 2000];
+            let range = req.headers().get("range").and_then(|v| v.to_str().ok()).and_then(|r| r.strip_prefix("bytes=")?.split_once('-').map(|(a, z)| (a.to_string(), z.to_string())));
+            let body = match range {
+                Some((a, z)) => {
+                    let a: usize = a.parse().unwrap_or(0);
+                    let z: usize = z.parse().unwrap_or(1999).min(1999);
+                    b = b.status(206).header("content-range", format!("bytes {a}-{z}/2000"));
+                    data[a..=z].to_vec()
+                }
+                None => data,
+            };
+            if req.method() != Method::HEAD {
+                bytes.fetch_add(body.len(), Ordering::SeqCst);
+            }
+            b.body(axum::body::Body::from(body)).unwrap().into_response()
+        }
+    });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    p
+}
+
+/// Browsers asking for 500 assets the edge does not have yet: most plainly,
+/// some revalidating a copy they keep (`If-None-Match`), some with `HEAD`,
+/// some media players with `Range: bytes=0-`. How often the origin is asked,
+/// and what it sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn perf_edge_origin_trips() {
+    let env = setup().await;
+    let (trips, bytes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let port = sim_origin(trips.clone(), bytes.clone()).await;
+    let zone = env.store.create_zone("sim.test").unwrap().id;
+    let mut r = rec("@", "A", "127.0.0.1");
+    r.proxied = true;
+    env.store.create_record(&zone, r).unwrap();
+    env.store.save_item::<OriginRule>(&zone, None, json!({ "expression": "", "origin_port": port, "priority": 100 }), true).unwrap();
+    let mut c = conn(env.port).await;
+    let (mut seed, n, objects) = (0x2545_f491u64, 6000usize, 500f64);
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (mut wrong, mut seen) = (0, std::collections::HashSet::new());
+    for _ in 0..n {
+        let obj = (((next() % 10_000) as f64 / 10_000.0).powi(2) * objects) as usize;
+        seen.insert(obj);
+        let path = format!("/sim/{obj}.js");
+        let etag = format!("\"{}\"", path.len());
+        let kind = next() % 100;
+        let mut b = Request::builder().uri(&path).header("host", "sim.test").header("accept-encoding", "gzip, deflate, br, zstd");
+        let want = match kind {
+            0..=59 => 200,
+            60..=84 => {
+                b = b.header("if-none-match", &etag);
+                304
+            }
+            85..=89 => {
+                b = b.method(Method::HEAD);
+                200
+            }
+            _ => {
+                b = b.header("range", "bytes=0-");
+                206
+            }
+        };
+        c.ready().await.unwrap();
+        let resp = c.send_request(b.body(http_body_util::Full::new(Bytes::new())).unwrap()).await.unwrap();
+        let got = resp.status().as_u16();
+        let _ = resp.into_body().collect().await.unwrap();
+        // a 200 for a range of the whole object, or for a revalidation, is right too, only bigger
+        if got != want && !(got == 200 && want != 200) {
+            wrong += 1;
+        }
+    }
+    let t = trips.load(Ordering::SeqCst);
+    println!("\n== origin trips: 500 assets, {n} browser requests (60% GET, 25% If-None-Match, 5% HEAD, 10% Range bytes=0-) ==");
+    println!("origin requests {t} ({:.1}% hit ratio), origin body bytes {}, wrong statuses {wrong}; {} assets asked for", 100.0 * (1.0 - t as f64 / n as f64), bytes.load(Ordering::SeqCst), seen.len());
+}
