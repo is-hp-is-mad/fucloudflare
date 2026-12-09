@@ -4518,3 +4518,55 @@ async fn no_sni_gets_the_certificate_of_the_local_address() {
     let before = leaf(plain_addr, None, None).await;
     assert_ne!(before, v4_cert.cert[0].as_ref());
 }
+
+/// Every title and detail the edge's own pages can show with fixed words has
+/// its Chinese: the page shows both languages, and a missing one leaves the
+/// English in the Chinese half. Found in the source, so a new error that is
+/// written without its translation fails here.
+#[test]
+fn every_error_page_text_has_both_languages() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    let literal = |s: &str| -> Option<String> {
+        let s = s.trim_start();
+        let rest = s.strip_prefix('"')?;
+        Some(rest[..rest.find('"')?].to_string())
+    };
+    let (mut seen, mut missing) = (0, Vec::new());
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap();
+        for (i, _) in text.match_indices("EdgeError::new(") {
+            if text[..i].ends_with('"') {
+                continue; // this test's own words
+            }
+            let args = &text[i + "EdgeError::new(".len()..];
+            // status, "title", "detail": the status is a number or a name, never with a comma in it
+            let Some((_, rest)) = args.split_once(',') else { continue };
+            let Some(title) = literal(rest) else { continue };
+            let after = &rest[rest.find(&format!("\"{title}\"")).unwrap() + title.len() + 2..];
+            let detail = after.trim_start().strip_prefix(',').and_then(literal);
+            if title == "Hung up" {
+                continue; // nothing is answered
+            }
+            seen += 1;
+            for t in std::iter::once(title).chain(detail) {
+                if zh(&t).is_none() && !missing.contains(&t) {
+                    missing.push(t);
+                }
+            }
+        }
+    }
+    assert!(seen > 30, "{seen} errors found");
+    assert!(missing.is_empty(), "no Chinese in the error pages for: {missing:#?}");
+    assert_eq!(zh_detail("This request was blocked by the security rules of this site (rule r1)."), "这个请求被本站的安全规则拦截（规则 r1）。");
+}

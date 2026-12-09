@@ -384,8 +384,8 @@ pub fn notice(assets: Option<&str>, ray: &str) -> Response<Body> {
     let html = format!(
         "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{STATUS} · 节点流量已用尽</title>{link}</head><body><main>{mark}\
-         <h1>{STATUS} · 该节点的流量已用尽</h1>\
+         <title>{STATUS} · 节点流量已用尽 · Traffic limit reached</title>{link}</head><body><main>{mark}\
+         <h1>{STATUS} · 该节点的流量已用尽</h1><p class=\"en\"><b>Traffic limit reached</b></p>\
          <p>您连接到的边缘节点已经用完本周期的流量配额，暂时不再提供服务；其他节点仍在正常工作。</p>\
          <p>请稍后重试。如果一直看到此页面，说明本机的 DNS 缓存还指向这个节点，请刷新 DNS 缓存或检查 DNS 设置。</p>\
          <p class=\"en\">This edge node has used up its traffic allowance. Other nodes are still serving: \

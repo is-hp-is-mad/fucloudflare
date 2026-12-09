@@ -23,7 +23,7 @@
 //! node's traffic limit, the "node updating" page. There is no zone whose
 //! template could apply.
 
-use super::{full, Body, Edge, EdgeError};
+use super::{escape, full, Body, Edge, EdgeError};
 use crate::store::StoreError;
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -133,22 +133,6 @@ pub struct Values<'a> {
     pub host: &'a str,
     pub node: &'a str,
     pub error_box: &'a str,
-}
-
-/// For text and for attributes in either kind of quotes.
-fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Fill in a template in a single pass over it: a value that itself looks
