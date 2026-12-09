@@ -1376,6 +1376,12 @@ More of the cache:
 - How long a copy is kept: the cache rule's TTL, else the origin's `s-maxage`, else `max-age`, else
   its `Expires` counted from its `Date` (an `Expires` already past, or not a date, is not kept), else
   two hours for `200`.
+- A miss the cache is likely to keep (a cache rule caches it, or its path is a file's) that asks for
+  less than the object, `HEAD`, `Range: bytes=0-` (all of it, as browsers ask for media), or a
+  revalidation (`If-None-Match`, `If-Modified-Since`), is fetched from the origin as a plain `GET`
+  for the whole object and kept; the visitor gets what it asked for cut from it (`304` when its
+  validators match, `206` with all of it, no body for `HEAD`), and such requests wait for one another's
+  fetch like other misses. Any other `Range`, and pages, still go to the origin as asked.
 - The memory tier is a segmented LRU: an object is stored on probation and becomes protected when it
   is asked for again (one read back from the disk tier is protected at once). Room is made from
   expired objects first, then those on probation, then protected ones, the least recently used

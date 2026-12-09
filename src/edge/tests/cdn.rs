@@ -273,3 +273,52 @@ async fn an_expires_in_the_past_is_not_kept_and_one_ahead_is() {
     assert_eq!(status(&ask(&env, "GET", "/expires/future.js", "").await), (200, Some("HIT")));
     assert_eq!(asked.lock().unwrap().len(), 3);
 }
+
+/// What the origin was asked last: method and the headers named.
+fn last_asked(asked: &Asked, names: &[&str]) -> (String, Vec<Option<String>>) {
+    let log = asked.lock().unwrap();
+    let (method, _, headers) = log.last().unwrap();
+    (method.clone(), names.iter().map(|n| headers.get(*n).map(|v| v.to_str().unwrap().to_string())).collect())
+}
+
+/// A browser revalidating a file the edge does not have yet, asking for
+/// its headers alone, or for all of it as a range (as for media), gets
+/// what it asked for, and the file is fetched whole and kept: the next
+/// visitor gets it from the cache instead of the origin.
+#[tokio::test]
+async fn a_miss_that_asks_for_less_than_the_file_still_keeps_it() {
+    let env = setup().await;
+    let (_, asked) = site(&env).await;
+    // "/asset/a.js" is 11 bytes long: its entity tag is "11"
+    let r = ask(&env, "GET", "/asset/a.js", "If-None-Match: \"11\"\r\n").await;
+    assert_eq!(status(&r), (304, Some("MISS")));
+    assert_eq!(last_asked(&asked, &["if-none-match"]), ("GET".to_string(), vec![None]));
+    let r = ask(&env, "GET", "/asset/a.js", "").await;
+    assert_eq!((status(&r), r.body.len()), ((200, Some("HIT")), 2000));
+    // an older version: the whole file, from the cache
+    let r = ask(&env, "GET", "/asset/a.js", "If-None-Match: \"old\"\r\n").await;
+    assert_eq!((status(&r), r.body.len()), ((200, Some("HIT")), 2000));
+
+    let r = ask(&env, "HEAD", "/asset/b.js", "").await;
+    assert_eq!((status(&r), r.header("content-length"), r.body.as_str()), ((200, Some("MISS")), Some("2000"), ""));
+    assert_eq!(last_asked(&asked, &[]).0, "GET");
+    assert_eq!(status(&ask(&env, "GET", "/asset/b.js", "").await), (200, Some("HIT")));
+
+    let r = ask(&env, "GET", "/asset/c.js", "Range: bytes=0-\r\n").await;
+    assert_eq!((status(&r), r.header("content-range"), r.body.len()), ((206, Some("MISS")), Some("bytes 0-1999/2000"), 2000));
+    assert_eq!(last_asked(&asked, &["range"]), ("GET".to_string(), vec![None]));
+    let r = ask(&env, "GET", "/asset/c.js", "Range: bytes=0-\r\n").await;
+    assert_eq!((status(&r), r.header("content-range")), ((206, Some("HIT")), Some("bytes 0-1999/2000")));
+    assert_eq!(asked.lock().unwrap().len(), 3, "one trip to the origin a file");
+
+    // any other range still goes to the origin as asked, and is not kept
+    let r = ask(&env, "GET", "/asset/d.js", "Range: bytes=10-19\r\n").await;
+    assert_eq!((r.status, r.header("content-range"), r.body.len()), (206, Some("bytes 10-19/2000"), 10));
+    assert_eq!(last_asked(&asked, &["range"]).1, vec![Some("bytes=10-19".to_string())]);
+    assert_eq!(status(&ask(&env, "GET", "/asset/d.js", "").await), (200, Some("MISS")));
+    // a page (no file's path, no cache rule) is revalidated at the origin as the visitor asked
+    ask(&env, "GET", "/account", "If-None-Match: \"x\"\r\n").await;
+    assert_eq!(last_asked(&asked, &["if-none-match"]).1, vec![Some("\"x\"".to_string())]);
+    ask(&env, "HEAD", "/account", "").await;
+    assert_eq!(last_asked(&asked, &[]).0, "HEAD");
+}
