@@ -1571,7 +1571,7 @@ async function viewOverview() {
 
   const hero = `<section class="hero${!allGood && on.length ? " bad" : ""}"><div><span class="eyebrow${!allGood && on.length ? " bad" : ""}">全局运行总览</span>
     <h2>${!on.length ? "还没有启用的节点" : healthy === on.length ? `全部 ${healthy} 台节点运行正常` : `${on.length - healthy} 台节点异常`}</h2>
-    <p>${zones.length} 个域名 · ${online}/${on.length} 在线 · ${versions.length <= 1 ? "全集群版本一致" : `存在 ${versions.length} 个版本`} · ${steer.filter(r => r.enabled).length} 条调度规则</p>
+    <p>${zones.length} 个域名 · ${online}/${on.length} 在线 · ${versions.length <= 1 ? "全机群版本一致" : `存在 ${versions.length} 个版本`} · ${steer.filter(r => r.enabled).length} 条调度规则</p>
     <div class="hns">${nodes.map(n => `<a class="hn ${n.config && !n.config.enabled ? "" : n.online && n.healthy ? "ok" : "bad"}" href="#/fleet" title="${esc(n.name)}">${esc(n.name)}</a>`).join("")}</div></div></section>`;
 
   const tiles = `<div class="tiles">${
@@ -1623,7 +1623,7 @@ async function viewOverview() {
     { label: "拦截", fmt: ({ a }) => num(a.threats || 0), cls: "num" },
   ], zRows, ({ z }) => `<a href="#/zone/${esc(z.id)}/analytics">详情</a>`, "<b>还没有域名</b>"));
 
-  return { title: "总览面板", sub: "全集群运行状况、24 小时访问量、流量配额、缓存命中率与大陆被墙监测一览。", acts: btn("retry", "刷新数据", {}, ""), body: hero + tiles + bars + nodeTable + zoneTable };
+  return { title: "总览面板", sub: "全机群运行状况、24 小时访问量、流量配额、缓存命中率与大陆被墙监测一览。", acts: btn("retry", "刷新数据", {}, ""), body: hero + tiles + bars + nodeTable + zoneTable };
 }
 
 async function viewZones() {
@@ -1769,7 +1769,7 @@ const ZONE = {
       card("分层缓存", "", setRow("上层节点", "其他节点的 GET / HEAD 请求经这个节点回源（回源规则另指了源站的除外），它的缓存供全机群共用，源站只被它请求；它刚失败过时各节点改为直接回源。建议选离源站近的节点。留空为不分层，每个节点各自回源。",
         `<input data-set="cache_tier_node" value="${esc(tier)}" list="tierNodes" placeholder="节点名" spellcheck="false" aria-label="分层缓存的上层节点"${ro}><datalist id="tierNodes">${names.map(n => `<option value="${esc(n)}">`).join("")}</datalist>` +
         (unknown ? '<span class="hint">没有这个名字的节点：各节点照常直接回源。</span>' : ""))) +
-      card("加速节点", "", setRow("不是密钥的请求头", "转换规则设的请求头的值默认不发给用加速凭据启动的加速节点（常常是源站的凭据），这种域名的请求由加速节点自己处理，回源时经完整节点。写在这里的请求头名（逗号分隔，不分大小写，最多 64 个）照发：转换规则只设了这些头的域名不再需要完整节点。",
+      card("加速节点", "", setRow("不是密钥的请求头", "改写规则设的请求头的值默认不发给用加速凭据启动的加速节点（常常是源站的凭据），这种域名的请求由加速节点自己处理，回源时经完整节点。写在这里的请求头名（逗号分隔，不分大小写，最多 64 个）照发：改写规则只设了这些头的域名不再需要完整节点。",
         `<input data-set="non_secret_request_headers" data-list value="${esc((Array.isArray(z.settings.non_secret_request_headers) ? z.settings.non_secret_request_headers : []).join(", "))}" placeholder="x-tenant, x-feature" spellcheck="false" aria-label="不是密钥的请求头"${ro}>`)) +
       card("大文件分片", "", setRow("分片缓存", "达到这个大小的对象按 512 KiB 一片缓存：Range 请求（视频拖动、断点续传）只读涉及的片，缓存按片淘汰，大文件不必整份放进内存；缺了的片只向源站补那几片（源站不支持 Range 时整份重取）。只对声明了长度、未压缩的 200 应答生效，单个对象仍以 32 MiB 为上限。",
         nsel("cache_chunking", chunking, sizes, "分片缓存的起始大小"))) +
@@ -2316,14 +2316,14 @@ async function viewWorkers() {
     card(`自定义域名 <span class="cnt">${Array.isArray(doms) ? doms.length : 0}</span>`, admin && ws.length ? btn("wDomAdd", "绑定域名", {}, "pri sm") : "", table([
       { label: "主机名", fmt: d => `<b class="mono">${esc(d.hostname)}</b>` },
       { label: "Worker", fmt: d => `<span class="mono">${esc(d.service)}</span>` },
-      { label: "区域", fmt: d => esc(d.zone_name) },
+      { label: "域名", fmt: d => esc(d.zone_name) },
       { label: "证书", fmt: d => {
         const st = { active: ["ok", "有效"], pending: ["", "申请中"], failed: ["bad", "申请失败"], custom: ["ok", "已上传"] }[d.cert_status] || ["warn", "自签名"];
         return `<span class="st ${st[0]}"${d.cert_note ? ` title="${esc(d.cert_note)}"` : ""}>${st[1]}</span>${d.cert_auto ? ' <span class="tag">自动申请</span>' : ""}`;
       } },
       { label: "绑定时间", fmt: d => when(d.created_on) },
     ], Array.isArray(doms) ? doms : [], admin ? d => lk("wDomDel", "解绑", { id: d.id, host: d.hostname }, "bad") : null,
-    "<b>还没有自定义域名</b>把整个主机名交给一个 Worker：自动添加一条代理的 DNS 记录（AAAA 100::），解绑时一起删除；没有证书覆盖这个名字时（完全托管的区域）自动申请一张，解绑时也一起删除；自定义域名优先于路由。只有管理员能绑定和解绑。")) };
+    "<b>还没有自定义域名</b>把整个主机名交给一个 Worker：自动添加一条代理的 DNS 记录（AAAA 100::），解绑时一起删除；没有证书覆盖这个名字时（完全托管的域名）自动申请一张，解绑时也一起删除；自定义域名优先于路由。只有管理员能绑定和解绑。")) };
 }
 
 // --------------------------------------------- Reverse Proxy (Caddy Repl.) ---
@@ -2570,7 +2570,7 @@ async function viewAccount() {
 }
 const GROUP_CN = { "Zone Read": "域名：读", "Zone Write": "域名：增删改", "Zone Settings Read": "域名设置：读", "Zone Settings Write": "域名设置：改", "DNS Read": "DNS：读", "DNS Write": "DNS：改", "Cache Purge": "清除缓存",
   "Firewall Services Read": "防火墙：读", "Firewall Services Write": "防火墙：改", "SSL and Certificates Read": "证书：读", "SSL and Certificates Write": "证书：改", "Origin Rules Read": "回源规则：读", "Origin Rules Write": "回源规则：改",
-  "Dynamic Redirect Read": "重定向：读", "Dynamic Redirect Write": "重定向：改", "Transform Rules Read": "转换规则：读", "Transform Rules Write": "转换规则：改", "Cache Rules Read": "缓存规则：读", "Cache Rules Write": "缓存规则：改",
+  "Dynamic Redirect Read": "重定向：读", "Dynamic Redirect Write": "重定向：改", "Transform Rules Read": "改写规则：读", "Transform Rules Write": "改写规则：改", "Cache Rules Read": "缓存规则：读", "Cache Rules Write": "缓存规则：改",
   "Workers Routes Read": "Workers 路由：读", "Workers Routes Write": "Workers 路由：改", "Email Routing Rules Read": "邮件路由：读", "Email Routing Rules Write": "邮件路由：改", "Zone Spectrum Read": "Spectrum：读", "Zone Spectrum Write": "Spectrum：改",
   "Analytics Read": "域名分析：读", "Workers Scripts Read": "Workers 脚本：读", "Workers Scripts Write": "Workers 脚本：改", "Workers KV Storage Read": "KV：读", "Workers KV Storage Write": "KV：改", "D1 Read": "D1：读", "D1 Write": "D1：改",
   "Fleet Read": "节点与调度：读", "Fleet Write": "节点与调度：改", "Account Analytics Read": "账户分析：读", "Audit Logs Read": "审计记录：读", "API Tokens Read": "API 令牌：读", "API Tokens Write": "API 令牌：改" };
@@ -3732,7 +3732,7 @@ const A = {
     await api("PUT", "/workers/scripts/" + encodeURIComponent(name), fd, true);
   }),
   wDomAdd: () => openForm("绑定自定义域名", [
-    { k: "hostname", label: "主机名", hint: "如 shop.example.com，必须属于这里的某个区域；这个主机名的所有请求都交给 Worker，路由不再生效" },
+    { k: "hostname", label: "主机名", hint: "如 shop.example.com，必须属于这里的某个域名；这个主机名的所有请求都交给 Worker，路由不再生效" },
     { k: "service", label: "Worker 脚本", type: "select", options: (C.workers || []).map(w => w.id) },
     { k: "override_existing_dns_record", label: "替换这个名字上已有的 A / AAAA / CNAME 记录", type: "check", hint: "不勾选时，已有记录会让绑定失败，什么都不改；其他类型（TXT、MX 等）不受影响" },
   ], {}, v => api("PUT", "/workers/domains", { hostname: String(v.hostname || "").trim(), service: v.service, environment: "production", override_existing_dns_record: v.override_existing_dns_record })),
@@ -3843,7 +3843,7 @@ Object.assign(A, {
 const ALERT_EVENTS = [
   ["node_offline", "节点离线（连续 3 次检查）"], ["sync_lagging", "同步落后（在线但 5 分钟未同步）"], ["certificate_failing", "证书签发失败或 14 天内到期"],
   ["traffic_limit", "节点流量到档"], ["under_attack", "被自动切到受攻击模式"], ["origin_errors", "5 分钟内回源错误达到阈值"],
-  ["new_script", "页面加载了新脚本（区域需在 Page Shield 里开启告警）"], ["vuln_patch_kev", "一小时内有 KEV 漏洞虚拟补丁命中"]];
+  ["new_script", "页面加载了新脚本（域名需在 Page Shield 里开启告警）"], ["vuln_patch_kev", "一小时内有 KEV 漏洞虚拟补丁命中"]];
 const ALERT_EV = Object.fromEntries(ALERT_EVENTS);
 async function viewAlerts() {
   const [channels, act] = await Promise.all([api("GET", "/alerts/channels"), api("GET", "/alerts/active")]);
@@ -4047,7 +4047,7 @@ Object.assign(A, {
 // binary itself). Secrets are written, never read back: the API names them
 // only. Migration from the provider deployed as an ordinary Worker is a dry
 // run first; its plan is shown, and a second press runs it.
-const AUTH_STATUS = { active: ["ok", "运行中"], disabled: ["", "未开启"], unbound: ["warn", "已开启，但主机没有绑定（区域被删了？）"] };
+const AUTH_STATUS = { active: ["ok", "运行中"], disabled: ["", "未开启"], unbound: ["warn", "已开启，但主机没有绑定（域名被删了？）"] };
 function confirmHtml(title, html, okText, danger) {
   return new Promise(resolve => {
     const m = document.getElementById("modal");
@@ -4068,7 +4068,7 @@ async function viewAuthService() {
   const admin = s.admin_url ? `<a class="btn sm" href="${esc(s.admin_url)}" target="_blank" rel="noopener">打开认证服务的管理页</a>` : "";
   const settings = card("设置", btn("authEdit", "编辑", {}, "sm") + (s.enabled ? btn("authToggle", "关闭", { on: "" }, "danger sm") : btn("authToggle", "开启", { on: "1" }, "pri sm")),
     setRow("状态", "", `<span class="st ${cls}">${esc(text)}</span>`) +
-    setRow("主机", "服务的全部路径都交给内置的 worker.js（/cdn-cgi/ 仍归边缘）。主机必须在本机群托管的区域里。", `<span class="mono">${esc(s.host || "—")}</span>`) +
+    setRow("主机", "服务的全部路径都交给内置的 worker.js（/cdn-cgi/ 仍归边缘）。主机必须在本机群托管的域名里。", `<span class="mono">${esc(s.host || "—")}</span>`) +
     setRow("签发者 (issuer)", "默认 https://主机；变量 ISSUER 可以改。", `<span class="mono">${esc(s.issuer || "—")}</span>`) +
     setRow("PANEL_ORIGIN", "面板地址，给面板单点登录的回调用；变量 PANEL_ORIGIN 可以改。", `<span class="mono">${esc(s.panel_origin || "—")}</span>`) +
     setRow("保留的存储", `KV 命名空间和 D1 数据库都叫 “fucf-auth (built-in)”，在 Workers & 存储里能看到，服务存在时不能删。`, `<span class="mono">KV ${esc(s.kv_namespace_id || "—")}<br>D1 ${esc(s.d1_database_id || "—")}</span>`) +
@@ -4113,7 +4113,7 @@ Object.assign(A, {
     const s = C.authsvc;
     openForm("认证服务设置", [
       { k: "enabled", label: "开启", type: "check" },
-      { k: "host", label: "主机", hint: "例如 auth.example.com：必须在本机群托管的区域里，不能是面板的主机名" },
+      { k: "host", label: "主机", hint: "例如 auth.example.com：必须在本机群托管的域名里，不能是面板的主机名" },
       { k: "vars", label: "变量 (JSON)", type: "json", hint: "不是机密的设置，整体替换；机密请用“设置密钥”" },
       { k: "override_existing_origin", label: "主机已是别的 Worker 的自定义域时改指过来", type: "check" },
       { k: "override_existing_dns_record", label: "替换主机上已有的 A / AAAA / CNAME 记录", type: "check" },
@@ -4282,7 +4282,7 @@ function tunClientHtml(t) {
   if (u.why) upd += `（${u.why}）`;
   if (u.error) upd += `；上次失败：${u.error}`;
   return `<p>客户端 build <span class="mono">${esc(s.exe || "未知")}</span>，fucf ${esc(s.version || "")}。<br>当前连着：${conns}<br>自动更新：${esc(upd)}</p>
-    <p class="hint">客户端每 30 秒测一次各节点（TCP 握手延迟和负载），连最快的、互相不同的节点；连着的节点挂了马上换，别的节点明显更快（快三成且至少 20 ms，连续三轮，连接已满 2 分钟）才会换过去。自动更新只取三分之二以上在线节点都在跑、签名对得上的版本，稳定 10 分钟后才取，新版本 2 分钟内连不上就退回旧版本。</p>
+    <p class="hint">客户端每 30 秒测一次各节点（TCP 握手延迟和负载），连最快的、互相不同的节点；连着的节点挂了马上换，别的节点明显更快（快三成且至少 20 ms，连续三轮，连接已满 2 分钟）才会换过去。自动更新只取三分之二以上在线节点都在跑、签名对得上的版本，稳定 10 分钟后才取，新版本 2 分钟内连不上就回退到旧版本。</p>
     <div class="tw"><table><thead><tr><th>节点（按优先级）</th><th>状态</th><th>延迟</th><th>负载</th><th>版本</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 async function viewTunnels() {
@@ -4312,7 +4312,7 @@ Object.assign(A, {
       { k: "name", label: "名称", hint: "同一个所有者下不能重名" },
       { k: "connect_host", label: "连接地址（可选）", opt: 1, hint: "客户端连接的主机名（TLS SNI），要能解析到节点、并有有效证书；留空为面板的主机名。被封锁时换一个未被封的域名" },
     ];
-    fields.push({ k: "auto_update", label: "客户端自动更新", type: "check", def: true, hint: "开着时，客户端跟着机群升级：多数节点都在跑同一个签好名的新版本并稳定 10 分钟后，从节点下载、校验签名，换上并试运行，连不上就退回。客户端要配了 FUCF_RELEASE_KEY 和状态目录才会更新" });
+    fields.push({ k: "auto_update", label: "客户端自动更新", type: "check", def: true, hint: "开着时，客户端跟着机群升级：多数节点都在跑同一个签好名的新版本并稳定 10 分钟后，从节点下载、校验签名，换上并试运行，连不上就回退。客户端要配了 FUCF_RELEASE_KEY 和状态目录才会更新" });
     if (!t) fields.push({ k: "ingress", label: "路由规则（JSON，可以之后再改）", type: "json", defJson: TUN_INGRESS, hint: "按顺序匹配：hostname（精确或 *.前缀）、path（路径前缀，按整段匹配，可选）→ service（http://主机:端口、https://主机:端口 或 http_status:404）。只有最后一条可以不写 hostname，作为兜底" });
     openForm(t ? "编辑隧道" : "创建隧道", fields, t ? { name: t.name, connect_host: t.connect_host, auto_update: t.auto_update !== false } : { auto_update: true }, async v => {
       const body = { name: v.name, auto_update: !!v.auto_update };
