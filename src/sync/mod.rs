@@ -758,6 +758,11 @@ impl PeerSync {
             let encoded = serde_json::to_string(&domain_cursors).unwrap_or_default();
             path += &format!("&domains={}", utf8_percent_encode(&encoded, NON_ALPHANUMERIC));
         }
+        // which reports this node holds already: the peer leaves them out (crate::reports)
+        if domain_cursors.contains_key("reports") {
+            let held = serde_json::to_string(&self.fleet.reports_held()).unwrap_or_default();
+            path += &format!("&have={}", utf8_percent_encode(&held, NON_ALPHANUMERIC));
+        }
 
         let bytes = self.exchange(target, hyper::Method::GET, &path, None, Duration::from_secs(30)).await?;
         let reply: Envelope<PullReply<'_>> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;

@@ -233,6 +233,13 @@ impl Fleet {
         Some(false)
     }
 
+    /// The reports taken here, of the latest run of each node: what a peer
+    /// this node pulls from need not send it again (see crate::reports).
+    pub fn reports_held(&self) -> crate::reports::Held {
+        let reports = self.reports.lock().unwrap();
+        reports.iter().filter_map(|(node, runs)| runs.last().map(|m| (node.clone(), (m.boot.clone(), m.max, m.before)))).collect()
+    }
+
     /// Is report `seq` of run `boot` new here?
     pub fn fresh_report(&self, node: &str, boot: &str, seq: u64) -> bool {
         self.mark_report(node, boot, seq).is_some()
