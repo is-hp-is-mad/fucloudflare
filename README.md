@@ -274,6 +274,8 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 
 面板在管理 API 的根路径（`http://127.0.0.1:8787/`），设置了 `--panel-host` 时也可经边缘的 HTTPS 访问；用 API 令牌登录。
 
+面板有中文和英文两种语言：默认跟随浏览器的语言（`zh` 开头为中文，其他为英文），顶栏和登录页的语言按钮可以切换，选择记在浏览器里（`localStorage` 的 `fucf_lang`）。面板以中文写成，英文词典在 `src/panel.html` 末尾的 `I18N_EN`；改了面板的中文文字后，运行 `node scripts/ui/panel-i18n.mjs` 列出缺英文的片段，`node --test scripts/ui/panel-i18n.test.mjs` 检查词典覆盖了全部文字。
+
 **接入模式**（域名的 `type`，可在面板里切换）
 
 - `full` 完全托管：把域名的 NS 指向本服务，所有记录在这里管理，代理记录直接解析到边缘节点。
