@@ -1373,6 +1373,12 @@ More of the cache:
   its freshness an expired copy is answered at once (`fcf-cache-status: UPDATING`) while one
   background request fetches a new one. Range requests, and requests made while the background queue
   is full, go to the origin as usual.
+- The memory tier is a segmented LRU: an object is stored on probation and becomes protected when it
+  is asked for again (one read back from the disk tier is protected at once). Room is made from
+  expired objects first, then those on probation, then protected ones, the least recently used
+  first; protected objects take at most four fifths of the tier, beyond which the least recently
+  used of them go back to probation. A crawler walking the site, or a burst of objects asked for
+  once, pushes out other such objects, not the ones visitors keep asking for.
 - The origin failing (unreachable, a timeout, `500`, `502`, `503`, `504`): a copy expired less than a
   day ago is answered (`STALE`), or less than N seconds ago with `stale-if-error=N` in its
   `Cache-Control`. A copy whose `Cache-Control` has `must-revalidate` or `proxy-revalidate` is never

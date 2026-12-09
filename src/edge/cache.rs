@@ -374,11 +374,22 @@ pub(super) fn is_object(piece: &Option<Piece>) -> bool {
 
 #[derive(Default)]
 struct Inner {
-    /// Entry and when it was last used (a tick of `clock`).
-    map: HashMap<String, (Arc<Entry>, u64)>,
+    /// Entry, when it was last used (a tick of `clock`), and whether it is
+    /// protected: asked for again since it was stored (see [`PROTECTED`]).
+    map: HashMap<String, (Arc<Entry>, u64, bool)>,
     bytes: usize,
     clock: u64,
 }
+
+/// The memory tier is a segmented LRU: an entry is stored on probation and
+/// becomes protected once it is asked for again. When room is needed,
+/// expired entries go first, then those on probation, least recently used
+/// first, and only then protected ones; protected entries take at most this
+/// share of the tier (fifths), the least recently used of them going back to
+/// probation beyond it. A crawler walking a site, or a burst of objects
+/// asked for once, then pushes out other objects asked for once, not those
+/// the site's visitors keep coming back to.
+const PROTECTED: usize = 4;
 
 pub struct Cache {
     inner: Mutex<Inner>,
@@ -538,6 +549,7 @@ impl Cache {
         let now = inner.clock;
         let slot = inner.map.get_mut(key)?;
         slot.1 = now;
+        slot.2 = true;
         Some(slot.0.clone())
     }
 
@@ -600,7 +612,8 @@ impl Cache {
         match read {
             Some(entry) => {
                 let entry = Arc::new(entry);
-                self.memory_put(key, entry.clone());
+                // (asked for again since the disk tier took it: no one-off)
+                self.memory_put(key, entry.clone(), true);
                 Some(entry)
             }
             None => {
@@ -678,10 +691,12 @@ impl Cache {
                 disk.write(key.clone(), entry.clone());
             }
         }
-        self.memory_put(key, entry);
+        self.memory_put(key, entry, false);
     }
 
-    fn memory_put(&self, key: String, entry: Arc<Entry>) {
+    /// Keep `entry` in memory, protected or on probation (see [`PROTECTED`]);
+    /// one that replaces a protected entry stays protected.
+    fn memory_put(&self, key: String, entry: Arc<Entry>, protected: bool) {
         let size = slot_size(&key, &entry);
         if size > self.max_bytes {
             return;
@@ -689,33 +704,54 @@ impl Cache {
         let mut inner = self.inner.lock().unwrap();
         inner.clock += 1;
         let now = inner.clock;
-        let old = inner.map.get(&key).map(|(old, _)| slot_size(&key, old));
-        inner.map.insert(key, (entry, now));
-        inner.bytes = inner.bytes - old.unwrap_or(0) + size;
+        let old = inner.map.get(&key).map(|(old, _, was)| (slot_size(&key, old), *was));
+        let protected = protected || old.is_some_and(|(_, was)| was);
+        inner.map.insert(key, (entry, now, protected));
+        inner.bytes = inner.bytes - old.map_or(0, |(sz, _)| sz) + size;
         if inner.bytes > self.max_bytes {
-            // Drop expired entries first, then the least recently used until 10% is free:
-            // the entries in the order they go (no copy of their keys is made), up to
-            // the last one that has to, then all those up to it.
-            let mut all: Vec<(bool, u64, usize)> = inner.map.iter().map(|(k, (e, used))| (e.fresh(), *used, slot_size(k, e))).collect();
-            all.sort_unstable_by_key(|(fresh, used, _)| (*fresh, *used));
+            let inner = &mut *inner;
+            // Protected entries beyond their share go back to probation, the least
+            // recently used first: those used at or before `demoted` are on probation now.
+            let mut protected: Vec<(u64, usize)> = inner.map.iter().filter(|(_, (e, _, p))| *p && e.fresh()).map(|(k, (e, used, _))| (*used, slot_size(k, e))).collect();
+            let mut held: usize = protected.iter().map(|(_, sz)| sz).sum();
+            let share = self.max_bytes / 5 * PROTECTED;
+            let mut demoted = 0;
+            if held > share {
+                protected.sort_unstable_by_key(|(used, _)| *used);
+                for (used, sz) in protected {
+                    if held <= share {
+                        break;
+                    }
+                    held -= sz;
+                    demoted = used;
+                }
+            }
+            // The order entries go in: expired first, then on probation, then
+            // protected, each the least recently used first.
+            let rank = |e: &Entry, used: u64, protected: bool| (e.fresh(), protected && used > demoted, used);
+            // Then the entries in that order (no copy of their keys is made) until 10%
+            // is free, up to the last one that has to go, then all those up to it.
+            let mut all: Vec<((bool, bool, u64), usize)> = inner.map.iter().map(|(k, (e, used, p))| (rank(e, *used, *p), slot_size(k, e))).collect();
+            all.sort_unstable_by_key(|(rank, _)| *rank);
             let goal = self.max_bytes / 10 * 9;
             let mut left = inner.bytes;
             let mut last = None;
-            for (fresh, used, sz) in all {
+            for (rank, sz) in all {
                 if left <= goal {
                     break;
                 }
                 left -= sz;
-                last = Some((fresh, used));
+                last = Some(rank);
             }
             if let Some(last) = last {
-                let inner = &mut *inner;
                 let mut bytes = inner.bytes;
                 // (an entry that went stale meanwhile may go too)
-                inner.map.retain(|k, (e, used)| {
-                    let goes = (e.fresh(), *used) <= last;
+                inner.map.retain(|k, (e, used, p)| {
+                    let goes = rank(e, *used, *p) <= last;
                     if goes {
                         bytes -= slot_size(k, e);
+                    } else if *used <= demoted {
+                        *p = false;
                     }
                     !goes
                 });
@@ -728,7 +764,7 @@ impl Cache {
     /// Cache Reserve.
     pub fn remove(&self, key: &str) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some((old, _)) = inner.map.remove(key) {
+        if let Some((old, _, _)) = inner.map.remove(key) {
             inner.bytes -= slot_size(key, &old);
         }
         drop(inner);
@@ -743,12 +779,12 @@ impl Cache {
     fn remove_where(&self, pred: impl Fn(&str, &str) -> bool) -> usize {
         let mut inner = self.inner.lock().unwrap();
         let mut gone = 0;
-        inner.map.retain(|_, (e, _)| {
+        inner.map.retain(|_, (e, _, _)| {
             let doomed = pred(&e.zone_id, &e.url);
             gone += usize::from(doomed && is_object(&e.piece));
             !doomed
         });
-        inner.bytes = inner.map.iter().map(|(k, (e, _))| slot_size(k, e)).sum();
+        inner.bytes = inner.map.iter().map(|(k, (e, _, _))| slot_size(k, e)).sum();
         drop(inner);
         if let Some(disk) = &self.disk {
             gone = gone.max(disk.remove_where(&|m| pred(&m.zone_id, &m.url)));
@@ -768,12 +804,12 @@ impl Cache {
         let hit = |have: &[String]| have.iter().any(|t| tags.contains(t));
         let mut inner = self.inner.lock().unwrap();
         let mut gone = 0;
-        inner.map.retain(|_, (e, _)| {
+        inner.map.retain(|_, (e, _, _)| {
             let doomed = e.zone_id == zone_id && hit(&tags_of(&e.headers));
             gone += usize::from(doomed && is_object(&e.piece));
             !doomed
         });
-        inner.bytes = inner.map.iter().map(|(k, (e, _))| slot_size(k, e)).sum();
+        inner.bytes = inner.map.iter().map(|(k, (e, _, _))| slot_size(k, e)).sum();
         drop(inner);
         if let Some(disk) = &self.disk {
             gone = gone.max(disk.remove_where(&|m| m.zone_id == zone_id && hit(&m.tags)));
@@ -1369,9 +1405,9 @@ mod tests {
             cache.put_exact(key(i), entry(4000));
         }
         let inner = cache.inner.lock().unwrap();
-        let held: usize = inner.map.iter().map(|(k, (e, _))| k.len() + e.headers.iter().map(|(_, v)| v.len()).sum::<usize>()).sum();
+        let held: usize = inner.map.iter().map(|(k, (e, _, _))| k.len() + e.headers.iter().map(|(_, v)| v.len()).sum::<usize>()).sum();
         assert!(held <= 64 * 1024 && inner.bytes <= 64 * 1024, "{held} {}", inner.bytes);
-        assert_eq!(inner.bytes, inner.map.iter().map(|(k, (e, _))| slot_size(k, e)).sum::<usize>());
+        assert_eq!(inner.bytes, inner.map.iter().map(|(k, (e, _, _))| slot_size(k, e)).sum::<usize>());
         // the most recent stay
         assert!(inner.map.contains_key(&key(99)) && !inner.map.contains_key(&key(0)));
     }
@@ -1563,6 +1599,41 @@ mod tests {
         assert!(cache.get("old-but-busy").is_some());
         cache.put("d".into(), entry());
         assert!(cache.get("old-but-busy").is_some() && cache.get("b").is_none(), "the one nobody asked for goes");
+    }
+
+    #[test]
+    fn objects_asked_for_once_do_not_push_out_those_asked_for_again() {
+        // room for about ten entries
+        let cache = Cache::new(10 * 1600);
+        let entry = || Entry { status: StatusCode::OK, headers: HeaderMap::new(), body: Bytes::from(vec![0u8; 1000]), stored: Instant::now(), ttl: Duration::from_secs(60), zone_id: "z".into(), url: "u".into(), piece: None };
+        for i in 0..4 {
+            cache.put(format!("hot{i}"), entry());
+            assert!(cache.get(&format!("hot{i}")).is_some());
+        }
+        // a crawler walking fifty URLs nobody asks for again
+        for i in 0..50 {
+            cache.put(format!("walked{i}"), entry());
+        }
+        for i in 0..4 {
+            assert!(cache.get(&format!("hot{i}")).is_some(), "hot{i} stays");
+        }
+        assert!(cache.get("walked0").is_none() && cache.get("walked49").is_some());
+        // protected entries take at most four fifths: new favourites still get in
+        let cache = Cache::new(10 * 1600);
+        for i in 0..20 {
+            cache.put(format!("old{i}"), entry());
+            cache.get(&format!("old{i}"));
+        }
+        for round in 0..3 {
+            for i in 0..3 {
+                cache.put(format!("new{i}"), entry());
+                assert!(cache.get(&format!("new{i}")).is_some(), "round {round}: new{i}");
+            }
+        }
+        let inner = cache.inner.lock().unwrap();
+        assert!(inner.bytes <= 10 * 1600);
+        assert_eq!(inner.bytes, inner.map.iter().map(|(k, (e, _, _))| slot_size(k, e)).sum::<usize>());
+        assert!((0..3).all(|i| inner.map.contains_key(&format!("new{i}"))));
     }
 
     #[tokio::test]
