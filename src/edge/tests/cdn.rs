@@ -165,3 +165,84 @@ async fn headers_that_would_poison_a_kept_page_do_not_reach_the_origin() {
     assert_eq!(status(&other), (200, Some("MISS")), "another copy for another value");
     assert_eq!(asked.lock().unwrap().len(), 4);
 }
+
+/// A request over HTTP/2 or HTTP/3 (whose parsers leave `Content-Length`
+/// to the server) says one length, and its body is that long; else 400,
+/// and the origin never hears of it.
+#[tokio::test]
+async fn a_request_whose_length_is_not_one_thing_never_reaches_the_origin() {
+    let env = setup().await;
+    let (_, asked) = site(&env).await;
+    let ask = |lengths: &[&str], body: &'static str| {
+        let mut b = Request::builder().method("POST").version(hyper::Version::HTTP_3).uri("https://cdn.test/echo/post");
+        for l in lengths {
+            b = b.header("content-length", *l);
+        }
+        let req = b.header("transfer-encoding", "chunked").body(full(body)).unwrap();
+        respond(env.edge.clone(), "127.0.0.1:4000".parse().unwrap(), true, req)
+    };
+    for (lengths, body) in [(&["5", "10"][..], "hello"), (&["5"][..], "hello\r\n\r\nGET /admin HTTP/1.1"), (&["+5"][..], "hello"), (&["5"][..], "hi")] {
+        let resp = ask(lengths, body).await;
+        assert_eq!(resp.status(), 400, "{lengths:?} {body:?}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
+    let resp = ask(&["5", "5"], "hello").await;
+    assert_eq!(resp.status(), 200);
+    let seen = asked.lock().unwrap()[0].2.clone();
+    assert_eq!(seen.get_all("content-length").iter().collect::<Vec<_>>(), vec!["5"]);
+    assert!(seen.get("transfer-encoding").is_none());
+}
+
+/// The edge's own pages are not framed by other sites nor read as another type.
+#[tokio::test]
+async fn the_edges_own_pages_carry_their_security_headers() {
+    let env = setup().await;
+    let error = send(&env, "GET", "nowhere.test", "/", "Accept: text/html\r\n", "").await;
+    assert_eq!(error.status, 404);
+    assert_eq!((error.header("x-frame-options"), error.header("x-content-type-options")), (Some("SAMEORIGIN"), Some("nosniff")));
+    assert_eq!(error.header("referrer-policy"), Some("same-origin"));
+    env.store.update_setting(&env.zone, "security_level", json!("under_attack")).unwrap();
+    let challenge = send(&env, "GET", "example.com", "/", "Accept: text/html\r\nUser-Agent: Mozilla/5.0\r\n", "").await;
+    assert_eq!((challenge.status, challenge.header("x-content-type-options")), (403, Some("nosniff")), "{}", challenge.head);
+}
+
+/// A compressed page that unpacks to more than the edge rewrites is passed
+/// on as it came: never cut short with the script put in.
+#[tokio::test]
+async fn a_page_too_large_to_rewrite_is_passed_on_whole() {
+    use std::io::Write;
+    let mut page = b"<html><head></head><body>".to_vec();
+    page.resize(17 << 20, b'a');
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&page).unwrap();
+    let packed = gz.finish().unwrap();
+    let mut resp = Response::new(full(packed.clone()));
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+    resp.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    let out = rewrite_page(resp, with_script).await;
+    assert_eq!(out.headers().get(header::CONTENT_ENCODING).map(|v| v.as_bytes()), Some(&b"gzip"[..]));
+    assert_eq!(out.into_body().collect().await.unwrap().to_bytes(), packed);
+}
+
+/// What the origin said must be revalidated is not answered stale when the
+/// origin fails; `stale-if-error=N` bounds how long anything else is.
+#[tokio::test]
+async fn a_copy_that_must_be_revalidated_is_not_served_stale() {
+    let env = setup().await;
+    site(&env).await;
+    assert_eq!(status(&ask(&env, "GET", "/down/x.js", "").await), (200, Some("MISS")));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    DOWN.store(true, Ordering::SeqCst);
+    let r = ask(&env, "GET", "/down/x.js", "").await;
+    DOWN.store(false, Ordering::SeqCst);
+    assert_eq!(r.status, 503, "{}", r.head);
+    let h = |cc: &'static str| {
+        let mut h = HeaderMap::new();
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
+        h
+    };
+    assert_eq!(cache::stale_if_error(&h("max-age=60")), cache::STALE_IF_ERROR);
+    assert_eq!(cache::stale_if_error(&h("max-age=60, stale-if-error=30")), Duration::from_secs(30));
+    assert_eq!(cache::stale_if_error(&h("max-age=60, stale-if-error=999999")), cache::STALE_IF_ERROR);
+    assert_eq!(cache::stale_if_error(&h("max-age=60, proxy-revalidate")), Duration::ZERO);
+}

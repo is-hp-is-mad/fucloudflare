@@ -126,6 +126,20 @@ pub fn stale_while_revalidate(headers: &HeaderMap) -> Duration {
     Duration::from_secs(secs.unwrap_or(0).min(86400))
 }
 
+/// For how long past its freshness an answer may still be served when the
+/// origin is down or fails: not at all when the origin said it must be
+/// revalidated (`must-revalidate`, `proxy-revalidate`), as long as its
+/// `stale-if-error=N` says (at most [`STALE_IF_ERROR`]), else
+/// [`STALE_IF_ERROR`].
+pub fn stale_if_error(headers: &HeaderMap) -> Duration {
+    let cc = directives(headers);
+    if cc.iter().any(|(k, _)| k == "must-revalidate" || k == "proxy-revalidate") {
+        return Duration::ZERO;
+    }
+    let secs = cc.iter().find(|(k, _)| k == "stale-if-error").and_then(|(_, v)| v.as_ref()?.parse::<u64>().ok());
+    secs.map_or(STALE_IF_ERROR, |s| Duration::from_secs(s).min(STALE_IF_ERROR))
+}
+
 pub(super) fn split_tags<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
     values.flat_map(|v| v.split(',')).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
 }

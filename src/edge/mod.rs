@@ -113,6 +113,28 @@ const HOP_BY_HOP: &[&str] = &[
     "http2-settings",
 ];
 
+/// Whether a request's `Content-Length` says one thing: values that are
+/// all digits and all the same (several are made one). HTTP/1.1's parser
+/// refuses the others; HTTP/2 and HTTP/3 leave them to the server, and an
+/// origin, or a server after it, that reads another length than the edge
+/// did can be made to take the rest of a body for a request of its own.
+/// A `Transfer-Encoding` means nothing over HTTP/2 and HTTP/3 and goes.
+fn framing_ok(headers: &mut HeaderMap, version: hyper::Version) -> bool {
+    if version >= hyper::Version::HTTP_2 {
+        headers.remove(header::TRANSFER_ENCODING);
+    }
+    let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
+    let Some(first) = values.next().map(|v| v.as_bytes().trim_ascii().to_vec()) else { return true };
+    let digits = |v: &[u8]| !v.is_empty() && v.len() <= 19 && v.iter().all(u8::is_ascii_digit);
+    if !digits(&first) || !values.all(|v| v.as_bytes().trim_ascii() == first.as_slice()) {
+        return false;
+    }
+    if let Ok(one) = HeaderValue::from_bytes(&first) {
+        headers.insert(header::CONTENT_LENGTH, one);
+    }
+    true
+}
+
 /// Whether a request path has `.` or `..` segments, read as an origin, a
 /// Worker's URL parser or another server behind the edge may read it (`%2e`
 /// for a dot, `%2f`, `%5c` and a backslash for a slash). The edge matches its rules,
@@ -374,6 +396,8 @@ fn zh(en: &str) -> Option<&'static str> {
         "invalid method" => "请求方法无效。",
         "invalid path for warp upstream" | "invalid request URI" => "请求地址无效。",
         "missing Host header" => "请求缺少 Host 头。",
+        "conflicting Content-Length" => "请求的 Content-Length 自相矛盾。",
+        "the body is not as long as its Content-Length" => "请求体的长度与 Content-Length 不符。",
         "host is not in this accelerate node's allowlist" => "这个主机名不在本加速节点的允许列表中。",
         "there is no such endpoint on this edge" => "边缘节点上没有这个地址。",
         "this host name is not proxied by this edge" => "这个主机名没有接入本边缘节点。",
@@ -653,6 +677,10 @@ fn page_with(status: u16, title: &str, detail: &str, ray: &str, ctx: &PageCtx, s
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Language"));
+    // what Cloudflare's own pages carry: no other site frames them, nothing reads them as another type
+    resp.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp.headers_mut().insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    resp.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     resp
 }
 
@@ -1869,7 +1897,7 @@ impl Edge {
                 }
                 Some(entry) => {
                     status_label = "EXPIRED";
-                    fallback = Some(entry.clone()).filter(|e| e.stored.elapsed() < e.ttl + cache::STALE_IF_ERROR);
+                    fallback = Some(entry.clone()).filter(|e| e.stored.elapsed() < e.ttl + cache::stale_if_error(&e.headers));
                     stale = Some(entry).filter(|e| e.has_validator());
                 }
                 None => status_label = "MISS",
@@ -1890,7 +1918,7 @@ impl Edge {
                         }
                     }
                     status_label = "EXPIRED";
-                    chunk_fallback = Some(meta).filter(|e| e.stored.elapsed() < e.ttl + cache::STALE_IF_ERROR);
+                    chunk_fallback = Some(meta).filter(|e| e.stored.elapsed() < e.ttl + cache::stale_if_error(&e.headers));
                 }
             }
             break;
@@ -2406,6 +2434,10 @@ impl Edge {
         if !host_is_valid(&host) {
             return Err(EdgeError::new(400, "Bad request", "invalid Host header"));
         }
+        let version = req.version();
+        if !framing_ok(req.headers_mut(), version) {
+            return Err(EdgeError::new(400, "Bad request", "conflicting Content-Length"));
+        }
 
         // This node proving a name of its own (automatic HTTPS): whatever the
         // node's role or rules, the CA has to get its answer.
@@ -2720,7 +2752,12 @@ impl Edge {
             // connection for as long as the sender likes
             Some(n) if n <= INSPECT_LIMIT => {
                 let read = tokio::time::timeout(INSPECT_WITHIN, ReqBody::Stream(incoming).collect(INSPECT_LIMIT as usize));
-                (ReqBody::Buffered(read.await.map_err(|_| slow_body())??), None)
+                let body = read.await.map_err(|_| slow_body())??;
+                // (HTTP/3 does not hold a body to its length: what was inspected is what the origin gets)
+                if body.len() as u64 != n {
+                    return Err(EdgeError::new(400, "Bad request", "the body is not as long as its Content-Length"));
+                }
+                (ReqBody::Buffered(body), None)
             }
             None if has_body_method && !zone.zone.paused => {
                 // Chunked / unknown-length bodies still get WAF inspection up to INSPECT_LIMIT.
@@ -3074,11 +3111,14 @@ async fn rewrite_page(resp: Response<Body>, change: impl FnOnce(&[u8]) -> Option
     Response::from_parts(parts, full(Bytes::from(page)))
 }
 
+/// A page decompressed, if it is no more than four times [`INJECT_LIMIT`]:
+/// a larger one (or a bomb) is left as it came, never cut short.
 fn decode(mut r: impl std::io::Read) -> Option<Vec<u8>> {
     use std::io::Read;
+    let limit = INJECT_LIMIT as u64 * 4;
     let mut out = Vec::new();
-    r.by_ref().take(INJECT_LIMIT as u64 * 4).read_to_end(&mut out).ok()?;
-    Some(out)
+    r.by_ref().take(limit + 1).read_to_end(&mut out).ok()?;
+    (out.len() as u64 <= limit).then_some(out)
 }
 
 /// The page with the script tag in it; nothing if it already has it or has

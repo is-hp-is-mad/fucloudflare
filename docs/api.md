@@ -546,6 +546,13 @@ behind Cloudflare sends that does is dropped. Origins receive `fcf-connecting-ip
 (and, for software written for Cloudflare, `cf-connecting-ip` and `cf-ipcountry`); more, or fewer,
 with [Managed Transforms](#managed-transforms).
 
+The edge's own error pages carry `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`
+and `Referrer-Policy: same-origin`; challenge and waiting room pages `X-Content-Type-Options: nosniff`.
+A request over HTTP/2 or HTTP/3 whose `Content-Length` values differ or are no number, or whose body
+is not as long as it says, is refused (`400`) before it reaches the origin (HTTP/1.1's parser refuses
+those already); the same value written more than once becomes one, and a `Transfer-Encoding` on
+such a request is dropped.
+
 ### The managed ruleset
 
 The managed ruleset scores a request rather than matching it whole, so that real attacks are
@@ -1366,6 +1373,10 @@ More of the cache:
   its freshness an expired copy is answered at once (`fcf-cache-status: UPDATING`) while one
   background request fetches a new one. Range requests, and requests made while the background queue
   is full, go to the origin as usual.
+- The origin failing (unreachable, a timeout, `500`, `502`, `503`, `504`): a copy expired less than a
+  day ago is answered (`STALE`), or less than N seconds ago with `stale-if-error=N` in its
+  `Cache-Control`. A copy whose `Cache-Control` has `must-revalidate` or `proxy-revalidate` is never
+  answered stale this way: the visitor gets the origin's error.
 - Cache rules decide what is cached (see [Rules](#rules)); their `ignore_query` keeps one copy per path.
 - Cache Deception Armor (zone setting `cache_deception_armor`, `on` by default; `off` caches as before
   and as Cloudflare does by default): an answer cached for its path's file extension alone (no

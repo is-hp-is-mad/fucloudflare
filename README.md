@@ -588,6 +588,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 - 重验证：缓存过期且带 `ETag`/`Last-Modified` 时向源站发条件请求，304 则续期（`REVALIDATED`）；客户端的 `If-None-Match`/`If-Modified-Since` 可直接由缓存回 304。
 - Range：缓存里有完整对象时，单段 Range 请求直接切片返回 206（`If-Range` 不匹配或多段时返回整个对象）；缓存里没有时原样转给源站，其应答不入缓存。
 - 源站故障：源站连不上、超时或返回 500/502/503/504 时，过期不超过 24 小时的缓存副本照常返回（`STALE`）。
+  源站的 `Cache-Control` 带 `stale-if-error=N` 时只在过期 N 秒内这样返回（最多 24 小时）；带 `must-revalidate` 或 `proxy-revalidate` 的副本过期后不再当 `STALE` 返回，访客拿到源站的错误。
 - 没有 `Content-Length` 的响应（如源站边压缩边发送）在 8 MiB 以内时读完后入缓存，更大的照常流式透传。
 - 回源请求带 `fcf-ipcountry` 和 `cf-ipcountry`（访客国家，需要 GeoIP 库；客户端自带的同名头会被去掉）；`True-Client-IP`、大洲和省 / 州等更多的头见"托管改写（Managed Transforms）"。
 - gRPC：区域设置 `grpc` 开启时（默认），gRPC 请求以 HTTP/2 回源（源站用 TLS 时须支持 ALPN `h2`，明文时须支持 h2c），
@@ -630,6 +631,9 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 
 - 缓存：默认只缓存静态扩展名（js/css/图片/字体等），或源站显式返回 `Cache-Control: public` / `s-maxage`；
   遵守 `no-store/private/no-cache`、`Set-Cookie`、`Vary`。响应头 `fcf-cache-status`: `HIT / MISS / EXPIRED / REVALIDATED / STALE / UPDATING / BYPASS / DYNAMIC`（边缘自己应答的为 `NONE`）。
+- 请求长度：经 HTTP/2、HTTP/3 来的请求，`Content-Length` 有多个不同的值、不是纯数字，或请求体与它声明的长度不符时返回 400，不转给源站
+  （HTTP/1.1 的解析器本来就拒绝这些）；同样的值写了几遍的合成一个，HTTP/2、HTTP/3 请求里的 `Transfer-Encoding` 去掉。
+- 边缘自己的错误页带 `X-Frame-Options: SAMEORIGIN`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin`；验证页和排队页带 `X-Content-Type-Options: nosniff`。
 - 防缓存投毒：可能走缓存的 GET/HEAD 请求（区域没暂停、没开开发模式、没有 `Authorization`），访客自带的这些请求头不转给源站：
   `X-Forwarded-Host`、`X-Forwarded-Server`、`X-Forwarded-Scheme`、`X-Forwarded-Port`、`X-Forwarded-Prefix`、`X-Forwarded-SSL`、`X-Host`、`X-Original-Host`、
   `X-Original-URL`、`X-Rewrite-URL`、`X-HTTP-Method-Override`、`X-HTTP-Method`、`X-Method-Override`、`Forwarded`。很多框架按它们生成页面里的链接、跳转或改请求方法，
