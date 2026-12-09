@@ -709,6 +709,40 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
+/// Request headers that frameworks build a page's links, redirects or
+/// method from (Rails, Symfony, Laravel, Django, Express behind a proxy),
+/// and that no browser sends. On a request whose answer may be kept, they
+/// would make a page for every visitor out of one visitor's headers that
+/// are not part of its key (cache poisoning: `X-Forwarded-Host: evil` and
+/// the cached page's script links point elsewhere).
+const UNKEYED_OVERRIDES: &[&str] = &[
+    "x-forwarded-host",
+    "x-forwarded-server",
+    "x-forwarded-scheme",
+    "x-forwarded-port",
+    "x-forwarded-prefix",
+    "x-forwarded-ssl",
+    "x-host",
+    "x-original-host",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+    "forwarded",
+];
+
+/// Take the visitor's [`UNKEYED_OVERRIDES`] off a request the cache may
+/// answer or keep, before the zone's rules and Worker (which may still set
+/// them for the origin): those a cache rule of the zone keys on stay.
+fn strip_unkeyed_overrides(headers: &mut HeaderMap, zone: &ZoneSnap) {
+    for name in UNKEYED_OVERRIDES {
+        if headers.contains_key(*name) && !zone.cache_rules.iter().any(|(r, _)| r.cache_key_headers.iter().any(|k| k == name)) {
+            headers.remove(*name);
+        }
+    }
+}
+
 /// Read a whole body, failing once it exceeds `limit` bytes.
 /// A body read whole, up to `limit` bytes. A body in one piece (what the
 /// cache and most small answers send) is handed back as it is, not copied:
@@ -1761,13 +1795,20 @@ impl Edge {
         let rule = zone.cache_rules.iter().find(|(_, e)| e.matches(&info)).map(|(r, _)| r);
         let (force, ttl_override) = (rule.is_some_and(|r| r.cache), rule.and_then(|r| r.edge_ttl).map(u64::from));
         let keyed: &[String] = rule.map_or(&[], |r| &r.cache_key_headers);
+        let armor = settings.cache_deception_armor != "off";
         // (a tier fetch is cached by the accelerate node that asked, not here)
         let eligible = leg != Leg::ForNode && !zone.zone.paused && !settings.development_mode && cache::request_cacheable(&method, &headers);
         // a rule may keep one copy whatever the query string, and one per
         // value of the headers and cookies it names
         let custom = rule.map(|r| cachekey::part(&r.cache_key_headers, &r.cache_key_cookies, &headers)).unwrap_or_default();
-        let path = if rule.is_some_and(|r| r.ignore_query) { &info.path } else { &uri };
-        let key = cache::cache_key(info.ssl, &info.host, path, &custom, &headers);
+        let path = if rule.is_some_and(|r| r.ignore_query) {
+            std::borrow::Cow::Borrowed(info.path.as_str())
+        } else if settings.cache_ignore_tracking_params {
+            cache::without_tracking(&uri)
+        } else {
+            std::borrow::Cow::Borrowed(uri.as_str())
+        };
+        let key = cache::cache_key(info.ssl, &info.host, &path, &custom, &headers);
         // a key the visitor's values made too long is neither looked up nor stored
         let use_cache = eligible && rule.is_none_or(|r| r.cache) && (custom.is_empty() || cachekey::fits(&key));
         let conditional = Conditional::of(&headers);
@@ -2109,7 +2150,7 @@ impl Edge {
                     merged.insert(name, v.clone());
                 }
             }
-            let ttl = match cache::decide(&info.path, entry.status, &merged, force, ttl_override, keyed) {
+            let ttl = match cache::decide(&info.path, entry.status, &merged, force, ttl_override, keyed, armor) {
                 Decision::Store(ttl) => ttl,
                 _ => entry.ttl,
             };
@@ -2134,7 +2175,7 @@ impl Edge {
         let (mut parts, body) = resp.into_parts();
         strip_hop_by_hop(&mut parts.headers);
         let decision = if storable {
-            cache::decide(&info.path, parts.status, &parts.headers, force, ttl_override, keyed)
+            cache::decide(&info.path, parts.status, &parts.headers, force, ttl_override, keyed, armor)
         } else {
             Decision::Dynamic
         };
@@ -2703,6 +2744,9 @@ impl Edge {
         // the Web Analytics beacon goes into the zone's pages (crate::edge::webanalytics)
         let wants_beacon = webanalytics::wanted(settings, zone.zone.paused, &parts.method);
         let mut headers = parts.headers;
+        if !zone.zone.paused && !settings.development_mode && cache::request_cacheable(&parts.method, &headers) {
+            strip_unkeyed_overrides(&mut headers, zone);
+        }
         // Access (crate::edge::access): after the firewall rules (where they run: a paused
         // zone has none), before the waiting room, the cache, snippets, Workers and the origin
         let access_host = info.host.clone();

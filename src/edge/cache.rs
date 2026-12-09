@@ -202,25 +202,34 @@ fn bucket_allows(key: &str, coding: &str) -> bool {
     }
 }
 
-/// Query parameters that only tell where a visitor came from: never part of the key.
+/// Query parameters that only tell where a visitor came from: left out of
+/// the key where the zone asks for it (see [`without_tracking`]).
 fn tracking(param: &str) -> bool {
     let name = param.split('=').next().unwrap_or("").to_ascii_lowercase();
     name.starts_with("utm_") || matches!(name.as_str(), "fbclid" | "gclid" | "dclid" | "msclkid" | "yclid" | "mc_eid" | "_ga" | "igshid" | "spm")
 }
 
-/// The key of a request: scheme, host, path and query (without tracking
-/// parameters), what a cache rule adds (`custom`, from
+/// A path and query without the tracking parameters (`utm_*`, `fbclid`,
+/// `gclid` and the like), for the key of a zone whose setting
+/// `cache_ignore_tracking_params` is on. Only there: the origin still gets
+/// them, and a page that shows them (a hidden form field, a canonical link)
+/// would otherwise go to every visitor as the one a crafted link made.
+pub fn without_tracking(uri: &str) -> std::borrow::Cow<'_, str> {
+    match uri.split_once('?') {
+        Some((path, query)) if query.split('&').any(tracking) => {
+            let kept: Vec<&str> = query.split('&').filter(|p| !p.is_empty() && !tracking(p)).collect();
+            if kept.is_empty() { path.to_string().into() } else { format!("{path}?{}", kept.join("&")).into() }
+        }
+        _ => uri.into(),
+    }
+}
+
+/// The key of a request: scheme, host, path and query (as they are: see
+/// [`without_tracking`]), what a cache rule adds (`custom`, from
 /// crate::edge::cachekey; empty for most), and which compressions the
 /// client takes. `custom` goes before the compression part so that
 /// [`identity_key`] still finds the copy every compression shares.
 pub fn cache_key(ssl: bool, host: &str, uri: &str, custom: &str, req_headers: &HeaderMap) -> String {
-    let uri = match uri.split_once('?') {
-        Some((path, query)) if query.split('&').any(tracking) => {
-            let kept: Vec<&str> = query.split('&').filter(|p| !p.is_empty() && !tracking(p)).collect();
-            if kept.is_empty() { path.to_string() } else { format!("{path}?{}", kept.join("&")) }
-        }
-        _ => uri.to_string(),
-    };
     format!("{}|{host}{uri}{custom}|{ENC}{}", if ssl { "https" } else { "http" }, accept_encoding_bucket(req_headers))
 }
 
@@ -268,17 +277,46 @@ fn candidates(key: &str) -> Vec<String> {
     out
 }
 
+/// Whether `path` names a file of one of the extensions cached by default.
+/// With `armor` (Cache Deception Armor), the way an origin may read the
+/// path counts: a last segment's `;parameters` are not part of its name
+/// (`/account;x.css` is `/account` to Tomcat and Spring), and a path with
+/// encoded separators (`/account%2fx.css`, `%3b`, `%5c`, `%3f`, `%23`,
+/// `%00`) is no file at all.
+pub fn static_path(path: &str, armor: bool) -> bool {
+    let mut name = path.rsplit('/').next().unwrap_or("");
+    if armor {
+        let lower = path.to_ascii_lowercase();
+        if ["%2f", "%5c", "%3b", "%3f", "%23", "%00"].iter().any(|s| lower.contains(s)) {
+            return false;
+        }
+        name = name.split(';').next().unwrap_or("");
+    }
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    ext.is_some_and(|e| STATIC_EXT.contains(&e.as_str()))
+}
+
+/// Media types no file of a [`STATIC_EXT`] extension is served as: a page
+/// or an API answer under such a path is the origin answering a path it
+/// read as something else (Cache Deception Armor).
+fn page_like(headers: &HeaderMap) -> bool {
+    let ctype = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let media = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(media.as_str(), "text/html" | "application/xhtml+xml" | "application/json" | "application/ld+json" | "text/json")
+}
+
 /// `force` makes any content type eligible ("cache everything"); `ttl`
 /// overrides the origin's freshness directives. `keyed`: the request
 /// headers a cache rule made part of the key (lower case), which the
-/// origin's `Vary` may name too.
-pub fn decide(path: &str, status: StatusCode, headers: &HeaderMap, force: bool, ttl: Option<u64>, keyed: &[String]) -> Decision {
+/// origin's `Vary` may name too. `armor`: Cache Deception Armor (see
+/// [`static_path`] and [`page_like`]) for what is cached for its extension
+/// alone.
+pub fn decide(path: &str, status: StatusCode, headers: &HeaderMap, force: bool, ttl: Option<u64>, keyed: &[String], armor: bool) -> Decision {
     let cc = directives(headers);
     let has = |name: &str| cc.iter().any(|(k, _)| k == name);
     let secs = |name: &str| cc.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.as_ref()?.parse::<u64>().ok());
 
-    let ext = path.rsplit('/').next().and_then(|f| f.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
-    let is_static = ext.is_some_and(|e| STATIC_EXT.contains(&e.as_str()));
+    let is_static = static_path(path, armor) && !(armor && page_like(headers));
     let explicit = has("public") || secs("s-maxage").is_some();
     if !is_static && !explicit && !force {
         return Decision::Dynamic;
@@ -1155,11 +1193,11 @@ mod tests {
     #[test]
     fn decisions() {
         let ok = StatusCode::OK;
-        let decide = |p, s, h: &HeaderMap| super::decide(p, s, h, false, None, &[]);
+        let decide = |p, s, h: &HeaderMap| super::decide(p, s, h, false, None, &[], false);
         let html = h(&[("cache-control", "private")]);
-        assert_eq!(super::decide("/index.html", ok, &h(&[]), true, None, &[]), Decision::Store(Duration::from_secs(7200)));
-        assert_eq!(super::decide("/index.html", ok, &html, true, None, &[]), Decision::Bypass);
-        assert_eq!(super::decide("/index.html", ok, &html, true, Some(30), &[]), Decision::Store(Duration::from_secs(30)));
+        assert_eq!(super::decide("/index.html", ok, &h(&[]), true, None, &[], false), Decision::Store(Duration::from_secs(7200)));
+        assert_eq!(super::decide("/index.html", ok, &html, true, None, &[], false), Decision::Bypass);
+        assert_eq!(super::decide("/index.html", ok, &html, true, Some(30), &[], false), Decision::Store(Duration::from_secs(30)));
         assert_eq!(decide("/a/app.js", ok, &h(&[])), Decision::Store(Duration::from_secs(7200)));
         assert_eq!(decide("/index.html", ok, &h(&[])), Decision::Dynamic);
         assert_eq!(decide("/api", ok, &h(&[("cache-control", "max-age=60")])), Decision::Dynamic);
@@ -1179,12 +1217,41 @@ mod tests {
         let keyed = ["accept-language".to_string()];
         let vary = h(&[("vary", "Accept-Encoding, Accept-Language")]);
         assert_eq!(decide("/a.css", ok, &vary), Decision::Bypass);
-        assert!(matches!(super::decide("/a.css", ok, &vary, false, None, &keyed), Decision::Store(_)));
+        assert!(matches!(super::decide("/a.css", ok, &vary, false, None, &keyed, false), Decision::Store(_)));
         for other in ["Accept-Language, Cookie", "*", "Accept-Language-X"] {
-            assert_eq!(super::decide("/a.css", ok, &h(&[("vary", other)]), false, None, &keyed), Decision::Bypass, "{other}");
+            assert_eq!(super::decide("/a.css", ok, &h(&[("vary", other)]), false, None, &keyed, false), Decision::Bypass, "{other}");
         }
         assert_eq!(decide("/a.css", StatusCode::NOT_FOUND, &h(&[])), Decision::Store(Duration::from_secs(180)));
         assert_eq!(decide("/a.css", StatusCode::INTERNAL_SERVER_ERROR, &h(&[])), Decision::Dynamic);
+    }
+
+    #[test]
+    fn the_armor_reads_a_path_as_an_origin_may_and_keeps_no_page_for_its_extension() {
+        for (path, plain, armored) in [
+            ("/a/app.js", true, true),
+            ("/a/app.JS", true, true),
+            ("/account;x.css", true, false),
+            ("/font;v=2/a.woff2", true, true),
+            ("/account%2fx.css", true, false),
+            ("/account%5Cx.css", true, false),
+            ("/account%3fx.css", true, false),
+            ("/account.php/x.css", true, true),
+            ("/index.html", false, false),
+        ] {
+            assert_eq!((static_path(path, false), static_path(path, true)), (plain, armored), "{path}");
+        }
+        let ok = StatusCode::OK;
+        let page = h(&[("content-type", "text/html; charset=utf-8")]);
+        assert_eq!(super::decide("/account.php/x.css", ok, &page, false, None, &[], true), Decision::Dynamic);
+        assert_eq!(super::decide("/account.php/x.css", ok, &page, false, None, &[], false), Decision::Store(Duration::from_secs(7200)));
+        let json = h(&[("content-type", "application/json")]);
+        assert_eq!(super::decide("/api/me.png", StatusCode::NOT_FOUND, &json, false, None, &[], true), Decision::Dynamic);
+        // what the origin or a rule says may be kept still is
+        let public = h(&[("content-type", "text/html"), ("cache-control", "public, max-age=60")]);
+        assert_eq!(super::decide("/a.css", ok, &public, false, None, &[], true), Decision::Store(Duration::from_secs(60)));
+        assert_eq!(super::decide("/a.css", ok, &page, true, None, &[], true), Decision::Store(Duration::from_secs(7200)));
+        let css = h(&[("content-type", "text/css")]);
+        assert_eq!(super::decide("/a.css", ok, &css, false, None, &[], true), Decision::Store(Duration::from_secs(7200)));
     }
 
     #[test]
@@ -1296,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_leave_out_tracking_and_share_uncompressed_copies() {
+    fn keys_keep_tracking_unless_asked_and_share_uncompressed_copies() {
         let ae = |v: &str| {
             let mut h = HeaderMap::new();
             if !v.is_empty() {
@@ -1304,9 +1371,12 @@ mod tests {
             }
             h
         };
-        let k = cache_key(true, "a.test", "/x.js?v=2&utm_source=tw&fbclid=1", "", &ae("gzip, br"));
+        // the origin gets them and may show them: part of the key unless the zone says otherwise
+        assert_eq!(cache_key(true, "a.test", "/x.js?utm_medium=a", "", &ae("")), "https|a.test/x.js?utm_medium=a|ae=");
+        let k = cache_key(true, "a.test", &without_tracking("/x.js?v=2&utm_source=tw&fbclid=1"), "", &ae("gzip, br"));
         assert_eq!(k, "https|a.test/x.js?v=2|ae=br,gzip");
-        assert_eq!(cache_key(true, "a.test", "/x.js?utm_medium=a", "", &ae("")), "https|a.test/x.js|ae=");
+        assert_eq!(cache_key(true, "a.test", &without_tracking("/x.js?utm_medium=a"), "", &ae("")), "https|a.test/x.js|ae=");
+        assert_eq!(without_tracking("/x.js?v=2"), "/x.js?v=2");
         assert_eq!(identity_key(&k).as_deref(), Some("https|a.test/x.js?v=2|ae="));
         assert_eq!(identity_key("https|a.test/x.js|ae="), None);
         assert_eq!(identity_key("warp|some|key"), None, "other keys are left alone");
@@ -1441,7 +1511,7 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
         let (en, de) = ("\u{1f}hx-lang=en", "\u{1f}hx-lang=de");
-        let k_en = cache_key(true, "a.test", "/p?v=1&utm_source=x", en, &h);
+        let k_en = cache_key(true, "a.test", &without_tracking("/p?v=1&utm_source=x"), en, &h);
         assert_eq!(k_en, "https|a.test/p?v=1\u{1f}hx-lang=en|ae=gzip");
         assert_eq!(identity_key(&k_en).as_deref(), Some("https|a.test/p?v=1\u{1f}hx-lang=en|ae="), "the part stays in the shared key");
 

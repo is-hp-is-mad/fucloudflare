@@ -1003,6 +1003,8 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `non_secret_request_headers` | `[]`, or at most 64 header names (any case, each once): the request headers the zone's transform rules set whose values are no secret, so accelerate nodes started with their credential are sent them; see [What accelerate nodes are not sent](#what-accelerate-nodes-are-not-sent) |
 | `cache_chunking` | `0` (off), or `524288` to `33554432` bytes: objects of at least this size are cached in 512 KiB chunks, see [Cache](#large-objects-in-chunks) |
 | `cache_reserve` | `off`, `on`: what the disk tier lets go of the zone is kept in the nodes' Cache Reserve, see [Cache Reserve](#cache-reserve) |
+| `cache_deception_armor` | `on` (default), `off`: Cache Deception Armor, see [Cache](#cache) |
+| `cache_ignore_tracking_params` | `false` (default), `true`: tracking parameters (`utm_*`, `fbclid`, `gclid`, …) are left out of the cache key, see [Cache](#cache) |
 | `early_hints_links` | `[]`, or at most 16 `Link` header entries added to the zone's HTML pages: see [Preload hints](#preload-hints-instead-of-early-hints) |
 | `image_resizing` | `false`, `true`: `/cdn-cgi/image/<options>/<path>` serves the zone's own images resized, see [Image resizing](#image-resizing) |
 | `api_shield_schema_action` | `none`, `log`, `block`: what to do with a request whose body breaks its API operation's schema, see [API Shield](#api-shield) |
@@ -1365,6 +1367,26 @@ More of the cache:
   background request fetches a new one. Range requests, and requests made while the background queue
   is full, go to the origin as usual.
 - Cache rules decide what is cached (see [Rules](#rules)); their `ignore_query` keeps one copy per path.
+- Cache Deception Armor (zone setting `cache_deception_armor`, `on` by default; `off` caches as before
+  and as Cloudflare does by default): an answer cached for its path's file extension alone (no
+  `public` or `s-maxage` from the origin, no cache rule) is not kept when it is HTML or JSON
+  (`text/html`, `application/xhtml+xml`, `application/json`, `application/ld+json`, `text/json`). The
+  `;parameters` of the last path segment are not part of its name (`/account;x.css` has no extension),
+  and a path with an encoded separator (`%2f`, `%5c`, `%3b`, `%3f`, `%23`, `%00`) is cached for its
+  extension never. These are paths an origin reads as a page (`/account`) that would otherwise be kept
+  as a file and handed to the next visitor.
+- Tracking parameters stay in the key by default: the origin gets them and may write them into the
+  page. With the zone setting `cache_ignore_tracking_params` on, `utm_*`, `fbclid`, `gclid`, `dclid`,
+  `msclkid`, `yclid`, `mc_eid`, `_ga`, `igshid` and `spm` are left out of the key (the origin still
+  gets them).
+- Headers that frameworks build links, redirects or the method from, and that browsers never send,
+  are taken off GET and HEAD requests the cache may answer (zone not paused, no development mode, no
+  `Authorization`) before the zone's rules: `X-Forwarded-Host`, `X-Forwarded-Server`,
+  `X-Forwarded-Scheme`, `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Forwarded-SSL`, `X-Host`,
+  `X-Original-Host`, `X-Original-URL`, `X-Rewrite-URL`, `X-HTTP-Method-Override`, `X-HTTP-Method`,
+  `X-Method-Override` and `Forwarded`. They are not part of the key, so one visitor's values would end
+  up in everybody's copy. A header a cache rule of the zone keys on (`cache_key_headers`) is kept, and
+  transform rules, snippets and Workers may still set any of them for the origin.
 - Tiered cache: with the zone setting `cache_tier_node` naming a node, every other node fetches the
   zone's GET and HEAD requests through that node (over HTTPS, the way a visitor would ask it), so
   its cache serves the whole fleet and only it asks the origin; pick one close to the origin. While
@@ -1767,8 +1789,9 @@ curl -s -X POST $BASE/zones/$ZONE/redirect_rules -H "Authorization: Bearer $TOKE
 
 #### Custom cache keys
 
-By default a cached copy is keyed by scheme, host, path and query (without tracking parameters such
-as `utm_*`) and the compressions the client takes. A cache rule can add the values of some request
+By default a cached copy is keyed by scheme, host, path and query (tracking parameters such as
+`utm_*` too, unless the zone setting `cache_ignore_tracking_params` is on) and the compressions the
+client takes. A cache rule can add the values of some request
 headers and cookies, for an origin that answers differently by them (a language, a device class, an
 A/B variant held in a cookie): each value then gets a copy of its own.
 

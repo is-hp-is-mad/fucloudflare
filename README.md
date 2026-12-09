@@ -224,6 +224,8 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `cache_tier_node` | 节点名（默认空） | 分层缓存：其他节点的 GET/HEAD 请求经这个节点回源（HTTPS，按访客的方式请求它），它的缓存供全机群共用，源站只被它请求；该节点刚失败过时改为直接回源。建议选离源站近的节点。保存时不检查节点是否存在：写的不是机群里的节点、在它自己身上、或请求已被回源规则或记录的 `origin.node` 送去别处时，不分层（面板：域名 → 缓存 → 分层缓存） |
 | `cache_chunking` | 字节（默认 0） | 大文件分片缓存：不小于这个大小的对象按 512 KiB 一片存进边缘缓存，Range 请求只读涉及的片；0 为关闭，否则 524288 到 33554432（见"缓存"里的"大文件分片"；面板：域名 → 缓存 → 大文件分片） |
 | `cache_reserve` | `off`（默认）/ `on` | Cache Reserve：节点磁盘层淘汰的这个域名的对象移进节点的 Cache Reserve 目录，再有人访问时从那里读回、放回上层，见"缓存"里的"Cache Reserve"（面板：域名 → 缓存 → Cache Reserve） |
+| `cache_deception_armor` | `on`（默认）/ `off` | 缓存欺骗防护（Cloudflare 的 Cache Deception Armor）：只凭路径扩展名缓存的应答（源站没给 `public` / `s-maxage`、也没有缓存规则），是 HTML 或 JSON 时不缓存；路径最后一段 `;` 后面的部分不算扩展名，带编码分隔符（`%2f`、`%5c`、`%3b`、`%3f`、`%23`、`%00`）的路径不按扩展名缓存。防的是 `/account/x.css`、`/account;x.css` 这种源站当作 `/account` 应答、却被当成静态文件存下来给下一个访客的路径。`off` 和以前一样 |
+| `cache_ignore_tracking_params` | bool（默认关） | 缓存键去掉跟踪参数（`utm_*`、`fbclid`、`gclid`、`dclid`、`msclkid`、`yclid`、`mc_eid`、`_ga`、`igshid`、`spm`）：不同推广链接共用一份副本。回源时照样带着这些参数，源站要是把它们写进页面，第一个访客链接里的值就会给所有人，所以默认不去掉 |
 | `early_hints_links` | 字符串数组（默认空，最多 16 条） | 预加载提示：给这个域名的 HTML 页面（200 应答）加上 `Link` 头，见"预加载提示（代替 Early Hints）"（面板：域名 → 缓存 → 预加载提示） |
 | `image_resizing` | bool（默认关） | 图片缩放：`/cdn-cgi/image/<参数>/<路径>` 返回本站图片缩放、转换格式后的结果，见"图片缩放"（面板：域名 → 缓存 → 图片缩放） |
 | `api_shield_schema_action` / `api_shield_fallthrough_action` | `none`(默认) / `log` / `block` | 请求体不符合接口的 schema、请求不匹配任何登记的接口时怎么处理，见"API Shield" |
@@ -628,6 +630,11 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 
 - 缓存：默认只缓存静态扩展名（js/css/图片/字体等），或源站显式返回 `Cache-Control: public` / `s-maxage`；
   遵守 `no-store/private/no-cache`、`Set-Cookie`、`Vary`。响应头 `fcf-cache-status`: `HIT / MISS / EXPIRED / REVALIDATED / STALE / UPDATING / BYPASS / DYNAMIC`（边缘自己应答的为 `NONE`）。
+- 防缓存投毒：可能走缓存的 GET/HEAD 请求（区域没暂停、没开开发模式、没有 `Authorization`），访客自带的这些请求头不转给源站：
+  `X-Forwarded-Host`、`X-Forwarded-Server`、`X-Forwarded-Scheme`、`X-Forwarded-Port`、`X-Forwarded-Prefix`、`X-Forwarded-SSL`、`X-Host`、`X-Original-Host`、
+  `X-Original-URL`、`X-Rewrite-URL`、`X-HTTP-Method-Override`、`X-HTTP-Method`、`X-Method-Override`、`Forwarded`。很多框架按它们生成页面里的链接、跳转或改请求方法，
+  浏览器从不发；它们又不在缓存键里，留着就能让一个访客的值进所有人拿到的副本。缓存规则的 `cache_key_headers` 写了的照样转发（每个值各一份副本）；
+  转换规则、Snippets 和 Worker 之后再设的也照样转发；POST 等不走缓存的请求不受影响。
 - HTTPS：优先使用上传的证书，其次是自动签发的托管证书，都没有则为托管域名即时生成自签名证书（见"证书"一节）。
 - DNS：根域名可以建 CNAME（CNAME 拉平）：应答时不返回 CNAME，而是目标的 A/AAAA；目标在本服务托管的区域内时直接查，
   否则由后台每分钟用系统解析器解析一次。根域名的 CNAME 可以和 MX/TXT 等记录并存，但不能和 A/AAAA 并存。

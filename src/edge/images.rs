@@ -408,7 +408,7 @@ fn cache_ttl(uri: &str, headers: &HeaderMap) -> Option<Duration> {
         return None;
     }
     let path = uri.split('?').next().unwrap_or(uri);
-    match cache::decide(path, StatusCode::OK, headers, true, None, &[]) {
+    match cache::decide(path, StatusCode::OK, headers, true, None, &[], false) {
         Decision::Store(ttl) => Some(ttl),
         _ => None,
     }
