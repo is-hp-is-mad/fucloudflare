@@ -1894,6 +1894,10 @@ const ZONE = {
       card("缓存", "", setRow("开发模式", "临时绕过边缘缓存，所有请求直接回源。", sw("development_mode", z.settings.development_mode, "开发模式")) +
         setRow("清除全部缓存", "清除这个域名在所有节点上的缓存对象；其余节点随配置同步清除。", btn("purge", "清除全部缓存")) +
         setRow("按 URL 清除", "每行一个完整 URL。", `<textarea id="purgeUrls" placeholder="https://${esc(z.name)}/app.js" spellcheck="false" aria-label="要清除的 URL"></textarea>${btn("purgeFiles", "清除这些 URL")}`, "stack")) +
+      card("缓存键", "", setRow("缓存欺骗防护", "只因路径像静态文件（扩展名）才缓存的应答，源站给的是网页或接口数据（HTML、JSON）时不缓存，防止别人用 /account/x.css 这种地址骗边缘把私人页面缓存给所有人。源站明确允许缓存（public、s-maxage）或缓存规则指定的不受影响。",
+          sel("cache_deception_armor", z.settings.cache_deception_armor === "off" ? "off" : "on", [["on", "开启"], ["off", "关闭"]], "缓存欺骗防护")) +
+        setRow("忽略跟踪参数", "缓存键里去掉 utm_*、fbclid、gclid 这类跟踪参数，同一个页面不管从哪个推广链接来都只存一份，命中率更高。源站照样收到这些参数；页面内容会随这些参数变的不要开。",
+          sw("cache_ignore_tracking_params", z.settings.cache_ignore_tracking_params, "忽略跟踪参数"))) +
       card("分层缓存", "", setRow("上层节点", "其他节点的 GET / HEAD 请求经这个节点回源（回源规则另指了源站的除外），它的缓存供全机群共用，源站只被它请求；它刚失败过时各节点改为直接回源。建议选离源站近的节点。留空为不分层，每个节点各自回源。",
         `<input data-set="cache_tier_node" value="${esc(tier)}" list="tierNodes" placeholder="节点名" spellcheck="false" aria-label="分层缓存的上层节点"${ro}><datalist id="tierNodes">${names.map(n => `<option value="${esc(n)}">`).join("")}</datalist>` +
         (unknown ? '<span class="hint">没有这个名字的节点：各节点照常直接回源。</span>' : ""))) +
@@ -5174,6 +5178,11 @@ const I18N_EN = {
   "服务节点": "Serving nodes",
   "快捷操作": "Quick actions",
   "开发模式": "Development mode",
+  "缓存键": "Cache key",
+  "缓存欺骗防护": "Cache Deception Armor",
+  "只因路径像静态文件（扩展名）才缓存的应答，源站给的是网页或接口数据（HTML、JSON）时不缓存，防止别人用 /account/x.css 这种地址骗边缘把私人页面缓存给所有人。源站明确允许缓存（public、s-maxage）或缓存规则指定的不受影响。": "An answer cached only because its path looks like a static file (its extension) is not kept when the origin sends a page or API data (HTML, JSON), so that an address like /account/x.css cannot trick the edge into caching a private page for everybody. Answers the origin marks cacheable (public, s-maxage) or that a cache rule names are not affected.",
+  "忽略跟踪参数": "Ignore tracking parameters",
+  "缓存键里去掉 utm_*、fbclid、gclid 这类跟踪参数，同一个页面不管从哪个推广链接来都只存一份，命中率更高。源站照样收到这些参数；页面内容会随这些参数变的不要开。": "Leave tracking parameters such as utm_*, fbclid and gclid out of the cache key: one copy of a page whatever campaign link it came from, for a higher hit rate. The origin still gets them; leave it off where a page changes with them.",
   "临时绕过边缘缓存，所有请求直接回源。": "Bypass the edge cache for a while: every request goes to the origin.",
   "清除缓存": "Purge cache",
   "清除这个域名在所有节点上的缓存对象。": "Remove this domain's cached objects on every node.",
@@ -7059,7 +7068,7 @@ const I18N_EN = {
   "记录指定的回源节点没有登记 IPv4/IPv6 地址：在“节点”里补上它的地址。": "The origin node the record names has no IPv4/IPv6 address: add its address under \"Nodes\".",
   "CNAME 指向的是本 CDN 上另一个账户的站点：只能指向同一账户的域名，或者改成源站自己的地址。": "The CNAME points to a site of another account on this CDN: point it only at domains of the same account, or use the origin's own address.",
   "这个域名的改写规则给源站设了加速节点没有的请求头，要经完整节点回源；现在连不上完整节点。": "This domain's transform rules set request headers for the origin that the accelerate node does not hold, so it must reach the origin through a full node; no full node can be reached now.",
-  "这个域名的转换规则给源站设了加速节点没有的请求头，要经完整节点回源；现在没有可用的完整节点。": "This domain's transform rules set request headers for the origin that the accelerate node does not hold, so it must reach the origin through a full node; no full node is available now.",
+  "这个域名的改写规则给源站设了加速节点没有的请求头，要经完整节点回源；现在没有可用的完整节点。": "This domain's transform rules set request headers for the origin that the accelerate node does not hold, so it must reach the origin through a full node; no full node is available now.",
   "这条记录的源站地址是处理请求的边缘节点自己的公网 IP（在 FUCF_EDGE_IPS 里），fucf 会把它当作回环而拒绝回源。修复：在该记录的回源设置里把“回源节点”(origin_node) 设为这个节点，同一节点上会改为回源 127.0.0.1，其余节点回源到它的 IP；或者把源站改成真实的源站地址。": "The origin address of this record is the public IP of the edge node handling the request (in FUCF_EDGE_IPS), so fucf treats it as a loop and refuses to reach it. Fix: set \"Origin node\" (origin_node) to this node in the record's origin settings, so this node reaches 127.0.0.1 and the other nodes reach its IP; or change the origin to the real origin address.",
 };
 // </i18n-dict>

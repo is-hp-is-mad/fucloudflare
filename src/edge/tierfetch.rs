@@ -169,7 +169,7 @@ impl Edge {
     pub(super) fn tier_target(&self, zone: &ZoneSnap, info: &ReqInfo, rules: &[String], pq: &str) -> Result<(String, Target), EdgeError> {
         let unavailable = |why: &str| {
             EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, why.to_string())
-                .hint("这个域名的转换规则给源站设了加速节点没有的请求头，要经完整节点回源；现在没有可用的完整节点。")
+                .hint("这个域名的改写规则给源站设了加速节点没有的请求头，要经完整节点回源；现在没有可用的完整节点。")
         };
         let key2 = self.tunnels.key2.get().ok_or_else(|| unavailable("this node holds no edge secret"))?;
         let (node, addr) = self.full_node().ok_or_else(|| unavailable("no full node is up to fetch from the origin"))?;
