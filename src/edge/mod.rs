@@ -2207,6 +2207,13 @@ impl Edge {
         } else {
             Decision::Dynamic
         };
+        // a compressed copy goes to whoever takes its coding: a cache after the edge is told so too
+        if matches!(decision, Decision::Store(_)) && parts.headers.contains_key(header::CONTENT_ENCODING) {
+            let varies = parts.headers.get_all(header::VARY).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|v| v.trim().eq_ignore_ascii_case("accept-encoding"));
+            if !varies {
+                parts.headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+            }
+        }
         let length = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         let unreadable = |e: BoxError| EdgeError::origin(502, ORIGIN_BAD_RESPONSE, format!("reading origin response: {e}"));
 

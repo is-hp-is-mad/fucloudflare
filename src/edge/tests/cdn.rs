@@ -246,3 +246,16 @@ async fn a_copy_that_must_be_revalidated_is_not_served_stale() {
     assert_eq!(cache::stale_if_error(&h("max-age=60, stale-if-error=999999")), cache::STALE_IF_ERROR);
     assert_eq!(cache::stale_if_error(&h("max-age=60, proxy-revalidate")), Duration::ZERO);
 }
+
+/// A compressed copy the origin sent without `Vary` is served with
+/// `Vary: Accept-Encoding`: a cache after the edge does not hand it to a
+/// client that cannot read it.
+#[tokio::test]
+async fn a_compressed_copy_tells_caches_after_the_edge_that_it_varies() {
+    let env = setup().await;
+    for label in ["MISS", "HIT"] {
+        let r = send(&env, "GET", "example.com", "/zstd-origin/always/a.css", "Accept-Encoding: zstd\r\n", "").await;
+        assert_eq!((r.header("fcf-cache-status"), r.header("content-encoding")), (Some(label), Some("zstd")), "{}", r.head);
+        assert_eq!(r.header("vary"), Some("accept-encoding"), "{}", r.head);
+    }
+}

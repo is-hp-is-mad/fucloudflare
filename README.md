@@ -633,6 +633,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
   遵守 `no-store/private/no-cache`、`Set-Cookie`、`Vary`。响应头 `fcf-cache-status`: `HIT / MISS / EXPIRED / REVALIDATED / STALE / UPDATING / BYPASS / DYNAMIC`（边缘自己应答的为 `NONE`）。
 - 请求长度：经 HTTP/2、HTTP/3 来的请求，`Content-Length` 有多个不同的值、不是纯数字，或请求体与它声明的长度不符时返回 400，不转给源站
   （HTTP/1.1 的解析器本来就拒绝这些）；同样的值写了几遍的合成一个，HTTP/2、HTTP/3 请求里的 `Transfer-Encoding` 去掉。
+- 源站压缩过、却没带 `Vary: Accept-Encoding` 的应答，入缓存时补上这个头，边缘之后的缓存不会把它交给读不了这种压缩的客户端。
 - 边缘自己的错误页带 `X-Frame-Options: SAMEORIGIN`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin`；验证页和排队页带 `X-Content-Type-Options: nosniff`。
 - 防缓存投毒：可能走缓存的 GET/HEAD 请求（区域没暂停、没开开发模式、没有 `Authorization`），访客自带的这些请求头不转给源站：
   `X-Forwarded-Host`、`X-Forwarded-Server`、`X-Forwarded-Scheme`、`X-Forwarded-Port`、`X-Forwarded-Prefix`、`X-Forwarded-SSL`、`X-Host`、`X-Original-Host`、
