@@ -360,10 +360,20 @@ pub fn decide(path: &str, status: StatusCode, headers: &HeaderMap, force: bool, 
     if !vary_ok {
         return Decision::Bypass;
     }
-    match ttl.or(secs("s-maxage")).or(secs("max-age")).unwrap_or(default_ttl) {
+    match ttl.or(secs("s-maxage")).or(secs("max-age")).or_else(|| expires_in(headers)).unwrap_or(default_ttl) {
         0 => Decision::Bypass,
         ttl => Decision::Store(Duration::from_secs(ttl.min(31_536_000))),
     }
+}
+
+/// How long an answer's `Expires` keeps it fresh, counted from its `Date`
+/// (or now): 0 for one already past or not a date (which RFC 9111 reads as
+/// already expired, as `Expires: 0`), None without the header.
+fn expires_in(headers: &HeaderMap) -> Option<u64> {
+    let expires = headers.get(header::EXPIRES)?;
+    let Some(at) = http_date(expires) else { return Some(0) };
+    let now = headers.get(header::DATE).and_then(http_date).unwrap_or_else(|| chrono::Utc::now().timestamp());
+    Some(at.saturating_sub(now).max(0) as u64)
 }
 
 /// Does an entry count as an object of its own (what a purge reports)?
@@ -1271,6 +1281,13 @@ mod tests {
         for other in ["Accept-Language, Cookie", "*", "Accept-Language-X"] {
             assert_eq!(super::decide("/a.css", ok, &h(&[("vary", other)]), false, None, &keyed, false), Decision::Bypass, "{other}");
         }
+        let dated = |expires| h(&[("date", "Tue, 08 Dec 2026 10:00:00 GMT"), ("expires", expires)]);
+        assert_eq!(decide("/a.css", ok, &dated("Tue, 08 Dec 2026 10:05:00 GMT")), Decision::Store(Duration::from_secs(300)));
+        assert_eq!(decide("/a.css", ok, &dated("Mon, 07 Dec 2026 10:00:00 GMT")), Decision::Bypass);
+        assert_eq!(decide("/a.css", ok, &dated("0")), Decision::Bypass);
+        let both = h(&[("cache-control", "max-age=60"), ("expires", "Thu, 01 Jan 1970 00:00:00 GMT")]);
+        assert_eq!(decide("/a.css", ok, &both), Decision::Store(Duration::from_secs(60)), "max-age wins over Expires");
+        assert_eq!(super::decide("/a.css", ok, &dated("0"), false, Some(30), &[], false), Decision::Store(Duration::from_secs(30)));
         assert_eq!(decide("/a.css", StatusCode::NOT_FOUND, &h(&[])), Decision::Store(Duration::from_secs(180)));
         assert_eq!(decide("/a.css", StatusCode::INTERNAL_SERVER_ERROR, &h(&[])), Decision::Dynamic);
     }

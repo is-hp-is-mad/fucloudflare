@@ -1373,6 +1373,9 @@ More of the cache:
   its freshness an expired copy is answered at once (`fcf-cache-status: UPDATING`) while one
   background request fetches a new one. Range requests, and requests made while the background queue
   is full, go to the origin as usual.
+- How long a copy is kept: the cache rule's TTL, else the origin's `s-maxage`, else `max-age`, else
+  its `Expires` counted from its `Date` (an `Expires` already past, or not a date, is not kept), else
+  two hours for `200`.
 - The memory tier is a segmented LRU: an object is stored on probation and becomes protected when it
   is asked for again (one read back from the disk tier is protected at once). Room is made from
   expired objects first, then those on probation, then protected ones, the least recently used

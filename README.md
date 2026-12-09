@@ -633,7 +633,8 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
   移进来的工作在后台做，排队太多时被淘汰的对象直接删除，不会拖慢请求。`GET /fleet` 里每个节点的 `status.cache_reserve` 是这一层的 `bytes`、`objects`、`max_bytes`（没有时为 `null`）。
 
 - 缓存：默认只缓存静态扩展名（js/css/图片/字体等），或源站显式返回 `Cache-Control: public` / `s-maxage`；
-  遵守 `no-store/private/no-cache`、`Set-Cookie`、`Vary`。响应头 `fcf-cache-status`: `HIT / MISS / EXPIRED / REVALIDATED / STALE / UPDATING / BYPASS / DYNAMIC`（边缘自己应答的为 `NONE`）。
+  遵守 `no-store/private/no-cache`、`Set-Cookie`、`Vary`。缓存多久：缓存规则的 TTL，否则 `s-maxage`、`max-age`，再否则 `Expires`
+  （按应答的 `Date` 算；已过期或不是日期的 `Expires` 不缓存），都没有时 200 存两小时。响应头 `fcf-cache-status`: `HIT / MISS / EXPIRED / REVALIDATED / STALE / UPDATING / BYPASS / DYNAMIC`（边缘自己应答的为 `NONE`）。
 - 请求长度：经 HTTP/2、HTTP/3 来的请求，`Content-Length` 有多个不同的值、不是纯数字，或请求体与它声明的长度不符时返回 400，不转给源站
   （HTTP/1.1 的解析器本来就拒绝这些）；同样的值写了几遍的合成一个，HTTP/2、HTTP/3 请求里的 `Transfer-Encoding` 去掉。
 - 源站压缩过、却没带 `Vary: Accept-Encoding` 的应答，入缓存时补上这个头，边缘之后的缓存不会把它交给读不了这种压缩的客户端。

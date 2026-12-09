@@ -259,3 +259,17 @@ async fn a_compressed_copy_tells_caches_after_the_edge_that_it_varies() {
         assert_eq!(r.header("vary"), Some("accept-encoding"), "{}", r.head);
     }
 }
+
+/// An origin that only sends `Expires` is heard: one in the past is not
+/// kept for the default two hours, one ahead is kept.
+#[tokio::test]
+async fn an_expires_in_the_past_is_not_kept_and_one_ahead_is() {
+    let env = setup().await;
+    let (_, asked) = site(&env).await;
+    for _ in 0..2 {
+        assert_eq!(status(&ask(&env, "GET", "/expires/past.js", "").await), (200, Some("BYPASS")));
+    }
+    assert_eq!(status(&ask(&env, "GET", "/expires/future.js", "").await), (200, Some("MISS")));
+    assert_eq!(status(&ask(&env, "GET", "/expires/future.js", "").await), (200, Some("HIT")));
+    assert_eq!(asked.lock().unwrap().len(), 3);
+}
