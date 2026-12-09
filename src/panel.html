@@ -1494,7 +1494,7 @@ const WAF_WHY = [
   [/^a JNDI lookup spelled with nested lookups$/, "用嵌套查找拼出的 JNDI"], [/^a JNDI lookup$/, "JNDI 查找"], [/^a Log4j lookup$/, "Log4j 查找"], [/^Shellshock/, "Shellshock（变量里的函数定义）"],
   [/^a scanner's User-Agent$/, "扫描器的 User-Agent"], [/^an out-of-band callback domain/, "带外回连域名（扫描器探测）"], [/^asks for a secrets file$/, "请求密钥文件"], [/^asks for a backup, a config or a status page$/, "请求备份、配置或状态页"],
   [/^a line break followed by a header/, "换行后接响应头（响应拆分）"], [/^a line break inside a header$/, "请求头里有换行"], [/^both Content-Length and Transfer-Encoding/, "同时有 Content-Length 和 Transfer-Encoding（请求走私）"], [/^an odd Transfer-Encoding/, "异常的 Transfer-Encoding（请求走私）"],
-  [/^conflicting or odd Content-Length/, "冲突或异常的 Content-Length（请求走私）"], [/^a TRACE or DEBUG request$/, "TRACE 或 DEBUG 请求"], [/^an odd method$/, "异常的请求方法"], [/^overlong UTF-8/, "超长 UTF-8（隐藏 . 和 / 的老办法）"], [/^a broken percent escape$/, "坏掉的百分号编码"], [/^a multipart body without its parts$/, "缺少分段的 multipart 正文"],
+  [/^conflicting or odd Content-Length/, "冲突或异常的 Content-Length（请求走私）"], [/^a TRACE or DEBUG request$/, "TRACE 或 DEBUG 请求"], [/^an odd method$/, "异常的请求方法"], [/^overlong UTF-8/, "超长 UTF-8（隐藏 . 和 / 的老办法）"], [/^%u encoding/, "%u 编码（IIS 的老办法）"], [/^a broken percent escape$/, "坏掉的百分号编码"], [/^a multipart body without its parts$/, "缺少分段的 multipart 正文"],
   [/^prose or code: a quarter$/, "像正文或代码：四分之一"], [/^a multi-line form field: half$/, "多行表单字段：一半"], [/^an uploaded file: a quarter$/, "上传的文件：四分之一"], [/^an AI conversation: a fifth$/, "AI 对话：五分之一"], [/^API credentials: a quarter of that$/, "带像样的 API 凭证：再按四分之一"],
   [/^the name '(.*)' suits (.*): x1\.5$/, (m, n, r) => `参数名 ${n} 和这类攻击对得上：×1.5`], [/^hidden by a second round of URL encoding: x1\.5$/, "多编码了一层：×1.5"],
   [/^findings in (\d+) arguments: \+5$/, (m, n) => `${n} 个参数同时命中：+5`], [/^the client's address is a known abuser \(threat (\d+)\): \+5$/, (m, t) => `访客 IP 是已知滥用者（威胁分 ${t}）：+5`], [/^the client's address looks bad \(threat (\d+)\): \+3$/, (m, t) => `访客 IP 可疑（威胁分 ${t}）：+3`],
@@ -2497,7 +2497,11 @@ async function renderAuth(app) {
       if (r.token) return signIn(r);
       AUTH = { step: "second", status: AUTH.status, ticket: r.second_step.ticket, methods: r.second_step.methods, backup: false };
       render();
-    }, e => fail(e.code === 2002 ? new Error("错误次数太多，账户暂时锁定，" + (e.detail.match(/\d+/) || ["稍"])[0] + " 秒后再试") : e));
+    }, e => {
+      // 2002: locked out for some seconds ("try again in N s"), or too many tries at once (no number)
+      const secs = e.code === 2002 && /\bin (\d+) s\b/.exec(e.detail || "");
+      fail(e.code !== 2002 ? e : new Error(secs ? `错误次数太多，账户暂时锁定，${secs[1]} 秒后再试` : AUTH_TEXT[2002]));
+    });
   };
   app.querySelectorAll("[data-auth]").forEach(el => el.onclick = () => {
     loginError = "";
