@@ -131,7 +131,7 @@ pub fn verification_message(zone: &str, to: &str, link: &str, now: chrono::DateT
 /// The page the link opens: a button, so that a mail program that looks at
 /// links before anybody clicks them does not verify the address by itself.
 pub fn page(title: &str, text: &str, button: bool) -> String {
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let esc = crate::edge::escape;
     let form = if button { "<form method=\"post\"><button type=\"submit\">Verify</button></form>" } else { "" };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex\">\

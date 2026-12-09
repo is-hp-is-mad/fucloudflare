@@ -36,7 +36,7 @@ pub mod oidc;
 
 use self::app::{AccessApp, Identity, Pick, ALLOW, BYPASS, DENY};
 use self::keys::{Keyring, Session, SESSION_TYP};
-use super::{full, Body, Edge};
+use super::{escape as esc, full, Body, Edge};
 use crate::store::{Snapshot, ZoneSnap};
 use bytes::Bytes;
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -167,21 +167,6 @@ fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'
             let (k, v) = pair.trim().split_once('=')?;
             (k.trim() == name).then_some(v.trim())
         })
-}
-
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn no_store(resp: &mut Response<Body>) {
