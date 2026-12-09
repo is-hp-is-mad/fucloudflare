@@ -113,6 +113,28 @@ const HOP_BY_HOP: &[&str] = &[
     "http2-settings",
 ];
 
+/// Whether a request's `Content-Length` says one thing: values that are
+/// all digits and all the same (several are made one). HTTP/1.1's parser
+/// refuses the others; HTTP/2 and HTTP/3 leave them to the server, and an
+/// origin, or a server after it, that reads another length than the edge
+/// did can be made to take the rest of a body for a request of its own.
+/// A `Transfer-Encoding` means nothing over HTTP/2 and HTTP/3 and goes.
+fn framing_ok(headers: &mut HeaderMap, version: hyper::Version) -> bool {
+    if version >= hyper::Version::HTTP_2 {
+        headers.remove(header::TRANSFER_ENCODING);
+    }
+    let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
+    let Some(first) = values.next().map(|v| v.as_bytes().trim_ascii().to_vec()) else { return true };
+    let digits = |v: &[u8]| !v.is_empty() && v.len() <= 19 && v.iter().all(u8::is_ascii_digit);
+    if !digits(&first) || !values.all(|v| v.as_bytes().trim_ascii() == first.as_slice()) {
+        return false;
+    }
+    if let Ok(one) = HeaderValue::from_bytes(&first) {
+        headers.insert(header::CONTENT_LENGTH, one);
+    }
+    true
+}
+
 /// Whether a request path has `.` or `..` segments, read as an origin, a
 /// Worker's URL parser or another server behind the edge may read it (`%2e`
 /// for a dot, `%2f`, `%5c` and a backslash for a slash). The edge matches its rules,
@@ -374,6 +396,8 @@ fn zh(en: &str) -> Option<&'static str> {
         "invalid method" => "请求方法无效。",
         "invalid path for warp upstream" | "invalid request URI" => "请求地址无效。",
         "missing Host header" => "请求缺少 Host 头。",
+        "conflicting Content-Length" => "请求的 Content-Length 自相矛盾。",
+        "the body is not as long as its Content-Length" => "请求体的长度与 Content-Length 不符。",
         "host is not in this accelerate node's allowlist" => "这个主机名不在本加速节点的允许列表中。",
         "there is no such endpoint on this edge" => "边缘节点上没有这个地址。",
         "this host name is not proxied by this edge" => "这个主机名没有接入本边缘节点。",
@@ -653,6 +677,10 @@ fn page_with(status: u16, title: &str, detail: &str, ray: &str, ctx: &PageCtx, s
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Language"));
+    // what Cloudflare's own pages carry: no other site frames them, nothing reads them as another type
+    resp.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp.headers_mut().insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    resp.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     resp
 }
 
@@ -706,6 +734,40 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
     for n in HOP_BY_HOP {
         headers.remove(*n);
+    }
+}
+
+/// Request headers that frameworks build a page's links, redirects or
+/// method from (Rails, Symfony, Laravel, Django, Express behind a proxy),
+/// and that no browser sends. On a request whose answer may be kept, they
+/// would make a page for every visitor out of one visitor's headers that
+/// are not part of its key (cache poisoning: `X-Forwarded-Host: evil` and
+/// the cached page's script links point elsewhere).
+const UNKEYED_OVERRIDES: &[&str] = &[
+    "x-forwarded-host",
+    "x-forwarded-server",
+    "x-forwarded-scheme",
+    "x-forwarded-port",
+    "x-forwarded-prefix",
+    "x-forwarded-ssl",
+    "x-host",
+    "x-original-host",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+    "forwarded",
+];
+
+/// Take the visitor's [`UNKEYED_OVERRIDES`] off a request the cache may
+/// answer or keep, before the zone's rules and Worker (which may still set
+/// them for the origin): those a cache rule of the zone keys on stay.
+fn strip_unkeyed_overrides(headers: &mut HeaderMap, zone: &ZoneSnap) {
+    for name in UNKEYED_OVERRIDES {
+        if headers.contains_key(*name) && !zone.cache_rules.iter().any(|(r, _)| r.cache_key_headers.iter().any(|k| k == name)) {
+            headers.remove(*name);
+        }
     }
 }
 
@@ -973,6 +1035,17 @@ struct Conditional {
 }
 
 impl Conditional {
+    /// Does the client have the version these headers (of a `200`) describe?
+    /// `If-None-Match` against the entity tag, else `If-Modified-Since`
+    /// against the date of the last change.
+    fn has_version(&self, headers: &HeaderMap) -> bool {
+        match (&self.none_match, &self.modified_since) {
+            (Some(inm), _) => headers.get(header::ETAG).is_some_and(|etag| etag_matches(inm, etag)),
+            (None, Some(since)) => headers.get(header::LAST_MODIFIED).is_some_and(|modified| unchanged_since(modified, since)),
+            _ => false,
+        }
+    }
+
     fn of(headers: &HeaderMap) -> Self {
         let get = |name| headers.get(name).cloned();
         Conditional {
@@ -1046,11 +1119,7 @@ fn etag_matches(none_match: &HeaderValue, etag: &HeaderValue) -> bool {
 /// Answer from a cache entry: the body or the part of it that was asked
 /// for, or `304` if the client has it already.
 fn cached_response(entry: &cache::Entry, method: &Method, cond: &Conditional, label: &'static str) -> Response<Body> {
-    let validator_hit = match (&cond.none_match, &cond.modified_since) {
-        (Some(inm), _) => entry.headers.get(header::ETAG).is_some_and(|etag| etag_matches(inm, etag)),
-        (None, Some(since)) => entry.headers.get(header::LAST_MODIFIED).is_some_and(|modified| unchanged_since(modified, since)),
-        _ => false,
-    };
+    let validator_hit = cond.has_version(&entry.headers);
     let (mut status, mut body, mut headers) = (entry.status, entry.body.clone(), entry.headers.clone());
     if validator_hit && entry.status == StatusCode::OK {
         (status, body) = (StatusCode::NOT_MODIFIED, Bytes::new());
@@ -1085,6 +1154,33 @@ fn cached_response(entry: &cache::Entry, method: &Method, cond: &Conditional, la
     resp.headers_mut().insert(header::AGE, HeaderValue::from(entry.stored.elapsed().as_secs()));
     resp.headers_mut().insert("fcf-cache-status", HeaderValue::from_static(label));
     resp
+}
+
+/// An answer the origin gave to a plain GET for the whole object (see
+/// `fill_whole` in [`Edge::fetch`]), cut to what the visitor asked for:
+/// `304` when the visitor's validators match it, all of it as `206` for
+/// `Range: bytes=0-`, no body for HEAD.
+fn as_asked(resp: Response<Body>, method: &Method, cond: &Conditional) -> Response<Body> {
+    let (mut parts, body) = resp.into_parts();
+    let mut body = Some(body);
+    if parts.status == StatusCode::OK {
+        if cond.has_version(&parts.headers) {
+            parts.status = StatusCode::NOT_MODIFIED;
+            parts.headers.remove(header::CONTENT_LENGTH);
+            body = None;
+        } else if cond.range.is_some() {
+            let len = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).filter(|n| *n > 0);
+            if let Some(range) = len.and_then(|n| HeaderValue::from_str(&format!("bytes 0-{}/{n}", n - 1)).ok()) {
+                parts.status = StatusCode::PARTIAL_CONTENT;
+                parts.headers.insert(header::CONTENT_RANGE, range);
+                parts.headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            }
+        }
+    }
+    if *method == Method::HEAD {
+        body = None;
+    }
+    Response::from_parts(parts, body.unwrap_or_else(|| full(Bytes::new())))
 }
 
 /// Label for a response that was not stored: a cache rule's BYPASS survives,
@@ -1761,16 +1857,38 @@ impl Edge {
         let rule = zone.cache_rules.iter().find(|(_, e)| e.matches(&info)).map(|(r, _)| r);
         let (force, ttl_override) = (rule.is_some_and(|r| r.cache), rule.and_then(|r| r.edge_ttl).map(u64::from));
         let keyed: &[String] = rule.map_or(&[], |r| &r.cache_key_headers);
+        let armor = settings.cache_deception_armor != "off";
         // (a tier fetch is cached by the accelerate node that asked, not here)
         let eligible = leg != Leg::ForNode && !zone.zone.paused && !settings.development_mode && cache::request_cacheable(&method, &headers);
         // a rule may keep one copy whatever the query string, and one per
         // value of the headers and cookies it names
         let custom = rule.map(|r| cachekey::part(&r.cache_key_headers, &r.cache_key_cookies, &headers)).unwrap_or_default();
-        let path = if rule.is_some_and(|r| r.ignore_query) { &info.path } else { &uri };
-        let key = cache::cache_key(info.ssl, &info.host, path, &custom, &headers);
+        let path = if rule.is_some_and(|r| r.ignore_query) {
+            std::borrow::Cow::Borrowed(info.path.as_str())
+        } else if settings.cache_ignore_tracking_params {
+            cache::without_tracking(&uri)
+        } else {
+            std::borrow::Cow::Borrowed(uri.as_str())
+        };
+        let key = cache::cache_key(info.ssl, &info.host, &path, &custom, &headers);
         // a key the visitor's values made too long is neither looked up nor stored
         let use_cache = eligible && rule.is_none_or(|r| r.cache) && (custom.is_empty() || cachekey::fits(&key));
         let conditional = Conditional::of(&headers);
+        // `Range: bytes=0-` (all of it, as browsers ask for media) is the whole object.
+        let open_range = conditional.range.as_ref().is_some_and(|r| r.as_bytes().eq_ignore_ascii_case(b"bytes=0-")) && conditional.if_range.is_none();
+        let ranged = conditional.range.is_some() && !open_range;
+        // A miss the cache is likely to keep (a rule caches it, or its path is a
+        // file's) that asks for less than the object: HEAD, all of it as a range,
+        // or only if it changed. The origin is asked for the object whole, as a
+        // plain GET, so that it is kept for the next visitor, and the visitor
+        // gets what it asked for cut from it (see `as_asked`). Otherwise each
+        // revalidating browser would go to the origin for a 304 nothing keeps.
+        let mut fill_whole = use_cache
+            && !ranged
+            && on_upgrade.is_none()
+            && !grpc
+            && (force || cache::static_path(&info.path, armor))
+            && (method == Method::HEAD || open_range || conditional.none_match.is_some() || conditional.modified_since.is_some());
 
         let mut status_label = if eligible && !use_cache { "BYPASS" } else { "DYNAMIC" };
         // `stale`: our expired copy, to revalidate. `fallback`: served if the origin fails.
@@ -1796,8 +1914,8 @@ impl Edge {
             let collapsible = fill.is_none()
                 && waited < 3
                 && !refresh
-                && method == Method::GET
-                && conditional.range.is_none()
+                && (method == Method::GET || fill_whole)
+                && !ranged
                 && chunked_meta.is_none()
                 && found.as_ref().is_none_or(|e| !e.fresh() && !answered_stale(e));
             if collapsible {
@@ -1817,7 +1935,7 @@ impl Edge {
                 Some(entry) if entry.fresh() => return Ok(cached_response(&entry, &method, &conditional, "HIT")),
                 // A part is cut from what we have; otherwise the request goes
                 // to the origin as it is, and its partial answer is not kept.
-                _ if conditional.range.is_some() => storable = false,
+                _ if ranged => storable = false,
                 // stale-while-revalidate: the visitor gets the copy at once, a new one is fetched behind its back
                 Some(entry)
                     if !refresh
@@ -1828,7 +1946,7 @@ impl Edge {
                 }
                 Some(entry) => {
                     status_label = "EXPIRED";
-                    fallback = Some(entry.clone()).filter(|e| e.stored.elapsed() < e.ttl + cache::STALE_IF_ERROR);
+                    fallback = Some(entry.clone()).filter(|e| e.stored.elapsed() < e.ttl + cache::stale_if_error(&e.headers));
                     stale = Some(entry).filter(|e| e.has_validator());
                 }
                 None => status_label = "MISS",
@@ -1849,7 +1967,7 @@ impl Edge {
                         }
                     }
                     status_label = "EXPIRED";
-                    chunk_fallback = Some(meta).filter(|e| e.stored.elapsed() < e.ttl + cache::STALE_IF_ERROR);
+                    chunk_fallback = Some(meta).filter(|e| e.stored.elapsed() < e.ttl + cache::stale_if_error(&e.headers));
                 }
             }
             break;
@@ -1956,6 +2074,14 @@ impl Edge {
                 headers.append("cdn-loop", HeaderValue::from_static(LOOP_TOKEN));
             }
         }
+        // (missing chunks of a kept object are asked for as the visitor asked)
+        fill_whole &= chunk_refill.is_none();
+        if fill_whole {
+            for name in [header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::RANGE] {
+                headers.remove(name);
+            }
+        }
+        let origin_method = if fill_whole { Method::GET } else { method.clone() };
         if let Some(entry) = &stale {
             // Revalidate our stale copy instead of downloading it again.
             headers.remove(header::IF_NONE_MATCH);
@@ -2003,7 +2129,7 @@ impl Edge {
                 body.take().map(ReqBody::into_body).unwrap_or_else(|| full(Bytes::new()))
             };
             let mut req = Request::new(attempt_body);
-            *req.method_mut() = method.clone();
+            *req.method_mut() = origin_method.clone();
             *req.uri_mut() = origin_uri.clone();
             *req.headers_mut() = headers.clone();
             let attempt = Target { host: host.clone(), ..target.clone() };
@@ -2058,7 +2184,7 @@ impl Edge {
                     self.tunnel_websocket(&route.tunnel, fallback, tunnel_uri, headers.clone()).await
                 } else {
                     let mut req = Request::new(body.take().map(ReqBody::into_body).unwrap_or_else(|| full(Bytes::new())));
-                    *req.method_mut() = method.clone();
+                    *req.method_mut() = origin_method.clone();
                     *req.uri_mut() = tunnel_uri;
                     *req.headers_mut() = headers.clone();
                     self.through_tunnel(&route.tunnel, fallback, req).await
@@ -2109,7 +2235,7 @@ impl Edge {
                     merged.insert(name, v.clone());
                 }
             }
-            let ttl = match cache::decide(&info.path, entry.status, &merged, force, ttl_override, keyed) {
+            let ttl = match cache::decide(&info.path, entry.status, &merged, force, ttl_override, keyed, armor) {
                 Decision::Store(ttl) => ttl,
                 _ => entry.ttl,
             };
@@ -2134,10 +2260,17 @@ impl Edge {
         let (mut parts, body) = resp.into_parts();
         strip_hop_by_hop(&mut parts.headers);
         let decision = if storable {
-            cache::decide(&info.path, parts.status, &parts.headers, force, ttl_override, keyed)
+            cache::decide(&info.path, parts.status, &parts.headers, force, ttl_override, keyed, armor)
         } else {
             Decision::Dynamic
         };
+        // a compressed copy goes to whoever takes its coding: a cache after the edge is told so too
+        if matches!(decision, Decision::Store(_)) && parts.headers.contains_key(header::CONTENT_ENCODING) {
+            let varies = parts.headers.get_all(header::VARY).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|v| v.trim().eq_ignore_ascii_case("accept-encoding"));
+            if !varies {
+                parts.headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+            }
+        }
         let length = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         let unreadable = |e: BoxError| EdgeError::origin(502, ORIGIN_BAD_RESPONSE, format!("reading origin response: {e}"));
 
@@ -2145,14 +2278,14 @@ impl Edge {
         // of unknown length (chunked) as far as the limit allows.
         let (whole, body) = match (&decision, length) {
             // a large object is kept in chunks, cut as it is read
-            (Decision::Store(ttl), Some(len)) if method == Method::GET && !no_chunk && chunked::applies(settings.cache_chunking, len, parts.status, &parts.headers) => {
+            (Decision::Store(ttl), Some(len)) if origin_method == Method::GET && !no_chunk && chunked::applies(settings.cache_chunking, len, parts.status, &parts.headers) => {
                 let object = chunked::Object { key: &key, status: parts.status, headers: &parts.headers, ttl: *ttl, zone_id: &zone.zone.id, url: format!("{}{}", info.host, uri) };
                 (None, Some(chunked::fill(&self.cache, object, body, len).await.map_err(unreadable)?))
             }
-            (Decision::Store(_), Some(len)) if method == Method::GET && len <= cache::MAX_OBJECT => {
+            (Decision::Store(_), Some(len)) if origin_method == Method::GET && len <= cache::MAX_OBJECT => {
                 (Some(Limited::new(body, len as usize).collect().await.map_err(unreadable)?.to_bytes()), None)
             }
-            (Decision::Store(_), None) if method == Method::GET => match read_up_to(body, cache::MAX_UNSIZED).await.map_err(unreadable)? {
+            (Decision::Store(_), None) if origin_method == Method::GET => match read_up_to(body, cache::MAX_UNSIZED).await.map_err(unreadable)? {
                 (chunks, None) => (Some(Bytes::from(chunks.concat())), None),
                 (chunks, Some(rest)) => (None, Some(Prefixed { head: chunks.into(), rest }.boxed())),
                 },
@@ -2188,6 +2321,9 @@ impl Edge {
         };
         let mut out = Response::from_parts(parts, body);
         out.headers_mut().insert("fcf-cache-status", HeaderValue::from_static(label));
+        if fill_whole {
+            out = as_asked(out, &method, &conditional);
+        }
         Ok(out)
     }
 
@@ -2364,6 +2500,10 @@ impl Edge {
         }
         if !host_is_valid(&host) {
             return Err(EdgeError::new(400, "Bad request", "invalid Host header"));
+        }
+        let version = req.version();
+        if !framing_ok(req.headers_mut(), version) {
+            return Err(EdgeError::new(400, "Bad request", "conflicting Content-Length"));
         }
 
         // This node proving a name of its own (automatic HTTPS): whatever the
@@ -2679,7 +2819,12 @@ impl Edge {
             // connection for as long as the sender likes
             Some(n) if n <= INSPECT_LIMIT => {
                 let read = tokio::time::timeout(INSPECT_WITHIN, ReqBody::Stream(incoming).collect(INSPECT_LIMIT as usize));
-                (ReqBody::Buffered(read.await.map_err(|_| slow_body())??), None)
+                let body = read.await.map_err(|_| slow_body())??;
+                // (HTTP/3 does not hold a body to its length: what was inspected is what the origin gets)
+                if body.len() as u64 != n {
+                    return Err(EdgeError::new(400, "Bad request", "the body is not as long as its Content-Length"));
+                }
+                (ReqBody::Buffered(body), None)
             }
             None if has_body_method && !zone.zone.paused => {
                 // Chunked / unknown-length bodies still get WAF inspection up to INSPECT_LIMIT.
@@ -2703,6 +2848,9 @@ impl Edge {
         // the Web Analytics beacon goes into the zone's pages (crate::edge::webanalytics)
         let wants_beacon = webanalytics::wanted(settings, zone.zone.paused, &parts.method);
         let mut headers = parts.headers;
+        if !zone.zone.paused && !settings.development_mode && cache::request_cacheable(&parts.method, &headers) {
+            strip_unkeyed_overrides(&mut headers, zone);
+        }
         // Access (crate::edge::access): after the firewall rules (where they run: a paused
         // zone has none), before the waiting room, the cache, snippets, Workers and the origin
         let access_host = info.host.clone();
@@ -3030,11 +3178,14 @@ async fn rewrite_page(resp: Response<Body>, change: impl FnOnce(&[u8]) -> Option
     Response::from_parts(parts, full(Bytes::from(page)))
 }
 
+/// A page decompressed, if it is no more than four times [`INJECT_LIMIT`]:
+/// a larger one (or a bomb) is left as it came, never cut short.
 fn decode(mut r: impl std::io::Read) -> Option<Vec<u8>> {
     use std::io::Read;
+    let limit = INJECT_LIMIT as u64 * 4;
     let mut out = Vec::new();
-    r.by_ref().take(INJECT_LIMIT as u64 * 4).read_to_end(&mut out).ok()?;
-    Some(out)
+    r.by_ref().take(limit + 1).read_to_end(&mut out).ok()?;
+    (out.len() as u64 <= limit).then_some(out)
 }
 
 /// The page with the script tag in it; nothing if it already has it or has

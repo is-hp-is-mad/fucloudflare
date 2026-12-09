@@ -4449,6 +4449,8 @@ mod withheld;
 mod fuzz;
 /// WebSockets over HTTP/1.1, HTTP/2 and HTTP/3 (crate::edge::websocket).
 mod websocket;
+/// The cache against cache poisoning and deception, and its hit ratio.
+mod cdn;
 
 /// A TLS client that names no server gets the certificate of the address it
 /// connected to (an IPv4 and an IPv6 one on the same node), also through a

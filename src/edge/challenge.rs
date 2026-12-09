@@ -686,6 +686,7 @@ pub fn page_at(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray:
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store, max-age=0"));
     h.insert(header::VARY, HeaderValue::from_static("Accept-Language"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     // what Cloudflare sends with a challenge: clients that cannot run it can tell
     h.insert("fcf-mitigated", HeaderValue::from_static("challenge"));
     resp

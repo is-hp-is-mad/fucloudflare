@@ -667,6 +667,7 @@ pub fn queue_page(ahead: usize, per_minute: u32, ray: &str, colo: &str, lang: La
     h.insert(header::RETRY_AFTER, HeaderValue::from(REFRESH_SECS));
     h.insert(header::VARY, HeaderValue::from_static("Accept-Language"));
     h.insert("x-robots-tag", HeaderValue::from_static("noindex"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert("fcf-waiting-room", HeaderValue::from_static("queued"));
     resp
 }

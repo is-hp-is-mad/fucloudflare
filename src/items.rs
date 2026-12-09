@@ -213,6 +213,17 @@ pub struct Settings {
     /// what the disk tier lets go of this zone is kept in the reserve of
     /// the nodes that have one (`--cache-reserve-dir`).
     pub cache_reserve: String,
+    /// Cache Deception Armor, `on` / `off` as Cloudflare's: what is cached
+    /// for its path's file extension alone (no `public` or `s-maxage` from
+    /// the origin, no cache rule) is kept only when the origin's answer is no
+    /// page or API answer (HTML, JSON) and the path names a file as the origin
+    /// may read it too (see crate::edge::cache::static_path).
+    pub cache_deception_armor: String,
+    /// Leave tracking query parameters (`utm_*`, `fbclid`, `gclid` and the
+    /// like) out of the cache key: one copy whatever campaign a link came
+    /// with. Off by default: the origin still gets them, and a page that
+    /// shows them would be served to everybody as the first visitor's.
+    pub cache_ignore_tracking_params: bool,
     /// Visitors' client certificates (crate::edge::mtls): `on` refuses (403)
     /// every request that did not come with a certificate `--mtls-ca` verified.
     pub mtls: String,
@@ -308,6 +319,8 @@ impl Default for Settings {
             non_secret_request_headers: Vec::new(),
             cache_chunking: 0,
             cache_reserve: "off".into(),
+            cache_deception_armor: "on".into(),
+            cache_ignore_tracking_params: false,
             mtls: "off".into(),
             early_hints_links: Vec::new(),
             image_resizing: false,
@@ -369,6 +382,7 @@ impl Settings {
             return invalid("cache_chunking is 0 (off), or 524288 to 33554432 bytes");
         }
         one_of("cache_reserve", &self.cache_reserve, &crate::edge::reserve::VALUES)?;
+        one_of("cache_deception_armor", &self.cache_deception_armor, &["off", "on"])?;
         if !(10..=3600).contains(&self.origin_check_interval) {
             return invalid("origin_check_interval is 10 to 3600 seconds");
         }

@@ -244,6 +244,68 @@ pub(crate) fn hit_ratio(cache: &crate::edge::cache::Cache, objects: usize, reque
     hits as f64 / requests as f64
 }
 
+/// A memory tier that holds about a quarter of a site's assets, asked for
+/// by visitors (a few hot assets, a long tail) while a crawler walks
+/// `scan` of every 100 requests through URLs nobody asks for twice. Returns
+/// the hit ratio of the visitors' requests (the crawler's never hit).
+pub(crate) fn hit_ratio_with_scans(cache: &crate::edge::cache::Cache, objects: usize, requests: usize, scan: u64) -> f64 {
+    use crate::edge::cache::{cache_key, Entry};
+    use hyper::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING};
+    let (mut hits, mut asked, mut seed, mut walked) = (0usize, 0usize, 0x9e37_79b9u64, 0usize);
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut h = HeaderMap::new();
+    h.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
+    for _ in 0..requests {
+        let crawler = next() % 100 < scan;
+        let path = if crawler {
+            walked += 1;
+            format!("/archive/{walked}.js")
+        } else {
+            let obj = ((next() % 10_000) as f64 / 10_000.0).powi(3) * objects as f64;
+            format!("/assets/{}.js", obj as usize)
+        };
+        let key = cache_key(true, "a.test", &path, "", &h);
+        let hit = cache.get(&key).is_some_and(|e| e.fresh());
+        if !crawler {
+            asked += 1;
+            hits += usize::from(hit);
+        }
+        if hit {
+            continue;
+        }
+        cache.put(
+            key,
+            Entry {
+                status: hyper::StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: bytes::Bytes::from(vec![b'x'; 2000]),
+                stored: Instant::now(),
+                ttl: Duration::from_secs(3600),
+                zone_id: "z".into(),
+                url: format!("a.test{path}"),
+                piece: None,
+            },
+        );
+    }
+    hits as f64 / asked as f64
+}
+
+#[test]
+#[ignore]
+fn perf_cache_hit_ratio_under_scans() {
+    println!("\n== hit ratio of visitors, memory tier ~1/4 of the assets, a crawler walking unique URLs ==");
+    for scan in [0, 30, 60] {
+        // ~2.6 KB an entry with its key and overhead: room for about 500 of 2000 assets
+        let cache = crate::edge::cache::Cache::new(1300 << 10);
+        println!("2000 objects, 100000 requests, {scan:>2}% crawler: {:.1}% hits", 100.0 * hit_ratio_with_scans(&cache, 2000, 100_000, scan));
+    }
+}
+
 #[test]
 #[ignore]
 fn perf_cache_hit_ratio_by_accept_encoding() {
