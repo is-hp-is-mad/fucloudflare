@@ -728,6 +728,36 @@ async function authFetch(path, init, retried) {
   if (gone && gone !== "retry") { endSession(gone, used); throw new Error(gone); }
   return r;
 }
+// The API answers in English (as Cloudflare's does). The Chinese panel says its common answers in Chinese and
+// shows the rest as they come.
+// <i18n-skip>
+const API_ZH = [
+  [/^Zone not found$/, "找不到这个域名"],
+  [/^(Resource not found|key not found)$/, "找不到这个对象"],
+  [/^Record does not exist$/, "这条记录不存在"],
+  [/^KV namespace not found$/, "找不到这个 KV 命名空间"],
+  [/^D1 database not found$/, "找不到这个 D1 数据库"],
+  [/^This Worker does not exist on your account\.$/, "找不到这个 Worker"],
+  [/^No route for that URI$/, "没有这个接口（节点的版本可能比面板旧）"],
+  [/^Unauthorized to access requested resource$/, "无权访问这个对象"],
+  [/^your role does not allow this$/, "你的角色不能做这个操作"],
+  [/^only administrators /, "只有管理员能做这个操作：$&"],
+  [/^you must change your password before continuing$/, "请先修改密码"],
+  [/^failed to persist state$/, "保存失败：节点写不进自己的存储"],
+  [/^request body must be a JSON object$/, "请求体必须是一个 JSON 对象"],
+  [/^too many API tokens: delete some first$/, "API 令牌太多了，请先删掉一些"],
+  [/^invalid request body: /, "请求体无效："],
+  [/^invalid expression: /, "表达式无效："],
+  [/^unknown field '([^']+)'/, "不认识的字段 '$1'"],
+  [/^'?([\w.\[\]$:]+)'? is required$/, "缺少 $1"],
+  [/^HTTP (\d+)$/, "请求失败（HTTP $1）"],
+];
+// </i18n-skip>
+function apiText(m) {
+  if (LANG === "en" || !m) return m;
+  for (const [re, zh] of API_ZH) if (re.test(m)) return m.replace(re, zh);
+  return m;
+}
 async function api(method, path, body, raw) {
   const headers = {};
   if (body !== undefined && !raw) headers["Content-Type"] = "application/json";
@@ -737,7 +767,7 @@ async function api(method, path, body, raw) {
     return r.text();
   }
   const d = await r.json();
-  if (!d.success) throw new Error((d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status);
+  if (!d.success) throw new Error(apiText((d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status));
   return d.result;
 }
 function toast(msg, bad) {
@@ -3134,7 +3164,7 @@ const A = {
     const r = await authFetch("/analytics_engine/sql", { method: "POST", headers: { "Content-Type": "text/plain" }, body: sql });
     const d = await r.json().catch(() => null);
     if (!d && r.ok) throw new Error("控制台只显示 FORMAT JSON 的结果");
-    if (!r.ok || !d || d.success === false) throw new Error((d && d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status);
+    if (!r.ok || !d || d.success === false) throw new Error(apiText((d && d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status));
     WUI.aeRes = d;
     render();
   },
