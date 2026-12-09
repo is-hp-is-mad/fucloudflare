@@ -5,10 +5,14 @@
 use super::*;
 use crate::sync::storage::{self, Forward, Fwd};
 use crate::workers::kv::KvStore;
+use std::time::Duration;
 
 struct Net {
     nodes: Mutex<BTreeMap<String, (Arc<KvStore>, Arc<D1Store>, Arc<HlcClock>)>>,
     down: Mutex<HashSet<String>>,
+    /// The one node a write is copied to before it is answered (the write
+    /// barrier, crate::sync::Durability, at its least: one other copy).
+    witness: Mutex<Option<String>>,
     /// What each node last took from each other: (epoch, rev).
     seen: Mutex<HashMap<(String, String, &'static str), (String, u64)>>,
 }
@@ -40,10 +44,59 @@ impl Forward for Fake {
         };
         storage::read_answer(&storage::serve(&kv, &d1, &req))
     }
+
+    fn replicated(&self) -> Result<(), String> {
+        let witness = self.net.witness.lock().unwrap().clone();
+        match witness {
+            Some(w) if w != self.me && !self.net.down.lock().unwrap().contains(&w) => {
+                push(&self.net, &self.me, &w);
+                Ok(())
+            }
+            Some(_) => Err("no other node took it".into()),
+            None => Ok(()),
+        }
+    }
+
+    fn silent_for(&self, node: &str) -> Option<Duration> {
+        Some(if self.net.down.lock().unwrap().contains(node) { Duration::from_secs(3600) } else { Duration::ZERO })
+    }
+
+    fn quorum(&self) -> bool {
+        let down = self.net.down.lock().unwrap().len();
+        let all = self.net.nodes.lock().unwrap().len();
+        (all - down) * 2 > all
+    }
+
+    fn online(&self) -> Vec<String> {
+        let down = self.net.down.lock().unwrap().clone();
+        self.net.nodes.lock().unwrap().keys().filter(|n| !down.contains(*n) && **n != self.me).cloned().collect()
+    }
+
+    fn uptime(&self) -> Duration {
+        Duration::from_secs(3600)
+    }
+
+    fn failover_after(&self) -> Duration {
+        Duration::from_secs(600)
+    }
+}
+
+/// `to` takes what `from` has (one direction, as one push does).
+fn push(net: &Arc<Net>, from: &str, to: &str) {
+    let nodes = net.nodes.lock().unwrap().clone();
+    let ((fkv, fd1, _), (tkv, td1, clock)) = (&nodes[from], &nodes[to]);
+    let providers: [(&'static str, &dyn SyncProvider, &dyn SyncProvider); 2] = [("kv", fkv.as_ref(), tkv.as_ref()), ("d1", fd1.as_ref(), td1.as_ref())];
+    for (domain, src, dst) in providers {
+        let key = (from.to_string(), to.to_string(), domain);
+        let (epoch, since) = net.seen.lock().unwrap().get(&key).cloned().unwrap_or_default();
+        let delta = src.export_since(since, Some(&epoch)).unwrap();
+        dst.merge_delta(&delta, clock).unwrap();
+        net.seen.lock().unwrap().insert(key, (delta.epoch.clone(), delta.to_rev));
+    }
 }
 
 fn fleet(names: &[&str]) -> Arc<Net> {
-    let net = Arc::new(Net { nodes: Mutex::default(), down: Mutex::default(), seen: Mutex::default() });
+    let net = Arc::new(Net { nodes: Mutex::default(), down: Mutex::default(), witness: Mutex::default(), seen: Mutex::default() });
     for name in names {
         add_node(&net, name, None);
     }
@@ -503,4 +556,76 @@ fn owners_and_quotas_hold_where_the_leader_and_the_primary_make_the_change() {
     assert!(err.contains("ran longer"), "{err}");
     let n = d1(&net, "b").query(&db.id, "SELECT count(*) AS n FROM t", vec![], false, false, None).unwrap();
     assert_eq!(n["results"][0]["n"], json!(0), "nothing of it kept: {n}");
+}
+
+/// The drill: the primary of a KV namespace and of a D1 database goes away
+/// for good right after its writes were answered. Each write was answered
+/// only once one other node (b) held it, and the node that was furthest
+/// behind (a) leads; the leader moves both primaries, and every answered
+/// write is still there, on every node left, and writes go on.
+#[test]
+fn a_primary_lost_for_good_loses_no_answered_write() {
+    let net = fleet(&["a", "b", "c"]);
+    let db = d1(&net, "c").create_database("app").unwrap();
+    let ns = kv(&net, "c").create_namespace("cache").unwrap();
+    assert_eq!(d1(&net, "a").placement(&db.id).unwrap().node, "c");
+    assert_eq!(kv(&net, "a").placement(&ns.id).unwrap().node, "c");
+    gossip(&net);
+    let c = d1(&net, "c");
+    q(&c, &db.id, "CREATE TABLE t (n INTEGER)");
+    gossip(&net);
+    // from here on nothing is gossiped: only the barrier copies, to b
+    *net.witness.lock().unwrap() = Some("b".into());
+    for n in 1..=20 {
+        q(&c, &db.id, &format!("INSERT INTO t VALUES ({n})"));
+        kv(&net, "c").put(&ns.id, &format!("k{n}"), format!("v{n}").as_bytes(), None, None, None).unwrap();
+    }
+    // a write sent on to the primary by another node is held as well
+    q(&d1(&net, "b"), &db.id, "INSERT INTO t VALUES (21)");
+    kv(&net, "b").put(&ns.id, "k21", b"v21", None, None, None).unwrap();
+    kv(&net, "c").delete(&ns.id, "k1").unwrap();
+    assert_eq!(rows(&d1(&net, "a"), &db.id, "SELECT count(*) FROM t"), json!([[0]]), "a got none of it");
+
+    // c is gone for good; a, the leader, moves the primaries
+    net.down.lock().unwrap().insert("c".into());
+    let fake = Fake { me: "a".into(), net: net.clone() };
+    storage::fail_over(&kv(&net, "a"), &d1(&net, "a"), &fake);
+    let p = d1(&net, "a").placement(&db.id).unwrap();
+    assert_eq!(p.node, "b", "the copy furthest along");
+    assert!(!p.resync, "copies as far along carry on");
+    assert_eq!(kv(&net, "a").placement(&ns.id).unwrap().node, "a");
+
+    gossip(&net);
+    for n in ["a", "b"] {
+        let d = d1(&net, n);
+        assert_eq!(rows(&d, &db.id, "SELECT count(*), sum(n) FROM t"), json!([[21, 231]]), "rows on {n}");
+        assert_eq!(d.placement(&db.id).unwrap().node, "b");
+        let k = kv(&net, n);
+        assert_eq!(k.live_count(&ns.id).unwrap(), 20, "keys on {n}");
+        assert!(k.get_with_metadata(&ns.id, "k1").unwrap().is_none(), "the delete too, on {n}");
+        assert_eq!(&k.get_with_metadata(&ns.id, "k21").unwrap().unwrap().0[..], b"v21");
+    }
+    // writes go on, from either node (each now held by the other)
+    *net.witness.lock().unwrap() = Some("a".into());
+    q(&d1(&net, "a"), &db.id, "INSERT INTO t VALUES (22)");
+    *net.witness.lock().unwrap() = Some("b".into());
+    kv(&net, "b").put(&ns.id, "k22", b"v22", None, None, None).unwrap();
+    gossip(&net);
+    for n in ["a", "b"] {
+        assert_eq!(rows(&d1(&net, n), &db.id, "SELECT count(*) FROM t"), json!([[22]]));
+        assert_eq!(kv(&net, n).live_count(&ns.id).unwrap(), 21);
+    }
+}
+
+/// A node cut off from most of the fleet does not take over from the
+/// others it no longer hears.
+#[test]
+fn a_node_cut_off_takes_nothing_over() {
+    let net = fleet(&["a", "b", "c"]);
+    let db = d1(&net, "c").create_database("app").unwrap();
+    gossip(&net);
+    net.down.lock().unwrap().extend(["b".to_string(), "c".to_string()]);
+    let fake = Fake { me: "a".into(), net: net.clone() };
+    storage::fail_over(&kv(&net, "a"), &d1(&net, "a"), &fake);
+    assert_eq!(d1(&net, "a").placement(&db.id).unwrap().node, "c");
 }

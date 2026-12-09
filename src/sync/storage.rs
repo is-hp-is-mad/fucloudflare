@@ -85,6 +85,34 @@ pub trait Forward: Send + Sync {
     fn leader(&self) -> String;
     /// Send a storage request to `node` and wait for its answer.
     fn call(&self, node: &str, req: Value) -> Result<Value, Fwd>;
+    /// Wait until another node holds what this node just wrote (see
+    /// crate::sync::Durability): `Err` only when that is required and did
+    /// not happen in time (the write stays here and is pushed later).
+    fn replicated(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// How long `node` has not been heard from (`None`: never heard of, or
+    /// heard from just now).
+    fn silent_for(&self, _node: &str) -> Option<Duration> {
+        None
+    }
+    /// Whether this node sees most of the fleet, so that what it decides
+    /// about a node it no longer hears is not the view of a cut-off node.
+    fn quorum(&self) -> bool {
+        false
+    }
+    /// The other nodes heard from lately.
+    fn online(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// How long this node has been running.
+    fn uptime(&self) -> Duration {
+        Duration::ZERO
+    }
+    /// After how long without a word a primary is replaced (zero: never).
+    fn failover_after(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// Send on a request this node received for a primary that is another
@@ -148,13 +176,21 @@ pub fn serve(kv: &crate::workers::kv::KvStore, d1: &crate::workers::db::D1Store,
 pub struct NetForward {
     pub sync: Arc<super::PeerSync>,
     me: String,
+    started: std::time::Instant,
+    /// Seconds without a word after which a primary is replaced (0: never).
+    failover_secs: std::sync::atomic::AtomicU64,
 }
 
 const CALL_LIMIT: Duration = Duration::from_secs(60);
 
 impl NetForward {
     pub fn new(sync: Arc<super::PeerSync>, me: String) -> Arc<Self> {
-        Arc::new(NetForward { sync, me })
+        Arc::new(NetForward { sync, me, started: std::time::Instant::now(), failover_secs: std::sync::atomic::AtomicU64::new(0) })
+    }
+
+    /// Replace a KV or D1 primary unheard of for `after` (zero: never).
+    pub fn set_failover_after(&self, after: Duration) {
+        self.failover_secs.store(after.as_secs(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// `node` itself, at one of its addresses, spoken to as the peers named
@@ -209,7 +245,8 @@ impl NetForward {
 
     async fn call_async(&self, node: &str, mut req: Value) -> Result<Value, Fwd> {
         let direct = self.direct_targets(node);
-        req["to"] = json!(node);
+        // (not "to": a KV copy names its target namespace so)
+        req["for_node"] = json!(node);
         let mut failures = Vec::new();
         let body = serde_json::to_vec(&req).map_err(|e| Fwd::Refused(e.to_string()))?;
         if !direct.is_empty() {
@@ -251,6 +288,55 @@ impl Forward for NetForward {
         }
         block_on(self.call_async(node, req)).unwrap_or_else(|| Err(Fwd::Unreachable("not inside the runtime".into())))
     }
+
+    fn replicated(&self) -> Result<(), String> {
+        if !self.sync.waits_for_copies() {
+            return Ok(());
+        }
+        match block_on(self.sync.replicated()) {
+            Some(Err(n)) if self.sync.durability().strict => Err(format!("held by {n} other node(s) only")),
+            _ => Ok(()),
+        }
+    }
+
+    fn silent_for(&self, node: &str) -> Option<Duration> {
+        if node.eq_ignore_ascii_case(&self.me) {
+            return None;
+        }
+        // a node not heard of since this one started is silent since then
+        Some(self.sync.fleet.silence(node).unwrap_or(Duration::MAX).min(self.started.elapsed()))
+    }
+
+    fn quorum(&self) -> bool {
+        // the full nodes of the fleet: those configured (and enabled), and
+        // any other heard of since starting, without the accelerate nodes
+        // (so a fleet of two never fails over: neither can tell whether the
+        // other is gone or only cut off)
+        let accelerate = self.sync.fleet.accelerate_nodes();
+        let snap = self.sync.store.snapshot();
+        let mut members: Vec<String> = snap.nodes.iter().filter(|n| n.enabled).map(|n| n.name.to_ascii_lowercase()).collect();
+        let online: Vec<String> = self.sync.fleet.online_peers().iter().map(|n| n.to_ascii_lowercase()).collect();
+        members.extend(online.iter().cloned());
+        members.extend(self.sync.fleet.known_peers());
+        members.push(self.me.clone());
+        members.retain(|n| !accelerate.contains(n));
+        members.sort();
+        members.dedup();
+        let reached = members.iter().filter(|n| **n == self.me || online.contains(n)).count();
+        reached * 2 > members.len()
+    }
+
+    fn online(&self) -> Vec<String> {
+        self.sync.fleet.online_peers().iter().map(|n| n.to_ascii_lowercase()).collect()
+    }
+
+    fn uptime(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn failover_after(&self) -> Duration {
+        Duration::from_secs(self.failover_secs.load(std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 /// Every few seconds, on peers: the leader gives a primary to what has none
@@ -275,6 +361,7 @@ pub fn spawn(kv: Arc<crate::workers::kv::KvStore>, d1: Arc<crate::workers::db::D
                     for id in d1.unplaced() {
                         d1.place(&id, &me);
                     }
+                    fail_over(&kv, &d1, &*fwd);
                 }
                 for (db, primary) in d1.wanted_snapshots() {
                     match fwd.call(&primary, json!({ "store": "d1", "op": "snapshot", "db_id": db })) {
@@ -290,6 +377,40 @@ pub fn spawn(kv: Arc<crate::workers::kv::KvStore>, d1: Arc<crate::workers::db::D
             .await;
         }
     });
+}
+
+/// On the leader: give the namespaces and databases whose primary has not
+/// been heard of for `failover_after` another primary, so that a node gone
+/// for good does not leave them unwritable. Only while this node sees most
+/// of the fleet (a node cut off from the rest does not take over from them)
+/// and has itself been running that long (it knows who is silent). A KV
+/// namespace moves to this node, which already holds what the others gossip;
+/// a D1 database to the copy furthest along (crate::workers::db's
+/// `fail_over`). A write was answered only once another node held it
+/// (crate::sync::Durability), so nothing answered is lost by the move.
+pub fn fail_over(kv: &crate::workers::kv::KvStore, d1: &crate::workers::db::D1Store, fwd: &dyn Forward) {
+    let window = fwd.failover_after();
+    if window.is_zero() || fwd.uptime() < window || !fwd.quorum() {
+        return;
+    }
+    let me = fwd.me();
+    let gone = |node: &str| !node.is_empty() && node != me && fwd.silent_for(node).is_some_and(|s| s >= window);
+    for (ns, node) in kv.primaries() {
+        if gone(&node) {
+            match kv.set_primary(&ns, &me) {
+                Ok(p) => tracing::warn!(ns = %ns, "KV: the primary {node} has been silent for {} min; this node took over (term {})", window.as_secs() / 60, p.term),
+                Err(e) => tracing::warn!(ns = %ns, "KV: taking over from the silent primary {node}: {e}"),
+            }
+        }
+    }
+    for (db, node) in d1.primaries() {
+        if gone(&node) {
+            match d1.fail_over(&db, &node) {
+                Ok(p) => tracing::warn!(db = %db, "D1: the primary {node} has been silent for {} min; {} took over (term {})", window.as_secs() / 60, p.node, p.term),
+                Err(e) => tracing::warn!(db = %db, "D1: taking over from the silent primary {node}: {e}"),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

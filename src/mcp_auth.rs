@@ -37,6 +37,7 @@ use serde_json::{json, Value};
 use crate::{
     api::ApiState,
     auth::{Client, Principal, Via},
+    edge::escape as esc,
 };
 
 /// How long an agent's grant lasts.
@@ -216,10 +217,6 @@ fn ask(st: &ApiState, q: &HashMap<String, String>) -> Result<Ask, String> {
         return Err("state is too long".into());
     }
     Ok(Ask { client_id, name: reg["n"].as_str().unwrap_or("an MCP client").to_string(), redirect_uri, challenge, state })
-}
-
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
 fn page(status: StatusCode, body: String) -> Response {
