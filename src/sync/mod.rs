@@ -1001,7 +1001,11 @@ impl PeerSync {
     /// This node's report, when one is due, and the usage it tells of.
     async fn build_telemetry_if_due(&self, force: bool) -> Option<(crate::reports::Report, crate::limits::Usage)> {
         let elapsed = self.last_report_at.lock().await.elapsed();
-        if !force && elapsed < Duration::from_secs(15) {
+        // past its DNS threshold a node reports less often: the reports are its traffic too
+        // (crate::limits), and not one the visitors need (still within the minute that
+        // tells the peers it is there, crate::fleet)
+        let every = if self.edge.limits.state() >= crate::limits::State::DnsLimited { 45 } else { 15 };
+        if !force && elapsed < Duration::from_secs(every) {
             return None;
         }
         let seq = self.report_seq.load(Ordering::Relaxed);
@@ -1019,7 +1023,8 @@ impl PeerSync {
         crate::edge::stats::prune_series(&mut stats);
         let usage = self.edge.limits.usage();
         let nothing_new = stats.is_empty() && events.is_empty();
-        let same_usage = self.last_told_usage.lock().await.as_ref() == Some(&usage);
+        // (the count moves with every report sent: what is close to the last told is the same)
+        let same_usage = self.last_told_usage.lock().await.as_ref().is_some_and(|told| told.close_to(&usage));
         if !force && seq > 0 && nothing_new && same_usage && elapsed < Duration::from_secs(60) {
             return None;
         }

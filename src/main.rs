@@ -1079,6 +1079,11 @@ async fn main() -> anyhow::Result<()> {
     edge.page_shield = telemetry.page_shield.clone();
     edge.web_analytics = telemetry.web_analytics.clone();
     edge.limits = node_limits.clone();
+    // what this node sends other nodes over connections it opens counts as its traffic too (crate::limits)
+    {
+        let (limits, nodes) = (node_limits.clone(), store.clone());
+        edge.upstream.meter_fleet(Arc::new(move |ip| limits.is_other_node(ip, &nodes.snapshot().nodes)), node_limits.clone());
+    }
     edge.gfw = gfw.clone();
     let _ = edge.node_name.set(fleet::self_name(&store, &args.edge_ips, args.node_name.as_deref()));
     if let Some(base) = &cname_base {

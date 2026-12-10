@@ -460,7 +460,7 @@ mod tests {
 
         // traffic allowances: the replicas' word, and the primary's own state
         assert!(fleet.limited(("au".into(), State::Ok)).is_empty());
-        fleet.set_usage("eu", Usage { state: State::DnsLimited, used_bytes: 9, period_start: String::new(), offload_pct: 100 });
+        fleet.set_usage("eu", Usage { state: State::DnsLimited, used_bytes: 9, period_start: String::new(), offload_pct: 100, ..Default::default() });
         fleet.set_usage("us", Usage::default());
         fleet.set_usage("au", Usage { state: State::Limited, ..Default::default() });
         let limited = fleet.limited(("au".into(), State::Ok));

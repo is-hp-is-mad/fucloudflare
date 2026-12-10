@@ -2458,6 +2458,40 @@ async fn protocol_selection_and_geo_blocking() {
 }
 
 #[tokio::test]
+async fn what_this_node_sends_other_nodes_counts_toward_its_allowance_and_is_never_refused() {
+    let env = setup().await;
+    let me = env.store.save_node(None, json!({ "name": "sgp", "ipv4": "198.51.100.10", "traffic_limit_gb": 0.000001 })).unwrap();
+    env.store.save_node(None, json!({ "name": "eu", "ipv4": "198.51.100.20" })).unwrap();
+    env.edge.limits.configure("sgp", Some(&me));
+    env.edge.limits.add(2_000); // past the hard limit
+    assert_eq!(env.edge.limits.state(), crate::limits::State::Limited);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve(listener, env.edge.clone(), None, true));
+    let ask = |client_ip: &'static str| async move {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(format!("PROXY TCP4 {client_ip} 10.0.0.1 51234 443\r\n").as_bytes()).await.unwrap();
+        exchange(s, raw("GET", "example.com", "/hello", "", "")).await
+    };
+
+    // another node: served all the same (replication must get through), and what it was sent counts
+    let before = env.edge.limits.usage();
+    let answer = ask("198.51.100.20").await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let after = env.edge.limits.usage();
+    let sent = after.fleet_sent_bytes - before.fleet_sent_bytes;
+    assert!(sent > answer.body.len() as u64, "the whole answer, headers included: {sent}");
+    assert_eq!(after.used_bytes - before.used_bytes, sent, "in the node's count, once");
+    assert!(after.fleet_received_bytes > before.fleet_received_bytes, "the request is shown as received");
+
+    // this node's own address is not another node: nothing crossed a network
+    let before = env.edge.limits.usage();
+    assert_eq!(ask("198.51.100.10").await.status, 200);
+    assert_eq!(env.edge.limits.usage(), before);
+}
+
+#[tokio::test]
 async fn fucf_internal_bypasses_limits_and_throttling() {
     let env = setup().await;
     // Register one of our own fucf nodes in the store.
