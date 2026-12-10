@@ -97,7 +97,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 /system                                  GET              角色（peer / accelerate）、节点名、配置版本、NS、CNAME 基础域名，以及各对端的同步状态
 /analytics                               GET              所有域名的流量合计，?since= 同下
 /warp/purge_cache                        POST             清除预留端点 /cdn-cgi/fucf-warp 的缓存：{"purge_everything":true} | {"files":[键...]} | {"prefixes":[键前缀...]}
-/nodes[/{id}]                            CRUD             {"name", "ipv4", "ipv6", "continents": ["AS","OC"], "enabled", "traffic_dns_gb", "traffic_throttle_gb", "traffic_limit_gb", "traffic_period", "traffic_reset_day", "rate_limit_mbps"}；
+/nodes[/{id}]                            CRUD             {"name", "ipv4", "ipv6", "continents": ["AS","OC"], "enabled", "traffic_dns_gb", "traffic_throttle_gb", "traffic_limit_gb", "traffic_period", "traffic_reset_day", "traffic_allowance_gb", "rate_limit_mbps"}；
                                                           返回值带 healthy、副本状态（配置版本、是否同步、最后上报时间）和 traffic（本周期已用字节数、状态）
 /steering[/{id}]                         CRUD             {"name", "priority", "countries", "regions", "continents", "asns", "as_orgs", "action": "route|fastest|block", "nodes": [...]}
 /steering/test?ip=                       GET              这个地址被定位到哪里（国家、省份、大洲、ASN）、命中哪条规则、所在网络的实测排名
@@ -537,6 +537,19 @@ curl https://<任意接入的主机名>/cdn-cgi/fucf-trace      # 看请求落�
   超过 DNS 阈值后，节点上报间隔从 15 秒放宽到 45 秒，用量变化不到 16 MiB 不单独上报。
   `traffic` 里的 `fleet_sent_bytes` / `fleet_received_bytes` 是本周期发给 / 收到其他节点的字节数，都已包含在 `used_bytes` 里
   （`fleet_received_in_used` 为 false 的是只计发出的旧版本，它升级后会把本周期已收到的部分一次补进用量）。
+- **按云服务商套餐的额度（`traffic_allowance_gb`）**：节点每月含多少流量（进出合计）。不填时，跑在 Lightsail 上的节点启动后从实例元数据
+  （IMDSv2 的区域、实例规格、内网地址在 172.26.0.0/16）自己认出套餐：Linux 通用套餐 $5 1 TB、$7 2 TB、$12 3 TB、$24 4 TB、$44 5 TB、$84 6 TB、$164 7 TB，
+  孟买、悉尼、雅加达、马来西亚、香港、圣保罗这几个区域减半（1 TB 按 10^12 字节算，取较小的读法）。填 0 表示没有额度，别的服务商的机器手填。
+  有额度时：
+  - 同时统计网卡流量（有物理设备的网卡，进加出，不含 lo、docker、网桥），ssh、别的服务的流量也在里面，和服务商计费的口径一致；
+    阈值按 fucf 自己统计和网卡统计两者中较大的算。第一次统计时，本月内开机的机器把开机以来的网卡流量都算进本月，
+    本月之前就开着的机器从升级这一刻起算（之前的部分以 fucf 自己统计的为准，会偏少）。重启后接着累加。
+  - 60% 起线性概率分流（DNS 里越来越少给出这个节点），80% 停止服务（同硬限流：只回 509 提示页、退出 DNS）。
+    手填的阈值照旧生效，但都不会超过 80% 这条线。
+  - 每月 1 日（UTC）清零，和服务商的计费月一致；调大额度立即解除。节点之间的同步照旧不受限。
+  - 只在按月统计时生效（`traffic_period` 为 `day` 时不按套餐算）；不处理月中开机的按比例折算。
+  `traffic` 里 `counted_bytes` 是 fucf 自己统计的，`nic_bytes` 是网卡统计的，`used_bytes` 是参与阈值判断的那个；
+  `allowance_bytes`、`plan`（`lightsail <规格> <区域>` 或 `set`）、`dns_bytes`、`limit_bytes` 是生效中的额度和阈值。
 - 每个节点自己计数、自己执行硬限流和限速，不依赖主节点。DNS 避让需要节点互相知道状态：副本把用量上报主节点，
   主节点把"哪些节点已超限"写进配置同步给所有节点（十几秒内生效）；节点对自己的状态立即生效。
   所有节点都超限时仍然要有人应答：优先回答只是 DNS 限流的节点，其次是已限速的，全部硬限流时回答全部。

@@ -121,6 +121,25 @@ pub async fn aws(addr: SocketAddr, t: Duration) -> Option<Cloud> {
     Some(Cloud { provider: "aws", colo: aws_colo(&region), region, ipv4, ipv6 })
 }
 
+/// What AWS's metadata says of the instance's size: its region, its
+/// instance type (Lightsail bundles run as `t3.micro` and the like) and its
+/// private IPv4 address (Lightsail's are in 172.26.0.0/16).
+pub async fn aws_instance(addr: SocketAddr, t: Duration) -> Option<(String, String, String)> {
+    let token = request(addr, Method::PUT, "/latest/api/token", &[("x-aws-ec2-metadata-token-ttl-seconds", "60")], t).await?;
+    let token = token.ok().then(|| token.text().map(str::to_string)).flatten()?;
+    if token.is_empty() || token.len() > 512 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    let get = |path: &'static str| {
+        let token = token.clone();
+        async move { request(addr, Method::GET, path, &[("x-aws-ec2-metadata-token", token.as_str())], t).await.filter(Reply::ok) }
+    };
+    let region = region_name(get("/latest/meta-data/placement/region").await?.text()?)?;
+    let kind = region_name(get("/latest/meta-data/instance-type").await?.text()?.replace('.', "_").as_str())?.replace('_', ".");
+    let local = get("/latest/meta-data/local-ipv4").await?.text()?.parse::<Ipv4Addr>().ok()?.to_string();
+    Some((region, kind, local))
+}
+
 /// AWS regions (EC2 and Lightsail) by the airport they are near.
 pub const AWS_REGIONS: &[(&str, &str)] = &[
     ("us-east-1", "IAD"), ("us-east-2", "CMH"), ("us-west-1", "SFO"), ("us-west-2", "PDX"),
@@ -470,6 +489,18 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect()
+    }
+
+    #[tokio::test]
+    async fn tells_the_size_of_an_aws_instance() {
+        let mut routes = aws_routes("eu-north-1");
+        routes.insert("GET /latest/meta-data/instance-type".into(), (200, "t3.micro".into()));
+        routes.insert("GET /latest/meta-data/local-ipv4".into(), (200, "172.26.11.106".into()));
+        let (addr, _) = serve(Mock { routes: routes.clone(), token: Some("AQAEAHRva2VuLXZhbHVlLWZvci10ZXN0cw==".into()), ..Default::default() }).await;
+        assert_eq!(aws_instance(addr, REQUEST_TIMEOUT).await, Some(("eu-north-1".into(), "t3.micro".into(), "172.26.11.106".into())));
+        routes.insert("GET /latest/meta-data/instance-type".into(), (200, "t3.micro; rm".into()));
+        let (addr, _) = serve(Mock { routes, token: Some("AQAEAHRva2VuLXZhbHVlLWZvci10ZXN0cw==".into()), ..Default::default() }).await;
+        assert_eq!(aws_instance(addr, REQUEST_TIMEOUT).await, None);
     }
 
     #[tokio::test]
