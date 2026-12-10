@@ -17,15 +17,15 @@
 //! about each other: they report to the primary, which keeps the list of
 //! limited nodes in the replicated configuration.
 //!
-//! What the node sends to the other nodes of the fleet (replication, the
-//! reports, requests handed on, tier fetches, the panel's calls, relays) is
-//! counted too, from the connections themselves ([`FleetIo`]): it is part of
-//! what the node's provider meters, so it moves the node through the
+//! What the node exchanges with the other nodes of the fleet (replication,
+//! the reports, requests handed on, tier fetches, the panel's calls, relays)
+//! is counted too, both ways, from the connections themselves ([`FleetIo`]):
+//! providers that meter a node's traffic in and out alike (Lightsail's
+//! allowance, a Komari quota) count it, so it moves the node through the
 //! thresholds like what it sends to visitors. It is never refused or held
 //! back, so that writes keep reaching their copies (zero data loss) even past
 //! the hard limit; under a speed limit it takes its share of the node's speed
-//! from the visitors instead ([`Limits::add_fleet`]). What the node receives
-//! from other nodes is shown, not counted: the node that sent it counts it.
+//! from the visitors instead ([`Limits::add_fleet`]).
 
 use crate::edge::{full, Body};
 use crate::items::EdgeNode;
@@ -82,8 +82,11 @@ pub struct Usage {
     pub offload_pct: u8,
     /// Of `used_bytes`, what went to other nodes of the fleet.
     pub fleet_sent_bytes: u64,
-    /// What came from other nodes of the fleet (not in `used_bytes`).
+    /// Of `used_bytes`, what came from other nodes of the fleet.
     pub fleet_received_bytes: u64,
+    /// Whether `fleet_received_bytes` is in `used_bytes` (a build before
+    /// this field only showed it).
+    pub fleet_received_in_used: bool,
 }
 
 /// How far a node's count may move before the peers are told of it again
@@ -125,6 +128,9 @@ struct Saved {
     used: u64,
     fleet_sent: u64,
     fleet_received: u64,
+    /// Whether `fleet_received` is in `used`: a count kept by a build that
+    /// only showed it is caught up on load.
+    received_in_used: bool,
 }
 
 /// Under a speed limit, how many seconds of it the fleet's traffic may run
@@ -136,7 +142,7 @@ pub struct Limits {
     path: Option<PathBuf>,
     config: RwLock<Config>,
     used: AtomicU64,
-    /// Of `used`, what went to other nodes; and what came from them (not in `used`).
+    /// Of `used`, what went to other nodes and what came from them.
     fleet_sent: AtomicU64,
     fleet_received: AtomicU64,
     /// Unix time the current period began at; 0 before the first look at the clock.
@@ -192,9 +198,14 @@ fn unix_now() -> i64 {
 impl Limits {
     pub fn load(path: &Path) -> Limits {
         let saved: Saved = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let used = match saved.received_in_used {
+            true => saved.used,
+            false => saved.used.saturating_add(saved.fleet_received),
+        };
         Limits {
             path: Some(path.to_path_buf()),
-            used: AtomicU64::new(saved.used),
+            used: AtomicU64::new(used),
+            dirty: AtomicBool::new(!saved.received_in_used && saved.fleet_received > 0),
             fleet_sent: AtomicU64::new(saved.fleet_sent),
             fleet_received: AtomicU64::new(saved.fleet_received),
             period_start: AtomicI64::new(saved.period_start),
@@ -215,6 +226,7 @@ impl Limits {
             used: self.used.load(Relaxed),
             fleet_sent: self.fleet_sent.load(Relaxed),
             fleet_received: self.fleet_received.load(Relaxed),
+            received_in_used: true,
         };
         let tmp = path.with_extension("json.tmp");
         let written = std::fs::write(&tmp, serde_json::to_vec(&saved).unwrap_or_default()).and_then(|_| std::fs::rename(&tmp, path));
@@ -297,24 +309,22 @@ impl Limits {
         }
     }
 
-    /// Count what crossed a connection with another node of the fleet:
-    /// `sent` is this node's traffic as much as what visitors get, so it
-    /// counts toward the thresholds; `received` is the sender's, and only
-    /// shown. It is never held back (writes must reach their copies), but
-    /// under a speed limit it is booked against the node's speed, so the
-    /// visitors wait for it instead -- at most [`FLEET_AHEAD_SECS`] of it.
+    /// Count what crossed a connection with another node of the fleet,
+    /// both ways: the node's provider meters what comes in as much as what
+    /// goes out, so both count toward the thresholds. It is never held back
+    /// (writes must reach their copies), but under a speed limit it is
+    /// booked against the node's speed, so the visitors wait for it instead
+    /// -- at most [`FLEET_AHEAD_SECS`] of it.
     pub fn add_fleet(&self, sent: u64, received: u64) {
-        if sent > 0 {
-            self.used.fetch_add(sent, Relaxed);
-            self.fleet_sent.fetch_add(sent, Relaxed);
-            self.book(sent);
+        let both = sent.saturating_add(received);
+        if both == 0 {
+            return;
         }
-        if received > 0 {
-            self.fleet_received.fetch_add(received, Relaxed);
-        }
-        if sent > 0 || received > 0 {
-            self.dirty.store(true, Relaxed);
-        }
+        self.used.fetch_add(both, Relaxed);
+        self.fleet_sent.fetch_add(sent, Relaxed);
+        self.fleet_received.fetch_add(received, Relaxed);
+        self.book(both);
+        self.dirty.store(true, Relaxed);
     }
 
     /// Whether `ip` is one of the other nodes of the fleet (not this one:
@@ -395,6 +405,7 @@ impl Limits {
             offload_pct: self.offload_pct(),
             fleet_sent_bytes: self.fleet_sent.load(Relaxed),
             fleet_received_bytes: self.fleet_received.load(Relaxed),
+            fleet_received_in_used: true,
         }
     }
 
@@ -685,25 +696,28 @@ mod tests {
     }
 
     #[test]
-    fn what_goes_to_other_nodes_counts_and_what_comes_from_them_is_shown() {
+    fn what_goes_to_other_nodes_and_comes_from_them_counts() {
         let path = std::env::temp_dir().join(format!("fucf-usage-{}.json", uuid::Uuid::new_v4().simple()));
         let limits = Limits::load(&path);
         // leave DNS at 2 MB, stop at 6 MB
         limits.configure("au", Some(&node(json!({ "traffic_dns_gb": 0.002, "traffic_limit_gb": 0.006 }))));
         limits.roll(at("2026-12-10T10:00:00Z"));
         limits.add(1_000_000);
-        limits.add_fleet(1_500_000, 4_000_000);
+        limits.add_fleet(500_000, 0);
+        assert_eq!(limits.state(), State::Ok);
+        limits.add_fleet(0, 1_000_000);
         let usage = limits.usage();
-        assert_eq!((usage.used_bytes, usage.fleet_sent_bytes, usage.fleet_received_bytes), (2_500_000, 1_500_000, 4_000_000));
-        assert_eq!(limits.state(), State::DnsLimited, "what the node sent its peers moved it past the DNS threshold");
-        limits.add_fleet(4_000_000, 0);
+        assert_eq!((usage.used_bytes, usage.fleet_sent_bytes, usage.fleet_received_bytes), (2_500_000, 500_000, 1_000_000));
+        assert_eq!(limits.state(), State::DnsLimited, "what the node got from its peers moved it past the DNS threshold");
+        limits.add_fleet(1_000_000, 3_000_000);
         assert_eq!(limits.state(), State::Limited);
         // kept across a restart, from zero again in the next period
         limits.save();
         let restarted = Limits::load(&path);
         restarted.configure("au", Some(&node(json!({ "traffic_limit_gb": 0.006 }))));
         restarted.roll(at("2026-12-31T23:00:00Z"));
-        assert_eq!((restarted.usage().fleet_sent_bytes, restarted.usage().fleet_received_bytes), (5_500_000, 4_000_000));
+        let usage = restarted.usage();
+        assert_eq!((usage.used_bytes, usage.fleet_sent_bytes, usage.fleet_received_bytes), (6_500_000, 1_500_000, 4_000_000), "counted once");
         restarted.roll(at("2027-01-01T00:00:01Z"));
         let usage = restarted.usage();
         assert_eq!((usage.used_bytes, usage.fleet_sent_bytes, usage.fleet_received_bytes), (0, 0, 0));
@@ -712,6 +726,12 @@ mod tests {
         std::fs::write(&path, br#"{"period_start":1764547200,"used":7}"#).unwrap();
         let old = Limits::load(&path);
         assert_eq!((old.usage().used_bytes, old.usage().fleet_sent_bytes), (7, 0));
+        // one that showed what came from other nodes without counting it has it counted now, once
+        std::fs::write(&path, br#"{"period_start":1764547200,"used":100,"fleet_sent":40,"fleet_received":30}"#).unwrap();
+        let shown = Limits::load(&path);
+        assert_eq!(shown.usage().used_bytes, 130);
+        shown.save();
+        assert_eq!(Limits::load(&path).usage().used_bytes, 130);
         std::fs::remove_file(&path).ok();
     }
 
@@ -734,9 +754,9 @@ mod tests {
         // 8 Mbit/s = 1 MB/s
         limits.configure("au", Some(&node(json!({ "rate_limit_mbps": 8 }))));
         *limits.bucket.lock().unwrap() = (0.0, Instant::now());
-        limits.add_fleet(2_000_000, 0);
+        limits.add_fleet(1_500_000, 500_000);
         let wait = limits.throttle(1).as_secs_f64();
-        assert!((1.9..=2.01).contains(&wait), "the visitors wait for what went to the peers: {wait}");
+        assert!((1.9..=2.01).contains(&wait), "the visitors wait for what the peers exchanged: {wait}");
         // never more than FLEET_AHEAD_SECS of it
         limits.add_fleet(100_000_000, 0);
         let wait = limits.throttle(1).as_secs_f64();
@@ -774,7 +794,7 @@ mod tests {
         let mut back = vec![0u8; 500];
         counted.read_exact(&mut back).await.unwrap();
         let usage = limits.usage();
-        assert_eq!((usage.used_bytes, usage.fleet_sent_bytes, usage.fleet_received_bytes), (3000, 3000, 500));
+        assert_eq!((usage.used_bytes, usage.fleet_sent_bytes, usage.fleet_received_bytes), (3500, 3000, 500));
     }
 
     #[test]

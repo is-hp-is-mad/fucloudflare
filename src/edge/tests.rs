@@ -2482,8 +2482,9 @@ async fn what_this_node_sends_other_nodes_counts_toward_its_allowance_and_is_nev
     let after = env.edge.limits.usage();
     let sent = after.fleet_sent_bytes - before.fleet_sent_bytes;
     assert!(sent > answer.body.len() as u64, "the whole answer, headers included: {sent}");
-    assert_eq!(after.used_bytes - before.used_bytes, sent, "in the node's count, once");
-    assert!(after.fleet_received_bytes > before.fleet_received_bytes, "the request is shown as received");
+    let received = after.fleet_received_bytes - before.fleet_received_bytes;
+    assert!(received > 0, "the request it sent this node counts too");
+    assert_eq!(after.used_bytes - before.used_bytes, sent + received, "in the node's count, once");
 
     // this node's own address is not another node: nothing crossed a network
     let before = env.edge.limits.usage();
