@@ -734,7 +734,7 @@ pub fn ticket_config(store: &Store, waf: &Waf, sitekey: &str, visitor: &Visitor,
     // an address that looks bad is asked to click, as the zone's own challenge would ask it;
     // one that keeps failing is asked for more
     let click = level.challenge(visitor.threat) == Some(true);
-    let (level, click) = challenge::escalate(level, click, challenge::strikes(waf, visitor.ip));
+    let (level, click) = challenge::escalate(level, click, challenge::strikes(waf, visitor.ip), challenge::own_strikes(waf, visitor.ip, visitor.user_agent()));
     let t = WidgetTicket::at(sitekey, host, visitor.ip, visitor.user_agent(), click, level, now);
     let sealed = t.seal(waf);
     Ok(json!({
@@ -833,7 +833,7 @@ async fn answer_puzzle(edge: Arc<Edge>, ip: IpAddr, ssl: bool, req: Request<Body
             let now = unix_now();
             if !ticket.expired(now) {
                 let _ = used_tickets().first_use(&ticket.nonce, ticket.issued + u64::from(ticket.ttl) + SKEW_SECS, now);
-                challenge::strike(&edge.waf, ip);
+                challenge::strike(&edge.waf, ip, ua);
             }
             return refuse(StatusCode::FORBIDDEN, code);
         }
@@ -896,8 +896,8 @@ pub fn judge(waf: &Waf, store: &Store, tickets: &Replay, visitor: &Visitor, repo
         return answer(StatusCode::OK, json!({ "ok": false, "more": format!("{STAGE_BASE}/{sealed}"), "k": key }));
     }
     match outcome {
-        Outcome::Pass => challenge::forgive(waf, ip),
-        Outcome::Fail(_) => challenge::strike(waf, ip),
+        Outcome::Pass => challenge::forgive(waf, ip, ua),
+        Outcome::Fail(_) => challenge::strike(waf, ip, ua),
         Outcome::NeedClick => {}
     }
     match outcome {

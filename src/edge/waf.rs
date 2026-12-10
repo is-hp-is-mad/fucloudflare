@@ -171,7 +171,7 @@ pub struct Waf {
     /// A key whose clearances are still taken, not made (see [`Waf::also_taking`]).
     former: Option<hmac::Key>,
     /// Failed answers to the human check per address (see super::challenge::strike).
-    pub(super) strikes: Mutex<HashMap<IpAddr, (u32, u64)>>,
+    pub(super) strikes: Mutex<HashMap<String, (u32, u64)>>,
 }
 
 fn unix_now() -> u64 {
