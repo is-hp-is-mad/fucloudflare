@@ -188,7 +188,12 @@ impl Reports {
         if report.node.is_empty() || report.node == (self.me)() {
             return false;
         }
-        let Some(latest) = self.fleet.mark_report(&report.node, &report.boot, report.seq) else { return false };
+        // older than the peers keep reports for: whatever it told is told
+        // already, and it is not passed on again
+        if now.saturating_sub(report.at) > KEPT_SECS {
+            return false;
+        }
+        let Some(latest) = self.fleet.mark_report(&report.node, &report.boot, report.seq, report.at) else { return false };
         if report.at < self.floor.load(Ordering::Relaxed) {
             return false;
         }
@@ -224,6 +229,11 @@ impl Reports {
         let log = self.log.lock().unwrap();
         let (mut reports, mut size, mut to_rev, mut waiting) = (Vec::new(), 0, since, false);
         for kept in log.kept.iter().filter(|k| k.rev > since) {
+            // too old for the peer to take (see Reports::take)
+            if now.saturating_sub(kept.report.at) > KEPT_SECS {
+                to_rev = kept.rev;
+                continue;
+            }
             if let Some(held) = held {
                 if to.is_some_and(|to| to == kept.report.node) || holds(held, &kept.report) {
                     to_rev = kept.rev;
@@ -571,5 +581,43 @@ mod tests {
         assert!(second.reports.take(report("x", "run", 2, 7, 30), false));
         assert_eq!(requests(&second), 7);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_run_let_go_does_not_come_back_as_the_latest_and_go_round() {
+        let (a, b) = (node("a"), node("b"));
+        // x restarted more often than a tells runs apart: its oldest run is let go at a
+        for run in 0..=crate::fleet::RUNS_KEPT as u64 {
+            assert!(a.reports.take(report("x", &format!("run{run}"), 0, 1, 3600 - run * 60), false));
+            assert!(b.reports.take(report("x", &format!("run{run}"), 0, 1, 3600 - run * 60), false));
+        }
+        let latest = format!("run{}", crate::fleet::RUNS_KEPT);
+        assert_eq!(a.fleet.reports_held()["x"].0, latest);
+        // the oldest run's report comes back to a by way of b: not taken, not kept again
+        let rev = a.reports.current_rev();
+        assert!(!a.reports.take(report("x", "run0", 0, 1, 3600), false));
+        assert!(!a.reports.take(report("x", "run0", 1, 1, 3590), false), "nor a later one of that run");
+        assert_eq!(a.reports.current_rev(), rev);
+        assert_eq!(a.fleet.reports_held()["x"].0, latest, "the latest run stays the latest");
+        // a run between those known goes in at its place, taken once, never the latest
+        let (c, d) = (node("c"), node("d"));
+        assert!(c.reports.take(report("x", "new", 0, 1, 10), false) && c.reports.take(report("x", "old", 0, 1, 600), false));
+        assert_eq!(c.fleet.reports_held()["x"].0, "new");
+        assert!(!c.reports.take(report("x", "old", 0, 1, 600), false));
+        assert!(d.reports.take(report("x", "old", 0, 1, 600), false));
+    }
+
+    #[test]
+    fn a_report_older_than_kept_is_not_taken_nor_passed_on() {
+        let (a, b) = (node("a"), node("b"));
+        assert!(!a.reports.take(report("x", "run", 0, 1, KEPT_SECS + 60), false));
+        assert_eq!(a.reports.current_rev(), 0);
+        // one kept while still young, gone stale since: not sent
+        assert!(b.reports.take(report("x", "run", 1, 1, 60), false));
+        b.reports.log.lock().unwrap().kept[0].report.at = now_secs() - KEPT_SECS - 1;
+        let delta = b.reports.export_since(0, Some(&b.reports.epoch)).unwrap();
+        assert_eq!((sent(&delta), delta.to_rev), (vec![], 1));
+        // one straight from its node is made now, whatever its clock says
+        assert!(a.reports.take(report("y", "run", 0, 1, KEPT_SECS + 60), true));
     }
 }
