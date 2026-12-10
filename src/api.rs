@@ -709,6 +709,12 @@ async fn client_of(mut req: Request, next: Next) -> Response {
             if map.len() > 10_000 {
                 map.retain(|_, (at, _)| now.duration_since(*at) < window);
                 if map.len() > 10_000 {
+                    // keep the addresses that are being turned away: a flood
+                    // of fresh addresses must not lift the limit on the ones
+                    // already over it
+                    map.retain(|_, (_, count)| *count > 60);
+                }
+                if map.len() > 10_000 {
                     map.clear();
                 }
             }
