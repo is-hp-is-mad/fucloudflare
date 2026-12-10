@@ -912,8 +912,12 @@ fn persist_to(path: Option<&Path>, data: &Data) -> Result<(), StoreError> {
     let mut out = std::io::BufWriter::with_capacity(256 * 1024, crate::auth::create_private(&tmp).map_err(io)?);
     serde_json::to_writer_pretty(&mut out, data).map_err(|e| StoreError::Io(e.to_string()))?;
     std::io::Write::flush(&mut out).map_err(io)?;
-    drop(out);
-    std::fs::rename(&tmp, path).map_err(io)
+    // on the disk before it takes the old file's place: a power cut must not
+    // leave an empty state.json (the node would not start again)
+    out.into_inner().map_err(|e| io(e.into_error()))?.sync_all().map_err(io)?;
+    std::fs::rename(&tmp, path).map_err(io)?;
+    crate::auth::sync_dir(path);
+    Ok(())
 }
 
 /// What follows every change: the snapshot the edge reads, the version, and the

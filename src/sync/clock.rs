@@ -56,6 +56,10 @@ impl SyncMeta {
     }
 }
 
+/// Changes a node stamps within one millisecond at most; a peer's counter
+/// beyond it is taken as this (a peer cannot push the counter to its top).
+const MAX_SEQ: u64 = 1 << 24;
+
 /// Thread-safe Hybrid Logical Clock generating strictly monotonic `(ms, seq)`
 /// timestamps within a node and advancing on observed peer timestamps.
 pub struct HlcClock {
@@ -91,7 +95,16 @@ impl HlcClock {
         let phys = unix_ms();
         let mut inner = self.inner.lock().unwrap();
         let (last_ms, last_seq) = *inner;
-        let next = if phys > last_ms { (phys, 0) } else { (last_ms, last_seq.saturating_add(1)) };
+        let next = if phys > last_ms {
+            (phys, 0)
+        } else if last_seq >= MAX_SEQ {
+            // the counter of this millisecond is used up: on to the next one
+            // (a counter stuck at its top would stamp every change alike, and
+            // a change stamped like the one before never replaces it)
+            (last_ms + 1, 0)
+        } else {
+            (last_ms, last_seq + 1)
+        };
         *inner = next;
         next
     }
@@ -100,11 +113,11 @@ impl HlcClock {
     /// timestamp from a peer.
     pub fn observe(&self, remote_ms: u64, remote_seq: u64) -> (u64, u64) {
         let phys = unix_ms();
-        let bounded_remote = if remote_ms > phys.saturating_add(MAX_SKEW_MS) {
+        let (bounded_remote, remote_seq) = if remote_ms > phys.saturating_add(MAX_SKEW_MS) {
             tracing::warn!("sync: clamping peer HLC timestamp skew ({} ms ahead)", remote_ms - phys);
-            phys.saturating_add(MAX_SKEW_MS)
+            (phys.saturating_add(MAX_SKEW_MS), 0)
         } else {
-            remote_ms
+            (remote_ms, remote_seq.min(MAX_SEQ))
         };
         let mut inner = self.inner.lock().unwrap();
         let (last_ms, last_seq) = *inner;
@@ -118,7 +131,7 @@ impl HlcClock {
         } else {
             0
         };
-        let next = (max_ms, next_seq);
+        let next = if next_seq > MAX_SEQ { (max_ms + 1, 0) } else { (max_ms, next_seq) };
         *inner = next;
         next
     }
@@ -156,6 +169,20 @@ pub fn resolve_sync_node_id(data_dir: Option<&Path>, fleet_name: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_cannot_push_the_counter_to_its_top() {
+        let clock = HlcClock::default();
+        let now = unix_ms();
+        clock.observe(now, u64::MAX);
+        let mut last = clock.current();
+        for _ in 0..3 {
+            let next = clock.tick();
+            assert!(next > last, "each change gets a later stamp: {next:?} after {last:?}");
+            last = next;
+        }
+        assert!(last.1 <= MAX_SEQ + 1);
+    }
 
     #[test]
     fn hlc_monotonic_and_total_order() {
