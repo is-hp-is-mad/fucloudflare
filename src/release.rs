@@ -479,7 +479,9 @@ impl Updater {
                 if state.current.is_some() {
                     tracing::info!("this binary is new here: forgetting the releases rolled out on top of the one before");
                 }
-                state = Local { base: Some(self.own.clone()), ..Default::default() };
+                // (but not the newest signing time trusted: a binary put in
+                // by hand must not open the way back to older signed releases)
+                state = Local { base: Some(self.own.clone()), floor: state.floor, ..Default::default() };
             }
             if !self.launched {
                 note_start(&mut state, &self.own, unix_secs());
