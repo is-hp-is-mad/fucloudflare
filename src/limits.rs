@@ -26,6 +26,23 @@
 //! back, so that writes keep reaching their copies (zero data loss) even past
 //! the hard limit; under a speed limit it takes its share of the node's speed
 //! from the visitors instead ([`Limits::add_fleet`]).
+//!
+//! A node may also have an allowance from its provider: what a month of its
+//! plan includes, in and out together. It is set by hand
+//! (`traffic_allowance_gb`) or, on a Lightsail instance, read from the plan
+//! the instance runs on ([`lightsail_plan`]). Then the node counts what its
+//! network interfaces carry as well -- all the provider meters, ssh and
+//! anything else on the machine too -- and the larger of the two counts moves
+//! it through the thresholds, which follow from the allowance:
+//!
+//! - from [`PLAN_OFFLOAD`] of it DNS sends ever fewer visitors to the node
+//!   (none left at the stop);
+//! - at [`PLAN_STOP`] of it the node stops serving (the hard limit above);
+//!   thresholds set by hand stay as set, but none lies past the stop;
+//! - the count starts over on the 1st of the month (UTC), when the provider's
+//!   month does; a larger allowance lifts the stop at once.
+//!
+//! Only a monthly period follows an allowance.
 
 use crate::edge::{full, Body};
 use crate::items::EdgeNode;
@@ -87,6 +104,18 @@ pub struct Usage {
     /// Whether `fleet_received_bytes` is in `used_bytes` (a build before
     /// this field only showed it).
     pub fleet_received_in_used: bool,
+    /// What the node itself counted (visitors and fleet), and what its
+    /// network interfaces carried in the period. With an allowance
+    /// `used_bytes` is the larger of the two, else what the node counted.
+    pub counted_bytes: u64,
+    pub nic_bytes: u64,
+    /// The provider's allowance per month, and where it comes from:
+    /// `lightsail <instance type> <region>` or `set` (by hand).
+    pub allowance_bytes: Option<u64>,
+    pub plan: String,
+    /// The thresholds in force, in bytes (from the allowance or as set).
+    pub dns_bytes: Option<u64>,
+    pub limit_bytes: Option<u64>,
 }
 
 /// How far a node's count may move before the peers are told of it again
@@ -104,6 +133,10 @@ impl Usage {
             && near(self.used_bytes, other.used_bytes)
             && near(self.fleet_sent_bytes, other.fleet_sent_bytes)
             && near(self.fleet_received_bytes, other.fleet_received_bytes)
+            && near(self.nic_bytes, other.nic_bytes)
+            && self.allowance_bytes == other.allowance_bytes
+            && self.limit_bytes == other.limit_bytes
+            && self.dns_bytes == other.dns_bytes
     }
 }
 
@@ -119,6 +152,89 @@ struct Config {
     reset_day: u32,
     offload_linear: bool,
     dns_silent: bool,
+    /// The provider's allowance per month in bytes, and where it comes from.
+    allowance: Option<u64>,
+    plan: String,
+}
+
+/// Of the provider's allowance: where DNS starts to send visitors elsewhere,
+/// and where the node stops serving.
+pub const PLAN_OFFLOAD: f64 = 0.6;
+pub const PLAN_STOP: f64 = 0.8;
+
+/// A provider's plan: what a month of it includes, in and out together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    pub allowance: u64,
+    pub label: String,
+}
+
+/// Lightsail regions where a plan includes half the data transfer of the
+/// same plan elsewhere (Lightsail's pricing page: Mumbai, Sydney, Jakarta,
+/// Malaysia, Hong Kong, Sao Paulo).
+const LIGHTSAIL_HALVED: &[&str] = &["ap-south-1", "ap-southeast-2", "ap-southeast-3", "ap-southeast-5", "ap-east-1", "sa-east-1"];
+
+/// The Lightsail plan an instance runs on, from what its metadata says: a
+/// Linux plan's data transfer by the instance size ($5 0.5 GB: 1 TB, $7 1 GB:
+/// 2 TB, $12: 3 TB, $24: 4 TB, $44: 5 TB, $84: 6 TB, $164: 7 TB), halved in
+/// [`LIGHTSAIL_HALVED`]. None for what does not look like Lightsail (its
+/// instances have private addresses in 172.26.0.0/16, EC2's default network
+/// is elsewhere) or a size not known here. 1 TB is taken as 10^12 bytes,
+/// the smaller reading.
+pub fn lightsail_plan(region: &str, kind: &str, local_ipv4: &str) -> Option<Plan> {
+    let ip: std::net::Ipv4Addr = local_ipv4.parse().ok()?;
+    if ip.octets()[..2] != [172, 26] {
+        return None;
+    }
+    let (family, size) = kind.split_once('.')?;
+    if !matches!(family, "t2" | "t3" | "t3a") {
+        return None;
+    }
+    let tb = match size {
+        "nano" => 1.0,
+        "micro" => 2.0,
+        "small" => 3.0,
+        "medium" => 4.0,
+        "large" => 5.0,
+        "xlarge" => 6.0,
+        "2xlarge" => 7.0,
+        _ => return None,
+    };
+    let tb = if LIGHTSAIL_HALVED.contains(&region) { tb / 2.0 } else { tb };
+    Some(Plan { allowance: (tb * 1e12) as u64, label: format!("lightsail {kind} {region}") })
+}
+
+/// What the machine's network interfaces carried since it booted, in and
+/// out: those backed by a device (not loopback, bridges or containers').
+fn nic_total() -> Option<u64> {
+    let mut total = None;
+    for entry in std::fs::read_dir("/sys/class/net").ok()?.flatten() {
+        let dir = entry.path();
+        if !dir.join("device").exists() {
+            continue;
+        }
+        let read = |name: &str| std::fs::read_to_string(dir.join("statistics").join(name)).ok()?.trim().parse::<u64>().ok();
+        if let (Some(rx), Some(tx)) = (read("rx_bytes"), read("tx_bytes")) {
+            total = Some(total.unwrap_or(0u64).saturating_add(rx).saturating_add(tx));
+        }
+    }
+    total
+}
+
+/// This boot of the machine, and when it started (unix seconds).
+fn boot() -> Option<(String, i64)> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?.trim().to_string();
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let at = stat.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+    (!id.is_empty()).then_some((id, at))
+}
+
+/// Where the count of the network interfaces stands.
+#[derive(Default)]
+struct Nic {
+    /// Their total at the last look, and in which boot.
+    last: u64,
+    boot: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -131,6 +247,11 @@ struct Saved {
     /// Whether `fleet_received` is in `used`: a count kept by a build that
     /// only showed it is caught up on load.
     received_in_used: bool,
+    /// What the network interfaces carried in the period, their total at
+    /// the last look and the boot it was in (empty: never looked).
+    nic_used: u64,
+    nic_last: u64,
+    nic_boot: String,
 }
 
 /// Under a speed limit, how many seconds of it the fleet's traffic may run
@@ -147,6 +268,11 @@ pub struct Limits {
     fleet_received: AtomicU64,
     /// Unix time the current period began at; 0 before the first look at the clock.
     period_start: AtomicI64,
+    /// What the network interfaces carried in the period.
+    nic_used: AtomicU64,
+    nic: Mutex<Nic>,
+    /// The plan the node runs on, as its provider tells.
+    plan: RwLock<Option<Plan>>,
     /// Speed limit in bytes per second, as the bits of an `f64`; 0 for none.
     rate: AtomicU64,
     /// Bytes of the period after which the speed limit applies (0: always).
@@ -165,6 +291,9 @@ impl Default for Limits {
             fleet_sent: AtomicU64::new(0),
             fleet_received: AtomicU64::new(0),
             period_start: AtomicI64::new(0),
+            nic_used: AtomicU64::new(0),
+            nic: Mutex::default(),
+            plan: RwLock::default(),
             rate: AtomicU64::new(0),
             throttle_from: AtomicU64::new(0),
             bucket: Mutex::new((0.0, Instant::now())),
@@ -209,6 +338,8 @@ impl Limits {
             fleet_sent: AtomicU64::new(saved.fleet_sent),
             fleet_received: AtomicU64::new(saved.fleet_received),
             period_start: AtomicI64::new(saved.period_start),
+            nic_used: AtomicU64::new(saved.nic_used),
+            nic: Mutex::new(Nic { last: saved.nic_last, boot: saved.nic_boot }),
             ..Default::default()
         }
     }
@@ -221,12 +352,20 @@ impl Limits {
     /// Write the count down if it changed since the last time.
     pub fn save(&self) {
         let Some(path) = self.path.as_ref().filter(|_| self.dirty.swap(false, Relaxed)) else { return };
+        // One guard: a second lock() in the same statement would wait on the first.
+        let (nic_last, nic_boot) = {
+            let nic = self.nic.lock().unwrap();
+            (nic.last, nic.boot.clone())
+        };
         let saved = Saved {
             period_start: self.period_start.load(Relaxed),
             used: self.used.load(Relaxed),
             fleet_sent: self.fleet_sent.load(Relaxed),
             fleet_received: self.fleet_received.load(Relaxed),
             received_in_used: true,
+            nic_used: self.nic_used.load(Relaxed),
+            nic_last,
+            nic_boot,
         };
         let tmp = path.with_extension("json.tmp");
         let written = std::fs::write(&tmp, serde_json::to_vec(&saved).unwrap_or_default()).and_then(|_| std::fs::rename(&tmp, path));
@@ -238,6 +377,7 @@ impl Limits {
     /// Take over the limits configured for this node (`None`: it has no entry, so no limits).
     pub fn configure(&self, name: &str, node: Option<&EdgeNode>) {
         let bytes = |gb: Option<f64>| gb.map(|g| (g * 1e9) as u64);
+        let detected = self.plan.read().unwrap().clone();
         let mut config = self.config.write().unwrap();
         *config = Config {
             name: name.to_string(),
@@ -248,7 +388,26 @@ impl Limits {
             reset_day: node.map_or(1, |n| n.traffic_reset_day),
             offload_linear: node.is_some_and(|n| n.dns_offload_mode == "linear"),
             dns_silent: node.is_some_and(|n| n.dns_silent_on_limit),
+            allowance: None,
+            plan: String::new(),
         };
+        let plan = match node.and_then(|n| n.traffic_allowance_gb) {
+            Some(gb) if gb > 0.0 => Some(Plan { allowance: (gb * 1e9) as u64, label: "set".into() }),
+            Some(_) => None,
+            None => detected,
+        };
+        if let Some(plan) = plan.filter(|_| !config.daily) {
+            let stop = (plan.allowance as f64 * PLAN_STOP) as u64;
+            let hard = config.hard.map_or(stop, |h| h.min(stop));
+            config.hard = Some(hard);
+            if config.dns.is_none() {
+                config.dns = Some((plan.allowance as f64 * PLAN_OFFLOAD) as u64);
+                config.offload_linear = true;
+            }
+            config.dns = config.dns.map(|d| d.min(hard));
+            config.throttle = config.throttle.map(|t| t.min(hard));
+            (config.allowance, config.plan) = (Some(plan.allowance), plan.label);
+        }
         let rate = node.and_then(|n| n.rate_limit_mbps).map_or(0.0, |mbps| mbps * 1e6 / 8.0);
         self.rate.store(rate.to_bits(), Relaxed);
         self.throttle_from.store(config.throttle.unwrap_or(0), Relaxed);
@@ -265,6 +424,7 @@ impl Limits {
             self.used.store(0, Relaxed);
             self.fleet_sent.store(0, Relaxed);
             self.fleet_received.store(0, Relaxed);
+            self.nic_used.store(0, Relaxed);
         }
         if start != before {
             self.dirty.store(true, Relaxed);
@@ -277,12 +437,68 @@ impl Limits {
         let nodes = store.list_nodes();
         self.configure(&name, nodes.iter().find(|n| n.name == name));
         self.roll(unix_now());
+        if let (Some(total), Some((id, booted))) = (nic_total(), boot()) {
+            self.meter_nic(total, &id, booted);
+        }
+    }
+
+    /// Take in what the network interfaces carried in all (`total`, since
+    /// boot `boot`, which started at `booted`). The first time: all of it if
+    /// the machine started in this period, else what the node counted itself
+    /// so far (what came before is not known).
+    fn meter_nic(&self, total: u64, boot: &str, booted: i64) {
+        let mut nic = self.nic.lock().unwrap();
+        if nic.boot.is_empty() {
+            let start = self.period_start.load(Relaxed);
+            let seed = if start > 0 && booted >= start { total } else { 0 };
+            self.nic_used.store(seed.max(self.used.load(Relaxed)), Relaxed);
+        } else if nic.boot != boot {
+            self.nic_used.fetch_add(total, Relaxed);
+        } else {
+            self.nic_used.fetch_add(total.checked_sub(nic.last).unwrap_or(total), Relaxed);
+        }
+        if nic.last != total || nic.boot != boot {
+            self.dirty.store(true, Relaxed);
+        }
+        (nic.last, nic.boot) = (total, boot.to_string());
+    }
+
+    /// Learn the plan the node runs on from its provider (Lightsail), and
+    /// apply it at the next look at the configuration.
+    pub async fn detect_plan(&self) {
+        for attempt in 0..3 {
+            let t = Duration::from_secs(2);
+            if let Some((region, kind, local)) = crate::detect::cloud::aws_instance(crate::detect::cloud::METADATA_ADDR, t).await {
+                let plan = lightsail_plan(&region, &kind, &local);
+                match &plan {
+                    Some(p) => tracing::info!("traffic allowance from the plan: {} bytes a month ({})", p.allowance, p.label),
+                    None => tracing::info!("no Lightsail plan known for {kind} in {region}: no allowance but one set by hand"),
+                }
+                *self.plan.write().unwrap() = plan;
+                return;
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        }
+    }
+
+    /// What moves the node through the thresholds: with an allowance the
+    /// larger of what it counted and what its interfaces carried.
+    fn metered(&self) -> u64 {
+        let used = self.used.load(Relaxed);
+        match self.config.read().unwrap().allowance {
+            Some(_) => used.max(self.nic_used.load(Relaxed)),
+            None => used,
+        }
     }
 
     /// Follow the configuration and the calendar, and keep the count on disk.
     pub async fn run(self: Arc<Self>, store: Arc<Store>, edge_ips: Vec<IpAddr>, explicit_name: Option<String>) {
         let mut changes = store.subscribe();
         let mut saved = Instant::now();
+        let plan = self.clone();
+        tokio::spawn(async move { plan.detect_plan().await });
         loop {
             self.refresh(&store, &edge_ips, explicit_name.as_deref());
             if saved.elapsed() >= Duration::from_secs(30) {
@@ -342,7 +558,7 @@ impl Limits {
     }
 
     pub fn state(&self) -> State {
-        let used = self.used.load(Relaxed);
+        let used = self.metered();
         let config = self.config.read().unwrap();
         if config.hard.is_some_and(|limit| used >= limit) {
             State::Limited
@@ -365,7 +581,7 @@ impl Limits {
 
     /// Probability (0-100) that DNS queries should offload away from this node.
     pub fn offload_pct(&self) -> u8 {
-        let used = self.used.load(Relaxed);
+        let used = self.metered();
         let config = self.config.read().unwrap();
         if config.hard.is_some_and(|limit| used >= limit) {
             return 100;
@@ -398,9 +614,19 @@ impl Limits {
     }
 
     pub fn usage(&self) -> Usage {
+        let (allowance, plan, dns, limit) = {
+            let config = self.config.read().unwrap();
+            (config.allowance, config.plan.clone(), config.dns, config.hard)
+        };
         Usage {
             state: self.state(),
-            used_bytes: self.used.load(Relaxed),
+            used_bytes: self.metered(),
+            counted_bytes: self.used.load(Relaxed),
+            nic_bytes: self.nic_used.load(Relaxed),
+            allowance_bytes: allowance,
+            plan,
+            dns_bytes: dns,
+            limit_bytes: limit,
             period_start: crate::store::rfc3339(self.period_start.load(Relaxed)),
             offload_pct: self.offload_pct(),
             fleet_sent_bytes: self.fleet_sent.load(Relaxed),
@@ -411,7 +637,7 @@ impl Limits {
 
     /// The speed limit in force right now, in bytes per second (0: none).
     fn rate(&self) -> f64 {
-        match self.used.load(Relaxed) >= self.throttle_from.load(Relaxed) {
+        match self.metered() >= self.throttle_from.load(Relaxed) {
             true => f64::from_bits(self.rate.load(Relaxed)),
             false => 0.0,
         }
@@ -733,6 +959,80 @@ mod tests {
         shown.save();
         assert_eq!(Limits::load(&path).usage().used_bytes, 130);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn lightsail_plans() {
+        let tb = |plan: Option<Plan>| plan.map(|p| p.allowance as f64 / 1e12);
+        assert_eq!(tb(lightsail_plan("eu-north-1", "t3.micro", "172.26.11.106")), Some(2.0));
+        assert_eq!(tb(lightsail_plan("us-east-2", "t3.micro", "172.26.4.242")), Some(2.0));
+        assert_eq!(tb(lightsail_plan("ap-southeast-2", "t3.small", "172.26.13.0")), Some(1.5), "Sydney: half");
+        assert_eq!(tb(lightsail_plan("ap-southeast-2", "t3.medium", "172.26.14.47")), Some(2.0));
+        assert_eq!(tb(lightsail_plan("ap-southeast-5", "t3.small", "172.26.1.2")), Some(1.5), "Malaysia: half");
+        assert_eq!(tb(lightsail_plan("ap-southeast-1", "t3.nano", "172.26.1.2")), Some(1.0));
+        assert_eq!(lightsail_plan("eu-north-1", "t3.micro", "172.26.11.106").unwrap().label, "lightsail t3.micro eu-north-1");
+        // EC2, an unknown size or family: no plan
+        assert_eq!(lightsail_plan("us-east-1", "t3.micro", "172.31.5.6"), None);
+        assert_eq!(lightsail_plan("us-east-1", "t3.12xlarge", "172.26.5.6"), None);
+        assert_eq!(lightsail_plan("us-east-1", "m5.large", "172.26.5.6"), None);
+    }
+
+    #[test]
+    fn an_allowance_stops_the_node_at_80_percent_of_what_its_interfaces_carry() {
+        let path = std::env::temp_dir().join(format!("fucf-usage-{}.json", uuid::Uuid::new_v4().simple()));
+        let limits = Limits::load(&path);
+        *limits.plan.write().unwrap() = lightsail_plan("eu-north-1", "t3.micro", "172.26.11.106");
+        limits.configure("eu", Some(&node(json!({}))));
+        limits.roll(at("2026-12-10T10:00:00Z"));
+        let usage = limits.usage();
+        assert_eq!((usage.allowance_bytes, usage.dns_bytes, usage.limit_bytes), (Some(2_000_000_000_000), Some(1_200_000_000_000), Some(1_600_000_000_000)));
+        assert_eq!(usage.plan, "lightsail t3.micro eu-north-1");
+        // booted before the month: the interfaces count from now, on top of what the node counted
+        limits.add(5_000_000_000);
+        limits.meter_nic(900_000_000_000, "boot-1", at("2026-09-29T12:35:34Z"));
+        assert_eq!(limits.usage().nic_bytes, 5_000_000_000);
+        limits.meter_nic(1_000_000_000_000, "boot-1", 0);
+        assert_eq!(limits.usage().used_bytes, 105_000_000_000, "the larger count");
+        assert_eq!((limits.state(), limits.offload_pct()), (State::Ok, 0));
+        // past 60%: DNS sends ever fewer visitors here
+        limits.meter_nic(2_395_000_000_000, "boot-1", 0);
+        assert_eq!((limits.state(), limits.offload_pct()), (State::DnsLimited, 75));
+        // at 80%: stops serving, sync still counted
+        limits.meter_nic(2_500_000_000_000, "boot-1", 0);
+        assert_eq!((limits.state(), limits.offload_pct()), (State::Limited, 100));
+        // a larger allowance set by hand lifts it at once; 0 says there is none
+        limits.configure("eu", Some(&node(json!({ "traffic_allowance_gb": 4000 }))));
+        assert_eq!((limits.state(), limits.usage().plan.as_str()), (State::Ok, "set"));
+        limits.configure("eu", Some(&node(json!({ "traffic_allowance_gb": 0 }))));
+        assert_eq!((limits.state(), limits.usage().allowance_bytes, limits.usage().used_bytes), (State::Ok, None, 5_000_000_000));
+        // thresholds set by hand stay, none past the stop
+        limits.configure("eu", Some(&node(json!({ "traffic_dns_gb": 100, "traffic_limit_gb": 1900 }))));
+        let usage = limits.usage();
+        assert_eq!((usage.dns_bytes, usage.limit_bytes), (Some(100_000_000_000), Some(1_600_000_000_000)));
+        // kept across a restart, and a reboot adds all since it
+        limits.save();
+        let restarted = Limits::load(&path);
+        *restarted.plan.write().unwrap() = lightsail_plan("eu-north-1", "t3.micro", "172.26.11.106");
+        restarted.configure("eu", Some(&node(json!({}))));
+        restarted.roll(at("2026-12-20T10:00:00Z"));
+        assert_eq!(restarted.usage().nic_bytes, 1_605_000_000_000);
+        restarted.meter_nic(1_000_000, "boot-2", at("2026-12-20T09:59:00Z"));
+        assert_eq!(restarted.usage().nic_bytes, 1_605_001_000_000);
+        // from zero on the 1st
+        restarted.roll(at("2027-01-01T00:00:01Z"));
+        restarted.meter_nic(3_000_000, "boot-2", 0);
+        assert_eq!((restarted.usage().nic_bytes, restarted.state()), (2_000_000, State::Ok));
+        std::fs::remove_file(&path).ok();
+        // booted within the month: all since boot counts from the first look
+        let fresh = Limits::default();
+        *fresh.plan.write().unwrap() = lightsail_plan("ap-southeast-2", "t3.medium", "172.26.14.47");
+        fresh.configure("au2", Some(&node(json!({}))));
+        fresh.roll(at("2026-12-10T10:00:00Z"));
+        fresh.meter_nic(1_340_000_000_000, "boot-1", at("2026-12-01T12:53:20Z"));
+        assert_eq!((fresh.usage().used_bytes, fresh.state(), fresh.offload_pct()), (1_340_000_000_000, State::DnsLimited, 35));
+        // a daily period does not follow the allowance
+        fresh.configure("au2", Some(&node(json!({ "traffic_period": "day" }))));
+        assert_eq!((fresh.usage().allowance_bytes, fresh.state()), (None, State::Ok));
     }
 
     #[test]

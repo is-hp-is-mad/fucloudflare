@@ -1726,11 +1726,11 @@ async function viewOverview() {
   const limitCell = n => {
     const c = n.config, u = (n.status || {}).usage || {};
     if (u.used_bytes === undefined) return "—";
-    const cap = c && c.traffic_limit_gb;
+    const cap = u.limit_bytes || (c && c.traffic_limit_gb && c.traffic_limit_gb * 1e9);
     const tag = u.state === "limited" ? ' <span class="tag bad">509限流</span>'
       : u.offload_pct > 0 ? ` <span class="tag warn">分流${u.offload_pct}%</span>`
       : u.state === "throttled" ? ' <span class="tag warn">限速</span>' : "";
-    return (cap ? meter(u.used_bytes, cap * 1e9) : bytes(u.used_bytes)) + tag;
+    return (cap ? meter(u.used_bytes, cap) : bytes(u.used_bytes)) + tag;
   };
   const nodeTable = card(`节点运行状况与大陆被墙检测 <span class="cnt">${nodes.length}</span>`, '<a href="#/fleet">节点管理</a>', table([
     { label: "节点", fmt: n => `<a href="#/fleet"><b>${esc(n.name)}</b></a>${n.role === "accelerate" ? ' <span class="tag warn">加速</span>' : ' <span class="tag blue">Peer</span>'}${n.self ? ' <span class="tag pri">本机</span>' : ""}` },
@@ -2804,7 +2804,7 @@ async function viewFleet() {
     return parts.length ? parts.join("<br>") : '<span class="hint">没有探测到公网地址与位置</span>';
   };
   const nodeCard = n => {
-    const s = n.status || {}, c = n.configured, u = n.traffic || {}, cap = c && (c.traffic_limit_gb || c.traffic_throttle_gb || c.traffic_dns_gb), r = s.releases;
+    const s = n.status || {}, c = n.configured, u = n.traffic || {}, cap = u.limit_bytes || (c && (c.traffic_limit_gb || c.traffic_throttle_gb || c.traffic_dns_gb) * 1e9), r = s.releases;
     const off = c && !c.enabled;
     const state = off ? '<span class="st">已停用</span>' : !n.online ? '<span class="st bad">离线</span>' : !n.healthy ? '<span class="st bad">探测不可达</span>' : !n.in_sync ? '<span class="st">配置同步中</span>' : '<span class="st ok">在线</span>';
     const tiers = c ? [
@@ -2813,6 +2813,9 @@ async function viewFleet() {
       c.traffic_throttle_gb && `限速 ${c.traffic_throttle_gb} GB（${c.rate_limit_mbps} Mbps）`,
       !c.traffic_throttle_gb && c.rate_limit_mbps && `常驻限速 ${c.rate_limit_mbps} Mbps`,
       c.traffic_limit_gb && `三档停服 ${c.traffic_limit_gb} GB`,
+      u.allowance_bytes && `套餐额度 ${bytes(u.allowance_bytes)}（${u.plan === "set" ? "手填" : esc(u.plan)}）`,
+      u.allowance_bytes && u.dns_bytes && `${bytes(u.dns_bytes)} 起分流`,
+      u.allowance_bytes && u.limit_bytes && `${bytes(u.limit_bytes)} 停服`,
     ].filter(Boolean) : [];
     const period = c ? (c.traffic_period === "day" ? "按日（UTC）" : `按月（每月 ${c.traffic_reset_day || 1} 日 UTC 重置）`) : "";
     const limitTag = u.state && u.state !== "ok"
@@ -2824,7 +2827,8 @@ async function viewFleet() {
       ["自动探测", detectedRow(n, c)],
       ["负责大洲", c ? (c.continents.length ? chips(c.continents.map(x => CONT[x] || x)) : '<span class="hint">仅作兜底</span>') + (c.enabled ? "" : ' <span class="tag bad">已停用</span>') : "—"],
       ["分档限流", c ? (tiers.length ? `${chips(tiers)}<span class="hint">　${period}</span>` : '<span class="hint">未设置</span>') : "—"],
-      ["本周期流量", u.used_bytes !== undefined ? (cap ? meter(u.used_bytes, cap * 1e9) : bytes(u.used_bytes) + '<span class="hint">　未设上限</span>') + limitTag : "—"],
+      ["本周期流量", u.used_bytes !== undefined ? (cap ? meter(u.used_bytes, cap) : bytes(u.used_bytes) + '<span class="hint">　未设上限</span>') + limitTag : "—"],
+      ["网卡流量", u.nic_bytes !== undefined ? `${bytes(u.nic_bytes)}<span class="hint">　fucf 自己统计 ${bytes(u.counted_bytes || 0)}${u.allowance_bytes ? "，按两者中较大的算" : "，没有套餐额度时只按 fucf 自己统计的算"}</span>` : '<span class="hint">这个版本还不统计</span>'],
       ["节点间流量", u.fleet_sent_bytes !== undefined ? `发出 ${bytes(u.fleet_sent_bytes)}　收到 ${bytes(u.fleet_received_bytes || 0)}<span class="hint">${u.fleet_received_in_used ? "（都已算在本周期流量里）" : "（发出的已算在本周期流量里）"}</span>` : '<span class="hint">这个版本还不统计</span>'],
       ["程序版本", `${esc(n.build || "?")} · ${tagOf(n.exe) ? `<span class="tag blue">${esc(tagOf(n.exe))}</span> ` : ""}${short(n.exe)}${versions.length > 1 && n.exe ? ` <span class="tag warn">机群里有 ${versions.length} 个版本</span>` : ""}`],
       ["配置同步 (HLC)", `${short(n.config_version)} ${n.in_sync ? '<span class="tag ok">已同步</span>' : '<span class="tag warn">落后</span>'}`],
@@ -3596,6 +3600,7 @@ const A = {
     { type: "head", label: "分档流量限制（1 GB = 10⁹ 字节）" },
     { k: "traffic_period", label: "统计周期", type: "select", def: "month", options: [["month", "按月（UTC）"], ["day", "按日（UTC 0 点重置）"]] },
     { k: "traffic_reset_day", label: "每月重置日（1–28）", type: "number", min: 1, max: 28, def: 1 },
+    { k: "traffic_allowance_gb", label: "套餐每月流量额度（GB，进出合计）", type: "number", step: "any", opt: 1, hint: "留空：Lightsail 实例按自己的套餐自动识别；填 0：没有额度。有额度时按网卡流量计，60% 起逐步分流，80% 停止服务" },
     { k: "traffic_dns_gb", label: "第一档：DNS 分流/摘除阈值（GB）", type: "number", step: "any", opt: 1 },
     { k: "dns_offload_mode", label: "超第一档后的 DNS 分流模式", type: "select", def: "drop", options: [["drop", "立即摘除"], ["linear", "线性概率分流"]] },
     { k: "dns_silent_on_limit", label: "超第一档后 53 端口静默", type: "check", def: false },
@@ -6123,6 +6128,18 @@ const I18N_EN = {
   "收到 {}": "Received {}",
   "发出 {} 收到 {}": "Sent {} · received {}",
   "这个版本还不统计": "Not counted by this version",
+  "网卡流量": "Network interface traffic",
+  "fucf 自己统计 {}": "counted by fucf itself {}",
+  "，按两者中较大的算": ", the larger of the two counts",
+  "，没有套餐额度时只按 fucf 自己统计的算": ", without a plan allowance only what fucf counted counts",
+  "套餐额度 {}": "Plan allowance {}",
+  "套餐额度 {}（{}）": "Plan allowance {} ({})",
+  "fucf 自己统计 {}{}": "counted by fucf itself {}{}",
+  "手填": "set by hand",
+  "{} 起分流": "offload from {}",
+  "{} 停服": "stop at {}",
+  "套餐每月流量额度（GB，进出合计）": "Plan's monthly transfer allowance (GB, in and out)",
+  "留空：Lightsail 实例按自己的套餐自动识别；填 0：没有额度。有额度时按网卡流量计，60% 起逐步分流，80% 停止服务": "Empty: a Lightsail instance reads its own plan; 0: no allowance. With one, the network interfaces are counted, offloading starts at 60% and the node stops serving at 80%",
   "未设上限": "No cap",
   "程序版本": "Version",
   "机群里有 {} 个版本": "The fleet runs {} versions",

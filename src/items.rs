@@ -1333,6 +1333,13 @@ pub struct EdgeNode {
     pub traffic_throttle_gb: Option<f64>,
     #[serde(default)]
     pub traffic_limit_gb: Option<f64>,
+    /// What the node's provider includes per month, in GB, in and out
+    /// together (Lightsail's data transfer allowance). Without it a
+    /// Lightsail instance's own is used (see crate::limits); 0 says the node
+    /// has none. With one, the node counts all its network interfaces carry
+    /// and stops serving at 80% of it.
+    #[serde(default)]
+    pub traffic_allowance_gb: Option<f64>,
     /// `month` or `day` (UTC).
     #[serde(default = "EdgeNode::monthly")]
     pub traffic_period: String,
@@ -1418,6 +1425,9 @@ impl EdgeNode {
             if value.is_some_and(|v| !(v > 0.0 && v.is_finite())) {
                 return invalid(format!("{what} must be a positive number (null for none)"));
             }
+        }
+        if self.traffic_allowance_gb.is_some_and(|v| !(v >= 0.0 && v.is_finite())) {
+            return invalid("traffic_allowance_gb must be a number of GB, 0 for none (null: the Lightsail plan's)");
         }
         // the thresholds come in this order: leave DNS, slow down, stop serving
         let steps: Vec<f64> = [self.traffic_dns_gb, self.traffic_throttle_gb, self.traffic_limit_gb].into_iter().flatten().collect();

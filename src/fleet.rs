@@ -262,6 +262,7 @@ impl Fleet {
     }
 
     /// Is report `seq` of run `boot` new here?
+    #[cfg(test)]
     pub fn fresh_report(&self, node: &str, boot: &str, seq: u64) -> bool {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         self.mark_report(node, boot, seq, now).is_some()
