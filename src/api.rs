@@ -4985,6 +4985,7 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
 
     let mut domains_out: Vec<crate::sync::DomainDelta> = Vec::new();
     let (withheld_kv, withheld_d1) = if bound.is_some() { st.store.withheld_storage() } else { Default::default() };
+    let held: Option<crate::reports::Held> = q.get("have").and_then(|h| serde_json::from_str(h).ok());
     if let Some(dom_json) = q.get("domains") {
         if let Ok(cursors) = serde_json::from_str::<HashMap<String, (String, u64)>>(dom_json) {
             for p in st.synced() {
@@ -4996,7 +4997,12 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
                 }
                 let (ep, since) = cursors.get(p.domain()).map(|(e, r)| (Some(e.clone()), *r)).unwrap_or((None, 0));
                 if p.current_rev() > since || ep.as_deref() != Some(p.epoch().as_str()) {
-                    let mut delta = tokio::task::spawn_blocking(move || p.export_since(since, ep.as_deref()))
+                    // the reports, less those the caller says it holds (crate::reports)
+                    let reports = (p.domain() == "reports").then(|| (st.reports.clone(), held.clone(), q.get("node").cloned()));
+                    let mut delta = tokio::task::spawn_blocking(move || match reports {
+                        Some((r, Some(held), to)) => r.export_for(since, ep.as_deref(), to.as_deref(), Some(&held)),
+                        _ => p.export_since(since, ep.as_deref()),
+                    })
                         .await
                         .map_err(|e| bad(e.to_string()))?
                         .map_err(bad)?;

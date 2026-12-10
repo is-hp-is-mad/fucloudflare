@@ -24,6 +24,25 @@ const KEPT_BYTES: usize = 16 << 20;
 const BATCH_BYTES: usize = 2 << 20;
 /// A report older than this says nothing about whether its node is there now.
 const LIVE_SECS: u64 = 60;
+/// For how long a report just kept is not passed on to a peer that says
+/// what it holds: its node sends it to every peer itself, and it is passed
+/// on only to the one it did not reach.
+const FRESH_SECS: u64 = 30;
+
+/// What a peer says it holds of the reports: of the latest run of each
+/// node, the highest report and which of the 64 before it (see
+/// crate::fleet::Fleet::mark_report).
+pub type Held = HashMap<String, (String, u64, u64)>;
+
+/// Does `held` say that `report` is taken there already?
+fn holds(held: &Held, report: &Report) -> bool {
+    let Some((boot, max, before)) = held.get(&report.node) else { return false };
+    if *boot != report.boot || report.seq > *max {
+        return false;
+    }
+    let back = max - report.seq;
+    back == 0 || back > 64 || before & (1 << (back - 1)) != 0
+}
 
 /// One report of a node.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -193,6 +212,43 @@ impl Reports {
         true
     }
 
+    /// The reports kept after number `since_rev` for peer `to`, a batch at a
+    /// time. A peer that says what it `held` is sent none of those, none of its
+    /// own, and none kept less than [`FRESH_SECS`] ago (their nodes send them
+    /// to it themselves): a report crosses the fleet about once, not once
+    /// for every peer that kept it. One that says nothing is sent them all.
+    pub fn export_for(&self, since_rev: u64, peer_epoch: Option<&str>, to: Option<&str>, held: Option<&Held>) -> Result<DomainDelta, String> {
+        let known = peer_epoch == Some(self.epoch.as_str());
+        let since = if known { since_rev } else { 0 };
+        let now = now_secs();
+        let log = self.log.lock().unwrap();
+        let (mut reports, mut size, mut to_rev, mut waiting) = (Vec::new(), 0, since, false);
+        for kept in log.kept.iter().filter(|k| k.rev > since) {
+            if let Some(held) = held {
+                if to.is_some_and(|to| to == kept.report.node) || holds(held, &kept.report) {
+                    to_rev = kept.rev;
+                    continue;
+                }
+                // those after it came later still: all wait for the next pull
+                if now.saturating_sub(kept.since) < FRESH_SECS {
+                    waiting = true;
+                    break;
+                }
+            }
+            if size > 0 && size + kept.size > BATCH_BYTES {
+                waiting = true;
+                break;
+            }
+            reports.push(serde_json::to_value(&kept.report).map_err(|e| e.to_string())?);
+            (size, to_rev) = (size + kept.size, kept.rev);
+        }
+        if !waiting {
+            // nothing newer is kept: the peer stands where this node does
+            to_rev = log.rev;
+        }
+        Ok(DomainDelta { domain: "reports".into(), epoch: self.epoch.clone(), from_rev: since, to_rev, full_resync: !known, payload: json!({ "reports": reports }) })
+    }
+
     fn keep(&self, report: Report) {
         let now = now_secs();
         let size = serde_json::to_vec(&report).map(|b| b.len()).unwrap_or(0);
@@ -228,22 +284,7 @@ impl SyncProvider for Reports {
     /// The reports kept after number `since_rev` (all of them for a peer that
     /// knew another run of this process), a batch at a time.
     fn export_since(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
-        let known = peer_epoch == Some(self.epoch.as_str());
-        let since = if known { since_rev } else { 0 };
-        let log = self.log.lock().unwrap();
-        let (mut reports, mut size, mut to_rev) = (Vec::new(), 0, since);
-        for kept in log.kept.iter().filter(|k| k.rev > since) {
-            if size > 0 && size + kept.size > BATCH_BYTES {
-                break;
-            }
-            reports.push(serde_json::to_value(&kept.report).map_err(|e| e.to_string())?);
-            (size, to_rev) = (size + kept.size, kept.rev);
-        }
-        if reports.is_empty() {
-            // nothing newer is kept: the peer stands where this node does
-            to_rev = log.rev;
-        }
-        Ok(DomainDelta { domain: "reports".into(), epoch: self.epoch.clone(), from_rev: since, to_rev, full_resync: !known, payload: json!({ "reports": reports }) })
+        self.export_for(since_rev, peer_epoch, None, None)
     }
 
     fn merge_delta(&self, delta: &DomainDelta, _: &HlcClock) -> Result<bool, String> {
@@ -318,6 +359,61 @@ mod tests {
         again.reports.take(report("x", "run", 2, 10, 0), false);
         assert!(!fetch(&b, &again, &mut b_from_c));
         assert_eq!((requests(&b), b_from_c.1), (113, 1));
+    }
+
+    /// Each report kept at `node` is taken as kept `ago` seconds ago.
+    fn kept_ago(node: &Node, ago: u64) {
+        for kept in node.reports.log.lock().unwrap().kept.iter_mut() {
+            kept.since = now_secs() - ago;
+        }
+    }
+
+    fn sent(delta: &DomainDelta) -> Vec<(String, u64)> {
+        Vec::<Report>::deserialize(&delta.payload["reports"]).unwrap().into_iter().map(|r| (r.node, r.seq)).collect()
+    }
+
+    #[test]
+    fn a_peer_that_says_what_it_holds_is_sent_only_what_it_lacks() {
+        let (a, b) = (node("a"), node("b"));
+        // a keeps b's own report, two of x's and one of y's
+        for (n, s) in [("b", 0), ("x", 0), ("x", 1), ("y", 0)] {
+            assert!(a.reports.take(report(n, "run", s, 1, 0), false));
+        }
+        // just kept: their nodes send them to b themselves, so all wait
+        let mut held = Held::new();
+        let delta = a.reports.export_for(0, Some(&a.reports.epoch), Some("b"), Some(&held)).unwrap();
+        assert_eq!(sent(&delta), vec![]);
+        assert_eq!(delta.to_rev, 1, "past b's own report only");
+        // a while later: b holds x's 1 already, and still lacks x's 0 and y's
+        kept_ago(&a, FRESH_SECS + 1);
+        held.insert("x".into(), ("run".into(), 1, 0));
+        let delta = a.reports.export_for(0, Some(&a.reports.epoch), Some("b"), Some(&held)).unwrap();
+        assert_eq!(sent(&delta), vec![("x".into(), 0), ("y".into(), 0)]);
+        assert_eq!(delta.to_rev, a.reports.log.lock().unwrap().rev);
+        // b holds them all: nothing crosses, and it stands where a does
+        held.insert("x".into(), ("run".into(), 1, 1));
+        held.insert("y".into(), ("run".into(), 0, 0));
+        let delta = a.reports.export_for(0, Some(&a.reports.epoch), Some("b"), Some(&held)).unwrap();
+        assert_eq!((sent(&delta), delta.to_rev), (vec![], a.reports.log.lock().unwrap().rev));
+        // a held report of another run is no report of this one
+        held.insert("y".into(), ("before".into(), 5, 0));
+        assert_eq!(sent(&a.reports.export_for(0, Some(&a.reports.epoch), Some("b"), Some(&held)).unwrap()), vec![("y".into(), 0)]);
+        // a peer that says nothing (an older build) is sent them all, its own too
+        assert_eq!(sent(&a.reports.export_since(0, Some(&a.reports.epoch)).unwrap()).len(), 4);
+    }
+
+    #[test]
+    fn a_report_that_missed_a_peer_still_reaches_it_by_another() {
+        let (a, b, c) = (node("a"), node("b"), node("c"));
+        // x reached a and b, not c; c pulls from b, then from a
+        assert!(a.reports.take(report("x", "run", 0, 3, 0), false) && b.reports.take(report("x", "run", 0, 3, 0), false));
+        kept_ago(&a, FRESH_SECS + 1);
+        kept_ago(&b, FRESH_SECS + 1);
+        let delta = b.reports.export_for(0, Some(&b.reports.epoch), Some("c"), Some(&c.fleet.reports_held())).unwrap();
+        assert!(c.reports.merge_delta(&delta, &HlcClock::default()).unwrap());
+        let delta = a.reports.export_for(0, Some(&a.reports.epoch), Some("c"), Some(&c.fleet.reports_held())).unwrap();
+        assert_eq!(sent(&delta), vec![], "held at c by now");
+        assert_eq!(requests(&c), 3);
     }
 
     /// A count of `n` for rule "r" and key "k", in a window that ends in a minute.
