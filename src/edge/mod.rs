@@ -168,6 +168,42 @@ pub fn full(data: impl Into<Bytes>) -> Body {
     Full::new(data.into()).map_err(|e| match e {}).boxed()
 }
 
+/// Bytes (in KiB) of origin answers that may be held in memory at once
+/// while they are read to be cached and handed to their visitors. Without
+/// a bound, visitors asking for many large objects (a different query
+/// string each) and never reading the answers held them all.
+const FILL_BUDGET_KIB: u32 = 128 * 1024;
+
+fn fill_permit(bytes: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    static BUDGET: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    let budget = BUDGET.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(FILL_BUDGET_KIB as usize)));
+    let kib = u32::try_from(bytes.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
+    budget.clone().try_acquire_many_owned(kib).ok()
+}
+
+/// A body that holds a share of the fill budget until it is dropped.
+struct Holding {
+    inner: Body,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl hyper::body::Body for Holding {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 fn streaming(body: Incoming) -> Body {
     body.map_err(BoxError::from).boxed()
 }
@@ -2320,6 +2356,22 @@ impl Edge {
         }
         let length = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         let unreadable = |e: BoxError| EdgeError::origin(502, ORIGIN_BAD_RESPONSE, format!("reading origin response: {e}"));
+        // What is read whole to be stored is held in memory until the visitor
+        // has it: room for it comes out of the node's fill budget, and with
+        // none left the answer is passed on as it comes, not stored.
+        let budget = match (&decision, length) {
+            (Decision::Store(_), Some(len)) if origin_method == Method::GET && len <= cache::MAX_OBJECT => Some(fill_permit(len)),
+            (Decision::Store(_), None) if origin_method == Method::GET => Some(fill_permit(cache::MAX_UNSIZED as u64)),
+            _ => None,
+        };
+        let (decision, budget) = match budget {
+            Some(None) => {
+                tracing::debug!("cache fill budget used up: {key} is passed on without being stored");
+                (Decision::Dynamic, None)
+            }
+            Some(Some(permit)) => (decision, Some(permit)),
+            None => (decision, None),
+        };
 
         // Read what is to be stored: a body of announced length entirely, one
         // of unknown length (chunked) as far as the limit allows.
@@ -2360,6 +2412,10 @@ impl Edge {
                 full(data)
             }
             (_, _) => body.unwrap_or_else(|| full(Bytes::new())),
+        };
+        let body = match budget {
+            Some(permit) => Holding { inner: body, _permit: permit }.boxed(),
+            None => body,
         };
         let label = match decision {
             Decision::Store(_) => status_label,
