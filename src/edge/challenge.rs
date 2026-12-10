@@ -458,7 +458,7 @@ impl Pace {
 
 /// Failures remembered per address (and IPv6 /64), for this long.
 const STRIKE_SECS: u64 = 600;
-/// Addresses remembered at most; the oldest entries go first when full.
+/// Entries remembered at most; the oldest go first when full.
 const STRIKE_CAP: usize = 50_000;
 
 fn strike_key(ip: IpAddr) -> IpAddr {
@@ -472,47 +472,78 @@ fn strike_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The two counts a failure goes into: the address's (shared by everyone
+/// behind it: a VPN exit such as Cloudflare WARP, a carrier's NAT, an
+/// office) and the visitor's own there (the address and its User-Agent).
+fn strike_keys(ip: IpAddr, ua: &str) -> [String; 2] {
+    let at = strike_key(ip).to_string();
+    let own = format!("{at}|{}", ua_digest(ua));
+    [at, own]
+}
+
+fn count(waf: &Waf, key: &str) -> u32 {
+    let t = waf.strikes.lock().unwrap();
+    t.get(key).filter(|(_, at)| now().saturating_sub(*at) < STRIKE_SECS).map_or(0, |(n, _)| *n)
+}
+
 /// Failed answers from the address in the last [`STRIKE_SECS`] (on this node).
 pub fn strikes(waf: &Waf, ip: IpAddr) -> u32 {
-    let t = waf.strikes.lock().unwrap();
-    t.get(&strike_key(ip)).filter(|(_, at)| now().saturating_sub(*at) < STRIKE_SECS).map_or(0, |(n, _)| *n)
+    count(waf, &strike_key(ip).to_string())
 }
 
-/// Count a failed answer.
-pub fn strike(waf: &Waf, ip: IpAddr) {
+/// Failed answers from this visitor (the address with this User-Agent) in the last [`STRIKE_SECS`].
+pub fn own_strikes(waf: &Waf, ip: IpAddr, ua: &str) -> u32 {
+    count(waf, &strike_keys(ip, ua)[1])
+}
+
+/// Count a failed answer, for the address and for the visitor.
+pub fn strike(waf: &Waf, ip: IpAddr, ua: &str) {
     let mut t = waf.strikes.lock().unwrap();
     let now = now();
-    if t.len() >= STRIKE_CAP {
-        t.retain(|_, (_, at)| now.saturating_sub(*at) < STRIKE_SECS);
+    for key in strike_keys(ip, ua) {
         if t.len() >= STRIKE_CAP {
-            let oldest = t.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k);
-            if let Some(k) = oldest {
-                t.remove(&k);
+            t.retain(|_, (_, at)| now.saturating_sub(*at) < STRIKE_SECS);
+            if t.len() >= STRIKE_CAP {
+                let oldest = t.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    t.remove(&k);
+                }
             }
         }
+        let e = t.entry(key).or_insert((0, now));
+        if now.saturating_sub(e.1) >= STRIKE_SECS {
+            e.0 = 0;
+        }
+        e.0 += 1;
+        e.1 = now;
     }
-    let e = t.entry(strike_key(ip)).or_insert((0, now));
-    if now.saturating_sub(e.1) >= STRIKE_SECS {
-        e.0 = 0;
-    }
-    e.0 += 1;
-    e.1 = now;
 }
 
-/// A pass forgives the address.
-pub fn forgive(waf: &Waf, ip: IpAddr) {
-    waf.strikes.lock().unwrap().remove(&strike_key(ip));
+/// A pass forgives the address (and the visitor).
+pub fn forgive(waf: &Waf, ip: IpAddr, ua: &str) {
+    let mut t = waf.strikes.lock().unwrap();
+    for key in strike_keys(ip, ua) {
+        t.remove(&key);
+    }
 }
 
-/// The check an address gets after `strikes` failures: from two on it has
-/// to click, from four on the level is one stricter, from eight two.
-pub fn escalate(level: Level, click: bool, strikes: u32) -> (Level, bool) {
-    let level = match strikes {
-        0..=3 => level,
-        4..=7 => level.up(),
+/// The check a visitor gets after failures: from two at its address on it
+/// has to click; from four the level is one stricter, from eight two. An
+/// address many people share (a VPN exit, a carrier's NAT) fails often for
+/// what others behind it do, so its count alone makes the level at most one
+/// stricter; only the visitor's own failures there make it two.
+pub fn escalate(level: Level, click: bool, at_address: u32, own: u32) -> (Level, bool) {
+    let steps = |n: u32| match n {
+        0..=3 => 0,
+        4..=7 => 1,
+        _ => 2,
+    };
+    let level = match steps(at_address).min(1).max(steps(own)) {
+        0 => level,
+        1 => level.up(),
         _ => level.up().up(),
     };
-    (level, click || strikes >= 2)
+    (level, click || at_address >= 2 || own >= 2)
 }
 
 /// What the page (or the script injected into a site's pages) is told: the
@@ -526,7 +557,7 @@ pub fn config(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, level
 
 /// The config and the ticket it is for.
 fn issue(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, level: Level, once: Option<&str>) -> (Value, Ticket, String) {
-    let (level, click) = escalate(level, click, strikes(waf, ip));
+    let (level, click) = escalate(level, click, strikes(waf, ip), own_strikes(waf, ip, ua));
     let ticket = Ticket::once(zone_id, ip, ua, click, level, once);
     let sealed = ticket.seal(waf);
     let config = json!({
@@ -882,17 +913,39 @@ pub fn assess_at(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, 
     if s["langs"].as_i64() == Some(0) {
         doubt!(3, "no_languages");
     }
-    if wk.is_object() && (wk["hc"] != s["hc"] || wk["plat"] != s["plat"] || wk["langs"] != s["langs"]) {
+    if wk.is_object() && (wk["plat"] != s["plat"] || wk["langs"] != s["langs"]) {
         doubt!(2, "worker_mismatch");
+    } else if wk.is_object() && wk["hc"] != s["hc"] {
+        // the CPU count is what privacy settings round or make up (Firefox's fingerprinting
+        // protection, Brave), not always the same way in a page and in its workers
+        quirk!(1, "worker_cpu_count");
     }
+    // the engine behind the page, from how it words errors and prints functions
+    // (an engine the page could not tell, "", is no evidence: browsers reword their errors)
+    let claimed = claimed_engine(ua);
+    let seen = s["eng"].as_str().filter(|e| !e.is_empty());
+    let expected_eval = match claimed {
+        Some("sm") => Some(37),
+        Some("v8") | Some("jsc") => Some(33),
+        _ => None,
+    };
+    // the page proved, both ways, that it runs the engine its User-Agent names
+    let engine_shown = claimed.is_some() && seen == claimed && expected_eval.is_some() && s["evl"].as_i64() == expected_eval;
     // the TLS client behind the page: browsers always offer HTTP/2 or 1.1 by ALPN, and a browser's
-    // cipher suites give its family away (a script with a browser's User-Agent keeps its own)
+    // cipher suites give its family away (a script with a browser's User-Agent keeps its own).
+    // Where the page has shown the engine it claims, another TLS client is one in between that
+    // opens HTTPS to look inside: a company's or a VPN's filter (Cloudflare Zero Trust with WARP,
+    // Zscaler), an antivirus. That is a person's browser all the same: a quirk, not a sign.
     if let Some(ja4) = ja4.filter(|_| ssl) {
-        let claimed = claimed_engine(ua);
         if claimed.is_some() && ja4.split('_').next().is_some_and(|a| a.ends_with("00")) {
-            doubt!(3, "tls_without_alpn");
+            if engine_shown {
+                quirk!(1, "tls_without_alpn");
+            } else {
+                doubt!(3, "tls_without_alpn");
+            }
         }
         match (claimed, tls_family(ja4)) {
+            (Some(c), Some(f)) if c != f && engine_shown => quirk!(1, "tls_other_client"),
             (Some(c), Some(f)) if c != f => doubt!(3, "tls_mismatch"),
             (Some("v8") | Some("sm"), None) => quirk!(1, "tls_unusual"),
             _ => {}
@@ -946,20 +999,13 @@ pub fn assess_at(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, 
             quirk!(1, "center_click");
         }
     }
-    // the engine behind the page, from how it words errors and prints functions
-    // (an engine the page could not tell, "", is no evidence: browsers reword their errors)
-    if let (Some(claimed), Some(seen)) = (claimed_engine(ua), s["eng"].as_str().filter(|e| !e.is_empty())) {
+    if let (Some(claimed), Some(seen)) = (claimed, seen) {
         if claimed != seen {
             doubt!(4, "engine_mismatch");
         }
     }
-    if let Some(len) = s["evl"].as_i64() {
-        let expected = match claimed_engine(ua) {
-            Some("sm") => Some(37),
-            Some("v8") | Some("jsc") => Some(33),
-            _ => None,
-        };
-        if expected.is_some_and(|e| e != len) {
+    if let (Some(len), Some(e)) = (s["evl"].as_i64(), expected_eval) {
+        if e != len {
             doubt!(2, "native_code_mismatch");
         }
     }
@@ -1103,7 +1149,7 @@ async fn answer_of(waf: std::sync::Arc<Waf>, ip: IpAddr, ssl: bool, req: Request
             tracing::info!(%ray, client = %ip, code, "challenge answer: not the ticket's script");
             if !ticket.expired() {
                 spend(&ticket);
-                strike(&waf, ip);
+                strike(&waf, ip, ua);
             }
             return refuse(StatusCode::FORBIDDEN, code);
         }
@@ -1153,7 +1199,7 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
     // a failed answer spends the ticket and counts against the address
     let failed = |code: &'static str| {
         spend(&ticket);
-        strike(waf, ip);
+        strike(waf, ip, ua);
         refuse(code)
     };
     let (outcome, score, why) = assess_at(report, headers, ssl, clicked, ticket.level, ja4);
@@ -1173,7 +1219,7 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
                 let key = plan_of(waf, &next).map(|p| p.reg).unwrap_or_default();
                 return answer(StatusCode::OK, json!({ "ok": false, "more": format!("{SCRIPT_BASE}/{sealed}"), "k": key }));
             }
-            forgive(waf, ip);
+            forgive(waf, ip, ua);
             let mut resp = answer(StatusCode::OK, json!({ "ok": true }));
             let secure = if ssl { "; Secure" } else { "" };
             // a pass with a click is the managed challenge's, good for the JS one too; one without, the JS challenge's
@@ -1295,6 +1341,8 @@ mod tests {
         assert_eq!(assess(&a, &h, true, false).0, Outcome::Fail("webdriver"));
         a["s"]["wk"]["wd"] = json!(false);
         a["s"]["wk"]["hc"] = json!(2);
+        assert_eq!(assess(&a, &h, true, false).2, vec!["worker_cpu_count"], "privacy settings make up CPU counts");
+        a["s"]["wk"]["plat"] = json!("Linux x86_64");
         assert_eq!(assess(&a, &h, true, false).2, vec!["worker_mismatch"]);
         a["s"]["wk"]["ua"] = json!("Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131.0.0.0");
         assert_eq!(assess(&a, &h, true, false).0, Outcome::Fail("user_agent_spoofed"));
@@ -1319,20 +1367,24 @@ mod tests {
 
     #[test]
     fn an_address_that_keeps_failing_is_asked_for_more() {
-        assert_eq!(escalate(Level::Low, false, 0), (Level::Low, false));
-        assert_eq!(escalate(Level::Low, false, 2), (Level::Low, true));
-        assert_eq!(escalate(Level::Low, false, 4), (Level::Medium, true));
-        assert_eq!(escalate(Level::Medium, false, 9), (Level::UnderAttack, true));
+        assert_eq!(escalate(Level::Low, false, 0, 0), (Level::Low, false));
+        assert_eq!(escalate(Level::Low, false, 2, 2), (Level::Low, true));
+        assert_eq!(escalate(Level::Low, false, 4, 4), (Level::Medium, true));
+        assert_eq!(escalate(Level::Medium, false, 9, 9), (Level::UnderAttack, true));
+        // what others behind a shared address (a VPN exit, a carrier's NAT) failed: a click and one level, no more
+        assert_eq!(escalate(Level::Medium, false, 30, 0), (Level::High, true));
+        assert_eq!(escalate(Level::Medium, false, 30, 8), (Level::UnderAttack, true));
         let ip: IpAddr = "2001:db8:77::1".parse().unwrap();
         let neighbour: IpAddr = "2001:db8:77::ffff".parse().unwrap();
         let waf = Waf::new();
         for _ in 0..3 {
-            strike(&waf, ip);
+            strike(&waf, ip, CHROME);
         }
         assert_eq!(strikes(&waf, neighbour), 3, "an IPv6 /64 is one address");
+        assert_eq!((own_strikes(&waf, neighbour, CHROME), own_strikes(&waf, neighbour, "Mozilla/5.0 Firefox/150.0")), (3, 0));
         let cfg = config(&waf, "z", neighbour, CHROME, false, Level::Medium, None);
         assert_eq!(cfg["c"], true);
-        forgive(&waf, ip);
+        forgive(&waf, ip, CHROME);
         assert_eq!(strikes(&waf, neighbour), 0);
         let cfg = config(&waf, "z", neighbour, CHROME, false, Level::Medium, None);
         let t = Ticket::open(&waf, cfg["t"].as_str().unwrap()).unwrap();
@@ -1416,6 +1468,77 @@ mod tests {
     }
 
     #[test]
+    fn firefox_behind_warp_and_a_filter_that_opens_https_passes_and_disguises_do_not() {
+        // a person's Firefox (desktop and Android) on a Cloudflare WARP exit: many people share
+        // the address, others behind it failed lately, and a filter on the way (Zero Trust's,
+        // an antivirus) opens HTTPS, so the TLS fingerprint is the filter's (Chromium's family),
+        // fingerprinting protection on (a CPU count of its own in workers, a noisy canvas)
+        const FX_WIN: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0";
+        const FX_ANDROID: &str = "Mozilla/5.0 (Android 15; Mobile; rv:146.0) Gecko/146.0 Firefox/146.0";
+        let filter_tls = Some("t13d1516h2_8daaf6152771_02713d6af862");
+        let warp: IpAddr = "104.28.42.7".parse().unwrap();
+        let waf = Waf::new();
+        for _ in 0..30 {
+            strike(&waf, warp, "python-requests/2.32");
+        }
+        let firefox = |ua: &str, plat: &str, touch: i64, pt: &str| {
+            json!({
+                "m": "click", "n": 600_000, "ms": 700,
+                "s": {
+                    "wd": false, "auto": [], "ua": ua, "uad": null, "langs": 2, "plug": 5, "hc": 4,
+                    "scr": [1536, 864, 1536, 816, 24], "win": [1536, 730, 1536, 816], "tz": "Asia/Shanghai", "touch": touch,
+                    "chrome": false, "own": 0, "wdp": true, "nat": 0, "gl": "Google Inc. (Intel) / ANGLE (Intel, Intel(R) UHD Graphics Direct3D11 vs_5_0 ps_5_0)",
+                    "cdp": true, "notif": "default", "perm": "prompt", "eng": "sm", "evl": 37, "plat": plat,
+                    "l0": "zh-CN", "cnv": false, "dev": 3,
+                    "wk": { "ua": ua, "hc": 8, "plat": plat, "langs": 2, "wd": false }
+                },
+                "c": { "trusted": true, "dt": 1100, "detail": 1, "pt": pt, "hold": 90, "ctr": false },
+                "ev": { "moves": 30, "dist": 600, "first": 200, "keys": 0, "touch": touch, "scroll": 0, "age": 2000, "lin": false }
+            })
+        };
+        for (ua, plat, touch, pt) in [(FX_WIN, "Win32", 0, "mouse"), (FX_ANDROID, "Linux aarch64", 5, "touch")] {
+            let mut h = HeaderMap::new();
+            h.insert(header::USER_AGENT, HeaderValue::from_str(ua).unwrap());
+            h.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("zh-CN,zh;q=0.8,en-US;q=0.5,en;q=0.3"));
+            h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+            h.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+            // the address's failures ask for a click and one level more, not the strictest
+            let cfg = config(&waf, "z", warp, ua, false, Level::Medium, None);
+            let t = Ticket::open(&waf, cfg["t"].as_str().unwrap()).unwrap();
+            assert_eq!((cfg["c"].clone(), t.level), (json!(true), Level::High));
+            let a = firefox(ua, plat, touch, pt);
+            for level in [Level::Medium, Level::High, Level::UnderAttack] {
+                let (outcome, score, why) = assess_at(&a, &h, true, true, level, filter_tls);
+                assert_eq!(outcome, Outcome::Pass, "{ua} {level:?}: {score} {why:?}");
+                assert!(why.contains(&"tls_other_client") && why.contains(&"worker_cpu_count"), "{why:?}");
+            }
+            // without a filter in between, the same
+            assert_eq!(assess_at(&a, &h, true, true, Level::UnderAttack, Some("t13d1715h2_5b57614c22b0_5c2c66f702b0")).0, Outcome::Pass);
+
+            // what is driven or disguised there still fails
+            let fails = |patch: &dyn Fn(&mut Value), level: Level| {
+                let mut b = a.clone();
+                patch(&mut b);
+                assess_at(&b, &h, true, true, level, filter_tls).0
+            };
+            // Chromium with a Firefox User-Agent: its engine shows, and so the TLS counts again
+            assert_eq!(fails(&|b| b["s"]["eng"] = json!("v8"), Level::Medium), Outcome::Fail("automated"));
+            assert_eq!(fails(&|b| b["s"]["evl"] = json!(33), Level::High), Outcome::Fail("automated"));
+            // an engine the page could not tell proves nothing: Chromium's TLS stays a sign
+            assert_eq!(fails(&|b| b["s"]["eng"] = json!(""), Level::High), Outcome::Fail("automated"));
+            assert_eq!(fails(&|b| b["s"]["wd"] = json!(true), Level::Low), Outcome::Fail("webdriver"));
+            assert_eq!(fails(&|b| b["s"]["nat"] = json!(1), Level::High), Outcome::Fail("automated"));
+            assert_eq!(fails(&|b| b["s"]["wk"]["plat"] = json!("MacIntel"), Level::High), Outcome::Fail("automated"));
+        }
+        // a visitor's own failures there still count in full
+        for _ in 0..8 {
+            strike(&waf, warp, FX_WIN);
+        }
+        let cfg = config(&waf, "z", warp, FX_WIN, false, Level::Medium, None);
+        assert_eq!(Ticket::open(&waf, cfg["t"].as_str().unwrap()).unwrap().level, Level::UnderAttack);
+    }
+
+    #[test]
     fn real_browsers_in_odd_places_pass_with_a_click_and_disguised_ones_still_fail() {
         // Firefox on Linux in a virtual machine, seen through noVNC: no GPU (llvmpipe), DevTools
         // open, resistFingerprinting on (noisy canvas, coarse clock, UTC, two CPUs), the box
@@ -1465,7 +1588,11 @@ mod tests {
         assert_eq!(fails(&|a| a["c"]["trusted"] = json!(false), Level::Low), Outcome::Fail("untrusted_click"));
         let mut not_firefox = h.clone();
         not_firefox.insert(header::USER_AGENT, HeaderValue::from_static(FIREFOX));
-        assert_eq!(assess_at(&vm, &not_firefox, true, true, Level::Medium, Some("t13d1516h2_8daaf6152771_02713d6af862")).0, Outcome::Fail("automated"), "Chrome's TLS");
+        // Chrome's TLS where the page showed Firefox's engine: a filter that opens HTTPS in between, not a lie
+        assert_eq!(assess_at(&vm, &not_firefox, true, true, Level::Medium, Some("t13d1516h2_8daaf6152771_02713d6af862")).0, Outcome::Pass, "a filter's TLS");
+        let mut unproven = vm.clone();
+        unproven["s"]["eng"] = json!("");
+        assert_eq!(assess_at(&unproven, &not_firefox, true, true, Level::Medium, Some("t13d1516h2_8daaf6152771_02713d6af862")).0, Outcome::Fail("automated"), "Chrome's TLS");
         // headless Chrome in disguise on the same kind of machine: its own contradiction, no client hints
         let mut ch = chrome_headers();
         ch.remove("sec-ch-ua");
