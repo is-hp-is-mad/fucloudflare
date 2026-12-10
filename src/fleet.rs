@@ -13,16 +13,22 @@ use std::time::{Duration, Instant};
 
 /// A replica that has not reported for this long is considered gone.
 const FRESH: Duration = Duration::from_secs(60);
-/// Of how many runs of a node's process the reports are told apart.
-const RUNS_KEPT: usize = 4;
+/// Of how many runs of a node's process the reports are told apart: more
+/// than a day of restarts (updates roll through the fleet one node after the
+/// other) within the hours the reports are kept for the peers.
+pub(crate) const RUNS_KEPT: usize = 16;
 
 /// The reports of one run of a node's process taken here: the highest, and
-/// which of the 64 before it (bit `k - 1`: the one `k` before).
+/// which of the 64 before it (bit `k - 1`: the one `k` before), and when the
+/// node made the newest of them (unix seconds; 0 in marks kept by a build
+/// before this field, see [`Fleet::restore_report_marks`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Mark {
     boot: String,
     max: u64,
     before: u64,
+    #[serde(default)]
+    at: u64,
 }
 
 #[derive(Default)]
@@ -203,21 +209,36 @@ impl Fleet {
         views
     }
 
-    /// Take note of report `seq` of run `boot` of a node. None when that very
-    /// report was taken before (sent again because the reply got lost, or come
-    /// again by way of another peer); else whether it is the node's latest.
-    pub fn mark_report(&self, node: &str, boot: &str, seq: u64) -> Option<bool> {
+    /// Take note of report `seq` of run `boot` of a node, made at `at`. None
+    /// when that very report was taken before (sent again because the reply
+    /// got lost, or come again by way of another peer), or when it is of a
+    /// run older than all those told apart here, which are full: it was taken
+    /// before, or is too old to matter. Else whether it is of the node's
+    /// latest run.
+    ///
+    /// Runs are kept in the order the node made them. A report of a run not
+    /// known here goes in at its place by its time: an old run's report that
+    /// comes back by way of a peer after its run was let go here does not
+    /// pass for the latest, and is not taken and passed on again and again
+    /// around the fleet.
+    pub fn mark_report(&self, node: &str, boot: &str, seq: u64, at: u64) -> Option<bool> {
         let mut reports = self.reports.lock().unwrap();
         let runs = reports.entry(node.to_string()).or_default();
         let Some(i) = runs.iter().position(|m| m.boot == boot) else {
-            runs.push(Mark { boot: boot.to_string(), max: seq, before: 0 });
+            let place = runs.iter().position(|m| m.at > at).unwrap_or(runs.len());
+            if place == 0 && runs.len() >= RUNS_KEPT {
+                return None;
+            }
+            runs.insert(place, Mark { boot: boot.to_string(), max: seq, before: 0, at });
+            let latest = place + 1 == runs.len();
             if runs.len() > RUNS_KEPT {
                 runs.remove(0);
             }
-            return Some(true);
+            return Some(latest);
         };
         let last_run = i + 1 == runs.len();
         let mark = &mut runs[i];
+        mark.at = mark.at.max(at);
         if seq > mark.max {
             let step = seq - mark.max;
             mark.before = if step > 64 { 0 } else { mark.before.checked_shl(step as u32).unwrap_or(0) | (1 << (step - 1)) };
@@ -242,7 +263,8 @@ impl Fleet {
 
     /// Is report `seq` of run `boot` new here?
     pub fn fresh_report(&self, node: &str, boot: &str, seq: u64) -> bool {
-        self.mark_report(node, boot, seq).is_some()
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.mark_report(node, boot, seq, now).is_some()
     }
 
     /// The marks of [`Fleet::mark_report`], to outlive this process.
@@ -250,8 +272,14 @@ impl Fleet {
         serde_json::to_value(&*self.reports.lock().unwrap()).unwrap_or_default()
     }
 
+    /// Marks kept by a build that did not note when are taken as of now:
+    /// reports of a run older than them all are then not taken any more.
     pub fn restore_report_marks(&self, marks: Value) {
-        if let Ok(marks) = serde_json::from_value(marks) {
+        if let Ok(mut marks) = serde_json::from_value::<HashMap<String, Vec<Mark>>>(marks) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            for mark in marks.values_mut().flatten().filter(|m| m.at == 0) {
+                mark.at = now;
+            }
             *self.reports.lock().unwrap() = marks;
         }
     }
@@ -419,20 +447,20 @@ mod tests {
         assert!(!fleet.fresh_report("eu", "boot-a", 0), "the same report again carries no new data");
         assert!(fleet.fresh_report("eu", "boot-a", 1));
         assert!(fleet.fresh_report("eu", "boot-c", 0), "a restarted replica starts over");
-        assert!(fleet.fresh_report("us", "boot-a", 0), "reports are tracked per replica");
+        assert_eq!(fleet.mark_report("us", "boot-a", 0, 100), Some(true), "reports are tracked per replica");
         // by another way and out of order, each still counts once
-        assert_eq!((fleet.mark_report("us", "boot-a", 3), fleet.mark_report("us", "boot-a", 1)), (Some(true), Some(false)));
-        assert_eq!((fleet.mark_report("us", "boot-a", 1), fleet.mark_report("us", "boot-a", 3)), (None, None));
-        assert_eq!((fleet.mark_report("us", "boot-a", 4), fleet.mark_report("us", "boot-a", 2)), (Some(true), Some(false)));
+        assert_eq!((fleet.mark_report("us", "boot-a", 3, 100), fleet.mark_report("us", "boot-a", 1, 100)), (Some(true), Some(false)));
+        assert_eq!((fleet.mark_report("us", "boot-a", 1, 100), fleet.mark_report("us", "boot-a", 3, 100)), (None, None));
+        assert_eq!((fleet.mark_report("us", "boot-a", 4, 100), fleet.mark_report("us", "boot-a", 2, 100)), (Some(true), Some(false)));
         // far ahead: what lies more than 64 back counts as taken
-        assert_eq!(fleet.mark_report("us", "boot-a", 200), Some(true));
-        assert_eq!((fleet.mark_report("us", "boot-a", 100), fleet.mark_report("us", "boot-a", 136)), (None, Some(false)));
+        assert_eq!(fleet.mark_report("us", "boot-a", 200, 100), Some(true));
+        assert_eq!((fleet.mark_report("us", "boot-a", 100, 100), fleet.mark_report("us", "boot-a", 136, 100)), (None, Some(false)));
         // the node started again: a late report of the run before is not its latest
-        assert_eq!((fleet.mark_report("us", "boot-b", 0), fleet.mark_report("us", "boot-a", 201)), (Some(true), Some(false)));
+        assert_eq!((fleet.mark_report("us", "boot-b", 0, 200), fleet.mark_report("us", "boot-a", 201, 100)), (Some(true), Some(false)));
         // the marks outlive the process
         let again = Fleet::default();
         again.restore_report_marks(fleet.report_marks());
-        assert_eq!((again.mark_report("us", "boot-a", 201), again.mark_report("us", "boot-b", 0), again.mark_report("us", "boot-b", 1)), (None, None, Some(true)));
+        assert_eq!((again.mark_report("us", "boot-a", 201, 100), again.mark_report("us", "boot-b", 0, 200), again.mark_report("us", "boot-b", 1, 200)), (None, None, Some(true)));
         let status = fleet.status("eu", "v2").unwrap();
         assert_eq!((status["in_sync"].as_bool(), status["online"].as_bool()), (Some(true), Some(true)));
         assert!(fleet.status("au", "v2").is_none());
