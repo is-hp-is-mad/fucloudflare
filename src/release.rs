@@ -43,9 +43,16 @@ const TRIAL_STARTS: u32 = 2;
 /// How long after the trial a release may take to pass its self-test
 /// before the watchdog decides that it hangs.
 const WATCHDOG: Duration = Duration::from_secs(60);
+/// How long a release on trial may take from its start to its self-test,
+/// however slow its start-up is, before it counts as hung.
+pub const STARTUP_WATCHDOG: Duration = Duration::from_secs(600);
 /// Set for the process a launcher turned into, to the launcher's path: it
 /// never launches in circles, and knows what to turn into to start over.
 const LAUNCHED: &str = "FUCF_LAUNCHED";
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     crate::acme::sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -125,6 +132,36 @@ pub fn verify(public_key: &str, sha256: &str, signature: &str) -> Result<(), Str
 
 // ---------------------------------------------------------- on a node ----
 
+/// A release that passed its trial is given up once the launcher had to
+/// start it more than this many times ...
+const CRASH_STARTS: usize = 5;
+/// ... within this many seconds, without it staying up for `STABLE` between.
+const CRASH_WINDOW: u64 = 30 * 60;
+/// How long a release has to stay up for its earlier starts to be forgotten.
+const STABLE: Duration = Duration::from_secs(15 * 60);
+
+/// The launcher is about to turn into the committed release once more:
+/// count it, and give the release up when it keeps being started.
+fn note_start(state: &mut Local, own: &str, now: u64) {
+    let Some(current) = state.current.clone().filter(|c| state.committed && c != own) else {
+        return;
+    };
+    if state.crash_of.as_deref() != Some(current.as_str()) {
+        (state.crash_of, state.crash_starts) = (Some(current.clone()), Vec::new());
+    }
+    state.crash_starts.retain(|at| now.saturating_sub(*at) < CRASH_WINDOW);
+    state.crash_starts.push(now);
+    if state.crash_starts.len() > CRASH_STARTS {
+        tracing::error!(
+            "release {current} had to be started {} times in {} min: it does not stay up here, going back to what ran before",
+            state.crash_starts.len(),
+            CRASH_WINDOW / 60
+        );
+        state.reject(&current);
+        (state.crash_of, state.crash_starts) = (None, Vec::new());
+    }
+}
+
 /// What a node knows about the releases it holds (`releases/state.json`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -147,6 +184,11 @@ struct Local {
     /// release signed earlier, or with the old kind of signature once there
     /// is such a time, is not installed (no going back to a known hole).
     floor: u64,
+    /// When the launcher turned into `crash_of`, a release that had passed
+    /// its trial (unix seconds, recent ones only): a release that only
+    /// fails later (it leaks, it crashes after minutes) is given up too.
+    crash_starts: Vec<u64>,
+    crash_of: Option<String>,
 }
 
 impl Local {
@@ -439,6 +481,9 @@ impl Updater {
                 }
                 state = Local { base: Some(self.own.clone()), ..Default::default() };
             }
+            if !self.launched {
+                note_start(&mut state, &self.own, unix_secs());
+            }
             let target = pick(&mut state, &self.own, |sha| self.usable(sha));
             let changed = state != before;
             if changed {
@@ -527,8 +572,31 @@ impl Updater {
                 let _ = tokio::task::spawn_blocking(move || this.start_over()).await;
             }
         }
-        let this = self;
+        let this = self.clone();
         let _ = tokio::task::spawn_blocking(move || this.tidy()).await;
+        // up long enough: the starts counted so far were not a crash loop
+        let wait = STABLE.saturating_sub(self.trial);
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = tokio::task::spawn_blocking(move || self.forget_starts()).await;
+        });
+    }
+
+    /// The running release stayed up: forget how often it was started.
+    fn forget_starts(&self) {
+        let snapshot = {
+            let _guard = self.lock.lock().unwrap();
+            let mut state = self.local.lock().unwrap().clone();
+            if state.crash_starts.is_empty() || state.crash_of.as_deref() != Some(self.own.as_str()) {
+                return;
+            }
+            state.crash_starts.clear();
+            *self.local.lock().unwrap() = state.clone();
+            state
+        };
+        if let Err(e) = self.persist_state_file(&snapshot) {
+            tracing::warn!("{e}");
+        }
     }
 
     /// Delete the releases nobody needs any more: all but the current one,
@@ -558,12 +626,19 @@ impl Updater {
     /// A release on trial that never gets to its self-test (it hangs) is
     /// taken off the node by a thread of its own.
     pub fn watchdog(self: &Arc<Self>) {
+        self.watchdog_after(self.trial + WATCHDOG);
+    }
+
+    /// The same, with a deadline of its own: started right after
+    /// [`Updater::launch`], it also catches a release that hangs before it
+    /// even gets to setting up its self-test (opening the store, binding).
+    pub fn watchdog_after(self: &Arc<Self>, deadline: Duration) {
         if !self.on_trial() {
             return;
         }
         let this = self.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(this.trial + WATCHDOG);
+            std::thread::sleep(deadline);
             if this.on_trial() && this.conclude(Err("it never finished its self-test".into())) {
                 this.start_over();
             }
@@ -1433,6 +1508,31 @@ mod tests {
         running.install(&s3, &sign_at(&private, &s3, 2000).unwrap(), &r3).unwrap();
         running.install(&s3, &sign_at(&private, &s3, 3000).unwrap(), &r3).unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_release_that_passed_its_trial_but_keeps_crashing_is_given_up() {
+        let all = |_: &str| true;
+        let mut state = Local { current: Some("r2".into()), previous: Some("r1".into()), committed: true, ..Default::default() };
+        // restarted now and then: fine
+        for at in [0, 3600, 7200] {
+            note_start(&mut state, "base", at);
+            assert_eq!(pick(&mut state, "base", all).as_deref(), Some("r2"));
+        }
+        // a crash loop: given up after the sixth start within half an hour
+        for i in 0..5u64 {
+            note_start(&mut state, "base", 10_000 + i * 120);
+            assert_eq!(pick(&mut state, "base", all).as_deref(), Some("r2"), "start {i}");
+        }
+        note_start(&mut state, "base", 10_000 + 5 * 120);
+        assert_eq!(pick(&mut state, "base", all).as_deref(), Some("r1"));
+        assert!(state.bad.contains(&"r2".to_string()) && state.committed);
+        // the release process itself never counts (it runs what is current)
+        let mut own = Local { current: Some("r2".into()), committed: true, ..Default::default() };
+        for at in 0..10 {
+            note_start(&mut own, "r2", at);
+        }
+        assert!(own.crash_starts.is_empty());
     }
 
     #[test]

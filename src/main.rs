@@ -848,6 +848,8 @@ async fn main() -> anyhow::Result<()> {
     if let Some(note) = updater.launch() {
         tracing::warn!("{note}");
     }
+    // a release on trial that hangs during start-up goes back too
+    updater.watchdog_after(release::STARTUP_WATCHDOG);
     let name_servers = args
         .name_servers
         .iter()
@@ -1674,6 +1676,50 @@ async fn shutdown_signal() {
 
 /// What a release on trial is asked before it may stay on this node: do
 /// the listeners answer, does the API, and (a replica) was the primary heard?
+/// Whether the edge listener on `addr` is served: a connection alone proves
+/// nothing, since the kernel completes it from the listener handed over by
+/// the process before even when this one never takes it. The listener has
+/// to react: an answer, an alert or a close (plain HTTP, TLS or PROXY), not
+/// silence.
+async fn edge_reacts(addr: SocketAddr, limit: Duration) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let connected = tokio::time::timeout(limit, tokio::net::TcpStream::connect(addr)).await;
+    let mut stream = connected.ok().and_then(Result::ok).ok_or_else(|| format!("the edge listener on {addr} does not accept connections"))?;
+    let reacted = async {
+        let _ = stream.write_all(b"GET /cdn-cgi/selftest HTTP/1.1\r\nHost: selftest.invalid\r\nConnection: close\r\n\r\n").await;
+        let mut byte = [0u8; 1];
+        let _ = stream.read(&mut byte).await;
+    };
+    tokio::time::timeout(limit, reacted).await.map_err(|_| format!("the edge listener on {addr} takes connections but never reacts to them"))
+}
+
+#[cfg(test)]
+mod self_test_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_edge_listener_nobody_serves_fails_the_self_test() {
+        let limit = Duration::from_millis(500);
+        // bound and listening, but never accepted from: what a hung release leaves
+        let idle = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert!(edge_reacts(idle.local_addr().unwrap(), limit).await.is_err());
+        // served: a listener that answers, or only closes, passes
+        let served = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = served.local_addr().unwrap();
+        tokio::spawn(async move {
+            for answer in [true, false] {
+                let (mut s, _) = served.accept().await.unwrap();
+                if answer {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n").await;
+                }
+            }
+        });
+        assert!(edge_reacts(addr, limit).await.is_ok());
+        assert!(edge_reacts(addr, limit).await.is_ok());
+    }
+}
+
 struct SelfTest {
     api: SocketAddr,
     token: String,
@@ -1708,8 +1754,7 @@ impl SelfTest {
         };
         let limit = Duration::from_secs(3);
         for addr in self.edge.iter().map(local) {
-            let connected = tokio::time::timeout(limit, tokio::net::TcpStream::connect(addr)).await;
-            connected.ok().and_then(Result::ok).ok_or_else(|| format!("the edge listener on {addr} does not accept connections"))?;
+            edge_reacts(addr, limit).await?;
         }
         for addr in self.dns.iter().map(local) {
             // any question will do ("." NS): what counts is that an answer comes back
