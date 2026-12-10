@@ -637,8 +637,8 @@ mod tests {
         let resp = up.send(&target, ask()).await.unwrap();
         http_body_util::BodyExt::collect(resp.into_body()).await.unwrap();
         let usage = limits.usage();
-        assert!(usage.fleet_sent_bytes > 2000 && usage.fleet_sent_bytes == usage.used_bytes, "{usage:?}");
-        assert!(usage.fleet_received_bytes > 1000, "{usage:?}");
+        assert!(usage.fleet_sent_bytes > 2000 && usage.fleet_received_bytes > 1000, "{usage:?}");
+        assert_eq!(usage.used_bytes, usage.fleet_sent_bytes + usage.fleet_received_bytes, "{usage:?}");
     }
 
     #[tokio::test]
