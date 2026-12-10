@@ -26,9 +26,11 @@ function $now() { return $P[@"now"](); }
 // what a person leaves behind: pointer movement, touches, keys, scrolling
 function $moved($e) {
   if (!$e[@"isTrusted"]) return;
+  var $cx = $e[@"clientX"], $cy = $e[@"clientY"];
+  // a move that goes nowhere (some browsers send them as the page changes under a still pointer) is no move
+  if ($cx === $eLx && $cy === $eLy) return;
   $eM++;
   if (!$eF) $eF = $now() - $t0;
-  var $cx = $e[@"clientX"], $cy = $e[@"clientY"];
   if ($eLx >= 0) {
     var $dx = $cx - $eLx, $dy = $cy - $eLy, $hy = $M[@"hypot"];
     $eD += $hy($dx, $dy);

@@ -913,12 +913,20 @@ pub fn assess_at(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, 
     if s["langs"].as_i64() == Some(0) {
         doubt!(3, "no_languages");
     }
-    if wk.is_object() && (wk["plat"] != s["plat"] || wk["langs"] != s["langs"]) {
-        doubt!(2, "worker_mismatch");
-    } else if wk.is_object() && wk["hc"] != s["hc"] {
-        // the CPU count is what privacy settings round or make up (Firefox's fingerprinting
-        // protection, Brave), not always the same way in a page and in its workers
-        quirk!(1, "worker_cpu_count");
+    if wk.is_object() {
+        // A worker that names a platform the User-Agent does not, or no languages, tells another
+        // story than the page (a spoofed top window). Privacy settings (Firefox's fingerprinting
+        // protection, Brave) round or make up the CPU count, the platform's wording and the
+        // languages, not always the same way in a page and in its workers: a difference that
+        // still fits the User-Agent is a quirk.
+        let wk_plat = wk["plat"].as_str().unwrap_or_default();
+        if (wk["plat"] != s["plat"] && !wk_plat.is_empty() && !platform_fits(ua, wk_plat)) || (wk["langs"].as_i64() == Some(0) && s["langs"].as_i64().unwrap_or(0) > 0) {
+            doubt!(2, "worker_mismatch");
+        } else if wk["plat"] != s["plat"] || wk["langs"] != s["langs"] {
+            quirk!(1, "worker_differs");
+        } else if wk["hc"] != s["hc"] {
+            quirk!(1, "worker_cpu_count");
+        }
     }
     // the engine behind the page, from how it words errors and prints functions
     // (an engine the page could not tell, "", is no evidence: browsers reword their errors)
@@ -1536,6 +1544,44 @@ mod tests {
         }
         let cfg = config(&waf, "z", warp, FX_WIN, false, Level::Medium, None);
         assert_eq!(Ticket::open(&waf, cfg["t"].as_str().unwrap()).unwrap().level, Level::UnderAttack);
+    }
+
+    #[test]
+    fn firefox_whose_workers_word_things_otherwise_passes_and_a_worker_that_contradicts_does_not() {
+        // plain WARP (its own TLS), fingerprinting protection on: the page and its worker round
+        // the CPU count, word the platform and count the languages each their own way
+        const FX: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0";
+        let mut h = HeaderMap::new();
+        h.insert(header::USER_AGENT, HeaderValue::from_static(FX));
+        h.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("zh-CN,zh;q=0.8,en-US;q=0.5,en;q=0.3"));
+        let tls = Some("t13d1715h2_5b57614c22b0_5c2c66f702b0");
+        let a = json!({
+            "m": "click", "n": 300_000, "ms": 400,
+            "s": {
+                "wd": false, "auto": [], "ua": FX, "uad": null, "langs": 1, "plug": 5, "hc": 4,
+                "scr": [1920, 1080, 1920, 1080, 24], "win": [1920, 960, 1920, 1080], "tz": "UTC", "touch": 0,
+                "chrome": false, "own": 0, "wdp": true, "nat": 0, "gl": "Mozilla / Mozilla", "cdp": true,
+                "notif": "default", "perm": "prompt", "eng": "sm", "evl": 37, "plat": "Linux x86_64", "l0": "zh-CN", "cnv": false,
+                "wk": { "ua": FX, "hc": 16, "plat": "Linux aarch64", "langs": 3, "wd": false }
+            },
+            "c": { "trusted": true, "dt": 900, "detail": 1, "pt": "mouse", "hold": 80, "ctr": false },
+            "ev": { "moves": 20, "dist": 400, "first": 100, "keys": 0, "touch": 0, "scroll": 0, "age": 1500, "lin": false }
+        });
+        for level in [Level::Medium, Level::High, Level::UnderAttack] {
+            let (outcome, score, why) = assess_at(&a, &h, true, true, level, tls);
+            assert_eq!(outcome, Outcome::Pass, "{level:?}: {score} {why:?}");
+            assert!(why.contains(&"worker_differs"), "{why:?}");
+        }
+        // a worker on another platform than the User-Agent's, or one with no languages: a spoofed page
+        for patch in [json!({ "plat": "Win32" }), json!({ "langs": 0 })] {
+            let mut b = a.clone();
+            for (k, v) in patch.as_object().unwrap() {
+                b["s"]["wk"][k] = v.clone();
+            }
+            let (outcome, _, why) = assess_at(&b, &h, true, true, Level::High, tls);
+            assert_eq!(outcome, Outcome::Fail("automated"), "{patch} {why:?}");
+            assert!(why.contains(&"worker_mismatch"), "{why:?}");
+        }
     }
 
     #[test]
