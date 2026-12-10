@@ -3761,6 +3761,16 @@ fn create_owned(
         if RESERVED.get().is_some_and(|names| overlaps_names(names, &normalized)) {
             return Err(StoreError::Conflict(format!("'{normalized}' holds names the fleet itself answers for: ask an administrator")));
         }
+        // a custom hostname another user serves: a zone at, above or below
+        // it would take its traffic (and its certificate) away from them
+        let under = |child: &str, parent: &str| child == parent || child.strip_suffix(parent).is_some_and(|rest| rest.ends_with('.'));
+        let owner_of = |zone_id: &str| d.zones.iter().find(|z| z.id == zone_id).and_then(|z| z.owner.clone());
+        if let Some(h) = d.custom_hostnames.iter().find(|h| {
+            let host = h.hostname.trim_end_matches('.').to_ascii_lowercase();
+            (under(&host, &normalized) || under(&normalized, &host)) && owner_of(&h.meta.zone_id) != owner
+        }) {
+            return Err(StoreError::Conflict(format!("'{normalized}' overlaps the custom hostname '{}' of another user: ask an administrator", h.hostname)));
+        }
     }
     let zone = apply_create_zone(d, clock, sync_node, name, kind, default_ns)?;
     let z = d.zones.iter_mut().find(|z| z.id == zone.id).ok_or(StoreError::ZoneNotFound)?;

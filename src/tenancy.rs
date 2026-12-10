@@ -312,4 +312,18 @@ mod tests {
         assert!(matches!(refused, Err(crate::store::StoreError::Conflict(_))), "{refused:?}");
         assert!(store.create_zone_owned("shop.example.com", "full", Some("root".into()), false).is_ok(), "administrators may");
     }
+
+    #[test]
+    fn a_new_zone_may_not_take_a_custom_hostname_of_somebody_else() {
+        let store = store();
+        let saas = store.create_zone_owned("saas.example.com", "full", Some("bob".into()), false).unwrap();
+        let host = store.save_item::<crate::custom_hostnames::CustomHostname>(&saas.id, None, serde_json::json!({ "hostname": "shop.customer.net" }), false);
+        assert!(host.is_ok(), "{host:?}");
+        for name in ["shop.customer.net", "customer.net", "a.shop.customer.net"] {
+            let refused = store.create_zone_owned(name, "full", Some("alice".into()), true);
+            assert!(matches!(&refused, Err(crate::store::StoreError::Conflict(m)) if m.contains("custom hostname")), "{name}: {refused:?}");
+        }
+        assert!(store.create_zone_owned("other-customer.net", "full", Some("alice".into()), true).is_ok());
+        assert!(store.create_zone_owned("customer.net", "full", Some("bob".into()), true).is_ok(), "the owner of the custom hostname may");
+    }
 }
