@@ -9635,8 +9635,9 @@ pub(crate) mod tests {
         assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "no-cache");
         let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
         assert!(etag.starts_with("W/\""));
-        // packed off the request path: wait for it
-        for _ in 0..200 {
+        // packed off the request path: wait for it (brotli at its best takes seconds on a
+        // runner busy with the other tests, and 10 s was found too short there)
+        for _ in 0..1200 {
             if panel_page::packed().is_some() {
                 break;
             }

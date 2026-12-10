@@ -3695,6 +3695,8 @@ async fn serve_conn_with_timeout<IO>(
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    // a connection from another node of the fleet: what it is sent is this node's traffic (crate::limits)
+    let counted = edge.limits.is_other_node(peer.ip(), &edge.store.snapshot().nodes).then(|| edge.limits.clone());
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder.http1().timer(TokioTimer::new()).header_read_timeout(initial_timeout);
     builder
@@ -3713,7 +3715,7 @@ async fn serve_conn_with_timeout<IO>(
         seen.store(true, std::sync::atomic::Ordering::Relaxed);
         handle(edge.clone(), peer, tls.clone(), listener_info.clone(), req)
     });
-    let io = InitialTimeoutIo::new(io, initial_timeout);
+    let io = InitialTimeoutIo::new(crate::limits::FleetIo::new(io, counted), initial_timeout);
     let started = std::time::Instant::now();
     let _ = builder.serve_connection_with_upgrades(TokioIo::new(io), service).await;
     if !asked.load(std::sync::atomic::Ordering::Relaxed) && started.elapsed() >= initial_timeout {

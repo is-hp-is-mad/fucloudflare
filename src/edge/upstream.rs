@@ -171,11 +171,20 @@ impl AsyncWrite for Stream {
     }
 }
 
-impl Connection for Stream {
+impl Connection for crate::limits::FleetIo<Stream> {
     fn connected(&self) -> Connected {
         Connected::new()
     }
 }
+
+/// What tells a connection with another node of the fleet, and the limits
+/// its traffic counts toward (see [`Upstream::meter_fleet`]).
+pub struct FleetMeter {
+    pub other_node: FleetCheck,
+    pub limits: Arc<crate::limits::Limits>,
+}
+
+type MeterSlot = Arc<std::sync::OnceLock<FleetMeter>>;
 
 /// Link-local and cloud instance metadata addresses (e.g. AWS IMDS
 /// 169.254.169.254 / fd00:ec2::254, Alibaba Cloud's 100.100.100.200): never
@@ -250,6 +259,8 @@ struct Connector {
     fleet: Option<FleetCheck>,
     /// [`Tls::PinnedFirst`]: how to speak to a node that does not answer with the relay identity.
     fallback: Option<Fallback>,
+    /// Counts the traffic of connections with other nodes of the fleet.
+    meter: MeterSlot,
 }
 
 /// Unverified TLS for nodes that do not answer relays with the fleet's relay
@@ -278,7 +289,7 @@ impl Fallback {
 }
 
 impl tower_service::Service<Uri> for Connector {
-    type Response = TokioIo<Stream>;
+    type Response = TokioIo<crate::limits::FleetIo<Stream>>;
     type Error = io::Error;
     type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
 
@@ -287,7 +298,8 @@ impl tower_service::Service<Uri> for Connector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let (tls, h2_to, block_private_ips, fleet, fallback) = (self.tls.clone(), self.h2_to.clone(), self.block_private_ips, self.fleet.clone(), self.fallback.clone());
+        let (tls, h2_to, block_private_ips, fleet, fallback, meter) =
+            (self.tls.clone(), self.h2_to.clone(), self.block_private_ips, self.fleet.clone(), self.fallback.clone(), self.meter.clone());
         Box::pin(async move {
             let h2 = h2_to.is_some();
             let (host, port) = h2_to.unwrap_or_else(|| {
@@ -329,6 +341,8 @@ impl tower_service::Service<Uri> for Connector {
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS: {e}")))
             };
             let tcp = connect().await?;
+            // a connection with another node: its traffic is the node's (crate::limits::FleetIo)
+            let counted = tcp.peer_addr().ok().and_then(|a| meter.get().filter(|m| (m.other_node)(a.ip().to_canonical())).map(|m| m.limits.clone()));
             let stream = match tls {
                 None => Stream::Plain(tcp),
                 Some((connector, name)) => {
@@ -352,7 +366,7 @@ impl tower_service::Service<Uri> for Connector {
                     Stream::Tls(Box::new(s))
                 }
             };
-            Ok(TokioIo::new(stream))
+            Ok(TokioIo::new(crate::limits::FleetIo::new(stream, counted)))
         })
     }
 }
@@ -373,6 +387,8 @@ pub struct Upstream {
     pinned: std::sync::RwLock<Option<Arc<ClientConfig>>>,
     /// The nodes [`Tls::PinnedFirst`] found without the relay identity lately.
     unpinned: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Set once the node's limits are known ([`Upstream::meter_fleet`]).
+    meter: MeterSlot,
 }
 
 fn only_h2(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
@@ -411,7 +427,15 @@ impl Upstream {
             fleet: None,
             pinned: Default::default(),
             unpinned: Default::default(),
+            meter: Default::default(),
         })
+    }
+
+    /// Count what crosses the connections with other nodes of the fleet
+    /// (those `other_node` says are) toward `limits`, from now on: those
+    /// made before too, as the clients are kept.
+    pub fn meter_fleet(&self, other_node: FleetCheck, limits: Arc<crate::limits::Limits>) {
+        let _ = self.meter.set(FleetMeter { other_node, limits });
     }
 
     /// Relay to the other nodes of the fleet whose edge secret is `edge`
@@ -480,6 +504,7 @@ impl Upstream {
             block_private_ips: t.block_private_ips,
             fleet: self.fleet.clone().filter(|_| t.block_fleet),
             fallback,
+            meter: self.meter.clone(),
         });
         if clients.len() > 512 {
             clients.clear(); // unbounded SNI variety: drop the pools and start over
@@ -582,6 +607,38 @@ mod tests {
         for a in ["1.1.1.1", "100.128.0.1", "198.20.0.1", "223.255.255.1", "2606:4700::1111", "64:ff9b::101:101", "2002:101:101::1", "192.0.2.10", "2001:db8::1"] {
             assert!(!is_private_or_reserved_ip(ip(a)), "{a} is a public address");
         }
+    }
+
+    #[tokio::test]
+    async fn what_goes_to_another_node_and_comes_back_is_counted() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n").await;
+                let _ = s.write_all(&[b'x'; 1000]).await;
+            }
+        });
+        let ask = || Request::post("/client/v4/replication/sync").body(super::super::full(vec![b'y'; 2000])).unwrap();
+        let (target, _) = Target::from_proxy_url(&format!("http://127.0.0.1:{port}"), false).unwrap();
+        let limits = Arc::new(crate::limits::Limits::default());
+        // not a node: nothing counted
+        let up = Upstream::new().unwrap();
+        up.meter_fleet(Arc::new(|_| false), limits.clone());
+        let resp = up.send(&target, ask()).await.unwrap();
+        http_body_util::BodyExt::collect(resp.into_body()).await.unwrap();
+        assert_eq!(limits.usage().fleet_sent_bytes, 0);
+        // another node: the request it was sent, and the answer as received
+        let up = Upstream::new().unwrap();
+        up.meter_fleet(Arc::new(|a: IpAddr| a == ip("127.0.0.1")), limits.clone());
+        let resp = up.send(&target, ask()).await.unwrap();
+        http_body_util::BodyExt::collect(resp.into_body()).await.unwrap();
+        let usage = limits.usage();
+        assert!(usage.fleet_sent_bytes > 2000 && usage.fleet_sent_bytes == usage.used_bytes, "{usage:?}");
+        assert!(usage.fleet_received_bytes > 1000, "{usage:?}");
     }
 
     #[tokio::test]

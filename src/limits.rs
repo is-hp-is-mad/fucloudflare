@@ -16,6 +16,16 @@
 //! Every node counts and enforces by itself. For DNS the nodes need to know
 //! about each other: they report to the primary, which keeps the list of
 //! limited nodes in the replicated configuration.
+//!
+//! What the node sends to the other nodes of the fleet (replication, the
+//! reports, requests handed on, tier fetches, the panel's calls, relays) is
+//! counted too, from the connections themselves ([`FleetIo`]): it is part of
+//! what the node's provider meters, so it moves the node through the
+//! thresholds like what it sends to visitors. It is never refused or held
+//! back, so that writes keep reaching their copies (zero data loss) even past
+//! the hard limit; under a speed limit it takes its share of the node's speed
+//! from the visitors instead ([`Limits::add_fleet`]). What the node receives
+//! from other nodes is shown, not counted: the node that sent it counts it.
 
 use crate::edge::{full, Body};
 use crate::items::EdgeNode;
@@ -70,6 +80,28 @@ pub struct Usage {
     pub period_start: String,
     /// Probability (0-100) that DNS queries offload away from this node.
     pub offload_pct: u8,
+    /// Of `used_bytes`, what went to other nodes of the fleet.
+    pub fleet_sent_bytes: u64,
+    /// What came from other nodes of the fleet (not in `used_bytes`).
+    pub fleet_received_bytes: u64,
+}
+
+/// How far a node's count may move before the peers are told of it again
+/// with nothing else new (see crate::sync): the count grows with the very
+/// reports that tell of it, so a report for each change would never end.
+const TOLD_WITHIN: u64 = 16 << 20;
+
+impl Usage {
+    /// Whether `other` says the same, the counts within [`TOLD_WITHIN`].
+    pub fn close_to(&self, other: &Usage) -> bool {
+        let near = |a: u64, b: u64| a.abs_diff(b) < TOLD_WITHIN;
+        self.state == other.state
+            && self.period_start == other.period_start
+            && self.offload_pct == other.offload_pct
+            && near(self.used_bytes, other.used_bytes)
+            && near(self.fleet_sent_bytes, other.fleet_sent_bytes)
+            && near(self.fleet_received_bytes, other.fleet_received_bytes)
+    }
 }
 
 #[derive(Default)]
@@ -87,16 +119,26 @@ struct Config {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Saved {
     period_start: i64,
     used: u64,
+    fleet_sent: u64,
+    fleet_received: u64,
 }
+
+/// Under a speed limit, how many seconds of it the fleet's traffic may run
+/// ahead of the visitors at most (see [`Limits::add_fleet`]).
+const FLEET_AHEAD_SECS: f64 = 10.0;
 
 pub struct Limits {
     /// Where the count is kept across restarts.
     path: Option<PathBuf>,
     config: RwLock<Config>,
     used: AtomicU64,
+    /// Of `used`, what went to other nodes; and what came from them (not in `used`).
+    fleet_sent: AtomicU64,
+    fleet_received: AtomicU64,
     /// Unix time the current period began at; 0 before the first look at the clock.
     period_start: AtomicI64,
     /// Speed limit in bytes per second, as the bits of an `f64`; 0 for none.
@@ -114,6 +156,8 @@ impl Default for Limits {
             path: None,
             config: RwLock::default(),
             used: AtomicU64::new(0),
+            fleet_sent: AtomicU64::new(0),
+            fleet_received: AtomicU64::new(0),
             period_start: AtomicI64::new(0),
             rate: AtomicU64::new(0),
             throttle_from: AtomicU64::new(0),
@@ -151,6 +195,8 @@ impl Limits {
         Limits {
             path: Some(path.to_path_buf()),
             used: AtomicU64::new(saved.used),
+            fleet_sent: AtomicU64::new(saved.fleet_sent),
+            fleet_received: AtomicU64::new(saved.fleet_received),
             period_start: AtomicI64::new(saved.period_start),
             ..Default::default()
         }
@@ -164,7 +210,12 @@ impl Limits {
     /// Write the count down if it changed since the last time.
     pub fn save(&self) {
         let Some(path) = self.path.as_ref().filter(|_| self.dirty.swap(false, Relaxed)) else { return };
-        let saved = Saved { period_start: self.period_start.load(Relaxed), used: self.used.load(Relaxed) };
+        let saved = Saved {
+            period_start: self.period_start.load(Relaxed),
+            used: self.used.load(Relaxed),
+            fleet_sent: self.fleet_sent.load(Relaxed),
+            fleet_received: self.fleet_received.load(Relaxed),
+        };
         let tmp = path.with_extension("json.tmp");
         let written = std::fs::write(&tmp, serde_json::to_vec(&saved).unwrap_or_default()).and_then(|_| std::fs::rename(&tmp, path));
         if let Err(e) = written {
@@ -200,6 +251,8 @@ impl Limits {
         let before = self.period_start.swap(start, Relaxed);
         if start > before && before != 0 {
             self.used.store(0, Relaxed);
+            self.fleet_sent.store(0, Relaxed);
+            self.fleet_received.store(0, Relaxed);
         }
         if start != before {
             self.dirty.store(true, Relaxed);
@@ -242,6 +295,40 @@ impl Limits {
             self.used.fetch_add(bytes, Relaxed);
             self.dirty.store(true, Relaxed);
         }
+    }
+
+    /// Count what crossed a connection with another node of the fleet:
+    /// `sent` is this node's traffic as much as what visitors get, so it
+    /// counts toward the thresholds; `received` is the sender's, and only
+    /// shown. It is never held back (writes must reach their copies), but
+    /// under a speed limit it is booked against the node's speed, so the
+    /// visitors wait for it instead -- at most [`FLEET_AHEAD_SECS`] of it.
+    pub fn add_fleet(&self, sent: u64, received: u64) {
+        if sent > 0 {
+            self.used.fetch_add(sent, Relaxed);
+            self.fleet_sent.fetch_add(sent, Relaxed);
+            self.book(sent);
+        }
+        if received > 0 {
+            self.fleet_received.fetch_add(received, Relaxed);
+        }
+        if sent > 0 || received > 0 {
+            self.dirty.store(true, Relaxed);
+        }
+    }
+
+    /// Whether `ip` is one of the other nodes of the fleet (not this one:
+    /// what a node sends itself crosses no network).
+    pub fn is_other_node(&self, ip: IpAddr, nodes: &[EdgeNode]) -> bool {
+        let ip = ip.to_canonical();
+        let config = self.config.read().unwrap();
+        nodes.iter().any(|n| {
+            n.name != config.name
+                && match ip {
+                    IpAddr::V4(v4) => n.ipv4 == Some(v4),
+                    IpAddr::V6(v6) => n.ipv6 == Some(v6),
+                }
+        })
     }
 
     pub fn state(&self) -> State {
@@ -306,6 +393,8 @@ impl Limits {
             used_bytes: self.used.load(Relaxed),
             period_start: crate::store::rfc3339(self.period_start.load(Relaxed)),
             offload_pct: self.offload_pct(),
+            fleet_sent_bytes: self.fleet_sent.load(Relaxed),
+            fleet_received_bytes: self.fleet_received.load(Relaxed),
         }
     }
 
@@ -339,6 +428,73 @@ impl Limits {
         } else {
             Duration::from_secs_f64(-bucket.0 / rate)
         }
+    }
+
+    /// Book `bytes` that were sent anyway against the speed limit, so that
+    /// what comes next waits for them, but not for more than
+    /// [`FLEET_AHEAD_SECS`] of the limit.
+    fn book(&self, bytes: u64) {
+        let rate = self.rate();
+        if rate <= 0.0 {
+            return;
+        }
+        let burst = (rate / 4.0).max(65536.0);
+        let mut bucket = self.bucket.lock().unwrap();
+        let now = Instant::now();
+        let filled = (bucket.0 + now.duration_since(bucket.1).as_secs_f64() * rate).min(burst);
+        bucket.0 = (filled - bytes as f64).max((-rate * FLEET_AHEAD_SECS).min(filled));
+        bucket.1 = now;
+    }
+}
+
+/// A connection with another node of the fleet (or any connection, with no
+/// limits to count to): what is written to it and read from it is counted
+/// with [`Limits::add_fleet`] as it goes.
+pub struct FleetIo<T> {
+    inner: T,
+    limits: Option<Arc<Limits>>,
+}
+
+impl<T> FleetIo<T> {
+    pub fn new(inner: T, limits: Option<Arc<Limits>>) -> Self {
+        FleetIo { inner, limits }
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FleetIo<T> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let (std::task::Poll::Ready(Ok(())), Some(limits)) = (&polled, &self.limits) {
+            limits.add_fleet(0, (buf.filled().len() - before) as u64);
+        }
+        polled
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for FleetIo<T> {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let (std::task::Poll::Ready(Ok(n)), Some(limits)) = (&polled, &self.limits) {
+            limits.add_fleet(*n as u64, 0);
+        }
+        polled
+    }
+    fn poll_write_vectored(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, bufs: &[std::io::IoSlice<'_>]) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let (std::task::Poll::Ready(Ok(n)), Some(limits)) = (&polled, &self.limits) {
+            limits.add_fleet(*n as u64, 0);
+        }
+        polled
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -526,6 +682,99 @@ mod tests {
         assert!((0.45..=0.51).contains(&wait), "half a megabyte over: half a second, got {wait}");
         let wait = limits.throttle(1_000_000).as_secs_f64();
         assert!((1.45..=1.51).contains(&wait), "debts add up: {wait}");
+    }
+
+    #[test]
+    fn what_goes_to_other_nodes_counts_and_what_comes_from_them_is_shown() {
+        let path = std::env::temp_dir().join(format!("fucf-usage-{}.json", uuid::Uuid::new_v4().simple()));
+        let limits = Limits::load(&path);
+        // leave DNS at 2 MB, stop at 6 MB
+        limits.configure("au", Some(&node(json!({ "traffic_dns_gb": 0.002, "traffic_limit_gb": 0.006 }))));
+        limits.roll(at("2026-12-10T10:00:00Z"));
+        limits.add(1_000_000);
+        limits.add_fleet(1_500_000, 4_000_000);
+        let usage = limits.usage();
+        assert_eq!((usage.used_bytes, usage.fleet_sent_bytes, usage.fleet_received_bytes), (2_500_000, 1_500_000, 4_000_000));
+        assert_eq!(limits.state(), State::DnsLimited, "what the node sent its peers moved it past the DNS threshold");
+        limits.add_fleet(4_000_000, 0);
+        assert_eq!(limits.state(), State::Limited);
+        // kept across a restart, from zero again in the next period
+        limits.save();
+        let restarted = Limits::load(&path);
+        restarted.configure("au", Some(&node(json!({ "traffic_limit_gb": 0.006 }))));
+        restarted.roll(at("2026-12-31T23:00:00Z"));
+        assert_eq!((restarted.usage().fleet_sent_bytes, restarted.usage().fleet_received_bytes), (5_500_000, 4_000_000));
+        restarted.roll(at("2027-01-01T00:00:01Z"));
+        let usage = restarted.usage();
+        assert_eq!((usage.used_bytes, usage.fleet_sent_bytes, usage.fleet_received_bytes), (0, 0, 0));
+        std::fs::remove_file(&path).ok();
+        // a count kept by a build from before reads as nothing sent to other nodes
+        std::fs::write(&path, br#"{"period_start":1764547200,"used":7}"#).unwrap();
+        let old = Limits::load(&path);
+        assert_eq!((old.usage().used_bytes, old.usage().fleet_sent_bytes), (7, 0));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn other_nodes_are_told_by_address_and_not_this_one() {
+        let limits = Limits::default();
+        let nodes = vec![node(json!({ "name": "au", "ipv4": "203.0.113.1" })), node(json!({ "name": "eu", "ipv4": "203.0.113.2", "ipv6": "2001:db8::2" }))];
+        limits.configure("au", nodes.first());
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(limits.is_other_node(ip("203.0.113.2"), &nodes));
+        assert!(limits.is_other_node(ip("2001:db8::2"), &nodes));
+        assert!(limits.is_other_node(ip("::ffff:203.0.113.2"), &nodes));
+        assert!(!limits.is_other_node(ip("203.0.113.1"), &nodes), "this node");
+        assert!(!limits.is_other_node(ip("198.51.100.7"), &nodes), "a visitor");
+    }
+
+    #[test]
+    fn under_a_speed_limit_the_fleet_takes_its_share_from_the_visitors_up_to_a_point() {
+        let limits = Limits::default();
+        // 8 Mbit/s = 1 MB/s
+        limits.configure("au", Some(&node(json!({ "rate_limit_mbps": 8 }))));
+        *limits.bucket.lock().unwrap() = (0.0, Instant::now());
+        limits.add_fleet(2_000_000, 0);
+        let wait = limits.throttle(1).as_secs_f64();
+        assert!((1.9..=2.01).contains(&wait), "the visitors wait for what went to the peers: {wait}");
+        // never more than FLEET_AHEAD_SECS of it
+        limits.add_fleet(100_000_000, 0);
+        let wait = limits.throttle(1).as_secs_f64();
+        assert!((9.9..=10.01).contains(&wait), "{wait}");
+        // and nothing at all without a speed limit
+        let free = Limits::default();
+        free.add_fleet(100_000_000, 0);
+        assert!(free.throttle(1).is_zero());
+    }
+
+    #[test]
+    fn a_count_that_moved_a_little_is_not_news() {
+        let a = Usage { used_bytes: 100 << 20, fleet_sent_bytes: 10 << 20, ..Default::default() };
+        let mut b = a.clone();
+        b.used_bytes += 1 << 20;
+        b.fleet_sent_bytes += 1 << 20;
+        assert!(a.close_to(&b));
+        b.used_bytes += 20 << 20;
+        assert!(!a.close_to(&b));
+        let c = Usage { state: State::DnsLimited, ..a.clone() };
+        assert!(!a.close_to(&c), "a new state always is");
+    }
+
+    #[tokio::test]
+    async fn a_connection_with_another_node_counts_both_ways() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let limits = Arc::new(Limits::default());
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let mut counted = FleetIo::new(a, Some(limits.clone()));
+        let mut plain = FleetIo::new(b, None);
+        counted.write_all(&[0u8; 3000]).await.unwrap();
+        let mut got = vec![0u8; 3000];
+        plain.read_exact(&mut got).await.unwrap();
+        plain.write_all(&[0u8; 500]).await.unwrap();
+        let mut back = vec![0u8; 500];
+        counted.read_exact(&mut back).await.unwrap();
+        let usage = limits.usage();
+        assert_eq!((usage.used_bytes, usage.fleet_sent_bytes, usage.fleet_received_bytes), (3000, 3000, 500));
     }
 
     #[test]
