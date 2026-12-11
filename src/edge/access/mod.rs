@@ -361,6 +361,45 @@ pub async fn gate(edge: &Arc<Edge>, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate 
     Gate::Stop(redirect(&format!("https://{}/cdn-cgi/access/login?request={}", settings.team_host, enc(&sealed))))
 }
 
+/// Decide a Worker's `fetch()` to a host of `zone` (crate::edge's
+/// `subrequest_from`), which reaches that host's Worker, cache and origin
+/// without passing the front door [`gate`] stands at. As for a visitor, but
+/// never a sign-in (nobody would follow it): the session is one the
+/// Worker's own visitor brought, its cookie or the `Cf-Access-Jwt-Assertion`
+/// the gate gave the Worker, in the request the Worker makes or in the one
+/// it was run for (`parent`). A session holds for its application and host
+/// only, so a Worker reaches what its visitor may reach and nothing more.
+pub fn gate_subrequest(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, headers: &HeaderMap, parent: &HeaderMap) -> Gate {
+    if zone.access.is_empty() {
+        return Gate::Open;
+    }
+    let refused = |status: u16, error: &str, why: &str| Gate::Stop(json_answer(status, &json!({ "success": false, "error": error, "message": why })));
+    let app = match app::pick(&zone.access, host, path) {
+        Pick::None => return Gate::Open,
+        Pick::Ambiguous => return refused(403, "access_denied", "this address is covered by two Access applications"),
+        Pick::App(a) => a,
+    };
+    match app.decision.as_str() {
+        BYPASS => return Gate::Open,
+        ALLOW => {}
+        DENY => return refused(403, "access_denied", "nobody may open this address"),
+        _ => return refused(403, "access_denied", "this address is not open"),
+    }
+    let now = unix_now();
+    let ring = &snap.access_keys;
+    let carried = |h: &'_ HeaderMap| -> Vec<String> {
+        let asserted = h.get_all("cf-access-jwt-assertion").iter().filter_map(|v| v.to_str().ok()).map(str::to_string);
+        cookies(h, COOKIE).map(str::to_string).chain(asserted).collect()
+    };
+    let tokens = carried(headers).into_iter().chain(carried(parent));
+    let session = tokens.filter_map(|t| keys::check_session(ring, &t, &app.meta.id, host, now).map(|s| (s, t))).next();
+    match session {
+        Some((session, token)) if app.admits(&session.identity) => Gate::Signed(Signed { email: session.identity.email.clone(), token }),
+        Some(_) => refused(403, "access_denied", "the account signed in here may not open this address"),
+        None => refused(401, "access_required", "sign in to this site first"),
+    }
+}
+
 /// Whether [`gate`] would send this request to a sign-in, which seals with
 /// the private keys: an application that lets only some through, no session
 /// for it, a page load. A node the private keys were withheld from

@@ -1540,6 +1540,16 @@ fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
     headers.iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect()
 }
 
+fn header_map(pairs: &[(String, String)]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (n, v) in pairs {
+        if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(n.as_bytes()), HeaderValue::from_str(v)) {
+            map.append(n, v);
+        }
+    }
+    map
+}
+
 fn is_addr(rtype: &str) -> bool {
     rtype == "A" || rtype == "AAAA"
 }
@@ -2497,8 +2507,23 @@ impl Edge {
             }
         }
         let zone = snap.edge_zone(&host);
-        let worker = zone.and_then(|zone| Self::worker_of_subrequest(snap, zone, &info, &caller));
+        // Access holds here as at the front door: a Worker of any zone reaches
+        // what an application guards only with its own visitor's session, and
+        // the identity it would claim to the origin is the one Access found
+        let mut info = info;
+        let mut stopped = None;
+        if let Some(zone) = zone {
+            let parent_headers = header_map(&parent.headers);
+            match access::gate_subrequest(snap, zone, &host, &info.path, &map, &parent_headers) {
+                access::Gate::Stop(resp) => stopped = Some(resp),
+                access::Gate::Signed(who) => access::to_origin(&mut map, Some(&who)),
+                access::Gate::Open => access::to_origin(&mut map, None),
+            }
+            info.headers = header_pairs(&map);
+        }
+        let worker = if stopped.is_some() { None } else { zone.and_then(|zone| Self::worker_of_subrequest(snap, zone, &info, &caller)) };
         let resp = match zone {
+            _ if stopped.is_some() => stopped.expect("checked"),
             _ if worker.is_some() => {
                 let script = worker.expect("checked");
                 if caller.depth + 1 > crate::workers::MAX_WORKER_DEPTH {
