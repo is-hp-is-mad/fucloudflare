@@ -751,6 +751,8 @@ struct Grant {
     at: Instant,
     /// Since when the node is back on the release and in sync.
     back: Option<Instant>,
+    /// It was back at some point, but not for the whole soak.
+    was_back: bool,
 }
 
 /// The primary's side of a roll-out: who may update (or go back) now.
@@ -878,15 +880,18 @@ impl Rollout {
         self.granted = self.granted.take().filter(|g| g.sha256 == target && !g.revert);
         if let Some(grant) = &mut self.granted {
             let node = grant.node.clone();
-            let back = peers.iter().any(|p| p.name == node && p.online && p.in_sync && p.exe == target && p.trusted);
+            let view = peers.iter().find(|p| p.name == node);
+            let back = view.is_some_and(|p| p.online && p.in_sync && p.exe == target && p.trusted);
             if !back {
                 grant.back = None;
                 if now.duration_since(grant.at) > self.patience {
-                    let reason = format!("{node} did not come back on the release within {} s", self.patience.as_secs());
+                    let why = not_back(view, target, grant.was_back, self.soak);
+                    let reason = format!("{node} did not come back on the release within {} s: {why}", self.patience.as_secs());
                     return self.fail_now(target, reason, own, peers, now);
                 }
                 return Phase::Rolling { node, step: "updating" };
             }
+            grant.was_back = true;
             if now.duration_since(*grant.back.get_or_insert(now)) < self.soak {
                 return Phase::Rolling { node, step: "settling" };
             }
@@ -933,7 +938,7 @@ impl Rollout {
             return Phase::Paused { next: next.name.clone() };
         }
         tracing::info!("roll-out of release {target}: {} goes now", next.name);
-        self.granted = Some(Grant { node: next.name.clone(), sha256: target.to_string(), revert: false, at: now, back: None });
+        self.granted = Some(Grant { node: next.name.clone(), sha256: target.to_string(), revert: false, at: now, back: None, was_back: false });
         Phase::Rolling { node: next.name.clone(), step: "updating" }
     }
 
@@ -961,13 +966,30 @@ impl Rollout {
         on_it.sort_by_key(|p| self.rank(p));
         if let Some(next) = on_it.first() {
             tracing::warn!("release {target} failed: {} goes back now", next.name);
-            self.granted = Some(Grant { node: next.name.clone(), sha256: target.to_string(), revert: true, at: now, back: None });
+            self.granted = Some(Grant { node: next.name.clone(), sha256: target.to_string(), revert: true, at: now, back: None, was_back: false });
             return Phase::RollingBack { node: next.name.clone(), reason };
         }
         if own.exe == target {
             return Phase::RevertingPrimary { reason };
         }
         Phase::Failed { reason }
+    }
+}
+
+/// Why a node given leave to update is not back on the release (for the
+/// reason a failed roll-out gives): what is missing right now.
+fn not_back(view: Option<&PeerView>, target: &str, was_back: bool, soak: Duration) -> String {
+    let now = match view {
+        None => "it has not been heard from since".to_string(),
+        Some(p) if !p.online => "it has not been heard from for a minute or more".to_string(),
+        Some(p) if p.exe != target => "it still runs another build (it did not switch, or went back by itself)".to_string(),
+        Some(p) if !p.trusted => "it runs the release but is still on trial (its self-test has not passed)".to_string(),
+        Some(_) => "it runs the release but its configuration stays behind this node's".to_string(),
+    };
+    if was_back {
+        format!("{now}; it was back now and then, never for the whole {} s watch", soak.as_secs())
+    } else {
+        now
     }
 }
 
@@ -1421,7 +1443,7 @@ impl Releases {
             tokio::time::sleep(Duration::from_secs(2)).await;
             self.configure(&store.auto_update().plan());
             let peers = match self.target() {
-                Some((id, sha)) => fleet.views(&store.version(), &id, &sha),
+                Some((id, sha)) => fleet.rollout_views(&store.version(), &id, &sha),
                 None => Vec::new(),
             };
             let (action, to_persist) = self.turn_inner(&peers, Instant::now());
@@ -1789,6 +1811,25 @@ mod tests {
         assert_eq!(rollout.step(Some("new"), own("old"), &fleet, t0 + Duration::from_secs(10)), Phase::Rolling { node: "eu".into(), step: "settling" });
         fleet[0].online = false;
         assert_eq!(rollout.step(Some("new"), own("old"), &fleet, t0 + Duration::from_secs(12)), Phase::Rolling { node: "eu".into(), step: "updating" });
+        // ... and the reason says what kept it from being back
+        let reason = |phase: Phase| match phase {
+            Phase::RollingBack { reason, .. } | Phase::Failed { reason } => reason,
+            other => panic!("{other:?}"),
+        };
+        let mut rollout = Rollout { grace: Duration::ZERO, soak: Duration::from_secs(60), ..Default::default() };
+        let mut fleet = [peer("au2", "old")];
+        rollout.step(Some("new"), own("old"), &fleet, t0);
+        fleet[0].exe = "new".into();
+        assert!(matches!(rollout.step(Some("new"), own("old"), &fleet, t0 + Duration::from_secs(100)), Phase::Rolling { .. }));
+        fleet[0].in_sync = false;
+        let why = reason(rollout.step(Some("new"), own("old"), &fleet, t0 + Duration::from_secs(301)));
+        assert!(why.contains("configuration stays behind") && why.contains("never for the whole 60 s watch"), "{why}");
+        let mut rollout = fresh();
+        let mut fleet = [peer("au2", "old")];
+        rollout.step(Some("new"), own("old"), &fleet, t0);
+        (fleet[0].exe, fleet[0].trusted) = ("new".into(), false);
+        let why = reason(rollout.step(Some("new"), own("old"), &fleet, t0 + Duration::from_secs(301)));
+        assert!(why.ends_with("still on trial (its self-test has not passed)"), "{why}");
         // the primary itself
         let mut rollout = fresh();
         assert_eq!(rollout.step(Some("new"), own("old"), &[], t0), Phase::UpdatingPrimary);
