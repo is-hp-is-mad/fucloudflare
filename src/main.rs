@@ -998,7 +998,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let telemetry = if accel {
         waf.set_outbox_only();
-        Arc::new(Telemetry {
+        let t = Arc::new(Telemetry {
             store: store.clone(),
             stats: Arc::new(edge::stats::Stats::new_ephemeral_reporting()),
             waf: waf.clone(),
@@ -1006,12 +1006,17 @@ async fn main() -> anyhow::Result<()> {
             events_path: args.data_dir.join("events.json"),
             reports: Default::default(),
             reports_path: args.data_dir.join("reports.json"),
-            limits: Arc::new(limits::Limits::open_ephemeral()),
+            limits: Arc::new(limits::Limits::open_accelerate(&args.data_dir)),
             page_shield: Default::default(),
             page_shield_path: args.data_dir.join("page-shield.json"),
             web_analytics: Default::default(),
             web_analytics_path: args.data_dir.join("web-analytics.json"),
-        })
+        });
+        // the count of traffic is the one thing it keeps: written down
+        // before an update takes over the process too
+        let limits = t.limits.clone();
+        updater.on_exec(move || limits.save());
+        t
     } else {
         let t = Arc::new(Telemetry {
             store: store.clone(),
