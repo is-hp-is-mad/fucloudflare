@@ -1273,6 +1273,28 @@ function xbLoadLists() {
 }
 
 // ---------------------------------------------------------------- forms ----
+// <form-fields>
+// DNS record types the add/edit form offers: the same list as SUPPORTED_TYPES in src/dns/wire.rs (a test checks)
+const REC_TYPES = ["A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "CAA", "PTR", "HTTPS", "SVCB", "TLSA", "SSHFP", "DS", "NAPTR", "URI"];
+// autocomplete="off" alone doesn't stop every browser's autofill or password manager from
+// filling a field called "name" (a DNS record's name got an IP that way); these opt out of the common ones
+const NOFILL = ' data-1p-ignore data-lpignore="true" data-bwignore="true" data-form-type="other"';
+// the type menu of the record forms: what src/dns/wire.rs takes, NODE (an origin inside the fleet) for
+// administrators on a new record, and a saved record's own type when it is neither
+const recTypes = (cur, saved) => [...REC_TYPES, ...(me.role === "admin" && !saved ? [["NODE", "NODE（内部回源）"]] : []),
+  ...(cur && cur !== "NODE" && !REC_TYPES.includes(cur) ? [cur] : [])];
+// a new record switching to NODE or away from it changes forms, keeping the name typed so far
+function recTypeSwitch(close) {
+  const form = document.querySelector("#modal form"), type = form && form.querySelector('select[name="type"]');
+  if (!type) return;
+  type.addEventListener("change", () => {
+    const node = type.value === "NODE", onNode = !!form.querySelector('[name="addr"]');
+    if (node === onNode) return;
+    const name = form.querySelector('[name="name"]').value;
+    close();
+    run(() => node ? A.recNodeEdit({ name }) : A.recEdit({ type: type.value, name }));
+  });
+}
 function fieldHtml(f, v) {
   const name = `name="${esc(f.k)}"`, hint = f.hint ? `<small>${esc(f.hint)}</small>` : "";
   const pair = o => (Array.isArray(o) ? o : [o, o]);
@@ -1282,16 +1304,18 @@ function fieldHtml(f, v) {
   if (f.type === "expr") return xbHtml(f, v);
   if (f.type === "check") return `<div class="f"><label class="chk"><span class="sw"><input type="checkbox" ${name} ${v ? "checked" : ""}><i></i></span><span>${esc(f.label)}</span></label>${hint}</div>`;
   if (f.type === "multi") return `<div class="f"><span class="fl">${esc(f.label)}</span><div class="chks">${f.options.map(o => { const [val, text] = pair(o); return `<label><input type="checkbox" ${name} value="${esc(val)}" ${(v || []).includes(val) ? "checked" : ""}>${esc(text)}</label>`; }).join("") || '<span class="hint">（无可选项）</span>'}</div>${hint}</div>`;
-  if (f.type === "select") input = `<select ${name}>${f.options.map(o => { const [val, text] = pair(o); return `<option value="${esc(val)}" ${String(v ?? "") === String(val) ? "selected" : ""}>${esc(text || "（默认）")}</option>`; }).join("")}</select>`;
-  // options [value, text, what it does]: what the chosen one does, under the menu (openForm keeps it current)
-  if (f.type === "select" && f.options.some(o => Array.isArray(o) && o[2])) {
-    const cur = f.options.find(o => String(o[0]) === String(v ?? "")) || f.options[0];
-    return `<label class="f"><span>${esc(f.label)}</span>${input}<small data-optdesc="${esc(f.k)}">${esc(cur[2] || "")}</small>${hint}</label>`;
+  if (f.type === "select") {
+    input = `<select ${name}>${f.options.map(o => { const [val, text] = pair(o); return `<option value="${esc(val)}" ${String(v ?? "") === String(val) ? "selected" : ""}>${esc(text || "（默认）")}</option>`; }).join("")}</select>`;
+    // options [value, text, what it does]: what the chosen one does, under the menu (openForm keeps it current)
+    if (f.options.some(o => Array.isArray(o) && o[2])) {
+      const cur = f.options.find(o => String(o[0]) === String(v ?? "")) || f.options[0];
+      return `<label class="f"><span>${esc(f.label)}</span>${input}<small data-optdesc="${esc(f.k)}">${esc(cur[2] || "")}</small>${hint}</label>`;
+    }
   }
   else if (f.type === "textarea") input = `<textarea ${name} class="${f.tall ? "tall" : ""}" spellcheck="false">${esc(v)}</textarea>`;
   else if (f.type === "json") input = `<textarea ${name} spellcheck="false">${esc(JSON.stringify(v ?? (f.defJson ?? {}), null, 2))}</textarea>`;
-  else if (f.type === "list" || f.type === "numlist") input = `<input ${name} value="${esc((v || []).join(", "))}" autocomplete="off">`;
-  else input = `<input ${name} type="${f.type === "number" ? "number" : f.type === "password" ? "password" : "text"}"${f.step ? ` step="${esc(f.step)}"` : ""}${f.min !== undefined ? ` min="${esc(f.min)}"` : ""}${f.max !== undefined ? ` max="${esc(f.max)}"` : ""} value="${esc(v)}" ${f.readonly ? "readonly" : ""} autocomplete="${f.type === "password" ? (f.auto || "current-password") : "off"}">`;
+  else if (f.type === "list" || f.type === "numlist") input = `<input ${name} value="${esc((v || []).join(", "))}" autocomplete="off"${NOFILL}>`;
+  else input = `<input ${name} type="${f.type === "number" ? "number" : f.type === "password" ? "password" : "text"}"${f.step ? ` step="${esc(f.step)}"` : ""}${f.min !== undefined ? ` min="${esc(f.min)}"` : ""}${f.max !== undefined ? ` max="${esc(f.max)}"` : ""} value="${esc(v)}" ${f.readonly ? "readonly" : ""} autocomplete="${f.type === "password" ? (f.auto || "current-password") : "off"}"${f.type === "password" ? "" : NOFILL}>`;
   return `<label class="f"><span>${esc(f.label)}</span>${input}${hint}</label>`;
 }
 function collect(fields, form) {
@@ -1311,6 +1335,7 @@ function collect(fields, form) {
   }
   return o;
 }
+// </form-fields>
 async function wafExForm(i) {
   const list = ((await api("GET", "/zones/" + S.zone)).settings.waf_exceptions || []).slice();
   const cur = i >= 0 ? list[i] : { enabled: true };
@@ -1329,7 +1354,7 @@ async function wafExForm(i) {
 }
 function openForm(title, fields, values, onSave, wide) {
   const m = document.getElementById("modal");
-  m.innerHTML = `<div class="ov"><aside class="drawer${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-label="${esc(title)}"><form novalidate>
+  m.innerHTML = `<div class="ov"><aside class="drawer${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-label="${esc(title)}"><form novalidate autocomplete="off">
     <header><h2>${esc(title)}</h2><button type="button" class="icon" data-close aria-label="关闭">${IC.close}</button></header>
     <div class="dbody">${fields.map(f => fieldHtml(f, values[f.k] ?? f.def)).join("")}</div>
     <footer><p class="ferr" role="alert"></p><button type="button" data-close>取消</button><button class="pri">保存</button></footer></form></aside></div>`;
@@ -1354,6 +1379,7 @@ function openForm(title, fields, values, onSave, wide) {
   });
   const first = form.querySelector("input:not([readonly]):not([type=checkbox]),select,textarea");
   if (first) first.focus();
+  return close;
 }
 
 // ------------------------------------------------------------- building ----
@@ -3303,11 +3329,12 @@ const A = {
   // an origin inside the fleet: a NODE record, the node from a list, an
   // address on that node (its loopback unless another is given)
   recNodeEdit: async d => {
-    const r = byId("records", d.id), o = r.origin || {};
+    const r = d.id ? byId("records", d.id) : { name: d.name || "" }, o = r.origin || {};
     const nodes = await api("GET", "/nodes").catch(() => []), names = (Array.isArray(nodes) ? nodes : []).map(n => n && n.name).filter(Boolean);
     if (!names.length) throw new Error("还没有节点：先到“节点”页登记");
     const preset = ["127.0.0.1", "::1"], addr = o.address || "127.0.0.1";
-    openForm(d.id ? "编辑内部回源" : "添加内部回源", [
+    const close = openForm(d.id ? "编辑内部回源" : "添加内部回源", [
+      ...(d.id ? [] : [{ k: "type", label: "类型", type: "select", options: recTypes(""), def: "NODE" }]),
       { k: "name", label: "名称", hint: "@ 表示根域；可写前缀（app）或完整域名" },
       { k: "content", label: "回源节点", type: "select", options: [...names.map(n => [n.toLowerCase(), n]), ...(r.content && !names.some(n => n.toLowerCase() === r.content) ? [[r.content, r.content + "（已不在节点列表里）"]] : [])],
         hint: "访客的请求不管落到哪个节点，都由这台节点去连下面的地址；落在别的节点时会先签名转给它" },
@@ -3327,21 +3354,22 @@ const A = {
       const body = { type: "NODE", name: v.name, content: v.content, proxied: true, ttl: 1, comment: v.comment, origin };
       return api(d.id ? "PUT" : "POST", `/zones/${S.zone}/dns_records` + (d.id ? "/" + d.id : ""), body);
     });
+    if (!d.id) recTypeSwitch(close);
   },
   recEdit: async d => {
-    const r = byId("records", d.id), o = r.origin || {};
+    const r = d.id ? byId("records", d.id) : { type: d.type, name: d.name }, o = r.origin || {};
     if (r.type === "NODE") return A.recNodeEdit(d);
     // a user sees their own tunnels; the zone's owner's are the ones a record may use
     const tunnels = await api("GET", "/cfd_tunnel").catch(() => []);
-    openForm(d.id ? "编辑记录" : "添加记录", [
-      { k: "type", label: "类型", type: "select", options: ["A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "CAA", "PTR", "HTTPS", "SVCB", "TLSA", "SSHFP", "DS", "NAPTR", "URI"] },
+    const close = openForm(d.id ? "编辑记录" : "添加记录", [
+      { k: "type", label: "类型", type: "select", options: d.id ? recTypes(r.type, true) : recTypes(r.type) },
       { k: "name", label: "名称", hint: "@ 表示根域；可写前缀（www）或完整域名；支持 *.前缀" },
       { k: "content", label: "内容", hint: "A/AAAA 填 IP；已代理时这里是源站地址" },
       { k: "proxied", label: "经 CDN 代理（仅 A / AAAA / CNAME）", type: "check", hint: "域名的所有者不是管理员时，已代理的记录不能指向 127.0.0.1、内网等非公网地址" },
       { k: "ttl", label: "TTL（1 = 自动）", type: "number", def: 1 },
       { k: "priority", label: "优先级（MX / SRV）", type: "number", opt: 1 },
       { k: "comment", label: "备注", opt: 1 },
-      { type: "head", label: "高级回源（仅对已代理的记录生效）", hint: "要回源到 CDN 节点自己的 127.0.0.1 或内网，用“添加内部回源”（仅管理员）" },
+      { type: "head", label: "高级回源（仅对已代理的记录生效）", hint: me.role === "admin" ? "要回源到 CDN 节点自己的 127.0.0.1 或内网，把最上面的类型选成“NODE（内部回源）”" : "回源到 CDN 节点自己的 127.0.0.1 或内网（NODE 类型的记录）只有管理员能添加" },
       ...(o.node ? [{ k: "origin_node", label: "内部回源节点（旧写法，清空后请改用“添加内部回源”）", opt: 1 }] : []),
       { k: "origin_sni", label: "回源 SNI", opt: 1 },
       { k: "origin_host_header", label: "回源 Host", opt: 1 },
@@ -3365,6 +3393,7 @@ const A = {
       }
       return api(d.id ? "PUT" : "POST", `/zones/${S.zone}/dns_records` + (d.id ? "/" + d.id : ""), { ...v, origin });
     });
+    if (!d.id) recTypeSwitch(close);
   },
   recDel: d => del(`/zones/${S.zone}/dns_records/${d.id}`, "这条记录"),
   originCaCreate: async () => {
@@ -6451,7 +6480,9 @@ const I18N_EN = {
   "TTL（1 = 自动）": "TTL (1 = auto)",
   "优先级（MX / SRV）": "Priority (MX / SRV)",
   "高级回源（仅对已代理的记录生效）": "Advanced origin (proxied records only)",
-  "要回源到 CDN 节点自己的 127.0.0.1 或内网，用“添加内部回源”（仅管理员）": "To reach 127.0.0.1 or private networks of the CDN nodes themselves, use \"Add internal origin\" (administrators only)",
+  "要回源到 CDN 节点自己的 127.0.0.1 或内网，把最上面的类型选成“NODE（内部回源）”": "To reach 127.0.0.1 or private networks of the CDN nodes themselves, set the type at the top to \"NODE (internal origin)\"",
+  "回源到 CDN 节点自己的 127.0.0.1 或内网（NODE 类型的记录）只有管理员能添加": "Only administrators can add origins at 127.0.0.1 or private networks of the CDN nodes themselves (NODE records)",
+  "NODE（内部回源）": "NODE (internal origin)",
   "内部回源节点（旧写法，清空后请改用“添加内部回源”）": "Internal origin node (old form; clear it and use \"Add internal origin\")",
   "回源 SNI": "Origin SNI",
   "跟随 SSL 模式": "Follow the SSL mode",
