@@ -125,6 +125,9 @@ impl Target {
     }
 }
 
+/// How long a connection to an origin or another node is kept idle in the pool.
+pub const POOL_IDLE: Duration = Duration::from_secs(60);
+
 #[derive(Debug)]
 pub enum UpstreamError {
     /// Nothing is listening (Cloudflare 521).
@@ -487,7 +490,7 @@ impl Upstream {
             }
         };
         let mut builder = Client::builder(TokioExecutor::new());
-        builder.pool_idle_timeout(Duration::from_secs(60)).pool_max_idle_per_host(64);
+        builder.pool_idle_timeout(POOL_IDLE).pool_max_idle_per_host(64);
         if t.h2 {
             // Calls may stay open for long: pings tell a dead connection from a quiet one.
             builder
