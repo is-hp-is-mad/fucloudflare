@@ -11470,6 +11470,21 @@ pub(crate) mod tests {
         assert!(row["redirect_uris"].as_str().unwrap().contains("https://id.example.com/cdn-cgi/access/callback"));
         assert_eq!(clients(&d1), json!(1));
 
+        // the node reads the provider's discovery from the provider running here, not through
+        // its own front door, where the zone's security level could turn it away as an unknown client
+        let z = st.store.list_zones().into_iter().find(|z| z.name == "example.com").unwrap().id;
+        let (sc, _) = call(&mut app, "PATCH", &format!("/client/v4/zones/{z}/settings/security_level"), br#"{"value": "under_attack"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _) = call(&mut app, "PUT", &format!("/client/v4/zones/{z}/bot_management"), br#"{"bot_fight_mode": "high"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, b) = call(&mut app, "POST", "/client/v4/access/settings/test", vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let found = serde_json::from_slice::<Value>(&b).unwrap()["result"].clone();
+        assert_eq!((found["issuer"].clone(), found["token_endpoint"].clone(), found["jwks_uri"].clone()), (json!("https://auth.example.com"), json!("https://auth.example.com/token"), json!("https://auth.example.com/.well-known/jwks.json")));
+        let (status, body) = crate::oauth::send(&st.edge, "https://auth.example.com/token", axum::http::Method::POST, vec![("content-type", "application/x-www-form-urlencoded".into())], Bytes::from_static(b"grant_type=authorization_code&code=nope")).await.ok().unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "the provider itself answers: {}", String::from_utf8_lossy(&body));
+        assert!(String::from_utf8_lossy(&body).contains("invalid_"), "{}", String::from_utf8_lossy(&body));
+
         // settings that lost the secret cannot take the client over
         let (sc, _) = call(&mut app, "PUT", "/client/v4/access/settings", json!({ "issuer": "https://idp.example.org", "client_id": "other" }).to_string().into_bytes()).await;
         assert_eq!(sc, StatusCode::OK);
@@ -11859,12 +11874,21 @@ pub(crate) mod tests {
         let id = a["id"].as_str().unwrap().to_string();
         assert_eq!((a["domain"].clone(), a["paths"].clone(), a["decision"].clone(), a["session_duration"].clone(), a["enabled"].clone()), (json!("example.com"), json!(["/admin"]), json!("allow"), json!("24h"), json!(true)));
         assert_eq!(a["include"]["emails"], json!(["ann@example.com"]));
+        // a host and a path written together, as Cloudflare writes an application's domain;
+        // `/x/*` is everything below `/x`, a `*` segment any one segment
+        let (sc, b) = ask(&alice, "POST", &list, json!({ "name": "chat", "domain": "https://Chat.Example.com/app/*", "paths": ["/u/*/settings/*"], "include": { "everyone": true } })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let c = json_of(&b)["result"].clone();
+        assert_eq!((c["domain"].clone(), c["paths"].clone()), (json!("chat.example.com"), json!(["/app", "/u/*/settings"])));
+        let (sc, _) = ask(&alice, "DELETE", &format!("{list}/{}", c["id"].as_str().unwrap()), Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
         for bad in [
             json!({ "name": "x", "domain": "example.org", "include": { "everyone": true } }),
             json!({ "name": "x", "domain": "*.*.example.com", "include": { "everyone": true } }),
             json!({ "name": "x", "domain": "example.com", "paths": ["admin"], "include": { "everyone": true } }),
             json!({ "name": "x", "domain": "example.com", "paths": ["/a?b"], "include": { "everyone": true } }),
             json!({ "name": "x", "domain": "example.com", "paths": ["/a*"], "include": { "everyone": true } }),
+            json!({ "name": "x", "domain": "example.com", "paths": ["/a/b*c"], "include": { "everyone": true } }),
             json!({ "name": "x", "domain": "example.com", "decision": "maybe", "include": { "everyone": true } }),
             json!({ "name": "x", "domain": "example.com" }),
             json!({ "name": "x", "domain": "example.com", "include": { "emails": ["not-an-address"] } }),

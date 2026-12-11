@@ -1273,6 +1273,28 @@ function xbLoadLists() {
 }
 
 // ---------------------------------------------------------------- forms ----
+// <form-fields>
+// DNS record types the add/edit form offers: the same list as SUPPORTED_TYPES in src/dns/wire.rs (a test checks)
+const REC_TYPES = ["A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "CAA", "PTR", "HTTPS", "SVCB", "TLSA", "SSHFP", "DS", "NAPTR", "URI"];
+// autocomplete="off" alone doesn't stop every browser's autofill or password manager from
+// filling a field called "name" (a DNS record's name got an IP that way); these opt out of the common ones
+const NOFILL = ' data-1p-ignore data-lpignore="true" data-bwignore="true" data-form-type="other"';
+// the type menu of the record forms: what src/dns/wire.rs takes, NODE (an origin inside the fleet) for
+// administrators on a new record, and a saved record's own type when it is neither
+const recTypes = (cur, saved) => [...REC_TYPES, ...(me.role === "admin" && !saved ? [["NODE", "NODE（内部回源）"]] : []),
+  ...(cur && cur !== "NODE" && !REC_TYPES.includes(cur) ? [cur] : [])];
+// a new record switching to NODE or away from it changes forms, keeping the name typed so far
+function recTypeSwitch(close) {
+  const form = document.querySelector("#modal form"), type = form && form.querySelector('select[name="type"]');
+  if (!type) return;
+  type.addEventListener("change", () => {
+    const node = type.value === "NODE", onNode = !!form.querySelector('[name="addr"]');
+    if (node === onNode) return;
+    const name = form.querySelector('[name="name"]').value;
+    close();
+    run(() => node ? A.recNodeEdit({ name }) : A.recEdit({ type: type.value, name }));
+  });
+}
 function fieldHtml(f, v) {
   const name = `name="${esc(f.k)}"`, hint = f.hint ? `<small>${esc(f.hint)}</small>` : "";
   const pair = o => (Array.isArray(o) ? o : [o, o]);
@@ -1282,16 +1304,18 @@ function fieldHtml(f, v) {
   if (f.type === "expr") return xbHtml(f, v);
   if (f.type === "check") return `<div class="f"><label class="chk"><span class="sw"><input type="checkbox" ${name} ${v ? "checked" : ""}><i></i></span><span>${esc(f.label)}</span></label>${hint}</div>`;
   if (f.type === "multi") return `<div class="f"><span class="fl">${esc(f.label)}</span><div class="chks">${f.options.map(o => { const [val, text] = pair(o); return `<label><input type="checkbox" ${name} value="${esc(val)}" ${(v || []).includes(val) ? "checked" : ""}>${esc(text)}</label>`; }).join("") || '<span class="hint">（无可选项）</span>'}</div>${hint}</div>`;
-  if (f.type === "select") input = `<select ${name}>${f.options.map(o => { const [val, text] = pair(o); return `<option value="${esc(val)}" ${String(v ?? "") === String(val) ? "selected" : ""}>${esc(text || "（默认）")}</option>`; }).join("")}</select>`;
-  // options [value, text, what it does]: what the chosen one does, under the menu (openForm keeps it current)
-  if (f.type === "select" && f.options.some(o => Array.isArray(o) && o[2])) {
-    const cur = f.options.find(o => String(o[0]) === String(v ?? "")) || f.options[0];
-    return `<label class="f"><span>${esc(f.label)}</span>${input}<small data-optdesc="${esc(f.k)}">${esc(cur[2] || "")}</small>${hint}</label>`;
+  if (f.type === "select") {
+    input = `<select ${name}>${f.options.map(o => { const [val, text] = pair(o); return `<option value="${esc(val)}" ${String(v ?? "") === String(val) ? "selected" : ""}>${esc(text || "（默认）")}</option>`; }).join("")}</select>`;
+    // options [value, text, what it does]: what the chosen one does, under the menu (openForm keeps it current)
+    if (f.options.some(o => Array.isArray(o) && o[2])) {
+      const cur = f.options.find(o => String(o[0]) === String(v ?? "")) || f.options[0];
+      return `<label class="f"><span>${esc(f.label)}</span>${input}<small data-optdesc="${esc(f.k)}">${esc(cur[2] || "")}</small>${hint}</label>`;
+    }
   }
   else if (f.type === "textarea") input = `<textarea ${name} class="${f.tall ? "tall" : ""}" spellcheck="false">${esc(v)}</textarea>`;
   else if (f.type === "json") input = `<textarea ${name} spellcheck="false">${esc(JSON.stringify(v ?? (f.defJson ?? {}), null, 2))}</textarea>`;
-  else if (f.type === "list" || f.type === "numlist") input = `<input ${name} value="${esc((v || []).join(", "))}" autocomplete="off">`;
-  else input = `<input ${name} type="${f.type === "number" ? "number" : f.type === "password" ? "password" : "text"}"${f.step ? ` step="${esc(f.step)}"` : ""}${f.min !== undefined ? ` min="${esc(f.min)}"` : ""}${f.max !== undefined ? ` max="${esc(f.max)}"` : ""} value="${esc(v)}" ${f.readonly ? "readonly" : ""} autocomplete="${f.type === "password" ? (f.auto || "current-password") : "off"}">`;
+  else if (f.type === "list" || f.type === "numlist") input = `<input ${name} value="${esc((v || []).join(", "))}" autocomplete="off"${NOFILL}>`;
+  else input = `<input ${name} type="${f.type === "number" ? "number" : f.type === "password" ? "password" : "text"}"${f.step ? ` step="${esc(f.step)}"` : ""}${f.min !== undefined ? ` min="${esc(f.min)}"` : ""}${f.max !== undefined ? ` max="${esc(f.max)}"` : ""} value="${esc(v)}" ${f.readonly ? "readonly" : ""} autocomplete="${f.type === "password" ? (f.auto || "current-password") : "off"}"${f.type === "password" ? "" : NOFILL}>`;
   return `<label class="f"><span>${esc(f.label)}</span>${input}${hint}</label>`;
 }
 function collect(fields, form) {
@@ -1311,6 +1335,7 @@ function collect(fields, form) {
   }
   return o;
 }
+// </form-fields>
 async function wafExForm(i) {
   const list = ((await api("GET", "/zones/" + S.zone)).settings.waf_exceptions || []).slice();
   const cur = i >= 0 ? list[i] : { enabled: true };
@@ -1329,7 +1354,7 @@ async function wafExForm(i) {
 }
 function openForm(title, fields, values, onSave, wide) {
   const m = document.getElementById("modal");
-  m.innerHTML = `<div class="ov"><aside class="drawer${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-label="${esc(title)}"><form novalidate>
+  m.innerHTML = `<div class="ov"><aside class="drawer${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-label="${esc(title)}"><form novalidate autocomplete="off">
     <header><h2>${esc(title)}</h2><button type="button" class="icon" data-close aria-label="关闭">${IC.close}</button></header>
     <div class="dbody">${fields.map(f => fieldHtml(f, values[f.k] ?? f.def)).join("")}</div>
     <footer><p class="ferr" role="alert"></p><button type="button" data-close>取消</button><button class="pri">保存</button></footer></form></aside></div>`;
@@ -1354,6 +1379,7 @@ function openForm(title, fields, values, onSave, wide) {
   });
   const first = form.querySelector("input:not([readonly]):not([type=checkbox]),select,textarea");
   if (first) first.focus();
+  return close;
 }
 
 // ------------------------------------------------------------- building ----
@@ -1429,8 +1455,8 @@ const RULES = {
     empty: "<b>还没有 Access 应用</b>让某个主机名或路径要先登录（经账户的 Access 设置里的身份提供方），按邮箱、邮箱域名或组决定谁能进。",
     cols: ["name", "domain", "paths", "decision", "session_duration", "enabled"],
     fields: [{ k: "name", label: "名称" },
-      { k: "domain", label: "主机名", hint: "这个域名下的一个主机名，如 app.example.com；或 *.sub.example.com 表示它下面的所有名字。精确的主机名优先于通配。" },
-      { k: "paths", label: "路径（留空 = 整个主机）", type: "list", hint: "如 /admin，按整段匹配：/admin 包含 /admin/x，不包含 /administrator。路径先规范化（解码、去掉 . 和 ..、合并 //）再比，区分大小写。同一主机名下路径最长的应用说了算。" },
+      { k: "domain", label: "主机名", hint: "这个域名下的一个主机名，如 app.example.com；或 *.sub.example.com 表示它下面的所有名字。精确的主机名优先于通配。也可以连路径一起写，如 app.example.com/admin/*，路径会并进下面的路径里。" },
+      { k: "paths", label: "路径（留空 = 整个主机）", type: "list", hint: "如 /admin，按整段匹配：/admin 包含 /admin/x，不包含 /administrator；写成 /admin/* 也一样。* 单独占一段时代表任意一段，如 /u/*/settings。路径先规范化（解码、去掉 . 和 ..、合并 //）再比，区分大小写。同一主机名下最具体的应用说了算，一样具体时更严的说了算。" },
       { k: "decision", label: "动作", type: "select", options: [["allow", "登录后按规则放行"], ["bypass", "放行，不要求登录"], ["deny", "拒绝（403）"]], def: "allow",
         hint: "放行适合在受保护的路径里开个口子，如 /admin 下的 /admin/healthz" },
       { k: "inc_everyone", label: "包含：所有登录了的人", type: "check" },
@@ -3303,11 +3329,12 @@ const A = {
   // an origin inside the fleet: a NODE record, the node from a list, an
   // address on that node (its loopback unless another is given)
   recNodeEdit: async d => {
-    const r = byId("records", d.id), o = r.origin || {};
+    const r = d.id ? byId("records", d.id) : { name: d.name || "" }, o = r.origin || {};
     const nodes = await api("GET", "/nodes").catch(() => []), names = (Array.isArray(nodes) ? nodes : []).map(n => n && n.name).filter(Boolean);
     if (!names.length) throw new Error("还没有节点：先到“节点”页登记");
     const preset = ["127.0.0.1", "::1"], addr = o.address || "127.0.0.1";
-    openForm(d.id ? "编辑内部回源" : "添加内部回源", [
+    const close = openForm(d.id ? "编辑内部回源" : "添加内部回源", [
+      ...(d.id ? [] : [{ k: "type", label: "类型", type: "select", options: recTypes(""), def: "NODE" }]),
       { k: "name", label: "名称", hint: "@ 表示根域；可写前缀（app）或完整域名" },
       { k: "content", label: "回源节点", type: "select", options: [...names.map(n => [n.toLowerCase(), n]), ...(r.content && !names.some(n => n.toLowerCase() === r.content) ? [[r.content, r.content + "（已不在节点列表里）"]] : [])],
         hint: "访客的请求不管落到哪个节点，都由这台节点去连下面的地址；落在别的节点时会先签名转给它" },
@@ -3327,21 +3354,22 @@ const A = {
       const body = { type: "NODE", name: v.name, content: v.content, proxied: true, ttl: 1, comment: v.comment, origin };
       return api(d.id ? "PUT" : "POST", `/zones/${S.zone}/dns_records` + (d.id ? "/" + d.id : ""), body);
     });
+    if (!d.id) recTypeSwitch(close);
   },
   recEdit: async d => {
-    const r = byId("records", d.id), o = r.origin || {};
+    const r = d.id ? byId("records", d.id) : { type: d.type, name: d.name }, o = r.origin || {};
     if (r.type === "NODE") return A.recNodeEdit(d);
     // a user sees their own tunnels; the zone's owner's are the ones a record may use
     const tunnels = await api("GET", "/cfd_tunnel").catch(() => []);
-    openForm(d.id ? "编辑记录" : "添加记录", [
-      { k: "type", label: "类型", type: "select", options: ["A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "CAA", "PTR", "HTTPS", "SVCB", "TLSA", "SSHFP", "DS", "NAPTR", "URI"] },
+    const close = openForm(d.id ? "编辑记录" : "添加记录", [
+      { k: "type", label: "类型", type: "select", options: d.id ? recTypes(r.type, true) : recTypes(r.type) },
       { k: "name", label: "名称", hint: "@ 表示根域；可写前缀（www）或完整域名；支持 *.前缀" },
       { k: "content", label: "内容", hint: "A/AAAA 填 IP；已代理时这里是源站地址" },
       { k: "proxied", label: "经 CDN 代理（仅 A / AAAA / CNAME）", type: "check", hint: "域名的所有者不是管理员时，已代理的记录不能指向 127.0.0.1、内网等非公网地址" },
       { k: "ttl", label: "TTL（1 = 自动）", type: "number", def: 1 },
       { k: "priority", label: "优先级（MX / SRV）", type: "number", opt: 1 },
       { k: "comment", label: "备注", opt: 1 },
-      { type: "head", label: "高级回源（仅对已代理的记录生效）", hint: "要回源到 CDN 节点自己的 127.0.0.1 或内网，用“添加内部回源”（仅管理员）" },
+      { type: "head", label: "高级回源（仅对已代理的记录生效）", hint: me.role === "admin" ? "要回源到 CDN 节点自己的 127.0.0.1 或内网，把最上面的类型选成“NODE（内部回源）”" : "回源到 CDN 节点自己的 127.0.0.1 或内网（NODE 类型的记录）只有管理员能添加" },
       ...(o.node ? [{ k: "origin_node", label: "内部回源节点（旧写法，清空后请改用“添加内部回源”）", opt: 1 }] : []),
       { k: "origin_sni", label: "回源 SNI", opt: 1 },
       { k: "origin_host_header", label: "回源 Host", opt: 1 },
@@ -3365,6 +3393,7 @@ const A = {
       }
       return api(d.id ? "PUT" : "POST", `/zones/${S.zone}/dns_records` + (d.id ? "/" + d.id : ""), { ...v, origin });
     });
+    if (!d.id) recTypeSwitch(close);
   },
   recDel: d => del(`/zones/${S.zone}/dns_records/${d.id}`, "这条记录"),
   originCaCreate: async () => {
@@ -4329,9 +4358,44 @@ async function viewAccess() {
   ], k.keys, null, "<b>还没有签名密钥</b>保存设置时自动生成。") +
     '<p class="hint">会话 Cookie 和发给源站的 <code>Cf-Access-Jwt-Assertion</code> 用当前密钥签名（ES256）；公钥在任何代理主机的 <code>/cdn-cgi/access/certs</code>。轮换后旧密钥在宽限期内仍然有效，已登录的人不会被踢出。私钥只在节点之间同步，任何接口都不返回。</p>');
   return { title: "Access 设置", sub: "让 Access 应用要求访客登录：边缘自己跑 OpenID Connect 授权码流程（PKCE），按应用的规则决定谁能进，再把登录者的邮箱和签名过的令牌交给源站。",
-    body: settings + keys };
+    body: settings + await accessAppsCard() + keys };
+}
+// Every zone's Access applications in one list: each is kept in its zone
+// (the zone's 安全 page has the same list), so a new one asks which zone.
+async function accessAppsCard() {
+  const zones = (await api("GET", "/zones?per_page=1000").catch(() => [])).filter(z => z.kind !== "cert");
+  C.accessZones = zones;
+  const lists = await Promise.all(zones.map(z => api("GET", `/zones/${z.id}/access/apps?per_page=1000`).then(l => l.map(a => ({ ...RULES.access.load(a), zone_id: z.id, zone_name: z.name }))).catch(() => [])));
+  const rows = C.accessApps = lists.flat();
+  const R = RULES.access, f = k => R.fields.find(x => x.k === k);
+  const cols = [
+    { label: "名称", fmt: r => esc(r.name) },
+    { label: "主机名", fmt: r => `<span class="mono">${esc(r.domain)}</span>` },
+    { label: "路径", fmt: colFmt("paths", f("paths")) },
+    { label: "动作", fmt: colFmt("decision", f("decision")) },
+    { label: "启用", fmt: colFmt("enabled", f("enabled")) },
+    { label: "域名", fmt: r => `<a href="#/zone/${esc(r.zone_id)}/security">${esc(r.zone_name)}</a>` },
+  ];
+  return card(`Access 应用 <span class="cnt">${rows.length}</span>`, zones.length ? btn("accessAppEdit", "添加", {}, "pri sm") : "",
+    table(cols, rows, r => rowActs("accessAppEdit", "accessAppDel", { id: r.id }), "<b>还没有 Access 应用</b>应用按主机名和路径决定哪些地方要先登录、谁能进；它属于主机名所在的域名，在这里或那个域名的安全页里都能建。") +
+    '<p class="hint">主机名可以连路径写（如 chat.example.com/admin/*）。规则只写允许的邮箱，就只有这些邮箱登录后能进，别的人登录了也是 403。</p>');
 }
 Object.assign(VIEWS, { access: viewAccess });
+Object.assign(A, {
+  accessAppEdit: d => {
+    const R = RULES.access, have = byId("accessApps", d.id), zones = C.accessZones || [];
+    // a new application goes to the zone its host is in (the longest zone name that ends it)
+    const zoneOf = domain => {
+      const host = String(domain || "").trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0].replace(/^\*\./, "").replace(/\.$/, "");
+      const z = zones.filter(z => host === z.name || host.endsWith("." + z.name)).sort((a, b) => b.name.length - a.name.length)[0];
+      if (!z) throw new Error(`${host || "主机名"} 不在这个账户的任何域名下`);
+      return z.id;
+    };
+    openForm((d.id ? "编辑" : "添加") + " · " + R.title, R.fields, have,
+      v => api(d.id ? "PUT" : "POST", `/zones/${d.id ? have.zone_id : zoneOf(v.domain)}/${R.path}` + (d.id ? "/" + d.id : ""), R.save(v)), true);
+  },
+  accessAppDel: d => del(`/zones/${byId("accessApps", d.id).zone_id}/${RULES.access.path}/${d.id}`, "这个 Access 应用"),
+});
 Object.assign(A, {
   accessEdit: () => {
     const s = C.accessSettings || {};
@@ -4884,9 +4948,13 @@ const I18N_EN = {
   "还没有 Access 应用": "No Access applications yet",
   "让某个主机名或路径要先登录（经账户的 Access 设置里的身份提供方），按邮箱、邮箱域名或组决定谁能进。": "Require a sign-in for a host name or path (through the identity provider in the account's Access settings), and decide who gets in by e-mail, e-mail domain or group.",
   "名称": "Name",
-  "这个域名下的一个主机名，如 app.example.com；或 *.sub.example.com 表示它下面的所有名字。精确的主机名优先于通配。": "A host name in this domain, e.g. app.example.com; or *.sub.example.com for every name under it. An exact host name wins over a wildcard.",
+  "这个域名下的一个主机名，如 app.example.com；或 *.sub.example.com 表示它下面的所有名字。精确的主机名优先于通配。也可以连路径一起写，如 app.example.com/admin/*，路径会并进下面的路径里。": "A host name in this domain, e.g. app.example.com; or *.sub.example.com for every name under it. An exact host name wins over a wildcard. A path may be written with it, e.g. app.example.com/admin/*: the path joins the paths below.",
   "路径（留空 = 整个主机）": "Path (empty = the whole host)",
-  "如 /admin，按整段匹配：/admin 包含 /admin/x，不包含 /administrator。路径先规范化（解码、去掉 . 和 ..、合并 //）再比，区分大小写。同一主机名下路径最长的应用说了算。": "E.g. /admin, matched by whole segments: /admin covers /admin/x but not /administrator. Paths are normalized first (decoded, . and .. removed, // merged), then compared case-sensitively. Under one host name the application with the longest path decides.",
+  "如 /admin，按整段匹配：/admin 包含 /admin/x，不包含 /administrator；写成 /admin/* 也一样。* 单独占一段时代表任意一段，如 /u/*/settings。路径先规范化（解码、去掉 . 和 ..、合并 //）再比，区分大小写。同一主机名下最具体的应用说了算，一样具体时更严的说了算。": "E.g. /admin, matched by whole segments: /admin covers /admin/x but not /administrator; /admin/* is the same. A * as a whole segment stands for any one segment, e.g. /u/*/settings. Paths are normalized first (decoded, . and .. removed, // merged), then compared case-sensitively. Under one host name the most specific application decides, and between equally specific ones the stricter.",
+  "应用按主机名和路径决定哪些地方要先登录、谁能进；它属于主机名所在的域名，在这里或那个域名的安全页里都能建。": "Applications decide, by host name and path, where visitors must sign in and who gets in; each belongs to the domain of its host name and can be made here or on that domain's Security page.",
+  "主机名可以连路径写（如 chat.example.com/admin/*）。规则只写允许的邮箱，就只有这些邮箱登录后能进，别的人登录了也是 403。": "A host name may be written with a path (e.g. chat.example.com/admin/*). With only allowed e-mail addresses in the rule, only those addresses get in after signing in; anyone else gets 403 even signed in.",
+  "{} 不在这个账户的任何域名下": "{} is not in any domain of this account",
+  "这个 Access 应用": "this Access application",
   "登录后按规则放行": "Allow after sign-in by the rules",
   "放行，不要求登录": "Allow without sign-in",
   "拒绝（403）": "Deny (403)",
@@ -6412,7 +6480,9 @@ const I18N_EN = {
   "TTL（1 = 自动）": "TTL (1 = auto)",
   "优先级（MX / SRV）": "Priority (MX / SRV)",
   "高级回源（仅对已代理的记录生效）": "Advanced origin (proxied records only)",
-  "要回源到 CDN 节点自己的 127.0.0.1 或内网，用“添加内部回源”（仅管理员）": "To reach 127.0.0.1 or private networks of the CDN nodes themselves, use \"Add internal origin\" (administrators only)",
+  "要回源到 CDN 节点自己的 127.0.0.1 或内网，把最上面的类型选成“NODE（内部回源）”": "To reach 127.0.0.1 or private networks of the CDN nodes themselves, set the type at the top to \"NODE (internal origin)\"",
+  "回源到 CDN 节点自己的 127.0.0.1 或内网（NODE 类型的记录）只有管理员能添加": "Only administrators can add origins at 127.0.0.1 or private networks of the CDN nodes themselves (NODE records)",
+  "NODE（内部回源）": "NODE (internal origin)",
   "内部回源节点（旧写法，清空后请改用“添加内部回源”）": "Internal origin node (old form; clear it and use \"Add internal origin\")",
   "回源 SNI": "Origin SNI",
   "跟随 SSL 模式": "Follow the SSL mode",

@@ -46,7 +46,7 @@ fn usable(url: &str, issuer: &str) -> bool {
 }
 
 /// One GET of JSON from the provider.
-async fn get_json(edge: &Edge, url: &str, bearer: Option<&str>) -> Result<Value, String> {
+async fn get_json(edge: &Arc<Edge>, url: &str, bearer: Option<&str>) -> Result<Value, String> {
     let mut headers = vec![("accept", "application/json".to_string())];
     if let Some(token) = bearer {
         headers.push(("authorization", format!("Bearer {token}")));
@@ -57,12 +57,14 @@ async fn get_json(edge: &Edge, url: &str, bearer: Option<&str>) -> Result<Value,
         }
         Ok((status, _)) => Err(format!("answered {status}")),
         Err(crate::oauth::Trouble::Url(e)) => Err(e),
+        // the issuer is a Worker of this fleet that failed here: what it threw is the story
+        Err(crate::oauth::Trouble::Transport("worker", why)) => Err(format!("its Worker failed on this node ({why})")),
         Err(crate::oauth::Trouble::Transport(class, _)) => Err(format!("could not be reached ({class})")),
     }
 }
 
 /// Read and check a discovery document (no cache).
-pub async fn fetch_discovery(edge: &Edge, issuer: &str) -> Result<Discovery, String> {
+pub async fn fetch_discovery(edge: &Arc<Edge>, issuer: &str) -> Result<Discovery, String> {
     let url = format!("{issuer}/.well-known/openid-configuration");
     let v = get_json(edge, &url, None).await.map_err(|e| format!("discovery: {e}"))?;
     let text = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
@@ -82,7 +84,7 @@ pub async fn fetch_discovery(edge: &Edge, issuer: &str) -> Result<Discovery, Str
 }
 
 /// The issuer's discovery document, cached for an hour.
-pub async fn discovery(edge: &Edge, issuer: &str) -> Result<Arc<Discovery>, String> {
+pub async fn discovery(edge: &Arc<Edge>, issuer: &str) -> Result<Arc<Discovery>, String> {
     if let Some((at, d)) = DISCOVERY.lock().unwrap().get(issuer) {
         if at.elapsed() < DISCOVERY_TTL {
             return Ok(d.clone());
@@ -101,7 +103,7 @@ pub fn cached_discovery(issuer: &str) -> Option<Arc<Discovery>> {
 
 /// The issuer's keys; read again when `kid` is not among them (at most
 /// every [`JWKS_REFRESH_MIN`]).
-async fn jwks(edge: &Edge, uri: &str, kid: Option<&str>) -> Result<Arc<Value>, String> {
+async fn jwks(edge: &Arc<Edge>, uri: &str, kid: Option<&str>) -> Result<Arc<Value>, String> {
     let cached = JWKS.lock().unwrap().get(uri).cloned();
     if let Some((at, set)) = &cached {
         let known = kid.is_none_or(|kid| set["keys"].as_array().is_some_and(|ks| ks.iter().any(|k| k["kid"] == kid)));
@@ -199,14 +201,14 @@ pub fn check_id_token(token: &str, keys: &Value, x: &Expect<'_>) -> Result<Value
 }
 
 /// Check an ID token against the issuer's (cached) keys.
-pub async fn verify_id_token(edge: &Edge, d: &Discovery, token: &str, x: &Expect<'_>) -> Result<Value, String> {
+pub async fn verify_id_token(edge: &Arc<Edge>, d: &Discovery, token: &str, x: &Expect<'_>) -> Result<Value, String> {
     let kid = token.split('.').next().and_then(unb64).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|h| h["kid"].as_str().map(str::to_string));
     let keys = jwks(edge, &d.jwks_uri, kid.as_deref()).await?;
     check_id_token(token, &keys, x).map_err(str::to_string)
 }
 
 /// The claims `/userinfo` answers for an access token.
-pub async fn userinfo(edge: &Edge, d: &Discovery, access_token: &str) -> Result<Value, String> {
+pub async fn userinfo(edge: &Arc<Edge>, d: &Discovery, access_token: &str) -> Result<Value, String> {
     let url = d.userinfo_endpoint.as_deref().ok_or("the issuer has no userinfo endpoint")?;
     let v = get_json(edge, url, Some(access_token)).await.map_err(|e| format!("userinfo: {e}"))?;
     if v["sub"].as_str().is_none_or(str::is_empty) {
