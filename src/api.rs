@@ -169,6 +169,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         )
         .route("/releases/{sha256}/binary", get(release_binary))
         .route("/warp/purge_cache", post(purge_warp_cache))
+        .route("/warp/purge_cache/{purge_id}", get(warp_purge_status))
         .route("/nodes", get(list_nodes).post(create_node))
         .route("/nodes/{node_id}", get(get_node).put(update_node).patch(update_node).delete(delete_node))
         .route("/steering", get(list_steering).post(create_steering))
@@ -203,6 +204,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/settings/{name}", get(get_setting).patch(patch_setting))
         .route("/zones/{zone_id}/cache/cache_reserve", get(get_cache_reserve).patch(patch_cache_reserve))
         .route("/zones/{zone_id}/purge_cache", post(purge_cache))
+        .route("/zones/{zone_id}/purge_cache/{purge_id}", get(purge_status))
         .route("/zones/{zone_id}/security/events", get(security_events))
         .route("/zones/{zone_id}/firewall/waf/score", post(waf_score))
         .route("/zones/{zone_id}/ssl/certificate_packs", get(list_packs).post(create_pack))
@@ -3641,13 +3643,62 @@ async fn purge(st: &ApiState, scope: &str, mut b: PurgeBody) -> ApiResult {
     if !b.purge_everything && b.files.is_empty() && b.prefixes.is_empty() && b.tags.is_empty() {
         return Err(bad("specify purge_everything, files, prefixes, hosts or tags"));
     }
-    st.store.add_purge_async(scope, b.purge_everything, b.files.clone(), b.prefixes.clone(), b.tags.clone()).await?;
-    let purged = if b.purge_everything {
-        st.cache.purge_zone(scope)
-    } else {
-        st.cache.purge_urls(scope, &b.files, false) + st.cache.purge_urls(scope, &b.prefixes, true) + st.cache.purge_tags(scope, &b.tags)
-    };
-    ok(json!({ "id": scope, "purged": purged }))
+    let purge_id = st.store.add_purge_async(scope, b.purge_everything, b.files.clone(), b.prefixes.clone(), b.tags.clone()).await?;
+    let purged = crate::edge::cache::apply_purge(&st.cache, &purge_id, scope, b.purge_everything, &b.files, &b.prefixes, &b.tags);
+    ok(json!({ "id": scope, "purge_id": purge_id, "purged": purged }))
+}
+
+async fn purge_status(State(st): St, Path((zone_id, purge_id)): Path<(String, String)>) -> ApiResult {
+    st.store.get_zone(&zone_id)?;
+    purge_progress(&st, &zone_id, &purge_id)
+}
+
+async fn warp_purge_status(State(st): St, Path(purge_id): Path<String>) -> ApiResult {
+    purge_progress(&st, crate::edge::warp::CACHE_SCOPE, &purge_id)
+}
+
+/// Where a purge of `scope` stands on every node: what it took on the
+/// nodes that applied it (as they told in their status), and which are
+/// still to (or out of touch, and apply it when they are back).
+fn purge_progress(st: &ApiState, scope: &str, purge_id: &str) -> ApiResult {
+    let snap = st.store.snapshot();
+    if !snap.purges.iter().any(|p| p.id == purge_id && p.zone_id == scope) {
+        return Err(StoreError::NotFound.into());
+    }
+    let (me, version) = (st.node(), st.store.version());
+    let mut names: Vec<String> = st.store.list_nodes().into_iter().map(|n| n.name).collect();
+    for known in std::iter::once(me.clone()).chain(st.fleet.all(&version).as_object().into_iter().flat_map(|peers| peers.keys().cloned())) {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&known)) {
+            names.push(known);
+        }
+    }
+    let (mut objects, mut applied, mut waiting) = (0usize, 0usize, 0usize);
+    let nodes: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            let own = name.eq_ignore_ascii_case(&me);
+            let peer = if own { None } else { st.fleet.status(name, &version) };
+            let online = own || peer.as_ref().is_some_and(|p| p["online"] == true);
+            let took = if own {
+                st.cache.purged(purge_id)
+            } else {
+                peer.as_ref()
+                    .and_then(|p| p["status"]["purges"].as_array().cloned())
+                    .and_then(|done| done.iter().find(|d| d["id"] == purge_id).and_then(|d| d["objects"].as_u64()))
+                    .map(|n| n as usize)
+            };
+            match took {
+                Some(n) => {
+                    objects += n;
+                    applied += 1;
+                }
+                None if online => waiting += 1,
+                None => {}
+            }
+            json!({ "node": name, "self": own, "online": online, "purged": took })
+        })
+        .collect();
+    ok(json!({ "id": purge_id, "objects": objects, "applied": applied, "waiting": waiting, "nodes": nodes }))
 }
 
 /// Score a request with the zone's managed ruleset (crate::edge::wafscore):
@@ -6163,6 +6214,56 @@ pub(crate) mod tests {
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
         (status, bytes)
+    }
+
+    #[tokio::test]
+    async fn a_purge_says_what_it_took_on_every_node_as_they_tell_it() {
+        use crate::edge::cache::Entry;
+        let dir = std::env::temp_dir().join(format!("fucf-api-purge-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let zone = st.store.create_zone("example.com").unwrap();
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let entry = |url: &str| Entry {
+            status: StatusCode::OK,
+            headers: axum::http::HeaderMap::new(),
+            body: Bytes::from_static(b"x"),
+            stored: std::time::Instant::now(),
+            ttl: std::time::Duration::from_secs(600),
+            zone_id: zone.id.clone(),
+            url: url.into(),
+            piece: None,
+        };
+        st.cache.put("https|example.com/a.css|ae=".into(), entry("example.com/a.css"));
+        st.cache.put("https|example.com/b.css|ae=".into(), entry("example.com/b.css"));
+        // two other nodes: eu has applied it (as its status tells), us not yet
+        let version = st.store.version();
+        for node in ["eu", "us"] {
+            st.fleet.seen(node, &version, "b");
+        }
+        let base = format!("/client/v4/zones/{}/purge_cache", zone.id);
+        let (sc, b) = call(&mut app, "POST", &base, json!({ "purge_everything": true }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r = json_of(&b)["result"].clone();
+        let id = r["purge_id"].as_str().unwrap().to_string();
+        assert_eq!(r["purged"], json!(2));
+        assert_eq!(st.cache.purged(&id), Some(2), "noted here, so the node does not apply it twice");
+        st.fleet.set_status("eu", json!({ "purges": [{ "id": id, "objects": 5, "at": 1 }] }));
+        st.fleet.set_status("us", json!({ "purges": [{ "id": "another", "objects": 9, "at": 1 }] }));
+
+        let (sc, b) = call(&mut app, "GET", &format!("{base}/{id}"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let p = json_of(&b)["result"].clone();
+        assert_eq!((p["objects"].clone(), p["applied"].clone(), p["waiting"].clone()), (json!(7), json!(2), json!(1)), "{p}");
+        let us = p["nodes"].as_array().unwrap().iter().find(|n| n["node"] == "us").unwrap().clone();
+        assert_eq!((us["online"].clone(), us["purged"].clone()), (json!(true), Value::Null));
+        // a purge of another zone, or none at all, is not found here
+        let other = st.store.create_zone("example.net").unwrap();
+        let (sc, _) = call(&mut app, "GET", &format!("/client/v4/zones/{}/purge_cache/{id}", other.id), vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        let (sc, _) = call(&mut app, "GET", &format!("{base}/nothing"), vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

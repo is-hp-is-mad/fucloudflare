@@ -1918,16 +1918,11 @@ async fn apply_purges(store: Arc<store::Store>, cache: Arc<edge::cache::Cache>) 
     let mut seen: std::collections::HashSet<String> = store.snapshot().purges.iter().map(|p| p.id.clone()).collect();
     while changes.changed().await.is_ok() {
         for op in &store.snapshot().purges {
-            if !seen.insert(op.id.clone()) {
+            // (the node the API asked has applied it already)
+            if !seen.insert(op.id.clone()) || cache.purged(&op.id).is_some() {
                 continue;
             }
-            if op.everything {
-                cache.purge_zone(&op.zone_id);
-            } else {
-                cache.purge_urls(&op.zone_id, &op.files, false);
-                cache.purge_urls(&op.zone_id, &op.prefixes, true);
-                cache.purge_tags(&op.zone_id, &op.tags);
-            }
+            edge::cache::apply_purge(&cache, &op.id, &op.zone_id, op.everything, &op.files, &op.prefixes, &op.tags);
         }
     }
 }
