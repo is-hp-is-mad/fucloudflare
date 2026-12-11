@@ -289,8 +289,9 @@ pub struct Tunnels {
     /// Per tunnel: what became of the connect attempts its client made here
     /// (the last and the last failed one), and when the last was.
     attempts: Mutex<HashMap<String, (Instant, NodeAttempts)>>,
-    /// Per node: when this node last warned that its presence did not reach it.
-    presence_warned: Mutex<HashMap<String, Instant>>,
+    /// Per node whose presence does not reach it: since when, and when this
+    /// node last warned of it (see [`PresenceFailing`]).
+    presence_warned: Mutex<HashMap<String, PresenceFailing>>,
     /// Full nodes that did not take a tier fetch (crate::edge::tierfetch),
     /// and until when requests that need one are handed to them whole.
     pub(super) tier_declined: Mutex<HashMap<String, Instant>>,
@@ -1375,20 +1376,23 @@ impl Edge {
     }
 
     /// Say, at most every 10 minutes per node, that presence does not reach
-    /// it: the panel's node then shows this node's tunnels as offline.
+    /// it: the panel's node then shows this node's tunnels as offline. Only
+    /// once it has failed for [`PRESENCE_WARN_AFTER`]: a node swapping its
+    /// binary in a roll-out refuses a few seconds of handshakes, and that
+    /// is no news.
     fn presence_outcome(&self, node: &str, addr: SocketAddr, failed: Option<String>) {
-        let mut warned = self.tunnels.presence_warned.lock().unwrap();
-        match failed {
-            None => {
-                if warned.remove(node).is_some() {
-                    tracing::info!(node, %addr, "tunnel presence reaches the node again");
-                }
-            }
-            Some(why) => {
-                if warned.get(node).is_none_or(|at| at.elapsed() >= Duration::from_secs(600)) {
-                    warned.insert(node.to_string(), Instant::now());
-                    tracing::warn!(node, %addr, "tunnel presence to the node failed ({why}): it does not know this node's tunnel connections; is fucf there reachable at that address (--fleet-https-port)?");
-                } else {
+        let mut failing = self.tunnels.presence_warned.lock().unwrap();
+        match presence_step(&mut failing, node, failed.is_some(), Instant::now()) {
+            PresenceSay::Back => tracing::info!(node, %addr, "tunnel presence reaches the node again"),
+            PresenceSay::Warn(for_) => tracing::warn!(
+                node,
+                %addr,
+                "tunnel presence to the node failed for {}s ({}): it does not know this node's tunnel connections; is fucf there reachable at that address (--fleet-https-port)?",
+                for_.as_secs(),
+                failed.as_deref().unwrap_or_default()
+            ),
+            PresenceSay::Quiet => {
+                if let Some(why) = failed {
                     tracing::debug!(node, %addr, "tunnel presence failed: {why}");
                 }
             }
@@ -1744,6 +1748,53 @@ pub fn strip_protocol_headers(headers: &mut HeaderMap) {
     headers.remove(super::tierfetch::EDGE_TIER2_HEADER);
 }
 
+/// How long presence to a node fails before this node warns of it.
+const PRESENCE_WARN_AFTER: Duration = Duration::from_secs(60);
+/// A pause in failures this long starts the count again (presence is not
+/// sent while this node holds no tunnels, so failures can be far apart).
+const PRESENCE_FAIL_GAP: Duration = Duration::from_secs(30);
+/// How often, at most, the warning repeats for one node.
+const PRESENCE_WARN_EVERY: Duration = Duration::from_secs(600);
+
+/// Presence to one node failing: since when, the last failure, the last warning.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PresenceFailing {
+    since: Instant,
+    last: Instant,
+    warned: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PresenceSay {
+    Quiet,
+    Warn(Duration),
+    Back,
+}
+
+/// One outcome of presence to `node`, and what to log of it.
+fn presence_step(failing: &mut HashMap<String, PresenceFailing>, node: &str, failed: bool, now: Instant) -> PresenceSay {
+    if !failed {
+        return match failing.remove(node) {
+            Some(f) if f.warned.is_some() => PresenceSay::Back,
+            _ => PresenceSay::Quiet,
+        };
+    }
+    let f = failing.entry(node.to_string()).or_insert(PresenceFailing { since: now, last: now, warned: None });
+    if now.saturating_duration_since(f.last) >= PRESENCE_FAIL_GAP {
+        // failures far apart: a new spell, unless it was warned of
+        if f.warned.is_none() {
+            f.since = now;
+        }
+    }
+    f.last = now;
+    let for_ = now.saturating_duration_since(f.since);
+    if for_ >= PRESENCE_WARN_AFTER && f.warned.is_none_or(|at| now.saturating_duration_since(at) >= PRESENCE_WARN_EVERY) {
+        f.warned = Some(now);
+        return PresenceSay::Warn(for_);
+    }
+    PresenceSay::Quiet
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1866,5 +1917,38 @@ mod tests {
         h.insert("x-other", HeaderValue::from_static("y"));
         strip_protocol_headers(&mut h);
         assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn presence_warns_only_once_it_has_failed_for_a_minute() {
+        let mut failing = HashMap::new();
+        let t0 = Instant::now();
+        let s = |secs: u64| t0 + Duration::from_secs(secs);
+        // a roll-out: a few seconds refused, then back; nothing said
+        assert_eq!(presence_step(&mut failing, "us3", true, s(0)), PresenceSay::Quiet);
+        assert_eq!(presence_step(&mut failing, "us3", true, s(5)), PresenceSay::Quiet);
+        assert_eq!(presence_step(&mut failing, "us3", false, s(10)), PresenceSay::Quiet);
+        assert!(failing.is_empty());
+        // down for good: warned once past a minute, not again for 10 minutes
+        for at in (0..60).step_by(5) {
+            assert_eq!(presence_step(&mut failing, "us2", true, s(100 + at)), PresenceSay::Quiet);
+        }
+        assert_eq!(presence_step(&mut failing, "us2", true, s(160)), PresenceSay::Warn(Duration::from_secs(60)));
+        assert_eq!(presence_step(&mut failing, "us2", true, s(165)), PresenceSay::Quiet);
+        assert_eq!(presence_step(&mut failing, "us2", true, s(760)), PresenceSay::Warn(Duration::from_secs(660)));
+        // and said when it reaches it again
+        assert_eq!(presence_step(&mut failing, "us2", false, s(770)), PresenceSay::Back);
+        assert_eq!(presence_step(&mut failing, "us2", false, s(775)), PresenceSay::Quiet);
+    }
+
+    #[test]
+    fn presence_failures_far_apart_do_not_add_up_to_a_warning() {
+        let mut failing = HashMap::new();
+        let t0 = Instant::now();
+        let s = |secs: u64| t0 + Duration::from_secs(secs);
+        // one refused send now and then (no sends in between): never a minute in a row
+        for at in [0, 40, 80, 120, 200] {
+            assert_eq!(presence_step(&mut failing, "jp2", true, s(at)), PresenceSay::Quiet);
+        }
     }
 }
