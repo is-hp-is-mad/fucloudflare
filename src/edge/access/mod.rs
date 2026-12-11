@@ -315,7 +315,7 @@ pub enum Gate {
 }
 
 /// Decide a request for a host of `zone` (see the module notes).
-pub async fn gate(edge: &Edge, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate {
+pub async fn gate(edge: &Arc<Edge>, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate {
     if zone.access.is_empty() {
         return Gate::Open;
     }
@@ -493,7 +493,7 @@ fn signing_into<'a>(snap: &'a Snapshot, id: &str, host: &str) -> Option<&'a Acce
 }
 
 /// `login?request=`: off to the identity provider.
-async fn login(edge: &Edge, host: &str, query: &str) -> Response<Body> {
+async fn login(edge: &Arc<Edge>, host: &str, query: &str) -> Response<Body> {
     let snap = edge.store.snapshot();
     let settings = match on_team_host(&snap, host) {
         Ok(s) => s,
@@ -548,7 +548,7 @@ fn tag(s: &str) -> String {
 }
 
 /// `callback?code=&state=`: the provider sent the visitor back.
-async fn callback(edge: &Edge, host: &str, query: &str, headers: &HeaderMap) -> Response<Body> {
+async fn callback(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap) -> Response<Body> {
     let snap = edge.store.snapshot();
     let settings = match on_team_host(&snap, host) {
         Ok(s) => s,
@@ -623,7 +623,7 @@ async fn callback(edge: &Edge, host: &str, query: &str, headers: &HeaderMap) -> 
 /// The claims of whoever signed in: the ID token's, checked against the
 /// issuer's keys, or (without one) what `/userinfo` says for the access
 /// token; `/userinfo` fills in an e-mail address the ID token left out.
-async fn who_signed_in(edge: &Edge, disc: &oidc::Discovery, s: &keys::Effective, nonce: &str, tokens: &Value, now: u64) -> Result<Value, String> {
+async fn who_signed_in(edge: &Arc<Edge>, disc: &oidc::Discovery, s: &keys::Effective, nonce: &str, tokens: &Value, now: u64) -> Result<Value, String> {
     let access_token = tokens["access_token"].as_str().filter(|t| !t.is_empty());
     let mut claims = match tokens["id_token"].as_str() {
         Some(id_token) => {
@@ -678,7 +678,7 @@ fn cookie_groups(all: &[String], apps: &[&AccessApp]) -> Vec<String> {
 }
 
 /// `authorized?grant=`: the session cookie on the application's host.
-async fn authorized(edge: &Edge, host: &str, query: &str, headers: &HeaderMap) -> Response<Body> {
+async fn authorized(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap) -> Response<Body> {
     let Some(ring) = keyring(edge).await else { return page(503, "Sign-in unavailable · 无法登录", TRY_LATER) };
     let snap = edge.store.snapshot();
     let now = unix_now();

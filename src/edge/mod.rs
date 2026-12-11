@@ -2564,6 +2564,67 @@ impl Edge {
         Ok((parts.status.as_u16(), header_pairs(&parts.headers), data))
     }
 
+    /// A request the node makes for itself (an OpenID Connect provider's
+    /// discovery, keys, token and user info, see crate::oauth::send) to a
+    /// host that is a Worker of this fleet, such as the built-in auth
+    /// service: run here, as a Worker's `fetch()` to it runs
+    /// ([`Edge::subrequest_from`]). Sent over the network instead, the
+    /// request came back in through a node's front door as a visitor with no
+    /// browser, from a data-centre address, and the zone's security level,
+    /// bot fight mode or firewall rules could challenge or refuse it (the
+    /// "discovery: answered 403" of the Access settings' test). `None`: not
+    /// such a host (another port, no Worker, a paused zone), or its Worker
+    /// runs on the fleet's full nodes only and this is not one; the caller
+    /// goes over the network then.
+    pub async fn fleet_worker_answer(
+        self: &Arc<Self>,
+        method: &Method,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &Bytes,
+    ) -> Option<Result<(StatusCode, Bytes), String>> {
+        let uri: hyper::Uri = url.parse().ok()?;
+        let https = match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") => false,
+            _ => return None,
+        };
+        if uri.port_u16().is_some_and(|p| p != if https { 443 } else { 80 }) {
+            return None;
+        }
+        let host = uri.host()?.trim_end_matches('.').to_ascii_lowercase();
+        let snap = self.store.snapshot();
+        let zone = snap.edge_zone(&host)?;
+        let mut pairs: Vec<(String, String)> = headers.iter().map(|(n, v)| (n.to_ascii_lowercase(), v.clone())).collect();
+        pairs.push(("host".into(), host.clone()));
+        if !body.is_empty() {
+            pairs.push(("content-length".into(), body.len().to_string()));
+        }
+        let info = ReqInfo {
+            // the node itself: no visitor's address to hand on
+            ip: Some(IpAddr::from([127, 0, 0, 1])),
+            ssl: https,
+            method: method.as_str().to_string(),
+            host: host.clone(),
+            path: uri.path().to_string(),
+            query: uri.query().unwrap_or("").to_string(),
+            headers: pairs,
+            ..Default::default()
+        };
+        let script = Self::worker_of_subrequest(&snap, zone, &info, &Caller { script: "", depth: 0 })?;
+        if self.secrets_elsewhere() && crate::withheld::worker_needs_full_node(&script) {
+            return None;
+        }
+        let ran = crate::workers::run(self.clone(), snap.clone(), script, info, body.clone()).await;
+        Some(match ran {
+            Ok(resp) => {
+                let (parts, body) = resp.into_parts();
+                collect_limited(body, WORKER_BODY_LIMIT).await.map(|b| (parts.status, b)).map_err(|e| format!("reading the Worker's answer: {e}"))
+            }
+            Err(e) => Err(format!("{} {}: {}", e.status, e.title, e.detail)),
+        })
+    }
+
     /// The Worker a subrequest to a host of `zone` runs, see
     /// [`Edge::subrequest_from`]; `None`: the request goes to the origin.
     fn worker_of_subrequest(snap: &Snapshot, zone: &ZoneSnap, info: &ReqInfo, caller: &Caller<'_>) -> Option<Arc<crate::items::WorkerScript>> {

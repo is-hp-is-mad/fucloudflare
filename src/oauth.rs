@@ -13,6 +13,7 @@ use crate::edge::Edge;
 use axum::body::Bytes;
 use axum::http::{Method, StatusCode};
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long to wait before asking the issuer again when it does not know the
@@ -117,9 +118,18 @@ pub enum Trouble {
 /// discovery answers are a few KiB.
 pub const MAX_ANSWER: usize = 1 << 20;
 
-/// One request to the issuer, through this node's own upstream client.
-pub async fn send(edge: &Edge, url: &str, method: Method, headers: Vec<(&str, String)>, body: Bytes) -> Result<(StatusCode, Bytes), Trouble> {
+/// One request to the issuer: run on this node when the issuer is a Worker
+/// of this fleet, such as the built-in auth service (see
+/// [`Edge::fleet_worker_answer`]), else through this node's own upstream
+/// client.
+pub async fn send(edge: &Arc<Edge>, url: &str, method: Method, headers: Vec<(&str, String)>, body: Bytes) -> Result<(StatusCode, Bytes), Trouble> {
     use http_body_util::BodyExt;
+    if let Some(answer) = edge.fleet_worker_answer(&method, url, &headers, &body).await {
+        return answer.map_err(|e| {
+            tracing::warn!("the issuer's Worker on this node: {e}");
+            Trouble::Transport("worker", e)
+        });
+    }
     let uri: hyper::Uri = url.parse().map_err(|e| Trouble::Url(format!("invalid URL: {e}")))?;
     let path_q = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let target = Target::from_url(url).map_err(Trouble::Url)?;
@@ -174,13 +184,13 @@ pub fn token_form(x: &Exchange<'_>) -> String {
 /// Trade the authorization code for the issuer's tokens. On failure, the
 /// short code for the panel (see the module comment); the details are
 /// logged here.
-pub async fn exchange(edge: &Edge, x: &Exchange<'_>, retries_ms: &[u64]) -> Result<Value, String> {
+pub async fn exchange(edge: &Arc<Edge>, x: &Exchange<'_>, retries_ms: &[u64]) -> Result<Value, String> {
     exchange_at(edge, &endpoint(x.issuer, "token"), x, retries_ms).await
 }
 
 /// [`exchange`] at a token endpoint named by the issuer's discovery
 /// document (Access, crate::edge::access) instead of `{issuer}/token`.
-pub async fn exchange_at(edge: &Edge, url: &str, x: &Exchange<'_>, retries_ms: &[u64]) -> Result<Value, String> {
+pub async fn exchange_at(edge: &Arc<Edge>, url: &str, x: &Exchange<'_>, retries_ms: &[u64]) -> Result<Value, String> {
     let url = url.to_string();
     let host = Target::from_url(&url).map(|t| t.host).unwrap_or_default();
     let form = token_form(x);
@@ -223,7 +233,7 @@ pub async fn exchange_at(edge: &Edge, url: &str, x: &Exchange<'_>, retries_ms: &
 
 /// The e-mail address `/userinfo` names for this access token, if it
 /// answers. A failure is logged, not fatal: the ID token may name it too.
-pub async fn userinfo_email(edge: &Edge, issuer: &str, access_token: &str, trust: bool) -> Option<String> {
+pub async fn userinfo_email(edge: &Arc<Edge>, issuer: &str, access_token: &str, trust: bool) -> Option<String> {
     let url = endpoint(issuer, "userinfo");
     let headers = vec![("authorization", format!("Bearer {access_token}")), ("accept", "application/json".to_string())];
     match send(edge, &url, Method::GET, headers, Bytes::new()).await {

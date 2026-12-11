@@ -1429,8 +1429,8 @@ const RULES = {
     empty: "<b>还没有 Access 应用</b>让某个主机名或路径要先登录（经账户的 Access 设置里的身份提供方），按邮箱、邮箱域名或组决定谁能进。",
     cols: ["name", "domain", "paths", "decision", "session_duration", "enabled"],
     fields: [{ k: "name", label: "名称" },
-      { k: "domain", label: "主机名", hint: "这个域名下的一个主机名，如 app.example.com；或 *.sub.example.com 表示它下面的所有名字。精确的主机名优先于通配。" },
-      { k: "paths", label: "路径（留空 = 整个主机）", type: "list", hint: "如 /admin，按整段匹配：/admin 包含 /admin/x，不包含 /administrator。路径先规范化（解码、去掉 . 和 ..、合并 //）再比，区分大小写。同一主机名下路径最长的应用说了算。" },
+      { k: "domain", label: "主机名", hint: "这个域名下的一个主机名，如 app.example.com；或 *.sub.example.com 表示它下面的所有名字。精确的主机名优先于通配。也可以连路径一起写，如 app.example.com/admin/*，路径会并进下面的路径里。" },
+      { k: "paths", label: "路径（留空 = 整个主机）", type: "list", hint: "如 /admin，按整段匹配：/admin 包含 /admin/x，不包含 /administrator；写成 /admin/* 也一样。* 单独占一段时代表任意一段，如 /u/*/settings。路径先规范化（解码、去掉 . 和 ..、合并 //）再比，区分大小写。同一主机名下最具体的应用说了算，一样具体时更严的说了算。" },
       { k: "decision", label: "动作", type: "select", options: [["allow", "登录后按规则放行"], ["bypass", "放行，不要求登录"], ["deny", "拒绝（403）"]], def: "allow",
         hint: "放行适合在受保护的路径里开个口子，如 /admin 下的 /admin/healthz" },
       { k: "inc_everyone", label: "包含：所有登录了的人", type: "check" },
@@ -4329,9 +4329,44 @@ async function viewAccess() {
   ], k.keys, null, "<b>还没有签名密钥</b>保存设置时自动生成。") +
     '<p class="hint">会话 Cookie 和发给源站的 <code>Cf-Access-Jwt-Assertion</code> 用当前密钥签名（ES256）；公钥在任何代理主机的 <code>/cdn-cgi/access/certs</code>。轮换后旧密钥在宽限期内仍然有效，已登录的人不会被踢出。私钥只在节点之间同步，任何接口都不返回。</p>');
   return { title: "Access 设置", sub: "让 Access 应用要求访客登录：边缘自己跑 OpenID Connect 授权码流程（PKCE），按应用的规则决定谁能进，再把登录者的邮箱和签名过的令牌交给源站。",
-    body: settings + keys };
+    body: settings + await accessAppsCard() + keys };
+}
+// Every zone's Access applications in one list: each is kept in its zone
+// (the zone's 安全 page has the same list), so a new one asks which zone.
+async function accessAppsCard() {
+  const zones = (await api("GET", "/zones?per_page=1000").catch(() => [])).filter(z => z.kind !== "cert");
+  C.accessZones = zones;
+  const lists = await Promise.all(zones.map(z => api("GET", `/zones/${z.id}/access/apps?per_page=1000`).then(l => l.map(a => ({ ...RULES.access.load(a), zone_id: z.id, zone_name: z.name }))).catch(() => [])));
+  const rows = C.accessApps = lists.flat();
+  const R = RULES.access, f = k => R.fields.find(x => x.k === k);
+  const cols = [
+    { label: "名称", fmt: r => esc(r.name) },
+    { label: "主机名", fmt: r => `<span class="mono">${esc(r.domain)}</span>` },
+    { label: "路径", fmt: colFmt("paths", f("paths")) },
+    { label: "动作", fmt: colFmt("decision", f("decision")) },
+    { label: "启用", fmt: colFmt("enabled", f("enabled")) },
+    { label: "域名", fmt: r => `<a href="#/zone/${esc(r.zone_id)}/security">${esc(r.zone_name)}</a>` },
+  ];
+  return card(`Access 应用 <span class="cnt">${rows.length}</span>`, zones.length ? btn("accessAppEdit", "添加", {}, "pri sm") : "",
+    table(cols, rows, r => rowActs("accessAppEdit", "accessAppDel", { id: r.id }), "<b>还没有 Access 应用</b>应用按主机名和路径决定哪些地方要先登录、谁能进；它属于主机名所在的域名，在这里或那个域名的安全页里都能建。") +
+    '<p class="hint">主机名可以连路径写（如 chat.example.com/admin/*）。规则只写允许的邮箱，就只有这些邮箱登录后能进，别的人登录了也是 403。</p>');
 }
 Object.assign(VIEWS, { access: viewAccess });
+Object.assign(A, {
+  accessAppEdit: d => {
+    const R = RULES.access, have = byId("accessApps", d.id), zones = C.accessZones || [];
+    // a new application goes to the zone its host is in (the longest zone name that ends it)
+    const zoneOf = domain => {
+      const host = String(domain || "").trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0].replace(/^\*\./, "").replace(/\.$/, "");
+      const z = zones.filter(z => host === z.name || host.endsWith("." + z.name)).sort((a, b) => b.name.length - a.name.length)[0];
+      if (!z) throw new Error(`${host || "主机名"} 不在这个账户的任何域名下`);
+      return z.id;
+    };
+    openForm((d.id ? "编辑" : "添加") + " · " + R.title, R.fields, have,
+      v => api(d.id ? "PUT" : "POST", `/zones/${d.id ? have.zone_id : zoneOf(v.domain)}/${R.path}` + (d.id ? "/" + d.id : ""), R.save(v)), true);
+  },
+  accessAppDel: d => del(`/zones/${byId("accessApps", d.id).zone_id}/${RULES.access.path}/${d.id}`, "这个 Access 应用"),
+});
 Object.assign(A, {
   accessEdit: () => {
     const s = C.accessSettings || {};
@@ -4884,9 +4919,13 @@ const I18N_EN = {
   "还没有 Access 应用": "No Access applications yet",
   "让某个主机名或路径要先登录（经账户的 Access 设置里的身份提供方），按邮箱、邮箱域名或组决定谁能进。": "Require a sign-in for a host name or path (through the identity provider in the account's Access settings), and decide who gets in by e-mail, e-mail domain or group.",
   "名称": "Name",
-  "这个域名下的一个主机名，如 app.example.com；或 *.sub.example.com 表示它下面的所有名字。精确的主机名优先于通配。": "A host name in this domain, e.g. app.example.com; or *.sub.example.com for every name under it. An exact host name wins over a wildcard.",
+  "这个域名下的一个主机名，如 app.example.com；或 *.sub.example.com 表示它下面的所有名字。精确的主机名优先于通配。也可以连路径一起写，如 app.example.com/admin/*，路径会并进下面的路径里。": "A host name in this domain, e.g. app.example.com; or *.sub.example.com for every name under it. An exact host name wins over a wildcard. A path may be written with it, e.g. app.example.com/admin/*: the path joins the paths below.",
   "路径（留空 = 整个主机）": "Path (empty = the whole host)",
-  "如 /admin，按整段匹配：/admin 包含 /admin/x，不包含 /administrator。路径先规范化（解码、去掉 . 和 ..、合并 //）再比，区分大小写。同一主机名下路径最长的应用说了算。": "E.g. /admin, matched by whole segments: /admin covers /admin/x but not /administrator. Paths are normalized first (decoded, . and .. removed, // merged), then compared case-sensitively. Under one host name the application with the longest path decides.",
+  "如 /admin，按整段匹配：/admin 包含 /admin/x，不包含 /administrator；写成 /admin/* 也一样。* 单独占一段时代表任意一段，如 /u/*/settings。路径先规范化（解码、去掉 . 和 ..、合并 //）再比，区分大小写。同一主机名下最具体的应用说了算，一样具体时更严的说了算。": "E.g. /admin, matched by whole segments: /admin covers /admin/x but not /administrator; /admin/* is the same. A * as a whole segment stands for any one segment, e.g. /u/*/settings. Paths are normalized first (decoded, . and .. removed, // merged), then compared case-sensitively. Under one host name the most specific application decides, and between equally specific ones the stricter.",
+  "应用按主机名和路径决定哪些地方要先登录、谁能进；它属于主机名所在的域名，在这里或那个域名的安全页里都能建。": "Applications decide, by host name and path, where visitors must sign in and who gets in; each belongs to the domain of its host name and can be made here or on that domain's Security page.",
+  "主机名可以连路径写（如 chat.example.com/admin/*）。规则只写允许的邮箱，就只有这些邮箱登录后能进，别的人登录了也是 403。": "A host name may be written with a path (e.g. chat.example.com/admin/*). With only allowed e-mail addresses in the rule, only those addresses get in after signing in; anyone else gets 403 even signed in.",
+  "{} 不在这个账户的任何域名下": "{} is not in any domain of this account",
+  "这个 Access 应用": "this Access application",
   "登录后按规则放行": "Allow after sign-in by the rules",
   "放行，不要求登录": "Allow without sign-in",
   "拒绝（403）": "Deny (403)",

@@ -268,7 +268,8 @@ impl AccessApp {
         self.paths
             .iter()
             .filter(|p| if fold { covers(&p.to_lowercase(), path) } else { covers(p, path) })
-            .map(|p| p.len() + 1)
+            // a `*` names nothing: `/u/ann` is more specific than `/u/*`
+            .map(|p| p.len() - p.matches('*').count() + 1)
             .max()
     }
 
@@ -279,9 +280,22 @@ impl AccessApp {
     }
 }
 
-/// Does `prefix` (as stored) cover `path` (normalized)?
+/// Does `prefix` (as stored) cover `path` (normalized)? A segment of the
+/// prefix that is `*` stands for any one segment (`/u/*/settings` covers
+/// `/u/ann/settings` and what is below it, not `/u/settings`).
 pub fn covers(prefix: &str, path: &str) -> bool {
-    prefix == "/" || path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    if prefix == "/" {
+        return true;
+    }
+    if !prefix.split('/').any(|seg| seg == "*") {
+        return path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    }
+    let mut have = path.split('/');
+    prefix.split('/').all(|want| match have.next() {
+        Some(seg) if want == "*" => !seg.is_empty(),
+        Some(seg) => seg == want,
+        None => false,
+    })
 }
 
 fn unreserved(b: u8) -> bool {
@@ -364,9 +378,15 @@ pub fn loose(raw: &str) -> String {
 
 /// The stored form of a path an app covers, or why it cannot be one.
 pub fn check_path(p: &str) -> Result<String, String> {
-    let bad = |c: char| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '*' | '\\');
+    let bad = |c: char| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\');
     if !p.starts_with('/') || p.len() > MAX_PATH_LEN || p.chars().any(bad) {
-        return Err(format!("paths: each starts with /, has at most {MAX_PATH_LEN} characters and no spaces, ?, #, * or \\"));
+        return Err(format!("paths: each starts with /, has at most {MAX_PATH_LEN} characters and no spaces, ?, # or \\"));
+    }
+    // `/admin/*`, as Cloudflare writes everything below a path, is `/admin`
+    // (which covers `/admin` itself too: the stricter reading)
+    let p = p.strip_suffix("/*").map(|q| if q.is_empty() { "/" } else { q }).unwrap_or(p);
+    if p.split('/').any(|seg| seg.contains('*') && seg != "*") {
+        return Err(format!("paths: '{p}': * stands for one whole segment (/u/*/settings) or, at the end, for everything below (/admin/*)"));
     }
     let n = normalize(p);
     let trimmed = n.trim_end_matches('/');
@@ -410,6 +430,19 @@ impl Item for AccessApp {
             return invalid("an Access application needs a name (at most 64 characters)");
         }
 
+        // `chat.example.com/admin/*` (a host and a path, as Cloudflare writes
+        // an application's domain) is the host with that path added
+        let written = self.domain.trim();
+        let written = written.strip_prefix("https://").or_else(|| written.strip_prefix("http://")).unwrap_or(written);
+        if let Some((host, path)) = written.split_once('/') {
+            let path = format!("/{path}");
+            if path != "/" && path != "/*" && !self.paths.iter().any(|p| p.trim() == path) {
+                self.paths.push(path);
+            }
+            self.domain = host.to_string();
+        } else {
+            self.domain = written.to_string();
+        }
         // the domain: a host of the zone, or a wildcard below one of its names
         let raw = self.domain.trim().trim_end_matches('.').to_ascii_lowercase();
         let (wild, base) = match raw.strip_prefix("*.") {
@@ -499,8 +532,9 @@ fn best<'a>(apps: &'a [std::sync::Arc<AccessApp>], host: &str, path: &str, fold:
     apps.iter()
         .filter(|a| a.enabled)
         .filter_map(|a| Some(((a.host_rank(host)?, a.rank_of(path, fold)?), a)))
-        // most specific first; between equals (only a race between nodes makes them) the smaller id
-        .max_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| b.meta.id.cmp(&a.meta.id)))
+        // most specific first; between equals (a race between nodes, or two
+        // patterns such as `/a/*/c` and `/*/b/c`) the stricter, then the smaller id
+        .max_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| severity(Some(a)).cmp(&severity(Some(b)))).then_with(|| b.meta.id.cmp(&a.meta.id)))
         .map(|(_, a)| &**a)
 }
 
@@ -606,6 +640,28 @@ mod tests {
         assert_eq!(p("/admin%2Fx"), Some("a"));
         assert_eq!(p("/public"), None);
         assert_eq!(picked(&apps, "other.example.com", "/admin"), None);
+    }
+
+    #[test]
+    fn a_star_stands_for_one_segment_or_everything_below() {
+        assert_eq!(check_path("/admin/*").as_deref(), Ok("/admin"));
+        assert_eq!(check_path("/*").as_deref(), Ok("/"));
+        assert_eq!(check_path("/u/*/settings/*").as_deref(), Ok("/u/*/settings"));
+        assert!(check_path("/admin*").is_err(), "a star inside a segment would cover /administrator too: refused, not narrowed");
+        assert!(check_path("/a/b*c").is_err());
+        let apps = [app("settings", "app.example.com", &["/u/*/settings"], ALLOW), app("ann", "app.example.com", &["/u/ann/settings"], BYPASS)];
+        let p = |path| picked(&apps, "app.example.com", path);
+        assert_eq!(p("/u/bob/settings"), Some("settings"));
+        assert_eq!(p("/u/bob/settings/keys"), Some("settings"));
+        assert_eq!(p("/U/Bob/Settings"), Some("settings"), "the case-blind reading asks too");
+        assert_eq!(p("/u/ann/settings"), Some("ann"), "a written segment beats a star");
+        assert_eq!(p("/u/settings"), None, "a star is one whole segment");
+        assert_eq!(p("/u//settings"), None);
+        assert_eq!(p("/u/bob/settingsx"), None);
+        assert_eq!(p("/u/bob/x/../settings"), Some("settings"));
+        // two patterns as specific as each other: the stricter decides
+        let apps = [app("open", "app.example.com", &["/a/*/c"], BYPASS), app("shut", "app.example.com", &["/*/b/c"], DENY)];
+        assert_eq!(picked(&apps, "app.example.com", "/a/b/c"), Some("shut"));
     }
 
     #[test]
