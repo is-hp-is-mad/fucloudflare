@@ -349,9 +349,27 @@ impl Limits {
         }
     }
 
-    /// Ephemeral in-memory limits (`--role accelerate`): never reads or writes `usage.json`.
+    /// Ephemeral in-memory limits: never reads or writes `usage.json`.
     pub fn open_ephemeral() -> Limits {
         Limits::default()
+    }
+
+    /// The limits of an accelerate node (`--role accelerate`). Everything else
+    /// it holds is a copy it can pull again, but its count of traffic is its
+    /// own: kept only in memory it went back to zero at every restart and
+    /// update, and a quota could never be reached. So it is kept in
+    /// `usage.json` in `dir` as on any other node, and starts again from zero
+    /// only when a new period begins (the first of the month, UTC, unless the
+    /// node is set otherwise). Only where `dir` cannot be made is it counted
+    /// in memory alone.
+    pub fn open_accelerate(dir: &Path) -> Limits {
+        match std::fs::create_dir_all(dir) {
+            Ok(()) => Limits::load(&dir.join("usage.json")),
+            Err(e) => {
+                tracing::warn!("cannot keep the traffic count in {}: {e}; it is counted in memory only", dir.display());
+                Limits::open_ephemeral()
+            }
+        }
     }
 
     /// Write the count down if it changed since the last time.
@@ -870,6 +888,37 @@ mod tests {
 
     fn at(date: &str) -> i64 {
         chrono::DateTime::parse_from_rfc3339(date).unwrap().timestamp()
+    }
+
+    #[test]
+    fn an_accelerate_nodes_count_outlives_a_restart_until_the_month_ends() {
+        let dir = std::env::temp_dir().join(format!("fucf-accel-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let limits = Limits::open_accelerate(&data);
+        limits.configure("jp", Some(&node(json!({ "traffic_limit_gb": 600 }))));
+        limits.roll(at("2026-12-11T15:00:00Z"));
+        limits.add(7_000_000);
+        limits.add_fleet(2_000_000, 1_000_000);
+        limits.save();
+        // restarted (an update): the count goes on from where it was
+        let again = Limits::open_accelerate(&data);
+        again.configure("jp", Some(&node(json!({ "traffic_limit_gb": 600 }))));
+        again.roll(at("2026-12-11T15:10:00Z"));
+        assert_eq!(again.usage().used_bytes, 10_000_000);
+        again.add(1_000_000);
+        assert_eq!(again.usage().used_bytes, 11_000_000);
+        // a new month starts from zero
+        again.roll(at("2027-01-01T00:00:01Z"));
+        assert_eq!(again.usage().used_bytes, 0);
+        // where the directory cannot be made it is still counted, in memory
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        let ephemeral = Limits::open_accelerate(&dir.join("file").join("data"));
+        ephemeral.add(5);
+        ephemeral.save();
+        assert_eq!(ephemeral.usage().used_bytes, 5);
+        assert!(!dir.join("file").join("data").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
