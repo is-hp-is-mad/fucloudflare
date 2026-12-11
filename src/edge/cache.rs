@@ -238,6 +238,39 @@ pub fn without_tracking(uri: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Apply the purge `id` of the configuration to `cache` and note what it
+/// took (see [`Cache::note_purge`]); the node that took it from the API and
+/// every other node, as it reaches them.
+pub fn apply_purge(cache: &Cache, id: &str, scope: &str, everything: bool, files: &[String], prefixes: &[String], tags: &[String]) -> usize {
+    let n = if everything {
+        cache.purge_zone(scope)
+    } else {
+        cache.purge_urls(scope, files, false) + cache.purge_urls(scope, prefixes, true) + cache.purge_tags(scope, tags)
+    };
+    cache.note_purge(id, n);
+    n
+}
+
+/// A URL (`https://Host:443/path?query`, or as kept: `host/path?query`) as
+/// purges compare it: no scheme, the host in lower case and without its
+/// default port, a `/` after a bare host, and (`whole`, a URL rather than a
+/// prefix) without tracking parameters (see [`without_tracking`]).
+pub fn purge_form(url: &str, whole: bool) -> String {
+    let url = url.trim();
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
+    let rest = rest.split_once('#').map_or(rest, |(r, _)| r);
+    let at = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (host, path) = rest.split_at(at);
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix(":443").or_else(|| host.strip_suffix(":80")).unwrap_or(&host);
+    if host.is_empty() {
+        return String::new();
+    }
+    let path = if path.starts_with('/') { path.to_string() } else if whole || !path.is_empty() { format!("/{path}") } else { String::new() };
+    let path = if whole { without_tracking(&path).into_owned() } else { path };
+    format!("{host}{path}")
+}
+
 /// The key of a request: scheme, host, path and query (as they are: see
 /// [`without_tracking`]), what a cache rule adds (`custom`, from
 /// crate::edge::cachekey; empty for most), and which compressions the
@@ -406,7 +439,35 @@ pub struct Cache {
     max_bytes: usize,
     disk: Option<Disk>,
     fills: Mutex<Fills>,
+    /// Bumped by every purge: a read from disk that a purge overtook is
+    /// not put back in memory (see [`Cache::from_disk`]).
+    purge_epoch: std::sync::atomic::AtomicU64,
+    /// What the purges of the configuration took here (see [`PurgeLog`]).
+    purge_log: Mutex<PurgeLog>,
 }
+
+/// The purges recorded in the configuration that this node applied, and
+/// how many objects each one took here, newest last: the node tells them
+/// in its status, so the node that took a purge can say what it did on
+/// every node and not only on its own.
+#[derive(Default)]
+pub struct PurgeLog {
+    done: std::collections::VecDeque<PurgeDone>,
+    /// Applied since the node last told its status.
+    news: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeDone {
+    pub id: String,
+    pub objects: usize,
+    /// When it was applied here (unix ms).
+    pub at: u64,
+}
+
+/// How many applied purges a node keeps telling (the configuration keeps
+/// the last 50; the panel asks about one just made).
+const PURGES_TOLD: usize = 20;
 
 /// How long a request waits for another one's fetch of the same object
 /// before it goes to the origin itself.
@@ -484,13 +545,69 @@ pub(super) fn unix_ms(t: SystemTime) -> u64 {
 
 impl Cache {
     pub fn new(max_bytes: usize) -> Self {
-        Cache { inner: Mutex::default(), max_bytes, disk: None, fills: Mutex::default() }
+        Cache { inner: Mutex::default(), max_bytes, disk: None, fills: Mutex::default(), purge_epoch: Default::default(), purge_log: Mutex::default() }
     }
 
     /// With a disk tier of `disk_bytes` in `dir`: what is already there is
     /// loaded (its index; bodies are read when asked for).
     pub fn with_disk(max_bytes: usize, dir: PathBuf, disk_bytes: usize) -> std::io::Result<Self> {
-        Ok(Cache { inner: Mutex::default(), max_bytes, disk: Some(Disk::open(dir, disk_bytes)?), fills: Mutex::default() })
+        Ok(Cache {
+            inner: Mutex::default(),
+            max_bytes,
+            disk: Some(Disk::open(dir, disk_bytes)?),
+            fills: Mutex::default(),
+            purge_epoch: Default::default(),
+            purge_log: Mutex::default(),
+        })
+    }
+
+    /// Note that the purge `id` of the configuration took `objects` here
+    /// (added up when it is applied in more than one go).
+    pub fn note_purge(&self, id: &str, objects: usize) {
+        let mut log = self.purge_log.lock().unwrap();
+        let at = unix_ms(SystemTime::now());
+        match log.done.iter_mut().find(|d| d.id == id) {
+            Some(done) => {
+                done.objects += objects;
+                done.at = at;
+            }
+            None => {
+                log.done.push_back(PurgeDone { id: id.to_string(), objects, at });
+                while log.done.len() > PURGES_TOLD {
+                    log.done.pop_front();
+                }
+            }
+        }
+        log.news = true;
+    }
+
+    /// What the purge `id` took here, if this node applied it.
+    pub fn purged(&self, id: &str) -> Option<usize> {
+        self.purge_log.lock().unwrap().done.iter().find(|d| d.id == id).map(|d| d.objects)
+    }
+
+    /// The purges applied here, newest last.
+    pub fn purges_done(&self) -> Vec<PurgeDone> {
+        self.purge_log.lock().unwrap().done.iter().cloned().collect()
+    }
+
+    /// Was a purge applied since this was last asked (with `take`, the
+    /// news is then told)?
+    pub fn purge_news(&self, take: bool) -> bool {
+        let mut log = self.purge_log.lock().unwrap();
+        let news = log.news;
+        if take {
+            log.news = false;
+        }
+        news
+    }
+
+    fn purge_epoch(&self) -> u64 {
+        self.purge_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn purging(&self) {
+        self.purge_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Requests that miss the same key together go to the origin once: the
@@ -523,6 +640,7 @@ impl Cache {
 
     /// Forget everything, Cache Reserve included.
     pub fn clear(&self) {
+        self.purging();
         let mut inner = self.inner.lock().unwrap();
         inner.map.clear();
         inner.bytes = 0;
@@ -629,9 +747,12 @@ impl Cache {
     /// whose file cannot be read is forgotten.
     async fn from_disk(&self, key: String) -> Option<Arc<Entry>> {
         let disk = self.disk.as_ref()?;
+        let epoch = self.purge_epoch();
         let file = disk.file_of(&key)?;
         let read = tokio::task::spawn_blocking(move || Disk::read(&file)).await.ok().flatten();
         match read {
+            // a purge came while it was read: it may be what the purge took, and is not given out
+            Some(_) if self.purge_epoch() != epoch && disk.file_of(&key).is_none() => None,
             Some(entry) => {
                 let entry = Arc::new(entry);
                 // (asked for again since the disk tier took it: no one-off)
@@ -799,6 +920,7 @@ impl Cache {
     }
 
     fn remove_where(&self, pred: impl Fn(&str, &str) -> bool) -> usize {
+        self.purging();
         let mut inner = self.inner.lock().unwrap();
         let mut gone = 0;
         inner.map.retain(|_, (e, _, _)| {
@@ -824,6 +946,7 @@ impl Cache {
             return 0;
         }
         let hit = |have: &[String]| have.iter().any(|t| tags.contains(t));
+        self.purging();
         let mut inner = self.inner.lock().unwrap();
         let mut gone = 0;
         inner.map.retain(|_, (e, _, _)| {
@@ -847,12 +970,31 @@ impl Cache {
     }
 
     /// Purge by full URL (`https://host/path?query`) or URL prefix.
+    ///
+    /// A URL is matched as the cache keys it: its host in any case, with or
+    /// without the default port, and without the tracking parameters
+    /// (`utm_*`, `fbclid` and the like, which a zone may leave out of its
+    /// keys: the copy kept for `/?utm_source=x` is the one every visitor of
+    /// `/` gets). A URL without a query string also takes the copies of its
+    /// path kept with one (`/app.js` takes `/app.js?v=3`), which is also
+    /// what a cache rule that ignores the query string keeps for `/app.js`.
     pub fn purge_urls(&self, zone_id: &str, urls: &[String], prefix: bool) -> usize {
-        let wanted: Vec<&str> = urls
-            .iter()
-            .map(|u| u.strip_prefix("https://").or(u.strip_prefix("http://")).unwrap_or(u))
-            .collect();
-        self.remove_where(|zone, url| zone == zone_id && wanted.iter().any(|w| if prefix { url.starts_with(w) } else { url == *w }))
+        let wanted: Vec<String> = urls.iter().map(|u| purge_form(u, !prefix)).filter(|u| !u.is_empty()).collect();
+        if wanted.is_empty() {
+            return 0;
+        }
+        self.remove_where(|zone, url| {
+            if zone != zone_id {
+                return false;
+            }
+            if prefix {
+                let url = purge_form(url, false);
+                return wanted.iter().any(|w| url.starts_with(w.as_str()));
+            }
+            let url = purge_form(url, true);
+            let path = url.split_once('?').map_or(url.as_str(), |(p, _)| p);
+            wanted.iter().any(|w| *w == url || (!w.contains('?') && w == path))
+        })
     }
 
     /// Wait until what was handed to the disk tier is written, and what it
@@ -1369,6 +1511,48 @@ mod tests {
         assert_eq!(date("Thu, 01 Jan 1970 00:01:00 GMT"), Some(60));
         assert!(date("Wed, 21 Oct 2015 07:28:00 GMT") < date("Wed, 21 Oct 2015 07:28:01 GMT"));
         assert_eq!(date("yesterday"), None);
+    }
+
+    #[test]
+    fn a_url_purge_finds_the_copy_the_key_keeps_for_it() {
+        let cache = Cache::new(1 << 20);
+        let entry = |url: &str| Entry { status: StatusCode::OK, headers: HeaderMap::new(), body: Bytes::from_static(b"x"), stored: Instant::now(), ttl: Duration::from_secs(60), zone_id: "z".into(), url: url.into(), piece: None };
+        let put = |url: &str| cache.put(format!("https|{url}|ae="), entry(url));
+        // kept for `/` without the tracking parameters (cache_ignore_tracking_params), as the first visitor asked
+        put("a.test/?utm_source=news&fbclid=1");
+        assert_eq!(cache.purge_urls("z", &["https://a.test/".into()], false), 1);
+        // without a query string: its copies with one too (a cache rule that ignores the query keeps one)
+        put("a.test/app.js?v=3");
+        put("a.test/app.js?v=4");
+        put("a.test/app.jsx");
+        assert_eq!(cache.purge_urls("z", &["https://A.TEST:443/app.js".into()], false), 2);
+        assert_eq!(cache.usage().1, 1, "not another path that starts the same");
+        // with one: that copy alone, tracking parameters or not
+        put("a.test/q?x=1");
+        put("a.test/q?x=2");
+        assert_eq!(cache.purge_urls("z", &["http://a.test/q?x=1&utm_medium=mail".into()], false), 1);
+        assert_eq!(cache.purge_urls("z", &["a.test/q?x=2".into()], false), 1, "no scheme");
+        assert_eq!(cache.purge_urls("z", &["a.test".into()], true), 1, "a bare host as a prefix: all of it");
+        assert_eq!(cache.purge_urls("z", &["".into(), "https://".into()], false), 0);
+
+        assert_eq!(purge_form("https://Example.COM", true), "example.com/");
+        assert_eq!(purge_form("http://example.com:80/a?b=1#top", true), "example.com/a?b=1");
+        assert_eq!(purge_form("https://example.com/dir", false), "example.com/dir");
+    }
+
+    #[test]
+    fn purges_are_noted_by_id_and_told_once() {
+        let cache = Cache::new(1 << 20);
+        assert!(!cache.purge_news(false));
+        assert_eq!(apply_purge(&cache, "p1", "z", true, &[], &[], &[]), 0);
+        cache.note_purge("p1", 3);
+        assert_eq!(cache.purged("p1"), Some(3), "added up");
+        assert!(cache.purge_news(true) && !cache.purge_news(false));
+        for i in 0..30 {
+            cache.note_purge(&format!("q{i}"), i);
+        }
+        let done = cache.purges_done();
+        assert_eq!((done.len(), done.last().unwrap().id.as_str(), cache.purged("p1")), (PURGES_TOLD, "q29", None));
     }
 
     #[test]

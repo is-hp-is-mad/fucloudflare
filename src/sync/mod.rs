@@ -1005,6 +1005,9 @@ impl PeerSync {
         // (crate::limits), and not one the visitors need (still within the minute that
         // tells the peers it is there, crate::fleet)
         let every = if self.edge.limits.state() >= crate::limits::State::DnsLimited { 45 } else { 15 };
+        // a purge applied here is told within seconds: the panel waits on it (see crate::api's purge_progress)
+        let purged = self.edge.cache.purge_news(false);
+        let every = if purged { 2 } else { every };
         if !force && elapsed < Duration::from_secs(every) {
             return None;
         }
@@ -1025,9 +1028,10 @@ impl PeerSync {
         let nothing_new = stats.is_empty() && events.is_empty();
         // (the count moves with every report sent: what is close to the last told is the same)
         let same_usage = self.last_told_usage.lock().await.as_ref().is_some_and(|told| told.close_to(&usage));
-        if !force && seq > 0 && nothing_new && same_usage && elapsed < Duration::from_secs(60) {
+        if !force && seq > 0 && nothing_new && same_usage && !purged && elapsed < Duration::from_secs(60) {
             return None;
         }
+        self.edge.cache.purge_news(true);
         let status = self.info.status_async().await;
         let report = crate::reports::Report {
             node: self.node(),

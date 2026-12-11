@@ -770,6 +770,30 @@ async function api(method, path, body, raw) {
   if (!d.success) throw new Error(apiText((d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status));
   return d.result;
 }
+// a purge's progress on every node, as the nodes tell what it took there
+// (within seconds of it reaching them): one toast that follows it
+async function purgeToast(path, r) {
+  const t = document.createElement("div");
+  t.className = "toast";
+  t.textContent = `已清除本节点 ${r.purged} 个对象，正在等其他节点确认`;
+  document.getElementById("toasts").appendChild(t);
+  const say = (p, last) => {
+    const off = p.nodes.filter(n => !n.online && n.purged == null).length;
+    if (p.waiting) return last ? `已清除 ${p.objects} 个对象（${p.applied} 个节点已确认，${p.waiting} 个节点暂未回报）` : `已清除 ${p.objects} 个对象（${p.applied} 个节点已确认，${p.waiting} 个还在清除）`;
+    if (off) return `已清除 ${p.objects} 个对象（${p.applied} 个在线节点已确认，${off} 个离线节点上线后清除）`;
+    return `已清除 ${p.objects} 个对象（全部 ${p.applied} 个节点已确认）`;
+  };
+  if (r.purge_id) {
+    for (let i = 0; i < 15; i++) {
+      await new Promise(ok => setTimeout(ok, 2000));
+      const p = await api("GET", `${path}/${encodeURIComponent(r.purge_id)}`).catch(() => null);
+      if (!p) break;
+      t.textContent = say(p, i === 14);
+      if (!p.waiting) break;
+    }
+  }
+  setTimeout(() => t.remove(), 6000);
+}
 function toast(msg, bad) {
   const t = document.createElement("div");
   t.className = "toast" + (bad ? " bad" : "");
@@ -1919,7 +1943,7 @@ const ZONE = {
     return { sub: "边缘缓存的开关与清除。缓存哪些内容由“规则”里的缓存规则决定。", body:
       card("缓存", "", setRow("开发模式", "临时绕过边缘缓存，所有请求直接回源。", sw("development_mode", z.settings.development_mode, "开发模式")) +
         setRow("清除全部缓存", "清除这个域名在所有节点上的缓存对象；其余节点随配置同步清除。", btn("purge", "清除全部缓存")) +
-        setRow("按 URL 清除", "每行一个完整 URL。", `<textarea id="purgeUrls" placeholder="https://${esc(z.name)}/app.js" spellcheck="false" aria-label="要清除的 URL"></textarea>${btn("purgeFiles", "清除这些 URL")}`, "stack")) +
+        setRow("按 URL 清除", "每行一个完整 URL。不带查询串的 URL 连同它带查询串的副本（如 ?v=3）一起清除，跟踪参数（utm_ 等）不用写。", `<textarea id="purgeUrls" placeholder="https://${esc(z.name)}/app.js" spellcheck="false" aria-label="要清除的 URL"></textarea>${btn("purgeFiles", "清除这些 URL")}`, "stack")) +
       card("缓存键", "", setRow("缓存欺骗防护", "只因路径像静态文件（扩展名）才缓存的应答，源站给的是网页或接口数据（HTML、JSON）时不缓存，防止别人用 /account/x.css 这种地址骗边缘把私人页面缓存给所有人。源站明确允许缓存（public、s-maxage）或缓存规则指定的不受影响。",
           sel("cache_deception_armor", z.settings.cache_deception_armor === "off" ? "off" : "on", [["on", "开启"], ["off", "关闭"]], "缓存欺骗防护")) +
         setRow("忽略跟踪参数", "缓存键里去掉 utm_*、fbclid、gclid 这类跟踪参数，同一个页面不管从哪个推广链接来都只存一份，命中率更高。源站照样收到这些参数；页面内容会随这些参数变的不要开。",
@@ -3319,12 +3343,12 @@ const A = {
   zoneDel: async () => { if (await confirmBox(`删除 ${C.zone.name}？`, "域名的全部记录、规则和证书都会删除，无法恢复。")) { await api("DELETE", "/zones/" + S.zone); toast("已删除"); go("#/zones"); } },
   purge: async () => {
     if (!(await confirmBox("清除全部缓存？", "之后的请求会重新回源，源站负载可能短时升高。", "清除", false))) return;
-    const r = await api("POST", `/zones/${S.zone}/purge_cache`, { purge_everything: true }); toast(`已清除（本节点 ${r.purged} 个对象，其余节点随配置同步清除）`);
+    const path = `/zones/${S.zone}/purge_cache`, r = await api("POST", path, { purge_everything: true }); purgeToast(path, r);
   },
   purgeFiles: async () => {
     const box = document.getElementById("purgeUrls"), files = box.value.split(/\s+/).filter(Boolean);
     if (!files.length) throw new Error("请填写要清除的 URL");
-    const r = await api("POST", `/zones/${S.zone}/purge_cache`, { files }); box.value = ""; toast(`已清除（本节点 ${r.purged} 个对象）`);
+    const path = `/zones/${S.zone}/purge_cache`, r = await api("POST", path, { files }); box.value = ""; purgeToast(path, r);
   },
   // an origin inside the fleet: a NODE record, the node from a list, an
   // address on that node (its loopback unless another is given)
@@ -5420,6 +5444,7 @@ const I18N_EN = {
   "清除这个域名在所有节点上的缓存对象；其余节点随配置同步清除。": "Remove this domain's cached objects on every node; the other nodes purge as the configuration syncs.",
   "按 URL 清除": "Purge by URL",
   "每行一个完整 URL。": "One full URL per line.",
+  "每行一个完整 URL。不带查询串的 URL 连同它带查询串的副本（如 ?v=3）一起清除，跟踪参数（utm_ 等）不用写。": "One full URL per line. A URL without a query string also purges its copies with one (such as ?v=3); tracking parameters (utm_ and the like) need not be given.",
   "清除这些 URL": "Purge these URLs",
   "要清除的 URL": "URLs to purge",
   "分层缓存": "Tiered cache",
@@ -6450,9 +6475,12 @@ const I18N_EN = {
   "清除全部缓存？": "Purge everything?",
   "之后的请求会重新回源，源站负载可能短时升高。": "Later requests go to the origin again, so its load may rise for a while.",
   "清除": "Purge",
-  "已清除（本节点 {} 个对象，其余节点随配置同步清除）": "Purged ({} objects on this node; the other nodes purge as the configuration syncs)",
+  "已清除本节点 {} 个对象，正在等其他节点确认": "Purged {} objects on this node; waiting for the other nodes",
+  "已清除 {} 个对象（{} 个节点已确认，{} 个节点暂未回报）": "Purged {} objects ({} nodes confirmed, {} have not reported yet)",
+  "已清除 {} 个对象（{} 个节点已确认，{} 个还在清除）": "Purged {} objects ({} nodes confirmed, {} still purging)",
+  "已清除 {} 个对象（{} 个在线节点已确认，{} 个离线节点上线后清除）": "Purged {} objects ({} online nodes confirmed; {} offline nodes purge when they are back)",
+  "已清除 {} 个对象（全部 {} 个节点已确认）": "Purged {} objects (all {} nodes confirmed)",
   "请填写要清除的 URL": "Enter the URLs to purge",
-  "已清除（本节点 {} 个对象）": "Purged ({} objects on this node)",
   "还没有节点：先到“节点”页登记": "No nodes yet: register one on the \"Nodes\" page first",
   "编辑内部回源": "Edit internal origin",
   "@ 表示根域；可写前缀（app）或完整域名": "@ is the apex; write a prefix (app) or a full name",

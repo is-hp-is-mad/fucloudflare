@@ -1377,15 +1377,26 @@ nobody asked about answers `{"total": 0, "by_type": {}, "by_rcode": {}}`.
 ```
 POST   /zones/{id}/purge_cache            {"purge_everything": true} | {"files": [url, …]} | {"prefixes": [url prefix, …]}
                                           | {"hosts": [host, …]} | {"tags": [tag, …]}
+GET    /zones/{id}/purge_cache/{purge_id} what the purge took on each node, as the nodes tell it
 POST   /warp/purge_cache                  the same, for the edge's own /cdn-cgi/fucf-warp cache
+GET    /warp/purge_cache/{purge_id}       the same
 ```
 
 - `files`, `prefixes`, `hosts` and `tags` can be given together; everything any of them names goes.
   A body that names nothing (and no `purge_everything`) is refused. The answer is
-  `{"id": "<zone id>", "purged": <objects removed on this node>}`.
+  `{"id": "<zone id>", "purge_id": "<id>", "purged": <objects removed on this node>}`.
 - `files` are whole URLs with their query (`https://www.example.com/app.js?v=2`), `prefixes` the
   start of URLs (`https://www.example.com/images/`); the scheme is ignored, so both the HTTP and the
-  HTTPS copy go.
+  HTTPS copy go. A URL is matched as the cache keys it: the host in any case and with or without
+  its default port, tracking parameters (`utm_*`, `fbclid` and the like) left out, so the copy kept
+  for `/` also goes when its first visitor came with `?utm_source=…`. A URL without a query string
+  also takes the copies of its path kept with one (`/app.js` takes `/app.js?v=3`).
+- `GET …/purge_cache/{purge_id}`: every node applies a purge as it reaches it (within seconds) and
+  tells what it took in its status (`"purges": [{"id", "objects", "at"}]`, the last 20), which
+  reaches this node with its next report. The answer is `{"id", "objects": <removed on the nodes
+  that told>, "applied": <nodes that told>, "waiting": <online nodes that have not yet>, "nodes":
+  [{"node", "self", "online", "purged": <objects, or null>}]}`; a node out of touch applies it when
+  it is back. The panel follows a purge this way for half a minute.
 - `hosts`: everything of these host names (`www.example.com`; the zone's other names stay).
 - `tags`: what the origin tagged with one of these in a `Cache-Tag` response header (comma
   separated, `Cache-Tag: product-1, listing`). Tags are compared exactly, case included. The header

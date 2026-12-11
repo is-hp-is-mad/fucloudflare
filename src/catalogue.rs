@@ -159,7 +159,9 @@ routes! {
     }
     "Cache" {
         POST "/zones/{zone_id}/purge_cache" "Purge the zone's cache: everything, files or prefixes";
+        GET "/zones/{zone_id}/purge_cache/{purge_id}" "What a purge took on each node, as the nodes tell it";
         POST "/warp/purge_cache" "Purge the edge's own /cdn-cgi/fucf-warp cache";
+        GET "/warp/purge_cache/{purge_id}" "What a purge of that cache took on each node";
     }
     "Cache Reserve" {
         GET "/zones/{zone_id}/cache/cache_reserve" "Whether Cache Reserve is on";
