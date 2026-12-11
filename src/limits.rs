@@ -50,6 +50,7 @@ use crate::store::Store;
 use hyper::header::{self, HeaderValue};
 use hyper::{Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
@@ -204,10 +205,10 @@ pub fn lightsail_plan(region: &str, kind: &str, local_ipv4: &str) -> Option<Plan
     Some(Plan { allowance: (tb * 1e12) as u64, label: format!("lightsail {kind} {region}") })
 }
 
-/// What the machine's network interfaces carried since it booted, in and
-/// out: those backed by a device (not loopback, bridges or containers').
-fn nic_total() -> Option<u64> {
-    let mut total = None;
+/// What each of the machine's network interfaces carried since it booted,
+/// in and out: those backed by a device (not loopback, bridges or containers').
+fn nic_counters() -> Option<BTreeMap<String, u64>> {
+    let mut each = BTreeMap::new();
     for entry in std::fs::read_dir("/sys/class/net").ok()?.flatten() {
         let dir = entry.path();
         if !dir.join("device").exists() {
@@ -215,10 +216,10 @@ fn nic_total() -> Option<u64> {
         }
         let read = |name: &str| std::fs::read_to_string(dir.join("statistics").join(name)).ok()?.trim().parse::<u64>().ok();
         if let (Some(rx), Some(tx)) = (read("rx_bytes"), read("tx_bytes")) {
-            total = Some(total.unwrap_or(0u64).saturating_add(rx).saturating_add(tx));
+            each.insert(entry.file_name().to_string_lossy().into_owned(), rx.saturating_add(tx));
         }
     }
-    total
+    (!each.is_empty()).then_some(each)
 }
 
 /// This boot of the machine, and when it started (unix seconds).
@@ -235,6 +236,10 @@ struct Nic {
     /// Their total at the last look, and in which boot.
     last: u64,
     boot: String,
+    /// Each interface's counter at the last look in this process (not kept
+    /// on disk): one that drops out for a look, or restarts from zero,
+    /// must not add the whole since-boot total again.
+    each: BTreeMap<String, u64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -339,7 +344,7 @@ impl Limits {
             fleet_received: AtomicU64::new(saved.fleet_received),
             period_start: AtomicI64::new(saved.period_start),
             nic_used: AtomicU64::new(saved.nic_used),
-            nic: Mutex::new(Nic { last: saved.nic_last, boot: saved.nic_boot }),
+            nic: Mutex::new(Nic { last: saved.nic_last, boot: saved.nic_boot, each: BTreeMap::new() }),
             ..Default::default()
         }
     }
@@ -419,7 +424,14 @@ impl Limits {
             let config = self.config.read().unwrap();
             period_start(now, config.daily, config.reset_day)
         };
-        let before = self.period_start.swap(start, Relaxed);
+        let before = self.period_start.load(Relaxed);
+        // A clock that stepped back (a restored snapshot, a clock late before
+        // NTP) must not move the period back: when it came forward again the
+        // month's count would start from zero.
+        if start < before && now < before {
+            return;
+        }
+        self.period_start.store(start, Relaxed);
         if start > before && before != 0 {
             self.used.store(0, Relaxed);
             self.fleet_sent.store(0, Relaxed);
@@ -437,8 +449,8 @@ impl Limits {
         let nodes = store.list_nodes();
         self.configure(&name, nodes.iter().find(|n| n.name == name));
         self.roll(unix_now());
-        if let (Some(total), Some((id, booted))) = (nic_total(), boot()) {
-            self.meter_nic(total, &id, booted);
+        if let (Some(each), Some((id, booted))) = (nic_counters(), boot()) {
+            self.meter_nic_each(&each, &id, booted);
         }
     }
 
@@ -446,8 +458,22 @@ impl Limits {
     /// boot `boot`, which started at `booted`). The first time: all of it if
     /// the machine started in this period, else what the node counted itself
     /// so far (what came before is not known).
+    #[cfg(test)]
     fn meter_nic(&self, total: u64, boot: &str, booted: i64) {
+        self.meter_nic_with(total, None, boot, booted);
+    }
+
+    /// As [`Limits::meter_nic`], from each interface's counter.
+    fn meter_nic_each(&self, each: &BTreeMap<String, u64>, boot: &str, booted: i64) {
+        let total = each.values().fold(0u64, |a, b| a.saturating_add(*b));
+        self.meter_nic_with(total, Some(each), boot, booted);
+    }
+
+    fn meter_nic_with(&self, total: u64, each: Option<&BTreeMap<String, u64>>, boot: &str, booted: i64) {
         let mut nic = self.nic.lock().unwrap();
+        if nic.boot != boot {
+            nic.each.clear();
+        }
         if nic.boot.is_empty() {
             let start = self.period_start.load(Relaxed);
             let seed = if start > 0 && booted >= start { total } else { 0 };
@@ -455,7 +481,27 @@ impl Limits {
         } else if nic.boot != boot {
             self.nic_used.fetch_add(total, Relaxed);
         } else {
-            self.nic_used.fetch_add(total.checked_sub(nic.last).unwrap_or(total), Relaxed);
+            // Same boot: what each interface added since the last look. An
+            // interface missing from a look keeps its last counter; one
+            // whose counter went down started again from zero. With nothing
+            // known per interface yet (first look of this process) the
+            // totals are compared, and a total that went down adds nothing.
+            let added = match each {
+                Some(cur) if !nic.each.is_empty() => cur
+                    .iter()
+                    .map(|(name, &now)| match nic.each.get(name) {
+                        Some(&was) if now >= was => now - was,
+                        _ => now,
+                    })
+                    .fold(0u64, |a, b| a.saturating_add(b)),
+                _ => total.saturating_sub(nic.last),
+            };
+            self.nic_used.fetch_add(added, Relaxed);
+        }
+        if let Some(cur) = each {
+            for (name, &now) in cur {
+                nic.each.insert(name.clone(), now);
+            }
         }
         if nic.last != total || nic.boot != boot {
             self.dirty.store(true, Relaxed);
@@ -824,6 +870,44 @@ mod tests {
 
     fn at(date: &str) -> i64 {
         chrono::DateTime::parse_from_rfc3339(date).unwrap().timestamp()
+    }
+
+    #[test]
+    fn a_clock_that_steps_back_keeps_the_months_count() {
+        let limits = Limits::default();
+        limits.configure("eu", Some(&node(json!({ "traffic_limit_gb": 1000 }))));
+        limits.roll(at("2026-12-10T10:00:00Z"));
+        limits.add(5_000_000);
+        // a restored snapshot thinks it is November for a moment
+        limits.roll(at("2026-11-30T23:00:00Z"));
+        limits.roll(at("2026-12-10T10:05:00Z"));
+        assert_eq!(limits.usage().used_bytes, 5_000_000);
+        limits.roll(at("2027-01-01T00:00:01Z"));
+        assert_eq!(limits.usage().used_bytes, 0);
+    }
+
+    #[test]
+    fn an_interface_that_drops_out_or_restarts_does_not_count_since_boot_again() {
+        let limits = Limits::default();
+        *limits.plan.write().unwrap() = lightsail_plan("eu-north-1", "t3.micro", "172.26.11.106");
+        limits.configure("eu", Some(&node(json!({}))));
+        limits.roll(at("2026-12-10T10:00:00Z"));
+        let look = |each: &[(&str, u64)]| {
+            let m: BTreeMap<String, u64> = each.iter().map(|(n, v)| (n.to_string(), *v)).collect();
+            limits.meter_nic_each(&m, "boot-1", at("2026-09-29T12:35:34Z"));
+        };
+        look(&[("ens5", 900_000_000_000), ("ens6", 100_000_000_000)]);
+        assert_eq!(limits.usage().nic_bytes, 0, "booted before the month");
+        look(&[("ens5", 900_000_001_000), ("ens6", 100_000_000_000)]);
+        assert_eq!(limits.usage().nic_bytes, 1_000);
+        // ens6 could not be read for a look, then is back
+        look(&[("ens5", 900_000_002_000)]);
+        look(&[("ens5", 900_000_002_000), ("ens6", 100_000_000_500)]);
+        assert_eq!(limits.usage().nic_bytes, 2_500);
+        // ens6's counter started again from zero
+        look(&[("ens5", 900_000_002_000), ("ens6", 700)]);
+        assert_eq!(limits.usage().nic_bytes, 3_200);
+        assert_eq!(limits.state(), State::Ok);
     }
 
     #[test]

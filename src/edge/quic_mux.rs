@@ -43,6 +43,9 @@ const V2_SALT: [u8; 20] = [
 
 const SESSION_IDLE: Duration = Duration::from_secs(90);
 const MAX_FALLBACK_SESSIONS: usize = 4096;
+/// Sessions of either kind kept at most (an Initial naming a CDN host from
+/// a made-up address adds one for 90 s).
+const MAX_SESSIONS: usize = 262_144;
 const LOCAL_QUEUE: usize = 1024;
 
 // ---------------------------------------------- QUIC Initial SNI parser ----
@@ -465,6 +468,9 @@ async fn run_mux(
     fallback_snis: Vec<String>,
 ) {
     let sessions: Arc<Mutex<HashMap<SocketAddr, Session>>> = Arc::default();
+    // fallback sessions among them (counted apart: the CDN's own must not
+    // take the room of those for the server behind)
+    let mut fallbacks = 0usize;
     let mut pending: HashMap<SocketAddr, Pending> = HashMap::new();
     let mut buf = [0u8; 65535];
     let mut last_gc = Instant::now();
@@ -489,7 +495,10 @@ async fn run_mux(
 
         if last_gc.elapsed() >= Duration::from_secs(30) {
             last_gc = now;
-            sessions.lock().unwrap().retain(|_, s| now.duration_since(s.last) < SESSION_IDLE);
+            let mut map = sessions.lock().unwrap();
+            map.retain(|_, s| now.duration_since(s.last) < SESSION_IDLE);
+            fallbacks = map.values().filter(|s| matches!(s.route, Route::Fallback(_))).count();
+            drop(map);
             pending.retain(|_, p| now.duration_since(p.since) < PENDING_TTL);
         }
 
@@ -542,7 +551,11 @@ async fn run_mux(
         }
         if let Some(sni) = initial_sni {
             if is_cdn_sni(&sni, &store, panel_host.as_deref(), cname_base.as_deref(), &fallback_snis) {
-                sessions.lock().unwrap().insert(peer, Session { route: Route::LocalH3, last: now });
+                let mut map = sessions.lock().unwrap();
+                // spoofed source addresses cost nothing: the map has a bound
+                if map.len() < MAX_SESSIONS || map.contains_key(&peer) {
+                    map.insert(peer, Session { route: Route::LocalH3, last: now });
+                }
                 target_h3 = true;
             } else {
                 // Explicit non-CDN SNI on a new Initial: drop any stale LocalH3 route for this peer.
@@ -584,8 +597,10 @@ async fn run_mux(
             if let Some(sock) = existing {
                 fb_sock = Some(sock);
             } else {
-                let count = sessions.lock().unwrap().len();
-                if count >= MAX_FALLBACK_SESSIONS {
+                // (`fallbacks` is recounted at each clean-up: one whose
+                // reader ended since is still counted until then)
+                let all = sessions.lock().unwrap().len();
+                if fallbacks >= MAX_FALLBACK_SESSIONS || all >= MAX_SESSIONS {
                     continue;
                 }
                 let bind_addr: SocketAddr = if fallback.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
@@ -593,6 +608,7 @@ async fn run_mux(
                     if sock.connect(fallback).await.is_ok() {
                         let sock = Arc::new(sock);
                         sessions.lock().unwrap().insert(peer, Session { route: Route::Fallback(sock.clone()), last: now });
+                        fallbacks += 1;
                         let pub_reply = pub_sock.clone();
                         let sock_read = sock.clone();
                         let sessions_gc = sessions.clone();

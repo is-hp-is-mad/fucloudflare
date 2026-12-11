@@ -421,7 +421,15 @@ const PASS_FOR: Duration = Duration::from_secs(10);
 struct Fills {
     running: HashMap<String, tokio::sync::watch::Receiver<()>>,
     passed: HashMap<String, Instant>,
+    /// When `passed` was last cleared of what ran out.
+    pruned: Option<Instant>,
 }
+
+/// Keys kept in `passed` at most: a flood of keys asked for once (a query
+/// string made up per request) must neither grow it without end nor make
+/// every request walk all of it under the lock. A key that finds no room
+/// only means that requests for it wait for one another, as for any other.
+const MAX_PASSED: usize = 8192;
 
 /// What a request that missed is to do (see [`Cache::join_fill`]).
 pub enum Join<'a> {
@@ -457,10 +465,14 @@ impl Drop for FillGuard<'_> {
         fills.running.remove(&self.key);
         if !self.kept {
             let now = Instant::now();
-            if fills.passed.len() >= 4096 {
+            let due = fills.pruned.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1));
+            if fills.passed.len() >= MAX_PASSED / 2 && due {
                 fills.passed.retain(|_, until| *until > now);
+                fills.pruned = Some(now);
             }
-            fills.passed.insert(self.key.clone(), now + PASS_FOR);
+            if fills.passed.len() < MAX_PASSED || fills.passed.contains_key(&self.key) {
+                fills.passed.insert(self.key.clone(), now + PASS_FOR);
+            }
         }
         // (the sender goes after this: those waiting wake with the key already free)
     }
@@ -900,6 +912,19 @@ pub(super) fn read_file(path: &std::path::Path) -> Option<Entry> {
     Disk::read(path)
 }
 
+/// Objects the disk tier keeps at most, whatever their size: each costs an
+/// entry in memory and a file (an inode, a block) besides its bytes, and a
+/// flood of small objects (404s at made-up paths) must not fill those.
+const MAX_DISK_ENTRIES: usize = 400_000;
+
+impl Meta {
+    /// What the entry takes of the disk tier's budget: its file as the disk
+    /// stores it (whole blocks) and its share of the index in memory.
+    fn charge(&self) -> usize {
+        self.size.div_ceil(4096) * 4096 + self.url.len() * 2 + self.file.as_os_str().len() + 256
+    }
+}
+
 struct Meta {
     file: PathBuf,
     size: usize,
@@ -983,10 +1008,10 @@ impl Disk {
         for (_, key, mut meta) in found {
             index.clock += 1;
             meta.used = index.clock;
-            index.bytes += meta.size;
+            index.bytes += meta.charge();
             let file = meta.file.clone();
             if let Some(old) = index.map.insert(key, meta) {
-                index.bytes -= old.size;
+                index.bytes -= old.charge();
                 // one key in a `.c` and a `.k` file: the older one goes
                 if old.file != file {
                     let _ = std::fs::remove_file(&old.file);
@@ -1070,7 +1095,7 @@ impl Disk {
     fn forget(&self, key: &str) {
         let mut index = self.index.lock().unwrap();
         if let Some(meta) = index.map.remove(key) {
-            index.bytes -= meta.size;
+            index.bytes -= meta.charge();
             let _ = self.jobs.lock().unwrap().send(Job::Remove(vec![meta.file]));
         }
     }
@@ -1085,7 +1110,7 @@ impl Disk {
         let (mut files, mut objects) = (Vec::new(), 0);
         for k in &doomed {
             if let Some(m) = index.map.remove(k) {
-                index.bytes -= m.size;
+                index.bytes -= m.charge();
                 objects += usize::from(!m.chunk);
                 files.push(m.file);
             }
@@ -1115,7 +1140,7 @@ impl Disk {
     fn evict_index(index: &Mutex<Index>, max_bytes: usize, reserve: Option<&Reserve>) -> (u64, Vec<(String, Meta)>) {
         let mut index = index.lock().unwrap();
         let epoch = reserve.map_or(0, Reserve::epoch);
-        if index.bytes <= max_bytes {
+        if index.bytes <= max_bytes && index.map.len() <= MAX_DISK_ENTRIES {
             return (epoch, Vec::new());
         }
         let mut all: Vec<(u64, String)> = index.map.iter().map(|(k, m)| (m.used, k.clone())).collect();
@@ -1123,11 +1148,11 @@ impl Disk {
         let goal = max_bytes / 10 * 9;
         let mut gone = Vec::new();
         for (_, k) in all {
-            if index.bytes <= goal {
+            if index.bytes <= goal && index.map.len() <= MAX_DISK_ENTRIES / 10 * 9 {
                 break;
             }
             if let Some(m) = index.map.remove(&k) {
-                index.bytes -= m.size;
+                index.bytes -= m.charge();
                 gone.push((k, m));
             }
         }
@@ -1217,14 +1242,15 @@ impl Disk {
                             ttl_ms: head.ttl_ms,
                             validator: entry.has_validator(),
                         };
+                        let charge = meta.charge();
                         if let Some(old) = index.map.insert(key, meta) {
-                            index.bytes -= old.size;
+                            index.bytes -= old.charge();
                             // the key went from a `.c` to a `.k` file or back
                             if old.file != path {
                                 let _ = std::fs::remove_file(&old.file);
                             }
                         }
-                        index.bytes += size;
+                        index.bytes += charge;
                     }
                     let (epoch, gone) = Disk::evict_index(&index, max_bytes, reserve.get());
                     Disk::retire(gone, reserve.get(), epoch, &again);

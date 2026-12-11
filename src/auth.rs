@@ -80,6 +80,31 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     create_private(path)?.write_all(bytes)
 }
 
+/// Write `bytes` to `path` in place of what was there, so that a crash or a
+/// power cut leaves either the old file or the new one, never an empty or
+/// half-written one: written to a file beside it, flushed to the disk,
+/// renamed over it, and the rename itself flushed (the directory).
+pub fn replace_private(path: &std::path::Path, tmp: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = create_private(tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(tmp, path)?;
+    sync_dir(path);
+    Ok(())
+}
+
+/// Flush the directory holding `path` (what a rename into it changed).
+pub fn sync_dir(path: &std::path::Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+}
+
 /// The file [`write_private`] writes, opened (emptied) for whoever writes it a piece at a time.
 pub fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
@@ -837,8 +862,7 @@ impl PersistState {
         }
         let tmp = path.with_extension("json.tmp");
         let written = (|| -> std::io::Result<()> {
-            write_private(&tmp, bytes)?;
-            std::fs::rename(&tmp, path)
+            replace_private(path, &tmp, bytes)
         })();
         if let Err(e) = written {
             tracing::error!("cannot save {}: {e}", path.display());
@@ -1058,7 +1082,14 @@ impl Accounts {
         let clock = Arc::new(HlcClock::default());
         let mut data = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                tracing::error!("cannot read {}: {e}; starting without accounts (the file is left as it is until something is saved)", path.display());
+                // kept aside: the next save would otherwise write over the only copy
+                let aside = path.with_extension(format!("json.unreadable-{}", chrono::Utc::now().timestamp()));
+                let kept = std::fs::copy(&path, &aside).is_ok();
+                tracing::error!(
+                    "cannot read {}: {e}; starting without accounts until the other nodes send theirs{}",
+                    path.display(),
+                    if kept { format!(" (the unreadable file is kept as {})", aside.display()) } else { String::new() }
+                );
                 Data::default()
             }),
             Err(_) => Data::default(),

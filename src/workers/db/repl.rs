@@ -46,6 +46,8 @@ const BEHIND_PATIENCE: Duration = Duration::from_secs(15);
 const ASK_AGAIN: Duration = Duration::from_secs(10);
 /// How long a primary refuses writes while it hands the database over.
 const FREEZE: Duration = Duration::from_secs(30);
+/// The longest a hand-over may keep the old primary from writing.
+const HAND_OVER_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 /// What a Worker asked of a database.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -782,6 +784,12 @@ impl D1Store {
         }
         let lock = self.db_lock(db_id);
         let _g = lock.lock().unwrap();
+        // again under the lock: a hand-over that froze the database while
+        // this write waited has already read the position it hands on, and
+        // a write made now would be past it, lost on the new primary
+        if self.frozen_now(db_id) {
+            return Err(d1_err("this database's primary is moving to another node; try again in a moment"));
+        }
         if self.placement(db_id).is_none_or(|p| p.node != self.me()) {
             return Err(d1_err("this node is no longer the database's primary; try again"));
         }
@@ -1377,21 +1385,32 @@ impl D1Store {
     /// On the primary: stop writing, and have `node` take over from here.
     fn hand_over(&self, db_id: &str, node: &str) -> Result<Placement, String> {
         let fwd = self.forward.get().ok_or("no way to reach the other nodes")?.clone();
-        self.frozen.lock().unwrap().insert(db_id.to_string(), Instant::now() + FREEZE);
+        // frozen for as long as the other node may take (it may first fetch
+        // a whole copy, longer than FREEZE): a write made here after the
+        // position below is read would be lost on the new primary
+        self.frozen.lock().unwrap().insert(db_id.to_string(), Instant::now() + HAND_OVER_LIMIT);
         // the write under way, if any, ends before the position is read
         let (term, seq) = {
             let lock = self.db_lock(db_id);
             let _g = lock.lock().unwrap();
             self.position(db_id)
         };
-        let res = fwd
-            .call(node, json!({ "store": "d1", "op": "takeover", "db_id": db_id, "term": term, "seq": seq, "from": self.me() }))
+        let answer = fwd.call(node, json!({ "store": "d1", "op": "takeover", "db_id": db_id, "term": term, "seq": seq, "from": self.me() }));
+        let unsure = matches!(answer, Err(Fwd::Unreachable(_)));
+        let res = answer
             .map_err(|e| e.to_string())
             .and_then(|v| serde_json::from_value::<Placement>(v["placement"].clone()).map_err(|e| e.to_string()));
         if let Ok(p) = &res {
             self.adopt_placement(db_id, p.clone());
         }
-        self.frozen.lock().unwrap().remove(db_id);
+        if unsure {
+            // no answer (timed out, cut off): the other node may have taken
+            // over all the same, so stay frozen a while longer for its new
+            // placement to arrive before writing here again
+            self.frozen.lock().unwrap().insert(db_id.to_string(), Instant::now() + FREEZE);
+        } else {
+            self.frozen.lock().unwrap().remove(db_id);
+        }
         res
     }
 

@@ -912,8 +912,12 @@ fn persist_to(path: Option<&Path>, data: &Data) -> Result<(), StoreError> {
     let mut out = std::io::BufWriter::with_capacity(256 * 1024, crate::auth::create_private(&tmp).map_err(io)?);
     serde_json::to_writer_pretty(&mut out, data).map_err(|e| StoreError::Io(e.to_string()))?;
     std::io::Write::flush(&mut out).map_err(io)?;
-    drop(out);
-    std::fs::rename(&tmp, path).map_err(io)
+    // on the disk before it takes the old file's place: a power cut must not
+    // leave an empty state.json (the node would not start again)
+    out.into_inner().map_err(|e| io(e.into_error()))?.sync_all().map_err(io)?;
+    std::fs::rename(&tmp, path).map_err(io)?;
+    crate::auth::sync_dir(path);
+    Ok(())
 }
 
 /// What follows every change: the snapshot the edge reads, the version, and the
@@ -3756,6 +3760,16 @@ fn create_owned(
         // that name (or above it) would answer for them
         if RESERVED.get().is_some_and(|names| overlaps_names(names, &normalized)) {
             return Err(StoreError::Conflict(format!("'{normalized}' holds names the fleet itself answers for: ask an administrator")));
+        }
+        // a custom hostname another user serves: a zone at, above or below
+        // it would take its traffic (and its certificate) away from them
+        let under = |child: &str, parent: &str| child == parent || child.strip_suffix(parent).is_some_and(|rest| rest.ends_with('.'));
+        let owner_of = |zone_id: &str| d.zones.iter().find(|z| z.id == zone_id).and_then(|z| z.owner.clone());
+        if let Some(h) = d.custom_hostnames.iter().find(|h| {
+            let host = h.hostname.trim_end_matches('.').to_ascii_lowercase();
+            (under(&host, &normalized) || under(&normalized, &host)) && owner_of(&h.meta.zone_id) != owner
+        }) {
+            return Err(StoreError::Conflict(format!("'{normalized}' overlaps the custom hostname '{}' of another user: ask an administrator", h.hostname)));
         }
     }
     let zone = apply_create_zone(d, clock, sync_node, name, kind, default_ns)?;

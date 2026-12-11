@@ -359,6 +359,12 @@ impl Resolver {
             let known = snap.limited_offload.get(&n.name).copied().unwrap_or(0);
             if n.name == me { known.max(my_offload) } else { known }
         };
+        // Health first: shedding traffic must never leave only a dead node in
+        // the answer while healthy ones (even busy ones) are left out.
+        let up: Vec<&EdgeNode> = pool.iter().copied().filter(|n| self.health.is_up_node(n)).collect();
+        if !up.is_empty() {
+            pool = up;
+        }
         let before_limit = pool.len();
         // Always remove hard-limited (Tier 3) nodes first while any other node remains.
         let non_limited: Vec<&EdgeNode> = pool.iter().copied().filter(|n| state(n) < State::Limited).collect();
@@ -394,10 +400,6 @@ impl Resolver {
             }
         }
         let had_traffic_shed = pool.len() < before_limit;
-        let up: Vec<&EdgeNode> = pool.iter().copied().filter(|n| self.health.is_up_node(n)).collect();
-        if !up.is_empty() {
-            pool = up;
-        }
         let loc = self.geo.locate(client);
         let is_cn = loc.country.as_deref() == Some("CN");
         let tcp_blocked = |n: &EdgeNode, v6: bool| {
@@ -924,6 +926,27 @@ mod tests {
         r.store.delete_steering(&r.store.list_steering()[0].id).unwrap();
         r.store.delete_node(&nodes[0].id).unwrap();
         assert!(r.store.limited_nodes().is_empty());
+    }
+
+    #[test]
+    fn a_down_node_is_never_kept_alone_because_the_healthy_ones_are_busy() {
+        use crate::limits::State;
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        let r = setup();
+        for (name, ip) in [("us", "203.0.113.1"), ("eu", "203.0.113.2"), ("jp", "203.0.113.3")] {
+            r.store.save_node(None, json!({ "name": name, "ipv4": ip, "traffic_dns_gb": 1 })).unwrap();
+        }
+        // us and eu are past their DNS threshold, jp has no allowance but is down
+        r.store.set_limited_nodes(BTreeMap::from([("us".into(), State::DnsLimited), ("eu".into(), State::DnsLimited)])).unwrap();
+        r.health.set("us", true);
+        r.health.set("eu", true);
+        r.health.set("jp", false);
+        for _ in 0..20 {
+            let m = ask(&r, "app.example.com", rtype::A);
+            assert!(m.an > 0);
+            assert!(!contains(&m, &[203, 0, 113, 3]), "the down node must not be the answer");
+        }
     }
 
     #[test]
