@@ -13,6 +13,14 @@ use std::time::{Duration, Instant};
 
 /// A replica that has not reported for this long is considered gone.
 const FRESH: Duration = Duration::from_secs(60);
+/// How far behind this node's configuration a replica may be and still
+/// count as in sync for a roll-out: a change takes a few seconds to cross
+/// the fleet, and changes come all the time (telemetry, certificates), so
+/// a replica sampled at a moment's lag is not one whose configuration is stuck.
+pub(crate) const SYNC_LAG: Duration = Duration::from_secs(30);
+/// How long, and how many of, this node's own versions are remembered for that.
+const OWN_VERSIONS_FOR: Duration = Duration::from_secs(600);
+const OWN_VERSIONS_KEPT: usize = 512;
 /// Of how many runs of a node's process the reports are told apart: more
 /// than a day of restarts (updates roll through the fleet one node after the
 /// other) within the hours the reports are kept for the peers.
@@ -47,6 +55,9 @@ struct Peer {
     exe: PeerExe,
     /// What the replica last said about itself (see crate::node).
     status: Value,
+    /// A configuration version it runs that this node never had, and since
+    /// when it was seen running it (see [`Fleet::rollout_views`]).
+    apart: Option<(String, Instant)>,
 }
 
 /// A replica's word on its binary and on the releases it has tried.
@@ -84,6 +95,9 @@ pub struct Fleet {
     gfw: Mutex<HashMap<String, GfwStatus>>,
     /// Per replica: what it is to do when it next gets in touch.
     commands: Mutex<HashMap<String, Vec<String>>>,
+    /// This node's own recent configuration versions, oldest first, each
+    /// with when it was first seen here (see [`Fleet::rollout_views`]).
+    own_versions: Mutex<Vec<(String, Instant)>>,
 }
 
 impl Fleet {
@@ -206,6 +220,50 @@ impl Fleet {
             })
             .collect();
         views.sort_by(|a, b| a.name.cmp(&b.name));
+        views
+    }
+
+    /// The replicas as a roll-out sees them, as [`Fleet::views`], but in
+    /// sync when they run this node's configuration or one it had at most
+    /// [`SYNC_LAG`] ago, and also when they run one not known here for less
+    /// than that (a change made elsewhere, not here yet). Only a replica whose
+    /// configuration stays apart is out of sync: a change made anywhere in
+    /// the fleet no longer resets a node's soak for the seconds it takes to
+    /// reach it (meant to be called every few seconds, by the roll-out).
+    pub fn rollout_views(&self, version: &str, submission: &str, sha256: &str) -> Vec<crate::release::PeerView> {
+        self.rollout_views_at(version, submission, sha256, Instant::now())
+    }
+
+    fn rollout_views_at(&self, version: &str, submission: &str, sha256: &str, now: Instant) -> Vec<crate::release::PeerView> {
+        // this node's versions of the last minutes, each with when the next replaced it
+        let replaced: HashMap<String, Instant> = {
+            let mut own = self.own_versions.lock().unwrap();
+            if own.last().is_none_or(|(v, _)| v != version) {
+                own.push((version.to_string(), now));
+            }
+            let old = |at: &Instant| now.saturating_duration_since(*at) > OWN_VERSIONS_FOR;
+            while own.len() > OWN_VERSIONS_KEPT || own.get(1).is_some_and(|(_, next)| old(next)) {
+                own.remove(0);
+            }
+            own.windows(2).map(|w| (w[0].0.clone(), w[1].1)).collect()
+        };
+        let mut views = self.views(version, submission, sha256);
+        let mut peers = self.peers.lock().unwrap();
+        for view in &mut views {
+            let Some(p) = peers.get_mut(&view.name) else { continue };
+            let behind_since = if p.version == version {
+                None
+            } else if let Some(at) = replaced.get(&p.version) {
+                Some(*at)
+            } else {
+                // a version not known here (made elsewhere, not here yet, or apart): from when it was first seen so
+                if p.apart.as_ref().is_none_or(|(v, _)| *v != p.version) {
+                    p.apart = Some((p.version.clone(), now));
+                }
+                p.apart.as_ref().map(|(_, at)| *at)
+            };
+            view.in_sync = behind_since.is_none_or(|at| now.saturating_duration_since(at) < SYNC_LAG);
+        }
         views
     }
 
@@ -433,6 +491,33 @@ pub fn self_name(store: &Store, edge_ips: &[IpAddr], explicit: Option<&str>) -> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_roll_out_takes_a_replica_a_moment_behind_for_in_sync() {
+        let fleet = Fleet::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let in_sync = |version: &str, s: u64| fleet.rollout_views_at(version, "", "", at(s))[0].in_sync;
+        fleet.seen("au2", "v1", "0.1.0");
+        assert!(in_sync("v1", 0));
+        // this node got a change a moment ago: the replica has not got it yet
+        assert!(in_sync("v2", 2) && in_sync("v2", 20));
+        assert!(!fleet.views("v2", "", "")[0].in_sync, "views stay exact");
+        // ... and never gets it: out of sync once v1 is SYNC_LAG behind
+        assert!(!in_sync("v2", 2 + SYNC_LAG.as_secs()));
+        fleet.seen("au2", "v2", "0.1.0");
+        assert!(in_sync("v2", 40));
+        // changes one after the other, the replica always one behind: in sync
+        for (i, s) in (50..200).step_by(5).enumerate() {
+            fleet.seen("au2", &format!("w{i}"), "0.1.0");
+            assert!(in_sync(&format!("w{}", i + 1), s), "at {s}");
+        }
+        // a replica ahead of this node (a change made elsewhere) gets SYNC_LAG to be matched
+        fleet.seen("au2", "x", "0.1.0");
+        assert!(in_sync("y", 300) && in_sync("y", 320));
+        assert!(!in_sync("y", 300 + SYNC_LAG.as_secs()), "a configuration that stays apart is out of sync");
+        assert!(in_sync("x", 340), "back in sync as soon as they match");
+    }
 
     #[test]
     fn tracks_replicas_and_ignores_resent_reports() {
