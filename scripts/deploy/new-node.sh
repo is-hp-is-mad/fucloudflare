@@ -24,6 +24,10 @@
 #                      OLD in steering rules and the update order becomes NEW, then OLD's node record is
 #                      deleted. Without "apply" it only lists what it would change. What it changes is
 #                      kept in /root/nn-replace-OLD.json first.
+#   on a full node:    new-node.sh move NAME FROM TO [apply]
+#                      the A/AAAA records named NAME (in every zone) whose address is FROM are pointed
+#                      at TO instead, for a record "replace" leaves alone (e.g. the mail exchanger).
+#                      Without "apply" it only lists them; what it changes is kept in /root/nn-move-NAME.json.
 set -euo pipefail
 trap 'echo "exit $?"' EXIT
 [ "$(id -u)" = 0 ] || { echo "!!!! run as root"; exit 5; }
@@ -313,6 +317,54 @@ call("DELETE", "/nodes/%s" % o["id"])
 print("  done: %s replaced by %s" % (old, new))
 PY
     ;;
+move)
+    set -a; . /etc/fucf/fucf.env; set +a
+    python3 - "$2" "$3" "$4" "${5:-}" <<'PY'
+import json, os, sys, urllib.request
+name, frm, to, apply = sys.argv[1].lower().rstrip("."), sys.argv[2], sys.argv[3], sys.argv[4] == "apply"
+api = "http://127.0.0.1:8787/client/v4"
+def call(method, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    r = urllib.request.Request(api + path, data=data, method=method, headers={"Authorization": "Bearer " + os.environ["FUCF_API_TOKEN"], "content-type": "application/json"})
+    try:
+        return json.load(urllib.request.urlopen(r, timeout=30))["result"]
+    except urllib.error.HTTPError as e:
+        sys.exit("!!!! %s %s: %s %s" % (method, path, e.code, e.read()[:300].decode(errors="replace")))
+if (":" in frm) != (":" in to):
+    sys.exit("!!!! %s and %s are not the same kind of address" % (frm, to))
+plan = []
+for z in call("GET", "/zones?per_page=500"):
+    page = 1
+    while True:
+        recs = call("GET", "/zones/%s/dns_records?per_page=500&page=%d" % (z["id"], page))
+        for r in recs:
+            if r.get("type") in ("A", "AAAA") and r["name"].lower().rstrip(".") == name:
+                if r.get("content") == frm:
+                    plan.append((z, r))
+                elif r.get("content") == to:
+                    print("  %s %s %s already at %s" % (z["name"], r["type"], r["name"], to))
+        if len(recs) < 500:
+            break
+        page += 1
+if not plan:
+    sys.exit("!!!! no A/AAAA record named %s at %s" % (name, frm))
+for z, r in plan:
+    print("  record %s %s %s: %s -> %s" % (z["name"], r["type"], r["name"], frm, to))
+if not apply:
+    print("(nothing changed: add 'apply' to do it)")
+    sys.exit(0)
+path = "/root/nn-move-%s.json" % name
+old = []
+if os.path.exists(path):
+    old = json.load(open(path))
+with open(path, "w") as f:
+    json.dump(old + [{"zone": z["id"], "id": r["id"], "content": frm} for z, r in plan], f, indent=1)
+print("  kept what changes in %s" % path)
+for z, r in plan:
+    call("PATCH", "/zones/%s/dns_records/%s" % (z["id"], r["id"]), {"content": to})
+print("  done: %s %s -> %s" % (name, frm, to))
+PY
+    ;;
 status)
     . /etc/fucf/fucf.env
     systemctl is-active fucf
@@ -324,5 +376,5 @@ for name, p in sorted((r.get("peers") or {}).items()):
     print("  %-4s %-7s %-9s %s" % (name, "online" if p.get("online") else "OFFLINE", "in sync" if p.get("in_sync") else "DIFFERENT", (p.get("exe") or "")[:12]))
 '
     ;;
-*) echo "usage: $0 look | keygen | env | seal PUBKEY | install NAME TAG SHA256 SEALED [REF] | status | dns [ZONES] | probe NODE | replace OLD NEW [apply]"; exit 2 ;;
+*) echo "usage: $0 look | keygen | env | seal PUBKEY | install NAME TAG SHA256 SEALED [REF] | status | dns [ZONES] | probe NODE | replace OLD NEW [apply] | move NAME FROM TO [apply]"; exit 2 ;;
 esac
