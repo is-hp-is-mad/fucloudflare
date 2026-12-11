@@ -619,7 +619,7 @@ impl PeerSync {
         limit: Duration,
     ) -> Result<bytes::Bytes, String> {
         use http_body_util::BodyExt;
-        let exchange = async {
+        let exchange = |method: hyper::Method, body: Option<Vec<u8>>| async move {
             let mut req = hyper::Request::builder()
                 .method(method)
                 .uri(format!("/client/v4{path}"))
@@ -633,17 +633,28 @@ impl PeerSync {
             if body.is_some() {
                 req = req.header("content-type", "application/json");
             }
-            let req = req.body(crate::edge::full(body.unwrap_or_default())).map_err(|e| e.to_string())?;
-            let resp = self.edge.upstream.send(target, req).await.map_err(|e| format!("{e:?}"))?;
+            let req = req.body(crate::edge::full(body.unwrap_or_default())).map_err(|e| Failed::Other(e.to_string()))?;
+            let resp = self.edge.upstream.send(target, req).await.map_err(|e| match e {
+                crate::edge::upstream::UpstreamError::Down(_) | crate::edge::upstream::UpstreamError::Other(_) => Failed::Connection(format!("{e:?}")),
+                _ => Failed::Other(format!("{e:?}")),
+            })?;
             let status = resp.status();
-            let bytes = resp.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
+            let bytes = resp.into_body().collect().await.map_err(|e| Failed::Other(e.to_string()))?.to_bytes();
             if !status.is_success() {
-                return Err(format!("peer answered {status}"));
+                return Err(Failed::Other(format!("peer answered {status}")));
             }
             Ok(bytes)
         };
+        let exchange = async {
+            match exchange(method.clone(), body.clone()).await {
+                // A connection kept from an earlier call may be closed by the peer just as
+                // it is used again: a read asks once more, on a new connection.
+                Err(Failed::Connection(_)) if method == hyper::Method::GET => exchange(method, body).await,
+                res => res,
+            }
+        };
         match tokio::time::timeout(limit, exchange).await {
-            Ok(res) => res,
+            Ok(res) => res.map_err(Failed::into_string),
             Err(_) => Err("timed out".into()),
         }
     }
@@ -1260,6 +1271,20 @@ impl PeerSync {
             if just_adopted {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+        }
+    }
+}
+
+/// How a call to a peer failed: on the connection (before any answer), or otherwise.
+enum Failed {
+    Connection(String),
+    Other(String),
+}
+
+impl Failed {
+    fn into_string(self) -> String {
+        match self {
+            Failed::Connection(s) | Failed::Other(s) => s,
         }
     }
 }

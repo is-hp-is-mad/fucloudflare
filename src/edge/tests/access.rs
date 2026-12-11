@@ -549,6 +549,9 @@ async fn id_tokens_must_come_from_the_issuer_for_us_with_our_nonce() {
     p.issue(code, json!({ "access_token": "at" }), "not-the-challenge");
     let r = send(&env, "GET", TEAM, &format!("/cdn-cgi/access/callback?code={code}&state={}", percent_encoding::utf8_percent_encode(&query_of(&authorize, "state"), percent_encoding::NON_ALPHANUMERIC)), &format!("Cookie: {flow}\r\n"), "").await;
     assert_eq!(r.status, 502, "{}", r.body);
+    // the page says what kind of refusal it was, and nothing of the code or the provider's words
+    assert!(r.body.contains("授权码无效或已过期"), "{}", r.body);
+    assert!(!r.body.contains(code) && !r.body.contains("token_exchange") && !r.body.contains("invalid_grant"), "{}", r.body);
     // signed in fine, but the policy does not let the account through
     let r = attempt(&|c| c["email"] = json!("mallory@example.com")).await;
     assert_eq!(r.status, 403);
@@ -583,4 +586,51 @@ async fn cdn_cgi_paths_and_dot_segments_do_not_get_round_access() {
         .save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "starts_with(http.request.uri.path, \"/cdn-cgi/hello/blocked\")", "action": "block" }), true)
         .unwrap();
     assert_eq!(get(&env, "example.com", "/cdn-cgi/hello/blocked").await.status, 403);
+}
+
+#[tokio::test]
+async fn a_workers_fetch_reaches_what_access_guards_only_with_its_own_visitors_session() {
+    let (env, p, app_id) = setup_access(admin_app()).await;
+    let snap = env.store.snapshot();
+    let fetch = |parent: ReqInfo, headers: Vec<(String, String)>, path: &'static str| {
+        let (edge, snap) = (env.edge.clone(), snap.clone());
+        async move { edge.subrequest(&snap, &parent, "GET", &format!("http://example.com{path}"), headers, Bytes::new()).await.unwrap() }
+    };
+    // no session: a 401 from the edge, neither the cache nor the origin answers
+    let hits = env.hits.load(Ordering::SeqCst);
+    let (status, _, body) = fetch(ReqInfo::default(), vec![], "/admin/secret").await;
+    assert_eq!(status, 401, "{}", String::from_utf8_lossy(&body));
+    // an identity of its own making does not open it, and a forged session neither
+    let forged = vec![("cf-access-jwt-assertion".to_string(), "forged".to_string()), ("cookie".to_string(), "fucf_access=forged".to_string())];
+    assert_eq!(fetch(ReqInfo::default(), forged, "/admin/secret").await.0, 401);
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits, "the origin heard nothing");
+
+    // the Worker's visitor signed in: the Worker reaches what they may, uncached,
+    // and the origin hears the identity Access found, not one the Worker made up
+    let session = sign_in(&env, &p, "/admin", "alice@example.com").await;
+    let visitor = ReqInfo { host: "example.com".into(), headers: vec![("cf-access-jwt-assertion".into(), session.clone())], ..Default::default() };
+    let claimed = vec![("cf-access-authenticated-user-email".to_string(), "root@example.com".to_string())];
+    let (status, headers, body) = fetch(visitor.clone(), claimed, "/echo-headers").await;
+    let body = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("cf-access-authenticated-user-email: alice@example.com") && !body.contains("root@example.com"), "{body}");
+    assert!(headers.iter().all(|(k, v)| k != "fcf-cache-status" || v != "HIT"));
+    for _ in 0..2 {
+        let hits = env.hits.load(Ordering::SeqCst);
+        let (status, headers, _) = fetch(visitor.clone(), vec![], "/admin/cached").await;
+        assert_eq!(status, 200);
+        assert!(headers.iter().all(|(k, v)| k != "fcf-cache-status" || v != "HIT"), "{headers:?}");
+        assert_eq!(env.hits.load(Ordering::SeqCst), hits + 1, "from the origin every time");
+    }
+    // nor did the signed-in fetch leave a copy for the next one without a session
+    assert_eq!(fetch(ReqInfo::default(), vec![], "/admin/cached").await.0, 401);
+    // the session as a cookie of the fetch itself does the same
+    let cookie = vec![("cookie".to_string(), format!("fucf_access={session}"))];
+    assert_eq!(fetch(ReqInfo::default(), cookie, "/admin/x").await.0, 200);
+
+    // an account the policy now excludes: 403, never the page
+    env.store.save_item::<AccessApp>(&env.zone, Some(&app_id), json!({ "exclude": { "emails": ["alice@example.com"] } }), false).unwrap();
+    let (edge, snap) = (env.edge.clone(), env.store.snapshot());
+    let (status, _, _) = edge.subrequest(&snap, &visitor, "GET", "http://example.com/admin/x", vec![], Bytes::new()).await.unwrap();
+    assert_eq!(status, 403);
 }

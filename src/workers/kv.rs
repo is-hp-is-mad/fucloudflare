@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const MAX_KEY_BYTES: usize = 512;
 pub const MAX_VALUE_BYTES: usize = 25 * 1024 * 1024;
@@ -105,6 +106,10 @@ pub struct KvStore {
     limits: std::sync::OnceLock<LimitsSource>,
     /// How writes reach a namespace's primary on another node.
     forward: std::sync::OnceLock<Arc<dyn Forward>>,
+    /// Keys the primary lately said it lacks too, and primaries lately not
+    /// reached, with when: not asked again for a while (see `ask_primary`).
+    misses: Mutex<HashMap<(String, String), Instant>>,
+    unreached: Mutex<HashMap<String, Instant>>,
 }
 
 fn now_iso() -> String {
@@ -161,6 +166,15 @@ fn validate_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// How long a read waits for a namespace's primary (see `KvStore::ask_primary`).
+const PRIMARY_READ_LIMIT: Duration = Duration::from_millis(1500);
+/// How long a key the primary lacked is not asked for again.
+const MISS_KEPT: Duration = Duration::from_secs(10);
+/// How long a primary that did not answer a read is not asked again.
+const UNREACHED_KEPT: Duration = Duration::from_secs(30);
+/// How many such keys are remembered at most.
+const MISSES_HELD: usize = 10_000;
+
 impl KvStore {
     pub fn open(dir: PathBuf, clock: Arc<HlcClock>, sync_node: String) -> anyhow::Result<Arc<Self>> {
         crate::auth::private_dir(&dir)?;
@@ -184,6 +198,8 @@ impl KvStore {
             mem_blobs: Mutex::new(HashMap::new()),
             limits: std::sync::OnceLock::new(),
             forward: std::sync::OnceLock::new(),
+            misses: Mutex::default(),
+            unreached: Mutex::default(),
         }))
     }
 
@@ -200,6 +216,8 @@ impl KvStore {
             mem_blobs: Mutex::new(HashMap::new()),
             limits: std::sync::OnceLock::new(),
             forward: std::sync::OnceLock::new(),
+            misses: Mutex::default(),
+            unreached: Mutex::default(),
         })
     }
 
@@ -367,6 +385,76 @@ impl KvStore {
         }
     }
 
+    /// A key this node does not hold, asked of its namespace's primary,
+    /// which every write goes through: what another node wrote moments ago
+    /// (an authorization code the sign-in's callback lands elsewhere for)
+    /// is read before gossip brings it. A key deleted here is not asked
+    /// for; a key held here is never asked for, so a hit costs what it did.
+    /// A miss on a node that is not the primary costs one round trip, at
+    /// most `PRIMARY_READ_LIMIT`; then nothing for `MISS_KEPT` when the
+    /// primary lacks it too, or for `UNREACHED_KEPT` when it did not answer
+    /// (an older build, down, slow): the read is then the miss it was.
+    fn ask_primary(&self, ns_id: &str, key: &str) -> Option<(Bytes, Option<Value>)> {
+        let f = self.forward.get()?.clone();
+        let primary = self.placement(ns_id).map(|p| p.node).filter(|n| !n.is_empty() && *n != f.me())?;
+        {
+            let idx = self.index.lock().unwrap();
+            if idx.entry_tombstones.get(ns_id).is_some_and(|m| m.contains_key(key)) {
+                return None;
+            }
+        }
+        let now = Instant::now();
+        let id = (ns_id.to_string(), key.to_string());
+        if self.unreached.lock().unwrap().get(&primary).is_some_and(|t| now.duration_since(*t) < UNREACHED_KEPT)
+            || self.misses.lock().unwrap().get(&id).is_some_and(|t| now.duration_since(*t) < MISS_KEPT)
+        {
+            return None;
+        }
+        let req = json!({ "store": "kv", "op": "get", "ns_id": ns_id, "key": key });
+        let v = match f.call_within(&primary, req, PRIMARY_READ_LIMIT) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("KV read of a key not here: {primary} not asked again for a while: {e}");
+                self.unreached.lock().unwrap().insert(primary, now);
+                return None;
+            }
+        };
+        let entry = (v["found"] == json!(true)).then(|| KvSyncEntry::deserialize(&v["entry"]).ok()).flatten();
+        let Some(entry) = entry.filter(|e| e.ns_id == ns_id && e.key == key && e.expiration.is_none_or(|exp| exp > now_secs())) else {
+            let mut misses = self.misses.lock().unwrap();
+            if misses.len() >= MISSES_HELD {
+                misses.retain(|_, t| now.duration_since(*t) < MISS_KEPT);
+                if misses.len() >= MISSES_HELD {
+                    misses.clear();
+                }
+            }
+            misses.insert(id, now);
+            return None;
+        };
+        let value = B64.decode(&entry.value_b64).ok()?;
+        let metadata = entry.metadata.clone();
+        // kept here as a write the primary made is (gossip would bring it the same way)
+        self.adopt(&json!({ "delta": { "entries": [entry] } }));
+        Some((Bytes::from(value), metadata))
+    }
+
+    /// The answer to `ask_primary`: the key as this node holds it.
+    fn held(&self, ns_id: &str, key: &str) -> Result<Value, String> {
+        validate_key(key)?;
+        let entry = {
+            let idx = self.index.lock().unwrap();
+            idx.entries.get(ns_id).and_then(|m| m.get(key)).cloned()
+        };
+        let Some(entry) = entry.filter(|e| e.expiration.is_none_or(|exp| exp > now_secs())) else {
+            return Ok(json!({ "found": false }));
+        };
+        let Some(bytes) = self.read_blob(ns_id, key)? else {
+            return Ok(json!({ "found": false }));
+        };
+        let entry = KvSyncEntry { ns_id: ns_id.into(), key: key.into(), expiration: entry.expiration, metadata: entry.metadata, value_b64: B64.encode(&bytes), sync: entry.sync };
+        Ok(json!({ "found": true, "entry": entry }))
+    }
+
     /// Wait until another node holds the write just made here (see
     /// crate::sync::Durability).
     fn durable(&self) -> Result<(), String> {
@@ -451,6 +539,8 @@ impl KvStore {
                 self.durable().map_err(refused)?;
                 Ok(json!({ "sync": sync }))
             }
+            // a read of a key the asking node lacks (`ask_primary`): what is here, never sent on
+            "get" => self.held(&s("ns_id"), &s("key")).map_err(refused),
             "copy_ns" => {
                 let copied = self.copy_here(&s("from"), &s("to")).map_err(refused)?;
                 self.durable().map_err(refused)?;
@@ -643,7 +733,7 @@ impl KvStore {
             idx.entries.get(ns_id).and_then(|m| m.get(key)).cloned()
         };
         let Some(entry) = entry else {
-            return Ok(None);
+            return Ok(self.ask_primary(ns_id, key));
         };
         if entry.expiration.is_some_and(|exp| exp <= now) {
             return Ok(None);

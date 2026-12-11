@@ -5401,7 +5401,8 @@ async fn replication_storage(State(st): St, axum::Extension(who): Who, headers: 
         // an accelerate node sends on its Workers' writes, and reads copies
         let (store, op) = (req["store"].as_str(), req["op"].as_str());
         let id = match (store, op) {
-            (Some("kv"), Some("put" | "delete")) => req["ns_id"].as_str(),
+            // (a get: a key it lacks, read at the primary, crate::workers::kv)
+            (Some("kv"), Some("put" | "delete" | "get")) => req["ns_id"].as_str(),
             (Some("d1"), Some("run" | "snapshot")) => req["db_id"].as_str(),
             _ => return Err(ApiError(StatusCode::FORBIDDEN, 2010, "accelerate nodes only send writes on".into())),
         };
@@ -5422,10 +5423,13 @@ async fn replication_storage(State(st): St, axum::Extension(who): Who, headers: 
         }
     }
     let (kv, d1) = (kv_store(&st)?, d1_store(&st)?);
+    let read = req["store"] == "kv" && req["op"] == "get";
     let answer = tokio::task::spawn_blocking(move || crate::sync::storage::serve(&kv, &d1, &req))
         .await
         .map_err(|e| bad(e.to_string()))?;
-    wake_push(&st);
+    if !read {
+        wake_push(&st);
+    }
     ok(answer)
 }
 

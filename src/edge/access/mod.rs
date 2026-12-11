@@ -361,6 +361,45 @@ pub async fn gate(edge: &Arc<Edge>, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate 
     Gate::Stop(redirect(&format!("https://{}/cdn-cgi/access/login?request={}", settings.team_host, enc(&sealed))))
 }
 
+/// Decide a Worker's `fetch()` to a host of `zone` (crate::edge's
+/// `subrequest_from`), which reaches that host's Worker, cache and origin
+/// without passing the front door [`gate`] stands at. As for a visitor, but
+/// never a sign-in (nobody would follow it): the session is one the
+/// Worker's own visitor brought, its cookie or the `Cf-Access-Jwt-Assertion`
+/// the gate gave the Worker, in the request the Worker makes or in the one
+/// it was run for (`parent`). A session holds for its application and host
+/// only, so a Worker reaches what its visitor may reach and nothing more.
+pub fn gate_subrequest(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, headers: &HeaderMap, parent: &HeaderMap) -> Gate {
+    if zone.access.is_empty() {
+        return Gate::Open;
+    }
+    let refused = |status: u16, error: &str, why: &str| Gate::Stop(json_answer(status, &json!({ "success": false, "error": error, "message": why })));
+    let app = match app::pick(&zone.access, host, path) {
+        Pick::None => return Gate::Open,
+        Pick::Ambiguous => return refused(403, "access_denied", "this address is covered by two Access applications"),
+        Pick::App(a) => a,
+    };
+    match app.decision.as_str() {
+        BYPASS => return Gate::Open,
+        ALLOW => {}
+        DENY => return refused(403, "access_denied", "nobody may open this address"),
+        _ => return refused(403, "access_denied", "this address is not open"),
+    }
+    let now = unix_now();
+    let ring = &snap.access_keys;
+    let carried = |h: &'_ HeaderMap| -> Vec<String> {
+        let asserted = h.get_all("cf-access-jwt-assertion").iter().filter_map(|v| v.to_str().ok()).map(str::to_string);
+        cookies(h, COOKIE).map(str::to_string).chain(asserted).collect()
+    };
+    let tokens = carried(headers).into_iter().chain(carried(parent));
+    let session = tokens.filter_map(|t| keys::check_session(ring, &t, &app.meta.id, host, now).map(|s| (s, t))).next();
+    match session {
+        Some((session, token)) if app.admits(&session.identity) => Gate::Signed(Signed { email: session.identity.email.clone(), token }),
+        Some(_) => refused(403, "access_denied", "the account signed in here may not open this address"),
+        None => refused(401, "access_required", "sign in to this site first"),
+    }
+}
+
 /// Whether [`gate`] would send this request to a sign-in, which seals with
 /// the private keys: an application that lets only some through, no session
 /// for it, a page load. A node the private keys were withheld from
@@ -598,7 +637,12 @@ async fn callback(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap
         Ok(t) => t,
         Err(code) => {
             tracing::warn!("access: the code exchange failed: {code}");
-            return clear_flow(page(502, "Sign-in failed · 登录失败", "<p>The identity provider did not accept the sign-in. · 身份提供方拒绝了此次登录。</p>"));
+            // (the visitor gets only the kind of refusal; what exactly, the log above)
+            return clear_flow(page(
+                502,
+                "Sign-in failed · 登录失败",
+                &format!("<p>The identity provider did not accept the sign-in. · 身份提供方拒绝了此次登录。</p><p>{}</p>", refusal_kind(&code)),
+            ));
         }
     };
     let claims = match who_signed_in(edge, &disc, &settings, &flow.n, &tokens, now).await {
@@ -618,6 +662,28 @@ async fn callback(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap
     let grant = Grant { app: app.meta.id.clone(), host: state.host.clone(), ret: state.ret.clone(), id, iat: now, exp: now + GRANT_SECS, jti };
     let Some(sealed) = ring.seal(GRANT, &grant) else { return clear_flow(page(503, "Sign-in unavailable · 无法登录", TRY_LATER)) };
     clear_flow(redirect(&format!("https://{}/cdn-cgi/access/authorized?grant={}", state.host, enc(&sealed))))
+}
+
+/// What a visitor is told of a failed code exchange (`code`, see
+/// [`crate::oauth::exchange_at`]): only its kind, never a code, token,
+/// secret, node or what the provider wrote.
+fn refusal_kind(code: &str) -> &'static str {
+    let mut parts = code.split(':');
+    match (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or("")) {
+        ("token_exchange_rejected", _, "expired") => "The sign-in code was not valid or had expired. · 授权码无效或已过期。",
+        ("token_exchange_rejected", _, "used") => "The sign-in code had been used already. · 授权码已被使用。",
+        ("token_exchange_rejected", "invalid_client", _) | ("token_exchange_rejected", _, "client") => {
+            "The identity provider does not accept this site's client ID or secret. · 身份提供方不认可此站点的客户端 ID 或密钥。"
+        }
+        ("token_exchange_rejected", _, "redirect_uri") => "The callback address did not match. · 回调地址不一致。",
+        ("token_exchange_rejected", _, "pkce") => "The sign-in check (PKCE) failed. · 登录校验（PKCE）未通过。",
+        ("token_exchange_rejected", _, "user") => "The account was not found at the identity provider. · 身份提供方找不到该账号。",
+        ("token_exchange_rejected", _, _) => "The identity provider refused the sign-in code. · 身份提供方拒绝了授权码。",
+        ("token_exchange_failed", "timeout", _) => "The identity provider did not answer in time. · 身份提供方响应超时。",
+        ("token_exchange_failed", "worker", _) => "The identity provider failed on this server. · 身份提供方在此服务器上出错。",
+        ("token_exchange_failed", _, _) => "The identity provider could not be reached. · 无法连接身份提供方。",
+        _ => "The identity provider's answer could not be read. · 无法读取身份提供方的答复。",
+    }
 }
 
 /// The claims of whoever signed in: the ID token's, checked against the
@@ -784,6 +850,30 @@ fn identity(edge: &Edge, host: &str, headers: &HeaderMap) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_exchange_is_told_by_its_kind_only() {
+        let cases = [
+            ("token_exchange_rejected:invalid_grant:expired", "授权码无效或已过期"),
+            ("token_exchange_rejected:invalid_grant:used", "授权码已被使用"),
+            ("token_exchange_rejected:invalid_client", "客户端 ID 或密钥"),
+            ("token_exchange_rejected:invalid_grant:client", "客户端 ID 或密钥"),
+            ("token_exchange_rejected:invalid_grant:redirect_uri", "回调地址不一致"),
+            ("token_exchange_rejected:invalid_grant:pkce", "PKCE"),
+            ("token_exchange_rejected:invalid_grant:user", "找不到该账号"),
+            ("token_exchange_rejected:http_500", "拒绝了授权码"),
+            ("token_exchange_failed:timeout", "响应超时"),
+            ("token_exchange_failed:worker", "此服务器上出错"),
+            ("token_exchange_failed:connect", "无法连接"),
+            ("invalid_token_response", "无法读取"),
+        ];
+        for (code, says) in cases {
+            let told = refusal_kind(code);
+            assert!(told.contains(says), "{code}: {told}");
+            // nothing of the code itself, nor anything that looks like an error word
+            assert!(!told.contains("token_exchange") && !told.contains("invalid_") && !told.contains(':'), "{code}: {told}");
+        }
+    }
 
     #[test]
     fn only_paths_of_the_same_host_are_returned_to() {

@@ -118,17 +118,30 @@ pub enum Trouble {
 /// discovery answers are a few KiB.
 pub const MAX_ANSWER: usize = 1 << 20;
 
+/// How long a request to an issuer that is a Worker of this fleet may take
+/// when run on this node.
+pub const ISSUER_WORKER_LIMIT: Duration = Duration::from_secs(25);
+
 /// One request to the issuer: run on this node when the issuer is a Worker
 /// of this fleet, such as the built-in auth service (see
 /// [`Edge::fleet_worker_answer`]), else through this node's own upstream
 /// client.
 pub async fn send(edge: &Arc<Edge>, url: &str, method: Method, headers: Vec<(&str, String)>, body: Bytes) -> Result<(StatusCode, Bytes), Trouble> {
     use http_body_util::BodyExt;
-    if let Some(answer) = edge.fleet_worker_answer(&method, url, &headers, &body).await {
-        return answer.map_err(|e| {
-            tracing::warn!("the issuer's Worker on this node: {e}");
-            Trouble::Transport("worker", e)
-        });
+    // (a Worker run has no wall clock of its own: one stuck on a write to a
+    // far primary would hold the visitor's page until the browser gives up)
+    match tokio::time::timeout(ISSUER_WORKER_LIMIT, edge.fleet_worker_answer(&method, url, &headers, &body)).await {
+        Ok(Some(answer)) => {
+            return answer.map_err(|e| {
+                tracing::warn!("the issuer's Worker on this node: {e}");
+                Trouble::Transport("worker", e)
+            })
+        }
+        Ok(None) => {}
+        Err(_) => {
+            tracing::warn!("the issuer's Worker on this node did not answer in {} s", ISSUER_WORKER_LIMIT.as_secs());
+            return Err(Trouble::Transport("timeout", format!("the issuer's Worker did not answer in {} s", ISSUER_WORKER_LIMIT.as_secs())));
+        }
     }
     let uri: hyper::Uri = url.parse().map_err(|e| Trouble::Url(format!("invalid URL: {e}")))?;
     let path_q = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
