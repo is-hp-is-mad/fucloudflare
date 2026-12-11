@@ -598,7 +598,12 @@ async fn callback(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap
         Ok(t) => t,
         Err(code) => {
             tracing::warn!("access: the code exchange failed: {code}");
-            return clear_flow(page(502, "Sign-in failed · 登录失败", "<p>The identity provider did not accept the sign-in. · 身份提供方拒绝了此次登录。</p>"));
+            // (the reason is one of oauth's own words, never what the provider wrote)
+            return clear_flow(page(
+                502,
+                "Sign-in failed · 登录失败",
+                &format!("<p>The identity provider did not accept the sign-in. · 身份提供方拒绝了此次登录。</p><p><code>{}</code></p>", esc(&code)),
+            ));
         }
     };
     let claims = match who_signed_in(edge, &disc, &settings, &flow.n, &tokens, now).await {

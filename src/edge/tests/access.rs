@@ -549,6 +549,8 @@ async fn id_tokens_must_come_from_the_issuer_for_us_with_our_nonce() {
     p.issue(code, json!({ "access_token": "at" }), "not-the-challenge");
     let r = send(&env, "GET", TEAM, &format!("/cdn-cgi/access/callback?code={code}&state={}", percent_encoding::utf8_percent_encode(&query_of(&authorize, "state"), percent_encoding::NON_ALPHANUMERIC)), &format!("Cookie: {flow}\r\n"), "").await;
     assert_eq!(r.status, 502, "{}", r.body);
+    // the page says why, in oauth's own words, so that it can be told without the node's log
+    assert!(r.body.contains("<code>token_exchange_rejected:invalid_grant:expired</code>"), "{}", r.body);
     // signed in fine, but the policy does not let the account through
     let r = attempt(&|c| c["email"] = json!("mallory@example.com")).await;
     assert_eq!(r.status, 403);
