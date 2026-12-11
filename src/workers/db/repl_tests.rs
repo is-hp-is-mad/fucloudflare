@@ -15,6 +15,8 @@ struct Net {
     witness: Mutex<Option<String>>,
     /// What each node last took from each other: (epoch, rev).
     seen: Mutex<HashMap<(String, String, &'static str), (String, u64)>>,
+    /// The KV reads sent to a primary, as (from, to, key).
+    reads: Mutex<Vec<(String, String, String)>>,
 }
 
 struct Fake {
@@ -33,6 +35,9 @@ impl Forward for Fake {
     }
 
     fn call(&self, node: &str, req: Value) -> Result<Value, Fwd> {
+        if req["store"] == "kv" && req["op"] == "get" {
+            self.net.reads.lock().unwrap().push((self.me.clone(), node.to_string(), req["key"].as_str().unwrap_or_default().to_string()));
+        }
         {
             let down = self.net.down.lock().unwrap();
             if down.contains(node) || down.contains(&self.me) {
@@ -96,7 +101,7 @@ fn push(net: &Arc<Net>, from: &str, to: &str) {
 }
 
 fn fleet(names: &[&str]) -> Arc<Net> {
-    let net = Arc::new(Net { nodes: Mutex::default(), down: Mutex::default(), witness: Mutex::default(), seen: Mutex::default() });
+    let net = Arc::new(Net { nodes: Mutex::default(), down: Mutex::default(), witness: Mutex::default(), seen: Mutex::default(), reads: Mutex::default() });
     for name in names {
         add_node(&net, name, None);
     }
@@ -628,4 +633,54 @@ fn a_node_cut_off_takes_nothing_over() {
     let fake = Fake { me: "a".into(), net: net.clone() };
     storage::fail_over(&kv(&net, "a"), &d1(&net, "a"), &fake);
     assert_eq!(d1(&net, "a").placement(&db.id).unwrap().node, "c");
+}
+
+#[test]
+fn a_kv_key_not_here_yet_is_read_from_the_primary_and_only_then() {
+    let net = fleet(&["a", "b", "c"]);
+    let ns = kv(&net, "c").create_namespace("auth").unwrap();
+    gossip(&net);
+    let (a, c) = (kv(&net, "a"), kv(&net, "c"));
+    let reads = || net.reads.lock().unwrap().clone();
+
+    // written on the primary moments ago, nothing gossiped yet: a reads it all the same
+    c.put(&ns.id, "code:1", b"alice", None, Some(300), Some(json!({ "n": 1 }))).unwrap();
+    let (value, meta) = a.get_with_metadata(&ns.id, "code:1").unwrap().expect("read from the primary");
+    assert_eq!((value.as_ref(), meta), (&b"alice"[..], Some(json!({ "n": 1 }))));
+    assert_eq!(reads(), vec![("a".to_string(), "c".to_string(), "code:1".to_string())]);
+    // and keeps it: the next read is a hit here, with the primary gone too
+    net.down.lock().unwrap().insert("c".into());
+    assert_eq!(a.get_with_metadata(&ns.id, "code:1").unwrap().unwrap().0.as_ref(), b"alice");
+    assert_eq!(reads().len(), 1, "a hit asks nobody");
+    net.down.lock().unwrap().clear();
+
+    // the primary itself, and a key held here, never ask
+    c.put(&ns.id, "k", b"v", None, None, None).unwrap();
+    assert!(c.get_with_metadata(&ns.id, "nothing").unwrap().is_none());
+    gossip(&net);
+    assert!(a.get_with_metadata(&ns.id, "k").unwrap().is_some());
+    assert_eq!(reads().len(), 1);
+
+    // a key nobody has: asked once, then a plain miss for a while
+    assert!(a.get_with_metadata(&ns.id, "nothing").unwrap().is_none());
+    assert!(a.get_with_metadata(&ns.id, "nothing").unwrap().is_none());
+    assert_eq!(reads().iter().filter(|r| r.2 == "nothing").count(), 1);
+
+    // an expired key on the primary is no answer either
+    c.put(&ns.id, "old", b"x", Some(crate::sync::clock::unix_ms() / 1000 - 5), None, None).unwrap();
+    assert!(a.get_with_metadata(&ns.id, "old").unwrap().is_none());
+
+    // a key deleted here is not asked for
+    a.delete(&ns.id, "k").unwrap();
+    assert!(a.get_with_metadata(&ns.id, "k").unwrap().is_none());
+    assert!(!reads().iter().any(|r| r.2 == "k"));
+
+    // the primary does not answer: the read is the miss it was, and the primary
+    // is not asked again for a while, even for other keys
+    net.down.lock().unwrap().insert("c".into());
+    let b = kv(&net, "b");
+    let before = reads().len();
+    assert!(b.get_with_metadata(&ns.id, "gone:1").unwrap().is_none());
+    assert!(b.get_with_metadata(&ns.id, "gone:2").unwrap().is_none());
+    assert_eq!(reads().len(), before + 1);
 }

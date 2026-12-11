@@ -85,6 +85,10 @@ pub trait Forward: Send + Sync {
     fn leader(&self) -> String;
     /// Send a storage request to `node` and wait for its answer.
     fn call(&self, node: &str, req: Value) -> Result<Value, Fwd>;
+    /// [`Forward::call`], given up after `limit` (a read that may not wait long).
+    fn call_within(&self, node: &str, req: Value, _limit: Duration) -> Result<Value, Fwd> {
+        self.call(node, req)
+    }
     /// Wait until another node holds what this node just wrote (see
     /// crate::sync::Durability): `Err` only when that is required and did
     /// not happen in time (the write stays here and is pushed later).
@@ -287,6 +291,14 @@ impl Forward for NetForward {
             return Err(Fwd::Unreachable("no primary known".into()));
         }
         block_on(self.call_async(node, req)).unwrap_or_else(|| Err(Fwd::Unreachable("not inside the runtime".into())))
+    }
+
+    fn call_within(&self, node: &str, req: Value, limit: Duration) -> Result<Value, Fwd> {
+        if node.is_empty() {
+            return Err(Fwd::Unreachable("no primary known".into()));
+        }
+        let within = async { tokio::time::timeout(limit, self.call_async(node, req)).await.unwrap_or_else(|_| Err(Fwd::Unreachable(format!("{node} did not answer in {limit:?}")))) };
+        block_on(within).unwrap_or_else(|| Err(Fwd::Unreachable("not inside the runtime".into())))
     }
 
     fn replicated(&self) -> Result<(), String> {
