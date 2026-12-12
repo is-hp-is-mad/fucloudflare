@@ -106,6 +106,8 @@ pub struct IndexEntry {
     pub file_path: String,
     /// Lowercase, as the index has it.
     pub severity: String,
+    /// `Info.Classification.CVSSScore` (see [`super::parse_cvss`]).
+    pub cvss: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +124,9 @@ struct IndexLine {
 struct IndexInfo {
     #[serde(default, rename = "Severity")]
     severity: String,
+    /// Read loosely: a line whose classification is odd keeps its template.
+    #[serde(default, rename = "Classification")]
+    classification: serde_json::Value,
 }
 
 /// A template path the index may name: relative, plain characters, under
@@ -151,7 +156,8 @@ pub fn parse_index(bytes: &[u8]) -> Result<Vec<IndexEntry>, String> {
             continue;
         }
         let severity = l.info.severity.trim().to_ascii_lowercase().chars().take(16).collect();
-        out.push(IndexEntry { id, file_path: l.file_path, severity });
+        let cvss = super::parse_cvss(&l.info.classification["CVSSScore"]);
+        out.push(IndexEntry { id, file_path: l.file_path, severity, cvss });
     }
     if out.is_empty() {
         return Err("the template index lists no usable template".into());
@@ -234,8 +240,9 @@ fn severity_rank(s: &str) -> u8 {
 }
 
 /// What a rule set is made of, for telling whether a run changed it.
-fn rules_key(rules: &[VulnRule]) -> Vec<(&str, bool, &str, &str, &str, &[super::Signature])> {
-    rules.iter().map(|r| (r.id.as_str(), r.kev, r.kev_date.as_str(), r.confidence.as_str(), r.description.as_str(), r.signatures.as_slice())).collect()
+type RuleKey<'a> = (&'a str, bool, &'a str, &'a str, &'a str, Option<f64>, &'a [super::Signature]);
+fn rules_key(rules: &[VulnRule]) -> Vec<RuleKey<'_>> {
+    rules.iter().map(|r| (r.id.as_str(), r.kev, r.kev_date.as_str(), r.confidence.as_str(), r.description.as_str(), r.cvss, r.signatures.as_slice())).collect()
 }
 
 /// One run: the set that follows `old`, with the status of the run. On a
@@ -344,6 +351,8 @@ async fn refresh_inner(cfg: &VulnConfig, old: &VulnRuleSet, fetcher: Arc<dyn Fet
                             cve: c.cve,
                             description: c.name,
                             severity: if c.severity.is_empty() { e.severity.clone() } else { c.severity },
+                            cvss: c.cvss.or(e.cvss),
+                            cvss_vector: c.cvss_vector,
                             kev: false,
                             kev_date: String::new(),
                             confidence: c.confidence,
@@ -375,6 +384,11 @@ async fn refresh_inner(cfg: &VulnConfig, old: &VulnRuleSet, fetcher: Arc<dyn Fet
             None => previous.cloned(),
         };
         if let Some(mut rule) = rule {
+            // the index is read on every run: a rule kept from an earlier run
+            // (or made before scores were kept) takes the score it lists now
+            if rule.fetched != now {
+                rule.cvss = e.cvss.or(rule.cvss);
+            }
             rule.kev = kev_entry.is_some();
             rule.kev_date = kev_entry.map(|k| k.date_added.clone()).unwrap_or_default();
             rules.push(rule);
@@ -593,6 +607,18 @@ pub(crate) mod tests {
         .join("\n");
         let index = parse_index(evil.as_bytes()).unwrap();
         assert_eq!(index.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["CVE-2020-0006"]);
+        // CVSS scores: text or numbers; "N/A" (which the real index has) or odd shapes are no score, and keep the line
+        let scores = [
+            r#"{"ID":"CVE-2020-0011","Info":{"Classification":{"CVSSScore":"9.8"}},"file_path":"http/cves/2020/a.yaml"}"#,
+            r#"{"ID":"CVE-2020-0012","Info":{"Classification":{"CVSSScore":"N/A"}},"file_path":"http/cves/2020/b.yaml"}"#,
+            r#"{"ID":"CVE-2020-0013","Info":{"Classification":"odd"},"file_path":"http/cves/2020/c.yaml"}"#,
+            r#"{"ID":"CVE-2020-0014","Info":{"Classification":{"CVSSScore":5}},"file_path":"http/cves/2020/d.yaml"}"#,
+            r#"{"ID":"CVE-2020-0015","Info":{"Classification":{"CVSSScore":"99"}},"file_path":"http/cves/2020/e.yaml"}"#,
+            r#"{"ID":"CVE-2020-0016","file_path":"http/cves/2020/f.yaml"}"#,
+        ]
+        .join("\n");
+        let index = parse_index(scores.as_bytes()).unwrap();
+        assert_eq!(index.iter().map(|e| e.cvss).collect::<Vec<_>>(), [Some(9.8), None, None, Some(5.0), None, None]);
         assert!(parse_index(b"").is_err());
         assert!(parse_index(&[0xff, 0xfe]).is_err());
     }
@@ -614,6 +640,9 @@ pub(crate) mod tests {
         assert_eq!(set.status.templates_converted as usize + set.status.templates_skipped as usize, 17);
         // KEV first, newest listing first
         assert!(set.rules.iter().all(|r| r.kev));
+        // the template's CVSS score and vector
+        assert_eq!((r.cvss, r.cvss_vector.as_str()), (Some(7.5), "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"));
+        assert!(set.rules.iter().all(|r| r.cvss.is_some()), "every fixture has a score");
 
         // the next run: the same rules, the same version, nothing fetched again but the feeds
         let later = refresh(&cfg(), &set, f.clone(), 1_700_000_000 + 6 * 3600, "node-a").await;
@@ -625,6 +654,16 @@ pub(crate) mod tests {
         assert_eq!(f.asked_for("/http/cves/"), 34);
         assert_eq!(week.rules.iter().find(|r| r.id == "CVE-2021-41773").unwrap().added, 1_700_000_000);
         assert_eq!(week.version, 1);
+
+        // rules kept from before scores were kept take the index's score on the next run, without fetching their templates
+        let mut before = week.clone();
+        before.rules.iter_mut().for_each(|r| (r.cvss, r.cvss_vector) = (None, String::new()));
+        let fetches = f.asked_for("/http/cves/");
+        let next = refresh(&cfg(), &before, f.clone(), 1_700_000_000 + REFETCH_SECS + 7200, "node-a").await;
+        assert_eq!(f.asked_for("/http/cves/"), fetches);
+        assert!(next.rules.iter().all(|r| r.cvss.is_some()));
+        assert_eq!(next.rules.iter().find(|r| r.id == "CVE-2021-41773").unwrap().cvss, Some(7.5));
+        assert_eq!(next.version, before.version + 1, "a new score is a change of the set");
     }
 
     #[tokio::test]

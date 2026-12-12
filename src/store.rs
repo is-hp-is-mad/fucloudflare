@@ -5316,6 +5316,8 @@ mod tests {
             cve: "CVE-2021-41773".into(),
             description: "Apache 2.4.49 - Path Traversal".into(),
             severity: "high".into(),
+            cvss: Some(7.5),
+            cvss_vector: String::new(),
             kev: true,
             kev_date: "2021-11-03".into(),
             confidence: "high".into(),

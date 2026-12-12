@@ -147,6 +147,25 @@ pub fn check_url(what: &str, url: &str) -> Result<(), StoreError> {
     }
 }
 
+/// A CVSS base score from a feed, as a number or as text (`9.8`, `"10"`):
+/// 0 to 10, rounded to one decimal; anything else is no score.
+pub fn parse_cvss(v: &Value) -> Option<f64> {
+    let n = match v {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) if s.trim().len() <= 8 => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (n.is_finite() && (0.0..=10.0).contains(&n)).then(|| (n * 10.0).round() / 10.0)
+}
+
+/// A CVSS vector from a feed (`CVSS:3.1/AV:N/AC:L/...`): kept only when it
+/// looks like one, at most 160 bytes of letters, digits and `:/.`.
+pub fn clean_cvss_vector(s: &str) -> String {
+    let s = s.trim();
+    let ok = s.len() <= 160 && s.starts_with("CVSS:") && s.bytes().all(|b| b.is_ascii_alphanumeric() || b":/.".contains(&b));
+    if ok { s.to_string() } else { String::new() }
+}
+
 /// A rule id as the feed makes them: `CVE-2021-41773`, letters, digits, `_.-`, 1 to 64 bytes.
 pub fn valid_rule_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
@@ -313,6 +332,13 @@ pub struct VulnRule {
     /// `critical`, `high`, `medium`, `low`, `info` or empty.
     #[serde(default)]
     pub severity: String,
+    /// The CVSS base score (0.0 to 10.0, one decimal) the template, or else
+    /// the template index, gives; `None` when neither gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cvss: Option<f64>,
+    /// The CVSS vector the template gives (`CVSS:3.1/AV:N/...`), if any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cvss_vector: String,
     /// The CVE is in the KEV catalogue, since `kev_date`.
     pub kev: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -453,6 +479,8 @@ pub fn rule_json(rule: &VulnRule, cfg: &VulnConfig, now: u64, hits: Option<&(u64
         "cve": rule.cve,
         "description": rule.description,
         "severity": rule.severity,
+        "cvss": rule.cvss,
+        "cvss_vector": (!rule.cvss_vector.is_empty()).then_some(&rule.cvss_vector),
         "kev": rule.kev,
         "kev_date": (!rule.kev_date.is_empty()).then_some(&rule.kev_date),
         "confidence": rule.confidence,
@@ -493,6 +521,8 @@ mod tests {
             cve: "CVE-2021-41773".into(),
             description: "Apache 2.4.49 - Path Traversal".into(),
             severity: "high".into(),
+            cvss: Some(7.5),
+            cvss_vector: String::new(),
             kev,
             kev_date: "2021-11-03".into(),
             confidence: confidence.into(),
@@ -569,6 +599,35 @@ mod tests {
             let mut c = VulnConfig::default();
             assert!(c.patch(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn cvss_scores_from_the_feeds_are_read_defensively() {
+        assert_eq!(parse_cvss(&json!(9.8)), Some(9.8));
+        assert_eq!(parse_cvss(&json!("10")), Some(10.0));
+        assert_eq!(parse_cvss(&json!(" 7.5 ")), Some(7.5));
+        assert_eq!(parse_cvss(&json!(0)), Some(0.0));
+        assert_eq!(parse_cvss(&json!("6.45")), Some(6.5), "one decimal");
+        for bad in [json!(10.1), json!(-1), json!("NaN"), json!("inf"), json!(""), json!("high"), json!(null), json!([9.8]), json!({ "score": 9.8 }), json!("1".repeat(20))] {
+            assert_eq!(parse_cvss(&bad), None, "{bad}");
+        }
+        assert_eq!(clean_cvss_vector(" CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H "), "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H");
+        assert_eq!(clean_cvss_vector("AV:N/AC:L"), "");
+        assert_eq!(clean_cvss_vector("CVSS:3.1/<script>"), "");
+        assert_eq!(clean_cvss_vector(&format!("CVSS:3.1/{}", "A".repeat(200))), "");
+        // shown by the API, and left out of it when unknown
+        let r = rule(true, "high", 1);
+        let cfg = VulnConfig::default();
+        assert_eq!(rule_json(&r, &cfg, 2, None)["cvss"], json!(7.5));
+        let none = VulnRule { cvss: None, ..r };
+        assert!(rule_json(&none, &cfg, 2, None)["cvss"].is_null());
+        assert!(rule_json(&none, &cfg, 2, None)["cvss_vector"].is_null());
+        // a rule set stored before scores existed still reads
+        let old: VulnRule = serde_json::from_value(json!({
+            "id": "CVE-2021-41773", "cve": "CVE-2021-41773", "description": "d", "kev": true, "confidence": "high",
+            "template": "CVE-2021-41773", "source": "https://example.com/t.yaml", "added": 1, "signatures": []
+        })).unwrap();
+        assert_eq!((old.cvss, old.cvss_vector.as_str()), (None, ""));
     }
 
     #[test]

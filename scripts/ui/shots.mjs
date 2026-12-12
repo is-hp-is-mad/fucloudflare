@@ -9,6 +9,21 @@ import { resolve } from "node:path";
 const [panel, token, zone, out, ...pages] = process.argv.slice(2);
 mkdirSync(out, { recursive: true });
 const browser = await chromium.launch();
+// virtual patch rules for the screenshots (as GET /vuln_patches/rules answers)
+const vulnRule = (cve, description, severity, cvss, signatures, extra = {}) => ({
+  id: cve, cve, description, severity, cvss, cvss_vector: cvss === null ? null : "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", kev: true, kev_date: "2026-12-09",
+  confidence: "high", template: cve, source: `https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/main/http/cves/2026/${cve}.yaml`,
+  added: "2026-12-11T13:31:56Z", probation_until: "2026-12-12T13:31:56Z", default_action: "block", enabled: true, action: "log", on_probation: true,
+  override: null, signatures, hits: 0, last_hit: null, ...extra });
+const VULN_RULES = [
+  vulnRule("CVE-2026-142748", "Pre-Authentication Remote Code Execution in Microsoft IIS and ASP.NET Framework (NemesIIS)", "critical", 9.8, [
+    { method: "GET", path: "/(x(a))/:\",1)#ifp=0endsubsharedsubnewdimr=httpcontext.current.responser.appendheader(\"x-marker\", \"*\")r.endsubsubr(__ctrl)#constp=1#endif'/../../../../../../../../windows/winsxs/*/default.aspx/" + "s".repeat(180), fragments: [{ part: "query", value: "..\\..\\..\\..\\." }] },
+    ...Array.from({ length: 6 }, (_, i) => ({ method: "POST", path: `/api/v${i}/upload/*`, fragments: [{ part: "body", value: "<%@page language=\"c#\"%>" + "a".repeat(60 + i * 20) }, { part: "header:content-type", value: "multipart/form-data" }] })),
+  ]),
+  vulnRule("CVE-2026-136716", "Drupal Core < 10.6.23, 11.3.23, 11.4.14 - Exposed Installer Access Bypass", "critical", null, [{ method: "GET", path: "/core/install.php", fragments: [] }]),
+  vulnRule("CVE-2026-129243", "GeoServer Service Security Bypass via Prefixed Service Name (x/WFS)", "high", 7.5, [{ method: "GET", path: "*", fragments: [{ part: "query", value: "service=x/wfs" }] }], { action: "block", on_probation: false, hits: 12, last_hit: "2026-12-12T06:00:00Z" }),
+  vulnRule("CVE-2023-23752", "Joomla! Webservice - Password Disclosure", "medium", 5.3, [{ method: "GET", path: "/api/index.php/v1/config/application", fragments: [{ part: "query", value: "public=true" }] }], { enabled: false, action: null, on_probation: false }),
+];
 const views = [
   ["overview", "#/overview"], ["zones", "#/zones"], ["zone-overview", `#/zone/${zone}/overview`],
   ["zone-dns", `#/zone/${zone}/dns`], ["zone-analytics", `#/zone/${zone}/analytics`], ["fleet", "#/fleet"],
@@ -71,6 +86,32 @@ for (const [mode, scheme] of [["light", "light"], ["dark", "dark"]]) {
       await page.click('[data-xbm="vis"]');
       await page.evaluate(() => localStorage.removeItem("fucf_xb_mode"));
     } catch (e) { console.log("rule builder screenshots:", e.message); }
+    // the virtual patches: rules as the feeds make them (scores, one without, a very long exploit path), the list
+    // sorted by CVSS, and a rule's dialog; the throwaway instance has no rules of its own, so the API's answer is made up
+    try {
+      await page.route("**/client/v4/vuln_patches/rules?*", r => r.fulfill({ contentType: "application/json", body: JSON.stringify({ success: true, errors: [], messages: [], result: VULN_RULES }) }));
+      await page.goto(panel + "#/vulnpatch", { waitUntil: "networkidle" });
+      await page.reload({ waitUntil: "networkidle" });
+      await page.locator('#vulnRules th button[data-col="3"]').click();
+      await page.waitForTimeout(200);
+      await page.locator("#vulnRules").scrollIntoViewIfNeeded();
+      await page.screenshot({ path: `${out}/${mode}-${vp}-vulnpatch-sorted.png`, fullPage: vp === "desktop" });
+      await page.locator('#vulnRules button[data-act="vulnRule"][data-id="CVE-2026-142748"]').click();
+      await page.waitForSelector(".dialog .sigbox");
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: `${out}/${mode}-${vp}-vulnpatch-rule.png` });
+      const fit = await page.evaluate(() => {
+        const d = document.querySelector(".dialog").getBoundingClientRect(), b = document.querySelector(".sigbox");
+        return { dialog: [Math.round(d.left), Math.round(d.right), Math.round(d.top), Math.round(d.bottom)], screen: [innerWidth, innerHeight],
+          sigboxSideways: b.scrollWidth - b.clientWidth, sigboxScrolls: b.scrollHeight > b.clientHeight, pageSideways: document.documentElement.scrollWidth - innerWidth };
+      });
+      console.log(`vulnpatch dialog ${mode} ${vp}:`, JSON.stringify(fit));
+      await page.locator(".sigbox").evaluate(e => { e.scrollTop = e.scrollHeight; });
+      await page.waitForTimeout(150);
+      await page.screenshot({ path: `${out}/${mode}-${vp}-vulnpatch-rule-scrolled.png` });
+      await page.keyboard.press("Escape");
+      await page.unroute("**/client/v4/vuln_patches/rules?*");
+    } catch (e) { console.log("vulnpatch screenshots:", e.message); }
     for (const f of pages) {
       await page.goto(pathToFileURL(resolve(f)).href);
       const base = f.split("/").pop().replace(/\.html$/, "");

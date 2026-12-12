@@ -12258,6 +12258,8 @@ pub(crate) mod tests {
                 cve: c.cve,
                 description: c.name,
                 severity: c.severity,
+                cvss: c.cvss,
+                cvss_vector: c.cvss_vector,
                 kev,
                 kev_date: if kev { "2021-11-03".into() } else { String::new() },
                 confidence: c.confidence,
@@ -12278,6 +12280,7 @@ pub(crate) mod tests {
         let apache = page["result"].as_array().unwrap().iter().find(|r| r["id"] == "CVE-2021-41773").unwrap().clone();
         assert_eq!((apache["action"].clone(), apache["kev"].clone(), apache["on_probation"].clone()), (json!("block"), json!(true), json!(false)));
         assert!(apache["signatures"][0]["path"].as_str().unwrap().contains("/etc/passwd"));
+        assert_eq!((apache["cvss"].clone(), apache["cvss_vector"].clone()), (json!(7.5), json!("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N")));
         for (query, want) in [("kev=true", 1), ("kev=false", 1), ("action=block", 1), ("action=log", 1), ("action=disabled", 0), ("cve=2019", 1), ("search=apache", 1), ("hits=true", 0)] {
             let (sc, b) = call(&mut app, "GET", &format!("{base}/rules?{query}"), vec![]).await;
             assert_eq!((sc, json_of(&b)["result_info"]["total_count"].clone()), (StatusCode::OK, json!(want)), "{query}");
