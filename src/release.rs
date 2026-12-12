@@ -753,6 +753,9 @@ struct Grant {
     back: Option<Instant>,
     /// It was back at some point, but not for the whole soak.
     was_back: bool,
+    /// When it was last seen on the release and in sync: a node that is
+    /// heard of a little late now and then does not start its soak over.
+    synced: Option<Instant>,
 }
 
 /// The primary's side of a roll-out: who may update (or go back) now.
@@ -881,7 +884,13 @@ impl Rollout {
         if let Some(grant) = &mut self.granted {
             let node = grant.node.clone();
             let view = peers.iter().find(|p| p.name == node);
-            let back = view.is_some_and(|p| p.online && p.in_sync && p.exe == target && p.trusted);
+            let on_release = view.is_some_and(|p| p.online && p.exe == target && p.trusted);
+            if on_release && view.is_some_and(|p| p.in_sync) {
+                grant.synced = Some(now);
+            }
+            // in sync, or it was a moment ago (SYNC_LAG): only a node that stays behind starts over
+            let lately_in_sync = grant.synced.is_some_and(|at| now.saturating_duration_since(at) < crate::fleet::SYNC_LAG);
+            let back = on_release && lately_in_sync;
             if !back {
                 grant.back = None;
                 if now.duration_since(grant.at) > self.patience {
@@ -938,7 +947,7 @@ impl Rollout {
             return Phase::Paused { next: next.name.clone() };
         }
         tracing::info!("roll-out of release {target}: {} goes now", next.name);
-        self.granted = Some(Grant { node: next.name.clone(), sha256: target.to_string(), revert: false, at: now, back: None, was_back: false });
+        self.granted = Some(Grant { node: next.name.clone(), sha256: target.to_string(), revert: false, at: now, back: None, was_back: false, synced: None });
         Phase::Rolling { node: next.name.clone(), step: "updating" }
     }
 
@@ -966,7 +975,7 @@ impl Rollout {
         on_it.sort_by_key(|p| self.rank(p));
         if let Some(next) = on_it.first() {
             tracing::warn!("release {target} failed: {} goes back now", next.name);
-            self.granted = Some(Grant { node: next.name.clone(), sha256: target.to_string(), revert: true, at: now, back: None, was_back: false });
+            self.granted = Some(Grant { node: next.name.clone(), sha256: target.to_string(), revert: true, at: now, back: None, was_back: false, synced: None });
             return Phase::RollingBack { node: next.name.clone(), reason };
         }
         if own.exe == target {
@@ -1788,6 +1797,34 @@ mod tests {
 
     fn own(exe: &str) -> Own<'_> {
         Own { exe, trusted: true, rejected: false }
+    }
+
+    #[test]
+    fn a_node_heard_of_a_little_late_now_and_then_does_not_start_its_watch_over() {
+        let mut rollout = Rollout { soak: Duration::from_secs(30), patience: Duration::from_secs(300), grace: Duration::from_secs(20), ..Default::default() };
+        let t0 = rollout.started;
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let rolling = |node: &str, step: &'static str| Phase::Rolling { node: node.into(), step };
+        let mut fleet = vec![peer("us", "old"), peer("eu", "old")];
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(30)), rolling("eu", "updating"));
+        fleet[1] = peer("eu", "new");
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(40)), rolling("eu", "settling"));
+        // behind for a few seconds, then in sync again: the watch goes on
+        fleet[1].in_sync = false;
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(50)), rolling("eu", "settling"));
+        fleet[1].in_sync = true;
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(55)), rolling("eu", "settling"));
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(71)), rolling("us", "updating"));
+        // us stays behind: its watch starts over once it has been for SYNC_LAG
+        fleet[0] = peer("us", "new");
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(80)), rolling("us", "settling"));
+        fleet[0].in_sync = false;
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(105)), rolling("us", "settling"));
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(111)), rolling("us", "updating"));
+        fleet[0].in_sync = true;
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(115)), rolling("us", "settling"));
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(144)), rolling("us", "settling"), "watched again from 115");
+        assert_eq!(rollout.step(Some("new"), own("old"), &fleet, at(146)), Phase::UpdatingPrimary);
     }
 
     #[test]
