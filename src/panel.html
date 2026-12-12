@@ -1533,7 +1533,7 @@ const RULES = {
       { k: "challenge_every_time", label: "每次都要验证", type: "check", hint: "只对两种质询生效：规则匹配到的每个请求都要重新验证，之前在站里过的验证不算。适合登录页、提交表单这类少量请求，别配在整站或静态资源上。" }, ...COMMON] },
   rate: { wide: true, path: "rate_limits", title: "限速规则", empty: "<b>还没有限速规则</b>限制单个 IP 在统计周期内的请求数。", cols: ["description", "expression", "threshold", "period", "action", "enabled"],
     fields: [DESC, EXPR, { k: "threshold", label: "阈值（请求数 / 每 IP）", type: "number", def: 100 }, { k: "period", label: "统计周期（秒）", type: "number", def: 60 }, { k: "mitigation_timeout", label: "超限后封禁时长（秒）", type: "number" }, { k: "characteristics", label: "区分客户端的依据（默认 ip；可选 asn、country、host、path、header:名称、cookie:名称）", type: "list", opt: 1 }, { k: "status_codes", label: "只统计这些响应状态码（留空统计所有请求）", type: "list", opt: 1 }, { k: "action", label: "动作", type: "select", options: [["block", "拦截"], ["log", "仅记录"]] }, { k: "enabled", label: "启用", type: "check", def: true }] },
-  origin: { wide: true, path: "origin_rules", title: "回源规则", empty: "<b>还没有回源规则</b>按表达式改写回源地址、端口、协议、Host 头或 SNI。", cols: ["description", "expression", "origin_host", "origin_node", "origin_port", "host_header", "priority", "enabled"],
+  origin: { wide: true, path: "origin_rules", title: "回源规则", warn: v => ORIGIN_WIDE[originRuleWide(v)] || "", mark: r => !!originRuleWide(r), empty: "<b>还没有回源规则</b>按表达式改写回源地址、端口、协议、Host 头或 SNI。", cols: ["description", "expression", "origin_host", "origin_node", "origin_port", "host_header", "priority", "enabled"],
     fields: [DESC, EXPR, { k: "origin_host", label: "回源地址（域名或 IP）", opt: 1 }, { k: "origin_node", label: "内部回源节点（可选，如 jp；仅管理员的域名）", opt: 1 }, { k: "origin_port", label: "回源端口", type: "number", opt: 1 }, { k: "origin_scheme", label: "回源协议", type: "select", options: ["", "http", "https"], opt: 1 }, { k: "host_header", label: "Host 头", opt: 1 }, { k: "sni", label: "TLS SNI", opt: 1 }, ...COMMON] },
   redirect: { wide: true, path: "redirect_rules", title: "重定向规则", empty: "<b>还没有重定向规则</b>把匹配的请求跳转到另一个 URL。", cols: ["description", "expression", "target_url", "status_code", "enabled"],
     fields: [DESC, EXPR, { k: "target_url", label: "目标 URL（或以 / 开头的路径）" }, { k: "status_code", label: "状态码", type: "select", options: ["302", "301", "303", "307", "308"], def: 302 }, { k: "preserve_query_string", label: "保留查询串", type: "check" }, ...COMMON],
@@ -1627,13 +1627,34 @@ function destSent(r) {
   const msg = !v ? "地址已验证" : v.sent ? `验证信已发到 ${r.email}` : `验证信没发出去：${v.reason}`;
   setTimeout(() => toast(msg), 300);
 }
+// <origin-guard>
+// An origin rule that sends requests to another address, node or port does so for every request its condition
+// matches, across all the hostnames of the zone. With no condition ("全部请求"), or one that never looks at the
+// hostname, it moves every site of the zone: one such rule, meant for one NAS, sent all a zone's sites to the
+// NAS's port (521 everywhere). originRuleWide says which ("all", "hosts" or ""); the form then wants a second
+// press of Save and the list marks the rule. Pure: tested by scripts/ui/panel-origin-guard.test.mjs.
+function originRuleWide(r) {
+  const port = r && r.origin_port !== null && r.origin_port !== undefined && r.origin_port !== "";
+  if (!r || !(r.origin_host || r.origin_node || port)) return "";
+  const x = String(r.expression || "").trim();
+  if (!x || x === "true") return "all";
+  if (/http\.request\.headers\s*\[\s*"host"\s*\]/i.test(x)) return "";
+  // what the condition tests, with the text it compares against left out ("http.host" can be a path too)
+  const fields = x.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+  return /\bhttp\.host\b|\bhttp\.request\.full_uri\b/.test(fields) ? "" : "hosts";
+}
+const ORIGIN_WIDE = {
+  all: "这条规则的条件是“全部请求”，会把这个域名下所有站点的回源都改成这里的地址或端口。只想改一个站点，就在条件里加上 http.host eq \"那个主机名\"；确实要改全部站点，再点一次保存。",
+  hosts: "这条规则的条件没有限定主机名，会把这个域名下所有站点的回源都改成这里的地址或端口。只想改一个站点，就在条件里加上 http.host eq \"那个主机名\"；确实要改全部站点，再点一次保存。" };
+// </origin-guard>
 async function ruleSection(zid, key) {
   const R = RULES[key];
   const rows = (await api("GET", `/zones/${zid}/${R.path}?per_page=1000`)).map(r => (R.load ? R.load(r) : r));
   C[key] = rows;
   const cols = R.cols.map(k => {
     const f = R.fields.find(f => f.k === k);
-    return { k, label: (f ? f.label : k === "modified_on" ? "更新时间" : k).replace(/（.*/, ""), fmt: colFmt(k, f), cls: f && f.type === "number" ? "num" : "" };
+    const fmt = colFmt(k, f), marked = k === "expression" && R.mark && fmt ? r => fmt(r) + (R.mark(r) ? ' <span class="tag warn">影响所有站点</span>' : "") : fmt;
+    return { k, label: (f ? f.label : k === "modified_on" ? "更新时间" : k).replace(/（.*/, ""), fmt: marked, cls: f && f.type === "number" ? "num" : "" };
   });
   return card(`${esc(R.title)} <span class="cnt">${rows.length}</span>`, btn("ruleEdit", "添加", { key }, "pri sm"),
     table(cols, rows, r => rowActs("ruleEdit", "ruleDel", { key, id: r.id }), R.empty));
@@ -3619,8 +3640,13 @@ const A = {
   },
   ruleEdit: d => {
     const R = RULES[d.key];
-    openForm((d.id ? "编辑" : "添加") + " · " + R.title, R.fields, byId(d.key, d.id),
-      v => api(d.id ? "PUT" : "POST", `/zones/${S.zone}/${R.path}` + (d.id ? "/" + d.id : ""), R.save ? R.save(v) : v), R.wide);
+    // a rule with a warning (R.warn) is saved on a second press of Save, with the form unchanged in between
+    let warned = "";
+    openForm((d.id ? "编辑" : "添加") + " · " + R.title, R.fields, byId(d.key, d.id), async v => {
+      const body = R.save ? R.save(v) : v, w = R.warn ? R.warn(body) : "", same = JSON.stringify(body);
+      if (w && warned !== same) { warned = same; throw new Error(w); }
+      return api(d.id ? "PUT" : "POST", `/zones/${S.zone}/${R.path}` + (d.id ? "/" + d.id : ""), body);
+    }, R.wide);
   },
   ruleDel: d => del(`/zones/${S.zone}/${RULES[d.key].path}/${d.id}`, "这条规则"),
   rulesetEdit: async d => {
@@ -5213,6 +5239,9 @@ const I18N_EN = {
   "自动质询可疑请求": "Challenge suspicious requests automatically",
   "AI 爬虫": "AI crawlers",
   "全部请求": "All requests",
+  "这条规则的条件是“全部请求”，会把这个域名下所有站点的回源都改成这里的地址或端口。只想改一个站点，就在条件里加上 http.host eq \"那个主机名\"；确实要改全部站点，再点一次保存。": "This rule's condition is \"All requests\": it sends every site of this domain to the address or port set here. To change one site only, add http.host eq \"that hostname\" to the condition; to change them all, press Save again.",
+  "这条规则的条件没有限定主机名，会把这个域名下所有站点的回源都改成这里的地址或端口。只想改一个站点，就在条件里加上 http.host eq \"那个主机名\"；确实要改全部站点，再点一次保存。": "This rule's condition does not name a hostname: it sends every site of this domain to the address or port set here. To change one site only, add http.host eq \"that hostname\" to the condition; to change them all, press Save again.",
+  "影响所有站点": "Affects every site",
   "停用": "Disabled",
   "邮箱": "E-mail",
   "状态": "Status",
