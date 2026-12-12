@@ -10,3 +10,6 @@
 65f5c0c2e3b450decf80b33d9c3a1524cbe4788a:src/edge/tests/tunnel.rs:generic-api-key:225
 # WAF benign-traffic corpus: a made-up bearer JWT ("signature-value" as its signature), a test sample, not a token.
 56a5f93736792aaee7aa578d0e6c79d825892118:src/edge/wafscore/corpus.rs:jwt:148
+# The same RFC 6455 sample key, a line up, in the fallback-tunnel WebSocket test of branch claude/project-thread-wv92mt
+# (ci fetches every branch, so gitleaks sees it on every run).
+c3fecff7f297006c8e4b13da32a506b94f7c2200:src/edge/tests/tunnel.rs:generic-api-key:224
