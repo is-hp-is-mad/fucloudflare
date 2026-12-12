@@ -760,6 +760,12 @@ impl PeerSync {
                 rejected.join(",")
             );
         }
+        // which account of rolling updates this full node holds (crate::release::Releases::directive)
+        if !self.role.is_accelerate() {
+            if let Some(releases) = self.releases.get() {
+                path += &format!("&progress={}", releases.progress().map_or(0, |(at, _)| at));
+            }
+        }
         // what is handed out only when asked for is asked for by name
         let mut domain_cursors = domain_cursors;
         for p in self.providers.read().unwrap().iter().filter(|p| p.passive()) {
@@ -1114,6 +1120,9 @@ impl PeerSync {
         if let Some(releases) = self.releases.get() {
             if !auto.is_coordinator(&self.node()) {
                 releases.relay(release);
+                if let Some(at) = release["progress_at"].as_u64() {
+                    releases.take_progress(at, &release["progress"]);
+                }
             }
         }
         true

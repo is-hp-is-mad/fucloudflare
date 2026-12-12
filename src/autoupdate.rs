@@ -41,7 +41,12 @@ use std::time::{Duration, Instant};
 pub const ASSET: &str = "fucf-linux-x86_64";
 const CHANNELS: [&str; 3] = ["stable", "prerelease", "pinned"];
 /// How often the coordinator looks whether it is its turn to check.
-const TICK: Duration = Duration::from_secs(30);
+const TICK: Duration = Duration::from_secs(5);
+/// Roll-outs in the account passed round the fleet (crate::release::Releases::publish_progress).
+/// (Each change goes to every full node once: kept short, and without when
+/// GitHub was last looked at, which changes every few minutes.)
+const PROGRESS_ROUNDS: usize = 3;
+const PROGRESS_SKIPPED: usize = 5;
 /// The largest binary taken.
 const MAX_BINARY: usize = 200 << 20;
 /// Releases whose digest is looked up per check, to name what the nodes run.
@@ -283,6 +288,26 @@ fn newer_running(releases: &[GhRelease], state: &State, release: &GhRelease, run
 }
 
 /// The digest in a `.sha256` file (`sha256sum` output).
+/// Where the fleet stands with release `tag` once its roll-out is over (or
+/// when every node runs it anyway): every node that says what it runs is on
+/// it, or some are not (back after the roll-out, or never asked); the nodes
+/// not heard from lately are named, as they could not be counted.
+fn standing(tag: &str, sha256: &str, everywhere: bool, views: &[crate::release::PeerView]) -> (&'static str, String) {
+    let mut away: Vec<&str> = views.iter().filter(|p| !p.online).map(|p| p.name.as_str()).collect();
+    away.sort();
+    let away = if away.is_empty() { String::new() } else { format!(" (not heard from lately: {})", away.join(", ")) };
+    if everywhere {
+        return ("up_to_date", format!("every node runs {tag}{away}"));
+    }
+    let mut behind: Vec<&str> = views.iter().filter(|p| p.online && !p.exe.is_empty() && p.exe != sha256).map(|p| p.name.as_str()).collect();
+    behind.sort();
+    if behind.is_empty() {
+        // only this node itself is not on it (it went back by itself)
+        return ("behind", format!("the roll-out of {tag} is over, but this node runs another build{away}"));
+    }
+    ("behind", format!("the roll-out of {tag} is over, but {} still run another build{away}", behind.join(", ")))
+}
+
 pub fn parse_digest(text: &str) -> Option<String> {
     let digest = text.split_whitespace().next()?.to_ascii_lowercase();
     (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
@@ -548,10 +573,34 @@ impl AutoUpdater {
             }
             let every = Duration::from_secs(settings.check_minutes.max(5) as u64 * 60);
             let due = self.state.lock().unwrap().checked_at.is_none_or(|at| at.elapsed() >= every);
-            if due {
+            // a roll-out said to be under way that is over: say where it ended now, not at the next check
+            let ended = self.state.lock().unwrap().status == "rolling"
+                && self.releases.current().is_some_and(|t| !matches!(t.outcome, crate::release::Outcome::Rolling));
+            if due || ended {
                 self.check().await;
             }
+            if settings.enabled {
+                self.releases.publish_progress(self.progress(&self.releases.me()));
+            }
         }
+    }
+
+    /// What the coordinator tells the other full nodes of rolling updates,
+    /// for their panels: where it stands, the last roll-outs, the names of
+    /// the builds in them.
+    pub fn progress(&self, me: &str) -> Value {
+        let state = self.state();
+        let history = self.releases.history();
+        let rounds = &history[history.len().saturating_sub(PROGRESS_ROUNDS)..];
+        let named = |sha: &str| rounds.iter().any(|r| r.sha256 == sha || r.before.values().any(|b| b == sha) || r.events.iter().any(|e| e.exe == sha));
+        let tags: serde_json::Map<String, Value> = state.tags.iter().filter(|(sha, _)| named(sha)).map(|(sha, tag)| (sha.clone(), Value::from(tag.clone()))).collect();
+        json!({
+            "coordinator": me,
+            "state": { "status": state.status, "message": state.message, "latest": state.latest, "skipped": &state.skipped[..state.skipped.len().min(PROGRESS_SKIPPED)] },
+            "phase": if self.releases.current().is_some() { serde_json::to_value(self.releases.phase()).unwrap_or_default() } else { Value::Null },
+            "history": rounds,
+            "tags": tags,
+        })
     }
 
     /// Check now (from the API): only the coordinator does.
@@ -642,15 +691,20 @@ impl AutoUpdater {
         }
         let everywhere = self.releases.updater.own() == sha256 && views.iter().filter(|p| p.online && !p.exe.is_empty()).all(|p| p.exe == sha256);
         if let Some(target) = self.releases.current() {
-            if target.sha256 == sha256 && !matches!(target.outcome, crate::release::Outcome::Failed { .. }) {
-                return Ok(("rolling", format!("{tag} is being rolled out, or has been")));
+            if target.sha256 == sha256 {
+                match &target.outcome {
+                    crate::release::Outcome::Rolling => return Ok(("rolling", format!("{tag} is being rolled out"))),
+                    // over: what the fleet runs now, not the roll-out that ended
+                    crate::release::Outcome::Done => return Ok(standing(&tag, &sha256, everywhere, &views)),
+                    crate::release::Outcome::Failed { .. } => {}
+                }
             }
             if matches!(target.outcome, crate::release::Outcome::Rolling) {
                 return Ok(("waiting_rollout", format!("{tag} is next, once the roll-out under way is over")));
             }
         }
         if everywhere {
-            return Ok(("up_to_date", format!("every node runs {tag}")));
+            return Ok(standing(&tag, &sha256, true, &views));
         }
         if settings.paused {
             return Ok(("paused", format!("{tag} is waiting: rolling updates are paused")));
@@ -704,6 +758,8 @@ impl AutoUpdater {
             "state": if coordinator || !state.last_check.is_empty() { serde_json::to_value(&state).unwrap_or_default() } else { Value::Null },
             "tags": state.tags.iter().map(|(sha, tag)| (sha.clone(), Value::from(tag.clone()))).collect::<serde_json::Map<String, Value>>(),
             "history": self.releases.history(),
+            // elsewhere: the coordinator's own account, as passed round the fleet
+            "relayed": if coordinator { Value::Null } else { self.releases.progress().map_or(Value::Null, |(at, mut v)| { v["at"] = json!(at); v }) },
         })
     }
 
@@ -960,8 +1016,17 @@ mod tests {
         assert_eq!((target.sha256.as_str(), target.tag.as_str(), target.trigger.as_str()), (sha.as_str(), "build-1", "auto"));
         assert_eq!(state.tags, vec![(sha.clone(), "build-1".to_string())]);
         assert_eq!(releases.history().last().map(|r| (r.tag.clone(), r.state.clone())), Some(("build-1".into(), "rolling".into())));
+        // what the other full nodes are told: where it stands, the round, the build's name
+        let progress = auto.progress("sgp");
+        assert_eq!((&progress["state"]["status"], &progress["history"][0]["tag"], &progress["tags"][&sha]), (&json!("rolling"), &json!("build-1"), &json!("build-1")));
+        assert!(progress["state"].get("last_check").is_none());
         // looked at again: nothing new
         assert_eq!(auto.check_now().await.unwrap().status, "rolling");
+        // the roll-out is over: the status says so (with every node on it, here none other)
+        releases.end_for_test(crate::release::Outcome::Done);
+        let state = auto.check_now().await.unwrap();
+        assert_eq!(state.status, "behind", "{}", state.message);
+        assert!(state.message.contains("over, but this node runs another build"), "{}", state.message);
         // the roll-out fails: the release is skipped from then on, until retried
         releases.withdraw(&sha, false).unwrap();
         assert!(auto.note_failure() && !auto.note_failure());
@@ -975,6 +1040,31 @@ mod tests {
         auto.configure(json!({ "coordinator": "eu" })).await.unwrap();
         assert!(auto.check_now().await.unwrap_err().contains("eu is the coordinator"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn once_a_roll_out_is_over_the_status_says_where_the_fleet_stands() {
+        let node = |name: &str, online: bool, exe: &str| crate::release::PeerView {
+            name: name.into(),
+            online,
+            in_sync: true,
+            exe: exe.into(),
+            trusted: true,
+            rejected: false,
+            accelerate: name == "jp",
+        };
+        let sha = "a".repeat(64);
+        // all on it, one not heard from: up to date, and that one named
+        let views = [node("eu", true, &sha), node("jp", false, "old")];
+        let (status, message) = standing("build-2", &sha, true, &views);
+        assert_eq!((status, message.as_str()), ("up_to_date", "every node runs build-2 (not heard from lately: jp)"));
+        let (status, message) = standing("build-2", &sha, true, &views[..1]);
+        assert_eq!((status, message.as_str()), ("up_to_date", "every node runs build-2"));
+        // a node back after the roll-out on another build: said, not "being rolled out"
+        let views = [node("eu", true, &sha), node("jp", true, "old"), node("us", true, "")];
+        let (status, message) = standing("build-2", &sha, false, &views);
+        assert_eq!(status, "behind");
+        assert!(message.contains("jp still run another build") && !message.contains("us"), "{message}");
     }
 
     #[tokio::test]

@@ -4956,7 +4956,7 @@ async fn replication_state(State(st): St, Query(q): Params) -> ApiResult {
     let version = st.store.version();
     record_peer_query(&st, &q);
     let (release, commands) = match q.get("node").filter(|n| !n.is_empty()) {
-        Some(node) if !st.role.is_accelerate() => (st.releases.directive(node), st.fleet.take_commands(node)),
+        Some(node) if !st.role.is_accelerate() => (st.releases.directive(node, None), st.fleet.take_commands(node)),
         _ => (Value::Null, Vec::new()),
     };
     if q.get("version") == Some(&version) {
@@ -5004,7 +5004,11 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
     record_peer_query(&st, &q);
     let is_accel_caller = bound.is_some() || caller_is_accelerate(&headers, q.get("role").map(|s| s.as_str()));
     let (release, commands) = match q.get("node").filter(|n| !n.is_empty()) {
-        Some(node) if !st.role.is_accelerate() => (st.releases.directive(node), st.fleet.take_commands(node)),
+        Some(node) if !st.role.is_accelerate() => {
+            // the coordinator's account of rolling updates, for a full node that asks (and lacks it)
+            let have = q.get("progress").and_then(|p| p.parse::<u64>().ok()).filter(|_| !is_accel_caller);
+            (st.releases.directive(node, have), st.fleet.take_commands(node))
+        }
         _ => (Value::Null, Vec::new()),
     };
 

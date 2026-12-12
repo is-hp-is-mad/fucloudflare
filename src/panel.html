@@ -2792,11 +2792,13 @@ async function viewUsers() {
 // ---------------------------------------------------------------- fleet ----
 const PHASE = { idle: "空闲", starting: "主节点刚启动，等副本报到", rolling: "滚动中", updating_primary: "协调节点自己更新中", paused: "已暂停，点继续后接着下一台", done: "已完成", rolling_back: "失败，回退中", reverting_primary: "失败，主节点回退中", failed: "已失败并回退" };
 const LIMIT = { ok: "正常", dns_limited: "二档分流/摘除", throttled: "限速中", limited: "已停止服务" };
-const AUTO_STATUS = { up_to_date: ["ok", "已是最新"], rolling: ["warn", "滚动更新中"], waiting_rollout: ["warn", "等上一轮结束"], waiting_signature: ["warn", "等签名"], paused: ["warn", "已暂停"], skipped: ["bad", "上次失败，已跳过"], newer_running: ["ok", "已有更新的版本，不回退"], error: ["bad", "出错"] };
+const AUTO_STATUS = { up_to_date: ["ok", "已是最新"], behind: ["warn", "已更新完，有节点没跟上"], rolling: ["warn", "滚动更新中"], waiting_rollout: ["warn", "等上一轮结束"], waiting_signature: ["warn", "等签名"], paused: ["warn", "已暂停"], skipped: ["bad", "上次失败，已跳过"], newer_running: ["ok", "已有更新的版本，不回退"], error: ["bad", "出错"] };
 const ROUND = { rolling: ["warn", "进行中"], done: ["ok", "完成"], failed: ["bad", "失败并回退"], forgotten: ["", "已忘掉"] };
 const NEARBY = { AS: "OC → EU → NA", OC: "AS → NA → EU", EU: "AF → NA → AS", NA: "SA → EU → OC", SA: "NA → EU → AF", AF: "EU → AS → SA" };
 async function viewFleet() {
   const [f, upd] = await Promise.all([api("GET", "/fleet"), api("GET", "/fleet/updates").catch(() => null)]);
+  // elsewhere than on the coordinator: its account, passed round the fleet, names the builds too
+  if (upd && upd.relayed && upd.relayed.tags) upd.tags = { ...upd.relayed.tags, ...(upd.tags || {}) };
   C.fleet = f; C.updates = upd;
   C.nodes = f.nodes.map(n => n.configured).filter(Boolean);
   const tagOf = sha => (upd && upd.tags && sha && upd.tags[sha]) || "";
@@ -2917,7 +2919,11 @@ async function viewFleet() {
       <dt>试运行期</dt><dd>${rel.trial_seconds} 秒</dd>${!tgt && rel.relayed ? `<dt>协调节点的发布</dt><dd>${esc(rel.relayed.tag || "")} ${short(rel.relayed.sha256)}<span class="hint">　由 ${esc(rel.relayed.coordinator)} 协调，经本机转给轮询本机的节点</span></dd>` : ""}</dl>`;
   const autoBody = (() => {
     if (!upd) return '<div class="empty">本节点看不到自动更新设置（加速节点或旧版本）。</div>';
-    const st = upd.settings, a = upd.state, CH = { stable: "正式版", prerelease: "含预发布", pinned: "固定版本" };
+    const rl = !upd.is_coordinator && upd.relayed ? upd.relayed : null;
+    const st = upd.settings, a = rl ? rl.state : upd.state, CH = { stable: "正式版", prerelease: "含预发布", pinned: "固定版本" };
+    const rph = rl ? rl.phase : (rel.target ? rel.rollout : null);
+    const phaseLine = rph && rph.phase && !["idle", "done"].includes(rph.phase) ? `<div class="hint">进度：${PHASE[rph.phase] || esc(rph.phase)}${rph.node ? `　节点 ${esc(rph.node)}${rph.step === "settling" ? "（已更新，观察中）" : rph.step === "updating" ? "（更新中）" : ""}` : ""}${rph.next ? `　下一台 ${esc(rph.next)}` : ""}</div>` : "";
+    const fromLine = rl ? `<div class="hint">由协调节点 ${esc(rl.coordinator)} 转来，${when(rl.at)} 的情况</div>` : "";
     if (!upd.release_key && !st.enabled) return `<div class="empty"><b>本节点没有配置发布公钥</b>先在每台节点的 fucf.env 里配好 <code>--release-key</code>（公钥），才能自动更新。</div>`;
     const stTag = a && a.status ? (([cls, txt]) => `<span class="tag ${cls}">${txt}</span>`)(AUTO_STATUS[a.status] || ["", esc(a.status)]) : '<span class="hint">还没检查过</span>';
     const latest = a && a.latest ? `${esc(a.latest.tag)} ${short(a.latest.sha256)}${a.latest.prerelease ? ' <span class="tag">预发布</span>' : ""}${a.latest.signed ? ' <span class="tag ok">签名有效</span>' : ' <span class="tag warn">未签名或签名无效</span>'}<span class="hint">　发布于 ${when(a.latest.published_at)}</span>` : "—";
@@ -2927,17 +2933,17 @@ async function viewFleet() {
       ["协调节点", st.coordinator ? `<b>${esc(st.coordinator)}</b>${upd.is_coordinator ? ' <span class="tag ok">本机</span>' : '<span class="hint">　只有它去 GitHub 检查、发起滚动更新</span>'}` : '<span class="hint">开启时默认用本机</span>'],
       ["仓库与频道", `<span class="mono">${esc(st.repo)}</span>　${CH[st.channel] || esc(st.channel)}${st.channel === "pinned" ? ` <b>${esc(st.pin)}</b>` : ""}<span class="hint">　每 ${st.check_minutes} 分钟检查一次，每台观察 ${st.soak_seconds} 秒</span>`],
       ["顺序", `${st.order.length ? chips(st.order) + '<span class="hint">　其余按名字，</span>' : '<span class="hint">全节点按名字，</span>'}<span class="hint">协调节点自己排在全节点之后，加速节点最后</span>`],
-      ["状态", st.enabled && upd.is_coordinator ? `${stTag}${a && a.message ? `<span class="hint">　${esc(a.message)}</span>` : ""}${a && a.last_check ? `<div class="hint">上次检查 ${when(a.last_check)}</div>` : ""}` : st.enabled ? `<span class="hint">在 ${esc(st.coordinator)} 的面板里看检查结果</span>` : "—"],
-      ["GitHub 上最新", upd.is_coordinator ? latest : '<span class="hint">—</span>'],
+      ["状态", st.enabled && (upd.is_coordinator || rl) ? `${stTag}${a && a.message ? `<span class="hint">　${esc(a.message)}</span>` : ""}${phaseLine}${a && a.last_check ? `<div class="hint">上次检查 ${when(a.last_check)}</div>` : ""}${fromLine}` : st.enabled ? `<span class="hint">还没收到 ${esc(st.coordinator)} 转来的情况，过几秒刷新看看</span>` : "—"],
+      ["GitHub 上最新", upd.is_coordinator || rl ? latest : '<span class="hint">—</span>'],
     ];
     if (skipped) kv.push(["已跳过", skipped]);
-    const hist = (upd.history || []).slice().reverse();
+    const hist = ((rl ? rl.history : upd.history) || []).slice().reverse();
     const histTable = table([
       { label: "开始", fmt: r => when(r.started_at) },
       { label: "版本", fmt: r => `${r.tag ? esc(r.tag) + " " : ""}${short(r.sha256)}<span class="hint">　${r.trigger === "auto" ? "自动" : "手动"}</span>` },
       { label: "结果", fmt: r => (([cls, txt]) => `<span class="tag ${cls}">${txt}</span>`)(ROUND[r.state] || ["", esc(r.state)]) + (r.reason ? `<div class="hint">${esc(r.reason)}</div>` : "") + (r.finished_at ? `<div class="hint">结束 ${when(r.finished_at)}</div>` : "") },
       { label: "各节点", fmt: r => (r.events || []).map(e => `<div>${esc(e.node)} <span class="tag ${e.what === "updated" ? "ok" : "bad"}">${e.what === "updated" ? "已更新" : "已回退"}</span><span class="hint">　${tagOf(e.exe) ? esc(tagOf(e.exe)) + " " : ""}${esc(String(e.exe || "").slice(0, 12))} · ${when(e.at)}${r.before && r.before[e.node] ? `（之前 ${esc(tagOf(r.before[e.node]) || String(r.before[e.node]).slice(0, 12))}）` : ""}</span></div>`).join("") || '<span class="hint">还没有节点动过</span>' },
-    ], hist, null, upd.is_coordinator ? "还没有更新记录" : "更新记录在协调节点的面板里");
+    ], hist, null, upd.is_coordinator || rl ? "还没有更新记录" : "更新记录在协调节点的面板里");
     return `<dl class="kv pad">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl><h4>更新记录</h4>${histTable}`;
   })();
   const autoActs = upd && admin && f.role !== "accelerate" ? btn("autoEdit", "设置", {}, "sm") + (upd.settings.enabled ? btn("autoPause", upd.settings.paused ? "继续" : "暂停", { paused: upd.settings.paused ? "" : "1" }, "sm") + (upd.is_coordinator ? btn("autoCheck", "立即检查", {}, "pri sm") : "") : "") : "";
@@ -6298,6 +6304,15 @@ const I18N_EN = {
   "协调节点自己排在全节点之后，加速节点最后": "the coordinator after the full nodes, accelerate nodes last",
   "上次检查 {}": "Last checked {}",
   "在 {} 的面板里看检查结果": "See the check results in {}'s panel",
+  "已更新完，有节点没跟上": "Rolled out, some nodes did not follow",
+  "进度：{}": "Progress: {}",
+  "进度：{}{}{}": "Progress: {}{}{}",
+  "节点 {}{}": "Node {}{}",
+  "下一台 {}": "Next node {}",
+  "（已更新，观察中）": " (updated, being watched)",
+  "（更新中）": " (updating)",
+  "由协调节点 {} 转来，{} 的情况": "Passed on from the coordinator {}, as of {}",
+  "还没收到 {} 转来的情况，过几秒刷新看看": "Nothing from {} yet: refresh in a few seconds",
   "GitHub 上最新": "Latest on GitHub",
   "已跳过": "Skipped",
   "开始": "Started",
