@@ -2108,6 +2108,9 @@ impl Edge {
         // The origin may fail and the request then go through the tunnel: a
         // body that is not too large is read first, so that it can be sent twice.
         let body = match body {
+            // a WebSocket's opening request has no body: as good as read, so that
+            // a fallback record's WebSocket too goes through the tunnel when the origin fails
+            ReqBody::Stream(_) if tunnel_route.is_some() && !tunnel_now && on_upgrade.is_some() => ReqBody::Buffered(Bytes::new()),
             ReqBody::Stream(s) if tunnel_route.is_some() && !tunnel_now && on_upgrade.is_none() => match read_up_to(s, tunnel::FALLBACK_BODY).await {
                 Ok((chunks, None)) => ReqBody::Buffered(Bytes::from(chunks.concat())),
                 Ok((chunks, Some(rest))) => ReqBody::Stream(Prefixed { head: chunks.into(), rest }.boxed()),
