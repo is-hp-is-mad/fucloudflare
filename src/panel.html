@@ -300,6 +300,15 @@ td.txt{min-width:14em}
 td.req{min-width:16em}
 td.req .mono{word-break:break-all}
 .sub{display:block;font-size:12px;color:var(--text-color-kumo-subtle);margin-top:2px}
+/* IDs as the API takes them (DNS page): the value in mono, wrapping only where it must, and a small
+   copy link on its baseline; in a table cell, a dialog's list and the zone note alike */
+.idv{display:inline;font-family:var(--mono);font-size:12px;color:var(--text-color-kumo-default);overflow-wrap:anywhere}
+button.lk.cp{height:auto;padding:0 3px;margin-left:4px;font-size:12px;vertical-align:baseline}
+.sub.rid{margin-top:3px}
+.ch button.idtog{height:32px}
+.kv dd .idv{font-size:12.5px}
+.secret.cmd{white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal;user-select:text;font-size:12px;line-height:1.6}
+.boxb>.acts2{display:flex;flex-wrap:wrap;gap:8px}
 .expr{font-size:12px;max-width:340px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .empty{padding:36px 20px;text-align:center;color:var(--text-color-kumo-subtle);font-size:13.5px}
 .empty b{display:block;color:var(--text-color-kumo-strong);font-size:14.5px;margin-bottom:4px}
@@ -1887,6 +1896,31 @@ async function viewZones() {
   return { title: "账户主页", sub: "这个边缘平台上托管的域名，以及节点和调度的概况。", acts: btn("zoneAdd", "添加域名", {}, "pri"), body: tiles + list };
 }
 
+// <ddns>
+// IDs on the DNS page, as /client/v4 takes them (the zone's in the path, the record's after dns_records/),
+// each with a link that copies it; and for one record, a script that keeps it up to date with an API
+// token the way a DDNS client does: PATCH with nothing but the content, so proxying, TTL and the origin
+// settings stay as they are. An A / AAAA record's script asks the edge (/cdn-cgi/fucf-trace, over IPv4
+// or IPv6) which address it is seen from, when this host answers that (trace), and writes only when the
+// address changed, so a script run every few minutes does not touch the zone for nothing.
+// node --test scripts/ui/panel-ddns.test.mjs runs this block as it is.
+const cp = (v, what) => `<button type="button" class="lk cp" data-copy="${esc(v)}"${what ? ` aria-label="复制${esc(what)}"` : ""}>复制</button>`;
+const idv = (v, what) => `<span class="idv">${esc(v)}</span>${cp(v, what)}`;
+const recIdLine = r => `<span class="sub rid">ID ${idv(r.id, "记录 ID")}</span>`;
+const DDNS_HOLD = () => LANG === "en" ? { token: "PUT_YOUR_API_TOKEN_HERE", ip: "NEW_IP", content: "NEW_CONTENT" } : { token: "把 API 令牌填在这里", ip: "新的 IP", content: "新的内容" };
+function ddnsScript(origin, zoneId, r, trace) {
+  const hold = DDNS_HOLD(), ip = r.type === "A" || r.type === "AAAA";
+  const lines = [`TOKEN="${hold.token}"`, `API="${origin}/client/v4/zones/${zoneId}/dns_records/${r.id}"`];
+  if (ip) lines.push(trace ? `IP=$(curl -${r.type === "A" ? 4 : 6} -fsS ${origin}/cdn-cgi/fucf-trace | sed -n 's/^ip=//p')` : `IP="${hold.ip}"`,
+    `OLD=$(curl -fsS "$API" -H "Authorization: Bearer $TOKEN" | sed -n 's/.*"content":"\\([^"]*\\)".*/\\1/p')`,
+    `[ -n "$IP" ] && [ "$IP" != "$OLD" ] || exit 0`);
+  else lines.push(`CONTENT="${hold.content}"`);
+  const value = ip ? "$IP" : "$CONTENT";
+  lines.push(`curl -fsS -X PATCH "$API" -H "Authorization: Bearer $TOKEN" \\`, `  -H "Content-Type: application/json" --data "{\\"content\\":\\"${value}\\"}"`);
+  return lines.join("\n") + "\n";
+}
+// </ddns>
+
 const ZNAV = [["overview", "概览", "grid"], ["dns", "DNS 记录", "list"], ["ssl", "SSL/TLS", "lock"], ["security", "安全", "shield"], ["rules", "规则", "sliders"],
   ["network", "网络与协议", "network"], ["caching", "缓存", "bolt"], ["workers", "Workers 路由", "code"], ["email", "电子邮件", "mail"], ["analytics", "分析与事件", "chart"], ["logs", "实时日志", "data"], ["manage", "域名管理", "gear"]];
 const ZONE = {
@@ -1901,6 +1935,7 @@ const ZONE = {
       <p class="hint">最近 24 小时，所有节点合计。</p>
       <div class="grid2">${card(`接入方式 ${modeTag(z)}`, `<a href="${zh("dns")}">DNS 记录</a>`, `<div class="cb">${how}</div>`)}
       ${card("当前配置", "", `<div class="cb"><dl class="kv">
+        <dt>区域 ID</dt><dd>${idv(z.id, "区域 ID")}</dd>
         <dt>DNS 记录</dt><dd><a href="${zh("dns")}">${recs.length} 条</a>，其中 ${recs.filter(r => r.proxied).length} 条已代理</dd>
         <dt>协议</dt><dd><a href="${zh("network")}">${protoChips(s)}</a></dd>
         <dt>回源加密</dt><dd><a href="${zh("ssl")}">${esc(s.ssl)}</a>${s.always_use_https ? " · 始终使用 HTTPS" : ""}</dd>
@@ -1914,7 +1949,8 @@ const ZONE = {
     const [recs, ds, qa] = await Promise.all([api("GET", `/zones/${z.id}/dns_records?per_page=5000`), api("GET", `/zones/${z.id}/dnssec`),
       api("GET", `/zones/${z.id}/dns_analytics`).catch(e => ({ error: e.message }))]);
     const ro = me.role === "viewer" ? " disabled" : "", axfr = Array.isArray(z.settings.dns_transfer_to) ? z.settings.dns_transfer_to : [];
-    C.records = recs;
+    const ids = localStorage.getItem("fucf_rec_ids") === "1";
+    C.records = recs; C.dnsZone = z;
     const base = sys.cname_base;
     const how = z.type === "full"
       ? `<b>完全托管模式</b>：名称服务器为 ${z.name_servers.map(n => `<code>${esc(n)}</code>`).join(" ")}，这里的全部记录即对外生效。`
@@ -1929,14 +1965,15 @@ const ZONE = {
           <dt>DS 记录</dt><dd><code class="mono">${esc(ds.ds)}</code></dd></dl>`
       : `<div class="empty"><b>DNSSEC 未启用</b>启用后会生成 ECDSA P-256（Algorithm 13）签名密钥并自动为解析记录签发 RRSIG；把生成的 DS 记录填到域名注册商即可生效。</div>`;
     return { sub: "“已代理”的 A / AAAA / CNAME 记录对外解析到边缘节点，访问经过 CDN 与 WAF；“仅 DNS”按原值解析。", acts: (me.role === "admin" ? btn("recNodeEdit", "添加内部回源", {}) : "") + btn("recEdit", "添加记录", {}, "pri"), body:
-      `<div class="note">${how}</div>` + card(`记录 <span class="cnt">${recs.length}</span>`,
-        recs.length ? `<input type="search" placeholder="搜索记录" data-filter="records" value="${esc(F.records || "")}" aria-label="搜索记录">` : "", table([
+      `<div class="note">${how}<span class="hint">区域 ID ${idv(z.id, "区域 ID")}</span></div>` + card(`记录 <span class="cnt">${recs.length}</span>`,
+        recs.length ? `<input type="search" placeholder="搜索记录" data-filter="records" value="${esc(F.records || "")}" aria-label="搜索记录">` +
+          btn("recIds", ids ? "隐藏 ID" : "显示 ID", {}, "sm idtog", `aria-pressed="${ids}" title="在每条记录的名称下显示它的 ID"`) : "", table([
         { label: "类型", fmt: r => `<span class="tag blue">${esc(r.type)}</span>` },
-        { label: "名称", fmt: r => `<b>${esc(r.name)}</b>` + (z.type !== "full" && r.proxied && base ? `<span class="sub">CNAME → <span class="mono">${esc((r.name === z.name ? "@" : r.name.slice(0, -z.name.length - 1)) + "." + base)}</span></span>` : "") },
+        { label: "名称", fmt: r => `<b>${esc(r.name)}</b>` + (z.type !== "full" && r.proxied && base ? `<span class="sub">CNAME → <span class="mono">${esc((r.name === z.name ? "@" : r.name.slice(0, -z.name.length - 1)) + "." + base)}</span></span>` : "") + (ids ? recIdLine(r) : "") },
         { label: "内容 / 源站", fmt: r => (r.type === "NODE" ? `节点 <span class="mono">${esc(r.content)}</span> 上的 <span class="mono">${esc((r.origin && r.origin.address) || "127.0.0.1")}</span>` : `<span class="mono">${esc(r.content)}</span>`) + (r.proxied && r.origin ? `<span class="sub">回源${[["sni", "SNI"], ["host_header", "Host"], ["port", "端口"], ["scheme", "协议"]].filter(([k]) => r.origin[k]).map(([k, t]) => ` ${t} <span class="mono">${esc(r.origin[k])}</span>`).join(" ·")}${r.origin.tunnel ? ` 隧道${r.origin.tunnel_mode === "only" ? "（只经隧道）" : "（回退）"}` : ""}</span>` : "") },
         { label: "代理状态", fmt: r => (r.proxied ? '<span class="st px">已代理</span>' : '<span class="st">仅 DNS</span>') },
         { label: "TTL", fmt: r => (r.ttl === 1 ? "自动" : esc(r.ttl)), cls: "num" }, { k: "comment", label: "备注" },
-      ], recs, r => rowActs("recEdit", "recDel", { id: r.id }), "<b>还没有记录</b>添加 A、AAAA 或 CNAME 记录，并选择是否经 CDN 代理。", "records")) +
+      ], recs, r => btn("recApi", "ID", { id: r.id }, "lk", 'title="这条记录的 ID 和用 API 更新它的方法"') + rowActs("recEdit", "recDel", { id: r.id }), "<b>还没有记录</b>添加 A、AAAA 或 CNAME 记录，并选择是否经 CDN 代理。", "records")) +
       card("DNSSEC", btn("dnssecToggle", dsActive ? "关闭 DNSSEC" : "启用 DNSSEC", { enable: dsActive ? "0" : "1" }, dsActive ? "danger" : "pri"), dsBody) +
       card("区域传送（AXFR）", "", setRow("允许的辅助名称服务器", "这些地址或网段（地址/前缀，逗号分隔，最多 16 个）可以经 TCP 传送整个区域，区域变更时向其中的单个地址发 NOTIFY。开启了 DNSSEC 的区域不传送。留空为不允许。",
         `<input data-set="dns_transfer_to" data-list value="${esc(axfr.join(", "))}" placeholder="192.0.2.53, 2001:db8::/48" spellcheck="false" aria-label="允许区域传送的地址"${ro}>`)) +
@@ -3489,6 +3526,24 @@ const A = {
     if (!d.id) recTypeSwitch(close);
   },
   recDel: d => del(`/zones/${S.zone}/dns_records/${d.id}`, "这条记录"),
+  recIds: () => { localStorage.setItem("fucf_rec_ids", localStorage.getItem("fucf_rec_ids") === "1" ? "0" : "1"); render(); },
+  recApi: async d => {
+    const r = byId("records", d.id), z = C.dnsZone || {}, origin = location.origin;
+    if (!r.id || !z.id) return;
+    // does this host's edge say who is asking? (it does when the panel is reached through the edge)
+    if (C.traceOk === undefined) C.traceOk = await fetch("/cdn-cgi/fucf-trace", { cache: "no-store", signal: AbortSignal.timeout(3000) })
+      .then(x => x.ok ? x.text() : "").then(t => /^ip=\S+$/m.test(t), () => false);
+    const ip = r.type === "A" || r.type === "AAAA", script = ddnsScript(origin, z.id, r, C.traceOk);
+    const tokens = !me.api_token && me.role !== "viewer";
+    showBox("记录 ID", `<dl class="kv"><dt>记录</dt><dd><span class="tag blue">${esc(r.type)}</span> <span class="mono">${esc(r.name)}</span></dd>
+      <dt>区域 ID</dt><dd>${idv(z.id, "区域 ID")}</dd><dt>记录 ID</dt><dd>${idv(r.id, "记录 ID")}</dd>
+      <dt>接口地址</dt><dd>${idv(origin + "/client/v4", "接口地址")}</dd></dl>` + (r.type === "NODE" ? "" :
+      `<p>${ip ? (C.traceOk ? "用 API 令牌把这条记录改成运行脚本的机器现在的 IP，IP 没变时什么都不做。" : "用 API 令牌把这条记录改成新的 IP，IP 没变时什么都不做。") : "用 API 令牌改这条记录的内容。"}只改内容，代理状态、TTL 和回源设置不变。接口和 Cloudflare 的一样，为 Cloudflare 写的 DDNS 脚本把接口地址换成上面这个一般也能用。</p>
+      <div class="secret cmd">${esc(script)}</div>
+      <div class="acts2"><button type="button" class="sm" data-copy="${esc(script)}">复制脚本</button>${tokens ? btn("ddnsToken", "创建令牌", { zone: z.id, name: "DDNS " + r.name }, "sm") : ""}</div>
+      <p class="hint">令牌只要“DNS：改”这一项权限，域名范围只选 ${esc(z.name)}。${ip && C.traceOk ? "放进 crontab 每几分钟运行一次即可。" : ""}</p>`), "好", "ddns");
+  },
+  ddnsToken: d => A.tokAdd(d),
   originCaCreate: async () => {
     await api("POST", `/zones/${S.zone}/origin_ca`);
     toast("源站 CA 已创建"); render();
@@ -3809,9 +3864,11 @@ const A = {
   }),
   pkDel: d => del("/account/passkeys/" + d.id, "通行密钥“" + d.name + "”"),
   sesDel: async d => { await api("DELETE", "/account/sessions/" + d.id); toast("已下线"); render(); },
-  tokAdd: async () => {
+  // d: from a record's ID box, a name and the one zone to start with (and DNS Write alone)
+  tokAdd: async d => {
     const zones = C.zones = await api("GET", "/zones?per_page=500").catch(() => C.zones || []);
-    const groups = C.groups || [];
+    const groups = C.groups = C.groups && C.groups.length ? C.groups : await api("GET", "/user/tokens/permission_groups?per_page=200").catch(() => []);
+    const preset = d && d.zone ? { name: d.name, zones: [d.zone], groups: groups.filter(g => g.name === "DNS Write").map(g => g.id) } : {};
     const scopeOf = g => (g.scopes || [""])[0];
     openForm("创建 API 令牌", [
       { k: "name", label: "名称", def: "我的令牌" },
@@ -3821,7 +3878,7 @@ const A = {
       { k: "ips", label: "只允许这些 IP 使用", type: "list", opt: true, hint: "IP 或 CIDR，用逗号分开；留空不限制" },
       { k: "expires", label: "到期时间", opt: true, hint: "例如 2027-01-01；留空长期有效" },
       { k: "policies", label: "高级：直接写 policies（JSON，Cloudflare 格式；填了就以它为准）", type: "json", defJson: [] },
-    ], {}, async v => {
+    ], preset, async v => {
       let policies = Array.isArray(v.policies) && v.policies.length ? v.policies : null;
       if (!policies) {
         const pick = scope => groups.filter(g => v.groups.includes(g.id) && scopeOf(g) === scope).map(g => ({ id: g.id }));
@@ -4661,9 +4718,19 @@ Object.assign(A, {
   tunDel: d => del("/cfd_tunnel/" + d.id, "这个隧道（还有记录在用时不能删除）"),
 });
 
+// the clipboard API is there only on https (and localhost); a panel opened over plain http copies the old way
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  const ta = document.createElement("textarea"), back = document.activeElement;
+  ta.value = text; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0";
+  document.body.appendChild(ta); ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove(); if (back && back.focus) back.focus();
+  if (!ok) throw new Error("copy");
+}
 document.addEventListener("click", e => {
   const copy = e.target.closest("[data-copy]");
-  if (copy) { navigator.clipboard.writeText(copy.dataset.copy).then(() => toast("已复制"), () => toast("复制失败", true)); return; }
+  if (copy) { copyText(copy.dataset.copy).then(() => toast("已复制"), () => toast("复制失败", true)); return; }
   const sorter = e.target.closest("[data-sort]");
   if (sorter) { sortTable(sorter.dataset.sort, Number(sorter.dataset.col)); return; }
   const el = e.target.closest("[data-act]");
@@ -7264,6 +7331,25 @@ const I18N_EN = {
   "这个隧道（还有记录在用时不能删除）": "this tunnel (cannot be deleted while records still use it)",
   "已复制": "Copied",
   "复制失败": "Copy failed",
+  "复制{}": "Copy {}",
+  "记录 ID": "Record ID",
+  "把 API 令牌填在这里": "PUT_YOUR_API_TOKEN_HERE",
+  "新的 IP": "NEW_IP",
+  "新的内容": "NEW_CONTENT",
+  "区域 ID": "Zone ID",
+  "区域 ID {}": "Zone ID {}",
+  "隐藏 ID": "Hide IDs",
+  "显示 ID": "Show IDs",
+  "在每条记录的名称下显示它的 ID": "Show each record's ID under its name",
+  "这条记录的 ID 和用 API 更新它的方法": "This record's ID, and how to update it through the API",
+  "接口地址": "API address",
+  "用 API 令牌把这条记录改成运行脚本的机器现在的 IP，IP 没变时什么都不做。": "Sets this record to the current IP of the machine that runs the script, with an API token; does nothing when the IP has not changed.",
+  "用 API 令牌把这条记录改成新的 IP，IP 没变时什么都不做。": "Sets this record to a new IP with an API token; does nothing when the IP has not changed.",
+  "用 API 令牌改这条记录的内容。": "Changes this record's content with an API token.",
+  "放进 crontab 每几分钟运行一次即可。": "Run it from crontab every few minutes.",
+  "{}只改内容，代理状态、TTL 和回源设置不变。接口和 Cloudflare 的一样，为 Cloudflare 写的 DDNS 脚本把接口地址换成上面这个一般也能用。": "{} Only the content changes; proxying, TTL and the origin settings stay as they are. The API is Cloudflare's, so DDNS scripts written for Cloudflare usually work once their API address is changed to the one above.",
+  "复制脚本": "Copy script",
+  "令牌只要“DNS：改”这一项权限，域名范围只选 {}。{}": "The token needs the \"DNS: edit\" permission alone, limited to {}. {}",
   "已将 {} 分配到 {}": "Assigned {} to {}",
   "已将 {} 加入规则“{}”": "Added {} to rule \"{}\"",
   "已调整节点优先级顺序": "Steering order of nodes updated",

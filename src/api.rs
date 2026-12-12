@@ -8894,6 +8894,84 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The panel's DNS page shows a zone's ID and each record's ID for DDNS
+    /// scripts (src/panel.html, "// <ddns>"): with those IDs, a token that has
+    /// DNS Write on that zone alone reads the record and changes its content,
+    /// the way the page's script does, and nothing else about it changes.
+    #[tokio::test]
+    async fn the_ids_the_dns_page_shows_are_the_ones_a_ddns_script_updates_a_record_by() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-ddns-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let session = match st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => token,
+            _ => panic!("expected signed in"),
+        };
+        st.store.create_zone("example.com").unwrap();
+        let other = st.store.create_zone("example.org").unwrap();
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let as_session = format!("Bearer {session}");
+        // as the panel (signed in) or as the script (the token), through the one router
+        let mut ask = async |bearer: &str, method: &str, path: &str, body: String| {
+            let (sc, _, b) = call_raw(&mut app, method, &format!("/client/v4{path}"), vec![("authorization", bearer), ("content-type", "application/json")], body.into_bytes()).await;
+            (sc, String::from_utf8_lossy(&b).to_string())
+        };
+        macro_rules! panel {
+            ($method:expr, $path:expr, $body:expr) => {{
+                let body: Value = $body;
+                let (sc, b) = ask(&as_session, $method, &$path, if body.is_null() { String::new() } else { body.to_string() }).await;
+                assert_eq!(sc, StatusCode::OK, "{} {}: {b}", $method, $path);
+                json_of(b.as_bytes())["result"].clone()
+            }};
+        }
+
+        // what the page shows: the zone's id from the zone list, the record's from the record list
+        let zones = panel!("GET", "/zones?per_page=500".to_string(), Value::Null);
+        let zone = zones.as_array().unwrap().iter().find(|z| z["name"] == "example.com").unwrap()["id"].as_str().unwrap().to_string();
+        let made = panel!("POST", format!("/zones/{zone}/dns_records"), json!({ "type": "A", "name": "home", "content": "192.0.2.10", "proxied": true, "ttl": 300, "comment": "router", "origin": { "port": 8443, "scheme": "https" } }));
+        let listed = panel!("GET", format!("/zones/{zone}/dns_records?per_page=5000"), Value::Null);
+        let rec = listed.as_array().unwrap().iter().find(|r| r["name"] == "home.example.com").unwrap().clone();
+        assert_eq!(rec["id"], made["id"]);
+        assert_eq!(rec["zone_id"].as_str(), Some(zone.as_str()));
+        let rec_id = rec["id"].as_str().unwrap().to_string();
+        let other_rec = panel!("POST", format!("/zones/{}/dns_records", other.id), json!({ "type": "A", "name": "home", "content": "192.0.2.20" }))["id"].as_str().unwrap().to_string();
+
+        // the token the page's "创建令牌" offers: DNS Write, on this zone alone
+        let spec = json!({ "name": "DDNS home.example.com", "policies": [{ "effect": "allow",
+            "resources": { format!("com.cloudflare.api.account.zone.{zone}"): "*" }, "permission_groups": [{ "id": "4755a26eedb94da69e1066d98aa820be" }] }] });
+        let value = panel!("POST", "/user/tokens".to_string(), spec)["value"].as_str().unwrap().to_string();
+        let bearer = format!("Bearer {value}");
+        let api = format!("/zones/{zone}/dns_records/{rec_id}");
+
+        // OLD=$(curl "$API" | sed -n 's/.*"content":"\([^"]*\)".*/\1/p'): one line of compact JSON, one "content"
+        let (sc, body) = ask(&bearer, "GET", &api, String::new()).await;
+        assert_eq!(sc, StatusCode::OK, "{body}");
+        assert!(!body.trim_end().contains('\n'), "one line: {body}");
+        assert_eq!(body.matches("\"content\":\"").count(), 1, "{body}");
+        assert!(body.contains("\"content\":\"192.0.2.10\""), "{body}");
+
+        // curl -X PATCH "$API" --data "{\"content\":\"$IP\"}"
+        let (sc, body) = ask(&bearer, "PATCH", &api, r#"{"content":"203.0.113.9"}"#.into()).await;
+        assert_eq!(sc, StatusCode::OK, "{body}");
+        let after = panel!("GET", format!("/zones/{zone}/dns_records?per_page=5000"), Value::Null);
+        assert_eq!(after.as_array().unwrap().len(), listed.as_array().unwrap().len(), "changed in place, nothing added");
+        let now = after.as_array().unwrap().iter().find(|r| r["id"] == rec["id"]).unwrap();
+        assert_eq!(now["content"], "203.0.113.9");
+        for k in ["name", "type", "proxied", "ttl", "comment", "origin", "zone_id"] {
+            assert_eq!(now[k], rec[k], "{k} stays as it was");
+        }
+
+        // the IDs must go together, and the token reaches no other zone
+        assert_ne!(ask(&bearer, "PATCH", &format!("/zones/{}/dns_records/{rec_id}", other.id), r#"{"content":"203.0.113.1"}"#.into()).await.0, StatusCode::OK);
+        assert_ne!(ask(&bearer, "PATCH", &format!("/zones/{zone}/dns_records/{other_rec}"), r#"{"content":"203.0.113.1"}"#.into()).await.0, StatusCode::OK);
+        assert_eq!(ask(&bearer, "PATCH", &format!("/zones/{}/dns_records/{other_rec}", other.id), r#"{"content":"203.0.113.1"}"#.into()).await.0, StatusCode::FORBIDDEN);
+        let theirs = panel!("GET", format!("/zones/{}/dns_records/{other_rec}", other.id), Value::Null);
+        assert_eq!(theirs["content"], "192.0.2.20");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn the_owner_marks_which_worker_vars_are_secrets_and_names_only_guess_until_then() {
         let dir = std::env::temp_dir().join(format!("fucf-api-secretvars-{}", uuid::Uuid::new_v4().simple()));
