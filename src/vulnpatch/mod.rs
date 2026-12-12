@@ -423,6 +423,14 @@ pub struct VulnRuleSet {
     /// were read: not read again before [`feed::REFETCH_SECS`].
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub skipped_templates: BTreeMap<String, u64>,
+    /// Why each template of `skipped_templates` was skipped (those skipped
+    /// before the reasons were kept have none until they are read again).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub skipped_reasons: BTreeMap<String, String>,
+    /// The [`nuclei::CONVERTER`] the skips were decided with: a newer
+    /// converter reads the skipped templates again at once.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub converter: u32,
     #[serde(skip_serializing_if = "SyncMeta::is_unset")]
     pub sync: SyncMeta,
 }
@@ -436,9 +444,15 @@ impl Default for VulnRuleSet {
             rules: Vec::new(),
             status: FeedStatus::default(),
             skipped_templates: BTreeMap::new(),
+            skipped_reasons: BTreeMap::new(),
+            converter: 0,
             sync: SyncMeta::default(),
         }
     }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn secs_text(at: u64) -> Option<String> {
@@ -462,7 +476,13 @@ impl FeedStatus {
             "templates_fetched": self.templates_fetched,
             "templates_converted": self.templates_converted,
             "templates_skipped": self.templates_skipped,
+            // every rule comes from a template
+            "template_rules": set.rules.len(),
             "skipped": self.skipped,
+            "skipped_templates": set.skipped_templates.keys().take(1000).map(|id| json!({
+                "id": id,
+                "reason": set.skipped_reasons.get(id),
+            })).collect::<Vec<_>>(),
             "errors": self.errors,
         })
     }

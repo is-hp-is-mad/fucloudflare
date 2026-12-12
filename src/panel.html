@@ -4460,6 +4460,32 @@ const vulnActRank = r => !r.enabled ? 0 : r.action === "block" ? 3 : r.on_probat
 const vulnShown = r => !VUI.f || (VUI.f === "kev" ? r.kev : VUI.f === "probation" ? r.on_probation : VUI.f === "disabled" ? !r.enabled : VUI.f === "hits" ? r.hits > 0 : r.action === VUI.f);
 const vulnAction = r => !r.enabled ? '<span class="st">已停用</span>'
   : `<span class="tag ${r.action === "block" ? "bad" : ""}">${esc(VACT[r.action] || r.action)}</span>${r.on_probation ? ` <span class="tag warn" title="观察期到 ${esc(when(r.probation_until))}，之后按默认动作“${esc(VACT[r.default_action] || r.default_action)}”">观察期</span>` : ""}${r.override ? ' <span class="tag pri">单独设置</span>' : ""}`;
+// why a template was skipped: the converter says it in English, the panel in Chinese
+const VSKIP = [
+  [/^fetches the file '(.*)' \(a version check, not an exploit\)$/, m => `只是读取文件 ${m[1]} 看版本，不是利用请求`],
+  [/^generic path '(.*)' without an exploit marker$/, m => `路径 ${m[1]} 太常见（登录页、首页这类），请求里又没有利用特征`],
+  [/^path '(.*)' alone is too short to tell an exploit$/, m => `只有路径 ${m[1]}，太短，分不出是不是利用`],
+  [/^unusual method/, () => "请求方法不常见"],
+  [/^the template's id is/, () => "模板里的 ID 和索引对不上"],
+];
+const VSKIP_EXACT = {
+  "a version check, not an exploit": "只是检查版本号，不是利用请求",
+  "a bare path in a template of several requests": "模板分好几步，只拿得到普通路径，分不出哪一步是利用",
+  "no specific path and no exploit marker in the request": "只请求首页或任意路径，请求里没有利用特征",
+  "path too long": "路径太长",
+  "no HTTP requests (not an HTTP template)": "不是 HTTP 模板",
+  "no HTTP requests": "模板里没有 HTTP 请求",
+  "template names no CVE": "模板没写 CVE 编号",
+  "too many requests in the template": "模板请求太多",
+  "the base URL in the middle of a path": "路径写法不支持",
+  "no usable request": "没有能用的请求",
+};
+function vulnSkipReason(r) {
+  if (!r) return "以前跳过的，原因要等下次重新读取模板才有";
+  if (VSKIP_EXACT[r]) return VSKIP_EXACT[r];
+  for (const [re, f] of VSKIP) { const m = r.match(re); if (m) return f(m); }
+  return r;
+}
 async function viewVulnPatches() {
   const [cfg, rules] = await Promise.all([api("GET", "/vuln_patches"), api("GET", "/vuln_patches/rules?per_page=5000")]);
   C.vulnCfg = cfg;
@@ -4468,9 +4494,10 @@ async function viewVulnPatches() {
   const shown = rules.filter(vulnShown);
   const errs = (st.errors || []).length ? `<div class="note warn">上次获取有问题，已有的规则照常生效：<ul>${st.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>` : "";
   const status = card("规则源", admin ? btn("vulnRefresh", "立即获取", {}, "sm") + btn("vulnSettings", "设置", {}, "pri sm") : "",
-    `<div class="tiles">${tile("规则", num(st.rules), `其中 ${num(st.kev_rules)} 条是 KEV 在野利用`, "", "shield")}${tile("上次成功获取", st.last_success ? when(st.last_success) : "还没有", st.node ? "由节点 " + st.node : "", "", "data")}${
-      tile("模板", num(st.templates_converted), `${num(st.templates_skipped)} 个无法可靠转换，已跳过`, "", "code")}${tile("状态", cfg.enabled ? "开启" : "已关闭", cfg.enabled ? `每 ${cfg.interval_hours} 小时由 ${cfg.fetching_node || "—"} 获取` : "不获取也不检查", "", "bolt")}</div>` + errs +
+    `<div class="tiles">${tile("规则", num(st.rules), `都由模板转换，其中 ${num(st.kev_rules)} 条是 KEV 在野利用`, "", "shield")}${tile("上次成功获取", st.last_success ? when(st.last_success) : "还没有", st.node ? "由节点 " + st.node : "", "", "data")}${
+      tile("模板", `${num(st.template_rules ?? st.rules)} / ${num(st.templates_wanted)}`, `已转成规则；${num(st.templates_skipped)} 个无法可靠转换，已跳过`, "", "code")}${tile("状态", cfg.enabled ? "开启" : "已关闭", cfg.enabled ? `每 ${cfg.interval_hours} 小时由 ${cfg.fetching_node || "—"} 获取` : "不获取也不检查", "", "bolt")}</div>` + errs +
     setRow("默认动作", `KEV 列出的 CVE：<b>${esc(VACT[cfg.kev_action] || cfg.kev_action)}</b>；其他：<b>${esc(VACT[cfg.other_action] || cfg.other_action)}</b>${cfg.include_non_kev ? "" : "（不收录 KEV 之外的 CVE）"}。新规则先在观察期内只记录 ${esc(cfg.probation_hours)} 小时，再按默认动作执行。`, "") +
+    ((st.skipped_templates || []).length ? setRow("跳过的模板", `这些模板只是查版本号、只访问登录页首页这类人人都有的页面，或者请求里没有利用特征，转成规则容易误拦正常访问，所以不收录。每 7 天会重新读一次。`, lk("vulnSkipped", `查看 ${num(st.skipped_templates.length)} 个和原因`)) : "") +
     setRow("数据来源", `CISA KEV（公有领域）与 ProjectDiscovery nuclei-templates（MIT 许可）。${cfg.refresh_requested ? "已请求在 " + when(cfg.refresh_requested) + " 立即获取。" : ""}`, ""));
   const list = card(`规则 <span class="cnt">${shown.length}</span>`,
     `<select id="vulnFilter" aria-label="筛选规则">${VFILTERS.map(([v, t]) => `<option value="${v}" ${v === VUI.f ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>` +
@@ -4510,6 +4537,11 @@ Object.assign(A, {
       { k: "enabled", label: "启用这条规则", type: "check" },
       { k: "action", label: "动作", type: "select", options: [["default", "按默认（含观察期）"], ["block", "拦截（立即生效）"], ["log", "仅记录"]] },
     ], { enabled: r.override ? o.enabled : true, action: o.action || "default" }, v => api("PATCH", "/vuln_patches/rules/" + encodeURIComponent(d.id), v));
+  },
+  vulnSkipped: () => {
+    const list = (C.vulnCfg && C.vulnCfg.status && C.vulnCfg.status.skipped_templates) || [];
+    const rows = list.map(x => `<tr><td class="mono">${esc(x.id)}</td><td style="white-space:normal">${esc(vulnSkipReason(x.reason))}</td></tr>`).join("");
+    showBox(`跳过的模板（${num(list.length)}）`, `<p class="hint">按 CVE 排列。原因是转换时的判断，路径已转成小写并解码。</p><div class="tw"><table><thead><tr><th>CVE</th><th>原因</th></tr></thead><tbody>${rows}</tbody></table></div>`, "好", "xwide");
   },
   vulnRule: d => {
     const r = byId("vulnRules", d.id);
@@ -7378,7 +7410,30 @@ const I18N_EN = {
   "上次获取有问题，已有的规则照常生效：": "The last fetch had problems; the existing rules still apply:",
   "规则源": "Rule sources",
   "立即获取": "Fetch now",
-  "其中 {} 条是 KEV 在野利用": "{} of them KEV, exploited in the wild",
+  "都由模板转换，其中 {} 条是 KEV 在野利用": "All converted from templates; {} of them KEV, exploited in the wild",
+  "已转成规则；{} 个无法可靠转换，已跳过": "Turned into rules; {} could not be converted reliably and were skipped",
+  "跳过的模板": "Skipped templates",
+  "这些模板只是查版本号、只访问登录页首页这类人人都有的页面，或者请求里没有利用特征，转成规则容易误拦正常访问，所以不收录。每 7 天会重新读一次。": "These templates only check a version, only visit pages every site has (login, home), or carry no exploit marker in their requests: as rules they would block normal visits, so they are left out. They are read again every 7 days.",
+  "查看 {} 个和原因": "Show the {} and why",
+  "跳过的模板（{}）": "Skipped templates ({})",
+  "按 CVE 排列。原因是转换时的判断，路径已转成小写并解码。": "Sorted by CVE. The reasons are the converter's; paths are lowercased and decoded.",
+  "原因": "Reason",
+  "只是读取文件 {} 看版本，不是利用请求": "Only reads the file {} to see a version, not an exploit",
+  "路径 {} 太常见（登录页、首页这类），请求里又没有利用特征": "The path {} is too common (a login or home page) and the request carries no exploit marker",
+  "只有路径 {}，太短，分不出是不是利用": "Only the path {}, too short to tell an exploit",
+  "请求方法不常见": "Unusual request method",
+  "模板里的 ID 和索引对不上": "The template's ID differs from the index",
+  "只是检查版本号，不是利用请求": "Only checks a version, not an exploit",
+  "模板分好几步，只拿得到普通路径，分不出哪一步是利用": "A template of several steps with only plain paths: no telling which step is the exploit",
+  "只请求首页或任意路径，请求里没有利用特征": "Only requests the home page or any path, with no exploit marker",
+  "路径太长": "Path too long",
+  "不是 HTTP 模板": "Not an HTTP template",
+  "模板里没有 HTTP 请求": "No HTTP requests in the template",
+  "模板没写 CVE 编号": "The template names no CVE",
+  "模板请求太多": "Too many requests in the template",
+  "路径写法不支持": "Unsupported path form",
+  "没有能用的请求": "No usable request",
+  "以前跳过的，原因要等下次重新读取模板才有": "Skipped earlier; the reason comes when the template is read again",
   "上次成功获取": "Last fetched",
   "还没有": "Not yet",
   "由节点": "by node",

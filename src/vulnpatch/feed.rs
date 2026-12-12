@@ -44,6 +44,8 @@ pub const REFETCH_SECS: u64 = 7 * 86400;
 /// Reasons of skipped templates and errors kept in the status.
 const MAX_REASONS: usize = 50;
 const MAX_ERRORS: usize = 20;
+/// Longest reason kept for a skipped template.
+const MAX_REASON_LEN: usize = 200;
 /// After a failed run, the next one comes this soon (or at the interval, if sooner).
 const RETRY_SECS: u64 = 3600;
 
@@ -305,7 +307,15 @@ async fn refresh_inner(cfg: &VulnConfig, old: &VulnRuleSet, fetcher: Arc<dyn Fet
     status.templates_wanted = wanted.len() as u32;
 
     let old_rules: HashMap<&str, &VulnRule> = old.rules.iter().map(|r| (r.template.as_str(), r)).collect();
-    let mut skipped_cache: BTreeMap<String, u64> = old.skipped_templates.iter().filter(|(_, at)| now.saturating_sub(**at) < REFETCH_SECS).map(|(k, v)| (k.clone(), *v)).collect();
+    // skips decided by an older converter do not count: it may do better now
+    let same_converter = old.converter == nuclei::CONVERTER;
+    let mut skipped_cache: BTreeMap<String, u64> = old
+        .skipped_templates
+        .iter()
+        .filter(|(_, at)| same_converter && now.saturating_sub(**at) < REFETCH_SECS)
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let mut skipped_reasons: BTreeMap<String, String> = old.skipped_reasons.clone();
     let fresh = |at: u64| now.saturating_sub(at) < REFETCH_SECS;
     let mut to_fetch: Vec<&IndexEntry> = Vec::new();
     for e in &wanted {
@@ -365,13 +375,16 @@ async fn refresh_inner(cfg: &VulnConfig, old: &VulnRuleSet, fetcher: Arc<dyn Fet
                         })
                     }
                     Ok(c) => {
-                        push_capped(&mut status.skipped, MAX_REASONS, format!("{}: the template's id is {}", e.id, c.id));
+                        let why = format!("the template's id is {}", c.id);
+                        push_capped(&mut status.skipped, MAX_REASONS, format!("{}: {why}", e.id));
                         skipped_cache.insert(e.id.clone(), now);
+                        skipped_reasons.insert(e.id.clone(), why.chars().take(MAX_REASON_LEN).collect());
                         None
                     }
                     Err(why) => {
                         push_capped(&mut status.skipped, MAX_REASONS, format!("{}: {why}", e.id));
                         skipped_cache.insert(e.id.clone(), now);
+                        skipped_reasons.insert(e.id.clone(), why.chars().take(MAX_REASON_LEN).collect());
                         None
                     }
                 }
@@ -406,6 +419,12 @@ async fn refresh_inner(cfg: &VulnConfig, old: &VulnRuleSet, fetcher: Arc<dyn Fet
         };
     }
 
+    // only the skips of templates still wanted are kept (one that is wanted
+    // again later is simply read again), with their reasons
+    let wanted_ids: std::collections::HashSet<&str> = wanted.iter().map(|e| e.id.as_str()).collect();
+    skipped_cache.retain(|k, _| wanted_ids.contains(k.as_str()));
+    skipped_reasons.retain(|k, _| skipped_cache.contains_key(k));
+
     let changed = rules_key(&rules) != rules_key(&old.rules);
     VulnRuleSet {
         id: super::SET_ID.into(),
@@ -414,6 +433,8 @@ async fn refresh_inner(cfg: &VulnConfig, old: &VulnRuleSet, fetcher: Arc<dyn Fet
         rules,
         status,
         skipped_templates: skipped_cache,
+        skipped_reasons,
+        converter: nuclei::CONVERTER,
         sync: old.sync.clone(),
     }
 }
@@ -694,6 +715,40 @@ pub(crate) mod tests {
         let after = refresh(&cfg(), &good, f.clone(), 1_000_000 + REFETCH_SECS + 1, "a").await;
         assert!(after.rules.iter().any(|r| r.id == "CVE-2021-41773"));
         assert!(after.status.errors.iter().any(|e| e.contains("CVE-2021-41773")));
+    }
+
+    #[tokio::test]
+    async fn skipped_templates_keep_their_reason_and_a_new_converter_reads_them_again() {
+        let f = Arc::new(FakeFetcher::with_fixtures());
+        let url = format!("{BASE}http/cves/2021/CVE-2021-41773.yaml");
+        let login = "id: CVE-2021-41773\ninfo:\n  name: t\nhttp:\n  - method: POST\n    path:\n      - \"{{BaseURL}}/login\"\n    body: \"user=admin&password=admin123\"\n";
+        f.set(&url, Ok(login.as_bytes().to_vec()));
+        let set = refresh(&cfg(), &VulnRuleSet::default(), f.clone(), 1_000_000, "a").await;
+        assert!(!set.rules.iter().any(|r| r.id == "CVE-2021-41773"));
+        assert_eq!(set.converter, nuclei::CONVERTER);
+        assert!(set.skipped_reasons["CVE-2021-41773"].starts_with("generic path '/login'"), "{:?}", set.skipped_reasons);
+        let public = set.status.public(&set);
+        assert_eq!(public["template_rules"], set.rules.len());
+        let listed = public["skipped_templates"].as_array().unwrap();
+        assert_eq!(listed.len() as u32, set.status.templates_skipped);
+        assert!(listed.iter().any(|x| x["id"] == "CVE-2021-41773" && x["reason"].as_str().unwrap().contains("/login")));
+
+        // the next run, same converter: not read again, the reason stays
+        let fetches = f.asked_for("CVE-2021-41773");
+        let later = refresh(&cfg(), &set, f.clone(), 1_000_000 + 3600, "a").await;
+        assert_eq!(f.asked_for("CVE-2021-41773"), fetches);
+        assert_eq!((later.status.templates_skipped, later.skipped_reasons.len()), (set.status.templates_skipped, set.skipped_reasons.len()));
+
+        // skips made by an older converter (and without reasons) are read again at once
+        let mut older = later.clone();
+        older.converter = 0;
+        older.skipped_reasons.clear();
+        f.set(&url, Ok(fixture("CVE-2021-41773.yaml").as_bytes().to_vec()));
+        let now = refresh(&cfg(), &older, f.clone(), 1_000_000 + 7200, "a").await;
+        assert_eq!(f.asked_for("CVE-2021-41773"), fetches + 1);
+        assert!(now.rules.iter().any(|r| r.id == "CVE-2021-41773"));
+        assert!(!now.skipped_templates.contains_key("CVE-2021-41773") && !now.skipped_reasons.contains_key("CVE-2021-41773"));
+        assert_eq!(now.version, older.version + 1);
     }
 
     #[tokio::test]
