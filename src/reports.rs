@@ -30,6 +30,10 @@ const LIVE_SECS: u64 = 60;
 /// on only to the one it did not reach.
 const FRESH_SECS: u64 = 30;
 
+/// At most this many reports of accelerate nodes wait to be passed on
+/// (see [`Reports::relays`]), and at most this many are taken from one push.
+pub const RELAYS_MAX: usize = 32;
+
 /// What a peer says it holds of the reports: of the latest run of each
 /// node, the highest report and which of the 64 before it (see
 /// crate::fleet::Fleet::mark_report).
@@ -115,6 +119,9 @@ pub struct Reports {
     /// (see [`Reports::load`]) they may already be in the saved analytics.
     floor: AtomicU64,
     log: Mutex<Log>,
+    /// The reports accelerate nodes sent this node itself, to pass on to its
+    /// peers with its next push (see [`Reports::relays`]).
+    relays: Mutex<VecDeque<Report>>,
 }
 
 impl Reports {
@@ -137,6 +144,7 @@ impl Reports {
             epoch: uuid::Uuid::new_v4().simple().to_string(),
             floor: AtomicU64::new(now_secs()),
             log: Mutex::default(),
+            relays: Mutex::default(),
         }
     }
 
@@ -214,8 +222,36 @@ impl Reports {
                 self.fleet.set_status(&report.node, report.status.clone());
             }
         }
+        // an accelerate node syncs with whichever node its peer name leads it to, which
+        // the others may not pull: this node passes its reports on itself, once
+        if direct && report.role == "accelerate" {
+            let mut relays = self.relays.lock().unwrap();
+            relays.push_back(report.clone());
+            while relays.len() > RELAYS_MAX {
+                relays.pop_front();
+            }
+        }
         self.keep(report);
         true
+    }
+
+    /// The reports of accelerate nodes taken from them directly since last
+    /// asked, for this node's next push to its peers. Those passed on so are
+    /// never passed on again (they are taken there as by way of a peer); a
+    /// peer that misses them still has them from the pull.
+    pub fn relays(&self) -> Vec<Report> {
+        self.relays.lock().unwrap().drain(..).collect()
+    }
+
+    /// Put back what [`Reports::relays`] gave when no peer took it.
+    pub fn unsent_relays(&self, reports: Vec<Report>) {
+        let mut relays = self.relays.lock().unwrap();
+        for report in reports.into_iter().rev() {
+            relays.push_front(report);
+        }
+        while relays.len() > RELAYS_MAX {
+            relays.pop_front();
+        }
     }
 
     /// The reports kept after number `since_rev` for peer `to`, a batch at a
@@ -335,6 +371,36 @@ mod tests {
             made.record(Sample { zone_id: "z", version: hyper::Version::HTTP_11, status: 200, cache: None, threat: false, bytes: 0, country: "", host: "h", path: "/" });
         }
         Report { node: node.into(), role: "accelerate".into(), version: "v1".into(), boot: boot.into(), seq, at: now_secs() - ago, stats: made.take_outbox(), ..Default::default() }
+    }
+
+    #[test]
+    fn an_accelerate_nodes_report_is_passed_on_once_by_the_node_it_reached() {
+        let (jp2, au) = (node("jp2"), node("au"));
+        assert!(jp2.reports.take(report("jp", "run", 0, 3, 0), true));
+        // a full node's report, or one that came by way of a peer, is not passed on so
+        assert!(jp2.reports.take(Report { role: "peer".into(), ..report("sgp", "run", 0, 1, 0) }, true));
+        assert!(jp2.reports.take(report("osa", "run", 0, 1, 0), false));
+        let relays = jp2.reports.relays();
+        assert_eq!(relays.iter().map(|r| r.node.as_str()).collect::<Vec<_>>(), ["jp"]);
+        assert!(jp2.reports.relays().is_empty(), "given once");
+        // au takes it as by way of a peer: counted, jp online, and not passed on again
+        for r in relays {
+            assert!(au.reports.take(r, false));
+        }
+        assert_eq!(requests(&au), 3);
+        assert_eq!(au.fleet.status("jp", "v1").unwrap()["online"], true);
+        assert!(au.reports.relays().is_empty());
+        // the same report by the pull counts no more
+        assert!(!au.reports.take(report("jp", "run", 0, 3, 0), false));
+        assert_eq!(requests(&au), 3);
+        // put back when no peer took them, in order, and no more than RELAYS_MAX
+        for seq in 1..=(RELAYS_MAX as u64 + 5) {
+            jp2.reports.take(report("jp", "run", seq, 0, 0), true);
+        }
+        let all = jp2.reports.relays();
+        assert_eq!(all.len(), RELAYS_MAX);
+        jp2.reports.unsent_relays(all.clone());
+        assert_eq!(jp2.reports.relays().iter().map(|r| r.seq).collect::<Vec<_>>(), all.iter().map(|r| r.seq).collect::<Vec<_>>());
     }
 
     fn requests(node: &Node) -> u64 {

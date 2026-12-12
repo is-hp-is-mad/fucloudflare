@@ -45,6 +45,29 @@ struct Mark {
     at: u64,
 }
 
+/// How long after a full node last heard from an accelerate node itself it
+/// still vouches for it to its peers (see [`Fleet::vouches`]).
+const VOUCH_FOR: Duration = FRESH;
+/// At most this many vouches are taken from one push.
+pub const VOUCHES_MAX: usize = 32;
+
+/// A full node's word that an accelerate node got in touch with it lately:
+/// sent with its reports to its own peers, so a node the accelerate node
+/// does not sync with still knows it is there (an accelerate node syncs
+/// with whichever node its peer name leads it to, and its reports reach the
+/// others only when they pull that node).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Vouch {
+    pub node: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub build: String,
+    /// How long ago it got in touch (milliseconds: no clocks compared).
+    #[serde(default)]
+    pub ago_ms: u64,
+}
+
 #[derive(Default)]
 struct Peer {
     /// Configuration version the replica runs with.
@@ -360,15 +383,56 @@ impl Fleet {
     pub fn heard(&self, node: &str, version: &str, build: &str, role: &str, made_ago: Duration) {
         let mut peers = self.peers.lock().unwrap();
         let peer = peers.entry(node.to_string()).or_default();
-        (peer.version, peer.build) = (version.to_string(), build.to_string());
+        let made = Instant::now().checked_sub(made_ago).unwrap_or_else(Instant::now);
+        // what it runs is taken from the newest word of it only: one passed
+        // on late says nothing over what it said itself since
+        let newest = peer.seen.into_iter().chain(peer.heard).max();
+        if newest.is_none_or(|at| at < made) {
+            (peer.version, peer.build) = (version.to_string(), build.to_string());
+        }
         if !role.is_empty() || peer.role.is_empty() {
             peer.role = if role.is_empty() { "peer" } else { role }.to_string();
         }
-        let made = Instant::now().checked_sub(made_ago).unwrap_or_else(Instant::now);
         if peer.heard.is_none_or(|at| at < made) {
             peer.heard = Some(made);
         }
         peer.seen_at = crate::store::now();
+    }
+
+    /// The accelerate nodes that got in touch with this node itself lately,
+    /// for its peers (see [`Vouch`]).
+    pub fn vouches(&self) -> Vec<Vouch> {
+        let peers = self.peers.lock().unwrap();
+        let mut out: Vec<Vouch> = peers
+            .iter()
+            .filter(|(_, p)| p.role == "accelerate")
+            .filter_map(|(name, p)| {
+                let ago = p.seen?.elapsed();
+                (ago < VOUCH_FOR).then(|| Vouch { node: name.clone(), version: p.version.clone(), build: p.build.clone(), ago_ms: ago.as_millis() as u64 })
+            })
+            .collect();
+        out.sort_by(|a, b| a.node.cmp(&b.node));
+        out.truncate(VOUCHES_MAX);
+        out
+    }
+
+    /// A peer's [`Vouch`]: the accelerate node was there `ago_ms` before it
+    /// was sent. Words of this node itself and of the sender are left out,
+    /// and so is one too old to tell anything.
+    pub fn vouched(&self, me: &str, from: &str, vouch: &Vouch) {
+        let node = vouch.node.trim().to_ascii_lowercase();
+        if node.is_empty() || node.len() > 64 || node.eq_ignore_ascii_case(me) || node.eq_ignore_ascii_case(from) {
+            return;
+        }
+        let ago = Duration::from_millis(vouch.ago_ms);
+        if ago >= VOUCH_FOR {
+            return;
+        }
+        // a name known here as a full node is not taken for an accelerate one
+        if self.peers.lock().unwrap().get(&node).is_some_and(|p| !p.role.is_empty() && p.role != "accelerate") {
+            return;
+        }
+        self.heard(&node, &vouch.version, &vouch.build, "accelerate", ago);
     }
 
     /// Whether this node says what `node` cannot write itself (its allowance
@@ -528,6 +592,59 @@ mod tests {
         let direct = Fleet::default();
         direct.seen("eu", "v1", "b");
         assert_eq!(direct.status("eu", "v1").unwrap()["online"], true);
+    }
+
+    #[test]
+    fn an_accelerate_node_one_full_node_hears_from_is_vouched_for_to_the_others() {
+        // jp syncs with jp2 only
+        let jp2 = Fleet::default();
+        jp2.seen("jp", "v2", "b2");
+        jp2.set_role("jp", "accelerate");
+        jp2.seen("sgp", "v2", "b2");
+        jp2.set_role("sgp", "peer");
+        let vouches = jp2.vouches();
+        assert_eq!(vouches.len(), 1, "full nodes are not vouched for: {vouches:?}");
+        assert_eq!((vouches[0].node.as_str(), vouches[0].version.as_str(), vouches[0].build.as_str()), ("jp", "v2", "b2"));
+        assert!(vouches[0].ago_ms < 1000);
+        // au takes jp2's word
+        let au = Fleet::default();
+        for v in &vouches {
+            au.vouched("au", "jp2", v);
+        }
+        let jp = au.status("jp", "v2").unwrap();
+        assert_eq!((jp["online"].clone(), jp["role"].clone(), jp["in_sync"].clone()), (json!(true), json!("accelerate"), json!(true)));
+        assert!(au.views("v2", "", "").iter().any(|p| p.name == "jp" && p.online && p.accelerate));
+        // nothing for itself, for the sender, for a name of a full node, or too old
+        let other = Fleet::default();
+        other.seen("eu", "v1", "b");
+        other.set_role("eu", "peer");
+        let vouch = |node: &str, ago_ms| Vouch { node: node.into(), version: "v9".into(), build: "b9".into(), ago_ms };
+        for (v, from) in [(vouch("au", 0), "jp2"), (vouch("jp2", 0), "jp2"), (vouch("eu", 0), "jp2"), (vouch("tyo", 61_000), "jp2")] {
+            other.vouched("au", from, &v);
+        }
+        assert!(other.status("au", "v1").is_none() && other.status("jp2", "v1").is_none() && other.status("tyo", "v1").is_none());
+        assert_eq!(other.status("eu", "v1").unwrap()["version"], "v1");
+        // nor once it has not been in touch for a minute
+        let quiet = Fleet::default();
+        quiet.seen("jp", "v1", "b");
+        quiet.set_role("jp", "accelerate");
+        quiet.peers.lock().unwrap().get_mut("jp").unwrap().seen = Instant::now().checked_sub(Duration::from_secs(61));
+        assert!(quiet.vouches().is_empty());
+    }
+
+    #[test]
+    fn word_of_a_node_passed_on_late_does_not_undo_what_it_said_since() {
+        let au = Fleet::default();
+        au.seen("jp", "v2", "b2");
+        au.set_role("jp", "accelerate");
+        // a vouch sent before it moved to v2
+        au.heard("jp", "v1", "b1", "accelerate", Duration::from_secs(20));
+        assert_eq!(au.status("jp", "v2").unwrap()["version"], "v2");
+        // a newer one counts
+        let later = Fleet::default();
+        later.heard("jp", "v1", "b1", "accelerate", Duration::from_secs(20));
+        later.heard("jp", "v2", "b2", "accelerate", Duration::from_secs(5));
+        assert_eq!(later.status("jp", "v2").unwrap()["version"], "v2");
     }
 
     #[test]
