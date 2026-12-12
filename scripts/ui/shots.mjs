@@ -112,6 +112,30 @@ for (const [mode, scheme] of [["light", "light"], ["dark", "dark"]]) {
       await page.keyboard.press("Escape");
       await page.unroute("**/client/v4/vuln_patches/rules?*");
     } catch (e) { console.log("vulnpatch screenshots:", e.message); }
+    // the DNS page's IDs: under each record's name, and a record's ID box with its DDNS script; the panel is
+    // reached here without the edge, so the edge's answer to the script's "which address is this" is made up
+    try {
+      await page.route("**/cdn-cgi/fucf-trace", r => r.fulfill({ contentType: "text/plain", body: "fl=1\nh=dash\nip=203.0.113.9\n" }));
+      await page.goto(panel + `#/zone/${zone}/dns`, { waitUntil: "networkidle" });
+      await page.reload({ waitUntil: "networkidle" });
+      await page.click('button[data-act="recIds"]');
+      await page.waitForSelector(".sub.rid");
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: `${out}/${mode}-${vp}-zone-dns-ids.png`, fullPage: vp === "desktop" });
+      await page.locator('button[data-act="recApi"]').first().click();
+      await page.waitForSelector(".dialog.ddns .secret.cmd");
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: `${out}/${mode}-${vp}-zone-dns-record-id.png` });
+      const fit = await page.evaluate(() => {
+        const d = document.querySelector(".dialog").getBoundingClientRect(), c = document.querySelector(".secret.cmd");
+        return { dialog: [Math.round(d.left), Math.round(d.right), Math.round(d.top), Math.round(d.bottom)], screen: [innerWidth, innerHeight],
+          scriptSideways: c.scrollWidth - c.clientWidth, pageSideways: document.documentElement.scrollWidth - innerWidth };
+      });
+      console.log(`dns record id dialog ${mode} ${vp}:`, JSON.stringify(fit));
+      await page.click('.dialog [data-x="1"]');
+      await page.click('button[data-act="recIds"]');
+      await page.unroute("**/cdn-cgi/fucf-trace");
+    } catch (e) { console.log("dns id screenshots:", e.message); }
     for (const f of pages) {
       await page.goto(pathToFileURL(resolve(f)).href);
       const base = f.split("/").pop().replace(/\.html$/, "");
