@@ -29,6 +29,11 @@
 use super::{normalize, valid_rule_id, Signature, Token};
 use serde_json::Value;
 
+/// Goes up whenever the conversion changes so that a template skipped
+/// before may now give a rule: the skipped ones are then read again at once
+/// instead of after [`super::feed::REFETCH_SECS`].
+pub const CONVERTER: u32 = 2;
+
 /// Signatures kept per rule (a template may try a dozen install paths).
 pub const MAX_SIGNATURES: usize = 16;
 /// Fragments kept per signature.
@@ -102,6 +107,20 @@ const MARKERS: &[&str] = &[
     "../",
     "..\\",
     "..;/",
+    // traversal that a server decodes once more, or with `::` for `/`
+    "%2e%2e",
+    "..%2f",
+    "..%5c",
+    "..::",
+    // HFS template macros (CVE-2014-6287, CVE-2024-23692)
+    "{.exec|",
+    "{.cookie|",
+    "{.save|",
+    // a byte range that overflows (CVE-2015-1635, HTTP.sys)
+    "18446744073709551615",
+    // Exchange ProxyLogon's back-end cookie (CVE-2021-26855)
+    "x-anonresource-backend",
+    "x-beresource",
     "unionselect",
     "unionallselect",
     "information_schema",
@@ -435,6 +454,8 @@ fn requests_of(block: &Value, out: &mut Vec<Request>) {
     }
 }
 
+const NO_MARKER_ANY_PATH: &str = "no specific path and no exploit marker in the request";
+
 /// How specific a path is.
 #[derive(Debug, PartialEq)]
 enum PathKind {
@@ -454,8 +475,16 @@ fn generic_page(path: &str) -> bool {
     GENERIC_WORDS.iter().any(|w| stem.contains(w))
 }
 
+/// Extensions of scripts: a static-looking name after one (`x.php/a.css`)
+/// is path info that tricks a cache or a filter, not a file.
+const SCRIPTS: &[&str] = &[".php", ".jsp", ".jspa", ".asp", ".aspx", ".ashx", ".cgi", ".pl", ".do", ".action"];
+
 fn is_static(path: &str) -> bool {
-    let last = path.rsplit('/').next().unwrap_or_default();
+    let mut segments = path.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    let last = segments.pop().unwrap_or_default();
+    if segments.iter().any(|s| SCRIPTS.iter().any(|x| s.ends_with(x))) {
+        return false;
+    }
     STATIC.iter().any(|s| if let Some(stem) = s.strip_prefix('/') { last.starts_with(stem) } else { last.ends_with(s) })
 }
 
@@ -493,7 +522,9 @@ fn signature(req: &Request, versions_only: bool) -> Result<(Signature, bool), St
     } else {
         PathKind::Specific
     };
-    let path_marker = kind != PathKind::Any && find_marker(&literal).is_some();
+    // an encoded `?` in the path cuts it short behind a rewrite or a filter
+    // (CVE-2024-38475): no ordinary link has one
+    let path_marker = kind != PathKind::Any && (find_marker(&literal).is_some() || literal.contains('?'));
     if literal.len() > MAX_PATH_LEN {
         return Err("path too long".into());
     }
@@ -539,7 +570,7 @@ fn signature(req: &Request, versions_only: bool) -> Result<(Signature, bool), St
     let segments = literal.trim_matches('/').split('/').filter(|s| !s.is_empty()).count();
     let (path_pieces, tokens, high) = match kind {
         PathKind::Any if !marked.is_empty() => (Vec::new(), marked, true),
-        PathKind::Any => return Err("no specific path and no exploit marker in the request".into()),
+        PathKind::Any => return Err(NO_MARKER_ANY_PATH.into()),
         PathKind::Generic if !marked.is_empty() || path_marker => (pieces, marked, true),
         PathKind::Generic => return Err(format!("generic path '{literal}' without an exploit marker")),
         PathKind::Specific if path_marker || !marked.is_empty() => (pieces, marked, true),
@@ -611,7 +642,10 @@ pub fn convert(template: &str) -> Result<Converted, String> {
     // the scanner visits on the way (a setup or landing page): only a
     // single request stands for the exploit by its path alone
     let single = reqs.len() == 1;
-    let (mut high, mut medium, mut why) = (Vec::new(), Vec::new(), None);
+    // why none could be used: told by the step that looks most like the
+    // exploit, not by a first request that only fetches the home page to
+    // see what runs there
+    let (mut high, mut medium, mut why, mut why_probe) = (Vec::new(), Vec::new(), None, None);
     for req in &reqs {
         match signature(req, versions_only) {
             Ok((sig, true)) => high.push(sig),
@@ -619,11 +653,15 @@ pub fn convert(template: &str) -> Result<Converted, String> {
             Ok(_) => {
                 why.get_or_insert_with(|| "a bare path in a template of several requests".to_string());
             }
+            Err(e) if e.starts_with(NO_MARKER_ANY_PATH) => {
+                why_probe.get_or_insert(e);
+            }
             Err(e) => {
                 why.get_or_insert(e);
             }
         }
     }
+    let why = why.or(why_probe);
     let (mut signatures, confidence) = if high.is_empty() { (medium, "medium") } else { (high, "high") };
     if signatures.is_empty() {
         return Err(why.unwrap_or_else(|| "no usable request".into()));
@@ -720,9 +758,54 @@ mod tests {
         assert!(c.signatures[0].tokens.iter().all(|t| t.value.len() <= MAX_TOKEN_LEN));
     }
 
+    fn one(path: &str, extra: &str) -> Result<Converted, String> {
+        convert(&format!("id: CVE-2020-0100\ninfo:\n  name: t\nhttp:\n  - method: GET\n    path:\n      - \"{path}\"\n{extra}"))
+    }
+
+    #[test]
+    fn encoded_and_odd_traversals_count_as_exploits() {
+        // a traversal the server decodes twice (CVE-2025-0108), or with `::` for `/` (CVE-2026-21589)
+        let c = one("{{BaseURL}}/unauth/%252e%252e/php/ztp_gate.php/PAN_help/x.css", "").unwrap();
+        assert_eq!((c.confidence.as_str(), c.signatures[0].path_text()), ("high", "/unauth/%2e%2e/php/ztp_gate.php/pan_help/x.css".to_string()));
+        let c = one("{{BaseURL}}/download/resources/x:y/images/..::..::..::WEB-INF::web.xml", "").unwrap();
+        assert_eq!(c.confidence, "high");
+        // an encoded `?` cutting a path short behind a rewrite (CVE-2024-38475)
+        let c = one("{{BaseURL}}/tmp/temp.db%3f.1.1.1.1a-1.css", "").unwrap();
+        assert_eq!((c.confidence.as_str(), c.signatures[0].path_text()), ("high", "/tmp/temp.db?.1.1.1.1a-1.css".to_string()));
+        // a stylesheet name after a script is path info, not a file read for a version
+        let c = one("{{BaseURL}}/php/ztp_gate.php/.js.map", "").unwrap();
+        assert_eq!(c.confidence, "medium");
+        assert!(one("{{BaseURL}}/assets/app/theme/style.css", "").unwrap_err().contains("fetches the file"));
+    }
+
+    #[test]
+    fn product_specific_markers_make_root_requests_usable() {
+        // HFS macros in the query (CVE-2024-23692, CVE-2014-6287)
+        let c = one("{{BaseURL}}/?n=%0A&cmd=x&search=%25xxx%25url%25:%password%}{.exec|{.?cmd.}|timeout=15.}", "").unwrap();
+        assert!(c.signatures[0].path.is_empty());
+        assert_eq!(c.signatures[0].tokens[0].value, "{.exec|");
+        assert!(one("{{BaseURL}}/?search==%00{.cookie|{{str1}}|value%3d{{str2}}.}", "").is_ok());
+        // HTTP.sys's overflowing range (CVE-2015-1635)
+        let c = one("{{BaseURL}}", "    headers:\n      Range: \"bytes=0-18446744073709551615\"\n").unwrap();
+        assert_eq!((c.signatures[0].tokens[0].part.as_str(), c.signatures[0].tokens[0].value.as_str()), ("header:range", "18446744073709551615"));
+        // an ordinary range is no marker
+        assert!(one("{{BaseURL}}", "    headers:\n      Range: \"bytes=0-1023\"\n").is_err());
+    }
+
+    #[test]
+    fn the_reason_comes_from_the_exploit_step_not_the_home_page_probe() {
+        let t = "id: CVE-2020-0101\ninfo:\n  name: t\nhttp:\n  - raw:\n      - |\n        GET / HTTP/1.1\n        Host: {{Hostname}}\n\n  - raw:\n      - |\n        POST /index.php?option=com_x HTTP/1.1\n        Host: {{Hostname}}\n\n        a={{payload}}\n";
+        let err = convert(t).unwrap_err();
+        assert!(err.starts_with("generic path '/index.php'"), "{err}");
+        // with nothing else, the probe's reason is all there is
+        let err = one("{{BaseURL}}/", "").unwrap_err();
+        assert_eq!(err, NO_MARKER_ANY_PATH);
+    }
+
     #[test]
     fn cve_ids_are_recognised() {
         assert!(is_cve("CVE-2021-41773") && is_cve("CVE-2026-1251600"));
         assert!(!is_cve("CVE-21-1") && !is_cve("cve-2021-41773x") && !is_cve("CVE-2021-41773-1") && !is_cve("XSS-2021-1234"));
     }
 }
+
