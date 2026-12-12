@@ -13,6 +13,12 @@ use std::time::{Duration, Instant};
 
 /// A replica that has not reported for this long is considered gone.
 const FRESH: Duration = Duration::from_secs(60);
+/// The same for a node heard of only by way of another peer (one that does
+/// not poll this node itself, such as an accelerate node set up with other
+/// peers): an idle node makes a report a minute, and a peer passes one on
+/// some 30-45 s after it got it (crate::reports), so a minute after the
+/// report was made would leave such a node "offline" every other minute.
+const HEARD_FRESH: Duration = Duration::from_secs(120);
 /// How far behind this node's configuration a replica may be and still
 /// count as in sync for a roll-out: a change takes a few seconds to cross
 /// the fleet, and changes come all the time (telemetry, certificates), so
@@ -49,7 +55,7 @@ struct Peer {
     role: String,
     seen: Option<Instant>,
     seen_at: String,
-    /// When a report of it last came by way of another peer.
+    /// When the last report of it that came by way of another peer was made.
     heard: Option<Instant>,
     /// What the replica says about the binary it runs (see crate::release).
     exe: PeerExe,
@@ -76,6 +82,12 @@ impl Peer {
     /// Since it was last heard of, itself or through another peer.
     fn age(&self) -> Duration {
         self.seen.into_iter().chain(self.heard).map(|at| at.elapsed()).min().unwrap_or(Duration::MAX)
+    }
+
+    /// Whether it is there: it got in touch with this node lately, or made
+    /// a report lately that came by way of another peer.
+    fn online(&self) -> bool {
+        self.direct() || self.heard.is_some_and(|at| at.elapsed() < HEARD_FRESH)
     }
 
     /// It got in touch with this node itself lately.
@@ -151,7 +163,7 @@ impl Fleet {
         let peers = self.peers.lock().unwrap();
         let mut out: Vec<String> = peers
             .iter()
-            .filter(|(_, p)| p.age() < FRESH && p.role != "accelerate")
+            .filter(|(_, p)| p.online() && p.role != "accelerate")
             .map(|(n, _)| n.clone())
             .collect();
         out.sort();
@@ -210,7 +222,7 @@ impl Fleet {
             .iter()
             .map(|(name, p)| crate::release::PeerView {
                 name: name.clone(),
-                online: p.age() < FRESH,
+                online: p.online(),
                 in_sync: p.version == version,
                 exe: p.exe.sha256.clone(),
                 trusted: p.exe.trusted,
@@ -344,15 +356,19 @@ impl Fleet {
     }
 
     /// A report of a node came by way of another peer: the node was there
-    /// when it made it, running configuration `version`.
-    pub fn heard(&self, node: &str, version: &str, build: &str, role: &str) {
+    /// when it made it (`made_ago`), running configuration `version`.
+    pub fn heard(&self, node: &str, version: &str, build: &str, role: &str, made_ago: Duration) {
         let mut peers = self.peers.lock().unwrap();
         let peer = peers.entry(node.to_string()).or_default();
         (peer.version, peer.build) = (version.to_string(), build.to_string());
         if !role.is_empty() || peer.role.is_empty() {
             peer.role = if role.is_empty() { "peer" } else { role }.to_string();
         }
-        (peer.heard, peer.seen_at) = (Some(Instant::now()), crate::store::now());
+        let made = Instant::now().checked_sub(made_ago).unwrap_or_else(Instant::now);
+        if peer.heard.is_none_or(|at| at < made) {
+            peer.heard = Some(made);
+        }
+        peer.seen_at = crate::store::now();
     }
 
     /// Whether this node says what `node` cannot write itself (its allowance
@@ -403,7 +419,7 @@ impl Fleet {
     pub fn lagging(&self, version: &str) -> Vec<String> {
         let peers = self.peers.lock().unwrap();
         let mut out: Vec<String> =
-            peers.iter().filter(|(_, p)| p.age() < FRESH && p.version != version).map(|(n, _)| n.clone()).collect();
+            peers.iter().filter(|(_, p)| p.online() && p.version != version).map(|(n, _)| n.clone()).collect();
         out.sort();
         out
     }
@@ -419,7 +435,7 @@ impl Fleet {
             "role": if p.role.is_empty() { "peer" } else { &p.role },
             "last_seen": p.seen_at,
             "age": p.age().as_secs(),
-            "online": p.age() < FRESH,
+            "online": p.online(),
             "exe": p.exe.sha256,
             "trusted": p.exe.trusted,
             "status": p.status,
@@ -491,6 +507,28 @@ pub fn self_name(store: &Store, edge_ips: &[IpAddr], explicit: Option<&str>) -> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_node_heard_of_only_by_way_of_a_peer_stays_online_between_its_reports() {
+        let fleet = Fleet::default();
+        let online = |f: &Fleet| f.status("jp", "v1").unwrap()["online"] == true;
+        // an idle accelerate node reports once a minute, passed on some 45 s after it made it
+        fleet.heard("jp", "v1", "b", "accelerate", Duration::from_secs(45));
+        assert!(online(&fleet));
+        assert!(fleet.views("v1", "", "").iter().any(|p| p.name == "jp" && p.online));
+        // an older report coming later does not make it fresher
+        fleet.heard("jp", "v1", "b", "accelerate", Duration::from_secs(110));
+        let age = fleet.silence("jp").unwrap();
+        assert!(age >= Duration::from_secs(45) && age < Duration::from_secs(60), "{age:?}");
+        // made over two minutes ago: gone
+        let gone = Fleet::default();
+        gone.heard("jp", "v1", "b", "accelerate", Duration::from_secs(130));
+        assert!(!online(&gone));
+        // a node in touch itself still counts for a minute only
+        let direct = Fleet::default();
+        direct.seen("eu", "v1", "b");
+        assert_eq!(direct.status("eu", "v1").unwrap()["online"], true);
+    }
 
     #[test]
     fn a_roll_out_takes_a_replica_a_moment_behind_for_in_sync() {

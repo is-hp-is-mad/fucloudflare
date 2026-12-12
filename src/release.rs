@@ -1134,6 +1134,10 @@ pub struct Releases {
     /// when the coordinator made it): handed to the nodes that do not get in
     /// touch with the coordinator themselves.
     relayed: Mutex<Option<Value>>,
+    /// The coordinator's account of rolling updates (crate::autoupdate),
+    /// with when it last changed (unix ms): made on the coordinator, passed
+    /// round the fleet with the plan, so that any full node's panel shows it.
+    progress: Mutex<Option<(u64, Value)>>,
     /// This node's name in the fleet.
     name: OnceLock<Box<dyn Fn() -> String + Send + Sync>>,
 }
@@ -1163,6 +1167,7 @@ impl Releases {
             rollout: Mutex::new(rollout),
             history: Mutex::new(History { rounds, ..Default::default() }),
             relayed: Mutex::new(None),
+            progress: Mutex::new(None),
             name: OnceLock::new(),
         }
     }
@@ -1229,7 +1234,63 @@ impl Releases {
         }
         let mut relayed = self.relayed.lock().unwrap();
         if relayed.as_ref().and_then(|r| r["issued_ms"].as_u64()).is_none_or(|kept| kept < issued) {
-            *relayed = Some(plan.clone());
+            let mut plan = plan.clone();
+            // (the account goes on by itself, only to the nodes that lack it: see Self::directive)
+            if let Some(plan) = plan.as_object_mut() {
+                plan.remove("progress");
+                plan.remove("progress_at");
+            }
+            *relayed = Some(plan);
+        }
+    }
+
+    /// Coordinator: what it has to tell of rolling updates now. Marked as
+    /// new (and so sent round again) only when it changed.
+    pub fn publish_progress(&self, value: Value) {
+        let mut progress = self.progress.lock().unwrap();
+        if progress.as_ref().is_some_and(|(_, held)| *held == value) {
+            return;
+        }
+        let at = unix_ms().max(progress.as_ref().map_or(0, |(at, _)| at + 1));
+        *progress = Some((at, value));
+    }
+
+    /// A peer passed on the coordinator's account (made at `at`): kept if
+    /// newer than the one held.
+    pub fn take_progress(&self, at: u64, value: &Value) {
+        if at == 0 || !value.is_object() {
+            return;
+        }
+        let mut progress = self.progress.lock().unwrap();
+        if progress.as_ref().is_none_or(|(held, _)| *held < at) {
+            *progress = Some((at, value.clone()));
+        }
+    }
+
+    /// The coordinator's account held here, and when it was made.
+    pub fn progress(&self) -> Option<(u64, Value)> {
+        self.progress.lock().unwrap().clone()
+    }
+
+    /// What goes with a plan handed to a node that holds the account made
+    /// at `have` (`None`: a node that does not ask for it): when the one
+    /// held here was made, and the account itself if the node lacks it.
+    fn progress_for(&self, plan: &mut Value, have: Option<u64>) {
+        let progress = self.progress.lock().unwrap();
+        let Some((at, value)) = progress.as_ref() else { return };
+        plan["progress_at"] = json!(at);
+        if have.is_some_and(|have| have < *at) {
+            plan["progress"] = value.clone();
+        }
+    }
+
+    /// For tests elsewhere: the roll-out of the current release ended so.
+    #[cfg(test)]
+    pub(crate) fn end_for_test(&self, outcome: Outcome) {
+        let mut target = self.target.lock().unwrap();
+        if let Some(target) = target.as_mut() {
+            self.rollout.lock().unwrap().resume(&target.sha256, &outcome);
+            target.outcome = outcome;
         }
     }
 
@@ -1343,7 +1404,20 @@ impl Releases {
     /// What a replica is told about the release with every poll: the
     /// release, whether it is that node's turn, and (for the peers to pass
     /// on) the whole plan: who coordinates, which node has leave, the phase.
-    pub fn directive(&self, node: &str) -> Value {
+    ///
+    /// `have`: when the coordinator's account of rolling updates that the
+    /// node holds was made (`None`: it does not ask for one, as accelerate
+    /// nodes and older builds): the account goes only to a node that lacks
+    /// the one held here, not with every poll.
+    pub fn directive(&self, node: &str, have: Option<u64>) -> Value {
+        let mut plan = self.plan_for(node);
+        if plan.is_object() {
+            self.progress_for(&mut plan, have);
+        }
+        plan
+    }
+
+    fn plan_for(&self, node: &str) -> Value {
         let target = self.target.lock().unwrap();
         let Some(target) = target.as_ref() else {
             // not ours: the coordinator's, passed on
@@ -1905,7 +1979,7 @@ mod tests {
         let now = Instant::now() + Duration::from_secs(3600); // past any grace
 
         let releases = Releases::new(updater(&dir), true);
-        assert_eq!((releases.target(), releases.directive("eu")), (None, Value::Null));
+        assert_eq!((releases.target(), releases.directive("eu", None)), (None, Value::Null));
         assert!(releases.turn(&[], now).is_none());
         assert!(releases.submit(&sha, "bm90IGEgc2lnbmF0dXJl", &release).is_err() && releases.target().is_none());
         let target = releases.submit(&sha, &signature, &release).unwrap();
@@ -1916,9 +1990,9 @@ mod tests {
         // eu goes first, and is told so with its next poll
         let mut eu = peer("eu", "old");
         assert!(releases.turn(std::slice::from_ref(&eu), now).is_none());
-        let directive = releases.directive("eu");
+        let directive = releases.directive("eu", None);
         assert_eq!((directive["sha256"].as_str(), directive["signature"].as_str(), &directive["go"], &directive["revert"]), (Some(sha.as_str()), Some(signature.as_str()), &json!(true), &json!(false)));
-        assert_eq!(releases.directive("us")["go"], false);
+        assert_eq!(releases.directive("us", None)["go"], false);
         let status = releases.status("au", std::slice::from_ref(&eu));
         assert_eq!((&status["rollout"]["phase"], &status["rollout"]["node"], &status["target"]["state"]), (&json!("rolling"), &json!("eu"), &json!("rolling")));
         assert_eq!((&status["nodes"][0]["name"], &status["nodes"][0]["on_release"], &status["nodes"][1]["name"]), (&json!("au"), &json!(false), &json!("eu")));
@@ -1940,7 +2014,7 @@ mod tests {
         assert!(restarted.withdraw("0000", false).is_err());
         restarted.withdraw(&sha, false).unwrap();
         assert!(restarted.turn(&[peer("eu", &sha)], now).is_none());
-        assert_eq!(restarted.directive("eu")["revert"], true);
+        assert_eq!(restarted.directive("eu", None)["revert"], true);
         assert!(restarted.submit(&sha, &signature, &release).unwrap_err().contains("still going back"));
         assert_eq!(Releases::new(updater(&dir), true).status("au", &[])["target"]["reason"], "withdrawn by the operator");
         // forgotten: nothing is left
@@ -1998,15 +2072,15 @@ mod tests {
         coordinator.submit_as(&sha, &signature, &release, "build-1", "auto").unwrap();
         let now = Instant::now() + Duration::from_secs(3600);
         coordinator.turn(&[peer("eu", "old"), PeerView { accelerate: true, ..peer("jp", "old") }], now);
-        let plan = coordinator.directive("eu");
+        let plan = coordinator.directive("eu", None);
         assert_eq!((&plan["coordinator"], &plan["tag"], &plan["grant"]["node"], &plan["go"]), (&json!("sgp"), &json!("build-1"), &json!("eu"), &json!(true)));
 
         // eu passes it on to the nodes that poll it: jp is not told to go yet
         let eu = Releases::new(Arc::new(Updater::with(dir.join("eu"), Some(public.clone()), "old".into())), true);
         eu.relay(&plan);
-        let passed = eu.directive("jp");
+        let passed = eu.directive("jp", None);
         assert_eq!((&passed["sha256"], &passed["coordinator"], &passed["go"]), (&json!(sha), &json!("sgp"), &json!(false)));
-        assert_eq!(eu.directive("eu")["go"], true);
+        assert_eq!(eu.directive("eu", None)["go"], true);
         assert_eq!(eu.status("eu", &[])["relayed"]["coordinator"], "sgp");
         // it hands the binary out once it has it itself
         assert!(eu.binary(&sha).is_none());
@@ -2017,12 +2091,12 @@ mod tests {
         old["issued_ms"] = json!(plan["issued_ms"].as_u64().unwrap() - 1);
         old["tag"] = json!("older");
         eu.relay(&old);
-        assert_eq!(eu.directive("jp")["tag"], "build-1");
+        assert_eq!(eu.directive("jp", None)["tag"], "build-1");
         let mut stale = plan.clone();
         stale["issued_ms"] = json!(1);
         let other = Releases::new(Arc::new(Updater::with(dir.join("x"), Some(public.clone()), "old".into())), true);
         other.relay(&stale);
-        assert_eq!(other.directive("jp"), Value::Null);
+        assert_eq!(other.directive("jp", None), Value::Null);
 
         // the history: eu took it, then the coordinator itself
         coordinator.turn(&[peer("eu", &sha), PeerView { accelerate: true, ..peer("jp", "old") }], now + Duration::from_secs(1));
@@ -2037,6 +2111,50 @@ mod tests {
         // forgotten: the round says so
         coordinator.withdraw(&sha, true).unwrap();
         assert_eq!(coordinator.history().last().unwrap().state, "forgotten");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_coordinators_account_goes_round_the_full_nodes_only_to_those_that_lack_it() {
+        let dir = temp_dir();
+        let (private, public) = keygen().unwrap();
+        let release = b"a release".to_vec();
+        let sha = sha256_hex(&release);
+        let coordinator = Releases::new(Arc::new(Updater::with(dir.join("c"), Some(public.clone()), "old".into())), true);
+        coordinator.named(|| "au".into());
+        coordinator.submit_as(&sha, &sign(&private, &sha).unwrap(), &release, "build-1", "auto").unwrap();
+        // nothing to tell yet: the plan as before
+        assert!(coordinator.directive("eu", Some(0)).get("progress_at").is_none());
+        coordinator.publish_progress(json!({ "coordinator": "au", "state": { "status": "rolling" } }));
+        let (at, _) = coordinator.progress().unwrap();
+        // the same account again is not news
+        coordinator.publish_progress(json!({ "coordinator": "au", "state": { "status": "rolling" } }));
+        assert_eq!(coordinator.progress().unwrap().0, at);
+
+        // a full node that lacks it gets it; one that holds it, an accelerate node or an older build only hear when it was made
+        let plan = coordinator.directive("eu", Some(0));
+        assert_eq!((plan["progress_at"].as_u64(), &plan["progress"]["state"]["status"]), (Some(at), &json!("rolling")));
+        assert!(coordinator.directive("eu", Some(at)).get("progress").is_none());
+        assert!(coordinator.directive("jp", None).get("progress").is_none());
+        assert_eq!(coordinator.directive("jp", None)["progress_at"].as_u64(), Some(at));
+
+        // eu keeps it and passes it on to the nodes that poll it, the plan without it
+        let eu = Releases::new(Arc::new(Updater::with(dir.join("eu"), Some(public.clone()), "old".into())), true);
+        eu.relay(&plan);
+        eu.take_progress(plan["progress_at"].as_u64().unwrap(), &plan["progress"]);
+        assert_eq!(eu.progress().map(|(a, v)| (a, v["coordinator"].clone())), Some((at, json!("au"))));
+        assert!(eu.relayed().unwrap().get("progress").is_none());
+        let passed = eu.directive("us", Some(0));
+        assert_eq!((passed["coordinator"].clone(), passed["progress"]["state"]["status"].clone()), (json!("au"), json!("rolling")));
+        assert!(eu.directive("us", Some(at)).get("progress").is_none());
+
+        // a newer account replaces it, an older one (from a peer behind) does not
+        coordinator.publish_progress(json!({ "coordinator": "au", "state": { "status": "up_to_date" } }));
+        let (newer, value) = coordinator.progress().unwrap();
+        assert!(newer > at);
+        eu.take_progress(newer, &value);
+        eu.take_progress(at, &json!({ "coordinator": "au", "state": { "status": "rolling" } }));
+        assert_eq!(eu.progress().unwrap().1["state"]["status"], "up_to_date");
         std::fs::remove_dir_all(&dir).ok();
     }
 

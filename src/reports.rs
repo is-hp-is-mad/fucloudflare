@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -205,7 +206,7 @@ impl Reports {
         self.page_shield.absorb(&report.scripts);
         self.web_analytics.absorb(&report.web_analytics);
         if latest && now.saturating_sub(report.at) < LIVE_SECS {
-            self.fleet.heard(&report.node, &report.version, &report.build, &report.role);
+            self.fleet.heard(&report.node, &report.version, &report.build, &report.role, Duration::from_secs(now.saturating_sub(report.at)));
             if let Some(usage) = report.usage.clone() {
                 self.fleet.set_usage(&report.node, usage);
             }
