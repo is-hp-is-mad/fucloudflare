@@ -221,6 +221,9 @@ struct PushBody<'a> {
     /// The accelerate nodes in touch with this one, sent with its reports (crate::fleet::Vouch).
     #[serde(skip_serializing_if = "<[crate::fleet::Vouch]>::is_empty")]
     vouched: &'a [crate::fleet::Vouch],
+    /// Reports accelerate nodes sent this one itself, passed on once (crate::reports::Reports::relays).
+    #[serde(skip_serializing_if = "<[crate::reports::Report]>::is_empty")]
+    relayed: &'a [crate::reports::Report],
 }
 
 /// A report of this node's that reached no peer: its traffic and security
@@ -907,12 +910,12 @@ impl PeerSync {
     }
 
     /// Push local deltas (and telemetry if due) to peer `idx`.
-    async fn push_peer(&self, idx: usize, telemetry: Option<&crate::reports::Report>, patient: bool) -> Result<(), String> {
+    async fn push_peer(&self, idx: usize, telemetry: Option<&crate::reports::Report>, relayed: &[crate::reports::Report], patient: bool) -> Result<(), String> {
         let _one = self.pushing[idx].lock().await;
         if patient && self.cursors.lock().await[idx].push_after.is_some_and(|at| std::time::Instant::now() < at) {
             return Err("waiting after failed pushes".into());
         }
-        let pushed = self.push_peer_now(idx, telemetry).await;
+        let pushed = self.push_peer_now(idx, telemetry, relayed).await;
         let mut cursors = self.cursors.lock().await;
         let c = &mut cursors[idx];
         match &pushed {
@@ -927,7 +930,7 @@ impl PeerSync {
     }
 
     /// Push what there is to push to peer `idx`: true when something was sent.
-    async fn push_peer_now(&self, idx: usize, telemetry: Option<&crate::reports::Report>) -> Result<bool, String> {
+    async fn push_peer_now(&self, idx: usize, telemetry: Option<&crate::reports::Report>, relayed: &[crate::reports::Report]) -> Result<bool, String> {
         let target = &self.peers[idx];
         let (last_cfg, last_acc, last_doms) = {
             let cursors = self.cursors.lock().await;
@@ -974,7 +977,7 @@ impl PeerSync {
             }
         }
 
-        if cfg_delta.is_none() && acc_delta.is_none() && dom_deltas.is_empty() && telemetry.is_none() {
+        if cfg_delta.is_none() && acc_delta.is_none() && dom_deltas.is_empty() && telemetry.is_none() && relayed.is_empty() {
             return Ok(false);
         }
 
@@ -999,6 +1002,7 @@ impl PeerSync {
             domains: &dom_deltas,
             telemetry,
             vouched: &vouched,
+            relayed,
         };
         let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
         drop((cfg_delta, acc_delta, dom_deltas));
@@ -1086,11 +1090,20 @@ impl PeerSync {
             None
         };
         let report = tele.as_ref().map(|(r, _)| r);
+        let relayed = match self.reports.get() {
+            Some(reports) if include_telemetry && !self.role.is_accelerate() => reports.relays(),
+            _ => Vec::new(),
+        };
         let mut futs = Vec::with_capacity(self.peers.len());
         for idx in 0..self.peers.len() {
-            futs.push(self.push_peer(idx, report, include_telemetry));
+            futs.push(self.push_peer(idx, report, &relayed, include_telemetry));
         }
         let results = futures_join_all(futs).await;
+        if !relayed.is_empty() && !results.iter().any(Result::is_ok) {
+            if let Some(reports) = self.reports.get() {
+                reports.unsent_relays(relayed);
+            }
+        }
         // a peer keeps its report for the others to fetch (see crate::reports): told, once it is kept
         let kept = match (self.reports.get(), report) {
             (Some(reports), Some(report)) => reports.own(report.clone()),
@@ -1230,7 +1243,7 @@ impl PeerSync {
             tokio::spawn(async move {
                 loop {
                     this.push_to[idx].notified().await;
-                    if let Err(e) = this.push_peer(idx, None, true).await {
+                    if let Err(e) = this.push_peer(idx, None, &[], true).await {
                         tracing::debug!("sync push to {} failed: {e}", this.peers[idx].host);
                     }
                 }
@@ -1443,6 +1456,7 @@ mod tests {
             domains: &kv,
             telemetry: Some(&report),
             vouched: &[],
+            relayed: &[],
         };
         let sent: Value = serde_json::from_slice(&serde_json::to_vec(&body).unwrap()).unwrap();
         // what the body was built as before (a `json!` with the fields a push carries)

@@ -5171,11 +5171,16 @@ struct SyncPushBody {
     telemetry: Option<TelemetryPush>,
     /// The accelerate nodes in touch with the sender (crate::fleet::Vouch); a
     /// list that cannot be read is left out without failing the push.
-    #[serde(default, deserialize_with = "lenient_vouches")]
+    #[serde(default, deserialize_with = "lenient_list")]
     vouched: Vec<crate::fleet::Vouch>,
+    /// Reports of accelerate nodes the sender took from them itself
+    /// (crate::reports::Reports::relays), taken as leniently.
+    #[serde(default, deserialize_with = "lenient_list")]
+    relayed: Vec<crate::reports::Report>,
 }
 
-fn lenient_vouches<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::fleet::Vouch>, D::Error> {
+/// A list a build cannot read is left out without failing the push.
+fn lenient_list<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
     let v = Value::deserialize(d)?;
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
@@ -5214,6 +5219,12 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
         let me = st.node();
         for vouch in req.vouched.iter().take(crate::fleet::VOUCHES_MAX) {
             st.fleet.vouched(&me, &peer_node, vouch);
+        }
+        // taken as by way of a peer: counted once, and not passed on again
+        for report in std::mem::take(&mut req.relayed).into_iter().take(crate::reports::RELAYS_MAX) {
+            if report.role == "accelerate" && !report.node.eq_ignore_ascii_case(&peer_node) && !st.fleet.known_peers().contains(&report.node.to_ascii_lowercase()) {
+                st.reports.take(report, false);
+            }
         }
     }
     if !peer_node.is_empty() && peer_node.len() <= 64 {
@@ -7535,10 +7546,11 @@ pub(crate) mod tests {
     }
 
     /// A full node vouches with its report for the accelerate nodes in touch
-    /// with it, and the node it pushes to counts them online; an accelerate
-    /// node's own word on others is not taken.
+    /// with it and passes on their reports, and the node it pushes to counts
+    /// them online and takes the reports; an accelerate node's own word on
+    /// others is not taken.
     #[tokio::test]
-    async fn a_full_nodes_word_on_its_accelerate_nodes_is_taken_and_an_accelerate_nodes_is_not() {
+    async fn a_full_nodes_word_and_reports_of_its_accelerate_nodes_are_taken_and_an_accelerate_nodes_are_not() {
         let dir = std::env::temp_dir().join(format!("fucf-api-vouch-{}", uuid::Uuid::new_v4().simple()));
         let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
         let mut app = router(st.clone());
@@ -7555,18 +7567,29 @@ pub(crate) mod tests {
         assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         let jp = st.fleet.status("jp", &version).unwrap();
         assert_eq!((jp["online"].clone(), jp["role"].clone(), jp["in_sync"].clone()), (json!(true), json!("accelerate"), json!(true)));
+        // and passes on the reports an accelerate node sent it, taken here once
+        let relayed = |who: &str, role: &str| json!([{ "node": who, "role": role, "version": version, "boot": "r", "seq": 1, "at": crate::edge::stats::now_secs() }]);
+        let push = serde_json::to_vec(&json!({ "node": "jp2", "role": "peer", "relayed": relayed("kix", "accelerate") })).unwrap();
+        assert_eq!(call_raw(&mut app, "POST", "/client/v4/replication/sync", h.clone(), push.clone()).await.0, StatusCode::OK);
+        assert_eq!(st.fleet.status("kix", &version).unwrap()["online"], true);
+        assert!(st.fleet.fresh_report("kix", "r", 1) == false, "taken");
+        // none of a full node, nor of the sender itself
+        st.fleet.seen("sgp", &version, "b");
+        let push = serde_json::to_vec(&json!({ "node": "jp2", "role": "peer", "relayed": [relayed("sgp", "accelerate")[0].clone(), relayed("jp2", "accelerate")[0].clone(), relayed("nrt", "peer")[0].clone()] })).unwrap();
+        assert_eq!(call_raw(&mut app, "POST", "/client/v4/replication/sync", h.clone(), push).await.0, StatusCode::OK);
+        assert!(st.fleet.fresh_report("sgp", "r", 1) && st.fleet.status("nrt", &version).is_none());
         // a list a build cannot read does not fail the push
-        let push = serde_json::to_vec(&json!({ "node": "jp2", "role": "peer", "vouched": "nonsense" })).unwrap();
+        let push = serde_json::to_vec(&json!({ "node": "jp2", "role": "peer", "vouched": "nonsense", "relayed": 7 })).unwrap();
         assert_eq!(call_raw(&mut app, "POST", "/client/v4/replication/sync", h.clone(), push).await.0, StatusCode::OK);
         // an accelerate node, by its credential or by what it says it is, vouches for nobody
         let cred = format!("Bearer {}", crate::fleetkey::issue("test-token", "tyo1").unwrap());
         let vouch = |who: &str| json!([{ "node": who, "version": version, "build": "b", "ago_ms": 0 }]);
-        let push = serde_json::to_vec(&json!({ "node": "tyo1", "telemetry": { "boot": "r", "seq": 0 }, "vouched": vouch("osa1") })).unwrap();
+        let push = serde_json::to_vec(&json!({ "node": "tyo1", "telemetry": { "boot": "r", "seq": 0 }, "vouched": vouch("osa1"), "relayed": relayed("osa3", "accelerate") })).unwrap();
         let hc = vec![("authorization", cred.as_str()), ("content-type", "application/json")];
         assert_eq!(call_raw(&mut app, "POST", "/client/v4/replication/sync", hc, push).await.0, StatusCode::OK);
         let push = serde_json::to_vec(&json!({ "node": "kix1", "role": "accelerate", "vouched": vouch("osa2") })).unwrap();
         assert_eq!(call_raw(&mut app, "POST", "/client/v4/replication/sync", h, push).await.0, StatusCode::OK);
-        assert!(st.fleet.status("osa1", &version).is_none() && st.fleet.status("osa2", &version).is_none());
+        assert!(st.fleet.status("osa1", &version).is_none() && st.fleet.status("osa2", &version).is_none() && st.fleet.status("osa3", &version).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
