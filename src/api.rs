@@ -643,7 +643,7 @@ fn ok(result: Value) -> ApiResult {
 /// A success envelope written straight to bytes from a typed result, for the
 /// large answers (replication) where building a Value tree first costs more
 /// than the answer itself.
-fn ok_typed<T: serde::Serialize>(result: &T) -> Result<Response, ApiError> {
+fn typed_bytes<T: serde::Serialize>(result: &T) -> Result<Vec<u8>, ApiError> {
     #[derive(serde::Serialize)]
     struct Envelope<'a, T> {
         success: bool,
@@ -651,9 +651,8 @@ fn ok_typed<T: serde::Serialize>(result: &T) -> Result<Response, ApiError> {
         messages: [(); 0],
         result: &'a T,
     }
-    let bytes = serde_json::to_vec(&Envelope { success: true, errors: [], messages: [], result })
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, 1000, e.to_string()))?;
-    Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], bytes).into_response())
+    serde_json::to_vec(&Envelope { success: true, errors: [], messages: [], result })
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, 1000, e.to_string()))
 }
 
 fn bad(msg: impl Into<String>) -> ApiError {
@@ -5109,11 +5108,20 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
         release,
         commands,
     };
-    // big deltas are written on a blocking thread, straight to bytes
-    if answer.config.as_ref().is_some_and(|d| d.full_resync) || answer.domains.len() > 2 {
-        tokio::task::spawn_blocking(move || ok_typed(&answer)).await.map_err(|e| bad(e.to_string()))?
+    let big = answer.config.as_ref().is_some_and(|d| d.full_resync) || answer.domains.len() > 2;
+    // compressed when the caller takes that (crate::sync::wire)
+    let zstd = crate::sync::wire::wants(&headers);
+    let limits = st.limits.clone();
+    let write = move || -> Result<Response, ApiError> {
+        let (resp, size) = crate::sync::wire::reply(typed_bytes(&answer)?, "application/json", zstd, crate::sync::wire::JSON_LEVEL);
+        limits.add_fleet_kind(crate::limits::FleetKind::Sync, size);
+        Ok(resp)
+    };
+    // big deltas are written (and compressed) on a blocking thread, straight to bytes
+    if big {
+        tokio::task::spawn_blocking(write).await.map_err(|e| bad(e.to_string()))?
     } else {
-        ok_typed(&answer)
+        write()
     }
 }
 
@@ -5190,6 +5198,9 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
+    // sent compressed by a peer that knows this node takes it (crate::sync::wire)
+    st.limits.add_fleet_kind(crate::limits::FleetKind::Sync, bytes.len() as u64);
+    let bytes = crate::sync::wire::request_body(&headers, bytes, crate::sync::wire::MAX_UNPACKED).map_err(bad)?;
     let mut req: SyncPushBody = body(&bytes)?;
     let bound = who.accelerate_node();
     if let Some(node) = bound {
@@ -5348,10 +5359,22 @@ async fn withdraw_release(State(st): St, Path(sha256): Path<String>, Query(q): P
 }
 
 /// The binary of the fleet's release, for peers.
-async fn release_binary(State(st): St, Path(sha256): Path<String>) -> Result<Response, ApiError> {
+async fn release_binary(State(st): St, Path(sha256): Path<String>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
     let releases = st.releases.clone();
-    let bytes = tokio::task::spawn_blocking(move || releases.binary(&sha256)).await.ok().flatten().ok_or(StoreError::NotFound)?;
-    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+    // compressed once per release for the nodes that take it (crate::sync::wire)
+    let zstd = crate::sync::wire::wants(&headers);
+    let found = tokio::task::spawn_blocking(move || match zstd {
+        true => releases.binary_packed(&sha256),
+        false => releases.binary(&sha256).map(|b| (bytes::Bytes::from(b), false)),
+    });
+    let (bytes, packed) = found.await.ok().flatten().ok_or(StoreError::NotFound)?;
+    st.limits.add_fleet_kind(crate::limits::FleetKind::Release, bytes.len() as u64);
+    let mut resp = ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response();
+    resp.headers_mut().insert(header::VARY, header::HeaderValue::from_static("accept-encoding"));
+    if packed {
+        resp.headers_mut().insert(header::CONTENT_ENCODING, header::HeaderValue::from_static(crate::sync::wire::ZSTD));
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -7542,6 +7565,50 @@ pub(crate) mod tests {
         assert!(permitted(Role::Viewer, &axum::http::Method::GET, "/fleet/updates"));
         assert!(!permitted(Role::Viewer, &axum::http::Method::PATCH, "/fleet/updates"));
         assert!(!permitted(Role::Editor, &axum::http::Method::POST, "/fleet/updates/check"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Sync answers go compressed to a node that asks for it, and say that
+    /// this node takes compressed pushes; a compressed push is taken as the
+    /// same push sent plain, and a node that does not ask gets what it got
+    /// before.
+    #[tokio::test]
+    async fn sync_goes_compressed_between_nodes_that_take_it() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-zstd-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let version = st.store.version();
+        let fleet = "Bearer test-token".to_string();
+        let uri = "/client/v4/replication/sync?since=0&since_accounts=0&node=eu&version=x";
+        let (sc, h, plain) = call_raw(&mut app, "GET", uri, vec![("authorization", fleet.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(h.get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(h.get(crate::sync::wire::TAKES_ZSTD).unwrap(), "1");
+        let before = st.limits.usage().fleet_sync_bytes;
+        let (sc, h, packed) = call_raw(&mut app, "GET", uri, vec![("authorization", fleet.as_str()), ("accept-encoding", "zstd")], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(h.get(header::CONTENT_ENCODING).unwrap(), "zstd");
+        assert!(packed.len() < plain.len(), "{} of {}", packed.len(), plain.len());
+        let unpacked: Value = serde_json::from_slice(&crate::sync::wire::unpack(&packed, 64 << 20).unwrap()).unwrap();
+        let plain: Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(unpacked["result"]["config"]["to_rev"], plain["result"]["config"]["to_rev"]);
+        assert_eq!(unpacked["result"]["node"], plain["result"]["node"]);
+        assert_eq!(st.limits.usage().fleet_sync_bytes - before, packed.len() as u64, "counted as it went");
+
+        // a push, compressed
+        let push = serde_json::to_vec(&json!({
+            "node": "jp2", "role": "peer", "version": version, "build": "b",
+            "telemetry": { "boot": "r", "seq": 0 }, "pad": "x".repeat(4000),
+        }))
+        .unwrap();
+        let small = crate::sync::wire::pack(&push, crate::sync::wire::JSON_LEVEL).unwrap();
+        let h = vec![("authorization", fleet.as_str()), ("content-type", "application/json"), ("content-encoding", "zstd")];
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/replication/sync", h.clone(), small).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(st.fleet.status("jp2", &version).is_some());
+        // what is not zstd under that name is refused, not taken for something else
+        let (sc, _, _) = call_raw(&mut app, "POST", "/client/v4/replication/sync", h, push).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -12023,6 +12090,57 @@ pub(crate) mod tests {
         let other = crate::detect::Detection { ipv4: Some("1.1.1.1".parse().unwrap()), ..det };
         assert!(crate::detect::register::run_once(&cfg, &acc.store, &make_sync("wrong-token"), &other).await.is_none());
         assert_eq!(peer.store.list_nodes().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two full nodes over a real connection: the pull comes back
+    /// compressed and is taken whole, pushes go compressed once the peer has
+    /// said it takes that, and what was written on one node is on the other.
+    #[tokio::test]
+    async fn two_nodes_sync_compressed_and_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-zstd-e2e-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        let a = make_test_state(&dir.join("a"), crate::sync::NodeRole::Peer);
+        for i in 0..30 {
+            a.store.create_zone(&format!("zone-{i}.example.com")).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(a.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let b = make_test_state(&dir.join("b"), crate::sync::NodeRole::Peer);
+        let sync = crate::sync::PeerSync::new(
+            crate::sync::NodeRole::Peer,
+            vec![crate::edge::upstream::Target::from_url(&format!("http://{addr}")).unwrap()],
+            b.edge.clone(),
+            b.store.clone(),
+            b.accounts.clone(),
+            b.fleet.clone(),
+            b.store.clock(),
+            "test-token".to_string(),
+            vec![],
+            Some("b".into()),
+            b.info.updater.clone(),
+            b.info.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let sent_before = a.limits.usage().fleet_sync_bytes;
+        assert!(sync.pull_once(0).await.unwrap(), "the peer says it takes compressed pushes");
+        let zones = |st: &ApiState| st.store.list_zones().into_iter().map(|z| z.name).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(zones(&b), zones(&a), "the whole configuration came over");
+        assert!(zones(&b).len() >= 30);
+        let answered = a.limits.usage().fleet_sync_bytes - sent_before;
+        let uri = "/client/v4/replication/sync?since=0&since_accounts=0&node=c&version=x";
+        let (_, _, plain) = call_raw(&mut router(a.clone()), "GET", uri, vec![("authorization", "Bearer test-token")], vec![]).await;
+        assert!(answered > 0 && answered * 2 < plain.len() as u64, "sent compressed: {answered} bytes, {} plain", plain.len());
+
+        // written on b, pushed to a, compressed
+        b.store.create_zone("written-on-b.example.com").unwrap();
+        sync.push_now_bounded(std::time::Duration::from_secs(10)).await;
+        assert!(zones(&a).contains("written-on-b.example.com"), "the push was taken");
+        assert_eq!(zones(&a), zones(&b));
         let _ = std::fs::remove_dir_all(dir);
     }
 

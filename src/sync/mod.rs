@@ -9,6 +9,7 @@
 pub mod acme_lease;
 pub mod clock;
 mod cursors;
+pub mod wire;
 pub mod storage;
 
 pub use acme_lease::AcmeLease;
@@ -329,6 +330,9 @@ pub struct PeerSync {
     /// delta twice and could set the cursor back; a slow peer holds up only
     /// its own pushes.
     pushing: Vec<Mutex<()>>,
+    /// Whether each peer takes pushes compressed (said by its last sync
+    /// answer, see [`wire`]).
+    zstd_push: Vec<AtomicBool>,
     /// Wakes the push to one peer (see `run`).
     push_to: Vec<Notify>,
     /// One release taken at a time, whichever peer tells of it.
@@ -385,6 +389,7 @@ impl PeerSync {
             providers: std::sync::RwLock::new(Vec::new()),
             cursors: Mutex::new((0..n).map(|_| PeerCursor::default()).collect()),
             pushing: (0..n).map(|_| Mutex::new(())).collect(),
+            zstd_push: (0..n).map(|_| AtomicBool::new(false)).collect(),
             push_to: (0..n).map(|_| Notify::new()).collect(),
             releasing: Mutex::new(()),
             push_notify: Arc::new(Notify::new()),
@@ -624,13 +629,35 @@ impl PeerSync {
         body: Option<Vec<u8>>,
         limit: Duration,
     ) -> Result<bytes::Bytes, String> {
+        self.exchange_ext(target, method, path, body, false, limit).await.map(|(bytes, _)| bytes)
+    }
+
+    /// A call to a peer: its answer as it was sent (decompressed, see
+    /// [`wire`]), and whether the peer takes compressed pushes. With
+    /// `pack`, the body goes compressed (only to a peer that said it takes
+    /// that).
+    async fn exchange_ext(
+        &self,
+        target: &crate::edge::upstream::Target,
+        method: hyper::Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        pack: bool,
+        limit: Duration,
+    ) -> Result<(bytes::Bytes, bool), String> {
         use http_body_util::BodyExt;
+        let kind = crate::limits::FleetKind::of(path);
+        let (body, packed) = match body.as_deref().filter(|_| pack).and_then(|b| wire::pack(b, wire::JSON_LEVEL)) {
+            Some(small) => (Some(small), true),
+            None => (body, false),
+        };
         let exchange = |method: hyper::Method, body: Option<Vec<u8>>| async move {
             let mut req = hyper::Request::builder()
                 .method(method)
                 .uri(format!("/client/v4{path}"))
                 .header("authorization", format!("Bearer {}", self.token))
-                .header("x-fucf-node-role", self.role.as_str());
+                .header("x-fucf-node-role", self.role.as_str())
+                .header("accept-encoding", wire::ZSTD);
             // a node spoken to by its address answers sync itself (see crate::edge::SYNC_DIRECT);
             // one found by a name is whichever node that resolves to, and passes sync on to the panel's node
             if target.host.parse::<IpAddr>().is_ok() {
@@ -639,17 +666,30 @@ impl PeerSync {
             if body.is_some() {
                 req = req.header("content-type", "application/json");
             }
+            if packed {
+                req = req.header("content-encoding", wire::ZSTD);
+            }
+            let sent = body.as_ref().map_or(0, Vec::len) as u64;
             let req = req.body(crate::edge::full(body.unwrap_or_default())).map_err(|e| Failed::Other(e.to_string()))?;
             let resp = self.edge.upstream.send(target, req).await.map_err(|e| match e {
                 crate::edge::upstream::UpstreamError::Down(_) | crate::edge::upstream::UpstreamError::Other(_) => Failed::Connection(format!("{e:?}")),
                 _ => Failed::Other(format!("{e:?}")),
             })?;
             let status = resp.status();
-            let bytes = resp.into_body().collect().await.map_err(|e| Failed::Other(e.to_string()))?.to_bytes();
+            let (parts, incoming) = resp.into_parts();
+            let bytes = incoming.collect().await.map_err(|e| Failed::Other(e.to_string()))?.to_bytes();
+            if let Some(kind) = kind {
+                self.edge.limits.add_fleet_kind(kind, sent + bytes.len() as u64);
+            }
             if !status.is_success() {
                 return Err(Failed::Other(format!("peer answered {status}")));
             }
-            Ok(bytes)
+            let takes_zstd = parts.headers.contains_key(wire::TAKES_ZSTD);
+            let bytes = match wire::is_packed(&parts.headers) {
+                true => bytes::Bytes::from(wire::unpack(&bytes, wire::MAX_UNPACKED).map_err(Failed::Other)?),
+                false => bytes,
+            };
+            Ok((bytes, takes_zstd))
         };
         let exchange = async {
             match exchange(method.clone(), body.clone()).await {
@@ -675,6 +715,14 @@ impl PeerSync {
         let bytes = self.exchange(target, method, path, body, Duration::from_secs(30)).await?;
         let mut reply: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         Ok(reply["result"].take())
+    }
+
+    /// One pull from peer `idx`, and whether that peer takes pushes
+    /// compressed (for tests across real connections).
+    #[cfg(test)]
+    pub async fn pull_once(&self, idx: usize) -> Result<bool, String> {
+        self.pull_peer(idx).await?;
+        Ok(self.zstd_push[idx].load(Ordering::Relaxed))
     }
 
     /// Call the API of the first peer that answers (in the order of
@@ -787,7 +835,8 @@ impl PeerSync {
             path += &format!("&have={}", utf8_percent_encode(&held, NON_ALPHANUMERIC));
         }
 
-        let bytes = self.exchange(target, hyper::Method::GET, &path, None, Duration::from_secs(30)).await?;
+        let (bytes, takes_zstd) = self.exchange_ext(target, hyper::Method::GET, &path, None, false, Duration::from_secs(30)).await?;
+        self.zstd_push[idx].store(takes_zstd, Ordering::Relaxed);
         let reply: Envelope<PullReply<'_>> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let res = reply.result.unwrap_or_default();
         self.polled.store(true, Ordering::Relaxed);
@@ -1006,7 +1055,9 @@ impl PeerSync {
         };
         let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
         drop((cfg_delta, acc_delta, dom_deltas));
-        let res = self.call_peer(target, hyper::Method::POST, "/replication/sync", Some(bytes)).await?;
+        let pack = self.zstd_push[idx].load(Ordering::Relaxed);
+        let answer = self.exchange_ext(target, hyper::Method::POST, "/replication/sync", Some(bytes), pack, Duration::from_secs(30)).await?.0;
+        let res: Value = serde_json::from_slice::<Value>(&answer).map_err(|e| e.to_string())?["result"].take();
         if let Some(peer_node) = res["node"].as_str().filter(|s| !s.is_empty()) {
             let peer_ver = res["version"].as_str().unwrap_or_default();
             let peer_build = res["build"].as_str().unwrap_or_default();

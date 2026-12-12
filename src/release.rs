@@ -1149,6 +1149,10 @@ pub struct Releases {
     progress: Mutex<Option<(u64, Value)>>,
     /// This node's name in the fleet.
     name: OnceLock<Box<dyn Fn() -> String + Send + Sync>>,
+    /// The binary handed out, compressed (see [`Releases::binary_packed`]):
+    /// made once per release. The lock also keeps two nodes that ask at
+    /// once from compressing it twice.
+    packed: Mutex<Option<(String, bytes::Bytes)>>,
 }
 
 fn unix_ms() -> u64 {
@@ -1178,6 +1182,7 @@ impl Releases {
             relayed: Mutex::new(None),
             progress: Mutex::new(None),
             name: OnceLock::new(),
+            packed: Mutex::new(None),
         }
     }
 
@@ -1408,6 +1413,32 @@ impl Releases {
             return None;
         }
         self.updater.read(sha256).ok()
+    }
+
+    /// [`Releases::binary`] compressed with zstd (crate::sync::wire), for a
+    /// node that takes that: the same bytes once it decompresses them, and
+    /// it checks them against the release's digest and signature as before.
+    /// Compressed when first asked for and kept for the other nodes; `None`
+    /// where [`Releases::binary`] gives none. With whether it is compressed
+    /// (it is not, should that not make it smaller).
+    pub fn binary_packed(&self, sha256: &str) -> Option<(bytes::Bytes, bool)> {
+        let mut packed = self.packed.lock().unwrap();
+        let Some(raw) = self.binary(sha256) else {
+            // a release no longer handed out: what was kept for it goes too
+            packed.take_if(|(sha, _)| sha == sha256);
+            return None;
+        };
+        if let Some((_, bytes)) = packed.as_ref().filter(|(sha, _)| sha == sha256) {
+            return Some((bytes.clone(), true));
+        }
+        let started = std::time::Instant::now();
+        let Some(small) = crate::sync::wire::pack(&raw, crate::sync::wire::BINARY_LEVEL) else {
+            return Some((bytes::Bytes::from(raw), false));
+        };
+        let bytes = bytes::Bytes::from(small);
+        tracing::info!("release {sha256}: compressed for the nodes, {} bytes to {} in {} ms", raw.len(), bytes.len(), started.elapsed().as_millis());
+        *packed = Some((sha256.to_string(), bytes.clone()));
+        Some((bytes, true))
     }
 
     /// What a replica is told about the release with every poll: the
@@ -2003,6 +2034,28 @@ mod tests {
         // a node that turns up on the failed release later goes back as well
         let fleet = [peer("eu", "old"), peer("ap", "new")];
         assert!(back("ap", &rollout.step(Some("new"), own("old"), &fleet, t0 + secs(500))));
+    }
+
+    #[test]
+    fn the_binary_goes_to_the_nodes_compressed_once_and_comes_back_the_same() {
+        let dir = temp_dir();
+        let (private, public) = keygen().unwrap();
+        // a binary of some size, with the repeats a real one has
+        let release: Vec<u8> = (0..200_000u32).flat_map(|i| [(i % 251) as u8, b'f', b'u', (i / 7 % 13) as u8]).collect();
+        let sha = sha256_hex(&release);
+        let signature = sign(&private, &sha).unwrap();
+        let releases = Releases::new(Arc::new(Updater::with(dir.clone(), Some(public), "old".into())), true);
+        assert!(releases.binary_packed(&sha).is_none(), "nothing handed out before a release");
+        releases.submit(&sha, &signature, &release).unwrap();
+        let (packed, compressed) = releases.binary_packed(&sha).unwrap();
+        assert!(compressed && packed.len() * 3 < release.len(), "{} of {}", packed.len(), release.len());
+        assert_eq!(crate::sync::wire::unpack(&packed, crate::sync::wire::MAX_UNPACKED).unwrap(), release);
+        assert_eq!(sha256_hex(&crate::sync::wire::unpack(&packed, crate::sync::wire::MAX_UNPACKED).unwrap()), sha);
+        // kept: the next node gets the same bytes, not a second compression
+        let (again, _) = releases.binary_packed(&sha).unwrap();
+        assert_eq!(again.as_ptr(), packed.as_ptr());
+        assert!(releases.binary_packed(&sha256_hex(b"something else")).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
