@@ -2108,6 +2108,9 @@ impl Edge {
         // The origin may fail and the request then go through the tunnel: a
         // body that is not too large is read first, so that it can be sent twice.
         let body = match body {
+            // a WebSocket's opening request has no body: as good as read, so that
+            // a fallback record's WebSocket too goes through the tunnel when the origin fails
+            ReqBody::Stream(_) if tunnel_route.is_some() && !tunnel_now && on_upgrade.is_some() => ReqBody::Buffered(Bytes::new()),
             ReqBody::Stream(s) if tunnel_route.is_some() && !tunnel_now && on_upgrade.is_none() => match read_up_to(s, tunnel::FALLBACK_BODY).await {
                 Ok((chunks, None)) => ReqBody::Buffered(Bytes::from(chunks.concat())),
                 Ok((chunks, Some(rest))) => ReqBody::Stream(Prefixed { head: chunks.into(), rest }.boxed()),
@@ -2301,6 +2304,10 @@ impl Edge {
             }
         }
         let mut resp = outcome?;
+        // (the request log says how the origin was reached: straight, when not through the tunnel or another node)
+        if resp.extensions().get::<tunnel::ViaTunnel>().is_none() && tier_node.is_none() && target.as_ref().is_some_and(|t| !t.upper_tier) {
+            resp.extensions_mut().insert(tunnel::ViaTunnel("direct"));
+        }
 
         // A WebSocket (the one upgrade passed on): splice the two connections.
         if resp.status() == StatusCode::SWITCHING_PROTOCOLS {

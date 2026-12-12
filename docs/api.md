@@ -3943,8 +3943,9 @@ address. Parameters of `GET …/logs/requests`, all optional; an unknown, empty 
 - `path` has no query string and is cut to 512 bytes, `user_agent` to 256 bytes (at a character
   boundary). `bytes` is the size the response declared, `null` for a body streamed without a length;
   `duration_ms` runs until the response head was ready. `asn` is `null` when unknown. `action` is
-  `block`, `challenge` or `rate_limit` when the security rules stopped the request. `origin_via` is `tunnel` or
-  `tunnel_fallback` when the answer came through a [tunnel](#tunnels), `null` otherwise.
+  `block`, `challenge` or `rate_limit` when the security rules stopped the request. `origin_via` is `direct` when
+  the answer came from the origin's address, `tunnel` or `tunnel_fallback` when it came through a
+  [tunnel](#tunnels), `null` otherwise (from the cache, through another node of the fleet, or an error).
 - Tokens need `Logs Read` (reading the log and the jobs) or `Logs Write` (changing jobs) for the zone;
   `Analytics Read` is not enough. In the panel only admins may create, change or delete jobs.
 
@@ -4587,11 +4588,12 @@ A proxied `A`, `AAAA` or `CNAME` record takes three more `origin` fields:
   zone and host name) to the tunnel for 30 seconds, then tries the origin again. A request body up
   to 1 MiB is read first, so that it can be sent again through the tunnel; a larger one cannot, and
   the visitor gets the origin's error (521, 522, ...). A WebSocket upgrade goes through the tunnel
-  in `only` mode, and in `fallback` mode only while the 30 seconds run.
+  in `only` mode, and in `fallback` mode as a request does: when its origin cannot be reached, and
+  while the 30 seconds run.
 - With no node holding a connection of the tunnel, the visitor gets the edge's error page with
   status 530 ("the tunnel has no connection").
-- The request log's entries have `"origin_via"`: `"tunnel"`, `"tunnel_fallback"` (the origin had
-  failed), or `null`.
+- The request log's entries have `"origin_via"`: `"direct"` (the origin's address), `"tunnel"`,
+  `"tunnel_fallback"` (the origin had failed), or `null`. The panel's live log shows it in the 回源 column.
 
 #### The connection
 

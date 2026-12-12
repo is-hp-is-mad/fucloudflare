@@ -211,31 +211,49 @@ async fn a_websocket_goes_through_the_tunnel() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws_port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        let (mut s, _) = listener.accept().await.unwrap();
-        let mut buf = vec![0u8; 4096];
-        let mut seen = Vec::new();
-        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = s.read(&mut buf).await.unwrap();
-            seen.extend_from_slice(&buf[..n]);
-        }
-        let head = String::from_utf8_lossy(&seen).to_ascii_lowercase();
-        assert!(head.contains("upgrade: websocket") && head.contains("sec-websocket-key: dghlihnhbxbszsbub25jzq=="), "{head}");
-        s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n").await.unwrap();
         loop {
-            let n = s.read(&mut buf).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            s.write_all(&buf[..n]).await.unwrap();
+            let (mut s, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut seen = Vec::new();
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).await.unwrap();
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                let head = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+                assert!(head.contains("upgrade: websocket") && head.contains("sec-websocket-key: dghlihnhbxbszsbub25jzq=="), "{head}");
+                s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n").await.unwrap();
+                loop {
+                    let n = s.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    s.write_all(&buf[..n]).await.unwrap();
+                }
+            });
         }
     });
     let (id, token) = tunnel(&env, ws_port).await;
     route(&env, "ws", &id, "only", vec![]);
+    // a fallback record whose origin has nothing listening: its first WebSocket
+    // (no page before it tripped the breaker) goes through the tunnel too
+    route(&env, "wsfb", &id, "fallback", vec![]);
+    let rule = json!({ "expression": "http.host eq \"wsfb.example.com\"", "origin_port": closed_port().await, "priority": 1 });
+    env.store.save_item::<OriginRule>(&env.zone, None, rule, true).unwrap();
     let _client = start_client(&token, env.tls_port, 1);
     connected(&env.edge, &id, 1).await;
 
-    let mut s = TcpStream::connect(("127.0.0.1", env.port)).await.unwrap();
-    s.write_all(b"GET /chat HTTP/1.1\r\nHost: ws.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+    for host in ["ws.example.com", "wsfb.example.com"] {
+        echoes(env.port, host).await;
+    }
+    // (its origin has nothing listening: the echo came through the tunnel)
+    assert!(env.edge.tunnels.tripped(&format!("{}|wsfb.example.com", env.zone)));
+}
+
+/// Open a WebSocket to `host` at the edge's `port` and see it echo.
+async fn echoes(port: u16, host: &str) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    s.write_all(format!("GET /chat HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").as_bytes()).await.unwrap();
     let mut buf = vec![0u8; 4096];
     let mut head = Vec::new();
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -336,6 +354,8 @@ async fn a_fallback_record_goes_through_the_tunnel_when_its_origin_fails() {
     let (status, _, body) = ask(env.port, "POST", "down.example.com", "/form", b"a=1&b=2".to_vec()).await;
     assert_eq!((status, &body[..]), (200, &b"a=1&b=2"[..]));
     assert!(logged(&env).iter().any(|e| e.host == "down.example.com" && e.via == "tunnel_fallback"));
+    // and the log tells the answers from the origin's address apart
+    assert!(logged(&env).iter().any(|e| e.host == "fine.example.com" && e.via == "direct"));
 
     // a 5xx answer is an answer: the visitor gets it
     let r = get(&env, "sick.example.com", "/x").await;

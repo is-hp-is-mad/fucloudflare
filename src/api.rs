@@ -2091,6 +2091,24 @@ impl RecordBody {
     }
 }
 
+impl RecordBody {
+    /// A PUT: the whole record as given, as Cloudflare takes it, except the
+    /// origin options, which Cloudflare's API has no field for. A client
+    /// written for Cloudflare (a DDNS client: GET the record, set its
+    /// content, PUT it back) never sends them and would otherwise wipe them,
+    /// and with them the tunnel a fallback record turns to and the origin's
+    /// port. They stay while the record is still of its type and proxied;
+    /// `"origin": {}` removes them.
+    fn into_put_input(self, existing: &Record) -> Result<RecordInput, ApiError> {
+        let sent_origin = self.origin.is_some();
+        let mut input = self.into_input(None)?;
+        if !sent_origin && input.proxied && input.rtype.eq_ignore_ascii_case(&existing.rtype) {
+            input.origin = existing.origin.clone();
+        }
+        Ok(input)
+    }
+}
+
 type RecordTest = Box<dyn Fn(&Record) -> bool>;
 
 /// Cloudflare's record filters: `type`, `proxied`, `search`, and for name,
@@ -2200,7 +2218,8 @@ async fn batch_records(State(st): St, Path(zone_id): Path<String>, bytes: Bytes)
     for (i, v) in b.puts.iter().enumerate() {
         let id = id_of(v, &format!("puts[{i}]"))?;
         let rb: RecordBody = serde_json::from_value(v.clone()).map_err(|e| bad(format!("puts[{i}]: {e}")))?;
-        parsed_puts.push((id, rb.into_input(None).map_err(|e| bad(format!("puts[{i}]: {}", e.2)))?));
+        let (_, existing) = st.store.get_record(&zone_id, &id).map_err(|e| bad(format!("puts: {id}: {}", ApiError::from(e).2)))?;
+        parsed_puts.push((id, rb.into_put_input(&existing).map_err(|e| bad(format!("puts[{i}]: {}", e.2)))?));
     }
     let mut parsed_posts = Vec::new();
     for (i, v) in b.posts.iter().enumerate() {
@@ -2528,7 +2547,8 @@ async fn get_record(State(st): St, Path((zone_id, record_id)): Path<(String, Str
 }
 
 async fn put_record(State(st): St, Path((zone_id, record_id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
-    let input = body::<RecordBody>(&bytes)?.into_input(None)?;
+    let (_, existing) = st.store.get_record(&zone_id, &record_id)?;
+    let input = body::<RecordBody>(&bytes)?.into_put_input(&existing)?;
     let (zone, rec) = st.store.update_record_async(&zone_id, &record_id, input).await?;
     ok(record_json(&zone, &rec))
 }
@@ -8318,6 +8338,32 @@ pub(crate) mod tests {
         assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         let rec_id = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
         assert_eq!(json_of(&b)["result"]["origin"]["tunnel"], json!(id));
+        // a DDNS client written for Cloudflare: GET the record, set the content, PUT it back
+        // with Cloudflare's fields only. The origin options (the fallback tunnel, the port) stay.
+        let records = format!("/zones/{alice_zone}/dns_records");
+        let (sc, b) = ask(&alice, "POST", &records, json!({ "type": "A", "name": "nas", "content": "192.0.2.20", "proxied": true, "origin": { "tunnel": id, "tunnel_mode": "fallback", "port": 5667, "scheme": "https" } })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let nas = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+        let kept = json!({ "tunnel": id, "tunnel_mode": "fallback", "port": 5667, "scheme": "https" });
+        let (sc, b) = ask(&alice, "PUT", &format!("{records}/{nas}"), json!({ "type": "A", "name": "nas", "content": "192.0.2.21", "proxied": true, "ttl": 1, "comment": "" })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!((&json_of(&b)["result"]["content"], &json_of(&b)["result"]["origin"]), (&json!("192.0.2.21"), &kept));
+        let (sc, b) = ask(&alice, "POST", &format!("{records}/batch"), json!({ "puts": [{ "id": nas, "type": "A", "name": "nas", "content": "192.0.2.22", "proxied": true }] })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["result"]["puts"][0]["origin"], kept);
+        // a PUT that says so, or leaves the record unproxied, or another type, has none
+        let (sc, b) = ask(&alice, "PUT", &format!("{records}/{nas}"), json!({ "type": "A", "name": "nas", "content": "192.0.2.22", "proxied": false })).await;
+        assert_eq!((sc, json_of(&b)["result"]["origin"].clone()), (StatusCode::OK, Value::Null));
+        let (sc, b) = ask(&alice, "PUT", &format!("{records}/{nas}"), json!({ "type": "A", "name": "nas", "content": "192.0.2.22", "proxied": true, "origin": kept })).await;
+        assert_eq!((sc, &json_of(&b)["result"]["origin"]), (StatusCode::OK, &kept));
+        let (sc, b) = ask(&alice, "PUT", &format!("{records}/{nas}"), json!({ "type": "A", "name": "nas", "content": "192.0.2.22", "proxied": true, "origin": {} })).await;
+        assert_eq!((sc, json_of(&b)["result"]["origin"].clone()), (StatusCode::OK, Value::Null));
+        let (sc, b) = ask(&alice, "PUT", &format!("{records}/{nas}"), json!({ "type": "A", "name": "nas", "content": "192.0.2.22", "proxied": true, "origin": kept })).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let (sc, b) = ask(&alice, "PUT", &format!("{records}/{nas}"), json!({ "type": "CNAME", "name": "nas", "content": "home.example.com", "proxied": true })).await;
+        assert_eq!((sc, json_of(&b)["result"]["origin"].clone()), (StatusCode::OK, Value::Null), "{}", String::from_utf8_lossy(&b));
+        let (sc, _) = ask(&alice, "DELETE", &format!("{records}/{nas}"), Value::Null).await;
+        assert_eq!(sc, StatusCode::OK);
         let (sc, _) = ask(&alice, "POST", &format!("/zones/{alice_zone}/dns_records"), json!({ "type": "A", "name": "x", "content": "192.0.2.10", "proxied": true, "origin": { "tunnel": id, "tunnel_mode": "only", "tunnel_fallback_status": [502] } })).await;
         assert_eq!(sc, StatusCode::BAD_REQUEST, "statuses are for fallback");
         let (sc, _) = ask(&alice, "POST", &format!("/zones/{alice_zone}/dns_records"), json!({ "type": "A", "name": "y", "content": "192.0.2.10", "proxied": true, "origin": { "tunnel": "0".repeat(32) } })).await;

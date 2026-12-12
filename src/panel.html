@@ -1700,6 +1700,8 @@ function managedHeadersCard(z) {
 const LIVE = { gen: 0, timer: 0, zone: "", cursor: null, rows: [], status: "", path: "", node: "", err: "", gap: false, paused: false };
 const LIVE_KEEP = 500;
 const LACT = { block: "拦截", challenge: "质询", rate_limit: "限速" };
+// how the answer reached the origin (origin_via): straight, through the tunnel, or through it after the origin failed
+const LVIA = { direct: "直连源站", tunnel: "经隧道", tunnel_fallback: "隧道回退" };
 const statusTag = s => `<span class="tag ${s >= 500 ? "bad" : s >= 400 ? "warn" : "ok"}">${esc(s)}</span>`;
 function liveDraw() {
   const box = document.getElementById("livelog"), info = document.getElementById("liveinfo");
@@ -1711,6 +1713,7 @@ function liveDraw() {
     { label: "请求", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.path)}</span>` },
     { label: "缓存", fmt: e => esc(e.cache || "—") }, { label: "客户端", fmt: e => `<span class="mono">${esc(e.client_ip)}</span>${e.country ? " " + esc(e.country) : ""}${e.asn ? ` <span class="hint">AS${esc(e.asn)}</span>` : ""}` },
     { label: "协议", fmt: e => esc(e.protocol) }, { label: "耗时", fmt: e => esc(e.duration_ms) + " ms", cls: "num" },
+    { label: "回源", fmt: e => (e.origin_via ? `<span class="tag${e.origin_via === "tunnel_fallback" ? " warn" : ""}">${esc(LVIA[e.origin_via] || e.origin_via)}</span>` : '<span class="hint">—</span>') },
     { label: "安全动作", fmt: e => (e.action ? `<span class="tag bad">${esc(LACT[e.action] || e.action)}</span>` : '<span class="hint">—</span>') },
     { label: "Ray ID", fmt: e => `<span class="mono">${esc(e.ray)}</span>` }], LIVE.rows, null,
     "<b>还没有请求</b>这个节点收到这个域名的请求后会出现在这里。");
@@ -5304,6 +5307,10 @@ const I18N_EN = {
   "协议": "Protocol",
   "耗时": "Duration",
   "安全动作": "Security action",
+  "回源": "Origin",
+  "直连源站": "Origin directly",
+  "经隧道": "Through the tunnel",
+  "隧道回退": "Tunnel (fallback)",
   "还没有请求": "No requests yet",
   "这个节点收到这个域名的请求后会出现在这里。": "Requests this node receives for this domain show up here.",
   "SQL 注入": "SQL injection",
