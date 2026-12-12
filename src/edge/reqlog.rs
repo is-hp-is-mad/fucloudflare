@@ -95,8 +95,10 @@ pub struct Entry {
     /// What the security rules did to the request: `block`, `challenge`,
     /// `rate_limit`, or empty when they let it through.
     pub action: &'static str,
-    /// The origin was reached through a tunnel (crate::tunnel): `tunnel`
-    /// (the record's way) or `tunnel_fallback` (the origin had failed); empty otherwise.
+    /// How the origin was reached: `direct` (its address), `tunnel` through
+    /// a tunnel (crate::tunnel, the record's way) or `tunnel_fallback` (the
+    /// origin had failed); empty when no origin was asked here (the cache,
+    /// another node of the fleet, an error).
     pub via: &'static str,
 }
 

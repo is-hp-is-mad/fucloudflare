@@ -2304,6 +2304,10 @@ impl Edge {
             }
         }
         let mut resp = outcome?;
+        // (the request log says how the origin was reached: straight, when not through the tunnel or another node)
+        if resp.extensions().get::<tunnel::ViaTunnel>().is_none() && tier_node.is_none() && target.as_ref().is_some_and(|t| !t.upper_tier) {
+            resp.extensions_mut().insert(tunnel::ViaTunnel("direct"));
+        }
 
         // A WebSocket (the one upgrade passed on): splice the two connections.
         if resp.status() == StatusCode::SWITCHING_PROTOCOLS {

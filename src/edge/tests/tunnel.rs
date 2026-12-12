@@ -354,6 +354,8 @@ async fn a_fallback_record_goes_through_the_tunnel_when_its_origin_fails() {
     let (status, _, body) = ask(env.port, "POST", "down.example.com", "/form", b"a=1&b=2".to_vec()).await;
     assert_eq!((status, &body[..]), (200, &b"a=1&b=2"[..]));
     assert!(logged(&env).iter().any(|e| e.host == "down.example.com" && e.via == "tunnel_fallback"));
+    // and the log tells the answers from the origin's address apart
+    assert!(logged(&env).iter().any(|e| e.host == "fine.example.com" && e.via == "direct"));
 
     // a 5xx answer is an answer: the visitor gets it
     let r = get(&env, "sick.example.com", "/x").await;
