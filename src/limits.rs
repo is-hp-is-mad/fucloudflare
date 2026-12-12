@@ -99,6 +99,29 @@ impl State {
     }
 }
 
+/// What the fleet's traffic was for, as far as a node can tell: the calls
+/// of sync (`/replication/...`) and the release binaries
+/// (`/releases/{sha}/binary`), counted by the body each side sent and took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetKind {
+    Sync = 0,
+    Release = 1,
+}
+
+impl FleetKind {
+    /// The kind of a call to a peer's API (`path` under `/client/v4`).
+    pub fn of(path: &str) -> Option<FleetKind> {
+        let path = path.split('?').next().unwrap_or_default();
+        if path.starts_with("/replication/") {
+            Some(FleetKind::Sync)
+        } else if path.starts_with("/releases/") && path.ends_with("/binary") {
+            Some(FleetKind::Release)
+        } else {
+            None
+        }
+    }
+}
+
 /// What a node says about its allowance.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -116,6 +139,16 @@ pub struct Usage {
     /// Whether `fleet_received_bytes` is in `used_bytes` (a build before
     /// this field only showed it).
     pub fleet_received_in_used: bool,
+    /// Of the fleet's traffic (both ways), about how much was sync between
+    /// the nodes and how much release binaries: the bodies sync sent and
+    /// took, as they went on the way (see [`FleetKind`]). The rest is
+    /// panel requests passed on, proxying and the like.
+    pub fleet_sync_bytes: u64,
+    pub fleet_release_bytes: u64,
+    /// When the count by kind began in this period (a build before did not
+    /// keep it), if later than its start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet_kinds_since: Option<String>,
     /// What the node itself counted (visitors and fleet), and what its
     /// network interfaces carried in the period. With an allowance
     /// `used_bytes` is the larger of the two, else what the node counted.
@@ -293,6 +326,11 @@ struct Saved {
     used: u64,
     fleet_sent: u64,
     fleet_received: u64,
+    /// The fleet's traffic by kind (see [`FleetKind`]), and when that
+    /// count began (0: never kept).
+    fleet_sync: u64,
+    fleet_release: u64,
+    fleet_kinds_from: i64,
     /// Whether `fleet_received` is in `used`: a count kept by a build that
     /// only showed it is caught up on load.
     received_in_used: bool,
@@ -380,6 +418,10 @@ pub struct Limits {
     /// Of `used`, what went to other nodes and what came from them.
     fleet_sent: AtomicU64,
     fleet_received: AtomicU64,
+    /// Of what crossed to and from other nodes: sync and release binaries
+    /// (see [`FleetKind`]), and when that count began.
+    fleet_kinds: [AtomicU64; 2],
+    fleet_kinds_from: AtomicI64,
     /// Unix time the current period began at; 0 before the first look at the clock.
     period_start: AtomicI64,
     /// What the network interfaces carried in the period.
@@ -404,6 +446,8 @@ impl Default for Limits {
             used: AtomicU64::new(0),
             fleet_sent: AtomicU64::new(0),
             fleet_received: AtomicU64::new(0),
+            fleet_kinds: [AtomicU64::new(0), AtomicU64::new(0)],
+            fleet_kinds_from: AtomicI64::new(0),
             period_start: AtomicI64::new(0),
             nic_used: AtomicU64::new(0),
             nic: Mutex::default(),
@@ -465,6 +509,12 @@ impl Limits {
             dirty: AtomicBool::new(!saved.received_in_used && saved.fleet_received > 0),
             fleet_sent: AtomicU64::new(saved.fleet_sent),
             fleet_received: AtomicU64::new(saved.fleet_received),
+            fleet_kinds: [AtomicU64::new(saved.fleet_sync), AtomicU64::new(saved.fleet_release)],
+            // a count kept by a build before this one: by kind from now on
+            fleet_kinds_from: AtomicI64::new(match saved.fleet_kinds_from {
+                0 if saved.period_start != 0 => unix_now().max(saved.period_start),
+                from => from,
+            }),
             period_start: AtomicI64::new(saved.period_start),
             nic_used: AtomicU64::new(saved.nic_used),
             nic: Mutex::new(Nic { last: saved.nic_last, boot: saved.nic_boot, each: BTreeMap::new(), from: saved.nic_from, set_at: saved.nic_set_at }),
@@ -508,6 +558,9 @@ impl Limits {
             used: self.used.load(Relaxed),
             fleet_sent: self.fleet_sent.load(Relaxed),
             fleet_received: self.fleet_received.load(Relaxed),
+            fleet_sync: self.fleet_kinds[FleetKind::Sync as usize].load(Relaxed),
+            fleet_release: self.fleet_kinds[FleetKind::Release as usize].load(Relaxed),
+            fleet_kinds_from: self.fleet_kinds_from.load(Relaxed),
             received_in_used: true,
             nic_used: self.nic_used.load(Relaxed),
             nic_last,
@@ -590,6 +643,8 @@ impl Limits {
             self.used.store(0, Relaxed);
             self.fleet_sent.store(0, Relaxed);
             self.fleet_received.store(0, Relaxed);
+            self.fleet_kinds.iter().for_each(|k| k.store(0, Relaxed));
+            self.fleet_kinds_from.store(start, Relaxed);
             self.nic_used.store(0, Relaxed);
             self.nic.lock().unwrap().from = start;
         }
@@ -783,6 +838,18 @@ impl Limits {
         self.dirty.store(true, Relaxed);
     }
 
+    /// Book `bytes` (both ways) of the fleet's traffic as `kind`: only which
+    /// kind it was, the bytes themselves are counted by [`FleetIo`].
+    pub fn add_fleet_kind(&self, kind: FleetKind, bytes: u64) {
+        if bytes > 0 {
+            if self.fleet_kinds_from.load(Relaxed) == 0 {
+                let _ = self.fleet_kinds_from.compare_exchange(0, unix_now(), Relaxed, Relaxed);
+            }
+            self.fleet_kinds[kind as usize].fetch_add(bytes, Relaxed);
+            self.dirty.store(true, Relaxed);
+        }
+    }
+
     /// Whether `ip` is one of the other nodes of the fleet (not this one:
     /// what a node sends itself crosses no network).
     pub fn is_other_node(&self, ip: IpAddr, nodes: &[EdgeNode]) -> bool {
@@ -879,6 +946,12 @@ impl Limits {
             fleet_sent_bytes: self.fleet_sent.load(Relaxed),
             fleet_received_bytes: self.fleet_received.load(Relaxed),
             fleet_received_in_used: true,
+            fleet_sync_bytes: self.fleet_kinds[FleetKind::Sync as usize].load(Relaxed),
+            fleet_release_bytes: self.fleet_kinds[FleetKind::Release as usize].load(Relaxed),
+            fleet_kinds_since: {
+                let (from, start) = (self.fleet_kinds_from.load(Relaxed), self.period_start.load(Relaxed));
+                (from > start).then(|| crate::store::rfc3339(from))
+            },
         }
     }
 
@@ -1071,6 +1144,42 @@ mod tests {
 
     fn at(date: &str) -> i64 {
         chrono::DateTime::parse_from_rfc3339(date).unwrap().timestamp()
+    }
+
+    #[test]
+    fn the_fleets_traffic_is_told_by_kind_kept_and_starts_again_with_the_period() {
+        assert_eq!(FleetKind::of("/replication/sync?since=1"), Some(FleetKind::Sync));
+        assert_eq!(FleetKind::of("/replication/whoami"), Some(FleetKind::Sync));
+        assert_eq!(FleetKind::of("/releases/abc/binary"), Some(FleetKind::Release));
+        assert_eq!(FleetKind::of("/releases"), None);
+        assert_eq!(FleetKind::of("/zones?name=x"), None);
+        let dir = std::env::temp_dir().join(format!("fucf-kinds-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage.json");
+        let limits = Limits::load(&path);
+        limits.roll(1_796_083_200 + 3600);
+        limits.add_fleet(1000, 500);
+        limits.add_fleet_kind(FleetKind::Sync, 700);
+        limits.add_fleet_kind(FleetKind::Release, 600);
+        limits.add_fleet_kind(FleetKind::Sync, 0);
+        let usage = limits.usage();
+        assert_eq!((usage.fleet_sync_bytes, usage.fleet_release_bytes), (700, 600));
+        // only the kind: the bytes themselves were counted once already
+        assert_eq!(usage.counted_bytes, 1500);
+        limits.save();
+        let back = Limits::load(&path).usage();
+        assert_eq!((back.fleet_sync_bytes, back.fleet_release_bytes), (700, 600));
+        // a new period starts the count again, and by kind from its start
+        let back = Limits::load(&path);
+        back.roll(1_796_083_200 + 40 * 86400);
+        let usage = back.usage();
+        assert_eq!((usage.fleet_sync_bytes, usage.fleet_release_bytes, usage.fleet_kinds_since), (0, 0, None));
+        // a count kept by a build before this one says when the count by kind began
+        std::fs::write(&path, br#"{"period_start":1796083200,"used":100,"fleet_sent":40,"fleet_received":30,"received_in_used":true}"#).unwrap();
+        let old = Limits::load(&path).usage();
+        assert_eq!(old.fleet_sync_bytes, 0);
+        assert!(old.fleet_kinds_since.is_some());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
