@@ -1340,6 +1340,15 @@ pub struct EdgeNode {
     /// and stops serving at 80% of it.
     #[serde(default)]
     pub traffic_allowance_gb: Option<f64>,
+    /// What the provider shows the node used in the current period, in GB
+    /// (in and out together), for a count that could not see the whole
+    /// period (see crate::limits): from `traffic_used_set_at`, which the
+    /// store sets whenever this changes, the count goes on from it. A
+    /// figure set in an earlier period is not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_used_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub traffic_used_set_at: String,
     /// `month` or `day` (UTC).
     #[serde(default = "EdgeNode::monthly")]
     pub traffic_period: String,
@@ -1425,6 +1434,9 @@ impl EdgeNode {
             if value.is_some_and(|v| !(v > 0.0 && v.is_finite())) {
                 return invalid(format!("{what} must be a positive number (null for none)"));
             }
+        }
+        if self.traffic_used_gb.is_some_and(|v| !(v >= 0.0 && v.is_finite() && v < 1e9)) {
+            return invalid("traffic_used_gb must be a number of GB (null: none)");
         }
         if self.traffic_allowance_gb.is_some_and(|v| !(v >= 0.0 && v.is_finite())) {
             return invalid("traffic_allowance_gb must be a number of GB, 0 for none (null: the Lightsail plan's)");

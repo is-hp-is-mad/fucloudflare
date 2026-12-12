@@ -3079,6 +3079,14 @@ fn apply_save_node(d: &mut Data, clock: &HlcClock, sync_node: &str, id: Option<&
     let mut node: EdgeNode = merge_global(&d.nodes, id, body, |n| &n.id, |n| &n.created_on)?;
     (node.id, node.created_on, node.modified_on) = stamp(&d.nodes, id, |n| &n.id, |n| &n.created_on);
     node.validate(&d.nodes)?;
+    // when the provider's figure was set: stamped here only when it changes
+    // (a form that sends it back unchanged must not move the count back to it)
+    let before = id.and_then(|id| d.nodes.iter().find(|n| n.id == id));
+    match (before, node.traffic_used_gb) {
+        (_, None) => node.traffic_used_set_at.clear(),
+        (Some(b), Some(gb)) if b.traffic_used_gb == Some(gb) => node.traffic_used_set_at = b.traffic_used_set_at.clone(),
+        _ => node.traffic_used_set_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    }
     node.sync = stamp_next(d, clock, sync_node, false);
     d.tombstones.nodes.remove(&node.id);
     upsert(&mut d.nodes, node.clone(), |n| &n.id);
@@ -4742,6 +4750,21 @@ pub mod testutil {
 mod tests {
     use super::testutil::*;
     use super::*;
+
+    #[test]
+    fn the_providers_figure_for_a_node_is_stamped_only_when_it_changes() {
+        let store = temp_store();
+        let node = store.save_node(None, serde_json::json!({ "name": "au", "ipv4": "203.0.113.1" })).unwrap();
+        assert!(node.traffic_used_set_at.is_empty());
+        let set = store.save_node(Some(&node.id), serde_json::json!({ "traffic_used_gb": 1250, "traffic_used_set_at": "2020-01-01T00:00:00Z" })).unwrap();
+        assert!(set.traffic_used_set_at.as_str() > "2026-01-01", "stamped by the store, not by whoever sends it");
+        // a form that sends the same figure back, with anything else, keeps the stamp
+        let again = store.save_node(Some(&node.id), serde_json::json!({ "traffic_used_gb": 1250, "traffic_used_set_at": "", "rate_limit_mbps": 100 })).unwrap();
+        assert_eq!(again.traffic_used_set_at, set.traffic_used_set_at);
+        let cleared = store.save_node(Some(&node.id), serde_json::json!({ "traffic_used_gb": null })).unwrap();
+        assert!(cleared.traffic_used_set_at.is_empty());
+        assert!(store.save_node(Some(&node.id), serde_json::json!({ "traffic_used_gb": -1 })).is_err());
+    }
 
     #[test]
     fn validation_and_persistence() {

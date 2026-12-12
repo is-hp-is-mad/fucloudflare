@@ -43,6 +43,17 @@
 //!   month does; a larger allowance lifts the stop at once.
 //!
 //! Only a monthly period follows an allowance.
+//!
+//! The count of the interfaces needs a starting point: their counters run
+//! from the machine's boot, which may lie in an earlier month. A node that
+//! looks at them for the first time in a period it did not see begin cannot
+//! know what of it came before, and counts from then on (`nic_since` says
+//! from when). What the provider itself shows for the period can then be set
+//! on the node (`traffic_used_gb`): from the moment it is set the count goes
+//! on from that figure. The count is kept on disk twice, in `usage.json` and
+//! in `usage-nic.json`, which no build before the interfaces were counted
+//! touches: one that ran for a while after a roll-back cannot make the
+//! period's count start over.
 
 use crate::edge::{full, Body};
 use crate::items::EdgeNode;
@@ -117,6 +128,14 @@ pub struct Usage {
     /// The thresholds in force, in bytes (from the allowance or as set).
     pub dns_bytes: Option<u64>,
     pub limit_bytes: Option<u64>,
+    /// When the count of the interfaces began in this period, if later than
+    /// its start (what they carried before is not in `nic_bytes`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nic_since: Option<String>,
+    /// When the period's count was last set to what the provider shows
+    /// (`traffic_used_gb`), if in this period.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_set_at: Option<String>,
 }
 
 /// How far a node's count may move before the peers are told of it again
@@ -138,6 +157,8 @@ impl Usage {
             && self.allowance_bytes == other.allowance_bytes
             && self.limit_bytes == other.limit_bytes
             && self.dns_bytes == other.dns_bytes
+            && self.nic_since == other.nic_since
+            && self.used_set_at == other.used_set_at
     }
 }
 
@@ -156,6 +177,9 @@ struct Config {
     /// The provider's allowance per month in bytes, and where it comes from.
     allowance: Option<u64>,
     plan: String,
+    /// What the provider shows for the period (bytes), and when that was set
+    /// on the node (unix seconds).
+    used_set: Option<(u64, i64)>,
 }
 
 /// Of the provider's allowance: where DNS starts to send visitors elsewhere,
@@ -240,6 +264,26 @@ struct Nic {
     /// on disk): one that drops out for a look, or restarts from zero,
     /// must not add the whole since-boot total again.
     each: BTreeMap<String, u64>,
+    /// When the count began in this period (unix seconds; 0: not known).
+    from: i64,
+    /// When the count was last set to the provider's figure (0: never).
+    set_at: i64,
+}
+
+/// Earliest time any build counted the network interfaces: a count kept by
+/// a build that did not say when it began began no earlier.
+const NIC_METERING_SINCE: i64 = 1_796_925_221; // 2026-12-10T17:53:41Z
+
+/// What is kept of the count of the interfaces in `usage-nic.json`.
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct NicSaved {
+    period_start: i64,
+    nic_used: u64,
+    nic_last: u64,
+    nic_boot: String,
+    nic_from: i64,
+    nic_set_at: i64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -257,6 +301,71 @@ struct Saved {
     nic_used: u64,
     nic_last: u64,
     nic_boot: String,
+    /// When that count began in the period, and when it was last set to
+    /// the provider's figure (0: not known / never).
+    nic_from: i64,
+    nic_set_at: i64,
+}
+
+impl Saved {
+    fn nic(&self) -> NicSaved {
+        NicSaved {
+            period_start: self.period_start,
+            nic_used: self.nic_used,
+            nic_last: self.nic_last,
+            nic_boot: self.nic_boot.clone(),
+            nic_from: self.nic_from,
+            nic_set_at: self.nic_set_at,
+        }
+    }
+
+    /// Take the count of the interfaces kept beside the main file where
+    /// that one lost it (written by a build that did not count them) or
+    /// holds less of the same period. A count only grows within a period,
+    /// unless it was set to the provider's figure later.
+    fn merge_nic(&mut self, side: NicSaved) {
+        if side.nic_boot.is_empty() || side.period_start != self.period_start {
+            return;
+        }
+        let lost = self.nic_boot.is_empty();
+        let behind = side.nic_set_at > self.nic_set_at || (side.nic_set_at == self.nic_set_at && side.nic_used > self.nic_used);
+        if lost || behind {
+            self.nic_used = side.nic_used;
+            self.nic_last = side.nic_last;
+            self.nic_boot = side.nic_boot;
+            self.nic_from = side.nic_from;
+            self.nic_set_at = side.nic_set_at;
+        }
+    }
+}
+
+/// Read a JSON file kept by this module: None where there is none. One that
+/// cannot be read or parsed is put aside (never silently overwritten with a
+/// count from zero) and said so in the log.
+fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::error!("cannot read the traffic count in {}: {e}", path.display());
+            return None;
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let aside = path.with_extension(format!("unreadable-{}", unix_now()));
+            let _ = std::fs::rename(path, &aside);
+            tracing::error!("the traffic count in {} cannot be parsed ({e}); kept as {}", path.display(), aside.display());
+            None
+        }
+    }
+}
+
+/// Where the count of the interfaces is kept beside `usage.json`.
+fn nic_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().map_or("usage".into(), |s| s.to_string_lossy());
+    path.with_file_name(format!("{stem}-nic.json"))
 }
 
 /// Under a speed limit, how many seconds of it the fleet's traffic may run
@@ -331,7 +440,21 @@ fn unix_now() -> i64 {
 
 impl Limits {
     pub fn load(path: &Path) -> Limits {
-        let saved: Saved = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let main: Option<Saved> = read_kept(path);
+        let found = main.is_some();
+        let mut saved = main.unwrap_or_default();
+        if let Some(side) = read_kept::<NicSaved>(&nic_path(path)) {
+            // without the main file the period is the one kept beside it
+            if !found {
+                saved.period_start = side.period_start;
+            }
+            saved.merge_nic(side);
+        }
+        // a count that does not say when it began began no earlier than
+        // the build that started it
+        if !saved.nic_boot.is_empty() && saved.nic_from == 0 {
+            saved.nic_from = saved.period_start.max(NIC_METERING_SINCE);
+        }
         let used = match saved.received_in_used {
             true => saved.used,
             false => saved.used.saturating_add(saved.fleet_received),
@@ -344,7 +467,7 @@ impl Limits {
             fleet_received: AtomicU64::new(saved.fleet_received),
             period_start: AtomicI64::new(saved.period_start),
             nic_used: AtomicU64::new(saved.nic_used),
-            nic: Mutex::new(Nic { last: saved.nic_last, boot: saved.nic_boot, each: BTreeMap::new() }),
+            nic: Mutex::new(Nic { last: saved.nic_last, boot: saved.nic_boot, each: BTreeMap::new(), from: saved.nic_from, set_at: saved.nic_set_at }),
             ..Default::default()
         }
     }
@@ -376,9 +499,9 @@ impl Limits {
     pub fn save(&self) {
         let Some(path) = self.path.as_ref().filter(|_| self.dirty.swap(false, Relaxed)) else { return };
         // One guard: a second lock() in the same statement would wait on the first.
-        let (nic_last, nic_boot) = {
+        let (nic_last, nic_boot, nic_from, nic_set_at) = {
             let nic = self.nic.lock().unwrap();
-            (nic.last, nic.boot.clone())
+            (nic.last, nic.boot.clone(), nic.from, nic.set_at)
         };
         let saved = Saved {
             period_start: self.period_start.load(Relaxed),
@@ -389,11 +512,19 @@ impl Limits {
             nic_used: self.nic_used.load(Relaxed),
             nic_last,
             nic_boot,
+            nic_from,
+            nic_set_at,
         };
-        let tmp = path.with_extension("json.tmp");
-        let written = std::fs::write(&tmp, serde_json::to_vec(&saved).unwrap_or_default()).and_then(|_| std::fs::rename(&tmp, path));
-        if let Err(e) = written {
-            tracing::warn!("cannot save the traffic count to {}: {e}", path.display());
+        let write = |to: &Path, bytes: Vec<u8>| {
+            let tmp = to.with_extension("json.tmp");
+            let written = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, to));
+            if let Err(e) = written {
+                tracing::warn!("cannot save the traffic count to {}: {e}", to.display());
+            }
+        };
+        write(path, serde_json::to_vec(&saved).unwrap_or_default());
+        if !saved.nic_boot.is_empty() || saved.nic_set_at > 0 {
+            write(&nic_path(path), serde_json::to_vec(&saved.nic()).unwrap_or_default());
         }
     }
 
@@ -413,6 +544,11 @@ impl Limits {
             dns_silent: node.is_some_and(|n| n.dns_silent_on_limit),
             allowance: None,
             plan: String::new(),
+            used_set: node.and_then(|n| {
+                let gb = n.traffic_used_gb.filter(|g| *g >= 0.0)?;
+                let at = chrono::DateTime::parse_from_rfc3339(&n.traffic_used_set_at).ok()?.timestamp();
+                Some(((gb * 1e9) as u64, at))
+            }),
         };
         let plan = match node.and_then(|n| n.traffic_allowance_gb) {
             Some(gb) if gb > 0.0 => Some(Plan { allowance: (gb * 1e9) as u64, label: "set".into() }),
@@ -455,6 +591,7 @@ impl Limits {
             self.fleet_sent.store(0, Relaxed);
             self.fleet_received.store(0, Relaxed);
             self.nic_used.store(0, Relaxed);
+            self.nic.lock().unwrap().from = start;
         }
         if start != before {
             self.dirty.store(true, Relaxed);
@@ -468,8 +605,36 @@ impl Limits {
         self.configure(&name, nodes.iter().find(|n| n.name == name));
         self.roll(unix_now());
         if let (Some(each), Some((id, booted))) = (nic_counters(), boot()) {
-            self.meter_nic_each(&each, &id, booted);
+            self.meter_nic_each_at(&each, &id, booted, unix_now());
         }
+        self.apply_used_set();
+    }
+
+    /// Where the provider's figure for the period was set on the node since
+    /// the count last took it: the count of the interfaces goes on from it
+    /// (higher or lower than it was: a figure typed wrong can be set again).
+    /// A figure set before this period began is of an earlier one.
+    fn apply_used_set(&self) {
+        let Some((bytes, at)) = self.config.read().unwrap().used_set else { return };
+        let start = self.period_start.load(Relaxed);
+        if start == 0 || at < start {
+            return;
+        }
+        let mut nic = self.nic.lock().unwrap();
+        if at <= nic.set_at {
+            return;
+        }
+        self.nic_used.store(bytes, Relaxed);
+        (nic.set_at, nic.from) = (at, start);
+        self.dirty.store(true, Relaxed);
+        tracing::info!("traffic count of this period set to the provider's figure: {bytes} bytes");
+    }
+
+    /// Whether the count follows the provider's figure in this period.
+    fn used_set_now(&self) -> bool {
+        let start = self.period_start.load(Relaxed);
+        let set_at = self.nic.lock().unwrap().set_at;
+        start > 0 && set_at >= start
     }
 
     /// Take in what the network interfaces carried in all (`total`, since
@@ -478,24 +643,34 @@ impl Limits {
     /// so far (what came before is not known).
     #[cfg(test)]
     fn meter_nic(&self, total: u64, boot: &str, booted: i64) {
-        self.meter_nic_with(total, None, boot, booted);
+        self.meter_nic_with(total, None, boot, booted, unix_now());
     }
 
-    /// As [`Limits::meter_nic`], from each interface's counter.
-    fn meter_nic_each(&self, each: &BTreeMap<String, u64>, boot: &str, booted: i64) {
+    /// As [`Limits::meter_nic`], from each interface's counter, looked at `now`.
+    fn meter_nic_each_at(&self, each: &BTreeMap<String, u64>, boot: &str, booted: i64, now: i64) {
         let total = each.values().fold(0u64, |a, b| a.saturating_add(*b));
-        self.meter_nic_with(total, Some(each), boot, booted);
+        self.meter_nic_with(total, Some(each), boot, booted, now);
     }
 
-    fn meter_nic_with(&self, total: u64, each: Option<&BTreeMap<String, u64>>, boot: &str, booted: i64) {
+    #[cfg(test)]
+    fn meter_nic_each(&self, each: &BTreeMap<String, u64>, boot: &str, booted: i64) {
+        self.meter_nic_each_at(each, boot, booted, unix_now());
+    }
+
+    fn meter_nic_with(&self, total: u64, each: Option<&BTreeMap<String, u64>>, boot: &str, booted: i64, now: i64) {
         let mut nic = self.nic.lock().unwrap();
         if nic.boot != boot {
             nic.each.clear();
         }
         if nic.boot.is_empty() {
             let start = self.period_start.load(Relaxed);
-            let seed = if start > 0 && booted >= start { total } else { 0 };
+            let whole = start > 0 && booted >= start;
+            let seed = if whole { total } else { 0 };
             self.nic_used.store(seed.max(self.used.load(Relaxed)), Relaxed);
+            // set to the provider's figure before the first look: that is the start
+            if nic.set_at == 0 || nic.set_at < start {
+                nic.from = if whole { start } else { now.max(start) };
+            }
         } else if nic.boot != boot {
             self.nic_used.fetch_add(total, Relaxed);
         } else {
@@ -551,9 +726,10 @@ impl Limits {
     /// larger of what it counted and what its interfaces carried.
     fn metered(&self) -> u64 {
         let used = self.used.load(Relaxed);
-        match self.config.read().unwrap().allowance {
-            Some(_) => used.max(self.nic_used.load(Relaxed)),
-            None => used,
+        let allowance = self.config.read().unwrap().allowance.is_some();
+        match allowance || self.used_set_now() {
+            true => used.max(self.nic_used.load(Relaxed)),
+            false => used,
         }
     }
 
@@ -682,7 +858,14 @@ impl Limits {
             let config = self.config.read().unwrap();
             (config.allowance, config.plan.clone(), config.dns, config.hard)
         };
+        let start = self.period_start.load(Relaxed);
+        let (from, set_at) = {
+            let nic = self.nic.lock().unwrap();
+            (nic.from, nic.set_at)
+        };
         Usage {
+            nic_since: (start > 0 && from > start + 60).then(|| crate::store::rfc3339(from)),
+            used_set_at: (start > 0 && set_at >= start).then(|| crate::store::rfc3339(set_at)),
             state: self.state(),
             used_bytes: self.metered(),
             counted_bytes: self.used.load(Relaxed),
@@ -1082,11 +1265,11 @@ mod tests {
         assert_eq!((usage.used_bytes, usage.fleet_sent_bytes, usage.fleet_received_bytes), (0, 0, 0));
         std::fs::remove_file(&path).ok();
         // a count kept by a build from before reads as nothing sent to other nodes
-        std::fs::write(&path, br#"{"period_start":1764547200,"used":7}"#).unwrap();
+        std::fs::write(&path, br#"{"period_start":1796083200,"used":7}"#).unwrap();
         let old = Limits::load(&path);
         assert_eq!((old.usage().used_bytes, old.usage().fleet_sent_bytes), (7, 0));
         // one that showed what came from other nodes without counting it has it counted now, once
-        std::fs::write(&path, br#"{"period_start":1764547200,"used":100,"fleet_sent":40,"fleet_received":30}"#).unwrap();
+        std::fs::write(&path, br#"{"period_start":1796083200,"used":100,"fleet_sent":40,"fleet_received":30}"#).unwrap();
         let shown = Limits::load(&path);
         assert_eq!(shown.usage().used_bytes, 130);
         shown.save();
@@ -1156,6 +1339,7 @@ mod tests {
         restarted.meter_nic(3_000_000, "boot-2", 0);
         assert_eq!((restarted.usage().nic_bytes, restarted.state()), (2_000_000, State::Ok));
         std::fs::remove_file(&path).ok();
+        std::fs::remove_file(nic_path(&path)).ok();
         // booted within the month: all since boot counts from the first look
         let fresh = Limits::default();
         *fresh.plan.write().unwrap() = lightsail_plan("ap-southeast-2", "t3.medium", "172.26.14.47");
@@ -1166,6 +1350,107 @@ mod tests {
         // a daily period does not follow the allowance
         fresh.configure("au2", Some(&node(json!({ "traffic_period": "day" }))));
         assert_eq!((fresh.usage().allowance_bytes, fresh.state()), (None, State::Ok));
+    }
+
+    #[test]
+    fn the_providers_figure_sets_a_count_that_missed_the_start_of_the_month() {
+        let path = std::env::temp_dir().join(format!("fucf-usage-{}.json", uuid::Uuid::new_v4().simple()));
+        let plan = || lightsail_plan("ap-southeast-2", "t3.small", "172.26.13.1");
+        let limits = Limits::load(&path);
+        *limits.plan.write().unwrap() = plan();
+        limits.configure("au", Some(&node(json!({}))));
+        limits.roll(at("2026-12-10T18:00:00Z"));
+        // booted in September: the interfaces count from the first look on
+        let m = |v: u64| BTreeMap::from([("ens5".to_string(), v)]);
+        limits.meter_nic_each_at(&m(2_600_000_000_000), "boot-1", at("2026-09-29T12:35:34Z"), at("2026-12-10T18:00:00Z"));
+        limits.meter_nic_each_at(&m(2_645_700_000_000), "boot-1", 0, at("2026-12-12T10:00:00Z"));
+        let usage = limits.usage();
+        assert_eq!((usage.nic_bytes, usage.state), (45_700_000_000, State::Ok));
+        assert_eq!(usage.nic_since.as_deref(), Some("2026-12-10T18:00:00Z"), "what came before is said to be missing");
+        // the provider shows 1.25 TB: from then on the count goes on from it, and the node stops
+        let set = |gb: f64, when: &str| node(json!({ "traffic_used_gb": gb, "traffic_used_set_at": when }));
+        limits.configure("au", Some(&set(1250.0, "2026-12-12T10:30:00Z")));
+        limits.apply_used_set();
+        limits.meter_nic_each_at(&m(2_645_700_001_000), "boot-1", 0, at("2026-12-12T10:31:00Z"));
+        let usage = limits.usage();
+        assert_eq!((usage.nic_bytes, usage.state, usage.nic_since), (1_250_000_001_000, State::Limited, None));
+        assert_eq!(usage.used_set_at.as_deref(), Some("2026-12-12T10:30:00Z"));
+        // the same figure seen again (every look at the configuration) changes nothing
+        limits.apply_used_set();
+        assert_eq!(limits.usage().nic_bytes, 1_250_000_001_000);
+        // kept across a restart (an update), and the figure is not taken a second time
+        limits.save();
+        let restarted = Limits::load(&path);
+        *restarted.plan.write().unwrap() = plan();
+        restarted.configure("au", Some(&set(1250.0, "2026-12-12T10:30:00Z")));
+        restarted.roll(at("2026-12-12T11:00:00Z"));
+        restarted.meter_nic_each_at(&m(2_645_700_002_000), "boot-1", 0, at("2026-12-12T11:00:00Z"));
+        restarted.apply_used_set();
+        assert_eq!((restarted.usage().nic_bytes, restarted.state()), (1_250_000_002_000, State::Limited));
+        // a figure typed wrong is set again, lower
+        restarted.configure("au", Some(&set(800.0, "2026-12-12T11:05:00Z")));
+        restarted.apply_used_set();
+        assert_eq!((restarted.usage().nic_bytes, restarted.state()), (800_000_000_000, State::Ok));
+        // without an allowance the figure counts too
+        restarted.configure("au", Some(&node(json!({ "traffic_allowance_gb": 0, "traffic_limit_gb": 700, "traffic_used_gb": 800.0, "traffic_used_set_at": "2026-12-12T11:05:00Z" }))));
+        assert_eq!(restarted.state(), State::Limited);
+        // next month it starts from zero and the old figure is not taken again
+        restarted.configure("au", Some(&set(800.0, "2026-12-12T11:05:00Z")));
+        restarted.roll(at("2027-01-01T00:00:01Z"));
+        restarted.apply_used_set();
+        restarted.meter_nic_each_at(&m(2_645_700_003_000), "boot-1", 0, at("2027-01-01T00:00:05Z"));
+        let usage = restarted.usage();
+        assert_eq!((usage.nic_bytes, usage.state, usage.used_set_at, usage.nic_since), (1_000, State::Ok, None, None));
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(nic_path(&path)).ok();
+    }
+
+    #[test]
+    fn a_roll_back_to_a_build_that_did_not_count_the_interfaces_loses_nothing() {
+        let dir = std::env::temp_dir().join(format!("fucf-usage-rb-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage.json");
+        let limits = Limits::load(&path);
+        *limits.plan.write().unwrap() = lightsail_plan("ap-southeast-2", "t3.small", "172.26.13.1");
+        limits.configure("au", Some(&node(json!({}))));
+        limits.roll(at("2026-12-03T00:00:00Z"));
+        let m = |v: u64| BTreeMap::from([("ens5".to_string(), v)]);
+        limits.meter_nic_each_at(&m(1_000), "boot-1", at("2026-12-02T00:00:00Z"), at("2026-12-03T00:00:00Z"));
+        limits.meter_nic_each_at(&m(700_000_000_000), "boot-1", 0, at("2026-12-05T00:00:00Z"));
+        limits.save();
+        // an older build ran for a while: it rewrote usage.json with what it knows of
+        std::fs::write(&path, br#"{"period_start":1796083200,"used":5,"fleet_sent":0,"fleet_received":0,"received_in_used":true}"#).unwrap();
+        // back on this build: the interfaces' count goes on, what the older build let pass included
+        let back = Limits::load(&path);
+        *back.plan.write().unwrap() = lightsail_plan("ap-southeast-2", "t3.small", "172.26.13.1");
+        back.configure("au", Some(&node(json!({}))));
+        back.roll(at("2026-12-06T00:00:00Z"));
+        back.meter_nic_each_at(&m(900_000_000_000), "boot-1", 0, at("2026-12-06T00:00:00Z"));
+        let usage = back.usage();
+        assert_eq!((usage.nic_bytes, usage.state), (900_000_000_000, State::DnsLimited));
+        assert_eq!(usage.nic_since, None, "counted since the machine booted, in this month");
+        back.save();
+        // a file that cannot be parsed is put aside, not overwritten with zero
+        std::fs::write(&path, b"{not json").unwrap();
+        let broken = Limits::load(&path);
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("usage.unreadable-")));
+        // the interfaces' count beside it still holds
+        broken.roll(at("2026-12-06T00:00:00Z"));
+        assert_eq!(broken.nic_used.load(Relaxed), 900_000_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_count_kept_by_a_build_that_did_not_say_when_it_began() {
+        let path = std::env::temp_dir().join(format!("fucf-usage-{}.json", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&path, br#"{"period_start":1796083200,"used":42700000000,"received_in_used":true,"nic_used":45700000000,"nic_last":2700000000000,"nic_boot":"boot-1"}"#).unwrap();
+        let limits = Limits::load(&path);
+        *limits.plan.write().unwrap() = lightsail_plan("ap-southeast-2", "t3.small", "172.26.13.1");
+        limits.configure("au", Some(&node(json!({}))));
+        limits.roll(at("2026-12-12T10:00:00Z"));
+        let usage = limits.usage();
+        assert_eq!((usage.nic_bytes, usage.nic_since.as_deref()), (45_700_000_000, Some("2026-12-10T17:53:41Z")));
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
