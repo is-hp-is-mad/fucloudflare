@@ -1613,8 +1613,8 @@ async fn fleet_overview(State(st): St) -> ApiResult {
         .collect();
     let peers = match &target {
         _ if accel => Vec::new(),
-        Some((submission, sha256)) => st.fleet.views(&version, submission, sha256),
-        None => st.fleet.views(&version, "", ""),
+        Some((submission, sha256)) => st.fleet.rollout_views(&version, submission, sha256),
+        None => st.fleet.rollout_views(&version, "", ""),
     };
     let acme_leader = crate::sync::acme_lease::preferred_leader(&me, &st.fleet.online_peers());
     ok(json!({
@@ -5301,8 +5301,8 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
 async fn release_status(State(st): St) -> ApiResult {
     let peers = match st.releases.target() {
         _ if st.role.is_accelerate() => Vec::new(),
-        Some((submission, sha256)) => st.fleet.views(&st.store.version(), &submission, &sha256),
-        None => st.fleet.views(&st.store.version(), "", ""),
+        Some((submission, sha256)) => st.fleet.rollout_views(&st.store.version(), &submission, &sha256),
+        None => st.fleet.rollout_views(&st.store.version(), "", ""),
     };
     ok(st.releases.status(&st.node(), &peers))
 }
@@ -7638,11 +7638,11 @@ pub(crate) mod tests {
         assert_eq!(st.fleet.status("tyo1", &full).unwrap()["in_sync"], true);
         let (uri, auth) = sync(cred.clone(), "tyo1", "0123456789abcdef01234567");
         assert_eq!(call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await.0, StatusCode::OK);
-        assert_eq!(st.fleet.status("tyo1", &full).unwrap()["in_sync"], false);
+        assert_eq!(st.fleet.status("tyo1", &full).unwrap()["version"], "0123456789abcdef01234567");
         // the token's node is not translated: its copy is the full one
         let (uri, auth) = sync("Bearer test-token".into(), "old1", &withheld);
         assert_eq!(call_raw(&mut app, "GET", &uri, vec![("authorization", auth.as_str())], vec![]).await.0, StatusCode::OK);
-        assert_eq!(st.fleet.status("old1", &full).unwrap()["in_sync"], false);
+        assert_eq!(st.fleet.status("old1", &full).unwrap()["version"], json!(withheld));
         let _ = std::fs::remove_dir_all(dir);
     }
 
