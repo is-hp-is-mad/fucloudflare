@@ -403,11 +403,13 @@ impl Stats {
     /// Analytics of one zone over the last `window` minutes: totals (also
     /// flattened into the top level), a time series, the split by node and
     /// the breakdowns. `self_name` labels this node's own share.
-    pub fn report(&self, zone_id: &str, self_name: &str, window: u64, step: Option<u64>) -> Value {
-        self.report_at(now_secs(), zone_id, self_name, window, step)
+    pub fn report_at(&self, now: u64, zone_id: &str, self_name: &str, window: u64, step: Option<u64>) -> Value {
+        self.report_of(now, zone_id, self_name, window, step, None)
     }
 
-    pub fn report_at(&self, now: u64, zone_id: &str, self_name: &str, window: u64, step: Option<u64>) -> Value {
+    /// The report of one node's traffic only, with `node`; `by_node` still
+    /// names every node (for the filter), the rest is that node's.
+    pub fn report_of(&self, now: u64, zone_id: &str, self_name: &str, window: u64, step: Option<u64>, node: Option<&str>) -> Value {
         let window = window.clamp(1, MAX_WINDOW);
         // Up to a day comes from the minute buckets, anything longer from the hour buckets.
         let fine = window <= 24 * 60;
@@ -427,15 +429,21 @@ impl Stats {
         let mut dims = Dims::default();
         for (label, series) in nodes {
             let name = if label == SELF { self_name } else { label.as_str() };
+            let picked = node.is_none_or(|n| n == name);
             let node_total = by_node.entry(name.to_string()).or_default();
             let mut add = |t: u64, c: &Counters| {
-                points[((t - first) / step_units) as usize].add(c);
+                if picked {
+                    points[((t - first) / step_units) as usize].add(c);
+                }
                 node_total.add(c);
             };
             if fine {
                 series.minutes.range(first..=last).for_each(|(t, c)| add(*t, c));
             } else {
                 series.hours.range(first..=last).for_each(|(t, b)| add(*t, &b.c));
+            }
+            if !picked {
+                continue;
             }
             // Breakdowns only exist per hour, and for the last week: take
             // every such hour the window touches.
@@ -464,11 +472,11 @@ impl Stats {
         out["series"] = Value::Array(series);
         out["by_node"] = Value::Object(by_node.iter().filter(|(_, c)| c.requests > 0).map(|(k, c)| (k.clone(), c.json())).collect());
         out["top"] = json!({
-            "countries": top(&dims.countries, 20),
-            "statuses": top(&dims.statuses, 20),
-            "cache": top(&dims.cache, 10),
-            "hosts": top(&dims.hosts, 15),
-            "paths": top(&dims.paths, 15),
+            "countries": top(&dims.countries, 300),
+            "statuses": top(&dims.statuses, 100),
+            "cache": top(&dims.cache, 20),
+            "hosts": top(&dims.hosts, 300),
+            "paths": top(&dims.paths, 500),
         });
         out
     }

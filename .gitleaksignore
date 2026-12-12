@@ -13,3 +13,5 @@
 # The same RFC 6455 sample key, a line up, in the fallback-tunnel WebSocket test of branch claude/project-thread-wv92mt
 # (ci fetches every branch, so gitleaks sees it on every run).
 c3fecff7f297006c8e4b13da32a506b94f7c2200:src/edge/tests/tunnel.rs:generic-api-key:224
+# The same line in master's squash commit of that branch (#33).
+54337bce0eb0d55601809e179e89b9416df8055a:src/edge/tests/tunnel.rs:generic-api-key:224
