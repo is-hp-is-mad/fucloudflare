@@ -52,6 +52,9 @@ pub struct Converted {
     pub cve: String,
     pub name: String,
     pub severity: String,
+    /// `info.classification.cvss-score`, `cvss-metrics` (see [`super::parse_cvss`]).
+    pub cvss: Option<f64>,
+    pub cvss_vector: String,
     /// `high` or `medium`.
     pub confidence: String,
     pub signatures: Vec<Signature>,
@@ -584,6 +587,9 @@ pub fn convert(template: &str) -> Result<Converted, String> {
     let cve = cve_of(&v, &id).ok_or("template names no CVE")?;
     let name = clean(v["info"]["name"].as_str().unwrap_or_default(), 200);
     let severity = clean(&v["info"]["severity"].as_str().unwrap_or_default().to_ascii_lowercase(), 16);
+    let class = &v["info"]["classification"];
+    let cvss = super::parse_cvss(&class["cvss-score"]);
+    let cvss_vector = super::clean_cvss_vector(class["cvss-metrics"].as_str().unwrap_or_default());
 
     let blocks = match v.get("http").or_else(|| v.get("requests")) {
         Some(Value::Array(blocks)) => blocks,
@@ -625,7 +631,7 @@ pub fn convert(template: &str) -> Result<Converted, String> {
     let mut seen = std::collections::HashSet::new();
     signatures.retain(|s| seen.insert(s.clone()));
     signatures.truncate(MAX_SIGNATURES);
-    Ok(Converted { id, cve, name, severity, confidence: confidence.into(), signatures })
+    Ok(Converted { id, cve, name, severity, cvss, cvss_vector, confidence: confidence.into(), signatures })
 }
 
 #[cfg(test)]
@@ -645,6 +651,7 @@ mod tests {
         let c = convert(fixture("CVE-2021-41773.yaml")).unwrap();
         assert_eq!((c.id.as_str(), c.cve.as_str(), c.confidence.as_str(), c.severity.as_str()), ("CVE-2021-41773", "CVE-2021-41773", "high", "high"));
         assert!(c.name.starts_with("Apache 2.4.49"));
+        assert_eq!((c.cvss, c.cvss_vector.as_str()), (Some(7.5), "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"));
         let s = sig(&c);
         assert_eq!(s[0], ("GET".into(), "/icons/../../../../../../etc/passwd".into(), vec![]));
         assert_eq!(s[1].1, "/cgi-bin/../../../../etc/passwd");

@@ -397,6 +397,8 @@ mod tests {
             cve: id.into(),
             description: format!("{id} test"),
             severity: "high".into(),
+            cvss: None,
+            cvss_vector: String::new(),
             kev,
             kev_date: String::new(),
             confidence: "high".into(),

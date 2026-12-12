@@ -283,6 +283,17 @@ tbody tr:last-child td{border-bottom:0}
 tbody tr td{transition:background-color .15s ease}
 tbody tr:hover td{background:color-mix(in srgb,var(--color-kumo-tint) 60%,transparent)}
 td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+/* sortable headers (table() with a column's sort): the whole label is the button; the arrow keeps
+   its place in every state so the label never moves, and sits left of a right-aligned label */
+th .ths,th .ths:hover,th .ths:active:not(:disabled){height:auto;padding:0;margin:0;gap:5px;background:transparent;box-shadow:none;border-radius:var(--r-sm);font:inherit;color:inherit;transform:none;vertical-align:baseline}
+th .ths:hover,th[aria-sort] .ths{color:var(--text-color-kumo-strong)}
+th .ths:focus-visible{outline-offset:2px}
+th.num .ths{flex-direction:row-reverse}
+.ths svg{width:10px;height:10px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;transition:opacity .15s}
+.ths .u,.ths .d{opacity:.35}
+th[aria-sort="ascending"] .ths .u,th[aria-sort="descending"] .ths .d{opacity:1}
+th[aria-sort="ascending"] .ths .d,th[aria-sort="descending"] .ths .u{opacity:0}
+.tag.cvss{min-width:3.6em;justify-content:center;font-variant-numeric:tabular-nums}
 td.act,th.act{text-align:right;white-space:nowrap}
 td.nw{white-space:nowrap}
 td.txt{min-width:14em}
@@ -453,7 +464,23 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .dialog p{font-size:13.5px;color:var(--text-color-kumo-subtle);margin-bottom:16px;white-space:pre-line;max-height:50vh;overflow:auto}
 .dialog .btns{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:16px}
 .dialog,.drawer{min-width:0}
-.boxb{display:flex;flex-direction:column;gap:12px;min-width:0}
+.boxb{display:flex;flex-direction:column;gap:12px;min-width:0;overflow-wrap:anywhere}
+/* showBox: never taller than the screen; the title and the button stay put and the body scrolls */
+.dialog.box{display:flex;flex-direction:column;max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px)}
+.dialog.box>h2{flex:none}
+.dialog.box>.boxb{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;margin:0 -24px;padding:0 24px}
+.dialog.box>.btns{flex:none}
+.dialog.xwide{width:min(680px,100%)}
+/* the requests a virtual patch matches: long tokens wrap anywhere, the box scrolls up and down */
+.sigbox{max-height:min(320px,42vh);max-height:min(320px,42dvh);overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;flex:none;
+  background:var(--color-kumo-recessed);border:1px solid var(--color-kumo-hairline);border-radius:var(--r-md)}
+.sig{display:grid;grid-template-columns:fit-content(40%) minmax(0,1fr);gap:4px 12px;align-items:baseline;padding:10px 12px}
+.sig+.sig{border-top:1px solid var(--color-kumo-hairline)}
+.sig>span{min-width:0;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere}
+.sig>.sk{font-size:12px;color:var(--text-color-kumo-subtle)}
+.sig>.sm{font:600 12.5px/1.6 var(--mono);color:var(--text-color-kumo-strong)}
+.sig>.sv{font:12.5px/1.6 var(--mono);color:var(--text-color-kumo-strong)}
+.sig>.sv.hint{font-family:var(--sans);color:var(--text-color-kumo-subtle)}
 .dialog .boxb>p{margin:0}
 .boxb>button{align-self:flex-start}
 .boxb>ul{margin:0;padding-left:20px}
@@ -813,10 +840,10 @@ function endSession(msg, used) {
 function signIn(r) { token = r.token; me = {}; AUTH = { step: "start" }; loginError = ""; localStorage.setItem("fucf_token", token); localStorage.setItem("fucf_token_ok", "1"); render(); }
 // has this token ever worked here? (sessions are only ever handed out by the server)
 const tokenWorked = () => token.startsWith("fucf_s_") || localStorage.getItem("fucf_token_ok") === "1";
-function showBox(title, html, okText = "好") {
+function showBox(title, html, okText = "好", cls = "") {
   return new Promise(resolve => {
     const m = document.getElementById("modal");
-    m.innerHTML = `<div class="ov center"><div class="dialog wide" role="dialog" aria-modal="true"><h2>${esc(title)}</h2><div class="boxb">${html}</div>
+    m.innerHTML = `<div class="ov center"><div class="dialog wide box ${cls}" role="dialog" aria-modal="true"><h2>${esc(title)}</h2><div class="boxb">${html}</div>
       <div class="btns"><button type="button" class="pri" data-x="1">${esc(okText)}</button></div></div></div>`;
     m.querySelector(".ov").onclick = e => { if (e.target.dataset.x) { m.innerHTML = ""; resolve(); } };
     m.querySelector('[data-x="1"]').focus();
@@ -1419,9 +1446,45 @@ function show(v) {
   if (typeof v === "object") return esc(Array.isArray(v) ? v.join(", ") : JSON.stringify(v));
   return esc(v);
 }
+// A column with `sort: row => value` makes its header a button that sorts the table (it needs an id):
+// numbers by value, text in natural order (CVE-2026-9999 before CVE-2026-142748); empty values
+// (null, undefined, "") always last. A click goes first way (`desc: true`: largest first), then the
+// other way, then back to the order the rows came in. The order is kept per table id until reload.
+const TSORT = {}, TBL = {};
+const TCOLL = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const SORT_IC = '<svg viewBox="0 0 10 10" aria-hidden="true"><path class="u" d="M2.5 4 5 1.5 7.5 4"/><path class="d" d="M2.5 6 5 8.5 7.5 6"/></svg>';
+function sortedRows(cols, rows, id) {
+  const st = id && TSORT[id], col = st && cols[st.col];
+  if (!col || !col.sort) return rows;
+  const empty = v => v === null || v === undefined || v === "" || (typeof v === "number" && isNaN(v));
+  return rows.map((r, i) => [col.sort(r), i, r]).sort(([a, ia], [b, ib]) => {
+    if (empty(a) || empty(b)) return empty(a) === empty(b) ? ia - ib : empty(a) ? 1 : -1;
+    const c = typeof a === "number" && typeof b === "number" ? a - b : TCOLL.compare(String(a), String(b));
+    return c ? c * st.dir : ia - ib;
+  }).map(x => x[2]);
+}
+function sortTable(id, i) {
+  const t = TBL[id], el = document.getElementById(id);
+  if (!t || !el || !t[0][i] || !t[0][i].sort) return;
+  const first = t[0][i].desc ? -1 : 1, st = TSORT[id];
+  if (!st || st.col !== i) TSORT[id] = { col: i, dir: first };
+  else if (st.dir === first) st.dir = -first;
+  else delete TSORT[id];
+  el.closest(".tw").outerHTML = table(...t);
+  applyFilters();
+  const b = document.querySelector(`[data-sort="${id}"][data-col="${i}"]`);
+  if (b) b.focus();
+}
 function table(cols, rows, actions, empty, id) {
   if (!rows.length) return `<div class="empty">${empty || "暂无数据"}</div>`;
-  return `<div class="tw"><table${id ? ` id="${id}"` : ""}><thead><tr>${cols.map(c => `<th class="${c.cls || ""}">${esc(c.label)}</th>`).join("")}${actions ? '<th class="act"><span class="sr">操作</span></th>' : ""}</tr></thead><tbody>${
+  const sortable = !!id && cols.some(c => c.sort);
+  if (sortable) { TBL[id] = [cols, rows, actions, empty, id]; rows = sortedRows(cols, rows, id); }
+  const head = (c, i) => {
+    if (!sortable || !c.sort) return `<th class="${c.cls || ""}">${esc(c.label)}</th>`;
+    const st = TSORT[id], on = st && st.col === i;
+    return `<th class="${c.cls || ""}"${on ? ` aria-sort="${st.dir > 0 ? "ascending" : "descending"}"` : ""}><button type="button" class="ths" data-sort="${id}" data-col="${i}" title="按这一列排序">${esc(c.label)}${SORT_IC}</button></th>`;
+  };
+  return `<div class="tw"><table${id ? ` id="${id}"` : ""}><thead><tr>${cols.map(head).join("")}${actions ? '<th class="act"><span class="sr">操作</span></th>' : ""}</tr></thead><tbody>${
     rows.map(r => `<tr>${cols.map(c => `<td class="${c.cls || ""}">${c.fmt ? c.fmt(r) : show(r[c.k])}</td>`).join("")}${actions ? `<td class="act">${actions(r)}</td>` : ""}</tr>`).join("")}</tbody></table></div>`;
 }
 const attrs = data => Object.entries(data || {}).map(([k, v]) => `data-${k}="${esc(v)}"`).join(" ");
@@ -4135,6 +4198,12 @@ Object.assign(A, {
 const VUI = { f: "" };
 const VACT = { block: "拦截", log: "仅记录" };
 const VFILTERS = [["", "全部规则"], ["kev", "KEV 在野利用"], ["block", "正在拦截"], ["log", "仅记录"], ["probation", "观察期内"], ["disabled", "已停用"], ["hits", "有命中"]];
+// CVSS base score: 9.0+ critical, 7.0+ high (NVD's bands); "—" when the feeds give none
+const VSEV = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
+const vulnCvss = r => typeof r.cvss === "number"
+  ? `<span class="tag cvss ${r.cvss >= 9 ? "bad" : r.cvss >= 7 ? "warn" : ""}"${r.cvss_vector ? ` title="${esc(r.cvss_vector)}"` : ""}>${r.cvss.toFixed(1)}</span>`
+  : '<span class="hint" title="模板和索引都没有给出 CVSS 分数">—</span>';
+const vulnActRank = r => !r.enabled ? 0 : r.action === "block" ? 3 : r.on_probation ? 2 : 1;
 const vulnShown = r => !VUI.f || (VUI.f === "kev" ? r.kev : VUI.f === "probation" ? r.on_probation : VUI.f === "disabled" ? !r.enabled : VUI.f === "hits" ? r.hits > 0 : r.action === VUI.f);
 const vulnAction = r => !r.enabled ? '<span class="st">已停用</span>'
   : `<span class="tag ${r.action === "block" ? "bad" : ""}">${esc(VACT[r.action] || r.action)}</span>${r.on_probation ? ` <span class="tag warn" title="观察期到 ${esc(when(r.probation_until))}，之后按默认动作“${esc(VACT[r.default_action] || r.default_action)}”">观察期</span>` : ""}${r.override ? ' <span class="tag pri">单独设置</span>' : ""}`;
@@ -4154,12 +4223,13 @@ async function viewVulnPatches() {
     `<select id="vulnFilter" aria-label="筛选规则">${VFILTERS.map(([v, t]) => `<option value="${v}" ${v === VUI.f ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>` +
     (rules.length ? `<input type="search" placeholder="搜索 CVE 或说明" data-filter="vulnRules" value="${esc(F.vulnRules || "")}" aria-label="搜索漏洞虚拟补丁">` : ""),
     table([
-      { label: "CVE", fmt: r => `<b class="mono">${esc(r.cve)}</b>${r.kev ? ` <span class="tag bad" title="${esc(r.kev_date ? "列入 KEV：" + r.kev_date : "KEV")}">KEV</span>` : ""}` },
-      { label: "说明", fmt: r => `<div style="white-space:normal;max-width:36em">${esc(r.description)}</div>` },
-      { label: "严重程度", fmt: r => show(r.severity) },
-      { label: "动作", fmt: vulnAction },
-      { label: "命中", fmt: r => (r.hits ? `<span title="${esc("最近一次 " + when(r.last_hit))}">${num(r.hits)}</span>` : '<span class="hint">0</span>'), cls: "num" },
-      { label: "加入于", fmt: r => when(r.added) },
+      { label: "CVE", sort: r => r.cve, fmt: r => `<b class="mono">${esc(r.cve)}</b>${r.kev ? ` <span class="tag bad" title="${esc(r.kev_date ? "列入 KEV：" + r.kev_date : "KEV")}">KEV</span>` : ""}` },
+      { label: "说明", sort: r => r.description, fmt: r => `<div style="white-space:normal;max-width:36em">${esc(r.description)}</div>` },
+      { label: "严重程度", sort: r => VSEV[r.severity], desc: true, fmt: r => show(r.severity) },
+      { label: "CVSS", sort: r => r.cvss, desc: true, fmt: vulnCvss, cls: "num" },
+      { label: "动作", sort: vulnActRank, desc: true, fmt: vulnAction },
+      { label: "命中", sort: r => r.hits || 0, desc: true, fmt: r => (r.hits ? `<span title="${esc("最近一次 " + when(r.last_hit))}">${num(r.hits)}</span>` : '<span class="hint">0</span>'), cls: "num" },
+      { label: "加入于", sort: r => Date.parse(r.added), desc: true, fmt: r => when(r.added) },
     ], shown, r => lk("vulnRule", "详情", { id: r.id }) + (admin ? lk("vulnOverride", "设置", { id: r.id }) : ""),
     rules.length ? "<b>没有符合筛选的规则</b>" : `<b>还没有规则</b>${cfg.enabled ? "开启后由一个节点获取 KEV 目录和 nuclei 模板，几分钟内会出现在这里。" : "漏洞虚拟补丁已关闭。"}`, "vulnRules"));
   return { title: "漏洞虚拟补丁", sub: "按公开漏洞自动更新的防火墙规则：从正被在野利用的 CVE（CISA KEV）和公开的漏洞利用模板（nuclei-templates）生成请求特征，只拦截看起来像公开利用代码的请求。它不能代替打补丁。命中记在安全事件里，来源 <code>vuln_patch</code>，规则 ID 是 CVE 编号；域名可以在自己的安全设置里关闭。",
@@ -4190,12 +4260,17 @@ Object.assign(A, {
   },
   vulnRule: d => {
     const r = byId("vulnRules", d.id);
-    const sigs = (r.signatures || []).map(s => `<li><span class="mono">${esc(s.method)} ${esc(s.path || "（任意路径）")}</span>${(s.fragments || []).map(f => `<br><span class="hint">${esc(f.part)} 含</span> <code>${esc(f.value)}</code>`).join("")}</li>`).join("");
+    // one grid per request: the label column on the left, long paths and values wrap in the right one
+    const sigs = (r.signatures || []).map(s => `<div class="sig"><span class="sm">${esc(s.method)}</span>${s.path && s.path !== "*" ? `<span class="sv">${esc(s.path)}</span>` : '<span class="sv hint">（任意路径）</span>'}${
+      (s.fragments || []).map(f => `<span class="sk">${esc(f.part)} 含</span><span class="sv">${esc(f.value)}</span>`).join("")}</div>`).join("");
+    const cvss = typeof r.cvss === "number" ? `${vulnCvss(r)}${r.cvss_vector ? ` <span class="mono">${esc(r.cvss_vector)}</span>` : ""}` : '<span class="hint">没有分数（模板和索引都没有给出）</span>';
     showBox(r.cve || d.id, `<p>${esc(r.description)}</p><dl class="kv">
-      <dt>规则 ID</dt><dd class="mono">${esc(r.id)}</dd><dt>KEV</dt><dd>${r.kev ? "是" + (r.kev_date ? "，" + esc(r.kev_date) + " 列入" : "") : "否"}</dd>
+      <dt>规则 ID</dt><dd class="mono">${esc(r.id)}</dd><dt>严重程度</dt><dd>${show(r.severity)}</dd><dt>CVSS</dt><dd>${cvss}</dd>
+      <dt>KEV</dt><dd>${r.kev ? "是" + (r.kev_date ? "，" + esc(r.kev_date) + " 列入" : "") : "否"}</dd>
       <dt>模板</dt><dd class="mono">${esc(r.template)}</dd><dt>来源</dt><dd class="mono" style="word-break:break-all">${esc(r.source)}</dd>
       <dt>可信度</dt><dd>${esc(r.confidence)}</dd><dt>加入于</dt><dd>${when(r.added)}</dd><dt>观察期到</dt><dd>${when(r.probation_until)}</dd></dl>
-      <p class="hint">匹配下面任一种请求（路径不分大小写，查询串、请求体和请求头先解码再比较）：</p><ul>${sigs}</ul>`);
+      <p class="hint">匹配下面任一种请求（路径不分大小写，查询串、请求体和请求头先解码再比较）：</p>
+      <div class="sigbox" tabindex="0" role="region" aria-label="匹配的请求">${sigs || '<div class="sig"><span class="sv hint">没有请求特征</span></div>'}</div>`, "好", "xwide");
   },
 });
 
@@ -4588,6 +4663,8 @@ Object.assign(A, {
 document.addEventListener("click", e => {
   const copy = e.target.closest("[data-copy]");
   if (copy) { navigator.clipboard.writeText(copy.dataset.copy).then(() => toast("已复制"), () => toast("复制失败", true)); return; }
+  const sorter = e.target.closest("[data-sort]");
+  if (sorter) { sortTable(sorter.dataset.sort, Number(sorter.dataset.col)); return; }
   const el = e.target.closest("[data-act]");
   if (!el) return;
   e.preventDefault();
@@ -6991,6 +7068,11 @@ const I18N_EN = {
   "拦截（立即生效）": "Block (takes effect at once)",
   "（任意路径）": "(any path)",
   "{} 含": "{} contains",
+  "按这一列排序": "Sort by this column",
+  "模板和索引都没有给出 CVSS 分数": "Neither the template nor the index gives a CVSS score",
+  "没有分数（模板和索引都没有给出）": "No score (neither the template nor the index gives one)",
+  "匹配的请求": "Matching requests",
+  "没有请求特征": "No request signatures",
   "列入": "Listed in",
   "规则 ID": "Rule ID",
   "可信度": "Confidence",
