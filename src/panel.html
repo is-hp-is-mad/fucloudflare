@@ -172,6 +172,11 @@ header.top{position:sticky;top:0;z-index:15;height:var(--header-height);min-heig
 .zsel svg{flex:none}
 .zsel select{flex:1 1 auto;width:auto;min-width:0;max-width:260px;text-overflow:ellipsis;height:32px;padding:0 10px;border:1px solid var(--color-kumo-line);border-radius:var(--r-md);background:var(--color-kumo-control);color:var(--text-color-kumo-strong);font-size:13px;font-weight:500}
 .top .sp{flex:1}
+.pager{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px;padding:10px 14px;border-top:1px solid var(--color-kumo-hairline)}
+.pager .hint{margin-right:auto}
+.anf{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.anf input,.anf select{width:auto;min-width:8em;max-width:16em}
+.anbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .top .meta{display:flex;align-items:center;gap:6px;white-space:nowrap;flex:none}
 .who{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:var(--r-md);color:var(--text-color-kumo-default);font-size:13px;font-weight:500}
 .who span{max-width:200px;overflow:hidden;text-overflow:ellipsis}
@@ -1479,23 +1484,54 @@ function sortTable(id, i) {
   if (!st || st.col !== i) TSORT[id] = { col: i, dir: first };
   else if (st.dir === first) st.dir = -first;
   else delete TSORT[id];
-  el.closest(".tw").outerHTML = table(...t);
+  redrawTable(id);
   applyFilters();
   const b = document.querySelector(`[data-sort="${id}"][data-col="${i}"]`);
   if (b) b.focus();
 }
+// A table with an id and more than PAGE_ROWS rows shows them a page at a time; its search box
+// (data-filter, same id) looks through all of its rows, not only the page shown.
+const TPAGE = {}, PAGE_ROWS = 50;
+const rowText = h => h.replace(/<[^>]*>/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&").toLowerCase();
+// "第 2 / 9 页" with buttons to the first, previous, next and last pages; `at(p)` gives a button's attributes for page p
+function pagerBar(at, page, pages, total) {
+  if (pages <= 1) return "";
+  const b = (p, text, off) => `<button type="button" class="sm" ${at(p)}${off ? " disabled" : ""}>${text}</button>`;
+  return `<div class="pager"><span class="hint">第 ${page} / ${pages} 页，共 ${num(total)} 条</span>${b(1, "首页", page <= 1)}${b(page - 1, "上一页", page <= 1)}${b(page + 1, "下一页", page >= pages)}${b(pages, "末页", page >= pages)}</div>`;
+}
 function table(cols, rows, actions, empty, id) {
   if (!rows.length) return `<div class="empty">${empty || "暂无数据"}</div>`;
   const sortable = !!id && cols.some(c => c.sort);
-  if (sortable) { TBL[id] = [cols, rows, actions, empty, id]; rows = sortedRows(cols, rows, id); }
+  if (id) TBL[id] = [cols, rows, actions, empty, id];
+  if (sortable) rows = sortedRows(cols, rows, id);
   const head = (c, i) => {
     if (!sortable || !c.sort) return `<th class="${c.cls || ""}">${esc(c.label)}</th>`;
     const st = TSORT[id], on = st && st.col === i;
     return `<th class="${c.cls || ""}"${on ? ` aria-sort="${st.dir > 0 ? "ascending" : "descending"}"` : ""}><button type="button" class="ths" data-sort="${id}" data-col="${i}" title="按这一列排序">${esc(c.label)}${SORT_IC}</button></th>`;
   };
-  return `<div class="tw"><table${id ? ` id="${id}"` : ""}><thead><tr>${cols.map(head).join("")}${actions ? '<th class="act"><span class="sr">操作</span></th>' : ""}</tr></thead><tbody>${
-    rows.map(r => `<tr>${cols.map(c => `<td class="${c.cls || ""}">${c.fmt ? c.fmt(r) : show(r[c.k])}</td>`).join("")}${actions ? `<td class="act">${actions(r)}</td>` : ""}</tr>`).join("")}</tbody></table></div>`;
+  let trs = rows.map(r => `<tr>${cols.map(c => `<td class="${c.cls || ""}">${c.fmt ? c.fmt(r) : show(r[c.k])}</td>`).join("")}${actions ? `<td class="act">${actions(r)}</td>` : ""}</tr>`);
+  const paged = !!id && rows.length > PAGE_ROWS;
+  let bar = "";
+  if (paged) {
+    const q = (F[id] || "").trim().toLowerCase();
+    if (q) trs = trs.filter(h => rowText(h).includes(q));
+    const pages = Math.max(1, Math.ceil(trs.length / PAGE_ROWS)), page = Math.min(Math.max(1, TPAGE[id] || 1), pages);
+    TPAGE[id] = page;
+    bar = pagerBar(p => `data-tpage="${id}" data-p="${p}"`, page, pages, trs.length);
+    trs = trs.slice((page - 1) * PAGE_ROWS, page * PAGE_ROWS);
+    if (!trs.length) trs = [`<tr><td colspan="${cols.length + (actions ? 1 : 0)}" class="hint">没有匹配的行</td></tr>`];
+  }
+  const tw = `<div class="tw"><table${id ? ` id="${id}"` : ""}${paged ? ' data-paged="1"' : ""}><thead><tr>${cols.map(head).join("")}${actions ? '<th class="act"><span class="sr">操作</span></th>' : ""}</tr></thead><tbody>${trs.join("")}</tbody></table></div>`;
+  return paged ? `<div class="tblk">${tw}${bar}</div>` : tw;
 }
+// draw a table again (another page, another search, another order), as it was given
+function redrawTable(id) {
+  const t = TBL[id], el = document.getElementById(id);
+  if (!t || !el) return;
+  (el.closest(".tblk") || el.closest(".tw")).outerHTML = table(...t);
+}
+// a search box for the table `id` (data-filter), once it has more than a few rows
+const findBox = (id, n, ph) => n > 6 ? `<input type="search" placeholder="${esc(ph || "搜索")}" data-filter="${id}" value="${esc(F[id] || "")}" aria-label="${esc(ph || "搜索")}">` : "";
 const attrs = data => Object.entries(data || {}).map(([k, v]) => `data-${k}="${esc(v)}"`).join(" ");
 const btn = (act, text, data, cls, extra = "") => `<button type="button" class="${cls || ""}" data-act="${act}" ${attrs(data)} ${extra}>${text}</button>`;
 const lk = (act, text, data, cls) => btn(act, text, data, "lk " + (cls || ""));
@@ -1603,7 +1639,7 @@ const RULES = {
 };
 const TONE = { block: "bad", js_challenge: "warn", managed_challenge: "warn", skip: "ok" };
 const ACT = { block: "拦截", js_challenge: "JS 质询", managed_challenge: "人机验证", log: "仅记录", skip: "放行", challenge: "质询", allow: "放行" };
-const SRC = { firewall: "防火墙", waf: "托管 WAF", rate_limit: "限速", ratelimit: "限速", api_shield: "API Shield", vuln_patch: "漏洞虚拟补丁", security_level: "安全级别", bot_fight: "自动质询可疑请求", ai_bots: "AI 爬虫" };
+const SRC = { firewall: "防火墙", waf: "托管 WAF", managed: "托管 WAF", origin: "回源错误", rate_limit: "限速", ratelimit: "限速", api_shield: "API Shield", vuln_patch: "漏洞虚拟补丁", security_level: "安全级别", bot_fight: "自动质询可疑请求", ai_bots: "AI 爬虫" };
 function colFmt(k, f) {
   if (k === "expression") return r => (r.expression ? `<code class="expr">${esc(r.expression)}</code>` : '<span class="hint">全部请求</span>');
   if (k === "enabled") return r => (r.enabled ? '<span class="st ok">启用</span>' : '<span class="st">停用</span>');
@@ -1656,8 +1692,9 @@ async function ruleSection(zid, key) {
     const fmt = colFmt(k, f), marked = k === "expression" && R.mark && fmt ? r => fmt(r) + (R.mark(r) ? ' <span class="tag warn">影响所有站点</span>' : "") : fmt;
     return { k, label: (f ? f.label : k === "modified_on" ? "更新时间" : k).replace(/（.*/, ""), fmt: marked, cls: f && f.type === "number" ? "num" : "" };
   });
-  return card(`${esc(R.title)} <span class="cnt">${rows.length}</span>`, btn("ruleEdit", "添加", { key }, "pri sm"),
-    table(cols, rows, r => rowActs("ruleEdit", "ruleDel", { key, id: r.id }), R.empty));
+  const tid = "rules_" + key;
+  return card(`${esc(R.title)} <span class="cnt">${rows.length}</span>`, findBox(tid, rows.length, "搜索规则") + btn("ruleEdit", "添加", { key }, "pri sm"),
+    table(cols, rows, r => rowActs("ruleEdit", "ruleDel", { key, id: r.id }), R.empty, tid));
 }
 
 // Cloudflare's Rulesets API over the same rules: each phase as Cloudflare JSON, to read, paste or copy into Terraform.
@@ -1888,14 +1925,14 @@ async function viewOverview() {
     { label: "运行", fmt: n => { const s = n.status || {}; return s.uptime_seconds !== undefined ? dur(s.uptime_seconds) : "—"; }, cls: "num nw" },
   ], nodes, null, "<b>还没有节点</b>"));
 
-  const zoneTable = card(`域名 24h 访问与缓存排行 <span class="cnt">${zones.length}</span>`, '<a href="#/zones">全部域名</a>', table([
+  const zoneTable = card(`域名 24h 访问与缓存排行 <span class="cnt">${zones.length}</span>`, findBox("zoneRank", zones.length, "搜索域名") + '<a href="#/zones">全部域名</a>', table([
     { label: "域名", fmt: ({ z }) => `<a href="#/zone/${esc(z.id)}/overview"><b>${esc(z.name)}</b></a>` },
     { label: "状态", fmt: ({ z }) => stateTag(z) },
     { label: "24h 请求", fmt: ({ a }) => num(a.requests || 0), cls: "num" },
     { label: "24h 流量", fmt: ({ a }) => bytes(a.bytes || 0), cls: "num" },
     { label: "缓存命中率", fmt: ({ a }) => (a.requests ? `${(a.cached / a.requests * 100).toFixed(1)}%` : "—"), cls: "num" },
     { label: "拦截", fmt: ({ a }) => num(a.threats || 0), cls: "num" },
-  ], zRows, ({ z }) => `<a href="#/zone/${esc(z.id)}/analytics">详情</a>`, "<b>还没有域名</b>"));
+  ], zRows, ({ z }) => `<a href="#/zone/${esc(z.id)}/analytics">详情</a>`, "<b>还没有域名</b>", "zoneRank"));
 
   return { title: "总览面板", sub: "全机群运行状况、24 小时访问量、流量配额、缓存命中率与大陆被墙监测一览。", acts: btn("retry", "刷新数据", {}, ""), body: hero + tiles + bars + nodeTable + zoneTable };
 }
@@ -1944,6 +1981,138 @@ function ddnsScript(origin, zoneId, r, trace) {
   return lines.join("\n") + "\n";
 }
 // </ddns>
+
+// <analytics>
+// The analytics page's filters, lists and leaderboards. Traffic (GET /zones/{id}/analytics?since=&node=) takes the time
+// range and the node; the security events (GET /zones/{id}/security/events/search) take every filter, a page at a time;
+// the leaderboards of what the automatic firewall banned for attacking (GET /zones/{id}/security/bans?board=ips|asns|countries)
+// take the time range, the country and the ASN. Each list has its own search box; the server searches all of a list,
+// not only the page shown. AN keeps the choices while the panel is open.
+const AN_DEFAULT = { since: "24h", node: "", source: "", action: "", country: "", asn: "", host: "", ip: "", q: "", evPage: 1, oeQ: "", oePage: 1, board: "ips", all: false, banQ: "", banPage: 1 };
+let AN = { ...AN_DEFAULT, zone: "" };
+const AN_T = {};
+const AN_RANGES = [["1h", "最近 1 小时"], ["6h", "最近 6 小时"], ["24h", "最近 24 小时"], ["7d", "最近 7 天"], ["30d", "最近 30 天"]];
+const anQS = o => new URLSearchParams(Object.entries(o).filter(([, v]) => v !== "" && v !== null && v !== undefined && v !== false).map(([k, v]) => [k, String(v)])).toString();
+const anPager = (key, box, r) => pagerBar(p => `data-anpage="${key}" data-box="${box}" data-p="${p}"`, r.page, r.pages, r.total);
+const ccName = c => {
+  if (!c || c === "XX") return "未知";
+  try { return new Intl.DisplayNames([LANG === "en" ? "en" : "zh-CN"], { type: "region" }).of(c) || c; } catch { return c; }
+};
+const ccCell = c => (c && c !== "XX" ? `${lk("anPick", esc(ccName(c)), { k: "country", v: c })} <span class="hint mono">${esc(c)}</span>` : '<span class="hint">未知</span>');
+const asnCell = (asn, org) => (Number(asn) > 0 ? `${lk("anPick", "AS" + esc(asn), { k: "asn", v: asn })}${org ? `<span class="sub">${esc(org)}</span>` : ""}` : '<span class="hint">—</span>');
+const anCut = (s, n) => (s.length > n ? s.slice(0, n) + "…" : s);
+const AN_BOX = {
+  // the security events the filters pick
+  async anEv(z) {
+    const r = await api("GET", `/zones/${z.id}/security/events/search?${anQS({ since: AN.since, node: AN.node, source: AN.source, action: AN.action, country: AN.country,
+      asn: AN.asn, host: AN.host, ip: AN.ip, q: AN.q, page: AN.evPage, per_page: 25 })}`).catch(e => ({ error: e.message }));
+    if (!isObj(r) || typeof r.error === "string") return `<div class="empty"><b>读不到安全事件</b>${esc(r && r.error)}</div>`;
+    AN.facets = r.facets;
+    AN.oldest = r.oldest;
+    return `<p class="hint" style="padding:10px 14px 0">符合条件的 ${num(r.total)} 条${r.oldest ? `，最早保存到 ${when(r.oldest)}` : ""}</p>` + table([
+      { label: "时间", cls: "nw", fmt: e => when(e.occurred_at) }, { label: "来源", cls: "nw", fmt: e => esc(SRC[e.source] || e.source) },
+      { label: "动作", cls: "nw", fmt: e => `<span class="tag ${TONE[e.action] || ""}">${esc(ACT[e.action] || e.action)}</span>` }, { k: "description", label: "规则", cls: "txt" },
+      { label: "客户端", cls: "nw", fmt: e => `${lk("anPick", `<span class="mono">${esc(e.client_ip)}</span>`, { k: "ip", v: e.client_ip })}<span class="sub">${e.country ? esc(ccName(e.country)) : ""}${Number(e.asn) > 0 ? " · AS" + esc(e.asn) : ""}</span>` },
+      { label: "节点", cls: "nw", fmt: e => esc(e.node || "—") },
+      { label: "请求", cls: "req", fmt: e => `<span class="mono">${esc(anCut(e.method + " " + e.host + e.uri, 160))}</span>` }], r.items, null,
+      "<b>没有符合条件的安全事件</b>被防火墙、限速或托管规则处理的请求会出现在这里；可以放宽筛选条件或换个时间范围。") + anPager("evPage", "anEv", r);
+  },
+  // what the automatic firewall banned: the addresses, their networks, their countries
+  async anBan(z) {
+    const board = AN.board, countries = board === "countries";
+    const r = await api("GET", `/zones/${z.id}/security/bans?${anQS({ board, all: AN.all ? 1 : "", since: AN.since, country: AN.country, asn: AN.asn,
+      q: countries ? "" : AN.banQ, page: countries ? 1 : AN.banPage, per_page: countries ? 500 : 25 })}`).catch(e => ({ error: e.message }));
+    const tabs = `<div class="anbar" style="padding:10px 14px 0">${[["ips", "IP"], ["asns", "ASN"], ["countries", "国家/地区"]].map(([b, t]) => btn("anBoard", t, { board: b }, "tab sm" + (board === b ? " on" : ""), `aria-pressed="${board === b}"`)).join("")}
+      <label class="hint" style="margin-left:auto"><input type="checkbox" data-anall ${AN.all ? "checked" : ""}> 也列出攻击过但没被封的地址</label></div>`;
+    if (!isObj(r) || typeof r.error === "string") return tabs + `<div class="empty"><b>读不到封禁排行</b>${esc(r && r.error)}</div>`;
+    const off = r.auto_firewall ? "" : `<div class="note warn" style="margin:10px 14px 0">这个域名没有开启自动防火墙，不会自动封禁地址。可以在 <a href="${zh("security")}">安全</a> 里开启。</div>`;
+    const info = `<p class="hint" style="padding:10px 14px 0">现在封禁着 ${num(r.banned_now)} 个地址${r.challenged_networks_now ? `，${num(r.challenged_networks_now)} 个网络整个要过人机验证` : ""}。“攻击”是时间范围内计入封禁的拦截（托管规则有把握的拦截、限速、防火墙拦截），“封禁后拦下”是封禁规则拦下的请求。安全事件只保留最近 5000 条（所有域名合计）${r.oldest ? `，最早到 ${when(r.oldest)}` : ""}。IPv6 按 /64 封禁。</p>`;
+    let items = Array.isArray(r.items) ? r.items : [], page = r;
+    if (countries) {
+      const q = AN.banQ.trim().toLowerCase();
+      if (q) items = items.filter(c => (ccName(c.country) + " " + c.country).toLowerCase().includes(q));
+      const pages = Math.max(1, Math.ceil(items.length / 25)), p = Math.min(Math.max(1, AN.banPage), pages);
+      page = { page: p, pages, total: items.length };
+      items = items.slice((p - 1) * 25, p * 25).map((c, i) => ({ ...c, rank: (p - 1) * 25 + i + 1 }));
+    } else items = items.map((c, i) => ({ ...c, rank: (r.page - 1) * r.per_page + i + 1 }));
+    const rank = { label: "#", cls: "num nw", fmt: x => esc(x.rank) };
+    const counts = [{ label: "攻击", cls: "num", fmt: x => num(x.attacks) }, { label: "封禁后拦下", cls: "num", fmt: x => num(x.blocked) }, { label: "合计", cls: "num", fmt: x => `<b>${num(x.total)}</b>` }];
+    const empty = AN.banQ ? "<b>没有匹配的条目</b>换个关键词试试。" : "<b>时间范围内没有因攻击被封禁的地址</b>自动防火墙封禁的地址会出现在这里。";
+    const cols = board === "ips" ? [rank,
+      { label: "IP", cls: "nw", fmt: c => lk("anPick", `<span class="mono">${esc(c.ip)}</span>`, { k: "ip", v: c.ip.replace(/::\/64$/, ":").replace(/\/\d+$/, "") }) },
+      { label: "国家/地区", cls: "nw", fmt: c => ccCell(c.country) }, { label: "ASN", fmt: c => asnCell(c.asn, c.as_org) }, ...counts,
+      { label: "最近一次", cls: "nw", fmt: c => (c.last_at ? when(c.last_at) : '<span class="hint">—</span>') },
+      { label: "封禁", cls: "nw", fmt: c => (c.banned_until ? `<span class="st bad">封禁中</span><span class="sub">封禁到 ${when(c.banned_until)}</span>` : '<span class="st">已解封</span>') }]
+      : board === "asns" ? [rank, { label: "ASN", fmt: n => asnCell(n.asn, n.as_org) }, { label: "被封的 IP", cls: "num", fmt: n => num(n.ips) }, ...counts,
+        { label: "整个网络", cls: "nw", fmt: n => (n.challenged_until ? `<span class="st warn">人机验证中</span><span class="sub">验证到 ${when(n.challenged_until)}</span>` : '<span class="hint">—</span>') }]
+      : [rank, { label: "国家/地区", fmt: c => ccCell(c.country) }, { label: "被封的 IP", cls: "num", fmt: c => num(c.ips) }, ...counts];
+    return tabs + off + info + table(cols, items, null, empty) + anPager("banPage", "anBan", page);
+  },
+  // the origin errors, which travel with the security events
+  async anOe(z) {
+    const r = await api("GET", `/zones/${z.id}/security/events/search?${anQS({ source: "origin", since: AN.since, node: AN.node, host: AN.host, q: AN.oeQ, page: AN.oePage, per_page: 25 })}`).catch(e => ({ error: e.message }));
+    if (!isObj(r) || typeof r.error === "string") return `<div class="empty"><b>读不到回源错误</b>${esc(r && r.error)}</div>`;
+    return `<p class="hint" style="padding:10px 14px 0">符合条件的 ${num(r.total)} 条</p>` + table([{ label: "时间", cls: "nw", fmt: e => when(e.occurred_at) }, { label: "节点", cls: "nw", fmt: e => esc(e.node || "本节点") },
+      { label: "状态码", cls: "nw", fmt: e => `<span class="tag bad">${esc(e.rule_id)}</span>` }, { label: "原因与修复", cls: "txt", fmt: e => `<div style="white-space:normal;max-width:46em">${esc(e.description)}</div>` },
+      { label: "请求", cls: "req", fmt: e => `<span class="mono">${esc(anCut(e.method + " " + e.host + e.uri, 160))}</span>` }, { label: "Ray ID", cls: "nw", fmt: e => `<span class="mono">${esc(e.ray_id)}</span>` }], r.items, null,
+      "<b>没有回源错误</b>边缘连不上源站或源站配置有误时会记在这里（同一主机同一状态码每分钟最多一条），访客只看到错误类别；完整细节按 Ray ID 在节点日志（journalctl -u fucf）里查。") + anPager("oePage", "anOe", r);
+  },
+};
+async function anRefresh(box) {
+  const el = document.getElementById(box);
+  if (!el || !C.zone) return;
+  el.innerHTML = await AN_BOX[box](C.zone);
+}
+// a search box of one list: `key` is its words in AN, `page` its page, `box` what it redraws
+const anFind = (key, page, box, ph) => `<input type="search" placeholder="${esc(ph)}" data-anq="${key}" data-pk="${page}" data-box="${box}" value="${esc(AN[key] || "")}" aria-label="${esc(ph)}">`;
+// one breakdown of the traffic (countries, hosts, paths, status codes), searched and paged in the page
+function anTop(id, title, list, total, name) {
+  const rows = (Array.isArray(list) ? list.filter(isObj) : []).map(x => ({ ...x, label: x.name === "(other)" ? "其他" : x.name }));
+  return card(`${title} <span class="cnt">${rows.length}</span>`, findBox(id, rows.length, "搜索"), table([
+    { label: title, fmt: x => name ? name(x) : `<span class="mono">${esc(x.label)}</span>` },
+    { label: "请求", cls: "num", fmt: x => num(x.count) },
+    { label: "占比", cls: "num", fmt: x => (total ? (x.count / total * 100).toFixed(1) + "%" : "—") }], rows, null, "<b>还没有数据</b>", id));
+}
+function anFilters(nodes) {
+  const f = AN.facets || {}, opt = (list, cur, label) => {
+    const names = (Array.isArray(list) ? list : []).map(x => x.name);
+    if (cur && !names.includes(cur)) names.unshift(cur);
+    return names.map(n => `<option value="${esc(n)}" ${n === cur ? "selected" : ""}>${esc(label ? label(n) : n)}</option>`).join("");
+  };
+  const counted = (list, label) => n => { const x = (list || []).find(x => x.name === n); return (label ? label(n) : n) + (x ? `（${num(x.count)}）` : ""); };
+  const hosts = (f.hosts || []).map(h => `<option value="${esc(h.name)}">`).join("");
+  return `<div class="cb anf">
+    <select id="anSince" aria-label="时间范围">${AN_RANGES.map(([v, t]) => `<option value="${v}" ${v === AN.since ? "selected" : ""}>${t}</option>`).join("")}</select>
+    <select id="anNode" aria-label="节点"><option value="">全部节点</option>${nodes.map(n => `<option value="${esc(n)}" ${n === AN.node ? "selected" : ""}>${esc(n)}</option>`).join("")}</select>
+    <select id="anSource" aria-label="事件来源"><option value="">全部来源</option>${opt(f.sources, AN.source, counted(f.sources, n => SRC[n] || n))}</select>
+    <select id="anAction" aria-label="处理动作"><option value="">全部动作</option>${opt(f.actions, AN.action, counted(f.actions, n => ACT[n] || n))}</select>
+    <select id="anCountry" aria-label="国家或地区"><option value="">全部国家/地区</option>${opt(f.countries, AN.country, counted(f.countries, n => `${ccName(n)} ${n}`))}</select>
+    <input id="anAsn" placeholder="ASN，如 13335" value="${esc(AN.asn)}" aria-label="按 ASN 筛选" style="width:10em">
+    <input id="anHost" list="anHosts" placeholder="主机名" value="${esc(AN.host)}" aria-label="按主机名筛选" style="width:13em"><datalist id="anHosts">${hosts}</datalist>
+    <input id="anIp" placeholder="IP 或开头，如 203.0.113." value="${esc(AN.ip)}" aria-label="按 IP 筛选" style="width:14em">
+    ${btn("anApply", "筛选", {}, "pri sm")}${btn("anReset", "清除筛选", {}, "sm")}</div>
+    <p class="hint" style="padding:0 14px 12px">时间范围和节点也用于上面的流量统计；国家/地区和 ASN 也用于封禁排行；其余条件只用于安全事件。流量的国家、主机名、路径分布只保留最近 7 天。</p>`;
+}
+async function anView(z) {
+  if (AN.zone !== z.id) AN = { ...AN_DEFAULT, zone: z.id };
+  const [a, ev, ban, oe] = await Promise.all([api("GET", `/zones/${z.id}/analytics?${anQS({ since: AN.since, node: AN.node })}`), AN_BOX.anEv(z), AN_BOX.anBan(z), AN_BOX.anOe(z)]);
+  const nodes = Object.keys(isObj(a.by_node) ? a.by_node : {}).sort();
+  if (AN.node && !nodes.includes(AN.node)) nodes.unshift(AN.node);
+  const range = (AN_RANGES.find(r => r[0] === AN.since) || AN_RANGES[2])[1], top = isObj(a.top) ? a.top : {};
+  return { sub: `${range}，${AN.node ? `节点 ${esc(AN.node)}` : "所有节点合计"}。`, body:
+    card("筛选", "", anFilters(nodes)) +
+    `<div class="tiles">${tile("请求数", num(a.requests), "边缘收到的全部请求", "", "chart")}${tile("流量", bytes(a.bytes), "发给访客的响应体", "", "data")}${tile("缓存命中", num(a.cached), a.requests ? (a.cached / a.requests * 100).toFixed(1) + "% 的请求" : "还没有请求", "", "bolt")}${tile("已拦截", num(a.threats), "防火墙、限速与 WAF", "", "shield")}</div>
+      <div class="grid2">${card("状态码分布", "", `<div class="cb">${segBar([{ label: "2xx 成功", value: a.status_2xx, c: "--s1" }, { label: "3xx 跳转", value: a.status_3xx, c: "--s2" }, { label: "4xx 客户端错误", value: a.status_4xx, c: "--s3" }, { label: "5xx 服务端错误", value: a.status_5xx, c: "--s4" }], "状态码分布")}</div>`)}
+      ${card("协议分布", "", `<div class="cb">${segBar([{ label: "HTTP/1.1", value: a.http1, c: "--s1" }, { label: "HTTP/2", value: a.http2, c: "--s2" }, { label: "HTTP/3", value: a.http3, c: "--s3" }], "协议分布")}</div>`)}</div>
+      <div class="grid2">${anTop("anTopCountries", "国家/地区", top.countries, a.requests, x => (x.label === "其他" ? "其他" : `${esc(ccName(x.name))} <span class="hint mono">${esc(x.name)}</span>`))}
+      ${anTop("anTopHosts", "主机名", top.hosts, a.requests)}</div>
+      <div class="grid2">${anTop("anTopPaths", "路径", top.paths, a.requests)}
+      ${anTop("anTopStatuses", "状态码", top.statuses, a.requests)}</div>` + await webAnalyticsCard(z) +
+    card("因攻击被封禁的排行", anFind("banQ", "banPage", "anBan", "搜索 IP、ASN、网络名或国家"), `<div id="anBan">${ban}</div>`) +
+    card("安全事件", anFind("q", "evPage", "anEv", "搜索规则、路径、IP、UA、Ray ID"), `<div id="anEv">${ev}</div>`) +
+    card("回源错误", anFind("oeQ", "oePage", "anOe", "搜索原因、路径或 Ray ID"), `<div id="anOe">${oe}</div>`) };
+}
+// </analytics>
 
 const ZNAV = [["overview", "概览", "grid"], ["dns", "DNS 记录", "list"], ["ssl", "SSL/TLS", "lock"], ["security", "安全", "shield"], ["rules", "规则", "sliders"],
   ["network", "网络与协议", "network"], ["caching", "缓存", "bolt"], ["workers", "Workers 路由", "code"], ["email", "电子邮件", "mail"], ["analytics", "分析与事件", "chart"], ["logs", "实时日志", "data"], ["manage", "域名管理", "gear"]];
@@ -2102,23 +2271,7 @@ const ZONE = {
         setRow("DKIM 签名", dkim, btn("dkimEdit", e.has_dkim_private_key ? "更换" : "设置", {}, "sm") + (e.has_dkim_private_key ? btn("dkimDel", "移除", {}, "danger sm") : "")) + dkimRecord + dns) +
       await ruleSection(z.id, "email") + destCard(dests) };
   },
-  async analytics(z) {
-    const [a, all] = await Promise.all([api("GET", `/zones/${z.id}/analytics`), api("GET", `/zones/${z.id}/security/events?limit=200`)]);
-    // origin errors travel with the security events but are not security events
-    const ev = all.filter(e => e.source !== "origin").slice(0, 100), oe = all.filter(e => e.source === "origin");
-    return { sub: "最近 24 小时，所有节点合计。", body:
-      `<div class="tiles">${tile("请求数", num(a.requests), "边缘收到的全部请求", "", "chart")}${tile("流量", bytes(a.bytes), "发给访客的响应体", "", "data")}${tile("缓存命中", num(a.cached), a.requests ? (a.cached / a.requests * 100).toFixed(1) + "% 的请求" : "还没有请求", "", "bolt")}${tile("已拦截", num(a.threats), "防火墙、限速与 WAF", "", "shield")}</div>
-      <div class="grid2">${card("状态码分布", "", `<div class="cb">${segBar([{ label: "2xx 成功", value: a.status_2xx, c: "--s1" }, { label: "3xx 跳转", value: a.status_3xx, c: "--s2" }, { label: "4xx 客户端错误", value: a.status_4xx, c: "--s3" }, { label: "5xx 服务端错误", value: a.status_5xx, c: "--s4" }], "状态码分布")}</div>`)}
-      ${card("协议分布", "", `<div class="cb">${segBar([{ label: "HTTP/1.1", value: a.http1, c: "--s1" }, { label: "HTTP/2", value: a.http2, c: "--s2" }, { label: "HTTP/3", value: a.http3, c: "--s3" }], "协议分布")}</div>`)}</div>` + await webAnalyticsCard(z) +
-      card(`最近的安全事件 <span class="cnt">${ev.length}</span>`, "", table([{ label: "时间", cls: "nw", fmt: e => when(e.occurred_at) }, { label: "来源", cls: "nw", fmt: e => esc(SRC[e.source] || e.source) },
-        { label: "动作", cls: "nw", fmt: e => `<span class="tag ${TONE[e.action] || ""}">${esc(ACT[e.action] || e.action)}</span>` }, { k: "description", label: "规则", cls: "txt" },
-        { label: "客户端", cls: "nw", fmt: e => `<span class="mono">${esc(e.client_ip)}</span>` }, { label: "请求", cls: "req", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.uri)}</span>` }], ev, null,
-        "<b>没有安全事件</b>被防火墙、限速或托管规则处理的请求会出现在这里。")) +
-      card(`最近的回源错误 <span class="cnt">${oe.length}</span>`, "", table([{ label: "时间", cls: "nw", fmt: e => when(e.occurred_at) }, { label: "节点", cls: "nw", fmt: e => esc(e.node || "本节点") },
-        { label: "状态码", cls: "nw", fmt: e => `<span class="tag bad">${esc(e.rule_id)}</span>` }, { label: "原因与修复", cls: "txt", fmt: e => `<div style="white-space:normal;max-width:46em">${esc(e.description)}</div>` },
-        { label: "请求", cls: "req", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.uri)}</span>` }, { label: "Ray ID", cls: "nw", fmt: e => `<span class="mono">${esc(e.ray_id)}</span>` }], oe, null,
-        "<b>没有回源错误</b>边缘连不上源站或源站配置有误时会记在这里（同一主机同一状态码每分钟最多一条），访客只看到错误类别；完整细节按 Ray ID 在节点日志（journalctl -u fucf）里查。")) };
-  },
+  analytics: z => anView(z),
   async logs(z) {
     const jobs = C.logJobs = await api("GET", `/zones/${z.id}/logpush/jobs?per_page=1000`);
     if (LIVE.zone !== z.id) Object.assign(LIVE, { zone: z.id, cursor: null, rows: [], status: "", path: "", err: "", gap: false, paused: false });
@@ -2547,13 +2700,13 @@ async function viewWorkers() {
       C.kvKeys = keys;
       const curNs = C.kvNamespaces.find(n => n.id === WUI.kvNs);
       browserHtml = card(`KV 键值浏览器 · ${esc(curNs ? curNs.title : WUI.kvNs)} <span class="cnt">${keys.length}</span>`,
-        `<input type="search" placeholder="前缀过滤" id="kvPrefixInput" value="${esc(prefix)}" aria-label="前缀过滤">` + btn("kvPut", "写入 Key", { ns: WUI.kvNs }, "pri sm"),
+        `<input type="search" placeholder="前缀过滤" id="kvPrefixInput" value="${esc(prefix)}" aria-label="前缀过滤">` + findBox("kvKeys", keys.length, "搜索 Key") + btn("kvPut", "写入 Key", { ns: WUI.kvNs }, "pri sm"),
         table([
           { label: "Key", fmt: k => `<b class="mono">${esc(k.name)}</b>` },
           { label: "过期时间 (Epoch)", fmt: k => k.expiration ? `<span class="mono">${esc(k.expiration)}</span>` : '<span class="hint">永不过期</span>' },
           { label: "Metadata", fmt: k => k.metadata ? `<code class="expr">${esc(JSON.stringify(k.metadata))}</code>` : '<span class="hint">—</span>' },
         ], keys, k => lk("kvView", "查看/编辑", { ns: WUI.kvNs, key: k.name }) + lk("kvDel", "删除", { ns: WUI.kvNs, key: k.name }, "bad"),
-        "<b>当前命名空间暂无 Key</b>点击右上角“写入 Key”添加键值对。"));
+        "<b>当前命名空间暂无 Key</b>点击右上角“写入 Key”添加键值对。", "kvKeys"));
     }
     return { title: "Workers KV", sub: "全局低延迟边缘键值存储，支持 TTL 与 JSON Metadata，并自动在 Peer 节点间同步。", acts: btn("kvNsAdd", "新建命名空间", {}, "pri"), body:
       tabsHtml +
@@ -2616,9 +2769,9 @@ async function viewWorkers() {
   const admin = me.role === "admin";
   return { title: "Workers & 存储", sub: "在边缘节点运行的 JavaScript，支持 fetch / email / scheduled、KV、D1 与 WebCrypto。", acts: btn("workerUpload", "上传文件", {}) + btn("workerEdit", "新建脚本", {}, "pri"), body:
     tabsHtml +
-    card(`脚本 <span class="cnt">${ws.length}</span>`, "", table([{ label: "名称", fmt: w => `<b class="mono">${esc(w.id)}</b>` }, { label: "大小", fmt: w => bytes(w.size), cls: "num" }, { label: "更新时间", fmt: w => when(w.modified_on) }], ws,
+    card(`脚本 <span class="cnt">${ws.length}</span>`, findBox("workers", ws.length, "搜索脚本"), table([{ label: "名称", fmt: w => `<b class="mono">${esc(w.id)}</b>` }, { label: "大小", fmt: w => bytes(w.size), cls: "num" }, { label: "更新时间", fmt: w => when(w.modified_on) }], ws,
       w => lk("cronRun", "触发 Cron", { name: w.id }) + lk("workerUpload", "上传文件", { name: w.id }) + rowActs("workerEdit", "workerDel", { name: w.id }),
-      `<b>还没有脚本</b>写一个 fetch 处理函数，在边缘直接应答或改写请求；也可以上传 wrangler / esbuild 打包好的文件。<br><br>${btn("workerEdit", "新建脚本", {}, "pri")}`)) +
+      `<b>还没有脚本</b>写一个 fetch 处理函数，在边缘直接应答或改写请求；也可以上传 wrangler / esbuild 打包好的文件。<br><br>${btn("workerEdit", "新建脚本", {}, "pri")}`, "workers")) +
     card(`自定义域名 <span class="cnt">${Array.isArray(doms) ? doms.length : 0}</span>`, admin && ws.length ? btn("wDomAdd", "绑定域名", {}, "pri sm") : "", table([
       { label: "主机名", fmt: d => `<b class="mono">${esc(d.hostname)}</b>` },
       { label: "Worker", fmt: d => `<span class="mono">${esc(d.service)}</span>` },
@@ -2901,12 +3054,12 @@ async function viewUsers() {
   const [users, audit] = await Promise.all([api("GET", "/users"), api("GET", "/audit")]);
   C.users = users;
   return { title: "用户与审计", sub: "谁能登录这个面板、各自能做什么。管理员：全部；编辑：域名、记录、规则、Workers 等配置；只读：只能看。", acts: btn("userAdd", "添加用户", {}, "pri"), body:
-    card(`用户 <span class="cnt">${users.length}</span>`, "", table([
+    card(`用户 <span class="cnt">${users.length}</span>`, findBox("users", users.length, "搜索用户"), table([
       { label: "邮箱", fmt: u => `<b>${esc(u.email)}</b>${u.id === me.id ? ' <span class="tag">我</span>' : ""}` }, { label: "角色", fmt: u => `<span class="tag ${u.role === "admin" ? "pri" : ""}">${ROLE[u.role]}</span>` },
       { label: "两步验证", fmt: u => (u.two_factor ? '<span class="st ok">已开启</span>' : '<span class="st">未开启</span>') }, { label: "通行密钥", fmt: u => u.passkeys || '<span class="hint">—</span>', cls: "num" },
       { label: "状态", fmt: u => (u.disabled ? '<span class="st bad">已停用</span>' : u.locked ? '<span class="st bad">暂时锁定</span>' : u.must_change_password ? '<span class="st">待改初始密码</span>' : '<span class="st ok">正常</span>') },
       { label: "上次登录", fmt: u => (u.last_login_on ? when(u.last_login_on) : '<span class="hint">从未</span>') },
-    ], users, u => lk("userEdit", "编辑", { id: u.id }) + lk("userReset", "重置密码", { id: u.id }) + (u.two_factor || u.passkeys ? lk("userTfa", "清除两步验证", { id: u.id }) : "") + (u.id === me.id ? "" : lk("userDel", "删除", { id: u.id }, "bad")), "")) +
+    ], users, u => lk("userEdit", "编辑", { id: u.id }) + lk("userReset", "重置密码", { id: u.id }) + (u.two_factor || u.passkeys ? lk("userTfa", "清除两步验证", { id: u.id }) : "") + (u.id === me.id ? "" : lk("userDel", "删除", { id: u.id }, "bad")), "", "users")) +
     card(`审计记录 <span class="cnt">${audit.length}</span>`, audit.length ? `<input type="search" placeholder="搜索" data-filter="audit" value="${esc(F.audit || "")}" aria-label="搜索审计记录">` : "", table([
       { label: "时间", fmt: e => when(e.at) }, { label: "谁", fmt: e => esc(e.actor) }, { label: "做了什么", fmt: e => `<span class="tag ${e.action === "login.failed" ? "bad" : ""}">${AUDIT[e.action] || esc(e.action)}</span>` },
       { label: "详情", fmt: e => esc(e.detail) }, { label: "IP", fmt: e => `<span class="mono">${esc(e.ip)}</span>` },
@@ -3138,6 +3291,9 @@ function shell(v) {
 }
 function applyFilters() {
   for (const id in F) {
+    const el = document.getElementById(id);
+    // a paged table searched as it was drawn (all of its rows)
+    if (el && el.dataset.paged) continue;
     const q = (F[id] || "").trim().toLowerCase();
     document.querySelectorAll(`#${id} tbody tr`).forEach(tr => { tr.hidden = !!q && !tr.textContent.toLowerCase().includes(q); });
   }
@@ -3659,6 +3815,16 @@ const A = {
       { k: "rules", label: "rules (JSON)", type: "json", defJson: [] }], { rules: rs.rules },
       v => api("PUT", `/zones/${S.zone}/rulesets/phases/${d.phase}/entrypoint`, { rules: v.rules }), true);
   },
+  anApply: () => {
+    const v = id => (document.getElementById(id) || {}).value || "";
+    Object.assign(AN, { since: v("anSince") || "24h", node: v("anNode"), source: v("anSource"), action: v("anAction"), country: v("anCountry"),
+      asn: v("anAsn").trim().replace(/^as/i, ""), host: v("anHost").trim(), ip: v("anIp").trim(), evPage: 1, oePage: 1, banPage: 1 });
+    return render();
+  },
+  anReset: () => { AN = { ...AN_DEFAULT, zone: AN.zone }; return render(); },
+  anBoard: d => { AN.board = d.board; AN.banPage = 1; return anRefresh("anBan"); },
+  // a country, network or address in a list: filter by it
+  anPick: d => { AN[d.k] = d.v; AN.evPage = AN.banPage = 1; return render(); },
   liveFilter: () => {
     const status = document.getElementById("lvStatus").value.trim(), path = document.getElementById("lvPath").value.trim();
     if (status && !/^([1-5]\d\d|[1-5]xx)$/i.test(status)) throw new Error("状态码写成 404 这样的三位数，或 5xx 这样的一类");
@@ -4148,13 +4314,13 @@ async function viewLists() {
     const items = await api("GET", `/rules/lists/${encodeURIComponent(cur.id)}/items`);
     C.ipItems = items;
     itemsCard = card(`条目 · <span class="mono">$${esc(cur.name)}</span> <span class="cnt">${items.length}</span>`,
-      edit ? btn("ipItemsAdd", "添加条目", { id: cur.id }, "pri sm") + btn("ipItemsReplace", "整体替换", { id: cur.id }, "sm") : "",
+      findBox("ipItems", items.length, "搜索地址或备注") + (edit ? btn("ipItemsAdd", "添加条目", { id: cur.id }, "pri sm") + btn("ipItemsReplace", "整体替换", { id: cur.id }, "sm") : ""),
       table([
         { label: "地址 / 网段", fmt: i => `<b class="mono">${esc(i.ip)}</b>` },
         { label: "备注", fmt: i => show(i.comment) },
         { label: "修改时间", fmt: i => when(i.modified_on) },
       ], items, edit ? i => lk("ipItemDel", "删除", { list: cur.id, id: i.id, ip: i.ip }, "bad") : null,
-      `<b>列表还是空的</b>空列表不匹配任何地址。${edit ? "<br><br>" + btn("ipItemsAdd", "添加条目", { id: cur.id }, "pri") : ""}`));
+      `<b>列表还是空的</b>空列表不匹配任何地址。${edit ? "<br><br>" + btn("ipItemsAdd", "添加条目", { id: cur.id }, "pri") : ""}`, "ipItems"));
   }
   return { title: "IP 列表", sub: "整个账户共用的地址与网段列表。任何域名的防火墙、限速、重定向、改写、缓存、回源规则都可以写 ip.src in $名字；列表一改，用它的规则立即跟着变。被规则用着的列表不能删除或改名。",
     acts: edit ? btn("ipListEdit", "新建列表", {}, "pri") : "", body:
@@ -4762,6 +4928,10 @@ document.addEventListener("click", e => {
   if (copy) { copyText(copy.dataset.copy).then(() => toast("已复制"), () => toast("复制失败", true)); return; }
   const sorter = e.target.closest("[data-sort]");
   if (sorter) { sortTable(sorter.dataset.sort, Number(sorter.dataset.col)); return; }
+  const ap = e.target.closest("[data-anpage]");
+  if (ap) { AN[ap.dataset.anpage] = Number(ap.dataset.p); run(() => anRefresh(ap.dataset.box)); return; }
+  const tp = e.target.closest("[data-tpage]");
+  if (tp) { TPAGE[tp.dataset.tpage] = Number(tp.dataset.p); redrawTable(tp.dataset.tpage); return; }
   const el = e.target.closest("[data-act]");
   if (!el) return;
   e.preventDefault();
@@ -4773,6 +4943,8 @@ document.addEventListener("click", e => {
 document.addEventListener("change", e => {
   const el = e.target;
   if (el.id === "vulnFilter") { VUI.f = el.value; return render(); }
+  if (el.tagName === "SELECT" && el.closest(".anf")) return run(A.anApply);
+  if ("anall" in el.dataset) { AN.all = el.checked; AN.banPage = 1; return run(() => anRefresh("anBan")); }
   if (el.id === "zsw") return go(el.value ? `#/zone/${el.value}/${S.view === "zone" ? S.tab : "overview"}` : "#/zones");
   const key = el.dataset && el.dataset.set;
   if (!key) return;
@@ -4785,15 +4957,26 @@ document.addEventListener("change", e => {
 });
 document.addEventListener("input", e => {
   if (e.target.id === "kvPrefixInput") { F.kvPrefix = e.target.value; return; }
+  // a list of the analytics page searched on the server: once the typing stops
+  const aq = e.target.dataset && e.target.dataset.anq;
+  if (aq) {
+    const { pk, box } = e.target.dataset, value = e.target.value;
+    clearTimeout(AN_T[aq]);
+    AN_T[aq] = setTimeout(() => { AN[aq] = value.trim(); AN[pk] = 1; run(() => anRefresh(box)); }, 350);
+    return;
+  }
   if (e.target.id === "d1SqlBox") { WUI.d1Sql = e.target.value; return; }
   if (e.target.id === "aeSqlBox") { WUI.aeSql = e.target.value; return; }
   const id = e.target.dataset && e.target.dataset.filter;
   if (!id) return;
   F[id] = e.target.value;
+  const el = document.getElementById(id);
+  if (el && el.dataset.paged || TBL[id] && TBL[id][1].length > PAGE_ROWS) { TPAGE[id] = 1; return redrawTable(id); }
   applyFilters();
 });
 document.addEventListener("keydown", e => {
   if (e.target.id === "kvPrefixInput" && e.key === "Enter") { e.preventDefault(); render(); }
+  if (e.key === "Enter" && e.target.closest && e.target.closest(".anf") && e.target.tagName === "INPUT") { e.preventDefault(); run(A.anApply); }
 });
 
 // Drag-and-drop for fleet continent assignment & steering priority
@@ -4881,6 +5064,74 @@ window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); }
 // a text between tags with its spaces folded, "{}" where a template puts a value.
 // <i18n-dict>
 const I18N_EN = {
+  "首页": "First",
+  "上一页": "Previous",
+  "下一页": "Next",
+  "末页": "Last",
+  "第 {} / {} 页，共 {} 条": "Page {} of {}, {} in all",
+  "没有匹配的行": "No matching rows",
+  "搜索规则": "Search rules",
+  "最近 1 小时": "Last hour",
+  "最近 6 小时": "Last 6 hours",
+  "最近 24 小时": "Last 24 hours",
+  "最近 7 天": "Last 7 days",
+  "最近 30 天": "Last 30 days",
+  "读不到安全事件": "The security events could not be read",
+  "，最早保存到 {}": ", kept back to {}",
+  "符合条件的 {} 条{}": "{} matching{}",
+  "没有符合条件的安全事件": "No matching security events",
+  "被防火墙、限速或托管规则处理的请求会出现在这里；可以放宽筛选条件或换个时间范围。": "Requests handled by the firewall, rate limits or managed rules show up here; try looser filters or another time range.",
+  "国家/地区": "Country/region",
+  "也列出攻击过但没被封的地址": "Also list addresses that attacked but were not banned",
+  "读不到封禁排行": "The ban leaderboard could not be read",
+  "这个域名没有开启自动防火墙，不会自动封禁地址。可以在": "The automatic firewall is off for this zone, so no addresses are banned automatically. You can turn it on under",
+  "里开启。": ".",
+  "，{} 个网络整个要过人机验证": ", and {} networks must pass a human check as a whole",
+  "，最早到 {}": ", back to {}",
+  "现在封禁着 {} 个地址{}。“攻击”是时间范围内计入封禁的拦截（托管规则有把握的拦截、限速、防火墙拦截），“封禁后拦下”是封禁规则拦下的请求。安全事件只保留最近 5000 条（所有域名合计）{}。IPv6 按 /64 封禁。": "{} addresses are banned now{}. \"Attacks\" are the blocks in the time range that count towards a ban (sure managed rule blocks, rate limits, firewall blocks); \"Stopped by the ban\" are the requests the ban rule stopped. Only the newest 5,000 security events are kept (all zones together){}. IPv6 is banned by /64.",
+  "攻击": "Attacks",
+  "封禁后拦下": "Stopped by the ban",
+  "合计": "Total",
+  "没有匹配的条目": "No matching entries",
+  "换个关键词试试。": "Try other words.",
+  "时间范围内没有因攻击被封禁的地址": "No addresses were banned for attacks in the time range",
+  "自动防火墙封禁的地址会出现在这里。": "Addresses the automatic firewall bans show up here.",
+  "封禁": "Ban",
+  "封禁中": "Banned",
+  "封禁到 {}": "banned until {}",
+  "验证到 {}": "checked until {}",
+  "已解封": "Ban over",
+  "被封的 IP": "Banned IPs",
+  "整个网络": "Whole network",
+  "人机验证中": "Human check on",
+  "读不到回源错误": "The origin errors could not be read",
+  "符合条件的 {} 条": "{} matching",
+  "还没有数据": "No data yet",
+  "筛选": "Filter",
+  "清除筛选": "Clear filters",
+  "时间范围": "Time range",
+  "事件来源": "Event source",
+  "全部来源": "All sources",
+  "处理动作": "Action",
+  "全部动作": "All actions",
+  "全部国家/地区": "All countries/regions",
+  "ASN，如 13335": "ASN, e.g. 13335",
+  "按 ASN 筛选": "Filter by ASN",
+  "按主机名筛选": "Filter by host name",
+  "IP 或开头，如 203.0.113.": "IP or its start, e.g. 203.0.113.",
+  "按 IP 筛选": "Filter by IP",
+  "时间范围和节点也用于上面的流量统计；国家/地区和 ASN 也用于封禁排行；其余条件只用于安全事件。流量的国家、主机名、路径分布只保留最近 7 天。": "The time range and node also apply to the traffic above; country/region and ASN also apply to the ban leaderboard; the rest apply to the security events only. The traffic's breakdowns by country, host name and path are kept for the last 7 days.",
+  "节点 {}": "Node {}",
+  "所有节点合计": "All nodes together",
+  "因攻击被封禁的排行": "Banned for attacks: leaderboard",
+  "搜索 IP、ASN、网络名或国家": "Search IP, ASN, network or country",
+  "安全事件": "Security events",
+  "搜索规则、路径、IP、UA、Ray ID": "Search rule, path, IP, UA, Ray ID",
+  "搜索原因、路径或 Ray ID": "Search reason, path or Ray ID",
+  "搜索 Key": "Search keys",
+  "搜索脚本": "Search scripts",
+  "搜索用户": "Search users",
+  "搜索地址或备注": "Search address or note",
   "非洲": "Africa",
   "南极洲": "Antarctica",
   "亚洲": "Asia",

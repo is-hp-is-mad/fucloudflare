@@ -20,6 +20,9 @@ use std::sync::Arc;
 
 pub const MANAGED_BY: &str = "auto_firewall";
 pub const MANAGED_BY_NETWORKS: &str = "auto_firewall_networks";
+/// How the description of the address rule starts: the security events of
+/// the requests it stopped carry it (crate::edge::secstats).
+pub const BAN_DESCRIPTION: &str = "自动封禁 · ";
 /// How long a surge keeps a zone in under attack mode after it was last seen.
 const SURGE_SECS: u64 = 3600;
 /// At most this many addresses in the rule (the latest bans are kept).
@@ -27,7 +30,7 @@ const MAX_BANS: usize = 1000;
 const EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The address (or /64) an event counts for, if it can be banned.
-fn culprit(ip: &str, spared: &HashSet<IpAddr>) -> Option<String> {
+pub(crate) fn culprit(ip: &str, spared: &HashSet<IpAddr>) -> Option<String> {
     let ip: IpAddr = ip.parse().ok()?;
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
@@ -54,7 +57,7 @@ fn culprit(ip: &str, spared: &HashSet<IpAddr>) -> Option<String> {
 }
 
 /// Does the event tell of an attack?
-fn counts(e: &Event) -> bool {
+pub(crate) fn counts(e: &Event) -> bool {
     match e.source.as_str() {
         "managed" => e.action == "block" && !e.weak,
         "ratelimit" => true,
@@ -212,7 +215,7 @@ pub async fn update_zone(store: &Store, waf: &Waf, zone_id: &str, settings: &Set
 
     let ip_rule = rules.iter().find(|r| r.managed_by == MANAGED_BY);
     let ips = if on { bans(&events, now, settings, &ip_rule.map(|r| r.auto_bans.clone()).unwrap_or_default(), spared) } else { BTreeMap::new() };
-    let what = format!("自动封禁 · Auto-banned from security events ({} addresses)", ips.len());
+    let what = format!("{BAN_DESCRIPTION}Auto-banned from security events ({} addresses)", ips.len());
     keep(store, zone_id, ip_rule, MANAGED_BY, &ips, expression(&ips), &settings.auto_firewall_action, what, 1000).await?;
 
     let net_rule = rules.iter().find(|r| r.managed_by == MANAGED_BY_NETWORKS);

@@ -2016,6 +2016,10 @@ curl -s -X DELETE $BASE/rules/lists/$L/items -H "Authorization: Bearer $TOKEN" \
 
 ```
 GET    /zones/{id}/security/events?limit=100      newest first (at most 5000), from the whole fleet
+GET    /zones/{id}/security/events/search         filtered and paged: ?since=24h&source=&action=&country=&asn=&node=
+                                                  &ip=&host=&q=&page=1&per_page=25, with facets for each filter
+GET    /zones/{id}/security/bans?board=ips        who the automatic firewall banned or blocked, ranked by ips, asns
+                                                  or countries: ?since=&country=&asn=&q=&all=1&page=&per_page=
 POST   /zones/{id}/firewall/waf/score             score a request with the managed ruleset (see The managed ruleset)
 GET    /steering/test?ip=&ua=                     where an address is placed, and its threat score
 ```
@@ -2023,6 +2027,12 @@ GET    /steering/test?ip=&ua=                     where an address is placed, an
 An event's `source` is `firewall`, `api_shield`, `ai_bots`, `ratelimit`, `security_level`,
 `vuln_patch` (its `rule_id` is the CVE, see [Vulnerability patches](#vulnerability-patches)),
 `managed` or `origin`.
+
+`search` leaves out origin errors unless `source=origin` is asked for; `ip` matches a prefix, `host`
+matches the name or a subdomain of it, and `q` every word in the ray ID, address, host, path, rule
+or description. `bans` counts, per address, network or country, the attacks the automatic firewall
+saw and the requests its bans blocked, among the newest 5000 events; `all=1` also lists attackers it
+never banned.
 
 ### Vulnerability patches
 

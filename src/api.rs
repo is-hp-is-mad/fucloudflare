@@ -206,6 +206,8 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/purge_cache", post(purge_cache))
         .route("/zones/{zone_id}/purge_cache/{purge_id}", get(purge_status))
         .route("/zones/{zone_id}/security/events", get(security_events))
+        .route("/zones/{zone_id}/security/events/search", get(search_security_events))
+        .route("/zones/{zone_id}/security/bans", get(security_bans))
         .route("/zones/{zone_id}/firewall/waf/score", post(waf_score))
         .route("/zones/{zone_id}/ssl/certificate_packs", get(list_packs).post(create_pack))
         .route(
@@ -3737,6 +3739,74 @@ async fn security_events(State(st): St, Path(zone_id): Path<String>, Query(q): P
     ok(serde_json::to_value(events).unwrap_or_default())
 }
 
+/// The zone's security events picked by filters (crate::edge::secstats),
+/// a page at a time: `since` (a window, as the analytics take it), `source`,
+/// `action`, `country`, `asn`, `node`, `ip`, `host`, `q`, `page`, `per_page`.
+async fn search_security_events(State(st): St, Path(zone_id): Path<String>, Query(q): Params) -> ApiResult {
+    st.store.get_zone(&zone_id)?;
+    let now = crate::edge::stats::now_secs();
+    let filter = crate::edge::secstats::Filter::parse(&q, now.saturating_sub(window(&q, 1440)? * 60)).map_err(bad)?;
+    let (page, per_page) = crate::edge::secstats::paging(&q);
+    let mut events = st.waf.events(&zone_id, usize::MAX);
+    let me = st.node();
+    events.iter_mut().filter(|e| e.node.is_empty()).for_each(|e| e.node = me.clone());
+    ok(crate::edge::secstats::search(&events, &filter, page, per_page))
+}
+
+/// The leaderboards of what the automatic firewall banned for attacking
+/// (crate::edge::secstats::boards): `board` is `ips` (the default), `asns`
+/// or `countries`; `all=1` puts every address that attacked on the
+/// boards, banned or not. Filters: `since`, `country`, `asn`, `q`; a page
+/// at a time (`page`, `per_page`).
+async fn security_bans(State(st): St, Path(zone_id): Path<String>, Query(q): Params) -> ApiResult {
+    use crate::edge::{autofw, secstats};
+    let zone = st.store.get_zone(&zone_id)?;
+    let now = crate::edge::stats::now_secs();
+    let filter = secstats::Filter::parse(&q, now.saturating_sub(window(&q, 1440)? * 60)).map_err(bad)?;
+    let (page, per_page) = secstats::paging(&q);
+    let rules = st.store.items::<FirewallRule>(&zone_id)?;
+    let bans_of = |by: &str| rules.iter().find(|r| r.managed_by == by).map(|r| r.auto_bans.clone()).unwrap_or_default();
+    let (ip_bans, net_bans) = (bans_of(autofw::MANAGED_BY), bans_of(autofw::MANAGED_BY_NETWORKS));
+    let events = st.waf.events(&zone_id, usize::MAX);
+    let geo = st.edge.geo.get().cloned();
+    let locate = |ip: std::net::IpAddr| {
+        let Some(geo) = &geo else { return secstats::Whereabouts::default() };
+        let l = geo.locate(ip);
+        secstats::Whereabouts { country: l.country.unwrap_or_default(), asn: l.asn.map(i64::from).unwrap_or(0), as_org: l.as_org.unwrap_or_default() }
+    };
+    let all = q.get("all").is_some_and(|v| v == "1" || v == "true");
+    let b = secstats::boards(&events, &ip_bans, &net_bans, now, &filter, all, locate);
+    let board = q.get("board").map(String::as_str).unwrap_or("ips");
+    let (items, total, page, pages) = match board {
+        "ips" => {
+            let (items, page, pages) = secstats::page(&b.ips, page, per_page);
+            (serde_json::to_value(items).unwrap_or_default(), b.ips.len(), page, pages)
+        }
+        "asns" => {
+            let (items, page, pages) = secstats::page(&b.asns, page, per_page);
+            (serde_json::to_value(items).unwrap_or_default(), b.asns.len(), page, pages)
+        }
+        "countries" => {
+            let (items, page, pages) = secstats::page(&b.countries, page, per_page);
+            (serde_json::to_value(items).unwrap_or_default(), b.countries.len(), page, pages)
+        }
+        _ => return Err(bad("'board' must be ips, asns or countries")),
+    };
+    ok(json!({
+        "board": board,
+        "items": items,
+        "total": total,
+        "page": page,
+        "pages": pages,
+        "per_page": per_page,
+        "since": crate::store::rfc3339(filter.from as i64),
+        "oldest": events.iter().map(|e| e.occurred_at.as_str()).min(),
+        "auto_firewall": zone.settings.auto_firewall,
+        "banned_now": ip_bans.values().filter(|u| **u > now).count(),
+        "challenged_networks_now": net_bans.values().filter(|u| **u > now).count(),
+    }))
+}
+
 // ------------------------------------------------------------- workers ----
 
 fn worker_json(w: &WorkerScript) -> Value {
@@ -4817,7 +4887,8 @@ fn window(q: &HashMap<String, String>, default: u64) -> Result<u64, ApiError> {
 async fn analytics(State(st): St, Path(zone_id): Path<String>, Query(q): Params) -> ApiResult {
     st.store.get_zone(&zone_id)?;
     let step = q.get("step").and_then(|v| v.parse().ok());
-    ok(st.stats.report(&zone_id, &st.node(), window(&q, 1440)?, step))
+    let node = q.get("node").map(|n| n.trim()).filter(|n| !n.is_empty());
+    ok(st.stats.report_of(crate::edge::stats::now_secs(), &zone_id, &st.node(), window(&q, 1440)?, step, node))
 }
 
 /// The newest requests of one zone, as the node answering this call saw
@@ -10572,7 +10643,7 @@ pub(crate) mod tests {
         // every kind of zone path answers another user's zone as if it were not there
         let reads = ["", "/dns_records", "/dns_records/export", "/settings", "/settings/ssl", "/dnssec", "/rulesets", "/firewall/rules", "/rate_limits",
             "/cache_rules", "/workers/routes", "/email", "/email/rules", "/waiting_rooms", "/ssl/certificate_packs", "/custom_certificates", "/custom_hostnames",
-            "/security/events", "/logs/requests", "/api_gateway/operations", "/api_gateway/settings/schema_validation",
+            "/security/events", "/security/events/search", "/security/bans", "/logs/requests", "/api_gateway/operations", "/api_gateway/settings/schema_validation",
             "/leaked-credential-checks", "/snippets", "/signed_urls", "/signed_urls/keys"];
         for path in reads {
             for zone in [&theirs, &unowned] {

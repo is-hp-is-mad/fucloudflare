@@ -44,6 +44,7 @@ pub mod quic_mux;
 pub mod reqlog;
 pub mod reserve;
 pub mod scrape;
+pub mod secstats;
 pub mod signedurl;
 pub mod stats;
 pub mod tls;
