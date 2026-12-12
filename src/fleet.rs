@@ -80,6 +80,9 @@ struct Peer {
     seen_at: String,
     /// When the last report of it that came by way of another peer was made.
     heard: Option<Instant>,
+    /// When it was last known to run `version`: when it got in touch, or
+    /// when the newest report of it was made (see [`Fleet::in_sync`]).
+    version_at: Option<Instant>,
     /// What the replica says about the binary it runs (see crate::release).
     exe: PeerExe,
     /// What the replica last said about itself (see crate::node).
@@ -144,7 +147,8 @@ impl Fleet {
         if peer.role.is_empty() {
             peer.role = "peer".into();
         }
-        (peer.seen, peer.seen_at) = (Some(Instant::now()), crate::store::now());
+        let now = Instant::now();
+        (peer.seen, peer.seen_at, peer.version_at) = (Some(now), crate::store::now(), Some(now));
     }
 
     pub fn set_role(&self, node: &str, role: &str) {
@@ -270,36 +274,63 @@ impl Fleet {
     }
 
     fn rollout_views_at(&self, version: &str, submission: &str, sha256: &str, now: Instant) -> Vec<crate::release::PeerView> {
-        // this node's versions of the last minutes, each with when the next replaced it
-        let replaced: HashMap<String, Instant> = {
-            let mut own = self.own_versions.lock().unwrap();
-            if own.last().is_none_or(|(v, _)| v != version) {
-                own.push((version.to_string(), now));
-            }
-            let old = |at: &Instant| now.saturating_duration_since(*at) > OWN_VERSIONS_FOR;
-            while own.len() > OWN_VERSIONS_KEPT || own.get(1).is_some_and(|(_, next)| old(next)) {
-                own.remove(0);
-            }
-            own.windows(2).map(|w| (w[0].0.clone(), w[1].1)).collect()
-        };
+        let replaced = self.note_version_at(version, now);
         let mut views = self.views(version, submission, sha256);
         let mut peers = self.peers.lock().unwrap();
         for view in &mut views {
             let Some(p) = peers.get_mut(&view.name) else { continue };
-            let behind_since = if p.version == version {
-                None
-            } else if let Some(at) = replaced.get(&p.version) {
-                Some(*at)
-            } else {
-                // a version not known here (made elsewhere, not here yet, or apart): from when it was first seen so
-                if p.apart.as_ref().is_none_or(|(v, _)| *v != p.version) {
-                    p.apart = Some((p.version.clone(), now));
-                }
-                p.apart.as_ref().map(|(_, at)| *at)
-            };
-            view.in_sync = behind_since.is_none_or(|at| now.saturating_duration_since(at) < SYNC_LAG);
+            view.in_sync = Self::in_sync(p, version, &replaced, now);
         }
         views
+    }
+
+    /// Take note of this node's configuration `version` (meant to be called
+    /// every second or so, so that the versions it had are known with when
+    /// they were replaced; see [`Fleet::in_sync`]).
+    pub fn note_version(&self, version: &str) {
+        self.note_version_at(version, Instant::now());
+    }
+
+    /// This node's versions of the last minutes, each with when the next
+    /// replaced it.
+    fn note_version_at(&self, version: &str, now: Instant) -> HashMap<String, Instant> {
+        let mut own = self.own_versions.lock().unwrap();
+        if !version.is_empty() && own.last().is_none_or(|(v, _)| v != version) {
+            own.push((version.to_string(), now));
+        }
+        let old = |at: &Instant| now.saturating_duration_since(*at) > OWN_VERSIONS_FOR;
+        while own.len() > OWN_VERSIONS_KEPT || own.get(1).is_some_and(|(_, next)| old(next)) {
+            own.remove(0);
+        }
+        own.windows(2).map(|w| (w[0].0.clone(), w[1].1)).collect()
+    }
+
+    /// Whether a replica keeps up with this node's configuration `version`:
+    /// it runs it, or ran one this node had at most [`SYNC_LAG`] before, or
+    /// one not known here for less than that (a change made elsewhere, not
+    /// here yet). How far behind is judged as of now for a node in touch
+    /// with this one, and as of when the newest word of it was made for one
+    /// heard of by way of another peer only (an accelerate node that syncs
+    /// with another node): that word is seconds old already, and changes
+    /// come all the time, so it would never match the version this node
+    /// runs by then.
+    fn in_sync(p: &mut Peer, version: &str, replaced: &HashMap<String, Instant>, now: Instant) -> bool {
+        if p.version == version {
+            return true;
+        }
+        let Some(known_at) = p.version_at.filter(|_| !p.version.is_empty()) else { return false };
+        let as_of = if p.direct() { now } else { known_at.min(now) };
+        let behind_since = match replaced.get(&p.version) {
+            Some(at) => *at,
+            None => {
+                // a version not known here (made elsewhere, not here yet, or apart): from when it was first seen so
+                if p.apart.as_ref().is_none_or(|(v, _)| *v != p.version) {
+                    p.apart = Some((p.version.clone(), as_of));
+                }
+                p.apart.as_ref().map_or(as_of, |(_, at)| *at)
+            }
+        };
+        as_of.saturating_duration_since(behind_since) < SYNC_LAG
     }
 
     /// Take note of report `seq` of run `boot` of a node, made at `at`. None
@@ -354,6 +385,14 @@ impl Fleet {
         reports.iter().filter_map(|(node, runs)| runs.last().map(|m| (node.clone(), (m.boot.clone(), m.max, m.before)))).collect()
     }
 
+    /// Have a replica run what it runs for `ago` already, as a version not known here.
+    #[cfg(test)]
+    pub fn apart_for(&self, node: &str, ago: Duration) {
+        if let Some(p) = self.peers.lock().unwrap().get_mut(node) {
+            p.apart = Some((p.version.clone(), Instant::now().checked_sub(ago).unwrap_or_else(Instant::now)));
+        }
+    }
+
     /// Is report `seq` of run `boot` new here?
     #[cfg(test)]
     pub fn fresh_report(&self, node: &str, boot: &str, seq: u64) -> bool {
@@ -388,7 +427,7 @@ impl Fleet {
         // on late says nothing over what it said itself since
         let newest = peer.seen.into_iter().chain(peer.heard).max();
         if newest.is_none_or(|at| at < made) {
-            (peer.version, peer.build) = (version.to_string(), build.to_string());
+            (peer.version, peer.build, peer.version_at) = (version.to_string(), build.to_string(), Some(made));
         }
         if !role.is_empty() || peer.role.is_empty() {
             peer.role = if role.is_empty() { "peer" } else { role }.to_string();
@@ -490,11 +529,17 @@ impl Fleet {
 
     /// What is known about replica `node`, if it ever got in touch.
     pub fn status(&self, node: &str, version: &str) -> Option<Value> {
-        let peers = self.peers.lock().unwrap();
-        let p = peers.get(node)?;
+        self.status_at(node, version, Instant::now())
+    }
+
+    fn status_at(&self, node: &str, version: &str, now: Instant) -> Option<Value> {
+        let replaced = self.note_version_at(version, now);
+        let mut peers = self.peers.lock().unwrap();
+        let p = peers.get_mut(node)?;
+        let in_sync = Self::in_sync(p, version, &replaced, now);
         Some(json!({
             "version": p.version,
-            "in_sync": p.version == version,
+            "in_sync": in_sync,
             "build": p.build,
             "role": if p.role.is_empty() { "peer" } else { &p.role },
             "last_seen": p.seen_at,
@@ -675,6 +720,39 @@ mod tests {
     }
 
     #[test]
+    fn a_node_card_takes_a_replica_a_moment_behind_for_in_sync() {
+        let fleet = Fleet::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let in_sync = |node: &str, version: &str, s: u64| fleet.status_at(node, version, at(s)).unwrap()["in_sync"] == true;
+        // in touch with this node: as the roll-out sees it
+        fleet.seen("au2", "v1", "b");
+        assert!(in_sync("au2", "v1", 0) && in_sync("au2", "v2", 5) && in_sync("au2", "v2", 20));
+        assert!(!in_sync("au2", "v2", 5 + SYNC_LAG.as_secs()));
+        // heard of by way of a peer only: judged as of when its word was made
+        fleet.heard("jp", "v2", "b", "accelerate", Duration::ZERO);
+        let made = |s: u64| fleet.peers.lock().unwrap().get_mut("jp").unwrap().version_at = Some(at(s));
+        made(40);
+        assert!(in_sync("jp", "v2", 40));
+        assert!(in_sync("jp", "v3", 50) && in_sync("jp", "v4", 70), "its word was made when it ran what this node did");
+        made(65);
+        assert!(in_sync("jp", "v4", 75), "15 s behind this node when it said so");
+        made(85);
+        assert!(!in_sync("jp", "v4", 90), "35 s behind");
+        // a version not known here: SYNC_LAG to be matched, counted in its words
+        fleet.peers.lock().unwrap().get_mut("jp").unwrap().version = "x".into();
+        made(100);
+        assert!(in_sync("jp", "v4", 200));
+        made(125);
+        assert!(in_sync("jp", "v4", 200));
+        made(131);
+        assert!(!in_sync("jp", "v4", 200), "a configuration that stays apart is out of sync");
+        // never in touch, nothing known of what it runs
+        fleet.set_role("kix", "accelerate");
+        assert!(!in_sync("kix", "v4", 200));
+    }
+
+    #[test]
     fn tracks_replicas_and_ignores_resent_reports() {
         let fleet = Fleet::default();
         assert!(fleet.lagging("v2").is_empty());
@@ -705,7 +783,8 @@ mod tests {
         let status = fleet.status("eu", "v2").unwrap();
         assert_eq!((status["in_sync"].as_bool(), status["online"].as_bool()), (Some(true), Some(true)));
         assert!(fleet.status("au", "v2").is_none());
-        assert_eq!(fleet.all("v3")["us"]["in_sync"], false);
+        assert_eq!(fleet.all("v3")["us"]["in_sync"], true, "a moment behind this node");
+        assert!(!fleet.views("v3", "", "").iter().any(|p| p.in_sync), "views stay exact");
 
         // what the replicas run: a report without that does not blank it
         assert!(fleet.views("v2", "s1", "new").iter().all(|p| p.online && p.exe.is_empty() && !p.rejected));

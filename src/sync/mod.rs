@@ -1258,6 +1258,15 @@ impl PeerSync {
         }
         // Where each peer's sync stands, kept for after a restart.
         tokio::spawn(self.clone().keep_cursors());
+        // This node's configuration versions with when each was replaced: how far
+        // behind a replica runs is judged by them (crate::fleet::Fleet::in_sync).
+        let noter = self.clone();
+        tokio::spawn(async move {
+            loop {
+                noter.fleet.note_version(&noter.store.version());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
         // Reports (and what a push missed) on a steady beat.
         let mut interval = tokio::time::interval(Duration::from_secs(3));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

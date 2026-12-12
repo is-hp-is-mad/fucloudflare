@@ -1315,6 +1315,7 @@ mod tests {
         let fleet = Fleet::default();
         fleet.seen("eu", &store.version(), "test");
         fleet.seen("us", "an-older-version", "test");
+        fleet.apart_for("us", std::time::Duration::from_secs(60));
         let seen = observe(&store, &fleet, &waf, "au", now);
         assert_eq!(seen.nodes, vec![node("eu", true, true), node("us", true, false)], "itself and disabled nodes are not checked; au never asked about");
         let fleet_quiet = observe(&store, &Fleet::default(), &waf, "au", now);
