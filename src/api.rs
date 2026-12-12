@@ -5169,6 +5169,15 @@ struct SyncPushBody {
     domains: Vec<crate::sync::DomainDelta>,
     #[serde(default)]
     telemetry: Option<TelemetryPush>,
+    /// The accelerate nodes in touch with the sender (crate::fleet::Vouch); a
+    /// list that cannot be read is left out without failing the push.
+    #[serde(default, deserialize_with = "lenient_vouches")]
+    vouched: Vec<crate::fleet::Vouch>,
+}
+
+fn lenient_vouches<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::fleet::Vouch>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
 /// Peer push-notify & telemetry absorption endpoint.
@@ -5199,6 +5208,14 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
         clock.observe(h.ms, h.seq);
     }
     let peer_node = req.node.trim().to_ascii_lowercase();
+    // a full node's word on the accelerate nodes in touch with it; never an accelerate node's
+    let accel_caller = bound.is_some() || caller_is_accelerate(&headers, Some(req.role.as_str()));
+    if !accel_caller && !peer_node.is_empty() {
+        let me = st.node();
+        for vouch in req.vouched.iter().take(crate::fleet::VOUCHES_MAX) {
+            st.fleet.vouched(&me, &peer_node, vouch);
+        }
+    }
     if !peer_node.is_empty() && peer_node.len() <= 64 {
         st.fleet.seen(&peer_node, &req.version, &req.build);
         if !req.role.is_empty() {
@@ -7514,6 +7531,42 @@ pub(crate) mod tests {
         assert!(permitted(Role::Viewer, &axum::http::Method::GET, "/fleet/updates"));
         assert!(!permitted(Role::Viewer, &axum::http::Method::PATCH, "/fleet/updates"));
         assert!(!permitted(Role::Editor, &axum::http::Method::POST, "/fleet/updates/check"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A full node vouches with its report for the accelerate nodes in touch
+    /// with it, and the node it pushes to counts them online; an accelerate
+    /// node's own word on others is not taken.
+    #[tokio::test]
+    async fn a_full_nodes_word_on_its_accelerate_nodes_is_taken_and_an_accelerate_nodes_is_not() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-vouch-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let version = st.store.version();
+        let fleet = "Bearer test-token".to_string();
+        let h = vec![("authorization", fleet.as_str()), ("content-type", "application/json")];
+        let push = serde_json::to_vec(&json!({
+            "node": "jp2", "role": "peer", "version": version, "build": "b",
+            "telemetry": { "boot": "r", "seq": 0 },
+            "vouched": [{ "node": "jp", "version": version, "build": "b", "ago_ms": 2000 }],
+        }))
+        .unwrap();
+        let (sc, _, b) = call_raw(&mut app, "POST", "/client/v4/replication/sync", h.clone(), push).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let jp = st.fleet.status("jp", &version).unwrap();
+        assert_eq!((jp["online"].clone(), jp["role"].clone(), jp["in_sync"].clone()), (json!(true), json!("accelerate"), json!(true)));
+        // a list a build cannot read does not fail the push
+        let push = serde_json::to_vec(&json!({ "node": "jp2", "role": "peer", "vouched": "nonsense" })).unwrap();
+        assert_eq!(call_raw(&mut app, "POST", "/client/v4/replication/sync", h.clone(), push).await.0, StatusCode::OK);
+        // an accelerate node, by its credential or by what it says it is, vouches for nobody
+        let cred = format!("Bearer {}", crate::fleetkey::issue("test-token", "tyo1").unwrap());
+        let vouch = |who: &str| json!([{ "node": who, "version": version, "build": "b", "ago_ms": 0 }]);
+        let push = serde_json::to_vec(&json!({ "node": "tyo1", "telemetry": { "boot": "r", "seq": 0 }, "vouched": vouch("osa1") })).unwrap();
+        let hc = vec![("authorization", cred.as_str()), ("content-type", "application/json")];
+        assert_eq!(call_raw(&mut app, "POST", "/client/v4/replication/sync", hc, push).await.0, StatusCode::OK);
+        let push = serde_json::to_vec(&json!({ "node": "kix1", "role": "accelerate", "vouched": vouch("osa2") })).unwrap();
+        assert_eq!(call_raw(&mut app, "POST", "/client/v4/replication/sync", h, push).await.0, StatusCode::OK);
+        assert!(st.fleet.status("osa1", &version).is_none() && st.fleet.status("osa2", &version).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

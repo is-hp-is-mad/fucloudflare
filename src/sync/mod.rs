@@ -218,6 +218,9 @@ struct PushBody<'a> {
     domains: &'a [DomainDelta],
     #[serde(skip_serializing_if = "Option::is_none")]
     telemetry: Option<&'a crate::reports::Report>,
+    /// The accelerate nodes in touch with this one, sent with its reports (crate::fleet::Vouch).
+    #[serde(skip_serializing_if = "<[crate::fleet::Vouch]>::is_empty")]
+    vouched: &'a [crate::fleet::Vouch],
 }
 
 /// A report of this node's that reached no peer: its traffic and security
@@ -975,6 +978,10 @@ impl PeerSync {
             return Ok(false);
         }
 
+        // with its report, a full node says which accelerate nodes are in touch with it: they
+        // sync with whichever node their peer name leads them to, and the nodes that do not
+        // pull that one would take them for gone (crate::fleet::Vouch)
+        let vouched = if telemetry.is_some() && !self.role.is_accelerate() { self.fleet.vouches() } else { Vec::new() };
         let (ms, seq) = self.clock.current();
         // the local epochs the deltas were taken in (see crate::sync::cursors)
         let mut epochs: Vec<(String, String)> = Vec::new();
@@ -991,6 +998,7 @@ impl PeerSync {
             accounts: acc_delta.as_ref(),
             domains: &dom_deltas,
             telemetry,
+            vouched: &vouched,
         };
         let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
         drop((cfg_delta, acc_delta, dom_deltas));
@@ -1434,6 +1442,7 @@ mod tests {
             accounts: None,
             domains: &kv,
             telemetry: Some(&report),
+            vouched: &[],
         };
         let sent: Value = serde_json::from_slice(&serde_json::to_vec(&body).unwrap()).unwrap();
         // what the body was built as before (a `json!` with the fields a push carries)
