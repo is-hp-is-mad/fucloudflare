@@ -1362,8 +1362,23 @@ async fn main() -> anyhow::Result<()> {
         .mail_hosts
         .iter()
         .map(|h| dns::wire::normalize_name(h).map_err(|e| anyhow::anyhow!("--mail-host '{h}': {e}")))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let mail_relay = args.mail_relay.as_deref().map(mail::Relay::parse).transpose().map_err(|e| anyhow::anyhow!("--mail-relay: {e}"))?;
+        .collect::<anyhow::Result<Vec<_>>>();
+    let mail_relay = args.mail_relay.as_deref().map(mail::Relay::parse).transpose().map_err(|e| anyhow::anyhow!("--mail-relay: {e}"));
+    // a node that takes no mail in started with these wrong before, and still does: it sends without them
+    let (mail_hosts, mail_relay) = match smtp_listen {
+        Some(_) => (mail_hosts?, mail_relay?),
+        None => (
+            mail_hosts.unwrap_or_else(|e| {
+                tracing::warn!("{e}: not used for sending mail");
+                Vec::new()
+            }),
+            // (the address may hold a password: not logged)
+            mail_relay.unwrap_or_else(|_| {
+                tracing::warn!("--mail-relay is not a valid smtp:// or smtps:// address: not used for sending mail");
+                None
+            }),
+        ),
+    };
     let outbound = match accel || secrets.token.is_none() {
         true => None,
         false => Some(Arc::new(

@@ -109,6 +109,10 @@ pub struct Outbound {
     /// How this node finds its own record (`--edge-ip`, `--node-name`).
     edge_ips: Vec<IpAddr>,
     node_name: Option<String>,
+    /// One of the fleet's nodes (`known_as`): it may hand its mail to the
+    /// sending nodes. A sending side made for the SMTP listener alone (an
+    /// accelerate node's) sends from where it is, as before.
+    in_fleet: bool,
     link: OnceLock<PeerLink>,
     /// What was used of an hourly allowance: key -> (start of the hour, count).
     allowances: Mutex<HashMap<String, (Instant, u32)>>,
@@ -142,6 +146,7 @@ impl Outbound {
             exchanger: None,
             edge_ips: Vec::new(),
             node_name: None,
+            in_fleet: false,
             link: OnceLock::new(),
             allowances: Mutex::default(),
             cooling: Mutex::default(),
@@ -151,7 +156,7 @@ impl Outbound {
 
     /// How this node finds its own record among the fleet's (as crate::fleet::self_name).
     pub fn known_as(mut self, edge_ips: Vec<IpAddr>, node_name: Option<String>) -> Outbound {
-        (self.edge_ips, self.node_name) = (edge_ips, node_name);
+        (self.edge_ips, self.node_name, self.in_fleet) = (edge_ips, node_name, true);
         self
     }
 
@@ -224,7 +229,7 @@ impl Outbound {
         if self.relay.is_some() {
             return Way::Relay;
         }
-        if self.exchanger.is_some() && self.node_name.is_none() {
+        if !self.in_fleet || (self.exchanger.is_some() && self.node_name.is_none()) {
             return Way::Direct;
         }
         let snap = self.store.snapshot();
