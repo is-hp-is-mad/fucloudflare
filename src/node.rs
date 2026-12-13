@@ -72,6 +72,7 @@ impl NodeInfo {
             "http3_front": self.front.as_ref().map(|front| json!({ "port": front.port, "certificate_expires_on": front.expires().map(crate::store::rfc3339) })),
             "ddos": crate::edge::ddos::guard().status(crate::edge::stats::now_secs()),
             "detected": self.detected.to_json(),
+            "mail_out": crate::mail_out::own_status(),
         })
     }
 

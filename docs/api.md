@@ -3753,6 +3753,36 @@ and one original sender gets at most 10 bounces an hour from a node.
 { "address": "hello", "action": "forward", "destinations": ["someone@example.net"] }
 ```
 
+#### Sending nodes
+
+Many hosts do not let mail out on port 25. A full node whose host does can be marked to send the
+fleet's mail: `PATCH /nodes/{id} {"mail_send": true}` (or the 发件 head when editing a node in the
+panel). While no node is marked, every node sends its own mail as before (straight to the
+destination's exchanger, or through `--mail-relay`).
+
+- Once one is, a node that has no `--mail-relay` hands what it would send (forwarded mail, bounces,
+  verification links) to a sending node over the fleet's TLS (`POST /replication/mail`, the fleet
+  token), and the sending node delivers it to the destination's exchanger. A node with a relay keeps
+  using its relay; a sending node sends its own. Of several, a node takes the ones that answered
+  recently first, then by name, and tries at most 2; one that failed is passed over for 2 minutes.
+- The message is not kept anywhere: the node that took it in answers its sender only once a sending
+  node has delivered it (`250`), or `451` (try again later) when none could, and the destination's
+  own refusal as is. Older nodes that do not have this route count as unreachable.
+- A sending node takes only messages from the fleet's nodes (the fleet token), of at most 50
+  recipients of one domain, from an address in one of the fleet's zones or the null sender.
+  It sends at most `mail_send_per_hour` recipients an hour (2000 if not set); over that, `451`.
+- `mail_hostname` is the name it greets with (`HELO`/`EHLO`). Set the PTR (reverse DNS) of its
+  address to that name at the host, and the name's A/AAAA records to its address, or many
+  providers refuse its mail. Without it, the first `--mail-hosts` name, else the panel host.
+- Each node looks every 6 hours whether port 25 gets out (greets a big provider's exchanger and
+  leaves): `status.mail_out.port25` in `GET /fleet` is `open`, `blocked` or `unknown`, and
+  `GET /email/status` lists the sending nodes with theirs.
+- A zone's mail now goes out from the sending nodes' addresses, so its SPF record has to allow
+  them: `GET /zones/{id}/email` suggests one (`needed_records` when the zone has none,
+  `spf_suggested` and `spf_missing_senders` when the one it has lacks them; change that record,
+  do not add a second), and a DMARC record (`p=none`) once there are sending nodes.
+- A node marked to send has to be a `peer` (an accelerate node has no fleet token).
+
 #### DKIM
 
 Mail that a zone forwards (by a rule or by an Email Worker) is signed with the zone's DKIM key
@@ -4171,7 +4201,8 @@ GET    /nodes
 POST   /nodes                             {"name", "ipv4", "ipv6", "continents", "enabled", "traffic_dns_gb", "traffic_throttle_gb",
                                            "traffic_limit_gb", "traffic_period": "month|day", "traffic_reset_day", "rate_limit_mbps",
                                            "dns_offload_mode": "drop|linear", "dns_silent_on_limit", "dc", "colo",
-                                           "role": "peer|accelerate", "accel_hosts", "auto_registered", "awaiting_probe"}
+                                           "role": "peer|accelerate", "accel_hosts", "auto_registered", "awaiting_probe",
+                                           "mail_send", "mail_hostname", "mail_send_per_hour"} (see "Sending nodes")
 GET    /nodes/{id}  PUT  PATCH  DELETE
 GET    /steering
 POST   /steering                          {"name", "priority", "countries", "regions", "continents", "asns", "as_orgs",
@@ -4665,6 +4696,9 @@ POST   /replication/sync                  changes pushed by a peer
 GET    /replication/reqlog                ?zone=&since=&limit=&status=&host=&path=&ip=: this node's own page of a
                                            zone's request log (the fleet token, or on an accelerate node its own
                                            credential)
+POST   /replication/mail                  ?from=&to=...: a message (the body) for a sending node to send out, answered
+                                           {"node", "sent", "permanent", "message"} (the fleet token; 409 when this node
+                                           is not a sending node or will not take it; see "Sending nodes")
 POST   /replication/storage               a KV or D1 write sent to its primary, a copy of a database, a primary moving
                                            (the fleet token or an accelerate credential, 403 for anything else)
 ```

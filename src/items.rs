@@ -1382,6 +1382,20 @@ pub struct EdgeNode {
     /// Node role (`"peer"` or `"accelerate"`, empty defaults to `"peer"`).
     #[serde(default)]
     pub role: String,
+    /// This node sends the fleet's mail out (crate::mail_out): its network
+    /// lets port 25 out. Where any node has this, only such nodes talk to
+    /// the world's mail exchangers and the others hand them their mail;
+    /// with none, every node sends from where it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mail_send: bool,
+    /// The name this node greets other mail servers with when it sends:
+    /// the one the reverse DNS (PTR) of its address gives, which resolves
+    /// back to that address. Unset: the first `--mail-host`, else the panel's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_hostname: Option<String>,
+    /// Recipients a sending node sends to per hour, at most (null: 2000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_send_per_hour: Option<u32>,
     /// Per-subdomain allowlist when this node runs in `accelerate` mode
     /// (exact or `*.domain` wildcard; empty = never returned in DNS / 403 on edge).
     #[serde(default)]
@@ -1448,6 +1462,22 @@ impl EdgeNode {
         }
         if self.traffic_throttle_gb.is_some() && self.rate_limit_mbps.is_none() {
             return invalid("traffic_throttle_gb needs rate_limit_mbps: the speed to slow down to");
+        }
+        if self.mail_send && self.role == "accelerate" {
+            return invalid("an accelerate node does not send mail: mail_send needs a full node");
+        }
+        self.mail_hostname = match self.mail_hostname.as_deref().map(|h| h.trim().trim_end_matches('.')).filter(|h| !h.is_empty()) {
+            None => None,
+            Some(h) => {
+                let h = check_host("mail_hostname", h)?;
+                if !h.contains('.') || h.contains('*') || h.parse::<std::net::IpAddr>().is_ok() {
+                    return invalid("mail_hostname must be a host name such as mail.example.com (null: none)");
+                }
+                Some(h)
+            }
+        };
+        if self.mail_send_per_hour.is_some_and(|n| n == 0 || n > 1_000_000) {
+            return invalid("mail_send_per_hour must be between 1 and 1000000 (null: 2000)");
         }
         one_of("dns_offload_mode", &self.dns_offload_mode, &["drop", "linear"])?;
         if self.dns_offload_mode == "linear" && self.traffic_dns_gb.is_some() && self.traffic_limit_gb.is_none() {
