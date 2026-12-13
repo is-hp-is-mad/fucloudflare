@@ -55,6 +55,7 @@ pub static INTERNAL: &[Internal] = &[
     Internal { method: "GET", path: "/replication/sync", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
     Internal { method: "POST", path: "/replication/sync", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
     Internal { method: "GET", path: "/replication/whoami", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
+    Internal { method: "GET", path: "/replication/reqlog", reason: "between nodes, with the fleet token (\"Between nodes\"): one node's page of a zone's request log" },
     Internal { method: "POST", path: "/replication/storage", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
 ];
 
@@ -454,7 +455,7 @@ routes! {
         GET "/zones/{zone_id}/web_analytics/summary" "Page views of a range of days (?since=, ?until=, ?limit=)";
     }
     "Request log" {
-        GET "/zones/{zone_id}/logs/requests" "The zone's newest requests on the answering node (filters: status, host, path, ip; cursor)";
+        GET "/zones/{zone_id}/logs/requests" "The zone's newest requests; fleet=1 merges every node's (filters: status, host, path, ip, node; cursor)";
         GET "/zones/{zone_id}/logpush/jobs" "List log push jobs";
         POST "/zones/{zone_id}/logpush/jobs" "Create a log push job";
         GET "/zones/{zone_id}/logpush/jobs/{item_id}" "One log push job";

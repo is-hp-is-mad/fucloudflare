@@ -153,6 +153,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/backup", get(get_backup))
         .route("/replication/state", get(replication_state))
         .route("/replication/whoami", get(replication_whoami))
+        .route("/replication/reqlog", get(replication_reqlog))
         .route("/replication/report", post(replication_report).layer(axum::extract::DefaultBodyLimit::max(32 << 20)))
         .route("/replication/storage", post(replication_storage).layer(axum::extract::DefaultBodyLimit::max(48 << 20)))
         .route(
@@ -792,6 +793,8 @@ fn accelerate_may(method: &axum::http::Method, path: &str) -> bool {
         Method::GET => {
             path == "/replication/sync"
                 || path == "/replication/whoami"
+                // only an accelerate node's own log, asked with its own name (the handler checks)
+                || path == "/replication/reqlog"
                 || path.strip_prefix("/releases/").and_then(|rest| rest.strip_suffix("/binary")).is_some_and(|sha| !sha.is_empty() && !sha.contains('/'))
         }
         // its Workers' KV and D1 writes, sent on to their primaries
@@ -4892,11 +4895,196 @@ async fn analytics(State(st): St, Path(zone_id): Path<String>, Query(q): Params)
 }
 
 /// The newest requests of one zone, as the node answering this call saw
-/// them (crate::edge::reqlog): other nodes keep their own.
-async fn request_log(State(st): St, Path(zone_id): Path<String>, Query(q): Params) -> ApiResult {
+/// them (crate::edge::reqlog): other nodes keep their own. With `fleet=1`
+/// (or `node=NAME`) every node's (or that node's), each node asked for its
+/// page and the pages merged by time; `since` is then the `cursor` string
+/// of the answer before.
+async fn request_log(State(st): St, Path(zone_id): Path<String>, Query(mut q): Params) -> ApiResult {
     st.store.get_zone(&zone_id)?;
+    let fleet = match q.remove("fleet").as_deref().map(str::trim) {
+        None | Some("0" | "false") => false,
+        Some("1" | "true") => true,
+        Some(_) => return Err(bad("'fleet' must be 1 or 0")),
+    };
+    let only = q.remove("node").map(|n| n.trim().to_ascii_lowercase());
+    if !fleet && only.is_none() {
+        let query = crate::edge::reqlog::LogQuery::parse(&zone_id, &q).map_err(bad)?;
+        return ok(st.edge.reqlog.answer(&query, &st.node()));
+    }
+    let before = match q.remove("since") {
+        Some(s) => crate::edge::reqlog::parse_fleet_cursor(s.trim()).map_err(bad)?,
+        None => Default::default(),
+    };
+    // the filters, checked once here and passed on as they came
     let query = crate::edge::reqlog::LogQuery::parse(&zone_id, &q).map_err(bad)?;
-    ok(st.edge.reqlog.answer(&query, &st.node()))
+    ok(fleet_request_log(&st, &zone_id, &q, query, &before, only.as_deref()).await?)
+}
+
+/// Every node's page of a zone's log (or one node's), merged
+/// (crate::edge::reqlog::merge_fleet). This node reads its own; the others
+/// are asked at once, each at its own address under the panel's name, with
+/// its cursor, and given [`crate::edge::reqlog::NODE_TIMEOUT`].
+async fn fleet_request_log(
+    st: &Arc<ApiState>,
+    zone_id: &str,
+    filters: &HashMap<String, String>,
+    query: crate::edge::reqlog::LogQuery,
+    before: &std::collections::BTreeMap<String, u64>,
+    only: Option<&str>,
+) -> Result<Value, ApiError> {
+    use crate::edge::reqlog::NodeMiss;
+    let me = st.node().to_ascii_lowercase();
+    let snap = st.store.snapshot();
+    let others: Vec<&crate::items::EdgeNode> = snap.nodes.iter().filter(|n| n.enabled && !n.name.eq_ignore_ascii_case(&me)).collect();
+    if let Some(name) = only.filter(|n| *n != me) {
+        if !others.iter().any(|n| n.name.eq_ignore_ascii_case(name)) {
+            return Err(bad(format!("no node named '{name}' serves requests")));
+        }
+    }
+    let wanted = |name: &str| only.is_none_or(|o| o.eq_ignore_ascii_case(name));
+    let mut pages: Vec<(String, crate::edge::reqlog::NodePage)> = Vec::new();
+    if wanted(&me) {
+        let mut own = query.clone();
+        own.since = before.get(&me).copied();
+        pages.push((me.clone(), Ok(st.edge.reqlog.answer(&own, &me))));
+    }
+    // only a node that holds the fleet's token reaches the others, under the panel's name
+    let holds_token = crate::fleetkey::Secrets::new(&st.token).token.is_some();
+    let panel = st
+        .panel_host
+        .as_deref()
+        .filter(|_| holds_token && !st.role.is_accelerate())
+        .and_then(|host| crate::edge::upstream::Target::from_url(&format!("https://{host}")).ok());
+    let mut asks = Vec::new();
+    for n in others.iter().filter(|n| wanted(&n.name)) {
+        let name = n.name.to_ascii_lowercase();
+        let Some(panel) = panel.clone() else {
+            pages.push((name, Err(NodeMiss::NotHere)));
+            continue;
+        };
+        if st.fleet.silence(&name).is_some_and(|quiet| quiet > std::time::Duration::from_secs(600)) {
+            pages.push((name, Err(NodeMiss::Offline)));
+            continue;
+        }
+        let addrs: Vec<std::net::IpAddr> = [n.ipv4.map(std::net::IpAddr::V4), n.ipv6.map(std::net::IpAddr::V6)].into_iter().flatten().collect();
+        if addrs.is_empty() {
+            pages.push((name, Err(NodeMiss::NoAddress)));
+            continue;
+        }
+        let mut params: Vec<(String, String)> = filters.iter().map(|(k, v)| (k.clone(), v.trim().to_string())).collect();
+        params.push(("zone".into(), zone_id.to_string()));
+        params.push(("limit".into(), query.limit.to_string()));
+        if let Some(seq) = before.get(&name) {
+            params.push(("since".into(), seq.to_string()));
+        }
+        let accelerate = st.fleet.role(&name) == "accelerate";
+        asks.push(ask_node_log(st.clone(), name, addrs, accelerate, panel, params));
+    }
+    pages.extend(crate::sync::futures_join_all(asks).await);
+    Ok(crate::edge::reqlog::merge_fleet(pages, before, query.limit, &me))
+}
+
+/// One node's page of a zone's log (`GET /replication/reqlog` on it),
+/// spoken to at each of its addresses in turn (`template`: the panel's
+/// name, which its certificate is for), as a peer is for sync: with the fleet's token,
+/// or the accelerate credential of its name for an accelerate node (which
+/// may not hold the token). Why it failed is kept here, in this node's log;
+/// the answer says only what kind of failure it was.
+async fn ask_node_log(
+    st: Arc<ApiState>,
+    name: String,
+    addrs: Vec<std::net::IpAddr>,
+    accelerate: bool,
+    template: crate::edge::upstream::Target,
+    params: Vec<(String, String)>,
+) -> (String, crate::edge::reqlog::NodePage) {
+    use crate::edge::reqlog::NodeMiss;
+    use http_body_util::BodyExt;
+    let bearer = if accelerate {
+        match crate::fleetkey::issue(&st.token, &name) {
+            Ok(c) => c,
+            Err(_) => return (name, Err(NodeMiss::Refused)),
+        }
+    } else {
+        st.token.clone()
+    };
+    let seal = crate::fleetkey::direct_seal(&bearer);
+    let query: String = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encoding::utf8_percent_encode(k, percent_encoding::NON_ALPHANUMERIC), percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let uri = format!("/client/v4/replication/reqlog?{query}");
+    let ask = async {
+        let mut miss = NodeMiss::Unreachable;
+        for ip in &addrs {
+            let mut target = template.clone();
+            (target.host, target.alternates) = (ip.to_string(), Vec::new());
+            let req = hyper::Request::builder()
+                .method(hyper::Method::GET)
+                .uri(uri.as_str())
+                .header("authorization", format!("Bearer {bearer}"))
+                .header("x-fucf-node-role", st.role.as_str())
+                .header(crate::edge::SYNC_DIRECT, seal.as_str())
+                .body(crate::edge::full(Vec::new()));
+            let Ok(req) = req else { return Err(NodeMiss::Refused) };
+            let resp = match st.edge.upstream.send(&target, req).await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    tracing::debug!(node = %name, "request log: {e:?}");
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let bytes = match resp.into_body().collect().await {
+                Ok(b) => b.to_bytes(),
+                Err(e) => {
+                    tracing::debug!(node = %name, "request log: {e}");
+                    continue;
+                }
+            };
+            st.edge.limits.add_fleet_kind(crate::limits::FleetKind::Sync, bytes.len() as u64);
+            if status == StatusCode::NOT_FOUND {
+                return Err(NodeMiss::OldBuild);
+            }
+            if !status.is_success() {
+                tracing::info!(node = %name, "request log: the node answered {status}");
+                miss = NodeMiss::Refused;
+                continue;
+            }
+            let mut v: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(_) => return Err(NodeMiss::Refused),
+            };
+            let page = v["result"].take();
+            // whoever answers under this address must be that node (not the panel's, passed on)
+            if !page["node"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&name)) || !page["entries"].is_array() {
+                return Err(NodeMiss::Mismatch);
+            }
+            return Ok(page);
+        }
+        Err(miss)
+    };
+    let page = tokio::time::timeout(crate::edge::reqlog::NODE_TIMEOUT, ask).await.unwrap_or(Err(NodeMiss::Timeout));
+    (name, page)
+}
+
+/// `GET /replication/reqlog`: this node's own page of a zone's request log,
+/// for the node that merges the fleet's ([`fleet_request_log`]). Only for
+/// the fleet: its token, or (on an accelerate node started with the token)
+/// the accelerate credential of this very node.
+async fn replication_reqlog(State(st): St, axum::Extension(who): Who, Query(mut q): Params) -> ApiResult {
+    let me = st.node();
+    let fleet = who.via == Via::System || who.accelerate_node().is_some_and(|n| n.eq_ignore_ascii_case(&me));
+    if !fleet {
+        return Err(ApiError(StatusCode::FORBIDDEN, 9109, "only the fleet's nodes read each other's request logs".into()));
+    }
+    let zone = q.remove("zone").map(|z| z.trim().to_string()).unwrap_or_default();
+    if zone.is_empty() || zone.len() > 64 || !zone.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(bad("'zone' must be a zone id"));
+    }
+    let query = crate::edge::reqlog::LogQuery::parse(&zone, &q).map_err(bad)?;
+    ok(st.edge.reqlog.answer(&query, &me))
 }
 
 /// Traffic totals of every zone.
@@ -8730,6 +8918,116 @@ pub(crate) mod tests {
         assert_eq!(ask(&write, "DELETE", &format!("{hosts}/{id}"), Value::Null).await.0, StatusCode::OK);
         assert_eq!(st.store.items::<crate::custom_hostnames::CustomHostname>(&alice_zone).unwrap().len(), 1);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_fleet_request_log_merges_the_nodes_and_says_which_did_not_answer() {
+        use crate::edge::reqlog::sample;
+        let dir = std::env::temp_dir().join(format!("fucf-api-fleetlog-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let zone = st.store.create_zone("example.com").unwrap();
+        let z = zone.id.clone();
+        st.edge.reqlog.push(sample(&z, 404, "/a"));
+        st.edge.reqlog.push(sample("other-zone", 500, "/b"));
+        st.edge.reqlog.push(sample(&z, 200, "/c"));
+        st.store.save_node(None, json!({ "name": "sgp", "ipv4": "192.0.2.20" })).unwrap();
+        st.store.save_node(None, json!({ "name": "off", "ipv4": "192.0.2.21", "enabled": false })).unwrap();
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let logs = format!("/client/v4/zones/{z}/logs/requests");
+
+        let (sc, b) = call(&mut app, "GET", &format!("{logs}?fleet=1"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r = &json_of(&b)["result"];
+        assert_eq!(r["entries"].as_array().unwrap().iter().map(|e| e["path"].clone()).collect::<Vec<_>>(), vec![json!("/a"), json!("/c")]);
+        assert_eq!(r["cursor"], "au:3");
+        assert_eq!(r["fleet"], true);
+        // without the panel's name this node cannot reach the others: it says so, without how
+        let nodes = r["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2, "a disabled node is not asked: {nodes:?}");
+        assert_eq!((nodes[0]["name"].clone(), nodes[0]["ok"].clone()), (json!("au"), json!(true)));
+        assert_eq!((nodes[1]["name"].clone(), nodes[1]["error"].clone()), (json!("sgp"), json!("not_here")));
+
+        let (_, b) = call(&mut app, "GET", &format!("{logs}?fleet=1&since=au:2"), vec![]).await;
+        let r = &json_of(&b)["result"];
+        assert_eq!((r["entries"].as_array().unwrap().len(), r["cursor"].clone()), (1, json!("au:3")));
+        let (_, b) = call(&mut app, "GET", &format!("{logs}?node=au&status=4xx"), vec![]).await;
+        let r = &json_of(&b)["result"];
+        assert_eq!((r["entries"].as_array().unwrap().len(), r["nodes"].as_array().unwrap().len()), (1, 1), "one node, filtered");
+        for bad in ["fleet=2", "fleet=1&since=3", "node=nope", "fleet=1&foo=1", "fleet=1&limit=0"] {
+            let (sc, b) = call(&mut app, "GET", &format!("{logs}?{bad}"), vec![]).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+        }
+
+        // what a node answers the one that merges: its own page, for the fleet only
+        let page = format!("/client/v4/replication/reqlog?zone={z}&since=1");
+        let (sc, b) = call(&mut app, "GET", &page, vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r = &json_of(&b)["result"];
+        assert_eq!((r["entries"].as_array().unwrap().len(), r["node"].clone()), (1, json!("au")));
+        assert_eq!(call(&mut app, "GET", "/client/v4/replication/reqlog", vec![]).await.0, StatusCode::BAD_REQUEST, "a zone is needed");
+        // an accelerate credential reads only the log of the node it names (an accelerate node started with the token)
+        for (name, want) in [("au", StatusCode::OK), ("tyo1", StatusCode::FORBIDDEN)] {
+            let bearer = format!("Bearer {}", crate::fleetkey::issue("test-token", name).unwrap());
+            let (sc, _, _) = call_raw(&mut app, "GET", &page, vec![("authorization", bearer.as_str())], vec![]).await;
+            assert_eq!(sc, want, "{name}");
+        }
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let Login::Session(token, _) = st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() else { panic!("signed in") };
+        let bearer = format!("Bearer {token}");
+        let (sc, _, _) = call_raw(&mut app, "GET", &page, vec![("authorization", bearer.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "not even an administrator's session");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_node_asks_another_for_its_page_of_the_log_over_a_real_connection() {
+        use crate::edge::reqlog::{sample, NodeMiss};
+        let dir = std::env::temp_dir().join(format!("fucf-api-asklog-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("au")).unwrap();
+        std::fs::create_dir_all(dir.join("sgp")).unwrap();
+        let au = make_test_state(&dir.join("au"), crate::sync::NodeRole::Peer);
+        let Ok(mut sgp) = Arc::try_unwrap(make_test_state(&dir.join("sgp"), crate::sync::NodeRole::Peer)) else { panic!("one owner") };
+        sgp.node_name = Some("sgp".into());
+        let sgp = Arc::new(sgp);
+        for path in ["/x", "/y"] {
+            let mut e = sample("zone-1", 200, path);
+            e.node = "sgp".into();
+            sgp.edge.reqlog.push(e);
+        }
+        sgp.edge.reqlog.push(sample("zone-2", 200, "/other"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = router(sgp.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let template = crate::edge::upstream::Target::from_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let here = vec!["127.0.0.1".parse().unwrap()];
+        let params = |since: Option<&str>| {
+            let mut p = vec![("zone".to_string(), "zone-1".to_string()), ("limit".to_string(), "100".to_string())];
+            p.extend(since.map(|s| ("since".to_string(), s.to_string())));
+            p
+        };
+
+        let (name, page) = ask_node_log(au.clone(), "sgp".into(), here.clone(), false, template.clone(), params(None)).await;
+        let page = page.unwrap();
+        assert_eq!(name, "sgp");
+        assert_eq!(page["entries"].as_array().unwrap().iter().map(|e| e["path"].clone()).collect::<Vec<_>>(), vec![json!("/x"), json!("/y")], "that zone's only");
+        assert_eq!((page["cursor"].clone(), page["node"].clone()), (json!(3), json!("sgp")));
+        let (_, page) = ask_node_log(au.clone(), "sgp".into(), here.clone(), false, template.clone(), params(Some("1"))).await;
+        assert_eq!(page.unwrap()["entries"].as_array().unwrap().len(), 1, "after its cursor");
+        // an accelerate node started with the token takes the credential of its own name
+        let (_, page) = ask_node_log(au.clone(), "sgp".into(), here.clone(), true, template.clone(), params(None)).await;
+        assert!(page.is_ok(), "{page:?}");
+        // whoever answers must be the node asked for
+        let (_, page) = ask_node_log(au.clone(), "tyo".into(), here.clone(), false, template.clone(), params(None)).await;
+        assert_eq!(page.unwrap_err(), NodeMiss::Mismatch);
+        let (_, page) = ask_node_log(au.clone(), "tyo".into(), here.clone(), true, template.clone(), params(None)).await;
+        assert_eq!(page.unwrap_err(), NodeMiss::Refused, "another node's credential opens nothing");
+        // nobody there
+        let closed = crate::edge::upstream::Target::from_url("http://127.0.0.1:9").unwrap();
+        let (_, page) = ask_node_log(au.clone(), "sgp".into(), here.clone(), false, closed, params(None)).await;
+        assert!(matches!(page, Err(NodeMiss::Unreachable | NodeMiss::Timeout)), "{page:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

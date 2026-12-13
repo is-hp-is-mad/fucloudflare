@@ -3921,7 +3921,7 @@ curl -s "$BASE/zones/$ZONE/web_analytics/summary?since=2026-01-01&until=2026-01-
 ### Request log
 
 ```
-GET    /zones/{id}/logs/requests          the newest requests of the zone on the node that answers
+GET    /zones/{id}/logs/requests          the newest requests of the zone on the node that answers (fleet=1: on every node)
 CRUD   /zones/{id}/logpush/jobs           {"name", "destination", "enabled", "status_min", "batch_seconds"}
 ```
 
@@ -3937,6 +3937,8 @@ address. Parameters of `GET …/logs/requests`, all optional; an unknown, empty 
 | `host` | exact host name |
 | `path` | path prefix, starting with `/` |
 | `ip` | the visitor's address (exact) |
+| `fleet` | `1`: every node's requests, merged (see below) |
+| `node` | one node's requests, by its name (the answering node asks it as with `fleet=1`) |
 
 ```json
 { "entries": [{ "seq": 41, "time": "2026-01-01T00:00:00.000Z", "ray": "0123456789abcdef", "node": "ams",
@@ -3956,6 +3958,16 @@ address. Parameters of `GET …/logs/requests`, all optional; an unknown, empty 
   `block`, `challenge` or `rate_limit` when the security rules stopped the request. `origin_via` is `direct` when
   the answer came from the origin's address, `tunnel` or `tunnel_fallback` when it came through a
   [tunnel](#tunnels), `null` otherwise (from the cache, through another node of the fleet, or an error).
+- With `fleet=1` (or `node`) the answering node reads its own log and asks every other enabled node
+  for its page at once (`GET /replication/reqlog`, see "Between nodes"), at each node's address under
+  the panel's name, giving each 5 seconds; the pages are merged by time, oldest first. Nothing is
+  sent between nodes unless somebody asks. `cursor` is then a string with each node's cursor
+  (`au:41,sgp:7`), to send back as `since`; a node that did not answer keeps its cursor and is asked
+  again next time. The first look keeps the newest `limit` entries of all nodes; later polls return
+  everything the nodes had after their cursors (up to `limit` each). `nodes` says which nodes
+  answered (`{"name", "ok", "count"}`) and why the others did not (`"error"`: `timeout`,
+  `unreachable`, `refused`, `old_build`, `mismatch`, `no_address`, `offline`, `not_here`), without
+  addresses or messages; those stay in the answering node's log. The traffic counts as sync.
 - Tokens need `Logs Read` (reading the log and the jobs) or `Logs Write` (changing jobs) for the zone;
   `Analytics Read` is not enough. In the panel only admins may create, change or delete jobs.
 
@@ -4650,6 +4662,9 @@ GET    /replication/whoami                {"ip": "..."}: the address this reques
 POST   /replication/report                a node's traffic, security events and status (the fleet token)
 GET    /replication/sync                  ?since=&epoch=&since_accounts=&epoch_accounts=: what changed since then
 POST   /replication/sync                  changes pushed by a peer
+GET    /replication/reqlog                ?zone=&since=&limit=&status=&host=&path=&ip=: this node's own page of a
+                                           zone's request log (the fleet token, or on an accelerate node its own
+                                           credential)
 POST   /replication/storage               a KV or D1 write sent to its primary, a copy of a database, a primary moving
                                            (the fleet token or an accelerate credential, 403 for anything else)
 ```

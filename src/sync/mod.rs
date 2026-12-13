@@ -1379,7 +1379,7 @@ impl Failed {
     }
 }
 
-async fn futures_join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output> {
+pub(crate) async fn futures_join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output> {
     let mut out = Vec::with_capacity(futs.len());
     let mut pinned: Vec<Option<(usize, std::pin::Pin<Box<F>>)>> =
         futs.into_iter().enumerate().map(|(i, f)| Some((i, Box::pin(f)))).collect();
