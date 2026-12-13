@@ -223,6 +223,20 @@ fn unbase32(text: &str) -> Option<Vec<u8>> {
 }
 
 /// The six digits of RFC 6238 (HMAC-SHA1, 30 second steps) for a step.
+/// Percent-encode all but the unreserved characters (RFC 3986), for the
+/// otpauth:// label and issuer.
+fn uri_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn totp_code(secret: &[u8], step: u64) -> String {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret);
     let mac = ring::hmac::sign(&key, &step.to_be_bytes());
@@ -1862,6 +1876,11 @@ impl Accounts {
     /// until a code made with it is shown. Returns the secret and the
     /// otpauth:// address that apps scan.
     pub fn totp_begin(&self, actor: &Principal) -> Result<(String, String), AuthError> {
+        self.totp_begin_as(actor, crate::deployment::DEFAULT_BRAND)
+    }
+
+    /// The same, naming the deployment as `issuer` in the app.
+    pub fn totp_begin_as(&self, actor: &Principal, issuer: &str) -> Result<(String, String), AuthError> {
         self.check_writable()?;
         let user_id = Self::own_id(actor)?;
         let node = self.sync_node();
@@ -1875,8 +1894,9 @@ impl Accounts {
             let email = data.users[idx].email.clone();
             data.users[idx].totp = Some(Totp { secret: secret.clone(), enabled: false, last_step: 0 });
             data.users[idx].sync = stamp_acc(&mut data, &self.clock, &node, false);
-            let label = format!("fucloudflare:{email}").replace(' ', "%20").replace('@', "%40");
-            let uri = format!("otpauth://totp/{label}?secret={secret}&issuer=fucloudflare&algorithm=SHA1&digits=6&period=30");
+            let issuer = if issuer.trim().is_empty() { crate::deployment::DEFAULT_BRAND } else { issuer.trim() };
+            let label = format!("{}:{}", uri_escape(issuer), uri_escape(&email));
+            let uri = format!("otpauth://totp/{label}?secret={secret}&issuer={}&algorithm=SHA1&digits=6&period=30", uri_escape(issuer));
             (secret, uri, data.clone())
         };
         self.commit_snapshot(snap);

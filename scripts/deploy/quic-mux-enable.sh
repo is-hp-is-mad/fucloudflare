@@ -17,6 +17,9 @@ FB_ADDR=127.0.0.1:14443
 
 [ -f "$HY2_CFG" ] || { echo "no $HY2_CFG on this node; nothing to mux"; exit 0; }
 [ -f "$FUCF_ENV" ] || { echo "no $FUCF_ENV on this node" >&2; exit 1; }
+# the self-probe asks for a name under the CNAME base, which every node serves
+CNAME_BASE=$(sed -n 's/^FUCF_CNAME_BASE=//p' "$FUCF_ENV" | tail -n 1)
+[ -n "$CNAME_BASE" ] || { echo "no FUCF_CNAME_BASE in $FUCF_ENV" >&2; exit 1; }
 
 [ -e "$HY2_CFG.pre-quic-mux" ] || cp -p "$HY2_CFG" "$HY2_CFG.pre-quic-mux"
 [ -e "$FUCF_ENV.pre-quic-mux" ] || cp -p "$FUCF_ENV" "$FUCF_ENV.pre-quic-mux"
@@ -70,7 +73,7 @@ ok=
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     sleep 1
     if systemctl is-active --quiet fucf && systemctl is-active --quiet hysteria-server \
-        && /usr/local/bin/fucf h3-get https://cdn.fucloudflare.com/cdn-cgi/fucf-trace --connect 127.0.0.1 2>&1 | grep -q '^HTTP/3'; then
+        && /usr/local/bin/fucf h3-get https://${CNAME_BASE}/cdn-cgi/fucf-trace --connect 127.0.0.1 2>&1 | grep -q '^HTTP/3'; then
         ok=yes
         break
     fi
@@ -79,4 +82,4 @@ done
 
 rm -f "$HY2_CFG.before-mux" "$FUCF_ENV.before-mux"
 echo "QUIC SNI mux active on $(hostname): UDP 443 -> native multi-domain fucf H3 + fallback $FB_ADDR"
-/usr/local/bin/fucf h3-get https://cdn.fucloudflare.com/cdn-cgi/fucf-trace --connect 127.0.0.1 | grep -E '^(HTTP/3|fl=|colo=|dc=|http=)'
+/usr/local/bin/fucf h3-get https://${CNAME_BASE}/cdn-cgi/fucf-trace --connect 127.0.0.1 | grep -E '^(HTTP/3|fl=|colo=|dc=|http=)'

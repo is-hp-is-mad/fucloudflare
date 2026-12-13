@@ -7,7 +7,9 @@
 # requested sniGuard mode, and tells fucf (FUCF_H3_FRONT_CERT) so HTTP/3 is
 # advertised for the covered host names.
 set -euo pipefail
-DOMAIN=${1:-fucloudflare.com}
+# default: the domain of this node's CNAME base (cdn.example.com -> example.com)
+DOMAIN=${1:-$(sed -n 's/^FUCF_CNAME_BASE=[^.]*\.//p' /etc/fucf/fucf.env 2>/dev/null | tail -n 1)}
+: "${DOMAIN:?give the domain: hy2-sync-fucf-cert.sh example.com}"
 GUARD=${2:-disable}
 case "$GUARD" in strict|disable) ;; *) echo "guard must be 'strict' or 'disable'" >&2; exit 1 ;; esac
 CFG=/etc/hysteria/config.yaml

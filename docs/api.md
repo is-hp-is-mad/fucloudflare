@@ -4186,7 +4186,16 @@ settings (`Zone Settings Write`).
 ### The fleet
 
 ```
-GET    /system                            this node: role, build, configuration version, name servers, the peers' sync state
+GET    /system                            this node: role, build, configuration version, name servers, the peers' sync state,
+                                           and the deployment's name ("brand")
+GET    /system/settings                   the fleet's own settings (admins): "brand", "name_servers" (each with "host", "node",
+                                           "family" and how it resolves now), "name_servers_from": "settings|launch",
+                                           "launch_name_servers", the zones whose name servers differ, and this node's
+                                           launch parameters
+PATCH  /system/settings  PUT              {"brand": "...", "name_servers": ["ns1.example.com", {"host", "node", "family":
+                                           "both|ipv4|ipv6"}] | null, "apply_to_zones": true}: the fields given are changed
+                                           (admins; 409 on an accelerate node); null name servers go back to each node's --ns
+POST   /system/settings/apply_name_servers  give every zone the name servers in effect (admins)
 GET    /fleet                             every node in detail (what it runs, its traffic, its sync and release state)
 POST   /fleet/{node}/actions              {"action": "restart|purge_cache"}: this node at once, a peer when it next gets in touch
 POST   /fleet/{node}/detect/apply         {"fields": ["colo", "ipv4", "ipv6", "continents", "dc"]}: overwrite those fields of

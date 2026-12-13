@@ -487,6 +487,10 @@ routes! {
     }
     "The fleet" {
         GET "/system" "This node: role, build, configuration version, name servers, sync state";
+        GET "/system/settings" "The fleet's own settings: the deployment's name and the name servers, with the node that answers for each";
+        PUT "/system/settings" "Change the fleet's own settings";
+        PATCH "/system/settings" "Change the fleet's own settings";
+        POST "/system/settings/apply_name_servers" "Give every zone the name servers in effect";
         GET "/fleet" "Every node in detail: health, version, traffic, sync and release state";
         POST "/fleet/{node}/actions" "Restart a node or purge its cache";
         POST "/fleet/{node}/detect/apply" "Take fields a node detected about itself (colo, ipv4, ipv6, continents, dc) into its record";

@@ -11,7 +11,7 @@ const [panel, token, zone, out] = args.filter(a => a !== "--strict");
 mkdirSync(out, { recursive: true });
 
 const ACCOUNT = ["overview", "zones", "fleet", "steering", "lists", "workers", "kv", "d1", "proxy", "alerts", "challenges",
-  "vulnpatch", "hyperdrive", "authsvc", "access", "tunnels", "account", "users"];
+  "vulnpatch", "hyperdrive", "authsvc", "access", "tunnels", "account", "users", "system"];
 const ZONE = ["overview", "dns", "ssl", "security", "rules", "network", "caching", "workers", "email", "analytics", "logs", "manage"];
 const views = [...ACCOUNT.map(v => [v, `#/${v}`]), ...ZONE.map(t => [`zone-${t}`, `#/zone/${zone}/${t}`])];
 // drawers and boxes opened from a page: [name, page, button]
