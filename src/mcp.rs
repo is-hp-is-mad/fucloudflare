@@ -917,12 +917,18 @@ fn generic(args: &Map<String, Value>) -> Result<Call, String> {
 
 /// The headers of the MCP request that make up the caller: passed on to
 /// every request a tool call makes, and nothing else.
-fn credentials(headers: &HeaderMap) -> HeaderMap {
+/// What a tool call sends as its caller's: the credentials and agent of
+/// the request to the MCP endpoint, and the address the API took it to
+/// come from (crate::api's client), never what that request claimed.
+fn credentials(headers: &HeaderMap, from: Option<&crate::auth::Client>) -> HeaderMap {
     let mut out = HeaderMap::new();
-    for name in [header::AUTHORIZATION.as_str(), "x-auth-email", "x-auth-key", "x-forwarded-for", header::USER_AGENT.as_str()] {
+    for name in [header::AUTHORIZATION.as_str(), "x-auth-email", "x-auth-key", header::USER_AGENT.as_str()] {
         if let Some(v) = headers.get(name) {
             out.insert(header::HeaderName::from_static(name), v.clone());
         }
+    }
+    if let Some(v) = from.filter(|c| c.ip != "local").and_then(|c| HeaderValue::from_str(&c.ip).ok()) {
+        out.insert(header::HeaderName::from_static("x-forwarded-for"), v);
     }
     out
 }
@@ -1235,7 +1241,7 @@ pub async fn post(State(st): State<Arc<ApiState>>, req: Request) -> Response {
     let Ok(msg) = serde_json::from_slice::<Value>(&bytes) else {
         return http_error(StatusCode::BAD_REQUEST, PARSE_ERROR, "Parse error: the body is not JSON");
     };
-    let caller = Caller { dispatch, creds: credentials(h) };
+    let caller = Caller { dispatch, creds: credentials(h, parts.extensions.get::<crate::auth::Client>()) };
     let answer = |status: StatusCode, v: Value| (status, axum::Json(v)).into_response();
     match msg {
         Value::Array(items) => {

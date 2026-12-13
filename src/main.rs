@@ -1673,7 +1673,8 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let app = api::router(state);
-    axum::serve(listener, app)
+    // who connected: X-Forwarded-For counts only from this host (api::client)
+    axum::serve(listener, app.into_make_service_with_connect_info::<api::Peer>())
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             // whoever comes now is told that the node is updating, while what is under way finishes

@@ -951,8 +951,8 @@ Global API Key：请求头 `X-Auth-Email` + `X-Auth-Key`，拥有所有者的全
 DNS 记录的 Cloudflare 兼容补充：
 - 过滤：`type`、`proxied`、`search`、`match=any|all`，name / content / comment 的 `x`、`x.exact`、`x.contains`、`x.startswith`、`x.endswith`（comment 另有 `.present`/`.absent`）；排序 `order=type|name|content|ttl|proxied` + `direction=asc|desc`
 - SRV、CAA 可以用 `data`（`{"priority","weight","port","target"}` / `{"flags","tag","value"}`）代替 `content`
-- `POST /zones/{id}/dns_records/batch`：`{"deletes":[{"id"}], "patches":[{"id",...}], "puts":[{"id",...}], "posts":[{...}]}`，按这个顺序执行；先整体检查，
-  之后若某一步失败，它之前的修改保留（错误信息说明停在哪）——这一点和 Cloudflare 的原子批量不同
+- `POST /zones/{id}/dns_records/batch`：`{"deletes":[{"id"}], "patches":[{"id",...}], "puts":[{"id",...}], "posts":[{...}]}`，按这个顺序作为一次修改执行；
+  任何一步失败则整批都不生效（错误信息说明是哪一步），和 Cloudflare 的原子批量一致
 - `GET /zones/{id}/dns_records/export`：BIND 文件（已代理的带 `cf_tags=cf-proxied:true`）；`POST /zones/{id}/dns_records/import`：multipart 字段 `file`（或直接把文件当请求体），`proxied=true` 把能代理的都代理
 - 代理（`proxied`）和自定义回源（`origin`：端口、SNI、Host、协议、节点内回源）照常可用，见上面的“高级回源”
 
