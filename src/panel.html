@@ -743,6 +743,8 @@ applyTheme();
 const SESSION_WHY = { unknown: "这台节点上没有这个会话", no_accounts: "这台节点不保存账户", expired: "会话到期了", idle: "超过 7 天没用过", user: "账户已删除或停用" };
 const SESSION_RECHECK_MS = 4000; // a round of replication between the nodes (every 3 s), and a little
 const keptToken = () => { try { return localStorage.getItem("fucf_token") || ""; } catch { return ""; } };
+// the one recheck under way, shared by every 401 of the same session that comes in meanwhile
+let sessionCheck = null;
 // "" when `r` does not end the session `used` was; "retry" when the request should go again (with
 // `token`, which may have changed); otherwise the words to sign out with. `again` asks the API once
 // more whether the session is there (left out on a second try).
@@ -754,8 +756,12 @@ async function sessionGone(r, used, again) {
   if (kept && kept !== used) { token = kept; return "retry"; }
   if (!tokenWorked()) return AUTH_TEXT[2015];
   if (again) {
-    await new Promise(ok => setTimeout(ok, SESSION_RECHECK_MS));
-    const check = await again().catch(() => null);
+    if (!sessionCheck || sessionCheck.used !== used) {
+      const p = new Promise(ok => setTimeout(ok, SESSION_RECHECK_MS)).then(() => again()).catch(() => null);
+      sessionCheck = { used, p };
+      p.then(() => { if (sessionCheck && sessionCheck.p === p) sessionCheck = null; });
+    }
+    const check = await sessionCheck.p;
     if (check && check.ok) return "retry";
     if (check && check.status === 401) r = check;
   }
@@ -1399,7 +1405,8 @@ function fieldHtml(f, v) {
       return `<label class="f"><span>${esc(f.label)}</span>${input}<small data-optdesc="${esc(f.k)}">${esc(cur[2] || "")}</small>${hint}</label>`;
     }
   }
-  else if (f.type === "textarea") input = `<textarea ${name} class="${f.tall ? "tall" : ""}" spellcheck="false">${esc(v)}</textarea>`;
+  // the newline after the tag is dropped by the HTML parser, so that a value's own first newline stays
+  else if (f.type === "textarea") input = `<textarea ${name} class="${f.tall ? "tall" : ""}" spellcheck="false">\n${esc(v)}</textarea>`;
   else if (f.type === "json") input = `<textarea ${name} spellcheck="false">${esc(JSON.stringify(v ?? (f.defJson ?? {}), null, 2))}</textarea>`;
   else if (f.type === "list" || f.type === "numlist") input = `<input ${name} value="${esc((v || []).join(", "))}" autocomplete="off"${NOFILL}>`;
   else input = `<input ${name} type="${f.type === "number" ? "number" : f.type === "password" ? "password" : "text"}"${f.step ? ` step="${esc(f.step)}"` : ""}${f.min !== undefined ? ` min="${esc(f.min)}"` : ""}${f.max !== undefined ? ` max="${esc(f.max)}"` : ""} value="${esc(v)}" ${f.readonly ? "readonly" : ""} autocomplete="${f.type === "password" ? (f.auto || "current-password") : "off"}"${f.type === "password" ? "" : NOFILL}>`;
@@ -1439,16 +1446,24 @@ async function wafExForm(i) {
       await api("PATCH", `/zones/${S.zone}/settings/waf_exceptions`, { value: list });
     });
 }
-function openForm(title, fields, values, onSave, wide) {
+// opt.quiet: the form only asks or tries something (nothing is saved): no "saved" toast, no redraw
+function openForm(title, fields, values, onSave, wide, opt = {}) {
   const m = document.getElementById("modal");
   m.innerHTML = `<div class="ov"><aside class="drawer${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-label="${esc(title)}"><form novalidate autocomplete="off">
     <header><h2>${esc(title)}</h2><button type="button" class="icon" data-close aria-label="关闭">${IC.close}</button></header>
     <div class="dbody">${fields.map(f => fieldHtml(f, values[f.k] ?? f.def)).join("")}</div>
     <footer><p class="ferr" role="alert"></p><button type="button" data-close>取消</button><button class="pri">保存</button></footer></form></aside></div>`;
-  const close = () => { m.innerHTML = ""; document.removeEventListener("keydown", key); };
-  const key = e => { if (e.key === "Escape") close(); };
-  document.addEventListener("keydown", key);
   const ov = m.querySelector(".ov"), form = m.querySelector("form"), err = m.querySelector(".ferr"), save = form.querySelector("button.pri");
+  // closed once, by whatever closes it; another dialog that has taken #modal since is left alone
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener("keydown", key);
+    if (form.isConnected) m.innerHTML = "";
+  };
+  const key = e => { if (!form.isConnected) close(); else if (e.key === "Escape") close(); };
+  document.addEventListener("keydown", key);
   let downOnScrim = false;
   ov.onmousedown = e => { downOnScrim = e.target === ov; };
   ov.onclick = e => { if ((e.target === ov && downOnScrim) || e.target.closest("[data-close]")) close(); };
@@ -1456,8 +1471,13 @@ function openForm(title, fields, values, onSave, wide) {
     e.preventDefault();
     err.textContent = "";
     save.disabled = true;
-    try { await onSave(collect(fields, form)); close(); toast("已保存"); render(); }
-    catch (ex) { err.textContent = ex.message; save.disabled = false; }
+    try {
+      await onSave(collect(fields, form));
+      close();
+      if (!opt.quiet) { toast("已保存"); render(); }
+    }
+    // a form closed meanwhile (Escape, or another dialog took its place) can't show the error
+    catch (ex) { if (closed || !form.isConnected) toast(ex.message, true); else { err.textContent = ex.message; save.disabled = false; } }
   };
   form.querySelectorAll("div.xb[data-xb]").forEach(box => xbMount(box, !values.id));
   form.addEventListener("change", e => {
@@ -2100,10 +2120,13 @@ const AN_BOX = {
       "<b>没有回源错误</b>边缘连不上源站或源站配置有误时会记在这里（同一主机同一状态码每分钟最多一条），访客只看到错误类别；完整细节按 Ray ID 在节点日志（journalctl -u fucf）里查。") + anPager("oePage", "anOe", r);
   },
 };
+const AN_SEQ = {}; // per box: the newest redraw asked for, so that a slower older answer is dropped
 async function anRefresh(box) {
   const el = document.getElementById(box);
   if (!el || !C.zone) return;
-  el.innerHTML = await AN_BOX[box](C.zone);
+  const my = AN_SEQ[box] = (AN_SEQ[box] || 0) + 1;
+  const html = await AN_BOX[box](C.zone);
+  if (my === AN_SEQ[box]) el.innerHTML = html;
 }
 // a search box of one list: `key` is its words in AN, `page` its page, `box` what it redraws
 const anFind = (key, page, box, ph) => `<input type="search" placeholder="${esc(ph)}" data-anq="${key}" data-pk="${page}" data-box="${box}" value="${esc(AN[key] || "")}" aria-label="${esc(ph)}">`;
@@ -2989,16 +3012,14 @@ async function renderAuth(app) {
     e.preventDefault();
     const v = Object.fromEntries(new FormData(e.target));
     loginError = "";
-    if (AUTH.step === "token") {
-      e.target.querySelector("button").disabled = true;
-      return checkToken(v.t.trim()).then(signIn, fail);
-    }
+    // sent once: every way out (signed in, or fail) draws the page again
+    e.target.querySelector("button").disabled = true;
+    if (AUTH.step === "token") return checkToken(v.t.trim()).then(signIn, fail);
     if (AUTH.step === "second") return second(AUTH.backup ? { backup_code: v.backup_code } : { code: v.code });
     if (AUTH.step === "setup") {
       if (v.password !== v.again) return fail(new Error("两次输入的密码不一样"));
       return open("/auth/setup", { token: v.token, email: v.email, password: v.password }).then(signIn, e => fail(e.code === 2009 || e.code === 2011 ? new Error(PW_TEXT(e.detail)) : e));
     }
-    e.target.querySelector("button").disabled = true;
     open("/auth/login", { email: v.email, password: v.password }).then(r => {
       if (r.token) return signIn(r);
       AUTH = { step: "second", status: AUTH.status, ticket: r.second_step.ticket, methods: r.second_step.methods, backup: false };
@@ -3412,7 +3433,8 @@ async function render(opts) {
     lastRender = Date.now();
   } catch (e) {
     if (my !== seq || !token) return;
-    if (quiet) return; // a background refresh that failed leaves the page as it was; the next one tries again
+    // a background refresh that failed leaves the page as it was; the next one tries again in the usual time
+    if (quiet) { lastRender = Date.now(); return; }
     app.innerHTML = shell({ title: "加载失败", body: `<div class="errbox"><span class="code">出错了</span><h2>这一页没能加载出来</h2><p>${esc(e.message)}</p><div class="acts"><button class="pri" data-act="retry">重试</button><a class="btn" href="#/zones">返回账户主页</a></div></div>` });
   } finally { if (my === seq) busy(false); }
 }
@@ -3487,6 +3509,18 @@ function swapQuietly(app, html) {
 // -------------------------------------------------------------- actions ----
 const byId = (list, id) => (C[list] || []).find(x => x.id === id) || {};
 const del = async (path, what) => { if (await confirmBox(`删除${what}？`, "删除后无法恢复。")) { await api("DELETE", path); toast("已删除"); render(); } };
+// <kv-query>
+// The query string of a KV write. A TTL typed in wins; without one, the expiry the key has (`keep`, unix seconds)
+// is sent again, because a write with neither makes the key never expire.
+function kvQuery(v, keep) {
+  const qs = new URLSearchParams();
+  if (v.ttl) qs.set("expiration_ttl", String(v.ttl));
+  else if (keep) qs.set("expiration", String(keep));
+  if (v.metadata && Object.keys(v.metadata).length) qs.set("metadata", JSON.stringify(v.metadata));
+  const q = qs.toString();
+  return q ? "?" + q : "";
+}
+// </kv-query>
 const A = {
   retry: render,
   autoRefresh: () => { try { localStorage.setItem("fucf_autorefresh", autoOn() ? "0" : "1"); } catch {} render(); },
@@ -3522,26 +3556,23 @@ const A = {
   ], {}, async v => {
     const key = String(v.key || "").trim();
     if (!key) throw new Error("Key 不能为空");
-    const qs = new URLSearchParams();
-    if (v.ttl) qs.set("expiration_ttl", String(v.ttl));
-    if (v.metadata && Object.keys(v.metadata).length) qs.set("metadata", JSON.stringify(v.metadata));
-    const q = qs.toString() ? "?" + qs.toString() : "";
-    await api("PUT", `/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(key)}${q}`, v.value || "", true);
+    await api("PUT", `/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(key)}${kvQuery(v)}`, v.value || "", true);
   }),
   kvView: async d => {
-    const val = await api("GET", `/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(d.key)}`).catch(() => "");
+    // read as bytes: a value that can't be read, or that the text box would change on saving, is not opened
+    const r = await authFetch(`/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(d.key)}`, {});
+    if (!r.ok) { const e = await r.json().catch(() => null); throw new Error(apiText((e && e.errors && e.errors[0] && e.errors[0].message) || "HTTP " + r.status)); }
+    let val;
+    try { val = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await r.arrayBuffer()); } catch { val = null; }
+    if (val === null || val.includes("\r")) throw new Error("这个值含有二进制数据或回车符，在这里编辑会改坏它");
     const item = (C.kvKeys || []).find(x => x.name === d.key) || {};
     openForm(`编辑 KV · ${d.key}`, [
       { k: "key", label: "Key", readonly: true },
       { k: "value", label: "Value", type: "textarea", tall: 1 },
       { k: "ttl", label: "更新 TTL（秒，>= 60，留空保持）", type: "number", opt: 1 },
       { k: "metadata", label: "Metadata (JSON)", type: "json" },
-    ], { key: d.key, value: typeof val === "string" ? val : JSON.stringify(val), metadata: item.metadata || {} }, async v => {
-      const qs = new URLSearchParams();
-      if (v.ttl) qs.set("expiration_ttl", String(v.ttl));
-      if (v.metadata && Object.keys(v.metadata).length) qs.set("metadata", JSON.stringify(v.metadata));
-      const q = qs.toString() ? "?" + qs.toString() : "";
-      await api("PUT", `/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(d.key)}${q}`, v.value || "", true);
+    ], { key: d.key, value: val, metadata: item.metadata || {} }, async v => {
+      await api("PUT", `/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(d.key)}${kvQuery(v, item.expiration)}`, v.value || "", true);
     });
   },
   kvDel: d => del(`/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(d.key)}`, `Key “${d.key}”`),
@@ -3659,9 +3690,13 @@ const A = {
     const lines = (pre.rules || []).map(r => `· ${r.name}`).join("\n") || "（没有可导入的规则）";
     const warn = [...(pre.problems || []).map(x => "无法保存：" + x), ...(pre.warnings || [])].join("\n");
     if (!(pre.rules || []).length) throw new Error(warn || "没有可导入的规则");
-    if (!(await confirmBox(`导入 ${pre.rules.length} 条规则？`, lines + (warn ? "\n\n没能完全照搬的地方：\n" + warn : ""), "导入", false))) throw new Error("已取消");
-    await api("POST", "/proxy/rules/caddy_import", { ...body, apply: true });
-  }, true),
+    // the question opens once this form has closed (it takes the form's place)
+    setTimeout(() => run(async () => {
+      if (!(await confirmBox(`导入 ${pre.rules.length} 条规则？`, lines + (warn ? "\n\n没能完全照搬的地方：\n" + warn : ""), "导入", false))) return;
+      await api("POST", "/proxy/rules/caddy_import", { ...body, apply: true });
+      toast("已保存"); render();
+    }), 0);
+  }, true, { quiet: true }),
   proxyDel: d => del("/proxy/rules/" + d.id, "这条代理规则"),
   zoneAdd: () => openForm("添加域名", [
     { k: "name", label: "域名", hint: "如 example.com" },
@@ -3918,7 +3953,8 @@ const A = {
       // asked once here so that a range the server refuses is told in the form
       await api("GET", `/zones/${S.zone}/web_analytics/summary?${waQuery(next)}`);
       Object.assign(WA, { zone: S.zone }, next);
-    }),
+      render();
+    }, false, { quiet: true }),
   wafExAdd: () => wafExForm(-1),
   wafExEdit: d => wafExForm(Number(d.i)),
   wafExDel: async d => {
@@ -3949,7 +3985,7 @@ const A = {
       setTimeout(() => showBox(`结果：${act}`, `<p>分数 <b>${ev.score}</b>${ev.bonus ? `（含整体加分 ${ev.bonus}）` : ""}，${esc({ high: "高", medium: "中", low: "低" }[ev.sensitivity] || ev.sensitivity)}灵敏度的线是 ${ev.threshold} 分。${r.rule_id ? `命中 ${esc(rule(r.rule_id))}（${esc(r.rule_id)}）${r.counts_for_auto_firewall ? "，会计入自动防火墙" : "，不计入自动防火墙"}。` : ""}</p>` +
         (notes.length ? `<ul class="hint">${notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : "") +
         (rows ? `<div class="tw"><table><thead><tr><th>位置</th><th>规则、特征分和原因</th><th>权重</th><th>得分</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="hint">没有字段命中任何规则。</p>`)), 50);
-    }, true),
+    }, true, { quiet: true }),
   pageShieldEdit: async () => {
     const s = await api("GET", `/zones/${S.zone}/page_shield`);
     openForm("Page Shield 脚本监控", [
@@ -4131,7 +4167,8 @@ const A = {
   sesDel: async d => { await api("DELETE", "/account/sessions/" + d.id); toast("已下线"); render(); },
   // d: from a record's ID box, a name and the one zone to start with (and DNS Write alone)
   tokAdd: async d => {
-    const zones = C.zones = await api("GET", "/zones?per_page=500").catch(() => C.zones || []);
+    // the list every page load fetches (all of them); asked again only when there is none yet
+    const zones = C.zones && C.zones.length ? C.zones : await api("GET", "/zones?per_page=1000").then(z => (C.zones = z), () => []);
     const groups = C.groups = C.groups && C.groups.length ? C.groups : await api("GET", "/user/tokens/permission_groups?per_page=200").catch(() => []);
     const preset = d && d.zone ? { name: d.name, zones: [d.zone], groups: groups.filter(g => g.name === "DNS Write").map(g => g.id) } : {};
     const scopeOf = g => (g.scopes || [""])[0];
@@ -5108,6 +5145,7 @@ async function copyText(text) {
   ta.remove(); if (back && back.focus) back.focus();
   if (!ok) throw new Error("copy");
 }
+const ACT_BUSY = new WeakSet(); // [data-act] elements whose action is running
 document.addEventListener("click", e => {
   const copy = e.target.closest("[data-copy]");
   if (copy) { copyText(copy.dataset.copy).then(() => toast("已复制"), () => toast("复制失败", true)); return; }
@@ -5120,9 +5158,14 @@ document.addEventListener("click", e => {
   const el = e.target.closest("[data-act]");
   if (!el) return;
   e.preventDefault();
+  // a second click while the first one's action still runs (a double click) does nothing
+  if (ACT_BUSY.has(el)) return;
+  ACT_BUSY.add(el);
   run(async () => {
-    if (el.dataset.act === "steerEdit") C.nodeNames = (await api("GET", "/nodes")).map(n => n.name);
-    await A[el.dataset.act](el.dataset);
+    try {
+      if (el.dataset.act === "steerEdit") C.nodeNames = (await api("GET", "/nodes")).map(n => n.name);
+      await A[el.dataset.act](el.dataset);
+    } finally { ACT_BUSY.delete(el); }
   });
 });
 document.addEventListener("change", e => {
@@ -7153,6 +7196,7 @@ const I18N_EN = {
   "（没有可导入的规则）": "(no rules to import)",
   "无法保存：": "Cannot save:",
   "没有可导入的规则": "No rules to import",
+  "这个值含有二进制数据或回车符，在这里编辑会改坏它": "This value holds binary data or carriage returns; editing it here would change it",
   "导入 {} 条规则？": "Import {} rules?",
   "没能完全照搬的地方：": "What could not be carried over exactly:",
   "导入": "Import",
