@@ -203,11 +203,41 @@ pub struct Opts {
     pub stop: Option<watch::Receiver<Option<u16>>>,
     /// Counts the relay as open while it lives.
     pub live: Option<Arc<AtomicUsize>>,
+    /// Books what goes to the visitor against the node's traffic allowance
+    /// (crate::limits), as a response body's bytes are.
+    pub meter: Option<Arc<crate::limits::Limits>>,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { keepalive: None, idle: IDLE, stop: None, live: None }
+        Opts { keepalive: None, idle: IDLE, stop: None, live: None, meter: None }
+    }
+}
+
+/// What a relay sends to the visitor between two bookings of it.
+const METER_EVERY: u64 = 1 << 20;
+
+/// Bytes not booked yet; what is left is booked when the direction ends.
+struct Unbooked {
+    limits: Option<Arc<crate::limits::Limits>>,
+    bytes: u64,
+}
+
+impl Unbooked {
+    fn add(&mut self, n: usize) {
+        let Some(limits) = &self.limits else { return };
+        self.bytes += n as u64;
+        if self.bytes >= METER_EVERY {
+            limits.add(std::mem::take(&mut self.bytes));
+        }
+    }
+}
+
+impl Drop for Unbooked {
+    fn drop(&mut self) {
+        if let Some(limits) = &self.limits {
+            limits.add(self.bytes);
+        }
     }
 }
 
@@ -275,8 +305,8 @@ pub async fn relay<C: Io + 'static, O: Io + 'static>(client: C, origin: O, opts:
     // to_origin: frames for the origin (written by the visitor-to-origin direction)
     let (to_origin, origin_rx) = mpsc::channel::<Inject>(4);
     let (to_client, client_rx) = mpsc::channel::<Inject>(4);
-    let up = pump(cr, ow, Side::Client, origin_rx, shared.clone());
-    let down = pump(or, cw, Side::Origin, client_rx, shared.clone());
+    let up = pump(cr, ow, Side::Client, origin_rx, shared.clone(), None);
+    let down = pump(or, cw, Side::Origin, client_rx, shared.clone(), opts.meter);
     tokio::pin!(up, down);
     let (mut up_done, mut down_done) = (false, false);
     let mut ended_at: Option<Instant> = None;
@@ -379,11 +409,12 @@ fn reason(code: u16) -> &'static str {
 /// Copy `src` to `dst` frame by frame, putting in what `inject` asks at frame
 /// boundaries. Ends when `src` ends (sending a Close first when `src` never
 /// did) or a write fails.
-async fn pump<R, W>(mut src: R, mut dst: W, side: Side, mut inject: mpsc::Receiver<Inject>, shared: Arc<Shared>)
+async fn pump<R, W>(mut src: R, mut dst: W, side: Side, mut inject: mpsc::Receiver<Inject>, shared: Arc<Shared>, meter: Option<Arc<crate::limits::Limits>>)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let mut unbooked = Unbooked { limits: meter, bytes: 0 };
     // frames we write to the origin are a client's: masked (RFC 6455 section 5.3)
     let masked = side == Side::Client;
     let mut parser = Parser::default();
@@ -406,6 +437,7 @@ where
                     Ok(n) => n,
                 };
                 shared.saw(side);
+                unbooked.add(n);
                 out.clear();
                 parser.feed(&buf[..n], &mut out);
                 if parser.opaque {

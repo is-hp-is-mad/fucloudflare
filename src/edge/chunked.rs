@@ -119,9 +119,7 @@ fn want(meta: &Entry, total: u64, cond: &Conditional) -> Want {
         return Want::NotModified;
     }
     // A range only applies to the version the client has a part of.
-    let same_version = cond.if_range.as_ref().is_none_or(|v| {
-        meta.headers.get(header::ETAG) == Some(v) || meta.headers.get(header::LAST_MODIFIED) == Some(v)
-    });
+    let same_version = cond.if_range.as_ref().is_none_or(|v| super::if_range_holds(v, &meta.headers));
     let range = cond.range.as_ref().filter(|_| same_version).and_then(|v| v.to_str().ok());
     match range.map(|r| cache::parse_range(r, total)) {
         Some(cache::Range::Part(first, last)) => Want::Part(first, last),

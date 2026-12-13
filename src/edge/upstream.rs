@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -24,6 +25,8 @@ use tokio_rustls::TlsConnector;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Origin pools kept at most (one per way of connecting: TLS mode, server name, ...).
+const MAX_CLIENTS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tls {
@@ -378,7 +381,8 @@ type HttpClient = Client<Connector, Body>;
 
 pub struct Upstream {
     /// One client per TLS mode, server name, h2 target, and SSRF guard modes.
-    clients: Mutex<HashMap<(Tls, String, Option<(String, u16)>, bool, bool), HttpClient>>,
+    /// The pools, by how they connect, with when each was last used.
+    clients: Mutex<HashMap<(Tls, String, Option<(String, u16)>, bool, bool), (HttpClient, std::time::Instant)>>,
     /// The fleet's addresses, for targets with `block_fleet`.
     fleet: Option<FleetCheck>,
     verify: Arc<ClientConfig>,
@@ -467,7 +471,8 @@ impl Upstream {
             t.block_fleet,
         );
         let mut clients = self.clients.lock().unwrap();
-        if let Some(c) = clients.get(&key) {
+        if let Some((c, used)) = clients.get_mut(&key) {
+            *used = std::time::Instant::now();
             return Ok(c.clone());
         }
         let tls = match t.tls {
@@ -509,10 +514,19 @@ impl Upstream {
             fallback,
             meter: self.meter.clone(),
         });
-        if clients.len() > 512 {
-            clients.clear(); // unbounded SNI variety: drop the pools and start over
+        if clients.len() >= MAX_CLIENTS {
+            // unbounded SNI variety: the pools not used lately go (their idle
+            // connections are closed by now), then the least recently used
+            clients.retain(|_, (_, used)| used.elapsed() < POOL_IDLE);
+            if clients.len() >= MAX_CLIENTS {
+                let mut by_use: Vec<_> = clients.iter().map(|(k, (_, used))| (*used, k.clone())).collect();
+                by_use.sort_unstable_by_key(|(used, _)| *used);
+                for (_, k) in by_use.into_iter().take(MAX_CLIENTS / 4) {
+                    clients.remove(&k);
+                }
+            }
         }
-        clients.insert(key, client.clone());
+        clients.insert(key, (client.clone(), std::time::Instant::now()));
         Ok(client)
     }
 
@@ -544,11 +558,75 @@ impl Upstream {
                 req.headers_mut().insert(*name, value);
             }
         }
-        match tokio::time::timeout(RESPONSE_TIMEOUT, client.request(req)).await {
-            Err(_) => Err(UpstreamError::Timeout),
-            Ok(Err(e)) => Err(classify(&e)),
-            Ok(Ok(resp)) => Ok(resp),
+        // The answer has RESPONSE_TIMEOUT from when the request is sent, its
+        // body included: a large upload takes what it takes, as long as it moves.
+        if hyper::body::Body::is_end_stream(req.body()) {
+            return match tokio::time::timeout(RESPONSE_TIMEOUT, client.request(req)).await {
+                Err(_) => Err(UpstreamError::Timeout),
+                Ok(Err(e)) => Err(classify(&e)),
+                Ok(Ok(resp)) => Ok(resp),
+            };
         }
+        let clock = Arc::new(SendClock { start: tokio::time::Instant::now(), last_ms: AtomicU64::new(0), on_visitor: AtomicBool::new(false) });
+        let req = req.map(|inner| http_body_util::BodyExt::boxed(Sending { inner, clock: clock.clone() }));
+        let answer = client.request(req);
+        tokio::pin!(answer);
+        let mut deadline = clock.start + RESPONSE_TIMEOUT;
+        loop {
+            match tokio::time::timeout_at(deadline, &mut answer).await {
+                Ok(Err(e)) => return Err(classify(&e)),
+                Ok(Ok(resp)) => return Ok(resp),
+                Err(_) => {
+                    let next = clock.start + Duration::from_millis(clock.last_ms.load(Ordering::Relaxed)) + RESPONSE_TIMEOUT;
+                    if next > tokio::time::Instant::now() {
+                        deadline = next;
+                        continue;
+                    }
+                    // nothing for a while from the visitor: not the origin's fault
+                    if clock.on_visitor.load(Ordering::Relaxed) {
+                        return Err(UpstreamError::Other("the request body stopped arriving from the visitor".into()));
+                    }
+                    return Err(UpstreamError::Timeout);
+                }
+            }
+        }
+    }
+}
+
+/// When the body of a request to an origin last moved (see [`Sending`]).
+struct SendClock {
+    start: tokio::time::Instant,
+    /// Milliseconds after `start` of the last piece taken (or of its end).
+    last_ms: AtomicU64,
+    /// The body is waiting for the visitor's next piece.
+    on_visitor: AtomicBool,
+}
+
+/// A request body that says when it last moved, so that the wait for the
+/// answer is counted from when the body was sent, not from its start.
+struct Sending {
+    inner: Body,
+    clock: Arc<SendClock>,
+}
+
+impl hyper::body::Body for Sending {
+    type Data = bytes::Bytes;
+    type Error = super::BoxError;
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, super::BoxError>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        let clock = &self.clock;
+        let pending = polled.is_pending();
+        clock.on_visitor.store(pending, Ordering::Relaxed);
+        if !pending {
+            clock.last_ms.store(clock.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+        polled
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
     }
 }
 

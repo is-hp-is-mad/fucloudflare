@@ -31,6 +31,9 @@ impl hyper::body::Body for ChannelBody {
 
 /// The most a request's decoded header section may hold over HTTP/3.
 const MAX_FIELD_SECTION: u64 = 64 << 10;
+/// QUIC connections a listener holds at once (each keeps more state than a
+/// TCP one: its streams, windows and congestion control).
+const MAX_CONNECTIONS: usize = 4096;
 /// How long a request stream has to send its header section.
 const HEADERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -49,9 +52,11 @@ pub fn endpoint(addr: SocketAddr, store: Arc<Store>) -> anyhow::Result<quinn::En
     // loss where the default (loss-based) controller collapses, and larger
     // windows let a high-latency connection fill its bandwidth.
     transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    // (what a visitor may send ahead is what this node may have to hold for it:
+    // uploads need far less room than downloads)
     transport.send_window(16 * 1024 * 1024);
-    transport.receive_window((16u32 * 1024 * 1024).into());
-    transport.stream_receive_window((4u32 * 1024 * 1024).into());
+    transport.receive_window((4u32 * 1024 * 1024).into());
+    transport.stream_receive_window((1024u32 * 1024).into());
     config.transport_config(Arc::new(transport));
     // the socket may come from the process before (see crate::handoff);
     // every datagram is counted, and dropped from banned sources (crate::edge::ddos)
@@ -67,9 +72,16 @@ pub async fn serve(endpoint: quinn::Endpoint, edge: Arc<Edge>) {
 
 pub async fn serve_with_proxy(endpoint: quinn::Endpoint, edge: Arc<Edge>, is_proxy: bool) {
     let port = endpoint.local_addr().map(|a| a.port()).unwrap_or(443);
+    let limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     while let Some(incoming) = endpoint.accept().await {
+        // past the limit a new connection is refused at once, not queued
+        let Ok(permit) = limit.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
         let edge = edge.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let Ok(conn) = incoming.await else { return };
             let peer = conn.remote_address();
             // its ClientHello, as read off its Initial packets (crate::edge::quic_hello)

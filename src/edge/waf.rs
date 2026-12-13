@@ -102,25 +102,40 @@ pub fn managed_match(info: &ReqInfo, body: Option<&[u8]>) -> Option<(String, Str
 
 const MAX_COUNTERS: usize = 100_000;
 
+/// What [`prune_counters`] brings the counters down to: well below
+/// [`MAX_COUNTERS`], so that it runs again only after many new keys.
+const PRUNE_TO: usize = MAX_COUNTERS / 4 * 3;
+
 /// Make room among the rate limit counters: first those whose window is
 /// over (each by its own rule's period), then, when a flood of keys still
-/// fills them, only the counters of the rule with the most of them, so that
-/// a flood against one zone's rule never resets another zone's counts.
+/// fills them, only the counters of the rules with the most of them (the
+/// largest first, as many as it takes), so that a flood against one zone's
+/// rule never resets another zone's counts.
 fn prune_counters(counters: &mut HashMap<(String, String), Counter>, now: Instant) {
     let live = |c: &Counter| c.blocked_until.is_some_and(|b| b > now) || now.saturating_duration_since(c.window_start) < c.period;
     counters.retain(|_, c| live(c));
-    if counters.len() <= MAX_COUNTERS {
+    if counters.len() <= PRUNE_TO {
         return;
     }
     let mut per_rule: HashMap<&str, usize> = HashMap::new();
     for (rule, _) in counters.keys() {
         *per_rule.entry(rule.as_str()).or_default() += 1;
     }
-    let Some(top) = per_rule.into_iter().max_by_key(|(_, n)| *n).map(|(r, _)| r.to_string()) else { return };
-    // its clients over the limit stay blocked, unless they alone are too many
-    counters.retain(|(rule, _), c| *rule != top || c.blocked_until.is_some_and(|b| b > now));
-    if counters.len() > MAX_COUNTERS {
-        counters.retain(|(rule, _), _| *rule != top);
+    let mut per_rule: Vec<(&str, usize)> = per_rule.into_iter().collect();
+    per_rule.sort_unstable_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let mut excess = counters.len() - PRUNE_TO;
+    let mut top = std::collections::HashSet::new();
+    for (rule, n) in per_rule {
+        if excess == 0 {
+            break;
+        }
+        top.insert(rule.to_string());
+        excess = excess.saturating_sub(n);
+    }
+    // their clients over the limit stay blocked, unless they alone are too many
+    counters.retain(|(rule, _), c| !top.contains(rule) || c.blocked_until.is_some_and(|b| b > now));
+    if counters.len() > PRUNE_TO {
+        counters.retain(|(rule, _), _| !top.contains(rule));
     }
 }
 
@@ -976,6 +991,22 @@ mod tests {
         assert_eq!(waf.count("zone-b-login", "198.51.100.8", 3, 600, 600), None);
         assert!(waf.count("zone-b-login", "198.51.100.8", 3, 600, 600).is_some(), "its count was kept");
         assert!(waf.counters.lock().unwrap().len() <= MAX_COUNTERS + 1, "memory stays bounded");
+    }
+
+    #[test]
+    fn pruning_makes_room_for_many_keys_at_once() {
+        let now = Instant::now();
+        let live = || Counter { window_start: now, started: 0, count: 1, blocked_until: None, period: Duration::from_secs(600) };
+        let mut counters = HashMap::new();
+        // many rules, none of them a flood on its own, all in their window
+        for i in 0..MAX_COUNTERS + 1 {
+            counters.insert((format!("rule-{}", i % 50), format!("k{i}")), live());
+        }
+        counters.insert(("small".to_string(), "k".to_string()), live());
+        prune_counters(&mut counters, now);
+        assert!(counters.len() <= PRUNE_TO, "{}", counters.len());
+        assert!(counters.len() > PRUNE_TO / 2, "only as many rules as it takes: {}", counters.len());
+        assert!(counters.contains_key(&("small".to_string(), "k".to_string())), "the smallest rule keeps its counts");
     }
 
     #[test]

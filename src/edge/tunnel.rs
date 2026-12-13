@@ -65,6 +65,8 @@ pub const FALLBACK_BODY: usize = 1 << 20;
 /// that address is refused whatever it sends.
 const MAX_FAILS: u32 = 20;
 const FAIL_WINDOW: Duration = Duration::from_secs(600);
+/// Addresses whose failures are counted at most.
+const MAX_FAILING: usize = 10_000;
 /// How long a signed relay or presence message is good for.
 pub(super) const SIGNED_FOR: i64 = 60;
 /// How long the answer of a client may take to start (as for origins).
@@ -428,14 +430,21 @@ impl Tunnels {
     }
 
     /// Has this address failed too often lately?
+    /// (Counted by address, an IPv6 one by its /64: a client has the whole of it.)
     fn barred(&self, ip: IpAddr) -> bool {
+        let ip = super::challenge::strike_key(ip);
         self.failures.lock().unwrap().get(&ip).is_some_and(|(since, n)| since.elapsed() < FAIL_WINDOW && *n >= MAX_FAILS)
     }
 
     fn failed(&self, ip: IpAddr) {
+        let ip = super::challenge::strike_key(ip);
         let mut f = self.failures.lock().unwrap();
-        if f.len() > 10_000 {
+        if f.len() >= MAX_FAILING && !f.contains_key(&ip) {
             f.retain(|_, (since, _)| since.elapsed() < FAIL_WINDOW);
+            // all of them still counting: memory stays bounded, a new address goes uncounted
+            if f.len() >= MAX_FAILING {
+                return;
+            }
         }
         let entry = f.entry(ip).or_insert((Instant::now(), 0));
         if entry.0.elapsed() >= FAIL_WINDOW {
@@ -742,7 +751,9 @@ impl Edge {
         if let Some(visitor_side) = visitor_side.filter(|_| parts.status == StatusCode::SWITCHING_PROTOCOLS) {
             let node_side = hyper::upgrade::on(Response::from_parts(parts.clone(), body));
             // the visitor's end of the WebSocket is here: this node keeps it alive
-            tokio::spawn(super::join_upgraded(visitor_side, node_side, true, self.ws_opts(true)));
+            let mut opts = self.ws_opts(true);
+            opts.meter = Some(self.limits.clone());
+            tokio::spawn(super::join_upgraded(visitor_side, node_side, true, opts));
             return Ok(Response::from_parts(parts, full(Bytes::new())));
         }
         strip_hop_by_hop(&mut parts.headers);
@@ -1028,7 +1039,7 @@ impl Edge {
         if !ssl || !upgrade {
             let kind = if !ssl { AttemptKind::NotTls } else { AttemptKind::NotUpgrade };
             note(kind, &format!("{:?} {}", req.version(), req.method()));
-            tracing::info!(client = %ip, tunnel = named.as_ref().map(|t| t.id.as_str()).unwrap_or("-"), "tunnel connect refused: {}", kind.code());
+            tracing::debug!(client = %ip, tunnel = named.as_ref().map(|t| t.id.as_str()).unwrap_or("-"), "tunnel connect refused: {}", kind.code());
             return None;
         }
         if self.tunnels.barred(ip) {
@@ -1040,7 +1051,7 @@ impl Edge {
         let Some(tunnel) = found else {
             self.tunnels.failed(ip);
             note(AttemptKind::WrongSecret, "");
-            tracing::info!(client = %ip, "tunnel connect refused: {}", if named.is_some() { "a wrong secret" } else { "no such tunnel" });
+            tracing::debug!(client = %ip, "tunnel connect refused: {}", if named.is_some() { "a wrong secret" } else { "no such tunnel" });
             return None;
         };
         if !self.tunnels.reserve(&tunnel.id) {
@@ -1899,6 +1910,36 @@ mod tests {
         assert!(t.barred(ip) && !t.barred("192.0.2.8".parse().unwrap()));
         t.failures.lock().unwrap().get_mut(&ip).unwrap().0 = Instant::now() - FAIL_WINDOW;
         assert!(!t.barred(ip), "the window passes");
+    }
+
+    #[test]
+    fn failures_of_an_ipv6_client_count_by_its_64_and_stay_bounded() {
+        let t = Tunnels::default();
+        // one /64, a different address each time: one count
+        for i in 0..MAX_FAILS {
+            t.failed(format!("2001:db8:1:2::{:x}", i + 1).parse().unwrap());
+        }
+        assert!(t.barred("2001:db8:1:2:ffff::9".parse().unwrap()), "any address of the /64");
+        assert!(!t.barred("2001:db8:1:3::1".parse().unwrap()), "the next /64 is another client");
+        // full of addresses all still counting: a new one is not added
+        {
+            let mut f = t.failures.lock().unwrap();
+            for i in 0..MAX_FAILING as u32 {
+                f.insert(IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i)), (Instant::now(), 1));
+            }
+        }
+        let before = t.failures.lock().unwrap().len();
+        t.failed("192.0.2.200".parse().unwrap());
+        assert_eq!(t.failures.lock().unwrap().len(), before, "bounded");
+        // an address already counted still is
+        t.failed("10.0.0.1".parse().unwrap());
+        assert_eq!(t.failures.lock().unwrap()[&"10.0.0.1".parse::<IpAddr>().unwrap()].1, 2);
+        // once their window is over, they make room
+        for v in t.failures.lock().unwrap().values_mut() {
+            v.0 = Instant::now() - FAIL_WINDOW;
+        }
+        t.failed("192.0.2.200".parse().unwrap());
+        assert_eq!(t.failures.lock().unwrap().len(), 1);
     }
 
     #[test]
