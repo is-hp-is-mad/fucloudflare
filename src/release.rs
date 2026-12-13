@@ -1441,6 +1441,19 @@ impl Releases {
         Some((bytes, true))
     }
 
+    /// Once no roll-out goes on (its own, or one this node passes on), the
+    /// compressed binary is not kept: it is as large as the release. A node
+    /// that asks for it later still gets it, compressed again.
+    fn forget_packed(&self) {
+        let rolling = match self.target.lock().unwrap().as_ref() {
+            Some(target) => target.outcome == Outcome::Rolling,
+            None => self.relayed().is_some_and(|plan| !matches!(plan["phase"]["phase"].as_str(), Some("done" | "failed" | "idle"))),
+        };
+        if !rolling {
+            self.packed.lock().unwrap().take();
+        }
+    }
+
     /// What a replica is told about the release with every poll: the
     /// release, whether it is that node's turn, and (for the peers to pass
     /// on) the whole plan: who coordinates, which node has leave, the phase.
@@ -1509,6 +1522,7 @@ impl Releases {
     /// do now, if anything: take the release (`Update`) or go back (`Revert`).
     fn turn(&self, peers: &[PeerView], now: Instant) -> Option<(Leave, String)> {
         let (action, to_persist) = self.turn_inner(peers, now);
+        self.forget_packed();
         if let Some(target_snap) = to_persist {
             self.persist(&target_snap);
         }
@@ -1561,6 +1575,7 @@ impl Releases {
                 None => Vec::new(),
             };
             let (action, to_persist) = self.turn_inner(&peers, Instant::now());
+            self.forget_packed();
             if let Some(snap) = to_persist {
                 let this = self.clone();
                 let _ = tokio::task::spawn_blocking(move || this.persist(&snap)).await;
@@ -2055,6 +2070,14 @@ mod tests {
         let (again, _) = releases.binary_packed(&sha).unwrap();
         assert_eq!(again.as_ptr(), packed.as_ptr());
         assert!(releases.binary_packed(&sha256_hex(b"something else")).is_none());
+        // kept while the release rolls out; gone once it is done, and made again when asked for
+        releases.forget_packed();
+        assert!(releases.packed.lock().unwrap().is_some());
+        releases.end_for_test(Outcome::Done);
+        releases.forget_packed();
+        assert!(releases.packed.lock().unwrap().is_none());
+        let (later, _) = releases.binary_packed(&sha).unwrap();
+        assert_eq!(later, packed);
         let _ = std::fs::remove_dir_all(dir);
     }
 
