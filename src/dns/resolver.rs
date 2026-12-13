@@ -41,7 +41,7 @@ const NEGATIVE_TTL: u32 = 1800;
 const NS_TTL: u32 = 86400;
 const MAX_CNAME_CHAIN: usize = 8;
 /// TTL of addresses answered in place of a CNAME at the apex.
-const FLATTENED_TTL: u32 = 60;
+pub(super) const FLATTENED_TTL: u32 = 60;
 /// Out of a hundred answers of a `fastest` steering rule, how many go to a
 /// node picked at random: every candidate keeps being measured, and a node
 /// that got faster is found out.
@@ -102,17 +102,30 @@ impl Flattener {
         *self.table.write().unwrap() = table;
     }
 
-    /// Keep the table current: once a minute, and whenever the configuration changes.
+    /// Keep the table current: once a minute, and whenever the configuration
+    /// comes to refer to targets it did not before.
     pub async fn run(self: Arc<Self>, store: Arc<Store>) {
         let mut changes = store.subscribe();
+        let mut last = HashSet::new();
+        let mut due = true;
+        let mut next = tokio::time::Instant::now();
         loop {
-            self.refresh(&store.snapshot()).await;
+            if due {
+                let snap = store.snapshot();
+                last = external_targets(&snap);
+                self.refresh(&snap).await;
+                next = tokio::time::Instant::now() + Duration::from_secs(60);
+            }
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                _ = tokio::time::sleep_until(next) => due = true,
                 changed = changes.changed() => {
                     if changed.is_err() {
                         return;
                     }
+                    // changes come in bursts; most of them touch no CNAME target
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    changes.borrow_and_update();
+                    due = external_targets(&store.snapshot()) != last;
                 }
             }
         }
@@ -173,7 +186,11 @@ pub fn query_count(zone_id: &str) -> QueryCount {
     QUERIES.lock().unwrap().get(zone_id).cloned().unwrap_or_default()
 }
 
-fn counted(zone_id: &str, qtype: u16, rcode: u16) {
+/// Query types counted by name per zone; the rest (whatever numbers a
+/// client makes up) count together as `other`.
+const MAX_COUNTED_TYPES: usize = 32;
+
+fn counted(snap: &Snapshot, zone_id: &str, qtype: u16, rcode: u16) {
     let answer = match rcode {
         0 => "NOERROR".to_string(),
         rcode::NXDOMAIN => "NXDOMAIN".to_string(),
@@ -181,9 +198,15 @@ fn counted(zone_id: &str, qtype: u16, rcode: u16) {
         other => format!("RCODE{other}"),
     };
     let mut queries = QUERIES.lock().unwrap();
+    if queries.len() > snap.zones.len() {
+        // a zone was deleted: its counts go with it
+        queries.retain(|id, _| snap.zones.contains_key(id));
+    }
     let count = queries.entry(zone_id.to_string()).or_default();
     count.total += 1;
-    *count.by_type.entry(wire::type_name(qtype)).or_default() += 1;
+    let name = wire::type_name(qtype);
+    let name = if count.by_type.len() < MAX_COUNTED_TYPES || count.by_type.contains_key(&name) { name } else { "other".to_string() };
+    *count.by_type.entry(name).or_default() += 1;
     *count.by_rcode.entry(answer).or_default() += 1;
 }
 
@@ -284,34 +307,18 @@ impl Resolver {
             let client = q.ecs.map(|e| e.addr).unwrap_or(peer.to_canonical());
             let mut by_location = false;
             self.answer(&q.qname, q.qtype, client, &mut by_location, &mut resp);
-            if let Some(z) = self.store.snapshot().find_zone(&q.qname) {
-                counted(&z.zone.id, q.qtype, resp.rcode);
+            let snap = self.store.snapshot();
+            if let Some(z) = snap.find_zone(&q.qname) {
+                counted(&snap, &z.zone.id, q.qtype, resp.rcode);
             }
             if resp.do_bit && resp.aa {
-                let snap = self.store.snapshot();
                 if let Some(z) = snap.find_zone(&q.qname) {
                     if let Some(signer) = &z.dnssec {
                         let now = chrono::Utc::now().timestamp() as u32;
-                        if resp.rcode == rcode::NXDOMAIN {
+                        if let Some(nsec) = self.denial(&snap, z, &q.qname, q.qtype, &resp) {
                             // RFC 4470 Black Lies: minimal NSEC proves non-existence without zone walking.
                             resp.rcode = 0;
-                            resp.authority.push(super::dnssec::DnssecSigner::minimal_nsec(&q.qname, &[], NEGATIVE_TTL));
-                        } else if resp.rcode == 0 && resp.answers.is_empty() {
-                            let mut types = Vec::new();
-                            if q.qname == z.zone.name {
-                                types.extend_from_slice(&[rtype::SOA, rtype::NS, rtype::DNSKEY]);
-                            }
-                            for r in z.records_for(&q.qname) {
-                                if let Some(rt) = wire::type_from_str(&r.rtype) {
-                                    types.push(rt);
-                                }
-                            }
-                            if snap.deployment.ns_addrs.contains_key(&q.qname) {
-                                types.retain(|&t| t != rtype::A && t != rtype::AAAA);
-                                types.extend_from_slice(&[rtype::A, rtype::AAAA]);
-                            }
-                            types.retain(|&t| t != q.qtype);
-                            resp.authority.push(super::dnssec::DnssecSigner::minimal_nsec(&q.qname, &types, NEGATIVE_TTL));
+                            resp.authority.push(nsec);
                         }
                         signer.sign_section(&mut resp.answers, now);
                         signer.sign_section(&mut resp.authority, now);
@@ -321,6 +328,59 @@ impl Resolver {
             resp.ecs = q.ecs.map(|e| (e, if by_location { e.source_prefix } else { 0 }));
         }
         Some(resp.encode(max))
+    }
+
+    /// The NSEC record that proves a negative answer (NXDOMAIN or NODATA),
+    /// if `resp` is one. It goes on the name the answer ends at: the qname,
+    /// or the last name of the CNAME chain followed inside the zone. Its
+    /// type bitmap lists the types that name answers with, which for a
+    /// proxied or flattened name are not the CNAME stored there.
+    fn denial(&self, snap: &Snapshot, z: &ZoneSnap, qname: &str, qtype: u16, resp: &Response) -> Option<RR> {
+        let negative = resp.rcode == rcode::NXDOMAIN
+            || resp.rcode == 0 && resp.authority.iter().any(|rr| matches!(rr.data, RData::Soa { .. }));
+        if !negative {
+            return None;
+        }
+        let mut name = qname;
+        for _ in 0..MAX_CNAME_CHAIN {
+            let next = resp.answers.iter().find_map(|rr| match &rr.data {
+                RData::Cname(target) if rr.name == name => Some(target.as_str()),
+                _ => None,
+            });
+            match next {
+                Some(target) => name = target,
+                None => break,
+            }
+        }
+        if resp.rcode == rcode::NXDOMAIN {
+            return Some(super::dnssec::DnssecSigner::minimal_nsec(name, &[], NEGATIVE_TTL));
+        }
+        let apex = name == z.zone.name;
+        let mut types = Vec::new();
+        if apex {
+            types.extend_from_slice(&[rtype::SOA, rtype::NS, rtype::DNSKEY]);
+        }
+        let records = z.records_for(name);
+        let has_edge = !snap.nodes.is_empty() || !self.edge_v4.is_empty() || !self.edge_v6.is_empty();
+        let proxied = has_edge && !z.zone.paused && records.iter().any(|r| r.proxied);
+        for r in records {
+            match wire::type_from_str(&r.rtype) {
+                // a proxied CNAME is never shown, nor is one at the apex: addresses are
+                Some(rtype::CNAME) if proxied || apex => types.extend_from_slice(&[rtype::A, rtype::AAAA]),
+                Some(rt) => types.push(rt),
+                None => {}
+            }
+        }
+        if proxied || has_edge && z.spectrum_names.contains(name) || snap.deployment.ns_addrs.contains_key(name) {
+            types.extend_from_slice(&[rtype::A, rtype::AAAA]);
+        }
+        if proxied && !self.https_rrs(name, z.zone.settings.http3).is_empty() {
+            types.push(rtype::HTTPS);
+        }
+        types.sort_unstable();
+        types.dedup();
+        types.retain(|&t| t != qtype);
+        Some(super::dnssec::DnssecSigner::minimal_nsec(name, &types, NEGATIVE_TTL))
     }
 
     /// Pick the edge nodes for a client. In order: the zone's pinned nodes
@@ -744,7 +804,8 @@ impl Resolver {
 
         let has_edge = !(edges.v4.is_empty() && edges.v6.is_empty());
         let spectrum = has_edge && z.spectrum_names.contains(node);
-        if is_addr && (spectrum || has_edge && !zone.paused && records.iter().any(|r| r.proxied)) {
+        let proxied = has_edge && !zone.paused && records.iter().any(|r| r.proxied);
+        if is_addr && (spectrum || proxied) {
             // Hide the origin: hand out our edge addresses instead.
             let rr = |data| RR { name: owner.to_string(), ttl: self.edge_ttl.min(AUTO_TTL), data };
             if qtype == rtype::A {
@@ -752,9 +813,14 @@ impl Resolver {
             } else {
                 out.extend(edges.v6.iter().map(|ip| rr(RData::Aaaa(*ip))));
             }
-        } else if qtype == rtype::HTTPS && has_edge && !zone.paused && records.iter().any(|r| r.proxied) {
+        } else if qtype == rtype::HTTPS && proxied {
             out.extend(self.https_rrs(owner, zone.settings.http3));
         } else if let Some(c) = records.iter().find(|r| r.rtype == "CNAME").filter(|_| node != zone.name) {
+            if proxied {
+                // The CNAME of a proxied name points at the origin: never
+                // shown, for any type. The name answers A/AAAA/HTTPS only.
+                return Step::NoData;
+            }
             if let Some(rr) = to_rr(c, owner) {
                 if qtype != rtype::CNAME {
                     return Step::Cname(rr, c.content.clone());
@@ -805,6 +871,16 @@ impl Resolver {
             }
         }
         Vec::new()
+    }
+}
+
+impl Resolver {
+    /// The A and AAAA data a CNAME at a zone's apex to `target` stands for,
+    /// with `v4`/`v6` as the edge (for a zone transfer, which cannot carry
+    /// the CNAME itself next to the apex's SOA and NS).
+    pub(super) fn flattened_all(&self, target: &str, v4: &[Ipv4Addr], v6: &[Ipv6Addr], public_only: bool) -> Vec<RData> {
+        let edges = Edges { v4: v4.to_vec(), v6: v6.to_vec(), by_location: false, blocked: false };
+        [rtype::A, rtype::AAAA].into_iter().flat_map(|t| self.flattened(target, t, &edges, public_only)).collect()
     }
 }
 
@@ -1140,6 +1216,81 @@ mod tests {
         // without edge nodes configured, proxied records resolve to the origin
         let plain = Resolver { store: r.store.clone(), edge_v4: vec![], edge_v6: vec![], geo: Arc::new(Geo::default()), health: Arc::default(), cname_base: None, name_servers: vec![], h3_port: None, h3_front: None, edge_ttl: 60, flat: Arc::default(), limits: Arc::default(), accelerate: false, rtt: Arc::default() };
         assert!(contains(&ask(&plain, "app.example.com", rtype::A), &[198, 51, 100, 9]));
+    }
+
+    #[test]
+    fn a_proxied_cname_never_shows_its_origin() {
+        let r = setup();
+        let z = r.store.snapshot().find_zone("example.com").unwrap().zone.id.clone();
+        let mut cdn = rec("cdn", "CNAME", "origin.elsewhere.net");
+        cdn.proxied = true;
+        r.store.create_record(&z, cdn).unwrap();
+        let mut wild = rec("*.pw", "CNAME", "origin.elsewhere.net");
+        wild.proxied = true;
+        r.store.create_record(&z, wild).unwrap();
+        for name in ["cdn.example.com", "x.pw.example.com"] {
+            let m = ask(&r, name, rtype::A);
+            assert!(m.an == 1 && contains(&m, &[203, 0, 113, 10]) && !contains(&m, b"origin"), "{name}");
+            for qtype in [rtype::TXT, rtype::CNAME, rtype::MX, rtype::CAA, rtype::AAAA] {
+                let m = ask(&r, name, qtype);
+                assert_eq!((m.rcode, m.an, m.ns), (0, 0, 1), "{name} {qtype}: no data");
+                assert!(!contains(&m, b"origin"), "{name} {qtype}: the origin stays hidden");
+            }
+        }
+        // a paused zone hands out its records as they are
+        r.store.set_zone_paused(&z, true).unwrap();
+        assert_eq!(ask(&r, "cdn.example.com", rtype::TXT).an, 1);
+    }
+
+    #[test]
+    fn a_denial_goes_on_the_end_of_the_chain_and_lists_what_the_name_answers() {
+        let r = setup();
+        let z = r.store.snapshot().find_zone("example.com").unwrap().zone.id.clone();
+        let mut cdn = rec("cdn", "CNAME", "origin.elsewhere.net");
+        cdn.proxied = true;
+        r.store.create_record(&z, cdn).unwrap();
+        r.store.create_record(&z, rec("chain", "CNAME", "mail.example.com")).unwrap();
+        r.store.create_record(&z, rec("dangling", "CNAME", "none.example.com")).unwrap();
+        let flat = r.store.create_zone("flat.org").unwrap().id;
+        r.store.create_record(&flat, rec("@", "CNAME", "mail.example.com")).unwrap();
+        let proof = |name: &str, qtype: u16| {
+            let mut resp = Response::default();
+            r.answer(name, qtype, PEER, &mut false, &mut resp);
+            let snap = r.store.snapshot();
+            let nsec = r.denial(&snap, snap.find_zone(name).unwrap(), name, qtype, &resp)?;
+            match nsec.data {
+                RData::Nsec { types, .. } => Some((nsec.name, types)),
+                _ => unreachable!(),
+            }
+        };
+        let (a, aaaa, https, rrsig, nsec) = (rtype::A, rtype::AAAA, rtype::HTTPS, rtype::RRSIG, rtype::NSEC);
+        // positive answers need none
+        assert_eq!(proof("chain.example.com", a), None);
+        assert_eq!(proof("ext.example.com", rtype::TXT), None, "the chain leaves the zone: not ours to deny");
+        // NODATA and NXDOMAIN at the end of an in-zone chain
+        assert_eq!(proof("chain.example.com", rtype::TXT), Some(("mail.example.com".into(), vec![a, rrsig, nsec])));
+        assert_eq!(proof("dangling.example.com", a), Some(("none.example.com".into(), vec![rrsig, nsec])));
+        assert_eq!(proof("app.example.com", rtype::TXT), Some(("app.example.com".into(), vec![a, aaaa, rrsig, nsec])));
+        // a proxied CNAME and a flattened one show as the addresses they answer with
+        assert_eq!(proof("cdn.example.com", rtype::TXT), Some(("cdn.example.com".into(), vec![a, aaaa, rrsig, nsec])));
+        let (name, types) = proof("flat.org", rtype::TXT).unwrap();
+        assert_eq!((name.as_str(), types), ("flat.org", vec![a, rtype::NS, rtype::SOA, aaaa, rtype::DNSKEY, rrsig, nsec]));
+        // with HTTP/3 advertised, the HTTPS record is one of them
+        let with_h3 = Resolver { h3_port: Some(443), ..setup() };
+        let mut resp = Response::default();
+        with_h3.answer("app.example.com", rtype::TXT, PEER, &mut false, &mut resp);
+        let snap = with_h3.store.snapshot();
+        let got = with_h3.denial(&snap, snap.find_zone("app.example.com").unwrap(), "app.example.com", rtype::TXT, &resp).unwrap();
+        assert!(matches!(got.data, RData::Nsec { ref types, .. } if types.contains(&https)));
+
+        // signed end to end: a chain that ends in nothing is a NOERROR proof
+        r.store.set_dnssec(&z, true).unwrap();
+        let mut q = query(1, "dangling.example.com", rtype::A, true);
+        let at = q.len() - 4;
+        q[at] |= 0x80; // DO
+        let raw = r.handle(&q, false, PEER).unwrap();
+        assert_eq!(raw[3] & 0xF, 0);
+        assert!(raw.windows(2).any(|w| w == [0, 47]), "an NSEC in the authority section");
     }
 
     #[test]

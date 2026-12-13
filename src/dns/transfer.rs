@@ -7,7 +7,7 @@
 //! name is transferred with the addresses of every edge node (no steering
 //! there). A zone signed here (online, per query) is not transferred.
 
-use super::resolver::{ns_rrs, soa, to_rr, Resolver};
+use super::resolver::{ns_rrs, soa, to_rr, Resolver, FLATTENED_TTL};
 use super::wire::{self, rcode, rtype, RData, Response, RR};
 use crate::store::Store;
 use std::collections::{HashMap, HashSet};
@@ -82,7 +82,16 @@ pub fn axfr(resolver: &Resolver, buf: &[u8], peer: IpAddr) -> Option<Vec<Vec<u8>
             rrs.extend(v4.iter().map(|ip| RR { name: owner.clone(), ttl: 300, data: RData::A(*ip) }));
             rrs.extend(v6.iter().map(|ip| RR { name: owner.clone(), ttl: 300, data: RData::Aaaa(*ip) }));
         }
-        let shown = records.iter().filter(|r| !(proxied && matches!(r.rtype.as_str(), "A" | "AAAA" | "CNAME")));
+        let apex = *owner == z.zone.name;
+        if !proxied && apex {
+            // a CNAME cannot stand next to the apex's SOA and NS: a secondary
+            // gets the addresses it is flattened to (none known: nothing)
+            if let Some(c) = records.iter().find(|r| r.rtype == "CNAME") {
+                let flat = resolver.flattened_all(&c.content, &v4, &v6, z.zone.restricted_origins);
+                rrs.extend(flat.into_iter().map(|data| RR { name: owner.clone(), ttl: FLATTENED_TTL, data }));
+            }
+        }
+        let shown = records.iter().filter(|r| !(proxied && matches!(r.rtype.as_str(), "A" | "AAAA")) && !((proxied || apex) && r.rtype == "CNAME"));
         rrs.extend(shown.filter_map(|r| to_rr(r, owner)));
     }
     rrs.push(soa(z));
@@ -170,6 +179,33 @@ mod tests {
         }
         assert!(allowed(&["192.0.2.0/24".into()], "::ffff:192.0.2.7".parse().unwrap()) && !allowed(&["192.0.2.0/24".into()], "192.0.3.7".parse().unwrap()));
         assert!(valid("2001:db8::/32") && !valid("192.0.2.1/33") && !valid("example.com"));
+    }
+
+    #[test]
+    fn a_cname_at_the_apex_is_transferred_as_its_addresses() {
+        let store = temp_store();
+        let hosted = store.create_zone("example.com").unwrap().id;
+        store.create_record(&hosted, rec("host", "A", "192.0.2.44")).unwrap();
+        let flat = store.create_zone("flat.org").unwrap();
+        store.create_record(&flat.id, rec("@", "CNAME", "host.example.com")).unwrap();
+        store.create_record(&flat.id, rec("@", "TXT", "hello")).unwrap();
+        store.update_setting(&flat.id, "dns_transfer_to", json!(["192.0.2.53"])).unwrap();
+        let unknown = store.create_zone("unknown.org").unwrap();
+        store.create_record(&unknown.id, rec("@", "CNAME", "nowhere.invalid")).unwrap();
+        store.update_setting(&unknown.id, "dns_transfer_to", json!(["192.0.2.53"])).unwrap();
+        let r = Resolver { store: Arc::new(store), edge_v4: vec!["203.0.113.10".parse().unwrap()], edge_v6: vec![], geo: Arc::default(), health: Arc::default(), cname_base: None, name_servers: vec![], h3_port: None, h3_front: None, edge_ttl: 60, flat: Arc::default(), limits: Arc::default(), accelerate: false, rtt: Arc::default() };
+        let has = |m: &[u8], bytes: &[u8]| m.windows(bytes.len()).any(|w| w == bytes);
+        let count = |m: &[u8]| u16::from_be_bytes([m[6], m[7]]);
+        let secondary = "192.0.2.53".parse().unwrap();
+        let got = axfr(&r, &query(7, "flat.org", rtype::AXFR, false), secondary).unwrap();
+        let m = &got[0];
+        // SOA, NS, the flattened address, the text record, SOA; no CNAME
+        assert_eq!(count(m), 4 + flat.name_servers.len() as u16);
+        assert!(has(m, &[192, 0, 2, 44]) && has(m, b"hello") && !has(m, b"\x04host"));
+        // nothing known of the target: left out
+        let got = axfr(&r, &query(7, "unknown.org", rtype::AXFR, false), secondary).unwrap();
+        assert_eq!(count(&got[0]), 2 + unknown.name_servers.len() as u16);
+        assert!(!has(&got[0], b"nowhere"));
     }
 
     #[test]

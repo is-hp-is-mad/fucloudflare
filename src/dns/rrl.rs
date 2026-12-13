@@ -47,9 +47,7 @@ fn check_at(now: u64, per_second: u32, peer: IpAddr, reply: &[u8]) -> Verdict {
         hasher.finish()
     };
     let mut sent = SENT.lock().unwrap();
-    if sent.len() > 200_000 {
-        sent.retain(|_, (second, _)| *second == now);
-    }
+    prune(&mut sent, now);
     let entry = sent.entry((network, name)).or_insert((now, 0));
     if entry.0 != now {
         *entry = (now, 0);
@@ -59,6 +57,23 @@ fn check_at(now: u64, per_second: u32, peer: IpAddr, reply: &[u8]) -> Verdict {
         None | Some(0) => Verdict::Send,
         Some(over) if over % 2 == 1 => Verdict::Truncate,
         Some(_) => Verdict::Drop,
+    }
+}
+
+/// Networks and names counted at most (some 10 MB).
+const MAX_KEYS: usize = 200_000;
+
+/// Keep the counts within [`MAX_KEYS`]: those of earlier seconds go first;
+/// should this second's alone be too many (a flood of names), they go too,
+/// rather than every further answer looking through all of them again.
+fn prune(sent: &mut HashMap<(u128, u64), (u64, u32)>, now: u64) {
+    if sent.len() <= MAX_KEYS {
+        return;
+    }
+    sent.retain(|_, (second, _)| *second == now);
+    if sent.len() > MAX_KEYS {
+        sent.clear();
+        sent.shrink_to(MAX_KEYS / 8);
     }
 }
 
@@ -115,5 +130,18 @@ mod tests {
         let short = truncated(&a).unwrap();
         assert_eq!((short.len(), short[2] & 0x02, &short[6..12], &short[..2]), (a.len() - 16, 0x02, &[0u8; 6][..], &a[..2]));
         assert_eq!(truncated(&[0; 5]), None);
+    }
+
+    #[test]
+    fn the_counts_stay_bounded_even_when_all_of_them_are_current() {
+        let mut sent: HashMap<(u128, u64), (u64, u32)> = (0..MAX_KEYS as u64).map(|i| ((i as u128, i), (if i % 2 == 0 { 7 } else { 8 }, 1))).collect();
+        prune(&mut sent, 8);
+        assert_eq!(sent.len(), MAX_KEYS, "within the bound: nothing to do");
+        sent.insert((u128::MAX, 0), (8, 1));
+        prune(&mut sent, 8);
+        assert_eq!(sent.len(), MAX_KEYS / 2 + 1, "the earlier second goes");
+        sent.extend((0..MAX_KEYS as u64).map(|i| ((i as u128 + (1 << 64), i), (8, 1))));
+        prune(&mut sent, 8);
+        assert!(sent.is_empty(), "this second's alone are too many: all go");
     }
 }
