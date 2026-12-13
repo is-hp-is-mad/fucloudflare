@@ -207,6 +207,10 @@ pub async fn probe(addr: std::net::SocketAddr, sni: Option<&str>, tls: &tokio_ru
 /// down after three consecutive failures and up again after two successes.
 /// A node awaiting its first probes is marked up by two successes too, and
 /// (where the configuration can be written) loses that mark for good.
+/// A node whose last two or more probes succeeded is probed every 20
+/// seconds, any other (failing, down, unknown) every 10. A node that dies
+/// is out of the answers after at most 20 + 10 + 10 seconds plus three probe
+/// timeouts (about 52 s; with every node probed every 10 s: about 42 s).
 pub async fn health_checker(store: std::sync::Arc<crate::store::Store>, health: std::sync::Arc<Health>, sni: Option<String>) {
     use std::time::Duration;
     let tls = match crate::edge::tls::client_config(false) {
@@ -217,10 +221,15 @@ pub async fn health_checker(store: std::sync::Arc<crate::store::Store>, health: 
         }
     };
     let mut streak: HashMap<String, i32> = HashMap::new();
+    let mut round: u64 = 0;
     loop {
+        round += 1;
         let nodes = store.snapshot().nodes.clone();
+        streak.retain(|name, _| nodes.iter().any(|n| &n.name == name));
         let awaiting: HashMap<String, String> = nodes.iter().filter(|n| n.awaiting_probe).map(|n| (n.name.clone(), n.id.clone())).collect();
-        let probes = nodes.into_iter().map(|n| {
+        let settled = |name: &str| streak.get(name).is_some_and(|s| *s >= 2);
+        let due: Vec<_> = nodes.into_iter().filter(|n| round % 2 == 0 || !settled(&n.name)).collect();
+        let probes = due.into_iter().map(|n| {
             let (tls, sni) = (tls.clone(), sni.clone());
             async move {
                 let addr: Option<IpAddr> = n.ipv4.map(Into::into).or(n.ipv6.map(Into::into));
