@@ -109,16 +109,32 @@ pub fn save(dir: &Path, bytes: &[u8], keep: usize) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Every `every`, a backup into `dir`.
+/// Where the stores stand: a backup taken at the same revisions holds the same.
+fn revisions(providers: &[Arc<dyn SyncProvider>]) -> Vec<(u64, String)> {
+    providers.iter().map(|p| (p.current_rev(), p.epoch())).collect()
+}
+
+/// Every `every`, a backup into `dir` (none while nothing changed since the
+/// last one this process wrote; the first after a start always).
 pub fn spawn(dir: PathBuf, every: std::time::Duration, keep: usize, providers: Vec<Arc<dyn SyncProvider>>, node: String) {
     tokio::spawn(async move {
         // the first one a few minutes after start: the replica has filled up by then
         tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        let mut last: Option<Vec<(u64, String)>> = None;
         loop {
+            let now = revisions(&providers);
+            if last.as_ref() == Some(&now) {
+                tracing::debug!("backup: nothing changed since the last one");
+                tokio::time::sleep(every).await;
+                continue;
+            }
             let (dir, providers, node) = (dir.clone(), providers.clone(), node.clone());
             let done = tokio::task::spawn_blocking(move || take(&providers, &node).and_then(|b| save(&dir, &b, keep).map_err(|e| e.to_string()).map(|p| (p, b.len())))).await;
             match done {
-                Ok(Ok((path, size))) => tracing::info!("backup: {} ({size} bytes)", path.display()),
+                Ok(Ok((path, size))) => {
+                    tracing::info!("backup: {} ({size} bytes)", path.display());
+                    last = Some(now);
+                }
                 Ok(Err(e)) => tracing::warn!("backup failed: {e}"),
                 Err(e) => tracing::warn!("backup failed: {e}"),
             }
@@ -146,6 +162,12 @@ mod tests {
         accounts.set_api_token_secret("test-fleet-token");
         let providers: Vec<Arc<dyn SyncProvider>> = vec![store.clone(), accounts.clone()];
         let bytes = take(&providers, "au").unwrap();
+        // nothing changed: the same revisions; a change: others
+        let at = revisions(&providers);
+        assert_eq!(revisions(&providers), at);
+        let other = store.create_zone("example.org").unwrap();
+        assert_ne!(revisions(&providers), at);
+        store.delete_zone(&other.id).unwrap();
         // the secret that seals sign-in tickets and hand-off codes stays behind
         let taken = read(&bytes).unwrap();
         let text = serde_json::to_string(&taken).unwrap();

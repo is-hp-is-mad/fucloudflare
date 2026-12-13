@@ -170,8 +170,11 @@ impl SiteAcme {
     pub fn due(&self, now: i64) -> Vec<String> {
         let Some(me) = self.me() else { return Vec::new() };
         let snap = self.acme.edge.store.snapshot();
-        let failures = self.failures.lock().unwrap();
-        wanted(&snap.local_proxy_rules, &me)
+        let mut failures = self.failures.lock().unwrap();
+        let wanted = wanted(&snap.local_proxy_rules, &me);
+        // a host no longer wanted takes its back-off with it
+        failures.retain(|host, _| wanted.contains(host));
+        wanted
             .into_iter()
             .filter(|host| {
                 // a zone's certificate takes precedence on the edge anyway

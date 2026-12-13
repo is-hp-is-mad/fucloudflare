@@ -40,7 +40,14 @@ struct Own {
     /// [`Rtt::take_changed`]). A set, not a time: a handshake in the same
     /// second as the last report is told in the next one, and nothing twice.
     changed: HashSet<String>,
+    /// When the table was last looked through for stale networks to make
+    /// room (unix seconds): at most every [`EVICT_EVERY`] seconds, not with
+    /// every new network once it is full.
+    evicted_at: u64,
 }
+
+/// How often a full table is looked through for stale networks, at most.
+const EVICT_EVERY: u64 = 10;
 
 #[derive(Default)]
 pub struct Rtt {
@@ -82,7 +89,10 @@ impl Rtt {
         let mut own = self.own.lock().unwrap();
         for key in keys(loc) {
             if !own.table.contains_key(&key) && own.table.len() >= MAX_KEYS {
-                own.table.retain(|_, m| now.saturating_sub(m.at) < FRESH_SECS);
+                if own.evicted_at == 0 || now >= own.evicted_at + EVICT_EVERY {
+                    own.evicted_at = now;
+                    own.table.retain(|_, m| now.saturating_sub(m.at) < FRESH_SECS);
+                }
                 if own.table.len() >= MAX_KEYS {
                     continue;
                 }
@@ -109,11 +119,19 @@ impl Rtt {
     /// What another node measured, from one of its reports: the later
     /// measurement of a network stays, in whatever order the reports come.
     pub fn merge(&self, node: &str, measured: &HashMap<String, Measure>) {
+        self.merge_at(now_secs(), node, measured);
+    }
+
+    fn merge_at(&self, now: u64, node: &str, measured: &HashMap<String, Measure>) {
         if measured.is_empty() {
             return;
         }
         let mut others = self.others.lock().unwrap();
         let table = others.entry(node.to_string()).or_default();
+        // full, and something new to keep: the stale networks make room (once per report)
+        if table.len() >= MAX_KEYS && measured.keys().any(|k| !table.contains_key(k)) {
+            table.retain(|_, m| now.saturating_sub(m.at) < FRESH_SECS);
+        }
         for (key, m) in measured {
             let room = table.len() < MAX_KEYS;
             match table.get_mut(key) {
@@ -239,6 +257,28 @@ mod tests {
         assert_eq!(rtt.take_changed_at(6).len(), 1, "not lost because the second is the same");
         rtt.sample_at(7, &de, ms(30));
         assert!(rtt.take_changed_at(7 + FRESH_SECS).is_empty(), "too old to tell by then");
+    }
+
+    #[test]
+    fn full_tables_make_room_for_new_networks_once_the_old_ones_are_stale() {
+        let rtt = Rtt::default();
+        let old: HashMap<String, Measure> = (0..MAX_KEYS).map(|i| (format!("X{i}"), Measure { ms: 10.0, n: 9, at: 100 })).collect();
+        rtt.merge_at(100, "b", &old);
+        let new = HashMap::from([("DE".to_string(), Measure { ms: 20.0, n: 9, at: 200 })]);
+        rtt.merge_at(200, "b", &new);
+        assert!(!rtt.others.lock().unwrap()["b"].contains_key("DE"), "full of fresh networks: no room");
+        rtt.merge_at(100 + FRESH_SECS, "b", &new);
+        assert_eq!(rtt.others.lock().unwrap()["b"].len(), 1, "the stale ones went");
+        // this node's own table: looked through at most every few seconds
+        for i in 0..MAX_KEYS {
+            rtt.sample_at(1, &at(&format!("C{i}"), None, None), ms(5));
+        }
+        rtt.sample_at(FRESH_SECS, &at("NEW", None, None), ms(5));
+        assert_eq!(rtt.own.lock().unwrap().table.len(), MAX_KEYS, "nothing stale yet");
+        rtt.sample_at(FRESH_SECS + 2, &at("NEWER", None, None), ms(5));
+        assert!(!rtt.own.lock().unwrap().table.contains_key("NEWER"), "not looked through again so soon");
+        rtt.sample_at(FRESH_SECS + EVICT_EVERY + 1, &at("NEWER", None, None), ms(5));
+        assert_eq!(rtt.own.lock().unwrap().table.len(), 1);
     }
 
     #[test]

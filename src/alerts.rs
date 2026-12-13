@@ -614,15 +614,17 @@ pub fn observe(store: &Store, fleet: &Fleet, waf: &Waf, me: &str, now: u64) -> O
         if zone.settings.security_level == "under_attack" && zone.settings.auto_level_until > 0 {
             seen.under_attack.push(zone.name.clone());
         }
-        let errors = waf
-            .events(&zone.id, usize::MAX)
+        // one copy of the zone's events for both checks (a pass over the
+        // whole journal without copying needs a new accessor in edge::waf)
+        let events = waf.events(&zone.id, usize::MAX);
+        let errors = events
             .iter()
             .filter(|e| e.source == "origin" && secs(&e.occurred_at).is_some_and(|at| at.saturating_add(ORIGIN_WINDOW) >= now && at <= now.saturating_add(60)))
             .count();
         if errors > 0 {
             seen.origin_errors.insert(zone.name.clone(), errors);
         }
-        let kev = vuln_kev_hits(&waf.events(&zone.id, usize::MAX), now);
+        let kev = vuln_kev_hits(&events, now);
         if !kev.is_empty() {
             seen.vuln_hits.insert(zone.name.clone(), kev);
         }
