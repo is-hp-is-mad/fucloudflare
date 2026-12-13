@@ -1731,51 +1731,71 @@ function managedHeadersCard(z) {
       `<label class="sw"><input type="checkbox" data-set="managed_headers" data-multi value="${esc(id)}" ${on.includes(id) ? "checked" : ""} aria-label="${esc(title)}" ${ro}><i></i></label>`)).join(""));
 }
 
-// Live request log of a zone: the answering node's newest requests, fetched with the cursor every
-// 2 seconds while the page is open. Leaving the page (or opening it again) ends the old loop:
-// every loop carries a generation number and stops as soon as it is not the current one.
-const LIVE = { gen: 0, timer: 0, zone: "", cursor: null, rows: [], status: "", path: "", node: "", err: "", gap: false, paused: false };
+// Live request log of a zone: every node's newest requests (fleet=1: the answering node asks the
+// others and merges their pages), fetched with the cursor every 3 seconds while the page is open.
+// Leaving the page (or opening it again) ends the old loop: every loop carries a generation number
+// and stops as soon as it is not the current one.
+const LIVE = { gen: 0, timer: 0, zone: "", cursor: null, rows: [], status: "", path: "", only: "", node: "", nodes: [], names: [], err: "", gap: false, paused: false };
 const LIVE_KEEP = 500;
 const LACT = { block: "拦截", challenge: "质询", rate_limit: "限速" };
 // how the answer reached the origin (origin_via): straight, through the tunnel, or through it after the origin failed
 const LVIA = { direct: "直连源站", tunnel: "经隧道", tunnel_fallback: "隧道回退" };
+// why a node's requests are missing from the last answer (the server says only what kind of failure it was)
+const LMISS = { timeout: "超时", unreachable: "连不上", refused: "拒绝了", old_build: "版本旧", mismatch: "应答的不是它", no_address: "没有地址", offline: "离线", not_here: "这个节点拉不到" };
 const statusTag = s => `<span class="tag ${s >= 500 ? "bad" : s >= 400 ? "warn" : "ok"}">${esc(s)}</span>`;
 function liveDraw() {
   const box = document.getElementById("livelog"), info = document.getElementById("liveinfo");
   if (!box) return;
+  const ok = LIVE.nodes.filter(n => n.ok).length, missed = LIVE.nodes.filter(n => !n.ok);
+  const from = LIVE.only ? `节点 ${LIVE.only}` : `汇总 ${ok} 个节点`;
   if (info) info.textContent = LIVE.err ? "拉取失败：" + LIVE.err
-    : `应答节点 ${LIVE.node || "—"} · 显示最近 ${LIVE.rows.length} 条${LIVE.paused ? " · 已暂停" : ""}${LIVE.gap ? " · 有请求在拉取前已被挤出缓冲区" : ""}`;
+    : `${from} · 显示最近 ${LIVE.rows.length} 条${LIVE.paused ? " · 已暂停" : ""}${LIVE.gap ? " · 有请求在拉取前已被挤出缓冲区" : ""}`;
+  const miss = document.getElementById("livemiss");
+  if (miss) miss.innerHTML = !LIVE.err && missed.length ? `<span class="tag warn">这次没拿到</span> ${missed.map(n => `${esc(n.name)}（${esc(LMISS[n.error] || n.error)}）`).join("、")}` : "";
+  const sel = document.getElementById("lvNode"), names = LIVE.names.slice().sort();
+  if (sel && sel.dataset.names !== names.join(",")) {
+    sel.dataset.names = names.join(",");
+    sel.innerHTML = `<option value="">全部节点</option>` + names.concat(LIVE.only && !names.includes(LIVE.only) ? [LIVE.only] : []).map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+    sel.value = LIVE.only;
+  }
   box.innerHTML = table([
-    { label: "时间", fmt: e => when(e.time) }, { label: "状态", fmt: e => statusTag(e.status) },
+    { label: "时间", fmt: e => when(e.time) }, { label: "节点", fmt: e => `<span class="mono">${esc(e.node || "—")}</span>` }, { label: "状态", fmt: e => statusTag(e.status) },
     { label: "请求", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.path)}</span>` },
     { label: "缓存", fmt: e => esc(e.cache || "—") }, { label: "客户端", fmt: e => `<span class="mono">${esc(e.client_ip)}</span>${e.country ? " " + esc(e.country) : ""}${e.asn ? ` <span class="hint">AS${esc(e.asn)}</span>` : ""}` },
     { label: "协议", fmt: e => esc(e.protocol) }, { label: "耗时", fmt: e => esc(e.duration_ms) + " ms", cls: "num" },
     { label: "回源", fmt: e => (e.origin_via ? `<span class="tag${e.origin_via === "tunnel_fallback" ? " warn" : ""}">${esc(LVIA[e.origin_via] || e.origin_via)}</span>` : '<span class="hint">—</span>') },
     { label: "安全动作", fmt: e => (e.action ? `<span class="tag bad">${esc(LACT[e.action] || e.action)}</span>` : '<span class="hint">—</span>') },
     { label: "Ray ID", fmt: e => `<span class="mono">${esc(e.ray)}</span>` }], LIVE.rows, null,
-    "<b>还没有请求</b>这个节点收到这个域名的请求后会出现在这里。");
+    "<b>还没有请求</b>节点收到这个域名的请求后会出现在这里。");
 }
 function liveStart(zid) {
   clearTimeout(LIVE.timer);
   const gen = ++LIVE.gen;
-  if (LIVE.zone !== zid) Object.assign(LIVE, { zone: zid, cursor: null, rows: [], status: "", path: "", err: "", gap: false, paused: false });
+  if (LIVE.zone !== zid) Object.assign(LIVE, { zone: zid, cursor: null, rows: [], status: "", path: "", only: "", nodes: [], names: [], err: "", gap: false, paused: false });
   const tick = async () => {
     if (gen !== LIVE.gen) return;
     if (!document.getElementById("livelog") || S.view !== "zone" || S.tab !== "logs" || S.zone !== zid) { LIVE.gen++; return; }
     if (!document.hidden && !LIVE.paused) {
-      const q = new URLSearchParams({ limit: "200" });
-      if (LIVE.cursor !== null) q.set("since", LIVE.cursor);
+      const q = new URLSearchParams({ limit: "200", fleet: "1" });
+      if (LIVE.cursor !== null && LIVE.cursor !== "") q.set("since", LIVE.cursor);
       if (LIVE.status) q.set("status", LIVE.status);
       if (LIVE.path) q.set("path", LIVE.path);
+      if (LIVE.only) q.set("node", LIVE.only);
       try {
         const r = await api("GET", `/zones/${zid}/logs/requests?${q}`);
         if (gen !== LIVE.gen) return;
-        LIVE.rows = r.entries.reverse().concat(LIVE.rows).slice(0, LIVE_KEEP);
-        Object.assign(LIVE, { cursor: r.cursor, node: r.node, gap: r.gap, err: "" });
+        // newest first; a node that answers late brings older requests, so the list is put in order again
+        const key = e => (e.node || "") + "#" + e.seq;
+        const seen = new Set(LIVE.rows.map(key));
+        LIVE.rows = r.entries.filter(e => !seen.has(key(e))).concat(LIVE.rows)
+          .sort((a, b) => (a.time < b.time ? 1 : a.time > b.time ? -1 : 0)).slice(0, LIVE_KEEP);
+        Object.assign(LIVE, { cursor: r.cursor, node: r.node, nodes: r.nodes || [], gap: r.gap, err: "" });
+        // the choice of nodes: those the whole fleet's answer named (one node's answer names only it)
+        if (!LIVE.only) LIVE.names = LIVE.nodes.map(n => n.name);
       } catch (e) { if (gen !== LIVE.gen) return; LIVE.err = e.message; }
       liveDraw();
     }
-    LIVE.timer = setTimeout(tick, 2000);
+    LIVE.timer = setTimeout(tick, 3000);
   };
   liveDraw();
   tick();
@@ -2274,14 +2294,15 @@ const ZONE = {
   analytics: z => anView(z),
   async logs(z) {
     const jobs = C.logJobs = await api("GET", `/zones/${z.id}/logpush/jobs?per_page=1000`);
-    if (LIVE.zone !== z.id) Object.assign(LIVE, { zone: z.id, cursor: null, rows: [], status: "", path: "", err: "", gap: false, paused: false });
+    if (LIVE.zone !== z.id) Object.assign(LIVE, { zone: z.id, cursor: null, rows: [], status: "", path: "", only: "", nodes: [], names: [], err: "", gap: false, paused: false });
     setTimeout(() => liveStart(z.id));
     const filters = `<div class="cb" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
       <input id="lvStatus" placeholder="状态码，如 404 或 5xx" value="${esc(LIVE.status)}" aria-label="按状态码过滤" style="width:13em">
       <input id="lvPath" placeholder="路径前缀，如 /api" value="${esc(LIVE.path)}" aria-label="按路径前缀过滤" style="width:16em">
+      <select id="lvNode" aria-label="按节点过滤" data-names="${esc(LIVE.only)}"><option value="">全部节点</option>${LIVE.only ? `<option value="${esc(LIVE.only)}" selected>${esc(LIVE.only)}</option>` : ""}</select>
       ${btn("liveFilter", "过滤", {}, "pri sm")}${btn("liveClear", "清空列表", {}, "sm")}${btn("livePause", LIVE.paused ? "继续" : "暂停", {}, "sm", 'id="lvPause"')}
-      <span class="hint" id="liveinfo"></span></div>`;
-    return { sub: "这个域名最近的请求，每 2 秒刷新。只有应答这个页面的节点上的请求：每个节点在内存里各保留最近 5000 条（所有域名合计），含访客 IP。", body:
+      <span class="hint" id="liveinfo"></span><span class="hint" id="livemiss"></span></div>`;
+    return { sub: "这个域名最近的请求，每 3 秒刷新，汇总所有节点：每个节点在内存里各保留最近 5000 条（所有域名合计），含访客 IP。只在这个页面开着时才向各节点拉取，没回应的节点下次再拉。", body:
       card("实时日志", "", filters + '<div id="livelog"></div>') +
       card(`日志推送 <span class="cnt">${jobs.length}</span>`, btn("logJobEdit", "添加", {}, "pri sm"),
         `<p class="hint">每个节点把自己收到的这个域名的请求按批以 NDJSON POST 到目标地址（只能是 https）。推送失败的那一批直接丢弃、不重试。只有管理员能添加和修改。</p>` +
@@ -3827,9 +3848,10 @@ const A = {
   anPick: d => { AN[d.k] = d.v; AN.evPage = AN.banPage = 1; return render(); },
   liveFilter: () => {
     const status = document.getElementById("lvStatus").value.trim(), path = document.getElementById("lvPath").value.trim();
+    const sel = document.getElementById("lvNode"), only = sel ? sel.value : "";
     if (status && !/^([1-5]\d\d|[1-5]xx)$/i.test(status)) throw new Error("状态码写成 404 这样的三位数，或 5xx 这样的一类");
     if (path && !path.startsWith("/")) throw new Error("路径前缀要以 / 开头");
-    Object.assign(LIVE, { status, path, cursor: null, rows: [], err: "", gap: false });
+    Object.assign(LIVE, { status, path, only, cursor: null, rows: [], err: "", gap: false });
     liveStart(S.zone);
   },
   liveClear: () => { LIVE.rows = []; LIVE.gap = false; liveDraw(); },
@@ -5583,7 +5605,17 @@ const I18N_EN = {
   "拉取失败：": "Fetch failed:",
   "· 已暂停": "· Paused",
   "· 有请求在拉取前已被挤出缓冲区": "· Some requests left the buffer before they were fetched",
-  "应答节点 {} · 显示最近 {} 条{}{}": "Answering node {} · showing the latest {}{}{}",
+  "{} · 显示最近 {} 条{}{}": "{} · showing the latest {}{}{}",
+  "汇总 {} 个节点": "{} nodes together",
+  "这次没拿到": "Missing this time",
+  "超时": "timed out",
+  "连不上": "unreachable",
+  "拒绝了": "refused",
+  "版本旧": "older build",
+  "应答的不是它": "another node answered",
+  "没有地址": "no address",
+  "这个节点拉不到": "cannot be fetched from this node",
+  "按节点过滤": "Filter by node",
   "时间": "Time",
   "缓存": "Cache",
   "客户端": "Client",
@@ -5595,7 +5627,7 @@ const I18N_EN = {
   "经隧道": "Through the tunnel",
   "隧道回退": "Tunnel (fallback)",
   "还没有请求": "No requests yet",
-  "这个节点收到这个域名的请求后会出现在这里。": "Requests this node receives for this domain show up here.",
+  "节点收到这个域名的请求后会出现在这里。": "Requests the nodes receive for this domain show up here.",
   "SQL 注入": "SQL injection",
   "路径穿越": "Path traversal",
   "命令注入": "Command injection",
@@ -5981,7 +6013,7 @@ const I18N_EN = {
   "按状态码过滤": "Filter by status code",
   "路径前缀，如 /api": "Path prefix, e.g. /api",
   "按路径前缀过滤": "Filter by path prefix",
-  "这个域名最近的请求，每 2 秒刷新。只有应答这个页面的节点上的请求：每个节点在内存里各保留最近 5000 条（所有域名合计），含访客 IP。": "This domain's latest requests, refreshed every 2 seconds. Only requests on the node answering this page: each node keeps the latest 5000 in memory (all domains together), visitor IPs included.",
+  "这个域名最近的请求，每 3 秒刷新，汇总所有节点：每个节点在内存里各保留最近 5000 条（所有域名合计），含访客 IP。只在这个页面开着时才向各节点拉取，没回应的节点下次再拉。": "This domain's latest requests from every node, refreshed every 3 seconds: each node keeps the latest 5000 in memory (all domains together), visitor IPs included. The nodes are asked only while this page is open; a node that does not answer is asked again next time.",
   "日志推送": "Log push",
   "每个节点把自己收到的这个域名的请求按批以 NDJSON POST 到目标地址（只能是 https）。推送失败的那一批直接丢弃、不重试。只有管理员能添加和修改。": "Each node POSTs the requests it got for this domain in batches of NDJSON to the destination (https only). A batch that fails is dropped, never retried. Only administrators can add and change jobs.",
   "目标地址": "Destination",

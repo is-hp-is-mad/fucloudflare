@@ -5,8 +5,10 @@
 //! requests across all zones. Every entry gets the next number of a
 //! sequence that only grows while the process lives; clients poll with the
 //! last number they saw (`since`) and get what came after it. Nothing is
-//! written to disk and nothing is shared between nodes: the API answers
-//! from the node it reaches.
+//! written to disk and nothing is pushed between nodes: the API answers
+//! from the node it reaches, which asks the other nodes for their pages
+//! only when the caller wants the whole fleet's (`fleet=1`, see
+//! [`merge_fleet`]).
 //!
 //! A [`LogJob`] names a zone and an HTTPS address. Every node posts its own
 //! entries of that zone to the address, as NDJSON, once per
@@ -429,6 +431,134 @@ fn parse_status(v: &str) -> Result<StatusMatch, String> {
         Ok(code) if digits(v) && (100..=599).contains(&code) => Ok(StatusMatch::Exact(code)),
         _ => Err(bad()),
     }
+}
+
+// ------------------------------------------------------- the fleet's log ----
+//
+// Every node keeps only its own requests. The panel asks the node that
+// answers it for all of them (`fleet=1`): that node asks every other node
+// of the fleet for its page of the zone's log (`GET /replication/reqlog`,
+// see crate::api), each with its own cursor, and merges the pages by time.
+// Nothing is sent between nodes unless somebody asks: a log that followed
+// the traffic from node to node would cost as much as the traffic itself.
+
+/// How long one node may take to answer, connecting included. A node that
+/// takes longer is left out of that answer and asked again next time.
+pub const NODE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Most nodes a fleet cursor names.
+const FLEET_CURSOR_MAX: usize = 64;
+
+/// What a node may be called in a fleet cursor (node names are lower-case
+/// letters, digits and hyphens; dots and underscores are taken too).
+fn cursor_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 63 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+}
+
+/// Each node's cursor, as the fleet's answer hands it out: `au:12,sgp:40`.
+pub fn parse_fleet_cursor(s: &str) -> Result<BTreeMap<String, u64>, String> {
+    let bad = || "'since' must be the cursor of an earlier answer (node:number, separated by commas)".to_string();
+    let mut out = BTreeMap::new();
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, seq) = part.split_once(':').ok_or_else(bad)?;
+        let name = name.trim().to_ascii_lowercase();
+        let seq = seq.trim();
+        if !cursor_name(&name) || !digits(seq) || out.len() >= FLEET_CURSOR_MAX {
+            return Err(bad());
+        }
+        out.insert(name, seq.parse::<u64>().map_err(|_| bad())?);
+    }
+    Ok(out)
+}
+
+/// The cursor that [`parse_fleet_cursor`] reads back.
+pub fn fleet_cursor(cursors: &BTreeMap<String, u64>) -> String {
+    cursors.iter().map(|(n, s)| format!("{n}:{s}")).collect::<Vec<_>>().join(",")
+}
+
+/// Why a node is missing from an answer. Only these words are shown: what
+/// went wrong on the way (addresses, certificates) stays in this node's log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeMiss {
+    /// It did not answer within [`NODE_TIMEOUT`].
+    Timeout,
+    /// No connection could be made (or it broke off).
+    Unreachable,
+    /// It answered with an error.
+    Refused,
+    /// It runs a build without this (an upgrade under way).
+    OldBuild,
+    /// Another node answered in its place.
+    Mismatch,
+    /// The fleet has no address for it.
+    NoAddress,
+    /// Not heard of for a long while: not asked.
+    Offline,
+    /// This node cannot speak for the fleet (an accelerate node, or no
+    /// panel name to reach the others under).
+    NotHere,
+}
+
+impl NodeMiss {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NodeMiss::Timeout => "timeout",
+            NodeMiss::Unreachable => "unreachable",
+            NodeMiss::Refused => "refused",
+            NodeMiss::OldBuild => "old_build",
+            NodeMiss::Mismatch => "mismatch",
+            NodeMiss::NoAddress => "no_address",
+            NodeMiss::Offline => "offline",
+            NodeMiss::NotHere => "not_here",
+        }
+    }
+}
+
+/// One node's page of the log, as [`RequestLog::answer`] makes it.
+pub type NodePage = Result<Value, NodeMiss>;
+
+/// The answer for the whole fleet: every node's page merged.
+///
+/// - `pages`: each node asked, with its page or why it has none.
+/// - `before`: the cursors the client sent (empty on its first look). A
+///   node that did not answer keeps its cursor, so that what it holds is
+///   fetched next time.
+/// - On a first look the newest `limit` entries of all nodes are kept
+///   (each node sent its newest `limit`); later answers keep everything
+///   the nodes sent after their cursors, so that nothing a cursor passed
+///   is dropped.
+///
+/// Entries come oldest first, by time (then node, then sequence number).
+pub fn merge_fleet(pages: Vec<(String, NodePage)>, before: &BTreeMap<String, u64>, limit: usize, me: &str) -> Value {
+    let first_look = before.is_empty();
+    let mut cursors = before.clone();
+    let mut entries: Vec<Value> = Vec::new();
+    let mut nodes = Vec::new();
+    let mut gap = false;
+    for (name, page) in pages {
+        let name = name.to_ascii_lowercase();
+        match page {
+            Ok(mut page) => {
+                let list = match page["entries"].take() {
+                    Value::Array(list) => list,
+                    _ => Vec::new(),
+                };
+                if let Some(c) = page["cursor"].as_u64() {
+                    cursors.insert(name.clone(), c);
+                }
+                gap |= page["gap"] == true;
+                nodes.push(json!({ "name": name, "ok": true, "count": list.len(), "self": name.eq_ignore_ascii_case(me) }));
+                entries.extend(list);
+            }
+            Err(miss) => nodes.push(json!({ "name": name, "ok": false, "error": miss.as_str(), "self": false })),
+        }
+    }
+    let key = |e: &Value| (e["time"].as_str().unwrap_or_default().to_string(), e["node"].as_str().unwrap_or_default().to_string(), e["seq"].as_u64().unwrap_or(0));
+    entries.sort_by_cached_key(key);
+    if first_look && entries.len() > limit {
+        entries.drain(..entries.len() - limit);
+    }
+    nodes.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    json!({ "entries": entries, "cursor": fleet_cursor(&cursors), "gap": gap, "node": me, "fleet": true, "nodes": nodes })
 }
 
 // ------------------------------------------------------------ log jobs ----
@@ -1131,5 +1261,60 @@ mod tests {
         assert_eq!(store.all_items::<LogJob>().len(), 5);
         store.delete_zone(&z).unwrap();
         assert!(store.all_items::<LogJob>().is_empty(), "a zone's jobs go with it");
+    }
+
+    fn page(node: &str, entries: &[(u64, i64)], cursor: u64) -> NodePage {
+        let mut list = Vec::new();
+        for (seq, ms) in entries {
+            let mut e = sample("z1", 200, "/p");
+            (e.node, e.time_ms) = (node.to_string(), *ms);
+            list.push(e.to_json(*seq));
+        }
+        Ok(json!({ "entries": list, "cursor": cursor, "gap": false, "node": node }))
+    }
+
+    #[test]
+    fn a_fleet_cursor_names_each_node_and_reads_back() {
+        let c = parse_fleet_cursor("au:12,sgp:40").unwrap();
+        assert_eq!(c.get("au"), Some(&12));
+        assert_eq!(fleet_cursor(&c), "au:12,sgp:40");
+        assert_eq!(parse_fleet_cursor("").unwrap().len(), 0);
+        assert_eq!(parse_fleet_cursor("AU:3").unwrap().get("au"), Some(&3), "names are lower case");
+        for bad in ["au", "au:x", "au:-1", ":3", "a b:1", "au:1,sgp", "x/y:1"] {
+            assert!(parse_fleet_cursor(bad).is_err(), "{bad}");
+        }
+        let many: Vec<String> = (0..65).map(|i| format!("n{i}:1")).collect();
+        assert!(parse_fleet_cursor(&many.join(",")).is_err(), "at most 64 nodes");
+    }
+
+    #[test]
+    fn the_fleet_answer_merges_the_pages_by_time_and_keeps_a_silent_nodes_cursor() {
+        // a first look: the newest entries of every node, the limit over all of them
+        let pages = vec![
+            ("au".to_string(), page("au", &[(1, 1000), (2, 3000), (3, 5000)], 3)),
+            ("sgp".to_string(), page("sgp", &[(7, 2000), (8, 4000)], 8)),
+            ("us".to_string(), Err(NodeMiss::Timeout)),
+        ];
+        let v = merge_fleet(pages, &BTreeMap::new(), 4, "au");
+        let order: Vec<(String, u64)> = v["entries"].as_array().unwrap().iter().map(|e| (e["node"].as_str().unwrap().to_string(), e["seq"].as_u64().unwrap())).collect();
+        assert_eq!(order, vec![("sgp".into(), 7), ("au".into(), 2), ("sgp".into(), 8), ("au".into(), 3)], "oldest first, the oldest past the limit left out");
+        assert_eq!(v["cursor"], "au:3,sgp:8", "a node that did not answer has no cursor yet");
+        assert_eq!(v["fleet"], true);
+        let nodes = v["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!((nodes[0]["name"].clone(), nodes[0]["self"].clone(), nodes[0]["count"].clone()), (json!("au"), json!(true), json!(3)));
+        assert_eq!((nodes[2]["ok"].clone(), nodes[2]["error"].clone()), (json!(false), json!("timeout")));
+
+        // later: everything after the cursors, however many; a node that does not answer keeps its cursor
+        let before = parse_fleet_cursor("au:3,sgp:8,us:20").unwrap();
+        let pages = vec![
+            ("au".to_string(), page("au", &[(4, 6000), (5, 6001), (6, 6002)], 6)),
+            ("sgp".to_string(), Err(NodeMiss::Unreachable)),
+            ("us".to_string(), page("us", &[(21, 5999)], 21)),
+        ];
+        let v = merge_fleet(pages, &before, 2, "au");
+        assert_eq!(v["entries"].as_array().unwrap().len(), 4, "nothing a cursor passed is dropped");
+        assert_eq!(v["entries"][0]["node"], "us");
+        assert_eq!(v["cursor"], "au:6,sgp:8,us:21");
     }
 }
