@@ -665,6 +665,9 @@ impl Acme {
                     if changed.is_err() {
                         return;
                     }
+                    // changes come in bursts: one look after the last of them
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    changes.borrow_and_update();
                 }
             }
         }

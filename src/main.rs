@@ -1145,6 +1145,9 @@ async fn main() -> anyhow::Result<()> {
             let mut changes = store_bg.subscribe();
             let mut last = initial;
             while changes.changed().await.is_ok() {
+                // changes come in bursts: write once after the last of them
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                changes.borrow_and_update();
                 let (p, s, e, n, prev) = (path.clone(), store_bg.clone(), extra.clone(), me.clone(), last.clone());
                 if let Ok(next) = tokio::task::spawn_blocking(move || export_domains_file(&p, &s, &e, &n, prev.as_deref())).await {
                     last = next;
