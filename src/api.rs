@@ -55,6 +55,8 @@ pub struct ApiState {
     pub password_checks: tokio::sync::Semaphore,
     /// This node's SMTP side, when e-mail routing is switched on here.
     pub mail: Option<Arc<crate::mail::Mail>>,
+    /// How this node sends mail out (crate::mail_out): every full node has one.
+    pub outbound: Option<Arc<crate::mail_out::Outbound>>,
     /// Node role (`peer` or `accelerate`).
     pub role: crate::sync::NodeRole,
     /// Optional peer-to-peer sync coordinator.
@@ -71,6 +73,11 @@ impl ApiState {
     fn synced(&self) -> Vec<Arc<dyn crate::sync::SyncProvider>> {
         let reports = (!self.role.is_accelerate()).then(|| self.reports.clone() as Arc<dyn crate::sync::SyncProvider>);
         self.providers.iter().cloned().chain(reports).collect()
+    }
+
+    /// How this node sends mail: its SMTP side's, else its own (crate::mail_out).
+    fn sending(&self) -> Option<Arc<crate::mail_out::Outbound>> {
+        self.mail.as_ref().map(|m| m.out.clone()).or_else(|| self.outbound.clone())
     }
 
     /// The name of the node this process runs on.
@@ -154,6 +161,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/replication/state", get(replication_state))
         .route("/replication/whoami", get(replication_whoami))
         .route("/replication/reqlog", get(replication_reqlog))
+        .route("/replication/mail", post(replication_mail).layer(axum::extract::DefaultBodyLimit::max(crate::mail_out::MAX_HANDED)))
         .route("/replication/report", post(replication_report).layer(axum::extract::DefaultBodyLimit::max(32 << 20)))
         .route("/replication/storage", post(replication_storage).layer(axum::extract::DefaultBodyLimit::max(48 << 20)))
         .route(
@@ -2686,8 +2694,8 @@ async fn request_destination(st: &ApiState, owner: Option<String>, email: &str, 
             json!({ "sent": false, "reason": why })
         }
     };
-    let (Some(mail), Some(origin)) = (st.mail.as_ref(), panel_origin(st)) else {
-        let why = if st.mail.is_none() { "this node sends no mail (it has no --smtp-listen)" } else { "the panel's host name is not set, so there is no link to send" };
+    let (Some(mail), Some(origin)) = (st.sending(), panel_origin(st)) else {
+        let why = if st.sending().is_none() { "this node sends no mail" } else { "the panel's host name is not set, so there is no link to send" };
         return Ok((address.clone(), failed(why.into()).await));
     };
     let Some(zone) = mail.sending_zone(st.panel_host.as_deref()) else {
@@ -3516,6 +3524,25 @@ async fn email_status(State(st): St) -> ApiResult {
         json!({ "listening": Value::Null, "hosts": [], "relay": Value::Null })
     });
     v["activity"] = Value::Array(st.mail.as_ref().map(|m| m.activity()).unwrap_or_default());
+    v["outbound"] = st.sending().map_or(Value::Null, |o| o.status());
+    // the nodes that send the fleet's mail out, and what each says of its port 25
+    let (me, version) = (st.node(), st.store.version());
+    v["senders"] = Value::Array(
+        st.store
+            .list_nodes()
+            .iter()
+            .filter(|n| n.mail_send)
+            .map(|n| {
+                let (online, port25) = if n.name.eq_ignore_ascii_case(&me) {
+                    (json!(true), v["outbound"]["port25"].clone())
+                } else {
+                    let status = st.fleet.status(&n.name, &version).unwrap_or(Value::Null);
+                    (status["online"].clone(), status["status"]["mail_out"]["port25"].clone())
+                };
+                json!({ "name": n.name, "enabled": n.enabled, "online": online, "mail_hostname": n.mail_hostname, "port25": port25 })
+            })
+            .collect(),
+    );
     ok(v)
 }
 
@@ -3536,9 +3563,45 @@ async fn email_zone(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
         needed.push(json!({ "type": "MX", "name": z.name, "priority": 10,
             "content": st.mail.as_ref().and_then(|m| m.hosts.first().cloned()).unwrap_or_else(|| "mx.example".into()) }));
     }
-    if spf.is_empty() {
-        // the exchangers are the only machines that send as this zone
-        needed.push(json!({ "type": "TXT", "name": z.name, "content": "v=spf1 mx -all" }));
+    // the machines that send as this zone: the exchangers, else (crate::mail_out) the sending nodes
+    let senders: Vec<crate::items::EdgeNode> = st.store.list_nodes().into_iter().filter(|n| n.enabled && n.mail_send).collect();
+    let sender_terms: Vec<(String, String)> = senders
+        .iter()
+        .flat_map(|n| {
+            let v4 = n.ipv4.map(|ip| (n.name.clone(), format!("ip4:{ip}")));
+            let v6 = n.ipv6.map(|ip| (n.name.clone(), format!("ip6:{ip}")));
+            v4.into_iter().chain(v6)
+        })
+        .collect();
+    let mut spf_suggested = Value::Null;
+    let mut spf_missing: Vec<String> = Vec::new();
+    match spf.first() {
+        None => {
+            let terms: Vec<&str> = sender_terms.iter().map(|(_, t)| t.as_str()).collect();
+            let content = if terms.is_empty() { "v=spf1 mx -all".to_string() } else { format!("v=spf1 mx {} -all", terms.join(" ")) };
+            needed.push(json!({ "type": "TXT", "name": z.name, "content": content }));
+        }
+        Some(have) => {
+            let words: Vec<String> = have.split_whitespace().map(|w| w.to_ascii_lowercase()).collect();
+            let absent: Vec<&(String, String)> = sender_terms.iter().filter(|(_, t)| !words.iter().any(|w| w.trim_start_matches('+') == t.as_str())).collect();
+            if !absent.is_empty() {
+                // the record is changed, not a second one added (two SPF records fail both)
+                let mut out: Vec<String> = have.split_whitespace().map(str::to_string).collect();
+                let at = out.iter().position(|w| w.to_ascii_lowercase().trim_start_matches(['+', '-', '~', '?']) == "all" || w.to_ascii_lowercase().starts_with("redirect=")).unwrap_or(out.len());
+                for (i, (_, t)) in absent.iter().enumerate() {
+                    out.insert(at + i, t.clone());
+                }
+                spf_suggested = json!(out.join(" "));
+                spf_missing = absent.iter().map(|(n, _)| n.clone()).collect();
+                spf_missing.dedup();
+            }
+        }
+    }
+    // a DMARC record (p=none: reports only) is what big mailbox providers want of a sending domain
+    let dmarc_name = format!("_dmarc.{}", z.name);
+    let dmarc: Vec<String> = records.iter().filter(|r| r.rtype == "TXT" && r.name == dmarc_name && r.content.starts_with("v=DMARC1")).map(|r| r.content.clone()).collect();
+    if dmarc.is_empty() && !senders.is_empty() {
+        needed.push(json!({ "type": "TXT", "name": dmarc_name, "content": "v=DMARC1; p=none; adkim=r; aspf=r" }));
     }
     let (dkim, dkim_needed) = crate::dkim::view(&z, &records);
     needed.extend(dkim_needed);
@@ -3547,6 +3610,10 @@ async fn email_zone(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
         "rules": rules.iter().map(Item::public).collect::<Vec<_>>(),
         "mx": mx,
         "spf": spf,
+        "spf_suggested": spf_suggested,
+        "spf_missing_senders": spf_missing,
+        "dmarc": dmarc,
+        "senders": senders.iter().map(|n| n.name.clone()).collect::<Vec<_>>(),
         "needed_records": needed,
     });
     if let Some(o) = v.as_object_mut() {
@@ -5087,6 +5154,27 @@ async fn replication_reqlog(State(st): St, axum::Extension(who): Who, Query(mut 
     ok(st.edge.reqlog.answer(&query, &me))
 }
 
+/// `POST /replication/mail?from=&to=&to=...` (the message as the body): a
+/// node hands this sending node a message to send out (crate::mail_out).
+/// Only for the fleet's full nodes, with its token. The answer says whether
+/// it went, else what the destination said (`permanent`: it never will);
+/// 409 when this node does not send the fleet's mail or will not take it.
+async fn replication_mail(State(st): St, axum::Extension(who): Who, Query(q): Query<Vec<(String, String)>>, bytes: Bytes) -> ApiResult {
+    if who.via != Via::System {
+        return Err(ApiError(StatusCode::FORBIDDEN, 9109, "only the fleet's nodes hand each other mail".into()));
+    }
+    let Some(out) = st.sending() else {
+        return Err(ApiError(StatusCode::CONFLICT, 1001, "this node does not send the fleet's mail".into()));
+    };
+    let from = q.iter().find(|(k, _)| k == "from").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+    let to: Vec<String> = q.iter().filter(|(k, _)| k == "to").map(|(_, v)| v.trim().to_string()).collect();
+    match out.take(&from, &to, &bytes).await {
+        Err(why) => Err(ApiError(StatusCode::CONFLICT, 1001, why)),
+        Ok(Ok(())) => ok(json!({ "node": st.node(), "sent": true })),
+        Ok(Err(e)) => ok(json!({ "node": st.node(), "sent": false, "permanent": e.permanent, "message": e.message })),
+    }
+}
+
 /// Traffic totals of every zone.
 async fn analytics_summary(State(st): St, axum::Extension(who): Who, Query(q): Params) -> ApiResult {
     let window = window(&q, 1440)?;
@@ -6533,6 +6621,7 @@ pub(crate) mod tests {
             info,
             password_checks: tokio::sync::Semaphore::new(4),
             mail: None,
+            outbound: None,
             role,
             sync: None,
             providers: vec![edge.kv.get().unwrap().clone(), edge.d1.get().unwrap().clone()],
@@ -8397,6 +8486,51 @@ pub(crate) mod tests {
         let left: Vec<String> = st.store.items::<Snippet>(&alice_zone).unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(left, ["other"]);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_sending_node_takes_mail_from_the_fleet_only() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-mailout-{}", uuid::Uuid::new_v4().simple()));
+        let (mx, taken) = crate::mail::tests::exchanger().await;
+        let mut inner = Arc::try_unwrap(make_test_state(&dir, crate::sync::NodeRole::Peer)).ok().unwrap();
+        inner.outbound = Some(Arc::new(crate::mail_out::Outbound::new(inner.store.clone(), vec![], None).unwrap().named("au").sending_to(mx)));
+        let st = Arc::new(inner);
+        st.store.create_zone("example.com").unwrap();
+        let au = st.store.save_node(None, json!({ "name": "au", "ipv4": "192.0.2.1" })).unwrap();
+        let mut app = router(st.clone());
+        let path = "/client/v4/replication/mail?from=noreply%40example.com&to=a%40dest.example";
+        let message = b"From: noreply@example.com\r\nSubject: hi\r\n\r\nhi\r\n".to_vec();
+        // not marked to send the fleet's mail: it says so, and sends nothing
+        let (sc, _) = call(&mut app, "POST", path, message.clone()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        st.store.save_node(Some(&au.id), json!({ "mail_send": true })).unwrap();
+        let (sc, b) = call(&mut app, "POST", path, message.clone()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!((r["result"]["node"].as_str(), r["result"]["sent"].as_bool()), (Some("au"), Some(true)));
+        assert_eq!(taken.lock().unwrap().len(), 1);
+        // not from an address of the fleet's zones: refused
+        let (sc, _) = call(&mut app, "POST", "/client/v4/replication/mail?from=x%40elsewhere.example&to=a%40dest.example", message.clone()).await;
+        assert_eq!(sc, StatusCode::CONFLICT);
+        // nobody but the fleet's nodes hands mail over
+        let (sc, _, _) = call_raw(&mut app, "POST", path, vec![], message).await;
+        assert!(sc == StatusCode::UNAUTHORIZED || sc == StatusCode::FORBIDDEN, "{sc}");
+        assert_eq!(taken.lock().unwrap().len(), 1);
+        // the zone's mail settings suggest the sending node's address in its SPF
+        let zone = st.store.list_zones().into_iter().find(|z| z.name == "example.com").unwrap().id;
+        let (_, b) = call(&mut app, "GET", &format!("/client/v4/zones/{zone}/email"), vec![]).await;
+        let v: Value = serde_json::from_slice::<Value>(&b).unwrap()["result"].clone();
+        assert!(v["needed_records"].as_array().unwrap().iter().any(|r| r["content"] == "v=spf1 mx ip4:192.0.2.1 -all"), "{v}");
+        assert!(v["needed_records"].as_array().unwrap().iter().any(|r| r["name"] == "_dmarc.example.com"), "{v}");
+        let rec = json!({ "type": "TXT", "name": "example.com", "content": "v=spf1 mx ~all" });
+        call(&mut app, "POST", &format!("/client/v4/zones/{zone}/dns_records"), rec.to_string().into_bytes()).await;
+        let (_, b) = call(&mut app, "GET", &format!("/client/v4/zones/{zone}/email"), vec![]).await;
+        let v: Value = serde_json::from_slice::<Value>(&b).unwrap()["result"].clone();
+        assert_eq!((v["spf_suggested"].as_str(), v["spf_missing_senders"][0].as_str()), (Some("v=spf1 mx ip4:192.0.2.1 ~all"), Some("au")), "{v}");
+        let (_, b) = call(&mut app, "GET", "/client/v4/email/status", vec![]).await;
+        let v: Value = serde_json::from_slice::<Value>(&b).unwrap()["result"].clone();
+        assert_eq!((v["outbound"]["way"].as_str(), v["senders"][0]["name"].as_str()), (Some("direct"), Some("au")), "{v}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

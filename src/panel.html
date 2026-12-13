@@ -1936,7 +1936,7 @@ async function viewOverview() {
     return (cap ? meter(u.used_bytes, cap) : bytes(u.used_bytes)) + tag;
   };
   const nodeTable = card(`节点运行状况与大陆被墙检测 <span class="cnt">${nodes.length}</span>`, '<a href="#/fleet">节点管理</a>', table([
-    { label: "节点", fmt: n => `<a href="#/fleet"><b>${esc(n.name)}</b></a>${n.role === "accelerate" ? ' <span class="tag warn">加速</span>' : ' <span class="tag blue">Peer</span>'}${n.self ? ' <span class="tag pri">本机</span>' : ""}` },
+    { label: "节点", fmt: n => `<a href="#/fleet"><b>${esc(n.name)}</b></a>${n.role === "accelerate" ? ' <span class="tag warn">加速</span>' : ' <span class="tag blue">Peer</span>'}${n.config && n.config.mail_send ? ' <span class="tag">发件</span>' : ""}${n.self ? ' <span class="tag pri">本机</span>' : ""}` },
     { label: "状态", fmt: n => (n.config && !n.config.enabled ? '<span class="st">停用</span>' : n.online && n.healthy ? '<span class="st ok">正常</span>' : '<span class="st bad">异常</span>') },
     { label: "大陆被墙监测 (T=TCP U=UDP)", fmt: gfwCell },
     { label: "本月 CDN 流量", fmt: limitCell },
@@ -2283,12 +2283,14 @@ const ZONE = {
     const dns = missing.length
       ? `<div class="note bad">邮件要正常收发，DNS 还缺这些记录：<dl class="kv" style="margin-top:8px">${missing.map(r => `<dt>${esc(r.type)}</dt><dd><code>${esc(r.name)}${r.priority ? " 优先级 " + r.priority : ""} → ${esc(r.content)}</code></dd>`).join("")}</dl><div style="margin-top:10px">${btn("emailDns", "添加这些记录", {}, "pri sm")}</div></div>`
       : `<div class="note">MX：${e.mx.map(m => `<code>${esc(m)}</code>`).join(" ") || "—"}<br>SPF：${e.spf.map(t => `<code>${esc(t)}</code>`).join(" ") || "—"}</div>`;
+    // a node marked to send mail sends as this zone too: its addresses belong in the zone's one SPF record
+    const spfFix = e.spf_suggested ? `<div class="note warn" style="margin-top:8px">发件节点 ${(e.spf_missing_senders || []).map(esc).join("、")} 的 IP 还不在 SPF 记录里，收件方可能把从它发出的信当成冒充。建议把现有的 SPF 记录改成：<div class="secret">${esc(e.spf_suggested)}</div><div style="margin-top:10px">${btn("emailSpfFix", "改成这条", {}, "pri sm")}</div><span class="hint">只改现有那一条，不要再加一条 SPF，两条会让检查都失败</span></div>` : "";
     const dkim = !e.has_dkim_private_key ? "转发出去的信用这个域名的密钥加 DKIM 签名，收件方能确认信由本域名转发、之后没被改动。私钥由你提供，保存后不再显示。"
       : `用选择器 <code>${esc(e.dkim_selector)}</code> 的 RSA ${esc(e.dkim_key_bits || "")} 位密钥签名（relaxed/relaxed，rsa-sha256）。${e.dkim_error ? "密钥读不出来，信会不带签名转发：" + esc(e.dkim_error) : e.dkim_published ? "DNS 里已有对应的公钥记录。" : "DNS 里还缺下面这条公钥记录。"}`;
     const dkimRecord = e.dkim_record ? `<p class="hint">公钥 TXT 记录 · 名称 <code>${esc(e.dkim_record.name)}</code></p><div class="secret">${esc(e.dkim_record.content)}</div>` : "";
     return { sub: "这个域名的收件开关与转发规则；由开启了 SMTP 监听的节点收取并按规则转发。", body:
       card("邮件路由", "", setRow("接收邮件", `开启后，发件服务器按 MX 记录把 ${esc(z.name)} 的邮件交给本平台节点，按下面的规则处理。`, sw("email_routing", z.settings.email_routing, "接收邮件")) +
-        setRow("DKIM 签名", dkim, btn("dkimEdit", e.has_dkim_private_key ? "更换" : "设置", {}, "sm") + (e.has_dkim_private_key ? btn("dkimDel", "移除", {}, "danger sm") : "")) + dkimRecord + dns) +
+        setRow("DKIM 签名", dkim, btn("dkimEdit", e.has_dkim_private_key ? "更换" : "设置", {}, "sm") + (e.has_dkim_private_key ? btn("dkimDel", "移除", {}, "danger sm") : "")) + dkimRecord + dns + spfFix) +
       await ruleSection(z.id, "email") + destCard(dests) };
   },
   analytics: z => anView(z),
@@ -3173,6 +3175,14 @@ async function viewFleet() {
       : ' <span class="tag ok">正常</span>';
     const rows = [
       ["角色", (n.role === "accelerate" ? '<span class="tag warn">加速节点 (accelerate)</span>' : '<span class="tag pri">对等节点 (peer)</span>') + (n.self ? ' <span class="tag ok">本机</span>' : "")],
+      ["发件", (() => {
+        const m = s.mail_out, p = m && m.port25, P25 = { open: '<span class="tag ok">25 端口能连出去</span>', blocked: '<span class="tag bad">25 端口连不出去</span>', unknown: '<span class="tag">25 端口没测出来</span>' };
+        const ways = { relay: "经中继发", direct: "自己从 25 端口发", senders: "交给发件节点发" };
+        const tag = c && c.mail_send ? `<span class="tag pri">发件节点</span>${c.mail_hostname ? ` <span class="mono">${esc(c.mail_hostname)}</span>` : ""}${c.mail_send_per_hour ? `<span class="hint">　每小时 ${num(c.mail_send_per_hour)} 个收件人</span>` : ""} ` : "";
+        if (!m) return tag || '<span class="hint">这个版本还不上报</span>';
+        return tag + (p && p.state ? (P25[p.state] || esc(p.state)) + (p.checked_at ? `<span class="hint">　${esc(when(p.checked_at))} 测的</span>` : "") : '<span class="hint">25 端口还没测</span>') +
+          `<br><span class="hint">${esc(ways[m.way] || m.way || "")}${m.helo ? `，自称 ${esc(m.helo)}` : ""} · 发出 ${num(m.sent || 0)} · 交给发件节点 ${num(m.handed_to_senders || 0)} · 替别的节点发 ${num(m.taken_for_others || 0)} · 失败 ${num(m.failed || 0)}</span>`;
+      })()],
       ["地址", c ? `<span class="mono">${esc([c.ipv4, c.ipv6].filter(Boolean).join("　"))}</span>${c.colo ? ` <span class="tag">${esc(c.colo)}</span>` : ""}${c.auto_registered ? ' <span class="tag blue" title="节点用 --auto-register 自行登记">自动登记</span>' : ""}${c.awaiting_probe ? ' <span class="tag warn" title="健康探测确认可达之前不出现在解析结果中">等待首次探测</span>' : ""}` : '<span class="hint">未登记为边缘节点</span>'],
       ["自动探测", detectedRow(n, c)],
       ["负责大洲", c ? (c.continents.length ? chips(c.continents.map(x => CONT[x] || x)) : '<span class="hint">仅作兜底</span>') + (c.enabled ? "" : ' <span class="tag bad">已停用</span>') : "—"],
@@ -3963,6 +3973,14 @@ const A = {
     for (const r of e.needed_records || []) await api("POST", `/zones/${S.zone}/dns_records`, r);
     toast("记录已添加"); render();
   },
+  emailSpfFix: async () => {
+    const e = await api("GET", `/zones/${S.zone}/email`), z = C.zone;
+    if (!e.spf_suggested) { toast("SPF 已经包含发件节点"); render(); return; }
+    const recs = await api("GET", `/zones/${S.zone}/dns_records?per_page=5000`);
+    const spf = recs.filter(r => r.type === "TXT" && r.name === z.name && /^v=spf1(\s|$)/i.test(r.content.replace(/^"|"$/g, "")));
+    if (spf.length !== 1) { toast(spf.length ? "这个域名有不止一条 SPF 记录，请先在 DNS 里合并成一条" : "没找到 SPF 记录", "bad"); return; }
+    await api("PATCH", `/zones/${S.zone}/dns_records/${spf[0].id}`, { content: e.spf_suggested }); toast("SPF 已更新"); render();
+  },
   dkimEdit: async () => {
     const e = await api("GET", `/zones/${S.zone}/email`);
     openForm("DKIM 签名", [
@@ -3991,6 +4009,10 @@ const A = {
     { k: "accel_hosts", label: "Accelerate 允许域名（逗号分隔，支持 *.domain）", type: "list" },
     { k: "continents", label: "负责的大洲", type: "multi", options: Object.entries(CONT) },
     { k: "enabled", label: "启用（停用后不再出现在解析结果中）", type: "check", def: true },
+    { type: "head", label: "发件" },
+    { k: "mail_send", label: "发件节点（这台机器能从 25 端口往外发信）", type: "check", def: false, hint: "只能是 Peer 节点。标上之后，其他节点要发的信（转发、验证信）都交给它从 25 端口直接投递；一台都没标时各节点照旧自己发。标之前先确认服务商放开了出站 25 端口，并把这台机器 IP 的反向解析（PTR）设成下面的主机名" },
+    { k: "mail_hostname", label: "发信用的主机名", opt: 1, hint: "发信时报给对方的名字（HELO），要和这台机器 IP 的反向解析一致，并且这个名字的 A/AAAA 记录指回这台机器，例如 mail1.example.com。留空用机群的邮件主机名" },
+    { k: "mail_send_per_hour", label: "每小时最多发给多少个收件人", type: "number", min: 1, opt: 1, hint: "留空按 2000。超过后这一小时内的信先让对方稍后重试，避免 IP 被收件方限流或拉黑" },
     { type: "head", label: "分档流量限制（1 GB = 10⁹ 字节）" },
     { k: "traffic_period", label: "统计周期", type: "select", def: "month", options: [["month", "按月（UTC）"], ["day", "按日（UTC 0 点重置）"]] },
     { k: "traffic_reset_day", label: "每月重置日（1–28）", type: "number", min: 1, max: 28, def: 1 },
@@ -7168,6 +7190,33 @@ const I18N_EN = {
   "负责的大洲": "Continents served",
   "启用（停用后不再出现在解析结果中）": "Enabled (when disabled, left out of DNS answers)",
   "分档流量限制（1 GB = 10⁹ 字节）": "Traffic tiers (1 GB = 10⁹ bytes)",
+  "发件": "Sending mail",
+  "发件节点（这台机器能从 25 端口往外发信）": "Mail sending node (this machine can send out on port 25)",
+  "发信用的主机名": "Hostname for sending",
+  "每小时最多发给多少个收件人": "Most recipients per hour",
+  "发件节点": "Mail sender",
+  "改成这条": "Change to this",
+  "SPF 已更新": "SPF updated",
+  "发件节点 {} 的 IP 还不在 SPF 记录里，收件方可能把从它发出的信当成冒充。建议把现有的 SPF 记录改成：": "The address of the mail sending node {} is not in the SPF record yet, so receivers may take its mail as forged. Change the SPF record you have to:",
+  "只改现有那一条，不要再加一条 SPF，两条会让检查都失败": "Change the one record you have; a second SPF record makes both fail",
+  "25 端口能连出去": "Port 25 gets out",
+  "25 端口连不出去": "Port 25 is blocked",
+  "25 端口没测出来": "Port 25 unclear",
+  "经中继发": "Sends through the relay",
+  "自己从 25 端口发": "Sends on port 25 itself",
+  "交给发件节点发": "Hands mail to sending nodes",
+  "每小时 {} 个收件人": "{} recipients an hour",
+  "这个版本还不上报": "Not reported by this version",
+  "{} 测的": "checked {}",
+  "25 端口还没测": "Port 25 not checked yet",
+  "，自称 {}": ", greets as {}",
+  "{}{} · 发出 {} · 交给发件节点 {} · 替别的节点发 {} · 失败 {}": "{}{} · sent {} · handed to sending nodes {} · sent for other nodes {} · failed {}",
+  "SPF 已经包含发件节点": "SPF already has the sending nodes",
+  "这个域名有不止一条 SPF 记录，请先在 DNS 里合并成一条": "This domain has more than one SPF record: merge them into one in DNS first",
+  "没找到 SPF 记录": "No SPF record found",
+  "只能是 Peer 节点。标上之后，其他节点要发的信（转发、验证信）都交给它从 25 端口直接投递；一台都没标时各节点照旧自己发。标之前先确认服务商放开了出站 25 端口，并把这台机器 IP 的反向解析（PTR）设成下面的主机名": "Peer nodes only. Once marked, the other nodes hand it the mail they send (forwarded mail, verification links) and it delivers it on port 25; while none is marked every node sends its own as before. First make sure the host lets port 25 out, and set the reverse DNS (PTR) of this machine's address to the hostname below",
+  "发信时报给对方的名字（HELO），要和这台机器 IP 的反向解析一致，并且这个名字的 A/AAAA 记录指回这台机器，例如 mail1.example.com。留空用机群的邮件主机名": "The name it greets with (HELO): it should match the reverse DNS of this machine's address, and its A/AAAA records should point back here, e.g. mail1.example.com. Empty: the fleet's mail host name",
+  "留空按 2000。超过后这一小时内的信先让对方稍后重试，避免 IP 被收件方限流或拉黑": "2000 if empty. Over that, senders are asked to try again later this hour, so receivers do not throttle or block the address",
   "统计周期": "Period",
   "按月（UTC）": "Monthly (UTC)",
   "按日（UTC 0 点重置）": "Daily (reset at 0:00 UTC)",

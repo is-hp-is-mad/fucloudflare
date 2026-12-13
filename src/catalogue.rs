@@ -56,6 +56,7 @@ pub static INTERNAL: &[Internal] = &[
     Internal { method: "POST", path: "/replication/sync", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
     Internal { method: "GET", path: "/replication/whoami", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
     Internal { method: "GET", path: "/replication/reqlog", reason: "between nodes, with the fleet token (\"Between nodes\"): one node's page of a zone's request log" },
+    Internal { method: "POST", path: "/replication/mail", reason: "between nodes, with the fleet token (\"Between nodes\"): a message handed to a mail sending node to send out" },
     Internal { method: "POST", path: "/replication/storage", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
 ];
 

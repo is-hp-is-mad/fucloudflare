@@ -35,6 +35,7 @@ mod lists;
 mod log;
 mod mail;
 mod mail_addresses;
+mod mail_out;
 mod mcp;
 mod mcp_auth;
 mod memlimit;
@@ -1354,25 +1355,49 @@ async fn main() -> anyhow::Result<()> {
         }
         other => other,
     };
+    // how mail leaves this node (crate::mail_out): on every full node, so
+    // that any of them can send the fleet's mail when marked to, or hand it
+    // to the nodes that are; an accelerate node sends none
+    let mail_hosts = args
+        .mail_hosts
+        .iter()
+        .map(|h| dns::wire::normalize_name(h).map_err(|e| anyhow::anyhow!("--mail-host '{h}': {e}")))
+        .collect::<anyhow::Result<Vec<_>>>();
+    let mail_relay = args.mail_relay.as_deref().map(mail::Relay::parse).transpose().map_err(|e| anyhow::anyhow!("--mail-relay: {e}"));
+    // a node that takes no mail in started with these wrong before, and still does: it sends without them
+    let (mail_hosts, mail_relay) = match smtp_listen {
+        Some(_) => (mail_hosts?, mail_relay?),
+        None => (
+            mail_hosts.unwrap_or_else(|e| {
+                tracing::warn!("{e}: not used for sending mail");
+                Vec::new()
+            }),
+            // (the address may hold a password: not logged)
+            mail_relay.unwrap_or_else(|_| {
+                tracing::warn!("--mail-relay is not a valid smtp:// or smtps:// address: not used for sending mail");
+                None
+            }),
+        ),
+    };
+    let outbound = match accel || secrets.token.is_none() {
+        true => None,
+        false => Some(Arc::new(
+            mail_out::Outbound::new(store.clone(), mail_hosts.clone(), mail_relay.clone())?.known_as(args.edge_ips.clone(), args.node_name.clone()),
+        )),
+    };
     let mail = match smtp_listen {
         Some(addr) => {
-            let relay = args
-                .mail_relay
-                .as_deref()
-                .map(mail::Relay::parse)
-                .transpose()
-                .map_err(|e| anyhow::anyhow!("--mail-relay: {e}"))?;
-            let hosts = args
-                .mail_hosts
-                .iter()
-                .map(|h| dns::wire::normalize_name(h).map_err(|e| anyhow::anyhow!("--mail-host '{h}': {e}")))
-                .collect::<anyhow::Result<Vec<_>>>()?;
+            let (relay, hosts) = (mail_relay.clone(), mail_hosts.clone());
             // SRS sender rewriting is signed with a secret from the edge
             // secret: every node of a fleet shares it, so a bounce for what
             // one node forwarded can come back to any of them (full nodes
             // also take what was signed with the token before the upgrade).
             let (secret, former) = secrets.mail();
-            let mail = Arc::new(mail::Mail::new(store.clone(), &secret, hosts, relay)?.also_taking(former));
+            let mut mail = mail::Mail::new(store.clone(), &secret, hosts, relay)?.also_taking(former);
+            if let Some(out) = &outbound {
+                mail = mail.sending_through(out.clone());
+            }
+            let mail = Arc::new(mail);
             let _ = mail.edge.set(edge.clone());
             let listener = handoff::tcp(&addr.to_string()).await.with_context(|| format!("cannot bind the SMTP listener on {addr}"))?;
             tracing::info!("SMTP listening on {}", listener.local_addr()?);
@@ -1421,6 +1446,14 @@ async fn main() -> anyhow::Result<()> {
                 .with_web_analytics(edge.web_analytics.clone()),
         )
     };
+    // the sending nodes are reached as the peers are, under the panel's name
+    if let (Some(out), Some(host)) = (&outbound, &panel_host) {
+        out.link(mail_out::PeerLink { edge: edge.clone(), token: token.clone(), panel_host: host.clone(), fleet: fleet.clone() });
+    }
+    if let Some(out) = &outbound {
+        mail_out::publish(out.clone());
+        out.clone().spawn_probe();
+    }
     if !accel {
         reports.load(&telemetry.reports_path);
         let _ = telemetry.reports.set(reports.clone());
@@ -1617,6 +1650,7 @@ async fn main() -> anyhow::Result<()> {
         info,
         password_checks: tokio::sync::Semaphore::new(2),
         mail,
+        outbound,
         role,
         sync,
         providers: vec![kv_store.clone(), d1_store.clone()],

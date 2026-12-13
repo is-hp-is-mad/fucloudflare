@@ -27,14 +27,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 /// Largest message taken, in bytes.
-const MAX_MESSAGE: usize = 25 << 20;
+pub(crate) const MAX_MESSAGE: usize = 25 << 20;
 /// Concurrent SMTP sessions (keeps memory bounded on small nodes).
 const MAX_SESSIONS: usize = 64;
 /// Concurrent DATA transfers in flight at once (avoids OOM under large-message floods).
 const MAX_INFLIGHT_DATA: usize = 4;
 const MAX_DELIVERED: usize = 10_000;
 const MAX_REPLY_LINES: usize = 100;
-const MAX_RECIPIENTS: usize = 50;
+pub(crate) const MAX_RECIPIENTS: usize = 50;
 const MAX_LINE: usize = 4096;
 /// A message that passed through this many servers is going in circles.
 const MAX_HOPS: usize = 30;
@@ -51,7 +51,7 @@ fn header_fields(message: &[u8]) -> usize {
         .filter(|l| !matches!(l.first(), Some(b' ' | b'\t')))
         .count()
 }
-const IDLE: Duration = Duration::from_secs(120);
+pub(crate) const IDLE: Duration = Duration::from_secs(120);
 const ACTIVITY_KEPT: usize = 200;
 /// How long a rewritten sender address takes bounces.
 const SRS_DAYS: i64 = 21;
@@ -245,7 +245,7 @@ fn mx_answer(msg: &[u8], id: u16) -> Result<Vec<String>, Failure> {
 }
 
 /// The DNS server this host asks (the first one in /etc/resolv.conf).
-async fn system_resolver() -> SocketAddr {
+pub(crate) async fn system_resolver() -> SocketAddr {
     tokio::fs::read_to_string("/etc/resolv.conf")
         .await
         .ok()
@@ -254,7 +254,7 @@ async fn system_resolver() -> SocketAddr {
 }
 
 /// The hosts to hand mail for a domain to, best first.
-async fn mail_exchangers(resolver: SocketAddr, domain: &str) -> Result<Vec<String>, Failure> {
+pub(crate) async fn mail_exchangers(resolver: SocketAddr, domain: &str) -> Result<Vec<String>, Failure> {
     let down = || Failure::temporary("the DNS server could not be asked about the mail exchangers");
     let id = u16::from_be_bytes([ring_random()[0], ring_random()[1]]);
     let query = mx_query(id, domain);
@@ -298,10 +298,10 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn temporary(message: impl Into<String>) -> Failure {
+    pub(crate) fn temporary(message: impl Into<String>) -> Failure {
         Failure { permanent: false, message: message.into() }
     }
-    fn permanent(message: impl Into<String>) -> Failure {
+    pub(crate) fn permanent(message: impl Into<String>) -> Failure {
         Failure { permanent: true, message: message.into() }
     }
 }
@@ -351,17 +351,17 @@ impl Relay {
     }
 }
 
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// One SMTP connection, either way round: lines in, lines out.
-struct Conn {
+pub(crate) struct Conn {
     io: Option<Box<dyn Io>>,
     buf: Vec<u8>,
 }
 
 impl Conn {
-    fn new(io: impl Io + 'static) -> Conn {
+    pub(crate) fn new(io: impl Io + 'static) -> Conn {
         Conn { io: Some(Box::new(io)), buf: Vec::new() }
     }
 
@@ -398,7 +398,7 @@ impl Conn {
         }
     }
 
-    async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    pub(crate) async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let io = self.io()?;
         tokio::time::timeout(IDLE, async {
             io.write_all(bytes).await?;
@@ -409,7 +409,7 @@ impl Conn {
     }
 
     /// A server's reply: its code and its (last) line of text.
-    async fn reply(&mut self) -> Result<(u16, String), Failure> {
+    pub(crate) async fn reply(&mut self) -> Result<(u16, String), Failure> {
         let lost = |e: std::io::Error| Failure::temporary(format!("the connection to the next server broke: {e}"));
         for _ in 0..MAX_REPLY_LINES {
             let line = self.line().await.map_err(lost)?.unwrap_or_default();
@@ -457,7 +457,7 @@ impl Conn {
         Err(Failure::temporary("the next server sent too many EHLO lines"))
     }
 
-    async fn start_tls(&mut self, config: Arc<rustls::ClientConfig>, name: &str) -> Result<(), Failure> {
+    pub(crate) async fn start_tls(&mut self, config: Arc<rustls::ClientConfig>, name: &str) -> Result<(), Failure> {
         let io = self.io.take().ok_or_else(|| Failure::temporary("the connection is gone"))?;
         let name = rustls::pki_types::ServerName::try_from(name.to_string()).map_err(|_| Failure::temporary("the next server has no usable name for TLS"))?;
         let tls = tokio::time::timeout(Duration::from_secs(20), tokio_rustls::TlsConnector::from(config).connect(name, io)).await;
@@ -493,18 +493,18 @@ fn wire_form(data: &[u8]) -> Vec<u8> {
 }
 
 /// How to talk to the server a message is handed to.
-struct Hop<'a> {
+pub(crate) struct Hop<'a> {
     /// Name to verify (or just to name) in TLS.
-    name: &'a str,
+    pub(crate) name: &'a str,
     /// The TLS configuration to use for STARTTLS, if any.
-    tls: Option<Arc<rustls::ClientConfig>>,
+    pub(crate) tls: Option<Arc<rustls::ClientConfig>>,
     /// Without TLS nothing is sent (relays: the password would go in the clear).
-    require_tls: bool,
-    login: Option<&'a (String, String)>,
+    pub(crate) require_tls: bool,
+    pub(crate) login: Option<&'a (String, String)>,
 }
 
 /// One SMTP transaction: this message, from this sender, to these mailboxes.
-async fn submit(conn: &mut Conn, helo: &str, hop: Hop<'_>, from: &str, to: &[String], data: &[u8]) -> Result<(), Failure> {
+pub(crate) async fn submit(conn: &mut Conn, helo: &str, hop: Hop<'_>, from: &str, to: &[String], data: &[u8]) -> Result<(), Failure> {
     let lost = |e: std::io::Error| Failure::temporary(format!("the connection to the next server broke: {e}"));
     conn.expect(2).await?;
     let mut offers = conn.ehlo(helo).await?;
@@ -567,13 +567,9 @@ pub struct Mail {
     former: Option<Vec<u8>>,
     /// The names this server is known by (MX targets); the first one is how it greets.
     pub hosts: Vec<String>,
-    pub relay: Option<Relay>,
     tls: Option<Arc<rustls::ServerConfig>>,
-    verified: Arc<rustls::ClientConfig>,
-    unverified: Arc<rustls::ClientConfig>,
-    resolver: tokio::sync::OnceCell<SocketAddr>,
-    /// Tests: where all outgoing mail goes instead of the destinations' exchangers.
-    exchanger: Option<SocketAddr>,
+    /// How mail leaves this node (crate::mail_out), shared with the API.
+    pub out: Arc<crate::mail_out::Outbound>,
     /// The last messages: who, to whom, what came of it.
     activity: Mutex<VecDeque<Value>>,
     /// Message and destination of what was handed on lately, so that a
@@ -581,9 +577,6 @@ pub struct Mail {
     delivered: Mutex<HashMap<String, Instant>>,
     /// Caps concurrent DATA payloads buffered in memory.
     data_slots: Arc<tokio::sync::Semaphore>,
-    /// What was used of an hourly allowance (bounces per original sender,
-    /// copies per user zone): key -> (start of the hour, count).
-    allowances: Mutex<HashMap<String, (Instant, u32)>>,
     /// Edge handle so Email Routing Workers can execute `fetch()` subrequests.
     pub edge: std::sync::OnceLock<Arc<crate::edge::Edge>>,
     pub listening: Mutex<Option<SocketAddr>>,
@@ -591,24 +584,26 @@ pub struct Mail {
 
 impl Mail {
     pub fn new(store: Arc<Store>, secret: &[u8], hosts: Vec<String>, relay: Option<Relay>) -> anyhow::Result<Mail> {
+        let store_for_out = store.clone();
         Ok(Mail {
             tls: crate::edge::tls::server_config(store.clone()).ok(),
             store,
             secret: secret.to_vec(),
             former: None,
+            out: Arc::new(crate::mail_out::Outbound::new(store_for_out, hosts.clone(), relay)?),
             hosts,
-            relay,
-            verified: crate::edge::tls::client_config(true)?,
-            unverified: crate::edge::tls::client_config(false)?,
-            resolver: tokio::sync::OnceCell::new(),
-            exchanger: None,
             activity: Mutex::default(),
             delivered: Mutex::default(),
             data_slots: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_DATA)),
-            allowances: Mutex::default(),
             edge: std::sync::OnceLock::new(),
             listening: Mutex::default(),
         })
+    }
+
+    /// The same, sending through `out` (the node's one sending side).
+    pub fn sending_through(mut self, out: Arc<crate::mail_out::Outbound>) -> Mail {
+        self.out = out;
+        self
     }
 
     /// The same, also taking bounces to senders rewritten with `former`.
@@ -631,22 +626,11 @@ impl Mail {
         self.hosts.first().map_or("localhost", String::as_str)
     }
 
-    /// Use `n` of the hourly allowance `limit` under `key`; false (and
-    /// nothing used) when that would go over it.
+    /// Use `n` of the hourly allowance `limit` under `key` (bounces per
+    /// original sender, copies per user zone); false (and nothing used)
+    /// when that would go over it.
     fn allow(&self, key: &str, n: u32, limit: u32) -> bool {
-        let mut used = self.allowances.lock().unwrap();
-        if used.len() > 10_000 {
-            used.retain(|_, (since, _)| since.elapsed() < Duration::from_secs(3600));
-        }
-        let entry = used.entry(key.to_string()).or_insert((Instant::now(), 0));
-        if entry.0.elapsed() >= Duration::from_secs(3600) {
-            *entry = (Instant::now(), 0);
-        }
-        if entry.1.saturating_add(n) > limit {
-            return false;
-        }
-        entry.1 += n;
-        true
+        self.out.allow(key, n, limit)
     }
 
     /// How this node handles mail, for the API.
@@ -654,7 +638,7 @@ impl Mail {
         json!({
             "listening": self.listening.lock().unwrap().map(|a| a.to_string()),
             "hosts": self.hosts,
-            "relay": self.relay.as_ref().map(|r| format!("{}:{}", r.host, r.port)),
+            "relay": self.out.relay.as_ref().map(|r| format!("{}:{}", r.host, r.port)),
         })
     }
 
@@ -671,105 +655,17 @@ impl Mail {
         }
     }
 
-    async fn connect(addr: (&str, u16)) -> Result<TcpStream, Failure> {
-        match tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => Ok(stream),
-            Ok(Err(e)) => Err(Failure::temporary(format!("cannot connect to {}:{}: {e}", addr.0, addr.1))),
-            Err(_) => Err(Failure::temporary(format!("cannot connect to {}:{}: timed out", addr.0, addr.1))),
-        }
-    }
-
-    async fn connect_public(host: &str, port: u16) -> Result<TcpStream, Failure> {
-        let lookup = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host, port)))
-            .await
-            .map_err(|_| Failure::temporary(format!("cannot resolve {host}: timed out")))?
-            .map_err(|e| Failure::temporary(format!("cannot resolve {host}: {e}")))?;
-        let addrs: Vec<SocketAddr> = lookup.filter(|a| is_public_ip(a.ip())).collect();
-        if addrs.is_empty() {
-            return Err(Failure::permanent(format!("mail exchanger {host} has no public address")));
-        }
-        let mut last = Failure::temporary(format!("cannot connect to {host}:{port}"));
-        for addr in addrs.into_iter().take(3) {
-            match tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(addr)).await {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(e)) => last = Failure::temporary(format!("cannot connect to {host}:{port}: {e}")),
-                Err(_) => last = Failure::temporary(format!("cannot connect to {host}:{port}: timed out")),
-            }
-        }
-        Err(last)
-    }
-
     /// Hand a message to the mailboxes of one domain (or, through a relay, of any).
     async fn send(&self, domain: &str, from: &str, to: &[String], data: &[u8]) -> Result<(), Failure> {
-        if let Some(relay) = &self.relay {
-            let stream = Self::connect((&relay.host, relay.port)).await?;
-            let local = relay.host == "localhost" || relay.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-            let mut conn = Conn::new(stream);
-            if relay.implicit_tls {
-                conn.start_tls(self.verified.clone(), &relay.host).await?;
-            }
-            let hop = Hop {
-                name: &relay.host,
-                tls: (!relay.implicit_tls).then(|| self.verified.clone()),
-                require_tls: !relay.implicit_tls && !local,
-                login: relay.login.as_ref(),
-            };
-            return tokio::time::timeout(IDLE, submit(&mut conn, self.name(), hop, from, to, data))
-                .await
-                .unwrap_or_else(|_| Err(Failure::temporary("the relay timed out")));
-        }
-        if let Some(addr) = self.exchanger {
-            let mut conn = Conn::new(Self::connect((&addr.ip().to_string(), addr.port())).await?);
-            return submit(&mut conn, self.name(), Hop { name: domain, tls: None, require_tls: false, login: None }, from, to, data).await;
-        }
-        let mut last = Failure::temporary("the destination has no mail exchanger");
-        let resolver = *self.resolver.get_or_init(|| system_resolver()).await;
-        for host in mail_exchangers(resolver, domain).await?.into_iter().take(3) {
-            let attempt = async {
-                let mut conn = Conn::new(Self::connect_public(&host, 25).await?);
-                // encrypted if the other side can, whatever its certificate: better than in the clear
-                let hop = Hop { name: &host, tls: Some(self.unverified.clone()), require_tls: false, login: None };
-                submit(&mut conn, self.name(), hop, from, to, data).await
-            };
-            match tokio::time::timeout(IDLE, attempt).await.unwrap_or_else(|_| Err(Failure::temporary("the next server timed out"))) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.permanent => return Err(e),
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
+        self.out.send(domain, from, to, data).await
     }
 
     /// Tests: all mail goes to this exchanger.
     #[cfg(test)]
     pub(crate) fn sending_to(mut self, exchanger: SocketAddr) -> Self {
-        self.exchanger = Some(exchanger);
+        let out = Arc::get_mut(&mut self.out).map(|o| std::mem::replace(o, crate::mail_out::Outbound::new(self.store.clone(), Vec::new(), None).unwrap()));
+        self.out = Arc::new(out.expect("sending_to before the sending side is shared").sending_to(exchanger));
         self
-    }
-
-    /// The zone verification mails come from: one of the administrators'
-    /// with a DKIM key (unsigned mail from a forwarding service is what spam
-    /// filters look for), the one the panel's host name is in if it has one.
-    pub fn sending_zone(&self, panel_host: Option<&str>) -> Option<String> {
-        let snap = self.store.snapshot();
-        let mut zones: Vec<&str> = snap.zones.values().filter(|z| z.zone.owner.is_none() && z.zone.email_dkim.is_some()).map(|z| z.zone.name.as_str()).collect();
-        zones.sort();
-        let host = panel_host.map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase()).unwrap_or_default();
-        let under = |z: &str| host == z || host.ends_with(&format!(".{z}"));
-        zones.iter().filter(|z| under(z)).max_by_key(|z| z.len()).or(zones.first()).map(|z| z.to_string())
-    }
-
-    /// Send the link that verifies a destination address (crate::mail_addresses),
-    /// from `noreply@` the zone, signed by its key. `account` names whose
-    /// allowance of such mails it uses.
-    pub async fn send_verification(&self, account: &str, zone: &str, to: &str, link: &str) -> Result<(), String> {
-        if !self.allow(&format!("verify {account}"), 1, crate::mail_addresses::SENDS_PER_HOUR) {
-            return Err("too many verification mails were sent for this account this hour: try again later".into());
-        }
-        let message = crate::mail_addresses::verification_message(zone, to, link, chrono::Utc::now());
-        let data = crate::dkim::sign_forwarded(&self.store.snapshot(), zone, &message, chrono::Utc::now().timestamp().max(0) as u64);
-        let domain = to.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
-        self.send(&domain, &format!("noreply@{zone}"), &[to.to_string()], &data).await.map_err(|e| e.message)
     }
 
     /// Pass a message on along its routes. The SMTP reply for the sender.
@@ -872,7 +768,7 @@ impl Mail {
             }
             for destination in to {
                 let domain = destination.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
-                let key = if self.relay.is_some() { String::new() } else { domain };
+                let key = if self.out.relay.is_some() { String::new() } else { domain };
                 match batches.iter_mut().find(|b| b.0 == from && b.1 == key && b.4 == signer) {
                     Some(batch) if !batch.2.contains(&destination) => batch.2.push(destination),
                     Some(_) => {}
@@ -1097,7 +993,7 @@ fn declared_size(params: &str) -> usize {
 
 /// Is `ip` a globally routable address (refuses loopback, private, link-local,
 /// multicast and unspecified addresses when connecting to external mail exchangers)?
-fn is_public_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
@@ -1369,8 +1265,7 @@ pub(crate) mod tests {
     async fn bounces_and_the_mail_of_users_zones_go_out_only_in_small_amounts() {
         let (store, zone) = routed();
         let (mx, taken) = exchanger().await;
-        let mut mail = Mail::new(store.clone(), SECRET, vec!["mx.cdn.example".into()], None).unwrap();
-        mail.exchanger = Some(mx);
+        let mail = Mail::new(store.clone(), SECRET, vec!["mx.cdn.example".into()], None).unwrap().sending_to(mx);
         let mail = Arc::new(mail);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = listener.local_addr().unwrap();
@@ -1410,8 +1305,7 @@ pub(crate) mod tests {
     async fn takes_mail_and_passes_it_on() {
         let (store, _) = routed();
         let (mx, taken) = exchanger().await;
-        let mut mail = Mail::new(store, SECRET, vec!["mx.cdn.example".into()], None).unwrap();
-        mail.exchanger = Some(mx);
+        let mail = Mail::new(store, SECRET, vec!["mx.cdn.example".into()], None).unwrap().sending_to(mx);
         let mail = Arc::new(mail);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = listener.local_addr().unwrap();
@@ -1545,11 +1439,11 @@ pub(crate) mod tests {
         let (store, zone) = routed();
         let (mx, taken) = exchanger().await;
         let mail = Mail::new(store.clone(), SECRET, vec!["mx.cdn.example".into()], None).unwrap().sending_to(mx);
-        assert_eq!(mail.sending_zone(Some("panel.example.com")), None, "no zone has a key");
+        assert_eq!(mail.out.sending_zone(Some("panel.example.com")), None, "no zone has a key");
         let body = json!({ "dkim_selector": "fucf", "dkim_private_key": crate::dkim::test_keys::rsa_2048() });
         crate::dkim::patch(&store, &zone, &body).await.unwrap();
-        assert_eq!(mail.sending_zone(Some("panel.example.com")).as_deref(), Some("example.com"));
-        mail.send_verification("u1", "example.com", "new@else.example", "https://panel.example.com/client/v4/email/verify?id=1&token=t").await.unwrap();
+        assert_eq!(mail.out.sending_zone(Some("panel.example.com")).as_deref(), Some("example.com"));
+        mail.out.send_verification("u1", "example.com", "new@else.example", "https://panel.example.com/client/v4/email/verify?id=1&token=t").await.unwrap();
         let (from, to, data) = taken.lock().unwrap().pop().unwrap();
         assert_eq!((from.as_str(), to), ("noreply@example.com", vec!["new@else.example".to_string()]));
         assert!(data.starts_with("DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com;"), "{data}");
@@ -1557,21 +1451,20 @@ pub(crate) mod tests {
         assert!(data.contains("https://panel.example.com/client/v4/email/verify?id=1&token=t"));
         // a user's account sends only so many
         for _ in 1..crate::mail_addresses::SENDS_PER_HOUR {
-            mail.send_verification("u1", "example.com", "new@else.example", "https://x/").await.unwrap();
+            mail.out.send_verification("u1", "example.com", "new@else.example", "https://x/").await.unwrap();
         }
-        assert!(mail.send_verification("u1", "example.com", "new@else.example", "https://x/").await.is_err());
-        assert!(mail.send_verification("u2", "example.com", "new@else.example", "https://x/").await.is_ok());
+        assert!(mail.out.send_verification("u1", "example.com", "new@else.example", "https://x/").await.is_err());
+        assert!(mail.out.send_verification("u2", "example.com", "new@else.example", "https://x/").await.is_ok());
         // a user's own zone is never the sender
         store.set_zone_owner_async(&zone, Some("user-1".into()), false).await.unwrap();
-        assert_eq!(mail.sending_zone(None), None);
+        assert_eq!(mail.out.sending_zone(None), None);
     }
 
     #[tokio::test]
     async fn forwarded_mail_is_signed_for_its_zone_and_bounces_are_not() {
         let (store, zone) = routed();
         let (mx, taken) = exchanger().await;
-        let mut mail = Mail::new(store.clone(), SECRET, vec!["mx.cdn.example".into()], None).unwrap();
-        mail.exchanger = Some(mx);
+        let mail = Mail::new(store.clone(), SECRET, vec!["mx.cdn.example".into()], None).unwrap().sending_to(mx);
         let mail = Arc::new(mail);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = listener.local_addr().unwrap();
