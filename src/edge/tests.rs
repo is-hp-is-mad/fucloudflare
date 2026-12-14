@@ -4689,6 +4689,9 @@ async fn an_origin_body_quiet_too_long_is_given_up_on() {
     let mut body = IdleTimeout::new(Stalls(true), None);
     assert!(tokio::time::timeout(Duration::from_millis(300), body.frame()).await.is_err());
     let mut headers = HeaderMap::new();
+    // a stream says no length (followed logs, watches, long polls): not timed
+    assert_eq!(origin_idle(&headers), None);
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("1048576"));
     assert_eq!(origin_idle(&headers), Some(ORIGIN_IDLE));
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("Text/Event-Stream; charset=utf-8"));
     assert_eq!(origin_idle(&headers), None);

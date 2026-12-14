@@ -5636,6 +5636,10 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
     }
     record_peer_query(&st, &q);
     let is_accel_caller = bound.is_some() || caller_is_accelerate(&headers, q.get("role").map(|s| s.as_str()));
+    // a full node that pulls from this one (pushes to it may then carry this node's own writes only)
+    if let Some(node) = q.get("node").filter(|n| !is_accel_caller && !n.is_empty()) {
+        st.fleet.pulled(node);
+    }
     let (release, commands) = match q.get("node").filter(|n| !n.is_empty()) {
         Some(node) if !st.role.is_accelerate() => {
             // the coordinator's account of rolling updates, for a full node that asks (and lacks it)
@@ -6398,7 +6402,7 @@ fn keep_alerts_of(board: &mut Value, zones: &std::collections::HashSet<String>, 
             let event = a["event"].as_str().unwrap_or_default();
             let id = a["key"].as_str().and_then(|k| k.split_once(':')).map_or("", |(_, id)| id);
             match event {
-                "under_attack" | "origin_errors" | "new_script" => zones.contains(id),
+                "under_attack" | "origin_errors" | "new_script" | "vuln_patch_kev" => zones.contains(id),
                 "certificate_failing" => packs.contains(id),
                 _ => false,
             }
@@ -13618,12 +13622,13 @@ pub(crate) mod tests {
             alert("under_attack", "mine.example"), alert("under_attack", "theirs.example"),
             alert("origin_errors", "mine.example"), alert("new_script", "theirs.example"),
             alert("certificate_failing", "p1"), alert("certificate_failing", "p2"),
+            alert("vuln_patch_kev", "mine.example"), alert("vuln_patch_kev", "theirs.example"),
         ] });
         let zones = std::collections::HashSet::from(["mine.example".to_string()]);
         let packs = std::collections::HashSet::from(["p1".to_string()]);
         keep_alerts_of(&mut board, &zones, &packs);
         let keys: Vec<&str> = board["alerts"].as_array().unwrap().iter().map(|a| a["key"].as_str().unwrap()).collect();
-        assert_eq!(keys, ["under_attack:mine.example", "origin_errors:mine.example", "certificate_failing:p1"]);
+        assert_eq!(keys, ["under_attack:mine.example", "origin_errors:mine.example", "certificate_failing:p1", "vuln_patch_kev:mine.example"]);
         assert_eq!(board["evaluating"], true);
         let _ = std::fs::remove_dir_all(dir);
     }

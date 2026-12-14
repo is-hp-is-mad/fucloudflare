@@ -136,9 +136,28 @@ pub struct Fleet {
     /// This node's own recent configuration versions, oldest first, each
     /// with when it was first seen here (see [`Fleet::rollout_views`]).
     own_versions: Mutex<Vec<(String, Instant)>>,
+    /// Per full node: when it last pulled from this one (see [`Fleet::pulls_here`]).
+    pulls: Mutex<HashMap<String, Instant>>,
 }
 
+/// How lately a node must have pulled from this one for this one's pushes
+/// to it to leave out what other nodes wrote (crate::sync::written_by):
+/// a few of its slowest pulls.
+const PULLS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl Fleet {
+    /// Full node `node` pulled from this one.
+    pub fn pulled(&self, node: &str) {
+        self.pulls.lock().unwrap().insert(node.to_ascii_lowercase(), Instant::now());
+    }
+
+    /// Whether `node` pulls from this one: then what reaches this node from
+    /// others reaches it too, by its own pulls, and need not be pushed to it.
+    pub fn pulls_here(&self, node: &str) -> bool {
+        self.pulls.lock().unwrap().get(&node.to_ascii_lowercase()).is_some_and(|at| at.elapsed() < PULLS_WITHIN)
+    }
+
+
     /// A replica got in touch, running configuration `version`.
     pub fn seen(&self, node: &str, version: &str, build: &str) {
         let mut peers = self.peers.lock().unwrap();
@@ -615,6 +634,16 @@ pub fn self_name(store: &Store, edge_ips: &[IpAddr], explicit: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_counts_as_pulling_only_lately_and_by_any_case() {
+        let fleet = Fleet::default();
+        assert!(!fleet.pulls_here("au"));
+        fleet.pulled("AU");
+        assert!(fleet.pulls_here("au"));
+        fleet.pulls.lock().unwrap().insert("au".into(), Instant::now() - PULLS_WITHIN - std::time::Duration::from_secs(1));
+        assert!(!fleet.pulls_here("au"));
+    }
     use serde_json::json;
 
     #[test]

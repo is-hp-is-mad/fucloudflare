@@ -1472,7 +1472,8 @@ function openForm(title, fields, values, onSave, wide, opt = {}) {
     err.textContent = "";
     save.disabled = true;
     try {
-      await onSave(collect(fields, form));
+      // (onSave can ask whether the form is still open: an admin may close it while it waits)
+      await onSave(collect(fields, form), { open: () => !closed && form.isConnected });
       close();
       if (!opt.quiet) { toast("已保存"); render(); }
     }
@@ -3515,7 +3516,8 @@ const del = async (path, what) => { if (await confirmBox(`删除${what}？`, "�
 function kvQuery(v, keep) {
   const qs = new URLSearchParams();
   if (v.ttl) qs.set("expiration_ttl", String(v.ttl));
-  else if (keep) qs.set("expiration", String(keep));
+  // (an expiry already past is not sent: saving the key brings it back without one, as before)
+  else if (keep && keep > Date.now() / 1000 + 60) qs.set("expiration", String(keep));
   if (v.metadata && Object.keys(v.metadata).length) qs.set("metadata", JSON.stringify(v.metadata));
   const q = qs.toString();
   return q ? "?" + q : "";
@@ -3564,7 +3566,7 @@ const A = {
     if (!r.ok) { const e = await r.json().catch(() => null); throw new Error(apiText((e && e.errors && e.errors[0] && e.errors[0].message) || "HTTP " + r.status)); }
     let val;
     try { val = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await r.arrayBuffer()); } catch { val = null; }
-    if (val === null || val.includes("\r")) throw new Error("这个值含有二进制数据或回车符，在这里编辑会改坏它");
+    if (val === null || val.includes("\r") || val.includes("\0")) throw new Error("这个值含有二进制数据或回车符，在这里编辑会改坏它");
     const item = (C.kvKeys || []).find(x => x.name === d.key) || {};
     openForm(`编辑 KV · ${d.key}`, [
       { k: "key", label: "Key", readonly: true },
@@ -3684,9 +3686,11 @@ const A = {
     { k: "caddyfile", label: "Caddyfile 内容", type: "textarea", tall: 1, hint: "整份粘贴即可，import 的片段（snippet）会展开；import 文件需要把文件内容一起贴进来。{$变量} 不读服务器环境，只用写在里面的默认值。" },
     { k: "nodes", label: "生效节点（留空 = 全部节点）", type: "list", opt: 1 },
     { k: "priority", label: "第一条规则的优先级（后面的依次加一）", type: "number", def: 100 },
-  ], {}, async v => {
+  ], {}, async (v, form) => {
     const body = { caddyfile: v.caddyfile || "", nodes: v.nodes || [], priority: v.priority };
     const pre = await api("POST", "/proxy/rules/caddy_import", body);
+    // closed while the preview was on its way: the question is not put after all
+    if (!form.open()) return;
     const lines = (pre.rules || []).map(r => `· ${r.name}`).join("\n") || "（没有可导入的规则）";
     const warn = [...(pre.problems || []).map(x => "无法保存：" + x), ...(pre.warnings || [])].join("\n");
     if (!(pre.rules || []).length) throw new Error(warn || "没有可导入的规则");

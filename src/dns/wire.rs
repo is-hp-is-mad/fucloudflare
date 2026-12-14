@@ -930,14 +930,17 @@ pub struct Response {
 impl Response {
     /// Encode; if the message does not fit in `max` bytes, without the
     /// additional section (only a help to the client: no TC for leaving it
-    /// out, RFC 2181 §9), else an empty truncated (TC) reply so the client
-    /// retries over TCP.
+    /// out, RFC 2181 §9; not for a referral, whose glue may be needed), else
+    /// an empty truncated (TC) reply so the client retries over TCP.
     pub fn encode(&self, max: usize) -> Vec<u8> {
         let full = self.encode_inner(false, true);
         if full.len() <= max {
             return full;
         }
-        if !self.additional.is_empty() {
+        // a referral's glue is part of the answer (RFC 9471): it is sent whole or not
+        // at all, with TC
+        let referral = self.answers.is_empty() && self.authority.iter().any(|rr| matches!(rr.data, RData::Ns(_)));
+        if !self.additional.is_empty() && !referral {
             let lean = self.encode_inner(false, false);
             if lean.len() <= max {
                 return lean;
@@ -1068,6 +1071,10 @@ mod tests {
         let count = |i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
         assert_eq!((b[2] & 0x02, count(6), count(8), count(10)), (0, 1, 1, 0));
         assert_eq!(resp.encode(4096).len(), resp.encode_inner(false, true).len(), "all of it where it fits");
+        // a referral keeps its glue: TC rather than the delegation without it
+        let ns = RR { name: "sub.example.com".into(), ttl: 1, data: RData::Ns("ns1.sub.example.com".into()) };
+        let resp = Response { authority: vec![ns], additional: vec![rr_big()], ..Default::default() };
+        assert_ne!(resp.encode(512)[2] & 0x02, 0);
         // the answer itself too much: TC
         let resp = Response { answers: vec![rr_big()], additional: vec![rr_big()], ..Default::default() };
         assert_ne!(resp.encode(512)[2] & 0x02, 0);

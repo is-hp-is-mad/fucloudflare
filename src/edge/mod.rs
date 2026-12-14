@@ -90,6 +90,9 @@ const MAX_CONNECTIONS: usize = 20_000;
 const INSPECT_LIMIT: u64 = 1024 * 1024;
 /// How long the part of a request body held for inspection may take to arrive.
 const INSPECT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+/// The same for the first [`INSPECT_LIMIT`] bytes of a body that says it is
+/// longer: an upload (a photo from a phone on a weak link) may come slowly.
+const INSPECT_DECLARED_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 
 fn slow_body() -> EdgeError {
     EdgeError::new(408, "Request timeout", "the request body came too slowly")
@@ -217,12 +220,16 @@ fn streaming(body: Incoming) -> Body {
 const ORIGIN_IDLE: Duration = Duration::from_secs(100);
 
 /// How long the body of an origin's answer with these headers may be quiet:
-/// without limit for the kinds that are quiet by nature (server-sent events,
-/// gRPC), else [`ORIGIN_IDLE`].
+/// [`ORIGIN_IDLE`] for an answer that says how long it is (one that stops
+/// before its end is broken); without limit for one that does not, which
+/// is how streams are sent (events, logs that are followed, watches,
+/// long polls), and for the kinds that are quiet by nature (server-sent
+/// events, gRPC) whatever they say.
 fn origin_idle(headers: &HeaderMap) -> Option<Duration> {
     let ctype = headers.get(header::CONTENT_TYPE).map_or(&b""[..], |v| v.as_bytes()).trim_ascii_start();
     let starts = |p: &[u8]| ctype.get(..p.len()).is_some_and(|t| t.eq_ignore_ascii_case(p));
-    (!(starts(b"text/event-stream") || starts(b"application/grpc"))).then_some(ORIGIN_IDLE)
+    let sized = headers.contains_key(header::CONTENT_LENGTH);
+    (sized && !(starts(b"text/event-stream") || starts(b"application/grpc"))).then_some(ORIGIN_IDLE)
 }
 
 /// [`streaming`], held to [`origin_idle`].
@@ -3152,7 +3159,8 @@ impl Edge {
             // WAF inspection of their first INSPECT_LIMIT bytes; the rest streams on
             // (a declared length stays the framing to the origin: `Prefixed` passes it on)
             _ if has_body_method && !zone.zone.paused => {
-                match tokio::time::timeout(INSPECT_WITHIN, read_up_to(incoming, INSPECT_LIMIT as usize)).await.map_err(|_| slow_body())? {
+                let within = if declared.is_some() { INSPECT_DECLARED_WITHIN } else { INSPECT_WITHIN };
+                match tokio::time::timeout(within, read_up_to(incoming, INSPECT_LIMIT as usize)).await.map_err(|_| slow_body())? {
                     // (a declared length over the limit cannot have ended within it)
                     Ok((_, None)) if declared.is_some() => {
                         return Err(EdgeError::new(400, "Bad request", "the body is not as long as its Content-Length"));
@@ -3598,7 +3606,13 @@ impl Edge {
         // a few at a time: a burst of stale hits does not become a burst at the origins
         let running = Arc::new(Semaphore::new(REFRESHING_AT_ONCE));
         while let Some(job) = queue.recv().await {
-            let Ok(permit) = running.clone().acquire_owned().await else { return };
+            // with all of them busy (slow origins), the job is let go rather than the queue
+            // held up: the copy stays marked stale and the next hit asks again, so serving
+            // it stale goes on, for this zone and every other
+            let Ok(permit) = running.clone().try_acquire_owned() else {
+                self.refreshing.lock().unwrap().remove(&job.key);
+                continue;
+            };
             let edge = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;

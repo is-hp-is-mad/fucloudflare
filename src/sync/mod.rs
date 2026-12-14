@@ -148,6 +148,8 @@ struct PeerCursor {
     /// (see crate::sync::cursors).
     pulled_into: HashMap<String, (String, u64)>,
     pushed_epoch: HashMap<String, String>,
+    /// The peer's node name, as its last answer gave it.
+    peer_node: String,
     failing: bool,
     /// Pushes that failed in a row, and until when the next one waits (see
     /// [`push_pause`]); a pull that gets through ends the wait.
@@ -889,6 +891,7 @@ impl PeerSync {
         }
 
         if let Some(peer_node) = res.node.as_deref().filter(|s| !s.is_empty()) {
+            self.cursors.lock().await[idx].peer_node = peer_node.to_string();
             let peer_ver = res.version.as_deref().unwrap_or_default();
             let peer_build = res.build.as_deref().unwrap_or_default();
             self.fleet.seen(peer_node, peer_ver, peer_build);
@@ -1046,10 +1049,10 @@ impl PeerSync {
     /// Push what there is to push to peer `idx`: true when something was sent.
     async fn push_peer_now(&self, idx: usize, telemetry: Option<&crate::reports::Report>, relayed: &[crate::reports::Report]) -> Result<bool, String> {
         let target = &self.peers[idx];
-        let (last_cfg, last_acc, last_doms) = {
+        let (last_cfg, last_acc, last_doms, peer_node) = {
             let cursors = self.cursors.lock().await;
             let c = &cursors[idx];
-            (c.last_pushed_config_rev, c.last_pushed_accounts_rev, c.last_pushed_domain_revs.clone())
+            (c.last_pushed_config_rev, c.last_pushed_accounts_rev, c.last_pushed_domain_revs.clone(), c.peer_node.clone())
         };
 
         let mut cfg_delta: Option<DomainDelta> = None;
@@ -1060,12 +1063,16 @@ impl PeerSync {
         let mut new_dom_revs = last_doms.clone();
 
         if !self.role.is_accelerate() {
-            // past a full resync, the config and the providers send only this node's own
-            // writes (written_by): what it took from the others they push themselves
-            let me = self.store.sync_node_id();
+            // past a full resync, the config and the providers send a peer that pulls from
+            // this node only this node's own writes (written_by): what it took from the
+            // others they push themselves, and the peer's pulls bring whatever a push
+            // missed. A peer that does not pull from here is sent everything, as before.
+            let own = !peer_node.is_empty() && self.fleet.pulls_here(&peer_node);
+            let me = if own { self.store.sync_node_id() } else { String::new() };
             let cur_cfg = self.store.current_rev();
             if cur_cfg > last_cfg {
-                let d = self.store.export_own_since_async(last_cfg, Some(&self.store.epoch()), &me).await?;
+                let ep = self.store.epoch();
+                let d = if own { self.store.export_own_since_async(last_cfg, Some(&ep), &me).await? } else { self.store.export_since_async(last_cfg, Some(&ep)).await? };
                 new_cfg_rev = d.to_rev;
                 cfg_delta = Some(d);
             }
@@ -1086,7 +1093,7 @@ impl PeerSync {
                     let dom = p.domain().to_string();
                     let ep = p.epoch();
                     let me = me.clone();
-                    let d = tokio::task::spawn_blocking(move || p.export_own_since(since, Some(&ep), &me))
+                    let d = tokio::task::spawn_blocking(move || if own { p.export_own_since(since, Some(&ep), &me) } else { p.export_since(since, Some(&ep)) })
                         .await
                         .map_err(|e| e.to_string())??;
                     new_dom_revs.insert(dom, d.to_rev);
@@ -1145,6 +1152,7 @@ impl PeerSync {
         let answer = self.exchange_ext(target, hyper::Method::POST, "/replication/sync", Some(bytes), pack, wait).await?.0;
         let res: Value = serde_json::from_slice::<Value>(&answer).map_err(|e| e.to_string())?["result"].take();
         if let Some(peer_node) = res["node"].as_str().filter(|s| !s.is_empty()) {
+            self.cursors.lock().await[idx].peer_node = peer_node.to_string();
             let peer_ver = res["version"].as_str().unwrap_or_default();
             let peer_build = res["build"].as_str().unwrap_or_default();
             self.fleet.seen(peer_node, peer_ver, peer_build);

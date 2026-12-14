@@ -21,5 +21,7 @@ test("a TTL typed in replaces the expiry, and the two are never sent together", 
 test("a key that never expires stays so; metadata goes along when there is some", () => {
   assert.equal(kvQuery({ ttl: null, metadata: {} }), "");
   assert.equal(kvQuery({ ttl: null, metadata: {} }, undefined), "");
+  // an expiry already past is not sent back
+  assert.equal(kvQuery({ ttl: null, metadata: {} }, 1000), "");
   assert.deepEqual(params(kvQuery({ ttl: null, metadata: { a: 1 } }, 1900000000)), { expiration: "1900000000", metadata: '{"a":1}' });
 });
