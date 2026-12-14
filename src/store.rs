@@ -1820,6 +1820,18 @@ impl Store {
         pair
     }
 
+    /// What a push to a peer sends: as [`Store::export_since_async`], but
+    /// past a full resync only what `me` wrote (see export_since_data_of).
+    pub async fn export_own_since_async(&self, since_rev: u64, peer_epoch: Option<&str>, me: &str) -> Result<DomainDelta, String> {
+        {
+            let d = self.data.lock().unwrap();
+            if !(since_rev == 0 || peer_epoch != Some(d.epoch.as_str()) || since_rev < d.gc_floor_rev) {
+                return export_since_data_of(&d, since_rev, peer_epoch, Some(me));
+            }
+        }
+        self.export_since_async(since_rev, peer_epoch).await
+    }
+
     pub async fn export_since_async(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
         let d = {
             let d = self.data.lock().unwrap();
@@ -3109,12 +3121,6 @@ impl Store {
     pub fn update_record(&self, zone_id: &str, id: &str, input: RecordInput) -> Result<(Zone, Record), StoreError> {
         let (z, id_owned) = (zone_id.to_string(), id.to_string());
         self.mutate(move |d, clock, sync_node| apply_update_record(d, clock, sync_node, &z, &id_owned, input))
-    }
-
-    pub async fn update_record_async(&self, zone_id: &str, id: &str, input: RecordInput) -> Result<(Zone, Record), StoreError> {
-        let (z, id_owned) = (zone_id.to_string(), id.to_string());
-        self.mutate_async(move |d, clock, sync_node| apply_update_record(d, clock, sync_node, &z, &id_owned, input))
-            .await
     }
 
     pub fn delete_record(&self, zone_id: &str, id: &str) -> Result<(), StoreError> {
@@ -4464,64 +4470,73 @@ fn touch_zone(d: &mut Data, zone_id: &str, sync: SyncMeta) -> Result<Zone, Store
     Ok(z.clone())
 }
 
-fn filter_tombs(map: &BTreeMap<String, SyncMeta>, since: u64) -> BTreeMap<String, SyncMeta> {
-    map.iter().filter(|(_, m)| m.local_rev > since).map(|(k, v)| (k.clone(), v.clone())).collect()
+fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
+    export_since_data_of(d, since_rev, peer_epoch, None)
 }
 
-fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
+/// As [`export_since_data`]; with `own`, a delta that is not a full resync
+/// holds only what that node wrote itself (and what carries no writer):
+/// what a push sends (crate::sync's push_peer_now). What came from other
+/// nodes reaches the peer from them, or by the peer's pulls, which stay whole.
+fn export_since_data_of(d: &Data, since_rev: u64, peer_epoch: Option<&str>, own: Option<&str>) -> Result<DomainDelta, String> {
     let full_resync = since_rev == 0 || peer_epoch != Some(d.epoch.as_str()) || since_rev < d.gc_floor_rev;
     let since = if full_resync { 0 } else { since_rev };
+    let own = own.filter(|_| !full_resync);
+    let fresh = |m: &SyncMeta| full_resync || (m.local_rev > since && crate::sync::written_by(m, own));
+    let filter_tombs = |map: &BTreeMap<String, SyncMeta>, since: u64| -> BTreeMap<String, SyncMeta> {
+        map.iter().filter(|(_, m)| m.local_rev > since && crate::sync::written_by(m, own)).map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
     let payload = ConfigDeltaPayload {
-        zones: d.zones.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        records: d.records.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        firewall_rules: d.firewall_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        rate_limits: d.rate_limits.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        origin_rules: d.origin_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        certificates: d.certificates.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        certificate_packs: d.certificate_packs.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        spectrum_apps: d.spectrum_apps.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        workers: d.workers.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        worker_routes: d.worker_routes.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        redirect_rules: d.redirect_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        transform_rules: d.transform_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        cache_rules: d.cache_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        email_rules: d.email_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        log_jobs: d.log_jobs.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        waiting_rooms: d.waiting_rooms.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        custom_hostnames: d.custom_hostnames.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        api_operations: d.api_operations.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        snippets: d.snippets.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        worker_domains: d.worker_domains.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        nodes: d.nodes.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        steering: d.steering.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        local_proxy_rules: d.local_proxy_rules.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        purges: d.purges.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        acme_challenges: d.acme_challenges.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        ip_lists: d.ip_lists.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        zones: d.zones.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        records: d.records.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        firewall_rules: d.firewall_rules.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        rate_limits: d.rate_limits.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        origin_rules: d.origin_rules.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        certificates: d.certificates.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        certificate_packs: d.certificate_packs.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        spectrum_apps: d.spectrum_apps.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        workers: d.workers.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        worker_routes: d.worker_routes.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        redirect_rules: d.redirect_rules.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        transform_rules: d.transform_rules.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        cache_rules: d.cache_rules.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        email_rules: d.email_rules.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        log_jobs: d.log_jobs.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        waiting_rooms: d.waiting_rooms.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        custom_hostnames: d.custom_hostnames.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        api_operations: d.api_operations.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        snippets: d.snippets.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        worker_domains: d.worker_domains.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        nodes: d.nodes.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        steering: d.steering.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        local_proxy_rules: d.local_proxy_rules.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        purges: d.purges.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        acme_challenges: d.acme_challenges.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        ip_lists: d.ip_lists.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
         node_telemetry: d
             .node_telemetry
             .iter()
-            .filter(|(_, x)| full_resync || x.sync.local_rev > since)
+            .filter(|(_, x)| fresh(&x.sync))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
-        acme_lease: d.acme_lease.as_ref().filter(|l| full_resync || l.sync.local_rev > since).cloned(),
-        alert_channels: d.alert_channels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        challenge_widgets: d.challenge_widgets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        hyperdrive_configs: d.hyperdrive_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        email_addresses: d.email_addresses.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        tunnels: d.tunnels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        workflows: d.workflows.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        workflow_instances: d.workflow_instances.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        auth_services: d.auth_services.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        access_apps: d.access_apps.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        access_settings: d.access_settings.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
-        access_keys: d.access_keys.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
-        worker_limits: d.worker_limits.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
-        fleet_security: d.fleet_security.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
-        auto_update: d.auto_update.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
-        deployment: d.deployment.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
-        vuln_configs: d.vuln_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        vuln_rule_sets: d.vuln_rule_sets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        acme_lease: d.acme_lease.as_ref().filter(|l| fresh(&l.sync)).cloned(),
+        alert_channels: d.alert_channels.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        challenge_widgets: d.challenge_widgets.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        hyperdrive_configs: d.hyperdrive_configs.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        email_addresses: d.email_addresses.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        tunnels: d.tunnels.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        workflows: d.workflows.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        workflow_instances: d.workflow_instances.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        auth_services: d.auth_services.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        access_apps: d.access_apps.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        access_settings: d.access_settings.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        access_keys: d.access_keys.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        worker_limits: d.worker_limits.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        fleet_security: d.fleet_security.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        auto_update: d.auto_update.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        deployment: d.deployment.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        vuln_configs: d.vuln_configs.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        vuln_rule_sets: d.vuln_rule_sets.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
         tombstones: Tombstones {
             zones: filter_tombs(&d.tombstones.zones, since),
@@ -5250,6 +5265,47 @@ mod tests {
         assert!(reopened.snapshot().find_zone("a.b.example.com").is_some());
         assert!(reopened.snapshot().find_zone("example.org").is_none());
         std::fs::remove_file(path).ok();
+    }
+
+    #[tokio::test]
+    async fn a_push_carries_only_what_the_node_wrote_itself() {
+        let a = temp_store();
+        a.set_sync_node_id("sgp".into());
+        let b = temp_store();
+        b.set_sync_node_id("us2".into());
+        let mine = a.create_zone("mine.test").unwrap();
+        let ep = a.epoch();
+        let before = a.current_rev();
+        // b's zone, and b's delete of a zone a had: taken by a, never passed on by a's pushes
+        let theirs = b.create_zone("theirs.test").unwrap();
+        let gone = b.create_zone("gone.test").unwrap();
+        assert!(a.merge_delta(&b.export_since(0, None).unwrap(), &a.clock()).unwrap());
+        b.delete_zone(&gone.id).unwrap();
+        let since_b = a.current_rev();
+        assert!(a.merge_delta(&b.export_since(0, None).unwrap(), &a.clock()).unwrap());
+        assert!(a.current_rev() > since_b);
+
+        let only_taken = a.export_own_since_async(before, Some(&ep), "sgp").await.unwrap();
+        assert!(!only_taken.full_resync);
+        assert!(crate::sync::nothing_in_for_test(&only_taken.payload), "{}", only_taken.payload);
+        // what a pull hands out is still everything
+        let pulled = a.export_since_async(before, Some(&ep)).await.unwrap();
+        let ids: Vec<&str> = pulled.payload["zones"].as_array().unwrap().iter().map(|z| z["id"].as_str().unwrap()).collect();
+        assert!(ids.contains(&theirs.id.as_str()));
+        assert!(pulled.payload["tombstones"]["zones"].get(&gone.id).is_some());
+
+        // a's own change goes out, and nothing else
+        a.delete_zone(&mine.id).unwrap();
+        let z = a.create_zone("again.test").unwrap();
+        let pushed = a.export_own_since_async(before, Some(&ep), "sgp").await.unwrap();
+        let ids: Vec<&str> = pushed.payload["zones"].as_array().unwrap().iter().map(|z| z["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec![z.id.as_str()]);
+        assert!(pushed.payload["tombstones"]["zones"].get(&mine.id).is_some());
+        assert!(pushed.payload["tombstones"]["zones"].get(&gone.id).is_none());
+        // a peer that is pushed to whole is sent everything
+        let whole = a.export_own_since_async(0, None, "sgp").await.unwrap();
+        assert!(whole.full_resync);
+        assert!(whole.payload["zones"].as_array().unwrap().iter().any(|z| z["id"] == theirs.id.as_str()));
     }
 
     #[test]

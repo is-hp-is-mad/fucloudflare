@@ -5693,13 +5693,23 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
                 if p.current_rev() > since || ep.as_deref() != Some(p.epoch().as_str()) {
                     // the reports, less those the caller says it holds (crate::reports)
                     let reports = (p.domain() == "reports").then(|| (st.reports.clone(), held.clone(), q.get("node").cloned()));
-                    let mut delta = tokio::task::spawn_blocking(move || match reports {
+                    let domain = p.domain();
+                    let exported = tokio::task::spawn_blocking(move || match reports {
                         Some((r, Some(held), to)) => r.export_for(since, ep.as_deref(), to.as_deref(), Some(&held)),
                         _ => p.export_since(since, ep.as_deref()),
                     })
-                        .await
-                        .map_err(|e| bad(e.to_string()))?
-                        .map_err(bad)?;
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                    // a domain that cannot be read now is left out (the caller asks for it
+                    // again next time) rather than the whole pull refused
+                    let mut delta = match exported {
+                        Ok(delta) => delta,
+                        Err(e) => {
+                            tracing::warn!("sync: {domain} could not be exported: {e}");
+                            continue;
+                        }
+                    };
                     match delta.domain.as_str() {
                         "kv" => crate::withheld::storage_delta(&mut delta, &withheld_kv),
                         "d1" => crate::withheld::storage_delta(&mut delta, &withheld_d1),
@@ -5918,14 +5928,21 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
         })
         .await?;
     }
+    // each domain is merged even when another is not: the push is refused after all
+    // (the sender sends it again), but what could be taken is here at once
+    let mut failed: Option<String> = None;
     for d in req.domains {
         if let Some(p) = st.synced().into_iter().find(|p| p.domain() == d.domain) {
             let clk = clock.clone();
-            adopted |= tokio::task::spawn_blocking(move || p.merge_delta(&d, &clk))
-                .await
-                .map_err(|e| bad(e.to_string()))?
-                .map_err(bad)?;
+            let domain = p.domain();
+            match tokio::task::spawn_blocking(move || p.merge_delta(&d, &clk)).await.map_err(|e| e.to_string()).and_then(|r| r) {
+                Ok(changed) => adopted |= changed,
+                Err(e) => failed = failed.or(Some(format!("{domain}: {e}"))),
+            }
         }
+    }
+    if let Some(e) = failed {
+        return Err(bad(e));
     }
 
     ok(json!({

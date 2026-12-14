@@ -221,6 +221,14 @@ impl KvStore {
         })
     }
 
+    /// In memory, and taking writes (for tests).
+    #[cfg(test)]
+    pub fn open_ephemeral_writable(clock: Arc<HlcClock>, sync_node: String) -> Arc<Self> {
+        let kv = Self::open_ephemeral(clock, sync_node);
+        kv.read_only.store(false, Ordering::Relaxed);
+        kv
+    }
+
     /// Hold users' namespaces to the quotas `limits` gives
     /// (crate::workers::quota), asked for at each write.
     pub fn set_limits(&self, limits: impl Fn() -> crate::workers::quota::WorkerLimits + Send + Sync + 'static) {
@@ -986,6 +994,65 @@ impl KvStore {
     }
 }
 
+impl KvStore {
+    /// The delta since `since_rev` (crate::sync::SyncProvider); with `own`,
+    /// past a full resync, only what that node wrote (crate::sync::written_by).
+    /// What goes out is picked under the lock and the values read after it,
+    /// so that a small delta neither copies the whole index nor holds up writes.
+    fn export_of(&self, since_rev: u64, peer_epoch: Option<&str>, own: Option<&str>) -> Result<DomainDelta, String> {
+        let mut payload = KvDeltaPayload::default();
+        let mut wanted: Vec<(String, String, Option<u64>, Option<Value>, SyncMeta)> = Vec::new();
+        let (epoch, local_rev, full_resync) = {
+            let idx = self.index.lock().unwrap();
+            let full_resync = peer_epoch != Some(idx.epoch.as_str()) || since_rev == 0 || since_rev > idx.local_rev;
+            let threshold = if full_resync { 0 } else { since_rev };
+            let own = own.filter(|_| !full_resync);
+            let fresh = |m: &SyncMeta| full_resync || (m.local_rev > threshold && crate::sync::written_by(m, own));
+            payload.namespaces = idx.namespaces.values().filter(|ns| fresh(&ns.sync)).cloned().collect();
+            payload.ns_tombstones = idx.ns_tombstones.iter().filter(|(_, t)| fresh(t)).map(|(id, t)| (id.clone(), t.clone())).collect();
+            for (ns_id, entries) in &idx.entries {
+                for (k, entry) in entries {
+                    if fresh(&entry.sync) {
+                        wanted.push((ns_id.clone(), k.clone(), entry.expiration, entry.metadata.clone(), entry.sync.clone()));
+                    }
+                }
+            }
+            for (ns_id, tombs) in &idx.entry_tombstones {
+                for (k, t) in tombs {
+                    if fresh(t) {
+                        payload.entry_tombstones.push((ns_id.clone(), k.clone(), t.clone()));
+                    }
+                }
+            }
+            payload.placements = idx.placements.iter().filter(|(_, p)| fresh(&p.sync)).map(|(id, p)| (id.clone(), p.clone())).collect();
+            (idx.epoch.clone(), idx.local_rev, full_resync)
+        };
+        for (ns_id, key, expiration, metadata, sync) in wanted {
+            // a value written again since it was picked is newer than its stamp here: it
+            // goes out with the next delta, under its own stamp, so this one is left out
+            // rather than sent with a value it was not stamped for
+            let still = {
+                let idx = self.index.lock().unwrap();
+                idx.entries.get(&ns_id).and_then(|m| m.get(&key)).is_some_and(|e| e.sync == sync)
+            };
+            if !still {
+                continue;
+            }
+            if let Ok(Some(bytes)) = self.read_blob(&ns_id, &key) {
+                payload.entries.push(KvSyncEntry { ns_id, key, expiration, metadata, value_b64: B64.encode(&bytes), sync });
+            }
+        }
+        Ok(DomainDelta {
+            domain: "kv".into(),
+            epoch,
+            from_rev: if full_resync { 0 } else { since_rev },
+            to_rev: local_rev,
+            full_resync,
+            payload: serde_json::to_value(payload).map_err(|e| e.to_string())?,
+        })
+    }
+}
+
 impl SyncProvider for KvStore {
     fn domain(&self) -> &'static str {
         "kv"
@@ -1000,58 +1067,11 @@ impl SyncProvider for KvStore {
     }
 
     fn export_since(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
-        let idx = self.index.lock().unwrap().clone();
-        let full_resync = peer_epoch != Some(idx.epoch.as_str()) || since_rev == 0 || since_rev > idx.local_rev;
-        let threshold = if full_resync { 0 } else { since_rev };
+        self.export_of(since_rev, peer_epoch, None)
+    }
 
-        let mut payload = KvDeltaPayload::default();
-        for ns in idx.namespaces.values() {
-            if full_resync || ns.sync.local_rev > threshold {
-                payload.namespaces.push(ns.clone());
-            }
-        }
-        for (id, t) in &idx.ns_tombstones {
-            if full_resync || t.local_rev > threshold {
-                payload.ns_tombstones.push((id.clone(), t.clone()));
-            }
-        }
-        for (ns_id, entries) in &idx.entries {
-            for (k, entry) in entries {
-                if full_resync || entry.sync.local_rev > threshold {
-                    if let Ok(Some(bytes)) = self.read_blob(ns_id, k) {
-                        payload.entries.push(KvSyncEntry {
-                            ns_id: ns_id.clone(),
-                            key: k.clone(),
-                            expiration: entry.expiration,
-                            metadata: entry.metadata.clone(),
-                            value_b64: B64.encode(&bytes),
-                            sync: entry.sync.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        for (ns_id, tombs) in &idx.entry_tombstones {
-            for (k, t) in tombs {
-                if full_resync || t.local_rev > threshold {
-                    payload.entry_tombstones.push((ns_id.clone(), k.clone(), t.clone()));
-                }
-            }
-        }
-        for (id, p) in &idx.placements {
-            if full_resync || p.sync.local_rev > threshold {
-                payload.placements.push((id.clone(), p.clone()));
-            }
-        }
-
-        Ok(DomainDelta {
-            domain: "kv".into(),
-            epoch: idx.epoch,
-            from_rev: if full_resync { 0 } else { since_rev },
-            to_rev: idx.local_rev,
-            full_resync,
-            payload: serde_json::to_value(payload).map_err(|e| e.to_string())?,
-        })
+    fn export_own_since(&self, since_rev: u64, peer_epoch: Option<&str>, me: &str) -> Result<DomainDelta, String> {
+        self.export_of(since_rev, peer_epoch, Some(me))
     }
 
     fn merge_delta(&self, delta: &DomainDelta, clock: &HlcClock) -> Result<bool, String> {
@@ -1101,9 +1121,10 @@ impl SyncProvider for KvStore {
             if wins_live && wins_tomb {
                 idx.local_rev = idx.local_rev.saturating_add(1);
                 tomb.local_rev = idx.local_rev;
-                if idx.namespaces.remove(&id).is_some() {
-                    changed = true;
-                }
+                // kept even when there was nothing here to remove: it is passed on, and
+                // keeps an older copy from coming back
+                idx.namespaces.remove(&id);
+                changed = true;
                 idx.entries.remove(&id);
                 idx.entry_tombstones.remove(&id);
                 idx.placements.remove(&id);
@@ -1143,7 +1164,11 @@ impl SyncProvider for KvStore {
             }
             let cur = idx.entries.get(&e.ns_id).and_then(|m| m.get(&e.key)).map(|x| &x.sync);
             if cur.is_none_or(|c| e.sync.wins_over(c)) {
-                let bytes = B64.decode(&e.value_b64).map_err(|err| err.to_string())?;
+                // one value that cannot be read holds up none of the others
+                let Ok(bytes) = B64.decode(&e.value_b64) else {
+                    tracing::warn!("kv sync: value of a key in namespace {} cannot be read: left out", e.ns_id);
+                    continue;
+                };
                 self.write_blob(&e.ns_id, &e.key, &bytes)?;
                 idx.local_rev = idx.local_rev.saturating_add(1);
                 e.sync.local_rev = idx.local_rev;
@@ -1175,9 +1200,8 @@ impl SyncProvider for KvStore {
             if cur_live.is_none_or(|c| tomb.wins_over(c)) && cur_tomb.is_none_or(|c| tomb.wins_over(c)) {
                 idx.local_rev = idx.local_rev.saturating_add(1);
                 tomb.local_rev = idx.local_rev;
-                if idx.entries.get_mut(&ns_id).and_then(|m| m.remove(&key)).is_some() {
-                    changed = true;
-                }
+                idx.entries.get_mut(&ns_id).and_then(|m| m.remove(&key));
+                changed = true;
                 idx.entry_tombstones.entry(ns_id.clone()).or_default().insert(key.clone(), tomb);
                 self.remove_blob(&ns_id, &key);
             }
@@ -1319,6 +1343,50 @@ mod tests {
         let _kv = KvStore::open(dir.clone(), Arc::new(HlcClock::default()), "au".into()).unwrap();
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_kv_push_carries_only_what_the_node_wrote_and_tombstones_are_kept() {
+        let clk_a = Arc::new(HlcClock::default());
+        let clk_b = Arc::new(HlcClock::default());
+        let a = KvStore::open_ephemeral_writable(clk_a.clone(), "au".into());
+        let b = KvStore::open_ephemeral_writable(clk_b.clone(), "eu".into());
+        let ns = a.create_namespace("sessions").unwrap();
+        a.put(&ns.id, "mine", b"1", None, None, None).unwrap();
+        assert!(b.merge_delta(&a.export_since(0, None).unwrap(), &clk_b).unwrap());
+        let ep = b.epoch();
+        let before = b.current_rev();
+
+        // a key b took from a, and one it wrote
+        a.put(&ns.id, "theirs", b"2", None, None, None).unwrap();
+        assert!(b.merge_delta(&a.export_since(0, None).unwrap(), &clk_b).unwrap());
+        b.put(&ns.id, "own", b"3", None, None, None).unwrap();
+        let pushed = b.export_own_since(before, Some(&ep), "eu").unwrap();
+        let p = KvDeltaPayload::deserialize(&pushed.payload).unwrap();
+        assert_eq!(p.entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), vec!["own"]);
+        let pulled = KvDeltaPayload::deserialize(&b.export_since(before, Some(&ep)).unwrap().payload).unwrap();
+        assert_eq!(pulled.entries.len(), 2);
+
+        // a delete of a key this node never had is kept and passed on all the same
+        let c = KvStore::open_ephemeral_writable(Arc::new(HlcClock::default()), "us".into());
+        assert!(c.merge_delta(&a.export_since(0, None).unwrap(), &clk_b).unwrap());
+        let c_rev = c.current_rev();
+        a.put(&ns.id, "brief", b"x", None, None, None).unwrap();
+        a.delete(&ns.id, "brief").unwrap();
+        let only_tomb = a.export_since(0, None).unwrap();
+        assert!(c.merge_delta(&only_tomb, &clk_b).unwrap());
+        let out = KvDeltaPayload::deserialize(&c.export_since(c_rev, Some(&c.epoch())).unwrap().payload).unwrap();
+        assert!(out.entry_tombstones.iter().any(|(_, k, _)| k == "brief"));
+
+        // a value that cannot be read is left out; the rest is taken
+        let mut bad = a.export_since(0, None).unwrap();
+        let fresh = KvStore::open_ephemeral_writable(Arc::new(HlcClock::default()), "sgp".into());
+        let entries = bad.payload["entries"].as_array_mut().unwrap();
+        entries[0]["value_b64"] = json!("***");
+        let n = entries.len();
+        assert!(fresh.merge_delta(&bad, &clk_b).unwrap());
+        let kept = KvDeltaPayload::deserialize(&fresh.export_since(0, None).unwrap().payload).unwrap();
+        assert_eq!(kept.entries.len(), n - 1);
     }
 
     #[test]

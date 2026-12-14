@@ -76,6 +76,13 @@ pub trait SyncProvider: Send + Sync + 'static {
     fn epoch(&self) -> String;
     fn export_since(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String>;
     fn merge_delta(&self, delta: &DomainDelta, clock: &HlcClock) -> Result<bool, String>;
+    /// What a push to a peer sends. A provider may leave out, past a full
+    /// resync, what other nodes wrote ([`written_by`]): they push it
+    /// themselves, and a peer's pulls, which stay whole, bring whatever a
+    /// push missed. By default, everything.
+    fn export_own_since(&self, since_rev: u64, peer_epoch: Option<&str>, _me: &str) -> Result<DomainDelta, String> {
+        self.export_since(since_rev, peer_epoch)
+    }
     /// Everything, for a backup (crate::backup): what a full resync hands a
     /// peer, less whatever only a live node may hold.
     fn export_for_backup(&self) -> Result<DomainDelta, String> {
@@ -87,6 +94,36 @@ pub trait SyncProvider: Send + Sync + 'static {
         false
     }
 }
+
+/// Whether a push of `own`'s changes carries the item stamped `m`: what
+/// `own` wrote, what carries no writer, and everything when there is no
+/// `own`. A node pushes its own writes only, rather than every change it
+/// took from the others too: with n nodes each change crossed the wire
+/// about n times as often as it needs to (pulls, unchanged, still carry
+/// everything, so what a writer could not push still gets everywhere).
+pub fn written_by(m: &SyncMeta, own: Option<&str>) -> bool {
+    own.is_none_or(|me| m.node.is_empty() || m.node == me)
+}
+
+/// A delta's payload with nothing in it: every list and map empty, at any
+/// depth (the config's tombstones are a map of maps), and nothing set.
+fn nothing_in(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.values().all(nothing_in),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+pub fn nothing_in_for_test(v: &Value) -> bool {
+    nothing_in(v)
+}
+
+/// How long a pull or a push that carries a domain whole may take: such a
+/// delta can be large, and one cut off is only asked for (or sent) whole again.
+const WHOLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Normalize a peer specification (bare hostname -> `https://<host>`, or full `http(s)://host:port`).
 pub fn peer_target(spec: &str) -> anyhow::Result<crate::edge::upstream::Target> {
@@ -835,7 +872,13 @@ impl PeerSync {
             path += &format!("&have={}", utf8_percent_encode(&held, NON_ALPHANUMERIC));
         }
 
-        let (bytes, takes_zstd) = self.exchange_ext(target, hyper::Method::GET, &path, None, false, Duration::from_secs(30)).await?;
+        // a domain pulled whole may take a while on a slow link: given the time it takes,
+        // rather than cut off at 30 s and asked for whole again, over and over
+        let whole = since_cfg == 0
+            || (!self.role.is_accelerate() && since_acc == 0)
+            || self.providers.read().unwrap().iter().filter(|p| !p.passive()).any(|p| !domain_cursors.contains_key(p.domain()));
+        let wait = if whole { WHOLE_TIMEOUT } else { Duration::from_secs(30) };
+        let (bytes, takes_zstd) = self.exchange_ext(target, hyper::Method::GET, &path, None, false, wait).await?;
         self.zstd_push[idx].store(takes_zstd, Ordering::Relaxed);
         let reply: Envelope<PullReply<'_>> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let res = reply.result.unwrap_or_default();
@@ -873,19 +916,28 @@ impl PeerSync {
 
         let mut adopted = false;
         let mut config_changed = false;
+        // a domain that cannot be merged keeps its cursor (it is pulled again) and holds
+        // up none of the others, nor the release; the pull counts as failed after all
+        let mut failed: Option<String> = None;
 
         if let Some(delta) = res.config {
             let new_ep = delta.epoch.clone();
             let new_rev = delta.to_rev;
-            let changed = self.store.merge_delta_async(&delta).await.map_err(|e| format!("{e:?}"))?;
+            let merged = self.store.merge_delta_async(&delta).await.map_err(|e| format!("config: {e:?}"));
             drop(delta);
+            let changed = merged.as_ref().is_ok_and(|c| *c);
             adopted |= changed;
-            let local = (self.store.epoch(), self.store.current_rev());
-            let mut cursors = self.cursors.lock().await;
-            cursors[idx].remote_config_epoch = new_ep;
-            cursors[idx].remote_config_rev = new_rev;
-            cursors[idx].pulled_into.insert("config".into(), local);
-            self.cursors_dirty.store(true, Ordering::Relaxed);
+            match merged {
+                Ok(_) => {
+                    let local = (self.store.epoch(), self.store.current_rev());
+                    let mut cursors = self.cursors.lock().await;
+                    cursors[idx].remote_config_epoch = new_ep;
+                    cursors[idx].remote_config_rev = new_rev;
+                    cursors[idx].pulled_into.insert("config".into(), local);
+                    self.cursors_dirty.store(true, Ordering::Relaxed);
+                }
+                Err(e) => failed = failed.or(Some(e)),
+            }
             config_changed = changed;
         }
         {
@@ -905,16 +957,19 @@ impl PeerSync {
             let new_rev = delta.to_rev;
             let acc = self.accounts.clone();
             let clk = self.clock.clone();
-            let changed = tokio::task::spawn_blocking(move || acc.merge_delta(&delta, &clk))
-                .await
-                .map_err(|e| e.to_string())??;
-            adopted |= changed;
-            let local = (self.accounts.epoch(), self.accounts.current_rev());
-            let mut cursors = self.cursors.lock().await;
-            cursors[idx].remote_accounts_epoch = new_ep;
-            cursors[idx].remote_accounts_rev = new_rev;
-            cursors[idx].pulled_into.insert("accounts".into(), local);
-            self.cursors_dirty.store(true, Ordering::Relaxed);
+            let merged = tokio::task::spawn_blocking(move || acc.merge_delta(&delta, &clk)).await.map_err(|e| e.to_string()).and_then(|r| r);
+            match merged {
+                Ok(changed) => {
+                    adopted |= changed;
+                    let local = (self.accounts.epoch(), self.accounts.current_rev());
+                    let mut cursors = self.cursors.lock().await;
+                    cursors[idx].remote_accounts_epoch = new_ep;
+                    cursors[idx].remote_accounts_rev = new_rev;
+                    cursors[idx].pulled_into.insert("accounts".into(), local);
+                    self.cursors_dirty.store(true, Ordering::Relaxed);
+                }
+                Err(e) => failed = failed.or(Some(format!("accounts: {e}"))),
+            }
         }
 
         if let Some(domains) = res.domains {
@@ -929,17 +984,24 @@ impl PeerSync {
                 let to_rev = delta.to_rev;
                 let clk = self.clock.clone();
                 let merging = p.clone();
-                let changed = tokio::task::spawn_blocking(move || merging.merge_delta(&delta, &clk))
-                    .await
-                    .map_err(|e| e.to_string())??;
-                if changed {
-                    adopted = true;
-                }
+                let merged = tokio::task::spawn_blocking(move || merging.merge_delta(&delta, &clk)).await.map_err(|e| e.to_string()).and_then(|r| r);
+                let changed = match merged {
+                    Ok(changed) => changed,
+                    Err(e) => {
+                        failed = failed.or(Some(format!("{dname}: {e}")));
+                        continue;
+                    }
+                };
+                // what is handed out only on request (the reports) is no reason to pull
+                // again at once, nor to write the cursors out
+                adopted |= changed && !p.passive();
                 let local = (p.epoch(), p.current_rev());
                 let mut cursors = self.cursors.lock().await;
                 cursors[idx].pulled_into.insert(dname.clone(), local);
                 cursors[idx].remote_domain_cursors.insert(dname, (ep, to_rev));
-                self.cursors_dirty.store(true, Ordering::Relaxed);
+                if !p.passive() {
+                    self.cursors_dirty.store(true, Ordering::Relaxed);
+                }
             }
         }
 
@@ -955,7 +1017,10 @@ impl PeerSync {
             }
         }
 
-        Ok((adopted, busy))
+        match failed {
+            Some(e) => Err(format!("merging: {e}")),
+            None => Ok((adopted, busy)),
+        }
     }
 
     /// Push local deltas (and telemetry if due) to peer `idx`.
@@ -995,9 +1060,12 @@ impl PeerSync {
         let mut new_dom_revs = last_doms.clone();
 
         if !self.role.is_accelerate() {
+            // past a full resync, the config and the providers send only this node's own
+            // writes (written_by): what it took from the others they push themselves
+            let me = self.store.sync_node_id();
             let cur_cfg = self.store.current_rev();
             if cur_cfg > last_cfg {
-                let d = self.store.export_since_async(last_cfg, Some(&self.store.epoch())).await?;
+                let d = self.store.export_own_since_async(last_cfg, Some(&self.store.epoch()), &me).await?;
                 new_cfg_rev = d.to_rev;
                 cfg_delta = Some(d);
             }
@@ -1017,7 +1085,8 @@ impl PeerSync {
                 if p.current_rev() > since {
                     let dom = p.domain().to_string();
                     let ep = p.epoch();
-                    let d = tokio::task::spawn_blocking(move || p.export_since(since, Some(&ep)))
+                    let me = me.clone();
+                    let d = tokio::task::spawn_blocking(move || p.export_own_since(since, Some(&ep), &me))
                         .await
                         .map_err(|e| e.to_string())??;
                     new_dom_revs.insert(dom, d.to_rev);
@@ -1026,7 +1095,27 @@ impl PeerSync {
             }
         }
 
+        // the local epochs the deltas were taken in (see crate::sync::cursors)
+        let mut epochs: Vec<(String, String)> = Vec::new();
+        epochs.extend(cfg_delta.as_ref().map(|d| ("config".to_string(), d.epoch.clone())));
+        epochs.extend(acc_delta.as_ref().map(|d| ("accounts".to_string(), d.epoch.clone())));
+        epochs.extend(dom_deltas.iter().map(|d| (d.domain.clone(), d.epoch.clone())));
+        // what moved here was only taken from the others (written_by): nothing to send,
+        // and the peer counts as told of it all the same
+        let blank = |d: &DomainDelta| !d.full_resync && nothing_in(&d.payload);
+        cfg_delta = cfg_delta.filter(|d| !blank(d));
+        acc_delta = acc_delta.filter(|d| !blank(d));
+        dom_deltas.retain(|d| !blank(d));
+
         if cfg_delta.is_none() && acc_delta.is_none() && dom_deltas.is_empty() && telemetry.is_none() && relayed.is_empty() {
+            if new_cfg_rev != last_cfg || new_acc_rev != last_acc || new_dom_revs != last_doms {
+                let mut cursors = self.cursors.lock().await;
+                cursors[idx].last_pushed_config_rev = new_cfg_rev;
+                cursors[idx].last_pushed_accounts_rev = new_acc_rev;
+                cursors[idx].last_pushed_domain_revs = new_dom_revs;
+                cursors[idx].pushed_epoch.extend(epochs);
+                self.cursors_dirty.store(true, Ordering::Relaxed);
+            }
             return Ok(false);
         }
 
@@ -1035,11 +1124,7 @@ impl PeerSync {
         // pull that one would take them for gone (crate::fleet::Vouch)
         let vouched = if telemetry.is_some() && !self.role.is_accelerate() { self.fleet.vouches() } else { Vec::new() };
         let (ms, seq) = self.clock.current();
-        // the local epochs the deltas were taken in (see crate::sync::cursors)
-        let mut epochs: Vec<(String, String)> = Vec::new();
-        epochs.extend(cfg_delta.as_ref().map(|d| ("config".to_string(), d.epoch.clone())));
-        epochs.extend(acc_delta.as_ref().map(|d| ("accounts".to_string(), d.epoch.clone())));
-        epochs.extend(dom_deltas.iter().map(|d| (d.domain.clone(), d.epoch.clone())));
+        let whole = cfg_delta.iter().chain(acc_delta.iter()).chain(dom_deltas.iter()).any(|d| d.full_resync);
         let body = PushBody {
             node: self.node(),
             role: self.role.as_str(),
@@ -1056,7 +1141,8 @@ impl PeerSync {
         let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
         drop((cfg_delta, acc_delta, dom_deltas));
         let pack = self.zstd_push[idx].load(Ordering::Relaxed);
-        let answer = self.exchange_ext(target, hyper::Method::POST, "/replication/sync", Some(bytes), pack, Duration::from_secs(30)).await?.0;
+        let wait = if whole { WHOLE_TIMEOUT } else { Duration::from_secs(30) };
+        let answer = self.exchange_ext(target, hyper::Method::POST, "/replication/sync", Some(bytes), pack, wait).await?.0;
         let res: Value = serde_json::from_slice::<Value>(&answer).map_err(|e| e.to_string())?["result"].take();
         if let Some(peer_node) = res["node"].as_str().filter(|s| !s.is_empty()) {
             let peer_ver = res["version"].as_str().unwrap_or_default();
