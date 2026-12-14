@@ -612,6 +612,9 @@ const MARK = '<span class="mark"><svg viewBox="0 0 24 24" width="18" height="18"
 let token = localStorage.getItem("fucf_token") || "";
 let sys = {}, me = {}, loginError = "", seq = 0;
 let AUTH = { step: "start" };
+// the deployment's name (系统设置): in the page title, the sidebar and the sign-in page
+let BRAND = "fucloudflare";
+const setBrand = b => { if (b && typeof b === "string") BRAND = b; document.title = `${BRAND} Dashboard`; };
 let S = { view: "overview" };
 const C = {};
 const F = {};
@@ -792,6 +795,23 @@ const API_ZH = [
   [/^unknown field '([^']+)'/, "不认识的字段 '$1'"],
   [/^'?([\w.\[\]$:]+)'? is required$/, "缺少 $1"],
   [/^HTTP (\d+)$/, "请求失败（HTTP $1）"],
+  // 系统设置 (src/deployment.rs)
+  [/^'([^']*)' is not a valid host name$/, "'$1' 不是有效的主机名"],
+  [/^'([^']*)' is an address, not a host name$/, "'$1' 是 IP 地址，这里要填主机名"],
+  [/^the name is at most (\d+) characters$/, "名称最多 $1 个字"],
+  [/^the name holds a character it may not have$/, "名称里有不能用的字符"],
+  [/^brand is a string$/, "名称要是文字"],
+  [/^name_servers is a list$/, "名称服务器要是一个列表"],
+  [/^give at least one name server$/, "至少要留一个名称服务器"],
+  [/^at most (\d+) name servers$/, "名称服务器最多 $1 个"],
+  [/^a name server is a host name or .*$/, "名称服务器的格式不对"],
+  [/^'([^']*)' is listed twice$/, "'$1' 重复了"],
+  [/^family is one of (.*)$/, "地址族只能是 $1"],
+  [/^there is no node '([^']*)'$/, "没有叫 '$1' 的节点"],
+  [/^node '([^']*)' has no address for '([^']*)' \((\w+)\): add it under Nodes first$/, "节点 '$1' 没有 '$2' 要用的地址（$3）：先在机群与节点里给它填上"],
+  [/^'([^']*)' has no A or AAAA record in the zone '([^']*)' and no node: .*$/, "'$1' 在域名 '$2' 里没有 A 或 AAAA 记录，也没选节点：给它选一个节点，或者先加上记录"],
+  [/^node '([^']*)' answers for the name server '([^']*)': name another node for it in the system settings first$/, "节点 '$1' 正在负责名称服务器 '$2'：先在系统设置里给它换一个节点"],
+  [/^node '([^']*)' answers for the name server '([^']*)' and needs an address for it \((\w+)\)$/, "节点 '$1' 正在负责名称服务器 '$2'，它的地址（$3）不能去掉"],
 ];
 // </i18n-skip>
 function apiText(m) {
@@ -880,14 +900,16 @@ async function passkeyAssert(challenge, verify) {
 }
 const busy = on => document.body.classList.toggle("busy", on);
 
-function confirmBox(title, text, okText = "删除", danger = true) {
+// over: on top of an open form, which stays as it is (the box has a place of its own)
+function confirmBox(title, text, okText = "删除", danger = true, over = false) {
   return new Promise(resolve => {
-    const m = document.getElementById("modal");
+    const m = over ? document.body.appendChild(document.createElement("div")) : document.getElementById("modal");
     m.innerHTML = `<div class="ov center"><div class="dialog" role="alertdialog" aria-modal="true"><h2>${esc(title)}</h2><p>${esc(text)}</p>
       <div class="btns"><button type="button" data-x="0">取消</button><button type="button" class="${danger ? "danger" : "pri"}" data-x="1">${esc(okText)}</button></div></div></div>`;
-    const done = v => { m.innerHTML = ""; document.removeEventListener("keydown", key); resolve(v); };
-    const key = e => { if (e.key === "Escape") done(false); };
-    document.addEventListener("keydown", key);
+    const done = v => { if (over) m.remove(); else m.innerHTML = ""; document.removeEventListener("keydown", key, true); resolve(v); };
+    // capturing, so an Escape closes this box and not the form under it
+    const key = e => { if (e.key === "Escape") { if (over) e.stopImmediatePropagation(); done(false); } };
+    document.addEventListener("keydown", key, true);
     const ov = m.querySelector(".ov");
     ov.onclick = e => { if (e.target.dataset.x) done(e.target.dataset.x === "1"); else if (e.target === ov) done(false); };
     m.querySelector('[data-x="1"]').focus();
@@ -2936,8 +2958,10 @@ async function renderAuth(app) {
     try { AUTH.status = await open("/auth/status"); } catch (e) { AUTH.status = { initialized: true }; loginError = "连不上管理 API：" + e.message; }
     if (!AUTH.status.initialized && AUTH.step === "start") AUTH.step = "setup";
   }
+  setBrand(AUTH.status.brand);
+  const sso = AUTH.status.oauth || {};
   const theme = getThemePref();
-  const topBrand = `<div class="login-brand"><div class="brand">${MARK}<span>fucloudflare</span></div>${btn("theme", `${IC[THEME_IC[theme]]}<span>${THEME_TEXT[theme]}</span>`, {}, "ghost sm", 'data-mode-toggle aria-label="切换主题"')}${langBtn("ghost sm")}</div>`;
+  const topBrand = `<div class="login-brand"><div class="brand">${MARK}<span>${esc(BRAND)}</span></div>${btn("theme", `${IC[THEME_IC[theme]]}<span>${THEME_TEXT[theme]}</span>`, {}, "ghost sm", 'data-mode-toggle aria-label="切换主题"')}${langBtn("ghost sm")}</div>`;
   const err = loginError ? `<p class="ferr" role="alert">${esc(loginError)}</p>` : "";
   const I = (k, label, type, auto, extra = "") => `<label class="f"><span>${label}</span><input type="${type}" name="${k}" autocomplete="${auto}" ${extra} required></label>`;
   let form;
@@ -2953,10 +2977,10 @@ async function renderAuth(app) {
   else if (AUTH.step === "token") form = `<h1>用 API 令牌登录</h1><p class="sub">给运维脚本和应急用：令牌拥有全部权限，不走两步验证。</p>
     <form id="af">${I("t", "API 令牌", "password", "off", "autofocus")}${err}<button class="pri">登录</button></form>
     <div class="alt"><a data-auth="restart">返回账户登录</a></div>`;
-  else form = `<h1>登录 fucloudflare</h1><p class="sub">使用邮箱密码、通行密钥或 auth.fucloudflare.com 单点登录。</p>
+  else form = `<h1>登录 ${esc(BRAND)}</h1><p class="sub">${sso.enabled ? `使用邮箱密码、通行密钥或 ${esc(sso.host || "OAuth")} 单点登录。` : "使用邮箱密码或通行密钥登录。"}</p>
     <form id="af">${I("email", "邮箱", "email", "username", "autofocus")}${I("password", "密码", "password", "current-password")}${err}<button class="pri">登录</button></form>
-    <div class="divider">或</div>
-    <a class="btn oauth-btn" href="/client/v4/auth/oauth/login">${IC.key}<span>使用 auth.fucloudflare.com 登录 (OAuth)</span></a>
+    ${sso.enabled ? `<div class="divider">或</div>
+    <a class="btn oauth-btn" href="/client/v4/auth/oauth/login">${IC.key}<span>使用 ${esc(sso.host || "OAuth")} 登录 (OAuth)</span></a>` : ""}
     <div class="alt">${canPasskey() ? '<button type="button" data-auth="passkey">用通行密钥登录</button>' : ""}<a data-auth="token">用 API 令牌登录</a>${AUTH.status.initialized ? "" : '<a data-auth="setup">初始化面板</a>'}</div>`;
   app.innerHTML = `<div class="login"><div class="login-card">${topBrand}${form}</div></div>`;
   const fail = e => { loginError = e.message; if (e.code === 2004) AUTH = { step: "start", status: AUTH.status }; render(); };
@@ -3005,7 +3029,7 @@ function mustChange() {
       api("POST", "/account/password", { current: v.current, new: v.new }).then(() => { toast("密码已修改"); render(); }, e => { err.textContent = PW_TEXT(e.message); });
     };
   });
-  return `<div class="login"><div class="login-card"><div class="login-brand"><div class="brand">${MARK}<span>fucloudflare</span></div></div>
+  return `<div class="login"><div class="login-card"><div class="login-brand"><div class="brand">${MARK}<span>${esc(BRAND)}</span></div></div>
     <h1>修改初始密码</h1><p class="sub">${esc(me.email)} 现在用的是系统生成的密码，改成只有你知道的才能继续。</p>
     <form id="mc"><label class="f"><span>当前密码</span><input type="password" name="current" autocomplete="current-password" autofocus required></label>
     <label class="f"><span>新密码（至少 8 位）</span><input type="password" name="new" autocomplete="new-password" required></label>
@@ -3255,7 +3279,7 @@ async function viewFleet() {
     return `<dl class="kv pad">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl><h4>更新记录</h4>${histTable}`;
   })();
   const autoActs = upd && admin && f.role !== "accelerate" ? btn("autoEdit", "设置", {}, "sm") + (upd.settings.enabled ? btn("autoPause", upd.settings.paused ? "继续" : "暂停", { paused: upd.settings.paused ? "" : "1" }, "sm") + (upd.is_coordinator ? btn("autoCheck", "立即检查", {}, "pri sm") : "") : "") : "";
-  return { title: "机群与节点", sub: `${f.nodes.length} 个节点 · 本机 ${esc(f.node)}（${f.role === "accelerate" ? "加速节点 accelerate" : "对等节点 peer"}）· HLC 配置摘要 ${esc(String(f.config_version).slice(0, 8))} · dashboard.fucloudflare.com 多节点对等托管。`,
+  return { title: "机群与节点", sub: `${f.nodes.length} 个节点 · 本机 ${esc(f.node)}（${f.role === "accelerate" ? "加速节点 accelerate" : "对等节点 peer"}）· HLC 配置摘要 ${esc(String(f.config_version).slice(0, 8))}${sys.panel_host ? ` · ${esc(sys.panel_host)} 多节点对等托管` : ""}。`,
     acts: (admin ? btn("nodeEdit", "添加节点", {}, "pri") : "") + btn("retry", "刷新", {}, ""), body:
     `<div class="tiles">${tile("在线节点", `${f.nodes.filter(n => n.online).length} / ${f.nodes.length}`, "", "", "server")}${tile("Peer / Accel", `${f.nodes.filter(n => n.role !== "accelerate").length} / ${f.nodes.filter(n => n.role === "accelerate").length}`, "对等写节点 / 只读加速节点", "", "network")}${
       tile("配置同步", f.nodes.every(n => n.in_sync) ? "全部同步" : `${f.nodes.filter(n => !n.in_sync).length} 个落后`, "HLC/LWW 双向同步", "", "bolt")}${tile("滚动发布", tgt ? PHASE[ph.phase] || ph.phase : "无", tgt ? tgt.sha256.slice(0, 12) : "", "", "code")}</div>` +
@@ -3283,6 +3307,7 @@ const NAV = [
   ["tunnels", "隧道", "network"],
   ["account", "账户与安全", "lock"],
   ["users", "用户与审计", "shield", "admin"],
+  ["system", "系统设置", "sliders", "admin"],
 ];
 const VIEWS = { overview: viewOverview, zones: viewZones, zone: viewZone, steering: viewSteer, lists: viewLists, workers: viewWorkers, kv: viewWorkers, d1: viewWorkers, proxy: viewProxy, alerts: viewAlerts, fleet: viewFleet, account: viewAccount, users: viewUsers };
 function parseHash() {
@@ -3306,7 +3331,7 @@ function shell(v) {
   return `<div class="shell" data-collapsed="${collapsed ? "true" : "false"}">
     <div class="sb-backdrop" data-act="mobMenuClose"></div>
     <aside class="side" data-sidebar="sidebar" data-state="${collapsed ? "collapsed" : "expanded"}">
-      <div class="sb-head"><a class="brand" href="#/overview">${MARK}<span class="brand-txt">fucloudflare</span></a><button type="button" class="sb-toggle" data-sidebar="trigger" data-act="sidebarToggle" aria-label="折叠侧边栏" title="折叠/展开侧边栏">${IC.panel}</button></div>
+      <div class="sb-head"><a class="brand" href="#/overview">${MARK}<span class="brand-txt">${esc(BRAND)}</span></a><button type="button" class="sb-toggle" data-sidebar="trigger" data-act="sidebarToggle" aria-label="折叠侧边栏" title="折叠/展开侧边栏">${IC.panel}</button></div>
       <nav aria-label="导航">${side}</nav>
       <div class="sf"><div class="sf-meta"><b>${sys.role === "accelerate" ? "只读加速节点" : "对等节点"}</b><span class="mono" title="配置版本 ${esc(sys.version)}">${esc(String(sys.version || "").slice(0, 8))}</span></div><span class="tag ${sys.role === "accelerate" ? "warn" : "ok"}">${sys.role === "accelerate" ? "只读" : "可写"}</span></div>
     </aside>
@@ -3373,6 +3398,7 @@ async function render(opts) {
     if (me.must_change_password) { app.innerHTML = mustChange(); return; }
     for (const r of [s, z]) if (r.e) throw r.e;
     [sys, C.zones] = [s.v, z.v];
+    setBrand(sys.brand);
     if (NAV.some(n => n[0] === S.view && n[3] && n[3] !== me.role)) S = { view: "zones" };
     const v = await VIEWS[S.view]();
     if (my !== seq) return;
@@ -4094,7 +4120,7 @@ const A = {
     let cred;
     try {
       cred = await navigator.credentials.create({ publicKey: {
-        challenge: challengeBytes(o.challenge), rp: { name: "fucloudflare", id: location.hostname }, user: { id: unb64u(o.user.id), name: o.user.name, displayName: o.user.name },
+        challenge: challengeBytes(o.challenge), rp: { name: BRAND, id: location.hostname }, user: { id: unb64u(o.user.id), name: o.user.name, displayName: o.user.name },
         pubKeyCredParams: o.algorithms.map(alg => ({ type: "public-key", alg })), excludeCredentials: o.exclude.map(id => ({ type: "public-key", id: unb64u(id) })),
         authenticatorSelection: { residentKey: "required", userVerification: "preferred" }, attestation: "none", timeout: 120000 } });
     } catch (e) { throw new Error(e.name === "NotAllowedError" ? "已取消" : "创建失败：" + e.message); }
@@ -4871,6 +4897,89 @@ Object.assign(A, {
   },
 });
 
+// ---------------------------------------------------------------- system ----
+// The deployment's own settings (src/deployment.rs), for administrators: the
+// name shown in the panel, and the name servers with the node that answers for
+// each. Unset, the name servers are those each node was started with (--ns).
+const NS_FAMILY = [["both", "IPv4 和 IPv6"], ["ipv4", "只用 IPv4"], ["ipv6", "只用 IPv6"]];
+const NS_HOW = { node: "节点地址", records: "DNS 记录", cname_base: "CNAME 接入域名", outside: "不在本机群的域名里" };
+async function viewSystem() {
+  const s = C.systemSettings = await api("GET", "/system/settings");
+  const ro = sys.role === "accelerate";
+  C.nsRows = s.name_servers.map((n, i) => ({ ...n, id: String(i) }));
+  const val = v => (v ? `<span class="mono">${esc(v)}</span>` : '<span class="hint">—</span>');
+  const addrs = r => [...(r.ipv4 || []), ...(r.ipv6 || [])];
+  const brand = card("部署名称", ro ? "" : btn("sysBrand", "编辑", {}, "sm"),
+    `<dl class="kv pad"><dt>名称</dt><dd>${esc(s.brand)}${s.brand === s.brand_default ? ' <span class="hint">（默认）</span>' : ""}</dd></dl>` +
+    '<p class="hint">显示在浏览器标题、侧边栏和登录页，也是验证器 App 和通行密钥里看到的名字（已经添加的验证器不受影响）。</p>');
+  const nsActs = ro ? "" : btn("sysNsEdit", "添加", {}, "pri sm") + (s.zones.differ ? btn("sysNsApply", "用到所有域名", {}, "sm") : "") + (s.name_servers_from === "settings" ? btn("sysNsReset", "改回启动参数", {}, "sm") : "");
+  const ns = card(`名称服务器 <span class="cnt">${s.name_servers.length}</span>`, nsActs,
+    (s.name_servers_from === "settings" ? "" : '<div class="note">现在用的是各节点启动时的 --ns（FUCF_NS）。在这里改过以后，所有节点都按这里的列表来，不用再改各节点的配置。</div>') +
+    (s.name_servers.some(r => r.node_missing) ? '<div class="note warn">有名称服务器选的节点不在了或者没有对应的地址，暂时按 DNS 记录回答。</div>' : "") +
+    table([
+      { label: "主机名", fmt: r => `<span class="mono">${esc(r.host)}</span>` },
+      { label: "对应节点", fmt: r => (r.node ? `${esc(r.node)}${r.node_missing ? ' <span class="tag bad">不可用</span>' : ""}` : '<span class="hint">按 DNS 记录</span>') },
+      { label: "地址族", fmt: r => esc((NS_FAMILY.find(f => f[0] === r.family) || [r.family, r.family])[1]) },
+      { label: "当前解析", fmt: r => (addrs(r).length ? addrs(r).map(a => `<div class="mono">${esc(a)}</div>`).join("") : "") +
+        `<div class="hint">${esc(NS_HOW[r.resolves] || r.resolves)}${r.zone ? ` · ${esc(r.zone)}` : ""}${!r.node && r.nodes.length ? ` · 即节点 ${esc(r.nodes.join("、"))}` : ""}</div>` +
+        (r.resolves === "records" && !addrs(r).length ? '<span class="tag warn">没有地址</span>' : "") },
+    ], C.nsRows, ro ? null : r => rowActs("sysNsEdit", "sysNsDel", { id: r.id }), "<b>没有名称服务器</b>") +
+    `<p class="hint">完全托管的域名把这些主机名作为 NS；选了节点的，由本机群直接用那个节点的地址回答它的 A/AAAA（含附加记录和区域传送），不用再手动维护记录。在注册商登记的 glue 要和“当前解析”的地址一致。${s.zones.total ? ` ${s.zones.total} 个域名里有 ${s.zones.differ} 个的 NS 和这里不一样${s.zones.differ ? "（新建的域名会用这里的列表，已有的要点“用到所有域名”才会改）" : ""}。` : ""}</p>`);
+  const t = s.this_node || {};
+  const launch = card("本节点启动参数（只读）", "",
+    `<dl class="kv pad"><dt>节点</dt><dd>${val(t.node)}</dd><dt>CNAME 接入域名</dt><dd>${val(t.cname_base)}</dd><dt>面板主机名</dt><dd>${val(t.panel_host)}</dd>` +
+    `<dt>边缘 IP</dt><dd>${(t.edge_ips || []).length ? t.edge_ips.map(val).join(" ") : val("")}</dd><dt>启动时的名称服务器</dt><dd>${(s.launch_name_servers || []).map(val).join(" ") || val("")}</dd></dl>` +
+    '<p class="hint">这些在每台节点的启动参数或 fucf.env 里，改了要重启那台节点。</p>');
+  return { title: "系统设置", sub: "整个机群共用的设置，改了以后自动同步到所有节点。", body: brand + ns + launch };
+}
+Object.assign(VIEWS, { system: viewSystem });
+// a new list of name servers, after confirming: every full zone's delegation goes by it
+const sysNsSave = async (list, what, over) => {
+  if (!(await confirmBox(`${what}？`, "名称服务器影响所有站点：主机名或地址填错，所有完全托管的域名都可能解析失败。已有域名的 NS 不会自动改。", "保存", true, over))) return false;
+  await api("PATCH", "/system/settings", { name_servers: list });
+  return true;
+};
+const nsItem = r => ({ host: r.host, node: r.node || "", family: r.family || "both" });
+Object.assign(A, {
+  sysBrand: () => {
+    const s = C.systemSettings || {};
+    openForm("编辑部署名称", [
+      { k: "brand", label: "名称", opt: 1, hint: `最多 40 个字。留空为默认的 ${s.brand_default || "fucloudflare"}` },
+    ], { brand: s.brand === s.brand_default ? "" : s.brand }, v => api("PATCH", "/system/settings", { brand: (v.brand || "").trim() }));
+  },
+  sysNsEdit: d => {
+    const s = C.systemSettings || {}, have = d.id ? byId("nsRows", d.id) : null;
+    const nodes = (s.nodes || []).map(n => [n.name, `${n.name}${n.ipv4 || n.ipv6 ? `（${[n.ipv4, n.ipv6].filter(Boolean).join(" / ")}）` : "（没有地址）"}`]);
+    openForm(have ? "编辑名称服务器" : "添加名称服务器", [
+      { k: "host", label: "主机名", hint: "如 ns1.example.com" },
+      { k: "node", label: "对应节点", type: "select", options: [["", "不选（按 DNS 记录）"], ...nodes], opt: 1, hint: "选了节点，就用这个节点的地址回答这个主机名；不选，就按它所在域名里的 A/AAAA 记录" },
+      { k: "family", label: "地址族", type: "select", options: NS_FAMILY, hint: "只给这个名称服务器用节点的 IPv4 或 IPv6 地址（比如只有 IPv6 的 ns）" },
+    ], have ? nsItem(have) : { family: "both" }, async v => {
+      const row = { host: (v.host || "").trim(), node: v.node || "", family: v.family || "both" };
+      const list = (C.nsRows || []).map(r => (have && r.id === have.id ? row : nsItem(r)));
+      if (!have) list.push(row);
+      if (!(await sysNsSave(list, have ? `保存名称服务器 ${row.host}` : `添加名称服务器 ${row.host}`, true))) throw new Error("没有保存");
+    });
+  },
+  sysNsDel: async d => {
+    const have = byId("nsRows", d.id);
+    if (await sysNsSave((C.nsRows || []).filter(r => r.id !== d.id).map(nsItem), `去掉名称服务器 ${have.host}`)) { toast("已去掉"); render(); }
+  },
+  sysNsReset: async () => {
+    if (!(await confirmBox("改回启动参数？", "名称服务器改回各节点启动时的 --ns（FUCF_NS）。节点之间不一样时，各自按自己的回答。已有域名的 NS 不会自动改。", "改回", true))) return;
+    await api("PATCH", "/system/settings", { name_servers: null });
+    toast("已改回");
+    render();
+  },
+  sysNsApply: async () => {
+    const s = C.systemSettings || {};
+    if (!(await confirmBox(`把 ${s.zones.differ} 个域名的 NS 改成这里的列表？`, `影响所有站点：这些域名的 NS 记录和 SOA 会换成 ${s.name_servers.map(n => n.host).join("、")}。注册商那里的 NS 要一致，不然解析会出问题。`, "全部改", true))) return;
+    const r = await api("POST", "/system/settings/apply_name_servers", {});
+    toast(`已改 ${r.zones_changed} 个域名`);
+    render();
+  },
+});
+
 // -------------------------------------------------------------- tunnels ----
 // Like Cloudflare Tunnel: `fucf tunnel run --token …` on a machine inside a
 // network connects out to the edge, and records route to it (DNS record
@@ -5140,6 +5249,58 @@ window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); }
 // a text between tags with its spaces folded, "{}" where a template puts a value.
 // <i18n-dict>
 const I18N_EN = {
+  "系统设置": "System settings",
+  "IPv4 和 IPv6": "IPv4 and IPv6",
+  "只用 IPv4": "IPv4 only",
+  "只用 IPv6": "IPv6 only",
+  "节点地址": "Node address",
+  "CNAME 接入域名": "CNAME setup domain",
+  "不在本机群的域名里": "Not in a zone of this fleet",
+  "部署名称": "Deployment name",
+  "显示在浏览器标题、侧边栏和登录页，也是验证器 App 和通行密钥里看到的名字（已经添加的验证器不受影响）。": "Shown in the browser title, the sidebar and the sign-in page, and the name authenticator apps and passkeys see (authenticators added already keep theirs).",
+  "用到所有域名": "Apply to all zones",
+  "改回启动参数": "Back to the launch parameters",
+  "名称服务器": "Name servers",
+  "现在用的是各节点启动时的 --ns（FUCF_NS）。在这里改过以后，所有节点都按这里的列表来，不用再改各节点的配置。": "These are the --ns (FUCF_NS) each node was started with. Once changed here, every node goes by this list, and no node's configuration needs changing.",
+  "有名称服务器选的节点不在了或者没有对应的地址，暂时按 DNS 记录回答。": "A name server's node is gone or has no address of its family: its DNS records answer for now.",
+  "对应节点": "Node",
+  "按 DNS 记录": "By DNS records",
+  "地址族": "Address family",
+  "当前解析": "Resolves to",
+  "· 即节点 {}": "· node {}",
+  "没有名称服务器": "No name servers",
+  "（新建的域名会用这里的列表，已有的要点“用到所有域名”才会改）": " (new zones get this list; existing ones change only with “Apply to all zones”)",
+  "{} 个域名里有 {} 个的 NS 和这里不一样{}。": "{} zones, {} with other name servers than these{}.",
+  "完全托管的域名把这些主机名作为 NS；选了节点的，由本机群直接用那个节点的地址回答它的 A/AAAA（含附加记录和区域传送），不用再手动维护记录。在注册商登记的 glue 要和“当前解析”的地址一致。{}": "Full zones use these host names as their NS. For one with a node, the fleet answers its A/AAAA with that node's addresses (in additional records and zone transfers too), with no records to keep up by hand. The glue at the registrar should match “Resolves to”.{}",
+  "本节点启动参数（只读）": "This node's launch parameters (read-only)",
+  "面板主机名": "Panel host name",
+  "边缘 IP": "Edge IPs",
+  "启动时的名称服务器": "Name servers at launch",
+  "这些在每台节点的启动参数或 fucf.env 里，改了要重启那台节点。": "These are in each node's launch parameters or fucf.env; that node restarts for a change.",
+  "整个机群共用的设置，改了以后自动同步到所有节点。": "Settings the whole fleet shares; a change reaches every node by itself.",
+  "名称服务器影响所有站点：主机名或地址填错，所有完全托管的域名都可能解析失败。已有域名的 NS 不会自动改。": "Name servers affect every site: a wrong host name or address can stop every full zone from resolving. Existing zones' NS do not change by themselves.",
+  "编辑部署名称": "Edit the deployment name",
+  "最多 40 个字。留空为默认的 {}": "At most 40 characters. Empty: the default, {}",
+  "（没有地址）": " (no address)",
+  "编辑名称服务器": "Edit the name server",
+  "添加名称服务器": "Add a name server",
+  "如 ns1.example.com": "e.g. ns1.example.com",
+  "不选（按 DNS 记录）": "None (by DNS records)",
+  "选了节点，就用这个节点的地址回答这个主机名；不选，就按它所在域名里的 A/AAAA 记录": "With a node, its addresses answer for this host name; without one, the A/AAAA records in its zone do",
+  "只给这个名称服务器用节点的 IPv4 或 IPv6 地址（比如只有 IPv6 的 ns）": "Use only the node's IPv4 or IPv6 address for this name server (e.g. an IPv6-only ns)",
+  "保存名称服务器 {}": "Save the name server {}",
+  "添加名称服务器 {}": "Add the name server {}",
+  "没有保存": "Not saved",
+  "去掉名称服务器 {}": "Remove the name server {}",
+  "已去掉": "Removed",
+  "改回启动参数？": "Back to the launch parameters?",
+  "名称服务器改回各节点启动时的 --ns（FUCF_NS）。节点之间不一样时，各自按自己的回答。已有域名的 NS 不会自动改。": "The name servers go back to the --ns (FUCF_NS) each node was started with. Where nodes differ, each answers by its own. Existing zones' NS do not change by themselves.",
+  "改回": "Go back",
+  "已改回": "Gone back",
+  "把 {} 个域名的 NS 改成这里的列表？": "Give {} zones these name servers?",
+  "影响所有站点：这些域名的 NS 记录和 SOA 会换成 {}。注册商那里的 NS 要一致，不然解析会出问题。": "Affects every site: these zones' NS records and SOA become {}. The NS at the registrar should match, or resolution breaks.",
+  "全部改": "Change all",
+  "已改 {} 个域名": "{} zones changed",
   "首页": "First",
   "上一页": "Previous",
   "下一页": "Next",
@@ -6517,9 +6678,10 @@ const I18N_EN = {
   "密码": "Password",
   "用通行密钥登录": "Sign in with a passkey",
   "初始化面板": "Set up the panel",
-  "登录 fucloudflare": "Sign in to fucloudflare",
-  "使用邮箱密码、通行密钥或 auth.fucloudflare.com 单点登录。": "Use e-mail and password, a passkey, or single sign-on with auth.fucloudflare.com.",
-  "使用 auth.fucloudflare.com 登录 (OAuth)": "Sign in with auth.fucloudflare.com (OAuth)",
+  "登录 {}": "Sign in to {}",
+  "使用邮箱密码、通行密钥或 {} 单点登录。": "Use e-mail and password, a passkey, or single sign-on with {}.",
+  "使用邮箱密码或通行密钥登录。": "Sign in with e-mail and password, or a passkey.",
+  "使用 {} 登录 (OAuth)": "Sign in with {} (OAuth)",
   "两次输入的密码不一样": "The passwords do not match",
   "错误次数太多，账户暂时锁定，{} 秒后再试": "Too many wrong attempts, so the account is locked for now. Try again in {} s",
   "两次输入的新密码不一样": "The new passwords do not match",
@@ -6856,7 +7018,8 @@ const I18N_EN = {
   "机群与节点": "Fleet and nodes",
   "加速节点 accelerate": "Accelerate nodes",
   "对等节点 peer": "Peer nodes",
-  "{} 个节点 · 本机 {}（{}）· HLC 配置摘要 {} · dashboard.fucloudflare.com 多节点对等托管。": "{} nodes · this node {} ({}) · HLC configuration digest {} · dashboard.fucloudflare.com, hosted on peer nodes.",
+  "{} 个节点 · 本机 {}（{}）· HLC 配置摘要 {}{}。": "{} nodes · this node {} ({}) · HLC configuration digest {}{}.",
+  "· {} 多节点对等托管": "· {}, hosted by every node",
   "添加节点": "Add node",
   "刷新": "Refresh",
   "在线节点": "Nodes online",

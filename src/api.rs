@@ -32,7 +32,6 @@ pub struct ApiState {
     pub waf: Arc<Waf>,
     pub stats: Arc<crate::edge::stats::Stats>,
     pub cname_base: Option<String>,
-    pub name_servers: Vec<String>,
     pub panel_host: Option<String>,
     pub health: Arc<crate::geo::Health>,
     pub fleet: Arc<crate::fleet::Fleet>,
@@ -157,6 +156,8 @@ pub fn router(state: Arc<ApiState>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(crate::mcp::MAX_BODY)),
         )
         .route("/system", get(system))
+        .route("/system/settings", get(get_system_settings).patch(patch_system_settings).put(patch_system_settings))
+        .route("/system/settings/apply_name_servers", post(apply_system_name_servers))
         .route("/backup", get(get_backup))
         .route("/replication/state", get(replication_state))
         .route("/replication/whoami", get(replication_whoami))
@@ -1022,7 +1023,22 @@ async fn auth_status(State(st): St) -> ApiResult {
         "writable": !st.role.is_accelerate(),
         "replica": st.role.is_accelerate(),
         "panel_host": st.panel_host,
+        // shown on the sign-in page before anybody signs in: the deployment's
+        // name, and the single sign-on button only when there is one to use
+        "brand": st.store.deployment().brand(),
+        "oauth": oauth_sign_in(&st.accounts.oauth_config()),
     }))
+}
+
+/// The OAuth sign-in the page offers: whether there is one, and the host
+/// name of its issuer (no path, credentials or port).
+fn oauth_sign_in(cfg: &crate::auth::OAuthConfig) -> Value {
+    let ready = cfg.enabled && !cfg.issuer_url.is_empty() && !cfg.client_id.is_empty();
+    let rest = cfg.issuer_url.trim().split_once("://").map_or("", |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if host_port.starts_with('[') { host_port.split(']').next().map(|h| format!("{h}]")).unwrap_or_default() } else { host_port.split(':').next().unwrap_or("").to_string() };
+    json!({ "enabled": ready, "host": if ready { host } else { String::new() } })
 }
 
 #[derive(Deserialize)]
@@ -1428,7 +1444,8 @@ async fn totp_begin(State(st): St, axum::Extension(who): Who) -> ApiResult {
     if st.role.is_accelerate() {
         return Err(StoreError::ReadOnly.into());
     }
-    let (secret, uri) = accounts_blocking(&st, move |accounts| Ok(accounts.totp_begin(&who)?)).await?;
+    let issuer = st.store.deployment().brand().to_string();
+    let (secret, uri) = accounts_blocking(&st, move |accounts| Ok(accounts.totp_begin_as(&who, &issuer)?)).await?;
     let uri_qr = uri.clone();
     let svg = tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
         let qr = qrcode::QrCode::new(uri_qr.as_bytes()).map_err(|e| bad(e.to_string()))?;
@@ -5194,6 +5211,128 @@ async fn analytics_summary(State(st): St, axum::Extension(who): Who, Query(q): P
 
 // ------------------------------------------------ fleet: nodes, system ----
 
+/// The deployment's settings (crate::deployment), with what the panel shows
+/// beside them: how each name server resolves, the glue to keep at the
+/// registrar, the zones whose name servers are others, and what this node
+/// was started with. Administrators only.
+async fn get_system_settings(State(st): St, axum::Extension(who): Who) -> ApiResult {
+    if who.role != Role::Admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, 2010, "only administrators see the system settings".into()));
+    }
+    ok(system_settings_view(&st))
+}
+
+fn system_settings_view(st: &ApiState) -> Value {
+    use crate::deployment::{addrs_of, resolves, NameServer, Resolves};
+    let launch = st.store.launch_name_servers();
+    let cname_base = st.cname_base.clone();
+    // read before the configuration is held: working out this node's name reads it too
+    let this_node = st.node();
+    st.store.with_data(|d| {
+        let dep = d.deployment.clone().unwrap_or_default();
+        let from_settings = dep.name_servers.is_some();
+        let list: Vec<NameServer> = dep
+            .name_servers
+            .clone()
+            .unwrap_or_else(|| launch.iter().map(|h| NameServer { host: h.clone(), node: String::new(), family: "both".into() }).collect());
+        let node_of = |v4: &[std::net::Ipv4Addr], v6: &[std::net::Ipv6Addr]| -> Vec<String> {
+            d.nodes.iter().filter(|n| n.ipv4.is_some_and(|ip| v4.contains(&ip)) || n.ipv6.is_some_and(|ip| v6.contains(&ip))).map(|n| n.name.clone()).collect()
+        };
+        let servers: Vec<Value> = list
+            .iter()
+            .map(|n| {
+                let pointed = (!n.node.is_empty()).then(|| addrs_of(&d.nodes, &n.node, &n.family)).flatten();
+                let (how, zone, v4, v6) = match (&pointed, resolves(d, cname_base.as_deref(), &n.host)) {
+                    (Some(a), r) => ("node", if let Resolves::Records { zone, .. } = r { zone } else { String::new() }, a.v4.clone(), a.v6.clone()),
+                    (None, Resolves::Records { zone, v4, v6 }) => ("records", zone, v4, v6),
+                    (None, Resolves::CnameBase) => ("cname_base", String::new(), Vec::new(), Vec::new()),
+                    (None, Resolves::Outside) => ("outside", String::new(), Vec::new(), Vec::new()),
+                };
+                json!({
+                    "host": n.host, "node": n.node, "family": n.family,
+                    // the node is named but gone or without an address: the records answer
+                    "node_missing": !n.node.is_empty() && pointed.is_none(),
+                    "resolves": how, "zone": zone, "ipv4": v4, "ipv6": v6,
+                    "nodes": node_of(&v4, &v6),
+                })
+            })
+            .collect();
+        let hosts: Vec<String> = list.iter().map(|n| n.host.clone()).collect();
+        let differ: Vec<&str> = d.zones.iter().filter(|z| z.name_servers != hosts).map(|z| z.name.as_str()).collect();
+        json!({
+            "brand": dep.brand(),
+            "brand_default": crate::deployment::DEFAULT_BRAND,
+            "name_servers_from": if from_settings { "settings" } else { "launch" },
+            "name_servers": servers,
+            "launch_name_servers": launch,
+            "zones": { "total": d.zones.len(), "differ": differ.len(), "differ_names": differ.iter().take(20).collect::<Vec<_>>() },
+            "nodes": d.nodes.iter().map(|n| json!({ "name": n.name, "ipv4": n.ipv4, "ipv6": n.ipv6, "role": n.role, "enabled": n.enabled })).collect::<Vec<_>>(),
+            "this_node": {
+                "node": this_node,
+                "cname_base": st.cname_base,
+                "panel_host": st.panel_host,
+                "edge_ips": st.edge_ips,
+            },
+            "modified_on": dep.modified_on,
+        })
+    })
+}
+
+/// Change the settings given: `brand` (empty: the default), `name_servers`
+/// (a list of host names or `{host, node, family}`; null: those each node
+/// was started with). `apply_to_zones`: give every zone the name servers
+/// then in effect, in the same change.
+async fn patch_system_settings(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> ApiResult {
+    if who.role != Role::Admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, 2010, "only administrators change the system settings".into()));
+    }
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let b: Value = body(&bytes)?;
+    let o = b.as_object().ok_or_else(|| bad("request body must be a JSON object"))?.clone();
+    let apply = o.get("apply_to_zones").and_then(Value::as_bool).unwrap_or(false);
+    let cname_base = st.cname_base.clone();
+    let (_, changed) = st
+        .store
+        .set_deployment_async(
+            move |d, mut dep| {
+                if let Some(v) = o.get("brand") {
+                    let raw = v.as_str().ok_or_else(|| StoreError::Invalid("brand is a string".into()))?;
+                    dep.brand = crate::deployment::normalize_brand(raw).map_err(StoreError::Invalid)?;
+                }
+                match o.get("name_servers") {
+                    None => {}
+                    Some(Value::Null) => dep.name_servers = None,
+                    Some(v) => dep.name_servers = Some(crate::deployment::checked_name_servers(d, cname_base.as_deref(), v).map_err(StoreError::Invalid)?),
+                }
+                Ok(dep)
+            },
+            apply,
+        )
+        .await?;
+    wake_push(&st);
+    let mut view = system_settings_view(&st);
+    view["zones_changed"] = json!(changed);
+    ok(view)
+}
+
+/// Give every zone the name servers in effect (they keep the ones they
+/// were made with otherwise).
+async fn apply_system_name_servers(State(st): St, axum::Extension(who): Who) -> ApiResult {
+    if who.role != Role::Admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, 2010, "only administrators change the system settings".into()));
+    }
+    if st.role.is_accelerate() {
+        return Err(StoreError::ReadOnly.into());
+    }
+    let (_, changed) = st.store.set_deployment_async(|_, dep| Ok(dep), true).await?;
+    wake_push(&st);
+    let mut view = system_settings_view(&st);
+    view["zones_changed"] = json!(changed);
+    ok(view)
+}
+
 async fn system(State(st): St) -> ApiResult {
     let (accel, version) = (st.role.is_accelerate(), st.store.version());
     let fleet = if accel { Value::Null } else { st.fleet.all(&version) };
@@ -5207,8 +5346,9 @@ async fn system(State(st): St) -> ApiResult {
         "version": version,
         "sync_rev": st.store.current_rev(),
         "cname_base": st.cname_base,
-        "name_servers": st.name_servers,
+        "name_servers": st.store.name_servers(),
         "panel_host": st.panel_host,
+        "brand": st.store.deployment().brand(),
         "continents": crate::geo::CONTINENTS,
         "peers": fleet,
         "replicas": fleet,
@@ -6607,7 +6747,6 @@ pub(crate) mod tests {
             waf,
             stats,
             cname_base: None,
-            name_servers: vec![],
             panel_host: None,
             health,
             fleet,
@@ -6691,6 +6830,92 @@ pub(crate) mod tests {
         let (sc, _) = call(&mut app, "GET", &format!("{base}/nothing"), vec![]).await;
         assert_eq!(sc, StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn system_settings_are_for_administrators_and_a_typo_in_the_name_servers_is_refused() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-sysset-{}", uuid::Uuid::new_v4().simple()));
+        let mut st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        // a node started without a name works it out from the configuration (as nodes usually are)
+        Arc::get_mut(&mut st).unwrap().node_name = None;
+        st.accounts.create_user("editor@example.com", Role::Editor, Some("strong-pass-123"), "editor@example.com", &Client::default()).unwrap();
+        let editor = match st.accounts.login("editor@example.com", "strong-pass-123", &Client::default()).unwrap() {
+            Login::Session(token, _) => format!("Bearer {token}"),
+            _ => panic!("expected signed in"),
+        };
+        let zone = st.store.create_zone("example.com").unwrap();
+        let launch = zone.name_servers.clone();
+        st.store.save_node(None, json!({ "name": "au", "ipv4": "192.0.2.1" })).unwrap();
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        const URI: &str = "/client/v4/system/settings";
+
+        let (sc, b) = call(&mut app, "GET", URI, vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((r["brand"].clone(), r["name_servers_from"].clone()), (json!("fucloudflare"), json!("launch")));
+        assert_eq!(r["launch_name_servers"], json!(launch));
+        assert_eq!(r["zones"]["differ"], json!(0));
+
+        // not for anybody else, not even to read
+        for (method, body) in [("GET", ""), ("PATCH", r#"{"brand": "x"}"#)] {
+            let (sc, _, _) = call_raw(&mut app, method, URI, vec![("authorization", &editor), ("content-type", "application/json")], body.as_bytes().to_vec()).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{method}");
+        }
+        let (sc, _, _) = call_raw(&mut app, "POST", "/client/v4/system/settings/apply_name_servers", vec![("authorization", &editor)], vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+
+        // a name in a zone with nothing to answer it, a node that is not there, a brand with markup: refused, nothing changes
+        for bad in [
+            json!({ "name_servers": ["ns9.example.com"] }),
+            json!({ "name_servers": [{ "host": "ns1.example.com", "node": "eu" }] }),
+            json!({ "name_servers": [] }),
+            json!({ "brand": "<script>" }),
+            json!({ "brand": "ok", "name_servers": ["ns1"] }),
+        ] {
+            let (sc, b) = call(&mut app, "PATCH", URI, bad.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+        }
+        assert!(st.store.with_data(|d| d.deployment.is_none()), "a refused change writes nothing");
+
+        let body = json!({ "brand": "My Edge", "name_servers": [{ "host": "NS1.example.com", "node": "au" }, "ns2.example.org"], "apply_to_zones": true });
+        let (sc, b) = call(&mut app, "PATCH", URI, body.to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((r["zones_changed"].clone(), r["name_servers_from"].clone()), (json!(1), json!("settings")));
+        assert_eq!(r["name_servers"][0]["resolves"], json!("node"));
+        assert_eq!(r["name_servers"][0]["ipv4"], json!(["192.0.2.1"]));
+        assert_eq!(r["name_servers"][1]["resolves"], json!("outside"));
+        assert_eq!(st.store.get_zone(&zone.id).unwrap().name_servers, ["ns1.example.com", "ns2.example.org"]);
+
+        // shown where the panel looks: the node's own page, and the sign-in page before anybody signs in
+        let (_, b) = call(&mut app, "GET", "/client/v4/system", vec![]).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((r["brand"].clone(), r["name_servers"].clone()), (json!("My Edge"), json!(["ns1.example.com", "ns2.example.org"])));
+        let (_, _, b) = call_raw(&mut app, "GET", "/client/v4/auth/status", vec![], vec![]).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((r["brand"].clone(), r["oauth"].clone()), (json!("My Edge"), json!({ "enabled": false, "host": "" })));
+
+        // a brand alone leaves the name servers; nothing more to apply
+        let (sc, _) = call(&mut app, "PATCH", URI, br#"{"brand": ""}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(st.store.name_servers(), ["ns1.example.com", "ns2.example.org"]);
+        let (_, b) = call(&mut app, "POST", "/client/v4/system/settings/apply_name_servers", vec![]).await;
+        assert_eq!(json_of(&b)["result"]["zones_changed"], json!(0));
+        // back to the launch parameters
+        let (_, b) = call(&mut app, "PATCH", URI, br#"{"name_servers": null}"#.to_vec()).await;
+        let r = json_of(&b)["result"].clone();
+        assert_eq!((r["brand"].clone(), r["name_servers_from"].clone(), r["zones"]["differ"].clone()), (json!("fucloudflare"), json!("launch"), json!(1)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_sign_in_page_names_the_host_of_the_single_sign_on_only() {
+        let cfg = |issuer: &str| crate::auth::OAuthConfig { enabled: true, issuer_url: issuer.into(), client_id: "c".into(), ..Default::default() };
+        assert_eq!(oauth_sign_in(&cfg("https://auth.example.com/realms/x")), json!({ "enabled": true, "host": "auth.example.com" }));
+        assert_eq!(oauth_sign_in(&cfg("https://u:p@auth.example.com:8443")), json!({ "enabled": true, "host": "auth.example.com" }));
+        assert_eq!(oauth_sign_in(&cfg("https://[2001:db8::1]:8443/")), json!({ "enabled": true, "host": "[2001:db8::1]" }));
+        assert_eq!(oauth_sign_in(&crate::auth::OAuthConfig { enabled: false, ..cfg("https://auth.example.com") }), json!({ "enabled": false, "host": "" }));
     }
 
     #[tokio::test]

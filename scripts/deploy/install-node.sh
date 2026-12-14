@@ -11,7 +11,13 @@
 #   MEMORY_HIGH / MEMORY_MAX  the unit's memory limits (optional; 450M / 550M
 #              on small hosts, 700M / 900M otherwise)
 #   API_TOKEN  management API token (shared by the fleet)
-#   NS_NAMES   name servers of the CDN domain, comma separated (optional)
+#   DOMAIN     the deployment's domain (e.g. example.com); when not given,
+#              what this node runs with now (FUCF_CNAME_BASE in fucf.env)
+#   NS_NAMES   name servers of the CDN domain, comma separated (optional;
+#              default what this node runs with now, else ns1..ns5.DOMAIN).
+#              Once set in the panel (系统设置), the panel's list wins.
+#   PANEL_HOST / CNAME_BASE  (optional; default what this node runs with
+#              now, else dashboard.DOMAIN / cdn.DOMAIN)
 #   RELEASE_KEY  public key that releases are signed with (optional; with
 #              it the node takes the builds the fleet rolls out by itself)
 #
@@ -31,9 +37,15 @@ for arg in "$@"; do
 done
 NODE=${NODE:-${FUCF_NODE_NAME:-}}
 : "${NODE:?}" "${PRIMARY:?}" "${EDGE_IPS:?}" "${API_TOKEN:?}"
-DOMAIN=${DOMAIN:-fucloudflare.com}
+# What this node runs with now, so that a reinstall keeps it.
+now_env() { [ -r /etc/fucf/fucf.env ] && sed -n "s/^$1=//p" /etc/fucf/fucf.env | tail -n 1 || true; }
+NOW_CNAME_BASE=$(now_env FUCF_CNAME_BASE)
+if [ -z "${DOMAIN:-}" ] && [ -n "$NOW_CNAME_BASE" ]; then DOMAIN=${NOW_CNAME_BASE#*.}; fi
+: "${DOMAIN:?set DOMAIN to the domain of this deployment, e.g. DOMAIN=example.com}"
+PANEL_HOST=${PANEL_HOST:-$(now_env FUCF_PANEL_HOST)}
 PANEL_HOST=${PANEL_HOST:-dashboard.${DOMAIN}}
-CNAME_BASE=${CNAME_BASE:-cdn.${DOMAIN}}
+CNAME_BASE=${CNAME_BASE:-${NOW_CNAME_BASE:-cdn.${DOMAIN}}}
+NS_NAMES=${NS_NAMES:-$(now_env FUCF_NS)}
 NS_NAMES=${NS_NAMES:-ns1.${DOMAIN},ns2.${DOMAIN},ns3.${DOMAIN},ns4.${DOMAIN},ns5.${DOMAIN}}
 ROLE=${ROLE:-${FUCF_ROLE:-peer}}
 case "$ROLE" in

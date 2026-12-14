@@ -235,6 +235,12 @@ pub(super) fn soa(z: &ZoneSnap) -> RR {
 }
 
 impl Resolver {
+    /// The name servers in effect: the settings' (crate::deployment), else
+    /// those this node was started with.
+    fn name_servers<'a>(&'a self, snap: &'a Snapshot) -> &'a [String] {
+        snap.deployment.name_servers.as_deref().unwrap_or(&self.name_servers)
+    }
+
     /// Handle one DNS message; `None` means "drop without answering".
     pub fn handle(&self, buf: &[u8], udp: bool, peer: IpAddr) -> Option<Vec<u8>> {
         if !peer.is_loopback() && (self.accelerate || self.limits.dns_silent()) {
@@ -299,6 +305,10 @@ impl Resolver {
                                 if let Some(rt) = wire::type_from_str(&r.rtype) {
                                     types.push(rt);
                                 }
+                            }
+                            if snap.deployment.ns_addrs.contains_key(&q.qname) {
+                                types.retain(|&t| t != rtype::A && t != rtype::AAAA);
+                                types.extend_from_slice(&[rtype::A, rtype::AAAA]);
                             }
                             types.retain(|&t| t != q.qtype);
                             resp.authority.push(super::dnssec::DnssecSigner::minimal_nsec(&q.qname, &types, NEGATIVE_TTL));
@@ -534,11 +544,12 @@ impl Resolver {
         let challenged = qname.strip_prefix(ACME_LABEL).and_then(|n| n.strip_suffix(base)?.strip_suffix('.'));
         match qtype {
             rtype::TXT if challenged.is_some() => resp.answers.extend(acme_txt(snap, qname, challenged.unwrap_or_default())),
+            rtype::A | rtype::AAAA if snap.deployment.ns_addrs.contains_key(qname) => resp.answers.extend(ns_rrs(snap, qname, qtype)),
             rtype::A => resp.answers.extend(edges.v4.iter().map(|ip| rr(RData::A(*ip)))),
             rtype::AAAA => resp.answers.extend(edges.v6.iter().map(|ip| rr(RData::Aaaa(*ip)))),
             rtype::HTTPS => resp.answers.extend(self.https_rrs(qname, true)),
             rtype::NS if qname == base => {
-                resp.answers.extend(self.name_servers.iter().map(|ns| RR {
+                resp.answers.extend(self.name_servers(snap).iter().map(|ns| RR {
                     name: qname.to_string(),
                     ttl: NS_TTL,
                     data: RData::Ns(ns.clone()),
@@ -550,7 +561,7 @@ impl Resolver {
             name: base.to_string(),
             ttl: NEGATIVE_TTL,
             data: RData::Soa {
-                mname: self.name_servers.first().cloned().unwrap_or_else(|| format!("ns.{base}")),
+                mname: self.name_servers(snap).first().cloned().unwrap_or_else(|| format!("ns.{base}")),
                 rname: format!("hostmaster.{base}"),
                 serial: 1,
                 refresh: 10000,
@@ -609,8 +620,24 @@ impl Resolver {
             }
             resp.aa = false;
             resp.authority = z.names[cut].iter().filter(|r| r.rtype == "NS").filter_map(|r| to_rr(r, cut)).collect();
-            resp.additional = glue(z, &resp.authority);
+            resp.additional = glue(&snap, z, &resp.authority);
             return;
+        }
+
+        // a name server the settings point at a node: that node's addresses,
+        // whatever the zone holds at the name (crate::deployment)
+        if snap.deployment.ns_addrs.contains_key(qname) {
+            if qtype == rtype::A || qtype == rtype::AAAA {
+                resp.answers = ns_rrs(&snap, qname, qtype);
+                if resp.answers.is_empty() {
+                    resp.authority.push(soa(z));
+                }
+                return;
+            }
+            if !z.nodes.contains(qname) {
+                resp.authority.push(soa(z)); // the name exists, this type does not
+                return;
+            }
         }
 
         // A pending ACME challenge exists at its name for as long as it is
@@ -649,7 +676,7 @@ impl Resolver {
             match self.step(z, &name, qtype, edges) {
                 Step::Answer(rrs) => {
                     resp.answers.extend(rrs);
-                    resp.additional = glue(z, &resp.answers);
+                    resp.additional = glue(&snap, z, &resp.answers);
                     return;
                 }
                 Step::Cname(rr, target) => {
@@ -795,7 +822,7 @@ fn delegation<'a>(z: &ZoneSnap, name: &'a str) -> Option<&'a str> {
 }
 
 /// In-zone addresses for the targets of NS/MX/SRV records.
-fn glue(z: &ZoneSnap, rrs: &[RR]) -> Vec<RR> {
+fn glue(snap: &Snapshot, z: &ZoneSnap, rrs: &[RR]) -> Vec<RR> {
     let mut out: Vec<RR> = Vec::new();
     for rr in rrs {
         let target = match &rr.data {
@@ -805,10 +832,27 @@ fn glue(z: &ZoneSnap, rrs: &[RR]) -> Vec<RR> {
         if out.iter().any(|g| &g.name == target) {
             continue;
         }
+        if snap.deployment.ns_addrs.contains_key(target) {
+            out.extend(ns_rrs(snap, target, rtype::A));
+            out.extend(ns_rrs(snap, target, rtype::AAAA));
+            continue;
+        }
         let records = z.names.get(target).into_iter().flatten();
         out.extend(records.filter(|r| matches!(r.rtype.as_str(), "A" | "AAAA")).filter_map(|r| to_rr(r, target)));
     }
     out
+}
+
+/// The addresses of a name server the settings point at a node (`qtype` A
+/// or AAAA), as glue usually is: for a day.
+pub(super) fn ns_rrs(snap: &Snapshot, host: &str, qtype: u16) -> Vec<RR> {
+    let Some(a) = snap.deployment.ns_addrs.get(host) else { return Vec::new() };
+    let rr = |data| RR { name: host.to_string(), ttl: NS_TTL, data };
+    match qtype {
+        rtype::A => a.v4.iter().map(|ip| rr(RData::A(*ip))).collect(),
+        rtype::AAAA => a.v6.iter().map(|ip| rr(RData::Aaaa(*ip))).collect(),
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1126,6 +1170,66 @@ mod tests {
         assert!(udp.len() <= 512 && udp[2] & 0x02 != 0);
         let tcp = r.handle(&query(1, "big.example.com", rtype::TXT, false), false, PEER).unwrap();
         assert!(tcp.len() > 1200 && tcp[2] & 0x02 == 0);
+    }
+
+    #[tokio::test]
+    async fn name_servers_answered_with_the_address_of_their_node() {
+        use crate::deployment::{Deployment, NameServer};
+        let r = setup();
+        let z = r.store.list_zones()[0].id.clone();
+        r.store.create_record(&z, rec("ns1", "A", "192.0.2.11")).unwrap();
+        r.store.create_record(&z, rec("ns2", "A", "192.0.2.12")).unwrap();
+        let a = r.store.save_node(None, serde_json::json!({ "name": "a", "ipv4": "198.51.100.1", "ipv6": "2001:db8::1" })).unwrap();
+        // the launch parameters until the settings name others
+        let m = ask(&r, "example.com", rtype::NS);
+        assert!(m.an == 2 && contains(&m, b"\x03ns1\x04fucf\x04test"));
+        let serial = r.store.get_zone(&z).unwrap().serial;
+
+        let set = |list: Vec<NameServer>, apply: bool| {
+            let store = r.store.clone();
+            async move { store.set_deployment_async(move |_, dep| Ok(Deployment { name_servers: Some(list), ..dep }), apply).await.unwrap() }
+        };
+        let ns = |host: &str, node: &str, family: &str| NameServer { host: host.into(), node: node.into(), family: family.into() };
+        let (_, changed) = set(vec![ns("ns1.example.com", "a", "both"), ns("ns2.example.com", "", "both")], true).await;
+        assert_eq!(changed, 1);
+        let zone = r.store.get_zone(&z).unwrap();
+        assert_eq!(zone.name_servers, ["ns1.example.com", "ns2.example.com"]);
+        assert!(zone.serial != serial, "a new serial, for the secondaries");
+
+        // the node's addresses, not the record's
+        let m = ask(&r, "ns1.example.com", rtype::A);
+        assert!(m.aa && m.an == 1 && contains(&m, &[198, 51, 100, 1]) && !contains(&m, &[192, 0, 2, 11]));
+        let m = ask(&r, "ns1.example.com", rtype::AAAA);
+        assert!(m.an == 1 && contains(&m, &"2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets()));
+        let m = ask(&r, "ns1.example.com", rtype::TXT);
+        assert_eq!((m.rcode, m.an), (0, 0));
+        assert!(contains(&ask(&r, "ns2.example.com", rtype::A), &[192, 0, 2, 12]));
+        // the delegation carries them as glue
+        let m = ask(&r, "example.com", rtype::NS);
+        assert!(m.an == 2 && m.ar == 3 && contains(&m, &[198, 51, 100, 1]) && contains(&m, &[192, 0, 2, 12]));
+
+        // IPv6 only: no A from the node, and the record does not come back either
+        set(vec![ns("ns1.example.com", "a", "ipv6"), ns("ns2.example.com", "", "both")], false).await;
+        let m = ask(&r, "ns1.example.com", rtype::A);
+        assert_eq!((m.rcode, m.an), (0, 0));
+        assert_eq!(ask(&r, "ns1.example.com", rtype::AAAA).an, 1);
+
+        // the node can't go, nor lose the address it answers with, while it answers
+        assert!(matches!(r.store.delete_node(&a.id), Err(crate::store::StoreError::Conflict(_))));
+        assert!(r.store.save_node(Some(&a.id), serde_json::json!({ "ipv6": null })).is_err());
+        assert!(r.store.save_node(Some(&a.id), serde_json::json!({ "name": "b" })).is_err());
+        assert!(r.store.save_node(Some(&a.id), serde_json::json!({ "ipv4": null })).is_ok(), "the IPv4 address is not in use");
+
+        // a node that is gone: the records answer again
+        set(vec![ns("ns1.example.com", "gone", "both"), ns("ns2.example.com", "", "both")], false).await;
+        assert!(contains(&ask(&r, "ns1.example.com", rtype::A), &[192, 0, 2, 11]));
+        r.store.delete_node(&a.id).unwrap();
+
+        // back to the launch parameters: new zones get them, this one keeps what it was given
+        r.store.set_deployment_async(|_, dep| Ok(Deployment { name_servers: None, ..dep }), false).await.unwrap();
+        assert_eq!(r.store.name_servers(), ["ns1.fucf.test", "ns2.fucf.test"]);
+        assert_eq!(r.store.create_zone("example.net").unwrap().name_servers, ["ns1.fucf.test", "ns2.fucf.test"]);
+        assert_eq!(r.store.get_zone(&z).unwrap().name_servers, ["ns1.example.com", "ns2.example.com"]);
     }
 
     #[test]

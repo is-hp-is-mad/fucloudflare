@@ -9,6 +9,7 @@ mod caddyimport;
 mod celexpr;
 mod catalogue;
 mod custom_hostnames;
+mod deployment;
 mod detect;
 mod dkim;
 mod dns;
@@ -1635,7 +1636,6 @@ async fn main() -> anyhow::Result<()> {
         waf,
         stats: edge.stats.clone(),
         cname_base,
-        name_servers,
         panel_host,
         health,
         fleet,

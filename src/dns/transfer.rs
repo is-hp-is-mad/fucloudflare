@@ -7,7 +7,7 @@
 //! name is transferred with the addresses of every edge node (no steering
 //! there). A zone signed here (online, per query) is not transferred.
 
-use super::resolver::{soa, to_rr, Resolver};
+use super::resolver::{ns_rrs, soa, to_rr, Resolver};
 use super::wire::{self, rcode, rtype, RData, Response, RR};
 use crate::store::Store;
 use std::collections::{HashMap, HashSet};
@@ -65,9 +65,18 @@ pub fn axfr(resolver: &Resolver, buf: &[u8], peer: IpAddr) -> Option<Vec<Vec<u8>
     let mut rrs = vec![soa(z)];
     rrs.extend(z.zone.name_servers.iter().map(|ns| RR { name: z.zone.name.clone(), ttl: 86400, data: RData::Ns(ns.clone()) }));
     let mut owners: Vec<&String> = z.names.keys().collect();
+    // name servers the settings point at a node, as the zone answers for them (crate::deployment)
+    let in_zone = |h: &String| h == &z.zone.name || h.ends_with(&format!(".{}", z.zone.name));
+    owners.extend(snap.deployment.ns_addrs.keys().filter(|h| in_zone(h) && !z.names.contains_key(*h)));
     owners.sort();
     for owner in owners {
-        let records = &z.names[owner];
+        let records = z.names.get(owner).map(Vec::as_slice).unwrap_or_default();
+        if snap.deployment.ns_addrs.contains_key(owner) {
+            rrs.extend(ns_rrs(&snap, owner, rtype::A));
+            rrs.extend(ns_rrs(&snap, owner, rtype::AAAA));
+            rrs.extend(records.iter().filter(|r| !matches!(r.rtype.as_str(), "A" | "AAAA")).filter_map(|r| to_rr(r, owner)));
+            continue;
+        }
         let proxied = !z.zone.paused && records.iter().any(|r| r.proxied);
         if proxied {
             rrs.extend(v4.iter().map(|ip| RR { name: owner.clone(), ttl: 300, data: RData::A(*ip) }));

@@ -63,7 +63,7 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 | `--cache-reserve-mb` / `--cache-reserve-max-object-mb` / `--cache-reserve-days` | `10240` / `32` / `30` | Cache Reserve 的总大小（MiB）、单个对象上限（MiB）和保留天数（这么多天没人访问就删，和 Cloudflare 默认的 30 天一样） |
 | `--data-dir` | `data` | 配置 `state.json`、`api_token`、分析数据 `analytics.json`、安全事件 `events.json`、ACME 账户 `acme_account.json`、本节点流量计数 `usage.json`、和各 peer 的同步进度 `sync-cursors.json`（重启后接着拉取，不再全部重拉） |
 | `--api-token` | 自动生成 | 机群自己的 API 令牌（节点之间、运维脚本用，拥有全部权限，只放在 peer 节点上）；不给时生成一个存进 `<数据目录>/api_token`。纯加速节点在这里给它的加速凭据（`fucf accelerate-key` 生成，见"加速凭据"） |
-| `--ns` | `ns1.fucf.local,ns2.fucf.local` | 本部署的名称服务器主机名，分配给新建的域名 |
+| `--ns` | `ns1.fucf.local,ns2.fucf.local` | 本部署的名称服务器主机名，分配给新建的域名；面板的"系统设置"里设过名称服务器以后，以那里为准，见"系统设置" |
 | `--ip-reputation` | `true` | 按公开黑名单给访客地址打威胁分（每 12 小时拉取），供安全级别和 `fcf.threat_score` 使用；`false` 关闭 |
 | `--tls-cert-dir` | 无 | 别的工具签发、续期的证书所在目录（acme.sh、certbot、Caddy 的存储，或手写的 `名字.crt` + `名字.key`），可逗号分隔多个；配置里没有证书的名字用它们，每分钟重新看一次 |
 | `--tls-default-sni` | 无 | TLS 客户端不带 SNI（按 IP 连接）、而连接到的本机地址又没有自己的 IP 证书时当作的服务器名，例如本节点的公网地址。有 IP 证书时（`--tls-cert-dir` 里或配置里，名字就是那个地址），IPv4 和 IPv6 各用各的 |
@@ -85,6 +85,37 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 
 所有参数都有 `FUCF_*` 环境变量，见 `fucf --help`。
 
+## 自己部署
+
+没有哪个域名、节点名或服务商是写死的：换成你自己的就行。一台机器就能跑，之后再加节点。
+
+1. 准备一个域名（下面用 `example.com`）和一台有公网地址的 Linux 主机，放行 TCP 80 / 443、UDP 443 和 UDP / TCP 53。
+2. 构建：`cargo build --release`（或 `scripts/deploy/build-linux.sh` 出静态的 Linux 二进制），把 `target/release/fucf` 放到 `/usr/local/bin/fucf`。
+3. 启动（`scripts/deploy/fucf.service` 是可用的 systemd 单元，参数写进 `/etc/fucf/fucf.env`）：
+
+   ```bash
+   fucf --ns ns1.example.com,ns2.example.com --edge-ip 203.0.113.10 \
+        --cname-base cdn.example.com --panel-host dashboard.example.com --data-dir /var/lib/fucf
+   ```
+
+4. 在注册商那里把 `ns1.example.com`、`ns2.example.com` 登记成 glue（指向节点的地址），再把 `example.com` 的 NS 改成它们。
+5. 打开 `https://dashboard.example.com`（还没证书时用 `ssh -L 8787:127.0.0.1:8787` 连 `http://127.0.0.1:8787`），用 `--api-token`（或数据目录下的 `api_token` 文件）初始化第一个管理员。
+6. 在面板里加域名 `example.com`。名称服务器的地址可以在"系统设置"里直接指到节点（不用自己加 A / AAAA 记录），见下节。
+7. 加节点：在新机器上用同样的参数加 `--peers dashboard.example.com --api-token <同一个令牌>` 启动，它会自己登记进机群（见"节点自动探测与自动登记"）。
+
+`scripts/deploy/install-node.sh` 是装在 haproxy SNI 分流后面的安装脚本：`DOMAIN=example.com NODE=… PRIMARY=… EDGE_IPS=… API_TOKEN=…`；重装时没给的值沿用这台节点现在的 `fucf.env`。
+
+## 系统设置
+
+面板的"系统设置"页（只有管理员看得到，`GET / PATCH /system/settings`）放整个机群共用的设置，改了以后经节点之间的同步自动到所有节点，不用逐台改 `fucf.env`、也不用重启：
+
+- 部署名称：浏览器标题、侧边栏、登录页上的名字，也是验证器 App 和通行密钥里显示的名字。留空为 `fucloudflare`。
+- 名称服务器：完全托管的域名用哪些 NS，以及每个 NS 由哪个节点回答。选了节点的，本机群直接用那个节点的 IPv4 / IPv6（可以只用其中一种）回答这个主机名的 A / AAAA，委托应答的附加记录、区域传送和 NSEC 都按它来，换节点不用再改记录；没选节点的，照旧按它所在域名里的 A / AAAA 记录。保存前会检查：主机名合法、没有重复、节点存在且有对应的地址；在本机群某个域名里的主机名，要么选了节点、要么已有 A / AAAA 记录（防止一个拼写错误让所有域名都解析不了）。正在负责某个 NS 的节点不能删、不能改名、不能去掉它用到的地址。
+- 已有域名的 NS 不会自动改：新建的域名用新列表；"用到所有域名"（`POST /system/settings/apply_name_servers`）一次把所有域名改过来（SOA 序列号随之增加，辅 DNS 会重新传送）。注册商那里的 NS 和 glue 要自己去改成一致。
+- 没设过名称服务器时，各节点照旧用自己启动时的 `--ns`；"改回启动参数"就回到这个状态。旧版本节点不认识这些设置，照旧按自己的 `--ns` 回答，所以混跑期间先别改名称服务器。
+
+每个节点自己的启动参数（节点名、CNAME 基础域名、面板主机名、边缘 IP）在同一页只读显示，它们要在各节点的 `fucf.env` 里改。
+
 ## 管理 API
 
 基址 `http://127.0.0.1:8787/client/v4`，认证头 `Authorization: Bearer <token>`，响应信封与 Cloudflare v4 一致。
@@ -95,6 +126,8 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 
 ```
 /system                                  GET              角色（peer / accelerate）、节点名、配置版本、NS、CNAME 基础域名，以及各对端的同步状态
+/system/settings                         GET PATCH        整个机群共用的设置（只有管理员）：部署名称 brand、名称服务器及各自对应的节点，见"系统设置"
+/system/settings/apply_name_servers      POST             把现在的名称服务器用到所有域名
 /analytics                               GET              所有域名的流量合计，?since= 同下
 /warp/purge_cache                        POST             清除预留端点 /cdn-cgi/fucf-warp 的缓存：{"purge_everything":true} | {"files":[键...]} | {"prefixes":[键前缀...]}
 /nodes[/{id}]                            CRUD             {"name", "ipv4", "ipv6", "continents": ["AS","OC"], "enabled", "traffic_dns_gb", "traffic_throttle_gb", "traffic_limit_gb", "traffic_period", "traffic_reset_day", "traffic_allowance_gb", "rate_limit_mbps"}；
@@ -1972,7 +2005,9 @@ HTTP/3：响应里的 `Alt-Svc: h3=":443"` 和 HTTPS 记录。证书文件每分
 `fucf h3-get URL [--connect 地址] [--insecure]` 用真正的 HTTP/3 发一个请求并打印应答，用来确认某个地址的 UDP 443
 背后到底是谁在应答。
 
-## 三节点部署（scripts/deploy）
+## 示例：一个三节点机群的部署记录（scripts/deploy）
+
+下面是一个真实机群早期的部署方式，域名已换成 `example.com`，脚本里的 haproxy / Hysteria / certbot 部分只适用于类似的环境；从零开始请看上面的"自己部署"。
 
 三台 AWS 节点（us / eu / au）上，`fucf` 以 systemd 服务运行在现有 haproxy 的 SNI 分流之后，不占用公网 443：
 

@@ -441,6 +441,11 @@ pub struct Data {
     /// as a whole; left out while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<crate::autoupdate::AutoUpdate>,
+    /// The deployment's own settings: its name, and the name servers zones
+    /// are given (crate::deployment). Newest wins as a whole; left out while
+    /// unset, when each node goes by what it was started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<crate::deployment::Deployment>,
     /// Tunnels to private networks (crate::tunnel), with the digests of
     /// their secrets; left out while empty, like the widgets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -603,6 +608,8 @@ pub struct Snapshot {
     pub worker_limits: crate::workers::quota::WorkerLimits,
     /// The fleet's security settings in effect (crate::fleetkey).
     pub fleet_security: crate::fleetkey::FleetSecurity,
+    /// The deployment's settings, as the resolver goes by them (crate::deployment).
+    pub deployment: crate::deployment::Compiled,
 }
 
 /// Enabled rules of one zone, compiled, sorted by `key`. `$name` in an
@@ -774,6 +781,7 @@ impl Snapshot {
             ),
             worker_limits: crate::workers::quota::current(data),
             fleet_security: data.fleet_security.clone().unwrap_or_default(),
+            deployment: crate::deployment::compile(data),
         }
     }
 
@@ -1062,6 +1070,9 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     if let Some(a) = &mut d.auto_update {
         bump(&mut a.sync);
     }
+    if let Some(a) = &mut d.deployment {
+        bump(&mut a.sync);
+    }
     macro_rules! bump_items {
         ($($field:ident),* $(,)?) => {
             $(for x in &mut d.$field { bump(&mut x.meta.sync); })*
@@ -1276,6 +1287,8 @@ struct ConfigDeltaPayload {
     fleet_security: Option<crate::fleetkey::FleetSecurity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_update: Option<crate::autoupdate::AutoUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deployment: Option<crate::deployment::Deployment>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     vuln_configs: Vec<crate::vulnpatch::VulnConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1756,6 +1769,70 @@ impl Store {
             f.sync = stamp_next(d, clock, node, false);
             d.fleet_security = Some(f.clone());
             Ok(f)
+        })
+        .await
+    }
+
+    /// The deployment's settings as stored (crate::deployment).
+    pub fn deployment(&self) -> crate::deployment::Deployment {
+        self.data.lock().unwrap().deployment.clone().unwrap_or_default()
+    }
+
+    /// The name servers new zones get: those of the settings, else those
+    /// this node was started with.
+    pub fn name_servers(&self) -> Vec<String> {
+        crate::deployment::hosts(&self.data.lock().unwrap()).unwrap_or_else(|| self.default_ns.clone())
+    }
+
+    /// The name servers this node was started with.
+    pub fn launch_name_servers(&self) -> Vec<String> {
+        self.default_ns.clone()
+    }
+
+    /// Replace the deployment's settings with what `update` makes of them
+    /// (it sees the whole configuration, to check them against it); with
+    /// `apply`, every zone is given the name servers then in effect, in the
+    /// same write. The settings, and how many zones changed.
+    pub async fn set_deployment_async<F>(&self, update: F, apply: bool) -> Result<(crate::deployment::Deployment, usize), StoreError>
+    where
+        F: FnOnce(&Data, crate::deployment::Deployment) -> Result<crate::deployment::Deployment, StoreError> + Send + 'static,
+    {
+        let default_ns = self.default_ns.clone();
+        self.mutate_async(move |d, clock, node| {
+            let current = d.deployment.clone().unwrap_or_default();
+            let mut dep = update(&*d, current)?;
+            let before = d.deployment.clone().unwrap_or_default();
+            // unchanged, nothing is written: an unset configuration stays unset, so
+            // the version older nodes work out stays the same
+            if before.brand != dep.brand || before.name_servers != dep.name_servers {
+                dep.modified_on = now();
+                dep.sync = stamp_next(d, clock, node, false);
+                d.deployment = Some(dep.clone());
+            }
+            // a zone that holds a name server whose answer moved is another
+            // zone now: a new serial, so that its secondaries transfer it again
+            let pointed = |dep: &crate::deployment::Deployment| -> Vec<(String, String, String)> {
+                dep.name_servers.iter().flatten().filter(|n| !n.node.is_empty()).map(|n| (n.host.clone(), n.node.clone(), n.family.clone())).collect()
+            };
+            let (old, new) = (pointed(&before), pointed(&dep));
+            let moved: Vec<String> = old.iter().filter(|o| !new.contains(o)).chain(new.iter().filter(|n| !old.contains(n))).map(|x| x.0.clone()).collect();
+            let holding: Vec<String> = d
+                .zones
+                .iter()
+                .filter(|z| moved.iter().any(|h| h == &z.name || h.ends_with(&format!(".{}", z.name))))
+                .map(|z| z.id.clone())
+                .collect();
+            for id in holding {
+                let sync = stamp_next(d, clock, node, false);
+                touch_zone(d, &id, sync)?;
+            }
+            let changed = if apply {
+                let hosts = crate::deployment::hosts(d).unwrap_or(default_ns);
+                crate::deployment::apply_to_zones(d, &hosts, |d| stamp_next(d, clock, node, false))
+            } else {
+                0
+            };
+            Ok((dep, changed))
         })
         .await
     }
@@ -3082,6 +3159,18 @@ fn apply_save_node(d: &mut Data, clock: &HlcClock, sync_node: &str, id: Option<&
     // when the provider's figure was set: stamped here only when it changes
     // (a form that sends it back unchanged must not move the count back to it)
     let before = id.and_then(|id| d.nodes.iter().find(|n| n.id == id));
+    // a node a name server resolves to keeps its name and an address the name server goes by
+    if let Some(b) = before {
+        let named = d.deployment.as_ref().and_then(|dep| dep.name_servers.as_ref()).into_iter().flatten().filter(|n| n.node == b.name);
+        for ns in named {
+            if node.name != b.name {
+                return invalid(format!("node '{}' answers for the name server '{}': name another node for it in the system settings first", b.name, ns.host));
+            }
+            if crate::deployment::addrs_of(std::slice::from_ref(&node), &node.name, &ns.family).is_none() {
+                return invalid(format!("node '{}' answers for the name server '{}' and needs an address for it ({})", b.name, ns.host, ns.family));
+            }
+        }
+    }
     match (before, node.traffic_used_gb) {
         (_, None) => node.traffic_used_set_at.clear(),
         (Some(b), Some(gb)) if b.traffic_used_gb == Some(gb) => node.traffic_used_set_at = b.traffic_used_set_at.clone(),
@@ -3097,6 +3186,9 @@ fn apply_delete_node(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) 
     let Some(node) = d.nodes.iter().find(|n| n.id == id) else { return Err(StoreError::NotFound) };
     if d.steering.iter().any(|r| r.nodes.contains(&node.name)) {
         return Err(StoreError::Conflict("node is still used by a steering rule".into()));
+    }
+    if let Some(host) = crate::deployment::serves(d, &node.name).first() {
+        return Err(StoreError::Conflict(format!("node '{}' answers for the name server '{host}': name another node for it in the system settings first", node.name)));
     }
     let name = node.name.clone();
     d.limited_nodes.remove(&name);
@@ -3808,12 +3900,14 @@ fn apply_create_zone(
     }
     let ts = now();
     let sync = stamp_next(d, clock, sync_node, false);
+    // the name servers the settings give zones, else those this node was started with
+    let name_servers = crate::deployment::hosts(d).unwrap_or(default_ns);
     let zone = Zone {
         id: new_id(),
         name,
         status: "active".into(),
         paused: false,
-        name_servers: default_ns,
+        name_servers,
         serial: chrono::Utc::now().timestamp() as u32,
         kind: kind.to_string(),
         settings: Settings::default(),
@@ -4109,6 +4203,7 @@ fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Resu
         worker_limits: d.worker_limits.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         fleet_security: d.fleet_security.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         auto_update: d.auto_update.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
+        deployment: d.deployment.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
         vuln_configs: d.vuln_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         vuln_rule_sets: d.vuln_rule_sets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
@@ -4491,6 +4586,16 @@ fn merge_payload_data(
             rev = rev.saturating_add(1);
             a.sync.local_rev = rev;
             d.auto_update = Some(a);
+            changed = true;
+        }
+    }
+    // The deployment's settings, newest-wins as a whole.
+    if let Some(mut a) = payload.deployment {
+        observe_meta(clock, &mut a.sync, now_ms);
+        if d.deployment.as_ref().is_none_or(|cur| a.sync.wins_over(&cur.sync)) {
+            rev = rev.saturating_add(1);
+            a.sync.local_rev = rev;
+            d.deployment = Some(a);
             changed = true;
         }
     }
@@ -5278,6 +5383,44 @@ mod tests {
         assert_eq!(left, ["keep"]);
         peer.delete_zone(&zone).unwrap();
         assert!(peer.data.lock().unwrap().access_apps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_deployment_settings_replicate_and_leave_an_unset_configuration_as_it_was() {
+        use crate::deployment::{Deployment, NameServer};
+        let a = temp_store();
+        a.set_sync_node_id("au".into());
+        let b = temp_store();
+        b.set_sync_node_id("us".into());
+        // unset, nothing of them is written: the version an older node works out stays the same
+        assert!(serde_json::to_value(&*a.data.lock().unwrap()).unwrap().get("deployment").is_none());
+        assert!(!a.export_since(0, None).unwrap().payload.to_string().contains("deployment"));
+
+        // a save that changes nothing leaves it unset
+        let version = a.version();
+        a.set_deployment_async(|_, dep| Ok(dep), false).await.unwrap();
+        assert!(a.data.lock().unwrap().deployment.is_none());
+        assert_eq!(a.version(), version);
+
+        a.save_node(None, serde_json::json!({ "name": "au", "ipv4": "192.0.2.1" })).unwrap();
+        let ns = NameServer { host: "ns1.example.com".into(), node: "au".into(), family: "both".into() };
+        a.set_deployment_async(move |_, dep| Ok(Deployment { brand: "My Edge".into(), name_servers: Some(vec![ns]), ..dep }), false).await.unwrap();
+        assert!(b.merge_delta(&a.export_since(0, None).unwrap(), &b.clock()).unwrap());
+        assert_eq!(b.deployment().brand(), "My Edge");
+        assert_eq!(b.name_servers(), ["ns1.example.com"]);
+        assert_eq!(b.snapshot().deployment.ns_addrs["ns1.example.com"].v4, ["192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap()]);
+        assert_eq!(a.version(), b.version());
+        assert!(!b.merge_delta(&a.export_since(0, None).unwrap(), &b.clock()).unwrap(), "nothing new the second time");
+
+        // the newer change wins both ways; saving the same again stamps nothing
+        b.set_deployment_async(|_, dep| Ok(Deployment { brand: String::new(), ..dep }), false).await.unwrap();
+        let rev = b.data.lock().unwrap().deployment.as_ref().unwrap().sync.clone();
+        b.set_deployment_async(|_, dep| Ok(dep), false).await.unwrap();
+        assert_eq!(b.data.lock().unwrap().deployment.as_ref().unwrap().sync, rev);
+        assert!(a.merge_delta(&b.export_since(0, None).unwrap(), &a.clock()).unwrap());
+        assert_eq!(a.deployment().brand(), crate::deployment::DEFAULT_BRAND);
+        assert_eq!(a.name_servers(), ["ns1.example.com"]);
+        assert_eq!(a.version(), b.version());
     }
 
     #[tokio::test]
