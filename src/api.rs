@@ -1735,7 +1735,7 @@ async fn fleet_action(State(st): St, axum::Extension(who): Who, axum::Extension(
             return Err(ApiError(StatusCode::CONFLICT, 1006, format!("{node} is not in touch with this node right now")));
         }
         st.fleet.command(&node, &b.action);
-        format!("{node} is told when it next gets in touch (within a few seconds)")
+        format!("{node} is told when it next gets in touch (within half a minute)")
     };
     let note_text = format!("{node}: {}", b.action);
     let _ = accounts_blocking(&st, move |accounts| {

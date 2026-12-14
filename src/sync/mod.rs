@@ -203,11 +203,13 @@ const PULL_IDLE_MAX: Duration = Duration::from_secs(15);
 /// missed. The coordinator of rolling updates is pulled from as before (its
 /// plan comes with the pull), and a peer with commands for this node says so
 /// in its answer to a push, which brings the pull forward.
-const PULL_IDLE_PUSHED: Duration = Duration::from_secs(30);
+/// Below the 30 s within which a node counts as in sync (crate::fleet::SYNC_LAG),
+/// with room for a slow pull.
+const PULL_IDLE_PUSHED: Duration = Duration::from_secs(24);
 
 /// How long an accelerate node asks the node it pulls from to hold a pull that
 /// would bring nothing, until something changes there (it gets no pushes):
-/// within the 30 s a pull may take, with room for the answer.
+/// the pull is given this much longer to answer.
 const PULL_HOLD_SECS: u64 = 20;
 
 /// The pause before the next pull: back to [`PULL_EVERY`] after a pull that
@@ -940,7 +942,11 @@ impl PeerSync {
         let whole = since_cfg == 0
             || (!self.role.is_accelerate() && since_acc == 0)
             || self.providers.read().unwrap().iter().filter(|p| !p.passive()).any(|p| !domain_cursors.contains_key(p.domain()));
-        let wait = if whole { WHOLE_TIMEOUT } else { Duration::from_secs(30) };
+        let mut wait = if whole { WHOLE_TIMEOUT } else { Duration::from_secs(30) };
+        // a held pull takes up to PULL_HOLD_SECS before the answer even starts
+        if self.role.is_accelerate() {
+            wait += Duration::from_secs(PULL_HOLD_SECS);
+        }
         let (bytes, takes_zstd) = self.exchange_ext(target, hyper::Method::GET, &path, None, false, wait).await?;
         self.zstd_push[idx].store(takes_zstd, Ordering::Relaxed);
         let reply: Envelope<PullReply<'_>> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
