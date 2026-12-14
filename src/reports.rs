@@ -213,14 +213,17 @@ impl Reports {
         self.waf.absorb_rate(&(self.me)(), &report.node, &report.rate);
         self.page_shield.absorb(&report.scripts);
         self.web_analytics.absorb(&report.web_analytics);
-        if latest && now.saturating_sub(report.at) < LIVE_SECS {
+        let live = now.saturating_sub(report.at) < LIVE_SECS;
+        if latest && live {
             self.fleet.heard(&report.node, &report.version, &report.build, &report.role, Duration::from_secs(now.saturating_sub(report.at)));
             if let Some(usage) = report.usage.clone() {
                 self.fleet.set_usage(&report.node, usage);
             }
-            if !report.status.is_null() {
-                self.fleet.set_status(&report.node, report.status.clone());
-            }
+        }
+        // a report says how the node is only when that changed (crate::sync): the one that
+        // does may come after a later one that does not, and is taken all the same
+        if live && !report.status.is_null() {
+            self.fleet.set_status_made(&report.node, report.status.clone(), report.at);
         }
         // an accelerate node syncs with whichever node its peer name leads it to, which
         // the others may not pull: this node passes its reports on itself, once

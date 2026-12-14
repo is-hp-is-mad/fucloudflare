@@ -1735,7 +1735,7 @@ async fn fleet_action(State(st): St, axum::Extension(who): Who, axum::Extension(
             return Err(ApiError(StatusCode::CONFLICT, 1006, format!("{node} is not in touch with this node right now")));
         }
         st.fleet.command(&node, &b.action);
-        format!("{node} is told when it next gets in touch (within a few seconds)")
+        format!("{node} is told when it next gets in touch (within half a minute)")
     };
     let note_text = format!("{node}: {}", b.action);
     let _ = accounts_blocking(&st, move |accounts| {
@@ -5615,6 +5615,44 @@ fn not_its_node(node: &str) -> ApiError {
 /// the accounts, for an accelerate credential: what an accelerate node serves.
 const ACCELERATE_DOMAINS: [&str; 2] = ["kv", "d1"];
 
+/// The longest a pull is held for an accelerate node (see [`hold_pull`]):
+/// well within the 30 s it gives a pull.
+const PULL_HOLD_MAX_SECS: u64 = 20;
+
+/// Hold a pull of accelerate node `node` until something it would be sent
+/// changed here (the configuration, its storage, commands for it, the plan of
+/// rolling updates), at most `limit`: it gets no pushes, so this is how a
+/// change reaches it at once, and how its idle pulls come less often. The
+/// domains looked at are those the pull would send (`bound`: by its credential).
+async fn hold_pull(st: &Arc<ApiState>, q: &HashMap<String, String>, node: &str, bound: bool, limit: std::time::Duration) {
+    let since_cfg: u64 = q.get("since").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let ep_cfg = q.get("epoch").cloned().unwrap_or_default();
+    let cursors: HashMap<String, (String, u64)> = q.get("domains").and_then(|d| serde_json::from_str(d).ok()).unwrap_or_default();
+    let plan = || {
+        let d = st.releases.directive(node, None);
+        (d["sha256"].clone(), d["go"].clone(), d["revert"].clone(), d["grant"].clone())
+    };
+    let first = plan();
+    let news = || {
+        st.store.current_rev() > since_cfg
+            || ep_cfg != st.store.epoch()
+            || st
+                .synced()
+                .iter()
+                .filter(|p| !(p.passive() && !cursors.contains_key(p.domain())) && (!bound || ACCELERATE_DOMAINS.contains(&p.domain())))
+                .any(|p| match cursors.get(p.domain()) {
+                    Some((ep, rev)) => p.current_rev() > *rev || *ep != p.epoch(),
+                    None => true,
+                })
+            || st.fleet.has_commands(node)
+            || plan() != first
+    };
+    let until = std::time::Instant::now() + limit;
+    while !news() && std::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 /// Incremental (or epoch-mismatch full-resync) peer sync pull endpoint.
 ///
 /// An accelerate credential (crate::fleetkey) is its node: `node=` is that
@@ -5639,6 +5677,16 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
     // a full node that pulls from this one (pushes to it may then carry this node's own writes only)
     if let Some(node) = q.get("node").filter(|n| !is_accel_caller && !n.is_empty()) {
         st.fleet.pulled(node);
+    }
+    // an accelerate node gets no pushes: it asks for a pull that would bring it nothing
+    // to be held until something it is sent changes here, or its time is up
+    let hold = q
+        .get("node")
+        .filter(|n| is_accel_caller && !n.is_empty())
+        .zip(q.get("wait").and_then(|w| w.parse::<u64>().ok()).filter(|w| *w > 0));
+    let waited = hold.is_some();
+    if let Some((node, secs)) = hold {
+        hold_pull(&st, &q, node, bound.is_some(), std::time::Duration::from_secs(secs.min(PULL_HOLD_MAX_SECS))).await;
     }
     let (release, commands) = match q.get("node").filter(|n| !n.is_empty()) {
         Some(node) if !st.role.is_accelerate() => {
@@ -5743,6 +5791,8 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
         domains: Vec<crate::sync::DomainDelta>,
         release: Value,
         commands: C,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        waited: bool,
     }
     let answer = SyncAnswer {
         node: st.node(),
@@ -5755,6 +5805,7 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
         domains: domains_out,
         release,
         commands,
+        waited,
     };
     let big = answer.config.as_ref().is_some_and(|d| d.full_resync) || answer.domains.len() > 2;
     // compressed when the caller takes that (crate::sync::wire)
@@ -5888,6 +5939,9 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
     }
     if !peer_node.is_empty() && peer_node.len() <= 64 {
         st.fleet.seen(&peer_node, &req.version, &req.build);
+        if !accel_caller {
+            st.fleet.pushed(&peer_node);
+        }
         if !req.role.is_empty() {
             st.fleet.set_role(&peer_node, &req.role);
         }
@@ -5958,6 +6012,8 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
         "accepted": true,
         // what was pushed is on this node's disk (crate::sync::Durability)
         "saved": true,
+        // commands wait for the sender: it pulls at once rather than at its next pull
+        "pull": !peer_node.is_empty() && st.fleet.has_commands(&peer_node),
     }))
 }
 
@@ -8238,6 +8294,87 @@ pub(crate) mod tests {
         ).await;
         assert_eq!(sc, StatusCode::FORBIDDEN);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An accelerate node asks for a pull that brings nothing to be held: it is
+    /// answered once something it is sent changes, or when its time is up; a
+    /// full node asking so is answered at once, as before.
+    #[tokio::test]
+    async fn an_accelerate_nodes_pull_is_held_until_something_changes() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-hold-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        st.store.create_zone("example.com").unwrap();
+        let mut app = router(st.clone());
+        let cred = crate::fleetkey::issue("test-token", "tyo1").unwrap();
+        let bearer = format!("Bearer {cred}");
+        let (sc, _, b) = call_raw(&mut app, "GET", "/client/v4/replication/sync?since=0&since_accounts=0&node=tyo1&domains=%7B%7D", vec![("authorization", bearer.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert!(v["result"]["waited"].is_null(), "said only of a held pull");
+        let (rev, epoch) = (v["result"]["config"]["to_rev"].as_u64().unwrap(), v["result"]["config"]["epoch"].as_str().unwrap().to_string());
+        let cursors: HashMap<String, (String, u64)> = v["result"]["domains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| (d["domain"].as_str().unwrap().to_string(), (d["epoch"].as_str().unwrap().to_string(), d["to_rev"].as_u64().unwrap())))
+            .collect();
+        let domains = percent_encoding::utf8_percent_encode(&serde_json::to_string(&cursors).unwrap(), percent_encoding::NON_ALPHANUMERIC).to_string();
+        let uri = |wait: u64| format!("/client/v4/replication/sync?since={rev}&epoch={epoch}&since_accounts=0&node=tyo1&domains={domains}&wait={wait}");
+        // nothing new: held for as long as it asked, and answered with nothing
+        let started = std::time::Instant::now();
+        let (sc, _, b) = call_raw(&mut app, "GET", &uri(1), vec![("authorization", bearer.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(900), "{:?}", started.elapsed());
+        assert_eq!(v["result"]["waited"], true);
+        assert!(v["result"]["config"].is_null(), "{v}");
+        // a change while it is held: answered with it at once, not when the time is up
+        let st2 = st.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            st2.store.create_zone("example.org").unwrap();
+        });
+        let started = std::time::Instant::now();
+        let (sc, _, b) = call_raw(&mut app, "GET", &uri(15), vec![("authorization", bearer.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert!(v["result"]["config"]["to_rev"].as_u64().unwrap() > rev, "{v}");
+        // commands for it end the wait too
+        let fresh = st.store.current_rev();
+        let uri = format!("/client/v4/replication/sync?since={fresh}&epoch={epoch}&since_accounts=0&node=tyo1&domains={domains}&wait=15");
+        let fleet = st.fleet.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            fleet.command("tyo1", "purge_cache");
+        });
+        let started = std::time::Instant::now();
+        let (_, _, b) = call_raw(&mut app, "GET", &uri, vec![("authorization", bearer.as_str())], vec![]).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["result"]["commands"], json!(["purge_cache"]));
+        // so is an accelerate node that says so with the fleet token (as builds before the credential do)
+        let token = "Bearer test-token".to_string();
+        let st3 = st.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            st3.store.create_zone("example.net").unwrap();
+        });
+        let started = std::time::Instant::now();
+        let fresh = st.store.current_rev();
+        let uri = format!("/client/v4/replication/sync?since={fresh}&epoch={epoch}&since_accounts=0&node=osa1&role=accelerate&domains={domains}&wait=15");
+        let (_, _, b) = call_raw(&mut app, "GET", &uri, vec![("authorization", token.as_str())], vec![]).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["result"]["waited"], true);
+        assert!(v["result"]["config"]["to_rev"].as_u64().unwrap() > fresh, "{v}");
+        // a full node is never held
+        let started = std::time::Instant::now();
+        let (sc, _, b) = call_raw(&mut app, "GET", &format!("/client/v4/replication/sync?since={fresh}&epoch={epoch}&since_accounts=0&node=eu&wait=15"), vec![("authorization", token.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(serde_json::from_slice::<Value>(&b).unwrap()["result"]["waited"].is_null());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -13183,6 +13320,63 @@ pub(crate) mod tests {
         sync.push_now_bounded(std::time::Duration::from_secs(10)).await;
         assert!(zones(&a).contains("written-on-b.example.com"), "the push was taken");
         assert_eq!(zones(&a), zones(&b));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A node's report carries its status when what it says changed, and now
+    /// and then for its figures; the peer keeps the last one it was told. A
+    /// peer that has commands for the node says so in its answer to a push.
+    #[tokio::test]
+    async fn a_report_carries_the_status_only_when_it_says_something_new() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-status-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        let a = make_test_state(&dir.join("a"), crate::sync::NodeRole::Peer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(a.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let b = make_test_state(&dir.join("b"), crate::sync::NodeRole::Peer);
+        let sync = crate::sync::PeerSync::new(
+            crate::sync::NodeRole::Peer,
+            vec![crate::edge::upstream::Target::from_url(&format!("http://{addr}")).unwrap()],
+            b.edge.clone(),
+            b.store.clone(),
+            b.accounts.clone(),
+            b.fleet.clone(),
+            b.store.clock(),
+            "test-token".to_string(),
+            vec![],
+            Some("b".into()),
+            b.info.updater.clone(),
+            b.info.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let status_at_a = || a.fleet.status("b", &a.store.version()).map(|s| s["status"].clone()).unwrap_or_default();
+        // the first report tells it
+        sync.report_now(None).await;
+        assert!(status_at_a()["build"].is_string(), "{}", status_at_a());
+        assert!(a.fleet.pushes_here("b"), "b pushes to a");
+        // the next, with nothing new to say, leaves it out: a keeps what it has
+        a.fleet.set_status("b", json!({ "kept": true }));
+        sync.report_now(None).await;
+        assert_eq!(status_at_a(), json!({ "kept": true }));
+        // told again once a while has passed
+        sync.report_now(Some(std::time::Duration::from_secs(56))).await;
+        assert!(status_at_a()["build"].is_string(), "{}", status_at_a());
+
+        // commands wait for b at a: a says so in its answer to b's push
+        let push = |body: Value| {
+            let a = a.clone();
+            async move {
+                let headers = vec![("authorization", "Bearer test-token"), ("content-type", "application/json")];
+                let (_, _, b) = call_raw(&mut router(a), "POST", "/client/v4/replication/sync", headers, serde_json::to_vec(&body).unwrap()).await;
+                serde_json::from_slice::<Value>(&b).unwrap()["result"].clone()
+            }
+        };
+        assert_eq!(push(json!({ "node": "b", "role": "peer", "version": "x" })).await["pull"], false);
+        a.fleet.command("b", "purge_cache");
+        assert_eq!(push(json!({ "node": "B", "role": "peer", "version": "x" })).await["pull"], true);
         let _ = std::fs::remove_dir_all(dir);
     }
 
