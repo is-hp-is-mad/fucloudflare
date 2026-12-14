@@ -5226,6 +5226,8 @@ fn system_settings_view(st: &ApiState) -> Value {
     use crate::deployment::{addrs_of, resolves, NameServer, Resolves};
     let launch = st.store.launch_name_servers();
     let cname_base = st.cname_base.clone();
+    // read before the configuration is held: working out this node's name reads it too
+    let this_node = st.node();
     st.store.with_data(|d| {
         let dep = d.deployment.clone().unwrap_or_default();
         let from_settings = dep.name_servers.is_some();
@@ -5266,7 +5268,7 @@ fn system_settings_view(st: &ApiState) -> Value {
             "zones": { "total": d.zones.len(), "differ": differ.len(), "differ_names": differ.iter().take(20).collect::<Vec<_>>() },
             "nodes": d.nodes.iter().map(|n| json!({ "name": n.name, "ipv4": n.ipv4, "ipv6": n.ipv6, "role": n.role, "enabled": n.enabled })).collect::<Vec<_>>(),
             "this_node": {
-                "node": st.node(),
+                "node": this_node,
                 "cname_base": st.cname_base,
                 "panel_host": st.panel_host,
                 "edge_ips": st.edge_ips,
@@ -6833,7 +6835,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn system_settings_are_for_administrators_and_a_typo_in_the_name_servers_is_refused() {
         let dir = std::env::temp_dir().join(format!("fucf-api-sysset-{}", uuid::Uuid::new_v4().simple()));
-        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        // a node started without a name works it out from the configuration (as nodes usually are)
+        Arc::get_mut(&mut st).unwrap().node_name = None;
         st.accounts.create_user("editor@example.com", Role::Editor, Some("strong-pass-123"), "editor@example.com", &Client::default()).unwrap();
         let editor = match st.accounts.login("editor@example.com", "strong-pass-123", &Client::default()).unwrap() {
             Login::Session(token, _) => format!("Bearer {token}"),
