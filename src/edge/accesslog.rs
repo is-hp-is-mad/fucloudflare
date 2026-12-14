@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::OnceLock;
@@ -24,9 +24,14 @@ pub fn start(dir: PathBuf) -> std::io::Result<()> {
     std::fs::create_dir_all(&dir)?;
     let (tx, rx) = sync_channel::<(String, String)>(QUEUE);
     std::thread::Builder::new().name("fucf-access-log".into()).spawn(move || {
-        let mut files: HashMap<String, (File, u64)> = HashMap::new();
+        let mut files: HashMap<String, (BufWriter<File>, u64)> = HashMap::new();
         while let Ok((name, line)) = rx.recv() {
             write_line(&dir, &mut files, &name, &line);
+            // what queued up meanwhile goes in the same writes
+            while let Ok((name, line)) = rx.try_recv() {
+                write_line(&dir, &mut files, &name, &line);
+            }
+            flush_all(&mut files);
         }
     })?;
     let _ = WRITER.set(tx);
@@ -37,21 +42,30 @@ pub fn enabled() -> bool {
     WRITER.get().is_some()
 }
 
-fn write_line(dir: &Path, files: &mut HashMap<String, (File, u64)>, name: &str, line: &str) {
-    let path = dir.join(format!("{name}.log"));
+/// Write out what the files hold back (when no more lines are waiting).
+fn flush_all(files: &mut HashMap<String, (BufWriter<File>, u64)>) {
+    for (f, _) in files.values_mut() {
+        let _ = f.flush();
+    }
+}
+
+fn write_line(dir: &Path, files: &mut HashMap<String, (BufWriter<File>, u64)>, name: &str, line: &str) {
     if !files.contains_key(name) {
-        let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) else { return };
+        let Ok(f) = OpenOptions::new().create(true).append(true).open(dir.join(format!("{name}.log"))) else { return };
         let len = f.metadata().map_or(0, |m| m.len());
-        files.insert(name.to_string(), (f, len));
+        files.insert(name.to_string(), (BufWriter::with_capacity(64 << 10, f), len));
     }
     let (f, len) = files.get_mut(name).expect("opened above");
     if *len + line.len() as u64 + 1 > MAX_BYTES {
+        // what is held back belongs to the file being turned over
+        let _ = f.flush();
+        let path = dir.join(format!("{name}.log"));
         let _ = std::fs::rename(&path, dir.join(format!("{name}.log.1")));
         let Ok(nf) = OpenOptions::new().create(true).append(true).open(&path) else {
             files.remove(name);
             return;
         };
-        *f = nf;
+        *f = BufWriter::with_capacity(64 << 10, nf);
         *len = 0;
     }
     if f.write_all(line.as_bytes()).and_then(|_| f.write_all(b"\n")).is_ok() {
@@ -140,11 +154,13 @@ mod tests {
         assert_eq!(v["duration_ms"], 1.5);
         write_line(&dir, &mut files, "site", &line);
         write_line(&dir, &mut files, "site", &line);
+        flush_all(&mut files);
         let text = std::fs::read_to_string(dir.join("site.log")).unwrap();
         assert_eq!(text.lines().count(), 2);
         // a file that is full is turned over
         files.get_mut("site").unwrap().1 = MAX_BYTES;
         write_line(&dir, &mut files, "site", &line);
+        flush_all(&mut files);
         assert_eq!(std::fs::read_to_string(dir.join("site.log")).unwrap().lines().count(), 1);
         assert_eq!(std::fs::read_to_string(dir.join("site.log.1")).unwrap().lines().count(), 2);
         let _ = std::fs::remove_dir_all(&dir);

@@ -25,12 +25,32 @@ pub struct LogGuard {
 }
 
 impl Drop for LogGuard {
+    /// Flush what is queued, but never hang the exit on it: the writer is
+    /// told to stop only if there is room in the queue within a second (the
+    /// loggers elsewhere keep it open, so without that word it would wait
+    /// for more forever), and is waited for at most two more seconds (the
+    /// sink itself may be stuck).
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.try_send(Vec::new());
-        }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        use std::time::{Duration, Instant};
+        let until = Instant::now() + Duration::from_secs(1);
+        let told = match self.tx.take() {
+            None => false,
+            Some(tx) => loop {
+                match tx.try_send(Vec::new()) {
+                    Ok(()) => break true,
+                    Err(TrySendError::Full(_)) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break false,
+                }
+            },
+        };
+        if let (true, Some(h)) = (told, self.handle.take()) {
+            let until = Instant::now() + Duration::from_secs(2);
+            while !h.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -146,5 +166,25 @@ mod tests {
         drop(maker);
         drop(guard);
         assert!(written.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn the_exit_does_not_wait_forever_for_a_stuck_sink() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let written = Arc::new(AtomicUsize::new(0));
+        let (maker, guard) = non_blocking_writer(StalledSink { gate: gate.clone(), written }, 4);
+        for i in 0..50 {
+            let mut w = maker.make_writer();
+            writeln!(w, "line {i}").unwrap();
+            w.flush().unwrap();
+        }
+        // the queue is full and the sink never takes another line; a logger elsewhere still holds the queue
+        let start = Instant::now();
+        drop(guard);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        drop(maker);
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
     }
 }

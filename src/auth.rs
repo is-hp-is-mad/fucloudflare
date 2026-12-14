@@ -594,16 +594,30 @@ impl ApiToken {
     }
 }
 
-/// What a token is to become (create, or update with PUT).
+/// What a token is to become (create, or update with PUT). On a PUT a
+/// field left out stays as it was; the limits (`condition`, `not_before`,
+/// `expires_on`) are taken away only by naming them, as `null` (or an
+/// empty condition or time), so that a PUT of a new name or status never
+/// lifts them by the way.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct TokenSpec {
     pub name: Option<String>,
     pub status: Option<String>,
     pub policies: Option<Vec<crate::tokens::Policy>>,
-    pub condition: Option<crate::tokens::Condition>,
-    pub not_before: Option<String>,
-    pub expires_on: Option<String>,
+    /// `None`: not given; `Some(None)`: given as `null`.
+    #[serde(deserialize_with = "given")]
+    pub condition: Option<Option<crate::tokens::Condition>>,
+    #[serde(deserialize_with = "given")]
+    pub not_before: Option<Option<String>>,
+    #[serde(deserialize_with = "given")]
+    pub expires_on: Option<Option<String>>,
+}
+
+/// A field that is there, `null` or not (with `#[serde(default)]`, one
+/// that is not there stays `None`).
+fn given<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
 
 /// An RFC 3339 time as kept (UTC, seconds); empty means none.
@@ -2375,10 +2389,20 @@ impl Accounts {
             return Err(AuthError::invalid("status must be active or disabled"));
         }
         let mut policies = spec.policies.or_else(|| base.map(|b| b.policies.clone())).unwrap_or_default();
-        let condition = spec.condition.unwrap_or_default();
+        // left out: as they were (`null` or empty takes one away)
+        let condition = match spec.condition {
+            Some(given) => given.unwrap_or_default(),
+            None => base.map(|b| b.condition.clone()).unwrap_or_default(),
+        };
         crate::tokens::validate(&mut policies, &condition).map_err(AuthError::invalid)?;
-        let not_before = token_time("not_before", spec.not_before)?;
-        let expires_on = token_time("expires_on", spec.expires_on)?;
+        let not_before = match spec.not_before {
+            Some(given) => token_time("not_before", given)?,
+            None => base.and_then(|b| b.not_before.clone()),
+        };
+        let expires_on = match spec.expires_on {
+            Some(given) => token_time("expires_on", given)?,
+            None => base.and_then(|b| b.expires_on.clone()),
+        };
         if let (Some(a), Some(b)) = (token_secs(&not_before), token_secs(&expires_on)) {
             if a >= b {
                 return Err(AuthError::invalid("expires_on must come after not_before"));
@@ -2563,7 +2587,10 @@ impl Accounts {
                 // paused, but keeps its end: a longer one is asked for by signing in again
                 if t.agent.is_some() {
                     let mut policies = spec.policies.clone().unwrap_or_else(|| t.policies.clone());
-                    let condition = spec.condition.clone().unwrap_or_else(|| t.condition.clone());
+                    let condition = match spec.condition.clone() {
+                        Some(given) => given.unwrap_or_default(),
+                        None => t.condition.clone(),
+                    };
                     if !policies.is_empty() {
                         crate::tokens::validate(&mut policies, &condition).map_err(AuthError::invalid)?;
                     }
@@ -3213,11 +3240,20 @@ mod tests {
         let rolled = a.roll_token(&owner, &id, &client()).unwrap();
         assert!(a.token(&value, here).is_none());
         assert!(a.token(&rolled, here).unwrap().is_ok());
-        // PUT replaces: status off, and no address condition any more
+        // a PUT of the status alone: the address condition and the times stay
+        let later = "2999-01-01T00:00:00Z";
+        a.update_token(&owner, &id, spec(json!({ "expires_on": later })), &client()).unwrap();
         a.update_token(&owner, &id, serde_json::from_value(json!({ "status": "disabled" })).unwrap(), &client()).unwrap();
-        assert_eq!(a.token(&rolled, None).unwrap().unwrap_err().code, 1000);
+        assert_eq!(a.token(&rolled, here).unwrap().unwrap_err().code, 1000);
         a.update_token(&owner, &id, serde_json::from_value(json!({ "status": "active" })).unwrap(), &client()).unwrap();
-        assert!(a.token(&rolled, None).unwrap().is_ok(), "the condition went with the PUT");
+        assert_eq!(a.token(&rolled, Some("203.0.113.1".parse().unwrap())).unwrap().unwrap_err().code, 9109, "the condition stays");
+        let view = a.tokens(&owner).into_iter().find(|t| t["id"] == id.as_str()).unwrap();
+        assert_eq!(view["expires_on"], later, "so does the end");
+        // taken away only by naming them
+        a.update_token(&owner, &id, serde_json::from_value(json!({ "condition": null, "expires_on": null })).unwrap(), &client()).unwrap();
+        assert!(a.token(&rolled, None).unwrap().is_ok(), "the condition went with the PUT that named it");
+        let view = a.tokens(&owner).into_iter().find(|t| t["id"] == id.as_str()).unwrap();
+        assert!(view["expires_on"].is_null());
 
         // out of its time
         let (_, old) = a.create_token(&owner, spec(json!({ "expires_on": "2020-01-01T00:00:00Z" })), &client()).unwrap();

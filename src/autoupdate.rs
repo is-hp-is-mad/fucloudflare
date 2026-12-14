@@ -243,6 +243,28 @@ pub struct GhRelease {
 pub struct GhAsset {
     pub name: String,
     pub browser_download_url: String,
+    /// GitHub's id of the upload (a new upload under the same name is a new id).
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+impl GhAsset {
+    /// Which upload this is: the same name and address can hold another one later.
+    fn identity(&self) -> String {
+        format!("{} {} {}", self.browser_download_url, self.id, self.updated_at.as_deref().unwrap_or_default())
+    }
+}
+
+/// The digest and signature of a release, as last downloaded and found to
+/// hold: not downloaded again while its uploads stay the same.
+struct Verified {
+    tag: String,
+    digest_asset: String,
+    sig_asset: String,
+    sha256: String,
+    signature: String,
 }
 
 impl GhRelease {
@@ -497,13 +519,15 @@ pub struct AutoUpdater {
     state: Mutex<State>,
     /// One check at a time.
     checking: tokio::sync::Mutex<()>,
+    /// The release last verified (see [`Verified`]).
+    verified: Mutex<Option<Verified>>,
 }
 
 impl AutoUpdater {
     pub fn new(store: Arc<Store>, fleet: Arc<Fleet>, releases: Arc<Releases>, http: Arc<dyn Http>, data_dir: &std::path::Path) -> Arc<AutoUpdater> {
         let path = data_dir.join("releases").join("auto.json");
         let state = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Arc::new(AutoUpdater { store, fleet, releases, http, path, state: Mutex::new(state), checking: tokio::sync::Mutex::new(()) })
+        Arc::new(AutoUpdater { store, fleet, releases, http, path, state: Mutex::new(state), checking: tokio::sync::Mutex::new(()), verified: Mutex::new(None) })
     }
 
     pub fn state(&self) -> State {
@@ -656,24 +680,42 @@ impl AutoUpdater {
         self.learn_tags(&releases).await;
         let release = pick(&releases, settings)?;
         let tag = release.tag_name.clone();
-        let digest_url = &release.asset(&format!("{ASSET}.sha256")).ok_or(format!("release {tag} has no {ASSET}.sha256"))?.browser_download_url;
-        let text = fetch(&*self.http, digest_url, 4096, "application/octet-stream").await?;
-        let sha256 = parse_digest(&String::from_utf8_lossy(&text)).ok_or(format!("{ASSET}.sha256 of {tag} holds no digest"))?;
+        let digest_asset = release.asset(&format!("{ASSET}.sha256")).ok_or(format!("release {tag} has no {ASSET}.sha256"))?;
+        let sig_asset = release.asset(&format!("{ASSET}.sig"));
+        // the same uploads as last time: their digest and signature as downloaded then
+        // (the signature is still checked below, and the binary against the digest)
+        let cached = sig_asset.and_then(|sig| {
+            let verified = self.verified.lock().unwrap();
+            let v = verified.as_ref().filter(|v| v.tag == tag && v.digest_asset == digest_asset.identity() && v.sig_asset == sig.identity())?;
+            Some((v.sha256.clone(), v.signature.clone()))
+        });
+        let sha256 = match &cached {
+            Some((sha256, _)) => sha256.clone(),
+            None => {
+                let text = fetch(&*self.http, &digest_asset.browser_download_url, 4096, "application/octet-stream").await?;
+                parse_digest(&String::from_utf8_lossy(&text)).ok_or(format!("{ASSET}.sha256 of {tag} holds no digest"))?
+            }
+        };
         let mut seen = Seen { tag: tag.clone(), sha256: sha256.clone(), published_at: release.published_at.clone().unwrap_or_default(), prerelease: release.prerelease, signed: false };
         self.state.lock().unwrap().name(&sha256, &tag);
-        let signature = match release.asset(&format!("{ASSET}.sig")) {
+        let signature = match sig_asset {
             None => {
                 self.state.lock().unwrap().latest = Some(seen);
                 return Ok(("waiting_signature", format!("{tag} has no signature ({ASSET}.sig) yet: it is rolled out once it is signed with the fleet's release key")));
             }
+            Some(_) if cached.is_some() => cached.map(|(_, signature)| signature).unwrap_or_default(),
             Some(asset) => {
                 let text = fetch(&*self.http, &asset.browser_download_url, 4096, "application/octet-stream").await?;
                 parse_signature(&String::from_utf8_lossy(&text)).ok_or(format!("{ASSET}.sig of {tag} holds no signature"))?
             }
         };
         if let Err(e) = crate::release::verify(&key, &sha256, &signature) {
+            self.verified.lock().unwrap().take();
             self.state.lock().unwrap().latest = Some(seen);
             return Err(format!("the signature of {tag} does not hold ({e}): it is not rolled out; is it signed with the key whose public half the nodes have?"));
+        }
+        if let Some(sig) = sig_asset {
+            *self.verified.lock().unwrap() = Some(Verified { tag: tag.clone(), digest_asset: digest_asset.identity(), sig_asset: sig.identity(), sha256: sha256.clone(), signature: signature.clone() });
         }
         seen.signed = true;
         self.state.lock().unwrap().latest = Some(seen);
@@ -790,7 +832,7 @@ mod tests {
             prerelease,
             published_at: None,
             created_at: None,
-            assets: assets.iter().map(|a| GhAsset { name: a.to_string(), browser_download_url: format!("https://github.com/o/r/releases/download/{tag}/{a}") }).collect(),
+            assets: assets.iter().map(|a| GhAsset { name: a.to_string(), browser_download_url: format!("https://github.com/o/r/releases/download/{tag}/{a}"), id: 0, updated_at: None }).collect(),
         }
     }
 
@@ -978,13 +1020,17 @@ mod tests {
     }
 
     async fn coordinator(dir: &std::path::Path, public: &str, http: FakeGitHub, settings: Value) -> (Arc<AutoUpdater>, Arc<Releases>) {
+        coordinator_with(dir, public, Arc::new(http), settings).await
+    }
+
+    async fn coordinator_with(dir: &std::path::Path, public: &str, http: Arc<FakeGitHub>, settings: Value) -> (Arc<AutoUpdater>, Arc<Releases>) {
         let dir = &dir.join(uuid::Uuid::new_v4().simple().to_string());
         std::fs::create_dir_all(dir).unwrap();
         let store = Arc::new(Store::open(&dir.join("state.json"), vec![]).unwrap());
         let updater = Arc::new(crate::release::Updater::new(dir, Some(public.to_string())));
         let releases = Arc::new(Releases::new(updater, true));
         releases.named(|| "sgp".to_string());
-        let auto = AutoUpdater::new(store.clone(), Arc::new(Fleet::default()), releases.clone(), Arc::new(http), dir);
+        let auto = AutoUpdater::new(store.clone(), Arc::new(Fleet::default()), releases.clone(), http, dir);
         auto.configure(settings).await.unwrap();
         (auto, releases)
     }
@@ -1009,7 +1055,8 @@ mod tests {
         assert!(state.status == "error" && state.message.contains("signature"), "{}", state.message);
         assert!(releases.current().is_none());
         // signed with the fleet's key: downloaded, checked, rolled out
-        let (auto, releases) = coordinator(&dir, &public, github("build-1", &binary, Some(crate::release::sign(&private, &sha).unwrap())), settings.clone()).await;
+        let gh = Arc::new(github("build-1", &binary, Some(crate::release::sign(&private, &sha).unwrap())));
+        let (auto, releases) = coordinator_with(&dir, &public, gh.clone(), settings.clone()).await;
         let state = auto.check_now().await.unwrap();
         assert_eq!(state.status, "rolling", "{}", state.message);
         let target = releases.current().unwrap();
@@ -1020,8 +1067,12 @@ mod tests {
         let progress = auto.progress("sgp");
         assert_eq!((&progress["state"]["status"], &progress["history"][0]["tag"], &progress["tags"][&sha]), (&json!("rolling"), &json!("build-1"), &json!("build-1")));
         assert!(progress["state"].get("last_check").is_none());
-        // looked at again: nothing new
+        // looked at again: nothing new, and the digest and signature are not downloaded again
+        let asked = || gh.asked.lock().unwrap().iter().filter(|u| u.ends_with(".sha256") || u.ends_with(".sig")).count();
+        let before = asked();
+        assert!(before >= 2);
         assert_eq!(auto.check_now().await.unwrap().status, "rolling");
+        assert_eq!(asked(), before);
         // the roll-out is over: the status says so (with every node on it, here none other)
         releases.end_for_test(crate::release::Outcome::Done);
         let state = auto.check_now().await.unwrap();

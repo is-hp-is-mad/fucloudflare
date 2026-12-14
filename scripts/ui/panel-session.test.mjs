@@ -69,3 +69,15 @@ test("a token that never worked is told as a wrong token", async () => {
   const p = panel({ token: "api-token", kept: "api-token", worked: false });
   assert.equal(await p.sessionGone(answer(401, 10000), "api-token", () => assert.fail("not asked again")), "API 令牌不对");
 });
+
+test("401s that come in together ask the API once, and each hears the answer", async () => {
+  const p = panel({ token: "fucf_s_a", kept: "fucf_s_a" });
+  let asked = 0;
+  const again = async () => (asked++, answer(200));
+  const all = await Promise.all([1, 2, 3].map(() => p.sessionGone(gone("unknown", "sgp"), "fucf_s_a", again)));
+  assert.deepEqual(all, ["retry", "retry", "retry"]);
+  assert.equal(asked, 1);
+  // once that answer is in, a later 401 asks again
+  assert.equal(await p.sessionGone(gone("unknown", "sgp"), "fucf_s_a", again), "retry");
+  assert.equal(asked, 2);
+});

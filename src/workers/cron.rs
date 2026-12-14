@@ -41,7 +41,9 @@ fn parse_field(
     if field.is_empty() {
         return Err("empty cron field".into());
     }
-    let is_wild = field == "*";
+    // as Vixie cron: a field that starts with `*` (`*`, `*/2`) counts as unrestricted
+    // for the day-of-month / day-of-week rule below
+    let is_wild = field.starts_with('*');
     let mut set = BTreeSet::new();
 
     let parse_atom = |s: &str| -> Result<u32, String> {
@@ -150,13 +152,9 @@ impl CronExpr {
         }
         let dom_ok = self.doms.contains(&dt.day());
         let dow_ok = self.dows.contains(&dt.weekday().num_days_from_sunday());
-        match (self.dom_wild, self.dow_wild) {
-            (true, true) => true,
-            (true, false) => dow_ok,
-            (false, true) => dom_ok,
-            // Standard Vixie cron: if both DOM and DOW are restricted, either matching triggers.
-            (false, false) => dom_ok || dow_ok,
-        }
+        // Standard Vixie cron: if both DOM and DOW are restricted, either matching
+        // triggers; otherwise both must match (a `*/n` field still has to)
+        if self.dom_wild || self.dow_wild { dom_ok && dow_ok } else { dom_ok || dow_ok }
     }
 }
 
@@ -169,6 +167,8 @@ pub fn spawn_scheduler(
 ) {
     tokio::spawn(async move {
         let mut fired: HashMap<(String, String), i64> = HashMap::new();
+        // each expression parsed once, not every ten seconds (None: it does not parse)
+        let mut parsed: HashMap<String, Option<CronExpr>> = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
             if store.is_read_only() {
@@ -186,12 +186,11 @@ pub fn spawn_scheduler(
             }
 
             let snap = store.snapshot();
+            parsed.retain(|expr, _| snap.workers.values().any(|s| s.crons.contains(expr)));
             for script in snap.workers.values() {
                 for expr_str in &script.crons {
-                    let Ok(parsed) = CronExpr::parse(expr_str) else {
-                        continue;
-                    };
-                    if !parsed.matches_utc(now) {
+                    let expr = parsed.entry(expr_str.clone()).or_insert_with(|| CronExpr::parse(expr_str).ok());
+                    if !expr.as_ref().is_some_and(|e| e.matches_utc(now)) {
                         continue;
                     }
                     let key = (script.name.clone(), expr_str.clone());
@@ -242,6 +241,15 @@ mod tests {
         let wrong_day = Utc.with_ymd_and_hms(2026, 6, 6, 3, 30, 0).unwrap(); // Saturday
         assert!(!c.matches_utc(wrong_day));
 
+        // `*/2` days of the month with a weekday: both must match, as in Vixie cron
+        let c = CronExpr::parse("0 0 */2 * MON").unwrap();
+        assert!(c.matches_utc(Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap())); // Monday the 1st
+        assert!(!c.matches_utc(Utc.with_ymd_and_hms(2026, 6, 8, 0, 0, 0).unwrap())); // Monday the 8th
+        assert!(!c.matches_utc(Utc.with_ymd_and_hms(2026, 6, 3, 0, 0, 0).unwrap())); // Wednesday the 3rd
+        // both restricted: either
+        let c = CronExpr::parse("0 0 13 * FRI").unwrap();
+        assert!(c.matches_utc(Utc.with_ymd_and_hms(2026, 6, 13, 0, 0, 0).unwrap())); // Saturday the 13th
+        assert!(c.matches_utc(Utc.with_ymd_and_hms(2026, 6, 5, 0, 0, 0).unwrap())); // Friday the 5th
         assert!(CronExpr::parse("@hourly").unwrap().matches_utc(Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap()));
         assert!(CronExpr::parse("bad cron").is_err());
         assert!(CronExpr::parse("60 * * * *").is_err());

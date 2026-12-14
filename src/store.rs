@@ -227,6 +227,15 @@ pub struct RecordInput {
     pub origin: Option<RecordOrigin>,
 }
 
+/// One change of [`Store::batch_records_async`].
+pub enum RecordChange {
+    Delete(String),
+    /// The record of this id becomes what the function makes of it as it
+    /// is at that point of the batch.
+    Update(String, Box<dyn FnOnce(&Record) -> Result<RecordInput, StoreError> + Send>),
+    Create(RecordInput),
+}
+
 #[derive(Debug)]
 pub enum StoreError {
     ZoneNotFound,
@@ -855,11 +864,10 @@ fn upsert<T>(list: &mut Vec<T>, item: T, get_id: fn(&T) -> &String) {
 }
 
 fn fingerprint(data: &Data) -> String {
-    let mut normalized = data.clone();
-    normalized.epoch.clear();
-    normalized.local_rev = 0;
-    normalized.gc_floor_rev = 0;
-    normalized.email_destinations_adopted = false; // node-local: whether this node adopted forwarding rules' destinations
+    // hashed as the configuration with its node-local fields reset would be
+    // written (crate::store::normalized), without copying it first: the bytes
+    // are those of every earlier build, which nodes compare across versions
+    let normalized = normalized::Normalized(data);
     // hashed as it is written: the whole configuration is never held as one
     // buffer (a megabyte or more, grown by copying) just to be hashed
     struct Hasher(ring::digest::Context);
@@ -882,6 +890,148 @@ fn fingerprint(data: &Data) -> String {
         Err(_) => unreachable!("writing to a hash cannot fail"),
     };
     ctx.finish().as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The configuration as [`fingerprint`] hashes it: the node-local fields
+/// (`epoch`, `local_rev`, `gc_floor_rev`, `email_destinations_adopted`)
+/// written as their reset values, everything else as it is. Byte for byte
+/// what serialising a copy with those fields reset gives, without the copy.
+mod normalized {
+    use serde::ser::{Error, Impossible, Serialize, SerializeStruct, Serializer};
+
+    pub struct Normalized<'a>(pub &'a super::Data);
+
+    impl Serialize for Normalized<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            self.0.serialize(Top(s))
+        }
+    }
+
+    /// The serializer of the top-level struct, which rewrites its node-local fields.
+    struct Top<S>(S);
+
+    struct Fields<T>(T);
+
+    impl<T: SerializeStruct> SerializeStruct for Fields<T> {
+        type Ok = T::Ok;
+        type Error = T::Error;
+        fn serialize_field<V: ?Sized + Serialize>(&mut self, key: &'static str, value: &V) -> Result<(), T::Error> {
+            match key {
+                "epoch" => self.0.serialize_field(key, ""),
+                "local_rev" | "gc_floor_rev" => self.0.serialize_field(key, &0u64),
+                // false, which is not written at all
+                "email_destinations_adopted" => self.0.skip_field(key),
+                _ => self.0.serialize_field(key, value),
+            }
+        }
+        fn skip_field(&mut self, key: &'static str) -> Result<(), T::Error> {
+            self.0.skip_field(key)
+        }
+        fn end(self) -> Result<T::Ok, T::Error> {
+            self.0.end()
+        }
+    }
+
+    fn not_a_struct<T, E: Error>() -> Result<T, E> {
+        Err(E::custom("the configuration is a struct"))
+    }
+
+    impl<S: Serializer> Serializer for Top<S> {
+        type Ok = S::Ok;
+        type Error = S::Error;
+        type SerializeSeq = Impossible<S::Ok, S::Error>;
+        type SerializeTuple = Impossible<S::Ok, S::Error>;
+        type SerializeTupleStruct = Impossible<S::Ok, S::Error>;
+        type SerializeTupleVariant = Impossible<S::Ok, S::Error>;
+        type SerializeMap = Impossible<S::Ok, S::Error>;
+        type SerializeStruct = Fields<S::SerializeStruct>;
+        type SerializeStructVariant = Impossible<S::Ok, S::Error>;
+
+        fn serialize_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeStruct, S::Error> {
+            self.0.serialize_struct(name, len).map(Fields)
+        }
+        fn serialize_bool(self, _: bool) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_i8(self, _: i8) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_i16(self, _: i16) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_i32(self, _: i32) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_i64(self, _: i64) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_u8(self, _: u8) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_u16(self, _: u16) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_u32(self, _: u32) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_u64(self, _: u64) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_f32(self, _: f32) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_f64(self, _: f64) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_char(self, _: char) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_str(self, _: &str) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_none(self) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_unit(self) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, _: &T) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<S::Ok, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, S::Error> {
+            not_a_struct()
+        }
+        fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, S::Error> {
+            not_a_struct()
+        }
+    }
 }
 
 pub fn now() -> String {
@@ -918,7 +1068,8 @@ fn persist_to(path: Option<&Path>, data: &Data) -> Result<(), StoreError> {
     let tmp = path.with_extension("json.tmp");
     // written as it is made, not built whole in memory first (a megabyte or more)
     let mut out = std::io::BufWriter::with_capacity(256 * 1024, crate::auth::create_private(&tmp).map_err(io)?);
-    serde_json::to_writer_pretty(&mut out, data).map_err(|e| StoreError::Io(e.to_string()))?;
+    // compact: a third of the size of the indented form, which every build reads as well
+    serde_json::to_writer(&mut out, data).map_err(|e| StoreError::Io(e.to_string()))?;
     std::io::Write::flush(&mut out).map_err(io)?;
     // on the disk before it takes the old file's place: a power cut must not
     // leave an empty state.json (the node would not start again)
@@ -1667,6 +1818,18 @@ impl Store {
         let pair = (current, withheld);
         *self.withheld_version.lock().unwrap() = Some(pair.clone());
         pair
+    }
+
+    /// What a push to a peer sends: as [`Store::export_since_async`], but
+    /// past a full resync only what `me` wrote (see export_since_data_of).
+    pub async fn export_own_since_async(&self, since_rev: u64, peer_epoch: Option<&str>, me: &str) -> Result<DomainDelta, String> {
+        {
+            let d = self.data.lock().unwrap();
+            if !(since_rev == 0 || peer_epoch != Some(d.epoch.as_str()) || since_rev < d.gc_floor_rev) {
+                return export_since_data_of(&d, since_rev, peer_epoch, Some(me));
+            }
+        }
+        self.export_since_async(since_rev, peer_epoch).await
     }
 
     pub async fn export_since_async(&self, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
@@ -2512,8 +2675,13 @@ impl Store {
         T::vec(&self.data.lock().unwrap()).clone()
     }
 
+    /// One item: found under the lock, and only it is copied.
     pub fn item<T: Item>(&self, zone_id: &str, id: &str) -> Result<T, StoreError> {
-        self.items::<T>(zone_id)?.into_iter().find(|i| i.meta().id == id).ok_or(StoreError::NotFound)
+        let data = self.data.lock().unwrap();
+        if !data.zones.iter().any(|z| z.id == zone_id) {
+            return Err(StoreError::ZoneNotFound);
+        }
+        T::vec(&data).iter().find(|i| i.meta().zone_id == zone_id && i.meta().id == id).cloned().ok_or(StoreError::NotFound)
     }
 
     /// Create (`id` = None) or update an item from a JSON object. Updates
@@ -2539,6 +2707,25 @@ impl Store {
         let (z, id_owned) = (zone_id.to_string(), id.map(str::to_string));
         self.mutate_async(move |d, clock, sync_node| apply_save_item::<T>(d, clock, sync_node, &z, id_owned.as_deref(), body, replace))
             .await
+    }
+
+    /// A new item, made only if `check` passes on the configuration as it is
+    /// at the moment of the write (a quota, a cap), so that requests at the
+    /// same time cannot all pass it.
+    pub async fn create_item_checked_async<T, C>(&self, zone_id: &str, body: serde_json::Value, check: C) -> Result<T, StoreError>
+    where
+        T: Item,
+        C: FnOnce(&Data) -> Result<(), StoreError> + Send + 'static,
+    {
+        let z = zone_id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            if !d.zones.iter().any(|zone| zone.id == z) {
+                return Err(StoreError::ZoneNotFound);
+            }
+            check(d)?;
+            apply_save_item::<T>(d, clock, sync_node, &z, None, body, true)
+        })
+        .await
     }
 
     /// Change one item where it stands, as the server's own bookkeeping (not
@@ -2623,9 +2810,38 @@ impl Store {
             .await
     }
 
+    /// Settings worked out from the zone's settings as they are at the
+    /// moment of the write (a PATCH of some fields of a setting), so two
+    /// such changes at once do not undo each other. No changes, no write.
+    pub async fn update_settings_with_async<F>(&self, zone_id: &str, make: F) -> Result<Zone, StoreError>
+    where
+        F: FnOnce(&Settings) -> Result<Vec<(String, serde_json::Value)>, StoreError> + Send + 'static,
+    {
+        let z = zone_id.to_string();
+        let unchanged = Arc::new(Mutex::new(None));
+        let found = unchanged.clone();
+        let out = self
+            .mutate_async(move |d, clock, sync_node| {
+                let zone = d.zones.iter().find(|zone| zone.id == z).ok_or(StoreError::ZoneNotFound)?;
+                let changes = make(&zone.settings)?;
+                if changes.is_empty() {
+                    *found.lock().unwrap() = Some(zone.clone());
+                    return Err(StoreError::Conflict(String::new()));
+                }
+                apply_update_settings(d, clock, sync_node, &z, changes)
+            })
+            .await;
+        let unchanged = unchanged.lock().unwrap().take();
+        match (out, unchanged) {
+            (Err(_), Some(zone)) => Ok(zone),
+            (out, _) => out,
+        }
+    }
+
     /// Several settings in one write: all of them, or (one value wrong or
     /// unknown) none. For endpoints that set related settings together,
     /// such as crate::edge::aibots's bot management.
+    #[allow(dead_code)]
     pub async fn update_settings_async(&self, zone_id: &str, changes: Vec<(String, serde_json::Value)>) -> Result<Zone, StoreError> {
         let z = zone_id.to_string();
         self.mutate_async(move |d, clock, sync_node| apply_update_settings(d, clock, sync_node, &z, changes)).await
@@ -2883,9 +3099,11 @@ impl Store {
         Ok((zone, data.records.iter().filter(|r| r.zone_id == zone_id).cloned().collect()))
     }
 
+    /// One record and its zone: found under the lock, and only they are copied.
     pub fn get_record(&self, zone_id: &str, id: &str) -> Result<(Zone, Record), StoreError> {
-        let (zone, records) = self.list_records(zone_id)?;
-        let rec = records.into_iter().find(|r| r.id == id).ok_or(StoreError::RecordNotFound)?;
+        let data = self.data.lock().unwrap();
+        let zone = data.zones.iter().find(|z| z.id == zone_id).cloned().ok_or(StoreError::ZoneNotFound)?;
+        let rec = data.records.iter().find(|r| r.zone_id == zone_id && r.id == id).cloned().ok_or(StoreError::RecordNotFound)?;
         Ok((zone, rec))
     }
 
@@ -2905,12 +3123,6 @@ impl Store {
         self.mutate(move |d, clock, sync_node| apply_update_record(d, clock, sync_node, &z, &id_owned, input))
     }
 
-    pub async fn update_record_async(&self, zone_id: &str, id: &str, input: RecordInput) -> Result<(Zone, Record), StoreError> {
-        let (z, id_owned) = (zone_id.to_string(), id.to_string());
-        self.mutate_async(move |d, clock, sync_node| apply_update_record(d, clock, sync_node, &z, &id_owned, input))
-            .await
-    }
-
     pub fn delete_record(&self, zone_id: &str, id: &str) -> Result<(), StoreError> {
         let (z, id_owned) = (zone_id.to_string(), id.to_string());
         self.mutate(move |d, clock, sync_node| apply_delete_record(d, clock, sync_node, &z, &id_owned))
@@ -2920,6 +3132,116 @@ impl Store {
         let (z, id_owned) = (zone_id.to_string(), id.to_string());
         self.mutate_async(move |d, clock, sync_node| apply_delete_record(d, clock, sync_node, &z, &id_owned))
             .await
+    }
+
+    /// Change a record from what it is at the moment of the write: `make`
+    /// sees the record as it stands under the write lock, so two changes
+    /// of different fields (two PATCHes) do not undo each other.
+    pub async fn update_record_with_async<F>(&self, zone_id: &str, id: &str, make: F) -> Result<(Zone, Record), StoreError>
+    where
+        F: FnOnce(&Record) -> Result<RecordInput, StoreError> + Send + 'static,
+    {
+        let (z, id_owned) = (zone_id.to_string(), id.to_string());
+        self.mutate_async(move |d, clock, sync_node| {
+            let existing = d.records.iter().find(|r| r.zone_id == z && r.id == id_owned).ok_or(StoreError::RecordNotFound)?;
+            let input = make(existing)?;
+            apply_update_record(d, clock, sync_node, &z, &id_owned, input)
+        })
+        .await
+    }
+
+    /// Several record changes of one zone as one write, in the order given:
+    /// all of them, or (one fails) none, as Cloudflare's batch does. The
+    /// records as each change left them (a deleted one as it was); on a
+    /// failure, the place of the change that failed and why.
+    pub async fn batch_records_async(&self, zone_id: &str, changes: Vec<RecordChange>) -> Result<Vec<(Zone, Record)>, (Option<usize>, StoreError)> {
+        let z = zone_id.to_string();
+        let failed_at = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let at = failed_at.clone();
+        self.mutate_async(move |d, clock, sync_node| {
+            let mut done = Vec::with_capacity(changes.len());
+            for (i, change) in changes.into_iter().enumerate() {
+                let one = match change {
+                    RecordChange::Delete(id) => d
+                        .records
+                        .iter()
+                        .find(|r| r.zone_id == z && r.id == id)
+                        .cloned()
+                        .ok_or(StoreError::RecordNotFound)
+                        .and_then(|rec| {
+                            apply_delete_record(d, clock, sync_node, &z, &id)?;
+                            let zone = d.zones.iter().find(|zone| zone.id == z).cloned().ok_or(StoreError::ZoneNotFound)?;
+                            Ok((zone, rec))
+                        }),
+                    RecordChange::Update(id, make) => d
+                        .records
+                        .iter()
+                        .find(|r| r.zone_id == z && r.id == id)
+                        .ok_or(StoreError::RecordNotFound)
+                        .and_then(|existing| make(existing))
+                        .and_then(|input| apply_update_record(d, clock, sync_node, &z, &id, input)),
+                    RecordChange::Create(input) => apply_create_record(d, clock, sync_node, &z, input),
+                };
+                match one {
+                    Ok(v) => done.push(v),
+                    Err(e) => {
+                        at.store(i, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(done)
+        })
+        .await
+        .map_err(|e| {
+            let i = failed_at.load(Ordering::Relaxed);
+            ((i != usize::MAX).then_some(i), e)
+        })
+    }
+
+    /// New records as one write: those that can be made are, and each one
+    /// that cannot says why (by its place in `inputs`). Nothing is written
+    /// when none can be made.
+    pub async fn create_records_async(&self, zone_id: &str, inputs: Vec<RecordInput>) -> Result<(usize, Vec<(usize, StoreError)>), StoreError> {
+        if inputs.is_empty() {
+            self.get_zone(zone_id)?;
+            return Ok((0, Vec::new()));
+        }
+        let z = zone_id.to_string();
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let kept = refused.clone();
+        let out = self
+            .mutate_async(move |d, clock, sync_node| {
+                if !d.zones.iter().any(|zone| zone.id == z) {
+                    return Err(StoreError::ZoneNotFound);
+                }
+                let (mut added, mut errors) = (0, Vec::new());
+                for (i, input) in inputs.into_iter().enumerate() {
+                    // a record that is refused is refused before anything is changed
+                    match apply_create_record(d, clock, sync_node, &z, input) {
+                        Ok(_) => added += 1,
+                        Err(e) => errors.push((i, e)),
+                    }
+                }
+                if added == 0 {
+                    // nothing to write: the errors go back the other way
+                    *kept.lock().unwrap() = errors;
+                    return Err(StoreError::Conflict(String::new()));
+                }
+                Ok((added, errors))
+            })
+            .await;
+        match out {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                let errors = std::mem::take(&mut *refused.lock().unwrap());
+                if errors.is_empty() {
+                    Err(e)
+                } else {
+                    Ok((0, errors))
+                }
+            }
+        }
     }
 
     // ---- Worker custom domains (crate::workers::domains) ----
@@ -4148,64 +4470,73 @@ fn touch_zone(d: &mut Data, zone_id: &str, sync: SyncMeta) -> Result<Zone, Store
     Ok(z.clone())
 }
 
-fn filter_tombs(map: &BTreeMap<String, SyncMeta>, since: u64) -> BTreeMap<String, SyncMeta> {
-    map.iter().filter(|(_, m)| m.local_rev > since).map(|(k, v)| (k.clone(), v.clone())).collect()
+fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
+    export_since_data_of(d, since_rev, peer_epoch, None)
 }
 
-fn export_since_data(d: &Data, since_rev: u64, peer_epoch: Option<&str>) -> Result<DomainDelta, String> {
+/// As [`export_since_data`]; with `own`, a delta that is not a full resync
+/// holds only what that node wrote itself (and what carries no writer):
+/// what a push sends (crate::sync's push_peer_now). What came from other
+/// nodes reaches the peer from them, or by the peer's pulls, which stay whole.
+fn export_since_data_of(d: &Data, since_rev: u64, peer_epoch: Option<&str>, own: Option<&str>) -> Result<DomainDelta, String> {
     let full_resync = since_rev == 0 || peer_epoch != Some(d.epoch.as_str()) || since_rev < d.gc_floor_rev;
     let since = if full_resync { 0 } else { since_rev };
+    let own = own.filter(|_| !full_resync);
+    let fresh = |m: &SyncMeta| full_resync || (m.local_rev > since && crate::sync::written_by(m, own));
+    let filter_tombs = |map: &BTreeMap<String, SyncMeta>, since: u64| -> BTreeMap<String, SyncMeta> {
+        map.iter().filter(|(_, m)| m.local_rev > since && crate::sync::written_by(m, own)).map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
     let payload = ConfigDeltaPayload {
-        zones: d.zones.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        records: d.records.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        firewall_rules: d.firewall_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        rate_limits: d.rate_limits.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        origin_rules: d.origin_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        certificates: d.certificates.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        certificate_packs: d.certificate_packs.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        spectrum_apps: d.spectrum_apps.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        workers: d.workers.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        worker_routes: d.worker_routes.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        redirect_rules: d.redirect_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        transform_rules: d.transform_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        cache_rules: d.cache_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        email_rules: d.email_rules.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        log_jobs: d.log_jobs.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        waiting_rooms: d.waiting_rooms.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        custom_hostnames: d.custom_hostnames.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        api_operations: d.api_operations.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        snippets: d.snippets.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        worker_domains: d.worker_domains.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        nodes: d.nodes.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        steering: d.steering.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        local_proxy_rules: d.local_proxy_rules.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        purges: d.purges.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        acme_challenges: d.acme_challenges.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        ip_lists: d.ip_lists.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        zones: d.zones.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        records: d.records.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        firewall_rules: d.firewall_rules.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        rate_limits: d.rate_limits.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        origin_rules: d.origin_rules.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        certificates: d.certificates.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        certificate_packs: d.certificate_packs.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        spectrum_apps: d.spectrum_apps.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        workers: d.workers.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        worker_routes: d.worker_routes.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        redirect_rules: d.redirect_rules.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        transform_rules: d.transform_rules.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        cache_rules: d.cache_rules.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        email_rules: d.email_rules.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        log_jobs: d.log_jobs.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        waiting_rooms: d.waiting_rooms.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        custom_hostnames: d.custom_hostnames.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        api_operations: d.api_operations.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        snippets: d.snippets.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        worker_domains: d.worker_domains.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        nodes: d.nodes.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        steering: d.steering.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        local_proxy_rules: d.local_proxy_rules.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        purges: d.purges.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        acme_challenges: d.acme_challenges.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        ip_lists: d.ip_lists.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
         node_telemetry: d
             .node_telemetry
             .iter()
-            .filter(|(_, x)| full_resync || x.sync.local_rev > since)
+            .filter(|(_, x)| fresh(&x.sync))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
-        acme_lease: d.acme_lease.as_ref().filter(|l| full_resync || l.sync.local_rev > since).cloned(),
-        alert_channels: d.alert_channels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        challenge_widgets: d.challenge_widgets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        hyperdrive_configs: d.hyperdrive_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        email_addresses: d.email_addresses.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        tunnels: d.tunnels.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        workflows: d.workflows.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        workflow_instances: d.workflow_instances.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        auth_services: d.auth_services.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        access_apps: d.access_apps.iter().filter(|x| full_resync || x.meta.sync.local_rev > since).cloned().collect(),
-        access_settings: d.access_settings.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
-        access_keys: d.access_keys.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
-        worker_limits: d.worker_limits.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
-        fleet_security: d.fleet_security.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
-        auto_update: d.auto_update.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
-        deployment: d.deployment.as_ref().filter(|x| full_resync || x.sync.local_rev > since).cloned(),
-        vuln_configs: d.vuln_configs.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
-        vuln_rule_sets: d.vuln_rule_sets.iter().filter(|x| full_resync || x.sync.local_rev > since).cloned().collect(),
+        acme_lease: d.acme_lease.as_ref().filter(|l| fresh(&l.sync)).cloned(),
+        alert_channels: d.alert_channels.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        challenge_widgets: d.challenge_widgets.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        hyperdrive_configs: d.hyperdrive_configs.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        email_addresses: d.email_addresses.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        tunnels: d.tunnels.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        workflows: d.workflows.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        workflow_instances: d.workflow_instances.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        auth_services: d.auth_services.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        access_apps: d.access_apps.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
+        access_settings: d.access_settings.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        access_keys: d.access_keys.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        worker_limits: d.worker_limits.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        fleet_security: d.fleet_security.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        auto_update: d.auto_update.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        deployment: d.deployment.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        vuln_configs: d.vuln_configs.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
+        vuln_rule_sets: d.vuln_rule_sets.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
         collections: if full_resync { SNAPSHOT_COLLECTIONS.iter().map(|c| c.to_string()).collect() } else { Vec::new() },
         tombstones: Tombstones {
             zones: filter_tombs(&d.tombstones.zones, since),
@@ -4936,6 +5267,47 @@ mod tests {
         std::fs::remove_file(path).ok();
     }
 
+    #[tokio::test]
+    async fn a_push_carries_only_what_the_node_wrote_itself() {
+        let a = temp_store();
+        a.set_sync_node_id("sgp".into());
+        let b = temp_store();
+        b.set_sync_node_id("us2".into());
+        let mine = a.create_zone("mine.test").unwrap();
+        let ep = a.epoch();
+        let before = a.current_rev();
+        // b's zone, and b's delete of a zone a had: taken by a, never passed on by a's pushes
+        let theirs = b.create_zone("theirs.test").unwrap();
+        let gone = b.create_zone("gone.test").unwrap();
+        assert!(a.merge_delta(&b.export_since(0, None).unwrap(), &a.clock()).unwrap());
+        b.delete_zone(&gone.id).unwrap();
+        let since_b = a.current_rev();
+        assert!(a.merge_delta(&b.export_since(0, None).unwrap(), &a.clock()).unwrap());
+        assert!(a.current_rev() > since_b);
+
+        let only_taken = a.export_own_since_async(before, Some(&ep), "sgp").await.unwrap();
+        assert!(!only_taken.full_resync);
+        assert!(crate::sync::nothing_in_for_test(&only_taken.payload), "{}", only_taken.payload);
+        // what a pull hands out is still everything
+        let pulled = a.export_since_async(before, Some(&ep)).await.unwrap();
+        let ids: Vec<&str> = pulled.payload["zones"].as_array().unwrap().iter().map(|z| z["id"].as_str().unwrap()).collect();
+        assert!(ids.contains(&theirs.id.as_str()));
+        assert!(pulled.payload["tombstones"]["zones"].get(&gone.id).is_some());
+
+        // a's own change goes out, and nothing else
+        a.delete_zone(&mine.id).unwrap();
+        let z = a.create_zone("again.test").unwrap();
+        let pushed = a.export_own_since_async(before, Some(&ep), "sgp").await.unwrap();
+        let ids: Vec<&str> = pushed.payload["zones"].as_array().unwrap().iter().map(|z| z["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec![z.id.as_str()]);
+        assert!(pushed.payload["tombstones"]["zones"].get(&mine.id).is_some());
+        assert!(pushed.payload["tombstones"]["zones"].get(&gone.id).is_none());
+        // a peer that is pushed to whole is sent everything
+        let whole = a.export_own_since_async(0, None, "sgp").await.unwrap();
+        assert!(whole.full_resync);
+        assert!(whole.payload["zones"].as_array().unwrap().iter().any(|z| z["id"] == theirs.id.as_str()));
+    }
+
     #[test]
     fn copies_stamped_alike_that_differ_come_to_agree() {
         let a = temp_store();
@@ -5601,4 +5973,154 @@ mod tests {
         }
     }
 
+
+    /// The fingerprint as every earlier build made it: a copy with the
+    /// node-local fields reset, written out whole.
+    fn fingerprint_of_a_copy(data: &Data) -> String {
+        let mut normalized = data.clone();
+        normalized.epoch.clear();
+        normalized.local_rev = 0;
+        normalized.gc_floor_rev = 0;
+        normalized.email_destinations_adopted = false;
+        let bytes = serde_json::to_vec(&normalized).unwrap();
+        ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn the_fingerprint_is_the_same_as_before_without_copying_the_configuration() {
+        let store = temp_store();
+        let zone = store.create_zone("example.com").unwrap();
+        store.create_record(&zone.id, rec("www.example.com", "A", "192.0.2.1")).unwrap();
+        store.create_record(&zone.id, rec("example.com", "MX", "mail.example.com")).unwrap();
+        let mut d = store.data.lock().unwrap().clone();
+        assert!(!d.epoch.is_empty() && d.local_rev > 0);
+        for adopted in [false, true] {
+            d.email_destinations_adopted = adopted;
+            d.gc_floor_rev = 7;
+            let expected = fingerprint_of_a_copy(&d);
+            assert_eq!(fingerprint(&d), expected);
+            // and the bytes themselves, not just their hash
+            let mut copy = d.clone();
+            (copy.epoch, copy.local_rev, copy.gc_floor_rev, copy.email_destinations_adopted) = (String::new(), 0, 0, false);
+            assert_eq!(serde_json::to_vec(&normalized::Normalized(&d)).unwrap(), serde_json::to_vec(&copy).unwrap());
+        }
+        // the node-local fields do not count; the rest does
+        let mut other = d.clone();
+        (other.epoch, other.local_rev) = ("another".into(), 99);
+        assert_eq!(fingerprint(&other), fingerprint(&d));
+        other.records[0].content = "192.0.2.2".into();
+        assert_ne!(fingerprint(&other), fingerprint(&d));
+        assert_eq!(fingerprint(&Data::default()), fingerprint_of_a_copy(&Data::default()));
+    }
+
+    #[test]
+    fn the_state_file_is_written_compact_and_read_back() {
+        let path = std::env::temp_dir().join(format!("fucf-test-{}.json", new_id()));
+        let store = Store::open(&path, vec![]).unwrap();
+        let zone = store.create_zone("example.com").unwrap();
+        store.create_record(&zone.id, rec("www.example.com", "A", "192.0.2.1")).unwrap();
+        let version = store.version();
+        drop(store);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains('\n'), "one line, not indented");
+        let reopened = Store::open(&path, vec![]).unwrap();
+        assert_eq!(reopened.version(), version);
+        assert_eq!(reopened.get_record(&zone.id, &reopened.list_records(&zone.id).unwrap().1[0].id).unwrap().1.content, "192.0.2.1");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn one_record_or_item_is_found_in_its_zone_only() {
+        let store = temp_store();
+        let a = store.create_zone("example.com").unwrap();
+        let b = store.create_zone("example.net").unwrap();
+        let (_, r) = store.create_record(&a.id, rec("www.example.com", "A", "192.0.2.1")).unwrap();
+        assert_eq!(store.get_record(&a.id, &r.id).unwrap().1.id, r.id);
+        assert!(matches!(store.get_record(&b.id, &r.id), Err(StoreError::RecordNotFound)));
+        assert!(matches!(store.get_record("nope", &r.id), Err(StoreError::ZoneNotFound)));
+        let pack: CertificatePack = store.save_item(&a.id, None, serde_json::json!({}), true).unwrap();
+        assert_eq!(store.item::<CertificatePack>(&a.id, &pack.meta.id).unwrap().meta.id, pack.meta.id);
+        assert!(matches!(store.item::<CertificatePack>(&b.id, &pack.meta.id), Err(StoreError::NotFound)));
+        assert!(matches!(store.item::<CertificatePack>("nope", &pack.meta.id), Err(StoreError::ZoneNotFound)));
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_record_changes_is_one_write_all_or_nothing() {
+        let store = temp_store();
+        let zone = store.create_zone("example.com").unwrap();
+        let (_, gone) = store.create_record(&zone.id, rec("old.example.com", "A", "192.0.2.1")).unwrap();
+        let (_, kept) = store.create_record(&zone.id, rec("www.example.com", "A", "192.0.2.2")).unwrap();
+        let before = (store.version(), store.list_records(&zone.id).unwrap().1.len());
+        let to = |content: &'static str| -> Box<dyn FnOnce(&Record) -> Result<RecordInput, StoreError> + Send> {
+            Box::new(move |r: &Record| Ok(RecordInput { content: content.into(), ..rec(&r.name, &r.rtype, &r.content) }))
+        };
+        // the last change fails (a CNAME beside the A of the same name): none is made
+        let changes = vec![
+            RecordChange::Delete(gone.id.clone()),
+            RecordChange::Update(kept.id.clone(), to("192.0.2.3")),
+            RecordChange::Create(rec("new.example.com", "A", "192.0.2.4")),
+            RecordChange::Create(rec("www.example.com", "CNAME", "elsewhere.example.net")),
+        ];
+        let (at, _) = store.batch_records_async(&zone.id, changes).await.unwrap_err();
+        assert_eq!(at, Some(3));
+        assert_eq!((store.version(), store.list_records(&zone.id).unwrap().1.len()), before, "nothing changed");
+        assert_eq!(store.get_record(&zone.id, &kept.id).unwrap().1.content, "192.0.2.2");
+        assert!(store.get_record(&zone.id, &gone.id).is_ok());
+        // a change of a record the batch deleted before it fails too
+        let changes = vec![RecordChange::Delete(gone.id.clone()), RecordChange::Update(gone.id.clone(), to("192.0.2.9"))];
+        let (at, e) = store.batch_records_async(&zone.id, changes).await.unwrap_err();
+        assert!(at == Some(1) && matches!(e, StoreError::RecordNotFound));
+        assert!(store.get_record(&zone.id, &gone.id).is_ok());
+        // all good: every change, as one change of the version, in order
+        let mut seen = store.subscribe();
+        seen.borrow_and_update();
+        let changes = vec![
+            RecordChange::Delete(gone.id.clone()),
+            RecordChange::Update(kept.id.clone(), to("192.0.2.3")),
+            RecordChange::Create(rec("new.example.com", "A", "192.0.2.4")),
+        ];
+        let done = store.batch_records_async(&zone.id, changes).await.unwrap();
+        assert_eq!(done.iter().map(|(_, r)| r.content.as_str()).collect::<Vec<_>>(), ["192.0.2.1", "192.0.2.3", "192.0.2.4"]);
+        assert!(seen.has_changed().unwrap());
+        let (_, records) = store.list_records(&zone.id).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(store.get_record(&zone.id, &gone.id).is_err() && store.data.lock().unwrap().tombstones.records.contains_key(&gone.id));
+        assert_eq!(store.get_record(&zone.id, &kept.id).unwrap().1.content, "192.0.2.3");
+    }
+
+    #[tokio::test]
+    async fn records_made_together_are_made_where_they_can_be_and_the_rest_say_why() {
+        let store = temp_store();
+        let zone = store.create_zone("example.com").unwrap();
+        store.create_record(&zone.id, rec("www.example.com", "A", "192.0.2.1")).unwrap();
+        let version = store.version();
+        // none can be made: nothing is written
+        let (added, refused) = store.create_records_async(&zone.id, vec![rec("www.example.com", "CNAME", "x.example.net")]).await.unwrap();
+        assert!(added == 0 && refused.len() == 1 && refused[0].0 == 0);
+        assert_eq!(store.version(), version);
+        let inputs = vec![
+            rec("a.example.com", "A", "192.0.2.2"),
+            rec("www.example.com", "CNAME", "x.example.net"),
+            rec("b.example.com", "A", "192.0.2.3"),
+            rec("c.example.com", "BOGUS", "x"),
+        ];
+        let (added, refused) = store.create_records_async(&zone.id, inputs).await.unwrap();
+        assert_eq!((added, refused.iter().map(|(i, _)| *i).collect::<Vec<_>>()), (2, vec![1, 3]));
+        assert_eq!(store.list_records(&zone.id).unwrap().1.len(), 3);
+        assert!(matches!(store.create_records_async("nope", vec![rec("a.example.com", "A", "192.0.2.2")]).await, Err(StoreError::ZoneNotFound)));
+        assert!(matches!(store.create_records_async("nope", vec![]).await, Err(StoreError::ZoneNotFound)));
+    }
+
+    #[tokio::test]
+    async fn a_setting_is_changed_from_what_it_is_at_the_write_and_nothing_to_change_writes_nothing() {
+        let store = temp_store();
+        let zone = store.create_zone("example.com").unwrap();
+        let version = store.version();
+        let same = store.update_settings_with_async(&zone.id, |_| Ok(Vec::new())).await.unwrap();
+        assert_eq!((same.id, store.version()), (zone.id.clone(), version));
+        let z = store.update_settings_with_async(&zone.id, |s| Ok(vec![("always_use_https".into(), serde_json::json!(!s.always_use_https))])).await.unwrap();
+        assert_ne!(z.settings.always_use_https, zone.settings.always_use_https);
+        assert!(store.update_settings_with_async(&zone.id, |_| Ok(vec![("no_such_setting".into(), serde_json::json!(1))])).await.is_err());
+        assert!(matches!(store.update_settings_with_async("nope", |_| Ok(Vec::new())).await, Err(StoreError::ZoneNotFound)));
+    }
 }

@@ -265,7 +265,7 @@ two-step verification, users and replication are never reachable with a token.
 GET    /user/tokens                       your tokens
 POST   /user/tokens                       create; the answer carries "value" (shown this once)
 GET    /user/tokens/{id}
-PUT    /user/tokens/{id}                  replace (the value stays)
+PUT    /user/tokens/{id}                  change (the value stays; a field left out stays as it was, `"condition": null` or `"expires_on": null` takes a limit away)
 DELETE /user/tokens/{id}
 PUT    /user/tokens/{id}/value            roll: a new value, the old one stops working
 GET    /user/tokens/verify
@@ -450,9 +450,10 @@ List filters: `type`, `proxied`, `search`, `match=any|all`; for `name`, `content
 `x`, `x.exact`, `x.contains`, `x.startswith`, `x.endswith` (`comment.present`, `comment.absent`);
 `order=type|name|content|ttl|proxied` with `direction=asc|desc`; `page`, `per_page`.
 
-Batches run deletes, then patches, puts and posts. Everything is checked first; should a change still
-fail half way, the ones before it stay done and the error says where it stopped (Cloudflare's batches
-are atomic, these are not).
+Batches run deletes, then patches, puts and posts, as one change: should one of them fail, none is
+made, and the error says which one (`posts[1]: ... (no change was made)`), as Cloudflare's batches do.
+An import is one change too: the records that can be made are, and each one that cannot is named in
+`messages`.
 
 Export marks proxied records as Cloudflare does (`; cf_tags=cf-proxied:true`), and import reads that
 mark back.
@@ -1614,12 +1615,14 @@ No setting and no API of their own: a WebSocket is a request of the zone like an
 GET    /zones/{id}/ssl/certificate_packs
 POST   /zones/{id}/ssl/certificate_packs           {"hosts": [], "validation_method": "auto|dns|tls-alpn|http"}
 GET    /zones/{id}/ssl/certificate_packs/{id}
-PATCH  /zones/{id}/ssl/certificate_packs/{id}      try again now
+PATCH  /zones/{id}/ssl/certificate_packs/{id}      try again now (at most every 10 minutes: else 429)
 DELETE /zones/{id}/ssl/certificate_packs/{id}
 CRUD   /zones/{id}/custom_certificates             {"certificate": PEM, "private_key": PEM, "hosts": []}
 ```
 
-Without `hosts`, a certificate is for the apex and its wildcard. A pack answers `status`
+Without `hosts`, a certificate is for the apex and its wildcard. A zone has at most 50 packs unless
+an administrator orders them. Trying again keeps the count of failures in a row, so the pause after
+the next failure is as long as it would have been. A pack answers `status`
 (`pending`, `active`, `failed`), `error`, `issued_on`, `expires_on`, `attempts`, `next_attempt`, and,
 when the edge has a `--cname-base`, `dns_delegation`: the CNAME records a zone hosted elsewhere adds
 once so that DNS-01 can be answered here. Private keys are never answered.

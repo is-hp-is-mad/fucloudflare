@@ -532,6 +532,32 @@ async fn a_rule_on_the_bot_score_stops_scripts_and_lets_browsers_through() {
 }
 
 #[tokio::test]
+async fn a_body_declared_longer_than_the_inspection_limit_is_inspected_by_its_start() {
+    let env = setup().await;
+    // an origin that says how much of the body it got
+    let app = axum::Router::new().fallback(|req: AxRequest| async move {
+        let declared = req.headers().get("content-length").and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+        let body = axum::body::to_bytes(req.into_body(), usize::MAX).await.unwrap();
+        format!("got={} declared={declared}", body.len())
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    env.store
+        .save_item::<OriginRule>(&env.zone, None, json!({ "expression": "starts_with(http.request.uri.path, \"/upload\")", "origin_port": port, "priority": 1 }), true)
+        .unwrap();
+
+    // an attack at the start of a body with a Content-Length past INSPECT_LIMIT
+    let pad = "x".repeat(INSPECT_LIMIT as usize + 1000);
+    let r = send(&env, "POST", "example.com", "/upload/login", "", &format!("user=admin'+OR+'1'='1&pad={pad}")).await;
+    assert!(r.status == 403 && r.body.contains("100"), "{} {}", r.status, r.head);
+    // a harmless one goes to the origin whole, framed by its length
+    let n = 2 * INSPECT_LIMIT as usize + 7;
+    let r = send(&env, "POST", "example.com", "/upload/file", "", &"a".repeat(n)).await;
+    assert!(r.status == 200 && r.body == format!("got={n} declared={n}"), "{} {}", r.status, r.body);
+}
+
+#[tokio::test]
 async fn waf_blocks_and_logs() {
     let env = setup().await;
     let fw = |v| env.store.save_item::<FirewallRule>(&env.zone, None, v, true).unwrap();
@@ -4604,4 +4630,71 @@ fn every_error_page_text_has_both_languages() {
     assert!(seen > 30, "{seen} errors found");
     assert!(missing.is_empty(), "no Chinese in the error pages for: {missing:#?}");
     assert_eq!(zh_detail("This request was blocked by the security rules of this site (rule r1)."), "这个请求被本站的安全规则拦截（规则 r1）。");
+}
+
+#[test]
+fn if_range_holds_only_by_strong_comparison() {
+    let entry = |etag: &'static str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ETAG, HeaderValue::from_static(etag));
+        headers.insert(header::LAST_MODIFIED, HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"));
+        cache::Entry {
+            status: StatusCode::OK,
+            headers,
+            body: Bytes::from_static(b"0123456789"),
+            stored: Instant::now(),
+            ttl: Duration::from_secs(60),
+            zone_id: String::new(),
+            url: String::new(),
+            piece: None,
+        }
+    };
+    let ask = |if_range: &'static str| Conditional {
+        none_match: None,
+        modified_since: None,
+        range: Some(HeaderValue::from_static("bytes=0-3")),
+        if_range: Some(HeaderValue::from_static(if_range)),
+    };
+    let status = |e: &cache::Entry, c: Conditional| cached_response(e, &Method::GET, &c, "HIT").status();
+    let strong = entry("\"v1\"");
+    assert_eq!(status(&strong, ask("\"v1\"")), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(status(&strong, ask("Wed, 21 Oct 2015 07:28:00 GMT")), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(status(&strong, ask("W/\"v1\"")), StatusCode::OK, "a weak tag of the client's never matches");
+    assert_eq!(status(&strong, ask("\"v2\"")), StatusCode::OK, "another version: all of it");
+    let weak = entry("W/\"v1\"");
+    assert_eq!(status(&weak, ask("W/\"v1\"")), StatusCode::OK, "nor does the copy's own weak tag");
+    assert_eq!(status(&weak, ask("\"v1\"")), StatusCode::OK);
+    assert_eq!(status(&weak, ask("Wed, 21 Oct 2015 07:28:00 GMT")), StatusCode::PARTIAL_CONTENT, "its date still does");
+}
+
+#[tokio::test]
+async fn an_origin_body_quiet_too_long_is_given_up_on() {
+    /// A body that sends one piece and then nothing.
+    struct Stalls(bool);
+    impl hyper::body::Body for Stalls {
+        type Data = Bytes;
+        type Error = BoxError;
+        fn poll_frame(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+            if std::mem::replace(&mut self.0, true) {
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(b"first")))))
+        }
+    }
+    let mut body = IdleTimeout::new(Stalls(false), Some(Duration::from_millis(100)));
+    assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), "first");
+    let e = body.frame().await.unwrap().unwrap_err();
+    assert!(e.to_string().contains("sent nothing"), "{e}");
+    // a stream that is quiet by nature is not timed
+    let mut body = IdleTimeout::new(Stalls(true), None);
+    assert!(tokio::time::timeout(Duration::from_millis(300), body.frame()).await.is_err());
+    let mut headers = HeaderMap::new();
+    // a stream says no length (followed logs, watches, long polls): not timed
+    assert_eq!(origin_idle(&headers), None);
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("1048576"));
+    assert_eq!(origin_idle(&headers), Some(ORIGIN_IDLE));
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("Text/Event-Stream; charset=utf-8"));
+    assert_eq!(origin_idle(&headers), None);
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/grpc+proto"));
+    assert_eq!(origin_idle(&headers), None);
 }

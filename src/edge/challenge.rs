@@ -461,7 +461,7 @@ const STRIKE_SECS: u64 = 600;
 /// Entries remembered at most; the oldest go first when full.
 const STRIKE_CAP: usize = 50_000;
 
-fn strike_key(ip: IpAddr) -> IpAddr {
+pub(super) fn strike_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => {
             let mut o = v6.octets();

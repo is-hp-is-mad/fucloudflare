@@ -27,14 +27,14 @@ pub fn parse_limit(value: &str) -> Option<u64> {
 
 /// The memory limit of the cgroup at `path` and of every cgroup above it
 /// (a limit on a parent holds for its children too): at each level
-/// `memory.high`, where the kernel starts throttling, else `memory.max`;
-/// the lowest of them. `read` gives a file's contents (relative to the
+/// `memory.high`, where the kernel starts throttling, and `memory.max`,
+/// where it reclaims or kills; the lowest of all of them. `read` gives a file's contents (relative to the
 /// cgroup mount), None when it cannot be read.
 pub fn limit_of(path: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
     let mut lowest: Option<u64> = None;
     let mut dir = path.trim_end_matches('/');
     loop {
-        let level = ["memory.high", "memory.max"].iter().find_map(|file| read(&format!("{dir}/{file}")).as_deref().and_then(parse_limit));
+        let level = ["memory.high", "memory.max"].iter().filter_map(|file| read(&format!("{dir}/{file}")).as_deref().and_then(parse_limit)).min();
         if let Some(limit) = level {
             lowest = Some(lowest.map_or(limit, |l| l.min(limit)));
         }
@@ -149,6 +149,9 @@ mod tests {
         let none = files(&[("/system.slice/fucf.service/memory.high", "max"), ("/system.slice/fucf.service/memory.max", "max")]);
         assert_eq!(limit_of(unit, none), None);
         assert_eq!(limit_of(unit, files(&[])), None);
+        // MemoryMax below MemoryHigh (a misconfiguration, but the kernel goes by the lower)
+        let inverted = files(&[("/system.slice/fucf.service/memory.high", "536870912"), ("/system.slice/fucf.service/memory.max", "335544320")]);
+        assert_eq!(limit_of(unit, inverted), Some(320 * MIB));
         // a tighter parent (a container, a slice) holds for the unit too
         let parent = files(&[("/system.slice/fucf.service/memory.high", "1073741824"), ("/system.slice/memory.max", "536870912")]);
         assert_eq!(limit_of(unit, parent), Some(512 * MIB));

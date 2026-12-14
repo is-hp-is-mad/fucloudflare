@@ -90,6 +90,9 @@ const MAX_CONNECTIONS: usize = 20_000;
 const INSPECT_LIMIT: u64 = 1024 * 1024;
 /// How long the part of a request body held for inspection may take to arrive.
 const INSPECT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+/// The same for the first [`INSPECT_LIMIT`] bytes of a body that says it is
+/// longer: an upload (a photo from a phone on a weak link) may come slowly.
+const INSPECT_DECLARED_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 
 fn slow_body() -> EdgeError {
     EdgeError::new(408, "Request timeout", "the request body came too slowly")
@@ -98,6 +101,8 @@ fn slow_body() -> EdgeError {
 pub const WORKER_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const LOOP_TOKEN: &str = "fucf";
 /// How long an origin address that failed is tried last.
+/// Copies answered stale that are fetched anew at the same time.
+const REFRESHING_AT_ONCE: usize = 16;
 const ORIGIN_COOLDOWN: Duration = Duration::from_secs(10);
 
 const HOP_BY_HOP: &[&str] = &[
@@ -207,6 +212,86 @@ impl hyper::body::Body for Holding {
 
 fn streaming(body: Incoming) -> Body {
     body.map_err(BoxError::from).boxed()
+}
+
+/// An origin's answer that sends nothing for this long while it is read is
+/// given up on (as Cloudflare does): a stalled origin would otherwise hold
+/// the visitor, the connection to it and what was set aside to store it.
+const ORIGIN_IDLE: Duration = Duration::from_secs(100);
+
+/// How long the body of an origin's answer with these headers may be quiet:
+/// [`ORIGIN_IDLE`] for an answer that says how long it is (one that stops
+/// before its end is broken); without limit for one that does not, which
+/// is how streams are sent (events, logs that are followed, watches,
+/// long polls), and for the kinds that are quiet by nature (server-sent
+/// events, gRPC) whatever they say.
+fn origin_idle(headers: &HeaderMap) -> Option<Duration> {
+    let ctype = headers.get(header::CONTENT_TYPE).map_or(&b""[..], |v| v.as_bytes()).trim_ascii_start();
+    let starts = |p: &[u8]| ctype.get(..p.len()).is_some_and(|t| t.eq_ignore_ascii_case(p));
+    let sized = headers.contains_key(header::CONTENT_LENGTH);
+    (sized && !(starts(b"text/event-stream") || starts(b"application/grpc"))).then_some(ORIGIN_IDLE)
+}
+
+/// [`streaming`], held to [`origin_idle`].
+fn streaming_idle(body: Incoming, headers: &HeaderMap) -> Body {
+    IdleTimeout::new(body, origin_idle(headers)).boxed()
+}
+
+/// A body that fails when its source sends nothing for `idle` while it is
+/// read (a reader that does not read is not timed).
+struct IdleTimeout<B> {
+    inner: B,
+    idle: Option<Duration>,
+    timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    armed: bool,
+}
+
+impl<B> IdleTimeout<B> {
+    fn new(inner: B, idle: Option<Duration>) -> Self {
+        IdleTimeout { inner, idle, timer: None, armed: false }
+    }
+}
+
+impl<B> hyper::body::Body for IdleTimeout<B>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        use std::future::Future;
+        let this = &mut *self;
+        if let std::task::Poll::Ready(frame) = std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+            this.armed = false;
+            return std::task::Poll::Ready(frame.map(|f| f.map_err(Into::into)));
+        }
+        let Some(idle) = this.idle else { return std::task::Poll::Pending };
+        if !this.armed {
+            let deadline = tokio::time::Instant::now() + idle;
+            match this.timer.as_mut() {
+                Some(timer) => timer.as_mut().reset(deadline),
+                None => this.timer = Some(Box::pin(tokio::time::sleep_until(deadline))),
+            }
+            this.armed = true;
+        }
+        match this.timer.as_mut().map(|t| t.as_mut().poll(cx)) {
+            Some(std::task::Poll::Ready(())) => {
+                this.armed = false;
+                std::task::Poll::Ready(Some(Err(format!("the origin sent nothing for {} s", idle.as_secs()).into())))
+            }
+            _ => std::task::Poll::Pending,
+        }
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 /// An error answered with a Cloudflare-style error page.
@@ -1001,8 +1086,8 @@ struct Seen {
     user_agent: String,
 }
 
-/// Counts the body bytes handed to the client and books them once the
-/// response is over, however it ends.
+/// Counts the body bytes handed to the client and books them every
+/// [`METER_EVERY`] and once the response is over, however it ends.
 struct Metered {
     inner: Body,
     sent: u64,
@@ -1079,6 +1164,10 @@ impl hyper::body::Body for Metered {
         let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
         if let std::task::Poll::Ready(Some(Ok(frame))) = &polled {
             self.sent += frame.data_ref().map_or(0, |d| d.len() as u64);
+            // a long download counts as it goes, not only once it is over
+            if self.sent >= METER_EVERY {
+                self.book();
+            }
         }
         polled
     }
@@ -1090,14 +1179,25 @@ impl hyper::body::Body for Metered {
     }
 }
 
-impl Drop for Metered {
-    fn drop(&mut self) {
-        if self.sent > 0 {
-            self.stats.add_bytes(&self.zone_id, self.sent);
+/// What a response body sends between two bookings of it (see [`Metered`]).
+const METER_EVERY: u64 = 1 << 20;
+
+impl Metered {
+    /// Book what was sent since the last time.
+    fn book(&mut self) {
+        let sent = std::mem::take(&mut self.sent);
+        if sent > 0 {
+            self.stats.add_bytes(&self.zone_id, sent);
             if let Some(limits) = &self.limits {
-                limits.add(self.sent);
+                limits.add(sent);
             }
         }
+    }
+}
+
+impl Drop for Metered {
+    fn drop(&mut self) {
+        self.book();
     }
 }
 
@@ -1171,6 +1271,18 @@ where
         }
         std::pin::Pin::new(&mut self.rest).poll_frame(cx).map_err(Into::into)
     }
+    fn is_end_stream(&self) -> bool {
+        self.head.is_empty() && self.rest.is_end_stream()
+    }
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        let (rest, head) = (self.rest.size_hint(), self.head.iter().map(|c| c.len() as u64).sum::<u64>());
+        let mut hint = hyper::body::SizeHint::new();
+        hint.set_lower(rest.lower() + head);
+        if let Some(upper) = rest.upper() {
+            hint.set_upper(upper + head);
+        }
+        hint
+    }
 }
 
 /// Read a body of unknown length: all of it if it stays within `limit`
@@ -1193,6 +1305,22 @@ where
     Ok((chunks, None))
 }
 
+/// Does `If-Range` name the version these headers describe? Only by strong
+/// comparison (RFC 9110 section 13.1.5): a weak entity tag never matches,
+/// whether the client's or the copy's; a date has to be the copy's
+/// `Last-Modified` as it was sent.
+fn if_range_holds(if_range: &HeaderValue, headers: &HeaderMap) -> bool {
+    let v = if_range.as_bytes();
+    if v.starts_with(b"W/") {
+        return false;
+    }
+    if v.starts_with(b"\"") {
+        // (equal to a value that is not weak, the copy's is not weak either)
+        return headers.get(header::ETAG) == Some(if_range);
+    }
+    headers.get(header::LAST_MODIFIED) == Some(if_range)
+}
+
 /// Weak comparison of an `If-None-Match` list against an entity tag.
 fn etag_matches(none_match: &HeaderValue, etag: &HeaderValue) -> bool {
     let strip = |t: &str| t.trim().trim_start_matches("W/").to_string();
@@ -1212,9 +1340,7 @@ fn cached_response(entry: &cache::Entry, method: &Method, cond: &Conditional, la
         headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         let len = entry.body.len() as u64;
         // A range only applies to the version the client has a part of.
-        let same_version = cond.if_range.as_ref().is_none_or(|v| {
-            entry.headers.get(header::ETAG) == Some(v) || entry.headers.get(header::LAST_MODIFIED) == Some(v)
-        });
+        let same_version = cond.if_range.as_ref().is_none_or(|v| if_range_holds(v, &entry.headers));
         let range = cond.range.as_ref().filter(|_| same_version).and_then(|v| v.to_str().ok());
         let content_range = match range.map(|r| cache::parse_range(r, len)) {
             Some(cache::Range::Part(first, last)) => {
@@ -1644,6 +1770,7 @@ impl Edge {
             idle: websocket::IDLE,
             stop: Some(self.ws_stop.subscribe()),
             live: Some(self.ws_live.clone()),
+            meter: None,
         }
     }
 
@@ -1697,6 +1824,9 @@ impl Edge {
         // Rotate through the addresses by their weights (with session affinity, the same visitor
         // starts with the same one); ones that fail their health check or failed recently go last.
         let order = |addrs: Vec<(&str, u32)>| -> Vec<String> {
+            if addrs.len() < 2 {
+                return addrs.iter().map(|(a, _)| a.to_string()).collect();
+            }
             let turn = match info.ip.filter(|_| zone.zone.settings.session_affinity) {
                 Some(ip) => origins::turn_of(ip),
                 None => self.rr.fetch_add(1, Ordering::Relaxed),
@@ -1704,7 +1834,7 @@ impl Edge {
             let start = origins::pick(&addrs.iter().map(|(_, weight)| *weight).collect::<Vec<_>>(), turn);
             let (down, now) = (self.down.lock().unwrap(), Instant::now());
             let mut list: Vec<String> = (0..addrs.len()).map(|i| addrs[(start + i) % addrs.len()].0.to_string()).collect();
-            list.sort_by_key(|h| (self.origins.is_down(&zone.zone.id, &info.host, h), down.get(h).is_some_and(|until| *until > now)));
+            list.sort_by_cached_key(|h| (self.origins.is_down(&zone.zone.id, &info.host, h), down.get(h).is_some_and(|until| *until > now)));
             list
         };
         fn weighed<'a>(r: &&'a crate::store::Record) -> (&'a str, u32) {
@@ -2319,7 +2449,10 @@ impl Edge {
             let ws = upgrade.as_ref().is_some_and(|p| p.as_bytes().eq_ignore_ascii_case(b"websocket"));
             // the visitor's end of a WebSocket: this node keeps it alive (from another
             // node of the fleet, that one does)
-            let opts = self.ws_opts(info.ip.is_none_or(|ip| !cgi::is_fucf_node(ip, &snap.nodes)));
+            let front = info.ip.is_none_or(|ip| !cgi::is_fucf_node(ip, &snap.nodes));
+            let mut opts = self.ws_opts(front);
+            // what goes to a visitor counts toward the node's allowance, as a body does
+            opts.meter = front.then(|| self.limits.clone());
             tokio::spawn(join_upgraded(client_side, origin_side, ws, opts));
             let (parts, _) = resp.into_parts();
             let mut out = Response::new(full(Bytes::new()));
@@ -2360,6 +2493,7 @@ impl Edge {
 
         let (mut parts, body) = resp.into_parts();
         strip_hop_by_hop(&mut parts.headers);
+        let body = IdleTimeout::new(body, origin_idle(&parts.headers));
         let decision = if storable {
             cache::decide(&info.path, parts.status, &parts.headers, force, ttl_override, keyed, armor)
         } else {
@@ -2406,7 +2540,7 @@ impl Edge {
                 (chunks, None) => (Some(Bytes::from(chunks.concat())), None),
                 (chunks, Some(rest)) => (None, Some(Prefixed { head: chunks.into(), rest }.boxed())),
                 },
-            _ => (None, Some(streaming(body))),
+            _ => (None, Some(body.boxed())),
         };
         let body = match (whole, &decision) {
             (Some(data), Decision::Store(ttl)) => {
@@ -2836,10 +2970,8 @@ impl Edge {
                 &host,
                 req.uri().path(),
                 &view,
-            )
-            .cloned()
-            {
-                return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
+            ) {
+                return proxy::forward(&self, rule, ip, ssl, &host, req).await;
             }
             // A Worker route written for this path answers it instead (`cdn_cgi_worker`),
             // after the zone's rules, Access and the rest, as any other request (below)
@@ -2938,8 +3070,8 @@ impl Edge {
         let listener = req.extensions().get::<proxy::ListenerInfo>().cloned();
         let node_name = self.node_name.get().map(String::as_str);
         let view = proxy_match::ReqView::of(&req, ip, &host);
-        if let Some(rule) = proxy::match_request(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path(), &view).cloned() {
-            return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
+        if let Some(rule) = proxy::match_request(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path(), &view) {
+            return proxy::forward(&self, rule, ip, ssl, &host, req).await;
         }
 
         let Some(zone) = snap.edge_zone(&host) else {
@@ -2947,8 +3079,8 @@ impl Edge {
                 return Err(EdgeError::hang_up(format!("{host} is a decoy name")));
             }
             let view = proxy_match::ReqView::of(&req, ip, &host);
-            if let Some(rule) = proxy::match_fallback_request(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path(), &view).cloned() {
-                return proxy::forward(&self, &rule, ip, ssl, &host, req).await;
+            if let Some(rule) = proxy::match_fallback_request(&snap.local_proxy_rules, node_name, listener.as_ref(), &host, req.uri().path(), &view) {
+                return proxy::forward(&self, rule, ip, ssl, &host, req).await;
             }
             crate::custom_hostnames::saw(&self.store, &snap, &host);
             return Err(EdgeError::new(404, "Unknown host", "this host name is not proxied by this edge"));
@@ -3023,9 +3155,16 @@ impl Edge {
                 }
                 (ReqBody::Buffered(body), None)
             }
-            None if has_body_method && !zone.zone.paused => {
-                // Chunked / unknown-length bodies still get WAF inspection up to INSPECT_LIMIT.
-                match tokio::time::timeout(INSPECT_WITHIN, read_up_to(incoming, INSPECT_LIMIT as usize)).await.map_err(|_| slow_body())? {
+            // Chunked / unknown-length bodies, and declared ones over the limit, still get
+            // WAF inspection of their first INSPECT_LIMIT bytes; the rest streams on
+            // (a declared length stays the framing to the origin: `Prefixed` passes it on)
+            _ if has_body_method && !zone.zone.paused => {
+                let within = if declared.is_some() { INSPECT_DECLARED_WITHIN } else { INSPECT_WITHIN };
+                match tokio::time::timeout(within, read_up_to(incoming, INSPECT_LIMIT as usize)).await.map_err(|_| slow_body())? {
+                    // (a declared length over the limit cannot have ended within it)
+                    Ok((_, None)) if declared.is_some() => {
+                        return Err(EdgeError::new(400, "Bad request", "the body is not as long as its Content-Length"));
+                    }
                     Ok((chunks, None)) => (ReqBody::Buffered(Bytes::from(chunks.concat())), None),
                     Ok((chunks, Some(rest))) => {
                         let prefix = Bytes::from(chunks.concat());
@@ -3460,12 +3599,23 @@ impl Edge {
         queued
     }
 
-    /// Fetch anew the copies that were answered stale, for as long as the process runs.
+    /// Fetch anew the copies that were answered stale, for as long as the process runs
+    /// ([`REFRESHING_AT_ONCE`] at a time).
     pub async fn refresh_stale(self: Arc<Self>) {
         let Some(mut queue) = self.refresh_rx.lock().unwrap().take() else { return };
+        // a few at a time: a burst of stale hits does not become a burst at the origins
+        let running = Arc::new(Semaphore::new(REFRESHING_AT_ONCE));
         while let Some(job) = queue.recv().await {
+            // with all of them busy (slow origins), the job is let go rather than the queue
+            // held up: the copy stays marked stale and the next hit asks again, so serving
+            // it stale goes on, for this zone and every other
+            let Ok(permit) = running.clone().try_acquire_owned() else {
+                self.refreshing.lock().unwrap().remove(&job.key);
+                continue;
+            };
             let edge = self.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let snap = edge.store.snapshot();
                 if let Some(zone) = snap.zones.values().find(|z| z.zone.id == job.zone_id) {
                     let out = Outgoing { info: job.info, headers: job.headers, body: ReqBody::Buffered(Bytes::new()), on_upgrade: None, grpc: false, refresh: true, leg: job.leg };

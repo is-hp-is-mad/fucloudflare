@@ -466,13 +466,18 @@ pub(crate) fn account_path(mut req: Request) -> Result<Request, ApiError> {
     // extensions, and the inner router adds its parameters to them instead
     // of starting afresh: a handler taking one (`/rules/lists/{list_id}`)
     // would be handed three. Nothing else here needs them: the client is
-    // read from headers, the server adds no ConnectInfo, and no API route
-    // upgrades the connection (hyper's upgrade handle goes with the rest).
-    // (all but the mark of a tool call, which an agent's grant needs: crate::mcp::McpCall)
+    // read from headers and the connection, and no API route upgrades the
+    // connection (hyper's upgrade handle goes with the rest).
+    // (all but the mark of a tool call, which an agent's grant needs: crate::mcp::McpCall,
+    // and who connected, which says whether the headers name the client)
     let tool_call = req.extensions().get::<crate::mcp::McpCall>().copied();
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<Peer>>().copied();
     *req.extensions_mut() = axum::http::Extensions::new();
     if let Some(mark) = tool_call {
         req.extensions_mut().insert(mark);
+    }
+    if let Some(peer) = peer {
+        req.extensions_mut().insert(peer);
     }
     Ok(req)
 }
@@ -701,17 +706,58 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// The two ends of a connection to the API: the server (crate::main) is
+/// made with it, so that a request knows who connected.
+#[derive(Debug, Clone, Copy)]
+pub struct Peer {
+    pub remote: std::net::SocketAddr,
+    pub local: std::net::SocketAddr,
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        let remote = *stream.remote_addr();
+        Peer { remote, local: stream.io().local_addr().unwrap_or(remote) }
+    }
+}
+
+impl Peer {
+    /// Is it this host (the edge, which names the visitor in
+    /// `X-Forwarded-For`), rather than somebody who reached an API that
+    /// listens on another address directly and could name anybody?
+    fn this_host(&self) -> bool {
+        let ip = |a: std::net::SocketAddr| match a.ip() {
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+            v4 => v4,
+        };
+        ip(self.remote).is_loopback() || ip(self.remote) == ip(self.local)
+    }
+}
+
 /// Where a request comes from. The API listens on loopback; what reaches it
-/// from outside came through the edge, which names the visitor.
-fn client(headers: &header::HeaderMap) -> Client {
+/// from outside came through the edge, which names the visitor. Where it
+/// listens on another address too, `X-Forwarded-For` is taken only from
+/// this host: anybody else is who connected. (A request with no connection
+/// behind it, an MCP tool call, goes by the header, which the MCP endpoint
+/// sets to the address its own caller was taken to have: crate::mcp.)
+fn client(headers: &header::HeaderMap, peer: Option<Peer>) -> Client {
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-    let forwarded = text("x-forwarded-for");
-    let ip = forwarded.rsplit(',').next().map(str::trim).filter(|ip| !ip.is_empty()).unwrap_or("local").to_string();
+    let ip = match peer.filter(|p| !p.this_host()) {
+        Some(p) => p.remote.ip().to_canonical().to_string(),
+        None => {
+            let forwarded = text("x-forwarded-for");
+            forwarded.rsplit(',').next().map(str::trim).filter(|ip| !ip.is_empty()).unwrap_or("local").to_string()
+        }
+    };
     Client { ip, agent: text("user-agent") }
 }
 
+fn client_of_request(req: &Request) -> Client {
+    client(req.headers(), req.extensions().get::<axum::extract::ConnectInfo<Peer>>().map(|c| c.0))
+}
+
 async fn client_of(mut req: Request, next: Next) -> Response {
-    let from = client(req.headers());
+    let from = client_of_request(&req);
     if req.method() == axum::http::Method::POST {
         static AUTH_RATE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (std::time::Instant, u32)>>> =
             std::sync::LazyLock::new(Default::default);
@@ -761,6 +807,8 @@ pub(crate) fn permitted(role: Role, method: &axum::http::Method, path: &str) -> 
         || under("/audit")
         || under("/replication")
         || under("/backup")
+        // every tenant's recent mail: who sent what to whom
+        || under("/email/status")
         || path.starts_with("/releases/")
         || (!reads && (under("/releases") || under("/fleet") || under("/nodes") || under("/alerts") || path.contains("/spectrum/apps")))
         // a log job sends visitor addresses off this fleet
@@ -863,7 +911,7 @@ async fn durable(State(st): St, req: Request, next: Next) -> Response {
 }
 
 async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
-    let from = client(req.headers());
+    let from = client_of_request(&req);
     // (in a block: nothing borrowed from the request may live across the await below)
     let (who, session_token) = {
         let headers = req.headers();
@@ -965,12 +1013,18 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
             }
         }
         let new_route = parts.method == axum::http::Method::POST && path.ends_with("/workers/routes");
+        let mut quota = None;
         if let (true, Some(me)) = (new_route, who.user_id.as_deref()) {
             if let Err(e) = st.store.with_data(|d| crate::workers::quota::check_routes(d, me, 1)) {
                 return ApiError::from(e).into_response();
             }
+            quota = Some(RouteQuota(me.to_string()));
         }
         req = Request::from_parts(parts, axum::body::Body::from(bytes));
+        // checked again in the write itself (create_item), so that routes made at the same time cannot all pass
+        if let Some(quota) = quota {
+            req.extensions_mut().insert(quota);
+        }
     }
     req.extensions_mut().insert(who);
     req.extensions_mut().insert(from);
@@ -2121,24 +2175,6 @@ impl RecordBody {
     }
 }
 
-impl RecordBody {
-    /// A PUT: the whole record as given, as Cloudflare takes it, except the
-    /// origin options, which Cloudflare's API has no field for. A client
-    /// written for Cloudflare (a DDNS client: GET the record, set its
-    /// content, PUT it back) never sends them and would otherwise wipe them,
-    /// and with them the tunnel a fallback record turns to and the origin's
-    /// port. They stay while the record is still of its type and proxied;
-    /// `"origin": {}` removes them.
-    fn into_put_input(self, existing: &Record) -> Result<RecordInput, ApiError> {
-        let sent_origin = self.origin.is_some();
-        let mut input = self.into_input(None)?;
-        if !sent_origin && input.proxied && input.rtype.eq_ignore_ascii_case(&existing.rtype) {
-            input.origin = existing.origin.clone();
-        }
-        Ok(input)
-    }
-}
-
 type RecordTest = Box<dyn Fn(&Record) -> bool>;
 
 /// Cloudflare's record filters: `type`, `proxied`, `search`, and for name,
@@ -2230,14 +2266,21 @@ struct BatchBody {
 }
 
 /// `POST /dns_records/batch`: deletes, then patches, puts and posts, in
-/// that order. Everything is checked first; should a change still fail
-/// half way, the ones before it stay done (the error says where it stopped).
+/// that order, as one change: should one of them fail, none is made (the
+/// error says which), as Cloudflare's batch does.
 async fn batch_records(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    use crate::store::RecordChange;
     let b: BatchBody = body(&bytes)?;
     if b.deletes.len() + b.patches.len() + b.puts.len() + b.posts.len() > 1000 {
         return Err(bad("at most 1000 changes in one batch"));
     }
     let id_of = |v: &Value, at: &str| v["id"].as_str().map(str::to_string).ok_or_else(|| bad(format!("{at}: 'id' is required")));
+    // everything is read and checked first, against the zone as it is now
+    st.store.get_zone(&zone_id)?;
+    let exists = |id: &str| st.store.with_data(|d| d.records.iter().any(|r| r.zone_id == zone_id && r.id == id));
+    let missing = |what: String| bad(format!("{what}: {}", ApiError::from(StoreError::RecordNotFound).2));
+    let mut changes = Vec::with_capacity(b.deletes.len() + b.patches.len() + b.puts.len() + b.posts.len());
+    let mut places = Vec::with_capacity(changes.capacity());
     let mut parsed_patches = Vec::new();
     for (i, v) in b.patches.iter().enumerate() {
         let id = id_of(v, &format!("patches[{i}]"))?;
@@ -2248,47 +2291,75 @@ async fn batch_records(State(st): St, Path(zone_id): Path<String>, bytes: Bytes)
     for (i, v) in b.puts.iter().enumerate() {
         let id = id_of(v, &format!("puts[{i}]"))?;
         let rb: RecordBody = serde_json::from_value(v.clone()).map_err(|e| bad(format!("puts[{i}]: {e}")))?;
-        let (_, existing) = st.store.get_record(&zone_id, &id).map_err(|e| bad(format!("puts: {id}: {}", ApiError::from(e).2)))?;
-        parsed_puts.push((id, rb.into_put_input(&existing).map_err(|e| bad(format!("puts[{i}]: {}", e.2)))?));
+        if !exists(&id) {
+            return Err(missing(format!("puts: {id}")));
+        }
+        // what a PUT needs is all there (its origin options come from the record as it is then)
+        let sent_origin = rb.origin.is_some();
+        let input = rb.into_input(None).map_err(|e| bad(format!("puts[{i}]: {}", e.2)))?;
+        parsed_puts.push((id, input, sent_origin));
     }
     let mut parsed_posts = Vec::new();
     for (i, v) in b.posts.iter().enumerate() {
         let rb: RecordBody = serde_json::from_value(v.clone()).map_err(|e| bad(format!("posts[{i}]: {e}")))?;
         parsed_posts.push(rb.into_input(None).map_err(|e| bad(format!("posts[{i}]: {}", e.2)))?);
     }
-    let mut deletes = Vec::new();
     for (i, v) in b.deletes.iter().enumerate() {
         let id = id_of(v, &format!("deletes[{i}]"))?;
-        deletes.push(st.store.get_record(&zone_id, &id).map_err(|e| bad(format!("deletes[{i}]: {}", ApiError::from(e).2)))?);
+        if !exists(&id) {
+            return Err(missing(format!("deletes[{i}]")));
+        }
+        changes.push(RecordChange::Delete(id));
+        places.push(("deletes", i));
     }
-    let changed = parsed_patches.iter().map(|(id, _)| ("patches", id)).chain(parsed_puts.iter().map(|(id, _)| ("puts", id)));
-    for (what, id) in changed {
-        st.store.get_record(&zone_id, id).map_err(|e| bad(format!("{what}: {id}: {}", ApiError::from(e).2)))?;
-    }
-    let stopped = |what: &str, i: usize, e: StoreError| {
-        let e = ApiError::from(e);
-        ApiError(e.0, e.1, format!("{what}[{i}]: {} (the changes before it were made)", e.2))
-    };
-    let mut out = json!({ "deletes": [], "patches": [], "puts": [], "posts": [] });
-    for (i, (zone, rec)) in deletes.into_iter().enumerate() {
-        st.store.delete_record_async(&zone_id, &rec.id).await.map_err(|e| stopped("deletes", i, e))?;
-        out["deletes"].as_array_mut().unwrap().push(record_json(&zone, &rec));
+    for (id, _) in &parsed_patches {
+        if !exists(id) {
+            return Err(missing(format!("patches: {id}")));
+        }
     }
     for (i, (id, rb)) in parsed_patches.into_iter().enumerate() {
-        let (_, existing) = st.store.get_record(&zone_id, &id).map_err(|e| stopped("patches", i, e))?;
-        let input = rb.into_input(Some(&existing)).map_err(|e| ApiError(e.0, e.1, format!("patches[{i}]: {}", e.2)))?;
-        let (zone, rec) = st.store.update_record_async(&zone_id, &id, input).await.map_err(|e| stopped("patches", i, e))?;
-        out["patches"].as_array_mut().unwrap().push(record_json(&zone, &rec));
+        // a patch fills in what it leaves out from the record as it is at its turn
+        changes.push(RecordChange::Update(
+            id,
+            Box::new(move |existing: &Record| rb.into_input(Some(existing)).map_err(|e| StoreError::Invalid(format!("patches[{i}]: {}", e.2)))),
+        ));
+        places.push(("patches", i));
     }
-    for (i, (id, input)) in parsed_puts.into_iter().enumerate() {
-        let (zone, rec) = st.store.update_record_async(&zone_id, &id, input).await.map_err(|e| stopped("puts", i, e))?;
-        out["puts"].as_array_mut().unwrap().push(record_json(&zone, &rec));
+    for (i, (id, input, sent_origin)) in parsed_puts.into_iter().enumerate() {
+        changes.push(RecordChange::Update(id, Box::new(move |existing: &Record| Ok(put_origin(input, sent_origin, existing)))));
+        places.push(("puts", i));
     }
     for (i, input) in parsed_posts.into_iter().enumerate() {
-        let (zone, rec) = st.store.create_record_async(&zone_id, input).await.map_err(|e| stopped("posts", i, e))?;
-        out["posts"].as_array_mut().unwrap().push(record_json(&zone, &rec));
+        changes.push(RecordChange::Create(input));
+        places.push(("posts", i));
+    }
+    let done = st.store.batch_records_async(&zone_id, changes).await.map_err(|(at, e)| {
+        let e = ApiError::from(e);
+        match at.and_then(|at| places.get(at)) {
+            // (a patch's own error already says where it is)
+            Some((what, i)) if !e.2.starts_with(&format!("{what}[{i}]")) => ApiError(e.0, e.1, format!("{what}[{i}]: {} (no change was made)", e.2)),
+            _ => ApiError(e.0, e.1, format!("{} (no change was made)", e.2)),
+        }
+    })?;
+    let mut out = json!({ "deletes": [], "patches": [], "puts": [], "posts": [] });
+    for ((what, _), (zone, rec)) in places.iter().zip(&done) {
+        out[*what].as_array_mut().unwrap().push(record_json(zone, rec));
     }
     ok(out)
+}
+
+/// A PUT: the whole record as given, as Cloudflare takes it, except the
+/// origin options, which Cloudflare's API has no field for. A client
+/// written for Cloudflare (a DDNS client: GET the record, set its
+/// content, PUT it back) never sends them and would otherwise wipe them,
+/// and with them the tunnel a fallback record turns to and the origin's
+/// port. They stay while the record is still of its type and proxied;
+/// `"origin": {}` removes them.
+fn put_origin(mut input: RecordInput, sent_origin: bool, existing: &Record) -> RecordInput {
+    if !sent_origin && input.proxied && input.rtype.eq_ignore_ascii_case(&existing.rtype) {
+        input.origin = existing.origin.clone();
+    }
+    input
 }
 
 /// A name as it goes in a zone file.
@@ -2552,13 +2623,11 @@ async fn import_records(State(st): St, Path(zone_id): Path<String>, Query(q): Pa
     let proxied = fields.get("proxied").or(q.get("proxied")).is_some_and(|p| p == "true");
     let (records, mut skipped) = parse_zone_file(&file, &zone.name, proxied);
     let total = records.len() + skipped.len();
-    let mut added = 0;
-    for r in records {
-        let line = format!("{} {} {}", r.name, r.rtype, r.content);
-        match st.store.create_record_async(&zone_id, r).await {
-            Ok(_) => added += 1,
-            Err(e) => skipped.push(format!("{line}: {}", ApiError::from(e).2)),
-        }
+    let lines: Vec<String> = records.iter().map(|r| format!("{} {} {}", r.name, r.rtype, r.content)).collect();
+    // all of them in one write; each one refused says why
+    let (added, refused) = st.store.create_records_async(&zone_id, records).await?;
+    for (i, e) in refused {
+        skipped.push(format!("{}: {}", lines[i], ApiError::from(e).2));
     }
     let mut v = ok(json!({ "recs_added": added, "total_records_parsed": total }))?;
     v.0["messages"] = skipped.iter().map(|m| json!({ "code": 0, "message": m })).collect();
@@ -2576,17 +2645,22 @@ async fn get_record(State(st): St, Path((zone_id, record_id)): Path<(String, Str
     ok(record_json(&zone, &rec))
 }
 
+// A PUT or PATCH takes what it leaves out from the record as it is at the
+// moment of the write, not as it was when the request came in: two changes
+// of different fields at once both stay.
 async fn put_record(State(st): St, Path((zone_id, record_id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
-    let (_, existing) = st.store.get_record(&zone_id, &record_id)?;
-    let input = body::<RecordBody>(&bytes)?.into_put_input(&existing)?;
-    let (zone, rec) = st.store.update_record_async(&zone_id, &record_id, input).await?;
+    st.store.get_record(&zone_id, &record_id)?;
+    let rb = body::<RecordBody>(&bytes)?;
+    let sent_origin = rb.origin.is_some();
+    let input = rb.into_input(None)?;
+    let (zone, rec) = st.store.update_record_with_async(&zone_id, &record_id, move |existing| Ok(put_origin(input, sent_origin, existing))).await?;
     ok(record_json(&zone, &rec))
 }
 
 async fn patch_record(State(st): St, Path((zone_id, record_id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
-    let (_, existing) = st.store.get_record(&zone_id, &record_id)?;
-    let input = body::<RecordBody>(&bytes)?.into_input(Some(&existing))?;
-    let (zone, rec) = st.store.update_record_async(&zone_id, &record_id, input).await?;
+    st.store.get_record(&zone_id, &record_id)?;
+    let rb = body::<RecordBody>(&bytes)?;
+    let (zone, rec) = st.store.update_record_with_async(&zone_id, &record_id, move |existing| rb.into_input(Some(existing)).map_err(|e| StoreError::Invalid(e.2))).await?;
     ok(record_json(&zone, &rec))
 }
 
@@ -2631,8 +2705,20 @@ async fn list_items<T: Item>(State(st): St, Path(zone_id): Path<String>, Query(q
     paginated(items.iter().map(Item::public).collect(), &q, 100)
 }
 
-async fn create_item<T: Item>(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
-    ok(st.store.save_item_async::<T>(&zone_id, None, body(&bytes)?, true).await?.public())
+/// A new Worker route of a user's, which counts against their quota: set
+/// by the `auth` middleware, and checked again where the route is written.
+#[derive(Clone)]
+struct RouteQuota(String);
+
+async fn create_item<T: Item>(State(st): St, quota: Option<axum::Extension<RouteQuota>>, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
+    let item = match quota {
+        Some(axum::Extension(RouteQuota(owner))) => {
+            st.store.create_item_checked_async::<T, _>(&zone_id, b, move |d| crate::workers::quota::check_routes(d, &owner, 1)).await?
+        }
+        None => st.store.save_item_async::<T>(&zone_id, None, b, true).await?,
+    };
+    ok(item.public())
 }
 
 async fn get_item<T: Item>(State(st): St, Path((zone_id, id)): Path<(String, String)>) -> ApiResult {
@@ -3471,10 +3557,30 @@ struct PackBody {
 
 /// Order a certificate: it is requested from the CA right away and renewed
 /// from then on. Without `hosts`, for the zone's apex and wildcard.
-async fn create_pack(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+/// Certificate packs one zone may have, unless an administrator orders
+/// them: each is a certificate the fleet asks a CA for and keeps renewing.
+const PACKS_PER_ZONE: usize = 50;
+
+/// A failed certificate is asked for again at most this often on request
+/// (`PATCH`), whatever its pause after failures: CAs limit failed
+/// validations per name and hour.
+const PACK_RETRY_SECS: i64 = 600;
+
+async fn create_pack(State(st): St, axum::Extension(who): Who, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
     let b: PackBody = if bytes.is_empty() { PackBody::default() } else { body(&bytes)? };
     let order = json!({ "hosts": b.hosts, "validation_method": b.validation_method });
-    ok(pack_json(&st, &st.store.save_item_async::<CertificatePack>(&zone_id, None, order, true).await?))
+    let capped = who.role != Role::Admin;
+    let z = zone_id.clone();
+    let pack = st
+        .store
+        .create_item_checked_async::<CertificatePack, _>(&zone_id, order, move |d| {
+            if capped && d.certificate_packs.iter().filter(|p| p.meta.zone_id == z).count() >= PACKS_PER_ZONE {
+                return Err(StoreError::Invalid(format!("a zone has at most {PACKS_PER_ZONE} certificate packs: delete some first")));
+            }
+            Ok(())
+        })
+        .await?;
+    ok(pack_json(&st, &pack))
 }
 
 async fn get_pack(State(st): St, Path((zone_id, id)): Path<(String, String)>) -> ApiResult {
@@ -3482,18 +3588,39 @@ async fn get_pack(State(st): St, Path((zone_id, id)): Path<(String, String)>) ->
 }
 
 /// Try again now instead of waiting out the pause after a failure.
+/// The failures in a row are kept, so the pause after the next failure
+/// is as long as it would have been; and a certificate tried less than
+/// [`PACK_RETRY_SECS`] ago is not tried again yet.
 async fn retry_pack(State(st): St, Path((zone_id, id)): Path<(String, String)>) -> ApiResult {
-    st.store.item::<CertificatePack>(&zone_id, &id)?;
+    let pack = st.store.item::<CertificatePack>(&zone_id, &id)?;
+    if pack.next_attempt.is_none() {
+        // already due: nothing to bring forward
+        return ok(pack_json(&st, &pack));
+    }
+    if let Some(wait) = pack_last_attempt(&pack).map(|at| at + PACK_RETRY_SECS - crate::acme::unix_now()).filter(|wait| *wait > 0) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            971,
+            format!("this certificate was tried less than {} minutes ago: try again in {} min", PACK_RETRY_SECS / 60, (wait + 59) / 60),
+        ));
+    }
     let pack = st
         .store
         .update_pack_async(&id, |p| {
-            (p.next_attempt, p.attempts) = (None, 0);
+            p.next_attempt = None;
             if p.certificate.is_empty() {
                 (p.status, p.error) = ("pending".into(), String::new());
             }
         })
         .await?;
     ok(pack_json(&st, &pack))
+}
+
+/// When a pack was last tried, from when its next attempt is due: an hour
+/// after a success, the pause of [`crate::acme::backoff`] after a failure.
+fn pack_last_attempt(p: &CertificatePack) -> Option<i64> {
+    let next = chrono::DateTime::parse_from_rfc3339(p.next_attempt.as_deref()?).ok()?.timestamp();
+    Some(next - if p.attempts == 0 { 3600 } else { crate::acme::backoff(p.attempts) })
 }
 
 // ------------------------------------------------------------ settings ----
@@ -5509,6 +5636,10 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
     }
     record_peer_query(&st, &q);
     let is_accel_caller = bound.is_some() || caller_is_accelerate(&headers, q.get("role").map(|s| s.as_str()));
+    // a full node that pulls from this one (pushes to it may then carry this node's own writes only)
+    if let Some(node) = q.get("node").filter(|n| !is_accel_caller && !n.is_empty()) {
+        st.fleet.pulled(node);
+    }
     let (release, commands) = match q.get("node").filter(|n| !n.is_empty()) {
         Some(node) if !st.role.is_accelerate() => {
             // the coordinator's account of rolling updates, for a full node that asks (and lacks it)
@@ -5566,13 +5697,23 @@ async fn replication_sync(State(st): St, axum::Extension(who): Who, headers: axu
                 if p.current_rev() > since || ep.as_deref() != Some(p.epoch().as_str()) {
                     // the reports, less those the caller says it holds (crate::reports)
                     let reports = (p.domain() == "reports").then(|| (st.reports.clone(), held.clone(), q.get("node").cloned()));
-                    let mut delta = tokio::task::spawn_blocking(move || match reports {
+                    let domain = p.domain();
+                    let exported = tokio::task::spawn_blocking(move || match reports {
                         Some((r, Some(held), to)) => r.export_for(since, ep.as_deref(), to.as_deref(), Some(&held)),
                         _ => p.export_since(since, ep.as_deref()),
                     })
-                        .await
-                        .map_err(|e| bad(e.to_string()))?
-                        .map_err(bad)?;
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                    // a domain that cannot be read now is left out (the caller asks for it
+                    // again next time) rather than the whole pull refused
+                    let mut delta = match exported {
+                        Ok(delta) => delta,
+                        Err(e) => {
+                            tracing::warn!("sync: {domain} could not be exported: {e}");
+                            continue;
+                        }
+                    };
                     match delta.domain.as_str() {
                         "kv" => crate::withheld::storage_delta(&mut delta, &withheld_kv),
                         "d1" => crate::withheld::storage_delta(&mut delta, &withheld_d1),
@@ -5791,14 +5932,21 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
         })
         .await?;
     }
+    // each domain is merged even when another is not: the push is refused after all
+    // (the sender sends it again), but what could be taken is here at once
+    let mut failed: Option<String> = None;
     for d in req.domains {
         if let Some(p) = st.synced().into_iter().find(|p| p.domain() == d.domain) {
             let clk = clock.clone();
-            adopted |= tokio::task::spawn_blocking(move || p.merge_delta(&d, &clk))
-                .await
-                .map_err(|e| bad(e.to_string()))?
-                .map_err(bad)?;
+            let domain = p.domain();
+            match tokio::task::spawn_blocking(move || p.merge_delta(&d, &clk)).await.map_err(|e| e.to_string()).and_then(|r| r) {
+                Ok(changed) => adopted |= changed,
+                Err(e) => failed = failed.or(Some(format!("{domain}: {e}"))),
+            }
         }
+    }
+    if let Some(e) = failed {
+        return Err(bad(e));
     }
 
     ok(json!({
@@ -6024,10 +6172,15 @@ async fn get_page_shield(State(st): St, Path(zone_id): Path<String>) -> ApiResul
 
 /// Change them: the fields given (Cloudflare's PUT takes the same body).
 async fn patch_page_shield(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
-    let current = st.store.get_zone(&zone_id)?.settings.page_shield;
-    let next = crate::edge::pageshield::patch(&current, &body::<Value>(&bytes)?)?;
-    let value = serde_json::to_value(&next).map_err(|e| bad(e.to_string()))?;
-    let zone = st.store.update_setting_async(&zone_id, "page_shield", value).await?;
+    let b = body::<Value>(&bytes)?;
+    // merged with the setting as it is at the moment of the write
+    let zone = st
+        .store
+        .update_settings_with_async(&zone_id, move |s| {
+            let next = crate::edge::pageshield::patch(&s.page_shield, &b)?;
+            Ok(vec![("page_shield".into(), serde_json::to_value(&next).map_err(|e| StoreError::Invalid(e.to_string()))?)])
+        })
+        .await?;
     ok(crate::edge::pageshield::view(&zone.settings.page_shield))
 }
 
@@ -6086,9 +6239,11 @@ async fn get_managed_headers(State(st): St, Path(zone_id): Path<String>) -> ApiR
 
 /// Turn the ones named on or off (Cloudflare's body); the others keep their state.
 async fn patch_managed_headers(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
-    let current = st.store.get_zone(&zone_id)?.settings.managed_headers;
-    let next = crate::edge::managedheaders::patch(&current, &body::<Value>(&bytes)?)?;
-    let zone = st.store.update_setting_async(&zone_id, "managed_headers", json!(next)).await?;
+    let b = body::<Value>(&bytes)?;
+    let zone = st
+        .store
+        .update_settings_with_async(&zone_id, move |s| Ok(vec![("managed_headers".into(), json!(crate::edge::managedheaders::patch(&s.managed_headers, &b)?))]))
+        .await?;
     ok(crate::edge::managedheaders::view(&zone.settings.managed_headers))
 }
 
@@ -6105,12 +6260,9 @@ async fn get_bot_management(State(st): St, Path(zone_id): Path<String>) -> ApiRe
 
 /// Change the fields given (`PUT` and `PATCH` alike), all in one write or none.
 async fn set_bot_management(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
-    let current = st.store.get_zone(&zone_id)?.settings;
-    let changes = crate::edge::aibots::patch(&body::<Value>(&bytes)?, &current)?;
-    let zone = match changes.is_empty() {
-        true => st.store.get_zone(&zone_id)?,
-        false => st.store.update_settings_async(&zone_id, changes).await?,
-    };
+    let b = body::<Value>(&bytes)?;
+    // worked out from the settings as they are at the moment of the write; nothing to change, no write
+    let zone = st.store.update_settings_with_async(&zone_id, move |s| crate::edge::aibots::patch(&b, s)).await?;
     ok(crate::edge::aibots::view(&zone.settings))
 }
 
@@ -6225,8 +6377,37 @@ async fn test_alert_channel(State(st): St, Path(id): Path<String>) -> ApiResult 
 }
 
 /// What fires now, on the node that checks (the panel's); elsewhere `evaluating` is false.
-async fn active_alerts() -> ApiResult {
-    ok(crate::alerts::active())
+/// The alerts that fire: all of them for administrators; for everybody
+/// else those of their own zones and their zones' certificates (the
+/// fleet's nodes are the administrators').
+async fn active_alerts(State(st): St, axum::Extension(who): Who) -> ApiResult {
+    let mut board = crate::alerts::active();
+    if who.role != Role::Admin {
+        let reach = crate::tenancy::Reach::of(&who);
+        let (zones, packs): (std::collections::HashSet<String>, std::collections::HashSet<String>) = st.store.with_data(|d| {
+            let mine: Vec<&Zone> = d.zones.iter().filter(|z| reach.sees(z.owner.as_deref())).collect();
+            let packs = d.certificate_packs.iter().filter(|p| mine.iter().any(|z| z.id == p.meta.zone_id)).map(|p| p.meta.id.clone()).collect();
+            (mine.iter().map(|z| z.name.clone()).collect(), packs)
+        });
+        keep_alerts_of(&mut board, &zones, &packs);
+    }
+    ok(board)
+}
+
+/// Keep, of the alerts board (crate::alerts::active), those about the
+/// zones named and the certificate packs given.
+fn keep_alerts_of(board: &mut Value, zones: &std::collections::HashSet<String>, packs: &std::collections::HashSet<String>) {
+    if let Some(alerts) = board.get_mut("alerts").and_then(Value::as_array_mut) {
+        alerts.retain(|a| {
+            let event = a["event"].as_str().unwrap_or_default();
+            let id = a["key"].as_str().and_then(|k| k.split_once(':')).map_or("", |(_, id)| id);
+            match event {
+                "under_attack" | "origin_errors" | "new_script" | "vuln_patch_kev" => zones.contains(id),
+                "certificate_failing" => packs.contains(id),
+                _ => false,
+            }
+        });
+    }
 }
 
 // ------------------------------------------------ challenge widgets ----
@@ -6411,11 +6592,20 @@ async fn tunnel_connections(State(st): St, axum::Extension(who): Who, Path(id): 
 
 // ------------------------------------------------ local proxy rules ----
 
-async fn list_proxy_rules(State(st): St) -> ApiResult {
+// The local proxy rules are the administrators' (only they change them):
+// their upstreams and the headers they set, secrets among them, are
+// nobody else's to read. Others see none, so the panel's page stays usable.
+async fn list_proxy_rules(State(st): St, axum::Extension(who): Who) -> ApiResult {
+    if who.role != Role::Admin {
+        return ok(json!([]));
+    }
     ok(serde_json::to_value(st.store.list_proxy_rules()).unwrap_or_default())
 }
 
-async fn get_proxy_rule(State(st): St, Path(id): Path<String>) -> ApiResult {
+async fn get_proxy_rule(State(st): St, axum::Extension(who): Who, Path(id): Path<String>) -> ApiResult {
+    if who.role != Role::Admin {
+        return Err(StoreError::NotFound.into());
+    }
     let rule = st.store.get_proxy_rule(&id).ok_or(StoreError::NotFound)?;
     ok(serde_json::to_value(rule).unwrap_or_default())
 }
@@ -13385,5 +13575,264 @@ pub(crate) mod tests {
         let (sc, _, _) = call_raw(&mut app, "GET", base, vec![("authorization", "Bearer fucf_forged_token")], vec![]).await;
         assert_eq!(sc, StatusCode::UNAUTHORIZED);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Request with a bearer, answered as JSON.
+    async fn ask_as(app: &mut Router, bearer: &str, method: &str, path: &str, body: &[u8]) -> (StatusCode, Value) {
+        let h = vec![("authorization", bearer), ("content-type", "application/json")];
+        let (sc, _, b) = call_raw(app, method, &format!("/client/v4{path}"), h, body.to_vec()).await;
+        (sc, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn the_fleets_mail_its_proxy_rules_and_others_alerts_are_not_for_users() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-admins-reads-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let alice = signed_in_editor(&st, &mut app, "alice").await;
+        let admin = "Bearer test-token";
+        let rule = json!({ "name": "app", "hosts": ["app.example.com"], "upstreams": [{ "url": "http://127.0.0.1:9000" }], "set_request_headers": { "authorization": "Bearer secret" } });
+        let (sc, v) = ask_as(&mut app, admin, "POST", "/proxy/rules", rule.to_string().as_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let id = v["result"]["id"].as_str().unwrap().to_string();
+        let (_, v) = ask_as(&mut app, admin, "GET", "/proxy/rules", b"").await;
+        assert_eq!(v["result"].as_array().unwrap().len(), 1);
+        let (sc, _) = ask_as(&mut app, admin, "GET", &format!("/proxy/rules/{id}"), b"").await;
+        assert_eq!(sc, StatusCode::OK);
+        let (sc, _) = ask_as(&mut app, admin, "GET", "/email/status", b"").await;
+        assert_eq!(sc, StatusCode::OK);
+        // a user: none of the rules (the panel's page still opens), and no mail of the fleet's
+        let (sc, v) = ask_as(&mut app, &alice, "GET", "/proxy/rules", b"").await;
+        assert_eq!((sc, v["result"].clone()), (StatusCode::OK, json!([])));
+        let (sc, v) = ask_as(&mut app, &alice, "GET", &format!("/proxy/rules/{id}"), b"").await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        assert!(!v.to_string().contains("secret"));
+        let (sc, _) = ask_as(&mut app, &alice, "GET", "/email/status", b"").await;
+        assert_eq!(sc, StatusCode::FORBIDDEN);
+        assert!(!permitted(Role::Viewer, &axum::http::Method::GET, "/email/status"));
+        assert!(!permitted(Role::Editor, &axum::http::Method::GET, "/email/status"));
+        let (sc, v) = ask_as(&mut app, &alice, "GET", "/alerts/active", b"").await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        assert!(v["result"]["alerts"].is_array());
+
+        // the alerts a user sees: their zones' and their zones' certificates', nothing of the nodes
+        let alert = |event: &str, id: &str| json!({ "key": format!("{event}:{id}"), "event": event, "subject": id });
+        let mut board = json!({ "evaluating": true, "alerts": [
+            alert("node_offline", "eu"), alert("sync_lagging", "eu"), alert("traffic_limit", "eu"),
+            alert("under_attack", "mine.example"), alert("under_attack", "theirs.example"),
+            alert("origin_errors", "mine.example"), alert("new_script", "theirs.example"),
+            alert("certificate_failing", "p1"), alert("certificate_failing", "p2"),
+            alert("vuln_patch_kev", "mine.example"), alert("vuln_patch_kev", "theirs.example"),
+        ] });
+        let zones = std::collections::HashSet::from(["mine.example".to_string()]);
+        let packs = std::collections::HashSet::from(["p1".to_string()]);
+        keep_alerts_of(&mut board, &zones, &packs);
+        let keys: Vec<&str> = board["alerts"].as_array().unwrap().iter().map(|a| a["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, ["under_attack:mine.example", "origin_errors:mine.example", "certificate_failing:p1", "vuln_patch_kev:mine.example"]);
+        assert_eq!(board["evaluating"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn certificate_packs_are_capped_per_zone_and_tried_again_on_request_at_most_every_ten_minutes() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-packs-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let alice = signed_in_editor(&st, &mut app, "alice").await;
+        let admin = "Bearer test-token";
+        let zone = st.store.create_zone("example.com").unwrap();
+        give(&st, &zone.id, "alice@example.com").await;
+        let base = format!("/zones/{}/ssl/certificate_packs", zone.id);
+        for _ in 0..PACKS_PER_ZONE - 1 {
+            st.store.save_item::<CertificatePack>(&zone.id, None, json!({}), true).unwrap();
+        }
+        let (sc, v) = ask_as(&mut app, &alice, "POST", &base, b"").await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let (sc, v) = ask_as(&mut app, &alice, "POST", &base, b"").await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["errors"][0]["message"].as_str().unwrap().contains("at most"), "{v}");
+        assert_eq!(st.store.items::<CertificatePack>(&zone.id).unwrap().len(), PACKS_PER_ZONE);
+        let (sc, v) = ask_as(&mut app, admin, "POST", &base, b"").await;
+        assert_eq!(sc, StatusCode::OK, "an administrator is not held to it: {v}");
+
+        // failed three times, the last a minute ago: not yet
+        let pack = st.store.items::<CertificatePack>(&zone.id).unwrap().remove(0);
+        let failed = |ago: i64| {
+            let next = crate::acme::unix_now() - ago + crate::acme::backoff(3);
+            st.store
+                .update_pack(&pack.meta.id, move |p| (p.attempts, p.next_attempt, p.status) = (3, Some(crate::store::rfc3339(next)), "failed".into()))
+                .unwrap();
+        };
+        failed(60);
+        let one = format!("{base}/{}", pack.meta.id);
+        let (sc, v) = ask_as(&mut app, &alice, "PATCH", &one, b"").await;
+        assert_eq!((sc, v["errors"][0]["code"].clone()), (StatusCode::TOO_MANY_REQUESTS, json!(971)), "{v}");
+        assert!(st.store.item::<CertificatePack>(&zone.id, &pack.meta.id).unwrap().next_attempt.is_some(), "unchanged");
+        // eleven minutes ago: now, and the failures in a row are remembered
+        failed(660);
+        let (sc, v) = ask_as(&mut app, &alice, "PATCH", &one, b"").await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let p = st.store.item::<CertificatePack>(&zone.id, &pack.meta.id).unwrap();
+        assert_eq!((p.next_attempt.clone(), p.attempts, p.status.as_str()), (None, 3, "pending"));
+        // already due: asked again, nothing changes
+        let version = st.store.version();
+        let (sc, _) = ask_as(&mut app, &alice, "PATCH", &one, b"").await;
+        assert_eq!((sc, st.store.version()), (StatusCode::OK, version));
+        // a certificate issued five minutes ago is not asked for again either
+        st.store.update_pack(&pack.meta.id, |p| (p.attempts, p.next_attempt) = (0, Some(crate::store::rfc3339(crate::acme::unix_now() + 3300)))).unwrap();
+        let (sc, _) = ask_as(&mut app, &alice, "PATCH", &one, b"").await;
+        assert_eq!(sc, StatusCode::TOO_MANY_REQUESTS);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_dns_batch_is_made_whole_or_not_at_all_and_answers_as_before() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-dns-batch-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let admin = "Bearer test-token";
+        let zone = st.store.create_zone("example.com").unwrap();
+        let rec = |name: &str, content: &str| crate::store::testutil::rec(name, "A", content);
+        let (_, old) = st.store.create_record(&zone.id, rec("old.example.com", "192.0.2.3")).unwrap();
+        let (_, www) = st.store.create_record(&zone.id, rec("www.example.com", "192.0.2.1")).unwrap();
+        let (_, api) = st.store.create_record(&zone.id, rec("api.example.com", "192.0.2.2")).unwrap();
+        let path = format!("/zones/{}/dns_records/batch", zone.id);
+        let count = || st.store.list_records(&zone.id).unwrap().1.len();
+        // the last post cannot be made (a CNAME beside www's A): nothing is
+        let batch = json!({
+            "deletes": [{ "id": old.id }],
+            "patches": [{ "id": www.id, "content": "192.0.2.9" }],
+            "posts": [{ "type": "A", "name": "new.example.com", "content": "192.0.2.4" }, { "type": "CNAME", "name": "www.example.com", "content": "x.example.net" }],
+        });
+        let (sc, v) = ask_as(&mut app, admin, "POST", &path, batch.to_string().as_bytes()).await;
+        assert_ne!(sc, StatusCode::OK);
+        let msg = v["errors"][0]["message"].as_str().unwrap();
+        assert!(msg.starts_with("posts[1]: ") && msg.ends_with("(no change was made)"), "{msg}");
+        assert_eq!(count(), 3);
+        assert_eq!(st.store.get_record(&zone.id, &www.id).unwrap().1.content, "192.0.2.1");
+        // checked first, as before
+        let (sc, v) = ask_as(&mut app, admin, "POST", &path, json!({ "deletes": [{ "id": "nope" }] }).to_string().as_bytes()).await;
+        assert_eq!((sc, v["errors"][0]["message"].clone()), (StatusCode::BAD_REQUEST, json!("deletes[0]: Record does not exist")));
+        let (sc, v) = ask_as(&mut app, admin, "POST", &path, json!({ "patches": [{ "id": "nope", "ttl": 60 }] }).to_string().as_bytes()).await;
+        assert_eq!((sc, v["errors"][0]["message"].clone()), (StatusCode::BAD_REQUEST, json!("patches: nope: Record does not exist")));
+        // all of it, in one change
+        let version = st.store.version();
+        let batch = json!({
+            "deletes": [{ "id": old.id }],
+            "patches": [{ "id": www.id, "content": "192.0.2.9" }],
+            "puts": [{ "id": api.id, "type": "A", "name": "api.example.com", "content": "192.0.2.8", "ttl": 300 }],
+            "posts": [{ "type": "A", "name": "new.example.com", "content": "192.0.2.4" }],
+        });
+        let (sc, v) = ask_as(&mut app, admin, "POST", &path, batch.to_string().as_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let r = &v["result"];
+        assert_eq!((r["deletes"][0]["id"].clone(), r["deletes"][0]["content"].clone()), (json!(old.id), json!("192.0.2.3")));
+        assert_eq!((r["patches"][0]["content"].clone(), r["patches"][0]["name"].clone()), (json!("192.0.2.9"), json!("www.example.com")));
+        assert_eq!((r["puts"][0]["content"].clone(), r["puts"][0]["ttl"].clone()), (json!("192.0.2.8"), json!(300)));
+        assert_eq!((r["posts"][0]["name"].clone(), r["posts"][0]["zone_name"].clone()), (json!("new.example.com"), json!("example.com")));
+        assert_ne!(st.store.version(), version);
+        assert_eq!(count(), 3);
+
+        // an import: what can be made in one change, the rest named
+        let file = "$ORIGIN example.com.\na 300 IN A 192.0.2.20\nwww 300 IN CNAME x.example.net.\nb 300 IN A 192.0.2.21\n";
+        let h = vec![("authorization", admin), ("content-type", "text/plain")];
+        let (sc, _, b) = call_raw(&mut app, "POST", &format!("/client/v4/zones/{}/dns_records/import", zone.id), h, file.as_bytes().to_vec()).await;
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        assert_eq!((v["result"]["recs_added"].clone(), v["result"]["total_records_parsed"].clone()), (json!(2), json!(3)));
+        assert!(v["messages"][0]["message"].as_str().unwrap().starts_with("www.example.com CNAME x.example.net: "), "{v}");
+        assert_eq!(count(), 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn patches_of_different_fields_at_the_same_time_both_stay() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-dns-patch-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let app = router(st.clone());
+        let zone = st.store.create_zone("example.com").unwrap();
+        for round in 0..5u32 {
+            let (_, r) = st.store.create_record(&zone.id, crate::store::testutil::rec(&format!("r{round}.example.com"), "A", "192.0.2.1")).unwrap();
+            let path = format!("/client/v4/zones/{}/dns_records/{}", zone.id, r.id);
+            let (mut a, mut b) = (app.clone(), app.clone());
+            let ((sa, _), (sb, _)) = tokio::join!(
+                call(&mut a, "PATCH", &path, br#"{"ttl": 600}"#.to_vec()),
+                call(&mut b, "PATCH", &path, br#"{"comment": "kept"}"#.to_vec()),
+            );
+            assert_eq!((sa, sb), (StatusCode::OK, StatusCode::OK));
+            let (_, now) = st.store.get_record(&zone.id, &r.id).unwrap();
+            assert_eq!((now.ttl, now.comment.as_deref()), (600, Some("kept")));
+        }
+        // a PUT keeps the origin options it does not name, from the record as it is then
+        let (_, r) = st.store.create_record(&zone.id, crate::store::testutil::rec("p.example.com", "A", "192.0.2.1")).unwrap();
+        let path = format!("/client/v4/zones/{}/dns_records/{}", zone.id, r.id);
+        let mut a = app.clone();
+        let (sc, _) = call(&mut a, "PUT", &path, br#"{"type": "A", "name": "p.example.com", "content": "192.0.2.5"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(st.store.get_record(&zone.id, &r.id).unwrap().1.content, "192.0.2.5");
+        let (sc, _) = call(&mut a, "PATCH", &format!("/client/v4/zones/{}/dns_records/nope", zone.id), br#"{"ttl": 60}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        // settings likewise
+        let path = format!("/client/v4/zones/{}/page_shield", zone.id);
+        let (mut a, mut b) = (app.clone(), app.clone());
+        let ((sa, ba), (sb, bb)) = tokio::join!(
+            call(&mut a, "PATCH", &path, br#"{"enabled": true}"#.to_vec()),
+            call(&mut b, "PATCH", &path, br#"{"alerts": true}"#.to_vec()),
+        );
+        assert_eq!((sa, sb), (StatusCode::OK, StatusCode::OK), "{} {}", String::from_utf8_lossy(&ba), String::from_utf8_lossy(&bb));
+        let (_, b) = call(&mut a, "GET", &path, vec![]).await;
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!((v["result"]["enabled"].clone(), v["result"]["alerts"].clone()), (json!(true), json!(true)), "{v}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn routes_made_at_the_same_time_stay_within_the_quota() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-route-quota-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let mut app = router(st.clone());
+        let alice = signed_in_editor(&st, &mut app, "alice").await;
+        let (sc, v) = ask_as(&mut app, "Bearer test-token", "PATCH", "/workers/limits", br#"{"routes": 2}"#).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let (sc, v) = ask_as(&mut app, &alice, "PUT", "/workers/scripts/w", b"export default { fetch() { return new Response('hi'); } }").await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let (sc, v) = ask_as(&mut app, &alice, "POST", "/zones", br#"{"name":"alice.example.com"}"#).await;
+        assert_eq!(sc, StatusCode::OK, "{v}");
+        let zone = v["result"]["id"].as_str().unwrap().to_string();
+        let mut tasks = Vec::new();
+        for i in 0..6 {
+            let (mut app, alice, zone) = (app.clone(), alice.clone(), zone.clone());
+            tasks.push(tokio::spawn(async move {
+                let body = json!({ "pattern": format!("alice.example.com/{i}/*"), "script": "w" }).to_string();
+                ask_as(&mut app, &alice, "POST", &format!("/zones/{zone}/workers/routes"), body.as_bytes()).await
+            }));
+        }
+        let mut made = 0;
+        for t in tasks {
+            let (sc, v) = t.await.unwrap();
+            match sc {
+                StatusCode::OK => made += 1,
+                _ => assert_eq!(v["errors"][0]["code"], json!(10050), "{v}"),
+            }
+        }
+        assert_eq!(made, 2);
+        assert_eq!(st.store.items::<crate::items::WorkerRoute>(&zone).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn x_forwarded_for_names_the_client_only_when_this_host_connected() {
+        let mut h = header::HeaderMap::new();
+        h.insert("x-forwarded-for", HeaderValue::from_static("10.0.0.1, 198.51.100.7"));
+        let peer = |remote: &str, local: &str| Some(Peer { remote: remote.parse().unwrap(), local: local.parse().unwrap() });
+        assert_eq!(client(&h, None).ip, "198.51.100.7", "no connection (a tool call): the header");
+        assert_eq!(client(&h, peer("127.0.0.1:50000", "127.0.0.1:8787")).ip, "198.51.100.7", "the edge on loopback");
+        assert_eq!(client(&h, peer("[::1]:50000", "[::1]:8787")).ip, "198.51.100.7");
+        assert_eq!(client(&h, peer("[::ffff:127.0.0.1]:50000", "[::]:8787")).ip, "198.51.100.7");
+        assert_eq!(client(&h, peer("10.0.0.5:50000", "10.0.0.5:8787")).ip, "198.51.100.7", "the edge of this host, at its address");
+        assert_eq!(client(&h, peer("203.0.113.9:50000", "10.0.0.5:8787")).ip, "203.0.113.9", "anybody else is who connected");
+        assert_eq!(client(&h, peer("[::ffff:203.0.113.9]:50000", "[::]:8787")).ip, "203.0.113.9");
+        assert_eq!(client(&header::HeaderMap::new(), peer("127.0.0.1:50000", "127.0.0.1:8787")).ip, "local");
     }
 }

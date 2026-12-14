@@ -192,6 +192,26 @@ fn compressible(resp: &Response<Body>) -> bool {
         && (ctype.starts_with("text/") || COMPRESSIBLE.contains(&ctype.as_str()))
 }
 
+/// Bytes (in KiB) of answers that may be held at once to be compressed.
+const BUDGET_KIB: u32 = 32 * 1024;
+
+/// Room in the node's budget for compressing a body of `bytes`, if any is free.
+fn room_for(bytes: u64) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    static BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BUDGET_KIB as usize);
+    let kib = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX).clamp(1, BUDGET_KIB);
+    BUDGET.try_acquire_many(kib).ok()
+}
+
+/// Does `Vary` already name `Accept-Encoding` (or everything)?
+fn varies_on_encoding(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|v| v.trim().eq_ignore_ascii_case("accept-encoding") || v.trim() == "*")
+}
+
 /// Compress the response body when the client supports it and it is worth
 /// it: a compressible type of known, moderate size that shrinks.
 pub async fn apply(accept_encoding: Option<String>, head: bool, resp: Response<Body>, ctx: impl FnOnce() -> super::PageCtx) -> Response<Body> {
@@ -200,6 +220,9 @@ pub async fn apply(accept_encoding: Option<String>, head: bool, resp: Response<B
     if head || !compressible(&resp) || !size.is_some_and(|s| (MIN_SIZE..=MAX_SIZE).contains(&s)) {
         return resp;
     }
+    // what is read to be compressed is held twice (as read and compressed):
+    // past the node's budget for it the answer goes out as it is
+    let Some(_room) = room_for(size.unwrap_or(MAX_SIZE)) else { return resp };
     let (mut parts, body) = resp.into_parts();
     let Ok(data) = collect_limited(body, MAX_SIZE as usize).await else {
         return super::page(502, super::ORIGIN_ERROR, "", "-", &ctx());
@@ -221,7 +244,9 @@ pub async fn apply(accept_encoding: Option<String>, head: bool, resp: Response<B
             packed
         }
     };
-    parts.headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+    if !varies_on_encoding(&parts.headers) {
+        parts.headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
     if packed.is_empty() || packed.len() >= data.len() {
         return Response::from_parts(parts, full(data));
     }
@@ -317,6 +342,28 @@ mod tests {
         let dynamic = Bytes::from("generated for this visitor; ".repeat(300));
         let _ = body_of(apply(Some("br".into()), false, resp("DYNAMIC", dynamic.clone()), || unreachable!()).await).await;
         assert!(!memo::holds(&dynamic, Encoding::Brotli));
+    }
+
+    #[tokio::test]
+    async fn vary_names_accept_encoding_once() {
+        let text = Bytes::from("vary me please ".repeat(200));
+        let resp = |vary: Option<&str>| {
+            let mut b = Response::builder().header(header::CONTENT_TYPE, "text/plain");
+            if let Some(v) = vary {
+                b = b.header(header::VARY, v);
+            }
+            b.body(full(text.clone())).unwrap()
+        };
+        let varies = |r: &Response<Body>| r.headers().get_all(header::VARY).iter().map(|v| v.to_str().unwrap().to_string()).collect::<Vec<_>>();
+        let out = apply(Some("gzip".into()), false, resp(None), || unreachable!()).await;
+        assert_eq!(varies(&out), ["accept-encoding"]);
+        let out = apply(Some("gzip".into()), false, resp(Some("Accept-Encoding")), || unreachable!()).await;
+        assert_eq!(varies(&out), ["Accept-Encoding"], "already there: not added again");
+        let out = apply(Some("gzip".into()), false, resp(Some("Origin, accept-encoding")), || unreachable!()).await;
+        assert_eq!(varies(&out), ["Origin, accept-encoding"]);
+        let out = apply(Some("gzip".into()), false, resp(Some("Origin")), || unreachable!()).await;
+        assert_eq!(varies(&out), ["Origin", "accept-encoding"]);
+        assert_eq!(out.headers()[header::CONTENT_ENCODING], "gzip");
     }
 
     #[tokio::test]

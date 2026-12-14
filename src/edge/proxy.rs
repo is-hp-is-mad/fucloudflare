@@ -2,7 +2,7 @@
 //! masquerade fallback.
 
 use super::proxy_match::{ReqView, Vars};
-use super::{full, streaming, strip_hop_by_hop, Body, Edge, EdgeError, ORIGIN_COOLDOWN};
+use super::{full, strip_hop_by_hop, Body, Edge, EdgeError, ORIGIN_COOLDOWN};
 use crate::items::{LocalProxyRule, ProxyUpstream};
 use bytes::Bytes;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -21,16 +21,16 @@ pub struct ListenerInfo {
 }
 
 pub fn host_matches(hosts: &[String], host: &str) -> bool {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = host.trim().trim_end_matches('.').as_bytes();
     hosts.iter().any(|pat| {
-        let pat = pat.trim().trim_end_matches('.').to_ascii_lowercase();
-        if pat == "*" || pat == host {
+        let pat = pat.trim().trim_end_matches('.');
+        if pat == "*" || pat.as_bytes().eq_ignore_ascii_case(host) {
             return true;
         }
-        if let Some(suffix) = pat.strip_prefix("*.") {
+        if let Some(suffix) = pat.strip_prefix("*.").map(str::as_bytes) {
             return host.len() > suffix.len() + 1
-                && host.ends_with(suffix)
-                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.';
+                && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                && host[host.len() - suffix.len() - 1] == b'.';
         }
         false
     })
@@ -164,13 +164,12 @@ fn find_fallback<'a>(
 }
 
 /// Weighted round-robin selection with passive health cooldown ordering.
-fn ordered_upstreams(edge: &Edge, rule: &LocalProxyRule) -> Vec<ProxyUpstream> {
+fn ordered_upstreams<'a>(edge: &Edge, rule: &'a LocalProxyRule) -> Vec<&'a ProxyUpstream> {
     let now = Instant::now();
     let down = edge.down.lock().unwrap();
-    let (mut healthy, mut cooled): (Vec<ProxyUpstream>, Vec<ProxyUpstream>) = rule
+    let (mut healthy, mut cooled): (Vec<&ProxyUpstream>, Vec<&ProxyUpstream>) = rule
         .upstreams
         .iter()
-        .cloned()
         .partition(|u| !down.get(&u.url).is_some_and(|until| *until > now));
     drop(down);
 
@@ -678,7 +677,8 @@ async fn serve_rule(
     if rule.mask_upstream_errors && rparts.status.as_u16() >= 400 {
         return Ok(masked(rule, &vars));
     }
-    Ok(Response::from_parts(rparts, streaming(rbody)))
+    let rbody = super::streaming_idle(rbody, &rparts.headers);
+    Ok(Response::from_parts(rparts, rbody))
 }
 
 #[cfg(test)]
