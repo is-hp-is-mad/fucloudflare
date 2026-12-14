@@ -138,12 +138,19 @@ pub struct Fleet {
     own_versions: Mutex<Vec<(String, Instant)>>,
     /// Per full node: when it last pulled from this one (see [`Fleet::pulls_here`]).
     pulls: Mutex<HashMap<String, Instant>>,
+    /// Per full node: when it last pushed to this one (see [`Fleet::pushes_here`]).
+    pushes: Mutex<HashMap<String, Instant>>,
 }
 
 /// How lately a node must have pulled from this one for this one's pushes
 /// to it to leave out what other nodes wrote (crate::sync::written_by):
 /// a few of its slowest pulls.
 const PULLS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How lately a full node must have pushed to this one for this one to pull
+/// from it less often (see [`Fleet::pushes_here`]): an idle node reports
+/// once a minute, and its push comes with that report.
+const PUSHES_WITHIN: std::time::Duration = std::time::Duration::from_secs(90);
 
 impl Fleet {
     /// Full node `node` pulled from this one.
@@ -155,6 +162,22 @@ impl Fleet {
     /// others reaches it too, by its own pulls, and need not be pushed to it.
     pub fn pulls_here(&self, node: &str) -> bool {
         self.pulls.lock().unwrap().get(&node.to_ascii_lowercase()).is_some_and(|at| at.elapsed() < PULLS_WITHIN)
+    }
+
+    /// Full node `node` pushed to this one.
+    pub fn pushed(&self, node: &str) {
+        self.pushes.lock().unwrap().insert(node.to_ascii_lowercase(), Instant::now());
+    }
+
+    /// Whether `node` pushes to this one: then what it writes reaches this
+    /// node at once, and pulls from it are only there for what a push missed.
+    pub fn pushes_here(&self, node: &str) -> bool {
+        self.pushes.lock().unwrap().get(&node.to_ascii_lowercase()).is_some_and(|at| at.elapsed() < PUSHES_WITHIN)
+    }
+
+    /// Whether commands wait for `node` (see [`Fleet::take_commands`]).
+    pub fn has_commands(&self, node: &str) -> bool {
+        self.commands.lock().unwrap().iter().any(|(n, c)| n.eq_ignore_ascii_case(node) && !c.is_empty())
     }
 
 
@@ -643,6 +666,11 @@ mod tests {
         assert!(fleet.pulls_here("au"));
         fleet.pulls.lock().unwrap().insert("au".into(), Instant::now() - PULLS_WITHIN - std::time::Duration::from_secs(1));
         assert!(!fleet.pulls_here("au"));
+        assert!(!fleet.pushes_here("au"));
+        fleet.pushed("AU");
+        assert!(fleet.pushes_here("au") && !fleet.pushes_here("eu"));
+        fleet.pushes.lock().unwrap().insert("au".into(), Instant::now() - PUSHES_WITHIN - std::time::Duration::from_secs(1));
+        assert!(!fleet.pushes_here("au"));
     }
     use serde_json::json;
 

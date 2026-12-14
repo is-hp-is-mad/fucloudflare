@@ -197,15 +197,48 @@ fn push_pause(failures: u32) -> Duration {
 /// peer that makes it as it is made; the pull only makes sure of it).
 const PULL_EVERY: Duration = Duration::from_secs(3);
 const PULL_IDLE_MAX: Duration = Duration::from_secs(15);
+/// The longest pause between pulls from a full node that pushes to this one
+/// lately (crate::fleet::Fleet::pushes_here): what it writes comes by its
+/// pushes at once, and so do its reports; the pull is there for what a push
+/// missed. The coordinator of rolling updates is pulled from as before (its
+/// plan comes with the pull), and a peer with commands for this node says so
+/// in its answer to a push, which brings the pull forward.
+const PULL_IDLE_PUSHED: Duration = Duration::from_secs(30);
+
+/// How long an accelerate node asks the node it pulls from to hold a pull that
+/// would bring nothing, until something changes there (it gets no pushes):
+/// within the 30 s a pull may take, with room for the answer.
+const PULL_HOLD_SECS: u64 = 20;
 
 /// The pause before the next pull: back to [`PULL_EVERY`] after a pull that
-/// brought news, else a little longer each time, up to [`PULL_IDLE_MAX`].
-fn next_pull_pause(pause: Duration, busy: bool) -> Duration {
+/// brought news, else a little longer each time, up to `max`.
+fn next_pull_pause(pause: Duration, busy: bool, max: Duration) -> Duration {
     if busy {
         PULL_EVERY
     } else {
-        (pause + PULL_EVERY).min(PULL_IDLE_MAX)
+        (pause + PULL_EVERY).min(max)
     }
+}
+
+/// How long a report goes without the node's status at most: it is sent when
+/// what it says changed, apart from the figures that change all the time
+/// ([`STATUS_VOLATILE`]), and at least this often for those.
+const STATUS_EVERY: Duration = Duration::from_secs(55);
+
+/// The parts of a node's status that move with every report (load, memory,
+/// counters): a change of them alone does not send the status again before
+/// [`STATUS_EVERY`].
+const STATUS_VOLATILE: [&str; 8] = ["uptime_seconds", "load", "memory_bytes", "host_memory_available_bytes", "cache", "cache_reserve", "usage", "ddos"];
+
+/// A node's status less what changes all the time (see [`STATUS_VOLATILE`]).
+fn steady_status(status: &Value) -> Value {
+    let mut steady = status.clone();
+    if let Some(map) = steady.as_object_mut() {
+        for key in STATUS_VOLATILE {
+            map.remove(key);
+        }
+    }
+    steady
 }
 
 /// The answer to a pull (`GET /replication/sync`), read as it comes: the
@@ -226,6 +259,9 @@ struct PullReply<'a> {
     domains: Option<Vec<&'a RawValue>>,
     release: Value,
     commands: Option<Vec<Value>>,
+    /// The peer held the pull until it had news or its time was up (see
+    /// [`PULL_HOLD_SECS`]); a build before never says so.
+    waited: bool,
 }
 
 #[derive(Deserialize)]
@@ -374,6 +410,9 @@ pub struct PeerSync {
     zstd_push: Vec<AtomicBool>,
     /// Wakes the push to one peer (see `run`).
     push_to: Vec<Notify>,
+    /// Brings the next pull from one peer forward (it said it has commands
+    /// for this node, see `push_peer_now`).
+    pull_wake: Vec<Notify>,
     /// One release taken at a time, whichever peer tells of it.
     releasing: Mutex<()>,
     push_notify: Arc<Notify>,
@@ -386,6 +425,9 @@ pub struct PeerSync {
     cursors_dirty: AtomicBool,
     last_told_usage: Mutex<Option<crate::limits::Usage>>,
     last_report_at: Mutex<std::time::Instant>,
+    /// The status last told the peers with a report, less its volatile parts,
+    /// and when (see [`STATUS_EVERY`]).
+    last_status: Mutex<Option<(Value, std::time::Instant)>>,
     /// How writes wait for a second copy (see [`Durability`]).
     durability: std::sync::RwLock<Durability>,
     pub durable_counts: DurableCounts,
@@ -430,6 +472,7 @@ impl PeerSync {
             pushing: (0..n).map(|_| Mutex::new(())).collect(),
             zstd_push: (0..n).map(|_| AtomicBool::new(false)).collect(),
             push_to: (0..n).map(|_| Notify::new()).collect(),
+            pull_wake: (0..n).map(|_| Notify::new()).collect(),
             releasing: Mutex::new(()),
             push_notify: Arc::new(Notify::new()),
             boot_id: uuid::Uuid::new_v4().simple().to_string(),
@@ -439,6 +482,7 @@ impl PeerSync {
             cursors_dirty: AtomicBool::new(false),
             last_told_usage: Mutex::new(None),
             last_report_at: Mutex::new(std::time::Instant::now() - Duration::from_secs(60)),
+            last_status: Mutex::new(None),
             durability: std::sync::RwLock::new(Durability::default()),
             durable_counts: DurableCounts::default(),
         })
@@ -756,6 +800,17 @@ impl PeerSync {
         Ok(reply["result"].take())
     }
 
+    /// Send this node's report now (for tests across real connections), its
+    /// status last told `status_age` ago if given.
+    #[cfg(test)]
+    pub async fn report_now(&self, status_age: Option<Duration>) {
+        *self.last_report_at.lock().await = std::time::Instant::now() - Duration::from_secs(61);
+        if let (Some(age), Some((_, at))) = (status_age, self.last_status.lock().await.as_mut()) {
+            *at = std::time::Instant::now() - age;
+        }
+        self.push_all(true).await;
+    }
+
     /// One pull from peer `idx`, and whether that peer takes pushes
     /// compressed (for tests across real connections).
     #[cfg(test)]
@@ -817,8 +872,9 @@ impl PeerSync {
     }
 
     /// Pull deltas from peer `idx`. Returns whether a new state was adopted,
-    /// and whether the peer had anything new at all (see [`PeerSync::pull_loop`]).
-    async fn pull_peer(&self, idx: usize) -> Result<(bool, bool), String> {
+    /// whether the peer had anything new at all (see [`PeerSync::pull_loop`]),
+    /// and whether it held the pull until it had (see [`PULL_HOLD_SECS`]).
+    async fn pull_peer(&self, idx: usize) -> Result<(bool, bool, bool), String> {
         let target = &self.peers[idx];
         let (since_cfg, ep_cfg, since_acc, ep_acc, domain_cursors) = {
             let cursors = self.cursors.lock().await;
@@ -853,6 +909,11 @@ impl PeerSync {
                 rejected.join(",")
             );
         }
+        // an accelerate node gets no pushes: the peer holds a pull that would bring
+        // nothing until something changes there (a build before answers at once)
+        if self.role.is_accelerate() {
+            path += &format!("&wait={PULL_HOLD_SECS}");
+        }
         // which account of rolling updates this full node holds (crate::release::Releases::directive)
         if !self.role.is_accelerate() {
             if let Some(releases) = self.releases.get() {
@@ -884,6 +945,7 @@ impl PeerSync {
         self.zstd_push[idx].store(takes_zstd, Ordering::Relaxed);
         let reply: Envelope<PullReply<'_>> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let res = reply.result.unwrap_or_default();
+        let waited = res.waited;
         self.polled.store(true, Ordering::Relaxed);
 
         if let Some(hlc) = res.hlc {
@@ -1022,7 +1084,7 @@ impl PeerSync {
 
         match failed {
             Some(e) => Err(format!("merging: {e}")),
-            None => Ok((adopted, busy)),
+            None => Ok((adopted, busy, waited)),
         }
     }
 
@@ -1151,6 +1213,10 @@ impl PeerSync {
         let wait = if whole { WHOLE_TIMEOUT } else { Duration::from_secs(30) };
         let answer = self.exchange_ext(target, hyper::Method::POST, "/replication/sync", Some(bytes), pack, wait).await?.0;
         let res: Value = serde_json::from_slice::<Value>(&answer).map_err(|e| e.to_string())?["result"].take();
+        // the peer has commands for this node: they are taken with a pull, now
+        if res["pull"] == true {
+            self.pull_wake[idx].notify_one();
+        }
         if let Some(peer_node) = res["node"].as_str().filter(|s| !s.is_empty()) {
             self.cursors.lock().await[idx].peer_node = peer_node.to_string();
             let peer_ver = res["version"].as_str().unwrap_or_default();
@@ -1173,7 +1239,9 @@ impl PeerSync {
     }
 
     /// This node's report, when one is due, and the usage it tells of.
-    async fn build_telemetry_if_due(&self, force: bool) -> Option<(crate::reports::Report, crate::limits::Usage)> {
+    /// With them, the status it tells less its volatile parts, when it tells
+    /// it (see [`STATUS_EVERY`]).
+    async fn build_telemetry_if_due(&self, force: bool) -> Option<(crate::reports::Report, crate::limits::Usage, Option<Value>)> {
         let elapsed = self.last_report_at.lock().await.elapsed();
         // past its DNS threshold a node reports less often: the reports are its traffic too
         // (crate::limits), and not one the visitors need (still within the minute that
@@ -1207,6 +1275,11 @@ impl PeerSync {
         }
         self.edge.cache.purge_news(true);
         let status = self.info.status_async().await;
+        // the status goes when it says something new, and now and then for its figures;
+        // the peers keep the last one they were told (crate::reports::Reports::take)
+        let steady = steady_status(&status);
+        let tell = force || self.last_status.lock().await.as_ref().is_none_or(|(told, at)| *told != steady || at.elapsed() >= STATUS_EVERY);
+        let status = if tell { status } else { Value::Null };
         let report = crate::reports::Report {
             node: self.node(),
             role: self.role.as_str().to_string(),
@@ -1225,7 +1298,7 @@ impl PeerSync {
             scripts: self.edge.page_shield.take_outbox(),
             web_analytics: self.edge.web_analytics.take_outbox(),
         };
-        Some((report, usage))
+        Some((report, usage, tell.then_some(steady)))
     }
 
     async fn push_all(&self, include_telemetry: bool) {
@@ -1234,7 +1307,7 @@ impl PeerSync {
         } else {
             None
         };
-        let report = tele.as_ref().map(|(r, _)| r);
+        let report = tele.as_ref().map(|(r, _, _)| r);
         let relayed = match self.reports.get() {
             Some(reports) if include_telemetry && !self.role.is_accelerate() => reports.relays(),
             _ => Vec::new(),
@@ -1255,8 +1328,11 @@ impl PeerSync {
             _ => false,
         };
         let any_ok = kept || results.iter().any(Result::is_ok);
-        if let Some((report, usage)) = tele {
+        if let Some((report, usage, steady)) = tele {
             if any_ok {
+                if let Some(steady) = steady {
+                    *self.last_status.lock().await = Some((steady, std::time::Instant::now()));
+                }
                 self.report_seq.fetch_add(1, Ordering::Relaxed);
                 *self.last_told_usage.lock().await = Some(usage);
                 *self.last_report_at.lock().await = std::time::Instant::now();
@@ -1428,12 +1504,18 @@ impl PeerSync {
         let mut pause = PULL_EVERY;
         let mut just_adopted = false;
         let mut first = true;
+        let mut held = false;
         loop {
-            if !just_adopted && !first {
-                tokio::time::sleep(pause).await;
+            if !just_adopted && !first && !held {
+                // brought forward by a peer that has commands for this node (see push_peer_now)
+                tokio::select! {
+                    _ = tokio::time::sleep(pause) => {}
+                    _ = self.pull_wake[idx].notified() => {}
+                }
             }
             first = false;
-            let (adopted, busy) = match self.pull_peer(idx).await {
+            let started = std::time::Instant::now();
+            let (adopted, busy, waited) = match self.pull_peer(idx).await {
                 Ok(pulled) => {
                     let mut cursors = self.cursors.lock().await;
                     cursors[idx].failing = false;
@@ -1447,17 +1529,42 @@ impl PeerSync {
                         tracing::warn!("sync pull from {} failing: {e}", self.peers[idx].host);
                         cursors[idx].failing = true;
                     }
-                    (false, false)
+                    (false, false, false)
                 }
             };
-            pause = next_pull_pause(pause, busy || adopted);
+            // the peer held the pull until it had news (or its time was up): the next one
+            // goes at once, as long as it really was held (never a pull after pull)
+            held = waited && started.elapsed() >= HELD_AT_LEAST;
+            pause = next_pull_pause(pause, busy || adopted, self.idle_pull_max(idx).await);
             just_adopted = adopted && !just_adopted;
             if just_adopted {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
     }
+
+    /// The longest pause between pulls from peer `idx` while it has no news:
+    /// longer from a full node that pushes to this one lately (see
+    /// [`PULL_IDLE_PUSHED`]), unless it coordinates rolling updates.
+    async fn idle_pull_max(&self, idx: usize) -> Duration {
+        if self.role.is_accelerate() {
+            return PULL_IDLE_MAX;
+        }
+        let peer = self.cursors.lock().await[idx].peer_node.clone();
+        if peer.is_empty() || !self.fleet.pushes_here(&peer) {
+            return PULL_IDLE_MAX;
+        }
+        let auto = self.store.auto_update();
+        if auto.enabled && auto.coordinator.eq_ignore_ascii_case(&peer) {
+            return PULL_IDLE_MAX;
+        }
+        PULL_IDLE_PUSHED
+    }
 }
+
+/// A pull that came back sooner than this was not held by the peer, whatever
+/// it says: the next one waits as usual.
+const HELD_AT_LEAST: Duration = Duration::from_secs(2);
 
 /// How a call to a peer failed: on the connection (before any answer), or otherwise.
 enum Failed {
@@ -1544,11 +1651,30 @@ mod tests {
         let mut pause = PULL_EVERY;
         let mut seen = Vec::new();
         for _ in 0..6 {
-            pause = next_pull_pause(pause, false);
+            pause = next_pull_pause(pause, false, PULL_IDLE_MAX);
             seen.push(pause.as_secs());
         }
         assert_eq!(seen, [6, 9, 12, 15, 15, 15]);
-        assert_eq!(next_pull_pause(pause, true), PULL_EVERY);
+        assert_eq!(next_pull_pause(pause, true, PULL_IDLE_MAX), PULL_EVERY);
+        // from a full node that pushes here, up to 30 s
+        for _ in 0..10 {
+            pause = next_pull_pause(pause, false, PULL_IDLE_PUSHED);
+        }
+        assert_eq!(pause, PULL_IDLE_PUSHED);
+        // and back down when it stops pushing
+        assert_eq!(next_pull_pause(pause, false, PULL_IDLE_MAX), PULL_IDLE_MAX);
+    }
+
+    #[test]
+    fn a_status_is_steady_without_the_figures_that_move_all_the_time() {
+        let a = json!({ "build": "1", "load": [0.1], "uptime_seconds": 5, "cache": { "bytes": 1 }, "purges": [], "ddos": { "counted": {} } });
+        let b = json!({ "build": "1", "load": [0.9], "uptime_seconds": 20, "cache": { "bytes": 7 }, "purges": [], "ddos": { "counted": { "x": 1 } } });
+        assert_eq!(steady_status(&a), steady_status(&b));
+        assert_eq!(steady_status(&a), json!({ "build": "1", "purges": [] }));
+        // a purge or another build is news
+        let c = json!({ "build": "1", "load": [0.1], "purges": [{ "id": "p" }] });
+        assert_ne!(steady_status(&a), steady_status(&c));
+        assert_eq!(steady_status(&Value::Null), Value::Null);
     }
 
     #[test]
