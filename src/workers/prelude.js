@@ -835,6 +835,35 @@
       },
     };
   }
+  // `cloudflare:email`: a message for a send_email binding or for
+  // `message.reply()`. The host checks and sends it (mod.rs, host_send_email).
+  class EmailMessage {
+    constructor(from, to, raw) {
+      this.from = String(from);
+      this.to = to;
+      this.raw = raw;
+    }
+  }
+  function emailRawId(raw) {
+    const put = (u8) => __bodyPut(u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength));
+    if (typeof raw === "string") return Promise.resolve(put(new TextEncoder().encode(raw)));
+    if (raw instanceof ArrayBuffer) return Promise.resolve(__bodyPut(raw.slice(0)));
+    if (ArrayBuffer.isView(raw)) return Promise.resolve(put(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)));
+    if (raw && typeof raw.arrayBuffer === "function") return Promise.resolve(raw.arrayBuffer()).then((b) => __bodyPut(b));
+    if (raw && typeof raw.text === "function") return Promise.resolve(raw.text()).then((t) => put(new TextEncoder().encode(String(t))));
+    return Promise.reject(new TypeError("EmailMessage: raw must be a string, an ArrayBuffer, a typed array or a Response"));
+  }
+  function sendEmail(binding, reply, message) {
+    if (!message || typeof message !== "object") return Promise.reject(new TypeError("send() takes an EmailMessage"));
+    return emailRawId(message.raw).then((bodyId) => {
+      const to = Array.isArray(message.to) ? message.to.map(String) : [String(message.to)];
+      const messageId = __sendEmail(JSON.stringify({ binding, reply, from: String(message.from), to, bodyId }));
+      return { messageId };
+    });
+  }
+  function makeSendEmailBinding(name) {
+    return { send(message) { return sendEmail(name, false, message); } };
+  }
   // A kept context (crate::workers::isolate) hands every invocation the same
   // `env`, as Cloudflare does: a script may key a cache on its bindings.
   let builtEnv = null;
@@ -849,13 +878,14 @@
   function makeEnv(envJson) {
     const raw = JSON.parse(envJson);
     // Backward compatibility: if __env is a plain { KEY: "val" } object without __vars, return it directly.
-    if (!raw || typeof raw !== "object" || (!raw.__vars && !raw.__kv && !raw.__d1 && !raw.__hd && !raw.__wf && !raw.__ae)) return raw;
+    if (!raw || typeof raw !== "object" || (!raw.__vars && !raw.__kv && !raw.__d1 && !raw.__hd && !raw.__wf && !raw.__ae && !raw.__se)) return raw;
     const env = Object.assign({}, raw.__vars || {});
     if (raw.__kv) Object.keys(raw.__kv).forEach((b) => { env[b] = makeKvBinding(raw.__kv[b]); });
     if (raw.__d1) Object.keys(raw.__d1).forEach((b) => { env[b] = makeD1Binding(raw.__d1[b]); });
     if (raw.__hd) Object.keys(raw.__hd).forEach((b) => { env[b] = makeHyperdriveBinding(raw.__hd[b]); });
     if (raw.__wf) Object.keys(raw.__wf).forEach((b) => { env[b] = makeWorkflowBinding(raw.__wf[b]); });
     if (raw.__ae) Object.keys(raw.__ae).forEach((b) => { env[b] = makeAnalyticsEngineBinding(raw.__ae[b]); });
+    if (Array.isArray(raw.__se)) raw.__se.forEach((b) => { env[b] = makeSendEmailBinding(String(b)); });
     return env;
   }
 
@@ -867,6 +897,7 @@
     __cloudflare: {
       "cloudflare:workers": { WorkflowEntrypoint },
       "cloudflare:workflows": { NonRetryableError },
+      "cloudflare:email": { EmailMessage },
     },
   });
 
@@ -923,6 +954,9 @@
       forward(rcptTo) {
         forwards.push(String(rcptTo));
         return Promise.resolve();
+      },
+      reply(reply) {
+        return sendEmail(null, true, reply);
       },
       setReject(reason) {
         rejectReason = String(reason || "rejected");

@@ -778,12 +778,12 @@ const APP_JS = `(function(){"use strict";
 var USER=JSON.parse(document.getElementById("app").dataset.user||"{}");
 var S={me:null,box:null,folder:"inbox",q:"",unread:false,items:[],cursor:null,sel:new Set(),open:null,openMsg:null,loading:false};
 var FOLDERS=[["inbox","收件箱"],["flagged","星标"],["archive","归档"],["drafts","草稿"],["sent","已发送"],["spam","垃圾邮件"],["trash","回收站"],["all","全部邮件"]];
-var ERR={send_not_implemented:"发送功能还没做好，已经帮你存成草稿了",no_recipients:"还没填收件人",bad_recipient:"收件人地址看起来不对",bad_from:"发件地址不是这个邮箱的",too_many_recipients:"收件人太多了",address_in_use:"这个地址已经给别的邮箱用了",bad_address:"地址格式不对",name_required:"给邮箱起个名字吧",mailbox_not_empty:"邮箱里还有邮件，先删掉再删邮箱",domain_not_taken:"这个域名不在 MAIL_DOMAINS 里",unknown_user:"这个用户还没登录过邮箱",cannot_disable_yourself:"不能停用你自己",sign_in_required:"登录过期了，刷新一下重新登录"};
+var ERR={send_not_implemented:"发送功能还没做好，已经帮你存成草稿了",send_not_configured:"这个邮箱还没接上发信，已经帮你存成草稿了（管理员要给 Worker 加 SEND_EMAIL 发信绑定）",send_failed:"没发出去",no_recipients:"还没填收件人",bad_recipient:"收件人地址看起来不对",bad_from:"发件地址不是这个邮箱的",too_many_recipients:"收件人太多了",address_in_use:"这个地址已经给别的邮箱用了",bad_address:"地址格式不对",name_required:"给邮箱起个名字吧",mailbox_not_empty:"邮箱里还有邮件，先删掉再删邮箱",domain_not_taken:"这个域名不在 MAIL_DOMAINS 里",unknown_user:"这个用户还没登录过邮箱",cannot_disable_yourself:"不能停用你自己",sign_in_required:"登录过期了，刷新一下重新登录"};
 function $(s,r){return (r||document).querySelector(s)}
 function h(tag,attrs){var e=document.createElement(tag);if(attrs)for(var k in attrs){var v=attrs[k];if(v==null||v===false)continue;if(k==="class")e.className=v;else if(k==="text")e.textContent=v;else if(k.slice(0,2)==="on")e.addEventListener(k.slice(2),v);else if(k==="checked"||k==="value"||k==="disabled"||k==="selected")e[k]=v;else e.setAttribute(k,v===true?"":v)}for(var i=2;i<arguments.length;i++){var c=arguments[i];if(c==null||c===false)continue;if(Array.isArray(c))c.forEach(function(x){if(x!=null&&x!==false)e.append(x)});else e.append(c)}return e}
 function toast(t){var o=$(".toast");if(o)o.remove();var e=h("div",{class:"toast",text:t});document.body.append(e);setTimeout(function(){e.remove()},3500)}
 function api(method,path,body){return fetch(path,{method:method,headers:{"content-type":"application/json","x-requested-with":"fucf-mail"},body:body?JSON.stringify(body):undefined,credentials:"same-origin"}).then(function(r){return r.json().catch(function(){return{}}).then(function(j){if(r.status===401){location.href="/login?return_to="+encodeURIComponent(location.pathname)}if(!r.ok){var e=new Error(j.error||("HTTP "+r.status));e.code=j.error;e.data=j;throw e}return j})})}
-function errText(e){return ERR[e.code]||("出错了："+(e.code||e.message))}
+function errText(e){var t=ERR[e.code]||("出错了："+(e.code||e.message));return e.data&&e.data.detail?t+"："+e.data.detail:t}
 function fmtSize(n){if(n<1024)return n+" B";if(n<1048576)return (n/1024).toFixed(n<10240?1:0)+" KB";return (n/1048576).toFixed(1)+" MB"}
 function pad(n){return n<10?"0"+n:""+n}
 function fmtWhen(t,full){if(!t)return"";var d=new Date(t),n=new Date();if(full)return d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate())+" "+pad(d.getHours())+":"+pad(d.getMinutes());if(d.toDateString()===n.toDateString())return pad(d.getHours())+":"+pad(d.getMinutes());if(d.getFullYear()===n.getFullYear())return (d.getMonth()+1)+"月"+d.getDate()+"日";return d.getFullYear()+"/"+(d.getMonth()+1)+"/"+d.getDate()}
@@ -890,8 +890,7 @@ function compose(d){var b=boxOf(S.box);if(!b){toast("先选一个邮箱");return
  var close=function(){modal.remove()};
  var modal=h("div",{class:"modal",onclick:function(e){if(e.target===modal&&confirm("关掉这封还没发的邮件？（内容会存成草稿）")){save(true).then(close,close)}}},h("div",{class:"sheet"},h("h3",{text:id?"编辑草稿":"写邮件"}),
   h("div",{class:"field"},h("label",{text:"发件人"}),f.from),h("div",{class:"field"},h("label",{text:"收件人"}),f.to),h("div",{class:"field"},h("label",{text:"抄送"}),f.cc),h("div",{class:"field"},h("label",{text:"主题"}),f.subject),h("div",{class:"field"},h("label",{text:"正文"}),f.text),
-  h("p",{class:"small muted",text:"发送功能还在做，现在点发送会先存成草稿"}),
-  h("div",{class:"row"},h("button",{class:"btn primary",text:"发送",onclick:function(){api("POST","/api/send",payload()).then(function(){toast("发出去了");close()}).catch(function(e){if(e.code==="send_not_implemented"){save(true).then(function(){toast(ERR.send_not_implemented);close()}).catch(function(x){toast(errText(x))})}else toast(errText(e))})}}),
+  h("div",{class:"row"},h("button",{class:"btn primary",text:"发送",onclick:function(e){var bt=e.target;bt.disabled=true;var p=payload();p.id=id;api("POST","/api/send",p).then(function(){toast("发出去了");close();S.items=[];refresh();load()}).catch(function(e){bt.disabled=false;if(e.code==="send_not_implemented"||e.code==="send_not_configured"){save(true).then(function(){toast(errText(e));close()}).catch(function(x){toast(errText(x))})}else toast(errText(e))})}}),
    h("button",{class:"btn",text:"存草稿",onclick:function(){save(false).catch(function(e){toast(errText(e))})}}),h("span",{class:"grow",style:"flex:1"}),h("button",{class:"btn",text:"关闭",onclick:function(){close()}}),id?h("button",{class:"btn danger",text:"删除草稿",onclick:function(){if(confirm("删除这封草稿？"))api("DELETE","/api/messages/"+encodeURIComponent(id)).then(function(){close();S.items=[];refresh();load()}).catch(function(e){toast(errText(e))})}}):null)));
  document.body.append(modal);(d.to?f.text:f.to).focus()}
 
@@ -935,8 +934,8 @@ return { loginPage, appPage, APP_CSS, APP_JS };
 // people who may read it. People are known by their OAuth `sub`, never by
 // an e-mail address they could have typed in themselves.
 //
-// Sending is not done yet: POST /api/send checks what it gets and answers
-// 501, and the compose window saves drafts.
+// Sending goes through the Worker's `send_email` binding (SEND_EMAIL); a
+// copy of what was sent is kept in the mailbox's Sent folder.
 //
 // Bindings and variables (see README.md):
 //   MAIL_DB        D1 database (required)
@@ -1662,9 +1661,99 @@ async function apiRaw(env, m) {
 
 const ADDR_RE = /^[^\s@<>",;]{1,64}@[a-z0-9.-]{1,253}$/i;
 
-/** Where sending will hook in. Not done yet: always says so. */
-async function sendMessage(env, draft) {
-  return { ok: false, error: "send_not_implemented" };
+// Sending goes through a `send_email` binding of this Worker, SEND_EMAIL by
+// default (fucf: `PATCH /workers/scripts/<name>/settings` with
+// {"send_email_bindings": {"SEND_EMAIL": {}}}). The From address has to be
+// in a fucf zone with a DKIM key, which signs the mail; fucf hands it to
+// the fleet's sending node. Without the binding, POST /api/send answers 501
+// send_not_configured and the compose window keeps the mail as a draft.
+
+/** An RFC 2047 encoded word when the text is not plain ASCII. */
+function encodeWord(s) {
+  if (/^[\x20-\x7e]*$/.test(s)) return s;
+  const bytes = utf8(s);
+  const words = [];
+  for (let i = 0; i < bytes.length; ) {
+    // whole UTF-8 characters, at most 39 bytes a word (a line stays under 78)
+    let end = Math.min(i + 39, bytes.length);
+    while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
+    words.push("=?UTF-8?B?" + btoa(bytesToBinary(bytes.subarray(i, end))) + "?=");
+    i = end;
+  }
+  return words.join("\r\n ");
+}
+
+function mailboxHeader(name, address) {
+  const n = String(name || "").replace(/[\r\n"\\]+/g, " ").trim();
+  if (!n) return address;
+  return (/^[\x20-\x7e]*$/.test(n) ? `"${n}"` : encodeWord(n)) + ` <${address}>`;
+}
+
+function base64Lines(bytes) {
+  const b = btoa(bytesToBinary(bytes));
+  const lines = [];
+  for (let i = 0; i < b.length; i += 76) lines.push(b.slice(i, i + 76));
+  return lines.join("\r\n");
+}
+
+/** The message as sent: headers, then the text as UTF-8 in base64. */
+function buildMessage(d, fromName, messageId, date) {
+  const head = [
+    "From: " + mailboxHeader(fromName, d.from),
+    d.to.length ? "To: " + d.to.join(", ") : null,
+    d.cc.length ? "Cc: " + d.cc.join(", ") : null,
+    "Subject: " + encodeWord(d.subject),
+    "Date: " + date.toUTCString().replace("GMT", "+0000"),
+    `Message-ID: <${messageId}>`,
+    d.in_reply_to ? `In-Reply-To: <${d.in_reply_to}>` : null,
+    d.in_reply_to ? `References: <${d.in_reply_to}>` : null,
+    "MIME-Version: 1.0",
+    "Content-Type: text/plain; charset=utf-8",
+    "Content-Transfer-Encoding: base64",
+  ].filter(Boolean);
+  const text = d.text.replace(/\r?\n/g, "\r\n");
+  return head.join("\r\n") + "\r\n\r\n" + base64Lines(utf8(text)) + "\r\n";
+}
+
+/** Send a checked draft (checkDraft): a copy goes to the mailbox's Sent folder. */
+async function sendMessage(env, user, d, draftId) {
+  const binding = env[env.SEND_BINDING || "SEND_EMAIL"];
+  if (!binding || typeof binding.send !== "function") return { ok: false, status: 501, error: "send_not_configured" };
+  const domain = d.from.slice(d.from.lastIndexOf("@") + 1);
+  const messageId = randomToken(15).replace(/[^a-z0-9]/gi, "x") + "@" + domain;
+  // the id of the mail answered, as stored (without the angle brackets)
+  const replied = String(d.in_reply_to || "").trim().replace(/^<|>$/g, "");
+  d.in_reply_to = /^[^<>\s]{1,500}$/.test(replied) ? replied : null;
+  const raw = buildMessage(d, user.name || "", messageId, new Date());
+  const rcpts = [...new Set(d.to.concat(d.cc, d.bcc).map((a) => a.toLowerCase()))];
+  // fucf's binding takes the message object as it is; on Cloudflare it has to be an EmailMessage
+  const Message = typeof EmailMessage === "function" ? EmailMessage : null;
+  try {
+    await binding.send(Message ? new Message(d.from, rcpts, raw) : { from: d.from, to: rcpts, raw });
+  } catch (e) {
+    return { ok: false, status: 502, error: "send_failed", detail: String((e && e.message) || e).slice(0, 300) };
+  }
+  const t = now();
+  const id = "s" + randomToken(15).replace(/[^a-z0-9]/gi, "x");
+  const toJson = JSON.stringify(d.to.map((a) => ({ name: "", address: a })));
+  const ccJson = JSON.stringify(d.cc.map((a) => ({ name: "", address: a })));
+  const storage = JSON.stringify({ text: "d1", html: null, raw: null, sent: { bcc: d.bcc, message_id: messageId } });
+  const stmts = [
+    env.MAIL_DB.prepare(
+      `INSERT OR REPLACE INTO messages (id, mailbox_id, folder, received_at, sent_at, message_id, from_addr, from_name, to_json, cc_json, subject, in_reply_to,
+         snippet, size, has_html, attachment_count, seen, flagged, search, warnings, storage, updated_at)
+       VALUES (?, ?, 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, 0, ?, '[]', ?, ?)`
+    ).bind(id, d.mailbox, t, t, messageId, d.from, user.name || "", toJson, ccJson, d.subject, d.in_reply_to, snippetOf(d.text), raw.length,
+      (d.subject + "\n" + rcpts.join(" ") + "\n" + d.text.slice(0, 16384)).toLowerCase(), storage, t),
+    env.MAIL_DB.prepare("INSERT OR REPLACE INTO bodies (message_id, kind, content) VALUES (?, 'text', ?)").bind(id, d.text),
+  ];
+  if (draftId) {
+    stmts.push(env.MAIL_DB.prepare("DELETE FROM bodies WHERE message_id = ? AND message_id IN (SELECT id FROM messages WHERE id = ? AND mailbox_id = ? AND folder = 'drafts')").bind(draftId, draftId, d.mailbox));
+    stmts.push(env.MAIL_DB.prepare("DELETE FROM messages WHERE id = ? AND mailbox_id = ? AND folder = 'drafts'").bind(draftId, d.mailbox));
+  }
+  // the mail went out: a failure to keep the copy is not a failure to send
+  await env.MAIL_DB.batch(stmts).catch((e) => console.log("sent copy not stored: " + e));
+  return { ok: true, id, message_id: messageId };
 }
 
 function draftFrom(b) {
@@ -1699,9 +1788,9 @@ async function apiSend(env, user, request) {
   const d = draftFrom(b);
   const problem = await checkDraft(env, user, d, true);
   if (problem) return err(400, problem);
-  const out = await sendMessage(env, d);
-  if (!out.ok) return err(501, out.error);
-  return json({ ok: true });
+  const out = await sendMessage(env, user, d, b.id ? String(b.id) : null);
+  if (!out.ok) return err(out.status, out.error, out.detail ? { detail: out.detail } : null);
+  return json({ ok: true, id: out.id, message_id: out.message_id });
 }
 
 async function apiSaveDraft(env, user, request, id) {

@@ -100,41 +100,35 @@ pub fn digest(token: &str) -> String {
     crate::release::sha256_hex(token.as_bytes())
 }
 
-/// The mail that carries the link: plain text, ASCII, from `noreply@` the
-/// zone that sends it.
-pub fn verification_message(zone: &str, to: &str, link: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<u8> {
-    let id = uuid::Uuid::new_v4().simple();
-    format!(
-        "From: {zone} <noreply@{zone}>\r\n\
-         To: <{to}>\r\n\
-         Subject: Verify this address for e-mail forwarding\r\n\
-         Date: {date}\r\n\
-         Message-ID: <{id}@{zone}>\r\n\
-         MIME-Version: 1.0\r\n\
-         Content-Type: text/plain; charset=us-ascii\r\n\
-         Content-Transfer-Encoding: 7bit\r\n\
-         Auto-Submitted: auto-generated\r\n\
-         \r\n\
-         Somebody asked for mail to be forwarded to {to}.\r\n\
-         \r\n\
-         If that was you, open this link and press Verify (it works for 24 hours):\r\n\
-         \r\n\
-         {link}\r\n\
-         \r\n\
-         If it was not you, ignore this message: nothing is forwarded to this\r\n\
-         address until the link is followed.\r\n",
-        date = now.to_rfc2822(),
-    )
-    .into_bytes()
+/// The mail that carries the link: its subject and plain text, in Chinese
+/// and English, under the deployment's name. It says plainly who asks and
+/// why, and that nothing happens unless the link is followed.
+pub fn verification_text(brand: &str, to: &str, link: &str) -> (String, String) {
+    let subject = format!("{brand}：确认邮件转发地址 / Confirm your forwarding address");
+    let text = format!(
+        "你好，\n\n\
+         有人在 {brand} 的面板里把 {to} 加成了邮件转发的收件地址。\n\
+         如果是你自己加的，打开下面的链接，再按页面上的「确认」按钮（24 小时内有效）：\n\n\
+         {link}\n\n\
+         如果不是你加的，不用理会这封信：没确认之前，不会有任何邮件转发到这个地址。\n\n\
+         ----\n\n\
+         Hello,\n\n\
+         {to} was added as a forwarding address in the {brand} panel. If that was you,\n\
+         open the link above and press Confirm (it works for 24 hours). If not,\n\
+         ignore this message: nothing is forwarded to this address until the link\n\
+         is followed.\n\n\
+         -- {brand}\n"
+    );
+    (subject, text)
 }
 
 /// The page the link opens: a button, so that a mail program that looks at
 /// links before anybody clicks them does not verify the address by itself.
 pub fn page(title: &str, text: &str, button: bool) -> String {
     let esc = crate::edge::escape;
-    let form = if button { "<form method=\"post\"><button type=\"submit\">Verify</button></form>" } else { "" };
+    let form = if button { "<form method=\"post\"><button type=\"submit\">确认 Confirm</button></form>" } else { "" };
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex\">\
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex\">\
          <title>{t}</title><style>body{{font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem}}button{{font-size:1rem;padding:.5rem 1.5rem}}</style></head>\
          <body><h1>{t}</h1><p>{x}</p>{form}</body></html>",
         t = esc(title),
@@ -156,8 +150,8 @@ mod tests {
         assert!(!a.opens(&token, 1001 + LINK_VALID_SECS), "too old");
         assert!(!a.opens("another", 1000));
         assert!(!EmailAddress::default().opens(&token, 0));
-        let m = String::from_utf8(verification_message("example.com", "x@y.example", "https://panel.example/v?t=1", chrono::Utc::now())).unwrap();
-        assert!(m.is_ascii() && m.starts_with("From: example.com <noreply@example.com>\r\n") && m.contains("\r\n\r\nSomebody"));
+        let (subject, text) = verification_text("fucf", "x@y.example", "https://panel.example/v?t=1");
+        assert!(subject.starts_with("fucf：") && text.contains("\nhttps://panel.example/v?t=1\n") && text.contains("x@y.example") && !text.contains('\r'));
         assert!(page("<x>", "a&b", true).contains("&lt;x&gt;") && page("t", "x", true).contains("method=\"post\""));
     }
 }

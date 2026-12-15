@@ -334,7 +334,7 @@ fn need_segs(segs: &[&str]) -> Need {
         ["cfd_tunnel", ..] => Need::Account(Area::Tunnels),
         ["email", "routing", "addresses", ..] => Need::Account(Area::EmailAddresses),
         ["vuln_patches", ..] => Need::Account(Area::AccountWaf),
-        ["fleet", ..] | ["nodes", ..] | ["steering", ..] | ["proxy", ..] | ["system", ..] | ["releases", ..] | ["warp", ..] | ["email", "status"] => {
+        ["fleet", ..] | ["nodes", ..] | ["steering", ..] | ["proxy", ..] | ["system", ..] | ["releases", ..] | ["warp", ..] | ["email", "status"] | ["email", "test"] => {
             Need::Account(Area::Fleet)
         }
         _ => Need::Closed,

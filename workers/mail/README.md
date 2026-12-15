@@ -4,9 +4,9 @@ Mail for your domain comes in through fucf's Email Routing, is stored in D1
 and KV, and is read in a web inbox at e.g. `https://mail.example.com`, behind
 a sign-in at the fleet's OAuth site (the built-in auth service or the
 `workers/auth` Worker; any OpenID Connect provider with the code flow and
-PKCE works). Sending is not done yet: the compose window saves drafts, and
-`POST /api/send` checks what it gets and answers `501 send_not_implemented`;
-`sendMessage()` in `src/worker.js` is where sending will go.
+PKCE works). Mail goes out through the Worker's `send_email` binding
+`SEND_EMAIL` (see "Sending" below), and a copy is kept in the mailbox's Sent
+folder.
 
 - `src/mime.js` parses MIME: multipart, quoted-printable and base64, RFC 2047
   encoded words and RFC 2231 parameters, every charset `TextDecoder` knows
@@ -85,6 +85,22 @@ In the panel (or with the API, `$BASE` and `$TOKEN` as in docs/api.md):
    records the zone's e-mail page lists. Nodes need `--smtp-listen`.
 7. Open `https://mail.example.com`, sign in as an administrator, make a
    mailbox with its addresses and members.
+
+## Sending
+
+1. The zone of the addresses has a DKIM key in fucf (its e-mail page), and
+   its SPF allows the fleet's sending nodes (the same page offers the fix).
+2. Give the Worker the binding: `PATCH /workers/scripts/mail/settings` with
+   `{"send_email_bindings": {"SEND_EMAIL": {}}}` (or the 发信绑定 field in
+   the panel). Another name works with the variable `SEND_BINDING`.
+3. The Worker has to be an administrators' Worker to send to any address; a
+   user's Worker sends only to that user's verified destination addresses.
+
+The compose window sends plain text (UTF-8) with From, To, Cc (Bcc only in
+the envelope), Subject, Date, Message-ID and, for a reply, In-Reply-To and
+References. Without the binding, `POST /api/send` answers
+`501 send_not_configured` and the window keeps the mail as a draft; when fucf
+refuses it, `502 send_failed` with the reason in `detail`.
 
 ## Tests
 

@@ -102,6 +102,9 @@ struct State {
     /// Whether the script's context is kept for its next invocation
     /// (crate::workers::isolate, `warm_isolates` of the Worker limits).
     keeps_isolate: bool,
+    /// An email handler's message: who sent it, to which address
+    /// (what `message.reply()` answers, see [`host_send_email`]).
+    email: Option<(String, String)>,
 }
 
 impl State {
@@ -167,6 +170,7 @@ impl State {
             ae_points: 0,
             cpu_ms,
             keeps_isolate,
+            email: None,
         }
     }
 }
@@ -454,8 +458,59 @@ fn host_ae_write(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
     Ok(JsValue::undefined())
 }
 
+#[derive(Deserialize)]
+struct SendEmailCall {
+    /// The `send_email` binding it goes through; none for `message.reply()`.
+    #[serde(default)]
+    binding: Option<String>,
+    #[serde(default)]
+    reply: bool,
+    from: String,
+    to: Vec<String>,
+    /// The raw message, put with `__bodyPut`.
+    #[serde(rename = "bodyId")]
+    body_id: usize,
+}
+
+/// How long `send()` / `reply()` waits for the message to be taken.
+const SEND_EMAIL_WAIT: Duration = Duration::from_secs(20);
+
+/// `__sendEmail(json)`: a message from a `send_email` binding or a
+/// `message.reply()`, checked (crate::mail_out::worker_mail), signed by the
+/// sender's zone and sent the way this node sends mail. Answers its
+/// Message-ID; throws why it did not go.
+fn host_send_email(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let call: SendEmailCall = serde_json::from_str(&arg_string(args, ctx)?).map_err(|e| throw(e.to_string()))?;
+    let (edge, snap, name, email, runtime, raw) = STATE.with_borrow_mut(|s| {
+        let s = s.as_mut().ok_or_else(|| throw("no worker state"))?;
+        s.subrequests += 1;
+        if s.subrequests > MAX_SUBREQUESTS {
+            return Err(throw("too many subrequests"));
+        }
+        let raw = s.body(call.body_id).ok_or_else(|| throw("unknown body"))?;
+        Ok((s.edge.clone(), s.snap.clone(), s.name.clone(), s.email.clone(), s.runtime.clone(), raw))
+    })?;
+    let script = snap.workers.get(&name).cloned().ok_or_else(|| throw("the Worker is gone"))?;
+    let how = if call.reply {
+        let (sender, recipient) = email.as_ref().ok_or_else(|| throw("reply() answers only the message an email handler was given"))?;
+        crate::mail_out::Sending::Reply { sender, recipient }
+    } else {
+        let binding_name = call.binding.as_deref().unwrap_or_default();
+        let binding = script.send_email_bindings.get(binding_name).ok_or_else(|| throw(format!("'{binding_name}' is not a send_email binding of this Worker")))?;
+        crate::mail_out::Sending::Binding { owner: script.owner.as_deref(), binding }
+    };
+    let mail = crate::mail_out::worker_mail(&edge.store, how, &call.from, &call.to, &raw, chrono::Utc::now()).map_err(throw)?;
+    let out = crate::mail_out::own().ok_or_else(|| throw("this node does not send mail"))?;
+    let message_id = mail.message_id.clone();
+    match runtime.block_on(async { tokio::time::timeout(SEND_EMAIL_WAIT, out.send_worker_mail(mail)).await }) {
+        Err(_) => Err(throw("sending timed out: the message may still arrive")),
+        Ok(Err(why)) => Err(throw(why)),
+        Ok(Ok(())) => Ok(JsString::from(message_id).into()),
+    }
+}
+
 fn register_natives(ctx: &mut Context) -> Result<(), String> {
-    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 32] = [
+    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 33] = [
         (js_string!("__fetch"), 1, host_fetch),
         (js_string!("__bodyText"), 1, host_body_text),
         (js_string!("__bodyBytes"), 1, host_body_bytes),
@@ -482,6 +537,7 @@ fn register_natives(ctx: &mut Context) -> Result<(), String> {
         (js_string!("__wfStatus"), 1, host_wf_status),
         (js_string!("__wfControl"), 1, host_wf_control),
         (js_string!("__aeWrite"), 1, host_ae_write),
+        (js_string!("__sendEmail"), 1, host_send_email),
         (js_string!("__b64enc"), 1, text::host_b64enc),
         (js_string!("__b64dec"), 1, text::host_b64dec),
         (js_string!("__btoa"), 1, text::host_btoa),
@@ -505,6 +561,7 @@ fn env_json(script: &WorkerScript, hyperdrive: &serde_json::Map<String, serde_js
         "__hd": hyperdrive,
         "__wf": script.workflow_bindings,
         "__ae": script.analytics_engine_bindings,
+        "__se": script.send_email_bindings.keys().collect::<Vec<_>>(),
     })
     .to_string()
 }
@@ -530,7 +587,7 @@ pub(super) fn transform(src: &str) -> String {
         Regex::new(r"(?m)^([ \t]*)export\s+((?:async\s+)?function\b\s*\*?\s*|class\s+|const\s+|let\s+|var\s+)([A-Za-z_$][A-Za-z0-9_$]*)").expect("regex")
     });
     static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?m)^([ \t]*)import\s*\{([^}]*)\}\s*from\s*["'](cloudflare:workers|cloudflare:workflows)["']\s*;?"#).expect("regex")
+        Regex::new(r#"(?m)^([ \t]*)import\s*\{([^}]*)\}\s*from\s*["'](cloudflare:workers|cloudflare:workflows|cloudflare:email)["']\s*;?"#).expect("regex")
     });
     static IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_$][A-Za-z0-9_$]*$").expect("regex"));
     /// `a` or `a as b`, as (name, alias); None if either is not a plain name.
@@ -548,7 +605,11 @@ pub(super) fn transform(src: &str) -> String {
     }
     let src = IMPORT
         .replace_all(src, |c: &Captures| {
-            let known: &[&str] = if &c[3] == "cloudflare:workers" { &["WorkflowEntrypoint"] } else { &["NonRetryableError"] };
+            let known: &[&str] = match &c[3] {
+                "cloudflare:workers" => &["WorkflowEntrypoint"],
+                "cloudflare:email" => &["EmailMessage"],
+                _ => &["NonRetryableError"],
+            };
             match items(&c[2]) {
                 Some(list) if !list.is_empty() && list.iter().all(|(name, _)| known.contains(&name.as_str())) => {
                     let names: Vec<String> = list.iter().map(|(name, alias)| if name == alias { name.clone() } else { format!("{name}: {alias}") }).collect();
@@ -947,7 +1008,8 @@ pub async fn run_email(
         "rawSize": raw.len(),
     })
     .to_string();
-    let state = State::new(edge, snap, &script, ReqInfo::default(), vec![raw]);
+    let mut state = State::new(edge, snap, &script, ReqInfo::default(), vec![raw]);
+    state.email = Some((from.to_string(), to.to_string()));
     run_handler(state, script, Handler::Email, msg_json, finish_email)
         .await
         .map_err(|e| e.message("email"))
@@ -1039,6 +1101,7 @@ mod tests {
             d1_bindings: Default::default(),
             hyperdrive_bindings: Default::default(),
             analytics_engine_bindings: Default::default(),
+            send_email_bindings: Default::default(),
             crons: Vec::new(),
             workflow_bindings: Default::default(),
             created_on: String::new(),
@@ -1141,6 +1204,7 @@ mod tests {
             hyperdrive_bindings: std::collections::BTreeMap::from([("HYPERDRIVE".into(), config.id.clone())]),
             workflow_bindings: Default::default(),
             analytics_engine_bindings: Default::default(),
+            send_email_bindings: Default::default(),
             crons: vec![],
             created_on: String::new(),
             modified_on: String::new(),
@@ -1211,6 +1275,7 @@ mod tests {
             d1_bindings: Default::default(),
             hyperdrive_bindings: Default::default(),
             analytics_engine_bindings: std::collections::BTreeMap::from([("CLICKS".into(), "clicks".into())]),
+            send_email_bindings: Default::default(),
             workflow_bindings: Default::default(),
             crons: vec![],
             created_on: String::new(),
@@ -1242,6 +1307,59 @@ mod tests {
         ]]);
         let a = engine.query("SELECT max(length(index1)), count(*), max(double1) FROM clicks", analytics_engine::QUERY_TIME, 10).unwrap();
         assert_eq!(a.rows, vec![vec![serde_json::json!(96), serde_json::json!(248), serde_json::json!(244.0)]]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_worker_sends_mail_only_through_its_own_binding_and_as_its_zone() {
+        let dir = std::env::temp_dir().join(format!("fucf-se-{}", uuid::Uuid::new_v4().simple()));
+        let store = Arc::new(crate::store::Store::open(&dir.join("s.json"), vec![]).unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        store.create_zone("example.com").unwrap();
+        let edge = Arc::new(Edge::new(store.clone(), Arc::new(crate::edge::cache::Cache::new(1 << 20)), Arc::new(crate::edge::waf::Waf::new()), vec![]).unwrap());
+        let code = r#"
+            import { EmailMessage } from "cloudflare:email";
+            export default {
+                async fetch(request, env) {
+                    const out = {};
+                    const raw = "From: Shop <hello@example.com>\r\nTo: x@dest.example\r\nSubject: hi\r\n\r\nhello\r\n";
+                    const attempt = async (key, f) => { try { out[key] = await f(); } catch (e) { out[key] = "error: " + (e && e.message || e); } };
+                    await attempt("unkeyed", () => env.MAILER.send(new EmailMessage("hello@example.com", "x@dest.example", raw)));
+                    await attempt("bytes", () => env.MAILER.send(new EmailMessage("hello@example.com", "x@dest.example", new TextEncoder().encode(raw))));
+                    await attempt("forged", () => __sendEmail(JSON.stringify({ binding: "NOPE", reply: false, from: "hello@example.com", to: ["x@dest.example"], bodyId: 0 })));
+                    await attempt("noReply", () => __sendEmail(JSON.stringify({ reply: true, from: "hello@example.com", to: ["x@dest.example"], bodyId: 0 })));
+                    out.kind = typeof env.MAILER.send;
+                    out.isClass = typeof EmailMessage;
+                    return Response.json(out);
+                },
+            }
+        "#;
+        let change = crate::store::WorkerChange {
+            script: Some(code.into()),
+            send_email_bindings: Some(std::collections::BTreeMap::from([("MAILER".into(), crate::items::SendEmailBinding::default())])),
+            ..Default::default()
+        };
+        let script = rt.block_on(store.change_worker_async(None, "mailer", change)).unwrap();
+        let info = ReqInfo { method: "GET".into(), host: "test.example".into(), path: "/".into(), ssl: true, ..Default::default() };
+        let call = |store: &Arc<crate::store::Store>| {
+            let resp = rt.block_on(run(edge.clone(), store.snapshot(), Arc::new(script.clone()), info.clone(), Bytes::new())).unwrap();
+            assert_eq!(resp.status(), 200);
+            let body = rt.block_on(http_body_util::BodyExt::collect(resp.into_body())).unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+        let v = call(&store);
+        assert_eq!((v["kind"].as_str(), v["isClass"].as_str()), (Some("function"), Some("function")), "{v}");
+        assert!(v["unkeyed"].as_str().unwrap().contains("DKIM"), "the zone has no key yet: {v}");
+        assert!(v["forged"].as_str().unwrap().contains("not a send_email binding"), "{v}");
+        assert!(v["noReply"].as_str().unwrap().contains("email handler"), "{v}");
+        // with a key the message is fine; this test node has no sending side to hand it to
+        let zone = store.list_zones()[0].id.clone();
+        let body = serde_json::json!({ "dkim_selector": "fucf", "dkim_private_key": crate::dkim::test_keys::rsa_2048() });
+        rt.block_on(crate::dkim::patch(&store, &zone, &body)).unwrap();
+        let v = call(&store);
+        for key in ["unkeyed", "bytes"] {
+            assert!(v[key].as_str().unwrap().contains("does not send mail"), "{key}: {v}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1347,6 +1465,7 @@ mod tests {
             d1_bindings: std::collections::BTreeMap::from([("DB".into(), d1.id.clone())]),
             hyperdrive_bindings: Default::default(),
             analytics_engine_bindings: Default::default(),
+            send_email_bindings: Default::default(),
             crons: vec!["*/5 * * * *".into()],
             workflow_bindings: Default::default(),
             created_on: String::new(),
@@ -1437,6 +1556,7 @@ mod tests {
             d1_bindings: Default::default(),
             hyperdrive_bindings: Default::default(),
             analytics_engine_bindings: Default::default(),
+            send_email_bindings: Default::default(),
             crons: Vec::new(),
             workflow_bindings: Default::default(),
             created_on: String::new(),
@@ -1493,6 +1613,7 @@ mod tests {
             d1_bindings: Default::default(),
             hyperdrive_bindings: Default::default(),
             analytics_engine_bindings: Default::default(),
+            send_email_bindings: Default::default(),
             crons: Vec::new(),
             workflow_bindings: Default::default(),
             created_on: String::new(),
@@ -1574,6 +1695,7 @@ mod tests {
             d1_bindings: std::collections::BTreeMap::from([("DB".into(), db_allowed.id)]),
             hyperdrive_bindings: Default::default(),
             analytics_engine_bindings: Default::default(),
+            send_email_bindings: Default::default(),
             crons: Vec::new(),
             workflow_bindings: Default::default(),
             created_on: String::new(),
@@ -1614,6 +1736,7 @@ mod tests {
             d1_bindings: Default::default(),
             hyperdrive_bindings: Default::default(),
             analytics_engine_bindings: Default::default(),
+            send_email_bindings: Default::default(),
             crons: Vec::new(),
             workflow_bindings: Default::default(),
             created_on: String::new(),
@@ -2069,6 +2192,7 @@ mod perf {
             d1_bindings: std::collections::BTreeMap::from([("AUTH_DB".into(), d1.into()), ("MAIL_DB".into(), d1.into())]),
             hyperdrive_bindings: Default::default(),
             analytics_engine_bindings: Default::default(),
+            send_email_bindings: Default::default(),
             crons: Vec::new(),
             workflow_bindings: Default::default(),
             created_on: String::new(),

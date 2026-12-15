@@ -82,8 +82,9 @@ pub struct AlertChannel {
     pub id: String,
     #[serde(default)]
     pub name: String,
-    /// `webhook` (a JSON POST to `url`) or `telegram` (a message from the bot
-    /// `bot_token` to `chat_id`).
+    /// `webhook` (a JSON POST to `url`), `telegram` (a message from the bot
+    /// `bot_token` to `chat_id`) or `email` (a mail to `email`, sent the way
+    /// the fleet sends mail, crate::mail_out).
     #[serde(default)]
     pub kind: String,
     #[serde(default = "yes")]
@@ -100,6 +101,11 @@ pub struct AlertChannel {
     /// The Telegram chat: a numeric id or `@channelname`.
     #[serde(default)]
     pub chat_id: String,
+    /// The mailbox an `email` channel writes to: a verified destination
+    /// address of the administrators (crate::mail_addresses). Left out
+    /// while empty, so older nodes see the channels they knew unchanged.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub email: String,
     #[serde(default)]
     pub created_on: String,
     #[serde(default)]
@@ -137,6 +143,7 @@ impl AlertChannel {
                 // a channel changing kind keeps no secret of the other kind
                 self.bot_token.clear();
                 self.chat_id.clear();
+                self.email.clear();
                 let url = self.url.trim().to_string();
                 let stored = same_kind.map(|o| o.url.clone()).filter(|u| !u.is_empty());
                 self.url = match stored {
@@ -149,6 +156,7 @@ impl AlertChannel {
             }
             "telegram" => {
                 self.url.clear();
+                self.email.clear();
                 let token = self.bot_token.trim().to_string();
                 let stored = same_kind.map(|o| o.bot_token.clone()).filter(|t| !t.is_empty());
                 self.bot_token = match stored {
@@ -162,8 +170,15 @@ impl AlertChannel {
                 self.chat_id = self.chat_id.trim().to_string();
                 check_chat_id(&self.chat_id)?;
             }
-            "" => return invalid("kind is required: webhook or telegram"),
-            other => return invalid(format!("unknown kind '{other}' (webhook or telegram)")),
+            "email" => {
+                (self.url, self.bot_token, self.chat_id) = (String::new(), String::new(), String::new());
+                if self.email.trim().is_empty() {
+                    return invalid("an email channel needs email: a verified destination address");
+                }
+                self.email = crate::items::check_mailbox("email", &self.email)?.to_ascii_lowercase();
+            }
+            "" => return invalid("kind is required: webhook, telegram or email"),
+            other => return invalid(format!("unknown kind '{other}' (webhook, telegram or email)")),
         }
         Ok(())
     }
@@ -694,9 +709,37 @@ pub async fn send(edge: &Edge, channel: &AlertChannel, text: &str, payload: &Val
             let body = json!({ "chat_id": channel.chat_id, "text": text, "disable_web_page_preview": true });
             post(edge, &url, body.to_string()).await
         }
+        "email" => send_mail(edge, channel, text).await,
         other => Err(format!("unknown kind '{other}'")),
     };
     result.map_err(|e| scrub(&e, channel))
+}
+
+/// The subject of an alert mail: the message's first two lines, short.
+fn mail_subject(text: &str) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("fucf");
+    let subject = match lines.next() {
+        Some(second) => format!("{first} · {second}"),
+        None => first.to_string(),
+    };
+    let mut out: String = subject.chars().take(120).collect();
+    if subject.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+/// An `email` channel's mail: only to a verified destination address of
+/// the administrators, from the zone the fleet's own mails come from.
+async fn send_mail(edge: &Edge, channel: &AlertChannel, text: &str) -> Result<(), String> {
+    if !edge.store.is_verified_destination(None, &channel.email) {
+        return Err("the address is not a verified destination address of the administrators: add and verify it on a zone's e-mail page first".into());
+    }
+    let out = crate::mail_out::own().ok_or("this node sends no mail")?;
+    let (key, subject) = (format!("alert {}", channel.id), mail_subject(text));
+    let sent = out.notify(&key, &channel.email, &subject, text);
+    tokio::time::timeout(std::time::Duration::from_secs(240), sent).await.map_err(|_| "timed out".to_string())?
 }
 
 /// Send one test message, enabled or not, whatever events it has.
@@ -1146,7 +1189,14 @@ mod tests {
         assert!(check(with("name", json!("x".repeat(65)))).is_err());
         assert!(check(with("name", json!("a\nb"))).is_err());
         assert!(check(with("kind", json!(""))).unwrap_err().contains("kind is required"));
-        assert!(check(with("kind", json!("email"))).unwrap_err().contains("unknown kind"));
+        assert!(check(with("kind", json!("sms"))).unwrap_err().contains("unknown kind"));
+        assert!(check(with("kind", json!("email"))).unwrap_err().contains("needs email"));
+        let mut mail = serde_json::from_value::<AlertChannel>(json!({ "name": "ops", "kind": "Email", "email": " Ops@Example.com ", "url": "https://hooks.example.com/x", "events": ["node_offline"] })).unwrap();
+        mail.validate(None).unwrap();
+        assert_eq!((mail.kind.as_str(), mail.email.as_str(), mail.url.as_str()), ("email", "ops@example.com", ""), "no secret of another kind kept");
+        assert!(check(json!({ "name": "ops", "kind": "email", "email": "not an address", "events": ["node_offline"] })).is_err());
+        assert_eq!(mail_subject("fucf 告警 · alerts from eu\n\n触发 · FIRING node_offline us\nmore"), "fucf 告警 · alerts from eu · 触发 · FIRING node_offline us");
+        assert_eq!(mail_subject(&"x".repeat(200)).chars().count(), 121);
         assert!(check(with("events", json!([]))).unwrap_err().contains("at least one"), "a channel told of nothing is refused");
         assert!(check(with("events", json!(["node_offline", "everything"]))).unwrap_err().contains("unknown event 'everything'"));
         assert!(check(with("events", json!([""]))).is_err());

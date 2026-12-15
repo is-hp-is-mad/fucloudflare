@@ -2334,9 +2334,10 @@ const ZONE = {
     const dkim = !e.has_dkim_private_key ? "转发出去的信用这个域名的密钥加 DKIM 签名，收件方能确认信由本域名转发、之后没被改动。私钥由你提供，保存后不再显示。"
       : `用选择器 <code>${esc(e.dkim_selector)}</code> 的 RSA ${esc(e.dkim_key_bits || "")} 位密钥签名（relaxed/relaxed，rsa-sha256）。${e.dkim_error ? "密钥读不出来，信会不带签名转发：" + esc(e.dkim_error) : e.dkim_published ? "DNS 里已有对应的公钥记录。" : "DNS 里还缺下面这条公钥记录。"}`;
     const dkimRecord = e.dkim_record ? `<p class="hint">公钥 TXT 记录 · 名称 <code>${esc(e.dkim_record.name)}</code></p><div class="secret">${esc(e.dkim_record.content)}</div>` : "";
+    const testMail = me.role === "admin" ? setRow("发测试信", "按机群自己发信的方式（管理员域名的 DKIM 签名，有发件节点时交给发件节点）发一封短信到你填的地址，看能不能收到、进不进垃圾箱。", btn("emailTest", "发测试信", {}, "sm")) : "";
     return { sub: "这个域名的收件开关与转发规则；由开启了 SMTP 监听的节点收取并按规则转发。", body:
       card("邮件路由", "", setRow("接收邮件", `开启后，发件服务器按 MX 记录把 ${esc(z.name)} 的邮件交给本平台节点，按下面的规则处理。`, sw("email_routing", z.settings.email_routing, "接收邮件")) +
-        setRow("DKIM 签名", dkim, btn("dkimEdit", e.has_dkim_private_key ? "更换" : "设置", {}, "sm") + (e.has_dkim_private_key ? btn("dkimDel", "移除", {}, "danger sm") : "")) + dkimRecord + dns + spfFix) +
+        setRow("DKIM 签名", dkim, btn("dkimEdit", e.has_dkim_private_key ? "更换" : "设置", {}, "sm") + (e.has_dkim_private_key ? btn("dkimDel", "移除", {}, "danger sm") : "")) + dkimRecord + dns + spfFix + testMail) +
       await ruleSection(z.id, "email") + destCard(dests) };
   },
   analytics: z => anView(z),
@@ -4056,7 +4057,12 @@ const A = {
       { dkim_selector: e.dkim_selector || "fucf" },
       v => { if (!v.dkim_selector) throw new Error("请填写选择器"); return api("PATCH", `/zones/${S.zone}/email`, v); });
   },
-  destAdd: () => openForm("添加转发目标地址", [{ k: "email", label: "邮箱", hint: "会收到一封带链接的信，点开后按“Verify”，邮件才会转发过去" }], {},
+  emailTest: () => openForm("发测试信", [{ k: "to", label: "收件邮箱" }], {}, async v => {
+    const r = await api("POST", "/email/test", v);
+    if (!r.sent) throw new Error("没发出去：" + (r.reason || "原因不明"));
+    toast(`已发出（发件人 ${r.from}，用了 ${r.ms} 毫秒），去收件箱和垃圾箱看看`);
+  }, false, { quiet: true }),
+  destAdd: () => openForm("添加转发目标地址", [{ k: "email", label: "邮箱", hint: "会收到一封带链接的信，点开后按“确认”，邮件才会转发过去" }], {},
     async v => destSent(await api("POST", "/email/routing/addresses", v))),
   destResend: async d => { destSent(await api("POST", "/email/routing/addresses", { email: d.email })); render(); },
   destVerify: async d => { await api("PATCH", `/email/routing/addresses/${d.id}`, { verified: true }); toast("已标为已验证"); render(); },
@@ -4317,7 +4323,7 @@ const A = {
   },
   workerEdit: async d => {
     const code = d.name ? await api("GET", "/workers/scripts/" + d.name) : 'export default {\n  async fetch(request, env, ctx) {\n    return new Response("hello from the edge");\n  }\n}\n';
-    const st = d.name ? await api("GET", `/workers/scripts/${d.name}/settings`) : { vars: {}, kv_bindings: {}, d1_bindings: {}, hyperdrive_bindings: {}, analytics_engine_bindings: {}, crons: [] };
+    const st = d.name ? await api("GET", `/workers/scripts/${d.name}/settings`) : { vars: {}, kv_bindings: {}, d1_bindings: {}, hyperdrive_bindings: {}, analytics_engine_bindings: {}, send_email_bindings: {}, crons: [] };
     openForm(d.name ? "编辑脚本 " + d.name : "新建脚本", [
       { k: "name", label: "名称", readonly: !!d.name, hint: "小写字母、数字、-、_" },
       { k: "code", label: "代码", type: "textarea", tall: 1 },
@@ -4327,12 +4333,13 @@ const A = {
       { k: "d1_bindings", label: "D1 绑定 { DB: database_id } (JSON)", type: "json" },
       { k: "hyperdrive_bindings", label: "Hyperdrive 绑定 { HYPERDRIVE: config_id } (JSON)", type: "json", hint: "脚本里用 env.HYPERDRIVE.query(sql, params) 查询" },
       { k: "analytics_engine_bindings", label: "Analytics Engine 绑定 { BINDING: dataset } (JSON)", type: "json", hint: "数据集名用小写字母、数字和 _；脚本里用 env.BINDING.writeDataPoint({ blobs, doubles, indexes })" },
+      { k: "send_email_bindings", label: "发信绑定 { BINDING: { destination_address, allowed_destination_addresses, allowed_sender_addresses } } (JSON)", type: "json", hint: "脚本里 import { EmailMessage } from \"cloudflare:email\"，再 await env.BINDING.send(new EmailMessage(from, to, raw))；发件地址要在本账户带 DKIM 的域名下，普通用户的 Worker 只能发给已验证的目标地址。都留空 {} 表示不限" },
       { k: "crons", label: "Cron 表达式（逗号分隔）", type: "list", spaced: 1, hint: "例如 */5 * * * *, 17 4 * * *" },
-    ], { name: d.name, code, vars: st.vars || {}, secret_vars: st.secret_vars || [], kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, analytics_engine_bindings: st.analytics_engine_bindings || {}, crons: st.crons || [] }, async v => {
+    ], { name: d.name, code, vars: st.vars || {}, secret_vars: st.secret_vars || [], kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, analytics_engine_bindings: st.analytics_engine_bindings || {}, send_email_bindings: st.send_email_bindings || {}, crons: st.crons || [] }, async v => {
       const name = String(v.name || "").trim();
       if (!name) throw new Error("脚本名称不能为空");
       await api("PUT", "/workers/scripts/" + encodeURIComponent(name), v.code, true);
-      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, secret_vars: (v.secret_vars || []).filter(n => Object.prototype.hasOwnProperty.call(v.vars || {}, n)), kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, hyperdrive_bindings: v.hyperdrive_bindings, analytics_engine_bindings: v.analytics_engine_bindings, crons: v.crons });
+      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, secret_vars: (v.secret_vars || []).filter(n => Object.prototype.hasOwnProperty.call(v.vars || {}, n)), kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, hyperdrive_bindings: v.hyperdrive_bindings, analytics_engine_bindings: v.analytics_engine_bindings, send_email_bindings: v.send_email_bindings, crons: v.crons });
     }, true);
   },
   workerDel: d => del("/workers/scripts/" + d.name, "脚本 " + d.name),
@@ -4478,7 +4485,7 @@ async function viewAlerts() {
   const [channels, act] = await Promise.all([api("GET", "/alerts/channels"), api("GET", "/alerts/active")]);
   C.alertCh = channels;
   const admin = me.role === "admin";
-  const how = c => c.kind === "telegram" ? `Telegram · <span class="mono">${esc(c.chat_id)}</span>` : `Webhook · <span class="mono">${esc(c.url)}</span>`;
+  const how = c => c.kind === "telegram" ? `Telegram · <span class="mono">${esc(c.chat_id)}</span>` : c.kind === "email" ? `邮件 · <span class="mono">${esc(c.email)}</span>` : `Webhook · <span class="mono">${esc(c.url)}</span>`;
   const active = card(`触发中 <span class="cnt">${act.alerts.length}</span>`, act.checked_at ? `<span class="hint">上次检查 ${when(act.checked_at)}</span>` : "",
     act.evaluating ? table([
       { label: "事件", fmt: a => `<span class="tag bad">${esc(ALERT_EV[a.event] || a.event)}</span>` },
@@ -4492,17 +4499,18 @@ async function viewAlerts() {
     { label: "事件", fmt: c => chips(c.events.map(e => ALERT_EV[e] || e)) },
     { label: "状态", fmt: c => (c.enabled ? '<span class="st ok">启用</span>' : '<span class="st">停用</span>') },
   ], channels, admin ? c => lk("alertTest", "发送测试", { id: c.id }) + rowActs("alertEdit", "alertDel", { id: c.id }) : null,
-    `<b>还没有告警通道</b>添加一个 Webhook 或 Telegram 机器人，出事时会主动通知。${admin ? "<br><br>" + btn("alertEdit", "添加通道", {}, "pri") : ""}`));
+    `<b>还没有告警通道</b>添加一个 Webhook、Telegram 机器人或邮箱，出事时会主动通知。${admin ? "<br><br>" + btn("alertEdit", "添加通道", {}, "pri") : ""}`));
   return { title: "告警", sub: "每 30 秒检查一次机群：触发和恢复时各通知一次，持续触发每 6 小时再提醒一次。通道里的令牌和 Webhook 地址不会显示出来。",
     acts: admin ? btn("alertEdit", "添加通道", {}, "pri") : "", body: active + list };
 }
 Object.assign(A, {
   alertEdit: d => openForm(d.id ? "编辑告警通道" : "添加告警通道", [
     { k: "name", label: "名称" },
-    { k: "kind", label: "方式", type: "select", options: [["webhook", "Webhook（POST JSON）"], ["telegram", "Telegram 机器人"]] },
+    { k: "kind", label: "方式", type: "select", options: [["webhook", "Webhook（POST JSON）"], ["telegram", "Telegram 机器人"], ["email", "邮件"]] },
     { k: "url", label: "Webhook URL（只限 https）", hint: d.id ? "显示的是打码后的地址，原样保存即保留原来的地址" : "收到的 JSON 含 node、alerts（event、subject、state、message）和 text" },
     { k: "bot_token", label: "Telegram 机器人令牌", type: "password", auto: "new-password", hint: d.id ? "*** 表示保留原来的令牌" : "BotFather 给的 <id>:<secret>" },
     { k: "chat_id", label: "Telegram chat id", hint: "数字 id（群组和频道是负数）或 @频道名" },
+    { k: "email", label: "收件邮箱", hint: "要先在邮件转发的目标地址里验证过（管理员的地址）；从带 DKIM 的管理员域名发出" },
     { k: "events", label: "通知哪些事件", type: "multi", options: ALERT_EVENTS },
     { k: "enabled", label: "启用", type: "check", def: true },
   ], d.id ? byId("alertCh", d.id) : { kind: "webhook", events: ALERT_EVENTS.map(e => e[0]) },
@@ -5296,6 +5304,17 @@ window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); }
 // a text between tags with its spaces folded, "{}" where a template puts a value.
 // <i18n-dict>
 const I18N_EN = {
+  "发测试信": "Send a test message",
+  "按机群自己发信的方式（管理员域名的 DKIM 签名，有发件节点时交给发件节点）发一封短信到你填的地址，看能不能收到、进不进垃圾箱。": "Sends a short message to the address you give, the way the fleet sends its own mail (signed by an administrators' zone, handed to a sending node when there is one), to see whether it arrives and whether it lands in spam.",
+  "收件邮箱": "Recipient address",
+  "没发出去：": "Not sent: ",
+  "原因不明": "reason unknown",
+  "已发出（发件人 {}，用了 {} 毫秒），去收件箱和垃圾箱看看": "Sent (from {}, in {} ms): look in the inbox and the spam folder",
+  "发信绑定 { BINDING: { destination_address, allowed_destination_addresses, allowed_sender_addresses } } (JSON)": "Send email bindings { BINDING: { destination_address, allowed_destination_addresses, allowed_sender_addresses } } (JSON)",
+  "脚本里 import { EmailMessage } from \"cloudflare:email\"，再 await env.BINDING.send(new EmailMessage(from, to, raw))；发件地址要在本账户带 DKIM 的域名下，普通用户的 Worker 只能发给已验证的目标地址。都留空 {} 表示不限": "In the script: import { EmailMessage } from \"cloudflare:email\", then await env.BINDING.send(new EmailMessage(from, to, raw)). The sender must be an address of a zone of this account with a DKIM key; a user's Worker sends only to verified destination addresses. Empty {} means no limit",
+  "邮件 ·": "Email ·",
+  "邮件": "Email",
+  "要先在邮件转发的目标地址里验证过（管理员的地址）；从带 DKIM 的管理员域名发出": "It has to be a verified destination address (of the administrators); mail comes from an administrators' zone with a DKIM key",
   "系统设置": "System settings",
   "IPv4 和 IPv6": "IPv4 and IPv6",
   "只用 IPv4": "IPv4 only",
@@ -7381,7 +7400,7 @@ const I18N_EN = {
   "未加密的 RSA 私钥，PKCS#8 格式，2048 到 4096 位，如 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 的输出；保存后不再显示": "An unencrypted RSA private key in PKCS#8, 2048 to 4096 bits, such as the output of openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048; never shown again after saving",
   "请填写选择器": "Enter the selector",
   "添加转发目标地址": "Add a forwarding destination",
-  "会收到一封带链接的信，点开后按“Verify”，邮件才会转发过去": "It gets a mail with a link; once \"Verify\" is pressed on the page it opens, mail is forwarded there",
+  "会收到一封带链接的信，点开后按“确认”，邮件才会转发过去": "It gets a mail with a link; once \"Confirm\" is pressed on the page it opens, mail is forwarded there",
   "已标为已验证": "Marked as verified",
   "之后转发到这个地址的邮件会被退回，直到重新添加并验证。": "Mail forwarded to this address will bounce from now on, until it is added and verified again.",
   "移除 DKIM 密钥？": "Remove the DKIM key?",
@@ -7653,7 +7672,7 @@ const I18N_EN = {
   "发送测试": "Send test",
   "添加通道": "Add channel",
   "还没有告警通道": "No alert channels yet",
-  "添加一个 Webhook 或 Telegram 机器人，出事时会主动通知。{}": "Add a webhook or a Telegram bot to be told when something happens. {}",
+  "添加一个 Webhook、Telegram 机器人或邮箱，出事时会主动通知。{}": "Add a webhook, a Telegram bot or a mailbox to be told when something happens. {}",
   "每 30 秒检查一次机群：触发和恢复时各通知一次，持续触发每 6 小时再提醒一次。通道里的令牌和 Webhook 地址不会显示出来。": "Checks the fleet every 30 seconds: notifies once when an alert fires and once when it resolves, and reminds every 6 hours while it keeps firing. Tokens and webhook addresses of channels are never shown.",
   "编辑告警通道": "Edit alert channel",
   "添加告警通道": "Add alert channel",
