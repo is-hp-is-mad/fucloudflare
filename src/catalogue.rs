@@ -421,6 +421,7 @@ routes! {
     }
     "E-mail routing" {
         GET "/email/status" "This node's SMTP listener, host names, relay and recent activity";
+        POST "/email/test" "Send a short test message to an address, the way the fleet sends its own mail";
         GET "/zones/{zone_id}/email" "The zone's e-mail routing: rules, MX, SPF and DKIM";
         PATCH "/zones/{zone_id}/email" "Set, change or remove the zone's DKIM key";
         GET "/zones/{zone_id}/email/rules" "List e-mail routing rules";
@@ -547,7 +548,7 @@ routes! {
     }
     "Alerts" {
         GET "/alerts/channels" "List alert channels (secrets masked)";
-        POST "/alerts/channels" "Create an alert channel (webhook or Telegram)";
+        POST "/alerts/channels" "Create an alert channel (webhook, Telegram or e-mail)";
         GET "/alerts/channels/{channel_id}" "One alert channel";
         PUT "/alerts/channels/{channel_id}" "Change an alert channel (as PATCH)";
         PATCH "/alerts/channels/{channel_id}" "Change an alert channel";

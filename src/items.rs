@@ -924,6 +924,11 @@ pub struct WorkerScript {
     /// configuration version stays the one nodes without workflows compute.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workflow_bindings: BTreeMap<String, String>,
+    /// Send-email bindings (Cloudflare's `send_email`): binding name -> what
+    /// it may send (crate::mail_out::worker_mail). Left out while empty,
+    /// like the Hyperdrive ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub send_email_bindings: BTreeMap<String, SendEmailBinding>,
     pub created_on: String,
     pub modified_on: String,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
@@ -943,6 +948,62 @@ impl WorkerScript {
     /// The names of the variables that hold secrets ([`Self::is_secret_var`]).
     pub fn secret_var_names(&self) -> Vec<&str> {
         self.vars.keys().map(String::as_str).filter(|n| self.is_secret_var(n)).collect()
+    }
+}
+
+/// A Worker's `send_email` binding, as Cloudflare's `wrangler.toml` writes
+/// it. Empty lists mean no limit beyond the fleet's own: the sender is an
+/// address of a zone of the Worker's owner, with a DKIM key, and a user's
+/// Worker sends only to that user's verified destination addresses.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SendEmailBinding {
+    /// Every message goes to this address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_address: Option<String>,
+    /// Messages go only to these addresses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_destination_addresses: Vec<String>,
+    /// Messages come only from these addresses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_sender_addresses: Vec<String>,
+}
+
+impl SendEmailBinding {
+    /// The binding with its addresses checked and lower-cased.
+    pub fn checked(mut self) -> Result<SendEmailBinding, StoreError> {
+        let one = |what: &str, a: &str| check_mailbox(what, a).map(|a| a.to_ascii_lowercase());
+        if let Some(d) = &self.destination_address {
+            self.destination_address = Some(one("destination_address", d)?);
+        }
+        for (what, list) in [("allowed_destination_addresses", &mut self.allowed_destination_addresses), ("allowed_sender_addresses", &mut self.allowed_sender_addresses)] {
+            if list.len() > 100 {
+                return invalid(format!("{what}: at most 100 addresses"));
+            }
+            let mut out = Vec::new();
+            for a in list.iter() {
+                let a = one(what, a)?;
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+            *list = out;
+        }
+        Ok(self)
+    }
+
+    /// May a message go from `from` to `to` through this binding?
+    pub fn allows(&self, from: &str, to: &str) -> Result<(), String> {
+        let (from, to) = (from.to_ascii_lowercase(), to.to_ascii_lowercase());
+        if !self.allowed_sender_addresses.is_empty() && !self.allowed_sender_addresses.contains(&from) {
+            return Err(format!("the binding does not send from {from}"));
+        }
+        if self.destination_address.as_ref().is_some_and(|d| *d != to) {
+            return Err(format!("the binding sends only to its destination_address, not {to}"));
+        }
+        if !self.allowed_destination_addresses.is_empty() && !self.allowed_destination_addresses.contains(&to) {
+            return Err(format!("{to} is not one of the binding's allowed_destination_addresses"));
+        }
+        Ok(())
     }
 }
 

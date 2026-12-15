@@ -3697,6 +3697,9 @@ nine tenths of the cap. Both counts are in the status.
 
 ```
 GET    /email/status                      this node's SMTP listener, host names, relay and recent activity
+POST   /email/test                        {"to"}: send a short test message the way the fleet sends its own mail;
+                                           administrators only; {"sent": true, "from", "ms"}, {"sent": false, "reason"} when the
+                                           exchanger refused it, 400 when nothing can send it (no DKIM key, no sending side)
 GET    /zones/{id}/email                  whether routing is on, the rules, the zone's MX and SPF, its DKIM key, and
                                            "needed_records"
 PATCH  /zones/{id}/email                  {"dkim_selector", "dkim_private_key"}: set, change or remove the DKIM key;
@@ -3785,6 +3788,47 @@ destination's exchanger, or through `--mail-relay`).
   `spf_suggested` and `spf_missing_senders` when the one it has lacks them; change that record,
   do not add a second), and a DMARC record (`p=none`) once there are sending nodes.
 - A node marked to send has to be a `peer` (an accelerate node has no fleet token).
+
+#### Sending from Workers
+
+A Worker sends mail with a `send_email` binding, as on Cloudflare:
+
+```
+PATCH /workers/scripts/{name}/settings   {"send_email_bindings": {"MAILER": {"destination_address": null,
+                                          "allowed_destination_addresses": [], "allowed_sender_addresses": []}}}
+```
+
+```js
+import { EmailMessage } from "cloudflare:email";
+
+export default {
+  async fetch(request, env) {
+    const raw = "From: Shop <hello@example.com>\r\nTo: you@example.net\r\nSubject: Hi\r\n" +
+                "Content-Type: text/plain; charset=utf-8\r\n\r\nHello\r\n";
+    const { messageId } = await env.MAILER.send(new EmailMessage("hello@example.com", "you@example.net", raw));
+    return new Response(messageId);
+  },
+};
+```
+
+- `destination_address` limits the binding to that one recipient; `allowed_destination_addresses`
+  and `allowed_sender_addresses`, when not empty, to those. At most 10 bindings a Worker; a name
+  may not be one of its other bindings'.
+- The sender has to be an address of a zone of the Worker's account (any zone for an
+  administrators' Worker) that has a DKIM key; the message is signed with it.
+- The raw message (a string, an `ArrayBuffer`, a typed array or a `Response`) needs exactly one
+  `From` naming the sender. `Date`, `Message-ID` and `MIME-Version` are added when missing. At most
+  25 MiB, 1 to 50 recipients.
+- A user's Worker sends only to verified destination addresses of its account (as forwarding
+  does), at most 200 recipients an hour per node; an administrators' Worker to any address, at most
+  1000 an hour per node.
+- `send()` resolves when the destination's exchanger (or a sending node, see above) took the
+  message, with `{messageId}`; it throws with the reason otherwise (a 20 second limit). It counts
+  as a subrequest.
+
+In an `email` handler, `message.reply(new EmailMessage(message.to, message.from, raw))` answers
+the sender: only from the address the mail came to, only to its sender (not to a bounce), at most
+10 replies an hour per sender per node.
 
 #### DKIM
 
@@ -4425,8 +4469,8 @@ is told again.
 
 ```
 GET    /alerts/channels
-POST   /alerts/channels                   {"name", "kind": "webhook|telegram", "enabled", "events": [...],
-                                           "url" (webhook), "bot_token", "chat_id" (telegram)}
+POST   /alerts/channels                   {"name", "kind": "webhook|telegram|email", "enabled", "events": [...],
+                                           "url" (webhook), "bot_token", "chat_id" (telegram), "email" (email)}
 GET    /alerts/channels/{id}
 PUT    /alerts/channels/{id}  PATCH       the fields given change (PUT and PATCH alike)
 DELETE /alerts/channels/{id}
@@ -4443,6 +4487,11 @@ GET    /alerts/active                     {"evaluating", "checked_at", "alerts":
 - `bot_token` is the token BotFather gives (`<bot id>:<secret>`); `chat_id` is a numeric chat id
   (negative for groups and channels) or `@channelname`. Messages go to the Bot API's `sendMessage`
   as plain text.
+- An `email` channel mails the alert text to one address, from `noreply@` an administrators' zone
+  with a DKIM key (as verification links are, so through the sending nodes when there are any).
+  The address has to be a verified destination address of the administrators
+  ([destination addresses](#destination-addresses)); one channel mails at most 30 messages an hour
+  per node.
 - At most 20 channels. Writes need an administrator (editors and viewers read); tokens need
   Notifications Read / Write, which Fleet permissions do not include.
 - Secrets never come back: `url` shows as `https://host/***` and `bot_token` as `***`. Sending the

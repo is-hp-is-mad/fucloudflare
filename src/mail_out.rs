@@ -45,6 +45,14 @@ const PROBE_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Largest body `POST /replication/mail` takes: a message as SMTP takes it,
 /// with the trace line and the DKIM signature put on top.
 pub const MAX_HANDED: usize = crate::mail::MAX_MESSAGE + (256 << 10);
+/// Notices (alerts, tests) of one kind sent from a node in an hour.
+const NOTICES_PER_HOUR: u32 = 30;
+/// Messages the Workers of one user send in an hour, from a node.
+const USER_WORKER_MAILS_PER_HOUR: u32 = 200;
+/// Messages the administrators' Workers send in an hour, from a node.
+const ADMIN_WORKER_MAILS_PER_HOUR: u32 = 1000;
+/// Replies an email Worker sends one sender in an hour.
+const REPLIES_PER_HOUR: u32 = 10;
 /// Recipients one handed message may have (crate::mail batches per domain).
 const MAX_HANDED_TO: usize = crate::mail::MAX_RECIPIENTS;
 
@@ -127,6 +135,11 @@ static OWN: OnceLock<Arc<Outbound>> = OnceLock::new();
 /// Make `out` the one this node reports on.
 pub fn publish(out: Arc<Outbound>) {
     let _ = OWN.set(out);
+}
+
+/// This node's sending side, if it has one (a full node with the fleet's token).
+pub fn own() -> Option<Arc<Outbound>> {
+    OWN.get().cloned()
 }
 
 /// What this node's sending side says about itself (null on a node without one).
@@ -415,10 +428,58 @@ impl Outbound {
         if !self.allow(&format!("verify {account}"), 1, crate::mail_addresses::SENDS_PER_HOUR) {
             return Err("too many verification mails were sent for this account this hour: try again later".into());
         }
-        let message = crate::mail_addresses::verification_message(zone, to, link, chrono::Utc::now());
+        let brand = self.store.deployment().brand().to_string();
+        let (subject, text) = crate::mail_addresses::verification_text(&brand, to, link);
+        self.send_notice(zone, &brand, to, &subject, &text).await
+    }
+
+    /// Send a short notice of the fleet's own (a verification link, an
+    /// alert, a test) from `noreply@zone`, under the deployment's name,
+    /// signed by the zone's key: plain text in UTF-8.
+    pub async fn send_notice(&self, zone: &str, brand: &str, to: &str, subject: &str, text: &str) -> Result<(), String> {
+        let from = format!("noreply@{zone}");
+        let message = compose(brand, &from, to, subject, text, chrono::Utc::now());
         let data = crate::dkim::sign_forwarded(&self.store.snapshot(), zone, &message, chrono::Utc::now().timestamp().max(0) as u64);
         let domain = to.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
-        self.send(&domain, &format!("noreply@{zone}"), &[to.to_string()], &data).await.map_err(|e| e.message)
+        self.send(&domain, &from, &[to.to_string()], &data).await.map_err(|e| e.message)
+    }
+
+    /// A notice to an administrator (an alert, a test): from the zone
+    /// verification mails come from. Err when no zone can sign it.
+    pub async fn notify(&self, key: &str, to: &str, subject: &str, text: &str) -> Result<(), String> {
+        let zone = self.sending_zone(self.link.get().map(|l| l.panel_host.as_str())).ok_or("no zone of the administrators has a DKIM key to sign the mail with")?;
+        if !self.allow(&format!("notice {key}"), 1, NOTICES_PER_HOUR) {
+            return Err("too many of these mails were sent this hour: try again later".into());
+        }
+        let brand = self.store.deployment().brand().to_string();
+        self.send_notice(&zone, &brand, to, subject, text).await
+    }
+
+    /// A message a Worker sends (its `send_email` binding, or `message.reply()`
+    /// in an email handler), checked by [`worker_mail`]: signed by the
+    /// sender's zone and sent to each recipient domain in turn.
+    pub async fn send_worker_mail(&self, mail: WorkerMail) -> Result<(), String> {
+        let key = match &mail.allowance {
+            Allowance::Reply(to) => (format!("reply {to}"), REPLIES_PER_HOUR),
+            Allowance::Account(Some(owner)) => (format!("worker {owner}"), USER_WORKER_MAILS_PER_HOUR),
+            Allowance::Account(None) => ("worker administrators".to_string(), ADMIN_WORKER_MAILS_PER_HOUR),
+        };
+        if !self.allow(&key.0, mail.to.len() as u32, key.1) {
+            return Err("too many messages were sent this hour: try again later".into());
+        }
+        let data = crate::dkim::sign_forwarded(&self.store.snapshot(), &mail.zone, &mail.data, chrono::Utc::now().timestamp().max(0) as u64);
+        let mut by_domain: Vec<(String, Vec<String>)> = Vec::new();
+        for t in &mail.to {
+            let d = t.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase()).unwrap_or_default();
+            match by_domain.iter_mut().find(|(x, _)| *x == d) {
+                Some((_, list)) => list.push(t.clone()),
+                None => by_domain.push((d, vec![t.clone()])),
+            }
+        }
+        for (domain, to) in by_domain {
+            self.send(&domain, &mail.from, &to, &data).await.map_err(|e| e.message)?;
+        }
+        Ok(())
     }
 
     /// How this node sends, for the API and the fleet page.
@@ -475,6 +536,233 @@ impl Outbound {
         }
         "blocked"
     }
+}
+
+// ------------------------------------------------------ writing messages ----
+
+/// A header value as RFC 2047 encoded words when it is not plain ASCII
+/// (UTF-8, base64, at most 45 bytes a word so each stays under 76).
+pub fn encode_header(value: &str) -> String {
+    use base64::Engine;
+    if value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return value.to_string();
+    }
+    let mut words = Vec::new();
+    let mut chunk = String::new();
+    for c in value.chars() {
+        if chunk.len() + c.len_utf8() > 39 {
+            words.push(std::mem::take(&mut chunk));
+        }
+        chunk.push(c);
+    }
+    if !chunk.is_empty() {
+        words.push(chunk);
+    }
+    words.iter().map(|w| format!("=?UTF-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(w))).collect::<Vec<_>>().join("\r\n ")
+}
+
+/// `Name <address>`, the name quoted or encoded as it needs.
+fn mailbox_with_name(name: &str, address: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let name = name.trim();
+    if name.is_empty() {
+        return format!("<{address}>");
+    }
+    if name.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
+        return format!("\"{quoted}\" <{address}>");
+    }
+    format!("{} <{address}>", encode_header(name))
+}
+
+/// A plain-text message, UTF-8 in base64, with every header field a mail
+/// provider looks for (Date, Message-ID of the sender's domain, MIME).
+pub fn compose(name: &str, from: &str, to: &str, subject: &str, text: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<u8> {
+    use base64::Engine;
+    let domain = from.rsplit_once('@').map_or("localhost", |(_, d)| d);
+    let body: String = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(body.as_bytes());
+    let mut lines = String::new();
+    for chunk in encoded.as_bytes().chunks(76) {
+        lines.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        lines.push_str("\r\n");
+    }
+    format!(
+        "From: {from_field}\r\n\
+         To: <{to}>\r\n\
+         Subject: {subject}\r\n\
+         Date: {date}\r\n\
+         Message-ID: <{id}@{domain}>\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         Auto-Submitted: auto-generated\r\n\
+         \r\n\
+         {lines}",
+        from_field = mailbox_with_name(name, from),
+        subject = encode_header(subject),
+        date = now.to_rfc2822(),
+        id = uuid::Uuid::new_v4().simple(),
+    )
+    .into_bytes()
+}
+
+/// Whose hourly allowance a Worker's message uses.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Allowance {
+    /// A Worker of this owner (`None`: the administrators').
+    Account(Option<String>),
+    /// A reply to this sender, from an email Worker.
+    Reply(String),
+}
+
+/// A Worker's message, checked and ready to sign and send.
+#[derive(Debug, Clone)]
+pub struct WorkerMail {
+    pub zone: String,
+    pub from: String,
+    pub to: Vec<String>,
+    pub data: Vec<u8>,
+    pub allowance: Allowance,
+    /// The message's Message-ID, without its angle brackets.
+    pub message_id: String,
+}
+
+/// What a Worker may send.
+pub enum Sending<'a> {
+    /// Through its `send_email` binding.
+    Binding { owner: Option<&'a str>, binding: &'a crate::items::SendEmailBinding },
+    /// `message.reply()` to mail that came from `sender` to `recipient`.
+    Reply { sender: &'a str, recipient: &'a str },
+}
+
+/// The header block of a message and where its body starts.
+fn header_block(raw: &[u8]) -> Option<(&[u8], usize)> {
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    Some((&raw[..end + 2], end + 4))
+}
+
+/// Unfolded header fields: (lower-case name, value).
+fn header_fields(head: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(head);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.split("\r\n") {
+        if line.starts_with([' ', '\t']) {
+            if let Some(last) = out.last_mut() {
+                last.1.push(' ');
+                last.1.push_str(line.trim());
+            }
+        } else if let Some((k, v)) = line.split_once(':') {
+            out.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    out
+}
+
+/// The address in a From field: what is between `<` and `>`, else the whole.
+fn address_in(field: &str) -> String {
+    let inner = match (field.rfind('<'), field.rfind('>')) {
+        (Some(a), Some(b)) if a < b => &field[a + 1..b],
+        _ => field,
+    };
+    inner.trim().to_ascii_lowercase()
+}
+
+/// Check what a Worker asks to send and get it ready: the sender is an
+/// address of a zone of the Worker's owner with a DKIM key (an
+/// administrators' Worker: of any zone), and the message's one From names
+/// it, so that the zone's signature lines up with what a reader sees
+/// (DMARC); a user's Worker sends only to that user's verified destination
+/// addresses, as Cloudflare's binding does; a reply goes only back to the
+/// sender, from the address the mail came to. A missing Date or Message-ID
+/// is added, bare line feeds become CRLF. Err: why not, for the script.
+pub fn worker_mail(store: &Store, how: Sending, from: &str, to: &[String], raw: &[u8], now: chrono::DateTime<chrono::Utc>) -> Result<WorkerMail, String> {
+    let why = |e: crate::store::StoreError| match e {
+        crate::store::StoreError::Invalid(why) => why,
+        _ => "not an e-mail address".to_string(),
+    };
+    let from = crate::items::check_mailbox("from", from).map_err(why)?.to_ascii_lowercase();
+    if to.is_empty() || to.len() > MAX_HANDED_TO {
+        return Err(format!("a message goes to 1 to {MAX_HANDED_TO} recipients"));
+    }
+    let mut checked = Vec::new();
+    for t in to {
+        let t = crate::items::check_mailbox("to", t).map_err(why)?.to_ascii_lowercase();
+        if !checked.contains(&t) {
+            checked.push(t);
+        }
+    }
+    let domain = from.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
+    let snap = store.snapshot();
+    let Some(zone) = snap.find_zone(&domain) else { return Err(format!("{from} is not an address of a zone here")) };
+    let zone_name = zone.zone.name.clone();
+    if zone.zone.email_dkim.is_none() {
+        return Err(format!("the zone {zone_name} has no DKIM key: add one on its e-mail page first"));
+    }
+    let allowance = match how {
+        Sending::Binding { owner, binding } => {
+            if owner.is_some() && zone.zone.owner.as_deref() != owner {
+                return Err(format!("{from} is not an address of a zone of this Worker's account"));
+            }
+            for t in &checked {
+                binding.allows(&from, t)?;
+                if owner.is_some() && !store.is_verified_destination(owner, t) {
+                    return Err(format!("{t} is not a verified destination address of this account"));
+                }
+            }
+            Allowance::Account(owner.map(str::to_string))
+        }
+        Sending::Reply { sender, recipient } => {
+            if sender.is_empty() {
+                return Err("a bounce is not replied to".into());
+            }
+            if !from.eq_ignore_ascii_case(recipient) {
+                return Err(format!("a reply comes from the address the mail came to ({recipient})"));
+            }
+            if checked.len() != 1 || !checked[0].eq_ignore_ascii_case(sender) {
+                return Err(format!("a reply goes only to the sender ({sender})"));
+            }
+            Allowance::Reply(sender.to_ascii_lowercase())
+        }
+    };
+    if raw.len() > crate::mail::MAX_MESSAGE {
+        return Err("the message is too big".into());
+    }
+    // CRLF line ends throughout
+    let mut data = Vec::with_capacity(raw.len() + 256);
+    let mut prev = 0u8;
+    for &b in raw {
+        if b == b'\n' && prev != b'\r' {
+            data.push(b'\r');
+        }
+        data.push(b);
+        prev = b;
+    }
+    let Some((head, _)) = header_block(&data) else { return Err("the message has no header block (header fields, an empty line, the body)".into()) };
+    let fields = header_fields(head);
+    let froms: Vec<&String> = fields.iter().filter(|(n, _)| n == "from").map(|(_, v)| v).collect();
+    if froms.len() != 1 || address_in(froms[0]) != from {
+        return Err(format!("the message needs one From header field naming {from}"));
+    }
+    let mut extra = String::new();
+    if !fields.iter().any(|(n, _)| n == "date") {
+        extra.push_str(&format!("Date: {}\r\n", now.to_rfc2822()));
+    }
+    let message_id = match fields.iter().find(|(n, _)| n == "message-id") {
+        Some((_, v)) => v.trim().trim_start_matches('<').trim_end_matches('>').to_string(),
+        None => {
+            let id = format!("{}@{domain}", uuid::Uuid::new_v4().simple());
+            extra.push_str(&format!("Message-ID: <{id}>\r\n"));
+            id
+        }
+    };
+    if !fields.iter().any(|(n, _)| n == "mime-version") && fields.iter().any(|(n, _)| n == "content-type") {
+        extra.push_str("MIME-Version: 1.0\r\n");
+    }
+    if !extra.is_empty() {
+        data.splice(0..0, extra.into_bytes());
+    }
+    Ok(WorkerMail { zone: zone_name, from, to: checked, data, allowance, message_id })
 }
 
 async fn connect(addr: (&str, u16)) -> Result<TcpStream, Failure> {
@@ -606,6 +894,16 @@ async fn hand_to(link: &PeerLink, node: &crate::items::EdgeNode, domain: &str, f
     Err(miss)
 }
 
+/// Tests: the text of a message made by [`compose`] (after any field put
+/// in front, such as a DKIM-Signature), its base64 body decoded.
+#[cfg(test)]
+pub(crate) fn text_of(data: &str) -> String {
+    use base64::Engine;
+    let body = data.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    let squeezed: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    String::from_utf8(base64::engine::general_purpose::STANDARD.decode(squeezed).unwrap()).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,5 +991,138 @@ mod tests {
         assert!(!e.permanent && !e.message.contains("us") && !e.message.contains("192.0.2"), "{e:?}");
         assert_eq!(jp.status()["way"], "senders");
         assert_eq!(jp.status()["failed"], 1);
+    }
+
+    fn keyed_store() -> (Arc<Store>, String) {
+        let store = Arc::new(temp_store());
+        let zone = store.create_zone("example.com").unwrap().id;
+        (store, zone)
+    }
+
+    async fn with_key(store: &Store, zone: &str) {
+        let body = json!({ "dkim_selector": "fucf", "dkim_private_key": crate::dkim::test_keys::rsa_2048() });
+        crate::dkim::patch(store, zone, &body).await.unwrap();
+    }
+
+    #[test]
+    fn a_notice_is_plain_text_utf8_with_the_fields_providers_look_for() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-15T23:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        let data = String::from_utf8(compose("fucloudflare", "noreply@example.com", "a@b.example", "fucloudflare：确认邮件转发地址 / Confirm", "第一行\nline two\n", now)).unwrap();
+        let head = data.split_once("\r\n\r\n").unwrap().0;
+        assert!(head.starts_with("From: \"fucloudflare\" <noreply@example.com>\r\nTo: <a@b.example>\r\nSubject: =?UTF-8?B?"), "{head}");
+        assert!(head.contains("\r\nDate: Tue, 15 Dec 2026 23:00:00 +0000\r\n"), "{head}");
+        assert!(head.contains("@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n"), "{head}");
+        assert!(data.lines().all(|l| l.len() <= 78), "short lines");
+        assert_eq!(text_of(&data), "第一行\r\nline two\r\n");
+        // headers: plain ASCII as it is, anything else in encoded words of whole characters
+        assert_eq!(encode_header("Hello"), "Hello");
+        let long = "确认".repeat(20);
+        let encoded = encode_header(&long);
+        let words: Vec<&str> = encoded.split("\r\n ").collect();
+        assert!(words.len() > 1 && words.iter().all(|w| w.starts_with("=?UTF-8?B?") && w.ends_with("?=") && w.len() <= 75), "{encoded}");
+        let back: String = words.iter().map(|w| {
+            use base64::Engine;
+            String::from_utf8(base64::engine::general_purpose::STANDARD.decode(&w[10..w.len() - 2]).unwrap()).unwrap()
+        }).collect();
+        assert_eq!(back, long);
+        assert_eq!(mailbox_with_name("", "a@b.example"), "<a@b.example>");
+        assert_eq!(mailbox_with_name("A \"B\"\r\n", "a@b.example"), "\"A \\\"B\\\"\" <a@b.example>");
+        assert!(mailbox_with_name("中文", "a@b.example").starts_with("=?UTF-8?B?"));
+    }
+
+    #[tokio::test]
+    async fn what_a_worker_may_send_and_to_whom() {
+        let (store, zone) = keyed_store();
+        let now = chrono::Utc::now();
+        let raw = b"From: Shop <hello@example.com>\nTo: x@dest.example\nSubject: hi\n\nhello\n";
+        let to = |a: &str| vec![a.to_string()];
+        let open = crate::items::SendEmailBinding::default();
+        let admins = Sending::Binding { owner: None, binding: &open };
+        // a zone without a key sends nothing: the signature is what makes it the zone's
+        let e = worker_mail(&store, Sending::Binding { owner: None, binding: &open }, "hello@example.com", &to("x@dest.example"), raw, now).unwrap_err();
+        assert!(e.contains("DKIM"), "{e}");
+        with_key(&store, &zone).await;
+        let m = worker_mail(&store, admins, "Hello@Example.com", &to("X@dest.example"), raw, now).unwrap();
+        assert_eq!((m.zone.as_str(), m.from.as_str(), m.to.clone(), m.allowance.clone()), ("example.com", "hello@example.com", to("x@dest.example"), Allowance::Account(None)));
+        let data = String::from_utf8(m.data.clone()).unwrap();
+        assert!(data.starts_with("Date: ") && data.contains(&format!("\r\nMessage-ID: <{}>\r\n", m.message_id)), "{data}");
+        assert!(data.ends_with("From: Shop <hello@example.com>\r\nTo: x@dest.example\r\nSubject: hi\r\n\r\nhello\r\n"), "CRLF throughout: {data:?}");
+        // a sender outside the fleet's zones, a From that is not the sender, two Froms, no header
+        for (from, raw) in [
+            ("a@elsewhere.example", &raw[..]),
+            ("other@example.com", &raw[..]),
+            ("hello@example.com", &b"From: hello@example.com\r\nFrom: x@y.example\r\n\r\nhi\r\n"[..]),
+            ("hello@example.com", &b"no header at all"[..]),
+        ] {
+            assert!(worker_mail(&store, Sending::Binding { owner: None, binding: &open }, from, &to("x@dest.example"), raw, now).is_err(), "{from}");
+        }
+        assert!(worker_mail(&store, Sending::Binding { owner: None, binding: &open }, "hello@example.com", &[], raw, now).is_err());
+        // the binding's own limits
+        let only = crate::items::SendEmailBinding { destination_address: Some("boss@dest.example".into()), ..Default::default() };
+        assert!(worker_mail(&store, Sending::Binding { owner: None, binding: &only }, "hello@example.com", &to("x@dest.example"), raw, now).is_err());
+        assert!(worker_mail(&store, Sending::Binding { owner: None, binding: &only }, "hello@example.com", &to("boss@dest.example"), raw, now).is_ok());
+        // a user's Worker: only from that user's zones, only to that user's verified addresses
+        let user = Sending::Binding { owner: Some("u1"), binding: &open };
+        let e = worker_mail(&store, user, "hello@example.com", &to("x@dest.example"), raw, now).unwrap_err();
+        assert!(e.contains("account"), "{e}");
+        store.set_zone_owner_async(&zone, Some("u1".into()), false).await.unwrap();
+        let e = worker_mail(&store, Sending::Binding { owner: Some("u1"), binding: &open }, "hello@example.com", &to("x@dest.example"), raw, now).unwrap_err();
+        assert!(e.contains("verified"), "{e}");
+        store.add_verified_email_address(Some("u1"), "x@dest.example");
+        let m = worker_mail(&store, Sending::Binding { owner: Some("u1"), binding: &open }, "hello@example.com", &to("x@dest.example"), raw, now).unwrap();
+        assert_eq!(m.allowance, Allowance::Account(Some("u1".into())));
+        // a reply: from the address the mail came to, back to its sender only
+        let reply = |sender: &'static str| Sending::Reply { sender, recipient: "hello@example.com" };
+        let ok = worker_mail(&store, reply("alice@sender.example"), "hello@example.com", &to("Alice@sender.example"), b"From: hello@example.com\r\nMessage-ID: <r1@example.com>\r\n\r\nthanks\r\n", now).unwrap();
+        assert_eq!((ok.allowance, ok.message_id.as_str()), (Allowance::Reply("alice@sender.example".into()), "r1@example.com"));
+        assert!(worker_mail(&store, reply("alice@sender.example"), "hello@example.com", &to("bob@sender.example"), raw, now).is_err());
+        assert!(worker_mail(&store, reply(""), "hello@example.com", &to("x@dest.example"), raw, now).is_err(), "not to a bounce");
+    }
+
+    #[tokio::test]
+    async fn worker_mail_goes_out_signed_and_keeps_to_its_allowance() {
+        let (store, zone) = keyed_store();
+        with_key(&store, &zone).await;
+        let (mx, taken) = crate::mail::tests::exchanger().await;
+        let out = Outbound::new(store.clone(), vec![], None).unwrap().named("us").sending_to(mx);
+        let open = crate::items::SendEmailBinding::default();
+        let raw = b"From: hello@example.com\r\nTo: a@one.example\r\nSubject: hi\r\n\r\nhello\r\n";
+        let to = vec!["a@one.example".to_string(), "b@two.example".to_string()];
+        let m = worker_mail(&store, Sending::Binding { owner: None, binding: &open }, "hello@example.com", &to, raw, chrono::Utc::now()).unwrap();
+        out.send_worker_mail(m).await.unwrap();
+        let got = taken.lock().unwrap().clone();
+        assert_eq!(got.len(), 2, "one delivery per recipient domain");
+        for (from, _, data) in &got {
+            assert_eq!(from, "hello@example.com");
+            assert!(data.starts_with("DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com;"), "{data}");
+            crate::dkim::verify(data.as_bytes(), &crate::dkim::test_keys::rsa_2048_public()).unwrap();
+        }
+        // replies to one sender: only a few an hour
+        for i in 0..REPLIES_PER_HOUR {
+            let m = worker_mail(&store, Sending::Reply { sender: "s@sender.example", recipient: "hello@example.com" }, "hello@example.com", &["s@sender.example".to_string()], raw, chrono::Utc::now()).unwrap();
+            assert!(out.send_worker_mail(m).await.is_ok(), "{i}");
+        }
+        let m = worker_mail(&store, Sending::Reply { sender: "s@sender.example", recipient: "hello@example.com" }, "hello@example.com", &["s@sender.example".to_string()], raw, chrono::Utc::now()).unwrap();
+        assert!(out.send_worker_mail(m).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_notice_goes_from_the_administrators_zone_signed() {
+        let (store, zone) = keyed_store();
+        let (mx, taken) = crate::mail::tests::exchanger().await;
+        let out = Outbound::new(store.clone(), vec![], None).unwrap().named("us").sending_to(mx);
+        assert!(out.notify("test", "a@dest.example", "s", "t").await.is_err(), "no zone has a key");
+        with_key(&store, &zone).await;
+        out.notify("test", "a@dest.example", "测试信 / Test", "你好\nhello").await.unwrap();
+        let (from, to, data) = taken.lock().unwrap().pop().unwrap();
+        assert_eq!((from.as_str(), to), ("noreply@example.com", vec!["a@dest.example".to_string()]));
+        crate::dkim::verify(data.as_bytes(), &crate::dkim::test_keys::rsa_2048_public()).unwrap();
+        assert!(data.contains("From: \"fucloudflare\" <noreply@example.com>"), "the deployment's name: {data}");
+        assert_eq!(text_of(&data), "你好\r\nhello");
+        for _ in 1..NOTICES_PER_HOUR {
+            out.notify("test", "a@dest.example", "s", "t").await.unwrap();
+        }
+        assert!(out.notify("test", "a@dest.example", "s", "t").await.is_err());
+        assert!(out.notify("other", "a@dest.example", "s", "t").await.is_ok(), "each kind has its own allowance");
     }
 }

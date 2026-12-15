@@ -477,14 +477,14 @@ test("sanitizeHtml on its own", () => {
 
 // ---------------------------------------------------- drafts / send ----
 
-test("send answers 501 for now and drafts are kept", async () => {
+test("without a send_email binding, send answers 501 and drafts are kept", async () => {
   const { env, alice, box } = await setup();
   const bad = await api(env, alice, "POST", "/api/send", { mailbox: box, from: "someone@else.test", to: "x@y.test", subject: "s", text: "t" });
   assert.equal(bad.status, 400);
   assert.equal(bad.body.error, "bad_from");
   const send = await api(env, alice, "POST", "/api/send", { mailbox: box, from: "alice@example.test", to: "x@y.test", subject: "s", text: "t" });
   assert.equal(send.status, 501);
-  assert.equal(send.body.error, "send_not_implemented");
+  assert.equal(send.body.error, "send_not_configured");
   const viaCatchAll = await api(env, alice, "POST", "/api/send", { mailbox: box, from: "anything@example.test", to: "x@y.test", text: "t" });
   assert.equal(viaCatchAll.status, 501, "a catch-all address may send as any name of its domain");
   const d = await api(env, alice, "POST", "/api/drafts", { mailbox: box, from: "alice@example.test", to: "x@y.test", subject: "draft 1", text: "hello" });
@@ -496,6 +496,41 @@ test("send answers 501 for now and drafts are kept", async () => {
   assert.equal(full.text, "hello again");
   assert.equal(full.to.length, 2);
   assert.equal((await api(env, alice, "PATCH", `/api/messages/${d.body.id}`, { folder: "inbox" })).status, 400);
+});
+
+test("send: through the SEND_EMAIL binding, a copy in Sent, the draft gone", async () => {
+  const sent = [];
+  let fail = null;
+  const SEND_EMAIL = { async send(m) { if (fail) throw new Error(fail); sent.push(m); } };
+  const { env, alice, box } = await setup({ SEND_EMAIL });
+  const d = await api(env, alice, "POST", "/api/drafts", { mailbox: box, from: "alice@example.test", to: "x@y.test", subject: "draft", text: "hi" });
+  const r = await api(env, alice, "POST", "/api/send", {
+    id: d.body.id, mailbox: box, from: "alice@example.test", to: "x@y.test", cc: "c@y.test", bcc: "b@y.test",
+    subject: "你好 hello", text: "第一行\n第二行", in_reply_to: "orig@else.test",
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(sent.length, 1);
+  const m = sent[0];
+  assert.equal(m.from, "alice@example.test");
+  assert.deepEqual(m.to, ["x@y.test", "c@y.test", "b@y.test"]);
+  assert.match(m.raw, /^From: "Alice" <alice@example\.test>\r\n/);
+  assert.match(m.raw, /\r\nCc: c@y\.test\r\n/);
+  assert.doesNotMatch(m.raw, /Bcc|b@y\.test/, "Bcc stays off the message");
+  assert.match(m.raw, /\r\nSubject: =\?UTF-8\?B\?[A-Za-z0-9+\/=]+\?=\r\n/);
+  assert.match(m.raw, /\r\nIn-Reply-To: <orig@else\.test>\r\n/);
+  assert.match(m.raw, new RegExp(`\\r\\nMessage-ID: <${r.body.message_id.replace(/[.]/g, "\\.")}>\\r\\n`));
+  const parsed = parseMessage(enc(m.raw));
+  assert.equal(parsed.subject, "你好 hello");
+  assert.equal(parsed.text.replace(/\r\n/g, "\n").trim(), "第一行\n第二行");
+  const sentBox = (await api(env, alice, "GET", `/api/messages?mailbox=${box}&folder=sent`)).body.messages;
+  assert.deepEqual(sentBox.map((x) => x.subject), ["你好 hello"]);
+  const drafts = (await api(env, alice, "GET", `/api/messages?mailbox=${box}&folder=drafts`)).body.messages;
+  assert.equal(drafts.length, 0, "the draft that was sent is gone");
+  fail = "x@y.test is not a verified destination address of this account";
+  const no = await api(env, alice, "POST", "/api/send", { mailbox: box, from: "alice@example.test", to: "x@y.test", text: "t" });
+  assert.equal(no.status, 502);
+  assert.equal(no.body.error, "send_failed");
+  assert.match(no.body.detail, /not a verified destination/);
 });
 
 // ------------------------------------------------------------- admin ----
@@ -635,7 +670,7 @@ test("the inbox page renders the mailbox, a message, compose and the admin page"
   const sendBtn = [...sheet.walk()].find((e) => e.tagName === "BUTTON" && e.textContent === "发送");
   sendBtn.click();
   await settle(); await settle();
-  assert.match(body.querySelector(".toast").textContent, /发送功能还没做好/);
+  assert.match(body.querySelector(".toast").textContent, /还没接上发信/);
   assert.equal(body.querySelector(".modal"), null, "the sheet closed after saving the draft");
   const drafts = (await api(env, admin, "GET", `/api/messages?mailbox=${box}&folder=drafts`)).body.messages;
   assert.equal(drafts.length, 1);

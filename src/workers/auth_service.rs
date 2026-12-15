@@ -151,6 +151,7 @@ impl AuthService {
             d1_bindings: BTreeMap::from([(D1_BINDING.to_string(), self.d1_database_id.clone())]),
             hyperdrive_bindings: BTreeMap::new(),
             analytics_engine_bindings: BTreeMap::new(),
+            send_email_bindings: Default::default(),
             crons: Vec::new(),
             workflow_bindings: BTreeMap::new(),
             created_on: self.created_on.clone(),

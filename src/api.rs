@@ -196,6 +196,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
                 .delete(delete_proxy_rule),
         )
         .route("/email/status", get(email_status))
+        .route("/email/test", post(email_test))
         .route("/zones", get(list_zones).post(create_zone))
         .route("/zones/{zone_id}", get(get_zone).patch(patch_zone).delete(delete_zone))
         .route("/zones/{zone_id}/dns_records", get(list_records).post(create_record))
@@ -809,6 +810,8 @@ pub(crate) fn permitted(role: Role, method: &axum::http::Method, path: &str) -> 
         || under("/backup")
         // every tenant's recent mail: who sent what to whom
         || under("/email/status")
+        // a test message goes to any address the administrator names
+        || under("/email/test")
         || path.starts_with("/releases/")
         || (!reads && (under("/releases") || under("/fleet") || under("/nodes") || under("/alerts") || path.contains("/spectrum/apps")))
         // a log job sends visitor addresses off this fleet
@@ -2840,25 +2843,25 @@ fn html(status: StatusCode, page: String) -> Response {
 async fn email_verify_page(State(st): St, Query(q): Params) -> Response {
     use crate::mail_addresses::page;
     let (Some(id), Some(token)) = (q.get("id"), q.get("token")) else {
-        return html(StatusCode::BAD_REQUEST, page("Not a verification link", "This link is incomplete.", false));
+        return html(StatusCode::BAD_REQUEST, page("链接不完整 / Not a verification link", "这个链接缺了一部分，请从邮件里重新打开。This link is incomplete.", false));
     };
     match st.store.get_email_address(id) {
-        Some(a) if a.is_verified() => html(StatusCode::OK, page("Verified", &format!("{} is verified: mail can be forwarded to it.", a.email), false)),
+        Some(a) if a.is_verified() => html(StatusCode::OK, page("已确认 / Confirmed", &format!("{0} 已确认，邮件可以转发到这个地址了。{0} is confirmed: mail can be forwarded to it.", a.email), false)),
         Some(a) if a.opens(token, chrono::Utc::now().timestamp()) => {
-            html(StatusCode::OK, page("Verify this address", &format!("Press Verify to let mail be forwarded to {}.", a.email), true))
+            html(StatusCode::OK, page("确认这个地址 / Confirm this address", &format!("按下面的按钮，允许把邮件转发到 {0}。Press the button to let mail be forwarded to {0}.", a.email), true))
         }
-        _ => html(StatusCode::NOT_FOUND, page("This link does not work", "It may be too old, or a newer one was sent. Ask for a new one in the panel.", false)),
+        _ => html(StatusCode::NOT_FOUND, page("链接失效了 / This link does not work", "可能已经过了 24 小时，或者后来又发了新的链接。请在面板里重新发送。It may be too old, or a newer one was sent: ask for a new one in the panel.", false)),
     }
 }
 
 async fn email_verify(State(st): St, Query(q): Params) -> Response {
     use crate::mail_addresses::page;
     let (Some(id), Some(token)) = (q.get("id"), q.get("token")) else {
-        return html(StatusCode::BAD_REQUEST, page("Not a verification link", "This link is incomplete.", false));
+        return html(StatusCode::BAD_REQUEST, page("链接不完整 / Not a verification link", "这个链接缺了一部分，请从邮件里重新打开。This link is incomplete.", false));
     };
     match st.store.verify_email_address_async(id, token, chrono::Utc::now().timestamp()).await {
-        Ok(a) => html(StatusCode::OK, page("Verified", &format!("{} is verified: mail can be forwarded to it.", a.email), false)),
-        Err(_) => html(StatusCode::NOT_FOUND, page("This link does not work", "It may be too old, or a newer one was sent. Ask for a new one in the panel.", false)),
+        Ok(a) => html(StatusCode::OK, page("已确认 / Confirmed", &format!("{0} 已确认，邮件可以转发到这个地址了。{0} is confirmed: mail can be forwarded to it.", a.email), false)),
+        Err(_) => html(StatusCode::NOT_FOUND, page("链接失效了 / This link does not work", "可能已经过了 24 小时，或者后来又发了新的链接。请在面板里重新发送。It may be too old, or a newer one was sent: ask for a new one in the panel.", false)),
     }
 }
 
@@ -3690,6 +3693,31 @@ async fn email_status(State(st): St) -> ApiResult {
     ok(v)
 }
 
+/// `{"to": "someone@example.com"}`: send a short test message the way the
+/// fleet sends its own mail (signed by an administrators' zone, handed to a
+/// sending node where this one sends none), so an administrator can see
+/// whether it arrives and where it lands. Administrators only.
+async fn email_test(State(st): St, bytes: Bytes) -> ApiResult {
+    let request: Value = body(&bytes)?;
+    let to = request.get("to").and_then(Value::as_str).map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default();
+    let to = crate::items::check_mailbox("to", &to)?;
+    let mail = st.sending().ok_or_else(|| bad("this node sends no mail"))?;
+    let zone = mail.sending_zone(st.panel_host.as_deref()).ok_or_else(|| bad("no zone of the administrators has a DKIM key to sign the mail with"))?;
+    let brand = st.store.deployment().brand().to_string();
+    let node = st.node();
+    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
+    let subject = format!("{brand}：测试信 / Test message");
+    let text = format!(
+        "这是一封测试信，从 {brand} 的节点 {node} 于 {now} 发出。收到就说明发信正常。\n\
+         This is a test message from {brand}, sent by node {node} at {now}. If it arrived, sending works.\n\n-- {brand}\n"
+    );
+    let started = std::time::Instant::now();
+    match mail.notify("test", &to, &subject, &text).await {
+        Ok(()) => ok(json!({ "sent": true, "from": format!("noreply@{zone}"), "to": to, "ms": started.elapsed().as_millis() as u64 })),
+        Err(why) => ok(json!({ "sent": false, "reason": why, "to": to })),
+    }
+}
+
 /// A zone's mail routing: is it on, its rules, its DKIM key (never the
 /// private part), and whether the DNS the world needs (MX at the zone, an
 /// SPF that allows the exchangers, the DKIM key's TXT) is there; what is
@@ -4190,6 +4218,7 @@ async fn get_worker_settings(State(st): St, Extension(who): Extension<Principal>
         "d1_bindings": w.d1_bindings,
         "hyperdrive_bindings": w.hyperdrive_bindings,
         "analytics_engine_bindings": w.analytics_engine_bindings,
+        "send_email_bindings": w.send_email_bindings,
         "crons": w.crons,
         "workflow_bindings": w.workflow_bindings,
     }))
@@ -4210,6 +4239,8 @@ struct WorkerSettings {
     hyperdrive_bindings: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
     analytics_engine_bindings: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    send_email_bindings: Option<std::collections::BTreeMap<String, crate::items::SendEmailBinding>>,
     #[serde(default)]
     crons: Option<Vec<String>>,
     #[serde(default)]
@@ -4234,7 +4265,26 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
             crate::workers::cron::CronExpr::parse(expr).map_err(bad)?;
         }
     }
-    if b.hyperdrive_bindings.is_some() || b.analytics_engine_bindings.is_some() || b.vars.is_some() || b.kv_bindings.is_some() || b.d1_bindings.is_some() || b.workflow_bindings.is_some() {
+    let send_email_bindings = match b.send_email_bindings {
+        Some(map) => {
+            let mut out = std::collections::BTreeMap::new();
+            if map.len() > 10 {
+                return Err(bad("at most 10 send-email bindings"));
+            }
+            for (name, binding) in map {
+                let ident = name.len() <= 64
+                    && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+                if !ident {
+                    return Err(bad(format!("send-email binding '{name}': a name is a JavaScript identifier of at most 64 characters")));
+                }
+                out.insert(name, binding.checked()?);
+            }
+            Some(out)
+        }
+        None => None,
+    };
+    if b.hyperdrive_bindings.is_some() || b.analytics_engine_bindings.is_some() || send_email_bindings.is_some() || b.vars.is_some() || b.kv_bindings.is_some() || b.d1_bindings.is_some() || b.workflow_bindings.is_some() {
         // the Hyperdrive and Analytics Engine bindings and the names the
         // Worker's env will hold besides each, after this change: a new var
         // must not hide one either
@@ -4251,6 +4301,12 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
             .chain(b.workflow_bindings.as_ref().unwrap_or(&w.workflow_bindings).keys())
             .map(String::as_str)
             .collect();
+        let se = send_email_bindings.as_ref().unwrap_or(&w.send_email_bindings);
+        // a send-email binding's name may not hide another binding or var either
+        if let Some(clash) = se.keys().find(|n| plain.contains(&n.as_str()) || hd.contains_key(*n) || ae.contains_key(*n)) {
+            return Err(bad(format!("'{clash}' is already a binding or variable of this Worker")));
+        }
+        let plain: Vec<&str> = plain.into_iter().chain(se.keys().map(String::as_str)).collect();
         let besides_hd: Vec<&str> = plain.iter().copied().chain(ae.keys().map(String::as_str)).collect();
         let besides_ae: Vec<&str> = plain.iter().copied().chain(hd.keys().map(String::as_str)).collect();
         crate::workers::hyperdrive::check_bindings(&st.store, hd, &besides_hd).map_err(bad)?;
@@ -4264,6 +4320,7 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
         d1_bindings: b.d1_bindings,
         hyperdrive_bindings: b.hyperdrive_bindings,
         analytics_engine_bindings: b.analytics_engine_bindings,
+        send_email_bindings,
         crons: b.crons,
     };
     let mut w = st.store.change_worker_async(actor(&who)?, &name, change).await?;
@@ -4278,6 +4335,7 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
         "d1_bindings": w.d1_bindings,
         "hyperdrive_bindings": w.hyperdrive_bindings,
         "analytics_engine_bindings": w.analytics_engine_bindings,
+        "send_email_bindings": w.send_email_bindings,
         "crons": w.crons,
         "workflow_bindings": w.workflow_bindings,
     }))
@@ -9083,6 +9141,19 @@ pub(crate) mod tests {
         let (_, b) = call(&mut app, "GET", "/client/v4/email/status", vec![]).await;
         let v: Value = serde_json::from_slice::<Value>(&b).unwrap()["result"].clone();
         assert_eq!((v["outbound"]["way"].as_str(), v["senders"][0]["name"].as_str()), (Some("direct"), Some("au")), "{v}");
+        // a test message: says why it cannot go, then goes signed by the administrators' zone
+        let (sc, b) = call(&mut app, "POST", "/client/v4/email/test", br#"{"to":"Me@Dest.example"}"#.to_vec()).await;
+        assert!(sc == StatusCode::BAD_REQUEST && String::from_utf8_lossy(&b).contains("DKIM"), "{sc} {}", String::from_utf8_lossy(&b));
+        let body = json!({ "dkim_selector": "fucf", "dkim_private_key": crate::dkim::test_keys::rsa_2048() });
+        crate::dkim::patch(&st.store, &zone, &body).await.unwrap();
+        let (_, b) = call(&mut app, "POST", "/client/v4/email/test", br#"{"to":"Me@Dest.example"}"#.to_vec()).await;
+        let v: Value = serde_json::from_slice::<Value>(&b).unwrap()["result"].clone();
+        assert_eq!((v["sent"].as_bool(), v["from"].as_str(), v["to"].as_str()), (Some(true), Some("noreply@example.com"), Some("me@dest.example")), "{v}");
+        let (_, to, data) = taken.lock().unwrap().pop().unwrap();
+        assert_eq!(to, ["me@dest.example"]);
+        assert!(crate::mail_out::text_of(&data).contains("测试信") || data.contains("Subject: =?UTF-8?B?"), "{data}");
+        let (sc, _) = call(&mut app, "POST", "/client/v4/email/test", br#"{"to":"not an address"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -9131,7 +9202,7 @@ pub(crate) mod tests {
         let id = r["id"].as_str().unwrap().to_string();
         let (_, to, data) = taken.lock().unwrap().pop().unwrap();
         assert_eq!(to, ["Alice@home.example"]);
-        let link = data.lines().find(|l| l.starts_with("https://panel.example.com/client/v4/email/verify?")).unwrap().to_string();
+        let link = crate::mail_out::text_of(&data).lines().find(|l| l.starts_with("https://panel.example.com/client/v4/email/verify?")).unwrap().to_string();
         let path = link.strip_prefix("https://panel.example.com").unwrap().to_string();
         // and not again right away
         let (_, b) = ask(&alice, "POST", &base, json!({ "email": "alice@home.example" })).await;
@@ -9155,7 +9226,7 @@ pub(crate) mod tests {
         let wrong = path.rsplit_once("token=").map(|(a, _)| format!("{a}token=wrong")).unwrap();
         assert_eq!(ask("", "POST", &wrong, Value::Null).await.0, StatusCode::NOT_FOUND);
         let (sc, b) = ask("", "POST", &path, Value::Null).await;
-        assert!(sc == StatusCode::OK && String::from_utf8_lossy(&b).contains("is verified"));
+        assert!(sc == StatusCode::OK && String::from_utf8_lossy(&b).contains("is confirmed"));
         let (_, b) = ask(&alice, "GET", &format!("{base}/{id}"), Value::Null).await;
         assert_eq!(json_of(&b)["result"]["status"], json!("verified"));
 
@@ -13805,6 +13876,8 @@ pub(crate) mod tests {
         assert_eq!(sc, StatusCode::FORBIDDEN);
         assert!(!permitted(Role::Viewer, &axum::http::Method::GET, "/email/status"));
         assert!(!permitted(Role::Editor, &axum::http::Method::GET, "/email/status"));
+        let (sc, _) = ask_as(&mut app, &alice, "POST", "/email/test", br#"{"to":"x@dest.example"}"#).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "only administrators send test mail");
         let (sc, v) = ask_as(&mut app, &alice, "GET", "/alerts/active", b"").await;
         assert_eq!(sc, StatusCode::OK, "{v}");
         assert!(v["result"]["alerts"].is_array());
