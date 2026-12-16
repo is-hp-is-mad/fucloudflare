@@ -738,7 +738,7 @@ async fn send_mail(edge: &Edge, channel: &AlertChannel, text: &str) -> Result<()
     }
     let out = crate::mail_out::own().ok_or("this node sends no mail")?;
     let (key, subject) = (format!("alert {}", channel.id), mail_subject(text));
-    let sent = out.notify(&key, &channel.email, &subject, text);
+    let sent = out.notify(crate::mail_out::Purpose::Alert, &key, &channel.email, &subject, text);
     tokio::time::timeout(std::time::Duration::from_secs(240), sent).await.map_err(|_| "timed out".to_string())?
 }
 

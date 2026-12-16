@@ -2810,7 +2810,7 @@ async fn request_destination(st: &ApiState, owner: Option<String>, email: &str, 
     let link = format!("{origin}/client/v4/email/verify?id={}&token={token}", address.id);
     let account = owner.as_deref().unwrap_or("administrators");
     match mail.send_verification(account, &zone, &address.email, &link).await {
-        Ok(()) => Ok((address, json!({ "sent": true, "from": format!("noreply@{zone}") }))),
+        Ok(()) => Ok((address, json!({ "sent": true, "from": crate::mail_out::Purpose::Verify.from(&zone) }))),
         Err(why) => Ok((address.clone(), failed(why).await)),
     }
 }
@@ -3712,8 +3712,8 @@ async fn email_test(State(st): St, bytes: Bytes) -> ApiResult {
          This is a test message from {brand}, sent by node {node} at {now}. If it arrived, sending works.\n\n-- {brand}\n"
     );
     let started = std::time::Instant::now();
-    match mail.notify("test", &to, &subject, &text).await {
-        Ok(()) => ok(json!({ "sent": true, "from": format!("noreply@{zone}"), "to": to, "ms": started.elapsed().as_millis() as u64 })),
+    match mail.notify(crate::mail_out::Purpose::Test, "test", &to, &subject, &text).await {
+        Ok(()) => ok(json!({ "sent": true, "from": crate::mail_out::Purpose::Test.from(&zone), "to": to, "ms": started.elapsed().as_millis() as u64 })),
         Err(why) => ok(json!({ "sent": false, "reason": why, "to": to })),
     }
 }
@@ -9148,7 +9148,7 @@ pub(crate) mod tests {
         crate::dkim::patch(&st.store, &zone, &body).await.unwrap();
         let (_, b) = call(&mut app, "POST", "/client/v4/email/test", br#"{"to":"Me@Dest.example"}"#.to_vec()).await;
         let v: Value = serde_json::from_slice::<Value>(&b).unwrap()["result"].clone();
-        assert_eq!((v["sent"].as_bool(), v["from"].as_str(), v["to"].as_str()), (Some(true), Some("noreply@example.com"), Some("me@dest.example")), "{v}");
+        assert_eq!((v["sent"].as_bool(), v["from"].as_str(), v["to"].as_str()), (Some(true), Some("test@example.com"), Some("me@dest.example")), "{v}");
         let (_, to, data) = taken.lock().unwrap().pop().unwrap();
         assert_eq!(to, ["me@dest.example"]);
         assert!(crate::mail_out::text_of(&data).contains("测试信") || data.contains("Subject: =?UTF-8?B?"), "{data}");
@@ -9198,7 +9198,7 @@ pub(crate) mod tests {
         // asking again sends it at once (the link that could not go was forgotten)
         let (sc, b) = ask(&alice, "POST", &base, json!({ "email": "alice@home.example" })).await;
         let r = json_of(&b)["result"].clone();
-        assert_eq!((sc, r["verification"]["sent"].clone(), r["verification"]["from"].clone()), (StatusCode::OK, json!(true), json!("noreply@example.com")), "{r}");
+        assert_eq!((sc, r["verification"]["sent"].clone(), r["verification"]["from"].clone()), (StatusCode::OK, json!(true), json!("verify@example.com")), "{r}");
         let id = r["id"].as_str().unwrap().to_string();
         let (_, to, data) = taken.lock().unwrap().pop().unwrap();
         assert_eq!(to, ["Alice@home.example"]);
