@@ -48,6 +48,7 @@ mod reports;
 mod rtt;
 mod rulesets;
 mod spectrum;
+mod spf;
 mod store;
 mod site_acme;
 mod sync;
@@ -1386,7 +1387,9 @@ async fn main() -> anyhow::Result<()> {
     let outbound = match accel || secrets.token.is_none() {
         true => None,
         false => Some(Arc::new(
-            mail_out::Outbound::new(store.clone(), mail_hosts.clone(), mail_relay.clone())?.known_as(args.edge_ips.clone(), args.node_name.clone()),
+            mail_out::Outbound::new(store.clone(), mail_hosts.clone(), mail_relay.clone())?
+                .known_as(args.edge_ips.clone(), args.node_name.clone())
+                .keep_counts_in(args.data_dir.join("mail-allowances.json")),
         )),
     };
     let mail = match smtp_listen {
@@ -1538,6 +1541,9 @@ async fn main() -> anyhow::Result<()> {
         let net = sync::storage::NetForward::new(s.clone(), sync_node_id.clone());
         net.set_failover_after(std::time::Duration::from_secs(args.failover_after_mins.saturating_mul(60)));
         let fwd: Arc<dyn sync::storage::Forward> = net;
+        if accel {
+            mail_out::set_accelerate_forward(fwd.clone());
+        }
         kv_store.set_forward(fwd.clone());
         d1_store.set_forward(fwd.clone());
         sync::storage::spawn(kv_store.clone(), d1_store.clone(), fwd, !accel);

@@ -738,9 +738,25 @@ async fn send_mail(edge: &Edge, channel: &AlertChannel, text: &str) -> Result<()
     }
     let out = crate::mail_out::own().ok_or("this node sends no mail")?;
     let (key, subject) = (format!("alert {}", channel.id), mail_subject(text));
-    let sent = out.notify(crate::mail_out::Purpose::Alert, &key, &channel.email, &subject, text);
-    tokio::time::timeout(std::time::Duration::from_secs(240), sent).await.map_err(|_| "timed out".to_string())?
+    // a refusal that may pass later (a busy destination, a sending node out
+    // of reach) is tried again twice, after a while
+    let mut waits = MAIL_RETRY_AFTER.iter();
+    loop {
+        let sent = out.notify(crate::mail_out::Purpose::Alert, &key, &channel.email, &subject, text);
+        let failure = match tokio::time::timeout(std::time::Duration::from_secs(240), sent).await {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(failure)) => failure,
+            Err(_) => crate::mail::Failure::temporary("timed out"),
+        };
+        match waits.next() {
+            Some(wait) if !failure.permanent => tokio::time::sleep(*wait).await,
+            _ => return Err(failure.message),
+        }
+    }
 }
+
+/// How long an alert mail that was refused for now waits before each new try.
+const MAIL_RETRY_AFTER: [std::time::Duration; 2] = [std::time::Duration::from_secs(30), std::time::Duration::from_secs(120)];
 
 /// Send one test message, enabled or not, whatever events it has.
 pub async fn send_test(edge: &Edge, channel: &AlertChannel, node: &str) -> Result<(), String> {
@@ -799,11 +815,14 @@ pub fn spawn(store: Arc<Store>, fleet: Arc<Fleet>, waf: Arc<Waf>, edge: Arc<Edge
             if notices.is_empty() {
                 continue;
             }
+            // each channel on its own: a slow one (a mail tried again) holds up no other
             for (channel, batch) in route(&store.list_alert_channels(), &notices) {
-                let body = payload(&batch, &me, now, false);
-                if let Err(e) = send(&edge, &channel, &text(&batch, &me), &body).await {
-                    tracing::warn!(channel = %channel.name, kind = %channel.kind, "alert not delivered: {e}");
-                }
+                let (body, message, edge) = (payload(&batch, &me, now, false), text(&batch, &me), edge.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = send(&edge, &channel, &message, &body).await {
+                        tracing::warn!(channel = %channel.name, kind = %channel.kind, "alert not delivered: {e}");
+                    }
+                });
             }
         }
     });

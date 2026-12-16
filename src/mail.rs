@@ -158,7 +158,7 @@ fn srs_reverse(secret: &[u8], local: &str, today: i64) -> Option<String> {
 // ------------------------------------------------- mail exchangers (DNS) ----
 
 /// Skip a (possibly compressed) name; returns the offset after it.
-fn skip_name(msg: &[u8], mut at: usize) -> Option<usize> {
+pub(crate) fn skip_name(msg: &[u8], mut at: usize) -> Option<usize> {
     loop {
         let len = *msg.get(at)? as usize;
         if len & 0xc0 == 0xc0 {
@@ -172,7 +172,7 @@ fn skip_name(msg: &[u8], mut at: usize) -> Option<usize> {
 }
 
 /// Read a (possibly compressed) name.
-fn read_name(msg: &[u8], mut at: usize) -> Option<String> {
+pub(crate) fn read_name(msg: &[u8], mut at: usize) -> Option<String> {
     let (mut labels, mut jumps) = (Vec::new(), 0);
     loop {
         let len = *msg.get(at)? as usize;
@@ -473,12 +473,34 @@ impl Conn {
     }
 }
 
+/// Every line end as CRLF: a bare CR or a bare LF, which a server further
+/// on may read as a line end where this one did not (SMTP smuggling: a
+/// message ended early, and one of the sender's own made up behind it),
+/// becomes one.
+pub(crate) fn crlf_lines(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 16);
+    let mut i = 0;
+    while i < data.len() {
+        match data[i] {
+            b'\r' if data.get(i + 1) == Some(&b'\n') => {
+                out.extend_from_slice(b"\r\n");
+                i += 1;
+            }
+            b'\r' | b'\n' => out.extend_from_slice(b"\r\n"),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    out
+}
+
 /// A message as it goes over the wire after DATA: lines that start with a
 /// dot get another one, and a line with a single dot ends it.
 fn wire_form(data: &[u8]) -> Vec<u8> {
+    let data = crlf_lines(data);
     let mut out = Vec::with_capacity(data.len() + 16);
     let mut at_line_start = true;
-    for b in data {
+    for b in &data {
         if at_line_start && *b == b'.' {
             out.push(b'.');
         }
@@ -525,7 +547,11 @@ pub(crate) async fn submit(conn: &mut Conn, helo: &str, hop: Hop<'_>, from: &str
             return Err(Failure::temporary("the relay does not take a login the way we give it (AUTH PLAIN)"));
         }
         let token = base64_std(format!("\0{user}\0{password}").as_bytes());
-        conn.command(&format!("AUTH PLAIN {token}"), 2).await.map_err(|e| Failure::temporary(format!("the relay does not accept our login: {}", e.message)))?;
+        conn.command(&format!("AUTH PLAIN {token}"), 2).await.map_err(|e| {
+            // what the relay said may name the account: in the log only
+            tracing::warn!("the relay does not accept our login: {}", e.message);
+            Failure::temporary("the relay does not accept our login")
+        })?;
     }
     conn.command(&format!("MAIL FROM:<{from}>"), 2).await?;
     for recipient in to {
@@ -656,8 +682,8 @@ impl Mail {
     }
 
     /// Hand a message to the mailboxes of one domain (or, through a relay, of any).
-    async fn send(&self, domain: &str, from: &str, to: &[String], data: &[u8]) -> Result<(), Failure> {
-        self.out.send(domain, from, to, data).await
+    async fn send(&self, domain: &str, from: &str, to: &[String], data: &[u8], quotas: &[crate::mail_out::Quota]) -> Result<(), Failure> {
+        self.out.send_counted(domain, from, to, data, quotas).await
     }
 
     /// Tests: all mail goes to this exchanger.
@@ -672,11 +698,13 @@ impl Mail {
     /// `digest` names the message as the sender sent it (without the trace
     /// line we put on top, whose time changes from one attempt to the next),
     /// so a retry is known as the same message.
-    async fn hand_on(&self, sender: &str, routes: &[(String, Route)], data: &[u8], digest: &str) -> String {
-        // (envelope sender, destination domain, zone that signs) -> destinations, each with the address it was sent to
-        let mut batches: Vec<(String, String, Vec<String>, String, Option<String>)> = Vec::new();
+    async fn hand_on(&self, sender: &str, routes: &[(String, Route)], data: &[u8], digest: &str, client: Option<(std::net::IpAddr, String)>) -> String {
+        // (envelope sender, destination domain, zone that signs, the hourly
+        // allowance it is counted under) -> destinations, each with the address it was sent to
+        let mut batches: Vec<(String, String, Vec<String>, String, Option<String>, Option<crate::mail_out::Quota>)> = Vec::new();
         let (mut delivered, mut temporary, mut permanent) = (0, None, None);
         for (recipient, route) in routes {
+            let mut quota = None;
             let (from, mut to, signer) = match route {
                 Route::Forward { to, zone } => (srs_forward(&self.secret, sender, zone, today()), to.clone(), Some(zone.clone())),
                 Route::Worker { script, zone } => {
@@ -691,7 +719,7 @@ impl Mail {
                         temporary = Some("worker runtime unavailable".into());
                         continue;
                     };
-                    match crate::workers::run_email(edge, snap, worker, sender, recipient, bytes::Bytes::copy_from_slice(data)).await {
+                    match crate::workers::run_email(edge, snap, worker, sender, recipient, bytes::Bytes::copy_from_slice(data), client.clone()).await {
                         Ok(outcome) => {
                             if let Some(reason) = outcome.reject {
                                 self.note(sender, recipient, "rejected", &format!("{script}: {reason}"));
@@ -730,11 +758,13 @@ impl Mail {
                         permanent = Some("a bounce that big is not passed on".into());
                         continue;
                     }
-                    if !self.allow(&format!("bounce {}", to.to_ascii_lowercase()), 1, BOUNCES_PER_HOUR) {
+                    let key = format!("bounce {}", to.to_ascii_lowercase());
+                    if !self.allow(&key, 1, BOUNCES_PER_HOUR) {
                         self.note(sender, recipient, "deferred", "too many bounces for that sender this hour");
                         temporary = Some("too many bounces for that sender this hour".into());
                         continue;
                     }
+                    quota = Some(crate::mail_out::Quota::new(key, BOUNCES_PER_HOUR));
                     (String::new(), vec![to.clone()], None)
                 }
                 Route::Drop => {
@@ -760,23 +790,27 @@ impl Mail {
             // a zone of a non-administrator sends out only so many copies an hour
             if let Some(zone) = &signer {
                 let owned = self.store.snapshot().find_zone(zone).is_some_and(|z| z.zone.owner.is_some());
-                if owned && !self.allow(&format!("zone {zone}"), to.len() as u32, USER_ZONE_COPIES_PER_HOUR) {
+                let key = format!("zone {zone}");
+                if owned && !self.allow(&key, to.len() as u32, USER_ZONE_COPIES_PER_HOUR) {
                     self.note(sender, recipient, "deferred", "the zone sent out too much mail this hour");
                     temporary = Some("the zone sent out too much mail this hour".into());
                     continue;
+                }
+                if owned {
+                    quota = Some(crate::mail_out::Quota::new(key, USER_ZONE_COPIES_PER_HOUR));
                 }
             }
             for destination in to {
                 let domain = destination.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
                 let key = if self.out.relay.is_some() { String::new() } else { domain };
-                match batches.iter_mut().find(|b| b.0 == from && b.1 == key && b.4 == signer) {
+                match batches.iter_mut().find(|b| b.0 == from && b.1 == key && b.4 == signer && b.5 == quota) {
                     Some(batch) if !batch.2.contains(&destination) => batch.2.push(destination),
                     Some(_) => {}
-                    None => batches.push((from.clone(), key, vec![destination], recipient.clone(), signer.clone())),
+                    None => batches.push((from.clone(), key, vec![destination], recipient.clone(), signer.clone(), quota.clone())),
                 }
             }
         }
-        for (from, domain, to, recipient, signer) in batches {
+        for (from, domain, to, recipient, signer, quota) in batches {
             let fresh: Vec<String> = {
                 let mut seen = self.delivered.lock().unwrap();
                 seen.retain(|_, at| at.elapsed() < Duration::from_secs(5 * 86400));
@@ -792,7 +826,8 @@ impl Mail {
                 Some(zone) => crate::dkim::sign_forwarded(&self.store.snapshot(), zone, data, chrono::Utc::now().timestamp().max(0) as u64),
                 None => std::borrow::Cow::Borrowed(data),
             };
-            match self.send(&domain, &from, &fresh, &data).await {
+            // counted again by a sending node this is handed to (crate::mail_out::Quota)
+            match self.send(&domain, &from, &fresh, &data, quota.as_slice()).await {
                 Ok(()) => {
                     delivered += 1;
                     let mut seen = self.delivered.lock().unwrap();
@@ -947,7 +982,8 @@ impl Mail {
                             )
                             .into_bytes();
                             message.extend_from_slice(&body);
-                            self.hand_on(&from, &taken, &message, &crate::release::sha256_hex(&body)).await
+                            let client = Some((peer.ip().to_canonical(), helo.clone()));
+                            self.hand_on(&from, &taken, &message, &crate::release::sha256_hex(&body), client).await
                         }
                     }
                 }
@@ -1045,13 +1081,8 @@ impl Conn {
             }
             if !over {
                 let slice = if line.starts_with(b".") { &line[1..] } else { &line };
-                // normalize bare LF to CRLF so downstream relays see consistent line endings
-                if slice.ends_with(b"\n") && !slice.ends_with(b"\r\n") {
-                    body.extend_from_slice(&slice[..slice.len() - 1]);
-                    body.extend_from_slice(b"\r\n");
-                } else {
-                    body.extend_from_slice(slice);
-                }
+                // a bare LF or CR becomes CRLF, so that no server further on reads a line end this one did not
+                body.extend_from_slice(&crlf_lines(slice));
                 over = body.len() > limit;
                 if over {
                     body = Vec::new();
@@ -1197,6 +1228,9 @@ pub(crate) mod tests {
         assert!(Relay::parse("relay.example:587").is_err() && Relay::parse("http://relay.example").is_err() && Relay::parse("smtp://").is_err());
         assert_eq!(base64_std(b"\0user\0pass"), "AHVzZXIAcGFzcw==");
         assert_eq!(wire_form(b"a\r\n.b\r\n..\r\nc"), b"a\r\n..b\r\n...\r\nc\r\n.\r\n");
+        // a lone CR or LF is a line end on the wire, and a dot after it is doubled: no message ends early further on
+        assert_eq!(wire_form(b"a\r.\rMAIL FROM:<x@y>\nb"), b"a\r\n..\r\nMAIL FROM:<x@y>\r\nb\r\n.\r\n");
+        assert_eq!(crlf_lines(b"a\r\r\nb\n\rc"), b"a\r\n\r\nb\r\n\r\nc");
         assert_eq!(address_of(" from:<a@b.example> SIZE=12", "FROM:"), Some(("a@b.example".into(), " SIZE=12")));
         assert_eq!((address_of("FROM:<>", "FROM:"), declared_size(" BODY=8BITMIME size=99")), (Some((String::new(), "")), 99));
         assert_eq!((address_of("TO:<@relay.example:a@b.example>", "TO:").unwrap().0.as_str(), address_of("TO:a@b.example", "TO:"), address_of("TO:<nobody>", "TO:")), ("a@b.example", None, None));
