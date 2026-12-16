@@ -3032,7 +3032,13 @@ impl Edge {
                 .then(|| req.headers().get("x-forwarded-for")?.to_str().ok()?.rsplit(',').next()?.trim().parse::<IpAddr>().ok())
                 .flatten()
                 .unwrap_or(ip);
+            // the panel's live channel (a WebSocket): passed on as one, straight to the panel's node
+            let ws_client = if websocket::is_websocket(req.headers()) { websocket::client_side(&mut req) } else { None };
             strip_hop_by_hop(req.headers_mut());
+            if ws_client.is_some() {
+                req.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+                req.headers_mut().insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            }
             if let Ok(v) = HeaderValue::from_str(&visitor.to_string()) {
                 req.headers_mut().insert("x-forwarded-for", v);
             }
@@ -3041,6 +3047,28 @@ impl Edge {
                 req.headers_mut().insert(PANEL_HOP, seal);
             } else {
                 req.headers_mut().remove(PANEL_HOP);
+            }
+            if let Some(client) = ws_client {
+                // (the panel's node not reached lately: this node answers, as for any panel request, see `to_panel`)
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let target = if forwarding && self.panel_down_until.load(Ordering::Relaxed) > now && !self.accelerate.load(Ordering::Relaxed) {
+                    req.headers_mut().remove(PANEL_HOP);
+                    &local
+                } else {
+                    &target
+                };
+                let mut answer = self.upstream.send(target, req).await?;
+                if answer.status() != StatusCode::SWITCHING_PROTOCOLS {
+                    let (mut parts, body) = answer.into_parts();
+                    strip_hop_by_hop(&mut parts.headers);
+                    return Ok(Response::from_parts(parts, streaming(body)));
+                }
+                let origin_side = hyper::upgrade::on(&mut answer);
+                tokio::spawn(join_upgraded(client, origin_side, true, self.ws_opts(!from_node)));
+                let mut out = Response::new(full(Bytes::new()));
+                *out.status_mut() = answer.status();
+                *out.headers_mut() = answer.headers().clone();
+                return Ok(out);
             }
             let answer = if forwarding { self.clone().to_panel(&target, &local, req).await? } else { self.upstream.send(&target, req).await? };
             let (mut parts, body) = answer.into_parts();

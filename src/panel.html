@@ -53,7 +53,7 @@
   --color-kumo-info-tint:rgba(217,119,87,.12);
   --shadow-card:0 2px 8px rgba(0,0,0,.04);
   --shadow-lg:0 4px 24px rgba(0,0,0,.06),0 16px 48px rgba(20,20,19,.12);
-  --scrim:rgba(20,20,19,.36);
+  --scrim:rgba(20,20,19,.28);
   --s1:#788c5d;--s2:#6a9bcc;--s3:#d97757;--s4:#bf4d43;
   --sidebar-nav-width:260px;
   --header-height:56px;
@@ -119,11 +119,6 @@ code{display:inline-block;max-width:100%;vertical-align:middle;background:var(--
 .pad{padding:0 20px 16px}
 .kv.pad{padding:14px 20px}
 
-/* progress bar */
-.bar{position:fixed;inset:0 0 auto 0;height:2px;z-index:100;overflow:hidden;opacity:0;transition:opacity .15s;pointer-events:none}
-.bar::after{content:"";display:block;height:100%;width:35%;background:var(--text-color-kumo-brand);animation:slide 1s ease-in-out infinite}
-body.busy .bar{opacity:1}
-@keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(300%)}}
 
 /* Kumo App-Dash Shell: 260px/57px sidebar + 58px topbar + 1000px track */
 .sb-backdrop{display:none}
@@ -287,6 +282,8 @@ th{font-size:12px;font-weight:500;color:var(--text-color-kumo-subtle);background
 tbody tr:last-child td{border-bottom:0}
 tbody tr td{transition:background-color .15s ease}
 tbody tr:hover td{background:color-mix(in srgb,var(--color-kumo-tint) 60%,transparent)}
+tbody tr.ie-on td,tbody tr.ie-on:hover td{background:var(--color-kumo-elevated);border-bottom-color:transparent}
+tbody tr.ie-tr>td,tbody tr.ie-tr:hover>td{padding:0;background:var(--color-kumo-elevated)}
 td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 /* sortable headers (table() with a column's sort): the whole label is the button; the arrow keeps
    its place in every state so the label never moves, and sits left of a right-aligned label */
@@ -371,6 +368,8 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .f{display:flex;flex-direction:column;gap:5px;margin-bottom:14px}
 .f>span,.fl{font-size:13px;font-weight:500;color:var(--text-color-kumo-strong)}
 .f small{font-size:12px;color:var(--text-color-kumo-subtle)}
+.f>.fh{display:flex;flex-direction:column;gap:2px;font-weight:400;min-width:0}
+.f>.fh:empty{display:none}
 /* the visual editor of rule expressions (xbMount): groups of conditions over the expression that is saved */
 .xb-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .xb-mode{display:inline-flex;gap:2px;padding:2px;border-radius:var(--r-btn);background:var(--color-kumo-recessed)}
@@ -457,8 +456,58 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .arr{color:var(--text-color-kumo-subtle);font-size:12px}
 .fchip .x{border:0;background:transparent;height:auto;padding:0 0 0 4px;color:inherit;font-size:13px}
 
+/* Inline editor (openForm): a form opened where it was asked for, in the table row, under the card's
+   header or under the page title, the way Cloudflare's dashboard edits a DNS record in place */
+.ie{min-width:0;animation:iein .22s var(--ease-claude)}
+@keyframes iein{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+.ie.ie-card{background:var(--color-kumo-base);border:1px solid var(--color-kumo-line);border-radius:var(--r-xl);box-shadow:var(--shadow-card);margin-bottom:18px;overflow:hidden}
+.ie.ie-in{background:var(--color-kumo-elevated);border-bottom:1px solid var(--color-kumo-hairline)}
+.ie-tr .ie{position:sticky;left:0;width:var(--iew,100%);border-top:1px dashed var(--color-kumo-line)}
+.ie form{display:flex;flex-direction:column;min-width:0}
+.ie-hd{display:flex;align-items:center;gap:10px;padding:12px 12px 0 20px}
+.ie-hd h3{font-size:14px;font-weight:600;color:var(--text-color-kumo-strong);margin-right:auto;min-width:0;overflow-wrap:anywhere}
+.ie-body{padding:12px 20px 4px;min-width:0}
+.ie-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr));column-gap:16px;row-gap:0;align-items:start;min-width:0}
+.ie-grid>.f{margin:0;min-width:0}
+@supports (grid-template-rows:subgrid){.ie-grid>.f.sg{grid-row:span 3;display:grid;grid-template-rows:subgrid;row-gap:5px}}
+.ie-grid>.f.full,.ie-grid>.xb,.ie-grid>.ie-head,.ie-grid>.ie-fold{grid-column:1/-1}
+.ie-grid>.xb,.ie-grid>.f.html{margin-bottom:14px}
+.ie-grid .fl{align-self:end}
+.ie-grid .fh,.ie-grid .fh:empty{display:flex;flex-direction:column;gap:2px;padding-bottom:12px;min-width:0}
+.ie-grid .fh small{font-size:12px;line-height:1.5;color:var(--text-color-kumo-subtle);overflow-wrap:anywhere}
+.ie-grid .chk{height:38px}
+.ie-head{padding:6px 0 10px;border-top:1px solid var(--color-kumo-hairline);margin-top:2px}
+.ie-head .fl{display:block;padding-top:10px}
+.ie-head small{display:block;font-size:12px;color:var(--text-color-kumo-subtle);margin-top:2px}
+.ie-grid>.ie-head:first-child{border-top:0;margin-top:0}
+.ie-grid>.ie-head:first-child .fl{padding-top:0}
+.ie-fold{border-top:1px solid var(--color-kumo-hairline);margin-bottom:6px}
+.ie-fold>summary{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;padding:10px 0;cursor:pointer;list-style:none;font-size:13px;font-weight:500;color:var(--text-color-kumo-strong)}
+.ie-fold>summary::-webkit-details-marker{display:none}
+.ie-fold>summary::before{content:"";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:translateY(-2px) rotate(-45deg);transition:transform .15s ease;flex:none}
+.ie-fold[open]>summary::before{transform:translateY(-3px) rotate(45deg)}
+.ie-fold>summary small{flex:1 1 260px;font-size:12px;font-weight:400;color:var(--text-color-kumo-subtle);min-width:0}
+.ie-fold>.ie-grid{padding-top:4px}
+.ie-ft{display:flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:flex-end;padding:4px 20px 16px}
+.ie-ft .ferr{margin:0 auto 0 0;min-height:0;flex:1 1 200px}
+.ie-ft button{height:34px}
+@media (max-width:600px){
+  .ie-hd{padding:12px 8px 0 14px}
+  .ie-body{padding:10px 14px 2px}
+  .ie-ft{padding:4px 14px 14px}
+  .ie-ft button{flex:1 1 0}
+  .ie-ft .ferr{flex-basis:100%}
+}
+/* A light question next to the button that asked it (confirmBox), no curtain over the page */
+.pop-layer{position:fixed;inset:0;z-index:70}
+.pop{position:fixed;width:min(320px,calc(100vw - 16px));padding:14px 16px;background:var(--color-kumo-overlay);border:1px solid var(--color-kumo-line);border-radius:var(--r-lg);box-shadow:var(--shadow-lg);animation:pop .16s var(--ease-claude)}
+.pop b{display:block;font-size:14px;font-weight:600;color:var(--text-color-kumo-strong)}
+.pop p{margin-top:4px;font-size:13px;line-height:1.55;color:var(--text-color-kumo-subtle);white-space:pre-line;max-height:40vh;overflow:auto;overflow-wrap:anywhere}
+.pop .btns{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+.pop .btns button{height:32px;padding:0 14px;font-size:13px}
+
 /* Modals, Drawers & Toasts */
-.ov{position:fixed;inset:0;z-index:60;background:var(--scrim);display:flex;justify-content:flex-end;-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px);animation:fade .2s ease}
+.ov{position:fixed;inset:0;z-index:60;background:var(--scrim);display:flex;justify-content:flex-end;animation:fade .2s ease}
 @keyframes fade{from{opacity:0}to{opacity:1}}
 .ov.center{justify-content:center;align-items:center;padding:16px}
 .drawer{width:min(480px,calc(100% - 16px));height:calc(100% - 16px);margin:8px;background:var(--color-kumo-base);border:.5px solid var(--color-kumo-line);border-radius:20px;overflow:hidden;box-shadow:var(--shadow-lg);display:flex;flex-direction:column}
@@ -469,12 +518,12 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .dbody{flex:1;overflow-y:auto;padding:18px 20px}
 .drawer footer{padding:14px 20px;border-top:1px solid var(--color-kumo-hairline);display:flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:flex-end;background:var(--color-kumo-elevated)}
 .drawer footer .ferr{margin:0 auto 0 0}
-.dialog{width:min(440px,100%);background:var(--color-kumo-base);border:.5px solid var(--color-kumo-line);border-radius:var(--r-2xl);box-shadow:var(--shadow-lg);padding:24px;animation:pop .2s var(--ease-claude)}
+.dialog{width:min(440px,100%);background:var(--color-kumo-base);border:1px solid var(--color-kumo-line);border-radius:var(--r-xl);box-shadow:var(--shadow-lg);padding:20px 22px;animation:pop .2s var(--ease-claude)}
 @keyframes pop{from{opacity:0;transform:scale(.97) translateY(4px)}to{opacity:1;transform:none}}
 @keyframes slidein{from{transform:translateX(24px);opacity:0}to{transform:none;opacity:1}}
 .drawer{animation:slidein .25s var(--ease-claude)}
 .dialog.wide{width:min(560px,100%)}
-.dialog h2{font-family:var(--serif);font-size:20px;font-weight:500;color:var(--text-color-kumo-strong);margin-bottom:8px}
+.dialog h2{font-family:var(--serif);font-size:18px;font-weight:500;color:var(--text-color-kumo-strong);margin-bottom:8px}
 .dialog p{font-size:13.5px;color:var(--text-color-kumo-subtle);margin-bottom:16px;white-space:pre-line;max-height:50vh;overflow:auto}
 .dialog .btns{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:16px}
 .dialog,.drawer{min-width:0}
@@ -482,7 +531,7 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 /* showBox: never taller than the screen; the title and the button stay put and the body scrolls */
 .dialog.box{display:flex;flex-direction:column;max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px)}
 .dialog.box>h2{flex:none}
-.dialog.box>.boxb{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;margin:0 -24px;padding:0 24px}
+.dialog.box>.boxb{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;margin:0 -22px;padding:0 22px}
 .dialog.box>.btns{flex:none}
 .dialog.xwide{width:min(680px,100%)}
 /* the requests a virtual patch matches: long tokens wrap anywhere, the box scrolls up and down */
@@ -567,7 +616,6 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 </style>
 </head>
 <body>
-<div class="bar"></div>
 <div id="app"></div>
 <div id="modal"></div>
 <div id="toasts" aria-live="polite"></div>
@@ -825,7 +873,10 @@ function apiText(m) {
   for (const [re, zh] of API_ZH) if (re.test(m)) return m.replace(re, zh);
   return m;
 }
+// when this page last changed something itself: the live channel's word about it is not news (see "live")
+let OWN_WRITE = 0;
 async function api(method, path, body, raw) {
+  if (method !== "GET" && method !== "HEAD") OWN_WRITE = Date.now();
   const headers = {};
   if (body !== undefined && !raw) headers["Content-Type"] = "application/json";
   const r = await authFetch(path, { method, headers, body: body === undefined ? undefined : raw ? body : JSON.stringify(body) });
@@ -869,7 +920,7 @@ function toast(msg, bad) {
   setTimeout(() => t.remove(), bad ? 6000 : 2500);
 }
 const run = async f => { try { await f(); } catch (e) { toast(e.message, true); } };
-function logout() { token = ""; me = {}; AUTH = { step: "start" }; localStorage.removeItem("fucf_token"); localStorage.removeItem("fucf_token_ok"); render(); }
+function logout() { liveStop(); token = ""; me = {}; AUTH = { step: "start" }; localStorage.removeItem("fucf_token"); localStorage.removeItem("fucf_token_ok"); render(); }
 // the session `used` has ended: signed out here, and in other tabs too unless one of them has signed in since
 function endSession(msg, used) {
   loginError = msg;
@@ -877,7 +928,7 @@ function endSession(msg, used) {
   logout();
 }
 // only with a token the server has just issued or accepted: a 401 later means it ran out, not that it was mistyped
-function signIn(r) { token = r.token; me = {}; AUTH = { step: "start" }; loginError = ""; localStorage.setItem("fucf_token", token); localStorage.setItem("fucf_token_ok", "1"); render(); }
+function signIn(r) { liveStop(); token = r.token; me = {}; AUTH = { step: "start" }; loginError = ""; localStorage.setItem("fucf_token", token); localStorage.setItem("fucf_token_ok", "1"); render(); }
 // has this token ever worked here? (sessions are only ever handed out by the server)
 const tokenWorked = () => token.startsWith("fucf_s_") || localStorage.getItem("fucf_token_ok") === "1";
 function showBox(title, html, okText = "好", cls = "") {
@@ -906,19 +957,44 @@ async function passkeyAssert(challenge, verify) {
 }
 const busy = on => document.body.classList.toggle("busy", on);
 
-// over: on top of an open form, which stays as it is (the box has a place of its own)
+// A question asked next to the button that was pressed, with no curtain over the page: the page stays as it is,
+// and a click anywhere else, or Escape, is "no". A question with nothing pressed to stand by stands in the middle.
+// over: asked on top of an open form (the form is never touched, so it needs nothing more)
 function confirmBox(title, text, okText = "删除", danger = true, over = false) {
   return new Promise(resolve => {
-    const m = over ? document.body.appendChild(document.createElement("div")) : document.getElementById("modal");
-    m.innerHTML = `<div class="ov center"><div class="dialog" role="alertdialog" aria-modal="true"><h2>${esc(title)}</h2><p>${esc(text)}</p>
-      <div class="btns"><button type="button" data-x="0">取消</button><button type="button" class="${danger ? "danger" : "pri"}" data-x="1">${esc(okText)}</button></div></div></div>`;
-    const done = v => { if (over) m.remove(); else m.innerHTML = ""; document.removeEventListener("keydown", key, true); resolve(v); };
-    // capturing, so an Escape closes this box and not the form under it
-    const key = e => { if (e.key === "Escape") { if (over) e.stopImmediatePropagation(); done(false); } };
+    const anchor = freshEl(LAST_PRESS, 60000), back = document.activeElement;
+    const layer = document.body.appendChild(document.createElement("div"));
+    layer.className = "pop-layer";
+    layer.innerHTML = `<div class="pop" role="alertdialog" aria-modal="true" aria-label="${esc(title)}"><b>${esc(title)}</b>${text ? `<p>${esc(text)}</p>` : ""}
+      <div class="btns"><button type="button" data-x="0">取消</button><button type="button" class="${danger ? "danger" : "pri"}" data-x="1">${esc(okText)}</button></div></div>`;
+    const pop = layer.firstElementChild;
+    const place = () => {
+      const vw = innerWidth, vh = innerHeight, w = pop.offsetWidth, h = pop.offsetHeight, r = anchor && anchor.isConnected ? anchor.getBoundingClientRect() : null;
+      let x, y;
+      if (r && r.width + r.height > 0) {
+        // under the button, its right edges in line; above it when there is no room below
+        x = Math.min(Math.max(8, r.right - w), vw - w - 8);
+        y = r.bottom + 6 + h <= vh - 8 ? r.bottom + 6 : Math.max(8, r.top - 6 - h);
+      } else { x = (vw - w) / 2; y = Math.max(8, (vh - h) / 3); }
+      pop.style.left = Math.round(x) + "px";
+      pop.style.top = Math.round(y) + "px";
+    };
+    place();
+    const done = v => {
+      layer.remove();
+      document.removeEventListener("keydown", key, true);
+      removeEventListener("resize", place);
+      removeEventListener("scroll", place, true);
+      if (back && back.isConnected && back.focus) back.focus({ preventScroll: true });
+      resolve(v);
+    };
+    // capturing, so an Escape closes this question and not the form under it
+    const key = e => { if (e.key === "Escape") { e.stopImmediatePropagation(); e.preventDefault(); done(false); } };
     document.addEventListener("keydown", key, true);
-    const ov = m.querySelector(".ov");
-    ov.onclick = e => { if (e.target.dataset.x) done(e.target.dataset.x === "1"); else if (e.target === ov) done(false); };
-    m.querySelector('[data-x="1"]').focus();
+    addEventListener("resize", place);
+    addEventListener("scroll", place, { capture: true, passive: true });
+    layer.onclick = e => { const x = e.target.closest("[data-x]"); if (x) done(x.dataset.x === "1"); else if (!pop.contains(e.target)) done(false); };
+    pop.querySelector('[data-x="1"]').focus({ preventScroll: true });
   });
 }
 
@@ -1378,7 +1454,7 @@ const recTypes = (cur, saved) => [...REC_TYPES, ...(me.role === "admin" && !save
   ...(cur && cur !== "NODE" && !REC_TYPES.includes(cur) ? [cur] : [])];
 // a new record switching to NODE or away from it changes forms, keeping the name typed so far
 function recTypeSwitch(close) {
-  const form = document.querySelector("#modal form"), type = form && form.querySelector('select[name="type"]');
+  const form = close.form || document.querySelector(".ie form, #modal form"), type = form && form.querySelector('select[name="type"]');
   if (!type) return;
   type.addEventListener("change", () => {
     const node = type.value === "NODE", onNode = !!form.querySelector('[name="addr"]');
@@ -1388,29 +1464,61 @@ function recTypeSwitch(close) {
     run(() => node ? A.recNodeEdit({ name }) : A.recEdit({ type: type.value, name }));
   });
 }
+// Each field is a label, its control and a line for notes under it (empty or not), so that in a grid of fields the
+// controls of one row line up whatever the length of their labels and notes (.ie-grid, with subgrid rows).
 function fieldHtml(f, v) {
   const name = `name="${esc(f.k)}"`, hint = f.hint ? `<small>${esc(f.hint)}</small>` : "";
   const pair = o => (Array.isArray(o) ? o : [o, o]);
+  const wrapF = (control, notes = hint, cls = "") => `<label class="f sg${cls}"><span class="fl">${esc(f.label)}</span>${control}<span class="fh">${notes}</span></label>`;
   let input;
-  if (f.type === "head") return `<div class="f"><span class="fl">${esc(f.label)}</span>${hint}</div>`;
-  if (f.type === "html") return `<div class="f">${f.html}</div>`;
+  if (f.type === "head") return `<div class="ie-head"><span class="fl">${esc(f.label)}</span>${hint}</div>`;
+  if (f.type === "html") return `<div class="f full html">${f.html}</div>`;
   if (f.type === "expr") return xbHtml(f, v);
-  if (f.type === "check") return `<div class="f"><label class="chk"><span class="sw"><input type="checkbox" ${name} ${v ? "checked" : ""}><i></i></span><span>${esc(f.label)}</span></label>${hint}</div>`;
-  if (f.type === "multi") return `<div class="f"><span class="fl">${esc(f.label)}</span><div class="chks">${f.options.map(o => { const [val, text] = pair(o); return `<label><input type="checkbox" ${name} value="${esc(val)}" ${(v || []).includes(val) ? "checked" : ""}>${esc(text)}</label>`; }).join("") || '<span class="hint">（无可选项）</span>'}</div>${hint}</div>`;
+  if (f.type === "check") return wrapF(`<span class="chk"><span class="sw"><input type="checkbox" ${name} ${v ? "checked" : ""}><i></i></span></span>`);
+  if (f.type === "multi") return `<div class="f sg full"><span class="fl">${esc(f.label)}</span><div class="chks">${f.options.map(o => { const [val, text] = pair(o); return `<label><input type="checkbox" ${name} value="${esc(val)}" ${(v || []).includes(val) ? "checked" : ""}>${esc(text)}</label>`; }).join("") || '<span class="hint">（无可选项）</span>'}</div><span class="fh">${hint}</span></div>`;
   if (f.type === "select") {
     input = `<select ${name}>${f.options.map(o => { const [val, text] = pair(o); return `<option value="${esc(val)}" ${String(v ?? "") === String(val) ? "selected" : ""}>${esc(text || "（默认）")}</option>`; }).join("")}</select>`;
     // options [value, text, what it does]: what the chosen one does, under the menu (openForm keeps it current)
     if (f.options.some(o => Array.isArray(o) && o[2])) {
       const cur = f.options.find(o => String(o[0]) === String(v ?? "")) || f.options[0];
-      return `<label class="f"><span>${esc(f.label)}</span>${input}<small data-optdesc="${esc(f.k)}">${esc(cur[2] || "")}</small>${hint}</label>`;
+      return wrapF(input, `<small data-optdesc="${esc(f.k)}">${esc(cur[2] || "")}</small>${hint}`);
     }
   }
   // the newline after the tag is dropped by the HTML parser, so that a value's own first newline stays
-  else if (f.type === "textarea") input = `<textarea ${name} class="${f.tall ? "tall" : ""}" spellcheck="false">\n${esc(v)}</textarea>`;
-  else if (f.type === "json") input = `<textarea ${name} spellcheck="false">${esc(JSON.stringify(v ?? (f.defJson ?? {}), null, 2))}</textarea>`;
+  else if (f.type === "textarea") return wrapF(`<textarea ${name} class="${f.tall ? "tall" : ""}" spellcheck="false">\n${esc(v)}</textarea>`, hint, " full");
+  else if (f.type === "json") return wrapF(`<textarea ${name} spellcheck="false">${esc(JSON.stringify(v ?? (f.defJson ?? {}), null, 2))}</textarea>`, hint, " full");
   else if (f.type === "list" || f.type === "numlist") input = `<input ${name} value="${esc((v || []).join(", "))}" autocomplete="off"${NOFILL}>`;
   else input = `<input ${name} type="${f.type === "number" ? "number" : f.type === "password" ? "password" : "text"}"${f.step ? ` step="${esc(f.step)}"` : ""}${f.min !== undefined ? ` min="${esc(f.min)}"` : ""}${f.max !== undefined ? ` max="${esc(f.max)}"` : ""} value="${esc(v)}" ${f.readonly ? "readonly" : ""} autocomplete="${f.type === "password" ? (f.auto || "current-password") : "off"}"${f.type === "password" ? "" : NOFILL}>`;
-  return `<label class="f"><span>${esc(f.label)}</span>${input}${hint}</label>`;
+  return wrapF(input, hint, f.wide ? " full" : "");
+}
+// All the fields of a form, in grids. A heading with `fold: 1` starts a part that is folded away (its fields still
+// count) unless one of them already has a value: the less used settings don't crowd the ones nearly everybody needs.
+function fieldsHtml(fields, values) {
+  const val = f => values[f.k] ?? f.def;
+  const empty = f => {
+    const v = val(f);
+    if (f.type === "select") return String(v ?? "") === String((Array.isArray(f.options[0]) ? f.options[0][0] : f.options[0]) ?? "");
+    if (f.type === "json") return v === undefined || v === null || JSON.stringify(v) === JSON.stringify(f.defJson ?? {});
+    return v === undefined || v === null || v === "" || v === false || (Array.isArray(v) && !v.length);
+  };
+  let out = '<div class="ie-grid">', inFold = false;
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i];
+    if (f.type === "head") {
+      if (inFold) { out += '</div></details><div class="ie-grid">'; inFold = false; }
+      if (f.fold) {
+        let j = i + 1, used = false;
+        for (; j < fields.length && fields[j].type !== "head"; j++) if (fields[j].type !== "html" && !empty(fields[j])) used = true;
+        out += `</div><details class="ie-fold"${used ? " open" : ""}><summary>${esc(f.label)}${f.hint ? `<small>${esc(f.hint)}</small>` : ""}</summary><div class="ie-grid">`;
+        inFold = true;
+        continue;
+      }
+    }
+    out += fieldHtml(f, val(f));
+  }
+  out += inFold ? "</div></details>" : "</div>";
+  // a fold closed right after the first grid leaves that grid empty
+  return out.replace(/<div class="ie-grid"><\/div>/g, "");
 }
 function collect(fields, form) {
   const o = {};
@@ -1446,27 +1554,100 @@ async function wafExForm(i) {
       await api("PATCH", `/zones/${S.zone}/settings/waf_exceptions`, { value: list });
     });
 }
+// <inline-editor>
+// Forms open inside the page, next to what they edit, the way Cloudflare's dashboard does: under the table row whose
+// button was pressed, under the header of the card it was in, or under the page's header. A page without the usual
+// layout (no .wrap) still gets the side drawer. One form at a time: opening another closes the first.
+// LAST_ACT: the [data-act] element whose click started the running action; LAST_PRESS: where the pointer last went
+// down (a question about a click is asked next to it).
+let LAST_ACT = null, LAST_PRESS = null, IE = null;
+const actFrom = el => { LAST_ACT = el ? { el, at: Date.now() } : null; };
+addEventListener("pointerdown", e => { LAST_PRESS = e.target instanceof Element ? { el: e.target, at: Date.now() } : null; }, true);
+const freshEl = (r, ms) => (r && r.el.isConnected && Date.now() - r.at < ms ? r.el : null);
+// is a form open in the page? (a refresh in the background waits until it is closed)
+const ieOpen = () => !!(IE && IE.el.isConnected);
+const ieClose = () => { if (IE) IE.close(); };
+// where a form goes, by the button that opened it
+function ieSpot(wrap) {
+  const a = freshEl(LAST_ACT, 60000), el = a && wrap.contains(a) ? a : null;
+  const tr = el && el.closest("tbody tr");
+  if (tr && !tr.classList.contains("ie-tr")) {
+    const row = document.createElement("tr"), td = document.createElement("td");
+    row.className = "ie-tr";
+    td.colSpan = Math.max(1, [...tr.cells].reduce((n, c) => n + (c.colSpan || 1), 0));
+    row.appendChild(td);
+    tr.after(row);
+    tr.classList.add("ie-on");
+    return { put: box => td.appendChild(box), cls: "ie-row", tw: tr.closest(".tw"), undo: () => { row.remove(); tr.classList.remove("ie-on"); } };
+  }
+  const card = el && el.closest(".card");
+  if (card && wrap.contains(card)) {
+    let after = el.closest(".ch") || el;
+    while (after.parentElement && after.parentElement !== card) after = after.parentElement;
+    if (after.parentElement === card) return { put: box => after.after(box), cls: "ie-in" };
+  }
+  let after = el || wrap.querySelector(":scope>.ph");
+  while (after && after.parentElement !== wrap) after = after.parentElement;
+  return { put: box => (after ? after.after(box) : wrap.prepend(box)), cls: "ie-card" };
+}
 // opt.quiet: the form only asks or tries something (nothing is saved): no "saved" toast, no redraw
+// Returns the function that closes it; close.form is the form.
 function openForm(title, fields, values, onSave, wide, opt = {}) {
-  const m = document.getElementById("modal");
-  m.innerHTML = `<div class="ov"><aside class="drawer${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-label="${esc(title)}"><form novalidate autocomplete="off">
-    <header><h2>${esc(title)}</h2><button type="button" class="icon" data-close aria-label="关闭">${IC.close}</button></header>
-    <div class="dbody">${fields.map(f => fieldHtml(f, values[f.k] ?? f.def)).join("")}</div>
-    <footer><p class="ferr" role="alert"></p><button type="button" data-close>取消</button><button class="pri">保存</button></footer></form></aside></div>`;
-  const ov = m.querySelector(".ov"), form = m.querySelector("form"), err = m.querySelector(".ferr"), save = form.querySelector("button.pri");
+  const wrap = document.querySelector("#app .wrap"), m = document.getElementById("modal");
+  const body = fieldsHtml(fields, values);
+  let box, ov = null, spot = null;
+  const back = freshEl(LAST_ACT, 60000) || document.activeElement;
+  if (wrap) {
+    ieClose();
+    spot = ieSpot(wrap);
+    box = document.createElement("section");
+    box.className = `ie ${spot.cls}${wide ? " wide" : ""}`;
+    box.setAttribute("aria-label", title);
+    box.innerHTML = `<form novalidate autocomplete="off"><div class="ie-hd"><h3>${esc(title)}</h3><button type="button" class="icon" data-close aria-label="关闭">${IC.close}</button></div>
+      <div class="ie-body">${body}</div>
+      <div class="ie-ft"><p class="ferr" role="alert"></p><button type="button" data-close>取消</button><button class="pri">保存</button></div></form>`;
+    spot.put(box);
+  } else {
+    m.innerHTML = `<div class="ov"><aside class="drawer${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-label="${esc(title)}"><form novalidate autocomplete="off">
+      <header><h2>${esc(title)}</h2><button type="button" class="icon" data-close aria-label="关闭">${IC.close}</button></header>
+      <div class="dbody">${body}</div>
+      <footer><p class="ferr" role="alert"></p><button type="button" data-close>取消</button><button class="pri">保存</button></footer></form></aside></div>`;
+    ov = m.querySelector(".ov");
+    box = ov;
+  }
+  const form = box.querySelector("form"), err = box.querySelector(".ferr"), save = form.querySelector("button.pri");
+  // a form in a table row is as wide as the part of the table one sees, and stays in view when it scrolls sideways
+  let ro = null;
+  if (spot && spot.tw) {
+    const fit = () => box.style.setProperty("--iew", spot.tw.clientWidth + "px");
+    fit();
+    if (typeof ResizeObserver === "function") { ro = new ResizeObserver(fit); ro.observe(spot.tw); }
+  }
   // closed once, by whatever closes it; another dialog that has taken #modal since is left alone
   let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
     document.removeEventListener("keydown", key);
-    if (form.isConnected) m.innerHTML = "";
+    if (ro) ro.disconnect();
+    if (wrap) {
+      if (IE && IE.el === box) IE = null;
+      const had = box.contains(document.activeElement);
+      if (spot.undo) spot.undo(); else box.remove();
+      // back to the button that opened it, if the page is still the one it was opened on
+      if (had && back && back.isConnected && back.focus) back.focus({ preventScroll: true });
+    } else if (form.isConnected) m.innerHTML = "";
   };
-  const key = e => { if (!form.isConnected) close(); else if (e.key === "Escape") close(); };
+  close.form = form;
+  if (wrap) IE = { el: box, close };
+  // Escape closes the form unless something on top of it (a question) takes it first
+  const key = e => { if (!form.isConnected) close(); else if (e.key === "Escape" && !e.defaultPrevented) close(); };
   document.addEventListener("keydown", key);
-  let downOnScrim = false;
-  ov.onmousedown = e => { downOnScrim = e.target === ov; };
-  ov.onclick = e => { if ((e.target === ov && downOnScrim) || e.target.closest("[data-close]")) close(); };
+  if (ov) {
+    let downOnScrim = false;
+    ov.onmousedown = e => { downOnScrim = e.target === ov; };
+    ov.onclick = e => { if ((e.target === ov && downOnScrim) || e.target.closest("[data-close]")) close(); };
+  } else box.addEventListener("click", e => { if (e.target.closest("[data-close]")) close(); });
   form.onsubmit = async e => {
     e.preventDefault();
     err.textContent = "";
@@ -1480,15 +1661,17 @@ function openForm(title, fields, values, onSave, wide, opt = {}) {
     // a form closed meanwhile (Escape, or another dialog took its place) can't show the error
     catch (ex) { if (closed || !form.isConnected) toast(ex.message, true); else { err.textContent = ex.message; save.disabled = false; } }
   };
-  form.querySelectorAll("div.xb[data-xb]").forEach(box => xbMount(box, !values.id));
+  form.querySelectorAll("div.xb[data-xb]").forEach(b => xbMount(b, !values.id));
   form.addEventListener("change", e => {
     const d = form.querySelector(`[data-optdesc="${e.target.name}"]`), f = d && fields.find(f => f.k === e.target.name);
     if (f) d.textContent = (f.options.find(o => String(o[0]) === e.target.value) || [])[2] || "";
   });
+  if (wrap && box.scrollIntoView) box.scrollIntoView({ block: "nearest", behavior: "smooth" });
   const first = form.querySelector("input:not([readonly]):not([type=checkbox]),select,textarea");
-  if (first) first.focus();
+  if (first) first.focus({ preventScroll: !!wrap });
   return close;
 }
+// </inline-editor>
 
 // ------------------------------------------------------------- building ----
 const num = n => { n = Number(n) || 0; return n >= 1e9 ? (n / 1e9).toFixed(2) + "B" : n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n.toLocaleString("en-US"); };
@@ -1571,6 +1754,8 @@ function table(cols, rows, actions, empty, id) {
 function redrawTable(id) {
   const t = TBL[id], el = document.getElementById(id);
   if (!t || !el) return;
+  // a form open in one of its rows goes with it
+  if (IE && el.contains(IE.el)) ieClose();
   (el.closest(".tblk") || el.closest(".tw")).outerHTML = table(...t);
 }
 // a search box for the table `id` (data-filter), once it has more than a few rows
@@ -3362,7 +3547,7 @@ function shell(v) {
       <button type="button" class="mob-menu" data-act="mobMenuOpen" aria-label="打开菜单">${IC.menu}</button>
       <div class="zsel">${IC.globe}<select id="zsw" aria-label="切换域名"><option value="">全部域名</option>${(C.zones || []).map(x => `<option value="${esc(x.id)}" ${z && x.id === z.id ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></div>
       <span class="sp"></span>
-      <div class="meta">${AUTO_VIEWS(S) ? btn("autoRefresh", `<span class="live ${autoOn() ? "on" : ""}" aria-hidden="true"></span><span class="lbl">${autoOn() ? "自动刷新" : "自动刷新已关"}</span>`, {}, "ghost sm", `aria-pressed="${autoOn()}" aria-label="自动刷新" title="每 30 秒刷新本页数据（标签页在后台、打开表单或正在输入时暂停）"`) : ""}${btn("theme", `${IC[THEME_IC[theme]]}<span class="lbl">${THEME_TEXT[theme]}</span>`, {}, "ghost sm", 'data-mode-toggle aria-label="切换主题" title="切换浅色/深色/跟随系统"')}${langBtn("ghost sm")}${
+      <div class="meta">${S ? btn("autoRefresh", `<span class="live ${autoOn() ? "on" : ""}" aria-hidden="true"></span><span class="lbl">${autoOn() ? "自动刷新" : "自动刷新已关"}</span>`, {}, "ghost sm", `aria-pressed="${autoOn()}" aria-label="自动刷新" title="其他地方有改动时自动刷新本页，流量、节点等数字每 30 秒刷新（标签页在后台、打开表单或正在输入时暂停）"`) : ""}${btn("theme", `${IC[THEME_IC[theme]]}<span class="lbl">${THEME_TEXT[theme]}</span>`, {}, "ghost sm", 'data-mode-toggle aria-label="切换主题" title="切换浅色/深色/跟随系统"')}${langBtn("ghost sm")}${
         `<a class="who" href="#/account" title="账户与安全" aria-label="账户与安全">${IC.lock}<span>${esc(me.api_token ? "API 令牌" : me.email || "")}</span></a>`}${
         btn("logout", `${IC.exit}<span class="lbl">退出</span>`, {}, "ghost sm", 'aria-label="退出" title="退出"')}</div></header>
     <main><div class="wrap">${sys.role === "accelerate" ? '<div class="note warn">这是只读加速节点（accelerate），部分写操作请在任意对等节点（peer）执行。</div>' : ""}
@@ -3374,7 +3559,7 @@ function applyFilters() {
     // a paged table searched as it was drawn (all of its rows)
     if (el && el.dataset.paged) continue;
     const q = (F[id] || "").trim().toLowerCase();
-    document.querySelectorAll(`#${id} tbody tr`).forEach(tr => { tr.hidden = !!q && !tr.textContent.toLowerCase().includes(q); });
+    document.querySelectorAll(`#${id} tbody tr:not(.ie-tr)`).forEach(tr => { tr.hidden = !!q && !tr.textContent.toLowerCase().includes(q); });
   }
 }
 async function render(opts) {
@@ -3433,6 +3618,7 @@ async function render(opts) {
     lastHtml = html;
     applyFilters();
     lastRender = Date.now();
+    liveStart();
   } catch (e) {
     if (my !== seq || !token) return;
     // a background refresh that failed leaves the page as it was; the next one tries again in the usual time
@@ -3643,7 +3829,7 @@ const A = {
       { k: "is_fallback", label: "设为 Hysteria 2 兜底回落规则", type: "check" },
       { k: "nodes", label: "生效节点（留空 = 全部节点）", type: "list" },
       { k: "try_files", label: "try_files：依次尝试的文件（配合静态文件目录，如 {path} {path}/ /index.html；=404 表示直接回这个状态码）", type: "list", opt: 1 },
-      { k: "_h_match", label: "附加匹配条件（相当于 Caddy 的命名匹配器，填了的都要满足才算命中，都不填 = 不限）", type: "head" },
+      { fold: 1, k: "_h_match", label: "附加匹配条件（相当于 Caddy 的命名匹配器，填了的都要满足才算命中，都不填 = 不限）", type: "head" },
       { k: "m_methods", label: "请求方法（如 GET POST）", type: "list", opt: 1 },
       { k: "m_paths", label: "路径通配（如 *.css /api/*/v2，任一命中即可）", type: "list", opt: 1 },
       { k: "m_path_regex", label: "路径正则（捕获组在占位符里写 {re.1}）", opt: 1 },
@@ -3655,14 +3841,14 @@ const A = {
       { k: "m_vars_regex", label: "变量或占位符的正则 (JSON)", type: "json", hint: '如 {"{http.request.tls.server_name}": "^(\\w+)\\.example\\.com$"}，捕获组写 {re.http.request.tls.server_name.1}' },
       { k: "m_expression", label: "表达式（Caddy 的 expression，CEL 写法）", type: "textarea", opt: 1, hint: '如 {http.request.tls.server_name} in ["a.example.com", "b.example.com"] && path(\'/api/*\')' },
       { k: "m_not", label: "排除条件 (JSON 数组)", type: "json", defJson: [], hint: '每项是同样格式的一组条件，满足其中任何一项就不算命中，如 [{"remote_ip": ["10.0.0.0/8"]}]' },
-      { k: "_h_auth", label: "访问验证", type: "head" },
+      { fold: 1, k: "_h_auth", label: "访问验证", type: "head" },
       { k: "ba_users", label: "Basic 认证用户 (JSON)", type: "json", hint: '如 {"alice": "密码或 bcrypt 哈希"}：明文保存时会被哈希，Caddy 的哈希（含 base64 形式）可直接粘贴；空对象 = 不启用' },
       { k: "ba_realm", label: "Basic 认证提示名（realm，默认 restricted）", opt: 1 },
       { k: "fa_url", label: "forward_auth：验证服务地址（如 http://authelia:9091，留空 = 不启用）", opt: 1 },
       { k: "fa_uri", label: "forward_auth：请求的路径（默认原始路径，如 /api/verify?rd=https://auth.example.com）", opt: 1 },
       { k: "fa_copy", label: "forward_auth：验证通过后复制给上游的响应头（如 Remote-User Remote-Groups，改名写 A>B）", type: "list", opt: 1 },
       { k: "fa_insecure", label: "forward_auth：不校验验证服务的证书", type: "check" },
-      { k: "_h_hdr", label: "请求头和响应头（值里可用占位符，如 {host} {path} {query} {remote_host} {http.request.header.X} {re.1}）", type: "head" },
+      { fold: 1, k: "_h_hdr", label: "请求头和响应头（值里可用占位符，如 {host} {path} {query} {remote_host} {http.request.header.X} {re.1}）", type: "head" },
       { k: "set_request_headers", label: "设置请求头 (JSON)", type: "json" },
       { k: "strip_request_headers", label: "删除请求头（逗号分隔）", type: "list", opt: 1 },
       { k: "set_response_headers", label: "设置响应头 (JSON)", type: "json" },
@@ -3776,13 +3962,13 @@ const A = {
       { k: "ttl", label: "TTL（1 = 自动）", type: "number", def: 1 },
       { k: "priority", label: "优先级（MX / SRV）", type: "number", opt: 1 },
       { k: "comment", label: "备注", opt: 1 },
-      { type: "head", label: "高级回源（仅对已代理的记录生效）", hint: me.role === "admin" ? "要回源到 CDN 节点自己的 127.0.0.1 或内网，把最上面的类型选成“NODE（内部回源）”" : "回源到 CDN 节点自己的 127.0.0.1 或内网（NODE 类型的记录）只有管理员能添加" },
+      { fold: 1, type: "head", label: "高级回源（仅对已代理的记录生效）", hint: me.role === "admin" ? "要回源到 CDN 节点自己的 127.0.0.1 或内网，把最上面的类型选成“NODE（内部回源）”" : "回源到 CDN 节点自己的 127.0.0.1 或内网（NODE 类型的记录）只有管理员能添加" },
       ...(o.node ? [{ k: "origin_node", label: "内部回源节点（旧写法，清空后请改用“添加内部回源”）", opt: 1 }] : []),
       { k: "origin_sni", label: "回源 SNI", opt: 1 },
       { k: "origin_host_header", label: "回源 Host", opt: 1 },
       { k: "origin_port", label: "回源端口", type: "number", opt: 1 },
       { k: "origin_scheme", label: "回源协议", type: "select", options: [["", "跟随 SSL 模式"], ["https", "HTTPS"], ["http", "HTTP"]] },
-      { type: "head", label: "经隧道回源（仅对已代理的记录生效）", hint: tunnels.length ? "只能选这个域名所有者的隧道。“只经隧道”时内容里的地址不会被访问（可填 192.0.2.1 之类的占位地址）" : "还没有可用的隧道：先到“隧道”页创建" },
+      { fold: 1, type: "head", label: "经隧道回源（仅对已代理的记录生效）", hint: tunnels.length ? "只能选这个域名所有者的隧道。“只经隧道”时内容里的地址不会被访问（可填 192.0.2.1 之类的占位地址）" : "还没有可用的隧道：先到“隧道”页创建" },
       { k: "origin_tunnel", label: "隧道", type: "select", options: [["", "不经隧道"], ...tunnels.map(t => [t.id, `${t.name}（${t.connections.length ? "在线" : "离线"}）`]), ...(o.tunnel && !tunnels.some(t => t.id === o.tunnel) ? [[o.tunnel, o.tunnel]] : [])] },
       { k: "origin_tunnel_mode", label: "方式", type: "select", options: [["fallback", "回退：直连源站失败时才经隧道"], ["only", "只经隧道"]] },
       { k: "origin_tunnel_fallback_status", label: "也算失败的状态码（回退方式，可选）", type: "numlist", hint: "源站回了这些状态码也改走隧道，如 502, 503, 504；可选 500、502–504、520–527、530，最多 8 个。连不上、超时、TLS 失败总会回退" },
@@ -4098,7 +4284,7 @@ const A = {
     { k: "traffic_limit_gb", label: "第三档：停止服务阈值（GB）", type: "number", step: "any", opt: 1 },
   ], d.id ? byId("nodes", d.id) : (d.name ? { name: d.name } : {}), v => api(d.id ? "PUT" : "POST", "/nodes" + (d.id ? "/" + d.id : ""), v));
     // the add-node dialog: where the typed address is, by GeoIP, fills what is still empty
-    const form = document.querySelector("#modal form"), hint = document.getElementById("nodeLocateHint");
+    const form = document.querySelector(".ie form, #modal form"), hint = document.getElementById("nodeLocateHint");
     if (!form || !hint) return;
     const field = k => form.querySelector(`[name="${k}"]`);
     let last = "";
@@ -5173,6 +5359,7 @@ document.addEventListener("click", e => {
   // a second click while the first one's action still runs (a double click) does nothing
   if (ACT_BUSY.has(el)) return;
   ACT_BUSY.add(el);
+  actFrom(el);
   run(async () => {
     try {
       if (el.dataset.act === "steerEdit") C.nodeNames = (await api("GET", "/nodes")).map(n => n.name);
@@ -5290,15 +5477,84 @@ document.addEventListener("drop", e => {
 function autoOn() { try { return localStorage.getItem("fucf_autorefresh") !== "0"; } catch { return true; } }
 function AUTO_VIEWS(s) { return s && (s.view === "overview" || s.view === "fleet" || (s.view === "zone" && (s.tab === "overview" || s.tab === "analytics"))); }
 let lastRender = Date.now(), refreshing = false;
-setInterval(async () => {
-  if (refreshing || !token || !autoOn() || !AUTO_VIEWS(S) || document.hidden || Date.now() - lastRender < 25000) return;
-  if (document.getElementById("modal").innerHTML.trim()) return; // a form or dialog is open
+// A quiet refresh would get in the way: a form, a dialog or a question is open, somebody is typing, copying
+// or has changed a field on the page and not saved it, or the page is not in view.
+function inTheWay() {
+  if (refreshing || !token || !autoOn() || document.hidden) return true;
+  if (document.getElementById("modal").innerHTML.trim() || ieOpen() || document.querySelector(".pop-layer")) return true;
   const f = document.activeElement;
-  if (f && /^(INPUT|SELECT|TEXTAREA)$/.test(f.tagName) && f.id !== "zsw") return;
-  if (String(window.getSelection() || "")) return; // someone is copying something
+  if (f && /^(INPUT|SELECT|TEXTAREA)$/.test(f.tagName) && f.id !== "zsw" && !f.dataset.filter) return true;
+  if (String(window.getSelection() || "")) return true;
+  const app = document.getElementById("app");
+  return [...app.querySelectorAll("input,textarea,select")].some(el => {
+    if (el.dataset.filter || el.id === "zsw") return false;
+    if (el.tagName === "SELECT") return [...el.options].some(o => o.selected !== o.defaultSelected);
+    if (el.type === "checkbox" || el.type === "radio") return el.checked !== el.defaultChecked;
+    return el.value !== el.defaultValue;
+  });
+}
+async function quietRefresh() {
   refreshing = true;
   try { await render({ quiet: true }); } finally { refreshing = false; }
-}, 5000);
+}
+// <live>
+// The live channel: the server says on a WebSocket when the configuration (or the users) changed, and the
+// page shown is fetched again then, quietly; where the channel can't be opened (an old node, a proxy that
+// drops it) pages with live numbers refresh every 30 seconds, as before. They do that with the channel too:
+// traffic and node numbers move without the configuration changing.
+const PUSH = { ws: null, up: false, wait: 1000, timer: 0, config: false, accounts: false, dead: "" };
+const PUSH_GAP = 10000; // at most one refresh from the channel this often
+function liveStart() {
+  if (!token || PUSH.ws || PUSH.timer || PUSH.dead === token || typeof WebSocket !== "function") return;
+  let ws;
+  try { ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/client/v4/panel/live"); } catch { return liveLater(); }
+  const mine = token;
+  PUSH.ws = ws;
+  ws.onopen = () => { try { ws.send(JSON.stringify({ token: mine })); } catch {} };
+  ws.onmessage = e => {
+    let m; try { m = JSON.parse(e.data); } catch { return; }
+    if (m.t === "hello") { PUSH.up = true; PUSH.wait = 1000; }
+    else if (m.t === "changed") liveChanged(m.what);
+  };
+  ws.onclose = e => {
+    if (PUSH.ws !== ws) return;
+    PUSH.ws = null; PUSH.up = false;
+    // signed out (or the credential no longer good): no more calls with it
+    if (e.code === 4401) { PUSH.dead = mine; return; }
+    liveLater();
+  };
+}
+function liveLater() {
+  clearTimeout(PUSH.timer);
+  PUSH.timer = setTimeout(() => { PUSH.timer = 0; liveStart(); }, PUSH.wait);
+  PUSH.wait = Math.min(PUSH.wait * 2, 30000);
+}
+function liveStop() {
+  clearTimeout(PUSH.timer); PUSH.timer = 0;
+  const ws = PUSH.ws;
+  Object.assign(PUSH, { ws: null, up: false, wait: 1000, config: false, accounts: false });
+  if (ws) try { ws.close(); } catch {}
+}
+function liveChanged(what) {
+  // the page's own change, told back a moment later: it was drawn again already
+  if (Date.now() - OWN_WRITE < 5000) { OWN_WRITE = 0; return; }
+  if (what === "accounts") PUSH.accounts = true; else PUSH.config = true;
+  liveTry();
+}
+function liveTry() {
+  // users, sessions and tokens show on two pages only
+  if (PUSH.accounts && !PUSH.config && S && S.view !== "account" && S.view !== "users") { PUSH.accounts = false; return; }
+  if (!(PUSH.config || PUSH.accounts) || inTheWay() || Date.now() - lastRender < PUSH_GAP) return;
+  PUSH.config = PUSH.accounts = false;
+  quietRefresh();
+}
+setInterval(() => {
+  if (PUSH.config || PUSH.accounts) return liveTry();
+  if (!AUTO_VIEWS(S) || Date.now() - lastRender < 25000 || inTheWay()) return;
+  quietRefresh();
+}, 2500);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { liveStart(); liveTry(); } });
+// </live>
 window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); });
 // The English of the page, by its Chinese (see "i18n" above). Keys as scripts/ui/panel-i18n.mjs finds them:
 // a text between tags with its spaces folded, "{}" where a template puts a value.
@@ -7115,7 +7371,7 @@ const I18N_EN = {
   "可写": "Writable",
   "自动刷新": "Auto refresh",
   "自动刷新已关": "Auto refresh off",
-  "每 30 秒刷新本页数据（标签页在后台、打开表单或正在输入时暂停）": "Refreshes this page's data every 30 seconds (paused while the tab is in the background, a form is open or you are typing)",
+  "其他地方有改动时自动刷新本页，流量、节点等数字每 30 秒刷新（标签页在后台、打开表单或正在输入时暂停）": "Refreshes this page when something changes elsewhere, and numbers such as traffic and nodes every 30 seconds (paused while the tab is in the background, a form is open or you are typing)",
   "切换浅色/深色/跟随系统": "Light / dark / follow the system",
   "这是只读加速节点（accelerate），部分写操作请在任意对等节点（peer）执行。": "This is a read-only accelerate node; make some changes on any peer node.",
   "折叠侧边栏": "Collapse sidebar",

@@ -40,6 +40,9 @@ use crate::{
     edge::escape as esc,
 };
 
+/// The panel's mark (the cloud), as the panel draws it.
+const MARK: &str = "<span class=\"mark\"><svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"currentColor\" aria-hidden=\"true\"><path d=\"M6.5 18h11a3.2 3.2 0 0 0 .4-6.37A4.8 4.8 0 0 0 8.8 10.2a3.5 3.5 0 0 0-3.4 2.75A2.7 2.7 0 0 0 6.5 18z\"/></svg></span>";
+
 /// How long an agent's grant lasts.
 pub const GRANT_DAYS: i64 = 90;
 /// How recently its owner must have signed in to allow it.
@@ -219,38 +222,77 @@ fn ask(st: &ApiState, q: &HashMap<String, String>) -> Result<Ask, String> {
     Ok(Ask { client_id, name: reg["n"].as_str().unwrap_or("an MCP client").to_string(), redirect_uri, challenge, state })
 }
 
-fn page(status: StatusCode, body: String) -> Response {
+/// The page around `body`: the panel's own look (its stylesheet, typefaces,
+/// light and dark), a card with the deployment's name on it.
+fn page(st: &ApiState, status: StatusCode, title: &str, body: String) -> Response {
+    let brand = st.store.deployment().brand().to_string();
     let html = format!(
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-<meta name=\"referrer\" content=\"no-referrer\"><title>允许 agent 连接 fucf</title><style>{STYLE}</style></head><body><main>{body}</main></body></html>"
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
+<meta name=\"referrer\" content=\"no-referrer\"><meta name=\"color-scheme\" content=\"light dark\"><title>{title} · {brand_t}</title><style>{css}{STYLE}</style>\
+<script src=\"/client/v4/mcp/authorize.js\"></script></head><body><div class=\"login\"><div class=\"login-card ma\">\
+<div class=\"login-brand\"><span class=\"brand\">{MARK}<span>{brand_t}</span></span><span class=\"ma-tag\">MCP</span></div>{body}</div></div></body></html>",
+        css = panel_css(),
+        title = esc(title),
+        brand_t = esc(&brand),
     );
     let mut resp = (status, axum::response::Html(html)).into_response();
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"),
+        HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; font-src 'self'; connect-src 'self'; img-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+/// The panel's stylesheet (everything between its `<style>` tags), so that
+/// this page looks like the panel it signs in to and follows it when it changes.
+fn panel_css() -> &'static str {
+    static CSS: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    CSS.get_or_init(|| {
+        let page = crate::api::PANEL_PAGE;
+        let start = page.find("<style>").map(|i| i + "<style>".len()).unwrap_or(0);
+        let end = page[start..].find("</style>").map(|i| start + i).unwrap_or(start);
+        &page[start..end]
+    })
 }
 
 /// `GET /client/v4/mcp/authorize`: the page where the owner signs in afresh and allows the agent.
 pub async fn authorize_page(State(st): St, Query(q): Query<HashMap<String, String>>) -> Response {
     let a = match ask(&st, &q) {
         Ok(a) => a,
-        Err(why) => return page(StatusCode::BAD_REQUEST, format!("<h1>无法授权</h1><p class=\"err\">{}</p><p>请回到 agent 重新发起连接。</p>", esc(&why))),
+        Err(why) => {
+            return page(
+                &st,
+                StatusCode::BAD_REQUEST,
+                "无法授权",
+                format!(
+                    "<h1>无法授权</h1><p class=\"sub\">这次连接请求有问题，请回到 agent 重新发起连接。</p><p class=\"ferr ma-err\">{}</p>",
+                    esc(&why)
+                ),
+            )
+        }
     };
     let back = a.redirect_uri.split(['?']).next().unwrap_or_default();
+    let back_host = back.split_once("://").map_or(back, |(_, r)| r).split(['/', '#']).next().unwrap_or_default();
+    let sso = crate::api::oauth_sign_in(&st.accounts.oauth_config())["enabled"].as_bool().unwrap_or(false);
     page(
+        &st,
         StatusCode::OK,
+        "允许 agent 连接",
         format!(
-            "<h1>允许 agent 连接 fucf</h1>\
-<p><b>{name}</b> 想用你的身份通过 MCP 管理 fucf，授权后会回到 <code>{back}</code>。</p>\
-<p class=\"sub\">要先重新登录一次面板，开了两步验证的也要完成。授权有效 {GRANT_DAYS} 天，只能用于 MCP，可以在面板的 API 令牌里删掉。</p>\
-<div id=\"app\" data-ok=\"1\"></div><noscript>这个页面需要 JavaScript。</noscript>\
-<script src=\"/client/v4/mcp/authorize.js\"></script>",
+            "<h1>允许 agent 连接</h1><p class=\"sub\">有个 agent 想用你的身份管理这里，先登录确认是你本人</p>\
+<div class=\"ma-agent\"><span class=\"ma-ic\" aria-hidden=\"true\"><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"4\" y=\"7\" width=\"16\" height=\"12\" rx=\"3\"/><path d=\"M12 3v4M9 12h.01M15 12h.01M9.5 16h5\"/></svg></span>\
+<span class=\"ma-n\"><b>{name}</b><small>授权后回到 {back_host}</small></span></div>\
+<dl class=\"ma-facts\"><div><dt>能做什么</dt><dd>通过 MCP 用你的权限管理面板里的东西</dd></div>\
+<div><dt>有效期</dt><dd>{GRANT_DAYS} 天，只能用于 MCP</dd></div>\
+<div><dt>回到</dt><dd><code>{back}</code></dd></div>\
+<div><dt>撤销</dt><dd>随时在面板的 API 令牌里删掉</dd></div></dl>\
+<div id=\"app\" data-ok=\"1\" data-sso=\"{sso}\"></div><noscript><p class=\"ferr\">这个页面需要 JavaScript。</p></noscript>",
             name = esc(&a.name),
             back = esc(back),
+            back_host = esc(back_host),
+            sso = if sso { 1 } else { 0 },
         ),
     )
 }
@@ -362,13 +404,27 @@ pub async fn token(State(st): St, axum::Extension(from): axum::Extension<Client>
     resp
 }
 
-const STYLE: &str = "body{font:15px/1.6 system-ui,sans-serif;margin:0;background:#f6f7f9;color:#1d2330}\
-main{max-width:440px;margin:8vh auto;padding:28px;background:#fff;border-radius:12px;box-shadow:0 2px 12px #0001}\
-h1{font-size:20px;margin:0 0 12px}.sub{color:#5b6475;font-size:13px}.err{color:#b42318}\
-input{display:block;width:100%;box-sizing:border-box;margin:6px 0 12px;padding:9px;border:1px solid #c9ced8;border-radius:8px;font:inherit}\
-button,a.btn{display:inline-block;margin:6px 8px 0 0;padding:9px 16px;border-radius:8px;border:1px solid #c9ced8;background:#fff;font:inherit;cursor:pointer;color:inherit;text-decoration:none}\
-button.pri{background:#2456d6;border-color:#2456d6;color:#fff}code{word-break:break-all}\
-@media (prefers-color-scheme:dark){body{background:#14171c;color:#e6e9ef}main{background:#1d2128}.sub{color:#9aa3b2}input,button,a.btn{background:#14171c;border-color:#3a414d;color:#e6e9ef}}";
+/// What this page adds to the panel's stylesheet.
+const STYLE: &str = ".ma h1{margin-bottom:6px}.ma .sub{margin-bottom:16px}\
+.ma-tag{font:600 11px/1 var(--mono);letter-spacing:.04em;padding:5px 8px;border-radius:var(--r-pill);background:var(--color-kumo-elevated);color:var(--text-color-kumo-subtle);box-shadow:0 0 0 .5px var(--color-kumo-line)}\
+.ma-agent{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:var(--r-lg);background:var(--color-kumo-elevated);border:.5px solid var(--color-kumo-line)}\
+.ma-ic{flex:none;display:grid;place-items:center;width:38px;height:38px;border-radius:var(--r-md);background:var(--color-kumo-base);color:var(--text-color-kumo-strong);box-shadow:0 0 0 .5px var(--color-kumo-line)}\
+.ma-n{min-width:0;display:flex;flex-direction:column;gap:2px}.ma-n b{font-size:15px;font-weight:600;color:var(--text-color-kumo-strong);overflow-wrap:anywhere}\
+.ma-n small{font-size:12.5px;color:var(--text-color-kumo-subtle);overflow-wrap:anywhere}\
+.ma-facts{margin:14px 0 4px;display:grid;gap:0}.ma-facts>div{display:grid;grid-template-columns:72px minmax(0,1fr);gap:10px;padding:8px 0;border-bottom:1px solid var(--color-kumo-hairline);font-size:13px}\
+.ma-facts>div:last-child{border-bottom:0}.ma-facts dt{color:var(--text-color-kumo-subtle)}.ma-facts dd{margin:0;color:var(--text-color-kumo-default);min-width:0;overflow-wrap:anywhere}\
+.ma-facts code{font:12px/1.5 var(--mono);word-break:break-all}\
+.ma-steps{display:flex;align-items:center;gap:6px;margin:18px 0 14px;font-size:12px;color:var(--text-color-kumo-placeholder);flex-wrap:wrap}\
+.ma-steps span{display:inline-flex;align-items:center;gap:6px}.ma-steps i{font-style:normal;display:grid;place-items:center;width:18px;height:18px;border-radius:50%;font:600 11px/1 var(--sans);background:var(--color-kumo-elevated);box-shadow:0 0 0 .5px var(--color-kumo-line)}\
+.ma-steps .on{color:var(--text-color-kumo-strong);font-weight:500}.ma-steps .on i{background:var(--clay);color:#fff;box-shadow:none}\
+.ma-steps .done i{background:var(--color-kumo-success-tint);color:var(--text-color-kumo-success);box-shadow:none}\
+.ma-steps b{flex:none;width:14px;height:1px;background:var(--color-kumo-hairline)}\
+.ma .f{margin-bottom:12px}.ma .ferr:empty{display:none}.ma .ferr{margin:4px 0 8px}.ma-err{padding:10px 12px;border-radius:var(--r-md);background:var(--color-kumo-danger-tint)}\
+.ma-row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:6px}.ma-row button{height:44px;font-size:15px;width:100%}\
+.ma .lk{background:none;border:0;box-shadow:none;height:auto;padding:0;color:var(--text-color-kumo-link);font-weight:500;font-size:13px}.ma .lk:hover{text-decoration:underline;box-shadow:none}\
+.ma-done{display:flex;align-items:center;gap:10px;margin-top:18px;padding:12px 14px;border-radius:var(--r-lg);background:var(--color-kumo-elevated);font-size:14px}\
+.ma-spin{flex:none;width:16px;height:16px;border-radius:50%;border:2px solid var(--color-kumo-line);border-top-color:var(--clay);animation:maspin .8s linear infinite}\
+@keyframes maspin{to{transform:rotate(360deg)}}";
 
 const SCRIPT: &str = include_str!("mcp_authorize.js");
 
