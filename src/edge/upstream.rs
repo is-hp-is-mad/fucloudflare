@@ -25,6 +25,12 @@ use tokio_rustls::TlsConnector;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A request extension: wait this long for the answer instead of
+/// [`RESPONSE_TIMEOUT`] (the fleet's own requests that take long by design,
+/// such as a message handed to a sending node, crate::mail_out).
+#[derive(Debug, Clone, Copy)]
+pub struct ResponseWait(pub Duration);
 /// Origin pools kept at most (one per way of connecting: TLS mode, server name, ...).
 const MAX_CLIENTS: usize = 1024;
 
@@ -560,8 +566,9 @@ impl Upstream {
         }
         // The answer has RESPONSE_TIMEOUT from when the request is sent, its
         // body included: a large upload takes what it takes, as long as it moves.
+        let wait = req.extensions().get::<ResponseWait>().map_or(RESPONSE_TIMEOUT, |w| w.0);
         if hyper::body::Body::is_end_stream(req.body()) {
-            return match tokio::time::timeout(RESPONSE_TIMEOUT, client.request(req)).await {
+            return match tokio::time::timeout(wait, client.request(req)).await {
                 Err(_) => Err(UpstreamError::Timeout),
                 Ok(Err(e)) => Err(classify(&e)),
                 Ok(Ok(resp)) => Ok(resp),
@@ -571,13 +578,13 @@ impl Upstream {
         let req = req.map(|inner| http_body_util::BodyExt::boxed(Sending { inner, clock: clock.clone() }));
         let answer = client.request(req);
         tokio::pin!(answer);
-        let mut deadline = clock.start + RESPONSE_TIMEOUT;
+        let mut deadline = clock.start + wait;
         loop {
             match tokio::time::timeout_at(deadline, &mut answer).await {
                 Ok(Err(e)) => return Err(classify(&e)),
                 Ok(Ok(resp)) => return Ok(resp),
                 Err(_) => {
-                    let next = clock.start + Duration::from_millis(clock.last_ms.load(Ordering::Relaxed)) + RESPONSE_TIMEOUT;
+                    let next = clock.start + Duration::from_millis(clock.last_ms.load(Ordering::Relaxed)) + wait;
                     if next > tokio::time::Instant::now() {
                         deadline = next;
                         continue;

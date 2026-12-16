@@ -181,10 +181,11 @@ async fn evaluate(dns: &dyn Lookup, ctx: &Ctx, domain: &str, record: &str, budge
                 }
                 hit
             }
-            // deprecated, and costly: counted, never a match
+            // deprecated and costly, so not looked up here: whether it matches is
+            // not known, and neither is the result (`-ptr +all` must not pass)
             "ptr" => {
                 budget.lookup()?;
-                false
+                return Err(Verdict::PermError);
             }
             "ip4" | "ip6" => {
                 let value = args.strip_prefix(':').ok_or(Verdict::PermError)?;
@@ -531,7 +532,8 @@ pub(crate) mod tests {
             .spf("two.example", "v=spf1 -all")
             .spf("two.example", "v=spf1 +all")
             .spf("macro.example", "v=spf1 exists:%{i}._ip.macro.example -all")
-            .a("192.0.2.77._ip.macro.example", "127.0.0.2");
+            .a("192.0.2.77._ip.macro.example", "127.0.0.2")
+            .spf("ptr.example", "v=spf1 -ptr +all");
         let mut dns = dns;
         dns.mx.insert("sender.example".into(), vec!["mx1.sender.example".into()]);
         dns.down.push("down.example".into());
@@ -546,6 +548,7 @@ pub(crate) mod tests {
         assert_eq!(c("203.0.113.25", "a@sender.example").await, Verdict::Pass, "mx");
         assert_eq!(c("::ffff:192.0.2.10", "a@sender.example").await, Verdict::Pass, "a mapped address is its IPv4 one");
         assert_eq!(c("203.0.113.1", "a@sender.example").await, Verdict::Fail);
+        assert_ne!(c("203.0.113.1", "a@ptr.example").await, Verdict::Pass, "ptr is not looked up, so what follows it does not decide");
         assert_eq!(c("203.0.113.1", "a@soft.example").await, Verdict::SoftFail);
         assert_eq!(c("192.0.2.10", "a@redir.example").await, Verdict::Pass);
         assert_eq!(c("192.0.2.10", "a@nothing.example").await, Verdict::None);

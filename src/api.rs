@@ -5391,7 +5391,10 @@ async fn replication_mail(State(st): St, axum::Extension(who): Who, Query(q): Qu
             _ => {}
         }
     }
-    match out.take(&from, &to, &bytes, &quotas).await {
+    // the delivery goes on if the node that handed it stops waiting: a message
+    // cut off after the destination took it would be sent again
+    let taking = tokio::spawn(async move { out.take(&from, &to, &bytes, &quotas).await });
+    match taking.await.map_err(|_| ApiError(StatusCode::CONFLICT, 1001, "sending stopped".into()))? {
         Err(why) => Err(ApiError(StatusCode::CONFLICT, 1001, why)),
         Ok(Ok(())) => ok(json!({ "node": st.node(), "sent": true })),
         Ok(Err(e)) => ok(json!({ "node": st.node(), "sent": false, "permanent": e.permanent, "message": e.message })),

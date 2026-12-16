@@ -3043,6 +3043,10 @@ impl Edge {
                 req.headers_mut().insert("x-forwarded-for", v);
             }
             req.headers_mut().remove(SYNC_DIRECT);
+            // a message handed to this sending node is answered once it is delivered (crate::mail_out)
+            if direct && req.uri().path() == "/client/v4/replication/mail" {
+                req.extensions_mut().insert(upstream::ResponseWait(crate::mail_out::HANDED_WAIT + std::time::Duration::from_secs(15)));
+            }
             if let (true, Some(seal)) = (forwarding, seal.and_then(|s| HeaderValue::from_str(s).ok())) {
                 req.headers_mut().insert(PANEL_HOP, seal);
             } else {

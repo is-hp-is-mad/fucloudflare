@@ -487,6 +487,10 @@ pub struct Inbound {
     /// The server it came from, and the name it greeted with: whether the
     /// sender's domain vouches for it (SPF) decides whether it is replied to.
     pub client: Option<(std::net::IpAddr, String)>,
+    /// Sent by a program, not a person (Auto-Submitted, Precedence: bulk,
+    /// junk or list): not replied to, so that two auto-responders do not
+    /// answer each other for ever (RFC 3834).
+    pub automatic: bool,
 }
 
 /// Send a checked message from this node and wait at most
@@ -521,6 +525,9 @@ fn host_send_email(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
     let owner = script.owner.as_deref();
     if call.reply {
         let inbound = email.as_ref().ok_or_else(|| throw("reply() answers only the message an email handler was given"))?;
+        if inbound.automatic {
+            return Err(throw("the message was sent automatically (Auto-Submitted or Precedence), so it is not replied to"));
+        }
         let how = crate::mail_out::Sending::Reply { owner, sender: &inbound.sender, recipient: &inbound.recipient, message_id: inbound.message_id.as_deref() };
         let mail = crate::mail_out::worker_mail(&edge.store, how, &call.from, &call.to, &raw, chrono::Utc::now()).map_err(throw)?;
         let out = crate::mail_out::own().ok_or_else(|| throw("this node does not send mail"))?;
@@ -1072,6 +1079,10 @@ pub async fn run_email(
         .find(|(k, _)| k.eq_ignore_ascii_case("message-id"))
         .map(|(_, v)| v.trim().trim_start_matches('<').trim_end_matches('>').to_string())
         .filter(|v| !v.is_empty());
+    let automatic = headers.iter().any(|(k, v)| {
+        let v = v.trim().to_ascii_lowercase();
+        (k.eq_ignore_ascii_case("auto-submitted") && v != "no") || (k.eq_ignore_ascii_case("precedence") && matches!(v.as_str(), "bulk" | "junk" | "list"))
+    });
     let msg_json = serde_json::json!({
         "from": from,
         "to": to,
@@ -1080,7 +1091,7 @@ pub async fn run_email(
     })
     .to_string();
     let mut state = State::new(edge, snap, &script, ReqInfo::default(), vec![raw]);
-    state.email = Some(Inbound { sender: from.to_string(), recipient: to.to_string(), message_id, client });
+    state.email = Some(Inbound { sender: from.to_string(), recipient: to.to_string(), message_id, client, automatic });
     run_handler(state, script, Handler::Email, msg_json, finish_email)
         .await
         .map_err(|e| e.message("email"))

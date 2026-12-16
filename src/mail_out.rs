@@ -35,9 +35,15 @@ pub const SEND_PER_HOUR: u32 = 2000;
 /// The most a node asks of the sending nodes for one message: each gets
 /// [`HOP_TIMEOUT`], the ones that failed lately are asked last.
 const HOPS: usize = 2;
-/// How long a sending node gets to deliver what another node handed it
-/// (it tries up to three exchangers, each with the SMTP idle timeout).
-const HOP_TIMEOUT: Duration = Duration::from_secs(200);
+/// How long a sending node gets to deliver what another node handed it:
+/// [`DELIVER_BUDGET`] to reach an exchanger that takes the envelope, then
+/// [`crate::mail::BODY_WAIT`] for the message itself, with room to spare.
+const HOP_TIMEOUT: Duration = Duration::from_secs(500);
+
+/// How long the HTTP request that hands a message over waits for its answer
+/// (past the usual limit of a request to another node, which a delivery to
+/// slow exchangers can outlast).
+pub const HANDED_WAIT: Duration = HOP_TIMEOUT;
 /// A sending node that could not take a message is asked last for this long.
 const COOL_DOWN: Duration = Duration::from_secs(120);
 /// How often a node looks whether port 25 gets out from where it is.
@@ -60,6 +66,7 @@ const MAX_HANDED_TO: usize = crate::mail::MAX_RECIPIENTS;
 /// that a node that handed it on always hears the answer and never hands
 /// the same message to a second sending node while the first still sends it.
 const DELIVER_BUDGET: Duration = Duration::from_secs(170);
+const _: () = assert!(DELIVER_BUDGET.as_secs() + crate::mail::BODY_WAIT.as_secs() + 15 < HOP_TIMEOUT.as_secs());
 /// Hourly allowances kept apart at most (senders replied to, accounts...):
 /// past this, a new one is refused until the hour of old ones is over.
 const MAX_ALLOWANCES: usize = 100_000;
@@ -292,7 +299,8 @@ impl Outbound {
             used.retain(|_, (since, _)| now.saturating_sub(*since) < 3600);
             *cleared = now;
         }
-        if !used.contains_key(key) && used.len() >= MAX_ALLOWANCES {
+        // (a key that would be refused at once is not kept either)
+        if !used.contains_key(key) && (used.len() >= MAX_ALLOWANCES || n > limit) {
             return false;
         }
         let entry = used.entry(key.to_string()).or_insert((now, 0));
@@ -309,8 +317,12 @@ impl Outbound {
     /// Give back `n` of the allowance under `key`: what was counted for
     /// messages that then did not go.
     pub fn refund(&self, key: &str, n: u32) {
-        if let Some(entry) = self.allowances.lock().unwrap().0.get_mut(key) {
+        let mut guard = self.allowances.lock().unwrap();
+        if let Some(entry) = guard.0.get_mut(key) {
             entry.1 = entry.1.saturating_sub(n);
+            if entry.1 == 0 {
+                guard.0.remove(key);
+            }
         }
     }
 
@@ -327,7 +339,7 @@ impl Outbound {
         true
     }
 
-    fn refund_all(&self, quotas: &[Quota], n: u32) {
+    pub fn refund_all(&self, quotas: &[Quota], n: u32) {
         for q in quotas {
             self.refund(&q.key, n);
         }
@@ -404,8 +416,13 @@ impl Outbound {
             }
         }
         let result = self.deliver(domain, from, to, data).await;
-        if result.is_ok() {
-            self.counts.lock().unwrap().sent += 1;
+        match &result {
+            Ok(()) => self.counts.lock().unwrap().sent += 1,
+            Err(_) => {
+                if self.own_record().is_some_and(|n| n.mail_send) {
+                    self.refund("send out", to.len() as u32);
+                }
+            }
         }
         result
     }
@@ -425,9 +442,7 @@ impl Outbound {
                 require_tls: !relay.implicit_tls && !local,
                 login: relay.login.as_ref(),
             };
-            return tokio::time::timeout(crate::mail::IDLE, crate::mail::submit(&mut conn, &helo, hop, from, to, data))
-                .await
-                .unwrap_or_else(|_| Err(Failure::temporary("the relay timed out")));
+            return crate::mail::submit_within(&mut conn, &helo, hop, from, to, data, crate::mail::IDLE).await.map_err(|(e, _)| e);
         }
         if let Some(addr) = self.exchanger {
             let mut conn = Conn::new(connect((&addr.ip().to_string(), addr.port()), "the exchanger").await?);
@@ -442,22 +457,33 @@ impl Outbound {
             if left < Duration::from_secs(5) {
                 break;
             }
-            let mut over_ipv6 = false;
-            let attempt = async {
-                let stream = connect_public(&host, 25).await?;
-                over_ipv6 = stream.peer_addr().is_ok_and(|a| a.is_ipv6());
-                let mut conn = Conn::new(stream);
-                // encrypted if the other side can, whatever its certificate: better than in the clear
-                let hop = Hop { name: &host, tls: Some(self.unverified.clone()), require_tls: false, login: None };
-                crate::mail::submit(&mut conn, &helo, hop, from, to, data).await
+            let stream = match tokio::time::timeout(left, connect_public(&host, 25)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    last = e;
+                    continue;
+                }
+                Err(_) => {
+                    last = Failure::temporary("the next server timed out");
+                    continue;
+                }
             };
-            match tokio::time::timeout(left, attempt).await.unwrap_or_else(|_| Err(Failure::temporary("the next server timed out"))) {
+            let over_ipv6 = stream.peer_addr().is_ok_and(|a| a.is_ipv6());
+            let left = DELIVER_BUDGET.saturating_sub(started.elapsed()).min(crate::mail::IDLE).max(Duration::from_secs(5));
+            let mut conn = Conn::new(stream);
+            // encrypted if the other side can, whatever its certificate: better than in the clear
+            let hop = Hop { name: &host, tls: Some(self.unverified.clone()), require_tls: false, login: None };
+            match crate::mail::submit_within(&mut conn, &helo, hop, from, to, data, left).await {
                 Ok(()) => return Ok(()),
+                // the message was on its way: this server may have it, so not another one as well
+                Err((e, true)) => return Err(e),
+                Err((e, false)) => match e {
                 // refused for coming over IPv6 (by policy, not for the mailbox):
                 // the next exchanger may take it, and over IPv4 later it may go
-                Err(e) if e.permanent && over_ipv6 && refused_for_policy(&e) => last = Failure::temporary(e.message),
-                Err(e) if e.permanent => return Err(e),
-                Err(e) => last = e,
+                    e if e.permanent && over_ipv6 && refused_for_policy(&e) => last = Failure::temporary(e.message),
+                    e if e.permanent => return Err(e),
+                    e => last = e,
+                },
             }
         }
         Err(last)
@@ -517,10 +543,8 @@ impl Outbound {
         }
         let mut domain = None;
         for address in to {
-            let checked = crate::items::check_mailbox("to", address).map_err(|e| match e {
-                crate::store::StoreError::Invalid(why) => why,
-                _ => "not an e-mail address".to_string(),
-            })?;
+            // (a bounce goes back to whatever address the mail came from)
+            let checked = envelope_address(address).ok_or_else(|| format!("'{}' is not an e-mail address", address.chars().take(80).collect::<String>()))?;
             let d = checked.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase()).unwrap_or_default();
             match &domain {
                 None => domain = Some(d),
@@ -533,7 +557,8 @@ impl Outbound {
         }
         // only mail of the fleet: from an address of one of its zones, or a bounce (from nobody)
         if !from.is_empty() {
-            crate::items::check_mailbox("from", from).map_err(|_| "the sender is not an e-mail address".to_string())?;
+            // (a forward's SRS address is longer than a mailbox the panel takes)
+            envelope_address(from).ok_or_else(|| "the sender is not an e-mail address".to_string())?;
             let zone = from.rsplit_once('@').map(|(_, d)| d.trim_end_matches('.').to_ascii_lowercase()).unwrap_or_default();
             if zone.is_empty() || self.store.snapshot().find_zone(&zone).is_none() {
                 return Err("the sender is not an address of a zone of the fleet".into());
@@ -857,7 +882,8 @@ impl Allowance {
         };
         match self {
             Allowance::Account(owner) => vec![account(owner)],
-            Allowance::Reply { to, owner } => vec![Quota::new(format!("reply {to}"), REPLIES_PER_HOUR), account(owner)],
+            // (the account's first: replies refused for it leave no key per sender behind)
+            Allowance::Reply { to, owner } => vec![account(owner), Quota::new(format!("reply {to}"), REPLIES_PER_HOUR)],
         }
     }
 }
@@ -1076,6 +1102,19 @@ pub fn worker_mail(store: &Store, how: Sending, from: &str, to: &[String], raw: 
     Ok(WorkerMail { zone: zone_name, from, to: checked, data, allowance, message_id })
 }
 
+/// An address as it may stand in an envelope (MAIL FROM, RCPT TO), in a
+/// form safe to write there: wider than [`crate::items::check_mailbox`],
+/// which a forward's SRS address (an original sender with 16 characters
+/// added) or a mailing list's return address often fails, but without
+/// spaces, angle brackets or other characters that end or change the
+/// command. The domain in lower case.
+pub(crate) fn envelope_address(address: &str) -> Option<String> {
+    let (local, domain) = address.trim().rsplit_once('@')?;
+    let ok_local = !local.is_empty() && local.len() <= 256 && local.bytes().all(|b| b.is_ascii_graphic() && !b"<>()[]\\,;:\"@".contains(&b));
+    let domain = crate::items::check_host("to", domain).ok()?;
+    (ok_local && domain.contains('.') && domain.parse::<IpAddr>().is_err()).then(|| format!("{local}@{domain}"))
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -1199,6 +1238,8 @@ async fn hand_to(link: &PeerLink, node: &crate::items::EdgeNode, domain: &str, f
             .header(crate::edge::SYNC_DIRECT, seal.as_str())
             .body(crate::edge::full(data.to_vec()))
             .map_err(|e| Hand::Refused(e.to_string()))?;
+        let mut req = req;
+        req.extensions_mut().insert(crate::edge::upstream::ResponseWait(HANDED_WAIT));
         let resp = match link.edge.upstream.send(&target, req).await {
             Ok(resp) => resp,
             Err(e) => {
@@ -1360,8 +1401,15 @@ mod tests {
         for bad in [vec![Quota::new("", 1)], vec![Quota::new("k", 0)], vec![Quota::new("k", 1); MAX_QUOTAS + 1]] {
             assert!(us.take("x@example.com", &to, b"Subject: hi\r\n\r\nhi\r\n", &bad).await.is_err());
         }
-        // a sender address that is not a mailbox is refused, as one of another zone
-        assert!(us.take("x@example.com@evil.example", &to, b"Subject: hi\r\n\r\nhi\r\n", &[]).await.is_err());
+        // a forward's SRS address of a long original sender, and a bounce to a long return address, go
+        let srs = format!("srs0=abcdef=xy=bounces.mailer.example={}@example.com", "b".repeat(70));
+        let back = vec![format!("{}+caf_=x=example.com@lists.example", "r".repeat(70))];
+        assert_eq!(us.take(&srs, &to, b"Subject: hi\r\n\r\nhi\r\n", &[]).await, Ok(Ok(())));
+        assert_eq!(us.take("", &back, b"Subject: bounce\r\n\r\nhi\r\n", &[]).await, Ok(Ok(())));
+        // what would end or change the SMTP command is refused
+        for bad in ["x@example.com@evil.example", "x>y@example.com", "x y@example.com", "x@example.com\r\nRCPT TO:<a@b.example>", "@example.com"] {
+            assert!(us.take(bad, &to, b"Subject: hi\r\n\r\nhi\r\n", &[]).await.is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1506,7 +1554,7 @@ mod tests {
         let ok = worker_mail(&store, reply("alice@sender.example"), "hello@example.com", &to("Alice@sender.example"), answer, now).unwrap();
         assert_eq!((ok.allowance.clone(), ok.message_id.as_str()), (Allowance::Reply { to: "alice@sender.example".into(), owner: Some("u1".into()) }, "r1@example.com"));
         let keys: Vec<String> = ok.allowance.quotas().into_iter().map(|q| q.key).collect();
-        assert_eq!(keys, ["reply alice@sender.example", "worker u1"], "counted against the account too");
+        assert_eq!(keys, ["worker u1", "reply alice@sender.example"], "counted against the account too");
         assert!(worker_mail(&store, reply("alice@sender.example"), "hello@example.com", &to("bob@sender.example"), answer, now).is_err());
         assert!(worker_mail(&store, reply(""), "hello@example.com", &to("x@dest.example"), answer, now).is_err(), "not to a bounce");
         // a reply names what it answers; with nothing to name it is no reply
