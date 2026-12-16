@@ -14,12 +14,15 @@ const ACCOUNT = ["overview", "zones", "fleet", "steering", "lists", "workers", "
   "vulnpatch", "hyperdrive", "authsvc", "access", "tunnels", "account", "users", "system"];
 const ZONE = ["overview", "dns", "ssl", "security", "rules", "network", "caching", "workers", "email", "analytics", "logs", "manage"];
 const views = [...ACCOUNT.map(v => [v, `#/${v}`]), ...ZONE.map(t => [`zone-${t}`, `#/zone/${zone}/${t}`])];
-// drawers and boxes opened from a page: [name, page, button]
+// forms and boxes opened from a page: [name, page, button]
 const opens = [
   ["leaked-cred-form", `#/zone/${zone}/security`, 'button[data-act="leakedCredEdit"]'],
   ["signed-url-paths-form", `#/zone/${zone}/security`, 'button[data-act="signedUrlPaths"]'],
   ["token-form", "#/account", 'button[data-act="tokAdd"]'],
   ["dns-record-ids", `#/zone/${zone}/dns`, 'button[data-act="recIds"]'],
+  ["dns-record-edit-form", `#/zone/${zone}/dns`, 'button[data-act="recEdit"][data-id]'],
+  ["dns-record-add-form", `#/zone/${zone}/dns`, '.ph button[data-act="recEdit"]'],
+  ["dns-record-delete-ask", `#/zone/${zone}/dns`, 'button[data-act="recDel"]'],
   ["dns-record-id-box", `#/zone/${zone}/dns`, 'button[data-act="recApi"]'],
   ["proxy-rule-form", "#/proxy", 'button[data-act="proxyEdit"]'],
   ["proxy-import-form", "#/proxy", 'button[data-act="proxyImport"]'],
@@ -30,13 +33,13 @@ function inspect() {
   const found = [];
   const vw = document.documentElement.clientWidth;
   const where = el => {
-    const card = el.closest(".card,.drawer,.dialog");
-    const h = card && card.querySelector(".ch h3,header h2,h2");
+    const card = el.closest(".ie,.card,.drawer,.dialog,.pop");
+    const h = card && card.querySelector(".ie-hd h3,.ch h3,header h2,h2,b");
     return (h ? h.textContent.trim().slice(0, 40) : "") + " › " + (el.className && typeof el.className === "string" ? "." + el.className.trim().split(/\s+/).join(".") : el.tagName.toLowerCase());
   };
   if (document.documentElement.scrollWidth > vw + 1) found.push({ what: "page wider than the screen", px: document.documentElement.scrollWidth - vw });
   // text closer than 12px to the side of the card it is in (tables scroll on their own and keep their cells' padding)
-  const boxes = document.querySelectorAll(".card,.drawer .dbody,.dialog");
+  const boxes = document.querySelectorAll(".card,.ie,.drawer .dbody,.dialog,.pop");
   for (const box of boxes) {
     const b = box.getBoundingClientRect();
     if (!b.width) continue;
@@ -44,7 +47,9 @@ function inspect() {
     const seen = new Set();
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
       const el = n.parentElement;
-      if (!el || el.closest(".tw,.sr,select,option,textarea,.xb") || seen.has(el)) continue;
+      if (!el || (el.closest(".tw") && !box.closest(".tw") && !box.matches(".ie")) || el.closest(".sr,select,option,textarea,.xb") || seen.has(el)) continue;
+      // a form in a table row is checked as a box of its own, not as a part of the card the table is in
+      if (el.closest(".ie") && el.closest(".ie") !== box && box.contains(el.closest(".ie")) && el.closest(".tw")) continue;
       const cs = getComputedStyle(el);
       if (cs.visibility === "hidden" || cs.display === "none") continue;
       const r = document.createRange(); r.selectNodeContents(n);
@@ -60,7 +65,7 @@ function inspect() {
     }
     // blocks that stick out sideways (a scrolling table is fine as long as the table's box itself stays inside)
     for (const el of box.querySelectorAll("*")) {
-      if (el.closest(".tw table,.sr,option")) continue;
+      if ((el.closest(".tw table") && !(box.matches(".ie") && box.contains(el))) || el.closest(".sr,option")) continue;
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height) continue;
       if (r.right > b.right + 1 || r.left < b.left - 1) { found.push({ what: "sticks out of its card", where: where(el), px: Math.round(Math.max(r.right - b.right, b.left - r.left)) }); break; }

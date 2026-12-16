@@ -108,6 +108,8 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/mcp/authorize", get(crate::mcp_auth::authorize_page))
         .route("/mcp/authorize.js", get(crate::mcp_auth::authorize_js))
         .route("/mcp/token", post(crate::mcp_auth::token))
+        // the panel's live channel (crate::panel_live): it says who it is in its first message
+        .route("/panel/live", get(crate::panel_live::live))
         // the link in the mail that verifies a forwarding destination (crate::mail_addresses)
         .route("/email/verify", get(email_verify_page).post(email_verify))
         .layer(middleware::from_fn(client_of));
@@ -486,6 +488,9 @@ pub(crate) fn account_path(mut req: Request) -> Result<Request, ApiError> {
 /// The panel page as it goes out: compressed once (brotli 11, gzip 9) instead
 /// of on every load, and with a validator, so that a browser that already has
 /// this build's page gets a 304 and nothing more.
+/// The panel page's source (its stylesheet is shared with the agent authorize page).
+pub(crate) const PANEL_PAGE: &str = panel_page::PAGE;
+
 mod panel_page {
     use bytes::Bytes;
     use std::io::Write;
@@ -1089,7 +1094,7 @@ async fn auth_status(State(st): St) -> ApiResult {
 
 /// The OAuth sign-in the page offers: whether there is one, and the host
 /// name of its issuer (no path, credentials or port).
-fn oauth_sign_in(cfg: &crate::auth::OAuthConfig) -> Value {
+pub(crate) fn oauth_sign_in(cfg: &crate::auth::OAuthConfig) -> Value {
     let ready = cfg.enabled && !cfg.issuer_url.is_empty() && !cfg.client_id.is_empty();
     let rest = cfg.issuer_url.trim().split_once("://").map_or("", |(_, r)| r);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
