@@ -422,7 +422,7 @@ impl Outbound {
     }
 
     /// Send the link that verifies a destination address (crate::mail_addresses),
-    /// from `noreply@` the zone, signed by its key. `account` names whose
+    /// from `verify@` the zone, signed by its key. `account` names whose
     /// allowance of such mails it uses.
     pub async fn send_verification(&self, account: &str, zone: &str, to: &str, link: &str) -> Result<(), String> {
         if !self.allow(&format!("verify {account}"), 1, crate::mail_addresses::SENDS_PER_HOUR) {
@@ -430,29 +430,30 @@ impl Outbound {
         }
         let brand = self.store.deployment().brand().to_string();
         let (subject, text) = crate::mail_addresses::verification_text(&brand, to, link);
-        self.send_notice(zone, &brand, to, &subject, &text).await
+        self.send_notice(zone, Purpose::Verify, &brand, to, &subject, &text).await
     }
 
     /// Send a short notice of the fleet's own (a verification link, an
-    /// alert, a test) from `noreply@zone`, under the deployment's name,
-    /// signed by the zone's key: plain text in UTF-8.
-    pub async fn send_notice(&self, zone: &str, brand: &str, to: &str, subject: &str, text: &str) -> Result<(), String> {
-        let from = format!("noreply@{zone}");
-        let message = compose(brand, &from, to, subject, text, chrono::Utc::now());
+    /// alert, a test) from the zone's address for its purpose, under the
+    /// deployment's name, signed by the zone's key: plain text in UTF-8.
+    pub async fn send_notice(&self, zone: &str, purpose: Purpose, brand: &str, to: &str, subject: &str, text: &str) -> Result<(), String> {
+        let from = purpose.from(zone);
+        let message = compose(&purpose.sender_name(brand), &from, to, subject, text, chrono::Utc::now());
         let data = crate::dkim::sign_forwarded(&self.store.snapshot(), zone, &message, chrono::Utc::now().timestamp().max(0) as u64);
         let domain = to.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
         self.send(&domain, &from, &[to.to_string()], &data).await.map_err(|e| e.message)
     }
 
     /// A notice to an administrator (an alert, a test): from the zone
-    /// verification mails come from. Err when no zone can sign it.
-    pub async fn notify(&self, key: &str, to: &str, subject: &str, text: &str) -> Result<(), String> {
+    /// verification mails come from, at the address for its purpose. `key`
+    /// names whose allowance of such mails it uses. Err when no zone can sign it.
+    pub async fn notify(&self, purpose: Purpose, key: &str, to: &str, subject: &str, text: &str) -> Result<(), String> {
         let zone = self.sending_zone(self.link.get().map(|l| l.panel_host.as_str())).ok_or("no zone of the administrators has a DKIM key to sign the mail with")?;
         if !self.allow(&format!("notice {key}"), 1, NOTICES_PER_HOUR) {
             return Err("too many of these mails were sent this hour: try again later".into());
         }
         let brand = self.store.deployment().brand().to_string();
-        self.send_notice(&zone, &brand, to, subject, text).await
+        self.send_notice(&zone, purpose, &brand, to, subject, text).await
     }
 
     /// A message a Worker sends (its `send_email` binding, or `message.reply()`
@@ -605,6 +606,39 @@ pub fn compose(name: &str, from: &str, to: &str, subject: &str, text: &str, now:
         id = uuid::Uuid::new_v4().simple(),
     )
     .into_bytes()
+}
+
+/// What a mail of the fleet's own is for. Each comes from its own address
+/// of the sending zone, so the reader (and their mail filters) can tell a
+/// verification link from an alert at a glance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// The link that confirms a destination address.
+    Verify,
+    /// An alert of an alert channel of kind `email`.
+    Alert,
+    /// The test message of the zone e-mail page.
+    Test,
+}
+
+impl Purpose {
+    /// The address it comes from in `zone`.
+    pub fn from(self, zone: &str) -> String {
+        let local = match self {
+            Purpose::Verify => "verify",
+            Purpose::Alert => "alerts",
+            Purpose::Test => "test",
+        };
+        format!("{local}@{zone}")
+    }
+
+    /// The name it is sent under.
+    pub fn sender_name(self, brand: &str) -> String {
+        match self {
+            Purpose::Alert => format!("{brand} 告警"),
+            Purpose::Verify | Purpose::Test => brand.to_string(),
+        }
+    }
 }
 
 /// Whose hourly allowance a Worker's message uses.
@@ -1005,6 +1039,15 @@ mod tests {
     }
 
     #[test]
+    fn each_kind_of_notice_has_its_own_address() {
+        assert_eq!(Purpose::Verify.from("example.com"), "verify@example.com");
+        assert_eq!(Purpose::Alert.from("example.com"), "alerts@example.com");
+        assert_eq!(Purpose::Test.from("example.com"), "test@example.com");
+        assert_eq!(Purpose::Alert.sender_name("fucf"), "fucf 告警");
+        assert_eq!(Purpose::Verify.sender_name("fucf"), "fucf");
+    }
+
+    #[test]
     fn a_notice_is_plain_text_utf8_with_the_fields_providers_look_for() {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-15T23:00:00Z").unwrap().with_timezone(&chrono::Utc);
         let data = String::from_utf8(compose("fucloudflare", "noreply@example.com", "a@b.example", "fucloudflare：确认邮件转发地址 / Confirm", "第一行\nline two\n", now)).unwrap();
@@ -1111,18 +1154,24 @@ mod tests {
         let (store, zone) = keyed_store();
         let (mx, taken) = crate::mail::tests::exchanger().await;
         let out = Outbound::new(store.clone(), vec![], None).unwrap().named("us").sending_to(mx);
-        assert!(out.notify("test", "a@dest.example", "s", "t").await.is_err(), "no zone has a key");
+        assert!(out.notify(Purpose::Test, "test", "a@dest.example", "s", "t").await.is_err(), "no zone has a key");
         with_key(&store, &zone).await;
-        out.notify("test", "a@dest.example", "测试信 / Test", "你好\nhello").await.unwrap();
+        out.notify(Purpose::Test, "test", "a@dest.example", "测试信 / Test", "你好\nhello").await.unwrap();
         let (from, to, data) = taken.lock().unwrap().pop().unwrap();
-        assert_eq!((from.as_str(), to), ("noreply@example.com", vec!["a@dest.example".to_string()]));
+        assert_eq!((from.as_str(), to), ("test@example.com", vec!["a@dest.example".to_string()]));
         crate::dkim::verify(data.as_bytes(), &crate::dkim::test_keys::rsa_2048_public()).unwrap();
-        assert!(data.contains("From: \"fucloudflare\" <noreply@example.com>"), "the deployment's name: {data}");
+        assert!(data.contains("From: \"fucloudflare\" <test@example.com>"), "the deployment's name: {data}");
         assert_eq!(text_of(&data), "你好\r\nhello");
+        out.notify(Purpose::Alert, "alert a1", "a@dest.example", "s", "t").await.unwrap();
+        let (from, _, data) = taken.lock().unwrap().pop().unwrap();
+        assert_eq!(from, "alerts@example.com", "an alert comes from its own address");
+        crate::dkim::verify(data.as_bytes(), &crate::dkim::test_keys::rsa_2048_public()).unwrap();
+        let named = format!("From: {} <alerts@example.com>", encode_header("fucloudflare 告警"));
+        assert!(data.contains(&named), "named as an alert: {data}");
         for _ in 1..NOTICES_PER_HOUR {
-            out.notify("test", "a@dest.example", "s", "t").await.unwrap();
+            out.notify(Purpose::Test, "test", "a@dest.example", "s", "t").await.unwrap();
         }
-        assert!(out.notify("test", "a@dest.example", "s", "t").await.is_err());
-        assert!(out.notify("other", "a@dest.example", "s", "t").await.is_ok(), "each kind has its own allowance");
+        assert!(out.notify(Purpose::Test, "test", "a@dest.example", "s", "t").await.is_err());
+        assert!(out.notify(Purpose::Test, "other", "a@dest.example", "s", "t").await.is_ok(), "each kind has its own allowance");
     }
 }

@@ -1445,12 +1445,12 @@ pub(crate) mod tests {
         assert_eq!(mail.out.sending_zone(Some("panel.example.com")).as_deref(), Some("example.com"));
         mail.out.send_verification("u1", "example.com", "new@else.example", "https://panel.example.com/client/v4/email/verify?id=1&token=t").await.unwrap();
         let (from, to, data) = taken.lock().unwrap().pop().unwrap();
-        assert_eq!((from.as_str(), to), ("noreply@example.com", vec!["new@else.example".to_string()]));
+        assert_eq!((from.as_str(), to), ("verify@example.com", vec!["new@else.example".to_string()]));
         assert!(data.starts_with("DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com;"), "{data}");
         crate::dkim::verify(data.as_bytes(), &crate::dkim::test_keys::rsa_2048_public()).unwrap();
         let text = crate::mail_out::text_of(&data);
         assert!(text.contains("https://panel.example.com/client/v4/email/verify?id=1&token=t") && text.contains("确认"), "{text}");
-        assert!(data.contains("From: \"fucloudflare\" <noreply@example.com>"), "named as the deployment: {data}");
+        assert!(data.contains("From: \"fucloudflare\" <verify@example.com>"), "named as the deployment: {data}");
         // a user's account sends only so many
         for _ in 1..crate::mail_addresses::SENDS_PER_HOUR {
             mail.out.send_verification("u1", "example.com", "new@else.example", "https://x/").await.unwrap();

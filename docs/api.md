@@ -3698,7 +3698,7 @@ nine tenths of the cap. Both counts are in the status.
 ```
 GET    /email/status                      this node's SMTP listener, host names, relay and recent activity
 POST   /email/test                        {"to"}: send a short test message the way the fleet sends its own mail;
-                                           administrators only; {"sent": true, "from", "ms"}, {"sent": false, "reason"} when the
+                                           administrators only, from test@ the zone; {"sent": true, "from", "ms"}, {"sent": false, "reason"} when the
                                            exchanger refused it, 400 when nothing can send it (no DKIM key, no sending side)
 GET    /zones/{id}/email                  whether routing is on, the rules, the zone's MX and SPF, its DKIM key, and
                                            "needed_records"
@@ -3737,7 +3737,7 @@ every 5 minutes; an account has at most 200 addresses, and one node mails at mos
 hour per account. API tokens need Email Routing Addresses Read or Write. The answer's `verification` says whether the mail went (`{"sent": true,
 "from": ...}`) or why not (`{"sent": false, "reason": ...}`).
 
-The link is mailed from `noreply@<zone>`, signed with that zone's DKIM key: one of the
+The link is mailed from `verify@<zone>`, signed with that zone's DKIM key: one of the
 administrators' zones with a key, the one the panel's host name is in if it has one. It goes out
 from the node that answered the request, as forwarded mail does (straight to the destination's
 mail exchanger on port 25, or through `--mail-relay`), so that node needs `--smtp-listen`, the
@@ -4487,8 +4487,8 @@ GET    /alerts/active                     {"evaluating", "checked_at", "alerts":
 - `bot_token` is the token BotFather gives (`<bot id>:<secret>`); `chat_id` is a numeric chat id
   (negative for groups and channels) or `@channelname`. Messages go to the Bot API's `sendMessage`
   as plain text.
-- An `email` channel mails the alert text to one address, from `noreply@` an administrators' zone
-  with a DKIM key (as verification links are, so through the sending nodes when there are any).
+- An `email` channel mails the alert text to one address, from `alerts@` an administrators' zone
+  with a DKIM key, under the name "<deployment name> 告警" (as verification links are, so through the sending nodes when there are any).
   The address has to be a verified destination address of the administrators
   ([destination addresses](#destination-addresses)); one channel mails at most 30 messages an hour
   per node.
