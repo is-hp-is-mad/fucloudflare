@@ -26,6 +26,8 @@ document.addEventListener("DOMContentLoaded", () => {
   let backup = false;
   let error = "";
   let pending = false;
+  // what was typed as the address stays when the form comes back with an error
+  let email = "";
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   const TEXT = { 2001: "邮箱或密码不对", 2002: "尝试次数太多，请稍后再试", 2003: "验证码不对（每个只能用一次）", 2004: "超时了，请重新登录", 2005: "这个账户已被停用" };
   async function call(path, body, auth) {
@@ -125,16 +127,18 @@ document.addEventListener("DOMContentLoaded", () => {
     const others = [canPasskey() ? '<button type="button" class="oauth-btn" id="pk" data-wait="等待通行密钥…">用通行密钥登录</button>' : "",
       sso ? `<a class="btn oauth-btn" id="sso" href="/client/v4/auth/oauth/login?then=${back}">单点登录</a>` : ""].filter(Boolean).join("");
     app.innerHTML = `${steps("in")}<form id="f" novalidate>
-      <label class="f"><span>邮箱</span><input name="email" type="email" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="you@example.com" required></label>
+      <label class="f"><span>邮箱</span><input name="email" type="email" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="you@example.com" value="${esc(email)}" required></label>
       <label class="f"><span>密码</span><input name="password" type="password" autocomplete="current-password" required></label>
       ${errHtml()}<button class="pri" data-wait="正在登录…">登录</button></form>${others ? `<div class="divider">或</div>${others}` : ""}`;
     const f = app.querySelector("#f");
     f.onsubmit = e => {
       e.preventDefault();
       const v = Object.fromEntries(new FormData(f));
-      if (!String(v.email || "").trim() || !v.password) { error = "邮箱和密码都要填"; return render(); }
+      email = String(v.email || "").trim();
+      if (!email || !v.password) { error = "邮箱和密码都要填"; return render(); }
       busy(f.querySelector("button.pri"), () => call("/auth/login", { email: String(v.email).trim(), password: v.password }).then(signedIn));
     };
+    if (error) (email ? f.elements.password : f.elements.email).focus();
     const p = app.querySelector("#pk");
     if (p) p.onclick = () => busy(p, () => call("/auth/passkey/begin").then(r => assert(r.challenge, true)).then(x => call("/auth/passkey/finish", x)).then(signedIn));
   }
