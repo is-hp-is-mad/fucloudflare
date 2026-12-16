@@ -3707,7 +3707,9 @@ async fn email_test(State(st): St, bytes: Bytes) -> ApiResult {
     let to = request.get("to").and_then(Value::as_str).map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default();
     let to = crate::items::check_mailbox("to", &to)?;
     let mail = st.sending().ok_or_else(|| bad("this node sends no mail"))?;
-    let zone = mail.sending_zone(st.panel_host.as_deref()).ok_or_else(|| bad("no zone of the administrators has a DKIM key to sign the mail with"))?;
+    if mail.sending_zone(st.panel_host.as_deref()).is_none() {
+        return Err(bad("no zone of the administrators has a DKIM key to sign the mail with"));
+    }
     let brand = st.store.deployment().brand().to_string();
     let node = st.node();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
@@ -3718,8 +3720,9 @@ async fn email_test(State(st): St, bytes: Bytes) -> ApiResult {
     );
     let started = std::time::Instant::now();
     match mail.notify(crate::mail_out::Purpose::Test, "test", &to, &subject, &text).await {
-        Ok(()) => ok(json!({ "sent": true, "from": crate::mail_out::Purpose::Test.from(&zone), "to": to, "ms": started.elapsed().as_millis() as u64 })),
-        Err(why) => ok(json!({ "sent": false, "reason": why, "to": to })),
+        // (the address it actually went from)
+        Ok(from) => ok(json!({ "sent": true, "from": from, "to": to, "ms": started.elapsed().as_millis() as u64 })),
+        Err(why) => ok(json!({ "sent": false, "reason": why.message, "to": to })),
     }
 }
 
@@ -5375,7 +5378,23 @@ async fn replication_mail(State(st): St, axum::Extension(who): Who, Query(q): Qu
     };
     let from = q.iter().find(|(k, _)| k == "from").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
     let to: Vec<String> = q.iter().filter(|(k, _)| k == "to").map(|(_, v)| v.trim().to_string()).collect();
-    match out.take(&from, &to, &bytes).await {
+    // the hourly allowances the handing node counted it under, counted again
+    // here, so that they hold across the nodes that hand mail to this one
+    let mut quotas: Vec<crate::mail_out::Quota> = Vec::new();
+    for (k, v) in &q {
+        match k.as_str() {
+            "quota" => quotas.push(crate::mail_out::Quota::new(v.clone(), 0)),
+            "quota_limit" => match (quotas.last_mut(), v.trim().parse::<u32>()) {
+                (Some(last), Ok(n)) if last.limit == 0 => last.limit = n,
+                _ => return Err(bad("'quota_limit' must follow its 'quota'")),
+            },
+            _ => {}
+        }
+    }
+    // the delivery goes on if the node that handed it stops waiting: a message
+    // cut off after the destination took it would be sent again
+    let taking = tokio::spawn(async move { out.take(&from, &to, &bytes, &quotas).await });
+    match taking.await.map_err(|_| ApiError(StatusCode::CONFLICT, 1001, "sending stopped".into()))? {
         Err(why) => Err(ApiError(StatusCode::CONFLICT, 1001, why)),
         Ok(Ok(())) => ok(json!({ "node": st.node(), "sent": true })),
         Ok(Err(e)) => ok(json!({ "node": st.node(), "sent": false, "permanent": e.permanent, "message": e.message })),
@@ -6226,6 +6245,10 @@ async fn replication_storage(State(st): St, axum::Extension(who): Who, headers: 
         return Err(ApiError(StatusCode::FORBIDDEN, 9109, "only the fleet's nodes send storage requests".into()));
     }
     let req: Value = body(&bytes)?;
+    if req["store"] == "mail" {
+        let accelerate = who.via == Via::Accelerate || caller_is_accelerate(&headers, None);
+        return ok(forwarded_worker_mail(&st, &req, accelerate).await);
+    }
     if who.via == Via::Accelerate || caller_is_accelerate(&headers, None) {
         // an accelerate node sends on its Workers' writes, and reads copies
         let (store, op) = (req["store"].as_str(), req["op"].as_str());
@@ -6260,6 +6283,46 @@ async fn replication_storage(State(st): St, axum::Extension(who): Who, headers: 
         wake_push(&st);
     }
     ok(answer)
+}
+
+/// A Worker's `send_email` call made on an accelerate node, which holds no
+/// signing keys: checked here as if it ran here, signed and sent, waited
+/// for as long as the Worker waits ([`crate::workers`]).
+async fn forwarded_worker_mail(st: &ApiState, req: &Value, accelerate: bool) -> Value {
+    use crate::sync::storage::{answer, Fwd};
+    let refused = |why: &str| answer(Err(Fwd::Refused(why.to_string())));
+    let Some(out) = st.sending() else {
+        return answer(Err(Fwd::Unreachable("this node sends no mail".into())));
+    };
+    let (script, binding) = (req["script"].as_str().unwrap_or_default(), req["binding"].as_str().unwrap_or_default());
+    let to: Vec<String> = req["to"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let raw = match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, req["raw"].as_str().unwrap_or_default()) {
+        Ok(raw) => raw,
+        Err(_) => return refused("the message is not readable"),
+    };
+    let Some(worker) = st.store.with_data(|d| d.workers.iter().find(|w| w.name == script).cloned()) else {
+        return refused("the Worker is gone");
+    };
+    // an accelerate node runs only the Workers it is sent
+    if accelerate && crate::withheld::worker_needs_full_node(&worker) {
+        return refused("this Worker does not run on accelerate nodes");
+    }
+    let Some(b) = worker.send_email_bindings.get(binding) else {
+        return refused(&format!("'{binding}' is not a send_email binding of this Worker"));
+    };
+    let how = crate::mail_out::Sending::Binding { owner: worker.owner.as_deref(), binding: b };
+    let mail = match crate::mail_out::worker_mail(&st.store, how, req["from"].as_str().unwrap_or_default(), &to, &raw, chrono::Utc::now()) {
+        Ok(mail) => mail,
+        Err(why) => return refused(&why),
+    };
+    let message_id = mail.message_id.clone();
+    let sending = tokio::spawn(async move { out.send_worker_mail(mail).await });
+    match tokio::time::timeout(std::time::Duration::from_secs(20), sending).await {
+        Err(_) => refused("sending timed out: the message may still arrive"),
+        Ok(Err(_)) => refused("sending stopped"),
+        Ok(Ok(Err(why))) => refused(&why),
+        Ok(Ok(Ok(()))) => answer(Ok(json!({ "message_id": message_id }))),
+    }
 }
 
 /// Nodes with their health as probed from this node and what each peer last reported.

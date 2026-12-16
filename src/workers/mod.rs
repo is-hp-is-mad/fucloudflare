@@ -102,9 +102,9 @@ struct State {
     /// Whether the script's context is kept for its next invocation
     /// (crate::workers::isolate, `warm_isolates` of the Worker limits).
     keeps_isolate: bool,
-    /// An email handler's message: who sent it, to which address
-    /// (what `message.reply()` answers, see [`host_send_email`]).
-    email: Option<(String, String)>,
+    /// An email handler's message (what `message.reply()` answers, see
+    /// [`host_send_email`]).
+    email: Option<Inbound>,
 }
 
 impl State {
@@ -472,8 +472,39 @@ struct SendEmailCall {
     body_id: usize,
 }
 
-/// How long `send()` / `reply()` waits for the message to be taken.
+/// How long `send()` / `reply()` waits for the message to be taken (it
+/// goes on being sent after that: the script is told it may still arrive).
 const SEND_EMAIL_WAIT: Duration = Duration::from_secs(20);
+
+/// The message an email handler was given, as far as a reply needs it.
+#[derive(Debug, Clone, Default)]
+pub struct Inbound {
+    /// The envelope sender (MAIL FROM) and the address it came to.
+    pub sender: String,
+    pub recipient: String,
+    /// Its Message-ID, without the angle brackets.
+    pub message_id: Option<String>,
+    /// The server it came from, and the name it greeted with: whether the
+    /// sender's domain vouches for it (SPF) decides whether it is replied to.
+    pub client: Option<(std::net::IpAddr, String)>,
+    /// Sent by a program, not a person (Auto-Submitted, Precedence: bulk,
+    /// junk or list): not replied to, so that two auto-responders do not
+    /// answer each other for ever (RFC 3834).
+    pub automatic: bool,
+}
+
+/// Send a checked message from this node and wait at most
+/// [`SEND_EMAIL_WAIT`] for it: the sending goes on if that runs out.
+fn send_and_wait(runtime: &tokio::runtime::Handle, out: Arc<crate::mail_out::Outbound>, mail: crate::mail_out::WorkerMail) -> JsResult<JsValue> {
+    let message_id = mail.message_id.clone();
+    let sending = runtime.spawn(async move { out.send_worker_mail(mail).await });
+    match runtime.block_on(async { tokio::time::timeout(SEND_EMAIL_WAIT, sending).await }) {
+        Err(_) => Err(throw("sending timed out: the message may still arrive")),
+        Ok(Err(_)) => Err(throw("sending stopped")),
+        Ok(Ok(Err(why))) => Err(throw(why)),
+        Ok(Ok(Ok(()))) => Ok(JsString::from(message_id).into()),
+    }
+}
 
 /// `__sendEmail(json)`: a message from a `send_email` binding or a
 /// `message.reply()`, checked (crate::mail_out::worker_mail), signed by the
@@ -491,21 +522,62 @@ fn host_send_email(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
         Ok((s.edge.clone(), s.snap.clone(), s.name.clone(), s.email.clone(), s.runtime.clone(), raw))
     })?;
     let script = snap.workers.get(&name).cloned().ok_or_else(|| throw("the Worker is gone"))?;
-    let how = if call.reply {
-        let (sender, recipient) = email.as_ref().ok_or_else(|| throw("reply() answers only the message an email handler was given"))?;
-        crate::mail_out::Sending::Reply { sender, recipient }
-    } else {
-        let binding_name = call.binding.as_deref().unwrap_or_default();
-        let binding = script.send_email_bindings.get(binding_name).ok_or_else(|| throw(format!("'{binding_name}' is not a send_email binding of this Worker")))?;
-        crate::mail_out::Sending::Binding { owner: script.owner.as_deref(), binding }
-    };
-    let mail = crate::mail_out::worker_mail(&edge.store, how, &call.from, &call.to, &raw, chrono::Utc::now()).map_err(throw)?;
-    let out = crate::mail_out::own().ok_or_else(|| throw("this node does not send mail"))?;
-    let message_id = mail.message_id.clone();
-    match runtime.block_on(async { tokio::time::timeout(SEND_EMAIL_WAIT, out.send_worker_mail(mail)).await }) {
-        Err(_) => Err(throw("sending timed out: the message may still arrive")),
-        Ok(Err(why)) => Err(throw(why)),
-        Ok(Ok(())) => Ok(JsString::from(message_id).into()),
+    let owner = script.owner.as_deref();
+    if call.reply {
+        let inbound = email.as_ref().ok_or_else(|| throw("reply() answers only the message an email handler was given"))?;
+        if inbound.automatic {
+            return Err(throw("the message was sent automatically (Auto-Submitted or Precedence), so it is not replied to"));
+        }
+        let how = crate::mail_out::Sending::Reply { owner, sender: &inbound.sender, recipient: &inbound.recipient, message_id: inbound.message_id.as_deref() };
+        let mail = crate::mail_out::worker_mail(&edge.store, how, &call.from, &call.to, &raw, chrono::Utc::now()).map_err(throw)?;
+        let out = crate::mail_out::own().ok_or_else(|| throw("this node does not send mail"))?;
+        // anyone can name any sender: a reply goes back only where the sender's domain says the mail came from
+        let (ip, helo) = inbound.client.clone().ok_or_else(|| throw("where this message came from is not known, so it is not replied to"))?;
+        let vouched = runtime.block_on({
+            let (out, sender) = (out.clone(), inbound.sender.clone());
+            async move { out.sender_vouched(ip, &sender, &helo).await }
+        });
+        if !vouched {
+            return Err(throw(format!("a reply goes only to a sender whose domain vouches (SPF) for the server the message came from, and {} does not", inbound.sender)));
+        }
+        return send_and_wait(&runtime, out, mail);
+    }
+    let binding_name = call.binding.clone().unwrap_or_default();
+    let binding = script.send_email_bindings.get(&binding_name).ok_or_else(|| throw(format!("'{binding_name}' is not a send_email binding of this Worker")))?;
+    match crate::mail_out::own() {
+        Some(out) => {
+            let mail = crate::mail_out::worker_mail(&edge.store, crate::mail_out::Sending::Binding { owner, binding }, &call.from, &call.to, &raw, chrono::Utc::now()).map_err(throw)?;
+            send_and_wait(&runtime, out, mail)
+        }
+        // an accelerate node holds no signing keys and sends nothing: a full node checks and sends it
+        None => {
+            let Some(fwd) = crate::mail_out::accelerate_forward() else {
+                // (what is wrong with the message, before that nothing sends it)
+                crate::mail_out::worker_mail(&edge.store, crate::mail_out::Sending::Binding { owner, binding }, &call.from, &call.to, &raw, chrono::Utc::now()).map_err(throw)?;
+                return Err(throw("this node does not send mail"));
+            };
+            let req = serde_json::json!({
+                "store": "mail",
+                "op": "send",
+                "script": name,
+                "binding": binding_name,
+                "from": call.from,
+                "to": call.to,
+                "raw": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw),
+            });
+            let answer = runtime.block_on(async move {
+                tokio::task::spawn_blocking(move || {
+                    let node = fwd.leader();
+                    fwd.call_within(&node, req, SEND_EMAIL_WAIT + Duration::from_secs(5))
+                })
+                .await
+            });
+            match answer {
+                Ok(Ok(v)) => Ok(JsString::from(v["message_id"].as_str().unwrap_or_default()).into()),
+                Ok(Err(crate::sync::storage::Fwd::Refused(why))) => Err(throw(why)),
+                Ok(Err(_)) | Err(_) => Err(throw("no node that sends mail could be reached right now")),
+            }
+        }
     }
 }
 
@@ -999,8 +1071,18 @@ pub async fn run_email(
     from: &str,
     to: &str,
     raw: Bytes,
+    client: Option<(std::net::IpAddr, String)>,
 ) -> Result<EmailOutcome, String> {
     let headers = parse_email_headers(&raw);
+    let message_id = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("message-id"))
+        .map(|(_, v)| v.trim().trim_start_matches('<').trim_end_matches('>').to_string())
+        .filter(|v| !v.is_empty());
+    let automatic = headers.iter().any(|(k, v)| {
+        let v = v.trim().to_ascii_lowercase();
+        (k.eq_ignore_ascii_case("auto-submitted") && v != "no") || (k.eq_ignore_ascii_case("precedence") && matches!(v.as_str(), "bulk" | "junk" | "list"))
+    });
     let msg_json = serde_json::json!({
         "from": from,
         "to": to,
@@ -1009,7 +1091,7 @@ pub async fn run_email(
     })
     .to_string();
     let mut state = State::new(edge, snap, &script, ReqInfo::default(), vec![raw]);
-    state.email = Some((from.to_string(), to.to_string()));
+    state.email = Some(Inbound { sender: from.to_string(), recipient: to.to_string(), message_id, client, automatic });
     run_handler(state, script, Handler::Email, msg_json, finish_email)
         .await
         .map_err(|e| e.message("email"))
@@ -1112,11 +1194,11 @@ mod tests {
         let store = Arc::new(crate::store::Store::open(&dir.join("s.json"), vec![]).unwrap());
         let edge = Arc::new(Edge::new(store.clone(), Arc::new(crate::edge::cache::Cache::new(1 << 20)), Arc::new(crate::edge::waf::Waf::new()), vec![]).unwrap());
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let out = rt.block_on(run_email(edge.clone(), store.snapshot(), Arc::new(script.clone()), "a@ex.com", "hi@fucloudflare.com", Bytes::from(raw))).unwrap();
+        let out = rt.block_on(run_email(edge.clone(), store.snapshot(), Arc::new(script.clone()), "a@ex.com", "hi@fucloudflare.com", Bytes::from(raw), None)).unwrap();
         assert_eq!(out, EmailOutcome { reject: None, forwards: vec!["dest@other.example".into()] });
 
         let spam = b"Subject: SPAM\r\n\r\nbuy now".to_vec();
-        let out2 = rt.block_on(run_email(edge, store.snapshot(), Arc::new(script), "s@ex.com", "hi@fucloudflare.com", Bytes::from(spam))).unwrap();
+        let out2 = rt.block_on(run_email(edge, store.snapshot(), Arc::new(script), "s@ex.com", "hi@fucloudflare.com", Bytes::from(spam), None)).unwrap();
         assert_eq!(out2.reject.as_deref(), Some("spam blocked"));
         let _ = std::fs::remove_dir_all(dir);
     }
