@@ -394,7 +394,7 @@ impl Outbound {
     /// recipient) on the sending node it is handed to as well.
     pub async fn send_counted(&self, domain: &str, from: &str, to: &[String], data: &[u8], quotas: &[Quota]) -> Result<(), Failure> {
         let result = match self.way() {
-            Way::Relay | Way::Direct => self.send_here(domain, from, to, data).await,
+            Way::Relay | Way::Direct => self.send_here(domain, from, to, data, quotas).await,
             Way::Senders(names) => self.hand_to_senders(&names, domain, from, to, data, quotas).await,
         };
         if let Err(e) = &result {
@@ -408,23 +408,37 @@ impl Outbound {
 
     /// Send from this node itself: through its relay, else straight to the
     /// destination's exchangers. A sending node keeps to its hourly allowance.
-    async fn send_here(&self, domain: &str, from: &str, to: &[String], data: &[u8]) -> Result<(), Failure> {
+    async fn send_here(&self, domain: &str, from: &str, to: &[String], data: &[u8], quotas: &[Quota]) -> Result<(), Failure> {
+        let n = to.len() as u32;
+        let mut counted = Vec::new();
         if let Some(node) = self.own_record().filter(|n| n.mail_send) {
-            let limit = node.mail_send_per_hour.unwrap_or(SEND_PER_HOUR);
-            if !self.allow("send out", to.len() as u32, limit) {
+            counted = self.send_out_quotas(node.mail_send_per_hour.unwrap_or(SEND_PER_HOUR), quotas);
+            if !self.allow_all(&counted, n) {
                 return Err(Failure::temporary("the sending node sent all it may this hour"));
             }
         }
         let result = self.deliver(domain, from, to, data).await;
         match &result {
             Ok(()) => self.counts.lock().unwrap().sent += 1,
-            Err(_) => {
-                if self.own_record().is_some_and(|n| n.mail_send) {
-                    self.refund("send out", to.len() as u32);
-                }
-            }
+            Err(_) => self.refund_all(&counted, n),
         }
         result
+    }
+
+    /// The allowances of the sending node a message uses: the node's own
+    /// (`limit` an hour) and, for mail users' zones and Workers send (or
+    /// strangers' bounces), a share of it: all of that together at most
+    /// three quarters, so the fleet's own mail (verification links, alerts)
+    /// still goes, and one account at most a quarter, so one busy account
+    /// does not take the others' turn. `quotas`: the ones the message was
+    /// counted under where it came from (see [`tenant`]).
+    fn send_out_quotas(&self, limit: u32, quotas: &[Quota]) -> Vec<Quota> {
+        let mut counted = vec![Quota::new("send out", limit)];
+        if let Some(who) = tenant(&self.store.snapshot(), quotas) {
+            counted.push(Quota::new("send out users", (limit / 4 * 3).max(1)));
+            counted.push(Quota::new(format!("send out by {who}"), (limit / 4).max(1)));
+        }
+        counted
     }
 
     async fn deliver(&self, domain: &str, from: &str, to: &[String], data: &[u8]) -> Result<(), Failure> {
@@ -470,10 +484,15 @@ impl Outbound {
             };
             let over_ipv6 = stream.peer_addr().is_ok_and(|a| a.is_ipv6());
             let left = DELIVER_BUDGET.saturating_sub(started.elapsed()).min(crate::mail::IDLE).max(Duration::from_secs(5));
-            let mut conn = Conn::new(stream);
-            // encrypted if the other side can, whatever its certificate: better than in the clear
-            let hop = Hop { name: &host, tls: Some(self.unverified.clone()), require_tls: false, login: None };
-            match crate::mail::submit_within(&mut conn, &helo, hop, from, to, data, left).await {
+            let again = || async {
+                let left = DELIVER_BUDGET.saturating_sub(started.elapsed()).min(crate::mail::IDLE).max(Duration::from_secs(5));
+                match tokio::time::timeout(left, connect_public(&host, 25)).await {
+                    Ok(Ok(stream)) => Ok((stream, left)),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(Failure::temporary("the next server timed out")),
+                }
+            };
+            match submit_opportunistic(stream, left, again, &helo, &host, self.unverified.clone(), from, to, data).await {
                 Ok(()) => return Ok(()),
                 // the message was on its way: this server may have it, so not another one as well
                 Err((e, true)) => return Err(e),
@@ -489,6 +508,35 @@ impl Outbound {
         Err(last)
     }
 
+}
+
+/// One SMTP transaction with an exchanger over `stream`: encrypted if it
+/// offers STARTTLS, whatever its certificate (better than in the clear),
+/// and if starting TLS fails there, once more over a new connection
+/// (`again`) without it, the way mail servers take TLS only if it works:
+/// a server with a broken TLS setup still gets its mail.
+#[allow(clippy::too_many_arguments)]
+async fn submit_opportunistic<S, F, Fut>(stream: S, left: Duration, again: F, helo: &str, host: &str, tls: Arc<rustls::ClientConfig>, from: &str, to: &[String], data: &[u8]) -> Result<(), (Failure, bool)>
+where
+    S: crate::mail::Io + 'static,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(S, Duration), Failure>>,
+{
+    let mut conn = Conn::new(stream);
+    let hop = Hop { name: host, tls: Some(tls), require_tls: false, login: None };
+    match crate::mail::submit_within(&mut conn, helo, hop, from, to, data, left).await {
+        Err((e, false)) if crate::mail::tls_failed(&e) => {
+            tracing::info!("{host}: {}; sending without TLS", e.message);
+            let (stream, left) = again().await.map_err(|e| (e, false))?;
+            let mut conn = Conn::new(stream);
+            let hop = Hop { name: host, tls: None, require_tls: false, login: None };
+            crate::mail::submit_within(&mut conn, helo, hop, from, to, data, left).await
+        }
+        other => other,
+    }
+}
+
+impl Outbound {
     /// Hand the message to the sending nodes in turn, until one takes it
     /// (or says that it will never go). What fails between the nodes is
     /// logged here; the failure says only what kind it was, since it may
@@ -569,7 +617,7 @@ impl Outbound {
         if !self.allow_all(quotas, n) {
             return Ok(Err(Failure::temporary("too many messages were sent this hour: try again later")));
         }
-        let result = self.send_here(&domain.unwrap_or_default(), from, to, data).await;
+        let result = self.send_here(&domain.unwrap_or_default(), from, to, data, quotas).await;
         match &result {
             Ok(()) => self.counts.lock().unwrap().taken += 1,
             Err(_) => self.refund_all(quotas, n),
@@ -936,6 +984,48 @@ fn header_fields(head: &[u8]) -> Vec<(String, String)> {
     out
 }
 
+/// Whose mail a message is, by the allowances it was counted under where it
+/// came from: the user whose Worker sent it or whose zone passed it on,
+/// `strangers` for bounces passed back (anybody may send those), `None` for
+/// the fleet's own (the administrators', verification links, notices).
+fn tenant(snap: &crate::store::Snapshot, quotas: &[Quota]) -> Option<String> {
+    let mut strangers = false;
+    for q in quotas {
+        if let Some(owner) = q.key.strip_prefix("worker ") {
+            return (owner != "administrators").then(|| owner.to_string());
+        }
+        if let Some(zone) = q.key.strip_prefix("zone ") {
+            if let Some(owner) = snap.find_zone(zone).and_then(|z| z.zone.owner.clone()) {
+                return Some(owner);
+            }
+        }
+        if q.key.starts_with("bounce ") || q.key.starts_with("reply ") {
+            strangers = true;
+        }
+    }
+    strangers.then(|| "strangers".to_string())
+}
+
+/// The domains of the addresses in a message's From fields, in lower case.
+/// None: it has no header block, or a From field that cannot be read.
+pub(crate) fn from_domains(raw: &[u8]) -> Option<Vec<String>> {
+    let (head, _) = header_block(raw)?;
+    let mut out = Vec::new();
+    for (_, field) in header_fields(head).into_iter().filter(|(n, _)| n == "from") {
+        for address in addresses_in(&field)? {
+            out.push(address.rsplit_once('@')?.1.trim_end_matches('.').to_string());
+        }
+    }
+    Some(out)
+}
+
+/// Whether two domains line up as DMARC's relaxed alignment takes them
+/// (near enough): one is the other, or under it.
+pub(crate) fn aligned(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim_end_matches('.').to_ascii_lowercase(), b.trim_end_matches('.').to_ascii_lowercase());
+    a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"))
+}
+
 /// The addresses in an address field (`a@b`, `Name <a@b>`, several
 /// separated by commas, groups), in lower case. Quoted text and comments
 /// are taken out first, so a comma or an angle bracket in a display name
@@ -1294,6 +1384,87 @@ pub(crate) fn text_of(data: &str) -> String {
 mod tests {
     use super::*;
     use crate::store::testutil::temp_store;
+
+    #[test]
+    fn users_share_the_sending_nodes_hour_and_one_account_does_not_take_all_of_it() {
+        let store = Arc::new(temp_store());
+        let zone = store.create_zone("users.example").unwrap().id;
+        tokio::runtime::Runtime::new().unwrap().block_on(store.set_zone_owner_async(&zone, Some("u1".into()), false)).unwrap();
+        store.create_zone("admins.example").unwrap();
+        let snap = store.snapshot();
+        let who = |keys: &[&str]| tenant(&snap, &keys.iter().map(|k| Quota::new(*k, 10)).collect::<Vec<_>>());
+        assert_eq!(who(&["worker u2", "reply a@b.example"]), Some("u2".into()));
+        assert_eq!(who(&["worker administrators"]), None, "the administrators' Workers");
+        assert_eq!(who(&["zone users.example"]), Some("u1".into()));
+        assert_eq!(who(&["bounce a@b.example", "zone users.example"]), Some("u1".into()), "a bounce through a user's zone");
+        assert_eq!(who(&["bounce a@b.example"]), Some("strangers".into()));
+        assert_eq!(who(&["verify u1"]), None, "verification links");
+        assert_eq!(who(&["notice alert-1"]), None);
+        assert_eq!(who(&[]), None);
+
+        let out = Outbound::new(store.clone(), vec![], None).unwrap();
+        let counted = |keys: &[&str]| out.send_out_quotas(100, &keys.iter().map(|k| Quota::new(*k, 10)).collect::<Vec<_>>());
+        assert_eq!(counted(&["notice x"]), vec![Quota::new("send out", 100)]);
+        let theirs = counted(&["worker u2"]);
+        assert_eq!(theirs, vec![Quota::new("send out", 100), Quota::new("send out users", 75), Quota::new("send out by u2", 25)]);
+        // one account a quarter of the hour, all users three quarters, the fleet's own mail the rest
+        assert!(out.allow_all(&theirs, 25) && !out.allow_all(&theirs, 1));
+        for other in ["u3", "u4"] {
+            assert!(out.allow_all(&counted(&[&format!("worker {other}")]), 25));
+        }
+        assert!(!out.allow_all(&counted(&["worker u5"]), 1), "the users' three quarters are used");
+        assert!(out.allow_all(&counted(&["notice alert"]), 25), "the fleet's own still goes");
+        assert!(!out.allow_all(&counted(&["notice alert"]), 1));
+    }
+
+    /// A server that offers STARTTLS but fails it (`broken`), or one that
+    /// takes the message in the clear; what it was given.
+    async fn exchanger_side(io: tokio::io::DuplexStream, broken: bool) -> Vec<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (r, mut w) = tokio::io::split(io);
+        let mut lines = BufReader::new(r).lines();
+        let mut said = Vec::new();
+        w.write_all(b"220 mx.example\r\n").await.unwrap();
+        while let Ok(Some(line)) = lines.next_line().await {
+            said.push(line.clone());
+            let up = line.to_ascii_uppercase();
+            let answer: &[u8] = if up.starts_with("EHLO") {
+                b"250-mx.example\r\n250 STARTTLS\r\n"
+            } else if up == "STARTTLS" && broken {
+                w.write_all(b"220 go ahead\r\nthis is not TLS at all\r\n").await.unwrap();
+                return said;
+            } else if up.starts_with("MAIL") || up.starts_with("RCPT") {
+                b"250 ok\r\n"
+            } else if up == "DATA" {
+                b"354 go\r\n"
+            } else if up == "." {
+                b"250 queued\r\n"
+            } else if up == "QUIT" {
+                return said;
+            } else {
+                continue;
+            };
+            w.write_all(answer).await.unwrap();
+        }
+        said
+    }
+
+    #[tokio::test]
+    async fn an_exchanger_whose_tls_fails_gets_the_mail_in_the_clear() {
+        let tls = crate::edge::tls::client_config(false).unwrap();
+        let (first, server) = tokio::io::duplex(1 << 16);
+        let broken = tokio::spawn(exchanger_side(server, true));
+        let (second, server) = tokio::io::duplex(1 << 16);
+        let clear = tokio::spawn(exchanger_side(server, false));
+        let again = || async move { Ok((second, Duration::from_secs(10))) };
+        let to = ["bob@mx.example".to_string()];
+        let sent = submit_opportunistic(first, Duration::from_secs(10), again, "us.example", "mx.example", tls, "a@us.example", &to, b"Subject: hi\r\n\r\nhello\r\n").await;
+        assert!(sent.is_ok(), "{:?}", sent.err().map(|e| e.0.message));
+        let tried = broken.await.unwrap();
+        assert_eq!(tried.last().map(String::as_str), Some("STARTTLS"), "{tried:?}");
+        let said = clear.await.unwrap();
+        assert!(!said.iter().any(|l| l == "STARTTLS") && said.iter().any(|l| l == "MAIL FROM:<a@us.example>") && said.iter().any(|l| l == "hello"), "{said:?}");
+    }
 
     fn fleet(store: &Store, nodes: &[(&str, bool)]) {
         for (i, (name, sends)) in nodes.iter().enumerate() {

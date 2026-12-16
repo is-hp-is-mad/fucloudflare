@@ -742,11 +742,11 @@ async fn send_mail(edge: &Edge, channel: &AlertChannel, text: &str) -> Result<()
     // of reach) is tried again twice, after a while
     let mut waits = MAIL_RETRY_AFTER.iter();
     loop {
-        let sent = out.notify(crate::mail_out::Purpose::Alert, &key, &channel.email, &subject, text);
-        let failure = match tokio::time::timeout(std::time::Duration::from_secs(240), sent).await {
-            Ok(Ok(_)) => return Ok(()),
-            Ok(Err(failure)) => failure,
-            Err(_) => crate::mail::Failure::temporary("timed out"),
+        // (not cut short: one that is dropped halfway may still go, and keeps
+        // what it was counted for; how long it takes is bounded where it is sent)
+        let failure = match out.notify(crate::mail_out::Purpose::Alert, &key, &channel.email, &subject, text).await {
+            Ok(_) => return Ok(()),
+            Err(failure) => failure,
         };
         match waits.next() {
             Some(wait) if !failure.permanent => tokio::time::sleep(*wait).await,
