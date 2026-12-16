@@ -61,6 +61,10 @@ pub(crate) const IDLE: Duration = Duration::from_secs(120);
 const ACTIVITY_KEPT: usize = 200;
 /// How long a rewritten sender address takes bounces.
 const SRS_DAYS: i64 = 21;
+/// The day (since 1970) from which rewritten addresses are signed for their
+/// zone too: one made before then (signed without it) still takes bounces
+/// at any zone of the fleet, until it is too old (21 days later, none is).
+const SRS_ZONE_BOUND_FROM: i64 = 20_806; // 2026-12-19
 /// Largest bounce passed back to an original sender: a bounce is a short
 /// report, and anything a stranger sends to a rewritten address with an
 /// empty sender goes on to that sender, so it must not carry much.
@@ -97,7 +101,7 @@ pub fn route(snap: &Snapshot, secret: &[u8], recipient: &str, today: i64) -> Rou
         return Route::Reject("550 5.7.1 mail for that domain is not handled here");
     };
     if local.starts_with("srs0=") {
-        return match srs_reverse(secret, as_written, today) {
+        return match srs_reverse(secret, as_written, &zone.zone.name, today) {
             Some(original) => Route::Bounce { to: original },
             None => Route::Reject("550 5.1.1 that return address is not valid (any more)"),
         };
@@ -128,9 +132,16 @@ pub fn route(snap: &Snapshot, secret: &[u8], recipient: &str, today: i64) -> Rou
 
 // ------------------------------------------------------------------ SRS ----
 
-fn srs_hash(secret: &[u8], stamp: &str, domain: &str, local: &str) -> String {
+/// The hash in a rewritten address: over the day, the real sender and the
+/// zone it was rewritten to (`None`: the hash of addresses made before
+/// [`SRS_ZONE_BOUND_FROM`], which did not cover the zone).
+fn srs_hash(secret: &[u8], stamp: &str, domain: &str, local: &str, zone: Option<&str>) -> String {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-    let text = format!("srs {stamp} {domain} {local}").to_ascii_lowercase();
+    let text = match zone {
+        Some(zone) => format!("srs {stamp} {domain} {local} {}", zone.trim_end_matches('.')),
+        None => format!("srs {stamp} {domain} {local}"),
+    }
+    .to_ascii_lowercase();
     base32(&ring::hmac::sign(&key, text.as_bytes()).as_ref()[..5])[..6].to_ascii_lowercase()
 }
 
@@ -145,20 +156,22 @@ fn srs_stamp(day: i64) -> String {
 pub fn srs_forward(secret: &[u8], sender: &str, zone: &str, today: i64) -> String {
     let Some((local, domain)) = sender.rsplit_once('@') else { return String::new() };
     let stamp = srs_stamp(today);
-    format!("srs0={}={stamp}={}={local}@{zone}", srs_hash(secret, &stamp, domain, local), domain.to_ascii_lowercase())
+    format!("srs0={}={stamp}={}={local}@{zone}", srs_hash(secret, &stamp, domain, local, Some(zone)), domain.to_ascii_lowercase())
 }
 
-/// The real sender behind a rewritten address (its local part), if we made
-/// it and not too long ago.
-fn srs_reverse(secret: &[u8], local: &str, today: i64) -> Option<String> {
+/// The real sender behind a rewritten address of `zone` (its local part),
+/// if we made it for that zone and not too long ago.
+fn srs_reverse(secret: &[u8], local: &str, zone: &str, today: i64) -> Option<String> {
     let mut parts = local.splitn(5, '=');
     let (_, hash, stamp, domain, original) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
     let (hash, stamp, domain) = (hash.to_ascii_lowercase(), stamp.to_ascii_lowercase(), domain.to_ascii_lowercase());
-    if !crate::auth::ct_eq(hash.as_bytes(), srs_hash(secret, &stamp, &domain, original).as_bytes()) {
+    let made = (0..=SRS_DAYS).map(|age| today - age).find(|day| srs_stamp(*day) == stamp)?;
+    let signed = |zone: Option<&str>| crate::auth::ct_eq(hash.as_bytes(), srs_hash(secret, &stamp, &domain, original, zone).as_bytes());
+    // (one made before the hash covered the zone: by the hash without it)
+    if !signed(Some(zone)) && !(made < SRS_ZONE_BOUND_FROM && signed(None)) {
         return None;
     }
-    let fresh = (0..=SRS_DAYS).any(|age| srs_stamp(today - age) == stamp);
-    (fresh && !domain.is_empty() && !original.is_empty()).then(|| format!("{original}@{domain}"))
+    (!domain.is_empty() && !original.is_empty()).then(|| format!("{original}@{domain}"))
 }
 
 // ------------------------------------------------- mail exchangers (DNS) ----
@@ -585,14 +598,28 @@ pub(crate) async fn submit_within(conn: &mut Conn, helo: &str, hop: Hop<'_>, fro
     }
 }
 
+/// How a failure to start TLS (STARTTLS refused, or the handshake failed)
+/// begins: see [`tls_failed`].
+const TLS_FAILED: &str = "TLS could not be started with the next server: ";
+
+/// Whether the failure was in starting TLS, before anything of the message
+/// went: an exchanger may then be tried again without it, as mail servers
+/// do when TLS is only taken if offered.
+pub(crate) fn tls_failed(e: &Failure) -> bool {
+    e.message.starts_with(TLS_FAILED)
+}
+
 /// Greeting, EHLO, STARTTLS, login, the envelope, DATA.
 async fn submit_head(conn: &mut Conn, helo: &str, hop: Hop<'_>, from: &str, to: &[String]) -> Result<(), Failure> {
     conn.expect(2).await?;
     let mut offers = conn.ehlo(helo).await?;
     let secured = match &hop.tls {
         Some(config) if offers.iter().any(|o| o == "STARTTLS") => {
-            conn.command("STARTTLS", 2).await?;
-            conn.start_tls(config.clone(), hop.name).await?;
+            let started = async {
+                conn.command("STARTTLS", 2).await?;
+                conn.start_tls(config.clone(), hop.name).await
+            };
+            started.await.map_err(|e| Failure::temporary(format!("{TLS_FAILED}{}", e.message)))?;
             offers = conn.ehlo(helo).await?;
             true
         }
@@ -634,6 +661,17 @@ fn base64_std(bytes: &[u8]) -> String {
 }
 
 // ------------------------------------------------------------- the node ----
+
+/// The delivery report [`Mail::tell_sender`] sends: from the zone's
+/// mailer-daemon, naming the addresses that refused the message (as the
+/// sender wrote them), not where they lead.
+fn refusal_report(zone: &str, sender: &str, refused: &[String], now: chrono::DateTime<chrono::Utc>) -> Vec<u8> {
+    let list: String = refused.iter().map(|r| format!("  {r}\n")).collect();
+    let text = format!(
+        "Your message could not be delivered to these addresses:\n\n{list}\nIt was refused where it was to be passed on. Trying again will not help.\nThe other addresses you sent it to have it.\n"
+    );
+    crate::mail_out::compose("Mail Delivery System", &format!("mailer-daemon@{zone}"), sender, "Undelivered mail: not delivered to some addresses", &text, now)
+}
 
 fn today() -> i64 {
     chrono::Utc::now().timestamp().div_euclid(86400)
@@ -763,6 +801,8 @@ impl Mail {
         // allowance it is counted under) -> destinations, each with the address it was sent to
         let mut batches: Vec<(String, String, Vec<String>, String, Option<String>, Vec<crate::mail_out::Quota>)> = Vec::new();
         let (mut delivered, mut temporary, mut permanent) = (0, None, None);
+        // the addresses it was sent to that refused it for good
+        let mut refused: Vec<String> = Vec::new();
         for (recipient, route) in routes {
             let mut quota: Vec<crate::mail_out::Quota> = Vec::new();
             let (from, mut to, signer) = match route {
@@ -807,6 +847,7 @@ impl Mail {
                             if let Some(reason) = outcome.reject {
                                 self.note(sender, recipient, "rejected", &format!("{script}: {reason}"));
                                 permanent = Some(reason);
+                                refused.push(recipient.clone());
                                 continue;
                             }
                             if outcome.forwards.is_empty() {
@@ -879,6 +920,7 @@ impl Mail {
                 }
                 if verified.is_empty() {
                     permanent = Some("the destination address is not verified".into());
+                    refused.push(recipient.clone());
                     continue;
                 }
                 to = verified;
@@ -907,6 +949,8 @@ impl Mail {
                 }
             }
         }
+        // whether the sending server may send for the envelope sender's domain (SPF), once asked
+        let mut vouched: Option<bool> = None;
         for (from, domain, to, recipient, signer, quota) in batches {
             let to_len = to.len();
             let fresh: Vec<String> = {
@@ -925,8 +969,16 @@ impl Mail {
             }
             let domain = if domain.is_empty() { "relay".to_string() } else { domain };
             // signed for the zone it was sent to, just before it goes (a bounce we hand back is not ours to sign)
+            let sign = match &signer {
+                Some(zone) => self.may_sign_as(zone, sender, data, client.as_ref(), &mut vouched).await,
+                None => false,
+            };
             let data = match &signer {
-                Some(zone) => crate::dkim::sign_forwarded(&self.store.snapshot(), zone, data, chrono::Utc::now().timestamp().max(0) as u64),
+                Some(zone) if sign => crate::dkim::sign_forwarded(&self.store.snapshot(), zone, data, chrono::Utc::now().timestamp().max(0) as u64),
+                Some(zone) => {
+                    tracing::info!("mail for {recipient} goes on unsigned: its From names {zone} and the sender did not show it may send for it");
+                    std::borrow::Cow::Borrowed(data)
+                }
                 None => std::borrow::Cow::Borrowed(data),
             };
             // counted again by a sending node this is handed to (crate::mail_out::Quota)
@@ -951,17 +1003,72 @@ impl Mail {
                     // sender) or our relay: in the log and the activity only
                     if e.permanent {
                         permanent = Some("the destination did not take it".into());
+                        refused.push(recipient.clone());
                     } else {
                         temporary = Some(e.message);
                     }
                 }
             }
         }
+        if temporary.is_none() && delivered > 0 && !refused.is_empty() {
+            self.tell_sender(sender, &refused, client);
+        }
         match (temporary, permanent, delivered) {
             (Some(_), _, _) => "451 4.4.1 the message could not be passed on right now: try again later".into(),
             (None, Some(why), 0) => format!("550 5.7.1 the message was refused where it was to be passed on: {}", why.chars().filter(|c| !c.is_control()).take(200).collect::<String>()),
             _ => "250 2.0.0 passed on".into(),
         }
+    }
+
+    /// Some of the addresses a message was sent to took it and some refused it
+    /// for good: the SMTP reply can say only one thing (it took it), so the
+    /// sender is told of the others in a delivery report of its own, sent
+    /// after the reply. Only to a sender whose domain vouches (SPF) for the
+    /// server the message came from, and only so many an hour: a report to
+    /// a forged sender would be mail to a stranger who sent nothing.
+    fn tell_sender(&self, sender: &str, refused: &[String], client: Option<(IpAddr, String)>) {
+        let Some((ip, helo)) = client else { return };
+        if sender.is_empty() || sender.to_ascii_lowercase().starts_with("srs0=") {
+            return;
+        }
+        let refused: Vec<String> = refused.iter().take(20).cloned().collect();
+        let Some(zone) = refused.iter().find_map(|r| self.store.snapshot().find_zone(r.rsplit_once('@')?.1).map(|z| z.zone.name.clone())) else { return };
+        let (out, store, sender) = (self.out.clone(), self.store.clone(), sender.to_string());
+        let quota = crate::mail_out::Quota::new(format!("bounce {}", sender.to_ascii_lowercase()), BOUNCES_PER_HOUR);
+        tokio::spawn(async move {
+            if !out.sender_vouched(ip, &sender, &helo).await || !out.allow_all(std::slice::from_ref(&quota), 1) {
+                return;
+            }
+            let message = refusal_report(&zone, &sender, &refused, chrono::Utc::now());
+            let data = crate::dkim::sign_forwarded(&store.snapshot(), &zone, &message, chrono::Utc::now().timestamp().max(0) as u64);
+            let domain = sender.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
+            if let Err(e) = out.send_counted(&domain, "", &[sender.clone()], &data, std::slice::from_ref(&quota)).await {
+                out.refund_all(std::slice::from_ref(&quota), 1);
+                tracing::info!("the report of refused addresses did not go to {sender}: {}", e.message);
+            }
+        });
+    }
+
+    /// Whether a message passed on through `zone` may go signed for it. Our
+    /// signature makes its From line up with the zone (DMARC), so a message
+    /// whose From names the zone (or a domain under it, or above it) is
+    /// signed only when the server it came from showed it may send for that
+    /// domain: the envelope sender is of it and its SPF lets that server
+    /// send. Otherwise anybody could have a forward of the zone make their
+    /// forged mail "from" the zone pass. Any other message is signed as
+    /// before (it does not claim to be the zone's). `vouched`: what SPF said
+    /// for this message, once asked.
+    async fn may_sign_as(&self, zone: &str, sender: &str, data: &[u8], client: Option<&(IpAddr, String)>, vouched: &mut Option<bool>) -> bool {
+        let claims = crate::mail_out::from_domains(data).is_none_or(|domains| domains.iter().any(|d| crate::mail_out::aligned(d, zone)));
+        if !claims {
+            return true;
+        }
+        let of_zone = sender.rsplit_once('@').is_some_and(|(_, d)| crate::mail_out::aligned(d, zone));
+        let Some((ip, helo)) = client.filter(|_| of_zone) else { return false };
+        if vouched.is_none() {
+            *vouched = Some(self.out.sender_vouched(*ip, sender, helo).await);
+        }
+        vouched.unwrap_or(false)
     }
 
     /// Accept SMTP connections.
@@ -1328,6 +1435,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_report_of_refused_addresses_names_them_and_comes_from_the_zone() {
+        let report = String::from_utf8(refusal_report("example.com", "alice@sender.example", &["gone@example.com".into(), "old@example.com".into()], chrono::Utc::now())).unwrap();
+        assert!(report.contains("From: \"Mail Delivery System\" <mailer-daemon@example.com>\r\nTo: <alice@sender.example>\r\n"), "{report}");
+        assert!(report.contains("Auto-Submitted: auto-generated"), "{report}");
+        let text = crate::mail_out::text_of(&report);
+        assert!(text.contains("  gone@example.com\r\n  old@example.com\r\n") && text.contains("other addresses you sent it to have it"), "{text}");
+    }
+
+    #[test]
+    fn a_rewritten_sender_leads_back_only_through_its_own_zone() {
+        let (store, _) = routed();
+        let other = store.create_zone("other.example").unwrap().id;
+        store.update_setting(&other, "email_routing", json!(true)).unwrap();
+        let back = |address: &str, day: i64| route(&store.snapshot(), SECRET, address, day);
+        let day = SRS_ZONE_BOUND_FROM + 3;
+        let rewritten = srs_forward(SECRET, "alice@sender.example", "example.com", day);
+        assert_eq!(back(&rewritten, day), Route::Bounce { to: "alice@sender.example".into() });
+        let elsewhere = rewritten.replace("@example.com", "@other.example");
+        assert!(matches!(back(&elsewhere, day), Route::Reject(_)), "made for another zone");
+        // one made before the hash covered the zone still leads back, wherever it came in, until it is too old
+        let made = SRS_ZONE_BOUND_FROM - 1;
+        let stamp = srs_stamp(made);
+        let before = format!("srs0={}={stamp}=sender.example=alice@other.example", srs_hash(SECRET, &stamp, "sender.example", "alice", None));
+        assert_eq!(back(&before, made + 5), Route::Bounce { to: "alice@sender.example".into() });
+        assert!(matches!(back(&before, made + SRS_DAYS + 1), Route::Reject(_)), "too old");
+        let stamp = srs_stamp(day);
+        let unbound = format!("srs0={}={stamp}=sender.example=alice@example.com", srs_hash(SECRET, &stamp, "sender.example", "alice", None));
+        assert!(matches!(back(&unbound, day), Route::Reject(_)), "made since then, it has to cover the zone");
+    }
+
+    #[test]
     fn bounces_to_senders_rewritten_before_the_upgrade_still_lead_back() {
         let (store, _) = routed();
         let upgraded = Mail::new(store.clone(), b"edge secret's", vec!["mx.cdn.example".into()], None).unwrap().also_taking(Some(SECRET.to_vec()));
@@ -1686,6 +1824,14 @@ pub(crate) mod tests {
         assert_eq!(send("Subject: no sender\r\n\r\nhello\r\n.").await[5], "250 2.0.0 passed on");
         let (_, _, unsigned) = taken.lock().unwrap().pop().unwrap();
         assert!(unsigned.starts_with("Received: ") && !unsigned.contains("DKIM-Signature"), "{unsigned}");
+
+        // a stranger's message "from" the zone (or a domain under it) is passed on, but not signed as the zone's
+        for forged in ["From: Boss <boss@example.com>", "From: boss@mail.Example.com", "From: a@sender.example, boss@example.com"] {
+            let message = format!("{forged}\r\nSubject: pay this\r\nMessage-ID: <{}@sender.example>\r\n\r\nhello\r\n.", forged.len());
+            assert_eq!(send(&message).await[5], "250 2.0.0 passed on");
+            let (_, _, copy) = taken.lock().unwrap().pop().unwrap();
+            assert!(copy.starts_with("Received: ") && !copy.contains("DKIM-Signature"), "{copy}");
+        }
 
         // a bounce handed back to the original sender is not signed by the zone
         let said = talk(server, &["EHLO mailbox.example", "MAIL FROM:<>", &format!("RCPT TO:<{from}>"), "DATA", "From: mailer-daemon@mailbox.example\r\nSubject: could not deliver\r\n\r\n.\r\n."]).await;
