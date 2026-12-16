@@ -807,17 +807,28 @@ async fn connect(addr: (&str, u16)) -> Result<TcpStream, Failure> {
     }
 }
 
+/// The addresses of an exchanger in the order they are tried: IPv4 first.
+/// The system's own order puts IPv6 first, and big providers (Gmail above
+/// all) judge mail that comes over IPv6 more strictly, by the reputation of
+/// the sender's whole /64, which on a VPS is shared with other customers.
+/// IPv6 is still tried when IPv4 does not get through. At most two of each.
+fn sending_order(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let v4 = addrs.iter().filter(|a| a.is_ipv4()).take(2);
+    let v6 = addrs.iter().filter(|a| a.is_ipv6()).take(2);
+    v4.chain(v6).copied().collect()
+}
+
 async fn connect_public(host: &str, port: u16) -> Result<TcpStream, Failure> {
     let lookup = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host, port)))
         .await
         .map_err(|_| Failure::temporary(format!("cannot resolve {host}: timed out")))?
         .map_err(|e| Failure::temporary(format!("cannot resolve {host}: {e}")))?;
-    let addrs: Vec<SocketAddr> = lookup.filter(|a| crate::mail::is_public_ip(a.ip())).collect();
+    let addrs = sending_order(lookup.filter(|a| crate::mail::is_public_ip(a.ip())).collect());
     if addrs.is_empty() {
         return Err(Failure::permanent(format!("mail exchanger {host} has no public address")));
     }
     let mut last = Failure::temporary(format!("cannot connect to {host}:{port}"));
-    for addr in addrs.into_iter().take(3) {
+    for addr in addrs {
         match tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(e)) => last = Failure::temporary(format!("cannot connect to {host}:{port}: {e}")),
@@ -969,6 +980,14 @@ mod tests {
         // a relay this node was started with comes first
         let relayed = Outbound::new(store.clone(), vec![], Some(Relay::parse("smtp://relay.example:587").unwrap())).unwrap().named("jp");
         assert_eq!(relayed.way(), Way::Relay);
+    }
+
+    #[test]
+    fn exchangers_are_tried_over_ipv4_first_then_ipv6() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let got = sending_order(vec![a("[2001:db8::1]:25"), a("[2001:db8::2]:25"), a("[2001:db8::3]:25"), a("192.0.2.1:25"), a("192.0.2.2:25"), a("192.0.2.3:25")]);
+        assert_eq!(got, vec![a("192.0.2.1:25"), a("192.0.2.2:25"), a("[2001:db8::1]:25"), a("[2001:db8::2]:25")]);
+        assert_eq!(sending_order(vec![a("[2001:db8::1]:25")]), vec![a("[2001:db8::1]:25")]);
     }
 
     #[test]
