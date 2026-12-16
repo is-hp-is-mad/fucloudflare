@@ -37,6 +37,28 @@ for (const [mode, scheme] of [["light", "light"], ["dark", "dark"]]) {
     // signed out
     await page.goto(panel, { waitUntil: "networkidle" });
     await page.screenshot({ path: `${out}/${mode}-${vp}-login.png` });
+    // the page where an agent's owner allows it: signing in, then the question (never answered here)
+    try {
+      const reg = await (await fetch(new URL("/client/v4/mcp/register", panel), { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_name: "Claude Code", redirect_uris: ["http://127.0.0.1:33418/callback"] }) })).json();
+      const q = new URLSearchParams({ response_type: "code", client_id: reg.client_id, redirect_uri: "http://127.0.0.1:33418/callback", code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", code_challenge_method: "S256", state: "ui" });
+      await page.goto(new URL("/client/v4/mcp/authorize?" + q, panel).href, { waitUntil: "networkidle" });
+      await page.screenshot({ path: `${out}/${mode}-${vp}-mcp-authorize.png`, fullPage: true });
+      await page.fill('input[name="email"]', "owner@example.com");
+      // one wrong password in all (more would lock the address out of signing in)
+      if (mode === "light" && vp === "desktop") {
+        await page.fill('input[name="password"]', "wrong password");
+        await page.click("#f button.pri");
+        await page.waitForSelector(".ferr:not(:empty)");
+        await page.screenshot({ path: `${out}/${mode}-${vp}-mcp-authorize-error.png`, fullPage: true });
+      }
+      await page.fill('input[name="password"]', "a long ui check password");
+      await page.click("#f button.pri");
+      await page.waitForSelector("#allow");
+      await page.waitForTimeout(200);
+      await page.screenshot({ path: `${out}/${mode}-${vp}-mcp-authorize-allow.png`, fullPage: true });
+      await page.goto(panel, { waitUntil: "networkidle" });
+    } catch (e) { console.log("mcp authorize screenshots:", e.message); }
     // signed in
     await page.evaluate(t => localStorage.setItem("fucf_token", t), token);
     for (const [name, hash] of views) {
@@ -47,7 +69,7 @@ for (const [mode, scheme] of [["light", "light"], ["dark", "dark"]]) {
       await page.screenshot({ path: `${out}/${mode}-${vp}-${name}.png`, fullPage: vp === "desktop" });
     }
     if (vp === "desktop") {
-      // a primary button while hovered and an open drawer
+      // a primary button while hovered and the form it opens (in the page)
       await page.goto(panel + "#/zones", { waitUntil: "networkidle" });
       await page.reload({ waitUntil: "networkidle" });
       const pri = page.locator("button.pri").first();
@@ -55,7 +77,8 @@ for (const [mode, scheme] of [["light", "light"], ["dark", "dark"]]) {
         await pri.hover(); await page.waitForTimeout(300);
         await page.screenshot({ path: `${out}/${mode}-${vp}-button-hover.png`, clip: await pri.evaluate(e => { const r = e.getBoundingClientRect(); return { x: Math.max(0, r.x - 24), y: Math.max(0, r.y - 24), width: r.width + 48, height: r.height + 48 }; }) });
         await pri.click(); await page.waitForTimeout(500);
-        await page.screenshot({ path: `${out}/${mode}-${vp}-drawer.png` });
+        await page.screenshot({ path: `${out}/${mode}-${vp}-form.png` });
+        await page.keyboard.press("Escape");
       }
     }
     // the rule editor: a new firewall rule with two groups of conditions, then the same by hand
@@ -78,7 +101,7 @@ for (const [mode, scheme] of [["light", "light"], ["dark", "dark"]]) {
       await page.selectOption('select[name="action"]', "managed_challenge");
       await page.waitForTimeout(300);
       await page.screenshot({ path: `${out}/${mode}-${vp}-rule-builder.png`, fullPage: true });
-      await page.locator(".dbody").evaluate(e => { e.scrollTop = e.scrollHeight; });
+      await page.locator(".ie").evaluate(e => e.scrollIntoView({ block: "end" }));
       await page.screenshot({ path: `${out}/${mode}-${vp}-rule-builder-end.png` });
       await page.click('[data-xbm="hand"]');
       await page.waitForTimeout(200);
@@ -136,6 +159,35 @@ for (const [mode, scheme] of [["light", "light"], ["dark", "dark"]]) {
       await page.click('button[data-act="recIds"]');
       await page.unroute("**/cdn-cgi/fucf-trace");
     } catch (e) { console.log("dns id screenshots:", e.message); }
+    // DNS records edited in the page: a record's form under its row, a new record's under the page header (its
+    // advanced part folded away), and the question a delete asks next to its button
+    try {
+      await page.goto(panel + `#/zone/${zone}/dns`, { waitUntil: "networkidle" });
+      await page.reload({ waitUntil: "networkidle" });
+      await page.locator('button[data-act="recEdit"][data-id]').first().click();
+      await page.waitForSelector(".ie-tr .ie form");
+      await page.waitForTimeout(350);
+      await page.screenshot({ path: `${out}/${mode}-${vp}-zone-dns-edit-row.png`, fullPage: vp === "desktop" });
+      const fit = await page.evaluate(() => {
+        const e = document.querySelector(".ie").getBoundingClientRect(), tw = document.querySelector(".ie-tr").closest(".tw").getBoundingClientRect();
+        return { form: [Math.round(e.left), Math.round(e.right)], table: [Math.round(tw.left), Math.round(tw.right)], pageSideways: document.documentElement.scrollWidth - innerWidth };
+      });
+      console.log(`dns row form ${mode} ${vp}:`, JSON.stringify(fit));
+      await page.keyboard.press("Escape");
+      await page.locator('.ph button[data-act="recEdit"]').click();
+      await page.waitForSelector(".ie.ie-card form");
+      await page.waitForTimeout(350);
+      await page.screenshot({ path: `${out}/${mode}-${vp}-zone-dns-add.png` });
+      await page.click(".ie-fold>summary");
+      await page.waitForTimeout(200);
+      await page.screenshot({ path: `${out}/${mode}-${vp}-zone-dns-add-advanced.png`, fullPage: true });
+      await page.keyboard.press("Escape");
+      await page.locator('button[data-act="recDel"]').first().click();
+      await page.waitForSelector(".pop");
+      await page.waitForTimeout(250);
+      await page.screenshot({ path: `${out}/${mode}-${vp}-zone-dns-delete-ask.png` });
+      await page.keyboard.press("Escape");
+    } catch (e) { console.log("dns form screenshots:", e.message); }
     for (const f of pages) {
       await page.goto(pathToFileURL(resolve(f)).href);
       const base = f.split("/").pop().replace(/\.html$/, "");

@@ -43,6 +43,7 @@ mod memlimit;
 mod node;
 mod oauth;
 mod origin_ca;
+mod panel_live;
 mod release;
 mod reports;
 mod rtt;

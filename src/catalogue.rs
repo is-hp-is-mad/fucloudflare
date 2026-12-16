@@ -41,6 +41,7 @@ pub static INTERNAL: &[Internal] = &[
     Internal { method: "GET", path: "/", reason: "the panel's page, not part of the API" },
     Internal { method: "GET", path: "/fonts/{name}", reason: "the panel's typefaces" },
     Internal { method: "GET", path: "/mcp/authorize.js", reason: "the script of the agent authorize page" },
+    Internal { method: "GET", path: "/panel/live", reason: "the panel's live channel: a WebSocket that says when something changed (crate::panel_live)" },
     Internal { method: "GET", path: "/.well-known/oauth-protected-resource", reason: "OAuth metadata for MCP clients (\"MCP\" in docs/api.md)" },
     Internal { method: "GET", path: "/.well-known/oauth-protected-resource/client/v4/mcp", reason: "OAuth metadata for MCP clients (\"MCP\" in docs/api.md)" },
     Internal { method: "GET", path: "/.well-known/oauth-authorization-server", reason: "OAuth metadata for MCP clients (\"MCP\" in docs/api.md)" },
