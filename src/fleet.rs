@@ -18,7 +18,7 @@ const FRESH: Duration = Duration::from_secs(60);
 /// peers): an idle node makes a report a minute, and a peer passes one on
 /// some 30-45 s after it got it (crate::reports), so a minute after the
 /// report was made would leave such a node "offline" every other minute.
-const HEARD_FRESH: Duration = Duration::from_secs(120);
+pub(crate) const HEARD_FRESH: Duration = Duration::from_secs(120);
 /// How far behind this node's configuration a replica may be and still
 /// count as in sync for a roll-out: a change takes a few seconds to cross
 /// the fleet, and changes come all the time (telemetry, certificates), so
