@@ -708,7 +708,8 @@ pub struct Own<'a> {
 pub enum Phase {
     /// No release to roll out.
     Idle,
-    /// The primary just started and waits for the replicas to get in touch.
+    /// The primary just started and waits for the replicas to get in touch
+    /// (or to hear of those that get in touch with other peers only).
     Starting,
     /// `node` has leave to update: it is `updating`, or back and `settling`.
     Rolling { node: String, step: &'static str },
@@ -767,6 +768,11 @@ pub struct Rollout {
     pub patience: Duration,
     /// How long after its own start the primary waits before deciding anything.
     pub grace: Duration,
+    /// How long after its own start the primary waits before it takes it that
+    /// nobody is left to update: a node that gets in touch with other peers only
+    /// (an accelerate node that pulls from another one) is heard of here by way
+    /// of their reports, which takes up to [`crate::fleet::HEARD_FRESH`].
+    pub hear: Duration,
     started: Instant,
     granted: Option<Grant>,
     /// The release that failed, and why: all that is left to do is going back.
@@ -790,6 +796,7 @@ impl Default for Rollout {
             soak: Duration::from_secs(15),
             patience: Duration::from_secs(300),
             grace: Duration::from_secs(20),
+            hear: crate::fleet::HEARD_FRESH,
             started: Instant::now(),
             granted: None,
             failed: None,
@@ -928,6 +935,11 @@ impl Rollout {
         }
         if let Some(next) = waiting.first() {
             return self.grant(next, target, now);
+        }
+        // the primary itself may just have started on the release: a node it hears of
+        // only through other peers is not in the list yet, and would be left out for good
+        if now.duration_since(self.started) < self.hear {
+            return Phase::Starting;
         }
         tracing::info!("release {target} runs on the whole fleet");
         self.accepted = Some(target.to_string());
@@ -1995,7 +2007,7 @@ mod tests {
 
     #[test]
     fn a_failed_roll_out_takes_everyone_back() {
-        let fresh = || Rollout { grace: Duration::ZERO, soak: Duration::ZERO, ..Default::default() };
+        let fresh = || Rollout { grace: Duration::ZERO, soak: Duration::ZERO, hear: Duration::ZERO, ..Default::default() };
         let back = |node: &str, phase: &Phase| matches!(phase, Phase::RollingBack { node: n, .. } if n == node);
         let secs = Duration::from_secs;
 
@@ -2138,7 +2150,7 @@ mod tests {
 
     #[test]
     fn full_nodes_first_then_the_coordinator_then_accelerate_nodes_and_a_pause_holds_the_next() {
-        let mut rollout = Rollout { soak: Duration::ZERO, grace: Duration::ZERO, order: vec!["us".into()], ..Default::default() };
+        let mut rollout = Rollout { soak: Duration::ZERO, grace: Duration::ZERO, hear: Duration::ZERO, order: vec!["us".into()], ..Default::default() };
         let t0 = rollout.started;
         let at = |secs: u64| t0 + Duration::from_secs(secs);
         let rolling = |node: &str| Phase::Rolling { node: node.into(), step: "updating" };
@@ -2171,6 +2183,33 @@ mod tests {
         rollout.step(Some("new"), own("new"), &fleet, at(11));
         assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(12)), Phase::Done);
         assert_eq!(serde_json::to_value(Phase::Paused { next: "jp".into() }).unwrap(), json!({ "phase": "paused", "next": "jp" }));
+    }
+
+    #[test]
+    fn a_primary_just_started_on_the_release_waits_to_hear_of_the_nodes_that_sync_elsewhere() {
+        // the primary turned into the release in place: a new process, which knows
+        // the full nodes that poll it, but hears of an accelerate node that pulls from
+        // another peer only by way of that peer's reports, a minute or two later
+        let mut rollout = Rollout { soak: Duration::ZERO, grace: Duration::from_secs(20), ..Default::default() };
+        rollout.resume("new", &Outcome::Rolling);
+        let t0 = rollout.started;
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut fleet = vec![peer("eu", "new"), peer("us", "new")];
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(25)), Phase::Starting, "jp is not heard of yet");
+        assert_eq!(rollout.outcome("new"), Outcome::Rolling);
+        fleet.push(PeerView { accelerate: true, ..peer("jp", "old") });
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(90)), Phase::Rolling { node: "jp".into(), step: "updating" });
+        fleet[2].exe = "new".into();
+        rollout.step(Some("new"), own("new"), &fleet, at(100));
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(101)), Phase::Starting, "jp is back, but someone else may still be heard of");
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(121)), Phase::Done);
+
+        // a fleet that has nobody else is done once the primary would have heard of them
+        let mut rollout = Rollout { soak: Duration::ZERO, grace: Duration::from_secs(20), ..Default::default() };
+        let t0 = rollout.started;
+        let fleet = [peer("eu", "new")];
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, t0 + Duration::from_secs(119)), Phase::Starting);
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, t0 + crate::fleet::HEARD_FRESH), Phase::Done);
     }
 
     #[test]
