@@ -3780,9 +3780,11 @@ destination's exchanger, or through `--mail-relay`).
 - `mail_hostname` is the name it greets with (`HELO`/`EHLO`). Set the PTR (reverse DNS) of its
   address to that name at the host, and the name's A/AAAA records to its address, or many
   providers refuse its mail. Without it, the first `--mail-hosts` name, else the panel host.
-- Each node looks every 6 hours whether port 25 gets out (greets a big provider's exchanger and
-  leaves): `status.mail_out.port25` in `GET /fleet` is `open`, `blocked` or `unknown`, and
-  `GET /email/status` lists the sending nodes with theirs.
+- `port25_out` says by hand that a node's network lets port 25 out (a sending node always has it).
+  Only such a node can be set to look every 6 hours whether it really does (`port25_probe`, off
+  unless set; greets a big provider's exchanger and leaves): then `status.mail_out.port25` in
+  `GET /fleet` is `open`, `blocked` or `unknown` (null while the check is off), and
+  `GET /email/status` lists the sending nodes with theirs. `port25_probe` without `port25_out`: 400.
 - A zone's mail now goes out from the sending nodes' addresses, so its SPF record has to allow
   them: `GET /zones/{id}/email` suggests one (`needed_records` when the zone has none,
   `spf_suggested` and `spf_missing_senders` when the one it has lacks them; change that record,
@@ -4258,7 +4260,11 @@ POST   /nodes                             {"name", "ipv4", "ipv6", "continents",
                                            "traffic_limit_gb", "traffic_period": "month|day", "traffic_reset_day", "rate_limit_mbps",
                                            "dns_offload_mode": "drop|linear", "dns_silent_on_limit", "dc", "colo",
                                            "role": "peer|accelerate", "accel_hosts", "auto_registered", "awaiting_probe",
-                                           "mail_send", "mail_hostname", "mail_send_per_hour"} (see "Sending nodes")
+                                           "mail_send", "mail_hostname", "mail_send_per_hour", "port25_out", "port25_probe",
+                                           "traffic_unlimited", "bandwidth_mbps"} (see "Sending nodes"). "traffic_unlimited":
+                                           no thresholds, allowance or Lightsail plan apply (the thresholds are cleared on
+                                           save). "bandwidth_mbps": once any node DNS can choose from has one, each answer
+                                           gives one node, drawn with odds by it (1000 for a node without one)
 GET    /nodes/{id}  PUT  PATCH  DELETE
 GET    /steering
 POST   /steering                          {"name", "priority", "countries", "regions", "continents", "asns", "as_orgs",

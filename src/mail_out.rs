@@ -17,8 +17,9 @@
 //! `mail_send_per_hour`), to keep a new address's reputation, and takes
 //! from the others only what is mail of the fleet: from an address of one
 //! of its zones (or a bounce, from nobody), to at most a few mailboxes of
-//! one domain. Every node also looks now and then whether port 25 gets out
-//! from where it is, which the panel shows next to the node.
+//! one domain. A node whose record says port 25 gets out from it
+//! (`port25_out`) may also be set to look now and then whether it really
+//! does (`port25_probe`, off unless set), which the panel shows next to it.
 
 use crate::mail::{Conn, Failure, Hop, Relay};
 use crate::store::Store;
@@ -764,24 +765,38 @@ impl Outbound {
         })
     }
 
-    /// Look now and then whether port 25 gets out from here: an exchanger
-    /// of a big mail provider is greeted and left at once.
+    /// Whether this node is to look now and then whether port 25 gets out:
+    /// its record says port 25 gets out and asks for the check
+    /// (`port25_out`, `port25_probe`; off unless set).
+    fn probes_port25(&self) -> bool {
+        self.own_record().is_some_and(|n| n.port25_out && n.port25_probe)
+    }
+
+    /// Look now and then whether port 25 gets out from here, where the
+    /// node's record asks for it ([`Outbound::probes_port25`]): an
+    /// exchanger of a big mail provider is greeted and left at once. Where
+    /// it is not asked for, nothing is tried and nothing is shown.
     pub fn spawn_probe(self: Arc<Self>) {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(90)).await;
+            // when the last look was (none yet in this process)
+            let mut last: Option<Instant> = None;
             loop {
-                let state = tokio::time::timeout(Duration::from_secs(45), self.probe()).await.unwrap_or("blocked");
-                tracing::info!("port 25 out from this node: {state}");
-                self.counts.lock().unwrap().port25 = Some((state, crate::store::now()));
-                // the hourly counts are written down every minute, so that a restart does not reset them
-                let mut left = PROBE_EVERY;
-                while !left.is_zero() {
-                    let step = left.min(Duration::from_secs(60));
-                    tokio::time::sleep(step).await;
-                    left -= step;
-                    let out = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || out.save_counts()).await;
+                let out = self.clone();
+                let wanted = tokio::task::spawn_blocking(move || out.probes_port25()).await.unwrap_or(false);
+                if !wanted {
+                    last = None;
+                    self.counts.lock().unwrap().port25 = None;
+                } else if last.is_none_or(|at| at.elapsed() >= PROBE_EVERY) {
+                    let state = tokio::time::timeout(Duration::from_secs(45), self.probe()).await.unwrap_or("blocked");
+                    tracing::info!("port 25 out from this node: {state}");
+                    self.counts.lock().unwrap().port25 = Some((state, crate::store::now()));
+                    last = Some(Instant::now());
                 }
+                // the hourly counts are written down every minute, so that a restart does not reset them
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let out = self.clone();
+                let _ = tokio::task::spawn_blocking(move || out.save_counts()).await;
             }
         });
     }
@@ -1470,6 +1485,27 @@ mod tests {
         for (i, (name, sends)) in nodes.iter().enumerate() {
             store.save_node(None, json!({ "name": name, "ipv4": format!("192.0.2.{}", i + 1), "mail_send": sends })).unwrap();
         }
+    }
+
+    #[test]
+    fn port_25_is_looked_at_only_where_it_is_said_to_get_out_and_asked_for() {
+        let store = Arc::new(temp_store());
+        fleet(&store, &[("jp", false), ("us", true)]);
+        let (jp, us) = (Outbound::new(store.clone(), vec![], None).unwrap().named("jp"), Outbound::new(store.clone(), vec![], None).unwrap().named("us"));
+        let id = |name: &str| store.list_nodes().into_iter().find(|n| n.name == name).unwrap().id;
+        // off unless asked for, a sending node too (which has port 25 out)
+        assert!(!jp.probes_port25() && !us.probes_port25());
+        assert!(store.list_nodes().iter().any(|n| n.name == "us" && n.port25_out));
+        // asked for where port 25 is not said to get out: refused
+        assert!(store.save_node(Some(&id("jp")), json!({ "port25_probe": true })).is_err());
+        store.save_node(Some(&id("jp")), json!({ "port25_out": true })).unwrap();
+        assert!(!jp.probes_port25(), "port 25 out, but no check asked for");
+        store.save_node(Some(&id("jp")), json!({ "port25_probe": true })).unwrap();
+        store.save_node(Some(&id("us")), json!({ "port25_probe": true })).unwrap();
+        assert!(jp.probes_port25() && us.probes_port25());
+        assert!(store.save_node(Some(&id("jp")), json!({ "port25_out": false })).is_err(), "the check needs it");
+        store.save_node(Some(&id("jp")), json!({ "port25_out": false, "port25_probe": false })).unwrap();
+        assert!(!jp.probes_port25());
     }
 
     #[test]

@@ -12,13 +12,43 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-/// Fast lock-free pseudo-random percentage (0..100) for probabilistic DNS offloading.
-fn roll_pct() -> u8 {
+/// Fast lock-free pseudo-random numbers (splitmix64) for the DNS's draws.
+fn roll() -> u64 {
     static SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
     let mut z = SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    ((z ^ (z >> 31)) % 100) as u8
+    z ^ (z >> 31)
+}
+
+/// A pseudo-random percentage (0..100) for probabilistic DNS offloading.
+fn roll_pct() -> u8 {
+    (roll() % 100) as u8
+}
+
+/// Of `nodes`, the one an answer hands out when their speeds are set by
+/// hand (`bandwidth_mbps`): drawn with odds by speed, a node without one
+/// counting as [`EdgeNode::DEFAULT_BANDWIDTH_MBPS`]. None when no node has
+/// a speed set, or there is nothing to choose from: then all are answered,
+/// as before. `unit` is a number in [0, 1).
+fn by_bandwidth<'a>(nodes: &[&'a EdgeNode], unit: f64) -> Option<&'a EdgeNode> {
+    if nodes.len() < 2 || !nodes.iter().any(|n| n.bandwidth_mbps.is_some()) {
+        return None;
+    }
+    let total: f64 = nodes.iter().map(|n| n.dns_weight()).sum();
+    let mut at = unit * total;
+    for n in nodes {
+        at -= n.dns_weight();
+        if at < 0.0 {
+            return Some(n);
+        }
+    }
+    nodes.last().copied()
+}
+
+/// A pseudo-random number in [0, 1).
+fn roll_unit() -> f64 {
+    (roll() >> 11) as f64 / (1u64 << 53) as f64
 }
 
 /// Fallback continents in rough geographic proximity order when a continent's
@@ -493,6 +523,17 @@ impl Resolver {
                     // Prefer nodes whose UDP/QUIC is also reachable in CN, keeping relative order.
                     list.sort_by_key(|n| udp_blocked(n, v6));
                 }
+                // speeds set by hand: one node, drawn by them (of those as good for UDP in CN)
+                let best: Vec<&EdgeNode> = match list.first() {
+                    Some(first) if is_cn => {
+                        let udp = udp_blocked(first, v6);
+                        list.iter().copied().filter(|n| udp_blocked(n, v6) == udp).collect()
+                    }
+                    _ => list.clone(),
+                };
+                if let Some(one) = by_bandwidth(&best, roll_unit()) {
+                    return vec![one];
+                }
                 list
             };
             Edges {
@@ -580,7 +621,7 @@ impl Resolver {
         let mut nodes: Vec<&EdgeNode> = snap.nodes.iter().filter(|n| !n.role.eq_ignore_ascii_case("accelerate") && !self.health.unproven(n)).collect();
         nodes.sort_by(|a, b| {
             let rank = |n: &EdgeNode| (state(n) != State::Ok, !self.health.is_up_node(n));
-            let room = |n: &EdgeNode| n.traffic_limit_gb.filter(|gb| *gb > 0.0).unwrap_or(f64::INFINITY);
+            let room = |n: &EdgeNode| n.traffic_limit_gb.filter(|gb| *gb > 0.0 && !n.traffic_unlimited).unwrap_or(f64::INFINITY);
             rank(a).cmp(&rank(b)).then(room(b).total_cmp(&room(a))).then(a.name.cmp(&b.name))
         });
         (nodes.iter().find_map(|n| n.ipv4), nodes.iter().find_map(|n| n.ipv6))
@@ -991,6 +1032,52 @@ mod tests {
             accelerate: false,
             rtt: Arc::default(),
         }
+    }
+
+    #[test]
+    fn hands_out_nodes_by_the_bandwidth_set_on_them() {
+        use serde_json::json;
+        let r = setup();
+        let node = |v: serde_json::Value| -> EdgeNode {
+            let mut n: EdgeNode = serde_json::from_value(v).unwrap();
+            n.validate(&[]).unwrap();
+            n
+        };
+        let jp = node(json!({ "name": "jp", "ipv4": "203.0.113.1", "bandwidth_mbps": 800 }));
+        let sgp = node(json!({ "name": "sgp", "ipv4": "203.0.113.2" }));
+        let big = node(json!({ "name": "big", "ipv4": "203.0.113.3", "bandwidth_mbps": 2200 }));
+        // none set: all are answered, as before
+        assert!(by_bandwidth(&[&sgp, &sgp], 0.5).is_none());
+        assert!(by_bandwidth(&[&jp], 0.5).is_none());
+        // jp 800, sgp the default 1000, big 2200: out of 4000
+        let pick = |u: f64| by_bandwidth(&[&jp, &sgp, &big], u).unwrap().name.clone();
+        assert_eq!(pick(0.0), "jp");
+        assert_eq!(pick(0.199), "jp");
+        assert_eq!(pick(0.2), "sgp");
+        assert_eq!(pick(0.449), "sgp");
+        assert_eq!(pick(0.45), "big");
+        assert_eq!(pick(0.999_999), "big");
+        assert!(node_err(json!({ "name": "x", "ipv4": "203.0.113.9", "bandwidth_mbps": 0 })));
+        assert!(node_err(json!({ "name": "x", "ipv4": "203.0.113.9", "bandwidth_mbps": -5 })));
+        // through the answers: one node per answer, about in proportion
+        for (name, ip, mbps) in [("jp", "203.0.113.1", Some(800)), ("sgp", "203.0.113.2", None), ("big", "203.0.113.3", Some(2200))] {
+            r.store.save_node(None, json!({ "name": name, "ipv4": ip, "bandwidth_mbps": mbps })).unwrap();
+        }
+        let mut seen = [0u32; 3];
+        for _ in 0..4000 {
+            let m = ask(&r, "app.example.com", rtype::A);
+            assert_eq!(m.an, 1);
+            let i = (1..=3u8).position(|last| contains(&m, &[203, 0, 113, last])).unwrap();
+            seen[i] += 1;
+        }
+        let share = |i: usize| f64::from(seen[i]) / 4000.0;
+        assert!((share(0) - 0.2).abs() < 0.04, "{seen:?}");
+        assert!((share(1) - 0.25).abs() < 0.04, "{seen:?}");
+        assert!((share(2) - 0.55).abs() < 0.04, "{seen:?}");
+    }
+
+    fn node_err(v: serde_json::Value) -> bool {
+        serde_json::from_value::<EdgeNode>(v).unwrap().validate(&[]).is_err()
     }
 
     #[test]

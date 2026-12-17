@@ -1457,6 +1457,28 @@ pub struct EdgeNode {
     /// Recipients a sending node sends to per hour, at most (null: 2000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail_send_per_hour: Option<u32>,
+    /// The node's network lets port 25 out (set by hand; a sending node,
+    /// `mail_send`, always has it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub port25_out: bool,
+    /// Look now and then whether port 25 really gets out from here
+    /// (crate::mail_out::Outbound::spawn_probe): only on a node with
+    /// `port25_out`, and off unless set, since knocking on the big mail
+    /// providers' port 25 from a network that blocks it can get the
+    /// address flagged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub port25_probe: bool,
+    /// The provider does not limit the node's traffic: no thresholds, no
+    /// allowance (not even a detected Lightsail plan) apply to it. The
+    /// count still runs, for the panel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub traffic_unlimited: bool,
+    /// The speed of the node's network, in Mbit/s, set by hand. Where any
+    /// of the nodes DNS could hand out has one, a node is picked for each
+    /// answer with odds by its speed (crate::dns::resolver), the others
+    /// counting as [`EdgeNode::DEFAULT_BANDWIDTH_MBPS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_mbps: Option<f64>,
     /// Per-subdomain allowlist when this node runs in `accelerate` mode
     /// (exact or `*.domain` wildcard; empty = never returned in DNS / 403 on edge).
     #[serde(default)]
@@ -1479,6 +1501,14 @@ pub struct EdgeNode {
 }
 
 impl EdgeNode {
+    /// What DNS takes as the speed of a node with none set, when others have one.
+    pub const DEFAULT_BANDWIDTH_MBPS: f64 = 1000.0;
+
+    /// The node's weight among others for DNS: its speed, or the default.
+    pub fn dns_weight(&self) -> f64 {
+        self.bandwidth_mbps.filter(|b| *b > 0.0 && b.is_finite()).unwrap_or(Self::DEFAULT_BANDWIDTH_MBPS)
+    }
+
     fn monthly() -> String {
         "month".into()
     }
@@ -1521,6 +1551,16 @@ impl EdgeNode {
         if steps.windows(2).any(|pair| pair[0] > pair[1]) {
             return invalid("the traffic thresholds must not decrease: traffic_dns_gb <= traffic_throttle_gb <= traffic_limit_gb");
         }
+        if self.bandwidth_mbps.is_some_and(|v| !(v > 0.0 && v.is_finite() && v <= 1e6)) {
+            return invalid("bandwidth_mbps must be a positive number of Mbit/s (null: none)");
+        }
+        // unlimited traffic: the thresholds are gone, and the speed they slowed down to
+        if self.traffic_unlimited {
+            if self.traffic_throttle_gb.take().is_some() {
+                self.rate_limit_mbps = None;
+            }
+            (self.traffic_dns_gb, self.traffic_limit_gb) = (None, None);
+        }
         if self.traffic_throttle_gb.is_some() && self.rate_limit_mbps.is_none() {
             return invalid("traffic_throttle_gb needs rate_limit_mbps: the speed to slow down to");
         }
@@ -1537,6 +1577,11 @@ impl EdgeNode {
                 Some(h)
             }
         };
+        // a node that sends the fleet's mail out has port 25 out
+        self.port25_out |= self.mail_send;
+        if self.port25_probe && !self.port25_out {
+            return invalid("port25_probe needs port25_out: the check runs only where port 25 is said to get out");
+        }
         if self.mail_send_per_hour.is_some_and(|n| n == 0 || n > 1_000_000) {
             return invalid("mail_send_per_hour must be between 1 and 1000000 (null: 2000)");
         }
