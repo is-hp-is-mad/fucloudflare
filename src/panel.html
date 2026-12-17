@@ -2161,7 +2161,7 @@ async function viewOverview() {
     const tag = u.state === "limited" ? ' <span class="tag bad">509限流</span>'
       : u.offload_pct > 0 ? ` <span class="tag warn">分流${u.offload_pct}%</span>`
       : u.state === "throttled" ? ' <span class="tag warn">限速</span>' : "";
-    return (cap ? meter(u.used_bytes, cap) : bytes(u.used_bytes)) + tag;
+    return (cap ? meter(u.used_bytes, cap) : bytes(u.used_bytes)) + tag + (c && c.traffic_unlimited ? ' <span class="tag ok">不限流量</span>' : "");
   };
   const nodeTable = card(`节点运行状况与大陆被墙检测 <span class="cnt">${nodes.length}</span>`, '<a href="#/fleet">节点管理</a>', table([
     { label: "节点", fmt: n => `<a href="#/fleet"><b>${esc(n.name)}</b></a>${n.role === "accelerate" ? ' <span class="tag warn">加速</span>' : ' <span class="tag blue">Peer</span>'}${n.config && n.config.mail_send ? ' <span class="tag">发件</span>' : ""}${n.self ? ' <span class="tag pri">本机</span>' : ""}` },
@@ -3392,6 +3392,8 @@ async function viewFleet() {
     const off = c && !c.enabled;
     const state = off ? '<span class="st">已停用</span>' : !n.online ? '<span class="st bad">离线</span>' : !n.healthy ? '<span class="st bad">探测不可达</span>' : !n.in_sync ? '<span class="st">配置同步中</span>' : '<span class="st ok">在线</span>';
     const tiers = c ? [
+      c.traffic_unlimited && "不限流量",
+      c.bandwidth_mbps && `带宽 ${c.bandwidth_mbps} Mbps（DNS 按它分流）`,
       c.traffic_dns_gb && (c.dns_offload_mode === "linear" ? `二档概率分流 ${c.traffic_dns_gb}→${c.traffic_limit_gb} GB` : `摘除 DNS ${c.traffic_dns_gb} GB`),
       c.dns_silent_on_limit && "超一档 53 端口静默",
       c.traffic_throttle_gb && `限速 ${c.traffic_throttle_gb} GB（${c.rate_limit_mbps} Mbps）`,
@@ -3412,7 +3414,9 @@ async function viewFleet() {
         const ways = { relay: "经中继发", direct: "自己从 25 端口发", senders: "交给发件节点发" };
         const tag = c && c.mail_send ? `<span class="tag pri">发件节点</span>${c.mail_hostname ? ` <span class="mono">${esc(c.mail_hostname)}</span>` : ""}${c.mail_send_per_hour ? `<span class="hint">　每小时 ${num(c.mail_send_per_hour)} 个收件人</span>` : ""} ` : "";
         if (!m) return tag || '<span class="hint">这个版本还不上报</span>';
-        return tag + (p && p.state ? (P25[p.state] || esc(p.state)) + (p.checked_at ? `<span class="hint">　${esc(when(p.checked_at))} 测的</span>` : "") : '<span class="hint">25 端口还没测</span>') +
+        const out25 = c && (c.port25_out || c.mail_send);
+        const notProbed = !out25 ? '<span class="hint">没标 25 出站可用，不做 25 端口检测</span>' : c.port25_probe ? '<span class="hint">25 端口还没测</span>' : '<span class="tag">25 出站可用</span><span class="hint">　没开定时检测</span>';
+        return tag + (p && p.state ? (P25[p.state] || esc(p.state)) + (p.checked_at ? `<span class="hint">　${esc(when(p.checked_at))} 测的</span>` : "") : notProbed) +
           `<br><span class="hint">${esc(ways[m.way] || m.way || "")}${m.helo ? `，自称 ${esc(m.helo)}` : ""} · 发出 ${num(m.sent || 0)} · 交给发件节点 ${num(m.handed_to_senders || 0)} · 替别的节点发 ${num(m.taken_for_others || 0)} · 失败 ${num(m.failed || 0)}</span>`;
       })()],
       ["地址", c ? `<span class="mono">${esc([c.ipv4, c.ipv6].filter(Boolean).join("　"))}</span>${c.colo ? ` <span class="tag">${esc(c.colo)}</span>` : ""}${c.auto_registered ? ' <span class="tag blue" title="节点用 --auto-register 自行登记">自动登记</span>' : ""}${c.awaiting_probe ? ' <span class="tag warn" title="健康探测确认可达之前不出现在解析结果中">等待首次探测</span>' : ""}` : '<span class="hint">未登记为边缘节点</span>'],
@@ -4267,11 +4271,15 @@ const A = {
     { k: "accel_hosts", label: "Accelerate 允许域名（逗号分隔，支持 *.domain）", type: "list" },
     { k: "continents", label: "负责的大洲", type: "multi", options: Object.entries(CONT) },
     { k: "enabled", label: "启用（停用后不再出现在解析结果中）", type: "check", def: true },
+    { k: "bandwidth_mbps", label: "带宽（Mbps）", type: "number", step: "any", min: 1, opt: 1, hint: "手填这台机器的网络带宽。只要同一批可选节点里有一台填了，DNS 就按带宽比例把访客分到各节点（每次解析给一个节点），没填的按 1000 Mbps 算；都没填时照旧把这一批都返回" },
     { type: "head", label: "发件" },
+    { k: "port25_out", label: "25 端口出站可用", type: "check", def: false, hint: "服务商放开了出站 25 端口时勾上。发件节点总是算作可用" },
+    { k: "port25_probe", label: "定时检测 25 端口出口（每 6 小时）", type: "check", def: false, hint: "只有勾了上面那项才能开，默认关。开了之后这台机器每 6 小时连一下 Gmail、Outlook 的收信服务器 25 端口，看能不能连出去，结果显示在节点页" },
     { k: "mail_send", label: "发件节点（这台机器能从 25 端口往外发信）", type: "check", def: false, hint: "只能是 Peer 节点。标上之后，其他节点要发的信（转发、验证信）都交给它从 25 端口直接投递；一台都没标时各节点照旧自己发。标之前先确认服务商放开了出站 25 端口，并把这台机器 IP 的反向解析（PTR）设成下面的主机名" },
     { k: "mail_hostname", label: "发信用的主机名", opt: 1, hint: "发信时报给对方的名字（HELO），要和这台机器 IP 的反向解析一致，并且这个名字的 A/AAAA 记录指回这台机器，例如 mail1.example.com。留空用机群的邮件主机名" },
     { k: "mail_send_per_hour", label: "每小时最多发给多少个收件人", type: "number", min: 1, opt: 1, hint: "留空按 2000。超过后这一小时内的信先让对方稍后重试，避免 IP 被收件方限流或拉黑" },
     { type: "head", label: "分档流量限制（1 GB = 10⁹ 字节）" },
+    { k: "traffic_unlimited", label: "不限流量（服务商不限流量，比如 OVH）", type: "check", def: false, hint: "勾上后下面的分档阈值、套餐额度和随限速档设的限速都不再生效，保存时分档阈值会被清空；流量照样统计显示" },
     { k: "traffic_period", label: "统计周期", type: "select", def: "month", options: [["month", "按月（UTC）"], ["day", "按日（UTC 0 点重置）"]] },
     { k: "traffic_reset_day", label: "每月重置日（1–28）", type: "number", min: 1, max: 28, def: 1 },
     { k: "traffic_allowance_gb", label: "套餐每月流量额度（GB，进出合计）", type: "number", step: "any", opt: 1, hint: "留空：Lightsail 实例按自己的套餐自动识别；填 0：没有额度。有额度时按网卡流量计，60% 起逐步分流，80% 停止服务" },
@@ -4287,6 +4295,14 @@ const A = {
     const form = document.querySelector(".ie form, #modal form"), hint = document.getElementById("nodeLocateHint");
     if (!form || !hint) return;
     const field = k => form.querySelector(`[name="${k}"]`);
+    // 25 出站: a sending node has it, and the check needs it
+    const p25 = field("port25_out"), probe = field("port25_probe"), sender = field("mail_send");
+    if (p25 && probe && sender) {
+      const sync = () => { if (sender.checked) p25.checked = true; if (!p25.checked) probe.checked = false; probe.disabled = !p25.checked; };
+      for (const b of [p25, sender]) b.addEventListener("change", sync);
+      probe.addEventListener("change", () => { if (probe.checked && !p25.checked) probe.checked = false; });
+      sync();
+    }
     let last = "";
     const locate = async force => {
       const ip = (field("ipv4").value || field("ipv6").value).trim();
@@ -7695,6 +7711,19 @@ const I18N_EN = {
   "这个版本还不上报": "Not reported by this version",
   "{} 测的": "checked {}",
   "25 端口还没测": "Port 25 not checked yet",
+  "不限流量": "Unlimited traffic",
+  "带宽 {} Mbps（DNS 按它分流）": "Bandwidth {} Mbps (DNS splits by it)",
+  "没标 25 出站可用，不做 25 端口检测": "Port 25 out not marked available, no port 25 check",
+  "25 出站可用": "Port 25 out available",
+  "没开定时检测": "Periodic check off",
+  "带宽（Mbps）": "Bandwidth (Mbps)",
+  "手填这台机器的网络带宽。只要同一批可选节点里有一台填了，DNS 就按带宽比例把访客分到各节点（每次解析给一个节点），没填的按 1000 Mbps 算；都没填时照旧把这一批都返回": "This machine's network bandwidth, set by hand. Once any node among those DNS can choose from has one, visitors are split among them in proportion to bandwidth (one node per answer); nodes without one count as 1000 Mbps. With none set, all of them are answered as before",
+  "25 端口出站可用": "Port 25 outbound available",
+  "服务商放开了出站 25 端口时勾上。发件节点总是算作可用": "Tick when the provider lets port 25 out. A sending node always counts as available",
+  "定时检测 25 端口出口（每 6 小时）": "Check port 25 out periodically (every 6 hours)",
+  "只有勾了上面那项才能开，默认关。开了之后这台机器每 6 小时连一下 Gmail、Outlook 的收信服务器 25 端口，看能不能连出去，结果显示在节点页": "Needs the option above; off by default. When on, this machine connects to Gmail's and Outlook's mail servers on port 25 every 6 hours to see whether it gets out; the result shows on the node page",
+  "不限流量（服务商不限流量，比如 OVH）": "Unlimited traffic (the provider does not cap it, e.g. OVH)",
+  "勾上后下面的分档阈值、套餐额度和随限速档设的限速都不再生效，保存时分档阈值会被清空；流量照样统计显示": "When ticked, the thresholds below, the plan allowance and the speed set for the throttle tier no longer apply, and the thresholds are cleared on save; traffic is still counted and shown",
   "，自称 {}": ", greets as {}",
   "{}{} · 发出 {} · 交给发件节点 {} · 替别的节点发 {} · 失败 {}": "{}{} · sent {} · handed to sending nodes {} · sent for other nodes {} · failed {}",
   "SPF 已经包含发件节点": "SPF already has the sending nodes",

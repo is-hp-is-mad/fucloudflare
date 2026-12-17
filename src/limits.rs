@@ -603,7 +603,13 @@ impl Limits {
                 Some(((gb * 1e9) as u64, at))
             }),
         };
+        let unlimited = node.is_some_and(|n| n.traffic_unlimited);
+        if unlimited {
+            // (the record's thresholds are cleared when it is saved; one saved by an older build may still have some)
+            (config.dns, config.throttle, config.hard) = (None, None, None);
+        }
         let plan = match node.and_then(|n| n.traffic_allowance_gb) {
+            _ if unlimited => None,
             Some(gb) if gb > 0.0 => Some(Plan { allowance: (gb * 1e9) as u64, label: "set".into() }),
             Some(_) => None,
             None => detected,
@@ -620,7 +626,11 @@ impl Limits {
             config.throttle = config.throttle.map(|t| t.min(hard));
             (config.allowance, config.plan) = (Some(plan.allowance), plan.label);
         }
-        let rate = node.and_then(|n| n.rate_limit_mbps).map_or(0.0, |mbps| mbps * 1e6 / 8.0);
+        // unlimited: a speed meant for past a threshold that is gone does not apply
+        let rate = node
+            .filter(|n| !(unlimited && n.traffic_throttle_gb.is_some()))
+            .and_then(|n| n.rate_limit_mbps)
+            .map_or(0.0, |mbps| mbps * 1e6 / 8.0);
         self.rate.store(rate.to_bits(), Relaxed);
         self.throttle_from.store(config.throttle.unwrap_or(0), Relaxed);
     }
@@ -1311,6 +1321,32 @@ mod tests {
         assert!(invalid(json!({ "name": "x", "ipv4": "203.0.113.1", "traffic_throttle_gb": 3, "traffic_limit_gb": 2, "rate_limit_mbps": 5 })));
         assert!(invalid(json!({ "name": "x", "ipv4": "203.0.113.1", "traffic_dns_gb": 3, "traffic_throttle_gb": 2, "rate_limit_mbps": 5 })));
         assert!(invalid(json!({ "name": "x", "ipv4": "203.0.113.1", "traffic_throttle_gb": 2 })), "a threshold without a speed");
+    }
+
+    #[test]
+    fn an_unlimited_node_has_no_thresholds_and_no_allowance() {
+        // saved with thresholds and a speed for past one: all gone with unlimited
+        let n = node(json!({ "traffic_unlimited": true, "traffic_dns_gb": 100, "traffic_throttle_gb": 200, "traffic_limit_gb": 300, "rate_limit_mbps": 10 }));
+        assert_eq!((n.traffic_dns_gb, n.traffic_throttle_gb, n.traffic_limit_gb, n.rate_limit_mbps), (None, None, None, None));
+        // a speed limit of its own stays
+        assert_eq!(node(json!({ "traffic_unlimited": true, "rate_limit_mbps": 50 })).rate_limit_mbps, Some(50.0));
+        // not even a Lightsail plan or an allowance set by hand applies
+        let limits = Limits::default();
+        *limits.plan.write().unwrap() = lightsail_plan("eu-north-1", "t3.micro", "172.26.11.106");
+        limits.configure("au", Some(&node(json!({ "traffic_unlimited": true, "traffic_allowance_gb": 10 }))));
+        limits.roll(at("2026-12-10T10:00:00Z"));
+        limits.add(50_000_000_000);
+        let usage = limits.usage();
+        assert_eq!((usage.state, usage.allowance_bytes, usage.limit_bytes, usage.dns_bytes), (State::Ok, None, None, None));
+        // one saved by an older build with its thresholds kept: still none
+        let mut old: EdgeNode = serde_json::from_value(json!({ "name": "au", "ipv4": "203.0.113.1", "traffic_limit_gb": 1, "traffic_throttle_gb": 1, "rate_limit_mbps": 1 })).unwrap();
+        old.traffic_unlimited = true;
+        limits.configure("au", Some(&old));
+        assert_eq!(limits.state(), State::Ok);
+        assert_eq!(limits.usage().limit_bytes, None);
+        // without it, the same allowance stops the node
+        limits.configure("au", Some(&node(json!({ "traffic_allowance_gb": 10 }))));
+        assert_eq!(limits.state(), State::Limited);
     }
 
     #[test]
