@@ -376,7 +376,12 @@ test("the management page opens only with the token Access gives the Worker", as
   assert.equal(page.headers.get("cache-control"), "no-store");
   const html = await page.text();
   assert.ok(html.includes("邮件提醒 Webhook") && !/<script(?![^>]*\ssrc=)/.test(html) && !/\son[a-z]+=/.test(html), "no inline script");
-  assert.equal((await get("/admin/app.js", { "cf-access-jwt-assertion": good })).headers.get("content-type"), "text/javascript; charset=utf-8");
+  const js = await get("/admin/app.js", { "cf-access-jwt-assertion": good });
+  assert.equal(js.headers.get("content-type"), "text/javascript; charset=utf-8");
+  const file = (f) => readFileSync(new URL("./src/" + f, import.meta.url), "utf8");
+  assert.equal(await js.text(), file("admin.js"), "the page's files are served as they are written");
+  assert.equal(await (await get("/admin/app.css")).text(), file("admin.css"));
+  assert.equal(html, file("admin.html"));
   const state = await get("/admin/api/state", { "cf-access-jwt-assertion": good });
   assert.deepEqual((await state.json()).me, { email: "me@example.test", name: "Me", sub: "u-1" });
 });

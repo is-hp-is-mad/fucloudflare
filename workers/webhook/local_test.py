@@ -13,7 +13,7 @@ management page without and with a sign-in, makes a key there, and calls
 Needs the Python package `cryptography` (the stand-in provider signs ID
 tokens) and `openssl` (the zone's DKIM key).
 """
-import base64, hashlib, http.client, json, os, shutil, socket, socketserver, subprocess, sys, tempfile, threading, time, urllib.parse
+import base64, hashlib, http.client, json, os, re, shutil, socket, socketserver, subprocess, sys, tempfile, threading, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -295,7 +295,11 @@ def main():
         st, h, body = me.page("/admin")
         check(st == 200 and "邮件提醒 Webhook".encode() in body and "script-src 'self'" in h.get("content-security-policy", ""), f"/admin opens for the signed-in administrator ({st})")
         st, _, js = me.go("/admin/app.js")
-        check(st == 200 and b"/admin/api/" in js, "the page's script")
+        check(st == 200 and js == open(os.path.join(HERE, "src", "admin.js"), "rb").read(), "the page's script, byte for byte as src/admin.js")
+        st, _, css = me.go("/admin/app.css")
+        check(st == 200 and css == open(os.path.join(HERE, "src", "admin.css"), "rb").read(), "and its style sheet")
+        own = re.sub(rb'<script src="/cdn-cgi/challenge-platform/fcf\.js[^"]*" async></script>', b"", body)  # the edge's own, which the page's CSP allows
+        check(own == open(os.path.join(HERE, "src", "admin.html"), "rb").read(), f"and the page ({len(body)} bytes)")
         st, state = me.json("/admin/api/state")
         check(st == 200 and state.get("me", {}).get("email") == "me@example.test" and state.get("ready") == {"from": "alerts@example.test", "binding": True}, f"the state names who is signed in and that sending is ready ({st} {str(state)[:200]})")
         csrf = {"Origin": "http://" + HOST, "X-CSRF-Token": state.get("csrf", "")}

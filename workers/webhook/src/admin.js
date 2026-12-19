@@ -274,7 +274,7 @@
 
   // ------------------------------------------------------------- key editor ----
 
-  /** The form for a new key (`k` null) or for changing one. */
+  /** The form for a new key (k null) or for changing one. */
   function openEditor(k) {
     var host = $("key-editor");
     clear(host);
