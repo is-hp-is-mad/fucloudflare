@@ -4798,6 +4798,8 @@ more:
   request log, which has cursors): a page reloaded or looked at by several people asks the fleet
   once. The panel asks only when a page that shows such a view is opened, and on its quiet
   refreshes shows the last answer again for a minute.
+- A node asks the fleet at most 40 times in 10 seconds, whoever looks; past that a look is
+  answered `429` (the request log's polls aside).
 - At rest this costs nothing. One look is one request to each other node: a few hundred bytes of
   headers each way and an answer that is mostly under 2 KiB. The bodies are counted in the nodes'
   traffic as `fleet_view_bytes` (beside `fleet_sync_bytes` and `fleet_release_bytes`; left out

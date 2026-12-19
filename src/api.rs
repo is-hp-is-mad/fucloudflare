@@ -5484,6 +5484,10 @@ async fn fleet_views(
     if let Some(held) = key.as_deref().and_then(|key| st.views.get(key)) {
         return Ok(held);
     }
+    // somebody asks the nodes only so often (when there are any to ask)
+    if !others.reached.is_empty() && !st.views.admit() {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, 1000, "the nodes were asked too often just now: try again in a moment".into()));
+    }
     let views = gather_views(st, kind, params, sql, others, only.is_none_or(|o| o.eq_ignore_ascii_case(&me)).then_some(me.as_str())).await;
     if let Some(key) = key {
         st.views.put(key, &views);

@@ -20,7 +20,7 @@
 
 pub use crate::edge::reqlog::NodeMiss;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,11 @@ pub const REPLY_MAX_ROWS: usize = 1 << 20;
 pub const MEMO_FOR: Duration = Duration::from_secs(5);
 /// The most questions remembered at once.
 const MEMO_MAX: usize = 64;
+/// The most times a node asks the fleet within [`GATHER_WINDOW`], whoever
+/// looks and at whatever: past it a look is refused for a moment, so that
+/// no script or page can turn looking into traffic on every node.
+pub const GATHERS_MAX: usize = 40;
+pub const GATHER_WINDOW: Duration = Duration::from_secs(10);
 /// The most mail a look at the fleet's mail shows, and what it shows unasked.
 pub const MAIL_MAX: usize = 200;
 pub const MAIL_DEFAULT: usize = 50;
@@ -282,6 +287,8 @@ pub fn memo_key(kind: Kind, params: &[(String, String)], only: Option<&str>) -> 
 #[derive(Default)]
 pub struct Memo {
     held: Mutex<HashMap<String, (Instant, Views)>>,
+    /// When the fleet was asked lately (see [`GATHERS_MAX`]).
+    asked: Mutex<VecDeque<Instant>>,
 }
 
 impl Memo {
@@ -296,6 +303,23 @@ impl Memo {
 
     pub fn put(&self, key: String, views: &Views) {
         self.put_at(key, views, Instant::now())
+    }
+
+    /// May the fleet be asked once more now? Counts the asking when it may.
+    pub fn admit(&self) -> bool {
+        self.admit_at(Instant::now())
+    }
+
+    fn admit_at(&self, now: Instant) -> bool {
+        let mut asked = self.asked.lock().unwrap();
+        while asked.front().is_some_and(|at| now.saturating_duration_since(*at) >= GATHER_WINDOW) {
+            asked.pop_front();
+        }
+        if asked.len() >= GATHERS_MAX {
+            return false;
+        }
+        asked.push_back(now);
+        true
     }
 
     fn put_at(&self, key: String, views: &Views, now: Instant) {
@@ -446,5 +470,19 @@ mod tests {
         }
         assert!(memo.held.lock().unwrap().len() <= MEMO_MAX);
         assert!(memo.get_at(&format!("k{}", MEMO_MAX + 9), now + Duration::from_secs(1)).is_some());
+    }
+
+    #[test]
+    fn the_fleet_is_asked_only_so_often_whoever_looks() {
+        let memo = Memo::default();
+        let now = Instant::now();
+        for i in 0..GATHERS_MAX {
+            assert!(memo.admit_at(now + Duration::from_millis(i as u64)), "look {i}");
+        }
+        assert!(!memo.admit_at(now + Duration::from_secs(1)), "one too many within the window");
+        assert!(!memo.admit_at(now + Duration::from_secs(9)));
+        // the window moves on: the earliest looks no longer count
+        assert!(memo.admit_at(now + GATHER_WINDOW));
+        assert!(memo.admit_at(now + GATHER_WINDOW + Duration::from_secs(30)));
     }
 }
