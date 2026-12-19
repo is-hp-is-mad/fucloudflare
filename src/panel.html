@@ -301,6 +301,14 @@ td.nw{white-space:nowrap}
 td.txt{min-width:14em}
 td.req{min-width:16em}
 td.req .mono{word-break:break-all}
+/* A cell whose text has a run with no place to break (a DKIM key, a token, a long host name; table() marks it
+   .lv) wraps the run inside the cell. Such a run used to make the whole table as wide as itself, with the row's
+   buttons far off to the right. The cell asks for at most 480px and gives way down to 16em. */
+td.lv{min-width:min(16em,50vw);max-width:min(480px,80vw);overflow-wrap:anywhere}
+/* a very long value shows its first two lines; the button under it (.more) shows the rest */
+.clamp{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden;max-width:60ch}
+.clamp.open{display:block;-webkit-line-clamp:none;line-clamp:none;overflow:visible}
+button.lk.more{display:block;padding:3px 0;margin-top:1px;font-size:12px;line-height:1.3}
 .sub{display:block;font-size:12px;color:var(--text-color-kumo-subtle);margin-top:2px}
 /* IDs as the API takes them (DNS page): the value in mono, wrapping only where it must, and a small
    copy link on its baseline; in a table cell, a dialog's list and the zone note alike */
@@ -1725,6 +1733,9 @@ function pagerBar(at, page, pages, total) {
   const b = (p, text, off) => `<button type="button" class="sm" ${at(p)}${off ? " disabled" : ""}>${text}</button>`;
   return `<div class="pager"><span class="hint">第 ${page} / ${pages} 页，共 ${num(total)} 条</span>${b(1, "首页", page <= 1)}${b(page - 1, "上一页", page <= 1)}${b(page + 1, "下一页", page >= pages)}${b(pages, "末页", page >= pages)}</div>`;
 }
+// " lv" for a cell whose text has a run of 40 or more characters with no place to break (see td.lv)
+const LONG_RUN = /[^\s\u2e80-\u9fff\uff00-\uffef]{40,}/;
+const lv = h => ((h = String(h)).length >= 40 && LONG_RUN.test(h.replace(/<[^>]*>/g, " ")) ? " lv" : "");
 function table(cols, rows, actions, empty, id) {
   if (!rows.length) return `<div class="empty">${empty || "暂无数据"}</div>`;
   const sortable = !!id && cols.some(c => c.sort);
@@ -1735,7 +1746,9 @@ function table(cols, rows, actions, empty, id) {
     const st = TSORT[id], on = st && st.col === i;
     return `<th class="${c.cls || ""}"${on ? ` aria-sort="${st.dir > 0 ? "ascending" : "descending"}"` : ""}><button type="button" class="ths" data-sort="${id}" data-col="${i}" title="按这一列排序">${esc(c.label)}${SORT_IC}</button></th>`;
   };
-  let trs = rows.map(r => `<tr>${cols.map(c => `<td class="${c.cls || ""}">${c.fmt ? c.fmt(r) : show(r[c.k])}</td>`).join("")}${actions ? `<td class="act">${actions(r)}</td>` : ""}</tr>`);
+  // (a column that must stay on one line, cls "nw", is left as it is)
+  const cell = (c, r) => { const h = c.fmt ? c.fmt(r) : show(r[c.k]), cls = c.cls || ""; return `<td class="${cls}${/\bnw\b/.test(cls) ? "" : lv(h)}">${h}</td>`; };
+  let trs = rows.map(r => `<tr>${cols.map(c => cell(c, r)).join("")}${actions ? `<td class="act">${actions(r)}</td>` : ""}</tr>`);
   const paged = !!id && rows.length > PAGE_ROWS;
   let bar = "";
   if (paged) {
@@ -2216,6 +2229,15 @@ async function viewZones() {
 const cp = (v, what) => `<button type="button" class="lk cp" data-copy="${esc(v)}"${what ? ` aria-label="复制${esc(what)}"` : ""}>复制</button>`;
 const idv = (v, what) => `<span class="idv">${esc(v)}</span>${cp(v, what)}`;
 const recIdLine = r => `<span class="sub rid">ID ${idv(r.id, "记录 ID")}</span>`;
+// A record's content in the table. One longer than two full lines (a DKIM key) shows its first two, and a button
+// under it shows the rest; REC_OPEN: the records shown in full, kept while the table is drawn again.
+const REC_OPEN = new Set(), REC_LONG = 120;
+function recValue(r) {
+  const v = String(r.content ?? "");
+  if (v.length <= REC_LONG) return `<span class="mono">${esc(v)}</span>`;
+  const open = REC_OPEN.has(r.id);
+  return `<span class="mono clamp${open ? " open" : ""}">${esc(v)}</span><button type="button" class="lk more" data-act="recMore" data-id="${esc(r.id)}" aria-expanded="${open}">${open ? "收起" : "展开"}</button>`;
+}
 const DDNS_HOLD = () => LANG === "en" ? { token: "PUT_YOUR_API_TOKEN_HERE", ip: "NEW_IP", content: "NEW_CONTENT" } : { token: "把 API 令牌填在这里", ip: "新的 IP", content: "新的内容" };
 function ddnsScript(origin, zoneId, r, trace) {
   const hold = DDNS_HOLD(), ip = r.type === "A" || r.type === "AAAA";
@@ -2393,7 +2415,8 @@ const ZONE = {
     const [recs, ds, qa] = await Promise.all([api("GET", `/zones/${z.id}/dns_records?per_page=5000`), api("GET", `/zones/${z.id}/dnssec`),
       api("GET", `/zones/${z.id}/dns_analytics`).catch(e => ({ error: e.message }))]);
     const ro = me.role === "viewer" ? " disabled" : "", axfr = Array.isArray(z.settings.dns_transfer_to) ? z.settings.dns_transfer_to : [];
-    const ids = localStorage.getItem("fucf_rec_ids") === "1";
+    // (read each time the table is drawn: the button draws the table again without loading the page)
+    const ids = () => localStorage.getItem("fucf_rec_ids") === "1";
     C.records = recs; C.dnsZone = z;
     const base = sys.cname_base;
     const how = z.type === "full"
@@ -2411,10 +2434,10 @@ const ZONE = {
     return { sub: "“已代理”的 A / AAAA / CNAME 记录对外解析到边缘节点，访问经过 CDN 与 WAF；“仅 DNS”按原值解析。", acts: (me.role === "admin" ? btn("recNodeEdit", "添加内部回源", {}) : "") + btn("recEdit", "添加记录", {}, "pri"), body:
       `<div class="note">${how}<span class="hint">区域 ID ${idv(z.id, "区域 ID")}</span></div>` + card(`记录 <span class="cnt">${recs.length}</span>`,
         recs.length ? `<input type="search" placeholder="搜索记录" data-filter="records" value="${esc(F.records || "")}" aria-label="搜索记录">` +
-          btn("recIds", ids ? "隐藏 ID" : "显示 ID", {}, "sm idtog", `aria-pressed="${ids}" title="在每条记录的名称下显示它的 ID"`) : "", table([
+          btn("recIds", ids() ? "隐藏 ID" : "显示 ID", {}, "sm idtog", `aria-pressed="${ids()}" title="在每条记录的名称下显示它的 ID"`) : "", table([
         { label: "类型", fmt: r => `<span class="tag blue">${esc(r.type)}</span>` },
-        { label: "名称", fmt: r => `<b>${esc(r.name)}</b>` + (z.type !== "full" && r.proxied && base ? `<span class="sub">CNAME → <span class="mono">${esc((r.name === z.name ? "@" : r.name.slice(0, -z.name.length - 1)) + "." + base)}</span></span>` : "") + (ids ? recIdLine(r) : "") },
-        { label: "内容 / 源站", fmt: r => (r.type === "NODE" ? `节点 <span class="mono">${esc(r.content)}</span> 上的 <span class="mono">${esc((r.origin && r.origin.address) || "127.0.0.1")}</span>` : `<span class="mono">${esc(r.content)}</span>`) + (r.proxied && r.origin ? `<span class="sub">回源${[["sni", "SNI"], ["host_header", "Host"], ["port", "端口"], ["scheme", "协议"]].filter(([k]) => r.origin[k]).map(([k, t]) => ` ${t} <span class="mono">${esc(r.origin[k])}</span>`).join(" ·")}${r.origin.tunnel ? ` 隧道${r.origin.tunnel_mode === "only" ? "（只经隧道）" : "（回退）"}` : ""}</span>` : "") },
+        { label: "名称", fmt: r => `<b>${esc(r.name)}</b>` + (z.type !== "full" && r.proxied && base ? `<span class="sub">CNAME → <span class="mono">${esc((r.name === z.name ? "@" : r.name.slice(0, -z.name.length - 1)) + "." + base)}</span></span>` : "") + (ids() ? recIdLine(r) : "") },
+        { label: "内容 / 源站", fmt: r => (r.type === "NODE" ? `节点 <span class="mono">${esc(r.content)}</span> 上的 <span class="mono">${esc((r.origin && r.origin.address) || "127.0.0.1")}</span>` : recValue(r)) + (r.proxied && r.origin ? `<span class="sub">回源${[["sni", "SNI"], ["host_header", "Host"], ["port", "端口"], ["scheme", "协议"]].filter(([k]) => r.origin[k]).map(([k, t]) => ` ${t} <span class="mono">${esc(r.origin[k])}</span>`).join(" ·")}${r.origin.tunnel ? ` 隧道${r.origin.tunnel_mode === "only" ? "（只经隧道）" : "（回退）"}` : ""}</span>` : "") },
         { label: "代理状态", fmt: r => (r.proxied ? '<span class="st px">已代理</span>' : '<span class="st">仅 DNS</span>') },
         { label: "TTL", fmt: r => (r.ttl === 1 ? "自动" : esc(r.ttl)), cls: "num" }, { k: "comment", label: "备注" },
       ], recs, r => btn("recApi", "ID", { id: r.id }, "lk", 'title="这条记录的 ID 和用 API 更新它的方法"') + rowActs("recEdit", "recDel", { id: r.id }), "<b>还没有记录</b>添加 A、AAAA 或 CNAME 记录，并选择是否经 CDN 代理。", "records")) +
@@ -3993,7 +4016,26 @@ const A = {
     if (!d.id) recTypeSwitch(close);
   },
   recDel: d => del(`/zones/${S.zone}/dns_records/${d.id}`, "这条记录"),
-  recIds: () => { localStorage.setItem("fucf_rec_ids", localStorage.getItem("fucf_rec_ids") === "1" ? "0" : "1"); render(); },
+  // nothing to load: the table is drawn again from the records the page already has
+  recIds: () => {
+    const on = localStorage.getItem("fucf_rec_ids") !== "1", b = document.querySelector('button[data-act="recIds"]');
+    localStorage.setItem("fucf_rec_ids", on ? "1" : "0");
+    if (b) { b.textContent = on ? "隐藏 ID" : "显示 ID"; b.setAttribute("aria-pressed", String(on)); }
+    redrawTable("records");
+    applyFilters();
+  },
+  // the rest of a long record's content, and back to its first two lines
+  recMore: d => {
+    const open = !REC_OPEN.has(d.id);
+    if (open) REC_OPEN.add(d.id); else REC_OPEN.delete(d.id);
+    for (const b of document.querySelectorAll('button[data-act="recMore"]')) {
+      if (b.dataset.id !== d.id) continue;
+      const v = b.previousElementSibling;
+      if (v && v.classList.contains("clamp")) v.classList.toggle("open", open);
+      b.textContent = open ? "收起" : "展开";
+      b.setAttribute("aria-expanded", String(open));
+    }
+  },
   recApi: async d => {
     const r = byId("records", d.id), z = C.dnsZone || {}, origin = location.origin;
     if (!r.id || !z.id) return;
@@ -4175,7 +4217,7 @@ const A = {
       const ev = r.evaluation, act = { block: "拦截", log: "记录", pass: "放行" }[r.action] || r.action;
       const part = { path: "路径", query: "查询参数", header: "请求头", form: "表单字段", json: "JSON", text: "正文" };
       const rule = id => (WAF_RULES.find(x => x[0] === id) || [id, id])[1];
-      const rows = ev.fields.map(f => `<tr><td>${esc(part[f.part] || f.part)}${f.name ? ` <span class="mono">${esc(f.name)}</span>` : ""}</td><td>${f.rules.map(([id, p], i) => `${esc(rule(id))} ${p}${f.why && f.why[i] ? `<br><span class="hint">${esc(wafWhy(f.why[i]))}</span>` : ""}`).join("<br>") || "—"}${f.excepted && f.excepted.length ? `<br><span class="hint">例外跳过：${esc(f.excepted.map(rule).join("、"))}</span>` : ""}</td><td>${f.weight}%${f.context && f.context.length ? `<br><span class="hint">${esc(f.context.map(wafWhy).join("；"))}</span>` : ""}</td><td>${f.score}</td></tr>`).join("");
+      const rows = ev.fields.map(f => `<tr><td class="${lv(f.name || "")}">${esc(part[f.part] || f.part)}${f.name ? ` <span class="mono">${esc(f.name)}</span>` : ""}</td><td>${f.rules.map(([id, p], i) => `${esc(rule(id))} ${p}${f.why && f.why[i] ? `<br><span class="hint">${esc(wafWhy(f.why[i]))}</span>` : ""}`).join("<br>") || "—"}${f.excepted && f.excepted.length ? `<br><span class="hint">例外跳过：${esc(f.excepted.map(rule).join("、"))}</span>` : ""}</td><td>${f.weight}%${f.context && f.context.length ? `<br><span class="hint">${esc(f.context.map(wafWhy).join("；"))}</span>` : ""}</td><td>${f.score}</td></tr>`).join("");
       const notes = [ev.conversation ? "正文是 AI 接口的对话，对话内容按五分之一计" : "", ev.relaxed ? "带像样的 API 凭证，正文再放宽" : "", ...(ev.signals || []).map(wafWhy)].filter(Boolean);
       setTimeout(() => showBox(`结果：${act}`, `<p>分数 <b>${ev.score}</b>${ev.bonus ? `（含整体加分 ${ev.bonus}）` : ""}，${esc({ high: "高", medium: "中", low: "低" }[ev.sensitivity] || ev.sensitivity)}灵敏度的线是 ${ev.threshold} 分。${r.rule_id ? `命中 ${esc(rule(r.rule_id))}（${esc(r.rule_id)}）${r.counts_for_auto_firewall ? "，会计入自动防火墙" : "，不计入自动防火墙"}。` : ""}</p>` +
         (notes.length ? `<ul class="hint">${notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : "") +
@@ -5252,7 +5294,7 @@ function tunAttemptsHtml(t) {
   const rows = (t.attempts || []).flatMap(n => [n.last, n.last_failure && n.last_failure.at !== (n.last && n.last.at) ? n.last_failure : null]).filter(Boolean)
     .sort((a, b) => (b.at > a.at ? 1 : -1));
   if (!rows.length) return `<p>${esc(TUN_NO_ATTEMPT)}</p>`;
-  const tr = rows.map(a => `<tr><td>${when(a.at)}</td><td class="mono">${esc(a.node)}</td><td class="mono">${esc(a.client_ip)}</td><td>${esc(a.client_version || "—")}</td><td>${a.ok ? '<span class="st ok">已连接</span>' : esc(a.detail)}</td></tr>`).join("");
+  const tr = rows.map(a => `<tr><td>${when(a.at)}</td><td class="mono">${esc(a.node)}</td><td class="mono">${esc(a.client_ip)}</td><td>${esc(a.client_version || "—")}</td><td class="${a.ok ? "" : lv(a.detail || "")}">${a.ok ? '<span class="st ok">已连接</span>' : esc(a.detail)}</td></tr>`).join("");
   return `<p>每个节点最近一次连接尝试和最近一次失败（保留 24 小时）。连不上任何节点时这里不会有记录，要看客户端日志里每次失败的 stage=。</p>
     <div class="tw"><table><thead><tr><th>时间</th><th>节点</th><th>客户端地址</th><th>版本</th><th>结果</th></tr></thead><tbody>${tr}</tbody></table></div>
     ${t.connections.length ? "" : `<p class="hint">节点报告过“已连接”而这里仍显示离线：那个节点的在线通告到不了面板所在的节点，看它日志里的 tunnel presence 警告。</p>`}`;
@@ -8278,6 +8320,8 @@ const I18N_EN = {
   "区域 ID {}": "Zone ID {}",
   "隐藏 ID": "Hide IDs",
   "显示 ID": "Show IDs",
+  "展开": "Show all",
+  "收起": "Show less",
   "在每条记录的名称下显示它的 ID": "Show each record's ID under its name",
   "这条记录的 ID 和用 API 更新它的方法": "This record's ID, and how to update it through the API",
   "接口地址": "API address",

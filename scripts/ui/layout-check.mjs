@@ -1,7 +1,9 @@
 // Every page of the panel, on a desktop and a phone: text that touches a card's edge, a block that sticks out of
 // its card, a page wider than the screen. Writes a full-page screenshot of each page and layout-report.json.
 //   node scripts/ui/layout-check.mjs <panel-url> <session-token> <zone-id> <out-dir> [--strict]
-// With --strict it exits 1 when it found anything.
+// With --strict it exits 1 when it found anything; without it, only for what must not be (a table wider than its
+// card on a desktop, a form in a table row with nothing of the row above it, a long value not cut or not shown in
+// full). It also prints the sizes of the DNS records table ("measure …"), for a reader without the screenshots.
 import { chromium } from "playwright";
 import { mkdirSync, writeFileSync } from "node:fs";
 
@@ -24,6 +26,8 @@ const opens = [
   ["dns-record-add-form", `#/zone/${zone}/dns`, '.ph button[data-act="recEdit"]'],
   ["dns-record-delete-ask", `#/zone/${zone}/dns`, 'button[data-act="recDel"]'],
   ["dns-record-id-box", `#/zone/${zone}/dns`, 'button[data-act="recApi"]'],
+  ["dns-record-long-value", `#/zone/${zone}/dns`, 'button[data-act="recMore"]'],
+  ["dns-record-long-edit-form", `#/zone/${zone}/dns`, 'tr:has(.clamp) button[data-act="recEdit"]'],
   ["proxy-rule-form", "#/proxy", 'button[data-act="proxyEdit"]'],
   ["proxy-import-form", "#/proxy", 'button[data-act="proxyImport"]'],
 ];
@@ -82,7 +86,48 @@ function inspect() {
       found.push({ what: "table column squeezed to a character per line", where: where(cell), text: text.slice(0, 40) });
     }
   }
+  // a table wider than the card it is in, on a desktop: one value with no place to break (a DKIM key) once made the
+  // whole DNS table some 3000px wide, with the row's buttons out of sight (a phone's tables do scroll sideways)
+  if (vw >= 1000) for (const tw of document.querySelectorAll(".tw")) {
+    if (tw.clientWidth && tw.scrollWidth > tw.clientWidth + 1) found.push({ what: "table wider than its card", must: true, where: where(tw), px: tw.scrollWidth - tw.clientWidth });
+  }
+  // a form opened in a table row sits right under the row it edits, and that row shows something of itself above it
+  for (const row of document.querySelectorAll("tr.ie-tr")) {
+    const on = row.previousElementSibling, box = row.querySelector(".ie"), tw = row.closest(".tw");
+    if (!on || !box || !tw) continue;
+    const a = on.getBoundingClientRect(), b = box.getBoundingClientRect(), t = tw.getBoundingClientRect();
+    if (Math.abs(b.top - a.bottom) > 2) found.push({ what: "form not right under the row it edits", must: true, px: Math.round(b.top - a.bottom) });
+    if (b.left < t.left - 1 || b.right > t.right + 1) found.push({ what: "form in a table row not within the table's view", must: true, left: Math.round(b.left - t.left), right: Math.round(t.right - b.right) });
+    const r = document.createRange(); r.selectNodeContents(on);
+    const shown = [...r.getClientRects()].some(x => x.width && x.height && x.right > t.left + 1 && x.left < t.right - 1);
+    if (!shown) found.push({ what: "the row above its form shows nothing", must: true });
+  }
+  // a long value cut to two lines: cut indeed, two lines at most; shown in full once its button was pressed
+  for (const el of document.querySelectorAll(".clamp")) {
+    if (!el.getClientRects().length) continue;
+    const lh = parseFloat(getComputedStyle(el).lineHeight) || 20, open = el.classList.contains("open");
+    if (open ? el.scrollHeight > el.clientHeight + 1 : el.scrollHeight <= el.clientHeight + 1 || el.clientHeight > 2.6 * lh) {
+      found.push({ what: open ? "long value still cut after its button" : "long value not cut to two lines", must: true, height: el.clientHeight, full: el.scrollHeight, line: lh });
+    }
+  }
   return found;
+}
+// runs in the page: the sizes of the DNS records table (printed, not judged)
+function measure() {
+  const tb = document.getElementById("records"), tw = tb && tb.closest(".tw");
+  if (!tw) return null;
+  const px = n => Math.round(n);
+  const rows = [...tb.tBodies[0].rows].filter(r => !r.classList.contains("ie-tr"));
+  const long = rows.find(r => r.querySelector(".clamp")), plain = rows.find(r => !r.querySelector(".clamp"));
+  const out = { view: tw.clientWidth, table: tw.scrollWidth, scrolled: px(tw.scrollLeft), columns: [...tb.tHead.rows[0].cells].map(c => px(c.getBoundingClientRect().width)), row: plain ? px(plain.getBoundingClientRect().height) : null };
+  if (long) {
+    const v = long.querySelector(".clamp"), b = long.querySelector(".more");
+    out.long = { row: px(long.getBoundingClientRect().height), cell: px(v.closest("td").getBoundingClientRect().width), value: [px(v.getBoundingClientRect().width), v.clientHeight, v.scrollHeight],
+      open: v.classList.contains("open"), button: b ? [b.textContent, px(b.getBoundingClientRect().height)] : null, acts: px(tw.getBoundingClientRect().right - long.cells[long.cells.length - 1].getBoundingClientRect().right) };
+  }
+  const form = tb.querySelector(".ie");
+  if (form) { const on = form.closest("tr").previousElementSibling; out.form = { under: px(form.getBoundingClientRect().top - on.getBoundingClientRect().bottom), width: px(form.getBoundingClientRect().width), rowText: on.cells[1] ? on.cells[1].textContent.slice(0, 30) : "" }; }
+  return out;
 }
 
 const report = {};
@@ -101,6 +146,7 @@ for (const [vp, size] of [["desktop", { width: 1440, height: 900 }], ["mobile", 
     try {
       await load(hash);
       report[`${vp}/${name}`] = await page.evaluate(inspect);
+      if (name === "zone-dns") console.log(`measure ${vp}/${name}`, JSON.stringify(await page.evaluate(measure)));
       await page.screenshot({ path: `${out}/layout-${vp}-${name}.png`, fullPage: true });
     } catch (e) { report[`${vp}/${name}`] = [{ what: "could not check", error: e.message }]; }
   }
@@ -111,6 +157,7 @@ for (const [vp, size] of [["desktop", { width: 1440, height: 900 }], ["mobile", 
       if (!(await b.count())) { report[`${vp}/${name}`] = [{ what: "no such button", button }]; continue; }
       await b.click(); await page.waitForTimeout(500);
       report[`${vp}/${name}`] = await page.evaluate(inspect);
+      if (name.startsWith("dns-record-")) console.log(`measure ${vp}/${name}`, JSON.stringify(await page.evaluate(measure)));
       await page.screenshot({ path: `${out}/layout-${vp}-${name}.png` });
     } catch (e) { report[`${vp}/${name}`] = [{ what: "could not check", error: e.message }]; }
   }
@@ -121,4 +168,4 @@ writeFileSync(`${out}/layout-report.json`, JSON.stringify(report, null, 2));
 const bad = Object.entries(report).filter(([, f]) => f.length);
 for (const [k, f] of bad) for (const x of f) console.log(k, JSON.stringify(x));
 console.log(`${Object.keys(report).length} pages checked, ${bad.length} with problems`);
-if (strict && bad.length) process.exit(1);
+if ((strict && bad.length) || bad.some(([, f]) => f.some(x => x.must))) process.exit(1);
