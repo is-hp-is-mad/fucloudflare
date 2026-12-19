@@ -1881,6 +1881,11 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
   它只对签发时的主机名和应用有效：同一主机上另一个应用要另外登录（之后两个应用共用一个 Cookie），别的主机名完全不认。
 - 登录流程里的中间值（发往登录主机的请求、state、回到应用主机的一次性授权）都用 Access 密钥签过，改一个字就作废；授权 60 秒内有效、
   只能用于签发时的主机名和应用、每个节点上只能用一次；登录后只会跳回同一主机名下的路径。
+- 同一步被请求两次（页面出得慢时刷新，或浏览器在新连接上把请求重发一遍）不会停在报错页，校验也不放松：
+  回调落在同一个节点上时，授权码只向身份提供方换一次，换的过程不随第一个请求断开而中止，后来的请求等它换完、或在一分钟内直接用它换到的结果，
+  但仍然要带发起登录的那个浏览器自己的 state 和流程 Cookie；回调落在不知道这次兑换的节点上（另一个节点、节点重启过）时，
+  身份提供方会说授权码已失效，访客被送回原来要去的页面重新登录一次（身份提供方那边还登录着就是瞬间的事），一分钟内只自动重来一次，
+  再失败才显示报错页；用过的授权再被请求只会跳回它对应的页面，不再发会话。
 - `/cdn-cgi/access/get-identity` 返回当前主机上的登录者（`sub`、`email`、`name`、`groups`、`apps`），没登录 401。
   `/cdn-cgi/access/logout` 清掉本主机的 Cookie，如果身份提供方有 `end_session_endpoint` 还给一个同时退出的链接。
 
@@ -2274,13 +2279,14 @@ curl -s -X PATCH $BASE/zones/$ZONE/settings/non_secret_request_headers -H "Autho
 
 - **OAuth 2.0 / OIDC 认证服务（`workers/auth/`）**：随仓提供的自托管认证程序，基于 KV、D1 与 WebCrypto 实现完整的 OIDC Discovery / JWKS / Authorization Code + PKCE 流程，支持 Passkeys（WebAuthn）、Linux.do Connect / GitHub / Google 等第三方登录，以及与管理面板集成的 SSO（`/client/v4/oauth/config`、`/client/v4/auth/oauth/login`）。它既能当普通 Worker 部署，也内置在二进制里（下一条）。
 - **内置认证服务**：`workers/auth/worker.js` 编进二进制，作为系统脚本 `builtin:auth` 跑在机群自己的 Workers 运行时上，代码随二进制更新，行为和 JS 测试与单独部署时相同。设置是账户级的一个对象（随配置同步）：开关、主机、变量、密钥（只写不读，接口只列名字）和它专用的 KV 命名空间与 D1 数据库（都叫 `fucf-auth (built-in)`，开启时自动创建，在 Workers & 存储里能看到，服务存在时删不掉）。主机必须在本机群托管的域名里，绑定方式与 Worker 自定义域相同（代理的 `AAAA 100::` 记录、没有证书覆盖时自动申请、同样的“替换已有记录”选项和拒绝条件）；主机的全部路径都交给它，先于路由，`/cdn-cgi/` 仍归边缘。脚本拿到的 `env`：`ISSUER`（默认 `https://主机`）、`PANEL_ORIGIN`（首次保存设置的节点的面板地址）、变量、密钥，以及绑定 `AUTH_KV`、`AUTH_DB`。只有管理员（面板登录、节点令牌或管理员的 Global API Key）能看和改，API 令牌一律不行。面板入口：账户导航里的“认证服务”。接口见 `docs/api.md` 的 “The built-in auth service”。
+- **认证服务登录一次写几回存储**：KV 和 D1 的每次写入都要送到主节点并等第二份副本，离主节点远的节点上每回是几百毫秒，登录的人都得等。已经登录、应用受信任（或以前同意过）时，`/authorize` 直接发码，不再把请求存一份又删掉（只写授权码一回）；`/token` 先只读地校验，再用一次 D1 批量写同时记下“授权码已用”和刷新令牌（要么都写要么都不写），加上刷新令牌本身一回 KV。一次登录从八回写入减到三回。授权码的 KV 条目不再主动删除，留到过期（5 分钟），所以用过的码再来换会得到“code already used”而不是“invalid or expired code”；一次性仍由 `spent_tokens` 的唯一键保证，校验没通过的尝试同样把码作废。新隔离环境启动时只在有账户缺邮箱记录时才写 `user_emails`。
 - **从 Worker 迁移到内置服务**：`POST /client/v4/auth_service/migrate`。来源 Worker 要有 `AUTH_KV` 和 `AUTH_DB` 两个绑定（缺哪个就报哪个）。默认只预演（`dry_run`），列出要复制的 KV 键数、每张表的行数、变量和密钥的名字、主机怎么改，什么都不动。正式执行：复制 KV 里没过期的键（值、过期时间、元数据）和整个 D1 数据库（表、索引、触发器、视图、所有行，一次事务，像普通写入一样同步到对端），再在同一次配置变更里写入变量（名字含 `SECRET`、`PASSWORD`、`TOKEN`、`PRIVATE` 或以 `_KEY` 结尾的变成密钥）并把主机改指内置服务（原来是自定义域的原地改指，记录不断；原来走路由的删掉路由、建自定义域，挡路的记录要 `override_existing_dns_record`）。内置存储里已有数据时要 `overwrite` 才执行。旧 Worker、它的 KV 和 D1 都不动；`POST /client/v4/auth_service/rollback` 在一次变更里关掉内置服务、把主机交还给旧 Worker（默认是迁移来源）。复制和切换之间发生的登录、刷新令牌会丢（写进了旧存储），请挑空闲时迁移。
   - 迁移步骤：1）预演 `{"from_script": "auth"}`，核对键数、行数和主机；2）执行 `{"from_script": "auth", "dry_run": false}`；3）检查 `https://主机/.well-known/openid-configuration` 的 issuer、登录一次、试一次面板单点登录；4）有问题就 `rollback`，旧 Worker 原样接手（迁移后在内置服务里产生的新数据不会回到旧存储）。
   - 混合版本：开启前所有节点都要升级到带内置服务的版本。旧节点不认识 `builtin:auth`，它的主机在旧节点上会回 500（自定义域找不到 Worker），也会丢掉它不认识的 `auth_services` 设置。
   - 性能：运行时每个请求都新建 JS 上下文、重新解析编译整个脚本（约 123 KB），没有缓存编译结果。调试构建下实测解析约 160 ms、`/healthz` 约 230 ms、`/.well-known/jwks.json` 约 300 ms 一个请求（发布构建会快很多，但没有实测）。登录这类低频请求可以接受，不适合当高频接口用。
 - 给别的模块用的 `auth_service::ensure_client`：确保内置服务的 `oauth_clients` 表里有某个机密客户端（`client_secret_hash` 与 worker.js 一样是密钥的 SHA-256 十六进制），新建时返回唯一一次可见的密钥，已存在时只补上缺的回调地址。
 - **面板单点登录的交接**：回调换到令牌后不再把会话令牌放进地址栏（会进浏览器历史、可能随 Referer 泄露），而是写一个只有发起登录的浏览器才有的一次性交接码 Cookie（`fucf_handoff`，HttpOnly、只发往 `/client/v4/auth/oauth/handoff`、60 秒有效），面板拿它 `POST /auth/oauth/handoff` 换会话。登录失败时地址栏是 `/#/?oauth_error=<代码>`，面板把代码翻成中文说明（授权码已失效、回调地址不匹配、PKCE 校验失败、连不上认证服务等），详情写进节点日志；代码表见 `docs/api.md`。
-- **自托管认证 Worker 在本机群上时**：授权码存在浏览器所到节点的 Workers KV 里，面板节点换令牌时可能被解析到另一个节点，那里要等同步（约 3 秒一轮）才看得到这个码。回调遇到我们自己的认证 Worker 回答"invalid or expired code"时会在约 8 秒内重试几次；码没找到就没被用掉，重试不放松一次性校验。
+- **自托管认证 Worker 在本机群上时**：授权码存在浏览器所到节点的 Workers KV 里，面板节点换令牌时可能被解析到另一个节点，那里要等同步（约 3 秒一轮）才看得到这个码。回调遇到我们自己的认证 Worker 回答"invalid or expired code"时会在约 8 秒内重试几次（Access 的回调只等约 2 秒，之后让访客重新登录一次）；码没找到就没被用掉，重试不放松一次性校验。用过的码认证 Worker 回答"code already used"，不重试。
 - **Cloudflare Kumo 风格界面**：管理面板采用 Cloudflare Kumo 视觉风格，支持亮色 / 暗色主题切换。
 
 ## 测试

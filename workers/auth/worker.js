@@ -570,6 +570,16 @@ async function ensureUserEmails(db, hadTable) {
       )`).run();
       await db.prepare("CREATE INDEX IF NOT EXISTS user_emails_email ON user_emails (email)").run();
     }
+    if (hadTable) {
+      // Asked before it is written: this runs once in every fresh isolate,
+      // and a write, even one that changes nothing, goes to the database's
+      // primary and waits for its answer. A read is answered here.
+      const missing = await db.prepare(`SELECT 1 AS missing FROM users u
+        WHERE u.email IS NOT NULL AND trim(u.email) != ''
+          AND NOT EXISTS (SELECT 1 FROM user_emails e WHERE e.user_id = u.id AND e.email = lower(trim(u.email)))
+        LIMIT 1`).first();
+      if (!missing) return;
+    }
     await db.prepare(`INSERT OR IGNORE INTO user_emails (user_id, email, verified, source, created_at)
       SELECT id, lower(trim(email)), 0, 'register', created_at FROM users
       WHERE email IS NOT NULL AND trim(email) != ''`).run();
@@ -2907,6 +2917,12 @@ async function handleAuthorize(request, env, url) {
   const sp = url.searchParams;
   let pendingId = sp.get("pending");
   let params;
+  // A request is kept under its id only for a step that comes back for it
+  // (the login page, the second step, the consent page). One that is
+  // answered at once, as for somebody signed in to an app they agreed to
+  // before, is never kept: nothing could ask for it again, and each write
+  // saved is a trip to the storage's primary the visitor does not wait for.
+  let kept = !!pendingId;
 
   if (pendingId) {
     params = await env.AUTH_KV.get("pending_auth:" + pendingId, { type: "json" });
@@ -2958,8 +2974,19 @@ async function handleAuthorize(request, env, url) {
       prompt,
     };
     pendingId = randomToken(18);
-    await env.AUTH_KV.put("pending_auth:" + pendingId, JSON.stringify(params), { expirationTtl: STATE_TTL });
   }
+  const keep = async () => {
+    if (kept) return;
+    await env.AUTH_KV.put("pending_auth:" + pendingId, JSON.stringify(params), { expirationTtl: STATE_TTL });
+    kept = true;
+  };
+  // A kept request is good for one answer; false when it gave one already.
+  const spend = async () => {
+    if (!kept) return true;
+    if (!(await consumeSingleUseToken(env, "pending_auth:" + pendingId, STATE_TTL))) return false;
+    await env.AUTH_KV.delete("pending_auth:" + pendingId);
+    return true;
+  };
 
   const session = await getSession(request, env);
   const client = await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(params.client_id).first();
@@ -2972,6 +2999,7 @@ async function handleAuthorize(request, env, url) {
   };
   if (!session || params.prompt === "login") {
     if (params.prompt === "none") return errorBack("login_required");
+    await keep();
     const providers = await listConfiguredOAuthProviders(env);
     return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed }));
   }
@@ -2982,6 +3010,7 @@ async function handleAuthorize(request, env, url) {
     if (params.prompt === "none") {
       return errorBack({ login: "login_required", denied: "access_denied", mfa: "interaction_required" }[blocked.kind]);
     }
+    await keep();
     if (blocked.kind === "login") {
       const providers = await listConfiguredOAuthProviders(env);
       return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed, errorMsg: "login_method_not_allowed" }));
@@ -2998,24 +3027,23 @@ async function handleAuthorize(request, env, url) {
   const hasAllConsented = existingConsent && requestedScopes.every((s) => consentedScopes.includes(s));
 
   if (((client && client.trusted === 1) || hasAllConsented) && params.prompt !== "consent") {
-    if (!(await consumeSingleUseToken(env, "pending_auth:" + pendingId, STATE_TTL))) {
+    if (!(await spend())) {
       return jsonResponse({ error: "invalid_request", error_description: "pending_id already used" }, 400);
     }
-    await env.AUTH_KV.delete("pending_auth:" + pendingId);
     return issueAuthCodeAndRedirect(env, params, session.user.id, session.sess.amr);
   }
 
   if (params.prompt === "none") {
-    if (!(await consumeSingleUseToken(env, "pending_auth:" + pendingId, STATE_TTL))) {
+    if (!(await spend())) {
       return jsonResponse({ error: "invalid_request", error_description: "pending_id already used" }, 400);
     }
-    await env.AUTH_KV.delete("pending_auth:" + pendingId);
     const errUrl = new URL(params.redirect_uri);
     errUrl.searchParams.set("error", "consent_required");
     if (params.state) errUrl.searchParams.set("state", params.state);
     return Response.redirect(errUrl.toString(), 302);
   }
 
+  await keep();
   return htmlResponse(renderConsentPage({
     client: client || { name: params.client_id },
     user: session.user,
@@ -3062,7 +3090,12 @@ async function handleAuthorizeConsent(request, env) {
   return issueAuthCodeAndRedirect(env, pending, session.user.id, session.sess.amr);
 }
 
-async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime, amr) {
+// The tokens of a sign-in or a refresh. `spend`: the single-use thing they
+// are given for (`{ jti, ttl }`, an authorization code), noted as spent in
+// the same database write as the refresh token: both or neither, and one
+// trip to the database's primary instead of two. Null when it was spent
+// already: nothing is issued then.
+async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime, amr, spend = null) {
   const now = Math.floor(Date.now() / 1000);
   const jti = randomToken(16);
   const providers = (await getUserProviders(env, user.id)).map((p) => ({
@@ -3106,14 +3139,25 @@ async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime,
   const refreshToken = randomToken(32);
   const refreshHash = await sha256Hex(refreshToken);
   const refreshJti = randomToken(16);
+  const noted = env.AUTH_DB.prepare(
+    "INSERT INTO tokens (id, user_id, client_id, token_type, scope, revoked, expires_at, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)"
+  ).bind(refreshJti, user.id, clientId, "refresh", scope, now + REFRESH_TTL, now);
+  if (spend) {
+    try {
+      await env.AUTH_DB.batch([
+        env.AUTH_DB.prepare("INSERT INTO spent_tokens (jti, expires_at) VALUES (?, ?)").bind(spend.jti, now + spend.ttl),
+        noted,
+      ]);
+    } catch (_) {
+      return null;
+    }
+  }
   await env.AUTH_KV.put(
     "refresh:" + refreshHash,
     JSON.stringify({ jti: refreshJti, user_id: user.id, client_id: clientId, scope, expires_at: now + REFRESH_TTL }),
     { expirationTtl: REFRESH_TTL }
   );
-  await env.AUTH_DB.prepare(
-    "INSERT INTO tokens (id, user_id, client_id, token_type, scope, revoked, expires_at, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)"
-  ).bind(refreshJti, user.id, clientId, "refresh", scope, now + REFRESH_TTL, now).run();
+  if (!spend) await noted.run();
 
   return {
     access_token: accessToken,
@@ -3149,39 +3193,56 @@ async function handleToken(request, env, url) {
     if (!code) return jsonResponse({ error: "invalid_request", error_description: "missing code" }, 400);
     const codeData = await env.AUTH_KV.get("auth_code:" + code, { type: "json" });
     if (!codeData) return jsonResponse({ error: "invalid_grant", error_description: "invalid or expired code" }, 400);
-    if (!(await consumeSingleUseToken(env, "auth_code:" + code, CODE_TTL))) {
-      return jsonResponse({ error: "invalid_grant", error_description: "code already used" }, 400);
-    }
-    await env.AUTH_KV.delete("auth_code:" + code);
-
-    if (clientId && codeData.client_id !== clientId) {
-      return jsonResponse({ error: "invalid_grant", error_description: "client_id mismatch" }, 400);
-    }
+    // A code is good once, whatever comes of it: `spent_tokens` says so
+    // (one row per code, the database's primary takes one writer at a time),
+    // and the code's own entry stays until it expires, so that a second try
+    // is told "code already used" and not that the code was never there.
+    //
+    // What is wrong with the request is found by reading only. A good
+    // exchange then makes one write to the database, the code spent and the
+    // refresh token noted together: every write goes to the database's
+    // primary and waits for it, so each one saved is time the person
+    // signing in does not wait.
+    const used = () => jsonResponse({ error: "invalid_grant", error_description: "code already used" }, 400);
     const effectiveClientId = clientId || codeData.client_id;
-    const client = await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(effectiveClientId).first();
-    if (!client) return jsonResponse({ error: "invalid_client" }, 401);
-    if (client.client_secret_hash) {
-      if (!clientSecret || !(await sha256Hex(clientSecret).then((h) => timingSafeEqual(h, client.client_secret_hash)))) {
-        return jsonResponse({ error: "invalid_client" }, 401);
+    let user = null;
+    const refusal = await (async () => {
+      if (clientId && codeData.client_id !== clientId) {
+        return jsonResponse({ error: "invalid_grant", error_description: "client_id mismatch" }, 400);
       }
-    }
-    if (body.redirect_uri && body.redirect_uri !== codeData.redirect_uri) {
-      return jsonResponse({ error: "invalid_grant", error_description: "redirect_uri mismatch" }, 400);
-    }
-    if (codeData.code_challenge) {
-      const verifier = body.code_verifier || "";
-      if (!verifier) return jsonResponse({ error: "invalid_grant", error_description: "missing code_verifier" }, 400);
-      const computed = await sha256B64u(verifier);
-      if (!timingSafeEqual(computed, codeData.code_challenge)) {
-        return jsonResponse({ error: "invalid_grant", error_description: "PKCE verification failed" }, 400);
+      const client = await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(effectiveClientId).first();
+      if (!client) return jsonResponse({ error: "invalid_client" }, 401);
+      if (client.client_secret_hash) {
+        if (!clientSecret || !(await sha256Hex(clientSecret).then((h) => timingSafeEqual(h, client.client_secret_hash)))) {
+          return jsonResponse({ error: "invalid_client" }, 401);
+        }
       }
+      if (body.redirect_uri && body.redirect_uri !== codeData.redirect_uri) {
+        return jsonResponse({ error: "invalid_grant", error_description: "redirect_uri mismatch" }, 400);
+      }
+      if (codeData.code_challenge) {
+        const verifier = body.code_verifier || "";
+        if (!verifier) return jsonResponse({ error: "invalid_grant", error_description: "missing code_verifier" }, 400);
+        const computed = await sha256B64u(verifier);
+        if (!timingSafeEqual(computed, codeData.code_challenge)) {
+          return jsonResponse({ error: "invalid_grant", error_description: "PKCE verification failed" }, 400);
+        }
+      }
+      user = await env.AUTH_DB.prepare("SELECT id, email, username, name, picture, role FROM users WHERE id = ?")
+        .bind(codeData.user_id).first();
+      if (!user) return jsonResponse({ error: "invalid_grant", error_description: "user not found" }, 400);
+      return null;
+    })();
+    if (refusal) {
+      // tried with the wrong client, secret, address or verifier: spent all the same
+      return (await consumeSingleUseToken(env, "auth_code:" + code, CODE_TTL)) ? refusal : used();
     }
-    const user = await env.AUTH_DB.prepare("SELECT id, email, username, name, picture, role FROM users WHERE id = ?")
-      .bind(codeData.user_id).first();
-    if (!user) return jsonResponse({ error: "invalid_grant", error_description: "user not found" }, 400);
 
-    const tokens = await mintTokenSet(env, issuer, user, effectiveClientId, codeData.scope, codeData.nonce, codeData.auth_time, codeData.amr);
-    return jsonResponse(tokens);
+    const tokens = await mintTokenSet(env, issuer, user, effectiveClientId, codeData.scope, codeData.nonce, codeData.auth_time, codeData.amr, {
+      jti: "auth_code:" + code,
+      ttl: CODE_TTL,
+    });
+    return tokens ? jsonResponse(tokens) : used();
   }
 
   if (grantType === "refresh_token") {

@@ -13124,6 +13124,20 @@ pub(crate) mod tests {
         assert_eq!(code, 200, "{body}");
         let tokens: Value = serde_json::from_str(&body).unwrap();
         assert!(tokens["access_token"].is_string() && tokens["id_token"].is_string(), "{body}");
+        // a code is good once: asked for again it is said to be used (not unknown, which a
+        // caller of this fleet waits on), and so is one that was tried with the wrong secret;
+        // the code spent and the refresh token noted are one write, both or neither
+        let count = |sql: &str| d1.query(&db, sql, vec![], false, false, Some("n")).unwrap();
+        assert_eq!((count("SELECT COUNT(*) AS n FROM tokens"), count("SELECT COUNT(*) AS n FROM spent_tokens WHERE jti LIKE 'auth_code:%'")), (json!(1), json!(2)));
+        let c1 = json!({ "grant_type": "authorization_code", "code": "c1", "redirect_uri": callback, "client_id": "fucf-access", "client_secret": secret });
+        for again in [&right, &c1, &right] {
+            let (code, body) = worker_answer(&st, "POST", "auth.example.com", "/token", &json_ct, &again.to_string()).await.unwrap();
+            assert_eq!((code, serde_json::from_str::<Value>(&body).unwrap()["error_description"].clone()), (400, json!("code already used")), "{body}");
+        }
+        assert_eq!((count("SELECT COUNT(*) AS n FROM tokens"), count("SELECT COUNT(*) AS n FROM spent_tokens WHERE jti LIKE 'auth_code:%'")), (json!(1), json!(2)));
+        let unknown = json!({ "grant_type": "authorization_code", "code": "never-issued", "redirect_uri": callback, "client_id": "fucf-access", "client_secret": secret });
+        let (code, body) = worker_answer(&st, "POST", "auth.example.com", "/token", &json_ct, &unknown.to_string()).await.unwrap();
+        assert_eq!((code, serde_json::from_str::<Value>(&body).unwrap()["error_description"].clone()), (400, json!("invalid or expired code")), "{body}");
         // and as client_secret_basic
         code_for("c3");
         let basic = format!("Basic {}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("fucf-access:{secret}")));

@@ -23,6 +23,12 @@ struct Provider {
     codes: Codes,
     /// Userinfo answers by access token.
     userinfo: Arc<std::sync::Mutex<HashMap<String, Value>>>,
+    /// How often the token endpoint was asked.
+    asked: Arc<AtomicUsize>,
+    /// How long the token endpoint takes to answer, in milliseconds.
+    slow_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// What the token endpoint answers instead of looking at the code, when set.
+    refusal: Arc<std::sync::Mutex<Option<(u16, Value)>>>,
 }
 
 impl Provider {
@@ -70,6 +76,10 @@ async fn provider() -> Provider {
         "end_session_endpoint": format!("{issuer}/logout"),
     });
     let (c, u) = (codes.clone(), userinfo.clone());
+    let asked: Arc<AtomicUsize> = Default::default();
+    let slow_ms: Arc<std::sync::atomic::AtomicU64> = Default::default();
+    let refusal: Arc<std::sync::Mutex<Option<(u16, Value)>>> = Default::default();
+    let (a, slow, said) = (asked.clone(), slow_ms.clone(), refusal.clone());
     let app = axum::Router::new()
         .route("/.well-known/openid-configuration", axum::routing::get(move || async move { axum::Json(discovery) }))
         .route("/jwks", axum::routing::get(move || async move { axum::Json(jwks) }))
@@ -78,6 +88,11 @@ async fn provider() -> Provider {
             axum::routing::post(move |body: String| async move {
                 use axum::response::IntoResponse;
                 let refuse = || (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "invalid_grant", "error_description": "invalid or expired code" }))).into_response();
+                a.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(slow.load(Ordering::SeqCst))).await;
+                if let Some((status, answer)) = said.lock().unwrap().clone() {
+                    return (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(answer)).into_response();
+                }
                 let code = form_param(&body, "code").unwrap_or_default();
                 let Some((answer, challenge)) = c.lock().unwrap().remove(&code) else { return refuse() };
                 let verifier = form_param(&body, "code_verifier").unwrap_or_default();
@@ -103,7 +118,7 @@ async fn provider() -> Provider {
             }),
         );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Provider { issuer, key, codes, userinfo }
+    Provider { issuer, key, codes, userinfo, asked, slow_ms, refusal }
 }
 
 /// The test environment with Access set up: the provider, the settings,
@@ -210,8 +225,10 @@ async fn a_sign_in_runs_to_the_provider_and_back_and_the_origin_hears_who_signed
     }
     assert!(!set.to_ascii_lowercase().contains("domain="), "host-only: {set}");
     let session = cookie_set(&r, "fucf_access").unwrap();
-    // the same grant once more: used
-    assert_eq!(get(&env, "example.com", &back).await.status, 400, "a grant opens one session");
+    // the same grant once more (a reload): on to the page it was for, and no second session
+    let r = get(&env, "example.com", &back).await;
+    assert_eq!((r.status, r.header("location")), (302, Some("/admin/page?x=1")), "{}", r.body);
+    assert!(set_cookies(&r).is_empty(), "a grant opens one session: {}", r.head);
 
     // signed in: the origin gets who it is, never the visitor's own claims or our cookie
     let hits = env.hits.load(Ordering::SeqCst);
@@ -547,7 +564,13 @@ async fn id_tokens_must_come_from_the_issuer_for_us_with_our_nonce() {
     let (authorize, flow) = start(&env, "example.com", "/admin").await;
     let code = "code-wrong-challenge";
     p.issue(code, json!({ "access_token": "at" }), "not-the-challenge");
-    let r = send(&env, "GET", TEAM, &format!("/cdn-cgi/access/callback?code={code}&state={}", percent_encoding::utf8_percent_encode(&query_of(&authorize, "state"), percent_encoding::NON_ALPHANUMERIC)), &format!("Cookie: {flow}\r\n"), "").await;
+    let path = format!("/cdn-cgi/access/callback?code={code}&state={}", percent_encoding::utf8_percent_encode(&query_of(&authorize, "state"), percent_encoding::NON_ALPHANUMERIC));
+    // (the first such callback sends the visitor back to start over, signed in to nothing; this is one right after)
+    let r = send(&env, "GET", TEAM, &path, &format!("Cookie: {flow}\r\n"), "").await;
+    assert_eq!((r.status, r.header("location")), (302, Some("https://example.com/admin")), "{}", r.body);
+    assert!(set_cookies(&r).iter().all(|c| !c.starts_with("fucf_access=")), "{}", r.head);
+    p.issue(code, json!({ "access_token": "at" }), "not-the-challenge");
+    let r = send(&env, "GET", TEAM, &path, &format!("Cookie: {flow}; fucf_access_again=1\r\n"), "").await;
     assert_eq!(r.status, 502, "{}", r.body);
     // the page says what kind of refusal it was, and nothing of the code or the provider's words
     assert!(r.body.contains("授权码无效或已过期"), "{}", r.body);
@@ -633,4 +656,169 @@ async fn a_workers_fetch_reaches_what_access_guards_only_with_its_own_visitors_s
     let (edge, snap) = (env.edge.clone(), env.store.snapshot());
     let (status, _, _) = edge.subrequest(&snap, &visitor, "GET", "http://example.com/admin/x", vec![], Bytes::new()).await.unwrap();
     assert_eq!(status, 403);
+}
+
+/// The callback of a sign-in under way: its path, and what the provider
+/// will answer for its code (a good sign-in as `email`).
+fn callback_for(p: &Provider, authorize: &str, email: &str) -> String {
+    let code = format!("code-{}", uuid::Uuid::new_v4().simple());
+    let nonce = query_of(authorize, "nonce");
+    p.issue(&code, json!({ "access_token": format!("at-{email}"), "token_type": "Bearer", "id_token": p.id_token(&p.claims(&nonce, email)) }), &query_of(authorize, "code_challenge"));
+    let state = query_of(authorize, "state");
+    format!("/cdn-cgi/access/callback?code={code}&state={}", percent_encoding::utf8_percent_encode(&state, percent_encoding::NON_ALPHANUMERIC))
+}
+
+/// The session a grant's address gives (`None`: none).
+async fn session_of(env: &Env, grant_url: &str) -> Option<String> {
+    let (host, back) = split_url(grant_url);
+    assert_eq!(host, "example.com");
+    assert!(back.starts_with("/cdn-cgi/access/authorized?grant="), "{back}");
+    cookie_set(&get(env, "example.com", &back).await, "fucf_access")
+}
+
+#[tokio::test]
+async fn a_callback_asked_again_ends_signed_in_and_its_code_is_traded_once() {
+    let (env, p, _) = setup_access(admin_app()).await;
+    let env = &env;
+    let callback = async |path: &str, cookie: &str| send(env, "GET", TEAM, path, &format!("Cookie: {cookie}\r\n"), "").await;
+    let signed_in = async |r: &Reply| {
+        assert_eq!(r.status, 302, "{}", r.body);
+        let session = session_of(env, r.header("location").unwrap()).await.expect("a session");
+        let r = send(env, "GET", "example.com", "/echo-headers", &format!("Cookie: fucf_access={session}\r\n"), "").await;
+        assert!(r.body.contains("cf-access-authenticated-user-email: alice@example.com"), "{}", r.body);
+    };
+
+    // a reload after the answer was lost on its way: the same callback, the browser's cookie still there
+    let (authorize, flow) = start(env, "example.com", "/admin").await;
+    let path = callback_for(&p, &authorize, "alice@example.com");
+    let first = callback(&path, &flow).await;
+    let again = callback(&path, &flow).await;
+    assert_eq!(p.asked.load(Ordering::SeqCst), 1, "the provider is asked once for a code");
+    signed_in(&first).await;
+    signed_in(&again).await;
+
+    // nobody else gets that answer: not without the cookie of the browser that started the sign-in,
+    // not with the cookie of another sign-in, not with a state that was changed
+    let (other_authorize, other_flow) = start(env, "example.com", "/admin").await;
+    let my_name = flow.split_once('=').unwrap().0;
+    let state = query_of(&authorize, "state");
+    let code = query_of(&path, "code");
+    let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+    for (what, r) in [
+        ("no cookie", send(env, "GET", TEAM, &path, "", "").await),
+        ("another sign-in's cookie", callback(&path, &other_flow).await),
+        ("another sign-in's cookie under this one's name", callback(&path, &format!("{my_name}={}", other_flow.split_once('=').unwrap().1)).await),
+        ("another sign-in's state", callback(&format!("/cdn-cgi/access/callback?code={code}&state={}", enc(&query_of(&other_authorize, "state"))), &flow).await),
+        ("a state cut short", callback(&format!("/cdn-cgi/access/callback?code={code}&state={}", enc(&state[..state.len() - 2])), &flow).await),
+    ] {
+        assert_eq!(r.status, 400, "{what}: {}", r.head);
+        assert!(r.header("location").is_none(), "{what}");
+    }
+    // the code under another sign-in of the same browser is another code to the provider, which never issued it for that sign-in
+    let r = callback(&format!("/cdn-cgi/access/callback?code={code}&state={}", enc(&query_of(&other_authorize, "state"))), &other_flow).await;
+    assert!(r.header("location").is_none_or(|l| !l.contains("grant=")), "{}", r.head);
+    assert_eq!(p.asked.load(Ordering::SeqCst), 1 + 1 + CODE_RETRIES, "asked for that one, and found unknown");
+
+    // two at once (a reload while the first is still waiting for the provider): one trade, both signed in
+    p.slow_ms.store(300, Ordering::SeqCst);
+    let asked = p.asked.load(Ordering::SeqCst);
+    let (authorize, flow) = start(env, "example.com", "/admin").await;
+    let path = callback_for(&p, &authorize, "alice@example.com");
+    let (a, b) = tokio::join!(callback(&path, &flow), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        callback(&path, &flow).await
+    });
+    assert_eq!(p.asked.load(Ordering::SeqCst), asked + 1);
+    signed_in(&a).await;
+    signed_in(&b).await;
+
+    // a visitor who goes away while the provider is asked (the reload closes the first request):
+    // the trade is finished all the same, and the reload gets what it came to
+    let asked = p.asked.load(Ordering::SeqCst);
+    let (authorize, flow) = start(env, "example.com", "/admin").await;
+    let path = callback_for(&p, &authorize, "alice@example.com");
+    assert!(tokio::time::timeout(Duration::from_millis(100), callback(&path, &flow)).await.is_err(), "gone before the answer");
+    let r = callback(&path, &flow).await;
+    assert_eq!(p.asked.load(Ordering::SeqCst), asked + 1);
+    signed_in(&r).await;
+    p.slow_ms.store(0, Ordering::SeqCst);
+
+    // a sign-in the application does not admit stays one however often it is asked
+    let (authorize, flow) = start(env, "example.com", "/admin").await;
+    let path = callback_for(&p, &authorize, "mallory@example.com");
+    for _ in 0..2 {
+        let r = callback(&path, &flow).await;
+        assert_eq!(r.status, 403, "{}", r.head);
+        assert!(r.header("location").is_none());
+    }
+}
+
+/// How often a provider of this fleet is asked again for a code it does not know.
+const CODE_RETRIES: usize = 3;
+
+#[tokio::test]
+async fn a_callback_whose_code_the_provider_no_longer_takes_starts_over_once() {
+    let (env, p, _) = setup_access(admin_app()).await;
+    let env = &env;
+    let again_set = |r: &Reply| set_cookies(r).into_iter().find(|c| c.starts_with("fucf_access_again="));
+
+    // the code was traded where this node does not know of it (another node took the first
+    // callback): the provider says it is gone, and the visitor is sent to the page they wanted
+    let (authorize, flow) = start(env, "example.com", "/admin/page?x=1").await;
+    let path = callback_for(&p, &authorize, "alice@example.com");
+    p.codes.lock().unwrap().clear();
+    let r = send(env, "GET", TEAM, &path, &format!("Cookie: {flow}\r\n"), "").await;
+    assert_eq!((r.status, r.header("location")), (302, Some("https://example.com/admin/page?x=1")), "{}", r.body);
+    assert!(!r.head.contains("grant="), "nothing is granted: {}", r.head);
+    assert!(set_cookies(&r).iter().all(|c| !c.starts_with("fucf_access=")), "{}", r.head);
+    assert!(set_cookies(&r).iter().any(|c| c.starts_with("fucf_access_flow_") && c.contains("Max-Age=0")), "that sign-in is over: {}", r.head);
+    let mark = again_set(&r).expect("marked as started over");
+    for part in ["Path=/cdn-cgi/access/", "Secure", "HttpOnly", "SameSite=Lax", "Max-Age=60"] {
+        assert!(mark.split(';').any(|p| p.trim() == part), "{part} in {mark}");
+    }
+    let mark = mark.split(';').next().unwrap().to_string();
+    // there the visitor has no session, so the sign-in starts afresh, and this one goes through
+    let (authorize, flow) = start(env, "example.com", "/admin/page?x=1").await;
+    let path = callback_for(&p, &authorize, "alice@example.com");
+    let r = send(env, "GET", TEAM, &path, &format!("Cookie: {flow}; {mark}\r\n"), "").await;
+    assert_eq!(r.status, 302, "{}", r.body);
+    assert!(again_set(&r).is_some_and(|c| c.contains("Max-Age=0")), "the mark goes with the sign-in: {}", r.head);
+    assert!(session_of(env, r.header("location").unwrap()).await.is_some());
+
+    // a second code the provider does not take, right after the first: told, not sent round again
+    let (authorize, flow) = start(env, "example.com", "/admin").await;
+    let path = callback_for(&p, &authorize, "alice@example.com");
+    p.codes.lock().unwrap().clear();
+    let r = send(env, "GET", TEAM, &path, &format!("Cookie: {flow}; {mark}\r\n"), "").await;
+    assert_eq!(r.status, 502, "{}", r.head);
+    assert!(r.header("location").is_none());
+    assert!(r.body.contains("授权码无效或已过期") && !r.body.contains("invalid_grant") && !r.body.contains("code-"), "{}", r.body);
+    assert!(again_set(&r).is_some_and(|c| c.contains("Max-Age=0")), "{}", r.head);
+
+    // "used", as this fleet's own provider says of a code spent, and a bare invalid_grant, as others do
+    for answer in [json!({ "error": "invalid_grant", "error_description": "code already used" }), json!({ "error": "invalid_grant" })] {
+        *p.refusal.lock().unwrap() = Some((400, answer));
+        let asked = p.asked.load(Ordering::SeqCst);
+        let (authorize, flow) = start(env, "example.com", "/admin").await;
+        let r = send(env, "GET", TEAM, &callback_for(&p, &authorize, "alice@example.com"), &format!("Cookie: {flow}\r\n"), "").await;
+        assert_eq!((r.status, r.header("location")), (302, Some("https://example.com/admin")), "{}", r.body);
+        assert_eq!(p.asked.load(Ordering::SeqCst), asked + 1, "a code said to be spent is not asked for again");
+    }
+    // a refusal that is not about the code (this site's secret, the callback address) is told at once
+    for answer in [(401, json!({ "error": "invalid_client" })), (400, json!({ "error": "invalid_grant", "error_description": "redirect_uri mismatch" })), (500, json!({}))] {
+        *p.refusal.lock().unwrap() = Some(answer);
+        let (authorize, flow) = start(env, "example.com", "/admin").await;
+        let r = send(env, "GET", TEAM, &callback_for(&p, &authorize, "alice@example.com"), &format!("Cookie: {flow}\r\n"), "").await;
+        assert_eq!(r.status, 502, "{}", r.head);
+        assert!(r.header("location").is_none() && again_set(&r).is_none(), "{}", r.head);
+    }
+    // a failure is not kept: the same callback again asks the provider again (which has the code still)
+    *p.refusal.lock().unwrap() = Some((503, json!({})));
+    let (authorize, flow) = start(env, "example.com", "/admin").await;
+    let path = callback_for(&p, &authorize, "alice@example.com");
+    assert_eq!(send(env, "GET", TEAM, &path, &format!("Cookie: {flow}\r\n"), "").await.status, 502);
+    *p.refusal.lock().unwrap() = None;
+    let r = send(env, "GET", TEAM, &path, &format!("Cookie: {flow}\r\n"), "").await;
+    assert_eq!(r.status, 302, "{}", r.body);
+    assert!(session_of(env, r.header("location").unwrap()).await.is_some());
 }
