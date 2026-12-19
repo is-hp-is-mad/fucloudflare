@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>邮件提醒 Webhook</title>
+<link rel="stylesheet" href="/admin/app.css">
+</head>
+<body>
+<header class="top">
+  <h1>邮件提醒 Webhook</h1>
+  <div class="who" id="who"></div>
+</header>
+<main id="app">
+  <p class="banner" id="banner" hidden></p>
+
+  <section class="card" id="status-card">
+    <h2>状态</h2>
+    <ul class="status" id="status"><li>正在读取</li></ul>
+  </section>
+
+  <section class="card">
+    <h2>调用方式</h2>
+    <p class="hint">带上密钥向下面的地址发 POST 请求，就会给收件人发一封提醒邮件。密钥放在请求头 <code>Authorization: Bearer 密钥</code> 里，也可以用 <code>X-Webhook-Key: 密钥</code></p>
+    <div class="copyrow"><code class="block" id="endpoint"></code><button type="button" class="btn" id="copy-endpoint">复制地址</button></div>
+    <pre class="block" id="example"></pre>
+    <p class="hint">请求体可以是 JSON（<code>title</code> 和 <code>body</code>），也可以直接是一段文字。没有密钥或密钥不对一律拒绝</p>
+  </section>
+
+  <section class="card">
+    <h2>收件人与发件人</h2>
+    <form id="settings-form" autocomplete="off">
+      <label class="field"><span class="label">收件人（每行一个地址）</span>
+        <textarea id="set-recipients" rows="3" spellcheck="false"></textarea></label>
+      <div class="grid">
+        <label class="field"><span class="label">发件人名称</span><input type="text" id="set-sender" maxlength="60"></label>
+        <label class="field"><span class="label">标题前缀（可不填）</span><input type="text" id="set-prefix" maxlength="30"></label>
+        <label class="field"><span class="label">所有密钥合计每小时最多</span><input type="number" id="set-total" min="1" step="1"></label>
+      </div>
+      <p class="hint" id="from-line"></p>
+      <div class="actions"><button type="submit" class="btn primary">保存</button><span class="result" id="settings-result"></span></div>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>密钥</h2>
+    <div class="reveal" id="reveal" hidden>
+      <p><strong id="reveal-name"></strong> 的密钥，只显示这一次，请现在复制保存</p>
+      <div class="copyrow"><code class="block" id="reveal-key"></code><button type="button" class="btn" id="copy-key">复制密钥</button></div>
+      <div class="actions"><button type="button" class="btn" id="reveal-close">我已保存</button></div>
+    </div>
+    <div class="scroll"><table id="keys">
+      <thead><tr><th>名称</th><th>标识</th><th>本小时 / 上限</th><th>收件人</th><th>最近使用</th><th>状态</th><th class="right">操作</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p class="empty" id="keys-empty" hidden>还没有密钥</p>
+    <div id="key-editor"></div>
+    <div class="actions"><button type="button" class="btn primary" id="new-key">新建密钥</button></div>
+  </section>
+
+  <section class="card">
+    <h2>测试</h2>
+    <p class="hint">给当前的全部收件人发一封测试邮件</p>
+    <div class="actions"><button type="button" class="btn" id="test-send">发送测试邮件</button><span class="result" id="test-result"></span></div>
+  </section>
+
+  <section class="card">
+    <h2>最近调用</h2>
+    <div class="scroll"><table id="log">
+      <thead><tr><th>时间</th><th>密钥</th><th>结果</th><th>标题</th><th>来源</th><th>说明</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p class="empty" id="log-empty" hidden>还没有调用记录</p>
+    <div class="actions"><button type="button" class="btn" id="refresh">刷新</button><span class="result" id="sent-hour"></span></div>
+  </section>
+</main>
+<script src="/admin/app.js"></script>
+</body>
+</html>
