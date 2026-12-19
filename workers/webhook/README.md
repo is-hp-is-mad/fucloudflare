@@ -31,7 +31,7 @@ curl -X POST https://hook.example.com/send \
 | 400 | `recipient_not_allowed` | 请求里带了 `to`，但这个密钥不允许指定，或指定了它收件人之外的地址 |
 | 413 | `too_large` | 请求体超过 64 KiB |
 | 429 | `rate_limited` | 超过上限。`scope` 是 `key`（这个密钥的每小时上限）或 `all`（全部密钥合计），`Retry-After` 是还要等的秒数 |
-| 502 | `send_failed` | 邮件没发出去。原因只记在管理页的日志里，不回给调用方 |
+| 502 | `send_failed` | 邮件没发出去，或者多个收件人里有一个被对方拒收（其余的可能已经送达）。原因只记在管理页的日志里，不回给调用方 |
 | 503 | `not_configured` / `try_later` | 还没有收件人、发件地址或发信绑定；D1 暂时写不了 |
 
 ## 收件人只在管理页里定
