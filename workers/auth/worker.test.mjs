@@ -57,10 +57,11 @@ function makeD1() {
     }
     async run() {
       const upper = this.sql.trim().toUpperCase();
-      if (upper.startsWith("SELECT")) {
+      if (upper.startsWith("SELECT") || upper.startsWith("PRAGMA")) {
         const results = db.prepare(this.sql).all(...this.params).map((r) => Object.assign({}, r));
         return { results, success: true, meta: {} };
       }
+      if (!inBatch) writeTrips++;
       const info = db.prepare(this.sql).run(...this.params);
       return { results: [], success: true, meta: { changes: info.changes } };
     }
@@ -69,10 +70,31 @@ function makeD1() {
     }
   }
   let execCalls = 0;
+  // Each statement that writes is a trip to the database's primary on the
+  // fleet; a batch is one trip, and one transaction.
+  let writeTrips = 0;
+  let inBatch = false;
   return {
     get execCalls() { return execCalls; },
+    get writeTrips() { return writeTrips; },
     prepare(sql) {
       return new Stmt(sql);
+    },
+    async batch(stmts) {
+      writeTrips++;
+      inBatch = true;
+      db.exec("BEGIN");
+      try {
+        const out = [];
+        for (const s of stmts) out.push(await s.run());
+        db.exec("COMMIT");
+        return out;
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      } finally {
+        inBatch = false;
+      }
     },
     async exec(sql) {
       execCalls++;
@@ -1689,4 +1711,102 @@ test("Apps: an administrator turns the consent screen on and off for an existing
   const notAdmin = await w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: alice, "x-csrf-token": aliceCsrf }, body: JSON.stringify({ action: "client-policy", id: "dashboard-fucloudflare", trusted: false }) });
   assert.ok(notAdmin.status === 403 || notAdmin.status === 401, "status " + notAdmin.status);
   assert.equal(await trustedOf(), 1);
+});
+
+// What a sign-in writes: every write is a trip to the storage's primary (and
+// a wait for a second copy), which the person signing in sits through.
+function countingKv(env) {
+  const kv = env.AUTH_KV;
+  const ops = [];
+  const kind = (key) => String(key).split(":")[0];
+  env.AUTH_KV = {
+    get: (...a) => kv.get(...a),
+    list: (...a) => kv.list(...a),
+    put: (key, ...a) => { ops.push("put " + kind(key)); return kv.put(key, ...a); },
+    delete: (key) => { ops.push("delete " + kind(key)); return kv.delete(key); },
+  };
+  return ops;
+}
+
+test("A sign-in to an app agreed to before writes the code and nothing else; the exchange is one write to the database", async () => {
+  const w = policyWorld();
+  const alice = await w.reg("alice");
+  const exchange = (code, verifier = "verifier-verifier-verifier-verifier-1") => w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({
+    grant_type: "authorization_code", code, client_id: "dashboard-fucloudflare",
+    redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback", code_verifier: verifier }).toString() });
+  // (the signing key is made the first time it is asked for, once for the install)
+  assert.equal((await w.call("/.well-known/jwks.json")).status, 200);
+  const kvOps = countingKv(w.env);
+  const kept = async () => (await w.env.AUTH_KV.list({ prefix: "pending_auth:" })).keys.length;
+  const refreshRows = async () => (await w.env.AUTH_DB.prepare("SELECT COUNT(*) AS n FROM tokens").first()).n;
+
+  // signed in, the app trusted: the code, and no request kept for a later step
+  let trips = w.env.AUTH_DB.writeTrips;
+  const code = w.codeOf(await w.authorize(alice));
+  assert.ok(code);
+  assert.deepEqual(kvOps.splice(0), ["put auth_code"]);
+  assert.equal(w.env.AUTH_DB.writeTrips - trips, 0, "no write to the database on the way to the code");
+  assert.equal(await kept(), 0);
+
+  // the exchange: the code spent and the refresh token noted in one write, then the refresh token itself
+  trips = w.env.AUTH_DB.writeTrips;
+  const good = await exchange(code);
+  assert.equal(good.status, 200);
+  assert.ok((await good.json()).id_token);
+  assert.equal(w.env.AUTH_DB.writeTrips - trips, 1);
+  assert.deepEqual(kvOps.splice(0), ["put refresh"]);
+  assert.equal(await refreshRows(), 1);
+
+  // the same code again: said to be used (not unknown), and nothing is issued
+  for (let i = 0; i < 2; i++) {
+    const again = await exchange(code);
+    assert.equal(again.status, 400);
+    assert.deepEqual(await again.json(), { error: "invalid_grant", error_description: "code already used" });
+  }
+  assert.equal(await refreshRows(), 1);
+  assert.deepEqual(kvOps.splice(0), []);
+
+  // a code tried with the wrong verifier is spent by the try
+  const second = w.codeOf(await w.authorize(alice));
+  kvOps.splice(0);
+  const wrong = await exchange(second, "not-the-verifier-not-the-verifier-0000");
+  assert.equal(wrong.status, 400);
+  assert.equal((await wrong.json()).error_description, "PKCE verification failed");
+  const late = await exchange(second);
+  assert.equal(late.status, 400);
+  assert.equal((await late.json()).error_description, "code already used");
+  assert.equal(await refreshRows(), 1);
+
+  // a code nobody issued
+  const unknown = await exchange("no-such-code");
+  assert.equal((await unknown.json()).error_description, "invalid or expired code");
+
+  // not signed in: the request is kept for the login page to come back to, and is good for one answer
+  kvOps.splice(0);
+  const page = await w.authorize("");
+  assert.equal(page.status, 200);
+  assert.deepEqual(kvOps.splice(0), ["put pending_auth"]);
+  assert.equal(await kept(), 1);
+  const pending = /\/authorize\?pending=([A-Za-z0-9_-]+)/.exec(await page.text())[1];
+  const back = await w.call("/authorize?pending=" + pending, { headers: { cookie: alice } });
+  assert.ok(w.codeOf(back), "the kept request answered after the sign-in");
+  assert.equal(await kept(), 0);
+  assert.equal((await w.call("/authorize?pending=" + pending, { headers: { cookie: alice } })).status, 400, "once");
+});
+
+test("A fresh isolate on a database that is up to date writes nothing to it", async () => {
+  const w = policyWorld();
+  await w.reg("alice");
+  const db = w.env.AUTH_DB;
+  // another isolate, same database: the schema is looked at again
+  const fresh = Object.assign({}, w.env, { AUTH_DB: { prepare: (sql) => db.prepare(sql), exec: (sql) => db.exec(sql), batch: (stmts) => db.batch(stmts) } });
+  const trips = db.writeTrips;
+  assert.equal((await worker.fetch(new Request("https://auth.fucloudflare.com/login"), fresh, {})).status, 200);
+  assert.equal(db.writeTrips - trips, 0);
+  assert.equal(db.execCalls, 1, "the tables were made once");
+  // an address that is missing is still filled in by the next fresh isolate
+  await db.prepare("DELETE FROM user_emails").run();
+  const next = Object.assign({}, w.env, { AUTH_DB: { prepare: (sql) => db.prepare(sql), exec: (sql) => db.exec(sql), batch: (stmts) => db.batch(stmts) } });
+  assert.equal((await worker.fetch(new Request("https://auth.fucloudflare.com/login"), next, {})).status, 200);
+  assert.deepEqual((await db.prepare("SELECT email FROM user_emails").all()).results, [{ email: "alice@example.com" }]);
 });

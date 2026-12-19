@@ -29,6 +29,21 @@
 //! On every later request the cookie is checked (signature, host, app,
 //! expiry) and the policy applied again to what it says, so a change to
 //! an application takes effect at once.
+//!
+//! A step asked for twice (a reload while the page was slow to come, a
+//! browser that sends a request again on a new connection) ends where the
+//! first one would have, not on an error page, and without any check
+//! being less: the code is still traded once (see [`traded`]), a callback
+//! still needs the state and the flow cookie of the browser that started
+//! the sign-in, and nobody is signed in by a grant that was used.
+//! - The callback again, on the same node: it waits for the trade under
+//!   way, or takes what it came to within the last minute.
+//! - The callback again where the code's trade is not known (another node,
+//!   a restart): the provider says the code is spent; the visitor is sent
+//!   back to the page they wanted, which signs them in afresh. Once: a
+//!   second refusal within a minute is told as one (see [`AGAIN_COOKIE`]).
+//! - A grant again: sent on to the page it was for, where the session the
+//!   first use set lets the visitor in (and a visitor without one signs in).
 
 pub mod app;
 pub mod keys;
@@ -54,6 +69,29 @@ const FLOW_COOKIE: &str = "fucf_access_flow_";
 pub const GRANT_SECS: u64 = 60;
 /// How long a sign-in may take, from the first redirect to the callback.
 const FLOW_SECS: u64 = 600;
+/// On the team host, set when a callback whose code the provider no longer
+/// took sent the visitor back to start over: the next such callback within
+/// [`AGAIN_SECS`] is told as the failure it is, so that a provider that
+/// refuses every code does not send a browser round and round.
+const AGAIN_COOKIE: &str = "fucf_access_again";
+/// How long one start-over counts against the next.
+const AGAIN_SECS: u64 = 60;
+/// How long a node keeps who a callback's code signed in, for the same
+/// callback asked again: as long as the grant it gives is good for.
+const TRADE_KEPT_SECS: u64 = GRANT_SECS;
+/// A trade not done after this long is forgotten (one cannot take longer:
+/// every request to the provider has its own limit).
+const TRADE_LIMIT_SECS: u64 = 300;
+/// At most so many trades kept; beyond, a callback trades without being kept.
+const MAX_TRADES: usize = 10_000;
+/// How long to wait before asking a provider of this fleet again for a code
+/// it does not know yet (see [`crate::oauth::NOT_YET_VISIBLE_RETRIES_MS`]).
+/// Short: a read of a key this node lacks asks the namespace's primary
+/// (crate::workers::kv), so a code is unknown here only when it is spent or
+/// was never issued, apart from a primary that could not be reached when it
+/// was written; and a visitor whose code stays unknown starts over, which
+/// costs them less than the wait.
+const CODE_RETRIES_MS: [u64; 3] = [300, 700, 1000];
 /// The longest return path kept.
 const MAX_RETURN: usize = 2048;
 /// Roughly how much of a cookie the visitor's groups may take.
@@ -240,7 +278,6 @@ fn both(en: &str) -> String {
         "This sign-in is for another site." => "这次登录属于另一个站点。",
         "This sign-in has expired." => "这次登录已过期。",
         "This sign-in names a page on another site." => "这次登录指向了另一个站点的页面。",
-        "This sign-in was used already." => "这次登录已经用过了。",
         "this address is covered by two Access applications" => "这个地址同时属于两个 Access 应用。",
         "nobody may open this address" => "任何人都不能打开这个地址。",
         "this address is not open" => "这个地址不对外开放。",
@@ -453,7 +490,7 @@ pub fn to_origin(headers: &mut HeaderMap, signed: Option<&Signed>) {
     for name in theirs {
         headers.remove(name);
     }
-    let ours = |name: &str| name == COOKIE || name.starts_with(FLOW_COOKIE);
+    let ours = |name: &str| name == COOKIE || name == AGAIN_COOKIE || name.starts_with(FLOW_COOKIE);
     if headers.get_all(header::COOKIE).iter().any(|v| v.to_str().map_or(true, |v| v.split(';').any(|p| ours(p.trim().split('=').next().unwrap_or("").trim())))) {
         let kept: Vec<String> = headers
             .get_all(header::COOKIE)
@@ -617,42 +654,44 @@ async fn callback(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap
         return clear_flow(refused("This sign-in is for a site that no longer asks for one."));
     };
     let Some(code) = param(query, "code").filter(|c| !c.is_empty() && c.len() <= 2048) else { return clear_flow(refused("The identity provider sent no code.")) };
-    let disc = match oidc::discovery(edge, &settings.issuer).await {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!("access: the identity provider's discovery document: {e}");
+    // one start-over at a time: its mark goes with whatever this callback comes to
+    let again = cookies(headers, AGAIN_COOKIE).next().is_some();
+    let clear_flow = |resp: Response<Body>| {
+        let mut resp = clear_flow(resp);
+        if again {
+            set_cookie(&mut resp, &format!("{AGAIN_COOKIE}=; Path=/cdn-cgi/access/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"));
+        }
+        resp
+    };
+    let traded = traded(edge, &settings, &flow, &state.s, &code).await;
+    let claims = match &*traded {
+        Traded::In(claims) => claims,
+        Traded::NoProvider => {
             return clear_flow(page(502, "Sign-in unavailable · 无法登录", "<p>The identity provider could not be reached. · 无法连接身份提供方。</p>"));
         }
-    };
-    let redirect_uri = settings.redirect_uri();
-    let x = crate::oauth::Exchange {
-        issuer: &settings.issuer,
-        client_id: &settings.client_id,
-        client_secret: &settings.client_secret,
-        code: &code,
-        redirect_uri: &redirect_uri,
-        code_verifier: &flow.v,
-    };
-    let tokens = match crate::oauth::exchange_at(edge, &disc.token_endpoint, &x, &crate::oauth::NOT_YET_VISIBLE_RETRIES_MS).await {
-        Ok(t) => t,
-        Err(code) => {
-            tracing::warn!("access: the code exchange failed: {code}");
-            // (the visitor gets only the kind of refusal; what exactly, the log above)
+        // The provider no longer takes the code: spent, most likely, by this
+        // very callback asked a first time where this node does not know of
+        // it. Back to the page the visitor wanted, which signs them in
+        // afresh (at once, while the provider still knows them).
+        Traded::Refused(why) if code_gone(why) && !again && local_path(&state.ret) => {
+            let mut resp = redirect(&format!("https://{}{}", state.host, state.ret));
+            set_cookie(&mut resp, &format!("{FLOW_COOKIE}{}=; Path=/cdn-cgi/access/; Max-Age=0; Secure; HttpOnly; SameSite=Lax", tag(&state.s)));
+            set_cookie(&mut resp, &format!("{AGAIN_COOKIE}=1; Path=/cdn-cgi/access/; Max-Age={AGAIN_SECS}; Secure; HttpOnly; SameSite=Lax"));
+            return resp;
+        }
+        Traded::Refused(why) => {
+            // (the visitor gets only the kind of refusal; what exactly, the node's log)
             return clear_flow(page(
                 502,
                 "Sign-in failed · 登录失败",
-                &format!("<p>The identity provider did not accept the sign-in. · 身份提供方拒绝了此次登录。</p><p>{}</p>", refusal_kind(&code)),
+                &format!("<p>The identity provider did not accept the sign-in. · 身份提供方拒绝了此次登录。</p><p>{}</p>", refusal_kind(why)),
             ));
         }
-    };
-    let claims = match who_signed_in(edge, &disc, &settings, &flow.n, &tokens, now).await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!("access: the sign-in's identity was refused: {e}");
+        Traded::Unchecked => {
             return clear_flow(page(403, "Sign-in failed · 登录失败", "<p>The identity the provider sent could not be checked. · 无法校验身份提供方返回的身份。</p>"));
         }
     };
-    let mut id = oidc::identity(&claims, &app.groups_claim, settings.trust_email);
+    let mut id = oidc::identity(claims, &app.groups_claim, settings.trust_email);
     if !app.admits(&id) {
         // (a callback is always a page load)
         return clear_flow(not_admitted(true, &id, "/cdn-cgi/access/logout"));
@@ -662,6 +701,147 @@ async fn callback(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap
     let grant = Grant { app: app.meta.id.clone(), host: state.host.clone(), ret: state.ret.clone(), id, iat: now, exp: now + GRANT_SECS, jti };
     let Some(sealed) = ring.seal(GRANT, &grant) else { return clear_flow(page(503, "Sign-in unavailable · 无法登录", TRY_LATER)) };
     clear_flow(redirect(&format!("https://{}/cdn-cgi/access/authorized?grant={}", state.host, enc(&sealed))))
+}
+
+/// What came of trading a sign-in's code with the provider.
+#[derive(Debug)]
+enum Traded {
+    /// The claims of whoever signed in.
+    In(Value),
+    /// The provider's discovery document could not be read.
+    NoProvider,
+    /// The token request failed (the code of [`crate::oauth::exchange_at`]).
+    Refused(String),
+    /// The provider answered, but who signed in could not be checked.
+    Unchecked,
+}
+
+/// A trade this node started: under way, or what it came to.
+struct Trade {
+    rx: tokio::sync::watch::Receiver<Option<Arc<Traded>>>,
+    started: u64,
+    /// When it signed somebody in (a trade that failed is forgotten at once).
+    done: Option<u64>,
+}
+
+/// The trades of this node, by sign-in and code (see [`traded`]).
+static TRADES: LazyLock<Mutex<HashMap<[u8; 32], Trade>>> = LazyLock::new(Default::default);
+
+/// What one callback is told apart from another by: the sign-in (the `s`
+/// only the state and the flow cookie of one browser carry) and its code.
+fn trade_key(s: &str, code: &str) -> [u8; 32] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(&(s.len() as u64).to_be_bytes());
+    ctx.update(s.as_bytes());
+    ctx.update(code.as_bytes());
+    let mut key = [0u8; 32];
+    key.copy_from_slice(ctx.finish().as_ref());
+    key
+}
+
+/// Is this the refusal of a code the provider no longer takes (spent
+/// already, expired, or never known), not of how this site asks?
+fn code_gone(why: &str) -> bool {
+    matches!(why, "token_exchange_rejected:invalid_grant" | "token_exchange_rejected:invalid_grant:expired" | "token_exchange_rejected:invalid_grant:used")
+}
+
+/// Trade the code of a sign-in for who signed in, once on this node however
+/// often its callback is asked for.
+///
+/// A provider takes a code once. A browser may ask for the same callback
+/// twice all the same: the visitor reloads a page that is slow to come, or
+/// the browser sends the request again on a new connection. So the trade
+/// runs apart from the request that started it (a visitor who goes away
+/// does not stop it half way, the code spent and nobody signed in), a
+/// callback for a trade under way waits for it, and one that comes within
+/// [`TRADE_KEPT_SECS`] of a sign-in takes what the trade came to. The
+/// caller has checked the state and the flow cookie: only the browser that
+/// started the sign-in gets here, with the code the provider gave it.
+async fn traded(edge: &Arc<Edge>, settings: &keys::Effective, flow: &Flow, s: &str, code: &str) -> Arc<Traded> {
+    let key = trade_key(s, code);
+    let now = unix_now();
+    let mut rx = {
+        let mut trades = TRADES.lock().unwrap();
+        trades.retain(|_, t| match t.done {
+            Some(at) => at + TRADE_KEPT_SECS > now,
+            None => t.started + TRADE_LIMIT_SECS > now,
+        });
+        match trades.get(&key) {
+            Some(t) => t.rx.clone(),
+            None => {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                let kept = trades.len() < MAX_TRADES;
+                if kept {
+                    trades.insert(key, Trade { rx: rx.clone(), started: now, done: None });
+                }
+                let (edge, settings, flow, code) = (edge.clone(), settings.clone(), flow.clone(), code.to_string());
+                tokio::spawn(async move {
+                    let began = std::time::Instant::now();
+                    let out = Arc::new(trade(&edge, &settings, &flow, &code, now).await);
+                    let took = began.elapsed();
+                    if took >= std::time::Duration::from_secs(2) {
+                        tracing::warn!("access: trading a sign-in's code with the provider took {} ms", took.as_millis());
+                    }
+                    if kept {
+                        let mut trades = TRADES.lock().unwrap();
+                        match (&*out, trades.get_mut(&key)) {
+                            (Traded::In(_), Some(t)) => t.done = Some(unix_now()),
+                            // a failure is not kept: asked again, the provider is asked again
+                            _ => {
+                                trades.remove(&key);
+                            }
+                        }
+                    }
+                    let _ = tx.send(Some(out));
+                });
+                rx
+            }
+        }
+    };
+    let out = match rx.wait_for(Option::is_some).await {
+        Ok(out) => out.clone(),
+        Err(_) => None,
+    };
+    out.unwrap_or_else(|| {
+        // (the trade's task ended without an answer: it is not waited for again)
+        TRADES.lock().unwrap().remove(&key);
+        Arc::new(Traded::Refused("token_exchange_failed:worker".into()))
+    })
+}
+
+/// One trade: the provider's token endpoint asked, the ID token checked
+/// (or `/userinfo` asked).
+async fn trade(edge: &Arc<Edge>, settings: &keys::Effective, flow: &Flow, code: &str, now: u64) -> Traded {
+    let disc = match oidc::discovery(edge, &settings.issuer).await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!("access: the identity provider's discovery document: {e}");
+            return Traded::NoProvider;
+        }
+    };
+    let redirect_uri = settings.redirect_uri();
+    let x = crate::oauth::Exchange {
+        issuer: &settings.issuer,
+        client_id: &settings.client_id,
+        client_secret: &settings.client_secret,
+        code,
+        redirect_uri: &redirect_uri,
+        code_verifier: &flow.v,
+    };
+    let tokens = match crate::oauth::exchange_at(edge, &disc.token_endpoint, &x, &CODE_RETRIES_MS).await {
+        Ok(t) => t,
+        Err(why) => {
+            tracing::warn!("access: the code exchange failed: {why}");
+            return Traded::Refused(why);
+        }
+    };
+    match who_signed_in(edge, &disc, settings, &flow.n, &tokens, now).await {
+        Ok(claims) => Traded::In(claims),
+        Err(e) => {
+            tracing::warn!("access: the sign-in's identity was refused: {e}");
+            Traded::Unchecked
+        }
+    }
 }
 
 /// What a visitor is told of a failed code exchange (`code`, see
@@ -765,7 +945,11 @@ async fn authorized(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderM
         return not_admitted(true, &grant.id, "/cdn-cgi/access/logout");
     }
     if !first_use(&grant.jti, grant.exp, now) {
-        return refused("This sign-in was used already.");
+        // Asked for again (a reload while the page was slow to come): the
+        // first answer set the session, so the page the grant was for lets
+        // the visitor in. Nothing is given here: whoever holds no session
+        // is asked to sign in there.
+        return redirect(&grant.ret);
     }
     let Some(settings) = &snap.access_settings else { return page(503, "Sign-in unavailable · 无法登录", "<p>Sign-in is not set up. · 登录尚未配置。</p>") };
     // the sessions this host's cookie holds for other applications of the same visitor stay
