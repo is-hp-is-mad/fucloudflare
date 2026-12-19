@@ -1659,6 +1659,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
         <small class="mono">${uris.map(escapeHtml).join("<br>")}</small>
         ${policySummary(c, users.filter((u) => u.role === "admin"))}</div>
       <div style="display:flex;gap:6px"><button type="button" class="sm" data-act="policy-edit" data-id="${escapeHtml(c.client_id)}">${t("访问与登录", "Access & sign-in")}</button>
+      ${c.client_secret_hash && !FUCF_CLIENTS.includes(c.client_id) ? `<button type="button" class="sm" data-act="client-secret-reset" data-id="${escapeHtml(c.client_id)}">${t("重新生成密钥", "New secret")}</button>` : ""}
       ${builtin ? "" : `<button type="button" class="outbad sm" data-act="client-delete" data-id="${escapeHtml(c.client_id)}">${t("删除", "Delete")}</button>`}</div>
     </div>`;
   }).join("") || `<p class="empty">${t("还没有应用。", "No apps yet.")}</p>`;
@@ -1865,6 +1866,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     else if (act === "user-reset-mfa") { if (confirm(L("关闭这个用户的两步验证？他们可以之后重新设置。", "Turn off this user's two-step verification? They can set it up again."))) if (await call({ action: "user-reset-mfa", id: id })) location.reload(); }
     else if (act === "client-new") { cf.classList.remove("hidden"); $("c-name").focus(); }
     else if (act === "client-cancel") cf.classList.add("hidden");
+    else if (act === "client-secret-reset") { if (confirm(L("生成新的 Client Secret？旧的会立即失效，用它的应用要换成新的。", "Make a new client secret? The old one stops working at once; the app must be given the new one."))) { var r = await call({ action: "client-secret-reset", id: id }); if (r) say(L("新的 Client Secret（只显示这一次，请立即保存）：", "New client secret (shown only now, keep it): ") + r.client_secret, true); } }
     else if (act === "client-delete") { if (confirm(L("删除这个应用？使用它的登录会立即失效。", "Delete this app? Sign-ins through it stop working at once."))) if (await call({ action: "client-delete", id: id })) location.reload(); }
     else if (act === "provider-new") { var pre = PRESETS[b.getAttribute("data-preset")] || {}; fillProvider(Object.assign({ id: b.getAttribute("data-preset") || "" }, pre), false); }
     else if (act === "provider-edit") fillProvider(EXISTING[id] || {}, true);
@@ -1926,7 +1928,9 @@ function internalCall(request, env) {
   const got = request.headers.get("x-fucf-internal");
   return typeof key === "string" && key.length >= 32 && !!got && timingSafeEqual(String(got), key);
 }
-const INTERNAL_ACTIONS = ["clients-list", "client-policy"];
+const INTERNAL_ACTIONS = ["clients-list", "client-policy", "client-create", "client-secret-reset"];
+// apps whose secret fucf itself keeps (the panel's single sign-on, Access): a new one here would lock it out
+const FUCF_CLIENTS = ["dashboard-fucloudflare", "fucf-access"];
 
 function clientView(c, admins) {
   const p = clientPolicy(c);
@@ -1994,7 +1998,19 @@ async function handleAdminApi(request, env, url) {
       const secret = body.confidential ? "sec_" + randomToken(32) : null;
       await db.prepare("INSERT INTO oauth_clients (client_id, client_secret_hash, name, redirect_uris, scopes, require_pkce, trusted, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(clientId, secret ? await sha256Hex(secret) : null, name, JSON.stringify(uris), scopes, secret ? 0 : 1, body.trusted ? 1 : 0, now).run();
-      return jsonResponse({ ok: true, client_id: clientId, client_secret: secret });
+      const made = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(clientId).first();
+      return jsonResponse({ ok: true, client_id: clientId, client_secret: secret, client: clientView(made, await adminsWithEmails(env)) });
+    }
+    // a confidential app's new secret, answered this once; the old one stops
+    // working at once (only its hash was kept, so it cannot be shown again)
+    case "client-secret-reset": {
+      const existing = await db.prepare("SELECT client_id, client_secret_hash FROM oauth_clients WHERE client_id = ?").bind(id).first();
+      if (!existing) return jsonResponse({ error: "invalid_request" }, 404);
+      if (FUCF_CLIENTS.includes(id)) return jsonResponse({ error: "managed_by_fucf" }, 403);
+      if (!existing.client_secret_hash) return jsonResponse({ error: "public_client" }, 409);
+      const secret = "sec_" + randomToken(32);
+      await db.prepare("UPDATE oauth_clients SET client_secret_hash = ? WHERE client_id = ?").bind(await sha256Hex(secret), id).run();
+      return jsonResponse({ ok: true, client_id: id, client_secret: secret });
     }
     case "client-policy": {
       const existing = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(id).first();
@@ -3090,6 +3106,34 @@ async function handleAuthorizeConsent(request, env) {
   return issueAuthCodeAndRedirect(env, pending, session.user.id, session.sess.amr);
 }
 
+// The claims about the user an app is given, in its ID token and from
+// /userinfo. An OpenID Connect request (its scope has `openid`) gets what
+// its scopes ask for (OIDC Core 5.4): `email` the primary address and
+// whether that very address is verified; `profile` the name, user name,
+// picture, and this provider's own `role` and linked `providers`. A plain
+// OAuth 2 request (no `openid`) gets them all, as it always has.
+async function userClaims(env, user, scope) {
+  const words = String(scope || "").split(/\s+/).filter(Boolean);
+  const oidc = words.includes("openid");
+  const out = {};
+  if (!oidc || words.includes("email")) {
+    out.email = user.email || null;
+    out.email_verified = await primaryVerified(env, user);
+  }
+  if (!oidc || words.includes("profile")) {
+    out.name = user.name || user.username || null;
+    out.preferred_username = user.username || user.email || user.id;
+    out.picture = user.picture || null;
+    out.role = user.role || "user";
+    out.providers = (await getUserProviders(env, user.id)).map((p) => ({
+      provider: p.provider,
+      username: p.username,
+      id: p.provider_user_id,
+    }));
+  }
+  return out;
+}
+
 // The tokens of a sign-in or a refresh. `spend`: the single-use thing they
 // are given for (`{ jti, ttl }`, an authorization code), noted as spent in
 // the same database write as the refresh token: both or neither, and one
@@ -3098,11 +3142,6 @@ async function handleAuthorizeConsent(request, env) {
 async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime, amr, spend = null) {
   const now = Math.floor(Date.now() / 1000);
   const jti = randomToken(16);
-  const providers = (await getUserProviders(env, user.id)).map((p) => ({
-    provider: p.provider,
-    username: p.username,
-    id: p.provider_user_id,
-  }));
 
   const accessPayload = {
     iss: issuer,
@@ -3124,14 +3163,9 @@ async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime,
     iat: now,
     auth_time: authTime || now,
     amr: amr || ["pwd"],
-    email: user.email || null,
-    // true only when that very address is verified
-    email_verified: await primaryVerified(env, user),
-    name: user.name || user.username || null,
-    preferred_username: user.username || user.email || user.id,
-    role: user.role || "user",
-    picture: user.picture || null,
-    providers,
+    // the access token's hash (OIDC Core 3.3.2.11): left half of its SHA-256
+    at_hash: b64uEncode((await sha256(accessToken)).slice(0, 16)),
+    ...(await userClaims(env, user, scope)),
   };
   if (nonce) idPayload.nonce = nonce;
   const idToken = await signJwt(env, idPayload);
@@ -3314,30 +3348,18 @@ async function handleUserinfo(request, env) {
   }
   const token = auth.slice(7).trim();
   const payload = await verifyJwt(env, token);
-  if (!payload || !payload.sub) {
+  // an access token only: an ID token (no jti, no scope) would get every
+  // claim its scopes did not ask for
+  if (!payload || !payload.sub || !payload.jti || typeof payload.scope !== "string") {
     return jsonResponse({ error: "invalid_token" }, 401, { "www-authenticate": 'Bearer error="invalid_token"' });
   }
-  if (payload.jti && await env.AUTH_KV.get("revoked_jti:" + payload.jti)) {
+  if (await env.AUTH_KV.get("revoked_jti:" + payload.jti)) {
     return jsonResponse({ error: "invalid_token" }, 401);
   }
   const user = await env.AUTH_DB.prepare("SELECT id, email, username, name, picture, role FROM users WHERE id = ?")
     .bind(payload.sub).first();
   if (!user) return jsonResponse({ error: "invalid_token" }, 401);
-  const providers = (await getUserProviders(env, user.id)).map((p) => ({
-    provider: p.provider,
-    username: p.username,
-    id: p.provider_user_id,
-  }));
-  return jsonResponse({
-    sub: user.id,
-    email: user.email,
-    email_verified: await primaryVerified(env, user),
-    name: user.name || user.username,
-    preferred_username: user.username || user.email || user.id,
-    role: user.role || "user",
-    picture: user.picture || null,
-    providers,
-  });
+  return jsonResponse({ sub: user.id, ...(await userClaims(env, user, payload.scope)) });
 }
 
 // ---- WebAuthn Passkey Endpoints ----
@@ -3947,12 +3969,14 @@ export default {
         revocation_endpoint: issuer + "/revoke",
         jwks_uri: issuer + "/.well-known/jwks.json",
         response_types_supported: ["code"],
+        response_modes_supported: ["query"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
         subject_types_supported: ["public"],
         id_token_signing_alg_values_supported: ["ES256"],
         scopes_supported: ["openid", "profile", "email", "offline_access"],
         token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
         code_challenge_methods_supported: ["S256"],
-        claims_supported: ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "email", "email_verified", "name", "preferred_username", "role", "picture", "providers"],
+        claims_supported: ["sub", "iss", "aud", "exp", "iat", "auth_time", "amr", "at_hash", "nonce", "email", "email_verified", "name", "preferred_username", "role", "picture", "providers"],
       });
     }
 

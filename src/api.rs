@@ -2985,8 +2985,9 @@ fn auth_service_routes() -> Router<Arc<ApiState>> {
         .route("/auth_service/migrate", post(migrate_auth_service))
         .route("/auth_service/rollback", post(rollback_auth_service))
         // who may sign in to each of its apps, and how (also an agent's, through MCP: crate::mcp_auth)
-        .route("/auth_service/clients", get(list_auth_clients))
+        .route("/auth_service/clients", get(list_auth_clients).post(create_auth_client))
         .route("/auth_service/clients/{client_id}/policy", axum::routing::patch(patch_auth_client_policy))
+        .route("/auth_service/clients/{client_id}/secret", post(reset_auth_client_secret))
 }
 
 /// One of the provider's administrators' actions on its apps, asked of the
@@ -3027,10 +3028,15 @@ async fn auth_service_call(st: &Arc<ApiState>, body: Value) -> Result<Value, Api
         let why = match v["error"].as_str().unwrap_or("error") {
             "empty_allow_list" => "nobody could sign in: allow everyone, or give a list or a URL".to_string(),
             "invalid_request" if status == StatusCode::NOT_FOUND => "no such app".to_string(),
-            "invalid_request" => "a value is not valid (see the doc: allow_list, allow_url, login_methods, mfa_policy, mfa_methods)".to_string(),
+            "invalid_request" => "a value is not valid (see the doc)".to_string(),
+            "managed_by_fucf" => "fucf keeps this app's secret itself (the panel's single sign-on, Access): a new one would lock it out".to_string(),
+            "public_client" => "this app has no secret (a public app, signing in with PKCE)".to_string(),
             other => other.to_string(),
         };
-        let status = if status == StatusCode::NOT_FOUND { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+        let status = match status {
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::CONFLICT => status,
+            _ => StatusCode::BAD_REQUEST,
+        };
         return Err(ApiError(status, 1000, why));
     }
     Ok(v)
@@ -3040,6 +3046,35 @@ async fn auth_service_call(st: &Arc<ApiState>, body: Value) -> Result<Value, Api
 async fn list_auth_clients(State(st): St) -> ApiResult {
     let v = auth_service_call(&st, json!({ "action": "clients-list" })).await?;
     ok(v["clients"].clone())
+}
+
+/// `POST /auth_service/clients`: register an app (an OAuth / OIDC client).
+/// A confidential one (the default) gets a secret, answered this once.
+async fn create_auth_client(State(st): St, bytes: Bytes) -> ApiResult {
+    const FIELDS: &[&str] = &["name", "redirect_uris", "scopes", "confidential", "trusted"];
+    let Value::Object(mut b) = body::<Value>(&bytes)? else { return Err(bad("the body must be an object")) };
+    if let Some(k) = b.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+        return Err(bad(format!("unknown field '{k}' (known: {})", FIELDS.join(", "))));
+    }
+    if b.get("name").and_then(Value::as_str).is_none_or(|n| n.trim().is_empty()) {
+        return Err(bad("'name' is needed"));
+    }
+    if !b.get("redirect_uris").and_then(Value::as_array).is_some_and(|u| !u.is_empty() && u.iter().all(Value::is_string)) {
+        return Err(bad("'redirect_uris' is needed: a list of https addresses (http only for localhost)"));
+    }
+    b.entry("confidential").or_insert(json!(true));
+    b.insert("action".into(), json!("client-create"));
+    let v = auth_service_call(&st, Value::Object(b)).await?;
+    let mut client = v["client"].clone();
+    client["client_secret"] = v["client_secret"].clone();
+    ok(client)
+}
+
+/// `POST /auth_service/clients/{client_id}/secret`: a confidential app's new
+/// secret, answered this once; the old one stops working at once.
+async fn reset_auth_client_secret(State(st): St, Path(client_id): Path<String>) -> ApiResult {
+    let v = auth_service_call(&st, json!({ "action": "client-secret-reset", "id": client_id })).await?;
+    ok(json!({ "client_id": v["client_id"], "client_secret": v["client_secret"] }))
 }
 
 /// `PATCH /auth_service/clients/{client_id}/policy`: change who may sign in to one app, and how.
@@ -13142,6 +13177,32 @@ pub(crate) mod tests {
         assert_eq!((sc, json_of(&b)["result"]["trusted"].clone()), (StatusCode::OK, json!(true)));
         let (sc, _) = call(&mut app, "PATCH", "/client/v4/auth_service/clients/nope/policy", json!({ "allow_all": true }).to_string().into_bytes()).await;
         assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        // an app registered through the fleet's API: confidential by default, its secret answered once
+        let apps = "/client/v4/auth_service/clients";
+        for bad in [json!({ "redirect_uris": ["https://app.example.com/cb"] }), json!({ "name": "A" }), json!({ "name": "A", "redirect_uris": ["http://app.example.com/cb"] }), json!({ "name": "A", "redirect_uris": ["https://app.example.com/cb"], "action": "role" })] {
+            let (sc, b) = call(&mut app, "POST", apps, bad.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, b) = call(&mut app, "POST", apps, json!({ "name": "Komari", "redirect_uris": ["https://tanzhen.example.com/api/oauth_callback"] }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let made = json_of(&b)["result"].clone();
+        let (id, secret) = (made["client_id"].as_str().unwrap().to_string(), made["client_secret"].as_str().unwrap().to_string());
+        assert!(id.starts_with("app_") && secret.starts_with("sec_"), "{made}");
+        assert_eq!((made["name"].clone(), made["redirect_uris"].clone()), (json!("Komari"), json!(["https://tanzhen.example.com/api/oauth_callback"])));
+        let (_, b) = call(&mut app, "GET", apps, vec![]).await;
+        assert!(json_of(&b)["result"].as_array().unwrap().iter().any(|c| c["client_id"] == id.as_str()));
+        assert!(!String::from_utf8_lossy(&b).contains(&secret), "listed without its secret");
+        let (sc, b) = call(&mut app, "POST", &format!("{apps}/{id}/secret"), vec![]).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let fresh = json_of(&b)["result"]["client_secret"].as_str().unwrap().to_string();
+        assert!(fresh.starts_with("sec_") && fresh != secret);
+        let (sc, _) = call(&mut app, "POST", &format!("{apps}/dashboard-fucloudflare/secret"), vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "the panel's own app keeps the secret fucf holds");
+        let (sc, _) = call(&mut app, "POST", &format!("{apps}/nope/secret"), vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        let (_, disc) = worker_answer(&st, "GET", "auth.example.com", "/.well-known/openid-configuration", &[], "").await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&disc).unwrap()["grant_types_supported"], json!(["authorization_code", "refresh_token"]));
 
         // a visitor of the provider's host who presents the header is not fucf
         let (status, body) = worker_answer(&st, "POST", "auth.example.com", "/admin/api", &[("content-type", "application/json"), ("x-fucf-internal", &"0".repeat(64)), ("origin", "https://auth.example.com")], r#"{"action":"clients-list"}"#).await.expect("the provider answers");

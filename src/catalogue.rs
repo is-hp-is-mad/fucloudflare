@@ -416,6 +416,8 @@ routes! {
         POST "/auth_service/migrate" "Copy an auth Worker's KV, D1, vars and secrets into the built-in provider and move its host (dry_run first)";
         POST "/auth_service/rollback" "Give the host back to the Worker the provider was migrated from";
         GET "/auth_service/clients" "The provider's apps, with who may sign in to each and how";
+        POST "/auth_service/clients" "Register an app (OAuth / OIDC client); a confidential one's secret is answered this once";
+        POST "/auth_service/clients/{client_id}/secret" "A confidential app's new secret, answered this once (the old one stops working)";
         PATCH "/auth_service/clients/{client_id}/policy" "Change who may sign in to one app (list, URL), with which methods and second step";
     }
     "Workers Analytics Engine" {
