@@ -773,6 +773,15 @@ pub struct Rollout {
     /// (an accelerate node that pulls from another one) is heard of here by way
     /// of their reports, which takes up to [`crate::fleet::HEARD_FRESH`].
     pub hear: Duration,
+    /// How long after its own start the primary waits for a node that is there
+    /// to say what it runs, before it takes it that nobody is left to update.
+    /// That a node it does not sync with is there, it hears with every report
+    /// of the peer that node syncs with (crate::fleet::Vouch); what the node
+    /// runs, only from a report of the node's own that says so and comes
+    /// through while it is still fresh (crate::reports), which may take a few
+    /// of them. A node that never says what it runs (an older build, or
+    /// releases turned off there) is not waited for longer than this.
+    pub hear_what: Duration,
     started: Instant,
     granted: Option<Grant>,
     /// The release that failed, and why: all that is left to do is going back.
@@ -797,6 +806,7 @@ impl Default for Rollout {
             patience: Duration::from_secs(300),
             grace: Duration::from_secs(20),
             hear: crate::fleet::HEARD_FRESH,
+            hear_what: Duration::from_secs(600),
             started: Instant::now(),
             granted: None,
             failed: None,
@@ -938,8 +948,17 @@ impl Rollout {
         }
         // the primary itself may just have started on the release: a node it hears of
         // only through other peers is not in the list yet, and would be left out for good
-        if now.duration_since(self.started) < self.hear {
+        let up = now.duration_since(self.started);
+        if up < self.hear {
             return Phase::Starting;
+        }
+        // ... or is in the list as there, without what it runs: left out just the same
+        // (once the release counts as done, nobody is given leave to take it)
+        if up < self.hear_what {
+            if let Some(unsaid) = peers.iter().find(|p| p.online && p.exe.is_empty()) {
+                tracing::debug!("roll-out of release {target}: waiting to hear what {} runs", unsaid.name);
+                return Phase::Starting;
+            }
         }
         tracing::info!("release {target} runs on the whole fleet");
         self.accepted = Some(target.to_string());
@@ -1926,10 +1945,13 @@ mod tests {
         // ... until the release is submitted again
         rollout.restart();
         assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(190)), rolling("ap", "updating"));
-        // replicas that do not say what they run do not take releases
+        // replicas that do not say what they run do not take releases: waited for a while, in
+        // case they are about to say it (a node heard of through a peer), then left as they are
         fleet[2].exe = String::new();
         rollout.restart();
-        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(200)), Phase::Done);
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(200)), Phase::Starting);
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(600)), Phase::Done);
+        assert_eq!(rollout.leave("ap", "new"), Leave::None);
         // the release is forgotten
         assert_eq!(rollout.step(None, own("new"), &fleet, at(210)), Phase::Idle);
         assert_eq!(rollout.outcome("new"), Outcome::Rolling);
@@ -2210,6 +2232,37 @@ mod tests {
         let fleet = [peer("eu", "new")];
         assert_eq!(rollout.step(Some("new"), own("new"), &fleet, t0 + Duration::from_secs(119)), Phase::Starting);
         assert_eq!(rollout.step(Some("new"), own("new"), &fleet, t0 + crate::fleet::HEARD_FRESH), Phase::Done);
+
+        // the primary hears that jp is there (its peer vouches for it) before it hears what jp
+        // runs (a report of jp's own, passed on in time): not done while that is not known ...
+        let mut rollout = Rollout { soak: Duration::ZERO, grace: Duration::from_secs(20), ..Default::default() };
+        rollout.resume("new", &Outcome::Rolling);
+        let t0 = rollout.started;
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut fleet = vec![peer("eu", "new"), PeerView { accelerate: true, ..peer("jp", "") }];
+        for secs in [25, 121, 240] {
+            assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(secs)), Phase::Starting, "{secs} s: what jp runs is not known yet");
+            assert_eq!((rollout.outcome("new"), rollout.leave("jp", "new")), (Outcome::Rolling, Leave::None));
+        }
+        // ... and jp takes the release once it is
+        fleet[1].exe = "old".into();
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(250)), Phase::Rolling { node: "jp".into(), step: "updating" });
+        assert_eq!(rollout.leave("jp", "new"), Leave::Update);
+        fleet[1].exe = "new".into();
+        rollout.step(Some("new"), own("new"), &fleet, at(260));
+        assert_eq!(rollout.step(Some("new"), own("new"), &fleet, at(261)), Phase::Done);
+
+        // a node that never says what it runs (an older build, releases turned off there) holds
+        // the end up for ten minutes at most; one that is not there holds nothing up
+        let mut rollout = Rollout { soak: Duration::ZERO, grace: Duration::from_secs(20), ..Default::default() };
+        let t0 = rollout.started;
+        let silent = [peer("eu", "new"), peer("old-build", "")];
+        assert_eq!(rollout.step(Some("new"), own("new"), &silent, t0 + Duration::from_secs(599)), Phase::Starting);
+        assert_eq!(rollout.step(Some("new"), own("new"), &silent, t0 + Duration::from_secs(600)), Phase::Done);
+        let mut rollout = Rollout { soak: Duration::ZERO, grace: Duration::from_secs(20), ..Default::default() };
+        let t0 = rollout.started;
+        let gone = [peer("eu", "new"), PeerView { online: false, ..peer("away", "") }];
+        assert_eq!(rollout.step(Some("new"), own("new"), &gone, t0 + crate::fleet::HEARD_FRESH), Phase::Done);
     }
 
     #[test]
