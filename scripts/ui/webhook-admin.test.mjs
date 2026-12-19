@@ -57,6 +57,7 @@ test("the page loads its state and says what is still missing", { skip }, async 
   assert.equal(p.$("keys-empty").hidden, false);
   assert.equal(p.$("log-empty").hidden, false);
   assert.equal(p.$("reveal").hidden, true);
+  assert.match(p.$("build").textContent, /^版本 [0-9a-f]{64}$/);
 });
 
 test("settings are saved from the form, and a refused address is said next to the button", { skip }, async () => {

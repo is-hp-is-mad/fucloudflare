@@ -22,7 +22,7 @@ curl -X POST https://hook.example.com/send \
 - 密钥放在 `Authorization: Bearer 密钥` 里，也可以用请求头 `X-Webhook-Key: 密钥`。不接受放在网址里的密钥（网址会进日志）
 - 请求体可以是 JSON：`title`（或 `subject`）是标题，`body`（或 `text`、`message`、`content`）是正文。也可以直接是一段文字（`curl -d '磁盘快满了'`），这时标题取 `?title=`，没有就取正文第一行
 - 请求体最多 64 KiB，标题最多 200 字，正文最多 32768 字
-- 成功：`200 {"ok": true, "id": "<Message-ID>", "recipients": 2, "remaining": 29}`，`remaining` 是这个密钥本小时还能发几封
+- 成功：`200 {"ok": true, "id": "<Message-ID>", "recipients": 2, "remaining": 29, "build": "<版本>"}`，`remaining` 是这个密钥本小时还能发几封，`build` 见“核对版本”
 
 | 状态 | `error` | 含义 |
 | --- | --- | --- |
@@ -88,6 +88,10 @@ curl -X POST https://hook.example.com/send \
 7. 打开 `https://hook.example.com/admin`，登录后填收件人，建密钥，点“发送测试邮件”
 
 发件地址 `FROM` 所在的域名要在 fucf 里有 DKIM 密钥。管理员的 Worker 可以发给任意地址；普通用户的 Worker 只能发给该用户已验证的目标地址。表是第一次打开管理页时建的。
+
+## 核对版本
+
+Worker 会对自己的源码文本（运行时原样保留的那一份）算 SHA-256，显示在管理页底部的“版本”和调用成功时回答里的 `build`。`node workers/webhook/build.mjs --id` 打印的是仓库里这一版应有的值。两者相同，说明线上跑的和仓库里的 `worker.js` 一字不差；不同，说明上传时内容被改动过（比如粘贴时丢了字符）。
 
 ## 测试
 

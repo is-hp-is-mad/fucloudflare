@@ -265,6 +265,7 @@
 
   function draw() {
     $("who").textContent = state.me.email || state.me.name || state.me.sub;
+    $("build").textContent = state.build ? "版本 " + state.build : "";
     drawStatus();
     drawUsage();
     drawSettings();

@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import worker, { accessIdentity, buildMessage, readPayload, redact, safeEqual } from "./worker.js";
-import { build } from "./build.mjs";
+import { build, buildId } from "./build.mjs";
 
 import { makeD1, session, JWKS, HOST, ORIGIN, APP, other, b64u } from "./test-helpers.mjs";
 
@@ -90,6 +90,7 @@ test("a call with its key sends one mail to the configured recipients", async ()
   assert.equal(r.data.ok, true);
   assert.equal(r.data.recipients, 2);
   assert.equal(r.data.remaining, 29);
+  assert.equal(r.data.build, buildId(), "a call's answer names the build that took it");
   assert.equal(env.sent.length, 1);
   const m = env.sent[0];
   assert.equal(m.from, "alerts@example.test");
@@ -493,6 +494,18 @@ test("the log keeps the last 300 calls", async () => {
   const rows = logRows(env);
   assert.equal(rows.length, 300);
   assert.equal(rows.at(-1).subject, "n319");
+});
+
+test("a deployed copy says which build it is, from its own text", async () => {
+  const src = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
+  const from = src.indexOf("const __webhook = ") + "const __webhook = ".length;
+  const to = src.lastIndexOf(";\n\nconst __made = __webhook();");
+  assert.ok(from > 20 && to > from);
+  const want = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(src.slice(from, to)))).toString("hex");
+  assert.equal(buildId(), want, "the id is the SHA-256 of the function the file holds");
+  const { call } = await ready();
+  assert.equal((await call("/admin/api/state")).data.build, want);
+  assert.match(want, /^[0-9a-f]{64}$/);
 });
 
 test("worker.js is the build of src", () => {
