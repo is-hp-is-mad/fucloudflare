@@ -1477,6 +1477,10 @@ pub struct Edge {
     /// know) and takes the edge secret's too, which accelerate nodes started
     /// with a credential send (crate::fleetkey).
     pub panel_seal_also: std::sync::OnceLock<String>,
+    /// This node's own API: what answers another node that asks this very
+    /// node by its address ([`SYNC_DIRECT`]), with or without a panel host
+    /// here (see [`Edge::asked_directly`]).
+    pub own_api: std::sync::OnceLock<SocketAddr>,
     /// Internal loopback listeners of this node (API, HTTP/3 front) that
     /// worker subrequests must not reach directly.
     pub internal_listeners: std::sync::OnceLock<Vec<SocketAddr>>,
@@ -1702,6 +1706,7 @@ impl Edge {
             panel_origin: Default::default(),
             panel_seal: Default::default(),
             panel_seal_also: Default::default(),
+            own_api: Default::default(),
             internal_listeners: Default::default(),
             geo: Default::default(),
             reputation: Default::default(),
@@ -2936,7 +2941,13 @@ impl Edge {
             }
         }
 
+        // Another node of the fleet asking this very node for what it keeps
+        // (sync, and what is gathered on read: `/replication/...`): its own
+        // API answers below, on an accelerate node too, whose allowlist
+        // does not hold the panel's name the node is asked under.
+        let direct = self.asked_directly(ip, &req, &host);
         if self.accelerate.load(Ordering::Relaxed)
+            && !direct
             && !accelerate_allows(&self, &self.store.snapshot(), &host, req.uri().path(), req.extensions().get::<proxy::ListenerInfo>())
         {
             return Err(EdgeError::new(403, "Forbidden", "host is not in this accelerate node's allowlist"));
@@ -2984,7 +2995,13 @@ impl Edge {
             }
         }
 
-        if let Some((_, api)) = self.panel.get().filter(|(panel_host, _)| *panel_host == host) {
+        let panel_api = match self.panel.get() {
+            Some((panel_host, api)) if *panel_host == host => Some(*api),
+            // a node started without the panel's name still answers what another node asks it directly
+            None if direct => self.own_api.get().copied(),
+            _ => None,
+        };
+        if let Some(api) = panel_api {
             // The management panel and API: always over HTTPS (except loopback),
             // forwarded as-is to the local API.
             if !ssl && !ip.is_loopback() {
@@ -3004,8 +3021,6 @@ impl Edge {
             let hopped = sealed(PANEL_HOP);
             let is_node = cgi::is_fucf_node(ip, &self.store.snapshot().nodes);
             let from_node = hopped && is_node;
-            // another node syncing with this one by its address: answered here
-            let direct = sealed(SYNC_DIRECT) && is_node && req.uri().path().starts_with("/client/v4/replication/");
             let local = Target {
                 host: api.ip().to_string(),
                 alternates: Vec::new(),
@@ -3573,6 +3588,22 @@ pub fn with_script(page: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl Edge {
+    /// Is this another node of the fleet asking this very node, by its
+    /// address, for what the node keeps (`/client/v4/replication/...`: sync,
+    /// and what is gathered on read)? It proves itself with the fleet's seal
+    /// ([`SYNC_DIRECT`]: derived from the token or the edge secret) and comes
+    /// from a node's address; the API then checks its credential as for any
+    /// request. Asked under the panel's name where this node knows it (a
+    /// node started without one cannot tell, and goes by the seal).
+    fn asked_directly(&self, ip: IpAddr, req: &Request<Body>, host: &str) -> bool {
+        if !req.uri().path().starts_with("/client/v4/replication/") || self.panel.get().is_some_and(|(panel_host, _)| panel_host != host) {
+            return false;
+        }
+        let seals = [self.panel_seal.get(), self.panel_seal_also.get()];
+        let sealed = req.headers().get(SYNC_DIRECT).is_some_and(|v| seals.iter().flatten().any(|seal| crate::auth::ct_eq(v.as_bytes(), seal.as_bytes())));
+        sealed && cgi::is_fucf_node(ip, &self.store.snapshot().nodes)
+    }
+
     /// A panel request for the panel's node. When that node cannot be reached
     /// (gone, or cut off from here), this node's own API answers instead for
     /// a minute: every peer holds the accounts and the configuration, and

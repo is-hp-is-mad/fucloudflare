@@ -3348,6 +3348,45 @@ async fn a_node_named_by_its_address_answers_sync_itself() {
     assert!(tried());
 }
 
+/// An accelerate node serves only the hosts of its allowlist, and the
+/// panel's name is not one of them: what another node asks it directly
+/// (sealed, from a node's address, `/replication/...`) reaches its own API
+/// all the same, with or without the panel's name known here. Before, the
+/// allowlist answered 403, and the node was missing from everything that is
+/// gathered on read.
+#[tokio::test]
+async fn an_accelerate_node_answers_what_another_node_asks_it_directly() {
+    // started without the panel's name, and started with it
+    for knows_panel in [false, true] {
+        let env = setup().await;
+        let _ = env.edge.node_name.set("acc1".into());
+        env.edge.accelerate.store(true, Ordering::Relaxed);
+        env.store.save_node(None, json!({ "name": "acc1", "ipv4": "192.0.2.10", "role": "accelerate", "accel_hosts": ["www.example.com"] })).unwrap();
+        let _ = env.edge.own_api.set(([127, 0, 0, 1], env.origin_port).into());
+        let _ = env.edge.panel_seal.set("seal".into());
+        if knows_panel {
+            let _ = env.edge.panel.set(("panel.example.net".to_string(), ([127, 0, 0, 1], env.origin_port).into()));
+        }
+        const VIEW: &str = "/client/v4/replication/view?kind=launch";
+        const SEAL: &str = "fucf-sync-direct: seal\r\n";
+        let ask = |host: &'static str, uri: &'static str, extra: &'static str| send(&env, "GET", host, uri, extra, "");
+        // sealed, but not from a node of the fleet: the allowlist holds
+        assert_eq!(ask("panel.example.net", VIEW, SEAL).await.status, 403, "panel known: {knows_panel}");
+        env.store.save_node(None, json!({ "name": "peer", "ipv4": "127.0.0.1" })).unwrap();
+        // sealed, from a node: this node's own API answers
+        let r = ask("panel.example.net", VIEW, SEAL).await;
+        assert!(r.status == 200 && r.body.contains("origin=main GET /client/v4/replication/view?kind=launch host=panel.example.net"), "panel known: {knows_panel}: {} {}", r.status, r.body);
+        // no seal, another seal, another part of the API: the allowlist, as for anybody
+        assert_eq!(ask("panel.example.net", VIEW, "").await.status, 403);
+        assert_eq!(ask("panel.example.net", VIEW, "fucf-sync-direct: other\r\n").await.status, 403);
+        assert_eq!(ask("panel.example.net", "/client/v4/zones", SEAL).await.status, 403);
+        // a node that knows the panel's name is asked under it, and under no other
+        assert_eq!(ask("other.example.net", VIEW, SEAL).await.status, if knows_panel { 403 } else { 200 });
+        // what the allowlist names is served as before
+        assert_eq!(get(&env, "www.example.com", "/ok").await.status, 200);
+    }
+}
+
 #[tokio::test]
 async fn every_answered_request_lands_in_the_request_log() {
     let env = setup().await;
