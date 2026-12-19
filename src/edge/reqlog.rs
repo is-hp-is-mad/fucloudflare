@@ -496,6 +496,8 @@ pub enum NodeMiss {
     /// This node cannot speak for the fleet (an accelerate node, or no
     /// panel name to reach the others under).
     NotHere,
+    /// It answered more than one answer may weigh (crate::fleetview): not read.
+    TooLarge,
 }
 
 impl NodeMiss {
@@ -509,6 +511,7 @@ impl NodeMiss {
             NodeMiss::NoAddress => "no_address",
             NodeMiss::Offline => "offline",
             NodeMiss::NotHere => "not_here",
+            NodeMiss::TooLarge => "too_large",
         }
     }
 }

@@ -216,6 +216,16 @@ pub fn query_count(zone_id: &str) -> QueryCount {
     QUERIES.lock().unwrap().get(zone_id).cloned().unwrap_or_default()
 }
 
+/// Tests: this node answered `n` queries of `qtype` for the zone, all found.
+#[cfg(test)]
+pub(crate) fn counted_for_test(zone_id: &str, qtype: &str, n: u64) {
+    let mut queries = QUERIES.lock().unwrap();
+    let count = queries.entry(zone_id.to_string()).or_default();
+    count.total += n;
+    *count.by_type.entry(qtype.to_string()).or_default() += n;
+    *count.by_rcode.entry("NOERROR".to_string()).or_default() += n;
+}
+
 /// Query types counted by name per zone; the rest (whatever numbers a
 /// client makes up) count together as `other`.
 const MAX_COUNTED_TYPES: usize = 32;

@@ -77,6 +77,12 @@ impl Health {
         self.checks.lock().unwrap().retain(|key, _| live.contains(key));
     }
 
+    /// Tests: a check of an address of `name` in `zone` came out so.
+    #[cfg(test)]
+    pub(crate) fn settled_for_test(&self, zone: &str, name: &str, addr: &str, outcome: Result<u16, String>) {
+        self.settle(&(zone.to_string(), name.to_string(), addr.to_string()), outcome);
+    }
+
     /// What this node's checks say about the origins of a zone.
     pub fn report(&self, zone: &str) -> Value {
         let checks = self.checks.lock().unwrap();

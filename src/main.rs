@@ -21,6 +21,7 @@ mod fuzz;
 mod perf;
 mod fleet;
 mod fleetkey;
+mod fleetview;
 mod withheld;
 mod geo;
 mod geo_cn;
@@ -1665,6 +1666,7 @@ async fn main() -> anyhow::Result<()> {
         sync,
         providers: vec![kv_store.clone(), d1_store.clone()],
         edge,
+        views: Default::default(),
     });
     // whether a zone may have private origins follows its owner's role
     // (store::Zone::restricted_origins): at the start, when the accounts

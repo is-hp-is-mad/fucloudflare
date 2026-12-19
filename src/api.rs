@@ -65,6 +65,10 @@ pub struct ApiState {
     pub providers: Vec<Arc<dyn crate::sync::SyncProvider>>,
     /// Edge runtime (for Workers KV / D1 / scheduled execution).
     pub edge: Arc<crate::edge::Edge>,
+    /// What was gathered from the fleet lately for somebody who looked
+    /// (crate::fleetview): the same question is not asked of every node twice
+    /// within seconds.
+    pub views: crate::fleetview::Memo,
 }
 
 impl ApiState {
@@ -164,6 +168,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/replication/state", get(replication_state))
         .route("/replication/whoami", get(replication_whoami))
         .route("/replication/reqlog", get(replication_reqlog))
+        .route("/replication/view", get(replication_view).post(replication_view).layer(axum::extract::DefaultBodyLimit::max(crate::workers::analytics_engine::MAX_SQL_BYTES + 1024)))
         .route("/replication/mail", post(replication_mail).layer(axum::extract::DefaultBodyLimit::max(crate::mail_out::MAX_HANDED)))
         .route("/replication/report", post(replication_report).layer(axum::extract::DefaultBodyLimit::max(32 << 20)))
         .route("/replication/storage", post(replication_storage).layer(axum::extract::DefaultBodyLimit::max(48 << 20)))
@@ -860,6 +865,8 @@ fn accelerate_may(method: &axum::http::Method, path: &str) -> bool {
                 || path == "/replication/whoami"
                 // only an accelerate node's own log, asked with its own name (the handler checks)
                 || path == "/replication/reqlog"
+                // and what else an accelerate node keeps for itself, asked the same way
+                || path == "/replication/view"
                 || path.strip_prefix("/releases/").and_then(|rest| rest.strip_suffix("/binary")).is_some_and(|sha| !sha.is_empty() && !sha.contains('/'))
         }
         // its Workers' KV and D1 writes, sent on to their primaries
@@ -3354,30 +3361,70 @@ fn analytics_engine_routes() -> Router<Arc<ApiState>> {
 }
 
 /// The body is the SQL itself, as at Cloudflare, and so is the answer:
-/// ClickHouse's JSON (or JSONEachRow) without the API's envelope. The
-/// answer is this node's points only; `?node=` names the node the caller
-/// expects, and another node's name is refused rather than answered with
-/// this node's numbers.
-async fn analytics_engine_sql(State(st): St, Query(q): Params, bytes: Bytes) -> Result<Response, ApiError> {
-    use crate::workers::analytics_engine::QueryError;
+/// ClickHouse's JSON (or JSONEachRow) without the API's envelope. Every
+/// node keeps the points its own Workers wrote, and the answer is this
+/// node's unless the call says otherwise: `?node=NAME` has that node answer
+/// (asked when the call comes, [`fleet_views`]), and `?fleet=1` every node,
+/// each with its own points: `{ fleet, node, nodes, answers: [{ node, meta,
+/// data, rows } or { node, error }] }`, always as JSON. Nothing is added up
+/// across nodes: a `count()` is each node's count.
+async fn analytics_engine_sql(State(st): St, Query(mut q): Params, bytes: Bytes) -> Result<Response, ApiError> {
+    use crate::fleetview::Kind;
     let me = st.node();
-    if q.get("node").is_some_and(|n| !n.is_empty() && *n != me) {
-        return Err(bad(format!("this node ({me}) answers with its own points only: send the query to that node")));
+    let fleet = crate::fleetview::wants_fleet(&mut q).map_err(bad)?;
+    let only = crate::fleetview::wants_node(&mut q).filter(|n| fleet || !n.eq_ignore_ascii_case(&me));
+    if !fleet && only.is_none() {
+        let sql = String::from_utf8(bytes.to_vec()).map_err(|_| bad("the query must be UTF-8 text"))?;
+        let answer = st.edge.analytics_engine.clone().query_async(sql).await.map_err(analytics_engine_error)?;
+        let (body, content_type) = answer.body(&me);
+        return Ok(([(header::CONTENT_TYPE, content_type)], body).into_response());
     }
-    let sql = String::from_utf8(bytes.to_vec()).map_err(|_| bad("the query must be UTF-8 text"))?;
-    let answer = st.edge.analytics_engine.clone().query_async(sql).await.map_err(|e| match e {
+    if std::str::from_utf8(&bytes).is_err() {
+        return Err(bad("the query must be UTF-8 text"));
+    }
+    let views = fleet_views(&st, Kind::AnalyticsEngineSql, &[], Some(bytes), only.as_deref()).await?;
+    if !fleet {
+        // one node, named: its answer as it would give it itself, or why there is none
+        let (name, view) = views.into_iter().next().ok_or_else(|| bad("no node was asked"))?;
+        let mut answer = view.map_err(|miss| ApiError(StatusCode::BAD_GATEWAY, 1000, format!("node {name} did not answer the query ({})", miss.as_str())))?;
+        if let Some(message) = answer["error"].as_str() {
+            let status = answer["status"].as_u64().and_then(|s| StatusCode::from_u16(s as u16).ok()).unwrap_or(StatusCode::BAD_REQUEST);
+            return Err(ApiError(status, 1000, format!("node {name}: {message}")));
+        }
+        answer["node"] = json!(name);
+        if answer["format"] == "JSONEachRow" {
+            let lines: String = answer["data"].as_array().into_iter().flatten().map(|row| format!("{row}\n")).collect();
+            return Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], lines).into_response());
+        }
+        return Ok(([(header::CONTENT_TYPE, "application/json")], answer.to_string()).into_response());
+    }
+    let answer = json!({ "fleet": true, "node": me, "nodes": crate::fleetview::nodes(&views, &me), "answers": crate::fleetview::by_node(&views) });
+    Ok(([(header::CONTENT_TYPE, "application/json")], answer.to_string()).into_response())
+}
+
+/// Why a query of Analytics Engine was not answered, as the API says it.
+fn analytics_engine_error(e: crate::workers::analytics_engine::QueryError) -> ApiError {
+    use crate::workers::analytics_engine::QueryError;
+    match e {
         QueryError::Off => ApiError(StatusCode::SERVICE_UNAVAILABLE, 1000, "Analytics Engine is off on this node (accelerate nodes keep no points)".into()),
         QueryError::Busy => ApiError(StatusCode::TOO_MANY_REQUESTS, 1000, "too many Analytics Engine queries are running on this node: try again in a moment".into()),
         QueryError::TimedOut => bad(format!("the query ran longer than {} seconds", crate::workers::analytics_engine::QUERY_TIME.as_secs())),
         QueryError::Refused(m) => bad(m),
-    })?;
-    let (body, content_type) = answer.body(&me);
-    Ok(([(header::CONTENT_TYPE, content_type)], body).into_response())
+    }
 }
 
-async fn analytics_engine_status(State(st): St) -> ApiResult {
+/// Whether this node keeps points, how many, and its counters. With
+/// `?fleet=1` every node's (`by_node`), asked when the call comes.
+async fn analytics_engine_status(State(st): St, Query(mut q): Params) -> ApiResult {
+    let me = st.node();
     let mut status = st.edge.analytics_engine.status();
-    status["node"] = json!(st.node());
+    status["node"] = json!(me);
+    if crate::fleetview::wants_fleet(&mut q).map_err(bad)? {
+        let views = fleet_views(&st, crate::fleetview::Kind::AnalyticsEngine, &[], None, None).await?;
+        status["fleet"] = json!(true);
+        status["nodes"] = crate::fleetview::nodes(&views, &me);
+        status["by_node"] = json!(crate::fleetview::by_node(&views));
+    }
     ok(status)
 }
 
@@ -3670,8 +3717,22 @@ async fn patch_cache_reserve(st: St, Path(zone_id): Path<String>, bytes: Bytes) 
 // ------------------------------------------------------------- e-mail ----
 
 /// This node's side of mail routing: the listener, its names, where it
-/// hands mail on, and what came through lately.
-async fn email_status(State(st): St) -> ApiResult {
+/// hands mail on, and what came through lately. Every node keeps the mail
+/// that went through it and tells no other; with `?fleet=1` (or
+/// `?node=NAME`) every node (or that one) is asked now: `by_node` (each
+/// node's listener and how it sends) and `activity` of them all, the newest
+/// first, each entry with its `node` (crate::fleetview::mail). `limit`
+/// (50; at most 200) and `domain` (mail from or to it alone) cut what each
+/// node gives.
+async fn email_status(State(st): St, Query(mut q): Params) -> ApiResult {
+    let (fleet, only) = (crate::fleetview::wants_fleet(&mut q).map_err(bad)?, crate::fleetview::wants_node(&mut q));
+    if fleet || only.is_some() {
+        let limit = crate::fleetview::mail_limit(&q).map_err(bad)?;
+        let mut params = vec![("limit".to_string(), limit.to_string())];
+        params.extend(crate::fleetview::mail_domain(&q).map_err(bad)?.map(|d| ("domain".to_string(), d)));
+        let views = fleet_views(&st, crate::fleetview::Kind::Mail, &params, None, only.as_deref()).await?;
+        return ok(crate::fleetview::mail(&views, &st.node(), limit));
+    }
     let mut v = st.mail.as_ref().map(|m| m.status()).unwrap_or_else(|| {
         json!({ "listening": Value::Null, "hosts": [], "relay": Value::Null })
     });
@@ -5199,8 +5260,8 @@ async fn request_log(State(st): St, Path(zone_id): Path<String>, Query(mut q): P
 
 /// Every node's page of a zone's log (or one node's), merged
 /// (crate::edge::reqlog::merge_fleet). This node reads its own; the others
-/// are asked at once, each at its own address under the panel's name, with
-/// its cursor, and given [`crate::edge::reqlog::NODE_TIMEOUT`].
+/// are asked at once ([`ask_node`]), each with its cursor, and given
+/// [`crate::edge::reqlog::NODE_TIMEOUT`].
 async fn fleet_request_log(
     st: &Arc<ApiState>,
     zone_id: &str,
@@ -5209,21 +5270,71 @@ async fn fleet_request_log(
     before: &std::collections::BTreeMap<String, u64>,
     only: Option<&str>,
 ) -> Result<Value, ApiError> {
-    use crate::edge::reqlog::NodeMiss;
     let me = st.node().to_ascii_lowercase();
-    let snap = st.store.snapshot();
-    let others: Vec<&crate::items::EdgeNode> = snap.nodes.iter().filter(|n| n.enabled && !n.name.eq_ignore_ascii_case(&me)).collect();
-    if let Some(name) = only.filter(|n| *n != me) {
-        if !others.iter().any(|n| n.name.eq_ignore_ascii_case(name)) {
-            return Err(bad(format!("no node named '{name}' serves requests")));
-        }
-    }
+    let others = fleet_others(st, &me, only)?;
     let wanted = |name: &str| only.is_none_or(|o| o.eq_ignore_ascii_case(name));
     let mut pages: Vec<(String, crate::edge::reqlog::NodePage)> = Vec::new();
     if wanted(&me) {
         let mut own = query.clone();
         own.since = before.get(&me).copied();
         pages.push((me.clone(), Ok(st.edge.reqlog.answer(&own, &me))));
+    }
+    pages.extend(others.missing.into_iter().map(|(name, miss)| (name, Err(miss))));
+    let mut asks = Vec::new();
+    for node in others.reached {
+        let mut params: Vec<(String, String)> = filters.iter().map(|(k, v)| (k.clone(), v.trim().to_string())).collect();
+        params.push(("zone".into(), zone_id.to_string()));
+        params.push(("limit".into(), query.limit.to_string()));
+        if let Some(seq) = before.get(&node.name) {
+            params.push(("since".into(), seq.to_string()));
+        }
+        let ask = Ask { uri: format!("/client/v4/replication/reqlog?{}", query_string(&params)), sql: None, most: REQLOG_PAGE_MAX, within: crate::edge::reqlog::NODE_TIMEOUT, what: "request log" };
+        let st = st.clone();
+        asks.push(async move {
+            let (name, page) = ask_node(st, node, ask).await;
+            // a page of a log, and nothing else
+            (name, page.and_then(|page| if page["entries"].is_array() { Ok(page) } else { Err(crate::fleetview::NodeMiss::Mismatch) }))
+        });
+    }
+    pages.extend(crate::sync::futures_join_all(asks).await);
+    Ok(crate::edge::reqlog::merge_fleet(pages, before, query.limit, &me))
+}
+
+/// The most one node's page of a request log may weigh (a page is 1000
+/// entries at most).
+const REQLOG_PAGE_MAX: usize = 4 << 20;
+
+/// A node of the fleet, as the node that gathers reaches it.
+struct Reached {
+    name: String,
+    addrs: Vec<std::net::IpAddr>,
+    accelerate: bool,
+    /// The panel's name (which a node's certificate is for), at whose place
+    /// each of the node's addresses is put in turn.
+    template: crate::edge::upstream::Target,
+}
+
+/// The other nodes of the fleet for a look at what each holds on its own:
+/// those that are asked, and those that are not, with why.
+struct Others {
+    reached: Vec<Reached>,
+    missing: Vec<(String, crate::fleetview::NodeMiss)>,
+}
+
+/// The enabled nodes besides this one (`me`, lower case), or `only` the one
+/// named: each to be asked at its own addresses under the panel's name, or
+/// left out for a reason that needs no asking (this node cannot speak for
+/// the fleet, the node has not been heard of for ten minutes, the fleet has
+/// no address for it). `only` naming this node leaves nobody; naming nobody
+/// that serves requests is an error.
+fn fleet_others(st: &ApiState, me: &str, only: Option<&str>) -> Result<Others, ApiError> {
+    use crate::fleetview::NodeMiss;
+    let snap = st.store.snapshot();
+    let others: Vec<&crate::items::EdgeNode> = snap.nodes.iter().filter(|n| n.enabled && !n.name.eq_ignore_ascii_case(me)).collect();
+    if let Some(name) = only.filter(|n| !n.eq_ignore_ascii_case(me)) {
+        if !others.iter().any(|n| n.name.eq_ignore_ascii_case(name)) {
+            return Err(bad(format!("no node named '{name}' serves requests")));
+        }
     }
     // only a node that holds the fleet's token reaches the others, under the panel's name
     let holds_token = crate::fleetkey::Secrets::new(&st.token).token.is_some();
@@ -5232,51 +5343,58 @@ async fn fleet_request_log(
         .as_deref()
         .filter(|_| holds_token && !st.role.is_accelerate())
         .and_then(|host| crate::edge::upstream::Target::from_url(&format!("https://{host}")).ok());
-    let mut asks = Vec::new();
-    for n in others.iter().filter(|n| wanted(&n.name)) {
+    let mut out = Others { reached: Vec::new(), missing: Vec::new() };
+    for n in others.iter().filter(|n| only.is_none_or(|o| o.eq_ignore_ascii_case(&n.name))) {
         let name = n.name.to_ascii_lowercase();
-        let Some(panel) = panel.clone() else {
-            pages.push((name, Err(NodeMiss::NotHere)));
+        let Some(template) = panel.clone() else {
+            out.missing.push((name, NodeMiss::NotHere));
             continue;
         };
         if st.fleet.silence(&name).is_some_and(|quiet| quiet > std::time::Duration::from_secs(600)) {
-            pages.push((name, Err(NodeMiss::Offline)));
+            out.missing.push((name, NodeMiss::Offline));
             continue;
         }
         let addrs: Vec<std::net::IpAddr> = [n.ipv4.map(std::net::IpAddr::V4), n.ipv6.map(std::net::IpAddr::V6)].into_iter().flatten().collect();
         if addrs.is_empty() {
-            pages.push((name, Err(NodeMiss::NoAddress)));
+            out.missing.push((name, NodeMiss::NoAddress));
             continue;
         }
-        let mut params: Vec<(String, String)> = filters.iter().map(|(k, v)| (k.clone(), v.trim().to_string())).collect();
-        params.push(("zone".into(), zone_id.to_string()));
-        params.push(("limit".into(), query.limit.to_string()));
-        if let Some(seq) = before.get(&name) {
-            params.push(("since".into(), seq.to_string()));
-        }
         let accelerate = st.fleet.role(&name) == "accelerate";
-        asks.push(ask_node_log(st.clone(), name, addrs, accelerate, panel, params));
+        out.reached.push(Reached { name, addrs, accelerate, template });
     }
-    pages.extend(crate::sync::futures_join_all(asks).await);
-    Ok(crate::edge::reqlog::merge_fleet(pages, before, query.limit, &me))
+    Ok(out)
 }
 
-/// One node's page of a zone's log (`GET /replication/reqlog` on it),
-/// spoken to at each of its addresses in turn (`template`: the panel's
-/// name, which its certificate is for), as a peer is for sync: with the fleet's token,
-/// or the accelerate credential of its name for an accelerate node (which
-/// may not hold the token). Why it failed is kept here, in this node's log;
-/// the answer says only what kind of failure it was.
-async fn ask_node_log(
-    st: Arc<ApiState>,
-    name: String,
-    addrs: Vec<std::net::IpAddr>,
-    accelerate: bool,
-    template: crate::edge::upstream::Target,
-    params: Vec<(String, String)>,
-) -> (String, crate::edge::reqlog::NodePage) {
-    use crate::edge::reqlog::NodeMiss;
+/// `k=v&k=v`, every key and value escaped.
+fn query_string(params: &[(String, String)]) -> String {
+    let esc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+    params.iter().map(|(k, v)| format!("{}={}", esc(k), esc(v))).collect::<Vec<_>>().join("&")
+}
+
+/// What a node is asked: the call (a `GET`, or a `POST` of `sql`), how
+/// much it may answer and how long it may take; `what` names it in this
+/// node's log.
+#[derive(Clone)]
+struct Ask {
+    uri: String,
+    sql: Option<Bytes>,
+    most: usize,
+    within: std::time::Duration,
+    what: &'static str,
+}
+
+/// Ask one node for what it alone holds (a `/replication/...` call on it):
+/// spoken to at each of its addresses in turn under the panel's name, as a
+/// peer is for sync: with the fleet's token, or the accelerate credential of
+/// its name for an accelerate node (which may not hold the token). The
+/// answer is the call's `result`, taken only from the node itself (it names
+/// itself in it) and only up to `most` bytes. Why it failed is kept here, in
+/// this node's log; the answer says only what kind of failure it was.
+async fn ask_node(st: Arc<ApiState>, node: Reached, ask: Ask) -> (String, crate::fleetview::NodeView) {
+    use crate::fleetview::NodeMiss;
     use http_body_util::BodyExt;
+    let Reached { name, addrs, accelerate, template } = node;
+    let what = ask.what;
     let bearer = if accelerate {
         match crate::fleetkey::issue(&st.token, &name) {
             Ok(c) => c,
@@ -5286,46 +5404,48 @@ async fn ask_node_log(
         st.token.clone()
     };
     let seal = crate::fleetkey::direct_seal(&bearer);
-    let query: String = params
-        .iter()
-        .map(|(k, v)| format!("{}={}", percent_encoding::utf8_percent_encode(k, percent_encoding::NON_ALPHANUMERIC), percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let uri = format!("/client/v4/replication/reqlog?{query}");
-    let ask = async {
+    let asking = async {
         let mut miss = NodeMiss::Unreachable;
         for ip in &addrs {
             let mut target = template.clone();
             (target.host, target.alternates) = (ip.to_string(), Vec::new());
-            let req = hyper::Request::builder()
-                .method(hyper::Method::GET)
-                .uri(uri.as_str())
+            let mut req = hyper::Request::builder()
+                .method(if ask.sql.is_some() { hyper::Method::POST } else { hyper::Method::GET })
+                .uri(ask.uri.as_str())
                 .header("authorization", format!("Bearer {bearer}"))
                 .header("x-fucf-node-role", st.role.as_str())
-                .header(crate::edge::SYNC_DIRECT, seal.as_str())
-                .body(crate::edge::full(Vec::new()));
-            let Ok(req) = req else { return Err(NodeMiss::Refused) };
+                .header(crate::edge::SYNC_DIRECT, seal.as_str());
+            if ask.sql.is_some() {
+                req = req.header("content-type", "text/plain; charset=utf-8");
+            }
+            let sent = ask.sql.as_ref().map_or(0, |b| b.len()) as u64;
+            let Ok(req) = req.body(crate::edge::full(ask.sql.clone().unwrap_or_default())) else { return Err(NodeMiss::Refused) };
             let resp = match st.edge.upstream.send(&target, req).await {
                 Ok(resp) => resp,
                 Err(e) => {
-                    tracing::debug!(node = %name, "request log: {e:?}");
+                    tracing::debug!(node = %name, "{what}: {e:?}");
                     continue;
                 }
             };
             let status = resp.status();
-            let bytes = match resp.into_body().collect().await {
+            let bytes = match http_body_util::Limited::new(resp.into_body(), ask.most).collect().await {
                 Ok(b) => b.to_bytes(),
+                Err(e) if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() => {
+                    st.edge.limits.add_fleet_kind(crate::limits::FleetKind::View, sent + ask.most as u64);
+                    tracing::info!(node = %name, "{what}: the node answered more than {} bytes", ask.most);
+                    return Err(NodeMiss::TooLarge);
+                }
                 Err(e) => {
-                    tracing::debug!(node = %name, "request log: {e}");
+                    tracing::debug!(node = %name, "{what}: {e}");
                     continue;
                 }
             };
-            st.edge.limits.add_fleet_kind(crate::limits::FleetKind::Sync, bytes.len() as u64);
+            st.edge.limits.add_fleet_kind(crate::limits::FleetKind::View, sent + bytes.len() as u64);
             if status == StatusCode::NOT_FOUND {
                 return Err(NodeMiss::OldBuild);
             }
             if !status.is_success() {
-                tracing::info!(node = %name, "request log: the node answered {status}");
+                tracing::info!(node = %name, "{what}: the node answered {status}");
                 miss = NodeMiss::Refused;
                 continue;
             }
@@ -5333,17 +5453,169 @@ async fn ask_node_log(
                 Ok(v) => v,
                 Err(_) => return Err(NodeMiss::Refused),
             };
-            let page = v["result"].take();
+            let result = v["result"].take();
             // whoever answers under this address must be that node (not the panel's, passed on)
-            if !page["node"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&name)) || !page["entries"].is_array() {
+            if !result["node"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&name)) {
                 return Err(NodeMiss::Mismatch);
             }
-            return Ok(page);
+            return Ok(result);
         }
         Err(miss)
     };
-    let page = tokio::time::timeout(crate::edge::reqlog::NODE_TIMEOUT, ask).await.unwrap_or(Err(NodeMiss::Timeout));
-    (name, page)
+    let answer = tokio::time::timeout(ask.within, asking).await.unwrap_or(Err(NodeMiss::Timeout));
+    (name, answer)
+}
+
+/// What every node holds of `kind` (crate::fleetview), gathered now: this
+/// node's own view ([`local_view`]) and every other node's (or `only` the
+/// one named), each asked at once for `GET /replication/view` (a query:
+/// `POST`, with `sql`). What was gathered answers the same question for a
+/// few seconds more (crate::fleetview::Memo); a query is always run.
+async fn fleet_views(
+    st: &Arc<ApiState>,
+    kind: crate::fleetview::Kind,
+    params: &[(String, String)],
+    sql: Option<Bytes>,
+    only: Option<&str>,
+) -> Result<crate::fleetview::Views, ApiError> {
+    let me = st.node().to_ascii_lowercase();
+    let others = fleet_others(st, &me, only)?;
+    let key = sql.is_none().then(|| crate::fleetview::memo_key(kind, params, only));
+    if let Some(held) = key.as_deref().and_then(|key| st.views.get(key)) {
+        return Ok(held);
+    }
+    let views = gather_views(st, kind, params, sql, others, only.is_none_or(|o| o.eq_ignore_ascii_case(&me)).then_some(me.as_str())).await;
+    if let Some(key) = key {
+        st.views.put(key, &views);
+    }
+    Ok(views)
+}
+
+/// Ask `others` for their views of `kind`, all at once, and read this
+/// node's own (as `own` names it) unless it is not wanted.
+async fn gather_views(
+    st: &Arc<ApiState>,
+    kind: crate::fleetview::Kind,
+    params: &[(String, String)],
+    sql: Option<Bytes>,
+    others: Others,
+    own: Option<&str>,
+) -> crate::fleetview::Views {
+    let asked: HashMap<String, String> = params.iter().cloned().collect();
+    let mut views: crate::fleetview::Views = Vec::new();
+    if let Some(me) = own {
+        // this node's own, as the others give theirs: what it cannot give is said like theirs
+        let own = local_view(st, kind, &asked, sql.as_deref()).await;
+        views.push((me.to_string(), own.map_err(|_| crate::fleetview::NodeMiss::Refused)));
+    }
+    views.extend(others.missing.into_iter().map(|(name, miss)| (name, Err(miss))));
+    let mut query: Vec<(String, String)> = params.to_vec();
+    query.push(("kind".into(), kind.as_str().to_string()));
+    let ask = Ask { uri: format!("/client/v4/replication/view?{}", query_string(&query)), sql, most: kind.reply_max(), within: kind.timeout(), what: kind.as_str() };
+    let asks: Vec<_> = others
+        .reached
+        .into_iter()
+        .map(|node| {
+            let (st, ask) = (st.clone(), ask.clone());
+            async move {
+                let (name, answer) = ask_node(st, node, ask).await;
+                // the view of the kind that was asked for
+                let view = answer.and_then(|mut r| if r["kind"] == kind.as_str() { Ok(r["view"].take()) } else { Err(crate::fleetview::NodeMiss::Mismatch) });
+                (name, view)
+            }
+        })
+        .collect();
+    views.extend(crate::sync::futures_join_all(asks).await);
+    views
+}
+
+/// What this node itself holds of `kind`, as `GET /replication/view` gives
+/// it to the node that gathers (and as that node reads its own). `q` is the
+/// question: `zone` for a view of a zone, `limit` and `domain` for mail.
+async fn local_view(st: &Arc<ApiState>, kind: crate::fleetview::Kind, q: &HashMap<String, String>, sql: Option<&[u8]>) -> Result<Value, ApiError> {
+    use crate::fleetview::Kind;
+    let zone = || -> Result<String, ApiError> {
+        let zone = q.get("zone").map(|z| z.trim().to_string()).unwrap_or_default();
+        if zone.is_empty() || zone.len() > 64 || !zone.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(bad("'zone' must be a zone id"));
+        }
+        Ok(zone)
+    };
+    Ok(match kind {
+        Kind::DnsAnalytics => {
+            let mut v = serde_json::to_value(crate::dns::resolver::query_count(&zone()?)).unwrap_or_default();
+            v["since"] = json!(st.started_at);
+            v
+        }
+        Kind::OriginHealth => st.edge.origins.report(&zone()?),
+        Kind::LeakedPasswords => json!({ "table_entries": st.edge.leaked_passwords.get().map(|t| t.entries()) }),
+        Kind::AnalyticsEngine => st.edge.analytics_engine.status(),
+        Kind::AnalyticsEngineSql => {
+            let sql = sql.ok_or_else(|| bad("the query is the body"))?;
+            let sql = String::from_utf8(sql.to_vec()).map_err(|_| bad("the query must be UTF-8 text"))?;
+            // why a query was not answered is part of the node's answer: the node that
+            // gathers passes it on in the node's own words
+            match st.edge.analytics_engine.clone().query_async(sql).await.map_err(analytics_engine_error) {
+                Ok(answer) => answer.json(),
+                Err(ApiError(status, _, message)) => json!({ "error": message, "status": status.as_u16() }),
+            }
+        }
+        Kind::Mail => {
+            let (limit, domain) = (crate::fleetview::mail_limit(q).map_err(bad)?, crate::fleetview::mail_domain(q).map_err(bad)?);
+            let mut v = st.mail.as_ref().map(|m| m.status()).unwrap_or_else(|| json!({ "listening": Value::Null, "hosts": [], "relay": Value::Null }));
+            let all = st.mail.as_ref().map(|m| m.activity()).unwrap_or_default();
+            v["activity"] = Value::Array(crate::fleetview::mail_activity(all, domain.as_deref(), limit));
+            v["outbound"] = st.sending().map_or(Value::Null, |o| o.status());
+            v
+        }
+        Kind::Launch => launch_view(st),
+    })
+}
+
+/// What this node was started with, and the data it loaded then: none of it
+/// is configuration, so none of it syncs, and a change takes a restart of
+/// that node.
+fn launch_view(st: &ApiState) -> Value {
+    let geo = st.edge.geo.get();
+    json!({
+        "role": st.role.as_str(),
+        "build": env!("CARGO_PKG_VERSION"),
+        "exe": st.releases.updater.own(),
+        "started_at": st.started_at,
+        "cname_base": st.cname_base,
+        "panel_host": st.panel_host,
+        "edge_ips": st.edge_ips,
+        "name_servers": st.store.launch_name_servers(),
+        "listeners": st.info.listeners,
+        "release_key": st.releases.updater.enabled(),
+        "mail_listening": st.mail.as_ref().and_then(|m| m.status()["listening"].as_str().map(String::from)),
+        "geoip": geo.is_some_and(|g| g.has_country_db()),
+        "cn_provinces": geo.is_some_and(|g| g.has_cn_db()),
+        "reputation_lists": st.edge.reputation.get().map(|r| r.loaded().into_iter().map(|(name, n)| json!({ "name": name, "networks": n })).collect::<Vec<_>>()),
+        "leaked_password_entries": st.edge.leaked_passwords.get().map(|t| t.entries()),
+        "analytics_engine": st.edge.analytics_engine.enabled(),
+    })
+}
+
+/// `GET /replication/view?kind=...` (an Analytics Engine query: `POST`, the
+/// SQL as the body): what this node alone holds of one thing, for the node
+/// that gathers the fleet's ([`fleet_views`]). Only for the fleet: its
+/// token, or (on an accelerate node started with the token) the accelerate
+/// credential of this very node. The answer names the node and the kind.
+async fn replication_view(State(st): St, axum::Extension(who): Who, Query(mut q): Params, bytes: Bytes) -> ApiResult {
+    let me = st.node();
+    let fleet = who.via == Via::System || who.accelerate_node().is_some_and(|n| n.eq_ignore_ascii_case(&me));
+    if !fleet {
+        return Err(ApiError(StatusCode::FORBIDDEN, 9109, "only the fleet's nodes read each other's views".into()));
+    }
+    let kind = q.remove("kind").unwrap_or_default();
+    let kind = crate::fleetview::Kind::parse(kind.trim()).ok_or_else(|| bad("'kind' must be a view a node keeps for itself"))?;
+    let sql = (kind == crate::fleetview::Kind::AnalyticsEngineSql).then_some(&bytes[..]);
+    let view = local_view(&st, kind, &q, sql).await?;
+    let answer = ok(json!({ "node": me, "kind": kind.as_str(), "view": view }))?;
+    // counted as it leaves, about as large as it is on the way
+    st.limits.add_fleet_kind(crate::limits::FleetKind::View, serde_json::to_vec(&answer.0).map_or(0, |b| b.len()) as u64);
+    Ok(answer)
 }
 
 /// `GET /replication/reqlog`: this node's own page of a zone's request log,
@@ -5424,11 +5696,23 @@ async fn analytics_summary(State(st): St, axum::Extension(who): Who, Query(q): P
 /// beside them: how each name server resolves, the glue to keep at the
 /// registrar, the zones whose name servers are others, and what this node
 /// was started with. Administrators only.
-async fn get_system_settings(State(st): St, axum::Extension(who): Who) -> ApiResult {
+/// The settings the fleet shares, and what this node was started with
+/// (`this_node`). What a node was started with is its own and syncs
+/// nowhere; with `?fleet=1` every node is asked now for it (`launch`: each
+/// node's, see [`launch_view`]).
+async fn get_system_settings(State(st): St, axum::Extension(who): Who, Query(mut q): Params) -> ApiResult {
     if who.role != Role::Admin {
         return Err(ApiError(StatusCode::FORBIDDEN, 2010, "only administrators see the system settings".into()));
     }
-    ok(system_settings_view(&st))
+    let mut view = system_settings_view(&st);
+    if crate::fleetview::wants_fleet(&mut q).map_err(bad)? {
+        let me = st.node();
+        let views = fleet_views(&st, crate::fleetview::Kind::Launch, &[], None, None).await?;
+        view["fleet"] = json!(true);
+        view["fleet_nodes"] = crate::fleetview::nodes(&views, &me);
+        view["launch"] = json!(crate::fleetview::by_node(&views));
+    }
+    ok(view)
 }
 
 fn system_settings_view(st: &ApiState) -> Value {
@@ -6341,10 +6625,18 @@ async fn list_nodes(State(st): St) -> ApiResult {
     ok(Value::Array(nodes.collect()))
 }
 
-/// The DNS queries this node answered for the zone since it started, by type and by answer.
-async fn dns_analytics(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
+/// The DNS queries this node answered for the zone since it started, by
+/// type and by answer. Every node counts its own and none tells the others;
+/// with `?fleet=1` (or `?node=NAME`) every node (or that one) is asked now
+/// and the counts are added up (crate::fleetview::dns_analytics).
+async fn dns_analytics(State(st): St, Path(zone_id): Path<String>, Query(mut q): Params) -> ApiResult {
     st.store.get_zone(&zone_id)?;
-    ok(serde_json::to_value(crate::dns::resolver::query_count(&zone_id)).unwrap_or_default())
+    let (fleet, only) = (crate::fleetview::wants_fleet(&mut q).map_err(bad)?, crate::fleetview::wants_node(&mut q));
+    if !fleet && only.is_none() {
+        return ok(serde_json::to_value(crate::dns::resolver::query_count(&zone_id)).unwrap_or_default());
+    }
+    let views = fleet_views(&st, crate::fleetview::Kind::DnsAnalytics, &[("zone".into(), zone_id)], None, only.as_deref()).await?;
+    ok(crate::fleetview::dns_analytics(&views, &st.node()))
 }
 
 /// A zone's Page Shield settings (crate::edge::pageshield).
@@ -6399,10 +6691,21 @@ async fn web_analytics_summary(State(st): St, Path(zone_id): Path<String>, Query
 }
 
 /// A zone's leaked credential checks (crate::edge::credcheck), and the size
-/// of this node's table.
-async fn get_leaked_credential_checks(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
+/// of this node's table. Every node loads its own table when it starts;
+/// with `?fleet=1` every node is asked now for its table (`tables`: each
+/// node's `table_entries`, null without one).
+async fn get_leaked_credential_checks(State(st): St, Path(zone_id): Path<String>, Query(mut q): Params) -> ApiResult {
     let settings = st.store.get_zone(&zone_id)?.settings.leaked_credential_checks;
-    ok(crate::edge::credcheck::view(&settings, st.edge.leaked_passwords.get().map(|t| &**t)))
+    let mut view = crate::edge::credcheck::view(&settings, st.edge.leaked_passwords.get().map(|t| &**t));
+    if crate::fleetview::wants_fleet(&mut q).map_err(bad)? {
+        let me = st.node();
+        let views = fleet_views(&st, crate::fleetview::Kind::LeakedPasswords, &[], None, None).await?;
+        view["fleet"] = json!(true);
+        view["node"] = json!(me);
+        view["nodes"] = crate::fleetview::nodes(&views, &me);
+        view["tables"] = json!(crate::fleetview::by_node(&views));
+    }
+    ok(view)
 }
 
 /// Change them: the fields given (Cloudflare's `POST` sends `enabled` alone).
@@ -6454,10 +6757,19 @@ async fn list_ai_crawlers(State(st): St, Path(zone_id): Path<String>) -> ApiResu
     ok(crate::edge::aibots::crawlers())
 }
 
-/// What this node's health checks say about the zone's origins (see crate::edge::origins).
-async fn origin_health(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
+/// What this node's health checks say about the zone's origins (see
+/// crate::edge::origins). Every node checks for itself and keeps what it
+/// finds; with `?fleet=1` (or `?node=NAME`) every node (or that one) is
+/// asked now, and each origin comes with every node's result
+/// (crate::fleetview::origin_health).
+async fn origin_health(State(st): St, Path(zone_id): Path<String>, Query(mut q): Params) -> ApiResult {
     st.store.get_zone(&zone_id)?;
-    ok(st.edge.origins.report(&zone_id))
+    let (fleet, only) = (crate::fleetview::wants_fleet(&mut q).map_err(bad)?, crate::fleetview::wants_node(&mut q));
+    if !fleet && only.is_none() {
+        return ok(st.edge.origins.report(&zone_id));
+    }
+    let views = fleet_views(&st, crate::fleetview::Kind::OriginHealth, &[("zone".into(), zone_id)], None, only.as_deref()).await?;
+    ok(crate::fleetview::origin_health(&views, &st.node()))
 }
 
 async fn list_steering(State(st): St) -> ApiResult {
@@ -7137,6 +7449,7 @@ pub(crate) mod tests {
             sync: None,
             providers: vec![edge.kv.get().unwrap().clone(), edge.d1.get().unwrap().clone()],
             edge,
+            views: Default::default(),
         })
     }
 
@@ -9834,6 +10147,10 @@ pub(crate) mod tests {
             p
         };
 
+        let ask_node_log = |st: Arc<ApiState>, name: String, addrs: Vec<std::net::IpAddr>, accelerate: bool, template: crate::edge::upstream::Target, params: Vec<(String, String)>| {
+            let ask = Ask { uri: format!("/client/v4/replication/reqlog?{}", query_string(&params)), sql: None, most: REQLOG_PAGE_MAX, within: crate::edge::reqlog::NODE_TIMEOUT, what: "request log" };
+            ask_node(st, Reached { name, addrs, accelerate, template }, ask)
+        };
         let (name, page) = ask_node_log(au.clone(), "sgp".into(), here.clone(), false, template.clone(), params(None)).await;
         let page = page.unwrap();
         assert_eq!(name, "sgp");
@@ -9853,6 +10170,208 @@ pub(crate) mod tests {
         let closed = crate::edge::upstream::Target::from_url("http://127.0.0.1:9").unwrap();
         let (_, page) = ask_node_log(au.clone(), "sgp".into(), here.clone(), false, closed, params(None)).await;
         assert!(matches!(page, Err(NodeMiss::Unreachable | NodeMiss::Timeout)), "{page:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn what_a_node_keeps_for_itself_is_gathered_when_asked_and_given_to_the_fleet_only() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-views-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let zone = st.store.create_zone("example.com").unwrap();
+        let z = zone.id.clone();
+        crate::dns::resolver::counted_for_test(&z, "A", 3);
+        st.edge.origins.settled_for_test(&z, "www.example.com", "192.0.2.1", Ok(200));
+        st.store.save_node(None, json!({ "name": "sgp", "ipv4": "192.0.2.20" })).unwrap();
+        st.store.save_node(None, json!({ "name": "off", "ipv4": "192.0.2.21", "enabled": false })).unwrap();
+        let mut app = router(st.clone());
+        let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap()["result"].clone();
+        // without the panel's name this node cannot reach the others: it says so, and gives its own
+        let nodes_of = |r: &Value, key: &str| r[key].as_array().unwrap().iter().map(|n| (n["name"].clone(), n["ok"].clone(), n["error"].clone())).collect::<Vec<_>>();
+        let alone = vec![(json!("au"), json!(true), Value::Null), (json!("sgp"), json!(false), json!("not_here"))];
+
+        // the DNS queries: this node's as before, the fleet's when asked
+        let dns = format!("/client/v4/zones/{z}/dns_analytics");
+        let (sc, b) = call(&mut app, "GET", &dns, vec![]).await;
+        let r = json_of(&b);
+        assert_eq!((sc, r["total"].clone(), r.get("fleet")), (StatusCode::OK, json!(3), None), "{r}");
+        let (sc, b) = call(&mut app, "GET", &format!("{dns}?fleet=1"), vec![]).await;
+        let r = json_of(&b);
+        assert_eq!((sc, r["total"].clone(), r["by_type"].clone(), r["fleet"].clone()), (StatusCode::OK, json!(3), json!({ "A": 3 }), json!(true)), "{r}");
+        assert_eq!(r["by_node"], json!([{ "node": "au", "total": 3, "since": "2026-01-01T00:00:00Z" }]));
+        assert_eq!(nodes_of(&r, "nodes"), alone, "a disabled node is not asked");
+        // what was gathered answers the same question for a moment: the fleet is not asked twice
+        let key = crate::fleetview::memo_key(crate::fleetview::Kind::DnsAnalytics, &[("zone".to_string(), z.clone())], None);
+        assert_eq!(st.views.get(&key).map(|v| v.len()), Some(2));
+        crate::dns::resolver::counted_for_test(&z, "A", 1);
+        let (_, b) = call(&mut app, "GET", &format!("{dns}?fleet=1"), vec![]).await;
+        assert_eq!(json_of(&b)["total"], 3, "the same answer within the moment");
+        let (_, b) = call(&mut app, "GET", &format!("{dns}?node=au"), vec![]).await;
+        let r = json_of(&b);
+        assert_eq!((r["total"].clone(), r["nodes"].as_array().unwrap().len()), (json!(4), 1), "one node, asked for by name: {r}");
+        for bad in ["fleet=2", "node=nope"] {
+            let (sc, b) = call(&mut app, "GET", &format!("{dns}?{bad}"), vec![]).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+        }
+
+        // the origins: every node's own checks
+        let health = format!("/client/v4/zones/{z}/origins/health");
+        let (_, b) = call(&mut app, "GET", &health, vec![]).await;
+        assert_eq!(json_of(&b).as_array().unwrap().len(), 1, "this node's alone, as before");
+        let (sc, b) = call(&mut app, "GET", &format!("{health}?fleet=1"), vec![]).await;
+        let r = json_of(&b);
+        assert_eq!(sc, StatusCode::OK, "{r}");
+        assert_eq!((r["origins"][0]["name"].clone(), r["origins"][0]["healthy"].clone(), r["origins"][0]["checks"][0]["node"].clone()), (json!("www.example.com"), json!(true), json!("au")));
+        assert_eq!(nodes_of(&r, "nodes"), alone);
+
+        // the tables, the engines, the mail and the launch parameters of the nodes
+        let (_, b) = call(&mut app, "GET", &format!("/client/v4/zones/{z}/leaked-credential-checks?fleet=1"), vec![]).await;
+        let r = json_of(&b);
+        assert_eq!((r["enabled"].clone(), r["tables"].clone()), (json!(false), json!([{ "node": "au", "table_entries": null }])), "{r}");
+        assert_eq!(nodes_of(&r, "nodes"), alone);
+        let (_, b) = call(&mut app, "GET", &format!("/client/v4/zones/{z}/leaked-credential-checks"), vec![]).await;
+        assert!(json_of(&b).get("tables").is_none());
+        let (_, b) = call(&mut app, "GET", "/client/v4/analytics_engine/status?fleet=1", vec![]).await;
+        let r = json_of(&b);
+        assert_eq!((r["node"].clone(), r["by_node"][0]["node"].clone(), r["by_node"][0]["enabled"].clone()), (json!("au"), json!("au"), json!(false)), "{r}");
+        let (sc, b) = call(&mut app, "GET", "/client/v4/email/status?fleet=1&limit=5&domain=example.com", vec![]).await;
+        let r = json_of(&b);
+        assert_eq!((sc, r["activity"].clone(), r["by_node"][0]["node"].clone(), r["more"].clone()), (StatusCode::OK, json!([]), json!("au"), json!(false)), "{r}");
+        assert_eq!(nodes_of(&r, "nodes"), alone);
+        for bad in ["fleet=1&limit=0", "fleet=1&limit=201", "node=au&domain=not%20a%20name", "fleet=yes"] {
+            let (sc, b) = call(&mut app, "GET", &format!("/client/v4/email/status?{bad}"), vec![]).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+        }
+        let (_, b) = call(&mut app, "GET", "/client/v4/email/status", vec![]).await;
+        assert!(json_of(&b).get("by_node").is_none() && json_of(&b)["senders"].is_array(), "this node's alone, as before");
+        let (sc, b) = call(&mut app, "GET", "/client/v4/system/settings?fleet=1", vec![]).await;
+        let r = json_of(&b);
+        assert_eq!(sc, StatusCode::OK, "{r}");
+        assert_eq!((r["launch"][0]["node"].clone(), r["launch"][0]["role"].clone(), r["launch"][0]["started_at"].clone()), (json!("au"), json!("peer"), json!("2026-01-01T00:00:00Z")), "{r}");
+        assert_eq!((r["launch"][0]["geoip"].clone(), r["launch"][0]["release_key"].clone()), (json!(false), json!(false)));
+        assert_eq!(nodes_of(&r, "fleet_nodes"), alone);
+        let (_, b) = call(&mut app, "GET", "/client/v4/system/settings", vec![]).await;
+        assert!(json_of(&b).get("launch").is_none());
+
+        // what a node answers the one that gathers: its own view, named, for the fleet only
+        let view = format!("/client/v4/replication/view?kind=dns_analytics&zone={z}");
+        let (sc, b) = call(&mut app, "GET", &view, vec![]).await;
+        let r = json_of(&b);
+        assert_eq!((sc, r["node"].clone(), r["kind"].clone(), r["view"]["total"].clone()), (StatusCode::OK, json!("au"), json!("dns_analytics"), json!(4)), "{r}");
+        assert!(st.limits.usage().fleet_view_bytes > 0, "counted as what somebody looked at");
+        for kind in crate::fleetview::Kind::ALL.into_iter().filter(|k| *k != crate::fleetview::Kind::AnalyticsEngineSql) {
+            let (sc, b) = call(&mut app, "GET", &format!("/client/v4/replication/view?kind={}&zone={z}", kind.as_str()), vec![]).await;
+            assert_eq!((sc, json_of(&b)["kind"].clone()), (StatusCode::OK, json!(kind.as_str())), "{}", String::from_utf8_lossy(&b));
+        }
+        // a query nobody can answer here says so in the node's own words (the engine is off)
+        let (sc, b) = call(&mut app, "POST", "/client/v4/replication/view?kind=analytics_engine_sql", b"SELECT 1".to_vec()).await;
+        let r = json_of(&b);
+        assert_eq!((sc, r["view"]["status"].clone()), (StatusCode::OK, json!(503)), "{r}");
+        for bad in ["kind=everything", "kind=dns_analytics", "kind=origin_health&zone=a/b", "zone=x", "kind=mail&limit=0"] {
+            let (sc, b) = call(&mut app, "GET", &format!("/client/v4/replication/view?{bad}"), vec![]).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+        }
+        // an accelerate credential reads only the views of the node it names, and asks no query
+        for (name, want) in [("au", StatusCode::OK), ("tyo1", StatusCode::FORBIDDEN)] {
+            let bearer = format!("Bearer {}", crate::fleetkey::issue("test-token", name).unwrap());
+            let (sc, _, _) = call_raw(&mut app, "GET", &view, vec![("authorization", bearer.as_str())], vec![]).await;
+            assert_eq!(sc, want, "{name}");
+            let (sc, _, _) = call_raw(&mut app, "POST", "/client/v4/replication/view?kind=analytics_engine_sql", vec![("authorization", bearer.as_str())], b"SELECT 1".to_vec()).await;
+            assert_eq!(sc, StatusCode::FORBIDDEN, "{name}");
+        }
+        st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
+        let Login::Session(token, _) = st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() else { panic!("signed in") };
+        let bearer = format!("Bearer {token}");
+        let (sc, _, _) = call_raw(&mut app, "GET", &view, vec![("authorization", bearer.as_str())], vec![]).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "not even an administrator's session");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_node_gathers_what_another_keeps_over_a_real_connection() {
+        use crate::fleetview::{Kind, NodeMiss};
+        use crate::workers::analytics_engine::{Cell, DataPoint};
+        let dir = std::env::temp_dir().join(format!("fucf-api-gather-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("au")).unwrap();
+        std::fs::create_dir_all(dir.join("sgp")).unwrap();
+        let au = make_test_state(&dir.join("au"), crate::sync::NodeRole::Peer);
+        let Ok(mut sgp) = Arc::try_unwrap(make_test_state(&dir.join("sgp"), crate::sync::NodeRole::Peer)) else { panic!("one owner") };
+        sgp.node_name = Some("sgp".into());
+        sgp.started_at = "2026-02-02T00:00:00Z".into();
+        let mail = crate::mail::Mail::new(sgp.store.clone(), b"secret", vec!["mx.example.com".into()], None).unwrap();
+        mail.noted_for_test("a@example.org", "x@example.com", "forwarded");
+        mail.noted_for_test("b@example.org", "y@example.net", "rejected");
+        sgp.mail = Some(Arc::new(mail));
+        let sgp = Arc::new(sgp);
+        // the same origin: fine from au, down from sgp
+        let z = "zone-of-both";
+        au.edge.origins.settled_for_test(z, "www.example.com", "192.0.2.1", Ok(200));
+        for _ in 0..2 {
+            sgp.edge.origins.settled_for_test(z, "www.example.com", "192.0.2.1", Err("timed out".into()));
+        }
+        sgp.edge.analytics_engine.enable(&dir.join("sgp").join("analytics-engine.sqlite"), 90, 16).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for path in ["/a", "/b", "/c"] {
+            let p = DataPoint { dataset: "clicks".into(), timestamp: now, index: Cell::Text("example.com".into()), blobs: vec![Cell::Text(path.into())], doubles: vec![Some(1.0)] };
+            sgp.edge.analytics_engine.write(p, false);
+        }
+        sgp.edge.analytics_engine.flush().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = router(sgp.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let template = crate::edge::upstream::Target::from_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let reached = |name: &str, accelerate: bool| Reached { name: name.into(), addrs: vec!["127.0.0.1".parse().unwrap()], accelerate, template: template.clone() };
+        // sgp is asked; eu was not heard of for long, and is named without being asked
+        let others = || Others { reached: vec![reached("sgp", false)], missing: vec![("eu".into(), NodeMiss::Offline)] };
+        let zone = vec![("zone".to_string(), z.to_string())];
+
+        let views = gather_views(&au, Kind::OriginHealth, &zone, None, others(), Some("au")).await;
+        let r = crate::fleetview::origin_health(&views, "au");
+        assert_eq!((r["origins"][0]["healthy"].clone(), r["origins"][0]["down_on"].clone()), (json!(false), json!(["sgp"])), "{r}");
+        assert_eq!(r["origins"][0]["checks"].as_array().unwrap().iter().map(|c| (c["node"].clone(), c["detail"].clone())).collect::<Vec<_>>(), vec![(json!("au"), json!("HTTP 200")), (json!("sgp"), json!("timed out"))]);
+        assert_eq!(
+            r["nodes"],
+            json!([{ "name": "au", "ok": true, "self": true }, { "name": "eu", "ok": false, "error": "offline", "self": false }, { "name": "sgp", "ok": true, "self": false }])
+        );
+
+        // what each was started with is its own
+        let views = gather_views(&au, Kind::Launch, &[], None, others(), Some("au")).await;
+        let launch = crate::fleetview::by_node(&views);
+        assert_eq!(launch.iter().map(|n| (n["node"].clone(), n["started_at"].clone())).collect::<Vec<_>>(), vec![(json!("au"), json!("2026-01-01T00:00:00Z")), (json!("sgp"), json!("2026-02-02T00:00:00Z"))]);
+        assert_eq!((launch[0]["mail_listening"].clone(), launch[1]["analytics_engine"].clone()), (Value::Null, json!(true)));
+
+        // the mail that went through sgp, of one domain alone
+        let asked = vec![("limit".to_string(), "10".to_string()), ("domain".to_string(), "example.com".to_string())];
+        let views = gather_views(&au, Kind::Mail, &asked, None, others(), Some("au")).await;
+        let r = crate::fleetview::mail(&views, "au", 10);
+        assert_eq!(r["activity"].as_array().unwrap().iter().map(|e| (e["node"].clone(), e["to"].clone(), e["result"].clone())).collect::<Vec<_>>(), vec![(json!("sgp"), json!("x@example.com"), json!("forwarded"))], "{r}");
+        assert_eq!(r["by_node"][1]["hosts"], json!(["mx.example.com"]));
+
+        // a query: sgp answers with its own points, au (which keeps none) says why it cannot
+        let count = Bytes::from_static(b"SELECT COUNT() AS n FROM clicks");
+        let views = gather_views(&au, Kind::AnalyticsEngineSql, &[], Some(count.clone()), others(), Some("au")).await;
+        let answers = crate::fleetview::by_node(&views);
+        assert_eq!((answers[0]["node"].clone(), answers[0]["status"].clone()), (json!("au"), json!(503)), "{answers:?}");
+        assert_eq!((answers[1]["node"].clone(), answers[1]["data"].clone(), answers[1]["rows"].clone()), (json!("sgp"), json!([{ "n": 3 }]), json!(1)), "{answers:?}");
+        // one that is refused comes back in the node's own words
+        let views = gather_views(&au, Kind::AnalyticsEngineSql, &[], Some(Bytes::from_static(b"DELETE FROM clicks")), others(), None).await;
+        let answers = crate::fleetview::by_node(&views);
+        assert_eq!((answers.len(), answers[0]["status"].clone()), (1, json!(400)), "{answers:?}");
+        assert!(answers[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
+
+        // what crossed is counted on both sides, as its own kind
+        assert!(au.edge.limits.usage().fleet_view_bytes > 0 && sgp.limits.usage().fleet_view_bytes > 0);
+
+        // an answer over the cap is not read; another node's answer is not taken; nobody there is said so
+        let ask = |most: usize| Ask { uri: "/client/v4/replication/view?kind=launch".into(), sql: None, most, within: crate::fleetview::NODE_TIMEOUT, what: "launch" };
+        assert_eq!(ask_node(au.clone(), reached("sgp", false), ask(16)).await.1, Err(NodeMiss::TooLarge));
+        assert!(ask_node(au.clone(), reached("sgp", false), ask(crate::fleetview::REPLY_MAX)).await.1.is_ok());
+        assert!(ask_node(au.clone(), reached("sgp", true), ask(crate::fleetview::REPLY_MAX)).await.1.is_ok(), "an accelerate node's own credential opens its views");
+        assert_eq!(ask_node(au.clone(), reached("tyo", false), ask(crate::fleetview::REPLY_MAX)).await.1, Err(NodeMiss::Mismatch));
+        assert_eq!(ask_node(au.clone(), reached("tyo", true), ask(crate::fleetview::REPLY_MAX)).await.1, Err(NodeMiss::Refused));
+        let closed = Others { reached: vec![Reached { template: crate::edge::upstream::Target::from_url("http://127.0.0.1:9").unwrap(), ..reached("sgp", false) }], missing: Vec::new() };
+        let views = gather_views(&au, Kind::Launch, &[], None, closed, Some("au")).await;
+        assert!(views[0].1.is_ok() && matches!(views[1].1, Err(NodeMiss::Unreachable | NodeMiss::Timeout)), "{views:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -10967,8 +11486,18 @@ pub(crate) mod tests {
         let (sc, _, _) = call_raw(&mut app, "POST", &sql_url, vec![("authorization", admin.as_str())], vec![0xff, 0xfe]).await;
         assert_eq!(sc, StatusCode::BAD_REQUEST, "not UTF-8");
         let (sc, _, b) = call_raw(&mut app, "POST", &format!("{sql_url}?node=other-node"), vec![("authorization", admin.as_str())], b"SELECT 1".to_vec()).await;
-        assert_eq!(sc, StatusCode::BAD_REQUEST, "another node's points are not this node's");
-        assert!(String::from_utf8_lossy(&b).contains("(au)"));
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "a node nobody knows answers nothing");
+        assert!(String::from_utf8_lossy(&b).contains("other-node"));
+        // the fleet's answers: each node's own, and here this node alone
+        let (sc, h, b) = call_raw(&mut app, "POST", &format!("{sql_url}?fleet=1"), vec![("authorization", admin.as_str())], b"SELECT count(*) AS n FROM clicks FORMAT JSONEachRow".to_vec()).await;
+        assert_eq!((sc, h.get("content-type").unwrap().to_str().unwrap()), (StatusCode::OK, "application/json"), "{}", String::from_utf8_lossy(&b));
+        let v = json_of(&b);
+        assert_eq!((v["fleet"].clone(), v["answers"][0]["node"].clone(), v["answers"][0]["data"].clone()), (json!(true), json!("au"), json!([{ "n": 3 }])), "{v}");
+        assert_eq!(v["nodes"], json!([{ "name": "au", "ok": true, "self": true }]));
+        let (sc, _, b) = call_raw(&mut app, "POST", &format!("{sql_url}?fleet=1"), vec![("authorization", admin.as_str())], b"DELETE FROM clicks".to_vec()).await;
+        assert_eq!((sc, json_of(&b)["answers"][0]["status"].clone()), (StatusCode::OK, json!(400)), "each node says for itself why it does not answer");
+        let (sc, _, _) = call_raw(&mut app, "POST", &format!("{sql_url}?fleet=1"), vec![("authorization", editor.as_str())], b"SELECT 1".to_vec()).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "the fleet's points are the administrators' as this node's are");
         let (sc, _, _) = call_raw(&mut app, "POST", &sql_url, vec![("authorization", admin.as_str())], vec![b' '; crate::workers::analytics_engine::MAX_SQL_BYTES + 4096]).await;
         assert_eq!(sc, StatusCode::PAYLOAD_TOO_LARGE);
         let (sc, _, b) = call_raw(&mut app, "POST", &sql_url, vec![("authorization", admin.as_str())], b"SELECT count(*) AS n FROM clicks".to_vec()).await;
