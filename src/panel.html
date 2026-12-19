@@ -674,7 +674,7 @@ const setBrand = b => { if (b && typeof b === "string") BRAND = b; document.titl
 let S = { view: "overview" };
 const C = {};
 const F = {};
-const WUI = { tab: "scripts", wf: "", wfInst: "", kvNs: "", d1Db: "", d1Sql: "SELECT name, type FROM sqlite_master WHERE type IN ('table','view');", d1Res: null, aeSql: "SHOW TABLES", aeRes: null };
+const WUI = { tab: "scripts", wf: "", wfInst: "", kvNs: "", d1Db: "", d1Sql: "SELECT name, type FROM sqlite_master WHERE type IN ('table','view');", d1Res: null, aeSql: "SHOW TABLES", aeRes: null, aeNode: "" };
 
 // ----------------------------------------------------------------- i18n ----
 // The page is written in Chinese. In English, every text it shows is looked up in I18N_EN (at the end of
@@ -1982,7 +1982,41 @@ const LACT = { block: "拦截", challenge: "质询", rate_limit: "限速" };
 // how the answer reached the origin (origin_via): straight, through the tunnel, or through it after the origin failed
 const LVIA = { direct: "直连源站", tunnel: "经隧道", tunnel_fallback: "隧道回退" };
 // why a node's requests are missing from the last answer (the server says only what kind of failure it was)
-const LMISS = { timeout: "超时", unreachable: "连不上", refused: "拒绝了", old_build: "版本旧", mismatch: "应答的不是它", no_address: "没有地址", offline: "离线", not_here: "这个节点拉不到" };
+const LMISS = { timeout: "超时", unreachable: "连不上", refused: "拒绝了", old_build: "版本旧", mismatch: "应答的不是它", no_address: "没有地址", offline: "离线", not_here: "这个节点拉不到", too_large: "回答太大" };
+// <fleet-views>
+// What every node keeps for itself (src/fleetview.rs: its DNS counts, its origin checks, its mail, what it was
+// started with) is asked of the nodes when a page shows it, and at no other time. A quiet refresh of the page
+// (see "live" below) shows the last answer again for a minute instead of asking every node once more.
+const FLEET_SEEN = new Map();
+async function fleetGet(path) {
+  const seen = FLEET_SEEN.get(path);
+  if (seen && refreshing && Date.now() - seen.at < 60000) return seen.v;
+  const v = await api("GET", path);
+  if (FLEET_SEEN.size > 30) FLEET_SEEN.clear();
+  FLEET_SEEN.set(path, { at: Date.now(), v });
+  return v;
+}
+// the nodes that did not answer such a look, each with why (as the live log names them)
+const fleetMiss = nodes => {
+  const missed = (Array.isArray(nodes) ? nodes : []).filter(n => isObj(n) && n.ok === false);
+  return missed.length ? `<p class="hint"><span class="tag warn">这次没拿到</span> ${missed.map(n => `${esc(n.name)}（${esc(LMISS[n.error] || n.error)}）`).join("、")}</p>` : "";
+};
+// A part of a page that every node is asked for: drawn when the answer is there, so a slow node holds up that
+// part alone. `id` names the place (with the zone in it: another zone's page is another place); until the
+// answer comes the place shows what it showed last, or `waiting`.
+const LATER = { n: 0, last: new Map() };
+function later(id, load, waiting) {
+  const n = ++LATER.n;
+  load().catch(e => `<div class="card"><div class="empty"><b>读不到各节点的数据</b>${esc(e.message)}</div></div>`).then(html => {
+    if (LATER.last.size > 30) LATER.last.clear();
+    LATER.last.set(id, html);
+    // the page may still be on its way to the screen: its place is looked for until it is there
+    const put = tries => { const box = document.querySelector(`[data-later="${n}"]`); if (box) box.innerHTML = html; else if (tries > 0) setTimeout(() => put(tries - 1), 100); };
+    put(50);
+  });
+  return `<div data-later="${n}">${LATER.last.get(id) || waiting || '<div class="card"><div class="cb"><span class="hint">正在向各节点拉取…</span></div></div>'}</div>`;
+}
+// </fleet-views>
 const statusTag = s => `<span class="tag ${s >= 500 ? "bad" : s >= 400 ? "warn" : "ok"}">${esc(s)}</span>`;
 function liveDraw() {
   const box = document.getElementById("livelog"), info = document.getElementById("liveinfo");
@@ -2412,8 +2446,7 @@ const ZONE = {
         setRow(z.paused ? "恢复域名" : "暂停域名", z.paused ? "域名已暂停：已代理的记录直接解析到源站。" : "停止代理，已代理的记录直接解析到源站，不经过 CDN 与 WAF。", btn("zonePause", z.paused ? "恢复" : "暂停")))}` };
   },
   async dns(z) {
-    const [recs, ds, qa] = await Promise.all([api("GET", `/zones/${z.id}/dns_records?per_page=5000`), api("GET", `/zones/${z.id}/dnssec`),
-      api("GET", `/zones/${z.id}/dns_analytics`).catch(e => ({ error: e.message }))]);
+    const [recs, ds] = await Promise.all([api("GET", `/zones/${z.id}/dns_records?per_page=5000`), api("GET", `/zones/${z.id}/dnssec`)]);
     const ro = me.role === "viewer" ? " disabled" : "", axfr = Array.isArray(z.settings.dns_transfer_to) ? z.settings.dns_transfer_to : [];
     // (read each time the table is drawn: the button draws the table again without loading the page)
     const ids = () => localStorage.getItem("fucf_rec_ids") === "1";
@@ -2444,7 +2477,7 @@ const ZONE = {
       card("DNSSEC", btn("dnssecToggle", dsActive ? "关闭 DNSSEC" : "启用 DNSSEC", { enable: dsActive ? "0" : "1" }, dsActive ? "danger" : "pri"), dsBody) +
       card("区域传送（AXFR）", "", setRow("允许的辅助名称服务器", "这些地址或网段（地址/前缀，逗号分隔，最多 16 个）可以经 TCP 传送整个区域，区域变更时向其中的单个地址发 NOTIFY。开启了 DNSSEC 的区域不传送。留空为不允许。",
         `<input data-set="dns_transfer_to" data-list value="${esc(axfr.join(", "))}" placeholder="192.0.2.53, 2001:db8::/48" spellcheck="false" aria-label="允许区域传送的地址"${ro}>`)) +
-      dnsStatsCard(qa) };
+      dnsStatsCard(z) };
   },
   async ssl(z) {
     const s = z.settings;
@@ -2546,7 +2579,7 @@ const ZONE = {
     return { sub: "这个域名的收件开关与转发规则；由开启了 SMTP 监听的节点收取并按规则转发。", body:
       card("邮件路由", "", setRow("接收邮件", `开启后，发件服务器按 MX 记录把 ${esc(z.name)} 的邮件交给本平台节点，按下面的规则处理。`, sw("email_routing", z.settings.email_routing, "接收邮件")) +
         setRow("DKIM 签名", dkim, btn("dkimEdit", e.has_dkim_private_key ? "更换" : "设置", {}, "sm") + (e.has_dkim_private_key ? btn("dkimDel", "移除", {}, "danger sm") : "")) + dkimRecord + dns + spfFix + testMail) +
-      await ruleSection(z.id, "email") + destCard(dests) };
+      await ruleSection(z.id, "email") + destCard(dests) + (me.role === "admin" ? mailActivityCard(z) : "") };
   },
   analytics: z => anView(z),
   async logs(z) {
@@ -2651,22 +2684,51 @@ async function originCaCard(z) {
 const signedBox = r => showBox("证书已签发", `<p>私钥<b>只显示这一次</b>，平台不保存，请马上存到源站：</p>
   <p class="hint">证书 · ${esc((r.hostnames || []).join(", "))} · 有效期至 ${r.expires_on ? when(r.expires_on) : "—"}</p><div class="secret" style="white-space:pre-wrap">${esc(r.certificate)}</div><button type="button" data-copy="${esc(r.certificate)}">复制证书</button>
   <p class="hint">私钥</p><div class="secret" style="white-space:pre-wrap">${esc(r.private_key)}</div><button type="button" data-copy="${esc(r.private_key)}">复制私钥</button>`, "我已保存");
-// GET /zones/{id}/origins/health: [{ name, address, healthy, failures, checked_at, detail }]
+// GET /email/status?fleet=1&domain=&limit=: { activity: [{ at, node, from, to, result, detail }], more,
+//   by_node: [{ node, listening, hosts, relay, outbound }], nodes: [{ name, ok, error }] }: the mail that went through
+// each node lately (every node keeps its own, in memory), asked of them now; administrators only
+const MAIL_RESULT = { forwarded: ["ok", "已转发"], worker: ["ok", "交给 Worker"], dropped: ["", "已丢弃"], deferred: ["warn", "稍后重试"], rejected: ["bad", "已拒收"], refused: ["bad", "被对方拒绝"] };
+function mailActivityCard(z) {
+  return later("mailLog-" + z.id, async () => {
+    const r = await fleetGet(`/email/status?fleet=1&limit=50&domain=${encodeURIComponent(z.name)}`).catch(e => ({ error: e.message }));
+    if (typeof r.error === "string") return card("收信记录", "", `<div class="empty"><b>读不到收信记录</b>${esc(r.error)}</div>`);
+    const rows = (Array.isArray(r.activity) ? r.activity : []).filter(isObj);
+    const listening = (Array.isArray(r.by_node) ? r.by_node : []).filter(n => isObj(n) && n.listening).map(n => n.node);
+    return card(`收信记录 <span class="cnt">${rows.length}</span>`, "", `<p class="hint">经各节点收下的、发给或来自 ${esc(z.name)} 的信，最新的在前（最多 50 条）。每个节点只在内存里记自己最近经手的 200 封，重启清零，平时不在节点之间同步，打开这个页面时才向各节点拉取。${listening.length ? `开着 SMTP 监听的节点：${listening.map(esc).join("、")}。` : "没有节点开着 SMTP 监听。"}</p>` + fleetMiss(r.nodes) + table([
+      { label: "时间", fmt: e => when(e.at), cls: "nw" }, { label: "节点", fmt: e => esc(e.node || "—"), cls: "nw" },
+      { label: "发件人", fmt: e => `<span class="mono">${esc(e.from || "—")}</span>` }, { label: "收件人", fmt: e => `<span class="mono">${esc(e.to || "—")}</span>` },
+      { label: "结果", fmt: e => { const m = MAIL_RESULT[e.result]; return `<span class="tag ${m ? m[0] : ""}">${m ? m[1] : esc(e.result || "—")}</span>`; }, cls: "nw" },
+      { label: "说明", fmt: e => (e.detail ? `<span class="mono">${esc(e.detail)}</span>` : '<span class="hint">—</span>') },
+    ], rows, null, "<b>最近没有这个域名的信</b>各节点最近经手的信里没有发给或来自这个域名的。", "mailLog"));
+  });
+}
+// GET /zones/{id}/origins/health?fleet=1: { origins: [{ name, address, healthy, down_on: [node],
+//   checks: [{ node, healthy, failures, checked_at, detail }] }], nodes: [{ name, ok, error }] }: every node's own checks, asked now
 async function originHealthCard(z) {
-  const r = await api("GET", `/zones/${z.id}/origins/health`).catch(e => ({ error: e.message }));
-  const list = Array.isArray(r) ? r.filter(isObj) : [];
-  const state = o => (!o.checked_at ? '<span class="st">等待检查</span>'
-    : o.healthy === false ? `<span class="st bad">不可用</span><span class="sub">连续失败 ${num(o.failures)} 次，请求排到最后</span>`
-    : Number(o.failures) > 0 ? `<span class="st warn">失败 ${num(o.failures)} 次</span>` : '<span class="st ok">正常</span>');
+  return later("originHealth-" + z.id, async () => originHealthHtml(z, await fleetGet(`/zones/${z.id}/origins/health?fleet=1`).catch(e => ({ error: e.message }))));
+}
+// <origin-health>
+function originHealthHtml(z, r) {
+  const list = isObj(r) && Array.isArray(r.origins) ? r.origins.filter(isObj) : [];
+  const checksOf = o => (Array.isArray(o.checks) ? o.checks.filter(isObj) : []);
+  const state = o => {
+    const checks = checksOf(o), down = Array.isArray(o.down_on) ? o.down_on : [];
+    if (!checks.some(c => c.checked_at)) return '<span class="st">等待检查</span>';
+    if (down.length) return `<span class="st bad">${down.length === checks.length ? "不可用" : "部分节点不可用"}</span><span class="sub">${down.map(esc).join("、")} 连续失败，在这些节点上请求排到最后</span>`;
+    const failing = checks.filter(c => Number(c.failures) > 0);
+    return failing.length ? `<span class="st warn">有失败</span><span class="sub">${failing.map(c => `<span class="tag">${esc(c.node)}</span> <span>失败 ${num(c.failures)} 次</span>`).join(" ")}</span>` : '<span class="st ok">正常</span>';
+  };
+  const latest = o => checksOf(o).map(c => c.checked_at || "").sort().pop();
   const empty = isObj(r) && typeof r.error === "string" ? `<b>读不到检查结果</b>${esc(r.error)}`
     : !z.settings.origin_check_path ? "<b>没有开启健康检查</b>在上面填写检查路径后，每个节点定期检查已代理的 A / AAAA 记录的每个源站地址。"
     : "<b>还没有检查结果</b>只检查已代理的 A / AAAA 记录（通配记录除外）；第一次结果在几秒内出现。";
-  return card(`源站健康 <span class="cnt">${list.length}</span>`, "", `<p class="hint">应答这个页面的节点自己的检查结果；每个节点各自检查，结果不在节点之间同步。</p>` + table([
+  return card(`源站健康 <span class="cnt">${list.length}</span>`, "", `<p class="hint">所有节点各自的检查结果；每个节点各自检查，结果平时不在节点之间同步，打开这个页面时才向各节点拉取。</p>` + fleetMiss(r && r.nodes) + table([
     { label: "主机名", fmt: o => `<b>${esc(o.name || "—")}</b>` }, { label: "源站地址", fmt: o => `<span class="mono">${esc(o.address || "—")}</span>` },
-    { label: "状态", fmt: state }, { label: "最近检查", fmt: o => (o.checked_at ? when(o.checked_at) : '<span class="hint">—</span>') },
-    { label: "结果", fmt: o => (o.detail ? `<span class="mono">${esc(o.detail)}</span>` : '<span class="hint">—</span>') },
+    { label: "状态", fmt: state }, { label: "最近检查", fmt: o => (latest(o) ? when(latest(o)) : '<span class="hint">—</span>') },
+    { label: "各节点的结果", fmt: o => checksOf(o).map(c => `<span class="tag ${c.healthy === false ? "bad" : c.checked_at ? "ok" : ""}">${esc(c.node)}${c.detail ? " · " + esc(c.detail) : ""}</span>`).join(" ") || '<span class="hint">—</span>' },
   ], list, null, empty, "originHealth"));
 }
+// </origin-health>
 // Web Analytics: the zone setting web_analytics ("on" / "off") and
 // GET /zones/{id}/web_analytics/summary?since=&until=&limit=: { since, until, views,
 //   load_ms: { samples, avg_ms, p50_ms, p75_ms, p95_ms, buckets }, days: [{ date, views, load_ms }],
@@ -2768,16 +2830,23 @@ async function pageShieldCard(z) {
     (rows.length >= 200 ? '<p class="hint">只显示最近出现的 200 个；完整列表用 API 分页读取。</p>' : ""));
 }
 // GET /zones/{id}/leaked-credential-checks: { enabled, paths, username_fields, password_fields, table_entries }
-// table_entries is the answering node's table (null without one); the password itself never comes back.
+// table_entries is the answering node's table (null without one); with fleet=1 `tables` is every node's
+// ([{ node, table_entries }], asked now). The password itself never comes back.
 async function leakedCredCard(z) {
   if (z.type === "cert") return "";
   const s = await api("GET", `/zones/${z.id}/leaked-credential-checks`).catch(e => ({ error: e.message }));
   if (!isObj(s) || typeof s.error === "string") return card("泄露凭据检测", "", `<div class="note warn">读不到泄露凭据检测的设置：${esc(s && s.error)}</div>`);
   const ro = me.role === "viewer" ? "disabled" : "";
   const names = l => (Array.isArray(l) && l.length ? l.map(x => `<code>${esc(x)}</code>`).join(" ") : '<span class="hint">—</span>');
-  const loaded = s.table_entries === null || s.table_entries === undefined
-    ? '<div class="note warn">应答这个页面的节点没有加载泄露密码表（启动参数 <code>--leaked-passwords</code>），在它上面这个字段永远为假。每个节点各自加载自己的表。</div>'
-    : `<p class="hint">应答这个页面的节点的泄露密码表有 ${num(s.table_entries)} 条（每个节点各自加载，不在节点之间同步）。</p>`;
+  // every node loads its own table when it starts: which have one is asked of them when this card shows
+  const loaded = later("leakedTables-" + z.id, async () => {
+    const f = await fleetGet(`/zones/${z.id}/leaked-credential-checks?fleet=1`);
+    const tables = (Array.isArray(f.tables) ? f.tables : []).filter(isObj);
+    const has = t => t.table_entries !== null && t.table_entries !== undefined;
+    const without = tables.filter(t => !has(t)), withOne = tables.filter(has);
+    return (without.length ? `<div class="note warn">这些节点没有加载泄露密码表（启动参数 <code>--leaked-passwords</code>），在它们上面这个字段永远为假：${without.map(t => esc(t.node)).join("、")}</div>` : "") +
+      (withOne.length ? `<p class="hint">各节点的泄露密码表（每个节点启动时各自加载，不在节点之间同步）：${withOne.map(t => `<span class="tag">${esc(t.node)}</span> <span>${num(t.table_entries)} 条</span>`).join(" ")}</p>` : "") + fleetMiss(f.nodes);
+  }, '<p class="hint">正在向各节点拉取…</p>');
   return card("泄露凭据检测", btn("leakedCredEdit", "设置", {}, "pri sm", ro),
     `<p class="hint">${s.enabled
       ? "已开启。登录请求（表单或 JSON 请求体里同时有用户名和密码字段）的密码做 SHA-1 后和节点本地的泄露密码表比对，结果只给规则用。"
@@ -2806,21 +2875,30 @@ async function signedUrlCard(z) {
       "<b>还没有密钥</b>添加一把密钥后，用它签出的链接才有效。轮换时先加新密钥（新旧同时有效），签名方换好后停用旧的，再删除。", "signedUrlKeys") +
     `<p class="hint">每个域名最多 ${num(s.max_keys)} 把密钥（有效和已停用合计）。密钥只在添加时显示一次。</p>`);
 }
-// GET /zones/{id}/dns_analytics: { total, by_type: { A: n, ... }, by_rcode: { NOERROR: n, ... } }
-function dnsStatsCard(qa) {
+// GET /zones/{id}/dns_analytics?fleet=1: { total, by_type: { A: n, ... }, by_rcode: { NOERROR: n, ... },
+//   by_node: [{ node, total, since }], nodes: [{ name, ok, error }] }: every node's counts, asked now and added up
+function dnsStatsCard(z) {
+  return later("dnsStats-" + z.id, async () => dnsStatsHtml(await fleetGet(`/zones/${z.id}/dns_analytics?fleet=1`).catch(e => ({ error: e.message }))));
+}
+// <dns-stats>
+function dnsStatsHtml(qa) {
   const total = isObj(qa) ? Number(qa.total) || 0 : 0;
   const counts = m => Object.entries(isObj(m) ? m : {}).map(([k, n]) => ({ k, n: Number(n) || 0 })).filter(x => x.n > 0).sort((a, b) => b.n - a.n || a.k.localeCompare(b.k));
   const types = counts(qa && qa.by_type), rcodes = counts(qa && qa.by_rcode);
   const pct = n => (total ? (n / total * 100).toFixed(1) + "%" : "—");
   const RC = { NOERROR: "正常", NXDOMAIN: "名字不存在", REFUSED: "拒绝" };
-  const head = "本节点自启动以来为这个域名应答的 DNS 查询（重启清零，各节点各自计数）。";
+  const head = "所有节点自启动以来为这个域名应答的 DNS 查询之和（各节点各自计数，重启清零；打开这个页面时才向各节点拉取，平时不同步）。";
   if (isObj(qa) && typeof qa.error === "string") return card("查询统计", "", `<div class="empty"><b>读不到查询统计</b>${esc(qa.error)}</div>`);
-  if (!total && !types.length) return card("查询统计", "", `<div class="empty"><b>还没有查询</b>${head}</div>`);
-  return card(`查询统计 <span class="cnt">${num(total)}</span>`, "", `<p class="hint">${head}</p>` +
+  const miss = fleetMiss(qa && qa.nodes);
+  if (!total && !types.length) return card("查询统计", "", `<div class="empty"><b>还没有查询</b>${head}</div>${miss}`);
+  const each = (Array.isArray(qa.by_node) ? qa.by_node : []).filter(isObj);
+  return card(`查询统计 <span class="cnt">${num(total)}</span>`, "", `<p class="hint">${head}</p>` + miss +
+    (each.length ? `<div class="cb"><span class="hint">各节点：</span>${each.map(n => `<span class="tag" title="${n.since ? esc(when(n.since)) : ""}">${esc(n.node)} ${num(Number(n.total) || 0)}</span>`).join(" ")}</div>` : "") +
     (rcodes.length ? `<div class="cb">${rcodes.map(x => `<span class="tag ${x.k === "NOERROR" ? "ok" : x.k === "REFUSED" ? "bad" : x.k === "NXDOMAIN" ? "warn" : ""}">${esc(x.k)}${RC[x.k] ? "（" + RC[x.k] + "）" : ""} ${num(x.n)}</span>`).join(" ")}</div>` : "") +
     table([{ label: "查询类型", fmt: x => `<span class="tag blue">${esc(x.k)}</span>` }, { label: "次数", fmt: x => num(x.n), cls: "num" }, { label: "占比", fmt: x => pct(x.n), cls: "num" }],
       types, null, "<b>没有按类型的计数</b>", "dnsStats"));
 }
+// </dns-stats>
 // GET /steering/measured: { network: { node: { ms, samples, age } } }, shown one row per node and
 // network, grouped by node; where several nodes measured a network, the fastest is marked.
 function measuredCard(m) {
@@ -2944,26 +3022,38 @@ async function viewWorkers() {
   </div>`;
   if (WUI.tab === "flows") return workflowsTab(tabsHtml);
 
-  // Analytics Engine (src/workers/analytics_engine.rs): the points this node's Workers wrote, read with SQL (administrators only)
+  // Analytics Engine (src/workers/analytics_engine.rs): the points each node's Workers wrote, read with SQL
+  // (administrators only). Every node keeps its own points: the nodes are asked when this tab shows and when
+  // a query runs (fleet=1: each node's own answer; node=NAME: that node's), and nothing is added up across them.
   if (WUI.tab === "ae" && me.role === "admin") {
-    const st = await api("GET", "/analytics_engine/status").catch(e => ({ error: e.message }));
-    const c = st.counters || {};
-    const dropped = (c.dropped_queue_full || 0) + (c.dropped_invocation_limit || 0) + (c.dropped_write_failed || 0) + (c.dropped_disabled || 0);
+    const st = await fleetGet("/analytics_engine/status?fleet=1").catch(e => ({ error: e.message }));
+    const engines = (Array.isArray(st.by_node) ? st.by_node : []).filter(isObj);
+    const keeping = engines.filter(n => n.enabled).map(n => n.node);
+    if (WUI.aeNode && !keeping.includes(WUI.aeNode)) WUI.aeNode = "";
+    const line = n => {
+      const c = n.counters || {};
+      const dropped = (c.dropped_queue_full || 0) + (c.dropped_invocation_limit || 0) + (c.dropped_write_failed || 0) + (c.dropped_disabled || 0);
+      return n.enabled
+        ? `<div class="hint">节点 ${esc(n.node)} · 数据集 ${(n.datasets || []).length ? chips(n.datasets, "blue") : "（还没有）"} · 保留 ${esc(n.retention_days)} 天 · 已用 ${bytes(n.used_bytes)} / ${bytes(n.max_bytes)} · 已写入 ${esc(c.written || 0)} · 截断 ${esc(c.truncated || 0)} · 丢弃 ${esc(dropped)} · 过期删除 ${esc(c.deleted_retention || 0)} · 超限删除 ${esc(c.deleted_size_cap || 0)}</div>`
+        : `<div class="hint">节点 ${esc(n.node)} · 没有开启 Analytics Engine：加速节点不保存数据点，Worker 写的点会被丢弃（已丢弃 ${esc(dropped)} 个）</div>`;
+    };
     const info = st.error ? `<div class="note">${esc(st.error)}</div>`
-      : !st.enabled ? '<div class="note">这个节点没有开启 Analytics Engine：加速节点不保存数据点，Worker 写的点会被丢弃（计数）。</div>'
-      : `<div class="hint" style="margin-bottom:8px">节点 ${esc(st.node)} · 数据集 ${(st.datasets || []).length ? chips(st.datasets, "blue") : "（还没有）"} · 保留 ${esc(st.retention_days)} 天 · 已用 ${bytes(st.used_bytes)} / ${bytes(st.max_bytes)} · 已写入 ${esc(c.written || 0)} · 截断 ${esc(c.truncated || 0)} · 丢弃 ${esc(dropped)} · 过期删除 ${esc(c.deleted_retention || 0)} · 超限删除 ${esc(c.deleted_size_cap || 0)}</div>`;
-    let resHtml = "";
-    if (WUI.aeRes) {
-      const r = WUI.aeRes, rows = r.data || [];
+      : !keeping.length ? '<div class="note">没有节点开启 Analytics Engine：Worker 写的点会被丢弃（计数）。</div>' + engines.map(line).join("")
+      : `<div style="margin-bottom:8px">${engines.map(line).join("")}${fleetMiss(st.nodes)}</div>`;
+    const pick = `<label class="f"><span>查询哪个节点的数据</span><select id="aeNodeBox" aria-label="查询哪个节点的数据"><option value="">所有节点（各答各的，不合计）</option>${keeping.map(n => `<option value="${esc(n)}"${n === WUI.aeNode ? " selected" : ""}>${esc(n)}</option>`).join("")}</select></label>`;
+    const one = r => {
+      const rows = r.data || [];
       const cols = (r.meta || []).map(m => ({ label: m.name, fmt: row => show(row[m.name]) }));
-      resHtml = `<div style="margin-top:14px">
-        <div class="hint" style="margin-bottom:8px">节点 ${esc(r.node || "")} · 返回 ${esc(r.rows)} 行${r.truncated ? "（超过上限，已截断）" : ""}</div>
-        ${rows.length ? table(cols, rows, null, "") : '<div class="note">查询成功，没有返回行。</div>'}</div>`;
-    }
-    return { title: "Workers Analytics Engine", sub: "Worker 用 env.<BINDING>.writeDataPoint({ blobs, doubles, indexes }) 写数据点，这里用 SQL 查询。数据按节点保存，查询只回答本节点的数据；SQL 是 SQLite 的只读子集，每个数据集是一张表。", acts: "", body:
+      return `<div style="margin-top:14px">
+        ${typeof r.error === "string" ? `<div class="hint" style="margin-bottom:8px">节点 ${esc(r.node || "")} · 没有结果：${esc(apiText(r.error))}</div>`
+          : `<div class="hint" style="margin-bottom:8px">节点 ${esc(r.node || "")} · 返回 ${esc(r.rows)} 行${r.truncated ? "（超过上限，已截断）" : ""}</div>${rows.length ? table(cols, rows, null, "") : '<div class="note">查询成功，没有返回行。</div>'}`}</div>`;
+    };
+    let resHtml = "";
+    if (WUI.aeRes) resHtml = WUI.aeRes.fleet ? fleetMiss(WUI.aeRes.nodes) + (WUI.aeRes.answers || []).filter(isObj).map(one).join("") : one(WUI.aeRes);
+    return { title: "Workers Analytics Engine", sub: "Worker 用 env.<BINDING>.writeDataPoint({ blobs, doubles, indexes }) 写数据点，这里用 SQL 查询。数据按节点保存、不在节点之间同步：每个节点只有它自己的 Worker 写的点，打开这个页面和执行查询时才向各节点拉取，各节点各答各的；SQL 是 SQLite 的只读子集，每个数据集是一张表。", acts: "", body:
       tabsHtml +
       card("SQL 查询", btn("aeRun", "执行查询", {}, "pri sm"),
-        `<div class="cb">${info}<label class="f"><span>SQL（一条 SELECT 或 WITH … SELECT，或 SHOW TABLES；最多 5 秒、10000 行）</span><textarea id="aeSqlBox" spellcheck="false">${esc(WUI.aeSql)}</textarea></label>${resHtml}</div>`) };
+        `<div class="cb">${info}${pick}<label class="f"><span>SQL（一条 SELECT 或 WITH … SELECT，或 SHOW TABLES；每个节点最多 5 秒、10000 行）</span><textarea id="aeSqlBox" spellcheck="false">${esc(WUI.aeSql)}</textarea></label>${resHtml}</div>`) };
   }
 
   if (WUI.tab === "kv") {
@@ -3448,7 +3538,7 @@ async function viewFleet() {
       ["分档限流", c ? (tiers.length ? `${chips(tiers)}<span class="hint">　${period}</span>` : '<span class="hint">未设置</span>') : "—"],
       ["本周期流量", u.used_bytes !== undefined ? (cap ? meter(u.used_bytes, cap) : bytes(u.used_bytes) + '<span class="hint">　未设上限</span>') + limitTag : "—"],
       ["网卡流量", u.nic_bytes !== undefined ? `${bytes(u.nic_bytes)}<span class="hint">　fucf 自己统计 ${bytes(u.counted_bytes || 0)}${u.allowance_bytes || u.used_set_at ? "，按两者中较大的算" : "，没有套餐额度时只按 fucf 自己统计的算"}</span>${u.used_set_at ? `<br><span class="hint">${esc(when(u.used_set_at))} 按服务商的数校正过，之后接着往上加</span>` : u.nic_since ? `<br><span class="tag warn">${esc(when(u.nic_since))} 才开始统计网卡</span> <span class="hint">之前的流量不在里面，可以在编辑节点里填服务商显示的本周期用量</span>` : ""}` : '<span class="hint">这个版本还不统计</span>'],
-      ["节点间流量", u.fleet_sent_bytes !== undefined ? `发出 ${bytes(u.fleet_sent_bytes)}　收到 ${bytes(u.fleet_received_bytes || 0)}<span class="hint">${u.fleet_received_in_used ? "（都已算在本周期流量里）" : "（发出的已算在本周期流量里）"}</span>${u.fleet_sync_bytes !== undefined ? `<br><span class="hint">其中同步约 ${bytes(u.fleet_sync_bytes)}，发版程序约 ${bytes(u.fleet_release_bytes || 0)}，其余是转发的面板请求等</span>${u.fleet_kinds_since ? `<span class="hint">（${esc(when(u.fleet_kinds_since))} 起才分开统计）</span>` : ""}` : ""}` : '<span class="hint">这个版本还不统计</span>'],
+      ["节点间流量", u.fleet_sent_bytes !== undefined ? `发出 ${bytes(u.fleet_sent_bytes)}　收到 ${bytes(u.fleet_received_bytes || 0)}<span class="hint">${u.fleet_received_in_used ? "（都已算在本周期流量里）" : "（发出的已算在本周期流量里）"}</span>${u.fleet_sync_bytes !== undefined ? `<br><span class="hint">其中同步约 ${bytes(u.fleet_sync_bytes)}，发版程序约 ${bytes(u.fleet_release_bytes || 0)}，其余是转发的面板请求等</span>${u.fleet_view_bytes ? `<span class="hint">（另有查看页面时向各节点拉取的约 ${bytes(u.fleet_view_bytes)}）</span>` : ""}${u.fleet_kinds_since ? `<span class="hint">（${esc(when(u.fleet_kinds_since))} 起才分开统计）</span>` : ""}` : ""}` : '<span class="hint">这个版本还不统计</span>'],
       ["程序版本", `${esc(n.build || "?")} · ${tagOf(n.exe) ? `<span class="tag blue">${esc(tagOf(n.exe))}</span> ` : ""}${short(n.exe)}${versions.length > 1 && n.exe ? ` <span class="tag warn">机群里有 ${versions.length} 个版本</span>` : ""}`],
       ["配置同步 (HLC)", `${short(n.config_version)} ${n.in_sync ? '<span class="tag ok">已同步</span>' : '<span class="tag warn">落后</span>'}`],
       ["运行时长", s.uptime_seconds !== undefined ? `${dur(s.uptime_seconds)}<span class="hint">　启动于 ${when(s.started_at)}</span>` : '<span class="hint">未上报</span>'],
@@ -3808,9 +3898,12 @@ const A = {
     const box = document.getElementById("aeSqlBox");
     const sql = (box ? box.value : WUI.aeSql).trim();
     WUI.aeSql = sql;
+    const nodeBox = document.getElementById("aeNodeBox");
+    WUI.aeNode = nodeBox ? nodeBox.value : WUI.aeNode || "";
     if (!sql) throw new Error("请输入 SQL 语句");
     // the answer is ClickHouse JSON without the API envelope, so it does not go through api()
-    const r = await authFetch("/analytics_engine/sql", { method: "POST", headers: { "Content-Type": "text/plain" }, body: sql });
+    const which = WUI.aeNode ? "?node=" + encodeURIComponent(WUI.aeNode) : "?fleet=1";
+    const r = await authFetch("/analytics_engine/sql" + which, { method: "POST", headers: { "Content-Type": "text/plain" }, body: sql });
     const d = await r.json().catch(() => null);
     if (!d && r.ok) throw new Error("控制台只显示 FORMAT JSON 的结果");
     if (!r.ok || !d || d.success === false) throw new Error(apiText((d && d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status));
@@ -5218,11 +5311,27 @@ async function viewSystem() {
         (r.resolves === "records" && !addrs(r).length ? '<span class="tag warn">没有地址</span>' : "") },
     ], C.nsRows, ro ? null : r => rowActs("sysNsEdit", "sysNsDel", { id: r.id }), "<b>没有名称服务器</b>") +
     `<p class="hint">完全托管的域名把这些主机名作为 NS；选了节点的，由本机群直接用那个节点的地址回答它的 A/AAAA（含附加记录和区域传送），不用再手动维护记录。在注册商登记的 glue 要和“当前解析”的地址一致。${s.zones.total ? ` ${s.zones.total} 个域名里有 ${s.zones.differ} 个的 NS 和这里不一样${s.zones.differ ? "（新建的域名会用这里的列表，已有的要点“用到所有域名”才会改）" : ""}。` : ""}</p>`);
-  const t = s.this_node || {};
-  const launch = card("本节点启动参数（只读）", "",
-    `<dl class="kv pad"><dt>节点</dt><dd>${val(t.node)}</dd><dt>CNAME 接入域名</dt><dd>${val(t.cname_base)}</dd><dt>面板主机名</dt><dd>${val(t.panel_host)}</dd>` +
-    `<dt>边缘 IP</dt><dd>${(t.edge_ips || []).length ? t.edge_ips.map(val).join(" ") : val("")}</dd><dt>启动时的名称服务器</dt><dd>${(s.launch_name_servers || []).map(val).join(" ") || val("")}</dd></dl>` +
-    '<p class="hint">这些在每台节点的启动参数或 fucf.env 里，改了要重启那台节点。</p>');
+  // what each node was started with is its own and syncs nowhere: every node is asked for it when this page shows
+  // GET /system/settings?fleet=1: launch: [{ node, role, started_at, cname_base, panel_host, edge_ips, name_servers, release_key,
+  //   mail_listening, geoip, cn_provinces, reputation_lists, leaked_password_entries, analytics_engine }], fleet_nodes
+  const launch = later("sysLaunch", async () => {
+    const f = await fleetGet("/system/settings?fleet=1");
+    const rows = (Array.isArray(f.launch) ? f.launch : []).filter(isObj);
+    const list = l => ((l || []).length ? l.map(val).join(" ") : val(""));
+    const loaded = n => [
+      n.geoip ? "GeoIP" : "", n.cn_provinces ? "省份库" : "", (n.reputation_lists || []).length ? "IP 纯净度库" : "",
+      n.leaked_password_entries !== null && n.leaked_password_entries !== undefined ? "泄露密码表" : "", n.release_key ? "发布公钥" : "",
+      n.analytics_engine ? "Analytics Engine" : "", n.mail_listening ? "SMTP 监听" : "",
+    ].filter(Boolean);
+    return card("各节点启动参数（只读）", "", fleetMiss(f.fleet_nodes) + table([
+      { label: "节点", fmt: n => `<b>${esc(n.node)}</b>${n.role === "accelerate" ? ' <span class="tag">加速</span>' : ""}`, cls: "nw" },
+      { label: "启动于", fmt: n => (n.started_at ? when(n.started_at) : val("")), cls: "nw" },
+      { label: "CNAME 接入域名", fmt: n => val(n.cname_base) }, { label: "面板主机名", fmt: n => val(n.panel_host) },
+      { label: "边缘 IP", fmt: n => list(n.edge_ips) }, { label: "启动时的名称服务器", fmt: n => list(n.name_servers) },
+      { label: "启动时加载的", fmt: n => (loaded(n).length ? chips(loaded(n)) : val("")) },
+    ], rows, null, "<b>没有节点回答</b>", "sysLaunch") +
+      '<p class="hint">这些在每台节点的启动参数或 fucf.env 里，改了要重启那台节点；它们不在节点之间同步，打开这个页面时才向各节点拉取。</p>');
+  });
   return { title: "系统设置", sub: "整个机群共用的设置，改了以后自动同步到所有节点。", body: brand + ns + launch };
 }
 Object.assign(VIEWS, { system: viewSystem });
@@ -8366,6 +8475,52 @@ const I18N_EN = {
   "这个域名的改写规则给源站设了加速节点没有的请求头，要经完整节点回源；现在连不上完整节点。": "This domain's transform rules set request headers for the origin that the accelerate node does not hold, so it must reach the origin through a full node; no full node can be reached now.",
   "这个域名的改写规则给源站设了加速节点没有的请求头，要经完整节点回源；现在没有可用的完整节点。": "This domain's transform rules set request headers for the origin that the accelerate node does not hold, so it must reach the origin through a full node; no full node is available now.",
   "这条记录的源站地址是处理请求的边缘节点自己的公网 IP（在 FUCF_EDGE_IPS 里），fucf 会把它当作回环而拒绝回源。修复：在该记录的回源设置里把“回源节点”(origin_node) 设为这个节点，同一节点上会改为回源 127.0.0.1，其余节点回源到它的 IP；或者把源站改成真实的源站地址。": "The origin address of this record is the public IP of the edge node handling the request (in FUCF_EDGE_IPS), so fucf treats it as a loop and refuses to reach it. Fix: set \"Origin node\" (origin_node) to this node in the record's origin settings, so this node reaches 127.0.0.1 and the other nodes reach its IP; or change the origin to the real origin address.",
+  "回答太大": "answered too much",
+  "读不到各节点的数据": "The nodes' data could not be read",
+  "正在向各节点拉取…": "Asking the nodes…",
+  "已转发": "Forwarded",
+  "交给 Worker": "Handed to a Worker",
+  "已丢弃": "Dropped",
+  "稍后重试": "Deferred",
+  "已拒收": "Rejected",
+  "被对方拒绝": "Refused by the destination",
+  "收信记录": "Mail received",
+  "读不到收信记录": "The mail received could not be read",
+  "开着 SMTP 监听的节点：{}。": "Nodes with the SMTP listener on: {}.",
+  "没有节点开着 SMTP 监听。": "No node has the SMTP listener on.",
+  "经各节点收下的、发给或来自 {} 的信，最新的在前（最多 50 条）。每个节点只在内存里记自己最近经手的 200 封，重启清零，平时不在节点之间同步，打开这个页面时才向各节点拉取。{}": "Mail to or from {} that came in through the nodes, the newest first (50 at most). Each node keeps only the last 200 messages that went through it, in memory, cleared on restart; none of it is synced between nodes, and the nodes are asked only when this page is opened. {}",
+  "发件人": "From",
+  "收件人": "To",
+  "最近没有这个域名的信": "No mail of this domain lately",
+  "各节点最近经手的信里没有发给或来自这个域名的。": "None of the mail that went through the nodes lately was to or from this domain.",
+  "部分节点不可用": "Down from some nodes",
+  "{} 连续失败，在这些节点上请求排到最后": "{} keep failing; on these nodes its requests go last",
+  "有失败": "Some failures",
+  "所有节点各自的检查结果；每个节点各自检查，结果平时不在节点之间同步，打开这个页面时才向各节点拉取。": "Every node's own checks; each node checks on its own, the results are not synced between nodes, and the nodes are asked only when this page is opened.",
+  "各节点的结果": "Each node's result",
+  "这些节点没有加载泄露密码表（启动参数": "These nodes have no leaked password table loaded (start option",
+  "），在它们上面这个字段永远为假：{}": "), so on them this field is always false: {}",
+  "各节点的泄露密码表（每个节点启动时各自加载，不在节点之间同步）：{}": "The nodes' leaked password tables (each node loads its own when it starts; not synced between nodes): {}",
+  "所有节点自启动以来为这个域名应答的 DNS 查询之和（各节点各自计数，重启清零；打开这个页面时才向各节点拉取，平时不同步）。": "The DNS queries all nodes answered for this domain since each started, added up (each node counts on its own, cleared on restart; the nodes are asked only when this page is opened, nothing is synced meanwhile).",
+  "各节点：": "By node:",
+  "节点 {} · 没有开启 Analytics Engine：加速节点不保存数据点，Worker 写的点会被丢弃（已丢弃 {} 个）": "Node {} · Analytics Engine is not on: accelerate nodes keep no data points, and points Workers write are dropped ({} dropped)",
+  "没有节点开启 Analytics Engine：Worker 写的点会被丢弃（计数）。": "No node has Analytics Engine on: points Workers write are dropped (and counted).",
+  "查询哪个节点的数据": "Whose data to query",
+  "所有节点（各答各的，不合计）": "All nodes (each answers for itself; nothing is added up)",
+  "节点 {} · 没有结果：{}": "Node {} · no result: {}",
+  ".writeDataPoint({ blobs, doubles, indexes }) 写数据点，这里用 SQL 查询。数据按节点保存、不在节点之间同步：每个节点只有它自己的 Worker 写的点，打开这个页面和执行查询时才向各节点拉取，各节点各答各的；SQL 是 SQLite 的只读子集，每个数据集是一张表。": ".writeDataPoint({ blobs, doubles, indexes }); here they are queried with SQL. The data is kept per node and not synced between nodes: each node has only the points its own Workers wrote, the nodes are asked only when this page is opened or a query runs, and each answers for itself; SQL is a read-only subset of SQLite's, and each dataset is a table.",
+  "SQL（一条 SELECT 或 WITH … SELECT，或 SHOW TABLES；每个节点最多 5 秒、10000 行）": "SQL (one SELECT or WITH … SELECT, or SHOW TABLES; at most 5 seconds and 10000 rows per node)",
+  "省份库": "Province database",
+  "IP 纯净度库": "IP reputation data",
+  "泄露密码表": "Leaked password table",
+  "发布公钥": "Release public key",
+  "SMTP 监听": "SMTP listener",
+  "各节点启动参数（只读）": "The nodes' launch parameters (read-only)",
+  "启动于": "Started",
+  "启动时加载的": "Loaded at start",
+  "没有节点回答": "No node answered",
+  "这些在每台节点的启动参数或 fucf.env 里，改了要重启那台节点；它们不在节点之间同步，打开这个页面时才向各节点拉取。": "These are in each node's launch parameters or fucf.env, and that node restarts for a change; they are not synced between nodes, and the nodes are asked only when this page is opened.",
+  "（另有查看页面时向各节点拉取的约 {}）": "(and about {} asked of the nodes when pages were looked at)",
 };
 // </i18n-dict>
 I18N.apply();

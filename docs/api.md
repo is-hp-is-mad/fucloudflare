@@ -1359,12 +1359,17 @@ dig @ns1.example.net example.com AXFR
 ### DNS query counts
 
 ```
-GET    /zones/{id}/dns_analytics          the queries the node answering this call answered for the zone
+GET    /zones/{id}/dns_analytics          the queries the node answering this call answered for the zone;
+                                           ?fleet=1 (or ?node=NAME): every node's (that node's), asked now and added up
 ```
 
 ```json
 { "total": 1520, "by_type": { "A": 900, "AAAA": 400, "HTTPS": 200, "MX": 20 }, "by_rcode": { "NOERROR": 1500, "NXDOMAIN": 20 } }
 ```
+
+Each node counts on its own since it started, and the counts are not synced. With `fleet=1` the
+answer is the sum, with `by_node` (`[{"node", "total", "since"}]`: each node's share and when it
+started counting) and `nodes` (who answered); see [Views gathered on read](#views-gathered-on-read).
 
 Every standard query of class IN for a name in the zone is counted, over UDP and TCP, by the type
 asked (`TYPE<n>` for types without a name here) and by the answer (`NOERROR`, `NXDOMAIN`, `REFUSED`,
@@ -1554,7 +1559,12 @@ origin as gzip, deflate, brotli or zstd; a zstd page with a window over 8 MiB is
 ### Origins: health checks, weights and session affinity
 
 ```
-GET    /zones/{id}/origins/health         what this node's checks say about the zone's origins
+GET    /zones/{id}/origins/health         what this node's checks say about the zone's origins;
+                                           ?fleet=1 (or ?node=NAME): every node's own checks, asked now:
+                                           {"origins": [{"name", "address", "healthy", "down_on": [node],
+                                           "checks": [{"node", "healthy", "failures", "checked_at", "detail"}]}], "nodes"}
+                                           ("healthy": no node that checked it finds it down); see
+                                           "Views gathered on read"
 ```
 
 ```json
@@ -2217,7 +2227,9 @@ password, say). Nothing is looked up on the network while a request waits.
 
 ```
 GET    /zones/{id}/leaked-credential-checks       {"enabled", "paths", "username_fields",
-                                                   "password_fields", "table_entries"}
+                                                   "password_fields", "table_entries"}; ?fleet=1 adds "tables"
+                                                   ([{"node", "table_entries"}]: every node's table, asked now)
+                                                   and "nodes" (see "Views gathered on read")
 POST   /zones/{id}/leaked-credential-checks  PATCH  the fields given change; answers as GET
 ```
 
@@ -3602,8 +3614,13 @@ them, so only an administrators' Worker can have an Analytics Engine binding
 
 ```
 PATCH /workers/scripts/{name}/settings                {"analytics_engine_bindings": {"CLICKS": "clicks"}}
-POST  /accounts/{account_id}/analytics_engine/sql     the SQL as the body; ?node=<name> to make sure of the node
-GET   /accounts/{account_id}/analytics_engine/status  this node: datasets, retention, size, counters
+POST  /accounts/{account_id}/analytics_engine/sql     the SQL as the body; this node's points, or ?node=<name>: that
+                                                       node's (asked now), or ?fleet=1: every node's, each for itself:
+                                                       {"fleet", "node", "nodes", "answers": [{"node", "meta", "data",
+                                                       "rows"} or {"node", "error", "status"}]}, always JSON; nothing
+                                                       is added up across nodes
+GET   /accounts/{account_id}/analytics_engine/status  this node: datasets, retention, size, counters; ?fleet=1 adds
+                                                       "by_node" (every node's) and "nodes"
 ```
 
 ```js
@@ -3696,7 +3713,12 @@ nine tenths of the cap. Both counts are in the status.
 ### E-mail routing
 
 ```
-GET    /email/status                      this node's SMTP listener, host names, relay and recent activity
+GET    /email/status                      this node's SMTP listener, host names, relay and recent activity;
+                                           ?fleet=1 (or ?node=NAME): every node's (that node's), asked now:
+                                           {"by_node": [{"node", "listening", "hosts", "relay", "outbound"}],
+                                           "activity": [{"at", "node", "from", "to", "result", "detail"}] (the newest
+                                           first), "more", "nodes"}; ?limit= (50; 1 to 200) entries, ?domain= mail from
+                                           or to that domain alone (see "Views gathered on read")
 POST   /email/test                        {"to"}: send a short test message the way the fleet sends its own mail;
                                            administrators only, from test@ the zone; {"sent": true, "from", "ms"}, {"sent": false, "reason"} when the
                                            exchanger refused it, 400 when nothing can send it (no DKIM key, no sending side)
@@ -4240,7 +4262,11 @@ GET    /system                            this node: role, build, configuration 
 GET    /system/settings                   the fleet's own settings (admins): "brand", "name_servers" (each with "host", "node",
                                            "family" and how it resolves now), "name_servers_from": "settings|launch",
                                            "launch_name_servers", the zones whose name servers differ, and this node's
-                                           launch parameters
+                                           launch parameters; ?fleet=1 adds "launch" (every node's: "node", "role",
+                                           "started_at", "cname_base", "panel_host", "edge_ips", "name_servers",
+                                           "listeners", "release_key", "mail_listening", "geoip", "cn_provinces",
+                                           "reputation_lists", "leaked_password_entries", "analytics_engine"), asked
+                                           now, and "fleet_nodes" (who answered; see "Views gathered on read")
 PATCH  /system/settings  PUT              {"brand": "...", "name_servers": ["ns1.example.com", {"host", "node", "family":
                                            "both|ipv4|ipv6"}] | null, "apply_to_zones": true}: the fields given are changed
                                            (admins; 409 on an accelerate node); null name servers go back to each node's --ns
@@ -4747,6 +4773,38 @@ pinned to the fleet's relay identity; nodes tell each other which tunnels they h
 with a signed `POST /cdn-cgi/tunnel/presence`. Neither is stored. Headers starting `fucf-tunnel-`
 that visitors send are removed. See "Between nodes" for the relays of nodes not upgraded yet.
 
+
+### Views gathered on read
+
+Some things a node keeps for itself and tells no other node: the DNS queries it counted, what its
+own health checks say of the origins, its leaked password table, its Analytics Engine points, the
+mail that went through it, what it was started with, and its request log. None of it is synced:
+keeping every node's copy of it on every node would cost traffic all day for pages somebody opens
+now and then. The routes that show them answer with the answering node's own unless asked for
+more:
+
+- `fleet=1`: every enabled node's. `node=NAME`: that node's alone.
+- The answering node reads its own and asks the others at once (`GET /replication/view`, the
+  request log `GET /replication/reqlog`), each at its own address under the panel's name, with the
+  fleet's token (an accelerate node: the credential of its name). A node has 5 seconds to answer
+  (a query of Analytics Engine: 10), and its answer may weigh 256 KiB (the rows of a query:
+  1 MiB; a page of the request log: 4 MiB); more is not read.
+- `nodes` names every node asked: `{"name", "ok": true}` or `{"name", "ok": false, "error"}` with
+  `timeout`, `unreachable`, `refused`, `old_build` (a build without this), `mismatch` (another
+  node answered at its address), `no_address`, `offline` (not heard of for ten minutes: not
+  asked), `not_here` (the answering node cannot speak for the fleet: an accelerate node, or no
+  panel name) or `too_large`. What the others gave is in the answer all the same.
+- What was gathered answers the same question again for 5 seconds (not a query, and not the
+  request log, which has cursors): a page reloaded or looked at by several people asks the fleet
+  once. The panel asks only when a page that shows such a view is opened, and on its quiet
+  refreshes shows the last answer again for a minute.
+- A node asks the fleet at most 40 times in 10 seconds, whoever looks; past that a look is
+  answered `429` (the request log's polls aside).
+- At rest this costs nothing. One look is one request to each other node: a few hundred bytes of
+  headers each way and an answer that is mostly under 2 KiB. The bodies are counted in the nodes'
+  traffic as `fleet_view_bytes` (beside `fleet_sync_bytes` and `fleet_release_bytes`; left out
+  while zero).
+
 ### Between nodes
 
 These are for the fleet itself (the API token, an accelerate credential or a peer's credentials), not
@@ -4763,6 +4821,12 @@ POST   /replication/sync                  changes pushed by a peer
 GET    /replication/reqlog                ?zone=&since=&limit=&status=&host=&path=&ip=: this node's own page of a
                                            zone's request log (the fleet token, or on an accelerate node its own
                                            credential)
+GET    /replication/view                  ?kind=dns_analytics|origin_health|leaked_passwords|analytics_engine|mail|launch
+                                           (&zone= for the first two, &limit=&domain= for mail): what this node alone
+                                           holds of it, {"node", "kind", "view"} (the fleet token, or on an accelerate
+                                           node its own credential); POST with ?kind=analytics_engine_sql and the SQL
+                                           as the body: its own points, or {"error", "status"} as the view (the fleet
+                                           token). See "Views gathered on read"
 POST   /replication/mail                  ?from=&to=...: a message (the body) for a sending node to send out, answered
                                            {"node", "sent", "permanent", "message"} (the fleet token; 409 when this node
                                            is not a sending node or will not take it; see "Sending nodes")

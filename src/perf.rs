@@ -153,6 +153,40 @@ async fn perf_dashboard_api() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// What a look at the views every node keeps for itself (crate::fleetview)
+/// puts on the wire per node asked, and, beside it, what the standing sync
+/// of a quiet node weighs: its status and its usage, as its reports carry
+/// them (see crate::sync).
+#[tokio::test]
+#[ignore]
+async fn perf_fleet_view_sizes() {
+    let dir = std::env::temp_dir().join(format!("fucf-perf-views-{}", uuid::Uuid::new_v4().simple()));
+    let (st, _) = fleet_sized(&dir, 20, 60).await;
+    let mut app = router(st.clone());
+    let zone = st.store.list_zones().into_iter().next().unwrap().id;
+    for (qtype, n) in [("A", 90_000), ("AAAA", 40_000), ("HTTPS", 20_000), ("MX", 300), ("TXT", 900), ("NS", 50), ("SOA", 20)] {
+        crate::dns::resolver::counted_for_test(&zone, qtype, n);
+    }
+    for i in 0..8 {
+        st.edge.origins.settled_for_test(&zone, &format!("app{i}.example.com"), &format!("192.0.2.{i}"), if i % 3 == 0 { Err("timed out".into()) } else { Ok(200) });
+    }
+    println!("\n== one node's answer to GET /replication/view, as JSON and packed (zstd, as sync packs) ==");
+    for kind in crate::fleetview::Kind::ALL.into_iter().filter(|k| *k != crate::fleetview::Kind::AnalyticsEngineSql) {
+        let path = format!("/client/v4/replication/view?kind={}&zone={zone}", kind.as_str());
+        let (sc, _, b) = call_raw(&mut app, "GET", &path, vec![("authorization", "Bearer test-token")], vec![]).await;
+        assert!(sc.is_success(), "{path}: {sc}");
+        let packed = crate::sync::wire::pack(&b, crate::sync::wire::JSON_LEVEL).map_or(b.len(), |p| p.len());
+        println!("{:<22} {:>7} B   packed {:>6} B   (asked with about {} B of path and headers)", kind.as_str(), b.len(), packed, path.len() + 220);
+    }
+    println!("\n== what a report carries all day: the status and the usage of a node ==");
+    for (name, v) in [("status", st.info.status()), ("usage", serde_json::to_value(st.limits.usage()).unwrap())] {
+        let raw = serde_json::to_vec(&v).unwrap();
+        let packed = crate::sync::wire::pack(&raw, crate::sync::wire::JSON_LEVEL).map_or(raw.len(), |p| p.len());
+        println!("{name:<22} {:>7} B   packed {:>6} B", raw.len(), packed);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 #[ignore]
 fn perf_panel_page() {

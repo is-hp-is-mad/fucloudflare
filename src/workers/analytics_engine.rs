@@ -403,19 +403,37 @@ impl Answer {
                 (out, "application/x-ndjson")
             }
             Format::Json => {
-                let mut body = json!({
-                    "meta": self.columns.iter().map(|(name, ty)| json!({ "name": name, "type": ty })).collect::<Vec<_>>(),
-                    "data": self.rows.iter().map(object).collect::<Vec<_>>(),
-                    "rows": self.rows.len(),
-                    "rows_before_limit_at_least": self.rows.len() + usize::from(self.truncated),
-                    "node": node,
-                });
-                if self.truncated {
-                    body["truncated"] = json!(true);
+                let mut body = self.json();
+                if let Some(fields) = body.as_object_mut() {
+                    fields.remove("format");
                 }
+                body["node"] = json!(node);
                 (body.to_string(), "application/json")
             }
         }
+    }
+
+    /// The answer as ClickHouse's `JSON` object whatever format the query
+    /// named, without the node: what a node gives the one that gathers the
+    /// fleet's answers (crate::fleetview).
+    pub fn json(&self) -> Value {
+        let object = |row: &Vec<Value>| -> Value {
+            Value::Object(self.columns.iter().zip(row).map(|((name, _), v)| (name.clone(), v.clone())).collect())
+        };
+        let mut body = json!({
+            "meta": self.columns.iter().map(|(name, ty)| json!({ "name": name, "type": ty })).collect::<Vec<_>>(),
+            "data": self.rows.iter().map(object).collect::<Vec<_>>(),
+            "rows": self.rows.len(),
+            "rows_before_limit_at_least": self.rows.len() + usize::from(self.truncated),
+            "format": match self.format {
+                Format::Json => "JSON",
+                Format::JsonEachRow => "JSONEachRow",
+            },
+        });
+        if self.truncated {
+            body["truncated"] = json!(true);
+        }
+        body
     }
 }
 
