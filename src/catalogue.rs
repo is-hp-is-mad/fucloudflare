@@ -57,6 +57,8 @@ pub static INTERNAL: &[Internal] = &[
     Internal { method: "POST", path: "/replication/sync", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
     Internal { method: "GET", path: "/replication/whoami", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
     Internal { method: "GET", path: "/replication/reqlog", reason: "between nodes, with the fleet token (\"Between nodes\"): one node's page of a zone's request log" },
+    Internal { method: "GET", path: "/replication/view", reason: "between nodes, with the fleet token (\"Between nodes\"): what one node keeps for itself, asked when somebody looks" },
+    Internal { method: "POST", path: "/replication/view", reason: "between nodes, with the fleet token (\"Between nodes\"): an Analytics Engine query for one node's own points" },
     Internal { method: "POST", path: "/replication/mail", reason: "between nodes, with the fleet token (\"Between nodes\"): a message handed to a mail sending node to send out" },
     Internal { method: "POST", path: "/replication/storage", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
 ];
@@ -158,7 +160,7 @@ routes! {
         PATCH "/zones/{zone_id}/dnssec" "Turn DNSSEC on or off";
     }
     "DNS query counts" {
-        GET "/zones/{zone_id}/dns_analytics" "The DNS queries this node answered for the zone";
+        GET "/zones/{zone_id}/dns_analytics" "The DNS queries this node answered for the zone (fleet=1: every node's, asked now and added up)";
     }
     "Cache" {
         POST "/zones/{zone_id}/purge_cache" "Purge the zone's cache: everything, files or prefixes";
@@ -171,7 +173,7 @@ routes! {
         PATCH "/zones/{zone_id}/cache/cache_reserve" "Turn Cache Reserve on or off";
     }
     "Origins: health checks, weights and session affinity" {
-        GET "/zones/{zone_id}/origins/health" "What this node's health checks say about the zone's origins";
+        GET "/zones/{zone_id}/origins/health" "What this node's health checks say about the zone's origins (fleet=1: every node's, asked now)";
     }
     "Certificates" {
         GET "/zones/{zone_id}/ssl/certificate_packs" "List certificate packs (ACME certificates)";
@@ -417,11 +419,11 @@ routes! {
         PATCH "/auth_service/clients/{client_id}/policy" "Change who may sign in to one app (list, URL), with which methods and second step";
     }
     "Workers Analytics Engine" {
-        POST "/analytics_engine/sql" "Query this node's Analytics Engine data points with SQL (read-only)";
-        GET "/analytics_engine/status" "This node's Analytics Engine: datasets, retention, size, counters";
+        POST "/analytics_engine/sql" "Query this node's Analytics Engine data points with SQL (read-only; node=NAME: that node's, fleet=1: every node's)";
+        GET "/analytics_engine/status" "This node's Analytics Engine: datasets, retention, size, counters (fleet=1: every node's)";
     }
     "E-mail routing" {
-        GET "/email/status" "This node's SMTP listener, host names, relay and recent activity";
+        GET "/email/status" "This node's SMTP listener, host names, relay and recent activity (fleet=1: every node's, asked now and merged)";
         POST "/email/test" "Send a short test message to an address, the way the fleet sends its own mail";
         GET "/zones/{zone_id}/email" "The zone's e-mail routing: rules, MX, SPF and DKIM";
         PATCH "/zones/{zone_id}/email" "Set, change or remove the zone's DKIM key";

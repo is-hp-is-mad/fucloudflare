@@ -771,6 +771,12 @@ impl Mail {
         self.activity.lock().unwrap().iter().rev().cloned().collect()
     }
 
+    /// Tests: a message went through this node.
+    #[cfg(test)]
+    pub(crate) fn noted_for_test(&self, from: &str, to: &str, result: &str) {
+        self.note(from, to, result, "");
+    }
+
     fn note(&self, from: &str, to: &str, result: &str, detail: &str) {
         let mut log = self.activity.lock().unwrap();
         log.push_back(json!({ "at": crate::store::now(), "from": from, "to": to, "result": result, "detail": detail }));
