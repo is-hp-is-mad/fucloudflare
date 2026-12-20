@@ -40,6 +40,8 @@ const DATA_DEADLINE: Duration = Duration::from_secs(600);
 const MAX_COMMANDS: usize = 1000;
 const MAX_DELIVERED: usize = 10_000;
 const MAX_REPLY_LINES: usize = 100;
+/// Characters of a server's reply kept (its lines joined).
+const MAX_REPLY_TEXT: usize = 600;
 pub(crate) const MAX_RECIPIENTS: usize = 50;
 const MAX_LINE: usize = 4096;
 /// A message that passed through this many servers is going in circles.
@@ -433,15 +435,27 @@ impl Conn {
         .map_err(|_| std::io::Error::other("timed out"))?
     }
 
-    /// A server's reply: its code and its (last) line of text.
+    /// A server's reply: its code and the text of all its lines, joined
+    /// with spaces (a refusal often says why only on its first lines, as
+    /// Gmail's do), at most [`MAX_REPLY_TEXT`] characters.
     pub(crate) async fn reply(&mut self) -> Result<(u16, String), Failure> {
         let lost = |e: std::io::Error| Failure::temporary(format!("the connection to the next server broke: {e}"));
+        let mut said: Vec<String> = Vec::new();
         for _ in 0..MAX_REPLY_LINES {
             let line = self.line().await.map_err(lost)?.unwrap_or_default();
             let text = String::from_utf8_lossy(&line).into_owned();
             let code = text.get(..3).and_then(|c| c.parse::<u16>().ok()).ok_or_else(|| Failure::temporary("the next server does not speak SMTP"))?;
+            let words = text.get(4..).unwrap_or_default().trim();
+            if !words.is_empty() {
+                said.push(words.to_string());
+            }
             if text.as_bytes().get(3) != Some(&b'-') {
-                return Ok((code, text.get(4..).unwrap_or_default().to_string()));
+                let mut joined = said.join(" ");
+                if let Some((cut, _)) = joined.char_indices().nth(MAX_REPLY_TEXT) {
+                    joined.truncate(cut);
+                    joined.push('…');
+                }
+                return Ok((code, joined));
             }
         }
         Err(Failure::temporary("the next server sent too many reply lines"))
@@ -576,7 +590,8 @@ pub(crate) const BODY_WAIT: Duration = Duration::from_secs(300);
 /// [`submit`], with `head` for everything up to the go-ahead for the
 /// message, and [`BODY_WAIT`] after it. The flag says whether the message
 /// was on its way when it failed: the server may have it, so it is not
-/// to be sent to another one now.
+/// to be sent to another one now. A server that answers the message with a
+/// refusal (4xx, 5xx) does not have it.
 pub(crate) async fn submit_within(conn: &mut Conn, helo: &str, hop: Hop<'_>, from: &str, to: &[String], data: &[u8], head: Duration) -> Result<(), (Failure, bool)> {
     match tokio::time::timeout(head, submit_head(conn, helo, hop, from, to)).await {
         Err(_) => return Err((Failure::temporary("the next server timed out"), false)),
@@ -585,13 +600,19 @@ pub(crate) async fn submit_within(conn: &mut Conn, helo: &str, hop: Hop<'_>, fro
     }
     let lost = |e: std::io::Error| Failure::temporary(format!("the connection to the next server broke: {e}"));
     let body = async {
-        conn.send(&wire_form(data)).await.map_err(lost)?;
-        conn.expect(2).await
+        conn.send(&wire_form(data)).await.map_err(|e| (lost(e), true))?;
+        // a reply that refuses the message says the server does not have it;
+        // no reply (the connection broke) leaves that open
+        let (code, text) = conn.reply().await.map_err(|e| (e, true))?;
+        if code / 100 == 2 {
+            return Ok(());
+        }
+        Err((Failure { permanent: code / 100 == 5, message: format!("the next server said: {code} {text}") }, false))
     };
     match tokio::time::timeout(BODY_WAIT, body).await {
         Err(_) => Err((Failure::temporary("the next server did not say whether it took the message"), true)),
-        Ok(Err(e)) => Err((e, true)),
-        Ok(Ok(_)) => {
+        Ok(Err(e)) => Err(e),
+        Ok(Ok(())) => {
             let _ = conn.send(b"QUIT\r\n").await;
             Ok(())
         }
@@ -1569,6 +1590,54 @@ pub(crate) mod tests {
             }
         });
         (addr, taken)
+    }
+
+    /// A server that takes the envelope and refuses the message after it
+    /// is sent, in a reply of several lines, as Gmail refuses by reputation.
+    async fn refuses_after_the_message() -> SocketAddr {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"220 mx.example ESMTP\r\n").await.unwrap();
+            let mut in_data = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                if in_data {
+                    if line == "." {
+                        in_data = false;
+                        write.write_all(b"550-5.7.28 [192.0.2.1] There is an unusual rate of unsolicited\r\n550-5.7.28 email originating from your IP address.\r\n550 5.7.28 Bulk Email Senders Guidelines. x - gsmtp\r\n").await.unwrap();
+                    }
+                    continue;
+                }
+                let verb = line.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+                let answer: &[u8] = match verb.as_str() {
+                    "EHLO" => b"250-mx.example\r\n250 8BITMIME\r\n",
+                    "DATA" => {
+                        in_data = true;
+                        b"354 go ahead\r\n"
+                    }
+                    "QUIT" => b"221 bye\r\n",
+                    _ => b"250 ok\r\n",
+                };
+                write.write_all(answer).await.unwrap();
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_message_refused_after_it_was_sent_is_not_on_its_way_and_the_whole_reason_is_kept() {
+        let server = refuses_after_the_message().await;
+        let mut conn = Conn::new(TcpStream::connect(server).await.unwrap());
+        let hop = Hop { name: "mx.example", tls: None, require_tls: false, login: None };
+        let to = vec!["a@dest.example".to_string()];
+        let (e, on_its_way) = submit_within(&mut conn, "mail.example", hop, "x@example.com", &to, b"Subject: hi\r\n\r\nhi\r\n", IDLE).await.unwrap_err();
+        assert!(!on_its_way, "the server answered with a refusal: it does not have the message");
+        assert!(e.permanent, "{e:?}");
+        assert!(e.message.contains("unusual rate of unsolicited") && e.message.contains("Bulk Email Senders Guidelines"), "every line of the reply: {}", e.message);
     }
 
     /// Say these lines to the server one after the other; its replies.

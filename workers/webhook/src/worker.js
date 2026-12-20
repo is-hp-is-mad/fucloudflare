@@ -269,12 +269,44 @@ function mailboxHeader(name, addr) {
   return (/^[\x20-\x7e]*$/.test(n) ? `"${n}"` : encodeWord(n)) + ` <${addr}>`;
 }
 
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+/** Text as base64 lines of 76 characters, CRLF line ends inside. */
+function base64Lines(text) {
+  const b = toBase64(enc.encode(text.replace(/\r\n?|\n/g, "\r\n")));
+  const lines = [];
+  for (let i = 0; i < b.length; i += 76) lines.push(b.slice(i, i + 76));
+  return lines.join("\r\n");
+}
+
+/** The HTML part: the caller's text as paragraphs, the footer under a rule; no images, no outside resources. */
+function htmlOf(text, footer) {
+  const paras = text
+    .replace(/\r\n?/g, "\n")
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => `<p style="margin:0 0 12px">${escapeHtml(p).replace(/\n/g, "<br>")}</p>`)
+    .join("\n");
+  const foot = footer ? `\n<hr style="border:0;border-top:1px solid #ddd;margin:20px 0 12px">\n<p style="margin:0;color:#666;font-size:12px">${escapeHtml(footer).replace(/\n/g, "<br>")}</p>` : "";
+  return `<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8"></head>\n<body style="font-family:sans-serif;font-size:14px;line-height:1.6;color:#222">\n${paras}${foot}\n</body></html>\n`;
+}
+
 /**
- * The message as sent. Everything a caller wrote is either one encoded line
- * (the subject) or inside the base64 body, so nothing of it can start a
- * header or end the message.
+ * The message as sent: multipart/alternative, the same words as plain text
+ * and as simple HTML, as ordinary mail is (a bare text/plain mail of a line
+ * or two from a new domain is what spam filters see most from scripts).
+ * Everything a caller wrote is either one encoded line (the subject) or
+ * inside a base64 part, so nothing of it can start a header, end the
+ * message or close a part.
  */
 export function buildMessage(m) {
+  const boundary = "=_hook_" + (m.boundary || m.messageId.replace(/[^A-Za-z0-9]/g, "").slice(0, 24));
+  const text = m.text.replace(/\s+$/, "");
+  const footer = m.footer ? String(m.footer).split(/\r\n?|\n/).map((l) => oneLine(l, 300)).filter(Boolean).join("\n") : "";
+  const plain = text + "\n" + (footer ? "\n-- \n" + footer + "\n" : "");
   const head = [
     "From: " + mailboxHeader(m.fromName, m.from),
     "To: " + m.to.join(",\r\n "),
@@ -282,23 +314,24 @@ export function buildMessage(m) {
     "Date: " + m.date.toUTCString().replace("GMT", "+0000"),
     `Message-ID: <${m.messageId}>`,
     "MIME-Version: 1.0",
-    "Content-Type: text/plain; charset=utf-8",
-    "Content-Transfer-Encoding: base64",
+    `Content-Type: multipart/alternative;\r\n boundary="${boundary}"`,
     "Auto-Submitted: auto-generated",
-    "X-Auto-Response-Suppress: All",
   ];
-  const b = toBase64(enc.encode(m.text.replace(/\r\n?|\n/g, "\r\n")));
-  const lines = [];
-  for (let i = 0; i < b.length; i += 76) lines.push(b.slice(i, i + 76));
-  return head.join("\r\n") + "\r\n\r\n" + lines.join("\r\n") + "\r\n";
+  const part = (type, body) => `--${boundary}\r\nContent-Type: ${type}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Lines(body)}\r\n`;
+  return head.join("\r\n") + "\r\n\r\n" + part("text/plain", plain) + part("text/html", htmlOf(text, footer)) + `--${boundary}--\r\n`;
 }
 
-async function sendMail(env, cfg, to, subject, text) {
+/** "2026-12-20 16:40 UTC" */
+function utcStamp(d) {
+  return d.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+}
+
+async function sendMail(env, cfg, to, subject, text, footer) {
   const binding = sendBinding(env);
   const from = senderAddress(env);
   if (!binding || !from) return { ok: false, error: "not_configured", detail: !from ? "the variable FROM is not an address" : "no send_email binding" };
   const messageId = b64url(randomBytes(15)).replace(/[^a-z0-9]/gi, "x") + "@" + from.slice(from.lastIndexOf("@") + 1);
-  const raw = buildMessage({ from, fromName: cfg.sender_name, to, subject, text, messageId, date: new Date() });
+  const raw = buildMessage({ from, fromName: cfg.sender_name, to, subject, text, footer, messageId, date: new Date() });
   // fucf's binding takes the message object as it is; on Cloudflare it has to be an EmailMessage
   const Message = typeof EmailMessage === "function" ? EmailMessage : null;
   try {
@@ -446,7 +479,8 @@ async function handleSend(request, env, url) {
   const place = taken && taken.results && taken.results[0];
   if (!place) return limited("key");
 
-  const sent = await sendMail(env, cfg, to, subject, asked.text + `\n\n-- \n来自 webhook 密钥「${oneLine(key.name, 60)}」\n`);
+  const footer = `这封提醒由 ${url.host} 在 ${utcStamp(new Date(at))} 发出，调用它的是 webhook 密钥「${oneLine(key.name, 60)}」。\n收件人和密钥在 ${url.origin}/admin 管理。`;
+  const sent = await sendMail(env, cfg, to, subject, asked.text, footer);
   await logCall(env, { at, key_id: key.id, key_name: key.name, result: sent.ok ? "sent" : "failed", subject: asked.title, detail: sent.ok ? "" : sent.detail, ip, recipients: to.length });
   if (!sent.ok) return fail(sent.error === "not_configured" ? 503 : 502, sent.error);
   return json({ ok: true, id: sent.messageId, recipients: to.length, remaining: Math.max(0, place.per_hour - place.win_count), build: await buildId() });
@@ -671,7 +705,14 @@ async function adminApi(request, env, url, me, path) {
   if (path === "test") {
     if (!cfg.recipients.length) return fail(400, "no_recipients");
     const at = Date.now();
-    const sent = await sendMail(env, cfg, cfg.recipients, (cfg.subject_prefix ? cfg.subject_prefix + " " : "") + "测试邮件", `这是一封测试邮件，由 webhook 管理页发出（${who}）。\n收到它说明发信已经配置好了。\n`);
+    const sent = await sendMail(
+      env,
+      cfg,
+      cfg.recipients,
+      (cfg.subject_prefix ? cfg.subject_prefix + " " : "") + "webhook 提醒的收件设置已生效",
+      `你好，\n\n${who} 刚在 webhook 管理页检查了提醒信的收件设置，这封信就是检查时发出的。\n\n以后每次有程序带着密钥调用 ${url.origin}/send，提醒都会像这样寄到下面这些地址：\n${cfg.recipients.join("\n")}\n\n如果这封信进了垃圾邮件，把它标记为「不是垃圾邮件」，以后的提醒就更容易直接进收件箱。`,
+      `这封信由 ${url.host} 在 ${utcStamp(new Date(at))} 发出。收件人和密钥在 ${url.origin}/admin 管理。`
+    );
     await logCall(env, { at, key_name: "管理页测试", result: sent.ok ? "test" : "test_failed", subject: "测试邮件", detail: sent.ok ? "" : sent.detail, ip: clientIp(request), recipients: cfg.recipients.length });
     const state = await adminState(env, url, me);
     return sent.ok ? json(Object.assign(state, { sent: { recipients: cfg.recipients.length } })) : fail(sent.error === "not_configured" ? 503 : 502, sent.error, { detail: redact(sent.detail), state });

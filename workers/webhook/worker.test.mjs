@@ -76,7 +76,16 @@ async function ready(opts = {}) {
 
 function parts(raw) {
   const i = raw.indexOf("\r\n\r\n");
-  return { head: raw.slice(0, i), headers: raw.slice(0, i).split(/\r\n(?![ \t])/), text: Buffer.from(raw.slice(i + 4).replace(/\r\n/g, ""), "base64").toString("utf8") };
+  const head = raw.slice(0, i);
+  const headers = head.split(/\r\n(?![ \t])/);
+  const boundary = /boundary="([^"]+)"/.exec(head)[1];
+  const sections = raw.slice(i + 4).split("--" + boundary);
+  const part = (type) => {
+    const s = sections.find((x) => x.includes("Content-Type: " + type + ";"));
+    const j = s.indexOf("\r\n\r\n");
+    return Buffer.from(s.slice(j + 4).replace(/\r\n/g, ""), "base64").toString("utf8");
+  };
+  return { head, headers, boundary, sections, text: part("text/plain"), html: part("text/html") };
 }
 
 const logRows = (env) => env.HOOK_DB.db.prepare("SELECT * FROM log ORDER BY id").all();
@@ -98,11 +107,15 @@ test("a call with its key sends one mail to the configured recipients", async ()
   const p = parts(m.raw);
   assert.ok(p.headers.some((h) => /^From: =\?UTF-8\?B\?.+\?= <alerts@example\.test>$/.test(h)), p.head);
   assert.ok(p.headers.includes("To: me@example.test,\r\n ops@example.test"), p.head);
-  assert.ok(p.headers.includes("Content-Type: text/plain; charset=utf-8"));
+  assert.ok(p.headers.includes(`Content-Type: multipart/alternative;\r\n boundary="${p.boundary}"`), p.head);
   assert.ok(p.headers.includes("Auto-Submitted: auto-generated"));
+  assert.equal(p.sections.at(-1), "--\r\n", "the parts are closed");
   const subject = p.headers.find((h) => h.startsWith("Subject: ")).slice(9);
   assert.equal(Buffer.from(subject.replace(/=\?UTF-8\?B\?|\?=|\r\n /g, ""), "base64").toString(), "[提醒] 备份完成");
-  assert.equal(p.text, "今天的备份已经做完\r\n共 3 个文件\r\n\r\n-- \r\n来自 webhook 密钥「备份脚本」\r\n");
+  assert.ok(p.text.startsWith("今天的备份已经做完\r\n共 3 个文件\r\n\r\n-- \r\n这封提醒由 hook.example.test 在 "), p.text);
+  assert.ok(p.text.endsWith(" 发出，调用它的是 webhook 密钥「备份脚本」。\r\n收件人和密钥在 https://hook.example.test/admin 管理。\r\n"), p.text);
+  assert.ok(p.html.includes("<p style=\"margin:0 0 12px\">今天的备份已经做完<br>共 3 个文件</p>"), p.html);
+  assert.ok(p.html.includes("webhook 密钥「备份脚本」"), "the HTML part carries the same footer");
   assert.ok(/^[\x00-\x7f]*$/.test(m.raw), "the message is ASCII on the wire");
   const log = logRows(env);
   assert.equal(log.length, 1);
@@ -197,10 +210,12 @@ test("what a caller writes cannot add a header, a recipient or a second message"
   const m = env.sent[0];
   assert.deepEqual(m.to, ["me@example.test"]);
   const p = parts(m.raw);
-  assert.deepEqual(p.headers.map((h) => h.split(":")[0]).sort(), ["Auto-Submitted", "Content-Transfer-Encoding", "Content-Type", "Date", "From", "MIME-Version", "Message-ID", "Subject", "To", "X-Auto-Response-Suppress"].sort());
+  assert.deepEqual(p.headers.map((h) => h.split(":")[0]).sort(), ["Auto-Submitted", "Content-Type", "Date", "From", "MIME-Version", "Message-ID", "Subject", "To"].sort());
   assert.equal(p.headers.find((h) => h.startsWith("Subject: ")), "Subject: hi Bcc: evil@attacker.test injected body");
   assert.ok(!/attacker\.test/.test(m.raw.slice(m.raw.indexOf("\r\n\r\n"))), "the text travels only as base64");
   assert.ok(p.text.includes("<script>alert(1)</script>") && p.text.includes("MAIL FROM:<x@attacker.test>"), "and arrives as the text it was");
+  assert.ok(!p.html.includes("<script>") && p.html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"), "and as escaped text in the HTML part");
+  assert.ok(!m.raw.includes("--" + p.boundary + "\r\nBcc"), "no part a caller made");
   for (const line of m.raw.split("\r\n")) assert.ok(line.length <= 78, "no line over 78: " + line.length);
   assert.ok(!/[^\r]\n|\r[^\n]/.test(m.raw), "only CRLF line ends");
 });
