@@ -3051,7 +3051,7 @@ async fn list_auth_clients(State(st): St) -> ApiResult {
 /// `POST /auth_service/clients`: register an app (an OAuth / OIDC client).
 /// A confidential one (the default) gets a secret, answered this once.
 async fn create_auth_client(State(st): St, bytes: Bytes) -> ApiResult {
-    const FIELDS: &[&str] = &["name", "redirect_uris", "scopes", "confidential", "trusted"];
+    const FIELDS: &[&str] = &["name", "redirect_uris", "scopes", "confidential", "trusted", "consent"];
     let Value::Object(mut b) = body::<Value>(&bytes)? else { return Err(bad("the body must be an object")) };
     if let Some(k) = b.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(bad(format!("unknown field '{k}' (known: {})", FIELDS.join(", "))));
@@ -3079,7 +3079,7 @@ async fn reset_auth_client_secret(State(st): St, Path(client_id): Path<String>) 
 
 /// `PATCH /auth_service/clients/{client_id}/policy`: change who may sign in to one app, and how.
 async fn patch_auth_client_policy(State(st): St, Path(client_id): Path<String>, bytes: Bytes) -> ApiResult {
-    const FIELDS: &[&str] = &["allow_all", "allow_list", "allow_url", "allow_url_auth", "login_methods", "mfa_policy", "mfa_methods", "passkey_skips_mfa", "trusted"];
+    const FIELDS: &[&str] = &["allow_all", "allow_list", "allow_url", "allow_url_auth", "login_methods", "mfa_policy", "mfa_methods", "passkey_skips_mfa", "trusted", "consent"];
     let Value::Object(mut b) = body::<Value>(&bytes)? else { return Err(bad("the body must be an object")) };
     if let Some(k) = b.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(bad(format!("unknown field '{k}' (known: {})", FIELDS.join(", "))));

@@ -1670,8 +1670,8 @@ test("Apps: an administrator turns the consent screen on and off for an existing
   assert.equal(await trustedOf(), 1);
   assert.ok(w.codeOf(await w.authorize(alice)));
   const page = await (await w.call("/admin", { headers: { cookie: boss } })).text();
-  assert.ok(page.includes('id="pol-trusted"') && page.includes("跳过授权确认页"));
-  assert.match(page, /"dashboard-fucloudflare":\{[^}]*"trusted":true,"builtin":true/);
+  assert.ok(page.includes('name="pol-consent"') && page.includes("每次授权都问"));
+  assert.match(page, /"dashboard-fucloudflare":\{[^}]*"trusted":true,"consent":"skip","builtin":true/);
 
   // other changes leave it as it is
   assert.equal((await admin({ action: "client-policy", allow_all: true })).status, 200);
@@ -1711,6 +1711,133 @@ test("Apps: an administrator turns the consent screen on and off for an existing
   const notAdmin = await w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: alice, "x-csrf-token": aliceCsrf }, body: JSON.stringify({ action: "client-policy", id: "dashboard-fucloudflare", trusted: false }) });
   assert.ok(notAdmin.status === 403 || notAdmin.status === 401, "status " + notAdmin.status);
   assert.equal(await trustedOf(), 1);
+});
+
+test("Consent screen: asked on every authorization by default; \"remember in this browser\" is a cookie the account page and the admin page can revoke; prompt values follow OpenID Connect", async () => {
+  const w = policyWorld();
+  const boss = await w.reg("boss");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  const alice = await w.reg("alice");
+  const bob = await w.reg("bob");
+  const adminCsrf = await w.csrfOf(boss, "/admin");
+  const admin = (data) => w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: boss, "x-csrf-token": adminCsrf }, body: JSON.stringify(data) });
+
+  // an app made from the admin page asks every time unless told otherwise
+  const made = await admin({ action: "client-create", name: "Probe", redirect_uris: ["https://probe.example.com/cb"], scopes: "openid profile email", confidential: true });
+  assert.equal(made.status, 200);
+  const app = await made.json();
+  assert.equal(app.client.consent, "ask");
+  assert.equal(app.client.trusted, false);
+  const at = (cookie, extra = {}) => w.authorize(cookie, Object.assign({ client_id: app.client_id, redirect_uri: "https://probe.example.com/cb", scope: "openid profile email" }, extra));
+  // answers the consent page as `cookie`; the cookies it set come back too
+  const answer = async (cookie, res, fields = {}) => {
+    const html = await res.text();
+    const pending = /name="pending_id"\s+value="([^"]+)"/.exec(html)[1];
+    const csrf = /name="csrf_token"\s+value="([^"]*)"/.exec(html)[1];
+    const r = await w.call("/authorize/consent", { method: "POST", headers: { cookie, origin: w.base, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(Object.assign({ pending_id: pending, csrf_token: csrf, decision: "allow" }, fields)).toString() });
+    assert.equal(r.status, 302);
+    return r;
+  };
+  const isPage = async (res) => res.status === 200 && (await res.clone().text()).includes("/authorize/consent");
+  const codeIn = (res) => res.status === 302 && new URL(res.headers.get("location")).searchParams.get("code");
+
+  // the page names the app, what it gets and where it goes back to, and offers to remember
+  const first = await at(alice);
+  const html = await first.clone().text();
+  assert.ok(html.includes("授权 Probe") && html.includes("/authorize/consent"));
+  assert.ok(html.includes("读取你的邮箱地址") && html.includes("读取你的名称"));
+  assert.ok(html.includes("probe.example.com"), "the host it returns to");
+  assert.ok(html.includes('name="remember"'));
+  const plain = await answer(alice, first);
+  assert.ok(new URL(plain.headers.get("location")).searchParams.get("code"));
+  assert.ok(!(plain.headers.get("set-cookie") || "").includes("fucf_cs_"), "no tick, nothing remembered");
+  // a yes does not skip the next one
+  assert.ok(await isPage(await at(alice)), "asked again");
+  // prompt=none cannot show it, so the app hears it needs a yes
+  assert.equal(new URL((await at(alice, { prompt: "none" })).headers.get("location")).searchParams.get("error"), "consent_required");
+
+  // ticked: a cookie for this browser, only sent to /authorize, HttpOnly, Secure, SameSite
+  const ticked = await answer(alice, await at(alice), { remember: "1" });
+  const set = ticked.headers.get("set-cookie");
+  assert.match(set, /^fucf_cs_[0-9a-f]{16}=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+; Path=\/authorize; HttpOnly; SameSite=Lax; Max-Age=\d+; Secure/);
+  const skip = set.split(";")[0];
+  const aliceHere = alice + "; " + skip;
+  assert.ok(codeIn(await at(aliceHere)), "this browser: straight through");
+  assert.ok(codeIn(await at(aliceHere, { prompt: "none" })), "prompt=none goes through too");
+  assert.ok(await isPage(await at(alice)), "another browser (no cookie): asked");
+  assert.ok(await isPage(await at(aliceHere, { scope: "openid profile email offline_access" })), "more than was agreed to: asked");
+  assert.ok(await isPage(await at(aliceHere, { prompt: "consent" })), "prompt=consent always asks");
+  assert.ok(await isPage(await at(bob + "; " + skip)), "another user in that browser: asked");
+  const [rid, rsecret] = decodeURIComponent(skip.split("=")[1]).split(".");
+  assert.ok(await isPage(await at(alice + "; " + skip.split("=")[0] + "=" + encodeURIComponent(rid + "." + rsecret.slice(0, -2) + "xx"))), "a forged secret: asked");
+  assert.equal((await w.env.AUTH_DB.prepare("SELECT COUNT(*) AS n FROM consent_skips WHERE secret_hash = ?").bind(rsecret).first()).n, 0, "only the hash is kept");
+
+  // the account page lists it and alice can revoke it; bob cannot
+  const acct = await (await w.call("/account", { headers: { cookie: alice } })).text();
+  assert.ok(acct.includes("记住的授权") && acct.includes("Probe") && acct.includes(`data-id="${rid}"`));
+  const bobTry = await w.post(bob, "/account/consent-skip/revoke", { id: rid });
+  assert.equal(bobTry.status, 404);
+  assert.ok(codeIn(await at(aliceHere)));
+  assert.equal((await w.post(alice, "/account/consent-skip/revoke", { id: rid })).status, 200);
+  assert.ok(await isPage(await at(aliceHere)), "revoked: that browser is asked again");
+
+  // the admin page counts them per app and clears them all
+  const again = (await answer(alice, await at(alice), { remember: "1" })).headers.get("set-cookie").split(";")[0];
+  assert.ok(codeIn(await at(alice + "; " + again)));
+  const page = await (await w.call("/admin", { headers: { cookie: boss } })).text();
+  assert.ok(page.includes('data-act="client-skips-clear"') && page.includes("清除记住的授权（1）"));
+  assert.ok(page.includes('name="pol-consent"') && page.includes(`"consent":"ask"`));
+  const cleared = await admin({ action: "client-skips-clear", id: app.client_id });
+  assert.equal((await cleared.json()).cleared, 1);
+  assert.ok(await isPage(await at(alice + "; " + again)));
+
+  // "always": nothing to remember, and earlier ones go when it is set
+  const again2 = (await answer(alice, await at(alice), { remember: "1" })).headers.get("set-cookie").split(";")[0];
+  const strict = await admin({ action: "client-policy", id: app.client_id, consent: "always" });
+  assert.equal((await strict.json()).client.consent, "always");
+  assert.equal((await w.env.AUTH_DB.prepare("SELECT COUNT(*) AS n FROM consent_skips WHERE client_id = ?").bind(app.client_id).first()).n, 0);
+  const strictPage = await at(alice + "; " + again2);
+  assert.ok(await isPage(strictPage));
+  assert.ok(!(await strictPage.text()).includes('name="remember"'), "no box to tick");
+  const noCookie = await answer(alice, await at(alice), { remember: "1" });
+  assert.ok(!(noCookie.headers.get("set-cookie") || "").includes("fucf_cs_"), "a tick sent anyway changes nothing");
+
+  // "skip": a trusted app goes straight through
+  assert.equal((await admin({ action: "client-policy", id: app.client_id, consent: "skip" })).status, 200);
+  assert.equal((await w.env.AUTH_DB.prepare("SELECT trusted FROM oauth_clients WHERE client_id = ?").bind(app.client_id).first()).trusted, 1);
+  assert.ok(codeIn(await at(alice, { scope: "openid profile email offline_access" })));
+  assert.ok(await isPage(await at(alice, { prompt: "consent" })));
+  assert.equal((await admin({ action: "client-policy", id: app.client_id, consent: "ask" })).status, 200);
+  assert.ok(await isPage(await at(alice)));
+  assert.equal((await admin({ action: "client-policy", id: app.client_id, consent: "sometimes" })).status, 400, "an unknown mode is refused");
+
+  // prompt=none goes with nothing else
+  const both = await at(alice, { prompt: "none login" });
+  assert.equal(both.status, 302);
+  assert.equal(new URL(both.headers.get("location")).searchParams.get("error"), "invalid_request");
+
+  // prompt=login: the open session does not answer it, a sign-in made after it does
+  const relog = await at(alice, { prompt: "login" });
+  assert.equal(relog.status, 200);
+  const relogHtml = await relog.text();
+  assert.ok(!relogHtml.includes("/authorize/consent"), "the login page, not the consent page");
+  const pending = /pending(?:=|%3D|\\u003[dD])([A-Za-z0-9_-]{20,})/.exec(relogHtml);
+  assert.ok(pending, "the login page carries the request");
+  const sameSession = await w.call("/authorize?pending=" + pending[1], { headers: { cookie: alice } });
+  assert.ok(!(await sameSession.text()).includes("/authorize/consent"), "still the login page");
+  const fresh = await w.login("alice");
+  assert.ok(await isPage(await w.call("/authorize?pending=" + pending[1], { headers: { cookie: fresh } })), "signed in again: on to the consent screen");
+});
+
+test("Consent screen: a plain OAuth 2 request (no openid) lists everything it is given", async () => {
+  const w = policyWorld();
+  const alice = await w.reg("alice");
+  await w.env.AUTH_DB.prepare("UPDATE oauth_clients SET trusted = 0 WHERE client_id = 'dashboard-fucloudflare'").run();
+  const res = await w.authorize(alice, { scope: "read" });
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.ok(html.includes("读取你的邮箱地址") && html.includes("读取你的名称"));
+  assert.ok(html.includes("dashboard.fucloudflare.com"));
 });
 
 // What a sign-in writes: every write is a trip to the storage's primary (and
