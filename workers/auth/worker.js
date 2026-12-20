@@ -1140,7 +1140,7 @@ input::placeholder{color:var(--placeholder)}
 input:hover:not(:focus){border-color:var(--interact)}
 input:focus{outline:1px solid var(--clay-dark);outline-offset:2px;border-color:var(--clay-dark)}
 form .wide-btn{margin-top:18px}
-.alert{padding:11px 14px;border-radius:12px;margin-bottom:14px;font-size:13.5px;background:var(--bad-tint);color:var(--bad);border:1px solid color-mix(in srgb,var(--bad-fill) 30%,transparent)}
+.alert{padding:11px 14px;border-radius:12px;margin-bottom:14px;font-size:13.5px;overflow-wrap:anywhere;background:var(--bad-tint);color:var(--bad);border:1px solid color-mix(in srgb,var(--bad-fill) 30%,transparent)}
 .alert.ok{background:var(--ok-tint);color:var(--ok);border-color:color-mix(in srgb,var(--ok) 30%,transparent)}
 .tag{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:500;background:var(--tint);color:var(--sub);white-space:nowrap;vertical-align:1px}
 .tag.ok{background:var(--ok-tint);color:var(--ok)}
@@ -1802,7 +1802,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
   <div class="bd">
     <form id="client-form" class="hidden" style="padding:8px 0 16px">
       <label for="c-name">${t("名称", "Name")}</label><input id="c-name" required maxlength="80">
-      <label for="c-uris">${t("回调地址（每行一个）", "Redirect URIs (one per line)")}</label>
+      <label for="c-uris">${t("回调地址（每行一个，要 https；本机测试可用 http://localhost）", "Redirect URIs (one per line, https; http://localhost for testing)")}</label>
       <textarea id="c-uris" rows="3" required style="width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);color:var(--fg);font:13px/1.5 var(--mono)" placeholder="https://app.example.com/oauth/callback"></textarea>
       <label for="c-scopes">${t("权限范围", "Scopes")}</label><input id="c-scopes" value="openid profile email">
       <label style="display:flex;gap:8px;align-items:center;font-weight:400"><input type="checkbox" id="c-secret" style="width:auto;height:auto" checked> ${t("机密客户端（服务器端应用，生成密钥）", "Confidential (server-side app: issue a secret)")}</label>
@@ -1842,6 +1842,36 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
   ${ERROR_SCRIPT}
   var msg = document.getElementById("msg");
   function say(text, ok) { msg.textContent = text; msg.className = "alert" + (ok ? " ok" : ""); window.scrollTo(0, 0); }
+  // A client id and a secret shown once: in a box of their own with a copy button each, closed only by
+  // "I have saved it", which reloads the page (so the new app shows in the list). A later message can't cover it.
+  function copyOut(text, b) {
+    var done = function() { b.textContent = L("已复制", "Copied"); setTimeout(function() { b.textContent = L("复制", "Copy"); }, 1500); };
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, function() {});
+    else { var ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); done(); } catch (e) {} ta.remove(); }
+  }
+  function showOnce(title, rows) {
+    var ov = document.createElement("div");
+    ov.setAttribute("role", "dialog"); ov.setAttribute("aria-modal", "true");
+    ov.style.cssText = "position:fixed;inset:0;z-index:50;background:rgba(20,20,19,.4);display:flex;align-items:center;justify-content:center;padding:16px";
+    var box = document.createElement("div"); box.className = "card";
+    box.style.cssText = "width:100%;max-width:520px;margin:0;padding:20px;max-height:calc(100vh - 32px);overflow:auto";
+    var h = document.createElement("h2"); h.textContent = title; h.style.cssText = "font-size:17px;margin:0 0 12px"; box.appendChild(h);
+    rows.forEach(function(r) {
+      var lab = document.createElement("div"); lab.textContent = r[0]; lab.style.cssText = "font-size:12.5px;color:var(--sub);margin-top:10px"; box.appendChild(lab);
+      var line = document.createElement("div"); line.style.cssText = "display:flex;gap:8px;align-items:flex-start;margin-top:4px";
+      var v = document.createElement("code"); v.textContent = r[1];
+      v.style.cssText = "flex:1;min-width:0;word-break:break-all;padding:8px 10px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);font:13px/1.5 var(--mono);user-select:all";
+      var c = document.createElement("button"); c.type = "button"; c.className = "sm"; c.textContent = L("复制", "Copy");
+      c.onclick = function() { copyOut(r[1], c); };
+      line.appendChild(v); line.appendChild(c); box.appendChild(line);
+    });
+    var note = document.createElement("p"); note.className = "sub"; note.style.cssText = "margin:14px 0 0";
+    note.textContent = L("密钥只显示这一次，关掉后就看不到了；丢了只能再生成一个新的。", "The secret is shown only now; once this is closed it can't be seen again, only replaced by a new one.");
+    box.appendChild(note);
+    var ok = document.createElement("button"); ok.type = "button"; ok.className = "pri"; ok.textContent = L("我已保存", "I have saved it");
+    ok.style.cssText = "margin-top:16px"; ok.onclick = function() { location.reload(); };
+    box.appendChild(ok); ov.appendChild(box); document.body.appendChild(ov); ok.focus();
+  }
   async function call(data) {
     var r = await fetch("/admin/api", { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrfToken }, body: JSON.stringify(data) });
     var d = {}; try { d = await r.json(); } catch (e) {}
@@ -1895,11 +1925,18 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
   };
   cf.onsubmit = async function(e) {
     e.preventDefault();
-    var d = await call({ action: "client-create", name: $("c-name").value.trim(), redirect_uris: $("c-uris").value.split(/\\s+/).filter(Boolean),
-      scopes: $("c-scopes").value.trim(), confidential: $("c-secret").checked, consent: picked("c-consent") || "always" });
+    // pressed once: a second press while it runs would make a second app
+    var sb = cf.querySelector('button[type="submit"]');
+    if (sb.disabled) return;
+    sb.disabled = true;
+    var d;
+    try { d = await call({ action: "client-create", name: $("c-name").value.trim(), redirect_uris: $("c-uris").value.split(/\\s+/).filter(Boolean),
+      scopes: $("c-scopes").value.trim(), confidential: $("c-secret").checked, consent: picked("c-consent") || "always" }); }
+    finally { sb.disabled = false; }
     if (!d) return;
-    cf.classList.add("hidden");
-    say(L("已创建。Client ID：", "Created. Client ID: ") + d.client_id + (d.client_secret ? L("　Client Secret（只显示这一次，请立即保存）：", "  Client secret (shown only now, keep it): ") + d.client_secret : ""), true);
+    cf.classList.add("hidden"); cf.reset();
+    if (!d.client_secret) { location.reload(); return; }
+    showOnce(L("应用已创建", "App created"), [["Client ID", d.client_id], ["Client Secret", d.client_secret]]);
   };
   document.addEventListener("click", async function(e) {
     var b = e.target.closest && e.target.closest("[data-act]");
@@ -1920,7 +1957,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     else if (act === "client-new") { cf.classList.remove("hidden"); $("c-name").focus(); }
     else if (act === "client-cancel") cf.classList.add("hidden");
     else if (act === "client-skips-clear") { if (confirm(L("清除这个应用在所有浏览器上记住的授权？之后每个人登录它都会重新询问。", "Clear what every browser remembered for this app? Everyone is asked again next time."))) { if (await call({ action: "client-skips-clear", id: id })) location.reload(); } }
-    else if (act === "client-secret-reset") { if (confirm(L("生成新的 Client Secret？旧的会立即失效，用它的应用要换成新的。", "Make a new client secret? The old one stops working at once; the app must be given the new one."))) { var r = await call({ action: "client-secret-reset", id: id }); if (r) say(L("新的 Client Secret（只显示这一次，请立即保存）：", "New client secret (shown only now, keep it): ") + r.client_secret, true); } }
+    else if (act === "client-secret-reset") { if (confirm(L("生成新的 Client Secret？旧的会立即失效，用它的应用要换成新的。", "Make a new client secret? The old one stops working at once; the app must be given the new one."))) { var r = await call({ action: "client-secret-reset", id: id }); if (r) showOnce(L("新的 Client Secret", "New client secret"), [["Client ID", id], ["Client Secret", r.client_secret]]); } }
     else if (act === "client-delete") { if (confirm(L("删除这个应用？使用它的登录会立即失效。", "Delete this app? Sign-ins through it stop working at once."))) if (await call({ action: "client-delete", id: id })) location.reload(); }
     else if (act === "provider-new") { var pre = PRESETS[b.getAttribute("data-preset")] || {}; fillProvider(Object.assign({ id: b.getAttribute("data-preset") || "" }, pre), false); }
     else if (act === "provider-edit") fillProvider(EXISTING[id] || {}, true);

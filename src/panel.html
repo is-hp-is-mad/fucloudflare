@@ -271,6 +271,7 @@ a.tile:active{transform:scale(.995)}
 .chks{display:flex;flex-wrap:wrap;gap:8px}
 .chks label{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border:1px solid var(--color-kumo-line);border-radius:var(--r-btn);cursor:pointer;font-size:13px;font-weight:500;background:var(--color-kumo-control);transition:background-color .15s ease,border-color .2s ease,transform .15s var(--ease-claude)}
 .chks label:active{transform:scale(.985)}
+.ctl-acts{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px}
 .chks label:hover{background:var(--color-kumo-tint)}
 .chks label:has(input:checked){border-color:var(--color-kumo-brand);background:var(--color-kumo-info-tint)}
 .chks input{width:auto;margin:0;accent-color:var(--color-kumo-brand)}
@@ -488,7 +489,11 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .ie-body{padding:12px 20px 4px;min-width:0}
 .ie-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr));column-gap:16px;row-gap:0;align-items:start;min-width:0}
 .ie-grid>.f{margin:0;min-width:0}
-@supports (grid-template-rows:subgrid){.ie-grid>.f.sg{grid-row:span 3;display:grid;grid-template-rows:subgrid;row-gap:5px}}
+.f-when{display:contents}
+.ie-grid>.f-when>.f{margin:0;min-width:0}
+.ie-grid>.f-when>.f.full{grid-column:1/-1}
+.f-when[hidden]{display:none}
+@supports (grid-template-rows:subgrid){.ie-grid>.f.sg,.ie-grid>.f-when>.f.sg{grid-row:span 3;display:grid;grid-template-rows:subgrid;row-gap:5px}}
 .ie-grid>.f.full,.ie-grid>.xb,.ie-grid>.ie-head,.ie-grid>.ie-fold{grid-column:1/-1}
 .ie-grid>.xb,.ie-grid>.f.html{margin-bottom:14px}
 .ie-grid .fl{align-self:end}
@@ -941,6 +946,17 @@ async function api(method, path, body, raw) {
   const d = await r.json();
   if (!d.success) throw new Error(apiText((d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status));
   return d.result;
+}
+// every page of a paged list (the API gives at most 5000 a page): asks for
+// the next page while the last one came back full, up to 20 pages
+async function apiAll(path) {
+  const all = [], sep = path.includes("?") ? "&" : "?";
+  for (let page = 1; page <= 20; page++) {
+    const got = await api("GET", `${path}${sep}per_page=5000&page=${page}`);
+    all.push(...got);
+    if (got.length < 5000) break;
+  }
+  return all;
 }
 // a purge's progress on every node, as the nodes tell what it took there
 // (within seconds of it reaching them): one toast that follows it
@@ -1579,7 +1595,8 @@ function fieldsHtml(fields, values) {
         continue;
       }
     }
-    out += fieldHtml(f, val(f));
+    // `when: [key, [values]]`: the field shows only while the form's `key` has one of those values
+    out += f.when ? `<div class="f-when" data-when="${esc(f.when[0])}" data-is="${esc(f.when[1].join(","))}"${f.when[1].includes(String(values[f.when[0]] ?? "")) ? "" : " hidden"}>${fieldHtml(f, val(f))}</div>` : fieldHtml(f, val(f));
   }
   out += inFold ? "</div></details>" : "</div>";
   // a fold closed right after the first grid leaves that grid empty
@@ -1730,6 +1747,7 @@ function openForm(title, fields, values, onSave, wide, opt = {}) {
   form.addEventListener("change", e => {
     const d = form.querySelector(`[data-optdesc="${e.target.name}"]`), f = d && fields.find(f => f.k === e.target.name);
     if (f) d.textContent = (f.options.find(o => String(o[0]) === e.target.value) || [])[2] || "";
+    form.querySelectorAll(`.f-when[data-when="${e.target.name}"]`).forEach(w => { w.hidden = !w.dataset.is.split(",").includes(e.target.value); });
   });
   if (wrap && box.scrollIntoView) box.scrollIntoView({ block: "nearest", behavior: "smooth" });
   const first = form.querySelector("input:not([readonly]):not([type=checkbox]),select,textarea");
@@ -2597,12 +2615,16 @@ const ZONE = {
   },
   async network(z) {
     const s = z.settings, nodes = await api("GET", "/nodes");
+    const P = await Promise.all([part(() => ruleSection(z.id, "spectrum")), part(() => ruleSection(z.id, "waiting"))]);
     return { sub: "向访客提供的 HTTP 协议、服务这个域名的节点、TCP / UDP 端口转发，以及源站扛不住时让访客排队的等候室（名额由每个节点各自计算）。", body:
       card("HTTP 协议", "", setRow("HTTP/2", "关闭后 TLS 连接只协商 HTTP/1.1。", sw("http2", s.http2, "HTTP/2")) +
         setRow("HTTP/3 (QUIC)", "通过 Alt-Svc 响应头和 HTTPS DNS 记录通告；在高丢包线路上通常更快。", sw("http3", s.http3, "HTTP/3"))) +
       card("服务节点", "", setRow("指定节点", "不选表示全部节点，按访客位置和调度规则分配；选中后只由这些节点应答。",
-        nodes.length ? `<div class="chks">${nodes.map(n => `<label><input type="checkbox" data-set="edge_nodes" data-multi value="${esc(n.name)}" ${s.edge_nodes.includes(n.name) ? "checked" : ""}>${esc(n.name)}</label>`).join("")}</div>` : '<span class="hint">还没有登记节点。</span>', "stack")) +
-      await ruleSection(z.id, "spectrum") + await ruleSection(z.id, "waiting") };
+        // ticks are kept here until 保存: each tick changing which nodes answer at once (and "none ticked" meaning
+        // every node) made picking three nodes a run of live changes
+        nodes.length ? `<div class="chks" id="edgeNodes">${nodes.map(n => `<label><input type="checkbox" data-edge value="${esc(n.name)}" ${s.edge_nodes.includes(n.name) ? "checked" : ""}${roAttr()}>${esc(n.name)}</label>`).join("")}</div>` +
+          (me.role === "viewer" ? "" : `<div class="ctl-acts">${btn("edgeNodesSave", "保存", {}, "pri sm", "disabled")}<span class="hint" id="edgeNodesNote"></span></div>`) : '<span class="hint">还没有登记节点。</span>', "stack")) +
+      P[0] + P[1] };
   },
   async caching(z) {
     const tier = String(z.settings.cache_tier_node || ""), ro = me.role === "viewer" ? " disabled" : "";
@@ -2759,7 +2781,12 @@ const signedBox = r => showBox("证书已签发", `<p>私钥<b>只显示这一�
 // GET /email/status?fleet=1&domain=&limit=: { activity: [{ at, node, from, to, result, detail }], more,
 //   by_node: [{ node, listening, hosts, relay, outbound }], nodes: [{ name, ok, error }] }: the mail that went through
 // each node lately (every node keeps its own, in memory), asked of them now; administrators only
-const MAIL_RESULT = { forwarded: ["ok", "已转发"], worker: ["ok", "交给 Worker"], dropped: ["", "已丢弃"], deferred: ["warn", "稍后重试"], rejected: ["bad", "已拒收"], refused: ["bad", "被对方拒绝"] };
+const MAIL_RESULT = { forwarded: ["ok", "已转发"], worker: ["ok", "交给 Worker"], dropped: ["", "已丢弃"], deferred: ["warn", "稍后重试"], rejected: ["bad", "已拒收"], refused: ["bad", "被对方拒绝"], unverified: ["warn", "目标地址未验证"] };
+// the platform's own refusal in Chinese; a remote server's reply stays as it said it
+const mailDetail = e => {
+  const m = e.result === "unverified" && /^(.*): not a verified destination address$/.exec(e.detail || "");
+  return m ? `这些转发目标还没验证：${m[1]}` : e.detail;
+};
 function mailActivityCard(z) {
   return later("mailLog-" + z.id, async () => {
     const r = await fleetGet(`/email/status?fleet=1&limit=50&domain=${encodeURIComponent(z.name)}`).catch(e => ({ error: e.message }));
@@ -2770,7 +2797,7 @@ function mailActivityCard(z) {
       { label: "时间", fmt: e => when(e.at), cls: "nw" }, { label: "节点", fmt: e => esc(e.node || "—"), cls: "nw" },
       { label: "发件人", fmt: e => `<span class="mono">${esc(e.from || "—")}</span>` }, { label: "收件人", fmt: e => `<span class="mono">${esc(e.to || "—")}</span>` },
       { label: "结果", fmt: e => { const m = MAIL_RESULT[e.result]; return `<span class="tag ${m ? m[0] : ""}">${m ? m[1] : esc(e.result || "—")}</span>`; }, cls: "nw" },
-      { label: "说明", fmt: e => (e.detail ? `<span class="mono">${esc(e.detail)}</span>` : '<span class="hint">—</span>') },
+      { label: "说明", fmt: e => (e.detail ? `<span class="mono">${esc(mailDetail(e))}</span>` : '<span class="hint">—</span>') },
     ], rows, null, "<b>最近没有这个域名的信</b>各节点最近经手的信里没有发给或来自这个域名的。", "mailLog"));
   });
 }
@@ -4325,6 +4352,12 @@ const A = {
     if (!(await confirmBox("删除源站 CA？", "CA 私钥随之删除，之后只能新建一个；已签发的证书不会链到新的 CA。"))) return;
     await api("DELETE", `/zones/${S.zone}/origin_ca`); toast("已删除"); render();
   },
+  edgeNodesSave: async () => {
+    const value = [...document.querySelectorAll("#edgeNodes [data-edge]:checked")].map(x => x.value);
+    await api("PATCH", `/zones/${drawnZone || S.zone}/settings/edge_nodes`, { value });
+    toast(value.length ? `已保存：只由 ${value.join("、")} 应答` : "已保存：全部节点应答");
+    render();
+  },
   dnssecToggle: async d => {
     const enable = d.enable === "1";
     // with the DS record still at the registrar, a zone signed no more fails for every resolver that checks
@@ -4968,10 +5001,10 @@ Object.assign(A, {
   alertEdit: d => openForm(d.id ? "编辑告警通道" : "添加告警通道", [
     { k: "name", label: "名称" },
     { k: "kind", label: "方式", type: "select", options: [["webhook", "Webhook（POST JSON）"], ["telegram", "Telegram 机器人"], ["email", "邮件"]] },
-    { k: "url", label: "Webhook URL（只限 https）", hint: d.id ? "显示的是打码后的地址，原样保存即保留原来的地址" : "收到的 JSON 含 node、alerts（event、subject、state、message）和 text" },
-    { k: "bot_token", label: "Telegram 机器人令牌", type: "password", auto: "new-password", hint: d.id ? "*** 表示保留原来的令牌" : "BotFather 给的 <id>:<secret>" },
-    { k: "chat_id", label: "Telegram chat id", hint: "数字 id（群组和频道是负数）或 @频道名" },
-    { k: "email", label: "收件邮箱", hint: "要先在邮件转发的目标地址里验证过（管理员的地址）；从带 DKIM 的管理员域名发出" },
+    { k: "url", when: ["kind", ["webhook"]], label: "Webhook URL（只限 https）", hint: d.id ? "显示的是打码后的地址，原样保存即保留原来的地址" : "收到的 JSON 含 node、alerts（event、subject、state、message）和 text" },
+    { k: "bot_token", when: ["kind", ["telegram"]], label: "Telegram 机器人令牌", type: "password", auto: "new-password", hint: d.id ? "*** 表示保留原来的令牌" : "BotFather 给的 <id>:<secret>" },
+    { k: "chat_id", when: ["kind", ["telegram"]], label: "Telegram chat id", hint: "数字 id（群组和频道是负数）或 @频道名" },
+    { k: "email", when: ["kind", ["email"]], label: "收件邮箱", hint: "要先在邮件转发的目标地址里验证过（管理员的地址）；从带 DKIM 的管理员域名发出" },
     { k: "events", label: "通知哪些事件", type: "multi", options: ALERT_EVENTS },
     { k: "enabled", label: "启用", type: "check", def: true },
   ], d.id ? byId("alertCh", d.id) : { kind: "webhook", events: ALERT_EVENTS.map(e => e[0]) },
@@ -5067,7 +5100,7 @@ function vulnSkipReason(r) {
   return r;
 }
 async function viewVulnPatches() {
-  const [cfg, rules] = await Promise.all([api("GET", "/vuln_patches"), api("GET", "/vuln_patches/rules?per_page=5000")]);
+  const [cfg, rules] = await Promise.all([api("GET", "/vuln_patches"), apiAll("/vuln_patches/rules")]);
   C.vulnCfg = cfg;
   C.vulnRules = rules;
   const admin = me.role === "admin", st = cfg.status || {};
@@ -5688,6 +5721,15 @@ document.addEventListener("change", e => {
   if (el.tagName === "SELECT" && el.closest(".anf")) return run(A.anApply);
   if ("anall" in el.dataset) { AN.all = el.checked; AN.banPage = 1; return run(() => anRefresh("anBan")); }
   if (el.id === "zsw") return go(el.value ? `#/zone/${el.value}/${S.view === "zone" ? S.tab : "overview"}` : "#/zones");
+  if ("edge" in el.dataset) {
+    // the serving nodes: what is ticked against what is saved, and 保存 only when they differ
+    const picked = [...document.querySelectorAll("#edgeNodes [data-edge]:checked")].map(x => x.value).sort().join(",");
+    const saved = ((C.zone && C.zone.settings && C.zone.settings.edge_nodes) || []).slice().sort().join(",");
+    const b = document.querySelector('[data-act="edgeNodesSave"]'), note = document.getElementById("edgeNodesNote");
+    if (b) b.disabled = picked === saved;
+    if (note) note.textContent = picked === saved ? "" : picked ? "改了还没保存" : "改了还没保存：一个都不选表示全部节点";
+    return;
+  }
   const key = el.dataset && el.dataset.set;
   if (!key) return;
   const value = "multi" in el.dataset ? [...document.querySelectorAll(`[data-set="${key}"]:checked`)].map(x => x.value) : el.type === "checkbox" ? el.checked : "num" in el.dataset ? Number(el.value)
@@ -8629,6 +8671,12 @@ const I18N_EN = {
   "稍后重试": "Deferred",
   "已拒收": "Rejected",
   "被对方拒绝": "Refused by the destination",
+  "目标地址未验证": "Destination not verified",
+  "这些转发目标还没验证：{}": "These forwarding destinations are not verified yet: {}",
+  "已保存：只由 {} 应答": "Saved: only {} answers",
+  "已保存：全部节点应答": "Saved: all nodes answer",
+  "改了还没保存": "Changed, not saved yet",
+  "改了还没保存：一个都不选表示全部节点": "Changed, not saved yet: none ticked means all nodes",
   "收信记录": "Mail received",
   "读不到收信记录": "The mail received could not be read",
   "开着 SMTP 监听的节点：{}。": "Nodes with the SMTP listener on: {}.",

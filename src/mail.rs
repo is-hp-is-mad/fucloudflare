@@ -942,7 +942,9 @@ impl Mail {
                 let owner = self.store.snapshot().find_zone(zone).and_then(|z| z.zone.owner.clone());
                 let (verified, not): (Vec<String>, Vec<String>) = to.into_iter().partition(|d| self.store.is_verified_destination(owner.as_deref(), d));
                 if !not.is_empty() {
-                    self.note(sender, recipient, "refused", &format!("{}: not a verified destination address", not.join(", ")));
+                    // "unverified", not "refused": nobody's server refused it, this node did not pass it to an address the
+                    // zone has not verified (the panel tells the two apart)
+                    self.note(sender, recipient, "unverified", &format!("{}: not a verified destination address", not.join(", ")));
                     tracing::info!("mail for {recipient} not handed on to {}: not a verified destination address", not.join(", "));
                 }
                 if verified.is_empty() {
@@ -1822,7 +1824,7 @@ pub(crate) mod tests {
         let said = send("new@example.com").await;
         assert!(said[5].starts_with("550") && said[5].contains("not verified"), "{said:?}");
         assert!(taken.lock().unwrap().is_empty());
-        assert!(mail.activity().iter().any(|a| a["result"] == "refused" && a["detail"].as_str().is_some_and(|d| d.contains("stranger@else.example"))), "{:?}", mail.activity());
+        assert!(mail.activity().iter().any(|a| a["result"] == "unverified" && a["detail"].as_str().is_some_and(|d| d.contains("stranger@else.example"))), "{:?}", mail.activity());
         // of several, the verified ones get it
         assert!(send("mixed@example.com").await[5].starts_with("250"));
         assert_eq!(taken.lock().unwrap().pop().unwrap().1, ["a@one.example"]);
