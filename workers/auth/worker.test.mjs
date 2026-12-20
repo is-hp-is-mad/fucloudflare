@@ -1810,3 +1810,127 @@ test("A fresh isolate on a database that is up to date writes nothing to it", as
   assert.equal((await worker.fetch(new Request("https://auth.fucloudflare.com/login"), next, {})).status, 200);
   assert.deepEqual((await db.prepare("SELECT email FROM user_emails").all()).results, [{ email: "alice@example.com" }]);
 });
+
+test("OpenID Connect: an app made by fucf, signed in to the way Komari's generic provider does it; claims follow the scopes; ID tokens check against the JWKS; a new secret", async () => {
+  const key = "k".repeat(64);
+  const env = makeEnv({ FUCF_INTERNAL_KEY: key });
+  const base = "https://auth.fucloudflare.com";
+  const reg = await worker.fetch(new Request(base + "/register", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "kim@example.com", username: "kim", name: "Kim", password: "a long password here" }),
+  }), env, {});
+  assert.equal(reg.status, 201);
+  const cookie = extractCookie(reg, "fucf_auth_sid");
+  const internal = (data) => worker.fetch(new Request(base + "/admin/api", {
+    method: "POST", headers: { "content-type": "application/json", "x-fucf-internal": key }, body: JSON.stringify(data),
+  }), env, {});
+
+  // discovery says what a generic client needs
+  const disc = await (await worker.fetch(new Request(base + "/.well-known/openid-configuration"), env, {})).json();
+  assert.deepEqual(disc.grant_types_supported, ["authorization_code", "refresh_token"]);
+  assert.ok(disc.token_endpoint_auth_methods_supported.includes("client_secret_post"));
+  assert.ok(disc.scopes_supported.includes("openid") && disc.claims_supported.includes("at_hash"));
+
+  // fucf (its API, MCP) makes a confidential app: no PKCE needed, its secret answered once
+  const callback = "https://tanzhen.example.com/api/oauth_callback";
+  const made = await internal({ action: "client-create", name: "Komari", redirect_uris: [callback], scopes: "openid profile email", confidential: true });
+  assert.equal(made.status, 200);
+  const app = await made.json();
+  assert.ok(app.client_id.startsWith("app_") && app.client_secret.startsWith("sec_"));
+  assert.equal(app.client.name, "Komari");
+  assert.deepEqual(app.client.redirect_uris, [callback]);
+
+  // Komari: authorize with state, scope, redirect_uri, response_type=code (no PKCE, no nonce)
+  const signIn = async (scope, nonce) => {
+    const u = new URL(base + "/authorize");
+    for (const [k, v] of Object.entries({ client_id: app.client_id, state: "st1", scope, redirect_uri: callback, response_type: "code" })) u.searchParams.set(k, v);
+    if (nonce) u.searchParams.set("nonce", nonce);
+    let res = await worker.fetch(new Request(u.toString(), { headers: { cookie } }), env, {});
+    if (res.status === 200) {
+      const pending = /name="pending_id"\s+value="([^"]+)"/.exec(await res.text())[1];
+      res = await worker.fetch(new Request(base + "/authorize/consent", {
+        method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ pending_id: pending, decision: "allow" }).toString(),
+      }), env, {});
+    }
+    assert.equal(res.status, 302);
+    const back = new URL(res.headers.get("location"));
+    assert.equal(back.origin + back.pathname, callback);
+    assert.equal(back.searchParams.get("state"), "st1");
+    return back.searchParams.get("code");
+  };
+  // Komari: the code for tokens, client_secret_post, Accept: application/json
+  const exchange = (code, secret = app.client_secret) => worker.fetch(new Request(base + "/token", {
+    method: "POST", headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: app.client_id, client_secret: secret, code, redirect_uri: callback, grant_type: "authorization_code" }).toString(),
+  }), env, {});
+  const userinfo = async (token) => worker.fetch(new Request(base + "/userinfo", { headers: { authorization: "Bearer " + token, accept: "application/json" } }), env, {});
+  const claimsOf = (jwt) => JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString());
+
+  const tok = await exchange(await signIn("openid profile email", "n-1"));
+  assert.equal(tok.status, 200);
+  const tokens = await tok.json();
+  const ui = await (await userinfo(tokens.access_token)).json();
+  const kim = await env.AUTH_DB.prepare("SELECT id FROM users WHERE username = 'kim'").first();
+  assert.equal(ui.sub, kim.id, "Komari's user_id_field: sub");
+  assert.equal(ui.email, "kim@example.com");
+  assert.equal(ui.name, "Kim");
+  assert.equal(ui.preferred_username, "kim");
+
+  // the ID token: ES256 under the JWKS key, with the standard claims and at_hash
+  const jwks = await (await worker.fetch(new Request(base + "/.well-known/jwks.json"), env, {})).json();
+  const [h, p, s] = tokens.id_token.split(".");
+  const header = JSON.parse(Buffer.from(h, "base64url").toString());
+  const jwk = jwks.keys.find((k) => k.kid === header.kid);
+  assert.ok(jwk, "the kid is in the JWKS");
+  const pub = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+  assert.ok(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, pub, Buffer.from(s, "base64url"), new TextEncoder().encode(h + "." + p)));
+  const id = claimsOf(tokens.id_token);
+  assert.equal(id.iss, base);
+  assert.equal(id.aud, app.client_id);
+  assert.equal(id.sub, kim.id);
+  assert.equal(id.nonce, "n-1");
+  assert.ok(id.exp > id.iat && id.iat <= Date.now() / 1000 + 1);
+  const atHash = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(tokens.access_token))).subarray(0, 16).toString("base64url");
+  assert.equal(id.at_hash, atHash);
+  assert.equal(id.email, "kim@example.com");
+
+  // claims follow the scopes
+  const only = await (await exchange(await signIn("openid"))).json();
+  assert.deepEqual(await (await userinfo(only.access_token)).json(), { sub: kim.id }, "openid alone: the subject only");
+  const onlyId = claimsOf(only.id_token);
+  assert.ok(!("email" in onlyId) && !("name" in onlyId) && !("nonce" in onlyId));
+  const mail = await (await exchange(await signIn("openid email"))).json();
+  const mailInfo = await (await userinfo(mail.access_token)).json();
+  assert.equal(mailInfo.email, "kim@example.com");
+  assert.ok("email_verified" in mailInfo && !("name" in mailInfo) && !("role" in mailInfo));
+  // a plain OAuth 2 request (no openid) gets everything, as before
+  const plain = await (await exchange(await signIn("read"))).json();
+  const plainInfo = await (await userinfo(plain.access_token)).json();
+  assert.equal(plainInfo.email, "kim@example.com");
+  assert.equal(plainInfo.name, "Kim");
+  // an ID token is not an access token
+  assert.equal((await userinfo(only.id_token)).status, 401);
+
+  // a new secret: the old one stops working, the new one works; fucf's own apps keep theirs
+  const reset = await internal({ action: "client-secret-reset", id: app.client_id });
+  assert.equal(reset.status, 200);
+  const fresh = (await reset.json()).client_secret;
+  assert.ok(fresh.startsWith("sec_") && fresh !== app.client_secret);
+  assert.equal((await exchange(await signIn("openid"))).status, 401, "the old secret");
+  assert.equal((await exchange(await signIn("openid"), fresh)).status, 200, "the new secret");
+  assert.equal((await internal({ action: "client-secret-reset", id: "dashboard-fucloudflare" })).status, 403);
+  assert.equal((await internal({ action: "client-secret-reset", id: "nope" })).status, 404);
+  const pub2 = await (await internal({ action: "client-create", name: "SPA", redirect_uris: ["https://spa.example.com/cb"] })).json();
+  assert.equal(pub2.client_secret, null);
+  assert.equal((await internal({ action: "client-secret-reset", id: pub2.client_id })).status, 409, "a public app has no secret");
+  // fucf's own calls reach the apps only, not the users
+  assert.equal((await internal({ action: "role", id: kim.id, role: "admin" })).status, 400);
+
+  // the admin page offers a new secret for the confidential app only
+  await env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE id = ?").bind(kim.id).run();
+  const page = await (await worker.fetch(new Request(base + "/admin", { headers: { cookie } }), env, {})).text();
+  assert.ok(page.includes(`data-act="client-secret-reset" data-id="${app.client_id}"`));
+  assert.ok(!page.includes(`data-act="client-secret-reset" data-id="${pub2.client_id}"`));
+  assert.ok(!page.includes(`data-act="client-secret-reset" data-id="dashboard-fucloudflare"`));
+});

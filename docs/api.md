@@ -3249,6 +3249,49 @@ curl -s https://auth.example.com/.well-known/openid-configuration
 curl -s -X POST $BASE/auth_service/rollback -H "Authorization: Bearer $TOKEN" -d '{}'
 ```
 
+#### Signing an app in (OpenID Connect)
+
+An app signs in with the authorization code flow. Everything is under
+`https://<host>`:
+
+```
+GET      /.well-known/openid-configuration   discovery
+GET      /.well-known/jwks.json              the signing key (ES256, P-256)
+GET      /authorize                          response_type=code, client_id, redirect_uri, scope, state,
+                                             nonce, code_challenge (S256), prompt (none, login)
+POST     /token                              grant_type authorization_code or refresh_token;
+                                             client_secret_post, client_secret_basic, or none (PKCE)
+GET|POST /userinfo                           Authorization: Bearer <access token>
+POST     /revoke                             token=<refresh or access token>
+```
+
+The token answer has `access_token`, `id_token`, `refresh_token`,
+`token_type` (`Bearer`), `expires_in` (3600) and `scope`. The ID token
+(ES256, `kid` in the JWKS) has `iss`, `sub` (the user's id, which never
+changes), `aud` (the client id), `exp`, `iat`, `auth_time`, `amr`,
+`at_hash`, `nonce` when the request gave one, and the claims its scopes
+ask for. `/userinfo` takes an access token only (an ID token answers 401)
+and answers `sub` and the same claims:
+
+| scope | claims |
+|---|---|
+| `openid` | `sub` only |
+| `email` | `email` (the primary address), `email_verified` (whether that very address is) |
+| `profile` | `name`, `preferred_username`, `picture`, `role` (`admin` or `user`), `providers` (linked sign-in providers) |
+
+A request whose scope has no `openid` (plain OAuth 2) gets every claim, as
+before OpenID Connect was followed here. The scope defaults to
+`openid profile email`; the app's registered scopes are shown on the admin
+page but do not limit what it asks for.
+
+A generic OAuth 2 / OIDC client, such as a status panel's, is set up with:
+authorization URL `https://<host>/authorize`, token URL
+`https://<host>/token`, user info URL `https://<host>/userinfo`, scope
+`openid profile email`, user id field `sub`, and the client id and secret
+of a confidential app whose redirect URI is the client's own callback
+(Komari's is `https://<its host>/api/oauth_callback`). Clients that read
+discovery need only the issuer, `https://<host>`.
+
 #### Who may sign in to each app, and how
 
 Every app registered with the provider (an OAuth client, the panel's own
@@ -3267,12 +3310,28 @@ GET   /auth_service/clients                      the apps: client_id, name, redi
 PATCH /auth_service/clients/{client_id}/policy   {"allow_all", "allow_list", "allow_url", "allow_url_auth",
                                                  "login_methods", "mfa_policy", "mfa_methods", "passkey_skips_mfa",
                                                  "trusted"}
+POST  /auth_service/clients                      {"name", "redirect_uris": [...], "scopes": "openid profile email",
+                                                 "confidential": true, "trusted": false}
+POST  /auth_service/clients/{client_id}/secret   a confidential app's new secret
 ```
 
 The `PATCH` answers the app as `GET` lists it, with the warning below in
 `messages` when it applies; 404 for an unknown app, 400 (with the reason)
-for a value the provider refuses, 409 while the provider is off. The admin
-page's own API takes:
+for a value the provider refuses, 409 while the provider is off.
+
+`POST /auth_service/clients` registers an app: `name` and `redirect_uris`
+(https addresses; plain http only for `localhost`, `127.0.0.1` and `[::1]`;
+at most 10) are needed. A `confidential` app (the default: a server-side
+app such as a status panel) gets a `client_secret` and signs in without
+PKCE; a public one (`"confidential": false`) has no secret and must use
+PKCE S256. The answer is the app as `GET` lists it, with `client_id` and
+`client_secret`: the secret is answered this once and kept only as a hash.
+`POST .../secret` makes a new secret for a confidential app and answers it
+this once; the old one stops working at once. The apps whose secret fucf
+itself keeps (`dashboard-fucloudflare`, the panel's single sign-on, and
+`fucf-access`) answer 403, a public app 409, an unknown one 404. The admin
+page has the same as its "重新生成密钥 / New secret" button on each
+confidential app. The admin page's own API takes:
 
 ```
 {"action": "client-policy", "id": "<client_id>",
@@ -3283,6 +3342,9 @@ page's own API takes:
  "mfa_methods": ["totp", "passkey", "password", "oauth", "oauth:github"],
  "passkey_skips_mfa": true,
  "trusted": true}
+{"action": "client-create", "name": "Status panel", "redirect_uris": ["https://status.example.com/cb"],
+ "scopes": "openid profile email", "confidential": true, "trusted": false}
+{"action": "client-secret-reset", "id": "<client_id>"}
 {"action": "user-reset-mfa", "id": "<user id>"}
 {"action": "email-verify", "id": "<user id>", "email": "a@example.com", "verified": true}
 {"action": "email-add",    "id": "<user id>", "email": "a@example.com"}
