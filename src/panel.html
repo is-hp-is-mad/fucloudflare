@@ -303,6 +303,8 @@ td.act,th.act{text-align:right;white-space:nowrap}
 td.nw{white-space:nowrap}
 td.txt{min-width:14em}
 td.req{min-width:16em}
+.tw.tight th,.tw.tight td{padding:9px 8px}
+.tw.tight td.req{min-width:14em}
 td.req .mono{word-break:break-all}
 /* A cell whose text has a run with no place to break (a DKIM key, a token, a long host name; table() marks it
    .lv) wraps the run inside the cell. Such a run used to make the whole table as wide as itself, with the row's
@@ -2096,15 +2098,19 @@ function liveDraw() {
     sel.value = LIVE.only;
   }
   box.innerHTML = table([
-    { label: "时间", fmt: e => when(e.time) }, { label: "节点", fmt: e => `<span class="mono">${esc(e.node || "—")}</span>` }, { label: "状态", fmt: e => statusTag(e.status) },
-    { label: "请求", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.path)}</span>` },
-    { label: "缓存", fmt: e => esc(e.cache || "—") }, { label: "客户端", fmt: e => `<span class="mono">${esc(e.client_ip)}</span>${e.country ? " " + esc(e.country) : ""}${e.asn ? ` <span class="hint">AS${esc(e.asn)}</span>` : ""}` },
+    // eleven columns in a card: the time is the clock alone (the day in its title), the request wraps, the
+    // network goes under the address, so the table fits a desktop card instead of scrolling sideways
+    { label: "时间", fmt: e => `<span title="${esc(when(e.time))}">${esc(logClock(e.time))}</span>` }, { label: "节点", fmt: e => `<span class="mono">${esc(e.node || "—")}</span>` }, { label: "状态", fmt: e => statusTag(e.status) },
+    { label: "请求", cls: "req", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.path)}</span>` },
+    { label: "缓存", fmt: e => esc(e.cache || "—") }, { label: "客户端", fmt: e => `<span class="mono">${esc(e.client_ip)}</span>${e.country || e.asn ? `<span class="sub">${[e.country ? esc(e.country) : "", e.asn ? "AS" + esc(e.asn) : ""].filter(Boolean).join(" · ")}</span>` : ""}` },
     { label: "协议", fmt: e => esc(e.protocol) }, { label: "耗时", fmt: e => esc(e.duration_ms) + " ms", cls: "num" },
     { label: "回源", fmt: e => (e.origin_via ? `<span class="tag${e.origin_via === "tunnel_fallback" ? " warn" : ""}">${esc(LVIA[e.origin_via] || e.origin_via)}</span>` : '<span class="hint">—</span>') },
     { label: "安全动作", fmt: e => (e.action ? `<span class="tag bad">${esc(LACT[e.action] || e.action)}</span>` : '<span class="hint">—</span>') },
     { label: "Ray ID", fmt: e => `<span class="mono">${esc(e.ray)}</span>` }], LIVE.rows, null,
-    "<b>还没有请求</b>节点收到这个域名的请求后会出现在这里。");
+    "<b>还没有请求</b>节点收到这个域名的请求后会出现在这里。").replace('<div class="tw">', '<div class="tw tight">');
 }
+// a request's time of day, in the reader's zone (the whole date is in the title)
+const logClock = t => { const d = new Date(t); return t && !isNaN(d) ? d.toLocaleTimeString(LANG === "en" ? "en-GB" : "zh-CN", { hour12: false }) : String(t || "—"); };
 function liveStart(zid) {
   clearTimeout(LIVE.timer);
   const gen = ++LIVE.gen;
