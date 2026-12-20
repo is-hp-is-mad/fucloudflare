@@ -861,18 +861,46 @@ fn mailbox_with_name(name: &str, address: &str) -> String {
     format!("{} <{address}>", encode_header(name))
 }
 
-/// A plain-text message, UTF-8 in base64, with every header field a mail
-/// provider looks for (Date, Message-ID of the sender's domain, MIME).
-pub fn compose(name: &str, from: &str, to: &str, subject: &str, text: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<u8> {
+/// Text as base64 lines of 76 characters, each ending in CRLF.
+fn base64_lines(bytes: &[u8]) -> String {
     use base64::Engine;
-    let domain = from.rsplit_once('@').map_or("localhost", |(_, d)| d);
-    let body: String = text.replace("\r\n", "\n").replace('\n', "\r\n");
-    let encoded = base64::engine::general_purpose::STANDARD.encode(body.as_bytes());
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     let mut lines = String::new();
     for chunk in encoded.as_bytes().chunks(76) {
         lines.push_str(std::str::from_utf8(chunk).unwrap_or_default());
         lines.push_str("\r\n");
     }
+    lines
+}
+
+/// The words of a notice as simple HTML: its paragraphs (split at empty
+/// lines), line ends kept, everything escaped; no images, no outside
+/// resources.
+fn html_of(text: &str) -> String {
+    let esc = crate::edge::escape;
+    let paragraphs: Vec<String> = text
+        .replace("\r\n", "\n")
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("<p style=\"margin:0 0 12px\">{}</p>", p.lines().map(|l| esc(l)).collect::<Vec<_>>().join("<br>\r\n")))
+        .collect();
+    format!(
+        "<!doctype html>\r\n<html><head><meta charset=\"utf-8\"></head>\r\n<body style=\"font-family:sans-serif;font-size:14px;line-height:1.6;color:#222\">\r\n{}\r\n</body></html>\r\n",
+        paragraphs.join("\r\n")
+    )
+}
+
+/// A notice: the same words as plain text and as simple HTML
+/// (multipart/alternative, each part UTF-8 in base64), with every header
+/// field a mail provider looks for (Date, Message-ID of the sender's domain,
+/// MIME). Ordinary mail comes in both forms; a bare text/plain message of a
+/// line or two from a new domain is what spam filters see most from scripts.
+pub fn compose(name: &str, from: &str, to: &str, subject: &str, text: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<u8> {
+    let domain = from.rsplit_once('@').map_or("localhost", |(_, d)| d);
+    let body: String = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let boundary = format!("=_fucf_{}", &id[..24]);
     format!(
         "From: {from_field}\r\n\
          To: <{to}>\r\n\
@@ -880,15 +908,25 @@ pub fn compose(name: &str, from: &str, to: &str, subject: &str, text: &str, now:
          Date: {date}\r\n\
          Message-ID: <{id}@{domain}>\r\n\
          MIME-Version: 1.0\r\n\
-         Content-Type: text/plain; charset=utf-8\r\n\
-         Content-Transfer-Encoding: base64\r\n\
+         Content-Type: multipart/alternative;\r\n boundary=\"{boundary}\"\r\n\
          Auto-Submitted: auto-generated\r\n\
          \r\n\
-         {lines}",
+         --{boundary}\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         \r\n\
+         {plain}\
+         --{boundary}\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         \r\n\
+         {html}\
+         --{boundary}--\r\n",
         from_field = mailbox_with_name(name, from),
         subject = encode_header(subject),
         date = now.to_rfc2822(),
-        id = uuid::Uuid::new_v4().simple(),
+        plain = base64_lines(body.as_bytes()),
+        html = base64_lines(html_of(&body).as_bytes()),
     )
     .into_bytes()
 }
@@ -1385,12 +1423,21 @@ async fn hand_to(link: &PeerLink, node: &crate::items::EdgeNode, domain: &str, f
     Err(miss)
 }
 
-/// Tests: the text of a message made by [`compose`] (after any field put
-/// in front, such as a DKIM-Signature), its base64 body decoded.
+/// Tests: the plain text of a message made by [`compose`] (after any field
+/// put in front, such as a DKIM-Signature), its base64 part decoded.
 #[cfg(test)]
 pub(crate) fn text_of(data: &str) -> String {
+    part_of(data, "text/plain")
+}
+
+/// Tests: a part of a message made by [`compose`], decoded.
+#[cfg(test)]
+pub(crate) fn part_of(data: &str, kind: &str) -> String {
     use base64::Engine;
-    let body = data.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    let marker = format!("Content-Type: {kind}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+    let start = data.find(&marker).map_or(0, |i| i + marker.len());
+    let body = &data[start..];
+    let body = body.split("\r\n--").next().unwrap_or_default();
     let squeezed: String = body.chars().filter(|c| !c.is_whitespace()).collect();
     String::from_utf8(base64::engine::general_purpose::STANDARD.decode(squeezed).unwrap()).unwrap()
 }
@@ -1695,9 +1742,17 @@ mod tests {
         let head = data.split_once("\r\n\r\n").unwrap().0;
         assert!(head.starts_with("From: \"fucloudflare\" <noreply@example.com>\r\nTo: <a@b.example>\r\nSubject: =?UTF-8?B?"), "{head}");
         assert!(head.contains("\r\nDate: Tue, 15 Dec 2026 23:00:00 +0000\r\n"), "{head}");
-        assert!(head.contains("@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n"), "{head}");
+        assert!(head.contains("@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative;\r\n boundary=\"=_fucf_"), "{head}");
+        assert!(head.ends_with("\r\nAuto-Submitted: auto-generated"), "{head}");
+        let boundary = head.split("boundary=\"").nth(1).unwrap().split('"').next().unwrap();
+        assert_eq!(data.matches(&format!("--{boundary}\r\n")).count(), 2, "two parts");
+        assert!(data.ends_with(&format!("--{boundary}--\r\n")), "closed");
         assert!(data.lines().all(|l| l.len() <= 78), "short lines");
         assert_eq!(text_of(&data), "第一行\r\nline two\r\n");
+        let html = part_of(&data, "text/html");
+        assert!(html.contains("<p style=\"margin:0 0 12px\">第一行<br>\r\nline two</p>"), "{html}");
+        let tricky = String::from_utf8(compose("f", "n@example.com", "a@b.example", "s", "<script>x</script> & y", now)).unwrap();
+        assert!(part_of(&tricky, "text/html").contains("&lt;script&gt;x&lt;/script&gt; &amp; y"), "escaped");
         // headers: plain ASCII as it is, anything else in encoded words of whole characters
         assert_eq!(encode_header("Hello"), "Hello");
         let long = "确认".repeat(20);

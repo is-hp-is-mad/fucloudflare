@@ -40,6 +40,8 @@ const DATA_DEADLINE: Duration = Duration::from_secs(600);
 const MAX_COMMANDS: usize = 1000;
 const MAX_DELIVERED: usize = 10_000;
 const MAX_REPLY_LINES: usize = 100;
+/// Characters of a server's reply kept (its lines joined).
+const MAX_REPLY_TEXT: usize = 600;
 pub(crate) const MAX_RECIPIENTS: usize = 50;
 const MAX_LINE: usize = 4096;
 /// A message that passed through this many servers is going in circles.
@@ -433,15 +435,27 @@ impl Conn {
         .map_err(|_| std::io::Error::other("timed out"))?
     }
 
-    /// A server's reply: its code and its (last) line of text.
+    /// A server's reply: its code and the text of all its lines, joined
+    /// with spaces (a refusal often says why only on its first lines, as
+    /// Gmail's do), at most [`MAX_REPLY_TEXT`] characters.
     pub(crate) async fn reply(&mut self) -> Result<(u16, String), Failure> {
         let lost = |e: std::io::Error| Failure::temporary(format!("the connection to the next server broke: {e}"));
+        let mut said: Vec<String> = Vec::new();
         for _ in 0..MAX_REPLY_LINES {
             let line = self.line().await.map_err(lost)?.unwrap_or_default();
             let text = String::from_utf8_lossy(&line).into_owned();
             let code = text.get(..3).and_then(|c| c.parse::<u16>().ok()).ok_or_else(|| Failure::temporary("the next server does not speak SMTP"))?;
+            let words = text.get(4..).unwrap_or_default().trim();
+            if !words.is_empty() {
+                said.push(words.to_string());
+            }
             if text.as_bytes().get(3) != Some(&b'-') {
-                return Ok((code, text.get(4..).unwrap_or_default().to_string()));
+                let mut joined = said.join(" ");
+                if let Some((cut, _)) = joined.char_indices().nth(MAX_REPLY_TEXT) {
+                    joined.truncate(cut);
+                    joined.push('…');
+                }
+                return Ok((code, joined));
             }
         }
         Err(Failure::temporary("the next server sent too many reply lines"))

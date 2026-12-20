@@ -3809,10 +3809,18 @@ async fn email_test(State(st): St, bytes: Bytes) -> ApiResult {
     let brand = st.store.deployment().brand().to_string();
     let node = st.node();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
-    let subject = format!("{brand}：测试信 / Test message");
+    let subject = format!("{brand}：发信检查 / Mail delivery check");
     let text = format!(
-        "这是一封测试信，从 {brand} 的节点 {node} 于 {now} 发出。收到就说明发信正常。\n\
-         This is a test message from {brand}, sent by node {node} at {now}. If it arrived, sending works.\n\n-- {brand}\n"
+        "你好，\n\n\
+         这是 {brand} 的发信检查，由节点 {node} 在 {now} 发出。能在收件箱里读到它，\
+         就说明 {brand} 发往这个地址的提醒和验证信都能送到。\n\n\
+         如果它进了垃圾邮件，把它标记为「不是垃圾邮件」，以后的信就更容易直接进收件箱。\n\n\
+         ----\n\n\
+         Hello,\n\n\
+         This is a delivery check from {brand}, sent by node {node} at {now}. If you can read it in\n\
+         your inbox, alerts and verification mails from {brand} reach this address. If it landed in\n\
+         spam, marking it as not spam helps the next ones arrive in the inbox.\n\n\
+         -- {brand}\n"
     );
     let started = std::time::Instant::now();
     match mail.notify(crate::mail_out::Purpose::Test, "test", &to, &subject, &text).await {
