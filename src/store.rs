@@ -1112,11 +1112,36 @@ fn sync_telemetry_projections(d: &mut Data) {
         } else {
             d.limited_offload.insert(name.clone(), t.offload_pct);
         }
-        if let Some(g) = &t.gfw {
-            if !g.is_empty() {
+        match &t.gfw {
+            Some(g) if !g.is_empty() => {
                 d.gfw_status.insert(name.clone(), g.clone());
             }
+            _ => {
+                d.gfw_status.remove(name);
+            }
         }
+    }
+    // An entry of the projections stands for a node's telemetry: one whose
+    // telemetry was deleted (a node taken out of the fleet), or of a node that
+    // is neither configured nor tells any, is left over. Nodes that took the
+    // deletion by sync kept such entries for good while the node that deleted
+    // it (and those that joined after) had none, so the configuration version
+    // differed between them though everything else was the same.
+    let stale: Vec<String> = d
+        .limited_nodes
+        .keys()
+        .chain(d.limited_offload.keys())
+        .chain(d.gfw_status.keys())
+        .filter(|name| {
+            !d.node_telemetry.contains_key(*name)
+                && (d.tombstones.node_telemetry.contains_key(*name) || !d.nodes.iter().any(|n| n.name == **name))
+        })
+        .cloned()
+        .collect();
+    for name in stale {
+        d.limited_nodes.remove(&name);
+        d.limited_offload.remove(&name);
+        d.gfw_status.remove(&name);
     }
 }
 
@@ -5988,6 +6013,38 @@ mod tests {
         normalized.email_destinations_adopted = false;
         let bytes = serde_json::to_vec(&normalized).unwrap();
         ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn leftover_projections_of_a_deleted_node_do_not_set_the_version_apart() {
+        let gfw = crate::gfw::GfwStatus { v4_tcp: Some(true), checked_at: "2026-12-20T00:00:00Z".into(), ..Default::default() };
+        let store = temp_store();
+        let kept = store.save_node(None, serde_json::json!({ "name": "kept", "ipv4": "192.0.2.1" })).unwrap();
+        let mut d = store.data.lock().unwrap().clone();
+        d.node_telemetry.insert("au".into(), NodeTelemetry { node: "au".into(), gfw: Some(gfw.clone()), ..Default::default() });
+        sync_telemetry_projections(&mut d);
+        let clean = fingerprint(&d);
+        // what a node that took the deletions by sync was left with: entries
+        // of a node whose telemetry was deleted, and of one not configured at all
+        let mut left = d.clone();
+        left.gfw_status.insert("my".into(), gfw.clone());
+        left.tombstones.node_telemetry.insert("my".into(), SyncMeta { updated_ms: 1, node: "au".into(), deleted: true, ..Default::default() });
+        left.gfw_status.insert("us2".into(), gfw.clone());
+        left.limited_nodes.insert("us2".into(), crate::limits::State::DnsLimited);
+        left.limited_offload.insert("us2".into(), 40);
+        sync_telemetry_projections(&mut left);
+        left.tombstones = d.tombstones.clone();
+        assert_eq!(fingerprint(&left), clean);
+        assert_eq!(left.gfw_status.keys().collect::<Vec<_>>(), ["au"]);
+        // a configured node's entry (from before telemetry) stays
+        let mut legacy = d.clone();
+        legacy.gfw_status.insert(kept.name.clone(), gfw.clone());
+        sync_telemetry_projections(&mut legacy);
+        assert!(legacy.gfw_status.contains_key("kept"));
+        // a node that tells no GFW status any more has none
+        legacy.node_telemetry.get_mut("au").unwrap().gfw = None;
+        sync_telemetry_projections(&mut legacy);
+        assert!(!legacy.gfw_status.contains_key("au"));
     }
 
     #[test]
