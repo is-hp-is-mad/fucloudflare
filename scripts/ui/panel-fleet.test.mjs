@@ -119,7 +119,7 @@ test("the origin card says from which nodes an origin is down, and shows each no
   const rows = out.split("<row>").slice(1);
   assert.equal(rows.length, 3);
   assert.match(rows[0], /部分节点不可用.*sgp 连续失败/s);
-  assert.match(rows[0], /<span class="tag ok">au · HTTP 200<\/span> <span class="tag bad">sgp · timed out<\/span>/);
+  assert.match(rows[0], /<span class="tag ok" title="HTTP 200">au · HTTP 200<\/span><span class="tag bad" title="timed out">sgp · 超时<\/span>/);
   assert.match(rows[1], /有失败.*<span class="tag">sgp<\/span> <span>失败 1 次<\/span>/s);
   assert.match(rows[2], /等待检查/);
   assert.doesNotMatch(out, /<miss>/);
