@@ -3304,14 +3304,14 @@ The fleet's administrators also read and change it through the fleet's API
 which asks the provider as fucf itself; no API token reaches these routes:
 
 ```
-GET   /auth_service/clients                      the apps: client_id, name, redirect_uris, trusted, created_at,
+GET   /auth_service/clients                      the apps: client_id, name, redirect_uris, trusted, consent, created_at,
                                                  the fields below (allow_url_auth: whether it is set),
                                                  admins_not_listed
 PATCH /auth_service/clients/{client_id}/policy   {"allow_all", "allow_list", "allow_url", "allow_url_auth",
                                                  "login_methods", "mfa_policy", "mfa_methods", "passkey_skips_mfa",
-                                                 "trusted"}
+                                                 "consent", "trusted"}
 POST  /auth_service/clients                      {"name", "redirect_uris": [...], "scopes": "openid profile email",
-                                                 "confidential": true, "trusted": false}
+                                                 "confidential": true, "consent": "ask"}
 POST  /auth_service/clients/{client_id}/secret   a confidential app's new secret
 ```
 
@@ -3341,9 +3341,10 @@ confidential app. The admin page's own API takes:
  "mfa_policy": "off" | "if_present" | "required",
  "mfa_methods": ["totp", "passkey", "password", "oauth", "oauth:github"],
  "passkey_skips_mfa": true,
- "trusted": true}
+ "consent": "ask" | "always" | "skip"}
 {"action": "client-create", "name": "Status panel", "redirect_uris": ["https://status.example.com/cb"],
- "scopes": "openid profile email", "confidential": true, "trusted": false}
+ "scopes": "openid profile email", "confidential": true, "consent": "ask"}
+{"action": "client-skips-clear", "id": "<client_id>"}
 {"action": "client-secret-reset", "id": "<client_id>"}
 {"action": "user-reset-mfa", "id": "<user id>"}
 {"action": "email-verify", "id": "<user id>", "email": "a@example.com", "verified": true}
@@ -3352,9 +3353,34 @@ confidential app. The admin page's own API takes:
 ```
 
 Every field may be left out (it keeps its value); an unknown method or
-policy answers 400 `invalid_request`. `trusted` skips the consent screen
-for the app; turned off, the app's earlier consents are cleared, so its
-users see the screen on their next sign-in (the panel's own app too).
+policy answers 400 `invalid_request`.
+
+`consent` is how an app's consent screen ("授权 <app>": the app, what it
+will read, the host it goes back to, Allow / Deny) is shown:
+
+- `"ask"`, the default for every app that is not trusted: on every
+  authorization. The screen has a box "在这个浏览器上记住，以后不再询问";
+  ticked, the browser gets a cookie `fucf_cs_<hash of the app>` (`Path=/authorize`,
+  `HttpOnly`, `SameSite=Lax`, `Secure` on https, 90 days) holding an id and
+  a random secret, and the provider keeps a row (`consent_skips`: the
+  user, the app, the scopes, the browser's user agent, the secret's hash).
+  That browser then goes straight through for that user and that app, as
+  long as the app asks for no scope beyond the remembered ones. Another
+  browser, another user, a cleared cookie, or a revoked row: asked again.
+  Users see and revoke their rows on `/account` ("记住的授权",
+  `POST /account/consent-skip/revoke {"id"}`); administrators see the count
+  per app on `/admin` and clear them all (`client-skips-clear`).
+- `"always"`: on every authorization, with no box; setting it clears the
+  app's rows.
+- `"skip"` (the same as `"trusted": true`): never; the panel's own app and
+  `fucf-access` are created this way. Setting it clears the app's rows.
+
+`trusted: false` makes a trusted app `"ask"` and clears its earlier
+consents. `prompt` follows OpenID Connect: `consent` always shows the
+screen, `login` needs a sign-in made after the request (the session open
+when it came does not answer it), `none` never shows a page (an app that
+would be asked gets `consent_required`, a remembered browser goes through)
+and goes with no other value (`invalid_request`).
 
 Who:
 

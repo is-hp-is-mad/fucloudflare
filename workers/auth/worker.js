@@ -22,6 +22,7 @@
 //   POST /account/passkey/delete
 //   POST /account/identity/unlink
 //   POST /account/session/revoke
+//   POST /account/consent-skip/revoke
 //   GET  /healthz
 
 const COOKIE_SID = "fucf_auth_sid";
@@ -30,6 +31,8 @@ const SESSION_TTL = 86400 * 7; // 7 days
 const CODE_TTL = 300; // 5 minutes
 const CHALLENGE_TTL = 300; // 5 minutes
 const STATE_TTL = 600; // 10 minutes
+// how long "remember in this browser" on the consent screen lasts
+const CONSENT_SKIP_TTL = 86400 * 90; // 90 days
 // sign-ins through a provider one browser may have under way at once (two
 // tabs, a second click): each keeps its own binder in the one cookie
 const EXT_BINDERS_KEPT = 4;
@@ -422,9 +425,12 @@ async function ensureSchema(env) {
   const db = env.AUTH_DB;
   if (!db) throw new Error("AUTH_DB binding is not configured");
   if (_migratedDbs.has(db)) return;
+  // (consent_skips: "remember in this browser" on the consent screen. The
+  // browser keeps the id and a secret in a cookie; the row, with only the
+  // secret's hash, is what the account page lists and revoking deletes.)
   // A database made by an older version lacks the newer tables: every
   // statement below is idempotent, so run them whenever one is missing.
-  const wanted = ["users", "oauth_clients", "passkeys", "federated_identities", "consents", "tokens", "oauth_providers", "spent_tokens", "settings"];
+  const wanted = ["users", "oauth_clients", "passkeys", "federated_identities", "consents", "tokens", "oauth_providers", "spent_tokens", "settings", "consent_skips"];
   const present = await db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
   const names = new Set(((present && present.results) || []).map((r) => r.name));
   if (wanted.every((t) => names.has(t))) {
@@ -517,6 +523,19 @@ async function ensureSchema(env) {
       jti TEXT PRIMARY KEY,
       expires_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS consent_skips (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      client_id TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      secret_hash TEXT NOT NULL,
+      ua TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      last_used_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS consent_skips_user ON consent_skips (user_id);
+    CREATE INDEX IF NOT EXISTS consent_skips_client ON consent_skips (client_id);
   `);
 
   const now = Math.floor(Date.now() / 1000);
@@ -606,6 +625,10 @@ const NEW_COLUMNS = {
     mfa_policy: "TEXT NOT NULL DEFAULT 'off'",
     mfa_methods: "TEXT NOT NULL DEFAULT '[]'",
     passkey_skips_mfa: "INTEGER NOT NULL DEFAULT 1",
+    // an app that is not trusted: "ask" (every authorization shows the
+    // consent screen, which offers to remember the yes in that browser) or
+    // "always" (it asks every time and offers nothing to remember)
+    consent_mode: "TEXT NOT NULL DEFAULT 'ask'",
   },
 };
 
@@ -1134,7 +1157,7 @@ form .wide-btn{margin-top:18px}
 .scopes li{padding:12px 14px;border-bottom:1px solid var(--hairline)}
 .scopes li:last-child{border-bottom:0}
 .scopes code{font-family:var(--mono);font-size:12px;color:var(--sub)}
-.actions{display:flex;gap:10px}.actions button{flex:1;height:42px}
+.actions{display:flex;flex-wrap:wrap;gap:10px}.actions button{flex:1;height:42px}
 .app{display:flex;align-items:center;gap:12px;margin-bottom:18px}
 .app i{display:grid;place-items:center;width:40px;height:40px;border-radius:10px;background:var(--tint);color:var(--sub);font:500 16px/1 var(--serif);font-style:normal}
 .foot{margin-top:18px;text-align:center;font-size:12.5px;color:var(--placeholder)}
@@ -1426,11 +1449,16 @@ ${withPassword ? `
   return renderShell("登录 Sign in", body);
 }
 
-function renderConsentPage({ client, user, scope, pendingId, csrfToken = "" }) {
-  const scopes = scope.split(/\s+/).filter(Boolean);
+function renderConsentPage({ client, user, scope, pendingId, csrfToken = "", redirectUri = "", canRemember = false }) {
+  let scopes = scope.split(/\s+/).filter(Boolean);
+  // a plain OAuth 2 request (no `openid`) is given everything (see
+  // userClaims), so that is what the page lists
+  if (!scopes.includes("openid")) scopes = [...new Set(["profile", "email", ...scopes])];
+  let backTo = "";
+  try { backTo = new URL(redirectUri).host; } catch (_) {}
   const scopeDesc = {
     openid: ["确认你的身份", "Confirm who you are (OpenID)"],
-    profile: ["读取你的名称、用户名和头像", "Read your name, username and avatar"],
+    profile: ["读取你的名称、用户名、头像、角色和绑定的第三方登录", "Read your name, username, avatar, role and linked sign-ins"],
     email: ["读取你的邮箱地址", "Read your email address"],
     offline_access: ["在你离线时保持访问（刷新令牌）", "Keep access while you are away (refresh token)"],
   };
@@ -1447,19 +1475,21 @@ function renderConsentPage({ client, user, scope, pendingId, csrfToken = "" }) {
   <p class="sub">${t("当前登录：", "Signed in as ")}<b style="color:var(--strong);font-weight:500">${escapeHtml(user.email || user.username || user.id)}</b></p>
   <p style="margin:0 0 10px;font-size:13.5px">${t("它将能够：", "It will be able to:")}</p>
   <ul class="scopes">${items}</ul>
+  ${backTo ? `<p class="sub" style="margin:0 0 10px">${t("允许后会回到", "Allowing takes you back to")} <span class="mono">${escapeHtml(backTo)}</span></p>` : ""}
   <form method="POST" action="/authorize/consent" class="actions">
     <input type="hidden" name="pending_id" value="${escapeHtml(pendingId)}">
     <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
+    ${canRemember ? `<label style="display:flex;gap:8px;align-items:center;font-weight:400;font-size:13px;margin:0 0 12px;flex-basis:100%"><input type="checkbox" name="remember" value="1" style="width:auto;height:auto"> ${t("在这个浏览器上记住，以后不再询问（可在账户页撤销）", "Remember in this browser and don't ask again (revoke it on your account page)")}</label>` : ""}
     <button type="submit" name="decision" value="deny">${t("拒绝", "Deny")}</button>
     <button type="submit" name="decision" value="allow" class="pri">${t("允许", "Allow")}</button>
   </form>
 </div>
-<p class="foot">${t("授权后可随时在账户页撤销会话。", "You can revoke access any time from your account page.")}</p>
+<p class="foot">${t("授权后可随时在账户页撤销会话和记住的授权。", "You can revoke sessions and remembered approvals any time from your account page.")}</p>
 `;
   return renderShell("授权 Authorize", body);
 }
 
-function renderAccountPage({ user, passkeys, identities, sessions, allProviders, csrfToken = "", twoStep = null, emails = [] }) {
+function renderAccountPage({ user, passkeys, identities, sessions, allProviders, csrfToken = "", twoStep = null, emails = [], skips = [] }) {
   const primary = normEmail(user.email);
   const emailRows = emails.map((e) => `
       <div class="row">
@@ -1505,6 +1535,14 @@ function renderAccountPage({ user, passkeys, identities, sessions, allProviders,
     </div>
   `).join("") || `<p class="empty">${t("没有活动会话。", "No active sessions.")}</p>`;
 
+  const skipRows = skips.map((k) => `
+    <div class="row">
+      <div><b>${escapeHtml(k.client_name || k.client_id)}</b>
+        <small>${escapeHtml((k.ua || "Browser").slice(0, 72))} · ${t("记住于", "remembered")} ${fmtDate(k.created_at)}${k.last_used_at ? " · " + t("上次用于", "last used") + " " + fmtDate(k.last_used_at) : ""} · ${t("到期", "until")} ${fmtDate(k.expires_at)}</small>
+        <small class="mono">${escapeHtml(k.scope)}</small></div>
+      <button type="button" class="outbad sm" data-action="revoke-skip" data-id="${escapeHtml(k.id)}">${t("撤销", "Revoke")}</button>
+    </div>`).join("") || `<p class="empty">${t("没有记住的授权。在授权确认页勾选“在这个浏览器上记住”后会出现在这里。", "Nothing remembered. Ticking \u201cremember in this browser\u201d on a consent screen lists it here.")}</p>`;
+
   const display = user.name || user.username || user.email || "";
   const body = `
 <div class="card"><div class="hd">
@@ -1537,6 +1575,11 @@ ${twoStep ? renderTwoStepCard({ user: twoStep, hasPasskey: passkeys.length > 0 }
 <div class="card">
   <div class="hd"><h2>${t("登录会话", "Sessions")}</h2></div>
   <div class="bd">${sessionRows}</div>
+</div>
+
+<div class="card">
+  <div class="hd"><div><h2>${t("记住的授权", "Remembered approvals")}</h2><small style="color:var(--sub)">${t("这些应用在对应的浏览器上不再弹授权确认页。撤销后那个浏览器下次会重新询问。", "These apps skip the consent screen in the browser that remembered them. Revoked, that browser asks again next time.")}</small></div></div>
+  <div class="bd">${skipRows}</div>
 </div>
 
 <script>
@@ -1588,10 +1631,11 @@ ${twoStep ? renderTwoStepCard({ user: twoStep, hasPasskey: passkeys.length > 0 }
     "del-passkey": ["删除这个通行密钥？", "Remove this passkey?"],
     "unlink-provider": ["解除与这个账户的绑定？", "Unlink this account?"],
     "revoke-session": ["撤销这个会话？", "Revoke this session?"],
+    "revoke-skip": ["撤销这条记住的授权？那个浏览器下次会重新询问。", "Revoke this? That browser will ask again next time."],
     "del-email": ["删除这个邮箱？", "Remove this address?"],
     "primary-email": ["把这个邮箱设为主要邮箱？应用之后看到的是它。", "Make this your primary address? Apps are told this one from now on."]
   };
-  var paths = { "del-passkey": ["/account/passkey/delete", "id"], "unlink-provider": ["/account/identity/unlink", "provider"], "revoke-session": ["/account/session/revoke", "sid"],
+  var paths = { "del-passkey": ["/account/passkey/delete", "id"], "unlink-provider": ["/account/identity/unlink", "provider"], "revoke-session": ["/account/session/revoke", "sid"], "revoke-skip": ["/account/consent-skip/revoke", "id"],
     "del-email": ["/account/email/remove", "email"], "primary-email": ["/account/email/primary", "email"] };
   document.addEventListener("click", async function(e) {
     var btn = e.target && e.target.closest ? e.target.closest("[data-action]") : null;
@@ -1636,7 +1680,7 @@ function adminEmailRows(u, providers) {
         <small><button type="button" class="sm" data-act="email-add" data-id="${escapeHtml(u.id)}">${t("添加已验证的邮箱", "Add a verified address")}</button></small>`;
 }
 
-function renderAdminPage({ me, users, clients, providers, envProviders, signInProviders = [], trustedEmail = [], registration, csrfToken, origin }) {
+function renderAdminPage({ me, users, clients, providers, envProviders, signInProviders = [], trustedEmail = [], registration, csrfToken, origin, skipCounts = {} }) {
   const userRows = users.map((u) => `
     <div class="row">
       <div><b>${escapeHtml(u.name || u.username || u.email)} ${u.role === "admin" ? `<span class="tag pri">${t("管理员", "Admin")}</span>` : ""} ${u.id === me.id ? `<span class="tag">${t("你", "You")}</span>` : ""}</b>
@@ -1654,11 +1698,12 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     const builtin = c.client_id === BUILTIN_CLIENT;
     return `
     <div class="row">
-      <div><b>${escapeHtml(c.name)} ${builtin ? `<span class="tag">${t("内置", "Built-in")}</span>` : ""} <span class="tag">${c.client_secret_hash ? t("机密客户端", "Confidential") : t("公开客户端 + PKCE", "Public + PKCE")}</span>${c.trusted ? ` <span class="tag ok">${t("免确认", "No consent screen")}</span>` : ""}</b>
+      <div><b>${escapeHtml(c.name)} ${builtin ? `<span class="tag">${t("内置", "Built-in")}</span>` : ""} <span class="tag">${c.client_secret_hash ? t("机密客户端", "Confidential") : t("公开客户端 + PKCE", "Public + PKCE")}</span>${consentTag(c)}</b>
         <small><span class="mono">${escapeHtml(c.client_id)}</span> · ${escapeHtml(c.scopes)}</small>
         <small class="mono">${uris.map(escapeHtml).join("<br>")}</small>
         ${policySummary(c, users.filter((u) => u.role === "admin"))}</div>
       <div style="display:flex;gap:6px"><button type="button" class="sm" data-act="policy-edit" data-id="${escapeHtml(c.client_id)}">${t("访问与登录", "Access & sign-in")}</button>
+      ${skipCounts[c.client_id] ? `<button type="button" class="sm" data-act="client-skips-clear" data-id="${escapeHtml(c.client_id)}" title="${escapeHtml(t("清除后，所有浏览器下次登录这个应用都会重新询问。", "Cleared, every browser is asked again next time."))}">${t(`清除记住的授权（${skipCounts[c.client_id]}）`, `Clear remembered (${skipCounts[c.client_id]})`)}</button>` : ""}
       ${c.client_secret_hash && !FUCF_CLIENTS.includes(c.client_id) ? `<button type="button" class="sm" data-act="client-secret-reset" data-id="${escapeHtml(c.client_id)}">${t("重新生成密钥", "New secret")}</button>` : ""}
       ${builtin ? "" : `<button type="button" class="outbad sm" data-act="client-delete" data-id="${escapeHtml(c.client_id)}">${t("删除", "Delete")}</button>`}</div>
     </div>`;
@@ -1688,8 +1733,13 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     const p = clientPolicy(c);
     return [c.client_id, { name: c.name, allow_all: p.allowAll, allow_list: p.allowList, allow_url: p.allowUrl, has_auth: p.hasAllowUrlAuth,
       login_methods: p.loginMethods, mfa_policy: p.mfa, mfa_methods: p.mfaMethods, passkey_skips_mfa: p.passkeySkips,
-      trusted: Number(c.trusted) === 1, builtin: c.client_id === BUILTIN_CLIENT }];
+      trusted: Number(c.trusted) === 1, consent: p.consent, builtin: c.client_id === BUILTIN_CLIENT }];
   }));
+  const consentRadios = (name) => [
+    ["ask", t("每次授权都问，用户可选“在这个浏览器上记住”（默认）", "Ask on every authorization; users may tick \u201cremember in this browser\u201d (default)")],
+    ["always", t("每次授权都问，不能记住", "Ask on every authorization, nothing to remember")],
+    ["skip", t("不问，直接通过（自家应用）", "Never ask (our own app)")],
+  ].map(([v, label]) => `<label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="radio" name="${name}" value="${v}"${v === "ask" ? " checked" : ""} style="width:auto;height:auto"> ${label}</label>`).join("");
   const check = (id, label, extra = "") => `<label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="checkbox" id="${id}" ${extra} style="width:auto;height:auto"> ${label}</label>`;
   const provChecks = (prefix) => signInProviders.map((pv) => check(`${prefix}-oauth-${escapeHtml(pv.id)}`, escapeHtml(pv.name), `data-m="oauth:${escapeHtml(pv.id)}" class="${prefix}-m"`)).join("");
   const policyForm = `
@@ -1723,9 +1773,9 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
       ${check("mm-password", t("密码（用第三方或通行密钥登录时）", "Password (after a provider or passkey)"), 'data-m="password" class="mm-m"')}
       ${check("mm-oauth", t("已绑定的第三方账户（用密码登录时）", "A linked provider account (after a password)"), 'data-m="oauth" class="mm-m"')}
       <b style="display:block;margin-top:14px">${t("授权确认页", "Consent screen")}</b>
-      ${check("pol-trusted", t("跳过授权确认页（自家应用）", "Skip the consent screen (our own app)"))}
-      <small id="pol-trusted-hint" style="color:var(--sub)">${t("关掉后，用户下次登录这个应用会先看到“是否允许访问你的账号”，之前的同意记录一并清除。", "Turned off, users see the consent screen on their next sign-in to this app; earlier consents are cleared.")}</small>
-      <small id="pol-trusted-builtin" class="hidden" style="display:block;color:var(--sub)">${t("这是面板自己的应用，关掉后登录面板也会多一步确认。", "This is the panel's own app: turned off, signing in to the panel asks too.")}</small>
+      ${consentRadios("pol-consent")}
+      <small id="pol-trusted-hint" style="color:var(--sub)">${t("改成“不能记住”或“不问”时，各浏览器记住的授权一并清除。", "Changed away from the first choice, what browsers remembered for this app is cleared.")}</small>
+      <small id="pol-trusted-builtin" class="hidden" style="display:block;color:var(--sub)">${t("这是面板自己的应用，不跳过的话登录面板也会多一步确认。", "This is the panel's own app: unless skipped, signing in to the panel asks too.")}</small>
       <div style="display:flex;gap:8px;margin-top:14px"><button type="submit" class="pri">${t("保存", "Save")}</button><button type="button" data-act="policy-cancel">${t("取消", "Cancel")}</button></div>
     </form>`;
 
@@ -1756,7 +1806,8 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
       <textarea id="c-uris" rows="3" required style="width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);color:var(--fg);font:13px/1.5 var(--mono)" placeholder="https://app.example.com/oauth/callback"></textarea>
       <label for="c-scopes">${t("权限范围", "Scopes")}</label><input id="c-scopes" value="openid profile email">
       <label style="display:flex;gap:8px;align-items:center;font-weight:400"><input type="checkbox" id="c-secret" style="width:auto;height:auto" checked> ${t("机密客户端（服务器端应用，生成密钥）", "Confidential (server-side app: issue a secret)")}</label>
-      <label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="checkbox" id="c-trusted" style="width:auto;height:auto"> ${t("自家应用，跳过授权确认页", "Our own app: skip the consent screen")}</label>
+      <b style="display:block;margin-top:14px">${t("授权确认页", "Consent screen")}</b>
+      ${consentRadios("c-consent")}
       <div style="display:flex;gap:8px;margin-top:14px"><button type="submit" class="pri">${t("创建", "Create")}</button><button type="button" data-act="client-cancel">${t("取消", "Cancel")}</button></div>
     </form>
     ${policyForm}
@@ -1810,9 +1861,11 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     tick("lm-m", p.login_methods); tick("mm-m", p.mfa_methods);
     Array.prototype.forEach.call(document.getElementsByName("pol-mfa"), function(r) { r.checked = r.value === p.mfa_policy; });
     $("pol-pk-skip").checked = p.passkey_skips_mfa;
-    $("pol-trusted").checked = p.trusted; $("pol-trusted-builtin").classList.toggle("hidden", !p.builtin);
+    Array.prototype.forEach.call(document.getElementsByName("pol-consent"), function(r) { r.checked = r.value === p.consent; });
+    $("pol-trusted-builtin").classList.toggle("hidden", !p.builtin);
     polf.classList.remove("hidden"); polf.scrollIntoView();
   }
+  function picked(name) { var r = Array.prototype.filter.call(document.getElementsByName(name), function(x) { return x.checked; })[0]; return r ? r.value : ""; }
   $("pol-all").onchange = function() { $("pol-lists").style.opacity = this.checked ? ".5" : "1"; };
   polf.onsubmit = async function(e) {
     e.preventDefault();
@@ -1821,7 +1874,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
       allow_list: $("pol-list").value.split(/\\n+/).map(function(s) { return s.trim(); }).filter(Boolean),
       allow_url: $("pol-url").value.trim(), allow_url_auth: $("pol-auth").value,
       login_methods: ticked("lm-m"), mfa_policy: mfa ? mfa.value : "off", mfa_methods: ticked("mm-m"), passkey_skips_mfa: $("pol-pk-skip").checked,
-      trusted: $("pol-trusted").checked });
+      consent: picked("pol-consent") || "always" });
     if (d) location.reload();
   };
   function fillProvider(v, editing) {
@@ -1843,7 +1896,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
   cf.onsubmit = async function(e) {
     e.preventDefault();
     var d = await call({ action: "client-create", name: $("c-name").value.trim(), redirect_uris: $("c-uris").value.split(/\\s+/).filter(Boolean),
-      scopes: $("c-scopes").value.trim(), confidential: $("c-secret").checked, trusted: $("c-trusted").checked });
+      scopes: $("c-scopes").value.trim(), confidential: $("c-secret").checked, consent: picked("c-consent") || "always" });
     if (!d) return;
     cf.classList.add("hidden");
     say(L("已创建。Client ID：", "Created. Client ID: ") + d.client_id + (d.client_secret ? L("　Client Secret（只显示这一次，请立即保存）：", "  Client secret (shown only now, keep it): ") + d.client_secret : ""), true);
@@ -1866,6 +1919,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     else if (act === "user-reset-mfa") { if (confirm(L("关闭这个用户的两步验证？他们可以之后重新设置。", "Turn off this user's two-step verification? They can set it up again."))) if (await call({ action: "user-reset-mfa", id: id })) location.reload(); }
     else if (act === "client-new") { cf.classList.remove("hidden"); $("c-name").focus(); }
     else if (act === "client-cancel") cf.classList.add("hidden");
+    else if (act === "client-skips-clear") { if (confirm(L("清除这个应用在所有浏览器上记住的授权？之后每个人登录它都会重新询问。", "Clear what every browser remembered for this app? Everyone is asked again next time."))) { if (await call({ action: "client-skips-clear", id: id })) location.reload(); } }
     else if (act === "client-secret-reset") { if (confirm(L("生成新的 Client Secret？旧的会立即失效，用它的应用要换成新的。", "Make a new client secret? The old one stops working at once; the app must be given the new one."))) { var r = await call({ action: "client-secret-reset", id: id }); if (r) say(L("新的 Client Secret（只显示这一次，请立即保存）：", "New client secret (shown only now, keep it): ") + r.client_secret, true); } }
     else if (act === "client-delete") { if (confirm(L("删除这个应用？使用它的登录会立即失效。", "Delete this app? Sign-ins through it stop working at once."))) if (await call({ action: "client-delete", id: id })) location.reload(); }
     else if (act === "provider-new") { var pre = PRESETS[b.getAttribute("data-preset")] || {}; fillProvider(Object.assign({ id: b.getAttribute("data-preset") || "" }, pre), false); }
@@ -1909,6 +1963,8 @@ async function handleAdminPage(request, env, url) {
     trustedEmail: (((await env.AUTH_DB.prepare("SELECT key FROM settings WHERE key LIKE 'trust_email:%' AND value = '1'").all().catch(() => null)) || {}).results || []).map((r) => String(r.key).slice("trust_email:".length)),
     registration: (await registrationOpen(env)) ? "open" : "closed",
     csrfToken: session.sess.csrf_token || "", origin: url.origin,
+    skipCounts: Object.fromEntries((((await env.AUTH_DB.prepare("SELECT client_id, COUNT(*) AS n FROM consent_skips WHERE expires_at > ? GROUP BY client_id")
+      .bind(Math.floor(Date.now() / 1000)).all().catch(() => null)) || {}).results || []).map((r) => [r.client_id, Number(r.n)])),
   }));
 }
 
@@ -1937,7 +1993,7 @@ function clientView(c, admins) {
   let uris = [];
   try { uris = JSON.parse(c.redirect_uris || "[]"); } catch { uris = []; }
   return {
-    client_id: c.client_id, name: c.name, redirect_uris: uris, trusted: !!c.trusted, created_at: c.created_at,
+    client_id: c.client_id, name: c.name, redirect_uris: uris, trusted: !!c.trusted, consent: p.consent, created_at: c.created_at,
     allow_all: p.allowAll, allow_list: p.allowList, allow_url: p.allowUrl, allow_url_auth: p.hasAllowUrlAuth,
     login_methods: p.loginMethods, mfa_policy: p.mfa, mfa_methods: p.mfaMethods, passkey_skips_mfa: p.passkeySkips,
     admins_not_listed: adminsUnlisted(c, admins),
@@ -1994,10 +2050,13 @@ async function handleAdminApi(request, env, url) {
       const uris = Array.isArray(body.redirect_uris) ? body.redirect_uris.map(String) : [];
       if (!name || !uris.length || uris.length > 10 || !uris.every((u) => validUrl(u, true))) return jsonResponse({ error: "invalid_request" }, 400);
       const scopes = String(body.scopes || "openid profile email").split(/\s+/).filter((x) => /^[a-z_:.]{1,40}$/.test(x)).join(" ") || "openid";
+      if (body.consent !== undefined && !CONSENT_MODES.includes(body.consent)) return jsonResponse({ error: "invalid_request" }, 400);
+      const consent = body.consent !== undefined ? body.consent : (body.trusted ? "skip" : "ask");
       const clientId = "app_" + randomToken(12);
       const secret = body.confidential ? "sec_" + randomToken(32) : null;
       await db.prepare("INSERT INTO oauth_clients (client_id, client_secret_hash, name, redirect_uris, scopes, require_pkce, trusted, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(clientId, secret ? await sha256Hex(secret) : null, name, JSON.stringify(uris), scopes, secret ? 0 : 1, body.trusted ? 1 : 0, now).run();
+        .bind(clientId, secret ? await sha256Hex(secret) : null, name, JSON.stringify(uris), scopes, secret ? 0 : 1, consent === "skip" ? 1 : 0, now).run();
+      if (consent === "always") await db.prepare("UPDATE oauth_clients SET consent_mode = 'always' WHERE client_id = ?").bind(clientId).run();
       const made = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(clientId).first();
       return jsonResponse({ ok: true, client_id: clientId, client_secret: secret, client: clientView(made, await adminsWithEmails(env)) });
     }
@@ -2026,6 +2085,11 @@ async function handleAdminApi(request, env, url) {
       // the consent screen back on: earlier consents go, so users see it again
       if (upd.set.trusted === 0 && Number(existing.trusted) === 1) {
         await db.prepare("DELETE FROM consents WHERE client_id = ?").bind(id).run();
+      }
+      // no longer "ask": what browsers remembered for it goes too, so it
+      // does not come back if the app is set to "ask" again later
+      if (consentOf(existing) === "ask" && consentOf(Object.assign({}, existing, upd.set)) !== "ask") {
+        await db.prepare("DELETE FROM consent_skips WHERE client_id = ?").bind(id).run();
       }
       const now_ = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(id).first();
       const admins = await adminsWithEmails(env);
@@ -2060,8 +2124,14 @@ async function handleAdminApi(request, env, url) {
       if (normEmail(user.email) === email) return jsonResponse({ ok: true, primary: await repickPrimary(env, id) });
       return jsonResponse({ ok: true });
     }
+    // every browser's remembered yes to this app: gone, so all are asked again
+    case "client-skips-clear": {
+      const r = await db.prepare("DELETE FROM consent_skips WHERE client_id = ?").bind(id).run();
+      return jsonResponse({ ok: true, cleared: (r && r.meta && r.meta.changes) || 0 });
+    }
     case "client-delete": {
       if (id === BUILTIN_CLIENT) return jsonResponse({ error: "forbidden" }, 403);
+      await db.prepare("DELETE FROM consent_skips WHERE client_id = ?").bind(id).run().catch(() => {});
       await db.prepare("DELETE FROM oauth_clients WHERE client_id = ?").bind(id).run();
       await db.prepare("DELETE FROM consents WHERE client_id = ?").bind(id).run().catch(() => {});
       return jsonResponse({ ok: true });
@@ -2144,7 +2214,61 @@ function clientPolicy(c) {
     mfa: MFA_POLICIES.includes(c.mfa_policy) ? c.mfa_policy : "off",
     mfaMethods: parseList(c.mfa_methods),
     passkeySkips: flag(c.passkey_skips_mfa, true),
+    consent: consentOf(c),
   };
+}
+
+// How an app's consent screen is shown: "skip" (a trusted app, our own:
+// never), "ask" (the default: every authorization, unless the user ticked
+// "remember in this browser" there before, see consent_skips) or "always"
+// (every authorization, with nothing to remember).
+const CONSENT_MODES = ["skip", "ask", "always"];
+function consentOf(c) {
+  if (Number(c.trusted) === 1) return "skip";
+  return c.consent_mode === "always" ? "always" : "ask";
+}
+
+// The cookie that remembers a yes to one app in one browser.
+async function consentSkipCookieName(clientId) {
+  return "fucf_cs_" + (await sha256Hex("consent-skip:" + clientId)).slice(0, 16);
+}
+function consentSkipCookie(name, value, maxAge, urlObj) {
+  const secure = urlObj.protocol === "https:" ? "; Secure" : "";
+  return `${name}=${encodeURIComponent(value)}; Path=/authorize; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
+}
+
+// Whether this browser remembered a yes to this app for this user that
+// covers every scope asked for now. The cookie holds "<id>.<secret>"; the
+// row must be this user's and this app's, unexpired, with the secret's hash.
+async function consentSkipValid(request, env, userId, clientId, scope) {
+  const raw = parseCookies(request)[await consentSkipCookieName(clientId)];
+  if (!raw) return false;
+  const [id, secret] = String(raw).split(".");
+  if (!id || !secret || id.length > 64 || secret.length > 128) return false;
+  const row = await env.AUTH_DB.prepare("SELECT * FROM consent_skips WHERE id = ?").bind(id).first();
+  const now = Math.floor(Date.now() / 1000);
+  if (!row || row.user_id !== userId || row.client_id !== clientId || Number(row.expires_at) < now) return false;
+  if (!timingSafeEqual(await sha256Hex(secret), String(row.secret_hash))) return false;
+  const agreed = String(row.scope || "").split(/\s+/).filter(Boolean);
+  if (!String(scope || "").split(/\s+/).filter(Boolean).every((x) => agreed.includes(x))) return false;
+  // when it was last used, at most once a day (each write is a trip to the primary)
+  if (!row.last_used_at || now - Number(row.last_used_at) > 86400) {
+    await env.AUTH_DB.prepare("UPDATE consent_skips SET last_used_at = ? WHERE id = ?").bind(now, id).run().catch(() => {});
+  }
+  return true;
+}
+
+// The admin page's tag for how an app asks.
+function consentTag(c) {
+  const m = consentOf(c);
+  if (m === "skip") return ` <span class="tag ok">${t("免确认", "No consent screen")}</span>`;
+  if (m === "always") return ` <span class="tag">${t("每次确认，不能记住", "Asks every time")}</span>`;
+  return ` <span class="tag">${t("每次确认", "Asks, may be remembered")}</span>`;
+}
+
+// The OpenID Connect `prompt` values of a request: a space-separated set.
+function promptsOf(params) {
+  return new Set(String((params && params.prompt) || "").split(/\s+/).filter(Boolean));
 }
 
 // The way a session was opened: amr[0] is the first step, whatever came after.
@@ -2663,6 +2787,12 @@ function clientPolicyUpdate(body, existing) {
   if (body.passkey_skips_mfa !== undefined) out.passkey_skips_mfa = body.passkey_skips_mfa ? 1 : 0;
   // skipping the consent screen ("trusted"): set at creation, changed here
   if (body.trusted !== undefined) out.trusted = body.trusted === true || body.trusted === 1 || body.trusted === "1" || body.trusted === "true" ? 1 : 0;
+  // `consent` says it all at once: "skip" is trusted, "ask" and "always" are not
+  if (body.consent !== undefined) {
+    if (!CONSENT_MODES.includes(body.consent)) return { error: "invalid_request" };
+    out.trusted = body.consent === "skip" ? 1 : 0;
+    if (body.consent !== "skip") out.consent_mode = body.consent;
+  }
   const merged = Object.assign({}, existing, out);
   // an app that lets nobody in at all is a mistake, not a setting
   if (Number(merged.allow_all) === 0 && !parseList(merged.allow_list).length && !merged.allow_url) return { error: "empty_allow_list" };
@@ -2989,8 +3119,20 @@ async function handleAuthorize(request, env, url) {
       nonce,
       prompt,
     };
+    // prompt=none asks for no page at all, so it goes with no other value
+    const prompts = promptsOf(params);
+    if (prompts.has("none") && prompts.size > 1) {
+      const errUrl = new URL(redirectUri);
+      errUrl.searchParams.set("error", "invalid_request");
+      errUrl.searchParams.set("error_description", "prompt=none cannot be combined with other values");
+      if (state) errUrl.searchParams.set("state", state);
+      return Response.redirect(errUrl.toString(), 302);
+    }
+    // prompt=login: the session open now does not answer this request
+    if (prompts.has("login")) params.relogin = true;
     pendingId = randomToken(18);
   }
+  const prompts = promptsOf(params);
   const keep = async () => {
     if (kept) return;
     await env.AUTH_KV.put("pending_auth:" + pendingId, JSON.stringify(params), { expirationTtl: STATE_TTL });
@@ -3013,8 +3155,13 @@ async function handleAuthorize(request, env, url) {
     if (params.state) errUrl.searchParams.set("state", params.state);
     return Response.redirect(errUrl.toString(), 302);
   };
-  if (!session || params.prompt === "login") {
-    if (params.prompt === "none") return errorBack("login_required");
+  // prompt=login: only a session other than the one open when the request
+  // came (a new sign-in) answers it; only a hash of that session is kept
+  const sidMark = params.relogin && session ? await sha256Hex("relogin:" + session.sid) : "";
+  if (params.relogin && params.stale_sid === undefined) params.stale_sid = sidMark;
+  const freshEnough = !params.relogin || (session && sidMark !== params.stale_sid);
+  if (!session || !freshEnough) {
+    if (prompts.has("none")) return errorBack("login_required");
     await keep();
     const providers = await listConfiguredOAuthProviders(env);
     return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed }));
@@ -3023,7 +3170,7 @@ async function handleAuthorize(request, env, url) {
   // the app's own rules: how one signs in to it, who may, the second step
   const blocked = await policyGate(env, client, session);
   if (blocked) {
-    if (params.prompt === "none") {
+    if (prompts.has("none")) {
       return errorBack({ login: "login_required", denied: "access_denied", mfa: "interaction_required" }[blocked.kind]);
     }
     await keep();
@@ -3036,20 +3183,26 @@ async function handleAuthorize(request, env, url) {
     }
     return Response.redirect(url.origin + "/mfa?pending=" + encodeURIComponent(pendingId), 302);
   }
-  const consentId = `${session.user.id}:${params.client_id}`;
-  const existingConsent = await env.AUTH_DB.prepare("SELECT scope FROM consents WHERE id = ?").bind(consentId).first();
-  const requestedScopes = String(params.scope || "").split(/\s+/).filter(Boolean);
-  const consentedScopes = existingConsent ? String(existingConsent.scope || "").split(/\s+/).filter(Boolean) : [];
-  const hasAllConsented = existingConsent && requestedScopes.every((s) => consentedScopes.includes(s));
+  // Whether this request may go through without the consent screen: never
+  // with prompt=consent; for a trusted app, yes; for one set to "ask" (the
+  // default), only when this browser remembered this user's yes to it and
+  // that yes covers every scope asked for now; for "always", never.
+  const mode = client ? consentOf(client) : "always";
+  let skipConsent = false;
+  if (!prompts.has("consent")) {
+    if (mode === "skip") skipConsent = true;
+    else if (mode === "ask") skipConsent = await consentSkipValid(request, env, session.user.id, params.client_id, params.scope);
+  }
 
-  if (((client && client.trusted === 1) || hasAllConsented) && params.prompt !== "consent") {
+  if (skipConsent) {
     if (!(await spend())) {
       return jsonResponse({ error: "invalid_request", error_description: "pending_id already used" }, 400);
     }
     return issueAuthCodeAndRedirect(env, params, session.user.id, session.sess.amr);
   }
 
-  if (params.prompt === "none") {
+  // prompt=none cannot show the screen: the app hears that it needs a yes
+  if (prompts.has("none")) {
     if (!(await spend())) {
       return jsonResponse({ error: "invalid_request", error_description: "pending_id already used" }, 400);
     }
@@ -3066,6 +3219,8 @@ async function handleAuthorize(request, env, url) {
     scope: params.scope,
     pendingId,
     csrfToken: session.sess.csrf_token || "",
+    redirectUri: params.redirect_uri,
+    canRemember: mode === "ask",
   }));
 }
 
@@ -3103,7 +3258,20 @@ async function handleAuthorizeConsent(request, env) {
     "INSERT OR REPLACE INTO consents (id, user_id, client_id, scope, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
   ).bind(consentId, session.user.id, pending.client_id, pending.scope, now, now).run();
 
-  return issueAuthCodeAndRedirect(env, pending, session.user.id, session.sess.amr);
+  const res = await issueAuthCodeAndRedirect(env, pending, session.user.id, session.sess.amr);
+  // "remember in this browser": a row the account page can list and revoke,
+  // and a cookie (only on this browser, only sent to /authorize) holding it
+  const remember = body.remember === "1" || body.remember === true || body.remember === "on";
+  if (!remember || !consentClient || consentOf(consentClient) !== "ask") return res;
+  const id = randomToken(12);
+  const secret = randomToken(32);
+  await env.AUTH_DB.prepare(
+    "INSERT INTO consent_skips (id, user_id, client_id, scope, secret_hash, ua, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).bind(id, session.user.id, pending.client_id, pending.scope, await sha256Hex(secret),
+    (request.headers.get("user-agent") || "").slice(0, 120), now, now + CONSENT_SKIP_TTL).run();
+  const headers = new Headers(res.headers);
+  headers.append("set-cookie", consentSkipCookie(await consentSkipCookieName(pending.client_id), id + "." + secret, CONSENT_SKIP_TTL, new URL(request.url)));
+  return new Response(null, { status: res.status, headers });
 }
 
 // The claims about the user an app is given, in its ID token and from
@@ -3863,6 +4031,9 @@ async function handleAccountPage(request, env) {
     csrfToken: session.sess.csrf_token || "",
     twoStep: await fullUser(env, session.user.id),
     emails: await userEmails(env, session.user.id),
+    skips: (((await env.AUTH_DB.prepare(
+      "SELECT s.id, s.client_id, s.scope, s.ua, s.created_at, s.expires_at, s.last_used_at, c.name AS client_name FROM consent_skips s LEFT JOIN oauth_clients c ON c.client_id = s.client_id WHERE s.user_id = ? AND s.expires_at > ? ORDER BY s.created_at DESC"
+    ).bind(session.user.id, Math.floor(Date.now() / 1000)).all()) || {}).results) || [],
   }));
 }
 
@@ -3953,6 +4124,7 @@ export default {
       "/account/passkey/delete",
       "/account/identity/unlink",
       "/account/session/revoke",
+      "/account/consent-skip/revoke",
       "/account/email/remove",
       "/account/email/primary",
     ]);
@@ -4062,6 +4234,22 @@ export default {
     }
     if ((path === "/account/email/remove" || path === "/account/email/primary") && method === "POST") {
       return handleAccountEmail(request, env, path);
+    }
+    // one remembered "don't ask again" of the user's own: gone, so that
+    // browser is asked again (its cookie then matches nothing)
+    if (path === "/account/consent-skip/revoke" && method === "POST") {
+      const session = await getSession(request, env);
+      if (!session) return jsonResponse({ error: "unauthorized" }, 401);
+      const body = await parseRequestParams(request);
+      const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
+      if (!suppliedCsrf || !session.sess.csrf_token || !timingSafeEqual(String(suppliedCsrf), session.sess.csrf_token)) {
+        return jsonResponse({ error: "invalid_csrf_token" }, 403);
+      }
+      const id = String(body.id || "");
+      if (!id) return jsonResponse({ error: "invalid_request" }, 400);
+      const r = await env.AUTH_DB.prepare("DELETE FROM consent_skips WHERE id = ? AND user_id = ?").bind(id, session.user.id).run();
+      if (!(r && r.meta && r.meta.changes)) return jsonResponse({ error: "not_found" }, 404);
+      return jsonResponse({ ok: true });
     }
     if (path === "/account/session/revoke" && method === "POST") {
       const session = await getSession(request, env);
