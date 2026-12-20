@@ -1,8 +1,9 @@
-//! Alerts: the panel's node watches the fleet and tells people when
-//! something goes wrong, through channels they set up (a webhook that gets
-//! JSON, or a Telegram chat).
+//! Alerts: the fleet watches itself and tells people when something goes
+//! wrong, through channels they set up (a webhook that gets JSON, or a
+//! Telegram chat). Every full node looks; the fleet's leader tells (see
+//! [`spawn`]).
 //!
-//! Every [`CHECK_EVERY`] the node that runs the panel gathers what it knows
+//! Every [`CHECK_EVERY`] each full node gathers what it knows
 //! ([`observe`]) and hands it to [`evaluate`], a pure function of what was
 //! seen, the time and the alerts of the check before: it says which alerts
 //! fire now and what to tell the channels. An alert is told when it starts,
@@ -791,8 +792,12 @@ fn board_json(board: Option<&Board>) -> Value {
     }
 }
 
-/// Check the fleet every [`CHECK_EVERY`] and tell the channels (on the node
-/// that runs the panel only: one sender for the fleet).
+/// Check the fleet every [`CHECK_EVERY`] and tell the channels. Every full
+/// node looks, so that each knows what fires; the fleet's leader alone tells
+/// (crate::fleet::Fleet::leads: one sender for the fleet). A node that
+/// becomes the leader -- the one before it gone, say -- tells again what
+/// fires at that moment, as after a restart, so that nothing that started
+/// while the old leader was going away goes untold.
 pub fn spawn(store: Arc<Store>, fleet: Arc<Fleet>, waf: Arc<Waf>, edge: Arc<Edge>, edge_ips: Vec<IpAddr>, node_name: Option<String>) {
     let started = unix_now();
     *BOARD.lock().unwrap() = Some(Board { checked_at: None, alerts: Vec::new() });
@@ -800,6 +805,7 @@ pub fn spawn(store: Arc<Store>, fleet: Arc<Fleet>, waf: Arc<Waf>, edge: Arc<Edge
         let mut tick = tokio::time::interval(CHECK_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut state = AlertState::default();
+        let mut led = false;
         loop {
             tick.tick().await;
             if store.is_read_only() {
@@ -812,6 +818,8 @@ pub fn spawn(store: Arc<Store>, fleet: Arc<Fleet>, waf: Arc<Waf>, edge: Arc<Edge
             let (next, notices) = evaluate(&state, &seen, now, started);
             state = next;
             *BOARD.lock().unwrap() = Some(Board { checked_at: Some(now), alerts: state.active.values().cloned().collect() });
+            let leads = fleet.leads(&me, &store);
+            let notices = to_tell(&state, notices, leads, std::mem::replace(&mut led, leads), now);
             if notices.is_empty() {
                 continue;
             }
@@ -826,6 +834,23 @@ pub fn spawn(store: Arc<Store>, fleet: Arc<Fleet>, waf: Arc<Waf>, edge: Arc<Edge
             }
         }
     });
+}
+
+/// What this node tells: nothing unless it leads; on the check it became
+/// the leader, also what fires and was not just told (the leader before it
+/// may have gone before telling it).
+fn to_tell(state: &AlertState, mut notices: Vec<Notice>, leads: bool, led: bool, now: u64) -> Vec<Notice> {
+    if !leads {
+        return Vec::new();
+    }
+    if !led {
+        for a in state.active.values() {
+            if !notices.iter().any(|n| n.event == a.event && n.subject == a.subject) {
+                notices.push(Notice::of(a, "firing", true, now));
+            }
+        }
+    }
+    notices
 }
 
 #[cfg(test)]
@@ -867,6 +892,27 @@ mod tests {
 
     fn told(notices: &[Notice]) -> Vec<(String, &'static str, bool)> {
         notices.iter().map(|n| (format!("{} {}", n.event, n.subject), n.state, n.repeat)).collect()
+    }
+
+    #[test]
+    fn only_the_leader_tells_and_a_new_leader_tells_what_fires_again() {
+        // au's node went away: eu has been looking all along and now fires for it
+        let mut state = AlertState::default();
+        let down = Observed { nodes: vec![node("au", false, false), node("us", true, true)], ..Observed::default() };
+        let got = rounds(&mut state, &down, [NOW, NOW + 30, NOW + 60], STARTED);
+        assert_eq!(told(&got[2]), vec![("node_offline au".to_string(), "firing", false)]);
+        // not (yet) the leader: tells nothing
+        assert!(to_tell(&state, got[2].clone(), false, false, NOW + 60).is_empty());
+        // the check it becomes the leader: what fires, though it started before
+        let later = rounds(&mut state, &down, [NOW + 90], STARTED).remove(0);
+        assert!(later.is_empty());
+        let told_now = to_tell(&state, later.clone(), true, false, NOW + 90);
+        assert_eq!(told(&told_now), vec![("node_offline au".to_string(), "firing", true)]);
+        // once leading, only what is new
+        assert!(to_tell(&state, later, true, true, NOW + 120).is_empty());
+        // a notice of this very check is not told twice
+        let fresh = vec![Notice::of(&state.active["node_offline:au"], "firing", false, NOW + 90)];
+        assert_eq!(to_tell(&state, fresh, true, false, NOW + 90).len(), 1);
     }
 
     #[test]

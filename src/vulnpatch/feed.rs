@@ -619,7 +619,7 @@ pub fn spawn(store: Arc<crate::store::Store>, fleet: Arc<crate::fleet::Fleet>, f
         let mut checked_here = 0u64;
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            if !fetches_here(&me, &fleet.online_peers(), store.is_read_only()) {
+            if !fetches_here(&me, &fleet.online_peers(), store.is_read_only()) || !fleet.leads(&me, &store) {
                 // another node fetches now; should this one take over again
                 // later, it goes by what that node stored
                 checked_here = 0;

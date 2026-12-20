@@ -320,22 +320,8 @@ impl Forward for NetForward {
     }
 
     fn quorum(&self) -> bool {
-        // the full nodes of the fleet: those configured (and enabled), and
-        // any other heard of since starting, without the accelerate nodes
-        // (so a fleet of two never fails over: neither can tell whether the
-        // other is gone or only cut off)
-        let accelerate = self.sync.fleet.accelerate_nodes();
-        let snap = self.sync.store.snapshot();
-        let mut members: Vec<String> = snap.nodes.iter().filter(|n| n.enabled).map(|n| n.name.to_ascii_lowercase()).collect();
-        let online: Vec<String> = self.sync.fleet.online_peers().iter().map(|n| n.to_ascii_lowercase()).collect();
-        members.extend(online.iter().cloned());
-        members.extend(self.sync.fleet.known_peers());
-        members.push(self.me.clone());
-        members.retain(|n| !accelerate.contains(n));
-        members.sort();
-        members.dedup();
-        let reached = members.iter().filter(|n| **n == self.me || online.contains(n)).count();
-        reached * 2 > members.len()
+        // (see crate::fleet::Fleet::quorum)
+        self.sync.fleet.quorum(&self.me, &self.sync.store)
     }
 
     fn online(&self) -> Vec<String> {

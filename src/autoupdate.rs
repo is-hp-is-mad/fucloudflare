@@ -42,6 +42,9 @@ pub const ASSET: &str = "fucf-linux-x86_64";
 const CHANNELS: [&str; 3] = ["stable", "prerelease", "pinned"];
 /// How often the coordinator looks whether it is its turn to check.
 const TICK: Duration = Duration::from_secs(5);
+/// After how long without a word from the coordinator another node takes
+/// over, unless set otherwise (the same as for the KV and D1 primaries).
+const DEFAULT_FAILOVER: Duration = Duration::from_secs(600);
 /// Roll-outs in the account passed round the fleet (crate::release::Releases::publish_progress).
 /// (Each change goes to every full node once: kept short, and without when
 /// GitHub was last looked at, which changes every few minutes.)
@@ -521,13 +524,89 @@ pub struct AutoUpdater {
     checking: tokio::sync::Mutex<()>,
     /// The release last verified (see [`Verified`]).
     verified: Mutex<Option<Verified>>,
+    /// After how long without a word from the coordinator another node
+    /// takes over (seconds; 0: never; `--failover-after-mins`).
+    failover_secs: std::sync::atomic::AtomicU64,
 }
 
 impl AutoUpdater {
     pub fn new(store: Arc<Store>, fleet: Arc<Fleet>, releases: Arc<Releases>, http: Arc<dyn Http>, data_dir: &std::path::Path) -> Arc<AutoUpdater> {
         let path = data_dir.join("releases").join("auto.json");
         let state = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Arc::new(AutoUpdater { store, fleet, releases, http, path, state: Mutex::new(state), checking: tokio::sync::Mutex::new(()), verified: Mutex::new(None) })
+        Arc::new(AutoUpdater {
+            store,
+            fleet,
+            releases,
+            http,
+            path,
+            state: Mutex::new(state),
+            checking: tokio::sync::Mutex::new(()),
+            verified: Mutex::new(None),
+            failover_secs: std::sync::atomic::AtomicU64::new(DEFAULT_FAILOVER.as_secs()),
+        })
+    }
+
+    /// After how long without a word from the coordinator the fleet's leader
+    /// takes its place (zero: never).
+    pub fn set_failover_after(&self, after: Duration) {
+        self.failover_secs.store(after.as_secs(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn failover_after(&self) -> Duration {
+        Duration::from_secs(self.failover_secs.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Whether this node is to take the place of the coordinator: rolling
+    /// updates are on, the coordinator named in the settings has not been
+    /// heard of for the failover time (or ever, by a node running that
+    /// long: a node gone for good, renamed or taken out of the fleet), and
+    /// this node is the fleet's leader and sees most of the fleet (a node
+    /// cut off from the rest does not take over from them).
+    fn takes_over(&self, settings: &AutoUpdate, me: &str, running: Duration) -> bool {
+        let window = self.failover_after();
+        if !settings.enabled || me.is_empty() || settings.is_coordinator(me) || window.is_zero() || running < window {
+            return false;
+        }
+        let silent = settings.coordinator.is_empty() || self.fleet.silence(&settings.coordinator).is_none_or(|s| s >= window);
+        silent && self.fleet.leads(me, &self.store) && self.fleet.quorum(me, &self.store)
+    }
+
+    /// Become the coordinator (see [`Self::takes_over`]): written into the
+    /// settings, which every node follows, unless they named another
+    /// coordinator meanwhile. What the old coordinator passed round of the
+    /// releases it skipped is kept, so that a release that failed is not
+    /// rolled out again by itself.
+    async fn take_over(&self, settings: &AutoUpdate, me: &str) {
+        let (gone, me_owned) = (settings.coordinator.clone(), me.to_ascii_lowercase());
+        let silent = self.fleet.silence(&gone).map_or("never heard of since this node started".to_string(), |s| format!("silent for {} min", s.as_secs() / 60));
+        let written = self
+            .store
+            .set_auto_update_async(move |cur| {
+                if !cur.enabled || !cur.coordinator.eq_ignore_ascii_case(&gone) {
+                    return Err(StoreError::Invalid("the settings changed meanwhile".into()));
+                }
+                let mut next = cur.clone();
+                next.coordinator = me_owned;
+                Ok(next)
+            })
+            .await;
+        match written {
+            Ok(_) => {
+                tracing::warn!("rolling updates from GitHub: the coordinator {} is {silent}; this node ({me}) coordinates them from now on", settings.coordinator);
+                if let Some((_, progress)) = self.releases.progress() {
+                    let skipped: Vec<Skipped> = serde_json::from_value(progress["state"]["skipped"].clone()).unwrap_or_default();
+                    let mut state = self.state.lock().unwrap();
+                    for s in skipped.into_iter().rev() {
+                        if !s.sha256.is_empty() && !state.skipped.iter().any(|k| k.sha256 == s.sha256) {
+                            state.skipped.insert(0, s);
+                        }
+                    }
+                    state.skipped.truncate(SKIPPED_KEPT);
+                }
+                self.persist().await;
+            }
+            Err(e) => tracing::debug!("rolling updates from GitHub: not taking over from {}: {e:?}", settings.coordinator),
+        }
     }
 
     pub fn state(&self) -> State {
@@ -588,8 +667,13 @@ impl AutoUpdater {
         }
         loop {
             tokio::time::sleep(TICK).await;
-            let settings = self.store.auto_update();
-            if !settings.is_coordinator(&self.releases.me()) {
+            let mut settings = self.store.auto_update();
+            let me = self.releases.me();
+            if self.takes_over(&settings, &me, crate::fleet::running_for()) {
+                self.take_over(&settings, &me).await;
+                settings = self.store.auto_update();
+            }
+            if !settings.is_coordinator(&me) {
                 continue;
             }
             if self.note_failure() {
@@ -1033,6 +1117,49 @@ mod tests {
         let auto = AutoUpdater::new(store.clone(), Arc::new(Fleet::default()), releases.clone(), http, dir);
         auto.configure(settings).await.unwrap();
         (auto, releases)
+    }
+
+    #[tokio::test]
+    async fn the_leader_takes_over_from_a_coordinator_gone_for_good() {
+        let dir = temp_dir().join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, public) = crate::release::keygen().unwrap();
+        let store = Arc::new(Store::open(&dir.join("state.json"), vec![]).unwrap());
+        let releases = Arc::new(Releases::new(Arc::new(crate::release::Updater::new(&dir, Some(public))), true));
+        releases.named(|| "sgp".to_string());
+        let fleet = Arc::new(Fleet::default());
+        let auto = AutoUpdater::new(store.clone(), fleet.clone(), releases.clone(), Arc::new(github("build-1", b"x", None)), &dir);
+        auto.configure(json!({ "enabled": true, "coordinator": "au", "repo": "o/r" })).await.unwrap();
+        auto.set_failover_after(Duration::from_secs(600));
+        let long = Duration::from_secs(3600);
+        fleet.seen("us", "v", "b");
+        fleet.seen("vn", "v", "b");
+        let settings = store.auto_update();
+        assert!(auto.takes_over(&settings, "sgp", long), "au never heard of in an hour, sgp leads and sees most of the fleet");
+        assert!(!auto.takes_over(&settings, "sgp", Duration::from_secs(60)), "not running that long: it may not have heard of au yet");
+        assert!(!auto.takes_over(&settings, "vn", long), "not the leader (us is lower)");
+        auto.set_failover_after(Duration::ZERO);
+        assert!(!auto.takes_over(&settings, "sgp", long), "never with a failover time of 0");
+        auto.set_failover_after(Duration::from_secs(600));
+        fleet.seen("au", "v", "b");
+        assert!(!auto.takes_over(&settings, "sgp", long), "au is there");
+        assert!(!auto.takes_over(&settings, "au", long), "the coordinator itself");
+
+        // gone again (silent past the failover time): sgp takes over, keeping what au skipped
+        let fleet = Arc::new(Fleet::default());
+        let auto = AutoUpdater::new(store.clone(), fleet.clone(), releases.clone(), Arc::new(github("build-1", b"x", None)), &dir);
+        auto.set_failover_after(Duration::from_secs(600));
+        fleet.seen("us", "v", "b");
+        let bad = "ab".repeat(32);
+        releases.take_progress(1, &json!({ "coordinator": "au", "state": { "skipped": [{ "sha256": bad, "tag": "build-0", "reason": "jp did not come back", "at": "" }] } }));
+        auto.take_over(&store.auto_update(), "sgp").await;
+        assert_eq!(store.auto_update().coordinator, "sgp");
+        assert!(store.auto_update().is_coordinator("sgp"));
+        assert_eq!(auto.state().skipped.iter().map(|s| s.sha256.as_str()).collect::<Vec<_>>(), vec![bad.as_str()]);
+        // the settings changed meanwhile (an admin named another node): left as they are
+        auto.configure(json!({ "coordinator": "eu" })).await.unwrap();
+        auto.take_over(&settings, "sgp").await;
+        assert_eq!(store.auto_update().coordinator, "eu");
     }
 
     #[tokio::test]

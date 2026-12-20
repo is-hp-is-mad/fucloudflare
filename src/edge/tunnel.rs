@@ -63,6 +63,9 @@ pub const BREAKER: Duration = Duration::from_secs(30);
 pub const FALLBACK_BODY: usize = 1 << 20;
 /// Failed connect attempts from one address within [`FAIL_WINDOW`] before
 /// that address is refused whatever it sends.
+/// How long a full node that a hand-over did not reach is passed over (the
+/// health probes find a node down after some 20-30 s).
+const UNREACHED_FOR: Duration = Duration::from_secs(60);
 const MAX_FAILS: u32 = 20;
 const FAIL_WINDOW: Duration = Duration::from_secs(600);
 /// Addresses whose failures are counted at most.
@@ -297,6 +300,10 @@ pub struct Tunnels {
     /// Full nodes that did not take a tier fetch (crate::edge::tierfetch),
     /// and until when requests that need one are handed to them whole.
     pub(super) tier_declined: Mutex<HashMap<String, Instant>>,
+    /// Full nodes a hand-over or a tier fetch lately did not reach, and when:
+    /// the next request goes to the next full node, without waiting for the
+    /// health probes to find the node down (see [`Edge::full_node`]).
+    pub(super) unreached: Mutex<HashMap<String, Instant>>,
     /// The binary this node runs, for tunnel clients that follow the fleet
     /// (see [`OwnRelease`]); none: clients are told nothing of it.
     own_release: OnceLock<Arc<OwnRelease>>,
@@ -682,8 +689,25 @@ impl Edge {
 
     /// A full node to hand requests to: an enabled node of the fleet that is
     /// not an accelerate node, up as this node's probes see it, has an
-    /// address, and is not this node; the first by name.
+    /// address, and is not this node; the first by name that was not missed
+    /// within [`UNREACHED_FOR`] (when all were, the first all the same).
     pub(super) fn full_node(&self) -> Option<(String, SocketAddr)> {
+        let candidates = self.full_nodes();
+        let unreached = {
+            let mut missed = self.tunnels.unreached.lock().unwrap();
+            missed.retain(|_, at| at.elapsed() < UNREACHED_FOR);
+            missed.keys().cloned().collect::<Vec<String>>()
+        };
+        candidates.iter().find(|(name, _)| !unreached.iter().any(|u| u.eq_ignore_ascii_case(name))).or(candidates.first()).cloned()
+    }
+
+    /// A hand-over or tier fetch did not reach full node `node`.
+    pub(super) fn full_node_missed(&self, node: &str) {
+        self.tunnels.unreached.lock().unwrap().insert(node.to_ascii_lowercase(), Instant::now());
+    }
+
+    /// The full nodes requests may be handed to, in the order they are tried.
+    fn full_nodes(&self) -> Vec<(String, SocketAddr)> {
         let me = self.me();
         let snap = self.store.snapshot();
         let health = self.tunnels.health.get();
@@ -694,7 +718,7 @@ impl Edge {
             .filter(|n| health.is_none_or(|h| h.is_up_node(n)))
             .collect();
         nodes.sort_by(|a, b| a.name.cmp(&b.name));
-        nodes.into_iter().find_map(|n| Some((n.name.clone(), self.node_addr(&n.name)?)))
+        nodes.into_iter().filter_map(|n| Some((n.name.clone(), self.node_addr(&n.name)?))).collect()
     }
 
     /// Hand a visitor's request, as it came, to a full node, which serves it
@@ -744,7 +768,10 @@ impl Edge {
             relay: Vec::new(),
             upper_tier: false,
         };
-        let answer = self.upstream.send(&target, out).await.map_err(|e| unavailable(format!("handing the request to node {node}: {e:?}")))?;
+        let answer = self.upstream.send(&target, out).await.map_err(|e| {
+            self.full_node_missed(&node);
+            unavailable(format!("handing the request to node {node}: {e:?}"))
+        })?;
         let (mut parts, body) = answer.into_parts();
         parts.headers.remove("x-cache");
         parts.headers.remove("fucf-ray");

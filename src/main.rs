@@ -824,6 +824,7 @@ fn load_token(args: &Args, accel: bool) -> anyhow::Result<String> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    fleet::mark_start();
     let mut args = Args::parse();
     // stdout is the MCP client's: nothing may be logged to it
     if let Some(Command::Mcp { url, login }) = &args.command {
@@ -1477,6 +1478,7 @@ async fn main() -> anyhow::Result<()> {
     }
     // rolling updates from GitHub releases: the coordinator looks there
     let auto_update = autoupdate::AutoUpdater::new(store.clone(), fleet.clone(), releases.clone(), Arc::new(autoupdate::EdgeHttp { edge: edge.clone() }), &args.data_dir);
+    auto_update.set_failover_after(std::time::Duration::from_secs(args.failover_after_mins.saturating_mul(60)));
     if !accel {
         tokio::spawn(auto_update.clone().run());
     }
@@ -1626,11 +1628,11 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    if !accel && edge.panel_origin.get().is_none() {
-        // bans from the security events (zones that switched it on): on the panel's node
-        // only, one writer for the rules (every peer has the events)
-        edge::autofw::spawn(store.clone(), waf.clone(), edge.reputation.get().cloned());
-        // alerts: one sender for the fleet, where the panel runs
+    if !accel {
+        // bans from the security events (zones that switched it on) and alerts: every
+        // full node has the events and looks, the fleet's leader alone writes the rules
+        // and tells the channels (the next node by itself once it is gone)
+        edge::autofw::spawn(store.clone(), waf.clone(), edge.reputation.get().cloned(), fleet.clone(), args.edge_ips.clone(), args.node_name.clone());
         alerts::spawn(store.clone(), fleet.clone(), waf.clone(), edge.clone(), args.edge_ips.clone(), args.node_name.clone());
     }
     if !accel {

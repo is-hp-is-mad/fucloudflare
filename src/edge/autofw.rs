@@ -251,9 +251,12 @@ pub async fn update_zone(store: &Store, waf: &Waf, zone_id: &str, settings: &Set
     Ok(ips.len())
 }
 
-/// Keep the automatic rules of all zones up to date (writable nodes only:
-/// they hold the events of the whole fleet).
-pub fn spawn(store: Arc<Store>, waf: Arc<Waf>, reputation: Option<Arc<super::reputation::Reputation>>) {
+/// Keep the automatic rules of all zones up to date: on the fleet's leader
+/// (crate::fleet::Fleet::leads), one writer for the rules; every full node
+/// holds the events of the whole fleet, so the next one takes over by itself
+/// when the leader is gone, bans running out and surges ending included.
+/// What is banned counts against an address on every node (its threat score).
+pub fn spawn(store: Arc<Store>, waf: Arc<Waf>, reputation: Option<Arc<super::reputation::Reputation>>, fleet: Arc<crate::fleet::Fleet>, edge_ips: Vec<IpAddr>, node_name: Option<String>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -270,13 +273,17 @@ pub fn spawn(store: Arc<Store>, waf: Arc<Waf>, reputation: Option<Arc<super::rep
                 .flatten()
                 .collect();
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let me = crate::fleet::self_name(&store, &edge_ips, node_name.as_deref());
+            let leads = fleet.leads(&me, &store);
             for zone in store.list_zones() {
                 let has_rule = || store.items::<FirewallRule>(&zone.id).is_ok_and(|r| r.iter().any(|r| r.managed_by.starts_with(MANAGED_BY)));
                 if !zone.settings.auto_firewall && !has_rule() && zone.settings.auto_level_until == 0 {
                     continue;
                 }
-                if let Err(e) = update_zone(&store, &waf, &zone.id, &zone.settings, now, &spared).await {
-                    tracing::warn!(zone = %zone.name, "automatic firewall: {e:?}");
+                if leads {
+                    if let Err(e) = update_zone(&store, &waf, &zone.id, &zone.settings, now, &spared).await {
+                        tracing::warn!(zone = %zone.name, "automatic firewall: {e:?}");
+                    }
                 }
                 // what is banned here counts against an address everywhere (its threat score)
                 if let (Some(rep), Ok(rules)) = (&reputation, store.items::<FirewallRule>(&zone.id)) {

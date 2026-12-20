@@ -1,5 +1,7 @@
-//! The primary's view of the fleet: which replicas report in, and which
-//! configuration version each of them has adopted.
+//! This node's view of the fleet: which nodes report in, and which
+//! configuration version each of them has adopted; who leads the jobs only
+//! one node does ([`Fleet::leads`]), and whether this node sees most of the
+//! fleet ([`Fleet::quorum`]).
 
 use crate::gfw::{GfwMonitor, GfwStatus};
 use crate::limits::{Limits, State, Usage};
@@ -628,6 +630,89 @@ impl Fleet {
     }
 }
 
+/// When this process started (set first thing in `main`; unset in tests,
+/// which then count as long settled).
+static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// How long a node runs before it trusts its view of who else is online:
+/// every peer alive has pulled from it or pushed to it by then.
+pub const SETTLE: Duration = FRESH;
+
+/// Note when the process started (see [`Fleet::leads`]).
+pub fn mark_start() {
+    STARTED.get_or_init(Instant::now);
+}
+
+/// How long this process has been running.
+pub fn running_for() -> Duration {
+    STARTED.get().map_or(Duration::MAX, |at| at.elapsed())
+}
+
+/// The full (not accelerate) nodes of the configuration that are switched on.
+fn configured_full(store: &Store) -> Vec<String> {
+    store.snapshot().nodes.iter().filter(|n| n.enabled && n.role != "accelerate").map(|n| n.name.to_ascii_lowercase()).collect()
+}
+
+impl Fleet {
+    /// Whether `me` is the fleet's leader now: the lowest-named full node
+    /// online (the one choice behind the jobs only one node does: Workers
+    /// cron triggers, workflows, the ACME lease, the vulnerability feed,
+    /// alerts, the automatic firewall, taking over rolling updates). A node
+    /// gone for good drops out of [`Fleet::online_peers`] after a minute or
+    /// two and the next one leads, by itself.
+    ///
+    /// Right after its start a node has not heard from everyone yet and
+    /// would take itself for the lowest: until [`SETTLE`] has passed it
+    /// leads only if no switched-on full node of the configuration has a
+    /// lower name (so the usual leader leads again at once after a restart,
+    /// and no other node leads alongside it for a while).
+    pub fn leads(&self, me: &str, store: &Store) -> bool {
+        self.leads_with(me, &configured_full(store), running_for())
+    }
+
+    fn leads_with(&self, me: &str, configured: &[String], running: Duration) -> bool {
+        let me = me.to_ascii_lowercase();
+        if me.is_empty() {
+            return false;
+        }
+        let online: Vec<String> = self.online_peers().iter().map(|n| n.to_ascii_lowercase()).collect();
+        if crate::sync::acme_lease::preferred_leader(&me, &online) != me {
+            return false;
+        }
+        running >= SETTLE || !configured.iter().any(|n| *n < me)
+    }
+
+    /// Whether `me` sees most of the fleet's full nodes (those configured
+    /// and switched on, and any other heard of since this node started; not
+    /// the accelerate nodes), so that what it decides about a node it no
+    /// longer hears is not the view of a node cut off from the rest. A fleet
+    /// of two never has it without the other: neither can tell whether the
+    /// other is gone or only cut off.
+    ///
+    /// A node switched off in the configuration (`enabled: false`) does not
+    /// count, even when it was heard of: when most of the fleet is gone for
+    /// good, switching the dead nodes off lets the rest take over from them.
+    pub fn quorum(&self, me: &str, store: &Store) -> bool {
+        let snap = store.snapshot();
+        let off: Vec<String> = snap.nodes.iter().filter(|n| !n.enabled).map(|n| n.name.to_ascii_lowercase()).collect();
+        self.quorum_with(me, configured_full(store), &off)
+    }
+
+    fn quorum_with(&self, me: &str, mut members: Vec<String>, off: &[String]) -> bool {
+        let me = me.to_ascii_lowercase();
+        let accelerate = self.accelerate_nodes();
+        let online: Vec<String> = self.online_peers().iter().map(|n| n.to_ascii_lowercase()).collect();
+        members.extend(online.iter().cloned());
+        members.extend(self.known_peers());
+        members.push(me.clone());
+        members.retain(|n| !accelerate.contains(n) && (*n == me || !off.contains(n)));
+        members.sort();
+        members.dedup();
+        let reached = members.iter().filter(|n| **n == me || online.contains(n)).count();
+        reached * 2 > members.len()
+    }
+}
+
 /// Keep this node's own self-reported traffic limit and CN reachability in
 /// `Store`'s CRDT `node_telemetry` map (and absorb any legacy `/replication/report`
 /// data if peers pushed via compat endpoint), so every node's DNS sees them.
@@ -685,6 +770,61 @@ pub fn self_name(store: &Store, edge_ips: &[IpAddr], explicit: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lowest_named_node_online_leads_and_the_next_once_it_is_gone() {
+        let fleet = Fleet::default();
+        let configured: Vec<String> = ["au", "au2", "eu", "us"].iter().map(|s| s.to_string()).collect();
+        for n in ["au", "au2", "eu", "us"] {
+            fleet.seen(n, "v", "b");
+        }
+        let settled = SETTLE;
+        assert!(!fleet.leads_with("au2", &configured, settled), "au is online and lower");
+        assert!(!fleet.leads_with("eu", &configured, settled));
+        // au gone for good: out of the online peers after a minute
+        fleet.peers.lock().unwrap().get_mut("au").unwrap().seen = Some(Instant::now() - FRESH - Duration::from_secs(1));
+        assert!(fleet.leads_with("au2", &configured, settled), "au2 leads without au");
+        assert!(fleet.leads_with("AU2", &configured, settled), "by any case");
+        assert!(!fleet.leads_with("eu", &configured, settled));
+        assert!(!fleet.leads_with("", &configured, settled));
+    }
+
+    #[test]
+    fn right_after_its_start_only_the_lowest_configured_node_leads() {
+        let fleet = Fleet::default();
+        let configured: Vec<String> = ["au", "au2", "eu"].iter().map(|s| s.to_string()).collect();
+        // eu has just started and heard of nobody yet: it would take itself for the lowest
+        assert!(!fleet.leads_with("eu", &configured, Duration::from_secs(5)));
+        assert!(fleet.leads_with("eu", &configured, SETTLE), "after a minute what it hears is all there is");
+        // the usual leader leads again at once after a restart
+        assert!(fleet.leads_with("au", &configured, Duration::from_secs(1)));
+        // a node of its own, not configured anywhere yet
+        assert!(fleet.leads_with("solo", &[], Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn quorum_is_most_of_the_full_nodes_and_switched_off_ones_do_not_count() {
+        let fleet = Fleet::default();
+        let configured: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
+        fleet.seen("b", "v", "b");
+        fleet.set_role("x", "accelerate");
+        fleet.seen("x", "v", "b");
+        assert!(!fleet.quorum_with("a", configured.clone(), &[]), "2 of 5 (the accelerate node does not count)");
+        fleet.seen("c", "v", "b");
+        assert!(fleet.quorum_with("a", configured.clone(), &[]), "3 of 5");
+        // d and e gone for good, then b too: the operator switches them off
+        fleet.peers.lock().unwrap().get_mut("c").unwrap().seen = Some(Instant::now() - FRESH - Duration::from_secs(1));
+        assert!(!fleet.quorum_with("a", configured.clone(), &[]));
+        let off: Vec<String> = ["d", "e"].iter().map(|s| s.to_string()).collect();
+        let on: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        assert!(fleet.quorum_with("a", on, &off), "a and b of a, b, c");
+        // a node heard of since the start counts until switched off, even when no longer configured
+        fleet.peers.lock().unwrap().get_mut("b").unwrap().seen = Some(Instant::now() - FRESH - Duration::from_secs(1));
+        let only_a: Vec<String> = vec!["a".into()];
+        assert!(!fleet.quorum_with("a", only_a.clone(), &[]), "b and c were heard of");
+        let gone: Vec<String> = ["b", "c"].iter().map(|s| s.to_string()).collect();
+        assert!(fleet.quorum_with("a", only_a, &gone), "a alone, the others switched off");
+    }
 
     #[test]
     fn a_node_counts_as_pulling_only_lately_and_by_any_case() {
