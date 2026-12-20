@@ -14,6 +14,15 @@
 //! could not be turned into a signature is not looked at again for as
 //! long. So a run after the first one fetches the catalogue, the index and
 //! the few templates that are new.
+//!
+//! Traffic: the fetcher asks for gzip and keeps what it read with its
+//! `ETag` / `Last-Modified`, so a check of a feed that did not change is a
+//! conditional request answered `304 Not Modified` (a few hundred bytes);
+//! a feed that changed costs its compressed size (the KEV catalogue about
+//! 0.2 MB, the index about 0.55 MB). A run that changed nothing is not
+//! written to the replicated store, except every [`HEARTBEAT_SECS`] so that
+//! the status shows the checks go on: the fleet does not replicate the rule
+//! set every few minutes.
 
 use super::{nuclei, valid_rule_id, FeedStatus, VulnConfig, VulnRule, VulnRuleSet};
 use serde::Deserialize;
@@ -48,6 +57,16 @@ const MAX_ERRORS: usize = 20;
 const MAX_REASON_LEN: usize = 200;
 /// After a failed run, the next one comes this soon (or at the interval, if sooner).
 const RETRY_SECS: u64 = 3600;
+/// A run that changed nothing is still stored this long after the last
+/// stored one, so that the status shows when the feeds were last read.
+pub const HEARTBEAT_SECS: u64 = 6 * 3600;
+/// A server that answers a conditional request with the whole unchanged
+/// body (or gives no `ETag` / `Last-Modified`) is asked again only this
+/// long after the last download; in between its last body is used.
+pub const NO_CONDITIONAL_SECS: u64 = 6 * 3600;
+/// What the fetcher keeps of earlier downloads, at most.
+const CACHE_MAX_BYTES: usize = 64 << 20;
+const CACHE_MAX_ENTRIES: usize = 5000;
 
 /// What the KEV catalogue says of one CVE.
 #[derive(Debug, Clone, PartialEq)]
@@ -173,11 +192,103 @@ pub trait Fetcher: Send + Sync {
     fn get<'a>(&'a self, url: &'a str, max: usize) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
 }
 
+/// What the fetcher keeps of one URL it downloaded.
+#[derive(Debug, Clone)]
+struct Cached {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    body: Arc<Vec<u8>>,
+    /// Unix seconds of the last download of the whole body.
+    downloaded: u64,
+    /// The server does not answer conditional requests (or gives nothing
+    /// to make one with): asked again only after [`NO_CONDITIONAL_SECS`].
+    unconditional: bool,
+}
+
+/// What to do for one download.
+#[derive(Debug, PartialEq)]
+pub enum Plan {
+    /// Use the body kept from the last download, without asking.
+    Kept(Arc<Vec<u8>>),
+    /// Ask, with these conditional headers (none for a URL not kept).
+    Ask { if_none_match: Option<String>, if_modified_since: Option<String> },
+}
+
+/// The bodies of earlier downloads with their validators, so that a feed
+/// that did not change is not downloaded again. Only the node that fetches
+/// fills it; it is lost on a restart (the first run after downloads again).
+#[derive(Default)]
+pub struct ConditionalCache {
+    entries: std::sync::Mutex<HashMap<String, Cached>>,
+}
+
+impl ConditionalCache {
+    pub fn plan(&self, url: &str, now: u64) -> Plan {
+        let entries = self.entries.lock().unwrap();
+        match entries.get(url) {
+            Some(c) if c.unconditional && now.saturating_sub(c.downloaded) < NO_CONDITIONAL_SECS && now >= c.downloaded => Plan::Kept(c.body.clone()),
+            // Last-Modified first: CISA's server compares it, but not its
+            // ETag once the body is gzipped; GitHub gives only an ETag
+            Some(c) if c.last_modified.is_some() => Plan::Ask { if_none_match: None, if_modified_since: c.last_modified.clone() },
+            Some(c) if c.etag.is_some() => Plan::Ask { if_none_match: c.etag.clone(), if_modified_since: None },
+            _ => Plan::Ask { if_none_match: None, if_modified_since: None },
+        }
+    }
+
+    /// The answer was 304: the kept body, if there is one.
+    pub fn not_modified(&self, url: &str) -> Option<Arc<Vec<u8>>> {
+        self.entries.lock().unwrap().get(url).map(|c| c.body.clone())
+    }
+
+    /// A whole body was downloaded (`conditional`: the request was a
+    /// conditional one). Keeps it with its validators.
+    pub fn downloaded(&self, url: &str, body: &[u8], etag: Option<String>, last_modified: Option<String>, conditional: bool, now: u64) {
+        let mut entries = self.entries.lock().unwrap();
+        let same_as_kept = entries.get(url).is_some_and(|c| c.body.as_slice() == body);
+        // asked conditionally and got the same body again, or nothing to ask with
+        let unconditional = (conditional && same_as_kept) || (etag.is_none() && last_modified.is_none());
+        let entry = Cached { etag, last_modified, body: Arc::new(body.to_vec()), downloaded: now, unconditional };
+        entries.remove(url);
+        let held: usize = entries.values().map(|c| c.body.len()).sum();
+        if entries.len() < CACHE_MAX_ENTRIES && held + body.len() <= CACHE_MAX_BYTES {
+            entries.insert(url.to_string(), entry);
+        }
+    }
+}
+
+/// The body of an answer, decoded: `gzip` (which the fetcher asks for) or
+/// none; at most `max` bytes once decoded.
+pub fn decode_body(encoding: Option<&str>, raw: Vec<u8>, max: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    match encoding.map(|e| e.trim().to_ascii_lowercase()) {
+        None => Ok(raw),
+        Some(e) if e.is_empty() || e == "identity" => Ok(raw),
+        Some(e) if e == "gzip" || e == "x-gzip" => {
+            let mut out = Vec::new();
+            flate2::read::GzDecoder::new(&raw[..]).take(max as u64 + 1).read_to_end(&mut out).map_err(|e| format!("bad gzip: {e}"))?;
+            if out.len() > max {
+                return Err(format!("larger than {max} bytes"));
+            }
+            Ok(out)
+        }
+        Some(e) => Err(format!("unexpected content-encoding {e}")),
+    }
+}
+
 /// Downloads through the edge's own upstream client: `https://` only,
 /// never to a private, loopback or link-local address (checked after the
-/// name is resolved), no redirects, [`FETCH_TIMEOUT`] per download.
+/// name is resolved), no redirects, [`FETCH_TIMEOUT`] per download. Asks
+/// for gzip and, for what it read before, asks conditionally
+/// ([`ConditionalCache`]).
 pub struct HttpFetcher {
     pub edge: Arc<crate::edge::Edge>,
+    cache: ConditionalCache,
+}
+
+impl HttpFetcher {
+    pub fn new(edge: Arc<crate::edge::Edge>) -> HttpFetcher {
+        HttpFetcher { edge, cache: ConditionalCache::default() }
+    }
 }
 
 impl Fetcher for HttpFetcher {
@@ -185,29 +296,48 @@ impl Fetcher for HttpFetcher {
         Box::pin(async move {
             use http_body_util::BodyExt;
             super::check_url("feed URL", url).map_err(|e| format!("{e:?}"))?;
+            let now = crate::edge::stats::now_secs();
+            let (if_none_match, if_modified_since) = match self.cache.plan(url, now) {
+                Plan::Kept(body) => return Ok(body.to_vec()),
+                Plan::Ask { if_none_match, if_modified_since } => (if_none_match, if_modified_since),
+            };
+            let conditional = if_none_match.is_some() || if_modified_since.is_some();
             let mut target = crate::edge::upstream::Target::from_url(url)?;
             target.block_private_ips = true;
             let uri: hyper::Uri = url.parse().map_err(|_| "invalid URL".to_string())?;
             let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-            let req = hyper::Request::builder()
+            let mut req = hyper::Request::builder()
                 .method(hyper::Method::GET)
                 .uri(path)
                 .header("user-agent", concat!("fucf/", env!("CARGO_PKG_VERSION"), " (vulnerability patches)"))
                 .header("accept", "application/json, text/plain, */*")
-                .body(crate::edge::full(bytes::Bytes::new()))
-                .map_err(|e| e.to_string())?;
+                .header("accept-encoding", "gzip");
+            if let Some(v) = &if_none_match {
+                req = req.header("if-none-match", v.as_str());
+            }
+            if let Some(v) = &if_modified_since {
+                req = req.header("if-modified-since", v.as_str());
+            }
+            let req = req.body(crate::edge::full(bytes::Bytes::new())).map_err(|e| e.to_string())?;
             let exchange = async {
                 let resp = self.edge.upstream.send(&target, req).await.map_err(|e| format!("{e:?}"))?;
                 let status = resp.status();
+                if status == hyper::StatusCode::NOT_MODIFIED && conditional {
+                    return self.cache.not_modified(url).map(|b| b.to_vec()).ok_or_else(|| "HTTP 304 for a body not kept".to_string());
+                }
                 if status != hyper::StatusCode::OK {
                     return Err(format!("HTTP {status}"));
                 }
+                let header = |name: hyper::header::HeaderName| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+                let (etag, last_modified, encoding) = (header(hyper::header::ETAG), header(hyper::header::LAST_MODIFIED), header(hyper::header::CONTENT_ENCODING));
                 let declared = resp.headers().get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
                 if declared.is_some_and(|n| n > max as u64) {
                     return Err(format!("larger than {max} bytes"));
                 }
-                let body = http_body_util::Limited::new(resp.into_body(), max).collect().await.map_err(|_| format!("larger than {max} bytes, or cut off"))?;
-                Ok(body.to_bytes().to_vec())
+                let raw = http_body_util::Limited::new(resp.into_body(), max).collect().await.map_err(|_| format!("larger than {max} bytes, or cut off"))?;
+                let body = decode_body(encoding.as_deref(), raw.to_bytes().to_vec(), max)?;
+                self.cache.downloaded(url, &body, etag, last_modified, conditional, now);
+                Ok(body)
             };
             tokio::time::timeout(FETCH_TIMEOUT, exchange).await.map_err(|_| "timed out".to_string())?
         })
@@ -441,19 +571,37 @@ async fn refresh_inner(cfg: &VulnConfig, old: &VulnRuleSet, fetcher: Arc<dyn Fet
 
 /// Whether a run is due: the patches are on, and the interval passed since
 /// the last attempt (an hour after a failed one), or somebody asked for one.
-pub fn due(cfg: &VulnConfig, set: &VulnRuleSet, now: u64) -> bool {
+/// `checked_here`: the last run of this node, which may not have been
+/// stored (see [`worth_storing`]).
+pub fn due(cfg: &VulnConfig, set: &VulnRuleSet, now: u64, checked_here: u64) -> bool {
     if !cfg.enabled {
         return false;
     }
-    let last = set.status.last_attempt;
+    let last = set.status.last_attempt.max(checked_here);
     if last == 0 || cfg.refresh_requested > last {
         return true;
     }
-    let mut every = u64::from(cfg.interval_hours) * 3600;
+    let mut every = u64::from(cfg.interval_minutes()) * 60;
     if set.status.last_success < last {
         every = every.min(RETRY_SECS);
     }
     now >= last.saturating_add(every) || now + 300 < last
+}
+
+/// Whether a run's set is written to the (replicated) store: when anything
+/// but the times of the run changed, when somebody asked for the run, and
+/// otherwise every [`HEARTBEAT_SECS`].
+pub fn worth_storing(cfg: &VulnConfig, old: &VulnRuleSet, new: &VulnRuleSet) -> bool {
+    if old.status.last_attempt == 0 || cfg.refresh_requested > old.status.last_attempt {
+        return true;
+    }
+    if new.status.last_attempt.saturating_sub(old.status.last_attempt) >= HEARTBEAT_SECS {
+        return true;
+    }
+    let mut same = new.clone();
+    same.status.last_attempt = old.status.last_attempt;
+    same.status.last_success = old.status.last_success;
+    same != *old
 }
 
 /// Whether this node fetches: a peer that writes (not a replica or an
@@ -467,17 +615,27 @@ pub fn fetches_here(me: &str, online_peers: &[String], read_only: bool) -> bool 
 /// due, runs it and stores the result (replicated to every node).
 pub fn spawn(store: Arc<crate::store::Store>, fleet: Arc<crate::fleet::Fleet>, fetcher: Arc<dyn Fetcher>, me: String) {
     tokio::spawn(async move {
+        // the last run here (not every run is stored)
+        let mut checked_here = 0u64;
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             if !fetches_here(&me, &fleet.online_peers(), store.is_read_only()) {
+                // another node fetches now; should this one take over again
+                // later, it goes by what that node stored
+                checked_here = 0;
                 continue;
             }
             let (cfg, set) = (store.vuln_config(), store.vuln_rule_set());
             let now = crate::edge::stats::now_secs();
-            if !due(&cfg, &set, now) {
+            if !due(&cfg, &set, now, checked_here) {
                 continue;
             }
             let new = refresh(&cfg, &set, fetcher.clone(), now, &me).await;
+            checked_here = now;
+            if !worth_storing(&cfg, &set, &new) {
+                tracing::debug!("vulnerability patches: checked, nothing changed");
+                continue;
+            }
             let (version, rules, errors) = (new.version, new.rules.len(), new.status.errors.len());
             match store.put_vuln_rule_set_async(new).await {
                 Ok(()) => tracing::info!("vulnerability patches: version {version}, {rules} rules, {errors} errors"),
@@ -797,17 +955,94 @@ pub(crate) mod tests {
     #[test]
     fn runs_are_due_at_the_interval_on_request_and_sooner_after_a_failure() {
         let c = cfg();
+        let every = u64::from(crate::vulnpatch::DEFAULT_INTERVAL_MINUTES) * 60;
         let mut set = VulnRuleSet::default();
-        assert!(due(&c, &set, 1000), "never fetched");
+        assert!(due(&c, &set, 1000, 0), "never fetched");
         set.status.last_attempt = 1000;
         set.status.last_success = 1000;
-        assert!(!due(&c, &set, 1000 + 3600));
-        assert!(due(&c, &set, 1000 + 6 * 3600));
-        assert!(due(&VulnConfig { refresh_requested: 1001, ..c.clone() }, &set, 1002), "asked for");
-        assert!(!due(&VulnConfig { refresh_requested: 999, ..c.clone() }, &set, 1002));
+        assert!(!due(&c, &set, 1000 + every - 1, 0));
+        assert!(due(&c, &set, 1000 + every, 0));
+        // a run here that was not stored counts too
+        assert!(!due(&c, &set, 1000 + every, 1000 + 60));
+        assert!(due(&c, &set, 1000 + 60 + every, 1000 + 60));
+        let hours = VulnConfig { interval_hours: 12, ..c.clone() };
+        assert!(!due(&hours, &set, 1000 + 6 * 3600, 0), "an interval somebody chose is kept");
+        assert!(due(&hours, &set, 1000 + 12 * 3600, 0));
+        assert!(due(&VulnConfig { refresh_requested: 1001, ..c.clone() }, &set, 1002, 0), "asked for");
+        assert!(!due(&VulnConfig { refresh_requested: 1001, ..c.clone() }, &set, 1002, 1002), "asked for and done here");
+        assert!(!due(&VulnConfig { refresh_requested: 999, ..c.clone() }, &set, 1002, 0));
         set.status.last_success = 0;
-        assert!(due(&c, &set, 1000 + 3600), "a failed run is tried again within the hour");
-        assert!(!due(&VulnConfig { enabled: false, ..c.clone() }, &VulnRuleSet::default(), 1000), "switched off: nothing is fetched");
+        assert!(due(&hours, &set, 1000 + 3600, 0), "a failed run is tried again within the hour");
+        assert!(!due(&VulnConfig { enabled: false, ..c.clone() }, &VulnRuleSet::default(), 1000, 0), "switched off: nothing is fetched");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_changed_nothing_is_not_replicated_every_time() {
+        let f = Arc::new(FakeFetcher::with_fixtures());
+        let c = cfg();
+        let first = refresh(&c, &VulnRuleSet::default(), f.clone(), 1_000_000, "a").await;
+        assert!(worth_storing(&c, &VulnRuleSet::default(), &first), "the first run");
+        let second = refresh(&c, &first, f.clone(), 1_000_900, "a").await;
+        // what the first run fetched shows in its status; the second fetched no template
+        assert!(worth_storing(&c, &first, &second));
+        let third = refresh(&c, &second, f.clone(), 1_001_800, "a").await;
+        assert!(!worth_storing(&c, &second, &third), "nothing but the times changed");
+        assert!(worth_storing(&VulnConfig { refresh_requested: 1_001_000, ..c.clone() }, &second, &third), "somebody asked for it: they see it");
+        let later = refresh(&c, &second, f.clone(), 1_000_900 + HEARTBEAT_SECS, "a").await;
+        assert!(worth_storing(&c, &second, &later), "stored now and then all the same");
+        // a failure shows at once
+        f.set(INDEX_URL, Err("HTTP 503".into()));
+        let failed = refresh(&c, &second, f.clone(), 1_002_700, "a").await;
+        assert!(worth_storing(&c, &second, &failed));
+        assert_eq!(failed.rules, second.rules);
+    }
+
+    #[test]
+    fn unchanged_feeds_are_asked_for_conditionally() {
+        let cache = ConditionalCache::default();
+        let url = "https://example.com/cves.json";
+        let ask = |inm: Option<&str>, ims: Option<&str>| Plan::Ask { if_none_match: inm.map(str::to_string), if_modified_since: ims.map(str::to_string) };
+        assert_eq!(cache.plan(url, 100), ask(None, None), "nothing kept yet");
+        assert_eq!(cache.not_modified(url), None, "a 304 for nothing kept is no body");
+        cache.downloaded(url, b"v1", Some("W/\"abc\"".into()), None, false, 100);
+        assert_eq!(cache.plan(url, 200), ask(Some("W/\"abc\""), None));
+        assert_eq!(cache.not_modified(url).as_deref().map(|b| b.as_slice()), Some(&b"v1"[..]));
+        // Last-Modified goes first when there is one
+        cache.downloaded(url, b"v2", Some("\"e\"".into()), Some("Fri, 18 Dec 2026 19:46:52 GMT".into()), true, 300);
+        assert_eq!(cache.plan(url, 400), ask(None, Some("Fri, 18 Dec 2026 19:46:52 GMT")));
+        // a server that sends the same body back to a conditional request is
+        // asked again only every few hours, its last body used in between
+        cache.downloaded(url, b"v2", Some("\"e\"".into()), Some("Fri, 18 Dec 2026 19:46:52 GMT".into()), true, 500);
+        assert_eq!(cache.plan(url, 600), Plan::Kept(Arc::new(b"v2".to_vec())));
+        assert_eq!(cache.plan(url, 500 + NO_CONDITIONAL_SECS), ask(None, Some("Fri, 18 Dec 2026 19:46:52 GMT")));
+        // so is one that gives nothing to ask with
+        let bare = "https://example.com/kev.json";
+        cache.downloaded(bare, b"k", None, None, false, 100);
+        assert_eq!(cache.plan(bare, 200), Plan::Kept(Arc::new(b"k".to_vec())));
+        assert_eq!(cache.plan(bare, 100 + NO_CONDITIONAL_SECS), ask(None, None));
+        // a body that changed under a conditional request is the normal case
+        let other = "https://example.com/t.yaml";
+        cache.downloaded(other, b"a", Some("\"1\"".into()), None, false, 100);
+        cache.downloaded(other, b"b", Some("\"2\"".into()), None, true, 200);
+        assert_eq!(cache.plan(other, 300), ask(Some("\"2\""), None));
+        // too big for the cache: not kept, asked for whole next time
+        let huge = "https://example.com/huge.json";
+        cache.downloaded(huge, &vec![0u8; CACHE_MAX_BYTES + 1], Some("\"h\"".into()), None, false, 100);
+        assert_eq!(cache.plan(huge, 200), ask(None, None));
+    }
+
+    #[test]
+    fn gzipped_bodies_are_decoded_within_the_cap() {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&vec![b'a'; 10_000]).unwrap();
+        let packed = gz.finish().unwrap();
+        assert_eq!(decode_body(Some("gzip"), packed.clone(), 10_000).unwrap().len(), 10_000);
+        assert!(decode_body(Some("gzip"), packed.clone(), 9_999).is_err(), "a gzip bomb stops at the cap");
+        assert_eq!(decode_body(None, b"plain".to_vec(), 10).unwrap(), b"plain");
+        assert_eq!(decode_body(Some("identity"), b"plain".to_vec(), 10).unwrap(), b"plain");
+        assert!(decode_body(Some("br"), b"x".to_vec(), 10).is_err());
+        assert!(decode_body(Some("gzip"), b"not gzip".to_vec(), 10).is_err());
     }
 
     #[test]

@@ -14479,13 +14479,13 @@ pub(crate) mod tests {
             let (sc, _) = call(&mut app, "PATCH", base, bad_body.to_string().into_bytes()).await;
             assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad_body}");
         }
-        assert_eq!(st.store.vuln_config().interval_hours, 12);
+        assert_eq!(st.store.vuln_config().interval_minutes(), 720);
 
         // a fetch on request: marked for the fetching node; refused while switched off
         let (sc, b) = call(&mut app, "POST", &format!("{base}/refresh"), vec![]).await;
         assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         assert!(st.store.vuln_config().refresh_requested > 0);
-        assert!(crate::vulnpatch::feed::due(&st.store.vuln_config(), &crate::vulnpatch::VulnRuleSet { status: crate::vulnpatch::FeedStatus { last_attempt: 1, last_success: 1, ..Default::default() }, ..Default::default() }, 2));
+        assert!(crate::vulnpatch::feed::due(&st.store.vuln_config(), &crate::vulnpatch::VulnRuleSet { status: crate::vulnpatch::FeedStatus { last_attempt: 1, last_success: 1, ..Default::default() }, ..Default::default() }, 2, 0));
         let (_, b) = call(&mut app, "GET", &format!("{base}/status"), vec![]).await;
         assert_eq!(json_of(&b)["result"]["rules"], 2);
         call(&mut app, "PATCH", base, br#"{"enabled": false}"#.to_vec()).await;
