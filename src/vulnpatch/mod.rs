@@ -2,7 +2,9 @@
 //! signatures that keep themselves up to date from public disclosures.
 //!
 //! One node at a time (the deterministic leader among the online peers, as
-//! for Workers cron triggers) fetches, every `interval_hours`:
+//! for Workers cron triggers) checks, every `interval_minutes` (15 by
+//! default; a feed that did not change costs a conditional request of a few
+//! hundred bytes, see [`feed::HttpFetcher`]):
 //!
 //! - the CISA Known Exploited Vulnerabilities catalogue ([`feed::parse_kev`]):
 //!   which CVEs are exploited in the wild, and since when CISA lists them;
@@ -53,6 +55,18 @@ pub const DEFAULT_TEMPLATES_URL: &str = "https://raw.githubusercontent.com/proje
 pub const MAX_RULES_LIMIT: u32 = 10_000;
 /// At most this many per-rule overrides are kept.
 pub const MAX_OVERRIDES: usize = 20_000;
+/// Minutes between two checks of the feeds unless set otherwise. A check
+/// whose feeds did not change sends conditional requests only (a few
+/// hundred bytes each) and writes nothing to the replicated store.
+pub const DEFAULT_INTERVAL_MINUTES: u32 = 15;
+/// The shortest and longest interval that can be set (the feeds on GitHub
+/// are cached for five minutes anyway).
+pub const MIN_INTERVAL_MINUTES: u32 = 5;
+pub const MAX_INTERVAL_MINUTES: u32 = 168 * 60;
+/// The interval the settings used to have by default, in hours: a stored
+/// `interval_hours` of this value was never chosen by anybody (it was
+/// written with every change of the settings), so it means the default.
+const OLD_DEFAULT_HOURS: u32 = 6;
 
 fn yes() -> bool {
     true
@@ -93,7 +107,15 @@ pub struct VulnConfig {
     pub index_url: String,
     /// The base URL the templates' paths are appended to.
     pub templates_url: String,
-    /// Hours between two fetches.
+    /// Minutes between two checks of the feeds; 0: the default
+    /// ([`DEFAULT_INTERVAL_MINUTES`]), which follows later releases. See
+    /// [`VulnConfig::interval_minutes`].
+    #[serde(skip_serializing_if = "is_zero")]
+    pub interval_minutes: u32,
+    /// What older releases kept (hours between two fetches); read, never
+    /// written again once the interval is changed. 0 or the old default
+    /// (6): the default.
+    #[serde(skip_serializing_if = "is_zero")]
     pub interval_hours: u32,
     /// Hours a rule new to the set only logs (0: its default action at once).
     pub probation_hours: u32,
@@ -122,7 +144,8 @@ impl Default for VulnConfig {
             kev_urls: DEFAULT_KEV_URLS.iter().map(|u| u.to_string()).collect(),
             index_url: DEFAULT_INDEX_URL.into(),
             templates_url: DEFAULT_TEMPLATES_URL.into(),
-            interval_hours: 6,
+            interval_minutes: 0,
+            interval_hours: 0,
             probation_hours: 24,
             include_non_kev: false,
             max_rules: 2000,
@@ -190,7 +213,15 @@ impl VulnConfig {
                 }
                 "index_url" => self.index_url = str_of(v)?,
                 "templates_url" => self.templates_url = str_of(v)?,
-                "interval_hours" => self.interval_hours = u32_of(v)?,
+                "interval_minutes" => self.set_interval(u32_of(v)?),
+                // what older clients send: whole hours
+                "interval_hours" => {
+                    let h = u32_of(v)?;
+                    if !(1..=168).contains(&h) {
+                        return invalid("interval_hours is 1 to 168");
+                    }
+                    self.set_interval(h * 60);
+                }
                 "probation_hours" => self.probation_hours = u32_of(v)?,
                 "include_non_kev" => self.include_non_kev = bool_of(v)?,
                 "max_rules" => self.max_rules = u32_of(v)?,
@@ -217,7 +248,10 @@ impl VulnConfig {
         if !self.templates_url.ends_with('/') {
             return invalid("templates_url must end with '/' (the templates' paths are appended to it)");
         }
-        if !(1..=168).contains(&self.interval_hours) {
+        if self.interval_minutes != 0 && !(MIN_INTERVAL_MINUTES..=MAX_INTERVAL_MINUTES).contains(&self.interval_minutes) {
+            return invalid(format!("interval_minutes is {MIN_INTERVAL_MINUTES} to {MAX_INTERVAL_MINUTES} (0: the default, {DEFAULT_INTERVAL_MINUTES})"));
+        }
+        if self.interval_hours > 168 {
             return invalid("interval_hours is 1 to 168");
         }
         if self.probation_hours > 720 {
@@ -271,8 +305,37 @@ impl VulnConfig {
         Ok(o)
     }
 
+    /// Minutes between two checks of the feeds: the one set, or the default.
+    pub fn interval_minutes(&self) -> u32 {
+        if self.interval_minutes > 0 {
+            self.interval_minutes
+        } else if self.interval_hours > 0 && self.interval_hours != OLD_DEFAULT_HOURS {
+            self.interval_hours.saturating_mul(60)
+        } else {
+            DEFAULT_INTERVAL_MINUTES
+        }
+    }
+
+    /// Whether the interval is the default (nobody chose one).
+    pub fn interval_is_default(&self) -> bool {
+        self.interval_minutes == 0 && (self.interval_hours == 0 || self.interval_hours == OLD_DEFAULT_HOURS)
+    }
+
+    /// Set the interval (0: back to the default). A form that sends every
+    /// field back as it was does not turn the default into a choice: the
+    /// value the default has now stays the default.
+    fn set_interval(&mut self, minutes: u32) {
+        if minutes == 0 || (self.interval_is_default() && minutes == self.interval_minutes()) {
+            self.interval_minutes = 0;
+        } else {
+            self.interval_minutes = minutes;
+        }
+        self.interval_hours = 0;
+    }
+
     /// What the API shows.
     pub fn public(&self) -> Value {
+        let minutes = self.interval_minutes();
         json!({
             "enabled": self.enabled,
             "kev_action": self.kev_action,
@@ -280,7 +343,10 @@ impl VulnConfig {
             "kev_urls": self.kev_urls,
             "index_url": self.index_url,
             "templates_url": self.templates_url,
-            "interval_hours": self.interval_hours,
+            "interval_minutes": minutes,
+            "interval_default": self.interval_is_default(),
+            // for older clients; a fraction when the interval is not whole hours
+            "interval_hours": if minutes % 60 == 0 { json!(minutes / 60) } else { json!(f64::from(minutes) / 60.0) },
             "probation_hours": self.probation_hours,
             "include_non_kev": self.include_non_kev,
             "max_rules": self.max_rules,
@@ -599,11 +665,14 @@ mod tests {
         let mut cfg = VulnConfig::default();
         assert!(cfg.validate().is_ok());
         cfg.patch(&json!({ "enabled": false, "kev_action": "log", "probation_hours": 0, "interval_hours": 12 })).unwrap();
-        assert_eq!((cfg.enabled, cfg.kev_action.as_str(), cfg.probation_hours, cfg.interval_hours), (false, "log", 0, 12));
+        assert_eq!((cfg.enabled, cfg.kev_action.as_str(), cfg.probation_hours, cfg.interval_minutes()), (false, "log", 0, 720));
+        assert_eq!(cfg.public()["interval_hours"], json!(12));
         for bad in [
             json!({ "kev_action": "drop" }),
             json!({ "interval_hours": 0 }),
             json!({ "interval_hours": 1000 }),
+            json!({ "interval_minutes": 4 }),
+            json!({ "interval_minutes": 168 * 60 + 1 }),
             json!({ "probation_hours": 10_000 }),
             json!({ "max_rules": 0 }),
             json!({ "max_rules": 1_000_000 }),
@@ -619,6 +688,40 @@ mod tests {
             let mut c = VulnConfig::default();
             assert!(c.patch(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_interval_is_the_default_until_somebody_chooses_one() {
+        let fresh = VulnConfig::default();
+        assert_eq!((fresh.interval_minutes(), fresh.interval_is_default()), (DEFAULT_INTERVAL_MINUTES, true));
+        assert!(serde_json::to_value(&fresh).unwrap().get("interval_minutes").is_none(), "the default is not written down");
+
+        // settings stored by an older release always held interval_hours 6,
+        // the old default: that is the default, and follows the new one
+        let old: VulnConfig = serde_json::from_value(json!({ "id": "account", "enabled": true, "interval_hours": 6, "other_action": "block" })).unwrap();
+        assert_eq!((old.interval_minutes(), old.interval_is_default(), old.other_action.as_str()), (DEFAULT_INTERVAL_MINUTES, true, "block"));
+        // any other value was chosen, and stays
+        let chosen: VulnConfig = serde_json::from_value(json!({ "id": "account", "interval_hours": 12 })).unwrap();
+        assert_eq!((chosen.interval_minutes(), chosen.interval_is_default()), (720, false));
+        assert_eq!(chosen.public()["interval_hours"], json!(12));
+
+        // a form that sends every field back as it was keeps the default
+        let mut c = old.clone();
+        c.patch(&json!({ "interval_minutes": DEFAULT_INTERVAL_MINUTES, "probation_hours": 12 })).unwrap();
+        assert!(c.interval_is_default());
+        // a real choice sticks; 0 goes back to the default
+        c.patch(&json!({ "interval_minutes": 30 })).unwrap();
+        assert_eq!((c.interval_minutes(), c.interval_is_default(), c.interval_hours), (30, false, 0));
+        assert_eq!(c.public()["interval_hours"], json!(0.5));
+        c.patch(&json!({ "interval_minutes": 30 })).unwrap();
+        assert_eq!(c.interval_minutes(), 30, "sent back as it is: still chosen");
+        c.patch(&json!({ "interval_minutes": 0 })).unwrap();
+        assert!(c.interval_is_default());
+        // older clients send hours
+        c.patch(&json!({ "interval_hours": 2 })).unwrap();
+        assert_eq!((c.interval_minutes(), c.interval_is_default()), (120, false));
+        let back: VulnConfig = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+        assert_eq!(back.interval_minutes(), 120);
     }
 
     #[test]

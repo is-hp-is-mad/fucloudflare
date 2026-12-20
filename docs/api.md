@@ -2050,8 +2050,8 @@ never banned.
 ### Vulnerability patches
 
 WAF signatures that keep themselves up to date from public disclosures. One node at a time (the
-leader among the online peers, as for ACME and Workers cron triggers) fetches, every
-`interval_hours` (6 by default):
+leader among the online peers, as for ACME and Workers cron triggers) checks, every
+`interval_minutes` (15 by default):
 
 - CISA's [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)
   catalogue (JSON; a work of the US government, public domain): which CVEs are exploited in the wild,
@@ -2085,7 +2085,7 @@ and the CVE as its `rule_id`; a rule that blocks answers 403, as the firewall do
 ```
 GET    /vuln_patches                         the settings, the feeds' status and the node that fetches
 PATCH  /vuln_patches                         {"enabled", "kev_action", "other_action", "kev_urls", "index_url",
-                                              "templates_url", "interval_hours", "probation_hours",
+                                              "templates_url", "interval_minutes", "probation_hours",
                                               "include_non_kev", "max_rules"}
 GET    /vuln_patches/status                  last attempt and success, node, counts, skipped templates, errors
 POST   /vuln_patches/refresh                 fetch now (the fetching node picks it up within a minute)
@@ -2097,7 +2097,10 @@ PATCH  /vuln_patches/rules/{rule_id}         {"enabled": false} | {"action": "bl
 - Settings: `enabled` (default `true`: fetch and apply), `kev_action` and `other_action` (`block` or
   `log`), `kev_urls` (1 to 4 URLs tried in order; CISA's own and its copy on GitHub by default),
   `index_url` and `templates_url` (nuclei-templates on GitHub by default; the template's
-  `file_path` is appended to `templates_url`, which ends with `/`), `interval_hours` (1 to 168),
+  `file_path` is appended to `templates_url`, which ends with `/`), `interval_minutes` (5 to 10080;
+  0 or never set: the default, 15, which later releases may change; `interval_default` says whether
+  it is the default. A value sent back unchanged keeps the default. `interval_hours`, 1 to 168, is
+  still taken, and shown, a fraction when the interval is not whole hours),
   `probation_hours` (0 to 720), `include_non_kev` (default `false`: only CVEs in the KEV catalogue;
   `true` adds every CVE template, with `other_action`), `max_rules` (1 to 10000, default 2000; KEV
   CVEs first, the newest listed first, then by severity). Feed URLs are `https://` without a user name
@@ -2116,6 +2119,15 @@ PATCH  /vuln_patches/rules/{rule_id}         {"enabled": false} | {"action": "bl
   the edge's patterns are built from literal pieces, escaped, with the linear-time `regex` crate and
   size limits. Rules, signatures (16 per rule), fragments (3 per signature, 64 bytes each) and paths
   (512 bytes) are capped, and so is the number of templates read per run (1500).
+- Traffic: the node that fetches asks for gzip and keeps each file it read with its `ETag` or
+  `Last-Modified`; the next check of that file is a conditional request, answered `304 Not
+  Modified` (a few hundred bytes) while it has not changed. A changed file costs its compressed size
+  (the KEV catalogue about 0.2 MB, the index about 0.55 MB). A server that ignores conditional
+  requests (or gives neither header) is asked again only every 6 hours. A check that changed nothing
+  is not written to the replicated store (no traffic between nodes), except every 6 hours, when the
+  status is refreshed; a fetch asked for with `POST /vuln_patches/refresh` is always written. What
+  was kept is lost when the fetching node restarts or another node takes over: its first check
+  downloads the files again.
 - A fetch that fails keeps the last good rules; so does an index that shrank to less than half of the
   last one. A template is read again a week after it was last read; a skipped one is not looked at
   again for as long.
