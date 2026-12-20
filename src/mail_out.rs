@@ -493,7 +493,31 @@ impl Outbound {
                     Err(_) => Err(Failure::temporary("the next server timed out")),
                 }
             };
-            match submit_opportunistic(stream, left, again, &helo, &host, self.unverified.clone(), from, to, data).await {
+            let first = submit_opportunistic(stream, left, again, &helo, &host, self.unverified.clone(), from, to, data).await;
+            // refused over IPv4 for what the sender is (its address's reputation, a policy)
+            // or for now, before the server took the message: the same exchanger once more
+            // over IPv6, a source address of its own
+            let first = match first {
+                Err((e, false)) if retry_over_ipv6(&e, over_ipv6) => {
+                    match self.over_ipv6(&host, started, &helo, from, to, data).await {
+                        None => Err((e, false)),
+                        Some(Ok(())) => {
+                            tracing::info!("{host}: refused over IPv4 ({}), taken over IPv6", e.message);
+                            return Ok(());
+                        }
+                        Some(Err((again, on_its_way))) => {
+                            let both = Failure { permanent: again.permanent, message: format!("over IPv4: {}; over IPv6: {}", e.message, again.message) };
+                            // refused for policy both ways: another exchanger of the same provider judges the same
+                            if on_its_way || (both.permanent && refused_for_policy(&again)) {
+                                return Err(both);
+                            }
+                            Err((both, false))
+                        }
+                    }
+                }
+                other => other,
+            };
+            match first {
                 Ok(()) => return Ok(()),
                 // the message was on its way: this server may have it, so not another one as well
                 Err((e, true)) => return Err(e),
@@ -507,6 +531,35 @@ impl Outbound {
             }
         }
         Err(last)
+    }
+
+    /// The message to exchanger `host` over IPv6 (within what is left of
+    /// [`DELIVER_BUDGET`]), after it did not go over IPv4. None: the
+    /// exchanger has no public IPv6 address, or it cannot be reached that
+    /// way, or no time is left: nothing was tried.
+    async fn over_ipv6(&self, host: &str, started: Instant, helo: &str, from: &str, to: &[String], data: &[u8]) -> Option<Result<(), (Failure, bool)>> {
+        let left = DELIVER_BUDGET.saturating_sub(started.elapsed()).min(crate::mail::IDLE);
+        if left < Duration::from_secs(5) {
+            return None;
+        }
+        let stream = match tokio::time::timeout(left, connect_public_over(host, 25, Family::V6)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
+                tracing::info!("{host}: not tried over IPv6: {}", e.message);
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let left = DELIVER_BUDGET.saturating_sub(started.elapsed()).min(crate::mail::IDLE).max(Duration::from_secs(5));
+        let again = || async {
+            let left = DELIVER_BUDGET.saturating_sub(started.elapsed()).min(crate::mail::IDLE).max(Duration::from_secs(5));
+            match tokio::time::timeout(left, connect_public_over(host, 25, Family::V6)).await {
+                Ok(Ok(stream)) => Ok((stream, left)),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(Failure::temporary("the next server timed out")),
+            }
+        };
+        Some(submit_opportunistic(stream, left, again, helo, host, self.unverified.clone(), from, to, data).await)
     }
 
 }
@@ -1296,14 +1349,36 @@ fn sending_order(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     v4.chain(v6).copied().collect()
 }
 
+/// Whether a message an exchanger did not take over IPv4 goes to it once
+/// more over IPv6: when it was refused for now, or for what the sender is
+/// (a policy, the reputation of its address), not for the mailbox; the
+/// caller knows the server does not have it.
+fn retry_over_ipv6(e: &Failure, over_ipv6: bool) -> bool {
+    !over_ipv6 && (!e.permanent || refused_for_policy(e))
+}
+
+/// Which addresses of a host to connect to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    /// IPv4 first, then IPv6 ([`sending_order`]).
+    Any,
+    /// IPv6 alone.
+    V6,
+}
+
 async fn connect_public(host: &str, port: u16) -> Result<TcpStream, Failure> {
+    connect_public_over(host, port, Family::Any).await
+}
+
+async fn connect_public_over(host: &str, port: u16, family: Family) -> Result<TcpStream, Failure> {
     let lookup = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host, port)))
         .await
         .map_err(|_| Failure::temporary(format!("cannot resolve {host}: timed out")))?
         .map_err(|e| Failure::temporary(format!("cannot resolve {host}: {e}")))?;
-    let addrs = sending_order(lookup.filter(|a| crate::mail::is_public_ip(a.ip())).collect());
+    let addrs = sending_order(lookup.filter(|a| crate::mail::is_public_ip(a.ip()) && (family == Family::Any || a.is_ipv6())).collect());
     if addrs.is_empty() {
-        return Err(Failure::permanent(format!("mail exchanger {host} has no public address")));
+        let what = if family == Family::V6 { "public IPv6 address" } else { "public address" };
+        return Err(Failure::permanent(format!("mail exchanger {host} has no {what}")));
     }
     let mut last = Failure::temporary(format!("cannot connect to {host}:{port}"));
     for addr in addrs {
@@ -1695,6 +1770,15 @@ mod tests {
         }
         assert!(!again.allow_at("a new key", 1, 10, now), "full: a new key is refused");
         assert!(again.allow_at("a new key", 1, 10, now + 3600), "the old hours went");        let _ = std::fs::remove_file(again.counts_file.as_ref().unwrap());
+    }
+
+    #[test]
+    fn a_refusal_over_ipv4_for_the_sender_or_for_now_is_tried_again_over_ipv6() {
+        let gmail = Failure::permanent("the next server said: 550 5.7.28 [192.0.2.1] There is an unusual rate of unsolicited email originating from your IP address.");
+        assert!(retry_over_ipv6(&gmail, false));
+        assert!(!retry_over_ipv6(&gmail, true), "it came over IPv6 already");
+        assert!(retry_over_ipv6(&Failure::temporary("the next server said: 421 4.7.28 rate limited"), false));
+        assert!(!retry_over_ipv6(&Failure::permanent("the next server said: 550 5.1.1 no such user"), false), "the mailbox is the same over IPv6");
     }
 
     #[test]
