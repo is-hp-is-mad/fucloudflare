@@ -5066,6 +5066,10 @@ function vulnSkipReason(r) {
   for (const [re, f] of VSKIP) { const m = r.match(re); if (m) return f(m); }
   return r;
 }
+function vulnEvery(cfg) {
+  const m = cfg.interval_minutes ?? (cfg.interval_hours || 0) * 60, who = cfg.fetching_node || "—";
+  return m % 60 === 0 ? `每 ${m / 60} 小时由 ${who} 检查一次，没变化不重新下载` : `每 ${m} 分钟由 ${who} 检查一次，没变化不重新下载`;
+}
 async function viewVulnPatches() {
   const [cfg, rules] = await Promise.all([api("GET", "/vuln_patches"), api("GET", "/vuln_patches/rules?per_page=5000")]);
   C.vulnCfg = cfg;
@@ -5074,8 +5078,8 @@ async function viewVulnPatches() {
   const shown = rules.filter(vulnShown);
   const errs = (st.errors || []).length ? `<div class="note warn">上次获取有问题，已有的规则照常生效：<ul>${st.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>` : "";
   const status = card("规则源", admin ? btn("vulnRefresh", "立即获取", {}, "sm") + btn("vulnSettings", "设置", {}, "pri sm") : "",
-    `<div class="tiles">${tile("规则", num(st.rules), `都由模板转换，其中 ${num(st.kev_rules)} 条是 KEV 在野利用`, "", "shield")}${tile("上次成功获取", st.last_success ? when(st.last_success) : "还没有", st.node ? "由节点 " + st.node : "", "", "data")}${
-      tile("模板", `${num(st.template_rules ?? st.rules)} / ${num(st.templates_wanted)}`, `已转成规则；${num(st.templates_skipped)} 个无法可靠转换，已跳过`, "", "code")}${tile("状态", cfg.enabled ? "开启" : "已关闭", cfg.enabled ? `每 ${cfg.interval_hours} 小时由 ${cfg.fetching_node || "—"} 获取` : "不获取也不检查", "", "bolt")}</div>` + errs +
+    `<div class="tiles">${tile("规则", num(st.rules), `都由模板转换，其中 ${num(st.kev_rules)} 条是 KEV 在野利用`, "", "shield")}${tile("上次成功获取", st.last_success ? when(st.last_success) : "还没有", (st.node ? "由节点 " + st.node : "") + (cfg.enabled ? "；没变化时每 6 小时记一次" : ""), "", "data")}${
+      tile("模板", `${num(st.template_rules ?? st.rules)} / ${num(st.templates_wanted)}`, `已转成规则；${num(st.templates_skipped)} 个无法可靠转换，已跳过`, "", "code")}${tile("状态", cfg.enabled ? "开启" : "已关闭", cfg.enabled ? vulnEvery(cfg) : "不获取也不检查", "", "bolt")}</div>` + errs +
     setRow("默认动作", `KEV 列出的 CVE：<b>${esc(VACT[cfg.kev_action] || cfg.kev_action)}</b>；其他：<b>${esc(VACT[cfg.other_action] || cfg.other_action)}</b>${cfg.include_non_kev ? "" : "（不收录 KEV 之外的 CVE）"}。新规则先在观察期内只记录 ${esc(cfg.probation_hours)} 小时，再按默认动作执行。`, "") +
     ((st.skipped_templates || []).length ? setRow("跳过的模板", `这些模板只是查版本号、只访问登录页首页这类人人都有的页面，或者请求里没有利用特征，转成规则容易误拦正常访问，所以不收录。每 7 天会重新读一次。`, lk("vulnSkipped", `查看 ${num(st.skipped_templates.length)} 个和原因`)) : "") +
     setRow("数据来源", `CISA KEV（公有领域）与 ProjectDiscovery nuclei-templates（MIT 许可）。${cfg.refresh_requested ? `已请求立即获取（${when(cfg.refresh_requested)}）。` : ""}`, ""));
@@ -5103,7 +5107,7 @@ Object.assign(A, {
     { k: "other_action", label: "其他 CVE 的默认动作", type: "select", options: [["block", "拦截"], ["log", "仅记录"]] },
     { k: "include_non_kev", label: "也收录 KEV 之外的 CVE 模板", type: "check" },
     { k: "probation_hours", label: "观察期（小时，0 = 立即按默认动作）", type: "number", min: 0, hint: "新规则在观察期内只记录不拦截，误报先出现在安全事件里" },
-    { k: "interval_hours", label: "获取间隔（小时）", type: "number", min: 1 },
+    { k: "interval_minutes", label: "检查间隔（分钟，0 = 默认 15）", type: "number", min: 0, hint: "源没变化时只发一个条件请求（几百字节），有变化才下载压缩后的新文件" },
     { k: "max_rules", label: "规则数上限", type: "number", min: 1 },
     { k: "kev_urls", label: "KEV 目录地址（https，多个用逗号分隔，依次尝试）", type: "list" },
     { k: "index_url", label: "nuclei 模板索引地址（https）" },
@@ -8335,7 +8339,9 @@ const I18N_EN = {
   "模板": "Templates",
   "{} 个无法可靠转换，已跳过": "{} could not be converted reliably and were skipped",
   "已关闭": "Off",
-  "每 {} 小时由 {} 获取": "Fetched every {} hours by {}",
+  "每 {} 小时由 {} 检查一次，没变化不重新下载": "Checked every {} hours by {}; nothing is downloaded again unless it changed",
+  "每 {} 分钟由 {} 检查一次，没变化不重新下载": "Checked every {} minutes by {}; nothing is downloaded again unless it changed",
+  "；没变化时每 6 小时记一次": "; recorded every 6 hours while nothing changes",
   "不获取也不检查": "Neither fetched nor checked",
   "默认动作": "Default action",
   "（不收录 KEV 之外的 CVE）": " (CVEs outside KEV not included)",
@@ -8365,7 +8371,8 @@ const I18N_EN = {
   "也收录 KEV 之外的 CVE 模板": "Also include CVE templates outside KEV",
   "观察期（小时，0 = 立即按默认动作）": "Observation period (hours, 0 = apply the default action at once)",
   "新规则在观察期内只记录不拦截，误报先出现在安全事件里": "During the observation period new rules only log and do not block, so false positives show up in security events first",
-  "获取间隔（小时）": "Fetch interval (hours)",
+  "检查间隔（分钟，0 = 默认 15）": "Check interval (minutes, 0 = the default, 15)",
+  "源没变化时只发一个条件请求（几百字节），有变化才下载压缩后的新文件": "While a source has not changed only a conditional request (a few hundred bytes) is sent; a changed file is downloaded compressed",
   "规则数上限": "Maximum number of rules",
   "KEV 目录地址（https，多个用逗号分隔，依次尝试）": "KEV catalog URL (https; several separated by commas, tried in order)",
   "nuclei 模板索引地址（https）": "nuclei template index URL (https)",

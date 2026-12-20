@@ -1215,7 +1215,7 @@ OAuth 跳回 localhost、带撇号的表单、CMS 文章、webhook、上传、XM
 ## 漏洞虚拟补丁
 
 按公开漏洞自动更新的防火墙规则（面板：账户主页 → 漏洞虚拟补丁；域名 → 安全 → 托管 WAF 规则集里可以单独关闭）。
-机群里同一时间只有一个节点（在线对等节点里的领头者，和 ACME、Workers Cron 是同一个）每 `interval_hours` 小时（默认 6）获取：
+机群里同一时间只有一个节点（在线对等节点里的领头者，和 ACME、Workers Cron 是同一个）每 `interval_minutes` 分钟（默认 15）检查一次：
 
 - CISA 的 [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) 目录（JSON；美国政府作品，公有领域）：哪些 CVE 正在被在野利用，从什么时候开始；
 - ProjectDiscovery 的 [nuclei-templates](https://github.com/projectdiscovery/nuclei-templates)（MIT 许可）里的 CVE 模板：先读索引 `cves.json`，再读要用的每个 CVE 的模板。
@@ -1239,7 +1239,7 @@ OAuth 跳回 localhost、带撇号的表单、CMS 文章、webhook、上传、XM
 ```
 GET    /vuln_patches                         设置、规则源状态、负责获取的节点
 PATCH  /vuln_patches                         {"enabled", "kev_action", "other_action", "kev_urls", "index_url", "templates_url",
-                                              "interval_hours", "probation_hours", "include_non_kev", "max_rules"}
+                                              "interval_minutes", "probation_hours", "include_non_kev", "max_rules"}
 GET    /vuln_patches/status                  上次尝试和成功的时间、节点、各种计数、跳过的模板、错误
 POST   /vuln_patches/refresh                 立即获取（负责获取的节点一分钟内开始）
 GET    /vuln_patches/rules?search=&cve=&kev=&action=&hits=&on_probation=&page=&per_page=
@@ -1249,7 +1249,8 @@ PATCH  /vuln_patches/rules/{rule_id}         {"enabled": false} 或 {"action": "
 
 - 设置：`enabled`（默认开：获取并检查），`kev_urls`（1–4 个，依次尝试；默认 CISA 自己的和它在 GitHub 上的副本），
   `index_url`、`templates_url`（默认 GitHub 上的 nuclei-templates；模板的 `file_path` 接在 `templates_url` 后面），
-  `interval_hours`（1–168），`probation_hours`（0–720），`include_non_kev`（默认关：只收 KEV 目录里的 CVE；开了收录全部 CVE 模板，用 `other_action`），
+  `interval_minutes`（5–10080；0 或没设过就是默认的 15，以后的版本可能调整，`interval_default` 表示是不是默认；原样送回不算改过。
+  旧的 `interval_hours`（1–168）还认，显示时不是整小时就是小数），`probation_hours`（0–720），`include_non_kev`（默认关：只收 KEV 目录里的 CVE；开了收录全部 CVE 模板，用 `other_action`），
   `max_rules`（1–10000，默认 2000；先 KEV 的、列入越晚越靠前，再按严重程度）。规则源地址只能是不带用户名密码的 `https://`。
 - 读要 Account WAF Read 权限（面板的所有角色都能看）；改设置、单条规则和立即获取要管理员（Account WAF Write）。
   命中次数来自应答的节点保存的安全事件，只算调用者看得到的域名。
@@ -1257,6 +1258,10 @@ PATCH  /vuln_patches/rules/{rule_id}         {"enabled": false} 或 {"action": "
   只连公网地址（解析后再检查），不跟随跳转。模板用有上限的 YAML 读取器解析，里面的东西一律不执行，模板自己的正则从不编译：
   边缘用的模式由转义后的字面片段拼成，用线性时间的 `regex` 库并限制大小。规则数、每条规则的特征数（16）、每个特征的片段数（3 个，每个 64 字节）、
   路径长度（512 字节）和每轮读取的模板数（1500）都有上限。
+- 流量：负责获取的节点请求 gzip，并记住每个文件的 `ETag` / `Last-Modified`，下次检查发条件请求，没变化回 `304`（几百字节）；
+  有变化才下载压缩后的文件（KEV 目录约 0.2 MB，索引约 0.55 MB）。不认条件请求（或两个头都不给）的服务器 6 小时才再问一次。
+  没变化的检查不写进同步的存储（节点之间没流量），只是每 6 小时刷新一次状态；`POST /vuln_patches/refresh` 要求的那次总会写。
+  负责获取的节点重启或换了节点，记住的东西没了，第一次检查会重新下载。
 - 获取失败时保留上一次的规则；索引比上次少了一半以上也当作失败。模板读过之后一周再重读；跳过的模板一周内不再看。
 - 检查很便宜：特征按路径的第一段归档，先比方法，再比路径，最后才比片段；有 1000 条规则时每个请求的开销由测试 `a_thousand_rules_cost_little_per_request` 量出来。
 - 有 KEV 规则命中时可以发告警 `vuln_patch_kev`（见"告警"）。
