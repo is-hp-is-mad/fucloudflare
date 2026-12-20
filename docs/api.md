@@ -4848,7 +4848,9 @@ more:
 - `fleet=1`: every enabled node's. `node=NAME`: that node's alone.
 - The answering node reads its own and asks the others at once (`GET /replication/view`, the
   request log `GET /replication/reqlog`), each at its own address under the panel's name, with the
-  fleet's token (an accelerate node: the credential of its name). A node has 5 seconds to answer
+  fleet's token (an accelerate node: the credential of its name; it answers such a request itself
+  though the panel's name is not on its allowlist, and though it was started without that name:
+  the request carries the fleet's seal and comes from a node's address). A node has 5 seconds to answer
   (a query of Analytics Engine: 10), and its answer may weigh 256 KiB (the rows of a query:
   1 MiB; a page of the request log: 4 MiB); more is not read.
 - `nodes` names every node asked: `{"name", "ok": true}` or `{"name", "ok": false, "error"}` with

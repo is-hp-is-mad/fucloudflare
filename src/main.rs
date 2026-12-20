@@ -1424,12 +1424,15 @@ async fn main() -> anyhow::Result<()> {
         internal_listeners.push(addr);
     }
     let _ = edge.internal_listeners.set(internal_listeners);
+    // what another node of the fleet proves itself with, and what answers it when it asks this
+    // very node by its address: on every node, with or without a panel host (edge, asked_directly)
+    let _ = edge.own_api.set(args.api_listen);
+    let _ = edge.panel_seal.set(secrets.panel_seal());
+    if let Some(other) = secrets.other_panel_seal() {
+        let _ = edge.panel_seal_also.set(other);
+    }
     if let Some(host) = &panel_host {
         let _ = edge.panel.set((host.clone(), args.api_listen));
-        let _ = edge.panel_seal.set(secrets.panel_seal());
-        if let Some(other) = secrets.other_panel_seal() {
-            let _ = edge.panel_seal_also.set(other);
-        }
         if let Some(origin) = panel_origin.clone() {
             tracing::info!("the panel {host} is served by {}:{}: its requests go there", origin.host, origin.port);
             let _ = edge.panel_origin.set(origin);
