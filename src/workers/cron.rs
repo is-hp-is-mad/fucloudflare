@@ -178,10 +178,9 @@ pub fn spawn_scheduler(
             let minute_epoch = now.timestamp() / 60;
             let scheduled_ms = (minute_epoch * 60) * 1000;
 
-            // Peer dedup: only the deterministic leader among online peers fires.
-            let online = fleet.online_peers();
-            let preferred = crate::sync::acme_lease::preferred_leader(&self_node, &online);
-            if preferred != self_node {
+            // Peer dedup: only the fleet's leader fires (the next one by itself
+            // once it is gone: crate::fleet::Fleet::leads).
+            if !fleet.leads(&self_node, &store) {
                 continue;
             }
 

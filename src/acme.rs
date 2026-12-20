@@ -569,8 +569,9 @@ impl Acme {
         }
         let now_ms = crate::sync::clock::unix_ms();
         let me = self.self_node();
-        let online = self.fleet.online_peers();
-        let preferred = crate::sync::acme_lease::preferred_leader(&me, &online);
+        // the fleet's leader orders; any other node only takes over a lease
+        // whose holder stopped renewing it (crate::sync::acme_lease)
+        let preferred = if self.fleet.leads(&me, store) { me.clone() } else { String::new() };
         let cur_lease = store.acme_lease().unwrap_or_default();
         if !cur_lease.can_claim(&me, &preferred, now_ms) {
             return;
@@ -589,7 +590,7 @@ impl Acme {
             let names = pack.hosts.join(", ");
             let names_log = names.clone();
             tracing::info!("ACME: requesting a certificate for {names}");
-            let outcome = self.issue(&pack).await;
+            let outcome = self.holding(&me, &pack.meta.id, self.issue(&pack)).await;
             let _ = store.set_challenges_async(Some(&pack.meta.id), Vec::new()).await;
             let now = unix_now();
             let updated = store
@@ -643,6 +644,39 @@ impl Acme {
             sync.push_now_bounded(Duration::from_millis(300)).await;
         }
         true
+    }
+
+    /// Run `work` (an order) while keeping the lease taken for it: an order
+    /// can take minutes, longer than a lease lasts, and a lease that ran out
+    /// would let another node take it over and clear this order's challenges.
+    /// Renewed while it is still this node's; the order runs to its end either way.
+    pub(crate) async fn holding<T>(&self, me: &str, what: &str, work: impl std::future::Future<Output = T>) -> T {
+        let store = &self.edge.store;
+        let renew = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(crate::sync::acme_lease::LEASE_TTL_MS / 3)).await;
+                let now = crate::sync::clock::unix_ms();
+                if store.acme_lease().unwrap_or_default().held_by_other(me, now) {
+                    return;
+                }
+                let lease = crate::sync::acme_lease::AcmeLease {
+                    holder: me.to_string(),
+                    acquired_ms: now,
+                    expires_ms: now + crate::sync::acme_lease::LEASE_TTL_MS,
+                    pack_id: Some(what.to_string()),
+                    sync: Default::default(),
+                };
+                let _ = store.set_acme_lease_async(lease).await;
+                if let Some(sync) = &self.sync {
+                    sync.push_now_bounded(Duration::from_millis(300)).await;
+                }
+            }
+        };
+        tokio::pin!(work);
+        tokio::select! {
+            out = &mut work => out,
+            _ = renew => work.await,
+        }
     }
 
     /// Give the lease back after an order.

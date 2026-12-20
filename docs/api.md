@@ -4454,6 +4454,9 @@ coordinator's roll-outs only (`PUT /releases` elsewhere is answered 409), and a 
 coordinator's plan and binary on to the nodes that poll it rather than the coordinator. `history` is
 the roll-outs this node ran, with what each node ran before and after; `tags` names the digests of
 the newest releases. Turn it on only once every node runs a build that has it.
+When the coordinator has not been heard of for `--failover-after-mins` (10), the fleet's leader (the
+lowest-named full node online, while it sees most of the full nodes) writes itself into `coordinator`
+and carries on, keeping the releases the old one skipped; a node cut off from the rest never does.
 
 A node with traffic limits:
 

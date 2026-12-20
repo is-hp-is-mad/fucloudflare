@@ -2388,9 +2388,12 @@ impl Edge {
                 Err(e) if tierfetch::is_declined(&e) => return Err(e),
                 other => other,
             },
-            // the full node is not reached: as for a hand-over
-            (Err(e), Some(node)) => Err(EdgeError::origin(502, ORIGIN_BAD_RESPONSE, format!("fetching through the full node {node}: {}", e.detail))
-                .hint("这个域名的改写规则给源站设了加速节点没有的请求头，要经完整节点回源；现在连不上完整节点。")),
+            // the full node is not reached: as for a hand-over (and the next request goes to the next one)
+            (Err(e), Some(node)) => {
+                self.full_node_missed(node);
+                Err(EdgeError::origin(502, ORIGIN_BAD_RESPONSE, format!("fetching through the full node {node}: {}", e.detail))
+                    .hint("这个域名的改写规则给源站设了加速节点没有的请求头，要经完整节点回源；现在连不上完整节点。"))
+            }
             (other, _) => other,
         };
         // Through the tunnel: the record's way, or the origin failed (or

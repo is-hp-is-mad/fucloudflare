@@ -506,7 +506,7 @@ pub async fn issue_due(acme: &Acme, me: &str, preferred: &str) {
         }
         tracing::info!("ACME: requesting a certificate for the custom hostname {}", h.hostname);
         let at = format!("{}.{}", h.verify_txt, zone.name);
-        let outcome = acme.issue_fleet(&h.meta.id, std::slice::from_ref(&h.hostname), true, move |_, _| ("dns-01", at.clone())).await;
+        let outcome = acme.holding(me, &h.meta.id, acme.issue_fleet(&h.meta.id, std::slice::from_ref(&h.hostname), true, move |_, _| ("dns-01", at.clone()))).await;
         let _ = store.set_challenges_async(Some(&h.meta.id), Vec::new()).await;
         match &outcome {
             Ok(_) => tracing::info!("ACME: certificate for the custom hostname {} installed", h.hostname),

@@ -469,7 +469,7 @@ pub fn spawn(store: Arc<crate::store::Store>, fleet: Arc<crate::fleet::Fleet>, f
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            if !fetches_here(&me, &fleet.online_peers(), store.is_read_only()) {
+            if !fetches_here(&me, &fleet.online_peers(), store.is_read_only()) || !fleet.leads(&me, &store) {
                 continue;
             }
             let (cfg, set) = (store.vuln_config(), store.vuln_rule_set());

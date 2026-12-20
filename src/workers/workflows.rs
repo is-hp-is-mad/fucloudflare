@@ -1361,8 +1361,7 @@ pub fn spawn(edge: Arc<Edge>, fleet: Arc<crate::fleet::Fleet>, self_node: String
             if store.is_read_only() {
                 continue;
             }
-            let online = fleet.online_peers();
-            if crate::sync::acme_lease::preferred_leader(&self_node, &online) != self_node {
+            if !fleet.leads(&self_node, &store) {
                 continue;
             }
             let now = unix_ms();

@@ -99,6 +99,29 @@ async fn an_accelerate_node_without_the_secrets_hands_what_needs_them_to_a_full_
 }
 
 #[tokio::test]
+async fn a_full_node_gone_is_passed_over_from_the_next_request_on() {
+    let env = setup().await;
+    // 0a comes first by name, and is gone (nothing listens where it was)
+    env.store.save_node(None, json!({ "name": "0a", "ipv4": "127.0.0.3" })).unwrap();
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2", "role": "accelerate" })).unwrap();
+    let _ = env.edge.node_name.set("a".into());
+    env.edge.use_fleet_token(FLEET_TOKEN);
+    deploy(&env, "secretive", "example.com/w/secret*", "export default { fetch(r, env) { return new Response(`token=${env.API_TOKEN}`); } }");
+    env.store.put_worker("secretive", None, Some([("API_TOKEN".to_string(), "test-only-secret-var".to_string())].into())).unwrap();
+    let (b, _, b_port) = accelerate_node(&env).await;
+    let gone = nowhere().await;
+    b.tunnels.addrs.lock().unwrap().insert("0a".into(), gone);
+    assert_eq!(b.full_node().map(|(n, _)| n), Some("0a".to_string()));
+    // the first request finds 0a gone; the next goes to a at once
+    let r = ask_at(b_port, "GET", "example.com", "/w/secret", "").await;
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(b.full_node().map(|(n, _)| n), Some("a".to_string()));
+    let r = ask_at(b_port, "GET", "example.com", "/w/secret", "").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "token=test-only-secret-var"));
+}
+
+#[tokio::test]
 async fn a_hand_over_counts_only_from_a_node_that_holds_the_edge_secret() {
     let env = setup().await;
     env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
