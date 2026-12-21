@@ -51,8 +51,17 @@ const fail = (m) => { console.error("this site only: " + m); process.exit(1); };
 for (const [vp, size, locale] of [["desktop", { width: 1280, height: 860 }, "zh-CN"], ["mobile", { width: 390, height: 844 }, "en-US"]]) {
   const ctx = await plain.newContext({ viewport: size, locale });
   const page = await ctx.newPage();
-  let landed = "";
-  await page.route(back + "**", (r) => { landed = r.request().url(); return r.fulfill({ status: 200, contentType: "text/html", body: "app" }); });
+  // the redirect back to the app (route() does not see redirects; what the
+  // panel answers there does not matter here)
+  const signIn = async () => {
+    await page.fill("#login-id", "uicheck"); await page.fill("#login-pw", "a long ui check password");
+    const [req] = await Promise.all([
+      page.waitForRequest((q) => q.url().startsWith(back), { timeout: 15000 }).catch(() => null),
+      page.click("#form-login button[type=submit]"),
+    ]);
+    if (!req || !new URL(req.url()).searchParams.get("code")) fail("no code for the app; at " + new URL(page.url()).pathname + ": " + (await page.locator("body").innerText()).slice(0, 400));
+    await page.waitForLoadState("networkidle").catch(() => {});
+  };
   const authCookies = async () => (await ctx.cookies(site)).map((c) => c.name).filter((n) => n.startsWith("fucf_auth"));
   await page.goto(ask(), { waitUntil: "networkidle" });
   const box = page.locator("#once");
@@ -64,19 +73,14 @@ for (const [vp, size, locale] of [["desktop", { width: 1280, height: 860 }, "zh-
   await page.click("label.once span");
   if (!(await box.isChecked())) fail("the text does not tick the box");
   await page.screenshot({ path: `${out}/auth-once-${vp}.png`, fullPage: true });
-  await page.fill("#login-id", "uicheck"); await page.fill("#login-pw", "a long ui check password");
-  await page.click("#form-login button[type=submit]");
-  await page.waitForURL(back + "**", { timeout: 15000 }).catch(() => {});
-  if (!new URL(landed || back).searchParams.get("code")) fail("no code for the app; at " + new URL(page.url()).pathname + ": " + (await page.locator("body").innerText()).slice(0, 300));
+  await signIn();
   const left = await authCookies();
   if (left.length) fail("cookies left: " + left.join(", "));
   await page.goto(site + "/account", { waitUntil: "networkidle" });
   if (!page.url().includes("/login")) fail("signed in to the account page");
   // not ticked: signed in here, and the next request goes straight through
   await page.goto(ask(), { waitUntil: "networkidle" });
-  await page.fill("#login-id", "uicheck"); await page.fill("#login-pw", "a long ui check password");
-  await page.click("#form-login button[type=submit]");
-  await page.waitForURL(back + "**", { timeout: 15000 }).catch(() => {});
+  await signIn();
   if (!(await authCookies()).includes("fucf_auth_sid")) fail("an ordinary sign-in left no session");
   await ctx.close();
 }
