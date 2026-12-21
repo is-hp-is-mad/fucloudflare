@@ -1793,7 +1793,9 @@ mod tests {
         report["t"] = json!(sealed);
         assert_eq!(post(&waf, ip, &format!("{ANSWER_BASE}/abcdef/{sealed}"), &body).1["code"], "bad_path");
         let (path, _) = answer_to(&waf, &sealed, &person(), None);
-        assert_eq!(post(&waf, ip, &path, &report).1["code"], "bad_shape");
+        // wrapped under a name longer than any the plan picks (1 to 6 letters), so
+        // a plan whose field happens to be "t" or "m" cannot read the clear report
+        assert_eq!(post(&waf, ip, &path, &json!({ "in_the_clear": report.clone() })).1["code"], "bad_shape");
         assert_eq!(post(&waf, ip, VERIFY_PATH, &report).1["code"], "stale", "the old way of answering");
         assert_eq!(strikes(&waf, ip), 3, "each answer the script did not make counts");
 

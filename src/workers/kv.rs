@@ -116,6 +116,12 @@ fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// How long past its expiration a key is still kept (and taken in from a
+/// peer), so that nodes whose clocks differ a little agree on what is gone.
+const EXPIRED_GRACE_SECS: u64 = 3600;
+/// How often each node drops its long-expired keys.
+pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
 fn now_secs() -> u64 {
     unix_ms() / 1000
 }
@@ -841,6 +847,42 @@ impl KvStore {
         self.durable()
     }
 
+    /// Drops, on this node only, the keys that expired more than
+    /// [`EXPIRED_GRACE_SECS`] ago, with their values; answers how many.
+    /// Every node sees the same expiration and drops them by itself, so
+    /// nothing is stamped or passed on, and a copy that comes back with a
+    /// delta is not taken in (see `apply_delta`). Without this, keys written
+    /// with a TTL (sessions, sign-in codes) stayed in the index for good and
+    /// every write rewrote an index that only grew.
+    pub fn sweep_expired(&self) -> usize {
+        let cutoff = now_secs().saturating_sub(EXPIRED_GRACE_SECS);
+        let _w = self.write_lock.lock().unwrap();
+        let mut idx = self.index.lock().unwrap().clone();
+        let mut gone: Vec<(String, String)> = Vec::new();
+        for (ns_id, entries) in idx.entries.iter_mut() {
+            entries.retain(|key, e| {
+                let keep = !e.expiration.is_some_and(|exp| exp <= cutoff);
+                if !keep {
+                    gone.push((ns_id.clone(), key.clone()));
+                }
+                keep
+            });
+        }
+        if gone.is_empty() {
+            return 0;
+        }
+        idx.entries.retain(|_, m| !m.is_empty());
+        if let Err(e) = self.save_index_snapshot(&idx) {
+            tracing::warn!("kv: expired keys not dropped, the index could not be saved: {e}");
+            return 0;
+        }
+        *self.index.lock().unwrap() = idx;
+        for (ns_id, key) in &gone {
+            self.remove_blob(ns_id, key);
+        }
+        gone.len()
+    }
+
     fn delete_here(&self, ns_id: &str, key: &str) -> Result<SyncMeta, String> {
         if self.read_only.load(Ordering::Relaxed) {
             return Err("read-only accelerate node".into());
@@ -1158,6 +1200,10 @@ impl SyncProvider for KvStore {
             if !idx.namespaces.contains_key(&e.ns_id) {
                 continue;
             }
+            // long expired: dropped here already, or about to be (sweep_expired)
+            if e.expiration.is_some_and(|exp| exp <= now_secs().saturating_sub(EXPIRED_GRACE_SECS)) {
+                continue;
+            }
             let tomb = idx.entry_tombstones.get(&e.ns_id).and_then(|m| m.get(&e.key));
             if tomb.is_some_and(|t| !e.sync.wins_over(t)) {
                 continue;
@@ -1343,6 +1389,39 @@ mod tests {
         let _kv = KvStore::open(dir.clone(), Arc::new(HlcClock::default()), "au".into()).unwrap();
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keys_long_expired_are_dropped_and_not_taken_in_again() {
+        let clk = Arc::new(HlcClock::default());
+        let a = KvStore::open_ephemeral_writable(clk.clone(), "au".into());
+        let ns = a.create_namespace("sessions").unwrap();
+        a.put(&ns.id, "old", b"1", None, Some(3600), None).unwrap();
+        a.put(&ns.id, "just", b"2", None, Some(3600), None).unwrap();
+        a.put(&ns.id, "keep", b"3", None, None, None).unwrap();
+        let backdate = |kv: &KvStore, key: &str, by: u64| {
+            let mut idx = kv.index.lock().unwrap();
+            idx.entries.get_mut(&ns.id).unwrap().get_mut(key).unwrap().expiration = Some(now_secs() - by);
+        };
+        // one expired long ago, one only a moment ago (clocks may differ a little)
+        backdate(&a, "old", EXPIRED_GRACE_SECS + 60);
+        backdate(&a, "just", 60);
+        let full = a.export_since(0, None).unwrap();
+        assert_eq!(a.sweep_expired(), 1);
+        assert_eq!(a.sweep_expired(), 0, "nothing left to drop");
+        let idx = a.index.lock().unwrap().clone();
+        let keys: Vec<_> = idx.entries[&ns.id].keys().cloned().collect();
+        assert_eq!(keys, vec!["just".to_string(), "keep".to_string()]);
+        assert!(idx.entry_tombstones.get(&ns.id).is_none_or(|t| t.is_empty()), "no tombstone: nothing to pass on");
+        assert!(!a.mem_blobs.lock().unwrap().contains_key(&(ns.id.clone(), "old".to_string())), "its value is gone too");
+        assert!(a.get_with_metadata(&ns.id, "keep").unwrap().is_some());
+
+        // a peer that still sends the long-expired key does not bring it back
+        let b = KvStore::open_ephemeral_writable(Arc::new(HlcClock::default()), "eu".into());
+        b.merge_delta(&full, &clk).unwrap();
+        let idx = b.index.lock().unwrap().clone();
+        assert!(!idx.entries[&ns.id].contains_key("old"));
+        assert!(idx.entries[&ns.id].contains_key("just") && idx.entries[&ns.id].contains_key("keep"));
     }
 
     #[test]

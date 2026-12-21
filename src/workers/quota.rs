@@ -124,22 +124,6 @@ impl Default for WorkerLimits {
     }
 }
 
-/// The settings a multiplier scales.
-const SCALED: [&str; 12] = [
-    "cpu_ms",
-    "scripts",
-    "script_bytes",
-    "crons",
-    "routes",
-    "custom_domains",
-    "workflows",
-    "kv_namespaces",
-    "kv_keys",
-    "kv_bytes",
-    "d1_databases",
-    "d1_bytes",
-];
-
 /// Every setting by name, for the API's view and its partial changes.
 const FIELDS: [&str; 16] = [
     "cpu_ms",

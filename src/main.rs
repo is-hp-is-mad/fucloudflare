@@ -1079,6 +1079,21 @@ async fn main() -> anyhow::Result<()> {
     let limits_of = store.clone();
     d1_store.set_limits(move || limits_of.worker_limits());
     let _ = edge.kv.set(kv_store.clone());
+    {
+        let kv = kv_store.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(workers::kv::SWEEP_EVERY);
+            loop {
+                tick.tick().await;
+                let kv = kv.clone();
+                if let Ok(n) = tokio::task::spawn_blocking(move || kv.sweep_expired()).await {
+                    if n > 0 {
+                        tracing::info!("kv: dropped {n} keys that expired over an hour ago");
+                    }
+                }
+            }
+        });
+    }
     let _ = edge.d1.set(d1_store.clone());
     edge.hyperdrive.set_allow_private(args.hyperdrive_private_origins);
     // accelerate nodes keep nothing on disk: their Workers' points are dropped (and counted)

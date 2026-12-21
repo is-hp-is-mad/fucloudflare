@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn a_peer_that_says_what_it_holds_is_sent_only_what_it_lacks() {
-        let (a, b) = (node("a"), node("b"));
+        let (a, _b) = (node("a"), node("b"));
         // a keeps b's own report, two of x's and one of y's
         for (n, s) in [("b", 0), ("x", 0), ("x", 1), ("y", 0)] {
             assert!(a.reports.take(report(n, "run", s, 1, 0), false));
