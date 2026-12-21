@@ -73,7 +73,9 @@ struct KvIndex {
     /// Keys dropped here because they had long expired (see
     /// `sweep_expired`): `(namespace_id, key)` -> the stamp they had and when
     /// they were dropped, so that an older value of the key that a peer
-    /// still holds does not come back with a delta. Kept [`SWEPT_KEPT_SECS`].
+    /// still holds does not come back with a delta. A peer that was away
+    /// while the value lived is told of it from here (see `export_of`), or it
+    /// would go on serving the older one. Kept [`SWEPT_KEPT_SECS`].
     swept: BTreeMap<String, BTreeMap<String, (SyncMeta, u64)>>,
 }
 
@@ -126,6 +128,9 @@ fn now_iso() -> String {
 const EXPIRED_GRACE_SECS: u64 = 3600;
 /// How long the stamp of a key dropped for having expired is kept.
 const SWEPT_KEPT_SECS: u64 = 30 * 86_400;
+/// The expiration under which a dropped key's stamp is told: long past, so
+/// that a node (of an older build too) takes it for an expired value.
+const SWEPT_EXPIRATION: u64 = 1;
 /// How often each node drops its long-expired keys.
 pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -728,6 +733,7 @@ impl KvStore {
         idx.ns_tombstones.insert(id.to_string(), tomb.clone());
         idx.entries.remove(id);
         idx.entry_tombstones.remove(id);
+        idx.swept.remove(id);
         idx.placements.remove(id);
         self.save_index_snapshot(&idx)?;
         *self.index.lock().unwrap() = idx;
@@ -1080,6 +1086,17 @@ impl KvStore {
                     }
                 }
             }
+            // what was dropped for having expired: its stamp alone, for a peer that did not
+            // hear of the value while it lived and may hold an older one that has not
+            // expired (the peers that did hear of it are past this revision)
+            for (ns_id, keys) in &idx.swept {
+                for (key, (sync, _)) in keys {
+                    let newer = idx.entries.get(ns_id).is_some_and(|m| m.contains_key(key)) || idx.entry_tombstones.get(ns_id).is_some_and(|m| m.contains_key(key));
+                    if fresh(sync) && !newer {
+                        payload.entries.push(KvSyncEntry { ns_id: ns_id.clone(), key: key.clone(), expiration: Some(SWEPT_EXPIRATION), metadata: None, value_b64: String::new(), sync: sync.clone() });
+                    }
+                }
+            }
             payload.placements = idx.placements.iter().filter(|(_, p)| fresh(&p.sync)).map(|(id, p)| (id.clone(), p.clone())).collect();
             (idx.epoch.clone(), idx.local_rev, full_resync)
         };
@@ -1183,6 +1200,7 @@ impl SyncProvider for KvStore {
                 changed = true;
                 idx.entries.remove(&id);
                 idx.entry_tombstones.remove(&id);
+                idx.swept.remove(&id);
                 idx.placements.remove(&id);
                 idx.ns_tombstones.insert(id.clone(), tomb);
                 if let Some(dir) = &self.dir {
@@ -1231,6 +1249,8 @@ impl SyncProvider for KvStore {
                     if idx.entries.get_mut(&e.ns_id).and_then(|m| m.remove(&e.key)).is_some() {
                         self.remove_blob(&e.ns_id, &e.key);
                     }
+                    idx.local_rev = idx.local_rev.saturating_add(1);
+                    e.sync.local_rev = idx.local_rev;
                     idx.swept.entry(e.ns_id.clone()).or_default().insert(e.key.clone(), (e.sync.clone(), now_secs()));
                     changed = true;
                     continue;
@@ -1469,6 +1489,45 @@ mod tests {
         assert_eq!(a.sweep_expired(), 1);
         a.merge_delta(&older, &clk).unwrap();
         assert!(!a.index.lock().unwrap().entries.get(&ns2.id).is_some_and(|m| m.contains_key("k")));
+    }
+
+    #[test]
+    fn a_node_that_was_away_while_a_value_lived_and_expired_drops_its_older_one() {
+        let clk = Arc::new(HlcClock::default());
+        let open = |name: &str| KvStore::open_ephemeral_writable(Arc::new(HlcClock::default()), name.into());
+        let (a, away, next) = (KvStore::open_ephemeral_writable(clk.clone(), "au".into()), open("us2"), open("us3"));
+        let ns = a.create_namespace("flags").unwrap();
+        a.put(&ns.id, "k", b"for good", None, None, None).unwrap();
+        a.put(&ns.id, "back", b"for good", None, None, None).unwrap();
+        for kv in [&away, &next] {
+            kv.merge_delta(&a.export_since(0, None).unwrap(), &clk).unwrap();
+        }
+        let (epoch, seen) = (a.epoch(), a.current_rev());
+        // written again with a lifetime while `away` is not there, expired, and dropped
+        for key in ["k", "back"] {
+            a.put(&ns.id, key, b"for an hour", None, Some(3600), None).unwrap();
+            a.index.lock().unwrap().entries.get_mut(&ns.id).unwrap().get_mut(key).unwrap().expiration = Some(now_secs() - EXPIRED_GRACE_SECS - 60);
+        }
+        assert_eq!(a.sweep_expired(), 2);
+        // one of them is written once more after that: the new value is what counts
+        a.put(&ns.id, "back", b"again", None, None, None).unwrap();
+
+        // it comes back and asks for what is new since then
+        let delta = a.export_since(seen, Some(&epoch)).unwrap();
+        assert!(!delta.full_resync);
+        assert!(away.merge_delta(&delta, &clk).unwrap());
+        assert!(away.get_with_metadata(&ns.id, "k").unwrap().is_none(), "the value it held is out of date");
+        assert_eq!(&away.get_with_metadata(&ns.id, "back").unwrap().unwrap().0[..], b"again");
+        assert!(!away.merge_delta(&delta, &clk).unwrap(), "told once is enough");
+        // and passes it on to a node that hears of it only from there
+        next.merge_delta(&away.export_since(0, None).unwrap(), &clk).unwrap();
+        assert!(next.get_with_metadata(&ns.id, "k").unwrap().is_none());
+        // a peer that is up to date is sent nothing
+        let none: KvDeltaPayload = serde_json::from_value(a.export_since(a.current_rev(), Some(&epoch)).unwrap().payload).unwrap();
+        assert!(none.entries.is_empty());
+        // a namespace that is deleted leaves no stamps behind
+        a.delete_namespace(&ns.id).unwrap();
+        assert!(a.index.lock().unwrap().swept.is_empty());
     }
 
     #[test]

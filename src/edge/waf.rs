@@ -575,6 +575,13 @@ impl Waf {
         std::mem::take(&mut *self.blocks_out.lock().unwrap())
     }
 
+    /// Whether there is something of the rate limits to tell the other nodes
+    /// that is of use only while it is fresh: a client just put over a limit,
+    /// or one on its way there.
+    pub fn rate_news(&self) -> bool {
+        !self.blocks_out.lock().unwrap().is_empty() || self.fleet.has_news(super::stats::now_secs())
+    }
+
     /// Clients another node put over a rate limit are over it here as well.
     pub fn absorb_blocks(&self, blocks: &[Block]) {
         let (now, unix) = (Instant::now(), super::stats::now_secs());
@@ -600,6 +607,19 @@ impl Waf {
     /// The rate limit counts another node reported: weighed in here from now on.
     pub fn absorb_rate(&self, me: &str, node: &str, counts: &[super::fleetrate::RateCount]) {
         self.fleet.absorb(me, node, counts, super::stats::now_secs());
+    }
+
+    /// Count one request against a limit of 3 a minute with a two-minute
+    /// timeout; whether it is over (for the tests of the reports).
+    #[cfg(test)]
+    pub fn count_for_test(&self, rule: &str, key: &str) -> bool {
+        self.count(rule, key, 3, 60, 120).is_some()
+    }
+
+    /// Whether the client is held back here (for the tests of the reports).
+    #[cfg(test)]
+    pub fn limited_for_test(&self, rule: &str, key: &str) -> bool {
+        self.limited(rule, key).is_some()
     }
 
     /// What the other nodes counted for (rule, key), for the tests of the reports.
@@ -911,6 +931,7 @@ mod tests {
         (0..4).for_each(|_| {
             here.count("r", "k", 3, 60, 120);
         });
+        assert!(here.rate_news());
         let blocks = here.take_blocks();
         assert_eq!((blocks.len(), blocks[0].rule.as_str(), blocks[0].key.as_str()), (1, "r", "k"));
         assert!(here.take_blocks().is_empty() && there.limited("r", "k").is_none());
@@ -927,8 +948,9 @@ mod tests {
         here.set_reporting();
         // limit 10: 5 is not past half and is not told, 6 is
         (0..5).for_each(|_| assert_eq!(here.count("r", "k", 10, 60, 0), None));
-        assert!(here.rate_report().is_empty());
+        assert!(here.rate_report().is_empty() && !here.rate_news());
         assert_eq!(here.count("r", "k", 10, 60, 0), None);
+        assert!(here.rate_news());
         let told = here.rate_report();
         assert_eq!((told.len(), told[0].rule.as_str(), told[0].key.as_str(), told[0].count), (1, "r", "k", 6));
         let left = told[0].until.saturating_sub(super::super::stats::now_secs());

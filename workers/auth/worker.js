@@ -4073,6 +4073,10 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
   if (!userId && !(await registrationOpen(env))) {
     const back = new URL("/login", url.origin);
     back.searchParams.set("error", "registration_closed");
+    // an app's request still waits: another account can answer it, with
+    // "this site only" as it was ticked
+    if (pendingOf(st.return_to)) back.searchParams.set("return_to", safeReturnTo(st.return_to));
+    if (st.once) back.searchParams.set("once", "1");
     return Response.redirect(back.toString(), 302);
   }
   if (!userId) {

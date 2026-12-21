@@ -14120,6 +14120,14 @@ pub(crate) mod tests {
         sync.report_now(Some(std::time::Duration::from_secs(56))).await;
         assert!(status_at_a()["build"].is_string(), "{}", status_at_a());
 
+        // a client over a rate limit at b is over it at a with the next report, which does
+        // not wait for the figures b holds back
+        b.waf.set_reporting();
+        assert!((0..4).any(|_| b.waf.count_for_test("r", "198.51.100.9")));
+        assert!(!a.waf.limited_for_test("r", "198.51.100.9"));
+        sync.beat_after(std::time::Duration::from_secs(20)).await;
+        assert!(a.waf.limited_for_test("r", "198.51.100.9"), "told within the 15 seconds between reports");
+
         // commands wait for b at a: a says so in its answer to b's push
         let push = |body: Value| {
             let a = a.clone();

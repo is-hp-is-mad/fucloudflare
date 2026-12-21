@@ -247,6 +247,11 @@ impl FleetRate {
         top(&hot, now, REPORT_KEYS)
     }
 
+    /// Whether a report made now would tell any.
+    pub fn has_news(&self, now: u64) -> bool {
+        self.hot.lock().unwrap().values().any(|(_, until)| *until > now)
+    }
+
     /// What another node reported (see [`merge`]).
     pub fn absorb(&self, me: &str, node: &str, counts: &[RateCount], now: u64) -> usize {
         if counts.is_empty() {
