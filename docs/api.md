@@ -3408,7 +3408,10 @@ yes. What the app was given is no different: its tokens, and how long it
 keeps its own sign-in, are its own affair. In the API this is `"once": true`
 next to `return_to` in `/login/password`, `/login/passkey/finish` and
 `/register`, and `?once=1` on `/login/oauth/<id>`; with no such request
-(any more) they answer 400 `request_expired`.
+(any more) they answer 400 `request_expired`. A later sign-in for the same
+request takes the place of an earlier one. Where the app does not let the
+account in, `POST /logout` with `pending_id` and `csrf_token` ends the
+sign-in and returns to the sign-in page for the same request.
 
 Who:
 

@@ -696,7 +696,8 @@ function securityHeaders(extra) {
       "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https: http:;",
   });
   if (extra) {
-    Object.keys(extra).forEach((k) => h.set(k, extra[k]));
+    // a list (several cookies) is one header field each
+    Object.keys(extra).forEach((k) => Array.isArray(extra[k]) ? extra[k].forEach((v) => h.append(k, v)) : h.set(k, extra[k]));
   }
   return h;
 }
@@ -825,7 +826,7 @@ async function getSession(request, env, pendingId = "") {
   const cookies = parseCookies(request);
   if (pendingId) {
     const once = await loadSession(env, cookies[await onceCookieName(pendingId)]);
-    if (once && once.sess.once === pendingId) return once;
+    if (once && once.sess.once === pendingId && (await env.AUTH_KV.get("pending_auth:" + pendingId))) return once;
   }
   const session = await loadSession(env, cookies[COOKIE_SID]);
   return session && !session.sess.once ? session : null;
@@ -863,12 +864,25 @@ async function onceFor(env, once, returnTo) {
   return { once: pendingId };
 }
 
-// Signs `userId` in; the Set-Cookie value that says so to the browser.
-async function signIn(env, request, url, userId, amr, once) {
+// Signs `userId` in; the Set-Cookie values that say so to the browser. The
+// newest sign-in answers the request in `returnTo`: one made earlier for that
+// request alone ends here, or it would go on answering in its place.
+async function signIn(env, request, url, userId, amr, once, returnTo) {
+  const cookies = [];
+  const pendingId = pendingOf(returnTo);
+  if (pendingId) {
+    const name = await onceCookieName(pendingId);
+    const old = await loadSession(env, parseCookies(request)[name]);
+    if (old && old.sess.once === pendingId) {
+      await env.AUTH_KV.delete("session:" + old.sid);
+      if (!once) cookies.push(clearCookie(name, url));
+    }
+  }
   const sid = await createSession(env, request, userId, amr, once);
-  return once
+  cookies.push(once
     ? makeCookie(await onceCookieName(once), sid, STATE_TTL, url)
-    : makeCookie(COOKIE_SID, sid, SESSION_TTL, url);
+    : makeCookie(COOKIE_SID, sid, SESSION_TTL, url));
+  return cookies;
 }
 
 // The request is answered: a sign-in made only for it ends here.
@@ -1364,7 +1378,7 @@ const B64U_SCRIPT = `
 
 // `once`: "this site only" starts ticked (a sign-in that had it comes back
 // here); the box is shown only when an app's request waits for this sign-in.
-function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister = true, allowed = [], appName = "", once = false }) {
+function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister = true, allowed = [], appName = "", canOnce = true, once = false }) {
   // an app that takes only some ways of signing in shows only those
   providers = providers.filter((p) => methodIn(allowed, "oauth:" + p.id));
   const withPasskey = methodIn(allowed, "passkey"), withPassword = methodIn(allowed, "password");
@@ -1372,7 +1386,7 @@ function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister
   const nextTarget = pendingId
     ? `/authorize?pending=${encodeURIComponent(pendingId)}`
     : safeReturnTo(returnTo, "/account");
-  const canOnce = !!pendingOf(nextTarget);
+  canOnce = canOnce && !!pendingOf(nextTarget);
   once = once && canOnce;
 
   const oauthButtons = providers.map((p) => {
@@ -3773,7 +3787,7 @@ async function handlePasskeyLoginFinish(request, env, url) {
   return jsonResponse(
     { ok: true, redirect: safeReturnTo(body.return_to, "/account") },
     200,
-    { "set-cookie": await signIn(env, request, url, checked.pk.user_id, ["hwk", "pop"], once) }
+    { "set-cookie": await signIn(env, request, url, checked.pk.user_id, ["hwk", "pop"], once, body.return_to) }
   );
 }
 
@@ -4090,11 +4104,11 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
   // the provider's address, verified only when the provider says it is
   await syncProviderEmail(env, userId, providerId, profile.email, profile.emailVerified);
 
-  const cookie = await signIn(env, request, url, userId, [providerId], st.once || "");
+  const cookies = await signIn(env, request, url, userId, [providerId], st.once || "", st.return_to);
   const redirPath = safeReturnTo(st.return_to, "/account");
   const headers = securityHeaders({
     location: url.origin + redirPath,
-    "set-cookie": cookie,
+    "set-cookie": cookies,
   });
   headers.append("set-cookie", extBindersAfter(request, st.binder, url));
   return new Response(null, { status: 302, headers });
@@ -4119,7 +4133,7 @@ async function handlePasswordLogin(request, env, url) {
   return jsonResponse(
     { ok: true, redirect: safeReturnTo(body.return_to, "/account") },
     200,
-    { "set-cookie": await signIn(env, request, url, user.id, ["pwd"], once) }
+    { "set-cookie": await signIn(env, request, url, user.id, ["pwd"], once, body.return_to) }
   );
 }
 
@@ -4151,7 +4165,7 @@ async function handleRegister(request, env, url) {
   return jsonResponse(
     { ok: true, redirect: safeReturnTo(body.return_to, "/account") },
     201,
-    { "set-cookie": await signIn(env, request, url, userId, ["pwd"], once) }
+    { "set-cookie": await signIn(env, request, url, userId, ["pwd"], once, body.return_to) }
   );
 }
 
@@ -4336,6 +4350,7 @@ export default {
         returnTo,
         pendingId,
         appName: waiting ? waiting.client.name : "",
+        canOnce: !!waiting,
         once: url.searchParams.get("once") === "1",
         errorMsg: (url.searchParams.get("error") || "").slice(0, 64),
         canRegister: await registrationOpen(env),

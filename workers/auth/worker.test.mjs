@@ -2125,6 +2125,7 @@ test("This site only: the sign-in answers one app's request, opens nothing else,
     assert.equal((await no.json()).error, "request_expired");
     assert.equal(no.headers.get("set-cookie"), null);
   }
+  assert.ok(!(await (await w.call("/login?once=1&return_to=" + encodeURIComponent(req.at))).text()).includes('id="once"'), "nor offered for a request that is gone");
   // not ticked: an ordinary sign-in, as before
   assert.ok(await w.login("alice"));
 });
@@ -2242,4 +2243,31 @@ test("This site only: through a provider it signs in for the request and links n
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test("This site only: the newest sign-in for a request answers it, and none outlives its request", async () => {
+  const w = policyWorld();
+  await w.reg("alice");
+  await w.reg("bob");
+  await w.env.AUTH_DB.prepare("UPDATE oauth_clients SET mfa_policy = 'required'").run();
+  const req = await waitingRequest(w);
+  const jar = (res) => (res.headers.getSetCookie() || []).map((c) => c.split(";")[0]);
+  const [once] = jar(await onceLogin(w, "alice", req.at));
+  // back to the sign-in page, the box cleared, another account: that one answers
+  const plain = await w.call("/login/password", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: once },
+    body: JSON.stringify({ identifier: "bob", password: "a long password here", return_to: req.at }) });
+  const set = jar(plain);
+  assert.equal(set[0], once.split("=")[0] + "=", "the earlier one's cookie goes");
+  assert.ok(set[1].startsWith("fucf_auth_sid="));
+  assert.equal(await w.env.AUTH_KV.get("session:" + once.split("=")[1]), null);
+  const page = await (await w.call("/mfa?pending=" + req.pending, { headers: { cookie: once + "; " + set[1] } })).text();
+  assert.ok(page.includes("bob@example.com") && !page.includes("alice@example.com"));
+
+  // the request gone, a sign-in made for it can do nothing more
+  const req2 = await waitingRequest(w);
+  const [once2] = jar(await onceLogin(w, "alice", req2.at));
+  const csrf = /var csrf = "([^"]+)"/.exec(await (await w.call("/mfa?pending=" + req2.pending, { headers: { cookie: once2 } })).text())[1];
+  await w.env.AUTH_KV.delete("pending_auth:" + req2.pending);
+  const setup = await w.call("/account/totp/setup", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: once2, "x-csrf-token": csrf }, body: JSON.stringify({ pending_id: req2.pending }) });
+  assert.equal(setup.status, 401);
 });

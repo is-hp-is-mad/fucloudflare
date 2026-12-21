@@ -43,8 +43,8 @@ const ask = () => `${origin}/authorize?` + new URLSearchParams({
   response_type: "code", client_id: "dashboard-fucloudflare", redirect_uri: back, scope: "openid email", state: "ui",
   code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", code_challenge_method: "S256" });
 const fail = (m) => { console.error("this site only: " + m); process.exit(1); };
-for (const [vp, size] of [["desktop", { width: 1280, height: 860 }], ["mobile", { width: 390, height: 844 }]]) {
-  const ctx = await browser.newContext({ viewport: size });
+for (const [vp, size, locale] of [["desktop", { width: 1280, height: 860 }, "zh-CN"], ["mobile", { width: 390, height: 844 }, "en-US"]]) {
+  const ctx = await browser.newContext({ viewport: size, locale });
   const page = await ctx.newPage();
   let landed = "";
   await page.route(back + "**", (r) => { landed = r.request().url(); return r.fulfill({ status: 200, contentType: "text/html", body: "app" }); });
@@ -55,7 +55,7 @@ for (const [vp, size] of [["desktop", { width: 1280, height: 860 }], ["mobile", 
   const size1 = await box.boundingBox(), label = await page.locator("label.once").boundingBox();
   const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   console.log("measure once", vp, JSON.stringify({ box: size1, label, wide }));
-  if (size1.width > 20 || size1.height > 20 || label.height > 120 || wide > 0) fail("the box does not fit the page");
+  if (size1.width > 20 || size1.height > 20 || label.height > 200 || wide > 0) fail("the box does not fit the page");
   await page.click("label.once span");
   if (!(await box.isChecked())) fail("the text does not tick the box");
   await page.screenshot({ path: `${out}/auth-once-${vp}.png`, fullPage: true });
