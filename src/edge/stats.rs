@@ -361,12 +361,12 @@ impl Stats {
         inner.dirty = true;
     }
 
-    /// What was recorded since the last call, for delivery to the primary.
     /// How many minute buckets wait in the outbox, across zones.
     pub fn outbox_minutes(&self) -> usize {
         self.inner.lock().unwrap().outbox.values().map(|s| s.minutes.len()).sum()
     }
 
+    /// What was recorded since the last call, for delivery to the primary.
     pub fn take_outbox(&self) -> HashMap<String, Series> {
         let mut inner = self.inner.lock().unwrap();
         inner.dirty |= !inner.outbox.is_empty();

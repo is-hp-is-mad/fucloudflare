@@ -2240,6 +2240,17 @@ test("This site only: through a provider it signs in for the request and links n
     const done = await w.call(req.at, { headers: { cookie: alice + "; " + once } });
     assert.equal(JSON.parse(await w.env.AUTH_KV.get("auth_code:" + w.codeOf(done))).user_id, fed.user_id);
     assert.equal((await w.call("/login/oauth/linuxdo?once=1&return_to=%2Faccount")).status, 400);
+
+    // sign-ups closed and nobody here has that identity: back to the sign-in page for the
+    // same request, still ticked, so that the next try is no ordinary sign-in either
+    await w.env.AUTH_DB.prepare("DELETE FROM federated_identities").run();
+    await w.env.AUTH_DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('registration', 'closed')").run();
+    const req2 = await waitingRequest(w);
+    const start2 = await w.call("/login/oauth/linuxdo?once=1&return_to=" + encodeURIComponent(req2.at));
+    const back = await w.call(`/login/oauth/linuxdo/callback?code=c&state=${new URL(start2.headers.get("location")).searchParams.get("state")}`, { headers: { cookie: extractCookie(start2, "fucf_auth_ext") } });
+    const page = await (await w.follow("", back)).text();
+    assert.ok(page.includes("注册已关闭") && page.includes(req2.pending));
+    assert.match(page, /id="once"[^>]*checked/);
   } finally {
     globalThis.fetch = realFetch;
   }

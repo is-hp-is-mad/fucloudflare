@@ -142,8 +142,9 @@ const HOLD_EVENTS: usize = 50;
 const HOLD_EVENTS_FOR: Duration = Duration::from_secs(2 * 60);
 
 impl Held {
-    /// Whether the traffic figures, and the security events, go with this report.
-    fn due(&mut self, now: std::time::Instant, stats: usize, events: usize, force: bool) -> (bool, bool) {
+    /// Whether the traffic figures, and the security events (which wait
+    /// `events_for` at most), go with this report.
+    fn due(&mut self, now: std::time::Instant, stats: usize, events: usize, events_for: Duration, force: bool) -> (bool, bool) {
         fn one(since: &mut Option<std::time::Instant>, now: std::time::Instant, waiting: usize, enough: usize, longest: Duration, force: bool) -> bool {
             if waiting == 0 {
                 *since = None;
@@ -158,9 +159,17 @@ impl Held {
         }
         (
             one(&mut self.stats_since, now, stats, HOLD_STATS, HOLD_STATS_FOR, force),
-            one(&mut self.events_since, now, events, HOLD_EVENTS, HOLD_EVENTS_FOR, force),
+            one(&mut self.events_since, now, events, HOLD_EVENTS, events_for, force),
         )
     }
+}
+
+/// How long security events may wait while the automatic firewall of a zone
+/// counts the attacks of the last `window` seconds (the shortest of any
+/// zone; none: no zone has it on): the leader must have them well within
+/// that time, or it would never count what the other nodes saw.
+fn events_wait(window: Option<u32>) -> Duration {
+    window.map_or(HOLD_EVENTS_FOR, |w| HOLD_EVENTS_FOR.min(Duration::from_secs(u64::from(w.max(60)) / 4)))
 }
 
 /// How long a pull or a push that carries a domain whole may take: such a
@@ -866,6 +875,14 @@ impl PeerSync {
         self.push_all(true).await;
     }
 
+    /// The steady beat, `since` after the last report (for tests across real
+    /// connections).
+    #[cfg(test)]
+    pub async fn beat_after(&self, since: Duration) {
+        *self.last_report_at.lock().await = std::time::Instant::now() - since;
+        self.push_all(true).await;
+    }
+
     /// One pull from peer `idx`, and whether that peer takes pushes
     /// compressed (for tests across real connections).
     #[cfg(test)]
@@ -1338,10 +1355,12 @@ impl PeerSync {
             None => {
                 // an accelerate node keeps nothing on disk: what it holds back would be lost
                 // with the process, so it holds nothing
+                let window = self.store.snapshot().zones.values().map(|z| &z.zone.settings).filter(|s| s.auto_firewall).map(|s| s.auto_firewall_window).min();
                 let (stats_due, events_due) = self.held.lock().unwrap().due(
                     std::time::Instant::now(),
                     self.edge.stats.outbox_minutes() + self.edge.web_analytics.outbox_len(),
                     self.edge.waf.outbox_len(),
+                    events_wait(window),
                     force || self.role.is_accelerate(),
                 );
                 // more web analytics than one report carries: the rest goes with the next ones
@@ -1355,7 +1374,9 @@ impl PeerSync {
         crate::edge::stats::prune_series(&mut stats);
         let web_analytics = if web_due { self.edge.web_analytics.take_outbox() } else { Vec::new() };
         let usage = self.edge.limits.usage();
-        let nothing_new = stats.is_empty() && events.is_empty() && web_analytics.is_empty();
+        // (a client over a rate limit here is to be held back on the other nodes too, while
+        // it still is: that does not wait with the figures)
+        let nothing_new = stats.is_empty() && events.is_empty() && web_analytics.is_empty() && !self.edge.waf.rate_news();
         // (the count moves with every report sent: what is close to the last told is the same)
         let same_usage = self.last_told_usage.lock().await.as_ref().is_some_and(|told| told.close_to(&usage));
         if !force && seq > 0 && nothing_new && same_usage && !purged && elapsed < Duration::from_secs(60) {
@@ -1738,18 +1759,23 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut held = Held::default();
         // nothing waiting: nothing to send, no clock started
-        assert_eq!(held.due(t0, 0, 0, false), (false, false));
+        assert_eq!(held.due(t0, 0, 0, HOLD_EVENTS_FOR, false), (false, false));
         // a few: they wait
-        assert_eq!(held.due(t0, 10, 3, false), (false, false));
-        assert_eq!(held.due(t0 + Duration::from_secs(60), 12, 4, false), (false, false));
+        assert_eq!(held.due(t0, 10, 3, HOLD_EVENTS_FOR, false), (false, false));
+        assert_eq!(held.due(t0 + Duration::from_secs(60), 12, 4, HOLD_EVENTS_FOR, false), (false, false));
         // events go after two minutes, the figures after ten
-        assert_eq!(held.due(t0 + HOLD_EVENTS_FOR, 15, 5, false), (false, true));
-        assert_eq!(held.due(t0 + HOLD_EVENTS_FOR + Duration::from_secs(1), 15, 1, false), (false, false), "a new wait for the next ones");
-        assert_eq!(held.due(t0 + HOLD_STATS_FOR, 20, 1, false), (true, true), "that one event has waited long enough too");
+        assert_eq!(held.due(t0 + HOLD_EVENTS_FOR, 15, 5, HOLD_EVENTS_FOR, false), (false, true));
+        assert_eq!(held.due(t0 + HOLD_EVENTS_FOR + Duration::from_secs(1), 15, 1, HOLD_EVENTS_FOR, false), (false, false), "a new wait for the next ones");
+        assert_eq!(held.due(t0 + HOLD_STATS_FOR, 20, 1, HOLD_EVENTS_FOR, false), (true, true), "that one event has waited long enough too");
         // enough of them: at once
         let t1 = t0 + Duration::from_secs(3600);
-        assert_eq!(held.due(t1, HOLD_STATS, HOLD_EVENTS, false), (true, true));
-        assert_eq!(held.due(t1, 1, 1, true), (true, true), "a forced report takes all");
+        assert_eq!(held.due(t1, HOLD_STATS, HOLD_EVENTS, HOLD_EVENTS_FOR, false), (true, true));
+        assert_eq!(held.due(t1, 1, 1, HOLD_EVENTS_FOR, true), (true, true), "a forced report takes all");
+        // a zone whose automatic firewall looks back a minute: its attacks are told sooner
+        assert_eq!((events_wait(None), events_wait(Some(600)), events_wait(Some(60))), (HOLD_EVENTS_FOR, HOLD_EVENTS_FOR, Duration::from_secs(15)));
+        let mut held = Held::default();
+        assert_eq!(held.due(t1, 0, 3, events_wait(Some(60)), false), (false, false));
+        assert_eq!(held.due(t1 + Duration::from_secs(15), 0, 3, events_wait(Some(60)), false), (false, true));
     }
     use serde_json::json;
 
