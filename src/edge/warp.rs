@@ -57,6 +57,7 @@ impl WarpUpstream {
                 sni: host.clone(),
                 host_header: host,
                 h2,
+                h2_offer: false,
                 block_private_ips: false,
                 block_fleet: false,
                 relay: Vec::new(),

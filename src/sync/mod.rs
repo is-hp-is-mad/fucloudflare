@@ -129,7 +129,11 @@ const WHOLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub fn peer_target(spec: &str) -> anyhow::Result<crate::edge::upstream::Target> {
     let spec = spec.trim();
     let url = if spec.contains("://") { spec.to_string() } else { format!("https://{spec}") };
-    crate::edge::upstream::Target::from_url(&url).map_err(|e| anyhow::anyhow!("invalid peer '{spec}': {e}"))
+    let mut target = crate::edge::upstream::Target::from_url(&url).map_err(|e| anyhow::anyhow!("invalid peer '{spec}': {e}"))?;
+    // over HTTPS, HTTP/2 where the peer takes it: every call to a peer shares one
+    // connection, with its headers compressed (HTTP/1.1 sent them whole each time)
+    target.h2_offer = true;
+    Ok(target)
 }
 
 #[derive(Default)]

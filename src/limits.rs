@@ -710,13 +710,6 @@ impl Limits {
         tracing::info!("traffic count of this period set to the provider's figure: {bytes} bytes");
     }
 
-    /// Whether the count follows the provider's figure in this period.
-    fn used_set_now(&self) -> bool {
-        let start = self.period_start.load(Relaxed);
-        let set_at = self.nic.lock().unwrap().set_at;
-        start > 0 && set_at >= start
-    }
-
     /// Take in what the network interfaces carried in all (`total`, since
     /// boot `boot`, which started at `booted`). The first time: all of it if
     /// the machine started in this period, else what the node counted itself
@@ -802,15 +795,13 @@ impl Limits {
         }
     }
 
-    /// What moves the node through the thresholds: with an allowance the
-    /// larger of what it counted and what its interfaces carried.
+    /// What moves the node through the thresholds: the larger of what it
+    /// counted and what its interfaces carried, in and out, so traffic the
+    /// node never answered (a flood of attacks dropped at the door, what
+    /// other programs on the machine move) counts too, as the provider
+    /// counts it.
     fn metered(&self) -> u64 {
-        let used = self.used.load(Relaxed);
-        let allowance = self.config.read().unwrap().allowance.is_some();
-        match allowance || self.used_set_now() {
-            true => used.max(self.nic_used.load(Relaxed)),
-            false => used,
-        }
+        self.used.load(Relaxed).max(self.nic_used.load(Relaxed))
     }
 
     /// Follow the configuration and the calendar, and keep the count on disk.
@@ -1041,6 +1032,10 @@ pub struct FleetIo<T> {
 impl<T> FleetIo<T> {
     pub fn new(inner: T, limits: Option<Arc<Limits>>) -> Self {
         FleetIo { inner, limits }
+    }
+
+    pub fn get_ref(&self) -> &T {
+        &self.inner
     }
 }
 
@@ -1486,7 +1481,8 @@ mod tests {
         limits.configure("eu", Some(&node(json!({ "traffic_allowance_gb": 4000 }))));
         assert_eq!((limits.state(), limits.usage().plan.as_str()), (State::Ok, "set"));
         limits.configure("eu", Some(&node(json!({ "traffic_allowance_gb": 0 }))));
-        assert_eq!((limits.state(), limits.usage().allowance_bytes, limits.usage().used_bytes), (State::Ok, None, 5_000_000_000));
+        // what the interfaces carried counts all the same (in and out: a flood dropped at the door too)
+        assert_eq!((limits.state(), limits.usage().allowance_bytes, limits.usage().used_bytes), (State::Ok, None, 1_605_000_000_000));
         // thresholds set by hand stay, none past the stop
         limits.configure("eu", Some(&node(json!({ "traffic_dns_gb": 100, "traffic_limit_gb": 1900 }))));
         let usage = limits.usage();

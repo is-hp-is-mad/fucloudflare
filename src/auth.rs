@@ -17,7 +17,7 @@ use crate::sync::{unix_ms, DomainDelta, HlcClock, SyncMeta, SyncProvider};
 use ring::rand::SecureRandom;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -954,6 +954,70 @@ pub struct Accounts {
     changed: tokio::sync::watch::Sender<()>,
     clock: Arc<HlcClock>,
     sync_node_id: RwLock<String>,
+    /// Wrong sign-ins by address, whatever account they named (this node's
+    /// own count; see [`IpFailures`]).
+    ip_failures: IpFailures,
+}
+
+/// Wrong sign-ins an address may make in [`IP_WINDOW`], whatever accounts
+/// they name, before it may not sign in at all for [`IP_LOCK`]: the lock of
+/// each account does not stop one address from trying a few passwords on
+/// many accounts. An IPv6 address counts with its /64.
+const IP_FREE_FAILURES: u32 = 20;
+const IP_WINDOW: i64 = 15 * 60;
+const IP_LOCK: i64 = 15 * 60;
+/// At most so many addresses are counted; past it, those not counting toward
+/// a lock go first.
+const IP_TRACKED: usize = 10_000;
+
+#[derive(Default)]
+struct IpFailures(Mutex<HashMap<String, (i64, u32, i64)>>);
+
+impl IpFailures {
+    fn key(ip: &str) -> Option<String> {
+        match ip.parse::<std::net::IpAddr>().ok()?.to_canonical() {
+            std::net::IpAddr::V4(v4) => Some(v4.to_string()),
+            std::net::IpAddr::V6(v6) => {
+                let s = v6.segments();
+                Some(format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3]))
+            }
+        }
+    }
+
+    /// Seconds the address must still wait, if it is locked out.
+    fn locked(&self, ip: &str, now: i64) -> Option<i64> {
+        let key = Self::key(ip)?;
+        let map = self.0.lock().unwrap();
+        map.get(&key).map(|&(_, _, until)| until - now).filter(|&left| left > 0)
+    }
+
+    fn failed(&self, ip: &str, now: i64) {
+        let Some(key) = Self::key(ip) else { return };
+        let mut map = self.0.lock().unwrap();
+        if map.len() >= IP_TRACKED && !map.contains_key(&key) {
+            map.retain(|_, (since, _, until)| *until > now || now - *since < IP_WINDOW);
+            if map.len() >= IP_TRACKED {
+                map.retain(|_, (_, count, until)| *until > now || *count >= IP_FREE_FAILURES / 2);
+            }
+            if map.len() >= IP_TRACKED {
+                return;
+            }
+        }
+        let entry = map.entry(key).or_insert((now, 0, 0));
+        if now - entry.0 >= IP_WINDOW {
+            *entry = (now, 0, entry.2);
+        }
+        entry.1 += 1;
+        if entry.1 >= IP_FREE_FAILURES {
+            entry.2 = now + IP_LOCK;
+        }
+    }
+
+    fn succeeded(&self, ip: &str) {
+        if let Some(key) = Self::key(ip) {
+            self.0.lock().unwrap().remove(&key);
+        }
+    }
 }
 
 fn stamp_acc(d: &mut Data, clock: &HlcClock, node: &str, deleted: bool) -> SyncMeta {
@@ -1143,6 +1207,7 @@ impl Accounts {
             changed: tokio::sync::watch::channel(()).0,
             clock,
             sync_node_id: RwLock::new(sync_node_id),
+            ip_failures: IpFailures::default(),
         }
     }
 
@@ -1172,6 +1237,7 @@ impl Accounts {
             changed: tokio::sync::watch::channel(()).0,
             clock,
             sync_node_id: RwLock::new(sync_node_id),
+            ip_failures: IpFailures::default(),
         }
     }
 
@@ -1524,6 +1590,9 @@ impl Accounts {
     /// off the async threads.)
     pub fn login(&self, email: &str, password: &str, client: &Client) -> Result<Login, AuthError> {
         self.check_writable()?;
+        if let Some(left) = self.ip_failures.locked(&client.ip, now()) {
+            return Err(AuthError::locked(left));
+        }
         let email = email.trim().to_ascii_lowercase();
         let found = {
             let data = self.data.lock().unwrap();
@@ -1532,12 +1601,18 @@ impl Accounts {
         let Some((id, hash, locked_until)) = found else {
             // the same work as for a user that exists, so that the time taken says nothing
             PasswordHash { salt: b64(&[0u8; 16]), rounds: KDF_ROUNDS, hash: b64(&[0u8; 32]) }.matches(password);
+            self.ip_failures.failed(&client.ip, now());
             return Err(AuthError::credentials());
         };
         if locked_until > now() {
             return Err(AuthError::locked(locked_until - now()));
         }
         let right = hash.matches(password);
+        if right {
+            self.ip_failures.succeeded(&client.ip);
+        } else {
+            self.ip_failures.failed(&client.ip, now());
+        }
         let node = self.sync_node();
         let outcome = {
             let mut data = self.data.lock().unwrap();
@@ -3162,6 +3237,31 @@ mod tests {
 
     fn client() -> Client {
         Client { ip: "198.51.100.7".into(), agent: "tests".into() }
+    }
+
+    #[test]
+    fn one_address_that_tries_many_accounts_is_locked_out_of_all_of_them() {
+        let a = accounts();
+        a.create_user("owner@example.com", Role::Admin, Some("a good password"), "owner@example.com", &client()).unwrap();
+        let spray = Client { ip: "2001:db8:1:2:aaaa::1".into(), agent: "tests".into() };
+        // a few passwords on many accounts: no account is locked, the address is
+        for i in 0..IP_FREE_FAILURES {
+            let email = if i % 5 == 0 { "owner@example.com".to_string() } else { format!("nobody{i}@example.com") };
+            assert_eq!(a.login(&email, "guess", &spray).unwrap_err().code, 2001, "attempt {i}");
+        }
+        let err = a.login("owner@example.com", "a good password", &spray).unwrap_err();
+        assert_eq!((err.status, err.code), (429, 2002), "the right password too, from that address");
+        // the rest of its /64 with it; another address is not held up
+        let neighbour = Client { ip: "2001:db8:1:2:bbbb::9".into(), agent: "tests".into() };
+        assert_eq!(a.login("owner@example.com", "a good password", &neighbour).unwrap_err().code, 2002);
+        assert!(matches!(a.login("owner@example.com", "a good password", &client()).unwrap(), Login::Session(..)));
+        // a right password before the limit clears the address's count
+        let other = Client { ip: "203.0.113.5".into(), agent: "tests".into() };
+        for _ in 0..IP_FREE_FAILURES - 1 {
+            a.login("nobody@example.com", "guess", &other).unwrap_err();
+        }
+        assert!(matches!(a.login("owner@example.com", "a good password", &other).unwrap(), Login::Session(..)));
+        assert_eq!(a.login("nobody@example.com", "guess", &other).unwrap_err().code, 2001);
     }
 
     fn principal(accounts: &Accounts, token: &str) -> Principal {

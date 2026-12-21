@@ -1128,6 +1128,7 @@ async fn answer(shared: &Shared, mut req: Request<Incoming>) -> Response<Body> {
         sni: o.origin_server_name.clone().unwrap_or(svc_host),
         host_header: o.http_host_header.clone().unwrap_or_else(|| host.clone()),
         h2: false,
+        h2_offer: false,
         block_private_ips: false,
         block_fleet: false,
         relay: Vec::new(),
