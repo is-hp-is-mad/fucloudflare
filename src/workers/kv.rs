@@ -70,6 +70,11 @@ struct KvIndex {
     entry_tombstones: BTreeMap<String, BTreeMap<String, SyncMeta>>,
     /// Where each namespace's primary is (crate::sync::storage).
     placements: BTreeMap<String, Placement>,
+    /// Keys dropped here because they had long expired (see
+    /// `sweep_expired`): `(namespace_id, key)` -> the stamp they had and when
+    /// they were dropped, so that an older value of the key that a peer
+    /// still holds does not come back with a delta. Kept [`SWEPT_KEPT_SECS`].
+    swept: BTreeMap<String, BTreeMap<String, (SyncMeta, u64)>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +124,8 @@ fn now_iso() -> String {
 /// How long past its expiration a key is still kept (and taken in from a
 /// peer), so that nodes whose clocks differ a little agree on what is gone.
 const EXPIRED_GRACE_SECS: u64 = 3600;
+/// How long the stamp of a key dropped for having expired is kept.
+const SWEPT_KEPT_SECS: u64 = 30 * 86_400;
 /// How often each node drops its long-expired keys.
 pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -855,29 +862,36 @@ impl KvStore {
     /// with a TTL (sessions, sign-in codes) stayed in the index for good and
     /// every write rewrote an index that only grew.
     pub fn sweep_expired(&self) -> usize {
-        let cutoff = now_secs().saturating_sub(EXPIRED_GRACE_SECS);
+        let now = now_secs();
+        let cutoff = now.saturating_sub(EXPIRED_GRACE_SECS);
         let _w = self.write_lock.lock().unwrap();
         let mut idx = self.index.lock().unwrap().clone();
-        let mut gone: Vec<(String, String)> = Vec::new();
+        let mut gone: Vec<(String, String, SyncMeta)> = Vec::new();
         for (ns_id, entries) in idx.entries.iter_mut() {
             entries.retain(|key, e| {
                 let keep = !e.expiration.is_some_and(|exp| exp <= cutoff);
                 if !keep {
-                    gone.push((ns_id.clone(), key.clone()));
+                    gone.push((ns_id.clone(), key.clone(), e.sync.clone()));
                 }
                 keep
             });
         }
-        if gone.is_empty() {
+        let stale_swept = idx.swept.values().flat_map(|m| m.values()).any(|(_, at)| now.saturating_sub(*at) > SWEPT_KEPT_SECS);
+        if gone.is_empty() && !stale_swept {
             return 0;
         }
         idx.entries.retain(|_, m| !m.is_empty());
+        for (ns_id, key, sync) in &gone {
+            idx.swept.entry(ns_id.clone()).or_default().insert(key.clone(), (sync.clone(), now));
+        }
+        idx.swept.values_mut().for_each(|m| m.retain(|_, (_, at)| now.saturating_sub(*at) <= SWEPT_KEPT_SECS));
+        idx.swept.retain(|_, m| !m.is_empty());
         if let Err(e) = self.save_index_snapshot(&idx) {
             tracing::warn!("kv: expired keys not dropped, the index could not be saved: {e}");
             return 0;
         }
         *self.index.lock().unwrap() = idx;
-        for (ns_id, key) in &gone {
+        for (ns_id, key, _) in &gone {
             self.remove_blob(ns_id, key);
         }
         gone.len()
@@ -1200,16 +1214,27 @@ impl SyncProvider for KvStore {
             if !idx.namespaces.contains_key(&e.ns_id) {
                 continue;
             }
-            // long expired: dropped here already, or about to be (sweep_expired)
-            if e.expiration.is_some_and(|exp| exp <= now_secs().saturating_sub(EXPIRED_GRACE_SECS)) {
-                continue;
-            }
             let tomb = idx.entry_tombstones.get(&e.ns_id).and_then(|m| m.get(&e.key));
             if tomb.is_some_and(|t| !e.sync.wins_over(t)) {
                 continue;
             }
+            // a value older than one dropped here for having expired does not come back
+            let swept = idx.swept.get(&e.ns_id).and_then(|m| m.get(&e.key));
+            if swept.is_some_and(|(m, _)| !e.sync.wins_over(m)) {
+                continue;
+            }
             let cur = idx.entries.get(&e.ns_id).and_then(|m| m.get(&e.key)).map(|x| &x.sync);
             if cur.is_none_or(|c| e.sync.wins_over(c)) {
+                // newer, but long expired: what this node holds of the key is out of date
+                // all the same, so it goes, and the newer stamp is kept (as sweep_expired does)
+                if e.expiration.is_some_and(|exp| exp <= now_secs().saturating_sub(EXPIRED_GRACE_SECS)) {
+                    if idx.entries.get_mut(&e.ns_id).and_then(|m| m.remove(&e.key)).is_some() {
+                        self.remove_blob(&e.ns_id, &e.key);
+                    }
+                    idx.swept.entry(e.ns_id.clone()).or_default().insert(e.key.clone(), (e.sync.clone(), now_secs()));
+                    changed = true;
+                    continue;
+                }
                 // one value that cannot be read holds up none of the others
                 let Ok(bytes) = B64.decode(&e.value_b64) else {
                     tracing::warn!("kv sync: value of a key in namespace {} cannot be read: left out", e.ns_id);
@@ -1422,6 +1447,28 @@ mod tests {
         let idx = b.index.lock().unwrap().clone();
         assert!(!idx.entries[&ns.id].contains_key("old"));
         assert!(idx.entries[&ns.id].contains_key("just") && idx.entries[&ns.id].contains_key("keep"));
+
+        // a node that still holds an older value of a key that has since expired long
+        // ago does not keep serving that older value, and does not take it back
+        let c = KvStore::open_ephemeral_writable(Arc::new(HlcClock::default()), "us".into());
+        let ns2 = a.create_namespace("codes").unwrap();
+        a.put(&ns2.id, "k", b"v1", None, None, None).unwrap();
+        c.merge_delta(&a.export_since(0, None).unwrap(), &clk).unwrap();
+        let older = a.export_since(0, None).unwrap();
+        a.put(&ns2.id, "k", b"v2", None, Some(3600), None).unwrap();
+        {
+            let mut idx = a.index.lock().unwrap();
+            idx.entries.get_mut(&ns2.id).unwrap().get_mut("k").unwrap().expiration = Some(now_secs() - EXPIRED_GRACE_SECS - 60);
+        }
+        c.merge_delta(&a.export_since(0, None).unwrap(), &clk).unwrap();
+        assert!(c.get_with_metadata(&ns2.id, "k").unwrap().is_none(), "v1 is gone");
+        assert!(!c.index.lock().unwrap().entries.get(&ns2.id).is_some_and(|m| m.contains_key("k")));
+        c.merge_delta(&older, &clk).unwrap();
+        assert!(!c.index.lock().unwrap().entries.get(&ns2.id).is_some_and(|m| m.contains_key("k")), "the older value does not come back");
+        // the same on the node that swept it
+        assert_eq!(a.sweep_expired(), 1);
+        a.merge_delta(&older, &clk).unwrap();
+        assert!(!a.index.lock().unwrap().entries.get(&ns2.id).is_some_and(|m| m.contains_key("k")));
     }
 
     #[test]

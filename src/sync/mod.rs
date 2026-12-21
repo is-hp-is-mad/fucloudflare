@@ -470,6 +470,8 @@ pub struct PeerSync {
     /// Since when traffic figures and security events have waited to be told
     /// (see [`Held`]).
     held: std::sync::Mutex<Held>,
+    /// The next report takes all that is held (see [`PeerSync::tell_held_now`]).
+    tell_all: AtomicBool,
     /// Where the cursors are kept (see crate::sync::cursors); none on an
     /// accelerate node, which keeps nothing and so pulls everything anew.
     cursor_file: std::sync::OnceLock<PathBuf>,
@@ -530,6 +532,7 @@ impl PeerSync {
             report_seq: std::sync::atomic::AtomicU64::new(0),
             pending_telemetry: Mutex::new(None),
             held: Default::default(),
+            tell_all: AtomicBool::new(false),
             cursor_file: Default::default(),
             cursors_dirty: AtomicBool::new(false),
             last_told_usage: Mutex::new(None),
@@ -1297,7 +1300,19 @@ impl PeerSync {
     /// This node's report, when one is due, and the usage it tells of.
     /// With them, the status it tells less its volatile parts, when it tells
     /// it (see [`STATUS_EVERY`]).
+    /// Before the process stops or starts over: tell the peers, within
+    /// `timeout`, what is held back (traffic figures, security events, web
+    /// analytics), which would otherwise be lost with the process.
+    pub async fn tell_held_now(&self, timeout: Duration) {
+        if self.peers.is_empty() || self.role.is_accelerate() {
+            return;
+        }
+        self.tell_all.store(true, Ordering::Relaxed);
+        let _ = tokio::time::timeout(timeout, self.push_all(true)).await;
+    }
+
     async fn build_telemetry_if_due(&self, force: bool) -> Option<(crate::reports::Report, crate::limits::Usage, Option<Value>)> {
+        let force = force || self.tell_all.swap(false, Ordering::Relaxed);
         let elapsed = self.last_report_at.lock().await.elapsed();
         // past its DNS threshold a node reports less often: the reports are its traffic too
         // (crate::limits), and not one the visitors need (still within the minute that
@@ -1321,13 +1336,16 @@ impl PeerSync {
                 p
             }
             None => {
+                // an accelerate node keeps nothing on disk: what it holds back would be lost
+                // with the process, so it holds nothing
                 let (stats_due, events_due) = self.held.lock().unwrap().due(
                     std::time::Instant::now(),
                     self.edge.stats.outbox_minutes() + self.edge.web_analytics.outbox_len(),
                     self.edge.waf.outbox_len(),
-                    force,
+                    force || self.role.is_accelerate(),
                 );
-                web_due = stats_due;
+                // more web analytics than one report carries: the rest goes with the next ones
+                web_due = stats_due || self.edge.web_analytics.outbox_len() > crate::edge::webanalytics::REPORT_BATCH;
                 Unsent {
                     stats: if stats_due { self.edge.stats.take_outbox() } else { HashMap::new() },
                     events: if events_due { self.edge.waf.take_outbox() } else { Vec::new() },

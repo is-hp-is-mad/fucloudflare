@@ -1622,13 +1622,16 @@ async fn main() -> anyhow::Result<()> {
     // keeping the listeners open meanwhile (see handoff)
     #[cfg(unix)]
     {
-        let (edge, updater, telemetry, accounts) = (edge.clone(), updater.clone(), telemetry.clone(), accounts.clone());
+        let (edge, updater, telemetry, accounts, sync) = (edge.clone(), updater.clone(), telemetry.clone(), accounts.clone(), sync.clone());
         tokio::spawn(async move {
             use tokio::signal::unix::{signal, SignalKind};
             let Ok(mut usr2) = signal(SignalKind::user_defined2()) else { return };
             while usr2.recv().await.is_some() {
                 tracing::info!("SIGUSR2: starting over as the installed binary; the listeners stay open");
                 edge.leave(true, HANDOVER_GRACE).await;
+                if let Some(s) = &sync {
+                    s.tell_held_now(HELD_TOLD_WITHIN).await;
+                }
                 if !accel {
                     telemetry.save_async().await;
                     let acc = accounts.clone();
@@ -1683,7 +1686,7 @@ async fn main() -> anyhow::Result<()> {
         mail,
         outbound,
         role,
-        sync,
+        sync: sync.clone(),
         providers: vec![kv_store.clone(), d1_store.clone()],
         edge,
         views: Default::default(),
@@ -1713,6 +1716,9 @@ async fn main() -> anyhow::Result<()> {
             edge_at_stop.leave(false, STOP_GRACE).await;
         })
         .await?;
+    if let Some(s) = &sync {
+        s.tell_held_now(HELD_TOLD_WITHIN).await;
+    }
     if !accel {
         telemetry.save_async().await;
         let acc = accounts.clone();
@@ -1720,6 +1726,10 @@ async fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// How long the peers get to take what this node held back of its
+/// figures and events, before it stops or starts over.
+const HELD_TOLD_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long requests under way get to finish before the process turns
 /// into the next binary (it keeps the listeners: nobody is refused).
