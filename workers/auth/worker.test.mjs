@@ -2061,3 +2061,213 @@ test("OpenID Connect: an app made by fucf, signed in to the way Komari's generic
   assert.ok(!page.includes(`data-act="client-secret-reset" data-id="${pub2.client_id}"`));
   assert.ok(!page.includes(`data-act="client-secret-reset" data-id="dashboard-fucloudflare"`));
 });
+
+// ---- "This site only": a sign-in for one authorization request ----
+
+// What an app's request, opened by `cookie` (nobody when empty), waits for.
+async function waitingRequest(w, cookie = "", extra = {}) {
+  const res = await w.authorize(cookie, extra);
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  const pending = /\/authorize\?pending=([A-Za-z0-9_-]{20,})/.exec(html)[1];
+  return { html, pending, at: "/authorize?pending=" + pending };
+}
+const onceLogin = (w, username, returnTo, cookie = "") => w.call("/login/password", { method: "POST",
+  headers: Object.assign({ "content-type": "application/json", origin: w.base }, cookie ? { cookie } : {}),
+  body: JSON.stringify({ identifier: username, password: "a long password here", once: true, return_to: returnTo }) });
+const sessionsIn = async (w) => (await w.env.AUTH_KV.list({ prefix: "session:" })).keys.length;
+
+test("This site only: the sign-in answers one app's request, opens nothing else, and ends with the answer", async () => {
+  const w = policyWorld();
+  await w.reg("alice");
+  const before = await sessionsIn(w);
+  const req = await waitingRequest(w);
+  assert.ok(req.html.includes('id="once"') && req.html.includes("仅授权本网站") && !/id="once"[^>]*checked/.test(req.html), "offered, not ticked");
+  assert.ok(req.html.includes("fucloudflare Dashboard"), "says which app it is for");
+  assert.ok(!(await (await w.call("/login")).text()).includes('id="once"'), "no app waits: nothing to offer");
+
+  const res = await onceLogin(w, "alice", req.at);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).redirect, req.at);
+  assert.equal(extractCookie(res, "fucf_auth_sid"), "", "no session of this service");
+  const set = res.headers.get("set-cookie");
+  assert.match(set, /^fucf_auth_once_[0-9a-f]{16}=[A-Za-z0-9_-]+; Path=\/; HttpOnly; SameSite=Lax; Max-Age=600; Secure$/);
+  const once = set.split(";")[0];
+
+  // it is nobody anywhere else, whatever cookie carries it
+  for (const c of [once, "fucf_auth_sid=" + once.split("=")[1]]) {
+    assert.equal((await w.call("/account", { headers: { cookie: c } })).status, 302, "not the account page");
+    assert.ok((await (await w.authorize(c)).text()).includes('id="form-login"'), "not another request");
+    for (const path of ["/register/passkey/begin", "/account/totp/disable", "/account/mfa/always"]) {
+      assert.equal((await w.call(path, { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: c }, body: JSON.stringify({ pending_id: req.pending }) })).status, 401, path);
+    }
+  }
+  const uid = (await w.env.AUTH_DB.prepare("SELECT id FROM users WHERE username = 'alice'").first()).id;
+  assert.equal((await w.env.AUTH_KV.list({ prefix: `sess_idx:${uid}:` })).keys.length, 1, "not listed as a session");
+
+  // the answer: a code for the app, and the sign-in is over
+  const done = await w.call(req.at, { headers: { cookie: once } });
+  assert.ok(w.codeOf(done));
+  assert.ok(done.headers.get("set-cookie").startsWith(once.split("=")[0] + "=; ") && done.headers.get("set-cookie").includes("Max-Age=0"));
+  assert.equal(await sessionsIn(w), before, "its entry is gone");
+  assert.ok((await (await w.authorize(once)).text()).includes('id="form-login"'), "the next app asks to sign in");
+
+  // the code works like any other
+  const tok = await w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({
+    grant_type: "authorization_code", code: w.codeOf(done), client_id: "dashboard-fucloudflare",
+    redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback", code_verifier: "verifier-verifier-verifier-verifier-1" }).toString() });
+  assert.equal(tok.status, 200);
+
+  // asked for with no request to answer (or one that is gone): refused, never an ordinary sign-in
+  for (const to of ["/account", req.at, "/authorize", "https://evil.example/authorize?pending=" + req.pending]) {
+    const no = await onceLogin(w, "alice", to);
+    assert.equal(no.status, 400, to);
+    assert.equal((await no.json()).error, "request_expired");
+    assert.equal(no.headers.get("set-cookie"), null);
+  }
+  assert.ok(!(await (await w.call("/login?once=1&return_to=" + encodeURIComponent(req.at))).text()).includes('id="once"'), "nor offered for a request that is gone");
+  // not ticked: an ordinary sign-in, as before
+  assert.ok(await w.login("alice"));
+});
+
+test("This site only: the consent screen says so and remembers nothing; allow and deny both end it; two requests at once keep apart", async () => {
+  const w = policyWorld();
+  await w.reg("alice");
+  await w.env.AUTH_DB.prepare("UPDATE oauth_clients SET trusted = 0").run();
+  const consent = (cookie, page, fields) => w.call("/authorize/consent", { method: "POST", headers: { cookie, origin: w.base, "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(Object.assign({ pending_id: /name="pending_id"\s+value="([^"]+)"/.exec(page)[1], csrf_token: /name="csrf_token"\s+value="([^"]*)"/.exec(page)[1] }, fields)).toString() });
+
+  const a = await waitingRequest(w), b = await waitingRequest(w);
+  const ca = (await onceLogin(w, "alice", a.at)).headers.get("set-cookie").split(";")[0];
+  const cb = (await onceLogin(w, "alice", b.at, ca)).headers.get("set-cookie").split(";")[0];
+  assert.notEqual(ca.split("=")[0], cb.split("=")[0]);
+  assert.ok((await (await w.call(b.at, { headers: { cookie: ca } })).text()).includes('id="form-login"'), "the first one's sign-in does not answer the second");
+  const both = ca + "; " + cb;
+  const page = await (await w.call(a.at, { headers: { cookie: both } })).text();
+  assert.ok(page.includes("/authorize/consent") && page.includes("不会保持 fucloudflare 登录") && !page.includes('name="remember"'));
+
+  const yes = await consent(both, page, { decision: "allow", remember: "1" });
+  assert.ok(w.codeOf(yes));
+  assert.ok(!yes.headers.get("set-cookie").includes("fucf_cs_"), "a tick sent anyway changes nothing");
+  assert.ok(yes.headers.get("set-cookie").startsWith(ca.split("=")[0] + "=;"));
+  assert.equal(await w.env.AUTH_KV.get("session:" + ca.split("=")[1]), null);
+  assert.ok(await w.env.AUTH_KV.get("session:" + cb.split("=")[1]), "the other one goes on");
+
+  const no = await consent(both, await (await w.call(b.at, { headers: { cookie: both } })).text(), { decision: "deny" });
+  assert.equal(new URL(no.headers.get("location")).searchParams.get("error"), "access_denied");
+  assert.equal(await w.env.AUTH_KV.get("session:" + cb.split("=")[1]), null);
+  assert.ok(no.headers.get("set-cookie").startsWith(cb.split("=")[0] + "=;"));
+});
+
+test("This site only: with prompt=login the session already open is neither used nor touched", async () => {
+  const w = policyWorld();
+  const alice = await w.reg("alice");
+  await w.reg("bob");
+  const req = await waitingRequest(w, alice, { prompt: "login" });
+  const once = (await onceLogin(w, "bob", req.at, alice)).headers.get("set-cookie").split(";")[0];
+  const done = await w.call(req.at, { headers: { cookie: alice + "; " + once } });
+  const code = JSON.parse(await w.env.AUTH_KV.get("auth_code:" + w.codeOf(done)));
+  assert.equal(code.user_id, (await w.env.AUTH_DB.prepare("SELECT id FROM users WHERE username = 'bob'").first()).id);
+  assert.ok(!done.headers.get("set-cookie").includes("fucf_auth_sid"));
+  assert.ok((await (await w.call("/account", { headers: { cookie: alice } })).text()).includes("alice@example.com"), "alice is still signed in");
+});
+
+test("This site only: the second step (a code, setting one up) and an app that does not let the account in", async () => {
+  const w = policyWorld();
+  await w.reg("alice");
+  await w.env.AUTH_DB.prepare("UPDATE oauth_clients SET mfa_policy = 'required'").run();
+  const req = await waitingRequest(w);
+  const once = (await onceLogin(w, "alice", req.at)).headers.get("set-cookie").split(";")[0];
+  const toMfa = await w.call(req.at, { headers: { cookie: once } });
+  const mfa = await (await w.follow(once, toMfa)).text();
+  assert.ok(mfa.includes("设置验证器应用"));
+  const post = (cookie, csrf, path, data) => w.call(path, { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie, "x-csrf-token": csrf }, body: JSON.stringify(data) });
+  const csrf = /var csrf = "([^"]+)"/.exec(mfa)[1];
+  assert.equal((await post(once, csrf, "/account/totp/setup", {})).status, 401, "only for its own request");
+  const setup = await (await post(once, csrf, "/account/totp/setup", { pending_id: req.pending })).json();
+  const step = Math.floor(Date.now() / 1000 / 30);
+  assert.equal((await post(once, csrf, "/account/totp/confirm", { code: await totpFor(setup.secret, step), pending_id: req.pending })).status, 200);
+  assert.ok(w.codeOf(await w.call(req.at, { headers: { cookie: once } })));
+
+  const req2 = await waitingRequest(w);
+  const once2 = (await onceLogin(w, "alice", req2.at)).headers.get("set-cookie").split(";")[0];
+  const mfa2 = await (await w.follow(once2, await w.call(req2.at, { headers: { cookie: once2 } }))).text();
+  const ok = await post(once2, /var csrf = "([^"]+)"/.exec(mfa2)[1], "/mfa/verify", { pending_id: req2.pending, method: "totp", code: await totpFor(setup.secret, step + 1) });
+  assert.equal(ok.status, 200);
+  assert.ok(w.codeOf(await w.call(req2.at, { headers: { cookie: once2 } })));
+
+  // not on the app's list: "another account" ends this sign-in and comes back to the same request, still ticked
+  await w.env.AUTH_DB.prepare("UPDATE oauth_clients SET mfa_policy = 'off', allow_all = 0, allow_list = '[\"bob\"]'").run();
+  await w.reg("bob");
+  const req3 = await waitingRequest(w);
+  const once3 = (await onceLogin(w, "alice", req3.at)).headers.get("set-cookie").split(";")[0];
+  const denied = await w.call(req3.at, { headers: { cookie: once3 } });
+  assert.equal(denied.status, 403);
+  const html = await denied.text();
+  const other = (csrf3) => w.call("/logout", { method: "POST", headers: { cookie: once3, origin: w.base, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ pending_id: /name="pending_id" value="([^"]+)"/.exec(html)[1], csrf_token: csrf3 }).toString() });
+  assert.equal((await other("nope")).status, 403);
+  const out = await other(/name="csrf_token" value="([^"]+)"/.exec(html)[1]);
+  assert.equal(out.status, 302);
+  assert.equal(await w.env.AUTH_KV.get("session:" + once3.split("=")[1]), null);
+  assert.match(await (await w.follow("", out)).text(), /id="once"[^>]*checked/);
+  const bob = (await onceLogin(w, "bob", req3.at)).headers.get("set-cookie").split(";")[0];
+  assert.ok(w.codeOf(await w.call(req3.at, { headers: { cookie: bob } })));
+});
+
+test("This site only: through a provider it signs in for the request and links nothing to the account open here", async () => {
+  const w = policyWorld({ LINUXDO_CLIENT_ID: "ld", LINUXDO_CLIENT_SECRET: "ld-secret" });
+  const alice = await w.reg("alice");
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => new Response(JSON.stringify(String(url).includes("/oauth2/token") ? { access_token: "t" } : { id: 901, username: "lduser", name: "LD" }), { status: 200 });
+  try {
+    const req = await waitingRequest(w, alice, { prompt: "login" });
+    assert.ok(req.html.includes("data-provider"));
+    const start = await w.call("/login/oauth/linuxdo?once=1&return_to=" + encodeURIComponent(req.at), { headers: { cookie: alice } });
+    const state = new URL(start.headers.get("location")).searchParams.get("state");
+    // back without the binder: the sign-in page again, for the same request and still ticked
+    const lost = await w.call(`/login/oauth/linuxdo/callback?code=c&state=${state}`, { headers: { cookie: alice } });
+    const again = await (await w.follow(alice, lost)).text();
+    assert.match(again, /id="once"[^>]*checked/);
+    assert.ok(again.includes("fucloudflare Dashboard") && /href="\/login\/oauth\/linuxdo\?[^"]*once=1/.test(again));
+
+    const cb = await w.call(`/login/oauth/linuxdo/callback?code=c&state=${state}`, { headers: { cookie: alice + "; " + extractCookie(start, "fucf_auth_ext") } });
+    assert.equal(cb.status, 302);
+    assert.equal(extractCookie(cb, "fucf_auth_sid"), "");
+    const once = /fucf_auth_once_[0-9a-f]+=[^;]+/.exec(cb.headers.get("set-cookie"))[0];
+    const fed = await w.env.AUTH_DB.prepare("SELECT user_id FROM federated_identities WHERE id = 'linuxdo:901'").first();
+    const aliceId = (await w.env.AUTH_DB.prepare("SELECT id FROM users WHERE username = 'alice'").first()).id;
+    assert.notEqual(fed.user_id, aliceId);
+    const done = await w.call(req.at, { headers: { cookie: alice + "; " + once } });
+    assert.equal(JSON.parse(await w.env.AUTH_KV.get("auth_code:" + w.codeOf(done))).user_id, fed.user_id);
+    assert.equal((await w.call("/login/oauth/linuxdo?once=1&return_to=%2Faccount")).status, 400);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("This site only: the newest sign-in for a request answers it, and none outlives its request", async () => {
+  const w = policyWorld();
+  await w.reg("alice");
+  await w.reg("bob");
+  await w.env.AUTH_DB.prepare("UPDATE oauth_clients SET mfa_policy = 'required'").run();
+  const req = await waitingRequest(w);
+  const jar = (res) => (res.headers.getSetCookie() || []).map((c) => c.split(";")[0]);
+  const [once] = jar(await onceLogin(w, "alice", req.at));
+  // back to the sign-in page, the box cleared, another account: that one answers
+  const plain = await w.call("/login/password", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: once },
+    body: JSON.stringify({ identifier: "bob", password: "a long password here", return_to: req.at }) });
+  const set = jar(plain);
+  assert.equal(set[0], once.split("=")[0] + "=", "the earlier one's cookie goes");
+  assert.ok(set[1].startsWith("fucf_auth_sid="));
+  assert.equal(await w.env.AUTH_KV.get("session:" + once.split("=")[1]), null);
+  const page = await (await w.call("/mfa?pending=" + req.pending, { headers: { cookie: once + "; " + set[1] } })).text();
+  assert.ok(page.includes("bob@example.com") && !page.includes("alice@example.com"));
+
+  // the request gone, a sign-in made for it can do nothing more
+  const req2 = await waitingRequest(w);
+  const [once2] = jar(await onceLogin(w, "alice", req2.at));
+  const csrf = /var csrf = "([^"]+)"/.exec(await (await w.call("/mfa?pending=" + req2.pending, { headers: { cookie: once2 } })).text())[1];
+  await w.env.AUTH_KV.delete("pending_auth:" + req2.pending);
+  const setup = await w.call("/account/totp/setup", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: once2, "x-csrf-token": csrf }, body: JSON.stringify({ pending_id: req2.pending }) });
+  assert.equal(setup.status, 401);
+});

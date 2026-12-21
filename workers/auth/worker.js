@@ -26,6 +26,9 @@
 //   GET  /healthz
 
 const COOKIE_SID = "fucf_auth_sid";
+// a sign-in for one authorization request only ("this site only" on the
+// sign-in page) has a cookie of its own, named after that request
+const COOKIE_ONCE = "fucf_auth_once_";
 const COOKIE_EXT_STATE = "fucf_auth_ext";
 const SESSION_TTL = 86400 * 7; // 7 days
 const CODE_TTL = 300; // 5 minutes
@@ -693,7 +696,8 @@ function securityHeaders(extra) {
       "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https: http:;",
   });
   if (extra) {
-    Object.keys(extra).forEach((k) => h.set(k, extra[k]));
+    // a list (several cookies) is one header field each
+    Object.keys(extra).forEach((k) => Array.isArray(extra[k]) ? extra[k].forEach((v) => h.append(k, v)) : h.set(k, extra[k]));
   }
   return h;
 }
@@ -801,9 +805,7 @@ async function parseRequestParams(request) {
   return out;
 }
 
-async function getSession(request, env) {
-  const cookies = parseCookies(request);
-  const sid = cookies[COOKIE_SID];
+async function loadSession(env, sid) {
   if (!sid) return null;
   const sess = await env.AUTH_KV.get("session:" + sid, { type: "json" });
   if (!sess || !sess.user_id) return null;
@@ -816,11 +818,87 @@ async function getSession(request, env) {
   return { sid, sess, user };
 }
 
-async function createSession(env, request, userId, amr = ["pwd"]) {
+// Who is signed in. With `pendingId`, for the steps that answer that
+// authorization request: a sign-in made for it alone comes first, whatever
+// session this browser has besides. Without it such a sign-in is nobody:
+// it opens no account page and answers no other request.
+async function getSession(request, env, pendingId = "") {
+  const cookies = parseCookies(request);
+  if (pendingId) {
+    const once = await loadSession(env, cookies[await onceCookieName(pendingId)]);
+    if (once && once.sess.once === pendingId && (await env.AUTH_KV.get("pending_auth:" + pendingId))) return once;
+  }
+  const session = await loadSession(env, cookies[COOKIE_SID]);
+  return session && !session.sess.once ? session : null;
+}
+
+// ---- "This site only": a sign-in for one authorization request ----
+//
+// The person signs in to answer the request of one app and stays signed out
+// of this service: the session is bound to that request, is good for no
+// longer than the request, is not listed on the account page, and ends (its
+// entry and its cookie) with the answer, yes or no. The session the browser
+// may already have here is neither used nor touched.
+
+async function onceCookieName(pendingId) {
+  return COOKIE_ONCE + (await sha256Hex("once:" + pendingId)).slice(0, 16);
+}
+
+// The authorization request a return_to of ours goes back to, or "".
+function pendingOf(returnTo) {
+  const path = safeReturnTo(returnTo, "");
+  if (!path) return "";
+  const u = new URL(path, "https://placeholder.invalid");
+  return u.pathname === "/authorize" ? u.searchParams.get("pending") || "" : "";
+}
+
+// Whether a sign-in is asked to be for one request only (`once`), and which:
+// { once: "<pending id>" or "" }, or { error } when there is no such request
+// (any more). It is never turned into an ordinary sign-in instead.
+async function onceFor(env, once, returnTo) {
+  if (!(once === true || once === 1 || once === "1")) return { once: "" };
+  const pendingId = pendingOf(returnTo);
+  if (!pendingId || !(await env.AUTH_KV.get("pending_auth:" + pendingId))) {
+    return { error: jsonResponse({ error: "request_expired" }, 400) };
+  }
+  return { once: pendingId };
+}
+
+// Signs `userId` in; the Set-Cookie values that say so to the browser. The
+// newest sign-in answers the request in `returnTo`: one made earlier for that
+// request alone ends here, or it would go on answering in its place.
+async function signIn(env, request, url, userId, amr, once, returnTo) {
+  const cookies = [];
+  const pendingId = pendingOf(returnTo);
+  if (pendingId) {
+    const name = await onceCookieName(pendingId);
+    const old = await loadSession(env, parseCookies(request)[name]);
+    if (old && old.sess.once === pendingId) {
+      await env.AUTH_KV.delete("session:" + old.sid);
+      if (!once) cookies.push(clearCookie(name, url));
+    }
+  }
+  const sid = await createSession(env, request, userId, amr, once);
+  cookies.push(once
+    ? makeCookie(await onceCookieName(once), sid, STATE_TTL, url)
+    : makeCookie(COOKIE_SID, sid, SESSION_TTL, url));
+  return cookies;
+}
+
+// The request is answered: a sign-in made only for it ends here.
+async function endOnce(env, session, url, res) {
+  if (!session.sess.once) return res;
+  await env.AUTH_KV.delete("session:" + session.sid);
+  const headers = new Headers(res.headers);
+  headers.append("set-cookie", clearCookie(await onceCookieName(session.sess.once), url));
+  return new Response(null, { status: res.status, headers }); // always a redirect
+}
+
+async function createSession(env, request, userId, amr = ["pwd"], once = "") {
   const sid = randomToken(24);
   const csrfToken = randomToken(24);
   const now = Math.floor(Date.now() / 1000);
-  const expiresAt = now + SESSION_TTL;
+  const ttl = once ? STATE_TTL : SESSION_TTL;
   const sess = {
     sid,
     csrf_token: csrfToken,
@@ -829,10 +907,11 @@ async function createSession(env, request, userId, amr = ["pwd"]) {
     ua: (request.headers.get("user-agent") || "").slice(0, 120),
     ip: request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "",
     created_at: now,
-    expires_at: expiresAt,
+    expires_at: now + ttl,
   };
-  await env.AUTH_KV.put("session:" + sid, JSON.stringify(sess), { expirationTtl: SESSION_TTL });
-  await env.AUTH_KV.put(`sess_idx:${userId}:${sid}`, JSON.stringify({ sid, ua: sess.ua, ip: sess.ip, created_at: now }), { expirationTtl: SESSION_TTL });
+  if (once) sess.once = once;
+  await env.AUTH_KV.put("session:" + sid, JSON.stringify(sess), { expirationTtl: ttl });
+  if (!once) await env.AUTH_KV.put(`sess_idx:${userId}:${sid}`, JSON.stringify({ sid, ua: sess.ua, ip: sess.ip, created_at: now }), { expirationTtl: ttl });
   return sid;
 }
 
@@ -1158,6 +1237,9 @@ form .wide-btn{margin-top:18px}
 .scopes li:last-child{border-bottom:0}
 .scopes code{font-family:var(--mono);font-size:12px;color:var(--sub)}
 .actions{display:flex;flex-wrap:wrap;gap:10px}.actions button{flex:1;height:42px}
+.once{display:flex;gap:10px;align-items:flex-start;margin:0 0 16px;padding:12px 14px;border:1px solid var(--hairline);border-radius:12px;cursor:pointer}
+.once input{width:16px;height:16px;margin:2px 0 0;flex:none}
+.once small{display:block;margin-top:2px;color:var(--sub);font-weight:400;font-size:12.5px}
 .app{display:flex;align-items:center;gap:12px;margin-bottom:18px}
 .app i{display:grid;place-items:center;width:40px;height:40px;border-radius:10px;background:var(--tint);color:var(--sub);font:500 16px/1 var(--serif);font-style:normal}
 .foot{margin-top:18px;text-align:center;font-size:12.5px;color:var(--placeholder)}
@@ -1193,6 +1275,7 @@ const ERROR_TEXT = {
   forbidden: ["没有权限执行这个操作。", "You are not allowed to do this."],
   session_not_found: ["这个会话已不存在。", "This session no longer exists."],
   invalid_request: ["请求不完整或格式有误。", "The request is incomplete or malformed."],
+  request_expired: ["这次授权请求已过期，请回到应用重新登录。", "This authorization request has expired. Go back to the app and sign in again."],
   registration_closed: ["注册已关闭，请联系管理员。", "Registration is closed. Ask an administrator."],
   oauth_no_cookie: ["这次登录没接上：浏览器回来时没带上开始登录时的记录，可能是在另一个浏览器里打开了登录链接，或者浏览器拦掉了这个网站的 cookie。请在这里重新登录一次。", "This sign-in could not be matched: the browser came back without the note it got when the sign-in started (the link may have opened in another browser, or cookies for this site are blocked). Please sign in again here."],
   oauth_other_browser: ["这次登录是在另一个浏览器或已经过期的页面里开始的，请在这里重新登录一次。", "This sign-in was started in another browser or on a page that has expired. Please sign in again here."],
@@ -1293,7 +1376,9 @@ const B64U_SCRIPT = `
     return new TextEncoder().encode(c).buffer;
   }`;
 
-function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister = true, allowed = [] }) {
+// `once`: "this site only" starts ticked (a sign-in that had it comes back
+// here); the box is shown only when an app's request waits for this sign-in.
+function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister = true, allowed = [], appName = "", canOnce = true, once = false }) {
   // an app that takes only some ways of signing in shows only those
   providers = providers.filter((p) => methodIn(allowed, "oauth:" + p.id));
   const withPasskey = methodIn(allowed, "passkey"), withPassword = methodIn(allowed, "password");
@@ -1301,12 +1386,15 @@ function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister
   const nextTarget = pendingId
     ? `/authorize?pending=${encodeURIComponent(pendingId)}`
     : safeReturnTo(returnTo, "/account");
+  canOnce = canOnce && !!pendingOf(nextTarget);
+  once = once && canOnce;
 
   const oauthButtons = providers.map((p) => {
     const qs = new URLSearchParams();
     qs.set("return_to", nextTarget);
+    if (once) qs.set("once", "1");
     const cls = p.id === "linuxdo" ? "btn wide-btn brandbtn" : "btn wide-btn";
-    return `<a class="${cls}" href="/login/oauth/${encodeURIComponent(p.id)}?${qs.toString()}">${t(`使用 ${p.name} 继续`, `Continue with ${p.name}`)}</a>`;
+    return `<a class="${cls}" data-provider href="/login/oauth/${encodeURIComponent(p.id)}?${qs.toString()}">${t(`使用 ${p.name} 继续`, `Continue with ${p.name}`)}</a>`;
   }).join("\n");
 
   const body = `
@@ -1314,7 +1402,13 @@ function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister
   <h1>${t("登录 fucloudflare", "Sign in to fucloudflare")}</h1>
   <p class="sub">${t("一个账户登录面板及所有接入的应用。", "One account for the dashboard and every connected app.")}</p>
   <div id="auth-err" class="alert${errorMsg ? "" : " hidden"}" role="alert">${errorMsg ? errorText(errorMsg) : ""}</div>
-
+${canOnce ? `
+  <label class="once"><input type="checkbox" id="once" autocomplete="off"${once ? " checked" : ""}>
+    <span>${t("仅授权本网站", "This site only")}
+      <small>${appName
+        ? t(`这次登录只用来授权 ${appName}，不会登录 fucloudflare。下次授权需要重新登录。`, `This sign-in only authorizes ${appName} and does not sign you in to fucloudflare. The next authorization asks you to sign in again.`)
+        : t("这次登录只用来授权当前应用，不会登录 fucloudflare。下次授权需要重新登录。", "This sign-in only authorizes the current app and does not sign you in to fucloudflare. The next authorization asks you to sign in again.")}</small></span></label>
+` : ""}
   <div class="stack">
     ${withPasskey ? `<button type="button" id="btn-passkey" class="pri wide-btn">${KEY_SVG}${t("使用通行密钥登录", "Sign in with a passkey")}</button>` : ""}
     ${oauthButtons}
@@ -1359,6 +1453,18 @@ ${withPassword ? `
   ${B64U_SCRIPT}
   ${ERROR_SCRIPT}
   function busy(btn, on) { btn.disabled = on; }
+  var onceBox = document.getElementById("once");
+  function once() { return !!(onceBox && onceBox.checked); }
+  // the providers' links say it too; pageshow: a page the browser kept comes
+  // back with the box as it was left
+  function syncOnce() {
+    document.querySelectorAll("a[data-provider]").forEach(function(a) {
+      var u = new URL(a.href);
+      if (once()) u.searchParams.set("once", "1"); else u.searchParams.delete("once");
+      a.href = u.pathname + u.search;
+    });
+  }
+  if (onceBox) { onceBox.onchange = syncOnce; window.addEventListener("pageshow", syncOnce); syncOnce(); }
 
   function pick(login) {
     document.getElementById("tab-login").classList.toggle("on", login);
@@ -1385,6 +1491,7 @@ ${withPassword ? `
       var res = await post("/login/password", {
         identifier: document.getElementById("login-id").value,
         password: document.getElementById("login-pw").value,
+        once: once(),
         return_to: nextUrl
       });
       if (!res.ok) return showErr(E(res.d.error, "登录失败", "Sign in failed"));
@@ -1402,6 +1509,7 @@ ${withPassword ? `
         username: document.getElementById("reg-user").value,
         name: document.getElementById("reg-name").value,
         password: document.getElementById("reg-pw").value,
+        once: once(),
         return_to: nextUrl
       });
       if (!res.ok) return showErr(E(res.d.error, "注册失败", "Registration failed"));
@@ -1435,6 +1543,7 @@ ${withPassword ? `
           signature: bufToB64u(cred.response.signature),
           userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : null
         },
+        once: once(),
         return_to: nextUrl
       });
       if (!fin.ok) return showErr(E(fin.d.error, "通行密钥验证失败", "Passkey verification failed"));
@@ -1449,7 +1558,7 @@ ${withPassword ? `
   return renderShell("登录 Sign in", body);
 }
 
-function renderConsentPage({ client, user, scope, pendingId, csrfToken = "", redirectUri = "", canRemember = false }) {
+function renderConsentPage({ client, user, scope, pendingId, csrfToken = "", redirectUri = "", canRemember = false, once = false }) {
   let scopes = scope.split(/\s+/).filter(Boolean);
   // a plain OAuth 2 request (no `openid`) is given everything (see
   // userClaims), so that is what the page lists
@@ -1476,6 +1585,7 @@ function renderConsentPage({ client, user, scope, pendingId, csrfToken = "", red
   <p style="margin:0 0 10px;font-size:13.5px">${t("它将能够：", "It will be able to:")}</p>
   <ul class="scopes">${items}</ul>
   ${backTo ? `<p class="sub" style="margin:0 0 10px">${t("允许后会回到", "Allowing takes you back to")} <span class="mono">${escapeHtml(backTo)}</span></p>` : ""}
+  ${once ? `<p class="sub" style="margin:0 0 10px">${t("仅授权本网站：选完后不会保持 fucloudflare 登录。", "This site only: you will not stay signed in to fucloudflare.")}</p>` : ""}
   <form method="POST" action="/authorize/consent" class="actions">
     <input type="hidden" name="pending_id" value="${escapeHtml(pendingId)}">
     <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
@@ -2593,11 +2703,14 @@ async function checkAnyCode(env, user, code) {
 }
 
 // Every POST below: signed in, from this site, with the page's CSRF token.
-async function sessionForPost(request, env, url) {
+// `forPending`: a step of the authorization request the body names, which a
+// sign-in made for that request alone may take too.
+async function sessionForPost(request, env, url, forPending = false) {
   if (!verifySameOrigin(request, url)) return { error: jsonResponse({ error: "csrf_origin_mismatch" }, 403) };
-  const session = await getSession(request, env);
+  let body = {};
+  try { body = (await parseRequestParams(request)) || {}; } catch (_) {}
+  const session = await getSession(request, env, forPending ? String(body.pending_id || "") : "");
   if (!session) return { error: jsonResponse({ error: "login_required" }, 401) };
-  const body = await parseRequestParams(request);
   const supplied = request.headers.get("x-csrf-token") || body.csrf_token;
   if (!supplied || !session.sess.csrf_token || !timingSafeEqual(String(supplied), session.sess.csrf_token)) {
     return { error: jsonResponse({ error: "invalid_csrf_token" }, 403) };
@@ -2616,7 +2729,7 @@ async function pendingFor(env, pendingId) {
 
 async function handleMfaPage(request, env, url) {
   const pendingId = url.searchParams.get("pending") || "";
-  const session = await getSession(request, env);
+  const session = await getSession(request, env, pendingId);
   if (!session) return Response.redirect(url.origin + "/authorize?pending=" + encodeURIComponent(pendingId), 302);
   const p = await pendingFor(env, pendingId);
   if (!p) return jsonResponse({ error: "invalid_request", error_description: "Expired authorization request" }, 400);
@@ -2633,7 +2746,7 @@ async function handleMfaPage(request, env, url) {
 
 // POST /mfa/verify {pending_id, method: totp|backup|password, code|password}
 async function handleMfaVerify(request, env, url) {
-  const gate = await sessionForPost(request, env, url);
+  const gate = await sessionForPost(request, env, url, true);
   if (gate.error) return gate.error;
   const { session, body } = gate;
   const p = await pendingFor(env, String(body.pending_id || ""));
@@ -2658,7 +2771,7 @@ async function handleMfaVerify(request, env, url) {
 
 // POST /mfa/passkey/begin {pending_id}: a passkey of this user as the second step.
 async function handleMfaPasskeyBegin(request, env, url) {
-  const gate = await sessionForPost(request, env, url);
+  const gate = await sessionForPost(request, env, url, true);
   if (gate.error) return gate.error;
   const { session } = gate;
   const res = await env.AUTH_DB.prepare("SELECT id, transports FROM passkeys WHERE user_id = ?").bind(session.user.id).all();
@@ -2684,7 +2797,7 @@ async function handleMfaPasskeyBegin(request, env, url) {
 }
 
 async function handleMfaPasskeyFinish(request, env, url) {
-  const gate = await sessionForPost(request, env, url);
+  const gate = await sessionForPost(request, env, url, true);
   if (gate.error) return gate.error;
   const { session, body } = gate;
   const p = await pendingFor(env, String(body.pending_id || ""));
@@ -2702,9 +2815,10 @@ async function handleMfaPasskeyFinish(request, env, url) {
 }
 
 // POST /account/totp/setup: a new secret for the authenticator app, kept
-// aside until a code from it confirms it.
+// aside until a code from it confirms it. {pending_id?}: set up on the way
+// into an app that asks for a second step.
 async function handleTotpSetup(request, env, url) {
-  const gate = await sessionForPost(request, env, url);
+  const gate = await sessionForPost(request, env, url, true);
   if (gate.error) return gate.error;
   const { session } = gate;
   const user = await fullUser(env, session.user.id);
@@ -2718,7 +2832,7 @@ async function handleTotpSetup(request, env, url) {
 // second step on; backup codes come back once. With a pending sign-in it
 // also counts as that sign-in's second step.
 async function handleTotpConfirm(request, env, url) {
-  const gate = await sessionForPost(request, env, url);
+  const gate = await sessionForPost(request, env, url, true);
   if (gate.error) return gate.error;
   const { session, body } = gate;
   const user = await fullUser(env, session.user.id);
@@ -2944,7 +3058,7 @@ function renderMfaPage({ client, user, methods, providers, pendingId, canEnroll,
     } catch (err) { showErr(err && err.name === "NotAllowedError" ? L("已取消或超时。", "Cancelled or timed out.") : (err && err.message) || "?"); }
   };
   if ($("btn-enroll")) $("btn-enroll").onclick = async function() {
-    var r = await post("/account/totp/setup", {});
+    var r = await post("/account/totp/setup", { pending_id: pending });
     if (!r.ok) return showErr(E(r.d.error, "无法开始设置", "Could not start"));
     $("enroll-uri").textContent = L("在验证器应用中打开", "Open in the authenticator app");
     $("enroll-uri").href = r.d.uri;
@@ -2965,7 +3079,7 @@ function renderMfaPage({ client, user, methods, providers, pendingId, canEnroll,
   return renderShell("两步验证 Two-step verification", body);
 }
 
-function renderDeniedPage({ client, user, pendingId, csrfToken }) {
+function renderDeniedPage({ client, user, pendingId, csrfToken, once = false }) {
   const body = `
 <div class="login">
   <div class="app"><i>${escapeHtml(String(client.name || "?").slice(0, 1).toUpperCase())}</i><div><b>${escapeHtml(client.name)}</b></div></div>
@@ -2973,9 +3087,10 @@ function renderDeniedPage({ client, user, pendingId, csrfToken }) {
   <p class="sub">${t(`你的账户（${user.email || user.username || ""}）不在这个应用的白名单里。如果你需要使用它，请联系管理员。`, `Your account (${user.email || user.username || ""}) is not on this app's list. Ask an administrator if you need it.`)}</p>
   <form method="POST" action="/logout">
     <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
+    ${once ? `<input type="hidden" name="pending_id" value="${escapeHtml(pendingId)}">` : ""}
     <button type="submit" class="wide-btn">${t("换一个账户登录", "Sign in with another account")}</button>
   </form>
-  <p class="sub" style="margin-top:10px"><a href="/account">${t("返回我的账户", "Back to my account")}</a></p>
+  ${once ? "" : `<p class="sub" style="margin-top:10px"><a href="/account">${t("返回我的账户", "Back to my account")}</a></p>`}
 </div>`;
   return renderShell("没有访问权限 No access", body);
 }
@@ -3183,8 +3298,10 @@ async function handleAuthorize(request, env, url) {
     return true;
   };
 
-  const session = await getSession(request, env);
+  const session = await getSession(request, env, kept ? pendingId : "");
+  const once = !!(session && session.sess.once);
   const client = await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(params.client_id).first();
+  const appName = (client && client.name) || "";
   const allowed = client ? clientPolicy(client).loginMethods : [];
   const errorBack = (error) => {
     const errUrl = new URL(params.redirect_uri);
@@ -3201,7 +3318,7 @@ async function handleAuthorize(request, env, url) {
     if (prompts.has("none")) return errorBack("login_required");
     await keep();
     const providers = await listConfiguredOAuthProviders(env);
-    return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed }));
+    return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed, appName, once: sp.get("once") === "1" }));
   }
 
   // the app's own rules: how one signs in to it, who may, the second step
@@ -3213,10 +3330,10 @@ async function handleAuthorize(request, env, url) {
     await keep();
     if (blocked.kind === "login") {
       const providers = await listConfiguredOAuthProviders(env);
-      return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed, errorMsg: "login_method_not_allowed" }));
+      return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed, appName, once, errorMsg: "login_method_not_allowed" }));
     }
     if (blocked.kind === "denied") {
-      return htmlResponse(renderDeniedPage({ client, user: session.user, pendingId, csrfToken: session.sess.csrf_token || "" }), 403);
+      return htmlResponse(renderDeniedPage({ client, user: session.user, pendingId, csrfToken: session.sess.csrf_token || "", once }), 403);
     }
     return Response.redirect(url.origin + "/mfa?pending=" + encodeURIComponent(pendingId), 302);
   }
@@ -3235,7 +3352,7 @@ async function handleAuthorize(request, env, url) {
     if (!(await spend())) {
       return jsonResponse({ error: "invalid_request", error_description: "pending_id already used" }, 400);
     }
-    return issueAuthCodeAndRedirect(env, params, session.user.id, session.sess.amr);
+    return endOnce(env, session, url, await issueAuthCodeAndRedirect(env, params, session.user.id, session.sess.amr));
   }
 
   // prompt=none cannot show the screen: the app hears that it needs a yes
@@ -3257,14 +3374,16 @@ async function handleAuthorize(request, env, url) {
     pendingId,
     csrfToken: session.sess.csrf_token || "",
     redirectUri: params.redirect_uri,
-    canRemember: mode === "ask",
+    // a browser that keeps no sign-in is not asked to keep a yes either
+    canRemember: mode === "ask" && !once,
+    once,
   }));
 }
 
-async function handleAuthorizeConsent(request, env) {
-  const session = await getSession(request, env);
-  if (!session) return jsonResponse({ error: "login_required" }, 401);
+async function handleAuthorizeConsent(request, env, url) {
   const body = await parseRequestParams(request);
+  const session = await getSession(request, env, String(body.pending_id || ""));
+  if (!session) return jsonResponse({ error: "login_required" }, 401);
   const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
   if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
     return jsonResponse({ error: "invalid_csrf_token" }, 403);
@@ -3286,7 +3405,7 @@ async function handleAuthorizeConsent(request, env) {
     const errUrl = new URL(pending.redirect_uri);
     errUrl.searchParams.set("error", "access_denied");
     if (pending.state) errUrl.searchParams.set("state", pending.state);
-    return Response.redirect(errUrl.toString(), 302);
+    return endOnce(env, session, url, Response.redirect(errUrl.toString(), 302));
   }
 
   const now = Math.floor(Date.now() / 1000);
@@ -3296,6 +3415,7 @@ async function handleAuthorizeConsent(request, env) {
   ).bind(consentId, session.user.id, pending.client_id, pending.scope, now, now).run();
 
   const res = await issueAuthCodeAndRedirect(env, pending, session.user.id, session.sess.amr);
+  if (session.sess.once) return endOnce(env, session, url, res);
   // "remember in this browser": a row the account page can list and revoke,
   // and a cookie (only on this browser, only sent to /authorize) holding it
   const remember = body.remember === "1" || body.remember === true || body.remember === "on";
@@ -3660,13 +3780,14 @@ async function checkPasskeyAssertion(env, body, type) {
 
 async function handlePasskeyLoginFinish(request, env, url) {
   const body = await parseRequestParams(request);
+  const { once, error } = await onceFor(env, body.once, body.return_to);
+  if (error) return error;
   const checked = await checkPasskeyAssertion(env, body, "auth");
   if (checked.error) return checked.error;
-  const sid = await createSession(env, request, checked.pk.user_id, ["hwk", "pop"]);
   return jsonResponse(
     { ok: true, redirect: safeReturnTo(body.return_to, "/account") },
     200,
-    { "set-cookie": makeCookie(COOKIE_SID, sid, SESSION_TTL, url) }
+    { "set-cookie": await signIn(env, request, url, checked.pk.user_id, ["hwk", "pop"], once, body.return_to) }
   );
 }
 
@@ -3767,10 +3888,10 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
   const prov = providers.find((p) => p.id === providerId);
   if (!prov) return jsonResponse({ error: "unknown_provider" }, 404);
 
-  const session = await getSession(request, env);
   // ?mfa=<pending>: this provider as the second step of that sign-in, for
   // the account signed in here; it signs nobody in and links nothing
   const mfaPending = url.searchParams.get("mfa") || "";
+  const session = await getSession(request, env, mfaPending);
   if (mfaPending && !session) return jsonResponse({ error: "login_required" }, 401);
   const state = randomToken(24);
   // the browser that starts this sign-in holds a secret the callback must
@@ -3778,6 +3899,10 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
   // another browser, signs nobody in and links nothing
   const binder = randomToken(24);
   const returnTo = mfaPending ? "/authorize?pending=" + encodeURIComponent(mfaPending) : safeReturnTo(url.searchParams.get("return_to"), "/account");
+  // ?once=1: a sign-in for the app's request in return_to only. It is a
+  // sign-in of its own: nothing is linked to the account open here, if any
+  const { once, error } = await onceFor(env, mfaPending ? "" : url.searchParams.get("once"), returnTo);
+  if (error) return error;
   await env.AUTH_KV.put(
     "oauth_state:" + state,
     JSON.stringify({
@@ -3785,7 +3910,8 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
       binder,
       provider: providerId,
       return_to: returnTo,
-      link_user_id: session && !mfaPending ? session.user.id : null,
+      once,
+      link_user_id: session && !mfaPending && !once ? session.user.id : null,
       mfa_user_id: mfaPending ? session.user.id : null,
       mfa_sid: mfaPending ? session.sid : null,
       created_at: Math.floor(Date.now() / 1000),
@@ -3856,6 +3982,7 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
     const back = new URL("/login", url.origin);
     back.searchParams.set("return_to", safeReturnTo(st.return_to, "/account"));
     back.searchParams.set("error", held.length ? "oauth_other_browser" : "oauth_no_cookie");
+    if (st.once) back.searchParams.set("once", "1");
     return new Response(null, { status: 302, headers: securityHeaders({ location: back.toString() }) });
   }
   // linking an identity is for the account that asked for it, still signed in here
@@ -3866,7 +3993,7 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
   // and a second step for the session that asked for it
   let mfaSession = null;
   if (st.mfa_user_id) {
-    mfaSession = await getSession(request, env);
+    mfaSession = await getSession(request, env, pendingOf(st.return_to));
     if (!mfaSession || mfaSession.sid !== st.mfa_sid || mfaSession.user.id !== st.mfa_user_id) return jsonResponse({ error: "invalid_state" }, 400);
   }
   if (!(await consumeSingleUseToken(env, "oauth_state:" + state, STATE_TTL))) {
@@ -3977,11 +4104,11 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
   // the provider's address, verified only when the provider says it is
   await syncProviderEmail(env, userId, providerId, profile.email, profile.emailVerified);
 
-  const sid = await createSession(env, request, userId, [providerId]);
+  const cookies = await signIn(env, request, url, userId, [providerId], st.once || "", st.return_to);
   const redirPath = safeReturnTo(st.return_to, "/account");
   const headers = securityHeaders({
     location: url.origin + redirPath,
-    "set-cookie": makeCookie(COOKIE_SID, sid, SESSION_TTL, url),
+    "set-cookie": cookies,
   });
   headers.append("set-cookie", extBindersAfter(request, st.binder, url));
   return new Response(null, { status: 302, headers });
@@ -3994,6 +4121,8 @@ async function handlePasswordLogin(request, env, url) {
   const identifier = String(body.identifier || "").trim().toLowerCase();
   const password = String(body.password || "");
   if (!identifier || !password) return jsonResponse({ error: "Email/username and password are required" }, 400);
+  const { once, error } = await onceFor(env, body.once, body.return_to);
+  if (error) return error;
 
   const user = await env.AUTH_DB.prepare(
     "SELECT * FROM users WHERE lower(email) = ? OR lower(username) = ?"
@@ -4001,11 +4130,10 @@ async function handlePasswordLogin(request, env, url) {
   if (!user || !(await verifyPassword(password, user.password_hash))) {
     return jsonResponse({ error: "Invalid credentials" }, 401);
   }
-  const sid = await createSession(env, request, user.id, ["pwd"]);
   return jsonResponse(
     { ok: true, redirect: safeReturnTo(body.return_to, "/account") },
     200,
-    { "set-cookie": makeCookie(COOKIE_SID, sid, SESSION_TTL, url) }
+    { "set-cookie": await signIn(env, request, url, user.id, ["pwd"], once, body.return_to) }
   );
 }
 
@@ -4019,6 +4147,8 @@ async function handleRegister(request, env, url) {
   if (!email || !username || password.length < 8) {
     return jsonResponse({ error: "Valid email, username, and password (>= 8 chars) are required" }, 400);
   }
+  const { once, error } = await onceFor(env, body.once, body.return_to);
+  if (error) return error;
   const dup = await env.AUTH_DB.prepare("SELECT id FROM users WHERE lower(email) = ? OR lower(username) = ?")
     .bind(email, username.toLowerCase()).first();
   if (dup) return jsonResponse({ error: "Email or username already exists" }, 409);
@@ -4032,11 +4162,10 @@ async function handleRegister(request, env, url) {
   // nothing checked that this address is theirs
   await addEmail(env, userId, email, "register", false);
 
-  const sid = await createSession(env, request, userId, ["pwd"]);
   return jsonResponse(
     { ok: true, redirect: safeReturnTo(body.return_to, "/account") },
     201,
-    { "set-cookie": makeCookie(COOKIE_SID, sid, SESSION_TTL, url) }
+    { "set-cookie": await signIn(env, request, url, userId, ["pwd"], once, body.return_to) }
   );
 }
 
@@ -4107,13 +4236,24 @@ async function handleAccountEmail(request, env, path) {
 }
 
 async function handleLogout(request, env, url) {
+  let body = {};
+  try { body = (await parseRequestParams(request)) || {}; } catch (_) {}
+  // {pending_id}: "another account" for a request that a sign-in made only
+  // for it could not answer. That one ends, and the sign-in page comes back
+  // for the same request; the browser's own session here, if any, stays.
+  const pendingId = String(body.pending_id || "");
+  const one = pendingId ? await getSession(request, env, pendingId) : null;
+  if (one && one.sess.once) {
+    if (!body.csrf_token || !timingSafeEqual(String(body.csrf_token), one.sess.csrf_token)) {
+      return jsonResponse({ error: "invalid_csrf_token" }, 403);
+    }
+    return endOnce(env, one, url, Response.redirect(url.origin + "/authorize?once=1&pending=" + encodeURIComponent(pendingId), 302));
+  }
   const cookies = parseCookies(request);
   const sid = cookies[COOKIE_SID];
   if (sid) {
     const sess = await env.AUTH_KV.get("session:" + sid, { type: "json" });
     if (sess) {
-      let body = {};
-      try { body = await parseRequestParams(request); } catch (_) {}
       const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
       if (suppliedCsrf && (!sess.csrf_token || !timingSafeEqual(suppliedCsrf, sess.csrf_token))) {
         return jsonResponse({ error: "invalid_csrf_token" }, 403);
@@ -4195,17 +4335,23 @@ export default {
     }
 
     if (path === "/authorize" && method === "GET") return handleAuthorize(request, env, url);
-    if (path === "/authorize/consent" && method === "POST") return handleAuthorizeConsent(request, env);
+    if (path === "/authorize/consent" && method === "POST") return handleAuthorizeConsent(request, env, url);
     if (path === "/token" && method === "POST") return handleToken(request, env, url);
     if (path === "/revoke" && method === "POST") return handleRevoke(request, env);
     if (path === "/userinfo" && (method === "GET" || method === "POST")) return handleUserinfo(request, env);
 
     if (path === "/login" && method === "GET") {
       const providers = await listConfiguredOAuthProviders(env);
+      const returnTo = url.searchParams.get("return_to") || "/account";
+      const pendingId = url.searchParams.get("pending") || "";
+      const waiting = await pendingFor(env, pendingId || pendingOf(returnTo));
       return htmlResponse(renderLoginPage({
         providers,
-        returnTo: url.searchParams.get("return_to") || "/account",
-        pendingId: url.searchParams.get("pending") || "",
+        returnTo,
+        pendingId,
+        appName: waiting ? waiting.client.name : "",
+        canOnce: !!waiting,
+        once: url.searchParams.get("once") === "1",
         errorMsg: (url.searchParams.get("error") || "").slice(0, 64),
         canRegister: await registrationOpen(env),
       }));

@@ -3394,6 +3394,25 @@ when it came does not answer it), `none` never shows a page (an app that
 would be asked gets `consent_required`, a remembered browser goes through)
 and goes with no other value (`invalid_request`).
 
+When a request finds nobody signed in, the sign-in page has a box
+"仅授权本网站" ("This site only"), not ticked. Ticked, the sign-in (password,
+passkey, external provider or a new account) answers that one request and
+does not sign the person in to the service: instead of `fucf_auth_sid` the
+browser gets `fucf_auth_once_<hash of the request>` (`HttpOnly`,
+`SameSite=Lax`, 10 minutes), good for that request's own steps (the second
+step, the consent screen) and nothing else, not listed on `/account`, and
+gone, on the server too, once the person allows or denies. The next app asks
+to sign in again. A session the browser already has (`prompt=login`) is
+neither used nor changed. The consent screen then has no box to remember the
+yes. What the app was given is no different: its tokens, and how long it
+keeps its own sign-in, are its own affair. In the API this is `"once": true`
+next to `return_to` in `/login/password`, `/login/passkey/finish` and
+`/register`, and `?once=1` on `/login/oauth/<id>`; with no such request
+(any more) they answer 400 `request_expired`. A later sign-in for the same
+request takes the place of an earlier one. Where the app does not let the
+account in, `POST /logout` with `pending_id` and `csrf_token` ends the
+sign-in and returns to the sign-in page for the same request.
+
 Who:
 
 - `allow_all` (the default, the panel included): everybody with an account.
@@ -3472,7 +3491,7 @@ POST /mfa/verify                    {"pending_id", "method": "totp" | "backup" |
 POST /mfa/passkey/begin             {"pending_id"}
 POST /mfa/passkey/finish            {"pending_id", …the assertion, as for /login/passkey/finish}
 GET  /login/oauth/<id>?mfa=<pending id>         an external provider as the second step
-POST /account/totp/setup            -> {"secret", "uri"} (otpauth://, for a QR code; valid 10 minutes)
+POST /account/totp/setup            {"pending_id"?} -> {"secret", "uri"} (otpauth://, for a QR code; valid 10 minutes)
 POST /account/totp/confirm          {"code", "pending_id"?} -> {"backup_codes": [10], "redirect"?}
 POST /account/totp/disable          {"code"} (a current code or a backup code)
 POST /account/backup/regenerate     {"code"} -> {"backup_codes"}
