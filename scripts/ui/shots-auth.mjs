@@ -50,7 +50,7 @@ const ask = () => `${site}/authorize?` + new URLSearchParams({
 const fail = (m) => { console.error("this site only: " + m); process.exit(1); };
 for (const [vp, size, locale] of [["desktop", { width: 1280, height: 860 }, "zh-CN"], ["mobile", { width: 390, height: 844 }, "en-US"]]) {
   const ctx = await plain.newContext({ viewport: size, locale });
-  const page = await ctx.newPage();
+  let page = await ctx.newPage();
   // the redirect back to the app (route() does not see redirects; what the
   // panel answers there does not matter here)
   const signIn = async () => {
@@ -60,7 +60,9 @@ for (const [vp, size, locale] of [["desktop", { width: 1280, height: 860 }, "zh-
       page.click("#form-login button[type=submit]"),
     ]);
     if (!req || !new URL(req.url()).searchParams.get("code")) fail("no code for the app; at " + new URL(page.url()).pathname + ": " + (await page.locator("body").innerText()).slice(0, 400));
-    await page.waitForLoadState("networkidle").catch(() => {});
+    // that tab goes on to the panel by itself: what follows has one of its own
+    await page.waitForURL((u) => u.origin === new URL(back).origin, { timeout: 15000 });
+    page = await ctx.newPage();
   };
   const authCookies = async () => (await ctx.cookies(site)).map((c) => c.name).filter((n) => n.startsWith("fucf_auth"));
   await page.goto(ask(), { waitUntil: "networkidle" });
