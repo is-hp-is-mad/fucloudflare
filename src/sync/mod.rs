@@ -121,6 +121,48 @@ pub fn nothing_in_for_test(v: &Value) -> bool {
     nothing_in(v)
 }
 
+/// Traffic figures (the zones' counters, web analytics) and security events
+/// are not told the other nodes with every report: they wait here until
+/// there are enough of them, or until they have waited long enough. A busy
+/// node (an attack, a rush of visitors) tells them within seconds; a quiet
+/// one now and then, in one go.
+#[derive(Default)]
+struct Held {
+    stats_since: Option<std::time::Instant>,
+    events_since: Option<std::time::Instant>,
+}
+
+/// Minute buckets (across zones, with zone days of web analytics) that make
+/// the traffic figures go at once, and the longest they wait otherwise.
+const HOLD_STATS: usize = 300;
+const HOLD_STATS_FOR: Duration = Duration::from_secs(10 * 60);
+/// Security events that go at once, and the longest they wait otherwise
+/// (alerts and the automatic firewall, on the leader, read them).
+const HOLD_EVENTS: usize = 50;
+const HOLD_EVENTS_FOR: Duration = Duration::from_secs(2 * 60);
+
+impl Held {
+    /// Whether the traffic figures, and the security events, go with this report.
+    fn due(&mut self, now: std::time::Instant, stats: usize, events: usize, force: bool) -> (bool, bool) {
+        fn one(since: &mut Option<std::time::Instant>, now: std::time::Instant, waiting: usize, enough: usize, longest: Duration, force: bool) -> bool {
+            if waiting == 0 {
+                *since = None;
+                return false;
+            }
+            let from = *since.get_or_insert(now);
+            let due = force || waiting >= enough || now.duration_since(from) >= longest;
+            if due {
+                *since = None;
+            }
+            due
+        }
+        (
+            one(&mut self.stats_since, now, stats, HOLD_STATS, HOLD_STATS_FOR, force),
+            one(&mut self.events_since, now, events, HOLD_EVENTS, HOLD_EVENTS_FOR, force),
+        )
+    }
+}
+
 /// How long a pull or a push that carries a domain whole may take: such a
 /// delta can be large, and one cut off is only asked for (or sent) whole again.
 const WHOLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -129,7 +171,11 @@ const WHOLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub fn peer_target(spec: &str) -> anyhow::Result<crate::edge::upstream::Target> {
     let spec = spec.trim();
     let url = if spec.contains("://") { spec.to_string() } else { format!("https://{spec}") };
-    crate::edge::upstream::Target::from_url(&url).map_err(|e| anyhow::anyhow!("invalid peer '{spec}': {e}"))
+    let mut target = crate::edge::upstream::Target::from_url(&url).map_err(|e| anyhow::anyhow!("invalid peer '{spec}': {e}"))?;
+    // over HTTPS, HTTP/2 where the peer takes it: every call to a peer shares one
+    // connection, with its headers compressed (HTTP/1.1 sent them whole each time)
+    target.h2_offer = true;
+    Ok(target)
 }
 
 #[derive(Default)]
@@ -421,6 +467,9 @@ pub struct PeerSync {
     boot_id: String,
     report_seq: std::sync::atomic::AtomicU64,
     pending_telemetry: Mutex<Option<Unsent>>,
+    /// Since when traffic figures and security events have waited to be told
+    /// (see [`Held`]).
+    held: std::sync::Mutex<Held>,
     /// Where the cursors are kept (see crate::sync::cursors); none on an
     /// accelerate node, which keeps nothing and so pulls everything anew.
     cursor_file: std::sync::OnceLock<PathBuf>,
@@ -480,6 +529,7 @@ impl PeerSync {
             boot_id: uuid::Uuid::new_v4().simple().to_string(),
             report_seq: std::sync::atomic::AtomicU64::new(0),
             pending_telemetry: Mutex::new(None),
+            held: Default::default(),
             cursor_file: Default::default(),
             cursors_dirty: AtomicBool::new(false),
             last_told_usage: Mutex::new(None),
@@ -1264,16 +1314,30 @@ impl PeerSync {
         // that report's number: a peer that took it after all does not count it twice);
         // what came since waits in the outboxes, which keep no more than their retention
         let pending = self.pending_telemetry.lock().await.take();
+        let mut web_due = true;
         let Unsent { mut stats, events } = match pending {
             Some(p) => {
                 self.edge.stats.prune_outbox();
                 p
             }
-            None => Unsent { stats: self.edge.stats.take_outbox(), events: self.edge.waf.take_outbox() },
+            None => {
+                let (stats_due, events_due) = self.held.lock().unwrap().due(
+                    std::time::Instant::now(),
+                    self.edge.stats.outbox_minutes() + self.edge.web_analytics.outbox_len(),
+                    self.edge.waf.outbox_len(),
+                    force,
+                );
+                web_due = stats_due;
+                Unsent {
+                    stats: if stats_due { self.edge.stats.take_outbox() } else { HashMap::new() },
+                    events: if events_due { self.edge.waf.take_outbox() } else { Vec::new() },
+                }
+            }
         };
         crate::edge::stats::prune_series(&mut stats);
+        let web_analytics = if web_due { self.edge.web_analytics.take_outbox() } else { Vec::new() };
         let usage = self.edge.limits.usage();
-        let nothing_new = stats.is_empty() && events.is_empty();
+        let nothing_new = stats.is_empty() && events.is_empty() && web_analytics.is_empty();
         // (the count moves with every report sent: what is close to the last told is the same)
         let same_usage = self.last_told_usage.lock().await.as_ref().is_some_and(|told| told.close_to(&usage));
         if !force && seq > 0 && nothing_new && same_usage && !purged && elapsed < Duration::from_secs(60) {
@@ -1302,7 +1366,7 @@ impl PeerSync {
             blocks: self.edge.waf.take_blocks(),
             rate: self.edge.waf.rate_report(),
             scripts: self.edge.page_shield.take_outbox(),
-            web_analytics: self.edge.web_analytics.take_outbox(),
+            web_analytics,
         };
         Some((report, usage, tell.then_some(steady)))
     }
@@ -1650,6 +1714,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn traffic_figures_and_events_wait_until_there_are_enough_or_long_enough() {
+        let t0 = std::time::Instant::now();
+        let mut held = Held::default();
+        // nothing waiting: nothing to send, no clock started
+        assert_eq!(held.due(t0, 0, 0, false), (false, false));
+        // a few: they wait
+        assert_eq!(held.due(t0, 10, 3, false), (false, false));
+        assert_eq!(held.due(t0 + Duration::from_secs(60), 12, 4, false), (false, false));
+        // events go after two minutes, the figures after ten
+        assert_eq!(held.due(t0 + HOLD_EVENTS_FOR, 15, 5, false), (false, true));
+        assert_eq!(held.due(t0 + HOLD_EVENTS_FOR + Duration::from_secs(1), 15, 1, false), (false, false), "a new wait for the next ones");
+        assert_eq!(held.due(t0 + HOLD_STATS_FOR, 20, 1, false), (true, true), "that one event has waited long enough too");
+        // enough of them: at once
+        let t1 = t0 + Duration::from_secs(3600);
+        assert_eq!(held.due(t1, HOLD_STATS, HOLD_EVENTS, false), (true, true));
+        assert_eq!(held.due(t1, 1, 1, true), (true, true), "a forced report takes all");
+    }
     use serde_json::json;
 
     #[test]

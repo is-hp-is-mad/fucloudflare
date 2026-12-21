@@ -62,6 +62,10 @@ pub struct Target {
     pub host_header: String,
     /// Speak HTTP/2 to the origin (what gRPC needs) instead of HTTP/1.1.
     pub h2: bool,
+    /// Over TLS, offer HTTP/2 and HTTP/1.1 and speak whichever the server
+    /// picks (another node of the fleet: one connection then carries all
+    /// the calls at once, with compressed headers).
+    pub h2_offer: bool,
     /// Block loopback, unspecified, link-local/metadata, RFC 1918, CGNAT, and
     /// IPv6 ULA addresses after DNS resolution (enabled for Worker subrequests).
     pub block_private_ips: bool,
@@ -124,6 +128,7 @@ impl Target {
                 sni: host,
                 host_header: authority.as_str().to_ascii_lowercase(),
                 h2,
+                h2_offer: false,
                 block_private_ips: false,
                 block_fleet: false,
                 relay: Vec::new(),
@@ -185,7 +190,11 @@ impl AsyncWrite for Stream {
 
 impl Connection for crate::limits::FleetIo<Stream> {
     fn connected(&self) -> Connected {
-        Connected::new()
+        // a server that picked HTTP/2 in the handshake gets it (see Target::h2_offer)
+        match self.get_ref() {
+            Stream::Tls(s) if s.get_ref().1.alpn_protocol() == Some(b"h2") => Connected::new().negotiated_h2(),
+            _ => Connected::new(),
+        }
     }
 }
 
@@ -266,6 +275,8 @@ struct Connector {
     /// (There the URI names the origin as the origin knows itself, since it
     /// becomes the request's `:authority`.)
     h2_to: Option<(String, u16)>,
+    /// HTTP/2 is required on this connection (not merely offered).
+    need_h2: bool,
     block_private_ips: bool,
     /// Set for a target that may not be a node of the fleet.
     fleet: Option<FleetCheck>,
@@ -312,8 +323,8 @@ impl tower_service::Service<Uri> for Connector {
     fn call(&mut self, uri: Uri) -> Self::Future {
         let (tls, h2_to, block_private_ips, fleet, fallback, meter) =
             (self.tls.clone(), self.h2_to.clone(), self.block_private_ips, self.fleet.clone(), self.fallback.clone(), self.meter.clone());
+        let h2 = self.need_h2;
         Box::pin(async move {
-            let h2 = h2_to.is_some();
             let (host, port) = h2_to.unwrap_or_else(|| {
                 let host = uri.host().unwrap_or_default().trim_start_matches('[').trim_end_matches(']').to_string();
                 (host, uri.port_u16().unwrap_or(80))
@@ -385,10 +396,15 @@ impl tower_service::Service<Uri> for Connector {
 
 type HttpClient = Client<Connector, Body>;
 
+/// Whether HTTP/2 is offered to `t` (and taken if its server picks it).
+fn offers_h2(t: &Target) -> bool {
+    t.h2_offer && !t.h2 && matches!(t.tls, Tls::Verify | Tls::NoVerify)
+}
+
 pub struct Upstream {
     /// One client per TLS mode, server name, h2 target, and SSRF guard modes.
     /// The pools, by how they connect, with when each was last used.
-    clients: Mutex<HashMap<(Tls, String, Option<(String, u16)>, bool, bool), (HttpClient, std::time::Instant)>>,
+    clients: Mutex<HashMap<(Tls, String, Option<(String, u16)>, bool, bool, bool), (HttpClient, std::time::Instant)>>,
     /// The fleet's addresses, for targets with `block_fleet`.
     fleet: Option<FleetCheck>,
     verify: Arc<ClientConfig>,
@@ -396,6 +412,9 @@ pub struct Upstream {
     /// The same, offering only HTTP/2.
     verify_h2: Arc<ClientConfig>,
     no_verify_h2: Arc<ClientConfig>,
+    /// HTTP/2 and HTTP/1.1 on offer (Target::h2_offer).
+    verify_any: Arc<ClientConfig>,
+    no_verify_any: Arc<ClientConfig>,
     /// For [`Tls::Pinned`], once the edge secret is known.
     pinned: std::sync::RwLock<Option<Arc<ClientConfig>>>,
     /// The nodes [`Tls::PinnedFirst`] found without the relay identity lately.
@@ -407,6 +426,12 @@ pub struct Upstream {
 fn only_h2(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
     let mut config = (**config).clone();
     config.alpn_protocols = vec![b"h2".to_vec()];
+    Arc::new(config)
+}
+
+fn h2_or_h1(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
+    let mut config = (**config).clone();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Arc::new(config)
 }
 
@@ -435,6 +460,8 @@ impl Upstream {
             clients: Mutex::default(),
             verify_h2: only_h2(&verify),
             no_verify_h2: only_h2(&no_verify),
+            verify_any: h2_or_h1(&verify),
+            no_verify_any: h2_or_h1(&no_verify),
             verify,
             no_verify,
             fleet: None,
@@ -468,13 +495,15 @@ impl Upstream {
     }
 
     fn client(&self, t: &Target) -> Result<HttpClient, UpstreamError> {
-        let h2_to = t.h2.then(|| (t.host.clone(), t.port));
+        let offer = offers_h2(t);
+        let h2_to = (t.h2 || offer).then(|| (t.host.clone(), t.port));
         let key = (
             t.tls,
             if t.tls == Tls::Off { String::new() } else { t.sni.clone() },
             h2_to.clone(),
             t.block_private_ips,
             t.block_fleet,
+            offer,
         );
         let mut clients = self.clients.lock().unwrap();
         if let Some((c, used)) = clients.get_mut(&key) {
@@ -489,11 +518,13 @@ impl Upstream {
                 Some((TlsConnector::from(cfg), name))
             }
             mode => {
-                let cfg = match (mode == Tls::Verify, t.h2) {
-                    (true, false) => &self.verify,
-                    (false, false) => &self.no_verify,
-                    (true, true) => &self.verify_h2,
-                    (false, true) => &self.no_verify_h2,
+                let cfg = match (mode == Tls::Verify, t.h2, offer) {
+                    (true, true, _) => &self.verify_h2,
+                    (false, true, _) => &self.no_verify_h2,
+                    (true, false, true) => &self.verify_any,
+                    (false, false, true) => &self.no_verify_any,
+                    (true, false, false) => &self.verify,
+                    (false, false, false) => &self.no_verify,
                 };
                 let name = ServerName::try_from(t.sni.clone())
                     .map_err(|_| UpstreamError::Tls(format!("invalid server name '{}'", t.sni)))?;
@@ -515,6 +546,7 @@ impl Upstream {
         let client = builder.build(Connector {
             tls,
             h2_to,
+            need_h2: t.h2,
             block_private_ips: t.block_private_ips,
             fleet: self.fleet.clone().filter(|_| t.block_fleet),
             fallback,
@@ -540,6 +572,16 @@ impl Upstream {
     pub async fn send(&self, target: &Target, mut req: Request<Body>) -> Result<Response<Incoming>, UpstreamError> {
         let client = self.client(target)?;
         let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        if offers_h2(target) {
+            // the URI names the server as it knows itself: it becomes `:authority` over
+            // HTTP/2, and the `Host` header over HTTP/1.1 (set from it by the client)
+            *req.uri_mut() = format!("https://{}{path}", target.host_header)
+                .parse()
+                .map_err(|e| UpstreamError::Other(format!("bad origin name: {e}")))?;
+            *req.version_mut() = hyper::Version::HTTP_11;
+            req.headers_mut().remove(hyper::header::HOST);
+            return client.request(req).await.map_err(|e| classify(&e));
+        }
         if target.h2 {
             let scheme = if target.tls == Tls::Off { "http" } else { "https" };
             *req.uri_mut() = format!("{scheme}://{}{path}", target.host_header)

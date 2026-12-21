@@ -629,8 +629,12 @@ impl AnalyticsEngine {
         let cutoff = ts_text(now_secs - i64::from(b.retention_days) * 86_400);
         let mut old = 0u64;
         for t in dataset_tables(&conn)? {
-            old += conn.execute(&format!("DELETE FROM \"{t}\" WHERE timestamp < ?1"), [&cutoff]).map_err(sql_err)? as u64;
+            let tx = conn.unchecked_transaction().map_err(sql_err)?;
+            roll_up(&tx, &t, &format!("SELECT timestamp, _sample_interval FROM \"{t}\" WHERE timestamp < ?1"), [&cutoff])?;
+            old += tx.execute(&format!("DELETE FROM \"{t}\" WHERE timestamp < ?1"), [&cutoff]).map_err(sql_err)? as u64;
+            tx.commit().map_err(sql_err)?;
         }
+        let _ = conn.execute(&format!("DELETE FROM \"{ROLLUP}\" WHERE day < ?1"), [&ts_text(now_secs - ROLLUP_DAYS * 86_400)[..10]]);
         Counters::add(&self.counters.deleted_retention, old);
         let capped = cap_size(&conn, b)?;
         Counters::add(&self.counters.deleted_size_cap, capped);
@@ -687,9 +691,9 @@ impl AnalyticsEngine {
         let Some(b) = self.backend.get() else {
             return json!({ "enabled": false, "counters": self.counters.json() });
         };
-        let (datasets, used) = {
+        let (datasets, used, history) = {
             let conn = b.writer.lock().unwrap();
-            (dataset_tables(&conn).unwrap_or_default(), used_bytes(&conn).unwrap_or(0))
+            (dataset_tables(&conn).unwrap_or_default(), used_bytes(&conn).unwrap_or(0), rolled_up(&conn))
         };
         json!({
             "enabled": true,
@@ -698,6 +702,8 @@ impl AnalyticsEngine {
             "used_bytes": used,
             "queued": self.queued(),
             "datasets": datasets,
+            // what was deleted (retention, size cap), as counts a dataset a day
+            "history": history,
             "counters": self.counters.json(),
         })
     }
@@ -929,6 +935,39 @@ fn cte_names(sql: &str) -> HashSet<String> {
 
 /// While the file is over its cap, delete the oldest points, whichever
 /// dataset holds them, down to nine tenths of the cap.
+/// Where the points that are deleted (past the retention, or over the size
+/// cap) are kept as counts: one row a dataset a day. `$` is in no dataset's
+/// name, so it is no dataset and no query can read it.
+const ROLLUP: &str = "$rollup";
+/// How long those counts are kept.
+const ROLLUP_DAYS: i64 = 3 * 365;
+
+/// Add the points `rows` selects (their timestamp and sample interval) to
+/// the counts of `dataset`'s days, before they are deleted.
+fn roll_up(conn: &Connection, dataset: &str, rows: &str, params: impl rusqlite::Params) -> Result<(), String> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS \"{ROLLUP}\" (dataset TEXT NOT NULL, day TEXT NOT NULL, points INTEGER NOT NULL, sampled INTEGER NOT NULL, PRIMARY KEY (dataset, day))"
+    ))
+    .map_err(sql_err)?;
+    conn.execute(
+        &format!(
+            "INSERT INTO \"{ROLLUP}\" (dataset, day, points, sampled) SELECT '{dataset}', substr(timestamp, 1, 10), count(*), sum(_sample_interval) FROM ({rows}) WHERE true GROUP BY 2 \
+             ON CONFLICT (dataset, day) DO UPDATE SET points = points + excluded.points, sampled = sampled + excluded.sampled"
+        ),
+        params,
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+/// The counts kept of deleted points, newest day first.
+fn rolled_up(conn: &Connection) -> Vec<Value> {
+    let Ok(mut stmt) = conn.prepare(&format!("SELECT dataset, day, points, sampled FROM \"{ROLLUP}\" ORDER BY day DESC, dataset LIMIT 2000")) else { return Vec::new() };
+    stmt.query_map([], |r| Ok(json!({ "dataset": r.get::<_, String>(0)?, "day": r.get::<_, String>(1)?, "points": r.get::<_, i64>(2)?, "sampled": r.get::<_, i64>(3)? })))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
+
 fn cap_size(conn: &Connection, b: &Backend) -> Result<u64, String> {
     if used_bytes(conn)? <= b.max_bytes {
         return Ok(0);
@@ -952,9 +991,12 @@ fn cap_size(conn: &Connection, b: &Backend) -> Result<u64, String> {
             }
         }
         let Some((t, _)) = oldest else { break };
-        let n = conn
+        let tx = conn.unchecked_transaction().map_err(sql_err)?;
+        roll_up(&tx, &t, &format!("SELECT timestamp, _sample_interval FROM \"{t}\" ORDER BY timestamp, rowid LIMIT {chunk}"), [])?;
+        let n = tx
             .execute(&format!("DELETE FROM \"{t}\" WHERE rowid IN (SELECT rowid FROM \"{t}\" ORDER BY timestamp, rowid LIMIT {chunk})"), [])
             .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
         if n == 0 {
             break;
         }
@@ -1248,6 +1290,16 @@ mod tests {
         assert_eq!(q(&engine, "SELECT blob1 FROM clicks").unwrap().rows, vec![vec![json!("kept")]]);
         assert!(q(&engine, "SELECT * FROM orders").unwrap().rows.is_empty());
         assert_eq!(engine.counters.json()["deleted_retention"], 2);
+        // what was deleted stays as one count a dataset a day; no query reads it
+        let history = engine.status()["history"].clone();
+        let day = |secs: i64| ts_text(secs)[..10].to_string();
+        assert_eq!(history, json!([
+            { "dataset": "clicks", "day": day(NOW - 91 * 86_400), "points": 1, "sampled": 1 },
+            { "dataset": "orders", "day": day(NOW - 100 * 86_400), "points": 1, "sampled": 1 },
+        ]));
+        assert!(q(&engine, "SELECT * FROM \"$rollup\"").is_err());
+        assert_eq!(engine.cleanup(NOW).unwrap(), (0, 0));
+        assert_eq!(engine.status()["history"].as_array().unwrap().len(), 2, "nothing counted twice");
         let _ = std::fs::remove_dir_all(dir);
 
         // a 256 KiB cap: older points of either dataset go first, the newest stay
@@ -1271,6 +1323,8 @@ mod tests {
         assert!(oldest_left > 1000.0, "the oldest went first: {oldest_left}");
         assert!((c[0].as_f64().unwrap() - o[0].as_f64().unwrap()).abs() < 1000.0, "both datasets lost their oldest");
         assert_eq!(c[2].as_u64().unwrap() + o[2].as_u64().unwrap() + capped, 1500);
+        let rolled: i64 = engine.status()["history"].as_array().unwrap().iter().map(|r| r["points"].as_i64().unwrap()).sum();
+        assert_eq!(rolled as u64, capped, "every point deleted for the cap is counted");
         let _ = std::fs::remove_dir_all(dir);
     }
 

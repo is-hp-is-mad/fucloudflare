@@ -636,6 +636,11 @@ impl WebAnalytics {
 
     /// What the next report tells the other nodes (at most [`REPORT_BATCH`]
     /// days of zones; the rest wait for the report after).
+    /// How many zone days wait in the outbox.
+    pub fn outbox_len(&self) -> usize {
+        self.inner.lock().unwrap().outbox.len()
+    }
+
     pub fn take_outbox(&self) -> Vec<DayReport> {
         let mut inner = self.inner.lock().unwrap();
         let keys: Vec<(String, u32)> = inner.outbox.keys().take(REPORT_BATCH).cloned().collect();

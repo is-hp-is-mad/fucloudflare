@@ -4737,3 +4737,28 @@ async fn an_origin_body_quiet_too_long_is_given_up_on() {
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/grpc+proto"));
     assert_eq!(origin_idle(&headers), None);
 }
+
+#[tokio::test]
+async fn a_target_that_offers_http2_takes_it_where_the_server_picks_it_and_http11_elsewhere() {
+    let (both, old) = (grpc_listener(Some(origin_tls(&[b"h2", b"http/1.1"]))).await, grpc_listener(Some(origin_tls(&[]))).await);
+    let upstream = super::upstream::Upstream::new().unwrap();
+    let saw = |port: u16| {
+        let upstream = &upstream;
+        async move {
+            let (mut target, _) = super::upstream::Target::from_proxy_url(&format!("https://127.0.0.1:{port}"), true).unwrap();
+            target.h2_offer = true;
+            target.host_header = "backend.internal".into();
+            let mut seen = Vec::new();
+            for path in ["/one", "/two"] {
+                let req = Request::builder().method("GET").uri(path).header("host", "ignored.example").body(full(Bytes::new())).unwrap();
+                let resp = upstream.send(&target, req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                seen.push(resp.headers()["x-origin-saw"].to_str().unwrap().to_string());
+            }
+            seen
+        }
+    };
+    assert_eq!(saw(both).await, ["HTTP/2.0 authority=backend.internal te=- type=- path=/one", "HTTP/2.0 authority=backend.internal te=- type=- path=/two"]);
+    // a server that offers no HTTP/2: HTTP/1.1, named in the Host header
+    assert_eq!(saw(old).await, ["HTTP/1.1 authority=backend.internal te=- type=- path=/one", "HTTP/1.1 authority=backend.internal te=- type=- path=/two"]);
+}
