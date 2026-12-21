@@ -35,5 +35,46 @@ for (const scheme of ["light", "dark"]) {
     }
   }
 }
+
+// "This site only" in a real browser, on fucf's own runtime: an app's request,
+// the box ticked, a password; the app gets its code and no cookie stays here.
+const back = "http://127.0.0.1:8787/client/v4/auth/oauth/callback";
+const ask = () => `${origin}/authorize?` + new URLSearchParams({
+  response_type: "code", client_id: "dashboard-fucloudflare", redirect_uri: back, scope: "openid email", state: "ui",
+  code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", code_challenge_method: "S256" });
+const fail = (m) => { console.error("this site only: " + m); process.exit(1); };
+for (const [vp, size] of [["desktop", { width: 1280, height: 860 }], ["mobile", { width: 390, height: 844 }]]) {
+  const ctx = await browser.newContext({ viewport: size });
+  const page = await ctx.newPage();
+  let landed = "";
+  await page.route(back + "**", (r) => { landed = r.request().url(); return r.fulfill({ status: 200, contentType: "text/html", body: "app" }); });
+  const authCookies = async () => (await ctx.cookies(origin)).map((c) => c.name).filter((n) => n.startsWith("fucf_auth"));
+  await page.goto(ask(), { waitUntil: "networkidle" });
+  const box = page.locator("#once");
+  if (await box.isChecked()) fail("ticked by default");
+  const size1 = await box.boundingBox(), label = await page.locator("label.once").boundingBox();
+  const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  console.log("measure once", vp, JSON.stringify({ box: size1, label, wide }));
+  if (size1.width > 20 || size1.height > 20 || label.height > 120 || wide > 0) fail("the box does not fit the page");
+  await page.click("label.once span");
+  if (!(await box.isChecked())) fail("the text does not tick the box");
+  await page.screenshot({ path: `${out}/auth-once-${vp}.png`, fullPage: true });
+  await page.fill("#login-id", "uicheck"); await page.fill("#login-pw", "a long ui check password");
+  await page.click("#form-login button[type=submit]");
+  await page.waitForURL(back + "**", { timeout: 15000 }).catch(() => {});
+  if (!new URL(landed || back).searchParams.get("code")) fail("no code for the app; at " + new URL(page.url()).pathname + ": " + (await page.locator("body").innerText()).slice(0, 300));
+  const left = await authCookies();
+  if (left.length) fail("cookies left: " + left.join(", "));
+  await page.goto(origin + "/account", { waitUntil: "networkidle" });
+  if (!page.url().includes("/login")) fail("signed in to the account page");
+  // not ticked: signed in here, and the next request goes straight through
+  await page.goto(ask(), { waitUntil: "networkidle" });
+  await page.fill("#login-id", "uicheck"); await page.fill("#login-pw", "a long ui check password");
+  await page.click("#form-login button[type=submit]");
+  await page.waitForURL(back + "**", { timeout: 15000 }).catch(() => {});
+  if (!(await authCookies()).includes("fucf_auth_sid")) fail("an ordinary sign-in left no session");
+  await ctx.close();
+}
+console.log("this site only: ok");
 await browser.close();
 console.log("auth screenshots in", out);
