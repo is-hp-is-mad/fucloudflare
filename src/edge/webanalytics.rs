@@ -90,7 +90,7 @@ pub const UNKNOWN_COUNTRY: &str = "XX";
 /// Days of zones waiting to be told to the other nodes.
 const MAX_OUTBOX: usize = 1_000;
 /// Days of zones one report tells (the rest wait for the next one).
-const REPORT_BATCH: usize = 50;
+pub const REPORT_BATCH: usize = 50;
 /// No count grows past this (what another node tells included).
 const MAX_COUNT: u64 = 1 << 40;
 /// Entries of the top lists a summary gives at most.

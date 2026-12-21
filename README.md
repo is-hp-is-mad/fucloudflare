@@ -574,6 +574,8 @@ curl https://<任意接入的主机名>/cdn-cgi/fucf-trace      # 看请求落�
 - 节点之间的同步走 HTTPS 时同时提供 HTTP/2 和 HTTP/1.1，对方选 HTTP/2 就用 HTTP/2（一条连接并发所有调用，请求头压缩），否则照旧 HTTP/1.1。
 - 过期删掉的数据只留统计：域名流量的小时桶过了 30 天合成一天一条（请求数、流量、缓存命中、拦截、状态码等），留 400 天，分析页“30 天以前（按天汇总）”和 `GET /zones/{id}/analytics` 的 `history`；
   Analytics Engine 因保留期或容量上限删掉的数据点按数据集按天计数（`GET /analytics_engine/status` 的 `history`），留 3 年，查询读不到这张表。
+  按天的汇总是每个节点从自己手里的小时桶算出来的，不在节点之间同步：新加的节点、离线过很久的节点上会少一些天，看哪个节点回答就是哪个节点的。
+- 节点停止或换新版本前，会把攒着没发的流量统计和安全事件先发出去（最多等 5 秒）；加速节点不攒。
   `traffic` 里的 `fleet_sent_bytes` / `fleet_received_bytes` 是本周期发给 / 收到其他节点的字节数，都已包含在 `used_bytes` 里
   （`fleet_received_in_used` 为 false 的是只计发出的旧版本，它升级后会把本周期已收到的部分一次补进用量）。
 - **按云服务商套餐的额度（`traffic_allowance_gb`）**：节点每月含多少流量（进出合计）。不填时，跑在 Lightsail 上的节点启动后从实例元数据

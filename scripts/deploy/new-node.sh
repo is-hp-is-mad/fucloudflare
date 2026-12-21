@@ -66,7 +66,8 @@ keygen)
     openssl pkey -in "$KEY" -pubout -outform DER 2>/dev/null | base64 -w0; echo
     ;;
 env)
-    sed -E 's/^([A-Z0-9_]*(TOKEN|SECRET|PASS|PASSWORD|PRIVATE)[A-Z0-9_]*)=.*/\1=<hidden>/' /etc/fucf/fucf.env
+    # anything that may hold a credential or the fleet's addresses is masked
+    sed -E 's/^([A-Z0-9_]*(TOKEN|SECRET|PASS|KEY|PRIVATE|CREDENTIAL|AUTH|RELAY|PEERS|SEAL)[A-Z0-9_]*)=.*/\1=<hidden>/' /etc/fucf/fucf.env
     ;;
 seal)
     [ -n "${2:-}" ] || { echo "usage: $0 seal PUBKEY"; exit 2; }
@@ -109,13 +110,14 @@ dns)
     # The zones the fleet answers, their name servers, and what the parents (registry) hand out
     # for them: delegation NS and glue addresses. Read-only.
     . /etc/fucf/fucf.env
-    curl -fsS -m 20 -K <(printf 'header = "Authorization: Bearer %s"\n' "$FUCF_API_TOKEN") "http://127.0.0.1:8787/client/v4/nodes" > /tmp/nn-nodes.json
-    curl -fsS -m 20 -K <(printf 'header = "Authorization: Bearer %s"\n' "$FUCF_API_TOKEN") "http://127.0.0.1:8787/client/v4/zones?per_page=500" > /tmp/nn-zones.json
-    python3 - "${2:-}" <<'PY'
+    tmp=$(mktemp -d)
+    curl -fsS -m 20 -K <(printf 'header = "Authorization: Bearer %s"\n' "$FUCF_API_TOKEN") "http://127.0.0.1:8787/client/v4/nodes" > "$tmp/nodes.json"
+    curl -fsS -m 20 -K <(printf 'header = "Authorization: Bearer %s"\n' "$FUCF_API_TOKEN") "http://127.0.0.1:8787/client/v4/zones?per_page=500" > "$tmp/zones.json"
+    python3 - "${2:-}" "$tmp" <<'PY'
 import json, random, socket, struct, sys
 extra = [z for z in sys.argv[1].split(",") if z]
-nodes = json.load(open("/tmp/nn-nodes.json"))["result"]
-zones = json.load(open("/tmp/nn-zones.json"))["result"]
+nodes = json.load(open(sys.argv[2] + "/nodes.json"))["result"]
+zones = json.load(open(sys.argv[2] + "/zones.json"))["result"]
 ip_node = {}
 for n in nodes:
     for k in ("ipv4", "ipv6"):
@@ -186,7 +188,7 @@ for z in [z.get("name") for z in zones] + extra:
     except Exception as e:
         print("  parent lookup failed: %s" % e)
 PY
-    rm -f /tmp/nn-nodes.json /tmp/nn-zones.json
+    rm -rf "$tmp"
     ;;
 probe)
     set -a; . /etc/fucf/fucf.env; set +a

@@ -1012,12 +1012,6 @@ impl IpFailures {
             entry.2 = now + IP_LOCK;
         }
     }
-
-    fn succeeded(&self, ip: &str) {
-        if let Some(key) = Self::key(ip) {
-            self.0.lock().unwrap().remove(&key);
-        }
-    }
 }
 
 fn stamp_acc(d: &mut Data, clock: &HlcClock, node: &str, deleted: bool) -> SyncMeta {
@@ -1608,9 +1602,9 @@ impl Accounts {
             return Err(AuthError::locked(locked_until - now()));
         }
         let right = hash.matches(password);
-        if right {
-            self.ip_failures.succeeded(&client.ip);
-        } else {
+        // a right password does not clear the address's count: whoever knows one
+        // could otherwise keep guessing at the others between two good sign-ins
+        if !right {
             self.ip_failures.failed(&client.ip, now());
         }
         let node = self.sync_node();
@@ -3255,13 +3249,14 @@ mod tests {
         let neighbour = Client { ip: "2001:db8:1:2:bbbb::9".into(), agent: "tests".into() };
         assert_eq!(a.login("owner@example.com", "a good password", &neighbour).unwrap_err().code, 2002);
         assert!(matches!(a.login("owner@example.com", "a good password", &client()).unwrap(), Login::Session(..)));
-        // a right password before the limit clears the address's count
+        // a right password on the way does not clear the address's count
         let other = Client { ip: "203.0.113.5".into(), agent: "tests".into() };
         for _ in 0..IP_FREE_FAILURES - 1 {
             a.login("nobody@example.com", "guess", &other).unwrap_err();
         }
         assert!(matches!(a.login("owner@example.com", "a good password", &other).unwrap(), Login::Session(..)));
-        assert_eq!(a.login("nobody@example.com", "guess", &other).unwrap_err().code, 2001);
+        assert_eq!(a.login("nobody@example.com", "guess", &other).unwrap_err().code, 2001, "the 20th wrong one");
+        assert_eq!(a.login("owner@example.com", "a good password", &other).unwrap_err().code, 2002);
     }
 
     fn principal(accounts: &Accounts, token: &str) -> Principal {

@@ -541,6 +541,15 @@ impl Upstream {
                 .http2_adaptive_window(true)
                 .http2_keep_alive_interval(Duration::from_secs(30))
                 .http2_keep_alive_timeout(Duration::from_secs(20));
+        } else if offer {
+            // one HTTP/2 connection carries every call to the peer: a path that goes silent
+            // must not hold them all, so pings find it out and the connection is let go
+            builder
+                .timer(TokioTimer::new())
+                .http2_adaptive_window(true)
+                .http2_keep_alive_interval(Duration::from_secs(15))
+                .http2_keep_alive_timeout(Duration::from_secs(10))
+                .http2_keep_alive_while_idle(true);
         }
         let fallback = (t.tls == Tls::PinnedFirst).then(|| Fallback { connector: TlsConnector::from(self.no_verify.clone()), unpinned: self.unpinned.clone() });
         let client = builder.build(Connector {
