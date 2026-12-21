@@ -38,17 +38,22 @@ for (const scheme of ["light", "dark"]) {
 
 // "This site only" in a real browser, on fucf's own runtime: an app's request,
 // the box ticked, a password; the app gets its code and no cookie stays here.
+// The Worker sees its address without a port, so the browser uses port 80 (sent
+// to the test port) or its Origin would not match and every POST be refused.
+await browser.close();
+const site = "http://" + host;
+const plain = await chromium.launch({ args: [`--host-resolver-rules=MAP ${host} 127.0.0.1:${new URL(origin).port || 80}`] });
 const back = "http://127.0.0.1:8787/client/v4/auth/oauth/callback";
-const ask = () => `${origin}/authorize?` + new URLSearchParams({
+const ask = () => `${site}/authorize?` + new URLSearchParams({
   response_type: "code", client_id: "dashboard-fucloudflare", redirect_uri: back, scope: "openid email", state: "ui",
   code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", code_challenge_method: "S256" });
 const fail = (m) => { console.error("this site only: " + m); process.exit(1); };
 for (const [vp, size, locale] of [["desktop", { width: 1280, height: 860 }, "zh-CN"], ["mobile", { width: 390, height: 844 }, "en-US"]]) {
-  const ctx = await browser.newContext({ viewport: size, locale });
+  const ctx = await plain.newContext({ viewport: size, locale });
   const page = await ctx.newPage();
   let landed = "";
   await page.route(back + "**", (r) => { landed = r.request().url(); return r.fulfill({ status: 200, contentType: "text/html", body: "app" }); });
-  const authCookies = async () => (await ctx.cookies(origin)).map((c) => c.name).filter((n) => n.startsWith("fucf_auth"));
+  const authCookies = async () => (await ctx.cookies(site)).map((c) => c.name).filter((n) => n.startsWith("fucf_auth"));
   await page.goto(ask(), { waitUntil: "networkidle" });
   const box = page.locator("#once");
   if (await box.isChecked()) fail("ticked by default");
@@ -65,7 +70,7 @@ for (const [vp, size, locale] of [["desktop", { width: 1280, height: 860 }, "zh-
   if (!new URL(landed || back).searchParams.get("code")) fail("no code for the app; at " + new URL(page.url()).pathname + ": " + (await page.locator("body").innerText()).slice(0, 300));
   const left = await authCookies();
   if (left.length) fail("cookies left: " + left.join(", "));
-  await page.goto(origin + "/account", { waitUntil: "networkidle" });
+  await page.goto(site + "/account", { waitUntil: "networkidle" });
   if (!page.url().includes("/login")) fail("signed in to the account page");
   // not ticked: signed in here, and the next request goes straight through
   await page.goto(ask(), { waitUntil: "networkidle" });
@@ -76,5 +81,5 @@ for (const [vp, size, locale] of [["desktop", { width: 1280, height: 860 }, "zh-
   await ctx.close();
 }
 console.log("this site only: ok");
-await browser.close();
+await plain.close();
 console.log("auth screenshots in", out);
