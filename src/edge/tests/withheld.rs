@@ -217,7 +217,10 @@ async fn a_tier_fetch_counts_only_from_a_node_with_the_edge_secret_and_never_com
     // the zone's upper tier is now the accelerate node itself (where nothing answers
     // HTTPS here): the full node's visitors go there, its tier fetches never do
     env.store.update_setting(&zone, "cache_tier_node", json!("b")).unwrap();
-    assert_eq!(send(&env, "GET", "headers.example", "/echo-headers?upper", "", "").await.status, 521);
+    // 521 when nothing listens there; 525 when, on a busy test machine, something else
+    // has taken that port by then and does not speak TLS: either way, no answer
+    let upper = send(&env, "GET", "headers.example", "/echo-headers?upper", "", "").await.status;
+    assert!(upper == 521 || upper == 525, "{upper}");
     // the same at the accelerate node, whose own tier fetch does the rest
     let r = ask_at(b_port, "GET", "headers.example", "/echo-headers", &forged).await;
     assert_eq!(r.status, 200, "{}", r.body);

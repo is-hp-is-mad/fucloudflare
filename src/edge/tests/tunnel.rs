@@ -654,7 +654,9 @@ async fn the_client_says_how_it_is_and_follows_the_panels_switch() {
         let edge = env.edge.clone();
         let id = id.clone();
         async move {
-            for _ in 0..200 {
+            // up to 30 s: the client first reads its own (large, in a debug test build)
+            // executable, which takes a while on a busy CI machine
+            for _ in 0..1200 {
                 let s = edge.tunnels.local(&id).first().and_then(|c| c.client_status.clone());
                 if let Some(s) = s.filter(|s| s["update"]["state"] == want) {
                     return s;

@@ -85,13 +85,8 @@ const TRADE_LIMIT_SECS: u64 = 300;
 /// At most so many trades kept; beyond, a callback trades without being kept.
 const MAX_TRADES: usize = 10_000;
 /// How long to wait before asking a provider of this fleet again for a code
-/// it does not know yet (see [`crate::oauth::NOT_YET_VISIBLE_RETRIES_MS`]).
-/// Short: a read of a key this node lacks asks the namespace's primary
-/// (crate::workers::kv), so a code is unknown here only when it is spent or
-/// was never issued, apart from a primary that could not be reached when it
-/// was written; and a visitor whose code stays unknown starts over, which
-/// costs them less than the wait.
-const CODE_RETRIES_MS: [u64; 3] = [300, 700, 1000];
+/// it does not know yet: the same short waits as the panel's own sign-in.
+const CODE_RETRIES_MS: [u64; 3] = crate::oauth::NOT_YET_VISIBLE_RETRIES_MS;
 /// The longest return path kept.
 const MAX_RETURN: usize = 2048;
 /// Roughly how much of a cookie the visitor's groups may take.

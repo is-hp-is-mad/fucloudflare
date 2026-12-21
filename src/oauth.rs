@@ -17,12 +17,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// How long to wait before asking the issuer again when it does not know the
-/// authorization code yet. The issuer may be a Worker of this very fleet that
-/// stored the code in Workers KV on the node the browser used; another node
-/// sees that entry only once replication brings it over, on a three-second
-/// tick (plus one more hop when the two nodes are not each other's peers).
-/// A code that is not found is not spent, so asking again is safe.
-pub const NOT_YET_VISIBLE_RETRIES_MS: [u64; 6] = [300, 700, 1000, 1500, 2000, 2500];
+/// authorization code yet. When the issuer is this fleet's own (the built-in
+/// auth service, or a Worker keeping codes in Workers KV), a node that lacks a
+/// key reads it from the namespace's primary (crate::workers::kv), so a code
+/// is unknown only when it is spent, was never issued, or the primary could
+/// not be reached when it was written; a visitor whose code stays unknown
+/// starts over, which costs them less than a long wait. A code that is not
+/// found is not spent, so asking again is safe. Panel sign-in and Access use
+/// the same waits.
+pub const NOT_YET_VISIBLE_RETRIES_MS: [u64; 3] = [300, 700, 1000];
 
 /// `{issuer}/{name}`, without a doubled slash when the issuer URL ends in one.
 pub fn endpoint(issuer: &str, name: &str) -> String {
