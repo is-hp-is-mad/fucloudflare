@@ -2488,6 +2488,13 @@ function anFilters(nodes) {
     ${btn("anApply", "筛选", {}, "pri sm")}${btn("anReset", "清除筛选", {}, "sm")}</div>
     <p class="hint" style="padding:0 14px 12px">时间范围和节点也用于上面的流量统计；国家/地区和 ASN 也用于封禁排行；其余条件只用于安全事件。流量的国家、主机名、路径分布只保留最近 7 天。</p>`;
 }
+// 30 days back and older: the hours are gone, one count a day stays (newest first)
+function anHistory(days) {
+  if (!Array.isArray(days) || !days.length) return "";
+  const rows = days.slice().reverse().slice(0, 120);
+  return card("30 天以前（按天汇总）", "", table([{ label: "日期", fmt: d => `<span class="mono">${esc(d.day)}</span>` }, { label: "请求数", fmt: d => num(d.requests || 0) },
+    { label: "流量", fmt: d => bytes(d.bytes || 0) }, { label: "缓存命中", fmt: d => num(d.cached || 0) }, { label: "已拦截", fmt: d => num(d.threats || 0) }], rows));
+}
 async function anView(z) {
   if (AN.zone !== z.id) AN = { ...AN_DEFAULT, zone: z.id };
   const [a, ev, ban, oe] = await Promise.all([api("GET", `/zones/${z.id}/analytics?${anQS({ since: AN.since, node: AN.node })}`), AN_BOX.anEv(z), AN_BOX.anBan(z), AN_BOX.anOe(z)]);
@@ -2499,6 +2506,7 @@ async function anView(z) {
     `<div class="tiles">${tile("请求数", num(a.requests), "边缘收到的全部请求", "", "chart")}${tile("流量", bytes(a.bytes), "发给访客的响应体", "", "data")}${tile("缓存命中", num(a.cached), a.requests ? (a.cached / a.requests * 100).toFixed(1) + "% 的请求" : "还没有请求", "", "bolt")}${tile("已拦截", num(a.threats), "防火墙、限速与 WAF", "", "shield")}</div>
       <div class="grid2">${card("状态码分布", "", `<div class="cb">${segBar([{ label: "2xx 成功", value: a.status_2xx, c: "--s1" }, { label: "3xx 跳转", value: a.status_3xx, c: "--s2" }, { label: "4xx 客户端错误", value: a.status_4xx, c: "--s3" }, { label: "5xx 服务端错误", value: a.status_5xx, c: "--s4" }], "状态码分布")}</div>`)}
       ${card("协议分布", "", `<div class="cb">${segBar([{ label: "HTTP/1.1", value: a.http1, c: "--s1" }, { label: "HTTP/2", value: a.http2, c: "--s2" }, { label: "HTTP/3", value: a.http3, c: "--s3" }], "协议分布")}</div>`)}</div>
+      ${anHistory(a.history)}
       <div class="grid2">${anTop("anTopCountries", "国家/地区", top.countries, a.requests, x => (x.label === "其他" ? "其他" : `${esc(ccName(x.name))} <span class="hint mono">${esc(x.name)}</span>`))}
       ${anTop("anTopHosts", "主机名", top.hosts, a.requests)}</div>
       <div class="grid2">${anTop("anTopPaths", "路径", top.paths, a.requests)}
@@ -7603,6 +7611,8 @@ const I18N_EN = {
   "发出 {} 收到 {}": "Sent {} · received {}",
   "这个版本还不统计": "Not counted by this version",
   "网卡流量": "Network interface traffic",
+  "30 天以前（按天汇总）": "Older than 30 days (one count a day)",
+  "日期": "Date",
   "，按两者中较大的算（进出都算，攻击流量也算）": ", the larger of the two counts (in and out, attack traffic included)",
   "fucf 自己统计 {}": "counted by fucf itself {}",
   "套餐额度 {}": "Plan allowance {}",

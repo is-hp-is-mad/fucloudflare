@@ -278,6 +278,11 @@ impl Waf {
         self.reporting.store(true, Ordering::Relaxed);
     }
 
+    /// How many events wait in the outbox.
+    pub fn outbox_len(&self) -> usize {
+        self.journal.lock().unwrap().outbox.len()
+    }
+
     /// Events logged since the last call, for delivery to the primary.
     pub fn take_outbox(&self) -> Vec<Event> {
         std::mem::take(&mut self.journal.lock().unwrap().outbox).into()

@@ -18,6 +18,9 @@ const MINUTES_KEPT: u64 = 25 * 60;
 const HOURS_KEPT: u64 = 30 * 24;
 /// Hour buckets older than this keep their counters but lose their breakdowns.
 const BREAKDOWN_HOURS_KEPT: u64 = 7 * 24;
+/// Hours past [`HOURS_KEPT`] are not dropped without a trace: their counters
+/// are added up into one bucket a day, kept this many days.
+const DAYS_KEPT: u64 = 400;
 /// Longest window a query may ask for, in minutes.
 pub const MAX_WINDOW: u64 = HOURS_KEPT * 60;
 /// Distinct values tracked while an hour is being recorded ...
@@ -169,6 +172,11 @@ pub struct Series {
     pub minutes: BTreeMap<u64, Counters>,
     /// Unix hour -> counters and breakdowns.
     pub hours: BTreeMap<u64, HourBucket>,
+    /// Unix day -> the counters of its hours once they are past
+    /// [`HOURS_KEPT`]. Each node adds them up from the hours it holds, so
+    /// they are never sent to another node.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub days: BTreeMap<u64, Counters>,
 }
 
 /// One served request.
@@ -246,7 +254,12 @@ impl Series {
     fn prune(&mut self, now: u64) {
         let (first_minute, first_hour) = ((now / 60).saturating_sub(MINUTES_KEPT), (now / 3600).saturating_sub(HOURS_KEPT));
         self.minutes = self.minutes.split_off(&first_minute);
-        self.hours = self.hours.split_off(&first_hour);
+        let kept = self.hours.split_off(&first_hour);
+        // what is past the hours kept stays as one count a day
+        for (hour, bucket) in std::mem::replace(&mut self.hours, kept) {
+            self.days.entry(hour / 24).or_default().add(&bucket.c);
+        }
+        self.days = self.days.split_off(&(now / 86_400).saturating_sub(DAYS_KEPT));
         let (current, detailed_from) = (now / 3600, (now / 3600).saturating_sub(BREAKDOWN_HOURS_KEPT));
         for (hour, bucket) in self.hours.iter_mut() {
             if *hour < detailed_from {
@@ -258,7 +271,7 @@ impl Series {
     }
 
     fn is_empty(&self) -> bool {
-        self.minutes.is_empty() && self.hours.is_empty()
+        self.minutes.is_empty() && self.hours.is_empty() && self.days.is_empty()
     }
 }
 
@@ -349,6 +362,11 @@ impl Stats {
     }
 
     /// What was recorded since the last call, for delivery to the primary.
+    /// How many minute buckets wait in the outbox, across zones.
+    pub fn outbox_minutes(&self) -> usize {
+        self.inner.lock().unwrap().outbox.values().map(|s| s.minutes.len()).sum()
+    }
+
     pub fn take_outbox(&self) -> HashMap<String, Series> {
         let mut inner = self.inner.lock().unwrap();
         inner.dirty |= !inner.outbox.is_empty();
@@ -427,6 +445,7 @@ impl Stats {
         let mut points = vec![Counters::default(); slots];
         let mut by_node: BTreeMap<String, Counters> = BTreeMap::new();
         let mut dims = Dims::default();
+        let mut history: BTreeMap<u64, Counters> = BTreeMap::new();
         for (label, series) in nodes {
             let name = if label == SELF { self_name } else { label.as_str() };
             let picked = node.is_none_or(|n| n == name);
@@ -444,6 +463,9 @@ impl Stats {
             }
             if !picked {
                 continue;
+            }
+            for (day, c) in &series.days {
+                history.entry(*day).or_default().add(c);
             }
             // Breakdowns only exist per hour, and for the last week: take
             // every such hour the window touches.
@@ -470,6 +492,17 @@ impl Stats {
         out["step"] = json!(step_units * unit / 60);
         out["totals"] = totals.json();
         out["series"] = Value::Array(series);
+        // past the hours kept: one count a day (newest last)
+        out["history"] = Value::Array(
+            history
+                .iter()
+                .map(|(day, c)| {
+                    let mut v = c.json();
+                    v["day"] = json!(rfc3339(day * 86_400)[..10].to_string());
+                    v
+                })
+                .collect(),
+        );
         out["by_node"] = Value::Object(by_node.iter().filter(|(_, c)| c.requests > 0).map(|(k, c)| (k.clone(), c.json())).collect());
         out["top"] = json!({
             "countries": top(&dims.countries, 300),
@@ -583,6 +616,35 @@ mod tests {
         let all = stats.summary_at(now, 60);
         assert_eq!((all["z"].requests, all["other"].requests), (5, 1));
         assert_eq!(stats.summary_at(now, 7 * 24 * 60)["z"].requests, 7);
+    }
+
+    #[test]
+    fn hours_past_their_keeping_stay_as_one_count_a_day() {
+        let mut series = Series::default();
+        let now = 1_800_000_000 - 1_800_000_000 % 86_400 + 43_200; // noon
+        let day = |back: u64| now / 86_400 - back;
+        // two requests 40 days ago in two hours of that day, one 500 days ago, one now
+        for (at, status) in [(now - 40 * 86_400, 200), (now - 40 * 86_400 + 3600, 502), (now - 500 * 86_400, 200), (now, 200)] {
+            series.record(at, &sample("z", status, None, "CN", "/"));
+        }
+        series.prune(now);
+        assert_eq!(series.days.keys().copied().collect::<Vec<_>>(), vec![day(40)], "past the days kept nothing is left");
+        assert_eq!((series.days[&day(40)].requests, series.days[&day(40)].status_5xx), (2, 1));
+        assert_eq!(series.hours.len(), 1, "the recent hour stays an hour");
+        // again: nothing counted twice; and the days go along with no hours left
+        series.prune(now + 3600);
+        assert_eq!(series.days[&day(40)].requests, 2);
+        series.prune(now + 31 * 86_400);
+        assert_eq!(series.days.values().map(|c| c.requests).sum::<u64>(), 3);
+        assert!(series.hours.is_empty() && series.minutes.is_empty() && !series.is_empty());
+
+        // the zone's analytics tell them, by day
+        let stats = Stats::default();
+        stats.inner.lock().unwrap().zones.entry("z".into()).or_default().insert(SELF.into(), series);
+        let r = stats.report_at(now + 31 * 86_400, "z", "au", 60, None);
+        let history = r["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!((history[0]["requests"].as_u64(), history[0]["day"].as_str().map(str::len)), (Some(2), Some(10)));
     }
 
     #[test]
