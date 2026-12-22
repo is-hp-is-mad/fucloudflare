@@ -2105,7 +2105,7 @@ const CACHE_WHY = {
   no_lifetime: ["源站没说能存多久", "源站回上 Cache-Control: max-age=秒数，或在缓存规则里写死时间"],
   not_public: ["Worker 没说能给所有人", "脚本的应答加上 Cache-Control: public, max-age=秒数 才会存"],
   set_cookie: ["应答带 Set-Cookie", "带 Cookie 的应答可能是给某个人的，不缓存；公开文件别让源站种 Cookie"],
-  vary: ["Vary 里有不支持的头", "只支持按 Accept-Encoding 区分；其他的可以在缓存规则里按请求头区分"],
+  vary: ["Vary 里有没列出的头", "给别的网站用的文件（Vary: Origin）在下面“按请求头各存一份”里填 origin；其他的填它们的名字，或者在缓存规则里按请求头区分"],
   status: ["状态码不缓存", "默认只缓存 200、301、404 这几种；其他的在缓存规则里按状态码设时间"],
   range: ["只要了文件的一段", "大文件可以在缓存页打开分片缓存"],
   too_large: ["太大", "单个对象最大 32 MiB"],
@@ -2713,7 +2713,9 @@ const ZONE = {
       card("缓存键", "", setRow("缓存欺骗防护", "只因路径像静态文件（扩展名）才缓存的应答，源站给的是网页或接口数据（HTML、JSON）时不缓存，防止别人用 /account/x.css 这种地址骗边缘把私人页面缓存给所有人。源站明确允许缓存（public、s-maxage）或缓存规则指定的不受影响。",
           sel("cache_deception_armor", z.settings.cache_deception_armor === "off" ? "off" : "on", [["on", "开启"], ["off", "关闭"]], "缓存欺骗防护")) +
         setRow("忽略跟踪参数", "缓存键里去掉 utm_*、fbclid、gclid 这类跟踪参数，同一个页面不管从哪个推广链接来都只存一份，命中率更高。源站照样收到这些参数；页面内容会随这些参数变的不要开。",
-          sw("cache_ignore_tracking_params", z.settings.cache_ignore_tracking_params, "忽略跟踪参数"))) +
+          sw("cache_ignore_tracking_params", z.settings.cache_ignore_tracking_params, "忽略跟踪参数")) +
+        setRow("按请求头各存一份", "源站的应答写着 Vary 时，这里列出的请求头每个取值各存一份，没列的照旧不缓存。字体、脚本、图片要给别的网站用（跨域）就填 origin：每个网站各有一份，带着给它的跨域响应头。用逗号分隔，最多 8 个，同一地址最多存 16 份；Cookie、Authorization 这类能认出访客的不能填。",
+          `<input data-set="cache_vary_headers" data-list value="${esc((Array.isArray(z.settings.cache_vary_headers) ? z.settings.cache_vary_headers : []).join(", "))}" placeholder="origin" spellcheck="false" aria-label="按请求头各存一份"${ro}>`)) +
       card("分层缓存", "", setRow("上层节点", "其他节点的 GET / HEAD 请求经这个节点回源（回源规则另指了源站的除外），它的缓存供全机群共用，源站只被它请求；它刚失败过时各节点改为直接回源。建议选离源站近的节点。留空为不分层，每个节点各自回源。",
         `<input data-set="cache_tier_node" value="${esc(tier)}" list="tierNodes" placeholder="节点名" spellcheck="false" aria-label="分层缓存的上层节点"${ro}><datalist id="tierNodes">${names.map(n => `<option value="${esc(n)}">`).join("")}</datalist>` +
         (unknown ? '<span class="hint">没有这个名字的节点：各节点照常直接回源。</span>' : ""))) +
@@ -6064,6 +6066,10 @@ window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); }
 // a text between tags with its spaces folded, "{}" where a template puts a value.
 // <i18n-dict>
 const I18N_EN = {
+  "Vary 里有没列出的头": "Vary names a header that is not listed",
+  "给别的网站用的文件（Vary: Origin）在下面“按请求头各存一份”里填 origin；其他的填它们的名字，或者在缓存规则里按请求头区分": "For files other sites use (Vary: Origin), put origin in \"One copy per request header\" below; for others put their names there, or tell them apart by request header in a cache rule",
+  "按请求头各存一份": "One copy per request header",
+  "源站的应答写着 Vary 时，这里列出的请求头每个取值各存一份，没列的照旧不缓存。字体、脚本、图片要给别的网站用（跨域）就填 origin：每个网站各有一份，带着给它的跨域响应头。用逗号分隔，最多 8 个，同一地址最多存 16 份；Cookie、Authorization 这类能认出访客的不能填。": "Where the origin's answer has a Vary, each value of the request headers listed here gets a copy of its own; answers that name others are still not cached. For fonts, scripts and images that other sites use (cross-origin), put origin: each site has its copy, with the cross-origin headers meant for it. Separated by commas, at most 8, and at most 16 copies of one address. Headers that identify a visitor, such as Cookie and Authorization, are not allowed.",
   "“{}”看不懂：写成 404 60 或 500-599 5": "Cannot read \"{}\": write 404 60 or 500-599 5",
   "在边缘存多久": "How long the edge keeps it",
   "遵循源站，源站没说的存 2 小时": "As the origin says; 2 hours when it says nothing",
@@ -6100,8 +6106,6 @@ const I18N_EN = {
   "脚本的应答加上 Cache-Control: public, max-age=秒数 才会存": "Kept only when the script's answer has Cache-Control: public, max-age=seconds",
   "应答带 Set-Cookie": "The answer has a Set-Cookie",
   "带 Cookie 的应答可能是给某个人的，不缓存；公开文件别让源站种 Cookie": "An answer with a cookie may be for one person, so it is not cached; keep the origin from setting cookies on public files",
-  "Vary 里有不支持的头": "A header in Vary that is not supported",
-  "只支持按 Accept-Encoding 区分；其他的可以在缓存规则里按请求头区分": "Only Accept-Encoding is told apart; for others, use the request headers in a cache rule",
   "状态码不缓存": "Status code not cached",
   "默认只缓存 200、301、404 这几种；其他的在缓存规则里按状态码设时间": "Only 200, 301, 404 and a few others are cached by default; set times for others by status code in a cache rule",
   "只要了文件的一段": "Only a part of the file was asked for",

@@ -53,6 +53,7 @@ pub mod tls;
 pub mod tierfetch;
 pub mod tunnel;
 pub mod upstream;
+pub mod vary;
 pub mod waf;
 pub mod wafscore;
 pub mod waiting;
@@ -254,11 +255,13 @@ struct IdleTimeout<B> {
     idle: Option<Duration>,
     timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     armed: bool,
+    /// Its place among the relays over HTTP/2, given back with the body.
+    _slot: Option<upstream::RelaySlot>,
 }
 
 impl<B> IdleTimeout<B> {
     fn new(inner: B, idle: Option<Duration>) -> Self {
-        IdleTimeout { inner, idle, timer: None, armed: false }
+        IdleTimeout { inner, idle, timer: None, armed: false, _slot: None }
     }
 }
 
@@ -2121,6 +2124,7 @@ impl Edge {
             by_status: rule.map_or(&[], |r| &r.status_code_ttl),
             stated_only: rule.is_some_and(|r| r.bypass_by_default),
             keyed: rule.map_or(&[], |r| &r.cache_key_headers),
+            varies: &settings.cache_vary_headers,
             armor,
         };
         // why the cache has no part in this request, whatever the origin answers
@@ -2141,7 +2145,8 @@ impl Edge {
         } else {
             std::borrow::Cow::Borrowed(uri.as_str())
         };
-        let key = cache::cache_key(info.ssl, &info.host, &path, &custom, &headers);
+        let shared = cache::cache_key(info.ssl, &info.host, &path, &custom, &headers);
+        let mut key = shared.clone();
         // a key the visitor's values made too long is neither looked up nor stored
         let use_cache = eligible && rule.is_none_or(|r| r.cache) && (custom.is_empty() || cachekey::fits(&key));
         if eligible && !use_cache {
@@ -2186,10 +2191,19 @@ impl Edge {
         // This request's fetch from the origin, which others missing the same key wait for.
         let mut fill = None;
         let mut waited = 0;
+        // Copies by the request headers answers under this key vary on (see vary), as far as the zone has any.
+        let by_vary = use_cache && !settings.cache_vary_headers.is_empty();
+        let asked_by = vary::Asked::of(&settings.cache_vary_headers, &headers);
+        let mut varies = Vec::new();
         while use_cache {
+            if by_vary {
+                varies = vary::known(&self.cache, &shared, &zone.zone.id, &settings.cache_vary_headers).await;
+                key = vary::key_for(&shared, &varies, &asked_by);
+            }
             // a copy is only ever this zone's: one kept for another zone under
             // the same key is no copy at all (and is replaced by this one)
             let mine = self.cache.lookup(&key).await.filter(|e| e.zone_id == zone.zone.id);
+            let mine = mine.filter(|e| vary::serves(&e.headers, policy.keyed, policy.varies, &varies, &asked_by));
             let (found, chunked_meta) = chunked::split(mine, settings.cache_chunking > 0);
             // Missed (or only an expired copy, not to be answered stale): when another
             // request is fetching this from the origin, wait for it and look again,
@@ -2556,15 +2570,10 @@ impl Edge {
         // The origin confirmed our stale copy: renew it and serve it.
         if let (StatusCode::NOT_MODIFIED, Some(entry)) = (resp.status(), &stale) {
             let mut merged = entry.headers.clone();
-            merged.remove(header::AGE);
-            for name in [header::CACHE_CONTROL, header::EXPIRES, header::ETAG, header::LAST_MODIFIED, header::DATE, header::AGE] {
-                if let Some(v) = resp.headers().get(&name) {
-                    merged.insert(name, v.clone());
-                }
-            }
+            cache::renew(&mut merged, resp.headers());
             let (mut decision, not_kept) = cache::judge(&info.path, entry.status, &merged, &policy);
             // a 304 that says nothing of lifetimes, for a copy whose `Expires` is over: as long as the first time
-            if not_kept == "expired" && ![header::CACHE_CONTROL, header::EXPIRES].iter().any(|h| resp.headers().contains_key(h)) {
+            if not_kept == "expired" && !cache::states_freshness(resp.headers()) {
                 decision = Decision::Store(entry.ttl);
             }
             let renewed = cache::Entry {
@@ -2598,7 +2607,8 @@ impl Edge {
 
         let (mut parts, body) = resp.into_parts();
         strip_hop_by_hop(&mut parts.headers);
-        let body = IdleTimeout::new(body, origin_idle(&parts.headers));
+        let mut body = IdleTimeout::new(body, origin_idle(&parts.headers));
+        body._slot = parts.extensions.remove::<upstream::RelaySlot>();
         let decision = if storable {
             let (decision, not_kept) = cache::judge(&info.path, parts.status, &parts.headers, &policy);
             why = Some(not_kept).filter(|w| !w.is_empty());
@@ -2613,6 +2623,12 @@ impl Edge {
                 parts.headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
             }
         }
+        // it goes where requests with the same values of the headers it varies on look for it
+        let varying = if by_vary && matches!(decision, Decision::Store(_)) { vary::varies_on(&parts.headers, policy.keyed, &varies, &asked_by) } else { Vec::new() };
+        if !varying.is_empty() {
+            key = vary::key_for(&shared, &varying, &asked_by);
+        }
+        let url = format!("{}{}", info.host, uri);
         let length = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         let unreadable = |e: BoxError| EdgeError::origin(502, ORIGIN_BAD_RESPONSE, format!("reading origin response: {e}"));
         // What is read whole to be stored is held in memory until the visitor
@@ -2638,9 +2654,12 @@ impl Edge {
         let (whole, body) = match (&decision, length) {
             // a large object is kept in chunks, cut as it is read
             (Decision::Store(ttl), Some(len)) if origin_method == Method::GET && !no_chunk && chunked::applies(settings.cache_chunking, len, parts.status, &parts.headers) => {
-                let object = chunked::Object { key: &key, status: parts.status, headers: &parts.headers, ttl: *ttl, zone_id: &zone.zone.id, url: format!("{}{}", info.host, uri), moment };
+                let object = chunked::Object { key: &key, status: parts.status, headers: &parts.headers, ttl: *ttl, zone_id: &zone.zone.id, url: url.clone(), moment };
                 let (body, kept) = chunked::fill(&self.cache, object, body, len).await.map_err(unreadable)?;
                 why = kept.why();
+                if !varying.is_empty() && kept.why().is_none() {
+                    vary::learned(&self.cache, &shared, &varying, &asked_by, &zone.zone.id, &url, moment).await;
+                }
                 (None, Some(body))
             }
             (Decision::Store(_), Some(len)) if origin_method == Method::GET && len <= cache::MAX_OBJECT => {
@@ -2663,7 +2682,7 @@ impl Edge {
             (Some(data), Decision::Store(ttl)) => {
                 parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(data.len()));
                 let kept = self.cache.put_since(
-                    key,
+                    key.clone(),
                     cache::Entry {
                         status: parts.status,
                         headers: parts.headers.clone(),
@@ -2671,12 +2690,15 @@ impl Edge {
                         stored: Instant::now(),
                         ttl: *ttl,
                         zone_id: zone.zone.id.clone(),
-                        url: format!("{}{}", info.host, uri),
+                        url: url.clone(),
                         piece: None,
                     },
                     moment,
                 );
                 why = kept.why();
+                if !varying.is_empty() && kept.why().is_none() {
+                    vary::learned(&self.cache, &shared, &varying, &asked_by, &zone.zone.id, &url, moment).await;
+                }
                 if let Some(fill) = fill.as_mut().filter(|_| kept.look_again()) {
                     fill.kept();
                 }
@@ -3591,7 +3613,8 @@ impl Edge {
         let told = match browser_rule {
             Some(0) => Some("public, max-age=0, must-revalidate".to_string()),
             Some(ttl) => Some(format!("public, max-age={ttl}")),
-            None if browser_ttl > 0 && cache::max_age(resp.headers()).is_none_or(|given| given < browser_ttl) => Some(format!("public, max-age={browser_ttl}")),
+            // (an origin that tells caches something of their own means what it tells browsers)
+            None if browser_ttl > 0 && !cache::targeted(resp.headers()) && cache::max_age(resp.headers()).is_none_or(|given| given < browser_ttl) => Some(format!("public, max-age={browser_ttl}")),
             None => None,
         };
         let status = resp.status().as_u16();
@@ -3602,6 +3625,9 @@ impl Edge {
                 // (counted from now: with the copy's age a browser would take it for expired)
                 resp.headers_mut().remove(header::AGE);
             }
+        }
+        if !internal {
+            cache::for_visitor(resp.headers_mut());
         }
         earlyhints::apply(&mut resp, &settings.early_hints_links);
         pageshield::apply(&mut resp, &settings.page_shield, ssl);
@@ -4250,6 +4276,19 @@ async fn serve_conn_with_timeout<IO>(
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(10))
         .max_header_list_size(64 * 1024);
+    if fleet_peer {
+        // one connection of another node carries the requests of all its visitors for a
+        // host (tls::RELAY_H2_ALPN): long answers and slow or fickle visitors among them
+        // must hold up nobody else
+        builder
+            .http2()
+            .max_concurrent_streams(10_000)
+            .max_pending_accept_reset_streams(1000)
+            .max_local_error_reset_streams(None)
+            .max_header_list_size(upstream::RELAY_HEADERS)
+            .initial_stream_window_size(upstream::RELAY_STREAM_WINDOW)
+            .initial_connection_window_size(upstream::RELAY_CONNECTION_WINDOW);
+    }
     let builder = if alpn_h2 { builder.http2_only() } else { builder };
     // a connection that says nothing until it is given up on counts as half-open (crate::edge::ddos)
     let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4422,11 +4461,11 @@ async fn serve_with_options(
                     let http2 = sni
                         .and_then(|name| edge.store.snapshot().host_zone(&name).map(|z| z.zone.settings.http2))
                         .unwrap_or(true);
-                    let mut config = if http2 { both } else { h1_only };
+                    let relay = start.client_hello().alpn().is_some_and(|mut offered| offered.any(|p| p == tls::RELAY_ALPN));
+                    let mut config = if http2 || relay { both } else { h1_only };
                     // no server name (a visitor that came by address): the certificate for the
                     // address it connected to, when there is one (an IPv4 and an IPv6 one, say);
                     // else the --tls-default-sni name as before
-                    let relay = start.client_hello().alpn().is_some_and(|mut offered| offered.any(|p| p == tls::RELAY_ALPN));
                     if sni_absent && !relay {
                         if let Some(cert) = local.and_then(|l| tls::local_ip_cert(&edge.store, l)) {
                             config = tls::with_cert(&config, cert);
@@ -4440,7 +4479,7 @@ async fn serve_with_options(
                         if session.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3) {
                             edge.measured(peer.ip(), asked.elapsed());
                         }
-                        let alpn_h2 = session.alpn_protocol() == Some(b"h2");
+                        let alpn_h2 = matches!(session.alpn_protocol(), Some(b"h2" | tls::RELAY_H2_ALPN));
                         let info = TlsInfo {
                             version: match session.protocol_version() {
                                 Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",

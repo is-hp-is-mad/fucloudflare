@@ -261,6 +261,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `cache_reserve` | `off`（默认）/ `on` | Cache Reserve：节点磁盘层淘汰的这个域名的对象移进节点的 Cache Reserve 目录，再有人访问时从那里读回、放回上层，见"缓存"里的"Cache Reserve"（面板：域名 → 缓存 → Cache Reserve） |
 | `cache_deception_armor` | `on`（默认）/ `off` | 缓存欺骗防护（Cloudflare 的 Cache Deception Armor）：只凭路径扩展名缓存的应答（源站没给 `public` / `s-maxage`、也没有缓存规则），是 HTML 或 JSON 时不缓存；路径最后一段 `;` 后面的部分不算扩展名，带编码分隔符（`%2f`、`%5c`、`%3b`、`%3f`、`%23`、`%00`）的路径不按扩展名缓存。防的是 `/account/x.css`、`/account;x.css` 这种源站当作 `/account` 应答、却被当成静态文件存下来给下一个访客的路径。`off` 和以前一样 |
 | `cache_ignore_tracking_params` | bool（默认关） | 缓存键去掉跟踪参数（`utm_*`、`fbclid`、`gclid`、`dclid`、`msclkid`、`yclid`、`mc_eid`、`_ga`、`igshid`、`spm`）：不同推广链接共用一份副本。回源时照样带着这些参数，源站要是把它们写进页面，第一个访客链接里的值就会给所有人，所以默认不去掉 |
+| `cache_vary_headers` | 请求头名数组（默认空，最多 8 个，不分大小写） | 源站的应答在 `Vary` 里写了这些请求头时，每个取值各存一份（同一地址最多 16 份，先存的先走），没列出的照旧不缓存。给别的网站用的字体、脚本、图片填 `origin`：每个网站各有一份，带着给它的跨域响应头；像 S3 那样只在请求带 `Origin` 时才给跨域响应头的源站也能正确缓存。带 `Access-Control-Allow-Credentials: true` 的，要源站写明公开或有缓存规则才存。`Cookie`、`Authorization`、`User-Agent` 这类能认出访客的不能填（面板：域名 → 缓存 → 缓存键） |
 | `early_hints_links` | 字符串数组（默认空，最多 16 条） | 预加载提示：给这个域名的 HTML 页面（200 应答）加上 `Link` 头，见"预加载提示（代替 Early Hints）"（面板：域名 → 缓存 → 预加载提示） |
 | `image_resizing` | bool（默认关） | 图片缩放：`/cdn-cgi/image/<参数>/<路径>` 返回本站图片缩放、转换格式后的结果，见"图片缩放"（面板：域名 → 缓存 → 图片缩放） |
 | `api_shield_schema_action` / `api_shield_fallthrough_action` | `none`(默认) / `log` / `block` | 请求体不符合接口的 schema、请求不匹配任何登记的接口时怎么处理，见"API Shield" |
@@ -572,6 +573,7 @@ curl https://<任意接入的主机名>/cdn-cgi/fucf-trace      # 看请求落�
 - 流量统计、Web Analytics 和安全事件平时不随每次上报发出去，攒在本节点：流量统计攒够 300 个分钟桶或等满 10 分钟、安全事件攒够 50 条或等满 2 分钟才发一次。
   访问量大（被攻击、高峰）时几秒内就发，平时偶尔发一批；所以别的节点上看本节点最近几分钟的数字会晚到一点。
   超过速率限制的客户端不等：下一次上报（15 秒内）就告诉其他节点。有域名把自动防火墙的统计窗口设到 8 分钟以下时，安全事件最多只攒窗口的四分之一。
+- 节点替另一个节点转交访客请求（`NODE` 记录、隧道连在别的节点上、加速节点经完整节点回源）时走 HTTP/2：同一个主机名的请求共用一条连接，空闲 5 分钟后才关；WebSocket 和同时超过 64 个的部分单独用 HTTP/1.1。对方还是旧版本就照旧用 HTTP/1.1。
 - 节点之间的同步走 HTTPS 时同时提供 HTTP/2 和 HTTP/1.1，对方选 HTTP/2 就用 HTTP/2（一条连接并发所有调用，请求头压缩），否则照旧 HTTP/1.1。
 - 过期删掉的数据只留统计：域名流量的小时桶过了 30 天合成一天一条（请求数、流量、缓存命中、拦截、状态码等），留 400 天，分析页“30 天以前（按天汇总）”和 `GET /zones/{id}/analytics` 的 `history`；
   Analytics Engine 因保留期或容量上限删掉的数据点按数据集按天计数（`GET /analytics_engine/status` 的 `history`），留 3 年，查询读不到这张表。
@@ -682,7 +684,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 - 自定义缓存键：缓存规则的 `cache_key_headers`（请求头名）和 `cache_key_cookies`（Cookie 名）让这些值也进缓存键，每个取值各存一份，
   适合按语言、设备或 Cookie 里的实验分组返回不同内容的源站。各最多 8 个名字；请求头名不区分大小写（存成小写），Cookie 名区分大小写；
   请求里没有的按空值算，同名 Cookie 取第一个，值里的控制字符会被去掉。加了这些值后键超过 2048 字节的请求不查也不存缓存（`BYPASS`），
-  防止超长头把缓存撑爆；没配这两个字段的规则缓存键和以前完全一样。源站的 `Vary` 可以指向这些请求头（其他 `Vary` 照旧不缓存）。
+  防止超长头把缓存撑爆；没配这两个字段的规则缓存键和以前完全一样。源站的 `Vary` 可以指向这些请求头和域名设置 `cache_vary_headers` 里的（其他 `Vary` 照旧不缓存）。
   按 URL 或前缀清除时，同一 URL 的各个取值一起清掉。
 - 清除缓存除 `purge_everything`、`files`、`prefixes` 外还可以给 `hosts`：清掉这些主机名下的全部对象（同域名的其他主机名不动）；或给 `tags`：清掉源站用 `Cache-Tag` 响应头（逗号分隔）标记过的对象，
   标签区分大小写、整个比较，该响应头随副本保存但不会发给访客。几种可以写在同一个请求里，命中任何一种的都清掉；`files` 和 `prefixes` 不看协议，HTTP 和 HTTPS 的副本一起清。
@@ -712,7 +714,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
 
 - 缓存：默认只缓存静态扩展名（js/css/图片/字体等），或源站显式返回 `Cache-Control: public` / `s-maxage`；
   遵守 `no-store/private/no-cache`、`Set-Cookie`、`Vary`。缓存多久：缓存规则的 TTL，否则 `s-maxage`、`max-age`，再否则 `Expires`
-  （按应答的 `Date` 算；已过期或不是日期的 `Expires` 不缓存），都没有时 200 存两小时。响应头 `fcf-cache-status`: `HIT / MISS / EXPIRED / REVALIDATED / STALE / UPDATING / BYPASS / DYNAMIC`（边缘自己应答的为 `NONE`）。
+  （按应答的 `Date` 算；已过期或不是日期的 `Expires` 不缓存），都没有时 200 存两小时。源站带 `Cloudflare-CDN-Cache-Control` 或 `CDN-Cache-Control`（前者优先）时，缓存只看它，不看 `Cache-Control` 和 `Expires`，浏览器照旧按源站的 `Cache-Control`；前一个头不发给访客。响应头 `fcf-cache-status`: `HIT / MISS / EXPIRED / REVALIDATED / STALE / UPDATING / BYPASS / DYNAMIC`（边缘自己应答的为 `NONE`）。
 - 请求长度：经 HTTP/2、HTTP/3 来的请求，`Content-Length` 有多个不同的值、不是纯数字，或请求体与它声明的长度不符时返回 400，不转给源站
   （HTTP/1.1 的解析器本来就拒绝这些）；同样的值写了几遍的合成一个，HTTP/2、HTTP/3 请求里的 `Transfer-Encoding` 去掉。
 - 源站压缩过、却没带 `Vary: Accept-Encoding` 的应答，入缓存时补上这个头，边缘之后的缓存不会把它交给读不了这种压缩的客户端。
@@ -2387,7 +2389,7 @@ python scripts\dnsq.py 127.0.0.1 53 www.example.com A   # 手动查询 DNS
   要入缓存的应答整份读完才开始发给访客，分片存放也还不是边收边发。
 - 0-RTT（TLS 1.3 early data）：HTTPS 和 HTTP/3 都不支持，也没有开关。会话票据是全机群通用的无状态票据，rustls 只在有状态的会话恢复下才接受 early data（防重放）；
   而 TCP 上的 TLS 库（tokio-rustls）总是握手全部完成后才把数据交给 HTTP 层，从不读出 early data，硬开的话被接受的 early data 会被丢掉、请求挂住，即使改成握手后再读也省不下任何往返。要做得自己驱动握手，留待以后。
-- 回源除 gRPC 用 HTTP/2 外主要为 HTTP/1.1。
+- 到源站除 gRPC 用 HTTP/2 外主要为 HTTP/1.1（节点之间转交请求用 HTTP/2）。
 - gRPC：经 Worker 路由的请求不走 gRPC 路径；请求侧的 trailers 不转发；WAF 不检查 gRPC 请求体。
 - 节点限流：只计响应体字节（不含请求体、响应头、TLS 开销），WebSocket 升级后的数据和 Spectrum 不计量也不限速；
   没有手动清零用量的接口（调高上限即可解除）；改 `traffic_reset_day` 使周期起点后移时用量清零；

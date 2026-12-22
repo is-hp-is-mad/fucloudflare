@@ -397,7 +397,11 @@ curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" 
   node is handed to the named node over HTTPS, under the visitor's host name, with a header signed
   with a key derived from the fleet's edge secret (only taken from the fleet's node addresses, within
   60 seconds), over TLS pinned to the fleet's relay identity (see "Between nodes"); that node sends it
-  on to the address. WebSockets and gRPC go along.
+  on to the address. WebSockets and gRPC go along. Between the two nodes the requests for one host share an
+  HTTP/2 connection, kept for five minutes after the last (a WebSocket has an HTTP/1.1 one of its own, and so has
+  what a node hands on beyond 64 requests at a time); with a node that does not offer it yet, HTTP/1.1
+  connections as before. The address is spoken to in HTTP/1.1, and
+  in HTTP/2 for gRPC.
 - Several `NODE` records at a name share its requests by their weights; a name has `NODE` records or
   `A` / `AAAA` / `CNAME` records, not both (`409`).
 - The node must be in the node list when the record is written (`400` otherwise). A record whose node
@@ -1041,6 +1045,7 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `cache_reserve` | `off`, `on`: what the disk tier lets go of the zone is kept in the nodes' Cache Reserve, see [Cache Reserve](#cache-reserve) |
 | `cache_deception_armor` | `on` (default), `off`: Cache Deception Armor, see [Cache](#cache) |
 | `cache_ignore_tracking_params` | `false` (default), `true`: tracking parameters (`utm_*`, `fbclid`, `gclid`, …) are left out of the cache key, see [Cache](#cache) |
+| `cache_vary_headers` | `[]`, or at most 8 request header names (any case) an answer may name in its `Vary` and still be kept, one copy per value; `["origin"]` for files other sites load, see [Copies by request header](#copies-by-request-header) |
 | `early_hints_links` | `[]`, or at most 16 `Link` header entries added to the zone's HTML pages: see [Preload hints](#preload-hints-instead-of-early-hints) |
 | `image_resizing` | `false`, `true`: `/cdn-cgi/image/<options>/<path>` serves the zone's own images resized, see [Image resizing](#image-resizing) |
 | `api_shield_schema_action` | `none`, `log`, `block`: what to do with a request whose body breaks its API operation's schema, see [API Shield](#api-shield) |
@@ -1450,12 +1455,12 @@ What the edge answered by itself (a block, a redirect rule) is left out.
 
 | `cache_reason` | Why |
 | --- | --- |
-| `not_static` | the path is no static file's, no cache rule caches it and the origin did not say `public` or `s-maxage` |
+| `not_static` | the path is no static file's, no cache rule caches it and the origin did not say `public` or `s-maxage` (nor give caches a lifetime of their own) |
 | `page_as_file` | HTML or JSON on a static file's path (Cache Deception Armor) |
-| `no_store`, `private`, `no_cache` | the origin's `Cache-Control` |
+| `no_store`, `private`, `no_cache` | the origin's `Cache-Control`, or the header for caches alone that stands in for it |
 | `no_lifetime` | the rule caches only what the origin gives a lifetime (`bypass_by_default`), and it gave none; a Worker's answer without one |
 | `expired` | a lifetime of 0, or an `Expires` already past |
-| `set_cookie`, `vary` | the answer sets a cookie; its `Vary` names more than `Accept-Encoding` and the rule's `cache_key_headers` |
+| `set_cookie`, `vary` | the answer sets a cookie; its `Vary` names more than `Accept-Encoding`, the rule's `cache_key_headers` and the zone's `cache_vary_headers`, or it lets other sites' pages send cookies along (see [Copies by request header](#copies-by-request-header)) |
 | `status` | a status that is not cached, or that the rule says not to |
 | `encoding` | a `Content-Encoding` the visitor did not ask for |
 | `range`, `too_large`, `stream` | a part of an object; over 32 MiB; `text/event-stream` |
@@ -1469,6 +1474,20 @@ What the edge answered by itself (a block, a redirect rule) is left out.
 
 More of the cache:
 
+- **A lifetime for the edge apart from browsers.** Where an answer has `Cloudflare-CDN-Cache-Control`, else
+  `CDN-Cache-Control` (RFC 9213), the cache goes by that header alone: its `max-age`, `s-maxage`, `no-store`,
+  `private`, `stale-while-revalidate` and the rest stand in for `Cache-Control`, and `Expires` is ignored. An
+  empty one says nothing. A lifetime in it has any path cached, as `s-maxage` does. Browsers get the origin's own
+  `Cache-Control` as it is (the zone's `browser_cache_ttl` leaves such an answer alone; a cache rule's
+  `browser_ttl` still counts), without the `Age` once it is past their `max-age`. `CDN-Cache-Control` goes on to the visitor, for a CDN in front of this one;
+  `Cloudflare-CDN-Cache-Control` does not. `Set-Cookie` and `Vary` keep an answer out as ever, and a cache rule's
+  times come before the origin's. A `304` that leaves the header out keeps what the copy had, unless its
+  `Cache-Control` changed: then that is what counts.
+
+  ```
+  Cache-Control: no-cache                       # browsers ask each time
+  Cloudflare-CDN-Cache-Control: max-age=86400   # the edge keeps it for a day (purge it when it changes)
+  ```
 - The `Age` an answer comes with counts: `max-age=600` with `Age: 500` is kept for 100 seconds. An `Age` past
   the lifetime itself is ignored: the cache before this one keeps by other terms than it tells.
 - A `304` that no longer lets the copy be kept (`private`, `no-store`) ends it: this visitor still gets it
@@ -1979,9 +1998,38 @@ curl -s -X POST $BASE/zones/$ZONE/cache_rules -H "Authorization: Bearer $TOKEN" 
   cache. Rules without these fields key exactly as before, with no length limit.
 - Purges find every copy: by URL or prefix they match the URL, whatever the header and cookie values.
 - An origin's `Vary` may name `Accept-Encoding` and the headers in `cache_key_headers`, which the
-  key already holds; a `Vary` on anything else (`Cookie` and `*` included) still keeps the response
-  out of the cache. Each name multiplies the copies kept of every matching URL, so name only what
+  key already holds, and those of the zone's `cache_vary_headers` (next); a `Vary` on anything else
+  (`Cookie` and `*` included) still keeps the response out of the cache. Each name multiplies the copies kept of every matching URL, so name only what
   the origin really varies on.
+
+#### Copies by request header
+
+A font, a script or an image that other sites load comes with `Vary: Origin` and an
+`Access-Control-Allow-Origin` that names the asking site, so by default it is never kept. The zone setting
+`cache_vary_headers` names the request headers an answer may vary on and still be kept: each value of them then
+has a copy of its own.
+
+```sh
+curl -s -X PATCH $BASE/zones/$ZONE/settings/cache_vary_headers -H "Authorization: Bearer $TOKEN" -d '{"value": ["origin"]}'
+```
+
+- Only answers that say so are kept apart: one without `Vary` stays one copy for everybody. (`cache_key_headers`
+  of a cache rule splits every answer it matches.) A `Vary` that also names a header not listed still keeps the
+  answer out of the cache.
+- `origin` covers `Access-Control-Request-Method` and `Access-Control-Request-Headers`, which servers name beside
+  it. With it listed, a request that carries an `Origin` never gets a copy made for one without, nor leaves its own
+  to others, unless the answer has `Access-Control-Allow-Origin: *`: S3 and servers like it speak of other sites
+  only to requests that have an `Origin` they know.
+- An answer with `Access-Control-Allow-Credentials: true` may be made for the visitor whose cookies came along: it
+  is kept only where the origin says `public`, `s-maxage` or gives caches a lifetime of their own, or a cache rule
+  caches it.
+- At most 8 names. Refused: `*`, headers that tell visitors apart one by one (`Cookie`, `Authorization`,
+  `User-Agent`, `Referer`, …), those the edge sets (`CF-*`, `X-Forwarded-*`, …) and `Accept-Encoding`, which is
+  handled by itself. A URL keeps at most 16 copies by these values, the oldest going first.
+- Purges by URL, prefix, tag or zone find every copy. A prefetch fetches the copy of requests without these
+  headers. Workers' answers (their own cache) are not kept this way.
+- A node on a build before this setting ignores it: such answers are not kept there. Before going back to such a
+  build, switch it off and purge the zone: the old build would give the copy ordinary visitors left to every page.
 
 ### Rulesets
 
@@ -5047,7 +5095,9 @@ more:
 ### Between nodes
 
 These are for the fleet itself (the API token, an accelerate credential or a peer's credentials), not
-for tools:
+for tools. (Requests of visitors that one node hands another, for `NODE` records, for tunnels whose connection
+another node holds and for origins an accelerate node reaches through a full node, go over HTTP/2 where both nodes
+offer it, by the ALPN name `fucf-relay/2`.)
 
 ```
 GET    /replication/state                 what a node reports, and what it should run (the fleet token)

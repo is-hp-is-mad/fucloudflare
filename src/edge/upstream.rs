@@ -64,7 +64,8 @@ pub struct Target {
     pub h2: bool,
     /// Over TLS, offer HTTP/2 and HTTP/1.1 and speak whichever the server
     /// picks (another node of the fleet: one connection then carries all
-    /// the calls at once, with compressed headers).
+    /// the calls at once, with compressed headers). A WebSocket goes over
+    /// HTTP/1.1 all the same, on a connection of its own.
     pub h2_offer: bool,
     /// Block loopback, unspecified, link-local/metadata, RFC 1918, CGNAT, and
     /// IPv6 ULA addresses after DNS resolution (enabled for Worker subrequests).
@@ -192,11 +193,16 @@ impl AsyncWrite for Stream {
     }
 }
 
+/// Did the server pick HTTP/2, an origin's or a relay's (crate::edge::tls::RELAY_H2_ALPN)?
+fn picked_h2(s: &TlsStream<TcpStream>) -> bool {
+    matches!(s.get_ref().1.alpn_protocol(), Some(b"h2" | super::tls::RELAY_H2_ALPN))
+}
+
 impl Connection for crate::limits::FleetIo<Stream> {
     fn connected(&self) -> Connected {
         // a server that picked HTTP/2 in the handshake gets it (see Target::h2_offer)
         match self.get_ref() {
-            Stream::Tls(s) if s.get_ref().1.alpn_protocol() == Some(b"h2") => Connected::new().negotiated_h2(),
+            Stream::Tls(s) if picked_h2(s) => Connected::new().negotiated_h2(),
             _ => Connected::new(),
         }
     }
@@ -387,7 +393,7 @@ impl tower_service::Service<Uri> for Connector {
                         },
                         None => shake(connector, name, tcp).await?,
                     };
-                    if h2 && s.get_ref().1.alpn_protocol() != Some(b"h2") {
+                    if h2 && !picked_h2(&s) {
                         return Err(io::Error::other("the origin does not offer HTTP/2, which gRPC needs"));
                     }
                     Stream::Tls(Box::new(s))
@@ -400,10 +406,43 @@ impl tower_service::Service<Uri> for Connector {
 
 type HttpClient = Client<Connector, Body>;
 
-/// Whether HTTP/2 is offered to `t` (and taken if its server picks it).
-fn offers_h2(t: &Target) -> bool {
-    t.h2_offer && !t.h2 && matches!(t.tls, Tls::Verify | Tls::NoVerify)
+/// Whether HTTP/2 is offered to `t` (and taken if its server picks it) for a
+/// request with these headers.
+fn offers_h2(t: &Target, headers: &hyper::HeaderMap) -> bool {
+    t.h2_offer && !t.h2 && t.tls != Tls::Off && !headers.contains_key(hyper::header::UPGRADE)
 }
+
+/// Is `t` another node of the fleet that is handed a request?
+fn is_relay(t: &Target) -> bool {
+    matches!(t.tls, Tls::Pinned | Tls::PinnedFirst)
+}
+
+/// How many requests this node relays over HTTP/2 at a time, to all nodes
+/// together; one more goes over HTTP/1.1, on a connection of its own. What a
+/// visitor who does not read has under way waits in this process over
+/// HTTP/2 (in the kernel over HTTP/1.1): this bounds it.
+const RELAYS_OVER_H2: usize = 64;
+
+/// A relay's place among those over HTTP/2 ([`RELAYS_OVER_H2`]): an
+/// extension of its answer, to be kept as long as the answer's body.
+#[derive(Clone)]
+pub struct RelaySlot(#[allow(dead_code)] Arc<tokio::sync::OwnedSemaphorePermit>);
+
+/// How long a connection that carries relays to another node over HTTP/2 is
+/// kept without any: the node there does not close it first (as it does
+/// with one of HTTP/1.1, see `FLEET_IDLE`), and a new one costs three trips.
+const RELAY_IDLE: Duration = Duration::from_secs(300);
+/// What one relayed answer (or upload) may have under way on such a
+/// connection, unread by its visitor: enough for 80 Mbit/s across an ocean
+/// (200 ms), and more nearby. All of them together may have as much as they like: were the
+/// connection's own window small, a few visitors that read slowly would
+/// hold up everybody else's answers.
+pub(super) const RELAY_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+pub(super) const RELAY_CONNECTION_WINDOW: u32 = 1 << 30;
+/// The largest set of headers taken over such a connection, either way:
+/// HTTP/1.1 set no such limit between nodes, and the usual one (16 KiB) is
+/// less than some sites' security policies.
+pub(super) const RELAY_HEADERS: u32 = 256 * 1024;
 
 pub struct Upstream {
     /// One client per TLS mode, server name, h2 target, and SSRF guard modes.
@@ -425,6 +464,8 @@ pub struct Upstream {
     unpinned: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// Set once the node's limits are known ([`Upstream::meter_fleet`]).
     meter: MeterSlot,
+    /// The places left for relays over HTTP/2 ([`RELAYS_OVER_H2`]).
+    relays: Arc<tokio::sync::Semaphore>,
 }
 
 fn only_h2(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
@@ -469,7 +510,9 @@ fn failed(e: &hyper_util::client::legacy::Error) -> UpstreamError {
         if err.downcast_ref::<hyper::Error>().is_some_and(hyper::Error::is_user) {
             return UpstreamError::Other(e.to_string());
         }
-        let cut = err.downcast_ref::<hyper::Error>().is_some_and(|h| h.is_incomplete_message() || h.is_closed());
+        // (over HTTP/2, a timeout is one of the pings that watch the connection)
+        let cut = err.downcast_ref::<hyper::Error>().is_some_and(|h| h.is_incomplete_message() || h.is_closed() || h.is_timeout())
+            || err.downcast_ref::<h2::Error>().is_some_and(|h| h.is_io() || h.is_go_away() || h.reason() == Some(h2::Reason::REFUSED_STREAM));
         let reset = err.downcast_ref::<io::Error>().is_some_and(|io| {
             matches!(io.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof)
         });
@@ -499,6 +542,7 @@ impl Upstream {
             pinned: Default::default(),
             unpinned: Default::default(),
             meter: Default::default(),
+            relays: Arc::new(tokio::sync::Semaphore::new(RELAYS_OVER_H2)),
         })
     }
 
@@ -507,6 +551,11 @@ impl Upstream {
     /// made before too, as the clients are kept.
     pub fn meter_fleet(&self, other_node: FleetCheck, limits: Arc<crate::limits::Limits>) {
         let _ = self.meter.set(FleetMeter { other_node, limits });
+    }
+
+    #[cfg(test)]
+    pub fn unpinned_nodes(&self) -> usize {
+        self.unpinned.lock().unwrap().len()
     }
 
     /// Relay to the other nodes of the fleet whose edge secret is `edge`
@@ -525,8 +574,8 @@ impl Upstream {
         Upstream { fleet: Some(in_fleet), ..self }
     }
 
-    fn client(&self, t: &Target) -> Result<HttpClient, UpstreamError> {
-        let offer = offers_h2(t);
+    /// The pool for `t`; `offer`: with HTTP/2 on offer (see [`offers_h2`]).
+    fn client(&self, t: &Target, offer: bool) -> Result<HttpClient, UpstreamError> {
         let h2_to = (t.h2 || offer).then(|| (t.host.clone(), t.port));
         let key = (
             t.tls,
@@ -545,6 +594,7 @@ impl Upstream {
             Tls::Off => None,
             Tls::Pinned | Tls::PinnedFirst => {
                 let cfg = self.pinned.read().unwrap().clone().ok_or_else(|| UpstreamError::Tls("this node knows no relay identity of the fleet".into()))?;
+                let cfg = if t.h2 || offer { super::tls::relay_h2_client_config(&cfg) } else { cfg };
                 let name = ServerName::try_from(t.sni.clone()).map_err(|_| UpstreamError::Tls(format!("invalid server name '{}'", t.sni)))?;
                 Some((TlsConnector::from(cfg), name))
             }
@@ -572,6 +622,24 @@ impl Upstream {
                 .http2_adaptive_window(true)
                 .http2_keep_alive_interval(Duration::from_secs(30))
                 .http2_keep_alive_timeout(Duration::from_secs(20));
+        } else if offer && is_relay(t) {
+            // (fixed windows: ones that adapt start small, and grow a round trip at a time)
+            builder
+                .timer(TokioTimer::new())
+                // (without a timer of the pool's own, only a new request would see that one is over)
+                .pool_timer(TokioTimer::new())
+                .pool_idle_timeout(RELAY_IDLE)
+                .http2_initial_stream_window_size(RELAY_STREAM_WINDOW)
+                .http2_initial_connection_window_size(RELAY_CONNECTION_WINDOW)
+                .http2_max_header_list_size(RELAY_HEADERS)
+                // Visitors who leave in the middle: what is still on its way for them is no fault of
+                // the node there. (By default the 1025th such piece in a connection's life ends it,
+                // and everybody's transfers with it.)
+                .http2_max_concurrent_reset_streams(10_000)
+                .http2_max_local_error_reset_streams(None)
+                .http2_keep_alive_interval(Duration::from_secs(15))
+                .http2_keep_alive_timeout(Duration::from_secs(10))
+                .http2_keep_alive_while_idle(true);
         } else if offer {
             // one HTTP/2 connection carries every call to the peer: a path that goes silent
             // must not hold them all, so pings find it out and the connection is let go
@@ -609,42 +677,51 @@ impl Upstream {
     }
 
     /// Send `req` (its URI must be origin-form, e.g. `/a?b`) to `target`.
-    pub async fn send(&self, target: &Target, mut req: Request<Body>) -> Result<Response<Incoming>, UpstreamError> {
-        let client = self.client(target)?;
+    pub async fn send(&self, target: &Target, req: Request<Body>) -> Result<Response<Incoming>, UpstreamError> {
+        let offer = offers_h2(target, req.headers());
+        if !(offer && is_relay(target)) {
+            return self.deliver(target, offer, req).await;
+        }
+        let slot = self.relays.clone().try_acquire_owned().ok().map(|permit| RelaySlot(Arc::new(permit)));
+        let mut resp = self.deliver(target, slot.is_some(), req).await?;
+        if let Some(slot) = slot {
+            resp.extensions_mut().insert(slot);
+        }
+        Ok(resp)
+    }
+
+    /// [`Upstream::send`], with HTTP/2 on `offer` or not.
+    async fn deliver(&self, target: &Target, offer: bool, mut req: Request<Body>) -> Result<Response<Incoming>, UpstreamError> {
+        let client = self.client(target, offer)?;
         let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
-        if offers_h2(target) {
+        let uri = if offer || target.h2 {
             // the URI names the server as it knows itself: it becomes `:authority` over
             // HTTP/2, and the `Host` header over HTTP/1.1 (set from it by the client)
-            *req.uri_mut() = format!("https://{}{path}", target.host_header)
-                .parse()
-                .map_err(|e| UpstreamError::Other(format!("bad origin name: {e}")))?;
-            *req.version_mut() = hyper::Version::HTTP_11;
-            req.headers_mut().remove(hyper::header::HOST);
-            return client.request(req).await.map_err(|e| failed(&e));
-        }
-        if target.h2 {
             let scheme = if target.tls == Tls::Off { "http" } else { "https" };
-            *req.uri_mut() = format!("{scheme}://{}{path}", target.host_header)
-                .parse()
-                .map_err(|e| UpstreamError::Other(format!("bad origin name: {e}")))?;
-            *req.version_mut() = hyper::Version::HTTP_2;
+            format!("{scheme}://{}{path}", target.host_header).parse().map_err(|e| UpstreamError::Other(format!("bad origin name: {e}")))?
+        } else {
+            let host = if target.host.contains(':') { format!("[{}]", target.host) } else { target.host.clone() };
+            format!("http://{host}:{}{path}", target.port).parse().map_err(|e| UpstreamError::Other(format!("bad origin address: {e}")))?
+        };
+        *req.uri_mut() = uri;
+        *req.version_mut() = if target.h2 { hyper::Version::HTTP_2 } else { hyper::Version::HTTP_11 };
+        if offer || target.h2 {
             req.headers_mut().remove(hyper::header::HOST);
-            // No limit on the wait for the answer: a stream may be silent for
-            // as long as both ends like (the pings watch over the connection).
-            return client.request(req).await.map_err(|e| failed(&e));
+        } else {
+            let host_value = hyper::header::HeaderValue::from_str(&target.host_header)
+                .map_err(|_| UpstreamError::Other("invalid host header".into()))?;
+            req.headers_mut().insert(hyper::header::HOST, host_value);
         }
-        let host = if target.host.contains(':') { format!("[{}]", target.host) } else { target.host.clone() };
-        *req.uri_mut() = format!("http://{host}:{}{path}", target.port)
-            .parse()
-            .map_err(|e| UpstreamError::Other(format!("bad origin address: {e}")))?;
-        *req.version_mut() = hyper::Version::HTTP_11;
-        let host_value = hyper::header::HeaderValue::from_str(&target.host_header)
-            .map_err(|_| UpstreamError::Other("invalid host header".into()))?;
-        req.headers_mut().insert(hyper::header::HOST, host_value);
         for (name, value) in &target.relay {
             if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
                 req.headers_mut().insert(*name, value);
             }
+        }
+        // No limit on the wait for the answer of a gRPC origin: a stream may be silent
+        // for as long as both ends like (the pings watch over the connection). Nor for
+        // the fleet's own calls, which have limits of their own.
+        if target.h2 || (offer && !is_relay(target)) {
+            return client.request(req).await.map_err(|e| failed(&e));
         }
         // The answer has RESPONSE_TIMEOUT from when the request is sent, its
         // body included: a large upload takes what it takes, as long as it moves.

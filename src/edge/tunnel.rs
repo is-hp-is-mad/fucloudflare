@@ -914,7 +914,7 @@ impl Edge {
             sni: host.clone(),
             host_header: host,
             h2: false,
-            h2_offer: false,
+            h2_offer: true,
             block_private_ips: false,
             block_fleet: false,
             relay: Vec::new(),
@@ -960,7 +960,7 @@ impl Edge {
             sni: visitor_host.to_string(),
             host_header: visitor_host.to_string(),
             h2: false,
-            h2_offer: false,
+            h2_offer: true,
             block_private_ips: false,
             block_fleet: false,
             relay,
@@ -1024,6 +1024,10 @@ impl Edge {
         } else {
             *out.body_mut() = std::mem::replace(req.body_mut(), full(Bytes::new()));
         }
+        if grpc {
+            // "I can take trailers": where a gRPC server puts the status of a call
+            out.headers_mut().insert(header::TE, HeaderValue::from_static("trailers"));
+        }
         let answer = match self.upstream.send(&target, out).await {
             Ok(resp) => resp,
             Err(e) => {
@@ -1035,12 +1039,14 @@ impl Edge {
                 return Some(resp);
             }
         };
-        let (parts, body) = answer.into_parts();
+        let (mut parts, body) = answer.into_parts();
         if let Some(visitor_side) = visitor_side.filter(|_| parts.status == StatusCode::SWITCHING_PROTOCOLS) {
             let origin_side = hyper::upgrade::on(Response::from_parts(parts.clone(), body));
             tokio::spawn(super::join_upgraded(super::websocket::ClientSide::Hyper(visitor_side), origin_side, true, self.ws_opts(false)));
             return Some(Response::from_parts(parts, full(Bytes::new())));
         }
+        // (of the connection with the origin, not of the one with the node that asked, which may be HTTP/2)
+        strip_hop_by_hop(&mut parts.headers);
         Some(Response::from_parts(parts, streaming(body)))
     }
 

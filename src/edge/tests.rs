@@ -4542,6 +4542,8 @@ mod tunnel;
 /// Origins inside the fleet (NODE records) and zones whose origins may not
 /// be private (crate::store::Zone::restricted_origins).
 mod node_origin;
+/// What nodes hand one another over HTTP/2.
+mod relay_h2;
 /// Accelerate nodes started with a credential, which are not sent the
 /// configuration's secrets (crate::withheld), and the full nodes they hand
 /// what needs them to.
