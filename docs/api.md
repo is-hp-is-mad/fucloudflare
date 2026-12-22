@@ -1073,6 +1073,8 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `cache_tier_node` | `""`, or the name of a node (at most 64 bytes): tiered cache, see [Cache](#cache) |
 | `non_secret_request_headers` | `[]`, or at most 64 header names (any case, each once): the request headers the zone's transform rules set whose values are no secret, so accelerate nodes started with their credential are sent them; see [What accelerate nodes are not sent](#what-accelerate-nodes-are-not-sent) |
 | `cache_chunking` | `0` (off), or `524288` to `33554432` bytes: objects of at least this size are cached in 512 KiB chunks, see [Cache](#large-objects-in-chunks) |
+| `cache_stream_miss` | `false` (default), `true`: a large file that is fetched to be stored is passed on to its visitors meanwhile, see [Large files passed on while they are stored](#large-files-passed-on-while-they-are-stored) |
+| `origin_preconnect` | `false` (default), `true`: the connection to the origin is made while the visitor's TLS handshake goes on, see [Connections to origins](#connections-to-origins) |
 | `cache_reserve` | `off`, `on`: what the disk tier lets go of the zone is kept in the nodes' Cache Reserve, see [Cache Reserve](#cache-reserve) |
 | `cache_deception_armor` | `on` (default), `off`: Cache Deception Armor, see [Cache](#cache) |
 | `cache_ignore_tracking_params` | `false` (default), `true`: tracking parameters (`utm_*`, `fbclid`, `gclid`, …) are left out of the cache key, see [Cache](#cache) |
@@ -1491,7 +1493,7 @@ What the edge answered by itself (a block, a redirect rule) is left out.
 | `no_store`, `private`, `no_cache` | the origin's `Cache-Control`, or the header for caches alone that stands in for it |
 | `no_lifetime` | the rule caches only what the origin gives a lifetime (`bypass_by_default`), and it gave none; a Worker's answer without one |
 | `expired` | a lifetime of 0, or an `Expires` already past |
-| `set_cookie`, `vary` | the answer sets a cookie; its `Vary` names more than `Accept-Encoding`, the rule's `cache_key_headers` and the zone's `cache_vary_headers`, or it lets other sites' pages send cookies along (see [Copies by request header](#copies-by-request-header)) |
+| `set_cookie`, `vary` | the answer sets a cookie (and the rule does not take it off, or the visitor had one of that name already, see `strip_set_cookie`); its `Vary` names more than `Accept-Encoding`, the rule's `cache_key_headers` and the zone's `cache_vary_headers`, or it lets other sites' pages send cookies along (see [Copies by request header](#copies-by-request-header)) |
 | `status` | a status that is not cached, or that the rule says not to |
 | `encoding` | a `Content-Encoding` the visitor did not ask for |
 | `range`, `too_large`, `stream` | a part of an object; over 32 MiB; `text/event-stream` |
@@ -1603,16 +1605,40 @@ sent without `Content-Encoding`, is kept in chunks of 512 KiB (524288 bytes) ins
 - Chunks of two versions are never served together: every fill is marked, and a chunk is only used
   with the copy it was cut for.
 - An expired copy is answered stale (`stale-while-revalidate`, `UPDATING`; the origin failing,
-  `STALE`) only when every chunk the request needs is still there; it is not revalidated with a
-  conditional request but fetched again whole.
+  `STALE`) only when every chunk the request needs is still there.
+- An expired copy is not fetched again while the object is the same. Otherwise the origin is asked with
+  the copy's `ETag` or `Last-Modified`, for the whole as for a range; its `304` renews the copy
+  and the visitor is answered from the chunks (`REVALIDATED`). When chunks the request needs are gone,
+  the request for just those (above) asks both things at once: given as chunks of that version, they
+  renew the copy too. An object that changed is fetched anew and kept in chunks again; a range of it is
+  the origin's own `206`, which is not kept.
 - Purges by URL, prefix, host, tag or everything take the chunks with the copy; `purged` counts the
   object once.
 - Turning the setting off makes copies kept in chunks misses; they are replaced by whole ones.
 
 What has not changed: no object over 32 MiB is cached; the origin's answer is read whole before the
-visitor gets its first byte (it is cut into chunks as it is read); answers without `Content-Length`
+visitor gets its first byte (unless `cache_stream_miss` is on, next); answers without `Content-Length`
 are kept whole; a range request for an object that is not cached still goes to the origin as it is,
 and its answer is not kept.
+
+An expired copy kept whole is asked after for a range request too (`REVALIDATED`, a `206` cut from it), and
+stands in for a failing origin (`STALE`) there as elsewhere.
+
+#### Large files passed on while they are stored
+
+An answer that is to be stored is read whole before its visitor gets the first byte. With the zone setting
+`cache_stream_miss` on, one of announced length from 256 KiB (up to the 32 MiB that are cached) is passed on
+as it comes and stored at the end:
+
+- The visitor's label is `MISS` or `EXPIRED` as before. Requests for the same object meanwhile do not
+  wait for it nor go to the origin: they get it from the start, from the same fetch (`HIT`).
+- It is read from the origin as fast as that sends it, whatever the visitors' own pace (within the 128 MiB a
+  node sets aside for answers being stored; past that an answer is passed on without being stored).
+- An origin that breaks off in the middle is seen as a download that breaks off (the length was announced),
+  where it would have been a `502`. Nothing is stored then, nor when all its visitors leave before the end.
+- A purge while it comes: it is not stored, and who asks after the purge is not given it.
+- Smaller answers, those without `Content-Length`, and what is fetched with no visitor waiting
+  (`stale-while-revalidate`) are stored first, as before.
 
 #### Cache Reserve
 
@@ -1706,6 +1732,22 @@ GET    /zones/{id}/origins/health         what this node's checks say about the 
   with the same origin address while the name's addresses stay the same. Addresses that fail their
   check, or refused a connection in the last 10 seconds, go last either way; only addresses reached
   the same way (the same origin options, the weight aside) stand in for each other.
+
+#### Connections to origins
+
+- Two address families: a name with IPv4 and IPv6 addresses, or a host with proxied A and AAAA records, is
+  connected to at both as browsers do (RFC 8305): the second address is tried beside the first after
+  250 ms, and the first connection that stands is used. An address that lost this way goes last for five
+  minutes. (One that refuses is not waited out: the next address of the name, or the next record, has its
+  turn at once.) A and AAAA records are taken as one server's two addresses
+  unless a record of the host has a `weight`, `session_affinity` is on, or the other address fails its checks.
+- `origin_preconnect`: when a visitor's TLS handshake for a host of the zone begins (over TCP or QUIC) and no
+  connection to its origin is open that a request could use, one is made at once, TLS included, and the
+  request that follows goes over it. One at a time per origin and server name, and four at most to one address;
+  one that no request takes is closed after 5 seconds, and not made again for another 5. The origin rules are asked as for `GET /`. Not for gRPC,
+  tunnels, `NODE` records on other nodes, or requests an accelerate node hands on. An origin that can only
+  serve one connection at a time (a single-process development server, a synchronous worker without a proxy
+  in front) is held up by a connection that says nothing: leave it off there.
 
 ### WebSockets
 
@@ -1912,7 +1954,8 @@ CRUD   /zones/{id}/transform_rules        {"expression", "rewrite_path", "set_re
                                            "set_response_headers", "remove_response_headers", "priority"}
 CRUD   /zones/{id}/cache_rules            {"expression", "cache", "edge_ttl", "ignore_query", "cache_key_headers",
                                            "cache_key_cookies", "bypass_by_default", "stale_while_revalidate",
-                                           "stale_if_error", "browser_ttl", "status_code_ttl", "priority"}
+                                           "stale_if_error", "browser_ttl", "status_code_ttl", "strip_set_cookie",
+                                           "priority"}
 CRUD   /zones/{id}/origin_rules           {"expression", "origin_host", "origin_node", "origin_port", "origin_scheme",
                                            "host_header", "sni", "priority"}
 CRUD   /zones/{id}/snippets               {"name", "expression", "script", "on_error", "priority"}: see [Snippets](#snippets)
@@ -1930,7 +1973,7 @@ CRUD   /zones/{id}/snippets               {"name", "expression", "script", "on_e
 A cache rule's times (all optional; they count only with `cache: true`):
 
 - `edge_ttl`: everything it matches is kept that long, whatever the origin says (`private` and `no-store`
-  included; an answer with `Set-Cookie` is never kept). Without it the origin's lifetime counts, and
+  included; an answer with `Set-Cookie` is not kept, but see `strip_set_cookie`). Without it the origin's lifetime counts, and
   two hours for a `200` that has none; `bypass_by_default: true` (not together with `edge_ttl`) does not
   keep those that have none.
 - `status_code_ttl` (at most 16): `[{"status_code": 404, "value": 60}, {"status_code_range": {"from": 500, "to":
@@ -1945,6 +1988,12 @@ A cache rule's times (all optional; they count only with `cache: true`):
 - `browser_ttl` (0 to 31536000 s): the `Cache-Control` visitors get (`public, max-age=N`; for 0 `public, max-age=0,
   must-revalidate`), `Expires` and `Age` taken off; before the zone setting `browser_cache_ttl`. It is for
   visitors alone: the copies on the nodes keep the origin's lifetime.
+- `strip_set_cookie` (`false`): an answer that is not kept only because it sets a cookie has its `Set-Cookie` taken
+  off and is kept. No visitor gets the cookie then, the first one included. The cookie stays on, and the answer
+  is not kept, where it turns out too large to be, where the visitor came with a cookie of that name already (a session that is renewed: the page may
+  be theirs), and on everything that would not be kept anyway: `private` or `no-store` without an `edge_ttl`,
+  statuses that are not cached, `Vary: Cookie`, requests that are no `GET`. What a page says to a signed-in visitor
+  is not looked at: do not let the rule match pages that differ by who asks, or that hold a form's one-time code.
 - Set these once every node runs a build that knows them: an earlier node drops a
   field it does not know when it reads the rule, and caches as without it.
 
@@ -1963,8 +2012,8 @@ A rate limit's clients:
   A client that one node holds back for 10 seconds or more is held back by the other nodes too, once
   they hear of it with the reports.
 - Through the Rulesets API these are the `characteristics` and `counting_expression` of
-  `http_ratelimit`: see [Rulesets](#rulesets). A cache rule's `ignore_query`, `stale_while_revalidate` and
-  `stale_if_error` are not shown there, and a change of the rule through its phase leaves them as they are.
+  `http_ratelimit`: see [Rulesets](#rulesets). A cache rule's `ignore_query`, `stale_while_revalidate`,
+  `stale_if_error` and `strip_set_cookie` are not shown there, and a change of the rule through its phase leaves them as they are.
 
 Across the fleet a rate limit is approximate, not exact. With the reports the nodes send each other
 anyway (every 15 to 60 seconds), each node tells the others its hottest counts: the clients whose

@@ -1984,7 +1984,8 @@ const RULES = {
   cache: { wide: true, path: "cache_rules", title: "缓存规则", empty: "<b>还没有缓存规则</b>默认只缓存静态文件；用规则缓存更多内容或强制不缓存。", cols: ["description", "expression", "cache", "edge_ttl", "priority", "enabled"],
     fields: [DESC, EXPR, { k: "cache", label: "缓存匹配的响应（关闭 = 强制不缓存）", type: "check", def: true },
       { k: "ttl_mode", label: "在边缘存多久", type: "select", options: [["", "遵循源站，源站没说的存 2 小时"], ["stated", "遵循源站，源站没说的不缓存"], ["fixed", "都存下面写的时间"]] },
-      { k: "edge_ttl", when: ["ttl_mode", ["fixed"]], label: "边缘 TTL（秒）", type: "number", opt: 1, min: 0 }, { k: "ignore_query", label: "忽略查询串（不同查询串共用一份缓存）", type: "check" }, { k: "cache_key_headers", label: "按请求头区分缓存（头名，逗号分隔，最多 8 个）", type: "list", hint: "如 Accept-Language；每个取值各存一份" }, { k: "cache_key_cookies", label: "按 Cookie 区分缓存（Cookie 名，逗号分隔，最多 8 个，区分大小写）", type: "list" }, ...COMMON,
+      { k: "edge_ttl", when: ["ttl_mode", ["fixed"]], label: "边缘 TTL（秒）", type: "number", opt: 1, min: 0 }, { k: "ignore_query", label: "忽略查询串（不同查询串共用一份缓存）", type: "check" }, { k: "cache_key_headers", label: "按请求头区分缓存（头名，逗号分隔，最多 8 个）", type: "list", hint: "如 Accept-Language；每个取值各存一份" }, { k: "cache_key_cookies", label: "按 Cookie 区分缓存（Cookie 名，逗号分隔，最多 8 个，区分大小写）", type: "list" },
+      { k: "strip_set_cookie", label: "去掉 Set-Cookie 再缓存", type: "check", hint: "源站每次都发 Cookie 的页面本来不会缓存；勾上后把 Set-Cookie 去掉、存下来给所有人，所有访客都收不到这个 Cookie。访客已经带着同名 Cookie 来时，应答原样给他、不缓存。登录、购物车、带表单校验码的页面不要匹配到" }, ...COMMON,
       { type: "head", label: "过期、状态码和浏览器", fold: 1, hint: "过期后先给旧的、按状态码设时间、浏览器里存多久" },
       { k: "stale_while_revalidate", label: "过期后先给旧的，后台更新（秒）", type: "number", opt: 1, min: 0, max: 604800, hint: "过期不超过这么久时，访客马上拿到旧的一份，边缘同时去源站取新的。留空按源站的 stale-while-revalidate（最长一天），0 为不用，最长 604800（7 天）" },
       { k: "stale_if_error", label: "源站出错时给旧的（秒）", type: "number", opt: 1, min: 0, max: 604800, hint: "源站连不上或答 5xx 时，过期不超过这么久的旧内容继续给访客。留空为一天，0 为不用，最长 604800（7 天）" },
@@ -2700,7 +2701,9 @@ const ZONE = {
         sel("ssl", s.ssl, [["flexible", "flexible：HTTP 回源"], ["full", "full：HTTPS，不验证"], ["strict", "strict：HTTPS，验证证书"]], "回源加密")) +
         setRow("始终使用 HTTPS", "把所有 HTTP 请求 301 到 HTTPS。", sw("always_use_https", s.always_use_https, "始终使用 HTTPS")) +
         setRow("源站健康检查", "一个主机名有多条代理 A/AAAA 记录时，每个节点定期用这个路径请求每个源站地址；连续两次失败（无应答或 4xx/5xx）的地址排到最后，恢复后自动回来。留空为不检查。", `<input data-set="origin_check_path" value="${esc(s.origin_check_path || "")}" placeholder="/healthz" spellcheck="false" aria-label="源站健康检查路径">`) +
-        setRow("会话保持", "同一访客（按 IP）始终回到同一个源站地址，该地址不可用时才换。", sw("session_affinity", s.session_affinity, "会话保持"))) +
+        setRow("会话保持", "同一访客（按 IP）始终回到同一个源站地址，该地址不可用时才换。", sw("session_affinity", s.session_affinity, "会话保持")) +
+        setRow("提早连接源站", "访客开始 HTTPS 握手时就先连好源站，请求到了直接发，第一次打开能省一到三个来回的时间。已经有连接可用时不会多连；请求没来的话，空连接 5 秒后关掉。源站同时只能接一条连接的（如单进程的开发服务器）不要开。",
+          sw("origin_preconnect", s.origin_preconnect, "提早连接源站"))) +
       card("访客客户端证书（mTLS）", "", setRow("只接受带有效证书的访客", "开启后，没有出示有效客户端证书的请求一律 403（经 HTTP、HTTP/3 前置或任何其他入口都一样）。证书由节点的 <code>--mtls-ca</code> 指定的 CA 签发；节点没配 <code>--mtls-ca</code> 时不会向访客要证书，开启等于全部拒绝。规则里可用 <code>cf.tls_client_auth.cert_verified</code>。",
         sel("mtls", s.mtls || "off", [["off", "关闭"], ["on", "开启：无有效证书 403"]], "访客客户端证书"))) +
       P[0] + P[1] + P[2] + P[3] };
@@ -2776,7 +2779,9 @@ const ZONE = {
       card("加速节点", "", setRow("不是密钥的请求头", "改写规则设的请求头的值默认不发给用加速凭据启动的加速节点（常常是源站的凭据），这种域名的请求由加速节点自己处理，回源时经完整节点。写在这里的请求头名（逗号分隔，不分大小写，最多 64 个）照发：改写规则只设了这些头的域名不再需要完整节点。",
         `<input data-set="non_secret_request_headers" data-list value="${esc((Array.isArray(z.settings.non_secret_request_headers) ? z.settings.non_secret_request_headers : []).join(", "))}" placeholder="x-tenant, x-feature" spellcheck="false" aria-label="不是密钥的请求头"${ro}>`)) +
       card("大文件分片", "", setRow("分片缓存", "达到这个大小的对象按 512 KiB 一片缓存：Range 请求（视频拖动、断点续传）只读涉及的片，缓存按片淘汰，大文件不必整份放进内存；缺了的片只向源站补那几片（源站不支持 Range 时整份重取）。只对声明了长度、未压缩的 200 应答生效，单个对象仍以 32 MiB 为上限。",
-        nsel("cache_chunking", chunking, sizes, "分片缓存的起始大小"))) +
+        nsel("cache_chunking", chunking, sizes, "分片缓存的起始大小")) +
+        setRow("边收边发", "缓存里还没有的文件（256 KiB 以上、源站说了长度的）从源站边收边发给访客，同时存进缓存，访客不用等节点收完整个文件；这时别人也来要同一个文件，会接着同一次下载。源站中途断开时，访客看到的是下载中断，不再是错误页。",
+          sw("cache_stream_miss", z.settings.cache_stream_miss, "边收边发"))) +
       card("Cache Reserve", "", setRow("Cache Reserve", "开启后，节点磁盘缓存淘汰的这个域名的对象不直接删除，而是移进节点的 Cache Reserve 目录（节点用 <code>--cache-reserve-dir</code> 启动才有，可以放在另一块盘上）；以后再有人访问就从那里读出来，放回磁盘和内存缓存，不用回源。只收新鲜期至少 10 小时的对象（和 Cloudflare 一样），按节点设置的总大小、单个对象上限和保留天数（默认 30 天没人访问就删）淘汰。各种清除照样清掉这一层，包括分片缓存的分片。关闭后不再写入也不再读取，已存的对象到期或清除时删除。",
         sel("cache_reserve", z.settings.cache_reserve === "on" ? "on" : "off", [["off", "关闭"], ["on", "开启"]], "Cache Reserve"))) +
       card("预加载提示", "", setRow("Link 头", "每行一条，加在这个域名的 HTML 页面（200 应答）上，浏览器读到响应头就开始预取样式、脚本、字体，或提前连上别的源站。只接受 <code>&lt;/app.css&gt;; rel=preload; as=style</code> 和 <code>&lt;https://cdn.example.com&gt;; rel=preconnect</code> 两种写法（可加 <code>crossorigin</code>），最多 16 条。不会发送 103 Early Hints，提示随页面自己的响应头一起到。",
@@ -6127,7 +6132,13 @@ window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); }
 const I18N_EN = {
   "Vary 里有没列出的头": "Vary names a header that is not listed",
   "给别的网站用的文件（Vary: Origin）在下面“按请求头各存一份”里填 origin；其他的填它们的名字，或者在缓存规则里按请求头区分": "For files other sites use (Vary: Origin), put origin in \"One copy per request header\" below; for others put their names there, or tell them apart by request header in a cache rule",
-  "按请求头各存一份": "One copy per request header",
+  "去掉 Set-Cookie 再缓存": "Take Set-Cookie off and cache",
+    "源站每次都发 Cookie 的页面本来不会缓存；勾上后把 Set-Cookie 去掉、存下来给所有人，所有访客都收不到这个 Cookie。访客已经带着同名 Cookie 来时，应答原样给他、不缓存。登录、购物车、带表单校验码的页面不要匹配到": "A page whose origin sends a cookie every time is not cached. Ticked, Set-Cookie is taken off and the page is kept for everybody; no visitor gets that cookie. A visitor who already has a cookie of that name gets the answer as it is, and it is not cached. Do not match sign-in pages, carts, or pages with a form's one-time code",
+    "提早连接源站": "Connect to the origin early",
+    "访客开始 HTTPS 握手时就先连好源站，请求到了直接发，第一次打开能省一到三个来回的时间。已经有连接可用时不会多连；请求没来的话，空连接 5 秒后关掉。源站同时只能接一条连接的（如单进程的开发服务器）不要开。": "The connection to the origin is made while the visitor's HTTPS handshake goes on, so the request can be sent as soon as it is here: one to three round trips less on a first visit. No other connection is made while one can be used; one that no request takes is closed after 5 seconds. Leave it off for an origin that can only take one connection at a time (a single-process development server, for example).",
+    "边收边发": "Pass on while storing",
+    "缓存里还没有的文件（256 KiB 以上、源站说了长度的）从源站边收边发给访客，同时存进缓存，访客不用等节点收完整个文件；这时别人也来要同一个文件，会接着同一次下载。源站中途断开时，访客看到的是下载中断，不再是错误页。": "A file that is not in the cache yet (from 256 KiB, of announced length) is passed on to the visitor while it comes from the origin and is stored, so nobody waits until the node has all of it; others who ask for the same file meanwhile share that one download. When the origin breaks off in the middle, the visitor sees a broken download instead of an error page.",
+    "按请求头各存一份": "One copy per request header",
   "源站的应答写着 Vary 时，这里列出的请求头每个取值各存一份，没列的照旧不缓存。字体、脚本、图片要给别的网站用（跨域）就填 origin：每个网站各有一份，带着给它的跨域响应头。用逗号分隔，最多 8 个，同一地址最多存 16 份；Cookie、Authorization 这类能认出访客的不能填。": "Where the origin's answer has a Vary, each value of the request headers listed here gets a copy of its own; answers that name others are still not cached. For fonts, scripts and images that other sites use (cross-origin), put origin: each site has its copy, with the cross-origin headers meant for it. Separated by commas, at most 8, and at most 16 copies of one address. Headers that identify a visitor, such as Cookie and Authorization, are not allowed.",
   "“{}”看不懂：写成 404 60 或 500-599 5": "Cannot read \"{}\": write 404 60 or 500-599 5",
   "在边缘存多久": "How long the edge keeps it",

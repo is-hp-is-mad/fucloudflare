@@ -1119,6 +1119,7 @@ async fn answer(shared: &Shared, mut req: Request<Incoming>) -> Response<Body> {
     let target = Target {
         host: svc_host.clone(),
         alternates: Vec::new(),
+        twin: None,
         port,
         tls: match (https, o.no_tls_verify) {
             (false, _) => Tls::Off,

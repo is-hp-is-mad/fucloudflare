@@ -756,6 +756,7 @@ impl Edge {
         let target = super::upstream::Target {
             host: addr.ip().to_string(),
             alternates: Vec::new(),
+            twin: None,
             port: addr.port(),
             // only to a node that shows the fleet's relay identity
             tls: super::upstream::Tls::Pinned,
@@ -908,6 +909,7 @@ impl Edge {
         let target = super::upstream::Target {
             host: addr.ip().to_string(),
             alternates: Vec::new(),
+            twin: None,
             port: addr.port(),
             // the node there shows the fleet's relay identity, whatever the visitor's name
             tls,
@@ -954,6 +956,7 @@ impl Edge {
         Ok(super::upstream::Target {
             host: addr.ip().to_string(),
             alternates: Vec::new(),
+            twin: None,
             port: addr.port(),
             // the node there shows the fleet's relay identity, whatever the visitor's name
             tls,
@@ -1387,6 +1390,7 @@ impl Edge {
             let target = super::upstream::Target {
                 host: addr.ip().to_string(),
                 alternates: Vec::new(),
+                twin: None,
                 port: addr.port(),
                 tls,
                 sni: sni.clone(),
@@ -1492,6 +1496,7 @@ impl NodeOrigin {
         super::upstream::Target {
             host: self.address.clone(),
             alternates: Vec::new(),
+            twin: None,
             port: self.port,
             tls: if self.scheme == "https" { super::upstream::Tls::NoVerify } else { super::upstream::Tls::Off },
             sni: if self.sni.is_empty() { self.host_header.clone() } else { self.sni.clone() },

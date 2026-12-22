@@ -104,6 +104,7 @@ pub fn names_of(headers: &HeaderMap, keyed: &[String]) -> Vec<String> {
 
 /// The headers of a request that answers of the zone may vary on, as the
 /// visitor sent them (the edge changes some before the origin gets them).
+#[derive(Clone)]
 pub struct Asked(HeaderMap);
 
 impl Asked {

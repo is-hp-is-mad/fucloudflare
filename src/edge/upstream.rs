@@ -2,7 +2,7 @@
 //! HTTP/2 ones for gRPC) with optional TLS, where connect address, SNI and
 //! Host are independent.
 
-use super::Body;
+use super::{dial, Body};
 use hyper::body::Incoming;
 use hyper::{Request, Response, Uri};
 use hyper_util::client::legacy::connect::{Connected, Connection};
@@ -56,6 +56,11 @@ pub struct Target {
     pub host: String,
     /// Other addresses of the same origin, tried when `host` is down.
     pub alternates: Vec<String>,
+    /// The same origin's address of the other family, tried beside `host`
+    /// when that one is slow to answer (crate::edge::dial). Unlike an
+    /// alternate it takes `host`'s place without a word: only where both are
+    /// one server, as far as the configuration tells.
+    pub twin: Option<std::net::IpAddr>,
     pub port: u16,
     pub tls: Tls,
     pub sni: String,
@@ -120,6 +125,7 @@ impl Target {
             Target {
                 host: host.clone(),
                 alternates: Vec::new(),
+                twin: None,
                 port: authority.port_u16().unwrap_or(if https { 443 } else { 80 }),
                 tls: if https {
                     if tls_insecure { Tls::NoVerify } else { Tls::Verify }
@@ -158,16 +164,18 @@ pub enum UpstreamError {
     Other(String),
 }
 
+#[allow(dead_code)] // (held, not read)
 pub enum Stream {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    /// (each with what says that a connection to its origin is open, see crate::edge::dial)
+    Plain(TcpStream, Option<dial::Open>),
+    Tls(Box<TlsStream<TcpStream>>, Option<dial::Open>),
 }
 
 impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Stream::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Stream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            Stream::Plain(s, _) => Pin::new(s).poll_read(cx, buf),
+            Stream::Tls(s, _) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -175,20 +183,20 @@ impl AsyncRead for Stream {
 impl AsyncWrite for Stream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         match self.get_mut() {
-            Stream::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Stream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            Stream::Plain(s, _) => Pin::new(s).poll_write(cx, buf),
+            Stream::Tls(s, _) => Pin::new(s).poll_write(cx, buf),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Stream::Plain(s) => Pin::new(s).poll_flush(cx),
-            Stream::Tls(s) => Pin::new(s).poll_flush(cx),
+            Stream::Plain(s, _) => Pin::new(s).poll_flush(cx),
+            Stream::Tls(s, _) => Pin::new(s).poll_flush(cx),
         }
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Stream::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Stream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            Stream::Plain(s, _) => Pin::new(s).poll_shutdown(cx),
+            Stream::Tls(s, _) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -202,7 +210,7 @@ impl Connection for crate::limits::FleetIo<Stream> {
     fn connected(&self) -> Connected {
         // a server that picked HTTP/2 in the handshake gets it (see Target::h2_offer)
         match self.get_ref() {
-            Stream::Tls(s) if picked_h2(s) => Connected::new().negotiated_h2(),
+            Stream::Tls(s, _) if picked_h2(s) => Connected::new().negotiated_h2(),
             _ => Connected::new(),
         }
     }
@@ -276,6 +284,12 @@ pub fn is_private_or_reserved_ip(ip: std::net::IpAddr) -> bool {
 /// Whether an address is one of the fleet's (see [`Upstream::refusing_fleet`]).
 pub type FleetCheck = Arc<dyn Fn(std::net::IpAddr) -> bool + Send + Sync>;
 
+/// A way of connecting: TLS mode, server name, HTTP/2 target, the two address
+/// checks, whether HTTP/2 is on offer, and the origin's address of the other family.
+type Way = (Tls, String, Option<(String, u16)>, bool, bool, bool, Option<std::net::IpAddr>);
+/// Connections made early, by way of connecting and the address and port connected to.
+type Early = Arc<dial::Early<(Way, String, u16)>>;
+
 /// Connects to the URI's host:port and optionally wraps the socket in TLS
 /// using a fixed server name (one connector per distinct SNI).
 #[derive(Clone)]
@@ -294,6 +308,11 @@ struct Connector {
     fallback: Option<Fallback>,
     /// Counts the traffic of connections with other nodes of the fleet.
     meter: MeterSlot,
+    way: Way,
+    /// [`Target::twin`].
+    twin: Option<std::net::IpAddr>,
+    slow: Arc<dial::Slow>,
+    early: Early,
 }
 
 /// Unverified TLS for nodes that do not answer relays with the fleet's relay
@@ -331,75 +350,94 @@ impl tower_service::Service<Uri> for Connector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let (tls, h2_to, block_private_ips, fleet, fallback, meter) =
-            (self.tls.clone(), self.h2_to.clone(), self.block_private_ips, self.fleet.clone(), self.fallback.clone(), self.meter.clone());
-        let h2 = self.need_h2;
+        let connector = self.clone();
         Box::pin(async move {
-            let (host, port) = h2_to.unwrap_or_else(|| {
+            let (host, port) = connector.h2_to.clone().unwrap_or_else(|| {
                 let host = uri.host().unwrap_or_default().trim_start_matches('[').trim_end_matches(']').to_string();
                 (host, uri.port_u16().unwrap_or(80))
             });
-            let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host.as_str(), port)))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "resolve timed out"))??
-                .collect();
-            if addrs.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}")));
-            }
-            if addrs.iter().any(|a| is_blocked_metadata_ip(a.ip())) {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to connect to link-local or metadata address"));
-            }
-            if block_private_ips && addrs.iter().any(|a| is_private_or_reserved_ip(a.ip())) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "refusing to connect to private, loopback, or reserved address",
-                ));
-            }
-            // every address the name has, as with private ones: any of them may be the one connected to
-            if fleet.is_some_and(|in_fleet| addrs.iter().any(|a| in_fleet(a.ip().to_canonical()))) {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to connect to a node of the fleet"));
-            }
-            let connect = || async {
-                let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addrs.as_slice()))
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
-                let _ = tcp.set_nodelay(true);
-                super::websocket::tcp_keepalive(&tcp);
-                Ok::<TcpStream, io::Error>(tcp)
+            let at = (connector.way.clone(), host, port);
+            let stream = match connector.early.take(&at).await {
+                Some(made) => made?,
+                None => connector.dial(&at).await?,
             };
-            let shake = |connector: TlsConnector, name: ServerName<'static>, tcp: TcpStream| async move {
-                tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, tcp))
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))?
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS: {e}")))
-            };
-            let tcp = connect().await?;
             // a connection with another node: its traffic is the node's (crate::limits::FleetIo)
-            let counted = tcp.peer_addr().ok().and_then(|a| meter.get().filter(|m| (m.other_node)(a.ip().to_canonical())).map(|m| m.limits.clone()));
-            let stream = match tls {
-                None => Stream::Plain(tcp),
-                Some((connector, name)) => {
-                    let at = format!("{host}:{port}");
-                    let s = match fallback {
-                        // a node not upgraded yet, lately: as it was
-                        Some(f) if f.lately(&at) => shake(f.connector.clone(), name, tcp).await?,
-                        Some(f) => match shake(connector, name.clone(), tcp).await {
-                            Ok(s) => s,
-                            Err(e) => {
-                                tracing::debug!(node = %at, "no relay identity there ({e}): unverified TLS, as before the edge secret");
-                                f.note(&at);
-                                shake(f.connector.clone(), name, connect().await?).await?
-                            }
-                        },
-                        None => shake(connector, name, tcp).await?,
-                    };
-                    if h2 && !picked_h2(&s) {
-                        return Err(io::Error::other("the origin does not offer HTTP/2, which gRPC needs"));
-                    }
-                    Stream::Tls(Box::new(s))
-                }
+            let peer = match &stream {
+                Stream::Plain(s, _) => s.peer_addr(),
+                Stream::Tls(s, _) => s.get_ref().0.peer_addr(),
             };
+            let counted = peer.ok().and_then(|a| connector.meter.get().filter(|m| (m.other_node)(a.ip().to_canonical())).map(|m| m.limits.clone()));
             Ok(TokioIo::new(crate::limits::FleetIo::new(stream, counted)))
+        })
+    }
+}
+
+impl Connector {
+    /// Connect to the host and port of `at`, and shake hands where TLS is spoken.
+    async fn dial(&self, at: &(Way, String, u16)) -> io::Result<Stream> {
+        let (_, host, port) = at;
+        let open = self.early.opened(at);
+        let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host.as_str(), *port)))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "resolve timed out"))??
+            .collect();
+        if addrs.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}")));
+        }
+        if addrs.iter().any(|a| is_blocked_metadata_ip(a.ip())) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to connect to link-local or metadata address"));
+        }
+        if self.block_private_ips && addrs.iter().any(|a| is_private_or_reserved_ip(a.ip())) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to connect to private, loopback, or reserved address",
+            ));
+        }
+        // every address the name has, as with private ones: any of them may be the one connected to
+        let fleet = self.fleet.as_ref();
+        if fleet.is_some_and(|in_fleet| addrs.iter().any(|a| in_fleet(a.ip().to_canonical()))) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to connect to a node of the fleet"));
+        }
+        // (an address of the origin's this target may not reach is left out: nobody asked for it by name)
+        let refused = |ip: std::net::IpAddr| is_blocked_metadata_ip(ip) || (self.block_private_ips && is_private_or_reserved_ip(ip)) || fleet.is_some_and(|in_fleet| in_fleet(ip.to_canonical()));
+        let twin = self.twin.filter(|ip| !refused(*ip)).map(|ip| std::net::SocketAddr::new(ip, *port));
+        let connect = || async {
+            let tcp = tokio::time::timeout(CONNECT_TIMEOUT, dial::connect(&addrs, twin, &self.slow))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+            let _ = tcp.set_nodelay(true);
+            super::websocket::tcp_keepalive(&tcp);
+            Ok::<TcpStream, io::Error>(tcp)
+        };
+        let shake = |connector: TlsConnector, name: ServerName<'static>, tcp: TcpStream| async move {
+            tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, tcp))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))?
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS: {e}")))
+        };
+        let tcp = connect().await?;
+        Ok(match self.tls.clone() {
+            None => Stream::Plain(tcp, open),
+            Some((connector, name)) => {
+                let at = format!("{host}:{port}");
+                let s = match &self.fallback {
+                    // a node not upgraded yet, lately: as it was
+                    Some(f) if f.lately(&at) => shake(f.connector.clone(), name, tcp).await?,
+                    Some(f) => match shake(connector, name.clone(), tcp).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::debug!(node = %at, "no relay identity there ({e}): unverified TLS, as before the edge secret");
+                            f.note(&at);
+                            shake(f.connector.clone(), name, connect().await?).await?
+                        }
+                    },
+                    None => shake(connector, name, tcp).await?,
+                };
+                if self.need_h2 && !picked_h2(&s) {
+                    return Err(io::Error::other("the origin does not offer HTTP/2, which gRPC needs"));
+                }
+                Stream::Tls(Box::new(s), open)
+            }
         })
     }
 }
@@ -447,7 +485,11 @@ pub(super) const RELAY_HEADERS: u32 = 256 * 1024;
 pub struct Upstream {
     /// One client per TLS mode, server name, h2 target, and SSRF guard modes.
     /// The pools, by how they connect, with when each was last used.
-    clients: Mutex<HashMap<(Tls, String, Option<(String, u16)>, bool, bool, bool), (HttpClient, std::time::Instant)>>,
+    clients: Mutex<HashMap<Way, (HttpClient, std::time::Instant)>>,
+    /// Addresses of origins that lately were slow to take a connection.
+    slow: Arc<dial::Slow>,
+    /// Connections made before a request asked for them ([`Upstream::connect_early`]).
+    early: Early,
     /// The fleet's addresses, for targets with `block_fleet`.
     fleet: Option<FleetCheck>,
     verify: Arc<ClientConfig>,
@@ -487,7 +529,9 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> UpstreamError {
             return match io.kind() {
                 io::ErrorKind::TimedOut => UpstreamError::Timeout,
                 io::ErrorKind::InvalidData => UpstreamError::Tls(io.to_string()),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset | io::ErrorKind::NotFound => {
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset | io::ErrorKind::NotFound
+                // nothing leads there from this node: another address may do
+                | io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkDown => {
                     UpstreamError::Down(io.to_string())
                 }
                 _ => UpstreamError::Other(io.to_string()),
@@ -532,6 +576,9 @@ impl Upstream {
         let (verify, no_verify) = (super::tls::client_config(true)?, super::tls::client_config(false)?);
         Ok(Upstream {
             clients: Mutex::default(),
+            slow: Default::default(),
+            // (what is open is let go a little before the pool stops using it)
+            early: Arc::new(dial::Early::new(POOL_IDLE - Duration::from_secs(5))),
             verify_h2: only_h2(&verify),
             no_verify_h2: only_h2(&no_verify),
             verify_any: h2_or_h1(&verify),
@@ -574,22 +621,28 @@ impl Upstream {
         Upstream { fleet: Some(in_fleet), ..self }
     }
 
-    /// The pool for `t`; `offer`: with HTTP/2 on offer (see [`offers_h2`]).
-    fn client(&self, t: &Target, offer: bool) -> Result<HttpClient, UpstreamError> {
-        let h2_to = (t.h2 || offer).then(|| (t.host.clone(), t.port));
-        let key = (
-            t.tls,
-            if t.tls == Tls::Off { String::new() } else { t.sni.clone() },
-            h2_to.clone(),
-            t.block_private_ips,
-            t.block_fleet,
-            offer,
-        );
-        let mut clients = self.clients.lock().unwrap();
-        if let Some((c, used)) = clients.get_mut(&key) {
-            *used = std::time::Instant::now();
-            return Ok(c.clone());
+    /// Have a connection to the origin `t` made now, for a request that is
+    /// likely to come within moments, unless one is open already (see
+    /// crate::edge::dial). HTTP/1.1 only: other nodes and gRPC origins have
+    /// connections that stay.
+    pub fn connect_early(&self, t: &Target) {
+        if t.h2 || t.h2_offer {
+            return;
         }
+        let Ok(connector) = self.connector(t, false) else { return };
+        let at = (connector.way.clone(), t.host.clone(), t.port);
+        let dialed = at.clone();
+        let (host, port) = (t.host.clone(), t.port);
+        self.early.make(at, move |(_, h, p)| *h == host && *p == port, async move { connector.dial(&dialed).await });
+    }
+
+    fn way(t: &Target, offer: bool) -> Way {
+        let h2_to = (t.h2 || offer).then(|| (t.host.clone(), t.port));
+        (t.tls, if t.tls == Tls::Off { String::new() } else { t.sni.clone() }, h2_to, t.block_private_ips, t.block_fleet, offer, t.twin)
+    }
+
+    /// What connects to `t`; `offer`: with HTTP/2 on offer (see [`offers_h2`]).
+    fn connector(&self, t: &Target, offer: bool) -> Result<Connector, UpstreamError> {
         let tls = match t.tls {
             Tls::Off => None,
             Tls::Pinned | Tls::PinnedFirst => {
@@ -612,6 +665,32 @@ impl Upstream {
                 Some((TlsConnector::from(cfg.clone()), name))
             }
         };
+        let fallback = (t.tls == Tls::PinnedFirst).then(|| Fallback { connector: TlsConnector::from(self.no_verify.clone()), unpinned: self.unpinned.clone() });
+        let way = Self::way(t, offer);
+        Ok(Connector {
+            tls,
+            h2_to: way.2.clone(),
+            need_h2: t.h2,
+            block_private_ips: t.block_private_ips,
+            fleet: self.fleet.clone().filter(|_| t.block_fleet),
+            fallback,
+            meter: self.meter.clone(),
+            way,
+            twin: t.twin,
+            slow: self.slow.clone(),
+            early: self.early.clone(),
+        })
+    }
+
+    /// The pool for `t`; `offer`: with HTTP/2 on offer (see [`offers_h2`]).
+    fn client(&self, t: &Target, offer: bool) -> Result<HttpClient, UpstreamError> {
+        let key = Self::way(t, offer);
+        let mut clients = self.clients.lock().unwrap();
+        if let Some((c, used)) = clients.get_mut(&key) {
+            *used = std::time::Instant::now();
+            return Ok(c.clone());
+        }
+        let connector = self.connector(t, offer)?;
         let mut builder = Client::builder(TokioExecutor::new());
         builder.pool_idle_timeout(POOL_IDLE).pool_max_idle_per_host(64);
         if t.h2 {
@@ -650,16 +729,7 @@ impl Upstream {
                 .http2_keep_alive_timeout(Duration::from_secs(10))
                 .http2_keep_alive_while_idle(true);
         }
-        let fallback = (t.tls == Tls::PinnedFirst).then(|| Fallback { connector: TlsConnector::from(self.no_verify.clone()), unpinned: self.unpinned.clone() });
-        let client = builder.build(Connector {
-            tls,
-            h2_to,
-            need_h2: t.h2,
-            block_private_ips: t.block_private_ips,
-            fleet: self.fleet.clone().filter(|_| t.block_fleet),
-            fallback,
-            meter: self.meter.clone(),
-        });
+        let client = builder.build(connector);
         if clients.len() >= MAX_CLIENTS {
             // unbounded SNI variety: the pools not used lately go (their idle
             // connections are closed by now), then the least recently used
@@ -693,6 +763,7 @@ impl Upstream {
     /// [`Upstream::send`], with HTTP/2 on `offer` or not.
     async fn deliver(&self, target: &Target, offer: bool, mut req: Request<Body>) -> Result<Response<Incoming>, UpstreamError> {
         let client = self.client(target, offer)?;
+        self.early.used(&(Self::way(target, offer), target.host.clone(), target.port));
         let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
         let uri = if offer || target.h2 {
             // the URI names the server as it knows itself: it becomes `:authority` over

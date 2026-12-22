@@ -19,15 +19,19 @@
 //!   the answer is used only when it is a `206` for exactly those bytes of
 //!   an object of the same length, entity tag and date (see [`answer_fits`]).
 //!   Anything else is answered as if chunks did not exist (see [`Refill`]).
+//! - An object past its lifetime is not fetched again as long as the origin
+//!   says it did not change: a `304` to the entry's validators, or the chunks
+//!   that were missing given as chunks of that version, renews the entry alone
+//!   (see [`renew`]); the chunks are used with it whatever their own age.
 //! - Only whole `200` answers of announced length, without a
 //!   `Content-Encoding`, are kept in chunks, at most
 //!   crate::edge::cache::MAX_OBJECT bytes like every cached object.
 //!
-//! The body is still read from the origin in full before the visitor gets
-//! its first byte, as for every object the cache stores; it is cut into
-//! chunks as it is read (each chunk its own allocation, so that one can be
-//! let go without the others), and the visitor is answered from those same
-//! chunks. Passing it on while it is read is left for later.
+//! The body is read from the origin in full before the visitor gets its
+//! first byte, unless the zone has it passed on while it is read
+//! (crate::edge::filling); it is cut into chunks as it is read (each chunk
+//! its own allocation, so that one can be let go without the others), and
+//! the visitor is answered from those same chunks.
 
 use super::cache::{self, Cache, Entry, Piece};
 use super::upstream::Target;
@@ -206,17 +210,43 @@ fn answer(meta: &Entry, total: u64, want: &Want, method: &Method, pieces: Vec<By
     resp
 }
 
-/// Answer from an object kept in chunks, if the cache has every chunk the
-/// request needs (a `HEAD`, a `304` or a `416` needs none).
-pub(super) async fn serve(cache: &Cache, key: &str, meta: &Entry, method: &Method, cond: &Conditional, label: &'static str) -> Option<Response<Body>> {
+/// What a request needs of an object kept in chunks, all of it in hand: the
+/// cache may let the chunks go while the origin is asked about the object.
+pub(super) struct Held {
+    total: u64,
+    want: Want,
+    pieces: Vec<Bytes>,
+}
+
+impl Held {
+    /// The answer, with the headers of `meta` (the object's entry, or that entry renewed).
+    pub(super) fn answer(self, meta: &Entry, method: &Method, label: &'static str) -> Response<Body> {
+        answer(meta, self.total, &self.want, method, self.pieces, label)
+    }
+}
+
+/// Take in hand what a request needs of an object kept in chunks, if the
+/// cache has it all (a `HEAD`, a `304` or a `416` needs no chunk).
+pub(super) async fn hold(cache: &Cache, key: &str, meta: &Entry, method: &Method, cond: &Conditional) -> Option<Held> {
     let (fill, total) = meta_of(meta)?;
     let want = want(meta, total, cond);
     let Some((first, last)) = span(&want, total, method) else {
-        return Some(answer(meta, total, &want, method, Vec::new(), label));
+        return Some(Held { total, want, pieces: Vec::new() });
     };
     let (from, to) = chunks_for(first, last);
     let chunks: Option<Vec<Bytes>> = gather(cache, &Cache::shared_key(key), fill, total, from, to).await.into_iter().collect();
-    Some(answer(meta, total, &want, method, cut(chunks?, first, last), label))
+    Some(Held { total, want, pieces: cut(chunks?, first, last) })
+}
+
+/// Keep `renewed`, the entry of an object whose origin just said that it did
+/// not change, in place of the one it renews: its chunks stay as they are.
+/// Not when another fill took that one's place meanwhile (the chunks are then its).
+pub(super) async fn renew(cache: &Cache, key: &str, renewed: Entry, moment: cache::Moment) -> cache::Kept {
+    let base = Cache::shared_key(key);
+    match cache.lookup_exact(&base).await {
+        Some(now) if now.piece != renewed.piece => cache::Kept::Yes,
+        _ => cache.put_exact_since(base, renewed, moment),
+    }
 }
 
 /// Read a body of `len` bytes, cut into chunks: [`CHUNK`] bytes each, the
@@ -305,6 +335,13 @@ where
     B::Error: Into<BoxError>,
 {
     let chunks = read_chunks(body, len).await?;
+    let kept = keep(cache, object, &chunks, len);
+    Ok((Pieces::new(chunks).boxed(), kept))
+}
+
+/// Keep an answer of `len` bytes, whole and cut into `chunks` (as
+/// [`read_chunks`] cuts it), and then the object's entry.
+pub(super) fn keep(cache: &Cache, object: Object<'_>, chunks: &[Bytes], len: u64) -> cache::Kept {
     let fill = uuid::Uuid::new_v4().simple().to_string();
     let base = Cache::shared_key(object.key);
     let stored = Instant::now();
@@ -315,8 +352,7 @@ where
     let mut headers = object.headers.clone();
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     let meta = Entry { status: object.status, headers, body: Bytes::new(), stored, ttl: object.ttl, zone_id: object.zone_id.to_string(), url: object.url, piece: Some(Piece::Meta { fill, total: len }) };
-    let kept = cache.put_exact_since(base, meta, object.moment);
-    Ok((Pieces::new(chunks).boxed(), kept))
+    cache.put_exact_since(base, meta, object.moment)
 }
 
 /// `bytes first-last/total` of a `Content-Range` header (no other unit, no
@@ -337,26 +373,33 @@ fn validator(headers: &HeaderMap) -> Option<HeaderValue> {
     strong.or_else(|| headers.get(header::LAST_MODIFIED)).cloned()
 }
 
+/// Do two answers describe the same version of an object, as far as the
+/// first one's validators tell (none: they may)?
+pub(super) fn same_version(ours: &HeaderMap, theirs: &HeaderMap) -> bool {
+    [header::ETAG, header::LAST_MODIFIED].iter().all(|name| ours.get(name).is_none_or(|v| theirs.get(name) == Some(v)))
+}
+
 /// Is an origin's answer to the range request for bytes `first..=last`
 /// those very bytes of the version the entry was cut from? A `206` for
 /// exactly that span of an object of the same length, sent as it is, with
 /// the same entity tag and date as the entry, as far as the entry has them.
 pub fn answer_fits(meta: &HeaderMap, total: u64, first: u64, last: u64, status: StatusCode, headers: &HeaderMap) -> bool {
     let range = headers.get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_content_range);
-    let same = |name: header::HeaderName| meta.get(&name).is_none_or(|ours| headers.get(&name) == Some(ours));
     let length_ok = headers.get(header::CONTENT_LENGTH).is_none_or(|v| v.to_str().ok().and_then(|v| v.parse::<u64>().ok()) == Some(last - first + 1));
     status == StatusCode::PARTIAL_CONTENT
         && range == Some((first, last, total))
         && !headers.contains_key(header::CONTENT_ENCODING)
         && length_ok
-        && same(header::ETAG)
-        && same(header::LAST_MODIFIED)
+        && same_version(meta, headers)
 }
 
 /// How a request for an object whose cached chunks are not all there went.
 pub(super) enum Refill {
-    /// The missing chunks came from the origin; this is the answer.
-    Served(Response<Body>),
+    /// The missing chunks came from the origin: what the request needs is in
+    /// hand, to be answered with this label. For an expired entry, with the
+    /// headers of the origin's answer: by giving chunks of that version it
+    /// said that the object is still the same.
+    Served(Held, &'static str, Option<HeaderMap>),
     /// The entry has no validator to ask for the missing chunks by: it was
     /// dropped, and the request goes on as a miss.
     Refetch,
@@ -373,18 +416,22 @@ impl Edge {
     /// `headers` as they were built for it), and answer it.
     pub(super) async fn refill(&self, key: &str, meta: &Entry, method: &Method, cond: &Conditional, target: &Target, headers: &HeaderMap, uri: &hyper::Uri, moment: cache::Moment) -> Refill {
         let base = Cache::shared_key(key);
+        let fresh = meta.fresh();
         let Some((fill, total)) = meta_of(meta) else { return Refill::Refetch };
         let want = want(meta, total, cond);
         let Some((first, last)) = span(&want, total, method) else {
-            return Refill::Served(answer(meta, total, &want, method, Vec::new(), "HIT"));
+            return Refill::Served(Held { total, want, pieces: Vec::new() }, "HIT", None);
         };
         let (from, to) = chunks_for(first, last);
         let mut chunks = gather(&self.cache, &base, fill, total, from, to).await;
         let missing: Vec<u64> = (from..=to).filter(|n| chunks[(n - from) as usize].is_none()).collect();
         let (Some(&lo), Some(&hi)) = (missing.first(), missing.last()) else {
-            // they came back meanwhile
+            // they came back meanwhile (for an expired object that says nothing of its version)
+            if !fresh {
+                return Refill::Refetch;
+            }
             let all = chunks.into_iter().flatten().collect();
-            return Refill::Served(answer(meta, total, &want, method, cut(all, first, last), "HIT"));
+            return Refill::Served(Held { total, want, pieces: cut(all, first, last) }, "HIT", None);
         };
         let Some(validator) = validator(&meta.headers) else {
             self.cache.remove(&base);
@@ -412,7 +459,9 @@ impl Edge {
         if resp.status() == StatusCode::OK {
             // the range was ignored, or the object changed: take it whole, without chunks
             self.cache.remove(&base);
-            return Refill::Unchunked(Some(resp));
+            // (all of a new version is not what a visitor who wants a part of it is to wait for)
+            let part_of_another = matches!(want, Want::Part(..)) && !same_version(&meta.headers, resp.headers());
+            return Refill::Unchunked(Some(resp).filter(|_| !part_of_another));
         }
         if !answer_fits(&meta.headers, total, start, end, resp.status(), resp.headers()) {
             if !resp.status().is_server_error() {
@@ -420,7 +469,9 @@ impl Edge {
             }
             return Refill::Unchunked(None);
         }
-        let Ok(fetched) = read_chunks(resp.into_body(), end - start + 1).await else { return Refill::Unchunked(None) };
+        let confirmed = (!fresh).then(|| resp.headers().clone());
+        let idle = super::origin_idle(resp.headers()).or(Some(super::ORIGIN_IDLE));
+        let Ok(fetched) = read_chunks(super::IdleTimeout::new(resp.into_body(), idle), end - start + 1).await else { return Refill::Unchunked(None) };
         let f = Fill { cache: &self.cache, base, fill: fill.to_string(), tags: chunk_headers(&meta.headers), stored: meta.stored, ttl: meta.ttl, zone_id: meta.zone_id.clone(), url: meta.url.clone(), moment };
         for (i, chunk) in fetched.into_iter().enumerate() {
             let n = lo + i as u64;
@@ -428,7 +479,7 @@ impl Edge {
             chunks[(n - from) as usize] = Some(chunk);
         }
         match chunks.into_iter().collect::<Option<Vec<Bytes>>>() {
-            Some(all) => Refill::Served(answer(meta, total, &want, method, cut(all, first, last), "MISS")),
+            Some(all) => Refill::Served(Held { total, want, pieces: cut(all, first, last) }, if fresh { "MISS" } else { "REVALIDATED" }, confirmed),
             None => Refill::Unchunked(None),
         }
     }
@@ -520,6 +571,10 @@ mod tests {
     }
 
     const KEY: &str = "https|a.test/v.mp4|ae=gzip";
+
+    async fn serve(cache: &Cache, key: &str, meta: &Entry, method: &Method, cond: &Conditional, label: &'static str) -> Option<Response<Body>> {
+        Some(hold(cache, key, meta, method, cond).await?.answer(meta, method, label))
+    }
 
     async fn store(cache: &Cache, data: &[u8], h: &HeaderMap) {
         let object = Object { moment: cache.moment(), key: KEY, status: StatusCode::OK, headers: h, ttl: Duration::from_secs(600), zone_id: "z", url: "a.test/v.mp4".into() };

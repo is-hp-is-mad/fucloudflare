@@ -229,6 +229,16 @@ pub struct Settings {
     /// for files that other sites load. None by default: such answers are
     /// not kept.
     pub cache_vary_headers: Vec<String>,
+    /// Pass a large file the cache does not have on to the visitor while it
+    /// is read from the origin and stored (crate::edge::filling), rather than
+    /// once it is there whole. Off by default: an origin that breaks off in
+    /// the middle is then seen as a broken download, not as an error page.
+    pub cache_stream_miss: bool,
+    /// Connect to the origin as soon as a visitor's TLS handshake begins
+    /// (crate::edge::dial), where no connection to it is open. Off by default:
+    /// an origin that serves one connection at a time is kept waiting by one
+    /// whose request never comes.
+    pub origin_preconnect: bool,
     /// Visitors' client certificates (crate::edge::mtls): `on` refuses (403)
     /// every request that did not come with a certificate `--mtls-ca` verified.
     pub mtls: String,
@@ -327,6 +337,8 @@ impl Default for Settings {
             cache_deception_armor: "on".into(),
             cache_ignore_tracking_params: false,
             cache_vary_headers: Vec::new(),
+            cache_stream_miss: false,
+            origin_preconnect: false,
             mtls: "off".into(),
             early_hints_links: Vec::new(),
             image_resizing: false,
@@ -1378,6 +1390,12 @@ pub struct CacheRule {
     /// wide the expression. Not with `edge_ttl`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bypass_by_default: bool,
+    /// Take `Set-Cookie` off the answers this rule has kept, instead of not
+    /// keeping them for it. Nobody gets the cookie then, the first visitor
+    /// included; an answer to a visitor who already has a cookie of that
+    /// name may be made for them and is left as it is, not kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strip_set_cookie: bool,
     /// For how many seconds past its expiry a copy is still served while a
     /// new one is fetched, in place of the origin's `stale-while-revalidate`
     /// (0: never). At most crate::edge::cache::STALE_MAX.
