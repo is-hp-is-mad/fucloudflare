@@ -9,6 +9,10 @@ ends_with(http.host, "www.example.com")
 not ends_with(http.host, "www.example.com")
 http.host in {"CN" "HK"}
 not http.host in {"CN" "HK"}
+http.host wildcard "www.example.com"
+not http.host wildcard "www.example.com"
+http.host strict wildcard "www.example.com"
+not http.host strict wildcard "www.example.com"
 http.host matches "www.example.com"
 not http.host matches "www.example.com"
 http.request.uri.path eq "/admin"
@@ -21,6 +25,10 @@ ends_with(http.request.uri.path, "/admin")
 not ends_with(http.request.uri.path, "/admin")
 http.request.uri.path in {"CN" "HK"}
 not http.request.uri.path in {"CN" "HK"}
+http.request.uri.path wildcard "/admin"
+not http.request.uri.path wildcard "/admin"
+http.request.uri.path strict wildcard "/admin"
+not http.request.uri.path strict wildcard "/admin"
 http.request.uri.path matches "/admin"
 not http.request.uri.path matches "/admin"
 http.request.uri.query eq "id=1"
@@ -33,6 +41,10 @@ ends_with(http.request.uri.query, "id=1")
 not ends_with(http.request.uri.query, "id=1")
 http.request.uri.query in {"CN" "HK"}
 not http.request.uri.query in {"CN" "HK"}
+http.request.uri.query wildcard "id=1"
+not http.request.uri.query wildcard "id=1"
+http.request.uri.query strict wildcard "id=1"
+not http.request.uri.query strict wildcard "id=1"
 http.request.uri.query matches "id=1"
 not http.request.uri.query matches "id=1"
 http.request.uri eq "/search?q=x"
@@ -45,6 +57,10 @@ ends_with(http.request.uri, "/search?q=x")
 not ends_with(http.request.uri, "/search?q=x")
 http.request.uri in {"CN" "HK"}
 not http.request.uri in {"CN" "HK"}
+http.request.uri wildcard "/search?q=x"
+not http.request.uri wildcard "/search?q=x"
+http.request.uri strict wildcard "/search?q=x"
+not http.request.uri strict wildcard "/search?q=x"
 http.request.uri matches "/search?q=x"
 not http.request.uri matches "/search?q=x"
 http.request.full_uri eq "https://www.example.com/a?b=1"
@@ -57,6 +73,10 @@ ends_with(http.request.full_uri, "https://www.example.com/a?b=1")
 not ends_with(http.request.full_uri, "https://www.example.com/a?b=1")
 http.request.full_uri in {"CN" "HK"}
 not http.request.full_uri in {"CN" "HK"}
+http.request.full_uri wildcard "https://www.example.com/a?b=1"
+not http.request.full_uri wildcard "https://www.example.com/a?b=1"
+http.request.full_uri strict wildcard "https://www.example.com/a?b=1"
+not http.request.full_uri strict wildcard "https://www.example.com/a?b=1"
 http.request.full_uri matches "https://www.example.com/a?b=1"
 not http.request.full_uri matches "https://www.example.com/a?b=1"
 http.request.method eq "POST"
@@ -69,6 +89,10 @@ ends_with(http.request.method, "POST")
 not ends_with(http.request.method, "POST")
 http.request.method in {"CN" "HK"}
 not http.request.method in {"CN" "HK"}
+http.request.method wildcard "POST"
+not http.request.method wildcard "POST"
+http.request.method strict wildcard "POST"
+not http.request.method strict wildcard "POST"
 http.request.method matches "POST"
 not http.request.method matches "POST"
 http.user_agent eq "curl/8"
@@ -81,6 +105,10 @@ ends_with(http.user_agent, "curl/8")
 not ends_with(http.user_agent, "curl/8")
 http.user_agent in {"CN" "HK"}
 not http.user_agent in {"CN" "HK"}
+http.user_agent wildcard "curl/8"
+not http.user_agent wildcard "curl/8"
+http.user_agent strict wildcard "curl/8"
+not http.user_agent strict wildcard "curl/8"
 http.user_agent matches "curl/8"
 not http.user_agent matches "curl/8"
 http.referer eq "https://example.com/"
@@ -93,6 +121,10 @@ ends_with(http.referer, "https://example.com/")
 not ends_with(http.referer, "https://example.com/")
 http.referer in {"CN" "HK"}
 not http.referer in {"CN" "HK"}
+http.referer wildcard "https://example.com/"
+not http.referer wildcard "https://example.com/"
+http.referer strict wildcard "https://example.com/"
+not http.referer strict wildcard "https://example.com/"
 http.referer matches "https://example.com/"
 not http.referer matches "https://example.com/"
 http.cookie eq "session="
@@ -105,6 +137,10 @@ ends_with(http.cookie, "session=")
 not ends_with(http.cookie, "session=")
 http.cookie in {"CN" "HK"}
 not http.cookie in {"CN" "HK"}
+http.cookie wildcard "session="
+not http.cookie wildcard "session="
+http.cookie strict wildcard "session="
+not http.cookie strict wildcard "session="
 http.cookie matches "session="
 not http.cookie matches "session="
 http.x_forwarded_for eq "203.0.113.7"
@@ -117,6 +153,10 @@ ends_with(http.x_forwarded_for, "203.0.113.7")
 not ends_with(http.x_forwarded_for, "203.0.113.7")
 http.x_forwarded_for in {"CN" "HK"}
 not http.x_forwarded_for in {"CN" "HK"}
+http.x_forwarded_for wildcard "203.0.113.7"
+not http.x_forwarded_for wildcard "203.0.113.7"
+http.x_forwarded_for strict wildcard "203.0.113.7"
+not http.x_forwarded_for strict wildcard "203.0.113.7"
 http.x_forwarded_for matches "203.0.113.7"
 not http.x_forwarded_for matches "203.0.113.7"
 http.request.headers["x-api-key"] eq "值"
@@ -129,6 +169,10 @@ ends_with(http.request.headers["x-api-key"], "值")
 not ends_with(http.request.headers["x-api-key"], "值")
 http.request.headers["x-api-key"] in {"CN" "HK"}
 not http.request.headers["x-api-key"] in {"CN" "HK"}
+http.request.headers["x-api-key"] wildcard "值"
+not http.request.headers["x-api-key"] wildcard "值"
+http.request.headers["x-api-key"] strict wildcard "值"
+not http.request.headers["x-api-key"] strict wildcard "值"
 http.request.headers["x-api-key"] matches "值"
 not http.request.headers["x-api-key"] matches "值"
 ip.src eq 203.0.113.0/24
@@ -147,6 +191,10 @@ ends_with(ip.geoip.country, "CN")
 not ends_with(ip.geoip.country, "CN")
 ip.geoip.country in {"CN" "HK"}
 not ip.geoip.country in {"CN" "HK"}
+ip.geoip.country wildcard "CN"
+not ip.geoip.country wildcard "CN"
+ip.geoip.country strict wildcard "CN"
+not ip.geoip.country strict wildcard "CN"
 ip.geoip.country matches "CN"
 not ip.geoip.country matches "CN"
 ip.geoip.continent eq "AS"
@@ -159,6 +207,10 @@ ends_with(ip.geoip.continent, "AS")
 not ends_with(ip.geoip.continent, "AS")
 ip.geoip.continent in {"CN" "HK"}
 not ip.geoip.continent in {"CN" "HK"}
+ip.geoip.continent wildcard "AS"
+not ip.geoip.continent wildcard "AS"
+ip.geoip.continent strict wildcard "AS"
+not ip.geoip.continent strict wildcard "AS"
 ip.geoip.continent matches "AS"
 not ip.geoip.continent matches "AS"
 ip.geoip.asnum eq 42
@@ -179,6 +231,10 @@ ends_with(ip.geoip.as_org, "Google LLC")
 not ends_with(ip.geoip.as_org, "Google LLC")
 ip.geoip.as_org in {"CN" "HK"}
 not ip.geoip.as_org in {"CN" "HK"}
+ip.geoip.as_org wildcard "Google LLC"
+not ip.geoip.as_org wildcard "Google LLC"
+ip.geoip.as_org strict wildcard "Google LLC"
+not ip.geoip.as_org strict wildcard "Google LLC"
 ip.geoip.as_org matches "Google LLC"
 not ip.geoip.as_org matches "Google LLC"
 fcf.threat_score eq 42
@@ -207,6 +263,10 @@ ends_with(fcf.ja4, "t13d1516h2_8daaf6152771_e5627efa2ab1")
 not ends_with(fcf.ja4, "t13d1516h2_8daaf6152771_e5627efa2ab1")
 fcf.ja4 in {"CN" "HK"}
 not fcf.ja4 in {"CN" "HK"}
+fcf.ja4 wildcard "t13d1516h2_8daaf6152771_e5627efa2ab1"
+not fcf.ja4 wildcard "t13d1516h2_8daaf6152771_e5627efa2ab1"
+fcf.ja4 strict wildcard "t13d1516h2_8daaf6152771_e5627efa2ab1"
+not fcf.ja4 strict wildcard "t13d1516h2_8daaf6152771_e5627efa2ab1"
 fcf.ja4 matches "t13d1516h2_8daaf6152771_e5627efa2ab1"
 not fcf.ja4 matches "t13d1516h2_8daaf6152771_e5627efa2ab1"
 fcf.bot.ai_crawler
@@ -221,6 +281,10 @@ ends_with(fcf.bot.ai_crawler.purpose, "training")
 not ends_with(fcf.bot.ai_crawler.purpose, "training")
 fcf.bot.ai_crawler.purpose in {"CN" "HK"}
 not fcf.bot.ai_crawler.purpose in {"CN" "HK"}
+fcf.bot.ai_crawler.purpose wildcard "training"
+not fcf.bot.ai_crawler.purpose wildcard "training"
+fcf.bot.ai_crawler.purpose strict wildcard "training"
+not fcf.bot.ai_crawler.purpose strict wildcard "training"
 fcf.bot.ai_crawler.purpose matches "training"
 not fcf.bot.ai_crawler.purpose matches "training"
 cf.waf.credential_check.password_leaked

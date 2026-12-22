@@ -57,6 +57,13 @@ pub(crate) const CRAWLERS: &[(&str, &[i64])] = &[
     ("bytespider", &[396986, 138699, 137775]),
 ];
 
+/// Does a lowercased User-Agent claim to be one of the search engines
+/// above? Their crawlers' names alone: "yandex" and "sogou" are in those of
+/// their SDKs and apps too.
+pub(crate) fn names_a_crawler(lower: &str) -> bool {
+    CRAWLERS.iter().map(|(word, _)| *word).filter(|w| !["yandex", "sogou"].contains(w)).chain(["yandexbot", "yandex.com/bots", "sogou web spider"]).any(|word| lower.contains(word))
+}
+
 #[derive(Default)]
 struct List {
     v4: Vec<(u32, u32)>,

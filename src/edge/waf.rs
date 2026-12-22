@@ -335,6 +335,11 @@ impl Waf {
         Ok(())
     }
 
+    /// The lists the visitor's address is on, as ` (tor, datacenter)`.
+    fn listed(info: &ReqInfo) -> String {
+        if info.threat_reasons.is_empty() { String::new() } else { format!(" ({})", info.threat_reasons.join(", ")) }
+    }
+
     fn log(&self, zone: &ZoneSnap, info: &ReqInfo, ray: &str, source: &'static str, rule: (&str, &str), action: &str) {
         self.record(Self::event(zone, info, ray, source, rule, action));
     }
@@ -704,9 +709,12 @@ impl Waf {
                 self.log(zone, info, ray, source, ident, action);
             }
         };
+        // a program that says what it is (crate::edge::botfight) could never pass a check
+        // made for browsers: where its address comes from is no reason to ask for one
+        let program = super::botfight::says_what_it_is(info);
         // 1. custom firewall rules
         for (rule, expr) in &zone.firewall {
-            if !expr.matches(info) {
+            if !expr.matches(info) || (program && rule.managed_by == super::autofw::MANAGED_BY_NETWORKS) {
                 continue;
             }
             let ident = (rule.meta.id.as_str(), rule.description.as_str());
@@ -756,14 +764,16 @@ impl Waf {
             return Verdict::Block { rule_id: "ai_bots".to_string() };
         }
 
-        // 2. the security level: by the threat score of the visitor's address
-        // (under attack: everybody), a challenge unless already passed
+        // 2. the security level: by the threat score of the visitor's address, except for
+        // programs that say what they are (under attack: everybody, programs too), a
+        // challenge unless already passed
         let level = super::challenge::Level::of(&zone.zone.settings.security_level);
         let exempt = info.path.starts_with("/.well-known/acme-challenge/") || info.path.starts_with("/cdn-cgi/");
-        if let Some(click) = level.challenge(info.threat).filter(|_| !exempt) {
+        let spared = exempt || (program && level != super::challenge::Level::UnderAttack);
+        if let Some(click) = level.challenge(info.threat).filter(|_| !spared) {
             if !self.has_clearance(&zone.zone.id, info, click) {
                 let setting = zone.zone.settings.security_level.as_str();
-                let what = if setting == "under_attack" { "Under attack mode".to_string() } else { format!("Security level {setting}: threat score {}", info.threat) };
+                let what = if setting == "under_attack" { "Under attack mode".to_string() } else { format!("Security level {setting}: threat score {}{}", info.threat, Self::listed(info)) };
                 log("security_level", (setting, &what), if click { "managed_challenge" } else { "js_challenge" });
                 return match info.ip {
                     Some(_) => Verdict::Challenge { click, once: None },
@@ -775,12 +785,13 @@ impl Waf {
         // 2b. bot fight mode (crate::edge::botfight): what looks automated
         // gets a JS challenge where one can be shown (a page load, a call
         // from a page), unless it already passed one; a WebSocket or a
-        // client that is no browser is let on or refused, never challenged
+        // client that is no browser is let on or refused, never challenged;
+        // a program that says what it is, is stopped at high alone
         let mode = zone.zone.settings.bot_fight_mode.as_str();
         let tcp_ja4 = Some(info.ja4.as_str()).filter(|j| j.starts_with('t'));
         if let (Some((why, act)), Some(_)) = (super::botfight::decide(mode, info, tcp_ja4), info.ip) {
             if !self.has_clearance(&zone.zone.id, info, false) {
-                let what = format!("Bot fight mode {mode}: {why} (bot score {})", info.bot_score);
+                let what = format!("Bot fight mode {mode}: {}", super::botfight::explain(why, info));
                 match act {
                     super::botfight::Act::Challenge => {
                         log("bot_fight", (why, &what), "js_challenge");

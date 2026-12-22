@@ -15,17 +15,32 @@
 //!         ... sending neither Accept-Language nor Accept-Encoding     browser_headers_missing
 //! medium  all of low, and:
 //!         a recent Chrome over HTTPS without Sec-Fetch-Mode            fetch_metadata_missing
-//!         GET / HEAD with a bot score under 20 (curl, scripts)         bot_score
-//! high    all of medium, and any method with a bot score under 35      bot_score
+//!         GET / HEAD with a bot score under 20 from a client that      bot_score
+//!         does not say what it is (no User-Agent, half a browser's
+//!         headers, a search engine's name from elsewhere)
+//! high    all of medium, and any method with a bot score under 35,     bot_score
+//!         programs that say what they are included (curl, agents)
 //! ```
 //!
 //! Never asked: verified search engine crawlers, requests the edge makes
 //! itself (no score), `/cdn-cgi/` and ACME paths, CORS preflights. A
 //! firewall `skip` rule in front lets anything through (an API, webhooks).
-//! Low only asks clients that pretend to be a browser, which no honest API
-//! client or webhook does, so it is safe to leave on everywhere; medium and
-//! high also ask honest scripts and belong on sites that are only visited
-//! with a browser.
+//!
+//! A program that says what it is ([`says_what_it_is`]: a monitoring agent,
+//! curl, an SDK, a webhook) scores as low as programs do, and the score is
+//! right: it is one. That is no reason to stop it, so low and medium do not,
+//! and neither does the reputation of its address (the security level, short
+//! of under attack mode, and the automatic firewall's challenge of a whole
+//! network: see crate::edge::waf). It could never pass a check made for
+//! browsers, so asking it is refusing it. What it does still counts: the
+//! managed rules, the vulnerability patches, rate limits, bans of its own
+//! address and the zone's own rules apply to it as to anybody. High is for
+//! sites that only browsers have business on.
+//!
+//! Saying what it is takes no more than a User-Agent, and a scraper can
+//! write any name there. It could before as well (an unknown name over a
+//! modern TLS library scored over medium's floor); a script that wants to
+//! pass for a browser is what low and medium are after.
 //!
 //! Only what can show a challenge is challenged ([`decide`]): a page load
 //! (the challenge page) or a call from a page, which says so with
@@ -89,7 +104,7 @@ pub fn suspect(mode: &str, info: &ReqInfo, tcp_ja4: Option<&str>) -> Option<&'st
     }
     let idempotent = matches!(info.method.as_str(), "GET" | "HEAD");
     match level {
-        2 if idempotent && info.bot_score < 20 => Some("bot_score"),
+        2 if idempotent && info.bot_score < 20 && !says_what_it_is(info) => Some("bot_score"),
         3 if info.bot_score < 35 => Some("bot_score"),
         _ => None,
     }
@@ -155,6 +170,48 @@ fn claims_browser(ua: &str) -> bool {
     lower.starts_with("mozilla/")
         && !super::botscore::names_a_tool(&lower)
         && !(lower.contains("compatible;") && !lower.contains("msie") && !lower.contains("trident/"))
+}
+
+/// Does the client say, in its User-Agent, that it is a program, and which?
+/// "komari-agent/1.0", "Go-http-client/1.1", "curl/8.5.0",
+/// "Mozilla/5.0 (compatible; UptimeRobot/2.0; ...)". Not one that says
+/// nothing (a WebSocket handshake aside), that says it is a browser (in full or in part, or in its client
+/// hints), or that takes the name of a search engine it is not (a real one
+/// is told by its network: `verified_crawler`).
+pub fn says_what_it_is(info: &ReqInfo) -> bool {
+    let ua = info.header("user-agent");
+    // a WebSocket without a name: many libraries send none (Node's ws, Rust's tungstenite), while
+    // a browser always says who it is and from which page
+    if ua.is_empty() && info.header("upgrade").trim().eq_ignore_ascii_case("websocket") {
+        return ["origin", "sec-fetch-mode", "sec-ch-ua"].iter().all(|h| info.header(h).is_empty());
+    }
+    if !ua.bytes().any(|b| b.is_ascii_alphabetic()) || !info.header("sec-ch-ua").is_empty() {
+        return false;
+    }
+    let lower = ua.to_ascii_lowercase();
+    if lower.contains("headless") || (!info.verified_crawler && super::reputation::names_a_crawler(&lower)) {
+        return false;
+    }
+    if super::botscore::names_a_tool(&lower) || (lower.contains("compatible;") && !lower.contains("msie") && !lower.contains("trident/")) {
+        return true;
+    }
+    !lower.starts_with("mozilla") && !BROWSER_WORDS.iter().any(|word| lower.contains(word))
+}
+
+/// What browsers call themselves in a User-Agent, for the copies that leave
+/// out "Mozilla/5.0".
+const BROWSER_WORDS: &[&str] = &["applewebkit", "chrome/", "chromium/", "firefox/", "safari/", "gecko/", "edg/", "opera/", "opr/", "msie", "trident/"];
+
+/// Why bot fight mode holds a request up, in words for the security events.
+pub fn explain(why: &str, info: &ReqInfo) -> String {
+    match why {
+        "headless" => "a headless browser".into(),
+        "tls_mismatch" => "the User-Agent names one browser, the TLS handshake is another's".into(),
+        "tls_without_alpn" => "the User-Agent says browser, the TLS handshake is no browser's (no ALPN)".into(),
+        "browser_headers_missing" => "the User-Agent says browser, but Accept-Language and Accept-Encoding are missing".into(),
+        "fetch_metadata_missing" => "the User-Agent says Chrome, but Sec-Fetch-Mode is missing".into(),
+        _ => format!("bot score {} ({})", info.bot_score, super::botscore::explain(info)),
+    }
 }
 
 /// Chrome 90 and later sends Sec-Fetch-* on every request over HTTPS (not
@@ -225,11 +282,15 @@ mod tests {
     }
 
     #[test]
-    fn medium_and_high_ask_scripts_by_their_score() {
+    fn medium_asks_who_does_not_say_what_it_is_and_high_every_program() {
         let curl = req("GET", "/", 15, &[("user-agent", "curl/8.5.0"), ("accept", "*/*")]);
-        assert_eq!(suspect("medium", &curl, None), Some("bot_score"));
+        assert_eq!(suspect("medium", &curl, None), None, "a program that says so is no reason to ask");
+        assert_eq!(suspect("high", &curl, None), Some("bot_score"));
+        let nameless = req("GET", "/", 15, &[("accept", "*/*")]);
+        assert_eq!(suspect("medium", &nameless, None), Some("bot_score"));
+        assert_eq!(suspect("medium", &req("POST", "/hook", 15, &[]), None), None, "medium leaves POSTs (webhooks) alone");
         let webhook = req("POST", "/hook", 15, &[("user-agent", "GitHub-Hookshot/abc")]);
-        assert_eq!(suspect("medium", &webhook, None), None, "medium leaves POSTs (webhooks) alone");
+        assert_eq!(suspect("medium", &webhook, None), None);
         assert_eq!(suspect("high", &webhook, None), Some("bot_score"));
         assert_eq!(suspect("high", &req("GET", "/", 34, &[("user-agent", "x")]), None), Some("bot_score"));
         assert_eq!(suspect("high", &req("GET", "/", 35, &[("user-agent", "x")]), None), None);
@@ -252,6 +313,73 @@ mod tests {
     }
 
     #[test]
+    fn who_says_what_it_is() {
+        let says = |ua: &str| says_what_it_is(&req("GET", "/", 5, &[("user-agent", ua)]));
+        for ua in [
+            "Go-http-client/1.1",
+            "Go-http-client/2.0",
+            "komari-agent/1.1.2",
+            "curl/8.5.0",
+            "Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.22621.4391",
+            "Mozilla/5.0 (Linux; Ubuntu 24.04; en-US) PowerShell/7.4.6",
+            "python-requests/2.32.3",
+            "Python/3.12 websockets/13.1",
+            "Python-urllib/3.12",
+            "okhttp/4.12.0",
+            "node",
+            "GitHub-Hookshot/044aadd",
+            "Stripe/1.0 (+https://stripe.com/docs/webhooks)",
+            "Uptime-Kuma/1.23.13",
+            "Mozilla/5.0 (compatible; UptimeRobot/2.0; http://www.uptimerobot.com/)",
+            "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+            "Dalvik/2.1.0 (Linux; U; Android 14; Pixel 8 Build/UQ1A)",
+            "MyApp/3.2 CFNetwork/1494.0.7 Darwin/23.4.0",
+            "git/2.43.0",
+            "docker/26.1.0 go/go1.21.9",
+            "Prometheus/2.53.0",
+        ] {
+            assert!(says(ua), "{ua}");
+        }
+        for ua in [
+            "",
+            "-",
+            "  ",
+            "12345",
+            CHROME,
+            FIREFOX,
+            "Mozilla/5.0",
+            "Mozilla",
+            // a browser's name without the usual start
+            "Chrome/131.0.0.0",
+            "AppleWebKit/537.36 (KHTML, like Gecko)",
+            "Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 6.1; Trident/4.0)",
+            // headless browsers, however they go on
+            "HeadlessChrome/131.0.0.0",
+            "python-playwright headless",
+            // a search engine's name, from anywhere (the real ones are told by their network)
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+            "Googlebot/2.1",
+            "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+        ] {
+            assert!(!says(ua), "{ua}");
+        }
+        // a browser's client hints next to a program's name: a copy of a browser
+        assert!(!says_what_it_is(&req("GET", "/", 5, &[("user-agent", "curl/8.5.0"), ("sec-ch-ua", "\"Chromium\";v=\"131\"")])));
+        let mut real = req("GET", "/", 50, &[("user-agent", "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)")]);
+        real.verified_crawler = true;
+        assert!(says_what_it_is(&real));
+    }
+
+    #[test]
+    fn the_reason_is_told_in_words() {
+        let nameless = req("GET", "/", 12, &[("accept", "*/*")]);
+        assert_eq!(explain("bot_score", &nameless), "bot score 12 (no User-Agent -30, no Accept-Language -15, no Accept-Encoding -5)");
+        for why in ["headless", "tls_mismatch", "tls_without_alpn", "browser_headers_missing", "fetch_metadata_missing"] {
+            assert!(!explain(why, &nameless).contains("bot score"), "{why} has words of its own");
+        }
+    }
+
+    #[test]
     fn only_what_can_show_a_challenge_is_challenged() {
         let headless = CHROME.replace("Chrome/", "HeadlessChrome/");
         let ws = |ua: &str, score: i64, extra: &[(&'static str, &'static str)]| {
@@ -268,8 +396,12 @@ mod tests {
         // what gives a WebSocket client away still keeps it out, without a challenge it could not pass
         assert_eq!(decide("low", &ws(&headless, 55, &[]), Some(CHROME_JA4)), Some(("headless", Act::Block)));
         assert_eq!(decide("low", &ws(CHROME, 55, &[]), Some(FIREFOX_JA4)), Some(("tls_mismatch", Act::Block)));
-        assert_eq!(decide("medium", &ws("Go-http-client/1.1", 10, &[]), None), Some(("bot_score", Act::Block)));
-        assert_eq!(decide("medium", &ws("Go-http-client/1.1", 40, &[]), None), None);
+        // a program that says what it is passes at medium, whatever its score; a nameless one does not
+        assert_eq!(decide("medium", &ws("Go-http-client/1.1", 1, &[]), None), None);
+        assert_eq!(decide("medium", &ws("", 10, &[]), None), None, "many WebSocket libraries send no name");
+        assert_eq!(decide("medium", &ws("", 10, &[("origin", "https://example.com")]), None), Some(("bot_score", Act::Block)), "a page's, which always has one");
+        assert_eq!(decide("medium", &ws("-", 10, &[]), None), Some(("bot_score", Act::Block)));
+        assert_eq!(decide("high", &ws("Go-http-client/1.1", 10, &[]), None), Some(("bot_score", Act::Block)));
         assert_eq!(decide("high", &ws("komari-agent", 30, &[]), None), Some(("bot_score", Act::Block)));
         // a browser's own WebSocket says Sec-Fetch-Mode: websocket; it is never challenged either
         let browser_ws = ws(&headless, 55, &[("sec-fetch-mode", "websocket")]);
@@ -282,7 +414,8 @@ mod tests {
         assert_eq!(decide("high", &rpc(CHROME, 55), None), None);
         assert_eq!(decide("high", &rpc("python-requests/2.32", 20), None), Some(("bot_score", Act::Block)));
         let curl = req("GET", "/", 15, &[("user-agent", "curl/8.5.0"), ("accept", "*/*")]);
-        assert_eq!(decide("medium", &curl, None), Some(("bot_score", Act::Block)));
+        assert_eq!(decide("medium", &curl, None), None);
+        assert_eq!(decide("high", &curl, None), Some(("bot_score", Act::Block)));
         let api = req("GET", "/api/x", 80, &[("user-agent", CHROME), ("accept", "application/json"), ("accept-encoding", "gzip")]);
         assert_eq!(decide("high", &api, Some(CHROME_JA4)), None, "a Chrome User-Agent without fetch metadata on an API");
         // everything of a browser but fetch metadata: Chrome's own TLS and Accept-Language too. Chrome
@@ -299,12 +432,12 @@ mod tests {
         let mut no_fetch = browser(CHROME);
         no_fetch.retain(|(n, _)| *n != "sec-fetch-mode");
         assert_eq!(decide("medium", &req("GET", "/", 80, &no_fetch), Some(CHROME_JA4)), Some(("fetch_metadata_missing", Act::Challenge)));
-        let page_call = req("GET", "/api/x", 10, &[("user-agent", "x"), ("sec-fetch-mode", "cors"), ("accept", "application/json")]);
+        let page_call = req("GET", "/api/x", 10, &[("sec-fetch-mode", "cors"), ("accept", "application/json")]);
         assert_eq!(decide("medium", &page_call, None), Some(("bot_score", Act::Challenge)));
         let xhr = req("POST", "/api/x", 10, &[("user-agent", "x"), ("x-requested-with", "XMLHttpRequest")]);
         assert_eq!(decide("high", &xhr, None), Some(("bot_score", Act::Challenge)));
         let scraper = req("GET", "/", 10, &[("user-agent", "curl/8.5.0"), ("accept", "text/html,application/xhtml+xml")]);
-        assert_eq!(decide("medium", &scraper, None), Some(("bot_score", Act::Challenge)));
+        assert_eq!(decide("high", &scraper, None), Some(("bot_score", Act::Challenge)));
         // and real browsers are never held up
         for mode in MODES {
             assert_eq!(decide(mode, &req("GET", "/", 90, &browser(CHROME)), Some(CHROME_JA4)), None, "{mode}");
