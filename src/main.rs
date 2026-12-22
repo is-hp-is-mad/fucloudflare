@@ -1581,9 +1581,19 @@ async fn main() -> anyhow::Result<()> {
         None
     };
     // the relays' keys, the panel's place, countries and storage are known: answer visitors
-    for listener in serving {
-        tokio::spawn(listener);
-    }
+    // (an accelerate node keeps no configuration: it starts knowing no site, and would answer
+    // a request for any of them as for none of its own until a peer has given it)
+    let configured = (accel && sync.is_some()).then(|| store.clone());
+    tokio::spawn(async move {
+        if let Some(store) = configured {
+            if !store.filled(FIRST_CONFIGURATION).await {
+                tracing::warn!("no configuration from a peer within {}s: answering without one", FIRST_CONFIGURATION.as_secs());
+            }
+        }
+        for listener in serving {
+            tokio::spawn(listener);
+        }
+    });
     // where this node is, for the fleet page; and with --auto-register, its own record
     let detect_cfg = detect::Config {
         edge_ips: args.edge_ips.clone(),
@@ -1811,6 +1821,11 @@ mod self_test_tests {
         assert!(edge_reacts(addr, limit).await.is_ok());
     }
 }
+
+/// How long an accelerate node lets visitors wait at its start for the
+/// configuration (well below what a release on trial gives the listeners to
+/// answer, see [`SelfTest`]).
+const FIRST_CONFIGURATION: Duration = Duration::from_secs(8);
 
 struct SelfTest {
     api: SocketAddr,

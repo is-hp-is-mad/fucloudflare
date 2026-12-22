@@ -1685,6 +1685,25 @@ impl Store {
         self.changed.subscribe()
     }
 
+    /// Wait until there is a configuration (nodes, zones or proxy rules):
+    /// an accelerate node, which keeps none, gets it whole from a peer
+    /// after its start. False when there is none `within` that time.
+    pub async fn filled(&self, within: std::time::Duration) -> bool {
+        let mut changes = self.subscribe();
+        let there = || {
+            let snap = self.snapshot();
+            !(snap.nodes.is_empty() && snap.zones.is_empty() && snap.local_proxy_rules.is_empty())
+        };
+        let wait = async {
+            while !there() {
+                if changes.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        tokio::time::timeout(within, wait).await.is_ok()
+    }
+
     /// Synchronous mutation for unit tests and non-async contexts. Never holds
     /// `data: Mutex<Data>` during `Snapshot::build`, `fingerprint`, or disk I/O.
     fn mutate<T>(&self, f: impl FnOnce(&mut Data, &HlcClock, &str) -> Result<T, StoreError>) -> Result<T, StoreError> {
@@ -5517,6 +5536,21 @@ mod tests {
         let payload: ConfigDeltaPayload = serde_json::from_value(delta.payload).unwrap();
         assert_eq!(payload.zones.len(), 1, "only touched zone emitted");
         assert_eq!(payload.records.len(), 1, "only new record emitted");
+    }
+
+    #[tokio::test]
+    async fn an_ephemeral_store_says_when_it_has_a_configuration() {
+        let wait = std::time::Duration::from_millis(50);
+        let peer = temp_store();
+        peer.create_zone("example.com").unwrap();
+        let delta = peer.export_since(0, None).unwrap();
+        let store = Store::open_ephemeral(vec![]);
+        assert!(!store.filled(wait).await, "nothing yet");
+        let (waiting, _) = tokio::join!(store.filled(std::time::Duration::from_secs(10)), async {
+            tokio::time::sleep(wait).await;
+            store.merge_delta_async(&delta).await.unwrap();
+        });
+        assert!(waiting && store.filled(wait).await);
     }
 
     #[test]
