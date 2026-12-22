@@ -52,6 +52,7 @@ impl WarpUpstream {
             target: Target {
                 host: host.clone(),
                 alternates: Vec::new(),
+                twin: None,
                 port,
                 tls,
                 sni: host.clone(),

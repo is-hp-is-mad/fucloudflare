@@ -46,6 +46,9 @@ test("a cache rule goes through its form unchanged", () => {
   const stated = through({ expression: "x", cache: true, bypass_by_default: true });
   assert.deepEqual([stated.edge_ttl, stated.bypass_by_default, stated.status_code_ttl], [null, true, []]);
   assert.equal(through({ expression: "x", cache: true }).bypass_by_default, false);
+  // taking cookies off is asked for, never assumed
+  assert.ok(!through({ expression: "x", cache: true }).strip_set_cookie);
+  assert.equal(through({ expression: "x", cache: true, strip_set_cookie: true }).strip_set_cookie, true);
   // a time left over from another choice is not sent, and the choice needs one
   assert.equal(p.rule.save({ ttl_mode: "", edge_ttl: 60, status_lines: "" }).edge_ttl, null);
   assert.throws(() => p.rule.save({ ttl_mode: "fixed", edge_ttl: null, status_lines: "" }), /边缘 TTL/);

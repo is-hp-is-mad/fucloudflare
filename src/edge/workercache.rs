@@ -137,9 +137,9 @@ pub(super) async fn answer(edge: &Arc<Edge>, snap: &Arc<Snapshot>, zone: &ZoneSn
         if fill.is_none() && waited < 3 && !refresh {
             match edge.cache.join_fill(&key) {
                 Join::Lead(guard) => fill = Some(guard),
-                Join::Wait(mut done) => {
+                Join::Wait(mut told) => {
                     waited += 1;
-                    let over = tokio::time::timeout(cache::FILL_WAIT, done.changed()).await.is_ok();
+                    let over = tokio::time::timeout(cache::FILL_WAIT, told.changed()).await.is_ok();
                     moment = edge.cache.moment();
                     if over {
                         continue;
