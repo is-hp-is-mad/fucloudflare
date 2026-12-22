@@ -1852,9 +1852,13 @@ async fn an_agent_on_a_bad_address_is_judged_by_what_it_does() {
         for ua in ["Go-http-client/1.1", "komari-agent/1.0", "python-requests/2.32", "curl/8.5.0", "GitHub-Hookshot/044aadd"] {
             assert_eq!(check(&info(ua, "/api/report", 100)), Verdict::Pass, "{ua} at {level}");
         }
-        // who claims to be a browser is asked as before, and so is who says nothing
-        for ua in [chrome, ""] {
-            assert!(level == "off" || matches!(check(&info(ua, "/", 100)), Verdict::Challenge { .. }), "{ua:?} at {level}");
+        // who claims to be a browser is asked as before, and so is who says nothing; a WebSocket
+        // without a name is a library's
+        let nameless = info("", "/", 100);
+        assert_eq!(check(&nameless), Verdict::Pass, "at {level}");
+        let nameless = crate::expr::ReqInfo { headers: vec![], ..nameless };
+        for i in [info(chrome, "/", 100), nameless] {
+            assert!(level == "off" || matches!(check(&i), Verdict::Challenge { .. }), "{:?} at {level}", i.headers);
         }
     }
     let said = env.edge.waf.events(&env.zone, 1).remove(0).description;

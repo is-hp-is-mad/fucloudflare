@@ -12122,12 +12122,13 @@ pub(crate) mod tests {
         let rule_id = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
         // a * compared as an asterisk: saved as it is, and said so; not of a wildcard
         let at = format!("/client/v4/zones/{}/rulesets/phases/http_request_firewall_custom/entrypoint", zone.id);
-        let rules = json!({ "rules": [{ "expression": "ssl", "action": "log" }, { "expression": "http.host in {\"*.example.com\"}", "action": "log" }] });
         let (_, before) = call(&mut app, "GET", &at, vec![]).await;
-        let (sc, b) = call(&mut app, "PUT", &at, rules.to_string().into_bytes()).await;
+        let mut rules = json_of(&before)["result"]["rules"].as_array().unwrap().clone();
+        rules.extend([json!({ "expression": "ssl", "action": "log" }), json!({ "expression": "http.host in {\"*.example.com\"}", "action": "log" })]);
+        let (sc, b) = call(&mut app, "PUT", &at, json!({ "rules": rules }).to_string().into_bytes()).await;
         assert!(sc.is_success() && json_of(&b)["messages"].as_array().unwrap().len() == 1, "{}", String::from_utf8_lossy(&b));
-        let (sc, _) = call(&mut app, "PUT", &at, json!({ "rules": json_of(&before)["result"]["rules"] }).to_string().into_bytes()).await;
-        assert!(sc.is_success());
+        let (sc, b) = call(&mut app, "PUT", &at, json!({ "rules": json_of(&before)["result"]["rules"] }).to_string().into_bytes()).await;
+        assert!(sc.is_success(), "{}", String::from_utf8_lossy(&b));
         for (method, path) in [("POST", ""), ("PATCH", "/{id}")] {
             let mut id = String::new();
             for (expression, told) in [(r#"http.request.uri.path eq "/api/rpc2/*""#, true), (r#"http.request.uri.path wildcard "/api/rpc2/*""#, false)] {
