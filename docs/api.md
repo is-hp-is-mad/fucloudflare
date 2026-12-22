@@ -512,6 +512,7 @@ Settings that belong here:
 | --- | --- |
 | `security_level` | `off` (also `essentially_off`, the same here), `low` (threat score ≥ 80 is challenged), `medium` (≥ 50), `high` (≥ 25: data centres too), `under_attack` (everybody). Programs that say what they are (see [Programs](#programs-and-bot-fight-mode)) are not asked for their address, except `under_attack`. Higher levels also ask for more work and tolerate less doubt. |
 | `bot_fight_mode` | `low` (default), `off`, `medium`, `high`: see [Programs and bot fight mode](#programs-and-bot-fight-mode) |
+| `scrape_limit` | `off` (default), `log`, `on`: see [The scraping limit](#the-scraping-limit) |
 | `challenge_script` | `true`: the fcf script goes into the site's HTML pages. It passes the check quietly in the background, and settles challenged `fetch` requests in place (a click box over the page, then the request is sent again: no reload). |
 | `waf` | managed ruleset: `block`, `log`, `off` (see [The managed ruleset](#the-managed-ruleset)) |
 | `waf_sensitivity`, `waf_relax_authenticated`, `waf_exceptions` | how readily the managed ruleset acts, whether API calls' bodies are relaxed, and where rules are left out (same section) |
@@ -556,8 +557,47 @@ It cannot pass a check made for browsers, so it is not asked to: not by `low` or
 score, not by the security level for the reputation of its address (short of `under_attack`), and not
 by the automatic firewall's rule for a whole network. The managed ruleset, the vulnerability patches,
 rate limits, a ban of its own address and the zone's own rules apply to it as to anybody.
-A User-Agent is easily written, so this is no protection against scraping: use `high`, or a rule such as
-`fcf.bot_score lt 35 and not http.request.uri.path wildcard "/api/*"`, and rate limits on what is costly.
+A User-Agent is easily written, so this is no protection against scraping: turn on
+[the scraping limit](#the-scraping-limit), or, to keep programs off the pages altogether, use `high` or a rule such as
+`fcf.bot_score lt 35 and not http.request.uri.path wildcard "/api/*"`.
+
+#### The scraping limit
+
+`scrape_limit` holds back who reads far more pages than the site's visitors do. There is no number to set:
+each node works the limit out from what it sees of the site, for every page it answers.
+
+A page is a `GET` answered with HTML (`2xx` or `404`). In each 5 minutes a client's different pages count one
+each, the same page again a twentieth. An API's JSON, WebSockets, `POST`s and files are never counted.
+
+| What | How much |
+| --- | --- |
+| base | three times what 95 in 100 visitors read in 5 minutes, at least 20, at most 60; 30 until 50 visits were seen |
+| the site is busy | divided by how many times its usual peak it is now, up to 4 (a site under 100 pages in 5 minutes on the node never is) |
+| the client | halved if the managed ruleset caught the address attacking in the last minutes, halved again for each time it was held back within a day (at most twice) |
+| at least | 5 |
+
+That is a program's limit (one that says what it is, or with a bot score under 35), counted by address (IPv6: `/64`).
+A browser gets three times as much, counted by address and User-Agent, and all browsers of an address without a
+pass together twelve times. The reputation of an address does not matter here.
+
+Over the limit a program gets `429` with `Retry-After`; a browser the JS check, which it passes in the
+background and then has three times as much again before one that asks for a click (after that, no limit for as
+long as the pass is good). A hold lasts 60 seconds, then 300, 900 and 3600 for a client that is over it again
+within a day. While it lasts, requests that look like an API's (an `Accept` for JSON, a path with `api`, `rpc`
+or `graphql` in it, `.json`, `.xml`, `.txt`) go on, unless pages were what the client got that way.
+
+Left out: verified search engine crawlers, the fleet's own nodes, `/cdn-cgi/` and `/.well-known/`, and what a
+firewall `skip` rule lets through. With `log` nobody is held back, only the event is written.
+
+What visitors usually read and how busy the site usually is are learned by each node for itself, count half
+after three days, and are kept over a restart (not on an accelerate node). A hold goes to the other nodes within
+about 15 seconds; so do counts near the limit. It does not see a scraper spread over many addresses that reads a
+little from each, nor one that reads slowly or takes the API instead of the pages. A node of an earlier build
+ignores the setting.
+
+`GET /zones/{id}/security/scraping?fleet=1` answers, per node in `by_node`: `base`, `learned`, `visitor_pages`,
+`usual_pages`, `pages` (the last 5 minutes), `pressure`, `limits` (`program`, `browser`, `address`, for a client
+that did nothing wrong) and `held` (`class`, `address`, `seconds` left).
 
 A challenged request that is not a page load (`Sec-Fetch-Mode` other than `navigate`, or an `Accept`
 without `text/html`) gets JSON rather than a page:
@@ -1058,6 +1098,7 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `edge_nodes` | `[]` (every node) or node names |
 | `security_level` | `medium`, `off`, `essentially_off`, `low`, `high`, `under_attack` |
 | `bot_fight_mode` | `low`, `off`, `medium`, `high`: see [Programs and bot fight mode](#programs-and-bot-fight-mode) |
+| `scrape_limit` | `off`, `log`, `on`: see [The scraping limit](#the-scraping-limit) |
 | `challenge_script` | `true`, `false` |
 | `browser_cache_ttl` | `0` (leave the origin's headers alone) to `31536000` seconds |
 | `hsts_max_age` | `0` (no header) to `63072000` seconds; `hsts_include_subdomains`: `false`, `true` |
@@ -2251,12 +2292,15 @@ GET    /zones/{id}/security/events/search         filtered and paged: ?since=24h
 GET    /zones/{id}/security/bans?board=ips        who the automatic firewall banned or blocked, ranked by ips, asns
                                                   or countries: ?since=&country=&asn=&q=&all=1&page=&per_page=
 POST   /zones/{id}/firewall/waf/score             score a request with the managed ruleset (see The managed ruleset)
+GET    /zones/{id}/security/scraping              how many pages a client may read at this moment, and who is held back
+                                                  (?fleet=1: on every node; ?node=NAME), see The scraping limit
 GET    /steering/test?ip=&ua=                     where an address is placed, and its threat score
 ```
 
 An event's `source` is `firewall`, `api_shield`, `ai_bots`, `ratelimit`, `security_level`,
 `bot_fight` (its `rule_id` is the sign, its `description` the mode, the bot score and what took points
-off it), `vuln_patch` (its `rule_id` is the CVE, see [Vulnerability patches](#vulnerability-patches)),
+off it), `scraping` (its `rule_id` is `program`, `browser` or `address`, its `description` how many pages
+were read, the limit and what made it so; the automatic firewall does not count these), `vuln_patch` (its `rule_id` is the CVE, see [Vulnerability patches](#vulnerability-patches)),
 `managed` or `origin`.
 
 `search` leaves out origin errors unless `source=origin` is asked for; `ip` matches a prefix, `host`

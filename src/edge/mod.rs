@@ -48,6 +48,7 @@ pub mod quic_mux;
 pub mod reqlog;
 pub mod reserve;
 pub mod scrape;
+pub mod scrapelimit;
 pub mod secstats;
 pub mod signedurl;
 pub mod stats;
@@ -3505,6 +3506,7 @@ impl Edge {
         // the fcf script goes into the site's pages where the zone can challenge at all
         let can_challenge = challenge::Level::of(&settings.security_level) != challenge::Level::Off
             || botfight::MODES[1..].contains(&settings.bot_fight_mode.as_str())
+            || settings.scrape_limit == "on"
             || zone.firewall.iter().any(|(r, _)| r.action == "js_challenge" || r.action == "managed_challenge");
         let wants_script = settings.challenge_script && can_challenge && parts.method == Method::GET && !zone.zone.paused;
         // the Web Analytics beacon goes into the zone's pages (crate::edge::webanalytics)
@@ -3537,6 +3539,8 @@ impl Edge {
         let mut snippets = None;
         let mut worker = None;
         let mut admitted = Vec::new();
+        // a page counts for the scraping limit once it is there (crate::edge::scrapelimit)
+        let mut watched = None;
         // the Referer is another site's and the path no image by its name: the answer's type decides
         let mut hotlinked = false;
         // the visitor's /robots.txt, answered with the AI crawler entries below the origin's (crate::edge::aibots)
@@ -3556,6 +3560,9 @@ impl Edge {
             };
             let verdict = if prefetching { Verdict::Skipped } else { self.waf.check_patched(zone, &info, inspect, ray, snap.vuln_patches.as_deref()) };
             let skipped = verdict == Verdict::Skipped;
+            if !skipped {
+                watched = self.waf.watch(zone, &info);
+            }
             let stopped = match verdict {
                 Verdict::Pass | Verdict::Skipped => None,
                 Verdict::Block { rule_id } => {
@@ -3726,6 +3733,10 @@ impl Edge {
         if let Some(info) = &counted {
             self.waf.answered(zone, info, resp.status().as_u16(), ray);
         }
+        if let Some(watch) = &watched {
+            let kind = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            self.waf.page_read(zone, watch, resp.status().as_u16(), kind, ray);
+        }
         // What the zone's settings add to an answer (rules may still change it).
         if ssl && settings.hsts_max_age > 0 {
             let subdomains = if settings.hsts_include_subdomains { "; includeSubDomains" } else { "" };
@@ -3827,6 +3838,7 @@ impl Edge {
         // fcf.bot.ai_crawler (crate::edge::aibots): by the User-Agent, never a search engine at home
         info.ai_crawler = aibots::detect(info.header("user-agent"), info.asn, verified_crawler);
         info.verified_crawler = verified_crawler;
+        info.from_fleet = cgi::is_fucf_node(ip, &self.store.snapshot().nodes);
         info
     }
 }

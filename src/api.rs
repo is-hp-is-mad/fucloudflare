@@ -226,6 +226,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/zones/{zone_id}/security/events", get(security_events))
         .route("/zones/{zone_id}/security/events/search", get(search_security_events))
         .route("/zones/{zone_id}/security/bans", get(security_bans))
+        .route("/zones/{zone_id}/security/scraping", get(scraping))
         .route("/zones/{zone_id}/firewall/waf/score", post(waf_score))
         .route("/zones/{zone_id}/ssl/certificate_packs", get(list_packs).post(create_pack))
         .route(
@@ -4228,6 +4229,23 @@ async fn search_security_events(State(st): St, Path(zone_id): Path<String>, Quer
     ok(crate::edge::secstats::search(&events, &filter, page, per_page))
 }
 
+/// `GET /zones/{id}/security/scraping`: how many pages a client may read at
+/// this moment, by what this node has seen of the zone (`fleet=1`: on every
+/// node, asked now; `node=NAME`: on that one), and who is held back
+/// (crate::edge::scrapelimit).
+async fn scraping(State(st): St, Path(zone_id): Path<String>, Query(mut q): Params) -> ApiResult {
+    let zone = st.store.get_zone(&zone_id)?;
+    let (fleet, only) = (crate::fleetview::wants_fleet(&mut q).map_err(bad)?, crate::fleetview::wants_node(&mut q));
+    let me = st.node();
+    if !fleet && only.is_none() {
+        let mut v = st.waf.scrape_view(&zone.id, &zone.settings.scrape_limit);
+        v["node"] = json!(me);
+        return ok(v);
+    }
+    let views = fleet_views(&st, crate::fleetview::Kind::Scraping, &[("zone".into(), zone_id)], None, only.as_deref()).await?;
+    ok(json!({ "fleet": true, "node": me, "mode": zone.settings.scrape_limit, "nodes": crate::fleetview::nodes(&views, &me), "by_node": crate::fleetview::by_node(&views) }))
+}
+
 /// The leaderboards of what the automatic firewall banned for attacking
 /// (crate::edge::secstats::boards): `board` is `ips` (the default), `asns`
 /// or `countries`; `all=1` puts every address that attacked on the
@@ -5749,6 +5767,10 @@ async fn local_view(st: &Arc<ApiState>, kind: crate::fleetview::Kind, q: &HashMa
         }
         Kind::Launch => launch_view(st),
         Kind::CacheAnalysis => crate::edge::cacheanalysis::view(&st.edge.reqlog, &zone()?),
+        Kind::Scraping => {
+            let zone = st.store.get_zone(&zone()?)?;
+            st.waf.scrape_view(&zone.id, &zone.settings.scrape_limit)
+        }
         Kind::CachePrefetch => {
             let b: PrefetchHere = serde_json::from_slice(sql.unwrap_or_default()).map_err(|_| bad("the URLs are the body"))?;
             let zone = zone()?;
@@ -12596,7 +12618,7 @@ pub(crate) mod tests {
         // every kind of zone path answers another user's zone as if it were not there
         let reads = ["", "/dns_records", "/dns_records/export", "/settings", "/settings/ssl", "/dnssec", "/rulesets", "/firewall/rules", "/rate_limits",
             "/cache_rules", "/workers/routes", "/email", "/email/rules", "/waiting_rooms", "/ssl/certificate_packs", "/custom_certificates", "/custom_hostnames",
-            "/security/events", "/security/events/search", "/security/bans", "/logs/requests", "/api_gateway/operations", "/api_gateway/settings/schema_validation",
+            "/security/events", "/security/events/search", "/security/bans", "/security/scraping", "/logs/requests", "/api_gateway/operations", "/api_gateway/settings/schema_validation",
             "/leaked-credential-checks", "/snippets", "/signed_urls", "/signed_urls/keys"];
         for path in reads {
             for zone in [&theirs, &unowned] {

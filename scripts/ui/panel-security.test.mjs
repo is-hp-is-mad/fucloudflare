@@ -28,3 +28,31 @@ test("nothing the edge says stays English", () => {
   assert.equal(said.length, 5);
   for (const s of said) assert.match(zh("Bot fight mode low: " + s), /^宽松：[^]*[一-鿿]/, s), assert.doesNotMatch(zh("Bot fight mode low: " + s), /\b(the|but|is|says)\b/, s);
 });
+
+test("the scraping limit says in Chinese who read how much, and why the limit is what it is", () => {
+  const zh = words("zh");
+  assert.equal(zh("Page scraping (program): 9 different pages and 40 repeats and 12 on other nodes in 5 minutes, limit 8 (base 30, site at 2.0 times its usual peak, attacked just now, held back 1 times in a day): held back for 300 s"),
+    "程序抓取页面：9 个不同的页面，重复 40 次，其他节点上还有 12 个（5 分钟内），上限 8（基准 30，站点是平时高峰的 2.0 倍，刚刚攻击过，一天内已被限制 1 次），停 300 秒");
+  assert.equal(zh("Page scraping (browser): held back for 42 s more, 17 requests stopped"), "浏览器抓取页面：还要停 42 秒，又拦下 17 个请求");
+  // every piece src/edge/scrapelimit.rs puts together is in the first text above
+  const rust = readFileSync(new URL("../../src/edge/scrapelimit.rs", import.meta.url), "utf8");
+  const said = rust.slice(rust.indexOf("fn explain("), rust.indexOf("impl Waf {"));
+  assert.equal([...said.matchAll(/push_str\(/g)].length, 7, "a new piece needs its Chinese in SEC_SCRAPED");
+});
+
+test("the nodes' limits: a table, and each held client once", () => {
+  const part = html.slice(html.indexOf("const SCRAPE_CLASS ="), html.indexOf("// </scrape-limit>"));
+  const esc = s => String(s).replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+  const show = new Function("esc", "num", "card", "isObj", "fleetMiss", "table", `${part}; return scrapeLimitHtml;`)(esc, String, (t, a, b) => t + b,
+    v => !!v && typeof v === "object" && !Array.isArray(v), () => "", (cols, rows) => rows.map(r => cols.map(c => c.fmt(r)).join("|")).join("\n"));
+  const node = (name, more) => ({ node: name, limits: { program: 30, browser: 90, address: 360 }, pages: 3, usual_pages: 100, pressure: 1, learned: false, held: [], ...more });
+  const out = show({ by_node: [node("au", { held: [{ class: "program", address: "203.0.113.9", seconds: 61 }] }),
+    node("<b>", { learned: true, visitor_pages: 6, pressure: 2.5, held: [{ class: "program", address: "203.0.113.9", seconds: 200 }] })] });
+  assert.match(out, /au\|30\|90\|360\|3\|100\|<div>访客还少/);
+  assert.match(out, /多数访客读 6 页以内[^]*2\.5 倍/);
+  assert.equal(out.split("203.0.113.9").length, 2);
+  assert.match(out, /程序\|4 分钟/);
+  assert.ok(!out.includes("<b>|"), "names are escaped");
+  assert.match(show({ by_node: [node("au")] }), /现在没有谁被限制/);
+  assert.match(show({ error: "x<y" }), /x&#60;y/);
+});

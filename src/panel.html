@@ -2022,7 +2022,7 @@ const RULES = {
 };
 const TONE = { block: "bad", js_challenge: "warn", managed_challenge: "warn", skip: "ok" };
 const ACT = { block: "拦截", js_challenge: "JS 质询", managed_challenge: "人机验证", log: "仅记录", skip: "放行", challenge: "质询", allow: "放行" };
-const SRC = { firewall: "防火墙", waf: "托管 WAF", managed: "托管 WAF", origin: "回源错误", rate_limit: "限速", ratelimit: "限速", api_shield: "API Shield", vuln_patch: "漏洞虚拟补丁", security_level: "安全级别", bot_fight: "自动质询可疑请求", ai_bots: "AI 爬虫" };
+const SRC = { firewall: "防火墙", waf: "托管 WAF", managed: "托管 WAF", origin: "回源错误", rate_limit: "限速", ratelimit: "限速", api_shield: "API Shield", vuln_patch: "漏洞虚拟补丁", security_level: "安全级别", bot_fight: "自动质询可疑请求", scraping: "抓取限制", ai_bots: "AI 爬虫" };
 function colFmt(k, f) {
   if (k === "expression") return r => (r.expression ? `<code class="expr">${esc(r.expression)}</code>` : '<span class="hint">全部请求</span>');
   if (k === "enabled") return r => (r.enabled ? '<span class="st ok">启用</span>' : '<span class="st">停用</span>');
@@ -2300,12 +2300,18 @@ const SEC_WHY = [
   [/bot score (\d+)/, "机器人分 $1"], [/no User-Agent/, "没有 User-Agent"], [/a program's User-Agent/, "User-Agent 是程序"],
   [/no TLS fingerprint/, "读不到 TLS 指纹"], [/an old or bare TLS handshake/, "老旧或过于简单的 TLS 握手"],
   [/the address's threat score of (\d+)/, "IP 威胁分 $1"], [/HTTP\/1\.1 over TLS/, "HTTPS 上用 HTTP/1.1"], [/no (Accept(?:-\w+)?)/g, "没有 $1"]];
+const SEC_SCRAPE = { program: "程序抓取页面", browser: "浏览器抓取页面", address: "同一 IP 的多个浏览器抓取页面" };
+const SEC_SCRAPED = [[/(\d+) different pages/, "$1 个不同的页面"], [/ and (\d+) repeats/, "，重复 $1 次"], [/ and (\d+) on other nodes/, "，其他节点上还有 $1 个"], [/ in (\d+) minutes, limit (\d+)/, "（$1 分钟内），上限 $2"],
+  [/ \(base (\d+)/, "（基准 $1"], [/site at ([\d.]+) times its usual peak/, "站点是平时高峰的 $1 倍"], [/attacked just now/, "刚刚攻击过"], [/held back (\d+) times in a day/, "一天内已被限制 $1 次"], [/\): held back for (\d+) s$/, "），停 $1 秒"],
+  [/held back for (\d+) s more/, "还要停 $1 秒"], [/(\d+) requests stopped/, "又拦下 $1 个请求"]];
 const secWhy = d => {
   if (LANG === "en" || !d) return d;
   let m = /^Bot fight mode (\w+): ([^]*)$/.exec(d);
   if (m) return `${SEC_MODES[m[1]] || m[1]}：` + SEC_WHY.reduce((t, [re, zh]) => t.replace(re, zh), m[2]).replace(/, /g, "，");
   m = /^Security level (\w+): threat score (\d+)(?: \(([^)]*)\))?$/.exec(d);
   if (m) return `${SEC_MODES[m[1]] || m[1]}：IP 威胁分 ${m[2]}` + (m[3] ? `（${m[3].split(", ").map(x => SEC_LISTS[x] || x).join("、")}）` : "");
+  m = /^Page scraping \((\w+)\): ([^]*)$/.exec(d);
+  if (m) return `${SEC_SCRAPE[m[1]] || m[1]}：` + SEC_SCRAPED.reduce((t, [re, zh]) => t.replace(re, zh), m[2]).replace(/, /g, "，");
   return d === "Under attack mode" ? "受攻击模式：所有人都要验证" : d;
 };
 // </i18n-skip>
@@ -2325,6 +2331,32 @@ function wafExceptionsRow(z) {
       { label: "状态", fmt: r => r.enabled === false ? '<span class="st">停用</span>' : '<span class="st ok">生效</span>' },
     ], rows, r => rowActs("wafExEdit", "wafExDel", { i: r.i })) : "");
 }
+const SCRAPE_CLASS = { program: "程序", browser: "浏览器", address: "同一 IP 的浏览器" };
+// GET /zones/{id}/security/scraping?fleet=1: { mode, by_node: [{ node, base, learned, visitor_pages, usual_pages, pages, pressure,
+//   limits: { program, browser, address }, held: [{ class, address, seconds }] }], nodes }: what each node goes by now
+function scrapeLimitCard(z) {
+  const mode = z.settings.scrape_limit || "off";
+  const head = setRow("限制大量抓取页面", "谁在 5 分钟里读的不同页面远远超过这个站的正常访客，就先停它一会儿。上限不用填，按每个节点自己看到的流量随时算：平时访客读多少页，上限就跟着定；站点比平时忙，上限自动收紧，闲下来再放宽；刚攻击过的、一天里反复超限的更严。超限的程序收到 429 和等待时间，浏览器做一次后台验证就能接着看，再超才要点一下。第一次停 1 分钟，再犯依次是 5、15、60 分钟。只数网页：接口、WebSocket、POST、文件和反复看同一页的监控都不受影响，正规搜索引擎、节点自己的 IP 和“跳过”规则放行的也不算。",
+    sel("scrape_limit", mode, [["off", "关闭"], ["log", "仅记录"], ["on", "开启"]], "限制大量抓取页面"));
+  return card("抓取限制", "", head) + (mode === "off" ? "" : later("scraping-" + z.id, async () => scrapeLimitHtml(await fleetGet(`/zones/${z.id}/security/scraping?fleet=1`).catch(e => ({ error: e.message })))));
+}
+// <scrape-limit>
+function scrapeLimitHtml(r) {
+  if (!isObj(r) || typeof r.error === "string") return card("现在的上限", "", `<div class="empty"><b>读不到各节点的上限</b>${esc(isObj(r) ? r.error : "")}</div>`);
+  const rows = (Array.isArray(r.by_node) ? r.by_node : []).filter(isObj), lim = (n, k) => num(isObj(n.limits) ? n.limits[k] : 0);
+  const held = rows.flatMap(n => (Array.isArray(n.held) ? n.held : []).filter(isObj).map(h => ({ ...h, node: n.node })));
+  // one client is held on every node: said once, with the longest wait
+  const by = new Map();
+  for (const h of held) { const k = h.class + "|" + h.address, had = by.get(k); if (!had || had.seconds < h.seconds) by.set(k, h); }
+  return card("现在的上限", "", `<p class="hint">每 5 分钟能读多少个不同的页面。各节点按自己看到的流量算，打开这个页面时才去问。</p>` + fleetMiss(r.nodes) + table([
+    { label: "节点", cls: "nw", fmt: n => esc(n.node) }, { label: "程序", cls: "num", fmt: n => lim(n, "program") }, { label: "浏览器", cls: "num", fmt: n => lim(n, "browser") }, { label: "同一 IP 的浏览器", cls: "num", fmt: n => lim(n, "address") },
+    { label: "最近 5 分钟的页面数", cls: "num", fmt: n => num(n.pages) }, { label: "平时的高峰", cls: "num", fmt: n => num(n.usual_pages) },
+    { label: "依据", fmt: n => `<div>${n.learned ? `多数访客读 ${num(n.visitor_pages)} 页以内` : "访客还少，先用默认值"}</div>` + (n.pressure > 1 ? `<div>现在是平时高峰的 ${esc(n.pressure)} 倍，已收紧</div>` : "") },
+  ], rows, null, "") + (by.size ? table([
+    { label: "正在限制", fmt: h => `<span class="mono">${esc(h.address)}</span>` }, { label: "类型", cls: "nw", fmt: h => esc(SCRAPE_CLASS[h.class] || h.class) }, { label: "还剩", cls: "num", fmt: h => `${num(Math.ceil(h.seconds / 60))} 分钟` },
+  ], [...by.values()], null, "", "scraping") : '<p class="hint">现在没有谁被限制。</p>'));
+}
+// </scrape-limit>
 const ERR_PAGES = [["5xx", "回源错误", "边缘连不上源站或源站响应无效时（502、521、522、525、530）"], ["block", "防火墙拦截", "托管规则或防火墙规则拦截时（403）"],
   ["ratelimit", "限速", "限速规则生效时（429）"], ["1xxx", "节点的其他提示", "请求无效、请求体过大、没开 HTTP/3、Worker 出错等"]];
 const ERR_HINT = "占位符：::RAY_ID:: ::STATUS:: ::CLIENT_IP:: ::HOST:: ::NODE::（都会做 HTML 转义），::ERROR_BOX::（默认页的主体，原样插入）。每个最多 64 KiB，留空用默认页。";
@@ -2721,6 +2753,7 @@ const ZONE = {
         (z.settings.auto_level_until ? `<div class="note warn">自动防火墙检测到大量攻击，暂时开启了受攻击模式，到 ${when(new Date(z.settings.auto_level_until * 1000).toISOString())} 恢复为“${esc(z.settings.auto_level_restore)}”。</div>` : "") +
         setRow("自动质询可疑请求", "不用写规则：冒充浏览器的、说不清自己是谁的请求自动出 JS 质询或直接拦截，真浏览器在后台就过了，通过后 30 分钟内不再问。老实报上名字的程序（User-Agent 写着 Go-http-client、curl、python-requests，或者探针、SDK、webhook 自己的名字）在宽松和中等下都放行，IP 名声差也不问。宽松（默认）：只管冒充浏览器的，比如 User-Agent 写着 Chrome 但 TLS 指纹是别的、无头浏览器、浏览器必带的请求头一个都没有。中等：再加上来历不明的 GET 请求（没有 User-Agent、冒名搜索引擎之类，机器人分低于 20；探针的 WebSocket 不带 User-Agent 不算），和缺 Sec-Fetch 头的新版 Chrome。严格：给只有浏览器会来的站点用，机器人分低于 35 的所有请求都要过，老实的程序和 POST 也算。只对能显示质询的请求出质询：打开网页，和网页里发出的 fetch、XHR（页面里的 fcf 脚本会接住，完成后自动重发）；WebSocket、RPC、API 这类不是浏览器发的请求永远不出质询，该拦的直接拦截。搜索引擎爬虫、/cdn-cgi/ 和证书验证路径永远不问；某个接口要整个放行就在防火墙里加一条 skip 规则。安全事件来源 <code>bot_fight</code>。", sel("bot_fight_mode", z.settings.bot_fight_mode || "low", [["off", "关闭"], ["low", "宽松：只管冒充浏览器的"], ["medium", "中等：再加上来历不明的"], ["high", "严格：只让浏览器来"]], "自动质询可疑请求")) +
         setRow("页面内人机验证脚本", "在站点的 HTML 页面里加一行脚本：空闲时在后台悄悄完成验证；页面里的 fetch 请求被要求验证时，就地弹出验证框，通过后自动重发，不用刷新页面。只在这个域名可能要求验证时才加。", sw("challenge_script", z.settings.challenge_script, "页面内人机验证脚本"))) +
+      scrapeLimitCard(z) +
       card("自动防火墙", "", setRow("根据安全事件自动封禁", "每 30 秒看一次最近的安全事件（托管规则命中、防火墙拦截、限速），短时间内攻击够多次的 IP 自动加进一条防火墙规则，到期自动解封；期间再攻击会续期。IPv6 按 /64 封。节点自己的 IP 和内网地址不会被封。规则可以在下面的防火墙规则里看到。",
           sw("auto_firewall", z.settings.auto_firewall, "自动防火墙")) +
         (z.settings.auto_firewall ? setRow("触发条件", "多长时间内攻击多少次就封。", nsel("auto_firewall_window", z.settings.auto_firewall_window, [[60, "1 分钟内"], [300, "5 分钟内"], [600, "10 分钟内"], [3600, "1 小时内"], [86400, "1 天内"]], "统计窗口") + " " +
@@ -6738,6 +6771,25 @@ const I18N_EN = {
   "漏洞虚拟补丁": "Virtual patching",
   "安全级别": "Security level",
   "自动质询可疑请求": "Challenge suspicious requests automatically",
+  "抓取限制": "Scraping limit",
+  "限制大量抓取页面": "Limit mass page reading",
+  "谁在 5 分钟里读的不同页面远远超过这个站的正常访客，就先停它一会儿。上限不用填，按每个节点自己看到的流量随时算：平时访客读多少页，上限就跟着定；站点比平时忙，上限自动收紧，闲下来再放宽；刚攻击过的、一天里反复超限的更严。超限的程序收到 429 和等待时间，浏览器做一次后台验证就能接着看，再超才要点一下。第一次停 1 分钟，再犯依次是 5、15、60 分钟。只数网页：接口、WebSocket、POST、文件和反复看同一页的监控都不受影响，正规搜索引擎、节点自己的 IP 和“跳过”规则放行的也不算。": "Whoever reads far more different pages in 5 minutes than the site's normal visitors is held back for a while. There is no limit to fill in: each node works it out all the time from the traffic it sees. It follows how many pages visitors usually read, tightens when the site is busier than usual and loosens again when it calms down, and is stricter for who attacked just now or went over it again within a day. A program over the limit gets a 429 with how long to wait; a browser passes a check in the background and reads on, and only has to click if it goes over again. The first hold lasts 1 minute, the next ones 5, 15 and 60. Only pages count: APIs, WebSockets, POSTs, files and a monitor watching one page are not affected; real search engines, the nodes' own addresses and whoever a Skip rule lets through are left out too.",
+  "仅记录": "Log only",
+  "现在的上限": "The limits right now",
+  "读不到各节点的上限": "Cannot read the nodes' limits",
+  "每 5 分钟能读多少个不同的页面。各节点按自己看到的流量算，打开这个页面时才去问。": "How many different pages may be read in 5 minutes. Each node works it out from the traffic it sees, and is asked only when this page is opened.",
+  "程序": "Program",
+  "同一 IP 的浏览器": "Browsers of one IP",
+  "最近 5 分钟的页面数": "Pages in the last 5 minutes",
+  "平时的高峰": "Usual peak",
+  "依据": "Based on",
+  "浏览器": "Browser",
+  "多数访客读 {} 页以内": "most visitors read {} pages or fewer",
+  "现在是平时高峰的 {} 倍，已收紧": "now {} times the usual peak: tightened",
+  "访客还少，先用默认值": "few visitors so far: the default",
+  "正在限制": "Held back now",
+  "还剩": "Time left",
+  "现在没有谁被限制。": "Nobody is held back right now.",
   "AI 爬虫": "AI crawlers",
   "全部请求": "All requests",
   "这条规则的条件是“全部请求”，会把这个域名下所有站点的回源都改成这里的地址或端口。只想改一个站点，就在条件里加上 http.host eq \"那个主机名\"；确实要改全部站点，再点一次保存。": "This rule's condition is \"All requests\": it sends every site of this domain to the address or port set here. To change one site only, add http.host eq \"that hostname\" to the condition; to change them all, press Save again.",

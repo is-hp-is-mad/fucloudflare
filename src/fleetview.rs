@@ -63,13 +63,15 @@ pub enum Kind {
     Launch,
     /// What its request log says of a zone's caching (crate::edge::cacheanalysis).
     CacheAnalysis,
+    /// What it goes by in a zone's scraping limit now, and whom it holds back (crate::edge::scrapelimit).
+    Scraping,
     /// Fetching URLs of a zone into its cache (crate::edge::prefetch): not a
     /// look, but asked of every node the same way.
     CachePrefetch,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [Kind::DnsAnalytics, Kind::OriginHealth, Kind::LeakedPasswords, Kind::AnalyticsEngine, Kind::AnalyticsEngineSql, Kind::Mail, Kind::Launch, Kind::CacheAnalysis, Kind::CachePrefetch];
+    pub const ALL: [Kind; 10] = [Kind::DnsAnalytics, Kind::OriginHealth, Kind::LeakedPasswords, Kind::AnalyticsEngine, Kind::AnalyticsEngineSql, Kind::Mail, Kind::Launch, Kind::CacheAnalysis, Kind::Scraping, Kind::CachePrefetch];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -81,6 +83,7 @@ impl Kind {
             Kind::Mail => "mail",
             Kind::Launch => "launch",
             Kind::CacheAnalysis => "cache_analysis",
+            Kind::Scraping => "scraping",
             Kind::CachePrefetch => "cache_prefetch",
         }
     }
@@ -91,7 +94,7 @@ impl Kind {
 
     /// Whether the view is of one zone (`zone=` goes with the question).
     pub fn of_a_zone(self) -> bool {
-        matches!(self, Kind::DnsAnalytics | Kind::OriginHealth | Kind::CacheAnalysis | Kind::CachePrefetch)
+        matches!(self, Kind::DnsAnalytics | Kind::OriginHealth | Kind::CacheAnalysis | Kind::Scraping | Kind::CachePrefetch)
     }
 
     /// Whether the question goes in a body (and is then never remembered).
