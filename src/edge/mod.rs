@@ -255,11 +255,13 @@ struct IdleTimeout<B> {
     idle: Option<Duration>,
     timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     armed: bool,
+    /// Its place among the relays over HTTP/2, given back with the body.
+    _slot: Option<upstream::RelaySlot>,
 }
 
 impl<B> IdleTimeout<B> {
     fn new(inner: B, idle: Option<Duration>) -> Self {
-        IdleTimeout { inner, idle, timer: None, armed: false }
+        IdleTimeout { inner, idle, timer: None, armed: false, _slot: None }
     }
 }
 
@@ -2201,7 +2203,7 @@ impl Edge {
             // a copy is only ever this zone's: one kept for another zone under
             // the same key is no copy at all (and is replaced by this one)
             let mine = self.cache.lookup(&key).await.filter(|e| e.zone_id == zone.zone.id);
-            let mine = mine.filter(|e| key != shared || vary::serves(&e.headers, policy.keyed, policy.varies, &asked_by));
+            let mine = mine.filter(|e| vary::serves(&e.headers, policy.keyed, policy.varies, &varies, &asked_by));
             let (found, chunked_meta) = chunked::split(mine, settings.cache_chunking > 0);
             // Missed (or only an expired copy, not to be answered stale): when another
             // request is fetching this from the origin, wait for it and look again,
@@ -2605,7 +2607,8 @@ impl Edge {
 
         let (mut parts, body) = resp.into_parts();
         strip_hop_by_hop(&mut parts.headers);
-        let body = IdleTimeout::new(body, origin_idle(&parts.headers));
+        let mut body = IdleTimeout::new(body, origin_idle(&parts.headers));
+        body._slot = parts.extensions.remove::<upstream::RelaySlot>();
         let decision = if storable {
             let (decision, not_kept) = cache::judge(&info.path, parts.status, &parts.headers, &policy);
             why = Some(not_kept).filter(|w| !w.is_empty());
@@ -2626,11 +2629,6 @@ impl Edge {
             key = vary::key_for(&shared, &varying, &asked_by);
         }
         let url = format!("{}{}", info.host, uri);
-        let learned = |kept: cache::Kept| {
-            if !varying.is_empty() && kept.why().is_none() {
-                vary::learned(&self.cache, &shared, &varying, &asked_by, &zone.zone.id, &url, moment);
-            }
-        };
         let length = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         let unreadable = |e: BoxError| EdgeError::origin(502, ORIGIN_BAD_RESPONSE, format!("reading origin response: {e}"));
         // What is read whole to be stored is held in memory until the visitor
@@ -2659,7 +2657,9 @@ impl Edge {
                 let object = chunked::Object { key: &key, status: parts.status, headers: &parts.headers, ttl: *ttl, zone_id: &zone.zone.id, url: url.clone(), moment };
                 let (body, kept) = chunked::fill(&self.cache, object, body, len).await.map_err(unreadable)?;
                 why = kept.why();
-                learned(kept);
+                if !varying.is_empty() && kept.why().is_none() {
+                    vary::learned(&self.cache, &shared, &varying, &asked_by, &zone.zone.id, &url, moment).await;
+                }
                 (None, Some(body))
             }
             (Decision::Store(_), Some(len)) if origin_method == Method::GET && len <= cache::MAX_OBJECT => {
@@ -2696,7 +2696,9 @@ impl Edge {
                     moment,
                 );
                 why = kept.why();
-                learned(kept);
+                if !varying.is_empty() && kept.why().is_none() {
+                    vary::learned(&self.cache, &shared, &varying, &asked_by, &zone.zone.id, &url, moment).await;
+                }
                 if let Some(fill) = fill.as_mut().filter(|_| kept.look_again()) {
                     fill.kept();
                 }
@@ -4282,6 +4284,8 @@ async fn serve_conn_with_timeout<IO>(
             .http2()
             .max_concurrent_streams(10_000)
             .max_pending_accept_reset_streams(1000)
+            .max_local_error_reset_streams(None)
+            .max_header_list_size(upstream::RELAY_HEADERS)
             .initial_stream_window_size(upstream::RELAY_STREAM_WINDOW)
             .initial_connection_window_size(upstream::RELAY_CONNECTION_WINDOW);
     }

@@ -176,13 +176,15 @@ fn for_every_site(headers: &HeaderMap) -> bool {
     headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_some_and(|v| v.as_bytes().trim_ascii() == b"*")
 }
 
-/// May the copy under a URL's own key go to a request that is not known to
-/// want another? Not when its own `Vary` says that the request's values
-/// count (the note may be gone) or names what the zone no longer keeps
-/// copies by, and not without a word on whether pages of other sites may use
-/// it when one asks.
-pub fn serves(copy: &HeaderMap, keyed: &[String], allowed: &[String], asked: &Asked) -> bool {
-    names_of(copy, keyed).iter().all(|name| allows(allowed, name) && !asked.0.contains_key(name.as_str())) && (!asked.cross_origin() || copy.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN))
+/// May the copy found for a request go to it, under a key made of what is
+/// `known` to count (see [`known`])? Not when its own `Vary` says that
+/// another header the request has counts too (the note may be gone) or names
+/// what the zone no longer keeps copies by; and where nothing is known of the
+/// `Origin` yet, not to a page of another site unless it is for every site.
+pub fn serves(copy: &HeaderMap, keyed: &[String], allowed: &[String], known: &[String], asked: &Asked) -> bool {
+    let counts = |name: &String| known.contains(name);
+    names_of(copy, keyed).iter().all(|name| allows(allowed, name) && (counts(name) || PREFLIGHT.contains(&name.as_str()) || !asked.0.contains_key(name.as_str())))
+        && (!asked.cross_origin() || known.iter().any(|name| name == "origin") || for_every_site(copy))
 }
 
 /// What an answer to `asked` is kept by: what its `Vary` names, what
@@ -219,12 +221,14 @@ fn with_variant(key: &str, variant: &str) -> String {
 
 /// An answer to `asked` that varies on `names` was kept: note it under
 /// `key`, and let the oldest copy of a URL that has too many go.
-pub fn learned(cache: &Cache, key: &str, names: &[String], asked: &Asked, zone_id: &str, url: &str, moment: Moment) {
+pub async fn learned(cache: &Cache, key: &str, names: &[String], asked: &Asked, zone_id: &str, url: &str, moment: Moment) {
+    let at = note_key(key);
+    // (it may be on disk alone)
+    let found = cache.lookup_exact(&at).await;
     // one at a time: two answers for one URL would each forget the other's copy
     static NOTING: Mutex<()> = Mutex::new(());
     let _one = NOTING.lock().unwrap();
-    let at = note_key(key);
-    let before = cache.memory_get(&at);
+    let before = cache.memory_get(&at).or(found);
     let known = before.as_ref().and_then(|e| Some((read(e, zone_id)?, e.stored.elapsed()))).filter(|(n, _)| n.names == names);
     let variant = asked.variant(names);
     let mut note = match known {
@@ -325,7 +329,7 @@ mod tests {
         assert_eq!(varies_on(&h(&[("access-control-allow-origin", "https://a.example")]), &[], &[], &page), ["origin"]);
         assert_eq!(varies_on(&h(&[("access-control-allow-origin", "*")]), &[], &[], &page), none);
         assert_eq!(varies_on(&h(&[]), &[], &names(&["origin"]), &plain), ["origin"], "known to vary still");
-        let may = |copy: &[(&'static str, &'static str)], asked: &Asked| serves(&h(copy), &[], &allowed, asked);
+        let may = |copy: &[(&'static str, &'static str)], asked: &Asked| serves(&h(copy), &[], &allowed, &[], asked);
         assert!(may(&[], &plain) && !may(&[], &page));
         assert!(may(&[("access-control-allow-origin", "*")], &page));
         assert!(may(&[("vary", "origin")], &plain) && !may(&[("vary", "origin"), ("access-control-allow-origin", "https://b.example")], &page));
@@ -333,7 +337,12 @@ mod tests {
         assert_eq!(varies_on(&h(&[("vary", "origin, access-control-request-method")]), &[], &[], &page), ["origin"]);
         // a zone that does not list it goes on as before
         let as_before = Asked::of(&[], &h(&[("origin", "https://a.example")]));
-        assert!(serves(&h(&[]), &[], &[], &as_before) && !serves(&h(&[("vary", "origin")]), &[], &[], &as_before));
+        assert!(serves(&h(&[]), &[], &[], &[], &as_before) && !serves(&h(&[("vary", "origin")]), &[], &[], &[], &as_before));
+        // a copy by another header is no word on other sites either
+        let two = names(&["accept", "origin"]);
+        let page = Asked::of(&two, &h(&[("origin", "https://a.example"), ("accept", "x")]));
+        assert!(!serves(&h(&[("vary", "accept")]), &[], &two, &names(&["accept"]), &page));
+        assert!(serves(&h(&[("vary", "accept, origin")]), &[], &two, &two, &page));
         assert_eq!(varies_on(&h(&[]), &[], &[], &as_before), none);
         assert_eq!(key_for("https|h/a|ae=", &names(&["origin"]), &plain), "https|h/a|ae=", "without the header: the URL's own copy");
     }
@@ -362,7 +371,7 @@ mod tests {
         };
         for i in 0..MAX_VARIANTS + 3 {
             cache.put(key_for(&base, &by, &ask(i)), entry(i.to_string()));
-            learned(&cache, &base, &by, &ask(i), "z", "h/a.js", cache.moment());
+            learned(&cache, &base, &by, &ask(i), "z", "h/a.js", cache.moment()).await;
         }
         assert_eq!(known(&cache, &base, "z", &allowed).await, by);
         assert_eq!(known(&cache, &base, "another", &allowed).await, [""; 0], "never another zone's");

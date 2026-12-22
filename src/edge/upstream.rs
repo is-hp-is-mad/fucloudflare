@@ -417,17 +417,32 @@ fn is_relay(t: &Target) -> bool {
     matches!(t.tls, Tls::Pinned | Tls::PinnedFirst)
 }
 
+/// How many requests this node relays over HTTP/2 at a time, to all nodes
+/// together; one more goes over HTTP/1.1, on a connection of its own. What a
+/// visitor who does not read has under way waits in this process over
+/// HTTP/2 (in the kernel over HTTP/1.1): this bounds it.
+const RELAYS_OVER_H2: usize = 64;
+
+/// A relay's place among those over HTTP/2 ([`RELAYS_OVER_H2`]): an
+/// extension of its answer, to be kept as long as the answer's body.
+#[derive(Clone)]
+pub struct RelaySlot(#[allow(dead_code)] Arc<tokio::sync::OwnedSemaphorePermit>);
+
 /// How long a connection that carries relays to another node over HTTP/2 is
 /// kept without any: the node there does not close it first (as it does
 /// with one of HTTP/1.1, see `FLEET_IDLE`), and a new one costs three trips.
 const RELAY_IDLE: Duration = Duration::from_secs(300);
 /// What one relayed answer (or upload) may have under way on such a
-/// connection, unread by its visitor: enough for some 100 Mbit/s across an
-/// ocean. All of them together may have as much as they like: were the
+/// connection, unread by its visitor: enough for 80 Mbit/s across an ocean
+/// (200 ms), and more nearby. All of them together may have as much as they like: were the
 /// connection's own window small, a few visitors that read slowly would
 /// hold up everybody else's answers.
-pub(super) const RELAY_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+pub(super) const RELAY_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 pub(super) const RELAY_CONNECTION_WINDOW: u32 = 1 << 30;
+/// The largest set of headers taken over such a connection, either way:
+/// HTTP/1.1 set no such limit between nodes, and the usual one (16 KiB) is
+/// less than some sites' security policies.
+pub(super) const RELAY_HEADERS: u32 = 256 * 1024;
 
 pub struct Upstream {
     /// One client per TLS mode, server name, h2 target, and SSRF guard modes.
@@ -449,6 +464,8 @@ pub struct Upstream {
     unpinned: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// Set once the node's limits are known ([`Upstream::meter_fleet`]).
     meter: MeterSlot,
+    /// The places left for relays over HTTP/2 ([`RELAYS_OVER_H2`]).
+    relays: Arc<tokio::sync::Semaphore>,
 }
 
 fn only_h2(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
@@ -525,6 +542,7 @@ impl Upstream {
             pinned: Default::default(),
             unpinned: Default::default(),
             meter: Default::default(),
+            relays: Arc::new(tokio::sync::Semaphore::new(RELAYS_OVER_H2)),
         })
     }
 
@@ -533,6 +551,11 @@ impl Upstream {
     /// made before too, as the clients are kept.
     pub fn meter_fleet(&self, other_node: FleetCheck, limits: Arc<crate::limits::Limits>) {
         let _ = self.meter.set(FleetMeter { other_node, limits });
+    }
+
+    #[cfg(test)]
+    pub fn unpinned_nodes(&self) -> usize {
+        self.unpinned.lock().unwrap().len()
     }
 
     /// Relay to the other nodes of the fleet whose edge secret is `edge`
@@ -571,7 +594,7 @@ impl Upstream {
             Tls::Off => None,
             Tls::Pinned | Tls::PinnedFirst => {
                 let cfg = self.pinned.read().unwrap().clone().ok_or_else(|| UpstreamError::Tls("this node knows no relay identity of the fleet".into()))?;
-                let cfg = if t.h2 || offer { super::tls::relay_h2_client_config(&cfg, t.h2) } else { cfg };
+                let cfg = if t.h2 || offer { super::tls::relay_h2_client_config(&cfg) } else { cfg };
                 let name = ServerName::try_from(t.sni.clone()).map_err(|_| UpstreamError::Tls(format!("invalid server name '{}'", t.sni)))?;
                 Some((TlsConnector::from(cfg), name))
             }
@@ -603,9 +626,17 @@ impl Upstream {
             // (fixed windows: ones that adapt start small, and grow a round trip at a time)
             builder
                 .timer(TokioTimer::new())
+                // (without a timer of the pool's own, only a new request would see that one is over)
+                .pool_timer(TokioTimer::new())
                 .pool_idle_timeout(RELAY_IDLE)
                 .http2_initial_stream_window_size(RELAY_STREAM_WINDOW)
                 .http2_initial_connection_window_size(RELAY_CONNECTION_WINDOW)
+                .http2_max_header_list_size(RELAY_HEADERS)
+                // Visitors who leave in the middle: what is still on its way for them is no fault of
+                // the node there. (By default the 1025th such piece in a connection's life ends it,
+                // and everybody's transfers with it.)
+                .http2_max_concurrent_reset_streams(10_000)
+                .http2_max_local_error_reset_streams(None)
                 .http2_keep_alive_interval(Duration::from_secs(15))
                 .http2_keep_alive_timeout(Duration::from_secs(10))
                 .http2_keep_alive_while_idle(true);
@@ -646,8 +677,21 @@ impl Upstream {
     }
 
     /// Send `req` (its URI must be origin-form, e.g. `/a?b`) to `target`.
-    pub async fn send(&self, target: &Target, mut req: Request<Body>) -> Result<Response<Incoming>, UpstreamError> {
+    pub async fn send(&self, target: &Target, req: Request<Body>) -> Result<Response<Incoming>, UpstreamError> {
         let offer = offers_h2(target, req.headers());
+        if !(offer && is_relay(target)) {
+            return self.deliver(target, offer, req).await;
+        }
+        let slot = self.relays.clone().try_acquire_owned().ok().map(|permit| RelaySlot(Arc::new(permit)));
+        let mut resp = self.deliver(target, slot.is_some(), req).await?;
+        if let Some(slot) = slot {
+            resp.extensions_mut().insert(slot);
+        }
+        Ok(resp)
+    }
+
+    /// [`Upstream::send`], with HTTP/2 on `offer` or not.
+    async fn deliver(&self, target: &Target, offer: bool, mut req: Request<Body>) -> Result<Response<Incoming>, UpstreamError> {
         let client = self.client(target, offer)?;
         let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
         let uri = if offer || target.h2 {

@@ -151,7 +151,13 @@ pub fn targeted(headers: &HeaderMap) -> bool {
 
 /// Take out what is for this edge alone, before an answer goes to a visitor
 /// (another node of the fleet still gets it: it keeps the answer by it).
+/// With it goes an `Age` past what browsers are given: the time a copy spent
+/// here by a lifetime of its own would have them never keep it.
 pub fn for_visitor(headers: &mut HeaderMap) {
+    let age = headers.get(header::AGE).and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
+    if targeted(headers) && age.zip(max_age(headers)).is_some_and(|(age, given)| given > 0 && age >= given) {
+        headers.remove(header::AGE);
+    }
     headers.remove(TARGETED[0]);
 }
 

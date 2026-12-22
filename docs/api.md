@@ -398,8 +398,9 @@ curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" 
   with a key derived from the fleet's edge secret (only taken from the fleet's node addresses, within
   60 seconds), over TLS pinned to the fleet's relay identity (see "Between nodes"); that node sends it
   on to the address. WebSockets and gRPC go along. Between the two nodes the requests for one host share an
-  HTTP/2 connection, kept for five minutes after the last (a WebSocket has an HTTP/1.1 one of its own); with a
-  node that does not offer it yet, HTTP/1.1 connections as before. The address is spoken to in HTTP/1.1, and
+  HTTP/2 connection, kept for five minutes after the last (a WebSocket has an HTTP/1.1 one of its own, and so has
+  what a node hands on beyond 64 requests at a time); with a node that does not offer it yet, HTTP/1.1
+  connections as before. The address is spoken to in HTTP/1.1, and
   in HTTP/2 for gRPC.
 - Several `NODE` records at a name share its requests by their weights; a name has `NODE` records or
   `A` / `AAAA` / `CNAME` records, not both (`409`).
@@ -1478,7 +1479,7 @@ More of the cache:
   `private`, `stale-while-revalidate` and the rest stand in for `Cache-Control`, and `Expires` is ignored. An
   empty one says nothing. A lifetime in it has any path cached, as `s-maxage` does. Browsers get the origin's own
   `Cache-Control` as it is (the zone's `browser_cache_ttl` leaves such an answer alone; a cache rule's
-  `browser_ttl` still counts). `CDN-Cache-Control` goes on to the visitor, for a CDN in front of this one;
+  `browser_ttl` still counts), without the `Age` once it is past their `max-age`. `CDN-Cache-Control` goes on to the visitor, for a CDN in front of this one;
   `Cloudflare-CDN-Cache-Control` does not. `Set-Cookie` and `Vary` keep an answer out as ever, and a cache rule's
   times come before the origin's. A `304` that leaves the header out keeps what the copy had, unless its
   `Cache-Control` changed: then that is what counts.
@@ -2027,7 +2028,8 @@ curl -s -X PATCH $BASE/zones/$ZONE/settings/cache_vary_headers -H "Authorization
   handled by itself. A URL keeps at most 16 copies by these values, the oldest going first.
 - Purges by URL, prefix, tag or zone find every copy. A prefetch fetches the copy of requests without these
   headers. Workers' answers (their own cache) are not kept this way.
-- A node on a build before this setting ignores it: such answers are not kept there.
+- A node on a build before this setting ignores it: such answers are not kept there. Before going back to such a
+  build, switch it off and purge the zone: the old build would give the copy ordinary visitors left to every page.
 
 ### Rulesets
 

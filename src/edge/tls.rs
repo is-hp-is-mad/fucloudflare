@@ -218,14 +218,13 @@ pub fn relay_client_config(edge: &str) -> anyhow::Result<Arc<ClientConfig>> {
 }
 
 /// `config` (of [`relay_client_config`]) offering HTTP/2 too, for what may go
-/// over it; `only`: nothing else (gRPC needs it).
-pub fn relay_h2_client_config(config: &Arc<ClientConfig>, only: bool) -> Arc<ClientConfig> {
+/// over it. HTTP/1.1 is always offered beside it, to gRPC too, which cannot
+/// use it: a node that knows no HTTP/2 for relays would have to refuse the
+/// handshake, and pass for one without the relay identity.
+pub fn relay_h2_client_config(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
     let mut cfg = (**config).clone();
     // (the server shows the relay identity to who offers RELAY_ALPN, and picks from the others)
-    cfg.alpn_protocols = vec![RELAY_H2_ALPN.to_vec(), RELAY_ALPN.to_vec()];
-    if !only {
-        cfg.alpn_protocols.push(b"http/1.1".to_vec());
-    }
+    cfg.alpn_protocols = vec![RELAY_H2_ALPN.to_vec(), RELAY_ALPN.to_vec(), b"http/1.1".to_vec()];
     Arc::new(cfg)
 }
 

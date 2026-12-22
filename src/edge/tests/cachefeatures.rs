@@ -721,6 +721,13 @@ async fn an_origin_tells_the_edge_how_long_apart_from_browsers() {
         assert_eq!((r.header("cache-control"), r.header("cloudflare-cdn-cache-control"), r.header("cdn-cache-control")), (Some("no-store"), None, Some("max-age=5")));
     }
     assert_eq!(env.edge.cache.get("http|shop.test/a.css|ae=").unwrap().ttl, Duration::from_secs(600));
+    // a browser counts its own time from when it got the answer
+    shop.say("/d.css", 200, &[("cache-control", "max-age=30"), ("cdn-cache-control", "max-age=600")]);
+    ask(&env, "/d.css").await;
+    assert_eq!(ask(&env, "/d.css").await.header("age"), Some("0"));
+    age(&env, "http|shop.test/d.css|ae=", 31);
+    let r = ask(&env, "/d.css").await;
+    assert_eq!((seen(&r), r.header("age"), r.header("cache-control")), ((200, "HIT"), None, Some("max-age=30")));
     // the other way round: browsers may, caches may not
     shop.say("/b.css", 200, &[("cache-control", "public, max-age=600"), ("cdn-cache-control", "no-store")]);
     assert_eq!((seen(&ask(&env, "/b.css").await), why(&env, "/b.css")), ((200, "BYPASS"), "no_store"));
@@ -787,6 +794,13 @@ async fn cors(env: &Env, kind: &'static str) -> (String, Arc<AtomicUsize>) {
                 "s3" => {
                     if let Some(o) = &known {
                         b = b.header("vary", "Origin, Access-Control-Request-Headers, Access-Control-Request-Method").header("access-control-allow-origin", o);
+                    }
+                }
+                // by format for everybody, and by origin only where there is one
+                "images" => {
+                    b = b.header("vary", if origin.is_some() { "Accept, Origin" } else { "Accept" });
+                    if let Some(o) = &origin {
+                        b = b.header("access-control-allow-origin", o);
                     }
                 }
                 "everybody" => {
@@ -904,4 +918,27 @@ async fn a_file_for_everybody_has_one_copy_and_one_with_credentials_none() {
     env.store.save_item::<CacheRule>(&zone, None, json!({ "expression": "", "cache": true, "edge_ttl": 60 }), true).unwrap();
     from(&env, "a.example", "/export.csv").await;
     assert_eq!(from(&env, "a.example", "/export.csv").await.0, "HIT", "unless a rule says to");
+}
+
+#[tokio::test]
+async fn a_copy_by_another_header_is_no_word_on_other_sites() {
+    let env = setup().await;
+    let (zone, asked) = cors(&env, "images").await;
+    env.store.update_setting(&zone, "cache_vary_headers", json!(["accept", "origin"])).unwrap();
+    let ask = |site: &'static str| {
+        let extra = format!("Accept: image/avif\r\n{}", if site.is_empty() { String::new() } else { format!("Origin: https://{site}\r\n") });
+        let env = &env;
+        async move {
+            let r = send(env, "GET", "cdn.test", "/i.png", &extra, "").await;
+            (r.header("fcf-cache-status").unwrap().to_string(), r.header("access-control-allow-origin").unwrap_or("-").to_string())
+        }
+    };
+    let is = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert_eq!(ask("").await, is("MISS", "-"));
+    assert_eq!(ask("a.example").await, is("MISS", "https://a.example"));
+    assert_eq!(ask("b.example").await, is("MISS", "https://b.example"));
+    assert_eq!(ask("a.example").await, is("HIT", "https://a.example"));
+    ask("").await;
+    assert_eq!((ask("").await, ask("b.example").await), (is("HIT", "-"), is("HIT", "https://b.example")));
+    assert!(asked.load(Ordering::SeqCst) <= 4);
 }

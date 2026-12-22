@@ -219,3 +219,125 @@ async fn grpc_reaches_a_node_records_origin_through_another_node() {
     let trailers = body.frame().await.unwrap().unwrap().into_trailers().expect("the call ends with trailers");
     assert_eq!(trailers["grpc-status"], "0");
 }
+
+/// [`counting`] with `delay` each way: also how many are open now.
+async fn slowly(to: u16, delay: Duration) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (count, open) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (seen, live) = (count.clone(), open.clone());
+    async fn pipe(mut r: tokio::net::tcp::OwnedReadHalf, mut w: tokio::net::tcp::OwnedWriteHalf, delay: Duration) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(4096);
+        tokio::spawn(async move {
+            while let Some((at, b)) = rx.recv().await {
+                tokio::time::sleep_until(at).await;
+                if w.write_all(&b).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut buf = vec![0u8; 65536];
+        while let Ok(n) = r.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if tx.send((tokio::time::Instant::now() + delay, buf[..n].to_vec())).await.is_err() {
+                break;
+            }
+        }
+    }
+    tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            live.fetch_add(1, Ordering::SeqCst);
+            let live = live.clone();
+            tokio::spawn(async move {
+                let up = TcpStream::connect(("127.0.0.1", to)).await.unwrap();
+                let _ = (s.set_nodelay(true), up.set_nodelay(true));
+                let ((a, b), (c, d)) = (s.into_split(), up.into_split());
+                tokio::select! { _ = pipe(a, d, delay) => {}, _ = pipe(c, b, delay) => {} }
+                live.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (port, count, open)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn visitors_who_leave_cut_nobody_elses_transfer() {
+    let env = setup().await;
+    let (a_port, _, _) = slowly(env.tls_port, Duration::from_millis(40)).await;
+    let (_b, port, _) = two_nodes(&env, a_port).await;
+    on_a(&env, "app", service().await);
+    assert_eq!(at(port, "GET", "app.inside.example", "/protocol", "", "").await.status, 200);
+    let start = move |n: usize| async move {
+        let mut all = Vec::new();
+        for _ in 0..n {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(raw("GET", "app.inside.example", "/big", "", "").as_bytes()).await.unwrap();
+            all.push(s);
+        }
+        all
+    };
+    // somebody else's download, at an even pace
+    let other = tokio::spawn(async move {
+        let mut s = start(1).await.pop().unwrap();
+        let (mut buf, mut got) = (vec![0u8; 65536], 0);
+        while let Ok(n) = s.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            got += n;
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        got
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // more than go over HTTP/2 at a time (the rest over HTTP/1.1), gone while much is on its way to them
+    for _ in 0..3 {
+        let mut leaving = start(150).await;
+        let mut one = [0u8; 1];
+        leaving[0].read_exact(&mut one).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(leaving);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    assert!(other.await.unwrap() > 640 * 65536, "all of it");
+}
+
+#[tokio::test]
+async fn long_headers_pass_between_nodes_as_before() {
+    let env = setup().await;
+    let (_b, port, _) = two_nodes(&env, env.tls_port).await;
+    let app = axum::Router::new().fallback(|req: AxRequest| async move {
+        let n: usize = req.uri().path().trim_start_matches('/').parse().unwrap();
+        ([("content-security-policy", "a".repeat(n))], format!("{}", req.headers().get("x-long").map_or(0, |v| v.len())))
+    });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    on_a(&env, "app", l.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    for n in ["/17000", "/60000"] {
+        assert_eq!(at(port, "GET", "app.inside.example", n, "", "").await.status, 200, "{n}");
+    }
+    let r = at(port, "GET", "app.inside.example", "/1", &format!("X-Long: {}\r\n", "b".repeat(70_000)), "").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "70000"));
+}
+
+#[tokio::test]
+async fn grpc_to_a_node_of_the_build_before_fails_by_itself() {
+    let env = setup().await;
+    let mut old = (*tls::server_config(env.store.clone()).unwrap()).clone();
+    old.alpn_protocols.retain(|p| p != tls::RELAY_H2_ALPN);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve(listener, env.edge.clone(), Some(Arc::new(old)), false));
+    let (b, _, _) = two_nodes(&env, old_port).await;
+    let origin = NodeOrigin { address: "127.0.0.1".into(), port: 1, scheme: "http".into(), sni: String::new(), host_header: "app.inside.example".into() };
+    let mut target = b.node_relay_target("a", "app.inside.example", &origin).unwrap();
+    assert_eq!(target.tls, crate::edge::upstream::Tls::PinnedFirst);
+    target.h2 = true;
+    let call = Request::post("/x").header("content-type", "application/grpc").body(full(Bytes::new())).unwrap();
+    let e = b.upstream.send(&target, call).await.unwrap_err();
+    assert!(format!("{e:?}").contains("does not offer HTTP/2"), "{e:?}");
+    assert_eq!(b.upstream.unpinned_nodes(), 0, "the node showed the relay identity: it is not taken for one without");
+}
