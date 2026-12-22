@@ -58,7 +58,7 @@ pub static INTERNAL: &[Internal] = &[
     Internal { method: "GET", path: "/replication/whoami", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
     Internal { method: "GET", path: "/replication/reqlog", reason: "between nodes, with the fleet token (\"Between nodes\"): one node's page of a zone's request log" },
     Internal { method: "GET", path: "/replication/view", reason: "between nodes, with the fleet token (\"Between nodes\"): what one node keeps for itself, asked when somebody looks" },
-    Internal { method: "POST", path: "/replication/view", reason: "between nodes, with the fleet token (\"Between nodes\"): an Analytics Engine query for one node's own points" },
+    Internal { method: "POST", path: "/replication/view", reason: "between nodes, with the fleet token (\"Between nodes\"): an Analytics Engine query for one node's own points, or URLs for a node to fetch into its cache" },
     Internal { method: "POST", path: "/replication/mail", reason: "between nodes, with the fleet token (\"Between nodes\"): a message handed to a mail sending node to send out" },
     Internal { method: "POST", path: "/replication/storage", reason: "between nodes, with the fleet token or an accelerate credential (\"Between nodes\")" },
 ];
@@ -165,6 +165,8 @@ routes! {
     "Cache" {
         POST "/zones/{zone_id}/purge_cache" "Purge the zone's cache: everything, files or prefixes";
         GET "/zones/{zone_id}/purge_cache/{purge_id}" "What a purge took on each node, as the nodes tell it";
+        POST "/zones/{zone_id}/cache/prefetch" "Have every node fetch URLs of the zone into its cache now";
+        GET "/zones/{zone_id}/cache/analysis" "What the cache did for the zone's latest requests here (fleet=1: on every node), and why the rest was not cached";
         POST "/warp/purge_cache" "Purge the edge's own /cdn-cgi/fucf-warp cache";
         GET "/warp/purge_cache/{purge_id}" "What a purge of that cache took on each node";
     }

@@ -929,6 +929,10 @@ pub struct WorkerScript {
     /// like the Hyperdrive ones.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub send_email_bindings: BTreeMap<String, SendEmailBinding>,
+    /// The edge cache in front of the script (crate::edge::workercache).
+    /// Left out while never set, like the Hyperdrive bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_options: Option<WorkerCache>,
     pub created_on: String,
     pub modified_on: String,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
@@ -949,6 +953,18 @@ impl WorkerScript {
     pub fn secret_var_names(&self) -> Vec<&str> {
         self.vars.keys().map(String::as_str).filter(|n| self.is_secret_var(n)).collect()
     }
+}
+
+/// A Worker's `cache_options`, as Cloudflare's API writes them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerCache {
+    /// Keep what the script's answers mark as public, and answer from it.
+    #[serde(default)]
+    pub enabled: bool,
+    /// A new version of the script goes on with what the last one had kept.
+    #[serde(default)]
+    pub cross_version_cache: bool,
 }
 
 /// A Worker's `send_email` binding, as Cloudflare's `wrangler.toml` writes
@@ -1351,6 +1367,100 @@ pub struct CacheRule {
     /// Cookies whose values are part of the key; names keep their case.
     #[serde(default)]
     pub cache_key_cookies: Vec<String>,
+    /// Keep only what the origin gives a lifetime itself (`max-age`,
+    /// `s-maxage`, `Expires`): a page that says nothing is not kept, however
+    /// wide the expression. Not with `edge_ttl`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass_by_default: bool,
+    /// For how many seconds past its expiry a copy is still served while a
+    /// new one is fetched, in place of the origin's `stale-while-revalidate`
+    /// (0: never). At most crate::edge::cache::STALE_MAX.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_while_revalidate: Option<u32>,
+    /// The same while the origin is down or fails, in place of its
+    /// `stale-if-error` (or the 24 hours without one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_if_error: Option<u32>,
+    /// Seconds browsers may keep the answer, in place of the origin's
+    /// `Cache-Control` and the zone's `browser_cache_ttl` (0: they ask again
+    /// each time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_ttl: Option<u32>,
+    /// Lifetimes by the answer's status, before `edge_ttl`: the first that
+    /// covers it counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status_code_ttl: Vec<StatusTtl>,
+}
+
+/// How long answers of some statuses are kept, as Cloudflare writes it: one
+/// `status_code`, or a `status_code_range` (either end may be left out).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusTtl {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code_range: Option<StatusRange>,
+    /// Seconds; 0 and -1 do not keep them.
+    pub value: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusRange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<u16>,
+}
+
+/// At most this many entries in a rule's `status_code_ttl`.
+const MAX_STATUS_TTLS: usize = 16;
+/// The longest a server error is kept: long enough to spare an origin that
+/// is failing, short enough that a site that is back is seen to be.
+const MAX_ERROR_TTL: i64 = 60;
+/// Answers to one visitor, or that make no sense out of a cache: their
+/// status never gets a lifetime of its own.
+const NEVER_KEPT: [u16; 6] = [206, 304, 401, 403, 407, 429];
+
+impl StatusTtl {
+    /// First and last status it covers.
+    fn span(&self) -> (u16, u16) {
+        match (&self.status_code, &self.status_code_range) {
+            (Some(code), _) => (*code, *code),
+            (None, Some(r)) => (r.from.unwrap_or(100), r.to.unwrap_or(599)),
+            (None, None) => (0, 0),
+        }
+    }
+
+    pub fn covers(&self, status: u16) -> bool {
+        let (from, to) = self.span();
+        // (a range with a lifetime passes over what is never kept)
+        (from..=to).contains(&status) && !(self.value > 0 && NEVER_KEPT.contains(&status))
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let (from, to) = self.span();
+        if self.status_code.is_some() == self.status_code_range.is_some() {
+            return Err("each entry has a status_code or a status_code_range".into());
+        }
+        if self.status_code_range.as_ref().is_some_and(|r| r.from.is_none() && r.to.is_none()) {
+            return Err("a status_code_range has a from, a to, or both".into());
+        }
+        if from < 100 || to > 599 || from > to {
+            return Err("status codes are 100 to 599, a range's from not after its to".into());
+        }
+        if !(-1..=31_536_000).contains(&self.value) {
+            return Err("a value is -1 or 0 (not kept) to 31536000 seconds".into());
+        }
+        if self.value > 0 && (from < 200 || (from == to && NEVER_KEPT.contains(&from))) {
+            return Err(format!("answers with status {from} are never kept"));
+        }
+        if to >= 500 && self.value > MAX_ERROR_TTL {
+            return Err(format!("server errors (500 and up) are kept at most {MAX_ERROR_TTL} seconds"));
+        }
+        Ok(())
+    }
 }
 
 impl Item for CacheRule {
@@ -1362,6 +1472,23 @@ impl Item for CacheRule {
         }
         crate::edge::cachekey::check_headers(&mut self.cache_key_headers).map_err(StoreError::Invalid)?;
         crate::edge::cachekey::check_cookies(&self.cache_key_cookies).map_err(StoreError::Invalid)?;
+        if self.bypass_by_default && self.edge_ttl.is_some() {
+            return invalid("bypass_by_default keeps the origin's lifetimes, edge_ttl replaces them: only one of the two");
+        }
+        for (name, secs) in [("stale_while_revalidate", self.stale_while_revalidate), ("stale_if_error", self.stale_if_error)] {
+            if secs.is_some_and(|s| u64::from(s) > crate::edge::cache::STALE_MAX) {
+                return invalid(format!("{name} must be at most {} seconds (7 days)", crate::edge::cache::STALE_MAX));
+            }
+        }
+        if self.browser_ttl.is_some_and(|t| t > 31_536_000) {
+            return invalid("browser_ttl must be at most 31536000 seconds");
+        }
+        if self.status_code_ttl.len() > MAX_STATUS_TTLS {
+            return invalid(format!("status_code_ttl holds at most {MAX_STATUS_TTLS} entries"));
+        }
+        for (i, t) in self.status_code_ttl.iter().enumerate() {
+            t.validate().map_err(|e| StoreError::Invalid(format!("status_code_ttl[{i}]: {e}")))?;
+        }
         Ok(())
     }
 }

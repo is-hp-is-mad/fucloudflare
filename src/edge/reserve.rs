@@ -789,7 +789,7 @@ mod tests {
         let t = Tiers::new(|c| c.max_object = 3500);
         t.cache.put("https|a.test/hour.css|ae=".into(), entry("z", "a.test/hour.css", "", 1000, 3600));
         t.cache.put("https|a.test/big.css|ae=".into(), entry("z", "a.test/big.css", "", 4000, DAY_S));
-        let mut dead = Entry { stored: Instant::now().checked_sub(40 * HOUR).unwrap(), ..entry("z", "a.test/dead.css", "", 1000, 10 * 3600) };
+        let mut dead = Entry { stored: Instant::now().checked_sub(200 * HOUR).unwrap(), ..entry("z", "a.test/dead.css", "", 1000, 10 * 3600) };
         dead.headers.remove(header::ETAG);
         t.cache.put("https|a.test/dead.css|ae=".into(), dead);
         t.cache.put("https|a.test/ok.css|ae=".into(), entry("z", "a.test/ok.css", "", 1000, 10 * 3600));
@@ -806,7 +806,7 @@ mod tests {
         assert!(!r.eligible("z", 1000, now, ten_hours - 1, true, now), "under ten hours");
         assert!(!r.eligible("other", 1000, now, ten_hours, true, now), "a zone without the reserve");
         assert!(!r.eligible("z", 64 * 1024 + 1, now, ten_hours, true, now), "over the largest object");
-        let long_ago = now - ten_hours - 25 * 3600 * 1000;
+        let long_ago = now - ten_hours - 8 * 24 * 3600 * 1000;
         assert!(!r.eligible("z", 1000, long_ago, ten_hours, false, now), "past serving stale and nothing to revalidate with");
         assert!(r.eligible("z", 1000, long_ago, ten_hours, true, now), "it can still be revalidated");
         let _ = std::fs::remove_dir_all(dir);

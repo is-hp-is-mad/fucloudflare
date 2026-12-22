@@ -46,7 +46,7 @@ pub fn transport_class(e: &UpstreamError) -> &'static str {
         UpstreamError::Tls(_) => "tls",
         UpstreamError::Down(m) | UpstreamError::Other(m) if looks_like_dns(m) => "dns",
         UpstreamError::Down(_) => "connect",
-        UpstreamError::Other(_) => "other",
+        UpstreamError::Lost(_) | UpstreamError::Other(_) => "other",
     }
 }
 

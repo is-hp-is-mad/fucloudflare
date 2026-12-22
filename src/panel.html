@@ -1883,6 +1883,23 @@ const FW_ACTIONS = [
   ["log", "仅记录", "只在安全事件里记一笔，请求照常往下走"]];
 const COMMON = [{ k: "priority", label: "优先级（小的先执行）", type: "number" }, { k: "enabled", label: "启用", type: "check", def: true }];
 const DESC = { k: "description", label: "说明" };
+// <cache-rules>
+// A cache rule's lifetimes by status as lines, "404 60" or "500-599 5", and back (crate::items::StatusTtl).
+const statusLines = list => (Array.isArray(list) ? list : []).map(t => {
+  const r = t.status_code_range;
+  return `${r ? `${r.from ?? 100}-${r.to ?? 599}` : t.status_code} ${t.value}`;
+}).join("\n");
+function statusTtls(text) {
+  return String(text || "").split(/\n+/).map(l => l.trim()).filter(Boolean).map(line => {
+    const m = /^(\d{3})(?:\s*-\s*(\d{3}))?[\s:=]+(-1|\d+)$/.exec(line);
+    if (!m) throw new Error(`“${line}”看不懂：写成 404 60 或 500-599 5`);
+    return m[2] ? { status_code_range: { from: Number(m[1]), to: Number(m[2]) }, value: Number(m[3]) } : { status_code: Number(m[1]), value: Number(m[3]) };
+  });
+}
+// Does a rule that caches take in pages that may differ from one visitor to the next? One that looks at the file's
+// extension, or at a cookie, was thought about; anything wider is asked about once before it is saved.
+const cachesPages = x => !/uri\.path\.extension|http\.cookie|http\.request\.cookies/.test(x || "");
+// </cache-rules>
 const RULES = {
   firewall: { wide: true, path: "firewall/rules", title: "防火墙规则", empty: "<b>还没有防火墙规则</b>按路径、IP、国家或运营商拦截、质询或放行请求。", cols: ["description", "expression", "action", "priority", "enabled"],
     fields: [DESC, EXPR, { k: "action", label: "动作", type: "select", options: FW_ACTIONS },
@@ -1933,7 +1950,20 @@ const RULES = {
         exclude: { emails: v.exc_emails, email_domains: v.exc_email_domains, groups: lines(v.exc_groups) } };
     } },
   cache: { wide: true, path: "cache_rules", title: "缓存规则", empty: "<b>还没有缓存规则</b>默认只缓存静态文件；用规则缓存更多内容或强制不缓存。", cols: ["description", "expression", "cache", "edge_ttl", "priority", "enabled"],
-    fields: [DESC, EXPR, { k: "cache", label: "缓存匹配的响应（关闭 = 强制不缓存）", type: "check", def: true }, { k: "edge_ttl", label: "边缘 TTL（秒，留空遵循源站）", type: "number", opt: 1 }, { k: "ignore_query", label: "忽略查询串（不同查询串共用一份缓存）", type: "check" }, { k: "cache_key_headers", label: "按请求头区分缓存（头名，逗号分隔，最多 8 个）", type: "list", hint: "如 Accept-Language；每个取值各存一份" }, { k: "cache_key_cookies", label: "按 Cookie 区分缓存（Cookie 名，逗号分隔，最多 8 个，区分大小写）", type: "list" }, ...COMMON] },
+    fields: [DESC, EXPR, { k: "cache", label: "缓存匹配的响应（关闭 = 强制不缓存）", type: "check", def: true },
+      { k: "ttl_mode", label: "在边缘存多久", type: "select", options: [["", "遵循源站，源站没说的存 2 小时"], ["stated", "遵循源站，源站没说的不缓存"], ["fixed", "都存下面写的时间"]] },
+      { k: "edge_ttl", when: ["ttl_mode", ["fixed"]], label: "边缘 TTL（秒）", type: "number", opt: 1, min: 0 }, { k: "ignore_query", label: "忽略查询串（不同查询串共用一份缓存）", type: "check" }, { k: "cache_key_headers", label: "按请求头区分缓存（头名，逗号分隔，最多 8 个）", type: "list", hint: "如 Accept-Language；每个取值各存一份" }, { k: "cache_key_cookies", label: "按 Cookie 区分缓存（Cookie 名，逗号分隔，最多 8 个，区分大小写）", type: "list" }, ...COMMON,
+      { type: "head", label: "过期、状态码和浏览器", fold: 1, hint: "过期后先给旧的、按状态码设时间、浏览器里存多久" },
+      { k: "stale_while_revalidate", label: "过期后先给旧的，后台更新（秒）", type: "number", opt: 1, min: 0, max: 604800, hint: "过期不超过这么久时，访客马上拿到旧的一份，边缘同时去源站取新的。留空按源站的 stale-while-revalidate（最长一天），0 为不用，最长 604800（7 天）" },
+      { k: "stale_if_error", label: "源站出错时给旧的（秒）", type: "number", opt: 1, min: 0, max: 604800, hint: "源站连不上或答 5xx 时，过期不超过这么久的旧内容继续给访客。留空为一天，0 为不用，最长 604800（7 天）" },
+      { k: "browser_ttl", label: "浏览器里存多久（秒）", type: "number", opt: 1, min: 0, max: 31536000, hint: "改写给访客的 Cache-Control，优先于域名的浏览器缓存 TTL；0 为每次都来问一遍，留空不改" },
+      { k: "status_lines", label: "按状态码设时间（每行一条，先写的优先）", type: "textarea", hint: "状态码或范围，空格，秒数：404 60 表示 404 存一分钟，300-399 0 表示跳转不缓存。5xx 最长 60 秒；401、403、429 等永远不缓存，最多 16 条" }],
+    load: v => ({ ...v, ttl_mode: v.bypass_by_default ? "stated" : v.edge_ttl === null || v.edge_ttl === undefined ? "" : "fixed", status_lines: statusLines(v.status_code_ttl) }),
+    save: ({ ttl_mode, status_lines, ...v }) => {
+      if (ttl_mode === "fixed" && v.edge_ttl === null) throw new Error("请填写边缘 TTL 的秒数");
+      return { ...v, edge_ttl: ttl_mode === "fixed" ? v.edge_ttl : null, bypass_by_default: ttl_mode === "stated", status_code_ttl: statusTtls(status_lines) };
+    },
+    warn: v => (v.cache && cachesPages(v.expression) ? "这条规则会把匹配到的网页也存下来给所有人：登录后才看得到的页面不能让它匹配到，可以在表达式里加上 not http.cookie contains \"session\" 这样的条件（换成你网站登录用的 Cookie 名）。确认没有这种页面就再按一次保存" : "") },
   cert: { path: "custom_certificates", title: "边缘证书", empty: "<b>还没有上传证书</b>没有证书的主机名使用即时生成的自签名证书。", cols: ["hosts", "modified_on"],
     fields: [{ k: "hosts", label: "域名（留空 = 根域 + 通配）", type: "list" }, { k: "certificate", label: "证书链 PEM", type: "textarea" }, { k: "private_key", label: "私钥 PEM（不会回显）", type: "textarea" }] },
   spectrum: { path: "spectrum/apps", title: "TCP / UDP 转发", empty: "<b>还没有转发应用</b>把边缘上的任意 TCP / UDP 端口转发到源站。", cols: ["protocol", "dns_name", "origin_direct", "proxy_protocol"],
@@ -2062,6 +2092,38 @@ const LACT = { block: "拦截", challenge: "质询", rate_limit: "限速" };
 const LVIA = { direct: "直连源站", tunnel: "经隧道", tunnel_fallback: "隧道回退" };
 // why a node's requests are missing from the last answer (the server says only what kind of failure it was)
 const LMISS = { timeout: "超时", unreachable: "连不上", refused: "拒绝了", old_build: "版本旧", mismatch: "应答的不是它", no_address: "没有地址", offline: "离线", not_here: "这个节点拉不到", too_large: "回答太大" };
+// <cache-why>
+// Why an answer did not come out of the cache (src/edge/cache.rs, cache_reason in the request log): short, and what
+// to do about it where something can be done.
+const CACHE_WHY = {
+  miss: ["缓存里还没有", "第一次访问，或上一份过期、被淘汰了；下次就从缓存给。总是这样说明访问太散，或存的时间太短"],
+  not_static: ["不是静态文件", "默认只缓存图片、样式、脚本这类文件。内容对所有人都一样的页面，可以加一条缓存规则"],
+  page_as_file: ["路径像文件，内容是网页", "防缓存欺骗：确实要缓存就让源站回 Cache-Control: public，或加缓存规则"],
+  no_store: ["源站说不许存", "源站回了 Cache-Control: no-store；要缓存就改源站，或用缓存规则写死时间"],
+  private: ["源站说只给本人", "源站回了 Cache-Control: private；内容其实人人一样时改源站，或用缓存规则写死时间"],
+  no_cache: ["源站说不缓存", "源站回了 Cache-Control: no-cache；要缓存就改源站，或用缓存规则写死时间"],
+  no_lifetime: ["源站没说能存多久", "源站回上 Cache-Control: max-age=秒数，或在缓存规则里写死时间"],
+  not_public: ["Worker 没说能给所有人", "脚本的应答加上 Cache-Control: public, max-age=秒数 才会存"],
+  set_cookie: ["应答带 Set-Cookie", "带 Cookie 的应答可能是给某个人的，不缓存；公开文件别让源站种 Cookie"],
+  vary: ["Vary 里有不支持的头", "只支持按 Accept-Encoding 区分；其他的可以在缓存规则里按请求头区分"],
+  status: ["状态码不缓存", "默认只缓存 200、301、404 这几种；其他的在缓存规则里按状态码设时间"],
+  range: ["只要了文件的一段", "大文件可以在缓存页打开分片缓存"],
+  too_large: ["太大", "单个对象最大 32 MiB"],
+  encoding: ["压缩格式对不上", "源站用了访客没说支持的压缩格式"],
+  stream: ["实时推送", "事件流边收边发，从不缓存"],
+  expired: ["到手时已经过期", "源站给的时间是 0，或者在它前面的缓存里已经放过期了"],
+  long_key: ["区分用的值太长", "缓存规则按请求头或 Cookie 区分，这个访客带的值太长"],
+  for_node: ["替另一个节点取的", "由向访客应答的那个节点缓存"],
+  purged: ["取回途中刚清过缓存", "这一份作废，下一次再存"],
+  method: ["不是 GET / HEAD", "提交类的请求从不缓存"],
+  authorization: ["带着登录凭据", "带 Authorization 头的请求从不缓存"],
+  access: ["要先登录 Access", "Access 后面的内容从不缓存"],
+  worker: ["Worker 的应答", "在脚本的编辑页打开“缓存它的公开应答”"],
+  rule_bypass: ["缓存规则不让存", "有一条缓存规则写着强制不缓存"],
+  dev_mode: ["开发模式开着", "在缓存页关掉开发模式"],
+};
+const cacheWhy = code => (CACHE_WHY[code] || [code])[0];
+// </cache-why>
 // <fleet-views>
 // What every node keeps for itself (src/fleetview.rs: its DNS counts, its origin checks, its mail, what it was
 // started with) is asked of the nodes when a page shows it, and at no other time. A quiet refresh of the page
@@ -2120,7 +2182,7 @@ function liveDraw() {
     // network goes under the address, so the table fits a desktop card instead of scrolling sideways
     { label: "时间", fmt: e => `<span title="${esc(when(e.time))}">${esc(logClock(e.time))}</span>` }, { label: "节点", fmt: e => `<span class="mono">${esc(e.node || "—")}</span>` }, { label: "状态", fmt: e => statusTag(e.status) },
     { label: "请求", cls: "req", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.path)}</span>` },
-    { label: "缓存", fmt: e => esc(e.cache || "—") }, { label: "客户端", fmt: e => `<span class="mono">${esc(e.client_ip)}</span>${e.country || e.asn ? `<span class="sub">${[e.country ? esc(e.country) : "", e.asn ? "AS" + esc(e.asn) : ""].filter(Boolean).join(" · ")}</span>` : ""}` },
+    { label: "缓存", fmt: e => esc(e.cache || "—") + (e.cache_reason ? `<span class="sub">${esc(cacheWhy(e.cache_reason))}</span>` : "") }, { label: "客户端", fmt: e => `<span class="mono">${esc(e.client_ip)}</span>${e.country || e.asn ? `<span class="sub">${[e.country ? esc(e.country) : "", e.asn ? "AS" + esc(e.asn) : ""].filter(Boolean).join(" · ")}</span>` : ""}` },
     { label: "协议", fmt: e => esc(e.protocol) }, { label: "耗时", fmt: e => esc(e.duration_ms) + " ms", cls: "num" },
     { label: "回源", fmt: e => (e.origin_via ? `<span class="tag${e.origin_via === "tunnel_fallback" ? " warn" : ""}">${esc(LVIA[e.origin_via] || e.origin_via)}</span>` : '<span class="hint">—</span>') },
     { label: "安全动作", fmt: e => (e.action ? `<span class="tag bad">${esc(LACT[e.action] || e.action)}</span>` : '<span class="hint">—</span>') },
@@ -2645,7 +2707,9 @@ const ZONE = {
     return { sub: "边缘缓存的开关与清除。缓存哪些内容由“规则”里的缓存规则决定。", body:
       card("缓存", "", setRow("开发模式", "临时绕过边缘缓存，所有请求直接回源。", sw("development_mode", z.settings.development_mode, "开发模式")) +
         setRow("清除全部缓存", "清除这个域名在所有节点上的缓存对象；其余节点随配置同步清除。", btn("purge", "清除全部缓存")) +
-        setRow("按 URL 清除", "每行一个完整 URL。不带查询串的 URL 连同它带查询串的副本（如 ?v=3）一起清除，跟踪参数（utm_ 等）不用写。", `<textarea id="purgeUrls" placeholder="https://${esc(z.name)}/app.js" spellcheck="false" aria-label="要清除的 URL"></textarea>${btn("purgeFiles", "清除这些 URL")}`, "stack")) +
+        setRow("按 URL 清除", "每行一个完整 URL。不带查询串的 URL 连同它带查询串的副本（如 ?v=3）一起清除，跟踪参数（utm_ 等）不用写。", `<textarea id="purgeUrls" placeholder="https://${esc(z.name)}/app.js" spellcheck="false" aria-label="要清除的 URL"></textarea>${btn("purgeFiles", "清除这些 URL")}`, "stack") +
+        setRow("预热", "发布新版或清除之后，让各节点先把这些地址取回来存好，第一个访客就不用等。每行一个完整 URL，一次最多 30 个；只有照规则能缓存的才会存下，要登录才能看的不会存。每个节点都会去源站取一次。", `<textarea id="prefetchUrls" placeholder="https://${esc(z.name)}/app.js" spellcheck="false" aria-label="要预热的 URL"></textarea>${btn("prefetchFiles", "预热这些 URL")}<div id="prefetchOut"></div>`, "stack")) +
+      cacheAnalysisCard(z) +
       card("缓存键", "", setRow("缓存欺骗防护", "只因路径像静态文件（扩展名）才缓存的应答，源站给的是网页或接口数据（HTML、JSON）时不缓存，防止别人用 /account/x.css 这种地址骗边缘把私人页面缓存给所有人。源站明确允许缓存（public、s-maxage）或缓存规则指定的不受影响。",
           sel("cache_deception_armor", z.settings.cache_deception_armor === "off" ? "off" : "on", [["on", "开启"], ["off", "关闭"]], "缓存欺骗防护")) +
         setRow("忽略跟踪参数", "缓存键里去掉 utm_*、fbclid、gclid 这类跟踪参数，同一个页面不管从哪个推广链接来都只存一份，命中率更高。源站照样收到这些参数；页面内容会随这些参数变的不要开。",
@@ -2811,6 +2875,52 @@ function mailActivityCard(z) {
 }
 // GET /zones/{id}/origins/health?fleet=1: { origins: [{ name, address, healthy, down_on: [node],
 //   checks: [{ node, healthy, failures, checked_at, detail }] }], nodes: [{ name, ok, error }] }: every node's own checks, asked now
+// GET /zones/{id}/cache/analysis?fleet=1: { since, requests, hits, hit_ratio, by_reason: { code: n },
+//   paths: [{ host, path, reason, count, bytes, avg_ms, status, method }], more, nodes }: read out of the requests every
+// node still remembers, asked of them now
+function cacheAnalysisCard(z) {
+  return later("cacheAnalysis-" + z.id, async () => cacheAnalysisHtml(z, await fleetGet(`/zones/${z.id}/cache/analysis?fleet=1`).catch(e => ({ error: e.message }))));
+}
+// <cache-analysis>
+function cacheAnalysisHtml(z, r) {
+  if (!isObj(r) || typeof r.error === "string") return card("缓存分析", "", `<div class="empty"><b>读不到缓存分析</b>${esc(isObj(r) ? r.error : "")}</div>`);
+  const asked = Number(r.requests) || 0, hits = Number(r.hits) || 0;
+  const pct = n => (asked ? (n / asked * 100).toFixed(1) + "%" : "—");
+  const why = Object.entries(isObj(r.by_reason) ? r.by_reason : {}).map(([code, n]) => ({ code, n: Number(n) || 0 })).sort((a, b) => b.n - a.n);
+  const paths = (Array.isArray(r.paths) ? r.paths : []).filter(isObj);
+  return card("缓存分析", "", `<p class="hint">从各节点内存里最近的请求算出来（每个节点最多记 5000 条，所有域名合计），打开这个页面时才向各节点拉取。被拦下的请求和边缘自己答的不算。</p>` + fleetMiss(r.nodes) +
+    (asked ? `<div class="note">${r.since ? `从 ${when(r.since)} 起，` : ""}共 ${num(asked)} 个请求，${num(hits)} 个由缓存直接给出（${pct(hits)}）。</div>` : "") +
+    table([
+      { label: "没从缓存给的原因", fmt: w => `<b>${esc(cacheWhy(w.code))}</b>` }, { label: "请求数", fmt: w => num(w.n), cls: "num" }, { label: "占比", fmt: w => pct(w.n), cls: "num" },
+      { label: "可以怎么做", fmt: w => (CACHE_WHY[w.code] ? esc(CACHE_WHY[w.code][1]) : '<span class="hint">—</span>') },
+    ], why, null, asked ? "<b>全都从缓存给了</b>最近的请求没有一个要回源。" : "<b>最近没有请求</b>有访问之后再来看。") +
+    (paths.length ? table([
+      { label: "回源最多的地址", cls: "req", fmt: p => `<span class="mono">${esc((p.method && p.method !== "GET" ? p.method + " " : "") + p.host + p.path)}</span>` }, { label: "原因", fmt: p => esc(cacheWhy(p.reason)) },
+      { label: "次数", fmt: p => num(p.count), cls: "num" }, { label: "平均耗时", fmt: p => num(p.avg_ms) + " ms", cls: "num" }, { label: "流量", fmt: p => bytes(p.bytes), cls: "num" },
+    ], paths, null, "", "cacheAnalysis") + (r.more ? '<p class="hint">只列前 50 个地址。</p>' : "") : ""));
+}
+// What a prefetch did (POST /zones/{id}/cache/prefetch): { files: [{ url, nodes: [{ node, result, reason, status, bytes, ms }] }],
+// nodes: [{ name, ok, error }] }; a URL that did the same on every node says it once.
+const PF = { stored: ["ok", "已存好"], fresh: ["ok", "本来就有"], not_cached: ["warn", "没能缓存"], failed: ["bad", "没取到"] };
+const PF_WHY = { timeout: "超时", purge_pending: "刚才的清除还没传到这个节点，过一会儿再试", cut_off: "传到一半断了", not_this_zone: "这个节点上的配置还没更新", bad_url: "地址不对", error: "出错" };
+function prefetchHtml(r) {
+  const say = n => {
+    const p = PF[n.result] || ["", n.result];
+    const why = n.reason ? PF_WHY[n.reason] || cacheWhy(n.reason) : "";
+    return `<span class="tag ${p[0]}">${esc(p[1])}</span>${why || (n.status && n.status !== 200) ? ` <span>${esc([why, n.status && n.status !== 200 ? "HTTP " + n.status : ""].filter(Boolean).join("，"))}</span>` : ""}`;
+  };
+  const rows = (isObj(r) && Array.isArray(r.files) ? r.files : []).map(f => {
+    const by = new Map();
+    for (const n of Array.isArray(f.nodes) ? f.nodes : []) { const k = say(n); by.set(k, [...(by.get(k) || []), n.node]); }
+    return { url: f.url, by: [...by], bytes: Math.max(0, ...(f.nodes || []).map(n => Number(n.bytes) || 0)) };
+  });
+  const missed = isObj(r) && Array.isArray(r.nodes) ? r.nodes.map(n => (n && n.error === "busy" ? { ...n, error: "正忙，或这个月的流量用完了" } : n)) : [];
+  return fleetMiss(missed) + table([
+    { label: "地址", cls: "req", fmt: f => `<span class="mono">${esc(f.url)}</span>` }, { label: "大小", fmt: f => (f.bytes ? bytes(f.bytes) : "—"), cls: "num" },
+    { label: "结果", fmt: f => f.by.map(([k, names]) => `<div>${k} <span class="hint">${f.by.length === 1 ? `${names.length} 个节点` : names.map(esc).join("、")}</span></div>`).join("") || '<span class="hint">没有节点回答</span>' },
+  ], rows, null, "");
+}
+// </cache-analysis>
 async function originHealthCard(z) {
   return later("originHealth-" + z.id, async () => originHealthHtml(z, await fleetGet(`/zones/${z.id}/origins/health?fleet=1`).catch(e => ({ error: e.message }))));
 }
@@ -4186,6 +4296,12 @@ const A = {
     if (!files.length) throw new Error("请填写要清除的 URL");
     const path = `/zones/${S.zone}/purge_cache`, r = await api("POST", path, { files }); box.value = ""; purgeToast(path, r);
   },
+  prefetchFiles: async () => {
+    const box = document.getElementById("prefetchUrls"), out = document.getElementById("prefetchOut"), files = box.value.split(/\s+/).filter(Boolean);
+    if (!files.length) throw new Error("请填写要预热的 URL");
+    out.innerHTML = '<p class="hint">各节点正在取，最多要半分钟…</p>';
+    try { out.innerHTML = prefetchHtml(await api("POST", `/zones/${S.zone}/cache/prefetch`, { files })); } catch (e) { out.innerHTML = ""; throw e; }
+  },
   // an origin inside the fleet: a NODE record, the node from a list, an
   // address on that node (its loopback unless another is given)
   recNodeEdit: async d => {
@@ -4834,11 +4950,13 @@ const A = {
       { k: "analytics_engine_bindings", label: "Analytics Engine 绑定 { BINDING: dataset } (JSON)", type: "json", hint: "数据集名用小写字母、数字和 _；脚本里用 env.BINDING.writeDataPoint({ blobs, doubles, indexes })" },
       { k: "send_email_bindings", label: "发信绑定 { BINDING: { destination_address, allowed_destination_addresses, allowed_sender_addresses } } (JSON)", type: "json", hint: "脚本里 import { EmailMessage } from \"cloudflare:email\"，再 await env.BINDING.send(new EmailMessage(from, to, raw))；发件地址要在本账户带 DKIM 的域名下，普通用户的 Worker 只能发给已验证的目标地址。都留空 {} 表示不限" },
       { k: "crons", label: "Cron 表达式（逗号分隔）", type: "list", spaced: 1, hint: "例如 */5 * * * *, 17 4 * * *" },
-    ], { name: d.name, code, vars: st.vars || {}, secret_vars: st.secret_vars || [], kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, analytics_engine_bindings: st.analytics_engine_bindings || {}, send_email_bindings: st.send_email_bindings || {}, crons: st.crons || [] }, async v => {
+      { k: "cache_on", label: "缓存它的公开应答", type: "check", hint: "脚本回了 Cache-Control: public, max-age=秒数 的应答，边缘存下来直接给后面的访客，这时脚本不运行（日志、计数也不会有）。带 Set-Cookie 的、带登录凭据的请求和 Access 后面的都不缓存" },
+      { k: "cache_versions", label: "改了脚本后继续用旧的缓存", type: "check", hint: "默认每次改代码、变量或绑定都从头存；打开后各版本共用一份，要更新就清除缓存" },
+    ], { name: d.name, cache_on: !!(st.cache_options && st.cache_options.enabled), cache_versions: !!(st.cache_options && st.cache_options.cross_version_cache), code, vars: st.vars || {}, secret_vars: st.secret_vars || [], kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, analytics_engine_bindings: st.analytics_engine_bindings || {}, send_email_bindings: st.send_email_bindings || {}, crons: st.crons || [] }, async v => {
       const name = String(v.name || "").trim();
       if (!name) throw new Error("脚本名称不能为空");
       await api("PUT", "/workers/scripts/" + encodeURIComponent(name), v.code, true);
-      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, secret_vars: (v.secret_vars || []).filter(n => Object.prototype.hasOwnProperty.call(v.vars || {}, n)), kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, hyperdrive_bindings: v.hyperdrive_bindings, analytics_engine_bindings: v.analytics_engine_bindings, send_email_bindings: v.send_email_bindings, crons: v.crons });
+      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, secret_vars: (v.secret_vars || []).filter(n => Object.prototype.hasOwnProperty.call(v.vars || {}, n)), kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, hyperdrive_bindings: v.hyperdrive_bindings, analytics_engine_bindings: v.analytics_engine_bindings, send_email_bindings: v.send_email_bindings, crons: v.crons, cache_options: { enabled: v.cache_on, cross_version_cache: v.cache_versions } });
     }, true);
   },
   workerDel: d => del("/workers/scripts/" + d.name, "脚本 " + d.name),
@@ -5946,6 +6064,108 @@ window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); }
 // a text between tags with its spaces folded, "{}" where a template puts a value.
 // <i18n-dict>
 const I18N_EN = {
+  "“{}”看不懂：写成 404 60 或 500-599 5": "Cannot read \"{}\": write 404 60 or 500-599 5",
+  "在边缘存多久": "How long the edge keeps it",
+  "遵循源站，源站没说的存 2 小时": "As the origin says; 2 hours when it says nothing",
+  "遵循源站，源站没说的不缓存": "As the origin says; not cached when it says nothing",
+  "都存下面写的时间": "All of it, for the time below",
+  "边缘 TTL（秒）": "Edge TTL (seconds)",
+  "过期、状态码和浏览器": "Expiry, status codes and browsers",
+  "过期后先给旧的、按状态码设时间、浏览器里存多久": "Give an old copy after it expires, times by status code, how long browsers keep it",
+  "过期后先给旧的，后台更新（秒）": "After it expires, give the old copy and fetch a new one in the background (seconds)",
+  "过期不超过这么久时，访客马上拿到旧的一份，边缘同时去源站取新的。留空按源站的 stale-while-revalidate（最长一天），0 为不用，最长 604800（7 天）": "Up to this long past its expiry, a visitor gets the old copy at once while the edge fetches a new one. Empty: the origin's stale-while-revalidate (a day at most); 0: never; at most 604800 (7 days)",
+  "源站出错时给旧的（秒）": "Give the old copy while the origin fails (seconds)",
+  "源站连不上或答 5xx 时，过期不超过这么久的旧内容继续给访客。留空为一天，0 为不用，最长 604800（7 天）": "When the origin cannot be reached or answers 5xx, visitors still get a copy up to this long past its expiry. Empty: a day; 0: never; at most 604800 (7 days)",
+  "浏览器里存多久（秒）": "How long browsers keep it (seconds)",
+  "改写给访客的 Cache-Control，优先于域名的浏览器缓存 TTL；0 为每次都来问一遍，留空不改": "Rewrites the Cache-Control visitors get, before the zone's browser cache TTL; 0: browsers ask every time; empty: unchanged",
+  "按状态码设时间（每行一条，先写的优先）": "Times by status code (one per line, the first that fits counts)",
+  "状态码或范围，空格，秒数：404 60 表示 404 存一分钟，300-399 0 表示跳转不缓存。5xx 最长 60 秒；401、403、429 等永远不缓存，最多 16 条": "A status code or a range, a space, seconds: 404 60 keeps a 404 for a minute, 300-399 0 does not cache redirects. 5xx at most 60 seconds; 401, 403, 429 and the like are never cached; at most 16 lines",
+  "请填写边缘 TTL 的秒数": "Enter the edge TTL in seconds",
+  "这条规则会把匹配到的网页也存下来给所有人：登录后才看得到的页面不能让它匹配到，可以在表达式里加上 not http.cookie contains \"session\" 这样的条件（换成你网站登录用的 Cookie 名）。确认没有这种页面就再按一次保存": "This rule also keeps the web pages it matches, for everybody: it must not match a page only a signed-in visitor may see. You can add a condition like not http.cookie contains \"session\" to the expression (with the name of the cookie your site signs in with). If there is no such page, press Save again",
+  "缓存里还没有": "Not in the cache yet",
+  "第一次访问，或上一份过期、被淘汰了；下次就从缓存给。总是这样说明访问太散，或存的时间太短": "The first visit, or the last copy expired or was pushed out; the next one comes from the cache. If this stays high, the visits are spread too thin or the time is too short",
+  "不是静态文件": "Not a static file",
+  "默认只缓存图片、样式、脚本这类文件。内容对所有人都一样的页面，可以加一条缓存规则": "Only images, styles, scripts and the like are cached by default. For a page that is the same for everybody, add a cache rule",
+  "路径像文件，内容是网页": "A file's path with a web page in it",
+  "防缓存欺骗：确实要缓存就让源站回 Cache-Control: public，或加缓存规则": "Protection against cache deception: to cache it all the same, have the origin send Cache-Control: public, or add a cache rule",
+  "源站说不许存": "The origin forbids storing it",
+  "源站回了 Cache-Control: no-store；要缓存就改源站，或用缓存规则写死时间": "The origin sent Cache-Control: no-store; to cache it, change the origin, or set a fixed time in a cache rule",
+  "源站说只给本人": "The origin says it is for one person",
+  "源站回了 Cache-Control: private；内容其实人人一样时改源站，或用缓存规则写死时间": "The origin sent Cache-Control: private; if it is the same for everybody, change the origin, or set a fixed time in a cache rule",
+  "源站说不缓存": "The origin says not to cache it",
+  "源站回了 Cache-Control: no-cache；要缓存就改源站，或用缓存规则写死时间": "The origin sent Cache-Control: no-cache; to cache it, change the origin, or set a fixed time in a cache rule",
+  "源站没说能存多久": "The origin gave no time to keep it",
+  "源站回上 Cache-Control: max-age=秒数，或在缓存规则里写死时间": "Have the origin send Cache-Control: max-age=seconds, or set a fixed time in a cache rule",
+  "Worker 没说能给所有人": "The Worker did not say it is for everybody",
+  "脚本的应答加上 Cache-Control: public, max-age=秒数 才会存": "Kept only when the script's answer has Cache-Control: public, max-age=seconds",
+  "应答带 Set-Cookie": "The answer has a Set-Cookie",
+  "带 Cookie 的应答可能是给某个人的，不缓存；公开文件别让源站种 Cookie": "An answer with a cookie may be for one person, so it is not cached; keep the origin from setting cookies on public files",
+  "Vary 里有不支持的头": "A header in Vary that is not supported",
+  "只支持按 Accept-Encoding 区分；其他的可以在缓存规则里按请求头区分": "Only Accept-Encoding is told apart; for others, use the request headers in a cache rule",
+  "状态码不缓存": "Status code not cached",
+  "默认只缓存 200、301、404 这几种；其他的在缓存规则里按状态码设时间": "Only 200, 301, 404 and a few others are cached by default; set times for others by status code in a cache rule",
+  "只要了文件的一段": "Only a part of the file was asked for",
+  "大文件可以在缓存页打开分片缓存": "For large files, turn on chunked caching on the Caching page",
+  "太大": "Too large",
+  "单个对象最大 32 MiB": "An object is at most 32 MiB",
+  "压缩格式对不上": "The compression does not match",
+  "源站用了访客没说支持的压缩格式": "The origin used a compression the visitor did not say it takes",
+  "实时推送": "Live stream",
+  "事件流边收边发，从不缓存": "Event streams are passed on as they come and never cached",
+  "到手时已经过期": "Expired when it arrived",
+  "源站给的时间是 0，或者在它前面的缓存里已经放过期了": "The origin gave it a time of 0, or it had used its time up in a cache before this one",
+  "区分用的值太长": "The values to tell copies apart are too long",
+  "缓存规则按请求头或 Cookie 区分，这个访客带的值太长": "The cache rule tells copies apart by request headers or cookies, and this visitor's are too long",
+  "替另一个节点取的": "Fetched for another node",
+  "由向访客应答的那个节点缓存": "The node that answers the visitor caches it",
+  "取回途中刚清过缓存": "The cache was purged while it was fetched",
+  "这一份作废，下一次再存": "This copy is dropped; the next one is kept",
+  "不是 GET / HEAD": "Not GET / HEAD",
+  "提交类的请求从不缓存": "Requests that submit something are never cached",
+  "带着登录凭据": "Comes with credentials",
+  "带 Authorization 头的请求从不缓存": "Requests with an Authorization header are never cached",
+  "要先登录 Access": "Needs an Access sign-in",
+  "Access 后面的内容从不缓存": "What is behind Access is never cached",
+  "Worker 的应答": "A Worker's answer",
+  "在脚本的编辑页打开“缓存它的公开应答”": "Turn on \"Cache its public answers\" on the script's edit page",
+  "缓存规则不让存": "A cache rule forbids it",
+  "有一条缓存规则写着强制不缓存": "A cache rule says never to cache",
+  "开发模式开着": "Development mode is on",
+  "在缓存页关掉开发模式": "Turn development mode off on the Caching page",
+  "预热": "Prefetch",
+  "发布新版或清除之后，让各节点先把这些地址取回来存好，第一个访客就不用等。每行一个完整 URL，一次最多 30 个；只有照规则能缓存的才会存下，要登录才能看的不会存。每个节点都会去源站取一次。": "After a release or a purge, have every node fetch these addresses first, so the first visitor does not wait. One whole URL per line, at most 30 at a time; only what the rules let into the cache is kept, and nothing that needs a sign-in. Every node asks the origin once.",
+  "预热这些 URL": "Prefetch these URLs",
+  "要预热的 URL": "URLs to prefetch",
+  "缓存分析": "Cache analysis",
+  "读不到缓存分析": "Could not read the cache analysis",
+  "从各节点内存里最近的请求算出来（每个节点最多记 5000 条，所有域名合计），打开这个页面时才向各节点拉取。被拦下的请求和边缘自己答的不算。": "Worked out from the latest requests in each node's memory (at most 5000 per node, all zones together), which are fetched from the nodes only when this page is opened. Blocked requests and what the edge answers by itself are left out.",
+  "从 {} 起，": "Since {}: ",
+  "{}共 {} 个请求，{} 个由缓存直接给出（{}）。": "{}{} requests, {} of them answered from the cache ({}).",
+  "没从缓存给的原因": "Why it did not come from the cache",
+  "可以怎么做": "What you can do",
+  "全都从缓存给了": "Everything came from the cache",
+  "最近的请求没有一个要回源。": "None of the latest requests had to go to the origin.",
+  "最近没有请求": "No requests lately",
+  "有访问之后再来看。": "Come back once there have been visits.",
+  "回源最多的地址": "Addresses that go to the origin most",
+  "平均耗时": "Average time",
+  "只列前 50 个地址。": "Only the first 50 addresses are listed.",
+  "已存好": "Stored",
+  "本来就有": "Already there",
+  "没能缓存": "Could not be cached",
+  "没取到": "Not fetched",
+  "刚才的清除还没传到这个节点，过一会儿再试": "The purge just made has not reached this node yet; try again in a moment",
+  "传到一半断了": "Cut off half way",
+  "这个节点上的配置还没更新": "This node's configuration is not up to date yet",
+  "地址不对": "Wrong address",
+  "正忙，或这个月的流量用完了": "Busy, or this month's traffic is used up",
+  "{} 个节点": "{} nodes",
+  "请填写要预热的 URL": "Enter the URLs to prefetch",
+  "各节点正在取，最多要半分钟…": "The nodes are fetching them, for half a minute at most…",
+  "缓存它的公开应答": "Cache its public answers",
+  "脚本回了 Cache-Control: public, max-age=秒数 的应答，边缘存下来直接给后面的访客，这时脚本不运行（日志、计数也不会有）。带 Set-Cookie 的、带登录凭据的请求和 Access 后面的都不缓存": "The edge keeps the script's answers that have Cache-Control: public, max-age=seconds and gives them to later visitors; the script does not run then (nor write logs or counters). Answers with Set-Cookie, requests with credentials and anything behind Access are not cached",
+  "改了脚本后继续用旧的缓存": "Go on with the old cache after the script changes",
+  "默认每次改代码、变量或绑定都从头存；打开后各版本共用一份，要更新就清除缓存": "By default every change of the code, variables or bindings starts afresh; when on, all versions share one cache, and you purge it to update",
   "发测试信": "Send a test message",
   "按机群自己发信的方式（管理员域名的 DKIM 签名，有发件节点时交给发件节点）发一封短信到你填的地址，看能不能收到、进不进垃圾箱。": "Sends a short message to the address you give, the way the fleet sends its own mail (signed by an administrators' zone, handed to a sending node when there is one), to see whether it arrives and whether it lands in spam.",
   "收件邮箱": "Recipient address",
@@ -6378,7 +6598,6 @@ const I18N_EN = {
   "还没有缓存规则": "No cache rules yet",
   "默认只缓存静态文件；用规则缓存更多内容或强制不缓存。": "Only static files are cached by default; rules cache more or force no caching.",
   "缓存匹配的响应（关闭 = 强制不缓存）": "Cache matching responses (off = never cache)",
-  "边缘 TTL（秒，留空遵循源站）": "Edge TTL (seconds; empty follows the origin)",
   "忽略查询串（不同查询串共用一份缓存）": "Ignore query string (all query strings share one cached copy)",
   "按请求头区分缓存（头名，逗号分隔，最多 8 个）": "Vary the cache on request headers (names, comma-separated, at most 8)",
   "如 Accept-Language；每个取值各存一份": "E.g. Accept-Language; each value is kept apart",

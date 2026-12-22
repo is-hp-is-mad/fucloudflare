@@ -4224,7 +4224,8 @@ async fn email_obfuscation_rewrites_pages_as_they_leave_and_the_cache_keeps_the_
     let r = get(&env, "example.com", "/contact.html").await;
     assert!(r.body.contains("<p>Mail info@example.com</p>") && !r.body.contains("email-decode"), "off by default: {}", r.body);
     env.store.update_setting(&env.zone, "email_obfuscation", json!("on")).unwrap();
-    for (path, label) in [("/contact.html", "HIT"), ("/gz/contact.html", "MISS")] {
+    // (a client that did not say it takes gzip is sent it all the same: that answer is not kept)
+    for (path, label) in [("/contact.html", "HIT"), ("/gz/contact.html", "BYPASS")] {
         let r = get(&env, "example.com", path).await;
         assert_eq!((r.status, r.header("fcf-cache-status")), (200, Some(label)), "{path}: {}", r.head);
         assert!(!r.body.contains("Mail info@example.com") && !r.body.contains("mailto:sales@example.com"), "{path}: {}", r.body);
@@ -4551,6 +4552,8 @@ mod fuzz;
 mod websocket;
 /// The cache against cache poisoning and deception, and its hit ratio.
 mod cdn;
+/// Purges that meet a fetch, cache rules, Worker caching, prefetching.
+mod cachefeatures;
 
 /// A TLS client that names no server gets the certificate of the address it
 /// connected to (an IPv4 and an IPv6 one on the same node), also through a

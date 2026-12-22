@@ -5,6 +5,7 @@ pub mod access;
 pub mod accesslog;
 pub mod aibots;
 pub mod cache;
+pub mod cacheanalysis;
 pub mod cachekey;
 pub mod chunked;
 pub mod certdir;
@@ -34,6 +35,7 @@ pub mod mtls;
 pub mod openapi;
 pub mod pageshield;
 pub mod passthrough;
+pub mod prefetch;
 pub mod probe;
 pub mod poly;
 pub mod proxy;
@@ -58,6 +60,7 @@ pub mod warp;
 pub mod websocket;
 pub mod webanalytics;
 pub mod widget;
+pub mod workercache;
 
 use crate::expr::ReqInfo;
 use crate::store::{Snapshot, Store, ZoneSnap};
@@ -100,9 +103,12 @@ fn slow_body() -> EdgeError {
 /// Largest body a worker may read or produce.
 pub const WORKER_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const LOOP_TOKEN: &str = "fucf";
-/// How long an origin address that failed is tried last.
+/// How long a purge may take to reach every node: for that long after one of
+/// the zone, misses go to the origin and not to the zone's upper tier.
+const PURGE_REACHES_ALL: Duration = Duration::from_secs(60);
 /// Copies answered stale that are fetched anew at the same time.
 const REFRESHING_AT_ONCE: usize = 16;
+/// How long an origin address that failed is tried last.
 const ORIGIN_COOLDOWN: Duration = Duration::from_secs(10);
 
 const HOP_BY_HOP: &[&str] = &[
@@ -510,6 +516,8 @@ fn zh(en: &str) -> Option<&'static str> {
         "Worker unavailable" => "Worker 暂不可用",
         "Loop detected" => "检测到循环",
         "Traffic limit reached" => "流量已用尽",
+        "Not here" => "不在这个节点",
+        "this node hands requests for this name to a full node" => "这个节点把这个名字的请求交给完整节点处理",
         "Access denied" => "访问被拒绝",
         "Too many requests" => "请求过于频繁",
         "Bad gateway" => "网关错误",
@@ -599,6 +607,7 @@ impl From<UpstreamError> for EdgeError {
             UpstreamError::Down(d) => EdgeError::origin(521, ORIGIN_DOWN, d),
             UpstreamError::Timeout => EdgeError::origin(522, ORIGIN_TIMEOUT, "the origin did not respond in time"),
             UpstreamError::Tls(d) => EdgeError::origin(525, ORIGIN_TLS, d),
+            UpstreamError::Lost(d) => EdgeError::origin(502, ORIGIN_BAD_RESPONSE, d),
             UpstreamError::Other(d) if d.contains("does not offer HTTP/2") => EdgeError::origin(502, ORIGIN_NO_H2, d),
             UpstreamError::Other(d) => EdgeError::origin(502, ORIGIN_BAD_RESPONSE, d),
         }
@@ -939,6 +948,16 @@ fn strip_unkeyed_overrides(headers: &mut HeaderMap, zone: &ZoneSnap) {
             headers.remove(*name);
         }
     }
+}
+
+/// Has the node used up its traffic allowance (it then serves only a notice)?
+fn limits_state(edge: &Edge) -> bool {
+    edge.limits.state() == crate::limits::State::Limited
+}
+
+/// Does the method only ask, so that sending the request twice does no harm?
+fn repeatable(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
 /// Read a whole body, failing once it exceeds `limit` bytes.
@@ -1362,7 +1381,7 @@ fn cached_response(entry: &cache::Entry, method: &Method, cond: &Conditional, la
     let mut resp = Response::new(full(if method == Method::HEAD { Bytes::new() } else { body }));
     *resp.status_mut() = status;
     *resp.headers_mut() = headers;
-    resp.headers_mut().insert(header::AGE, HeaderValue::from(entry.stored.elapsed().as_secs()));
+    resp.headers_mut().insert(header::AGE, HeaderValue::from(entry.age()));
     resp.headers_mut().insert("fcf-cache-status", HeaderValue::from_static(label));
     resp
 }
@@ -1453,6 +1472,8 @@ struct Refresh {
     info: ReqInfo,
     headers: HeaderMap,
     leg: Leg,
+    /// The Worker whose answer it is, not the origin's (crate::edge::workercache).
+    worker: Option<String>,
 }
 
 pub struct Edge {
@@ -1529,6 +1550,7 @@ pub struct Edge {
     refresh_tx: tokio::sync::mpsc::Sender<Refresh>,
     refresh_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Refresh>>>,
     refreshing: std::sync::Mutex<std::collections::HashSet<String>>,
+    worker_digests: workercache::Digests,
     /// True when this node runs in `--role accelerate` mode.
     pub accelerate: std::sync::atomic::AtomicBool,
     /// An accelerate node started with its credential: its configuration
@@ -1733,6 +1755,7 @@ impl Edge {
             refresh_tx,
             refresh_rx: std::sync::Mutex::new(Some(refresh_rx)),
             refreshing: Default::default(),
+            worker_digests: Default::default(),
             accelerate: std::sync::atomic::AtomicBool::new(false),
             secrets_elsewhere: std::sync::atomic::AtomicBool::new(false),
             trust_forwarded_host: std::sync::atomic::AtomicBool::new(false),
@@ -2087,10 +2110,23 @@ impl Edge {
         let settings = &zone.zone.settings;
         let rule = zone.cache_rules.iter().find(|(_, e)| e.matches(&info)).map(|(r, _)| r);
         let (force, ttl_override) = (rule.is_some_and(|r| r.cache), rule.and_then(|r| r.edge_ttl).map(u64::from));
-        let keyed: &[String] = rule.map_or(&[], |r| &r.cache_key_headers);
         let armor = settings.cache_deception_armor != "off";
+        let policy = cache::Policy {
+            force,
+            ttl: ttl_override,
+            by_status: rule.map_or(&[], |r| &r.status_code_ttl),
+            stated_only: rule.is_some_and(|r| r.bypass_by_default),
+            keyed: rule.map_or(&[], |r| &r.cache_key_headers),
+            armor,
+        };
+        // why the cache has no part in this request, whatever the origin answers
         // (a tier fetch is cached by the accelerate node that asked, not here)
-        let eligible = leg != Leg::ForNode && !zone.zone.paused && !settings.development_mode && cache::request_cacheable(&method, &headers);
+        let mut why = match cache::not_cacheable(&method, &headers) {
+            _ if leg == Leg::ForNode => Some("for_node"),
+            _ if zone.zone.paused || settings.development_mode => Some("dev_mode"),
+            other => other,
+        };
+        let eligible = why.is_none();
         // a rule may keep one copy whatever the query string, and one per
         // value of the headers and cookies it names
         let custom = rule.map(|r| cachekey::part(&r.cache_key_headers, &r.cache_key_cookies, &headers)).unwrap_or_default();
@@ -2104,6 +2140,24 @@ impl Edge {
         let key = cache::cache_key(info.ssl, &info.host, &path, &custom, &headers);
         // a key the visitor's values made too long is neither looked up nor stored
         let use_cache = eligible && rule.is_none_or(|r| r.cache) && (custom.is_empty() || cachekey::fits(&key));
+        if eligible && !use_cache {
+            why = Some(if rule.is_none_or(|r| r.cache) { "long_key" } else { "rule_bypass" });
+        }
+        // How long past its expiry a copy may still go out, while a new one is
+        // fetched and while the origin fails: as the rule says, else the origin.
+        // (read when a copy is found: a changed rule counts for what is kept already)
+        let secs = |s: u32| Duration::from_secs(s.into());
+        let updating = |e: &cache::Entry| e.stale_within(rule.and_then(|r| r.stale_while_revalidate).map_or_else(|| cache::stale_while_revalidate(&e.headers), secs));
+        let failing = |e: &cache::Entry| {
+            e.stale_within(match rule.and_then(|r| r.stale_if_error) {
+                // the origin's `must-revalidate` stands, unless the rule replaces its lifetimes anyway
+                Some(_) if ttl_override.is_none() && cache::must_revalidate(&e.headers) => Duration::ZERO,
+                Some(s) => secs(s),
+                None => cache::stale_if_error(&e.headers),
+            })
+        };
+        // what a purge from here on takes is not to come back with this request's answer
+        let moment = self.cache.moment();
         let conditional = Conditional::of(&headers);
         // `Range: bytes=0-` (all of it, as browsers ask for media) is the whole object.
         let open_range = conditional.range.as_ref().is_some_and(|r| r.as_bytes().eq_ignore_ascii_case(b"bytes=0-")) && conditional.if_range.is_none();
@@ -2141,7 +2195,7 @@ impl Edge {
             // Missed (or only an expired copy, not to be answered stale): when another
             // request is fetching this from the origin, wait for it and look again,
             // rather than all going to the origin at once.
-            let answered_stale = |e: &cache::Entry| !refresh && e.stored.elapsed() < e.ttl + cache::stale_while_revalidate(&e.headers);
+            let answered_stale = |e: &cache::Entry| !refresh && updating(e);
             let collapsible = fill.is_none()
                 && waited < 3
                 && !refresh
@@ -2166,18 +2220,18 @@ impl Edge {
                 Some(entry) if entry.fresh() => return Ok(cached_response(&entry, &method, &conditional, "HIT")),
                 // A part is cut from what we have; otherwise the request goes
                 // to the origin as it is, and its partial answer is not kept.
-                _ if ranged => storable = false,
+                _ if ranged => (storable, why) = (false, Some("range")),
                 // stale-while-revalidate: the visitor gets the copy at once, a new one is fetched behind its back
                 Some(entry)
                     if !refresh
-                        && entry.stored.elapsed() < entry.ttl + cache::stale_while_revalidate(&entry.headers)
+                        && updating(&entry)
                         && self.refresh_later(&key, &zone.zone.id, &info, &headers, &leg) =>
                 {
                     return Ok(cached_response(&entry, &method, &conditional, "UPDATING"));
                 }
                 Some(entry) => {
                     status_label = "EXPIRED";
-                    fallback = Some(entry.clone()).filter(|e| e.stored.elapsed() < e.ttl + cache::stale_if_error(&e.headers));
+                    fallback = Some(entry.clone()).filter(|e| failing(e));
                     stale = Some(entry).filter(|e| e.has_validator());
                 }
                 None => status_label = "MISS",
@@ -2190,7 +2244,7 @@ impl Edge {
                     }
                     chunk_refill = Some(meta);
                 } else if conditional.range.is_none() {
-                    if !refresh && meta.stored.elapsed() < meta.ttl + cache::stale_while_revalidate(&meta.headers) {
+                    if !refresh && updating(&meta) {
                         if let Some(resp) = chunked::serve(&self.cache, &key, &meta, &method, &conditional, "UPDATING").await {
                             if self.refresh_later(&key, &zone.zone.id, &info, &headers, &leg) {
                                 return Ok(resp);
@@ -2198,7 +2252,7 @@ impl Edge {
                         }
                     }
                     status_label = "EXPIRED";
-                    chunk_fallback = Some(meta).filter(|e| e.stored.elapsed() < e.ttl + cache::stale_if_error(&e.headers));
+                    chunk_fallback = Some(meta).filter(|e| failing(e));
                 }
             }
             break;
@@ -2211,7 +2265,8 @@ impl Edge {
         let tunnel_route = if matches!(leg, Leg::FullNode(_)) { None } else { self.tunnel_route(snap, zone, &info) };
         let breaker = format!("{}|{}", zone.zone.id, info.host);
         let mut tunnel_now = tunnel_route.as_ref().is_some_and(|r| r.only || self.tunnels.tripped(&breaker));
-        let upper_tier = leg != Leg::ForNode;
+        // (just after a purge the upper tier may not have heard of it yet, and would answer with what it was to take)
+        let upper_tier = leg != Leg::ForNode && !self.cache.purged_lately(&zone.zone.id, PURGE_REACHES_ALL);
         // A tier fetch (crate::edge::tierfetch): the full node a hand-over would go to
         // stands in for the origin. When there is none, an expired copy may still do.
         let (mut tier_node, mut no_tier) = (None, None);
@@ -2238,7 +2293,15 @@ impl Edge {
                 }
                 Err(e) => return Err(e),
             },
-            (_, None) => Some(self.resolve_target_via(snap, zone, &info, upper_tier)?),
+            (_, None) => match self.resolve_target_via(snap, zone, &info, upper_tier) {
+                Ok(t) => Some(t),
+                // (an expired copy may still do)
+                Err(e) if fallback.is_some() || chunk_fallback.is_some() => {
+                    no_tier = Some(e);
+                    None
+                }
+                Err(e) => return Err(e),
+            },
         };
         if let Some(t) = target.as_mut() {
             t.h2 = grpc;
@@ -2331,19 +2394,25 @@ impl Edge {
         // Chunks of a cached object are missing: ask the origin for just those.
         let mut ready = None;
         if let (Some(meta), Some(target)) = (chunk_refill, target.as_ref()) {
-            match self.refill(&key, &meta, &method, &conditional, target, &headers, &origin_uri).await {
+            match self.refill(&key, &meta, &method, &conditional, target, &headers, &origin_uri, moment).await {
                 chunked::Refill::Served(resp) => return Ok(resp),
                 chunked::Refill::Refetch => {}
                 chunked::Refill::Unchunked(whole) => (ready, no_chunk) = (whole, true),
             }
         }
 
-        // Try the origin's addresses in turn. A request is only re-sent when
-        // nothing was listening (so it cannot have been processed) and its
-        // body is still available.
+        // Try the origin's addresses in turn. A request is only re-sent when its
+        // body is still available and either nothing was listening (so it cannot
+        // have been processed) or it changes nothing (a GET): then also once to
+        // the same address, whose kept connection may just have been closed.
         let mut hosts: Vec<String> = target.iter().flat_map(|t| std::iter::once(&t.host).chain(&t.alternates)).take(3).cloned().collect();
         hosts.reverse();
-        let mut body = Some(body);
+        let mut body = Some(match body {
+            ReqBody::Stream(s) if on_upgrade.is_none() && hyper::body::Body::is_end_stream(&s) => ReqBody::Buffered(Bytes::new()),
+            other => other,
+        });
+        let repeat = repeatable(&origin_method) && on_upgrade.is_none();
+        let mut asked_again = false;
         // the origin failed in a way that sends a fallback record's request through the tunnel
         let mut fall_back = false;
         let outcome = loop {
@@ -2375,11 +2444,22 @@ impl Edge {
                     if matches!(e, UpstreamError::Down(_) | UpstreamError::Timeout) {
                         self.down.lock().unwrap().insert(host, Instant::now() + ORIGIN_COOLDOWN);
                     }
-                    if !(matches!(e, UpstreamError::Down(_)) && replayable && !last) {
-                        // (a timeout well before the answer's limit is one in connecting)
-                        fall_back = replayable && tunnel::falls_back(&e, asked.elapsed() < Duration::from_secs(45));
-                        break Err(EdgeError::from(e));
+                    let lost = matches!(e, UpstreamError::Lost(_));
+                    if replayable && !last && (matches!(e, UpstreamError::Down(_)) || (lost && repeat)) {
+                        continue;
                     }
+                    if replayable && lost && repeat && !asked_again {
+                        asked_again = true;
+                        hosts.push(attempt.host);
+                        continue;
+                    }
+                    // (a timeout well before the answer's limit is one in connecting)
+                    fall_back = replayable && tunnel::falls_back(&e, asked.elapsed() < Duration::from_secs(45), repeat);
+                    if lost && !fall_back && tunnel_route.is_some() {
+                        // not sent twice, but the next one goes through the tunnel
+                        self.tunnels.trip(&breaker);
+                    }
+                    break Err(EdgeError::from(e));
                 }
             }
         };
@@ -2474,29 +2554,41 @@ impl Edge {
         // The origin confirmed our stale copy: renew it and serve it.
         if let (StatusCode::NOT_MODIFIED, Some(entry)) = (resp.status(), &stale) {
             let mut merged = entry.headers.clone();
-            for name in [header::CACHE_CONTROL, header::EXPIRES, header::ETAG, header::LAST_MODIFIED, header::DATE] {
+            merged.remove(header::AGE);
+            for name in [header::CACHE_CONTROL, header::EXPIRES, header::ETAG, header::LAST_MODIFIED, header::DATE, header::AGE] {
                 if let Some(v) = resp.headers().get(&name) {
                     merged.insert(name, v.clone());
                 }
             }
-            let ttl = match cache::decide(&info.path, entry.status, &merged, force, ttl_override, keyed, armor) {
-                Decision::Store(ttl) => ttl,
-                _ => entry.ttl,
-            };
+            let (decision, not_kept) = cache::judge(&info.path, entry.status, &merged, &policy);
             let renewed = cache::Entry {
                 status: entry.status,
                 headers: merged,
                 body: entry.body.clone(),
                 stored: Instant::now(),
-                ttl,
+                ttl: if let Decision::Store(ttl) = decision { ttl } else { Duration::ZERO },
                 zone_id: entry.zone_id.clone(),
                 url: entry.url.clone(),
                 piece: None,
             };
-            let out = cached_response(&renewed, &method, &conditional, "REVALIDATED");
-            self.cache.put(key, renewed);
-            if let Some(fill) = fill.as_mut() {
-                fill.kept();
+            if !matches!(decision, Decision::Store(_)) {
+                // the same version, but the origin no longer lets it be kept (it says
+                // `private` now, say): this visitor gets it, the copy goes
+                self.cache.remove_copies(&key);
+                let mut out = cached_response(&renewed, &method, &conditional, "BYPASS");
+                out.extensions_mut().insert(cache::Why(not_kept));
+                return Ok(out);
+            }
+            let mut out = cached_response(&renewed, &method, &conditional, "REVALIDATED");
+            match self.cache.put_since(key, renewed, moment).why() {
+                Some(why) => {
+                    out.extensions_mut().insert(cache::Why(why));
+                }
+                None => {
+                    if let Some(fill) = fill.as_mut() {
+                        fill.kept();
+                    }
+                }
             }
             return Ok(out);
         }
@@ -2505,7 +2597,9 @@ impl Edge {
         strip_hop_by_hop(&mut parts.headers);
         let body = IdleTimeout::new(body, origin_idle(&parts.headers));
         let decision = if storable {
-            cache::decide(&info.path, parts.status, &parts.headers, force, ttl_override, keyed, armor)
+            let (decision, not_kept) = cache::judge(&info.path, parts.status, &parts.headers, &policy);
+            why = Some(not_kept).filter(|w| !w.is_empty());
+            decision
         } else {
             Decision::Dynamic
         };
@@ -2529,6 +2623,7 @@ impl Edge {
         let (decision, budget) = match budget {
             Some(None) => {
                 tracing::debug!("cache fill budget used up: {key} is passed on without being stored");
+                why = Some("memory");
                 (Decision::Dynamic, None)
             }
             Some(Some(permit)) => (decision, Some(permit)),
@@ -2540,22 +2635,31 @@ impl Edge {
         let (whole, body) = match (&decision, length) {
             // a large object is kept in chunks, cut as it is read
             (Decision::Store(ttl), Some(len)) if origin_method == Method::GET && !no_chunk && chunked::applies(settings.cache_chunking, len, parts.status, &parts.headers) => {
-                let object = chunked::Object { key: &key, status: parts.status, headers: &parts.headers, ttl: *ttl, zone_id: &zone.zone.id, url: format!("{}{}", info.host, uri) };
-                (None, Some(chunked::fill(&self.cache, object, body, len).await.map_err(unreadable)?))
+                let object = chunked::Object { key: &key, status: parts.status, headers: &parts.headers, ttl: *ttl, zone_id: &zone.zone.id, url: format!("{}{}", info.host, uri), moment };
+                let (body, kept) = chunked::fill(&self.cache, object, body, len).await.map_err(unreadable)?;
+                why = kept.why();
+                (None, Some(body))
             }
             (Decision::Store(_), Some(len)) if origin_method == Method::GET && len <= cache::MAX_OBJECT => {
                 (Some(Limited::new(body, len as usize).collect().await.map_err(unreadable)?.to_bytes()), None)
             }
             (Decision::Store(_), None) if origin_method == Method::GET => match read_up_to(body, cache::MAX_UNSIZED).await.map_err(unreadable)? {
                 (chunks, None) => (Some(Bytes::from(chunks.concat())), None),
-                (chunks, Some(rest)) => (None, Some(Prefixed { head: chunks.into(), rest }.boxed())),
-                },
+                (chunks, Some(rest)) => {
+                    why = Some("too_large");
+                    (None, Some(Prefixed { head: chunks.into(), rest }.boxed()))
+                }
+            },
+            (Decision::Store(_), len) => {
+                why = Some(if len.is_some_and(|len| len > cache::MAX_OBJECT) { "too_large" } else { "method" });
+                (None, Some(body.boxed()))
+            }
             _ => (None, Some(body.boxed())),
         };
         let body = match (whole, &decision) {
             (Some(data), Decision::Store(ttl)) => {
                 parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(data.len()));
-                self.cache.put(
+                let kept = self.cache.put_since(
                     key,
                     cache::Entry {
                         status: parts.status,
@@ -2567,8 +2671,10 @@ impl Edge {
                         url: format!("{}{}", info.host, uri),
                         piece: None,
                     },
+                    moment,
                 );
-                if let Some(fill) = fill.as_mut() {
+                why = kept.why();
+                if let Some(fill) = fill.as_mut().filter(|_| kept == cache::Kept::Yes) {
                     fill.kept();
                 }
                 full(data)
@@ -2580,12 +2686,17 @@ impl Edge {
             None => body,
         };
         let label = match decision {
+            // read, but not kept
+            Decision::Store(_) if why.is_some_and(|w| w != "method") => "BYPASS",
             Decision::Store(_) => status_label,
             Decision::Bypass => "BYPASS",
             Decision::Dynamic => status_label_for_uncached(status_label),
         };
         let mut out = Response::from_parts(parts, body);
         out.headers_mut().insert("fcf-cache-status", HeaderValue::from_static(label));
+        if let Some(why) = why {
+            out.extensions_mut().insert(cache::Why(why));
+        }
         if fill_whole {
             out = as_asked(out, &method, &conditional);
         }
@@ -3146,12 +3257,18 @@ impl Edge {
         // origin (crate::edge::tierfetch), and the request as it came is kept in case that
         // node does not take it after all
         let mut whole_later = match self.needs_full_node(&snap, zone, &host, &req) {
+            // (what a full node answers for this one is not kept here)
+            FullNode::Whole if req.extensions().get::<prefetch::Prefetch>().is_some() => {
+                return Err(EdgeError::new(503, "Not here", "this node hands requests for this name to a full node"));
+            }
             FullNode::Whole => return self.clone().hand_to_full_node(ip, ssl, req).await,
             FullNode::Tier => Some(tierfetch::Head::of(&req)),
             FullNode::No => None,
         };
         let mut leg = Leg::Origin;
 
+        // made here to fill the cache (crate::edge::prefetch): no visitor to keep in check
+        let prefetching = req.extensions().get::<prefetch::Prefetch>().is_some();
         let mut info = self.visitor_info(&req, ip, ssl, host);
         *seen = Some(Seen {
             zone_id: zone.zone.id.clone(),
@@ -3282,7 +3399,7 @@ impl Edge {
                 (_, Some(p)) if !p.is_empty() => Some(&p[..]),
                 _ => None,
             };
-            let verdict = self.waf.check_patched(zone, &info, inspect, ray, snap.vuln_patches.as_deref());
+            let verdict = if prefetching { Verdict::Skipped } else { self.waf.check_patched(zone, &info, inspect, ray, snap.vuln_patches.as_deref()) };
             let skipped = verdict == Verdict::Skipped;
             let stopped = match verdict {
                 Verdict::Pass | Verdict::Skipped => None,
@@ -3396,8 +3513,13 @@ impl Edge {
             info.headers = header_pairs(&headers);
             head
         });
+        // how long browsers may keep the answer, where a cache rule says so
+        let browser_rule = Some(zone)
+            .filter(|z| worker.is_none() && z.cache_rules.iter().any(|(r, _)| r.browser_ttl.is_some()))
+            .and_then(|z| z.cache_rules.iter().find(|(_, e)| e.matches(&info)))
+            .and_then(|(r, _)| r.browser_ttl);
         // rate limits that count answers by their status need the request once the answer is there
-        let counted = zone.rate_limits.iter().any(|(r, _)| !r.status_codes.is_empty()).then(|| info.clone());
+        let counted = zone.rate_limits.iter().any(|(r, _)| !prefetching && !r.status_codes.is_empty()).then(|| info.clone());
         // what Scrape Shield does to the zone's pages for this visitor (crate::edge::scrape)
         let pages = scrape::Pages::of(settings, zone.zone.paused, info.threat);
         // a Worker reached only after a rule rewrote the request would see the headers
@@ -3413,11 +3535,24 @@ impl Edge {
             Some(script) => {
                 // one the request reached only after the rules changed it (the
                 // others went to a full node before anything ran, see `needs_full_node`)
+                if prefetching && !workercache::on(script) {
+                    // (nothing to keep: the script is not run for nothing)
+                    let mut resp = Response::new(full(Bytes::new()));
+                    *resp.status_mut() = StatusCode::NO_CONTENT;
+                    resp.extensions_mut().insert(cache::Why("worker"));
+                    return Ok(resp);
+                }
                 if self.secrets_elsewhere() && crate::withheld::worker_needs_full_node(script) {
                     return Err(EdgeError::new(502, "Worker unavailable here", "this Worker runs on the fleet's full nodes only"));
                 }
                 let body = body.collect(WORKER_BODY_LIMIT).await?;
-                crate::workers::run(self.clone(), snap.clone(), script.clone(), info, body).await?
+                if workercache::on(script) && !cdn_cgi && robots_head.is_none() {
+                    workercache::answer(&self, &snap, zone, script, info, &headers, body, false).await?
+                } else {
+                    let mut resp = crate::workers::run(self.clone(), snap.clone(), script.clone(), info, body).await?;
+                    resp.extensions_mut().insert(cache::Why("worker"));
+                    resp
+                }
             }
             None => match self.fetch(&snap, zone, Outgoing { info, headers, body, on_upgrade, grpc, refresh: false, leg }).await {
                 // the full node did not take the tier fetch: it gets the request whole
@@ -3444,12 +3579,20 @@ impl Edge {
             }
         }
         let browser_ttl = u64::from(settings.browser_cache_ttl);
-        let cacheable = resp.headers().get("fcf-cache-status").is_some_and(|label| label != "DYNAMIC" && label != "BYPASS")
-            && matches!(resp.status().as_u16(), 200 | 206 | 304);
-        if browser_ttl > 0 && cacheable && cache::max_age(resp.headers()).is_none_or(|given| given < browser_ttl) {
-            if let Ok(v) = HeaderValue::from_str(&format!("public, max-age={browser_ttl}")) {
+        let cacheable = resp.headers().get("fcf-cache-status").is_some_and(|label| label != "DYNAMIC" && label != "BYPASS" && label != "NONE");
+        let told = match browser_rule {
+            Some(0) => Some("public, max-age=0, must-revalidate".to_string()),
+            Some(ttl) => Some(format!("public, max-age={ttl}")),
+            None if browser_ttl > 0 && cache::max_age(resp.headers()).is_none_or(|given| given < browser_ttl) => Some(format!("public, max-age={browser_ttl}")),
+            None => None,
+        };
+        let status = resp.status().as_u16();
+        if let Some(v) = told.filter(|_| cacheable && (matches!(status, 200 | 206 | 304) || (browser_rule.is_some() && matches!(status, 301 | 308)))) {
+            if let Ok(v) = HeaderValue::from_str(&v) {
                 resp.headers_mut().insert(header::CACHE_CONTROL, v);
                 resp.headers_mut().remove(header::EXPIRES);
+                // (counted from now: with the copy's age a browser would take it for expired)
+                resp.headers_mut().remove(header::AGE);
             }
         }
         earlyhints::apply(&mut resp, &settings.early_hints_links);
@@ -3657,14 +3800,18 @@ impl Edge {
     /// Have the copy under `key` fetched anew in the background. False when
     /// that cannot be queued: the request then asks the origin itself.
     fn refresh_later(&self, key: &str, zone_id: &str, info: &ReqInfo, headers: &HeaderMap, leg: &Leg) -> bool {
+        self.queue_refresh(Refresh { key: key.to_string(), zone_id: zone_id.to_string(), info: info.clone(), headers: headers.clone(), leg: leg.clone(), worker: None })
+    }
+
+    fn queue_refresh(&self, job: Refresh) -> bool {
         let mut busy = self.refreshing.lock().unwrap();
-        if busy.contains(key) {
+        if busy.contains(&job.key) {
             return true;
         }
-        let job = Refresh { key: key.to_string(), zone_id: zone_id.to_string(), info: info.clone(), headers: headers.clone(), leg: leg.clone() };
+        let key = job.key.clone();
         let queued = self.refresh_tx.try_send(job).is_ok();
         if queued {
-            busy.insert(key.to_string());
+            busy.insert(key);
         }
         queued
     }
@@ -3687,7 +3834,14 @@ impl Edge {
             tokio::spawn(async move {
                 let _permit = permit;
                 let snap = edge.store.snapshot();
-                if let Some(zone) = snap.zones.values().find(|z| z.zone.id == job.zone_id) {
+                let zone = snap.zones.values().find(|z| z.zone.id == job.zone_id);
+                if let (Some(zone), Some(name)) = (zone, &job.worker) {
+                    // (still allowed in the zone, and still the one with a cache)
+                    let script = snap.workers.get(name).filter(|s| workercache::on(s) && crate::tenancy::may_reference(s.owner.as_deref(), zone.zone.owner.as_deref()));
+                    if let Some(script) = script {
+                        let _ = workercache::answer(&edge, &snap, zone, script, job.info, &job.headers, Bytes::new(), true).await;
+                    }
+                } else if let Some(zone) = zone {
                     let out = Outgoing { info: job.info, headers: job.headers, body: ReqBody::Buffered(Bytes::new()), on_upgrade: None, grpc: false, refresh: true, leg: job.leg };
                     let _ = edge.fetch(&snap, zone, out).await;
                 }

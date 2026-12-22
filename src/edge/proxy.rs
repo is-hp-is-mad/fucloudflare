@@ -635,7 +635,9 @@ async fn serve_rule(
                     edge.down.lock().unwrap().insert(up.url.clone(), Instant::now() + ORIGIN_COOLDOWN);
                 }
                 let more = idx + 1 < candidates.len();
-                let retryable = empty_body && matches!(e, super::upstream::UpstreamError::Down(_) | super::upstream::UpstreamError::Timeout);
+                // (lost after it was sent: only what changes nothing is asked again)
+                let lost = matches!(e, super::upstream::UpstreamError::Lost(_)) && super::repeatable(&method);
+                let retryable = empty_body && (lost || matches!(e, super::upstream::UpstreamError::Down(_) | super::upstream::UpstreamError::Timeout));
                 last_err = Some(EdgeError::from(e));
                 if !(more && retryable) {
                     break;

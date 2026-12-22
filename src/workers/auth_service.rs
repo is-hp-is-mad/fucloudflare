@@ -152,6 +152,7 @@ impl AuthService {
             hyperdrive_bindings: BTreeMap::new(),
             analytics_engine_bindings: BTreeMap::new(),
             send_email_bindings: Default::default(),
+            cache_options: None,
             crons: Vec::new(),
             workflow_bindings: BTreeMap::new(),
             created_on: self.created_on.clone(),

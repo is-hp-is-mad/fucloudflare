@@ -61,10 +61,15 @@ pub enum Kind {
     Mail,
     /// What it was started with (launch parameters and the data loaded then).
     Launch,
+    /// What its request log says of a zone's caching (crate::edge::cacheanalysis).
+    CacheAnalysis,
+    /// Fetching URLs of a zone into its cache (crate::edge::prefetch): not a
+    /// look, but asked of every node the same way.
+    CachePrefetch,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [Kind::DnsAnalytics, Kind::OriginHealth, Kind::LeakedPasswords, Kind::AnalyticsEngine, Kind::AnalyticsEngineSql, Kind::Mail, Kind::Launch];
+    pub const ALL: [Kind; 9] = [Kind::DnsAnalytics, Kind::OriginHealth, Kind::LeakedPasswords, Kind::AnalyticsEngine, Kind::AnalyticsEngineSql, Kind::Mail, Kind::Launch, Kind::CacheAnalysis, Kind::CachePrefetch];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -75,6 +80,8 @@ impl Kind {
             Kind::AnalyticsEngineSql => "analytics_engine_sql",
             Kind::Mail => "mail",
             Kind::Launch => "launch",
+            Kind::CacheAnalysis => "cache_analysis",
+            Kind::CachePrefetch => "cache_prefetch",
         }
     }
 
@@ -84,7 +91,12 @@ impl Kind {
 
     /// Whether the view is of one zone (`zone=` goes with the question).
     pub fn of_a_zone(self) -> bool {
-        matches!(self, Kind::DnsAnalytics | Kind::OriginHealth)
+        matches!(self, Kind::DnsAnalytics | Kind::OriginHealth | Kind::CacheAnalysis | Kind::CachePrefetch)
+    }
+
+    /// Whether the question goes in a body (and is then never remembered).
+    pub fn with_body(self) -> bool {
+        matches!(self, Kind::AnalyticsEngineSql | Kind::CachePrefetch)
     }
 
     /// The most a node's answer may weigh.
@@ -99,6 +111,7 @@ impl Kind {
     pub fn timeout(self) -> Duration {
         match self {
             Kind::AnalyticsEngineSql => NODE_TIMEOUT + crate::workers::analytics_engine::QUERY_TIME,
+            Kind::CachePrefetch => NODE_TIMEOUT + crate::edge::prefetch::ALL_WITHIN,
             _ => NODE_TIMEOUT,
         }
     }

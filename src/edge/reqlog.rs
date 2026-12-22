@@ -102,6 +102,10 @@ pub struct Entry {
     /// origin had failed); empty when no origin was asked here (the cache,
     /// another node of the fleet, an error).
     pub via: &'static str,
+    /// Why the answer did not come from the cache and was not kept there
+    /// ([`super::cache::Why`]); empty when it was, or when the edge answered
+    /// by itself.
+    pub cache_reason: &'static str,
 }
 
 impl Entry {
@@ -130,6 +134,7 @@ impl Entry {
             "protocol": self.protocol,
             "action": self.action,
             "origin_via": (!self.via.is_empty()).then_some(self.via),
+            "cache_reason": (!self.cache_reason.is_empty()).then_some(self.cache_reason),
         })
     }
 }
@@ -186,6 +191,7 @@ pub(super) fn record(edge: &Edge, seen: &Seen, ray: &str, ip: IpAddr, version: V
         protocol: protocol(version),
         action: action(resp.extensions().get::<WafHit>().is_some(), status, headers.get("fcf-mitigated")),
         via: resp.extensions().get::<super::tunnel::ViaTunnel>().map_or("", |v| v.0),
+        cache_reason: resp.extensions().get::<super::cache::Why>().map_or("", |v| v.0),
     });
 }
 
@@ -263,6 +269,12 @@ impl RequestLog {
     /// Sequence number of the newest entry (0 before the first).
     pub fn newest(&self) -> u64 {
         self.lock().newest()
+    }
+
+    /// Go through every entry kept, oldest first.
+    pub fn each(&self, mut f: impl FnMut(&Entry)) {
+        let entries: Vec<Arc<Entry>> = self.lock().entries.iter().cloned().collect();
+        entries.iter().for_each(|e| f(e));
     }
 
     /// Up to `limit` entries that `filter` lets through.
@@ -782,6 +794,7 @@ async fn post(edge: &Edge, batch: &Batch) -> Result<(), String> {
                     "the destination resolves to a private or reserved address"
                 }
                 super::upstream::UpstreamError::Down(_) => "could not connect",
+                super::upstream::UpstreamError::Lost(_) => "the connection was lost before an answer came",
                 super::upstream::UpstreamError::Other(_) => "the request failed",
             }
             .to_string()
@@ -816,6 +829,7 @@ pub(crate) fn sample(zone_id: &str, status: u16, path: &str) -> Entry {
         protocol: "HTTP/1.1",
         action: "",
         via: "",
+        cache_reason: "",
     }
 }
 

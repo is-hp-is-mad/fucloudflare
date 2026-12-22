@@ -4074,6 +4074,7 @@ pub struct WorkerChange {
     pub hyperdrive_bindings: Option<BTreeMap<String, String>>,
     pub analytics_engine_bindings: Option<BTreeMap<String, String>>,
     pub send_email_bindings: Option<BTreeMap<String, crate::items::SendEmailBinding>>,
+    pub cache_options: Option<crate::items::WorkerCache>,
     pub crons: Option<Vec<String>>,
 }
 
@@ -4153,6 +4154,10 @@ fn apply_put_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, actor: Opti
     }
     if let Some(se) = c.send_email_bindings {
         w.send_email_bindings = se;
+    }
+    if let Some(cache) = c.cache_options {
+        // (both off is how a script starts: nothing to say)
+        w.cache_options = Some(cache).filter(|c| *c != Default::default());
     }
     if let Some(crons) = c.crons {
         w.crons = crons;

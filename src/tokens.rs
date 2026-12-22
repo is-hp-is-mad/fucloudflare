@@ -292,6 +292,9 @@ fn need_segs(segs: &[&str]) -> Need {
         ["zones", z, first, ..] => {
             let area = match *first {
                 "dns_records" => Area::Dns,
+                // what the request log says of the cache, and filling it: not settings
+                "cache" if segs.get(3) == Some(&"analysis") => Area::Logs,
+                "cache" if segs.get(3) == Some(&"prefetch") => Area::CachePurge,
                 // `cache`: `/cache/cache_reserve`, a zone setting under Cloudflare's own path
                 "settings" | "dnssec" | "cache" | "bot_management" => Area::ZoneSettings,
                 "purge_cache" => Area::CachePurge,
@@ -567,6 +570,9 @@ mod tests {
         assert!(GROUPS.iter().all(|g| g.id.len() == 32 && g.id.bytes().all(|b| b.is_ascii_hexdigit())));
         assert_eq!(need("/zones/z1/dns_records/r1"), Need::Zone(Area::Dns, Some("z1".into())));
         assert_eq!(need("/zones/z1/purge_cache"), Need::Zone(Area::CachePurge, Some("z1".into())));
+        assert_eq!(need("/zones/z1/cache/prefetch"), Need::Zone(Area::CachePurge, Some("z1".into())));
+        assert_eq!(need("/zones/z1/cache/analysis"), Need::Zone(Area::Logs, Some("z1".into())));
+        assert_eq!(need("/zones/z1/cache/cache_reserve"), Need::Zone(Area::ZoneSettings, Some("z1".into())));
         assert_eq!(need("/zones/z1/cache/cache_reserve"), Need::Zone(Area::ZoneSettings, Some("z1".into())), "a zone setting at Cloudflare's own path");
         assert_eq!(need("/kv/namespaces"), Need::Account(Area::WorkersKv));
         assert_eq!(need("/account/password"), Need::Closed);
