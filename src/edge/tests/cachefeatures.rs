@@ -141,8 +141,11 @@ async fn the_time_an_answer_spent_in_other_caches_counts() {
     assert!(hit.header("age").unwrap().parse::<u64>().unwrap() >= 500, "{}", hit.head);
     let ttl = env.edge.cache.get("http|shop.test/a.css|ae=").unwrap().ttl;
     assert_eq!(ttl, Duration::from_secs(100));
+    // past the lifetime itself: the cache it comes from keeps it by other terms, and it is kept as without
     shop.say("/old.css", 200, &[("cache-control", "max-age=600"), ("age", "700")]);
-    assert_eq!((seen(&ask(&env, "/old.css").await), why(&env, "/old.css")), ((200, "BYPASS"), "expired"));
+    ask(&env, "/old.css").await;
+    let hit = ask(&env, "/old.css").await;
+    assert_eq!((seen(&hit), hit.header("age")), ((200, "HIT"), Some("0")));
 }
 
 #[tokio::test]
@@ -528,6 +531,12 @@ async fn a_node_fetches_urls_into_its_cache_past_the_firewall_but_not_past_a_sig
     });
     assert_eq!((short(&got.unwrap()[0]).1.as_str(), shop.asked("/a.css")), ("stored", 2));
 
+    // one the configuration held already when this node started has nothing to take here: it is not waited for
+    env.edge.cache.purges_before(["p0".to_string()].into_iter());
+    let started = Instant::now();
+    assert_eq!(short(&run(urls(&["/a.css"]), vec!["p0".into(), "p1".into()]).await.unwrap()[0]).1, "fresh");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
     // a zone that takes only visitors with a certificate gives nothing to a prefetch
     env.store.update_setting(&zone, "mtls", json!("on")).unwrap();
     let got = run(urls(&["/b.css"]), vec![]).await.unwrap();
@@ -600,4 +609,101 @@ async fn a_request_whose_connection_is_lost_is_sent_again_only_when_it_changes_n
     got.lock().unwrap().clear();
     let r = send(&env, "POST", "shop.test", "/order", "", "one").await;
     assert_eq!((r.status, got.lock().unwrap().clone()), (502, vec!["POST".to_string()]));
+}
+
+#[tokio::test]
+async fn a_purge_of_something_else_leaves_a_fetch_under_way_alone() {
+    let env = setup().await;
+    let (zone, shop) = shop(&env).await;
+    shop.say("/t.css", 200, &[("cache-control", "max-age=60"), ("cache-tag", "news, shop")]);
+    for (path, purge, kept) in [
+        ("/a.css", cache_purge(&["https://shop.test/other.css"], &[], &[]), true),
+        ("/b.css", cache_purge(&["https://shop.test/b.css"], &[], &[]), false),
+        ("/img/c.css", cache_purge(&[], &["shop.test/img/"], &[]), false),
+        ("/d.css", cache_purge(&[], &["shop.test/img/"], &["news"]), true),
+        ("/t.css", cache_purge(&[], &[], &["news"]), false),
+    ] {
+        shop.hold.store(true, Ordering::SeqCst);
+        // ten at once: one fetch, and after a purge of it one more, not ten
+        let visitors = crate::sync::futures_join_all((0..10).map(|_| Box::pin(ask(&env, path))).collect::<Vec<_>>());
+        let ((), all) = tokio::join!(
+            async {
+                while shop.asked(path) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                purge(&env, &zone);
+                shop.hold.store(false, Ordering::SeqCst);
+                shop.go.notify_waiters();
+            },
+            visitors
+        );
+        assert!(all.iter().all(|r| r.status == 200));
+        assert_eq!(shop.asked(path), if kept { 1 } else { 2 }, "{path}");
+        assert_eq!(seen(&ask(&env, path).await), (200, "HIT"), "{path}");
+    }
+}
+
+type Purging = Box<dyn Fn(&Env, &str) + Send + Sync>;
+fn cache_purge(files: &[&str], prefixes: &[&str], tags: &[&str]) -> Purging {
+    let own = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let (files, prefixes, tags) = (own(files), own(prefixes), own(tags));
+    Box::new(move |env, zone| {
+        cache::apply_purge(&env.edge.cache, "p", zone, false, &files, &prefixes, &tags);
+    })
+}
+
+#[tokio::test]
+async fn a_copy_that_lived_by_expires_is_renewed_by_a_304_that_says_nothing_of_it() {
+    let env = setup().await;
+    let (_, shop) = shop(&env).await;
+    let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    shop.say("/a.css", 200, &[("date", &at(-100)), ("expires", &at(-40)), ("etag", "\"1\"")]);
+    ask(&env, "/a.css").await;
+    let key = "http|shop.test/a.css|ae=";
+    assert_eq!(env.edge.cache.get(key).unwrap().ttl, Duration::from_secs(60));
+    age(&env, key, 100);
+    shop.say("/a.css", 304, &[("etag", "\"1\"")]);
+    assert_eq!(seen(&ask(&env, "/a.css").await), (200, "REVALIDATED"));
+    assert_eq!(seen(&ask(&env, "/a.css").await), (200, "HIT"));
+}
+
+#[tokio::test]
+async fn a_cache_rules_key_and_times_count_for_a_worker_too() {
+    let env = setup().await;
+    counter(&env).await;
+    cache_on(&env, "counter", true).await;
+    rule(&env, &env.zone, json!({ "expression": "", "cache": true, "cache_key_cookies": ["variant"], "stale_if_error": 259_200, "stale_while_revalidate": 0 }));
+    let a = format!("/c/a?{PUBLIC}&throw=1");
+    let of = |cookie: &'static str| send(&env, "GET", "example.com", "/c/v?cache-control=public,max-age%3D60", cookie, "");
+    assert_eq!(seen(&of("Cookie: variant=alice\r\n").await), (200, "MISS"));
+    assert_eq!(seen(&of("Cookie: variant=bob\r\n").await), (200, "MISS"), "another variant is another copy");
+    assert_eq!(seen(&of("Cookie: variant=alice; other=1\r\n").await), (200, "HIT"));
+    get(&env, "example.com", &a).await;
+    age(&env, &format!("http|example.com{a}\u{1e}wcounter\u{1f}cvariant=|ae="), 2 * 86400);
+    assert_eq!(seen(&get(&env, "example.com", &a).await), (200, "STALE"), "three days, as the rule says");
+    // one copy whatever the query string
+    rule(&env, &env.zone, json!({ "expression": "", "cache": true, "ignore_query": true }));
+    get(&env, "example.com", &format!("/c/q?{PUBLIC}&x=1")).await;
+    assert_eq!(seen(&get(&env, "example.com", &format!("/c/q?{PUBLIC}&x=2")).await), (200, "HIT"));
+}
+
+#[tokio::test]
+async fn what_browsers_are_told_is_the_visitors_alone() {
+    let env = setup().await;
+    let (zone, shop) = shop(&env).await;
+    shop.say("/a.css", 200, &[("cache-control", "max-age=60")]);
+    rule(&env, &zone, json!({ "expression": "", "cache": true, "browser_ttl": 86400 }));
+    assert_eq!(ask(&env, "/a.css").await.header("cache-control"), Some("public, max-age=86400"));
+    // a Worker whose cache is on says itself what a browser may do
+    env.store.update_setting(&env.zone, "browser_cache_ttl", json!(7200)).unwrap();
+    deploy(&env, "own", "example.com/own", r#"export default { fetch() { return new Response("x", { headers: { "cache-control": "private, no-store", "cdn-cache-control": "max-age=600" } }); } };"#);
+    cache_on(&env, "own", false).await;
+    for label in ["MISS", "HIT"] {
+        let r = get(&env, "example.com", "/own").await;
+        assert_eq!((seen(&r), r.header("cache-control")), ((200, label), Some("private, no-store")));
+    }
+    // another node of the fleet gets the origin's lifetime: its own copy lives by it
+    env.store.save_node(None, json!({ "name": "lower", "ipv4": "127.0.0.1" })).unwrap();
+    let r = ask(&env, "/a.css").await;
+    assert_eq!((seen(&r), r.header("cache-control")), ((200, "HIT"), Some("max-age=60")));
 }

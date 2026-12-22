@@ -465,6 +465,10 @@ fn failed(e: &hyper_util::client::legacy::Error) -> UpstreamError {
     }
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(err) = cur {
+        // the visitor's own body broke off: nothing the origin did
+        if err.downcast_ref::<hyper::Error>().is_some_and(hyper::Error::is_user) {
+            return UpstreamError::Other(e.to_string());
+        }
         let cut = err.downcast_ref::<hyper::Error>().is_some_and(|h| h.is_incomplete_message() || h.is_closed());
         let reset = err.downcast_ref::<io::Error>().is_some_and(|io| {
             matches!(io.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof)

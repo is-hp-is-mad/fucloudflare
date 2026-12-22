@@ -104,9 +104,23 @@ impl Entry {
     }
 }
 
-/// The `Age` an answer came with (0 without one).
+/// The `Age` an answer came with (0 without one). One past the lifetime the
+/// answer states does not count: the cache it comes from keeps it by other
+/// terms than it tells (a CDN that keeps for a day what it calls
+/// `max-age=60`), and its answers would never be kept here.
 fn given_age(headers: &HeaderMap) -> u64 {
-    headers.get(header::AGE).and_then(|v| v.to_str().ok()?.trim().parse().ok()).unwrap_or(0)
+    let age = headers.get(header::AGE).and_then(|v| v.to_str().ok()?.trim().parse().ok()).unwrap_or(0);
+    if age > 0 && stated_lifetime(headers).is_some_and(|lifetime| age >= lifetime) {
+        return 0;
+    }
+    age
+}
+
+/// How long the origin says the answer stays fresh.
+fn stated_lifetime(headers: &HeaderMap) -> Option<u64> {
+    let cc = directives(headers);
+    let secs = |name: &str| cc.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.as_ref()?.parse::<u64>().ok());
+    secs("s-maxage").or(secs("max-age")).or_else(|| expires_in(headers))
 }
 
 /// What to do with an origin response.
@@ -479,7 +493,7 @@ pub fn judge(path: &str, status: StatusCode, headers: &HeaderMap, policy: &Polic
         return (Decision::Bypass, "vary");
     }
     // of a lifetime the origin gave, what the caches before this one used up is gone
-    let stated = secs("s-maxage").or(secs("max-age")).or_else(|| expires_in(headers)).map(|t| t.saturating_sub(given_age(headers)));
+    let stated = stated_lifetime(headers).map(|t| t.saturating_sub(given_age(headers)));
     if ttl.is_none() && stated.is_none() && policy.stated_only {
         return (Decision::Bypass, "no_lifetime");
     }
@@ -542,19 +556,92 @@ pub struct Cache {
     purge_log: Mutex<PurgeLog>,
 }
 
-/// Purges counted, and for each zone the count and time of its last one.
+/// The latest purges, counted, and what each was to take.
 #[derive(Default)]
 struct Purges {
     count: u64,
     /// The count when everything was last forgotten.
     all: u64,
-    zones: HashMap<String, (u64, Instant)>,
+    latest: std::collections::VecDeque<PurgeMade>,
+    /// For the purges no longer in `latest`, by zone: the count and time of
+    /// the last. They are taken to have named everything of the zone.
+    before: HashMap<String, (u64, Instant)>,
+}
+
+struct PurgeMade {
+    n: u64,
+    at: Instant,
+    zone_id: String,
+    takes: Takes,
+}
+
+/// What a purge takes of its zone.
+enum Takes {
+    All,
+    /// URLs, or with `true` prefixes, in [`purge_form`].
+    Urls(Vec<String>, bool),
+    Tags(Vec<String>),
+}
+
+/// Purges remembered with what they name, and names remembered of one.
+const PURGES_KEPT: usize = 256;
+const PURGE_NAMES_KEPT: usize = 1000;
+
+impl Takes {
+    fn url(&self, url: &str) -> bool {
+        match self {
+            Takes::All => true,
+            Takes::Urls(wanted, prefix) => url_wanted(wanted, *prefix, url),
+            Takes::Tags(_) => false,
+        }
+    }
+    fn takes(&self, url: &str, headers: &HeaderMap) -> bool {
+        match self {
+            Takes::Tags(tags) => tags_of(headers).iter().any(|t| tags.contains(t)),
+            _ => self.url(url),
+        }
+    }
+}
+
+/// Is a kept `url` one of the purged ones (`wanted`, in [`purge_form`])?
+fn url_wanted(wanted: &[String], prefix: bool, url: &str) -> bool {
+    if prefix {
+        let url = purge_form(url, false);
+        return wanted.iter().any(|w| url.starts_with(w.as_str()));
+    }
+    let url = purge_form(url, true);
+    let path = url.split_once('?').map_or(url.as_str(), |(p, _)| p);
+    wanted.iter().any(|w| *w == url || (!w.contains('?') && w == path))
 }
 
 impl Purges {
-    /// Was nothing of the zone purged since `moment`?
-    fn none_since(&self, zone_id: &str, moment: Moment) -> bool {
-        self.all <= moment.0 && self.zones.get(zone_id).is_none_or(|(n, _)| *n <= moment.0)
+    /// Did no purge since `moment` name this entry?
+    fn spared(&self, entry: &Entry, moment: Moment) -> bool {
+        if self.count <= moment.0 {
+            return true;
+        }
+        self.all <= moment.0
+            && self.before.get(&entry.zone_id).is_none_or(|(n, _)| *n <= moment.0)
+            && !self.latest.iter().rev().take_while(|p| p.n > moment.0).any(|p| p.zone_id == entry.zone_id && p.takes.takes(&entry.url, &entry.headers))
+    }
+
+    fn add(&mut self, zone_id: Option<&str>, takes: Takes) {
+        self.count += 1;
+        let n = self.count;
+        let Some(zone_id) = zone_id else {
+            self.all = n;
+            return;
+        };
+        let takes = match takes {
+            Takes::Urls(names, _) | Takes::Tags(names) if names.len() > PURGE_NAMES_KEPT => Takes::All,
+            other => other,
+        };
+        self.latest.push_back(PurgeMade { n, at: Instant::now(), zone_id: zone_id.to_string(), takes });
+        while self.latest.len() > PURGES_KEPT {
+            if let Some(old) = self.latest.pop_front() {
+                self.before.insert(old.zone_id, (old.n, old.at));
+            }
+        }
     }
 }
 
@@ -568,7 +655,7 @@ pub enum Kept {
     Yes,
     /// It is compressed in a way the visitor did not ask for (see [`Cache::put`]).
     Coding,
-    /// A purge of the zone came after it was asked for.
+    /// A purge that names it came after it was asked for.
     Purged,
 }
 
@@ -581,6 +668,12 @@ impl Kept {
             Kept::Purged => Some("purged"),
         }
     }
+
+    /// Are the requests waiting for this fetch to look again, and one of
+    /// them to fetch for the others? (After a purge the next answer can be kept.)
+    pub fn look_again(self) -> bool {
+        matches!(self, Kept::Yes | Kept::Purged)
+    }
 }
 
 /// The purges recorded in the configuration that this node applied, and
@@ -592,6 +685,9 @@ pub struct PurgeLog {
     done: std::collections::VecDeque<PurgeDone>,
     /// Applied since the node last told its status.
     news: bool,
+    /// Those the configuration held when this process started: they have
+    /// nothing to take here any more.
+    before: std::collections::HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -724,6 +820,17 @@ impl Cache {
         self.purge_log.lock().unwrap().done.iter().find(|d| d.id == id).map(|d| d.objects)
     }
 
+    /// The purges the configuration held when this process started.
+    pub fn purges_before(&self, ids: impl Iterator<Item = String>) {
+        self.purge_log.lock().unwrap().before.extend(ids);
+    }
+
+    /// Has the purge `id` reached this node (nothing it names is left here)?
+    pub fn heard_of_purge(&self, id: &str) -> bool {
+        let log = self.purge_log.lock().unwrap();
+        log.before.contains(id) || log.done.iter().any(|d| d.id == id)
+    }
+
     /// The purges applied here, newest last.
     pub fn purges_done(&self) -> Vec<PurgeDone> {
         self.purge_log.lock().unwrap().done.iter().cloned().collect()
@@ -741,31 +848,26 @@ impl Cache {
     }
 
     /// Now, in the order of purges. Taken before the origin is asked and
-    /// given with its answer ([`Cache::put_since`]): when a purge of the zone
-    /// came in between, the answer may be what the purge was to take, and is
-    /// not kept.
+    /// given with its answer ([`Cache::put_since`]): when a purge that names
+    /// it came in between, the answer may be what the purge was to take, and
+    /// is not kept.
     pub fn moment(&self) -> Moment {
         Moment(self.purges.lock().unwrap().count)
     }
 
-    /// Was something of the zone purged within the last `window`?
-    pub fn purged_lately(&self, zone_id: &str, window: Duration) -> bool {
-        self.purges.lock().unwrap().zones.get(zone_id).is_some_and(|(_, at)| at.elapsed() < window)
+    /// May a purge within the last `window` have named this URL (`host/path?query`)?
+    /// One by tag always may: the tags are on the answer.
+    pub fn purged_lately(&self, zone_id: &str, url: &str, window: Duration) -> bool {
+        let purges = self.purges.lock().unwrap();
+        purges.before.get(zone_id).is_some_and(|(_, at)| at.elapsed() < window)
+            || purges.latest.iter().rev().take_while(|p| p.at.elapsed() < window).any(|p| p.zone_id == zone_id && (matches!(p.takes, Takes::Tags(_)) || p.takes.url(url)))
     }
 
     /// Count a purge (of one zone, or of everything), before anything is
     /// taken: whoever puts an entry checks the count under the lock of the
     /// tier it puts it in, so an entry is either refused or taken by the purge.
-    fn purging(&self, zone_id: Option<&str>) {
-        let mut purges = self.purges.lock().unwrap();
-        purges.count += 1;
-        let n = purges.count;
-        match zone_id {
-            Some(zone) => {
-                purges.zones.insert(zone.to_string(), (n, Instant::now()));
-            }
-            None => purges.all = n,
-        }
+    fn purging(&self, zone_id: Option<&str>, takes: Takes) {
+        self.purges.lock().unwrap().add(zone_id, takes);
     }
 
     /// Requests that miss the same key together go to the origin once: the
@@ -798,7 +900,7 @@ impl Cache {
 
     /// Forget everything, Cache Reserve included.
     pub fn clear(&self) {
-        self.purging(None);
+        self.purging(None, Takes::All);
         let mut inner = self.inner.lock().unwrap();
         inner.map.clear();
         inner.bytes = 0;
@@ -996,10 +1098,10 @@ impl Cache {
     /// Keep `entry`, asked for at `moment`, in memory, protected or on
     /// probation (see [`PROTECTED`]; one that replaces a protected entry stays
     /// protected), and with `to_disk` on disk where the disk tier takes it.
-    /// False when a purge of its zone came since: then nothing is kept.
+    /// False when a purge that names it came since: then nothing is kept.
     fn memory_put(&self, key: String, entry: Arc<Entry>, protected: bool, moment: Moment, to_disk: bool) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        if !self.purges.lock().unwrap().none_since(&entry.zone_id, moment) {
+        if !self.purges.lock().unwrap().spared(&entry, moment) {
             return false;
         }
         if let Some(disk) = self.disk.as_ref().filter(|_| to_disk) {
@@ -1093,10 +1195,11 @@ impl Cache {
         }
     }
 
-    /// Take the zone's entries whose URL `pred` names.
-    fn remove_where(&self, zone_id: &str, pred: impl Fn(&str) -> bool) -> usize {
-        self.purging(Some(zone_id));
-        let pred = |zone: &str, url: &str| zone == zone_id && pred(url);
+    /// Take the zone's entries whose URL `takes` names.
+    fn remove_where(&self, zone_id: &str, takes: &dyn Fn() -> Takes) -> usize {
+        self.purging(Some(zone_id), takes());
+        let takes = takes();
+        let pred = |zone: &str, url: &str| zone == zone_id && takes.url(url);
         let mut inner = self.inner.lock().unwrap();
         let mut gone = 0;
         inner.map.retain(|_, (e, _, _)| {
@@ -1122,7 +1225,7 @@ impl Cache {
             return 0;
         }
         let hit = |have: &[String]| have.iter().any(|t| tags.contains(t));
-        self.purging(Some(zone_id));
+        self.purging(Some(zone_id), Takes::Tags(tags.to_vec()));
         let mut inner = self.inner.lock().unwrap();
         let mut gone = 0;
         inner.map.retain(|_, (e, _, _)| {
@@ -1142,7 +1245,7 @@ impl Cache {
     }
 
     pub fn purge_zone(&self, zone_id: &str) -> usize {
-        self.remove_where(zone_id, |_| true)
+        self.remove_where(zone_id, &|| Takes::All)
     }
 
     /// Purge by full URL (`https://host/path?query`) or URL prefix.
@@ -1159,15 +1262,7 @@ impl Cache {
         if wanted.is_empty() {
             return 0;
         }
-        self.remove_where(zone_id, |url| {
-            if prefix {
-                let url = purge_form(url, false);
-                return wanted.iter().any(|w| url.starts_with(w.as_str()));
-            }
-            let url = purge_form(url, true);
-            let path = url.split_once('?').map_or(url.as_str(), |(p, _)| p);
-            wanted.iter().any(|w| *w == url || (!w.contains('?') && w == path))
-        })
+        self.remove_where(zone_id, &|| Takes::Urls(wanted.clone(), prefix))
     }
 
     /// Wait until what was handed to the disk tier is written, and what it
@@ -1538,18 +1633,18 @@ impl Disk {
                         f.write_all(&entry.body)?;
                         f.flush()
                     });
-                    if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+                    if written.is_err() {
                         let _ = std::fs::remove_file(&tmp);
                         continue;
                     }
                     let size = 4 + head_json.len() + entry.body.len();
                     {
                         let mut index = index.lock().unwrap();
-                        // purged since it was asked for: the purge did not find it in the index, it was still queued here
-                        if !purges.lock().unwrap().none_since(&entry.zone_id, moment) {
-                            if index.map.get(&key).is_none_or(|m| m.file != path) {
-                                let _ = std::fs::remove_file(&path);
-                            }
+                        // purged since it was asked for: the purge did not find it in the index, it was still queued
+                        // here (the file takes its place only after this, under the lock: an earlier copy the purge
+                        // did not name keeps its own)
+                        if !purges.lock().unwrap().spared(&entry, moment) || std::fs::rename(&tmp, &path).is_err() {
+                            let _ = std::fs::remove_file(&tmp);
                             continue;
                         }
                         index.clock += 1;
@@ -2043,6 +2138,41 @@ mod tests {
         assert!(inner.bytes <= 10 * 1600);
         assert_eq!(inner.bytes, inner.map.iter().map(|(k, (e, _, _))| slot_size(k, e)).sum::<usize>());
         assert!((0..3).all(|i| inner.map.contains_key(&format!("new{i}"))));
+    }
+
+    #[tokio::test]
+    async fn a_write_still_queued_when_its_purge_comes_never_reaches_the_disk() {
+        let dir = std::env::temp_dir().join(format!("fucf-cache-queued-{}", uuid::Uuid::new_v4().simple()));
+        let cache = Cache::with_disk(1 << 20, dir.clone(), 1 << 20).unwrap();
+        let entry = |tag: &str| {
+            let headers = h(&[("content-type", "text/css"), ("cache-tag", if tag == "old" { "old" } else { "secret" })]);
+            Entry { status: StatusCode::OK, headers, body: Bytes::from(tag.to_string()), stored: Instant::now(), ttl: Duration::from_secs(600), zone_id: "z".into(), url: "a.test/a.css".into(), piece: None }
+        };
+        let key = "https|a.test/a.css|ae=";
+        cache.put(key.into(), entry("old"));
+        cache.flush();
+        {
+            // the writer waits for the index while the next version and its purge come
+            let index = cache.disk.as_ref().unwrap().index.clone();
+            let _held = index.lock().unwrap();
+            cache.put(key.into(), entry("new"));
+            cache.purging(Some("z"), Takes::Tags(vec!["secret".into()]));
+        }
+        cache.flush();
+        cache.inner.lock().unwrap().map.clear();
+        assert_eq!(cache.lookup(key).await.unwrap().body, Bytes::from("old"), "the version the purge did not name is still whole");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // many purges on: what they named is not known any more, so all of the zone's is refused; another zone's is not
+        let moment = cache.moment();
+        for i in 0..PURGES_KEPT + 1 {
+            cache.purge_urls("z", &[format!("https://a.test/{i}")], false);
+        }
+        assert_eq!(cache.put_since(key.into(), entry("new"), moment), Kept::Purged);
+        assert_eq!(cache.put_since(key.into(), Entry { zone_id: "y".into(), ..entry("new") }, moment), Kept::Yes);
+        assert_eq!(cache.put(key.into(), entry("new")), Kept::Yes);
+        assert!(cache.purged_lately("z", "a.test/a.css", Duration::from_secs(60)) && !cache.purged_lately("y", "a.test/a.css", Duration::from_secs(60)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

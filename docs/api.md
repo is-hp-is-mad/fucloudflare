@@ -1414,7 +1414,7 @@ GET    /warp/purge_cache/{purge_id}       the same
   is kept with the copy and never sent to visitors.
 
 A purge reaches every node through the configuration. An answer whose fetch began before a purge that
-names it is not kept (nor written to disk), so a purge is not undone by a request that was under way.
+names it is not kept, in memory or on disk, so a purge is not undone by a request that was under way.
 
 **Prefetch.** `POST …/cache/prefetch` has every node that serves the zone (or only `nodes`) fetch 1 to 30
 whole URLs of the zone's proxied names now, so that the first visitor after a release or a purge finds
@@ -1437,7 +1437,8 @@ them. The answer comes when the nodes are done, after half a minute at most:
 - A purge of the zone made in the last two minutes is waited for on each node first (up to 12 seconds).
 - Each node fetches for itself, six URLs at a time and two calls at once; a node that is still at two
   earlier calls, or past its traffic limit, is `"ok": false, "error": "busy"` in `nodes`. With a
-  tiered cache the origin sees the upper tier's requests alone.
+  tiered cache the nodes go through the upper tier as ever, but for a minute after a purge that may
+  name the URL each asks the origin itself (the upper tier may not have heard of the purge yet).
 - With an accelerate node, names it hands to a full node are not fetched (`failed`, status 503).
 
 **Why not cached.** The request log's `cache_reason` ([Request log](#request-log)) says of every request that
@@ -1453,7 +1454,7 @@ What the edge answered by itself (a block, a redirect rule) is left out.
 | `page_as_file` | HTML or JSON on a static file's path (Cache Deception Armor) |
 | `no_store`, `private`, `no_cache` | the origin's `Cache-Control` |
 | `no_lifetime` | the rule caches only what the origin gives a lifetime (`bypass_by_default`), and it gave none; a Worker's answer without one |
-| `expired` | a lifetime of 0, or used up (`Age`) in the caches before this one |
+| `expired` | a lifetime of 0, or an `Expires` already past |
 | `set_cookie`, `vary` | the answer sets a cookie; its `Vary` names more than `Accept-Encoding` and the rule's `cache_key_headers` |
 | `status` | a status that is not cached, or that the rule says not to |
 | `encoding` | a `Content-Encoding` the visitor did not ask for |
@@ -1468,7 +1469,8 @@ What the edge answered by itself (a block, a redirect rule) is left out.
 
 More of the cache:
 
-- The `Age` an answer comes with counts: `max-age=600` with `Age: 500` is kept for 100 seconds.
+- The `Age` an answer comes with counts: `max-age=600` with `Age: 500` is kept for 100 seconds. An `Age` past
+  the lifetime itself is ignored: the cache before this one keeps by other terms than it tells.
 - A `304` that no longer lets the copy be kept (`private`, `no-store`) ends it: this visitor still gets it
   (`BYPASS`), the next request goes to the origin.
 - A stream of events (`text/event-stream`) is passed on as it comes and never kept, whatever the rules say.
@@ -1497,8 +1499,8 @@ More of the cache:
   `Cache-Control`. A copy whose `Cache-Control` has `must-revalidate` or `proxy-revalidate` is never
   answered stale this way: the visitor gets the origin's error. A cache rule's `stale_if_error` and
   `stale_while_revalidate` set both times for what it matches, up to 7 days.
-- A connection lost after the request was sent: `GET`, `HEAD`, `OPTIONS` and `TRACE` without a body are sent once
-  more; anything else is not sent again, to this address or the next one, or through a fallback tunnel,
+- A connection lost after the request was sent: `GET`, `HEAD` and `OPTIONS` (whose body, if any, is still at
+  hand) are sent once more; anything else is not sent again, to this address or the next one, or through a fallback tunnel,
   since the origin may have acted on it (the visitor gets the error).
 - Cache rules decide what is cached (see [Rules](#rules)); their `ignore_query` keeps one copy per path.
 - Cache Deception Armor (zone setting `cache_deception_armor`, `on` by default; `off` caches as before
@@ -1888,10 +1890,11 @@ A cache rule's times (all optional; they count only with `cache: true`):
   `404`, `410`).
 - `stale_while_revalidate` (0 to 604800 s): an expired copy goes out for that long while a new one is fetched in
   the background, in place of the origin's own directive; 0 never. `stale_if_error` (0 to 604800 s): the same
-  while the origin fails, in place of the usual day. The origin's `must-revalidate` still stands unless the
-  rule has an `edge_ttl`. Both are read when a copy is found, so a change counts for what is kept already.
+  while the origin fails, in place of the usual day. The origin's `must-revalidate` stands against both unless
+  the rule has an `edge_ttl`. Both are read when a copy is found, so a change counts for what is kept already.
 - `browser_ttl` (0 to 31536000 s): the `Cache-Control` visitors get (`public, max-age=N`; for 0 `public, max-age=0,
-  must-revalidate`), `Expires` and `Age` taken off; before the zone setting `browser_cache_ttl`.
+  must-revalidate`), `Expires` and `Age` taken off; before the zone setting `browser_cache_ttl`. It is for
+  visitors alone: the copies on the nodes keep the origin's lifetime.
 - Set these once every node runs a build that knows them: an earlier node drops a
   field it does not know when it reads the rule, and caches as without it.
 
@@ -2868,7 +2871,9 @@ HIT`); its logs, counters and Analytics Engine points are not written then.
   edge alone; the second is not sent to visitors). Never kept: `private`, `no-store`, `no-cache`, `Set-Cookie`, a
   `Vary` on more than `Accept-Encoding`, answers behind Access or to a request with `Authorization`. An answer
   that says nothing is not kept, whatever its path or a cache rule says. A cache rule with `cache: false` still
-  keeps the edge from caching, and rules' key fields and stale times count.
+  keeps the edge from caching, and a rule's `ignore_query`, `cache_key_headers`, `cache_key_cookies`,
+  `stale_while_revalidate` and `stale_if_error` count; its other times and the zone's `browser_cache_ttl` do not:
+  the script says how long, for the edge and for browsers.
 - An answer that depends on who asks (a cookie, the country, a header) must not be marked `public`, or the
   first visitor's is everybody's.
 - A visitor who asks for part of it (`Range`, `HEAD`, `If-None-Match`) is answered from the whole answer: the script
@@ -2876,7 +2881,9 @@ HIT`); its logs, counters and Analytics Engine points are not written then.
 - A purge by URL, prefix, host, tag (`Cache-Tag`) or of everything takes these copies too. Every change of the
   code, the vars or the bindings starts afresh, unless `"cross_version_cache": true`.
 - `stale-while-revalidate` (up to 7 days here) answers with the old copy while the script runs in the background;
-  when the script throws or runs over its limits, a copy expired less than a day ago is answered (`STALE`).
+  when the script throws, runs over its limits or answers a `5xx`, a copy expired less than a day ago is
+  answered (`STALE`).
+- Switch it on once every node runs a build that knows it: a script saved through an earlier node loses the setting.
 
 **Uploading.** A Worker here is one file: `export default { ... }`, esbuild's closing
 `export { name as default };`, or `addEventListener("fetch", ...)`; there is no module loader, so any other

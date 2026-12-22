@@ -92,7 +92,7 @@ impl Edge {
         }
         let until = tokio::time::Instant::now() + ALL_WITHIN;
         let purged = tokio::time::timeout(PURGE_WITHIN, async {
-            while !purges.iter().all(|id| self.cache.purged(id).is_some()) {
+            while !purges.iter().all(|id| self.cache.heard_of_purge(id)) {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         });

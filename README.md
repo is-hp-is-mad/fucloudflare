@@ -675,9 +675,9 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
   （面板：域名 → 缓存 → 缓存分析）。数据就是各节点内存里的请求日志，看的时候才拉，平时不多记也不同步。
 - 预热：`POST /zones/{id}/cache/prefetch`（`{"files": [URL…]}`，一次最多 30 个；面板：域名 → 缓存 → 预热）让服务这个域名的每个节点先把这些地址取回来存好，回答每个节点存下没有、为什么没存。
   只有照规则能缓存的才会存；不受防火墙、限速、人机验证和等候室影响，不进统计；要登录（Access）、客户端证书或签名才能看的取不到，也不会进缓存。刚做过清除时先等清除到了各节点再取。
-- 清除途中的请求：清除之前就开始回源的应答不再存进缓存，不会把刚清掉的旧内容又存回去。
-- 源站应答带 `Age` 时，缓存时间扣掉它已经在别的缓存里待过的时间；续期的 `304` 改口说 `private` / `no-store` 时旧副本作废；事件流（`text/event-stream`）一律边收边发、不缓存。
-- 回源的连接在请求发出之后断开：没有请求体的 `GET` / `HEAD` / `OPTIONS` / `TRACE` 再发一次；其他方法不再重发（换地址、换隧道也不重发），因为源站可能已经处理了，避免同一笔提交执行两次。
+- 清除途中的请求：清除之前就开始回源的、被这次清除点到的应答不再存进缓存（内存和磁盘都是），不会把刚清掉的旧内容又存回去。
+- 源站应答带 `Age` 时，缓存时间扣掉它已经在别的缓存里待过的时间（`Age` 比缓存时间还长的照旧按缓存时间算）；续期的 `304` 改口说 `private` / `no-store` 时旧副本作废；事件流（`text/event-stream`）一律边收边发、不缓存。
+- 回源的连接在请求发出之后断开：`GET` / `HEAD` / `OPTIONS` 再发一次；其他方法不再重发（换地址、换隧道也不重发），因为源站可能已经处理了，避免同一笔提交执行两次。
   `ignore_query` 在 Rulesets API 里不显示，经它修改规则时保持原样。
 - 自定义缓存键：缓存规则的 `cache_key_headers`（请求头名）和 `cache_key_cookies`（Cookie 名）让这些值也进缓存键，每个取值各存一份，
   适合按语言、设备或 Cookie 里的实验分组返回不同内容的源站。各最多 8 个名字；请求头名不区分大小写（存成小写），Cookie 名区分大小写；
@@ -759,7 +759,7 @@ export default {
 
 - **隔离**：每个请求（以及每封邮件、每次定时触发）都新建一个 JS 上下文，上一个请求留下的全局变量、模块顶层变量、改过的原型、没结束的 Promise 到下一个请求都不在，两个脚本之间也什么都不共享。这是有意的：Boa 0.22 解析出的脚本绑在创建它的上下文（realm 和字符串表）上，不能跨上下文复用；只重置 realm 的话，新 realm 照样要建全部内置对象，前置脚本和用户脚本照样要重新编译，还会把上一个请求没跑完的任务带进下一个请求。要跨请求保存的东西放 KV 或 D1。
 - **字节请求体**：`request.arrayBuffer()` / `request.bytes()` 原样拿到请求体的每个字节（`text()` / `json()` 照旧按 UTF-8 解码，坏的字节换成替换符）；`new Response(...)` 除了字符串还接受 `ArrayBuffer`、`Uint8Array`、`DataView` 等，构造时复制一份，二进制体不自动加 `Content-Type`。单个体不超过 16 MiB，一次执行交给边缘的字节体合计不超过 64 MiB。
-- **Worker 前面的缓存**（默认关，按脚本开：`PATCH /workers/scripts/{name}/settings` 的 `cache_options: {"enabled": true}`，面板：编辑脚本 → 缓存它的公开应答）：脚本的应答写明 `Cache-Control: public, max-age=N`（或 `s-maxage`、`CDN-Cache-Control`、`Cloudflare-CDN-Cache-Control`）时，边缘存下来直接给后面的访客，不再运行脚本——脚本里的日志、计数也就不会有。带 `Set-Cookie`、`private`、`no-store` 的应答，带 `Authorization` 的请求和 Access 后面的一律不存；没写明公开的也不存。因人而异的应答（看 Cookie、国家、请求头的）不要写 `public`。同一时刻来的多个访客只运行一次；支持 `stale-while-revalidate`（最长 7 天）；脚本出错时过期不到一天的副本顶上（`STALE`）。各种清除（含 `Cache-Tag`）对它一样有效；改代码、变量或绑定后从头存，`cross_version_cache: true` 时沿用。
+- **Worker 前面的缓存**（默认关，按脚本开：`PATCH /workers/scripts/{name}/settings` 的 `cache_options: {"enabled": true}`，面板：编辑脚本 → 缓存它的公开应答）：脚本的应答写明 `Cache-Control: public, max-age=N`（或 `s-maxage`、`CDN-Cache-Control`、`Cloudflare-CDN-Cache-Control`）时，边缘存下来直接给后面的访客，不再运行脚本——脚本里的日志、计数也就不会有。带 `Set-Cookie`、`private`、`no-store` 的应答，带 `Authorization` 的请求和 Access 后面的一律不存；没写明公开的也不存。因人而异的应答（看 Cookie、国家、请求头的）不要写 `public`。同一时刻来的多个访客只运行一次；支持 `stale-while-revalidate`（最长 7 天）；脚本出错或回 5xx 时过期不到一天的副本顶上（`STALE`）。缓存规则的缓存键字段和两个“过期后先给旧的”字段对它也有效。所有节点都升级之后再开。各种清除（含 `Cache-Tag`）对它一样有效；改代码、变量或绑定后从头存，`cross_version_cache: true` 时沿用。
 - **上传与打包**：脚本只能是一个文件（`export default {...}`、esbuild 生成的末尾 `export { x as default };` 或 `addEventListener`），没有模块加载器，其他 `import` / `export` 上传时就被拒（运行时自己的 `WorkflowEntrypoint`、`NonRetryableError`，以及 `export class` 这类具名导出除外，工作流的类就从这里找）。`PUT` 也接受 wrangler 那样的 `multipart/form-data`：`metadata` 部分（JSON，`main_module` 或 `body_part` 指明脚本）加上恰好一个同名的 JavaScript 部分，存下的就是这个模块本身。多个模块、wasm / 文本 / 数据模块、source map、workflow 以外的 `bindings`、`assets` 一律 400，什么都不改；变量和 KV / D1 绑定用 `PATCH /workers/scripts/{name}/settings` 设置。所以先打成一个文件：`wrangler deploy --dry-run --outdir dist` 用 esbuild 打包、不调用任何接口，再用 curl 上传 `dist/` 里的文件（例子见 `docs/api.md`）。
 - **用 wrangler 部署**：`wrangler deploy` 部署前后要问的接口都有应答（带不带 `/accounts/{id}` 都行）：`/workers/services/{name}`（`tag` 由名字算出，各节点一致；`last_deployed_from` 固定为 `"api"`）、
   `/workers/workers/{name}`、`.../secrets`（总是 `[]`）、`.../deployments`（`{"deployments": []}`）、`.../subdomain`（workers.dev 只能关）、`.../schedules`（读写的就是设置里的 `crons`）

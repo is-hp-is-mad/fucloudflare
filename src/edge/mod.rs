@@ -97,6 +97,10 @@ const INSPECT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 
 /// longer: an upload (a photo from a phone on a weak link) may come slowly.
 const INSPECT_DECLARED_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 
+/// A timeout before this is one in connecting (an answer is waited for longer):
+/// the request was not sent.
+const CONNECTING: Duration = Duration::from_secs(45);
+
 fn slow_body() -> EdgeError {
     EdgeError::new(408, "Request timeout", "the request body came too slowly")
 }
@@ -2147,17 +2151,12 @@ impl Edge {
         // fetched and while the origin fails: as the rule says, else the origin.
         // (read when a copy is found: a changed rule counts for what is kept already)
         let secs = |s: u32| Duration::from_secs(s.into());
-        let updating = |e: &cache::Entry| e.stale_within(rule.and_then(|r| r.stale_while_revalidate).map_or_else(|| cache::stale_while_revalidate(&e.headers), secs));
-        let failing = |e: &cache::Entry| {
-            e.stale_within(match rule.and_then(|r| r.stale_if_error) {
-                // the origin's `must-revalidate` stands, unless the rule replaces its lifetimes anyway
-                Some(_) if ttl_override.is_none() && cache::must_revalidate(&e.headers) => Duration::ZERO,
-                Some(s) => secs(s),
-                None => cache::stale_if_error(&e.headers),
-            })
-        };
+        // (the origin's `must-revalidate` stands against the rule, unless that replaces its lifetimes anyway)
+        let ruled = |s: Option<u32>, e: &cache::Entry| s.map(|s| if ttl_override.is_none() && cache::must_revalidate(&e.headers) { Duration::ZERO } else { secs(s) });
+        let updating = |e: &cache::Entry| e.stale_within(ruled(rule.and_then(|r| r.stale_while_revalidate), e).unwrap_or_else(|| cache::stale_while_revalidate(&e.headers)));
+        let failing = |e: &cache::Entry| e.stale_within(ruled(rule.and_then(|r| r.stale_if_error), e).unwrap_or_else(|| cache::stale_if_error(&e.headers)));
         // what a purge from here on takes is not to come back with this request's answer
-        let moment = self.cache.moment();
+        let mut moment = self.cache.moment();
         let conditional = Conditional::of(&headers);
         // `Range: bytes=0-` (all of it, as browsers ask for media) is the whole object.
         let open_range = conditional.range.as_ref().is_some_and(|r| r.as_bytes().eq_ignore_ascii_case(b"bytes=0-")) && conditional.if_range.is_none();
@@ -2208,7 +2207,9 @@ impl Edge {
                     cache::Join::Lead(guard) => fill = Some(guard),
                     cache::Join::Wait(mut done) => {
                         waited += 1;
-                        if tokio::time::timeout(cache::FILL_WAIT, done.changed()).await.is_ok() {
+                        let over = tokio::time::timeout(cache::FILL_WAIT, done.changed()).await.is_ok();
+                        moment = self.cache.moment();
+                        if over {
                             continue;
                         }
                         // the other fetch takes too long: on to the origin without it
@@ -2266,7 +2267,7 @@ impl Edge {
         let breaker = format!("{}|{}", zone.zone.id, info.host);
         let mut tunnel_now = tunnel_route.as_ref().is_some_and(|r| r.only || self.tunnels.tripped(&breaker));
         // (just after a purge the upper tier may not have heard of it yet, and would answer with what it was to take)
-        let upper_tier = leg != Leg::ForNode && !self.cache.purged_lately(&zone.zone.id, PURGE_REACHES_ALL);
+        let upper_tier = leg != Leg::ForNode && !self.cache.purged_lately(&zone.zone.id, &format!("{}{uri}", info.host), PURGE_REACHES_ALL);
         // A tier fetch (crate::edge::tierfetch): the full node a hand-over would go to
         // stands in for the origin. When there is none, an expired copy may still do.
         let (mut tier_node, mut no_tier) = (None, None);
@@ -2454,8 +2455,9 @@ impl Edge {
                         continue;
                     }
                     // (a timeout well before the answer's limit is one in connecting)
-                    fall_back = replayable && tunnel::falls_back(&e, asked.elapsed() < Duration::from_secs(45), repeat);
-                    if lost && !fall_back && tunnel_route.is_some() {
+                    // (a WebSocket is not opened twice at the origin, but may be through the tunnel)
+                    fall_back = replayable && tunnel::falls_back(&e, asked.elapsed() < CONNECTING, repeatable(&origin_method));
+                    if lost && replayable && !fall_back && tunnel_route.is_some() {
                         // not sent twice, but the next one goes through the tunnel
                         self.tunnels.trip(&breaker);
                     }
@@ -2560,7 +2562,11 @@ impl Edge {
                     merged.insert(name, v.clone());
                 }
             }
-            let (decision, not_kept) = cache::judge(&info.path, entry.status, &merged, &policy);
+            let (mut decision, not_kept) = cache::judge(&info.path, entry.status, &merged, &policy);
+            // a 304 that says nothing of lifetimes, for a copy whose `Expires` is over: as long as the first time
+            if not_kept == "expired" && ![header::CACHE_CONTROL, header::EXPIRES].iter().any(|h| resp.headers().contains_key(h)) {
+                decision = Decision::Store(entry.ttl);
+            }
             let renewed = cache::Entry {
                 status: entry.status,
                 headers: merged,
@@ -2580,15 +2586,12 @@ impl Edge {
                 return Ok(out);
             }
             let mut out = cached_response(&renewed, &method, &conditional, "REVALIDATED");
-            match self.cache.put_since(key, renewed, moment).why() {
-                Some(why) => {
-                    out.extensions_mut().insert(cache::Why(why));
-                }
-                None => {
-                    if let Some(fill) = fill.as_mut() {
-                        fill.kept();
-                    }
-                }
+            let kept = self.cache.put_since(key, renewed, moment);
+            if let Some(why) = kept.why() {
+                out.extensions_mut().insert(cache::Why(why));
+            }
+            if let Some(fill) = fill.as_mut().filter(|_| kept.look_again()) {
+                fill.kept();
             }
             return Ok(out);
         }
@@ -2674,7 +2677,7 @@ impl Edge {
                     moment,
                 );
                 why = kept.why();
-                if let Some(fill) = fill.as_mut().filter(|_| kept == cache::Kept::Yes) {
+                if let Some(fill) = fill.as_mut().filter(|_| kept.look_again()) {
                     fill.kept();
                 }
                 full(data)
@@ -3515,7 +3518,7 @@ impl Edge {
         });
         // how long browsers may keep the answer, where a cache rule says so
         let browser_rule = Some(zone)
-            .filter(|z| worker.is_none() && z.cache_rules.iter().any(|(r, _)| r.browser_ttl.is_some()))
+            .filter(|z| worker.is_none() && !internal && z.cache_rules.iter().any(|(r, _)| r.browser_ttl.is_some()))
             .and_then(|z| z.cache_rules.iter().find(|(_, e)| e.matches(&info)))
             .and_then(|(r, _)| r.browser_ttl);
         // rate limits that count answers by their status need the request once the answer is there
@@ -3579,7 +3582,12 @@ impl Edge {
             }
         }
         let browser_ttl = u64::from(settings.browser_cache_ttl);
-        let cacheable = resp.headers().get("fcf-cache-status").is_some_and(|label| label != "DYNAMIC" && label != "BYPASS" && label != "NONE");
+        // (what may be kept, though this one time it was not, counts too)
+        let may_be_kept = resp.extensions().get::<cache::Why>().is_some_and(|w| matches!(w.0, "too_large" | "encoding" | "purged"));
+        let cacheable = may_be_kept || resp.headers().get("fcf-cache-status").is_some_and(|label| label != "DYNAMIC" && label != "BYPASS" && label != "NONE");
+        // not to another node of the fleet, which would keep the answer by it (it tells its own visitors), nor for a
+        // Worker whose cache is on: its answers say themselves what a browser may do
+        let cacheable = cacheable && !internal && !worker.is_some_and(|w| workercache::on(w));
         let told = match browser_rule {
             Some(0) => Some("public, max-age=0, must-revalidate".to_string()),
             Some(ttl) => Some(format!("public, max-age={ttl}")),

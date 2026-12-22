@@ -1998,6 +1998,7 @@ async fn open_reserve(cache: &edge::cache::Cache, args: &Args, dir: PathBuf, dis
 async fn apply_purges(store: Arc<store::Store>, cache: Arc<edge::cache::Cache>) {
     let mut changes = store.subscribe();
     let mut seen: std::collections::HashSet<String> = store.snapshot().purges.iter().map(|p| p.id.clone()).collect();
+    cache.purges_before(seen.iter().cloned());
     while changes.changed().await.is_ok() {
         for op in &store.snapshot().purges {
             // (the node the API asked has applied it already)

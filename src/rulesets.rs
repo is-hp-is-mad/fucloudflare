@@ -799,6 +799,15 @@ impl Mapped for CacheRule {
             match ttl.get("status_code_ttl") {
                 None | Some(Value::Null) => {}
                 Some(list) => {
+                    // (what the stored type does not know is refused here, not dropped)
+                    for (i, one) in list.as_array().into_iter().flatten().enumerate() {
+                        let Some(one) = one.as_object() else { continue };
+                        let path = format!("{}[{i}]", at(&path, "status_code_ttl"));
+                        only(one, &["status_code", "status_code_range", "value"], &path)?;
+                        if let Some(range) = maybe(one, "status_code_range", &path)? {
+                            only(range, &["from", "to"], &at(&path, "status_code_range"))?;
+                        }
+                    }
                     if let Err(e) = serde_json::from_value::<Vec<crate::items::StatusTtl>>(list.clone()) {
                         return invalid(format!("{}: {e}", at(&path, "status_code_ttl")));
                     }

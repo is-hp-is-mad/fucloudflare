@@ -56,14 +56,14 @@ fn effective(headers: &HeaderMap) -> (HeaderMap, bool) {
 }
 
 /// What to do with an answer of the script, and why it is not kept.
-fn judge(path: &str, status: StatusCode, headers: &HeaderMap) -> (Decision, &'static str) {
+fn judge(path: &str, status: StatusCode, headers: &HeaderMap, keyed: &[String]) -> (Decision, &'static str) {
     let (said, targeted) = effective(headers);
     if !targeted && !cache::says_public(&said) {
         // (`private` and the like name themselves)
         let (_, why) = cache::judge("/", status, &said, &cache::Policy { armor: true, ..Default::default() });
         return (Decision::Dynamic, if why.is_empty() || why == "not_static" { "not_public" } else { why });
     }
-    cache::judge(path, status, &said, &cache::Policy { force: true, stated_only: true, ..Default::default() })
+    cache::judge(path, status, &said, &cache::Policy { force: true, stated_only: true, keyed, ..Default::default() })
 }
 
 /// The digest of a script that keeps its versions apart, remembered as long
@@ -115,11 +115,29 @@ pub(super) async fn answer(edge: &Arc<Edge>, snap: &Arc<Snapshot>, zone: &ZoneSn
         Some(c) if c.cross_version_cache => String::new(),
         _ => format!("@{}", edge.worker_digests.of(script)),
     };
-    let path = if settings.cache_ignore_tracking_params { cache::without_tracking(&uri) } else { std::borrow::Cow::Borrowed(uri.as_str()) };
-    let key = cache::cache_key(info.ssl, &info.host, &path, &format!("\u{1e}w{}{version}", script.name), headers);
+    // a cache rule may keep one copy whatever the query string, and one per value of the headers and cookies it names
+    let by_rule = rule.map(|r| super::cachekey::part(&r.cache_key_headers, &r.cache_key_cookies, headers)).unwrap_or_default();
+    let path = if rule.is_some_and(|r| r.ignore_query) {
+        std::borrow::Cow::Borrowed(info.path.as_str())
+    } else if settings.cache_ignore_tracking_params { cache::without_tracking(&uri) } else { std::borrow::Cow::Borrowed(uri.as_str()) };
+    let key = cache::cache_key(info.ssl, &info.host, &path, &format!("\u{1e}w{}{version}{by_rule}", script.name), headers);
+    if !by_rule.is_empty() && !super::cachekey::fits(&key) {
+        let mut resp = crate::workers::run(edge.clone(), snap.clone(), script.clone(), info, body).await?;
+        finish(&mut resp, "BYPASS", Some("long_key"));
+        return Ok(resp);
+    }
     let conditional = Conditional::of(headers);
-    let moment = edge.cache.moment();
-    let updating = |e: &cache::Entry| e.stale_within(cache::stale_while_revalidate_up_to(&effective(&e.headers).0, cache::STALE_MAX));
+    let mut moment = edge.cache.moment();
+    // how long past its expiry a copy may go out: as the rule says (unless the answer has `must-revalidate`), else the answer
+    let ruled = |s: Option<u32>, said: &HeaderMap| s.map(|s| if cache::must_revalidate(said) { Duration::ZERO } else { Duration::from_secs(s.into()) });
+    let updating = |e: &cache::Entry| {
+        let said = effective(&e.headers).0;
+        e.stale_within(ruled(rule.and_then(|r| r.stale_while_revalidate), &said).unwrap_or_else(|| cache::stale_while_revalidate_up_to(&said, cache::STALE_MAX)))
+    };
+    let failing = |e: &cache::Entry| {
+        let said = effective(&e.headers).0;
+        e.stale_within(ruled(rule.and_then(|r| r.stale_if_error), &said).unwrap_or_else(|| cache::stale_if_error(&said)))
+    };
     let (mut fallback, mut label, mut fill, mut waited) = (None, "MISS", None, 0);
     loop {
         let found = edge.cache.lookup(&key).await.filter(|e| e.zone_id == zone.zone.id && e.piece.is_none());
@@ -135,14 +153,16 @@ pub(super) async fn answer(edge: &Arc<Edge>, snap: &Arc<Snapshot>, zone: &ZoneSn
             }
             label = "EXPIRED";
         }
-        fallback = found.filter(|e| e.stale_within(cache::stale_if_error(&effective(&e.headers).0))).or(fallback);
+        fallback = found.filter(|e| failing(e)).or(fallback);
         // several visitors missing the same page: the script runs once
         if fill.is_none() && waited < 3 && !refresh {
             match edge.cache.join_fill(&key) {
                 Join::Lead(guard) => fill = Some(guard),
                 Join::Wait(mut done) => {
                     waited += 1;
-                    if tokio::time::timeout(cache::FILL_WAIT, done.changed()).await.is_ok() {
+                    let over = tokio::time::timeout(cache::FILL_WAIT, done.changed()).await.is_ok();
+                    moment = edge.cache.moment();
+                    if over {
                         continue;
                     }
                 }
@@ -166,7 +186,7 @@ pub(super) async fn answer(edge: &Arc<Edge>, snap: &Arc<Snapshot>, zone: &ZoneSn
     let (parts, body) = resp.into_parts();
     // (a Worker's answer is in memory already, whole)
     let body = body.collect().await.map_err(|e| EdgeError::new(500, "Worker threw exception", format!("reading the Worker's answer: {e}")))?.to_bytes();
-    let (decision, mut why) = judge(&info.path, parts.status, &parts.headers);
+    let (decision, mut why) = judge(&info.path, parts.status, &parts.headers, rule.map_or(&[], |r| &r.cache_key_headers));
     let mut answer = cache::Entry {
         status: parts.status,
         headers: parts.headers,
@@ -184,14 +204,15 @@ pub(super) async fn answer(edge: &Arc<Edge>, snap: &Arc<Snapshot>, zone: &ZoneSn
         resp.headers_mut().remove(header::AGE);
     }
     match decision {
-        Decision::Store(_) => match edge.cache.put_since(key, answer, moment).why() {
-            Some(not_kept) => (label, why) = ("BYPASS", not_kept),
-            None => {
-                if let Some(fill) = fill.as_mut() {
-                    fill.kept();
-                }
+        Decision::Store(_) => {
+            let kept = edge.cache.put_since(key, answer, moment);
+            if let Some(not_kept) = kept.why() {
+                (label, why) = ("BYPASS", not_kept);
             }
-        },
+            if let Some(fill) = fill.as_mut().filter(|_| kept.look_again()) {
+                fill.kept();
+            }
+        }
         Decision::Bypass => label = "BYPASS",
         Decision::Dynamic => label = "DYNAMIC",
     }
@@ -223,7 +244,7 @@ mod tests {
 
     #[test]
     fn only_what_the_script_marks_public_with_a_lifetime_is_kept() {
-        let of = |status: u16, pairs: &[(&'static str, &'static str)]| judge("/a.css", StatusCode::from_u16(status).unwrap(), &h(pairs));
+        let of = |status: u16, pairs: &[(&'static str, &'static str)]| judge("/a.css", StatusCode::from_u16(status).unwrap(), &h(pairs), &[]);
         let store = |secs| (Decision::Store(Duration::from_secs(secs)), "");
         assert_eq!(of(200, &[("cache-control", "public, max-age=60")]), store(60));
         assert_eq!(of(200, &[("cache-control", "s-maxage=30, max-age=5")]), store(30));
@@ -249,7 +270,7 @@ mod tests {
 
     #[test]
     fn a_header_for_caches_alone_stands_in_for_cache_control() {
-        let of = |pairs: &[(&'static str, &'static str)]| judge("/", StatusCode::OK, &h(pairs));
+        let of = |pairs: &[(&'static str, &'static str)]| judge("/", StatusCode::OK, &h(pairs), &[]);
         let store = |secs| (Decision::Store(Duration::from_secs(secs)), "");
         assert_eq!(of(&[("cache-control", "private"), ("cdn-cache-control", "max-age=300")]), store(300));
         assert_eq!(of(&[("cache-control", "public, max-age=9"), ("cdn-cache-control", "max-age=300"), ("cloudflare-cdn-cache-control", "max-age=7")]), store(7));

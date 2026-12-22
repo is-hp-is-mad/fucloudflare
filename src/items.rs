@@ -957,7 +957,6 @@ impl WorkerScript {
 
 /// A Worker's `cache_options`, as Cloudflare's API writes them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkerCache {
     /// Keep what the script's answers mark as public, and answer from it.
     #[serde(default)]
@@ -1395,7 +1394,6 @@ pub struct CacheRule {
 /// How long answers of some statuses are kept, as Cloudflare writes it: one
 /// `status_code`, or a `status_code_range` (either end may be left out).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StatusTtl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
@@ -1406,7 +1404,6 @@ pub struct StatusTtl {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StatusRange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<u16>,
