@@ -984,6 +984,7 @@ dependencies = [
  "clap",
  "encoding_rs",
  "flate2",
+ "h2",
  "h3",
  "h3-quinn",
  "http-body",

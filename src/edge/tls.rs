@@ -114,6 +114,12 @@ pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 /// `http/1.1` and shows the visitor's certificate, which the relay refuses.
 pub const RELAY_ALPN: &[u8] = b"fucf-relay/1";
 
+/// ALPN protocol of the same over HTTP/2: every request between two nodes
+/// for one host then goes down one connection at once. Offered before
+/// [`RELAY_ALPN`] and never alone: a node that does not know it picks
+/// `http/1.1`, and the relay goes as it always did.
+pub const RELAY_H2_ALPN: &[u8] = b"fucf-relay/2";
+
 /// The relay identity this node answers [`RELAY_ALPN`] with (see [`serve_relays`]).
 static RELAY_CERT: RwLock<Option<Arc<CertifiedKey>>> = RwLock::new(None);
 
@@ -199,7 +205,7 @@ impl ServerCertVerifier for RelayPin {
 
 /// The client configuration of relays to the other nodes of the fleet whose
 /// edge secret is `edge`: it offers [`RELAY_ALPN`] and takes only a server
-/// with the fleet's relay key. HTTP/1.1.
+/// with the fleet's relay key. HTTP/1.1 (see [`relay_h2_client_config`]).
 pub fn relay_client_config(edge: &str) -> anyhow::Result<Arc<ClientConfig>> {
     let spki = relay_spki(edge).ok_or_else(|| anyhow::anyhow!("cannot make the relay key"))?;
     let mut cfg = ClientConfig::builder_with_provider(crypto())
@@ -209,6 +215,18 @@ pub fn relay_client_config(edge: &str) -> anyhow::Result<Arc<ClientConfig>> {
         .with_no_client_auth();
     cfg.alpn_protocols = vec![RELAY_ALPN.to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
+}
+
+/// `config` (of [`relay_client_config`]) offering HTTP/2 too, for what may go
+/// over it; `only`: nothing else (gRPC needs it).
+pub fn relay_h2_client_config(config: &Arc<ClientConfig>, only: bool) -> Arc<ClientConfig> {
+    let mut cfg = (**config).clone();
+    // (the server shows the relay identity to who offers RELAY_ALPN, and picks from the others)
+    cfg.alpn_protocols = vec![RELAY_H2_ALPN.to_vec(), RELAY_ALPN.to_vec()];
+    if !only {
+        cfg.alpn_protocols.push(b"http/1.1".to_vec());
+    }
+    Arc::new(cfg)
 }
 
 /// The self-signed certificate that answers a TLS-ALPN-01 challenge for
@@ -504,7 +522,7 @@ pub fn server_config_with_resolver(store: Arc<Store>) -> anyhow::Result<(Arc<Ser
 /// verifier (or none) instead of the one of `--mtls-ca`.
 pub fn server_config_verifying(store: Arc<Store>, client_auth: Option<Arc<dyn ClientCertVerifier>>) -> anyhow::Result<(Arc<ServerConfig>, Arc<CertResolver>)> {
     let (mut cfg, resolver) = base_server_config(store, client_auth)?;
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg.alpn_protocols = vec![RELAY_H2_ALPN.to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok((Arc::new(cfg), resolver))
 }
 

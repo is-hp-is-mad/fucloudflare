@@ -120,7 +120,7 @@ fn given_age(headers: &HeaderMap) -> u64 {
 fn stated_lifetime(headers: &HeaderMap) -> Option<u64> {
     let cc = directives(headers);
     let secs = |name: &str| cc.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.as_ref()?.parse::<u64>().ok());
-    secs("s-maxage").or(secs("max-age")).or_else(|| expires_in(headers))
+    secs("s-maxage").or(secs("max-age")).or_else(|| expires_in(headers).filter(|_| !targeted(headers)))
 }
 
 /// What to do with an origin response.
@@ -133,9 +133,63 @@ pub enum Decision {
     Dynamic,
 }
 
+/// Headers that speak to caches alone (RFC 9213), the most specific first:
+/// where an answer has one, it stands in for `Cache-Control` and `Expires`
+/// here, and those are the browser's. The first is for this edge and goes to
+/// no visitor (see [`for_visitor`]); the second goes on, to a CDN in front.
+pub const TARGETED: [&str; 2] = ["cloudflare-cdn-cache-control", "cdn-cache-control"];
+
+/// The header of [`TARGETED`] the cache goes by, if the answer has one that says something.
+fn targeted_by(headers: &HeaderMap) -> Option<&'static str> {
+    TARGETED.into_iter().find(|name| headers.get_all(*name).iter().any(|v| v.to_str().is_ok_and(|v| !v.trim().is_empty())))
+}
+
+/// Does the answer tell caches something of their own (see [`TARGETED`])?
+pub fn targeted(headers: &HeaderMap) -> bool {
+    targeted_by(headers).is_some()
+}
+
+/// Take out what is for this edge alone, before an answer goes to a visitor
+/// (another node of the fleet still gets it: it keeps the answer by it).
+pub fn for_visitor(headers: &mut HeaderMap) {
+    headers.remove(TARGETED[0]);
+}
+
+/// The freshness headers of a kept copy the origin just confirmed with a
+/// `304`: those the `304` carries take the place of the copy's. One for
+/// caches alone that the `304` leaves out stays, unless what it says to
+/// browsers changed too: then the origin's word is a new one, and whole.
+pub fn renew(kept: &mut HeaderMap, confirmed: &HeaderMap) {
+    kept.remove(header::AGE);
+    let changed = confirmed.contains_key(header::CACHE_CONTROL) && confirmed.get(header::CACHE_CONTROL) != kept.get(header::CACHE_CONTROL);
+    if changed || targeted(confirmed) {
+        for name in TARGETED {
+            kept.remove(name);
+        }
+    }
+    for name in ["cache-control", "expires", "etag", "last-modified", "date", "age"].into_iter().chain(TARGETED) {
+        if confirmed.contains_key(name) {
+            kept.remove(name);
+            for v in confirmed.get_all(name) {
+                kept.append(name, v.clone());
+            }
+        }
+    }
+}
+
+/// Does a `304` say anything about how long its answer keeps?
+pub fn states_freshness(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::CACHE_CONTROL) || headers.contains_key(header::EXPIRES) || targeted(headers)
+}
+
+/// What the origin tells caches: `Cache-Control`, or what stands in for it (see [`TARGETED`]).
 fn directives(headers: &HeaderMap) -> Vec<(String, Option<String>)> {
+    directives_of(headers, targeted_by(headers).unwrap_or("cache-control"))
+}
+
+fn directives_of(headers: &HeaderMap, name: &str) -> Vec<(String, Option<String>)> {
     headers
-        .get_all(header::CACHE_CONTROL)
+        .get_all(name)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
@@ -146,9 +200,9 @@ fn directives(headers: &HeaderMap) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// The `max-age` a response declares, if any.
+/// The `max-age` a response declares to browsers, if any.
 pub fn max_age(headers: &HeaderMap) -> Option<u64> {
-    directives(headers).into_iter().find(|(k, _)| k == "max-age").and_then(|(_, v)| v?.parse().ok())
+    directives_of(headers, "cache-control").into_iter().find(|(k, _)| k == "max-age").and_then(|(_, v)| v?.parse().ok())
 }
 
 /// For how long past its freshness an answer may still be served while a new
@@ -382,6 +436,15 @@ fn candidates(key: &str) -> Vec<String> {
     out
 }
 
+/// `key` as that of a visitor who takes every coding: [`candidates`] of it
+/// are all the copies there may be of the object.
+pub(super) fn every_coding(key: &str) -> String {
+    match key.rsplit_once(ENC_SEP) {
+        Some((head, _)) => format!("{head}|{ENC}{}", BUCKET_CODINGS.join(",")),
+        None => key.to_string(),
+    }
+}
+
 /// Whether `path` names a file of one of the extensions cached by default.
 /// With `armor` (Cache Deception Armor), the way an origin may read the
 /// path counts: a last segment's `;parameters` are not part of its name
@@ -422,6 +485,9 @@ pub struct Policy<'a> {
     /// The request headers a cache rule made part of the key (lower case),
     /// which the origin's `Vary` may name too.
     pub keyed: &'a [String],
+    /// The request headers the zone keeps copies by where an answer names
+    /// them in `Vary` (`cache_vary_headers`, see crate::edge::vary).
+    pub varies: &'a [String],
     /// Cache Deception Armor (see [`static_path`] and [`page_like`]) for what
     /// is cached for its extension alone.
     pub armor: bool,
@@ -454,7 +520,8 @@ pub fn judge(path: &str, status: StatusCode, headers: &HeaderMap, policy: &Polic
     }
     let file = static_path(path, policy.armor);
     let deceived = file && policy.armor && page_like(headers);
-    let explicit = has("public") || secs("s-maxage").is_some();
+    // (a lifetime told to caches alone means them, as `s-maxage` does)
+    let explicit = has("public") || secs("s-maxage").is_some() || (targeted(headers) && secs("max-age").is_some());
     if !(file && !deceived) && !explicit && !policy.force {
         return (Decision::Dynamic, if deceived { "page_as_file" } else { forbidden.unwrap_or("not_static") });
     }
@@ -481,15 +548,15 @@ pub fn judge(path: &str, status: StatusCode, headers: &HeaderMap, policy: &Polic
         return (Decision::Bypass, "set_cookie");
     }
     // Only `Vary` on what is part of the key is supported: `Accept-Encoding`,
-    // and the headers a cache rule added to it.
-    let vary_ok = headers
-        .get_all(header::VARY)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .all(|v| v.eq_ignore_ascii_case("accept-encoding") || policy.keyed.iter().any(|k| v.eq_ignore_ascii_case(k)));
-    if !vary_ok {
+    // the headers a cache rule added to it, and those the zone keeps copies by.
+    let by = super::vary::names_of(headers, policy.keyed);
+    if !by.iter().all(|name| super::vary::allows(policy.varies, name)) {
+        return (Decision::Bypass, "vary");
+    }
+    // An answer to other sites' pages that lets them send the visitor's cookies along
+    // may be made for that visitor: kept only where the origin or a rule says it may be.
+    let with_credentials = headers.get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"true"));
+    if !by.is_empty() && with_credentials && !explicit && !policy.force {
         return (Decision::Bypass, "vary");
     }
     // of a lifetime the origin gave, what the caches before this one used up is gone
@@ -943,7 +1010,7 @@ impl Cache {
         self.reserve().map(Reserve::usage)
     }
 
-    fn memory_get(&self, key: &str) -> Option<Arc<Entry>> {
+    pub(super) fn memory_get(&self, key: &str) -> Option<Arc<Entry>> {
         let mut inner = self.inner.lock().unwrap();
         inner.clock += 1;
         let now = inner.clock;

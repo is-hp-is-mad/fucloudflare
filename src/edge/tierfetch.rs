@@ -187,7 +187,7 @@ impl Edge {
             sni: info.host.clone(),
             host_header: info.host.clone(),
             h2: false,
-            h2_offer: false,
+            h2_offer: true,
             block_private_ips: false,
             block_fleet: false,
             relay: vec![(EDGE_TIER2_HEADER, format!("{now} {visitor} {over_tls} {} {ids} {signature}", zone.zone.id))],

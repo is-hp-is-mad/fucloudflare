@@ -10,7 +10,7 @@
 //!
 //! What is kept: only an answer that says so itself. It needs `public` or
 //! `s-maxage` in its `Cache-Control` (or a header for caches alone, see
-//! [`effective`]) and a lifetime, no `Set-Cookie`, and no `Vary` but on
+//! [`cache::TARGETED`]) and a lifetime, no `Set-Cookie`, and no `Vary` but on
 //! `Accept-Encoding`. Cloudflare also keeps a `200` that says nothing about
 //! caching for two hours; that is left out on purpose: a page that greets its
 //! visitor by name would go to everybody.
@@ -26,44 +26,25 @@ use crate::items::WorkerScript;
 use crate::store::{Snapshot, ZoneSnap};
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Response, StatusCode};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-
-/// Headers that speak to caches alone (RFC 9213), the most specific first.
-/// The first is for this edge and goes no further.
-const FOR_THIS_EDGE: HeaderName = HeaderName::from_static("cloudflare-cdn-cache-control");
-const FOR_CDNS: HeaderName = HeaderName::from_static("cdn-cache-control");
 
 /// Is the script's cache switched on?
 pub(super) fn on(script: &WorkerScript) -> bool {
     script.cache_options.as_ref().is_some_and(|c| c.enabled)
 }
 
-/// The headers the cache goes by: where the answer has a header for caches
-/// alone that is not empty, that one stands in for `Cache-Control`, and
-/// `Expires` is ignored; the visitor still gets the answer's own.
-fn effective(headers: &HeaderMap) -> (HeaderMap, bool) {
-    let said = [FOR_THIS_EDGE, FOR_CDNS].into_iter().find_map(|name| headers.get(name).filter(|v| v.to_str().is_ok_and(|v| !v.trim().is_empty())));
-    let mut out = headers.clone();
-    if let Some(value) = said {
-        out.insert(header::CACHE_CONTROL, value.clone());
-        out.remove(header::EXPIRES);
-    }
-    (out, said.is_some())
-}
-
 /// What to do with an answer of the script, and why it is not kept.
 fn judge(path: &str, status: StatusCode, headers: &HeaderMap, keyed: &[String]) -> (Decision, &'static str) {
-    let (said, targeted) = effective(headers);
-    if !targeted && !cache::says_public(&said) {
+    if !cache::targeted(headers) && !cache::says_public(headers) {
         // (`private` and the like name themselves)
-        let (_, why) = cache::judge("/", status, &said, &cache::Policy { armor: true, ..Default::default() });
+        let (_, why) = cache::judge("/", status, headers, &cache::Policy { armor: true, ..Default::default() });
         return (Decision::Dynamic, if why.is_empty() || why == "not_static" { "not_public" } else { why });
     }
-    cache::judge(path, status, &said, &cache::Policy { force: true, stated_only: true, keyed, ..Default::default() })
+    cache::judge(path, status, headers, &cache::Policy { force: true, stated_only: true, keyed, ..Default::default() })
 }
 
 /// The digest of a script that keeps its versions apart, remembered as long
@@ -131,12 +112,10 @@ pub(super) async fn answer(edge: &Arc<Edge>, snap: &Arc<Snapshot>, zone: &ZoneSn
     // how long past its expiry a copy may go out: as the rule says (unless the answer has `must-revalidate`), else the answer
     let ruled = |s: Option<u32>, said: &HeaderMap| s.map(|s| if cache::must_revalidate(said) { Duration::ZERO } else { Duration::from_secs(s.into()) });
     let updating = |e: &cache::Entry| {
-        let said = effective(&e.headers).0;
-        e.stale_within(ruled(rule.and_then(|r| r.stale_while_revalidate), &said).unwrap_or_else(|| cache::stale_while_revalidate_up_to(&said, cache::STALE_MAX)))
+        e.stale_within(ruled(rule.and_then(|r| r.stale_while_revalidate), &e.headers).unwrap_or_else(|| cache::stale_while_revalidate_up_to(&e.headers, cache::STALE_MAX)))
     };
     let failing = |e: &cache::Entry| {
-        let said = effective(&e.headers).0;
-        e.stale_within(ruled(rule.and_then(|r| r.stale_if_error), &said).unwrap_or_else(|| cache::stale_if_error(&said)))
+        e.stale_within(ruled(rule.and_then(|r| r.stale_if_error), &e.headers).unwrap_or_else(|| cache::stale_if_error(&e.headers)))
     };
     let (mut fallback, mut label, mut fill, mut waited) = (None, "MISS", None, 0);
     loop {
@@ -221,7 +200,7 @@ pub(super) async fn answer(edge: &Arc<Edge>, snap: &Arc<Snapshot>, zone: &ZoneSn
 }
 
 fn finish(resp: &mut Response<Body>, label: &'static str, why: Option<&'static str>) {
-    resp.headers_mut().remove(FOR_THIS_EDGE);
+    cache::for_visitor(resp.headers_mut());
     resp.headers_mut().insert("fcf-cache-status", HeaderValue::from_static(label));
     if let Some(why) = why {
         resp.extensions_mut().insert(Why(why));
@@ -230,13 +209,14 @@ fn finish(resp: &mut Response<Body>, label: &'static str, why: Option<&'static s
 
 /// A copy as a visitor gets it: without the header that was for this edge.
 fn given(mut resp: Response<Body>) -> Response<Body> {
-    resp.headers_mut().remove(FOR_THIS_EDGE);
+    cache::for_visitor(resp.headers_mut());
     resp
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper::header::HeaderName;
 
     fn h(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         pairs.iter().map(|(k, v)| (HeaderName::from_static(k), HeaderValue::from_static(v))).collect()

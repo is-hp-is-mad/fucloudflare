@@ -1195,6 +1195,12 @@ async fn main() -> anyhow::Result<()> {
     edge::reqlog::spawn_push(edge.clone());
     tokio::spawn(edge.clone().refresh_stale());
     let mut edge_listeners = Vec::new();
+    // Bound here (a port that is taken stops the start), served further down, once
+    // everything a request is answered with is in place: what comes meanwhile waits in
+    // the sockets' queues (see handoff). Served from the start, what other nodes relayed
+    // in the first second was not known for theirs and ended as a loop (508), and
+    // visitors had no country yet.
+    let mut serving: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> = Vec::new();
     for (what, addr, tls) in [("HTTP", &args.http_listen, false), ("HTTPS", &args.https_listen, true)] {
         if addr == "off" {
             continue;
@@ -1240,9 +1246,9 @@ async fn main() -> anyhow::Result<()> {
             };
             let alt = format!("h3=\":{}\"; ma=86400", addr.port());
             let _ = edge.alt_svc.set(alt.parse()?);
-            tokio::spawn(edge::h3::serve(quic, edge.clone()));
+            serving.push(Box::pin(edge::h3::serve(quic, edge.clone())));
         }
-        tokio::spawn(edge::serve_with_resolver(listener, edge.clone(), tls_pair, args.proxy_protocol));
+        serving.push(Box::pin(edge::serve_with_resolver(listener, edge.clone(), tls_pair, args.proxy_protocol)));
     }
     for spec in &args.proxy_listen {
         let spec = spec.trim();
@@ -1259,7 +1265,7 @@ async fn main() -> anyhow::Result<()> {
             _ => tracing::info!("native reverse proxy listening on {local}"),
         }
         edge_listeners.push(local);
-        tokio::spawn(edge::serve_proxy_with_resolver(listener, edge.clone(), None, args.proxy_protocol));
+        serving.push(Box::pin(edge::serve_proxy_with_resolver(listener, edge.clone(), None, args.proxy_protocol)));
     }
     for spec in &args.proxy_tls_listen {
         let spec = spec.trim();
@@ -1275,12 +1281,12 @@ async fn main() -> anyhow::Result<()> {
         edge_listeners.push(local);
         let (cfg, resolver) = edge::tls::server_config_with_resolver(store.clone())?;
         tokio::spawn(resolver.clone().watch());
-        tokio::spawn(edge::serve_proxy_with_resolver(
+        serving.push(Box::pin(edge::serve_proxy_with_resolver(
             listener,
             edge.clone(),
             Some((cfg, Some(resolver))),
             args.proxy_protocol,
-        ));
+        )));
     }
     for spec in &args.proxy_h3_listen {
         let spec = spec.trim();
@@ -1295,7 +1301,7 @@ async fn main() -> anyhow::Result<()> {
             .with_context(|| format!("cannot bind --proxy-h3-listen on {addr}"))?;
         let local = quic.local_addr()?;
         tracing::info!("native reverse proxy (HTTP/3) listening on udp://{local}");
-        tokio::spawn(edge::h3::serve_with_proxy(quic, edge.clone(), true));
+        serving.push(Box::pin(edge::h3::serve_with_proxy(quic, edge.clone(), true)));
     }
     let front = match args.h3_front_listen {
         Some(addr) => {
@@ -1308,7 +1314,7 @@ async fn main() -> anyhow::Result<()> {
             let front = Arc::new(edge::front::Front::new(args.h3_front_port, args.h3_front_cert.clone()));
             let _ = edge.front.set(front.clone());
             tokio::spawn(front.clone().watch());
-            tokio::spawn(edge::front::serve_with_limit(listener, edge.clone(), 4096));
+            serving.push(Box::pin(edge::front::serve_with_limit(listener, edge.clone(), 4096)));
             Some(front)
         }
         None => None,
@@ -1574,6 +1580,10 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    // the relays' keys, the panel's place, countries and storage are known: answer visitors
+    for listener in serving {
+        tokio::spawn(listener);
+    }
     // where this node is, for the fleet page; and with --auto-register, its own record
     let detect_cfg = detect::Config {
         edge_ips: args.edge_ips.clone(),

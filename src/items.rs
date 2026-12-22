@@ -224,6 +224,11 @@ pub struct Settings {
     /// with. Off by default: the origin still gets them, and a page that
     /// shows them would be served to everybody as the first visitor's.
     pub cache_ignore_tracking_params: bool,
+    /// Names of request headers (any case) an answer may name in its `Vary`
+    /// and still be kept, one copy per value (crate::edge::vary); `origin`
+    /// for files that other sites load. None by default: such answers are
+    /// not kept.
+    pub cache_vary_headers: Vec<String>,
     /// Visitors' client certificates (crate::edge::mtls): `on` refuses (403)
     /// every request that did not come with a certificate `--mtls-ca` verified.
     pub mtls: String,
@@ -321,6 +326,7 @@ impl Default for Settings {
             cache_reserve: "off".into(),
             cache_deception_armor: "on".into(),
             cache_ignore_tracking_params: false,
+            cache_vary_headers: Vec::new(),
             mtls: "off".into(),
             early_hints_links: Vec::new(),
             image_resizing: false,
@@ -383,6 +389,7 @@ impl Settings {
         }
         one_of("cache_reserve", &self.cache_reserve, &crate::edge::reserve::VALUES)?;
         one_of("cache_deception_armor", &self.cache_deception_armor, &["off", "on"])?;
+        crate::edge::vary::check(&self.cache_vary_headers).map_err(StoreError::Invalid)?;
         if !(10..=3600).contains(&self.origin_check_interval) {
             return invalid("origin_check_interval is 10 to 3600 seconds");
         }

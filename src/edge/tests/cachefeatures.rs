@@ -707,3 +707,201 @@ async fn what_browsers_are_told_is_the_visitors_alone() {
     let r = ask(&env, "/a.css").await;
     assert_eq!((seen(&r), r.header("cache-control")), ((200, "HIT"), Some("max-age=60")));
 }
+
+#[tokio::test]
+async fn an_origin_tells_the_edge_how_long_apart_from_browsers() {
+    let env = setup().await;
+    let (zone, shop) = shop(&env).await;
+    // for browsers nothing, for this edge ten minutes: kept, and a visitor hears the browser's part alone
+    shop.say("/a.css", 200, &[("cache-control", "no-store"), ("expires", "0"), ("cloudflare-cdn-cache-control", "max-age=600"), ("cdn-cache-control", "max-age=5")]);
+    let first = ask(&env, "/a.css").await;
+    let next = ask(&env, "/a.css").await;
+    assert_eq!((seen(&first), seen(&next), shop.asked("/a.css")), ((200, "MISS"), (200, "HIT"), 1));
+    for r in [&first, &next] {
+        assert_eq!((r.header("cache-control"), r.header("cloudflare-cdn-cache-control"), r.header("cdn-cache-control")), (Some("no-store"), None, Some("max-age=5")));
+    }
+    assert_eq!(env.edge.cache.get("http|shop.test/a.css|ae=").unwrap().ttl, Duration::from_secs(600));
+    // the other way round: browsers may, caches may not
+    shop.say("/b.css", 200, &[("cache-control", "public, max-age=600"), ("cdn-cache-control", "no-store")]);
+    assert_eq!((seen(&ask(&env, "/b.css").await), why(&env, "/b.css")), ((200, "BYPASS"), "no_store"));
+    // a page is kept when caches are given a lifetime, as with s-maxage; an empty header says nothing
+    shop.say("/page", 200, &[("cache-control", "private"), ("cdn-cache-control", "max-age=60")]);
+    ask(&env, "/page").await;
+    assert_eq!(seen(&ask(&env, "/page").await), (200, "HIT"));
+    shop.say("/own", 200, &[("cache-control", "private"), ("cdn-cache-control", " ")]);
+    assert_eq!((seen(&ask(&env, "/own").await), why(&env, "/own")), ((200, "DYNAMIC"), "private"));
+    // cookies are never kept, whatever it says
+    shop.say("/c.css", 200, &[("cdn-cache-control", "max-age=60"), ("set-cookie", "id=1")]);
+    assert_eq!((seen(&ask(&env, "/c.css").await), why(&env, "/c.css")), ((200, "BYPASS"), "set_cookie"));
+    // the zone's browser lifetime does not speak over an origin that told the two apart
+    env.store.update_setting(&zone, "browser_cache_ttl", json!(3600)).unwrap();
+    assert_eq!(ask(&env, "/a.css").await.header("cache-control"), Some("no-store"));
+    // (a rule that names one does)
+    rule(&env, &zone, json!({ "expression": "", "cache": true, "browser_ttl": 30 }));
+    assert_eq!(ask(&env, "/a.css").await.header("cache-control"), Some("public, max-age=30"));
+}
+
+#[tokio::test]
+async fn a_304_renews_what_an_origin_told_the_edge_alone() {
+    let env = setup().await;
+    let (_, shop) = shop(&env).await;
+    let key = "http|shop.test/a.css|ae=";
+    let ttl = || env.edge.cache.get(key).map(|e| e.ttl.as_secs());
+    shop.say("/a.css", 200, &[("cache-control", "no-cache"), ("cdn-cache-control", "max-age=60"), ("etag", "\"1\"")]);
+    ask(&env, "/a.css").await;
+    // a server that leaves the edge's header out of its 304, and says the same to browsers
+    age(&env, key, 61);
+    shop.say("/a.css", 304, &[("cache-control", "no-cache"), ("etag", "\"1\"")]);
+    assert_eq!((seen(&ask(&env, "/a.css").await), ttl()), ((200, "REVALIDATED"), Some(60)));
+    // a new lifetime
+    age(&env, key, 61);
+    shop.say("/a.css", 304, &[("cache-control", "no-cache"), ("cdn-cache-control", "max-age=90"), ("etag", "\"1\"")]);
+    assert_eq!((seen(&ask(&env, "/a.css").await), ttl()), ((200, "REVALIDATED"), Some(90)));
+    // it says something else to browsers now, and nothing to the edge: that is its word
+    age(&env, key, 91);
+    shop.say("/a.css", 304, &[("cache-control", "private"), ("etag", "\"1\"")]);
+    assert_eq!((seen(&ask(&env, "/a.css").await), ttl()), ((200, "BYPASS"), None));
+}
+
+/// The origin of `cdn.test`, which counts what it is asked and answers other
+/// sites' pages the way `kind` says.
+async fn cors(env: &Env, kind: &'static str) -> (String, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let app = axum::Router::new().fallback(move |req: AxRequest| {
+        let count = count.clone();
+        async move {
+            let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+            let origin = req.headers().get("origin").and_then(|v| v.to_str().ok()).map(str::to_string);
+            let mut b = axum::http::Response::builder().header("cache-control", "max-age=600").header("cache-tag", "fonts");
+            let known = origin.clone().filter(|o| !o.contains("stranger"));
+            match kind {
+                // always says that it varies, and repeats the origin
+                "reflects" => {
+                    b = b.header("vary", "Origin, Accept-Encoding");
+                    if let Some(o) = &origin {
+                        b = b.header("access-control-allow-origin", o);
+                    }
+                }
+                // as S3 does: not a word to requests without an Origin, or from one it does not know
+                "s3" => {
+                    if let Some(o) = &known {
+                        b = b.header("vary", "Origin, Access-Control-Request-Headers, Access-Control-Request-Method").header("access-control-allow-origin", o);
+                    }
+                }
+                "everybody" => {
+                    if origin.is_some() {
+                        b = b.header("access-control-allow-origin", "*");
+                    }
+                }
+                "credentials" => b = b.header("vary", "Origin").header("access-control-allow-credentials", "true").header("access-control-allow-origin", origin.clone().unwrap_or("-".into())),
+                other => panic!("{other}"),
+            }
+            b.body(axum::body::Body::from(format!("{n} for {}", origin.unwrap_or("-".into())))).unwrap()
+        }
+    });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let zone = env.store.create_zone("cdn.test").unwrap().id;
+    let mut r = rec("@", "A", "127.0.0.1");
+    r.proxied = true;
+    env.store.create_record(&zone, r).unwrap();
+    env.store.save_item::<OriginRule>(&zone, None, json!({ "expression": "", "origin_port": port, "priority": 100 }), true).unwrap();
+    (zone, asked)
+}
+
+/// `uri` of `cdn.test` as a page of `site` asks for it: the cache's word,
+/// the origin the answer lets use it, and the body.
+async fn from(env: &Env, site: &str, uri: &str) -> (String, String, String) {
+    let extra = if site.is_empty() { String::new() } else { format!("Origin: https://{site}\r\n") };
+    let r = send(env, "GET", "cdn.test", uri, &extra, "").await;
+    let h = |name: &str| r.header(name).unwrap_or("-").to_string();
+    (h("fcf-cache-status"), h("access-control-allow-origin"), r.body.clone())
+}
+
+fn got(status: &str, allowed: &str, body: &str) -> (String, String, String) {
+    (status.into(), allowed.into(), body.into())
+}
+
+#[tokio::test]
+async fn a_file_other_sites_load_has_a_copy_for_each_once_the_zone_says_so() {
+    let env = setup().await;
+    let (zone, asked) = cors(&env, "reflects").await;
+    // as before: not kept
+    from(&env, "a.example", "/f.woff2").await;
+    assert_eq!(from(&env, "a.example", "/f.woff2").await, got("BYPASS", "https://a.example", "2 for https://a.example"));
+    assert_eq!(why(&env, "/f.woff2"), "vary");
+    env.store.update_setting(&zone, "cache_vary_headers", json!(["Origin"])).unwrap();
+    assert_eq!(from(&env, "a.example", "/f.woff2").await.0, "MISS");
+    assert_eq!(from(&env, "b.example", "/f.woff2").await.0, "MISS");
+    assert_eq!(from(&env, "", "/f.woff2").await.0, "MISS");
+    for _ in 0..2 {
+        assert_eq!(from(&env, "a.example", "/f.woff2").await, got("HIT", "https://a.example", "3 for https://a.example"));
+        assert_eq!(from(&env, "b.example", "/f.woff2").await, got("HIT", "https://b.example", "4 for https://b.example"));
+        assert_eq!(from(&env, "", "/f.woff2").await, got("HIT", "-", "5 for -"));
+    }
+    // a purge of the URL, or by tag, takes them all
+    env.edge.cache.purge_urls(&zone, &["https://cdn.test/f.woff2".into()], false);
+    assert_eq!(from(&env, "a.example", "/f.woff2").await.0, "MISS");
+    assert_eq!(from(&env, "b.example", "/f.woff2").await.0, "MISS");
+    env.edge.cache.purge_tags(&zone, &["fonts".into()]);
+    assert_eq!(from(&env, "b.example", "/f.woff2").await.0, "MISS");
+    // the note may go (memory is short) and no copy goes to the wrong site
+    let before = asked.load(Ordering::SeqCst);
+    from(&env, "", "/f.woff2").await;
+    env.edge.cache.remove("http|cdn.test/f.woff2|ae=|vary");
+    assert_eq!(from(&env, "a.example", "/f.woff2").await, got("MISS", "https://a.example", &format!("{} for https://a.example", before + 2)));
+    // many ask at once for a file not seen before: one fetch for each site
+    let before = asked.load(Ordering::SeqCst);
+    let sites = ["a.example", "b.example", "a.example", "b.example", "a.example", "b.example"];
+    let one = |i: usize| from(&env, sites[i], "/new.woff2");
+    let all = tokio::join!(one(0), one(1), one(2), one(3), one(4), one(5));
+    for (site, (_, allowed, body)) in sites.iter().zip([all.0, all.1, all.2, all.3, all.4, all.5]) {
+        assert!(allowed == format!("https://{site}") && body.ends_with(&format!("for https://{site}")), "{site}: {allowed} {body}");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst) - before, 2);
+    // switched off again: as before
+    env.store.update_setting(&zone, "cache_vary_headers", json!([])).unwrap();
+    assert_eq!(from(&env, "a.example", "/f.woff2").await.0, "BYPASS");
+    for bad in [json!(["cookie"]), json!(["*"]), json!("origin"), json!(["origin", "Origin"])] {
+        assert!(env.store.update_setting(&zone, "cache_vary_headers", bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn an_origin_that_speaks_of_other_sites_only_to_them_is_heard_out() {
+    let env = setup().await;
+    let (zone, asked) = cors(&env, "s3").await;
+    env.store.update_setting(&zone, "cache_vary_headers", json!(["origin"])).unwrap();
+    // an ordinary visitor first, then a stranger's page: neither copy is the last word
+    assert_eq!(from(&env, "", "/i.png").await.0, "MISS");
+    assert_eq!(from(&env, "stranger.example", "/i.png").await, got("MISS", "-", "2 for https://stranger.example"));
+    assert_eq!(from(&env, "a.example", "/i.png").await, got("MISS", "https://a.example", "3 for https://a.example"));
+    assert_eq!(from(&env, "", "/i.png").await, got("HIT", "-", "1 for -"), "the first copy is still an ordinary visitor's");
+    assert_eq!(from(&env, "stranger.example", "/i.png").await.0, "HIT");
+    assert_eq!(from(&env, "a.example", "/i.png").await, got("HIT", "https://a.example", "3 for https://a.example"));
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_file_for_everybody_has_one_copy_and_one_with_credentials_none() {
+    let env = setup().await;
+    let (zone, asked) = cors(&env, "everybody").await;
+    env.store.update_setting(&zone, "cache_vary_headers", json!(["origin"])).unwrap();
+    assert_eq!(from(&env, "", "/a.js").await.0, "MISS");
+    assert_eq!(from(&env, "a.example", "/a.js").await, got("MISS", "*", "2 for https://a.example"), "the copy said nothing of other sites");
+    for site in ["a.example", "b.example", ""] {
+        assert_eq!(from(&env, site, "/a.js").await, got("HIT", "*", "2 for https://a.example"));
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+
+    let env = setup().await;
+    let (zone, _) = cors(&env, "credentials").await;
+    env.store.update_setting(&zone, "cache_vary_headers", json!(["origin"])).unwrap();
+    from(&env, "a.example", "/export.csv").await;
+    assert_eq!((from(&env, "a.example", "/export.csv").await.0.as_str(), why(&env, "/export.csv")), ("BYPASS", "vary"), "it may be made for the one whose cookies came along");
+    env.store.save_item::<CacheRule>(&zone, None, json!({ "expression": "", "cache": true, "edge_ttl": 60 }), true).unwrap();
+    from(&env, "a.example", "/export.csv").await;
+    assert_eq!(from(&env, "a.example", "/export.csv").await.0, "HIT", "unless a rule says to");
+}
