@@ -942,3 +942,50 @@ async fn a_copy_by_another_header_is_no_word_on_other_sites() {
     assert_eq!((ask("").await, ask("b.example").await), (is("HIT", "-"), is("HIT", "https://b.example")));
     assert!(asked.load(Ordering::SeqCst) <= 4);
 }
+
+#[tokio::test]
+async fn a_rule_takes_cookies_off_what_it_keeps_and_never_off_an_answer_for_one_visitor() {
+    let env = setup().await;
+    let (zone, shop) = shop(&env).await;
+    let with = |env: &Env, cookie: &'static str| {
+        let port = env.port;
+        async move {
+            let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            exchange(s, raw("GET", "shop.test", "/page", if cookie.is_empty() { "" } else { cookie }, "")).await
+        }
+    };
+    let session = [("cache-control", "max-age=60"), ("set-cookie", "sid=abc; Path=/; HttpOnly"), ("set-cookie", "lang=zh")];
+    shop.say("/page", 200, &session);
+    // a rule that says nothing of cookies: the answer keeps them and is not kept
+    rule(&env, &zone, json!({ "expression": "", "cache": true }));
+    let r = with(&env, "").await;
+    assert_eq!((seen(&r), r.header("set-cookie").is_some(), why(&env, "/page")), ((200, "BYPASS"), true, "set_cookie"));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    rule(&env, &zone, json!({ "expression": "", "cache": true, "strip_set_cookie": true }));
+    // a visitor who has that cookie already: the page may be theirs, so it goes to them as it is and stays nowhere
+    let r = with(&env, "Cookie: a=1; sid=old\r\n").await;
+    assert_eq!((seen(&r), r.header("set-cookie").is_some(), why(&env, "/page")), ((200, "BYPASS"), true, "set_cookie"));
+    // what the origin forbids to keep, and what is no page to keep, has its cookies too
+    for (status, cc) in [(200, "private"), (200, "no-store"), (302, "max-age=60"), (500, "max-age=60")] {
+        shop.say("/page", status, &[("cache-control", cc), ("set-cookie", "sid=abc")]);
+        let r = with(&env, "").await;
+        assert!(r.status == status && r.header("set-cookie") == Some("sid=abc"), "{status} {cc}");
+        assert!(env.edge.cache.get("http|shop.test/page|ae=").is_none());
+    }
+    let r = send(&env, "POST", "shop.test", "/page", "", "x=1").await;
+    assert!(r.header("set-cookie").is_some(), "a form that signs in");
+    // kept: nobody gets the cookie, the first one included
+    shop.say("/page", 200, &session);
+    let first = with(&env, "Cookie: theme=dark\r\n").await;
+    assert_eq!((seen(&first), first.header("set-cookie")), ((200, "MISS"), None));
+    let copy = env.edge.cache.get("http|shop.test/page|ae=").expect("kept");
+    assert!(!copy.headers.contains_key("set-cookie"));
+    let next = with(&env, "").await;
+    assert_eq!((seen(&next), next.header("set-cookie"), next.body == first.body), ((200, "HIT"), None, true));
+    // a page made by the visitor's cookies says so: still one visitor's
+    shop.say("/page", 200, &[("cache-control", "max-age=60"), ("vary", "Cookie"), ("set-cookie", "sid=abc")]);
+    env.edge.cache.purge_zone(&zone);
+    let r = with(&env, "").await;
+    assert_eq!((seen(&r), r.header("set-cookie"), why(&env, "/page")), ((200, "BYPASS"), Some("sid=abc"), "set_cookie"));
+}

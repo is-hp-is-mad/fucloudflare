@@ -181,6 +181,7 @@ impl Edge {
         let target = Target {
             host: addr.ip().to_string(),
             alternates: Vec::new(),
+            twin: None,
             port: addr.port(),
             // only to a node that shows the fleet's relay identity
             tls: Tls::Pinned,

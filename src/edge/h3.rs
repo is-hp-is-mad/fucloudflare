@@ -82,7 +82,12 @@ pub async fn serve_with_proxy(endpoint: quinn::Endpoint, edge: Arc<Edge>, is_pro
         let edge = edge.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let Ok(conn) = incoming.await else { return };
+            let Ok(mut connecting) = incoming.accept() else { return };
+            // (its ClientHello is in: the handshake goes on meanwhile)
+            if let Some(name) = connecting.handshake_data().await.ok().and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok()).and_then(|d| d.server_name) {
+                edge.expect_visitor(&name.to_ascii_lowercase(), connecting.remote_address().ip());
+            }
+            let Ok(conn) = connecting.await else { return };
             let peer = conn.remote_address();
             // its ClientHello, as read off its Initial packets (crate::edge::quic_hello)
             let hello = Arc::new(super::quic_hello::take(peer));

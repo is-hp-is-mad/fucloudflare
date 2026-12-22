@@ -3804,8 +3804,8 @@ async fn an_expired_chunked_object_is_answered_at_once_while_it_is_fetched_anew(
     tokio::time::sleep(Duration::from_millis(1200)).await;
     forget_chunk(&env, path, 0);
     let expired = get(&env, "example.com", path).await;
-    assert!(expired.header("fcf-cache-status") == Some("EXPIRED") && expired.body.as_bytes() == data);
-    assert_eq!(hits(), 3);
+    assert!(expired.header("fcf-cache-status") == Some("REVALIDATED") && expired.body.as_bytes() == data);
+    assert_eq!((hits(), ranges_asked(path).len()), (3, 1), "just that chunk, which says that the object is the same");
 }
 
 #[tokio::test]
@@ -4556,6 +4556,10 @@ mod websocket;
 mod cdn;
 /// Purges that meet a fetch, cache rules, Worker caching, prefetching.
 mod cachefeatures;
+
+mod bigfiles;
+
+mod dialing;
 
 /// A TLS client that names no server gets the certificate of the address it
 /// connected to (an IPv4 and an IPv6 one on the same node), also through a

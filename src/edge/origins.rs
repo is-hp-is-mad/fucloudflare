@@ -161,7 +161,7 @@ pub async fn run(edge: Arc<Edge>) {
                     if target.host != record.content && !target.alternates.contains(&record.content) {
                         continue;
                     }
-                    let target = Target { host: record.content.clone(), alternates: Vec::new(), ..target };
+                    let target = Target { host: record.content.clone(), alternates: Vec::new(), twin: None, ..target };
                     let (edge, path) = (edge.clone(), settings.origin_check_path.clone());
                     tokio::spawn(async move {
                         let outcome = ask(&edge, &target, &path).await;

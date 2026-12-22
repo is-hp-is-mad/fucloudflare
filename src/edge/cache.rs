@@ -92,6 +92,12 @@ impl Entry {
     pub fn fresh(&self) -> bool {
         self.stored.elapsed() < self.ttl
     }
+    /// Does it hold its place in memory as a fresh one does? The chunks of an
+    /// object do whatever their age: that of the object's entry counts for
+    /// them, which the origin may renew without them.
+    fn holds_place(&self) -> bool {
+        matches!(self.piece, Some(Piece::Chunk { .. })) || self.fresh()
+    }
     /// Within `window` past its expiry (or still fresh). Never for an error
     /// a rule had kept: only the origin says whether it is over.
     pub fn stale_within(&self, window: Duration) -> bool {
@@ -690,12 +696,16 @@ fn url_wanted(wanted: &[String], prefix: bool, url: &str) -> bool {
 impl Purges {
     /// Did no purge since `moment` name this entry?
     fn spared(&self, entry: &Entry, moment: Moment) -> bool {
+        self.spares(&entry.zone_id, &entry.url, &entry.headers, moment)
+    }
+
+    fn spares(&self, zone_id: &str, url: &str, headers: &HeaderMap, moment: Moment) -> bool {
         if self.count <= moment.0 {
             return true;
         }
         self.all <= moment.0
-            && self.before.get(&entry.zone_id).is_none_or(|(n, _)| *n <= moment.0)
-            && !self.latest.iter().rev().take_while(|p| p.n > moment.0).any(|p| p.zone_id == entry.zone_id && p.takes.takes(&entry.url, &entry.headers))
+            && self.before.get(zone_id).is_none_or(|(n, _)| *n <= moment.0)
+            && !self.latest.iter().rev().take_while(|p| p.n > moment.0).any(|p| p.zone_id == zone_id && p.takes.takes(url, headers))
     }
 
     fn add(&mut self, zone_id: Option<&str>, takes: Takes) {
@@ -786,7 +796,7 @@ const PASS_FOR: Duration = Duration::from_secs(10);
 /// The fetches from the origin under way, by key (see [`Cache::join_fill`]).
 #[derive(Default)]
 struct Fills {
-    running: HashMap<String, tokio::sync::watch::Receiver<()>>,
+    running: HashMap<String, Told>,
     passed: HashMap<String, Instant>,
     /// When `passed` was last cleared of what ran out.
     pruned: Option<Instant>,
@@ -798,13 +808,17 @@ struct Fills {
 /// only means that requests for it wait for one another, as for any other.
 const MAX_PASSED: usize = 8192;
 
+/// How those waiting for a fetch hear of it: when it is over (the sender is
+/// gone), or before, when its answer is passed on as it comes (crate::edge::filling).
+pub type Told = tokio::sync::watch::Receiver<Option<Arc<super::filling::Filling>>>;
+
 /// What a request that missed is to do (see [`Cache::join_fill`]).
-pub enum Join<'a> {
+pub enum Join {
     /// Fetch it: the others wait until this is dropped.
-    Lead(FillGuard<'a>),
-    /// Another request is fetching it: wait for it (the receiver's
-    /// `changed()` returns when that fetch is over), then look again.
-    Wait(tokio::sync::watch::Receiver<()>),
+    Lead(FillGuard),
+    /// Another request is fetching it: wait for it to say something (a
+    /// [`Told`] that ends: that fetch is over), then look again.
+    Wait(Told),
     /// Fetch it without the others waiting (its last fetch was not kept).
     Alone,
 }
@@ -812,21 +826,26 @@ pub enum Join<'a> {
 /// The fetch of one key by the request holding it. Dropped, it lets those
 /// waiting look again; unless [`FillGuard::kept`] was called, they then go
 /// to the origin each on their own for a while.
-pub struct FillGuard<'a> {
-    cache: &'a Cache,
+pub struct FillGuard {
+    cache: Arc<Cache>,
     key: String,
     kept: bool,
-    _done: tokio::sync::watch::Sender<()>,
+    done: tokio::sync::watch::Sender<Option<Arc<super::filling::Filling>>>,
 }
 
-impl FillGuard<'_> {
+impl FillGuard {
+    /// The answer is passed on as it comes: those waiting may have it from there.
+    pub fn publish(&self, filling: Arc<super::filling::Filling>) {
+        self.done.send_replace(Some(filling));
+    }
+
     /// What the origin answered was put in the cache: those waiting will find it.
     pub fn kept(&mut self) {
         self.kept = true;
     }
 }
 
-impl Drop for FillGuard<'_> {
+impl Drop for FillGuard {
     fn drop(&mut self) {
         let mut fills = self.cache.fills.lock().unwrap();
         fills.running.remove(&self.key);
@@ -928,6 +947,18 @@ impl Cache {
         Moment(self.purges.lock().unwrap().count)
     }
 
+    /// Did no purge name an answer with these headers since `moment`?
+    pub fn spares(&self, zone_id: &str, url: &str, headers: &HeaderMap, moment: Moment) -> bool {
+        self.purges.lock().unwrap().spares(zone_id, url, headers, moment)
+    }
+
+    /// Would [`Cache::put`] keep an answer with these headers under `key`
+    /// (its coding is one every request with that key takes)?
+    pub fn takes_coding(key: &str, headers: &HeaderMap) -> bool {
+        let coding = headers.get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap_or("?").trim().to_ascii_lowercase());
+        coding.is_none_or(|c| c == "identity" || bucket_allows(key, &c))
+    }
+
     /// May a purge within the last `window` have named this URL (`host/path?query`)?
     /// One by tag always may: the tags are on the answer.
     pub fn purged_lately(&self, zone_id: &str, url: &str, window: Duration) -> bool {
@@ -947,7 +978,7 @@ impl Cache {
     /// first leads, the others wait for it and are answered from what it
     /// kept (request collapsing). Keys whose last fetch was not kept are
     /// fetched by each request on its own for a while.
-    pub fn join_fill(&self, key: &str) -> Join<'_> {
+    pub fn join_fill(self: &Arc<Self>, key: &str) -> Join {
         let mut fills = self.fills.lock().unwrap();
         if fills.passed.get(key).is_some_and(|until| *until > Instant::now()) {
             return Join::Alone;
@@ -955,9 +986,9 @@ impl Cache {
         if let Some(rx) = fills.running.get(key) {
             return Join::Wait(rx.clone());
         }
-        let (tx, rx) = tokio::sync::watch::channel(());
+        let (tx, rx) = tokio::sync::watch::channel(None);
         fills.running.insert(key.to_string(), rx);
-        Join::Lead(FillGuard { cache: self, key: key.to_string(), kept: false, _done: tx })
+        Join::Lead(FillGuard { cache: self.clone(), key: key.to_string(), kept: false, done: tx })
     }
 
     /// Bytes and objects held, and the size it may grow to (the disk tier's
@@ -1196,7 +1227,7 @@ impl Cache {
             let inner = &mut *inner;
             // Protected entries beyond their share go back to probation, the least
             // recently used first: those used at or before `demoted` are on probation now.
-            let mut protected: Vec<(u64, usize)> = inner.map.iter().filter(|(_, (e, _, p))| *p && e.fresh()).map(|(k, (e, used, _))| (*used, slot_size(k, e))).collect();
+            let mut protected: Vec<(u64, usize)> = inner.map.iter().filter(|(_, (e, _, p))| *p && e.holds_place()).map(|(k, (e, used, _))| (*used, slot_size(k, e))).collect();
             let mut held: usize = protected.iter().map(|(_, sz)| sz).sum();
             let share = self.max_bytes / 5 * PROTECTED;
             let mut demoted = 0;
@@ -1212,7 +1243,7 @@ impl Cache {
             }
             // The order entries go in: expired first, then on probation, then
             // protected, each the least recently used first.
-            let rank = |e: &Entry, used: u64, protected: bool| (e.fresh(), protected && used > demoted, used);
+            let rank = |e: &Entry, used: u64, protected: bool| (e.holds_place(), protected && used > demoted, used);
             // Then the entries in that order (no copy of their keys is made) until 10%
             // is free, up to the last one that has to go, then all those up to it.
             let mut all: Vec<((bool, bool, u64), usize)> = inner.map.iter().map(|(k, (e, used, p))| (rank(e, *used, *p), slot_size(k, e))).collect();
@@ -2084,7 +2115,7 @@ mod tests {
 
     #[test]
     fn requests_missing_together_wait_for_the_first_unless_its_answer_was_not_kept() {
-        let cache = Cache::new(1 << 20);
+        let cache = Arc::new(Cache::new(1 << 20));
         let Join::Lead(mut lead) = cache.join_fill("k") else { panic!("the first leads") };
         let Join::Wait(done) = cache.join_fill("k") else { panic!("the second waits") };
         assert!(matches!(cache.join_fill("other"), Join::Lead(_)), "another key is its own fetch");
