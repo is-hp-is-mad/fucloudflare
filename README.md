@@ -301,7 +301,10 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
   `cf.waf.credential_check.password_leaked`（登录请求的密码在泄露密码表里，见"泄露凭据检测"）
   `fcf.signed_url.valid` `fcf.signed_url.expired`（链接带的签名有效 / 已过期，见"签名 URL"）
   `fcf.bot.ai_crawler` `fcf.bot.ai_crawler.purpose`（是不是名单里的 AI 爬虫、它的用途，见"AI 爬虫控制"）
-- 运算符：`eq ne contains matches in lt le gt ge`（及 `== != ~ < <= > >=`），`and or not`（及 `&& || !`）
+- 运算符：`eq ne contains matches wildcard in lt le gt ge`（及 `== != ~ < <= > >=`），`and or not`（及 `&& || !`）
+- 通配符只在 `wildcard`（不分大小写）和 `strict wildcard`（分大小写）里有效，和 Cloudflare 一样：`*` 代表任意文字（包括 `/`），要匹配整个值，
+  如 `http.request.uri.path wildcard "/api/rpc2/*"`；不能连写两个 `*`，星号本身写 `\*`。`eq`、`in`、`contains`、`starts_with` 里的 `*` 就是一个星号，
+  `path eq "/api/*"` 什么都匹配不到：API 保存时在 `messages` 里提醒，面板在规则旁标出来。
 - 函数：`lower() upper() url_decode() len() starts_with(x,"p") ends_with(x,"s")`
 - IP 列表：`ip.src in $office`（见下面的"IP 列表"）。
 - 空表达式匹配所有请求。
@@ -443,6 +446,30 @@ TLS 1.3 下按访客客户端的偏好选：支持它的浏览器就用它，TLS
 威胁分、HTTP 版本、`User-Agent` / `Accept` / `Accept-Language` / `Accept-Encoding` / `Sec-Fetch-Mode` 在不在、UA 是不是 curl、python 之类的工具或爬虫。
 分数里没有随机成分：威胁分相同，同一个请求在哪个节点都得同一个分。来自自家网络的搜索引擎爬虫固定 50 分（是程序，但别把它挡在外面）；只在 UA 里自称爬虫的按普通脚本算。
 这只是经验规则，没有 Cloudflare 那样的机器学习，也没有 `verified_bot` 字段：拿不准时用人机验证，别直接拦截。
+分低只说明它是程序，不说明它是坏的，见下一节。
+
+### 自动质询可疑请求，和老实的程序
+
+`bot_fight_mode`（面板“安全”页的“自动质询可疑请求”，源码 `src/edge/botfight.rs`）不用写规则，按档位处理看起来不对劲的请求：
+
+| 档位 | 处理谁 |
+|------|--------|
+| `off` | 不处理 |
+| `low`（默认） | 冒充浏览器的：无头浏览器、User-Agent 写着一种浏览器而 TLS 指纹是另一种或没有 ALPN、浏览器必带的请求头都没有 |
+| `medium` | 再加上来历不明的 GET / HEAD（没有 User-Agent、冒名搜索引擎等，Bot 分低于 20），和缺 `Sec-Fetch-Mode` 的新版 Chrome |
+| `high` | 再加上 Bot 分低于 35 的所有请求，老实的程序和 POST 也算：给只有浏览器会来的站点用 |
+
+老实报上名字的程序（User-Agent 写着 `Go-http-client/1.1`、`curl/8.5.0`、`python-requests/2.32`，或探针、SDK、webhook 自己的名字，不像浏览器也不冒名搜索引擎；没有 `Origin` 又没有 User-Agent 的 WebSocket 握手也算，很多库都不带）
+做不了给浏览器的验证，要求它验证就等于拦掉它，所以：
+
+- `low` 和 `medium` 不拦它，Bot 分再低也一样；
+- `security_level` 的 `low` / `medium` / `high` 不因为它的 IP 名声差（机房、VPN、滥用名单）而问它，`under_attack` 照旧所有人都要过；
+- 自动防火墙“按网络验证”整个 ASN 时不算它；
+- 托管规则集、漏洞虚拟补丁、限速、对它自己 IP 的封禁、你写的防火墙规则都照常对它生效。
+
+User-Agent 谁都能写，所以这不是防爬手段：以前换个生僻名字、走 HTTP/2 也能过 `medium`。不想让脚本抓页面，用 `high`，或者写规则放过接口，如
+`fcf.bot_score lt 35 and not http.request.uri.path wildcard "/api/*"` 配拦截，再给贵的页面配限速。
+安全事件里写着每次拦截的原因：哪个档位、Bot 分多少、每一项扣了几分，IP 威胁分来自哪份名单。
 
 ### DNS 响应限速与内核层封禁
 
@@ -1520,6 +1547,7 @@ WantedBy=multi-user.target
 ## 安全级别、IP 纯净度与页面内人机验证
 
 - `security_level`：`off`（`essentially_off` 在这里与它相同）/ `low`（简易：威胁分 ≥ 80 要验证）/ `medium`（中等：≥ 50）/ `high`（严格：≥ 25，含机房 IP）/ `under_attack`（受攻击模式：所有人）。
+  老实报上名字的程序不因为 IP 被要求验证（`under_attack` 除外），见"自动质询可疑请求，和老实的程序"。
   级别越高，验证要做的计算越多（17 / 18 / 19 位），对可疑环境越不宽容。`/.well-known/acme-challenge/` 和 `/cdn-cgi/` 永远不验证。
 - 威胁分（0–100，规则里写 `cf.threat_score` 或 `fcf.threat_score`）：每个节点每 12 小时拉一次 FireHOL level1/level2、Tor 出口、VPN 与机房网段
   （存在 `<数据目录>/reputation`，`FUCF_IP_REPUTATION=false` 关闭），加上按 AS 名称识别的云厂商、本机群自动封禁过的地址；内网、机群自己的地址、

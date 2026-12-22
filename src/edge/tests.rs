@@ -1799,10 +1799,21 @@ async fn bot_fight_mode_asks_what_looks_automated_without_a_rule() {
     // a JS pass lets it on
     let cleared = format!("{copied}Cookie: {}={}\r\n", waf::CLEARANCE_COOKIE, env.edge.waf.clearance_for(&env.zone, "127.0.0.1".parse().unwrap(), chrome.trim_start_matches("User-Agent: ").trim_end(), false));
     assert_eq!(send(&env, "GET", "example.com", "/bf", &cleared, "").await.status, 200);
-    // medium: scripts' GETs too, not their POSTs; the edge's own paths never
+    // medium: also the GETs of who does not say what it is, not the POSTs, and no program that does
     set("medium");
+    assert_eq!(send(&env, "GET", "example.com", "/bf", "Accept: */*\r\n", "").await.status, 403, "no User-Agent");
+    assert_eq!(send(&env, "POST", "example.com", "/hook", "", "x").await.status, 200);
+    assert_eq!(send(&env, "GET", "example.com", "/bf", "User-Agent: Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)\r\n", "").await.status, 403, "not from Google");
+    let agent = "User-Agent: Go-http-client/1.1\r\n";
+    assert_eq!(send(&env, "GET", "example.com", "/bf", agent, "").await.status, 200);
+    let ws = format!("{agent}Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n");
+    assert_ne!(send(&env, "GET", "example.com", "/ws-agent", &ws, "").await.status, 403, "an agent's WebSocket");
+    // high: every program; the edge's own paths never
+    set("high");
     assert_eq!(send(&env, "GET", "example.com", "/bf", "User-Agent: curl/8.5.0\r\nAccept: */*\r\n", "").await.status, 403);
-    assert_eq!(send(&env, "POST", "example.com", "/hook", "User-Agent: curl/8.5.0\r\n", "x").await.status, 200);
+    assert_eq!(send(&env, "POST", "example.com", "/hook", "User-Agent: curl/8.5.0\r\n", "x").await.status, 403);
+    let said = env.edge.waf.events(&env.zone, 1).remove(0).description;
+    assert!(said.starts_with("Bot fight mode high: bot score ") && said.contains("a program's User-Agent -30, no Accept-Language -15, no Accept -10"), "{said}");
     assert_eq!(send(&env, "GET", "example.com", "/cdn-cgi/fucf-trace", "User-Agent: curl/8.5.0\r\n", "").await.status, 200);
     // a skip rule lets an API through
     let skip = json!({ "expression": "http.request.uri.path eq \"/bf\"", "action": "skip" });
@@ -1811,6 +1822,68 @@ async fn bot_fight_mode_asks_what_looks_automated_without_a_rule() {
     set("off");
     assert_eq!(send(&env, "GET", "example.com", "/other", &copied, "").await.status, 200);
     assert!(env.store.update_setting(&env.zone, "bot_fight_mode", json!("max")).is_err());
+}
+
+/// A program that says what it is, is not stopped for where it comes from;
+/// what it does still counts.
+#[tokio::test]
+async fn an_agent_on_a_bad_address_is_judged_by_what_it_does() {
+    use waf::Verdict;
+    let env = setup().await;
+    let set = |name: &str, value: serde_json::Value| env.store.update_setting(&env.zone, name, value).unwrap();
+    let info = |ua: &str, path: &str, threat: i64| crate::expr::ReqInfo {
+        ip: Some("203.0.113.9".parse().unwrap()),
+        ssl: true,
+        method: "GET".into(),
+        host: "example.com".into(),
+        path: path.into(),
+        headers: vec![("user-agent".into(), ua.into()), ("upgrade".into(), "websocket".into())],
+        asn: 64500,
+        threat,
+        threat_reasons: vec!["attacker".into(), "datacenter".into()],
+        bot_score: 1,
+        ..Default::default()
+    };
+    let check = |i: &crate::expr::ReqInfo| env.edge.waf.check(&env.store.snapshot().edge_zone("example.com").unwrap(), i, None, "ray");
+    let chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    set("bot_fight_mode", json!("medium"));
+    for level in ["off", "low", "medium", "high"] {
+        set("security_level", json!(level));
+        for ua in ["Go-http-client/1.1", "komari-agent/1.0", "python-requests/2.32", "curl/8.5.0", "GitHub-Hookshot/044aadd"] {
+            assert_eq!(check(&info(ua, "/api/report", 100)), Verdict::Pass, "{ua} at {level}");
+        }
+        // who claims to be a browser is asked as before, and so is who says nothing
+        for ua in [chrome, ""] {
+            assert!(level == "off" || matches!(check(&info(ua, "/", 100)), Verdict::Challenge { .. }), "{ua:?} at {level}");
+        }
+    }
+    let said = env.edge.waf.events(&env.zone, 1).remove(0).description;
+    assert_eq!(said, "Security level high: threat score 100 (attacker, datacenter)");
+    // everybody, under attack
+    set("security_level", json!("under_attack"));
+    assert!(matches!(check(&info("Go-http-client/1.1", "/api/report", 0)), Verdict::Challenge { .. }));
+    set("security_level", json!("medium"));
+
+    // the automatic firewall's rule for a whole network leaves programs out, its bans and the zone's own rules do not
+    let net = json!({ "expression": "ip.geoip.asnum in {64500}", "action": "managed_challenge", "managed_by": crate::edge::autofw::MANAGED_BY_NETWORKS, "auto_bans": { "AS64500": 4102444800u64 } });
+    let net = env.store.save_item::<FirewallRule>(&env.zone, None, net, true).unwrap();
+    assert_eq!(check(&info("Go-http-client/1.1", "/api/report", 30)), Verdict::Pass);
+    assert!(matches!(check(&info(chrome, "/", 30)), Verdict::Challenge { click: true, .. }));
+    env.store.delete_item::<FirewallRule>(&env.zone, &net.meta.id).unwrap();
+    for (managed_by, action) in [(crate::edge::autofw::MANAGED_BY, "block"), ("", "managed_challenge")] {
+        let rule = json!({ "expression": "ip.src eq 203.0.113.9", "action": action, "managed_by": managed_by });
+        let rule = env.store.save_item::<FirewallRule>(&env.zone, None, rule, true).unwrap();
+        assert_ne!(check(&info("Go-http-client/1.1", "/api/report", 0)), Verdict::Pass, "{action}");
+        env.store.delete_item::<FirewallRule>(&env.zone, &rule.meta.id).unwrap();
+    }
+    // attacks and scanners
+    assert!(matches!(check(&info("Go-http-client/1.1", "/.env", 0)), Verdict::Block { .. }));
+    assert!(matches!(check(&info("sqlmap/1.7", "/", 0)), Verdict::Block { .. }));
+    // and rates
+    let limit = json!({ "expression": "", "threshold": 3, "period": 60, "mitigation_timeout": 60, "action": "block" });
+    env.store.save_item::<RateLimit>(&env.zone, None, limit, true).unwrap();
+    let last = (0..5).map(|_| check(&info("Go-http-client/1.1", "/api/report", 0))).last().unwrap();
+    assert!(matches!(last, Verdict::RateLimited { .. }), "{last:?}");
 }
 
 #[tokio::test]

@@ -11,7 +11,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 const html = readFileSync(new URL("../../src/panel.html", import.meta.url), "utf8");
 const block = html.slice(html.indexOf("// <rule-builder>"), html.indexOf("// </rule-builder>"));
 assert.ok(block.length > 1000, "the rule builder is in panel.html");
-const X = new Function(`${block}; return { XB_FIELDS, XB_ALIAS, XB_OPS, XB_FN, xbParse, xbGroups, xbExpr, xbCheck, xbIsNet, xbItems, xbField };`)();
+const X = new Function(`${block}; return { XB_FIELDS, XB_ALIAS, XB_OPS, XB_FN, xbParse, xbGroups, xbExpr, xbCheck, xbStar, xbStars, xbIsNet, xbItems, xbField };`)();
 const rust = readFileSync(new URL("../../src/expr.rs", import.meta.url), "utf8");
 
 test("the fields are the fields of src/expr.rs, under every name it takes", () => {
@@ -40,6 +40,8 @@ test("expressions read into groups and are written back the same", () => {
     'not starts_with(lower(http.request.uri.path), "/api") or ip.src in {192.0.2.0/24 2001:db8::/32}',
     'http.request.headers["x-api-key"] eq "" and not fcf.bot.ai_crawler',
     'http.user_agent matches "^curl/\\\\d+" and fcf.bot_score lt 30',
+    'http.request.uri.path wildcard "/api/rpc2/*" and not http.host strict wildcard "*.Example.com"',
+    'http.request.uri.path wildcard "/a\\\\*b/*"',
     'not ends_with(url_decode(http.request.uri.query), "\\"x\\\\y") and ip.geoip.asnum in {4134 9808}',
     "",
   ];
@@ -75,6 +77,7 @@ test("what src/expr.rs refuses, the editor's parser refuses too", () => {
     'http.host eq "a" garbage', 'len(http.host) contains "a"', "ip.src in $Office", "ip.src in $", "ip.src in $office-2", "ip.src in $office.x",
     "ip.src in {$office}", "ip.src eq $office", "ip.src ne $office", "http.host in $office", "ip.geoip.asnum in $office", "$office",
     "ip.src in $office $one", `ip.src in $${"x".repeat(51)}`, "ip.src eq 1.2.3.4/33", "ip.src eq 1::2::3", 'http.host eq "a', "true",
+    'http.host wildcard "a**"', 'http.host wildcard "a\\d"', "http.host wildcard", 'http.host strict "a"', 'http.host strict eq "a"', 'ip.src wildcard "10.*"', 'fcf.bot_score wildcard "1*"',
     'lower(ip.src) eq "a"', "fcf.threat_score contains \"1\"", 'http.host gt "a"', "http.host eq \"a\" and", "ip.src in {1.2.3.4", "ip.geoip.asnum eq +1",
   ]) assert.throws(() => X.xbParse(bad), undefined, bad);
   assert.throws(() => X.xbParse(`${"(".repeat(70)}ssl${")".repeat(70)}`), /64/);
@@ -100,6 +103,23 @@ test("values are checked before saving, in words", () => {
   assert.deepEqual(X.xbItems("CN, HK\nUS", X.xbField("ip.geoip.country")), ["CN", "HK", "US"]);
   assert.deepEqual(X.xbItems("Mozilla/5.0 (X11)\ncurl/8", X.xbField("http.user_agent")), ["Mozilla/5.0 (X11)", "curl/8"]);
   for (const [ip, ok] of [["192.0.2.1", true], ["::1", true], ["::ffff:192.0.2.1", true], ["2001:db8::/129", false], ["01.2.3.4", false], ["1:2:3:4:5:6:7:8:9", false]]) assert.equal(X.xbIsNet(ip), ok, ip);
+});
+
+test("a * that is compared as an asterisk is pointed out, and saving asks once more", () => {
+  for (const [src, stars] of [
+    ['http.host eq "a.example" and http.request.uri.path eq "/api/rpc2/*"', true],
+    ['http.request.uri.path in {"/b" "/a/*"}', true],
+    ['not (starts_with(http.request.uri.path, "/a/*") and ssl)', true],
+    ['http.request.uri.path contains "/a*"', true],
+    ['http.request.uri.path wildcard "/api/rpc2/*"', false],
+    ['http.request.uri.path matches "^/a.*"', false],
+    ['http.request.uri.path eq "/a"', false],
+    ["", false], ["not an expression *", false],
+  ]) assert.equal(X.xbStars(src), stars, src);
+  assert.ok(X.xbStar({ f: "http.request.uri.path", op: "eq", v: "/a/*" }) && X.xbStar({ f: "http.request.uri.path", op: "nin", v: ["/b", "/a/*"] }));
+  assert.ok(!X.xbStar({ f: "http.request.uri.path", op: "wildcard", v: "/a/*" }) && !X.xbStar({ f: "ip.src", op: "eq", v: "*" }));
+  assert.equal(X.xbCheck({ f: "http.request.uri.path", h: "", fn: "", op: "wildcard", v: "/a/*" }), "");
+  assert.match(X.xbCheck({ f: "http.request.uri.path", h: "", fn: "", op: "nswildcard", v: "/a/**" }), /两个 \*/);
 });
 
 // every field with every operator it offers, as the editor writes them

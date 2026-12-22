@@ -3688,8 +3688,12 @@ impl Edge {
         if let Some(rep) = self.reputation.get() {
             let assessment = rep.assess(ip, info.asn, &info.as_org, info.header("user-agent"));
             (info.threat, verified_crawler) = (assessment.score as i64, assessment.verified_crawler());
+            if info.threat > 0 {
+                info.threat_reasons = assessment.reasons;
+            }
         }
-        info.bot_score = botscore::score(&botscore::Signals::of(req, &info, verified_crawler));
+        let signals = botscore::Signals::of(req, &info, verified_crawler);
+        (info.bot_score, info.bot_transport) = (botscore::score(&signals), botscore::transport(&signals));
         // fcf.bot.ai_crawler (crate::edge::aibots): by the User-Agent, never a search engine at home
         info.ai_crawler = aibots::detect(info.header("user-agent"), info.asn, verified_crawler);
         info.verified_crawler = verified_crawler;

@@ -2719,6 +2719,23 @@ fn crud<T: Item>(path: &str) -> Router<Arc<ApiState>> {
         )
 }
 
+/// The answer to a rule, or a ruleset, written: with a message for each text in
+/// an expression whose `*` is compared as an asterisk ([`crate::expr::Expr::literal_stars`]),
+/// which is seldom what was meant. The rule is saved as it is.
+fn written(result: Value) -> ApiResult {
+    let mut notes: Vec<Value> = Vec::new();
+    let rules = result["rules"].as_array().map(Vec::as_slice).unwrap_or_default();
+    for src in std::iter::once(&result).chain(rules).filter_map(|r| r["expression"].as_str()) {
+        let Ok(e) = crate::expr::Expr::parse(src) else { continue };
+        notes.extend(e.literal_stars().iter().map(|s| {
+            json!({ "code": 0, "message": format!("\"{s}\" is compared as it is written: * is an asterisk there, not any text. To match a pattern use wildcard (http.request.uri.path wildcard \"/api/*\")") })
+        }));
+    }
+    let mut answer = ok(result)?;
+    answer.0["messages"] = Value::Array(notes);
+    Ok(answer)
+}
+
 async fn list_items<T: Item>(State(st): St, Path(zone_id): Path<String>, Query(q): Params) -> ApiResult {
     let items = st.store.items::<T>(&zone_id)?;
     paginated(items.iter().map(Item::public).collect(), &q, 100)
@@ -2737,7 +2754,7 @@ async fn create_item<T: Item>(State(st): St, quota: Option<axum::Extension<Route
         }
         None => st.store.save_item_async::<T>(&zone_id, None, b, true).await?,
     };
-    ok(item.public())
+    written(item.public())
 }
 
 async fn get_item<T: Item>(State(st): St, Path((zone_id, id)): Path<(String, String)>) -> ApiResult {
@@ -2745,11 +2762,11 @@ async fn get_item<T: Item>(State(st): St, Path((zone_id, id)): Path<(String, Str
 }
 
 async fn put_item<T: Item>(State(st): St, Path((zone_id, id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
-    ok(st.store.save_item_async::<T>(&zone_id, Some(&id), body(&bytes)?, true).await?.public())
+    written(st.store.save_item_async::<T>(&zone_id, Some(&id), body(&bytes)?, true).await?.public())
 }
 
 async fn patch_item<T: Item>(State(st): St, Path((zone_id, id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
-    ok(st.store.save_item_async::<T>(&zone_id, Some(&id), body(&bytes)?, false).await?.public())
+    written(st.store.save_item_async::<T>(&zone_id, Some(&id), body(&bytes)?, false).await?.public())
 }
 
 async fn delete_item<T: Item>(State(st): St, Path((zone_id, id)): Path<(String, String)>) -> ApiResult {
@@ -3536,7 +3553,7 @@ async fn create_ruleset(State(st): St, Extension(who): Who, Path(zone_id): Path<
             return Err(ApiError(StatusCode::FORBIDDEN, 9109, "Unauthorized to access requested resource".into()));
         }
     }
-    ok(crate::rulesets::create(&st.store, &zone_id, b).await?)
+    written(crate::rulesets::create(&st.store, &zone_id, b).await?)
 }
 
 async fn get_entrypoint(State(st): St, Path((zone_id, phase)): Path<(String, String)>) -> ApiResult {
@@ -3545,7 +3562,7 @@ async fn get_entrypoint(State(st): St, Path((zone_id, phase)): Path<(String, Str
 
 async fn put_entrypoint(State(st): St, Path((zone_id, phase)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
     let phase = crate::rulesets::phase_named(&phase)?;
-    ok(crate::rulesets::put_entrypoint(&st.store, &zone_id, phase, body(&bytes)?).await?)
+    written(crate::rulesets::put_entrypoint(&st.store, &zone_id, phase, body(&bytes)?).await?)
 }
 
 async fn get_ruleset(State(st): St, Path((zone_id, id)): Path<(String, String)>) -> ApiResult {
@@ -3553,7 +3570,7 @@ async fn get_ruleset(State(st): St, Path((zone_id, id)): Path<(String, String)>)
 }
 
 async fn put_ruleset(State(st): St, Path((zone_id, id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
-    ok(crate::rulesets::put_ruleset(&st.store, &zone_id, &id, body(&bytes)?).await?)
+    written(crate::rulesets::put_ruleset(&st.store, &zone_id, &id, body(&bytes)?).await?)
 }
 
 async fn delete_ruleset(State(st): St, Path((zone_id, id)): Path<(String, String)>) -> ApiResult {
@@ -3562,11 +3579,11 @@ async fn delete_ruleset(State(st): St, Path((zone_id, id)): Path<(String, String
 }
 
 async fn add_ruleset_rule(State(st): St, Path((zone_id, id)): Path<(String, String)>, bytes: Bytes) -> ApiResult {
-    ok(crate::rulesets::add_rule(&st.store, &zone_id, &id, body(&bytes)?).await?)
+    written(crate::rulesets::add_rule(&st.store, &zone_id, &id, body(&bytes)?).await?)
 }
 
 async fn patch_ruleset_rule(State(st): St, Path((zone_id, id, rule_id)): Path<(String, String, String)>, bytes: Bytes) -> ApiResult {
-    ok(crate::rulesets::update_rule(&st.store, &zone_id, &id, &rule_id, body(&bytes)?).await?)
+    written(crate::rulesets::update_rule(&st.store, &zone_id, &id, &rule_id, body(&bytes)?).await?)
 }
 
 async fn delete_ruleset_rule(State(st): St, Path((zone_id, id, rule_id)): Path<(String, String, String)>) -> ApiResult {
@@ -12103,6 +12120,29 @@ pub(crate) mod tests {
         let (sc, b) = call(&mut app, "POST", &format!("/client/v4/zones/{}/firewall/rules", zone.id), rule.to_string().into_bytes()).await;
         assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         let rule_id = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+        // a * compared as an asterisk: saved as it is, and said so; not of a wildcard
+        let at = format!("/client/v4/zones/{}/rulesets/phases/http_request_firewall_custom/entrypoint", zone.id);
+        let rules = json!({ "rules": [{ "expression": "ssl", "action": "log" }, { "expression": "http.host in {\"*.example.com\"}", "action": "log" }] });
+        let (_, before) = call(&mut app, "GET", &at, vec![]).await;
+        let (sc, b) = call(&mut app, "PUT", &at, rules.to_string().into_bytes()).await;
+        assert!(sc.is_success() && json_of(&b)["messages"].as_array().unwrap().len() == 1, "{}", String::from_utf8_lossy(&b));
+        let (sc, _) = call(&mut app, "PUT", &at, json!({ "rules": json_of(&before)["result"]["rules"] }).to_string().into_bytes()).await;
+        assert!(sc.is_success());
+        for (method, path) in [("POST", ""), ("PATCH", "/{id}")] {
+            let mut id = String::new();
+            for (expression, told) in [(r#"http.request.uri.path eq "/api/rpc2/*""#, true), (r#"http.request.uri.path wildcard "/api/rpc2/*""#, false)] {
+                if method == "PATCH" && id.is_empty() {
+                    let (_, b) = call(&mut app, "POST", &format!("/client/v4/zones/{}/firewall/rules", zone.id), br#"{"expression":"ssl","action":"log"}"#.to_vec()).await;
+                    id = json_of(&b)["result"]["id"].as_str().unwrap().to_string();
+                }
+                let at = format!("/client/v4/zones/{}/firewall/rules{}", zone.id, path.replace("{id}", &id));
+                let (sc, b) = call(&mut app, method, &at, json!({ "expression": expression, "action": "log" }).to_string().into_bytes()).await;
+                let v = json_of(&b);
+                assert!(sc.is_success() && v["result"]["expression"] == expression, "{v}");
+                assert_eq!(v["messages"].as_array().unwrap().len(), told as usize, "{v}");
+                assert!(!told || v["messages"][0]["message"].as_str().unwrap().contains("wildcard"), "{v}");
+            }
+        }
         let (sc, b) = call(&mut app, "POST", &format!("/client/v4/zones/{}/firewall/rules", zone.id), br#"{"expression":"ip.src in $absent","action":"block"}"#.to_vec()).await;
         assert_eq!(sc, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&b));
         let (sc, b) = call(&mut app, "DELETE", &format!("{base}/{id}"), vec![]).await;

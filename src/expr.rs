@@ -5,7 +5,14 @@
 //! (http.request.uri.path contains "/admin" and not ip.src in {10.0.0.0/8 192.0.2.1})
 //!   or lower(http.user_agent) matches "curl|wget"
 //! ip.src in $office
+//! http.request.uri.path wildcard "/api/rpc2/*"
 //! ```
+//!
+//! `eq` compares the whole value as it is written: a `*` in it is an
+//! asterisk. `wildcard` (any case) and `strict wildcard` take `*` for any
+//! run of characters, as Cloudflare's do, and match the whole value; `\*`
+//! is an asterisk and `\\` a backslash. [`Expr::literal_stars`] finds the
+//! rules that say `eq "/api/*"` and mean the other.
 //!
 //! `$office` names an IP list (crate::lists). The name is looked up when the
 //! expression is compiled for a snapshot ([`Expr::parse_with`]), so a rule
@@ -38,11 +45,15 @@ pub struct ReqInfo {
     pub as_org: String,
     /// How bad the visitor's address looks, 0 (clean) to 100 (see crate::edge::reputation).
     pub threat: i64,
+    /// The lists that say so (their labels in crate::edge::reputation).
+    pub threat_reasons: Vec<String>,
     /// The JA4 fingerprint of the visitor's TLS ClientHello (see crate::edge::ja4); empty when not known.
     pub ja4: String,
     /// How human the request looks, 1 (a bot) to 99 (a human); 0 where it
     /// was not scored, on requests the edge makes itself (see crate::edge::botscore).
     pub bot_score: i64,
+    /// What the connection gave to the bot score, to explain it with.
+    pub bot_transport: crate::edge::botscore::Transport,
     /// The visitor presented a client certificate the edge verified (see crate::edge::mtls).
     pub client_cert_verified: bool,
     /// What API Shield found (see crate::edge::apishield); all false where
@@ -119,12 +130,65 @@ enum Lit {
     Net(IpAddr, u8),
 }
 
+/// A `wildcard` pattern: the pieces between its asterisks.
+#[derive(Debug, Clone)]
+struct Wild {
+    pieces: Vec<String>,
+    /// `strict wildcard`: upper and lower case differ.
+    strict: bool,
+}
+
+impl Wild {
+    fn parse(pattern: &str, strict: bool) -> Result<Wild, String> {
+        let mut pieces = vec![String::new()];
+        let mut chars = pattern.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '*' if chars.peek() == Some(&'*') => return Err("a wildcard pattern cannot have ** in it: one * already stands for anything, / included".into()),
+                '*' => pieces.push(String::new()),
+                '\\' => match chars.next() {
+                    Some(c @ ('*' | '\\')) => pieces.last_mut().unwrap().push(c),
+                    _ => return Err("in a wildcard pattern a backslash goes before * or another backslash only".into()),
+                },
+                c => pieces.last_mut().unwrap().push(c),
+            }
+        }
+        if !strict {
+            pieces.iter_mut().for_each(|p| p.make_ascii_lowercase());
+        }
+        Ok(Wild { pieces, strict })
+    }
+
+    /// Does the whole of `value` fit? The first piece starts it, the last
+    /// one ends it, and each of the others is taken where it comes first.
+    fn is_match(&self, value: &str) -> bool {
+        let lower;
+        let mut rest = if self.strict {
+            value
+        } else {
+            lower = value.to_ascii_lowercase();
+            &lower
+        };
+        let (first, more) = self.pieces.split_first().unwrap();
+        let Some((last, middle)) = more.split_last() else { return rest == first };
+        let Some(after) = rest.strip_prefix(first.as_str()) else { return false };
+        let Some(between) = after.strip_suffix(last.as_str()) else { return false };
+        rest = between;
+        for piece in middle {
+            let Some(at) = rest.find(piece.as_str()) else { return false };
+            rest = &rest[at + piece.len()..];
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Op {
     Eq(Lit),
     Ne(Lit),
     Contains(String),
     Matches(Regex),
+    Wildcard(Wild),
     In(Vec<Lit>),
     /// `ip.src in $name`: the list's addresses as they were when the
     /// expression was compiled; `None` when no list had that name.
@@ -339,7 +403,11 @@ impl Parser<'_> {
         let ty = val.ty();
         let op = match self.peek() {
             Some(Tok::Word(w)) => match w.as_str() {
-                "eq" | "ne" | "contains" | "matches" | "in" | "lt" | "le" | "gt" | "ge" => w.clone(),
+                "eq" | "ne" | "contains" | "matches" | "wildcard" | "in" | "lt" | "le" | "gt" | "ge" => w.clone(),
+                "strict" if matches!(self.toks.get(self.pos + 1), Some(Tok::Word(next)) if next == "wildcard") => {
+                    self.pos += 1;
+                    "strict wildcard".into()
+                }
                 _ => String::new(),
             },
             Some(Tok::Sym(s @ ("==" | "!=" | "~" | "<" | "<=" | ">" | ">="))) => s.to_string(),
@@ -358,6 +426,7 @@ impl Parser<'_> {
                 let re = regex::RegexBuilder::new(&pattern).size_limit(1 << 20).build();
                 Op::Matches(re.map_err(|e| format!("invalid regex: {e}"))?)
             }
+            "wildcard" | "strict wildcard" if ty == Ty::Str => Op::Wildcard(Wild::parse(&self.string()?, op != "wildcard")?),
             "in" if matches!(self.peek(), Some(Tok::List(_))) => {
                 let Some(Tok::List(name)) = self.next() else { unreachable!() };
                 if ty != Ty::Ip {
@@ -573,6 +642,7 @@ impl Node {
                     (Op::InList(_, set), V::Ip(Some(ip))) => set.as_ref().is_some_and(|s| s.contains(*ip)),
                     (Op::Contains(n), V::S(s)) => s.contains(n.as_str()),
                     (Op::Matches(re), V::S(s)) => re.is_match(s),
+                    (Op::Wildcard(w), V::S(s)) => w.is_match(s),
                     (Op::Lt(n), V::I(i)) => i < n,
                     (Op::Le(n), V::I(i)) => i <= n,
                     (Op::Gt(n), V::I(i)) => i > n,
@@ -594,6 +664,26 @@ impl Node {
             }
             Node::Not(a) => a.lists(out),
             Node::Cmp(_, Op::InList(name, _)) => out.push(name),
+            Node::Cmp(..) | Node::Truthy(_) => {}
+        }
+    }
+
+    /// See [`Expr::literal_stars`].
+    fn stars<'a>(&'a self, out: &mut Vec<&'a str>) {
+        fn note<'a>(s: &'a str, out: &mut Vec<&'a str>) {
+            if s.contains('*') && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        match self {
+            Node::And(a, b) | Node::Or(a, b) => {
+                a.stars(out);
+                b.stars(out);
+            }
+            Node::Not(a) => a.stars(out),
+            Node::Cmp(_, Op::Eq(Lit::Str(s)) | Op::Ne(Lit::Str(s)) | Op::Contains(s)) => note(s, out),
+            Node::Cmp(_, Op::In(items)) => items.iter().for_each(|l| if let Lit::Str(s) = l { note(s, out) }),
+            Node::Truthy(Val::StartsWith(_, s) | Val::EndsWith(_, s)) => note(s, out),
             Node::Cmp(..) | Node::Truthy(_) => {}
         }
     }
@@ -630,6 +720,17 @@ impl Expr {
         self.0.as_ref().is_none_or(|n| n.eval(r))
     }
 
+    /// The texts with a `*` that are compared as they are written (`eq`,
+    /// `ne`, `in`, `contains`, `starts_with`, `ends_with`), where it stands
+    /// for itself: more often than not a rule that matches nothing.
+    pub fn literal_stars(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(n) = &self.0 {
+            n.stars(&mut out);
+        }
+        out
+    }
+
     /// The names of the IP lists the expression uses, sorted, each once.
     pub fn lists(&self) -> Vec<&str> {
         let mut out = Vec::new();
@@ -645,6 +746,65 @@ impl Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wildcard_matches_the_whole_value_and_eq_takes_an_asterisk_for_itself() {
+        let at = |src: &str, path: &str| Expr::parse(src).unwrap_or_else(|e| panic!("{src}: {e}")).matches(&ReqInfo { path: path.into(), ..Default::default() });
+        // the rule this is for: written with eq, it never matched anything
+        assert!(!at(r#"http.request.uri.path eq "/api/rpc2/*""#, "/api/rpc2/x"));
+        assert!(at(r#"http.request.uri.path eq "/api/rpc2/*""#, "/api/rpc2/*"));
+        let rpc = r#"http.request.uri.path wildcard "/api/rpc2/*""#;
+        for (path, hit) in [("/api/rpc2/", true), ("/api/rpc2/a/b", true), ("/API/Rpc2/a", true), ("/api/rpc2", false), ("/x/api/rpc2/a", false)] {
+            assert_eq!(at(rpc, path), hit, "{path}");
+        }
+        assert!(!at(r#"http.request.uri.path strict wildcard "/api/*""#, "/API/x") && at(r#"http.request.uri.path strict wildcard "/api/*""#, "/api/x"));
+        for (pattern, path, hit) in [
+            ("*", "", true),
+            ("*", "/a", true),
+            ("/a", "/a", true),
+            ("/a", "/ab", false),
+            ("", "", true),
+            ("", "/", false),
+            ("/a*a", "/a", false),
+            ("/a*a", "/aa", true),
+            ("/*/x/*.js", "/a/x/b.js", true),
+            ("/*/x/*.js", "/a/y/b.js", false),
+            ("*ab*ab*", "/abab", true),
+            ("*ab*ab*", "/aba", false),
+            ("/*.php", "/a.php/b.php", true),
+            (r"/a\\*b", "/a*b", true),
+            (r"/a\\*b", "/axb", false),
+            (r"/a\*b", "/a*b", true),
+            (r"/a\\\\*", r"/a\x", true),
+            ("/搜*/页", "/搜索/页", true),
+        ] {
+            assert_eq!(at(&format!("http.request.uri.path wildcard \"{pattern}\""), path), hit, "{pattern} on {path}");
+        }
+        assert!(at(r#"not http.request.uri.path wildcard "/a/*" and http.request.uri.path strict wildcard "/b/*""#, "/b/c"));
+        for bad in [
+            r#"http.request.uri.path wildcard "/a/**""#,
+            r#"http.request.uri.path wildcard "/a\d""#,
+            r#"http.request.uri.path wildcard"#,
+            r#"http.request.uri.path strict "/a""#,
+            r#"http.request.uri.path strict eq "/a""#,
+            r#"ip.src wildcard "10.*""#,
+            r#"fcf.bot_score wildcard "1*""#,
+        ] {
+            assert!(Expr::parse(bad).is_err(), "{bad} should fail");
+        }
+        // a long value and a pattern that backtracking would choke on
+        let long = format!("/{}", "a".repeat(20_000));
+        assert!(!at(&format!("http.request.uri.path wildcard \"{}b\"", "*a".repeat(200)), &long));
+    }
+
+    #[test]
+    fn asterisks_that_stand_for_themselves_are_found() {
+        let stars = |src: &str| Expr::parse(src).unwrap().literal_stars().into_iter().map(String::from).collect::<Vec<_>>();
+        assert_eq!(stars(r#"http.host eq "a.example" and http.request.uri.path eq "/api/rpc2/*""#), ["/api/rpc2/*"]);
+        assert_eq!(stars(r#"http.request.uri.path in {"/a/*" "/b"} or not starts_with(http.request.uri.path, "/c/*") or http.host contains "*.x" or http.host ne "/a/*""#), ["/a/*", "/c/*", "*.x"]);
+        assert!(stars(r#"http.request.uri.path wildcard "/a/*" or http.request.uri.path matches "^/a.*" or http.host eq "x" or ssl"#).is_empty());
+        assert!(stars("").is_empty());
+    }
 
     #[test]
     fn deep_nesting_is_refused_not_a_stack_overflow() {

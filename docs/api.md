@@ -497,13 +497,21 @@ and `cf.api_gateway.fallthrough_detected` (see [API Shield](#api-shield)), `cf.w
 (see [Leaked credential checks](#leaked-credential-checks)), `fcf.signed_url.valid` and
 `fcf.signed_url.expired` (see [Signed URLs](#signed-urls)), `fcf.bot.ai_crawler` and
 `fcf.bot.ai_crawler.purpose` (see [AI crawlers](#ai-crawlers)), with `eq ne lt le gt ge contains
-matches in {…} and or not`. `ip.src in $name` asks an IP list (see [IP lists](#ip-lists)).
+matches wildcard in {…} and or not`. `ip.src in $name` asks an IP list (see [IP lists](#ip-lists)).
+
+`wildcard` (any case) and `strict wildcard` (case-sensitive) are Cloudflare's: `*` is any run of
+characters, `/` included, and the pattern must fit the whole value (`http.request.uri.path wildcard
+"/api/rpc2/*"`). `**` is refused; `\*` is an asterisk. Everywhere else a `*` is an asterisk, so
+`http.request.uri.path eq "/api/rpc2/*"` matches nothing but that very path. A rule written with such a
+text is saved as it is, and the answer's `messages` says so. A node of an earlier build does not know
+`wildcard` and leaves such a rule out: write one once every node is upgraded.
 
 Settings that belong here:
 
 | Setting | Values |
 | --- | --- |
-| `security_level` | `off` (also `essentially_off`, the same here), `low` (threat score ≥ 80 is challenged), `medium` (≥ 50), `high` (≥ 25: data centres too), `under_attack` (everybody). Higher levels also ask for more work and tolerate less doubt. |
+| `security_level` | `off` (also `essentially_off`, the same here), `low` (threat score ≥ 80 is challenged), `medium` (≥ 50), `high` (≥ 25: data centres too), `under_attack` (everybody). Programs that say what they are (see [Programs](#programs-and-bot-fight-mode)) are not asked for their address, except `under_attack`. Higher levels also ask for more work and tolerate less doubt. |
+| `bot_fight_mode` | `low` (default), `off`, `medium`, `high`: see [Programs and bot fight mode](#programs-and-bot-fight-mode) |
 | `challenge_script` | `true`: the fcf script goes into the site's HTML pages. It passes the check quietly in the background, and settles challenged `fetch` requests in place (a click box over the page, then the request is sent again: no reload). |
 | `waf` | managed ruleset: `block`, `log`, `off` (see [The managed ruleset](#the-managed-ruleset)) |
 | `waf_sensitivity`, `waf_relax_authenticated`, `waf_exceptions` | how readily the managed ruleset acts, whether API calls' bodies are relaxed, and where rules are left out (same section) |
@@ -528,6 +536,28 @@ Search engine crawlers coming from their own networks always score 50, so that a
 a crawler scores like any script. `/cdn-cgi/fucf-trace` shows the score of the request as `bot=`.
 Unlike Cloudflare there is no `cf.bot_management.verified_bot` field and no machine learning:
 treat the score as a heuristic and prefer challenging to blocking.
+
+#### Programs and bot fight mode
+
+`bot_fight_mode` acts on requests without a rule: a JS challenge where one can be shown (a page
+load, a call from a page), `403` otherwise (a WebSocket, an API client).
+
+| Mode | Acts on |
+| --- | --- |
+| `off` | nobody |
+| `low` | who pretends to be a browser: headless ones, a User-Agent of one browser over the TLS handshake of another or one without ALPN, a browser's User-Agent with neither `Accept-Language` nor `Accept-Encoding` |
+| `medium` | also a `GET` or `HEAD` with a bot score under 20 from a client that does not say what it is (no User-Agent, a search engine's name from another network), and a recent Chrome without `Sec-Fetch-Mode` |
+| `high` | also any request with a bot score under 35, programs that say what they are and `POST` included: for sites only browsers visit |
+
+A program that says what it is has a User-Agent that names it and is no browser's:
+`Go-http-client/1.1`, `curl/8.5.0`, `komari-agent/1.0`, `Mozilla/5.0 (compatible; UptimeRobot/2.0; …)`.
+A WebSocket handshake with neither a User-Agent nor an `Origin` counts as one too (many libraries send none).
+It cannot pass a check made for browsers, so it is not asked to: not by `low` or `medium` whatever its
+score, not by the security level for the reputation of its address (short of `under_attack`), and not
+by the automatic firewall's rule for a whole network. The managed ruleset, the vulnerability patches,
+rate limits, a ban of its own address and the zone's own rules apply to it as to anybody.
+A User-Agent is easily written, so this is no protection against scraping: use `high`, or a rule such as
+`fcf.bot_score lt 35 and not http.request.uri.path wildcard "/api/*"`, and rate limits on what is costly.
 
 A challenged request that is not a page load (`Sec-Fetch-Mode` other than `navigate`, or an `Accept`
 without `text/html`) gets JSON rather than a page:
@@ -738,7 +768,7 @@ it is sure of, firewall blocks, rate limit hits) are counted, and the zone's own
 | Rule | When | Does |
 | --- | --- | --- |
 | addresses (`managed_by: auto_firewall`) | `auto_firewall_threshold` attacks (default 10) within `auto_firewall_window` seconds (600) | `auto_firewall_action` (`block`, `managed_challenge` or `js_challenge`) for `auto_firewall_ban` seconds (86400), extended while it goes on; IPv6 by /64 |
-| networks (`managed_by: auto_firewall_networks`) | `auto_firewall_networks` on and at least `auto_firewall_network_ips` (10) data centre / VPN / listed addresses of one ASN attacked | `managed_challenge` for the whole ASN (the fleet's own addresses excepted); home ISPs are never taken as a whole |
+| networks (`managed_by: auto_firewall_networks`) | `auto_firewall_networks` on and at least `auto_firewall_network_ips` (10) data centre / VPN / listed addresses of one ASN attacked | `managed_challenge` for the whole ASN (the fleet's own addresses and programs that say what they are excepted); home ISPs are never taken as a whole |
 | security level | `auto_firewall_surge` (50; 0 off) different attackers within the window | `under_attack` for an hour after the surge was last seen, then back to the level before |
 
 A managed rule block is sure enough when it was found in the path, a query argument, a header or
@@ -1027,6 +1057,7 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `http2`, `http3` | `true`, `false` |
 | `edge_nodes` | `[]` (every node) or node names |
 | `security_level` | `medium`, `off`, `essentially_off`, `low`, `high`, `under_attack` |
+| `bot_fight_mode` | `low`, `off`, `medium`, `high`: see [Programs and bot fight mode](#programs-and-bot-fight-mode) |
 | `challenge_script` | `true`, `false` |
 | `browser_cache_ttl` | `0` (leave the origin's headers alone) to `31536000` seconds |
 | `hsts_max_age` | `0` (no header) to `63072000` seconds; `hsts_include_subdomains`: `false`, `true` |
@@ -2175,7 +2206,8 @@ GET    /steering/test?ip=&ua=                     where an address is placed, an
 ```
 
 An event's `source` is `firewall`, `api_shield`, `ai_bots`, `ratelimit`, `security_level`,
-`vuln_patch` (its `rule_id` is the CVE, see [Vulnerability patches](#vulnerability-patches)),
+`bot_fight` (its `rule_id` is the sign, its `description` the mode, the bot score and what took points
+off it), `vuln_patch` (its `rule_id` is the CVE, see [Vulnerability patches](#vulnerability-patches)),
 `managed` or `origin`.
 
 `search` leaves out origin errors unless `source=origin` is asked for; `ip` matches a prefix, `host`

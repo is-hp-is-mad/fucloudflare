@@ -1127,15 +1127,28 @@ const XB_FN = [["", "原样"], ["lower", "转小写后"], ["upper", "转大写�
 // operators by type; a "n" in front is the negation, written `not …`
 const XB_OPS = {
   s: [["eq", "等于"], ["ne", "不等于"], ["contains", "包含"], ["ncontains", "不包含"], ["sw", "开头是"], ["nsw", "开头不是"], ["ew", "结尾是"], ["new", "结尾不是"],
-    ["in", "是其中之一"], ["nin", "不是其中任何一个"], ["matches", "匹配正则"], ["nmatches", "不匹配正则"]],
+    ["in", "是其中之一"], ["nin", "不是其中任何一个"], ["wildcard", "通配匹配（* 代表任意文字）"], ["nwildcard", "通配不匹配"],
+    ["swildcard", "通配匹配，分大小写"], ["nswildcard", "通配不匹配，分大小写"], ["matches", "匹配正则"], ["nmatches", "不匹配正则"]],
   i: [["eq", "等于"], ["ne", "不等于"], ["gt", "大于"], ["ge", "大于等于"], ["lt", "小于"], ["le", "小于等于"], ["in", "是其中之一"], ["nin", "不是其中任何一个"]],
   ip: [["eq", "是 / 在网段内"], ["ne", "不是 / 不在网段内"], ["in", "是其中之一"], ["nin", "不是其中任何一个"], ["list", "在 IP 列表中"], ["nlist", "不在 IP 列表中"]],
   b: [["true", "是"], ["false", "否"]],
 };
 const xbField = f => XB_FIELDS.find(x => x.f === f);
 const xbMulti = op => op === "in" || op === "nin";
+// what is wrong with a wildcard pattern, as src/expr.rs has it; "" when nothing
+function xbWildBad(v) {
+  const s = String(v);
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "\\") { if (s[i + 1] !== "*" && s[i + 1] !== "\\") return "通配写法里反斜杠后面只能跟 * 或另一个反斜杠"; i++; }
+    else if (s[i] === "*" && s[i + 1] === "*") return "通配写法里不能连写两个 *，一个 * 就代表任意文字，包括 /";
+  }
+  return "";
+}
+// comparisons that take a * for an asterisk
+const XB_LITERAL = ["eq", "ne", "contains", "ncontains", "sw", "nsw", "ew", "new", "in", "nin"];
+const XB_STAR = "这里的 * 只是一个星号，不代表任意文字：“等于”几乎永远不成立，“不等于”几乎永远成立；要按通配符匹配，比较方式选“通配匹配”（手写时用 wildcard）";
 const xbNeeds = op => op !== "true" && op !== "false";
-const XB_NEG = { eq: "ne", ne: "eq", contains: "ncontains", sw: "nsw", ew: "new", matches: "nmatches", in: "nin", list: "nlist", gt: "le", le: "gt", lt: "ge", ge: "lt", true: "false" };
+const XB_NEG = { eq: "ne", ne: "eq", contains: "ncontains", sw: "nsw", ew: "new", wildcard: "nwildcard", swildcard: "nswildcard", matches: "nmatches", in: "nin", list: "nlist", gt: "le", le: "gt", lt: "ge", ge: "lt", true: "false" };
 
 // ---- tokens and syntax, as src/expr.rs lexes and parses them
 const XB_SYMS = ["==", "!=", "<=", ">=", "&&", "||", "(", ")", "{", "}", "[", "]", ",", "~", "<", ">", "!"];
@@ -1252,14 +1265,21 @@ function xbParse(src) {
     if (eatWord("not") || eatSym("!")) return { k: "not", x: nested(unary) };
     if (eatSym("(")) { const e = nested(or); expect(")"); return e.k === "or" || e.k === "and" ? { ...e, paren: 1 } : e; }
     const val = value(), ty = xbType(val), o = peek();
-    const ops = { eq: "eq", "==": "eq", ne: "ne", "!=": "ne", contains: "contains", matches: "matches", "~": "matches", in: "in", lt: "lt", "<": "lt", le: "le", "<=": "le", gt: "gt", ">": "gt", ge: "ge", ">=": "ge" };
-    const op = o && (o.k === "word" || o.k === "sym") ? ops[o.v] : undefined;
+    const ops = { eq: "eq", "==": "eq", ne: "ne", "!=": "ne", contains: "contains", matches: "matches", "~": "matches", wildcard: "wildcard", in: "in", lt: "lt", "<": "lt", le: "le", "<=": "le", gt: "gt", ">": "gt", ge: "ge", ">=": "ge" };
+    const strict = o && o.k === "word" && o.v === "strict" && t[p + 1] && t[p + 1].k === "word" && t[p + 1].v === "wildcard";
+    if (strict) p++;
+    const op = strict ? "swildcard" : o && (o.k === "word" || o.k === "sym") ? ops[o.v] : undefined;
     if (!op) { if (ty === "b") return { k: "truthy", val }; throw new Error("这里少了比较符（eq、contains、in 等）"); }
     p++;
     if (op === "eq" || op === "ne") return { k: "cmp", val, op, v: literal(ty) };
     if ((op === "contains" || op === "matches") && ty === "s") {
       const v = str();
       if (op === "matches" && v.length > 2000) throw new Error("正则太长");
+      return { k: "cmp", val, op, v };
+    }
+    if ((op === "wildcard" || op === "swildcard") && ty === "s") {
+      const v = str(), bad = xbWildBad(v);
+      if (bad) throw new Error(bad);
       return { k: "cmp", val, op, v };
     }
     if (op === "in" && peek() && peek().k === "list") {
@@ -1322,7 +1342,8 @@ function xbCondExpr(c) {
     case "true": return x;
     case "false": return `not ${x}`;
     case "eq": case "ne": case "gt": case "ge": case "lt": case "le": return `${x} ${op} ${xbLit(t, c.v)}`;
-    case "contains": case "matches": return `${neg}${x} ${op} ${xbQ(c.v)}`;
+    case "contains": case "matches": case "wildcard": return `${neg}${x} ${op} ${xbQ(c.v)}`;
+    case "swildcard": return `${neg}${x} strict wildcard ${xbQ(c.v)}`;
     case "sw": return `${neg}starts_with(${x}, ${xbQ(c.v)})`;
     case "ew": return `${neg}ends_with(${x}, ${xbQ(c.v)})`;
     case "in": return `${neg}${x} in {${xbItems(c.v, fd).map(v => xbLit(t, v)).join(" ")}}`;
@@ -1339,6 +1360,15 @@ function xbItems(v, fd) {
 function xbExpr(groups) {
   const gs = groups.filter(g => g.length);
   return gs.map(g => { const s = g.map(xbCondExpr).join(" and "); return gs.length > 1 && g.length > 1 ? `(${s})` : s; }).join(" or ");
+}
+// a condition whose * is compared as an asterisk
+const xbStar = c => XB_LITERAL.includes(c.op) && xbField(c.f)?.t === "s" && (Array.isArray(c.v) ? c.v : [c.v]).some(v => String(v).includes("*"));
+// the same anywhere in an expression, whatever its shape (Expr::literal_stars in src/expr.rs); false for one that does not parse
+function xbStars(src) {
+  const walk = n => !n ? false : n.k === "not" ? walk(n.x) : n.k === "or" || n.k === "and" ? n.a.some(walk)
+    : n.k === "truthy" ? !!n.val.fn && String(n.val.arg ?? "").includes("*")
+    : ["eq", "ne", "contains", "in"].includes(n.op) && (Array.isArray(n.v) ? n.v : [n.v]).some(v => String(v).includes("*"));
+  try { return walk(xbParse(String(src || ""))); } catch { return false; }
 }
 // fields that always have a value, where comparing with "" is a value forgotten
 const XB_NEVER_EMPTY = ["http.host", "http.request.uri.path", "http.request.uri", "http.request.full_uri", "http.request.method"];
@@ -1358,6 +1388,7 @@ function xbCheck(c) {
   if (c.op === "list" || c.op === "nlist") return /^\$?[a-z0-9_]{1,50}$/.test(String(c.v).trim()) ? "" : "选一个 IP 列表";
   if (String(c.v) === "") return (c.op === "eq" || c.op === "ne") && fd.t === "s" && !XB_NEVER_EMPTY.includes(c.f) ? "" : "填一个值";
   if (c.op === "matches" || c.op === "nmatches") return "";
+  if (c.op.endsWith("wildcard")) return xbWildBad(c.v);
   return xbCheckOne(fd.t, c.v);
 }
 function xbCheckOne(t, v) {
@@ -1421,15 +1452,16 @@ function xbMount(box, fresh) {
   function notes() {
     for (const row of vis.querySelectorAll(".xb-row")) {
       const c = st.groups[row.dataset.g][row.dataset.c], e = xbCheck(c), note = row.querySelector(".xb-note");
-      const show = e && (st.shown || row.dataset.touched);
-      note.textContent = show ? e : String(c.v) === "" && xbNeeds(c.op) && !xbMulti(c.op) && !e ? "值为空：匹配这一项为空的请求（比如没有这个头）" : xbField(c.f).hint || "";
-      note.classList.toggle("bad", !!show);
+      const show = e && (st.shown || row.dataset.touched), star = !e && xbStar(c);
+      note.textContent = show ? e : star ? XB_STAR : String(c.v) === "" && xbNeeds(c.op) && !xbMulti(c.op) && !e ? "值为空：匹配这一项为空的请求（比如没有这个头）" : xbField(c.f).hint || "";
+      note.classList.toggle("bad", !!show || star);
     }
   }
   function status() {
     if (st.mode === "hand") {
       const src = ta.value;
       try { xbParse(src); } catch (e) { return say("写法有问题：" + e.message, true); }
+      if (xbStars(src)) return say(XB_STAR, true);
       try { xbGroups(src); say(src.trim() ? "这条表达式可以切回可视化编辑。" : "留空：对所有请求生效。"); }
       catch (e) { say(`可视化编辑表达不了这种写法（${e.message}），只能手写；保存不受影响。`); }
       return;
@@ -2039,7 +2071,7 @@ async function ruleSection(zid, key) {
   C[key] = rows;
   const cols = R.cols.map(k => {
     const f = R.fields.find(f => f.k === k);
-    const fmt = colFmt(k, f), marked = k === "expression" && R.mark && fmt ? r => fmt(r) + (R.mark(r) ? ' <span class="tag warn">影响所有站点</span>' : "") : fmt;
+    const fmt = colFmt(k, f), marked = k === "expression" && fmt ? r => fmt(r) + (R.mark && R.mark(r) ? ' <span class="tag warn">影响所有站点</span>' : "") + (xbStars(r.expression) ? ` <span class="tag warn" title="${esc(XB_STAR)}">* 不是通配符</span>` : "") : fmt;
     return { k, label: (f ? f.label : k === "modified_on" ? "更新时间" : k).replace(/（.*/, ""), fmt: marked, cls: f && f.type === "number" ? "num" : "" };
   });
   const tid = "rules_" + key;
@@ -2254,6 +2286,28 @@ const WAF_WHY = [
   [/^attacks from the same address in the last minutes: \+(\d+)$/, (m, r) => `同一 IP 最近几分钟有攻击：+${r}`]];
 // </i18n-skip>
 const wafWhy = w => { if (LANG === "en") return w; for (const [re, zh] of WAF_WHY) if (re.test(w)) return w.replace(re, zh); return w; };
+// why a request was held up, as src/edge/waf.rs, botfight.rs and botscore.rs write it in the security events
+// <i18n-skip>
+const SEC_MODES = { low: "宽松", medium: "中等", high: "严格", under_attack: "受攻击模式" };
+const SEC_LISTS = { abuser: "滥用名单", attacker: "近期攻击", tor: "Tor 出口", vpn: "VPN", datacenter: "机房", banned_here: "本机群封过" };
+const SEC_WHY = [
+  [/a headless browser/, "无头浏览器"],
+  [/the User-Agent names one browser, the TLS handshake is another's/, "User-Agent 写的是一种浏览器，TLS 握手却是另一种"],
+  [/the User-Agent says browser, the TLS handshake is no browser's \(no ALPN\)/, "User-Agent 写着浏览器，TLS 握手却不是浏览器的（没有 ALPN）"],
+  [/the User-Agent says browser, but Accept-Language and Accept-Encoding are missing/, "User-Agent 写着浏览器，却没有 Accept-Language 和 Accept-Encoding"],
+  [/the User-Agent says Chrome, but Sec-Fetch-Mode is missing/, "User-Agent 写着 Chrome，却没有 Sec-Fetch-Mode"],
+  [/bot score (\d+)/, "机器人分 $1"], [/no User-Agent/, "没有 User-Agent"], [/a program's User-Agent/, "User-Agent 是程序"],
+  [/no TLS fingerprint/, "读不到 TLS 指纹"], [/an old or bare TLS handshake/, "老旧或过于简单的 TLS 握手"],
+  [/the address's threat score of (\d+)/, "IP 威胁分 $1"], [/HTTP\/1\.1 over TLS/, "HTTPS 上用 HTTP/1.1"], [/no (Accept(?:-\w+)?)/g, "没有 $1"]];
+const secWhy = d => {
+  if (LANG === "en" || !d) return d;
+  let m = /^Bot fight mode (\w+): ([^]*)$/.exec(d);
+  if (m) return `${SEC_MODES[m[1]] || m[1]}：` + SEC_WHY.reduce((t, [re, zh]) => t.replace(re, zh), m[2]).replace(/, /g, "，");
+  m = /^Security level (\w+): threat score (\d+)(?: \(([^)]*)\))?$/.exec(d);
+  if (m) return `${SEC_MODES[m[1]] || m[1]}：IP 威胁分 ${m[2]}` + (m[3] ? `（${m[3].split(", ").map(x => SEC_LISTS[x] || x).join("、")}）` : "");
+  return d === "Under attack mode" ? "受攻击模式：所有人都要验证" : d;
+};
+// </i18n-skip>
 const WAF_PARTS = [["uri", "URI（路径和查询参数）"], ["headers", "请求头"], ["body", "正文"]];
 function wafExceptionsRow(z) {
   const list = Array.isArray(z.settings.waf_exceptions) ? z.settings.waf_exceptions : [];
@@ -2465,7 +2519,7 @@ const AN_BOX = {
     AN.oldest = r.oldest;
     return `<p class="hint" style="padding:10px 14px 0">符合条件的 ${num(r.total)} 条${r.oldest ? `，最早保存到 ${when(r.oldest)}` : ""}</p>` + table([
       { label: "时间", cls: "nw", fmt: e => when(e.occurred_at) }, { label: "来源", cls: "nw", fmt: e => esc(SRC[e.source] || e.source) },
-      { label: "动作", cls: "nw", fmt: e => `<span class="tag ${TONE[e.action] || ""}">${esc(ACT[e.action] || e.action)}</span>` }, { k: "description", label: "规则", cls: "txt" },
+      { label: "动作", cls: "nw", fmt: e => `<span class="tag ${TONE[e.action] || ""}">${esc(ACT[e.action] || e.action)}</span>` }, { label: "规则或原因", cls: "txt", fmt: e => esc(secWhy(e.description) || "—") },
       { label: "客户端", cls: "nw", fmt: e => `${lk("anPick", `<span class="mono">${esc(e.client_ip)}</span>`, { k: "ip", v: e.client_ip })}<span class="sub">${e.country ? esc(ccName(e.country)) : ""}${Number(e.asn) > 0 ? " · AS" + esc(e.asn) : ""}</span>` },
       { label: "节点", cls: "nw", fmt: e => esc(e.node || "—") },
       { label: "请求", cls: "req", fmt: e => `<span class="mono">${esc(anCut(e.method + " " + e.host + e.uri, 160))}</span>` }], r.items, null,
@@ -2660,9 +2714,9 @@ const ZONE = {
         setRow("放宽带 API 凭证的正文", "默认关闭。开启后，带像样的 API 凭证（Authorization、x-api-key、x-goog-api-key 或 api-key，值像真的密钥：20 位以上、字符够杂）的 JSON 或文本正文再按四分之一计分。随手写的 Bearer x 不算。AI 接口的对话不用开这个也会放行，开它是给满是代码和命令、又不是 AI 对话格式的内部 API 用的。URI、请求头和表单照常检查。", sw("waf_relax_authenticated", z.settings.waf_relax_authenticated === true, "放宽带 API 凭证的正文")) +
         wafExceptionsRow(z) +
         setRow("漏洞虚拟补丁", `账户级的 <a href="#/vulnpatch">漏洞虚拟补丁</a>：拦截看起来像公开漏洞利用代码的请求（规则随 CISA KEV 和 nuclei-templates 自动更新）。和上面的模式无关，关闭托管 WAF 不会关闭它。`, sel("vuln_patches", z.settings.vuln_patches || "default", [["default", "跟随账户设置"], ["off", "这个域名关闭"]], "漏洞虚拟补丁"))) +
-      card("安全级别", "", setRow("安全级别", "按访客 IP 的威胁分（IP 纯净度库：滥用名单、近期攻击、Tor、VPN、机房）决定谁要先过人机验证；分数刚过线的做 JS 质询（可疑才点），更高的要点一下。级别越高，要做的计算越多、浏览器排版探针越长、对可疑环境越不宽容。受攻击模式：所有人都要验证。同一 IP 连续答错会自动加难。", sel("security_level", z.settings.security_level, [["off", "关闭"], ["low", "简易：威胁分 ≥ 80"], ["medium", "中等：威胁分 ≥ 50"], ["high", "严格：威胁分 ≥ 25（含机房 IP）"], ["under_attack", "受攻击模式：所有人"]], "安全级别")) +
+      card("安全级别", "", setRow("安全级别", "按访客 IP 的威胁分（IP 纯净度库：滥用名单、近期攻击、Tor、VPN、机房）决定谁要先过人机验证；分数刚过线的做 JS 质询（可疑才点），更高的要点一下。级别越高，要做的计算越多、浏览器排版探针越长、对可疑环境越不宽容。老实报上名字的程序（探针、curl、SDK、webhook）做不了这种验证，不因为 IP 的名声问它们，攻击照样由托管规则、限速和封禁处理。受攻击模式：所有人都要验证，程序也算。同一 IP 连续答错会自动加难。", sel("security_level", z.settings.security_level, [["off", "关闭"], ["low", "简易：威胁分 ≥ 80"], ["medium", "中等：威胁分 ≥ 50"], ["high", "严格：威胁分 ≥ 25（含机房 IP）"], ["under_attack", "受攻击模式：所有人"]], "安全级别")) +
         (z.settings.auto_level_until ? `<div class="note warn">自动防火墙检测到大量攻击，暂时开启了受攻击模式，到 ${when(new Date(z.settings.auto_level_until * 1000).toISOString())} 恢复为“${esc(z.settings.auto_level_restore)}”。</div>` : "") +
-        setRow("自动质询可疑请求", "不用写规则：看起来是程序发的请求自动出 JS 质询，真浏览器在后台就过了，通过后 30 分钟内不再问。宽松（默认）：只管冒充浏览器的，比如 User-Agent 写着 Chrome 但 TLS 指纹是别的、无头浏览器、浏览器必带的请求头一个都没有，正常的 API 客户端和 webhook 不受影响。中等：再加上 curl、脚本这类机器人分低于 20 的 GET 请求，和缺 Sec-Fetch 头的新版 Chrome。严格：机器人分低于 35 的所有请求都要过，包括 POST。只对能显示质询的请求出质询：打开网页，和网页里发出的 fetch、XHR（页面里的 fcf 脚本会接住，完成后自动重发）；WebSocket、RPC、API 这类不是浏览器发的请求永远不出质询，冒充浏览器的痕迹明显或机器人分低于本档门槛就直接拦截，否则放行。搜索引擎爬虫、/cdn-cgi/ 和证书验证路径永远不问；某个接口要整个放行就在防火墙里加一条 skip 规则。安全事件来源 <code>bot_fight</code>。", sel("bot_fight_mode", z.settings.bot_fight_mode || "low", [["off", "关闭"], ["low", "宽松：只管冒充浏览器的"], ["medium", "中等：再加上脚本的 GET"], ["high", "严格：机器人分低的都要过"]], "自动质询可疑请求")) +
+        setRow("自动质询可疑请求", "不用写规则：冒充浏览器的、说不清自己是谁的请求自动出 JS 质询或直接拦截，真浏览器在后台就过了，通过后 30 分钟内不再问。老实报上名字的程序（User-Agent 写着 Go-http-client、curl、python-requests，或者探针、SDK、webhook 自己的名字）在宽松和中等下都放行，IP 名声差也不问。宽松（默认）：只管冒充浏览器的，比如 User-Agent 写着 Chrome 但 TLS 指纹是别的、无头浏览器、浏览器必带的请求头一个都没有。中等：再加上来历不明的 GET 请求（没有 User-Agent、冒名搜索引擎之类，机器人分低于 20；探针的 WebSocket 不带 User-Agent 不算），和缺 Sec-Fetch 头的新版 Chrome。严格：给只有浏览器会来的站点用，机器人分低于 35 的所有请求都要过，老实的程序和 POST 也算。只对能显示质询的请求出质询：打开网页，和网页里发出的 fetch、XHR（页面里的 fcf 脚本会接住，完成后自动重发）；WebSocket、RPC、API 这类不是浏览器发的请求永远不出质询，该拦的直接拦截。搜索引擎爬虫、/cdn-cgi/ 和证书验证路径永远不问；某个接口要整个放行就在防火墙里加一条 skip 规则。安全事件来源 <code>bot_fight</code>。", sel("bot_fight_mode", z.settings.bot_fight_mode || "low", [["off", "关闭"], ["low", "宽松：只管冒充浏览器的"], ["medium", "中等：再加上来历不明的"], ["high", "严格：只让浏览器来"]], "自动质询可疑请求")) +
         setRow("页面内人机验证脚本", "在站点的 HTML 页面里加一行脚本：空闲时在后台悄悄完成验证；页面里的 fetch 请求被要求验证时，就地弹出验证框，通过后自动重发，不用刷新页面。只在这个域名可能要求验证时才加。", sw("challenge_script", z.settings.challenge_script, "页面内人机验证脚本"))) +
       card("自动防火墙", "", setRow("根据安全事件自动封禁", "每 30 秒看一次最近的安全事件（托管规则命中、防火墙拦截、限速），短时间内攻击够多次的 IP 自动加进一条防火墙规则，到期自动解封；期间再攻击会续期。IPv6 按 /64 封。节点自己的 IP 和内网地址不会被封。规则可以在下面的防火墙规则里看到。",
           sw("auto_firewall", z.settings.auto_firewall, "自动防火墙")) +
@@ -2670,11 +2724,11 @@ const ZONE = {
             nsel("auto_firewall_threshold", z.settings.auto_firewall_threshold, [[3, "3 次"], [5, "5 次"], [10, "10 次"], [20, "20 次"], [50, "50 次"], [100, "100 次"]], "次数")) +
           setRow("封禁时长", "", nsel("auto_firewall_ban", z.settings.auto_firewall_ban, [[600, "10 分钟"], [3600, "1 小时"], [21600, "6 小时"], [86400, "1 天"], [604800, "7 天"], [2592000, "30 天"]], "封禁时长")) +
           setRow("处理方式", "拦截：直接 403。人机验证：真人点一下还能进。", sel("auto_firewall_action", z.settings.auto_firewall_action, [["block", "拦截"], ["managed_challenge", "人机验证（点一下）"]], "处理方式")) +
-          setRow("按网络（ASN）验证", "同一个网络里有很多机房 / VPN / 黑名单地址在攻击时，整个网络的访客都要先点一下人机验证（家庭宽带不会被整网处理；节点自己的 IP 除外）。", sw("auto_firewall_networks", z.settings.auto_firewall_networks, "按网络验证") + " " +
+          setRow("按网络（ASN）验证", "同一个网络里有很多机房 / VPN / 黑名单地址在攻击时，整个网络的访客都要先点一下人机验证（家庭宽带不会被整网处理；节点自己的 IP 和老实报上名字的程序除外）。", sw("auto_firewall_networks", z.settings.auto_firewall_networks, "按网络验证") + " " +
             nsel("auto_firewall_network_ips", z.settings.auto_firewall_network_ips, [[3, "3 个地址"], [5, "5 个地址"], [10, "10 个地址"], [20, "20 个地址"], [50, "50 个地址"]], "地址数")) +
           setRow("攻击潮时自动进入受攻击模式", "统计窗口内攻击地址数达到这个数，就自动开启受攻击模式一小时，攻击停了再恢复原来的级别。", nsel("auto_firewall_surge", z.settings.auto_firewall_surge, [[0, "不自动"], [20, "20 个地址"], [50, "50 个地址"], [100, "100 个地址"], [500, "500 个地址"]], "攻击潮")) : "")) +
       card("伪装子域", "", setRow("伪装子域", `开启后，${esc(z.name)} 下任何没有记录的子域都能解析（指向没有流量限制、其次流量配额最大的节点，不用仅加速节点），但都无法访问：HTTPS 握手失败，HTTP 直接断开。靠解析枚举子域就没有意义了。已有的记录和通配记录不受影响。`, sw("decoy_subdomains", z.settings.decoy_subdomains, "伪装子域"))) + scrapeShieldCard(z) + P[0] + errPagesSection(z) + P[1] +
-      `<div class="note">按地区或运营商屏蔽：<code>ip.geoip.country in {"RU" "KP"}</code>　<code>ip.geoip.asnum eq 4134</code>　<code>ip.geoip.as_org contains "telecom"</code><br>按 Bot 分（1 几乎肯定是程序，99 几乎肯定是真人；搜索引擎爬虫固定 50）：<code>fcf.bot_score lt 30</code><span class="hint">要在 DNS 层面拒绝解析，使用账户主页的 <a href="#/steering">调度与 DNS 屏蔽</a>。</span></div>` +
+      `<div class="note">按地区或运营商屏蔽：<code>ip.geoip.country in {"RU" "KP"}</code>　<code>ip.geoip.asnum eq 4134</code>　<code>ip.geoip.as_org contains "telecom"</code><br>按 Bot 分（1 几乎肯定是程序，99 几乎肯定是真人；搜索引擎爬虫固定 50）：<code>fcf.bot_score lt 30</code><br>不想让脚本抓页面、又要放行接口：<code>fcf.bot_score lt 35 and not http.request.uri.path wildcard "/api/*"</code><span class="hint">要在 DNS 层面拒绝解析，使用账户主页的 <a href="#/steering">调度与 DNS 屏蔽</a>。</span></div>` +
       P[2] + P[3] + P[4] +
       `<p class="hint">Access 应用在防火墙规则之后、缓存和 Worker 之前检查；登录用的身份提供方在账户的 <a href="#/access">Access 设置</a> 里配置（管理员）。</p>` + P[5] + P[6] + P[7] };
   },
@@ -4497,7 +4551,7 @@ const A = {
     // a rule with a warning (R.warn) is saved on a second press of Save, with the form unchanged in between
     let warned = "";
     openForm((d.id ? "编辑" : "添加") + " · " + R.title, R.fields, byId(d.key, d.id), async v => {
-      const body = R.save ? R.save(v) : v, w = R.warn ? R.warn(body) : "", same = JSON.stringify(body);
+      const body = R.save ? R.save(v) : v, w = [R.warn ? R.warn(body) : "", xbStars(body.expression) ? XB_STAR + "。确实要匹配星号，再点一次保存。" : ""].filter(Boolean).join(" "), same = JSON.stringify(body);
       if (w && warned !== same) { warned = same; throw new Error(w); }
       return api(d.id ? "PUT" : "POST", `/zones/${S.zone}/${R.path}` + (d.id ? "/" + d.id : ""), body);
     }, R.wide);
@@ -4505,10 +4559,15 @@ const A = {
   ruleDel: d => del(`/zones/${S.zone}/${RULES[d.key].path}/${d.id}`, "这条规则"),
   rulesetEdit: async d => {
     const rs = await api("GET", `/zones/${S.zone}/rulesets/phases/${d.phase}/entrypoint`);
+    let warned = "";
     openForm("Ruleset · " + d.phase, [
       { type: "html", html: '<p class="hint">保存会把这个阶段整体替换成下面的规则（顺序即优先级）；带 id 的是原有规则，去掉的会被删除。</p>' },
       { k: "rules", label: "rules (JSON)", type: "json", defJson: [] }], { rules: rs.rules },
-      v => api("PUT", `/zones/${S.zone}/rulesets/phases/${d.phase}/entrypoint`, { rules: v.rules }), true);
+      v => {
+        const same = JSON.stringify(v.rules), star = Array.isArray(v.rules) && v.rules.some(r => r && xbStars(r.expression));
+        if (star && warned !== same) { warned = same; throw new Error(XB_STAR + "。确实要匹配星号，再点一次保存。"); }
+        return api("PUT", `/zones/${S.zone}/rulesets/phases/${d.phase}/entrypoint`, { rules: v.rules });
+      }, true);
   },
   anApply: () => {
     const v = id => (document.getElementById(id) || {}).value || "";
@@ -6438,6 +6497,15 @@ const I18N_EN = {
   "是 / 否字段不能拿来比较，直接写字段名": "Yes / no fields cannot be compared: write the field name alone",
   "这里少了比较符（eq、contains、in 等）": "A comparison is missing here (eq, contains, in, …)",
   "正则太长": "Regex too long",
+  "通配匹配（* 代表任意文字）": "matches the wildcard (* is any text)",
+  "通配不匹配": "does not match the wildcard",
+  "通配匹配，分大小写": "matches the wildcard, case-sensitive",
+  "通配不匹配，分大小写": "does not match the wildcard, case-sensitive",
+  "通配写法里反斜杠后面只能跟 * 或另一个反斜杠": "In a wildcard a backslash goes before * or another backslash only",
+  "通配写法里不能连写两个 *，一个 * 就代表任意文字，包括 /": "A wildcard cannot have two * in a row; one * is any text, / included",
+  "这里的 * 只是一个星号，不代表任意文字：“等于”几乎永远不成立，“不等于”几乎永远成立；要按通配符匹配，比较方式选“通配匹配”（手写时用 wildcard）": "The * here is just an asterisk, not any text: \"equals\" is almost never true and \"does not equal\" almost always; to match a pattern choose \"matches the wildcard\" (wildcard when writing by hand)",
+  "。确实要匹配星号，再点一次保存。": ". If you do want to match an asterisk, press Save again.",
+  "* 不是通配符": "* is no wildcard",
   "${} 是 IP 列表，只能跟在 ip.src in 后面": "${} is an IP list and can only follow ip.src in",
   "这里少了“}”": "Missing \"}\" here",
   "“{}”不能用在这个字段上": "\"{}\" cannot be used on this field",
@@ -6756,6 +6824,7 @@ const I18N_EN = {
   "试算请求": "Try a request",
   "全部": "All",
   "规则": "Rules",
+  "规则或原因": "Rule or reason",
   "位置": "Part",
   "回源错误": "Origin error",
   "边缘连不上源站或源站响应无效时（502、521、522、525、530）": "When the edge cannot reach the origin or gets an invalid response (502, 521, 522, 525, 530)",
@@ -6978,16 +7047,16 @@ const I18N_EN = {
   "：拦截看起来像公开漏洞利用代码的请求（规则随 CISA KEV 和 nuclei-templates 自动更新）。和上面的模式无关，关闭托管 WAF 不会关闭它。": ": blocks requests that look like public exploit code (rules updated automatically from CISA KEV and nuclei-templates). Independent of the mode above; turning off the managed WAF does not turn it off.",
   "跟随账户设置": "Follow account setting",
   "这个域名关闭": "Off for this domain",
-  "按访客 IP 的威胁分（IP 纯净度库：滥用名单、近期攻击、Tor、VPN、机房）决定谁要先过人机验证；分数刚过线的做 JS 质询（可疑才点），更高的要点一下。级别越高，要做的计算越多、浏览器排版探针越长、对可疑环境越不宽容。受攻击模式：所有人都要验证。同一 IP 连续答错会自动加难。": "The visitor IP's threat score (IP reputation: abuse lists, recent attacks, Tor, VPN, data centers) decides who must pass a human check first; scores just over the line get a JS challenge (a click only if suspicious), higher ones a click. The higher the level, the more computing, the longer the browser layout probes and the less tolerance for suspicious environments. Under Attack: everybody is checked. Wrong answers from the same IP make it harder.",
+  "按访客 IP 的威胁分（IP 纯净度库：滥用名单、近期攻击、Tor、VPN、机房）决定谁要先过人机验证；分数刚过线的做 JS 质询（可疑才点），更高的要点一下。级别越高，要做的计算越多、浏览器排版探针越长、对可疑环境越不宽容。老实报上名字的程序（探针、curl、SDK、webhook）做不了这种验证，不因为 IP 的名声问它们，攻击照样由托管规则、限速和封禁处理。受攻击模式：所有人都要验证，程序也算。同一 IP 连续答错会自动加难。": "The visitor IP's threat score (IP reputation: abuse lists, recent attacks, Tor, VPN, data centers) decides who must pass a human check first; scores just over the line get a JS challenge (a click only if suspicious), higher ones a click. The higher the level, the more computing, the longer the browser layout probes and the less tolerance for suspicious environments. Programs that say what they are (monitoring agents, curl, SDKs, webhooks) cannot pass such a check and are not asked because of their IP; their attacks are still handled by the managed rules, rate limits and bans. Under Attack: everybody is checked, programs too. Wrong answers from the same IP make it harder.",
   "简易：威胁分 ≥ 80": "Low: threat score ≥ 80",
   "中等：威胁分 ≥ 50": "Medium: threat score ≥ 50",
   "严格：威胁分 ≥ 25（含机房 IP）": "High: threat score ≥ 25 (data center IPs included)",
   "受攻击模式：所有人": "Under Attack: everybody",
   "自动防火墙检测到大量攻击，暂时开启了受攻击模式，到 {} 恢复为“{}”。": "The automatic firewall saw many attacks and turned on Under Attack mode for now; it goes back to \"{}\" at {}.",
-  "不用写规则：看起来是程序发的请求自动出 JS 质询，真浏览器在后台就过了，通过后 30 分钟内不再问。宽松（默认）：只管冒充浏览器的，比如 User-Agent 写着 Chrome 但 TLS 指纹是别的、无头浏览器、浏览器必带的请求头一个都没有，正常的 API 客户端和 webhook 不受影响。中等：再加上 curl、脚本这类机器人分低于 20 的 GET 请求，和缺 Sec-Fetch 头的新版 Chrome。严格：机器人分低于 35 的所有请求都要过，包括 POST。只对能显示质询的请求出质询：打开网页，和网页里发出的 fetch、XHR（页面里的 fcf 脚本会接住，完成后自动重发）；WebSocket、RPC、API 这类不是浏览器发的请求永远不出质询，冒充浏览器的痕迹明显或机器人分低于本档门槛就直接拦截，否则放行。搜索引擎爬虫、/cdn-cgi/ 和证书验证路径永远不问；某个接口要整个放行就在防火墙里加一条 skip 规则。安全事件来源": "No rules needed: requests that look like programs get a JS challenge automatically, which real browsers pass in the background, and they are not asked again for 30 minutes. Lenient (default): only programs posing as browsers, e.g. a Chrome User-Agent with another TLS fingerprint, headless browsers, none of the headers browsers always send; ordinary API clients and webhooks are not affected. Medium: also GET requests with a bot score below 20 (curl, scripts) and recent Chrome without Sec-Fetch headers. Strict: every request with a bot score below 35, POST included. Challenges go only to requests that can show one: page loads, and fetch / XHR from pages (the fcf script on the page catches them and sends them again once done); WebSocket, RPC, API and other requests not sent by a browser never get a challenge: clear signs of a fake browser or a bot score below the level's line block them, otherwise they pass. Search engine crawlers, /cdn-cgi/ and certificate validation paths are never asked; to let one endpoint through entirely, add a skip rule in the firewall. Security event source",
+  "不用写规则：冒充浏览器的、说不清自己是谁的请求自动出 JS 质询或直接拦截，真浏览器在后台就过了，通过后 30 分钟内不再问。老实报上名字的程序（User-Agent 写着 Go-http-client、curl、python-requests，或者探针、SDK、webhook 自己的名字）在宽松和中等下都放行，IP 名声差也不问。宽松（默认）：只管冒充浏览器的，比如 User-Agent 写着 Chrome 但 TLS 指纹是别的、无头浏览器、浏览器必带的请求头一个都没有。中等：再加上来历不明的 GET 请求（没有 User-Agent、冒名搜索引擎之类，机器人分低于 20；探针的 WebSocket 不带 User-Agent 不算），和缺 Sec-Fetch 头的新版 Chrome。严格：给只有浏览器会来的站点用，机器人分低于 35 的所有请求都要过，老实的程序和 POST 也算。只对能显示质询的请求出质询：打开网页，和网页里发出的 fetch、XHR（页面里的 fcf 脚本会接住，完成后自动重发）；WebSocket、RPC、API 这类不是浏览器发的请求永远不出质询，该拦的直接拦截。搜索引擎爬虫、/cdn-cgi/ 和证书验证路径永远不问；某个接口要整个放行就在防火墙里加一条 skip 规则。安全事件来源": "No rules needed: requests that pose as a browser or do not say what they are get a JS challenge or are blocked, real browsers pass in the background and are not asked again for 30 minutes. Programs that say what they are (a User-Agent such as Go-http-client, curl, python-requests, or the name of a monitoring agent, SDK or webhook) pass at Lenient and Medium, whatever the reputation of their IP. Lenient (default): only programs posing as browsers, e.g. a Chrome User-Agent with another TLS fingerprint, headless browsers, none of the headers browsers always send. Medium: also GET requests that do not say who they are (no User-Agent, except for an agent's WebSocket, or a search engine's name from elsewhere; bot score below 20) and recent Chrome without Sec-Fetch headers. Strict: for sites only browsers visit, every request with a bot score below 35, honest programs and POST included. Challenges go only to requests that can show one: page loads, and fetch / XHR from pages (the fcf script on the page catches them and sends them again once done); WebSocket, RPC, API and other requests that no browser sends are never challenged, those to be stopped are blocked outright. Search engine crawlers, /cdn-cgi/ and certificate validation paths are never asked; to let a whole endpoint through, add a skip rule in the firewall. Security event source",
   "宽松：只管冒充浏览器的": "Lenient: fake browsers only",
-  "中等：再加上脚本的 GET": "Medium: also scripts' GETs",
-  "严格：机器人分低的都要过": "Strict: everything with a low bot score",
+  "中等：再加上来历不明的": "Medium: also clients of unknown kind",
+  "严格：只让浏览器来": "Strict: browsers only",
   "页面内人机验证脚本": "In-page human check script",
   "在站点的 HTML 页面里加一行脚本：空闲时在后台悄悄完成验证；页面里的 fetch 请求被要求验证时，就地弹出验证框，通过后自动重发，不用刷新页面。只在这个域名可能要求验证时才加。": "Adds one line of script to the site's HTML pages: it passes the check quietly in the background while idle, and when a fetch from the page is asked to verify, it shows the check right there and sends the request again once passed, with no reload. Added only where this domain may ask for a check.",
   "自动防火墙": "Automatic firewall",
@@ -7019,7 +7088,7 @@ const I18N_EN = {
   "拦截：直接 403。人机验证：真人点一下还能进。": "Block: 403 at once. Managed challenge: a human can still get in with a click.",
   "人机验证（点一下）": "Managed challenge (one click)",
   "按网络（ASN）验证": "Challenge by network (ASN)",
-  "同一个网络里有很多机房 / VPN / 黑名单地址在攻击时，整个网络的访客都要先点一下人机验证（家庭宽带不会被整网处理；节点自己的 IP 除外）。": "When many data center / VPN / blocklisted addresses of one network attack, every visitor from that network must click a human check first (home broadband networks are never handled as a whole; the nodes' own IPs are exempt).",
+  "同一个网络里有很多机房 / VPN / 黑名单地址在攻击时，整个网络的访客都要先点一下人机验证（家庭宽带不会被整网处理；节点自己的 IP 和老实报上名字的程序除外）。": "When many data center / VPN / blocklisted addresses of one network attack, every visitor from that network must click a human check first (home broadband networks are never handled as a whole; the nodes' own IPs and programs that say what they are are exempt).",
   "按网络验证": "Challenge by network",
   "3 个地址": "3 addresses",
   "5 个地址": "5 addresses",
@@ -7036,6 +7105,7 @@ const I18N_EN = {
   "伪装子域": "Decoy subdomains",
   "开启后，{} 下任何没有记录的子域都能解析（指向没有流量限制、其次流量配额最大的节点，不用仅加速节点），但都无法访问：HTTPS 握手失败，HTTP 直接断开。靠解析枚举子域就没有意义了。已有的记录和通配记录不受影响。": "When on, every subdomain of {} without a record resolves (to the node without a traffic limit, else with the largest allowance; accelerate-only nodes are not used), but none can be opened: the HTTPS handshake fails and HTTP hangs up. Enumerating subdomains by resolving them becomes pointless. Existing records and wildcard records are not affected.",
   "按地区或运营商屏蔽：": "Block by region or network:",
+  "不想让脚本抓页面、又要放行接口：": "To keep scripts off the pages but let the API through:",
   "按 Bot 分（1 几乎肯定是程序，99 几乎肯定是真人；搜索引擎爬虫固定 50）：": "By bot score (1 almost certainly a program, 99 almost certainly a human; search engine crawlers are always 50):",
   "要在 DNS 层面拒绝解析，使用账户主页的": "To refuse DNS answers instead, use the account home's",
   "调度与 DNS 屏蔽": "Steering and DNS blocking",

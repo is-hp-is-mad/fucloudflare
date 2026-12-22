@@ -47,6 +47,10 @@
 //! not shut search engines out. A crawler that only says so in its
 //! User-Agent (not from its own network) scores as the script it is.
 //!
+//! A low score says that the client is a program, not that it is a bad one:
+//! crate::edge::botfight tells those that say what they are from those that
+//! pretend.
+//!
 //! 0 is never a score: it is what requests the edge makes itself (worker
 //! subrequests, health checks) carry, where no visitor was scored.
 
@@ -64,7 +68,7 @@ const NEUTRAL: i64 = 50;
 /// models such as "CUBOT" contain it); crawlers write `...bot/2.1` or
 /// `...bot;` and put a contact URL as `+http...`.
 const TOOLS: &[&str] = &[
-    "curl/", "wget/", "python", "go-http-client", "java/", "okhttp", "libwww", "httpclient", "axios/", "node-fetch", "undici",
+    "curl/", "wget/", "python", "go-http-client", "java/", "okhttp", "libwww", "httpclient", "axios/", "node-fetch", "undici", "powershell/",
     "aiohttp", "httpx", "scrapy", "headless", "phantomjs", "postman", "insomnia", "bot/", "bot;", "bot)", "+http", "spider", "crawler",
 ];
 
@@ -95,20 +99,55 @@ impl<'a> Signals<'a> {
     }
 }
 
+/// The points of the two factors that hang on the connection rather than
+/// on what [`ReqInfo`] holds: kept with the request ([`ReqInfo::bot_transport`])
+/// so that [`explain`] can name them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Transport {
+    fingerprint: i8,
+    http_version: i8,
+}
+
+/// The points of the request's connection.
+pub fn transport(s: &Signals) -> Transport {
+    Transport { fingerprint: fingerprint(&s.info.ja4, s.fingerprint_expected) as i8, http_version: http_version(s.version, s.info.ssl) as i8 }
+}
+
 /// The bot score of a request, 1 (a bot) to 99 (a human).
 pub fn score(s: &Signals) -> i64 {
     if s.verified_crawler {
         return VERIFIED_CRAWLER;
     }
-    let info = s.info;
+    let (info, t) = (s.info, transport(s));
     let sum = NEUTRAL
-        + fingerprint(&info.ja4, s.fingerprint_expected)
+        + i64::from(t.fingerprint)
         + reputation(info.threat)
-        + http_version(s.version, info.ssl)
+        + i64::from(t.http_version)
         + user_agent(info.header("user-agent"))
         + browser_headers(info)
         + fetch_metadata(info);
     sum.clamp(1, 99)
+}
+
+/// What pulled the score of a request down, the most first: for the
+/// security events, so that who reads one sees what the client left out.
+pub fn explain(info: &ReqInfo) -> String {
+    let ua = info.header("user-agent");
+    let ja4 = match info.bot_transport.fingerprint {
+        p if p <= -25 => "no TLS fingerprint",
+        _ => "an old or bare TLS handshake",
+    };
+    let http = if info.bot_transport.http_version <= -20 { "HTTP/1.0" } else { "HTTP/1.1 over TLS" };
+    let mut parts = vec![
+        (if ua.trim().is_empty() { "no User-Agent" } else { "a program's User-Agent" }.to_string(), user_agent(ua)),
+        (ja4.to_string(), i64::from(info.bot_transport.fingerprint)),
+        (format!("the address's threat score of {}", info.threat), reputation(info.threat)),
+        (http.to_string(), i64::from(info.bot_transport.http_version)),
+    ];
+    parts.extend(BROWSER_HEADERS.iter().map(|(header, name, points)| (format!("no {name}"), if info.header(header).is_empty() { *points } else { 0 })));
+    parts.retain(|(_, points)| *points < 0);
+    parts.sort_by_key(|(_, points)| *points);
+    parts.iter().map(|(what, points)| format!("{what} {points}")).collect::<Vec<_>>().join(", ")
 }
 
 /// The TLS library a client uses shows in its ClientHello whatever it
@@ -166,10 +205,12 @@ fn user_agent(ua: &str) -> i64 {
 }
 
 /// Headers every browser sends on every request, and that scripts which
-/// copy only the User-Agent forget.
+/// copy only the User-Agent forget: the header, how it is written, and the
+/// points it costs to leave it out.
+const BROWSER_HEADERS: [(&str, &str, i64); 3] = [("accept", "Accept", -10), ("accept-language", "Accept-Language", -15), ("accept-encoding", "Accept-Encoding", -5)];
+
 fn browser_headers(info: &ReqInfo) -> i64 {
-    let missing = |name: &str, points: i64| if info.header(name).is_empty() { points } else { 0 };
-    missing("accept", -10) + missing("accept-language", -15) + missing("accept-encoding", -5)
+    BROWSER_HEADERS.iter().filter(|(header, ..)| info.header(header).is_empty()).map(|(_, _, points)| points).sum()
 }
 
 /// Fetch Metadata (`Sec-Fetch-*`) is set by the browser itself, not by page
@@ -243,6 +284,60 @@ mod tests {
         assert!(at(&copied, Version::HTTP_11, true, false) < 30);
         // HTTP/1.0 with nothing at all, from a listed abuser
         assert_eq!(at(&info(false, "", 80, &[]), Version::HTTP_10, false, false), 1);
+    }
+
+    /// What the edge sees of programs as they are, their real handshakes and
+    /// headers: each one scores under the floor of a mode, and none of them
+    /// is stopped for it, wherever it comes from.
+    #[test]
+    fn programs_score_low_and_pass_unless_the_zone_is_for_browsers_alone() {
+        use crate::edge::botfight::decide;
+        let ws = [("upgrade", "websocket"), ("connection", "Upgrade"), ("sec-websocket-version", "13")];
+        let with = |ua: &'static str, more: &[(&'static str, &'static str)]| [&[("user-agent", ua)], more].concat();
+        let clients = [
+            // gorilla/websocket names http/1.1 in its hello, older ones nothing
+            ("a Go agent's WebSocket", "t13d1312h1_f57a46bbacb6_ab7e3b40a677", Version::HTTP_11, with("Go-http-client/1.1", &ws)),
+            ("an older Go agent's WebSocket", "t13d131100_f57a46bbacb6_ab7e3b40a677", Version::HTTP_11, with("Go-http-client/1.1", &ws)),
+            ("Go's http client", "t13d1312h2_f57a46bbacb6_ab7e3b40a677", Version::HTTP_2, with("Go-http-client/2.0", &[("accept-encoding", "gzip")])),
+            ("python-requests", "t13d1812h1_85036bcba153_375ca2c5e164", Version::HTTP_11, with("python-requests/2.32.3", &[("accept", "*/*"), ("accept-encoding", "gzip, deflate")])),
+            ("python's websockets", "t13d181100_85036bcba153_375ca2c5e164", Version::HTTP_11, with("Python/3.12 websockets/13.1", &ws)),
+            ("curl", "t13d3112h2_e8f1e7e78f70_b26ce05bbdd6", Version::HTTP_2, with("curl/8.5.0", &[("accept", "*/*")])),
+        ];
+        for (what, ja4, version, headers) in clients {
+            for threat in [0, 30, 60, 80, 100] {
+                let mut i = info(true, ja4, threat, &headers);
+                (i.method, i.path) = ("GET".into(), "/api/report".into());
+                let s = Signals { info: &i, version, fingerprint_expected: true, verified_crawler: false };
+                (i.bot_score, i.bot_transport) = (score(&s), transport(&s));
+                assert!(i.bot_score < 35, "{what}: {}", i.bot_score);
+                for mode in ["off", "low", "medium"] {
+                    assert_eq!(decide(mode, &i, Some(ja4)), None, "{what} at {mode}, threat {threat}");
+                }
+                assert!(decide("high", &i, Some(ja4)).is_some(), "{what} at high");
+                // the same without a name: not at medium either
+                i.headers.retain(|(n, _)| n != "user-agent");
+                if i.bot_score < 20 && i.header("upgrade").is_empty() {
+                    assert!(decide("medium", &i, Some(ja4)).is_some(), "{what}, nameless");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_pulls_a_score_down_is_told_the_most_first() {
+        let mut i = info(true, "t12i050500_aaaaaaaaaaaa_bbbbbbbbbbbb", 60, &[("user-agent", "curl/8.5.0"), ("accept", "*/*"), ("accept-language", "en")]);
+        i.bot_transport = transport(&Signals { info: &i, version: Version::HTTP_11, fingerprint_expected: true, verified_crawler: false });
+        assert_eq!(
+            explain(&i),
+            "a program's User-Agent -30, the address's threat score of 60 -20, an old or bare TLS handshake -10, HTTP/1.1 over TLS -5, no Accept-Encoding -5"
+        );
+        let chrome = info(true, CHROME_JA4, 0, &browser_headers_of(CHROME_UA));
+        assert_eq!(explain(&chrome), "", "nothing to say of a browser");
+        // the parts are the score: what is told adds up, from an address on no list (+5) over HTTP/2 (+10)
+        i.threat = 0;
+        i.bot_transport = transport(&Signals { info: &i, version: Version::HTTP_2, fingerprint_expected: true, verified_crawler: false });
+        assert_eq!(explain(&i), "a program's User-Agent -30, an old or bare TLS handshake -10, no Accept-Encoding -5");
+        assert_eq!(at(&i, Version::HTTP_2, true, false), NEUTRAL + 5 + 10 - 30 - 10 - 5);
     }
 
     #[test]
