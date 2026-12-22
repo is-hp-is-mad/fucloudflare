@@ -24,6 +24,9 @@ pub const MAX_UNSIZED: usize = 8 * 1024 * 1024;
 /// How long past its expiry an object may still be served when the origin
 /// is down or answers with a server error.
 pub const STALE_IF_ERROR: Duration = Duration::from_secs(24 * 3600);
+/// The longest a cache rule (or a Worker's answer) may have a copy served
+/// past its expiry; the disk tier keeps expired copies that long.
+pub const STALE_MAX: u64 = 7 * 86400;
 
 /// File extensions cached by default (everything else needs explicit
 /// `Cache-Control: public` / `s-maxage` from the origin).
@@ -89,6 +92,35 @@ impl Entry {
     pub fn fresh(&self) -> bool {
         self.stored.elapsed() < self.ttl
     }
+    /// Within `window` past its expiry (or still fresh). Never for an error
+    /// a rule had kept: only the origin says whether it is over.
+    pub fn stale_within(&self, window: Duration) -> bool {
+        !self.status.is_server_error() && self.stored.elapsed() < self.ttl + window
+    }
+    /// How old the copy is, the caches it came through included: what they
+    /// said in `Age`, and the time it has been here.
+    pub fn age(&self) -> u64 {
+        given_age(&self.headers).saturating_add(self.stored.elapsed().as_secs())
+    }
+}
+
+/// The `Age` an answer came with (0 without one). One past the lifetime the
+/// answer states does not count: the cache it comes from keeps it by other
+/// terms than it tells (a CDN that keeps for a day what it calls
+/// `max-age=60`), and its answers would never be kept here.
+fn given_age(headers: &HeaderMap) -> u64 {
+    let age = headers.get(header::AGE).and_then(|v| v.to_str().ok()?.trim().parse().ok()).unwrap_or(0);
+    if age > 0 && stated_lifetime(headers).is_some_and(|lifetime| age >= lifetime) {
+        return 0;
+    }
+    age
+}
+
+/// How long the origin says the answer stays fresh.
+fn stated_lifetime(headers: &HeaderMap) -> Option<u64> {
+    let cc = directives(headers);
+    let secs = |name: &str| cc.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.as_ref()?.parse::<u64>().ok());
+    secs("s-maxage").or(secs("max-age")).or_else(|| expires_in(headers))
 }
 
 /// What to do with an origin response.
@@ -122,8 +154,13 @@ pub fn max_age(headers: &HeaderMap) -> Option<u64> {
 /// For how long past its freshness an answer may still be served while a new
 /// copy is fetched in the background (`stale-while-revalidate=N`, at most a day).
 pub fn stale_while_revalidate(headers: &HeaderMap) -> Duration {
+    stale_while_revalidate_up_to(headers, 86400)
+}
+
+/// The same with a longest of its own.
+pub fn stale_while_revalidate_up_to(headers: &HeaderMap, most: u64) -> Duration {
     let secs = directives(headers).into_iter().find(|(k, _)| k == "stale-while-revalidate").and_then(|(_, v)| v?.parse::<u64>().ok());
-    Duration::from_secs(secs.unwrap_or(0).min(86400))
+    Duration::from_secs(secs.unwrap_or(0).min(most))
 }
 
 /// For how long past its freshness an answer may still be served when the
@@ -132,12 +169,22 @@ pub fn stale_while_revalidate(headers: &HeaderMap) -> Duration {
 /// `stale-if-error=N` says (at most [`STALE_IF_ERROR`]), else
 /// [`STALE_IF_ERROR`].
 pub fn stale_if_error(headers: &HeaderMap) -> Duration {
-    let cc = directives(headers);
-    if cc.iter().any(|(k, _)| k == "must-revalidate" || k == "proxy-revalidate") {
+    if must_revalidate(headers) {
         return Duration::ZERO;
     }
+    let cc = directives(headers);
     let secs = cc.iter().find(|(k, _)| k == "stale-if-error").and_then(|(_, v)| v.as_ref()?.parse::<u64>().ok());
     secs.map_or(STALE_IF_ERROR, |s| Duration::from_secs(s).min(STALE_IF_ERROR))
+}
+
+/// Does the answer say that it is for everybody (`public`, or `s-maxage`)?
+pub fn says_public(headers: &HeaderMap) -> bool {
+    directives(headers).iter().any(|(k, v)| k == "public" || (k == "s-maxage" && v.as_ref().is_some_and(|v| v.parse::<u64>().is_ok())))
+}
+
+/// Did the origin forbid serving the answer past its lifetime?
+pub fn must_revalidate(headers: &HeaderMap) -> bool {
+    directives(headers).iter().any(|(k, _)| k == "must-revalidate" || k == "proxy-revalidate")
 }
 
 pub(super) fn split_tags<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
@@ -151,12 +198,23 @@ pub fn tags_of(headers: &HeaderMap) -> Vec<String> {
 
 /// May this request be answered from / stored into the cache?
 pub fn request_cacheable(method: &Method, headers: &HeaderMap) -> bool {
-    (method == Method::GET || method == Method::HEAD)
-        && !headers.contains_key(header::AUTHORIZATION)
-        && !headers.contains_key(header::UPGRADE)
+    not_cacheable(method, headers).is_none()
+}
+
+/// Why a request is neither answered from nor stored into the cache
+/// whatever the origin says ([`Why`]'s code), if it is not.
+pub fn not_cacheable(method: &Method, headers: &HeaderMap) -> Option<&'static str> {
+    if (method != Method::GET && method != Method::HEAD) || headers.contains_key(header::UPGRADE) {
+        Some("method")
+    } else if headers.contains_key(header::AUTHORIZATION) {
+        Some("authorization")
+    } else if headers.contains_key("cf-access-jwt-assertion") {
         // a signed-in Access visitor (crate::edge::access, which alone sets it):
         // what they get may be theirs alone, and is kept from every other visitor
-        && !headers.contains_key("cf-access-jwt-assertion")
+        Some("access")
+    } else {
+        None
+    }
 }
 
 /// What a `Range` header asks for, of an object of `len` bytes.
@@ -347,39 +405,80 @@ pub fn static_path(path: &str, armor: bool) -> bool {
 /// or an API answer under such a path is the origin answering a path it
 /// read as something else (Cache Deception Armor).
 fn page_like(headers: &HeaderMap) -> bool {
-    let ctype = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let media = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    matches!(media.as_str(), "text/html" | "application/xhtml+xml" | "application/json" | "application/ld+json" | "text/json")
+    matches!(media_type(headers).as_str(), "text/html" | "application/xhtml+xml" | "application/json" | "application/ld+json" | "text/json")
 }
 
-/// `force` makes any content type eligible ("cache everything"); `ttl`
-/// overrides the origin's freshness directives. `keyed`: the request
-/// headers a cache rule made part of the key (lower case), which the
-/// origin's `Vary` may name too. `armor`: Cache Deception Armor (see
-/// [`static_path`] and [`page_like`]) for what is cached for its extension
-/// alone.
+/// What a cache rule and the zone say about keeping an answer.
+#[derive(Clone, Copy, Default)]
+pub struct Policy<'a> {
+    /// Any content type is eligible ("cache everything").
+    pub force: bool,
+    /// Overrides the origin's freshness directives.
+    pub ttl: Option<u64>,
+    /// By status, before `ttl` (the rule's `status_code_ttl`).
+    pub by_status: &'a [crate::items::StatusTtl],
+    /// Only what the origin gives a lifetime itself (the rule's `bypass_by_default`).
+    pub stated_only: bool,
+    /// The request headers a cache rule made part of the key (lower case),
+    /// which the origin's `Vary` may name too.
+    pub keyed: &'a [String],
+    /// Cache Deception Armor (see [`static_path`] and [`page_like`]) for what
+    /// is cached for its extension alone.
+    pub armor: bool,
+}
+
+/// Why an answer was not kept, or not looked for in the cache: a code the
+/// request log and the cache analysis carry (docs/api.md lists them).
+/// Set on a response as an extension; never sent to visitors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Why(pub &'static str);
+
+/// [`judge`] with a rule that says no more than `force` and `ttl`, without
+/// the reason.
 pub fn decide(path: &str, status: StatusCode, headers: &HeaderMap, force: bool, ttl: Option<u64>, keyed: &[String], armor: bool) -> Decision {
+    judge(path, status, headers, &Policy { force, ttl, keyed, armor, ..Policy::default() }).0
+}
+
+/// What to do with an origin's answer to a request for `path`, and for one
+/// that is not kept, why ([`Why`]'s code; empty for [`Decision::Store`]).
+pub fn judge(path: &str, status: StatusCode, headers: &HeaderMap, policy: &Policy<'_>) -> (Decision, &'static str) {
     let cc = directives(headers);
     let has = |name: &str| cc.iter().any(|(k, _)| k == name);
     let secs = |name: &str| cc.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.as_ref()?.parse::<u64>().ok());
+    // what the origin forbids, in its own words
+    let forbidden = [("no-store", "no_store"), ("private", "private"), ("no-cache", "no_cache")].into_iter().find(|(d, _)| has(d)).map(|(_, why)| why);
 
-    let is_static = static_path(path, armor) && !(armor && page_like(headers));
-    let explicit = has("public") || secs("s-maxage").is_some();
-    if !is_static && !explicit && !force {
-        return Decision::Dynamic;
+    // a stream of events never ends, and is for the one who opened it
+    if media_type(headers) == "text/event-stream" {
+        return (Decision::Dynamic, "stream");
     }
+    let file = static_path(path, policy.armor);
+    let deceived = file && policy.armor && page_like(headers);
+    let explicit = has("public") || secs("s-maxage").is_some();
+    if !(file && !deceived) && !explicit && !policy.force {
+        return (Decision::Dynamic, if deceived { "page_as_file" } else { forbidden.unwrap_or("not_static") });
+    }
+    let by_status = policy.by_status.iter().find(|t| t.covers(status.as_u16())).map(|t| t.value);
+    let ttl = match by_status {
+        Some(value) if value <= 0 => return (Decision::Bypass, "status"),
+        Some(value) => Some(value as u64),
+        None => policy.ttl,
+    };
     let default_ttl = match status.as_u16() {
         200 | 206 => 7200,
         301 | 308 => 1200,
         404 | 410 => 180,
-        _ => return Decision::Dynamic,
+        _ if by_status.is_some() => 0, // (`ttl` is set)
+        _ => return (Decision::Dynamic, "status"),
     };
     if status == StatusCode::PARTIAL_CONTENT {
-        return Decision::Bypass;
+        return (Decision::Bypass, "range");
     }
-    let forbidden = ttl.is_none() && (has("no-store") || has("private") || has("no-cache"));
-    if forbidden || headers.contains_key(header::SET_COOKIE) {
-        return Decision::Bypass;
+    if let Some(why) = forbidden.filter(|_| ttl.is_none()) {
+        return (Decision::Bypass, why);
+    }
+    if headers.contains_key(header::SET_COOKIE) {
+        return (Decision::Bypass, "set_cookie");
     }
     // Only `Vary` on what is part of the key is supported: `Accept-Encoding`,
     // and the headers a cache rule added to it.
@@ -389,14 +488,25 @@ pub fn decide(path: &str, status: StatusCode, headers: &HeaderMap, force: bool, 
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .map(str::trim)
-        .all(|v| v.eq_ignore_ascii_case("accept-encoding") || keyed.iter().any(|k| v.eq_ignore_ascii_case(k)));
+        .all(|v| v.eq_ignore_ascii_case("accept-encoding") || policy.keyed.iter().any(|k| v.eq_ignore_ascii_case(k)));
     if !vary_ok {
-        return Decision::Bypass;
+        return (Decision::Bypass, "vary");
     }
-    match ttl.or(secs("s-maxage")).or(secs("max-age")).or_else(|| expires_in(headers)).unwrap_or(default_ttl) {
-        0 => Decision::Bypass,
-        ttl => Decision::Store(Duration::from_secs(ttl.min(31_536_000))),
+    // of a lifetime the origin gave, what the caches before this one used up is gone
+    let stated = stated_lifetime(headers).map(|t| t.saturating_sub(given_age(headers)));
+    if ttl.is_none() && stated.is_none() && policy.stated_only {
+        return (Decision::Bypass, "no_lifetime");
     }
+    match ttl.or(stated).unwrap_or(default_ttl) {
+        0 => (Decision::Bypass, "expired"),
+        ttl => (Decision::Store(Duration::from_secs(ttl.min(31_536_000))), ""),
+    }
+}
+
+/// The media type of an answer, lower case, without its parameters.
+fn media_type(headers: &HeaderMap) -> String {
+    let ctype = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
 /// How long an answer's `Expires` keeps it fresh, counted from its `Date`
@@ -439,11 +549,131 @@ pub struct Cache {
     max_bytes: usize,
     disk: Option<Disk>,
     fills: Mutex<Fills>,
-    /// Bumped by every purge: a read from disk that a purge overtook is
-    /// not put back in memory (see [`Cache::from_disk`]).
-    purge_epoch: std::sync::atomic::AtomicU64,
+    /// Which purges came when: an answer asked for before a purge is not
+    /// kept after it (see [`Cache::moment`]).
+    purges: Arc<Mutex<Purges>>,
     /// What the purges of the configuration took here (see [`PurgeLog`]).
     purge_log: Mutex<PurgeLog>,
+}
+
+/// The latest purges, counted, and what each was to take.
+#[derive(Default)]
+struct Purges {
+    count: u64,
+    /// The count when everything was last forgotten.
+    all: u64,
+    latest: std::collections::VecDeque<PurgeMade>,
+    /// For the purges no longer in `latest`, by zone: the count and time of
+    /// the last. They are taken to have named everything of the zone.
+    before: HashMap<String, (u64, Instant)>,
+}
+
+struct PurgeMade {
+    n: u64,
+    at: Instant,
+    zone_id: String,
+    takes: Takes,
+}
+
+/// What a purge takes of its zone.
+enum Takes {
+    All,
+    /// URLs, or with `true` prefixes, in [`purge_form`].
+    Urls(Vec<String>, bool),
+    Tags(Vec<String>),
+}
+
+/// Purges remembered with what they name, and names remembered of one.
+const PURGES_KEPT: usize = 256;
+const PURGE_NAMES_KEPT: usize = 1000;
+
+impl Takes {
+    fn url(&self, url: &str) -> bool {
+        match self {
+            Takes::All => true,
+            Takes::Urls(wanted, prefix) => url_wanted(wanted, *prefix, url),
+            Takes::Tags(_) => false,
+        }
+    }
+    fn takes(&self, url: &str, headers: &HeaderMap) -> bool {
+        match self {
+            Takes::Tags(tags) => tags_of(headers).iter().any(|t| tags.contains(t)),
+            _ => self.url(url),
+        }
+    }
+}
+
+/// Is a kept `url` one of the purged ones (`wanted`, in [`purge_form`])?
+fn url_wanted(wanted: &[String], prefix: bool, url: &str) -> bool {
+    if prefix {
+        let url = purge_form(url, false);
+        return wanted.iter().any(|w| url.starts_with(w.as_str()));
+    }
+    let url = purge_form(url, true);
+    let path = url.split_once('?').map_or(url.as_str(), |(p, _)| p);
+    wanted.iter().any(|w| *w == url || (!w.contains('?') && w == path))
+}
+
+impl Purges {
+    /// Did no purge since `moment` name this entry?
+    fn spared(&self, entry: &Entry, moment: Moment) -> bool {
+        if self.count <= moment.0 {
+            return true;
+        }
+        self.all <= moment.0
+            && self.before.get(&entry.zone_id).is_none_or(|(n, _)| *n <= moment.0)
+            && !self.latest.iter().rev().take_while(|p| p.n > moment.0).any(|p| p.zone_id == entry.zone_id && p.takes.takes(&entry.url, &entry.headers))
+    }
+
+    fn add(&mut self, zone_id: Option<&str>, takes: Takes) {
+        self.count += 1;
+        let n = self.count;
+        let Some(zone_id) = zone_id else {
+            self.all = n;
+            return;
+        };
+        let takes = match takes {
+            Takes::Urls(names, _) | Takes::Tags(names) if names.len() > PURGE_NAMES_KEPT => Takes::All,
+            other => other,
+        };
+        self.latest.push_back(PurgeMade { n, at: Instant::now(), zone_id: zone_id.to_string(), takes });
+        while self.latest.len() > PURGES_KEPT {
+            if let Some(old) = self.latest.pop_front() {
+                self.before.insert(old.zone_id, (old.n, old.at));
+            }
+        }
+    }
+}
+
+/// A point in the order of purges ([`Cache::moment`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moment(u64);
+
+/// What became of an answer handed to the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kept {
+    Yes,
+    /// It is compressed in a way the visitor did not ask for (see [`Cache::put`]).
+    Coding,
+    /// A purge that names it came after it was asked for.
+    Purged,
+}
+
+impl Kept {
+    /// [`Why`]'s code for an answer that was not kept.
+    pub fn why(self) -> Option<&'static str> {
+        match self {
+            Kept::Yes => None,
+            Kept::Coding => Some("encoding"),
+            Kept::Purged => Some("purged"),
+        }
+    }
+
+    /// Are the requests waiting for this fetch to look again, and one of
+    /// them to fetch for the others? (After a purge the next answer can be kept.)
+    pub fn look_again(self) -> bool {
+        matches!(self, Kept::Yes | Kept::Purged)
+    }
 }
 
 /// The purges recorded in the configuration that this node applied, and
@@ -455,6 +685,9 @@ pub struct PurgeLog {
     done: std::collections::VecDeque<PurgeDone>,
     /// Applied since the node last told its status.
     news: bool,
+    /// Those the configuration held when this process started: they have
+    /// nothing to take here any more.
+    before: std::collections::HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -545,18 +778,19 @@ pub(super) fn unix_ms(t: SystemTime) -> u64 {
 
 impl Cache {
     pub fn new(max_bytes: usize) -> Self {
-        Cache { inner: Mutex::default(), max_bytes, disk: None, fills: Mutex::default(), purge_epoch: Default::default(), purge_log: Mutex::default() }
+        Cache { inner: Mutex::default(), max_bytes, disk: None, fills: Mutex::default(), purges: Default::default(), purge_log: Mutex::default() }
     }
 
     /// With a disk tier of `disk_bytes` in `dir`: what is already there is
     /// loaded (its index; bodies are read when asked for).
     pub fn with_disk(max_bytes: usize, dir: PathBuf, disk_bytes: usize) -> std::io::Result<Self> {
+        let purges: Arc<Mutex<Purges>> = Default::default();
         Ok(Cache {
             inner: Mutex::default(),
             max_bytes,
-            disk: Some(Disk::open(dir, disk_bytes)?),
+            disk: Some(Disk::open(dir, disk_bytes, purges.clone())?),
             fills: Mutex::default(),
-            purge_epoch: Default::default(),
+            purges,
             purge_log: Mutex::default(),
         })
     }
@@ -586,6 +820,17 @@ impl Cache {
         self.purge_log.lock().unwrap().done.iter().find(|d| d.id == id).map(|d| d.objects)
     }
 
+    /// The purges the configuration held when this process started.
+    pub fn purges_before(&self, ids: impl Iterator<Item = String>) {
+        self.purge_log.lock().unwrap().before.extend(ids);
+    }
+
+    /// Has the purge `id` reached this node (nothing it names is left here)?
+    pub fn heard_of_purge(&self, id: &str) -> bool {
+        let log = self.purge_log.lock().unwrap();
+        log.before.contains(id) || log.done.iter().any(|d| d.id == id)
+    }
+
     /// The purges applied here, newest last.
     pub fn purges_done(&self) -> Vec<PurgeDone> {
         self.purge_log.lock().unwrap().done.iter().cloned().collect()
@@ -602,12 +847,27 @@ impl Cache {
         news
     }
 
-    fn purge_epoch(&self) -> u64 {
-        self.purge_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    /// Now, in the order of purges. Taken before the origin is asked and
+    /// given with its answer ([`Cache::put_since`]): when a purge that names
+    /// it came in between, the answer may be what the purge was to take, and
+    /// is not kept.
+    pub fn moment(&self) -> Moment {
+        Moment(self.purges.lock().unwrap().count)
     }
 
-    fn purging(&self) {
-        self.purge_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    /// May a purge within the last `window` have named this URL (`host/path?query`)?
+    /// One by tag always may: the tags are on the answer.
+    pub fn purged_lately(&self, zone_id: &str, url: &str, window: Duration) -> bool {
+        let purges = self.purges.lock().unwrap();
+        purges.before.get(zone_id).is_some_and(|(_, at)| at.elapsed() < window)
+            || purges.latest.iter().rev().take_while(|p| p.at.elapsed() < window).any(|p| p.zone_id == zone_id && (matches!(p.takes, Takes::Tags(_)) || p.takes.url(url)))
+    }
+
+    /// Count a purge (of one zone, or of everything), before anything is
+    /// taken: whoever puts an entry checks the count under the lock of the
+    /// tier it puts it in, so an entry is either refused or taken by the purge.
+    fn purging(&self, zone_id: Option<&str>, takes: Takes) {
+        self.purges.lock().unwrap().add(zone_id, takes);
     }
 
     /// Requests that miss the same key together go to the origin once: the
@@ -640,7 +900,7 @@ impl Cache {
 
     /// Forget everything, Cache Reserve included.
     pub fn clear(&self) {
-        self.purging();
+        self.purging(None, Takes::All);
         let mut inner = self.inner.lock().unwrap();
         inner.map.clear();
         inner.bytes = 0;
@@ -747,17 +1007,15 @@ impl Cache {
     /// whose file cannot be read is forgotten.
     async fn from_disk(&self, key: String) -> Option<Arc<Entry>> {
         let disk = self.disk.as_ref()?;
-        let epoch = self.purge_epoch();
+        let moment = self.moment();
         let file = disk.file_of(&key)?;
         let read = tokio::task::spawn_blocking(move || Disk::read(&file)).await.ok().flatten();
         match read {
-            // a purge came while it was read: it may be what the purge took, and is not given out
-            Some(_) if self.purge_epoch() != epoch && disk.file_of(&key).is_none() => None,
             Some(entry) => {
                 let entry = Arc::new(entry);
-                // (asked for again since the disk tier took it: no one-off)
-                self.memory_put(key, entry.clone(), true);
-                Some(entry)
+                // (asked for again since the disk tier took it: no one-off; and when a purge
+                // came while it was read, it may be what the purge took: not given out)
+                self.memory_put(key, entry.clone(), true, moment, false).then_some(entry)
             }
             None => {
                 disk.forget(&key);
@@ -772,6 +1030,7 @@ impl Cache {
     /// was under way.
     async fn read_reserve(&self, key: String) -> Option<Arc<Entry>> {
         let reserve = self.reserve()?;
+        let moment = self.moment();
         let (file, epoch) = reserve.find(&key)?;
         let path = file.clone();
         let Some(entry) = tokio::task::spawn_blocking(move || read_file(&path)).await.ok().flatten() else {
@@ -782,8 +1041,7 @@ impl Cache {
             return None;
         }
         let entry = Arc::new(entry);
-        self.keep(key, entry.clone());
-        Some(entry)
+        self.memory_put(key, entry.clone(), false, moment, true).then_some(entry)
     }
 
     /// The key under which [`Cache::put`] keeps an uncompressed answer to a
@@ -806,7 +1064,12 @@ impl Cache {
     /// (see [`candidates`]): not one copy per Accept-Encoding header, so
     /// Chrome (`gzip, deflate, br, zstd`) and Safari (`gzip, deflate, br`)
     /// share the brotli copy the origin made for either.
-    pub fn put(&self, key: String, entry: Entry) {
+    pub fn put(&self, key: String, entry: Entry) -> Kept {
+        self.put_since(key, entry, self.moment())
+    }
+
+    /// [`Cache::put`] of an answer asked for at `moment`.
+    pub fn put_since(&self, key: String, entry: Entry, moment: Moment) -> Kept {
         let coding = entry.headers.get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap_or("?").trim().to_ascii_lowercase());
         let key = match (identity_key(&key), &coding) {
             // an uncompressed answer serves every client
@@ -814,37 +1077,42 @@ impl Cache {
             _ => key,
         };
         let key = match coding.filter(|c| c != "identity") {
-            Some(coding) if !bucket_allows(&key, &coding) => return,
+            Some(coding) if !bucket_allows(&key, &coding) => return Kept::Coding,
             Some(coding) => coding_key(&key, &coding).unwrap_or(key),
             None => key,
         };
-        self.put_exact(key, entry);
+        self.put_exact_since(key, entry, moment)
     }
 
     /// Keep `entry` under exactly `key`: unlike [`Cache::put`], an
     /// uncompressed one is not moved to the shared key.
     pub fn put_exact(&self, key: String, entry: Entry) {
-        self.keep(key, Arc::new(entry));
+        self.put_exact_since(key, entry, self.moment());
     }
 
-    /// Keep `entry` in memory, and on disk where the disk tier takes it.
-    fn keep(&self, key: String, entry: Arc<Entry>) {
-        if let Some(disk) = &self.disk {
+    /// [`Cache::put_exact`] of an answer asked for at `moment`.
+    pub fn put_exact_since(&self, key: String, entry: Entry, moment: Moment) -> Kept {
+        if self.memory_put(key, Arc::new(entry), false, moment, true) { Kept::Yes } else { Kept::Purged }
+    }
+
+    /// Keep `entry`, asked for at `moment`, in memory, protected or on
+    /// probation (see [`PROTECTED`]; one that replaces a protected entry stays
+    /// protected), and with `to_disk` on disk where the disk tier takes it.
+    /// False when a purge that names it came since: then nothing is kept.
+    fn memory_put(&self, key: String, entry: Arc<Entry>, protected: bool, moment: Moment, to_disk: bool) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if !self.purges.lock().unwrap().spared(&entry, moment) {
+            return false;
+        }
+        if let Some(disk) = self.disk.as_ref().filter(|_| to_disk) {
             if entry.ttl >= Duration::from_secs(30) && entry.size() <= disk.max_bytes / 8 {
-                disk.write(key.clone(), entry.clone());
+                disk.write(key.clone(), entry.clone(), moment);
             }
         }
-        self.memory_put(key, entry, false);
-    }
-
-    /// Keep `entry` in memory, protected or on probation (see [`PROTECTED`]);
-    /// one that replaces a protected entry stays protected.
-    fn memory_put(&self, key: String, entry: Arc<Entry>, protected: bool) {
         let size = slot_size(&key, &entry);
         if size > self.max_bytes {
-            return;
+            return true;
         }
-        let mut inner = self.inner.lock().unwrap();
         inner.clock += 1;
         let now = inner.clock;
         let old = inner.map.get(&key).map(|(old, _, was)| (slot_size(&key, old), *was));
@@ -901,6 +1169,14 @@ impl Cache {
                 inner.bytes = bytes;
             }
         }
+        true
+    }
+
+    /// Forget every copy a request with this key may be answered from.
+    pub fn remove_copies(&self, key: &str) {
+        for k in candidates(key) {
+            self.remove(&k);
+        }
     }
 
     /// Forget the entry under exactly `key`, in memory, on disk and in
@@ -919,8 +1195,11 @@ impl Cache {
         }
     }
 
-    fn remove_where(&self, pred: impl Fn(&str, &str) -> bool) -> usize {
-        self.purging();
+    /// Take the zone's entries whose URL `takes` names.
+    fn remove_where(&self, zone_id: &str, takes: &dyn Fn() -> Takes) -> usize {
+        self.purging(Some(zone_id), takes());
+        let takes = takes();
+        let pred = |zone: &str, url: &str| zone == zone_id && takes.url(url);
         let mut inner = self.inner.lock().unwrap();
         let mut gone = 0;
         inner.map.retain(|_, (e, _, _)| {
@@ -946,7 +1225,7 @@ impl Cache {
             return 0;
         }
         let hit = |have: &[String]| have.iter().any(|t| tags.contains(t));
-        self.purging();
+        self.purging(Some(zone_id), Takes::Tags(tags.to_vec()));
         let mut inner = self.inner.lock().unwrap();
         let mut gone = 0;
         inner.map.retain(|_, (e, _, _)| {
@@ -966,7 +1245,7 @@ impl Cache {
     }
 
     pub fn purge_zone(&self, zone_id: &str) -> usize {
-        self.remove_where(|zone, _| zone == zone_id)
+        self.remove_where(zone_id, &|| Takes::All)
     }
 
     /// Purge by full URL (`https://host/path?query`) or URL prefix.
@@ -983,18 +1262,7 @@ impl Cache {
         if wanted.is_empty() {
             return 0;
         }
-        self.remove_where(|zone, url| {
-            if zone != zone_id {
-                return false;
-            }
-            if prefix {
-                let url = purge_form(url, false);
-                return wanted.iter().any(|w| url.starts_with(w.as_str()));
-            }
-            let url = purge_form(url, true);
-            let path = url.split_once('?').map_or(url.as_str(), |(p, _)| p);
-            wanted.iter().any(|w| *w == url || (!w.contains('?') && w == path))
-        })
+        self.remove_where(zone_id, &|| Takes::Urls(wanted.clone(), prefix))
     }
 
     /// Wait until what was handed to the disk tier is written, and what it
@@ -1099,7 +1367,8 @@ struct Index {
 }
 
 enum Job {
-    Write(String, Arc<Entry>),
+    /// (with when the origin was asked for it)
+    Write(String, Arc<Entry>, Moment),
     Remove(Vec<PathBuf>),
     Flush(mpsc::Sender<()>),
 }
@@ -1113,13 +1382,14 @@ struct Disk {
     reserve: Arc<OnceLock<Reserve>>,
 }
 
-/// Kept on disk this long past expiry, to be served when the origin fails.
+/// Kept on disk this long past expiry, to be served when the origin fails
+/// (or while it is asked again): as long as a rule may allow.
 pub(super) fn keep_until(stored_ms: u64, ttl_ms: u64) -> u64 {
-    stored_ms + ttl_ms + STALE_IF_ERROR.as_millis() as u64
+    stored_ms + ttl_ms + STALE_MAX * 1000
 }
 
 impl Disk {
-    fn open(dir: PathBuf, max_bytes: usize) -> std::io::Result<Disk> {
+    fn open(dir: PathBuf, max_bytes: usize, purges: Arc<Mutex<Purges>>) -> std::io::Result<Disk> {
         std::fs::create_dir_all(&dir)?;
         let now = unix_ms(SystemTime::now());
         let mut index = Index::default();
@@ -1164,7 +1434,7 @@ impl Disk {
         let reserve = Arc::new(OnceLock::new());
         let (tx, rx) = mpsc::channel::<Job>();
         let (writer_index, writer_dir, writer_reserve) = (index.clone(), dir.clone(), reserve.clone());
-        std::thread::Builder::new().name("fucf-cache-disk".into()).spawn(move || Disk::writer(rx, writer_index, writer_dir, max_bytes, writer_reserve))?;
+        std::thread::Builder::new().name("fucf-cache-disk".into()).spawn(move || Disk::writer(rx, writer_index, writer_dir, max_bytes, writer_reserve, purges))?;
         let disk = Disk { dir, max_bytes, index, jobs: Mutex::new(tx), reserve };
         disk.evict();
         let (bytes, objects) = {
@@ -1242,8 +1512,8 @@ impl Disk {
         }
     }
 
-    fn write(&self, key: String, entry: Arc<Entry>) {
-        let _ = self.jobs.lock().unwrap().send(Job::Write(key, entry));
+    fn write(&self, key: String, entry: Arc<Entry>, moment: Moment) {
+        let _ = self.jobs.lock().unwrap().send(Job::Write(key, entry, moment));
     }
 
     fn remove_where(&self, pred: &dyn Fn(&Meta) -> bool) -> usize {
@@ -1324,7 +1594,7 @@ impl Disk {
         }
     }
 
-    fn writer(rx: mpsc::Receiver<Job>, index: Arc<Mutex<Index>>, dir: PathBuf, max_bytes: usize, reserve: Arc<OnceLock<Reserve>>) {
+    fn writer(rx: mpsc::Receiver<Job>, index: Arc<Mutex<Index>>, dir: PathBuf, max_bytes: usize, reserve: Arc<OnceLock<Reserve>>, purges: Arc<Mutex<Purges>>) {
         // removals go back through the same queue, so they keep their order with writes
         let (again, more) = mpsc::channel::<Job>();
         loop {
@@ -1343,7 +1613,7 @@ impl Disk {
                     let _ = done.send(());
                 }
                 Job::Remove(_) => Disk::run_removal(job),
-                Job::Write(key, entry) => {
+                Job::Write(key, entry, moment) => {
                     let path = dir.join(Disk::file_name(&key, entry.piece.as_ref()));
                     let head = FileHead {
                         key: key.clone(),
@@ -1363,13 +1633,20 @@ impl Disk {
                         f.write_all(&entry.body)?;
                         f.flush()
                     });
-                    if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+                    if written.is_err() {
                         let _ = std::fs::remove_file(&tmp);
                         continue;
                     }
                     let size = 4 + head_json.len() + entry.body.len();
                     {
                         let mut index = index.lock().unwrap();
+                        // purged since it was asked for: the purge did not find it in the index, it was still queued
+                        // here (the file takes its place only after this, under the lock: an earlier copy the purge
+                        // did not name keeps its own)
+                        if !purges.lock().unwrap().spared(&entry, moment) || std::fs::rename(&tmp, &path).is_err() {
+                            let _ = std::fs::remove_file(&tmp);
+                            continue;
+                        }
                         index.clock += 1;
                         let used = index.clock;
                         let meta = Meta {
@@ -1861,6 +2138,41 @@ mod tests {
         assert!(inner.bytes <= 10 * 1600);
         assert_eq!(inner.bytes, inner.map.iter().map(|(k, (e, _, _))| slot_size(k, e)).sum::<usize>());
         assert!((0..3).all(|i| inner.map.contains_key(&format!("new{i}"))));
+    }
+
+    #[tokio::test]
+    async fn a_write_still_queued_when_its_purge_comes_never_reaches_the_disk() {
+        let dir = std::env::temp_dir().join(format!("fucf-cache-queued-{}", uuid::Uuid::new_v4().simple()));
+        let cache = Cache::with_disk(1 << 20, dir.clone(), 1 << 20).unwrap();
+        let entry = |tag: &str| {
+            let headers = h(&[("content-type", "text/css"), ("cache-tag", if tag == "old" { "old" } else { "secret" })]);
+            Entry { status: StatusCode::OK, headers, body: Bytes::from(tag.to_string()), stored: Instant::now(), ttl: Duration::from_secs(600), zone_id: "z".into(), url: "a.test/a.css".into(), piece: None }
+        };
+        let key = "https|a.test/a.css|ae=";
+        cache.put(key.into(), entry("old"));
+        cache.flush();
+        {
+            // the writer waits for the index while the next version and its purge come
+            let index = cache.disk.as_ref().unwrap().index.clone();
+            let _held = index.lock().unwrap();
+            cache.put(key.into(), entry("new"));
+            cache.purging(Some("z"), Takes::Tags(vec!["secret".into()]));
+        }
+        cache.flush();
+        cache.inner.lock().unwrap().map.clear();
+        assert_eq!(cache.lookup(key).await.unwrap().body, Bytes::from("old"), "the version the purge did not name is still whole");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // many purges on: what they named is not known any more, so all of the zone's is refused; another zone's is not
+        let moment = cache.moment();
+        for i in 0..PURGES_KEPT + 1 {
+            cache.purge_urls("z", &[format!("https://a.test/{i}")], false);
+        }
+        assert_eq!(cache.put_since(key.into(), entry("new"), moment), Kept::Purged);
+        assert_eq!(cache.put_since(key.into(), Entry { zone_id: "y".into(), ..entry("new") }, moment), Kept::Yes);
+        assert_eq!(cache.put(key.into(), entry("new")), Kept::Yes);
+        assert!(cache.purged_lately("z", "a.test/a.css", Duration::from_secs(60)) && !cache.purged_lately("y", "a.test/a.css", Duration::from_secs(60)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

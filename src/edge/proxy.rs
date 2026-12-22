@@ -625,6 +625,7 @@ async fn serve_rule(
         *out_req.uri_mut() = upstream_uri;
         *out_req.headers_mut() = out_headers;
 
+        let asked = Instant::now();
         match edge.upstream.send(&target, out_req).await {
             Ok(resp) => {
                 resp_opt = Some(resp);
@@ -635,7 +636,14 @@ async fn serve_rule(
                     edge.down.lock().unwrap().insert(up.url.clone(), Instant::now() + ORIGIN_COOLDOWN);
                 }
                 let more = idx + 1 < candidates.len();
-                let retryable = empty_body && matches!(e, super::upstream::UpstreamError::Down(_) | super::upstream::UpstreamError::Timeout);
+                // once it was sent (the connection lost, or no answer in time), only what changes nothing is asked again
+                let sent = match e {
+                    super::upstream::UpstreamError::Down(_) => Some(false),
+                    super::upstream::UpstreamError::Timeout => Some(asked.elapsed() >= super::CONNECTING),
+                    super::upstream::UpstreamError::Lost(_) => Some(true),
+                    _ => None,
+                };
+                let retryable = empty_body && sent.is_some_and(|sent| !sent || super::repeatable(&method));
                 last_err = Some(EdgeError::from(e));
                 if !(more && retryable) {
                     break;

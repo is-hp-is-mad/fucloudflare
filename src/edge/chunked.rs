@@ -201,7 +201,7 @@ fn answer(meta: &Entry, total: u64, want: &Want, method: &Method, pieces: Vec<By
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
     *resp.headers_mut() = headers;
-    resp.headers_mut().insert(header::AGE, HeaderValue::from(meta.stored.elapsed().as_secs()));
+    resp.headers_mut().insert(header::AGE, HeaderValue::from(meta.age()));
     resp.headers_mut().insert("fcf-cache-status", HeaderValue::from_static(label));
     resp
 }
@@ -273,13 +273,15 @@ struct Fill<'a> {
     ttl: Duration,
     zone_id: String,
     url: String,
+    /// When the origin was asked (see [`Cache::moment`]).
+    moment: cache::Moment,
 }
 
 impl Fill<'_> {
     fn put(&self, n: u64, body: Bytes) {
         let piece = Some(Piece::Chunk { fill: self.fill.clone(), n });
         let entry = Entry { status: StatusCode::OK, headers: self.tags.clone(), body, stored: self.stored, ttl: self.ttl, zone_id: self.zone_id.clone(), url: self.url.clone(), piece };
-        self.cache.put_exact(chunk_key(&self.base, n), entry);
+        self.cache.put_exact_since(chunk_key(&self.base, n), entry, self.moment);
     }
 }
 
@@ -291,12 +293,13 @@ pub(super) struct Object<'a> {
     pub ttl: Duration,
     pub zone_id: &'a str,
     pub url: String,
+    pub moment: cache::Moment,
 }
 
 /// Read an origin's answer of `len` bytes into chunks, keep them and then
 /// the object's entry, and give the body to pass on to the visitor (made of
-/// the same chunks).
-pub(super) async fn fill<B>(cache: &Cache, object: Object<'_>, body: B, len: u64) -> Result<Body, BoxError>
+/// the same chunks), and whether it was kept.
+pub(super) async fn fill<B>(cache: &Cache, object: Object<'_>, body: B, len: u64) -> Result<(Body, cache::Kept), BoxError>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: Into<BoxError>,
@@ -305,15 +308,15 @@ where
     let fill = uuid::Uuid::new_v4().simple().to_string();
     let base = Cache::shared_key(object.key);
     let stored = Instant::now();
-    let f = Fill { cache, base: base.clone(), fill: fill.clone(), tags: chunk_headers(object.headers), stored, ttl: object.ttl, zone_id: object.zone_id.to_string(), url: object.url.clone() };
+    let f = Fill { cache, base: base.clone(), fill: fill.clone(), tags: chunk_headers(object.headers), stored, ttl: object.ttl, zone_id: object.zone_id.to_string(), url: object.url.clone(), moment: object.moment };
     for (n, chunk) in chunks.iter().enumerate() {
         f.put(n as u64, chunk.clone());
     }
     let mut headers = object.headers.clone();
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     let meta = Entry { status: object.status, headers, body: Bytes::new(), stored, ttl: object.ttl, zone_id: object.zone_id.to_string(), url: object.url, piece: Some(Piece::Meta { fill, total: len }) };
-    cache.put_exact(base, meta);
-    Ok(Pieces::new(chunks).boxed())
+    let kept = cache.put_exact_since(base, meta, object.moment);
+    Ok((Pieces::new(chunks).boxed(), kept))
 }
 
 /// `bytes first-last/total` of a `Content-Range` header (no other unit, no
@@ -368,7 +371,7 @@ impl Edge {
     /// Fetch the chunks a request needs that the cache let go, with one
     /// range request to the origin (`target`, with the origin request's
     /// `headers` as they were built for it), and answer it.
-    pub(super) async fn refill(&self, key: &str, meta: &Entry, method: &Method, cond: &Conditional, target: &Target, headers: &HeaderMap, uri: &hyper::Uri) -> Refill {
+    pub(super) async fn refill(&self, key: &str, meta: &Entry, method: &Method, cond: &Conditional, target: &Target, headers: &HeaderMap, uri: &hyper::Uri, moment: cache::Moment) -> Refill {
         let base = Cache::shared_key(key);
         let Some((fill, total)) = meta_of(meta) else { return Refill::Refetch };
         let want = want(meta, total, cond);
@@ -418,7 +421,7 @@ impl Edge {
             return Refill::Unchunked(None);
         }
         let Ok(fetched) = read_chunks(resp.into_body(), end - start + 1).await else { return Refill::Unchunked(None) };
-        let f = Fill { cache: &self.cache, base, fill: fill.to_string(), tags: chunk_headers(&meta.headers), stored: meta.stored, ttl: meta.ttl, zone_id: meta.zone_id.clone(), url: meta.url.clone() };
+        let f = Fill { cache: &self.cache, base, fill: fill.to_string(), tags: chunk_headers(&meta.headers), stored: meta.stored, ttl: meta.ttl, zone_id: meta.zone_id.clone(), url: meta.url.clone(), moment };
         for (i, chunk) in fetched.into_iter().enumerate() {
             let n = lo + i as u64;
             f.put(n, chunk.clone());
@@ -519,8 +522,8 @@ mod tests {
     const KEY: &str = "https|a.test/v.mp4|ae=gzip";
 
     async fn store(cache: &Cache, data: &[u8], h: &HeaderMap) {
-        let object = Object { key: KEY, status: StatusCode::OK, headers: h, ttl: Duration::from_secs(600), zone_id: "z", url: "a.test/v.mp4".into() };
-        let body = fill(cache, object, frames(data, 100_000), data.len() as u64).await.unwrap();
+        let object = Object { moment: cache.moment(), key: KEY, status: StatusCode::OK, headers: h, ttl: Duration::from_secs(600), zone_id: "z", url: "a.test/v.mp4".into() };
+        let (body, _) = fill(cache, object, frames(data, 100_000), data.len() as u64).await.unwrap();
         assert_eq!(body.collect().await.unwrap().to_bytes(), data, "the visitor gets the body it was cut from");
     }
 

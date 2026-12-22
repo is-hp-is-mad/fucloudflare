@@ -170,6 +170,8 @@ come back the same way, so the agent can correct them.
 | `fucf_dns_record_update` | `PATCH /zones/{zone_id}/dns_records/{record_id}` (changes) | destructive, idempotent |
 | `fucf_dns_record_delete` | `DELETE /zones/{zone_id}/dns_records/{record_id}` | destructive, idempotent |
 | `fucf_cache_purge` | `POST /zones/{zone_id}/purge_cache` | destructive, idempotent |
+| `fucf_cache_prefetch` | `POST /zones/{zone_id}/cache/prefetch` (files, nodes) | |
+| `fucf_cache_analysis` | `GET /zones/{zone_id}/cache/analysis` (fleet) | read-only |
 | `fucf_zone_settings_get` | `GET /zones/{zone_id}/settings` | read-only |
 | `fucf_zone_setting_patch` | `PATCH /zones/{zone_id}/settings/{name}` (value) | destructive, idempotent |
 | `fucf_waf_score` | `POST /zones/{zone_id}/firewall/waf/score` (url, method, headers, body, waf_sensitivity, waf_relax_authenticated, waf_exceptions) | idempotent |
@@ -310,7 +312,7 @@ by `id` or by `name`:
 | Zone Read / Zone Write | zone | `/zones`, `/zones/{id}` (Write: add, change, delete zones) |
 | Zone Settings Read / Write | zone | `/zones/{id}/settings…`, `/dnssec`, `/zones/{id}/bot_management…` |
 | DNS Read / DNS Write | zone | `/zones/{id}/dns_records…` |
-| Cache Purge | zone | `/zones/{id}/purge_cache` |
+| Cache Purge | zone | `/zones/{id}/purge_cache`, `/zones/{id}/cache/prefetch` |
 | Firewall Services Read / Write | zone | firewall rules, rate limits, security events |
 | SSL and Certificates Read / Write | zone | certificate packs, custom certificates, `/zones/{id}/custom_hostnames…`, `/zones/{id}/origin_ca…` |
 | Origin Rules, Dynamic Redirect, Transform Rules, Cache Rules Read / Write | zone | the rule lists of those names; Transform Rules also `/zones/{id}/managed_headers` |
@@ -318,7 +320,7 @@ by `id` or by `name`:
 | Email Routing Rules Read / Write | zone | `/zones/{id}/email…` |
 | Zone Spectrum Read / Write | zone | `/zones/{id}/spectrum/apps` |
 | Analytics Read | zone | `/zones/{id}/analytics`, `/zones/{id}/dns_analytics`, `/zones/{id}/origins/health` |
-| Logs Read / Logs Write | zone | `/zones/{id}/logs/requests` (visitor addresses included), `/zones/{id}/logpush/jobs` (Write: change jobs) |
+| Logs Read / Logs Write | zone | `/zones/{id}/logs/requests` (visitor addresses included), `/zones/{id}/cache/analysis`, `/zones/{id}/logpush/jobs` (Write: change jobs) |
 | Waiting Rooms Read / Write | zone | `/zones/{id}/waiting_rooms` |
 | API Gateway Read / Write | zone | `/zones/{id}/api_gateway/…` (API Shield: operations, its settings, OpenAPI uploads) |
 | Workers Scripts, Workers KV Storage, D1 Read / Write | account | `/workers/scripts…`, `/kv/…`, `/d1/…` |
@@ -1384,6 +1386,9 @@ nobody asked about answers `{"total": 0, "by_type": {}, "by_rcode": {}}`.
 POST   /zones/{id}/purge_cache            {"purge_everything": true} | {"files": [url, …]} | {"prefixes": [url prefix, …]}
                                           | {"hosts": [host, …]} | {"tags": [tag, …]}
 GET    /zones/{id}/purge_cache/{purge_id} what the purge took on each node, as the nodes tell it
+POST   /zones/{id}/cache/prefetch         {"files": [url, …], "nodes": [name, …]}: the nodes fetch the URLs into their caches
+GET    /zones/{id}/cache/analysis         what the cache did for the latest requests, and why the rest was not cached
+                                          (fleet=1: on every node; node=NAME: on that one)
 POST   /warp/purge_cache                  the same, for the edge's own /cdn-cgi/fucf-warp cache
 GET    /warp/purge_cache/{purge_id}       the same
 ```
@@ -1408,9 +1413,67 @@ GET    /warp/purge_cache/{purge_id}       the same
   separated, `Cache-Tag: product-1, listing`). Tags are compared exactly, case included. The header
   is kept with the copy and never sent to visitors.
 
-A purge reaches every node through the configuration.
+A purge reaches every node through the configuration. An answer whose fetch began before a purge that
+names it is not kept, in memory or on disk, so a purge is not undone by a request that was under way.
+
+**Prefetch.** `POST …/cache/prefetch` has every node that serves the zone (or only `nodes`) fetch 1 to 30
+whole URLs of the zone's proxied names now, so that the first visitor after a release or a purge finds
+them. The answer comes when the nodes are done, after half a minute at most:
+
+```json
+{ "files": [{ "url": "https://www.example.com/app.js", "nodes": [
+      { "node": "ams", "result": "stored", "reason": null, "status": 200, "bytes": 48213, "ms": 87 },
+      { "node": "sgp", "result": "not_cached", "reason": "private", "status": 200, "bytes": 48213, "ms": 240 }] }],
+  "nodes": [{ "name": "ams", "ok": true, "self": true }, { "name": "sgp", "ok": true, "self": false }] }
+```
+
+- `result`: `stored`, `fresh` (a copy was there), `not_cached` (`reason` as in the request log, below) or
+  `failed` (`timeout`, `error`, `cut_off`, `purge_pending`, `not_this_zone`). Only what the zone's rules
+  let into the cache is kept: a prefetch makes nothing cacheable.
+- A node fetches as a visitor would, gzip, brotli and zstd accepted. Firewall rules, rate limits, the human
+  check and the waiting room do not stop it, and it is not in the statistics or the log. What needs a
+  sign-in (Access), a client certificate or a signature gives it nothing, and does not come into the cache.
+  A Worker whose cache is off is not run (`worker`).
+- A purge of the zone made in the last two minutes is waited for on each node first (up to 12 seconds).
+- Each node fetches for itself, six URLs at a time and two calls at once; a node that is still at two
+  earlier calls, or past its traffic limit, is `"ok": false, "error": "busy"` in `nodes`. With a
+  tiered cache the nodes go through the upper tier as ever, but for a minute after a purge that may
+  name the URL each asks the origin itself (the upper tier may not have heard of the purge yet).
+- With an accelerate node, names it hands to a full node are not fetched (`failed`, status 503).
+
+**Why not cached.** The request log's `cache_reason` ([Request log](#request-log)) says of every request that
+the cache did not keep, why. `GET …/cache/analysis` reads the log the nodes have in memory (nothing is
+counted or synced besides) and answers `{"since", "requests", "hits", "hit_ratio", "by_label": {label: n},
+"by_reason": {code: n}, "paths": [{"host", "path", "reason", "count", "bytes", "avg_ms", "status", "method"}],
+"more", "node", "nodes"}`: the 50 paths that cost the most trips past the cache, each with its reason.
+What the edge answered by itself (a block, a redirect rule) is left out.
+
+| `cache_reason` | Why |
+| --- | --- |
+| `not_static` | the path is no static file's, no cache rule caches it and the origin did not say `public` or `s-maxage` |
+| `page_as_file` | HTML or JSON on a static file's path (Cache Deception Armor) |
+| `no_store`, `private`, `no_cache` | the origin's `Cache-Control` |
+| `no_lifetime` | the rule caches only what the origin gives a lifetime (`bypass_by_default`), and it gave none; a Worker's answer without one |
+| `expired` | a lifetime of 0, or an `Expires` already past |
+| `set_cookie`, `vary` | the answer sets a cookie; its `Vary` names more than `Accept-Encoding` and the rule's `cache_key_headers` |
+| `status` | a status that is not cached, or that the rule says not to |
+| `encoding` | a `Content-Encoding` the visitor did not ask for |
+| `range`, `too_large`, `stream` | a part of an object; over 32 MiB; `text/event-stream` |
+| `purged` | a purge took it while it was fetched |
+| `method`, `authorization`, `access` | the request: not GET or HEAD; with an `Authorization`; behind Access |
+| `rule_bypass`, `dev_mode`, `long_key` | a cache rule with `cache: false`; development mode or a paused zone; the rule's key values are too long |
+| `worker`, `not_public` | a Worker answered: its cache is off; its answer is not marked as public |
+| `for_node` | fetched for another node, which keeps it |
+
+(`by_reason` counts what would have been kept but was not there yet as `miss`.)
 
 More of the cache:
+
+- The `Age` an answer comes with counts: `max-age=600` with `Age: 500` is kept for 100 seconds. An `Age` past
+  the lifetime itself is ignored: the cache before this one keeps by other terms than it tells.
+- A `304` that no longer lets the copy be kept (`private`, `no-store`) ends it: this visitor still gets it
+  (`BYPASS`), the next request goes to the origin.
+- A stream of events (`text/event-stream`) is passed on as it comes and never kept, whatever the rules say.
 
 - `stale-while-revalidate=N` in the origin's `Cache-Control` (N at most a day): for N seconds past
   its freshness an expired copy is answered at once (`fcf-cache-status: UPDATING`) while one
@@ -1434,7 +1497,11 @@ More of the cache:
 - The origin failing (unreachable, a timeout, `500`, `502`, `503`, `504`): a copy expired less than a
   day ago is answered (`STALE`), or less than N seconds ago with `stale-if-error=N` in its
   `Cache-Control`. A copy whose `Cache-Control` has `must-revalidate` or `proxy-revalidate` is never
-  answered stale this way: the visitor gets the origin's error.
+  answered stale this way: the visitor gets the origin's error. A cache rule's `stale_if_error` and
+  `stale_while_revalidate` set both times for what it matches, up to 7 days.
+- A connection lost after the request was sent: `GET`, `HEAD` and `OPTIONS` (whose body, if any, is still at
+  hand) are sent once more; anything else is not sent again, to this address or the next one, or through a fallback tunnel,
+  since the origin may have acted on it (the visitor gets the error).
 - Cache rules decide what is cached (see [Rules](#rules)); their `ignore_query` keeps one copy per path.
 - Cache Deception Armor (zone setting `cache_deception_armor`, `on` by default; `off` caches as before
   and as Cloudflare does by default): an answer cached for its path's file extension alone (no
@@ -1794,7 +1861,8 @@ CRUD   /zones/{id}/redirect_rules         {"expression", "target_url", "status_c
 CRUD   /zones/{id}/transform_rules        {"expression", "rewrite_path", "set_request_headers", "remove_request_headers",
                                            "set_response_headers", "remove_response_headers", "priority"}
 CRUD   /zones/{id}/cache_rules            {"expression", "cache", "edge_ttl", "ignore_query", "cache_key_headers",
-                                           "cache_key_cookies", "priority"}
+                                           "cache_key_cookies", "bypass_by_default", "stale_while_revalidate",
+                                           "stale_if_error", "browser_ttl", "status_code_ttl", "priority"}
 CRUD   /zones/{id}/origin_rules           {"expression", "origin_host", "origin_node", "origin_port", "origin_scheme",
                                            "host_header", "sni", "priority"}
 CRUD   /zones/{id}/snippets               {"name", "expression", "script", "on_error", "priority"}: see [Snippets](#snippets)
@@ -1806,8 +1874,29 @@ CRUD   /zones/{id}/snippets               {"name", "expression", "script", "on_e
 | rate limits | `threshold` (≥ 1) requests per client per `period` (1 to 86400 s); `mitigation_timeout` 0 to 86400 s; `action`: `block` (default), `log`; `characteristics` and `status_codes`: see below |
 | redirect rules | `target_url`: an `http(s)://` URL or a path; `status_code`: 301, 302 (default), 303, 307, 308 |
 | transform rules | at least one action; `rewrite_path` starts with `/` and has no query; `host`, `content-length`, `transfer-encoding`, `connection` and `upgrade` cannot be set or removed. Every matching rule applies. |
-| cache rules | `cache`: `true` caches whatever the file type, `false` never caches; `edge_ttl` 1 to 31536000 s; `ignore_query`: `true` keys the cache on the path alone, one copy whatever the query string (the origin still gets the query of the request that fetches it); `cache_key_headers` / `cache_key_cookies`: one copy per value of these request headers / cookies (see below). The first matching rule wins. |
+| cache rules | `cache`: `true` caches whatever the file type, `false` never caches; `edge_ttl` 1 to 31536000 s; `ignore_query`: `true` keys the cache on the path alone, one copy whatever the query string (the origin still gets the query of the request that fetches it); `cache_key_headers` / `cache_key_cookies`: one copy per value of these request headers / cookies (see below); how long, see "A cache rule's times" below. The first matching rule wins. |
 | origin rules | at least one of the overrides; `origin_scheme`: `http`, `https`; `origin_node`: an edge node to go through (zones of administrators only, as a private `origin_host`, see [Zones of users who are not administrators](#zones-of-users-who-are-not-administrators)) |
+
+A cache rule's times (all optional; they count only with `cache: true`):
+
+- `edge_ttl`: everything it matches is kept that long, whatever the origin says (`private` and `no-store`
+  included; an answer with `Set-Cookie` is never kept). Without it the origin's lifetime counts, and
+  two hours for a `200` that has none; `bypass_by_default: true` (not together with `edge_ttl`) does not
+  keep those that have none.
+- `status_code_ttl` (at most 16): `[{"status_code": 404, "value": 60}, {"status_code_range": {"from": 500, "to":
+  504}, "value": 5}]`, `from` or `to` may be left out. Seconds, before `edge_ttl`; the first entry that covers the
+  status counts; 0 or -1 does not keep it. Server errors are kept 60 seconds at most, and `206`, `304`,
+  `401`, `403`, `407` and `429` never. Statuses it does not name are cached as without it (`200`, `301`, `308`,
+  `404`, `410`).
+- `stale_while_revalidate` (0 to 604800 s): an expired copy goes out for that long while a new one is fetched in
+  the background, in place of the origin's own directive; 0 never. `stale_if_error` (0 to 604800 s): the same
+  while the origin fails, in place of the usual day. The origin's `must-revalidate` stands against both unless
+  the rule has an `edge_ttl`. Both are read when a copy is found, so a change counts for what is kept already.
+- `browser_ttl` (0 to 31536000 s): the `Cache-Control` visitors get (`public, max-age=N`; for 0 `public, max-age=0,
+  must-revalidate`), `Expires` and `Age` taken off; before the zone setting `browser_cache_ttl`. It is for
+  visitors alone: the copies on the nodes keep the origin's lifetime.
+- Set these once every node runs a build that knows them: an earlier node drops a
+  field it does not know when it reads the rule, and caches as without it.
 
 A rate limit's clients:
 
@@ -1824,8 +1913,8 @@ A rate limit's clients:
   A client that one node holds back for 10 seconds or more is held back by the other nodes too, once
   they hear of it with the reports.
 - Through the Rulesets API these are the `characteristics` and `counting_expression` of
-  `http_ratelimit`: see [Rulesets](#rulesets). A cache rule's `ignore_query` is not shown there, and a
-  change of the rule through its phase leaves it as it is.
+  `http_ratelimit`: see [Rulesets](#rulesets). A cache rule's `ignore_query`, `stale_while_revalidate` and
+  `stale_if_error` are not shown there, and a change of the rule through its phase leaves them as they are.
 
 Across the fleet a rate limit is approximate, not exact. With the reports the nodes send each other
 anyway (every 15 to 60 seconds), each node tells the others its hottest counts: the clients whose
@@ -1926,7 +2015,7 @@ whole, and a new `action` starts without the old action's parameters. `position`
 | `http_request_transform` | transform rules (path) | `rewrite`; `action_parameters.uri.path.value` |
 | `http_request_late_transform` | transform rules (request headers) | `rewrite`; `action_parameters.headers.{name}`: `{"operation": "set", "value"}` or `{"operation": "remove"}` |
 | `http_response_headers_transform` | transform rules (response headers) | as above |
-| `http_request_cache_settings` | cache rules | `set_cache_settings`; `action_parameters.cache` (required), `edge_ttl`: `{"mode": "override_origin", "default"}` or `{"mode": "respect_origin"}`, `cache_key.custom_key`: `header.include`, `cookie.include` (`check_presence` only empty) |
+| `http_request_cache_settings` | cache rules | `set_cache_settings`; `action_parameters.cache` (required), `edge_ttl`: `{"mode": "override_origin", "default"}`, `{"mode": "respect_origin"}` or `{"mode": "bypass_by_default"}`, each with an optional `status_code_ttl`; `browser_ttl`: `{"mode": "override_origin", "default"}` or `{"mode": "respect_origin"}`; `cache_key.custom_key`: `header.include`, `cookie.include` (`check_presence` only empty) |
 | `http_request_origin` | origin rules | `route`; `action_parameters`: `host_header`, `origin.host`, `origin.port`, `sni.value` |
 
 - Whatever a rule says that this server cannot do is refused with a 400 that names the field
@@ -2723,7 +2812,7 @@ PUT    /workers/scripts/{name}            the body is the JavaScript source, or 
                                           upload with one module (below); it is syntax-checked
 DELETE /workers/scripts/{name}
 GET    /workers/scripts/{name}/settings   {"vars", "secret_vars", "kv_bindings", "d1_bindings", "hyperdrive_bindings",
-                                          "analytics_engine_bindings", "workflow_bindings", "crons"}
+                                          "analytics_engine_bindings", "workflow_bindings", "crons", "cache_options"}
 PATCH  /workers/scripts/{name}/settings   any of those; bindings map a name in env to a namespace / database id;
                                           "secret_vars" names which vars hold secrets (all of them, each time)
 POST   /workers/scripts/{name}/scheduled  {"cron": "*/5 * * * *"}: run scheduled() now
@@ -2772,6 +2861,29 @@ as it would on `/zones/{id}/workers/routes`; without it the answer is `403` with
 wrangler goes on through the zones' own routes paths.
 
 `crons` are five-field UTC expressions.
+
+**A cache in front of a Worker.** `"cache_options": {"enabled": true}` (off by default) has the edge keep what the
+script's answers mark as public and give it to the next visitors without running the script (`fcf-cache-status:
+HIT`); its logs, counters and Analytics Engine points are not written then.
+
+- Kept: answers to `GET` and `HEAD` whose `Cache-Control` has `public` or `s-maxage` and a lifetime, or that have a
+  `CDN-Cache-Control` or `Cloudflare-CDN-Cache-Control` with one (these count before `Cache-Control`, for the
+  edge alone; the second is not sent to visitors). Never kept: `private`, `no-store`, `no-cache`, `Set-Cookie`, a
+  `Vary` on more than `Accept-Encoding`, answers behind Access or to a request with `Authorization`. An answer
+  that says nothing is not kept, whatever its path or a cache rule says. A cache rule with `cache: false` still
+  keeps the edge from caching, and a rule's `ignore_query`, `cache_key_headers`, `cache_key_cookies`,
+  `stale_while_revalidate` and `stale_if_error` count; its other times and the zone's `browser_cache_ttl` do not:
+  the script says how long, for the edge and for browsers.
+- An answer that depends on who asks (a cookie, the country, a header) must not be marked `public`, or the
+  first visitor's is everybody's.
+- A visitor who asks for part of it (`Range`, `HEAD`, `If-None-Match`) is answered from the whole answer: the script
+  sees a plain `GET` then. Ten visitors at once run it once.
+- A purge by URL, prefix, host, tag (`Cache-Tag`) or of everything takes these copies too. Every change of the
+  code, the vars or the bindings starts afresh, unless `"cross_version_cache": true`.
+- `stale-while-revalidate` (up to 7 days here) answers with the old copy while the script runs in the background;
+  when the script throws, runs over its limits or answers a `5xx`, a copy expired less than a day ago is
+  answered (`STALE`).
+- Switch it on once every node runs a build that knows it: a script saved through an earlier node loses the setting.
 
 **Uploading.** A Worker here is one file: `export default { ... }`, esbuild's closing
 `export { name as default };`, or `addEventListener("fetch", ...)`; there is no module loader, so any other
@@ -4164,7 +4276,7 @@ address. Parameters of `GET …/logs/requests`, all optional; an unknown, empty 
 { "entries": [{ "seq": 41, "time": "2026-01-01T00:00:00.000Z", "ray": "0123456789abcdef", "node": "ams",
     "zone_id": "…", "host": "www.example.com", "method": "GET", "path": "/api/items", "status": 200,
     "cache": "MISS", "bytes": 512, "duration_ms": 12, "client_ip": "192.0.2.10", "country": "NL",
-    "asn": 64496, "user_agent": "curl/8.5.0", "protocol": "HTTP/2", "action": "" }],
+    "asn": 64496, "user_agent": "curl/8.5.0", "protocol": "HTTP/2", "action": "", "cache_reason": null }],
   "cursor": 41, "gap": false, "node": "ams" }
 ```
 
@@ -4178,6 +4290,8 @@ address. Parameters of `GET …/logs/requests`, all optional; an unknown, empty 
   `block`, `challenge` or `rate_limit` when the security rules stopped the request. `origin_via` is `direct` when
   the answer came from the origin's address, `tunnel` or `tunnel_fallback` when it came through a
   [tunnel](#tunnels), `null` otherwise (from the cache, through another node of the fleet, or an error).
+- `cache_reason` says why the cache did not keep or give the answer, `null` when it did or had no part in it; the
+  codes are listed under [Cache](#cache). Visitors are not told.
 - With `fleet=1` (or `node`) the answering node reads its own log and asks every other enabled node
   for its page at once (`GET /replication/reqlog`, see "Between nodes"), at each node's address under
   the panel's name, giving each 5 seconds; the pages are merged by time, oldest first. Nothing is
@@ -4900,7 +5014,8 @@ that visitors send are removed. See "Between nodes" for the relays of nodes not 
 
 Some things a node keeps for itself and tells no other node: the DNS queries it counted, what its
 own health checks say of the origins, its leaked password table, its Analytics Engine points, the
-mail that went through it, what it was started with, and its request log. None of it is synced:
+mail that went through it, what it was started with, its request log and what follows from it (the
+cache analysis). None of it is synced:
 keeping every node's copy of it on every node would cost traffic all day for pages somebody opens
 now and then. The routes that show them answer with the answering node's own unless asked for
 more:
@@ -4911,7 +5026,7 @@ more:
   fleet's token (an accelerate node: the credential of its name; it answers such a request itself
   though the panel's name is not on its allowlist, and though it was started without that name:
   the request carries the fleet's seal and comes from a node's address). A node has 5 seconds to answer
-  (a query of Analytics Engine: 10), and its answer may weigh 256 KiB (the rows of a query:
+  (a query of Analytics Engine: 10; a prefetch, which goes the same way: about half a minute), and its answer may weigh 256 KiB (the rows of a query:
   1 MiB; a page of the request log: 4 MiB); more is not read.
 - `nodes` names every node asked: `{"name", "ok": true}` or `{"name", "ok": false, "error"}` with
   `timeout`, `unreachable`, `refused`, `old_build` (a build without this), `mismatch` (another
@@ -4945,12 +5060,13 @@ POST   /replication/sync                  changes pushed by a peer
 GET    /replication/reqlog                ?zone=&since=&limit=&status=&host=&path=&ip=: this node's own page of a
                                            zone's request log (the fleet token, or on an accelerate node its own
                                            credential)
-GET    /replication/view                  ?kind=dns_analytics|origin_health|leaked_passwords|analytics_engine|mail|launch
-                                           (&zone= for the first two, &limit=&domain= for mail): what this node alone
+GET    /replication/view                  ?kind=dns_analytics|origin_health|cache_analysis|leaked_passwords|analytics_engine|mail|launch
+                                           (&zone= for the first three, &limit=&domain= for mail): what this node alone
                                            holds of it, {"node", "kind", "view"} (the fleet token, or on an accelerate
                                            node its own credential); POST with ?kind=analytics_engine_sql and the SQL
                                            as the body: its own points, or {"error", "status"} as the view (the fleet
-                                           token). See "Views gathered on read"
+                                           token); POST with ?kind=cache_prefetch&zone= and {"files", "purges"}: the node
+                                           fetches the URLs into its cache (either credential). See "Views gathered on read"
 POST   /replication/mail                  ?from=&to=...: a message (the body) for a sending node to send out, answered
                                            {"node", "sent", "permanent", "message"} (the fleet token; 409 when this node
                                            is not a sending node or will not take it; see "Sending nodes")

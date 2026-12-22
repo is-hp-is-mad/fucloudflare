@@ -336,6 +336,8 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .merge(analytics_engine_routes())
         .merge(vuln_patch_routes())
         .route("/zones/{zone_id}/origins/health", get(origin_health))
+        .route("/zones/{zone_id}/cache/analysis", get(cache_analysis))
+        .route("/zones/{zone_id}/cache/prefetch", post(cache_prefetch))
         .route("/zones/{zone_id}/dns_analytics", get(dns_analytics))
         .route("/zones/{zone_id}/page_shield", get(get_page_shield).patch(patch_page_shield).put(patch_page_shield))
         .route("/zones/{zone_id}/page_shield/scripts", get(list_page_shield_scripts))
@@ -871,7 +873,9 @@ fn accelerate_may(method: &axum::http::Method, path: &str) -> bool {
         }
         // its Workers' KV and D1 writes, sent on to their primaries
         // (crate::sync::storage; the handler keeps it to those)
-        Method::POST => path == "/replication/sync" || path == "/replication/storage" || path == "/nodes",
+        // and URLs to fetch into its own cache (`/replication/view`, kind cache_prefetch:
+        // the handler takes that one alone, from its own name)
+        Method::POST => path == "/replication/sync" || path == "/replication/storage" || path == "/replication/view" || path == "/nodes",
         Method::PATCH => one_segment("/nodes/"),
         _ => false,
     }
@@ -4002,6 +4006,106 @@ async fn purge_cache(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -
     purge(&st, &zone_id, body(&bytes)?).await
 }
 
+/// `GET /zones/{id}/cache/analysis`: what the cache did for the zone's latest
+/// requests, out of the request log of this node (`fleet=1`: of every node,
+/// asked now; `node=NAME`: of that one), and why it did no more.
+async fn cache_analysis(State(st): St, Path(zone_id): Path<String>, Query(mut q): Params) -> ApiResult {
+    st.store.get_zone(&zone_id)?;
+    let (fleet, only) = (crate::fleetview::wants_fleet(&mut q).map_err(bad)?, crate::fleetview::wants_node(&mut q));
+    if !fleet && only.is_none() {
+        let mine = crate::edge::cacheanalysis::view(&st.edge.reqlog, &zone_id);
+        let mut v = crate::edge::cacheanalysis::merge(std::iter::once(&mine));
+        v["node"] = json!(st.node());
+        return ok(v);
+    }
+    let views = fleet_views(&st, crate::fleetview::Kind::CacheAnalysis, &[("zone".into(), zone_id)], None, only.as_deref()).await?;
+    let mut v = crate::edge::cacheanalysis::merge(views.iter().filter_map(|(_, view)| view.as_ref().ok()));
+    v["node"] = json!(st.node());
+    v["nodes"] = crate::fleetview::nodes(&views, &st.node());
+    v["fleet"] = json!(true);
+    ok(v)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrefetchBody {
+    files: Vec<String>,
+    /// Only these nodes; left out, every node that serves the zone.
+    #[serde(default)]
+    nodes: Vec<String>,
+}
+
+/// What a node is sent of it (crate::fleetview::Kind::CachePrefetch).
+#[derive(Deserialize, serde::Serialize)]
+struct PrefetchHere {
+    files: Vec<String>,
+    /// The zone's purges of the last minutes: the node waits until it has them.
+    #[serde(default)]
+    purges: Vec<String>,
+}
+
+/// `POST /zones/{id}/cache/prefetch`: every node that serves the zone fetches
+/// the URLs into its cache now (crate::edge::prefetch); the answer says of
+/// each URL what came of it on each node.
+async fn cache_prefetch(State(st): St, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let zone = st.store.get_zone(&zone_id)?;
+    let b: PrefetchBody = body(&bytes)?;
+    let mut files: Vec<String> = Vec::new();
+    for url in b.files.iter().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+        if !files.contains(&url) {
+            files.push(url);
+        }
+    }
+    crate::edge::prefetch::check(&st.store.snapshot(), &zone_id, &files).map_err(bad)?;
+    let me = st.node().to_ascii_lowercase();
+    let mut others = fleet_others(&st, &me, None)?;
+    let serving = &zone.settings.edge_nodes;
+    let named = |list: &[String], name: &str| list.iter().any(|n| n.trim().eq_ignore_ascii_case(name));
+    let known = |name: &str| name == me || others.reached.iter().any(|n| n.name == name) || others.missing.iter().any(|(n, _)| n == name);
+    if let Some(stranger) = b.nodes.iter().find(|n| !known(&n.trim().to_ascii_lowercase())) {
+        return Err(bad(format!("no node named '{}' serves requests", stranger.trim())));
+    }
+    let wanted = |name: &str| if b.nodes.is_empty() { serving.is_empty() || named(serving, name) } else { named(&b.nodes, name) };
+    others.reached.retain(|n| wanted(&n.name));
+    others.missing.retain(|(n, _)| wanted(n));
+    // (a node remembers its latest purges only: the newest few are enough, they come in order)
+    let since = crate::sync::clock::unix_ms().saturating_sub(crate::edge::prefetch::PURGE_NEWS.as_millis() as u64);
+    let purges = st.store.snapshot().purges.iter().rev().filter(|p| p.zone_id == zone_id && p.sync.updated_ms >= since).take(5).map(|p| p.id.clone()).collect();
+    if !others.reached.is_empty() && !st.views.admit() {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, 1000, "the nodes were asked too often just now: try again in a moment".into()));
+    }
+    let ask = serde_json::to_vec(&PrefetchHere { files: files.clone(), purges }).map_err(|e| bad(e.to_string()))?;
+    let own = wanted(&me).then_some(me.as_str());
+    let views = gather_views(&st, crate::fleetview::Kind::CachePrefetch, &[("zone".into(), zone_id)], Some(ask.into()), others, own).await;
+    let files: Vec<Value> = files
+        .iter()
+        .map(|url| {
+            let mut nodes: Vec<Value> = views
+                .iter()
+                .filter_map(|(name, view)| {
+                    let mut one = view.as_ref().ok()?["files"].as_array()?.iter().find(|f| f["url"] == url.as_str())?.clone();
+                    one.as_object_mut()?.remove("url");
+                    one["node"] = json!(name);
+                    Some(one)
+                })
+                .collect();
+            nodes.sort_by(|a, b| a["node"].as_str().cmp(&b["node"].as_str()));
+            json!({ "url": url, "nodes": nodes })
+        })
+        .collect();
+    let mut nodes = crate::fleetview::nodes(&views, &me);
+    for n in nodes.as_array_mut().into_iter().flatten() {
+        // a node that answered, but did not fetch
+        let said = views.iter().find(|(name, _)| n["name"] == name.as_str()).and_then(|(_, v)| v.as_ref().ok()?["error"].as_str().map(String::from));
+        if let Some(why) = said {
+            n["ok"] = json!(false);
+            n["error"] = json!("busy");
+            n["message"] = json!(why);
+        }
+    }
+    ok(json!({ "files": files, "nodes": nodes }))
+}
+
 /// Purge what the reserved `/cdn-cgi/fucf-warp` endpoint keeps in the edge
 /// cache; `files` and `prefixes` name its objects by their keys.
 async fn purge_warp_cache(State(st): St, bytes: Bytes) -> ApiResult {
@@ -4333,6 +4437,7 @@ async fn get_worker_settings(State(st): St, Extension(who): Extension<Principal>
         "send_email_bindings": w.send_email_bindings,
         "crons": w.crons,
         "workflow_bindings": w.workflow_bindings,
+        "cache_options": w.cache_options.unwrap_or_default(),
     }))
 }
 
@@ -4357,6 +4462,8 @@ struct WorkerSettings {
     crons: Option<Vec<String>>,
     #[serde(default)]
     workflow_bindings: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    cache_options: Option<crate::items::WorkerCache>,
 }
 
 /// Code bound to a Hyperdrive config runs SQL as that config's database
@@ -4434,6 +4541,7 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
         analytics_engine_bindings: b.analytics_engine_bindings,
         send_email_bindings,
         crons: b.crons,
+        cache_options: b.cache_options,
     };
     let mut w = st.store.change_worker_async(actor(&who)?, &name, change).await?;
     if let Some(bindings) = b.workflow_bindings {
@@ -4450,6 +4558,7 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
         "send_email_bindings": w.send_email_bindings,
         "crons": w.crons,
         "workflow_bindings": w.workflow_bindings,
+        "cache_options": w.cache_options.unwrap_or_default(),
     }))
 }
 
@@ -5550,11 +5659,14 @@ async fn gather_views(
 ) -> crate::fleetview::Views {
     let asked: HashMap<String, String> = params.iter().cloned().collect();
     let mut views: crate::fleetview::Views = Vec::new();
-    if let Some(me) = own {
-        // this node's own, as the others give theirs: what it cannot give is said like theirs
-        let own = local_view(st, kind, &asked, sql.as_deref()).await;
-        views.push((me.to_string(), own.map_err(|_| crate::fleetview::NodeMiss::Refused)));
-    }
+    let body = sql.clone();
+    // this node's own, as the others give theirs: what it cannot give is said like theirs
+    let mine = async {
+        match own {
+            Some(me) => Some((me.to_string(), local_view(st, kind, &asked, body.as_deref()).await.map_err(|_| crate::fleetview::NodeMiss::Refused))),
+            None => None,
+        }
+    };
     views.extend(others.missing.into_iter().map(|(name, miss)| (name, Err(miss))));
     let mut query: Vec<(String, String)> = params.to_vec();
     query.push(("kind".into(), kind.as_str().to_string()));
@@ -5572,7 +5684,10 @@ async fn gather_views(
             }
         })
         .collect();
-    views.extend(crate::sync::futures_join_all(asks).await);
+    let (mine, theirs) = tokio::join!(mine, crate::sync::futures_join_all(asks));
+    // (first, as before the others)
+    views.splice(0..0, mine);
+    views.extend(theirs);
     views
 }
 
@@ -5616,6 +5731,18 @@ async fn local_view(st: &Arc<ApiState>, kind: crate::fleetview::Kind, q: &HashMa
             v
         }
         Kind::Launch => launch_view(st),
+        Kind::CacheAnalysis => crate::edge::cacheanalysis::view(&st.edge.reqlog, &zone()?),
+        Kind::CachePrefetch => {
+            let b: PrefetchHere = serde_json::from_slice(sql.unwrap_or_default()).map_err(|_| bad("the URLs are the body"))?;
+            let zone = zone()?;
+            if b.files.len() > crate::edge::prefetch::MAX_URLS || b.purges.len() > 64 {
+                return Err(bad("too many URLs at once"));
+            }
+            match st.edge.clone().prefetch(zone, b.files, b.purges).await {
+                Ok(files) => json!({ "files": files }),
+                Err(why) => json!({ "error": why }),
+            }
+        }
     })
 }
 
@@ -5649,7 +5776,7 @@ fn launch_view(st: &ApiState) -> Value {
 /// that gathers the fleet's ([`fleet_views`]). Only for the fleet: its
 /// token, or (on an accelerate node started with the token) the accelerate
 /// credential of this very node. The answer names the node and the kind.
-async fn replication_view(State(st): St, axum::Extension(who): Who, Query(mut q): Params, bytes: Bytes) -> ApiResult {
+async fn replication_view(State(st): St, axum::Extension(who): Who, method: axum::http::Method, Query(mut q): Params, bytes: Bytes) -> ApiResult {
     let me = st.node();
     let fleet = who.via == Via::System || who.accelerate_node().is_some_and(|n| n.eq_ignore_ascii_case(&me));
     if !fleet {
@@ -5657,7 +5784,15 @@ async fn replication_view(State(st): St, axum::Extension(who): Who, Query(mut q)
     }
     let kind = q.remove("kind").unwrap_or_default();
     let kind = crate::fleetview::Kind::parse(kind.trim()).ok_or_else(|| bad("'kind' must be a view a node keeps for itself"))?;
-    let sql = (kind == crate::fleetview::Kind::AnalyticsEngineSql).then_some(&bytes[..]);
+    // (what changes the cache is asked for with a POST, never by looking)
+    if kind == crate::fleetview::Kind::CachePrefetch && method != axum::http::Method::POST {
+        return Err(bad("a prefetch is a POST with the URLs as its body"));
+    }
+    // an accelerate credential opens looks, and filling its node's own cache; no query
+    if who.via == Via::Accelerate && method == axum::http::Method::POST && kind != crate::fleetview::Kind::CachePrefetch {
+        return Err(ApiError(StatusCode::FORBIDDEN, 9109, "an accelerate node's credential asks no query".into()));
+    }
+    let sql = kind.with_body().then_some(&bytes[..]);
     let view = local_view(&st, kind, &q, sql).await?;
     let answer = ok(json!({ "node": me, "kind": kind.as_str(), "view": view }))?;
     // counted as it leaves, about as large as it is on the way
@@ -10305,10 +10440,12 @@ pub(crate) mod tests {
         let r = json_of(&b);
         assert_eq!((sc, r["node"].clone(), r["kind"].clone(), r["view"]["total"].clone()), (StatusCode::OK, json!("au"), json!("dns_analytics"), json!(4)), "{r}");
         assert!(st.limits.usage().fleet_view_bytes > 0, "counted as what somebody looked at");
-        for kind in crate::fleetview::Kind::ALL.into_iter().filter(|k| *k != crate::fleetview::Kind::AnalyticsEngineSql) {
+        for kind in crate::fleetview::Kind::ALL.into_iter().filter(|k| !k.with_body()) {
             let (sc, b) = call(&mut app, "GET", &format!("/client/v4/replication/view?kind={}&zone={z}", kind.as_str()), vec![]).await;
             assert_eq!((sc, json_of(&b)["kind"].clone()), (StatusCode::OK, json!(kind.as_str())), "{}", String::from_utf8_lossy(&b));
         }
+        let (sc, _) = call(&mut app, "GET", &format!("/client/v4/replication/view?kind=cache_prefetch&zone={z}"), br#"{"files":[]}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "looking fetches nothing");
         // a query nobody can answer here says so in the node's own words (the engine is off)
         let (sc, b) = call(&mut app, "POST", "/client/v4/replication/view?kind=analytics_engine_sql", b"SELECT 1".to_vec()).await;
         let r = json_of(&b);
@@ -10324,6 +10461,9 @@ pub(crate) mod tests {
             assert_eq!(sc, want, "{name}");
             let (sc, _, _) = call_raw(&mut app, "POST", "/client/v4/replication/view?kind=analytics_engine_sql", vec![("authorization", bearer.as_str())], b"SELECT 1".to_vec()).await;
             assert_eq!(sc, StatusCode::FORBIDDEN, "{name}");
+            // its own cache it may be told to fill, and no other node's
+            let (sc, _, _) = call_raw(&mut app, "POST", &format!("/client/v4/replication/view?kind=cache_prefetch&zone={z}"), vec![("authorization", bearer.as_str())], br#"{"files":[]}"#.to_vec()).await;
+            assert_eq!(sc, want, "{name}");
         }
         st.accounts.create_user("admin@example.com", Role::Admin, Some("strong-pass-123"), "admin@example.com", &Client::default()).unwrap();
         let Login::Session(token, _) = st.accounts.login("admin@example.com", "strong-pass-123", &Client::default()).unwrap() else { panic!("signed in") };
@@ -10406,6 +10546,15 @@ pub(crate) mod tests {
         assert_eq!((answers.len(), answers[0]["status"].clone()), (1, json!(400)), "{answers:?}");
         assert!(answers[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
 
+        // URLs to fetch into sgp's cache, asked with the fleet's token and with an accelerate node's own credential;
+        // sgp has no such zone, and says so of each
+        let body = Bytes::from_static(br#"{"files":["https://www.example.com/a.css"],"purges":[]}"#);
+        for accelerate in [false, true] {
+            let ask = Others { reached: vec![reached("sgp", accelerate)], missing: Vec::new() };
+            let views = gather_views(&au, Kind::CachePrefetch, &zone, Some(body.clone()), ask, None).await;
+            assert_eq!(views[0].1.as_ref().unwrap()["files"], json!([{ "url": "https://www.example.com/a.css", "result": "failed", "reason": "not_this_zone" }]), "{views:?}");
+        }
+
         // what crossed is counted on both sides, as its own kind
         assert!(au.edge.limits.usage().fleet_view_bytes > 0 && sgp.limits.usage().fleet_view_bytes > 0);
 
@@ -10419,6 +10568,70 @@ pub(crate) mod tests {
         let closed = Others { reached: vec![Reached { template: crate::edge::upstream::Target::from_url("http://127.0.0.1:9").unwrap(), ..reached("sgp", false) }], missing: Vec::new() };
         let views = gather_views(&au, Kind::Launch, &[], None, closed, Some("au")).await;
         assert!(views[0].1.is_ok() && matches!(views[1].1, Err(NodeMiss::Unreachable | NodeMiss::Timeout)), "{views:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn urls_are_fetched_into_the_cache_and_the_cache_explained_through_the_api() {
+        async fn ask(app: &mut Router, method: &str, path: &str, body: Vec<u8>) -> (StatusCode, Value) {
+            let (sc, bytes) = call(app, method, path, body).await;
+            (sc, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+        let dir = std::env::temp_dir().join(format!("fucf-api-prefetch-{}", uuid::Uuid::new_v4().simple()));
+        let st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = Router::new().fallback(|| async { ([("cache-control", "public, max-age=60")], "body") });
+        tokio::spawn(async move { axum::serve(listener, origin).await.unwrap() });
+        let mut app = router(st.clone());
+        let (_, z) = ask(&mut app, "POST", "/client/v4/zones", br#"{"name":"shop.test"}"#.to_vec()).await;
+        let z = z["result"]["id"].as_str().unwrap().to_string();
+        let (sc, r) = ask(&mut app, "POST", &format!("/client/v4/zones/{z}/dns_records"), br#"{"type":"A","name":"www","content":"127.0.0.1","proxied":true}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{r}");
+        let (sc, r) = ask(&mut app, "POST", &format!("/client/v4/zones/{z}/origin_rules"), format!(r#"{{"expression":"","origin_port":{port}}}"#).into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{r}");
+        let path = format!("/client/v4/zones/{z}/cache/prefetch");
+        for result in ["stored", "fresh"] {
+            let (sc, r) = ask(&mut app, "POST", &path, br#"{"files":["http://www.shop.test/a.css"," http://www.shop.test/a.css "]}"#.to_vec()).await;
+            assert_eq!(sc, StatusCode::OK, "{r}");
+            let files = r["result"]["files"].as_array().unwrap();
+            assert_eq!((files.len(), files[0]["nodes"][0]["result"].clone()), (1, json!(result)), "{r}");
+        }
+        for (bad, says) in [
+            (r#"{"files":[]}"#, "1 to 30"),
+            (r#"{"files":["http://other.test/a.css"]}"#, "not a proxied name"),
+            (r#"{"files":["http://www.shop.test/a.css"],"nodes":["nowhere"]}"#, "nowhere"),
+            (r#"{"files":["http://www.shop.test/a.css"],"force":true}"#, "force"),
+        ] {
+            let (sc, r) = ask(&mut app, "POST", &path, bad.as_bytes().to_vec()).await;
+            assert!(sc == StatusCode::BAD_REQUEST && r["errors"][0]["message"].as_str().unwrap().contains(says), "{bad}: {r}");
+        }
+
+        // what the log says of the cache; a prefetch is not in it
+        for (path, cache, why) in [("/a.css", "HIT", ""), ("/", "DYNAMIC", "not_static"), ("/", "DYNAMIC", "not_static")] {
+            st.edge.reqlog.push(crate::edge::reqlog::Entry { cache: cache.into(), cache_reason: why, ..crate::edge::reqlog::sample(&z, 200, path) });
+        }
+        let (_, r) = ask(&mut app, "GET", &format!("/client/v4/zones/{z}/cache/analysis"), vec![]).await;
+        let r = &r["result"];
+        assert_eq!((r["requests"].clone(), r["hits"].clone(), r["by_reason"].clone(), r["paths"][0]["count"].clone()), (json!(3), json!(1), json!({ "not_static": 2 }), json!(2)), "{r}");
+        let (_, log) = ask(&mut app, "GET", &format!("/client/v4/zones/{z}/logs/requests"), vec![]).await;
+        let reasons: Vec<Value> = log["result"]["entries"].as_array().unwrap().iter().map(|e| e["cache_reason"].clone()).collect();
+        assert_eq!(reasons, vec![Value::Null, json!("not_static"), json!("not_static")]);
+        let (sc, _) = ask(&mut app, "GET", "/client/v4/zones/nope/cache/analysis", vec![]).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+
+        // a Worker's cache: off until it is switched on, and an upload leaves it
+        let script = b"export default { fetch() { return new Response('x') } }".to_vec();
+        ask(&mut app, "PUT", "/client/v4/workers/scripts/w", script.clone()).await;
+        let settings = "/client/v4/workers/scripts/w/settings";
+        let (_, r) = ask(&mut app, "GET", settings, vec![]).await;
+        assert_eq!(r["result"]["cache_options"], json!({ "enabled": false, "cross_version_cache": false }));
+        let (sc, r) = ask(&mut app, "PATCH", settings, br#"{"cache_options":{"enabled":true}}"#.to_vec()).await;
+        assert_eq!((sc, r["result"]["cache_options"].clone()), (StatusCode::OK, json!({ "enabled": true, "cross_version_cache": false })));
+        ask(&mut app, "PUT", "/client/v4/workers/scripts/w", script).await;
+        ask(&mut app, "PATCH", settings, br#"{"vars":{"A":"1"}}"#.to_vec()).await;
+        let (_, r) = ask(&mut app, "GET", settings, vec![]).await;
+        assert_eq!(r["result"]["cache_options"]["enabled"], true);
         let _ = std::fs::remove_dir_all(dir);
     }
 

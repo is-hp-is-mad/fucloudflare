@@ -248,6 +248,17 @@ async fn a_websocket_goes_through_the_tunnel() {
     }
     // (its origin has nothing listening: the echo came through the tunnel)
     assert!(env.edge.tunnels.tripped(&format!("{}|wsfb.example.com", env.zone)));
+    // and one whose origin takes the handshake and hangs up
+    let quits = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let quits_port = quits.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = quits.accept().await {
+            let _ = s.read(&mut [0u8; 4096]).await;
+        }
+    });
+    route(&env, "wsquit", &id, "fallback", vec![]);
+    env.store.save_item::<OriginRule>(&env.zone, None, json!({ "expression": "http.host eq \"wsquit.example.com\"", "origin_port": quits_port, "priority": 1 }), true).unwrap();
+    echoes(env.port, "wsquit.example.com").await;
 }
 
 /// Open a WebSocket to `host` at the edge's `port` and see it echo.
@@ -319,6 +330,24 @@ async fn without_a_connection_the_visitor_is_told_the_tunnel_is_offline() {
     assert!(!r.body.contains(&id), "the tunnel's id is for the log only");
     let zh = send(&env, "GET", "only.example.com", "/", "Accept: text/html\r\nAccept-Language: zh-CN\r\n", "").await;
     assert!(zh.body.contains("隧道当前没有在线的连接"), "{}", zh.body);
+}
+
+#[tokio::test]
+async fn a_visitor_who_gives_up_an_upload_does_not_send_the_site_through_its_tunnel() {
+    let env = setup().await;
+    env.edge.use_fleet_token(FLEET_TOKEN);
+    let (id, _) = tunnel(&env, closed_port().await).await;
+    route(&env, "fine", &id, "fallback", vec![]);
+    for (length, sent) in [(4_000_000, 3_000_000), (4_000_000, 1_500_000), (500, 100)] {
+        let mut s = TcpStream::connect(("127.0.0.1", env.port)).await.unwrap();
+        s.write_all(format!("POST /up HTTP/1.1\r\nHost: fine.example.com\r\nContent-Length: {length}\r\n\r\n").as_bytes()).await.unwrap();
+        // (the edge may stop reading when it gives the request up)
+        let _ = tokio::time::timeout(Duration::from_secs(2), s.write_all(&vec![b'x'; sent])).await;
+        drop(s);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!env.edge.tunnels.tripped(&format!("{}|fine.example.com", env.zone)), "{length} {sent}");
+        assert_eq!(get(&env, "fine.example.com", "/x").await.status, 200);
+    }
 }
 
 #[tokio::test]

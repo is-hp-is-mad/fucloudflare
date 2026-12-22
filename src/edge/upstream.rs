@@ -144,8 +144,12 @@ pub const POOL_IDLE: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub enum UpstreamError {
-    /// Nothing is listening (Cloudflare 521).
+    /// Nothing is listening (Cloudflare 521): the request was not sent.
     Down(String),
+    /// The connection went away before an answer came: the request may have
+    /// been carried out all the same, so only one that changes nothing is
+    /// sent again.
+    Lost(String),
     /// Connect or response timed out (522 / 524).
     Timeout,
     /// TLS handshake or certificate failure (525 / 526).
@@ -453,6 +457,33 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> UpstreamError {
     UpstreamError::Other(e.to_string())
 }
 
+/// [`classify`] for a request handed to a client: what went wrong once the
+/// connection stood is no word on whether anybody is listening.
+fn failed(e: &hyper_util::client::legacy::Error) -> UpstreamError {
+    if e.is_connect() {
+        return classify(e);
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        // the visitor's own body broke off: nothing the origin did
+        if err.downcast_ref::<hyper::Error>().is_some_and(hyper::Error::is_user) {
+            return UpstreamError::Other(e.to_string());
+        }
+        let cut = err.downcast_ref::<hyper::Error>().is_some_and(|h| h.is_incomplete_message() || h.is_closed());
+        let reset = err.downcast_ref::<io::Error>().is_some_and(|io| {
+            matches!(io.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof)
+        });
+        if cut || reset {
+            return UpstreamError::Lost(format!("the connection was lost before an answer came: {err}"));
+        }
+        cur = err.source();
+    }
+    match classify(e) {
+        UpstreamError::Down(m) => UpstreamError::Lost(m),
+        other => other,
+    }
+}
+
 impl Upstream {
     pub fn new() -> anyhow::Result<Self> {
         let (verify, no_verify) = (super::tls::client_config(true)?, super::tls::client_config(false)?);
@@ -589,7 +620,7 @@ impl Upstream {
                 .map_err(|e| UpstreamError::Other(format!("bad origin name: {e}")))?;
             *req.version_mut() = hyper::Version::HTTP_11;
             req.headers_mut().remove(hyper::header::HOST);
-            return client.request(req).await.map_err(|e| classify(&e));
+            return client.request(req).await.map_err(|e| failed(&e));
         }
         if target.h2 {
             let scheme = if target.tls == Tls::Off { "http" } else { "https" };
@@ -600,7 +631,7 @@ impl Upstream {
             req.headers_mut().remove(hyper::header::HOST);
             // No limit on the wait for the answer: a stream may be silent for
             // as long as both ends like (the pings watch over the connection).
-            return client.request(req).await.map_err(|e| classify(&e));
+            return client.request(req).await.map_err(|e| failed(&e));
         }
         let host = if target.host.contains(':') { format!("[{}]", target.host) } else { target.host.clone() };
         *req.uri_mut() = format!("http://{host}:{}{path}", target.port)
@@ -621,7 +652,7 @@ impl Upstream {
         if hyper::body::Body::is_end_stream(req.body()) {
             return match tokio::time::timeout(wait, client.request(req)).await {
                 Err(_) => Err(UpstreamError::Timeout),
-                Ok(Err(e)) => Err(classify(&e)),
+                Ok(Err(e)) => Err(failed(&e)),
                 Ok(Ok(resp)) => Ok(resp),
             };
         }
@@ -632,7 +663,7 @@ impl Upstream {
         let mut deadline = clock.start + wait;
         loop {
             match tokio::time::timeout_at(deadline, &mut answer).await {
-                Ok(Err(e)) => return Err(classify(&e)),
+                Ok(Err(e)) => return Err(failed(&e)),
                 Ok(Ok(resp)) => return Ok(resp),
                 Err(_) => {
                     let next = clock.start + Duration::from_millis(clock.last_ms.load(Ordering::Relaxed)) + wait;

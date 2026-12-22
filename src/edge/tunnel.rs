@@ -599,17 +599,16 @@ pub struct Route {
 }
 
 /// An origin failure that makes a fallback record try the tunnel: nothing
-/// was answered (DNS, refused, connect or TLS timeout, TLS, reset before
-/// the head), see `Edge::fetch`.
-pub fn falls_back(e: &super::upstream::UpstreamError, connecting: bool) -> bool {
+/// was answered (DNS, refused, connect or TLS timeout, TLS; and for a request
+/// that may be `repeat`ed, a connection lost before the head: another one may
+/// have been carried out already), see `Edge::fetch`.
+pub fn falls_back(e: &super::upstream::UpstreamError, connecting: bool, repeat: bool) -> bool {
     use super::upstream::UpstreamError as U;
     match e {
         U::Down(_) | U::Tls(_) => true,
         U::Timeout => connecting,
-        U::Other(m) => {
-            let m = m.to_ascii_lowercase();
-            m.contains("connection closed before message completed") || m.contains("reset") || m.contains("incomplete") || m.contains("failed to lookup address")
-        }
+        U::Lost(_) => repeat,
+        U::Other(m) => m.to_ascii_lowercase().contains("failed to lookup address"),
     }
 }
 
@@ -1977,12 +1976,13 @@ mod tests {
     #[test]
     fn fallback_takes_failures_to_connect_not_answers() {
         use crate::edge::upstream::UpstreamError as U;
-        assert!(falls_back(&U::Down("connection refused".into()), true));
-        assert!(falls_back(&U::Tls("bad certificate".into()), true));
-        assert!(falls_back(&U::Timeout, true));
-        assert!(!falls_back(&U::Timeout, false), "the answer was slow: the request may have been processed");
-        assert!(falls_back(&U::Other("client error (SendRequest): connection closed before message completed".into()), true));
-        assert!(!falls_back(&U::Other("invalid header".into()), true));
+        assert!(falls_back(&U::Down("connection refused".into()), true, false));
+        assert!(falls_back(&U::Tls("bad certificate".into()), true, false));
+        assert!(falls_back(&U::Timeout, true, false));
+        assert!(!falls_back(&U::Timeout, false, true), "the answer was slow: the request may have been processed");
+        assert!(falls_back(&U::Lost("connection closed before message completed".into()), true, true));
+        assert!(!falls_back(&U::Lost("connection reset by peer".into()), true, false), "a POST may have been carried out");
+        assert!(!falls_back(&U::Other("invalid header".into()), true, true));
         assert_eq!(websocket_accept(b"dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455's example");
         let mut h = HeaderMap::new();
         h.insert("fucf-tunnel-relay", HeaderValue::from_static("x"));

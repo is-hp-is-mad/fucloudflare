@@ -742,11 +742,24 @@ impl Mapped for CacheRule {
     }
     fn actions(&self, _: Kind) -> Map<String, Value> {
         let mut params = map(json!({ "cache": self.cache }));
-        if let Some(ttl) = self.edge_ttl {
-            params.insert("edge_ttl".into(), json!({ "mode": "override_origin", "default": ttl }));
+        let mut edge_ttl = match self.edge_ttl {
+            Some(ttl) => map(json!({ "mode": "override_origin", "default": ttl })),
+            None if self.bypass_by_default => map(json!({ "mode": "bypass_by_default" })),
+            None if !self.status_code_ttl.is_empty() => map(json!({ "mode": "respect_origin" })),
+            None => Map::new(),
+        };
+        if !self.status_code_ttl.is_empty() {
+            edge_ttl.insert("status_code_ttl".into(), json!(self.status_code_ttl));
         }
-        // `ignore_query` has no words here yet: it is not shown, and a change
-        // through this API leaves it as it is
+        if !edge_ttl.is_empty() {
+            params.insert("edge_ttl".into(), Value::Object(edge_ttl));
+        }
+        if let Some(ttl) = self.browser_ttl {
+            params.insert("browser_ttl".into(), json!({ "mode": "override_origin", "default": ttl }));
+        }
+        // `ignore_query`, `stale_while_revalidate` and `stale_if_error` have no
+        // words here: they are not shown, and a change through this API leaves
+        // them as they are
         let mut custom = Map::new();
         if !self.cache_key_headers.is_empty() {
             custom.insert("header".into(), json!({ "include": self.cache_key_headers }));
@@ -762,30 +775,65 @@ impl Mapped for CacheRule {
     fn parse(kind: Kind, c: &Common, base: &str) -> Result<Map<String, Value>, StoreError> {
         action_in(c, &["set_cache_settings"], kind, base)?;
         let params = at(base, "action_parameters");
-        only(&c.params, &["cache", "edge_ttl", "cache_key"], &params)?;
+        only(&c.params, &["cache", "edge_ttl", "browser_ttl", "cache_key"], &params)?;
         let (cache_key_headers, cache_key_cookies) = custom_key(&c.params, &params)?;
         let cache = required(flag(&c.params, "cache", &params)?, &params, "cache")?;
-        let edge_ttl = match maybe(&c.params, "edge_ttl", &params)? {
+        let (mut edge_ttl, mut by_default, mut status_code_ttl) = (None, false, json!([]));
+        if let Some(ttl) = maybe(&c.params, "edge_ttl", &params)? {
+            let path = at(&params, "edge_ttl");
+            only(ttl, &["mode", "default", "status_code_ttl"], &path)?;
+            let mode = required(text(ttl, "mode", &path)?, &path, "mode")?;
+            let default = ttl.get("default").is_some_and(|v| !v.is_null());
+            match mode.as_str() {
+                "override_origin" => edge_ttl = Some(required(number(ttl, "default", &path, u64::from(u32::MAX))?, &path, "default")?),
+                "respect_origin" | "bypass_by_default" if default => return invalid(format!("{}: a default goes with mode override_origin", at(&path, "default"))),
+                "respect_origin" => {}
+                "bypass_by_default" => by_default = true,
+                other => {
+                    return invalid(format!(
+                        "{}: '{other}' is not supported by this server; only override_origin, respect_origin or bypass_by_default",
+                        at(&path, "mode")
+                    ))
+                }
+            }
+            match ttl.get("status_code_ttl") {
+                None | Some(Value::Null) => {}
+                Some(list) => {
+                    // (what the stored type does not know is refused here, not dropped)
+                    for (i, one) in list.as_array().into_iter().flatten().enumerate() {
+                        let Some(one) = one.as_object() else { continue };
+                        let path = format!("{}[{i}]", at(&path, "status_code_ttl"));
+                        only(one, &["status_code", "status_code_range", "value"], &path)?;
+                        if let Some(range) = maybe(one, "status_code_range", &path)? {
+                            only(range, &["from", "to"], &at(&path, "status_code_range"))?;
+                        }
+                    }
+                    if let Err(e) = serde_json::from_value::<Vec<crate::items::StatusTtl>>(list.clone()) {
+                        return invalid(format!("{}: {e}", at(&path, "status_code_ttl")));
+                    }
+                    status_code_ttl = list.clone();
+                }
+            }
+        }
+        let browser_ttl = match maybe(&c.params, "browser_ttl", &params)? {
             None => None,
             Some(ttl) => {
-                let path = at(&params, "edge_ttl");
+                let path = at(&params, "browser_ttl");
                 only(ttl, &["mode", "default"], &path)?;
                 match required(text(ttl, "mode", &path)?, &path, "mode")?.as_str() {
                     "override_origin" => Some(required(number(ttl, "default", &path, u64::from(u32::MAX))?, &path, "default")?),
                     "respect_origin" if ttl.get("default").is_none_or(Value::is_null) => None,
                     "respect_origin" => return invalid(format!("{}: a default goes with mode override_origin", at(&path, "default"))),
-                    other => {
-                        return invalid(format!(
-                            "{}: '{other}' is not supported by this server; only override_origin or respect_origin",
-                            at(&path, "mode")
-                        ))
-                    }
+                    other => return invalid(format!("{}: '{other}' is not supported by this server; only override_origin or respect_origin", at(&path, "mode"))),
                 }
             }
         };
         Ok(map(json!({
             "cache": cache,
             "edge_ttl": edge_ttl,
+            "bypass_by_default": by_default,
+            "status_code_ttl": status_code_ttl,
+            "browser_ttl": browser_ttl,
             "cache_key_headers": cache_key_headers,
             "cache_key_cookies": cache_key_cookies,
         })))
@@ -1519,10 +1567,12 @@ mod tests {
         let m = err(put("http_response_headers_transform", json!({ "action": "rewrite", "expression": "true", "action_parameters": { "headers": { "host": { "operation": "set", "value": "x" } } } })).await);
         assert!(m.contains("cannot be modified"), "{m}");
 
-        let m = err(put("http_request_cache_settings", json!({ "action": "set_cache_settings", "expression": "true", "action_parameters": { "cache": true, "browser_ttl": { "mode": "respect_origin" } } })).await);
-        assert!(m.contains("rules[0].action_parameters.browser_ttl"), "{m}");
-        let m = err(put("http_request_cache_settings", json!({ "action": "set_cache_settings", "expression": "true", "action_parameters": { "cache": true, "edge_ttl": { "mode": "bypass_by_default" } } })).await);
-        assert!(m.contains("edge_ttl.mode: 'bypass_by_default'"), "{m}");
+        let m = err(put("http_request_cache_settings", json!({ "action": "set_cache_settings", "expression": "true", "action_parameters": { "cache": true, "browser_ttl": { "mode": "bypass" } } })).await);
+        assert!(m.contains("rules[0].action_parameters.browser_ttl.mode: 'bypass'"), "{m}");
+        let m = err(put("http_request_cache_settings", json!({ "action": "set_cache_settings", "expression": "true", "action_parameters": { "cache": true, "edge_ttl": { "mode": "guess" } } })).await);
+        assert!(m.contains("edge_ttl.mode: 'guess'"), "{m}");
+        let m = err(put("http_request_cache_settings", json!({ "action": "set_cache_settings", "expression": "true", "action_parameters": { "cache": true, "edge_ttl": { "mode": "respect_origin", "status_code_ttl": [{ "status_code": 503, "value": 600 }] } } })).await);
+        assert!(m.contains("status_code_ttl[0]: server errors"), "{m}");
         let m = err(put("http_request_cache_settings", json!({ "action": "set_cache_settings", "expression": "true", "action_parameters": { "edge_ttl": { "mode": "respect_origin" } } })).await);
         assert!(m.contains("action_parameters.cache is required"), "{m}");
 
@@ -1842,6 +1892,27 @@ mod tests {
         let now = store.item::<CacheRule>(&z, &r.meta.id).unwrap();
         assert!(now.ignore_query);
         assert!(now.cache_key_headers.is_empty(), "the custom key is Cloudflare's to say");
+    }
+
+    #[tokio::test]
+    async fn a_cache_rules_times_go_through_rulesets_and_back() {
+        let (store, z) = setup();
+        let fields = json!({ "expression": "", "cache": true, "bypass_by_default": true, "browser_ttl": 30, "stale_while_revalidate": 60, "stale_if_error": 0,
+            "status_code_ttl": [{ "status_code": 404, "value": 5 }, { "status_code_range": { "from": 500 }, "value": -1 }] });
+        let r = store.save_item_async::<CacheRule>(&z, None, fields, true).await.unwrap();
+        let shown = r.actions(Kind::Cache)["action_parameters"].clone();
+        assert_eq!(shown["edge_ttl"], json!({ "mode": "bypass_by_default", "status_code_ttl": [{ "status_code": 404, "value": 5 }, { "status_code_range": { "from": 500 }, "value": -1 }] }));
+        assert_eq!(shown["browser_ttl"], json!({ "mode": "override_origin", "default": 30 }));
+        // the same rule sent back changes nothing, what has no words there included
+        let rs_id = ruleset_id(&z, "http_request_cache_settings");
+        update_rule(&store, &z, &rs_id, &r.meta.id, json!({ "action_parameters": shown })).await.unwrap();
+        let now = store.item::<CacheRule>(&z, &r.meta.id).unwrap();
+        let bare = |r: &CacheRule| (r.edge_ttl, r.bypass_by_default, r.browser_ttl, r.status_code_ttl.clone(), r.stale_while_revalidate, r.stale_if_error);
+        assert_eq!(bare(&now), bare(&r));
+        // and one that leaves them out takes them away
+        update_rule(&store, &z, &rs_id, &r.meta.id, json!({ "action_parameters": { "cache": true } })).await.unwrap();
+        let now = store.item::<CacheRule>(&z, &r.meta.id).unwrap();
+        assert_eq!(bare(&now), (None, false, None, vec![], Some(60), Some(0)));
     }
 
     #[tokio::test]

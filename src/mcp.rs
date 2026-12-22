@@ -272,6 +272,28 @@ pub static TOOLS: &[Tool] = &[
         hints: CHANGE,
     },
     Tool {
+        name: "fucf_cache_prefetch",
+        title: "Fetch URLs into the cache",
+        description: "Have every node that serves a zone fetch the given URLs into its cache now, before a visitor asks (after a release or a purge). Answers for each URL and node whether it was stored, was fresh already, is not cacheable (and why) or failed. Takes up to half a minute.",
+        method: "POST",
+        path: "/zones/{zone_id}/cache/prefetch",
+        args: &[
+            ZONE,
+            field("files", Ty::Arr, true, "1 to 30 whole URLs of the zone's proxied names (https://www.example.com/app.js?v=2)."),
+            field("nodes", Ty::Arr, false, "Names of nodes: only these."),
+        ],
+        hints: CHANGE,
+    },
+    Tool {
+        name: "fucf_cache_analysis",
+        title: "Why requests are not cached",
+        description: "What the edge cache did for a zone's latest requests (as many as the request log holds): the hit ratio, the counts by cache label and by the reason an answer was not cached, and the paths that cost the most trips to the origin, each with its reason.",
+        method: "GET",
+        path: "/zones/{zone_id}/cache/analysis",
+        args: &[ZONE, query("fleet", Ty::Int, "1: every node's, asked now and added up (default: this node's alone).")],
+        hints: READ,
+    },
+    Tool {
         name: "fucf_zone_settings_get",
         title: "Get zone settings",
         description: "Every setting of a zone (ssl, always_use_https, security_level, development_mode, ...) with its value.",

@@ -819,7 +819,7 @@ impl PeerSync {
             let sent = body.as_ref().map_or(0, Vec::len) as u64;
             let req = req.body(crate::edge::full(body.unwrap_or_default())).map_err(|e| Failed::Other(e.to_string()))?;
             let resp = self.edge.upstream.send(target, req).await.map_err(|e| match e {
-                crate::edge::upstream::UpstreamError::Down(_) | crate::edge::upstream::UpstreamError::Other(_) => Failed::Connection(format!("{e:?}")),
+                crate::edge::upstream::UpstreamError::Down(_) | crate::edge::upstream::UpstreamError::Lost(_) | crate::edge::upstream::UpstreamError::Other(_) => Failed::Connection(format!("{e:?}")),
                 _ => Failed::Other(format!("{e:?}")),
             })?;
             let status = resp.status();
