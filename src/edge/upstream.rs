@@ -377,7 +377,7 @@ impl Connector {
     async fn dial(&self, at: &(Way, String, u16)) -> io::Result<Stream> {
         let (_, host, port) = at;
         let open = self.early.opened(at);
-        let mut addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host.as_str(), *port)))
+        let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host.as_str(), *port)))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "resolve timed out"))??
             .collect();
@@ -400,9 +400,9 @@ impl Connector {
         }
         // (an address of the origin's this target may not reach is left out: nobody asked for it by name)
         let refused = |ip: std::net::IpAddr| is_blocked_metadata_ip(ip) || (self.block_private_ips && is_private_or_reserved_ip(ip)) || fleet.is_some_and(|in_fleet| in_fleet(ip.to_canonical()));
-        addrs.extend(self.twin.filter(|ip| !refused(*ip)).map(|ip| std::net::SocketAddr::new(ip, *port)));
+        let twin = self.twin.filter(|ip| !refused(*ip)).map(|ip| std::net::SocketAddr::new(ip, *port));
         let connect = || async {
-            let tcp = tokio::time::timeout(CONNECT_TIMEOUT, dial::connect(&addrs, &self.slow))
+            let tcp = tokio::time::timeout(CONNECT_TIMEOUT, dial::connect(&addrs, twin, &self.slow))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
             let _ = tcp.set_nodelay(true);
@@ -529,7 +529,9 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> UpstreamError {
             return match io.kind() {
                 io::ErrorKind::TimedOut => UpstreamError::Timeout,
                 io::ErrorKind::InvalidData => UpstreamError::Tls(io.to_string()),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset | io::ErrorKind::NotFound => {
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset | io::ErrorKind::NotFound
+                // nothing leads there from this node: another address may do
+                | io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkDown => {
                     UpstreamError::Down(io.to_string())
                 }
                 _ => UpstreamError::Other(io.to_string()),
@@ -630,7 +632,8 @@ impl Upstream {
         let Ok(connector) = self.connector(t, false) else { return };
         let at = (connector.way.clone(), t.host.clone(), t.port);
         let dialed = at.clone();
-        self.early.make(at, async move { connector.dial(&dialed).await });
+        let (host, port) = (t.host.clone(), t.port);
+        self.early.make(at, move |(_, h, p)| *h == host && *p == port, async move { connector.dial(&dialed).await });
     }
 
     fn way(t: &Target, offer: bool) -> Way {

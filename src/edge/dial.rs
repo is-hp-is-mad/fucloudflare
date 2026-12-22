@@ -76,10 +76,24 @@ fn in_order(addrs: &[SocketAddr], slow: &Slow) -> Vec<SocketAddr> {
 /// Connect to one of an origin's addresses: the first that takes the
 /// connection, each tried [`HEAD_START`] after the one before it, or at once
 /// when that one failed. There is no limit on how long it takes in all.
-pub async fn connect(addrs: &[SocketAddr], slow: &Slow) -> io::Result<TcpStream> {
-    let order = in_order(addrs, slow);
+///
+/// `twin` is one more address, of the other family, that stands in for
+/// `addrs` where these are silent or cannot be reached from here. Where they
+/// refuse, that is the answer, at once: whoever asked has other addresses to
+/// go on to, this one among them, and may prefer another. Its own failure is
+/// never what is told.
+pub async fn connect(addrs: &[SocketAddr], twin: Option<SocketAddr>, slow: &Slow) -> io::Result<TcpStream> {
+    let twin = twin.filter(|t| !addrs.contains(t));
+    let order = in_order(&addrs.iter().copied().chain(twin).collect::<Vec<_>>(), slow);
+    let reach = |addr: SocketAddr| async move {
+        TcpStream::connect(addr).await.map_err(|e| match e.raw_os_error() {
+            // no such address family here: as unreachable as can be
+            Some(libc::EAFNOSUPPORT) => io::Error::new(io::ErrorKind::NetworkUnreachable, e),
+            _ => e,
+        })
+    };
     if let [one] = order.as_slice() {
-        return TcpStream::connect(one).await;
+        return reach(*one).await;
     }
     let mut left = order.iter().copied().enumerate();
     // (dropped with the attempts still under way, which end then)
@@ -102,14 +116,24 @@ pub async fn connect(addrs: &[SocketAddr], slow: &Slow) -> io::Result<TcpStream>
                     }
                     Err(e) => {
                         failed.push(addr);
-                        error = Some(e);
+                        if twin != Some(addr) {
+                            let refused = |e: &io::Error| matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset);
+                            let all = twin.is_some() && addrs.iter().all(|a| failed.contains(a));
+                            // (a refusal says more than an address nothing leads to)
+                            if !error.as_ref().is_some_and(refused) {
+                                error = Some(e);
+                            }
+                            if let Some(e) = error.take_if(|e| all && refused(e)) {
+                                return Err(e);
+                            }
+                        }
                         due = tokio::time::Instant::now();
                     }
                 }
             }
             _ = tokio::time::sleep_until(due), if next.is_some() => {
                 if let Some((i, addr)) = next.take() {
-                    trying.spawn(async move { (i, addr, TcpStream::connect(addr).await) });
+                    trying.spawn(async move { (i, addr, reach(addr).await) });
                 }
                 next = left.next();
                 due = tokio::time::Instant::now() + HEAD_START;
@@ -125,6 +149,9 @@ pub async fn connect(addrs: &[SocketAddr], slow: &Slow) -> io::Result<TcpStream>
 pub const EARLY_FOR: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// Connections made early and not taken yet, at most, to all origins together.
 const MAX_EARLY: usize = 128;
+/// The same, to one address of an origin: visitors choose the names they
+/// shake hands for, and each name may be a way of connecting of its own.
+const MAX_EARLY_THERE: usize = 4;
 /// Origins remembered at most.
 const MAX_SPOTS: usize = 2048;
 
@@ -145,8 +172,8 @@ struct Spot {
 }
 
 /// Connections to origins made before a request needs them, one at a time
-/// for each origin and way of connecting (`K`), and only where none is open
-/// that the request could use.
+/// for each origin and way of connecting (`K`) and few to one address, and
+/// only where none is open that the request could use.
 pub struct Early<K> {
     spots: Mutex<HashMap<K, Spot>>,
     /// How long an open connection stays usable after its last request.
@@ -172,8 +199,9 @@ impl<K: std::hash::Hash + Eq + Clone + Send + 'static> Early<K> {
         self.spots.lock().unwrap().get(at).map(|spot| spot.open.clone())
     }
 
-    /// Make a connection to `at` with `dial`, unless one is open or on its way there.
-    pub fn make<F>(self: &Arc<Self>, at: K, dial: F)
+    /// Make a connection to `at` with `dial`, unless one is open or on its way
+    /// there, or too many are to the same address (`there`).
+    pub fn make<F>(self: &Arc<Self>, at: K, there: impl Fn(&K) -> bool, dial: F)
     where
         F: Future<Output = Handed> + Send + 'static,
     {
@@ -186,7 +214,12 @@ impl<K: std::hash::Hash + Eq + Clone + Send + 'static> Early<K> {
                 spots.retain(|_, s| s.waiting.is_some() || open(s) || s.used.elapsed() < idle);
             }
             let known = spots.contains_key(&at);
-            if (!known && spots.len() >= MAX_SPOTS) || spots.values().filter(|s| s.waiting.is_some()).count() >= MAX_EARLY {
+            let (mut waiting, mut near) = (0, 0);
+            for (k, _) in spots.iter().filter(|(_, s)| s.waiting.is_some()) {
+                waiting += 1;
+                near += usize::from(there(k));
+            }
+            if (!known && spots.len() >= MAX_SPOTS) || waiting >= MAX_EARLY || near >= MAX_EARLY_THERE {
                 return;
             }
             let spot = spots.entry(at.clone()).or_insert_with(|| Spot { open: Open::default(), used: Instant::now(), made: None, waiting: None });
@@ -289,22 +322,55 @@ mod tests {
         let good = (good.local_addr().unwrap(), good);
         let slow = Slow::default();
         let started = Instant::now();
-        let s = connect(&[silent, good.0], &slow).await.unwrap();
+        let s = connect(&[silent, good.0], None, &slow).await.unwrap();
         assert_eq!(s.peer_addr().unwrap(), good.0);
         assert!(started.elapsed() >= HEAD_START && started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
         // it is tried last from then on
         let started = Instant::now();
-        assert_eq!(connect(&[silent, good.0], &slow).await.unwrap().peer_addr().unwrap(), good.0);
+        assert_eq!(connect(&[silent, good.0], None, &slow).await.unwrap().peer_addr().unwrap(), good.0);
         assert!(started.elapsed() < HEAD_START, "{:?}", started.elapsed());
         // a refusal is not waited out, and alone it is what one hears
         let closed = { std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap() };
         let started = Instant::now();
-        assert_eq!(connect(&[closed, good.0], &Slow::default()).await.unwrap().peer_addr().unwrap(), good.0);
+        assert_eq!(connect(&[closed, good.0], None, &Slow::default()).await.unwrap().peer_addr().unwrap(), good.0);
         assert!(started.elapsed() < HEAD_START);
         for addrs in [vec![closed], vec![closed, closed]] {
-            assert_eq!(connect(&addrs, &slow).await.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+            assert_eq!(connect(&addrs, None, &slow).await.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
         }
-        assert!(connect(&[], &slow).await.is_err());
+        assert!(connect(&[], None, &slow).await.is_err());
+
+        // a stand-in: for an address that is silent, not for one that refuses, which is told at once
+        let started = Instant::now();
+        assert_eq!(connect(&[silent], Some(good.0), &Slow::default()).await.unwrap().peer_addr().unwrap(), good.0);
+        assert_eq!(connect(&[closed], Some(silent), &Slow::default()).await.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+        assert!(started.elapsed() < HEAD_START * 4, "{:?}", started.elapsed());
+        // tried first (the other was slow lately) and refusing, it is no word on the other
+        let slow = Slow::default();
+        slow.won(&closed, &[good.0]);
+        assert_eq!(connect(&[good.0], Some(closed), &slow).await.unwrap().peer_addr().unwrap(), good.0);
+        // an address nothing leads to from here is no refusal
+        let nowhere = at("[2001:db8::1]:9");
+        if TcpStream::connect(nowhere).await.is_err_and(|e| e.kind() != io::ErrorKind::ConnectionRefused) {
+            assert_eq!(connect(&[nowhere], Some(good.0), &Slow::default()).await.unwrap().peer_addr().unwrap(), good.0);
+            assert_eq!(connect(&[nowhere, closed], None, &Slow::default()).await.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+        }
+    }
+
+    #[tokio::test]
+    async fn few_connections_are_made_early_to_one_address_whatever_the_names() {
+        let early: Arc<Early<(u16, &str)>> = Arc::new(Early::new(Duration::from_secs(60)));
+        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for name in 0..40u16 {
+            for place in ["one", "other"] {
+                let made = made.clone();
+                early.make((name, place), |k| k.1 == place, async move {
+                    made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::future::pending().await
+                });
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 2 * MAX_EARLY_THERE);
     }
 
     #[tokio::test]
@@ -314,36 +380,36 @@ mod tests {
         let early: Arc<Early<&str>> = Arc::new(Early::new(Duration::from_secs(60)));
         let dial = |open: Option<Open>| async move { TcpStream::connect(addr).await.map(|s| Stream::Plain(s, open)) };
         assert!(early.take(&"a").await.is_none() && early.opened(&"a").is_none(), "nothing is kept of places nobody asked for");
-        early.make("a", dial(None));
-        early.make("a", async { panic!("one is on its way") });
+        early.make("a", |_| true, dial(None));
+        early.make("a", |_| true, async { panic!("one is on its way") });
         let taken = early.take(&"a").await.unwrap().unwrap();
         assert!(early.take(&"a").await.is_none(), "one connection, one taker");
         // while one is open and was used lately, none is made
         drop(taken);
         let open = early.opened(&"a").unwrap();
         early.used(&"a");
-        early.make("a", async { panic!("one is open") });
+        early.make("a", |_| true, async { panic!("one is open") });
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(early.take(&"a").await.is_none());
         drop(open);
         // one the origin closed is not given out
-        early.make("a", dial(None));
+        early.make("a", |_| true, dial(None));
         let _first = listener.accept().await.unwrap();
         drop(listener.accept().await.unwrap());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(early.take(&"a").await.is_none());
         // one nobody comes for is let go, and not made again at once
-        early.make("a", dial(None));
+        early.make("a", |_| true, dial(None));
         let (mut unused, _) = listener.accept().await.unwrap();
         let mut buf = [0u8; 1];
         let n = tokio::time::timeout(EARLY_FOR * 3, tokio::io::AsyncReadExt::read(&mut unused, &mut buf)).await.unwrap().unwrap();
         assert_eq!(n, 0, "closed");
-        early.make("a", async { panic!("not again so soon") });
+        early.make("a", |_| true, async { panic!("not again so soon") });
         assert!(early.take(&"a").await.is_none());
         // how a failure ends: at once told where it took all the time there is, else found out again
         for (kind, told) in [(io::ErrorKind::TimedOut, true), (io::ErrorKind::ConnectionRefused, false)] {
             let early: Arc<Early<&str>> = Arc::new(Early::new(Duration::from_secs(60)));
-            early.make("b", async move { Err(io::Error::new(kind, "no")) });
+            early.make("b", |_| true, async move { Err(io::Error::new(kind, "no")) });
             assert_eq!(early.take(&"b").await.is_some(), told);
         }
     }

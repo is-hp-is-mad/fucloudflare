@@ -40,6 +40,9 @@ impl Depot {
         let version = self.version.load(Ordering::SeqCst);
         let etag = format!("\"v{version}\"");
         let b = axum::http::Response::builder().header("cache-control", self.says.lock().unwrap().as_str()).header("etag", &etag).header("content-type", "video/mp4");
+        if req.uri().path() == "/huge" {
+            return b.header("set-cookie", "sid=1").body(vec![b'x'; cache::MAX_OBJECT as usize + 1].into()).unwrap();
+        }
         if self.down.load(Ordering::SeqCst) {
             return b.status(503).body("down".into()).unwrap();
         }
@@ -148,6 +151,7 @@ async fn an_expired_large_file_is_asked_after_and_not_fetched_again() {
     let r = ask(&env, "/a.mp4", "").await;
     assert_eq!((seen(&r), depot.asked()), ((200, "REVALIDATED"), vec![format!("/a.mp4|bytes={}-{}|-|\"v0\"", 2 * C, 3 * C - 1)]));
     assert!(r.body.as_bytes() == data);
+    assert_eq!(r.header("age"), Some("0"), "as old as the entry is now");
     assert_eq!((seen(&ask(&env, "/a.mp4", "").await), depot.asked().len()), ((200, "HIT"), 0));
 
     // it changed: fetched anew, in chunks again, whether a chunk was gone or not
@@ -171,6 +175,21 @@ async fn an_expired_large_file_is_asked_after_and_not_fetched_again() {
     age(&env, "/a.mp4", 61).await;
     let r = ask(&env, "/a.mp4", "Range: bytes=0-9\r\n").await;
     assert!(seen(&r) == (206, "DYNAMIC") && r.body.as_bytes() == &video_bytes(3)[..10]);
+
+    // so it is when a chunk of the old one was gone: not all of the new file for a part of it
+    ask(&env, "/c.mp4", "").await;
+    for (version, extra, status, len) in [(4, "Range: bytes=600000-600009\r\n", 206, 10), (5, "Range: bytes=0-\r\n", 206, VIDEO_LEN as usize)] {
+        ask(&env, "/c.mp4", "").await;
+        depot.version.store(version, Ordering::SeqCst);
+        age(&env, "/c.mp4", 61).await;
+        drop_chunk(&env, "/c.mp4", 1);
+        let r = ask(&env, "/c.mp4", extra).await;
+        let from = if len == 10 { 600_000 } else { 0 };
+        assert!((r.status, r.body.len()) == (status, len) && r.body.as_bytes() == &video_bytes(version)[from..from + len], "{extra} {:?} {}", seen(&r), r.body.len());
+    }
+    // (all of it from its first byte, as browsers ask for media: that one is kept for the next)
+    assert_eq!(seen(&ask(&env, "/c.mp4", "Range: bytes=0-\r\n").await), (206, "HIT"));
+    depot.version.store(3, Ordering::SeqCst);
 
     // a purge while the origin is asked is not undone by its word, and one it makes private is let go
     ask(&env, "/b.mp4", "").await;
@@ -313,4 +332,14 @@ async fn a_large_file_is_passed_on_while_it_is_stored_where_the_zone_says_so() {
     depot.asked();
     let head = send(&env, "HEAD", "big.test", "/head.mp4", "", "").await;
     assert_eq!((head.status, seen(&ask(&env, "/head.mp4", "").await), depot.asked().len()), (200, (200, "HIT"), 1));
+}
+
+#[tokio::test]
+async fn an_answer_too_large_to_keep_goes_out_with_its_cookies() {
+    let env = setup().await;
+    let (zone, depot) = depot(&env).await;
+    env.store.save_item::<CacheRule>(&zone, None, json!({ "expression": "", "cache": true, "strip_set_cookie": true }), true).unwrap();
+    let r = ask(&env, "/huge", "").await;
+    assert_eq!((seen(&r), r.header("set-cookie")), ((200, "BYPASS"), Some("sid=1")));
+    assert_eq!(depot.asked().len(), 1);
 }

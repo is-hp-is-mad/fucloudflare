@@ -395,10 +395,11 @@ pub fn answer_fits(meta: &HeaderMap, total: u64, first: u64, last: u64, status: 
 
 /// How a request for an object whose cached chunks are not all there went.
 pub(super) enum Refill {
-    /// The missing chunks came from the origin; this is the answer. For an
-    /// expired entry, with the headers of the origin's: by giving chunks of
-    /// that version it said that the object is still the same.
-    Served(Response<Body>, Option<HeaderMap>),
+    /// The missing chunks came from the origin: what the request needs is in
+    /// hand, to be answered with this label. For an expired entry, with the
+    /// headers of the origin's answer: by giving chunks of that version it
+    /// said that the object is still the same.
+    Served(Held, &'static str, Option<HeaderMap>),
     /// The entry has no validator to ask for the missing chunks by: it was
     /// dropped, and the request goes on as a miss.
     Refetch,
@@ -419,7 +420,7 @@ impl Edge {
         let Some((fill, total)) = meta_of(meta) else { return Refill::Refetch };
         let want = want(meta, total, cond);
         let Some((first, last)) = span(&want, total, method) else {
-            return Refill::Served(answer(meta, total, &want, method, Vec::new(), "HIT"), None);
+            return Refill::Served(Held { total, want, pieces: Vec::new() }, "HIT", None);
         };
         let (from, to) = chunks_for(first, last);
         let mut chunks = gather(&self.cache, &base, fill, total, from, to).await;
@@ -430,7 +431,7 @@ impl Edge {
                 return Refill::Refetch;
             }
             let all = chunks.into_iter().flatten().collect();
-            return Refill::Served(answer(meta, total, &want, method, cut(all, first, last), "HIT"), None);
+            return Refill::Served(Held { total, want, pieces: cut(all, first, last) }, "HIT", None);
         };
         let Some(validator) = validator(&meta.headers) else {
             self.cache.remove(&base);
@@ -458,7 +459,9 @@ impl Edge {
         if resp.status() == StatusCode::OK {
             // the range was ignored, or the object changed: take it whole, without chunks
             self.cache.remove(&base);
-            return Refill::Unchunked(Some(resp));
+            // (all of a new version is not what a visitor who wants a part of it is to wait for)
+            let part_of_another = matches!(want, Want::Part(..)) && !same_version(&meta.headers, resp.headers());
+            return Refill::Unchunked(Some(resp).filter(|_| !part_of_another));
         }
         if !answer_fits(&meta.headers, total, start, end, resp.status(), resp.headers()) {
             if !resp.status().is_server_error() {
@@ -467,7 +470,8 @@ impl Edge {
             return Refill::Unchunked(None);
         }
         let confirmed = (!fresh).then(|| resp.headers().clone());
-        let Ok(fetched) = read_chunks(resp.into_body(), end - start + 1).await else { return Refill::Unchunked(None) };
+        let idle = super::origin_idle(resp.headers()).or(Some(super::ORIGIN_IDLE));
+        let Ok(fetched) = read_chunks(super::IdleTimeout::new(resp.into_body(), idle), end - start + 1).await else { return Refill::Unchunked(None) };
         let f = Fill { cache: &self.cache, base, fill: fill.to_string(), tags: chunk_headers(&meta.headers), stored: meta.stored, ttl: meta.ttl, zone_id: meta.zone_id.clone(), url: meta.url.clone(), moment };
         for (i, chunk) in fetched.into_iter().enumerate() {
             let n = lo + i as u64;
@@ -475,7 +479,7 @@ impl Edge {
             chunks[(n - from) as usize] = Some(chunk);
         }
         match chunks.into_iter().collect::<Option<Vec<Bytes>>>() {
-            Some(all) => Refill::Served(answer(meta, total, &want, method, cut(all, first, last), if fresh { "MISS" } else { "REVALIDATED" }), confirmed),
+            Some(all) => Refill::Served(Held { total, want, pieces: cut(all, first, last) }, if fresh { "MISS" } else { "REVALIDATED" }, confirmed),
             None => Refill::Unchunked(None),
         }
     }

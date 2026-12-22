@@ -1706,13 +1706,14 @@ GET    /zones/{id}/origins/health         what this node's checks say about the 
 
 - Two address families: a name with IPv4 and IPv6 addresses, or a host with proxied A and AAAA records, is
   connected to at both as browsers do (RFC 8305): the second address is tried beside the first after
-  250 ms, or at once when that one refuses, and the first connection that stands is used. An address
-  that lost this way goes last for five minutes. A and AAAA records are taken as one server's two addresses
+  250 ms, and the first connection that stands is used. An address that lost this way goes last for five
+  minutes. (One that refuses is not waited out: the next address of the name, or the next record, has its
+  turn at once.) A and AAAA records are taken as one server's two addresses
   unless a record of the host has a `weight`, `session_affinity` is on, or the other address fails its checks.
 - `origin_preconnect`: when a visitor's TLS handshake for a host of the zone begins (over TCP or QUIC) and no
   connection to its origin is open that a request could use, one is made at once, TLS included, and the
-  request that follows goes over it. One at a time per origin; one that no request takes is closed after
-  5 seconds, and not made again for another 5. The origin rules are asked as for `GET /`. Not for gRPC,
+  request that follows goes over it. One at a time per origin and server name, and four at most to one address;
+  one that no request takes is closed after 5 seconds, and not made again for another 5. The origin rules are asked as for `GET /`. Not for gRPC,
   tunnels, `NODE` records on other nodes, or requests an accelerate node hands on. An origin that can only
   serve one connection at a time (a single-process development server, a synchronous worker without a proxy
   in front) is held up by a connection that says nothing: leave it off there.
@@ -1958,7 +1959,7 @@ A cache rule's times (all optional; they count only with `cache: true`):
   visitors alone: the copies on the nodes keep the origin's lifetime.
 - `strip_set_cookie` (`false`): an answer that is not kept only because it sets a cookie has its `Set-Cookie` taken
   off and is kept. No visitor gets the cookie then, the first one included. The cookie stays on, and the answer
-  is not kept, where the visitor came with a cookie of that name already (a session that is renewed: the page may
+  is not kept, where it turns out too large to be, where the visitor came with a cookie of that name already (a session that is renewed: the page may
   be theirs), and on everything that would not be kept anyway: `private` or `no-store` without an `edge_ttl`,
   statuses that are not cached, `Vary: Cookie`, requests that are no `GET`. What a page says to a signed-in visitor
   is not looked at: do not let the rule match pages that differ by who asks, or that hold a form's one-time code.

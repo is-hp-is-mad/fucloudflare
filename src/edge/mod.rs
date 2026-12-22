@@ -2082,12 +2082,9 @@ impl Edge {
         let twin = {
             let told_apart = !on_node && (zone.zone.settings.session_affinity || records.iter().any(|r| r.origin.as_ref().is_some_and(|o| o.weight.is_some())));
             let ours = host.parse::<IpAddr>().ok().filter(|_| !told_apart);
-            let other = |ours: IpAddr| candidates.iter().filter_map(|c| c.parse::<IpAddr>().ok()).find(|ip| ip.is_ipv4() != ours.is_ipv4());
             let (down, now) = (self.down.lock().unwrap(), Instant::now());
-            ours.and_then(other).filter(|ip| {
-                let ip = ip.to_string();
-                !self.origins.is_down(&zone.zone.id, &info.host, &ip) && !down.get(&ip).is_some_and(|until| *until > now)
-            })
+            let up = |c: &&String| !self.origins.is_down(&zone.zone.id, &info.host, c) && !down.get(*c).is_some_and(|until| *until > now);
+            ours.and_then(|ours| candidates.iter().filter(up).filter_map(|c| c.parse::<IpAddr>().ok()).find(|ip| ip.is_ipv4() != ours.is_ipv4()))
         };
 
         // What the rules did not decide, the record may: a server name to
@@ -2236,7 +2233,7 @@ impl Edge {
         // plain GET, so that it is kept for the next visitor, and the visitor
         // gets what it asked for cut from it (see `as_asked`). Otherwise each
         // revalidating browser would go to the origin for a 304 nothing keeps.
-        let mut fill_whole = use_cache
+        let fill_whole = use_cache
             && !ranged
             && on_upgrade.is_none()
             && !grpc
@@ -2471,8 +2468,27 @@ impl Edge {
                 headers.append("cdn-loop", HeaderValue::from_static(LOOP_TOKEN));
             }
         }
-        // (missing chunks of a kept object are asked for as the visitor asked)
-        fill_whole &= chunk_refill.is_none();
+        let origin_uri: hyper::Uri =
+            uri.parse().map_err(|_| EdgeError::new(400, "Bad request", "invalid request URI"))?;
+        // Chunks of a cached object are missing: ask the origin for just those.
+        let mut ready = None;
+        if let (Some(meta), Some(target)) = (chunk_refill, target.as_ref()) {
+            match self.refill(&key, &meta, &method, &conditional, target, &headers, &origin_uri, moment).await {
+                chunked::Refill::Served(held, label, None) => return Ok(held.answer(&meta, &method, label)),
+                chunked::Refill::Served(held, label, Some(confirmed)) => {
+                    let (renewed, not_kept) = renewed(&meta, &confirmed, &info.path, &policy);
+                    let mut resp = held.answer(&renewed, &method, if not_kept.is_some() { "BYPASS" } else { label });
+                    self.keep_renewed(&key, renewed, not_kept, moment, fill.as_mut(), &mut resp).await;
+                    return Ok(resp);
+                }
+                chunked::Refill::Refetch => {}
+                // (another version of the object may well be had in chunks)
+                chunked::Refill::Unchunked(whole) => {
+                    no_chunk = whole.as_ref().is_none_or(|resp| chunked::same_version(&meta.headers, resp.headers()));
+                    ready = whole;
+                }
+            }
+        }
         if fill_whole {
             for name in [header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::RANGE] {
                 headers.remove(name);
@@ -2490,28 +2506,6 @@ impl Edge {
                 headers.insert(header::IF_MODIFIED_SINCE, modified.clone());
             }
         }
-        let origin_uri: hyper::Uri =
-            uri.parse().map_err(|_| EdgeError::new(400, "Bad request", "invalid request URI"))?;
-        // Chunks of a cached object are missing: ask the origin for just those.
-        let mut ready = None;
-        if let (Some(meta), Some(target)) = (chunk_refill, target.as_ref()) {
-            match self.refill(&key, &meta, &method, &conditional, target, &headers, &origin_uri, moment).await {
-                chunked::Refill::Served(mut resp, confirmed) => {
-                    if let Some(confirmed) = confirmed {
-                        let (renewed, not_kept) = renewed(&meta, &confirmed, &info.path, &policy);
-                        self.keep_renewed(&key, renewed, not_kept, moment, fill.as_mut(), &mut resp).await;
-                    }
-                    return Ok(resp);
-                }
-                chunked::Refill::Refetch => {}
-                // (another version of the object may well be had in chunks)
-                chunked::Refill::Unchunked(whole) => {
-                    no_chunk = whole.as_ref().is_none_or(|resp| chunked::same_version(&meta.headers, resp.headers()));
-                    ready = whole;
-                }
-            }
-        }
-
         // Try the origin's addresses in turn. A request is only re-sent when its
         // body is still available and either nothing was listening (so it cannot
         // have been processed) or it changes nothing (a GET): then also once to
@@ -2697,6 +2691,7 @@ impl Edge {
         strip_hop_by_hop(&mut parts.headers);
         let mut body = IdleTimeout::new(body, origin_idle(&parts.headers));
         body._slot = parts.extensions.remove::<upstream::RelaySlot>();
+        let mut cookies = None;
         let decision = if storable {
             let (mut decision, mut not_kept) = cache::judge(&info.path, parts.status, &parts.headers, &policy);
             // the rule has the cookie taken off rather than the answer not kept for it: only off one that
@@ -2707,7 +2702,7 @@ impl Edge {
                 let without = cache::judge(&info.path, parts.status, &bare, &policy);
                 if matches!(without.0, Decision::Store(_)) {
                     (decision, not_kept) = without;
-                    parts.headers = bare;
+                    cookies = Some(std::mem::replace(&mut parts.headers, bare));
                 }
             }
             why = Some(not_kept).filter(|w| !w.is_empty());
@@ -2844,6 +2839,12 @@ impl Edge {
             Decision::Bypass => "BYPASS",
             Decision::Dynamic => status_label_for_uncached(status_label),
         };
+        // it is not kept after all (too large, say): nobody else gets it, and this visitor gets its cookies
+        if let Some(with) = cookies.filter(|_| why.is_some()) {
+            for value in with.get_all(header::SET_COOKIE) {
+                parts.headers.append(header::SET_COOKIE, value.clone());
+            }
+        }
         let mut out = Response::from_parts(parts, body);
         out.headers_mut().insert("fcf-cache-status", HeaderValue::from_static(label));
         if let Some(why) = why {
