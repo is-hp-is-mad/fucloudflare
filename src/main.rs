@@ -1039,6 +1039,7 @@ async fn main() -> anyhow::Result<()> {
             web_analytics_path: args.data_dir.join("web-analytics.json"),
         });
         waf.load(&t.events_path);
+        waf.load_scrape(&t.scrape_path());
         let t_exec = t.clone();
         updater.on_exec(move || t_exec.save());
         t
@@ -1918,6 +1919,11 @@ struct Telemetry {
 }
 
 impl Telemetry {
+    /// What the zones' usual traffic is (see edge::scrapelimit).
+    fn scrape_path(&self) -> PathBuf {
+        self.events_path.with_file_name("scrape-limit.json")
+    }
+
     fn save(&self) {
         let zones = self.store.list_zones().into_iter().map(|z| z.id).collect();
         if let Err(e) = self.stats.save(&self.stats_path, &zones) {
@@ -1925,6 +1931,10 @@ impl Telemetry {
         }
         if let Err(e) = self.waf.save(&self.events_path) {
             tracing::warn!("cannot save security events to {}: {e}", self.events_path.display());
+        }
+        // (an accelerate node keeps no file: it starts over)
+        if let Err(e) = self.waf.save_scrape(&self.scrape_path(), &zones) {
+            tracing::warn!("cannot save the scraping limits to {}: {e}", self.scrape_path().display());
         }
         if let Some(Err(e)) = self.reports.get().map(|r| r.save(&self.reports_path)) {
             tracing::warn!("cannot save the report marks to {}: {e}", self.reports_path.display());

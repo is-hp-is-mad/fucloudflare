@@ -48,6 +48,7 @@ pub mod quic_mux;
 pub mod reqlog;
 pub mod reserve;
 pub mod scrape;
+pub mod scrapelimit;
 pub mod secstats;
 pub mod signedurl;
 pub mod stats;
@@ -3505,6 +3506,7 @@ impl Edge {
         // the fcf script goes into the site's pages where the zone can challenge at all
         let can_challenge = challenge::Level::of(&settings.security_level) != challenge::Level::Off
             || botfight::MODES[1..].contains(&settings.bot_fight_mode.as_str())
+            || settings.scrape_limit == "on"
             || zone.firewall.iter().any(|(r, _)| r.action == "js_challenge" || r.action == "managed_challenge");
         let wants_script = settings.challenge_script && can_challenge && parts.method == Method::GET && !zone.zone.paused;
         // the Web Analytics beacon goes into the zone's pages (crate::edge::webanalytics)
@@ -3537,6 +3539,9 @@ impl Edge {
         let mut snippets = None;
         let mut worker = None;
         let mut admitted = Vec::new();
+        // a page counts for the scraping limit once it is there (crate::edge::scrapelimit), and a client
+        // held back gets this instead of it
+        let mut watched = None;
         // the Referer is another site's and the path no image by its name: the answer's type decides
         let mut hotlinked = false;
         // the visitor's /robots.txt, answered with the AI crawler entries below the origin's (crate::edge::aibots)
@@ -3556,7 +3561,8 @@ impl Edge {
             };
             let verdict = if prefetching { Verdict::Skipped } else { self.waf.check_patched(zone, &info, inspect, ray, snap.vuln_patches.as_deref()) };
             let skipped = verdict == Verdict::Skipped;
-            let stopped = match verdict {
+            // what a request stopped by the rules gets
+            let refusal = |verdict: Verdict| match verdict {
                 Verdict::Pass | Verdict::Skipped => None,
                 Verdict::Block { rule_id } => {
                     let detail = format!("This request was blocked by the security rules of this site (rule {rule_id}).");
@@ -3584,6 +3590,23 @@ impl Edge {
                     Some(page)
                 }
             };
+            let mut stopped = refusal(verdict);
+            // who read too many pages (crate::edge::scrapelimit): stopped where there are only pages to
+            // be had, else kept from the answer if it is one
+            if stopped.is_none() && !skipped && !internal {
+                watched = self.waf.watch(zone, &info).map(|w| (w, None));
+            }
+            if let Some((watch, kept)) = &mut watched {
+                if let Some(held) = self.waf.scraper(zone, watch) {
+                    let instead = refusal(held.verdict.clone());
+                    if held.certain {
+                        self.waf.scraper_stopped(zone, watch, &held, ray);
+                        stopped = instead;
+                    } else {
+                        *kept = instead.map(|resp| (held, resp));
+                    }
+                }
+            }
             if let Some(mut resp) = stopped {
                 resp.extensions_mut().insert(WafHit);
                 return Ok(resp);
@@ -3725,6 +3748,16 @@ impl Edge {
         waiting::stamp(&mut resp, admitted);
         if let Some(info) = &counted {
             self.waf.answered(zone, info, resp.status().as_u16(), ray);
+        }
+        if let Some((watch, kept)) = watched {
+            let kind = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            let status = resp.status().as_u16();
+            self.waf.page_read(zone, &watch, status, kind, kept.is_some(), ray);
+            if let Some((held, mut instead)) = kept.filter(|_| watch.got_a_page(status, kind)) {
+                self.waf.scraper_stopped(zone, &watch, &held, ray);
+                instead.extensions_mut().insert(WafHit);
+                return Ok(instead);
+            }
         }
         // What the zone's settings add to an answer (rules may still change it).
         if ssl && settings.hsts_max_age > 0 {

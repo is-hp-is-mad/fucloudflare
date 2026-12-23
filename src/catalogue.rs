@@ -271,6 +271,7 @@ routes! {
         GET "/zones/{zone_id}/security/events" "The zone's newest security events from the whole fleet";
         GET "/zones/{zone_id}/security/events/search" "Filter, search and page the zone's security events, with the values each filter can take";
         GET "/zones/{zone_id}/security/bans" "Who the automatic firewall banned or blocked, ranked by IP, ASN or country";
+        GET "/zones/{zone_id}/security/scraping" "How many pages a client may read now under the scraping limit, and who is held back here (fleet=1: on every node)";
         POST "/zones/{zone_id}/firewall/waf/score" "Score a request with the zone's managed ruleset (sensitivity, exceptions), sending nothing";
     }
     "Access" {

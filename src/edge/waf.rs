@@ -18,6 +18,8 @@ pub const CLEARANCE_SECS: u64 = 1800;
 /// An origin that keeps failing is logged once per this many seconds (per zone, host and status).
 const ORIGIN_ERROR_EVERY: u64 = 60;
 pub const CLEARANCE_COOKIE: &str = "fucf_clearance";
+/// A JS challenge's pass beside one with a click, which it does not replace.
+pub const CLEARANCE_COOKIE_JS: &str = "fucf_clearance_js";
 
 /// How long the pass of a rule that challenges every time waits for its request.
 pub const ONCE_SECS: u64 = 120;
@@ -46,7 +48,7 @@ pub struct Event {
     pub ray_id: String,
     pub occurred_at: String,
     pub zone_id: String,
-    /// `firewall`, `api_shield`, `ai_bots`, `ratelimit`, `managed`,
+    /// `firewall`, `api_shield`, `ai_bots`, `bot_fight`, `scraping`, `ratelimit`, `managed`,
     /// `vuln_patch` (crate::vulnpatch; the rule id is the CVE) or `security_level`.
     pub source: String,
     pub rule_id: String,
@@ -76,7 +78,7 @@ pub struct Event {
 }
 
 /// What the edge should do with a request.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
     Pass,
     /// A firewall `skip` rule matched: everything after it is skipped, the
@@ -112,8 +114,7 @@ const PRUNE_TO: usize = MAX_COUNTERS / 4 * 3;
 /// largest first, as many as it takes), so that a flood against one zone's
 /// rule never resets another zone's counts.
 fn prune_counters(counters: &mut HashMap<(String, String), Counter>, now: Instant) {
-    let live = |c: &Counter| c.blocked_until.is_some_and(|b| b > now) || now.saturating_duration_since(c.window_start) < c.period;
-    counters.retain(|_, c| live(c));
+    counters.retain(|_, c| counter_lives(c, now));
     if counters.len() <= PRUNE_TO {
         return;
     }
@@ -137,6 +138,11 @@ fn prune_counters(counters: &mut HashMap<(String, String), Counter>, now: Instan
     if counters.len() > PRUNE_TO {
         counters.retain(|(rule, _), _| !top.contains(rule));
     }
+}
+
+/// Its window is not over, or it holds its client back.
+fn counter_lives(c: &Counter, now: Instant) -> bool {
+    c.blocked_until.is_some_and(|b| b > now) || now.saturating_duration_since(c.window_start) < c.period
 }
 
 struct Counter {
@@ -180,6 +186,8 @@ pub struct Waf {
     blocks_out: Mutex<Vec<Block>>,
     /// When an origin error was last logged, per (zone, host, status).
     origin_logged: Mutex<HashMap<(String, String, u16), u64>>,
+    /// Who reads too many pages (see super::scrapelimit).
+    pub(super) scrape: super::scrapelimit::ScrapeLimit,
     /// The rate limit counts of the other nodes, and the hottest here for them.
     fleet: super::fleetrate::FleetRate,
     key: hmac::Key,
@@ -237,6 +245,7 @@ impl Waf {
             counters: Mutex::default(),
             blocks_out: Mutex::default(),
             origin_logged: Mutex::default(),
+            scrape: Default::default(),
             fleet: Default::default(),
             key,
             former: None,
@@ -247,6 +256,11 @@ impl Waf {
     pub fn set_outbox_only(&self) {
         self.outbox_only.store(true, Ordering::Relaxed);
         self.reporting.store(true, Ordering::Relaxed);
+    }
+
+    /// An accelerate node, which writes nothing down.
+    pub(super) fn keeps_no_file(&self) -> bool {
+        self.outbox_only.load(Ordering::Relaxed)
     }
 
     /// Newest first.
@@ -340,7 +354,7 @@ impl Waf {
         if info.threat_reasons.is_empty() { String::new() } else { format!(" ({})", info.threat_reasons.join(", ")) }
     }
 
-    fn log(&self, zone: &ZoneSnap, info: &ReqInfo, ray: &str, source: &'static str, rule: (&str, &str), action: &str) {
+    pub(super) fn log(&self, zone: &ZoneSnap, info: &ReqInfo, ray: &str, source: &'static str, rule: (&str, &str), action: &str) {
         self.record(Self::event(zone, info, ray, source, rule, action));
     }
 
@@ -497,7 +511,7 @@ impl Waf {
         let ua = info.header("user-agent");
         info.header("cookie")
             .split(';')
-            .filter_map(|c| c.trim().strip_prefix(CLEARANCE_COOKIE)?.strip_prefix('='))
+            .filter_map(|c| c.trim().split_once('=').filter(|(name, _)| [CLEARANCE_COOKIE, CLEARANCE_COOKIE_JS].contains(name)).map(|(_, token)| token))
             .any(|token| {
                 let Some((expiry, mac)) = token.split_once('.') else { return false };
                 let Ok(expiry) = expiry.parse::<u64>() else { return false };
@@ -511,6 +525,11 @@ impl Waf {
                 }
                 expiry > unix_now() && self.keys().any(|key| good.iter().any(|d| hmac::verify(key, d.as_bytes(), &mac).is_ok()))
             })
+    }
+
+    /// Did the client pass the check lately (`click`: the one that asks for a click)?
+    pub(super) fn passed(&self, zone_id: &str, info: &ReqInfo, click: bool) -> bool {
+        self.has_clearance(zone_id, info, click)
     }
 
     // ---- passes good for one request (rules that challenge every time) ----
@@ -552,10 +571,52 @@ impl Waf {
     // ---- rate limiting (fixed window per rule and client) ----
 
     /// Is the client over the limit of a rule already (this request not counted)?
-    fn limited(&self, rule_id: &str, key: &str) -> Option<u64> {
+    pub(super) fn limited(&self, rule_id: &str, key: &str) -> Option<u64> {
         let now = Instant::now();
         let until = self.counters.lock().unwrap().get(&(rule_id.to_string(), key.to_string()))?.blocked_until?;
         (until > now).then(|| (until - now).as_secs().max(1))
+    }
+
+    /// The clients held back under one of `rules`, and for how many seconds more.
+    pub(super) fn held_back(&self, rules: &[&str]) -> Vec<(String, u64)> {
+        let now = Instant::now();
+        let counters = self.counters.lock().unwrap();
+        let mut out: Vec<(String, u64)> = counters
+            .iter()
+            .filter(|((rule, _), _)| rules.contains(&rule.as_str()))
+            .filter_map(|((_, key), c)| Some((key.clone(), c.blocked_until.filter(|until| *until > now)?.duration_since(now).as_secs().max(1))))
+            .collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// Hold a client back under `rule` for `secs`, on every node.
+    pub(super) fn hold(&self, rule: &str, key: &str, secs: u64) {
+        let block = Block { rule: rule.to_string(), key: key.to_string(), until: super::stats::now_secs() + secs };
+        {
+            // (room for this one, however many clients of the rate limits are counted)
+            let mut counters = self.counters.lock().unwrap();
+            if counters.len() > MAX_COUNTERS {
+                prune_counters(&mut counters, Instant::now());
+            }
+        }
+        self.absorb_blocks(std::slice::from_ref(&block));
+        if secs >= SHARED_BLOCK_SECS && self.reporting.load(Ordering::Relaxed) {
+            let mut out = self.blocks_out.lock().unwrap();
+            if out.len() < MAX_OUTBOX {
+                out.push(block);
+            }
+        }
+    }
+
+    /// What the other nodes counted of a client under `rule`; they are told
+    /// this node's count when it is near `threshold`.
+    pub(super) fn told_elsewhere(&self, rule: &str, key: &str, count: u32, threshold: u32, until: u64) -> u64 {
+        let now = super::stats::now_secs();
+        if self.reporting.load(Ordering::Relaxed) && super::fleetrate::worth_reporting(count, threshold) {
+            self.fleet.note(rule, key, count, until, now);
+        }
+        self.fleet.remote(rule, key, now)
     }
 
     /// The answer to a request had this status: counted for the rate limits
@@ -590,7 +651,17 @@ impl Waf {
     /// Clients another node put over a rate limit are over it here as well.
     pub fn absorb_blocks(&self, blocks: &[Block]) {
         let (now, unix) = (Instant::now(), super::stats::now_secs());
+        // a client held back for scraping starts over: what the nodes counted of it is done with
+        for block in blocks {
+            if let Some(rule) = super::scrapelimit::counted_as(&block.rule) {
+                self.fleet.forget(&rule, &block.key);
+                self.scrape_held_elsewhere(block, unix);
+            }
+        }
         let mut counters = self.counters.lock().unwrap();
+        if counters.len() > PRUNE_TO && !blocks.is_empty() {
+            counters.retain(|_, c| counter_lives(c, now));
+        }
         for block in blocks {
             let left = block.until.saturating_sub(unix).min(86400);
             if left == 0 || counters.len() > MAX_COUNTERS {

@@ -10,7 +10,7 @@ fucf 的人机验证（防火墙规则的 `js_challenge` / `managed_challenge`�
 | 打开网页（`Sec-Fetch-Mode: navigate`，或没有 Fetch Metadata 但 `Accept` 要 HTML） | 403 验证页，通过后自动重新加载这一页 |
 | 网页里的 `fetch` / XHR（有 `Sec-Fetch-Mode`、`X-Requested-With`，或 UA、`Accept-Language`、TLS 指纹三样都像同一个浏览器） | 403 JSON，见下面的“统一信号” |
 | WebSocket 握手 | 握手被拒（浏览器只看到连接关闭）。页面里的 fcf 脚本会去问一次，见“WebSocket” |
-| 不像浏览器的客户端（探针、RPC、API 客户端、curl） | 自动质询可疑请求永远不给它们出验证：露馅的（无头浏览器、TLS 指纹和 UA 不符、分数低于门槛）直接 403 拒绝，其余放行；在 User-Agent 里老实报上名字的，分数只在严格档算。防火墙规则写了验证的，照规则给 JSON |
+| 不像浏览器的客户端（探针、RPC、API 客户端、curl） | 自动质询可疑请求永远不给它们出验证：露馅的（无头浏览器、TLS 指纹和 UA 不符、分数低于门槛）直接 403 拒绝，其余放行；在 User-Agent 里老实报上名字的，分数只在严格档算。抓取限制（`scrape_limit`）对它们也不出验证：读页面太多时回 `429`，接口、WebSocket 和 POST 照常。防火墙规则写了验证的，照规则给 JSON |
 
 判断“像不像浏览器”不只看 `Sec-Fetch-*`：这些头好抄，但抄了也只换来一次验证，换不来放行。
 没有 Fetch Metadata 时，要 UA 是浏览器、带 `Accept-Language`、且 TLS 握手（JA4）正是 UA 自称的那个内核，才当它是浏览器。
@@ -38,7 +38,7 @@ fcf-challenge: /cdn-cgi/challenge-platform/v
 - `challenge` 是给 fcf 脚本做验证用的（`c: true` 表示要点一下，`w` 是等脚本和回答的毫秒数）。
 - `page` 是同站的独立验证页，通过后回到 `to` 指的路径（只接受本站路径，`//别的站` 一律回到 `/`）。
   没装 fcf 脚本的前端，看到 `fcf-mitigated: challenge` 时 `location.href = j.page` 就行。
-- 通过后得到 `fucf_clearance` Cookie（HttpOnly，只对当前主机名，30 分钟）。每次都要验证的规则另发一次性 Cookie，只管下一次请求。
+- 通过后得到 `fucf_clearance` Cookie（HttpOnly，只对当前主机名，30 分钟）。点过的通行还在时，页面里的脚本悄悄再过一次后台验证，得到的是另一个 `fucf_clearance_js`，只够 JS 质询用，不顶掉点过的。每次都要验证的规则另发一次性 Cookie，只管下一次请求。
 
 ## 每张票据一份脚本
 

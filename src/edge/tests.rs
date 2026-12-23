@@ -4633,6 +4633,7 @@ mod websocket;
 mod cdn;
 /// Purges that meet a fetch, cache rules, Worker caching, prefetching.
 mod cachefeatures;
+mod scraping;
 
 mod bigfiles;
 

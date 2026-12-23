@@ -260,6 +260,13 @@ impl FleetRate {
         merge(&mut self.view.lock().unwrap(), me, node, counts, now)
     }
 
+    /// A count that is done with, here and on the other nodes: told and weighed in no more.
+    pub fn forget(&self, rule: &str, key: &str) {
+        let id = (rule.to_string(), key.to_string());
+        self.hot.lock().unwrap().remove(&id);
+        self.view.lock().unwrap().remove(&id);
+    }
+
     /// The other nodes' live counts for (rule, key), unweighted.
     pub fn remote(&self, rule: &str, key: &str, now: u64) -> u64 {
         let view = self.view.lock().unwrap();
