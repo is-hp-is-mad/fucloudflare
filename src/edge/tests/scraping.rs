@@ -4,10 +4,16 @@
 use super::*;
 use axum::response::IntoResponse;
 
+/// How often a link good for one visit was opened.
+static ONE_VISIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// An origin of pages (`/p/...`), an API (`/api/...`, `/v1/...`), files and a WebSocket.
 async fn site(env: &Env) -> String {
     let app = axum::Router::new().fallback(|req: AxRequest| async move {
         let path = req.uri().path().to_string();
+        if path.starts_with("/new/verify/") {
+            ONE_VISIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if path.starts_with("/ws") {
             return StatusCode::SWITCHING_PROTOCOLS.into_response();
         }
@@ -66,6 +72,10 @@ async fn a_program_that_reads_page_after_page_is_held_back_and_its_api_calls_go_
         assert_eq!(me.get(&format!("/img/{i}"), CURL).await.status, 200);
         assert_eq!(me.ask("POST", &format!("/p/{i}"), CURL, "x").await.status, 200);
     }
+    // nor a file that is not there, whatever the site says so with
+    for i in 0..60 {
+        assert_eq!(me.get(&format!("/gone/{i}.jar.sha512"), CURL).await.status, 404);
+    }
     // nor does looking at one page again and again
     for _ in 0..40 {
         assert_eq!(me.get("/p/status", CURL).await.status, 200);
@@ -95,6 +105,7 @@ async fn a_program_that_reads_page_after_page_is_held_back_and_its_api_calls_go_
     let ws = "User-Agent: Go-http-client/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
     assert_ne!(me.get("/ws", ws).await.status, 429);
     assert_eq!(me.ask("POST", "/p/1", CURL, "x").await.status, 200);
+    assert_eq!(me.get("/gone/new.jar.sha512", CURL).await.status, 404);
     // so does a monitor's page, and a browser at the same address
     assert_eq!(me.get("/p/status", "User-Agent: Uptime-Kuma/1.23\r\n").await.status, 200);
     assert_eq!(me.get("/p/1", CHROME).await.status, 200);
@@ -127,7 +138,7 @@ async fn an_upgrade_or_an_accept_for_json_is_no_way_to_read_pages_uncounted() {
     for (n, header) in ["Upgrade: h2c", "Upgrade: websocket", "Accept: application/json"].into_iter().enumerate() {
         let me = Client(&env, [127, 0, 7, 20 + n as u8]);
         let mut read = 0;
-        while me.get(&format!("/gone/{n}/{read}"), &format!("User-Agent: curl/8.5.0\r\n{header}\r\n")).await.status == 404 {
+        while me.get(&format!("/p/{n}/{read}"), &format!("User-Agent: curl/8.5.0\r\n{header}\r\n")).await.status == 200 {
             read += 1;
             assert!(read < 40, "never held back: {header}");
         }
@@ -162,6 +173,9 @@ async fn a_browser_reads_on_after_the_check_and_clicks_when_it_goes_on_too_long(
     // the styles and pictures of the page it got to see last still come
     let part = CHROME.replace("Accept: text/html", "Accept: image/avif,*/*;q=0.8");
     assert_eq!(me.get("/img/91.png", &part).await.status, 200);
+    // a page load is stopped before the origin sees it, where nobody looked yet too: a link good for one visit stays good
+    let r = me.get("/new/verify/token", CHROME).await;
+    assert_eq!((r.status, ONE_VISIT.load(std::sync::atomic::Ordering::Relaxed)), (403, 0));
     let r = me.get("/p/91", CHROME).await;
     assert!(r.status == 403 && r.header("fcf-mitigated") == Some("challenge") && r.body.contains("\"c\":false"), "the check in the background: {} {}", r.status, r.head);
     assert_eq!(env.edge.waf.events(&zone, 1)[0].action, "js_challenge");

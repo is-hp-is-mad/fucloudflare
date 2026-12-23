@@ -18,6 +18,8 @@ pub const CLEARANCE_SECS: u64 = 1800;
 /// An origin that keeps failing is logged once per this many seconds (per zone, host and status).
 const ORIGIN_ERROR_EVERY: u64 = 60;
 pub const CLEARANCE_COOKIE: &str = "fucf_clearance";
+/// A JS challenge's pass beside one with a click, which it does not replace.
+pub const CLEARANCE_COOKIE_JS: &str = "fucf_clearance_js";
 
 /// How long the pass of a rule that challenges every time waits for its request.
 pub const ONCE_SECS: u64 = 120;
@@ -509,7 +511,7 @@ impl Waf {
         let ua = info.header("user-agent");
         info.header("cookie")
             .split(';')
-            .filter_map(|c| c.trim().strip_prefix(CLEARANCE_COOKIE)?.strip_prefix('='))
+            .filter_map(|c| c.trim().split_once('=').filter(|(name, _)| [CLEARANCE_COOKIE, CLEARANCE_COOKIE_JS].contains(name)).map(|(_, token)| token))
             .any(|token| {
                 let Some((expiry, mac)) = token.split_once('.') else { return false };
                 let Ok(expiry) = expiry.parse::<u64>() else { return false };
@@ -653,6 +655,7 @@ impl Waf {
         for block in blocks {
             if let Some(rule) = super::scrapelimit::counted_as(&block.rule) {
                 self.fleet.forget(&rule, &block.key);
+                self.scrape_held_elsewhere(block, unix);
             }
         }
         let mut counters = self.counters.lock().unwrap();

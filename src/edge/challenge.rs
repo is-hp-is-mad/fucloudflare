@@ -25,7 +25,7 @@
 //!    failing takes a sign of a driven or disguised browser. Passing sets the
 //!    clearance cookie (HttpOnly, for this zone and address).
 
-use super::waf::{Waf, CLEARANCE_COOKIE};
+use super::waf::{Waf, CLEARANCE_COOKIE, CLEARANCE_COOKIE_JS};
 use super::{bi, escape, full, Body, EdgeError, Lang, LANG_SCRIPT, PAGE_CSS, PAGE_MARK};
 use base64::Engine;
 use http_body_util::BodyExt;
@@ -1230,19 +1230,20 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
             forgive(waf, ip, ua);
             let mut resp = answer(StatusCode::OK, json!({ "ok": true }));
             let secure = if ssl { "; Secure" } else { "" };
-            // a pass with a click is the managed challenge's, good for the JS one too; one without, the JS challenge's
-            let clearance = format!(
-                "{CLEARANCE_COOKIE}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}",
-                waf.clearance_for(&ticket.zone, ip, ua, clicked),
-                super::waf::CLEARANCE_SECS,
-            );
             // the script in the site's pages passes quietly from time to time: that takes no pass with a click away
             let has_click = || {
                 let pairs = [header::USER_AGENT, header::COOKIE].map(|n| headers.get_all(&n).iter().filter_map(|v| v.to_str().ok()).map(|v| (n.to_string(), v.to_string())).collect::<Vec<_>>());
                 let info = crate::expr::ReqInfo { ip: Some(ip), headers: pairs.concat(), ..Default::default() };
                 waf.passed(&ticket.zone, &info, true)
             };
-            let mut cookies = if clicked || !has_click() { vec![clearance] } else { Vec::new() };
+            let name = if !clicked && has_click() { CLEARANCE_COOKIE_JS } else { CLEARANCE_COOKIE };
+            // a pass with a click is the managed challenge's, good for the JS one too; one without, the JS challenge's
+            let clearance = format!(
+                "{name}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}",
+                waf.clearance_for(&ticket.zone, ip, ua, clicked),
+                super::waf::CLEARANCE_SECS,
+            );
+            let mut cookies = vec![clearance];
             if let Some(rule) = ticket.once_rule() {
                 let (name, value) = waf.once_cookie(&ticket.zone, rule, ip, ua);
                 cookies.push(format!("{name}={value}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", super::waf::ONCE_SECS));
@@ -1834,12 +1835,18 @@ mod tests {
     fn passing_quietly_takes_no_pass_with_a_click_away() {
         let waf = std::sync::Arc::new(Waf::new());
         let ip: IpAddr = "198.51.100.25".parse().unwrap();
-        for (clicked, zone, cookies) in [(true, "z", 0), (false, "z", 1), (true, "another", 1)] {
+        for (clicked, zone, beside) in [(true, "z", true), (false, "z", false), (true, "another", false)] {
             let sealed = light(&waf, ip, Level::Low, None);
             let (path, body) = answer_to(&waf, &sealed, &person(), None);
             let had = format!("a=b; {CLEARANCE_COOKIE}={}", waf.clearance_for(zone, ip, CHROME, clicked));
             let (_, r, set) = post_with(&waf, ip, &path, &body, &had);
-            assert_eq!((r, set.len()), (json!({ "ok": true }), cookies), "{clicked} {zone}");
+            assert_eq!((r, set.len()), (json!({ "ok": true }), 1), "{clicked} {zone}");
+            let (name, token) = set[0].split_once('=').unwrap();
+            assert_eq!(name == CLEARANCE_COOKIE_JS, beside, "{clicked} {zone}: {name}");
+            // good for the JS challenge alone
+            let info = |cookie: String| crate::expr::ReqInfo { ip: Some(ip), headers: vec![("user-agent".into(), CHROME.into()), ("cookie".into(), cookie)], ..Default::default() };
+            let one = info(format!("{name}={}", token.split(';').next().unwrap()));
+            assert!(waf.passed("z", &one, false) && !waf.passed("z", &one, true));
         }
     }
 

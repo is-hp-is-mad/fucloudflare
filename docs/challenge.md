@@ -38,7 +38,7 @@ fcf-challenge: /cdn-cgi/challenge-platform/v
 - `challenge` 是给 fcf 脚本做验证用的（`c: true` 表示要点一下，`w` 是等脚本和回答的毫秒数）。
 - `page` 是同站的独立验证页，通过后回到 `to` 指的路径（只接受本站路径，`//别的站` 一律回到 `/`）。
   没装 fcf 脚本的前端，看到 `fcf-mitigated: challenge` 时 `location.href = j.page` 就行。
-- 通过后得到 `fucf_clearance` Cookie（HttpOnly，只对当前主机名，30 分钟）。每次都要验证的规则另发一次性 Cookie，只管下一次请求。
+- 通过后得到 `fucf_clearance` Cookie（HttpOnly，只对当前主机名，30 分钟）。点过的通行还在时，页面里的脚本悄悄再过一次后台验证，得到的是另一个 `fucf_clearance_js`，只够 JS 质询用，不顶掉点过的。每次都要验证的规则另发一次性 Cookie，只管下一次请求。
 
 ## 每张票据一份脚本
 

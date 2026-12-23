@@ -3,11 +3,12 @@
 //! is too much follows the site's own traffic and what the client did, from
 //! one minute to the next. No number is set by hand.
 //!
-//! What is counted: pages, that is `GET`s answered with HTML (`200` to `299`
-//! and `404`), per client and window of [`WINDOW`] seconds. Pages new to the
+//! What is counted: pages, that is `GET`s answered with HTML (`200` to
+//! `299`), per client and window of [`WINDOW`] seconds. Pages new to the
 //! client count, not the ones it read before, in this window or an earlier
 //! one ([`KNOWN_SECS`]): a monitor looks at the same pages all day, a scraper
-//! at new ones. An API's JSON, a WebSocket, a `POST`, a file never count.
+//! at new ones. An API's JSON, a WebSocket, a `POST`, a file, a page that is not there
+//! (`404`) never count.
 //! (Who asks for one page a thousand times is the rate limits' matter.)
 //!
 //! Who is told apart ([`Who`]):
@@ -55,7 +56,9 @@
 //! where the site gave nothing but pages lately (same host, directory and
 //! kind of name, [`shape`]) the request is stopped before it costs anything;
 //! anywhere else it goes on, and an answer that turns out to be a page is
-//! kept back then. So an API client, an agent or a download behind the
+//! kept back then. (A page load of a browser that can be shown the check is
+//! stopped at once in any case: it comes back when it passed, and a link
+//! good for one visit is not used up.) So an API client, an agent or a download behind the
 //! address of a scraper goes on, and so do the styles and pictures of the
 //! last page a person got to see. Pages the client had read before the hold
 //! go on too (a monitor's).
@@ -72,8 +75,8 @@
 //! `Block`).
 //!
 //! What it does not see: a scraper spread over many addresses that reads
-//! little from each, one that reads slowly, and one that takes a JSON API
-//! instead of the pages.
+//! little from each, one that reads slowly, and one that takes a JSON API,
+//! or answers to `POST`s, instead of the pages.
 
 use super::waf::{Verdict, Waf};
 use crate::expr::ReqInfo;
@@ -90,11 +93,9 @@ pub const MODES: [&str; 3] = ["off", "log", "on"];
 pub const SOURCE: &str = "scraping";
 /// Seconds pages are counted over.
 pub const WINDOW: u64 = 300;
-/// For how long after its last page a client's pages are remembered, and how many.
+/// For how long a client's pages are remembered (up to twice that), and half of how many.
 const KNOWN_SECS: u64 = 3600;
 const KNOWN_MAX: usize = 512;
-/// How often a held client may look at pages it knew.
-const KNOWN_WHILE_HELD: u32 = 600;
 /// The base while too little is known, and what it stays within.
 const BASE: f64 = 30.0;
 const BASE_MIN: f64 = 20.0;
@@ -230,7 +231,7 @@ fn is_a_page(status: u16, content_type: &str) -> bool {
 
 /// Does the answer tell what is to be had at the path?
 fn has_a_say(status: u16) -> bool {
-    matches!(status, 200..=299) || status == 404
+    matches!(status, 200..=299)
 }
 
 fn hashed(of: impl std::hash::Hash) -> u64 {
@@ -265,16 +266,20 @@ pub struct Watch {
     who: Who,
     page: u32,
     shape: u64,
-    /// The client can be shown the check.
+    /// The client can be shown the check, and this is a page load, that shows it.
     check: bool,
+    loads: bool,
     /// As the client sent it.
     info: ReqInfo,
 }
 
 impl Watch {
-    /// Was it answered with a page?
+    /// Was it answered with a page? Several parts of a file at once hide
+    /// what it is: where the path does not name a file, a page.
     pub fn got_a_page(&self, status: u16, content_type: &str) -> bool {
-        is_a_page(status, content_type)
+        let parts = || status == 206 && content_type.to_ascii_lowercase().starts_with("multipart/byteranges");
+        let name = || self.info.path.rsplit('/').next().and_then(|n| n.rsplit_once('.')).map_or("", |(_, kind)| kind).to_ascii_lowercase();
+        is_a_page(status, content_type) || parts() && matches!(name().as_str(), "" | "html" | "htm" | "xhtml" | "php" | "asp" | "aspx" | "jsp")
     }
 
     /// Does it ask for what a page load asks for? A call for JSON or a
@@ -476,16 +481,16 @@ struct Client {
     new: HashSet<u32>,
     /// New pages past what is remembered one by one.
     more: u32,
-    /// Pages of the windows before.
+    /// Pages it read before, the ones looked at since `since` and the ones before.
     known: HashSet<u32>,
+    older: HashSet<u32>,
+    since: u64,
     seen: u64,
     /// Held back until then (or, `logged`, only said to be), by the check
     /// with a click or without; nothing counts meanwhile.
     held: u64,
     click: bool,
     logged: bool,
-    /// How often it looked at pages it knew since then.
-    looked: u32,
 }
 
 impl Client {
@@ -494,16 +499,30 @@ impl Client {
     }
 
     fn remembered(&self) -> usize {
-        self.new.len() + self.known.len()
+        self.new.len() + self.known.len() + self.older.len()
+    }
+
+    fn remember(&mut self, page: u32, now: u64) {
+        if self.known.len() >= KNOWN_MAX || now >= self.since + KNOWN_SECS {
+            self.older = std::mem::take(&mut self.known);
+            self.since = now;
+        }
+        self.known.insert(page);
+    }
+
+    /// Did it read the page before? Then it is remembered from now on.
+    fn knows(&mut self, page: u32, now: u64) -> bool {
+        let known = self.known.contains(&page) && now < self.since + 2 * KNOWN_SECS || self.older.contains(&page) && now < self.since + KNOWN_SECS;
+        if known {
+            self.remember(page, now);
+        }
+        known
     }
 
     /// The window is over, or the client is held back: its pages are known now.
-    fn turn(&mut self) {
+    fn turn(&mut self, now: u64) {
         for page in std::mem::take(&mut self.new) {
-            if self.known.len() >= KNOWN_MAX {
-                break;
-            }
-            self.known.insert(page);
+            self.remember(page, now);
         }
         (self.started, self.more) = (0, 0);
     }
@@ -513,8 +532,13 @@ impl Client {
     }
 }
 
-/// By zone and client: how often it was held back, and when last.
+/// By zone and client (see [`strikes_as`]): how often it was held back, and when last.
 type Strikes = HashMap<(String, String), (u32, u64)>;
+
+/// What only the log said counts for the log alone.
+fn strikes_as(zone: &str, key: &str, log_only: bool) -> (String, String) {
+    (zone.to_string(), if log_only { format!("log {key}") } else { key.to_string() })
+}
 
 fn strikes_of(strikes: &Strikes, id: &(String, String), now: u64) -> u32 {
     strikes.get(id).filter(|(_, at)| at + STRIKE_SECS > now).map_or(0, |(n, _)| *n)
@@ -546,7 +570,7 @@ impl State {
                 if Class::of_key(key) == Class::Browser && c.read() > 0 {
                     zones.entry(zone.clone()).or_default().learned.visitors.add(c.read() as usize, VISITOR_BUCKETS, now);
                 }
-                c.turn();
+                c.turn(now);
             }
             now < c.seen + KNOWN_SECS
         });
@@ -616,7 +640,7 @@ impl ScrapeLimit {
         let mut out = Vec::new();
         for key in &watch.who.keys {
             let id = (zone.to_string(), key.clone());
-            let strikes = strikes_of(&state.strikes, &id, now);
+            let strikes = strikes_of(&state.strikes, &strikes_as(zone, key, log_only), now);
             let c = state.clients.entry(id).or_default();
             c.seen = now;
             // answers still under way when it was held back; not those to a browser that passed the check since
@@ -628,12 +652,12 @@ impl ScrapeLimit {
                 if class == Class::Browser && c.read() > 0 {
                     site.learned.visitors.add(c.read() as usize, VISITOR_BUCKETS, now);
                 }
-                c.turn();
+                c.turn(now);
             }
             if c.started == 0 {
                 c.started = now;
             }
-            if c.new.contains(&watch.page) || c.known.contains(&watch.page) {
+            if c.new.contains(&watch.page) || c.knows(watch.page, now) {
                 // (nothing new)
             } else if state.remembered < MAX_PAGES {
                 c.new.insert(watch.page);
@@ -657,14 +681,35 @@ impl ScrapeLimit {
     fn strike(&self, zone: &str, key: &str, click: bool, log_only: bool, now: u64) -> Option<u64> {
         let mut state = self.state.lock().unwrap();
         let id = (zone.to_string(), key.to_string());
-        let before = strikes_of(&state.strikes, &id, now);
+        let counted = strikes_as(zone, key, log_only);
+        let before = strikes_of(&state.strikes, &counted, now);
         let secs = HOLDS[(before as usize).min(HOLDS.len() - 1)];
         let c = state.clients.get_mut(&id).filter(|c| c.started != 0)?;
-        c.turn();
-        (c.held, c.click, c.logged, c.looked) = (now + secs, click, log_only, 0);
-        state.strikes.insert(id.clone(), (before + 1, now));
+        c.turn(now);
+        (c.held, c.click, c.logged) = (now + secs, click, log_only);
+        state.strikes.insert(counted, (before + 1, now));
         state.told.insert(id, (now, 0));
         Some(secs)
+    }
+
+    /// Another node (or this one: then nothing changes) holds the client back
+    /// until then: it starts over here as well, and how long it is says how
+    /// often it was.
+    fn held_elsewhere(&self, zone: &str, key: &str, click: bool, until: u64, now: u64) {
+        let Some(left) = until.checked_sub(now).filter(|s| *s > 0) else { return };
+        let mut state = self.state.lock().unwrap();
+        state.sweep(now);
+        let id = (zone.to_string(), key.to_string());
+        let c = state.clients.entry(id.clone()).or_default();
+        if until > c.held || c.logged {
+            c.turn(now);
+            (c.held, c.click, c.logged, c.seen) = (until, click, false, now);
+        }
+        let times = HOLDS.iter().position(|secs| left <= *secs).unwrap_or(HOLDS.len() - 1) as u32 + 1;
+        let before = strikes_of(&state.strikes, &id, now);
+        if times > before {
+            state.strikes.insert(id, (times, now));
+        }
     }
 
     /// May a held client have what it asks for all the same: a page it knew?
@@ -672,8 +717,7 @@ impl ScrapeLimit {
     fn asks_for_a_page(&self, zone: &str, key: &str, watch: &Watch, now: u64) -> Option<bool> {
         let mut state = self.state.lock().unwrap();
         if let Some(c) = state.clients.get_mut(&(zone.to_string(), key.to_string())) {
-            if c.known.contains(&watch.page) && c.looked < KNOWN_WHILE_HELD {
-                c.looked += 1;
+            if c.knows(watch.page, now) {
                 return None;
             }
         }
@@ -788,8 +832,13 @@ impl Waf {
         }
         let who = Who::of(info, info.ip?, |click| self.passed(&zone.zone.id, info, click));
         let tcp_ja4 = Some(info.ja4.as_str()).filter(|j| j.starts_with('t'));
+        let loads = match info.header("sec-fetch-mode") {
+            // (older browsers: by what they accept)
+            "" => info.header("accept").contains("text/html"),
+            mode => mode == "navigate",
+        };
         let check = who.pass != Pass::Click && !super::botfight::says_what_it_is(info) && super::botfight::can_show_challenge(info, tcp_ja4);
-        Some(Box::new(Watch { who, page: page_of(info), shape: shape(info), check, info: info.clone() }))
+        Some(Box::new(Watch { who, page: page_of(info), shape: shape(info), check, loads, info: info.clone() }))
     }
 
     /// Is the client held back, and may the request be for a page it is not to get?
@@ -810,7 +859,7 @@ impl Waf {
                 },
             };
             let certain = match self.scrape.asks_for_a_page(id, key, watch, super::stats::now_secs()) {
-                Some(only_pages) => only_pages && watch.takes_pages(),
+                Some(only_pages) => only_pages && watch.takes_pages() || watch.check && watch.loads,
                 None => continue,
             };
             let verdict = match watch.check {
@@ -840,12 +889,13 @@ impl Waf {
             return;
         }
         let (id, now) = (zone.zone.id.as_str(), super::stats::now_secs());
+        let page = watch.got_a_page(status, content_type);
         if kept {
-            return self.scrape.answered(id, watch, is_a_page(status, content_type), now);
+            return self.scrape.answered(id, watch, page, now);
         }
         let log_only = zone.zone.settings.scrape_limit != "on";
         let attacked = watch.info.ip.is_some_and(|ip| super::wafscore::recent(ip) > 0);
-        for count in self.scrape.count(id, watch, is_a_page(status, content_type), attacked, log_only, now) {
+        for count in self.scrape.count(id, watch, page, attacked, log_only, now) {
             let class = Class::of_key(&count.key);
             // (browsers are counted on each node alone: their counts are large, and would crowd out the rate limits')
             let elsewhere = match class {
@@ -863,6 +913,16 @@ impl Waf {
             let action = if log_only { "log" } else { watch.gets(click) };
             self.log(zone, &watch.info, ray, SOURCE, (class.name(), &explain(class, &count, elsewhere, secs)), action);
         }
+    }
+
+    /// See [`ScrapeLimit::held_elsewhere`].
+    pub(super) fn scrape_held_elsewhere(&self, block: &super::waf::Block, now: u64) {
+        let (click, zone) = match (block.rule.strip_prefix("scrape|"), block.rule.strip_prefix("scrape-click|")) {
+            (Some(zone), _) => (false, zone),
+            (_, Some(zone)) => (true, zone),
+            _ => return,
+        };
+        self.scrape.held_elsewhere(zone, &block.key, click, block.until, now);
     }
 
     /// What this node goes by in the zone at this moment, and whom it holds back.
@@ -902,7 +962,7 @@ mod tests {
 
     fn watch(ua: &str, score: i64, ip: &str, page: u32) -> Watch {
         let info = info(ua, score);
-        Watch { who: Who::of(&info, ip.parse().unwrap(), |_| false), page, shape: shape(&info), check: false, info }
+        Watch { who: Who::of(&info, ip.parse().unwrap(), |_| false), page, shape: shape(&info), check: false, loads: false, info }
     }
 
     #[test]
@@ -993,6 +1053,31 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_of_another_node_counts_here_and_what_was_only_logged_does_not() {
+        let s = ScrapeLimit::default();
+        let count = |page, log_only, now| s.count("z", &watch("curl/8", 20, "203.0.113.9", page), true, false, log_only, now).pop();
+        assert_eq!(count(1, true, T).unwrap().limit.strikes, 0);
+        s.strike("z", "p|203.0.113.9", false, true, T).unwrap();
+        assert_eq!(count(1, true, T + 100).unwrap().limit.strikes, 1);
+        let first = count(2, false, T + 100).unwrap();
+        assert_eq!(first.limit.strikes, 0, "the log held nobody back");
+        s.held_elsewhere("z", "p|203.0.113.9", false, T + 100 + 285, T + 100);
+        assert!(count(3, false, T + 101).is_none(), "held");
+        let after = count(4, false, T + 500).unwrap();
+        assert_eq!((after.read, after.limit.strikes), (1, 2), "it starts over; a hold of minutes is a second one");
+        // told again, or of its own: nothing changes
+        s.held_elsewhere("z", "p|203.0.113.9", false, T + 385, T + 384);
+        assert_eq!(count(5, false, T + 501).map(|c| (c.read, c.limit.strikes)), Some((2, 2)));
+    }
+
+    #[test]
+    fn several_parts_of_a_page_at_once_are_a_page() {
+        let at = |path: &str| Watch { info: ReqInfo { path: path.into(), ..info("x", 20) }, ..watch("x", 20, "203.0.113.9", 1) };
+        let kind = "multipart/byteranges; boundary=x";
+        assert!(at("/post/1").got_a_page(206, kind) && at("/a.html").got_a_page(206, kind) && !at("/a.pdf").got_a_page(206, kind) && !at("/post/1").got_a_page(200, kind));
+    }
+
+    #[test]
     fn who_is_counted_as_what() {
         let keys = |i: &ReqInfo, ip: &str| Who::of(i, ip.parse().unwrap(), |_| false).keys.iter().map(|k| k.split('|').take(2).collect::<Vec<_>>().join("|")).collect::<Vec<_>>();
         assert_eq!(keys(&info("curl/8", 60), "2001:db8:1:2:3::1"), ["p|2001:db8:1:2::/64"]);
@@ -1003,7 +1088,7 @@ mod tests {
         assert!(who.pass == Pass::Script && who.keys[0].starts_with("b|") && who.keys[1] == "s|203.0.113.9");
         assert!(could_be_a_page(&info("x", 20)) && !could_be_a_page(&info("x", 0)));
         assert!(!could_be_a_page(&ReqInfo { verified_crawler: true, ..info("x", 50) }));
-        assert!(is_a_page(200, "text/HTML; charset=utf-8") && is_a_page(404, "text/html") && !is_a_page(502, "text/html") && !is_a_page(200, "application/json") && !is_a_page(200, ""));
+        assert!(is_a_page(200, "text/HTML; charset=utf-8") && !is_a_page(404, "text/html") && !is_a_page(502, "text/html") && !is_a_page(200, "application/json") && !is_a_page(200, ""));
     }
 
     #[test]
@@ -1023,6 +1108,17 @@ mod tests {
         s.strike("z", "p|203.0.113.9", false, false, T + 1800).unwrap();
         let asks = |page| s.asks_for_a_page("z", "p|203.0.113.9", &watch("curl/8", 20, "203.0.113.9", page), T + 1801);
         assert_eq!((asks(3), asks(900)), (None, Some(true)), "a scraper at its address does not take its pages away");
+        // however much a scraper there reads, and not for hours after the monitor stopped looking
+        let mut c = Client::default();
+        for i in 0..5000u32 {
+            c.remember(1000 + i, T + u64::from(i));
+            assert!(i > 0 || !c.knows(7, T));
+            if i == 0 {
+                c.remember(7, T);
+            }
+            assert!(i % 60 != 0 || c.knows(7, T + u64::from(i)), "{i}");
+        }
+        assert!(c.known.len() <= KNOWN_MAX && c.older.len() <= KNOWN_MAX && !c.knows(7, T + 5000 + 2 * KNOWN_SECS));
         // what only keeps an answer from being cached makes no other page
         let at = |query: &str| page_of(&ReqInfo { query: query.into(), ..info("x", 20) });
         assert!(at("") == at("_t=1") && at("id=1&ts=5") == at("id=1&ts=6") && at("id=1") != at("id=2"));

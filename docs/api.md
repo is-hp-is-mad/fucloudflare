@@ -566,7 +566,7 @@ A User-Agent is easily written, so this is no protection against scraping: turn 
 `scrape_limit` holds back who reads far more pages than the site's visitors do. There is no number to set:
 each node works the limit out from what it sees of the site, for every page it answers.
 
-A page is a `GET` answered with HTML (`2xx` or `404`). In each 5 minutes a client's new pages count, not those it
+A page is a `GET` answered with HTML (`2xx`). In each 5 minutes a client's new pages count, not those it
 read within the last hour. An API's JSON, WebSockets, `POST`s and files are never counted.
 
 | What | How much |
@@ -594,7 +594,8 @@ client that is over it again within a day.
 
 Only pages are held back, and the answer decides what is one. Where the site gave nothing but pages in the last hour
 (same host and directory, same extension) the request is stopped at once; anywhere else it goes to the origin, and
-the answer is replaced if it is a page. So an agent, an API client or a download behind the address of a scraper goes
+the answer is replaced if it is a page (a browser's page load waits for the check first, so that a link good for one
+visit is not used up). So an agent, an API client or a download behind the address of a scraper goes
 on, and a page the client had read before does too, while an `Accept` for JSON or an `Upgrade` is no way round. An API
 that labels its data `text/html` is taken for pages.
 
@@ -605,7 +606,7 @@ stop and count as before. With `log` nobody is held back, only the event is writ
 What visitors usually read and how busy the site usually is are learned by each node for itself, count half
 after three days, and are kept over a restart (not on an accelerate node). A hold goes to the other nodes within
 about 15 seconds; so do counts near the limit. It does not see a scraper spread over many addresses that reads a
-little from each, nor one that reads slowly or takes the API instead of the pages. A node of an earlier build
+little from each, nor one that reads slowly or takes the API, or answers to `POST`s, instead of the pages. A node of an earlier build
 ignores the setting.
 
 `GET /zones/{id}/security/scraping?fleet=1` answers, per node in `by_node`: `base`, `learned`, `visitor_pages`,
