@@ -2301,8 +2301,8 @@ const SEC_WHY = [
   [/no TLS fingerprint/, "读不到 TLS 指纹"], [/an old or bare TLS handshake/, "老旧或过于简单的 TLS 握手"],
   [/the address's threat score of (\d+)/, "IP 威胁分 $1"], [/HTTP\/1\.1 over TLS/, "HTTPS 上用 HTTP/1.1"], [/no (Accept(?:-\w+)?)/g, "没有 $1"]];
 const SEC_SCRAPE = { program: "程序抓取页面", browser: "浏览器抓取页面", address: "同一 IP 的多个浏览器抓取页面" };
-const SEC_SCRAPED = [[/(\d+) different pages/, "$1 个不同的页面"], [/ and (\d+) repeats/, "，重复 $1 次"], [/ and (\d+) on other nodes/, "，其他节点上还有 $1 个"], [/ in (\d+) minutes, limit (\d+)/, "（$1 分钟内），上限 $2"],
-  [/ \(base (\d+)/, "（基准 $1"], [/site at ([\d.]+) times its usual peak/, "站点是平时高峰的 $1 倍"], [/attacked just now/, "刚刚攻击过"], [/held back (\d+) times in a day/, "一天内已被限制 $1 次"], [/\): held back for (\d+) s$/, "），停 $1 秒"],
+const SEC_SCRAPED = [[/(\d+) new pages/, "$1 个新页面"], [/ and (\d+) on other nodes/, "，其他节点上还有 $1 个"], [/ in (\d+) minutes, limit (\d+)/, "（$1 分钟内），上限 $2"],
+  [/ \(base (\d+)/, "（基准 $1"], [/site at ([\d.]+) times its usual peak/, "站点是平时高峰的 $1 倍"], [/attacked lately/, "最近攻击过"], [/held back (\d+) times in a day/, "一天内已被限制 $1 次"], [/\): held back for (\d+) s$/, "），停 $1 秒"],
   [/held back for (\d+) s more/, "还要停 $1 秒"], [/(\d+) requests stopped/, "又拦下 $1 个请求"]];
 const secWhy = d => {
   if (LANG === "en" || !d) return d;
@@ -2336,7 +2336,7 @@ const SCRAPE_CLASS = { program: "程序", browser: "浏览器", address: "同一
 //   limits: { program, browser, address }, held: [{ class, address, seconds }] }], nodes }: what each node goes by now
 function scrapeLimitCard(z) {
   const mode = z.settings.scrape_limit || "off";
-  const head = setRow("限制大量抓取页面", "谁在 5 分钟里读的不同页面远远超过这个站的正常访客，就先停它一会儿。上限不用填，按每个节点自己看到的流量随时算：平时访客读多少页，上限就跟着定；站点比平时忙，上限自动收紧，闲下来再放宽；刚攻击过的、一天里反复超限的更严。超限的程序收到 429 和等待时间，浏览器做一次后台验证就能接着看，再超才要点一下。第一次停 1 分钟，再犯依次是 5、15、60 分钟。只数网页：接口、WebSocket、POST、文件和反复看同一页的监控都不受影响，正规搜索引擎、节点自己的 IP 和“跳过”规则放行的也不算。",
+  const head = setRow("限制大量抓取页面", "谁在 5 分钟里读的新页面远远超过这个站的正常访客，就先停它一会儿。上限不用填，按每个节点自己看到的流量随时算：平时访客读多少页，上限就跟着定；站点比平时忙，上限自动收紧，闲下来再放宽；最近攻击过的、一天里反复超限的更严。超限的程序收到 429 和等待时间，浏览器做一次后台验证就能接着看，再超才要点一下。第一次停 1 分钟，再犯依次是 5、15、60 分钟。只数网页，也只停网页：接口、WebSocket、POST、文件和反复看同一批页面的监控不受影响，哪怕和抓取的程序用同一个 IP。正规搜索引擎、节点自己的 IP 和“跳过”规则放行的也不算。",
     sel("scrape_limit", mode, [["off", "关闭"], ["log", "仅记录"], ["on", "开启"]], "限制大量抓取页面"));
   return card("抓取限制", "", head) + (mode === "off" ? "" : later("scraping-" + z.id, async () => scrapeLimitHtml(await fleetGet(`/zones/${z.id}/security/scraping?fleet=1`).catch(e => ({ error: e.message })))));
 }
@@ -2348,9 +2348,9 @@ function scrapeLimitHtml(r) {
   // one client is held on every node: said once, with the longest wait
   const by = new Map();
   for (const h of held) { const k = h.class + "|" + h.address, had = by.get(k); if (!had || had.seconds < h.seconds) by.set(k, h); }
-  return card("现在的上限", "", `<p class="hint">每 5 分钟能读多少个不同的页面。各节点按自己看到的流量算，打开这个页面时才去问。</p>` + fleetMiss(r.nodes) + table([
+  return card("现在的上限", "", `<p class="hint">每 5 分钟能读多少个新页面，读过的再看不算。各节点按自己看到的流量算，打开这个页面时才去问。</p>` + fleetMiss(r.nodes) + table([
     { label: "节点", cls: "nw", fmt: n => esc(n.node) }, { label: "程序", cls: "num", fmt: n => lim(n, "program") }, { label: "浏览器", cls: "num", fmt: n => lim(n, "browser") }, { label: "同一 IP 的浏览器", cls: "num", fmt: n => lim(n, "address") },
-    { label: "最近 5 分钟的页面数", cls: "num", fmt: n => num(n.pages) }, { label: "平时的高峰", cls: "num", fmt: n => num(n.usual_pages) },
+    { label: "最近 5 分钟的页面数", cls: "num", fmt: n => num(n.pages) }, { label: "平时的高峰", cls: "num", fmt: n => n.usual_pages == null ? "还不清楚" : num(n.usual_pages) },
     { label: "依据", fmt: n => `<div>${n.learned ? `多数访客读 ${num(n.visitor_pages)} 页以内` : "访客还少，先用默认值"}</div>` + (n.pressure > 1 ? `<div>现在是平时高峰的 ${esc(n.pressure)} 倍，已收紧</div>` : "") },
   ], rows, null, "") + (by.size ? table([
     { label: "正在限制", fmt: h => `<span class="mono">${esc(h.address)}</span>` }, { label: "类型", cls: "nw", fmt: h => esc(SCRAPE_CLASS[h.class] || h.class) }, { label: "还剩", cls: "num", fmt: h => `${num(Math.ceil(h.seconds / 60))} 分钟` },
@@ -6773,15 +6773,16 @@ const I18N_EN = {
   "自动质询可疑请求": "Challenge suspicious requests automatically",
   "抓取限制": "Scraping limit",
   "限制大量抓取页面": "Limit mass page reading",
-  "谁在 5 分钟里读的不同页面远远超过这个站的正常访客，就先停它一会儿。上限不用填，按每个节点自己看到的流量随时算：平时访客读多少页，上限就跟着定；站点比平时忙，上限自动收紧，闲下来再放宽；刚攻击过的、一天里反复超限的更严。超限的程序收到 429 和等待时间，浏览器做一次后台验证就能接着看，再超才要点一下。第一次停 1 分钟，再犯依次是 5、15、60 分钟。只数网页：接口、WebSocket、POST、文件和反复看同一页的监控都不受影响，正规搜索引擎、节点自己的 IP 和“跳过”规则放行的也不算。": "Whoever reads far more different pages in 5 minutes than the site's normal visitors is held back for a while. There is no limit to fill in: each node works it out all the time from the traffic it sees. It follows how many pages visitors usually read, tightens when the site is busier than usual and loosens again when it calms down, and is stricter for who attacked just now or went over it again within a day. A program over the limit gets a 429 with how long to wait; a browser passes a check in the background and reads on, and only has to click if it goes over again. The first hold lasts 1 minute, the next ones 5, 15 and 60. Only pages count: APIs, WebSockets, POSTs, files and a monitor watching one page are not affected; real search engines, the nodes' own addresses and whoever a Skip rule lets through are left out too.",
+  "谁在 5 分钟里读的新页面远远超过这个站的正常访客，就先停它一会儿。上限不用填，按每个节点自己看到的流量随时算：平时访客读多少页，上限就跟着定；站点比平时忙，上限自动收紧，闲下来再放宽；最近攻击过的、一天里反复超限的更严。超限的程序收到 429 和等待时间，浏览器做一次后台验证就能接着看，再超才要点一下。第一次停 1 分钟，再犯依次是 5、15、60 分钟。只数网页，也只停网页：接口、WebSocket、POST、文件和反复看同一批页面的监控不受影响，哪怕和抓取的程序用同一个 IP。正规搜索引擎、节点自己的 IP 和“跳过”规则放行的也不算。": "Whoever reads far more new pages in 5 minutes than the site's normal visitors is held back for a while. There is no limit to fill in: each node works it out all the time from the traffic it sees. It follows how many pages visitors usually read, tightens when the site is busier than usual and loosens again when it calms down, and is stricter for who attacked lately or went over it again within a day. A program over the limit gets a 429 with how long to wait; a browser passes a check in the background and reads on, and only has to click if it goes over again. The first hold lasts 1 minute, the next ones 5, 15 and 60. Only pages count, and only pages are held back: APIs, WebSockets, POSTs, files and a monitor watching the same pages are not affected, not even behind the same IP as a scraper. Real search engines, the nodes' own addresses and whoever a Skip rule lets through are left out too.",
   "仅记录": "Log only",
   "现在的上限": "The limits right now",
   "读不到各节点的上限": "Cannot read the nodes' limits",
-  "每 5 分钟能读多少个不同的页面。各节点按自己看到的流量算，打开这个页面时才去问。": "How many different pages may be read in 5 minutes. Each node works it out from the traffic it sees, and is asked only when this page is opened.",
+  "每 5 分钟能读多少个新页面，读过的再看不算。各节点按自己看到的流量算，打开这个页面时才去问。": "How many new pages may be read in 5 minutes; looking at one again does not count. Each node works it out from the traffic it sees, and is asked only when this page is opened.",
   "程序": "Program",
   "同一 IP 的浏览器": "Browsers of one IP",
   "最近 5 分钟的页面数": "Pages in the last 5 minutes",
   "平时的高峰": "Usual peak",
+  "还不清楚": "not known yet",
   "依据": "Based on",
   "浏览器": "Browser",
   "多数访客读 {} 页以内": "most visitors read {} pages or fewer",

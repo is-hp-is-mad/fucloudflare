@@ -566,28 +566,41 @@ A User-Agent is easily written, so this is no protection against scraping: turn 
 `scrape_limit` holds back who reads far more pages than the site's visitors do. There is no number to set:
 each node works the limit out from what it sees of the site, for every page it answers.
 
-A page is a `GET` answered with HTML (`2xx` or `404`). In each 5 minutes a client's different pages count one
-each, the same page again a twentieth. An API's JSON, WebSockets, `POST`s and files are never counted.
+A page is a `GET` answered with HTML (`2xx` or `404`). In each 5 minutes a client's new pages count, not those it
+read within the last hour. An API's JSON, WebSockets, `POST`s and files are never counted.
 
 | What | How much |
 | --- | --- |
 | base | three times what 95 in 100 visitors read in 5 minutes, at least 20, at most 60; 30 until 50 visits were seen |
-| the site is busy | divided by how many times its usual peak it is now, up to 4 (a site under 100 pages in 5 minutes on the node never is) |
-| the client | halved if the managed ruleset caught the address attacking in the last minutes, halved again for each time it was held back within a day (at most twice) |
-| at least | 5 |
+| the site is busy | divided by how many times its usual peak it is now, up to 4 (never for a site under 100 pages in 5 minutes on the node, nor before the node saw about two hours of visits) |
+| the client | halved if the managed ruleset caught the address attacking lately, halved again for each time it was held back within a day (at most twice) |
+| at least | 10 |
 
 That is a program's limit (one that says what it is, or with a bot score under 35), counted by address (IPv6: `/64`).
-A browser gets three times as much, counted by address and User-Agent, and all browsers of an address without a
-pass together twelve times. The reputation of an address does not matter here.
+Browsers may read more:
+
+| Who | Times a program's limit |
+| --- | --- |
+| a browser (address and User-Agent) | 3 |
+| all browsers of an address without a pass | 12 |
+| a browser that passed the JS check | 9 |
+| all browsers of an address that passed it | 36 |
+| all browsers of an address that clicked | 36 |
 
 Over the limit a program gets `429` with `Retry-After`; a browser the JS check, which it passes in the
-background and then has three times as much again before one that asks for a click (after that, no limit for as
-long as the pass is good). A hold lasts 60 seconds, then 300, 900 and 3600 for a client that is over it again
-within a day. While it lasts, requests that look like an API's (an `Accept` for JSON, a path with `api`, `rpc`
-or `graphql` in it, `.json`, `.xml`, `.txt`) go on, unless pages were what the client got that way.
+background; one that had passed it (the script in the pages may have done so on the first one) the check that asks
+for a click; those that clicked and still go over, `429`. A hold lasts 60 seconds, then 300, 900 and 3600 for a
+client that is over it again within a day.
+
+Only pages are held back, and the answer decides what is one. Where the site gave nothing but pages in the last hour
+(same host and directory, same extension) the request is stopped at once; anywhere else it goes to the origin, and
+the answer is replaced if it is a page. So an agent, an API client or a download behind the address of a scraper goes
+on, and a page the client had read before does too, while an `Accept` for JSON or an `Upgrade` is no way round. An API
+that labels its data `text/html` is taken for pages.
 
 Left out: verified search engine crawlers, the fleet's own nodes, `/cdn-cgi/` and `/.well-known/`, and what a
-firewall `skip` rule lets through. With `log` nobody is held back, only the event is written.
+firewall `skip` rule lets through. It comes after the firewall rules, the rate limits and the managed ruleset, which
+stop and count as before. With `log` nobody is held back, only the event is written.
 
 What visitors usually read and how busy the site usually is are learned by each node for itself, count half
 after three days, and are kept over a restart (not on an accelerate node). A hold goes to the other nodes within
@@ -596,7 +609,7 @@ little from each, nor one that reads slowly or takes the API instead of the page
 ignores the setting.
 
 `GET /zones/{id}/security/scraping?fleet=1` answers, per node in `by_node`: `base`, `learned`, `visitor_pages`,
-`usual_pages`, `pages` (the last 5 minutes), `pressure`, `limits` (`program`, `browser`, `address`, for a client
+`usual_pages` (null until it is known), `pages` (the last 5 minutes), `pressure`, `limits` (`program`, `browser`, `address`, for a client
 that did nothing wrong) and `held` (`class`, `address`, `seconds` left).
 
 A challenged request that is not a page load (`Sec-Fetch-Mode` other than `navigate`, or an `Accept`

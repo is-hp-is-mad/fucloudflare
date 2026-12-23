@@ -31,13 +31,13 @@ test("nothing the edge says stays English", () => {
 
 test("the scraping limit says in Chinese who read how much, and why the limit is what it is", () => {
   const zh = words("zh");
-  assert.equal(zh("Page scraping (program): 9 different pages and 40 repeats and 12 on other nodes in 5 minutes, limit 8 (base 30, site at 2.0 times its usual peak, attacked just now, held back 1 times in a day): held back for 300 s"),
-    "程序抓取页面：9 个不同的页面，重复 40 次，其他节点上还有 12 个（5 分钟内），上限 8（基准 30，站点是平时高峰的 2.0 倍，刚刚攻击过，一天内已被限制 1 次），停 300 秒");
+  assert.equal(zh("Page scraping (program): 9 new pages and 12 on other nodes in 5 minutes, limit 8 (base 30, site at 2.0 times its usual peak, attacked lately, held back 1 times in a day): held back for 300 s"),
+    "程序抓取页面：9 个新页面，其他节点上还有 12 个（5 分钟内），上限 8（基准 30，站点是平时高峰的 2.0 倍，最近攻击过，一天内已被限制 1 次），停 300 秒");
   assert.equal(zh("Page scraping (browser): held back for 42 s more, 17 requests stopped"), "浏览器抓取页面：还要停 42 秒，又拦下 17 个请求");
   // every piece src/edge/scrapelimit.rs puts together is in the first text above
   const rust = readFileSync(new URL("../../src/edge/scrapelimit.rs", import.meta.url), "utf8");
   const said = rust.slice(rust.indexOf("fn explain("), rust.indexOf("impl Waf {"));
-  assert.equal([...said.matchAll(/push_str\(/g)].length, 7, "a new piece needs its Chinese in SEC_SCRAPED");
+  assert.equal([...said.matchAll(/push_str\(/g)].length, 6, "a new piece needs its Chinese in SEC_SCRAPED");
 });
 
 test("the nodes' limits: a table, and each held client once", () => {
@@ -54,5 +54,6 @@ test("the nodes' limits: a table, and each held client once", () => {
   assert.match(out, /程序\|4 分钟/);
   assert.ok(!out.includes("<b>|"), "names are escaped");
   assert.match(show({ by_node: [node("au")] }), /现在没有谁被限制/);
+  assert.match(show({ by_node: [node("au", { usual_pages: null })] }), /\|3\|还不清楚\|/);
   assert.match(show({ error: "x<y" }), /x&#60;y/);
 });

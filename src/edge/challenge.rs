@@ -1236,7 +1236,13 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
                 waf.clearance_for(&ticket.zone, ip, ua, clicked),
                 super::waf::CLEARANCE_SECS,
             );
-            let mut cookies = vec![clearance];
+            // the script in the site's pages passes quietly from time to time: that takes no pass with a click away
+            let has_click = || {
+                let pairs = [header::USER_AGENT, header::COOKIE].map(|n| headers.get_all(&n).iter().filter_map(|v| v.to_str().ok()).map(|v| (n.to_string(), v.to_string())).collect::<Vec<_>>());
+                let info = crate::expr::ReqInfo { ip: Some(ip), headers: pairs.concat(), ..Default::default() };
+                waf.passed(&ticket.zone, &info, true)
+            };
+            let mut cookies = if clicked || !has_click() { vec![clearance] } else { Vec::new() };
             if let Some(rule) = ticket.once_rule() {
                 let (name, value) = waf.once_cookie(&ticket.zone, rule, ip, ua);
                 cookies.push(format!("{name}={value}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", super::waf::ONCE_SECS));
@@ -1739,8 +1745,15 @@ mod tests {
 
     /// The edge's answer to `body` sent to `path`, from the browser of [`chrome_headers`] at `ip`.
     fn post(waf: &std::sync::Arc<Waf>, ip: IpAddr, path: &str, body: &Value) -> (StatusCode, Value, Vec<String>) {
+        post_with(waf, ip, path, body, "")
+    }
+
+    fn post_with(waf: &std::sync::Arc<Waf>, ip: IpAddr, path: &str, body: &Value, cookie: &str) -> (StatusCode, Value, Vec<String>) {
         let mut req = Request::builder().method(Method::POST).uri(path).body(full(body.to_string())).unwrap();
         *req.headers_mut() = chrome_headers();
+        if !cookie.is_empty() {
+            req.headers_mut().insert(header::COOKIE, cookie.parse().unwrap());
+        }
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let resp = rt.block_on(answer_of(waf.clone(), ip, true, req, "ray".into()));
         let cookies = resp.headers().get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap().to_string()).collect();
@@ -1815,6 +1828,19 @@ mod tests {
         let old = old.seal(&waf);
         assert_eq!(post(&waf, ip, &format!("{ANSWER_BASE}/abcdef/{old}"), &body).1["code"], "stale");
         assert_eq!(stage_script(&waf, ip, &chrome_headers(), &old).status(), StatusCode::GONE);
+    }
+
+    #[test]
+    fn passing_quietly_takes_no_pass_with_a_click_away() {
+        let waf = std::sync::Arc::new(Waf::new());
+        let ip: IpAddr = "198.51.100.25".parse().unwrap();
+        for (clicked, zone, cookies) in [(true, "z", 0), (false, "z", 1), (true, "another", 1)] {
+            let sealed = light(&waf, ip, Level::Low, None);
+            let (path, body) = answer_to(&waf, &sealed, &person(), None);
+            let had = format!("a=b; {CLEARANCE_COOKIE}={}", waf.clearance_for(zone, ip, CHROME, clicked));
+            let (_, r, set) = post_with(&waf, ip, &path, &body, &had);
+            assert_eq!((r, set.len()), (json!({ "ok": true }), cookies), "{clicked} {zone}");
+        }
     }
 
     #[test]

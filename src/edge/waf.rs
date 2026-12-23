@@ -76,7 +76,7 @@ pub struct Event {
 }
 
 /// What the edge should do with a request.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
     Pass,
     /// A firewall `skip` rule matched: everything after it is skipped, the
@@ -591,6 +591,13 @@ impl Waf {
     /// Hold a client back under `rule` for `secs`, on every node.
     pub(super) fn hold(&self, rule: &str, key: &str, secs: u64) {
         let block = Block { rule: rule.to_string(), key: key.to_string(), until: super::stats::now_secs() + secs };
+        {
+            // (room for this one, however many clients of the rate limits are counted)
+            let mut counters = self.counters.lock().unwrap();
+            if counters.len() > MAX_COUNTERS {
+                prune_counters(&mut counters, Instant::now());
+            }
+        }
         self.absorb_blocks(std::slice::from_ref(&block));
         if secs >= SHARED_BLOCK_SECS && self.reporting.load(Ordering::Relaxed) {
             let mut out = self.blocks_out.lock().unwrap();
@@ -642,6 +649,12 @@ impl Waf {
     /// Clients another node put over a rate limit are over it here as well.
     pub fn absorb_blocks(&self, blocks: &[Block]) {
         let (now, unix) = (Instant::now(), super::stats::now_secs());
+        // a client held back for scraping starts over: what the nodes counted of it is done with
+        for block in blocks {
+            if let Some(rule) = super::scrapelimit::counted_as(&block.rule) {
+                self.fleet.forget(&rule, &block.key);
+            }
+        }
         let mut counters = self.counters.lock().unwrap();
         if counters.len() > PRUNE_TO && !blocks.is_empty() {
             counters.retain(|_, c| counter_lives(c, now));
@@ -865,10 +878,6 @@ impl Waf {
 
         if dry {
             return Verdict::Pass;
-        }
-        // 2c. who read too many pages (crate::edge::scrapelimit)
-        if let Some(verdict) = self.scraper(zone, info, tcp_ja4, ray) {
-            return verdict;
         }
         // 3. rate limits
         if let Some(ip) = info.ip {

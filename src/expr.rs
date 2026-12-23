@@ -70,8 +70,6 @@ pub struct ReqInfo {
     pub ai_crawler: Option<&'static crate::edge::aibots::AiCrawler>,
     /// A search engine crawler from its own network (crate::edge::reputation).
     pub verified_crawler: bool,
-    /// The address is one of the fleet's own nodes.
-    pub from_fleet: bool,
 }
 
 impl ReqInfo {

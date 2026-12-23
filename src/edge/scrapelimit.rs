@@ -4,53 +4,72 @@
 //! one minute to the next. No number is set by hand.
 //!
 //! What is counted: pages, that is `GET`s answered with HTML (`200` to `299`
-//! and `404`), per client and window of [`WINDOW`] seconds. Different pages
-//! count one each; the same page again counts a [`REPEATS`]th, so a monitor
-//! that looks at one page every few seconds is nobody's scraper. An API's
-//! JSON, a WebSocket, a `POST`, a file are never counted: an agent, a
-//! webhook or an API client is not in here at all, however busy it is.
+//! and `404`), per client and window of [`WINDOW`] seconds. Pages new to the
+//! client count, not the ones it read before, in this window or an earlier
+//! one ([`KNOWN_SECS`]): a monitor looks at the same pages all day, a scraper
+//! at new ones. An API's JSON, a WebSocket, a `POST`, a file never count.
+//! (Who asks for one page a thousand times is the rate limits' matter.)
 //!
 //! Who is told apart ([`Who`]):
 //! - a program, by its address (IPv6: /64): it says so in its User-Agent, or
 //!   scores as one (see super::botscore);
-//! - a browser, or what looks like one, by address and User-Agent, and all
-//!   those without a pass at one address together (for a script that takes a
-//!   new User-Agent for every page).
+//! - a browser, or what looks like one, by address and User-Agent; and all
+//!   the browsers of one address together, for a script that takes a new
+//!   User-Agent for every page.
 //!
 //! Never counted nor held: search engines on their own networks, the fleet's
-//! own nodes, whoever a firewall `skip` rule lets through, who passed the
-//! check with a click.
+//! own nodes, whoever a firewall `skip` rule lets through.
 //!
-//! How much is allowed ([`limits`]), for a program in [`WINDOW`] seconds:
+//! How much is allowed ([`limit`]), for a program in [`WINDOW`] seconds:
 //!
 //! ```text
 //! base      three times what all but the busiest twentieth of the site's
 //!           visitors read (95th percentile), 20 to 60; 30 while too few
 //!           visitors were seen to say
 //! traffic   divided by how many times its usual peak the site is busy now
-//!           (1 to 4): a quiet site can spare the pages, a busy one cannot
-//! abuse     halved for an address the managed ruleset caught attacking just
-//!           now, and again for each time it was held back today (at most
+//!           (1 to 4), once the usual peak is known: a quiet site can spare
+//!           the pages, a busy one cannot
+//! abuse     halved for an address the managed ruleset caught attacking
+//!           lately, and again for each time it was held back today (at most
 //!           twice)
-//! floor     never under 5
+//! floor     never under 10
 //! ```
 //!
-//! A browser gets three times that, an address of browsers twelve times. The
-//! reputation of an address does not count: only what it does.
+//! ```text
+//! a program                                                     1 x
+//! a browser                                                     3 x
+//! ... that passed the check, with or without a click            9 x
+//! all browsers of an address without a pass, together          12 x
+//! all browsers of an address that passed the check             36 x
+//! ... all that passed it with a click                          36 x
+//! ```
 //!
-//! What a client over its limit gets: a program `429` with `Retry-After`, a
-//! browser the JS check it passes in the background (then three times as much
-//! again before the check that asks for a click). For 1 minute, then 5, 15
-//! and 60 for whoever comes back over the limit within a day. Only for pages:
-//! a call that looks like one of an API's ([`asks_an_api`]) goes on, unless
-//! what the client fetched that way were pages.
+//! What a client over its limit gets, for the pages it asks for: a program
+//! `429` with `Retry-After`; a browser the JS check it passes in the
+//! background; one that had passed it, the check that asks for a click; those
+//! that clicked and still read hundreds of pages, `429`. For 1 minute, then
+//! 5, 15 and 60 for whoever comes back over the limit within a day.
+//!
+//! Only pages are kept back ([`Waf::scraper`]). A request does not say
+//! whether it is for one, and one that does may lie, so the answer decides:
+//! where the site gave nothing but pages lately (same host, directory and
+//! kind of name, [`shape`]) the request is stopped before it costs anything;
+//! anywhere else it goes on, and an answer that turns out to be a page is
+//! kept back then. So an API client, an agent or a download behind the
+//! address of a scraper goes on, and so do the styles and pictures of the
+//! last page a person got to see. Pages the client had read before the hold
+//! go on too (a monitor's).
+//!
+//! It comes after the firewall rules, rate limits and the managed ruleset:
+//! what those would have stopped, logged or counted, they do.
 //!
 //! Learned per node and zone ([`Learned`]): each node sees its own share of
 //! the visitors. The past counts for less the older it is (half after
 //! [`HALF_LIFE`]), and is kept over a restart. A flood cannot teach the node
 //! that floods are usual: the base stays within its bounds, and one window
-//! counts at most twice the usual peak. Counts and holds go to the other
-//! nodes the way those of the rate limits do (super::fleetrate, `Block`).
+//! counts at most twice the usual peak. Holds, and the counts of programs, go
+//! to the other nodes the way those of the rate limits do (super::fleetrate,
+//! `Block`).
 //!
 //! What it does not see: a scraper spread over many addresses that reads
 //! little from each, one that reads slowly, and one that takes a JSON API
@@ -71,16 +90,16 @@ pub const MODES: [&str; 3] = ["off", "log", "on"];
 pub const SOURCE: &str = "scraping";
 /// Seconds pages are counted over.
 pub const WINDOW: u64 = 300;
-/// The same page this many times counts as one more page.
-const REPEATS: u32 = 20;
+/// For how long after its last page a client's pages are remembered, and how many.
+const KNOWN_SECS: u64 = 3600;
+const KNOWN_MAX: usize = 512;
+/// How often a held client may look at pages it knew.
+const KNOWN_WHILE_HELD: u32 = 600;
 /// The base while too little is known, and what it stays within.
 const BASE: f64 = 30.0;
 const BASE_MIN: f64 = 20.0;
 const BASE_MAX: f64 = 60.0;
-const FLOOR: f64 = 5.0;
-/// What a browser, and all the browsers of an address, may read more than a program.
-const BROWSER: f64 = 3.0;
-const ADDRESS: f64 = 12.0;
+const FLOOR: f64 = 10.0;
 /// Pages of the whole site per window that are never called busy.
 const USUAL_MIN: f64 = 100.0;
 /// How much a busy site divides the limits by at most.
@@ -96,19 +115,28 @@ const WINDOWS_MIN: f32 = 24.0;
 /// Bounds of what is kept.
 const MAX_CLIENTS: usize = 20_000;
 const MAX_PAGES: usize = 1_000_000;
+/// ... of the shapes of paths, per zone, and for how long what one answered counts.
+const MAX_SHAPES: usize = 4096;
+const SHAPE_SECS: u64 = 3600;
 const SWEEP_SECS: u64 = 60;
 /// Refused requests of one client are logged once in this many seconds.
 const TELL_SECS: u64 = 60;
 
 // ------------------------------------------------------------- who reads --
 
-/// How the client is counted.
+/// How the client is counted, by the letter its key starts with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
+    /// `p|address`
     Program,
+    /// `b|address|browser`
     Browser,
-    /// The browsers of one address without a pass, together.
+    /// `a|address`: the browsers of one address without a pass, together.
     Address,
+    /// `s|address`: those that passed the check.
+    Passed,
+    /// `c|address`: those that passed it with a click.
+    Clicked,
 }
 
 impl Class {
@@ -116,7 +144,7 @@ impl Class {
         match self {
             Class::Program => "program",
             Class::Browser => "browser",
-            Class::Address => "address",
+            Class::Address | Class::Passed | Class::Clicked => "address",
         }
     }
 
@@ -124,7 +152,20 @@ impl Class {
         match key.as_bytes().first() {
             Some(b'p') => Class::Program,
             Some(b'a') => Class::Address,
+            Some(b's') => Class::Passed,
+            Some(b'c') => Class::Clicked,
             _ => Class::Browser,
+        }
+    }
+
+    /// What it may read more than a program (`passed`: the check).
+    fn times(self, passed: bool) -> f64 {
+        match self {
+            Class::Program => 1.0,
+            Class::Browser if passed => 9.0,
+            Class::Browser => 3.0,
+            Class::Address => 12.0,
+            Class::Passed | Class::Clicked => 36.0,
         }
     }
 }
@@ -138,8 +179,7 @@ enum Pass {
 }
 
 struct Who {
-    /// What it is counted under: `p|address`, or `b|address|browser` and,
-    /// without a pass, `a|address`.
+    /// What it is counted under (see [`Class`]).
     keys: Vec<String>,
     pass: Pass,
 }
@@ -147,12 +187,6 @@ struct Who {
 impl Who {
     fn of(info: &ReqInfo, ip: IpAddr, passed: impl Fn(bool) -> bool) -> Who {
         let at = address(ip);
-        if super::botfight::says_what_it_is(info) || info.bot_score < 35 {
-            // (a browser of low score that passed the check is a browser)
-            if !passed(false) {
-                return Who { keys: vec![format!("p|{at}")], pass: Pass::None };
-            }
-        }
         let pass = if passed(true) {
             Pass::Click
         } else if passed(false) {
@@ -160,10 +194,14 @@ impl Who {
         } else {
             Pass::None
         };
-        let mut keys = vec![format!("b|{at}|{}", super::challenge::ua_digest(info.header("user-agent")))];
-        if pass == Pass::None {
-            keys.push(format!("a|{at}"));
-        }
+        let browser = || format!("b|{at}|{}", super::challenge::ua_digest(info.header("user-agent")));
+        let keys = match pass {
+            // (a browser of low score that passed the check is a browser)
+            Pass::None if super::botfight::says_what_it_is(info) || info.bot_score < 35 => vec![format!("p|{at}")],
+            Pass::None => vec![browser(), format!("a|{at}")],
+            Pass::Script => vec![browser(), format!("s|{at}")],
+            Pass::Click => vec![format!("c|{at}")],
+        };
         Who { keys, pass }
     }
 }
@@ -179,45 +217,92 @@ fn address(ip: IpAddr) -> String {
     }
 }
 
-/// A request that could be for a page. Without a score it is the edge's own.
+/// A request that could be answered with a page. Without a score it is the edge's own.
 fn could_be_a_page(info: &ReqInfo) -> bool {
-    info.method == "GET"
-        && info.bot_score != 0
-        && !info.verified_crawler
-        && !info.from_fleet
-        && info.header("upgrade").is_empty()
-        && !info.path.starts_with("/cdn-cgi/")
-        && !info.path.starts_with("/.well-known/")
-}
-
-/// Does the request look like a call to an API, or for something that is no
-/// page, by what it asks for? Easily written, so it holds only while the
-/// answers are none (see [`Client::disguised`]).
-pub fn asks_an_api(info: &ReqInfo) -> bool {
-    let accept = info.header("accept").to_ascii_lowercase();
-    if ["json", "event-stream", "application/xml", "grpc"].iter().any(|t| accept.contains(t)) && !accept.contains("html") {
-        return true;
-    }
-    let path = info.path.to_ascii_lowercase();
-    path == "/robots.txt"
-        || path == "/favicon.ico"
-        || path.split('/').any(|s| matches!(s, "api" | "rpc" | "graphql"))
-        || [".json", ".xml", ".rss", ".atom", ".txt"].iter().any(|e| path.ends_with(e))
+    info.method == "GET" && info.bot_score != 0 && !info.verified_crawler && !info.path.starts_with("/cdn-cgi/") && !info.path.starts_with("/.well-known/")
 }
 
 /// Is the answer a page?
 fn is_a_page(status: u16, content_type: &str) -> bool {
     let kind = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    (matches!(status, 200..=299) || status == 404) && (kind == "text/html" || kind == "application/xhtml+xml")
+    has_a_say(status) && (kind == "text/html" || kind == "application/xhtml+xml")
 }
 
-/// A request to be counted once its answer is there (see [`Waf::watch`]).
+/// Does the answer tell what is to be had at the path?
+fn has_a_say(status: u16) -> bool {
+    matches!(status, 200..=299) || status == 404
+}
+
+fn hashed(of: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    of.hash(&mut h);
+    h.finish()
+}
+
+/// Parameters that only keep an answer from being cached: a monitor's page
+/// is the same page with them.
+const CACHE_BUSTERS: &[&str] = &["_", "_t", "ts", "timestamp", "cb", "cachebust", "cache_bust", "cachebuster", "nocache", "rand", "uptime_kuma_cachebuster"];
+
+/// The page a request is for.
+fn page_of(info: &ReqInfo) -> u32 {
+    let query: Vec<&str> = info.query.split('&').filter(|p| !p.is_empty() && !CACHE_BUSTERS.contains(&p.split('=').next().unwrap_or("").to_ascii_lowercase().as_str())).collect();
+    hashed((&info.host, &info.path, query)) as u32
+}
+
+/// Paths that are likely answered alike: the same host and directory (parts
+/// with digits taken for one another), the same extension of the name.
+fn shape(info: &ReqInfo) -> u64 {
+    let path = info.path.strip_suffix('/').unwrap_or(&info.path);
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let dir: Vec<&str> = dir.split('/').map(|part| if part.bytes().any(|b| b.is_ascii_digit()) { "#" } else { part }).collect();
+    let kind = name.rsplit_once('.').map(|(_, kind)| kind.to_ascii_lowercase()).filter(|k| k.len() <= 8).unwrap_or_default();
+    hashed((&info.host, dir, kind))
+}
+
+/// A request that may get a page, held against the limit once it is answered (see [`Waf::watch`]).
 pub struct Watch {
     who: Who,
     page: u32,
-    api: bool,
+    shape: u64,
+    /// The client can be shown the check.
+    check: bool,
     /// As the client sent it.
     info: ReqInfo,
+}
+
+impl Watch {
+    /// Was it answered with a page?
+    pub fn got_a_page(&self, status: u16, content_type: &str) -> bool {
+        is_a_page(status, content_type)
+    }
+
+    /// Does it ask for what a page load asks for? A call for JSON or a
+    /// WebSocket's handshake is judged by its answer in any case.
+    fn takes_pages(&self) -> bool {
+        let accept = self.info.header("accept");
+        self.info.header("upgrade").is_empty() && (accept.is_empty() || accept.starts_with("*/*") || accept.contains("text/html"))
+    }
+
+    /// What the client gets while it is held back, as the security events call it.
+    fn gets(&self, click: bool) -> &'static str {
+        match (self.check, click) {
+            (false, _) => "block",
+            (true, false) => "js_challenge",
+            (true, true) => "managed_challenge",
+        }
+    }
+}
+
+/// The client is held back (see [`Waf::scraper`]).
+pub struct Held {
+    key: String,
+    left: u64,
+    click: bool,
+    /// What it gets in place of a page.
+    pub verdict: Verdict,
+    /// Pages are all there is where it asks: it gets that at once.
+    pub certain: bool,
 }
 
 // ---------------------------------------------------------- what is usual --
@@ -292,15 +377,20 @@ impl Learned {
 
     /// The site's usual peak, in pages per window.
     fn usual(&self) -> f64 {
-        match self.traffic.weight() >= WINDOWS_MIN {
+        match self.knows_the_traffic() {
             true => TRAFFIC_STEP.powi(self.traffic.p95() as i32).max(USUAL_MIN),
             false => USUAL_MIN,
         }
     }
 
+    /// Were enough windows seen to say what is usual?
+    fn knows_the_traffic(&self) -> bool {
+        self.traffic.weight() >= WINDOWS_MIN
+    }
+
     fn window_over(&mut self, pages: u32, now: u64) {
         // (a flood counts as twice the usual at most)
-        let pages = f64::from(pages).min(2.0 * self.usual());
+        let pages = if self.knows_the_traffic() { f64::from(pages).min(2.0 * self.usual()) } else { f64::from(pages) };
         self.traffic.add(traffic_bucket(pages), TRAFFIC_BUCKETS, now);
     }
 }
@@ -312,9 +402,27 @@ struct Zone {
     window: u64,
     now: u32,
     before: u32,
+    /// When a page, and when something else, was last to be had at paths of a shape.
+    shapes: HashMap<u64, (u64, u64)>,
 }
 
 impl Zone {
+    fn answered(&mut self, shape: u64, page: bool, now: u64) {
+        if self.shapes.len() >= MAX_SHAPES && !self.shapes.contains_key(&shape) {
+            self.shapes.retain(|_, (a, b)| (*a).max(*b) + SHAPE_SECS > now);
+            if self.shapes.len() >= MAX_SHAPES {
+                self.shapes.clear();
+            }
+        }
+        let seen = self.shapes.entry(shape).or_default();
+        *(if page { &mut seen.0 } else { &mut seen.1 }) = now;
+    }
+
+    /// Only pages were to be had there lately.
+    fn only_pages(&self, shape: u64, now: u64) -> bool {
+        self.shapes.get(&shape).is_some_and(|(page, other)| page + SHAPE_SECS > now && other + SHAPE_SECS <= now)
+    }
+
     fn turn(&mut self, now: u64) {
         let window = now / WINDOW;
         if window == self.window {
@@ -335,6 +443,9 @@ impl Zone {
 
     /// How many times its usual peak the site is busy.
     fn pressure(&self, now: u64) -> f64 {
+        if !self.learned.knows_the_traffic() {
+            return 1.0;
+        }
         (self.pages(now) / self.learned.usual()).clamp(1.0, PRESSURE_MAX)
     }
 }
@@ -353,40 +464,52 @@ pub struct Limit {
 pub fn limit(class: Class, passed: bool, base: f64, pressure: f64, attacked: bool, strikes: u32) -> Limit {
     let halved = u32::from(attacked) + strikes.min(2);
     let program = (base / pressure.max(1.0) / f64::from(1u32 << halved)).max(FLOOR);
-    let times = match class {
-        Class::Program => 1.0,
-        Class::Browser if passed => BROWSER * BROWSER,
-        Class::Browser => BROWSER,
-        Class::Address => ADDRESS,
-    };
-    Limit { pages: (program * times).round() as u32, base, pressure, attacked, strikes }
+    Limit { pages: (program * class.times(passed)).round() as u32, base, pressure, attacked, strikes }
 }
 
 // ------------------------------------------------------------ the counts --
 
+#[derive(Default)]
 struct Client {
+    /// The window under way (0: none), and the pages new to the client in it.
     started: u64,
-    pages: HashSet<u32>,
-    /// Different pages past what is remembered one by one.
+    new: HashSet<u32>,
+    /// New pages past what is remembered one by one.
     more: u32,
-    repeats: u32,
-    /// Pages it got by requests that looked like an API's.
-    disguised: u32,
-    /// Counted again from then on (a zone that only logs).
-    quiet: u64,
+    /// Pages of the windows before.
+    known: HashSet<u32>,
+    seen: u64,
+    /// Held back until then (or, `logged`, only said to be), by the check
+    /// with a click or without; nothing counts meanwhile.
+    held: u64,
+    click: bool,
+    logged: bool,
+    /// How often it looked at pages it knew since then.
+    looked: u32,
 }
 
 impl Client {
-    fn new(now: u64) -> Client {
-        Client { started: now, pages: HashSet::new(), more: 0, repeats: 0, disguised: 0, quiet: 0 }
-    }
-
-    fn different(&self) -> u32 {
-        self.pages.len() as u32 + self.more
-    }
-
     fn read(&self) -> u32 {
-        self.different() + self.repeats / REPEATS
+        self.new.len() as u32 + self.more
+    }
+
+    fn remembered(&self) -> usize {
+        self.new.len() + self.known.len()
+    }
+
+    /// The window is over, or the client is held back: its pages are known now.
+    fn turn(&mut self) {
+        for page in std::mem::take(&mut self.new) {
+            if self.known.len() >= KNOWN_MAX {
+                break;
+            }
+            self.known.insert(page);
+        }
+        (self.started, self.more) = (0, 0);
+    }
+
+    fn is_over(&self, now: u64) -> bool {
+        self.started != 0 && now >= self.started + WINDOW
     }
 }
 
@@ -401,7 +524,7 @@ fn strikes_of(strikes: &Strikes, id: &(String, String), now: u64) -> u32 {
 struct State {
     /// By zone and key (see [`Who::keys`]).
     clients: HashMap<(String, String), Client>,
-    /// Pages remembered one by one, over all clients (about: set right by each sweep).
+    /// Pages remembered one by one, over all clients (about: each sweep sets it right).
     remembered: usize,
     zones: HashMap<String, Zone>,
     strikes: Strikes,
@@ -419,25 +542,28 @@ impl State {
         self.swept = now;
         let zones = &mut self.zones;
         self.clients.retain(|(zone, key), c| {
-            let live = now < c.started + WINDOW || now < c.quiet;
-            if !live && Class::of_key(key) == Class::Browser && c.different() > 0 {
-                zones.entry(zone.clone()).or_default().learned.visitors.add(c.different() as usize, VISITOR_BUCKETS, now);
+            if c.is_over(now) {
+                if Class::of_key(key) == Class::Browser && c.read() > 0 {
+                    zones.entry(zone.clone()).or_default().learned.visitors.add(c.read() as usize, VISITOR_BUCKETS, now);
+                }
+                c.turn();
             }
-            live
+            now < c.seen + KNOWN_SECS
         });
         if self.clients.len() >= MAX_CLIENTS {
             // a flood of clients: those who read least go, down to well below the bound
-            let mut reads: Vec<u32> = self.clients.values().map(Client::read).collect();
+            let weight = |c: &Client| c.remembered() as u32 + c.more;
+            let mut reads: Vec<u32> = self.clients.values().map(weight).collect();
             let gone = self.clients.len() - MAX_CLIENTS / 4 * 3;
             let (_, least, _) = reads.select_nth_unstable(gone - 1);
             let (least, mut gone) = (*least, gone);
             self.clients.retain(|_, c| {
-                let go = gone > 0 && c.read() <= least;
+                let go = gone > 0 && weight(c) <= least;
                 gone -= usize::from(go);
                 !go
             });
         }
-        self.remembered = self.clients.values().map(|c| c.pages.len()).sum();
+        self.remembered = self.clients.values().map(Client::remembered).sum();
         self.strikes.retain(|_, (_, at)| *at + STRIKE_SECS > now);
         self.told.retain(|_, (at, _)| *at + HOLDS[3] > now);
         if self.strikes.len() > MAX_CLIENTS {
@@ -453,10 +579,7 @@ impl State {
 struct Count {
     key: String,
     read: u32,
-    different: u32,
-    repeats: u32,
-    disguised: bool,
-    started: u64,
+    until: u64,
     limit: Limit,
 }
 
@@ -471,70 +594,90 @@ struct Saved {
 }
 
 impl ScrapeLimit {
-    /// A page went out: counted for the site and for whoever read it.
-    fn count(&self, zone: &str, watch: &Watch, attacked: bool, now: u64) -> Vec<Count> {
+    /// Whether an answer was a page is remembered for the shape of its path.
+    fn answered(&self, zone: &str, watch: &Watch, page: bool, now: u64) {
+        self.state.lock().unwrap().zones.entry(zone.to_string()).or_default().answered(watch.shape, page, now);
+    }
+
+    /// An answer ([`ScrapeLimit::answered`]): a page counts for the site and for whoever read it.
+    fn count(&self, zone: &str, watch: &Watch, page: bool, attacked: bool, log_only: bool, now: u64) -> Vec<Count> {
         let mut state = self.state.lock().unwrap();
         state.sweep(now);
         let state = &mut *state;
         let site = state.zones.entry(zone.to_string()).or_default();
+        site.answered(watch.shape, page, now);
+        if !page {
+            return Vec::new();
+        }
         site.turn(now);
         site.now = site.now.saturating_add(1);
         let (base, pressure) = (site.learned.base(), site.pressure(now));
-        if watch.who.pass == Pass::Click {
-            return Vec::new();
-        }
+        let passed = watch.who.pass != Pass::None;
         let mut out = Vec::new();
         for key in &watch.who.keys {
             let id = (zone.to_string(), key.clone());
             let strikes = strikes_of(&state.strikes, &id, now);
-            let c = state.clients.entry(id).or_insert_with(|| Client::new(now));
-            if now < c.quiet {
+            let c = state.clients.entry(id).or_default();
+            c.seen = now;
+            // answers still under way when it was held back; not those to a browser that passed the check since
+            let class = Class::of_key(key);
+            if now < c.held && c.logged == log_only && (c.click || !passed || class != Class::Browser) {
                 continue;
             }
-            let class = Class::of_key(key);
-            if now >= c.started + WINDOW {
-                if class == Class::Browser && c.different() > 0 {
-                    site.learned.visitors.add(c.different() as usize, VISITOR_BUCKETS, now);
+            if c.is_over(now) {
+                if class == Class::Browser && c.read() > 0 {
+                    site.learned.visitors.add(c.read() as usize, VISITOR_BUCKETS, now);
                 }
-                *c = Client::new(now);
+                c.turn();
             }
-            if c.pages.contains(&watch.page) {
-                c.repeats = c.repeats.saturating_add(1);
+            if c.started == 0 {
+                c.started = now;
+            }
+            if c.new.contains(&watch.page) || c.known.contains(&watch.page) {
+                // (nothing new)
             } else if state.remembered < MAX_PAGES {
-                c.pages.insert(watch.page);
+                c.new.insert(watch.page);
                 state.remembered += 1;
             } else {
                 c.more = c.more.saturating_add(1);
             }
-            c.disguised += u32::from(watch.api);
             out.push(Count {
                 key: key.clone(),
                 read: c.read(),
-                different: c.different(),
-                repeats: c.repeats,
-                disguised: c.disguised * 2 >= c.read(),
-                started: c.started,
-                limit: limit(class, watch.who.pass == Pass::Script, base, pressure, attacked, strikes),
+                until: c.started + WINDOW,
+                limit: limit(class, passed, base, pressure, attacked, strikes),
             });
         }
         out
     }
 
-    /// The client is over its limit: it starts over, one strike more. For how
-    /// long it is held back; None when another request of its just was the one.
-    fn strike(&self, zone: &str, count: &Count, log_only: bool, now: u64) -> Option<u64> {
+    /// The client is over its limit: one strike more, and it starts over
+    /// after. For how long it is held back; None when another request of its
+    /// just was the one.
+    fn strike(&self, zone: &str, key: &str, click: bool, log_only: bool, now: u64) -> Option<u64> {
         let mut state = self.state.lock().unwrap();
-        let id = (zone.to_string(), count.key.clone());
-        let c = state.clients.get_mut(&id).filter(|c| c.started == count.started && c.read() >= count.read)?;
-        *c = Client::new(now);
+        let id = (zone.to_string(), key.to_string());
         let before = strikes_of(&state.strikes, &id, now);
         let secs = HOLDS[(before as usize).min(HOLDS.len() - 1)];
-        if log_only {
-            state.clients.get_mut(&id)?.quiet = now + secs;
-        }
+        let c = state.clients.get_mut(&id).filter(|c| c.started != 0)?;
+        c.turn();
+        (c.held, c.click, c.logged, c.looked) = (now + secs, click, log_only, 0);
         state.strikes.insert(id.clone(), (before + 1, now));
         state.told.insert(id, (now, 0));
         Some(secs)
+    }
+
+    /// May a held client have what it asks for all the same: a page it knew?
+    /// Else, whether there are only pages where it asks.
+    fn asks_for_a_page(&self, zone: &str, key: &str, watch: &Watch, now: u64) -> Option<bool> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(c) = state.clients.get_mut(&(zone.to_string(), key.to_string())) {
+            if c.known.contains(&watch.page) && c.looked < KNOWN_WHILE_HELD {
+                c.looked += 1;
+                return None;
+            }
+        }
+        Some(state.zones.get(zone).is_some_and(|site| site.only_pages(watch.shape, now)))
     }
 
     /// A request of a held client was stopped: how many were since the last
@@ -562,7 +705,7 @@ impl ScrapeLimit {
             "base": base.round(),
             "learned": site.learned.visitor().is_some(),
             "visitor_pages": site.learned.visitor(),
-            "usual_pages": site.learned.usual().round(),
+            "usual_pages": site.learned.knows_the_traffic().then(|| site.learned.usual().round()),
             "pages": site.pages(now).round(),
             "pressure": (pressure * 10.0).round() / 10.0,
             "limits": { "program": pages(Class::Program), "browser": pages(Class::Browser), "address": pages(Class::Address) },
@@ -608,18 +751,16 @@ fn held(zone: &str) -> String {
 fn held_click(zone: &str) -> String {
     format!("scrape-click|{zone}")
 }
-/// ... of a client whose API calls were for pages.
-fn held_all(zone: &str) -> String {
-    format!("scrape-all|{zone}")
+/// Whose counts the nodes have done with when the client is held back: the
+/// name they go by, where `rule` is one of the above.
+pub(super) fn counted_as(rule: &str) -> Option<String> {
+    rule.strip_prefix("scrape|").or_else(|| rule.strip_prefix("scrape-click|")).map(held)
 }
 
 /// Why, for the security events.
 fn explain(class: Class, count: &Count, elsewhere: u64, secs: u64) -> String {
     let l = &count.limit;
-    let mut s = format!("Page scraping ({}): {} different pages", class.name(), count.different);
-    if count.repeats >= REPEATS {
-        s.push_str(&format!(" and {} repeats", count.repeats));
-    }
+    let mut s = format!("Page scraping ({}): {} new pages", class.name(), count.read);
     if elsewhere > 0 {
         s.push_str(&format!(" and {elsewhere} on other nodes"));
     }
@@ -628,7 +769,7 @@ fn explain(class: Class, count: &Count, elsewhere: u64, secs: u64) -> String {
         s.push_str(&format!(", site at {:.1} times its usual peak", l.pressure));
     }
     if l.attacked {
-        s.push_str(", attacked just now");
+        s.push_str(", attacked lately");
     }
     if l.strikes > 0 {
         s.push_str(&format!(", held back {} times in a day", l.strikes));
@@ -638,98 +779,88 @@ fn explain(class: Class, count: &Count, elsewhere: u64, secs: u64) -> String {
 }
 
 impl Waf {
-    /// A client held back for scraping, and the request is for a page.
-    pub(super) fn scraper(&self, zone: &ZoneSnap, info: &ReqInfo, tcp_ja4: Option<&str>, ray: &str) -> Option<Verdict> {
-        if zone.zone.settings.scrape_limit != "on" || !could_be_a_page(info) {
-            return None;
-        }
-        let ip = info.ip?;
-        let id = zone.zone.id.as_str();
-        let who = Who::of(info, ip, |click| self.passed(id, info, click));
-        if who.pass == Pass::Click {
-            return None;
-        }
-        let api = asks_an_api(info);
-        for key in &who.keys {
-            let click = self.limited(&held_click(id), key);
-            let left = match click {
-                Some(left) => left,
-                None if who.pass == Pass::None => match self.limited(&held(id), key) {
-                    Some(left) => left,
-                    None => continue,
-                },
-                None => continue,
-            };
-            if api && self.limited(&held_all(id), key).is_none() {
-                continue;
-            }
-            let class = Class::of_key(key);
-            let check = !super::botfight::says_what_it_is(info) && super::botfight::can_show_challenge(info, tcp_ja4);
-            let action = match (check, click.is_some()) {
-                (false, _) => "block",
-                (true, false) => "js_challenge",
-                (true, true) => "managed_challenge",
-            };
-            if let Some(n) = self.scrape.tell(id, key, super::stats::now_secs()) {
-                let what = format!("Page scraping ({}): held back for {left} s more, {n} requests stopped", class.name());
-                self.log(zone, info, ray, SOURCE, (class.name(), &what), action);
-            }
-            return Some(match check {
-                true => Verdict::Challenge { click: click.is_some(), once: None },
-                false => Verdict::RateLimited { retry_after: left },
-            });
-        }
-        None
-    }
-
-    /// What to count of a request once it is answered, where the zone limits
+    /// A request that may be answered with a page, where the zone limits
     /// scraping. To be asked with the request as the client sent it, and not
-    /// for one a `skip` rule let through.
+    /// for one a `skip` rule let through or one of the fleet's own nodes.
     pub fn watch(&self, zone: &ZoneSnap, info: &ReqInfo) -> Option<Box<Watch>> {
         if zone.zone.settings.scrape_limit == "off" || !could_be_a_page(info) {
             return None;
         }
         let who = Who::of(info, info.ip?, |click| self.passed(&zone.zone.id, info, click));
-        let page = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::hash::DefaultHasher::new();
-            (&info.host, &info.path, &info.query).hash(&mut h);
-            h.finish() as u32
-        };
-        Some(Box::new(Watch { who, page, api: asks_an_api(info), info: info.clone() }))
+        let tcp_ja4 = Some(info.ja4.as_str()).filter(|j| j.starts_with('t'));
+        let check = who.pass != Pass::Click && !super::botfight::says_what_it_is(info) && super::botfight::can_show_challenge(info, tcp_ja4);
+        Some(Box::new(Watch { who, page: page_of(info), shape: shape(info), check, info: info.clone() }))
+    }
+
+    /// Is the client held back, and may the request be for a page it is not to get?
+    pub fn scraper(&self, zone: &ZoneSnap, watch: &Watch) -> Option<Held> {
+        if zone.zone.settings.scrape_limit != "on" {
+            return None;
+        }
+        let id = zone.zone.id.as_str();
+        let (script, click) = (held(id), held_click(id));
+        for key in &watch.who.keys {
+            let (left, click) = match self.limited(&click, key) {
+                Some(left) => (left, true),
+                // (who passed the check since is through)
+                None if watch.who.pass == Pass::Script => continue,
+                None => match self.limited(&script, key) {
+                    Some(left) => (left, false),
+                    None => continue,
+                },
+            };
+            let certain = match self.scrape.asks_for_a_page(id, key, watch, super::stats::now_secs()) {
+                Some(only_pages) => only_pages && watch.takes_pages(),
+                None => continue,
+            };
+            let verdict = match watch.check {
+                true => Verdict::Challenge { click, once: None },
+                false => Verdict::RateLimited { retry_after: left },
+            };
+            return Some(Held { key: key.clone(), left, click, verdict, certain });
+        }
+        None
+    }
+
+    /// A held client's request was stopped, or its page kept back.
+    pub fn scraper_stopped(&self, zone: &ZoneSnap, watch: &Watch, held: &Held, ray: &str) {
+        let id = zone.zone.id.as_str();
+        if let Some(n) = self.scrape.tell(id, &held.key, super::stats::now_secs()) {
+            let class = Class::of_key(&held.key);
+            let what = format!("Page scraping ({}): held back for {} s more, {n} requests stopped", class.name(), held.left);
+            self.log(zone, &watch.info, ray, SOURCE, (class.name(), &what), watch.gets(held.click));
+        }
     }
 
     /// The answer to a watched request: a page counts, and the client that is
-    /// over its limit with it is held back from its next request on.
-    pub fn page_read(&self, zone: &ZoneSnap, watch: &Watch, status: u16, content_type: &str, ray: &str) {
-        if !is_a_page(status, content_type) {
+    /// over its limit with it is held back from its next one on. One that was
+    /// `kept` from the client counts for nobody.
+    pub fn page_read(&self, zone: &ZoneSnap, watch: &Watch, status: u16, content_type: &str, kept: bool, ray: &str) {
+        if !has_a_say(status) {
             return;
         }
         let (id, now) = (zone.zone.id.as_str(), super::stats::now_secs());
+        if kept {
+            return self.scrape.answered(id, watch, is_a_page(status, content_type), now);
+        }
+        let log_only = zone.zone.settings.scrape_limit != "on";
         let attacked = watch.info.ip.is_some_and(|ip| super::wafscore::recent(ip) > 0);
-        let rule = held(id);
-        for count in self.scrape.count(id, watch, attacked, now) {
-            let elsewhere = self.told_elsewhere(&rule, &count.key, count.read, count.limit.pages, count.started + WINDOW);
+        for count in self.scrape.count(id, watch, is_a_page(status, content_type), attacked, log_only, now) {
+            let class = Class::of_key(&count.key);
+            // (browsers are counted on each node alone: their counts are large, and would crowd out the rate limits')
+            let elsewhere = match class {
+                Class::Program => self.told_elsewhere(&held(id), &count.key, count.read, count.limit.pages, count.until),
+                _ => 0,
+            };
             if !super::fleetrate::over(count.read, elsewhere, count.limit.pages) {
                 continue;
             }
-            let log_only = zone.zone.settings.scrape_limit != "on";
-            let Some(secs) = self.scrape.strike(id, &count, log_only, now) else { continue };
-            let class = Class::of_key(&count.key);
             let click = watch.who.pass == Pass::Script;
+            let Some(secs) = self.scrape.strike(id, &count.key, click, log_only, now) else { continue };
             if !log_only {
-                let rule = if click { held_click(id) } else { rule.clone() };
-                self.hold(&rule, &count.key, secs);
-                if count.disguised {
-                    self.hold(&held_all(id), &count.key, secs);
-                }
+                self.hold(&if click { held_click(id) } else { held(id) }, &count.key, secs);
             }
-            let action = match class {
-                _ if log_only => "log",
-                Class::Program => "block",
-                _ if click => "managed_challenge",
-                _ => "js_challenge",
-            };
+            let action = if log_only { "log" } else { watch.gets(click) };
             self.log(zone, &watch.info, ray, SOURCE, (class.name(), &explain(class, &count, elsewhere, secs)), action);
         }
     }
@@ -771,7 +902,7 @@ mod tests {
 
     fn watch(ua: &str, score: i64, ip: &str, page: u32) -> Watch {
         let info = info(ua, score);
-        Watch { who: Who::of(&info, ip.parse().unwrap(), |_| false), page, api: false, info }
+        Watch { who: Who::of(&info, ip.parse().unwrap(), |_| false), page, shape: shape(&info), check: false, info }
     }
 
     #[test]
@@ -780,10 +911,11 @@ mod tests {
         assert_eq!(pages(Class::Program, false, 30.0, 1.0, false, 0), 30);
         assert_eq!(pages(Class::Program, false, 30.0, 2.0, false, 0), 15);
         assert_eq!(pages(Class::Program, false, 60.0, 1.0, true, 1), 15);
-        assert_eq!(pages(Class::Program, false, 30.0, 4.0, true, 9), 5, "the floor");
+        assert_eq!(pages(Class::Program, false, 30.0, 4.0, true, 9), 10, "the floor");
         assert_eq!(pages(Class::Browser, false, 30.0, 1.0, false, 0), 90);
         assert_eq!(pages(Class::Browser, true, 30.0, 1.0, false, 0), 270);
         assert_eq!(pages(Class::Address, false, 20.0, 1.0, false, 0), 240);
+        assert_eq!((pages(Class::Passed, true, 30.0, 1.0, false, 0), pages(Class::Clicked, true, 30.0, 1.0, true, 0)), (1080, 540));
     }
 
     #[test]
@@ -820,10 +952,16 @@ mod tests {
     fn a_busy_site_tightens_and_calms_down_again() {
         let s = ScrapeLimit::default();
         let t = T / WINDOW * WINDOW;
-        for i in 0..200u32 {
-            s.count("z", &watch("Mozilla/5.0 Firefox/132.0", 70, &format!("198.51.{}.{}", i / 200, i % 200), 1), false, t + 10);
+        // how busy it usually is has to be known first: 100 pages is as good as nothing
+        assert_eq!(s.view("z", t)["usual_pages"], Value::Null);
+        for _ in 0..24 {
+            assert_eq!(s.state.lock().unwrap().zones.get_mut("z").unwrap().pressure(t), 1.0);
+            s.state.lock().unwrap().zones.get_mut("z").unwrap().learned.window_over(20, t);
         }
-        let last = s.count("z", &watch("curl/8", 20, "203.0.113.9", 1), false, t + 10).remove(0);
+        for i in 0..200u32 {
+            s.count("z", &watch("Mozilla/5.0 Firefox/132.0", 70, &format!("198.51.{}.{}", i / 200, i % 200), 1), true, false, false, t + 10);
+        }
+        let last = s.count("z", &watch("curl/8", 20, "203.0.113.9", 1), true, false, false, t + 10).remove(0);
         assert_eq!(last.key, "p|203.0.113.9");
         assert!((last.limit.pressure - 2.01).abs() < 0.01 && last.limit.pages == 15, "{:?}", last.limit);
         let v = s.view("z", t + 10);
@@ -835,6 +973,8 @@ mod tests {
         assert_eq!(s.view("z", t + 3 * WINDOW)["pages"], json!(0.0));
         // the visitors' windows were learned when they were over, the program's was not
         assert_eq!(s.state.lock().unwrap().zones["z"].learned.visitors.weight(), 200.0);
+        assert_eq!(s.state.lock().unwrap().clients.len(), 401, "what they read is remembered for an hour");
+        s.view("z", t + KNOWN_SECS + 100);
         assert!(s.state.lock().unwrap().clients.is_empty());
     }
 
@@ -843,10 +983,11 @@ mod tests {
         let s = ScrapeLimit::default();
         let mut held = Vec::new();
         for (n, at) in [(0u32, T), (1, T + 400), (2, T + 2000), (3, T + 5000), (4, T + 9000), (5, T + 9000 + STRIKE_SECS)] {
-            let count = s.count("z", &watch("curl/8", 20, "203.0.113.9", n), false, at).remove(0);
+            let count = s.count("z", &watch("curl/8", 20, "203.0.113.9", n), true, false, false, at).remove(0);
             assert_eq!(count.limit.strikes, if n == 5 { 0 } else { n });
-            held.push(s.strike("z", &count, false, at).unwrap());
-            assert_eq!(s.strike("z", &count, false, at), None, "two requests at once are one time over");
+            held.push(s.strike("z", &count.key, false, false, at).unwrap());
+            assert!(s.count("z", &watch("curl/8", 20, "203.0.113.9", 99), true, false, false, at + 1).is_empty(), "answers under way when it was held back");
+            assert_eq!(s.strike("z", &count.key, false, false, at), None, "two requests at once are one time over");
         }
         assert_eq!(held, [60, 300, 900, 3600, 3600, 60]);
     }
@@ -859,34 +1000,60 @@ mod tests {
         assert_eq!(keys(&info("Mozilla/5.0 Firefox/132.0", 60), "203.0.113.9"), ["b|203.0.113.9", "a|203.0.113.9"]);
         // a browser of low score that passed the check is one
         let who = Who::of(&info("Mozilla/5.0 Firefox/132.0", 20), "203.0.113.9".parse().unwrap(), |click| !click);
-        assert!(who.pass == Pass::Script && who.keys.len() == 1 && who.keys[0].starts_with("b|"));
-        for (path, accept, api) in [
-            ("/api/x", "*/*", true),
-            ("/feed.xml", "", true),
-            ("/v2/rpc", "", true),
-            ("/apiary", "*/*", false),
-            ("/", "text/html,application/json", false),
-            ("/", "application/json", true),
-        ] {
-            let mut i = info("x", 20);
-            i.path = path.into();
-            i.headers.push(("accept".into(), accept.into()));
-            assert_eq!(asks_an_api(&i), api, "{path} {accept}");
-        }
+        assert!(who.pass == Pass::Script && who.keys[0].starts_with("b|") && who.keys[1] == "s|203.0.113.9");
         assert!(could_be_a_page(&info("x", 20)) && !could_be_a_page(&info("x", 0)));
-        assert!(!could_be_a_page(&ReqInfo { from_fleet: true, ..info("x", 20) }) && !could_be_a_page(&ReqInfo { verified_crawler: true, ..info("x", 50) }));
+        assert!(!could_be_a_page(&ReqInfo { verified_crawler: true, ..info("x", 50) }));
         assert!(is_a_page(200, "text/HTML; charset=utf-8") && is_a_page(404, "text/html") && !is_a_page(502, "text/html") && !is_a_page(200, "application/json") && !is_a_page(200, ""));
+    }
+
+    #[test]
+    fn a_monitor_that_reads_the_same_pages_all_day_never_goes_over_and_reads_on_while_held() {
+        let s = ScrapeLimit::default();
+        let read = |page, now| s.count("z", &watch("Uptime-Kuma/1.23", 20, "203.0.113.9", page), true, false, false, now).remove(0);
+        for page in 0..25 {
+            read(page, T);
+        }
+        // 25 pages every 20 seconds, for half an hour
+        for at in (20..1800).step_by(20) {
+            for page in 0..25 {
+                let count = read(page, T + at);
+                assert!(count.read <= 25, "{at}: {}", count.read);
+            }
+        }
+        s.strike("z", "p|203.0.113.9", false, false, T + 1800).unwrap();
+        let asks = |page| s.asks_for_a_page("z", "p|203.0.113.9", &watch("curl/8", 20, "203.0.113.9", page), T + 1801);
+        assert_eq!((asks(3), asks(900)), (None, Some(true)), "a scraper at its address does not take its pages away");
+        // what only keeps an answer from being cached makes no other page
+        let at = |query: &str| page_of(&ReqInfo { query: query.into(), ..info("x", 20) });
+        assert!(at("") == at("_t=1") && at("id=1&ts=5") == at("id=1&ts=6") && at("id=1") != at("id=2"));
+    }
+
+    #[test]
+    fn where_only_pages_are_to_be_had_is_learned_from_the_answers() {
+        let of = |path: &str| shape(&ReqInfo { path: path.into(), ..info("x", 20) });
+        assert!(of("/post/1") == of("/post/hello") && of("/u/17/a") == of("/u/4/b/") && of("/post/1") != of("/post/1.png") && of("/post/1") != of("/v1/items"));
+        let mut z = Zone::default();
+        z.answered(1, true, T);
+        assert!(z.only_pages(1, T) && !z.only_pages(2, T), "never seen: the answer will tell");
+        z.answered(1, false, T);
+        assert!(!z.only_pages(1, T + 10) && !z.only_pages(1, T + SHAPE_SECS + 1));
+        z.answered(1, true, T + SHAPE_SECS);
+        assert!(z.only_pages(1, T + SHAPE_SECS + 1), "nothing but pages for an hour");
+        for i in 0..2 * MAX_SHAPES as u64 {
+            z.answered(i, true, T);
+        }
+        assert!(z.shapes.len() <= MAX_SHAPES);
     }
 
     #[test]
     fn a_flood_of_clients_drops_the_ones_that_read_least() {
         let s = ScrapeLimit::default();
         for page in 0..10 {
-            s.count("z", &watch("curl/8", 20, "203.0.113.9", page), false, T);
+            s.count("z", &watch("curl/8", 20, "203.0.113.9", page), true, false, false, T);
         }
         for i in 0..(MAX_CLIENTS as u32 + 100) {
             let ip = std::net::Ipv4Addr::from(0x0a00_0000 + i).to_string();
-            s.count("z", &watch("curl/8", 20, &ip, 1), false, T);
+            s.count("z", &watch("curl/8", 20, &ip, 1), true, false, false, T);
         }
         let state = s.state.lock().unwrap();
         assert!(state.clients.len() <= MAX_CLIENTS, "{}", state.clients.len());
