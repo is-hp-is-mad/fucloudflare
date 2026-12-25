@@ -561,14 +561,20 @@ impl Waf {
         self.pair_tokens(zone_id, info, managed).into_iter().filter(|(made, _)| made.v6 != ip.is_ipv6()).collect()
     }
 
-    /// The same for those earned over the family it comes by, each once.
-    pub(super) fn own_pairs(&self, zone_id: &str, info: &ReqInfo, managed: bool) -> Vec<super::passes::Made> {
-        let Some(ip) = info.ip else { return Vec::new() };
-        self.pair_tokens(zone_id, info, managed).into_iter().map(|(made, _)| made).filter(|made| made.v6 == ip.is_ipv6()).collect()
+    /// The request without its clearances.
+    pub(super) fn without_clearance(info: &ReqInfo) -> ReqInfo {
+        let mut bare = info.clone();
+        let clears = |name: &str| [CLEARANCE_COOKIE, CLEARANCE_COOKIE_JS].iter().any(|n| name == *n || name == pair_cookie_name(n));
+        for (_, value) in bare.headers.iter_mut().filter(|(name, _)| name == "cookie") {
+            *value = value.split(';').map(str::trim).filter(|c| !clears(c.split_once('=').map_or("", |(name, _)| name))).collect::<Vec<_>>().join("; ");
+        }
+        bare
     }
 
-    fn pair_tokens(&self, zone_id: &str, info: &ReqInfo, managed: bool) -> Vec<(super::passes::Made, u64)> {
+    /// The clearances of this grade the request carries, whatever family they were earned over, each once.
+    pub(super) fn pair_tokens(&self, zone_id: &str, info: &ReqInfo, managed: bool) -> Vec<(super::passes::Made, u64)> {
         let names = [CLEARANCE_COOKIE, CLEARANCE_COOKIE_JS].map(pair_cookie_name);
+        let mut seen = std::collections::HashSet::new();
         info.header("cookie")
             .split(';')
             .filter_map(|c| c.trim().split_once('=').filter(|(name, _)| names.iter().any(|n| n == name)))
@@ -582,6 +588,7 @@ impl Waf {
                 }
                 Some((super::passes::Made::read(made)?, expiry))
             })
+            .filter(|(made, _)| seen.insert(made.id))
             .take(MOST_TOKENS)
             .collect()
     }

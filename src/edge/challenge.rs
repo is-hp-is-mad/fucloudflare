@@ -1246,6 +1246,7 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
                 return answer(StatusCode::OK, json!({ "ok": false, "more": format!("{SCRIPT_BASE}/{sealed}"), "k": key }));
             }
             forgive(waf, ip, ua);
+            forgive(waf, ticket.ip, ua);
             let mut resp = answer(StatusCode::OK, json!({ "ok": true }));
             let secure = if ssl { "; Secure" } else { "" };
             // the script in the site's pages passes quietly from time to time: that takes no pass with a click away

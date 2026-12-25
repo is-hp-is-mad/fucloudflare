@@ -338,12 +338,27 @@ async fn a_page_whose_socket_was_turned_away_on_the_other_address_gets_a_new_che
     // the other place was taken by somebody (or the visitor's address there changed)
     let cookie = pass(&a, V4).await;
     assert!(asked_why(&b, V4, &cookie, "&r=1").await.is_none(), "a clearance nothing is wrong with: the socket failed for another reason");
+    // (nor from the pass's second address, once it has its place)
+    let both = pass(&a, V4).await;
+    assert!(socket(&b, V6, &both).await);
+    assert!(asked_why(&b, V6, &both, "&r=1").await.is_none() && asked_why(&a, V6, &both, "&r=1").await.is_none());
+    b.waf.passes.asked.store(0, Ordering::SeqCst);
+    for _ in 0..5 {
+        asked_why(&b, V6, &[both.as_str(); 4].join("; "), "&r=1").await;
+    }
+    assert!(b.waf.passes.asked.load(Ordering::SeqCst) <= 1);
+    b.waf.passes.forget_misses();
     assert!(socket(&b, OTHER_V6, &cookie).await && !socket(&b, V6, &cookie).await);
     assert!(ahead(&b, V4, &cookie).await.is_none(), "from here nothing is in the way");
     for edge in [&a, &b] {
         let config = asked_why(edge, V4, &cookie, "&r=1").await.expect("a new check");
         assert_eq!(config["c"], json!(true));
     }
+    // a rule of the site that looks at a cookie of its own still sees it
+    let member = json!({ "expression": "http.request.headers[\"upgrade\"] eq \"websocket\" and http.cookie contains \"member=1\"", "action": "skip", "priority": -1 });
+    let member = env.store.save_item::<FirewallRule>(&env.zone, None, member, true).unwrap();
+    assert!(asked_why(&b, V4, &format!("{cookie}; member=1"), "&r=1").await.is_none());
+    env.store.delete_item::<FirewallRule>(&env.zone, &member.meta.id).unwrap();
     let config = asked_why(&b, V4, &cookie, "&r=1").await.unwrap();
     let (_, anew) = answer(&b, V4, &config, &cookie).await;
     assert!(socket(&a, V6, &anew).await && asked_why(&a, V4, &anew, "&r=1").await.is_none());
@@ -440,9 +455,17 @@ async fn a_pass_used_up_before_a_hand_over_is_good_at_the_full_node() {
     tokio::spawn(serve(listener, c.clone(), Some(tls::server_config(store).unwrap()), false));
     let get = async |from: &str| {
         let (name, value) = a.waf.once_cookie(&env.zone, &rule, V4.parse().unwrap(), None, UA, "a");
-        let r = ask(&c, from, "GET", "/echo-headers", &[("cookie", &format!("x=y; {name}={value}"))], String::new()).await;
-        assert!(r.0 == 200 && r.2.contains("x-origin-auth: test-only-secret-header"), "{from}: {} {}", r.0, r.2);
+        let r = ask(&c, from, "GET", "/echo-headers", &[("cookie", &format!("session=abc; {name}={value}"))], String::new()).await;
+        assert!(r.0 == 200 && r.2.contains("x-origin-auth: test-only-secret-header") && r.2.contains("session=abc"), "{from}: {} {}", r.0, r.2);
     };
+    // what the site's own cookies hold stays as it is
+    let info = crate::expr::ReqInfo { ip: Some(V4.parse().unwrap()), passes: vec![rule.clone()], ..Default::default() };
+    let mut headers = hyper::HeaderMap::new();
+    let (name, value) = c.waf.once_cookie(&env.zone, &rule, V4.parse().unwrap(), None, UA, "c");
+    headers.insert("cookie", hyper::header::HeaderValue::from_bytes(format!("session=abc; name=小明; {name}={value}").as_bytes()).unwrap());
+    c.renew_passes(&env.zone, &info, &mut headers);
+    let sent = String::from_utf8(headers["cookie"].as_bytes().to_vec()).unwrap();
+    assert!(sent.starts_with(&format!("session=abc; name=小明; {name}=")) && !sent.contains(&value), "{sent}");
     // the full node takes the tier fetch; then it does not (an older build), and gets the request whole
     get(V4).await;
     a.tunnels.tier_unknown.store(true, Ordering::Relaxed);

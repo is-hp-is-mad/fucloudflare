@@ -61,6 +61,8 @@ const ANSWER_HEADER: &str = "fucf-edge-pass-answer";
 const ASK_PATH: &str = "/cdn-cgi/challenge-platform/pass";
 /// Asked in place of an address: is all well with the pass? Uses nothing up.
 const LOOK: &str = "-";
+/// How long the answer to that is kept: a page asks at each socket it loses.
+const LOOKED_FOR: Duration = Duration::from_secs(3);
 /// How long the other node may take, a new connection to it included.
 const ASK_WITHIN: Duration = Duration::from_secs(2);
 /// A node that did not say is not asked again for this long, nor any about a pass it did not know.
@@ -102,6 +104,8 @@ struct Heard {
     noes: u8,
     refused: Option<IpAddr>,
     unknown: Option<Instant>,
+    /// The last answer to [`LOOK`].
+    looked: Option<(Instant, Said)>,
 }
 
 pub struct Passes {
@@ -202,11 +206,24 @@ impl Passes {
         if !heard.contains_key(&id) && !room(&mut heard, |h| h.until <= now) {
             return;
         }
-        let h = heard.entry(id).or_insert(Heard { until, ip: None, noes: 0, refused: None, unknown: None });
+        let h = heard.entry(id).or_insert(Heard { until, ip: None, noes: 0, refused: None, unknown: None, looked: None });
         match said {
             Said::Yes => (h.ip, h.unknown) = (Some(ip), None),
             Said::No => (h.noes, h.refused) = (h.noes.saturating_add(1), Some(ip)),
             Said::Unknown => h.unknown = Some(Instant::now()),
+        }
+    }
+
+    /// The answer to [`LOOK`] of a moment ago.
+    fn looked(&self, id: Uuid) -> Option<Said> {
+        let (at, said) = self.heard.lock().unwrap().get(&id)?.looked?;
+        (at.elapsed() < LOOKED_FOR).then_some(said)
+    }
+
+    fn look_heard(&self, id: Uuid, said: Said, until: u64) {
+        let (mut heard, now) = (self.heard.lock().unwrap(), unix_now());
+        if heard.contains_key(&id) || room(&mut heard, |h| h.until <= now) {
+            heard.entry(id).or_insert(Heard { until, ip: None, noes: 0, refused: None, unknown: None, looked: None }).looked = Some((Instant::now(), said));
         }
     }
 
@@ -221,7 +238,7 @@ impl Passes {
     #[cfg(test)]
     pub fn forget_misses(&self) {
         self.missed.lock().unwrap().clear();
-        self.heard.lock().unwrap().values_mut().for_each(|h| h.unknown = None);
+        self.heard.lock().unwrap().values_mut().for_each(|h| (h.unknown, h.looked) = (None, None));
     }
 }
 
@@ -302,8 +319,17 @@ impl Edge {
     /// goes nothing is in the way: did its clearance (of the grade it takes)
     /// fail the visitor's other address? Then a new check is due.
     pub(super) async fn pair_failed(&self, zone: &ZoneSnap, info: &ReqInfo, click: bool) -> bool {
-        for made in self.waf.own_pairs(&zone.zone.id, info, click) {
-            if self.bring(zone, &made, None).await == Said::Yes {
+        let passes = &self.waf.passes;
+        for (made, until) in self.waf.pair_tokens(&zone.zone.id, info, click) {
+            let said = match passes.looked(made.id) {
+                Some(said) => said,
+                None => {
+                    let said = self.bring(zone, &made, None).await;
+                    passes.look_heard(made.id, said, until);
+                    said
+                }
+            };
+            if said == Said::Yes {
                 return false;
             }
         }
@@ -315,15 +341,16 @@ impl Edge {
     /// (`headers`: as the visitor sent them.)
     pub(super) fn renew_passes(&self, zone_id: &str, info: &ReqInfo, headers: &mut hyper::HeaderMap) {
         let (Some(ip), false) = (info.ip, info.passes.is_empty()) else { return };
-        let sent = |name: hyper::header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        // (bytes: a site's own cookies may hold anything)
+        let sent = |name: hyper::header::HeaderName| headers.get(name).map(|v| v.as_bytes().to_vec()).unwrap_or_default();
         let (me, ua) = (self.me(), sent(hyper::header::USER_AGENT));
-        let mut cookies: Vec<String> = sent(hyper::header::COOKIE).split(';').map(|c| c.trim().to_string()).collect();
+        let mut cookies: Vec<Vec<u8>> = sent(hyper::header::COOKIE).split(|b| *b == b';').map(|c| c.trim_ascii().to_vec()).filter(|c| !c.is_empty()).collect();
         for rule in &info.passes {
-            let (name, value) = self.waf.once_cookie(zone_id, rule, ip, None, &ua, &me);
-            cookies.retain(|c| c.split_once('=').is_none_or(|(n, _)| n != name));
-            cookies.push(format!("{name}={value}"));
+            let (name, value) = self.waf.once_cookie(zone_id, rule, ip, None, &String::from_utf8_lossy(&ua), &me);
+            cookies.retain(|c| c.strip_prefix(name.as_bytes()).is_none_or(|rest| !rest.starts_with(b"=")));
+            cookies.push(format!("{name}={value}").into_bytes());
         }
-        if let Ok(v) = HeaderValue::from_str(&cookies.join("; ")) {
+        if let Ok(v) = HeaderValue::from_bytes(&cookies.join(&b"; "[..])) {
             headers.insert(hyper::header::COOKIE, v);
         }
     }

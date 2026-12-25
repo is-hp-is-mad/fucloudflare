@@ -175,9 +175,7 @@ impl Edge {
         }
         if refused && matches!(verdict, Verdict::Pass) {
             // what a clearance is needed for here, if anything
-            let mut bare = info.clone();
-            bare.headers.retain(|(name, _)| name != "cookie");
-            let without = self.waf.would_stop(zone, &bare);
+            let without = self.waf.would_stop(zone, &super::waf::Waf::without_clearance(&info));
             if let Verdict::Challenge { click, once: None } = without {
                 if self.pair_failed(zone, &info, click).await {
                     verdict = without;
