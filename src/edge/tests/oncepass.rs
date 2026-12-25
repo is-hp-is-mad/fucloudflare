@@ -523,6 +523,7 @@ async fn a_websocket_that_broke_comes_back_without_a_new_check() {
     assert!(!back.contains(V4) && !back.contains("127.0.0.1"), "{back}");
     // at the node that let it in and at the other, over either family, each time with the newest cookie
     let mut back = back;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     for (n, (edge, from)) in [(&a, V4), (&b, V4), (&a, V6), (&b, V6), (&a, "2001:db8:1::1:2:3"), (&b, V4)].into_iter().enumerate() {
         let (status, next) = open(edge, from, &back, UA).await;
         assert_eq!(status, 101, "{n}: over {from}");
@@ -637,6 +638,18 @@ async fn each_tab_of_a_browser_comes_back() {
     assert_eq!(open(&a, V6, &next, UA).await.0, 101);
 }
 
+/// A rule of the zone that changes what goes to the origin changes nothing here.
+#[tokio::test]
+async fn it_comes_back_whatever_the_origin_gets_to_see() {
+    let (env, a, _, _) = fleet_that_lets_back(600).await;
+    let change = json!({ "expression": "", "set_request_headers": { "user-agent": "the edge" }, "remove_request_headers": ["cookie"] });
+    env.store.save_item::<TransformRule>(&env.zone, None, change, true).unwrap();
+    let (_, one) = open(&a, V4, &pass(&a, V4).await, UA).await;
+    let (_, two) = open(&a, V4, &format!("{}; {one}", pass(&a, V4).await), UA).await;
+    assert_eq!(two.matches('~').count(), 1, "{two}");
+    assert_eq!(open(&a, V4, &two, UA).await.0, 101);
+}
+
 /// The pass that let it in knew the page's address and the socket's: nobody else fills a place.
 #[tokio::test]
 async fn the_places_of_the_pass_go_along() {
@@ -683,7 +696,11 @@ async fn how_a_websocket_ended_says_whether_it_comes_back() {
     // the connection breaks, and comes back
     drop(second);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let (mut third, open, back) = connect(&format!("{had}; {newer}")).await;
+    let (third, open, back) = connect(&format!("{had}; {newer}")).await;
+    assert!(open, "{back}");
+    drop(third);
+    let had = pass(&env.edge, "127.0.0.1").await;
+    let (mut third, open, back) = connect(&had).await;
     assert!(open, "{back}");
     // the page closes it: `sock.close()`, or the tab is closed
     third.write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]).await.unwrap();

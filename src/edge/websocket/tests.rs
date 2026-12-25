@@ -420,6 +420,8 @@ async fn a_node_behind_gets_no_close_of_ours() {
     let (mut client, origin, task) = start(Opts { node_behind: true, stop: Some(stop_rx), ..Default::default() });
     stop_tx.send(Some(SERVICE_RESTART)).unwrap();
     assert_eq!(close_code(&read_frame_soon(&mut client).await.unwrap().2), SERVICE_RESTART);
+    // (a browser answers it)
+    client.write_all(&raw_frame(0x8, &close_payload(SERVICE_RESTART, ""), true)).await.unwrap();
     assert!(end_seen(origin).await.is_empty(), "this node restarts");
     task.await.unwrap();
     // the visitor's own Close goes on

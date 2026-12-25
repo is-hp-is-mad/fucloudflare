@@ -16,7 +16,8 @@
 //!   elsewhere, the node that keeps it is asked ([`REOPEN_HEADER`]).
 //! - A WebSocket the visitor closed (its Close frame came first: "disconnect",
 //!   the tab closed, the page loaded anew) is over: the next one is a new
-//!   connection, with a check.
+//!   connection, with a check. (Unless another of the same browser broke just
+//!   now: which of its tabs comes back cannot be told.)
 //! - One that counts as open may be opened again too: a connection that broke
 //!   on the visitor's side is noticed there first, here after up to a minute
 //!   and a half.
@@ -60,8 +61,8 @@ const SKEW: u64 = 5;
 const BEAT: Duration = Duration::from_secs(30);
 /// The most records: past it, a WebSocket that breaks needs a check.
 const MAX_OPEN: usize = 50_000;
-/// The most broken ones of one place: the oldest go first.
-const MAX_BROKEN: usize = 16;
+/// The most broken ones of one place once half of that is taken: the oldest go first.
+const MAX_BROKEN: usize = 256;
 /// How many WebSockets of a rule (one a tab) one browser's cookie names.
 const MOST_BACKS: usize = 3;
 /// Changes are written down together, this long after the first.
@@ -185,10 +186,12 @@ impl Reopen {
         }
         let mut open = self.open.lock().unwrap();
         let ip = place(ip);
-        let mut broken: Vec<(u64, Uuid)> = open.iter().filter(|(_, r)| [r.v4, r.v6].contains(&Some(ip))).filter_map(|(id, r)| Some((r.ended?, *id))).collect();
-        broken.sort_unstable();
-        for (_, id) in broken.iter().rev().skip(MAX_BROKEN - 1) {
-            open.remove(id);
+        if open.len() >= MAX_OPEN / 2 {
+            let mut broken: Vec<(u64, Uuid)> = open.iter().filter(|(_, r)| [r.v4, r.v6].contains(&Some(ip))).filter_map(|(id, r)| Some((r.ended?, *id))).collect();
+            broken.sort_unstable();
+            for (_, id) in broken.iter().rev().skip(MAX_BROKEN) {
+                open.remove(id);
+            }
         }
         if open.len() >= MAX_OPEN {
             open.retain(|_, r| !r.over(now));
@@ -228,7 +231,7 @@ impl Reopen {
             return (Said::No, None);
         }
         let (slot, other) = if ip.is_ipv6() { (&mut record.v6, record.v4) } else { (&mut record.v4, record.v6) };
-        if *slot.get_or_insert(ip) == ip { (Said::Yes, other) } else { (Said::No, None) }
+        if *slot.get_or_insert(ip) == ip { (if record.ended.is_some() { Said::Yes } else { Said::Open }, other) } else { (Said::No, None) }
     }
 
     /// Another took its place: a broken one is done with. (One that counts
@@ -273,6 +276,10 @@ pub struct Back {
     pub until: u64,
     /// The visitor's place in the other family, as the node that keeps the record says.
     pub other: Option<IpAddr>,
+    /// This request comes back to it (else it is another tab's).
+    pub used: bool,
+    /// It still counts as open: it may be another tab's all the same.
+    pub open: bool,
 }
 
 impl Waf {
@@ -300,7 +307,7 @@ impl Waf {
                 if !self.mac_ok(&Self::back_data(zone_id, rule_id, ua, until, says), mac) {
                     return None;
                 }
-                Some(Back { rule: rule_id.to_string(), made: Made::read(says)?, until, other: None })
+                Some(Back { rule: rule_id.to_string(), made: Made::read(says)?, until, other: None, used: false, open: false })
             })
             .collect()
     }
@@ -317,12 +324,18 @@ impl Edge {
         }
         let ip = info.ip?;
         let give_up = tokio::time::Instant::now() + PATIENCE;
+        // one that broke, before one that may be another tab's
+        let mut open = None;
         for mut back in self.waf.backs(&zone.zone.id, rule, info) {
             loop {
                 let said = self.ask_keeper(zone, &back.made, ip, within, patient).await;
-                if let Some((Said::Yes, other)) = said {
-                    back.other = other;
-                    return Some(back);
+                if let Some((yes @ (Said::Yes | Said::Open), other)) = said {
+                    (back.used, back.open, back.other) = (true, yes == Said::Open, other);
+                    if !back.open {
+                        return Some(back);
+                    }
+                    open.get_or_insert(back);
+                    break;
                 }
                 // (it said no, or knows nothing of it: a check it is)
                 if said.is_some() || !patient || tokio::time::Instant::now() >= give_up {
@@ -331,7 +344,21 @@ impl Edge {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
-        None
+        open
+    }
+
+    /// Such a rule lets the request in: note what [`Edge::let_in`] needs, as
+    /// the browser sent it (the zone's rules may change its headers yet).
+    pub(super) fn note_tabs(&self, zone: &ZoneSnap, rule: &str, info: &mut ReqInfo) {
+        if !zone.firewall.iter().any(|(r, _)| r.meta.id == rule && r.reconnect_seconds > 0) {
+            return;
+        }
+        for back in self.waf.backs(&zone.zone.id, rule, info) {
+            if !info.backs.iter().any(|b| b.made == back.made) {
+                info.backs.push(back);
+            }
+        }
+        info.sent_ua = info.header("user-agent").to_string();
     }
 
     /// A WebSocket was accepted that such a rule had let in: the record of
@@ -340,16 +367,16 @@ impl Edge {
         let ip = info.ip?;
         let (mut open, mut cookies) = (Open { waf: self.waf.clone(), ids: Vec::new(), on_purpose: false }, Vec::new());
         for (rule, _) in zone.firewall.iter().filter(|(r, _)| r.reconnect_seconds > 0 && info.passes.contains(&r.meta.id)) {
-            let back = info.backs.iter().find(|b| b.rule == rule.meta.id);
+            let back = info.backs.iter().find(|b| b.used && b.rule == rule.meta.id);
             let until = back.map_or(unix_now() + CHAIN, |b| b.until);
             let Some(id) = self.waf.reopen.begin(ip, back.and_then(|b| b.other).or(info.other_ip), until, rule.reconnect_seconds) else { continue };
             open.ids.push(id);
             let made = Made { id, node: self.waf.node_mark(&self.me()), v6: ip.is_ipv6() };
-            let mut value = self.waf.back_token(&zone.zone.id, &rule.meta.id, info.header("user-agent"), until, &made);
+            let mut value = self.waf.back_token(&zone.zone.id, &rule.meta.id, &info.sent_ua, until, &made);
             // (another tab may have one open: its place in the cookie stays)
-            for other in self.waf.backs(&zone.zone.id, &rule.meta.id, info).into_iter().filter(|b| back.is_none_or(|used| used.made != b.made)).take(MOST_BACKS - 1) {
+            for other in info.backs.iter().filter(|b| b.rule == rule.meta.id && (!b.used || b.open)).take(MOST_BACKS - 1) {
                 value.push('~');
-                value.push_str(&self.waf.back_token(&zone.zone.id, &rule.meta.id, info.header("user-agent"), other.until, &other.made));
+                value.push_str(&self.waf.back_token(&zone.zone.id, &rule.meta.id, &info.sent_ua, other.until, &other.made));
             }
             let secure = if info.ssl { "; Secure" } else { "" };
             let cookie = format!("{}={value}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", cookie_name(&rule.meta.id), until.saturating_sub(unix_now()));
@@ -361,7 +388,7 @@ impl Edge {
     /// The WebSockets that broke, and that the one just accepted takes the place of, are done with.
     pub(super) fn came_back(self: &Arc<Self>, zone: &ZoneSnap, ip: Option<IpAddr>, backs: Vec<Back>) {
         let Some(ip) = ip else { return };
-        for back in backs {
+        for back in backs.into_iter().filter(|b| b.used && !b.open) {
             if self.waf.is_node(&back.made.node, &self.me()) {
                 self.waf.reopen.did(back.made.id);
                 continue;
@@ -430,7 +457,10 @@ mod tests {
     }
 
     fn may(r: &Reopen, id: Uuid, ip: IpAddr, within: u32) -> Said {
-        r.may(id, ip, within).0
+        match r.may(id, ip, within).0 {
+            Said::Open => Said::Yes,
+            said => said,
+        }
     }
 
     #[test]
@@ -444,7 +474,7 @@ mod tests {
         // the other family: whoever comes first
         assert_eq!((may(&r, id, ip("198.51.100.7"), 600), may(&r, id, ip("198.51.100.8"), 600)), (Said::Yes, Said::No));
         // (and the next one knows it from the start)
-        assert_eq!(r.may(id, ip("2001:db8:1:2::7"), 600), (Said::Yes, Some(ip("198.51.100.7"))));
+        assert_eq!(r.may(id, ip("2001:db8:1:2::7"), 600), (Said::Open, Some(ip("198.51.100.7"))));
         let after = r.begin(ip("2001:db8:1:2::7"), Some(ip("198.51.100.7")), later, 700).unwrap();
         assert_eq!((may(&r, after, ip("198.51.100.8"), 600), may(&r, after, ip("198.51.100.7"), 600)), (Said::No, Said::Yes));
         // broken: for so long
@@ -504,11 +534,16 @@ mod tests {
         let (mine, other) = (ip("198.51.100.7"), ip("198.51.100.8"));
         let (open, theirs) = (r.begin(mine, None, later, 700).unwrap(), r.begin(other, None, later, 700).unwrap());
         r.end(theirs, false);
-        for _ in 0..100 {
-            let id = r.begin(mine, None, later, 700).unwrap();
-            r.end(id, false);
+        let mut broken = Vec::new();
+        for _ in 0..MAX_BROKEN + 50 {
+            broken.push(r.begin(mine, None, later, 700).unwrap());
+            r.end(broken[broken.len() - 1], false);
         }
-        assert_eq!(r.open.lock().unwrap().len(), MAX_BROKEN + 2);
+        assert!(broken.iter().all(|id| may(&r, *id, mine, 600) == Said::Yes), "an office behind one address");
+        let one = r.open.lock().unwrap()[&broken[0]].clone();
+        r.open.lock().unwrap().extend((0..MAX_OPEN / 2).map(|_| (Uuid::new_v4(), one.clone())));
+        r.begin(mine, None, later, 700).unwrap();
+        assert_eq!(r.open.lock().unwrap().len(), MAX_BROKEN + 3);
         assert_eq!((may(&r, open, mine, 600), may(&r, theirs, other, 600)), (Said::Yes, Said::Yes));
     }
 }

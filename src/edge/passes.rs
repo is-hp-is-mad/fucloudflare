@@ -82,6 +82,8 @@ const TURNS: usize = 256;
 pub enum Said {
     Yes,
     No,
+    /// Of a WebSocket that may come back (crate::edge::reopen): yes, and it still counts as open.
+    Open,
     /// It knows no such pass, or did not say.
     Unknown,
 }
@@ -92,11 +94,12 @@ impl Said {
         let said = match self {
             Said::Yes => "yes",
             Said::No => "no",
+            Said::Open => "open",
             Said::Unknown => "unknown",
         };
         let mut resp = Response::new(full(Bytes::new()));
         resp.headers_mut().insert(ANSWER_HEADER, HeaderValue::from_static(said));
-        if let Some(v) = other.filter(|_| self == Said::Yes).and_then(|ip| HeaderValue::from_str(&ip.to_string()).ok()) {
+        if let Some(v) = other.filter(|_| matches!(self, Said::Yes | Said::Open)).and_then(|ip| HeaderValue::from_str(&ip.to_string()).ok()) {
             resp.headers_mut().insert(OTHER_HEADER, v);
         }
         resp
@@ -232,7 +235,7 @@ impl Passes {
         }
         let h = heard.entry(id).or_insert(Heard { until, ip: None, noes: 0, refused: None, unknown: None, looked: None });
         match said {
-            Said::Yes => (h.ip, h.unknown) = (Some(ip), None),
+            Said::Yes | Said::Open => (h.ip, h.unknown) = (Some(ip), None),
             Said::No => (h.noes, h.refused) = (h.noes.saturating_add(1), Some(ip)),
             Said::Unknown => h.unknown = Some(Instant::now()),
         }
@@ -279,15 +282,15 @@ impl Edge {
         match stopped {
             Verdict::Challenge { once: Some(rule), .. } if !info.passes.contains(rule) => {
                 if let Some(other) = self.once_pass(zone, rule, info).await {
-                    info.passes.push(rule.clone());
                     info.other_ip = info.other_ip.or(other);
                 } else if let Some(back) = self.comes_back(zone, rule, info, false).await {
                     // (a WebSocket that broke, see crate::edge::reopen)
-                    info.passes.push(rule.clone());
                     info.backs.push(back);
                 } else {
                     return false;
                 }
+                info.passes.push(rule.clone());
+                self.note_tabs(zone, rule, info);
                 true
             }
             Verdict::Challenge { click, once: None } => self.other_address(zone, info, *click).await,
@@ -459,6 +462,7 @@ impl Edge {
         let said = match resp.headers().get(ANSWER_HEADER)?.as_bytes() {
             b"yes" => Said::Yes,
             b"no" => Said::No,
+            b"open" => Said::Open,
             b"unknown" => Said::Unknown,
             _ => return None,
         };

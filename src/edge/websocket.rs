@@ -513,7 +513,12 @@ where
                             }
                             if opcode == OP_CLOSE {
                                 closed_by_src = true;
-                                let _ = shared.end.set(if side == Side::Client { End::ClosedByVisitor } else { End::ClosedByOrigin });
+                                let first = shared.end.set(if side == Side::Client { End::ClosedByVisitor } else { End::ClosedByOrigin }).is_ok();
+                                if side == Side::Client && shared.no_close_up && !first && shared.end.get() != Some(&End::ClosedByOrigin) {
+                                    // the visitor's answer to a Close of ours, which the node behind heard nothing of
+                                    closed_to_dst = true;
+                                    continue;
+                                }
                                 if closed_to_dst {
                                     continue;
                                 }
