@@ -2524,6 +2524,11 @@ test("QR sign-in for an app: it carries on with the request, \"this site only\" 
   assert.equal((await pc.begin({ return_to: req.at })).error, "qr_not_fresh");
   await signIn(pc, {});
   assert.ok((await (await pc.call(req.at)).text()).includes('id="form-login"'));
+  for (const c of [pc.cookies(), pc.cookies().replace(/fucf_auth_sid=[^;]+/, phone)]) {
+    // (the consent form is no way around it either, nor for the session that was open)
+    if (c.includes(phone)) req = await waitingRequest(w, phone, { prompt: "login" });
+    assert.equal((await w.post(c, "/authorize/consent", { pending_id: req.pending, decision: "allow" })).status, 403);
+  }
   assert.ok(w.codeOf(await w.call(req.at, { headers: { cookie: await w.login("alice") } })));
 
   // a request that was not for prompt=login when the code was made, gone by the end
@@ -2542,7 +2547,7 @@ test("Fixed codes: a new device asks with one, its owner answers on a signed-in 
   const alice = await w.reg("alice");
   const bob = await w.reg("bob");
   const make = async (data) => { const r = await w.post(alice, "/account/qr/create", data); return Object.assign({ http: r.status }, await r.json()); };
-  assert.ok(!(await (await w.call("/account", { headers: { cookie: alice } })).text()).includes('id="qr-waiting"'), "nothing looks for requests without a code");
+  assert.ok(!(await (await w.call("/account", { headers: { cookie: alice } })).text()).includes("timer = 0, on = true"), "nothing looks for requests without a code");
   assert.equal((await make({ name: "" })).http, 400);
   assert.equal((await make({ name: "x", days: 5 })).http, 400);
   assert.equal((await w.call("/account/qr/create", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: alice }, body: '{"name":"x"}' })).status, 403, "needs the page's token");
@@ -2562,6 +2567,7 @@ test("Fixed codes: a new device asks with one, its owner answers on a signed-in 
   for (const bad of ["", "x", said.slice(0, -1) + (said.endsWith("A") ? "B" : "A"), "AAAAAAAAAAAA." + said.split(".")[1]]) assert.equal((await ask(tablet, bad)).error, "qr_code_gone");
   const a = await ask(tablet);
   assert.equal(a.http, 200);
+  assert.equal(a.account, "a***e", "enough for the owner to know it is theirs");
   assert.deepEqual([(await tablet.poll(a.id)).status, (await tablet.poll(a.id)).number], ["scanned", a.number]);
   assert.equal((await tablet.finish(a.id)).http, 409, "asking signs nobody in");
 
@@ -2573,7 +2579,7 @@ test("Fixed codes: a new device asks with one, its owner answers on a signed-in 
   assert.deepEqual(await waiting(bob), []);
   assert.equal((await w.call("/account/qr/waiting")).status, 401);
   const page = await (await w.call("/account", { headers: { cookie: alice } })).text();
-  assert.ok(page.includes('id="qr-waiting"') && page.includes(a.id) && page.includes("书房 &lt;b&gt;") && !page.includes("书房 <b>"));
+  assert.ok(page.includes("timer = 0, on = true") && page.includes(a.id) && page.includes("书房 &lt;b&gt;") && !page.includes("书房 <b>"));
 
   // bob cannot answer for alice, not even with the number
   const pb = await qrPhone(w, bob, a.id);
@@ -2665,8 +2671,53 @@ test("QR sign-in: a node whose copy of the database is behind asks the primary b
   assert.equal((await qrPhone(w, phone, q.id)).claimed.http, 200);
   assert.ok(asked > 0);
   behind = false;
+  // a copy that still says "scanned" when the yes is in, and does not know the
+  // yes of a session that signs out
+  const number = (await pc.poll(q.id)).number;
+  const p = await qrPhone(w, phone, q.id, { claim: false });
+  const old = await real.prepare("SELECT * FROM qr_logins WHERE id = ?").bind(q.id).first();
+  assert.equal((await p.post("/qr/approve", { number })).http, 200);
+  const frozen = { bind() { return { async first() { return old; } }; } };
+  const now = w.env.AUTH_DB.prepare;
+  w.env.AUTH_DB.prepare = (sql) => (/SELECT \* FROM qr_logins/.test(sql) ? frozen : /SELECT 1 AS some/.test(sql) ? none : real.prepare(sql));
+  const other = qrBrowserIn(w);
+  const q2 = await other.begin();
+  const bye = await w.login("alice");
+  w.env.AUTH_DB.prepare = now;
+  const p2 = await qrPhone(w, bye, q2.id);
+  await p2.post("/qr/approve", { number: (await other.poll(q2.id)).number });
+  w.env.AUTH_DB.prepare = (sql) => (/SELECT \* FROM qr_logins/.test(sql) ? frozen : /SELECT 1 AS some/.test(sql) ? none : real.prepare(sql));
+  assert.equal((await pc.finish(q.id)).http, 200, "approved, whatever the copy here says");
+  await w.post(bye, "/logout", {});
+  w.env.AUTH_DB.prepare = now;
+  assert.equal((await other.finish(q2.id)).http, 409, "the session that said yes signed out elsewhere");
+
+  const pc2 = qrBrowserIn(w);
+  const q3 = await pc2.begin();
+  await qrPhone(w, phone, q3.id);
   const trips = real.writeTrips;
   asked = 0;
-  for (let i = 0; i < 5; i++) assert.equal((await pc.poll(q.id)).status, "scanned");
+  for (let i = 0; i < 5; i++) assert.equal((await pc2.poll(q3.id)).status, "scanned");
   assert.deepEqual([real.writeTrips - trips, asked], [0, 0], "waiting reads the copy here and nothing else");
+});
+
+test("QR sign-in: who asks is what the edge saw, and nothing large is kept", async () => {
+  const w = policyWorld();
+  const begin = async (data, cf, headers = {}) => {
+    const req = new Request(w.base + "/login/qr/begin", { method: "POST", headers: Object.assign({ "content-type": "application/json", origin: w.base }, headers), body: JSON.stringify(data) });
+    if (cf) Object.defineProperty(req, "cf", { value: cf });
+    return worker.fetch(req, w.env, {});
+  };
+  const last = async () => (await qrIds(w)).at(-1);
+  await begin({}, { clientIp: "2001:db8::7", country: "JP" }, { "cf-connecting-ip": "9.9.9.9", "cf-ipcountry": "US", "x-forwarded-for": "8.8.8.8" });
+  let r = await last();
+  assert.deepEqual([r.ip, r.ip_key, r.country], ["2001:db8::7", "2001:db8:0:0::/64", "JP"]);
+  await w.env.AUTH_DB.prepare("DELETE FROM qr_logins").run();
+  // nobody knows the address: said so, and not counted as one address
+  for (let i = 0; i < 25; i++) assert.equal((await begin({}, { clientIp: null, country: "" }, { "x-forwarded-for": "8.8.8.8" })).status, 200);
+  r = await last();
+  assert.deepEqual([r.ip, r.ip_key, r.country], ["", "", ""]);
+  const trips = w.env.AUTH_DB.writeTrips;
+  assert.equal((await begin({ return_to: "/" + "x".repeat(3000) })).status, 400);
+  assert.equal(w.env.AUTH_DB.writeTrips, trips);
 });

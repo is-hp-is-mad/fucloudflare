@@ -132,6 +132,7 @@ console.log("this site only: ok");
     await phone.goto(address);
     await pc.waitForSelector("#qr-number:not(.hidden)", { timeout: 15000 }).catch(async () => bad("the computer shows no number: " + await text(pc)));
     if (await pc.locator("#qr-code").isVisible()) bad("the code is still there after the scan");
+    if (!(await text(phone)).includes("127.0.0.1")) bad("the phone is not told the address: " + await text(phone));
     await fits(phone, "phone"); await shot(phone, name + "-phone"); await shot(pc, name + "-number");
     const [req] = await Promise.all([
       pc.waitForRequest((q) => q.url().startsWith(back), { timeout: 20000 }).catch(() => null),
@@ -163,7 +164,7 @@ console.log("this site only: ok");
   if (!file.suggestedFilename().endsWith(".png")) bad("the saved picture is " + file.suggestedFilename());
   await file.saveAs(`${out}/auth-qr-fixed-saved.png`);
   const fixed = readQr(await phone.locator("#qr-made-code").innerHTML());
-  await phone.click("#qr-done"); await phone.waitForLoadState("networkidle");
+  // (that first code's request must show without closing the picture)
   const tablet = await open(hand, "zh-CN", "dark");
   watch(tablet, "tablet");
   await tablet.goto(fixed);
@@ -178,7 +179,7 @@ console.log("this site only: ok");
   await phone.waitForSelector("#qr-waiting .btn", { timeout: 15000 }).catch(async () => bad("the owner is not told"));
   if (!(await phone.title()).startsWith("(1)")) bad("the tab does not say so: " + await phone.title());
   await fits(phone, "the owner's page"); await shot(phone, "fixed-owner");
-  await phone.click("#qr-waiting .btn");
+  await phone.click("#qr-waiting .btn"); await phone.waitForSelector("#qr-number");
   await shot(phone, "fixed-answer");
   await agree(phone, number);
   await tablet.waitForURL(site + "/account", { timeout: 20000 }).catch(async () => bad("the new device is not signed in: " + await text(tablet)));

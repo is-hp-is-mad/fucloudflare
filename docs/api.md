@@ -3013,6 +3013,10 @@ PUT    /workers/limits                    the same as PATCH
 Every script belongs to an account, and so do its vars, bindings, crons, routes and custom domains:
 see [Workers accounts: owners, CPU time and quotas](#workers-accounts-owners-cpu-time-and-quotas).
 
+A Worker reads who the visitor is, as the edge sees it, from `request.cf`: `clientIp` and `country`
+(empty when not known). The headers `cf-connecting-ip`, `fcf-connecting-ip`, `cf-ipcountry` and
+`fcf-ipcountry` of a request are the client's own words and are not given to the script.
+
 What `wrangler deploy` asks around the upload (below) is answered too, on the same paths with or without
 `/accounts/{id}`:
 
