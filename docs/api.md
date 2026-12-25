@@ -2001,7 +2001,8 @@ All rule lists take an `expression` (empty matches every request), `description`
 and, where it applies, `priority` (lower first).
 
 ```
-CRUD   /zones/{id}/firewall/rules         {"expression", "action", "priority", "enabled", "description"}
+CRUD   /zones/{id}/firewall/rules         {"expression", "action", "challenge_every_time", "reconnect_seconds",
+                                           "priority", "enabled", "description"}
 CRUD   /zones/{id}/rate_limits            {"expression", "threshold", "period", "mitigation_timeout", "action",
                                            "characteristics", "status_codes", "enabled"}
 CRUD   /zones/{id}/redirect_rules         {"expression", "target_url", "status_code", "preserve_query_string", "priority"}
@@ -2018,7 +2019,7 @@ CRUD   /zones/{id}/snippets               {"name", "expression", "script", "on_e
 
 | List | Fields |
 | --- | --- |
-| firewall rules | `action`: `block`, `js_challenge`, `managed_challenge`, `log`, `skip`. Rules kept by the automatic firewall carry `managed_by`. |
+| firewall rules | `action`: `block`, `js_challenge`, `managed_challenge`, `log`, `skip`. `challenge_every_time` (false): the two challenges ask on every matching request, whatever was passed before. `reconnect_seconds` (0 to 3600, default 0 = off), with it: a WebSocket that was let in and then broke may be opened again by the same browser for so long without a new check, up to 24 hours after the last one; one the visitor closed may not. Rules kept by the automatic firewall carry `managed_by`. |
 | rate limits | `threshold` (≥ 1) requests per client per `period` (1 to 86400 s); `mitigation_timeout` 0 to 86400 s; `action`: `block` (default), `log`; `characteristics` and `status_codes`: see below |
 | redirect rules | `target_url`: an `http(s)://` URL or a path; `status_code`: 301, 302 (default), 303, 307, 308 |
 | transform rules | at least one action; `rewrite_path` starts with `/` and has no query; `host`, `content-length`, `transfer-encoding`, `connection` and `upgrade` cannot be set or removed. Every matching rule applies. |
@@ -5457,7 +5458,8 @@ to a node, WAF clearances (challenges, widget tokens, waiting room admissions) a
   TLS pinned to the relay identity: an Ed25519 key derived from the edge secret, which a node shows
   to a client that offers ALPN `fucf-relay/1`. A party in the way can neither read nor change them,
   body included. The headers (`fucf-tunnel-relay2`, `fucf-tunnel-presence2`, `fucf-node-relay2`,
-  `fucf-edge-relay2`, `fucf-edge-pass`) are signed with a key derived from the edge secret.
+  `fucf-edge-relay2`, `fucf-edge-pass`,
+  `fucf-edge-reopen`) are signed with a key derived from the edge secret.
   `fucf-edge-pass` asks the node that made a human check's pass whether it is good for an address
   (docs/challenge.md); full and accelerate nodes ask and answer it alike.
   A node that receives a `NODE` hand-over connects only to an origin its own configuration gives:

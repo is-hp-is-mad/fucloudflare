@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_EVENTS: usize = 5000;
@@ -31,7 +31,7 @@ pub fn once_cookie_name(rule_id: &str) -> String {
 }
 
 /// The most cookies of one kind that are read in a request.
-const MOST_TOKENS: usize = 4;
+pub(super) const MOST_TOKENS: usize = 4;
 /// How far ahead the clock of the node that made such a pass may be.
 const ONCE_SKEW: u64 = 5;
 
@@ -219,6 +219,8 @@ pub struct Waf {
     pub(super) strikes: Mutex<HashMap<String, (u32, u64)>>,
     /// The passes this node made, and what it heard of others' (see super::passes).
     pub(super) passes: super::passes::Passes,
+    /// The WebSockets such a rule let in, which may come back (see super::reopen).
+    pub reopen: Arc<super::reopen::Reopen>,
     /// Passes of rules that challenge every time already used (on this node).
     pub(super) once_spent: super::widget::Replay,
 }
@@ -277,6 +279,7 @@ impl Waf {
             former: None,
             strikes: Mutex::default(),
             passes: Default::default(),
+            reopen: Default::default(),
             once_spent: super::widget::Replay::new(200_000),
         }
     }

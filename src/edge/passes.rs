@@ -56,7 +56,7 @@ use uuid::Uuid;
 /// address, or [`LOOK`]> <signature>`.
 pub(super) const ASK_HEADER: &str = "fucf-edge-pass";
 /// On its answer: `yes`, `no` or `unknown`.
-const ANSWER_HEADER: &str = "fucf-edge-pass-answer";
+pub(super) const ANSWER_HEADER: &str = "fucf-edge-pass-answer";
 /// Where it is asked: a node of an older build has nothing there.
 const ASK_PATH: &str = "/cdn-cgi/challenge-platform/pass";
 /// Asked in place of an address: is all well with the pass? Uses nothing up.
@@ -82,6 +82,17 @@ pub enum Said {
     No,
     /// It knows no such pass, or did not say.
     Unknown,
+}
+
+impl Said {
+    /// As [`ANSWER_HEADER`] says it.
+    pub(super) fn header(self) -> HeaderValue {
+        HeaderValue::from_static(match self {
+            Said::Yes => "yes",
+            Said::No => "no",
+            Said::Unknown => "unknown",
+        })
+    }
 }
 
 /// A pass this node made.
@@ -249,11 +260,16 @@ impl Edge {
     pub(super) async fn has_pass(&self, zone: &ZoneSnap, info: &mut ReqInfo, stopped: &Verdict) -> bool {
         match stopped {
             Verdict::Challenge { once: Some(rule), .. } if !info.passes.contains(rule) => {
-                let good = self.once_pass(zone, rule, info).await;
-                if good {
+                if self.once_pass(zone, rule, info).await {
                     info.passes.push(rule.clone());
+                } else if let Some(back) = self.comes_back(zone, rule, info, false).await {
+                    // (a WebSocket that broke, see crate::edge::reopen)
+                    info.passes.push(rule.clone());
+                    info.backs.push(back);
+                } else {
+                    return false;
                 }
-                good
+                true
             }
             Verdict::Challenge { click, once: None } => self.other_address(zone, info, *click).await,
             Verdict::Block { rule_id } if rule_id == "bot_fight" => self.other_address(zone, info, false).await,
@@ -362,34 +378,44 @@ impl Edge {
 
     /// The same; without an address, only [`LOOK`].
     async fn bring(&self, zone: &ZoneSnap, made: &Made, ip: Option<IpAddr>) -> Said {
-        let me = self.me();
-        if self.waf.is_node(&made.node, &me) {
+        if self.waf.is_node(&made.node, &self.me()) {
             return ip.map_or_else(|| self.waf.passes.look(made.id), |ip| self.waf.passes.claim(made.id, ip));
         }
-        let node = self.store.snapshot().nodes.iter().map(|n| n.name.to_ascii_lowercase()).find(|n| self.waf.is_node(&made.node, n));
-        let Some(node) = node else { return Said::Unknown };
+        let Some((node, addr)) = self.maker_of(made) else { return Said::Unknown };
         if self.waf.passes.missed_lately(&node) || self.tunnels.health.get().is_some_and(|h| !h.is_up(&node)) {
             return Said::Unknown;
         }
-        let Some(addr) = self.node_addr(&node) else { return Said::Unknown };
-        match tokio::time::timeout(ASK_WITHIN, self.ask_maker(addr, &zone.zone.name, made.id, ip)).await {
-            Ok(Some(said)) => said,
-            answer => {
-                tracing::info!(node, late = answer.is_err(), "a node did not say whether a pass of its is good");
+        match self.ask_maker(addr, &zone.zone.name, made.id, ip).await {
+            Some(said) => said,
+            None => {
+                tracing::info!(node, "a node did not say whether a pass of its is good");
                 self.waf.passes.miss(&node);
                 Said::Unknown
             }
         }
     }
 
-    /// `name`: the zone's, for the handshake. (Not the name the visitor asked
-    /// for: some that a wildcard record takes no handshake can carry, and
-    /// this node would then pass for one that does not say.)
+    /// The node of the fleet that a pass names, and where it is reached.
+    pub(super) fn maker_of(&self, made: &Made) -> Option<(String, SocketAddr)> {
+        let node = self.store.snapshot().nodes.iter().map(|n| n.name.to_ascii_lowercase()).find(|n| self.waf.is_node(&made.node, n))?;
+        let addr = self.node_addr(&node)?;
+        Some((node, addr))
+    }
+
     async fn ask_maker(&self, addr: SocketAddr, name: &str, id: Uuid, ip: Option<IpAddr>) -> Option<Said> {
         #[cfg(test)]
         self.waf.passes.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (now, id, ip) = (unix().to_string(), id.simple().to_string(), ip.map_or(LOOK.to_string(), |ip| ip.to_string()));
         let signature = sign(self.tunnels.key2.get()?, &["edge-pass", &now, &id, &ip]);
+        self.ask_node(addr, name, ASK_HEADER, format!("{now} {id} {ip} {signature}")).await.map(|(said, _)| said)
+    }
+
+    /// Ask another node something it answers with [`ANSWER_HEADER`]: the answer, and all its
+    /// headers; `None`: it did not say.
+    /// `name`: the zone's, for the handshake. (Not the name the visitor asked
+    /// for: some that a wildcard record takes no handshake can carry, and
+    /// this node would then pass for one that does not say.)
+    pub(super) async fn ask_node(&self, addr: SocketAddr, name: &str, header: &'static str, value: String) -> Option<(Said, hyper::HeaderMap)> {
         let target = Target {
             host: addr.ip().to_string(),
             alternates: Vec::new(),
@@ -403,17 +429,19 @@ impl Edge {
             h2_offer: true,
             block_private_ips: false,
             block_fleet: false,
-            relay: vec![(ASK_HEADER, format!("{now} {id} {ip} {signature}"))],
+            relay: vec![(header, value)],
             upper_tier: false,
         };
         let req = Request::builder().method(Method::POST).uri(ASK_PATH).body(full(Bytes::new())).ok()?;
-        let resp = self.upstream.send(&target, req).await.map_err(|e| tracing::debug!("asking about a pass: {e:?}")).ok()?;
-        match resp.headers().get(ANSWER_HEADER)?.as_bytes() {
-            b"yes" => Some(Said::Yes),
-            b"no" => Some(Said::No),
-            b"unknown" => Some(Said::Unknown),
-            _ => None,
-        }
+        let sent = tokio::time::timeout(ASK_WITHIN, self.upstream.send(&target, req)).await.ok()?;
+        let resp = sent.map_err(|e| tracing::debug!("asking about a pass: {e:?}")).ok()?;
+        let said = match resp.headers().get(ANSWER_HEADER)?.as_bytes() {
+            b"yes" => Said::Yes,
+            b"no" => Said::No,
+            b"unknown" => Said::Unknown,
+            _ => return None,
+        };
+        Some((said, resp.headers().clone()))
     }
 
     /// Another node asks about a pass this one made ([`ASK_HEADER`]): the
@@ -424,9 +452,7 @@ impl Edge {
         let value = req.headers_mut().remove(ASK_HEADER)?;
         let f: Vec<&str> = value.to_str().ok()?.split(' ').collect();
         let [at, id, ip, signature] = f.as_slice() else { return None };
-        let fresh = at.parse::<i64>().is_ok_and(|t| (unix() - t).abs() <= SIGNED_FOR);
-        let from_node = super::cgi::is_fucf_node(from, &self.store.snapshot().nodes);
-        if !(fresh && from_node && verify(self.tunnels.key2.get()?, &["edge-pass", at, id, ip], signature)) {
+        if !self.asked_by_node(from, at, &["edge-pass", at, id, ip], signature) {
             tracing::warn!(client = %from, "a question about a pass that does not verify: ignored");
             return None;
         }
@@ -435,14 +461,15 @@ impl Edge {
             LOOK => self.waf.passes.look(id),
             ip => self.waf.passes.claim(id, ip.parse().ok()?),
         };
-        let said = match said {
-            Said::Yes => "yes",
-            Said::No => "no",
-            Said::Unknown => "unknown",
-        };
         let mut resp = Response::new(full(Bytes::new()));
-        resp.headers_mut().insert(ANSWER_HEADER, HeaderValue::from_static(said));
+        resp.headers_mut().insert(ANSWER_HEADER, said.header());
         Some(resp)
+    }
+
+    /// Does the question come from a node of the fleet, fresh and signed?
+    pub(super) fn asked_by_node(&self, from: IpAddr, at: &str, signed: &[&str], signature: &str) -> bool {
+        let fresh = at.parse::<i64>().is_ok_and(|t| (unix() - t).abs() <= SIGNED_FOR);
+        fresh && super::cgi::is_fucf_node(from, &self.store.snapshot().nodes) && self.tunnels.key2.get().is_some_and(|key| verify(key, signed, signature))
     }
 }
 

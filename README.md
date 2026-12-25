@@ -2366,8 +2366,8 @@ curl -s -X PATCH $BASE/zones/$ZONE/settings/non_secret_request_headers -H "Autho
 
 - 节点之间的转发（隧道转发、`POST /cdn-cgi/tunnel/presence`、`NODE` 与 `origin_node` 转交）走钉住转发身份的 TLS：一把由边缘密钥派生的
   Ed25519 密钥，客户端提供 ALPN `fucf-relay/1` 时节点出示它。中间人既看不到也改不了转发的请求（包括请求体）。
-  请求头（`fucf-tunnel-relay2`、`fucf-tunnel-presence2`、`fucf-node-relay2`、`fucf-edge-relay2`、`fucf-edge-pass`）用边缘密钥派生的密钥签名。
-  `fucf-edge-pass` 是一个节点拿着人机验证的通行去问发证的节点（见 docs/challenge.md 的“一张通行两个地址”），不管对方是完整节点还是加速节点。
+  请求头（`fucf-tunnel-relay2`、`fucf-tunnel-presence2`、`fucf-node-relay2`、`fucf-edge-relay2`、`fucf-edge-pass`、`fucf-edge-reopen`）用边缘密钥派生的密钥签名。
+  `fucf-edge-pass` 是一个节点拿着人机验证的通行去问发证的节点（见 docs/challenge.md 的“一张通行两个地址”），不管对方是完整节点还是加速节点；`fucf-edge-reopen` 同样，问的是断了的 WebSocket 能不能免验证重连（同一篇的“断线重连免验证”）。
   收到 `NODE` 转交的节点只连自己配置里有的源站：某条指向本节点的 `NODE` 记录的地址，加上那条记录的端口（没写就是协议的默认端口）
   或者这个域名的回源规则设的端口；别的地址和端口一律 403，所以拿到边缘密钥的加速节点也不能借它去连任意地址。
 - `strict_relays` 关闭时（默认），升级后的完整节点同时发送和接受旧版本用令牌签名的请求头（`fucf-tunnel-relay`、`fucf-tunnel-presence`、

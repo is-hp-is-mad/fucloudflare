@@ -173,6 +173,16 @@ impl Edge {
             }
             verdict = self.waf.would_stop(zone, &info);
         }
+        // a WebSocket that broke and whose browser comes back: it only has to try again
+        // (crate::edge::reopen). Asked before a new one, no: that takes a check.
+        for _ in 0..super::MOST_PASSES {
+            let Verdict::Challenge { once: Some(rule), .. } = &verdict else { break };
+            if !refused || self.comes_back(zone, rule, &info, true).await.is_none() {
+                break;
+            }
+            info.passes.push(rule.clone());
+            verdict = self.waf.would_stop(zone, &info);
+        }
         if refused && matches!(verdict, Verdict::Pass) {
             // what a clearance is needed for here, if anything
             let without = self.waf.would_stop(zone, &super::waf::Waf::without_clearance(&info));

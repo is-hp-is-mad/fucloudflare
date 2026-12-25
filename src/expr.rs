@@ -73,6 +73,8 @@ pub struct ReqInfo {
     /// The rules that challenge every time (their ids) whose pass this
     /// request brought and used up (see crate::edge::passes).
     pub passes: Vec<String>,
+    /// Of those, the ones let in because their WebSocket comes back (see crate::edge::reopen).
+    pub backs: Vec<crate::edge::reopen::Back>,
 }
 
 impl ReqInfo {

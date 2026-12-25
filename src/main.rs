@@ -1040,10 +1040,18 @@ async fn main() -> anyhow::Result<()> {
         });
         waf.load(&t.events_path);
         waf.load_scrape(&t.scrape_path());
-        let t_exec = t.clone();
-        updater.on_exec(move || t_exec.save());
+        let (t_exec, reopen) = (t.clone(), waf.reopen.clone());
+        updater.on_exec(move || {
+            t_exec.save();
+            reopen.save();
+        });
         t
     };
+    if !accel {
+        // the WebSockets that may come back, after a restart too (edge::reopen)
+        waf.reopen.keep_in(args.data_dir.join("websockets.json"));
+        tokio::spawn(waf.reopen.clone().keep_saving());
+    }
     let node_limits = telemetry.limits.clone();
     node_limits.refresh(&store, &args.edge_ips, args.node_name.as_deref());
     tokio::spawn(node_limits.clone().run(store.clone(), args.edge_ips.clone(), args.node_name.clone()));
@@ -1684,6 +1692,7 @@ async fn main() -> anyhow::Result<()> {
     // every node checks the origins itself: what it can reach is what it sends requests to
     tokio::spawn(edge::origins::run(edge.clone()));
     let edge_at_stop = edge.clone();
+    let reopen = waf.reopen.clone();
     let state = Arc::new(api::ApiState {
         store,
         token,
@@ -1743,7 +1752,11 @@ async fn main() -> anyhow::Result<()> {
     if !accel {
         telemetry.save_async().await;
         let acc = accounts.clone();
-        let _ = tokio::task::spawn_blocking(move || acc.flush_blocking()).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            acc.flush_blocking();
+            reopen.save();
+        })
+        .await;
     }
     Ok(())
 }

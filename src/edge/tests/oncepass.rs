@@ -471,3 +471,195 @@ async fn a_pass_used_up_before_a_hand_over_is_good_at_the_full_node() {
     a.tunnels.tier_unknown.store(true, Ordering::Relaxed);
     get(V6).await;
 }
+
+// ---- a WebSocket that broke comes back (crate::edge::reopen) ----
+
+/// An origin that accepts every WebSocket and keeps it until the visitor's side ends.
+async fn accepting() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+                while !head.ends_with(b"\r\n\r\n") {
+                    if s.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let _ = s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: x\r\n\r\n").await;
+                let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+            });
+        }
+    });
+    port
+}
+
+/// The fleet of two, its rule letting a WebSocket come back for `seconds`.
+async fn fleet_that_lets_back(seconds: u32) -> (Env, Arc<Edge>, Arc<Edge>, String) {
+    let (env, a, b) = fleet(true).await;
+    let rule = env.store.snapshot().edge_zone("example.com").unwrap().firewall[0].0.meta.id.clone();
+    env.store.save_item::<FirewallRule>(&env.zone, Some(&rule), json!({ "reconnect_seconds": seconds }), false).unwrap();
+    env.store.save_item::<OriginRule>(&env.zone, None, json!({ "expression": "http.request.uri.path eq \"/socket\"", "origin_port": accepting().await }), true).unwrap();
+    (env, a, b, rule)
+}
+
+/// Opens a WebSocket: the status, and the cookie to come back with.
+async fn open(edge: &Arc<Edge>, from: &str, cookie: &str, ua: &str) -> (u16, String) {
+    let headers = [("upgrade", "websocket"), ("connection", "Upgrade"), ("sec-websocket-version", "13"), ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="), ("cookie", cookie), ("user-agent", ua)];
+    let (status, headers, _) = ask(edge, from, "GET", "/socket", &headers, String::new()).await;
+    (status.as_u16(), headers.get_all("set-cookie").iter().map(|c| c.to_str().unwrap().split(';').next().unwrap()).find(|c| c.starts_with("fucf_back_")).unwrap_or("").to_string())
+}
+
+/// (No connection is behind the requests of these tests, so a WebSocket is broken as soon as it is
+/// accepted: how a real one ends is `websocket.rs`'s.)
+#[tokio::test]
+async fn a_websocket_that_broke_comes_back_without_a_new_check() {
+    let (env, a, b, _) = fleet_that_lets_back(600).await;
+    let cookie = pass(&a, V4).await;
+    let (status, back) = open(&a, V4, &cookie, UA).await;
+    assert_eq!(status, 101);
+    assert!(!back.contains(V4) && !back.contains("127.0.0.1"), "{back}");
+    // at the node that let it in and at the other, over either family, each time with the newest cookie
+    let mut back = back;
+    for (n, (edge, from)) in [(&a, V4), (&b, V4), (&a, V6), (&b, V6), (&a, "2001:db8:1::1:2:3"), (&b, V4)].into_iter().enumerate() {
+        let (status, next) = open(edge, from, &back, UA).await;
+        assert_eq!(status, 101, "{n}: over {from}");
+        assert_ne!(next, back);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // the one before is done with
+        assert_eq!(open(&a, from, &back, UA).await.0, 403, "{n}: an old cookie");
+        back = next;
+    }
+    // to nobody else
+    for (from, ua) in [(OTHER_V4, UA), ("2001:db8:2::7", UA), (V4, "Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0")] {
+        for edge in [&a, &b] {
+            assert_eq!(open(edge, from, &back, ua).await.0, 403, "{from} {ua}");
+        }
+    }
+    let (name, token) = back.split_once('=').unwrap();
+    let until = token.split('.').next().unwrap();
+    for wrong in [token.replacen(until, &(until.parse::<u64>().unwrap() + 1).to_string(), 1), token.replacen(&token[token.len() - 4..], "0000", 1)] {
+        assert_eq!(open(&a, V4, &format!("{name}={wrong}"), UA).await.0, 403);
+    }
+    // what is no WebSocket is not let in by it, nor another rule's
+    let other = json!({ "expression": "http.request.uri.path eq \"/login\"", "action": "managed_challenge", "challenge_every_time": true });
+    env.store.save_item::<FirewallRule>(&env.zone, None, other, true).unwrap();
+    assert_eq!(ask(&a, V4, "GET", "/login", &[("cookie", &back)], String::new()).await.0, 403);
+    assert_eq!(open(&a, V4, &back, UA).await.0, 101, "none of that used it up");
+}
+
+#[tokio::test]
+async fn a_new_websocket_asks_and_a_lost_one_does_not() {
+    let (_env, a, b, _) = fleet_that_lets_back(600).await;
+    let (_, back) = open(&a, V4, &pass(&a, V4).await, UA).await;
+    for edge in [&a, &b] {
+        assert!(asked_why(edge, V4, &back, "").await.is_some(), "a page about to open a new one: a check");
+        assert!(asked_why(edge, V4, &back, "&r=1").await.is_none(), "one that was refused: it only has to try again");
+        assert!(asked_why(edge, OTHER_V4, &back, "&r=1").await.is_some());
+    }
+}
+
+#[tokio::test]
+async fn without_the_option_nothing_comes_back() {
+    let (env, a, _, rule) = fleet_that_lets_back(0).await;
+    let (status, back) = open(&a, V4, &pass(&a, V4).await, UA).await;
+    assert_eq!((status, back.as_str()), (101, ""));
+    // switched on, and off again: a cookie from in between is worth nothing
+    env.store.save_item::<FirewallRule>(&env.zone, Some(&rule), json!({ "reconnect_seconds": 60 }), false).unwrap();
+    let (_, back) = open(&a, V4, &pass(&a, V4).await, UA).await;
+    assert_eq!(open(&a, V4, &back, UA).await.0, 101);
+    env.store.save_item::<FirewallRule>(&env.zone, Some(&rule), json!({ "reconnect_seconds": 0 }), false).unwrap();
+    assert_eq!(open(&a, V4, &back, UA).await.0, 403);
+    assert!(env.store.save_item::<FirewallRule>(&env.zone, Some(&rule), json!({ "reconnect_seconds": 3601 }), false).is_err());
+}
+
+#[tokio::test]
+async fn it_comes_back_after_the_node_that_knows_started_again() {
+    let (env, a, b, _) = fleet_that_lets_back(600).await;
+    let file = std::env::temp_dir().join(format!("fucf-websockets-{}.json", uuid::Uuid::new_v4()));
+    a.waf.reopen.keep_in(file.clone());
+    let (_, back) = open(&a, V4, &pass(&a, V4).await, UA).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    a.waf.reopen.save();
+    // while it is away, the other node cannot say: refused, and the page waits for it before it shows a check
+    knows(&b, "a", withheld::nowhere().await);
+    assert_eq!(open(&b, V6, &back, UA).await.0, 403);
+    let (next, waited) = (node(&env, "a").await, Instant::now());
+    next.waf.reopen.keep_in(file.clone());
+    let (back2, b2) = (back.clone(), b.clone());
+    let asks = tokio::spawn(async move { asked_why(&b2, V6, &back2, "&r=1").await });
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    knows(&b, "a", address(&next, "a"));
+    assert!(asks.await.unwrap().is_none());
+    assert!(waited.elapsed() >= Duration::from_millis(1200) && waited.elapsed() < Duration::from_secs(5), "{:?}", waited.elapsed());
+    assert_eq!(open(&b, V6, &back, UA).await.0, 101);
+    // it never comes back: a check, after a while
+    let (_, back) = open(&next, V4, &pass(&next, V4).await, UA).await;
+    knows(&b, "a", withheld::nowhere().await);
+    let waited = Instant::now();
+    assert!(asked_why(&b, V4, &back, "&r=1").await.is_some());
+    assert!(waited.elapsed() < Duration::from_secs(12), "{:?}", waited.elapsed());
+    let _ = std::fs::remove_file(file);
+}
+
+/// Who asks has to be a node.
+#[tokio::test]
+async fn a_visitor_cannot_ask_about_websockets() {
+    let (_env, a, _, _) = fleet_that_lets_back(600).await;
+    let now = crate::edge::tunnel::unix().to_string();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let good = crate::edge::tunnel::sign(a.tunnels.key2.get().unwrap(), &["edge-reopen", &now, "may", &id, V4, "600"]);
+    for (from, value, answered) in [
+        ("127.0.0.1", format!("{now} may {id} {V4} 600 {good}"), true),
+        (V4, format!("{now} may {id} {V4} 600 {good}"), false),
+        ("127.0.0.1", format!("{now} did {id} {V4} 600 {good}"), false),
+        ("127.0.0.1", format!("{now} may {id} {V4} 600"), false),
+    ] {
+        let (_, headers, _) = ask(&a, from, "POST", "/cdn-cgi/challenge-platform/pass", &[("fucf-edge-reopen", &value)], String::new()).await;
+        assert_eq!(headers.get("fucf-edge-pass-answer").is_some(), answered, "{from} {value}");
+    }
+}
+
+/// With a real connection: one the visitor closes is over, one that breaks comes back.
+#[tokio::test]
+async fn how_a_websocket_ended_says_whether_it_comes_back() {
+    let env = setup().await;
+    let _ = env.edge.node_name.set("a".into());
+    let rule = json!({ "expression": "http.request.headers[\"upgrade\"] eq \"websocket\"", "action": "managed_challenge", "challenge_every_time": true, "reconnect_seconds": 600 });
+    env.store.save_item::<FirewallRule>(&env.zone, None, rule, true).unwrap();
+    env.store.save_item::<OriginRule>(&env.zone, None, json!({ "expression": "http.request.uri.path eq \"/socket\"", "origin_port": accepting().await }), true).unwrap();
+    let connect = async |cookie: &str| {
+        let mut s = TcpStream::connect(("127.0.0.1", env.port)).await.unwrap();
+        let head = format!("GET /socket HTTP/1.1\r\nHost: example.com\r\nUser-Agent: {UA}\r\nCookie: {cookie}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n");
+        s.write_all(head.as_bytes()).await.unwrap();
+        let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+        while !head.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        let back = head.lines().find_map(|l| l.split_once(": ").filter(|(n, v)| n.eq_ignore_ascii_case("set-cookie") && v.starts_with("fucf_back_")).map(|(_, v)| v.split(';').next().unwrap().to_string()));
+        let open = head.starts_with("HTTP/1.1 101");
+        (s, open, back.unwrap_or_else(|| head.clone()))
+    };
+    let had = pass(&env.edge, "127.0.0.1").await;
+    let (first, open, back) = connect(&had).await;
+    assert!(open, "{back}");
+    // still open: it may be lost on the visitor's side alone
+    let (second, open, newer) = connect(&format!("{had}; {back}")).await;
+    assert!(open, "{newer}");
+    drop(first);
+    // the connection breaks, and comes back
+    drop(second);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (mut third, open, back) = connect(&format!("{had}; {newer}")).await;
+    assert!(open, "{back}");
+    // the page closes it: `sock.close()`, or the tab is closed
+    third.write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]).await.unwrap();
+    drop(third);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (_, open, _) = connect(&format!("{had}; {back}")).await;
+    assert!(!open, "the visitor was done with it");
+}
