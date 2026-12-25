@@ -51,7 +51,7 @@ pub mod oidc;
 
 use self::app::{AccessApp, Identity, Pick, ALLOW, BYPASS, DENY};
 use self::keys::{Keyring, Session, SESSION_TYP};
-use super::{escape as esc, full, Body, Edge};
+use super::{cookie_values as cookies, escape as esc, full, Body, Edge};
 use crate::store::{Snapshot, ZoneSnap};
 use bytes::Bytes;
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -187,19 +187,6 @@ fn param(query: &str, name: &str) -> Option<String> {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         (k == name).then(|| percent_encoding::percent_decode_str(&v.replace('+', " ")).decode_utf8_lossy().into_owned())
     })
-}
-
-/// Every value of the cookie `name` the request carries.
-fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(move |pair| {
-            let (k, v) = pair.trim().split_once('=')?;
-            (k.trim() == name).then_some(v.trim())
-        })
 }
 
 fn no_store(resp: &mut Response<Body>) {
@@ -479,28 +466,23 @@ fn not_admitted(nav: bool, who: &Identity, logout: &str) -> Response<Body> {
 
 /// The request headers as the origin, a Worker or a snippet gets them:
 /// `Cf-Access-*` that the visitor sent never pass, nor do the Access
-/// cookies; for a signed-in visitor, who they are.
+/// cookies (every other cookie keeps its bytes, whatever they are); for a
+/// signed-in visitor, who they are.
 pub fn to_origin(headers: &mut HeaderMap, signed: Option<&Signed>) {
     let theirs: Vec<header::HeaderName> = headers.keys().filter(|k| k.as_str().starts_with("cf-access-")).cloned().collect();
     for name in theirs {
         headers.remove(name);
     }
-    let ours = |name: &str| name == COOKIE || name == AGAIN_COOKIE || name.starts_with(FLOW_COOKIE);
-    if headers.get_all(header::COOKIE).iter().any(|v| v.to_str().map_or(true, |v| v.split(';').any(|p| ours(p.trim().split('=').next().unwrap_or("").trim())))) {
-        let kept: Vec<String> = headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(';'))
-            .map(str::trim)
-            .filter(|p| !p.is_empty() && !ours(p.split('=').next().unwrap_or("").trim()))
-            .map(str::to_string)
-            .collect();
+    let ours = |pair: &[u8]| {
+        let name = pair.split(|b| *b == b'=').next().unwrap_or_default().trim_ascii();
+        name == COOKIE.as_bytes() || name == AGAIN_COOKIE.as_bytes() || name.starts_with(FLOW_COOKIE.as_bytes())
+    };
+    let sent = || headers.get_all(header::COOKIE).iter().flat_map(|v| v.as_bytes().split(|b| *b == b';'));
+    if sent().any(ours) {
+        let kept = sent().map(<[u8]>::trim_ascii).filter(|p| !p.is_empty() && !ours(p)).collect::<Vec<_>>().join(&b"; "[..]);
         headers.remove(header::COOKIE);
-        if let Ok(v) = HeaderValue::from_str(&kept.join("; ")) {
-            if !kept.is_empty() {
-                headers.insert(header::COOKIE, v);
-            }
+        if let (false, Ok(v)) = (kept.is_empty(), HeaderValue::from_bytes(&kept)) {
+            headers.insert(header::COOKIE, v);
         }
     }
     if let Some(s) = signed {
@@ -1124,6 +1106,10 @@ mod tests {
         let mut h = HeaderMap::new();
         h.append(header::COOKIE, HeaderValue::from_static("xfucf_access=no; fucf_access=one"));
         h.append(header::COOKIE, HeaderValue::from_static("fucf_access = two"));
+        assert_eq!(cookies(&h, COOKIE).collect::<Vec<_>>(), vec!["one", "two"]);
+        // cookies of the site's that are not ASCII hide none of ours, and one of ours never is
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, HeaderValue::from_bytes(b"name=\xe5\xbc\xa0; fucf_access=one; old=\xd5\xc5; fucf_access=\xe5\xbc\xa0; fucf_access=two").unwrap());
         assert_eq!(cookies(&h, COOKIE).collect::<Vec<_>>(), vec!["one", "two"]);
     }
 

@@ -24,7 +24,7 @@
 //! The decisions are pure functions of a room's state, the time and what the
 //! request carries ([`decide`]), so the tests need no clock or network.
 
-use super::{bi, escape, full, Body, Edge, Lang, LANG_SCRIPT, PAGE_CSS, PAGE_MARK};
+use super::{bi, cookie_values, escape, full, Body, Edge, Lang, LANG_SCRIPT, PAGE_CSS, PAGE_MARK};
 use crate::expr::ReqInfo;
 use crate::items::{in_zone, Item, Meta};
 use crate::store::{Data, StoreError, Zone, ZoneSnap};
@@ -278,16 +278,6 @@ pub fn admission_value(waf: &super::Waf, room: &str, a: &Admission) -> String {
 /// The ticket cookie's value: `<room>.<issued>.<nonce>.<seen>.<mac>`.
 pub fn ticket_value(waf: &super::Waf, room: &str, t: &Ticket) -> String {
     format!("{room}.{}.{:016x}.{}.{}", t.issued, t.nonce, t.seen, waf.mac(&ticket_data(room, t)))
-}
-
-/// The values of every cookie called `name` (HTTP/2 may split the header).
-fn cookie_values<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(move |c| c.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
 /// Lower-case hex of exactly `len` digits: the one spelling cookies are
@@ -900,6 +890,8 @@ mod tests {
         split.append(header::COOKIE, HeaderValue::from_static("x=1"));
         split.append(header::COOKIE, HeaderValue::from_str(&format!("{COOKIE}={good}")).unwrap());
         assert_eq!(read_admission(&waf, &split, &r, 1000), Some(a));
+        // a site's cookie that is not ASCII hides none of them
+        assert_eq!(read_admission(&waf, &cookies(&[("name", "张三".into()), (COOKIE, good.clone())]), &r, 1000), Some(a));
         assert_eq!(read_admission(&waf, &HeaderMap::new(), &r, 1000), None);
         // a name that only starts like the cookie's is another cookie
         assert_eq!(read_admission(&waf, &cookies(&[(&format!("{COOKIE}x"), good)]), &r, 1000), None);

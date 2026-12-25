@@ -692,7 +692,7 @@ fn ticket(edge: &Edge, ip: IpAddr, req: &Request<Body>, host: &str) -> Response<
         return refuse(StatusCode::FORBIDDEN, "cross_origin");
     }
     let Some(sitekey) = query_param(req.uri().query(), "sitekey") else { return refuse(StatusCode::BAD_REQUEST, "missing_sitekey") };
-    let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let ua = &*super::header_text(req.headers(), &header::USER_AGENT);
     let visitor = Visitor { ip, ssl: false, host, headers: req.headers(), threat: threat(edge, ip, ua), ja4: None };
     match ticket_config(&edge.store, &edge.waf, sitekey, &visitor, unix_now()) {
         Ok(cfg) => answer(StatusCode::OK, cfg),
@@ -714,8 +714,8 @@ pub struct Visitor<'a> {
 }
 
 impl Visitor<'_> {
-    fn user_agent(&self) -> &str {
-        self.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default()
+    fn user_agent(&self) -> std::borrow::Cow<'_, str> {
+        super::header_text(self.headers, &header::USER_AGENT)
     }
 }
 
@@ -734,8 +734,8 @@ pub fn ticket_config(store: &Store, waf: &Waf, sitekey: &str, visitor: &Visitor,
     // an address that looks bad is asked to click, as the zone's own challenge would ask it;
     // one that keeps failing is asked for more
     let click = level.challenge(visitor.threat) == Some(true);
-    let (level, click) = challenge::escalate(level, click, challenge::strikes(waf, visitor.ip), challenge::own_strikes(waf, visitor.ip, visitor.user_agent()));
-    let t = WidgetTicket::at(sitekey, host, visitor.ip, visitor.user_agent(), click, level, now);
+    let (level, click) = challenge::escalate(level, click, challenge::strikes(waf, visitor.ip), challenge::own_strikes(waf, visitor.ip, &visitor.user_agent()));
+    let t = WidgetTicket::at(sitekey, host, visitor.ip, &visitor.user_agent(), click, level, now);
     let sealed = t.seal(waf);
     Ok(json!({
         "t": sealed,
@@ -757,7 +757,7 @@ fn stage_script(waf: &Waf, ip: IpAddr, req: &Request<Body>, host: &str, sealed: 
     if cross_site(req.headers(), host) {
         return fail(StatusCode::FORBIDDEN, "cross_origin");
     }
-    let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let ua = &*super::header_text(req.headers(), &header::USER_AGENT);
     let Some(ticket) = WidgetTicket::open(waf, sealed) else { return fail(StatusCode::NOT_FOUND, "bad_ticket") };
     if ticket.ip != ip || ticket.ua != challenge::ua_digest(ua) || ticket.host != host {
         return fail(StatusCode::FORBIDDEN, "other_visitor");
@@ -820,7 +820,7 @@ async fn answer_puzzle(edge: Arc<Edge>, ip: IpAddr, ssl: bool, req: Request<Body
     let Some((sealed, tag, tag_first)) = challenge::answer_parts(&rest) else { return refuse(StatusCode::NOT_FOUND, "bad_path") };
     let Some(ticket) = WidgetTicket::open(&edge.waf, sealed) else { return refuse(StatusCode::FORBIDDEN, "bad_ticket") };
     let Some(stage) = ticket.stage() else { return refuse(StatusCode::FORBIDDEN, "stale") };
-    let ua = parts.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let ua = &*super::header_text(&parts.headers, &header::USER_AGENT);
     if ticket.ip != ip || ticket.ua != challenge::ua_digest(ua) || ticket.host != host {
         return refuse(StatusCode::FORBIDDEN, "other_visitor");
     }
@@ -850,7 +850,7 @@ async fn answer_puzzle(edge: Arc<Edge>, ip: IpAddr, ssl: bool, req: Request<Body
 pub fn judge(waf: &Waf, store: &Store, tickets: &Replay, visitor: &Visitor, report: &Value, ray: &str, now: u64) -> Response<Body> {
     let (ip, host) = (visitor.ip, visitor.host);
     let sealed = report["t"].as_str().unwrap_or_default();
-    let ua = visitor.user_agent();
+    let ua = &*visitor.user_agent();
     let Some(ticket) = WidgetTicket::open(waf, sealed) else { return refuse(StatusCode::FORBIDDEN, "bad_ticket") };
     let Some(stage) = ticket.stage() else { return refuse(StatusCode::FORBIDDEN, "stale") };
     if ticket.expired(now) {

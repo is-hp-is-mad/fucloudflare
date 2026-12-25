@@ -511,15 +511,7 @@ impl Vars {
                 } else if let Some(name) = other.strip_prefix("query.") {
                     query_pairs(self.query.as_deref().unwrap_or("")).into_iter().find(|(k, _)| k == name).map(|(_, v)| v).unwrap_or_default()
                 } else if let Some(name) = other.strip_prefix("cookie.") {
-                    self.headers
-                        .get_all(hyper::header::COOKIE)
-                        .iter()
-                        .filter_map(|v| v.to_str().ok())
-                        .flat_map(|v| v.split(';'))
-                        .filter_map(|kv| kv.trim().split_once('='))
-                        .find(|(k, _)| *k == name)
-                        .map(|(_, v)| v.to_string())
-                        .unwrap_or_default()
+                    super::cookie_bytes(&self.headers, name).next().map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_default()
                 } else if let Some(n) = other.strip_prefix("path.").or_else(|| other.strip_prefix("uri.path.")) {
                     let i: usize = n.parse().ok()?;
                     self.path.split('/').filter(|s| !s.is_empty()).nth(i).unwrap_or("").to_string()
@@ -694,7 +686,7 @@ mod tests {
     fn placeholders() {
         let mut h = HeaderMap::new();
         h.insert("x-trace", HeaderValue::from_static("t1"));
-        h.insert("cookie", HeaderValue::from_static("a=1; session=xyz"));
+        h.insert("cookie", HeaderValue::from_str("name=张三; session=xyz").unwrap());
         let mut v = Vars::new("app.example.com", "app.example.com:8443", true, &Method::GET, "/u/42/edit", Some("x=1&y=a+b"), &h, "203.0.113.9".parse().unwrap());
         v.capture(&ProxyMatch { path_regex: Some(r"^/u/(?P<id>\d+)/(\w+)$".into()), ..Default::default() });
         assert_eq!(v.expand("https://{host}{uri}"), "https://app.example.com/u/42/edit?x=1&y=a+b");

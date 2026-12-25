@@ -607,7 +607,7 @@ pub(super) fn script_response(js: String) -> Response<Body> {
 /// `GET /cdn-cgi/challenge-platform/s/<sealed ticket>`: the ticket's own
 /// script, for the visitor it was made for while it may be answered.
 pub fn stage_script(waf: &Waf, ip: IpAddr, headers: &HeaderMap, sealed: &str) -> Response<Body> {
-    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let ua = &*super::header_text(headers, &header::USER_AGENT);
     let refuse = |status: StatusCode, code: &str| {
         let mut r = script_response(format!("/* {code} */"));
         *r.status_mut() = status;
@@ -828,7 +828,7 @@ fn platform_fits(ua: &str, platform: &str) -> bool {
 /// `ja4`: the fingerprint of the TLS connection the answer came on, if known.
 pub fn assess_at(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, level: Level, ja4: Option<&str>) -> (Outcome, u32, Vec<&'static str>) {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    let ua = header("user-agent");
+    let ua = &*super::header_text(headers, &header::USER_AGENT);
     let s = &answer["s"];
     let mut why: Vec<&'static str> = Vec::new();
     let fail = |code: &'static str, why: Vec<&'static str>| (Outcome::Fail(code), 0, why);
@@ -1158,7 +1158,7 @@ async fn answer_of(waf: std::sync::Arc<Waf>, ip: IpAddr, ssl: bool, req: Request
         Ok(v) => v,
         Err((status, code)) => return refuse(status, code),
     };
-    let ua = parts.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let ua = &*super::header_text(&parts.headers, &header::USER_AGENT);
     if !same_visitor(ticket.ip, ip) || ticket.ua != ua_digest(ua) {
         return refuse(StatusCode::FORBIDDEN, "other_visitor");
     }
@@ -1197,7 +1197,7 @@ fn spend(ticket: &Ticket) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, ray: &str, ja4: Option<&str>, me: &str) -> Response<Body> {
     let sealed = report["t"].as_str().unwrap_or_default();
-    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let ua = &*super::header_text(headers, &header::USER_AGENT);
     fn refuse(code: &'static str) -> Response<Body> {
         answer(StatusCode::FORBIDDEN, json!({ "ok": false, "code": code }))
     }
@@ -1251,8 +1251,7 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
             let secure = if ssl { "; Secure" } else { "" };
             // the script in the site's pages passes quietly from time to time: that takes no pass with a click away
             let has_click = || {
-                let pairs = [header::USER_AGENT, header::COOKIE].map(|n| headers.get_all(&n).iter().filter_map(|v| v.to_str().ok()).map(|v| (n.to_string(), v.to_string())).collect::<Vec<_>>());
-                let info = crate::expr::ReqInfo { ip: Some(ip), headers: pairs.concat(), ..Default::default() };
+                let info = crate::expr::ReqInfo { ip: Some(ip), headers: super::header_pairs(headers), ..Default::default() };
                 waf.holds_click(&ticket.zone, &info)
             };
             let name = if !clicked && has_click() { CLEARANCE_COOKIE_JS } else { CLEARANCE_COOKIE };
@@ -1858,7 +1857,7 @@ mod tests {
         for (clicked, zone, beside) in [(true, "z", true), (false, "z", false), (true, "another", false)] {
             let sealed = light(&waf, ip, Level::Low, None);
             let (path, body) = answer_to(&waf, &sealed, &person(), None);
-            let had = format!("a=b; {CLEARANCE_COOKIE}={}", waf.clearance_for(zone, ip, CHROME, clicked));
+            let had = format!("name=张三; {CLEARANCE_COOKIE}={}", waf.clearance_for(zone, ip, CHROME, clicked));
             let (_, r, set) = post_with(&waf, ip, &path, &body, &had);
             assert_eq!((r, set.len()), (json!({ "ok": true }), 2), "{clicked} {zone}: the pass and the one beside it for the other address family");
             let (name, token) = set[0].split_once('=').unwrap();
@@ -1868,6 +1867,37 @@ mod tests {
             let one = info(format!("{name}={}", token.split(';').next().unwrap()));
             assert!(waf.passed("z", &one, false) && !waf.passed("z", &one, true));
         }
+    }
+
+    #[test]
+    fn a_browser_whose_user_agent_is_not_ascii_passes() {
+        // (apps on Android name themselves, or the phone, in Chinese)
+        let waf = std::sync::Arc::new(Waf::new());
+        let ip: IpAddr = "198.51.100.26".parse().unwrap();
+        let sent = [CHROME.as_bytes(), " 浏览器/1.0".as_bytes()].concat();
+        let mut headers = chrome_headers();
+        headers.insert(header::USER_AGENT, HeaderValue::from_bytes(&sent).unwrap());
+        // the page's ticket is for the User-Agent as the rules read it
+        let info = crate::expr::ReqInfo { ip: Some(ip), headers: super::super::header_pairs(&headers), ..Default::default() };
+        let mut t = Ticket::once("z", ip, info.header("user-agent"), false, Level::Low, None);
+        t.bits = 8;
+        let sealed = t.seal(&waf);
+        assert_eq!(stage_script(&waf, ip, &headers, &sealed).status(), StatusCode::OK);
+        let mut report = person();
+        for at in ["/s/ua", "/s/wk/ua"] {
+            if let Some(v) = report.pointer_mut(at) {
+                *v = json!(info.header("user-agent"));
+            }
+        }
+        let (path, body) = answer_to(&waf, &sealed, &report, None);
+        let mut req = Request::builder().method(Method::POST).uri(path).body(full(body.to_string())).unwrap();
+        *req.headers_mut() = headers;
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let resp = rt.block_on(answer_of(waf.clone(), ip, true, req, "ray".into(), "a".into()));
+        let pass = resp.headers().get(header::SET_COOKIE).map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string());
+        let mut next = info.clone();
+        next.headers.push(("cookie".into(), pass.expect("a pass")));
+        assert!(waf.passed("z", &next, false), "and the pass is good for its next request");
     }
 
     #[test]

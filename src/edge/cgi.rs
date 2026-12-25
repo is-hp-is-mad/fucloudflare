@@ -90,7 +90,7 @@ impl Edge {
             // a ticket for the injected script to pass the check in the background
             let snap = self.store.snapshot();
             let Some(zone) = snap.edge_zone(host) else { return Err(not_found()) };
-            let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+            let ua = &*super::header_text(req.headers(), &header::USER_AGENT);
             let level = super::challenge::Level::of(&zone.zone.settings.security_level);
             return Ok(super::challenge::ticket_answer(&self.waf, &zone.zone.id, ip, ua, level));
         }
@@ -104,7 +104,7 @@ impl Edge {
             // the check on a page of its own, going back to ?to= once passed
             let snap = self.store.snapshot();
             let Some(zone) = snap.edge_zone(host) else { return Err(not_found()) };
-            let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+            let ua = &*super::header_text(req.headers(), &header::USER_AGENT);
             let level = super::challenge::Level::of(&zone.zone.settings.security_level);
             let query = req.uri().query();
             let to = super::challenge::query_value(query, "to").filter(|to| super::challenge::same_site_path(to).is_some()).unwrap_or_else(|| "/".to_string());

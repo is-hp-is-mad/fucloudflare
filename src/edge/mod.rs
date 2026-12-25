@@ -1739,12 +1739,77 @@ fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
     headers.iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect()
 }
 
+/// A header as text, spelled as in [`header_pairs`]; empty when it is not there.
+fn header_text<'a>(headers: &'a HeaderMap, name: &HeaderName) -> std::borrow::Cow<'a, str> {
+    headers.get(name).map(|v| String::from_utf8_lossy(v.as_bytes())).unwrap_or_default()
+}
+
+/// Every value of the cookie `name`, spaces around it trimmed (HTTP/2 may
+/// send several fields). Each cookie is read by itself, as bytes: a site's
+/// own cookies may hold anything, and say nothing about the one asked for.
+pub(crate) fn cookie_bytes<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a [u8]> + 'a {
+    headers.get_all(header::COOKIE).iter().flat_map(|v| v.as_bytes().split(|b| *b == b';')).filter_map(move |pair| {
+        let at = pair.iter().position(|b| *b == b'=')?;
+        (pair[..at].trim_ascii() == name.as_bytes()).then(|| pair[at + 1..].trim_ascii())
+    })
+}
+
+/// The same for a cookie of the edge's own, whose values are all ASCII.
+pub(crate) fn cookie_values<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    cookie_bytes(headers, name).filter(|v| v.is_ascii()).filter_map(|v| std::str::from_utf8(v).ok())
+}
+
+// A Worker has header values as text, but some are not UTF-8 (a GBK site's
+// cookies): what it hands on, or answers with, unchanged has to be the bytes
+// that came. So a byte that is no UTF-8 is a character of its own there,
+// U+EF80 to U+EFFF (private use) for 0x80 to 0xFF, and turned back
+// afterwards. Those characters themselves, should a value hold them, are
+// taken for bytes too, so that every value comes back as it was.
+
+const BYTE_CHARS: std::ops::RangeInclusive<char> = '\u{ef80}'..='\u{efff}';
+
+/// Headers as a Worker gets them; [`header_map`] turns them back.
+fn worker_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    let text = |v: &HeaderValue| {
+        let mut out = String::with_capacity(v.len());
+        let byte = |out: &mut String, b: u8| out.extend(char::from_u32(0xef00 + u32::from(b)));
+        for chunk in v.as_bytes().utf8_chunks() {
+            for c in chunk.valid().chars() {
+                if BYTE_CHARS.contains(&c) {
+                    c.encode_utf8(&mut [0; 4]).bytes().for_each(|b| byte(&mut out, b));
+                } else {
+                    out.push(c);
+                }
+            }
+            chunk.invalid().iter().for_each(|b| byte(&mut out, *b));
+        }
+        out
+    };
+    headers.iter().map(|(n, v)| (n.as_str().to_string(), text(v))).collect()
+}
+
+/// A header a Worker made or handed on (see [`worker_pairs`]), if it is one.
+pub(crate) fn worker_header(name: &str, value: &str) -> Option<(HeaderName, HeaderValue)> {
+    let value = if value.contains(|c| BYTE_CHARS.contains(&c)) {
+        let mut bytes = Vec::with_capacity(value.len());
+        for c in value.chars() {
+            if BYTE_CHARS.contains(&c) {
+                bytes.push((u32::from(c) & 0xff) as u8);
+            } else {
+                bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+        }
+        HeaderValue::from_bytes(&bytes)
+    } else {
+        HeaderValue::from_str(value)
+    };
+    Some((HeaderName::from_bytes(name.as_bytes()).ok()?, value.ok()?))
+}
+
 fn header_map(pairs: &[(String, String)]) -> HeaderMap {
     let mut map = HeaderMap::new();
-    for (n, v) in pairs {
-        if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(n.as_bytes()), HeaderValue::from_str(v)) {
-            map.append(n, v);
-        }
+    for (n, v) in pairs.iter().filter_map(|(n, v)| worker_header(n, v)) {
+        map.append(n, v);
     }
     map
 }
@@ -2900,12 +2965,7 @@ impl Edge {
             _ => return Err(format!("unsupported URL '{url}': only http(s) is allowed")),
         };
         let host = uri.host().unwrap_or_default().to_ascii_lowercase();
-        let mut map = HeaderMap::new();
-        for (n, v) in &headers {
-            if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(n.as_bytes()), HeaderValue::from_str(v)) {
-                map.append(n, v);
-            }
-        }
+        let mut map = header_map(&headers);
         map.remove(header::CONTENT_LENGTH);
         let info = ReqInfo {
             ip: parent.ip,
@@ -2950,6 +3010,7 @@ impl Edge {
                 if self.secrets_elsewhere() && crate::withheld::worker_needs_full_node(&script) {
                     return Err(format!("{url}: its Worker runs on the fleet's full nodes only"));
                 }
+                info.headers = worker_pairs(&map);
                 crate::workers::run_at(self.clone(), snap.clone(), script, info, body, caller.depth + 1)
                     .await
                     .map_err(|e| format!("{} {}: {}", e.status, e.title, e.detail))?
@@ -3006,7 +3067,7 @@ impl Edge {
         };
         let (parts, body) = resp.into_parts();
         let data = collect_limited(body, WORKER_BODY_LIMIT).await.map_err(|e| format!("reading response body: {e}"))?;
-        Ok((parts.status.as_u16(), header_pairs(&parts.headers), data))
+        Ok((parts.status.as_u16(), worker_pairs(&parts.headers), data))
     }
 
     /// A request the node makes for itself (an OpenID Connect provider's
@@ -3754,6 +3815,7 @@ impl Edge {
                     return Err(EdgeError::new(502, "Worker unavailable here", "this Worker runs on the fleet's full nodes only"));
                 }
                 let body = body.collect(WORKER_BODY_LIMIT).await?;
+                info.headers = worker_pairs(&headers);
                 if workercache::on(script) && !cdn_cgi && robots_head.is_none() {
                     workercache::answer(&self, &snap, zone, script, info, &headers, body, false).await?
                 } else {
