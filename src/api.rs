@@ -1255,18 +1255,7 @@ fn oauth_random_b64url(len: usize) -> String {
 }
 
 fn extract_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
-    for hv in headers.get_all(header::COOKIE) {
-        if let Ok(s) = hv.to_str() {
-            for part in s.split(';') {
-                if let Some((k, v)) = part.trim().split_once('=') {
-                    if k.trim() == name {
-                        return Some(v.trim().to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
+    crate::edge::cookie_values(headers, name).next().map(str::to_string)
 }
 
 /// Where single sign-on started from the page that allows an agent in (crate::mcp_auth) goes back to.

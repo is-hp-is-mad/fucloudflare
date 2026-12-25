@@ -37,7 +37,6 @@ use boa_engine::object::builtins::{AlignedVec, JsArrayBuffer};
 use boa_engine::property::Attribute;
 use boa_engine::{js_string, Context, JsError, JsNativeError, JsResult, JsString, JsValue, NativeFunction, Script, Source};
 use bytes::Bytes;
-use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Response, StatusCode};
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -1029,7 +1028,7 @@ pub async fn run_at(
         if matches!(n.to_ascii_lowercase().as_str(), "content-length" | "transfer-encoding" | "connection") {
             continue;
         }
-        if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(n.as_bytes()), HeaderValue::from_str(v)) {
+        if let Some((n, v)) = crate::edge::worker_header(n, v) {
             resp.headers_mut().append(n, v);
         }
     }

@@ -907,7 +907,7 @@ export default {
   KV、D1、变量、子请求都碰不到。两个处理函数都可以不写。
 - **URL 只能留在原地**：新的 `request.url` 只能是路径（`/a?b=1`），或协议和主机名都与原请求相同（不带端口）的完整地址；别的主机、片段（`#`）、
   以 `//` 开头的路径、非可见 ASCII、超过 8 KiB 都算失败。要把请求送到别处，用回源规则或 Worker。
-- `host`、`content-length`、`transfer-encoding`、`connection`、`upgrade` 不能改（和改写规则一样）；头名必须是合法 token，值只能是可见 ASCII；
+- `host`、`content-length`、`transfer-encoding`、`connection`、`upgrade` 不能改（和改写规则一样）；头名必须是合法 token，值不能有换行等控制字符（可以有中文）；
   最多留下 200 个头、合计 64 KiB（原本就超过的除外）。脚本在自己的上下文里做什么都行，但它留下的结果边缘会再检查一遍。
 - 可以写 `async`，但没有东西可等：处理函数返回时 Promise 还没完成（`await` 任何东西）就算失败，Promise 被拒绝也算失败。
 - **失败时**：这个 Snippet 的改动全部作废；`on_error` 为 `fail`（默认）时回 500，为 `continue` 时当作没匹配、继续往下走。

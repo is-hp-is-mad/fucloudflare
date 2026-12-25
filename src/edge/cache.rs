@@ -145,7 +145,8 @@ pub enum Decision {
 /// no visitor (see [`for_visitor`]); the second goes on, to a CDN in front.
 pub const TARGETED: [&str; 2] = ["cloudflare-cdn-cache-control", "cdn-cache-control"];
 
-/// The header of [`TARGETED`] the cache goes by, if the answer has one that says something.
+/// The header of [`TARGETED`] the cache goes by, if the answer has one that says something
+/// (one that is not ASCII is no structured field, and `Cache-Control` counts).
 fn targeted_by(headers: &HeaderMap) -> Option<&'static str> {
     TARGETED.into_iter().find(|name| headers.get_all(*name).iter().any(|v| v.to_str().is_ok_and(|v| !v.trim().is_empty())))
 }
@@ -203,8 +204,8 @@ fn directives_of(headers: &HeaderMap, name: &str) -> Vec<(String, Option<String>
     headers
         .get_all(name)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
+        // (a value that is not ASCII must not hide the `private` beside it)
+        .flat_map(|v| String::from_utf8_lossy(v.as_bytes()).split(',').map(str::to_string).collect::<Vec<_>>())
         .map(|d| match d.trim().split_once('=') {
             Some((k, v)) => (k.trim().to_ascii_lowercase(), Some(v.trim().trim_matches('"').to_string())),
             None => (d.trim().to_ascii_lowercase(), None),
@@ -259,7 +260,7 @@ pub(super) fn split_tags<'a>(values: impl Iterator<Item = &'a str>) -> Vec<Strin
 
 /// The tags the origin put on an answer (`Cache-Tag: a, b`): what is kept can be purged by them.
 pub fn tags_of(headers: &HeaderMap) -> Vec<String> {
-    split_tags(headers.get_all("cache-tag").iter().filter_map(|v| v.to_str().ok()))
+    split_tags(headers.get_all("cache-tag").iter().filter_map(|v| std::str::from_utf8(v.as_bytes()).ok()))
 }
 
 /// May this request be answered from / stored into the cache?
@@ -1394,6 +1395,9 @@ pub(super) struct FileHead {
     pub(super) key: String,
     status: u16,
     pub(super) headers: Vec<(String, String)>,
+    /// Those whose values are not UTF-8.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    raw_headers: Vec<(String, Vec<u8>)>,
     /// When it was stored, and for how long it is fresh (ms).
     pub(super) stored_ms: u64,
     pub(super) ttl_ms: u64,
@@ -1578,8 +1582,8 @@ impl Disk {
         let len = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
         let head: FileHead = serde_json::from_slice(data.get(4..4 + len)?).ok()?;
         let mut headers = HeaderMap::new();
-        for (name, value) in &head.headers {
-            if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
+        for (name, value) in head.headers.iter().map(|(n, v)| (n, v.as_bytes())).chain(head.raw_headers.iter().map(|(n, v)| (n, &v[..]))) {
+            if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_bytes(value)) {
                 headers.append(n, v);
             }
         }
@@ -1719,10 +1723,18 @@ impl Disk {
                 Job::Remove(_) => Disk::run_removal(job),
                 Job::Write(key, entry, moment) => {
                     let path = dir.join(Disk::file_name(&key, entry.piece.as_ref()));
+                    let (mut headers, mut raw_headers) = (Vec::new(), Vec::new());
+                    for (n, v) in &entry.headers {
+                        match std::str::from_utf8(v.as_bytes()) {
+                            Ok(text) => headers.push((n.as_str().to_string(), text.to_string())),
+                            Err(_) => raw_headers.push((n.as_str().to_string(), v.as_bytes().to_vec())),
+                        }
+                    }
                     let head = FileHead {
                         key: key.clone(),
                         status: entry.status.as_u16(),
-                        headers: entry.headers.iter().filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string()))).collect(),
+                        headers,
+                        raw_headers,
                         stored_ms: unix_ms(SystemTime::now()).saturating_sub(entry.stored.elapsed().as_millis() as u64),
                         ttl_ms: entry.ttl.as_millis() as u64,
                         zone_id: entry.zone_id.clone(),
@@ -2285,6 +2297,8 @@ mod tests {
         let entry = |url: &str, n: usize| {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, "text/css".parse().unwrap());
+            headers.insert(header::CONTENT_DISPOSITION, "attachment; filename=\"报告.pdf\"".parse().unwrap());
+            headers.insert("x-old", HeaderValue::from_bytes(b"\xb1\xa8\xb8\xe6").unwrap());
             Entry { status: StatusCode::OK, headers, body: Bytes::from(vec![b'x'; n]), stored: Instant::now(), ttl: Duration::from_secs(600), zone_id: "z".into(), url: url.into(), piece: None }
         };
         {
@@ -2296,6 +2310,8 @@ mod tests {
             assert!(cache.get("https|a.test/a.css|ae=").is_none(), "no longer in memory");
             let back = cache.lookup("https|a.test/a.css|ae=br").await.expect("read back from disk");
             assert!(back.fresh() && back.body.len() == 1500 && back.headers[header::CONTENT_TYPE] == "text/css");
+            assert_eq!(back.headers[header::CONTENT_DISPOSITION].as_bytes(), "attachment; filename=\"报告.pdf\"".as_bytes());
+            assert_eq!(back.headers["x-old"].as_bytes(), b"\xb1\xa8\xb8\xe6");
             assert_eq!(cache.usage().1, 2, "what is fresh only briefly stays in memory");
         }
         // a new process: the index is rebuilt from the files
