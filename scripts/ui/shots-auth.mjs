@@ -101,6 +101,11 @@ console.log("this site only: ok");
   };
   const shot = (page, name) => page.screenshot({ path: `${out}/auth-qr-${name}.png`, fullPage: true });
   const watch = (page, name) => page.on("pageerror", (e) => bad(`${name}: ${e}`));
+  // (page.waitForFunction evaluates a string, which these pages' CSP refuses)
+  const until = async (page, fn, arg, ms = 15000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await page.waitForTimeout(100)) if (await page.evaluate(fn, arg).catch(() => false)) return;
+    throw new Error("waited " + ms + " ms");
+  };
   const text = async (page) => (await page.locator("main").innerText()).slice(0, 500);
   const agree = async (phone, number) => {
     await phone.waitForSelector("#qr-ok:enabled", { timeout: 10000 });
@@ -149,7 +154,7 @@ console.log("this site only: ok");
     await pc.click("#btn-qr"); await pc.waitForSelector("#qr-code svg");
     await phone.goto(readQr(await pc.locator("#qr-code").innerHTML()));
     await phone.waitForSelector("#qr-ok:enabled"); await phone.click("#qr-no");
-    await pc.waitForFunction(() => document.getElementById("qr-text").textContent.includes("拒绝"), null, { timeout: 15000 }).catch(async () => bad("not told of the refusal: " + await text(pc)));
+    await until(pc, () => document.getElementById("qr-text").textContent.includes("拒绝"), null, 15000).catch(async () => bad("not told of the refusal: " + await text(pc)));
     await pc.click("#qr-again"); await pc.waitForSelector("#qr-code svg:visible");
     await pc.context().close();
   }
@@ -169,12 +174,12 @@ console.log("this site only: ok");
   watch(tablet, "tablet");
   await tablet.goto(fixed);
   await tablet.click("#k-go");
-  await tablet.waitForFunction(() => /^\d\d$/.test(document.getElementById("k-number").textContent), null, { timeout: 10000 }).catch(async () => bad("no number on the new device: " + await text(tablet)));
+  await until(tablet, () => /^\d\d$/.test(document.getElementById("k-number").textContent), null, 10000).catch(async () => bad("no number on the new device: " + await text(tablet)));
   const number = await tablet.locator("#k-number").innerText();
   if ((await tablet.evaluate(() => location.hash)).includes(".") === false || (await tablet.evaluate(() => location.hash)).length > 30) bad("the code's secret stays in the address bar");
   await fits(tablet, "the new device"); await shot(tablet, "fixed-asks");
   await tablet.reload();
-  await tablet.waitForFunction((n) => document.getElementById("k-number").textContent === n, number, { timeout: 15000 }).catch(async () => bad("a reload lost the request: " + await text(tablet)));
+  await until(tablet, (n) => document.getElementById("k-number").textContent === n, number, 15000).catch(async () => bad("a reload lost the request: " + await text(tablet)));
   // the owner's account page, left open, hears of it by itself
   await phone.waitForSelector("#qr-waiting .btn", { timeout: 15000 }).catch(async () => bad("the owner is not told"));
   if (!(await phone.title()).startsWith("(1)")) bad("the tab does not say so: " + await phone.title());
@@ -188,7 +193,7 @@ console.log("this site only: ok");
   await phone.goto(site + "/account", { waitUntil: "networkidle" });
   phone.on("dialog", (d) => d.accept());
   await phone.click('[data-qr="revoke"]');
-  await phone.waitForFunction(() => !document.querySelector('[data-qr="revoke"]'), null, { timeout: 10000 });
+  await until(phone, () => !document.querySelector('[data-qr="revoke"]'), null, 10000);
   const late = await open(hand, "en-US", "light");
   await late.goto(fixed); await late.click("#k-go");
   await late.waitForSelector("#k-err:not(.hidden)", { timeout: 10000 });
