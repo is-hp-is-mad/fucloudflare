@@ -222,7 +222,7 @@ fn the_origins_answer_is_turned_back() {
 }
 
 /// A relay between two pipes; returns the visitor's and the origin's ends.
-fn start(opts: Opts) -> (DuplexStream, DuplexStream, tokio::task::JoinHandle<()>) {
+fn start(opts: Opts) -> (DuplexStream, DuplexStream, tokio::task::JoinHandle<End>) {
     let (client, client_edge) = duplex(256 * 1024);
     let (origin, origin_edge) = duplex(256 * 1024);
     let task = tokio::spawn(relay(client_edge, origin_edge, opts));
@@ -255,7 +255,7 @@ async fn relay_passes_frames_on_unchanged() {
     assert_eq!(read_frame_soon(&mut client).await.unwrap().0, 0x8);
     drop(client);
     drop(origin);
-    tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap(), End::ClosedByVisitor);
 }
 
 #[tokio::test]
@@ -324,7 +324,7 @@ async fn a_side_that_answered_and_went_silent_is_closed() {
     }
     assert_eq!(closed, Some(GOING_AWAY));
     drop(client);
-    tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap(), End::VisitorSilent);
     talk.abort();
 }
 
@@ -336,13 +336,15 @@ async fn a_side_that_goes_away_leaves_a_close_frame() {
     let (op, masked, p) = read_frame_soon(&mut client).await.unwrap();
     assert_eq!((op, masked, close_code(&p)), (0x8, false, BAD_GATEWAY));
     drop(client);
-    tokio::time::timeout(Duration::from_secs(15), task).await.unwrap().unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(15), task).await.unwrap().unwrap(), End::OriginGone);
 
     // the visitor's breaks: the origin hears a masked 1001
-    let (client, mut origin, _task) = start(Opts::default());
+    let (client, mut origin, task) = start(Opts::default());
     drop(client);
     let (op, masked, p) = read_frame_soon(&mut origin).await.unwrap();
     assert_eq!((op, masked, close_code(&p)), (0x8, true, GOING_AWAY));
+    drop(origin);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(15), task).await.unwrap().unwrap(), End::VisitorGone);
 
     // not WebSocket frames: no Close is made up
     let (mut client, mut origin, _task) = start(Opts::default());
@@ -371,7 +373,7 @@ async fn a_stop_closes_both_sides_and_counts_down() {
     let (op, masked, p) = read_frame_soon(&mut origin).await.unwrap();
     assert_eq!((op, masked, close_code(&p)), (0x8, true, GOING_AWAY));
     // the peers do not answer: the edge stops waiting
-    tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap(), End::EdgeRestart);
     assert_eq!(live.load(Ordering::SeqCst), 0);
     drop((client, origin));
 
@@ -379,7 +381,7 @@ async fn a_stop_closes_both_sides_and_counts_down() {
     let (mut client, _origin, task) = start(Opts { stop: Some(stop_rx), live: Some(live.clone()), ..Default::default() });
     let (op, _, p) = read_frame_soon(&mut client).await.unwrap();
     assert_eq!((op, close_code(&p)), (0x8, SERVICE_RESTART));
-    tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap(), End::EdgeRestart);
     assert_eq!(live.load(Ordering::SeqCst), 0);
 }
 
@@ -389,5 +391,41 @@ async fn idle_connections_end() {
     let (op, _, p) = read_frame_soon(&mut client).await.unwrap();
     assert_eq!((op, close_code(&p)), (0x8, GOING_AWAY));
     assert_eq!(read_frame_soon(&mut origin).await.unwrap().0, 0x8);
-    tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap(), End::Idle);
+}
+
+/// The origin ends it, and the visitor's browser answers with a Close of its own: that is no wish of the visitor's.
+#[tokio::test]
+async fn who_closed_first_is_what_counts() {
+    let (mut client, mut origin, task) = start(Opts::default());
+    origin.write_all(&raw_frame(0x8, &close_payload(1011, "target closed"), false)).await.unwrap();
+    assert_eq!(read_frame_soon(&mut client).await.unwrap().0, 0x8);
+    client.write_all(&raw_frame(0x8, &close_payload(1011, ""), true)).await.unwrap();
+    drop((client, origin));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(15), task).await.unwrap().unwrap(), End::ClosedByOrigin);
+}
+
+/// The full node behind an accelerate node takes that one for the visitor: a break here reaches it as a break.
+#[tokio::test]
+async fn a_node_behind_gets_no_close_of_ours() {
+    let end_seen = async |mut origin: DuplexStream| {
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(15), origin.read_to_end(&mut rest)).await.unwrap().unwrap();
+        rest
+    };
+    let (client, origin, _task) = start(Opts { node_behind: true, ..Default::default() });
+    drop(client);
+    assert!(end_seen(origin).await.is_empty(), "the visitor's connection broke");
+    let (stop_tx, stop_rx) = watch::channel(None);
+    let (mut client, origin, task) = start(Opts { node_behind: true, stop: Some(stop_rx), ..Default::default() });
+    stop_tx.send(Some(SERVICE_RESTART)).unwrap();
+    assert_eq!(close_code(&read_frame_soon(&mut client).await.unwrap().2), SERVICE_RESTART);
+    // (a browser answers it)
+    client.write_all(&raw_frame(0x8, &close_payload(SERVICE_RESTART, ""), true)).await.unwrap();
+    assert!(end_seen(origin).await.is_empty(), "this node restarts");
+    task.await.unwrap();
+    // the visitor's own Close goes on
+    let (mut client, mut origin, _task) = start(Opts { node_behind: true, ..Default::default() });
+    client.write_all(&raw_frame(0x8, &close_payload(1000, ""), true)).await.unwrap();
+    assert_eq!(read_frame_soon(&mut origin).await.unwrap().0, 0x8);
 }

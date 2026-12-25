@@ -28,7 +28,7 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
@@ -206,11 +206,14 @@ pub struct Opts {
     /// Books what goes to the visitor against the node's traffic allowance
     /// (crate::limits), as a response body's bytes are.
     pub meter: Option<Arc<crate::limits::Limits>>,
+    /// What is called the origin here is a node that takes this one for the
+    /// visitor: it is to see a break as one, not a Close made up here.
+    pub node_behind: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { keepalive: None, idle: IDLE, stop: None, live: None, meter: None }
+        Opts { keepalive: None, idle: IDLE, stop: None, live: None, meter: None, node_behind: false }
     }
 }
 
@@ -267,6 +270,46 @@ struct Shared {
     opaque: AtomicBool,
     /// Our Pings' payload, so that the answers are known and kept.
     token: Vec<u8>,
+    /// How it ended, by what came first.
+    end: OnceLock<End>,
+    /// No Close of ours goes to the origin (see [`Opts::node_behind`]).
+    no_close_up: bool,
+}
+
+/// How a relay ended: what came first.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum End {
+    /// The visitor's Close frame: a page that is done with it, or goes away.
+    ClosedByVisitor,
+    /// The visitor's connection was gone, with no Close.
+    VisitorGone,
+    /// The visitor answered Pings and then was silent.
+    VisitorSilent,
+    /// The origin's Close frame.
+    ClosedByOrigin,
+    /// The origin's connection was gone, or silent.
+    OriginGone,
+    /// Nobody said anything for long.
+    Idle,
+    /// This process stops, or hands over to the next binary.
+    EdgeRestart,
+    /// It never began.
+    Broken,
+}
+
+impl std::fmt::Display for End {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            End::ClosedByVisitor => "closed by the visitor",
+            End::VisitorGone => "the visitor's connection broke",
+            End::VisitorSilent => "the visitor stopped answering",
+            End::ClosedByOrigin => "closed by the origin",
+            End::OriginGone => "the origin's connection broke",
+            End::Idle => "idle",
+            End::EdgeRestart => "this node restarts",
+            End::Broken => "it never began",
+        })
+    }
 }
 
 impl Shared {
@@ -288,7 +331,7 @@ enum Inject {
 }
 
 /// Join a visitor's connection and the origin's for a WebSocket.
-pub async fn relay<C: Io + 'static, O: Io + 'static>(client: C, origin: O, opts: Opts) {
+pub async fn relay<C: Io + 'static, O: Io + 'static>(client: C, origin: O, opts: Opts) -> End {
     let _live = opts.live.map(|n| {
         n.fetch_add(1, Ordering::SeqCst);
         Live(n)
@@ -299,6 +342,8 @@ pub async fn relay<C: Io + 'static, O: Io + 'static>(client: C, origin: O, opts:
         answers: [AtomicBool::new(false), AtomicBool::new(false)],
         opaque: AtomicBool::new(false),
         token: format!("fucf {}", &uuid::Uuid::new_v4().simple().to_string()[..12]).into_bytes(),
+        end: OnceLock::new(),
+        no_close_up: opts.node_behind,
     });
     let (cr, cw) = tokio::io::split(client);
     let (or, ow) = tokio::io::split(origin);
@@ -320,11 +365,14 @@ pub async fn relay<C: Io + 'static, O: Io + 'static>(client: C, origin: O, opts:
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let close_both = |client_code: u16, origin_code: u16| {
         let _ = to_client.try_send(Inject::Close(client_code, reason(client_code)));
-        let _ = to_origin.try_send(Inject::Close(origin_code, reason(origin_code)));
+        if !opts.node_behind {
+            let _ = to_origin.try_send(Inject::Close(origin_code, reason(origin_code)));
+        }
     };
     // already stopping when this one began
     if let Some(code) = stop.as_ref().and_then(|rx| *rx.borrow()) {
         stopped = true;
+        let _ = shared.end.set(End::EdgeRestart);
         close_both(code, GOING_AWAY);
         deadline = Some(Instant::now() + CLOSING);
     }
@@ -351,6 +399,7 @@ pub async fn relay<C: Io + 'static, O: Io + 'static>(client: C, origin: O, opts:
                         let code = *stop.as_ref().unwrap().borrow();
                         if let Some(code) = code {
                             stopped = true;
+                            let _ = shared.end.set(End::EdgeRestart);
                             close_both(code, GOING_AWAY);
                             deadline = Some(Instant::now() + CLOSING);
                         }
@@ -369,6 +418,7 @@ pub async fn relay<C: Io + 'static, O: Io + 'static>(client: C, origin: O, opts:
         let (qc, qo) = (shared.quiet(Side::Client), shared.quiet(Side::Origin));
         let opaque = shared.opaque.load(Ordering::Relaxed);
         if qc >= opts.idle && qo >= opts.idle {
+            let _ = shared.end.set(End::Idle);
             if !opaque {
                 close_both(GOING_AWAY, GOING_AWAY);
             }
@@ -384,8 +434,14 @@ pub async fn relay<C: Io + 'static, O: Io + 'static>(client: C, origin: O, opts:
             if answers && quiet >= k * MISSED {
                 tracing::debug!(?side, quiet_s = quiet.as_secs(), "websocket peer gone");
                 match side {
-                    Side::Client => close_both(GOING_AWAY, GOING_AWAY),
-                    Side::Origin => close_both(BAD_GATEWAY, GOING_AWAY),
+                    Side::Client => {
+                        let _ = shared.end.set(End::VisitorSilent);
+                        close_both(GOING_AWAY, GOING_AWAY)
+                    }
+                    Side::Origin => {
+                        let _ = shared.end.set(End::OriginGone);
+                        close_both(BAD_GATEWAY, GOING_AWAY)
+                    }
                 }
                 deadline = Some(now + CLOSING);
                 break;
@@ -396,6 +452,7 @@ pub async fn relay<C: Io + 'static, O: Io + 'static>(client: C, origin: O, opts:
             }
         }
     }
+    shared.end.get().copied().unwrap_or(End::Broken)
 }
 
 fn reason(code: u16) -> &'static str {
@@ -433,7 +490,10 @@ where
             },
             read = src.read(&mut buf) => {
                 let n = match read {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        let _ = shared.end.set(if side == Side::Client { End::VisitorGone } else { End::OriginGone });
+                        break;
+                    }
                     Ok(n) => n,
                 };
                 shared.saw(side);
@@ -453,6 +513,12 @@ where
                             }
                             if opcode == OP_CLOSE {
                                 closed_by_src = true;
+                                let first = shared.end.set(if side == Side::Client { End::ClosedByVisitor } else { End::ClosedByOrigin }).is_ok();
+                                if side == Side::Client && shared.no_close_up && !first && shared.end.get() != Some(&End::ClosedByOrigin) {
+                                    // the visitor's answer to a Close of ours, which the node behind heard nothing of
+                                    closed_to_dst = true;
+                                    continue;
+                                }
                                 if closed_to_dst {
                                     continue;
                                 }
@@ -489,7 +555,8 @@ where
         }
     }
     // `src` is gone: the other peer hears it as a Close, not as a broken connection
-    if !closed_by_src && !closed_to_dst && !shared.opaque.load(Ordering::Relaxed) && parser.at_boundary() {
+    let quietly = side == Side::Client && shared.no_close_up;
+    if !quietly && !closed_by_src && !closed_to_dst && !shared.opaque.load(Ordering::Relaxed) && parser.at_boundary() {
         let code = if side == Side::Origin { BAD_GATEWAY } else { GOING_AWAY };
         let _ = dst.write_all(&frame(OP_CLOSE, &close_payload(code, reason(code)), masked)).await;
     }

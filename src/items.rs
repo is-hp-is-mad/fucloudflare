@@ -69,6 +69,10 @@ fn yes() -> bool {
     true
 }
 
+fn none_asked(n: &u32) -> bool {
+    *n == 0
+}
+
 fn invalid<T>(msg: impl Into<String>) -> Result<T, StoreError> {
     Err(StoreError::Invalid(msg.into()))
 }
@@ -482,13 +486,22 @@ pub struct FirewallRule {
     /// elsewhere on the site does not count); for a login or a form post.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub challenge_every_time: bool,
+    /// With it: for so many seconds after a WebSocket that was let in breaks
+    /// (0: not at all), its browser may open it again without a new check
+    /// (see crate::edge::reopen).
+    #[serde(default, skip_serializing_if = "none_asked")]
+    pub reconnect_seconds: u32,
 }
 
 impl Item for FirewallRule {
     item_boilerplate!(firewall_rules);
     fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
         check_expr(&self.expression, d)?;
-        one_of("action", &self.action, &["block", "js_challenge", "managed_challenge", "log", "skip"])
+        one_of("action", &self.action, &["block", "js_challenge", "managed_challenge", "log", "skip"])?;
+        if self.reconnect_seconds > crate::edge::reopen::MAX_RECONNECT {
+            return invalid(format!("reconnect_seconds must be 0 to {}", crate::edge::reopen::MAX_RECONNECT));
+        }
+        Ok(())
     }
 }
 

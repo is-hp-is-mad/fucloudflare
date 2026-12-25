@@ -73,6 +73,13 @@ pub struct ReqInfo {
     /// The rules that challenge every time (their ids) whose pass this
     /// request brought and used up (see crate::edge::passes).
     pub passes: Vec<String>,
+    /// The WebSockets those rules let in before that the browser's cookies name: the ones this
+    /// request comes back to, and other tabs' (see crate::edge::reopen).
+    pub backs: Vec<crate::edge::reopen::Back>,
+    /// With those: the User-Agent as the browser sent it, whatever the zone's rules made of it.
+    pub sent_ua: String,
+    /// The visitor's address in the other family, where a pass knew it.
+    pub other_ip: Option<IpAddr>,
 }
 
 impl ReqInfo {

@@ -36,6 +36,7 @@ pub mod managedheaders;
 pub mod mtls;
 pub mod openapi;
 pub mod passes;
+pub mod reopen;
 pub mod pageshield;
 pub mod passthrough;
 pub mod prefetch;
@@ -1910,6 +1911,7 @@ impl Edge {
             stop: Some(self.ws_stop.subscribe()),
             live: Some(self.ws_live.clone()),
             meter: None,
+            node_behind: false,
         }
     }
 
@@ -2716,8 +2718,22 @@ impl Edge {
             let mut opts = self.ws_opts(front);
             // what goes to a visitor counts toward the node's allowance, as a body does
             opts.meter = front.then(|| self.limits.clone());
-            tokio::spawn(join_upgraded(client_side, origin_side, ws, opts));
-            let (parts, _) = resp.into_parts();
+            // (it may come back when it breaks, where the rule that let it in says so)
+            let let_in = if front && ws { self.let_in(zone, &info) } else { None };
+            let (open, cookies) = let_in.map_or((None, Vec::new()), |(open, cookies)| (Some(open), cookies));
+            let host = info.host.clone();
+            tokio::spawn(async move {
+                let began = Instant::now();
+                let end = join_upgraded(client_side, origin_side, ws, opts).await;
+                if let Some(open) = open {
+                    tracing::info!(host, seconds = began.elapsed().as_secs(), "websocket ended: {end}");
+                    open.ended(end == websocket::End::ClosedByVisitor);
+                }
+            });
+            let (mut parts, _) = resp.into_parts();
+            for cookie in cookies {
+                parts.headers.append(header::SET_COOKIE, cookie);
+            }
             let mut out = Response::new(full(Bytes::new()));
             *out.status_mut() = parts.status;
             *out.headers_mut() = parts.headers;
@@ -3798,6 +3814,7 @@ impl Edge {
         if let Some(head) = &mut whole_later {
             self.renew_passes(&zone.zone.id, &info, head.headers_mut());
         }
+        let (visitor, backs) = (info.ip, info.backs.clone());
         let mut resp = match worker {
             // (a visitor never runs a Worker's scheduled handler: the authenticated
             // API's `POST /workers/scripts/{name}/scheduled` does, for the panel's "run now")
@@ -3825,6 +3842,10 @@ impl Edge {
                 }
             }
             None => match self.fetch(&snap, zone, Outgoing { info, headers, body, on_upgrade, grpc, refresh: false, leg }).await {
+                Ok(resp) if resp.status() == StatusCode::SWITCHING_PROTOCOLS => {
+                    self.came_back(zone, visitor, backs);
+                    resp
+                }
                 // the full node did not take the tier fetch: it gets the request whole
                 Err(e) if tierfetch::is_declined(&e) => match whole_later.take() {
                     Some(head) => return self.clone().hand_to_full_node(ip, ssl, head.request()).await,
@@ -4267,7 +4288,13 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Requ
             return resp;
         }
     }
-    // another node asks about a human check's pass that this one made (crate::edge::passes)
+    // another node asks about a WebSocket that broke and was let in here (crate::edge::reopen), or
+    // about a human check's pass that this one made (crate::edge::passes)
+    if req.headers().contains_key(reopen::REOPEN_HEADER) {
+        if let Some(resp) = edge.reopen_asked(peer.ip(), &mut req) {
+            return resp;
+        }
+    }
     if req.headers().contains_key(passes::ASK_HEADER) {
         if let Some(resp) = edge.pass_asked(peer.ip(), &mut req) {
             return resp;
@@ -4417,14 +4444,14 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Requ
 }
 
 /// Join the visitor's side of an upgrade and the origin's, once both are there.
-async fn join_upgraded(client: websocket::ClientSide, origin: OnUpgrade, ws: bool, opts: websocket::Opts) {
+async fn join_upgraded(client: websocket::ClientSide, origin: OnUpgrade, ws: bool, opts: websocket::Opts) -> websocket::End {
     let (c, o) = tokio::join!(client.ready(), origin);
-    let (Some(c), Ok(o)) = (c, o) else { return };
+    let (Some(c), Ok(o)) = (c, o) else { return websocket::End::Broken };
     if ws {
-        websocket::relay(c, TokioIo::new(o), opts).await;
-    } else {
-        let _ = copy_bidirectional_idle(&mut { c }, &mut TokioIo::new(o), opts.idle).await;
+        return websocket::relay(c, TokioIo::new(o), opts).await;
     }
+    let _ = copy_bidirectional_idle(&mut { c }, &mut TokioIo::new(o), opts.idle).await;
+    websocket::End::Broken
 }
 
 async fn handle(
