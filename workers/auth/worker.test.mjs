@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import worker from "./worker.js";
+import worker, { QR_DRAW_SCRIPT } from "./worker.js";
+import { readQr } from "./read-qr.mjs";
+
+// what the pages draw their codes with
+const { qrMatrix, qrSvg } = new Function(QR_DRAW_SCRIPT + "; return { qrMatrix, qrSvg };")();
 
 function makeKv() {
   const store = new Map();
@@ -2281,4 +2285,388 @@ test("This site only: the newest sign-in for a request answers it, and none outl
   await w.env.AUTH_KV.delete("pending_auth:" + req2.pending);
   const setup = await w.call("/account/totp/setup", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: once2, "x-csrf-token": csrf }, body: JSON.stringify({ pending_id: req2.pending }) });
   assert.equal(setup.status, 401);
+});
+
+// ---- Sign-in by QR code ----
+
+test("QR codes are the ones another encoder makes, for every size used", async () => {
+  // SHA-256 of the rows, from python-qrcode 8 for the same text and mask
+  const text = (n) => Array.from({ length: n }, (_, i) => String.fromCharCode(33 + (i * 7) % 90)).join("");
+  for (const [value, mask, size, want] of [
+    [text(1), 1, 21, "54573e1cefb0e168409c19f0ad1269adc9a2106ac74af4a2854eb15e988f56db"],
+    ["中文", 6, 21, "103d0a08059f44d9ab979165414aba921801012e6491a614d68539f34212be7f"],
+    [text(27), 4, 29, "3f1894042140c4b73d6fb6bd4995f6d20cc7adbee59d813de00bd49b599687c7"],
+    [text(107), 5, 45, "d1ea9b6cadbea2e2dbd0b30f29559de3b6b194f04b7a528c97d9950d508bc538"],
+    [text(153), 2, 53, "2f7fa0df898f007cffd92b971cbed52f3b826ccd062cf22a87816bc19fe38f96"],
+    [text(213), 7, 57, "3ca43cf6c31cbe80b88614078c8e6fb8a063840cac6401f58008eb7137e6191b"],
+  ]) {
+    const m = qrMatrix(value, mask);
+    assert.equal(m.length, size);
+    const got = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(m.map((r) => r.join("")).join("\n")));
+    assert.equal(Buffer.from(got).toString("hex"), want, `${size} modules, mask ${mask}`);
+  }
+  assert.throws(() => qrMatrix("x".repeat(214)));
+  for (const address of ["https://auth.fucloudflare.com/qr/AbCdEfGhIjKlMnOpQrStUv", "https://auth.fucloudflare.com/qr/k#abcdefghijkl.ABCDEFGHIJKLMNOPQRSTUVWXYZ012345", "http://a.b/"]) {
+    assert.equal(readQr(qrSvg(address)), address, "read back from the picture");
+  }
+});
+
+// One browser on the sign-in page: it keeps its cookies and is somewhere.
+function qrBrowserIn(w, { ip = "198.51.100.7", country = "JP", ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36", cookie = "" } = {}) {
+  const jar = new Map(cookie ? [cookie.split("=")] : []);
+  const b = {
+    cookies: () => [...jar].map(([k, v]) => k + "=" + v).join("; "),
+    async call(path, data, headers = {}) {
+      const r = await w.call(path, Object.assign({ headers: Object.assign({ "cf-connecting-ip": ip, "cf-ipcountry": country, "user-agent": ua, cookie: b.cookies() }, data ? { "content-type": "application/json", origin: w.base } : {}, headers) },
+        data ? { method: "POST", body: JSON.stringify(data) } : {}));
+      for (const c of r.headers.getSetCookie()) {
+        const [, k, v] = /^([^=]+)=([^;]*)/.exec(c);
+        if (/Max-Age=0/.test(c)) jar.delete(k); else jar.set(k, v);
+      }
+      return r;
+    },
+    async begin(data = {}) { const r = await b.call("/login/qr/begin", Object.assign({ return_to: "/account" }, data)); return Object.assign({ http: r.status }, await r.json()); },
+    async poll(id) { return (await b.call("/login/qr/poll", { id })).json(); },
+    async finish(id) { const r = await b.call("/login/qr/finish", { id }); return Object.assign({ http: r.status }, await r.json()); },
+  };
+  return b;
+}
+// The signed-in phone: opens what the code says, claims it as the page does.
+async function qrPhone(w, cookie, id, { claim = true } = {}) {
+  const page = await w.call("/qr/" + id, { headers: { cookie, "cf-connecting-ip": "203.0.113.9", "cf-ipcountry": "US" } });
+  const html = await page.text();
+  const csrf = (/csrfToken = "([^"]+)"/.exec(html) || [])[1] || "";
+  const post = async (path, data = {}, headers = {}) => {
+    const r = await w.call(path, { method: "POST", headers: Object.assign({ "content-type": "application/json", origin: w.base, cookie, "x-csrf-token": csrf }, headers), body: JSON.stringify(Object.assign({ id }, data)) });
+    return Object.assign({ http: r.status }, await r.json());
+  };
+  const claimed = claim && csrf ? await post("/qr/claim") : null;
+  return { status: page.status, html, csrf, post, claimed };
+}
+const qrIds = (w) => w.env.AUTH_DB.prepare("SELECT * FROM qr_logins ORDER BY created_at").all().then((r) => r.results);
+
+test("QR sign-in: the phone sees who asks and types the number, and only the browser that asked is signed in, once", async () => {
+  const w = policyWorld();
+  const phone = await w.reg("alice");
+  const bob = await w.reg("bob");
+  const pc = qrBrowserIn(w);
+  const loginPage = await (await pc.call("/login")).text();
+  assert.ok(loginPage.includes('id="btn-qr"'));
+  assert.equal((await qrIds(w)).length, 0, "opening the sign-in page writes nothing");
+
+  const q = await pc.begin();
+  assert.equal(q.http, 200);
+  assert.equal(q.address, `${w.base}/qr/${q.id}`);
+  assert.ok(loginPage.includes("function qrMatrix"), "the page draws the code itself");
+  assert.ok(!JSON.stringify(q).includes(pc.cookies().split("=")[1]), "the browser's secret is only in its cookie");
+  assert.deepEqual((await pc.poll(q.id)).status, "waiting");
+
+  // nobody signed in on the phone: it signs in first and comes back
+  const out = await w.call("/qr/" + q.id);
+  assert.equal(out.headers.get("location"), w.base + "/login?return_to=" + encodeURIComponent("/qr/" + q.id));
+
+  // looking approves nothing and claims nothing
+  const look = await qrPhone(w, phone, q.id, { claim: false });
+  assert.equal(look.status, 200);
+  for (const s of ["Chrome · Windows", "198.51.100.7", 'data-cc="JP"', "alice@example.com", "不在同一个国家或地区"]) assert.ok(look.html.includes(s), s);
+  assert.equal((await pc.poll(q.id)).status, "waiting");
+  assert.equal((await pc.finish(q.id)).http, 409);
+
+  const p = await qrPhone(w, phone, q.id);
+  assert.equal(p.claimed.http, 200);
+  const seen = await pc.poll(q.id);
+  assert.equal(seen.status, "scanned");
+  assert.match(seen.number, /^[1-9]\d$/);
+  const again = await qrPhone(w, phone, q.id);
+  assert.equal(again.claimed.http, 200, "the same phone may open it again");
+  assert.ok(!again.html.includes(`>${seen.number}<`) && !JSON.stringify(again.claimed).includes(seen.number), "the phone is not told the number");
+  assert.equal((await qrPhone(w, bob, q.id)).status, 404, "somebody else's by now");
+
+  // another browser that knows the id learns nothing and collects nothing
+  const thief = qrBrowserIn(w);
+  await thief.begin();
+  assert.deepEqual(await thief.poll(q.id), { status: "expired" });
+
+  // the yes needs the session, its token, this site, and the number
+  const wrong = seen.number === "10" ? "11" : "10";
+  assert.equal((await p.post("/qr/approve", { number: seen.number }, { "x-csrf-token": "nope" })).http, 403);
+  assert.equal((await p.post("/qr/approve", { number: seen.number }, { origin: "https://evil.example" })).http, 403);
+  assert.equal((await p.post("/qr/approve", { number: seen.number }, { cookie: "" })).http, 401);
+  assert.equal((await p.post("/qr/approve", {})).error, "qr_wrong_number");
+  assert.equal((await p.post("/qr/approve", { number: wrong })).error, "qr_wrong_number");
+  assert.equal((await pc.finish(q.id)).http, 409, "not approved yet");
+  assert.equal((await p.post("/qr/approve", { number: seen.number })).http, 200);
+  assert.equal((await p.post("/qr/approve", { number: seen.number })).http, 409, "once");
+
+  assert.equal((await thief.finish(q.id)).http, 409);
+  assert.equal((await pc.poll(q.id)).status, "approved");
+  const [one, two] = await Promise.all([pc.finish(q.id), pc.finish(q.id)]);
+  assert.deepEqual([one.http, two.http].sort(), [200, 409], "collected once");
+  assert.equal((one.http === 200 ? one : two).redirect, "/account");
+  const page = await (await pc.call("/account")).text();
+  assert.ok(page.includes("alice@example.com") && page.includes("扫码登录"), "signed in, and the session says how");
+  assert.ok((await (await w.call("/account", { headers: { cookie: phone } })).text()).includes("alice@example.com"), "the phone stays signed in");
+  const sid = /fucf_auth_sid=([^;]+)/.exec(pc.cookies())[1];
+  const sess = JSON.parse(await w.env.AUTH_KV.get("session:" + sid));
+  assert.deepEqual([sess.amr, sess.ip], [["qr:device"], "198.51.100.7"]);
+});
+
+test("QR sign-in: refusing, three wrong numbers, time running out, and the approving session ending all leave the browser out", async () => {
+  const w = policyWorld();
+  const phone = await w.reg("alice");
+  const pc = qrBrowserIn(w);
+  const upTo = async (yes) => {
+    const q = await pc.begin();
+    const p = await qrPhone(w, yes || phone, q.id);
+    return { q, p, number: (await pc.poll(q.id)).number };
+  };
+  let { q, p, number } = await upTo();
+  assert.equal((await p.post("/qr/refuse")).http, 200);
+  assert.equal((await pc.poll(q.id)).status, "refused");
+  assert.equal((await p.post("/qr/approve", { number })).http, 409);
+  assert.ok((await qrPhone(w, phone, q.id)).html.includes("已经拒绝了"));
+
+  ({ q, p, number } = await upTo());
+  const wrong = number === "10" ? "11" : "10";
+  assert.deepEqual([(await p.post("/qr/approve", { number: wrong })).error, (await p.post("/qr/approve", { number: wrong })).error, (await p.post("/qr/approve", { number: wrong })).error],
+    ["qr_wrong_number", "qr_wrong_number", "qr_too_many_tries"]);
+  assert.equal((await p.post("/qr/approve", { number })).http, 409);
+  assert.equal((await pc.poll(q.id)).status, "refused");
+
+  ({ q, p, number } = await upTo());
+  await w.env.AUTH_DB.prepare("UPDATE qr_logins SET expires_at = ? WHERE id = ?").bind(Math.floor(Date.now() / 1000) - 1, q.id).run();
+  assert.equal((await p.post("/qr/approve", { number })).http, 409);
+  assert.equal((await pc.poll(q.id)).status, "expired");
+
+  // approved, then that session signs out (or is revoked) before the browser collected it
+  for (const end of ["/logout", "/account/session/revoke"]) {
+    const other = await w.login("alice");
+    ({ q, p, number } = await upTo(other));
+    assert.equal((await p.post("/qr/approve", { number })).http, 200);
+    if (end === "/logout") await w.post(other, end, {}); else await w.post(phone, end, { sid: other.split("=")[1] });
+    assert.equal((await pc.finish(q.id)).http, 409, end);
+  }
+  assert.ok(!pc.cookies().includes("fucf_auth_sid"));
+
+  // old requests go, and one address asks only so often
+  await w.env.AUTH_DB.prepare("UPDATE qr_logins SET expires_at = 1, created_at = 1").run();
+  for (let i = 0; i < 20; i++) assert.equal((await pc.begin()).http, 200);
+  assert.equal((await qrIds(w)).length, 20, "what ended over an hour ago is gone");
+  const trips = w.env.AUTH_DB.writeTrips;
+  assert.deepEqual([(await pc.begin()).error, w.env.AUTH_DB.writeTrips - trips], ["qr_busy", 0], "refused here, without a write");
+  const v6 = qrBrowserIn(w, { ip: "2001:db8:1:2:aaaa::1" });
+  await v6.begin();
+  const keys = new Set((await qrIds(w)).map((r) => r.ip_key));
+  assert.ok(keys.has("2001:db8:1:2::/64"), [...keys].join());
+});
+
+test("QR sign-in for an app: it carries on with the request, \"this site only\" holds, and it skips no step the app or the user asks for", async () => {
+  const w = policyWorld();
+  const phone = await w.reg("alice");
+  const signIn = async (pc, data) => {
+    const q = await pc.begin(data);
+    assert.equal(q.http, 200, JSON.stringify(q));
+    const p = await qrPhone(w, phone, q.id);
+    assert.equal((await p.post("/qr/approve", { number: (await pc.poll(q.id)).number })).http, 200);
+    return { p, f: await pc.finish(q.id) };
+  };
+  let pc = qrBrowserIn(w);
+  let req = await waitingRequest(w);
+  assert.ok(req.html.includes('id="btn-qr"'));
+  let r = await signIn(pc, { return_to: req.at });
+  assert.ok(r.p.html.includes("fucloudflare Dashboard"), "the phone reads which app");
+  assert.equal(r.f.redirect, req.at);
+  assert.ok(w.codeOf(await pc.call(req.at)));
+
+  // this site only: said on the phone, and no session of the service, even if the browser asks for one at the end
+  pc = qrBrowserIn(w);
+  req = await waitingRequest(w);
+  r = await signIn(pc, { return_to: req.at, once: true });
+  assert.ok(r.p.html.includes("仅授权本网站"));
+  assert.ok(!pc.cookies().includes("fucf_auth_sid") && pc.cookies().includes("fucf_auth_once_"));
+  assert.ok(w.codeOf(await pc.call(req.at)));
+  assert.equal((await pc.begin({ return_to: "/account", once: true })).error, "request_expired");
+
+  // the user's own "ask on every sign-in": a code comes after the scan
+  const setup = await (await w.post(phone, "/account/totp/setup", {})).json();
+  const step = Math.floor(Date.now() / 1000 / 30);
+  await w.post(phone, "/account/totp/confirm", { code: await totpFor(setup.secret, step) });
+  await w.post(phone, "/account/mfa/always", { on: true });
+  pc = qrBrowserIn(w);
+  req = await waitingRequest(w);
+  await signIn(pc, { return_to: req.at });
+  let to = await pc.call(req.at);
+  assert.equal(new URL(to.headers.get("location")).pathname, "/mfa");
+  // so does an app's own rule, whatever the user chose
+  await w.post(phone, "/account/mfa/always", { on: false });
+  assert.ok(w.codeOf(await pc.call(req.at)));
+  await w.env.AUTH_DB.prepare("UPDATE oauth_clients SET mfa_policy = 'required'").run();
+  to = await w.authorize(pc.cookies());
+  assert.equal(new URL(to.headers.get("location")).pathname, "/mfa");
+  await w.env.AUTH_DB.prepare("UPDATE oauth_clients SET mfa_policy = 'off'").run();
+
+  // an app that lists its ways of signing in takes this one only when it is listed
+  await w.env.AUTH_DB.prepare("UPDATE oauth_clients SET login_methods = '[\"passkey\",\"oauth\"]'").run();
+  req = await waitingRequest(w);
+  assert.ok(!req.html.includes('id="btn-qr"'));
+  assert.equal((await qrBrowserIn(w).begin({ return_to: req.at })).error, "login_method_not_allowed");
+  assert.ok((await (await w.authorize(pc.cookies())).text()).includes("这个应用要求用下面的方式登录"), "nor a session made with it");
+  await w.env.AUTH_DB.prepare("UPDATE oauth_clients SET login_methods = '[\"qr\"]'").run();
+  assert.ok((await waitingRequest(w)).html.includes('id="btn-qr"'));
+  assert.ok(w.codeOf(await w.authorize(pc.cookies())));
+  await w.env.AUTH_DB.prepare("UPDATE oauth_clients SET login_methods = '[]'").run();
+
+  // prompt=login wants the person to show who they are again: no code, and
+  // a session made with one elsewhere meanwhile does not answer it either
+  req = await waitingRequest(w, pc.cookies(), { prompt: "login" });
+  assert.ok(!req.html.includes('id="btn-qr"'));
+  assert.ok(!(await (await w.call("/login?return_to=" + encodeURIComponent(req.at))).text()).includes('id="btn-qr"'));
+  assert.equal((await pc.begin({ return_to: req.at })).error, "qr_not_fresh");
+  await signIn(pc, {});
+  assert.ok((await (await pc.call(req.at)).text()).includes('id="form-login"'));
+  assert.ok(w.codeOf(await w.call(req.at, { headers: { cookie: await w.login("alice") } })));
+
+  // a request that was not for prompt=login when the code was made, gone by the end
+  pc = qrBrowserIn(w);
+  req = await waitingRequest(w);
+  const q = await pc.begin({ return_to: req.at, once: true });
+  const p = await qrPhone(w, phone, q.id);
+  await p.post("/qr/approve", { number: (await pc.poll(q.id)).number });
+  await w.env.AUTH_KV.delete("pending_auth:" + req.pending);
+  assert.equal((await pc.finish(q.id)).error, "request_expired");
+  assert.ok(!pc.cookies().includes("fucf_auth_sid"));
+});
+
+test("Fixed codes: a new device asks with one, its owner answers on a signed-in device; only a hash is kept, and a code can be limited, renewed and revoked", async () => {
+  const w = policyWorld();
+  const alice = await w.reg("alice");
+  const bob = await w.reg("bob");
+  const make = async (data) => { const r = await w.post(alice, "/account/qr/create", data); return Object.assign({ http: r.status }, await r.json()); };
+  assert.ok(!(await (await w.call("/account", { headers: { cookie: alice } })).text()).includes('id="qr-waiting"'), "nothing looks for requests without a code");
+  assert.equal((await make({ name: "" })).http, 400);
+  assert.equal((await make({ name: "x", days: 5 })).http, 400);
+  assert.equal((await w.call("/account/qr/create", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: alice }, body: '{"name":"x"}' })).status, 403, "needs the page's token");
+  const code = await make({ name: "书房 <b>", days: 30, uses: 0 });
+  assert.equal(code.http, 200);
+  const { address } = code;
+  assert.match(address, /^https:\/\/auth\.fucloudflare\.com\/qr\/k#[A-Za-z0-9_-]{12}\.[A-Za-z0-9_-]{32}$/, "the secret is after #, which browsers do not send");
+  const said = address.split("#")[1];
+  const row = await w.env.AUTH_DB.prepare("SELECT * FROM qr_codes").first();
+  assert.ok(!JSON.stringify(row).includes(said.split(".")[1]), "only a hash of it is kept");
+
+  const tablet = qrBrowserIn(w, { ip: "192.0.2.44", country: "US", ua: "Mozilla/5.0 (Linux; Android 16; Pad) AppleWebKit/537.36 Chrome/140.0 Safari/537.36" });
+  const open = await (await tablet.call("/qr/k")).text();
+  assert.ok(open.includes("请求登录") && !open.includes("alice"), "the page names nobody");
+  assert.equal((await qrIds(w)).length, 0, "opening it asks nothing");
+  const ask = async (dev, c = said) => { const r = await dev.call("/qr/k/ask", { code: c }); return Object.assign({ http: r.status }, await r.json()); };
+  for (const bad of ["", "x", said.slice(0, -1) + (said.endsWith("A") ? "B" : "A"), "AAAAAAAAAAAA." + said.split(".")[1]]) assert.equal((await ask(tablet, bad)).error, "qr_code_gone");
+  const a = await ask(tablet);
+  assert.equal(a.http, 200);
+  assert.deepEqual([(await tablet.poll(a.id)).status, (await tablet.poll(a.id)).number], ["scanned", a.number]);
+  assert.equal((await tablet.finish(a.id)).http, 409, "asking signs nobody in");
+
+  // the owner's open pages hear of it; nobody else's
+  const waiting = async (c) => (await (await w.call("/account/qr/waiting", { headers: { cookie: c } })).json()).waiting;
+  const [mine] = await waiting(alice);
+  assert.deepEqual([mine.id, mine.from, mine.ip, mine.country, mine.code], [a.id, "Chrome · Android", "192.0.2.44", "US", "书房 <b>"]);
+  assert.ok(!JSON.stringify(mine).includes(`"${a.number}"`), "the number is for the owner to read off the device");
+  assert.deepEqual(await waiting(bob), []);
+  assert.equal((await w.call("/account/qr/waiting")).status, 401);
+  const page = await (await w.call("/account", { headers: { cookie: alice } })).text();
+  assert.ok(page.includes('id="qr-waiting"') && page.includes(a.id) && page.includes("书房 &lt;b&gt;") && !page.includes("书房 <b>"));
+
+  // bob cannot answer for alice, not even with the number
+  const pb = await qrPhone(w, bob, a.id);
+  assert.equal(pb.status, 404);
+  const bobPost = async (path, data) => (await w.post(bob, path, Object.assign({ id: a.id }, data))).status;
+  assert.deepEqual([await bobPost("/qr/approve", { number: a.number }), await bobPost("/qr/refuse"), await bobPost("/qr/claim")], [409, 409, 409]);
+
+  const p = await qrPhone(w, alice, a.id);
+  assert.ok(p.html.includes("书房 &lt;b&gt;") && p.html.includes("Chrome · Android"));
+  assert.equal((await p.post("/qr/approve", { number: a.number })).http, 200);
+  assert.deepEqual((await tablet.finish(a.id)).redirect, "/account");
+  assert.ok((await (await tablet.call("/account")).text()).includes("用授权码“书房 &lt;b&gt;”登录"));
+  const used = await w.env.AUTH_DB.prepare("SELECT uses, last_ip FROM qr_codes").first();
+  assert.deepEqual([used.uses, used.last_ip], [1, "192.0.2.44"]);
+  assert.deepEqual(await waiting(alice), []);
+
+  // renewed: the old picture is dead, and so is what it asked for, approved or not
+  const b = await ask(tablet);
+  await (await qrPhone(w, alice, b.id)).post("/qr/approve", { number: b.number });
+  assert.equal((await w.post(bob, "/account/qr/renew", { id: code.id })).status, 404);
+  const fresh = await (await w.post(alice, "/account/qr/renew", { id: code.id })).json();
+  assert.equal((await tablet.finish(b.id)).http, 409);
+  assert.equal((await ask(tablet)).error, "qr_code_gone");
+  const said2 = fresh.address.split("#")[1];
+  assert.equal(said2.split(".")[0], code.id);
+  const laptop = tablet; // what ended with the old picture does not keep it from asking with the new one
+  const c = await ask(laptop, said2);
+  assert.equal(c.http, 200);
+  await (await qrPhone(w, alice, c.id)).post("/qr/approve", { number: c.number });
+  assert.equal((await w.post(bob, "/account/qr/revoke", { id: code.id })).status, 404);
+  assert.equal((await w.post(alice, "/account/qr/revoke", { id: code.id })).status, 200);
+  assert.equal((await laptop.finish(c.id)).http, 409, "revoked before it was collected");
+  assert.equal((await ask(laptop, said2)).error, "qr_code_gone");
+
+  // a number of uses, and an end
+  const once = (await make({ name: "一次", uses: 1 })).address.split("#")[1];
+  const devs = [qrBrowserIn(w, { ip: "192.0.2.50" }), qrBrowserIn(w, { ip: "192.0.2.51" })];
+  const asks = [];
+  for (const d of devs) { const x = await ask(d, once); await (await qrPhone(w, alice, x.id)).post("/qr/approve", { number: x.number }); asks.push(x); }
+  const got = await Promise.all(devs.map((d, i) => d.finish(asks[i].id)));
+  assert.deepEqual(got.map((x) => x.http).sort(), [200, 409], "one use is one sign-in, also at the same moment");
+  assert.equal((await ask(devs[0], once)).error, "qr_code_gone");
+  const short = (await make({ name: "一天", days: 1 })).address.split("#")[1];
+  await w.env.AUTH_DB.prepare("UPDATE qr_codes SET expires_at = 5 WHERE name = '一天'").run();
+  assert.equal((await ask(devs[0], short)).error, "qr_code_gone");
+  for (let i = 0; i < 8; i++) assert.equal((await make({ name: "n" + i })).http, 200);
+  assert.equal((await make({ name: "one more" })).error, "qr_too_many_codes");
+});
+
+test("Fixed codes: a stranger with a photo of one cannot flood its owner", async () => {
+  const w = policyWorld();
+  const alice = await w.reg("alice");
+  const said = (await (await w.post(alice, "/account/qr/create", { name: "门口" })).json()).address.split("#")[1];
+  let n = 0;
+  const ask = async (ip = `192.0.2.${++n}`) => { const d = qrBrowserIn(w, { ip }); const r = await d.call("/qr/k/ask", { code: said }); return Object.assign({ http: r.status, d, ip }, await r.json()); };
+  const refuse = async (x) => (await qrPhone(w, alice, x.id)).post("/qr/refuse");
+  const first = [await ask(), await ask(), await ask()];
+  assert.deepEqual(first.map((x) => x.http), [200, 200, 200]);
+  assert.equal((await ask()).error, "qr_busy", "three at most wait at a time");
+  assert.equal((await (await w.call("/account/qr/waiting", { headers: { cookie: alice } })).json()).waiting.length, 3);
+  assert.equal((await refuse(first[0])).http, 200);
+  assert.equal((await first[0].d.poll(first[0].id)).status, "refused");
+  assert.equal((await ask(first[0].ip)).error, "qr_refused_lately");
+  const next = await ask();
+  assert.equal(next.http, 200, "somebody else may ask");
+  // three wrong numbers end a request too, but may be a slip: that device may ask again
+  const slip = await qrPhone(w, alice, first[1].id);
+  for (let i = 0; i < 3; i++) await slip.post("/qr/approve", { number: first[1].number === "10" ? "11" : "10" });
+  assert.equal((await first[1].d.poll(first[1].id)).status, "refused");
+  assert.equal((await ask(first[1].ip)).http, 200);
+  await w.env.AUTH_DB.prepare("UPDATE qr_logins SET expires_at = created_at - 1").run();
+  for (let i = 5; i < 20; i++) { const x = await ask(); assert.equal(x.http, 200, String(i)); await refuse(x); }
+  assert.equal((await ask()).error, "qr_busy", "twenty an hour");
+});
+
+test("QR sign-in: a node whose copy of the database is behind asks the primary before it says a code is unknown; waiting writes nothing", async () => {
+  const w = policyWorld();
+  const phone = await w.reg("alice");
+  const pc = qrBrowserIn(w);
+  const q = await pc.begin();
+  const real = w.env.AUTH_DB;
+  let behind = true, asked = 0;
+  const none = { bind() { return { async first() { return null; } }; } };
+  w.env.AUTH_DB = Object.assign(Object.create(real), {
+    prepare: (sql) => (behind && /SELECT \* FROM qr_logins/.test(sql) ? none : real.prepare(sql)),
+    batch: (x) => real.batch(x), exec: (x) => real.exec(x),
+    withSession(how) { assert.equal(how, "first-primary"); asked++; return { prepare: (sql) => real.prepare(sql) }; },
+  });
+  assert.equal((await qrPhone(w, phone, q.id)).claimed.http, 200);
+  assert.ok(asked > 0);
+  behind = false;
+  const trips = real.writeTrips;
+  asked = 0;
+  for (let i = 0; i < 5; i++) assert.equal((await pc.poll(q.id)).status, "scanned");
+  assert.deepEqual([real.writeTrips - trips, asked], [0, 0], "waiting reads the copy here and nothing else");
 });

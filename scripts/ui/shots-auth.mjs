@@ -2,6 +2,7 @@
 //   node scripts/ui/shots-auth.mjs <origin e.g. http://auth.example.com:18080> <session cookie "name=value"> <out-dir>
 import { chromium } from "playwright";
 import { mkdirSync } from "node:fs";
+import { readQr } from "../../workers/auth/read-qr.mjs";
 
 const [origin, cookie, out] = process.argv.slice(2);
 mkdirSync(out, { recursive: true });
@@ -87,5 +88,111 @@ for (const [vp, size, locale] of [["desktop", { width: 1280, height: 860 }, "zh-
   await ctx.close();
 }
 console.log("this site only: ok");
+
+// Sign-in by QR code, on fucf's own runtime: a computer and a phone, then a
+// new device with a fixed code. The picture is read off the page itself.
+{
+  const bad = (m) => { console.error("QR sign-in: " + m); process.exit(1); };
+  const desk = { width: 1280, height: 860 }, hand = { width: 390, height: 844 };
+  const open = async (viewport, locale, colorScheme) => (await plain.newContext({ viewport, locale, colorScheme, acceptDownloads: true })).newPage();
+  const fits = async (page, what) => {
+    const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    if (wide > 0) bad(`${what}: ${wide}px wider than the screen`);
+  };
+  const shot = (page, name) => page.screenshot({ path: `${out}/auth-qr-${name}.png`, fullPage: true });
+  const watch = (page, name) => page.on("pageerror", (e) => bad(`${name}: ${e}`));
+  const text = async (page) => (await page.locator("main").innerText()).slice(0, 500);
+  const agree = async (phone, number) => {
+    await phone.waitForSelector("#qr-ok:enabled", { timeout: 10000 });
+    await phone.fill("#qr-number", number);
+    await phone.click("#qr-ok");
+    await phone.waitForSelector("#qr-end:not(.hidden)", { timeout: 10000 });
+  };
+
+  const phone = await open(hand, "zh-CN", "light");
+  watch(phone, "phone");
+  await phone.goto(site + "/login", { waitUntil: "networkidle" });
+  await phone.fill("#login-id", "uicheck"); await phone.fill("#login-pw", "a long ui check password");
+  await phone.click("#form-login button[type=submit]");
+  await phone.waitForURL(site + "/account");
+
+  for (const [name, size, locale, scheme] of [["desktop", desk, "zh-CN", "light"], ["desktop-dark", desk, "en-US", "dark"], ["mobile", hand, "en-US", "dark"]]) {
+    const pc = await open(size, locale, scheme);
+    watch(pc, name);
+    await pc.goto(ask(), { waitUntil: "networkidle" });
+    await pc.click("#btn-qr");
+    await pc.waitForSelector("#qr-code svg", { timeout: 10000 }).catch(async () => bad("no code: " + await text(pc)));
+    const tile = await pc.locator("#qr-code").boundingBox();
+    console.log("measure qr", name, JSON.stringify(tile));
+    if (tile.width < 180 || tile.width > 260 || Math.abs(tile.width - tile.height) > 3) bad("the code's size: " + JSON.stringify(tile));
+    await fits(pc, name);
+    await shot(pc, name + "-code");
+    const address = readQr(await pc.locator("#qr-code").innerHTML());
+    if (!address.startsWith(site + "/qr/")) bad("the code says " + address);
+    await phone.goto(address);
+    await pc.waitForSelector("#qr-number:not(.hidden)", { timeout: 15000 }).catch(async () => bad("the computer shows no number: " + await text(pc)));
+    if (await pc.locator("#qr-code").isVisible()) bad("the code is still there after the scan");
+    await fits(phone, "phone"); await shot(phone, name + "-phone"); await shot(pc, name + "-number");
+    const [req] = await Promise.all([
+      pc.waitForRequest((q) => q.url().startsWith(back), { timeout: 20000 }).catch(() => null),
+      agree(phone, (await pc.locator("#qr-number").innerText()).trim()),
+    ]);
+    if (!req || !new URL(req.url()).searchParams.get("code")) bad("no code for the app; at " + pc.url() + ": " + await text(pc));
+    await pc.context().close();
+  }
+
+  // refused on the phone: the computer says so and offers another code
+  {
+    const pc = await open(desk, "zh-CN", "light");
+    await pc.goto(site + "/login", { waitUntil: "networkidle" });
+    await pc.click("#btn-qr"); await pc.waitForSelector("#qr-code svg");
+    await phone.goto(readQr(await pc.locator("#qr-code").innerHTML()));
+    await phone.waitForSelector("#qr-ok:enabled"); await phone.click("#qr-no");
+    await pc.waitForFunction(() => document.getElementById("qr-text").textContent.includes("拒绝"), null, { timeout: 15000 }).catch(async () => bad("not told of the refusal: " + await text(pc)));
+    await pc.click("#qr-again"); await pc.waitForSelector("#qr-code svg:visible");
+    await pc.context().close();
+  }
+
+  // a fixed code: made and saved on the phone, opened on a new device
+  await phone.goto(site + "/account", { waitUntil: "networkidle" });
+  await phone.click("#qr-new"); await phone.fill("#qr-name", "书房");
+  await phone.click("#qr-form button[type=submit]");
+  await phone.waitForSelector("#qr-made-code svg", { timeout: 10000 }).catch(async () => bad("no fixed code: " + await phone.locator("#qrc-msg").innerText()));
+  await fits(phone, "the fixed code"); await shot(phone, "fixed-made");
+  const [file] = await Promise.all([phone.waitForEvent("download", { timeout: 10000 }), phone.click("#qr-save")]);
+  if (!file.suggestedFilename().endsWith(".png")) bad("the saved picture is " + file.suggestedFilename());
+  await file.saveAs(`${out}/auth-qr-fixed-saved.png`);
+  const fixed = readQr(await phone.locator("#qr-made-code").innerHTML());
+  await phone.click("#qr-done"); await phone.waitForLoadState("networkidle");
+  const tablet = await open(hand, "zh-CN", "dark");
+  watch(tablet, "tablet");
+  await tablet.goto(fixed);
+  await tablet.click("#k-go");
+  await tablet.waitForFunction(() => /^\d\d$/.test(document.getElementById("k-number").textContent), null, { timeout: 10000 }).catch(async () => bad("no number on the new device: " + await text(tablet)));
+  const number = await tablet.locator("#k-number").innerText();
+  if ((await tablet.evaluate(() => location.hash)).includes(".") === false || (await tablet.evaluate(() => location.hash)).length > 30) bad("the code's secret stays in the address bar");
+  await fits(tablet, "the new device"); await shot(tablet, "fixed-asks");
+  await tablet.reload();
+  await tablet.waitForFunction((n) => document.getElementById("k-number").textContent === n, number, { timeout: 15000 }).catch(async () => bad("a reload lost the request: " + await text(tablet)));
+  // the owner's account page, left open, hears of it by itself
+  await phone.waitForSelector("#qr-waiting .btn", { timeout: 15000 }).catch(async () => bad("the owner is not told"));
+  if (!(await phone.title()).startsWith("(1)")) bad("the tab does not say so: " + await phone.title());
+  await fits(phone, "the owner's page"); await shot(phone, "fixed-owner");
+  await phone.click("#qr-waiting .btn");
+  await shot(phone, "fixed-answer");
+  await agree(phone, number);
+  await tablet.waitForURL(site + "/account", { timeout: 20000 }).catch(async () => bad("the new device is not signed in: " + await text(tablet)));
+  if (!(await text(tablet)).length || !(await tablet.locator("main").innerText()).includes("用授权码“书房”登录")) bad("the session does not say how it was opened");
+  // revoked: the picture opens nothing any more
+  await phone.goto(site + "/account", { waitUntil: "networkidle" });
+  phone.on("dialog", (d) => d.accept());
+  await phone.click('[data-qr="revoke"]');
+  await phone.waitForFunction(() => !document.querySelector('[data-qr="revoke"]'), null, { timeout: 10000 });
+  const late = await open(hand, "en-US", "light");
+  await late.goto(fixed); await late.click("#k-go");
+  await late.waitForSelector("#k-err:not(.hidden)", { timeout: 10000 });
+  if (!(await late.locator("#k-err").innerText()).includes("not valid")) bad("a revoked code: " + await text(late));
+  console.log("QR sign-in: ok");
+}
 await plain.close();
 console.log("auth screenshots in", out);
