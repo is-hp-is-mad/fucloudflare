@@ -5102,7 +5102,8 @@ function renderQrPage({ row, state, user, codeName, csrfToken, away }) {
   <div id="qr-end" class="hidden"><p class="sub" id="qr-end-text"></p><a class="btn wide-btn" href="/account">${t("返回我的账户", "Back to my account")}</a></div>
 </div>
 <script>
-(function() {
+// (once the shell's script, below, has set the language)
+document.addEventListener("DOMContentLoaded", function() {
   var id = ${scriptJson(row.id)}, csrfToken = ${scriptJson(csrfToken)}, fixed = ${fixed ? "true" : "false"};
   var $ = function(x) { return document.getElementById(x); };
   ${ERROR_SCRIPT}
@@ -5137,7 +5138,7 @@ function renderQrPage({ row, state, user, codeName, csrfToken, away }) {
     if (!r.ok) return failed(r);
     end(fixed ? L("已拒绝。如果不是你的设备，这张授权码可能被别人看到了，可以在账户页换新或停用。", "Refused. If it was not your device, somebody else may have seen this code: renew or revoke it on your account page.") : L("已拒绝，那台设备没有登录。", "Refused. That device was not signed in."));
   };
-})();
+});
 </script>`;
   return renderShell("扫码登录 QR sign-in", body);
 }
@@ -5160,7 +5161,8 @@ function renderQrAskPage({ user }) {
   </div>
 </div>
 <script>
-(function() {
+// (once the shell's script, below, has set the language)
+document.addEventListener("DOMContentLoaded", function() {
   var $ = function(x) { return document.getElementById(x); };
   ${ERROR_SCRIPT}
   ${QR_WAIT_SCRIPT}
@@ -5191,7 +5193,7 @@ function renderQrAskPage({ user }) {
   else if (!code) { $("k-go").classList.add("hidden"); err(L("这个地址不完整，请重新扫码。", "This address is incomplete. Scan the code again.")); }
   // another code opened in the same tab
   window.addEventListener("hashchange", function() { if (location.hash.indexOf("#w.") !== 0) location.reload(); });
-})();
+});
 </script>`;
   return renderShell("用授权码登录 Sign in with a code", body);
 }
