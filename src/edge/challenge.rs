@@ -215,6 +215,13 @@ pub fn injected_script() -> Response<Body> {
     resp
 }
 
+/// Is the visitor at `ip` the one the check at `from` was made for? The
+/// browser may have gone from one address family to the other in between
+/// (from HTTP/3 to TCP): an address of the same family is another visitor's.
+fn same_visitor(from: IpAddr, ip: IpAddr) -> bool {
+    from == ip || from.is_ipv4() != ip.is_ipv4()
+}
+
 /// `/cdn-cgi/challenge-platform/ticket`: a ticket for passing quietly (no click asked).
 pub fn ticket_answer(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, level: Level) -> Response<Body> {
     answer(StatusCode::OK, config(waf, zone_id, ip, ua, false, level, None))
@@ -560,13 +567,17 @@ fn issue(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, level: Lev
     let (level, click) = escalate(level, click, strikes(waf, ip), own_strikes(waf, ip, ua));
     let ticket = Ticket::once(zone_id, ip, ua, click, level, once);
     let sealed = ticket.seal(waf);
-    let config = json!({
+    let mut config = json!({
         "t": sealed,
         "s": format!("{SCRIPT_BASE}/{sealed}"),
         "k": plan_of(waf, &ticket).map(|p| p.reg).unwrap_or_default(),
         "c": click,
         "w": pace().wait_ms(),
     });
+    // the rule whose pass is good for one request: the page's script does not take another check for it
+    if let Some(rule) = ticket.once_rule() {
+        config["o"] = json!(rule);
+    }
     (config, ticket, sealed)
 }
 
@@ -603,7 +614,7 @@ pub fn stage_script(waf: &Waf, ip: IpAddr, headers: &HeaderMap, sealed: &str) ->
         r
     };
     let Some(ticket) = Ticket::open(waf, sealed) else { return refuse(StatusCode::NOT_FOUND, "bad_ticket") };
-    if ticket.ip != ip || ticket.ua != ua_digest(ua) {
+    if !same_visitor(ticket.ip, ip) || ticket.ua != ua_digest(ua) {
         return refuse(StatusCode::FORBIDDEN, "other_visitor");
     }
     if ticket.expired() {
@@ -1083,8 +1094,9 @@ pub fn verify(
     ssl: bool,
     req: Request<Body>,
     ray: String,
+    me: String,
 ) -> impl std::future::Future<Output = Result<Response<Body>, EdgeError>> + Send + 'static {
-    async move { Ok(answer_of(waf, ip, ssl, req, ray).await) }
+    async move { Ok(answer_of(waf, ip, ssl, req, ray, me).await) }
 }
 
 /// The sealed ticket in an answer's path (what follows the base), the tag
@@ -1124,7 +1136,7 @@ pub(super) async fn read_json(mut body: Body, max: usize) -> Result<Value, (Stat
     serde_json::from_slice::<Value>(&bytes).map_err(|_| (StatusCode::BAD_REQUEST, "unreadable"))
 }
 
-async fn answer_of(waf: std::sync::Arc<Waf>, ip: IpAddr, ssl: bool, req: Request<Body>, ray: String) -> Response<Body> {
+async fn answer_of(waf: std::sync::Arc<Waf>, ip: IpAddr, ssl: bool, req: Request<Body>, ray: String, me: String) -> Response<Body> {
     if req.method() != Method::POST {
         return answer(StatusCode::METHOD_NOT_ALLOWED, json!({ "ok": false, "code": "post_only" }));
     }
@@ -1147,7 +1159,7 @@ async fn answer_of(waf: std::sync::Arc<Waf>, ip: IpAddr, ssl: bool, req: Request
         Err((status, code)) => return refuse(status, code),
     };
     let ua = parts.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    if ticket.ip != ip || ticket.ua != ua_digest(ua) {
+    if !same_visitor(ticket.ip, ip) || ticket.ua != ua_digest(ua) {
         return refuse(StatusCode::FORBIDDEN, "other_visitor");
     }
     let mut report = match open_report(&plans, tag, tag_first, &body) {
@@ -1157,14 +1169,16 @@ async fn answer_of(waf: std::sync::Arc<Waf>, ip: IpAddr, ssl: bool, req: Request
             tracing::info!(%ray, client = %ip, code, "challenge answer: not the ticket's script");
             if !ticket.expired() {
                 spend(&ticket);
-                strike(&waf, ip, ua);
+                for at in [Some(ip), (ticket.ip != ip).then_some(ticket.ip)].into_iter().flatten() {
+                    strike(&waf, at, ua);
+                }
             }
             return refuse(StatusCode::FORBIDDEN, code);
         }
     };
     report["t"] = Value::from(sealed);
     let ja4 = ja4_of(&parts.extensions);
-    judge(&waf, ip, ssl, &parts.headers, &report, &ray, ja4.as_deref())
+    judge(&waf, ip, ssl, &parts.headers, &report, &ray, ja4.as_deref(), &me)
 }
 
 /// Tickets answered already (on this node): a ticket is good for one verdict.
@@ -1179,8 +1193,9 @@ fn spend(ticket: &Ticket) -> bool {
     spent_tickets().first_use(&key, ticket.issued + u64::from(ticket.ttl).min(TICKET_SECS) + 5, now()) == super::widget::Use::First
 }
 
-/// The verdict on a page's answer (no awaiting from here on).
-fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, ray: &str, ja4: Option<&str>) -> Response<Body> {
+/// The verdict on a page's answer (no awaiting from here on). `me`: this node, for the pass.
+#[allow(clippy::too_many_arguments)]
+fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, ray: &str, ja4: Option<&str>, me: &str) -> Response<Body> {
     let sealed = report["t"].as_str().unwrap_or_default();
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
     fn refuse(code: &'static str) -> Response<Body> {
@@ -1191,7 +1206,7 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
     if ticket.expired() {
         return refuse("expired");
     }
-    if ticket.ip != ip || ticket.ua != ua_digest(ua) {
+    if !same_visitor(ticket.ip, ip) || ticket.ua != ua_digest(ua) {
         return refuse("other_visitor");
     }
     if spent_tickets().contains(&format!("{}|{}|{}", ticket.zone, ticket.ip, ticket.nonce)) {
@@ -1207,7 +1222,10 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
     // a failed answer spends the ticket and counts against the address
     let failed = |code: &'static str| {
         spend(&ticket);
-        strike(waf, ip, ua);
+        // (also of the address it was begun from, in the other family)
+        for at in [Some(ip), (ticket.ip != ip).then_some(ticket.ip)].into_iter().flatten() {
+            strike(waf, at, ua);
+        }
         refuse(code)
     };
     let (outcome, score, why) = assess_at(report, headers, ssl, clicked, ticket.level, ja4);
@@ -1228,24 +1246,26 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
                 return answer(StatusCode::OK, json!({ "ok": false, "more": format!("{SCRIPT_BASE}/{sealed}"), "k": key }));
             }
             forgive(waf, ip, ua);
+            forgive(waf, ticket.ip, ua);
             let mut resp = answer(StatusCode::OK, json!({ "ok": true }));
             let secure = if ssl { "; Secure" } else { "" };
             // the script in the site's pages passes quietly from time to time: that takes no pass with a click away
             let has_click = || {
                 let pairs = [header::USER_AGENT, header::COOKIE].map(|n| headers.get_all(&n).iter().filter_map(|v| v.to_str().ok()).map(|v| (n.to_string(), v.to_string())).collect::<Vec<_>>());
                 let info = crate::expr::ReqInfo { ip: Some(ip), headers: pairs.concat(), ..Default::default() };
-                waf.passed(&ticket.zone, &info, true)
+                waf.holds_click(&ticket.zone, &info)
             };
             let name = if !clicked && has_click() { CLEARANCE_COOKIE_JS } else { CLEARANCE_COOKIE };
             // a pass with a click is the managed challenge's, good for the JS one too; one without, the JS challenge's
-            let clearance = format!(
-                "{name}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}",
-                waf.clearance_for(&ticket.zone, ip, ua, clicked),
-                super::waf::CLEARANCE_SECS,
-            );
-            let mut cookies = vec![clearance];
+            // (the check begun from an address of the other family: that one is the visitor's too)
+            let also = (ticket.ip != ip).then_some(ticket.ip);
+            let (clearance, pair) = waf.clearance_pair(&ticket.zone, ip, also, ua, clicked, me);
+            let mut cookies: Vec<String> = [(name.to_string(), clearance), (super::waf::pair_cookie_name(name), pair)]
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", super::waf::CLEARANCE_SECS))
+                .collect();
             if let Some(rule) = ticket.once_rule() {
-                let (name, value) = waf.once_cookie(&ticket.zone, rule, ip, ua);
+                let (name, value) = waf.once_cookie(&ticket.zone, rule, ip, also, ua, me);
                 cookies.push(format!("{name}={value}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", super::waf::ONCE_SECS));
             }
             for cookie in cookies {
@@ -1756,7 +1776,7 @@ mod tests {
             req.headers_mut().insert(header::COOKIE, cookie.parse().unwrap());
         }
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let resp = rt.block_on(answer_of(waf.clone(), ip, true, req, "ray".into()));
+        let resp = rt.block_on(answer_of(waf.clone(), ip, true, req, "ray".into(), "a".into()));
         let cookies = resp.headers().get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap().to_string()).collect();
         let status = resp.status();
         (status, serde_json::from_slice(&futures_body(resp)).unwrap(), cookies)
@@ -1818,7 +1838,7 @@ mod tests {
         let (path, body) = answer_to(&waf, &sealed, &person(), None);
         let (status, r, cookies) = post(&waf, ip, &path, &body);
         assert_eq!((status, r), (StatusCode::OK, json!({ "ok": true })));
-        assert!(cookies[0].starts_with(CLEARANCE_COOKIE) && cookies.len() == 2, "{cookies:?}");
+        assert!(cookies[0].starts_with(CLEARANCE_COOKIE) && cookies[1].starts_with("fucf_clearance_pair=") && cookies[2].starts_with("fucf_once_rule1=") && cookies.len() == 3, "{cookies:?}");
         assert_eq!(strikes(&waf, ip), 0);
         assert_eq!(post(&waf, ip, &path, &body).1["code"], "ticket_used");
         assert_eq!(post(&waf, "198.51.100.21".parse().unwrap(), &path, &body).1["code"], "other_visitor");
@@ -1840,7 +1860,7 @@ mod tests {
             let (path, body) = answer_to(&waf, &sealed, &person(), None);
             let had = format!("a=b; {CLEARANCE_COOKIE}={}", waf.clearance_for(zone, ip, CHROME, clicked));
             let (_, r, set) = post_with(&waf, ip, &path, &body, &had);
-            assert_eq!((r, set.len()), (json!({ "ok": true }), 1), "{clicked} {zone}");
+            assert_eq!((r, set.len()), (json!({ "ok": true }), 2), "{clicked} {zone}: the pass and the one beside it for the other address family");
             let (name, token) = set[0].split_once('=').unwrap();
             assert_eq!(name == CLEARANCE_COOKIE_JS, beside, "{clicked} {zone}: {name}");
             // good for the JS challenge alone
@@ -1881,6 +1901,6 @@ mod tests {
         let (path, body) = answer_to(&waf, &more, &doubtful, None);
         let (status, r, cookies) = post(&waf, ip, &path, &body);
         assert_eq!((status, r), (StatusCode::OK, json!({ "ok": true })));
-        assert_eq!(cookies.len(), 2);
+        assert_eq!(cookies.len(), 3, "the clearance, the one beside it, the rule's: {cookies:?}");
     }
 }

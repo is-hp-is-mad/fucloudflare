@@ -5389,7 +5389,9 @@ to a node, WAF clearances (challenges, widget tokens, waiting room admissions) a
   TLS pinned to the relay identity: an Ed25519 key derived from the edge secret, which a node shows
   to a client that offers ALPN `fucf-relay/1`. A party in the way can neither read nor change them,
   body included. The headers (`fucf-tunnel-relay2`, `fucf-tunnel-presence2`, `fucf-node-relay2`,
-  `fucf-edge-relay2`) are signed with a key derived from the edge secret.
+  `fucf-edge-relay2`, `fucf-edge-pass`) are signed with a key derived from the edge secret.
+  `fucf-edge-pass` asks the node that made a human check's pass whether it is good for an address
+  (docs/challenge.md); full and accelerate nodes ask and answer it alike.
   A node that receives a `NODE` hand-over connects only to an origin its own configuration gives:
   the address of a `NODE` record that names it, with that record's port (the scheme's default when
   it has none) or a port one of the zone's origin rules sets. Anything else is a 403, so the edge

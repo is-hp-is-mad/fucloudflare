@@ -51,7 +51,7 @@ for (const [path, name] of [["/guarded-js", "js"], ["/guarded-click", "click"]])
 // whether the socket meets the check, gets the challenge JSON and puts the check in front of the visitor
 {
   const page = await browser.newPage({ locale: "zh-CN" });
-  await page.route(base + "/ws-page", r => r.fulfill({ contentType: "text/html", body: "<!doctype html><title>ws</title><script src=\"/cdn-cgi/challenge-platform/fcf.js?v=4\"></script>" }));
+  await page.route(base + "/ws-page", r => r.fulfill({ contentType: "text/html", body: "<!doctype html><title>ws</title><script src=\"/cdn-cgi/challenge-platform/fcf.js?v=5\"></script>" }));
   const checks = [];
   page.on("response", async r => { if (r.url().includes("/cdn-cgi/challenge-platform/check")) checks.push({ url: r.url(), status: r.status(), mitigated: r.headers()["fcf-mitigated"] || "", body: await r.text().catch(() => "") }); });
   const seen = [];

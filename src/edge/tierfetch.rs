@@ -96,6 +96,10 @@ impl Head {
         Head { method: req.method().clone(), uri: req.uri().clone(), version: req.version(), headers: req.headers().clone() }
     }
 
+    pub(super) fn headers_mut(&mut self) -> &mut HeaderMap {
+        &mut self.headers
+    }
+
     pub(super) fn request(self) -> Request<Body> {
         let mut req = Request::new(full(Bytes::new()));
         *req.method_mut() = self.method;

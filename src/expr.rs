@@ -70,6 +70,9 @@ pub struct ReqInfo {
     pub ai_crawler: Option<&'static crate::edge::aibots::AiCrawler>,
     /// A search engine crawler from its own network (crate::edge::reputation).
     pub verified_crawler: bool,
+    /// The rules that challenge every time (their ids) whose pass this
+    /// request brought and used up (see crate::edge::passes).
+    pub passes: Vec<String>,
 }
 
 impl ReqInfo {

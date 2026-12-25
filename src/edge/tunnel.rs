@@ -285,7 +285,7 @@ pub struct Tunnels {
     /// The HTTPS port of the other nodes (this node's own).
     port: AtomicU16,
     /// Which nodes pass their health checks (the DNS's view).
-    health: OnceLock<Arc<crate::geo::Health>>,
+    pub(super) health: OnceLock<Arc<crate::geo::Health>>,
     /// Wakes the presence loop when this node's connections change.
     changed: tokio::sync::Notify,
     /// Per tunnel: connections accepted and not held yet (upgrading, starting
@@ -642,7 +642,7 @@ impl Edge {
         })
     }
 
-    fn me(&self) -> String {
+    pub(super) fn me(&self) -> String {
         crate::fleet::self_name(&self.store, &self.edge_ips, self.node_name.get().map(String::as_str))
     }
 
@@ -852,7 +852,7 @@ impl Edge {
     }
 
     /// Where the node `name` takes HTTPS.
-    fn node_addr(&self, name: &str) -> Option<SocketAddr> {
+    pub(super) fn node_addr(&self, name: &str) -> Option<SocketAddr> {
         #[cfg(test)]
         if let Some(addr) = self.tunnels.addrs.lock().unwrap().get(name) {
             return Some(*addr);

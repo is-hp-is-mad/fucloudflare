@@ -11,9 +11,19 @@
   // one check at a time, whoever asks for it
   var SCRIPTS = "/cdn-cgi/challenge-platform/s/";
   var pending = null, asking = null;
+  // the unused passes of rules that ask every time (cfg.o), and since when: no other check gives one
+  // (good for a little less than the edge's two minutes, see waf.rs)
+  var held = {}, HELD = 100 * 1000;
+  // (whatever the page asks this site for may use them up, from the moment it asks)
+  function unused(rule) { return Date.now() - held[rule] < HELD; }
+  // does passing the check `a` do for what `b` is asked for?
+  function covers(a, b) { return !b || ((!b.o || a.o === b.o) && (a.c === true || b.c !== true)); }
   function solve(cfg, mayAsk) {
     if (pending) {
-      if (!mayAsk || !asking || asking.mayAsk) return pending;
+      if (!mayAsk || !asking) return pending;
+      // (another kind of check is under way: this one's comes after it)
+      if (!covers(asking.cfg, cfg)) return pending.then(function () { return solve(cfg, true); });
+      if (asking.mayAsk) return pending;
       // a check in the background that a request now waits for: it may ask for the
       // click after all, and when it fails the request's own check comes next
       var bg = asking;
@@ -25,10 +35,11 @@
     pending = new Promise(function (resolve) {
       var box = null, wait = Number(cfg.w) || 15000;
       function end(ok, code) {
-        if (ok) remember();
+        if (ok) { remember(); if (typeof cfg.o === "string") held[cfg.o] = Date.now(); }
         if (box) box.finish(ok, code, function () { resolve(ok); }); else resolve(ok);
       }
       var ui = {
+        cfg: cfg || {},
         mayAsk: mayAsk,
         state: function (st) { if (box) box.state(st); },
         ask: function (then) { ui.asked = true; if (!box) box = overlay(); box.ask(then); return box.hit; },
@@ -110,10 +121,17 @@
       try { req = new Request(input, init); } catch (e) { return of.apply(this, arguments); }
       var again = null;
       try { again = req.clone(); } catch (e) {}
+      if (sameOrigin(req.url)) held = {};
       return of.call(window, req).then(function (r) {
         if (r.headers.get("fcf-mitigated") !== "challenge" || !sameOrigin(r.url) || !again) return r;
-        return r.clone().json().then(function (j) { return j && j.challenge ? solve(j.challenge, true) : false; }, function () { return false; })
-          .then(function (ok) { return ok ? of.call(window, again) : r; });
+        var rule;
+        return r.clone().json().then(function (j) { rule = j && j.challenge && j.challenge.o; return j && j.challenge ? solve(j.challenge, true) : false; }, function () { return false; })
+          .then(function (ok) {
+            if (!ok) return r;
+            // (sent again, it uses the pass up)
+            delete held[rule];
+            return of.call(window, again);
+          });
       });
     };
   }
@@ -122,6 +140,7 @@
   var send = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.send = function () {
     var x = this;
+    held = {};
     x.addEventListener("load", function () {
       try {
         if (x.getResponseHeader("fcf-mitigated") === "challenge" && sameOrigin(x.responseURL || location.href)) {
@@ -144,14 +163,17 @@
   }
   var lastFailed = 0;
   // "ok": nothing in the way; "passed": the check was settled now; "blocked" or "failed"
-  function ready(url, ws) {
+  // (refused: a socket just was, which may have gone out from another address than this question)
+  function ready(url, ws, refused) {
     var path = pathOf(url);
     if (!path || !of) return Promise.resolve("ok");
-    return of.call(window, CHECK + "?u=" + encodeURIComponent(path) + (ws ? "" : "&ws=0"), { credentials: "same-origin", cache: "no-store" })
+    return of.call(window, CHECK + "?u=" + encodeURIComponent(path) + (ws ? "" : "&ws=0") + (refused ? "&r=1" : ""), { credentials: "same-origin", cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (j && j.ok) return "ok";
         if (!j || !j.challenge) return "blocked";
+        // a rule that asks every time says so whatever the visitor holds: a pass no socket used yet will do
+        if (ws && unused(j.challenge.o)) return "ok";
         // a check that keeps failing is not put in front of the visitor again and again
         if (Date.now() - lastFailed < 20000) return "failed";
         return solve(j.challenge, true).then(function (ok) {
@@ -164,8 +186,9 @@
   if (WS && of) {
     var Wrapped = function (url, protocols) {
       var sock = protocols === undefined ? new WS(url) : new WS(url, protocols), opened = false;
+      if (pathOf(url)) held = {};
       sock.addEventListener("open", function () { opened = true; });
-      sock.addEventListener("close", function () { if (!opened) ready(url, true); });
+      sock.addEventListener("close", function () { if (!opened) ready(url, true, true); });
       return sock;
     };
     Wrapped.prototype = WS.prototype;
