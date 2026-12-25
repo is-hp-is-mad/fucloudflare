@@ -3013,6 +3013,10 @@ PUT    /workers/limits                    the same as PATCH
 Every script belongs to an account, and so do its vars, bindings, crons, routes and custom domains:
 see [Workers accounts: owners, CPU time and quotas](#workers-accounts-owners-cpu-time-and-quotas).
 
+A Worker reads who the visitor is, as the edge sees it, from `request.cf`: `clientIp` and `country`
+(empty when not known). The headers `cf-connecting-ip`, `fcf-connecting-ip`, `cf-ipcountry` and
+`fcf-ipcountry` of a request are the client's own words and are not given to the script.
+
 What `wrangler deploy` asks around the upload (below) is answered too, on the same paths with or without
 `/accounts/{id}`:
 
@@ -3648,7 +3652,7 @@ confidential app. The admin page's own API takes:
 {"action": "client-policy", "id": "<client_id>",
  "allow_all": true, "allow_list": ["alice@example.com", "bob", "<user id>"],
  "allow_url": "https://app.example.com/allowlist", "allow_url_auth": "Bearer …",
- "login_methods": ["password", "passkey", "oauth", "oauth:github"],
+ "login_methods": ["password", "passkey", "qr", "oauth", "oauth:github"],
  "mfa_policy": "off" | "if_present" | "required",
  "mfa_methods": ["totp", "passkey", "password", "oauth", "oauth:github"],
  "passkey_skips_mfa": true,
@@ -3756,8 +3760,8 @@ Who:
   that lets nobody in (`allow_all` off, empty list, no URL) answers 400
   `empty_allow_list`.
 
-How (`login_methods`, empty = all): `password`, `passkey`, `oauth` (every
-external provider) or `oauth:<provider id>`. A session opened another way is
+How (`login_methods`, empty = all): `password`, `passkey`, `qr` (a QR code,
+below), `oauth` (every external provider) or `oauth:<provider id>`. A session opened another way is
 sent to the sign-in page, which then offers only what the app takes
 (`error=login_required` with `prompt=none`).
 
@@ -3778,7 +3782,7 @@ already linked). A first step is never its own second step. With
 `passkey_skips_mfa` (the default), a passkey sign-in counts as both. Five
 wrong codes lock the second step for 15 minutes; `user-reset-mfa` turns a
 user's authenticator app off (and clears their backup codes). The id token's
-`amr` names the first step (`pwd`, `hwk` or the provider's id), then `mfa`
+`amr` names the first step (`pwd`, `hwk`, `qr:device` or the provider's id), then `mfa`
 once a second step was taken (and `otp` when it was a code).
 
 The pages a user meets (all with the session cookie, `POST`s with the
@@ -3795,6 +3799,70 @@ POST /account/totp/confirm          {"code", "pending_id"?} -> {"backup_codes": 
 POST /account/totp/disable          {"code"} (a current code or a backup code)
 POST /account/backup/regenerate     {"code"} -> {"backup_codes"}
 POST /account/mfa/always            {"on": true | false} (needs an authenticator app or a passkey)
+```
+
+#### Sign-in by QR code
+
+Two ways. In both, a person who is signed in on another device agrees there,
+and what the asking browser gets is an ordinary session of its own (or a
+"this site only" sign-in, when that box is ticked), which `/account` lists
+with how it was opened.
+
+- **On the sign-in page**: "用手机扫码登录" shows a code for three minutes.
+  A phone that is signed in opens it with its camera (one that is not signs in
+  first and comes back), sees the browser, address, country and app that ask,
+  and types the two-digit number the waiting page now shows.
+- **A fixed code** ("授权二维码" on `/account`): a user makes a code to save
+  or print, with a name, an end (1, 7, 30, 90 days, a year, or none) and a
+  number of sign-ins (1, 5, 20, or any). A new device opens it, asks, and
+  shows a number for five minutes. The owner's open `/account` and `/admin`
+  pages show the request at the top within seconds; they open it and type
+  the number. Every sign-in with a fixed code needs that yes.
+
+What holds:
+
+- Opening an address approves nothing: claiming, agreeing and refusing are
+  `POST`s from this site with the session's token. Three wrong numbers end a
+  request. A request is collected once, only by the browser that made it (it
+  holds a secret in `fucf_auth_qr`, `HttpOnly`, 10 minutes).
+- The number stops a yes to a picture of a code that somebody sent. It does
+  not stop somebody who has the victim on the line, or on a page that passes
+  on the code and the number as they come: the page says who asks and from
+  where, and warns when that is another country.
+- It is no second step. `mfa_policy` and a user's "ask on every sign-in" ask
+  for one after it as after a password. It does not answer `prompt=login`, for
+  which no code is offered. An app that lists `login_methods` takes it only
+  with `qr` among them. Lists, consent and "this site only" are as for any
+  sign-in.
+- A fixed code's address is `/qr/k#<id>.<secret>`: browsers do not send what
+  follows `#`, so no log has it, and only a hash of the secret is kept. The
+  picture is shown once; renewing makes another. Renewing or revoking ends
+  what waits, approved or not. Devices already signed in stay so (revoke them
+  under Sessions). At most 10 codes a user.
+- At most 20 requests from one address (an IPv6 /64) in 10 minutes and 3000
+  under way; on one fixed code 3 waiting and 20 an hour, and an address the
+  owner refused waits 10 minutes.
+- When the approving session signs out or is revoked before the sign-in is
+  collected, the yes is void.
+- The tables `qr_logins` and `qr_codes` are in the provider's database. Each
+  step is one conditional write on its primary; waiting reads the local copy
+  every two seconds while the page is looked at. Opening the sign-in page
+  writes nothing. Requests are deleted an hour after they end.
+
+```
+POST /login/qr/begin      {"return_to", "once"?} -> {"id", "address", "expires_in"}   qr_busy, qr_not_fresh, login_method_not_allowed
+POST /login/qr/poll       {"id"} -> {"status": "waiting" | "scanned" | "approved" | "refused" | "expired" | "done", "number"?, "expires_in"?}
+POST /login/qr/finish     {"id"} -> {"redirect"} and the session's cookie   409 qr_gone
+GET  /qr/<id>             the page that asks for the yes
+POST /qr/claim            {"id"}   the account that scanned a sign-in page's code
+POST /qr/approve          {"id", "number"}   401 qr_wrong_number, qr_too_many_tries; 409 qr_gone
+POST /qr/refuse           {"id"}
+GET  /qr/k                the page a fixed code opens
+POST /qr/k/ask            {"code": "<id>.<secret>"} -> {"id", "number", "expires_in"}   qr_code_gone, qr_busy, qr_refused_lately
+GET  /account/qr/waiting  the signed-in user's waiting requests
+POST /account/qr/create   {"name", "days": 0 | 1 | 7 | 30 | 90 | 365, "uses": 0 | 1 | 5 | 20} -> {"id", "address"}
+POST /account/qr/renew    {"id"} -> {"id", "address"}
+POST /account/qr/revoke   {"id"}
 ```
 
 ### Hyperdrive (PostgreSQL)

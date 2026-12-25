@@ -978,6 +978,9 @@ pub async fn run(
     run_at(edge, snap, script, info, body, 0).await
 }
 
+/// Headers that say who the visitor is, which only the edge may write.
+const CLIENT_CLAIMS: &[&str] = &["cf-connecting-ip", "fcf-connecting-ip", "cf-ipcountry", "fcf-ipcountry"];
+
 /// [`run`] for a Worker that another one reached with `fetch()`, `depth`
 /// Workers down the chain.
 pub async fn run_at(
@@ -988,12 +991,17 @@ pub async fn run_at(
     body: Bytes,
     depth: u8,
 ) -> Result<Response<Body>, EdgeError> {
+    // Who the visitor is and where from is in `request.cf`, as the edge sees
+    // it. The headers a Worker written for Cloudflare reads it from are the
+    // edge's own (it sets them on the way to an origin): one that came with
+    // the request is the client's word, and is not passed on as ours.
+    let headers: Vec<&(String, String)> = info.headers.iter().filter(|(n, _)| !CLIENT_CLAIMS.contains(&n.as_str())).collect();
     let request = serde_json::json!({
         "url": format!("{}://{}{}", if info.ssl { "https" } else { "http" }, info.host, info.uri()),
         "method": info.method,
-        "headers": info.headers,
+        "headers": headers,
         "hasBody": !body.is_empty(),
-        "cf": { "clientIp": info.ip.map(|i| i.to_string()) },
+        "cf": { "clientIp": info.ip.map(|i| i.to_string()), "country": info.country },
     })
     .to_string();
     let name = script.name.clone();
@@ -1391,6 +1399,33 @@ mod tests {
         ]]);
         let a = engine.query("SELECT max(length(index1)), count(*), max(double1) FROM clicks", analytics_engine::QUERY_TIME, 10).unwrap();
         assert_eq!(a.rows, vec![vec![serde_json::json!(96), serde_json::json!(248), serde_json::json!(244.0)]]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_worker_is_told_who_the_visitor_is_by_the_edge_not_by_the_visitor() {
+        let dir = std::env::temp_dir().join(format!("fucf-who-{}", uuid::Uuid::new_v4().simple()));
+        let store = Arc::new(crate::store::Store::open(&dir.join("s.json"), vec![]).unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let edge = Arc::new(Edge::new(store.clone(), Arc::new(crate::edge::cache::Cache::new(1 << 20)), Arc::new(crate::edge::waf::Waf::new()), vec![]).unwrap());
+        let code = r#"export default { fetch(request) {
+            const h = (n) => request.headers.get(n);
+            return Response.json({ cf: request.cf, claims: [h("cf-connecting-ip"), h("fcf-connecting-ip"), h("cf-ipcountry"), h("fcf-ipcountry")], other: h("x-other") });
+        } }"#;
+        let change = crate::store::WorkerChange { script: Some(code.into()), ..Default::default() };
+        let script = Arc::new(rt.block_on(store.change_worker_async(None, "who", change)).unwrap());
+        let claims = ["cf-connecting-ip", "fcf-connecting-ip", "cf-ipcountry", "fcf-ipcountry", "x-other"];
+        let info = ReqInfo {
+            method: "GET".into(), host: "test.example".into(), path: "/".into(), ssl: true,
+            ip: Some("192.0.2.10".parse().unwrap()), country: "NL".into(),
+            headers: claims.iter().map(|n| (n.to_string(), "claimed".to_string())).collect(),
+            ..Default::default()
+        };
+        let resp = rt.block_on(run(edge, store.snapshot(), script, info, Bytes::new())).unwrap();
+        let body = rt.block_on(http_body_util::BodyExt::collect(resp.into_body())).unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((v["cf"]["clientIp"].as_str(), v["cf"]["country"].as_str()), (Some("192.0.2.10"), Some("NL")), "{v}");
+        assert_eq!((v["claims"].clone(), v["other"].as_str()), (serde_json::json!([null, null, null, null]), Some("claimed")), "{v}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
