@@ -777,6 +777,7 @@ mod tests {
             (r#"r.headers.set("bad name", "x")"#, "invalid header name"),
             (r#"r.headers.set("x-a", "line\r\nbreak")"#, "invalid header value"),
             (r#"r.headers.set("x-a", "caf\x7f")"#, "invalid header value"),
+            (r#"r.headers.set("x-a", "😀".slice(0, 1))"#, "invalid header value"),
         ] {
             let why = failure(on_request_now(vec![snippet("p", &format!("export default {{ request(r) {{ {code}; }} }};"))]));
             assert!(why.contains(needle), "{code}: {why}");

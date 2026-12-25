@@ -145,9 +145,10 @@ pub enum Decision {
 /// no visitor (see [`for_visitor`]); the second goes on, to a CDN in front.
 pub const TARGETED: [&str; 2] = ["cloudflare-cdn-cache-control", "cdn-cache-control"];
 
-/// The header of [`TARGETED`] the cache goes by, if the answer has one that says something.
+/// The header of [`TARGETED`] the cache goes by, if the answer has one that says something
+/// (one that is not ASCII is no structured field, and `Cache-Control` counts).
 fn targeted_by(headers: &HeaderMap) -> Option<&'static str> {
-    TARGETED.into_iter().find(|name| headers.get_all(*name).iter().any(|v| !v.as_bytes().trim_ascii().is_empty()))
+    TARGETED.into_iter().find(|name| headers.get_all(*name).iter().any(|v| v.to_str().is_ok_and(|v| !v.trim().is_empty())))
 }
 
 /// Does the answer tell caches something of their own (see [`TARGETED`])?

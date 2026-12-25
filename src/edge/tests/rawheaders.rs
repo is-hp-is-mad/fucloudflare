@@ -94,6 +94,9 @@ fn a_private_answer_stays_private_whatever_stands_beside_it() {
     plain.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
     assert_eq!(judged(&headers), judged(&plain));
     assert_ne!(judged(&headers), judged(&HeaderMap::new()));
+    // nor does a header for caches alone that is not ASCII stand in for it
+    plain.insert("cdn-cache-control", HeaderValue::from_str("张").unwrap());
+    assert_eq!(judged(&headers), judged(&plain));
 }
 
 #[tokio::test]
@@ -170,10 +173,10 @@ async fn a_worker_reads_the_text_and_hands_the_bytes_on() {
 
     // and one that adds a cookie on either side keeps those beside it
     env.store
-        .save_item::<Snippet>(&env.zone, None, json!({ "name": "cookies", "expression": "http.request.uri.path eq \"/private/t\"", "script": "export default { request(r) { r.headers.set('cookie', r.headers.get('cookie') + '; city=北京'); }, response(r) { r.headers.append('set-cookie', 'b=2'); } };" }), true)
+        .save_item::<Snippet>(&env.zone, None, json!({ "name": "cookies", "expression": "http.request.uri.path eq \"/private/t\"", "script": "export default { request(r) { r.headers.set('cookie', r.headers.get('cookie') + '; city=北京😀'); }, response(r) { r.headers.append('set-cookie', 'b=2'); } };" }), true)
         .unwrap();
     let answer = asked(&env, "/private/t", &sent).await;
     came_back(&answer);
     assert!(find(&answer, b"b=2\r\n"));
-    assert_eq!(cookies_seen(&heads), [[SITE, "; city=北京".as_bytes()].concat()]);
+    assert_eq!(cookies_seen(&heads), [[SITE, "; city=北京😀".as_bytes()].concat()]);
 }

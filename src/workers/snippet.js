@@ -9,8 +9,8 @@
 
   const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
   // what the host accepts as a header value: anything but control characters
-  // (a site's cookies may hold Chinese text)
-  const VALUE = /^[\t\x20-\x7e\x80-\uffff]*$/;
+  // and half an emoji (a site's cookies may hold Chinese text)
+  const VALUE = /^[\t\x20-\x7e\x80-\u{d7ff}\u{e000}-\u{10ffff}]*$/u;
   const BODY = "snippets cannot read or change bodies";
   const refuse = (why) => function () { throw new TypeError(why); };
 
