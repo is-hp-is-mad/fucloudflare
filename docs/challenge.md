@@ -28,14 +28,14 @@ fcf-challenge: /cdn-cgi/challenge-platform/v
 {
   "success": false,
   "errors": [{ "code": 1020, "message": "a human check is needed: ..." }],
-  "challenge": { "t": "<票据>", "s": "/cdn-cgi/challenge-platform/s/<票据>", "k": "<登记名>", "c": false, "w": 10000 },
+  "challenge": { "t": "<票据>", "s": "/cdn-cgi/challenge-platform/s/<票据>", "k": "<登记名>", "c": false, "w": 10000, "o": "<规则 ID>" },
   "page": "/cdn-cgi/challenge-platform/page?to=%2Fapi%2Flogin",
   "ray": "<Ray ID>"
 }
 ```
 
 - 判断标准只有一条：响应头 `fcf-mitigated: challenge`（验证页本身也带它）。不发任何 `cf-` 开头的头。
-- `challenge` 是给 fcf 脚本做验证用的（`c: true` 表示要点一下，`w` 是等脚本和回答的毫秒数）。
+- `challenge` 是给 fcf 脚本做验证用的（`c: true` 表示要点一下，`w` 是等脚本和回答的毫秒数，`o` 只在每次都要验证的规则拦下时才有，是那条规则的 ID）。
 - `page` 是同站的独立验证页，通过后回到 `to` 指的路径（只接受本站路径，`//别的站` 一律回到 `/`）。
   没装 fcf 脚本的前端，看到 `fcf-mitigated: challenge` 时 `location.href = j.page` 就行。
 - 通过后得到 `fucf_clearance` Cookie（HttpOnly，只对当前主机名，30 分钟）。点过的通行还在时，页面里的脚本悄悄再过一次后台验证，得到的是另一个 `fucf_clearance_js`，只够 JS 质询用，不顶掉点过的。每次都要验证的规则另发一次性 Cookie，只管下一次请求。通行认地址，见“一张通行两个地址”。
@@ -63,9 +63,10 @@ fcf-challenge: /cdn-cgi/challenge-platform/v
 双栈网络里，浏览器打开网页常走 HTTP/3 的 IPv4，开 WebSocket 却走 TCP 的 IPv6，还可能落到另一台节点。所以每张通行有两个位置，IPv4 和 IPv6 各一个（`src/edge/passes.rs`）：
 
 - 通过验证时用的地址填进自己那个位置，另一个先空着；第一个从另一种 IP 带着这张通行来的地址填进去，之后两个都不再变。同一种 IP 里换了地址、换了浏览器（UA），都要重新验证。
-- 位置记在发证的那台节点的内存里，Cookie 里只有它名字的一段校验码，看不出是哪台、什么地址。请求到了别的节点，那台会去问发证的节点（走节点之间认身份的 TLS，签了名，最多等 2 秒）。普通通行问过一次就记住，不再问。
+- 位置记在发证的那台节点的内存里，Cookie 里只有它名字的一段校验码，看不出是哪台、什么地址。请求到了别的节点，那台会去问发证的节点（走节点之间认身份的 TLS，签了名，最多等 2 秒）。普通通行问到了就记住，不再问；发证节点不认识的，10 秒内不再问。
 - 每次都要验证的规则发的一次性通行，用掉也由发证节点记：别的节点收到都要先问，所以整个机群里只能用一次。网页自己的 `fetch` 多半还走通过验证的那条连接，到的就是发证节点，不用等。
-- 发证节点问不到（断线、刚重启、太慢、还是旧版本）时，另一种 IP 不放行，要重新验证；原来那个地址照旧放行（一次性的每台节点各认一次）。
+- 发证节点问不到（断线、刚重启、太慢、还是旧版本）时，另一种 IP 不放行；原来那个地址照旧放行（一次性的每台节点各认一次）。
+- WebSocket 在另一种 IP 上被拒，网页却从原来的地址去问，光看地址是没问题的。所以脚本在连接被拒之后问 `check` 会带上 `&r=1`，边缘再向发证节点确认：第二个位置被别人占了，或者那台已经不记得这张通行，就出一次新的验证。
 - 普通通行的第二个位置放在旁边的 `fucf_clearance_pair` 里，原来的 `fucf_clearance` 没变，旧版本节点照样认得。
 
 ## fcf 脚本
@@ -100,7 +101,7 @@ addEventListener("fcf:passed", () => reconnect());
 握手被拒时浏览器不给页面看响应，所以：
 
 1. fcf 脚本包了一层 `window.WebSocket`：一个连接还没打开就关了，脚本去问
-   `GET /cdn-cgi/challenge-platform/check?u=<路径>`：这个访客、这个路径的 WebSocket 会不会被拦。
+   `GET /cdn-cgi/challenge-platform/check?u=<路径>&r=1`：这个访客、这个路径的 WebSocket 会不会被拦（`r=1` 表示刚被拒过一次）。
 2. 要验证就弹框做完，然后发 `fcf:passed` 事件，页面重连一次就过（大多数前端本来就有断线重连）。
 3. 想一次都不失败，开连接前 `await fcf.ready("wss://本站/路径")`。每次都要验证的规则，手上还有没用过的通行时直接返回可以走，不会再弹一次。
 

@@ -95,13 +95,14 @@ function open({ quiet = "off", every = true } = {}) {
   Object.assign(win, {
     WebSocket: Sock,
     XMLHttpRequest: class { send() {} },
-    Request: class { constructor(u) { this.url = String(u); } clone() { return this; } },
+    Request: class { constructor(u) { this.url = new URL(String(u), "https://a.test/").href; } clone() { return this; } },
     fetch: async input => {
-      const u = String(input.url || input);
+      const u = String(input.url || input).replace("https://a.test", "");
       await later(1);
       if (u.startsWith(P + "/ticket")) { const t = ticket(false, false); edge.tickets[t.k].quiet = true; return json(200, t); }
       if (u.startsWith(P + "/check")) {
         edge.checks++;
+        edge.last = u;
         if (!every && guarded()) return json(200, { ok: true });
         return challenged();
       }
@@ -204,4 +205,34 @@ test("a pass earned while a socket was being refused is still there for the next
   p.edge.slow = 0;
   assert.equal(await connect(p), "open");
   assert.equal(p.edge.boxes, 1);
+});
+
+test("a pass is used up from the moment a socket is asked for, however slowly it opens", async () => {
+  const p = open();
+  p.edge.slow = 60;
+  assert.equal(await p.win.fcf.ready(URL_), true);
+  const one = new p.win.WebSocket(URL_);
+  assert.equal(await p.win.fcf.ready(URL_), true);
+  const two = new p.win.WebSocket(URL_);
+  await until(() => one.state && two.state, "the sockets' fates");
+  assert.deepEqual([one.state, two.state, p.edge.boxes], ["open", "open", 2]);
+});
+
+test("a request of the page may have used the pass up: a socket asks for its own", async () => {
+  const p = open();
+  assert.equal(await p.win.fcf.ready("/api/login", { ws: false }), true);
+  assert.equal((await p.win.fetch("/api/login")).status, 200);
+  assert.equal(p.edge.boxes, 1);
+  assert.equal(await connect(p), "open");
+  assert.equal(p.edge.boxes, 2);
+});
+
+test("a refused socket is named as such when the edge is asked why", async () => {
+  const p = open();
+  assert.equal(await p.win.fcf.ready(URL_), true);
+  assert.ok(!p.edge.last.includes("r=1"), p.edge.last);
+  p.edge.refuse = 1;
+  new p.win.WebSocket(URL_);
+  await until(() => p.edge.checks === 2, "the script's question");
+  assert.ok(p.edge.last.endsWith("&r=1"), p.edge.last);
 });

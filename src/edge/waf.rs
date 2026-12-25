@@ -561,6 +561,12 @@ impl Waf {
         self.pair_tokens(zone_id, info, managed).into_iter().filter(|(made, _)| made.v6 != ip.is_ipv6()).collect()
     }
 
+    /// The same for those earned over the family it comes by, each once.
+    pub(super) fn own_pairs(&self, zone_id: &str, info: &ReqInfo, managed: bool) -> Vec<super::passes::Made> {
+        let Some(ip) = info.ip else { return Vec::new() };
+        self.pair_tokens(zone_id, info, managed).into_iter().map(|(made, _)| made).filter(|made| made.v6 == ip.is_ipv6()).collect()
+    }
+
     fn pair_tokens(&self, zone_id: &str, info: &ReqInfo, managed: bool) -> Vec<(super::passes::Made, u64)> {
         let names = [CLEARANCE_COOKIE, CLEARANCE_COOKIE_JS].map(pair_cookie_name);
         info.header("cookie")

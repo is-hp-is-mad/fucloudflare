@@ -3566,10 +3566,11 @@ impl Edge {
                 // stopped for want of a pass that it does carry, one that another node has to be
                 // asked about (crate::edge::passes): the rules once more, for each such rule
                 let mut looks = 0;
+                let most = MOST_PASSES + zone.firewall.iter().filter(|(r, _)| r.challenge_every_time).count();
                 loop {
                     let checked = self.waf.look(zone, &info, inspect.as_deref(), ray, snap.vuln_patches.as_deref());
                     looks += 1;
-                    if looks > MOST_PASSES || !self.has_pass(&zone.zone.id, &mut info, &checked.verdict).await {
+                    if looks > most || !self.has_pass(zone, &mut info, &checked.verdict).await {
                         break self.waf.settle(checked);
                     }
                 }
@@ -3614,7 +3615,7 @@ impl Edge {
                 let mut held = self.waf.scraper(zone, watch);
                 // (held back, but passed the check over the other address family: see crate::edge::passes)
                 if let Some(click) = held.as_ref().filter(|_| watch.can_show_check()).map(|h| h.click) {
-                    if self.other_address(&zone.zone.id, &info, click).await {
+                    if self.other_address(zone, &info, click).await {
                         if let Some(again) = self.waf.watch(zone, &info) {
                             *watch = again;
                         }
@@ -3727,9 +3728,14 @@ impl Edge {
         // a Worker reached only after a rule rewrote the request would see the headers
         // without their values: the request goes to a full node whole after all
         if let (Some(_), Leg::FullNode(_)) = (worker, &leg) {
-            if let Some(head) = whole_later.take() {
+            if let Some(mut head) = whole_later.take() {
+                self.renew_passes(&zone.zone.id, &info, head.headers_mut());
                 return self.clone().hand_to_full_node(ip, ssl, head.request()).await;
             }
+        }
+        // (with the passes used up here, should it go to a full node whole after all)
+        if let Some(head) = &mut whole_later {
+            self.renew_passes(&zone.zone.id, &info, head.headers_mut());
         }
         let mut resp = match worker {
             // (a visitor never runs a Worker's scheduled handler: the authenticated
@@ -3890,7 +3896,8 @@ impl Edge {
 
 /// The tag that brings the fcf script into a page.
 pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js?v=5\" async></script>";
-/// How many passes of the human check are looked up for one request (see [`passes`]).
+/// How many passes of the human check are looked up for one request (see [`passes`]),
+/// besides one for each rule that challenges every time.
 const MOST_PASSES: usize = 4;
 /// Pages larger than this are passed on as they are.
 const INJECT_LIMIT: usize = 4 << 20;

@@ -24,6 +24,11 @@
 //!   older build), the other family is refused and the visitor gets a new
 //!   check; the first address is taken as it was before there were two
 //!   places: once on each node.
+//! - A page on the first address, whose WebSocket was turned away on the
+//!   other, asks what is in the way, and nothing is, from where it asks: the
+//!   node that made the pass then says whether it turned the other address
+//!   away, or does not know the pass any more ([`LOOK`]), and the page gets
+//!   a new check.
 //! - The ask: a `POST` over TLS pinned to the relay identity (crate::edge::tls),
 //!   with [`ASK_HEADER`] signed with the edge secret's key, which full and
 //!   accelerate nodes hold alike. It is answered before anything else of the
@@ -37,6 +42,7 @@ use super::upstream::{Target, Tls};
 use super::waf::{unix_now, Verdict};
 use super::{full, Body, Edge};
 use crate::expr::ReqInfo;
+use crate::store::ZoneSnap;
 use bytes::Bytes;
 use hyper::header::HeaderValue;
 use hyper::{Method, Request, Response};
@@ -47,20 +53,25 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// On what one node asks another about a pass: `<unix secs> <pass> <visitor
-/// address> <signature>`.
+/// address, or [`LOOK`]> <signature>`.
 pub(super) const ASK_HEADER: &str = "fucf-edge-pass";
 /// On its answer: `yes`, `no` or `unknown`.
 const ANSWER_HEADER: &str = "fucf-edge-pass-answer";
 /// Where it is asked: a node of an older build has nothing there.
 const ASK_PATH: &str = "/cdn-cgi/challenge-platform/pass";
+/// Asked in place of an address: is all well with the pass? Uses nothing up.
+const LOOK: &str = "-";
 /// How long the other node may take, a new connection to it included.
 const ASK_WITHIN: Duration = Duration::from_secs(2);
-/// A node that did not say is not asked again for this long.
+/// A node that did not say is not asked again for this long, nor any about a pass it did not know.
 const MISSED_FOR: Duration = Duration::from_secs(10);
 /// The most passes remembered: past it, new ones have only their first address.
 const MAX_PASSES: usize = 200_000;
 /// After this many addresses that were not the one, a pass is not asked about any more.
 const MAX_NOES: u8 = 5;
+/// How long a request waits for another one that asks about the same pass, at most.
+const TURN_WITHIN: Duration = Duration::from_millis(500);
+const TURNS: usize = 256;
 
 /// What the node that made a pass says of an address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,23 +90,43 @@ struct Issued {
     /// Good for one request (and used).
     once: bool,
     used: bool,
+    /// An address of the other family came after the one that has the place.
+    turned_away: bool,
 }
 
-/// What was heard of a lasting pass: who holds its other place.
+/// What was heard of a pass of another node (or this one's, a lasting one):
+/// who holds its other place, who was told no, and when nobody knew it.
 struct Heard {
     until: u64,
     ip: Option<IpAddr>,
     noes: u8,
+    refused: Option<IpAddr>,
+    unknown: Option<Instant>,
 }
 
-#[derive(Default)]
 pub struct Passes {
     issued: Mutex<HashMap<Uuid, Issued>>,
     heard: Mutex<HashMap<Uuid, Heard>>,
     /// The nodes that lately did not say.
     missed: Mutex<HashMap<String, Instant>>,
     /// One at a time asks about a pass: a page's requests come together.
-    turns: [tokio::sync::Mutex<()>; 32],
+    turns: Vec<tokio::sync::Mutex<()>>,
+    /// How often another node was asked.
+    #[cfg(test)]
+    pub asked: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for Passes {
+    fn default() -> Self {
+        Passes {
+            issued: Mutex::default(),
+            heard: Mutex::default(),
+            missed: Mutex::default(),
+            turns: (0..TURNS).map(|_| tokio::sync::Mutex::default()).collect(),
+            #[cfg(test)]
+            asked: Default::default(),
+        }
+    }
 }
 
 /// Room for one more, if there is any once what is over is gone.
@@ -111,7 +142,7 @@ impl Passes {
     /// in the other family, where the check showed it.
     pub fn issue(&self, ip: IpAddr, also: Option<IpAddr>, until: u64, once: bool) -> Uuid {
         let id = Uuid::new_v4();
-        let mut pass = Issued { until, v4: None, v6: None, once, used: false };
+        let mut pass = Issued { until, v4: None, v6: None, once, used: false, turned_away: false };
         for ip in [Some(ip), also].into_iter().flatten() {
             *if ip.is_ipv6() { &mut pass.v6 } else { &mut pass.v4 } = Some(ip);
         }
@@ -132,28 +163,50 @@ impl Passes {
         }
         let place = if ip.is_ipv6() { &mut pass.v6 } else { &mut pass.v4 };
         if *place.get_or_insert(ip) != ip {
+            pass.turned_away = true;
             return Said::No;
         }
         pass.used = pass.once;
         Said::Yes
     }
 
-    /// Whether `ip` holds the other place of a lasting pass, if that was heard.
+    /// Is all well with the pass: known here, and nobody turned away ([`LOOK`])?
+    pub fn look(&self, id: Uuid) -> Said {
+        match self.issued.lock().unwrap().get(&id).filter(|p| p.until > unix_now()) {
+            Some(pass) if pass.turned_away || pass.used => Said::No,
+            Some(_) => Said::Yes,
+            None => Said::Unknown,
+        }
+    }
+
+    /// Whether `ip` holds the other place of the pass, as far as that was
+    /// heard. (Where somebody else is known to hold it, the node that made
+    /// the pass is still told of a new address, a few times: see [`LOOK`].)
     pub fn heard(&self, id: Uuid, ip: IpAddr) -> Option<bool> {
         let heard = self.heard.lock().unwrap();
         let h = heard.get(&id)?;
-        h.ip.map(|holder| holder == ip).or((h.noes >= MAX_NOES).then_some(false))
+        let not_known = || h.unknown.is_some_and(|at| at.elapsed() < MISSED_FOR);
+        if h.ip == Some(ip) {
+            return Some(true);
+        }
+        (h.noes >= MAX_NOES || h.refused == Some(ip) || not_known()).then_some(false)
     }
 
-    fn hear(&self, id: Uuid, ip: IpAddr, yes: bool, until: u64) {
+    /// Whether the node that made the pass said no to `ip` before.
+    fn refused(&self, id: Uuid, ip: IpAddr) -> bool {
+        self.heard.lock().unwrap().get(&id).is_some_and(|h| h.refused == Some(ip))
+    }
+
+    fn hear(&self, id: Uuid, ip: IpAddr, said: Said, until: u64) {
         let (mut heard, now) = (self.heard.lock().unwrap(), unix_now());
         if !heard.contains_key(&id) && !room(&mut heard, |h| h.until <= now) {
             return;
         }
-        let h = heard.entry(id).or_insert(Heard { until, ip: None, noes: 0 });
-        match yes {
-            true => h.ip = Some(ip),
-            false => h.noes = h.noes.saturating_add(1),
+        let h = heard.entry(id).or_insert(Heard { until, ip: None, noes: 0, refused: None, unknown: None });
+        match said {
+            Said::Yes => (h.ip, h.unknown) = (Some(ip), None),
+            Said::No => (h.noes, h.refused) = (h.noes.saturating_add(1), Some(ip)),
+            Said::Unknown => h.unknown = Some(Instant::now()),
         }
     }
 
@@ -168,6 +221,7 @@ impl Passes {
     #[cfg(test)]
     pub fn forget_misses(&self) {
         self.missed.lock().unwrap().clear();
+        self.heard.lock().unwrap().values_mut().for_each(|h| h.unknown = None);
     }
 }
 
@@ -175,31 +229,40 @@ impl Edge {
     /// The rules stopped the request for want of a pass. Does it carry one
     /// that takes more than a look at its signature? The rules are then to be
     /// run again: they find it (`info.passes`, or what was heard of it).
-    pub(super) async fn has_pass(&self, zone_id: &str, info: &mut ReqInfo, stopped: &Verdict) -> bool {
+    pub(super) async fn has_pass(&self, zone: &ZoneSnap, info: &mut ReqInfo, stopped: &Verdict) -> bool {
         match stopped {
             Verdict::Challenge { once: Some(rule), .. } if !info.passes.contains(rule) => {
-                let good = self.once_pass(zone_id, rule, info).await;
+                let good = self.once_pass(zone, rule, info).await;
                 if good {
                     info.passes.push(rule.clone());
                 }
                 good
             }
-            Verdict::Challenge { click, once: None } => self.other_address(zone_id, info, *click).await,
-            Verdict::Block { rule_id } if rule_id == "bot_fight" => self.other_address(zone_id, info, false).await,
+            Verdict::Challenge { click, once: None } => self.other_address(zone, info, *click).await,
+            Verdict::Block { rule_id } if rule_id == "bot_fight" => self.other_address(zone, info, false).await,
             _ => false,
         }
     }
 
     /// Does the request carry an unused pass of a rule that challenges every
     /// time? It is used up with this.
-    async fn once_pass(&self, zone_id: &str, rule: &str, info: &ReqInfo) -> bool {
+    async fn once_pass(&self, zone: &ZoneSnap, rule: &str, info: &ReqInfo) -> bool {
         let Some(ip) = info.ip else { return false };
-        for pass in self.waf.once_passes(zone_id, rule, info) {
+        let passes = &self.waf.passes;
+        for pass in self.waf.once_passes(&zone.zone.id, rule, info) {
             if self.waf.once_spent.contains(&pass.key) {
                 continue;
             }
             let said = match &pass.made {
-                Some(made) => self.claim(&info.host, made, ip).await,
+                // (its browser sends it on for two minutes after it was used: not asked about each time)
+                Some(made) if passes.refused(made.id, ip) || !pass.first_address && passes.heard(made.id, ip) == Some(false) => Said::No,
+                Some(made) => {
+                    let said = self.claim(zone, made, ip).await;
+                    if said != Said::Yes {
+                        passes.hear(made.id, ip, said, pass.until);
+                    }
+                    said
+                }
                 None => Said::Unknown,
             };
             let good = said == Said::Yes || said == Said::Unknown && pass.first_address;
@@ -212,23 +275,22 @@ impl Edge {
 
     /// Does the request carry a clearance of this grade (`click`: the one
     /// with a click) earned over the other family, by the same visitor?
-    pub(super) async fn other_address(&self, zone_id: &str, info: &ReqInfo, click: bool) -> bool {
+    pub(super) async fn other_address(&self, zone: &ZoneSnap, info: &ReqInfo, click: bool) -> bool {
         let Some(ip) = info.ip else { return false };
         let passes = &self.waf.passes;
-        for (made, until) in self.waf.pairs(zone_id, info, click) {
+        for (made, until) in self.waf.pairs(&zone.zone.id, info, click) {
+            // (another request may be asking just now; who waited long enough asks as well)
             let _turn = match passes.heard(made.id, ip) {
-                None => passes.turns[made.id.as_bytes()[0] as usize % passes.turns.len()].lock().await,
+                None => tokio::time::timeout(TURN_WITHIN, passes.turns[made.id.as_bytes()[0] as usize % TURNS].lock()).await,
                 Some(true) => return true,
                 Some(false) => continue,
             };
             let said = match passes.heard(made.id, ip) {
-                None => self.claim(&info.host, &made, ip).await,
+                None => self.claim(zone, &made, ip).await,
                 Some(true) => return true,
                 Some(false) => continue,
             };
-            if said != Said::Unknown {
-                passes.hear(made.id, ip, said == Said::Yes, until);
-            }
+            passes.hear(made.id, ip, said, until);
             if said == Said::Yes {
                 return true;
             }
@@ -236,11 +298,46 @@ impl Edge {
         false
     }
 
+    /// A page asks why its request was refused, and as far as its own address
+    /// goes nothing is in the way: did its clearance (of the grade it takes)
+    /// fail the visitor's other address? Then a new check is due.
+    pub(super) async fn pair_failed(&self, zone: &ZoneSnap, info: &ReqInfo, click: bool) -> bool {
+        for made in self.waf.own_pairs(&zone.zone.id, info, click) {
+            if self.bring(zone, &made, None).await == Said::Yes {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// This request's passes for one request were used up here, and another
+    /// node now gets it whole and looks for them: new ones in their place.
+    /// (`headers`: as the visitor sent them.)
+    pub(super) fn renew_passes(&self, zone_id: &str, info: &ReqInfo, headers: &mut hyper::HeaderMap) {
+        let (Some(ip), false) = (info.ip, info.passes.is_empty()) else { return };
+        let sent = |name: hyper::header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let (me, ua) = (self.me(), sent(hyper::header::USER_AGENT));
+        let mut cookies: Vec<String> = sent(hyper::header::COOKIE).split(';').map(|c| c.trim().to_string()).collect();
+        for rule in &info.passes {
+            let (name, value) = self.waf.once_cookie(zone_id, rule, ip, None, &ua, &me);
+            cookies.retain(|c| c.split_once('=').is_none_or(|(n, _)| n != name));
+            cookies.push(format!("{name}={value}"));
+        }
+        if let Ok(v) = HeaderValue::from_str(&cookies.join("; ")) {
+            headers.insert(hyper::header::COOKIE, v);
+        }
+    }
+
     /// Bring a pass before the node that made it: this one, or the one asked.
-    async fn claim(&self, host: &str, made: &Made, ip: IpAddr) -> Said {
+    async fn claim(&self, zone: &ZoneSnap, made: &Made, ip: IpAddr) -> Said {
+        self.bring(zone, made, Some(ip)).await
+    }
+
+    /// The same; without an address, only [`LOOK`].
+    async fn bring(&self, zone: &ZoneSnap, made: &Made, ip: Option<IpAddr>) -> Said {
         let me = self.me();
         if self.waf.is_node(&made.node, &me) {
-            return self.waf.passes.claim(made.id, ip);
+            return ip.map_or_else(|| self.waf.passes.look(made.id), |ip| self.waf.passes.claim(made.id, ip));
         }
         let node = self.store.snapshot().nodes.iter().map(|n| n.name.to_ascii_lowercase()).find(|n| self.waf.is_node(&made.node, n));
         let Some(node) = node else { return Said::Unknown };
@@ -248,7 +345,7 @@ impl Edge {
             return Said::Unknown;
         }
         let Some(addr) = self.node_addr(&node) else { return Said::Unknown };
-        match tokio::time::timeout(ASK_WITHIN, self.ask_maker(addr, host, made.id, ip)).await {
+        match tokio::time::timeout(ASK_WITHIN, self.ask_maker(addr, &zone.zone.name, made.id, ip)).await {
             Ok(Some(said)) => said,
             answer => {
                 tracing::info!(node, late = answer.is_err(), "a node did not say whether a pass of its is good");
@@ -258,8 +355,13 @@ impl Edge {
         }
     }
 
-    async fn ask_maker(&self, addr: SocketAddr, host: &str, id: Uuid, ip: IpAddr) -> Option<Said> {
-        let (now, id, ip) = (unix().to_string(), id.simple().to_string(), ip.to_string());
+    /// `name`: the zone's, for the handshake. (Not the name the visitor asked
+    /// for: some that a wildcard record takes no handshake can carry, and
+    /// this node would then pass for one that does not say.)
+    async fn ask_maker(&self, addr: SocketAddr, name: &str, id: Uuid, ip: Option<IpAddr>) -> Option<Said> {
+        #[cfg(test)]
+        self.waf.passes.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (now, id, ip) = (unix().to_string(), id.simple().to_string(), ip.map_or(LOOK.to_string(), |ip| ip.to_string()));
         let signature = sign(self.tunnels.key2.get()?, &["edge-pass", &now, &id, &ip]);
         let target = Target {
             host: addr.ip().to_string(),
@@ -268,8 +370,8 @@ impl Edge {
             port: addr.port(),
             // only to a node that shows the fleet's relay identity
             tls: Tls::Pinned,
-            sni: host.to_string(),
-            host_header: host.to_string(),
+            sni: name.to_string(),
+            host_header: name.to_string(),
             h2: false,
             h2_offer: true,
             block_private_ips: false,
@@ -301,7 +403,12 @@ impl Edge {
             tracing::warn!(client = %from, "a question about a pass that does not verify: ignored");
             return None;
         }
-        let said = match self.waf.passes.claim(Uuid::try_parse(id).ok()?, ip.parse().ok()?) {
+        let id = Uuid::try_parse(id).ok()?;
+        let said = match *ip {
+            LOOK => self.waf.passes.look(id),
+            ip => self.waf.passes.claim(id, ip.parse().ok()?),
+        };
+        let said = match said {
             Said::Yes => "yes",
             Said::No => "no",
             Said::Unknown => "unknown",
@@ -371,12 +478,15 @@ mod tests {
         let ip = |n: u16| IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, n]);
         for n in 1..=5 {
             assert_eq!(p.heard(id, ip(n)), None);
-            p.hear(id, ip(n), false, until);
+            p.hear(id, ip(n), Said::No, until);
+            assert_eq!(p.heard(id, ip(n)), Some(false), "told once");
         }
         assert_eq!(p.heard(id, ip(6)), Some(false));
         let id = Uuid::new_v4();
-        p.hear(id, ip(1), true, until);
-        assert_eq!((p.heard(id, ip(1)), p.heard(id, ip(2))), (Some(true), Some(false)));
+        p.hear(id, ip(1), Said::Unknown, until);
+        assert_eq!(p.heard(id, ip(1)), Some(false), "not asked again at once");
+        p.hear(id, ip(1), Said::Yes, until);
+        assert_eq!((p.heard(id, ip(1)), p.heard(id, ip(2))), (Some(true), None));
     }
 
     #[test]

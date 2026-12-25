@@ -1169,7 +1169,9 @@ async fn answer_of(waf: std::sync::Arc<Waf>, ip: IpAddr, ssl: bool, req: Request
             tracing::info!(%ray, client = %ip, code, "challenge answer: not the ticket's script");
             if !ticket.expired() {
                 spend(&ticket);
-                strike(&waf, ip, ua);
+                for at in [Some(ip), (ticket.ip != ip).then_some(ticket.ip)].into_iter().flatten() {
+                    strike(&waf, at, ua);
+                }
             }
             return refuse(StatusCode::FORBIDDEN, code);
         }
@@ -1220,7 +1222,10 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
     // a failed answer spends the ticket and counts against the address
     let failed = |code: &'static str| {
         spend(&ticket);
-        strike(waf, ip, ua);
+        // (also of the address it was begun from, in the other family)
+        for at in [Some(ip), (ticket.ip != ip).then_some(ticket.ip)].into_iter().flatten() {
+            strike(waf, at, ua);
+        }
         refuse(code)
     };
     let (outcome, score, why) = assess_at(report, headers, ssl, clicked, ticket.level, ja4);

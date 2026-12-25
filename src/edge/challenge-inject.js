@@ -14,6 +14,7 @@
   // the unused passes of rules that ask every time (cfg.o), and since when: no other check gives one
   // (good for a little less than the edge's two minutes, see waf.rs)
   var held = {}, HELD = 100 * 1000;
+  // (whatever the page asks this site for may use them up, from the moment it asks)
   function unused(rule) { return Date.now() - held[rule] < HELD; }
   // does passing the check `a` do for what `b` is asked for?
   function covers(a, b) { return !b || ((!b.o || a.o === b.o) && (a.c === true || b.c !== true)); }
@@ -120,6 +121,7 @@
       try { req = new Request(input, init); } catch (e) { return of.apply(this, arguments); }
       var again = null;
       try { again = req.clone(); } catch (e) {}
+      if (sameOrigin(req.url)) held = {};
       return of.call(window, req).then(function (r) {
         if (r.headers.get("fcf-mitigated") !== "challenge" || !sameOrigin(r.url) || !again) return r;
         var rule;
@@ -138,6 +140,7 @@
   var send = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.send = function () {
     var x = this;
+    held = {};
     x.addEventListener("load", function () {
       try {
         if (x.getResponseHeader("fcf-mitigated") === "challenge" && sameOrigin(x.responseURL || location.href)) {
@@ -160,10 +163,11 @@
   }
   var lastFailed = 0;
   // "ok": nothing in the way; "passed": the check was settled now; "blocked" or "failed"
-  function ready(url, ws) {
+  // (refused: a socket just was, which may have gone out from another address than this question)
+  function ready(url, ws, refused) {
     var path = pathOf(url);
     if (!path || !of) return Promise.resolve("ok");
-    return of.call(window, CHECK + "?u=" + encodeURIComponent(path) + (ws ? "" : "&ws=0"), { credentials: "same-origin", cache: "no-store" })
+    return of.call(window, CHECK + "?u=" + encodeURIComponent(path) + (ws ? "" : "&ws=0") + (refused ? "&r=1" : ""), { credentials: "same-origin", cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (j && j.ok) return "ok";
@@ -178,15 +182,13 @@
         });
       }, function () { return "ok"; });
   }
-  // the passes there were when a socket was asked for are used up with it, one earned since is not
-  function used(url, at) { if (pathOf(url)) for (var rule in held) if (held[rule] <= at) delete held[rule]; }
   var WS = window.WebSocket;
   if (WS && of) {
     var Wrapped = function (url, protocols) {
-      var sock = protocols === undefined ? new WS(url) : new WS(url, protocols), opened = false, at = Date.now();
-      // (either way it used up the pass there was)
-      sock.addEventListener("open", function () { opened = true; used(url, at); });
-      sock.addEventListener("close", function () { if (!opened) { used(url, at); ready(url, true); } });
+      var sock = protocols === undefined ? new WS(url) : new WS(url, protocols), opened = false;
+      if (pathOf(url)) held = {};
+      sock.addEventListener("open", function () { opened = true; });
+      sock.addEventListener("close", function () { if (!opened) ready(url, true, true); });
       return sock;
     };
     Wrapped.prototype = WS.prototype;

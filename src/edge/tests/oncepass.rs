@@ -57,7 +57,11 @@ async fn fleet(every: bool) -> (Env, Arc<Edge>, Arc<Edge>) {
 }
 
 async fn ask(edge: &Arc<Edge>, from: &str, method: &str, path: &str, headers: &[(&str, &str)], body: String) -> (StatusCode, hyper::HeaderMap, String) {
-    let mut req = Request::builder().method(method).uri(path).header("host", "example.com").header("accept-language", "zh-CN");
+    ask_host(edge, "example.com", from, method, path, headers, body).await
+}
+
+async fn ask_host(edge: &Arc<Edge>, host: &str, from: &str, method: &str, path: &str, headers: &[(&str, &str)], body: String) -> (StatusCode, hyper::HeaderMap, String) {
+    let mut req = Request::builder().method(method).uri(path).header("host", host).header("accept-language", "zh-CN");
     if !headers.iter().any(|(n, _)| *n == "user-agent") {
         req = req.header("user-agent", UA);
     }
@@ -72,7 +76,11 @@ async fn ask(edge: &Arc<Edge>, from: &str, method: &str, path: &str, headers: &[
 
 /// What the page's script asks ahead of a WebSocket: the check it gets, if any.
 async fn ahead(edge: &Arc<Edge>, from: &str, cookie: &str) -> Option<serde_json::Value> {
-    let (status, _, body) = ask(edge, from, "GET", "/cdn-cgi/challenge-platform/check?u=%2Fsocket", &[("sec-fetch-mode", "cors"), ("cookie", cookie)], String::new()).await;
+    asked_why(edge, from, cookie, "").await
+}
+
+async fn asked_why(edge: &Arc<Edge>, from: &str, cookie: &str, refused: &str) -> Option<serde_json::Value> {
+    let (status, _, body) = ask(edge, from, "GET", &format!("/cdn-cgi/challenge-platform/check?u=%2Fsocket{refused}"), &[("sec-fetch-mode", "cors"), ("cookie", cookie)], String::new()).await;
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(status == 200, v["ok"] == json!(true), "{body}");
     (status == 403).then(|| v["challenge"].clone())
@@ -111,9 +119,13 @@ async fn socket(edge: &Arc<Edge>, from: &str, cookie: &str) -> bool {
 }
 
 async fn socket_as(edge: &Arc<Edge>, from: &str, cookie: &str, ua: &str) -> bool {
+    socket_at(edge, "example.com", from, cookie, ua).await
+}
+
+async fn socket_at(edge: &Arc<Edge>, host: &str, from: &str, cookie: &str, ua: &str) -> bool {
     let headers =
         [("upgrade", "websocket"), ("connection", "Upgrade"), ("sec-websocket-version", "13"), ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="), ("cookie", cookie), ("user-agent", ua)];
-    let (status, headers, _) = ask(edge, from, "GET", "/socket", &headers, String::new()).await;
+    let (status, headers, _) = ask_host(edge, host, from, "GET", "/socket", &headers, String::new()).await;
     let stopped = headers.get("fcf-mitigated").is_some();
     assert_eq!(stopped, status == 403, "{status}");
     !stopped
@@ -304,4 +316,135 @@ async fn a_quiet_pass_takes_no_click_away_that_was_made_over_the_other_family() 
     let (_, quiet) = answer(&a, V6, &config, &clicked).await;
     assert!(quiet.split("; ").all(|c| c.starts_with("fucf_clearance_js")), "{quiet}");
     assert!(socket(&a, V6, &format!("{clicked}; {quiet}")).await);
+}
+
+/// (Found in review: such a name goes with a wildcard record, and no TLS
+/// handshake can carry it.)
+#[tokio::test]
+async fn an_odd_host_name_does_not_make_a_node_pass_for_silent() {
+    let (env, a, b) = fleet(true).await;
+    let mut r = rec("*", "A", "127.0.0.1");
+    r.proxied = true;
+    env.store.create_record(&env.zone, r).unwrap();
+    let cookie = pass(&a, V4).await;
+    assert!(socket_at(&b, "a-.example.com", V6, &cookie, UA).await, "the ask goes under the zone's name");
+    let cookie = pass(&a, V4).await;
+    assert!(socket(&b, V6, &cookie).await);
+}
+
+#[tokio::test]
+async fn a_page_whose_socket_was_turned_away_on_the_other_address_gets_a_new_check() {
+    let (env, a, b) = fleet(false).await;
+    // the other place was taken by somebody (or the visitor's address there changed)
+    let cookie = pass(&a, V4).await;
+    assert!(asked_why(&b, V4, &cookie, "&r=1").await.is_none(), "a clearance nothing is wrong with: the socket failed for another reason");
+    assert!(socket(&b, OTHER_V6, &cookie).await && !socket(&b, V6, &cookie).await);
+    assert!(ahead(&b, V4, &cookie).await.is_none(), "from here nothing is in the way");
+    for edge in [&a, &b] {
+        let config = asked_why(edge, V4, &cookie, "&r=1").await.expect("a new check");
+        assert_eq!(config["c"], json!(true));
+    }
+    let config = asked_why(&b, V4, &cookie, "&r=1").await.unwrap();
+    let (_, anew) = answer(&b, V4, &config, &cookie).await;
+    assert!(socket(&a, V6, &anew).await && asked_why(&a, V4, &anew, "&r=1").await.is_none());
+    // the node that made it was started again since
+    let cookie = pass(&a, V4).await;
+    let restarted = node(&env, "a").await;
+    knows(&b, "a", address(&restarted, "a"));
+    assert!(!socket(&b, V6, &cookie).await);
+    assert!(asked_why(&b, V4, &cookie, "&r=1").await.is_some() && asked_why(&restarted, V4, &cookie, "&r=1").await.is_some());
+}
+
+#[tokio::test]
+async fn a_node_is_not_asked_about_the_same_pass_over_and_over() {
+    let asked = |edge: &Edge| edge.waf.passes.asked.swap(0, Ordering::SeqCst);
+    let (_env, a, b) = fleet(true).await;
+    let cookie = pass(&a, V4).await;
+    // the same cookie four times, used up already: its browser sends it for two minutes more
+    let once = cookie.split("; ").find(|c| c.starts_with("fucf_once_")).unwrap();
+    let four = [once; 4].join("; ");
+    assert!(socket(&a, V4, once).await);
+    for _ in 0..5 {
+        assert!(!socket(&b, V4, &four).await);
+    }
+    assert_eq!(asked(&b), 1);
+    // a lasting one of a node that knows it no more, brought by many requests at once
+    let (env, a, b) = fleet(false).await;
+    let cookie = pass(&a, V4).await;
+    let restarted = node(&env, "a").await;
+    knows(&b, "a", address(&restarted, "a"));
+    let all: Vec<_> = (0..20).map(|_| { let (b, cookie) = (b.clone(), cookie.clone()); tokio::spawn(async move { socket(&b, V6, &cookie).await }) }).collect();
+    for one in all {
+        assert!(!one.await.unwrap());
+    }
+    assert_eq!(asked(&b), 1);
+    // a good one, by a page's requests together: asked once, all let in
+    knows(&b, "a", address(&a, "a"));
+    let cookie = pass(&a, V4).await;
+    let all: Vec<_> = (0..20).map(|_| { let (b, cookie) = (b.clone(), cookie.clone()); tokio::spawn(async move { socket(&b, V6, &cookie).await }) }).collect();
+    for one in all {
+        assert!(one.await.unwrap());
+    }
+    assert_eq!(asked(&b), 1);
+}
+
+#[tokio::test]
+async fn many_rules_that_ask_every_time_can_all_be_met() {
+    let (env, a, _) = fleet(true).await;
+    let mut cookies = Vec::new();
+    let mut rules: Vec<String> = vec![env.store.snapshot().edge_zone("example.com").unwrap().firewall[0].0.meta.id.clone()];
+    for _ in 0..6 {
+        let rule = json!({ "expression": "http.request.uri.path eq \"/socket\"", "action": "js_challenge", "challenge_every_time": true });
+        rules.push(env.store.save_item::<FirewallRule>(&env.zone, None, rule, true).unwrap().meta.id);
+    }
+    for rule in &rules {
+        let (name, value) = a.waf.once_cookie(&env.zone, rule, V4.parse().unwrap(), None, UA, "a");
+        cookies.push(format!("{name}={value}"));
+    }
+    assert!(socket(&a, V6, &cookies.join("; ")).await);
+}
+
+#[tokio::test]
+async fn a_failed_answer_counts_against_the_address_the_check_was_begun_from_too() {
+    let (_env, a, _) = fleet(true).await;
+    let config = ahead(&a, V4, "").await.unwrap();
+    let sealed = config["t"].as_str().unwrap();
+    let ticket = Ticket::open(&a.waf, sealed).unwrap();
+    let plan = crate::edge::poly::Plan::of(&a.waf, &ticket.nonce, ticket.level, ticket.stage().unwrap()).remove(0);
+    let wrong = plan.seal_report(&json!({ "n": 1 }), Some(&vec![7; plan.puzzles.len()])).to_string();
+    let (status, _, _) = ask(&a, V6, "POST", &plan.path(ANSWER_BASE, sealed), &[("content-type", "application/json")], wrong).await;
+    assert_eq!(status, 403);
+    for ip in [V4, V6] {
+        assert_eq!(crate::edge::challenge::strikes(&a.waf, ip.parse().unwrap()), 1, "{ip}");
+    }
+}
+
+/// An accelerate node ran the rules, and used the pass up, before it found
+/// that the full node has to serve the request whole.
+#[tokio::test]
+async fn a_pass_used_up_before_a_hand_over_is_good_at_the_full_node() {
+    let (env, a, _) = fleet(true).await;
+    env.store.save_item::<TransformRule>(&env.zone, None, json!({ "expression": "", "set_request_headers": { "x-origin-auth": "test-only-secret-header" } }), true).unwrap();
+    let rule = json!({ "expression": "http.request.uri.path eq \"/echo-headers\"", "action": "js_challenge", "challenge_every_time": true });
+    let rule = env.store.save_item::<FirewallRule>(&env.zone, None, rule, true).unwrap().meta.id;
+    env.store.save_node(None, json!({ "name": "c", "ipv4": "127.0.0.9", "role": "accelerate" })).unwrap();
+    let store = Arc::new(Store::open_ephemeral(vec![]));
+    store.set_read_only(true);
+    store.merge_delta_async(&env.store.export_withheld_since_async(0, None).await.unwrap()).await.unwrap();
+    let c = Arc::new(Edge::new(store.clone(), Arc::new(Cache::new(16 << 20)), Arc::new(Waf::with_secret(b"test-only-edge-secret")), vec![]).unwrap());
+    let _ = c.node_name.set("c".into());
+    c.use_edge_secret(&crate::fleetkey::Secrets::new(&crate::fleetkey::issue(FLEET_TOKEN, "c").unwrap()).edge);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    knows(&a, "c", listener.local_addr().unwrap());
+    knows(&c, "a", address(&a, "a"));
+    tokio::spawn(serve(listener, c.clone(), Some(tls::server_config(store).unwrap()), false));
+    let get = async |from: &str| {
+        let (name, value) = a.waf.once_cookie(&env.zone, &rule, V4.parse().unwrap(), None, UA, "a");
+        let r = ask(&c, from, "GET", "/echo-headers", &[("cookie", &format!("x=y; {name}={value}"))], String::new()).await;
+        assert!(r.0 == 200 && r.2.contains("x-origin-auth: test-only-secret-header"), "{from}: {} {}", r.0, r.2);
+    };
+    // the full node takes the tier fetch; then it does not (an older build), and gets the request whole
+    get(V4).await;
+    a.tunnels.tier_unknown.store(true, Ordering::Relaxed);
+    get(V6).await;
 }

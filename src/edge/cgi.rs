@@ -97,7 +97,8 @@ impl Edge {
         if endpoint == "challenge-platform/check" {
             // would a request (a WebSocket, by default) meet the check? asked by the fcf script
             let asked = self.asked_ahead(ip, ssl, &req, host);
-            return Ok(self.would_challenge(asked, host, ray).await);
+            let refused = super::challenge::query_value(req.uri().query(), "r").as_deref() == Some("1");
+            return Ok(self.would_challenge(asked, refused, host, ray).await);
         }
         if endpoint == "challenge-platform/page" {
             // the check on a page of its own, going back to ?to= once passed
@@ -135,7 +136,7 @@ impl Edge {
         Ok(resp)
     }
 
-    /// `GET /cdn-cgi/challenge-platform/check?u=<path>[&ws=0]`: would the
+    /// `GET /cdn-cgi/challenge-platform/check?u=<path>[&ws=0][&r=1]`: would the
     /// request to `u` on this host stop at the check (or be refused) for
     /// this visitor? Asked by a page's fcf script before it opens a WebSocket,
     /// and after one was refused, since a refused handshake tells a page
@@ -143,9 +144,12 @@ impl Edge {
     /// with this page's cookies, TLS and address; nothing is logged or spent
     /// (a clearance earned over the other address family is brought before
     /// the node that made it, as the request would: crate::edge::passes).
+    /// `r=1`: such a request was refused, which may have come over the other
+    /// family than this question: a clearance that failed there calls for a
+    /// new check, however good it is from here.
     /// `200 {"ok":true}`; `403` with the JSON of a challenge (as fetch gets
     /// it, see `super::challenge::for_script`); `403 {"ok":false,"blocked":true}`.
-    async fn would_challenge(&self, asked: Result<(ReqInfo, String), (u16, &'static str)>, host: &str, ray: &str) -> Response<Body> {
+    async fn would_challenge(&self, asked: Result<(ReqInfo, String), (u16, &'static str)>, refused: bool, host: &str, ray: &str) -> Response<Body> {
         use super::waf::Verdict;
         let json = |status: u16, body: serde_json::Value| {
             let mut resp = plain(status, &body.to_string());
@@ -164,10 +168,21 @@ impl Edge {
         };
         let mut verdict = self.waf.would_stop(zone, &info);
         for _ in 0..super::MOST_PASSES {
-            if !matches!(verdict, Verdict::Challenge { once: None, .. }) || !self.has_pass(&zone.zone.id, &mut info, &verdict).await {
+            if !matches!(verdict, Verdict::Challenge { once: None, .. }) || !self.has_pass(zone, &mut info, &verdict).await {
                 break;
             }
             verdict = self.waf.would_stop(zone, &info);
+        }
+        if refused && matches!(verdict, Verdict::Pass) {
+            // what a clearance is needed for here, if anything
+            let mut bare = info.clone();
+            bare.headers.retain(|(name, _)| name != "cookie");
+            let without = self.waf.would_stop(zone, &bare);
+            if let Verdict::Challenge { click, once: None } = without {
+                if self.pair_failed(zone, &info, click).await {
+                    verdict = without;
+                }
+            }
         }
         match verdict {
             Verdict::Challenge { click, once } => {
