@@ -246,7 +246,7 @@ impl Edge {
         let agent = req.headers().get(header::USER_AGENT).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default();
         let warp = warp_status(ip, &snap.nodes, location.asn);
         let Here { colo, dc, fl } = self.here();
-        let user_agent = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let user_agent = &*super::header_text(req.headers(), &header::USER_AGENT);
         let assessment = self.reputation.get().map(|r| r.assess(ip, location.asn.unwrap_or(0) as i64, location.as_org.as_deref().unwrap_or(""), user_agent)).unwrap_or_default();
         // scored as the rules would score it
         let scored = crate::expr::ReqInfo {

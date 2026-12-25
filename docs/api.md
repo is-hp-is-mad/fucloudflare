@@ -2890,7 +2890,7 @@ export default {
   visible ASCII or more than 8 KiB fails the snippet. Sending a request somewhere else is what origin rules
   and Workers are for.
 - `host`, `content-length`, `transfer-encoding`, `connection` and `upgrade` cannot be set or removed (as for
-  transform rules); header names must be tokens and values visible ASCII. A snippet may leave at most 200
+  transform rules); header names must be tokens and values free of control characters (other text, Chinese say, is UTF-8). A snippet may leave at most 200
   headers and 64 KiB of them (unless the request or response already had more). The edge checks everything
   a snippet leaves again, whatever the script did inside its own context.
 - Handlers may be `async`, but there is nothing to wait for: a handler whose promise has not settled when it

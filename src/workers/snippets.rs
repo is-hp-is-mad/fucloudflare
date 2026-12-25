@@ -64,7 +64,7 @@
 //! limits above and the per-owner slots keep to that owner's share.
 
 use super::{cpu, describe, transform};
-use crate::edge::{Body, EdgeError};
+use crate::edge::{header_pairs, worker_header, worker_pairs as pairs, Body, EdgeError};
 use crate::expr::{Expr, ReqInfo};
 use crate::items::{Item, Meta, PROTECTED_HEADERS};
 use crate::store::{Data, StoreError, Zone, ZoneSnap};
@@ -73,7 +73,7 @@ use boa_engine::builtins::promise::PromiseState;
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::property::Attribute;
 use boa_engine::{js_string, Context, JsError, JsString};
-use hyper::header::{HeaderMap, HeaderName, HeaderValue};
+use hyper::header::{HeaderMap, HeaderName};
 use hyper::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -268,10 +268,6 @@ pub struct ResponseView {
     pub headers: Vec<(String, String)>,
 }
 
-fn pairs(headers: &HeaderMap) -> Vec<(String, String)> {
-    headers.iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect()
-}
-
 /// The values of each header name, in order.
 fn by_name(list: &[(String, String)]) -> BTreeMap<&str, Vec<&str>> {
     let mut out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -295,7 +291,7 @@ fn checked_headers(before: &[(String, String)], out: &Value) -> Result<Vec<(Stri
         if HeaderName::from_bytes(n.as_bytes()).is_err() {
             return Err(format!("invalid header name '{}'", n.chars().take(64).collect::<String>()));
         }
-        if HeaderValue::from_str(v).is_err() {
+        if worker_header(&n, v).is_none() {
             return Err(format!("invalid value for header '{n}'"));
         }
         after.push((n, v.to_string()));
@@ -347,20 +343,17 @@ fn checked_url(req: &RequestView, url: &str) -> Result<(String, String), String>
 }
 
 /// Change `map` so its headers are `after` where they differ from `before`;
-/// a name whose values are the same keeps its original bytes (values that
-/// are not UTF-8 included).
+/// what the snippet did not change keeps its original bytes, values that
+/// are not UTF-8 included (see `crate::edge::worker_pairs`).
 fn apply_headers(map: &mut HeaderMap, before: &[(String, String)], after: &[(String, String)]) {
     let (old, new) = (by_name(before), by_name(after));
     for name in old.keys().chain(new.keys()) {
         if old.get(name) == new.get(name) {
             continue;
         }
-        let Ok(header) = HeaderName::from_bytes(name.as_bytes()) else { continue };
-        map.remove(&header);
-        for v in new.get(name).into_iter().flatten() {
-            if let Ok(v) = HeaderValue::from_str(v) {
-                map.append(header.clone(), v);
-            }
+        map.remove(*name);
+        for (n, v) in new.get(name).into_iter().flatten().filter_map(|v| worker_header(name, v)) {
+            map.append(n, v);
         }
     }
 }
@@ -600,7 +593,7 @@ pub async fn on_request(zone: &ZoneSnap, cpu_ms: u64, info: &mut ReqInfo, header
             apply_headers(headers, &before.headers, &after.headers);
             info.path = after.path.clone();
             info.query = after.query.clone();
-            info.headers = pairs(headers);
+            info.headers = header_pairs(headers);
             after
         }
         None => before,
@@ -622,6 +615,7 @@ pub async fn on_response(m: &Matched, resp: &mut Response<Body>) -> Result<(), E
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper::header::HeaderValue;
 
     fn snippet(name: &str, script: &str) -> Arc<Snippet> {
         Arc::new(Snippet {
@@ -782,7 +776,7 @@ mod tests {
             (r#"r.headers.set("upgrade", "websocket")"#, "upgrade"),
             (r#"r.headers.set("bad name", "x")"#, "invalid header name"),
             (r#"r.headers.set("x-a", "line\r\nbreak")"#, "invalid header value"),
-            (r#"r.headers.set("x-a", "café")"#, "invalid header value"),
+            (r#"r.headers.set("x-a", "caf\x7f")"#, "invalid header value"),
         ] {
             let why = failure(on_request_now(vec![snippet("p", &format!("export default {{ request(r) {{ {code}; }} }};"))]));
             assert!(why.contains(needle), "{code}: {why}");

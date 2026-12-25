@@ -147,7 +147,7 @@ pub const TARGETED: [&str; 2] = ["cloudflare-cdn-cache-control", "cdn-cache-cont
 
 /// The header of [`TARGETED`] the cache goes by, if the answer has one that says something.
 fn targeted_by(headers: &HeaderMap) -> Option<&'static str> {
-    TARGETED.into_iter().find(|name| headers.get_all(*name).iter().any(|v| v.to_str().is_ok_and(|v| !v.trim().is_empty())))
+    TARGETED.into_iter().find(|name| headers.get_all(*name).iter().any(|v| !v.as_bytes().trim_ascii().is_empty()))
 }
 
 /// Does the answer tell caches something of their own (see [`TARGETED`])?
@@ -203,8 +203,8 @@ fn directives_of(headers: &HeaderMap, name: &str) -> Vec<(String, Option<String>
     headers
         .get_all(name)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
+        // (a value that is not ASCII must not hide the `private` beside it)
+        .flat_map(|v| String::from_utf8_lossy(v.as_bytes()).split(',').map(str::to_string).collect::<Vec<_>>())
         .map(|d| match d.trim().split_once('=') {
             Some((k, v)) => (k.trim().to_ascii_lowercase(), Some(v.trim().trim_matches('"').to_string())),
             None => (d.trim().to_ascii_lowercase(), None),

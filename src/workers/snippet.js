@@ -8,8 +8,9 @@
   "use strict";
 
   const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-  // what the host accepts as a header value: tab and visible ASCII
-  const VALUE = /^[\t\x20-\x7e]*$/;
+  // what the host accepts as a header value: anything but control characters
+  // (a site's cookies may hold Chinese text)
+  const VALUE = /^[\t\x20-\x7e\x80-\uffff]*$/;
   const BODY = "snippets cannot read or change bodies";
   const refuse = (why) => function () { throw new TypeError(why); };
 
@@ -97,7 +98,7 @@
     };
     const value = (v) => {
       v = String(v).replace(/^[\t ]+|[\t ]+$/g, "");
-      if (!VALUE.test(v)) throw new TypeError("invalid header value (visible ASCII only)");
+      if (!VALUE.test(v)) throw new TypeError("invalid header value (no line breaks or other control characters)");
       return v;
     };
     const remove = (n) => {

@@ -92,9 +92,7 @@ pub fn names_of(headers: &HeaderMap, keyed: &[String]) -> Vec<String> {
     let mut names: Vec<String> = headers
         .get_all(header::VARY)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(|v| v.trim().to_ascii_lowercase())
+        .flat_map(|v| String::from_utf8_lossy(v.as_bytes()).split(',').map(|v| v.trim().to_ascii_lowercase()).collect::<Vec<_>>())
         .filter(|v| !v.is_empty() && v != "accept-encoding" && !keyed.iter().any(|k| k.eq_ignore_ascii_case(v)))
         .collect();
     names.sort_unstable();
@@ -290,6 +288,8 @@ mod tests {
     fn what_an_answer_varies_on() {
         assert_eq!(names_of(&h(&[("vary", "Origin, Accept-Encoding"), ("vary", "origin,Accept")]), &[]), ["accept", "origin"]);
         assert_eq!(names_of(&h(&[("vary", "Accept-Encoding")]), &[]), [""; 0]);
+        let odd = HeaderMap::from_iter([(header::VARY, HeaderValue::from_str("Cookie, é").unwrap())]);
+        assert_eq!(names_of(&odd, &[]), ["cookie", "é"], "what is not ASCII hides nothing");
         assert_eq!(names_of(&h(&[("vary", "Origin, X-Lang")]), &names(&["x-lang"])), ["origin"], "one a rule put in the key");
         let origin = names(&["Origin"]);
         assert!(allows(&origin, "origin") && allows(&origin, "access-control-request-headers") && allows(&origin, "Access-Control-Request-Method"));

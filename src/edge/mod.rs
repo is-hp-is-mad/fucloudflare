@@ -1735,7 +1735,7 @@ where
     tokio::io::copy_bidirectional(&mut a_idle, &mut b_idle).await
 }
 
-fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+pub(crate) fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
     headers.iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect()
 }
 
@@ -1769,7 +1769,7 @@ pub(crate) fn cookie_values<'a>(headers: &'a HeaderMap, name: &'a str) -> impl I
 const BYTE_CHARS: std::ops::RangeInclusive<char> = '\u{ef80}'..='\u{efff}';
 
 /// Headers as a Worker gets them; [`header_map`] turns them back.
-fn worker_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+pub(crate) fn worker_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
     let text = |v: &HeaderValue| {
         let mut out = String::with_capacity(v.len());
         let byte = |out: &mut String, b: u8| out.extend(char::from_u32(0xef00 + u32::from(b)));

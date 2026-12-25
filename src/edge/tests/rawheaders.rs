@@ -85,6 +85,17 @@ fn every_value_comes_back_from_a_worker_as_it_was() {
     assert!(worker_header("x-a", "a\r\nx-b: 1").is_none() && worker_header("x-a", "\u{ef80}\n").is_none());
 }
 
+#[test]
+fn a_private_answer_stays_private_whatever_stands_beside_it() {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_bytes("private, note=\"张三\"".as_bytes()).unwrap());
+    let judged = |h: &HeaderMap| cache::judge("/me.css", StatusCode::OK, h, &Default::default()).1;
+    let mut plain = HeaderMap::new();
+    plain.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+    assert_eq!(judged(&headers), judged(&plain));
+    assert_ne!(judged(&headers), judged(&HeaderMap::new()));
+}
+
 #[tokio::test]
 async fn cookies_reach_the_origin_byte_for_byte_and_so_does_its_answer_the_visitor() {
     let env = setup().await;
@@ -156,4 +167,13 @@ async fn a_worker_reads_the_text_and_hands_the_bytes_on() {
         .unwrap();
     came_back(&asked(&env, "/private/s", &sent).await);
     assert_eq!(cookies_seen(&heads), [SITE]);
+
+    // and one that adds a cookie on either side keeps those beside it
+    env.store
+        .save_item::<Snippet>(&env.zone, None, json!({ "name": "cookies", "expression": "http.request.uri.path eq \"/private/t\"", "script": "export default { request(r) { r.headers.set('cookie', r.headers.get('cookie') + '; city=北京'); }, response(r) { r.headers.append('set-cookie', 'b=2'); } };" }), true)
+        .unwrap();
+    let answer = asked(&env, "/private/t", &sent).await;
+    came_back(&answer);
+    assert!(find(&answer, b"b=2\r\n"));
+    assert_eq!(cookies_seen(&heads), [[SITE, "; city=北京".as_bytes()].concat()]);
 }
