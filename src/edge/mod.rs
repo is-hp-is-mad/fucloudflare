@@ -35,6 +35,7 @@ pub mod ja4;
 pub mod managedheaders;
 pub mod mtls;
 pub mod openapi;
+pub mod passes;
 pub mod pageshield;
 pub mod passthrough;
 pub mod prefetch;
@@ -3555,11 +3556,24 @@ impl Edge {
                 info.api_gateway = apishield::assess(zone, &info, &headers, seen);
             }
             let inspect = match (&body, &inspect_prefix) {
-                (ReqBody::Buffered(b), _) if !b.is_empty() => Some(&b[..]),
-                (_, Some(p)) if !p.is_empty() => Some(&p[..]),
+                (ReqBody::Buffered(b), _) if !b.is_empty() => Some(b.clone()),
+                (_, Some(p)) if !p.is_empty() => Some(p.clone()),
                 _ => None,
             };
-            let verdict = if prefetching { Verdict::Skipped } else { self.waf.check_patched(zone, &info, inspect, ray, snap.vuln_patches.as_deref()) };
+            let verdict = if prefetching {
+                Verdict::Skipped
+            } else {
+                // stopped for want of a pass that it does carry, one that another node has to be
+                // asked about (crate::edge::passes): the rules once more, for each such rule
+                let mut looks = 0;
+                loop {
+                    let checked = self.waf.look(zone, &info, inspect.as_deref(), ray, snap.vuln_patches.as_deref());
+                    looks += 1;
+                    if looks > MOST_PASSES || !self.has_pass(&zone.zone.id, &mut info, &checked.verdict).await {
+                        break self.waf.settle(checked);
+                    }
+                }
+            };
             let skipped = verdict == Verdict::Skipped;
             // what a request stopped by the rules gets
             let refusal = |verdict: Verdict| match verdict {
@@ -3597,7 +3611,17 @@ impl Edge {
                 watched = self.waf.watch(zone, &info).map(|w| (w, None));
             }
             if let Some((watch, kept)) = &mut watched {
-                if let Some(held) = self.waf.scraper(zone, watch) {
+                let mut held = self.waf.scraper(zone, watch);
+                // (held back, but passed the check over the other address family: see crate::edge::passes)
+                if let Some(click) = held.as_ref().filter(|_| watch.can_show_check()).map(|h| h.click) {
+                    if self.other_address(&zone.zone.id, &info, click).await {
+                        if let Some(again) = self.waf.watch(zone, &info) {
+                            *watch = again;
+                        }
+                        held = self.waf.scraper(zone, watch);
+                    }
+                }
+                if let Some(held) = held {
                     let instead = refusal(held.verdict.clone());
                     if held.certain {
                         self.waf.scraper_stopped(zone, watch, &held, ray);
@@ -3865,7 +3889,9 @@ impl Edge {
 }
 
 /// The tag that brings the fcf script into a page.
-pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js?v=4\" async></script>";
+pub const SCRIPT_TAG: &str = "<script src=\"/cdn-cgi/challenge-platform/fcf.js?v=5\" async></script>";
+/// How many passes of the human check are looked up for one request (see [`passes`]).
+const MOST_PASSES: usize = 4;
 /// Pages larger than this are passed on as they are.
 const INJECT_LIMIT: usize = 4 << 20;
 
@@ -4169,6 +4195,12 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Requ
     if req.headers().contains_key(tierfetch::EDGE_TIER2_HEADER) {
         let _busy = Busy::new(edge.clone());
         if let Some(resp) = edge.clone().tier_fetched(peer.ip(), &mut req).await {
+            return resp;
+        }
+    }
+    // another node asks about a human check's pass that this one made (crate::edge::passes)
+    if req.headers().contains_key(passes::ASK_HEADER) {
+        if let Some(resp) = edge.pass_asked(peer.ip(), &mut req) {
             return resp;
         }
     }

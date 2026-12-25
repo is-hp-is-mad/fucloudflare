@@ -1,0 +1,207 @@
+// The script the edge puts into a site's pages (src/edge/challenge-host.js and
+// challenge-inject.js), run in a page made up here against a made-up edge:
+// which checks a visitor is shown, and whether the pass is there when the
+// socket needs it. The tickets' own scripts are stood in for (poly-harness.mjs
+// and challenge-check.mjs run the real ones).
+// usage: node --test scripts/ui/challenge-inject.test.mjs
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const dir = new URL("../../src/edge/", import.meta.url);
+const SCRIPT = (fs.readFileSync(new URL("challenge-host.js", dir), "utf8") + fs.readFileSync(new URL("challenge-inject.js", dir), "utf8")).replace("__FCF_MARK_CSS__", '""');
+const RULE = "r1";
+const P = "/cdn-cgi/challenge-platform";
+const later = ms => new Promise(r => setTimeout(r, ms));
+async function until(what, says) {
+  for (let i = 0; i < 400; i++) { if (what()) return; await later(5); }
+  assert.fail("never came: " + says);
+}
+
+// quiet: how the background check goes ("off": the page passed one lately; "pass"; "held": until
+// edge.release(); "click": the browser looks doubtful, it would need a click).
+// The rule: a WebSocket to /m2/websockify needs a pass of its own every time.
+function open({ quiet = "off", every = true } = {}) {
+  const edge = { boxes: 0, pass: 0, clearance: 0, refuse: 0, checks: 0, sockets: [], events: 0, release: () => {}, n: 0, tickets: {} };
+  const el = tag => {
+    const on = {};
+    return {
+      tag, className: "", disabled: false, children: [], parentNode: null, textContent: "",
+      setAttribute() {}, getAttribute() { return null; }, focus() {}, remove() {},
+      addEventListener(t, f) { (on[t] = on[t] || []).push(f); },
+      fire(t) { (on[t] || []).forEach(f => f({ preventDefault() {}, isTrusted: true })); },
+      querySelector(sel) { return (this.q = this.q || {})[sel] = this.q[sel] || el(sel); },
+      appendChild(c) {
+        if (c.tag === "script") { setTimeout(() => serve(c.src), 1); return c; }
+        if (c.tag === "div") {
+          // the visitor clicks the box as soon as it asks
+          edge.boxes++;
+          const cb = c.querySelector("#x");
+          const t = setInterval(() => { if (cb.disabled === false && edge.clicks !== false && c.ready) { clearInterval(t); cb.fire("click"); } }, 2);
+        }
+        return c;
+      },
+      removeChild() {},
+    };
+  };
+  const body = el("body");
+  const ticket = (c, once) => {
+    const key = "k" + ++edge.n;
+    edge.tickets[key] = { c, once };
+    return { t: key, s: `${P}/s/${key}`, k: key, c, w: 4000, ...(once ? { o: RULE } : {}) };
+  };
+  // a ticket's own script: works, asks for the click where it must, answers
+  const serve = src => {
+    const key = src.split("/").pop(), t = edge.tickets[key];
+    win.__fcfh(key, ui => {
+      const passed = clicked => {
+        edge.clearance = Math.max(edge.clearance, clicked ? 2 : 1);
+        if (t.once) edge.pass++;
+        ui.done({ ok: true });
+      };
+      const ask = () => {
+        if (!ui.mayAsk) { ui.done({ ok: false, code: "click" }); return; }
+        ui.ask(() => setTimeout(() => passed(true), 2));
+        body.lastBox && (body.lastBox.ready = true);
+      };
+      if (t.c) return ask();
+      const go = () => (quiet === "click" && t.quiet ? ask() : passed(false));
+      if (quiet === "held" && t.quiet) edge.release = go; else setTimeout(go, 2);
+    });
+  };
+  const append = body.appendChild.bind(body);
+  body.appendChild = c => { if (c.tag === "div") body.lastBox = c; return append(c); };
+  const json = (status, o, h = {}) => ({
+    ok: status < 400, status, url: "https://a.test/x", headers: { get: n => h[n] || null }, json: async () => o, clone() { return this; },
+  });
+  const challenged = () => json(403, { challenge: ticket(true, every) }, { "fcf-mitigated": "challenge" });
+  const guarded = () => (every ? edge.pass > 0 : edge.clearance === 2);
+  class Sock extends EventTarget {
+    constructor(url) {
+      super();
+      edge.sockets.push(this);
+      // (the cookies go with it as they are now)
+      const good = guarded() && !(edge.refuse-- > 0);
+      if (every && edge.pass) edge.pass--;
+      setTimeout(() => {
+        this.state = good ? "open" : "refused";
+        this.dispatchEvent(new Event(this.state === "open" ? "open" : "close"));
+      }, 2 + (edge.slow || 0));
+    }
+  }
+  const win = new EventTarget();
+  const store = { "fcf-pass": quiet === "off" ? String(Date.now()) : "0" };
+  Object.assign(win, {
+    WebSocket: Sock,
+    XMLHttpRequest: class { send() {} },
+    Request: class { constructor(u) { this.url = String(u); } clone() { return this; } },
+    fetch: async input => {
+      const u = String(input.url || input);
+      await later(1);
+      if (u.startsWith(P + "/ticket")) { const t = ticket(false, false); edge.tickets[t.k].quiet = true; return json(200, t); }
+      if (u.startsWith(P + "/check")) {
+        edge.checks++;
+        if (!every && guarded()) return json(200, { ok: true });
+        return challenged();
+      }
+      if (u === "/api/login") { if (!guarded()) return challenged(); if (every) edge.pass--; return json(200, { in: true }); }
+      return json(200, {});
+    },
+  });
+  win.window = win;
+  win.requestIdleCallback = f => setTimeout(f, 1);
+  const ctx = Object.assign(win, {
+    document: { readyState: "complete", body, documentElement: body, head: body, createElement: el, getElementById: () => null },
+    navigator: { language: "zh-CN" }, location: { href: "https://a.test/m2/vnc.html", host: "a.test", origin: "https://a.test" },
+    sessionStorage: { getItem: k => store[k], setItem: (k, v) => { store[k] = v; } },
+    requestAnimationFrame: f => setTimeout(f, 0), setTimeout: (f, ms) => setTimeout(f, ms > 100 && ms < 3000 ? 5 : ms), clearTimeout,
+    URL, CustomEvent, Event, Promise, JSON, Date, Number, String, Math, Object, encodeURIComponent,
+  });
+  win.addEventListener("fcf:passed", () => edge.events++);
+  vm.runInContext(SCRIPT, vm.createContext(ctx));
+  return { win, edge };
+}
+const URL_ = "wss://a.test/m2/websockify";
+// what a page does on a click: ask, then connect; and what became of the socket
+async function connect({ win, edge }) {
+  if (!(await win.fcf.ready(URL_))) return "not ready";
+  const s = new win.WebSocket(URL_);
+  await until(() => s.state, "the socket's fate");
+  return s.state;
+}
+
+test("one check, one connection", async () => {
+  const p = open();
+  assert.equal(await connect(p), "open");
+  assert.equal(p.edge.boxes, 1);
+  // the next connection is asked for again: that is what the rule says
+  assert.equal(await connect(p), "open");
+  assert.equal(p.edge.boxes, 2);
+});
+
+test("a check in the background is no pass for a rule that asks every time", async () => {
+  const p = open({ quiet: "held" });
+  await until(() => p.edge.n === 1 && p.edge.release.toString().includes("passed"), "the background check");
+  const done = connect(p);
+  await until(() => p.edge.checks === 1, "the page's question");
+  await later(20);
+  p.edge.release();
+  assert.equal(await done, "open");
+  assert.equal(p.edge.boxes, 1);
+});
+
+test("nor is one that had to be clicked after all: the visitor clicks once", async () => {
+  const p = open({ quiet: "click" });
+  await later(3);
+  assert.equal(await connect(p), "open");
+  assert.equal(p.edge.boxes, 1);
+});
+
+test("nor for a rule that asks for a click", async () => {
+  const p = open({ quiet: "held", every: false });
+  await until(() => p.edge.n === 1 && p.edge.release.toString().includes("passed"), "the background check");
+  const done = connect(p);
+  await until(() => p.edge.checks === 1, "the page's question");
+  await later(20);
+  p.edge.release();
+  assert.equal(await done, "open");
+  assert.equal(p.edge.boxes, 1);
+});
+
+test("a pass earned after a refused socket is used by the next click, not asked for again", async () => {
+  const p = open();
+  p.edge.refuse = 1;
+  assert.equal(await connect(p), "refused");
+  // the script puts the check in front of the visitor again and says when it is passed
+  await until(() => p.edge.events === 2, "fcf:passed");
+  assert.equal(p.edge.boxes, 2);
+  assert.equal(await connect(p), "open");
+  assert.equal(p.edge.boxes, 2);
+  // used: the one after that needs its own
+  assert.equal(await connect(p), "open");
+  assert.equal(p.edge.boxes, 3);
+});
+
+test("a challenged fetch is settled and sent again, and its pass is spent by it", async () => {
+  const p = open();
+  const r = await p.win.fetch("/api/login");
+  assert.equal(r.status, 200);
+  assert.equal(p.edge.boxes, 1);
+  assert.equal(await connect(p), "open");
+  assert.equal(p.edge.boxes, 2);
+});
+
+test("a pass earned while a socket was being refused is still there for the next one", async () => {
+  const p = open();
+  // a page that connects again by itself: refused, the check comes up, and another try is under way when it is passed
+  p.edge.slow = 60;
+  const first = new p.win.WebSocket(URL_);
+  assert.equal(await p.win.fcf.ready(URL_), true);
+  await until(() => first.state, "the socket's fate");
+  assert.equal(first.state, "refused");
+  await later(30);
+  p.edge.slow = 0;
+  assert.equal(await connect(p), "open");
+  assert.equal(p.edge.boxes, 1);
+});

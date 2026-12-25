@@ -30,10 +30,32 @@ pub fn once_cookie_name(rule_id: &str) -> String {
     format!("fucf_once_{id}")
 }
 
-/// Passes of rules that challenge every time already used (on this node).
-fn once_spent() -> &'static super::widget::Replay {
-    static SPENT: std::sync::OnceLock<super::widget::Replay> = std::sync::OnceLock::new();
-    SPENT.get_or_init(|| super::widget::Replay::new(200_000))
+/// The most cookies of one kind that are read in a request.
+const MOST_TOKENS: usize = 4;
+/// How far ahead the clock of the node that made such a pass may be.
+const ONCE_SKEW: u64 = 5;
+
+/// The cookie beside a clearance's own (`beside`) that lets the visitor's
+/// address of the other family in (see [`super::passes`]).
+pub fn pair_cookie_name(beside: &str) -> String {
+    format!("{beside}_pair")
+}
+
+/// A pass for one request that a request carries, its signature checked.
+pub struct OncePass {
+    /// What it is known by once it is used.
+    pub key: String,
+    pub until: u64,
+    /// The node to ask about it; none for a pass of a node from before there were two addresses.
+    pub made: Option<super::passes::Made>,
+    /// It comes from the address the check was passed from (else from the other family).
+    pub first_address: bool,
+}
+
+/// What the rules say of a request, and the events that are to be written if that stands.
+pub struct Checked {
+    pub verdict: Verdict,
+    events: Vec<Event>,
 }
 
 fn unhex(h: &str) -> Option<Vec<u8>> {
@@ -195,9 +217,13 @@ pub struct Waf {
     former: Option<hmac::Key>,
     /// Failed answers to the human check per address (see super::challenge::strike).
     pub(super) strikes: Mutex<HashMap<String, (u32, u64)>>,
+    /// The passes this node made, and what it heard of others' (see super::passes).
+    pub(super) passes: super::passes::Passes,
+    /// Passes of rules that challenge every time already used (on this node).
+    pub(super) once_spent: super::widget::Replay,
 }
 
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -250,6 +276,8 @@ impl Waf {
             key,
             former: None,
             strikes: Mutex::default(),
+            passes: Default::default(),
+            once_spent: super::widget::Replay::new(200_000),
         }
     }
 
@@ -494,14 +522,71 @@ impl Waf {
     /// not let a script with another User-Agent through from the same
     /// address. Same shape as [`Waf::clearance_token`] (nodes that know only
     /// that one take it for a forgery, and challenge again).
+    #[cfg(test)]
     pub fn clearance_for(&self, zone_id: &str, ip: IpAddr, ua: &str, managed: bool) -> String {
-        let expiry = unix_now() + CLEARANCE_SECS;
+        self.clearance_until(zone_id, ip, ua, managed, unix_now() + CLEARANCE_SECS)
+    }
+
+    fn clearance_until(&self, zone_id: &str, ip: IpAddr, ua: &str, managed: bool, expiry: u64) -> String {
         let data = Self::clearance_data(zone_id, ip, expiry, ua, managed);
         format!("{expiry}.{}", hex(hmac::sign(&self.key, data.as_bytes()).as_ref()))
     }
 
     fn clearance_data(zone_id: &str, ip: IpAddr, expiry: u64, ua: &str, managed: bool) -> String {
         format!("{zone_id}|{ip}|{expiry}|ua:{}|g:{}", super::challenge::ua_digest(ua), if managed { 'm' } else { 'j' })
+    }
+
+    /// A clearance, and what goes into the cookie beside it for the visitor's
+    /// address of the other family: `<expiry>.<what it says of itself>-<m or
+    /// j, the grade>.<hmac>`. `also`: that address, where the check showed
+    /// it; `me`: this node's name.
+    pub fn clearance_pair(&self, zone_id: &str, ip: IpAddr, also: Option<IpAddr>, ua: &str, managed: bool, me: &str) -> (String, String) {
+        let expiry = unix_now() + CLEARANCE_SECS;
+        let id = self.passes.issue(ip, also, expiry, false);
+        let made = super::passes::Made { id, node: self.node_mark(me), v6: ip.is_ipv6() };
+        let says = format!("{}-{}", made.text(), if managed { 'm' } else { 'j' });
+        let mac = self.mac(&Self::pair_data(zone_id, ua, expiry, &says));
+        (self.clearance_until(zone_id, ip, ua, managed, expiry), format!("{expiry}.{says}.{mac}"))
+    }
+
+    fn pair_data(zone_id: &str, ua: &str, expiry: u64, says: &str) -> String {
+        format!("fcf-pair|{zone_id}|{}|{expiry}|{says}", super::challenge::ua_digest(ua))
+    }
+
+    /// The clearances of this grade the request carries that were earned over
+    /// the other family than it comes by, and until when they are good:
+    /// whether for its address, the node that made them says (see super::passes).
+    pub(super) fn pairs(&self, zone_id: &str, info: &ReqInfo, managed: bool) -> Vec<(super::passes::Made, u64)> {
+        let Some(ip) = info.ip else { return Vec::new() };
+        self.pair_tokens(zone_id, info, managed).into_iter().filter(|(made, _)| made.v6 != ip.is_ipv6()).collect()
+    }
+
+    fn pair_tokens(&self, zone_id: &str, info: &ReqInfo, managed: bool) -> Vec<(super::passes::Made, u64)> {
+        let names = [CLEARANCE_COOKIE, CLEARANCE_COOKIE_JS].map(pair_cookie_name);
+        info.header("cookie")
+            .split(';')
+            .filter_map(|c| c.trim().split_once('=').filter(|(name, _)| names.iter().any(|n| n == name)))
+            .filter_map(|(_, token)| {
+                let mut parts = token.splitn(3, '.');
+                let (expiry, says, mac) = (parts.next()?, parts.next()?, parts.next()?);
+                let expiry = expiry.parse::<u64>().ok().filter(|e| *e > unix_now())?;
+                let (made, grade) = says.rsplit_once('-')?;
+                if managed && grade != "m" || !self.mac_ok(&Self::pair_data(zone_id, info.header("user-agent"), expiry, says), mac) {
+                    return None;
+                }
+                Some((super::passes::Made::read(made)?, expiry))
+            })
+            .take(MOST_TOKENS)
+            .collect()
+    }
+
+    /// How a pass names the node that made it: eight digits of a MAC of its name.
+    pub(super) fn node_mark(&self, name: &str) -> String {
+        self.mac(&format!("fcf-pass-node|{name}"))[..8].to_string()
+    }
+
+    pub(super) fn is_node(&self, mark: &str, name: &str) -> bool {
+        self.macs(&format!("fcf-pass-node|{name}")).iter().any(|mac| mac[..8] == *mark)
     }
 
     /// Does the request carry a clearance good for a challenge of this
@@ -525,6 +610,12 @@ impl Waf {
                 }
                 expiry > unix_now() && self.keys().any(|key| good.iter().any(|d| hmac::verify(key, d.as_bytes(), &mac).is_ok()))
             })
+            || self.pairs(zone_id, info, managed).iter().any(|(made, _)| self.passes.heard(made.id, ip) == Some(true))
+    }
+
+    /// Does the visitor hold a clearance with a click, for this address or for theirs of the other family?
+    pub(super) fn holds_click(&self, zone_id: &str, info: &ReqInfo) -> bool {
+        self.has_clearance(zone_id, info, true) || !self.pairs(zone_id, info, true).is_empty()
     }
 
     /// Did the client pass the check lately (`click`: the one that asks for a click)?
@@ -535,12 +626,17 @@ impl Waf {
     // ---- passes good for one request (rules that challenge every time) ----
 
     /// The cookie a visitor gets for passing the challenge of a rule that
-    /// challenges every time: `name=value` with the value
-    /// `<expiry>.<nonce>.<hmac>`, good for one request the rule matches
-    /// within [`ONCE_SECS`], from this address and browser.
-    pub fn once_cookie(&self, zone_id: &str, rule_id: &str, ip: IpAddr, ua: &str) -> (String, String) {
+    /// challenges every time: its name and the value `<expiry>.<nonce>.<hmac>`,
+    /// good for one request the rule matches within [`ONCE_SECS`], from this
+    /// browser and this address, or the visitor's of the other family: the
+    /// nonce is `<what the pass says of itself>-<hmac of that alone>` (see
+    /// super::passes). To a node from before there were two addresses it is
+    /// a nonce like any other. `also` and `me`: as in [`Waf::clearance_pair`].
+    pub fn once_cookie(&self, zone_id: &str, rule_id: &str, ip: IpAddr, also: Option<IpAddr>, ua: &str, me: &str) -> (String, String) {
         let expiry = unix_now() + ONCE_SECS;
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let id = self.passes.issue(ip, also, expiry + ONCE_SKEW, true);
+        let says = super::passes::Made { id, node: self.node_mark(me), v6: ip.is_ipv6() }.text();
+        let nonce = format!("{says}-{}", self.mac(&Self::once_pair_data(zone_id, rule_id, ua, expiry, &says)));
         let mac = self.mac(&Self::once_data(zone_id, rule_id, ip, ua, expiry, &nonce));
         (once_cookie_name(rule_id), format!("{expiry}.{nonce}.{mac}"))
     }
@@ -549,23 +645,36 @@ impl Waf {
         format!("fcf-once|{zone_id}|{rule_id}|{ip}|{}|{expiry}|{nonce}", super::challenge::ua_digest(ua))
     }
 
-    /// Does the request carry an unused pass for the rule? Using it spends it.
-    fn take_once(&self, zone_id: &str, rule_id: &str, info: &ReqInfo) -> bool {
-        let Some(ip) = info.ip else { return false };
-        let name = once_cookie_name(rule_id);
-        let now = unix_now();
+    fn once_pair_data(zone_id: &str, rule_id: &str, ua: &str, expiry: u64, says: &str) -> String {
+        format!("fcf-once-pair|{zone_id}|{rule_id}|{}|{expiry}|{says}", super::challenge::ua_digest(ua))
+    }
+
+    /// The passes for the rule that the request carries, signed and in time
+    /// (used or not: see super::passes).
+    pub(super) fn once_passes(&self, zone_id: &str, rule_id: &str, info: &ReqInfo) -> Vec<OncePass> {
+        let Some(ip) = info.ip else { return Vec::new() };
+        let (name, now, ua) = (once_cookie_name(rule_id), unix_now(), info.header("user-agent"));
         info.header("cookie")
             .split(';')
             .filter_map(|c| c.trim().strip_prefix(name.as_str())?.strip_prefix('='))
-            .any(|token| {
+            .take(MOST_TOKENS)
+            .filter_map(|token| {
                 let mut parts = token.splitn(3, '.');
-                let (Some(expiry), Some(nonce), Some(mac)) = (parts.next(), parts.next(), parts.next()) else { return false };
-                let Ok(expiry) = expiry.parse::<u64>() else { return false };
-                expiry > now
-                    && expiry <= now + ONCE_SECS
-                    && self.mac_ok(&Self::once_data(zone_id, rule_id, ip, info.header("user-agent"), expiry, nonce), mac)
-                    && once_spent().first_use(&format!("{zone_id}|{rule_id}|{nonce}"), expiry, now) == super::widget::Use::First
+                let (expiry, nonce, mac) = (parts.next()?, parts.next()?, parts.next()?);
+                let expiry = expiry.parse::<u64>().ok().filter(|e| *e > now && *e <= now + ONCE_SECS + ONCE_SKEW)?;
+                let made = nonce
+                    .rsplit_once('-')
+                    .filter(|(says, mac)| self.mac_ok(&Self::once_pair_data(zone_id, rule_id, ua, expiry, says), mac))
+                    .and_then(|(says, _)| super::passes::Made::read(says));
+                let first_address = self.mac_ok(&Self::once_data(zone_id, rule_id, ip, ua, expiry, nonce), mac);
+                if !first_address && made.as_ref().is_none_or(|m| m.v6 == ip.is_ipv6()) {
+                    return None;
+                }
+                // (known by its number, which the pair's own signature vouches for)
+                let known_by = made.as_ref().map_or(nonce.to_string(), |m| m.id.simple().to_string());
+                Some(OncePass { key: format!("{zone_id}|{rule_id}|{known_by}"), until: expiry + ONCE_SKEW, made, first_address })
             })
+            .collect()
     }
 
     // ---- rate limiting (fixed window per rule and client) ----
@@ -761,7 +870,24 @@ impl Waf {
     /// vulnerability patches of the account (crate::vulnpatch), applied in
     /// the managed-rules step unless the zone opts out.
     pub fn check_patched(&self, zone: &ZoneSnap, info: &ReqInfo, body: Option<&[u8]>, ray: &str, patches: Option<&crate::vulnpatch::matcher::Compiled>) -> Verdict {
-        self.run(zone, info, body, ray, patches, false)
+        self.settle(self.look(zone, info, body, ray, patches))
+    }
+
+    /// The same, with nothing written down yet: a request that is stopped
+    /// for want of a pass may turn out to carry one (see super::passes), and
+    /// is then looked at once more. [`Waf::settle`] is for the last look.
+    /// (Only what is let past the challenges counts for a rate limit.)
+    pub fn look(&self, zone: &ZoneSnap, info: &ReqInfo, body: Option<&[u8]>, ray: &str, patches: Option<&crate::vulnpatch::matcher::Compiled>) -> Checked {
+        let events = std::cell::RefCell::new(Vec::new());
+        let verdict = self.run(zone, info, body, ray, patches, Some(&events));
+        Checked { verdict, events: events.into_inner() }
+    }
+
+    pub fn settle(&self, checked: Checked) -> Verdict {
+        for event in checked.events {
+            self.record(event);
+        }
+        checked.verdict
     }
 
     /// Would the request be stopped before it reached anything, by a rule,
@@ -771,13 +897,14 @@ impl Waf {
     /// vulnerability patches and the managed rules are not asked (they look
     /// at what the request carries, not who sends it).
     pub fn would_stop(&self, zone: &ZoneSnap, info: &ReqInfo) -> Verdict {
-        self.run(zone, info, None, "", None, true)
+        self.run(zone, info, None, "", None, None)
     }
 
-    fn run(&self, zone: &ZoneSnap, info: &ReqInfo, body: Option<&[u8]>, ray: &str, patches: Option<&crate::vulnpatch::matcher::Compiled>, dry: bool) -> Verdict {
+    fn run(&self, zone: &ZoneSnap, info: &ReqInfo, body: Option<&[u8]>, ray: &str, patches: Option<&crate::vulnpatch::matcher::Compiled>, events: Option<&std::cell::RefCell<Vec<Event>>>) -> Verdict {
+        let dry = events.is_none();
         let log = |source: &'static str, ident: (&str, &str), action: &str| {
-            if !dry {
-                self.log(zone, info, ray, source, ident, action);
+            if let Some(events) = events {
+                events.borrow_mut().push(Self::event(zone, info, ray, source, ident, action));
             }
         };
         // a program that says what it is (crate::edge::botfight) could never pass a check
@@ -798,8 +925,9 @@ impl Waf {
                 "js_challenge" | "managed_challenge" => {
                     let managed = rule.action == "managed_challenge";
                     let passed = if rule.challenge_every_time {
-                        // asked ahead, a rule that challenges every time always will
-                        !dry && self.take_once(&zone.zone.id, &rule.meta.id, info)
+                        // its pass is looked up, and used up, by crate::edge::passes; asked
+                        // ahead, a rule that challenges every time always will
+                        info.passes.contains(&rule.meta.id)
                     } else {
                         self.has_clearance(&zone.zone.id, info, managed)
                     };
@@ -896,7 +1024,7 @@ impl Waf {
                 };
                 if let Some(retry_after) = over {
                     let ident = (rule.meta.id.as_str(), rule.description.as_str());
-                    self.log(zone, info, ray, "ratelimit", ident, &rule.action);
+                    log("ratelimit", ident, &rule.action);
                     if rule.action == "block" {
                         return Verdict::RateLimited { retry_after };
                     }
@@ -908,7 +1036,7 @@ impl Waf {
         // each with its own action (crate::vulnpatch), unless the zone opts out
         if let Some(patches) = patches.filter(|_| zone.zone.settings.vuln_patches != "off") {
             for hit in patches.check(info, body, unix_now()) {
-                self.log(zone, info, ray, "vuln_patch", (hit.cve.as_str(), hit.description.as_str()), hit.action);
+                log("vuln_patch", (hit.cve.as_str(), hit.description.as_str()), hit.action);
                 if hit.action == "block" {
                     return Verdict::Block { rule_id: hit.cve };
                 }
@@ -928,7 +1056,9 @@ impl Waf {
                 if let (Some(ip), true) = (info.ip, hit.confident && mode == "block") {
                     super::wafscore::remember(ip, hit.score);
                 }
-                self.record(event);
+                if let Some(events) = events {
+                    events.borrow_mut().push(event);
+                }
                 if mode == "block" {
                     return Verdict::Block { rule_id: hit.rule };
                 }

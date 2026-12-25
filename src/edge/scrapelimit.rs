@@ -274,6 +274,11 @@ pub struct Watch {
 }
 
 impl Watch {
+    /// Could the client get out of being held back by passing the check?
+    pub fn can_show_check(&self) -> bool {
+        self.check
+    }
+
     /// Was it answered with a page? Several parts of a file at once hide
     /// what it is: where the path does not name a file, a page.
     pub fn got_a_page(&self, status: u16, content_type: &str) -> bool {
@@ -303,7 +308,7 @@ impl Watch {
 pub struct Held {
     key: String,
     left: u64,
-    click: bool,
+    pub(super) click: bool,
     /// What it gets in place of a page.
     pub verdict: Verdict,
     /// Pages are all there is where it asks: it gets that at once.

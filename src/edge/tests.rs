@@ -4849,3 +4849,5 @@ async fn a_target_that_offers_http2_takes_it_where_the_server_picks_it_and_http1
     // a server that offers no HTTP/2: HTTP/1.1, named in the Host header
     assert_eq!(saw(old).await, ["HTTP/1.1 authority=backend.internal te=- type=- path=/one", "HTTP/1.1 authority=backend.internal te=- type=- path=/two"]);
 }
+
+mod oncepass;

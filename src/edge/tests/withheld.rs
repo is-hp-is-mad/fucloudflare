@@ -159,7 +159,7 @@ fn origin_header_zone(env: &Env, name: &str, headers: serde_json::Value) -> Stri
 }
 
 /// An address nothing listens on.
-async fn nowhere() -> std::net::SocketAddr {
+pub(super) async fn nowhere() -> std::net::SocketAddr {
     TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap()
 }
 

@@ -20,6 +20,7 @@
 //! - anything else: 404.
 
 use super::{full, warp, Body, Edge, EdgeError, TlsInfo};
+use crate::expr::ReqInfo;
 use crate::items::colo_and_dc;
 use crate::limits::{self, State};
 use hyper::header::{self, HeaderValue};
@@ -59,7 +60,8 @@ impl Edge {
             // the human check's answer (see `super::challenge`)
             // nothing borrowed may live across the await (a `Send` that is not general enough)
             let (waf, ray) = (self.waf.clone(), ray.to_string());
-            return super::challenge::verify(waf, ip, ssl, req, ray).await;
+            let me = self.me();
+            return super::challenge::verify(waf, ip, ssl, req, ray, me).await;
         }
         if super::widget::handles(endpoint) {
             // the human check that sites put into their own pages, and its siteverify (see `super::widget`)
@@ -94,7 +96,8 @@ impl Edge {
         }
         if endpoint == "challenge-platform/check" {
             // would a request (a WebSocket, by default) meet the check? asked by the fcf script
-            return Ok(self.would_challenge(ip, ssl, &req, host, ray));
+            let asked = self.asked_ahead(ip, ssl, &req, host);
+            return Ok(self.would_challenge(asked, host, ray).await);
         }
         if endpoint == "challenge-platform/page" {
             // the check on a page of its own, going back to ?to= once passed
@@ -137,10 +140,12 @@ impl Edge {
     /// this visitor? Asked by a page's fcf script before it opens a WebSocket,
     /// and after one was refused, since a refused handshake tells a page
     /// nothing. The request is the one a browser would make from this page,
-    /// with this page's cookies, TLS and address; nothing is logged or spent.
+    /// with this page's cookies, TLS and address; nothing is logged or spent
+    /// (a clearance earned over the other address family is brought before
+    /// the node that made it, as the request would: crate::edge::passes).
     /// `200 {"ok":true}`; `403` with the JSON of a challenge (as fetch gets
     /// it, see `super::challenge::for_script`); `403 {"ok":false,"blocked":true}`.
-    fn would_challenge(&self, ip: IpAddr, ssl: bool, req: &Request<Body>, host: &str, ray: &str) -> Response<Body> {
+    async fn would_challenge(&self, asked: Result<(ReqInfo, String), (u16, &'static str)>, host: &str, ray: &str) -> Response<Body> {
         use super::waf::Verdict;
         let json = |status: u16, body: serde_json::Value| {
             let mut resp = plain(status, &body.to_string());
@@ -153,14 +158,37 @@ impl Edge {
             // a paused zone's requests go to the origin unchecked
             return json(200, serde_json::json!({ "ok": true }));
         }
+        let (mut info, target) = match asked {
+            Ok(asked) => asked,
+            Err((status, code)) => return json(status, serde_json::json!({ "ok": false, "code": code })),
+        };
+        let mut verdict = self.waf.would_stop(zone, &info);
+        for _ in 0..super::MOST_PASSES {
+            if !matches!(verdict, Verdict::Challenge { once: None, .. }) || !self.has_pass(&zone.zone.id, &mut info, &verdict).await {
+                break;
+            }
+            verdict = self.waf.would_stop(zone, &info);
+        }
+        match verdict {
+            Verdict::Challenge { click, once } => {
+                let (ip, ua) = (info.ip.unwrap_or(IpAddr::from([0, 0, 0, 0])), info.header("user-agent"));
+                let level = super::challenge::Level::of(&zone.zone.settings.security_level);
+                super::challenge::for_script(&self.waf, &zone.zone.id, ip, ua, click, level, ray, once.as_deref(), &target)
+            }
+            Verdict::Block { .. } => json(403, serde_json::json!({ "ok": false, "blocked": true, "ray": ray })),
+            _ => json(200, serde_json::json!({ "ok": true })),
+        }
+    }
+
+    /// The request [`Edge::would_challenge`] is asked about, as the browser
+    /// would send it from this page, and its path; else what is wrong with
+    /// the question.
+    fn asked_ahead(&self, ip: IpAddr, ssl: bool, req: &Request<Body>, host: &str) -> Result<(ReqInfo, String), (u16, &'static str)> {
         let query = req.uri().query();
         let target = super::challenge::query_value(query, "u").unwrap_or_else(|| "/".to_string());
-        let Some(target) = super::challenge::same_site_path(&target) else { return json(400, serde_json::json!({ "ok": false, "code": "bad_path" })) };
+        let target = super::challenge::same_site_path(&target).ok_or((400, "bad_path"))?;
         let ws = super::challenge::query_value(query, "ws").as_deref() != Some("0");
-        // the request as the browser would send it from this page
-        let Ok(mut asked) = Request::builder().method(hyper::Method::GET).uri(target).body(()) else {
-            return json(400, serde_json::json!({ "ok": false, "code": "bad_path" }));
-        };
+        let mut asked = Request::builder().method(hyper::Method::GET).uri(target).body(()).map_err(|_| (400, "bad_path"))?;
         *asked.version_mut() = req.version();
         *asked.extensions_mut() = req.extensions().clone();
         let h = asked.headers_mut();
@@ -184,16 +212,7 @@ impl Edge {
             set(h, "sec-fetch-mode", "cors");
             set(h, "sec-fetch-dest", "empty");
         }
-        let info = self.visitor_info(&asked, ip, ssl, host.to_string());
-        match self.waf.would_stop(zone, &info) {
-            Verdict::Challenge { click, once } => {
-                let ua = info.header("user-agent");
-                let level = super::challenge::Level::of(&zone.zone.settings.security_level);
-                super::challenge::for_script(&self.waf, &zone.zone.id, ip, ua, click, level, ray, once.as_deref(), target)
-            }
-            Verdict::Block { .. } => json(403, serde_json::json!({ "ok": false, "blocked": true, "ray": ray })),
-            _ => json(200, serde_json::json!({ "ok": true })),
-        }
+        Ok((self.visitor_info(&asked, ip, ssl, host.to_string()), target.to_string()))
     }
 
     /// What this node sees of the visitor.
