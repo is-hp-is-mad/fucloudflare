@@ -58,6 +58,8 @@ pub(super) const ASK_HEADER: &str = "fucf-edge-pass";
 /// On its answer: `yes`, `no` or `unknown`.
 pub(super) const ANSWER_HEADER: &str = "fucf-edge-pass-answer";
 /// Where it is asked: a node of an older build has nothing there.
+/// With a yes: the visitor's address in the other family, where it is known.
+pub(super) const OTHER_HEADER: &str = "fucf-edge-pass-other";
 const ASK_PATH: &str = "/cdn-cgi/challenge-platform/pass";
 /// Asked in place of an address: is all well with the pass? Uses nothing up.
 const LOOK: &str = "-";
@@ -85,13 +87,19 @@ pub enum Said {
 }
 
 impl Said {
-    /// As [`ANSWER_HEADER`] says it.
-    pub(super) fn header(self) -> HeaderValue {
-        HeaderValue::from_static(match self {
+    /// What the node that was asked sends back ([`ANSWER_HEADER`]); `other` goes along with a yes.
+    pub(super) fn answer(self, other: Option<IpAddr>) -> Response<Body> {
+        let said = match self {
             Said::Yes => "yes",
             Said::No => "no",
             Said::Unknown => "unknown",
-        })
+        };
+        let mut resp = Response::new(full(Bytes::new()));
+        resp.headers_mut().insert(ANSWER_HEADER, HeaderValue::from_static(said));
+        if let Some(v) = other.filter(|_| self == Said::Yes).and_then(|ip| HeaderValue::from_str(&ip.to_string()).ok()) {
+            resp.headers_mut().insert(OTHER_HEADER, v);
+        }
+        resp
     }
 }
 
@@ -185,6 +193,11 @@ impl Passes {
         Said::Yes
     }
 
+    /// The place of the pass that `ip`'s family does not fill.
+    fn beside(&self, id: Uuid, ip: IpAddr) -> Option<IpAddr> {
+        self.issued.lock().unwrap().get(&id).and_then(|p| if ip.is_ipv6() { p.v4 } else { p.v6 })
+    }
+
     /// Is all well with the pass: known here, and nobody turned away ([`LOOK`])?
     pub fn look(&self, id: Uuid) -> Said {
         match self.issued.lock().unwrap().get(&id).filter(|p| p.until > unix_now()) {
@@ -238,12 +251,17 @@ impl Passes {
         }
     }
 
-    fn missed_lately(&self, node: &str) -> bool {
+    pub(super) fn missed_lately(&self, node: &str) -> bool {
         self.missed.lock().unwrap().get(node).is_some_and(|at| at.elapsed() < MISSED_FOR)
     }
 
-    fn miss(&self, node: &str) {
+    pub(super) fn miss(&self, node: &str) {
         self.missed.lock().unwrap().insert(node.to_string(), Instant::now());
+    }
+
+    /// It answers again.
+    pub(super) fn answers(&self, node: &str) {
+        self.missed.lock().unwrap().remove(node);
     }
 
     #[cfg(test)]
@@ -260,8 +278,9 @@ impl Edge {
     pub(super) async fn has_pass(&self, zone: &ZoneSnap, info: &mut ReqInfo, stopped: &Verdict) -> bool {
         match stopped {
             Verdict::Challenge { once: Some(rule), .. } if !info.passes.contains(rule) => {
-                if self.once_pass(zone, rule, info).await {
+                if let Some(other) = self.once_pass(zone, rule, info).await {
                     info.passes.push(rule.clone());
+                    info.other_ip = info.other_ip.or(other);
                 } else if let Some(back) = self.comes_back(zone, rule, info, false).await {
                     // (a WebSocket that broke, see crate::edge::reopen)
                     info.passes.push(rule.clone());
@@ -278,32 +297,33 @@ impl Edge {
     }
 
     /// Does the request carry an unused pass of a rule that challenges every
-    /// time? It is used up with this.
-    async fn once_pass(&self, zone: &ZoneSnap, rule: &str, info: &ReqInfo) -> bool {
-        let Some(ip) = info.ip else { return false };
+    /// time? It is used up with this. (`Some`: yes, and the visitor's
+    /// address in the other family, where the pass knows it.)
+    async fn once_pass(&self, zone: &ZoneSnap, rule: &str, info: &ReqInfo) -> Option<Option<IpAddr>> {
+        let ip = info.ip?;
         let passes = &self.waf.passes;
         for pass in self.waf.once_passes(&zone.zone.id, rule, info) {
             if self.waf.once_spent.contains(&pass.key) {
                 continue;
             }
-            let said = match &pass.made {
+            let (said, other) = match &pass.made {
                 // (its browser sends it on for two minutes after it was used: not asked about each time)
-                Some(made) if passes.refused(made.id, ip) || !pass.first_address && passes.heard(made.id, ip) == Some(false) => Said::No,
+                Some(made) if passes.refused(made.id, ip) || !pass.first_address && passes.heard(made.id, ip) == Some(false) => (Said::No, None),
                 Some(made) => {
-                    let said = self.claim(zone, made, ip).await;
+                    let (said, other) = self.bring(zone, made, Some(ip)).await;
                     if said != Said::Yes {
                         passes.hear(made.id, ip, said, pass.until);
                     }
-                    said
+                    (said, other)
                 }
-                None => Said::Unknown,
+                None => (Said::Unknown, None),
             };
             let good = said == Said::Yes || said == Said::Unknown && pass.first_address;
             if good && self.waf.once_spent.first_use(&pass.key, pass.until, unix_now()) == super::widget::Use::First {
-                return true;
+                return Some(other);
             }
         }
-        false
+        None
     }
 
     /// Does the request carry a clearance of this grade (`click`: the one
@@ -340,7 +360,7 @@ impl Edge {
             let said = match passes.looked(made.id) {
                 Some(said) => said,
                 None => {
-                    let said = self.bring(zone, &made, None).await;
+                    let (said, _) = self.bring(zone, &made, None).await;
                     passes.look_heard(made.id, said, until);
                     said
                 }
@@ -373,24 +393,26 @@ impl Edge {
 
     /// Bring a pass before the node that made it: this one, or the one asked.
     async fn claim(&self, zone: &ZoneSnap, made: &Made, ip: IpAddr) -> Said {
-        self.bring(zone, made, Some(ip)).await
+        self.bring(zone, made, Some(ip)).await.0
     }
 
-    /// The same; without an address, only [`LOOK`].
-    async fn bring(&self, zone: &ZoneSnap, made: &Made, ip: Option<IpAddr>) -> Said {
+    /// The same, with the visitor's address in the other family where it is
+    /// known; without an address, only [`LOOK`].
+    async fn bring(&self, zone: &ZoneSnap, made: &Made, ip: Option<IpAddr>) -> (Said, Option<IpAddr>) {
         if self.waf.is_node(&made.node, &self.me()) {
-            return ip.map_or_else(|| self.waf.passes.look(made.id), |ip| self.waf.passes.claim(made.id, ip));
+            let passes = &self.waf.passes;
+            return ip.map_or_else(|| (passes.look(made.id), None), |ip| (passes.claim(made.id, ip), passes.beside(made.id, ip)));
         }
-        let Some((node, addr)) = self.maker_of(made) else { return Said::Unknown };
+        let Some((node, addr)) = self.maker_of(made) else { return (Said::Unknown, None) };
         if self.waf.passes.missed_lately(&node) || self.tunnels.health.get().is_some_and(|h| !h.is_up(&node)) {
-            return Said::Unknown;
+            return (Said::Unknown, None);
         }
         match self.ask_maker(addr, &zone.zone.name, made.id, ip).await {
             Some(said) => said,
             None => {
                 tracing::info!(node, "a node did not say whether a pass of its is good");
                 self.waf.passes.miss(&node);
-                Said::Unknown
+                (Said::Unknown, None)
             }
         }
     }
@@ -402,20 +424,19 @@ impl Edge {
         Some((node, addr))
     }
 
-    async fn ask_maker(&self, addr: SocketAddr, name: &str, id: Uuid, ip: Option<IpAddr>) -> Option<Said> {
+    async fn ask_maker(&self, addr: SocketAddr, name: &str, id: Uuid, ip: Option<IpAddr>) -> Option<(Said, Option<IpAddr>)> {
         #[cfg(test)]
         self.waf.passes.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (now, id, ip) = (unix().to_string(), id.simple().to_string(), ip.map_or(LOOK.to_string(), |ip| ip.to_string()));
         let signature = sign(self.tunnels.key2.get()?, &["edge-pass", &now, &id, &ip]);
-        self.ask_node(addr, name, ASK_HEADER, format!("{now} {id} {ip} {signature}")).await.map(|(said, _)| said)
+        self.ask_node(addr, name, ASK_HEADER, format!("{now} {id} {ip} {signature}")).await
     }
 
-    /// Ask another node something it answers with [`ANSWER_HEADER`]: the answer, and all its
-    /// headers; `None`: it did not say.
+    /// Ask another node something it answers with [`ANSWER_HEADER`] (and [`OTHER_HEADER`]); `None`: it did not say.
     /// `name`: the zone's, for the handshake. (Not the name the visitor asked
     /// for: some that a wildcard record takes no handshake can carry, and
     /// this node would then pass for one that does not say.)
-    pub(super) async fn ask_node(&self, addr: SocketAddr, name: &str, header: &'static str, value: String) -> Option<(Said, hyper::HeaderMap)> {
+    pub(super) async fn ask_node(&self, addr: SocketAddr, name: &str, header: &'static str, value: String) -> Option<(Said, Option<IpAddr>)> {
         let target = Target {
             host: addr.ip().to_string(),
             alternates: Vec::new(),
@@ -441,7 +462,7 @@ impl Edge {
             b"unknown" => Said::Unknown,
             _ => return None,
         };
-        Some((said, resp.headers().clone()))
+        Some((said, resp.headers().get(OTHER_HEADER).and_then(|v| v.to_str().ok()?.parse().ok())))
     }
 
     /// Another node asks about a pass this one made ([`ASK_HEADER`]): the
@@ -457,13 +478,14 @@ impl Edge {
             return None;
         }
         let id = Uuid::try_parse(id).ok()?;
-        let said = match *ip {
-            LOOK => self.waf.passes.look(id),
-            ip => self.waf.passes.claim(id, ip.parse().ok()?),
+        let (said, other) = match *ip {
+            LOOK => (self.waf.passes.look(id), None),
+            ip => {
+                let ip = ip.parse().ok()?;
+                (self.waf.passes.claim(id, ip), self.waf.passes.beside(id, ip))
+            }
         };
-        let mut resp = Response::new(full(Bytes::new()));
-        resp.headers_mut().insert(ANSWER_HEADER, said.header());
-        Some(resp)
+        Some(said.answer(other))
     }
 
     /// Does the question come from a node of the fleet, fresh and signed?

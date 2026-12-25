@@ -622,6 +622,35 @@ async fn a_visitor_cannot_ask_about_websockets() {
     }
 }
 
+#[tokio::test]
+async fn each_tab_of_a_browser_comes_back() {
+    let (_env, a, b, _) = fleet_that_lets_back(600).await;
+    let (_, one) = open(&a, V4, &pass(&a, V4).await, UA).await;
+    // a second tab, with a check of its own, at the other node
+    let (status, both) = open(&b, V4, &format!("{}; {one}", pass(&b, V4).await), UA).await;
+    assert_eq!((status, both.matches('~').count()), (101, 1), "{both}");
+    // the visitor closes the second: the first still comes back
+    let id = |cookie: &str| uuid::Uuid::try_parse(cookie.split(['=', '.', '-']).nth(2).unwrap()).unwrap();
+    b.waf.reopen.forget(id(&both));
+    let (status, next) = open(&b, V4, &both, UA).await;
+    assert_eq!(status, 101);
+    assert_eq!(open(&a, V6, &next, UA).await.0, 101);
+}
+
+/// The pass that let it in knew the page's address and the socket's: nobody else fills a place.
+#[tokio::test]
+async fn the_places_of_the_pass_go_along() {
+    let (_env, a, b, _) = fleet_that_lets_back(600).await;
+    for at in [&a, &b] {
+        let (status, back) = open(at, V6, &pass(&a, V4).await, UA).await;
+        assert_eq!(status, 101);
+        for edge in [&a, &b] {
+            assert_eq!(open(edge, OTHER_V4, &back, UA).await.0, 403);
+        }
+        assert_eq!(open(&a, V4, &back, UA).await.0, 101);
+    }
+}
+
 /// With a real connection: one the visitor closes is over, one that breaks comes back.
 #[tokio::test]
 async fn how_a_websocket_ended_says_whether_it_comes_back() {

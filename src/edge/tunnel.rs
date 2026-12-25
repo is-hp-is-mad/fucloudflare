@@ -780,6 +780,7 @@ impl Edge {
             let node_side = hyper::upgrade::on(Response::from_parts(parts.clone(), body));
             // the visitor's end of the WebSocket is here: this node keeps it alive
             let mut opts = self.ws_opts(true);
+            opts.node_behind = true;
             opts.meter = Some(self.limits.clone());
             tokio::spawn(super::join_upgraded(visitor_side, node_side, true, opts));
             return Ok(Response::from_parts(parts, full(Bytes::new())));

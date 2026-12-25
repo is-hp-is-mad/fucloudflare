@@ -1911,6 +1911,7 @@ impl Edge {
             stop: Some(self.ws_stop.subscribe()),
             live: Some(self.ws_live.clone()),
             meter: None,
+            node_behind: false,
         }
     }
 

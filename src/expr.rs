@@ -75,6 +75,8 @@ pub struct ReqInfo {
     pub passes: Vec<String>,
     /// Of those, the ones let in because their WebSocket comes back (see crate::edge::reopen).
     pub backs: Vec<crate::edge::reopen::Back>,
+    /// The visitor's address in the other family, where a pass knew it.
+    pub other_ip: Option<IpAddr>,
 }
 
 impl ReqInfo {

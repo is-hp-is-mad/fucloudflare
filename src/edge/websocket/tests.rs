@@ -404,3 +404,26 @@ async fn who_closed_first_is_what_counts() {
     drop((client, origin));
     assert_eq!(tokio::time::timeout(Duration::from_secs(15), task).await.unwrap().unwrap(), End::ClosedByOrigin);
 }
+
+/// The full node behind an accelerate node takes that one for the visitor: a break here reaches it as a break.
+#[tokio::test]
+async fn a_node_behind_gets_no_close_of_ours() {
+    let end_seen = async |mut origin: DuplexStream| {
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(15), origin.read_to_end(&mut rest)).await.unwrap().unwrap();
+        rest
+    };
+    let (client, origin, _task) = start(Opts { node_behind: true, ..Default::default() });
+    drop(client);
+    assert!(end_seen(origin).await.is_empty(), "the visitor's connection broke");
+    let (stop_tx, stop_rx) = watch::channel(None);
+    let (mut client, origin, task) = start(Opts { node_behind: true, stop: Some(stop_rx), ..Default::default() });
+    stop_tx.send(Some(SERVICE_RESTART)).unwrap();
+    assert_eq!(close_code(&read_frame_soon(&mut client).await.unwrap().2), SERVICE_RESTART);
+    assert!(end_seen(origin).await.is_empty(), "this node restarts");
+    task.await.unwrap();
+    // the visitor's own Close goes on
+    let (mut client, mut origin, _task) = start(Opts { node_behind: true, ..Default::default() });
+    client.write_all(&raw_frame(0x8, &close_payload(1000, ""), true)).await.unwrap();
+    assert_eq!(read_frame_soon(&mut origin).await.unwrap().0, 0x8);
+}

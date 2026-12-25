@@ -168,19 +168,13 @@ impl Edge {
         };
         let mut verdict = self.waf.would_stop(zone, &info);
         for _ in 0..super::MOST_PASSES {
-            if !matches!(verdict, Verdict::Challenge { once: None, .. }) || !self.has_pass(zone, &mut info, &verdict).await {
-                break;
+            match &verdict {
+                Verdict::Challenge { once: None, .. } if self.has_pass(zone, &mut info, &verdict).await => {}
+                // a WebSocket that broke and whose browser comes back: it only has to try again
+                // (crate::edge::reopen). Asked before a new one, no: that takes a check.
+                Verdict::Challenge { once: Some(rule), .. } if refused && self.comes_back(zone, rule, &info, true).await.is_some() => info.passes.push(rule.clone()),
+                _ => break,
             }
-            verdict = self.waf.would_stop(zone, &info);
-        }
-        // a WebSocket that broke and whose browser comes back: it only has to try again
-        // (crate::edge::reopen). Asked before a new one, no: that takes a check.
-        for _ in 0..super::MOST_PASSES {
-            let Verdict::Challenge { once: Some(rule), .. } = &verdict else { break };
-            if !refused || self.comes_back(zone, rule, &info, true).await.is_none() {
-                break;
-            }
-            info.passes.push(rule.clone());
             verdict = self.waf.would_stop(zone, &info);
         }
         if refused && matches!(verdict, Verdict::Pass) {

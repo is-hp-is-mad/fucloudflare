@@ -206,11 +206,14 @@ pub struct Opts {
     /// Books what goes to the visitor against the node's traffic allowance
     /// (crate::limits), as a response body's bytes are.
     pub meter: Option<Arc<crate::limits::Limits>>,
+    /// What is called the origin here is a node that takes this one for the
+    /// visitor: it is to see a break as one, not a Close made up here.
+    pub node_behind: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { keepalive: None, idle: IDLE, stop: None, live: None, meter: None }
+        Opts { keepalive: None, idle: IDLE, stop: None, live: None, meter: None, node_behind: false }
     }
 }
 
@@ -269,6 +272,8 @@ struct Shared {
     token: Vec<u8>,
     /// How it ended, by what came first.
     end: OnceLock<End>,
+    /// No Close of ours goes to the origin (see [`Opts::node_behind`]).
+    no_close_up: bool,
 }
 
 /// How a relay ended: what came first.
@@ -338,6 +343,7 @@ pub async fn relay<C: Io + 'static, O: Io + 'static>(client: C, origin: O, opts:
         opaque: AtomicBool::new(false),
         token: format!("fucf {}", &uuid::Uuid::new_v4().simple().to_string()[..12]).into_bytes(),
         end: OnceLock::new(),
+        no_close_up: opts.node_behind,
     });
     let (cr, cw) = tokio::io::split(client);
     let (or, ow) = tokio::io::split(origin);
@@ -359,7 +365,9 @@ pub async fn relay<C: Io + 'static, O: Io + 'static>(client: C, origin: O, opts:
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let close_both = |client_code: u16, origin_code: u16| {
         let _ = to_client.try_send(Inject::Close(client_code, reason(client_code)));
-        let _ = to_origin.try_send(Inject::Close(origin_code, reason(origin_code)));
+        if !opts.node_behind {
+            let _ = to_origin.try_send(Inject::Close(origin_code, reason(origin_code)));
+        }
     };
     // already stopping when this one began
     if let Some(code) = stop.as_ref().and_then(|rx| *rx.borrow()) {
@@ -542,7 +550,8 @@ where
         }
     }
     // `src` is gone: the other peer hears it as a Close, not as a broken connection
-    if !closed_by_src && !closed_to_dst && !shared.opaque.load(Ordering::Relaxed) && parser.at_boundary() {
+    let quietly = side == Side::Client && shared.no_close_up;
+    if !quietly && !closed_by_src && !closed_to_dst && !shared.opaque.load(Ordering::Relaxed) && parser.at_boundary() {
         let code = if side == Side::Origin { BAD_GATEWAY } else { GOING_AWAY };
         let _ = dst.write_all(&frame(OP_CLOSE, &close_payload(code, reason(code)), masked)).await;
     }

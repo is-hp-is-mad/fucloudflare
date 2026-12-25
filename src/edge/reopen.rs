@@ -26,16 +26,17 @@
 //!   no file: what it knew is gone with a restart, and a check is due.)
 //!
 //! What a copied cookie is good for: the same as in the browser it was taken
-//! from, that is from the visitor's own address and with the same User-Agent,
-//! while that WebSocket is open and `reconnect_seconds` after, a day at most.
-//! Everything else (Access, the other rules) asks as ever.
+//! from, that is with the same User-Agent and from the visitor's own network
+//! (or, where they never came over the other address family, from the first
+//! address of it that brings the cookie), while that WebSocket is open and
+//! `reconnect_seconds` after, a day at most. Everything else (Access, the
+//! other rules) asks as ever.
 
 use super::passes::{Made, Said};
 use super::waf::{unix_now, Waf};
-use super::{full, Body, Edge};
+use super::{Body, Edge};
 use crate::expr::ReqInfo;
 use crate::store::ZoneSnap;
-use bytes::Bytes;
 use hyper::header::HeaderValue;
 use hyper::{Request, Response};
 use serde::{Deserialize, Serialize};
@@ -49,8 +50,6 @@ use uuid::Uuid;
 /// On what one node asks another: `<unix secs> <may or did> <record>
 /// <visitor address> <reconnect_seconds> <signature>`.
 pub(super) const REOPEN_HEADER: &str = "fucf-edge-reopen";
-/// With a yes: the visitor's place in the other family, where it is known.
-const OTHER_HEADER: &str = "fucf-edge-reopen-other";
 /// The longest `reconnect_seconds` of a rule.
 pub const MAX_RECONNECT: u32 = 3600;
 /// How long a check carries, however often the WebSocket comes back.
@@ -61,6 +60,12 @@ const SKEW: u64 = 5;
 const BEAT: Duration = Duration::from_secs(30);
 /// The most records: past it, a WebSocket that breaks needs a check.
 const MAX_OPEN: usize = 50_000;
+/// The most broken ones of one place: the oldest go first.
+const MAX_BROKEN: usize = 16;
+/// How many WebSockets of a rule (one a tab) one browser's cookie names.
+const MOST_BACKS: usize = 3;
+/// Changes are written down together, this long after the first.
+const SOON: Duration = Duration::from_secs(1);
 /// A page whose WebSocket was refused waits this long for a node that does not say (it may be restarting).
 const PATIENCE: Duration = Duration::from_secs(8);
 
@@ -89,6 +94,8 @@ struct Record {
     v6: Option<IpAddr>,
     /// Nobody comes back after this, whatever happened.
     until: u64,
+    /// The rule's `reconnect_seconds` when it was let in.
+    within: u32,
     /// Since when it is not open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ended: Option<u64>,
@@ -96,7 +103,7 @@ struct Record {
 
 impl Record {
     fn over(&self, now: u64) -> bool {
-        self.until <= now || self.ended.is_some_and(|at| at + u64::from(MAX_RECONNECT) <= now)
+        self.until <= now || self.ended.is_some_and(|at| at + u64::from(self.within) <= now)
     }
 }
 
@@ -160,7 +167,7 @@ impl Reopen {
         loop {
             let any = !self.open.lock().unwrap().is_empty();
             tokio::select! {
-                _ = self.changed.notified() => tokio::time::sleep(Duration::from_millis(500)).await,
+                _ = self.changed.notified() => tokio::time::sleep(SOON).await,
                 _ = tokio::time::sleep(BEAT), if any => {}
             }
             let me = self.clone();
@@ -170,13 +177,19 @@ impl Reopen {
 
     /// A WebSocket of the visitor at `ip` is let in.
     /// (`other`: their place in the other family, where the one before knew it.)
-    fn begin(&self, ip: IpAddr, other: Option<IpAddr>, until: u64) -> Option<Uuid> {
+    fn begin(&self, ip: IpAddr, other: Option<IpAddr>, until: u64, within: u32) -> Option<Uuid> {
         let (id, now) = (Uuid::new_v4(), unix_now());
-        let mut record = Record { v4: None, v6: None, until, ended: None };
+        let mut record = Record { v4: None, v6: None, until, within, ended: None };
         for ip in [other, Some(ip)].into_iter().flatten().map(place) {
             *if ip.is_ipv6() { &mut record.v6 } else { &mut record.v4 } = Some(ip);
         }
         let mut open = self.open.lock().unwrap();
+        let ip = place(ip);
+        let mut broken: Vec<(u64, Uuid)> = open.iter().filter(|(_, r)| [r.v4, r.v6].contains(&Some(ip))).filter_map(|(id, r)| Some((r.ended?, *id))).collect();
+        broken.sort_unstable();
+        for (_, id) in broken.iter().rev().skip(MAX_BROKEN - 1) {
+            open.remove(id);
+        }
         if open.len() >= MAX_OPEN {
             open.retain(|_, r| !r.over(now));
         }
@@ -199,6 +212,11 @@ impl Reopen {
         }
         drop(open);
         self.changed.notify_one();
+    }
+
+    #[cfg(test)]
+    pub fn forget(&self, id: Uuid) {
+        self.end(id, true);
     }
 
     /// May the visitor at `ip` open it again, `within` seconds after it broke? With
@@ -273,6 +291,7 @@ impl Waf {
         info.header("cookie")
             .split(';')
             .filter_map(|c| c.trim().strip_prefix(name.as_str())?.strip_prefix('='))
+            .flat_map(|value| value.split('~'))
             .take(super::waf::MOST_TOKENS)
             .filter_map(|token| {
                 let mut parts = token.splitn(3, '.');
@@ -300,7 +319,7 @@ impl Edge {
         let give_up = tokio::time::Instant::now() + PATIENCE;
         for mut back in self.waf.backs(&zone.zone.id, rule, info) {
             loop {
-                let said = self.ask_keeper(zone, &back.made, ip, within).await;
+                let said = self.ask_keeper(zone, &back.made, ip, within, patient).await;
                 if let Some((Said::Yes, other)) = said {
                     back.other = other;
                     return Some(back);
@@ -323,10 +342,15 @@ impl Edge {
         for (rule, _) in zone.firewall.iter().filter(|(r, _)| r.reconnect_seconds > 0 && info.passes.contains(&r.meta.id)) {
             let back = info.backs.iter().find(|b| b.rule == rule.meta.id);
             let until = back.map_or(unix_now() + CHAIN, |b| b.until);
-            let Some(id) = self.waf.reopen.begin(ip, back.and_then(|b| b.other), until) else { continue };
+            let Some(id) = self.waf.reopen.begin(ip, back.and_then(|b| b.other).or(info.other_ip), until, rule.reconnect_seconds) else { continue };
             open.ids.push(id);
             let made = Made { id, node: self.waf.node_mark(&self.me()), v6: ip.is_ipv6() };
-            let value = self.waf.back_token(&zone.zone.id, &rule.meta.id, info.header("user-agent"), until, &made);
+            let mut value = self.waf.back_token(&zone.zone.id, &rule.meta.id, info.header("user-agent"), until, &made);
+            // (another tab may have one open: its place in the cookie stays)
+            for other in self.waf.backs(&zone.zone.id, &rule.meta.id, info).into_iter().filter(|b| back.is_none_or(|used| used.made != b.made)).take(MOST_BACKS - 1) {
+                value.push('~');
+                value.push_str(&self.waf.back_token(&zone.zone.id, &rule.meta.id, info.header("user-agent"), other.until, &other.made));
+            }
             let secure = if info.ssl { "; Secure" } else { "" };
             let cookie = format!("{}={value}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", cookie_name(&rule.meta.id), until.saturating_sub(unix_now()));
             cookies.extend(HeaderValue::from_str(&cookie));
@@ -347,12 +371,23 @@ impl Edge {
         }
     }
 
-    /// [`Reopen::may`] of the node that keeps the record.
-    async fn ask_keeper(&self, zone: &ZoneSnap, made: &Made, ip: IpAddr, within: u32) -> Option<(Said, Option<IpAddr>)> {
+    /// [`Reopen::may`] of the node that keeps the record; `None`: it did not
+    /// say (nor is asked again for a while, unless `patient`).
+    async fn ask_keeper(&self, zone: &ZoneSnap, made: &Made, ip: IpAddr, within: u32, patient: bool) -> Option<(Said, Option<IpAddr>)> {
         if self.waf.is_node(&made.node, &self.me()) {
             return Some(self.waf.reopen.may(made.id, ip, within));
         }
-        self.ask_keeper_at(&zone.zone.name, made, "may", ip, within).await
+        // (a node that is no more)
+        let Some((node, _)) = self.maker_of(made) else { return Some((Said::Unknown, None)) };
+        if !patient && self.waf.passes.missed_lately(&node) {
+            return None;
+        }
+        let said = self.ask_keeper_at(&zone.zone.name, made, "may", ip, within).await;
+        match said {
+            None => self.waf.passes.miss(&node),
+            Some(_) => self.waf.passes.answers(&node),
+        }
+        said
     }
 
     /// `None`: it did not say.
@@ -360,8 +395,7 @@ impl Edge {
         let (_, addr) = self.maker_of(made)?;
         let f = [super::tunnel::unix().to_string(), what.to_string(), made.id.simple().to_string(), ip.to_string(), within.to_string()];
         let signature = super::tunnel::sign(self.tunnels.key2.get()?, &["edge-reopen", &f[0], &f[1], &f[2], &f[3], &f[4]]);
-        let (said, headers) = self.ask_node(addr, zone_name, REOPEN_HEADER, format!("{} {signature}", f.join(" "))).await?;
-        Some((said, headers.get(OTHER_HEADER).and_then(|v| v.to_str().ok()?.parse().ok())))
+        self.ask_node(addr, zone_name, REOPEN_HEADER, format!("{} {signature}", f.join(" "))).await
     }
 
     /// Another node asks about a WebSocket this one let in ([`REOPEN_HEADER`]):
@@ -383,12 +417,7 @@ impl Edge {
             }
             _ => return None,
         };
-        let mut resp = Response::new(full(Bytes::new()));
-        resp.headers_mut().insert(super::passes::ANSWER_HEADER, said.header());
-        if let Some(v) = other.and_then(|ip| HeaderValue::from_str(&ip.to_string()).ok()) {
-            resp.headers_mut().insert(OTHER_HEADER, v);
-        }
-        Some(resp)
+        Some(said.answer(other))
     }
 }
 
@@ -407,7 +436,7 @@ mod tests {
     #[test]
     fn who_may_open_it_again() {
         let (r, later) = (Reopen::default(), unix_now() + 1000);
-        let id = r.begin(ip("2001:db8:1:2::7"), None, later).unwrap();
+        let id = r.begin(ip("2001:db8:1:2::7"), None, later, 700).unwrap();
         // open as far as this node knows: its visitor may have lost it already
         assert_eq!(may(&r, id, ip("2001:db8:1:2::7"), 600), Said::Yes);
         assert_eq!(may(&r, id, ip("2001:db8:1:2:aaaa::9"), 600), Said::Yes, "the device took another address in its network");
@@ -416,7 +445,7 @@ mod tests {
         assert_eq!((may(&r, id, ip("198.51.100.7"), 600), may(&r, id, ip("198.51.100.8"), 600)), (Said::Yes, Said::No));
         // (and the next one knows it from the start)
         assert_eq!(r.may(id, ip("2001:db8:1:2::7"), 600), (Said::Yes, Some(ip("198.51.100.7"))));
-        let after = r.begin(ip("2001:db8:1:2::7"), Some(ip("198.51.100.7")), later).unwrap();
+        let after = r.begin(ip("2001:db8:1:2::7"), Some(ip("198.51.100.7")), later, 700).unwrap();
         assert_eq!((may(&r, after, ip("198.51.100.8"), 600), may(&r, after, ip("198.51.100.7"), 600)), (Said::No, Said::Yes));
         // broken: for so long
         r.end(id, false);
@@ -427,13 +456,13 @@ mod tests {
         r.did(id);
         assert_eq!(may(&r, id, ip("198.51.100.7"), 700), Said::Unknown);
         // closed by the visitor
-        let id = r.begin(ip("198.51.100.7"), None, later).unwrap();
+        let id = r.begin(ip("198.51.100.7"), None, later, 700).unwrap();
         r.did(id);
         assert_eq!(may(&r, id, ip("198.51.100.7"), 600), Said::Yes, "still open: not done with");
         r.end(id, true);
         assert_eq!(may(&r, id, ip("198.51.100.7"), 600), Said::Unknown);
         // the check it began with is too long ago
-        let id = r.begin(ip("198.51.100.7"), None, unix_now()).unwrap();
+        let id = r.begin(ip("198.51.100.7"), None, unix_now(), 700).unwrap();
         assert_eq!(may(&r, id, ip("198.51.100.7"), 600), Said::Unknown);
     }
 
@@ -446,7 +475,7 @@ mod tests {
         r.keep_in(path.clone());
         r.save();
         assert!(!path.exists(), "nothing to write down");
-        let (open, broken, closed) = (r.begin(at, None, unix_now() + 1000).unwrap(), r.begin(at, None, unix_now() + 1000).unwrap(), r.begin(at, None, unix_now() + 1000).unwrap());
+        let (open, broken, closed) = (r.begin(at, None, unix_now() + 1000, 700).unwrap(), r.begin(at, None, unix_now() + 1000, 700).unwrap(), r.begin(at, None, unix_now() + 1000, 700).unwrap());
         r.end(broken, false);
         r.end(closed, true);
         r.save();
@@ -455,7 +484,7 @@ mod tests {
         assert_eq!([open, broken, closed].map(|id| may(&next, id, at, 600)), [Said::Yes, Said::Yes, Said::Unknown]);
         // killed, and started again after a while: open ones ended when it last wrote
         let mut old: Written = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        old.at -= 700;
+        old.at -= 650;
         std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
         let next = Reopen::default();
         next.keep_in(path.clone());
@@ -467,5 +496,19 @@ mod tests {
         std::fs::write(&path, b"{\"at\":").unwrap();
         Reopen::default().keep_in(path);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_place_does_not_fill_it() {
+        let (r, later) = (Reopen::default(), unix_now() + 1000);
+        let (mine, other) = (ip("198.51.100.7"), ip("198.51.100.8"));
+        let (open, theirs) = (r.begin(mine, None, later, 700).unwrap(), r.begin(other, None, later, 700).unwrap());
+        r.end(theirs, false);
+        for _ in 0..100 {
+            let id = r.begin(mine, None, later, 700).unwrap();
+            r.end(id, false);
+        }
+        assert_eq!(r.open.lock().unwrap().len(), MAX_BROKEN + 2);
+        assert_eq!((may(&r, open, mine, 600), may(&r, theirs, other, 600)), (Said::Yes, Said::Yes));
     }
 }
