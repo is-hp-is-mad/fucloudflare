@@ -1377,9 +1377,24 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("accelerate mode: skipping public DNS listener on {addr}");
             continue;
         }
-        let (udp, tcp) = dns::server::bind(*addr).await?;
+        let here = dns::server::here(*addr);
+        let (udp, tcp) = match dns::server::bind(*addr).await {
+            Ok(both) => both,
+            Err(e) if !here => {
+                tracing::warn!("{e:#}; it is tried again until this machine has the address");
+                tokio::spawn(dns::server::serve_when_here(*addr, resolver.clone()));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         tracing::info!("DNS listening on {} (udp+tcp)", udp.local_addr()?);
-        dns_listeners.push(udp.local_addr()?);
+        if here {
+            dns_listeners.push(udp.local_addr()?);
+        } else {
+            // handed over by the process before: kept (going back to that one needs it), but
+            // nobody can ask it, a release's self-test included
+            tracing::warn!("this machine no longer has the address {addr}: nothing reaches DNS there");
+        }
         tokio::spawn(dns::server::serve_udp(udp, resolver.clone()));
         tokio::spawn(dns::server::serve_tcp(tcp, resolver.clone()));
     }
