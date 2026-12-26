@@ -46,12 +46,28 @@ use std::time::Duration;
 
 const PRELUDE: &str = include_str!("prelude.js");
 const WALL_LIMIT: Duration = Duration::from_secs(30);
+/// How long what `waitUntil` was given may go on after the answer (as on
+/// Cloudflare): no new wait for others starts after it, and one under way ends.
+const AFTER_ANSWER: Duration = Duration::from_secs(30);
 const LOOP_LIMIT: u64 = 20_000_000;
 const MAX_SUBREQUESTS: u32 = 50;
+/// How often one invocation may call `match`, `put` and `delete` of its
+/// caches (as on Cloudflare's paid plan).
+const MAX_CACHE_CALLS: u32 = 1000;
+/// Bytes one invocation may put into its caches, and as many it may match:
+/// past it a `put` keeps nothing and a `match` finds nothing.
+const CACHE_BYTES: usize = 4 * WORKER_BODY_LIMIT;
 /// A Worker's `fetch()` to another Worker's host runs that Worker (see
 /// `Edge::subrequest`); a chain of them stops at this many.
 pub const MAX_WORKER_DEPTH: u8 = 4;
-const MAX_CONCURRENT_WORKERS: usize = 16;
+/// Invocations at a time: one for every 16 MB of the process's memory
+/// limit, 16 to 64, 32 without one (one that waits, for a `fetch` say, costs its memory only).
+fn max_concurrent_workers() -> usize {
+    match crate::memlimit::own_limit() {
+        Some(bytes) => usize::try_from(bytes / (16 << 20)).unwrap_or(64).clamp(16, 64),
+        None => 32,
+    }
+}
 /// Bytes one invocation may hand to the host as bodies (`new Response(bytes)`,
 /// a byte request body for `fetch`). Each body is also capped at
 /// `WORKER_BODY_LIMIT`; this total keeps a loop of puts from copying one
@@ -59,7 +75,7 @@ const MAX_CONCURRENT_WORKERS: usize = 16;
 const BODY_PUT_BUDGET: usize = 4 * WORKER_BODY_LIMIT;
 
 static WORKER_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_WORKERS));
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(max_concurrent_workers()));
 
 /// Per-invocation state reachable from the host functions. A worker runs
 /// start-to-finish on one blocking thread, so a thread-local is enough.
@@ -104,6 +120,36 @@ struct State {
     /// An email handler's message (what `message.reply()` answers, see
     /// [`host_send_email`]).
     email: Option<Inbound>,
+    /// Whose `caches` the script's are (crate::edge::cacheapi), and how
+    /// often this invocation has asked them.
+    cache_scope: crate::edge::cacheapi::Scope,
+    cache_calls: u32,
+    /// Bytes its `put`s and `match`es moved (see [`CACHE_BYTES`]), and the
+    /// point in the order of purges it began at.
+    cache_put_bytes: usize,
+    cache_match_bytes: usize,
+    began: crate::edge::cache::Moment,
+    /// Hands the outcome to the one waiting for it: called with the answer
+    /// as soon as the script has one ([`host_answer`]), what `waitUntil` was
+    /// given going on after it, or with how the invocation ended.
+    deliver: Option<Deliver>,
+    /// Until when the invocation may wait for others (`fetch`, a database):
+    /// set once the answer is out, see [`AFTER_ANSWER`].
+    until: Option<std::time::Instant>,
+}
+
+type Deliver = Box<dyn FnOnce(Result<String, String>) + Send>;
+
+/// Call the invocation's [`State::deliver`], the first time.
+fn deliver(outcome: Result<String, String>) {
+    let f = STATE.with_borrow_mut(|s| {
+        let s = s.as_mut()?;
+        s.until.get_or_insert_with(|| std::time::Instant::now() + AFTER_ANSWER);
+        s.deliver.take()
+    });
+    if let Some(f) = f {
+        f(outcome);
+    }
 }
 
 impl State {
@@ -147,6 +193,9 @@ impl State {
             .filter(|_| admins)
             .map(|(name, id)| (name.clone(), hyperdrive::binding_env(id, edge.store.get_hyperdrive_config(id).as_ref())))
             .collect();
+        let zone_id = snap.edge_zone(&info.host).map(|z| z.zone.id.as_str());
+        let cache_scope = crate::edge::cacheapi::Scope::new(script, zone_id);
+        let began = edge.cache.moment();
         State {
             kv,
             d1,
@@ -170,6 +219,13 @@ impl State {
             cpu_ms,
             keeps_isolate,
             email: None,
+            cache_scope,
+            cache_calls: 0,
+            cache_put_bytes: 0,
+            cache_match_bytes: 0,
+            began,
+            deliver: None,
+            until: None,
         }
     }
 }
@@ -244,11 +300,94 @@ fn host_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
         Ok((s.edge.clone(), s.snap.clone(), s.info.clone(), s.runtime.clone(), body, s.name.clone(), s.depth))
     })?;
     let caller = crate::edge::Caller { script: &name, depth };
-    let result = runtime.block_on(edge.subrequest_from(&snap, &info, caller, &call.method, &call.url, call.headers, body));
+    let asked = edge.subrequest_from(&snap, &info, caller, &call.method, &call.url, call.headers, body);
+    let result = match STATE.with_borrow(|s| s.as_ref().and_then(|s| s.until)) {
+        None => runtime.block_on(asked),
+        Some(until) => runtime
+            .block_on(async { tokio::time::timeout_at(until.into(), asked).await })
+            .unwrap_or_else(|_| Err("the time for waitUntil() after the answer is up".into())),
+    };
     let (status, headers, data) = result.map_err(throw)?;
     let id = STATE.with_borrow_mut(|s| s.as_mut().expect("worker state").push_body(data));
     let out = serde_json::json!({ "status": status, "headers": headers, "bodyId": id });
     Ok(JsString::from(out.to_string()).into())
+}
+
+#[derive(Deserialize)]
+struct CacheCall {
+    /// The cache's name; `caches.default` has the empty one.
+    name: String,
+    url: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    #[serde(default)]
+    status: u16,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default, rename = "bodyId")]
+    body_id: Option<usize>,
+}
+
+/// A call on one of the script's caches (crate::edge::cacheapi), counted.
+fn cache_call(args: &[JsValue], ctx: &mut Context) -> JsResult<(CacheCall, Arc<Edge>, crate::edge::cacheapi::Scope)> {
+    let call: CacheCall = serde_json::from_str(&arg_string(args, ctx)?).map_err(|e| throw(e.to_string()))?;
+    STATE.with_borrow_mut(|s| {
+        let s = s.as_mut().ok_or_else(|| throw("no worker state"))?;
+        s.cache_calls += 1;
+        if s.cache_calls > MAX_CACHE_CALLS {
+            return Err(throw("too many cache API calls in one invocation"));
+        }
+        Ok((call, s.edge.clone(), s.cache_scope.clone()))
+    })
+}
+
+/// `__cacheMatch(json)`: the kept answer as `__fetch` gives one, or null.
+fn host_cache_match(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (call, edge, scope) = cache_call(args, ctx)?;
+    let runtime = STATE.with_borrow(|s| s.as_ref().map(|s| s.runtime.clone())).ok_or_else(|| throw("no worker state"))?;
+    let headers = crate::edge::header_map(&call.headers);
+    let Some((status, headers, body)) = runtime.block_on(edge.worker_cache_match(&scope, &call.name, &call.url, &headers)) else {
+        return Ok(JsValue::null());
+    };
+    let id = STATE.with_borrow_mut(|s| {
+        let s = s.as_mut().expect("worker state");
+        s.cache_match_bytes = s.cache_match_bytes.saturating_add(body.len());
+        (s.cache_match_bytes <= CACHE_BYTES).then(|| s.push_body(body))
+    });
+    let Some(id) = id else { return Ok(JsValue::null()) };
+    let out = serde_json::json!({ "status": status.as_u16(), "headers": crate::edge::worker_pairs(&headers), "bodyId": id });
+    Ok(JsString::from(out.to_string()).into())
+}
+
+/// `__cachePut(json)`: keep an answer; whether it was kept.
+fn host_cache_put(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (call, edge, scope) = cache_call(args, ctx)?;
+    let body = match (call.body, call.body_id) {
+        (Some(text), _) => Bytes::from(text),
+        (None, Some(id)) => STATE.with_borrow(|s| s.as_ref().and_then(|s| s.body(id))).ok_or_else(|| throw("unknown body"))?,
+        (None, None) => Bytes::new(),
+    };
+    // (uncompressed on the way in: what counts is what that comes to, or what it took to find that it is too much)
+    let compressed = call.headers.iter().any(|(n, _)| n == "content-encoding");
+    let (query, began, room) = STATE.with_borrow(|s| {
+        let s = s.as_ref().expect("worker state");
+        (s.info.query.clone(), s.began, CACHE_BYTES.saturating_sub(s.cache_put_bytes))
+    });
+    if body.len() > room.min(WORKER_BODY_LIMIT) {
+        return Ok(JsValue::from(false));
+    }
+    let given_bytes = body.len();
+    let given = crate::edge::cacheapi::Given { status: call.status, headers: crate::edge::header_map(&call.headers), body };
+    let took = edge.worker_cache_put(&scope, &call.name, &call.url, given, &query, began, room);
+    let cost = if took == 0 && compressed { WORKER_BODY_LIMIT } else { took.max(given_bytes) };
+    STATE.with_borrow_mut(|s| s.as_mut().expect("worker state").cache_put_bytes += cost);
+    Ok(JsValue::from(took > 0))
+}
+
+/// `__cacheDelete(json)`: whether there was one to delete.
+fn host_cache_delete(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (call, edge, scope) = cache_call(args, ctx)?;
+    Ok(JsValue::from(edge.worker_cache_delete(&scope, &call.name, &call.url)))
 }
 
 fn body_of(args: &[JsValue], ctx: &mut Context) -> JsResult<Bytes> {
@@ -300,6 +439,13 @@ fn host_body_put(_: &JsValue, args: &[JsValue], _ctx: &mut Context) -> JsResult<
         Ok(s.push_body(Bytes::from(bytes)))
     })?;
     Ok(JsValue::from(id as u32))
+}
+
+/// `__answer(json)`: the fetch handler's answer, which goes to the visitor
+/// now; the invocation goes on with what `waitUntil` was given.
+fn host_answer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    deliver(Ok(arg_string(args, ctx)?));
+    Ok(JsValue::undefined())
 }
 
 fn host_log(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -581,8 +727,12 @@ fn host_send_email(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
 }
 
 fn register_natives(ctx: &mut Context) -> Result<(), String> {
-    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 33] = [
+    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 37] = [
         (js_string!("__fetch"), 1, host_fetch),
+        (js_string!("__answer"), 1, host_answer),
+        (js_string!("__cacheMatch"), 1, host_cache_match),
+        (js_string!("__cachePut"), 1, host_cache_put),
+        (js_string!("__cacheDelete"), 1, host_cache_delete),
         (js_string!("__bodyText"), 1, host_body_text),
         (js_string!("__bodyBytes"), 1, host_body_bytes),
         (js_string!("__textBytes"), 1, host_text_bytes),
@@ -742,6 +892,10 @@ struct Output {
     body: Option<String>,
     #[serde(rename = "bodyId")]
     body_id: Option<usize>,
+    /// The script threw this after `ctx.passThroughOnException()`: the
+    /// origin answers instead.
+    #[serde(default, rename = "passThrough")]
+    pass_through: Option<String>,
 }
 
 fn global_string(ctx: &mut Context, name: JsString) -> Option<String> {
@@ -863,6 +1017,7 @@ fn invoke(script: &WorkerScript, handler: Handler, input: String, env: String, c
         (js_string!("__bodyBase"), JsValue::from(base as f64)),
         (js_string!("__out"), JsValue::undefined()),
         (js_string!("__err"), JsValue::undefined()),
+        (js_string!("__settled"), JsValue::undefined()),
     ] {
         global.set(name, value, true, ctx).map_err(|e| e.to_string())?;
     }
@@ -876,7 +1031,9 @@ fn invoke(script: &WorkerScript, handler: Handler, input: String, env: String, c
         return Err(err);
     }
     let out = global_string(ctx, js_string!("__out")).ok_or_else(|| format!("the {} handler never settled", handler.name()))?;
-    if let Some(key) = key.filter(|_| cpu::reusable(&iso.ctx, cpu_ms)) {
+    // (one with work of `waitUntil` left that never ends is not kept: it would go on inside the next invocation)
+    let settled = ctx.global_object().get(js_string!("__settled"), ctx).is_ok_and(|v| v.to_boolean());
+    if let Some(key) = key.filter(|_| settled && cpu::reusable(&iso.ctx, cpu_ms)) {
         // what this invocation's bodies took of the numbers (crate::workers::isolate)
         let taken = STATE.with_borrow(|s| s.as_ref().map_or(0, |s| s.bodies.len()));
         iso.next_body = base + taken.max(1);
@@ -944,8 +1101,19 @@ async fn run_handler<T: Send + 'static>(
         thread_key.as_ref(),
         Box::new(move || {
             let _slot = slot;
+            let mut state = state;
+            state.deliver = Some(Box::new(move |out| {
+                let _ = tx.send(out.and_then(finish));
+            }));
             let _state = InstalledState::install(state);
-            let _ = tx.send(invoke(&script, handler, input, env, cpu_ms, key.as_ref()).and_then(finish));
+            let out = invoke(&script, handler, input, env, cpu_ms, key.as_ref());
+            if let Err(why) = &out {
+                // (once the answer is out, only the log hears of it)
+                if STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.deliver.is_none())) {
+                    tracing::warn!(worker = %script.name, "waitUntil() was stopped: {why}");
+                }
+            }
+            deliver(out);
         }),
     );
     match tokio::time::timeout(WALL_LIMIT, rx).await {
@@ -1005,6 +1173,7 @@ pub async fn run_at(
     })
     .to_string();
     let name = script.name.clone();
+    let origin = (edge.clone(), snap.clone(), info.clone(), body.clone());
     let mut state = State::new(edge, snap, &script, info, vec![body]);
     state.depth = depth;
     let failed = |why: String| {
@@ -1017,6 +1186,16 @@ pub async fn run_at(
         Err(e) => return Err(failed(e.to_string())),
         Ok(x) => x,
     };
+    if let Some(why) = out.pass_through {
+        let (edge, snap, info, body) = origin;
+        return match edge.past_the_worker(&snap, info, body).await {
+            Some(answer) => {
+                tracing::warn!(worker = %name, "worker failed, passed through to the origin: {why}");
+                answer
+            }
+            None => Err(failed(why)),
+        };
+    }
     if body.len() > WORKER_BODY_LIMIT {
         return Err(failed("response body too large".into()));
     }
@@ -1896,6 +2075,188 @@ mod tests {
             }
             Err(e) => (e.status, hyper::HeaderMap::new(), Bytes::new()),
         }
+    }
+
+    /// `GET url` to `script`: the status and body, or the error's status.
+    fn get(rt: &tokio::runtime::Runtime, edge: &Arc<Edge>, store: &Arc<crate::store::Store>, script: &Arc<WorkerScript>, url: &str) -> (u16, hyper::HeaderMap, String) {
+        let uri: hyper::Uri = url.parse().unwrap();
+        let info = ReqInfo {
+            method: "GET".into(), host: uri.host().unwrap().into(), path: uri.path().into(), query: uri.query().unwrap_or("").into(), ssl: true, ..Default::default()
+        };
+        match rt.block_on(run(edge.clone(), store.snapshot(), script.clone(), info, Bytes::new())) {
+            Ok(resp) => {
+                let (parts, body) = resp.into_parts();
+                let bytes = rt.block_on(http_body_util::BodyExt::collect(body)).unwrap().to_bytes();
+                (parts.status.as_u16(), parts.headers, String::from_utf8_lossy(&bytes).into_owned())
+            }
+            Err(e) => (e.status, hyper::HeaderMap::new(), String::new()),
+        }
+    }
+
+    /// The Worker of the user's report: what `caches.default` keeps is given
+    /// again until it expires, its body every time.
+    #[test]
+    fn caches_default_keeps_an_answer_for_as_long_as_it_says() {
+        let (dir, store, edge) = test_edge("cacheapi");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let src = r#"
+            let n = 0;
+            export default {
+              async fetch(request, env, ctx) {
+                const cache = caches.default;
+                const key = new Request(request.url, { method: "GET" });
+                const hit = await cache.match(key);
+                if (hit) return hit;
+                const resp = new Response(`generated ${Math.random()} ${n++}`, {
+                  headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=2" },
+                });
+                ctx.waitUntil(cache.put(key, resp.clone()));
+                return resp;
+              },
+            };"#;
+        let script = script_named("cached", src);
+        // (what `waitUntil` was given goes on after the answer: a moment for it)
+        let ask = |script: &Arc<WorkerScript>, url: &str| {
+            let r = get(&rt, &edge, &store, script, url);
+            std::thread::sleep(Duration::from_millis(100));
+            r
+        };
+        let first = ask(&script, "https://t.example/test");
+        assert_eq!(first.0, 200);
+        assert!(!first.1.contains_key("cf-cache-status"));
+        let again = ask(&script, "https://t.example/test");
+        assert_eq!((again.0, &again.2), (200, &first.2));
+        assert_eq!(again.1["cf-cache-status"], "HIT");
+        assert!(!again.1.contains_key("fcf-cache-status"));
+        assert_eq!(ask(&script, "https://t.example/test").2, first.2, "a body is read as often as it is asked for");
+        assert_ne!(ask(&script, "https://t.example/other").2, first.2);
+        // another script, another owner, the same script made anew: none of them sees it
+        let mut other = (*script).clone();
+        other.name = "cached-too".into();
+        assert_ne!(ask(&Arc::new(other), "https://t.example/test").2, first.2);
+        let mut other = (*script).clone();
+        other.owner = Some("u1".into());
+        assert_ne!(ask(&Arc::new(other), "https://t.example/test").2, first.2);
+        let mut other = (*script).clone();
+        other.created_on = "later".into();
+        assert_ne!(ask(&Arc::new(other), "https://t.example/test").2, first.2);
+        // a purge of its URL takes it, as it takes the zone's own copies
+        let other = ask(&script, "https://t.example/other").2;
+        assert_eq!(edge.cache.purge_urls("", &["t.example/other".to_string()], false), 1);
+        assert_ne!(ask(&script, "https://t.example/other").2, other);
+        std::thread::sleep(Duration::from_millis(2100));
+        assert_ne!(ask(&script, "https://t.example/test").2, first.2, "it expired");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The corners of the Cache API, each as Cloudflare has it.
+    #[test]
+    fn the_cache_api_refuses_drops_and_cuts_what_cloudflare_does() {
+        let (dir, store, edge) = test_edge("cacheapi2");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let src = r#"
+            const oops = async (f) => { try { await f(); return "no error"; } catch (e) { return e.name + ": " + e.message; } };
+            export default { async fetch(request) {
+              const out = {};
+              const c = await caches.open("mine"), d = caches.default;
+              const url = "https://keys.example/a?b=1#frag";
+              const ok = (h, body = "0123456789", status = 200) => new Response(body, { status, headers: { "cache-control": "max-age=60", ...h } });
+              out.before = (await c.match(url)) === undefined;
+              out.put = await c.put(url, ok({ etag: '"v1"', "cache-tag": "t1", "x-a": "1" }));
+              const hit = await c.match("https://keys.example/a?b=1");
+              out.hit = [hit.status, await hit.text(), hit.headers.get("x-a"), hit.headers.get("cache-tag"), hit.headers.get("cf-cache-status")];
+              out.default = (await d.match(url)) === undefined;
+              out.named = (await (await caches.open("")).match(url)) === undefined;
+              const part = await c.match(new Request(url, { headers: { range: "bytes=2-4" } }));
+              out.range = [part.status, await part.text(), part.headers.get("content-range")];
+              const same = await c.match(new Request(url, { headers: { "if-none-match": '"v1"' } }));
+              out.conditional = [same.status, await same.text()];
+              out.post = [(await c.match(new Request(url, { method: "POST" }))) === undefined,
+                (await c.match(new Request(url, { method: "POST" }), { ignoreMethod: true })).status];
+              out.errors = [
+                await oops(() => c.put(new Request(url, { method: "POST" }), ok())),
+                await oops(() => c.put(url, ok({}, "x", 206))),
+                await oops(() => c.put(url, ok({ vary: "accept, *" }))),
+                await oops(async () => { const r = ok(); await r.text(); await c.put(url, r); }),
+                await oops(() => new Cache()),
+              ];
+              const kept = async (h, status) => { const u = "https://keys.example/" + Math.random(); await d.put(u, ok(h, "x", status)); return (await d.match(u)) !== undefined; };
+              out.kept = [await kept({}), await kept({ "cache-control": "" }), await kept({ "cache-control": "no-store" }), await kept({ "cache-control": "private" }),
+                await kept({ "set-cookie": "a=b" }), await kept({ "set-cookie": "a=b", "cache-control": "private=Set-Cookie, max-age=9" }), await kept({ vary: "accept" })];
+              out.delete = [await c.delete(new Request(url, { method: "PUT" })), await c.delete(url), await c.delete(url), (await c.match(url)) === undefined];
+              const bytes = new Uint8Array([0, 255, 128, 10]);
+              await d.put("https://keys.example/bytes", new Response(bytes, { headers: { "cache-control": "max-age=60" } }));
+              out.bytes = [...new Uint8Array(await (await d.match("https://keys.example/bytes")).arrayBuffer())];
+              // a 304 is no answer to keep; a compressed one is kept without the compression
+              await d.put("https://keys.example/304", new Response(null, { status: 304, headers: { "cache-control": "max-age=60" } }));
+              out.notModified = (await d.match("https://keys.example/304")) === undefined;
+              const gz = Uint8Array.fromBase64("H4sIAAAAAAAAA8tIzcnJBwCGphA2BQAAAA==");
+              await d.put("https://keys.example/gz", new Response(gz, { headers: { "content-encoding": "gzip", etag: '"a"' } }));
+              const plain = await d.match("https://keys.example/gz");
+              out.gzip = [await plain.text(), plain.headers.get("content-encoding"), plain.headers.get("etag")];
+              await d.put("https://keys.example/bad", new Response("not gzip", { headers: { "content-encoding": "gzip" } }));
+              out.bad = (await d.match("https://keys.example/bad")) === undefined;
+              return Response.json(out);
+            } };"#;
+        let (status, _, body) = get(&rt, &edge, &store, &script_named("corners", src), "https://t.example/");
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "before": true,
+                "hit": [200, "0123456789", "1", null, "HIT"],
+                "default": true,
+                "named": true,
+                "range": [206, "234", "bytes 2-4/10"],
+                "conditional": [304, ""],
+                "post": [true, 200],
+                "errors": [
+                    "TypeError: Cannot cache response to non-GET request.",
+                    "TypeError: Cannot cache response to a range request (206 Partial Content).",
+                    "TypeError: Cannot cache response with 'Vary: *' header.",
+                    "TypeError: Body has already been used",
+                    "TypeError: Illegal constructor",
+                ],
+                "kept": [true, true, false, false, false, true, true],
+                "delete": [false, true, false, true],
+                "bytes": [0, 255, 128, 10],
+                "notModified": true,
+                "gzip": ["hello", null, "W/\"a\""],
+                "bad": true,
+            }),
+            "{v:#}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failing_wait_until_costs_no_answer_and_pass_through_asks_the_origin() {
+        let (dir, store, edge) = test_edge("waituntil");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(store.set_worker_limits_async(|l| l.changed(&serde_json::json!({ "admin_cpu_ms": 200 })).map_err(crate::store::StoreError::Invalid))).unwrap();
+        let src = r#"export default { async fetch(request, env, ctx) {
+            ctx.passThroughOnException;
+            ctx.waitUntil(Promise.reject(new Error("late")));
+            ctx.waitUntil((async () => { ctx.waitUntil(caches.default.put("https://k.example/", new Response("kept"))); })());
+            return new Response("fine");
+        } };"#;
+        let (status, _, body) = get(&rt, &edge, &store, &script_named("late", src), "https://t.example/");
+        assert_eq!((status, body.as_str()), (200, "fine"));
+        // work that never ends, or runs over the limit, after the answer is there: the answer stands
+        for tail in ["new Promise(() => {})", "(async () => { await null; for (;;) await null; })()"] {
+            let src = format!("let n = 0;\nexport default {{ fetch(request, env, ctx) {{ ctx.waitUntil({tail}); return new Response('fine ' + ++n); }} }};");
+            let script = script_named("tail", &src);
+            let started = std::time::Instant::now();
+            for _ in 0..2 {
+                let (status, _, body) = get(&rt, &edge, &store, &script, "https://t.example/");
+                assert_eq!((status, body.as_str()), (200, "fine 1"), "{tail}: and its context is not kept");
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "the visitor does not wait for it");
+        }
+        let thrown = r#"export default { fetch(request, env, ctx) { throw new Error("no"); } };"#;
+        assert_eq!(get(&rt, &edge, &store, &script_named("thrown", thrown), "https://t.example/").0, 500);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Run the scheduled handler of `src` as a script of `owner`: its error,

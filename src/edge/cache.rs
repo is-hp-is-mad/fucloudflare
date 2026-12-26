@@ -129,6 +129,17 @@ fn stated_lifetime(headers: &HeaderMap) -> Option<u64> {
     secs("s-maxage").or(secs("max-age")).or_else(|| expires_in(headers).filter(|_| !targeted(headers)))
 }
 
+/// Do the headers forbid keeping the answer (`no-store`, `private`, `no-cache`)?
+pub(super) fn forbids(headers: &HeaderMap) -> bool {
+    directives(headers).iter().any(|(k, _)| matches!(k.as_str(), "no-store" | "private" | "no-cache"))
+}
+
+/// What is left of the lifetime the answer states, the caches it came
+/// through taken off; `None` when it states none.
+pub(super) fn lifetime_left(headers: &HeaderMap) -> Option<u64> {
+    stated_lifetime(headers).map(|t| t.saturating_sub(given_age(headers)))
+}
+
 /// What to do with an origin response.
 #[derive(Debug, PartialEq)]
 pub enum Decision {
@@ -1048,7 +1059,7 @@ impl Cache {
         self.reserve().map(Reserve::usage)
     }
 
-    pub(super) fn memory_get(&self, key: &str) -> Option<Arc<Entry>> {
+    pub(crate) fn memory_get(&self, key: &str) -> Option<Arc<Entry>> {
         let mut inner = self.inner.lock().unwrap();
         inner.clock += 1;
         let now = inner.clock;
@@ -1198,6 +1209,18 @@ impl Cache {
     /// [`Cache::put_exact`] of an answer asked for at `moment`.
     pub fn put_exact_since(&self, key: String, entry: Entry, moment: Moment) -> Kept {
         if self.memory_put(key, Arc::new(entry), false, moment, true) { Kept::Yes } else { Kept::Purged }
+    }
+
+    /// [`Cache::put_exact_since`] in memory alone: not on disk, so that a
+    /// script that keeps a great deal pushes nothing of others off it, and
+    /// what [`Cache::remove`] took does not come back from a write under way.
+    /// One too large for memory is not kept; what was under `key` is gone.
+    pub fn put_in_memory(&self, key: String, entry: Entry, moment: Moment) -> bool {
+        if slot_size(&key, &entry) > self.max_bytes {
+            self.remove(&key);
+            return false;
+        }
+        self.memory_put(key, Arc::new(entry), false, moment, false)
     }
 
     /// Keep `entry`, asked for at `moment`, in memory, protected or on

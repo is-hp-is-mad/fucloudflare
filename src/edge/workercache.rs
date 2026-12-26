@@ -37,6 +37,11 @@ pub(super) fn on(script: &WorkerScript) -> bool {
     script.cache_options.as_ref().is_some_and(|c| c.enabled)
 }
 
+/// On an answer the origin gave in place of a script that threw
+/// ([`Edge::past_the_worker`]).
+#[derive(Clone, Copy)]
+pub(crate) struct PassedThrough;
+
 /// What to do with an answer of the script, and why it is not kept.
 fn judge(path: &str, status: StatusCode, headers: &HeaderMap, keyed: &[String]) -> (Decision, &'static str) {
     if !cache::targeted(headers) && !cache::says_public(headers) {
@@ -162,6 +167,13 @@ pub(super) async fn answer(edge: &Arc<Edge>, snap: &Arc<Snapshot>, zone: &ZoneSn
         return Ok(given(cached_response(&entry, &method, &conditional, "STALE")));
     }
     let resp = outcome?;
+    // the script threw and the origin answered instead (`passThroughOnException`): that is
+    // no answer of the script's to keep, and it may be of any size
+    if resp.extensions().get::<PassedThrough>().is_some() {
+        let mut resp = super::as_asked(resp, &method, &conditional);
+        finish(&mut resp, "DYNAMIC", Some("worker"));
+        return Ok(resp);
+    }
     let (parts, body) = resp.into_parts();
     // (a Worker's answer is in memory already, whole)
     let body = body.collect().await.map_err(|e| EdgeError::new(500, "Worker threw exception", format!("reading the Worker's answer: {e}")))?.to_bytes();
