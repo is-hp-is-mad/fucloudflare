@@ -38,6 +38,7 @@ pub mod openapi;
 pub mod passes;
 pub mod reopen;
 pub mod pageshield;
+pub mod pentestguard;
 pub mod passthrough;
 pub mod prefetch;
 pub mod probe;
@@ -52,6 +53,7 @@ pub mod reserve;
 pub mod scrape;
 pub mod scrapelimit;
 pub mod secstats;
+pub mod signin;
 pub mod signedurl;
 pub mod stats;
 pub mod tls;
@@ -1121,6 +1123,8 @@ struct Seen {
     method: Method,
     asn: u32,
     user_agent: String,
+    /// A page in the answer gets it (crate::edge::pentestguard).
+    notice: Option<pentestguard::Notice>,
 }
 
 /// Counts the body bytes handed to the client and books them every
@@ -1340,6 +1344,53 @@ where
         }
     }
     Ok((chunks, None))
+}
+
+/// The end of a body that broke off.
+struct BrokenOff(Option<BoxError>);
+
+impl hyper::body::Body for BrokenOff {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        std::task::Poll::Ready(self.0.take().map(Err))
+    }
+}
+
+/// How far [`read_page`] got.
+enum Read {
+    All,
+    /// It is longer than the limit, or was not there in time: the rest of it.
+    More(Body),
+    Broken(BoxError),
+}
+
+/// What there is of a body within `limit` bytes and the time given, and what comes after it.
+async fn read_page(mut body: Body, limit: usize, within: Option<Duration>) -> (Vec<Bytes>, Read) {
+    let until = within.map(|w| tokio::time::Instant::now() + w);
+    let (mut chunks, mut size) = (Vec::new(), 0);
+    loop {
+        let frame = match until {
+            Some(until) => match tokio::time::timeout_at(until, body.frame()).await {
+                Ok(frame) => frame,
+                Err(_) => return (chunks, Read::More(body)),
+            },
+            None => body.frame().await,
+        };
+        match frame {
+            None => return (chunks, Read::All),
+            Some(Err(e)) => return (chunks, Read::Broken(e)),
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    size += data.len();
+                    chunks.push(data);
+                    if size > limit {
+                        return (chunks, Read::More(body));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Does `If-Range` name the version these headers describe? Only by strong
@@ -3377,7 +3428,16 @@ impl Edge {
             let from_node = hopped && is_node;
             // a sign-in with a password, where a rule of the panel's zone asks for the human check:
             // asked for once, by the node the visitor came to
+            let mut notice = None;
             if !direct && !from_node {
+                let snap = self.store.snapshot();
+                if let Some(zone) = snap.host_zone(&host).filter(|z| !z.zone.paused) {
+                    notice = pentestguard::Notice::of(&zone.zone.settings, &host, req.method(), req.headers());
+                    if let Some(mut resp) = self.panel_guard(zone, &req, ip, ssl, &host, ray) {
+                        resp.extensions_mut().extend(notice.map(|n| { let mut e = hyper::http::Extensions::new(); e.insert(n); e }).unwrap_or_default());
+                        return Ok(resp);
+                    }
+                }
                 if let Some(resp) = self.panel_sign_in(&req, ip, ssl, &host, ray).await {
                     return Ok(resp);
                 }
@@ -3459,6 +3519,9 @@ impl Edge {
                 parts.headers.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
             }
             parts.extensions.insert(OffersHttp3(host));
+            if let Some(notice) = notice {
+                parts.extensions.insert(notice);
+            }
             return Ok(Response::from_parts(parts, streaming(body)));
         }
 
@@ -3528,7 +3591,10 @@ impl Edge {
             method: req.method().clone(),
             asn: u32::try_from(info.asn).unwrap_or(0),
             user_agent: reqlog::clip(info.header("user-agent"), reqlog::UA_MAX).to_string(),
+            // (a node that asks for its cache keeps the site's page and puts it in itself)
+            notice: if zone.zone.paused || internal { None } else { pentestguard::Notice::of(settings, &info.host, req.method(), req.headers()) },
         });
+        info.sign_in = signin::at_the_site(&snap, zone, &info);
         // the query as the visitor sent it: where an Access sign-in returns to
         let asked_query = info.query.clone();
         // a signed URL (crate::edge::signedurl), checked on the URL as the visitor
@@ -3669,6 +3735,16 @@ impl Edge {
                 }
             };
             let skipped = verdict == Verdict::Skipped;
+            // a risky visitor confirms first that they are not testing the site for holes
+            // (crate::edge::pentestguard), on the page of the check where one waits for them
+            let confirm = (!internal && matches!(verdict, Verdict::Pass | Verdict::Challenge { .. }))
+                .then(|| pentestguard::asks(&self.waf, &zone.zone.id, settings, &info, waf::unix_now()))
+                .flatten()
+                .map(|risk| {
+                    self.waf.log(zone, &info, ray, pentestguard::SOURCE, (risk.rule(), &risk.explain(&info)), "confirm");
+                    // (the address as the visitor asked for it, a signed one's signature too)
+                    pentestguard::Ask::new(&self.waf, &zone.zone.id, &info, &asked_query, waf::unix_now())
+                });
             // what a request stopped by the rules gets
             let refusal = |verdict: Verdict| match verdict {
                 Verdict::Pass | Verdict::Skipped => None,
@@ -3690,7 +3766,7 @@ impl Edge {
                     let once = once.as_deref();
                     // a page load gets the page; fetch / XHR / API clients a JSON answer the injected script settles
                     let page = if challenge::is_navigation(&headers) {
-                        challenge::page_at(&self.waf, &zone.zone.id, ip, &ua, click, &ray, page_lang, &colo, level, once, None)
+                        challenge::page_at(&self.waf, &zone.zone.id, ip, &ua, click, &ray, page_lang, &colo, level, once, None, confirm.as_ref())
                     } else {
                         let back = if info.query.is_empty() { info.path.clone() } else { format!("{}?{}", info.path, info.query) };
                         challenge::for_script(&self.waf, &zone.zone.id, ip, &ua, click, level, &ray, once, &back)
@@ -3698,7 +3774,10 @@ impl Edge {
                     Some(page)
                 }
             };
-            let mut stopped = refusal(verdict);
+            let mut stopped = match (&verdict, &confirm) {
+                (Verdict::Pass, Some(ask)) => Some(pentestguard::page(ask, ray, page_lang, &self.here().colo)),
+                _ => refusal(verdict),
+            };
             // who read too many pages (crate::edge::scrapelimit): stopped where there are only pages to
             // be had, else kept from the answer if it is one
             if stopped.is_none() && !skipped && !internal {
@@ -4007,18 +4086,25 @@ const INJECT_LIMIT: usize = 4 << 20;
 /// What goes in: [`SCRIPT_TAG`] (see [`with_script`]), Scrape Shield's
 /// changes and the Web Analytics beacon ([`scrape::Pages::rewrite_with`]).
 async fn rewrite_page(resp: Response<Body>, change: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Response<Body> {
+    rewrite_page_within(resp, None, change).await
+}
+
+/// The same, for a page that is there `within` that time: one that takes
+/// longer (it is sent as it is made, or never ends) goes on as it comes, unchanged.
+async fn rewrite_page_within(resp: Response<Body>, within: Option<Duration>, change: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Response<Body> {
     let html = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/html"));
     let encoding = resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).map(|e| e.trim().to_ascii_lowercase()).unwrap_or_default();
     if !html || !matches!(encoding.as_str(), "" | "identity" | "gzip" | "x-gzip" | "deflate" | "br" | "zstd") {
         return resp;
     }
     let (mut parts, body) = resp.into_parts();
-    let chunks = match read_up_to(body, INJECT_LIMIT).await {
-        Ok((chunks, None)) => chunks,
-        Ok((chunks, Some(rest))) => return Response::from_parts(parts, Prefixed { head: chunks.into(), rest }.boxed()),
-        Err(e) => {
+    let chunks = match read_page(body, INJECT_LIMIT, within).await {
+        (chunks, Read::All) => chunks,
+        (chunks, Read::More(rest)) => return Response::from_parts(parts, Prefixed { head: chunks.into(), rest }.boxed()),
+        (chunks, Read::Broken(e)) => {
             tracing::debug!("reading a page to rewrite: {e}");
-            return Response::from_parts(parts, full(Bytes::new()));
+            // as far as it came, then broken off as it was: never passed off as the whole page
+            return Response::from_parts(parts, Prefixed { head: chunks.into(), rest: BrokenOff(Some(e)) }.boxed());
         }
     };
     let raw: Vec<u8> = chunks.concat();
@@ -4087,7 +4173,21 @@ impl Edge {
         sealed && cgi::is_fucf_node(ip, &self.store.snapshot().nodes)
     }
 
-    /// The human check before a sign-in with a password at the panel. The panel's name is no
+    /// A risky visitor who opens the panel confirms first, as on any site of its zone
+    /// (crate::edge::pentestguard). `None`: go on.
+    fn panel_guard(&self, zone: &ZoneSnap, req: &Request<Body>, ip: IpAddr, ssl: bool, host: &str, ray: &str) -> Option<Response<Body>> {
+        if req.method() != Method::GET || !challenge::is_navigation(req.headers()) || cgi::is_fucf_node(ip, &self.store.snapshot().nodes) {
+            return None;
+        }
+        let info = self.visitor_info(req, ip, ssl, host.to_string());
+        let risk = pentestguard::asks(&self.waf, &zone.zone.id, &zone.zone.settings, &info, waf::unix_now())?;
+        self.waf.log(zone, &info, ray, pentestguard::SOURCE, (risk.rule(), &risk.explain(&info)), "confirm");
+        let ask = pentestguard::Ask::new(&self.waf, &zone.zone.id, &info, &info.query, waf::unix_now());
+        Some(pentestguard::page(&ask, ray, Lang::from_headers(req.headers()), &self.here().colo))
+    }
+
+    /// The human check before a sign-in with a password at the panel, by a rule of the zone or
+    /// without one (crate::edge::signin). The panel's name is no
     /// site of a zone: the zone's rules do not see its requests, so that none of them can lock
     /// its owner out. This one endpoint is the exception, and only for rules that challenge
     /// (a passkey, single sign-on and an API token never meet them). `None`: go on.
@@ -4103,6 +4203,8 @@ impl Edge {
         let zone = snap.host_zone(host).filter(|z| !z.zone.paused)?;
         let mut info = self.visitor_info(req, ip, ssl, host.to_string());
         info.path = SIGN_IN.to_string();
+        // the check that is there without a rule (crate::edge::signin)
+        info.sign_in = info.method.eq_ignore_ascii_case("POST") && !snap.deployment.sign_in_check_off;
         let mut looks = 0;
         let verdict = loop {
             let checked = self.waf.look_challenges(zone, &info, ray);
@@ -4428,6 +4530,12 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Requ
     };
     let zone_of = seen.as_ref().map(|s| (s.zone_id.as_str(), s.host.as_str()));
     let resp = errpages::apply(&edge, resp, browser, zone_of, peer.ip().to_canonical(), &ray).await;
+    // the last thing done to a page: the notice for who tests sites for holes (the panel's comes with its answer)
+    let notice = seen.as_ref().and_then(|s| s.notice.clone()).or_else(|| resp.extensions().get::<pentestguard::Notice>().cloned());
+    let resp = match notice {
+        Some(notice) => pentestguard::put(resp, &notice).await,
+        None => resp,
+    };
     // HTTP/3 is on offer where it works: through the front for the names its
     // certificate covers, else on our own QUIC listener. For the sites of a
     // zone that has it switched on, and for the panel.

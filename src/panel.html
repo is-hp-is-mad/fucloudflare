@@ -2030,9 +2030,9 @@ const RULES = {
       { k: "session_minutes", label: "会话时长（分钟，1–30）", type: "number", min: 1, max: 30, def: 5, hint: "访客最后一次打开页面后，名额保留这么久" },
       DESC, { k: "enabled", label: "启用", type: "check", def: true }] },
 };
-const TONE = { block: "bad", js_challenge: "warn", managed_challenge: "warn", skip: "ok" };
-const ACT = { block: "拦截", js_challenge: "JS 质询", managed_challenge: "人机验证", log: "仅记录", skip: "放行", challenge: "质询", allow: "放行" };
-const SRC = { firewall: "防火墙", waf: "托管 WAF", managed: "托管 WAF", origin: "回源错误", rate_limit: "限速", ratelimit: "限速", api_shield: "API Shield", vuln_patch: "漏洞虚拟补丁", security_level: "安全级别", bot_fight: "自动质询可疑请求", scraping: "抓取限制", ai_bots: "AI 爬虫" };
+const TONE = { block: "bad", js_challenge: "warn", managed_challenge: "warn", skip: "ok", confirm: "warn", confirmed: "ok" };
+const ACT = { block: "拦截", js_challenge: "JS 质询", managed_challenge: "人机验证", log: "仅记录", skip: "放行", challenge: "质询", allow: "放行", confirm: "要求确认", confirmed: "已确认" };
+const SRC = { firewall: "防火墙", sign_in: "登录验证", pentest_guard: "反渗透保护", waf: "托管 WAF", managed: "托管 WAF", origin: "回源错误", rate_limit: "限速", ratelimit: "限速", api_shield: "API Shield", vuln_patch: "漏洞虚拟补丁", security_level: "安全级别", bot_fight: "自动质询可疑请求", scraping: "抓取限制", ai_bots: "AI 爬虫" };
 function colFmt(k, f) {
   if (k === "expression") return r => (r.expression ? `<code class="expr">${esc(r.expression)}</code>` : '<span class="hint">全部请求</span>');
   if (k === "enabled") return r => (r.enabled ? '<span class="st ok">启用</span>' : '<span class="st">停用</span>');
@@ -2367,6 +2367,39 @@ function scrapeLimitHtml(r) {
   ], [...by.values()], null, "", "scraping") : '<p class="hint">现在没有谁被限制。</p>'));
 }
 // </scrape-limit>
+// <pentest-guard>
+// The pentest guard (src/edge/pentestguard.rs): the zone's switch, what single host names say instead, and the names
+// to choose from, which are those with a proxied record and those that have a choice of their own already
+const guardOwn = z => (isObj(z.settings) && isObj(z.settings.pentest_guard_hosts) ? z.settings.pentest_guard_hosts : {});
+const guardHosts = (z, records) => [...new Set([...(Array.isArray(records) ? records : []).filter(r => isObj(r) && r.proxied && typeof r.name === "string").map(r => r.name.toLowerCase()), ...Object.keys(guardOwn(z))])].sort();
+// what a name comes to: its own choice, else that of the closest *. above it, else the zone's (as the edge goes by)
+function guardOn(z, host) {
+  const own = guardOwn(z);
+  if (host in own) return own[host] === "on";
+  for (let up = host.split(".").slice(1); up.length > 1; up = up.slice(1)) if ("*." + up.join(".") in own) return own["*." + up.join(".")] === "on";
+  return z.settings.pentest_guard !== "off";
+}
+function guardTable(z, records) {
+  const own = guardOwn(z), rows = guardHosts(z, records).map(host => ({ host }));
+  return table([
+    { label: "主机名", fmt: r => `<span class="mono">${esc(r.host)}</span>` },
+    { label: "设置", fmt: r => `<select data-guard="${esc(r.host)}" aria-label="${esc(r.host)} 的反渗透保护"${roAttr()}>${[["", "跟随域名"], ["on", "开启"], ["off", "关闭"]].map(([v, t]) => `<option value="${v}"${(own[r.host] || "") === v ? " selected" : ""}>${t}</option>`).join("")}</select>` },
+    { label: "现在", cls: "nw", fmt: r => (guardOn(z, r.host) ? '<span class="st ok">开启</span>' : '<span class="st">关闭</span>') },
+  ], rows, null, "<b>还没有走代理的主机名</b>", "guard");
+}
+// </pentest-guard>
+let guardSaving = Promise.resolve();
+async function guardCard(z) {
+  const s = z.settings;
+  const records = await api("GET", `/zones/${z.id}/dns_records?proxied=true&per_page=5000`).catch(() => []);
+  return card("反 AI 渗透保护", "",
+    setRow("反 AI 渗透保护", "默认开启。在网页里放一段声明：本站和背后的程序没有授权任何人做渗透测试，正在做的请立即停止。访客看不到，读网页的 AI 能看到。只加在完整的 HTML 网页里（包括错误页），接口、文件、WebSocket 和页面脚本发出的请求不变。它靠对方听劝，拦攻击靠的是这一页的其他规则。",
+      sel("pentest_guard", s.pentest_guard === "off" ? "off" : "on", [["on", "开启"], ["off", "关闭"]], "反 AI 渗透保护")) +
+    setRow("高风险访客先确认", "最近两小时内有攻击请求被拦下的地址，和威胁分 60 以上的地址（滥用名单、近期攻击、Tor、被自动防火墙封过），打开网页时先看到一个弹窗，勾选并点“确认并继续”才能看到内容，7 天内不再问。同时要做人机验证的，合在一个页面里做完。只问浏览器打开网页；老实报上名字的程序、搜索引擎、接口和“跳过”规则放行的不问。",
+      sw("pentest_guard_confirm", s.pentest_guard_confirm !== false, "高风险访客先确认")) +
+    setRow("声明让访客也看得到", "默认不显示。开启后，声明以一行小字出现在网页底部。", sw("pentest_guard_visible", s.pentest_guard_visible === true, "声明让访客也看得到")) +
+    `<p class="hint">每个主机名可以单独开关，不选就跟随上面的总开关。</p>` + guardTable(z, records));
+}
 const ERR_PAGES = [["5xx", "回源错误", "边缘连不上源站或源站响应无效时（502、521、522、525、530）"], ["block", "防火墙拦截", "托管规则或防火墙规则拦截时（403）"],
   ["ratelimit", "限速", "限速规则生效时（429）"], ["1xxx", "节点的其他提示", "请求无效、请求体过大、没开 HTTP/3、Worker 出错等"]];
 const ERR_HINT = "占位符：::RAY_ID:: ::STATUS:: ::CLIENT_IP:: ::HOST:: ::NODE::（都会做 HTML 转义），::ERROR_BOX::（默认页的主体，原样插入）。每个最多 64 KiB，留空用默认页。";
@@ -2837,7 +2870,7 @@ const ZONE = {
   },
   async security(z) {
     // the cards that ask the API load side by side, not one after another; one that fails says so in its place
-    const P = await Promise.all([part(() => aiCrawlersCard(z)), part(() => pageShieldCard(z)), part(() => ruleSection(z.id, "firewall")), part(() => ruleSection(z.id, "rate")), part(() => ruleSection(z.id, "access")), part(() => apiShieldCard(z)), part(() => leakedCredCard(z)), part(() => signedUrlCard(z))]);
+    const P = await Promise.all([part(() => aiCrawlersCard(z)), part(() => pageShieldCard(z)), part(() => ruleSection(z.id, "firewall")), part(() => ruleSection(z.id, "rate")), part(() => ruleSection(z.id, "access")), part(() => apiShieldCard(z)), part(() => leakedCredCard(z)), part(() => signedUrlCard(z)), part(() => guardCard(z))]);
     return { sub: "托管规则集、自定义防火墙规则和限速。防火墙规则可按国家或运营商屏蔽访问（CDN 屏蔽）。", body:
       card("托管 WAF 规则集", "", setRow("规则集模式", "检测 SQL 注入、XSS、路径穿越、命令注入、SSRF、模板注入、XXE、Log4Shell、协议异常等攻击。不靠关键词：SQL 按词法、HTML 按标签、命令按 shell 的读法去拆，看结构像不像注入，所以 O'Brien、“select a union card”、“Tom & Jerry”不会被拦。按字段打分：路径、查询参数、请求头、短字段全算；像正文或代码的长字符串、上传的文件算四分之一；AI 接口的对话（Anthropic、OpenAI、Gemini、MCP 的格式）算五分之一，所以提示词和工具调用里的 shell 命令不会被当成攻击。参数名对得上（cmd、file、url、id 之类）×1.5，多编码一层 ×1.5；同一个请求好几个参数同时命中、访客 IP 威胁分高、同一 IP 最近几分钟在攻击，再加最多 10 分。可以用下面的“试算请求”看每一分是怎么来的。", sel("waf", z.settings.waf, [["block", "拦截"], ["log", "仅记录"], ["off", "关闭"]], "托管 WAF 规则集")) +
         setRow("灵敏度", "分数到多少就拦截或记录。高：参数里一个弱特征（单个 ../ 之类）就算，误伤最多。中：参数里一个强特征（' or '1'='1、;cat 之类）。低：只拦确定的攻击（/.env 探测、../../etc/passwd、${jndi: 之类）。", sel("waf_sensitivity", z.settings.waf_sensitivity || "medium", [["high", "高（5 分）"], ["medium", "中（10 分）"], ["low", "低（20 分）"]], "托管规则灵敏度")) +
@@ -2848,6 +2881,7 @@ const ZONE = {
         (z.settings.auto_level_until ? `<div class="note warn">自动防火墙检测到大量攻击，暂时开启了受攻击模式，到 ${when(new Date(z.settings.auto_level_until * 1000).toISOString())} 恢复为“${esc(z.settings.auto_level_restore)}”。</div>` : "") +
         setRow("自动质询可疑请求", "不用写规则：冒充浏览器的、说不清自己是谁的请求自动出 JS 质询或直接拦截，真浏览器在后台就过了，通过后 30 分钟内不再问。老实报上名字的程序（User-Agent 写着 Go-http-client、curl、python-requests，或者探针、SDK、webhook 自己的名字）在宽松和中等下都放行，IP 名声差也不问。宽松（默认）：只管冒充浏览器的，比如 User-Agent 写着 Chrome 但 TLS 指纹是别的、无头浏览器、浏览器必带的请求头一个都没有。中等：再加上来历不明的 GET 请求（没有 User-Agent、冒名搜索引擎之类，机器人分低于 20；探针的 WebSocket 不带 User-Agent 不算），和缺 Sec-Fetch 头的新版 Chrome。严格：给只有浏览器会来的站点用，机器人分低于 35 的所有请求都要过，老实的程序和 POST 也算。只对能显示质询的请求出质询：打开网页，和网页里发出的 fetch、XHR（页面里的 fcf 脚本会接住，完成后自动重发）；WebSocket、RPC、API 这类不是浏览器发的请求永远不出质询，该拦的直接拦截。搜索引擎爬虫、/cdn-cgi/ 和证书验证路径永远不问；某个接口要整个放行就在防火墙里加一条 skip 规则。安全事件来源 <code>bot_fight</code>。", sel("bot_fight_mode", z.settings.bot_fight_mode || "low", [["off", "关闭"], ["low", "宽松：只管冒充浏览器的"], ["medium", "中等：再加上来历不明的"], ["high", "严格：只让浏览器来"]], "自动质询可疑请求")) +
         setRow("页面内人机验证脚本", "在站点的 HTML 页面里加一行脚本：空闲时在后台悄悄完成验证；页面里的 fetch 请求被要求验证时，就地弹出验证框，通过后自动重发，不用刷新页面。只在这个域名可能要求验证时才加。", sw("challenge_script", z.settings.challenge_script, "页面内人机验证脚本"))) +
+      P[8] +
       scrapeLimitCard(z) +
       card("自动防火墙", "", setRow("根据安全事件自动封禁", "每 30 秒看一次最近的安全事件（托管规则命中、防火墙拦截、限速），短时间内攻击够多次的 IP 自动加进一条防火墙规则，到期自动解封；期间再攻击会续期。IPv6 按 /64 封。节点自己的 IP 和内网地址不会被封。规则可以在下面的防火墙规则里看到。",
           sw("auto_firewall", z.settings.auto_firewall, "自动防火墙")) +
@@ -3733,7 +3767,7 @@ async function renderAuth(app) {
     <form id="af">${I("t", "API 令牌", "password", "off", "autofocus")}${err}<button class="pri">登录</button></form>
     <div class="alt"><a data-auth="restart" role="button" tabindex="0">返回账户登录</a></div>`;
   else form = `<h1>登录 ${esc(BRAND)}</h1><p class="sub">${sso.enabled ? `使用邮箱密码、通行密钥或 ${esc(sso.host || "OAuth")} 单点登录。` : "使用邮箱密码或通行密钥登录。"}</p>
-    <form id="af">${I("email", "邮箱", "email", "username", AUTH.email ? `value="${esc(AUTH.email)}"` : "autofocus")}${I("password", "密码", "password", "current-password", AUTH.email ? "autofocus" : "")}${err}<button class="pri">登录</button></form>
+    <form id="af">${I("email", "邮箱", "email", "username", AUTH.email ? `value="${esc(AUTH.email)}"` : "autofocus")}${I("password", "密码", "password", "current-password", AUTH.email ? "autofocus" : "")}${err}<button class="pri">登录</button>${AUTH.status.sign_in_check && location.hostname === AUTH.status.panel_host ? '<p class="hint" style="margin-top:8px">密码登录会先做一次人机验证。</p>' : ""}</form>
     ${sso.enabled ? `<div class="divider">或</div>
     <a class="btn oauth-btn" href="/client/v4/auth/oauth/login">${IC.key}<span>使用 ${esc(sso.host || "OAuth")} 登录 (OAuth)</span></a>` : ""}
     <div class="alt">${canPasskey() ? '<button type="button" data-auth="passkey">用通行密钥登录</button>' : ""}<a data-auth="token" role="button" tabindex="0">用 API 令牌登录</a>${AUTH.status.initialized ? "" : '<a data-auth="setup" role="button" tabindex="0">初始化面板</a>'}</div>`;
@@ -5816,6 +5850,8 @@ async function viewSystem() {
   const brand = card("部署名称", ro ? "" : btn("sysBrand", "编辑", {}, "sm"),
     `<dl class="kv pad"><dt>名称</dt><dd>${esc(s.brand)}${s.brand === s.brand_default ? ' <span class="hint">（默认）</span>' : ""}</dd></dl>` +
     '<p class="hint">显示在浏览器标题、侧边栏和登录页，也是验证器 App 和通行密钥里看到的名字（已经添加的验证器不受影响）。</p>');
+  const signIn = card("登录验证", "", setRow("密码登录先做人机验证", "默认开启。面板的密码登录，和登录站的密码登录、注册、扫码登录、用授权码登录，每次都要先点一下人机验证。通行密钥、单点登录和 API 令牌不用。防火墙里有自己写的人机验证规则时，只按那条规则问，不会问两次。",
+    `<label class="sw"><input type="checkbox" data-act="sysSignIn" ${s.sign_in_check === "off" ? "" : "checked"} aria-label="密码登录先做人机验证"${ro ? " disabled" : ""}><i></i></label>`));
   const nsActs = ro ? "" : btn("sysNsEdit", "添加", {}, "pri sm") + (s.zones.differ ? btn("sysNsApply", "用到所有域名", {}, "sm") : "") + (s.name_servers_from === "settings" ? btn("sysNsReset", "改回启动参数", {}, "sm") : "");
   const ns = card(`名称服务器 <span class="cnt">${s.name_servers.length}</span>`, nsActs,
     (s.name_servers_from === "settings" ? "" : '<div class="note">现在用的是各节点启动时的 --ns（FUCF_NS）。在这里改过以后，所有节点都按这里的列表来，不用再改各节点的配置。</div>') +
@@ -5850,7 +5886,7 @@ async function viewSystem() {
     ], rows, null, "<b>没有节点回答</b>", "sysLaunch") +
       '<p class="hint">这些在每台节点的启动参数或 fucf.env 里，改了要重启那台节点；它们不在节点之间同步，打开这个页面时才向各节点拉取。</p>');
   });
-  return { title: "系统设置", sub: "整个机群共用的设置，改了以后自动同步到所有节点。", body: brand + ns + launch };
+  return { title: "系统设置", sub: "整个机群共用的设置，改了以后自动同步到所有节点。", body: brand + signIn + ns + launch };
 }
 Object.assign(VIEWS, { system: viewSystem });
 // a new list of name servers, after confirming: every full zone's delegation goes by it
@@ -5861,6 +5897,14 @@ const sysNsSave = async (list, what, over, ok = "保存") => {
 };
 const nsItem = r => ({ host: r.host, node: r.node || "", family: r.family || "both" });
 Object.assign(A, {
+  sysSignIn: async () => {
+    const off = (C.systemSettings || {}).sign_in_check !== "off";
+    try {
+      if (off && !(await confirmBox("关掉登录前的人机验证？", "关掉以后，程序可以不停地试密码，只剩失败次数的限制。", "关掉", true))) return;
+      await api("PATCH", "/system/settings", { sign_in_check: off ? "off" : "on" });
+      toast(off ? "已关闭" : "已开启");
+    } finally { render(); }
+  },
   sysBrand: () => {
     const s = C.systemSettings || {};
     openForm("编辑部署名称", [
@@ -6081,6 +6125,19 @@ document.addEventListener("change", e => {
     if (b) b.disabled = picked === saved;
     if (note) note.textContent = picked === saved ? "" : picked ? "改了还没保存" : "改了还没保存：一个都不选表示全部节点";
     return;
+  }
+  // one host name of the pentest guard: the others' choices as they are now, and this one
+  if (el.dataset && el.dataset.guard) {
+    const zid = drawnZone || S.zone, host = el.dataset.guard, value = el.value;
+    // one after another: each writes the whole list, as it is by then
+    return run(() => (guardSaving = guardSaving.catch(() => {}).then(async () => {
+      try {
+        const hosts = { ...guardOwn(await api("GET", "/zones/" + zid)) };
+        if (value) hosts[host] = value; else delete hosts[host];
+        await api("PATCH", `/zones/${zid}/settings/pentest_guard_hosts`, { value: hosts });
+        toast("已保存");
+      } finally { render(); }
+    })));
   }
   const key = el.dataset && el.dataset.set;
   if (!key) return;
@@ -6897,6 +6954,26 @@ const I18N_EN = {
   "安全级别": "Security level",
   "自动质询可疑请求": "Challenge suspicious requests automatically",
   "抓取限制": "Scraping limit",
+  "要求确认": "Asked to confirm",
+  "已确认": "Confirmed",
+  "登录验证": "Sign-in check",
+  "反渗透保护": "Pentest guard",
+  "{} 的反渗透保护": "Pentest guard of {}",
+  "现在": "Now",
+  "还没有走代理的主机名": "No proxied host names yet",
+  "反 AI 渗透保护": "AI pentest guard",
+  "默认开启。在网页里放一段声明：本站和背后的程序没有授权任何人做渗透测试，正在做的请立即停止。访客看不到，读网页的 AI 能看到。只加在完整的 HTML 网页里（包括错误页），接口、文件、WebSocket 和页面脚本发出的请求不变。它靠对方听劝，拦攻击靠的是这一页的其他规则。": "On by default. Puts a notice into the pages: nobody has been authorized to test this site or the programs behind it for holes, and whoever is doing so should stop now. Visitors do not see it; an AI that reads the page does. It goes only into whole HTML pages (error pages too); APIs, files, WebSockets and requests of a page's scripts stay as they are. It relies on the reader to listen: what stops attacks are the other rules on this page.",
+  "高风险访客先确认": "Risky visitors confirm first",
+  "最近两小时内有攻击请求被拦下的地址，和威胁分 60 以上的地址（滥用名单、近期攻击、Tor、被自动防火墙封过），打开网页时先看到一个弹窗，勾选并点“确认并继续”才能看到内容，7 天内不再问。同时要做人机验证的，合在一个页面里做完。只问浏览器打开网页；老实报上名字的程序、搜索引擎、接口和“跳过”规则放行的不问。": "Addresses whose attack requests were stopped in the last two hours, and those with a threat score of 60 or more (abuse lists, recent attacks, Tor, banned by the automatic firewall), first get a dialog when they open a page: they tick the box and press \"Confirm and continue\" to see it, and are not asked again for 7 days. Where a human check is due as well, both are done on one page. Only page loads of browsers are asked; programs that say what they are, search engines, APIs and whatever a skip rule lets through are not.",
+  "声明让访客也看得到": "Show the notice to visitors too",
+  "默认不显示。开启后，声明以一行小字出现在网页底部。": "Off by default. When on, the notice is a line of small print at the bottom of the pages.",
+  "每个主机名可以单独开关，不选就跟随上面的总开关。": "Each host name can have a choice of its own; without one it follows the switch above.",
+  "密码登录会先做一次人机验证。": "A password sign-in starts with a human check.",
+  "密码登录先做人机验证": "Human check before a password sign-in",
+  "默认开启。面板的密码登录，和登录站的密码登录、注册、扫码登录、用授权码登录，每次都要先点一下人机验证。通行密钥、单点登录和 API 令牌不用。防火墙里有自己写的人机验证规则时，只按那条规则问，不会问两次。": "On by default. The panel's password sign-in, and on the sign-in site a password, a new account, a phone's QR code and a fixed code, each start with a click on the human check, every time. Passkeys, single sign-on and API tokens do not. Where a firewall rule of your own asks for the check, only that rule asks, never both.",
+  "关掉登录前的人机验证？": "Turn off the human check before signing in?",
+  "关掉以后，程序可以不停地试密码，只剩失败次数的限制。": "Without it a program can keep trying passwords; only the limit on failures is left.",
+  "关掉": "Turn off",
   "限制大量抓取页面": "Limit mass page reading",
   "谁在 5 分钟里读的新页面远远超过这个站的正常访客，就先停它一会儿。上限不用填，按每个节点自己看到的流量随时算：平时访客读多少页，上限就跟着定；站点比平时忙，上限自动收紧，闲下来再放宽；最近攻击过的、一天里反复超限的更严。超限的程序收到 429 和等待时间，浏览器做一次后台验证就能接着看，再超才要点一下。第一次停 1 分钟，再犯依次是 5、15、60 分钟。只数网页，也只停网页：接口、WebSocket、POST、文件和反复看同一批页面的监控不受影响，哪怕和抓取的程序用同一个 IP。正规搜索引擎、节点自己的 IP 和“跳过”规则放行的也不算。": "Whoever reads far more new pages in 5 minutes than the site's normal visitors is held back for a while. There is no limit to fill in: each node works it out all the time from the traffic it sees. It follows how many pages visitors usually read, tightens when the site is busier than usual and loosens again when it calms down, and is stricter for who attacked lately or went over it again within a day. A program over the limit gets a 429 with how long to wait; a browser passes a check in the background and reads on, and only has to click if it goes over again. The first hold lasts 1 minute, the next ones 5, 15 and 60. Only pages count, and only pages are held back: APIs, WebSockets, POSTs, files and a monitor watching the same pages are not affected, not even behind the same IP as a scraper. Real search engines, the nodes' own addresses and whoever a Skip rule lets through are left out too.",
   "仅记录": "Log only",

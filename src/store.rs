@@ -2056,7 +2056,7 @@ impl Store {
             let before = d.deployment.clone().unwrap_or_default();
             // unchanged, nothing is written: an unset configuration stays unset, so
             // the version older nodes work out stays the same
-            if before.brand != dep.brand || before.name_servers != dep.name_servers {
+            if before.brand != dep.brand || before.name_servers != dep.name_servers || before.sign_in_check_off != dep.sign_in_check_off {
                 dep.modified_on = now();
                 dep.sync = stamp_next(d, clock, node, false);
                 d.deployment = Some(dep.clone());
@@ -5156,7 +5156,8 @@ fn merge_payload_data(
     // The deployment's settings, newest-wins as a whole.
     if let Some(mut a) = payload.deployment {
         observe_meta(clock, &mut a.sync, now_ms);
-        if d.deployment.as_ref().is_none_or(|cur| a.sync.wins_over(&cur.sync)) {
+        // (stamped alike, the one that lost a field at a node of an older build gives way, as in merge_collection)
+        if d.deployment.as_ref().is_none_or(|cur| a.sync.wins_over(&cur.sync) || (a.sync.version_key() == cur.sync.version_key() && same_stamp_beats(&a, cur))) {
             rev = rev.saturating_add(1);
             a.sync.local_rev = rev;
             d.deployment = Some(a);

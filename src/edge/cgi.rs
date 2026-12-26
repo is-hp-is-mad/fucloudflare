@@ -94,6 +94,10 @@ impl Edge {
             let level = super::challenge::Level::of(&zone.zone.settings.security_level);
             return Ok(super::challenge::ticket_answer(&self.waf, &zone.zone.id, ip, ua, level));
         }
+        if endpoint == super::pentestguard::CONFIRM {
+            // a risky visitor confirmed the dialog (see `super::pentestguard`)
+            return Ok(self.guard_confirmed(ip, ssl, req, host.to_string(), ray.to_string()).await);
+        }
         if endpoint == "challenge-platform/check" {
             // would a request (a WebSocket, by default) meet the check? asked by the fcf script
             let asked = self.asked_ahead(ip, ssl, &req, host);
@@ -110,7 +114,7 @@ impl Edge {
             let to = super::challenge::query_value(query, "to").filter(|to| super::challenge::same_site_path(to).is_some()).unwrap_or_else(|| "/".to_string());
             let click = super::challenge::query_value(query, "c").as_deref() == Some("1");
             let lang = super::Lang::from_headers(req.headers());
-            let mut resp = super::challenge::page_at(&self.waf, &zone.zone.id, ip, ua, click, ray, lang, &self.here().colo, level, None, Some(&to));
+            let mut resp = super::challenge::page_at(&self.waf, &zone.zone.id, ip, ua, click, ray, lang, &self.here().colo, level, None, Some(&to), None);
             // asked for, not refused
             *resp.status_mut() = hyper::StatusCode::OK;
             return Ok(resp);
@@ -134,6 +138,32 @@ impl Edge {
             self.limits.add(hyper::body::Body::size_hint(resp.body()).exact().unwrap_or(0));
         }
         Ok(resp)
+    }
+
+    /// `POST /cdn-cgi/pentest-guard/confirm`: the form of the pentest guard's
+    /// dialog. The cookie, and back to the page the visitor came for; without
+    /// the tick, or with a form left open too long, back there to be asked again.
+    async fn guard_confirmed(self: Arc<Self>, ip: IpAddr, ssl: bool, req: Request<Body>, host: String, ray: String) -> Response<Body> {
+        use super::pentestguard as guard;
+        if req.method() != hyper::Method::POST {
+            return guard::back("/", None);
+        }
+        let info = self.visitor_info(&req, ip, ssl, host.clone());
+        let form = match super::collect_limited(req.into_body(), guard::MAX_FORM).await {
+            Ok(form) => String::from_utf8_lossy(&form).into_owned(),
+            Err(_) => return guard::back("/", None),
+        };
+        let snap = self.store.snapshot();
+        // (the zone that serves the name asked; for the panel, the one the name is in)
+        let (serves, holds) = (snap.edge_zone(&host), snap.host_zone(&host));
+        let (now, ua) = (super::waf::unix_now(), info.header("user-agent"));
+        let answers = |zone: Option<&crate::store::ZoneSnap>| zone.is_some_and(|z| guard::answer(&self.waf, &z.zone.id, &host, ua, &form, now).0);
+        let Some(zone) = (if answers(serves) { serves } else { holds }) else { return guard::back("/", None) };
+        let (confirmed, to) = guard::answer(&self.waf, &zone.zone.id, &host, ua, &form, now);
+        if confirmed {
+            self.waf.log(zone, &info, &ray, guard::SOURCE, ("confirmed", "Pentest guard: the visitor confirmed that they are not testing this site"), "confirmed");
+        }
+        guard::back(&to, confirmed.then(|| guard::confirmed_value(&self.waf, &zone.zone.id, ua, now)))
     }
 
     /// `GET /cdn-cgi/challenge-platform/check?u=<path>[&ws=0][&r=1]`: would the

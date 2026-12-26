@@ -7,16 +7,16 @@ use crate::edge::challenge::{work_done, Ticket, ANSWER_BASE};
 use crate::edge::waf::{Waf, CLEARANCE_COOKIE};
 
 const FLEET_TOKEN: &str = "test-only-fleet-token";
-const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15";
+pub(super) const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15";
 /// The visitor, over IPv4 and over IPv6, and others.
-const V4: &str = "198.51.100.7";
+pub(super) const V4: &str = "198.51.100.7";
 const V6: &str = "2001:db8:1::7";
-const OTHER_V4: &str = "198.51.100.8";
+pub(super) const OTHER_V4: &str = "198.51.100.8";
 const OTHER_V6: &str = "2001:db8:1::8";
 
 /// A node named `name` of the test's fleet, reachable by the others; what
 /// it remembers is its own.
-async fn node(env: &Env, name: &str) -> Arc<Edge> {
+pub(super) async fn node(env: &Env, name: &str) -> Arc<Edge> {
     node_with(env, name, env.store.clone()).await
 }
 
@@ -60,7 +60,7 @@ async fn ask(edge: &Arc<Edge>, from: &str, method: &str, path: &str, headers: &[
     ask_host(edge, "example.com", from, method, path, headers, body).await
 }
 
-async fn ask_host(edge: &Arc<Edge>, host: &str, from: &str, method: &str, path: &str, headers: &[(&str, &str)], body: String) -> (StatusCode, hyper::HeaderMap, String) {
+pub(super) async fn ask_host(edge: &Arc<Edge>, host: &str, from: &str, method: &str, path: &str, headers: &[(&str, &str)], body: String) -> (StatusCode, hyper::HeaderMap, String) {
     let mut req = Request::builder().method(method).uri(path).header("host", host).header("accept-language", "zh-CN");
     if !headers.iter().any(|(n, _)| *n == "user-agent") {
         req = req.header("user-agent", UA);
@@ -91,7 +91,7 @@ async fn answer(edge: &Arc<Edge>, from: &str, config: &serde_json::Value, cookie
     answer_at(edge, "example.com", from, config, &[("content-type", "application/json"), ("cookie", cookie)]).await
 }
 
-async fn answer_at(edge: &Arc<Edge>, host: &str, from: &str, config: &serde_json::Value, headers: &[(&str, &str)]) -> (StatusCode, String) {
+pub(super) async fn answer_at(edge: &Arc<Edge>, host: &str, from: &str, config: &serde_json::Value, headers: &[(&str, &str)]) -> (StatusCode, String) {
     let sealed = config["t"].as_str().unwrap();
     let waf = &edge.waf;
     let ticket = Ticket::open(waf, sealed).unwrap();
@@ -726,7 +726,18 @@ async fn a_password_sign_in_at_the_panel_can_ask_for_the_check() {
         let edge = edge.clone();
         async move { ask_host(&edge, PANEL, V4, "POST", path, &[("content-type", "application/json"), ("sec-fetch-mode", "cors"), ("cookie", &cookie)], "{}".into()).await }
     };
-    // no rule: straight to the API; one that blocks counts for nothing here
+    // without a rule the check is there all the same, for a sign-in and for nothing else (crate::edge::signin)
+    let (status, headers, body) = sign_in(SIGN_IN, String::new()).await;
+    assert_eq!((status.as_u16(), headers.get("fcf-mitigated").and_then(|v| v.to_str().ok())), (403, Some("challenge")), "{body}");
+    let config: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((config["challenge"]["o"].as_str(), config["challenge"]["c"].as_bool()), (Some("fucf_sign_in"), Some(true)));
+    let (_, cookie) = answer_at(&edge, PANEL, V4, &config["challenge"], &[("content-type", "application/json")]).await;
+    assert_eq!(sign_in(SIGN_IN, cookie.clone()).await.0, 200);
+    assert_eq!(sign_in(SIGN_IN, cookie).await.0, 403, "every time");
+    assert_eq!(edge.waf.events(&env.zone, 1)[0].source, "sign_in");
+    assert_eq!(ask_host(&edge, PANEL, V4, "GET", SIGN_IN, &[], String::new()).await.0, 200, "no sign-in");
+    env.store.set_deployment_async(|_, dep| Ok(crate::deployment::Deployment { sign_in_check_off: true, ..dep }), false).await.unwrap();
+    // switched off and no rule: straight to the API; one that blocks counts for nothing here
     let block = json!({ "expression": "http.host eq \"panel.example.com\"", "action": "block" });
     let block = env.store.save_item::<FirewallRule>(&env.zone, None, block, true).unwrap();
     assert_eq!(sign_in(SIGN_IN, String::new()).await.0, 200);
@@ -734,6 +745,8 @@ async fn a_password_sign_in_at_the_panel_can_ask_for_the_check() {
 
     let rule = json!({ "expression": "http.host eq \"panel.example.com\"", "action": "managed_challenge", "challenge_every_time": true });
     env.store.save_item::<FirewallRule>(&env.zone, None, rule, true).unwrap();
+    // (with both, the rule alone asks)
+    env.store.set_deployment_async(|_, dep| Ok(crate::deployment::Deployment { sign_in_check_off: false, ..dep }), false).await.unwrap();
     for path in [SIGN_IN, "/client/v4/auth/%6cogin", "/client/v4//auth/login", "/client/v4/auth/login/", "/client/v4/auth/login?x=1"] {
         let (status, headers, body) = sign_in(path, String::new()).await;
         assert_eq!((status.as_u16(), headers.get("fcf-mitigated").and_then(|v| v.to_str().ok())), (403, Some("challenge")), "{path}: {body}");

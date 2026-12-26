@@ -1104,7 +1104,15 @@ async fn auth_status(State(st): St) -> ApiResult {
         // name, and the single sign-on button only when there is one to use
         "brand": st.store.deployment().brand(),
         "oauth": oauth_sign_in(&st.accounts.oauth_config()),
+        // a password takes the human check first, under the panel's own name (crate::edge::signin)
+        "sign_in_check": sign_in_check(&st),
     }))
+}
+
+/// Whether the edge asks for the human check before a password is tried at the panel.
+fn sign_in_check(st: &ApiState) -> bool {
+    let snap = st.store.snapshot();
+    !snap.deployment.sign_in_check_off && st.panel_host.as_deref().is_some_and(|host| snap.host_zone(host).is_some_and(|z| !z.zone.paused))
 }
 
 /// The OAuth sign-in the page offers: whether there is one, and the host
@@ -6065,6 +6073,8 @@ fn system_settings_view(st: &ApiState) -> Value {
         json!({
             "brand": dep.brand(),
             "brand_default": crate::deployment::DEFAULT_BRAND,
+            // the human check in front of fucf's own sign-ins (crate::edge::signin)
+            "sign_in_check": if dep.sign_in_check_off { "off" } else { "on" },
             "name_servers_from": if from_settings { "settings" } else { "launch" },
             "name_servers": servers,
             "launch_name_servers": launch,
@@ -6081,7 +6091,8 @@ fn system_settings_view(st: &ApiState) -> Value {
     })
 }
 
-/// Change the settings given: `brand` (empty: the default), `name_servers`
+/// Change the settings given: `brand` (empty: the default), `sign_in_check`
+/// (`on` / `off`: crate::edge::signin), `name_servers`
 /// (a list of host names or `{host, node, family}`; null: those each node
 /// was started with). `apply_to_zones`: give every zone the name servers
 /// then in effect, in the same change.
@@ -6103,6 +6114,14 @@ async fn patch_system_settings(State(st): St, axum::Extension(who): Who, bytes: 
                 if let Some(v) = o.get("brand") {
                     let raw = v.as_str().ok_or_else(|| StoreError::Invalid("brand is a string".into()))?;
                     dep.brand = crate::deployment::normalize_brand(raw).map_err(StoreError::Invalid)?;
+                }
+                match o.get("sign_in_check") {
+                    None => {}
+                    Some(v) => match v.as_str() {
+                        Some("on") => dep.sign_in_check_off = false,
+                        Some("off") => dep.sign_in_check_off = true,
+                        _ => return Err(StoreError::Invalid("sign_in_check is \"on\" or \"off\"".into())),
+                    },
                 }
                 match o.get("name_servers") {
                     None => {}
@@ -7899,6 +7918,15 @@ pub(crate) mod tests {
         assert_eq!(st.store.name_servers(), ["ns1.example.com", "ns2.example.org"]);
         let (_, b) = call(&mut app, "POST", "/client/v4/system/settings/apply_name_servers", vec![]).await;
         assert_eq!(json_of(&b)["result"]["zones_changed"], json!(0));
+        // the check before a sign-in: on until told otherwise, kept beside the rest, and said so where the page looks
+        let (sc, _) = call(&mut app, "PATCH", URI, br#"{"sign_in_check": false}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST);
+        for value in ["off", "on"] {
+            let (sc, b) = call(&mut app, "PATCH", URI, json!({ "sign_in_check": value }).to_string().into_bytes()).await;
+            let r = json_of(&b)["result"].clone();
+            assert_eq!((sc, r["sign_in_check"].clone(), r["name_servers_from"].clone()), (StatusCode::OK, json!(value), json!("settings")));
+            assert_eq!(st.store.with_data(|d| d.deployment.as_ref().unwrap().sign_in_check_off), value == "off");
+        }
         // back to the launch parameters
         let (_, b) = call(&mut app, "PATCH", URI, br#"{"name_servers": null}"#.to_vec()).await;
         let r = json_of(&b)["result"].clone();

@@ -125,5 +125,42 @@ for (const s of signIns) {
   }
   await page.close();
 }
+// the pentest guard (src/edge/pentestguard.rs), last: from here on this address counts as one that attacked.
+// The notice is in the page and in what an agent reads of it, and not to be seen; the dialog takes a tick and a press.
+if (auth) {
+  const page = await browser.newPage({ locale: "zh-CN" });
+  const wrong = [];
+  const ok = (what, is) => { if (!is) wrong.push(what); };
+  try {
+    await page.goto(auth + "/login");
+    const notice = await page.evaluate(() => {
+      const n = document.getElementById("fcf-security-notice"), r = n && n.getBoundingClientRect(), root = document.documentElement;
+      return n && { hidden: n.hidden, w: r.width, h: r.height, wide: root.scrollWidth > root.clientWidth, reads: document.body.innerText.includes("未授权任何人进行渗透测试"),
+        hit: document.elementFromPoint(1, 1) === n || n.contains(document.elementFromPoint(1, 1)) };
+    });
+    console.log("notice", JSON.stringify(notice));
+    ok("no notice in the page", notice);
+    if (notice) ok("the notice can be seen, touched or widens the page: " + JSON.stringify(notice), notice.hidden || (notice.w <= 1 && notice.h <= 1 && !notice.wide && !notice.hit));
+    const attack = await page.goto(auth + "/?id=1%20UNION%20SELECT%20password%20FROM%20users");
+    ok("the attack was not stopped: " + attack.status(), attack.status() === 403);
+    const asked = await page.goto(auth + "/login?from=here#top");
+    ok("no dialog: " + asked.status() + " " + asked.headers()["fcf-mitigated"], asked.status() === 403 && asked.headers()["fcf-mitigated"] === "confirm");
+    for (const [name, size, scheme] of [["desktop-light", { width: 1280, height: 800 }, "light"], ["mobile-dark", { width: 390, height: 844 }, "dark"]]) {
+      await page.setViewportSize(size);
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.screenshot({ path: `${out}/guard-${name}.png`, fullPage: true });
+      ok("the dialog is wider than the page (" + name + ")", await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
+    }
+    await page.click("#go");
+    await page.waitForTimeout(500);
+    ok("went on without the tick", await page.locator("#guard").count() === 1);
+    await page.check("#guard input[type=checkbox]");
+    await Promise.all([page.waitForNavigation(), page.click("#go")]);
+    ok("not back at the page: " + page.url(), page.url() === auth + "/login?from=here#top" && await page.locator("#login-id").count() === 1);
+  } catch (e) { wrong.push("stuck: " + e.message.slice(0, 300)); }
+  console.log("pentest guard", wrong.length ? "wrong" : "ok");
+  if (wrong.length) { console.error("the pentest guard did not work: " + wrong.join("; ")); failed = true; }
+  await page.close();
+}
 await browser.close();
 process.exit(failed ? 1 : 0);

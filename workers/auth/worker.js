@@ -1321,6 +1321,7 @@ const ERROR_TEXT = {
   "Email/username and password are required": ["请填写邮箱或用户名，以及密码。", "Enter your email or username, and your password."],
   "Valid email, username, and password (>= 8 chars) are required": ["请填写有效的邮箱、用户名和至少 8 位的密码。", "Enter a valid email, a username and a password of at least 8 characters."],
   csrf_origin_mismatch: ["请求来源与本站不一致，已拒绝。请直接在本页面操作。", "The request did not come from this site and was refused. Please use this page directly."],
+  human_check_failed: ["没有通过人机验证，请再试一次。", "The human check was not passed. Please try again."],
   invalid_csrf_token: ["页面已过期，请刷新后重试。", "This page has expired. Reload it and try again."],
   invalid_challenge: ["验证已过期，请重试。", "The check expired. Please try again."],
   invalid_state: ["登录流程已过期，请重新开始。", "The sign-in flow expired. Please start again."],
@@ -1380,6 +1381,23 @@ function errorText(code) {
 
 // In the page: the same, for answers that arrive later.
 const ERROR_SCRIPT = `var ERR=${scriptJson(ERROR_TEXT)};function E(code,zh,en){var k=code&&ERR[code];return k?L(k[0],k[1]):(code||L(zh,en));}`;
+
+// A request the edge may want the human check for first (fucf's own sign-ins
+// have one, see src/edge/signin.rs): the edge's script, which it mostly puts
+// into the page itself, shows the check and sends the request again. Where it
+// is not there yet, it is fetched and asked here.
+const CHECK_SCRIPT = `var CHECK=function(r){return !!(r.headers&&r.headers.get&&r.headers.get("fcf-mitigated")==="challenge")};
+  async function checked(path, init) {
+    var had = !!window.fcf, r = await fetch(path, init);
+    if (had || !CHECK(r)) return r;
+    var asked = await r.clone().json().catch(function() { return null; });
+    if (!window.fcf) await new Promise(function(done) {
+      var s = document.createElement("script");
+      s.src = "/cdn-cgi/challenge-platform/fcf.js?v=5"; s.onload = s.onerror = done;
+      document.head.appendChild(s);
+    });
+    return asked && window.fcf && (await window.fcf.solve(asked)) ? fetch(path, init) : r;
+  }`;
 
 // Both languages; CSS shows the chosen one.
 function t(zh, en) {
@@ -1455,7 +1473,7 @@ const B64U_SCRIPT = `
 
 // `once`: "this site only" starts ticked (a sign-in that had it comes back
 // here); the box is shown only when an app's request waits for this sign-in.
-function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister = true, allowed = [], appName = "", canOnce = true, once = false, canQr = true }) {
+function renderLoginPage({ providers, returnTo, pendingId, errorMsg, canRegister = true, allowed = [], appName = "", canOnce = true, once = false, canQr = true, checks = false }) {
   // an app that takes only some ways of signing in shows only those
   providers = providers.filter((p) => methodIn(allowed, "oauth:" + p.id));
   const withPasskey = methodIn(allowed, "passkey"), withPassword = methodIn(allowed, "password");
@@ -1515,6 +1533,7 @@ ${withPassword ? `
     <label for="login-pw">${t("密码", "Password")}</label>
     <input id="login-pw" name="password" type="password" required autocomplete="current-password">
     <button type="submit" class="pri wide-btn">${t("登录", "Sign in")}</button>
+    ${checks ? `<p class="sub" style="margin:10px 0 0">${t("登录前会先做一次人机验证。", "A human check comes first.")}</p>` : ""}
   </form>
 
   <form id="form-register" class="hidden">
@@ -1527,6 +1546,7 @@ ${withPassword ? `
     <label for="reg-pw">${t("密码（至少 8 位）", "Password (at least 8 characters)")}</label>
     <input id="reg-pw" name="password" type="password" minlength="8" required autocomplete="new-password">
     <button type="submit" class="pri wide-btn">${t("创建账户", "Create account")}</button>
+    ${checks ? `<p class="sub" style="margin:10px 0 0">${t("注册前会先做一次人机验证。", "A human check comes first.")}</p>` : ""}
   </form>
 </div>
 <p class="foot">${t("由 fucloudflare 提供的 OAuth 2.0 / OpenID Connect 登录", "OAuth 2.0 / OpenID Connect sign-in by fucloudflare")}</p>
@@ -1540,6 +1560,7 @@ ${withPassword ? `
   }
   ${B64U_SCRIPT}
   ${ERROR_SCRIPT}
+  ${CHECK_SCRIPT}
   function busy(btn, on) { btn.disabled = on; }
   var onceBox = document.getElementById("once");
   function once() { return !!(onceBox && onceBox.checked); }
@@ -1565,9 +1586,10 @@ ${withPassword ? `
   document.getElementById("tab-register").onclick = function() { pick(false); };
 
   async function post(path, data) {
-    var r = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data) });
+    var r = await checked(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data) });
     var d = {};
     try { d = await r.json(); } catch (e) {}
+    if (CHECK(r)) d = { error: "human_check_failed" };
     return { ok: r.ok, d: d };
   }
 
@@ -3507,7 +3529,7 @@ async function handleAuthorize(request, env, url) {
     if (prompts.has("none")) return errorBack("login_required");
     await keep();
     const providers = await listConfiguredOAuthProviders(env);
-    return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed, appName, once: sp.get("once") === "1", canQr: !params.relogin }));
+    return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed, appName, once: sp.get("once") === "1", canQr: !params.relogin, checks: env.SIGN_IN_CHECK === "on" }));
   }
 
   // the app's own rules: how one signs in to it, who may, the second step
@@ -3519,7 +3541,7 @@ async function handleAuthorize(request, env, url) {
     await keep();
     if (blocked.kind === "login") {
       const providers = await listConfiguredOAuthProviders(env);
-      return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed, appName, once, canQr: !params.relogin, errorMsg: "login_method_not_allowed" }));
+      return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed, appName, once, canQr: !params.relogin, checks: env.SIGN_IN_CHECK === "on", errorMsg: "login_method_not_allowed" }));
     }
     if (blocked.kind === "denied") {
       return htmlResponse(renderDeniedPage({ client, user: session.user, pendingId, csrfToken: session.sess.csrf_token || "", once }), 403);
@@ -5225,6 +5247,7 @@ function renderQrAskPage({ user }) {
 document.addEventListener("DOMContentLoaded", function() {
   var $ = function(x) { return document.getElementById(x); };
   ${ERROR_SCRIPT}
+  ${CHECK_SCRIPT}
   ${QR_WAIT_SCRIPT}
   $("k-where").textContent = location.host + "/account";
   // "#<id>.<secret>" of the code; "#w.<id>" once asked, so that a reload goes on waiting
@@ -5242,7 +5265,7 @@ document.addEventListener("DOMContentLoaded", function() {
   $("k-go").onclick = async function() {
     this.disabled = true; $("k-err").classList.add("hidden");
     var r, d = {};
-    try { r = await fetch("/qr/k/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: code }) }); d = await r.json(); } catch (e) {}
+    try { r = await checked("/qr/k/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: code }) }); d = CHECK(r) ? { error: "human_check_failed" } : await r.json(); } catch (e) {}
     if (!r || !r.ok) return err(E(d.error, "没有成功，请再试一次", "That did not work, try again"));
     history.replaceState(null, "", "/qr/k#w." + d.id);
     $("k-number").textContent = d.number;
@@ -5481,6 +5504,7 @@ export default {
         once: url.searchParams.get("once") === "1",
         errorMsg: (url.searchParams.get("error") || "").slice(0, 64),
         canRegister: await registrationOpen(env),
+        checks: env.SIGN_IN_CHECK === "on",
       }));
     }
     if (path === "/login/password" && method === "POST") return handlePasswordLogin(request, env, url);

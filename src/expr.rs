@@ -80,6 +80,8 @@ pub struct ReqInfo {
     pub sent_ua: String,
     /// The visitor's address in the other family, where a pass knew it.
     pub other_ip: Option<IpAddr>,
+    /// A sign-in to fucf itself, with the human check in front of it (see crate::edge::signin).
+    pub sign_in: bool,
 }
 
 impl ReqInfo {

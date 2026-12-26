@@ -57,3 +57,21 @@ test("the nodes' limits: a table, and each held client once", () => {
   assert.match(show({ by_node: [node("au", { usual_pages: null })] }), /\|3\|还不清楚\|/);
   assert.match(show({ error: "x<y" }), /x&#60;y/);
 });
+
+test("the pentest guard: each host name says what it goes by, as src/edge/pentestguard.rs decides it", () => {
+  const part = html.slice(html.indexOf("// <pentest-guard>"), html.indexOf("// </pentest-guard>"));
+  const esc = s => String(s).replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+  const lib = new Function("esc", "isObj", "roAttr", "table", `${part}; return { guardHosts, guardOn, guardTable };`)(esc,
+    v => !!v && typeof v === "object" && !Array.isArray(v), () => "", (cols, rows) => rows.map(r => cols.map(c => c.fmt(r)).join("|")).join("\n"));
+  const z = { settings: { pentest_guard: "on", pentest_guard_hosts: { "app.a.test": "off", "*.app.a.test": "on", "old.a.test": "off" } } };
+  const records = [{ name: "A.test", proxied: true }, { name: "app.a.test", proxied: true }, { name: "app.a.test", proxied: true }, { name: "mx.a.test", proxied: false }, null];
+  // one line a name; the single names and patterns that have a choice of their own are there without a record too
+  assert.deepEqual(lib.guardHosts(z, records), ["*.app.a.test", "a.test", "app.a.test", "old.a.test"]);
+  assert.deepEqual(["a.test", "app.a.test", "x.app.a.test", "y.x.app.a.test", "old.a.test"].map(h => lib.guardOn(z, h)), [true, false, true, true, false]);
+  z.settings.pentest_guard = "off";
+  assert.equal(lib.guardOn(z, "a.test"), false);
+  // a zone of an older build has none of the settings
+  assert.equal(lib.guardOn({ settings: {} }, "a.test"), true);
+  const out = lib.guardTable(z, [{ name: "<b>.a.test", proxied: true }]);
+  assert.ok(!out.includes("<b>.a.test") && /data-guard="app\.a\.test"[^\n]*value="off" selected/.test(out), out);
+});
