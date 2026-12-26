@@ -25,13 +25,14 @@
 //! 300,000 of them in a millisecond of a release build, code that spends its
 //! time in built-ins (`JSON.parse`, regular expressions) far fewer. So a
 //! script of simple instructions may be stopped before it has spent all of
-//! its CPU time, and one that lives in built-ins only inside one promise job
-//! may spend more than it; time inside a single built-in call is not counted
-//! at all, which the loop and size limits of the runtime bound.
+//! its CPU time, and one that lives in built-ins
+//! is asked for the clock every 64 calls of them, and before each one that
+//! takes long by itself (key derivation). Inside one built-in call, what goes
+//! through a list or a text is charged as instructions too.
 
 use boa_engine::context::ContextBuilder;
-use boa_engine::job::{Job, JobExecutor, PromiseJob, SimpleJobExecutor};
-use boa_engine::{Context, EngineError, JsError, JsResult, Script, Source};
+use boa_engine::job::{Job, JobCallback, JobExecutor, PromiseJob, SimpleJobExecutor};
+use boa_engine::{Context, EngineError, Finalize, JsData, JsError, JsObject, JsResult, JsValue, Script, Source, Trace};
 use std::cell::Cell;
 use std::future::Future;
 use std::rc::Rc;
@@ -41,6 +42,21 @@ use std::time::Duration;
 
 /// What an invocation stopped by its CPU limit answers.
 pub const EXCEEDED: &str = "exceeded the CPU time limit";
+
+/// What one that held too much memory answers.
+pub const OUT_OF_MEMORY: &str = "exceeded the memory limit";
+
+/// What the invocation that was just stopped ([`is_exceeded`], [`ran_out`]) exceeded.
+pub fn exceeded() -> &'static str {
+    if super::mem::stopped() { OUT_OF_MEMORY } else { EXCEEDED }
+}
+
+/// What a panic of the engine was about, when it is one of the places that
+/// expect a call of its own to go well and a limit ended the script in it.
+pub fn exceeded_in(panic: &(dyn std::any::Any + Send)) -> Option<&'static str> {
+    let text = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied())?;
+    text.contains("NoInstructionsRemain").then(exceeded)
+}
 
 /// Cycles of budgeted evaluation between two looks at the clock.
 const YIELD_EVERY: u32 = 4096;
@@ -88,6 +104,25 @@ fn thread_cpu() -> Duration {
     START.elapsed()
 }
 
+thread_local! {
+    static CHARGED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// Count what another thread spent for this one (crate::workers::html) as spent here.
+pub fn charge(spent: Duration) {
+    CHARGED.set(CHARGED.get() + spent);
+}
+
+/// The CPU time of the current thread, in nanoseconds.
+pub fn thread_nanos() -> u64 {
+    u64::try_from(thread_cpu().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The CPU time spent on this thread, and for it on others.
+fn spent() -> Duration {
+    thread_cpu() + CHARGED.get()
+}
+
 /// The CPU an invocation may still spend, on the thread it runs on. Clones
 /// share one start, so the job queue sees a [`Meter::restart`] too.
 #[derive(Debug, Clone)]
@@ -101,30 +136,56 @@ pub struct Meter {
     /// invocation's share itself, where it looks at the clock.
     instr_start: Rc<Cell<Option<usize>>>,
     instr_limit: usize,
+    /// What the context holds (crate::workers::mem).
+    memory: Rc<super::mem::Account>,
 }
 
 impl Meter {
     /// Start counting `ms` of CPU on the current thread.
     pub fn start(ms: u64) -> Meter {
         Meter {
-            start: Rc::new(Cell::new(thread_cpu())),
+            start: Rc::new(Cell::new(spent())),
             limit: Duration::from_millis(ms.max(1)),
             instr_start: Rc::new(Cell::new(None)),
             instr_limit: instructions(ms),
+            memory: Rc::new(super::mem::Account::new()),
         }
     }
 
     /// Count from now on: the prelude a context is set up with is the
     /// runtime's work, not the script's, and does not count; nor does what
     /// an earlier invocation in the same context spent.
-    pub fn restart(&self, ctx: &Context) {
-        self.start.set(thread_cpu());
+    pub fn restart(&self, ctx: &mut Context) {
+        // (a context with many events behind it has the budget of one again,
+        // but for one that was stopped)
+        if (1..self.instr_limit).contains(&ctx.instructions_remaining()) {
+            ctx.set_instructions_remaining(self.instr_limit);
+        }
+        self.start.set(spent());
         self.instr_start.set(Some(ctx.instructions_remaining()));
+    }
+
+    /// Whether the limit is spent, for the engine to ask now and then
+    /// between the built-ins a script calls ([`Context::set_watch`]).
+    pub fn watch(&self) -> Rc<dyn Fn() -> bool> {
+        let meter = self.clone();
+        Rc::new(move || meter.over())
+    }
+
+    /// Whether more memory is held than one Worker may ([`Context::set_memory_watch`]).
+    pub fn memory_watch(&self) -> Rc<dyn Fn() -> bool> {
+        let memory = self.memory.clone();
+        Rc::new(move || memory.over())
+    }
+
+    /// The account of what the context holds, for one that is kept.
+    pub fn memory(&self) -> &super::mem::Account {
+        &self.memory
     }
 
     /// Whether the limit is spent.
     pub fn over(&self) -> bool {
-        thread_cpu().saturating_sub(self.start.get()) > self.limit
+        spent().saturating_sub(self.start.get()) > self.limit
     }
 
     /// Whether the instructions spent since the last restart are more than
@@ -217,13 +278,132 @@ pub fn reusable(ctx: &Context, ms: u64) -> bool {
     ctx.instructions_remaining() >= instructions(ms)
 }
 
+/// What an `AsyncLocalStorage` of a script holds at this point of it
+/// (`node:async_hooks`, js/node.js): whatever the script's side keeps there,
+/// passed on to every promise callback made while it is there.
+#[derive(Clone, Default, JsData)]
+struct AsyncContext(Rc<std::cell::RefCell<JsValue>>);
+
+impl Finalize for AsyncContext {}
+
+// SAFETY: it is kept in the context, outside of the collector's heap, where
+// what it holds counts as a root.
+unsafe impl Trace for AsyncContext {
+    boa_engine::gc::empty_trace!();
+}
+
+/// The [`AsyncContext`] a promise callback was made in.
+#[derive(JsData)]
+struct MadeIn(JsValue);
+
+impl Finalize for MadeIn {}
+
+// SAFETY: the one value it holds is marked.
+unsafe impl Trace for MadeIn {
+    boa_engine::gc::custom_trace!(this, mark, {
+        mark(&this.0);
+    });
+}
+
+/// `__asyncContext()`, and `__asyncContext(value)` to replace it.
+pub fn host_async_context(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(now) = ctx.get_data::<AsyncContext>() else { return Ok(JsValue::undefined()) };
+    if let Some(new) = args.first() {
+        *now.0.borrow_mut() = new.clone();
+    }
+    let now = now.0.borrow().clone();
+    Ok(now)
+}
+
+/// Promises that were rejected with nobody to handle it, once a script
+/// listens for that (`unhandledrejection`); None before.
+#[derive(Clone, Default, JsData)]
+struct Unheeded(Rc<std::cell::RefCell<Option<Vec<JsObject>>>>);
+
+impl Finalize for Unheeded {}
+
+// SAFETY: as with `AsyncContext`.
+unsafe impl Trace for Unheeded {
+    boa_engine::gc::empty_trace!();
+}
+
+/// The most of them kept until the script is told.
+const MAX_UNHEEDED: usize = 1000;
+
+/// `__heedRejections()`: the script listens for them from now on.
+pub fn host_heed_rejections(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    if let Some(list) = ctx.get_data::<Unheeded>() {
+        list.0.borrow_mut().get_or_insert_with(Vec::new);
+    }
+    Ok(JsValue::undefined())
+}
+
+/// Those there are now, with their reasons: they are told of once.
+pub fn unheeded(ctx: &mut Context) -> Vec<(JsValue, JsValue)> {
+    let Some(list) = ctx.get_data::<Unheeded>().cloned() else { return Vec::new() };
+    let all = list.0.borrow_mut().as_mut().map(std::mem::take).unwrap_or_default();
+    all.into_iter()
+        .filter_map(|promise| {
+            let state = boa_engine::object::builtins::JsPromise::from_object(promise.clone()).ok()?.state();
+            state.as_rejected().map(|reason| (promise.into(), reason.clone()))
+        })
+        .collect()
+}
+
+struct Hooks(AsyncContext, Unheeded);
+
+impl boa_engine::context::HostHooks for Hooks {
+    /// A Worker's clock is UTC's, wherever the node stands (as at Cloudflare).
+    fn local_timezone_offset_seconds(&self, _: i64) -> i32 {
+        0
+    }
+
+    fn promise_rejection_tracker(&self, promise: &JsObject<boa_engine::builtins::promise::Promise>, operation: boa_engine::builtins::promise::OperationType, _: &mut Context) {
+        if let Some(list) = self.1 .0.borrow_mut().as_mut() {
+            let promise = promise.clone().upcast();
+            match operation {
+                boa_engine::builtins::promise::OperationType::Reject if list.len() < MAX_UNHEEDED => list.push(promise),
+                boa_engine::builtins::promise::OperationType::Reject => {}
+                boa_engine::builtins::promise::OperationType::Handle => list.retain(|p| !JsObject::equals(p, &promise)),
+            }
+        }
+    }
+
+    /// As much as a Worker has at Cloudflare in all.
+    fn max_buffer_size(&self, _: &mut Context) -> u64 {
+        128 << 20
+    }
+
+    fn make_job_callback(&self, callback: boa_engine::object::builtins::JsFunction, _: &mut Context) -> JobCallback {
+        match &*self.0 .0.borrow() {
+            v if v.is_undefined() => JobCallback::new(callback, ()),
+            v => JobCallback::new(callback, MadeIn(v.clone())),
+        }
+    }
+
+    fn call_job_callback(&self, job: &JobCallback, this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+        let made_in = (job.host_defined() as &dyn std::any::Any).downcast_ref::<MadeIn>().map_or(JsValue::undefined(), |m| m.0.clone());
+        let before = self.0 .0.replace(made_in);
+        let done = job.callback().call(this, args, ctx);
+        self.0 .0.replace(before);
+        done
+    }
+}
+
 fn build(budget: usize, meter: &Meter) -> Result<Context, String> {
     let jobs = Rc::new(MeteredJobs { inner: Rc::new(SimpleJobExecutor::new()), meter: meter.clone() });
-    ContextBuilder::new()
+    let now = AsyncContext::default();
+    let unheeded = Unheeded::default();
+    let mut ctx = ContextBuilder::new()
         .instructions_remaining(budget)
         .job_executor(jobs)
+        .host_hooks(Rc::new(Hooks(now.clone(), unheeded.clone())))
+        .module_loader(Rc::new(super::modules::Runtime::default()))
         .build()
-        .map_err(|e| format!("the script context did not build: {e}"))
+        .map_err(|e| format!("the script context did not build: {e}"))?;
+    ctx.insert_data(now);
+    ctx.insert_data(unheeded);
+    Ok(ctx)
 }
 
 /// The instructions `setup` spends on a fresh context: what setting up a
@@ -245,6 +425,11 @@ pub fn cost_of(setup: impl FnOnce(&mut Context, &Meter) -> Result<(), String>) -
 /// the caller drops it after an `Err`.
 pub fn evaluate(ctx: &mut Context, code: &str, meter: &Meter) -> JsResult<()> {
     let script = Script::parse(Source::from_bytes(code), None, ctx)?;
+    run(ctx, &script, meter)
+}
+
+/// [`evaluate`] for a script that is parsed already.
+pub fn run(ctx: &mut Context, script: &Script, meter: &Meter) -> JsResult<()> {
     let mut run = std::pin::pin!(script.evaluate_async_with_budget(ctx, YIELD_EVERY));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     loop {
@@ -282,8 +467,8 @@ mod tests {
         while !meter.over() {
             assert!(started.elapsed() < Duration::from_secs(10), "the meter never ran out");
         }
-        let ctx = context(5, 0, &meter).unwrap();
-        shared.restart(&ctx);
+        let mut ctx = context(5, 0, &meter).unwrap();
+        shared.restart(&mut ctx);
         assert!(!meter.over(), "a clone restarts the meter it was cloned from");
     }
 
@@ -292,12 +477,12 @@ mod tests {
         let meter = Meter::start(20);
         let mut ctx = kept_context(20, 0, &meter).unwrap();
         assert_eq!(ctx.instructions_remaining(), 2 * instructions(20));
-        meter.restart(&ctx);
+        meter.restart(&mut ctx);
         evaluate(&mut ctx, "let n = 0; for (let i = 0; i < 100; i++) n += i;", &meter).unwrap();
         assert!(!meter.over_instructions(&ctx));
         assert!(reusable(&ctx, 20), "a short run leaves a whole budget");
         // promise jobs past one share are stopped where the meter looks, though the engine has more
-        meter.restart(&ctx);
+        meter.restart(&mut ctx);
         evaluate(&mut ctx, "function step() { return Promise.resolve().then(step); } step();", &meter).unwrap();
         let e = ctx.run_jobs().unwrap_err();
         assert!(is_exceeded(&e));

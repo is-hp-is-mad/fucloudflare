@@ -186,7 +186,7 @@ pub fn tcp_keepalive(stream: &tokio::net::TcpStream) {
     let _ = stream;
 }
 
-fn new_key() -> String {
+pub(super) fn new_key() -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::new_v4().as_bytes())
 }

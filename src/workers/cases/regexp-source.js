@@ -1,0 +1,2 @@
+const L = [/\//, /[\/]/, /[/]/, new RegExp("/"), new RegExp("[/]"), new RegExp("\\/"), new RegExp("[\\/]"), new RegExp("a\nb"), new RegExp("\\\n"), new RegExp("\r\u2028\u2029"), new RegExp(""), new RegExp("[\n]"), new RegExp("\\\\/"), /[,-\/:]/, new RegExp("[\\]/]/"), /[\]\/]\/x/gi, new RegExp("\\\\\\/"), new RegExp("\\[/]")];
+export default { fetch() { return Response.json(L.map((r) => [r.source, String(r), new RegExp(r.source).source === r.source])); } };

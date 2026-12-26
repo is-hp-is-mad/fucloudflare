@@ -611,6 +611,17 @@ async fn cdn_cgi_paths_and_dot_segments_do_not_get_round_access() {
     assert_eq!(get(&env, "example.com", "/cdn-cgi/hello/blocked").await.status, 403);
 }
 
+/// `fetch(url, { cf: { cacheTtl } })` keeps nothing of a page Access guards,
+/// whosever session the fetch had.
+#[tokio::test]
+async fn what_access_guards_is_not_for_a_workers_own_cache_either() {
+    let (env, _, _) = setup_access(admin_app()).await;
+    let snap = env.store.snapshot();
+    for (url, guarded) in [("http://example.com/admin/x", true), ("http://example.com/admin", true), ("https://EXAMPLE.com/admin/", true), ("http://example.com/open", false), ("http://elsewhere.test/admin/x", false)] {
+        assert_eq!(env.edge.guards(&snap, url), guarded, "{url}");
+    }
+}
+
 #[tokio::test]
 async fn a_workers_fetch_reaches_what_access_guards_only_with_its_own_visitors_session() {
     let (env, p, app_id) = setup_access(admin_app()).await;

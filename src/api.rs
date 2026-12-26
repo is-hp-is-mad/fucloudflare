@@ -5460,10 +5460,12 @@ async fn d1_query(State(st): St, axum::Extension(who): Who, Path(db_id): Path<St
         .map_err(bad)?;
     let d1 = d1_store(&st)?;
     own_database(&d1, &who, &db_id)?;
-    let res = tokio::task::spawn_blocking(move || d1.query(&db_id, &req.sql, params, false, false, None))
+    let mut res = tokio::task::spawn_blocking(move || d1.query(&db_id, &req.sql, params, false, false, None))
         .await
         .map_err(|e| bad(e.to_string()))?
         .map_err(bad)?;
+    // (the order of the columns, for a Worker)
+    res.as_object_mut().map(|r| r.remove("columns"));
     if !st.role.is_accelerate() {
         wake_push(&st);
     }

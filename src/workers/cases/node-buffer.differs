@@ -1,0 +1,6 @@
+.badalloc "RangeError: The value \"-1\" is invalid for option \"size\" ERR_OUT_OF_RANGE"
+.badarg "TypeError: The \"value\" argument must not be of type number. Received type number ERR_INVALID_ARG_TYPE"
+.badarg2 "TypeError: The first argument must be one of type string, Buffer, ArrayBuffer, Array, or Array-like Object. Received type undefined ERR_INVALID_ARG_TYPE"
+.badenc "TypeError: Unknown encoding: nope ERR_UNKNOWN_ENCODING"
+.range "RangeError: Trying to access beyond buffer length undefined"
+.range2 "RangeError: \"value\" argument is out of bounds undefined"

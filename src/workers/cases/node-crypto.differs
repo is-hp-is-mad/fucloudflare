@@ -1,0 +1,9 @@
+.badupd "TypeError: The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. ERR_INVALID_ARG_TYPE"
+.gcmbad "Error: Unsupported state or unable to authenticate data undefined"
+.ivlen "TypeError: Invalid initialization vector ERR_CRYPTO_INVALID_IV"
+.keylen "RangeError: Invalid key length ERR_CRYPTO_INVALID_KEYLEN"
+.randint "RangeError: The value of \"max\" is out of range. undefined"
+.secret.3.ext (nothing)
+.tselen "RangeError: Input buffers must have the same byte length ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH"
+.twice "Error: Digest already called ERR_CRYPTO_HASH_FINALIZED"
+.upd "Error: Digest already called ERR_CRYPTO_HASH_FINALIZED"

@@ -1,0 +1,1 @@
+{"arrays":[26109,1533015548],"maps":[100656,-950284599],"sets":[34809,1218390991],"species":[true,[2,3],[1,4],2],"frozen_splice":"TypeError","frozen_unshift":"TypeError","frozen_shift":"TypeError","frozen_splice0":"TypeError","nolen":["TypeError",[2,3,null]],"lru":[4900,100,4900,4999],"big":[1000000,"RangeError","RangeError"]}

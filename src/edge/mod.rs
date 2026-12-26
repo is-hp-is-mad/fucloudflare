@@ -537,6 +537,7 @@ fn zh(en: &str) -> Option<&'static str> {
         "this node hands requests for this name to a full node" => "这个节点把这个名字的请求交给完整节点处理",
         "Access denied" => "访问被拒绝",
         "Too many requests" => "请求过于频繁",
+        "Upgrade required" => "需要升级连接",
         "Bad gateway" => "网关错误",
         "Request timeout" => "请求超时",
         "Method not allowed" => "请求方法不允许",
@@ -580,6 +581,7 @@ fn zh(en: &str) -> Option<&'static str> {
         "request body too large or interrupted" => "请求体过大或传输中断。",
         "HTTP/3 is not enabled for this site" => "这个站点没有启用 HTTP/3。",
         "the worker script for this route failed" => "这条路由的 Worker 脚本运行出错。",
+        "the Worker answered with a WebSocket, and none was asked for" => "这个 Worker 回的是 WebSocket 连接，而这次访问没有要求建立 WebSocket。",
         "too many concurrent worker executions" => "同时运行的 Worker 太多。",
         "worker runtime shutting down" => "Worker 运行时正在关闭。",
         "maximum internal forwarding hops exceeded" | "this request already passed through this edge" => "请求在边缘节点之间形成了循环。",
@@ -1394,6 +1396,32 @@ async fn read_page(mut body: Body, limit: usize, within: Option<Duration>) -> (V
     }
 }
 
+/// A body read up to `limit` bytes: all of it, or the body as it was before.
+pub(crate) async fn whole_or_rest(body: Body, limit: usize) -> Result<Result<Bytes, Body>, BoxError> {
+    let (chunks, rest) = read_up_to(body, limit).await?;
+    Ok(match rest {
+        None => Ok(joined(chunks)),
+        Some(rest) => Err(Prefixed { head: chunks.into(), rest }.boxed()),
+    })
+}
+
+fn joined(chunks: Vec<Bytes>) -> Bytes {
+    if chunks.len() == 1 {
+        return chunks.into_iter().next().expect("one");
+    }
+    chunks.concat().into()
+}
+
+/// The same, of what is there within the time given; one that breaks off
+/// does so where it is read, after what came of it.
+pub(crate) async fn whole_or_coming(body: Body, limit: usize, within: Option<Duration>) -> Result<Bytes, Body> {
+    match read_page(body, limit, within).await {
+        (chunks, Read::All) => Ok(joined(chunks)),
+        (chunks, Read::More(rest)) => Err(Prefixed { head: chunks.into(), rest }.boxed()),
+        (chunks, Read::Broken(e)) => Err(Prefixed { head: chunks.into(), rest: BrokenOff(Some(e)) }.boxed()),
+    }
+}
+
 /// Does `If-Range` name the version these headers describe? Only by strong
 /// comparison (RFC 9110 section 13.1.5): a weak entity tag never matches,
 /// whether the client's or the copy's; a date has to be the copy's
@@ -1544,7 +1572,7 @@ impl ReqBody {
     }
 }
 
-/// The Worker making a subrequest (see [`Edge::subrequest_from`]): its name
+/// The Worker making a subrequest (see [`Edge::subrequest_stream`]): its name
 /// (empty for none) and how many Workers ran it through `fetch()`.
 #[derive(Debug, Clone, Copy)]
 pub struct Caller<'a> {
@@ -2998,8 +3026,7 @@ impl Edge {
         Ok(out)
     }
 
-    /// `fetch()` as seen by a worker: hosts served by this edge go through
-    /// cache and origin selection, anything else is fetched directly.
+    /// [`Edge::subrequest_stream`] of no Worker in particular, its answer read whole.
     #[cfg(test)]
     pub async fn subrequest(
         self: &Arc<Self>,
@@ -3010,10 +3037,16 @@ impl Edge {
         headers: Vec<(String, String)>,
         body: Bytes,
     ) -> Result<(u16, Vec<(String, String)>, Bytes), String> {
-        self.subrequest_from(snap, parent, Caller { script: "", depth: 0 }, method, url, headers, body).await
+        let resp = self.subrequest_stream(snap, parent, Caller { script: "", depth: 0 }, method, url, headers, ReqBody::Buffered(body)).await?;
+        let (parts, body) = resp.into_parts();
+        let data = collect_limited(body, WORKER_BODY_LIMIT).await.map_err(|e| format!("reading response body: {e}"))?;
+        Ok((parts.status.as_u16(), worker_pairs(&parts.headers), data))
     }
 
-    /// [`Edge::subrequest`] made by the Worker `caller`. A host of this edge
+    /// `fetch()` as the Worker `caller` makes it: hosts served by this edge go
+    /// through cache and origin selection, anything else is fetched directly;
+    /// the answer's body is still coming in. No redirect is followed here
+    /// (crate::workers' ops.rs does). A host of this edge
     /// that is another Worker's runs that Worker, as a visitor would reach
     /// it: a Worker custom domain always (as on Cloudflare, where one Worker
     /// may call another's custom domain), a route when its Worker is not the
@@ -3023,7 +3056,7 @@ impl Edge {
     /// fleet (`workers/mail` at `workers/auth`) got the origin behind the
     /// OAuth site's host, which a custom domain does not even have.
     #[allow(clippy::too_many_arguments)]
-    pub async fn subrequest_from(
+    pub async fn subrequest_stream(
         self: &Arc<Self>,
         snap: &Arc<Snapshot>,
         parent: &ReqInfo,
@@ -3031,8 +3064,32 @@ impl Edge {
         method: &str,
         url: &str,
         headers: Vec<(String, String)>,
-        body: Bytes,
-    ) -> Result<(u16, Vec<(String, String)>, Bytes), String> {
+        body: ReqBody,
+    ) -> Result<Response<Body>, String> {
+        self.subrequest_with(snap, parent, caller, method, url, headers, body, None).await
+    }
+
+    /// Does Access stand before this address of this edge? What is behind it
+    /// is for the one who asks.
+    pub(crate) fn guards(&self, snap: &Snapshot, url: &str) -> bool {
+        let Ok(uri) = url.parse::<hyper::Uri>() else { return true };
+        let host = uri.host().unwrap_or_default().to_ascii_lowercase();
+        snap.edge_zone(&host).is_some_and(|zone| access::guards(zone, &host, uri.path()))
+    }
+
+    /// [`Edge::subrequest_stream`]; `on_upgrade`: the end of a pipe to join a WebSocket with.
+    #[allow(clippy::too_many_arguments)]
+    async fn subrequest_with(
+        self: &Arc<Self>,
+        snap: &Arc<Snapshot>,
+        parent: &ReqInfo,
+        caller: Caller<'_>,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        mut body: ReqBody,
+        on_upgrade: Option<websocket::ClientSide>,
+    ) -> Result<Response<Body>, String> {
         let uri: hyper::Uri = url.parse().map_err(|e| format!("invalid URL '{url}': {e}"))?;
         let https = match uri.scheme_str() {
             Some("https") => true,
@@ -3050,12 +3107,23 @@ impl Edge {
             path: uri.path().to_string(),
             query: uri.query().unwrap_or("").to_string(),
             headers: headers.clone(),
+            country: parent.country.clone(),
+            continent: parent.continent.clone(),
+            region: parent.region.clone(),
+            asn: parent.asn,
+            as_org: parent.as_org.clone(),
+            ray: parent.ray.clone(),
             ..Default::default()
         };
 
         // a Worker checking a widget token: answered here, see `widget::for_worker`
         if info.path == widget::SITEVERIFY_PATH {
-            if let Some(answer) = widget::for_worker(self, &host, &info.method, &headers, &body) {
+            let whole = body.collect(WORKER_BODY_LIMIT).await.map_err(|e| e.detail.to_string())?;
+            body = ReqBody::Buffered(whole.clone());
+            if let Some((status, headers, data)) = widget::for_worker(self, &host, &info.method, &headers, &whole) {
+                let mut answer = Response::new(full(data));
+                *answer.status_mut() = StatusCode::from_u16(status).map_err(|e| e.to_string())?;
+                *answer.headers_mut() = header_map(&headers);
                 return Ok(answer);
             }
         }
@@ -3086,12 +3154,13 @@ impl Edge {
                     return Err(format!("{url}: its Worker runs on the fleet's full nodes only"));
                 }
                 info.headers = worker_pairs(&map);
+                let body = body.collect(WORKER_BODY_LIMIT).await.map_err(|e| e.detail.to_string())?;
                 crate::workers::run_at(self.clone(), snap.clone(), script, info, body, caller.depth + 1)
                     .await
                     .map_err(|e| format!("{} {}: {}", e.status, e.title, e.detail))?
             }
             Some(zone) => {
-                let out = Outgoing { info, headers: map, body: ReqBody::Buffered(body), on_upgrade: None, grpc: false, refresh: false, leg: Leg::Origin };
+                let out = Outgoing { info, headers: map, body, on_upgrade, grpc: false, refresh: false, leg: Leg::Origin };
                 self.fetch(snap, zone, out).await.map_err(|e| format!("{} {}: {}", e.status, e.title, e.detail))?
             }
             None => {
@@ -3128,28 +3197,128 @@ impl Edge {
                     upper_tier: false,
                 };
                 strip_hop_by_hop(&mut map);
+                // Who the visitor is stays here, when the Worker hands their
+                // whole request on to somebody else's server (as Cloudflare
+                // puts its own address there). An `x-real-ip` a Worker sets
+                // by itself goes out.
+                if map.get("cf-connecting-ip").and_then(|v| v.to_str().ok()).is_some_and(|v| parent.ip.is_some_and(|ip| ip.to_string() == v)) {
+                    for name in crate::workers::CLIENT_CLAIMS {
+                        map.remove(*name);
+                    }
+                }
+                if on_upgrade.is_some() {
+                    map.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+                    map.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+                }
                 map.append("cdn-loop", HeaderValue::from_static(LOOP_TOKEN));
-                let mut req = Request::new(full(body));
+                let mut req = Request::new(body.into_body());
                 *req.method_mut() =
                     Method::from_bytes(info.method.as_bytes()).map_err(|_| "invalid method".to_string())?;
                 *req.uri_mut() = info.uri().parse().map_err(|_| "invalid URL path".to_string())?;
                 *req.headers_mut() = map;
-                let resp = self.upstream.send(&target, req).await.map_err(|e| format!("fetch failed: {e:?}"))?;
+                let mut resp = self.upstream.send(&target, req).await.map_err(|e| match e {
+                    UpstreamError::Timeout => "Network connection lost. (the server did not answer in time)".to_string(),
+                    UpstreamError::Tls(why) => format!("Network connection lost. (TLS: {why})"),
+                    UpstreamError::Down(why) | UpstreamError::Lost(why) | UpstreamError::Other(why) => format!("Network connection lost. ({why})"),
+                })?;
+                if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                    let client = on_upgrade.ok_or("the server switched protocols without being asked to")?;
+                    let origin = hyper::upgrade::on(&mut resp);
+                    // (as it comes, so that the Worker sees how it ended)
+                    tokio::spawn(join_upgraded(client, origin, false, self.ws_opts(false)));
+                    let (parts, _) = resp.into_parts();
+                    return Ok(Response::from_parts(parts, full(Bytes::new())));
+                }
                 let (mut parts, body) = resp.into_parts();
+                let body = streaming_idle(body, &parts.headers);
                 strip_hop_by_hop(&mut parts.headers);
-                Response::from_parts(parts, streaming(body))
+                Response::from_parts(parts, body)
             }
         };
-        let (parts, body) = resp.into_parts();
-        let data = collect_limited(body, WORKER_BODY_LIMIT).await.map_err(|e| format!("reading response body: {e}"))?;
-        Ok((parts.status.as_u16(), worker_pairs(&parts.headers), data))
+        Ok(resp)
+    }
+
+    /// A TCP connection for a Worker's `connect()` (crate::workers::tcp): not
+    /// to a private address or a node of the fleet, and not to port 25.
+    pub(crate) async fn worker_tcp(&self, host: &str, port: u16, tls: Tls) -> std::io::Result<upstream::Stream> {
+        if port == 25 || port == 0 {
+            return Err(std::io::Error::other("this port is not open to Workers"));
+        }
+        #[cfg(test)]
+        let guarded = !self.allow_subrequest_loopback.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let guarded = true;
+        let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+        let target = Target {
+            sni: host.clone(),
+            host,
+            alternates: Vec::new(),
+            twin: None,
+            port,
+            tls,
+            host_header: String::new(),
+            h2: false,
+            h2_offer: false,
+            block_private_ips: guarded,
+            block_fleet: true,
+            relay: Vec::new(),
+            upper_tier: false,
+        };
+        self.upstream.open(&target).await
+    }
+
+    /// A Worker's answer that is a WebSocket: joined with the visitor's connection.
+    fn worker_websocket(&self, mut resp: Response<Body>, asked: &HeaderMap, on_upgrade: Option<websocket::ClientSide>, internal: bool) -> Result<Response<Body>, EdgeError> {
+        let end = resp.extensions_mut().remove::<crate::workers::sockets::Answered>().and_then(|a| a.take());
+        let (Some(client), Some(end)) = (on_upgrade, end) else {
+            return Err(EdgeError::new(426, "Upgrade required", "the Worker answered with a WebSocket, and none was asked for"));
+        };
+        let mut opts = self.ws_opts(!internal);
+        opts.meter = (!internal).then(|| self.limits.clone());
+        tokio::spawn(async move {
+            if let Some(client) = client.ready().await {
+                websocket::relay(client, end, opts).await;
+            }
+        });
+        let accept = tunnel::websocket_accept(asked.get("sec-websocket-key").map(|v| v.as_bytes()).unwrap_or_default());
+        let headers = resp.headers_mut();
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        if let Ok(v) = HeaderValue::from_str(&accept) {
+            headers.insert("sec-websocket-accept", v);
+        }
+        Ok(resp)
+    }
+
+    /// [`Edge::subrequest_stream`] for a WebSocket: the answer, and with a
+    /// `101` the Worker's end of the connection. A host of this edge that is
+    /// another Worker's gives that Worker's own.
+    pub async fn subrequest_socket(self: &Arc<Self>, snap: &Arc<Snapshot>, parent: &ReqInfo, caller: Caller<'_>, url: &str, mut headers: Vec<(String, String)>) -> Result<(Response<Body>, Option<tokio::io::DuplexStream>), String> {
+        // (compression would be agreed on by two sides that a Worker may stand between: none)
+        headers.retain(|(n, _)| !matches!(n.as_str(), "connection" | "upgrade" | "sec-websocket-key" | "sec-websocket-extensions" | "sec-websocket-accept"));
+        headers.push(("upgrade".into(), "websocket".into()));
+        headers.push(("connection".into(), "Upgrade".into()));
+        headers.push(("sec-websocket-key".into(), websocket::new_key()));
+        if !headers.iter().any(|(n, _)| n == "sec-websocket-version") {
+            headers.push(("sec-websocket-version".into(), "13".into()));
+        }
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let mut resp = self.subrequest_with(snap, parent, caller, "GET", url, headers, ReqBody::Buffered(Bytes::new()), Some(websocket::ClientSide::Pipe(theirs))).await?;
+        if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return Ok((resp, None));
+        }
+        let end = match resp.extensions_mut().remove::<crate::workers::sockets::Answered>() {
+            Some(answered) => answered.take().ok_or("the WebSocket is gone")?,
+            None => ours,
+        };
+        Ok((resp, Some(end)))
     }
 
     /// A request the node makes for itself (an OpenID Connect provider's
     /// discovery, keys, token and user info, see crate::oauth::send) to a
     /// host that is a Worker of this fleet, such as the built-in auth
     /// service: run here, as a Worker's `fetch()` to it runs
-    /// ([`Edge::subrequest_from`]). Sent over the network instead, the
+    /// ([`Edge::subrequest_stream`]). Sent over the network instead, the
     /// request came back in through a node's front door as a visitor with no
     /// browser, from a data-centre address, and the zone's security level,
     /// bot fight mode or firewall rules could challenge or refuse it (the
@@ -3224,7 +3393,7 @@ impl Edge {
     }
 
     /// The Worker a subrequest to a host of `zone` runs, see
-    /// [`Edge::subrequest_from`]; `None`: the request goes to the origin.
+    /// [`Edge::subrequest_stream`]; `None`: the request goes to the origin.
     fn worker_of_subrequest(snap: &Snapshot, zone: &ZoneSnap, info: &ReqInfo, caller: &Caller<'_>) -> Option<Arc<crate::items::WorkerScript>> {
         // a paused zone runs no Worker; a `/cdn-cgi/` path is left as it was
         if zone.zone.paused || info.path.starts_with("/cdn-cgi/") {
@@ -3949,11 +4118,15 @@ impl Edge {
                 }
                 let body = body.collect(WORKER_BODY_LIMIT).await?;
                 info.headers = worker_pairs(&headers);
-                if workercache::on(script) && !cdn_cgi && robots_head.is_none() {
+                info.ray = ray.to_string();
+                if workercache::on(script) && !cdn_cgi && robots_head.is_none() && on_upgrade.is_none() {
                     workercache::answer(&self, &snap, zone, script, info, &headers, body, false).await?
                 } else {
                     let mut resp = crate::workers::run(self.clone(), snap.clone(), script.clone(), info, body).await?;
                     resp.extensions_mut().insert(cache::Why("worker"));
+                    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                        return self.worker_websocket(resp, &headers, on_upgrade, internal);
+                    }
                     resp
                 }
             }
@@ -4066,6 +4239,12 @@ impl Edge {
             headers: header_pairs(req.headers()),
             ja4: req.extensions().get::<TlsInfo>().map(|t| t.ja4.clone()).unwrap_or_default(),
             client_cert_verified: mtls::verified(req.extensions()),
+            protocol: match req.version() {
+                hyper::Version::HTTP_3 => "HTTP/3",
+                hyper::Version::HTTP_2 => "HTTP/2",
+                hyper::Version::HTTP_10 => "HTTP/1.0",
+                _ => "HTTP/1.1",
+            },
             ..Default::default()
         };
         if let Some(geo) = self.geo.get() {

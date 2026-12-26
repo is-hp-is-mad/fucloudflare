@@ -347,6 +347,16 @@ pub struct Here {
 }
 
 impl Edge {
+    /// This node's data center, for a Worker's `request.cf`.
+    pub(crate) fn colo(&self) -> String {
+        self.here().colo
+    }
+
+    /// Where an address is, as far as GeoIP knows its city.
+    pub(crate) fn place_of(&self, ip: IpAddr) -> Option<crate::geo::Place> {
+        self.geo.get()?.place(ip).filter(|p| p.city.is_some())
+    }
+
     pub(super) fn here(&self) -> Here {
         let (node, _) = self.limits.own();
         let node = if node.is_empty() { "local".to_string() } else { node };

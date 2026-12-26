@@ -16,7 +16,7 @@
 | WAF | 自定义规则、限速、托管规则集、人机验证（`js_challenge` / `managed_challenge`）、按 IP 威胁分的安全级别与 Under Attack 模式、自动防火墙、安全事件日志（全机群汇总）、规则共用的 IP 列表（`ip.src in $名字`） |
 | 回源规则 | 按表达式改写回源地址 / 端口 / 协议 / Host 头 / SNI |
 | Spectrum | 任意 TCP / UDP 端口转发，可选 PROXY protocol v1 |
-| Workers | 在边缘节点运行 JavaScript（Fetch API 子集） |
+| Workers | 在边缘节点运行 JavaScript（接口照 Cloudflare Workers，含 WebSocket、流、`node:` 模块） |
 
 ## 运行
 
@@ -853,17 +853,29 @@ export default {
 }
 ```
 
-支持 `export default { fetch }` 和 `addEventListener("fetch", ...)` 两种写法；提供 `Request` `Response` `Headers`
-`URL` `URLSearchParams` `fetch` `console`。`fetch` 访问本边缘托管的域名时走缓存和回源规则，其余地址直接外连。
-访客的地址和国家在 `request.cf.clientIp`、`request.cf.country`；请求自带的 `cf-connecting-ip`、`fcf-connecting-ip`、`cf-ipcountry`、`fcf-ipcountry` 是访客自己写的，Worker 里看不到。
+支持 `export default { fetch }`（ES 模块，严格模式）和 `addEventListener("fetch", ...)` 两种写法，接口和报错照 Cloudflare Workers，
+`src/workers/cases/` 里有逐项和 Cloudflare 自己的运行时对过的脚本。`fetch` 访问本边缘托管的域名时走缓存和回源规则，其余地址直接外连。
 
-- **隔离**：每个请求（以及每封邮件、每次定时触发）都新建一个 JS 上下文，上一个请求留下的全局变量、模块顶层变量、改过的原型、没结束的 Promise 到下一个请求都不在，两个脚本之间也什么都不共享。这是有意的：Boa 0.22 解析出的脚本绑在创建它的上下文（realm 和字符串表）上，不能跨上下文复用；只重置 realm 的话，新 realm 照样要建全部内置对象，前置脚本和用户脚本照样要重新编译，还会把上一个请求没跑完的任务带进下一个请求。要跨请求保存的东西放 KV 或 D1。
-- **字节请求体**：`request.arrayBuffer()` / `request.bytes()` 原样拿到请求体的每个字节（`text()` / `json()` 照旧按 UTF-8 解码，坏的字节换成替换符）；`new Response(...)` 除了字符串还接受 `ArrayBuffer`、`Uint8Array`、`DataView` 等，构造时复制一份，二进制体不自动加 `Content-Type`。单个体不超过 16 MiB，一次执行交给边缘的字节体合计不超过 64 MiB。
+- **有的**：`fetch`（流式、`AbortSignal`、`redirect`、`cf.cacheTtl` 等）、`Request` `Response` `Headers` `URL` `URLPattern` `FormData` `Blob` `File`、
+  `ReadableStream` / `WritableStream` / `TransformStream`（含字节流、`FixedLengthStream`、`CompressionStream`、`TextDecoderStream`）、`WebSocket` 和 `WebSocketPair`（应答 `101`、中转、主动连出）、
+  `HTMLRewriter`、`crypto.subtle`（含 `timingSafeEqual`、`DigestStream`）、`setTimeout` / `setInterval`、`structuredClone`、`EventSource` 式的长应答、`Intl` 和各时区的日期、`caches`、
+  `node:` 模块（`buffer` `crypto` `events` `util` `stream` `path` `url` `async_hooks` `assert` `zlib` `net` `tls` `http` `https` 等；`fs`、`child_process`、监听端口这类要系统的能导入，一调用就报错）。
+- **TCP 连接**：`import { connect } from "cloudflare:sockets"`，用法同 Cloudflare（`secureTransport` 的 `on` / `starttls`、`allowHalfOpen`、`startTls()`），`node:net`、`node:tls` 连出去走的也是它，所以 node-postgres、Postgres.js、mysql2 这类驱动能直接用。
+  只能连公网地址：内网、回环地址、本集群的节点和 25 端口都连不上；TLS 按公共根证书验证。连接随那次执行结束。
+- **访客**：`cf-connecting-ip`、`x-real-ip`、`cf-ipcountry`、`cf-ray`、`cf-visitor`、`x-forwarded-proto` 由边缘写好交给 Worker，访客自己带来的同名头先去掉；
+  `request.cf` 有 `clientIp`、`country`、`city`、`colo`、`asn`、`httpProtocol` 等。Worker 拿访客的请求头去请求别人的服务器时，访客地址这几个头不会带出去。
+- **没有的**：WebAssembly、R2、Queues、Durable Objects、Service bindings。
+- **时间**：一次请求最多等 100 秒，已经开始应答的流和 WebSocket 不算（流最长 1 小时，WebSocket 最长 24 小时），定时任务 15 分钟，应答之后 `waitUntil` 再给 30 秒；一次执行最多 500 个子请求。等待不占 CPU 时间。
+- **内存**：一个 Worker 最多占 512 MiB（节点给 fucf 的内存不到 1 GiB 时是它的一半，不低于 256 MiB），超过就停下并报 `exceeded the memory limit`，不会拖垮节点；流式转手大文件不受影响。
+  单个 `ArrayBuffer` 最多 128 MiB，字符串最多约 5.3 亿个字符，`BigInt` 最多 800 万位二进制；PBKDF2 最多 400 万轮，scrypt 最多用 160 MiB。
+
+- **隔离**：两个脚本之间什么都不共享。管理员的 Worker 像 Cloudflare 那样留着上下文给下一个请求用（模块顶层变量还在，省下编译的时间；抛错、超时的那次用过就丢，节点忙时也可能换新的），其他账户的 Worker 每个请求都新建上下文；`PATCH /workers/limits` 的 `warm_isolates` 可以改（0 都新建，1 只留管理员的，2 都留）。要跨请求可靠保存的东西放 KV 或 D1。
+- **字节请求体**：`request.arrayBuffer()` / `request.bytes()` 原样拿到请求体的每个字节（`text()` / `json()` 照旧按 UTF-8 解码，坏的字节换成替换符）；`new Response(...)` 除了字符串还接受 `ArrayBuffer`、`Uint8Array`、`DataView`、流等，字节体构造时复制一份，不自动加 `Content-Type`。请求和应答的体直接转手（`new Response(res.body, res)`），或者用流边写边发（应答、`fetch()` 的请求体都行）时不限大小；读进内存的单个体不超过 16 MiB，一次执行交给边缘的字节体合计不超过 64 MiB。
 - **Worker 前面的缓存**（默认关，按脚本开：`PATCH /workers/scripts/{name}/settings` 的 `cache_options: {"enabled": true}`，面板：编辑脚本 → 缓存它的公开应答）：脚本的应答写明 `Cache-Control: public, max-age=N`（或 `s-maxage`、`CDN-Cache-Control`、`Cloudflare-CDN-Cache-Control`）时，边缘存下来直接给后面的访客，不再运行脚本——脚本里的日志、计数也就不会有。带 `Set-Cookie`、`private`、`no-store` 的应答，带 `Authorization` 的请求和 Access 后面的一律不存；没写明公开的也不存。因人而异的应答（看 Cookie、国家、请求头的）不要写 `public`。同一时刻来的多个访客只运行一次；支持 `stale-while-revalidate`（最长 7 天）；脚本出错或回 5xx 时过期不到一天的副本顶上（`STALE`）。缓存规则的缓存键字段和两个“过期后先给旧的”字段对它也有效。所有节点都升级之后再开。各种清除（含 `Cache-Tag`）对它一样有效；改代码、变量或绑定后从头存，`cross_version_cache: true` 时沿用。
 - **Cache API**：脚本里有 `caches.default` 和 `await caches.open("名字")`，各有 `match`、`put`、`delete`，用法和报错同 Cloudflare：`put` 只收 GET，206 和 `Vary: *` 抛错；存多久看 `Cache-Control` / `Expires`，都没写时按状态码（200 是两小时）；`no-store`、`private`、`no-cache`、带 `Set-Cookie` 的不存也不报错（`private=Set-Cookie` 则去掉 Cookie 再存）；`match` 认 `Range` 和 `If-None-Match`。
   存在运行脚本的那个节点的内存里（占边缘缓存的额度，放不下时最久没用的先走，节点重启就没了），别的节点看不到；一次执行最多存 64 MiB、取 64 MiB。压缩过的应答解开存，发给访客时再按访客能收的重新压缩。定时任务和邮件处理函数存的另算一份，访客请求里取不到。每个脚本在每个域名下各有自己的一份，读不到也改不了别的脚本、别的域名、别的账户存的，和域名自己的边缘缓存也完全分开（Cloudflare 的 `caches.default` 是整个域名共用的）。删掉脚本再建同名的从头存；改代码不影响已存的。清除整个域名、URL、前缀、主机名、`Cache-Tag` 时各节点上的都一起清掉，`cache.delete()` 只管本节点。
 - **`ctx`**：`waitUntil()` 里的任务失败、不结束或超时只写日志，不影响应答和别的任务（邮件处理函数也一样）；`passThroughOnException()` 之后脚本抛错时改由源站应答（自定义域名没有源站，仍是 500）。
-- **上传与打包**：脚本只能是一个文件（`export default {...}`、esbuild 生成的末尾 `export { x as default };` 或 `addEventListener`），没有模块加载器，其他 `import` / `export` 上传时就被拒（运行时自己的 `WorkflowEntrypoint`、`NonRetryableError`，以及 `export class` 这类具名导出除外，工作流的类就从这里找）。`PUT` 也接受 wrangler 那样的 `multipart/form-data`：`metadata` 部分（JSON，`main_module` 或 `body_part` 指明脚本）加上恰好一个同名的 JavaScript 部分，存下的就是这个模块本身。多个模块、wasm / 文本 / 数据模块、source map、workflow 以外的 `bindings`、`assets` 一律 400，什么都不改；变量和 KV / D1 绑定用 `PATCH /workers/scripts/{name}/settings` 设置。所以先打成一个文件：`wrangler deploy --dry-run --outdir dist` 用 esbuild 打包、不调用任何接口，再用 curl 上传 `dist/` 里的文件（例子见 `docs/api.md`）。
+- **上传与打包**：脚本只能是一个文件（`export default {...}`、esbuild 生成的末尾 `export { x as default };` 或 `addEventListener`），没有模块加载器，只能 `import` 运行时自己的模块（`cloudflare:workers`、`cloudflare:workflows`、`cloudflare:email`、`cloudflare:sockets`、`node:*`），别的上传时就被拒；具名导出（`export class` 等）可以写，工作流的类就从这里找。`PUT` 也接受 wrangler 那样的 `multipart/form-data`：`metadata` 部分（JSON，`main_module` 或 `body_part` 指明脚本）加上恰好一个同名的 JavaScript 部分，存下的就是这个模块本身。多个模块、wasm / 文本 / 数据模块、source map、workflow 以外的 `bindings`、`assets` 一律 400，什么都不改；变量和 KV / D1 绑定用 `PATCH /workers/scripts/{name}/settings` 设置。所以先打成一个文件：`wrangler deploy --dry-run --outdir dist` 用 esbuild 打包、不调用任何接口，再用 curl 上传 `dist/` 里的文件（例子见 `docs/api.md`）。
 - **用 wrangler 部署**：`wrangler deploy` 部署前后要问的接口都有应答（带不带 `/accounts/{id}` 都行）：`/workers/services/{name}`（`tag` 由名字算出，各节点一致；`last_deployed_from` 固定为 `"api"`）、
   `/workers/workers/{name}`、`.../secrets`（总是 `[]`）、`.../deployments`（`{"deployments": []}`）、`.../subdomain`（workers.dev 只能关）、`.../schedules`（读写的就是设置里的 `crons`）
   和 `PUT .../routes`（按模式找到所在域名，替换这个脚本在各域名的路由，其他脚本的路由不动；整个请求体先检查完再改，被别的脚本占用的模式 409）。
@@ -917,7 +929,7 @@ export class Orders extends WorkflowEntrypoint {
   回调至少执行一次（回调做完、结果还没存下时节点停了，就会再做一次），所以回调要能重复执行。同名的第二个步骤拿到的是第一个的结果。
 - **重试**：步骤默认重试 5 次、间隔 10 秒、指数退避、超时 10 分钟；`backoff` 可以是 `constant` / `linear` / `exponential`，间隔最长 7 天。
   时长写毫秒数或 `"30 seconds"`、`"2 days"` 这样的字符串。抛 `NonRetryableError`（从 `cloudflare:workflows` 导入）、结果不是 JSON、结果超过大小限制，都直接失败不重试。
-  重试用完后错误抛回 `run`，可以 `try/catch`。超时在回调结束时检查（运行时没法中途停下回调），每次执行仍受 Worker 30 秒的限制。
+  重试用完后错误抛回 `run`，可以 `try/catch`。超时在回调结束时检查（运行时没法中途停下回调），每次执行仍受 Worker 的时间限制。
   整次执行出错（超时、`run` 在等一个不是步骤的 Promise、脚本没了）隔 10 秒、20 秒再试，连续第三次就把实例标为出错。
 - **状态**：`queued` 排队、`running` 运行、`waiting` 睡眠或等待重试、`paused` 暂停、`complete` 完成、`errored` 出错、`terminated` 终止。
   暂停时正在跑的那次执行照样跑完、结果留下，然后停住；重启清空所有步骤从头再跑，做过的步骤会再做一次。
@@ -2279,7 +2291,7 @@ const { rows } = await env.HYPERDRIVE.query("SELECT id, name FROM users WHERE id
   不支持 `verify-ca`、客户端证书和自定义 CA。明文密码只在 TLS 里发；MD5、SCRAM-SHA-256 都支持，SCRAM 还要服务器证明自己知道密码。
 - 源站必须是公网地址：回环、内网等保留地址要节点开 `--hyperdrive-private-origins` 才连，云元数据和链路本地地址开了也不连；
   域名每次解析都重新检查，改 DNS 也指不到内网。
-- Cloudflare 的绑定给的是连接串，由驱动（node-postgres、Postgres.js）通过 TCP socket `connect()`；这里的 Worker 没有 TCP socket，
+- Cloudflare 的绑定给的是连接串，由驱动（node-postgres、Postgres.js）连到它的连接池；这里的连接池不接受驱动连进来，
   所以绑定保留 `connectionString`、`host`、`port`、`user`、`password`、`database` 这些字段（主机和密码是占位的，真密码不进 Worker），
   `connect()` 直接报错，改用 `query(sql, params)` 或 `query({ text, values, rowMode: "array" })`，结果同 node-postgres：`{command, rowCount, fields, rows}`。
   数据库报错时 reject 的 `Error` 带 `code`（SQLSTATE）、`severity`、`detail`、`hint`、`position`。
@@ -2503,11 +2515,9 @@ python scripts\dnsq.py 127.0.0.1 53 www.example.com A   # 手动查询 DNS
 - 封禁导出（`--ban-export`）：只导出动作为拦截的规则；规则里手写的 IPv4 网段和短于 /16 的 IPv6 网段不导出。
 - WAF：托管规则是一组按位置加权打分的特征，不是完整的 OWASP CRS，也没有机器学习的攻击分数；请求体只检查前 1 MiB。
   `waf_relax_authenticated` 打开后，带像样 API 凭证的请求正文放宽检查，伪造一个看起来像真的 token 就能少被查正文（默认关）。
-- Workers：每个请求新建 JS 上下文（无全局状态复用，每次都要重新编译前置脚本和用户脚本）；只支持单文件脚本，
-  `wrangler deploy` 只能完成某个名字的第一次部署（已有的 Worker 要走 versions 接口，fucf 不保存版本，
-  再部署要先 `--dry-run --outdir` 打包再用 curl 上传），不支持 workers.dev、自定义域名、secrets 和 `wrangler versions` / `rollback` / `delete`；不支持流式 API；
-  单请求最多 50 个子请求，体积上限 16 MiB。
-  CPU 限制靠循环次数上限，墙钟超时 30 秒后向客户端返回 500，但脚本线程要到自身结束才释放。
+- Workers：只支持单文件脚本（最多 1 MiB），`wrangler deploy` 只能完成某个名字的第一次部署（已有的 Worker 要走 versions 接口，fucf 不保存版本，
+  再部署要先 `--dry-run --outdir` 打包再用 curl 上传），不支持 workers.dev、secrets 和 `wrangler versions` / `rollback` / `delete`；
+  没有 WebAssembly、R2、Queues、Durable Objects、Service bindings。脚本由解释器执行，同样的计算比 Cloudflare 慢，占的内存也多，重活放到别处。
 - Access：只支持 OpenID Connect 身份提供方（没有 SAML、一次性 PIN、服务令牌和设备姿态）；授权的一次性只在单个节点上保证；不保护原生反向代理规则和 Spectrum。
 - Spectrum：所有应用共用边缘 IP，同一协议端口只能被一个应用占用；UDP 会话空闲 60 秒回收。
 - 隧道：只转发 HTTP(S) 和 WebSocket，不支持任意 TCP/UDP；只走 TCP 上的 TLS（指纹是 rustls 的），防封锁能力见"隧道"一节；连接和计数只在各节点内存里。

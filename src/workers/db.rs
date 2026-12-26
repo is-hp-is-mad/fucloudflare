@@ -231,7 +231,14 @@ fn install_authorizer_noting(conn: &mut Connection, sets: Option<Arc<Mutex<Vec<(
                 let name = pragma_name.to_ascii_lowercase();
                 let inspect_schema = matches!(
                     name.as_str(),
-                    "table_info" | "table_xinfo" | "index_list" | "index_info" | "foreign_key_list"
+                    "table_info" | "table_xinfo" | "table_list" | "index_list" | "index_info" | "index_xinfo" | "foreign_key_list" | "foreign_key_check" | "quick_check"
+                );
+                // taken without an error, as at Cloudflare, where they do
+                // nothing in a transaction (every query is one), or nothing
+                // to the queries that follow
+                let without_effect = matches!(
+                    name.as_str(),
+                    "foreign_keys" | "legacy_alter_table" | "recursive_triggers" | "reverse_unordered_selects" | "case_sensitive_like" | "ignore_check_constraints"
                 );
                 // data_version: FTS5 reads it to know whether its cached
                 // structure is still current (a counter, nothing else)
@@ -239,8 +246,11 @@ fn install_authorizer_noting(conn: &mut Connection, sets: Option<Arc<Mutex<Vec<(
                     name.as_str(),
                     "cache_size" | "foreign_keys" | "user_version" | "collation_list" | "data_version"
                 );
-                if inspect_schema || (safe_read && pragma_value.is_none()) {
+                // (back to off by itself at the end of the transaction)
+                if inspect_schema || name == "defer_foreign_keys" || (safe_read && pragma_value.is_none()) {
                     Authorization::Allow
+                } else if (without_effect && pragma_value.is_some()) || name == "optimize" {
+                    Authorization::Ignore
                 } else {
                     Authorization::Deny
                 }
@@ -266,6 +276,43 @@ fn install_authorizer_noting(conn: &mut Connection, sets: Option<Arc<Mutex<Vec<(
     Ok(())
 }
 
+/// What went wrong with a query, in D1's words: SQLite's message, where in
+/// the SQL it is about, and the name of its code.
+pub(super) fn sql_err(e: &rusqlite::Error) -> String {
+    use rusqlite::Error;
+    let (msg, code) = match e {
+        Error::SqliteFailure(code, Some(msg)) => (msg.clone(), code),
+        Error::SqlInputError { error, msg, offset, .. } => (if *offset >= 0 { format!("{msg} at offset {offset}") } else { msg.clone() }, error),
+        Error::InvalidParameterCount(..) => return "D1_ERROR: Wrong number of parameter bindings for SQL query.".into(),
+        _ => return format!("D1_ERROR: {e}"),
+    };
+    let name = match code.extended_code & 0xff {
+        rusqlite::ffi::SQLITE_ERROR => "SQLITE_ERROR",
+        rusqlite::ffi::SQLITE_BUSY => "SQLITE_BUSY",
+        rusqlite::ffi::SQLITE_READONLY => "SQLITE_READONLY",
+        rusqlite::ffi::SQLITE_INTERRUPT => "SQLITE_INTERRUPT",
+        rusqlite::ffi::SQLITE_FULL => "SQLITE_FULL",
+        rusqlite::ffi::SQLITE_TOOBIG => "SQLITE_TOOBIG",
+        rusqlite::ffi::SQLITE_CONSTRAINT => "SQLITE_CONSTRAINT",
+        rusqlite::ffi::SQLITE_MISMATCH => "SQLITE_MISMATCH",
+        rusqlite::ffi::SQLITE_AUTH => "SQLITE_AUTH",
+        rusqlite::ffi::SQLITE_RANGE => "SQLITE_RANGE",
+        _ => return format!("D1_ERROR: {msg}"),
+    };
+    let constraint = match code.extended_code {
+        rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => "UNIQUE",
+        rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY => "PRIMARYKEY",
+        rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL => "NOTNULL",
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => "FOREIGNKEY",
+        rusqlite::ffi::SQLITE_CONSTRAINT_CHECK => "CHECK",
+        rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER => "TRIGGER",
+        rusqlite::ffi::SQLITE_CONSTRAINT_ROWID => "ROWID",
+        rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE => "DATATYPE",
+        _ => return format!("D1_ERROR: {msg}: {name}"),
+    };
+    format!("D1_ERROR: {msg}: {name} (extended: SQLITE_CONSTRAINT_{constraint})")
+}
+
 fn sql_val_to_json(v: ValueRef<'_>) -> Value {
     match v {
         ValueRef::Null => Value::Null,
@@ -289,11 +336,11 @@ struct SchemaObject {
 fn user_objects(conn: &Connection) -> Result<Vec<SchemaObject>, String> {
     let mut stmt = conn
         .prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid")
-        .map_err(|e| format!("D1_ERROR: {e}"))?;
+        .map_err(|e| sql_err(&e))?;
     let rows = stmt
         .query_map([], |r| Ok(SchemaObject { kind: r.get(0)?, name: r.get(1)?, sql: r.get(2)? }))
-        .map_err(|e| format!("D1_ERROR: {e}"))?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("D1_ERROR: {e}"))
+        .map_err(|e| sql_err(&e))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| sql_err(&e))
 }
 
 /// An SQL identifier in double quotes.
@@ -340,7 +387,7 @@ fn exec_query_on_conn(
     first_col: Option<&str>,
     enforce_read_only: bool,
 ) -> Result<Value, String> {
-    let mut stmt = conn.prepare(sql).map_err(|e| format!("D1_ERROR: {e}"))?;
+    let mut stmt = conn.prepare(sql).map_err(|e| sql_err(&e))?;
     if enforce_read_only && !stmt.readonly() {
         return Err("D1_READ_ONLY: write queries are not allowed on accelerate nodes".into());
     }
@@ -357,6 +404,7 @@ fn run_stmt(
     first_col: Option<&str>,
 ) -> Result<Value, String> {
     let started = Instant::now();
+    let before = conn.total_changes();
     let sql_vals: Vec<SqlValue> = params.iter().map(|p| p.to_sql()).collect::<Result<_, _>>()?;
     let col_count = stmt.column_count();
     let col_names: Vec<String> = (0..col_count)
@@ -366,7 +414,7 @@ fn run_stmt(
     if col_count == 0 {
         let changes = stmt
             .execute(rusqlite::params_from_iter(sql_vals.iter()))
-            .map_err(|e| format!("D1_ERROR: {e}"))?;
+            .map_err(|e| sql_err(&e))?;
         let last_row_id = conn.last_insert_rowid();
         let duration = started.elapsed().as_secs_f64() * 1000.0;
         if raw {
@@ -380,39 +428,43 @@ fn run_stmt(
             "success": true,
             "meta": {
                 "duration": duration,
-                "changes": changes,
+                "changes": if stmt.readonly() || conn.total_changes() == before { 0 } else { changes },
                 "last_row_id": last_row_id,
                 "rows_read": 0,
-                "rows_written": changes,
+                "rows_written": conn.total_changes() - before,
+                "changed_db": conn.total_changes() != before,
             }
         }));
     }
 
     let mut rows = stmt
         .query(rusqlite::params_from_iter(sql_vals.iter()))
-        .map_err(|e| format!("D1_ERROR: {e}"))?;
+        .map_err(|e| sql_err(&e))?;
 
     if raw {
         let mut out: Vec<Value> = Vec::new();
         if column_names {
             out.push(Value::Array(col_names.iter().cloned().map(Value::String).collect()));
         }
-        while let Some(row) = rows.next().map_err(|e| format!("D1_ERROR: {e}"))? {
+        while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
             let mut arr = Vec::with_capacity(col_count);
             for i in 0..col_count {
-                let v = row.get_ref(i).map_err(|e| format!("D1_ERROR: {e}"))?;
+                let v = row.get_ref(i).map_err(|e| sql_err(&e))?;
                 arr.push(sql_val_to_json(v));
             }
             out.push(Value::Array(arr));
+            if first_col.is_some() {
+                break;
+            }
         }
         return Ok(Value::Array(out));
     }
 
     let mut objects: Vec<Value> = Vec::new();
-    while let Some(row) = rows.next().map_err(|e| format!("D1_ERROR: {e}"))? {
+    while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
         let mut map = Map::new();
         for (i, name) in col_names.iter().enumerate() {
-            let v = row.get_ref(i).map_err(|e| format!("D1_ERROR: {e}"))?;
+            let v = row.get_ref(i).map_err(|e| sql_err(&e))?;
             map.insert(name.clone(), sql_val_to_json(v));
         }
         objects.push(Value::Object(map));
@@ -428,8 +480,7 @@ fn run_stmt(
                 if col.is_empty() {
                     Ok(Value::Object(m))
                 } else {
-                    m.remove(col)
-                        .ok_or_else(|| format!("D1_ERROR: column '{col}' not found"))
+                    m.remove(col).ok_or_else(|| format!("D1_COLUMN_NOTFOUND: Column not found ({col})"))
                 }
             }
             Some(v) => Ok(v),
@@ -438,15 +489,21 @@ fn run_stmt(
 
     let rows_read = objects.len();
     let duration = started.elapsed().as_secs_f64() * 1000.0;
+    drop(rows);
+    let changes = conn.total_changes() - before; // (of a statement with RETURNING)
     Ok(json!({
         "results": objects,
         "success": true,
+        // (the rows are maps in the order of their names: the script gets
+        // them in the order of the query, see `inOrder` in prelude.js)
+        "columns": col_names,
         "meta": {
             "duration": duration,
-            "changes": 0,
-            "last_row_id": 0,
+            "changes": changes,
+            "last_row_id": conn.last_insert_rowid(),
             "rows_read": rows_read,
-            "rows_written": 0,
+            "rows_written": changes,
+            "changed_db": changes > 0,
         }
     }))
 }
@@ -576,7 +633,7 @@ impl D1Store {
         // ends would hold the database (and a blocking thread) for good
         let bounded = |conn: &mut Connection| {
             let deadline = Instant::now() + QUERY_LIMIT;
-            conn.progress_handler(20_000, Some(move || Instant::now() > deadline)).map_err(|e| format!("D1_ERROR: {e}"))?;
+            conn.progress_handler(20_000, Some(move || Instant::now() > deadline)).map_err(|e| sql_err(&e))?;
             let out = f(&mut *conn).map_err(|e| if e.contains("interrupted") { format!("D1_ERROR: the query ran longer than {}s and was stopped", QUERY_LIMIT.as_secs()) } else { e });
             let _ = conn.progress_handler(0, None::<fn() -> bool>);
             out
@@ -837,7 +894,7 @@ impl D1Store {
         let lock = self.db_lock(db_id);
         let _g = lock.lock().unwrap();
         let results = self.with_query_conn(db_id, |conn| {
-            conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("D1_ERROR: {e}"))?;
+            conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| sql_err(&e))?;
             let mut out = Vec::with_capacity(stmts.len());
             for (sql, params) in &stmts {
                 match exec_query_on_conn(conn, sql, params, false, false, None, false) {
@@ -848,7 +905,7 @@ impl D1Store {
                     }
                 }
             }
-            conn.execute_batch("COMMIT").map_err(|e| format!("D1_ERROR: {e}"))?;
+            conn.execute_batch("COMMIT").map_err(|e| sql_err(&e))?;
             Ok(out)
         })?;
         let specs = stmts
@@ -867,7 +924,7 @@ impl D1Store {
         let _g = lock.lock().unwrap();
         let started = Instant::now();
         let count = self.with_query_conn(db_id, |conn| {
-            conn.execute_batch(sql).map_err(|e| format!("D1_ERROR: {e}"))?;
+            conn.execute_batch(sql).map_err(|e| sql_err(&e))?;
             Ok(sql.split(';').filter(|s| !s.trim().is_empty()).count())
         })?;
         self.record_op(
@@ -895,7 +952,7 @@ impl D1Store {
                 .map(|name| {
                     let n: i64 = conn
                         .query_row(&format!("SELECT COUNT(*) FROM {}", quote_ident(&name)), [], |r| r.get(0))
-                        .map_err(|e| format!("D1_ERROR: {e}"))?;
+                        .map_err(|e| sql_err(&e))?;
                     Ok((name, n.max(0) as u64))
                 })
                 .collect()
@@ -931,24 +988,24 @@ impl D1Store {
                 let mut rows: Vec<(String, Vec<String>, Vec<Vec<D1Param>>)> = Vec::new();
                 for o in objects.iter().filter(|o| o.kind == "table") {
                     // the stored columns: generated ones are computed again by the copy
-                    let mut info = conn.prepare(&format!("PRAGMA table_xinfo({})", quote_ident(&o.name))).map_err(|e| format!("D1_ERROR: {e}"))?;
+                    let mut info = conn.prepare(&format!("PRAGMA table_xinfo({})", quote_ident(&o.name))).map_err(|e| sql_err(&e))?;
                     let cols = info
                         .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(6)?)))
-                        .map_err(|e| format!("D1_ERROR: {e}"))?
+                        .map_err(|e| sql_err(&e))?
                         .filter_map(|c| match c {
                             Ok((name, 0)) => Some(Ok(name)),
                             Ok(_) => None,
-                            Err(e) => Some(Err(format!("D1_ERROR: {e}"))),
+                            Err(e) => Some(Err(sql_err(&e))),
                         })
                         .collect::<Result<Vec<String>, String>>()?;
                     let list = cols.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
-                    let mut stmt = conn.prepare(&format!("SELECT {list} FROM {}", quote_ident(&o.name))).map_err(|e| format!("D1_ERROR: {e}"))?;
-                    let mut q = stmt.query([]).map_err(|e| format!("D1_ERROR: {e}"))?;
+                    let mut stmt = conn.prepare(&format!("SELECT {list} FROM {}", quote_ident(&o.name))).map_err(|e| sql_err(&e))?;
+                    let mut q = stmt.query([]).map_err(|e| sql_err(&e))?;
                     let mut table = Vec::new();
-                    while let Some(row) = q.next().map_err(|e| format!("D1_ERROR: {e}"))? {
+                    while let Some(row) = q.next().map_err(|e| sql_err(&e))? {
                         let mut values = Vec::with_capacity(cols.len());
                         for i in 0..cols.len() {
-                            values.push(match row.get_ref(i).map_err(|e| format!("D1_ERROR: {e}"))? {
+                            values.push(match row.get_ref(i).map_err(|e| sql_err(&e))? {
                                 ValueRef::Null => D1Param::Null,
                                 ValueRef::Integer(n) => D1Param::Integer(n),
                                 ValueRef::Real(f) => D1Param::Real(f),

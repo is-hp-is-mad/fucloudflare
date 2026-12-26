@@ -283,3 +283,95 @@ async fn a_handover_closes_open_websockets_with_1012() {
     tokio::time::timeout(Duration::from_secs(8), leaving).await.expect("leave does not wait out the grace").unwrap();
     env.edge.resume();
 }
+
+/// A Worker's end of a WebSocket, and one it only stands in front of
+/// (crate::workers::sockets).
+#[tokio::test]
+async fn a_worker_answers_a_websocket_passes_one_on_and_stands_between() {
+    let env = setup().await;
+    let (port, heads) = ws_origin().await;
+    route(&env, "/wk/pass", port);
+    route(&env, "/wk/behind", port);
+    deploy(
+        &env,
+        "sockets",
+        "example.com/wk/*",
+        r#"export default {
+             async fetch(request) {
+               const url = new URL(request.url);
+               if (url.pathname === "/wk/pass") return fetch(request);
+               const [client, server] = Object.values(new WebSocketPair());
+               server.accept();
+               if (url.pathname === "/wk/mid") {
+                 const there = await fetch("https://example.com/wk/behind", { headers: { Upgrade: "websocket" } });
+                 const origin = there.webSocket;
+                 if (!origin) return new Response("no socket: " + there.status, { status: 502 });
+                 origin.accept();
+                 origin.addEventListener("message", (e) => server.send("[" + e.data + "]"));
+                 server.addEventListener("message", (e) => origin.send(e.data));
+                 server.addEventListener("close", (e) => origin.close(1000, "done"));
+               } else {
+                 server.send("hello " + request.headers.get("cf-connecting-ip"));
+                 server.addEventListener("message", (e) => {
+                   if (e.data === "bye") return server.close(4001, "you said bye");
+                   server.send(typeof e.data === "string" ? "echo " + e.data : e.data);
+                 });
+               }
+               return new Response(null, { status: 101, webSocket: client, headers: { "x-from": "worker" } });
+             }
+           }"#,
+    );
+    let open = |path: &str| {
+        let head = format!("GET {path} HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+        let port = env.port;
+        async move {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(head.as_bytes()).await.unwrap();
+            let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+            while !head.ends_with(b"\r\n\r\n") {
+                tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut byte)).await.expect("a head").unwrap();
+                head.push(byte[0]);
+            }
+            (s, String::from_utf8(head).unwrap().to_ascii_lowercase())
+        }
+    };
+    async fn next<S: AsyncRead + Unpin>(s: &mut S) -> (u8, bool, Vec<u8>) {
+        tokio::time::timeout(Duration::from_secs(10), read_frame(s)).await.unwrap().expect("a frame")
+    }
+
+    let (mut s, head) = open("/wk/echo").await;
+    assert!(head.starts_with("http/1.1 101 ") && head.contains("x-from: worker") && head.contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="), "{head}");
+    assert_eq!(next(&mut s).await, (0x1, false, b"hello 127.0.0.1".to_vec()));
+    s.write_all(&ws_frame(0x1, "你好".as_bytes(), true)).await.unwrap();
+    assert_eq!(next(&mut s).await, (0x1, false, "echo 你好".as_bytes().to_vec()));
+    s.write_all(&ws_frame(0x2, &[7; 70_000], true)).await.unwrap();
+    assert_eq!(next(&mut s).await, (0x2, false, vec![7; 70_000]));
+    s.write_all(&ws_frame(0x1, b"bye", true)).await.unwrap();
+    let (op, _, payload) = next(&mut s).await;
+    assert_eq!((op, &payload[..2], &payload[2..]), (0x8, &4001u16.to_be_bytes()[..], &b"you said bye"[..]));
+
+    // `return fetch(request)`: the origin's own
+    let (mut s, head) = open("/wk/pass").await;
+    assert!(head.starts_with("http/1.1 101 "), "{head}");
+    assert!(heads.lock().unwrap().last().unwrap().starts_with("get /wk/pass http/1.1\r\n"));
+    echo(&mut s, &[b"through", &[b'x'; 70_000]]).await;
+
+    // two of them, and the Worker between
+    let (mut s, head) = open("/wk/mid").await;
+    assert!(head.starts_with("http/1.1 101 "), "{head}");
+    s.write_all(&ws_frame(0x1, b"mid", true)).await.unwrap();
+    assert_eq!(next(&mut s).await, (0x1, false, b"[mid]".to_vec()));
+
+    // over HTTP/2
+    let mut sender = h2_sender(&env).await;
+    let mut resp = sender.send_request(h2_connect("/wk/echo", &[])).await.unwrap();
+    assert_eq!((resp.status(), resp.headers()["x-from"].to_str().unwrap()), (StatusCode::OK, "worker"));
+    let mut io = TokioIo::new(hyper::upgrade::on(&mut resp).await.unwrap());
+    assert_eq!(next(&mut io).await.2, b"hello 127.0.0.1");
+    io.write_all(&ws_frame(0x1, b"two", true)).await.unwrap();
+    assert_eq!(next(&mut io).await.2, b"echo two");
+
+    // one nobody asked for
+    let r = get(&env, "example.com", "/wk/echo").await;
+    assert_eq!(r.status, 426, "{}", r.body);
+}

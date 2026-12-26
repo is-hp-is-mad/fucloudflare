@@ -1,0 +1,34 @@
+.all.0.last 0
+.batch.0.0.written 1
+.batch.2.0.read 1
+.batch0 []
+.begin "THREW Error: D1_ERROR: transaction statements are not supported; use batch() to run statements in one transaction | Error: transaction statements are not supported; use batch() to run statements in one transaction"
+.bindblob.0.a {}
+.bindblob.0.a.0 (nothing)
+.bindblob.0.a.1 (nothing)
+.bindblob.0.a.2 (nothing)
+.blob {}
+.blob.0 (nothing)
+.blob.1 (nothing)
+.blobtype.0 "[object ArrayBuffer]"
+.blobtype.1 false
+.cls.2.0 "_sql"
+.cls.2.1 "_params"
+.cls.2.2 "_session"
+.create.last 0
+.del.last 0
+.del.read 0
+.dump "undefined"
+.empty "THREW Error: D1_ERROR: SQL is empty or comment only | Error: SQL is empty or comment only"
+.execbad "THREW Error: D1_EXEC_ERROR: near \"SELEC\": syntax error at offset 0: SQLITE_ERROR | Error: near \"SELEC\": syntax error at offset 0: SQLITE_ERROR"
+.firstbad "THREW Error: D1_COLUMN_NOTFOUND: Column not found (nope) | Error: Column not found (nope)"
+.multi "THREW Error: D1_ERROR: Multiple statements provided | Error: Multiple statements provided"
+.multi.0.b (nothing)
+.nochange.last 0
+.nochange.read 0
+.star "[{\"id\":1,\"z\":\"x\",\"a\":1.5,\"b\":{}},{\"id\":2,\"z\":\"y\",\"a\":9,\"b\":null},{\"id\":4,\"z\":\"r\",\"a\":null,\"b\":null}]"
+.types.0.e "integer"
+.types.0.g "integer"
+.upd.last 0
+.upd.read 0
+.upsert.last 0

@@ -18,6 +18,11 @@
 //!   (one char per byte), as `btoa` and `atob` are specified
 //! - `__encodingName(label)` -> the encoding's name, lowercase, or null for a
 //!   label the standard does not know
+//! - `__bufferText(buffer, encoding)` -> string and
+//!   `__bufferBytes(string, encoding)` -> ArrayBuffer: Node's encodings of a
+//!   `Buffer`, read as leniently as Node reads them
+//! - `__bufferFind(buffer, part, from, last)` -> where `part` is, or -1
+//! - `__bufferCompare(a, b)` -> -1, 0 or 1
 //! - `__textDecode(name, buffer, fatal, ignoreBOM)` -> string
 
 use super::{array_buffer, throw};
@@ -36,12 +41,12 @@ const FORGIVING: GeneralPurpose = GeneralPurpose::new(
 );
 
 /// The bytes of the ArrayBuffer passed as argument `i`.
-fn buffer_arg(args: &[JsValue], i: usize) -> JsResult<Vec<u8>> {
+pub(super) fn buffer_arg(args: &[JsValue], i: usize) -> JsResult<Vec<u8>> {
     let obj = args.get(i).and_then(JsValue::as_object).ok_or_else(|| throw("expected an ArrayBuffer"))?;
     JsArrayBuffer::from_object(obj)?.to_vec().ok_or_else(|| throw("the ArrayBuffer is detached"))
 }
 
-fn string_arg(args: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<JsString> {
+pub(super) fn string_arg(args: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<JsString> {
     args.get(i).cloned().unwrap_or_default().to_string(ctx)
 }
 
@@ -132,9 +137,112 @@ pub fn host_text_decode(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
     Ok(JsString::from(text.as_str()).into())
 }
 
+/// The bytes hex text names, up to the first thing that is not a pair of digits.
+fn node_hex(text: &[u8]) -> Vec<u8> {
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    text.chunks_exact(2).map_while(|p| Some((digit(p[0])? << 4) | digit(p[1])?)).collect()
+}
+
+/// The bytes base64 text of either alphabet names, up to a `=`; what is in
+/// neither alphabet is passed over.
+fn node_base64(text: &[u8]) -> Vec<u8> {
+    let mut clean: Vec<u8> = text
+        .iter()
+        .take_while(|&&b| b != b'=')
+        .filter_map(|&b| match b {
+            b'-' => Some(b'+'),
+            b'_' => Some(b'/'),
+            b'+' | b'/' => Some(b),
+            b if b.is_ascii_alphanumeric() => Some(b),
+            _ => None,
+        })
+        .collect();
+    // (a last char alone holds no byte)
+    if clean.len() % 4 == 1 {
+        clean.pop();
+    }
+    FORGIVING.decode(&clean).unwrap_or_default()
+}
+
+/// The low byte of every char of a string.
+fn low_bytes(s: &JsString) -> Vec<u8> {
+    match s.as_str().variant() {
+        JsStrVariant::Latin1(bytes) => bytes.to_vec(),
+        JsStrVariant::Utf16(units) => units.iter().map(|&u| u as u8).collect(),
+    }
+}
+
+pub fn host_buffer_text(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (bytes, encoding) = (buffer_arg(args, 0)?, string_arg(args, 1, ctx)?.to_std_string_lossy());
+    Ok(match encoding.as_str() {
+        "hex" => JsString::from(bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            s.push(char::from(b"0123456789abcdef"[usize::from(b >> 4)]));
+            s.push(char::from(b"0123456789abcdef"[usize::from(b & 15)]));
+            s
+        }).as_str()),
+        "base64" => JsString::from(STANDARD.encode(bytes).as_str()),
+        "base64url" => JsString::from(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes).as_str()),
+        "latin1" => latin1_string(&bytes),
+        "ascii" => latin1_string(&bytes.iter().map(|b| b & 127).collect::<Vec<_>>()),
+        "utf16le" => JsString::from(bytes.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect::<Vec<_>>().as_slice()),
+        "utf8" => JsString::from(String::from_utf8_lossy(&bytes).as_ref()),
+        _ => return Err(throw("unknown encoding")),
+    }
+    .into())
+}
+
+pub fn host_buffer_bytes(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (text, encoding) = (string_arg(args, 0, ctx)?, string_arg(args, 1, ctx)?.to_std_string_lossy());
+    // (a char that is no byte is none of these alphabets either)
+    let narrow = || match text.as_str().variant() {
+        JsStrVariant::Latin1(bytes) => bytes.to_vec(),
+        JsStrVariant::Utf16(units) => units.iter().map(|&u| u8::try_from(u).unwrap_or(b' ')).collect(),
+    };
+    let bytes = match encoding.as_str() {
+        "hex" => node_hex(&narrow()),
+        "base64" => node_base64(&narrow()),
+        "latin1" => low_bytes(&text),
+        "utf16le" => text.iter().flat_map(u16::to_le_bytes).collect(),
+        _ => return Err(throw("unknown encoding")),
+    };
+    array_buffer(&bytes, ctx)
+}
+
+pub fn host_buffer_find(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (all, part) = (buffer_arg(args, 0)?, buffer_arg(args, 1)?);
+    let from = args.get(2).cloned().unwrap_or_default().to_length(ctx)? as usize;
+    let found = if args.get(3).is_some_and(JsValue::to_boolean) {
+        memchr::memmem::rfind(&all[..all.len().min(from.saturating_add(part.len()))], &part)
+    } else {
+        all.get(from..).and_then(|rest| memchr::memmem::find(rest, &part)).map(|at| at + from)
+    };
+    Ok(found.map_or(JsValue::from(-1), |at| JsValue::from(at as f64)))
+}
+
+/// `__crc32(buffer, before)`: the checksum of gzip and zip, going on from `before`.
+pub fn host_crc32(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let before = args.get(1).cloned().unwrap_or_default().to_u32(ctx)?;
+    let mut crc = crc32fast::Hasher::new_with_initial(before);
+    crc.update(&buffer_arg(args, 0)?);
+    Ok(JsValue::from(crc.finalize()))
+}
+
+pub fn host_buffer_compare(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    Ok((buffer_arg(args, 0)?.cmp(&buffer_arg(args, 1)?) as i32).into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_buffer_is_read_as_node_reads_it() {
+        assert_eq!(node_hex(b"6162zz63"), b"ab");
+        assert_eq!(node_hex(b"616"), b"a");
+        assert_eq!(node_base64(b"_-8\n!"), [255, 239]);
+        assert_eq!(node_base64(b"YWI=YWI="), b"ab");
+        assert_eq!(node_base64(b"YWJjY"), b"abc");
+    }
 
     #[test]
     fn base64_is_read_as_atob_reads_it() {

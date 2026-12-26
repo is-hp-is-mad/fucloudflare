@@ -1,0 +1,46 @@
+import crypto, { createHash, createHmac, randomBytes, timingSafeEqual, KeyObject } from "node:crypto";
+import { Buffer } from "node:buffer";
+export default { async fetch() {
+  const made = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1", publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
+  const PRIV = made.privateKey, PUB = made.publicKey.trim();
+  const R = {}; const t = async (k, f) => { try { R[k] = await f(); } catch (e) { R[k] = String(e) + " " + (e && e.code); } };
+  for (const h of ["sha1", "sha256", "SHA-256", "sha512", "md5", "sha384", "RSA-SHA256"]) await t("hash-" + h, () => createHash(h).update("héllo").digest("hex"));
+  await t("enc", () => ["hex", "base64", "base64url", "latin1"].map((e) => createHash("sha256").update("a").update(Buffer.from("b")).digest(e)));
+  await t("buf", () => { const d = createHash("sha256").update("a", "utf8").digest(); return [Buffer.isBuffer(d), d.length]; });
+  await t("hexin", () => createHash("md5").update("6162", "hex").digest("hex"));
+  await t("twice", () => { const h = createHash("md5"); h.digest(); h.digest(); });
+  await t("upd", () => { const h = createHash("md5"); h.digest(); h.update("a"); });
+  await t("nohash", () => createHash("nope"));
+  await t("badupd", () => createHash("md5").update(5));
+  await t("hmac", () => ["sha256", "sha1", "sha512", "md5"].map((h) => createHmac(h, "key").update("data").digest("hex")));
+  await t("hmacb", () => createHmac("sha256", Buffer.from("k")).update("a").update("b").digest("base64"));
+  await t("oneshot", () => [crypto.hash("sha1", "a"), crypto.hash("sha1", "a", "base64")]);
+  await t("rand", () => [randomBytes(8).length, Buffer.isBuffer(randomBytes(2)), /^[0-9a-f-]{36}$/.test(crypto.randomUUID()), Number.isInteger(crypto.randomInt(5)), crypto.randomInt(3, 4)]);
+  await t("randcb", () => new Promise((r) => randomBytes(4, (e, b) => r([e, b.length]))));
+  await t("randint", () => crypto.randomInt(0));
+  await t("fill", () => crypto.randomFillSync(Buffer.alloc(3)).length);
+  await t("tse", () => [timingSafeEqual(Buffer.from("ab"), Buffer.from("ab")), timingSafeEqual(Buffer.from("ab"), Buffer.from("ac"))]);
+  await t("tselen", () => timingSafeEqual(Buffer.from("ab"), Buffer.from("a")));
+  await t("pbk", () => crypto.pbkdf2Sync("pw", "salt", 1000, 32, "sha256").toString("hex"));
+  await t("pbkcb", () => new Promise((r) => crypto.pbkdf2("pw", "salt", 10, 16, "sha512", (e, k) => r(k.toString("hex")))));
+  await t("hkdf", () => Buffer.from(crypto.hkdfSync("sha256", "key", "salt", "info", 42)).toString("hex"));
+  for (const c of ["aes-256-cbc", "aes-128-cbc", "aes-256-ctr", "aes-256-gcm", "aes-192-cbc"]) await t(c, () => {
+    const key = Buffer.alloc(+c.slice(4, 7) / 8, 1), iv = Buffer.alloc(c.endsWith("gcm") ? 12 : 16, 2);
+    const e = crypto.createCipheriv(c, key, iv); if (c.endsWith("gcm")) e.setAAD(Buffer.from("aad"));
+    const out = e.update("some plain text é", "utf8", "hex") + e.final("hex"); const tag = c.endsWith("gcm") ? e.getAuthTag() : null;
+    const d = crypto.createDecipheriv(c, key, iv); if (tag) { d.setAAD(Buffer.from("aad")); d.setAuthTag(tag); }
+    return [out, tag && tag.toString("hex"), d.update(out, "hex", "utf8") + d.final("utf8")]; });
+  await t("gcmbad", () => { const d = crypto.createDecipheriv("aes-256-gcm", Buffer.alloc(32), Buffer.alloc(12)); d.setAuthTag(Buffer.alloc(16)); d.update("aa", "hex"); d.final(); });
+  await t("keylen", () => crypto.createCipheriv("aes-256-cbc", Buffer.alloc(5), Buffer.alloc(16)));
+  await t("ivlen", () => crypto.createCipheriv("aes-256-cbc", Buffer.alloc(32), Buffer.alloc(5)));
+  await t("nopad", () => { const k = Buffer.alloc(16, 3), iv = Buffer.alloc(16); const c = crypto.createCipheriv("aes-128-cbc", k, iv).setAutoPadding(false); const o = Buffer.concat([c.update(Buffer.alloc(32, 5)), c.final()]); const d = crypto.createDecipheriv("aes-128-cbc", k, iv); d.setAutoPadding(false); return [o.toString("hex"), Buffer.concat([d.update(o), d.final()]).toString("hex")]; });
+  await t("ec", () => { const s = crypto.createSign("SHA256").update("msg").sign(PRIV); return [crypto.createVerify("SHA256").update("msg").verify(PUB, s), crypto.createVerify("SHA256").update("no").verify(PUB, s), s[0]]; });
+  await t("ecp", () => { const s = crypto.sign("sha256", Buffer.from("msg"), { key: PRIV, dsaEncoding: "ieee-p1363" }); return [s.length, crypto.verify("sha256", Buffer.from("msg"), { key: PUB, dsaEncoding: "ieee-p1363" }, s)]; });
+  await t("key", () => { const k = crypto.createPrivateKey(PRIV); const p = crypto.createPublicKey(PRIV); return [k.type, k.asymmetricKeyType, p.type, p.export({ type: "spki", format: "pem" }).trim() === PUB, k instanceof KeyObject, (({ kty, crv, x }) => [kty, crv, typeof x])(p.export({ format: "jwk" })), k.asymmetricKeyDetails]; });
+  await t("secret", () => { const k = crypto.createSecretKey(Buffer.from("abc")); return [k.type, k.symmetricKeySize, k.export().toString(), k.export({ format: "jwk" }), createHmac("sha256", k).update("x").digest("hex")]; });
+  await t("web", () => [crypto.webcrypto === globalThis.crypto, typeof crypto.subtle.digest, crypto.getRandomValues(new Uint8Array(2)).length]);
+  await t("lists", () => [crypto.getHashes().includes("sha256"), crypto.getCiphers().includes("aes-256-gcm")]);
+  await t("scrypt", () => crypto.scryptSync("pw", "salt", 32, { N: 1024 }).toString("hex"));
+  await t("pipe", () => new Promise((r) => { const h = createHash("sha256"); h.on("readable", () => { const d = h.read(); if (d) r(d.toString("hex")); }); h.write("a"); h.end("b"); }));
+  return Response.json(R);
+} };

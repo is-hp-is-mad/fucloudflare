@@ -1,0 +1,12 @@
+.f 6|hex|| "ERR TypeError ERR_INVALID_ARG_VALUE"
+.f zz|hex|| "ERR TypeError ERR_INVALID_ARG_VALUE"
+.f ||| "ERR TypeError ERR_INVALID_ARG_TYPE"
+.i 97,32@4 8
+.i is@4 2
+.idx null "ERR TypeError ERR_UNKNOWN_ENCODING"
+.l 97,32@4 24
+.l is@4 34
+.n 97,32@4 true
+.n is@4 true
+.utf8Write "3,0,97,98,99,0"
+.w 5 "ERR TypeError ERR_INVALID_ARG_TYPE"

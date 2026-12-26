@@ -188,8 +188,8 @@ fn transaction_control(sql: &str) -> Option<bool> {
 const NO_TRANSACTIONS: &str =
     "D1_ERROR: transaction statements are not supported; use batch() to run statements in one transaction";
 
-fn d1_err(e: impl std::fmt::Display) -> String {
-    format!("D1_ERROR: {e}")
+fn d1_err(e: rusqlite::Error) -> String {
+    super::sql_err(&e)
 }
 
 /// Tables whose rows SQLite does not report: WITHOUT ROWID and virtual ones.
@@ -732,7 +732,7 @@ impl D1Store {
                 Kind::Write if self.read_only.load(Ordering::Relaxed) => {
                     Err("D1_READ_ONLY: write queries are not allowed on accelerate nodes".into())
                 }
-                Kind::Write => Err(d1_err("this node has no way to reach the database's primary")),
+                Kind::Write => Err(String::from("D1_ERROR: this node has no way to reach the database's primary")),
                 _ => read_here(),
             };
         };
@@ -767,7 +767,7 @@ impl D1Store {
                 tracing::debug!(db = %db_id, "D1 read from the primary: {e}");
                 read_here()
             }
-            Err(e) => Err(d1_err(format!("the database's primary ({}) can't be reached right now: {e}", p.node))),
+            Err(e) => Err(format!("D1_ERROR: the database's primary ({}) can't be reached right now: {e}", p.node)),
         }
     }
 
@@ -775,7 +775,7 @@ impl D1Store {
     /// send), and the position after it.
     fn primary_run(&self, db_id: &str, work: &Work) -> Result<(Value, Option<D1Op>, (u64, u64)), String> {
         if self.frozen_now(db_id) {
-            return Err(d1_err("this database's primary is moving to another node; try again in a moment"));
+            return Err(String::from("D1_ERROR: this database's primary is moving to another node; try again in a moment"));
         }
         let kind = self.with_conn(db_id, |c| Ok(kind_on(c, work)))?;
         if kind == Kind::Read {
@@ -788,10 +788,10 @@ impl D1Store {
         // this write waited has already read the position it hands on, and
         // a write made now would be past it, lost on the new primary
         if self.frozen_now(db_id) {
-            return Err(d1_err("this database's primary is moving to another node; try again in a moment"));
+            return Err(String::from("D1_ERROR: this database's primary is moving to another node; try again in a moment"));
         }
         if self.placement(db_id).is_none_or(|p| p.node != self.me()) {
-            return Err(d1_err("this node is no longer the database's primary; try again"));
+            return Err(String::from("D1_ERROR: this node is no longer the database's primary; try again"));
         }
         // held to the database's size quota here, where the write is made
         let out = self.with_query_conn(db_id, |c| write_work(c, work))?;
@@ -1313,7 +1313,7 @@ impl D1Store {
     /// crate::sync::Durability).
     fn durable(&self) -> Result<(), String> {
         match self.forward.get() {
-            Some(fwd) => fwd.replicated().map_err(|e| d1_err(format!("the write was made but is not on another node yet: {e}"))),
+            Some(fwd) => fwd.replicated().map_err(|e| format!("D1_ERROR: the write was made but is not on another node yet: {e}")),
             None => Ok(()),
         }
     }

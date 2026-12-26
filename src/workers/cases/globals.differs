@@ -1,0 +1,11 @@
+.cfobj.1 false
+.globals.11 "Navigator:undefined"
+.globals.14 "Temporal:object"
+.globals.20 "DisposableStack:undefined"
+.globals.21 "SuppressedError:undefined"
+.globals.3 "WebAssembly:undefined"
+.globals.39 "WebSocketRequestResponsePair:undefined"
+.globals.42 "origin:undefined"
+.gtag.1 "Object"
+.newFn.5 "function anonymous() { [native code] }"
+.tdz "none"

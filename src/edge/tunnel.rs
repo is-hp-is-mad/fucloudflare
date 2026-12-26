@@ -331,7 +331,7 @@ pub(super) fn unix() -> i64 {
 }
 
 /// What the client's `Sec-WebSocket-Key` makes the accept value (RFC 6455).
-fn websocket_accept(key: &[u8]) -> String {
+pub(crate) fn websocket_accept(key: &[u8]) -> String {
     use base64::Engine;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
     ctx.update(key);

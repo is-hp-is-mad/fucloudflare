@@ -1,0 +1,4 @@
+[env]
+# SQLite with the functions D1 has at Cloudflare besides the bundled build's:
+# sqrt, pow, log, ceil, pi and the like.
+LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_MATH_FUNCTIONS"

@@ -1,0 +1,14 @@
+const R = {}; const t = (k, f) => { try { R[k] = f(); } catch (e) { R[k] = String(e); } };
+t("a", () => { function f(a = 1) { var a; return a; } return [f(), f(3)]; });
+t("b", () => { function f({ a }) { var a = a || 2; return a; } return [f({}), f({ a: 3 })]; });
+t("c", () => { function f(a = 1, b = () => a) { var a; return a; } return f(); });
+t("c2", () => { function f(a = 1, b = () => a) { var a; const c = a; a = 5; return [b(), c]; } return f(); });
+t("d", () => { function f(a = 1, b = () => a) { var a = 4; return [a, b()]; } return f(); });
+t("e", () => { function f(a, b = () => a) { var x = a; return () => [x, a, b()]; } return f(2)(); });
+t("g", () => { function f(a = 1, b = () => a) { function a() {} return [typeof a, b()]; } return f(); });
+t("h", () => { const f = (a = 1, b = () => a) => { var a; var z = () => a; a = 7; return [z(), b()]; }; return f(); });
+t("i", () => { function f(a = 1, b = () => arguments[0]) { var a = 2; return [a, b(), arguments.length]; } return f(9); });
+t("k", () => { function f(a = eval("1")) { var a; return a; } return f(); });
+t("l", () => { class A { m(a = 1, b = () => this.q + a) { var a = 3; return b() + a; } q = 10; } return new A().m(); });
+t("m", () => { function* g(a = 1, b = () => a) { var a; yield a; a = 2; yield [a, b()]; } return [...g()]; });
+export default { fetch() { return Response.json(R); } };

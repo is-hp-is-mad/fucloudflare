@@ -5,7 +5,8 @@
 //! The Fetch API lives in `prelude.js`; this module provides the host
 //! functions under it and converts between HTTP and the JSON the prelude
 //! speaks. Bodies cross the boundary as host-side byte buffers, so binary
-//! payloads pass through untouched.
+//! payloads pass through untouched. What takes time beside the script
+//! (`fetch`, timers, bodies on their way in and out) is in [`ops`].
 //!
 //! Scripts use the Cloudflare shapes:
 //! `export default { async fetch(request, env, ctx) { ... } }` or
@@ -14,19 +15,27 @@
 
 pub mod analytics_engine;
 pub mod auth_service;
+pub mod codec;
 pub mod cpu;
 pub mod cron;
 pub mod crypto;
 pub mod db;
 pub mod domains;
+mod html;
 pub mod hyperdrive;
 mod isolate;
 pub mod kv;
+mod mem;
+mod modules;
+mod ops;
 pub mod services;
 pub mod snippets;
+pub mod sockets;
+mod tcp;
 pub mod quota;
 pub mod text;
 pub mod upload;
+mod web;
 pub mod workflows;
 
 use crate::edge::{full, Body, Edge, EdgeError, WORKER_BODY_LIMIT};
@@ -44,13 +53,19 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-const PRELUDE: &str = include_str!("prelude.js");
-const WALL_LIMIT: Duration = Duration::from_secs(30);
+/// How long an invocation may take to its answer: a request's, as long as an
+/// origin has; a cron run's, as at Cloudflare.
+const FETCH_LIMIT: Duration = Duration::from_secs(100);
+const CRON_LIMIT: Duration = Duration::from_secs(15 * 60);
+const WALL_LIMIT: Duration = Duration::from_secs(60);
+/// How long a script may go on writing one answer.
+const STREAM_LIMIT: Duration = Duration::from_secs(60 * 60);
 /// How long what `waitUntil` was given may go on after the answer (as on
 /// Cloudflare): no new wait for others starts after it, and one under way ends.
 const AFTER_ANSWER: Duration = Duration::from_secs(30);
 const LOOP_LIMIT: u64 = 20_000_000;
-const MAX_SUBREQUESTS: u32 = 50;
+/// Subrequests of one invocation (redirects followed count too).
+const MAX_SUBREQUESTS: u32 = 500;
 /// How often one invocation may call `match`, `put` and `delete` of its
 /// caches (as on Cloudflare's paid plan).
 const MAX_CACHE_CALLS: u32 = 1000;
@@ -77,6 +92,12 @@ const BODY_PUT_BUDGET: usize = 4 * WORKER_BODY_LIMIT;
 static WORKER_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(max_concurrent_workers()));
 
+/// Where an invocation goes on whose answer is out (a stream the visitor
+/// reads slowly, `waitUntil`), so that visitors who read slowly do not keep
+/// the next ones waiting: as many again, and then the first kind's.
+static LINGER_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(max_concurrent_workers()));
+
 /// Per-invocation state reachable from the host functions. A worker runs
 /// start-to-finish on one blocking thread, so a thread-local is enough.
 struct State {
@@ -89,11 +110,11 @@ struct State {
     /// index, the request body first. A kept context (crate::workers::isolate)
     /// numbers on from its last invocation, so a body kept in a global
     /// from an earlier request names nothing of this one.
-    bodies: Vec<Bytes>,
+    bodies: Vec<ops::HostBody>,
     body_base: usize,
     /// Bytes added to `bodies` from JS so far (see `BODY_PUT_BUDGET`).
     put_bytes: usize,
-    subrequests: u32,
+    subrequests: Arc<std::sync::atomic::AtomicU32>,
     /// How many Workers ran this one through `fetch()` (0 for a visitor's
     /// request, a cron or an email), see [`MAX_WORKER_DEPTH`].
     depth: u8,
@@ -133,9 +154,15 @@ struct State {
     /// as soon as the script has one ([`host_answer`]), what `waitUntil` was
     /// given going on after it, or with how the invocation ended.
     deliver: Option<Deliver>,
+    /// The place it takes among the invocations of this node.
+    slot: Option<tokio::sync::SemaphorePermit<'static>>,
     /// Until when the invocation may wait for others (`fetch`, a database):
     /// set once the answer is out, see [`AFTER_ANSWER`].
     until: Option<std::time::Instant>,
+    /// How the prelude says the invocation ended (`__finished`, `__fail`).
+    finished: Option<Result<(), String>>,
+    /// What is under way beside the script.
+    ops: ops::Ops,
 }
 
 type Deliver = Box<dyn FnOnce(Result<String, String>) + Send>;
@@ -144,8 +171,14 @@ type Deliver = Box<dyn FnOnce(Result<String, String>) + Send>;
 fn deliver(outcome: Result<String, String>) {
     let f = STATE.with_borrow_mut(|s| {
         let s = s.as_mut()?;
-        s.until.get_or_insert_with(|| std::time::Instant::now() + AFTER_ANSWER);
-        s.deliver.take()
+        let f = s.deliver.take();
+        if f.is_some() {
+            s.go_on();
+            if let Ok(place) = LINGER_SLOTS.try_acquire() {
+                s.slot = Some(place);
+            }
+        }
+        f
     });
     if let Some(f) = f {
         f(outcome);
@@ -153,9 +186,24 @@ fn deliver(outcome: Result<String, String>) {
 }
 
 impl State {
+    /// How long the invocation may go on now that its answer is out: for as
+    /// long as a WebSocket of its own may live, or a stream (the answer, or the
+    /// body of a `fetch()`), or else for what
+    /// is left to be done after the answer.
+    fn go_on(&mut self) {
+        let life = if self.ops.sockets.any_open() {
+            sockets::LIFE
+        } else if self.ops.writing() || self.ops.uploading() {
+            STREAM_LIMIT
+        } else {
+            AFTER_ANSWER
+        };
+        self.until = Some(std::time::Instant::now() + life);
+    }
+
     /// The state for one invocation of `script`; must be called inside the
     /// tokio runtime, whose handle the host functions block on.
-    fn new(edge: Arc<Edge>, snap: Arc<Snapshot>, script: &WorkerScript, info: ReqInfo, bodies: Vec<Bytes>) -> Self {
+    fn new(edge: Arc<Edge>, snap: Arc<Snapshot>, script: &WorkerScript, info: ReqInfo, bodies: Vec<ops::HostBody>) -> Self {
         let cpu_ms = snap.worker_limits.cpu_ms_for(script.owner.as_deref());
         let keeps_isolate = snap.worker_limits.keeps_isolate(script.owner.as_deref());
         // Bindings are checked when they are written (crate::api); here
@@ -207,7 +255,7 @@ impl State {
             bodies,
             body_base: 0,
             put_bytes: 0,
-            subrequests: 0,
+            subrequests: Arc::default(),
             depth: 0,
             allowed_kv,
             allowed_d1,
@@ -225,21 +273,37 @@ impl State {
             cache_match_bytes: 0,
             began,
             deliver: None,
+            slot: None,
             until: None,
+            finished: None,
+            ops: ops::Ops::default(),
         }
     }
 }
 
 impl State {
-    /// The body JS knows as `id`.
+    fn host_body(&self, id: usize) -> Option<&ops::HostBody> {
+        self.bodies.get(id.checked_sub(self.body_base)?)
+    }
+
+    fn host_body_mut(&mut self, id: usize) -> Option<&mut ops::HostBody> {
+        self.bodies.get_mut(id.checked_sub(self.body_base)?)
+    }
+
+    /// The bytes of the body JS knows as `id`.
     fn body(&self, id: usize) -> Option<Bytes> {
-        self.bodies.get(id.checked_sub(self.body_base)?).cloned()
+        self.host_body(id)?.plain().ok()
     }
 
     /// Hand a body to JS: the number it knows it by.
-    fn push_body(&mut self, body: Bytes) -> usize {
+    fn push_body(&mut self, body: ops::HostBody) -> usize {
         self.bodies.push(body);
         self.body_base + self.bodies.len() - 1
+    }
+
+    /// One more subrequest, if there may be one.
+    fn count_subrequest(&self) -> JsResult<()> {
+        ops::count(&self.subrequests).map_err(throw)
     }
 }
 
@@ -272,45 +336,6 @@ fn throw(msg: impl Into<String>) -> JsError {
 
 fn arg_string(args: &[JsValue], ctx: &mut Context) -> JsResult<String> {
     Ok(args.first().cloned().unwrap_or_default().to_string(ctx)?.to_std_string_lossy())
-}
-
-#[derive(Deserialize)]
-struct FetchCall {
-    method: String,
-    url: String,
-    headers: Vec<(String, String)>,
-    body: Option<String>,
-    #[serde(rename = "bodyId")]
-    body_id: Option<usize>,
-}
-
-fn host_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let call: FetchCall = serde_json::from_str(&arg_string(args, ctx)?).map_err(|e| throw(e.to_string()))?;
-    let (edge, snap, info, runtime, body, name, depth) = STATE.with_borrow_mut(|s| {
-        let s = s.as_mut().ok_or_else(|| throw("no worker state"))?;
-        s.subrequests += 1;
-        if s.subrequests > MAX_SUBREQUESTS {
-            return Err(throw("too many subrequests"));
-        }
-        let body = match (call.body, call.body_id) {
-            (Some(text), _) => Bytes::from(text),
-            (None, Some(id)) => s.body(id).unwrap_or_default(),
-            (None, None) => Bytes::new(),
-        };
-        Ok((s.edge.clone(), s.snap.clone(), s.info.clone(), s.runtime.clone(), body, s.name.clone(), s.depth))
-    })?;
-    let caller = crate::edge::Caller { script: &name, depth };
-    let asked = edge.subrequest_from(&snap, &info, caller, &call.method, &call.url, call.headers, body);
-    let result = match STATE.with_borrow(|s| s.as_ref().and_then(|s| s.until)) {
-        None => runtime.block_on(asked),
-        Some(until) => runtime
-            .block_on(async { tokio::time::timeout_at(until.into(), asked).await })
-            .unwrap_or_else(|_| Err("the time for waitUntil() after the answer is up".into())),
-    };
-    let (status, headers, data) = result.map_err(throw)?;
-    let id = STATE.with_borrow_mut(|s| s.as_mut().expect("worker state").push_body(data));
-    let out = serde_json::json!({ "status": status, "headers": headers, "bodyId": id });
-    Ok(JsString::from(out.to_string()).into())
 }
 
 #[derive(Deserialize)]
@@ -352,7 +377,7 @@ fn host_cache_match(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     let id = STATE.with_borrow_mut(|s| {
         let s = s.as_mut().expect("worker state");
         s.cache_match_bytes = s.cache_match_bytes.saturating_add(body.len());
-        (s.cache_match_bytes <= CACHE_BYTES).then(|| s.push_body(body))
+        (s.cache_match_bytes <= CACHE_BYTES).then(|| s.push_body(ops::HostBody::Whole(body, None)))
     });
     let Some(id) = id else { return Ok(JsValue::null()) };
     let out = serde_json::json!({ "status": status.as_u16(), "headers": crate::edge::worker_pairs(&headers), "bodyId": id });
@@ -392,7 +417,7 @@ fn host_cache_delete(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
 
 fn body_of(args: &[JsValue], ctx: &mut Context) -> JsResult<Bytes> {
     let id = args.first().cloned().unwrap_or_default().to_u32(ctx)? as usize;
-    STATE.with_borrow(|s| s.as_ref().and_then(|s| s.body(id))).ok_or_else(|| throw("unknown body"))
+    STATE.with_borrow(|s| s.as_ref().and_then(|s| s.host_body(id)).ok_or("unknown body".to_string()).and_then(ops::HostBody::plain)).map_err(throw)
 }
 
 fn host_body_text(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -436,7 +461,7 @@ fn host_body_put(_: &JsValue, args: &[JsValue], _ctx: &mut Context) -> JsResult<
             return Err(throw("too many body bytes in one invocation"));
         }
         s.put_bytes += bytes.len();
-        Ok(s.push_body(Bytes::from(bytes)))
+        Ok(s.push_body(ops::HostBody::Whole(Bytes::from(bytes), None)))
     })?;
     Ok(JsValue::from(id as u32))
 }
@@ -445,6 +470,19 @@ fn host_body_put(_: &JsValue, args: &[JsValue], _ctx: &mut Context) -> JsResult<
 /// now; the invocation goes on with what `waitUntil` was given.
 fn host_answer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     deliver(Ok(arg_string(args, ctx)?));
+    Ok(JsValue::undefined())
+}
+
+/// `__finished()`: nothing of the invocation is left to do.
+fn host_finished(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    STATE.with_borrow_mut(|s| s.as_mut().map(|s| s.finished.get_or_insert(Ok(())).is_ok()));
+    Ok(JsValue::undefined())
+}
+
+/// `__fail(message)`: the handler threw.
+fn host_fail(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let why = arg_string(args, ctx)?;
+    STATE.with_borrow_mut(|s| s.as_mut().map(|s| s.finished.get_or_insert(Err(why)).is_ok()));
     Ok(JsValue::undefined())
 }
 
@@ -566,10 +604,7 @@ fn host_hyperdrive_query(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
         if !s.allowed_hyperdrive.contains(&call.id) {
             return Err(throw("unauthorized Hyperdrive binding"));
         }
-        s.subrequests += 1;
-        if s.subrequests > MAX_SUBREQUESTS {
-            return Err(throw("too many subrequests"));
-        }
+        s.count_subrequest()?;
         Ok((s.edge.clone(), s.runtime.clone()))
     })?;
     let out = rt.block_on(hyperdrive::run_query(&edge.store, &edge.hyperdrive, &call));
@@ -659,12 +694,9 @@ fn host_send_email(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
     let call: SendEmailCall = serde_json::from_str(&arg_string(args, ctx)?).map_err(|e| throw(e.to_string()))?;
     let (edge, snap, name, email, runtime, raw) = STATE.with_borrow_mut(|s| {
         let s = s.as_mut().ok_or_else(|| throw("no worker state"))?;
-        s.subrequests += 1;
-        if s.subrequests > MAX_SUBREQUESTS {
-            return Err(throw("too many subrequests"));
-        }
+        s.count_subrequest()?;
         let raw = s.body(call.body_id).ok_or_else(|| throw("unknown body"))?;
-        Ok((s.edge.clone(), s.snap.clone(), s.name.clone(), s.email.clone(), s.runtime.clone(), raw))
+        Ok::<_, JsError>((s.edge.clone(), s.snap.clone(), s.name.clone(), s.email.clone(), s.runtime.clone(), raw))
     })?;
     let script = snap.workers.get(&name).cloned().ok_or_else(|| throw("the Worker is gone"))?;
     let owner = script.owner.as_deref();
@@ -727,8 +759,41 @@ fn host_send_email(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
 }
 
 fn register_natives(ctx: &mut Context) -> Result<(), String> {
-    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 37] = [
-        (js_string!("__fetch"), 1, host_fetch),
+    ctx.register_global_property(js_string!("__BODY_LIMIT"), WORKER_BODY_LIMIT as f64, Attribute::all()).map_err(|e| e.to_string())?;
+    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 86] = [
+        (js_string!("__bufferTake"), 1, web::host_buffer_take),
+        (js_string!("__asyncContext"), 1, cpu::host_async_context),
+        (js_string!("__op"), 3, ops::host_op),
+        (js_string!("__opCancel"), 1, ops::host_op_cancel),
+        (js_string!("__timer"), 2, ops::host_timer),
+        (js_string!("__bodyDrop"), 1, ops::host_body_drop),
+        (js_string!("__bodyOpen"), 1, ops::host_body_open),
+        (js_string!("__bodyEnd"), 2, ops::host_body_end),
+        (js_string!("__codec"), 2, ops::host_codec),
+        (js_string!("__codecPush"), 3, ops::host_codec_push),
+        (js_string!("__socketPair"), 0, sockets::host_socket_pair),
+        (js_string!("__socketOpen"), 1, sockets::host_socket_open),
+        (js_string!("__socketSend"), 2, sockets::host_socket_send),
+        (js_string!("__socketClose"), 3, sockets::host_socket_close),
+        (js_string!("__finished"), 0, host_finished),
+        (js_string!("__fail"), 1, host_fail),
+        (js_string!("__part"), 1, web::host_part),
+        (js_string!("__urlParse"), 2, web::host_url_parse),
+        (js_string!("__urlSet"), 3, web::host_url_set),
+        (js_string!("__formParse"), 1, web::host_form_parse),
+        (js_string!("__formEncode"), 1, web::host_form_encode),
+        (js_string!("__intlLocales"), 0, web::host_intl_locales),
+        (js_string!("__intlData"), 2, web::host_intl_data),
+        (js_string!("__percentDecode"), 1, web::host_percent_decode),
+        (js_string!("__multipart"), 2, web::host_multipart),
+        (js_string!("__textDecoder"), 3, web::host_text_decoder),
+        (js_string!("__textDecodeStream"), 3, web::host_text_decode_stream),
+        (js_string!("__htmlSelector"), 1, html::host_html_selector),
+        (js_string!("__htmlOpen"), 1, html::host_html_open),
+        (js_string!("__htmlRun"), 3, html::host_html_run),
+        (js_string!("__htmlOut"), 1, html::host_html_out),
+        (js_string!("__htmlClose"), 1, html::host_html_close),
+        (js_string!("__htmlToken"), 4, html::host_html_token),
         (js_string!("__answer"), 1, host_answer),
         (js_string!("__cacheMatch"), 1, host_cache_match),
         (js_string!("__cachePut"), 1, host_cache_put),
@@ -739,13 +804,23 @@ fn register_natives(ctx: &mut Context) -> Result<(), String> {
         (js_string!("__bodyPut"), 1, host_body_put),
         (js_string!("__log"), 1, host_log),
         (js_string!("__cryptoRandom"), 1, crypto::host_crypto_random),
+        (js_string!("__cryptoUuid"), 0, crypto::host_crypto_uuid),
         (js_string!("__cryptoDigest"), 2, crypto::host_crypto_digest),
-        (js_string!("__cryptoSign"), 1, crypto::host_crypto_sign),
-        (js_string!("__cryptoVerify"), 1, crypto::host_crypto_verify),
-        (js_string!("__cryptoEncrypt"), 1, crypto::host_crypto_encrypt),
-        (js_string!("__cryptoDecrypt"), 1, crypto::host_crypto_decrypt),
-        (js_string!("__cryptoGenerateEc"), 1, crypto::host_crypto_generate_ec),
-        (js_string!("__cryptoDeriveBits"), 1, crypto::host_crypto_derive_bits),
+        (js_string!("__cryptoHasher"), 1, crypto::host_crypto_hasher),
+        (js_string!("__cryptoHasherPush"), 2, crypto::host_crypto_hasher_push),
+        (js_string!("__cryptoHasherEnd"), 1, crypto::host_crypto_hasher_end),
+        (js_string!("__cryptoHmac"), 3, crypto::host_crypto_hmac),
+        (js_string!("__cryptoEqual"), 2, crypto::host_crypto_equal),
+        (js_string!("__cryptoCipher"), 7, crypto::host_crypto_cipher),
+        (js_string!("__cryptoKdf"), 6, crypto::host_crypto_kdf),
+        (js_string!("__cryptoKeyImport"), 3, crypto::host_crypto_key_import),
+        (js_string!("__cryptoKeyGenerate"), 2, crypto::host_crypto_key_generate),
+        (js_string!("__cryptoKeyInfo"), 1, crypto::host_crypto_key_info),
+        (js_string!("__cryptoKeyExport"), 2, crypto::host_crypto_key_export),
+        (js_string!("__cryptoKeySign"), 5, crypto::host_crypto_key_sign),
+        (js_string!("__cryptoKeyVerify"), 6, crypto::host_crypto_key_verify),
+        (js_string!("__cryptoOaep"), 5, crypto::host_crypto_oaep),
+        (js_string!("__cryptoAgree"), 2, crypto::host_crypto_agree),
         (js_string!("__kvGet"), 1, host_kv_get),
         (js_string!("__kvPut"), 1, host_kv_put),
         (js_string!("__kvDelete"), 1, host_kv_delete),
@@ -762,12 +837,29 @@ fn register_natives(ctx: &mut Context) -> Result<(), String> {
         (js_string!("__b64enc"), 1, text::host_b64enc),
         (js_string!("__b64dec"), 1, text::host_b64dec),
         (js_string!("__btoa"), 1, text::host_btoa),
+        (js_string!("__bufferText"), 2, text::host_buffer_text),
+        (js_string!("__bufferBytes"), 2, text::host_buffer_bytes),
+        (js_string!("__bufferFind"), 4, text::host_buffer_find),
+        (js_string!("__crc32"), 2, text::host_crc32),
+        (js_string!("__cryptoHasherCopy"), 1, crypto::host_crypto_hasher_copy),
+        (js_string!("__heedRejections"), 0, cpu::host_heed_rejections),
+        (js_string!("__bufferCompare"), 2, text::host_buffer_compare),
         (js_string!("__atob"), 1, text::host_atob),
         (js_string!("__encodingName"), 1, text::host_encoding_name),
         (js_string!("__textDecode"), 4, text::host_text_decode),
     ];
     for (name, len, f) in natives {
-        ctx.register_global_callable(name, len, NativeFunction::from_fn_ptr(f))
+        // (what these hand to other threads, or get from them, is counted out)
+        const HAND_ON: [&str; 24] = [
+            "__bodyPut", "__htmlRun", "__htmlOut", "__htmlToken", "__op", "__answer", "__socketSend", "__log", "__cacheMatch", "__cachePut", "__kvGet", "__kvPut", "__kvDelete", "__kvList", "__d1Query", "__d1Batch",
+            "__d1Exec", "__hyperdriveQuery", "__wfCreate", "__wfStatus", "__wfControl", "__aeWrite", "__sendEmail", "__bodyDrop",
+        ];
+        let native = if HAND_ON.iter().any(|n| name == *n) {
+            NativeFunction::from_copy_closure(move |this, args, ctx| mem::called(f, this, args, ctx))
+        } else {
+            NativeFunction::from_fn_ptr(f)
+        };
+        ctx.register_global_callable(name, len, native)
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -798,7 +890,8 @@ fn env_json(script: &WorkerScript, hyperdrive: &serde_json::Map<String, serde_js
 /// `cloudflare:workflows` names, which become constants taken from
 /// `globalThis.__cloudflare`. Single-file workers only: any other `import`
 /// or `export` (another module, a name these runtime modules do not have) is
-/// left as it is, still fails to parse, and so is refused at upload.
+/// left as it is and fails to parse as a script; such a one runs as a module
+/// of the engine ([`modules`]).
 pub(super) fn transform(src: &str) -> String {
     use regex::{Captures, Regex};
     use std::sync::LazyLock;
@@ -876,31 +969,72 @@ pub(super) fn describe(e: JsError, ctx: &mut Context) -> String {
     }
 }
 
+/// A script as the engine takes it: a module, as Cloudflare has them, or a
+/// script in the service worker's way.
+enum Code {
+    /// As a classic script (see [`transform`]); whether it has nothing of a
+    /// module in it, which is how scripts in the service worker's way are.
+    Script(Script, bool),
+    Module(boa_engine::Module),
+}
+
+fn parse(src: &str, ctx: &mut Context) -> Result<Code, String> {
+    // (the name it has in the stack of an error)
+    let source = |code| Source::from_bytes(code).with_path(std::path::Path::new("worker.js"));
+    let why = match modules::parse(src, ctx) {
+        Some(Ok(module)) => return Ok(Code::Module(module)),
+        Some(Err(why)) => Some(why),
+        None => None,
+    };
+    match Script::parse(source(src.as_bytes()), None, ctx) {
+        Ok(script) => return Ok(Code::Script(script, true)),
+        Err(e) if why.is_none() => return Err(describe(e, ctx)),
+        Err(_) => {}
+    }
+    // one that is no module by the rules of modules (`with`, a name without a
+    // declaration that strict code may not have), but was taken before those held
+    match Script::parse(source(transform(src).as_bytes()), None, ctx) {
+        Ok(script) => Ok(Code::Script(script, false)),
+        Err(_) => Err(why.unwrap_or_default()),
+    }
+}
+
 /// Reject scripts that do not parse, at upload time.
 pub fn check_syntax(src: &str) -> Result<(), String> {
-    let mut ctx = Context::default();
-    let code = transform(src);
-    Script::parse(Source::from_bytes(&code), None, &mut ctx)
-        .map(|_| ())
-        .map_err(|e| format!("script does not parse: {}", describe(e, &mut ctx)))
+    isolate::on_a_deep_stack(|| check_syntax_here(src))?
+}
+
+fn check_syntax_here(src: &str) -> Result<(), String> {
+    let say = |why: String| format!("script does not parse: {why}");
+    // (as much as a script has by itself: what it imports is made here too)
+    let meter = cpu::Meter::start(10_000);
+    let (mut ctx, _) = set_up(10_000, false, &meter)?;
+    match parse(src, &mut ctx).map_err(say)? {
+        Code::Script(..) => Ok(()),
+        Code::Module(module) => {
+            // (what it imports is made with a time of its own)
+            meter.restart(&mut ctx);
+            modules::link(&module, &mut ctx).map_err(say)
+        }
+    }
 }
 
 #[derive(Deserialize)]
 struct Output {
     status: u16,
     headers: Vec<(String, String)>,
-    body: Option<String>,
-    #[serde(rename = "bodyId")]
-    body_id: Option<usize>,
+    /// What it is made of (see [`ops::OutBody`]).
+    #[serde(flatten)]
+    body: ops::OutBody,
+    /// The WebSocket it answers with, by the host's number.
+    #[serde(default)]
+    socket: Option<usize>,
+    #[serde(skip)]
+    answered: Option<sockets::Answered>,
     /// The script threw this after `ctx.passThroughOnException()`: the
     /// origin answers instead.
     #[serde(default, rename = "passThrough")]
     pass_through: Option<String>,
-}
-
-fn global_string(ctx: &mut Context, name: JsString) -> Option<String> {
-    let v = ctx.global_object().get(name, ctx).ok()?;
-    v.as_string().map(|s| s.to_std_string_lossy())
 }
 
 /// The handlers a script can be invoked for, as the prelude names them.
@@ -916,6 +1050,15 @@ impl Handler {
     /// Whether an invocation may run in a kept context (see [`invoke`]).
     fn keeps_context(self) -> bool {
         !matches!(self, Handler::Workflow)
+    }
+
+    /// How long it may take to its outcome.
+    fn limit(self) -> Duration {
+        match self {
+            Handler::Fetch => FETCH_LIMIT,
+            Handler::Scheduled => CRON_LIMIT,
+            Handler::Email | Handler::Workflow => WALL_LIMIT,
+        }
     }
 
     fn name(self) -> &'static str {
@@ -953,41 +1096,78 @@ impl Handler {
 /// thread. Swapping the engine means rewriting this, [`invoke`] and the host
 /// functions above, nothing else.
 fn load(script: &WorkerScript, env: String, cpu_ms: u64, kept: bool) -> Result<isolate::Isolate, String> {
+    let meter = cpu::Meter::start(cpu_ms);
+    let (mut ctx, hooks) = set_up(cpu_ms, kept, &meter)?;
+    for (name, value) in [(js_string!("__input"), String::new()), (js_string!("__env"), env.clone())] {
+        ctx.register_global_property(name, JsString::from(value), Attribute::all()).map_err(|e| e.to_string())?;
+    }
+    // (names of Node a script uses without asking whether they are there)
+    let globals = modules::node_globals(&script.script);
+    if !globals.is_empty() {
+        let offer = hooks.get(js_string!("offer"), &mut ctx).ok().and_then(|f| f.as_callable()).ok_or("the prelude left no hooks")?;
+        offer.call(&JsValue::undefined(), &[JsString::from(globals).into()], &mut ctx).map_err(|e| describe(e, &mut ctx))?;
+    }
+    match parse(&script.script, &mut ctx)? {
+        Code::Script(code, plain) => {
+            if plain {
+                let bind = hooks.get(js_string!("bindGlobals"), &mut ctx).ok().and_then(|f| f.as_callable()).ok_or("the prelude left no hooks")?;
+                bind.call(&JsValue::undefined(), &[JsString::from(env).into()], &mut ctx).map_err(|e| describe(e, &mut ctx))?;
+            }
+            cpu::run(&mut ctx, &code, &meter).map_err(|e| fail(e, &mut ctx))?;
+        }
+        Code::Module(module) => modules::run(&module, &mut ctx)?,
+    }
+    meter.memory().loaded();
+    Ok(isolate::Isolate { ctx, meter, hooks, next_body: 0, holds: 0 })
+}
+
+fn prelude() -> &'static str {
+    web::source("prelude", include_str!("prelude.js"))
+}
+
+/// A context with the host functions and the prelude, and the prelude's hooks
+/// (what the loop of [`invoke`] calls), out of the script's sight.
+fn set_up(cpu_ms: u64, kept: bool, meter: &cpu::Meter) -> Result<(Context, boa_engine::JsObject), String> {
     static SETUP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         cpu::cost_of(|ctx, meter| {
             register_natives(ctx)?;
-            cpu::evaluate(ctx, PRELUDE, meter).map_err(|e| describe(e, ctx))
+            cpu::evaluate(ctx, prelude(), meter).map_err(|e| describe(e, ctx))
         })
     });
-    let meter = cpu::Meter::start(cpu_ms);
-    let mut ctx = if kept { cpu::kept_context(cpu_ms, *SETUP, &meter)? } else { cpu::context(cpu_ms, *SETUP, &meter)? };
+    let mut ctx = if kept { cpu::kept_context(cpu_ms, *SETUP, meter)? } else { cpu::context(cpu_ms, *SETUP, meter)? };
     ctx.runtime_limits_mut().set_loop_iteration_limit(LOOP_LIMIT);
-    ctx.runtime_limits_mut().set_recursion_limit(400);
+    // (about where V8 stops; calls between functions of the script take no stack of the thread's)
+    ctx.runtime_limits_mut().set_recursion_limit(10_000);
+    ctx.runtime_limits_mut().set_stack_size_limit(1 << 20);
 
     register_natives(&mut ctx)?;
-    cpu::evaluate(&mut ctx, PRELUDE, &meter).map_err(|e| format!("prelude: {}", fail(e, &mut ctx)))?;
-    meter.restart(&ctx);
-
-    for (name, value) in [(js_string!("__input"), String::new()), (js_string!("__env"), env)] {
-        ctx.register_global_property(name, JsString::from(value), Attribute::all()).map_err(|e| e.to_string())?;
+    // (on a clock of its own: it is the runtime's work)
+    cpu::evaluate(&mut ctx, prelude(), &cpu::Meter::start(u64::MAX / 2)).map_err(|e| format!("prelude: {}", fail(e, &mut ctx)))?;
+    let hooks = ctx.global_object().get(js_string!("__hooks"), &mut ctx).ok().and_then(|v| v.as_object()).ok_or("the prelude left no hooks")?;
+    ctx.global_object().delete_property_or_throw(js_string!("__hooks"), &mut ctx).map_err(|e| e.to_string())?;
+    if let Some(loader) = ctx.downcast_module_loader::<modules::Runtime>() {
+        loader.set_hooks(hooks.clone());
     }
-    let code = transform(&script.script);
-    cpu::evaluate(&mut ctx, &code, &meter).map_err(|e| fail(e, &mut ctx))?;
-    Ok(isolate::Isolate { ctx, meter, next_body: 0 })
+    meter.restart(&mut ctx);
+    ctx.set_watch(meter.watch());
+    ctx.set_memory_watch(meter.memory_watch());
+    Ok((ctx, hooks))
 }
 
 /// The error an invocation ends with: the CPU limit's own message when that
 /// is what stopped it.
 fn fail(e: JsError, ctx: &mut Context) -> String {
-    if cpu::is_exceeded(&e) {
-        cpu::EXCEEDED.to_string()
+    // (where the engine expects a call of its own to go well it says so instead)
+    if cpu::is_exceeded(&e) || e.as_engine().is_some() && cpu::ran_out(ctx) {
+        cpu::exceeded().to_string()
     } else {
         describe(e, ctx)
     }
 }
 
-/// Run one handler of `script` and return the JSON the prelude left in
-/// `__out`; blocking, with the invocation's `State` installed.
+/// Run one handler of `script` until it is done; its outcome goes to
+/// [`State::deliver`] as soon as there is one. Blocking, with the
+/// invocation's `State` installed.
 ///
 /// The context is the one this thread keeps for the script, when it keeps
 /// one, else a new one (see [`load`]); after an invocation that ended well
@@ -995,15 +1175,21 @@ fn fail(e: JsError, ctx: &mut Context) -> String {
 /// means for what a script sees). Workflows get a new context every time:
 /// an execution leaves promises pending on purpose.
 ///
+/// The loop runs the script's promise jobs until none is left, then waits
+/// for the next thing it waits for: an answer to a `fetch`, a timer, a piece
+/// of a body ([`ops::next_event`]). It ends when the prelude says that all is
+/// done, when nothing is left to wait for, or when the time is up.
+///
 /// The invocation may spend `cpu_ms` of CPU (crate::workers::cpu), the
 /// prelude not counted; the clock is read between the instructions of the
 /// top-level code and before every promise job, and an instruction budget
 /// stops what runs in between.
-fn invoke(script: &WorkerScript, handler: Handler, input: String, env: String, cpu_ms: u64, key: Option<&isolate::Key>) -> Result<String, String> {
+fn invoke(script: &WorkerScript, handler: Handler, input: String, env: String, cpu_ms: u64, key: Option<&isolate::Key>) -> Result<(), String> {
     let warm = key.and_then(isolate::take);
     let mut iso = match warm {
-        Some(iso) => {
-            iso.meter.restart(&iso.ctx);
+        Some(mut iso) => {
+            iso.meter.restart(&mut iso.ctx);
+            iso.meter.memory().resume(iso.holds);
             iso
         }
         None => load(script, env, cpu_ms, key.is_some())?,
@@ -1012,34 +1198,64 @@ fn invoke(script: &WorkerScript, handler: Handler, input: String, env: String, c
     STATE.with_borrow_mut(|s| s.as_mut().map(|s| s.body_base = base));
     let ctx = &mut iso.ctx;
     let global = ctx.global_object();
-    for (name, value) in [
-        (js_string!("__input"), JsValue::from(JsString::from(input))),
-        (js_string!("__bodyBase"), JsValue::from(base as f64)),
-        (js_string!("__out"), JsValue::undefined()),
-        (js_string!("__err"), JsValue::undefined()),
-        (js_string!("__settled"), JsValue::undefined()),
-    ] {
+    for (name, value) in [(js_string!("__input"), JsValue::from(JsString::from(input))), (js_string!("__bodyBase"), JsValue::from(base as f64))] {
         global.set(name, value, true, ctx).map_err(|e| e.to_string())?;
     }
 
     cpu::evaluate(ctx, handler.call(), &iso.meter).map_err(|e| fail(e, ctx))?;
-    ctx.run_jobs().map_err(|e| fail(e, ctx))?;
-    if cpu::ran_out(ctx) || iso.meter.over_instructions(ctx) {
-        return Err(cpu::EXCEEDED.to_string());
+    let mut time_up = false;
+    let ended = loop {
+        ctx.run_jobs().map_err(|e| fail(e, ctx))?;
+        // (a script that listens for it hears of promises nobody handles)
+        for (promise, reason) in cpu::unheeded(ctx) {
+            ops::call(&iso.hooks, js_string!("unhandled"), &[promise, reason], ctx).map_err(|e| fail(e, ctx))?;
+            ctx.run_jobs().map_err(|e| fail(e, ctx))?;
+        }
+        if cpu::ran_out(ctx) || iso.meter.over_instructions(ctx) {
+            return Err(cpu::exceeded().to_string());
+        }
+        if let Some(ended) = STATE.with_borrow_mut(|s| s.as_mut().and_then(|s| s.finished.take())) {
+            break Some(ended);
+        }
+        match ops::next_event() {
+            ops::Next::Event(event) => {
+                // (each message on a WebSocket has the time a request has, as at Cloudflare)
+                if matches!(event, ops::Event::Socket(_)) {
+                    iso.meter.restart(ctx);
+                }
+                ops::dispatch(&iso.hooks, event, ctx).map_err(|e| fail(e, ctx))?
+            }
+            ops::Next::Nothing => break None,
+            ops::Next::TimeUp => {
+                time_up = true;
+                break None;
+            }
+        }
+    };
+    let answered = STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.deliver.is_none()));
+    let settled = match ended {
+        Some(Err(why)) => return Err(why),
+        Some(Ok(())) => true,
+        None => false,
+    };
+    if !answered {
+        return Err(if time_up { "exceeded the time limit".into() } else { format!("the {} handler never settled", handler.name()) });
     }
-    if let Some(err) = global_string(ctx, js_string!("__err")) {
-        return Err(err);
+    if time_up {
+        tracing::warn!(worker = %script.name, "the time after the answer is up: what was left of waitUntil() or of the answer's stream was stopped");
     }
-    let out = global_string(ctx, js_string!("__out")).ok_or_else(|| format!("the {} handler never settled", handler.name()))?;
     // (one with work of `waitUntil` left that never ends is not kept: it would go on inside the next invocation)
-    let settled = ctx.global_object().get(js_string!("__settled"), ctx).is_ok_and(|v| v.to_boolean());
     if let Some(key) = key.filter(|_| settled && cpu::reusable(&iso.ctx, cpu_ms)) {
+        ops::forget(&iso.hooks, &mut iso.ctx);
         // what this invocation's bodies took of the numbers (crate::workers::isolate)
         let taken = STATE.with_borrow(|s| s.as_ref().map_or(0, |s| s.bodies.len()));
         iso.next_body = base + taken.max(1);
-        isolate::keep(key.clone(), iso);
+        if let Some(holds) = iso.meter.memory().put_away() {
+            iso.holds = holds;
+            isolate::keep(key.clone(), iso);
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Why an invocation produced no result.
@@ -1078,7 +1294,7 @@ impl RunError {
 }
 
 /// Run `handler` of `script` on a blocking thread, within the concurrency
-/// and wall-clock limits. `finish` turns the prelude's `__out` JSON into the
+/// and wall-clock limits. `finish` turns the outcome's JSON into the
 /// result on that same thread, while the invocation's host-side bodies are
 /// still installed.
 async fn run_handler<T: Send + 'static>(
@@ -1088,6 +1304,7 @@ async fn run_handler<T: Send + 'static>(
     input: String,
     finish: fn(String) -> Result<T, String>,
 ) -> Result<T, RunError> {
+    let limit = handler.limit();
     let slot = tokio::time::timeout(Duration::from_secs(5), WORKER_SLOTS.acquire())
         .await
         .map_err(|_| RunError::Busy)?
@@ -1100,39 +1317,45 @@ async fn run_handler<T: Send + 'static>(
     isolate::run(
         thread_key.as_ref(),
         Box::new(move || {
-            let _slot = slot;
             let mut state = state;
+            state.slot = Some(slot);
+            state.until = Some(std::time::Instant::now() + limit);
             state.deliver = Some(Box::new(move |out| {
                 let _ = tx.send(out.and_then(finish));
             }));
             let _state = InstalledState::install(state);
-            let out = invoke(&script, handler, input, env, cpu_ms, key.as_ref());
-            if let Err(why) = &out {
+            let run = std::panic::AssertUnwindSafe(|| invoke(&script, handler, input, env, cpu_ms, key.as_ref()));
+            let out = std::panic::catch_unwind(run).unwrap_or_else(|panic| match cpu::exceeded_in(&*panic) {
+                Some(why) => Err(why.to_string()),
+                None => std::panic::resume_unwind(panic),
+            });
+            if let Err(why) = out {
                 // (once the answer is out, only the log hears of it)
                 if STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.deliver.is_none())) {
-                    tracing::warn!(worker = %script.name, "waitUntil() was stopped: {why}");
+                    tracing::warn!(worker = %script.name, "stopped after the answer: {why}");
                 }
+                deliver(Err(why));
             }
-            deliver(out);
         }),
     );
-    match tokio::time::timeout(WALL_LIMIT, rx).await {
+    match tokio::time::timeout(limit + Duration::from_secs(5), rx).await {
         Err(_) => Err(RunError::TimedOut),
         Ok(Err(_)) => Err(RunError::Crashed("the worker thread panicked".into())),
         Ok(Ok(res)) => res.map_err(RunError::Failed),
     }
 }
 
-/// A fetch handler's `Output` and the bytes it names: its text, or a
-/// host-side body (the request body, a subrequest's response, or bytes the
-/// script put). Runs on the worker thread, before the state is dropped.
-fn finish_fetch(out: String) -> Result<(Output, Bytes), String> {
-    let out: Output = serde_json::from_str(&out).map_err(|e| e.to_string())?;
-    let body = match (&out.body, out.body_id) {
-        (Some(text), _) => Bytes::from(text.clone()),
-        (None, Some(id)) => STATE.with_borrow(|s| s.as_ref().and_then(|s| s.body(id))).unwrap_or_default(),
-        (None, None) => Bytes::new(),
-    };
+/// A fetch handler's `Output` and the body it names (see
+/// [`ops::OutBody::take`]). Runs on the worker thread, with its state.
+fn finish_fetch(out: String) -> Result<(Output, Body), String> {
+    let mut out: Output = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    if let Some(id) = out.socket {
+        let end = STATE.with_borrow_mut(|s| s.as_mut().ok_or("no worker state".to_string())?.ops.sockets.hand_on(id))?;
+        out.answered = Some(sockets::Answered::new(end));
+        return Ok((out, full(Bytes::new())));
+    }
+    let said = out.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-encoding")).map(|(_, v)| v.as_str());
+    let body = if out.pass_through.is_some() { full(Bytes::new()) } else { out.body.take(said)? };
     Ok((out, body))
 }
 
@@ -1146,8 +1369,53 @@ pub async fn run(
     run_at(edge, snap, script, info, body, 0).await
 }
 
-/// Headers that say who the visitor is, which only the edge may write.
-const CLIENT_CLAIMS: &[&str] = &["cf-connecting-ip", "fcf-connecting-ip", "cf-ipcountry", "fcf-ipcountry"];
+/// Headers that say who the visitor is, which only the edge may write: what
+/// a visitor sends under these names is taken off, and the edge's own are
+/// set, as Cloudflare does for a Worker.
+pub(crate) const CLIENT_CLAIMS: &[&str] = &["cf-connecting-ip", "fcf-connecting-ip", "cf-ipcountry", "fcf-ipcountry", "cf-ray", "cf-visitor", "x-real-ip", "x-forwarded-proto"];
+
+fn visitor_headers(info: &ReqInfo) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if let Some(ip) = info.ip {
+        out.extend(["cf-connecting-ip", "x-real-ip"].map(|n| (n, ip.to_string())));
+    }
+    if !info.country.is_empty() {
+        out.push(("cf-ipcountry", info.country.clone()));
+    }
+    if !info.ray.is_empty() {
+        out.push(("cf-ray", info.ray.clone()));
+    }
+    let scheme = if info.ssl { "https" } else { "http" };
+    out.push(("cf-visitor", format!("{{\"scheme\":\"{scheme}\"}}")));
+    out.push(("x-forwarded-proto", scheme.into()));
+    out
+}
+
+/// `request.cf`: `clientIp` is fucf's own, the rest have Cloudflare's names.
+/// What is not known is not there.
+fn request_cf(edge: &Edge, info: &ReqInfo) -> serde_json::Value {
+    let mut cf = serde_json::json!({ "clientIp": info.ip.map(|i| i.to_string()), "country": info.country, "colo": edge.colo() });
+    let text = [("continent", &info.continent), ("regionCode", &info.region), ("asOrganization", &info.as_org)];
+    for (name, value) in text.into_iter().filter(|(_, v)| !v.is_empty()) {
+        cf[name] = value.as_str().into();
+    }
+    if info.asn != 0 {
+        cf["asn"] = info.asn.into();
+    }
+    if !info.protocol.is_empty() {
+        cf["httpProtocol"] = info.protocol.into();
+    }
+    // (as strings, as at Cloudflare)
+    if let Some(place) = info.ip.and_then(|ip| edge.place_of(ip)) {
+        cf["city"] = place.city.into();
+        cf["latitude"] = format!("{:.5}", place.latitude).into();
+        cf["longitude"] = format!("{:.5}", place.longitude).into();
+    }
+    if info.bot_score > 0 {
+        cf["botManagement"] = serde_json::json!({ "score": info.bot_score, "verifiedBot": info.verified_crawler, "ja4": info.ja4 });
+    }
+    cf
+}
 
 /// [`run`] for a Worker that another one reached with `fetch()`, `depth`
 /// Workers down the chain.
@@ -1159,22 +1427,21 @@ pub async fn run_at(
     body: Bytes,
     depth: u8,
 ) -> Result<Response<Body>, EdgeError> {
-    // Who the visitor is and where from is in `request.cf`, as the edge sees
-    // it. The headers a Worker written for Cloudflare reads it from are the
-    // edge's own (it sets them on the way to an origin): one that came with
-    // the request is the client's word, and is not passed on as ours.
-    let headers: Vec<&(String, String)> = info.headers.iter().filter(|(n, _)| !CLIENT_CLAIMS.contains(&n.as_str())).collect();
+    let edges = visitor_headers(&info);
+    let theirs = info.headers.iter().filter(|(n, _)| !CLIENT_CLAIMS.contains(&n.as_str())).map(|(n, v)| (n.as_str(), v.as_str()));
+    let headers: Vec<(&str, &str)> = theirs.chain(edges.iter().map(|(n, v)| (*n, v.as_str()))).collect();
     let request = serde_json::json!({
         "url": format!("{}://{}{}", if info.ssl { "https" } else { "http" }, info.host, info.uri()),
         "method": info.method,
         "headers": headers,
         "hasBody": !body.is_empty(),
-        "cf": { "clientIp": info.ip.map(|i| i.to_string()), "country": info.country },
+        "cf": request_cf(&edge, &info),
     })
     .to_string();
     let name = script.name.clone();
+    let head = info.method == "HEAD";
     let origin = (edge.clone(), snap.clone(), info.clone(), body.clone());
-    let mut state = State::new(edge, snap, &script, info, vec![body]);
+    let mut state = State::new(edge, snap, &script, info, vec![ops::HostBody::Whole(body, None)]);
     state.depth = depth;
     let failed = |why: String| {
         tracing::warn!(worker = %name, "worker failed: {why}");
@@ -1196,20 +1463,22 @@ pub async fn run_at(
             None => Err(failed(why)),
         };
     }
-    if body.len() > WORKER_BODY_LIMIT {
-        return Err(failed("response body too large".into()));
-    }
-
-    let mut resp = Response::new(full(body));
+    let bodyless = head || matches!(out.status, 304);
+    let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::from_u16(out.status).map_err(|_| failed("invalid status".into()))?;
     for (n, v) in &out.headers {
-        // length and framing are recomputed for the body we actually send
-        if matches!(n.to_ascii_lowercase().as_str(), "content-length" | "transfer-encoding" | "connection") {
+        // length and framing are recomputed for the body we actually send (an answer
+        // to a HEAD has none: what it says is the length the page would have)
+        let framing = n.eq_ignore_ascii_case("content-length") && !bodyless;
+        if framing || matches!(n.to_ascii_lowercase().as_str(), "transfer-encoding" | "connection") {
             continue;
         }
         if let Some((n, v)) = crate::edge::worker_header(n, v) {
             resp.headers_mut().append(n, v);
         }
+    }
+    if let Some(answered) = out.answered {
+        resp.extensions_mut().insert(answered);
     }
     Ok(resp)
 }
@@ -1276,7 +1545,7 @@ pub async fn run_email(
         "rawSize": raw.len(),
     })
     .to_string();
-    let mut state = State::new(edge, snap, &script, ReqInfo::default(), vec![raw]);
+    let mut state = State::new(edge, snap, &script, ReqInfo::default(), vec![ops::HostBody::Whole(raw, None)]);
     state.email = Some(Inbound { sender: from.to_string(), recipient: to.to_string(), message_id, client, automatic });
     run_handler(state, script, Handler::Email, msg_json, finish_email)
         .await
@@ -1589,11 +1858,11 @@ mod tests {
         let edge = Arc::new(Edge::new(store.clone(), Arc::new(crate::edge::cache::Cache::new(1 << 20)), Arc::new(crate::edge::waf::Waf::new()), vec![]).unwrap());
         let code = r#"export default { fetch(request) {
             const h = (n) => request.headers.get(n);
-            return Response.json({ cf: request.cf, claims: [h("cf-connecting-ip"), h("fcf-connecting-ip"), h("cf-ipcountry"), h("fcf-ipcountry")], other: h("x-other") });
+            return Response.json({ cf: request.cf, claims: [h("cf-connecting-ip"), h("fcf-connecting-ip"), h("cf-ipcountry"), h("fcf-ipcountry"), h("x-real-ip"), h("cf-visitor"), h("cf-ray")], other: h("x-other") });
         } }"#;
         let change = crate::store::WorkerChange { script: Some(code.into()), ..Default::default() };
         let script = Arc::new(rt.block_on(store.change_worker_async(None, "who", change)).unwrap());
-        let claims = ["cf-connecting-ip", "fcf-connecting-ip", "cf-ipcountry", "fcf-ipcountry", "x-other"];
+        let claims = ["cf-connecting-ip", "fcf-connecting-ip", "cf-ipcountry", "fcf-ipcountry", "x-real-ip", "cf-visitor", "cf-ray", "x-other"];
         let info = ReqInfo {
             method: "GET".into(), host: "test.example".into(), path: "/".into(), ssl: true,
             ip: Some("192.0.2.10".parse().unwrap()), country: "NL".into(),
@@ -1604,7 +1873,7 @@ mod tests {
         let body = rt.block_on(http_body_util::BodyExt::collect(resp.into_body())).unwrap().to_bytes();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!((v["cf"]["clientIp"].as_str(), v["cf"]["country"].as_str()), (Some("192.0.2.10"), Some("NL")), "{v}");
-        assert_eq!((v["claims"].clone(), v["other"].as_str()), (serde_json::json!([null, null, null, null]), Some("claimed")), "{v}");
+        assert_eq!((v["claims"].clone(), v["other"].as_str()), (serde_json::json!(["192.0.2.10", null, "NL", null, "192.0.2.10", "{\"scheme\":\"https\"}", null]), Some("claimed")), "{v}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2215,7 +2484,7 @@ mod tests {
                     "TypeError: Cannot cache response to non-GET request.",
                     "TypeError: Cannot cache response to a range request (206 Partial Content).",
                     "TypeError: Cannot cache response with 'Vary: *' header.",
-                    "TypeError: Body has already been used",
+                    "TypeError: Body has already been used. It can only be used once. Use tee() first if you need to read it twice.",
                     "TypeError: Illegal constructor",
                 ],
                 "kept": [true, true, false, false, false, true, true],
@@ -2289,6 +2558,15 @@ mod tests {
             "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }\nexport default { async scheduled() { await null; fib(60); } };",
             // callbacks a built-in calls, which never hand control back
             "const a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];\nexport default { async scheduled() { await null; a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => a.map(() => 0)))))))); } };",
+            // an expression that goes back and tries again for longer than anyone waits
+            "export default { async scheduled() { await null; try { /(a+)+$/.test(\"a\".repeat(60) + \"b\"); } catch {} } };",
+            // where the engine expects its own calls to go well: promises, async functions, generators
+            "export default { async scheduled() { for (;;) new Promise(() => {}); } };",
+            "export default { async scheduled() { async function f() {} for (;;) f(); } };",
+            "export default { async scheduled() { for (;;) (async function* () { yield 1; })().next(); } };",
+            "export default { async scheduled() { for (;;) import(\"cloudflare:workers\"); } };",
+            // one long thing done by the engine alone
+            "export default { async scheduled() { return 1n == \"9\".repeat(2000000); } };",
             // one promise job after another, each short
             "export default { async scheduled() { for (;;) { await null; for (let i = 0; i < 100; i++) {} } } };",
         ];
@@ -2624,9 +2902,10 @@ mod tests {
         let out = transform(bundled);
         assert!(out.contains("globalThis.__default = src_default;"), "{out}");
         assert!(check_syntax(bundled).is_ok());
-        // an export list that does not start its line, and other imports, are left alone, and so refused
-        assert!(check_syntax("const a = 1, b = 2; export { a, b as default };").is_err());
-        assert!(check_syntax("import x from './x.js'; export default x;").is_err());
+        // an export list that does not start its line runs as a module; another file is not there to import
+        assert_eq!(check_syntax("const a = 1, b = 2; export { a, b as default };"), Ok(()));
+        let missing = check_syntax("import x from './x.js'; export default x;").unwrap_err();
+        assert!(missing.contains("No such module \"./x.js\""), "{missing}");
         let (dir, store, edge) = test_edge("w-esb");
         let script = script_named("esb", "var worker_default = { async fetch() { return new Response('bundled'); } };\nexport { worker_default as default };\n");
         let rt = one_thread_runtime();
@@ -2643,10 +2922,556 @@ mod tests {
         assert!(out.contains("\nclass Orders extends WorkflowEntrypoint {}"), "{out}");
         assert!(out.ends_with(";globalThis.__exports = Object.assign(globalThis.__exports || {}, { answer: a, Orders: Orders, helper: helper });"), "{out}");
         assert!(check_syntax(src).is_ok());
-        // a name these runtime modules do not have, or another module, is not rewritten
-        assert!(check_syntax("import { DurableObject } from \"cloudflare:workers\";\nexport default {};").is_err());
+        // what is not rewritten runs as a module, with what the runtime's modules have; no other name is known
+        assert_eq!(check_syntax("import { DurableObject } from \"cloudflare:workers\";\nexport default {};"), Ok(()));
+        assert!(check_syntax("import { Nonsense } from \"cloudflare:workers\";\nexport default {};").is_err());
         assert!(check_syntax("import { WorkflowEntrypoint } from \"cloudflare:sockets\";\nexport default {};").is_err());
         assert!(check_syntax("export { a b };").is_err());
+    }
+
+    /// The tests that count the threads of `HTMLRewriter`s, one at a time.
+    static REWRITERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn no_rewriter_left() {
+        let began = std::time::Instant::now();
+        while html::threads() > 0 {
+            assert!(began.elapsed() < Duration::from_secs(5), "{} threads of HTMLRewriters are left", html::threads());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn html_rewriter_awaits_its_handlers_and_a_throwing_one_fails_the_body() {
+        let _one = REWRITERS.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, store, edge) = test_edge("w-html");
+        let script = script_named(
+            "html",
+            r#"
+            const page = (s) => new Response(s, { status: 203, headers: { "content-type": "text/html", "content-length": "999", "x-kept": "1" } });
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            export default { async fetch(request) {
+                const path = new URL(request.url).pathname;
+                if (path === "/async") {
+                    const seen = [];
+                    return new HTMLRewriter()
+                        .on("p", {
+                            async element(e) {
+                                seen.push("p" + e.getAttribute("id"));
+                                await wait(5);
+                                e.setAttribute("id", e.getAttribute("id") + "!");
+                                e.onEndTag(async (end) => { await wait(1); end.before("</end>"); });
+                                seen.push("done");
+                            },
+                            async text(t) { if (t.text) { await null; t.replace(t.text.toUpperCase()); } },
+                        })
+                        .on("b", { async element(b) { b.append(new Response("<i>stream</i>"), { html: true }); } })
+                        .onDocument({ async end(e) { await wait(1); e.append(seen.join()); } })
+                        .transform(page("<!doctype html><p id=a>one<br>two</p><p id=b>x<b>y</b></p>"));
+                }
+                const fail = new HTMLRewriter().on("p", { async element() { await wait(1); throw new RangeError("no p here"); } }).transform(page("<b>before</b><p>x</p>"));
+                if (path === "/caught") {
+                    let late;
+                    await new HTMLRewriter().on("p", { element(e) { late = e; } }).transform(page("<p>x</p>")).text();
+                    const why = await fail.text().catch((e) => e.name + ": " + e.message);
+                    try { late.getAttribute("id"); } catch (e) { return new Response(why + " / " + e.message.slice(0, 40)); }
+                }
+                return fail;
+            } };
+            "#,
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (status, headers, body) = post(&rt, &edge, &store, &script, "/async", b"");
+        assert_eq!((status, headers.get("x-kept").map(|v| v.as_bytes()), headers.get("content-length")), (203, Some(&b"1"[..]), None));
+        let expect = "<!doctype html><p id=\"a!\">ONE<br>TWO&lt;/end&gt;</p><p id=\"b!\">X<b>Y<i>stream</i></b>&lt;/end&gt;</p>pa,done,pb,done";
+        assert_eq!(String::from_utf8_lossy(&body), expect);
+        let (_, _, body) = post(&rt, &edge, &store, &script, "/caught", b"");
+        assert_eq!(body, "RangeError: no p here / This content token is no longer valid. C");
+        // a visitor's answer breaks off there: what came before it is out, and no end is
+        let info = ReqInfo { method: "GET".into(), host: "t.example".into(), path: "/fail".into(), ssl: true, ..Default::default() };
+        let resp = rt.block_on(run(edge.clone(), store.snapshot(), script, info, Bytes::new())).unwrap_or_else(|e| panic!("{}", e.detail));
+        let mut body = resp.into_body();
+        let first = rt.block_on(http_body_util::BodyExt::frame(&mut body)).unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first, "<b>before</b>");
+        assert!(rt.block_on(http_body_util::BodyExt::collect(body)).is_err());
+        no_rewriter_left();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn html_rewriter_passes_a_page_larger_than_a_worker_may_hold() {
+        let _one = REWRITERS.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, store, edge) = test_edge("w-html-big");
+        let script = script_named(
+            "html-big",
+            r#"
+            export default { fetch() {
+                const part = new TextEncoder().encode("<p>x</p>" + "y".repeat(1 << 18));
+                let n = 0;
+                const page = new ReadableStream({ pull(c) { if (n++ < 80) c.enqueue(part); else c.close(); } });
+                let p = 0;
+                return new HTMLRewriter().on("p", { element(e) { p++; e.setInnerContent(String(n)); } }).onDocument({ end(e) { e.append("<" + p + ">", { html: true }); } }).transform(new Response(page));
+            } };
+            "#,
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (status, _, body) = post(&rt, &edge, &store, &script, "/", b"");
+        assert_eq!(status, 200);
+        assert!(body.len() > 80 * (1 << 18) && body.len() > WORKER_BODY_LIMIT, "{}", body.len());
+        assert!(body.ends_with(b"y<80>"));
+        no_rewriter_left();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_html_rewriter_ends_with_its_script_wherever_that_stops() {
+        let _one = REWRITERS.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, store, edge) = test_edge("w-html-stop");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(store.set_worker_limits_async(|l| l.changed(&serde_json::json!({ "cpu_ms": 300 })).map_err(crate::store::StoreError::Invalid))).unwrap();
+        let stopped = [
+            // in the middle of a handler, by the CPU limit
+            ("async element() { await null; for (;;) {} }", "await out.text();", Err(cpu::EXCEEDED.to_string())),
+            // at a handler that never ends, with nothing else to wait for
+            ("element() { return new Promise(() => {}); }", "await out.text();", Err("the scheduled handler never settled".to_string())),
+            // at a handler that waits longer than the script
+            ("element() { return new Promise((r) => setTimeout(r, 60000)); }", "await new Promise((r) => setTimeout(r, 20));", Ok(())),
+            // with nobody reading what comes out, and one page inside another's handler
+            ("element(e) { e.append('1'); keep.push(new HTMLRewriter().transform(new Response('<b>' + 'x'.repeat(200000)))); }", "await new Promise((r) => setTimeout(r, 20));", Ok(())),
+        ];
+        for (handler, then, expect) in stopped {
+            let src = format!("const keep = []; export default {{ async scheduled() {{ const out = new HTMLRewriter().on('p', {{ {handler} }}).transform(new Response('<p>a</p><p>b</p>')); {then} }} }};");
+            assert_eq!(scheduled_as(&rt, &edge, &store, Some("user-1"), &src).0, expect, "{handler}");
+            no_rewriter_left();
+        }
+        // the visitor leaves an answer that has no end
+        let script = script_named(
+            "html-leave",
+            "export default { fetch() { let n = 0; const page = new ReadableStream({ async pull(c) { await new Promise((r) => setTimeout(r, 1)); c.enqueue(new TextEncoder().encode('<p>' + n++ + '</p>')); } });
+             return new HTMLRewriter().on('p', { async element(e) { await null; e.append('!'); } }).transform(new Response(page)); } };",
+        );
+        let info = ReqInfo { method: "GET".into(), host: "t.example".into(), path: "/".into(), ssl: true, ..Default::default() };
+        let resp = rt.block_on(run(edge.clone(), store.snapshot(), script, info, Bytes::new())).unwrap_or_else(|e| panic!("{}", e.detail));
+        let mut body = resp.into_body();
+        let first = rt.block_on(http_body_util::BodyExt::frame(&mut body)).unwrap().unwrap().into_data().unwrap();
+        assert!(first.starts_with(b"<p>0!</p>"), "{first:?}");
+        assert!(html::threads() > 0);
+        drop(body);
+        no_rewriter_left();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every script of `cases/` answers what Cloudflare's own runtime answered
+    /// to it, but for the places its `.differs` file lists. See the README
+    /// there.
+    #[test]
+    fn workers_answer_what_cloudflares_runtime_answers() {
+        fn flat(v: &serde_json::Value, at: String, out: &mut std::collections::BTreeMap<String, String>) {
+            match v {
+                serde_json::Value::Object(o) if !o.is_empty() => o.iter().for_each(|(k, v)| flat(v, format!("{at}.{k}"), out)),
+                serde_json::Value::Array(a) if !a.is_empty() => a.iter().enumerate().for_each(|(i, v)| flat(v, format!("{at}.{i}"), out)),
+                v => {
+                    out.insert(at, v.to_string());
+                }
+            }
+        }
+        let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workers/cases");
+        let mut names: Vec<String> = std::fs::read_dir(&cases)
+            .unwrap()
+            .filter_map(|f| f.unwrap().file_name().to_str().and_then(|n| n.strip_suffix(".js")).map(str::to_string))
+            .collect();
+        names.sort();
+        assert!(names.len() > 20);
+        let one = |name: &str| -> Result<(), String> {
+            let (dir, store, edge) = test_edge(&format!("cases-{name}"));
+            let kv_store = kv::KvStore::open(dir.join("kv"), store.clock(), "au".into()).unwrap();
+            let d1_store = db::D1Store::open(dir.join("d1"), store.clock(), "au".into()).unwrap();
+            let (ns, d1) = (kv_store.create_namespace("ns").unwrap(), d1_store.create_database("db").unwrap());
+            let _ = (edge.kv.set(kv_store), edge.d1.set(d1_store));
+            let src = std::fs::read_to_string(cases.join(format!("{name}.js"))).unwrap();
+            let mut script = (*script_named(&format!("case-{name}"), &src)).clone();
+            script.kv_bindings.insert("KV".into(), ns.id);
+            script.d1_bindings.insert("DB".into(), d1.id);
+            script.vars.insert("ORIGIN".into(), "http://127.0.0.1:9".into());
+            let info = ReqInfo { method: "GET".into(), host: "case.example".into(), path: "/a/b".into(), query: "q=1".into(), ssl: true, headers: vec![("x-one".into(), "1".into())], ..Default::default() };
+            let answer = one_thread_runtime().block_on(async {
+                let resp = run(edge.clone(), store.snapshot(), Arc::new(script), info, Bytes::new()).await.map_err(|e| format!("{name}: {} {}", e.status, e.detail))?;
+                http_body_util::BodyExt::collect(resp.into_body()).await.map(|b| b.to_bytes()).map_err(|e| format!("{name}: {e}"))
+            });
+            let _ = std::fs::remove_dir_all(dir);
+            let (mut ours, mut theirs) = (Default::default(), Default::default());
+            // (half a surrogate pair is nothing serde reads: such escapes stay as they are written)
+            let halves = regex::Regex::new(r"(?i)\\\\|\\u(d[89a-f][0-9a-f]{2})").unwrap();
+            let read = |text: &str| serde_json::from_str(&halves.replace_all(text, |c: &regex::Captures| c.get(1).map_or(c[0].to_string(), |unit| format!(r"\\u{}", unit.as_str())))).map_err(|e| format!("{name}: {e}"));
+            flat(&read(&String::from_utf8_lossy(&answer?))?, String::new(), &mut ours);
+            flat(&read(&std::fs::read_to_string(cases.join(format!("{name}.json"))).unwrap())?, String::new(), &mut theirs);
+            let keys: std::collections::BTreeSet<&String> = ours.keys().chain(theirs.keys()).collect();
+            let differs: String = keys
+                .into_iter()
+                .filter(|k| ours.get(*k) != theirs.get(*k))
+                .map(|k| format!("{k} {}\n", ours.get(k).map_or("(nothing)", |v| v)))
+                .collect();
+            let known = cases.join(format!("{name}.differs"));
+            if std::env::var_os("FUCF_CASES_WRITE").is_some() {
+                let _ = std::fs::remove_file(&known);
+                if !differs.is_empty() {
+                    std::fs::write(&known, differs).unwrap();
+                }
+                return Ok(());
+            }
+            let known = std::fs::read_to_string(&known).unwrap_or_default();
+            if differs == known {
+                return Ok(());
+            }
+            let (now, then): (Vec<&str>, Vec<&str>) = (differs.lines().collect(), known.lines().collect());
+            let new: Vec<_> = now.iter().filter(|l| !then.contains(l)).map(|l| format!("+ {l}")).collect();
+            let gone: Vec<_> = then.iter().filter(|l| !now.contains(l)).map(|l| format!("- {l}")).collect();
+            Err(format!("{name}:\n{}\n{}", new.join("\n"), gone.join("\n")))
+        };
+        let wrong: Vec<String> = std::thread::scope(|s| {
+            let (names, one) = (&names, &one);
+            let threads: Vec<_> = (0..4).map(|n| s.spawn(move || names.iter().skip(n).step_by(4).filter_map(|name| one(name).err()).collect::<Vec<_>>())).collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+
+    /// What a script sends with `fetch()` goes out as it is written, however
+    /// much; what breaks off or takes too long says so where it is read.
+    #[test]
+    fn bodies_go_out_and_come_in_piece_by_piece_and_end_as_they_ended() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn serve(mut s: tokio::net::TcpStream) {
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 1 << 16];
+            let head = loop {
+                match s.read(&mut buf).await {
+                    Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                    _ => return,
+                }
+                if let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break String::from_utf8_lossy(&got.drain(..at + 4).collect::<Vec<_>>()).to_lowercase();
+                }
+            };
+            let answer = |body: String| format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            if head.starts_with("put /count") {
+                // (only how much of it was the letter sent)
+                let (mut n, mut last) = (0, got.clone());
+                loop {
+                    n += last.iter().filter(|b| **b == b'z').count();
+                    if last.ends_with(b"0\r\n\r\n") {
+                        break;
+                    }
+                    match s.read(&mut buf).await {
+                        Ok(k) if k > 0 => last = buf[..k].to_vec(),
+                        _ => {
+                            let _ = s.write_all(b"HTTP/1.1 400 Bad\r\ncontent-length: 0\r\n\r\n").await;
+                            return;
+                        }
+                    }
+                }
+                let _ = s.write_all(answer(format!("{n} {}", head.contains("transfer-encoding: chunked"))).as_bytes()).await;
+            } else if head.starts_with("get /part") {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npart").await;
+            } else if head.starts_with("get /slow") {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nslow").await;
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+        }
+        let (dir, store, edge) = test_edge("w-pieces");
+        edge.allow_subrequest_loopback.store(true, std::sync::atomic::Ordering::Relaxed);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        rt.spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                tokio::spawn(serve(s));
+            }
+        });
+        let src = r#"const O = "http://127.0.0.1:PORT";
+const name = async (f) => { try { return await f(); } catch (e) { return e.name + ": " + e.message.slice(0, 25).trim(); } };
+export default { async fetch() {
+  const r = {};
+  const part = new Uint8Array(1 << 20).fill(122);
+  // 40 MB, more than a script may hold at once
+  let n = 0;
+  r.up = await name(async () => (await fetch(O + "/count", { method: "PUT", body: new ReadableStream({ pull(c) { if (n++ < 40) c.enqueue(part); else c.close(); } }) })).text());
+  r.mine = await name(async () => (await fetch(O + "/count", { method: "PUT", body: new ReadableStream({ pull(c) { c.error(new RangeError("mine")); } }) })).status);
+  const broken = await fetch(O + "/part"), got = [];
+  r.broken = await name(async () => { for await (const c of broken.body) got.push(new TextDecoder().decode(c)); });
+  r.got = got.join("");
+  for (const how of ["text", "arrayBuffer"]) { const at = Date.now(); r[how] = await name(async () => (await fetch(O + "/slow", { signal: AbortSignal.timeout(100) }))[how]()); r[how + "Soon"] = Date.now() - at < 5000; }
+  const c = new CompressionStream("gzip"), w = c.writable.getWriter();
+  await w.write(new TextEncoder().encode("no reader yet")); await w.close();
+  r.zip = await new Response(c.readable.pipeThrough(new DecompressionStream("gzip"))).text();
+  return Response.json(r);
+} };"#
+            .replace("PORT", &port.to_string());
+        let (status, _, body) = get(&rt, &edge, &store, &script_named("pieces", &src), "https://p.example/");
+        assert_eq!(status, 200);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "up": format!("{} true", 40 << 20), "mine": "RangeError: mine", "broken": "Error: Network connection lost.", "got": "part",
+                "text": "TimeoutError: The operation was aborted", "textSoon": true, "arrayBuffer": "TimeoutError: The operation was aborted", "arrayBufferSoon": true,
+                "zip": "no reader yet",
+            })
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// One script does not take the memory of the node (crate::workers::mem),
+    /// and one that only uses much, one thing after the other, is let go on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_script_that_holds_too_much_is_stopped_and_one_that_lets_go_is_not() {
+        let (dir, store, edge) = test_edge("w-memory");
+        let rt = one_thread_runtime();
+        for (what, src) in [
+            ("buffers", "const a = []; for (;;) { try { for (;;) a.push(new Uint8Array(5e6)); } catch {} }"),
+            ("texts", "const a = [], s = 'x'.repeat(1e6); for (let i = 0; ; i++) a.push(s + i);"),
+            ("texts in jobs", "const a = []; for (;;) { a.push('y'.repeat(1e6) + a.length); await 1; }"),
+            ("names", "let p = () => 1; for (;;) p = p.bind();"),
+        ] {
+            let out = scheduled_as(&rt, &edge, &store, Some("user-1"), &format!("export default {{ async scheduled() {{ {src} }} }};")).0;
+            assert_eq!(out, Err(cpu::OUT_OF_MEMORY.to_string()), "{what}");
+        }
+        for (what, src) in [
+            ("texts", "const s = 'x'.repeat(1e7); let n = 0; for (let i = 0; i < 200; i++) { const t = s + i; n += t.length; } return new Response('' + n);"),
+            ("an answer", "let i = 0; return new Response(new ReadableStream({ pull(c) { if (i++ < 700) c.enqueue(new Uint8Array(1e6)); else c.close(); } }));"),
+        ] {
+            // (twice: a kept context is asked for what it holds itself)
+            let script = script_named("lets-go", &format!("export default {{ async fetch() {{ {src} }} }};"));
+            for _ in 0..2 {
+                assert_eq!(get(&rt, &edge, &store, &script, "https://m.example/").0, 200, "{what}");
+            }
+        }
+        // one that is kept does not add up what every request gave to other threads
+        let script = script_named("kept", r#"export default { async fetch() {
+            const page = await new HTMLRewriter().on("b", { element(e) { e.remove(); } }).transform(new Response("<b>" + "x".repeat(4e6) + "</b>ok")).text();
+            return new Response(new Uint8Array(12e6), { headers: { page } });
+        } };"#);
+        warm_isolates(&rt, &store, 2);
+        for _ in 0..45 {
+            let (status, headers, _) = get(&rt, &edge, &store, &script, "https://m.example/");
+            assert_eq!((status, headers.get("page").map(|v| v.as_bytes())), (200, Some(&b"ok"[..])));
+        }
+        // numbers have an end too
+        let numbers = "const r = []; for (const f of [() => { let x = 3n; for (;;) x *= x; }, () => 2n ** (2n ** 33n), () => 1n << 100000000n, () => BigInt.asIntN(2 ** 40, -5n)]) try { r.push(String(f())); } catch (e) { r.push(e.name + ': ' + e.message); } return Response.json(r);";
+        let (_, _, body) = get(&rt, &edge, &store, &script_named("numbers", &format!("export default {{ fetch() {{ {numbers} }} }};")), "https://m.example/");
+        let end = "RangeError: Maximum BigInt size exceeded";
+        assert_eq!(serde_json::from_str::<Vec<String>>(&body).unwrap(), [end, end, end, "-5"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `connect()` of `cloudflare:sockets`: plain, with TLS from the start or
+    /// from the middle on, both ways of ending, and where it may not go.
+    #[test]
+    fn a_worker_opens_tcp_connections() {
+        use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+        async fn talk(mut s: impl AsyncRead + AsyncWrite + Unpin) {
+            let mut buf = [0u8; 1000];
+            while let Ok(n) = s.read(&mut buf).await {
+                if n == 0 {
+                    let _ = s.write_all(b"(half)").await;
+                    break;
+                }
+                if &buf[..n] == b"bye" {
+                    let _ = s.write_all(b"see you").await;
+                    break;
+                }
+                let _ = s.write_all(&[b"echo ", &buf[..n]].concat()).await;
+            }
+            let _ = s.shutdown().await;
+        }
+        let (dir, store, edge) = test_edge("tcp");
+        let rt = one_thread_runtime();
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "db.test".to_string()]).unwrap();
+        let _ = crate::edge::upstream::TEST_ROOT.set(cert.cert.der().clone());
+        let config = tokio_rustls::rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert.cert.der().clone()], cert.signing_key.serialize_der().try_into().unwrap()).unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let ports: Vec<u16> = (0..3)
+            .map(|kind| {
+                let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let tls = tls.clone();
+                rt.spawn(async move {
+                    while let Ok((mut s, _)) = listener.accept().await {
+                        let tls = tls.clone();
+                        tokio::spawn(async move {
+                            match kind {
+                                0 => talk(s).await,
+                                1 => if let Ok(s) = tls.accept(s).await { talk(s).await },
+                                _ => {
+                                    let mut asked = [0u8; 3];
+                                    let _ = s.read_exact(&mut asked).await;
+                                    let _ = s.write_all(b"S").await;
+                                    if let Ok(s) = tls.accept(s).await { talk(s).await }
+                                }
+                            }
+                        });
+                    }
+                });
+                port
+            })
+            .collect();
+        let src = r#"
+import { connect } from "cloudflare:sockets";
+import net from "node:net";
+import tls_ from "node:tls";
+import http from "node:http";
+const say = async (s, t) => { const w = s.writable.getWriter(); await w.write(new TextEncoder().encode(t)); w.releaseLock(); };
+const next = async (r) => { const { value, done } = await r.read(); return done ? null : new TextDecoder().decode(value); };
+const all = (s) => new Response(s.readable).text();
+const why = async (f) => { try { return await f(); } catch (e) { return e.message; } };
+export default { async fetch(request) {
+  const [plain, tls, start] = new URL(request.url).searchParams.get("ports").split(",").map((p) => "127.0.0.1:" + p), out = {};
+  { const s = connect(plain); await say(s, "hi"); const r = s.readable.getReader(); out.echo = await next(r); r.releaseLock(); await s.close(); out.closed = await why(() => s.closed.then(() => "closed")); }
+  { const s = connect(plain); await say(s, "bye"); out.bye = await all(s); await s.closed; out.after = await why(() => say(s, "x")); }
+  { const s = connect(plain, { allowHalfOpen: true }); await s.writable.close(); out.half = await all(s); }
+  { const s = connect(tls, { secureTransport: "on" }); await say(s, "bye"); out.tls = await all(s); }
+  { const s = connect(start, { secureTransport: "starttls" }); await say(s, "SSL"); const r = s.readable.getReader(); const yes = await next(r); r.releaseLock(); const t = s.startTls(); await say(t, "bye"); out.starttls = [yes, await all(t)]; }
+  { const s = connect(start, { secureTransport: "starttls" }); await say(s, "SSL"); const r = s.readable.getReader(); await next(r); r.releaseLock(); const t = s.startTls({ expectedServerHostname: "other.test" }); out.wrongName = (await why(() => say(t, "bye"))).slice(0, 40); t.closed.catch(() => {}); }
+  // a WebSocket's messages go to a connection, and what it answers comes back
+  { const [a, b] = Object.values(new WebSocketPair()); a.accept(); b.accept(); const s = connect(plain); b.addEventListener("message", (e) => say(s, e.data)); s.readable.pipeTo(new WritableStream({ write(c) { b.send(c); } })).then(() => b.close()); const got = new Promise((ok) => a.addEventListener("message", (e) => ok(new TextDecoder().decode(e.data)))); a.send("ws"); out.ws = await got; await s.close(); a.close(); }
+  out.mail = await why(() => connect("127.0.0.1:25").opened);
+  // Node's own names for the same
+  const heard = (s, then) => new Promise((ok, no) => { let t = ""; s.on("data", (d) => { t += d; if (then) { then(s, String(d)); then = null; } }); s.on("close", () => ok(t)); s.on("error", no); });
+  { const s = net.connect(plain.split(":")[1], "127.0.0.1", () => s.write("hi")); out.net = await heard(s, (s) => s.end("bye")); }
+  { const s = tls_.connect({ host: "127.0.0.1", port: tls.split(":")[1] }, () => s.write("bye")); out.nodeTls = await heard(s); }
+  { const s = net.connect(start.split(":")[1], "127.0.0.1"); s.write("SSL"); out.nodeStart = await new Promise((ok, no) => s.once("data", (d) => { const t = tls_.connect({ socket: s }, () => t.write("bye")); heard(t).then((x) => ok([String(d), x]), no); })); }
+  out.nodeRefused = await why(() => heard(net.connect(25, "127.0.0.1")));
+  out.nodeHttp = await new Promise((ok, no) => http.get("http://127.0.0.1:" + plain.split(":")[1] + "/", ok).on("error", (e) => ok(e.code)));
+  return Response.json(out);
+} };"#;
+        let script = script_named("tcp", src);
+        let url = format!("https://tcp.example/?ports={},{},{}", ports[0], ports[1], ports[2]);
+        edge.allow_subrequest_loopback.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (status, _, body) = get(&rt, &edge, &store, &script, &url);
+        let refused = "proxy request failed, cannot connect to the specified address";
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "echo": "echo hi", "closed": "closed", "bye": "see you", "after": "This WritableStream has been closed.", "half": "(half)", "tls": "see you",
+                "starttls": ["S", "see you"], "wrongName": "TLS peer's certificate is not trusted, o", "ws": "echo ws", "mail": refused,
+                "net": "echo hisee you", "nodeTls": "see you", "nodeStart": ["S", "see you"], "nodeRefused": format!("connect ECONNREFUSED 127.0.0.1:25 ({refused})"), "nodeHttp": "ECONNREFUSED",
+            })
+        );
+        // a script on a node of the fleet reaches nothing private
+        edge.allow_subrequest_loopback.store(false, std::sync::atomic::Ordering::Relaxed);
+        let script = script_named("tcp2", r#"import { connect } from "cloudflare:sockets";
+            export default { async fetch(r) { const s = connect("127.0.0.1:" + new URL(r.url).searchParams.get("ports").split(",")[0]); return new Response(await s.opened.then(() => "open", (e) => e.message)); } };"#);
+        assert_eq!(get(&rt, &edge, &store, &script, &url).2, refused);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Four times as much takes about four times as long, not sixteen: a text
+    /// that grows bit by bit, one searched or cut in pieces, a list used as a
+    /// queue, a map whose oldest entry goes each time.
+    #[test]
+    fn what_a_script_repeats_takes_time_in_proportion() {
+        let (dir, store, edge) = test_edge("proportion");
+        let rt = one_thread_runtime();
+        let src = r#"
+const work = {
+  grow: [8000, (n) => { let s = ""; for (let i = 0; i < n; i++) s += String.fromCharCode(65 + i % 26); return s.length; }],
+  growWide: [4000, (n) => { const o = { s: "é" }; for (let i = 0; i < n; i++) o.s = `${o.s}<li>中${i}</li>`; return o.s.length; }],
+  replace: [2000, (n) => "ab<c>".repeat(n).replace(/</g, "&lt;").length],
+  sticky: [2000, (n) => { const r = /\s*(\w+)/y, s = "ab ".repeat(n); let k = 0; while (r.exec(s)) k++; return k; }],
+  split: [2000, (n) => "ab\ncde\n".repeat(n).split(/\n/).length],
+  indexOf: [4000, (n) => { const s = "ab<c>".repeat(n); let k = 0, i = -1; while ((i = s.indexOf("<", i + 1)) >= 0) k++; return k; }],
+  splice: [2000, (n) => { const a = []; for (let i = 0; i < n; i++) a.unshift({}); while (a.length) a.splice(0, 1); return a.length; }],
+  oldest: [4000, (n) => { const m = new Map(); for (let i = 0; i < 2 * n; i++) { m.set(i, i); if (i >= n) m.delete(m.keys().next().value); } return m.size; }],
+};
+export default { fetch() {
+  const slow = [];
+  for (const [name, [n, f]] of Object.entries(work)) {
+    // (the best of a few: something else may run on this machine)
+    const time = (n) => { let best = Infinity; for (let i = 0; i < 4; i++) { const at = performance.now(); f(n); best = Math.min(best, performance.now() - at); } return best; };
+    const [one, four] = [time(n), time(4 * n)];
+    if (four > 10 * one + 5) slow.push(`${name}: ${one} ms, then ${four} ms`);
+  }
+  return Response.json(slow);
+} };"#;
+        let (status, _, body) = get(&rt, &edge, &store, &script_named("proportion", src), "https://p.example/");
+        assert_eq!((status, body.as_str()), (200, "[]"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What is nested too deeply is an error the script can catch; the
+    /// published engine overflows the thread's stack, which ends the process.
+    #[test]
+    fn nothing_a_script_nests_ends_the_process() {
+        let (dir, store, edge) = test_edge("deep");
+        let rt = one_thread_runtime();
+        let src = r##"export default { async fetch() { const r = []; const t = (n, f) => { try { r.push([n, typeof f()]); } catch (e) { r.push([n, e.name + ": " + e.message.slice(0, 80)]); } };
+ t("json", () => JSON.parse("[".repeat(5000) + "]".repeat(5000)));
+ t("strfy", () => { let a = []; for (let i = 0; i < 5000; i++) a = [a]; return JSON.stringify(a); });
+ t("rec", () => { const f = () => f() + 1; return f(); });
+ t("tostr", () => { let a = []; for (let i = 0; i < 5000; i++) a = [a]; return String(a); });
+ t("re", () => new RegExp("(".repeat(3000) + ")".repeat(3000)));
+ t("clone", () => { let a = []; for (let i = 0; i < 3000; i++) a = [a]; return structuredClone(a); });
+ t("flat", () => { let a = []; for (let i = 0; i < 3000; i++) a = [a]; return a.flat(Infinity); });
+ t("proxy", () => { let p = {}; for (let i = 0; i < 20000; i++) p = new Proxy(p, {}); return p.x; });
+ t("bind", () => { let p = () => 1; for (let i = 0; i < 20000; i++) { p = p.bind(); Object.defineProperty(p, "name", { value: "" }); } return p(); });
+ t("getter", () => { const o = { get x() { return this.x; } }; return o.x; });
+ t("toprim", () => { const o = { toString() { return "" + o; } }; return String(o); });
+ t("sort", () => { const f = () => [1, 2].sort(f); return f(); });
+ t("proto", () => { let p = {}; for (let i = 0; i < 100000; i++) p = Object.create(p); return p.x; });
+ t("rope", () => { let s = ""; for (let i = 0; i < 100000; i++) s += "ab"; return s.length; });
+ t("eval", () => (0, eval)("[".repeat(3000) + "]".repeat(3000)));
+ t("evalbin", () => (0, eval)("1" + "+1".repeat(20000)));
+ t("evalif", () => (0, eval)("if(1){}" + "else if(1){}".repeat(5000)));
+ return Response.json(r.filter(([n, v]) => !/^(string|object|undefined|number|function|boolean|RangeError|SyntaxError|TypeError)/.test(v))); } };"##;
+        let script = script_named("deep", src);
+        let (status, _, body) = get(&rt, &edge, &store, &script, "https://deep.example/");
+        assert_eq!((status, body.as_str()), (200, "[]"));
+        // and in the source itself
+        for (open, close) in [("[", "]"), ("(", ")"), ("{", "}"), ("if (1) ", ";"), ("a => ", "1")] {
+            let src = format!("export default {{ fetch() {{ {}{} }} }}", open.repeat(100_000), close.repeat(if close == ";" || close == "1" { 1 } else { 100_000 }));
+            assert!(check_syntax(&src).is_err(), "{open}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Runs the script in the file `FUCF_CASE` names (several, with commas
+    /// between them) for one request, with a KV and a D1 binding, and prints
+    /// the answer: for comparing with what Cloudflare's own runtime answers
+    /// (`FUCF_CASE=a.js cargo test one_case -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn one_case() {
+        let (dir, store, edge) = test_edge("case");
+        edge.allow_subrequest_loopback.store(true, std::sync::atomic::Ordering::Relaxed);
+        let kv_store = kv::KvStore::open(dir.join("kv"), store.clock(), "au".into()).unwrap();
+        let d1_store = db::D1Store::open(dir.join("d1"), store.clock(), "au".into()).unwrap();
+        let (ns, d1) = (kv_store.create_namespace("ns").unwrap(), d1_store.create_database("db").unwrap());
+        let _ = (edge.kv.set(kv_store), edge.d1.set(d1_store));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for file in std::env::var("FUCF_CASE").expect("FUCF_CASE").split(',') {
+            let src = std::fs::read_to_string(file).unwrap();
+            println!("== {file}");
+            if let Err(why) = check_syntax(&src) {
+                println!("refused: {why}");
+                continue;
+            }
+            let info = ReqInfo { method: "GET".into(), host: "case.example".into(), path: "/a/b".into(), query: "q=1".into(), ssl: true, headers: vec![("x-one".into(), "1".into())], ..Default::default() };
+            let mut script = (*script_named(file, &src)).clone();
+            script.kv_bindings.insert("KV".into(), ns.id.clone());
+            script.d1_bindings.insert("DB".into(), d1.id.clone());
+            script.vars.insert("ORIGIN".into(), std::env::var("FUCF_CASE_ORIGIN").unwrap_or_default());
+            match rt.block_on(run(edge.clone(), store.snapshot(), Arc::new(script), info, Bytes::new())) {
+                Ok(resp) => {
+                    let (parts, body) = resp.into_parts();
+                    let body = rt.block_on(http_body_util::BodyExt::collect(body)).map(|b| b.to_bytes());
+                    println!("{} {:?}", parts.status, parts.headers);
+                    println!("{}", body.map_or_else(|e| format!("broke off: {e}"), |b| String::from_utf8_lossy(&b).into_owned()));
+                }
+                Err(e) => println!("failed: {} {}", e.status, e.detail),
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -2700,9 +3525,9 @@ mod perf {
         lap("context", &mut out);
         register_natives(&mut ctx).unwrap();
         lap("natives", &mut out);
-        let prelude = Script::parse(Source::from_bytes(PRELUDE), None, &mut ctx).unwrap();
+        let code = Script::parse(Source::from_bytes(prelude()), None, &mut ctx).unwrap();
         lap("prelude parse+compile", &mut out);
-        prelude.evaluate(&mut ctx).unwrap();
+        code.evaluate(&mut ctx).unwrap();
         lap("prelude run", &mut out);
         let code = transform(src);
         lap("transform", &mut out);
@@ -2793,7 +3618,7 @@ mod perf {
                 let meter = cpu::Meter::start(1_000_000);
                 let mut ctx = cpu::context(1_000_000, 0, &meter).unwrap();
                 register_natives(&mut ctx).unwrap();
-                cpu::evaluate(&mut ctx, PRELUDE, &meter).unwrap();
+                cpu::evaluate(&mut ctx, prelude(), &meter).unwrap();
                 let _ = cpu::evaluate(&mut ctx, &transform(src), &meter);
                 ctx.run_jobs().unwrap();
                 held.push(ctx);

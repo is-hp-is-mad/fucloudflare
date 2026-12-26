@@ -381,7 +381,7 @@ const TIMED_OUT: &str = "exceeded the time limit";
 /// (crate::workers::cpu). A run stopped this way leaves the context
 /// half-way through, so the context is never used again after an `Err`.
 fn eval_until(ctx: &mut Context, code: &str, meter: &cpu::Meter) -> Result<(), String> {
-    cpu::evaluate(ctx, code, meter).map_err(|e| if cpu::is_exceeded(&e) { cpu::EXCEEDED.to_string() } else { describe(e, ctx) })
+    cpu::evaluate(ctx, code, meter).map_err(|e| if cpu::is_exceeded(&e) { cpu::exceeded().to_string() } else { describe(e, ctx) })
 }
 
 /// Run one phase of one snippet in a context of its own. `Ok(None)`: the
@@ -397,7 +397,9 @@ fn run_one(source: &str, phase: Phase, input: &Value, cpu_ms: u64) -> Result<Opt
     ctx.runtime_limits_mut().set_recursion_limit(RECURSION_LIMIT);
     ctx.runtime_limits_mut().set_stack_size_limit(STACK_LIMIT);
     eval_until(&mut ctx, PRELUDE, &meter).map_err(|e| format!("prelude: {e}"))?;
-    meter.restart(&ctx);
+    meter.restart(&mut ctx);
+    ctx.set_watch(meter.watch());
+    ctx.set_memory_watch(meter.memory_watch());
     ctx.register_global_property(js_string!("__input"), JsString::from(input.to_string()), Attribute::all()).map_err(|e| e.to_string())?;
     eval_until(&mut ctx, &transform(source), &meter)?;
     eval_until(&mut ctx, "__snippetRun()", &meter)?;
@@ -531,7 +533,7 @@ async fn run_blocking(owner: &str, run: Run) -> Result<(RequestView, Option<Resp
     let outer = Duration::from_millis(run.cpu_ms) * run.steps.len() as u32 + GRACE;
     let task = tokio::task::spawn_blocking(move || {
         let _held = (slot, owner_slot);
-        run_steps(run)
+        super::isolate::on_a_deep_stack(|| run_steps(run)).unwrap_or_else(|why| Err(Failed::Crashed(why)))
     });
     match tokio::time::timeout(outer, task).await {
         Err(_) => Err(Failed::TimedOut),
@@ -895,10 +897,12 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10), "the thread came back: {:?}", started.elapsed());
         // deep recursion: the depth limit
         let why = failure(on_request_now(vec![snippet("deep", "function f(n) { return f(n + 1); }\nexport default { request(r) { f(0); } };")]));
-        assert!(why.contains("recursive calls"), "{why}");
-        // String.prototype.repeat counts against the loop limit of its caller
-        let why = failure(on_request_now(vec![snippet("repeat", "export default { request(r) { r.headers.set('x-a', 'v'.repeat(20000)); } };")]));
-        assert!(why.contains("iteration loops"), "{why}");
+        assert!(why.contains("Maximum call stack size exceeded"), "{why}");
+        // text made in one call is no longer than what a snippet may leave behind, or than any text may be
+        let why = failure(on_request_now(vec![snippet("repeat", "export default { request(r) { r.headers.set('x-a', 'v'.repeat(70000)); } };")]));
+        assert!(why.contains("header"), "{why}");
+        let why = failure(on_request_now(vec![snippet("repeat", "export default { request(r) { 'v'.repeat(2 ** 30); } };")]));
+        assert!(why.contains("Invalid string length"), "{why}");
     }
 
     #[test]

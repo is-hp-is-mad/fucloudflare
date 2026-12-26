@@ -3056,7 +3056,7 @@ export default {
   time (inside a single built-in call), the request stops waiting 250 ms after the snippets' time, and the
   run keeps its slot until it ends. A node runs at most 8 snippet runs at once and at most 4 for the zones
   of one owner; with no slot free within 50 ms the run counts as failed (503 when a matching snippet says
-  `fail`). There is no memory limit beyond these.
+  `fail`). A snippet may hold as much memory as a Worker.
 - Each request and each response gets a fresh engine context per snippet: nothing a snippet does (globals,
   prototypes) reaches the next request or another snippet.
 - Who may write them: a zone's owner, also one who is not an administrator, can create, change and delete
@@ -3159,9 +3159,13 @@ PUT    /workers/limits                    the same as PATCH
 Every script belongs to an account, and so do its vars, bindings, crons, routes and custom domains:
 see [Workers accounts: owners, CPU time and quotas](#workers-accounts-owners-cpu-time-and-quotas).
 
-A Worker reads who the visitor is, as the edge sees it, from `request.cf`: `clientIp` and `country`
-(empty when not known). The headers `cf-connecting-ip`, `fcf-connecting-ip`, `cf-ipcountry` and
-`fcf-ipcountry` of a request are the client's own words and are not given to the script.
+A Worker reads who the visitor is from headers the edge writes, as at Cloudflare: `cf-connecting-ip`,
+`x-real-ip`, `cf-ipcountry` (when known), `cf-ray`, `cf-visitor` and `x-forwarded-proto`. Whatever the
+visitor sent under these names, and under `fcf-connecting-ip` and `fcf-ipcountry`, is taken off first.
+`request.cf` has `clientIp`, `country`, `continent`, `regionCode`, `city`, `latitude`, `longitude`,
+`asn`, `asOrganization`, `colo` (the node), `httpProtocol` and `botManagement`, each when it is known.
+When a script passes a visitor's headers on to a server that is not of this fleet
+(`fetch(url, request)`), these headers stay behind: that server does not learn the visitor's address.
 
 What `wrangler deploy` asks around the upload (below) is answered too, on the same paths with or without
 `/accounts/{id}`:
@@ -3244,10 +3248,9 @@ kept, or found). A `304` is not kept.
 
 **Uploading.** A Worker here is one file: `export default { ... }`, esbuild's closing
 `export { name as default };`, or `addEventListener("fetch", ...)`; there is no module loader, so any other
-`import` or `export` is refused at upload, except the runtime's own `WorkflowEntrypoint` (from
-`cloudflare:workers`) and `NonRetryableError` (from `cloudflare:workflows`), and `export class`,
-`export function`, `export const` and named exports in an export list, which is where a workflow's class
-is found (see Workflows). A `PUT` with `Content-Type: multipart/form-data` is read the way
+`import` is refused at upload, except of the runtime's own modules (`cloudflare:workers`,
+`cloudflare:workflows`, `cloudflare:email`, `cloudflare:sockets`, `node:*`). `export class`, `export function`, `export const`
+and named exports in an export list are fine, which is where a workflow's class is found (see Workflows). A `PUT` with `Content-Type: multipart/form-data` is read the way
 Cloudflare's API reads `wrangler deploy`'s upload: a `metadata` part (JSON) that names the script in
 `main_module` (or `body_part` for a service-worker script), and exactly one other part, of that name, with a
 JavaScript type (`application/javascript+module`, `application/javascript`, `text/javascript`). The module is
@@ -3284,14 +3287,43 @@ curl -s -X PUT $BASE/workers/scripts/my-worker -H "Authorization: Bearer $TOKEN"
   -H "Content-Type: application/javascript" --data-binary @dist/index.js
 ```
 
-**Runtime.** Every request (and every email or cron run) gets a fresh JavaScript context: globals,
-module-level variables, changed prototypes and unsettled promises of one request are gone in the next, and
-two scripts share nothing. Nothing about the context is reused between requests, by design, so state that
+**Runtime.** The APIs and their errors are those of Cloudflare Workers; `src/workers/cases/` holds scripts whose
+answers were compared with Cloudflare's own runtime, value by value, and lists where fucf answers something else.
+There: `fetch` with streams both ways, `AbortSignal`, `redirect` and `cf` options; web streams of every kind,
+`CompressionStream`, `TextDecoderStream`; `FormData`, `Blob`, `URLPattern`; `WebSocketPair`, a `101` answer,
+`fetch` with `Upgrade: websocket` and `new WebSocket(url)`; `HTMLRewriter`; `crypto.subtle` with
+`timingSafeEqual` and `DigestStream`; timers; `structuredClone`; `Intl` and time zones; and the `node:` modules
+that need no operating system (`buffer`, `crypto`, `events`, `util`, `stream`, `path`, `url`, `querystring`,
+`string_decoder`, `assert`, `async_hooks`, `zlib`, `process`, `os`, `timers`, `perf_hooks`, ...), and those that connect
+(`net`, `tls`, `http`, `https`); what needs one, such as `fs`, `child_process` or a server that listens, can be
+imported and throws when it is called. `connect()` of `cloudflare:sockets` opens a TCP connection, with
+`secureTransport` (`on`, `starttls`), `allowHalfOpen` and `startTls()`, and `node:net` and `node:tls` connect
+with it, which is what node-postgres, Postgres.js and mysql2 need. It reaches public addresses only: none of
+the private ranges, no node of the fleet, not port 25; TLS is checked against the public roots; a connection
+ends with the invocation that opened it. Not there: WebAssembly, R2, Queues, Durable Objects, service bindings. `Buffer` and `process` are globals when the script imports a `node:`
+module, or uses them without asking whether they are there.
+
+A module runs in strict mode. An invocation may wait 100 seconds for a request, 15 minutes for a cron run and 60
+seconds otherwise; a streamed answer may go on for an hour, a WebSocket for a day, and `waitUntil` gets 30
+seconds after the answer. It makes at most 500 subrequests.
+
+A script may hold 512 MiB of memory (half of what the process may have where that is less, but never less than
+256 MiB); one that holds more ends with `exceeded the memory limit`, as one that spent its CPU time ends with
+`exceeded the CPU time limit`. The engine needs three to four times what V8 needs for the same objects, so this is
+about Cloudflare's 128 MB. One `ArrayBuffer` has at most 128 MiB, one string 2^29 - 24 units, one `BigInt` 2^23 bits;
+PBKDF2 takes at most 4,000,000 iterations, scrypt 160 MiB. `unhandledrejection` (and Node's
+`process.on("unhandledRejection")`) hears of promises nobody handled.
+
+Two scripts share nothing. A Worker of the administrators keeps its JavaScript context for the next request, as
+at Cloudflare (module-level state lives on, and nothing is compiled anew; a context that threw or ran over a limit is
+dropped, and a node may start a new one at any time); one of another account gets a fresh context for every
+request. `warm_isolates` of `/workers/limits` changes that: 0 none, 1 the administrators', 2 every account's. State that
 must outlive a request goes in KV or D1. Request and response bodies are bytes: `request.arrayBuffer()` and
 `request.bytes()` give them exactly (`text()` and `json()` decode as UTF-8, replacing invalid sequences), and
 `new Response(body)` takes a string, an `ArrayBuffer` or any view on one (`Uint8Array`, `DataView`, ...),
-copied when the response is made. A byte body gets no `Content-Type` of its own. Bodies are limited to 16 MiB
-each, and one invocation may hand at most 64 MiB of byte bodies to the edge in all.
+copied when the response is made. A byte body gets no `Content-Type` of its own. A body that is passed on as it is
+(`new Response(res.body, res)`, `fetch(url, request)`) or written as a stream (an answer, or the `body` of a
+`fetch()`) has no limit; one that is read into memory is at most 16 MiB, and one invocation may hand at most 64 MiB of byte bodies to the edge in all.
 
 `TextDecoder` knows every encoding of the WHATWG Encoding Standard, as browsers and Cloudflare do
 (`utf-8`, `gbk`, `gb18030`, `big5`, `shift_jis`, `euc-kr`, `iso-8859-*`, `windows-125*`, `utf-16le`...; labels
@@ -3575,8 +3607,8 @@ its CPU time is spent, and one that spends its time in built-ins inside one prom
 Time inside a single built-in call is not counted at all; the loop limits (20 000 000 iterations per loop
 for a Worker, 10 000 for a snippet), the depth limits and the size limits on bodies bound it. The
 environment variable `FUCF_INSTRUCTIONS_PER_MS` (1000 to 10000000) changes the budget per millisecond on
-one node, for hardware much faster or slower than usual. The wall-clock limit of an invocation (30 seconds,
-waiting included) stays as it was.
+one node, for hardware much faster or slower than usual. The wall-clock limits of an invocation
+(see Runtime above) are apart from this.
 
 **Quotas.** A user's account may have at most:
 
@@ -3598,7 +3630,7 @@ The defaults are half of Cloudflare's Workers Paid limits as published in Novemb
 has none, a finite value). `multiplier` (default 1, a number above 0 and at most 100) scales `cpu_ms` and
 every quota at once: 2 gives Cloudflare's own values, 0.5 a quarter of them. Each value can also be set on
 its own; what holds is the value times the multiplier, rounded down, within what the platform can do: a
-user's CPU limit of at most 30000 ms (an invocation's wall-clock limit is 30 seconds) and a script of at
+user's CPU limit of at most 30000 ms and a script of at
 most 1 MiB (scripts are part of the configuration every node keeps). `admin_cpu_ms` and `snippet_cpu_ms`
 are not scaled.
 
@@ -4106,8 +4138,8 @@ PATCH /workers/scripts/{name}/settings   {"hyperdrive_bindings": {"HYPERDRIVE": 
 ```
 
 On Cloudflare, `env.HYPERDRIVE` gives a connection string that a driver
-(node-postgres, Postgres.js) opens with `connect()` over a TCP socket. Workers
-here have no TCP sockets, so the binding keeps Cloudflare's fields and adds a
+(node-postgres, Postgres.js) opens with `connect()` over a TCP socket. The
+pool here takes no driver's connection, so the binding keeps Cloudflare's fields and adds a
 `query` method that runs one statement on the node's pool:
 
 ```js
@@ -4144,7 +4176,7 @@ export default {
   connection, so use `SET LOCAL` or put it in the statement.
 - Limits: 10 000 rows and 8 MiB per answer, 1 MiB of SQL and parameters,
   15 s per query (then the query is cancelled on the server), 5 s to get a
-  connection. Each query counts as a subrequest (50 per invocation).
+  connection. Each query counts as a subrequest (500 per invocation).
   Connections idle for 60 s are closed, are checked before reuse after 10 s
   of rest, and are replaced after 30 minutes.
 
@@ -4231,7 +4263,7 @@ How it runs, and what that asks of a script:
   limit fail the step at once. A step's error, once its retries are spent, is
   thrown into `run`, which may catch it. The timeout is checked when the
   callback settles (the runtime cannot stop a callback midway); an execution
-  is still held to a Worker's 30 seconds.
+  is still held to a Worker's time limits.
 - **Statuses.** `queued`, `running`, `waiting` (a sleep, or the delay before a
   retry), `paused`, `complete`, `errored`, `terminated`. Pause holds an
   instance where it is (an execution already running finishes and is kept);
