@@ -112,6 +112,19 @@ if (res.headers.get("fcf-mitigated") === "challenge") await fcf.solve(await res.
 addEventListener("fcf:passed", () => reconnect());
 ```
 
+## 管理面板的密码登录
+
+面板的域名不归区域规则管（写错一条规则也不会把自己锁在外面），只有一处例外：密码登录 `POST /client/v4/auth/login`。
+面板域名所在的区域里，匹配它的 `js_challenge` / `managed_challenge` 规则会先要人机验证，别的动作（拦截、跳过）在这里不起作用；
+通行密钥、单点登录、API 令牌这几种登录方式不受影响。例如：
+
+```
+表达式  http.host eq "panel.example.com" and http.request.uri.path eq "/client/v4/auth/login"
+动作    managed_challenge，打开“每次都要验证”
+```
+
+面板和 MCP 授权页自己会接住它：弹出验证框，通过后把登录请求再发一次。用脚本调这个接口登录的程序过不了验证，请改用 API 令牌。
+
 ## WebSocket
 
 握手被拒时浏览器不给页面看响应，所以：

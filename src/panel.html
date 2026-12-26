@@ -3537,8 +3537,22 @@ async function viewProxy() {
 }
 
 // ------------------------------------------------- OAuth / SSO (auth.*) ----
+// A rule of the panel's zone may ask for the human check before a sign-in with a password: the
+// edge's script (loaded only then) shows it, and the request goes out once more.
+async function humanCheck(r, again) {
+  if (r.headers.get("fcf-mitigated") !== "challenge") return r;
+  const asked = await r.json().catch(() => null);
+  if (!window.fcf) await new Promise((ok, no) => {
+    const s = document.createElement("script");
+    s.src = "/cdn-cgi/challenge-platform/fcf.js?v=5"; s.onload = ok; s.onerror = no;
+    document.head.appendChild(s);
+  }).catch(() => {});
+  if (!window.fcf || !asked || !(await fcf.solve(asked))) throw new Error("没有通过人机验证，请再试一次");
+  return again();
+}
 async function open(path, body) {
-  const r = await fetch("/client/v4" + path, { method: body === undefined ? "GET" : "POST", headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }).catch(netFail);
+  const ask = () => fetch("/client/v4" + path, { method: body === undefined ? "GET" : "POST", headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }).catch(netFail);
+  const r = await humanCheck(await ask(), ask);
   // a proxy's error page in front of the node is HTML, not the API's answer
   const d = await r.json().catch(() => { throw new Error(`请求失败（HTTP ${r.status}）`); });
   if (!d.success) throw Object.assign(new Error(AUTH_TEXT[d.errors[0].code] || d.errors[0].message), { code: d.errors[0].code, detail: d.errors[0].message });
@@ -9090,6 +9104,7 @@ const I18N_EN = {
   "没有节点回答": "No node answered",
   "这些在每台节点的启动参数或 fucf.env 里，改了要重启那台节点；它们不在节点之间同步，打开这个页面时才向各节点拉取。": "These are in each node's launch parameters or fucf.env, and that node restarts for a change; they are not synced between nodes, and the nodes are asked only when this page is opened.",
   "（另有查看页面时向各节点拉取的约 {}）": "(and about {} asked of the nodes when pages were looked at)",
+  "没有通过人机验证，请再试一次": "The human check was not passed. Please try again",
   "连不上管理 API：网络断了，或这个节点没有响应": "Can't reach the management API: the network is down, or this node isn't answering",
   "读不到 IP 列表，直接填列表名": "Couldn't read the IP lists; type the list name",
   "关闭表单": "Close",

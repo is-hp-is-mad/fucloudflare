@@ -30,12 +30,25 @@ document.addEventListener("DOMContentLoaded", () => {
   let email = "";
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   const TEXT = { 2001: "邮箱或密码不对", 2002: "尝试次数太多，请稍后再试", 2003: "验证码不对（每个只能用一次）", 2004: "超时了，请重新登录", 2005: "这个账户已被停用" };
+  // A rule of the panel's zone may ask for the human check before a sign-in with a password: the
+  // edge's script (loaded only then) shows it, and the request goes out once more.
+  async function humanCheck(r, again) {
+    if (r.headers.get("fcf-mitigated") !== "challenge") return r;
+    const asked = await r.json().catch(() => null);
+    if (!window.fcf) await new Promise((ok, no) => {
+      const s = document.createElement("script");
+      s.src = "/cdn-cgi/challenge-platform/fcf.js?v=5"; s.onload = ok; s.onerror = no;
+      document.head.appendChild(s);
+    }).catch(() => {});
+    if (!window.fcf || !asked || !(await fcf.solve(asked))) throw new Error("没有通过人机验证，请再试一次");
+    return again();
+  }
   async function call(path, body, auth) {
     const headers = { "Content-Type": "application/json" };
     if (auth) headers.Authorization = "Bearer " + auth;
-    let r;
-    try { r = await fetch("/client/v4" + path, { method: "POST", headers, body: JSON.stringify(body || {}) }); }
-    catch { throw new Error("连不上服务器，检查一下网络再试"); }
+    const ask = () => fetch("/client/v4" + path, { method: "POST", headers, body: JSON.stringify(body || {}) })
+      .catch(() => { throw new Error("连不上服务器，检查一下网络再试"); });
+    const r = await humanCheck(await ask(), ask);
     const d = await r.json().catch(() => ({ success: false, errors: [{ code: 0, message: "HTTP " + r.status }] }));
     if (!d.success) throw Object.assign(new Error(TEXT[d.errors[0].code] || d.errors[0].message), { code: d.errors[0].code });
     return d.result;

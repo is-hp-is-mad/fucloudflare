@@ -499,6 +499,11 @@ and `cf.api_gateway.fallthrough_detected` (see [API Shield](#api-shield)), `cf.w
 `fcf.bot.ai_crawler.purpose` (see [AI crawlers](#ai-crawlers)), with `eq ne lt le gt ge contains
 matches wildcard in {…} and or not`. `ip.src in $name` asks an IP list (see [IP lists](#ip-lists)).
 
+The panel's own host name is not under the zone's rules, so that no rule can lock its owner out. One endpoint
+is the exception: a rule that challenges (`js_challenge`, `managed_challenge`) and matches the panel's host and
+`/client/v4/auth/login` asks for the human check before a sign-in with a password. Every other action is
+ignored there; passkeys, single sign-on and API tokens never meet it.
+
 `wildcard` (any case) and `strict wildcard` (case-sensitive) are Cloudflare's: `*` is any run of
 characters, `/` included, and the pattern must fit the whole value (`http.request.uri.path wildcard
 "/api/rpc2/*"`). `**` is refused; `\*` is an asterisk. Everywhere else a `*` is an asterisk, so

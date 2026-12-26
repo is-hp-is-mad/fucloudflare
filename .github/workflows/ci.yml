@@ -190,9 +190,11 @@ jobs:
           api POST /zones/$ZONE/firewall/rules '{"expression":"http.request.uri.path eq \"/guarded-js\"","action":"js_challenge","description":"ci"}' >/dev/null
           api POST /zones/$ZONE/firewall/rules '{"expression":"http.request.uri.path eq \"/guarded-click\"","action":"managed_challenge","description":"ci"}' >/dev/null
           api POST /zones/$ZONE/firewall/rules '{"expression":"http.request.uri.path eq \"/guarded-ws\"","action":"js_challenge","description":"ci"}' >/dev/null
+          api POST /zones/$ZONE/firewall/rules '{"expression":"http.request.uri.path eq \"/client/v4/auth/login\"","action":"managed_challenge","challenge_every_time":true,"description":"ci"}' >/dev/null
+          api POST /zones/$ZONE/firewall/rules '{"expression":"http.request.uri.path eq \"/login/password\"","action":"managed_challenge","challenge_every_time":true,"description":"ci"}' >/dev/null
           sleep 1
           curl -s -D- -o /dev/null -H "Host: example.com" http://127.0.0.1:18080/guarded-click | grep -i "fcf-mitigated: challenge" || { echo "no challenge"; exit 1; }
-          cd scripts/ui && node challenge-check.mjs http://example.com:18080 ../../shots || { grep -i "challenge" /tmp/fucf-ui.log | tail -20; exit 1; }
+          cd scripts/ui && node challenge-check.mjs http://example.com:18080 ../../shots http://127.0.0.1:8787/ http://auth.example.com:18080 || { grep -i "challenge" /tmp/fucf-ui.log | tail -20; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
