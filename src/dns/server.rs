@@ -20,6 +20,31 @@ pub async fn bind(addr: SocketAddr) -> anyhow::Result<(UdpSocket, TcpListener)> 
     Ok((udp, tcp))
 }
 
+/// Does this machine have the address now? A listener handed over from the process before stays
+/// open on an address that has gone since (a Docker network that was removed), but gets nothing.
+pub fn here(addr: SocketAddr) -> bool {
+    let probe = std::net::UdpSocket::bind(SocketAddr::new(addr.ip(), 0));
+    !matches!(probe, Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable)
+}
+
+/// Serve DNS on an address the machine does not have yet, from when it has it: one address that
+/// comes late, or never, keeps no other from being answered.
+pub async fn serve_when_here(addr: SocketAddr, resolver: Arc<Resolver>) {
+    let mut wait = Duration::from_secs(1);
+    let (udp, tcp) = loop {
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(30));
+        if here(addr) {
+            match bind(addr).await {
+                Ok(both) => break both,
+                Err(e) => tracing::warn!("{e:#}"),
+            }
+        }
+    };
+    tracing::info!("DNS listening on {addr} (udp+tcp), now that this machine has the address");
+    tokio::join!(serve_udp(udp, resolver.clone()), serve_tcp(tcp, resolver));
+}
+
 pub async fn serve_udp(sock: UdpSocket, resolver: Arc<Resolver>) {
     let mut buf = [0u8; 4096];
     loop {
@@ -104,6 +129,22 @@ async fn tcp_conn(mut stream: TcpStream, resolver: Arc<Resolver>) -> std::io::Re
         match tokio::time::timeout(TCP_IDLE, stream.write_all(&out)).await {
             Ok(r) => r?,
             Err(_) => return Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_the_machines_own_addresses() {
+        for own in ["127.0.0.1:53", "0.0.0.0:53", "127.0.0.1:0"] {
+            assert!(here(own.parse().unwrap()), "{own}");
+        }
+        // documentation addresses: no machine has them
+        for gone in ["192.0.2.1:53", "[2001:db8::1]:53"] {
+            assert!(!here(gone.parse().unwrap()), "{gone}");
         }
     }
 }
