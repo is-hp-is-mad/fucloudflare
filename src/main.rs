@@ -59,6 +59,7 @@ mod tokens;
 mod tunnel;
 mod vulnpatch;
 mod workers;
+mod zonecheck;
 
 use anyhow::Context;
 use clap::Parser;
@@ -480,6 +481,12 @@ struct Args {
     /// Host names of this deployment's nameservers, assigned to new zones.
     #[arg(long = "ns", env = "FUCF_NS", value_delimiter = ',', default_value = "ns1.fucf.local,ns2.fucf.local")]
     name_servers: Vec<String>,
+
+    /// Root servers to ask (`address:port`) when a zone's delegation is looked
+    /// up, in place of the internet's: for a network with a DNS root of its own.
+    /// Every server below them is then asked on the port of the first.
+    #[arg(long, env = "FUCF_DNS_ROOTS", value_delimiter = ',')]
+    dns_roots: Vec<SocketAddr>,
 
     /// Score visitors' addresses by public block lists (FireHOL, Tor exits,
     /// VPNs, data centres; fetched every 12 hours) for the security levels
@@ -1708,7 +1715,23 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(edge::origins::run(edge.clone()));
     let edge_at_stop = edge.clone();
     let reopen = waf.reopen.clone();
+    // new zones are served once their domain is seen handed to this fleet's name servers
+    let zone_check = {
+        let (nodes, own) = (store.clone(), args.edge_ips.clone());
+        let fleet_ips = move || {
+            let nodes = nodes.list_nodes();
+            let theirs = nodes.iter().flat_map(|n| [n.ipv4.map(IpAddr::V4), n.ipv6.map(IpAddr::V6)]).flatten();
+            theirs.chain(own.iter().copied()).map(|ip| ip.to_canonical()).collect()
+        };
+        let walk = zonecheck::parent::Walk::new(Arc::new(zonecheck::parent::Internet), args.dns_roots.clone(), fleet_ips);
+        Arc::new(zonecheck::ZoneCheck::new(store.clone(), Arc::new(walk)))
+    };
+    if !accel {
+        let (fleet, store, ips, name) = (fleet.clone(), store.clone(), args.edge_ips.clone(), args.node_name.clone());
+        tokio::spawn(zone_check.clone().run(move || fleet.leads(&fleet::self_name(&store, &ips, name.as_deref()), &store)));
+    }
     let state = Arc::new(api::ApiState {
+        zone_check,
         store,
         token,
         cache,
@@ -2076,8 +2099,9 @@ async fn apply_purges(store: Arc<store::Store>, cache: Arc<edge::cache::Cache>) 
 /// Atomically write all hosted zone names (plus extra hosts like panel/cname_base)
 /// to `path`, one per line, only when the rendered content actually changed.
 fn export_domains_file(path: &std::path::Path, store: &store::Store, extra: &[String], node: &str, last: Option<&str>) -> Option<String> {
-    // certificate-only zones are not served here, their names may be anybody's
-    let mut set: std::collections::BTreeSet<String> = store.list_zones().into_iter().filter(|z| z.kind != "cert").map(|z| z.name).collect();
+    // certificate-only zones, and those whose domain has not been seen handed over,
+    // are not served here: their names may be anybody's
+    let mut set: std::collections::BTreeSet<String> = store.list_zones().into_iter().filter(|z| z.served()).map(|z| z.name).collect();
     let here = |rule: &&items::LocalProxyRule| rule.nodes.is_empty() || rule.nodes.iter().any(|n| n.eq_ignore_ascii_case(node));
     for rule in store.snapshot().local_proxy_rules.iter().filter(here) {
         for h in &rule.hosts {

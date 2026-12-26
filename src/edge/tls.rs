@@ -419,6 +419,13 @@ impl ResolvesServerCert for CertResolver {
     }
 }
 
+/// Whether the edge has a certificate for `host` other than one it signed
+/// itself: uploaded, issued by a CA or put on this machine by another tool.
+pub fn certified(snap: &crate::store::Snapshot, host: &str) -> bool {
+    let wildcard = host.split_once('.').map(|(_, parent)| format!("*.{parent}"));
+    snap.certs.contains_key(host) || wildcard.is_some_and(|w| snap.certs.contains_key(&w)) || disk_cert(host).is_some()
+}
+
 /// The one crypto provider of the process: every TLS configuration (the
 /// edge's listeners, origin pulls, ACME and outbound probes) is built from it,
 /// so no code relies on rustls' process-wide default and nothing ever races

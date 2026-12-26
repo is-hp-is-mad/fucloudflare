@@ -134,6 +134,8 @@ routes! {
         GET "/zones/{zone_id}" "One zone";
         PATCH "/zones/{zone_id}" "Change a zone's type, pause it, or give it to another user";
         DELETE "/zones/{zone_id}" "Delete a zone with everything in it";
+        GET "/zones/{zone_id}/activation_check" "What is known of the zone's name servers at the registry";
+        PUT "/zones/{zone_id}/activation_check" "Look at the zone's name servers at the registry now, and activate the zone when they are this fleet's";
         GET "/zones/{zone_id}/dns_records" "List DNS records (filters: type, name, content, proxied, ...; paginated)";
         POST "/zones/{zone_id}/dns_records" "Create a DNS record";
         POST "/zones/{zone_id}/dns_records/batch" "Delete, patch, replace and create DNS records in one request";

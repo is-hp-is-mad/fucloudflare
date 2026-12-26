@@ -352,7 +352,17 @@ impl Acme {
             tokio::time::sleep(left).await;
         }
         if let Some(sync) = &self.sync {
-            sync.push_now_bounded(Duration::from_millis(500)).await;
+            // each full node confirms what it is pushed (its status report, which also names
+            // the version it runs, comes only about once a minute)
+            let missing = sync.taken_by_all(self.sync_timeout, Duration::from_secs(4)).await;
+            if !missing.is_empty() {
+                tracing::warn!("ACME: validating although {} did not confirm the challenge", missing.join(", "));
+            }
+            // accelerate nodes fetch it themselves, within moments
+            if self.edge.store.snapshot().nodes.iter().any(|n| n.role.eq_ignore_ascii_case("accelerate")) {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            return;
         }
         let version = self.edge.store.version();
         let deadline = Instant::now() + self.sync_timeout;
@@ -429,8 +439,11 @@ impl Acme {
                 return Err("the CA sent a malformed challenge token".into());
             }
             pending.push((authz_url, text(&challenge["url"], "a challenge URL")?, host));
+            // a name and its wildcard are proven at the same place: each needs an identity of
+            // its own, or the other nodes keep only the one they are sent last
+            let twins = challenges.iter().filter(|c: &&AcmeChallenge| c.host == at && c.kind == kind).count();
             challenges.push(AcmeChallenge {
-                pack_id: owner.to_string(),
+                pack_id: if twins == 0 { owner.to_string() } else { format!("{owner}{}{twins}", AcmeChallenge::TWIN) },
                 host: at,
                 kind: kind.to_string(),
                 key_authorization: format!("{token}.{thumbprint}"),
@@ -580,8 +593,10 @@ impl Acme {
             // left behind by a run that was interrupted
             let _ = store.set_challenges_async(None, Vec::new()).await;
         }
+        // a zone whose domain has not been seen handed over proves nothing to a CA yet
+        let waiting: std::collections::HashSet<String> = store.list_zones().into_iter().filter(|z| z.waiting()).map(|z| z.id).collect();
         for pack in store.all_packs() {
-            if !due(&pack, unix_now()) {
+            if waiting.contains(&pack.meta.zone_id) || !due(&pack, unix_now()) {
                 continue;
             }
             if !self.claim(&me, &preferred, &pack.meta.id).await {
@@ -1135,6 +1150,11 @@ mod tests {
     }
 
     async fn setup() -> Env {
+        setup_asking(None).await
+    }
+
+    /// `other`: the node whose DNS the CA asks, when it is not the one that orders.
+    async fn setup_asking(other: Option<Arc<Store>>) -> Env {
         let store = Arc::new(temp_store());
         let full = store.create_zone("example.com").unwrap().id;
         let partial = store.create_zone_as("partial.net", "partial").unwrap().id;
@@ -1150,7 +1170,7 @@ mod tests {
         tokio::spawn(crate::edge::serve(http, edge.clone(), None, false));
         tokio::spawn(crate::edge::serve(https, edge.clone(), Some(tls::server_config(store.clone()).unwrap()), false));
         let resolver = Arc::new(Resolver {
-            store: store.clone(),
+            store: other.unwrap_or_else(|| store.clone()),
             edge_v4: vec!["203.0.113.10".parse().unwrap()],
             edge_v6: vec![],
             geo: Arc::default(),
@@ -1317,6 +1337,52 @@ mod tests {
         // deleting a zone takes its packs along
         env.store.delete_zone(&env.partial).unwrap();
         assert_eq!(env.store.all_packs().len(), 2);
+    }
+
+    /// A name and its wildcard are proven by two TXT values at one name. The CA may ask any node of the
+    /// fleet: both have to be there, and before it is told to look.
+    #[tokio::test]
+    async fn a_name_and_its_wildcard_are_proven_at_another_node_too() {
+        use crate::api::tests::make_test_state;
+        let dir = std::env::temp_dir().join(format!("fucf-acme-fleet-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        let b = make_test_state(&dir.join("b"), crate::sync::NodeRole::Peer);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::api::router(b.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut env = setup_asking(Some(b.store.clone())).await;
+        // (what a node has besides its configuration)
+        let a = make_test_state(&dir.join("a"), crate::sync::NodeRole::Peer);
+        let target = crate::edge::upstream::Target::from_url(&url).unwrap();
+        let sync = crate::sync::PeerSync::new(crate::sync::NodeRole::Peer, vec![target], a.edge.clone(), env.store.clone(), a.accounts.clone(), a.fleet.clone(), env.store.clock(),
+            "test-token".to_string(), vec![], Some("a".into()), a.info.updater.clone(), a.info.clone(), Arc::new(AtomicBool::new(true)));
+        tokio::spawn(sync.clone().run());
+        env.acme.sync = Some(sync.clone());
+
+        let pack = env.order(&env.full, json!({}));
+        assert_eq!(pack.hosts.join(" "), "example.com *.example.com");
+        let started = std::time::Instant::now();
+        env.acme.tick().await;
+        let p = env.pack(&pack);
+        assert_eq!((p.status.as_str(), p.error.as_str()), ("active", ""));
+        assert_eq!(env.ca.state.lock().unwrap().validated, ["dns-01 example.com", "dns-01 example.com"]);
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+        // withdrawn there as well, and the certificate has come over
+        assert!(sync.taken_by_all(Duration::from_secs(10), Duration::from_secs(10)).await.is_empty());
+        assert_eq!((b.store.pending_challenges(), b.store.all_packs()[0].status.as_str()), (0, "active"));
+
+        // a node that is gone is named, and not waited for as long as one that is slow
+        let gone = crate::edge::upstream::Target::from_url("http://127.0.0.1:9").unwrap();
+        let alone = crate::sync::PeerSync::new(crate::sync::NodeRole::Peer, vec![gone], a.edge.clone(), env.store.clone(), a.accounts.clone(), a.fleet.clone(), env.store.clock(),
+            "test-token".to_string(), vec![], Some("a".into()), a.info.updater.clone(), a.info.clone(), Arc::new(AtomicBool::new(true)));
+        tokio::spawn(alone.clone().run());
+        let started = std::time::Instant::now();
+        assert_eq!(alone.taken_by_all(Duration::from_secs(30), Duration::from_secs(1)).await.len(), 1);
+        assert!((Duration::from_secs(1)..Duration::from_secs(15)).contains(&started.elapsed()), "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

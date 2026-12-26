@@ -64,6 +64,7 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 | `--data-dir` | `data` | 配置 `state.json`、`api_token`、分析数据 `analytics.json`、安全事件 `events.json`、ACME 账户 `acme_account.json`、本节点流量计数 `usage.json`、和各 peer 的同步进度 `sync-cursors.json`（重启后接着拉取，不再全部重拉） |
 | `--api-token` | 自动生成 | 机群自己的 API 令牌（节点之间、运维脚本用，拥有全部权限，只放在 peer 节点上）；不给时生成一个存进 `<数据目录>/api_token`。纯加速节点在这里给它的加速凭据（`fucf accelerate-key` 生成，见"加速凭据"） |
 | `--ns` | `ns1.fucf.local,ns2.fucf.local` | 本部署的名称服务器主机名，分配给新建的域名；面板的"系统设置"里设过名称服务器以后，以那里为准，见"系统设置" |
+| `--dns-roots` | 互联网的 13 个根服务器 | 查域名委托时从哪些根服务器问起（`地址:端口`，逗号分隔），只有自建 DNS 根的内网才需要改；其下各级都用第一个的端口 |
 | `--ip-reputation` | `true` | 按公开黑名单给访客地址打威胁分（每 12 小时拉取），供安全级别和 `fcf.threat_score` 使用；`false` 关闭 |
 | `--tls-cert-dir` | 无 | 别的工具签发、续期的证书所在目录（acme.sh、certbot、Caddy 的存储，或手写的 `名字.crt` + `名字.key`），可逗号分隔多个；配置里没有证书的名字用它们，每分钟重新看一次 |
 | `--tls-default-sni` | 无 | TLS 客户端不带 SNI（按 IP 连接）、而连接到的本机地址又没有自己的 IP 证书时当作的服务器名，例如本节点的公网地址。有 IP 证书时（`--tls-cert-dir` 里或配置里，名字就是那个地址），IPv4 和 IPv6 各用各的 |
@@ -100,7 +101,7 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 
 4. 在注册商那里把 `ns1.example.com`、`ns2.example.com` 登记成 glue（指向节点的地址），再把 `example.com` 的 NS 改成它们。
 5. 打开 `https://dashboard.example.com`（还没证书时用 `ssh -L 8787:127.0.0.1:8787` 连 `http://127.0.0.1:8787`），用 `--api-token`（或数据目录下的 `api_token` 文件）初始化第一个管理员。
-6. 在面板里加域名 `example.com`。名称服务器的地址可以在"系统设置"里直接指到节点（不用自己加 A / AAAA 记录），见下节。
+6. 在面板里加域名 `example.com`，它会先等注册局那里的 NS 指过来再启用（见"新域名先验证名称服务器"）。名称服务器的地址可以在"系统设置"里直接指到节点（不用自己加 A / AAAA 记录），见下节。
 7. 加节点：在新机器上用同样的参数加 `--peers dashboard.example.com --api-token <同一个令牌>` 启动，它会自己登记进机群（见"节点自动探测与自动登记"）。
 
 `scripts/deploy/install-node.sh` 是装在 haproxy SNI 分流后面的安装脚本：`DOMAIN=example.com NODE=… PRIMARY=… EDGE_IPS=… API_TOKEN=…`；重装时没给的值沿用这台节点现在的 `fucf.env`。
@@ -115,6 +116,23 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 - 没设过名称服务器时，各节点照旧用自己启动时的 `--ns`；"改回启动参数"就回到这个状态。旧版本节点不认识这些设置，照旧按自己的 `--ns` 回答，所以混跑期间先别改名称服务器。
 
 每个节点自己的启动参数（节点名、CNAME 基础域名、面板主机名、边缘 IP）在同一页只读显示，它们要在各节点的 `fucf.env` 里改。
+
+## 新域名先验证名称服务器
+
+完全托管（`full`）的域名加进来以后是 `pending`（面板显示"等待验证"），要在注册局那里查到 NS 指向本平台才启用（`src/zonecheck/`）：
+
+- 从 DNS 根一层层问到域名的上级（`example.com` 问 `com`），不问自己、也不问公共递归，免得问到自己的答案或旧缓存。
+- 名称服务器有多个时，注册商那里**至少填两个**就行，旁边有别家的 NS 也可以。
+- 等待期间可以先加记录、改规则，本平台的名称服务器也会回答它的解析；但不代理（边缘回 404"还没有启用"）、不签证书、不收发邮件。
+- 什么时候查：有人向本平台的名称服务器问到这个域名时马上查；领头节点第一个小时每 2 分钟、第一天每 10 分钟、之后每小时查一次；面板的"立即检查"（`PUT /zones/{id}/activation_check`）随时可以查。
+- 启用时，没有通配符证书的域名会自动申请一张（根域名加通配符）。
+- 管理员可以"跳过验证"直接启用（比如只在内网解析的域名），以后也不再查。
+
+启用以后每 6 小时查一次：连续 7 天查到的 NS 都没有本平台的，状态变成 `moved`。管理员的域名照常服务，只是提醒；普通用户的域名会停止服务，NS 改回来自动恢复。查询失败从来不算数。
+
+普通用户添加的域名多几条：添加之前就已经指向本平台的域名，要把 NS 改成面板指定的那两个（只能是这两个）才算是自己的；CNAME 接入要在原 DNS 加一条 `_fucf-verify` TXT；7 天没验证的不再占住域名。`--ns` 没有公网名字的部署（默认的 `ns1.fucf.local`）、同一用户已启用域名的子域名、仅证书的域名、管理员的 CNAME 接入都不用等。
+
+升级前就有的域名不受影响，设置也不变。退回旧版本的话，旧版本不认识"等待验证"，会马上服务所有等待中的域名。
 
 ## 管理 API
 
@@ -237,9 +255,9 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 
 | 名称 | 取值 | 说明 |
 |------|------|------|
-| `ssl` | `flexible`(默认) / `full` / `strict` | 回源用 HTTP / HTTPS 不验证书 / HTTPS 验证书 |
+| `ssl` | `flexible` / `full`(新域名默认) / `strict` | 回源用 HTTP / HTTPS 不验证书 / HTTPS 验证书 |
 | `mtls` | `off`(默认) / `on` | 只接受出示了有效客户端证书的访客，其余一律 403，见"访客客户端证书（mTLS）" |
-| `always_use_https` | bool（默认关） | HTTP 301 到 HTTPS |
+| `always_use_https` | bool（新域名默认开） | HTTP 302 到 HTTPS；新域名的主机名有了证书才开始跳转，手动保存过这个设置以后就立即跳转 |
 | `waf` | `block`(默认) / `log` / `off` | 托管规则集模式（见"托管规则集"） |
 | `waf_sensitivity` | `medium`(默认) / `high` / `low` | 托管规则集多少分就动手：高 5 分、中 10 分、低 20 分 |
 | `waf_relax_authenticated` | bool（默认关） | 带像样 API 凭证（`Authorization`、`x-api-key` 等）的请求，JSON 或文本正文再按四分之一计分 |
@@ -654,7 +672,7 @@ curl https://<任意接入的主机名>/cdn-cgi/fucf-trace      # 看请求落�
 ## 证书
 
 - **上传**：`custom_certificates`，优先级最高。
-- **托管（自动签发）**：`POST /zones/{id}/ssl/certificate_packs`，不带参数即为域名的根域名加通配符。持有 ACME 租约的那台节点（在线节点中名字最小的优先，租约 2 分钟，过期 30 秒后由别的节点接手）向 CA 下单、完成验证、
+- **托管（自动签发）**：完全托管的新域名通过验证时自动申请一张；也可以自己 `POST /zones/{id}/ssl/certificate_packs`，不带参数即为域名的根域名加通配符。持有 ACME 租约的那台节点（在线节点中名字最小的优先，租约 2 分钟，过期 30 秒后由别的节点接手）向 CA 下单、完成验证、
   把证书写进配置（随配置同步到所有节点），剩余有效期不足三分之一时自动续期；失败按 10 分钟起、逐次翻倍（最长一天）重试，
   原因写在 `error` 里，`PATCH` 可立即重试。续期失败期间继续使用原证书。
 - 两者都没有时，为托管域名即时生成自签名证书。

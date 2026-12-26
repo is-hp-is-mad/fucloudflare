@@ -371,6 +371,13 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// What a zone added from now on starts with, where that is not what a
+    /// setting missing from an older configuration means ([`Default`], which
+    /// must stay: zones that are there keep how they work).
+    pub fn for_new_zone() -> Settings {
+        Settings { ssl: "full".into(), always_use_https: true, ..Settings::default() }
+    }
+
     pub fn validate(&self) -> Result<(), StoreError> {
         one_of("ssl", &self.ssl, &["flexible", "full", "strict"])?;
         one_of("waf", &self.waf, &["off", "log", "block"])?;
@@ -816,6 +823,17 @@ impl AcmeChallenge {
         crate::acme::sha256(self.key_authorization.as_bytes())
     }
 
+    /// Between the owner's id and a number in the `pack_id` of a second
+    /// challenge for the same name and kind. (In the id, and not in
+    /// [`Self::sync_key`]: nodes of older builds work the key out as they
+    /// always have, and must come to the same.)
+    pub const TWIN: char = '#';
+
+    /// The id of the pack or custom hostname the challenge is for.
+    pub fn owner(&self) -> &str {
+        self.pack_id.split(Self::TWIN).next().unwrap_or_default()
+    }
+
     pub fn sync_key(&self) -> String {
         format!("{}:{}:{}", self.pack_id, self.host, self.kind)
     }
@@ -1233,7 +1251,7 @@ impl Item for EmailRule {
                 let domain = mailbox.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
                 // (forwarding into a zone we route ourselves would only go in circles)
                 let ours = |z: &Zone| domain == z.name || domain.ends_with(&format!(".{}", z.name));
-                if ours(zone) || d.zones.iter().any(|z| z.settings.email_routing && ours(z)) {
+                if ours(zone) || d.zones.iter().any(|z| z.settings.email_routing && !z.waiting() && ours(z)) {
                     return invalid(format!("destinations: {mailbox} is an address of a zone whose mail is routed here"));
                 }
                 if !destinations.contains(&mailbox) {

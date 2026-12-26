@@ -735,11 +735,19 @@ def fleet(primary_dir):
     check(os.path.exists(os.path.join(primary_dir, "state.json")), "state file present")
 
 
+def plain_origin(zid):
+    """The test origin speaks plain HTTP, and the tests ask over HTTP."""
+    for name, value in (("ssl", "flexible"), ("always_use_https", False)):
+        api("PATCH", f"/zones/{zid}/settings/{name}", {"value": value})
+
+
 def run():
     print("zone + DNS")
     st, z = api("POST", "/zones", {"name": "example.test"})
     zid = z["result"]["id"]
-    check(st == 200 and z["result"]["settings"]["ssl"] == "flexible", "zone created with default settings")
+    check(st == 200 and z["result"]["status"] == "active" and z["result"]["settings"]["ssl"] == "full" and z["result"]["settings"]["always_use_https"],
+          "zone created with default settings (active at once: these name servers have no public names)")
+    plain_origin(zid)
     api("POST", f"/zones/{zid}/dns_records", {"type": "A", "name": "@", "content": "127.0.0.1", "proxied": True})
     check(dns_a("example.test") == ["203.0.113.10"], "proxied record resolves to the edge IP")
 

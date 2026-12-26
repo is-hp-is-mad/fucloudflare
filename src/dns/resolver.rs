@@ -4,7 +4,7 @@
 
 use super::wire::{self, rcode, rtype, ParseError, RData, Response, RR};
 use crate::geo::{Geo, Health};
-use crate::items::EdgeNode;
+use crate::items::{in_zone, EdgeNode};
 use crate::store::{Record, Snapshot, Store, ZoneSnap};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -80,12 +80,12 @@ const EXPLORE_PCT: u8 = 5;
 /// Names outside our zones that the CNAMEs at zone apexes lead to.
 fn external_targets(snap: &Snapshot) -> HashSet<String> {
     let mut out = HashSet::new();
-    for z in snap.zones.values() {
+    for z in snap.zones.values().chain(snap.waiting.values()) {
         let apex = z.names.get(&z.zone.name).into_iter().flatten();
         for cname in apex.filter(|r| r.rtype == "CNAME") {
             let mut name = cname.content.clone();
             for _ in 0..MAX_CNAME_CHAIN {
-                let Some(hosted) = snap.find_zone(&name) else {
+                let Some(hosted) = snap.find_zone(&name).or(Some(z).filter(|z| in_zone(&z.zone, &name))) else {
                     out.insert(name);
                     break;
                 };
@@ -238,9 +238,10 @@ fn counted(snap: &Snapshot, zone_id: &str, qtype: u16, rcode: u16) {
         other => format!("RCODE{other}"),
     };
     let mut queries = QUERIES.lock().unwrap();
-    if queries.len() > snap.zones.len() {
+    if queries.len() > snap.zones.len() + snap.waiting.len() {
         // a zone was deleted: its counts go with it
-        queries.retain(|id, _| snap.zones.contains_key(id));
+        let there: HashSet<&str> = snap.zones.values().chain(snap.waiting.values()).map(|z| z.zone.id.as_str()).collect();
+        queries.retain(|id, _| there.contains(id.as_str()));
     }
     let count = queries.entry(zone_id.to_string()).or_default();
     count.total += 1;
@@ -348,11 +349,11 @@ impl Resolver {
             let mut by_location = false;
             self.answer(&q.qname, q.qtype, client, &mut by_location, &mut resp);
             let snap = self.store.snapshot();
-            if let Some(z) = snap.find_zone(&q.qname) {
+            if let Some(z) = snap.dns_zone(&q.qname) {
                 counted(&snap, &z.zone.id, q.qtype, resp.rcode);
             }
             if resp.do_bit && resp.aa {
-                if let Some(z) = snap.find_zone(&q.qname) {
+                if let Some(z) = snap.dns_zone(&q.qname) {
                     if let Some(signer) = &z.dnssec {
                         let now = chrono::Utc::now().timestamp() as u32;
                         if let Some(nsec) = self.denial(&snap, z, &q.qname, q.qtype, &resp) {
@@ -700,7 +701,14 @@ impl Resolver {
             }
             return self.answer_base(&snap, base, qname, qtype, &edges, resp);
         }
-        let Some(z) = snap.find_zone(qname) else {
+        let z = snap.dns_zone(qname);
+        if z.is_none_or(|z| z.zone.waiting()) {
+            // asked about a zone that waits: its domain may have been handed over just now
+            if let Some(waiting) = snap.waiting_zone(qname) {
+                crate::zonecheck::asked(&waiting.zone.id);
+            }
+        }
+        let Some(z) = z else {
             resp.rcode = rcode::REFUSED; // not authoritative, and we never recurse
             return;
         };
@@ -792,7 +800,7 @@ impl Resolver {
                 }
                 Step::Cname(rr, target) => {
                     resp.answers.push(rr);
-                    let in_zone = snap.find_zone(&target).is_some_and(|t| t.zone.id == z.zone.id);
+                    let in_zone = snap.dns_zone(&target).is_some_and(|t| t.zone.id == z.zone.id);
                     if !in_zone || delegation(z, &target).is_some() {
                         return; // the client's resolver follows the chain
                     }
@@ -882,7 +890,7 @@ impl Resolver {
             // A CNAME at the apex never shows: its target's addresses do.
             if let Some(c) = records.iter().find(|r| r.rtype == "CNAME").filter(|_| is_addr) {
                 let rr = |data| RR { name: owner.to_string(), ttl: FLATTENED_TTL, data };
-                out.extend(self.flattened(&c.content, qtype, edges, zone.restricted_origins).into_iter().map(rr));
+                out.extend(self.flattened(z, &c.content, qtype, edges, zone.restricted_origins).into_iter().map(rr));
             }
             let wanted = records.iter().filter(|r| r.rtype != "CNAME" && wire::type_from_str(&r.rtype) == Some(qtype));
             out.extend(wanted.filter_map(|r| to_rr(r, owner)));
@@ -897,7 +905,9 @@ impl Resolver {
     /// `public_only` (a zone of a user who is no administrator): what the
     /// node's own resolver finds counts only where it is a public address,
     /// so the zone cannot read out names only this machine resolves.
-    fn flattened(&self, target: &str, qtype: u16, edges: &Edges, public_only: bool) -> Vec<RData> {
+    /// `own`: the zone the CNAME is in (one that waits for its domain is
+    /// followed for itself only).
+    fn flattened(&self, own: &ZoneSnap, target: &str, qtype: u16, edges: &Edges, public_only: bool) -> Vec<RData> {
         let pick = |ip: IpAddr| match ip {
             IpAddr::V4(a) if qtype == rtype::A => Some(RData::A(a)),
             IpAddr::V6(a) if qtype == rtype::AAAA => Some(RData::Aaaa(a)),
@@ -907,7 +917,7 @@ impl Resolver {
         let has_edge = !(edges.v4.is_empty() && edges.v6.is_empty());
         let mut name = target.to_string();
         for _ in 0..MAX_CNAME_CHAIN {
-            let Some(z) = snap.find_zone(&name) else {
+            let Some(z) = snap.find_zone(&name).or(Some(own).filter(|z| in_zone(&z.zone, &name))) else {
                 let found = self.flat.lookup(&name).into_iter();
                 return found.filter(|ip| !public_only || !crate::edge::upstream::is_private_or_reserved_ip(*ip)).filter_map(pick).collect();
             };
@@ -929,9 +939,9 @@ impl Resolver {
     /// The A and AAAA data a CNAME at a zone's apex to `target` stands for,
     /// with `v4`/`v6` as the edge (for a zone transfer, which cannot carry
     /// the CNAME itself next to the apex's SOA and NS).
-    pub(super) fn flattened_all(&self, target: &str, v4: &[Ipv4Addr], v6: &[Ipv6Addr], public_only: bool) -> Vec<RData> {
+    pub(super) fn flattened_all(&self, own: &ZoneSnap, target: &str, v4: &[Ipv4Addr], v6: &[Ipv6Addr], public_only: bool) -> Vec<RData> {
         let edges = Edges { v4: v4.to_vec(), v6: v6.to_vec(), by_location: false, blocked: false };
-        [rtype::A, rtype::AAAA].into_iter().flat_map(|t| self.flattened(target, t, &edges, public_only)).collect()
+        [rtype::A, rtype::AAAA].into_iter().flat_map(|t| self.flattened(own, target, t, &edges, public_only)).collect()
     }
 }
 
@@ -1042,6 +1052,32 @@ mod tests {
             accelerate: false,
             rtt: Arc::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_zone_that_waits_for_its_domain_answers_dns_and_nobody_elses_records_follow_it() {
+        let r = Resolver { store: crate::zonecheck::tests::fleet_store(), ..setup() };
+        let served = r.store.create_zone("served.com").unwrap();
+        r.store.create_record(&served.id, rec("@", "CNAME", "www.waits.com")).unwrap();
+        r.store.create_record(&served.id, rec("to", "CNAME", "www.waits.com")).unwrap();
+        let z = r.store.create_zone_owned_async("waits.com", "full", None, false).await.unwrap();
+        assert!(z.waiting());
+        r.store.create_record(&z.id, rec("www", "A", "192.0.2.77")).unwrap();
+        r.store.create_record(&z.id, rec("@", "CNAME", "www.waits.com")).unwrap();
+        let a = [192, 0, 2, 77];
+        let m = ask(&r, "www.waits.com", rtype::A);
+        assert_eq!((m.rcode, m.aa, m.an), (0, true, 1));
+        assert!(contains(&m, &a));
+        assert!(contains(&ask(&r, "waits.com", rtype::A), &a), "its own apex follows its own records");
+        assert_eq!(ask(&r, "waits.com", rtype::SOA).an, 1);
+        assert_eq!(ask(&r, "none.waits.com", rtype::A).rcode as u16, rcode::NXDOMAIN);
+        // another zone's records leave the fleet for it, as for any domain that is not here
+        assert!(!contains(&ask(&r, "served.com", rtype::A), &a));
+        assert!(!contains(&ask(&r, "to.served.com", rtype::A), &a));
+        // a user's, before anybody looked where the domain leads: not answered
+        let theirs = r.store.create_zone_owned_async("theirs.com", "full", Some("u1".into()), true).await.unwrap();
+        r.store.create_record(&theirs.id, rec("www", "A", "192.0.2.78")).unwrap();
+        assert_eq!(ask(&r, "www.theirs.com", rtype::A).rcode as u16, rcode::REFUSED);
     }
 
     #[test]

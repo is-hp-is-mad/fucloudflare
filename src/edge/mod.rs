@@ -522,6 +522,7 @@ fn zh(en: &str) -> Option<&'static str> {
         "Forbidden" => "禁止访问",
         "Not found" => "未找到",
         "Unknown host" => "未知的主机名",
+        "Not active yet" => "还没有启用",
         "Payload too large" => "请求体过大",
         "Misdirected request" => "请求发错了地方",
         "Worker threw exception" => "Worker 运行出错",
@@ -570,6 +571,9 @@ fn zh(en: &str) -> Option<&'static str> {
         "host is not in this accelerate node's allowlist" => "这个主机名不在本加速节点的允许列表中。",
         "there is no such endpoint on this edge" => "边缘节点上没有这个地址。",
         "this host name is not proxied by this edge" => "这个主机名没有接入本边缘节点。",
+        "this domain was added here but is not verified yet: it is served once its name servers are the ones shown in the panel" => {
+            "这个域名已经在这里添加，但还没有通过验证：到注册商把名称服务器改成面板里写的，查到以后会自动启用。"
+        },
         "request body too large or interrupted" => "请求体过大或传输中断。",
         "HTTP/3 is not enabled for this site" => "这个站点没有启用 HTTP/3。",
         "the worker script for this route failed" => "这条路由的 Worker 脚本运行出错。",
@@ -3489,6 +3493,10 @@ impl Edge {
                 return proxy::forward(&self, rule, ip, ssl, &host, req).await;
             }
             crate::custom_hostnames::saw(&self.store, &snap, &host);
+            if let Some(waiting) = snap.waiting_zone(&host) {
+                crate::zonecheck::asked(&waiting.zone.id);
+                return Err(EdgeError::new(404, "Not active yet", "this domain was added here but is not verified yet: it is served once its name servers are the ones shown in the panel"));
+            }
             return Err(EdgeError::new(404, "Unknown host", "this host name is not proxied by this edge"));
         };
         let settings = &zone.zone.settings;
@@ -3531,9 +3539,10 @@ impl Edge {
             return Err(EdgeError::new(421, "Misdirected request", "HTTP/3 is not enabled for this site"));
         }
 
-        if settings.always_use_https && !ssl && !zone.zone.paused {
+        // (a zone that has it from the start, unchosen, is not sent to a certificate no browser takes)
+        if settings.always_use_https && !ssl && !zone.zone.paused && (!zone.zone.https_when_ready || tls::certified(&snap, &info.host)) {
             let mut resp = Response::new(full(Bytes::new()));
-            *resp.status_mut() = StatusCode::MOVED_PERMANENTLY;
+            *resp.status_mut() = StatusCode::FOUND;
             if let Ok(loc) = HeaderValue::from_str(&format!("https://{}{}", info.host, info.uri())) {
                 resp.headers_mut().insert(header::LOCATION, loc);
             }

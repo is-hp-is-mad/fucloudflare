@@ -100,6 +100,10 @@ pub fn route(snap: &Snapshot, secret: &[u8], recipient: &str, today: i64) -> Rou
     let as_written = local;
     let (local, domain) = (local.to_ascii_lowercase(), domain.trim_end_matches('.').to_ascii_lowercase());
     let Some(zone) = snap.find_zone(&domain).filter(|z| z.zone.settings.email_routing && !z.zone.paused) else {
+        // (a domain on its way here, not seen handed over yet: its mail is to come again, not to bounce)
+        if snap.find_zone(&domain).is_none() && snap.waiting_zone(&domain).is_some_and(|z| z.zone.settings.email_routing) {
+            return Route::Reject("451 4.7.1 that domain is not active here yet, try again later");
+        }
         return Route::Reject("550 5.7.1 mail for that domain is not handled here");
     };
     if local.starts_with("srs0=") {

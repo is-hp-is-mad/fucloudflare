@@ -87,7 +87,7 @@ pub fn axfr(resolver: &Resolver, buf: &[u8], peer: IpAddr) -> Option<Vec<Vec<u8>
             // a CNAME cannot stand next to the apex's SOA and NS: a secondary
             // gets the addresses it is flattened to (none known: nothing)
             if let Some(c) = records.iter().find(|r| r.rtype == "CNAME") {
-                let flat = resolver.flattened_all(&c.content, &v4, &v6, z.zone.restricted_origins);
+                let flat = resolver.flattened_all(z, &c.content, &v4, &v6, z.zone.restricted_origins);
                 rrs.extend(flat.into_iter().map(|data| RR { name: owner.clone(), ttl: FLATTENED_TTL, data }));
             }
         }

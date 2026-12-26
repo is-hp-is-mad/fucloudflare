@@ -198,6 +198,10 @@ main{flex:1;min-width:0;max-width:100%}
 .ch a{font-size:13px}
 .cb{padding:18px 20px}
 .cb>:last-child{margin-bottom:0}
+.nsl{list-style:none;margin:12px 0;padding:0;display:grid;gap:6px}
+.nsl li{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.zchk .kv{margin-top:14px}
+.zchk .ch{flex-wrap:wrap}
 /* Card body: a paragraph, note, list or block that sits straight in a card (not in .cb, a settings row, a table
    or an empty state) gets the card's own 20px gutter, so no card gives it margins or padding of its own */
 .card:not(.node)>:is(p,div.hint,.note,ul,ol,dl:not(.pad),pre,.secret,details,h4,.tiles,.grid2){margin:14px 20px}
@@ -870,6 +874,11 @@ async function authFetch(path, init, retried) {
 // <i18n-skip>
 const API_ZH = [
   [/^Zone not found$/, "找不到这个域名"],
+  [/^too many checks: .*$/, "检查得太频繁了，过几分钟再试"],
+  [/^only administrators make a zone active .*$/, "只有管理员能跳过验证"],
+  [/^no name server of .* gave a usable answer$/, "上级的名称服务器没有给出可用的回答"],
+  [/^the name servers of '([^']*)' have no address$/, "'$1' 的名称服务器没有地址"],
+  [/^too many referrals$/, "查询转了太多层"],
   [/^(Resource not found|key not found)$/, "找不到这个对象"],
   [/^Record does not exist$/, "这条记录不存在"],
   [/^KV namespace not found$/, "找不到这个 KV 命名空间"],
@@ -2372,7 +2381,87 @@ function errPagesSection(z) {
 const zh = tab => `#/zone/${esc(S.zone)}/${tab}`;
 const protoChips = s => chips(["HTTP/1.1", s.http2 && "HTTP/2", s.http3 && "HTTP/3"].filter(Boolean));
 const modeTag = z => (z.type === "full" ? '<span class="tag pri">完全托管 (NS)</span>' : z.type === "cert" ? '<span class="tag blue">仅证书</span>' : '<span class="tag">CNAME 接入</span>');
-const stateTag = z => (z.paused ? '<span class="st bad">已暂停</span>' : '<span class="st ok">运行中</span>');
+// <zone-check>
+// Whether a zone's domain has been seen handed to the platform (src/zonecheck): what the zone's page says while it
+// waits, and the look asked for by hand. node --test scripts/ui/panel-zonecheck.test.mjs runs this block as it is.
+const zoneWaits = z => z.type !== "cert" && (z.status === "pending" || (z.status === "moved" && !!z.activation && z.activation.served === false));
+const stateTag = z => (zoneWaits(z) ? `<span class="st warn">${z.status === "moved" ? "已移走" : "等待验证"}</span>` : z.paused ? '<span class="st bad">已暂停</span>'
+  : z.status === "moved" ? '<span class="st warn">NS 已改走</span>' : '<span class="st ok">运行中</span>');
+// ZCHK: the last look asked for here, per zone: { at, check } (at: when, by this browser's clock)
+const ZCHK = {}, ZCHK_AUTO = 5 * 60_000;
+const nsLines = names => `<ul class="nsl">${names.map(n => `<li><code>${esc(n)}</code>${cp(n, "名称服务器")}</li>`).join("")}</ul>`;
+const nsText = names => names.map(n => `<code>${esc(n)}</code>`).join(" ");
+// what the registry says now, in a line
+function zoneFound(z) {
+  const a = z.activation || {}, last = ZCHK[z.id], c = (last && last.check) || {};
+  if (last && last.busy) return "正在查询…";
+  if (c.error) return `这次没查到结果，过一会儿会自动再查。<span class="sub">${esc(c.error)}</span>`;
+  if (z.type === "partial") return c.checked_on ? (Array.isArray(c.txt) && c.txt.length ? `查到的 TXT 是 ${nsText(c.txt)}，和上面的值不一样。` : "还没查到这条 TXT 记录。") : "还没查过。";
+  if (!Array.isArray(a.found)) return "还没查过。";
+  if (c.domain_exists === false) return "注册局那里没有这个域名：可能还没注册，或者刚注册还没生效。";
+  if (!a.found.length) return a.found_above ? `由上级域名 <code>${esc(a.found_above)}</code> 解析。` : "注册局那里还没有名称服务器。";
+  return nsText(a.found);
+}
+function zoneCheckCard(z) {
+  const a = z.activation;
+  if (!a || z.type === "cert") return "";
+  const write = me.role !== "viewer", admin = me.role === "admin", last = ZCHK[z.id], c = (last && last.check) || {};
+  const acts = (write ? btn("zoneCheck", last && last.busy ? "正在查询…" : "立即检查", {}, "pri", last && last.busy ? "disabled" : "") : "") + (admin && zoneWaits(z) ? btn("zoneCheckSkip", "跳过验证") : "");
+  const ours = Array.isArray(a.found_ours) ? a.found_ours.length : 0, ns = Array.isArray(a.name_servers) ? a.name_servers : [], need = Number(a.needed) || 2;
+  const found = `<dt>现在查到的</dt><dd>${zoneFound(z)}${c.checked_on && !last.busy ? `<span class="sub">${when(c.checked_on)} 查询</span>` : ""}</dd>`;
+  if (!zoneWaits(z)) {
+    // served; a card only when its domain no longer leads here
+    if (!a.away_since) return "";
+    return card("名称服务器已不指向本平台", acts, `<div class="cb"><p>从 ${when(a.away_since)} 起，注册商那里的名称服务器里没有本平台的。这个域名在这里仍然照常服务，但访客可能已经到不了这里。要继续用本平台，把 NS 改回下面的，至少填 ${need} 个。</p>
+      ${nsLines(ns)}<dl class="kv">${found}</dl></div>`, "zchk");
+  }
+  const auto = "改好后会自动检查并启用，一般几分钟到几小时，取决于注册商。";
+  if (z.type === "partial") {
+    const t = a.txt_record || {};
+    return card("先验证域名是你的", acts, `<div class="cb"><p>在现在的 DNS 服务商处添加下面这条 TXT 记录。验证通过后域名才会启用，之后可以删掉这条记录。</p>
+      <dl class="kv"><dt>名称</dt><dd>${idv(t.name || "", "记录名称")}</dd><dt>TXT 内容</dt><dd>${idv(t.content || "", "记录内容")}</dd>${found}</dl></div>`, "zchk");
+  }
+  const lead = z.status === "moved" ? "这个域名的名称服务器已经改走，本平台停止了服务。要恢复，在域名注册商处把 NS 改回下面的。" : "在域名注册商处把 NS 改成下面的名称服务器。验证通过后域名才会启用，启用前可以先添加记录和规则。";
+  let how;
+  if (a.hold === "proof" && Array.isArray(a.exact_name_servers)) how = `<p>这个域名在添加之前就已经指向本平台，光看 NS 分不出是谁添加的。请在域名注册商处把 NS 改成正好下面这 ${a.exact_name_servers.length} 个，不留别的，用来确认域名是你的。启用以后可以再改。</p>${nsLines(a.exact_name_servers)}`;
+  else if (a.hold === "admin") how = "<p>这个域名在添加之前就已经指向本平台，需要管理员确认它是你的。</p>";
+  else if (a.hold === "conflict") how = "<p>这个域名和别的用户正在使用的域名冲突，需要管理员处理。</p>";
+  else how = `<p>${lead}</p>${nsLines(ns)}<p class="hint">${ns.length > need ? `至少填其中 ${need} 个就行，注册商允许的话可以全填。` : `${ns.length} 个都要填。`}</p><p class="hint">${auto}</p>`;
+  return card(z.status === "moved" ? "名称服务器已改走" : "等待名称服务器生效", acts, `<div class="cb">${how}<dl class="kv">${found}${ours && ours < need && !a.hold ? `<dt>还差</dt><dd>已经有 ${ours} 个是本平台的，还要再加 ${need - ours} 个。</dd>` : ""}</dl></div>`, "zchk");
+}
+// a look now; quiet: the page asks by itself when it is opened, and says nothing about it
+async function zoneCheckNow(z, quiet) {
+  const kept = ZCHK[z.id] || {};
+  if (kept.busy) return;
+  ZCHK[z.id] = { ...kept, at: Date.now(), busy: true };
+  zoneCheckDraw(z);
+  try {
+    const r = await api("PUT", `/zones/${z.id}/activation_check`, {});
+    ZCHK[z.id] = { at: Date.now(), check: r.check };
+    const was = zoneWaits(z);
+    Object.assign(z, { status: r.status, activation: r.activation });
+    if (was && !zoneWaits(z)) { toast(`${z.name} 验证通过，已启用`); return render(); }
+    if (!quiet) toast(r.check && r.check.error ? "这次没查到结果，稍后再试" : zoneWaits(z) || (r.activation && r.activation.away_since) ? "查过了，还没有改好" : "查过了，没有问题");
+  } catch (e) {
+    ZCHK[z.id] = { ...kept, at: Date.now() };
+    if (!quiet) throw e;
+  } finally { zoneCheckDraw(z); }
+}
+// the card again in its place, unless another page is shown by now
+function zoneCheckDraw(z) {
+  const el = document.querySelector(`[data-zchk="${z.id}"]`);
+  if (el) el.innerHTML = zoneCheckCard(z);
+}
+// what stands above a zone's page: the whole card on its first page, elsewhere a line that leads there
+function zoneCheckTop(z, tab) {
+  const body = zoneCheckCard(z);
+  if (!body) return "";
+  if (tab !== "overview") return zoneWaits(z) ? `<div class="note warn">这个域名还没通过验证，现在的设置要等启用后才生效。<a href="${zh("overview")}">查看怎么验证</a></div>` : "";
+  const last = ZCHK[z.id];
+  if (zoneWaits(z) && me.role !== "viewer" && !(last && Date.now() - last.at < ZCHK_AUTO)) setTimeout(() => zoneCheckNow(z, true), 0);
+  return `<div data-zchk="${esc(z.id)}">${body}</div>`;
+}
+// </zone-check>
 
 async function viewOverview() {
   const zones = C.zones || [];
@@ -2473,12 +2562,12 @@ async function viewOverview() {
 async function viewZones() {
   const [nodes, steer] = await Promise.all([api("GET", "/nodes"), api("GET", "/steering")]);
   const zones = C.zones, on = nodes.filter(n => n.enabled), blocks = steer.filter(r => r.action === "block" && r.enabled).length;
-  const up = on.filter(n => n.healthy).length, paused = zones.filter(z => z.paused).length;
+  const up = on.filter(n => n.healthy).length, paused = zones.filter(z => z.paused).length, waits = zones.filter(zoneWaits).length;
   const hero = `<section class="hero${on.length && up < on.length ? " bad" : ""}"><div><span class="eyebrow${on.length && up < on.length ? " bad" : ""}">边缘网络</span>
     <h2>${!on.length ? "还没有启用的节点" : up === on.length ? "全部节点运行正常" : `${on.length - up} 个节点不可达`}</h2>
     <p>${zones.length} 个域名 · ${up} / ${on.length} 个节点健康 · ${steer.filter(r => r.enabled).length} 条调度规则生效</p>
     <div class="hns">${nodes.map(n => `<a class="hn ${!n.enabled ? "" : n.healthy ? "ok" : "bad"}" href="#/fleet" title="${!n.enabled ? "已停用" : n.healthy ? "健康" : "不可达"}">${esc(n.name)}</a>`).join("")}</div></div></section>`;
-  const tiles = hero + `<div class="tiles">${tile("域名", zones.length, paused ? `${paused} 个已暂停` : "全部运行中", "", "globe")}${
+  const tiles = hero + `<div class="tiles">${tile("域名", zones.length, waits ? `${waits} 个等待验证` : paused ? `${paused} 个已暂停` : "全部运行中", "", "globe")}${
     tile("健康节点", `${up} / ${on.length}`, nodes.length - on.length ? `另有 ${nodes.length - on.length} 个已停用` : "启用的节点", "#/fleet", "server")}${
     tile("调度规则", steer.filter(r => r.action !== "block").length, "按国家、大洲、运营商", "#/steering", "route")}${
     tile("DNS 屏蔽规则", blocks, blocks ? "命中的访客被拒绝解析" : "未屏蔽任何地区", "#/steering", "ban")}</div>`;
@@ -2673,7 +2762,7 @@ const ZONE = {
   async overview(z) {
     const [a, recs] = await Promise.all([api("GET", `/zones/${z.id}/analytics`), api("GET", `/zones/${z.id}/dns_records?per_page=5000`)]);
     const s = z.settings, base = sys.cname_base;
-    const how = z.type === "full"
+    const how = z.type === "full" && zoneWaits(z) ? "<p>域名的 NS 指向本平台，全部 DNS 记录在这里管理。验证通过后，这里的记录对外生效。</p>" : z.type === "full"
       ? `<p>在域名注册商处把 NS 改为下面的名称服务器，这里的全部记录即对外生效。</p><p style="margin-top:10px">${z.name_servers.map(n => `<code>${esc(n)}</code>`).join(" ")}</p>`
       : `<p>域名的 DNS 留在原服务商。把要加速的主机名 CNAME 到 <code>主机前缀.${esc(base || "（未配置 cname-base）")}</code>，并在 DNS 记录里添加同名的“已代理”记录填写源站。</p>`;
     return { sub: "域名的接入状态和所有节点合计的流量概况。", body:
@@ -2698,7 +2787,7 @@ const ZONE = {
     const ids = () => localStorage.getItem("fucf_rec_ids") === "1";
     C.records = recs; C.dnsZone = z;
     const base = sys.cname_base;
-    const how = z.type === "full"
+    const how = z.type === "full" && zoneWaits(z) ? "域名的 NS 指向本平台，全部 DNS 记录在这里管理。验证通过后，这里的记录对外生效。" : z.type === "full"
       ? `<b>完全托管模式</b>：名称服务器为 ${z.name_servers.map(n => `<code>${esc(n)}</code>`).join(" ")}，这里的全部记录即对外生效。`
       : `<b>CNAME 接入模式</b>：在原 DNS 服务商处把主机名 CNAME 到 <code>主机前缀.${esc(base || "（未配置 cname-base）")}</code>，并在这里添加同名的“已代理”记录填写源站。`;
     const dsActive = ds && ds.status === "active";
@@ -2732,7 +2821,7 @@ const ZONE = {
     return { sub: "边缘与源站之间的加密方式，以及访客看到的证书。", body:
       card("加密", "", setRow("回源加密", "flexible：HTTP 回源。full：HTTPS 回源，不验证源站证书。strict：HTTPS 回源并验证证书。",
         sel("ssl", s.ssl, [["flexible", "flexible：HTTP 回源"], ["full", "full：HTTPS，不验证"], ["strict", "strict：HTTPS，验证证书"]], "回源加密")) +
-        setRow("始终使用 HTTPS", "把所有 HTTP 请求 301 到 HTTPS。", sw("always_use_https", s.always_use_https, "始终使用 HTTPS")) +
+        setRow("始终使用 HTTPS", z.https_when_ready ? "把所有 HTTP 请求 302 到 HTTPS。新域名默认开启：主机名有了证书才开始跳转，在那之前 HTTP 照常访问。" : "把所有 HTTP 请求 302 到 HTTPS。", sw("always_use_https", s.always_use_https, "始终使用 HTTPS")) +
         setRow("源站健康检查", "一个主机名有多条代理 A/AAAA 记录时，每个节点定期用这个路径请求每个源站地址；连续两次失败（无应答或 4xx/5xx）的地址排到最后，恢复后自动回来。留空为不检查。", `<input data-set="origin_check_path" value="${esc(s.origin_check_path || "")}" placeholder="/healthz" spellcheck="false" aria-label="源站健康检查路径">`) +
         setRow("会话保持", "同一访客（按 IP）始终回到同一个源站地址，该地址不可用时才换。", sw("session_affinity", s.session_affinity, "会话保持")) +
         setRow("提早连接源站", "访客开始 HTTPS 握手时就先连好源站，请求到了直接发，第一次打开能省一到三个来回的时间。已经有连接可用时不会多连；请求没来的话，空连接 5 秒后关掉。源站同时只能接一条连接的（如单进程的开发服务器）不要开。",
@@ -2881,7 +2970,7 @@ async function viewZone() {
   const nav = ZNAV.find(n => n[0] === S.tab) || ZNAV[0];
   S.tab = nav[0];
   const v = await ZONE[nav[0]](z);
-  return { ...v, title: nav[0] === "overview" ? `${esc(z.name)} ${stateTag(z)}` : nav[1] };
+  return { ...v, body: zoneCheckTop(z, nav[0]) + v.body, title: nav[0] === "overview" ? `${esc(z.name)} ${stateTag(z)}` : nav[1] };
 }
 
 // Read-only tables of what the nodes measure. Each takes the API's answer as it comes (or
@@ -4376,9 +4465,21 @@ const A = {
   }, true, { quiet: true }),
   proxyDel: d => del("/proxy/rules/" + d.id, "这条代理规则"),
   zoneAdd: () => openForm("添加域名", [
-    { k: "name", label: "域名", hint: "如 example.com" },
+    { k: "name", label: "域名", hint: "如 example.com。完全托管的域名，要等注册商那里的 NS 改过来才会启用" },
     { k: "type", label: "接入方式", type: "select", options: [["full", "完全托管：把域名的 NS 指向本平台，全部 DNS 记录在这里管理"], ["partial", "CNAME 接入：DNS 留在原服务商，只把要加速的主机名 CNAME 过来"], ["cert", "仅证书：只为这个域名签发和续期证书（如泛域名），给反向代理等使用；不解析、不代理"]] },
-  ], {}, v => api("POST", "/zones", v)),
+  ], {}, async v => {
+    const z = await api("POST", "/zones", v);
+    toast(zoneWaits(z) ? "已添加，下一步是验证" : "已添加");
+    go(`#/zone/${z.id}/overview`);
+  }, false, { quiet: true, submit: "添加" }),
+  zoneCheck: () => zoneCheckNow(C.zone),
+  zoneCheckSkip: async () => {
+    const z = C.zone;
+    if (!(await confirmBox(`跳过 ${z.name} 的验证？`, "域名会马上启用，以后也不再检查名称服务器。只有确定这个域名归你管时才这样做，比如它放在别的 DNS 后面。", "跳过并启用", false))) return;
+    await api("PUT", `/zones/${z.id}/activation_check`, { skip: true });
+    delete ZCHK[z.id];
+    toast("已启用"); render();
+  },
   zoneKind: async () => {
     const full = C.zone.type === "full";
     if (!(await confirmBox(full ? "改为 CNAME 接入？" : "改为完全托管？", full ? "域名不再由本平台的名称服务器托管，需要在原 DNS 服务商处为每个主机名添加 CNAME。" : "需要在注册商处把域名的 NS 改为本平台的名称服务器，这里的记录才会对外生效。", "切换", false))) return;
@@ -6995,6 +7096,54 @@ const I18N_EN = {
   "{} 个域名 · {} / {} 个节点健康 · {} 条调度规则生效": "{} domains · {} / {} nodes healthy · {} steering rules active",
   "{} 个已暂停": "{} paused",
   "全部运行中": "All running",
+  "已移走": "Moved away",
+  "等待验证": "Awaiting verification",
+  "NS 已改走": "NS moved away",
+  "正在查询…": "Checking…",
+  "这次没查到结果，过一会儿会自动再查。": "No result this time; it is checked again by itself in a while.",
+  "查到的 TXT 是 {}，和上面的值不一样。": "The TXT record found is {}, not the value above.",
+  "还没查到这条 TXT 记录。": "The TXT record is not there yet.",
+  "还没查过。": "Not checked yet.",
+  "注册局那里没有这个域名：可能还没注册，或者刚注册还没生效。": "The registry does not know this domain: it may not be registered yet, or was registered a moment ago.",
+  "由上级域名": "Answered by the domain above,",
+  "解析。": ".",
+  "注册局那里还没有名称服务器。": "The registry has no name servers for it yet.",
+  "跳过验证": "Skip verification",
+  "{} 查询": "checked {}",
+  "现在查到的": "Found now",
+  "名称服务器已不指向本平台": "The name servers no longer point to this platform",
+  "从 {} 起，注册商那里的名称服务器里没有本平台的。这个域名在这里仍然照常服务，但访客可能已经到不了这里。要继续用本平台，把 NS 改回下面的，至少填 {} 个。": "Since {}, none of the name servers at the registrar are this platform's. The domain is still served here, but visitors may no longer get here. To keep using this platform, change the NS back to the ones below, at least {} of them.",
+  "改好后会自动检查并启用，一般几分钟到几小时，取决于注册商。": "Once changed, it is checked and activated by itself, usually within minutes to hours, depending on the registrar.",
+  "先验证域名是你的": "First show that the domain is yours",
+  "记录名称": "record name",
+  "记录内容": "record content",
+  "在现在的 DNS 服务商处添加下面这条 TXT 记录。验证通过后域名才会启用，之后可以删掉这条记录。": "Add the TXT record below at your current DNS provider. The domain is activated once it is verified; you can delete the record afterwards.",
+  "TXT 内容": "TXT content",
+  "这个域名的名称服务器已经改走，本平台停止了服务。要恢复，在域名注册商处把 NS 改回下面的。": "The domain's name servers were changed to others, and this platform stopped serving it. To bring it back, change the NS at your registrar back to the ones below.",
+  "在域名注册商处把 NS 改成下面的名称服务器。验证通过后域名才会启用，启用前可以先添加记录和规则。": "Change the NS at your domain registrar to the name servers below. The domain is activated once that is verified; you can add records and rules meanwhile.",
+  "这个域名在添加之前就已经指向本平台，光看 NS 分不出是谁添加的。请在域名注册商处把 NS 改成正好下面这 {} 个，不留别的，用来确认域名是你的。启用以后可以再改。": "This domain already pointed to this platform before it was added, so its NS do not tell whose it is. To show that it is yours, change the NS at your registrar to exactly the {} below and no others. You can change them again once it is active.",
+  "这个域名在添加之前就已经指向本平台，需要管理员确认它是你的。": "This domain already pointed to this platform before it was added: an administrator has to confirm that it is yours.",
+  "这个域名和别的用户正在使用的域名冲突，需要管理员处理。": "This domain conflicts with one another user is using: an administrator has to sort it out.",
+  "至少填其中 {} 个就行，注册商允许的话可以全填。": "At least {} of them are enough; enter all of them if your registrar allows it.",
+  "{} 个都要填。": "Enter all {} of them.",
+  "名称服务器已改走": "Name servers moved away",
+  "等待名称服务器生效": "Waiting for the name servers",
+  "还差": "Missing",
+  "已经有 {} 个是本平台的，还要再加 {} 个。": "{} found of this platform's, {} more to add.",
+  "{} 验证通过，已启用": "{} is verified and active",
+  "这次没查到结果，稍后再试": "No result this time, try again later",
+  "查过了，还没有改好": "Checked: not changed yet",
+  "查过了，没有问题": "Checked: all good",
+  "这个域名还没通过验证，现在的设置要等启用后才生效。": "This domain is not verified yet; what you set here takes effect once it is active.",
+  "查看怎么验证": "See how to verify it",
+  "{} 个等待验证": "{} awaiting verification",
+  "如 example.com。完全托管的域名，要等注册商那里的 NS 改过来才会启用": "For example example.com. A fully hosted domain is activated once its NS are changed at the registrar",
+  "已添加，下一步是验证": "Added; next comes the verification",
+  "已添加": "Added",
+  "域名的 NS 指向本平台，全部 DNS 记录在这里管理。验证通过后，这里的记录对外生效。": "The domain's NS point to this platform and all its DNS records are managed here. They go live once the domain is verified.",
+  "跳过 {} 的验证？": "Skip the verification of {}?",
+  "域名会马上启用，以后也不再检查名称服务器。只有确定这个域名归你管时才这样做，比如它放在别的 DNS 后面。": "The domain is activated right away and its name servers are not checked again. Do this only if you are sure the domain is yours to manage, for example when it sits behind another DNS.",
+  "跳过并启用": "Skip and activate",
   "健康节点": "Healthy nodes",
   "另有 {} 个已停用": "{} more disabled",
   "启用的节点": "Enabled nodes",
@@ -7099,7 +7248,8 @@ const I18N_EN = {
   "full：HTTPS，不验证": "full: HTTPS, not verified",
   "strict：HTTPS，验证证书": "strict: HTTPS, certificate verified",
   "始终使用 HTTPS": "Always use HTTPS",
-  "把所有 HTTP 请求 301 到 HTTPS。": "Redirect every HTTP request to HTTPS with a 301.",
+  "把所有 HTTP 请求 302 到 HTTPS。": "Redirect every HTTP request to HTTPS with a 302.",
+  "把所有 HTTP 请求 302 到 HTTPS。新域名默认开启：主机名有了证书才开始跳转，在那之前 HTTP 照常访问。": "Redirect every HTTP request to HTTPS with a 302. On by default for a new domain: a host name is redirected once it has a certificate, and stays reachable over HTTP until then.",
   "源站健康检查": "Origin health checks",
   "一个主机名有多条代理 A/AAAA 记录时，每个节点定期用这个路径请求每个源站地址；连续两次失败（无应答或 4xx/5xx）的地址排到最后，恢复后自动回来。留空为不检查。": "When a host name has several proxied A/AAAA records, each node requests this path from every origin address now and then; an address that fails twice in a row (no answer or 4xx/5xx) moves to the back and returns by itself once it recovers. Empty means no checks.",
   "源站健康检查路径": "Origin health check path",
@@ -8232,7 +8382,6 @@ const I18N_EN = {
   "导入": "Import",
   "已取消": "Canceled",
   "这条代理规则": "This proxy rule",
-  "如 example.com": "E.g. example.com",
   "完全托管：把域名的 NS 指向本平台，全部 DNS 记录在这里管理": "Full setup: point the domain's NS to this platform and manage every DNS record here",
   "CNAME 接入：DNS 留在原服务商，只把要加速的主机名 CNAME 过来": "CNAME setup: DNS stays with its current provider; only the host names to accelerate are CNAMEd here",
   "仅证书：只为这个域名签发和续期证书（如泛域名），给反向代理等使用；不解析、不代理": "Certificate only: just issue and renew certificates for this domain (e.g. wildcards) for reverse proxies and the like; no resolving, no proxying",
