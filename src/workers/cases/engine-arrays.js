@@ -1,0 +1,13 @@
+const r = {}; const t = (k, f) => { try { const v = f(); r[k] = v === undefined ? "undefined" : v; } catch (e) { r[k] = e.name; } };
+t("unshift", () => { const a = [1, 2]; const n = a.unshift("x", 3.5); a.unshift(); const b = []; b.unshift(1); const c = [1.5]; c.unshift(2); return [a, n, b, c, a.length, a[0], a.indexOf(2)]; });
+t("unshiftHoles", () => { const a = [1, , 3]; a.unshift(0); return [a, 2 in a, a.length]; });
+t("frozen", () => { const a = Object.freeze([1]); a.unshift(2); });
+t("sealed", () => { const a = Object.preventExtensions([1]); a.unshift(2); });
+t("like", () => { const o = { length: 1, 0: "a" }; Array.prototype.unshift.call(o, "b"); return o; });
+t("queue", () => { const q = []; let n = 0; for (let i = 0; i < 1000; i++) { q.push(i); if (i % 3) n += q.shift(); } return [n, q.length, q[0]]; });
+t("index", () => ["abc".indexOf("c", 1), "abc".indexOf("", 9), "abc".indexOf("", 2), "héé".indexOf("é", 2), "中文字".indexOf("字"), "a中".indexOf("a", 1), "abc".indexOf("中"), "aaa".indexOf("aa", 1), "aaa".indexOf("aa", 2), "abc".includes("b", 2), "abc".indexOf("abcd"), "中".indexOf("中中"), "x\u00e9".indexOf("\u00e9", -5), "abab".lastIndexOf("ab"), "😀a".indexOf("\ude00")]);
+t("split", () => ["a,b,".split(","), "abc".split("", 2), "a--b".split("--"), "中-文".split("-"), "aXbxc".split(/x/i), "abc".split(/(?:)/), "abc".split(/b*/), "a1b2".split(/(\d)/), "A<B>bold</B>and<CODE>coded</CODE>".split(/<(\/)?([^<>]+)>/), "test".split(/$/), "aaa".split(/a/), "ab".split(/(?=b)/), "a\nb\n".split(/\n/), "x".split(/x/), "😀x😀".split(/x/u), "😀".split(/(?:)/u).length, "ab ab".split(/\bab/), "abcabc".split(/c/, 1)]);
+t("splitExec", () => { class R extends RegExp { exec(s) { const m = super.exec(s); return m; } } return "a1b1".split(new R("1")); });
+t("replaceAll", () => ["aaa".replaceAll("a", "b"), "a.b.".replaceAll(".", "$&$&"), "ab".replaceAll("", "-"), "中中".replaceAll("中", "x"), "aXa".replace("X", (m, i) => m + i)]);
+t("sticky", () => { const s = /foo/y; const o = []; s.lastIndex = 3; o.push(s.test("barfoo"), s.lastIndex, s.test("barfoo"), s.lastIndex); const g = /a/gy; o.push("aaba".match(g), "aaba".replace(/a/y, "x"), "baa".replace(/a/gy, "x"), "aab".replace(/a/gy, "x"), "abc".search(/b/y)); const u = /\u{1F600}|x/yu; u.lastIndex = 2; o.push(u.test("😀x"), u.lastIndex); return o; });
+export default { fetch() { return Response.json(r); } };

@@ -69,8 +69,12 @@ impl Key {
 pub(super) struct Isolate {
     pub ctx: Context,
     pub meter: Meter,
+    /// What the loop of `invoke` calls (crate::workers::ops).
+    pub hooks: boa_engine::JsObject,
     /// The number the first host-side body of the next invocation gets.
     pub next_body: usize,
+    /// What it held when it was put away (crate::workers::mem).
+    pub holds: i64,
 }
 
 struct Kept {
@@ -186,13 +190,33 @@ pub(super) fn run(key: Option<&Key>, job: Job) {
     let (tx, rx) = mpsc::channel::<Job>();
     let id = POOL.next_id.fetch_add(1, Ordering::Relaxed) as u64;
     let _ = tx.send(job);
-    let spawned = std::thread::Builder::new().name("fucf-worker".into()).spawn(move || thread_main(id, tx, rx));
+    let spawned = std::thread::Builder::new().name("fucf-worker".into()).stack_size(STACK).spawn(move || thread_main(id, tx, rx));
     if let Err(e) = spawned {
         tracing::error!("cannot start a worker thread: {e}");
     }
 }
 
+/// The stack of a thread that parses and runs scripts. The parser needs up to
+/// 60 KiB for each thing inside another, and a stack that overflows takes the
+/// whole process with it. (It is only taken from memory as it is used.)
+const STACK: usize = if cfg!(debug_assertions) { 512 << 20 } else { 32 << 20 };
+/// What of it the engine may use before a script is refused as nested too
+/// deeply; the rest is for what walks the parser's tree afterwards.
+const STACK_ALLOWED: usize = STACK / 8 * 5;
+
+/// Run `f`, which parses or runs a script, on a thread with such a stack.
+pub(super) fn on_a_deep_stack<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().name("fucf-script".into()).stack_size(STACK).spawn_scoped(scope, || {
+            boa_engine::parser::nesting::allow(STACK_ALLOWED);
+            f()
+        });
+        thread.map_err(|e| format!("cannot start a thread: {e}"))?.join().map_err(|panic| super::cpu::exceeded_in(&*panic).unwrap_or("the script could not be run").to_string())
+    })
+}
+
 fn thread_main(id: u64, tx: mpsc::Sender<Job>, rx: mpsc::Receiver<Job>) {
+    boa_engine::parser::nesting::allow(STACK_ALLOWED);
     loop {
         match rx.recv_timeout(IDLE_EXIT) {
             Ok(job) => {

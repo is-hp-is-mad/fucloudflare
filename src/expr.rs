@@ -82,6 +82,10 @@ pub struct ReqInfo {
     pub other_ip: Option<IpAddr>,
     /// A sign-in to fucf itself, with the human check in front of it (see crate::edge::signin).
     pub sign_in: bool,
+    /// The request's id, for its Worker (`cf-ray`); empty where there is none.
+    pub ray: String,
+    /// The protocol of the visitor's connection (`HTTP/2`), for its Worker.
+    pub protocol: &'static str,
 }
 
 impl ReqInfo {

@@ -175,7 +175,85 @@ fn uncompress(given: &mut Given, room: usize) -> bool {
     true
 }
 
+/// What a script asks of the cache in `fetch(url, { cf: { … } })`.
+///
+/// It is the script's own cache too (the kind `fetch` of a [`Scope`]), so a
+/// script keeps answers for itself, never for the zone's visitors or other
+/// scripts. A request that says who is asking (`Authorization`, `Cookie`) is
+/// not answered from it and leaves nothing in it, nor does an answer that
+/// sets a cookie: what one visitor may see is not given to the next.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FetchCache {
+    cache_everything: bool,
+    cache_ttl: Option<i64>,
+    cache_key: Option<String>,
+    pub cache_tags: Vec<String>,
+    /// `["200-299", 86400]`, `["404", 1]`, …; below 0: not kept.
+    cache_ttl_by_status: Vec<(String, i64)>,
+}
+
+impl FetchCache {
+    /// Under what URL (or name of the script's) the answer is kept; `None`: it is not.
+    pub fn place(&self, method: &str, url: &str, headers: &[(String, String)]) -> Option<String> {
+        let asked = self.cache_everything || self.cache_ttl.is_some() || !self.cache_ttl_by_status.is_empty();
+        let personal = |n: &str| ["authorization", "cookie", "cf-access-jwt-assertion", "range", "upgrade", "if-none-match", "if-modified-since", "if-range"].iter().any(|p| n.eq_ignore_ascii_case(p));
+        if !asked || method != "GET" || headers.iter().any(|(n, _)| personal(n)) {
+            return None;
+        }
+        Some(match &self.cache_key {
+            Some(name) => format!("key {name}"),
+            None => url.split('#').next().unwrap_or_default().to_string(),
+        })
+    }
+
+    /// How long this answer is kept; `None`: not at all.
+    pub fn lifetime(&self, status: u16, headers: &HeaderMap) -> Option<Duration> {
+        let stream = headers.get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().trim_ascii_start().to_ascii_lowercase().starts_with(b"text/event-stream"));
+        if headers.contains_key(header::SET_COOKIE) || stream || matches!(status, 101 | 206 | 304) {
+            return None;
+        }
+        let named = self.cache_ttl_by_status.iter().find(|(of, _)| match of.split_once('-') {
+            Some((from, to)) => from.trim().parse::<u16>().is_ok_and(|f| f <= status) && to.trim().parse::<u16>().is_ok_and(|t| status <= t),
+            None => of.trim().parse() == Ok(status),
+        });
+        let ttl = named.map(|(_, ttl)| *ttl).or(self.cache_ttl.filter(|_| (200..300).contains(&status)));
+        match ttl {
+            Some(secs) if secs <= 0 => None,
+            Some(secs) => Some(Duration::from_secs(secs.min(31_536_000) as u64)),
+            None => lifetime(status, headers),
+        }
+    }
+}
+
 impl Edge {
+    /// What a script's `fetch()` kept under `place` (see [`FetchCache`]).
+    pub fn worker_fetch_cached(&self, scope: &Scope, place: &str) -> Option<(StatusCode, HeaderMap, Bytes)> {
+        let entry = self.cache.memory_get(&scope.key("fetch", "", place)).filter(|e| e.fresh())?;
+        let mut headers = entry.headers.clone();
+        headers.insert(header::AGE, HeaderValue::from(entry.stored.elapsed().as_secs()));
+        headers.insert("cf-cache-status", HeaderValue::from_static("HIT"));
+        Some((entry.status, headers, entry.body.clone()))
+    }
+
+    /// Keep the answer to a script's `fetch()` of `url` under `place` for `ttl`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn worker_fetch_keep(&self, scope: &Scope, place: &str, url: &str, mut given: Given, ttl: Duration, tags: &[String], moment: Moment) {
+        let Ok(status) = StatusCode::from_u16(given.status) else { return };
+        if !uncompress(&mut given, WORKER_BODY_LIMIT) {
+            return;
+        }
+        for name in ["connection", "keep-alive", "transfer-encoding", "cf-cache-status", "fcf-cache-status"] {
+            given.headers.remove(name);
+        }
+        given.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(given.body.len()));
+        if let Some(tags) = Some(tags.join(",")).filter(|t| !t.is_empty()).and_then(|t| HeaderValue::from_str(&t).ok()) {
+            given.headers.append("cache-tag", tags);
+        }
+        let entry = Entry { status, headers: given.headers, body: given.body, stored: Instant::now(), ttl, zone_id: scope.zone_id.clone(), url: purge_url(url), piece: None };
+        self.cache.put_in_memory(scope.key("fetch", "", place), entry, moment);
+    }
+
     /// `put()`: keep `given` under `url` in the cache `name`, if it is of no
     /// more than `room` bytes. How many it took, uncompressed; 0 for one not
     /// kept, which is dropped without a word, as at Cloudflare.
@@ -268,6 +346,28 @@ mod tests {
         assert_eq!(secs(200, &[("set-cookie", "a=b"), ("cache-control", "max-age=60")]), None);
         assert_eq!(secs(200, &[("set-cookie", "a=b"), ("cache-control", "private=Set-Cookie, max-age=60")]), Some(60));
         assert_eq!(secs(200, &[("set-cookie", "a=b"), ("cache-control", "private=\"set-cookie, x-user\", max-age=60")]), Some(60));
+    }
+
+    #[test]
+    fn a_fetch_is_kept_as_its_cf_options_say_and_never_for_one_who_says_who_they_are() {
+        let of = |json: &str| serde_json::from_str::<FetchCache>(json).unwrap();
+        let none: &[(String, String)] = &[];
+        let secs = |c: &FetchCache, status, pairs: &[(&'static str, &'static str)]| c.lifetime(status, &h(pairs)).map(|d| d.as_secs());
+        let ttl = of(r#"{"cacheTtl":300}"#);
+        assert_eq!(ttl.place("GET", "https://a.example/x#y", none).as_deref(), Some("https://a.example/x"));
+        assert_eq!(ttl.place("POST", "https://a.example/x", none), None);
+        for name in ["Authorization", "cookie", "Range"] {
+            assert_eq!(ttl.place("GET", "https://a.example/x", &[(name.into(), "x".into())]), None, "{name}");
+        }
+        assert_eq!(of(r#"{"cacheKey":"mine"}"#).place("GET", "https://a.example/x", none), None, "a key alone keeps nothing");
+        assert_eq!(of(r#"{"cacheEverything":true,"cacheKey":"mine"}"#).place("GET", "https://a.example/x", none).as_deref(), Some("key mine"));
+        assert_eq!(secs(&ttl, 200, &[("cache-control", "no-cache")]), Some(300), "whatever the answer says");
+        assert_eq!(secs(&ttl, 200, &[("set-cookie", "a=b")]), None);
+        assert_eq!(secs(&ttl, 500, &[]), None, "a failure goes by what it says");
+        let by = of(r#"{"cacheTtlByStatus":[["200-299",60],["404",1],["500-599",-1]],"cacheTtl":9}"#);
+        assert_eq!((secs(&by, 200, &[]), secs(&by, 404, &[]), secs(&by, 503, &[("cache-control", "max-age=5")])), (Some(60), Some(1), None));
+        assert_eq!(secs(&of(r#"{"cacheEverything":true}"#), 200, &[("cache-control", "max-age=5")]), Some(5));
+        assert_eq!(secs(&of(r#"{"cacheEverything":true}"#), 200, &[("cache-control", "private, max-age=5")]), None);
     }
 
     #[test]

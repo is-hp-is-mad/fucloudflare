@@ -1,0 +1,9 @@
+.ctx.5 "undefined"
+.ctx.6 "no error"
+.dom.8 5
+.es.15 "object"
+.eval.0 2
+.eval.1 1
+.eventStop.3 true
+.global.12 "undefined"
+.text.3 "TypeError: The encoded data was not valid."

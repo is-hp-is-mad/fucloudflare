@@ -1,0 +1,15 @@
+const r = {}; const t = (k, f) => { try { const v = f(); r[k] = v === undefined ? "undefined" : v; } catch (e) { r[k] = e.name + ": " + e.message; } };
+const h = (s) => { let x = 7; for (let i = 0; i < s.length; i++) x = (x * 31 + s.charCodeAt(i)) | 0; return [s.length, x, s.slice(-6)]; };
+t("two", () => { let a = "x".repeat(600); const b = a + "1", c = b + "2", d = b + "3", e = c + "4", f = d + "5", g = b + "中", i = g + "é", j = g + "文"; return [a, b, c, d, e, f, g, i, j].map(h); });
+t("self", () => { let a = "ab".repeat(400); for (let i = 0; i < 6; i++) a += a; return h(a); });
+t("slices", () => { let a = "q".repeat(520); const all = []; for (let i = 0; i < 2000; i++) { a += i; if (i % 100 === 0) all.push(a.slice(500), a.substring(3, 530), a.at(-1)); } return [h(a), all.map(h).slice(0, 9)]; });
+t("wide", () => { let a = "é".repeat(520); for (let i = 0; i < 1000; i++) a += i % 7 ? "z" : "中😀"; return [h(a), a.split("中").length, a.indexOf("中😀zz"), JSON.stringify(a).length, encodeURIComponent(a).length]; });
+t("tmpl", () => { let a = ""; for (let i = 0; i < 3000; i++) a = `${a}<li>${i}</li>`; return h(a); });
+t("key", () => { const m = {}, k = new Map(); let a = "k".repeat(600); for (let i = 0; i < 10; i++) { a += i; m[a] = i; k.set(a, i); } let b = "k".repeat(600); const out = []; for (let i = 0; i < 10; i++) { b += i; out.push(m[b], k.get(b), a === b); } return out; });
+t("num", () => { let a = "n".repeat(600); a += 1.5; a += null; a += undefined; a += true; a += [1, 2]; a += { toString: () => "O" }; a += 5n; return h(a); });
+t("empty", () => { const a = "e".repeat(700); return [h(a + ""), h("" + a), h(a + "" + "x")]; });
+t("prepend", () => { let a = ""; for (let i = 0; i < 1000; i++) a = i + a; return h(a); });
+t("re", () => { let a = "a".repeat(600), n = 0; for (let i = 0; i < 300; i++) { a += "b" + i; if (/b(\d+)$/.exec(a)[1] === String(i)) n++; } return [n, a.replace(/b\d+/g, "").length, a.match(/b/g).length]; });
+t("btoa", () => { const u = new Uint8Array(20000).map((_, i) => i * 7); let s = ""; for (const b of u) s += String.fromCharCode(b); return h(btoa(s)); });
+t("long", () => "ab".repeat(2 ** 29)); t("long2", () => { let a = "ab".repeat(2 ** 20); while (true) a += a; }); t("pad", () => "a".padEnd(2 ** 30)); t("neg", () => "a".repeat(-1)); t("inf", () => "a".repeat(Infinity)); t("join", () => new Array(5000).fill("x".repeat(100)).join("-").length);
+export default { fetch() { return Response.json(r); } };

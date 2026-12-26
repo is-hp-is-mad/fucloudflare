@@ -171,6 +171,15 @@ pub enum Stream {
     Tls(Box<TlsStream<TcpStream>>, Option<dial::Open>),
 }
 
+impl Stream {
+    pub fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
+        match self {
+            Stream::Plain(s, _) => s.peer_addr(),
+            Stream::Tls(s, _) => s.get_ref().0.peer_addr(),
+        }
+    }
+}
+
 impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
@@ -362,10 +371,7 @@ impl tower_service::Service<Uri> for Connector {
                 None => connector.dial(&at).await?,
             };
             // a connection with another node: its traffic is the node's (crate::limits::FleetIo)
-            let peer = match &stream {
-                Stream::Plain(s, _) => s.peer_addr(),
-                Stream::Tls(s, _) => s.get_ref().0.peer_addr(),
-            };
+            let peer = stream.peer_addr();
             let counted = peer.ok().and_then(|a| connector.meter.get().filter(|m| (m.other_node)(a.ip().to_canonical())).map(|m| m.limits.clone()));
             Ok(TokioIo::new(crate::limits::FleetIo::new(stream, counted)))
         })
@@ -522,6 +528,27 @@ fn h2_or_h1(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
     Arc::new(config)
 }
 
+/// The one certificate a test trusts.
+#[cfg(test)]
+pub static TEST_ROOT: std::sync::OnceLock<tokio_rustls::rustls::pki_types::CertificateDer<'static>> = std::sync::OnceLock::new();
+
+/// TLS for a server that is no web server: its certificate is verified, no
+/// protocol is named, and it is not shown the certificate of this node.
+fn no_http() -> io::Result<Arc<ClientConfig>> {
+    static CONFIG: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(root) = TEST_ROOT.get() {
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots.add(root.clone()).expect("a certificate");
+        return Ok(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()));
+    }
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone());
+    }
+    let made = super::tls::client_config_presenting(true, None).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(CONFIG.get_or_init(|| made).clone())
+}
+
 fn classify(e: &(dyn std::error::Error + 'static)) -> UpstreamError {
     let mut cur = Some(e);
     while let Some(err) = cur {
@@ -634,6 +661,26 @@ impl Upstream {
         let dialed = at.clone();
         let (host, port) = (t.host.clone(), t.port);
         self.early.make(at, move |(_, h, p)| *h == host && *p == port, async move { connector.dial(&dialed).await });
+    }
+
+    /// A connection to `t` for something other than HTTP (a Worker's
+    /// `connect()`): of its own, not one of the pool's.
+    pub async fn open(&self, t: &Target) -> io::Result<Stream> {
+        let mut connector = self.connector(t, false).map_err(|e| io::Error::other(format!("{e:?}")))?;
+        if let (Tls::Verify, Some((_, name))) = (t.tls, connector.tls.take()) {
+            connector.tls = Some((TlsConnector::from(no_http()?), name));
+        }
+        connector.dial(&(connector.way.clone(), t.host.clone(), t.port)).await
+    }
+
+    /// TLS from here on, on a connection [`Upstream::open`] made without.
+    pub async fn shake_hands(&self, stream: Stream, host: &str) -> io::Result<Stream> {
+        let Stream::Plain(tcp, open) = stream else { return Err(io::Error::other("the connection speaks TLS already")) };
+        let name = ServerName::try_from(host.to_string()).map_err(|_| io::Error::other(format!("invalid server name '{host}'")))?;
+        let tls = tokio::time::timeout(CONNECT_TIMEOUT, TlsConnector::from(no_http()?).connect(name, tcp))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
+        Ok(Stream::Tls(Box::new(tls), open))
     }
 
     fn way(t: &Target, offer: bool) -> Way {

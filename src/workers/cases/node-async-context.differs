@@ -1,0 +1,5 @@
+.await "Error: Network connection lost. (refusing to connect to private, loopback, or reserved address)"
+.await.0 (nothing)
+.await.1 (nothing)
+.await.2 (nothing)
+.await.3 (nothing)

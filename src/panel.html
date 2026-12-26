@@ -5576,7 +5576,7 @@ async function viewHyperdrive() {
     { label: "修改于", fmt: c => when(c.modified_on) },
   ], configs, c => rowActs("hdEdit", "hdDel", { id: c.id }),
     `<b>还没有 Hyperdrive 配置</b>添加一个 PostgreSQL 数据库，再在 Worker 的“Hyperdrive 绑定”里用它的 ID 绑定。<br><br>${btn("hdEdit", "添加配置", {}, "pri")}`));
-  return { title: "Hyperdrive", sub: "Worker 通过每个节点的连接池查询 PostgreSQL：在脚本里用 env.HYPERDRIVE.query(sql, params)（这里没有 TCP socket，驱动的 connect() 不能用）。密码只写不读。源站必须是公网地址，除非节点开了 --hyperdrive-private-origins。",
+  return { title: "Hyperdrive", sub: "Worker 通过每个节点的连接池查询 PostgreSQL：在脚本里用 env.HYPERDRIVE.query(sql, params)（驱动不能通过这个绑定连接）。密码只写不读。源站必须是公网地址，除非节点开了 --hyperdrive-private-origins。",
     acts: btn("hdEdit", "添加配置", {}, "pri"), body: list };
 }
 Object.assign(VIEWS, { hyperdrive: viewHyperdrive });
@@ -9068,7 +9068,7 @@ const I18N_EN = {
   "添加配置": "Add configuration",
   "还没有 Hyperdrive 配置": "No Hyperdrive configurations yet",
   "添加一个 PostgreSQL 数据库，再在 Worker 的“Hyperdrive 绑定”里用它的 ID 绑定。": "Add a PostgreSQL database, then bind it by its ID under the Worker's \"Hyperdrive bindings\".",
-  "Worker 通过每个节点的连接池查询 PostgreSQL：在脚本里用 env.HYPERDRIVE.query(sql, params)（这里没有 TCP socket，驱动的 connect() 不能用）。密码只写不读。源站必须是公网地址，除非节点开了 --hyperdrive-private-origins。": "Workers query PostgreSQL through each node's connection pool: call env.HYPERDRIVE.query(sql, params) in the script (there is no TCP socket here, so a driver's connect() does not work). The password is write-only. The origin must be a public address unless the node runs with --hyperdrive-private-origins.",
+  "Worker 通过每个节点的连接池查询 PostgreSQL：在脚本里用 env.HYPERDRIVE.query(sql, params)（驱动不能通过这个绑定连接）。密码只写不读。源站必须是公网地址，除非节点开了 --hyperdrive-private-origins。": "Workers query PostgreSQL through each node's connection pool: call env.HYPERDRIVE.query(sql, params) in the script (a driver cannot connect through this binding). The password is write-only. The origin must be a public address unless the node runs with --hyperdrive-private-origins.",
   "编辑 Hyperdrive 配置": "Edit Hyperdrive configuration",
   "添加 Hyperdrive 配置": "Add Hyperdrive configuration",
   "主机": "Host",

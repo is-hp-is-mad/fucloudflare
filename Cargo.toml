@@ -32,10 +32,13 @@ percent-encoding = "2.3.2"
 tower-service = "0.3.3"
 webpki-roots = "1.0.12"
 ring = "0.17.14"
+# the C library under aws-lc-rs (which rustls brings), for WebCrypto: keep it at
+# the version aws-lc-rs asks for, or it is built twice
+aws-lc-sys = { version = "0.47.0", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
-boa_engine = { version = "0.22.0", features = ["fuzz"] }
+boa_engine = { version = "0.22.0", features = ["fuzz", "annex-b", "intl_bundled"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
@@ -48,8 +51,14 @@ maxminddb = { version = "0.33.0", features = ["mmap"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup", "hooks"] }
 base64 = "0.22"
+memchr = "2"
+crc32fast = "1"
 encoding_rs = "0.8"
 libc = "0.2"
+url = "2"
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+lol_html = "3"
 memmap2 = "0.9"
 
 # jemalloc on Linux (glibc and musl): it hands freed memory back to the OS
@@ -64,3 +73,8 @@ lto = "thin"
 # h3 with `:protocol: websocket` (RFC 9220); see vendor/h3/PATCHED.md
 [patch.crates-io]
 h3 = { path = "vendor/h3" }
+boa_engine = { path = "vendor/boa_engine" }
+boa_parser = { path = "vendor/boa_parser" }
+boa_ast = { path = "vendor/boa_ast" }
+boa_string = { path = "vendor/boa_string" }
+regress = { path = "vendor/regress" }

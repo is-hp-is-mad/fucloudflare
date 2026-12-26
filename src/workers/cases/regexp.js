@@ -1,0 +1,27 @@
+// how libraries use regular expressions
+const r = {}; const t = (k, f) => { try { const v = f(); r[k] = v === undefined ? "undefined" : v; } catch (e) { r[k] = String(e); } };
+t("flags", () => [/a/dgimsuy.flags, /a/v.flags, new RegExp(/a/g, "i").flags, new RegExp(/a/g).flags, RegExp(/a/g) === RegExp(/a/g)]);
+t("indices", () => { const m = /(?<y>\d{4})-(?<m>\d\d)?/d.exec("x2026-1"); return [m.indices, m.indices.groups, m.groups, m.index]; });
+t("named", () => "2026-12-26".replace(/(?<y>\d+)-(?<m>\d+)-(?<d>\d+)/, "$<d>/$<m>/$<y> $$ $& $` $' $1 $10 $<z>"));
+t("fnreplace", () => "a1b2".replace(/([a-z])(?<n>\d)/g, (...a) => JSON.stringify(a)));
+t("sticky", () => { const s = /\w/y; const o = []; let m; while ((m = s.exec("ab c"))) o.push(m[0]); return [o, s.lastIndex]; });
+t("split", () => ["a1b2c3".split(/\d/), "a1b2c3".split(/(\d)/, 4), "".split(/x/), "".split(""), "ab".split(/(?:)/u), "a,b,,c".split(","), "😀a".split(""), "test".split(/(?=s)/)]);
+t("matchAll", () => [..."a1b22".matchAll(/([a-z])(\d+)/g)].map((m) => [m[0], m[1], m[2], m.index]));
+t("look", () => ["price $30 €40".match(/(?<=\$)\d+/)[0], "foobar foobaz".match(/foo(?!bar)\w+/)[0], "a.b.c".replace(/(?<!^)\./g, "!")]);
+t("uni", () => ["héllo wörld".match(/\p{L}+/gu), "中文 abc".match(/\p{Script=Han}+/u)[0], "😀x".match(/^.$/u), "😀".match(/^.$/su)[0].length, /\u{1F600}/u.test("😀"), "ǅ".match(/\p{Lt}/u)[0], /^\p{RGI_Emoji}$/v.test("👨‍👩‍👧"), "İ".toLowerCase().length]);
+t("vset", () => [/[\p{L}--[a-z]]/v.test("a"), /[\p{L}--[a-z]]/v.test("é"), /[[a-z]&&[aeiou]]/v.test("b"), /[\q{abc|d}]/v.exec("abc")[0]]);
+t("icase", () => [/[a-z]/i.test("K"), /\u212a/i.test("k"), /\u212a/iu.test("k"), /ß/i.test("ẞ"), /ß/iu.test("ẞ"), /[^x]/i.test("X"), /σ/i.test("ς"), /[\W]/iu.test("S"), /É/i.test("é"), /Я/i.test("я")]);
+t("quant", () => ["aaaa".match(/a{2,3}/)[0], "aaaa".match(/a{2,3}?/)[0], "a{2".match(/a{2/)[0], "x{,3}".match(/x{,3}/)[0], "aaa".match(/(a*)*/)[0], "abab".match(/(?:ab)+$/)[0], /(z)((a+)?(b+)?(c))*/.exec("zaacbbbcac")]);
+t("back", () => [/(a)\1/.test("aa"), /(?<x>a)\k<x>/.test("aa"), /\k<x>/.test("k<x>"), /(?:a|(b))\1c/.test("ac"), /\1(a)/.exec("aa")[0], /\8/.test("8"), /\012/.test("\n")]);
+t("esc", () => [/\cA/.test("\x01"), /\c/.test("\\c"), /[\b]/.test("\b"), /\x4/.test("x4"), /\u{41}/.test("u".repeat(41)), /[\d-x]/.test("-"), /\-/.test("-"), /]/.test("]"), /\_/.test("_")]);
+t("err", () => ["(", "[", "*", "a**", "(?<a>x)(?<a>y)", "\\", "(?<1a>x)", "[b-a]", "a{2,1}", "(?<=a)+", "\\k<b>(?<a>x)"].map((s) => { try { new RegExp(s); return "ok"; } catch (e) { return e.name; } }));
+t("erru", () => ["\\-", "{", "]", "\\c", "[\\d-x]", "\\u{110000}", "\\p{Foo}", "(?=a)*"].map((s) => { try { new RegExp(s, "u"); return "ok"; } catch (e) { return e.name; } }));
+t("dupnamed", () => { const m = /(?<y>\d{4})-x|x-(?<y>\d{4})/.exec("x-2026"); return [m.groups.y, m.slice(1)]; });
+t("mod", () => [/(?i:a)b/.test("Ab"), /(?i:a)b/.test("AB"), /(?-i:a)b/i.test("AB"), /(?s:.)/.test("\n")]);
+t("multi", () => ["a\nb\r\nc".match(/^\w$/gm), "a\nb".replace(/$/gm, ";"), "a\n".match(/a$/)]);
+t("symbols", () => { class R extends RegExp { exec(s) { const m = super.exec(s); if (m) m[0] = m[0].toUpperCase(); return m; } } return ["abc".replace(new R("b"), "[$&]"), new R("b", "g")[Symbol.match]("abcb"), "xay".search(/a/), R[Symbol.species] === R]; });
+t("lastIndex", () => { const g = /a/g; g.lastIndex = 5; return [g.test("aaa"), g.lastIndex, g.test("aaa"), g.lastIndex, "aXa".replace(g, "b"), g.lastIndex]; });
+t("long", () => { const s = "a".repeat(100000) + "b"; return [/^a+b$/.test(s), /^(?:a|b)+$/.test(s), /(a+)+c/.test("a".repeat(18)), s.replace(/a/g, "").length, /^(a|b)*?$/.test(s)]; });
+t("url", () => /^(?:([A-Za-z]+):)?(\/{0,3})([0-9.\-A-Za-z]+)(?::(\d+))?(?:\/([^?#]*))?(?:\?([^#]*))?(?:#(.*))?$/.exec("http://www.ora.com:80/goodparts?q#fragment"));
+t("escapeFn", () => RegExp.escape ? [RegExp.escape("a.b*c/d-e 1"), RegExp.escape("é\n_")] : "none");
+export default { fetch() { return Response.json(r); } };

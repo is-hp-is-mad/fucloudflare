@@ -1,0 +1,6 @@
+.assert "ok"
+.os.3 "/tmp"
+.proc.3 "/"
+.proc.6 []
+.proc.6.0 (nothing)
+.zbad "Error: incorrect header check Z_DATA_ERROR"

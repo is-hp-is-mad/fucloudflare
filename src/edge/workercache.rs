@@ -25,7 +25,6 @@ use crate::expr::ReqInfo;
 use crate::items::WorkerScript;
 use crate::store::{Snapshot, ZoneSnap};
 use bytes::Bytes;
-use http_body_util::BodyExt;
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Response, StatusCode};
 use std::collections::HashMap;
@@ -174,10 +173,24 @@ pub(super) async fn answer(edge: &Arc<Edge>, snap: &Arc<Snapshot>, zone: &ZoneSn
         finish(&mut resp, "DYNAMIC", Some("worker"));
         return Ok(resp);
     }
+    let (decision, mut why) = judge(&info.path, resp.status(), resp.headers(), rule.map_or(&[], |r| &r.cache_key_headers));
+    // one that is not kept goes out as the script makes it: it may be of any size, or have no end
+    let as_it_comes = |resp, label, why: &'static str| {
+        let mut resp = super::as_asked(resp, &method, &conditional);
+        finish(&mut resp, label, Some(why).filter(|w| !w.is_empty()));
+        Ok(resp)
+    };
+    match decision {
+        Decision::Store(_) => {}
+        Decision::Bypass => return as_it_comes(resp, "BYPASS", why),
+        Decision::Dynamic => return as_it_comes(resp, "DYNAMIC", why),
+    }
     let (parts, body) = resp.into_parts();
-    // (a Worker's answer is in memory already, whole)
-    let body = body.collect().await.map_err(|e| EdgeError::new(500, "Worker threw exception", format!("reading the Worker's answer: {e}")))?.to_bytes();
-    let (decision, mut why) = judge(&info.path, parts.status, &parts.headers, rule.map_or(&[], |r| &r.cache_key_headers));
+    let body = match super::whole_or_rest(body, cache::MAX_OBJECT as usize).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(body)) => return as_it_comes(Response::from_parts(parts, body), "BYPASS", "too_large"),
+        Err(e) => return Err(EdgeError::new(500, "Worker threw exception", format!("reading the Worker's answer: {e}"))),
+    };
     let mut answer = cache::Entry {
         status: parts.status,
         headers: parts.headers,
@@ -194,18 +207,12 @@ pub(super) async fn answer(edge: &Arc<Edge>, snap: &Arc<Snapshot>, zone: &ZoneSn
     if !aged {
         resp.headers_mut().remove(header::AGE);
     }
-    match decision {
-        Decision::Store(_) => {
-            let kept = edge.cache.put_since(key, answer, moment);
-            if let Some(not_kept) = kept.why() {
-                (label, why) = ("BYPASS", not_kept);
-            }
-            if let Some(fill) = fill.as_mut().filter(|_| kept.look_again()) {
-                fill.kept();
-            }
-        }
-        Decision::Bypass => label = "BYPASS",
-        Decision::Dynamic => label = "DYNAMIC",
+    let kept = edge.cache.put_since(key, answer, moment);
+    if let Some(not_kept) = kept.why() {
+        (label, why) = ("BYPASS", not_kept);
+    }
+    if let Some(fill) = fill.as_mut().filter(|_| kept.look_again()) {
+        fill.kept();
     }
     finish(&mut resp, label, Some(why).filter(|w| !w.is_empty()));
     Ok(resp)

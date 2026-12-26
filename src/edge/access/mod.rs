@@ -381,7 +381,7 @@ pub async fn gate(edge: &Arc<Edge>, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate 
 }
 
 /// Decide a Worker's `fetch()` to a host of `zone` (crate::edge's
-/// `subrequest_from`), which reaches that host's Worker, cache and origin
+/// `subrequest_stream`), which reaches that host's Worker, cache and origin
 /// without passing the front door [`gate`] stands at. As for a visitor, but
 /// never a sign-in (nobody would follow it): the session is one the
 /// Worker's own visitor brought, its cookie or the `Cf-Access-Jwt-Assertion`
@@ -417,6 +417,16 @@ pub fn gate_subrequest(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str,
         Some(_) => refused(403, "access_denied", "the account signed in here may not open this address"),
         None => refused(401, "access_required", "sign in to this site first"),
     }
+}
+
+/// Whether an application that does not let everyone through covers this address.
+pub fn guards(zone: &ZoneSnap, host: &str, path: &str) -> bool {
+    !zone.access.is_empty()
+        && match app::pick(&zone.access, host, path) {
+            Pick::None => false,
+            Pick::Ambiguous => true,
+            Pick::App(app) => app.decision != BYPASS,
+        }
 }
 
 /// Whether [`gate`] would send this request to a sign-in, which seals with
