@@ -2997,6 +2997,7 @@ fn auth_service_routes() -> Router<Arc<ApiState>> {
         .route("/auth_service/rollback", post(rollback_auth_service))
         // who may sign in to each of its apps, and how (also an agent's, through MCP: crate::mcp_auth)
         .route("/auth_service/clients", get(list_auth_clients).post(create_auth_client))
+        .route("/auth_service/clients/{client_id}", axum::routing::patch(patch_auth_client))
         .route("/auth_service/clients/{client_id}/policy", axum::routing::patch(patch_auth_client_policy))
         .route("/auth_service/clients/{client_id}/secret", post(reset_auth_client_secret))
 }
@@ -3041,6 +3042,8 @@ async fn auth_service_call(st: &Arc<ApiState>, body: Value) -> Result<Value, Api
             "invalid_request" if status == StatusCode::NOT_FOUND => "no such app".to_string(),
             "invalid_request" => "a value is not valid (see the doc)".to_string(),
             "managed_by_fucf" => "fucf keeps this app's secret itself (the panel's single sign-on, Access): a new one would lock it out".to_string(),
+            "invalid_redirect_uri" => "'redirect_uris' takes 1 to 10 https addresses (http only for localhost)".to_string(),
+            "redirect_uri_in_use" => "fucf itself signs in with this app's redirect URIs (the panel's single sign-on, Access): more can be added, none taken away".to_string(),
             "public_client" => "this app has no secret (a public app, signing in with PKCE)".to_string(),
             other => other.to_string(),
         };
@@ -3079,6 +3082,20 @@ async fn create_auth_client(State(st): St, bytes: Bytes) -> ApiResult {
     let mut client = v["client"].clone();
     client["client_secret"] = v["client_secret"].clone();
     ok(client)
+}
+
+/// `PATCH /auth_service/clients/{client_id}`: the redirect URIs of an app that
+/// is there, the whole list. fucf's own apps gain some and lose none.
+async fn patch_auth_client(State(st): St, Path(client_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let Value::Object(b) = body::<Value>(&bytes)? else { return Err(bad("the body must be an object")) };
+    if let Some(k) = b.keys().find(|k| *k != "redirect_uris") {
+        return Err(bad(format!("unknown field '{k}' (known: redirect_uris; who may sign in, and how, is .../policy)")));
+    }
+    let Some(uris) = b.get("redirect_uris").filter(|u| u.as_array().is_some_and(|u| !u.is_empty() && u.iter().all(Value::is_string))) else {
+        return Err(bad("'redirect_uris' is needed: a list of https addresses (http only for localhost)"));
+    };
+    let v = auth_service_call(&st, json!({ "action": "client-update", "id": client_id, "redirect_uris": uris })).await?;
+    ok(v["client"].clone())
 }
 
 /// `POST /auth_service/clients/{client_id}/secret`: a confidential app's new
@@ -13466,6 +13483,28 @@ pub(crate) mod tests {
         let (_, b) = call(&mut app, "GET", apps, vec![]).await;
         assert!(json_of(&b)["result"].as_array().unwrap().iter().any(|c| c["client_id"] == id.as_str()));
         assert!(!String::from_utf8_lossy(&b).contains(&secret), "listed without its secret");
+
+        // its redirect URIs, changed later: the whole list, under the rules of a new app
+        let one = format!("{apps}/{id}");
+        for bad in [json!({}), json!({ "redirect_uris": [] }), json!({ "redirect_uris": "https://a.example.com/cb" }), json!({ "redirect_uris": ["http://a.example.com/cb"] }), json!({ "redirect_uris": (0..11).map(|i| format!("https://a.example.com/{i}")).collect::<Vec<_>>() }), json!({ "redirect_uris": ["https://a.example.com/cb"], "allow_all": true })] {
+            let (sc, b) = call(&mut app, "PATCH", &one, bad.to_string().into_bytes()).await;
+            assert_eq!(sc, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&b));
+        }
+        let (sc, b) = call(&mut app, "PATCH", &one, json!({ "redirect_uris": ["https://probe.example.com/api/oauth_callback"] }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v = json_of(&b)["result"].clone();
+        assert_eq!((v["client_id"].clone(), v["name"].clone(), v["redirect_uris"].clone()), (json!(id), json!("Komari"), json!(["https://probe.example.com/api/oauth_callback"])));
+        let (sc, _) = call(&mut app, "PATCH", &format!("{apps}/nope"), json!({ "redirect_uris": ["https://a.example.com/cb"] }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::NOT_FOUND);
+        // the panel signs in with its own: more may come, none may go
+        let own = dash["redirect_uris"].as_array().unwrap().clone();
+        assert!(!own.is_empty(), "{dash}");
+        let (sc, b) = call(&mut app, "PATCH", &format!("{apps}/dashboard-fucloudflare"), json!({ "redirect_uris": ["https://elsewhere.example.com/cb"] }).to_string().into_bytes()).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&b));
+        let more: Vec<Value> = own.iter().cloned().chain([json!("https://panel2.example.com/client/v4/auth/oauth/callback")]).collect();
+        let (sc, b) = call(&mut app, "PATCH", &format!("{apps}/dashboard-fucloudflare"), json!({ "redirect_uris": more }).to_string().into_bytes()).await;
+        assert_eq!((sc, json_of(&b)["result"]["redirect_uris"].clone()), (StatusCode::OK, json!(more)));
+
         let (sc, b) = call(&mut app, "POST", &format!("{apps}/{id}/secret"), vec![]).await;
         assert_eq!(sc, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         let fresh = json_of(&b)["result"]["client_secret"].as_str().unwrap().to_string();

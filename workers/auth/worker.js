@@ -1347,6 +1347,8 @@ const ERROR_TEXT = {
   oauth_no_cookie: ["这次登录没接上：浏览器回来时没带上开始登录时的记录，可能是在另一个浏览器里打开了登录链接，或者浏览器拦掉了这个网站的 cookie。请在这里重新登录一次。", "This sign-in could not be matched: the browser came back without the note it got when the sign-in started (the link may have opened in another browser, or cookies for this site are blocked). Please sign in again here."],
   oauth_other_browser: ["这次登录是在另一个浏览器或已经过期的页面里开始的，请在这里重新登录一次。", "This sign-in was started in another browser or on a page that has expired. Please sign in again here."],
   admin_only: ["只有管理员可以这样做。", "Only administrators can do this."],
+  invalid_redirect_uri: ["回调地址不对：要 1 到 10 个 https 地址（只有本机可以用 http）。", "Those redirect URIs will not do: 1 to 10 https addresses (http only for this machine)."],
+  redirect_uri_in_use: ["这是 fucf 自己的应用，登录要用到现有的回调地址：可以添加，不能去掉。", "This is one of fucf's own apps, and signing in uses the redirect URIs it has: more can be added, none taken away."],
   last_admin: ["至少要保留一位管理员。", "At least one administrator must remain."],
   invalid_code: ["验证码不对，或已经用过。", "That code is wrong or was already used."],
   mfa_locked: ["错误次数太多，请 15 分钟后再试。", "Too many wrong tries. Try again in 15 minutes."],
@@ -1932,8 +1934,7 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     </div>`).join("") || `<p class="empty">${t("还没有用户。", "No users yet.")}</p>`;
 
   const clientRows = clients.map((c) => {
-    let uris = [];
-    try { uris = JSON.parse(c.redirect_uris || "[]"); } catch (e) {}
+    const uris = redirectsOf(c);
     const builtin = c.client_id === BUILTIN_CLIENT;
     return `
     <div class="row">
@@ -1941,7 +1942,8 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
         <small><span class="mono">${escapeHtml(c.client_id)}</span> · ${escapeHtml(c.scopes)}</small>
         <small class="mono">${uris.map(escapeHtml).join("<br>")}</small>
         ${policySummary(c, users.filter((u) => u.role === "admin"))}</div>
-      <div style="display:flex;gap:6px"><button type="button" class="sm" data-act="policy-edit" data-id="${escapeHtml(c.client_id)}">${t("访问与登录", "Access & sign-in")}</button>
+      <div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="sm" data-act="policy-edit" data-id="${escapeHtml(c.client_id)}">${t("访问与登录", "Access & sign-in")}</button>
+      <button type="button" class="sm" data-act="uris-edit" data-id="${escapeHtml(c.client_id)}">${t("回调地址", "Redirect URIs")}</button>
       ${skipCounts[c.client_id] ? `<button type="button" class="sm" data-act="client-skips-clear" data-id="${escapeHtml(c.client_id)}" title="${escapeHtml(t("清除后，所有浏览器下次登录这个应用都会重新询问。", "Cleared, every browser is asked again next time."))}">${t(`清除记住的授权（${skipCounts[c.client_id]}）`, `Clear remembered (${skipCounts[c.client_id]})`)}</button>` : ""}
       ${c.client_secret_hash && !FUCF_CLIENTS.includes(c.client_id) ? `<button type="button" class="sm" data-act="client-secret-reset" data-id="${escapeHtml(c.client_id)}">${t("重新生成密钥", "New secret")}</button>` : ""}
       ${builtin ? "" : `<button type="button" class="outbad sm" data-act="client-delete" data-id="${escapeHtml(c.client_id)}">${t("删除", "Delete")}</button>`}</div>
@@ -1972,7 +1974,8 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
     const p = clientPolicy(c);
     return [c.client_id, { name: c.name, allow_all: p.allowAll, allow_list: p.allowList, allow_url: p.allowUrl, has_auth: p.hasAllowUrlAuth,
       login_methods: p.loginMethods, mfa_policy: p.mfa, mfa_methods: p.mfaMethods, passkey_skips_mfa: p.passkeySkips,
-      trusted: Number(c.trusted) === 1, consent: p.consent, builtin: c.client_id === BUILTIN_CLIENT }];
+      trusted: Number(c.trusted) === 1, consent: p.consent, builtin: c.client_id === BUILTIN_CLIENT,
+      redirect_uris: redirectsOf(c), fucf: FUCF_CLIENTS.includes(c.client_id) }];
   }));
   const consentRadios = (name) => [
     ["ask", t("每次授权都问，用户可选“在这个浏览器上记住”（默认）", "Ask on every authorization; users may tick \u201cremember in this browser\u201d (default)")],
@@ -1981,6 +1984,15 @@ function renderAdminPage({ me, users, clients, providers, envProviders, signInPr
   ].map(([v, label]) => `<label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="radio" name="${name}" value="${v}"${v === "ask" ? " checked" : ""} style="width:auto;height:auto"> ${label}</label>`).join("");
   const check = (id, label, extra = "") => `<label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="checkbox" id="${id}" ${extra} style="width:auto;height:auto"> ${label}</label>`;
   const provChecks = (prefix) => signInProviders.map((pv) => check(`${prefix}-oauth-${escapeHtml(pv.id)}`, escapeHtml(pv.name), `data-m="oauth:${escapeHtml(pv.id)}" class="${prefix}-m"`)).join("");
+  const urisForm = `
+    <form id="uris-form" class="hidden" style="padding:8px 0 16px">
+      <h3 id="uris-title" style="margin:0 0 6px"></h3>
+      <label for="uris-list">${t("回调地址（每行一个，最多 10 个，要 https；本机测试可用 http://localhost）", "Redirect URIs (one per line, at most 10, https; http://localhost for testing)")}</label>
+      <textarea id="uris-list" rows="4" required style="width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);color:var(--fg);font:13px/1.5 var(--mono)"></textarea>
+      <small style="display:block;color:var(--sub)">${t("要和应用自己用的回调地址一字不差。去掉的地址立即不能用来登录，已经登录的不受影响。", "Each must be exactly the address the app itself uses. One taken away stops working for sign-ins at once; who is signed in already stays so.")}</small>
+      <small id="uris-fucf" class="hidden" style="display:block;color:var(--sub)">${t("这是 fucf 自己的应用，面板或 Access 的登录要用到现有的地址：可以添加，不能去掉。", "This is one of fucf's own apps, and the panel's or Access's sign-in uses the addresses it has: more can be added, none taken away.")}</small>
+      <div style="display:flex;gap:8px;margin-top:14px"><button type="submit" class="pri">${t("保存", "Save")}</button><button type="button" data-act="uris-cancel">${t("取消", "Cancel")}</button></div>
+    </form>`;
   const policyForm = `
     <form id="policy-form" class="hidden" style="padding:8px 0 16px">
       <h3 id="pol-title" style="margin:0 0 6px"></h3>
@@ -2051,6 +2063,7 @@ ${qrRequests ? renderQrWaiting(qrRequests, true) : ""}
       ${consentRadios("c-consent")}
       <div style="display:flex;gap:8px;margin-top:14px"><button type="submit" class="pri">${t("创建", "Create")}</button><button type="button" data-act="client-cancel">${t("取消", "Cancel")}</button></div>
     </form>
+    ${urisForm}
     ${policyForm}
     ${clientRows}
   </div>
@@ -2120,7 +2133,7 @@ ${qrRequests ? renderQrWaiting(qrRequests, true) : ""}
     return d;
   }
   var $ = function(id) { return document.getElementById(id); };
-  var pf = $("provider-form"), cf = $("client-form"), polf = $("policy-form");
+  var pf = $("provider-form"), cf = $("client-form"), polf = $("policy-form"), urif = $("uris-form");
   function ticked(cls) { return Array.prototype.filter.call(document.querySelectorAll("." + cls), function(x) { return x.checked; }).map(function(x) { return x.getAttribute("data-m"); }); }
   function tick(cls, list) { Array.prototype.forEach.call(document.querySelectorAll("." + cls), function(x) { x.checked = list.indexOf(x.getAttribute("data-m")) >= 0; }); }
   function fillPolicy(id) {
@@ -2146,6 +2159,18 @@ ${qrRequests ? renderQrWaiting(qrRequests, true) : ""}
       allow_url: $("pol-url").value.trim(), allow_url_auth: $("pol-auth").value,
       login_methods: ticked("lm-m"), mfa_policy: mfa ? mfa.value : "off", mfa_methods: ticked("mm-m"), passkey_skips_mfa: $("pol-pk-skip").checked,
       consent: picked("pol-consent") || "always" });
+    if (d) location.reload();
+  };
+  function fillUris(id) {
+    var p = POLICY[id]; if (!p) return;
+    urif.dataset.id = id; $("uris-title").textContent = p.name;
+    $("uris-list").value = p.redirect_uris.join("\\n");
+    $("uris-fucf").classList.toggle("hidden", !p.fucf);
+    urif.classList.remove("hidden"); urif.scrollIntoView(); $("uris-list").focus();
+  }
+  urif.onsubmit = async function(e) {
+    e.preventDefault();
+    var d = await call({ action: "client-update", id: urif.dataset.id, redirect_uris: $("uris-list").value.split(/\\s+/).filter(Boolean) });
     if (d) location.reload();
   };
   function fillProvider(v, editing) {
@@ -2195,6 +2220,8 @@ ${qrRequests ? renderQrWaiting(qrRequests, true) : ""}
     else if (act === "email-remove") { if (confirm(L("删除这个邮箱？如果它是主要邮箱，会换成这个用户的另一个邮箱。", "Remove this address? If it is the primary one, another of the user's addresses takes its place."))) if (await call({ action: "email-remove", id: id, email: b.getAttribute("data-email") })) location.reload(); }
     else if (act === "email-add") { var em = prompt(L("要添加的邮箱（会标为已验证，请先确认它属于这个用户）", "Address to add (it is marked verified: make sure it is this user's)")); if (em && em.trim()) if (await call({ action: "email-add", id: id, email: em.trim() })) location.reload(); }
     else if (act === "user-reset-mfa") { if (confirm(L("关闭这个用户的两步验证？他们可以之后重新设置。", "Turn off this user's two-step verification? They can set it up again."))) if (await call({ action: "user-reset-mfa", id: id })) location.reload(); }
+    else if (act === "uris-edit") fillUris(id);
+    else if (act === "uris-cancel") urif.classList.add("hidden");
     else if (act === "client-new") { cf.classList.remove("hidden"); $("c-name").focus(); }
     else if (act === "client-cancel") cf.classList.add("hidden");
     else if (act === "client-skips-clear") { if (confirm(L("清除这个应用在所有浏览器上记住的授权？之后每个人登录它都会重新询问。", "Clear what every browser remembered for this app? Everyone is asked again next time."))) { if (await call({ action: "client-skips-clear", id: id })) location.reload(); } }
@@ -2255,24 +2282,38 @@ function validUrl(v, allowLocalHttp) {
   } catch (e) { return false; }
 }
 
-// A call fucf itself makes for its API and MCP (GET /client/v4/auth_service/clients and PATCH
-// .../clients/{id}/policy): the key is a variable that fucf sets for that one run of the script
+// A call fucf itself makes for its API and MCP (/client/v4/auth_service/clients and what
+// is below it): the key is a variable that fucf sets for that one run of the script
 // and never otherwise (an administrator cannot set it), so no visitor can present it.
 function internalCall(request, env) {
   const key = env.FUCF_INTERNAL_KEY;
   const got = request.headers.get("x-fucf-internal");
   return typeof key === "string" && key.length >= 32 && !!got && timingSafeEqual(String(got), key);
 }
-const INTERNAL_ACTIONS = ["clients-list", "client-policy", "client-create", "client-secret-reset"];
-// apps whose secret fucf itself keeps (the panel's single sign-on, Access): a new one here would lock it out
+const INTERNAL_ACTIONS = ["clients-list", "client-policy", "client-create", "client-update", "client-secret-reset"];
+// apps fucf itself signs in with (the panel's single sign-on, Access): a new
+// secret, or a redirect URI taken away, would lock it out
 const FUCF_CLIENTS = ["dashboard-fucloudflare", "fucf-access"];
+
+// The redirect URIs an app is registered with; none for no app.
+function redirectsOf(c) {
+  try {
+    const uris = JSON.parse((c && c.redirect_uris) || "[]");
+    return Array.isArray(uris) ? uris : [];
+  } catch { return []; }
+}
+
+// The redirect URIs an administrator gives an app, each once: 1 to 10, https
+// (or http to this machine). null when they are not that.
+function redirectsGiven(v) {
+  const uris = Array.isArray(v) ? [...new Set(v.map(String))] : [];
+  return uris.length && uris.length <= 10 && uris.every((u) => validUrl(u, true)) ? uris : null;
+}
 
 function clientView(c, admins) {
   const p = clientPolicy(c);
-  let uris = [];
-  try { uris = JSON.parse(c.redirect_uris || "[]"); } catch { uris = []; }
   return {
-    client_id: c.client_id, name: c.name, redirect_uris: uris, trusted: !!c.trusted, consent: p.consent, created_at: c.created_at,
+    client_id: c.client_id, name: c.name, redirect_uris: redirectsOf(c), trusted: !!c.trusted, consent: p.consent, created_at: c.created_at,
     allow_all: p.allowAll, allow_list: p.allowList, allow_url: p.allowUrl, allow_url_auth: p.hasAllowUrlAuth,
     login_methods: p.loginMethods, mfa_policy: p.mfa, mfa_methods: p.mfaMethods, passkey_skips_mfa: p.passkeySkips,
     admins_not_listed: adminsUnlisted(c, admins),
@@ -2326,8 +2367,9 @@ async function handleAdminApi(request, env, url) {
     }
     case "client-create": {
       const name = String(body.name || "").trim().slice(0, 80);
-      const uris = Array.isArray(body.redirect_uris) ? body.redirect_uris.map(String) : [];
-      if (!name || !uris.length || uris.length > 10 || !uris.every((u) => validUrl(u, true))) return jsonResponse({ error: "invalid_request" }, 400);
+      if (!name) return jsonResponse({ error: "invalid_request" }, 400);
+      const uris = redirectsGiven(body.redirect_uris);
+      if (!uris) return jsonResponse({ error: "invalid_redirect_uri" }, 400);
       const scopes = String(body.scopes || "openid profile email").split(/\s+/).filter((x) => /^[a-z_:.]{1,40}$/.test(x)).join(" ") || "openid";
       if (body.consent !== undefined && !CONSENT_MODES.includes(body.consent)) return jsonResponse({ error: "invalid_request" }, 400);
       const consent = body.consent !== undefined ? body.consent : (body.trusted ? "skip" : "ask");
@@ -2338,6 +2380,18 @@ async function handleAdminApi(request, env, url) {
       if (consent === "always") await db.prepare("UPDATE oauth_clients SET consent_mode = 'always' WHERE client_id = ?").bind(clientId).run();
       const made = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(clientId).first();
       return jsonResponse({ ok: true, client_id: clientId, client_secret: secret, client: clientView(made, await adminsWithEmails(env)) });
+    }
+    // the redirect URIs of an app that is there, the whole list. fucf's own
+    // apps only gain some: it signs in with those they have.
+    case "client-update": {
+      const existing = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(id).first();
+      if (!existing) return jsonResponse({ error: "invalid_request" }, 404);
+      const uris = redirectsGiven(body.redirect_uris);
+      if (!uris) return jsonResponse({ error: "invalid_redirect_uri" }, 400);
+      if (FUCF_CLIENTS.includes(id) && !redirectsOf(existing).every((u) => uris.includes(u))) return jsonResponse({ error: "redirect_uri_in_use" }, 403);
+      const list = JSON.stringify(uris);
+      await db.prepare("UPDATE oauth_clients SET redirect_uris = ? WHERE client_id = ?").bind(list, id).run();
+      return jsonResponse({ ok: true, client: clientView(Object.assign({}, existing, { redirect_uris: list }), await adminsWithEmails(env)) });
     }
     // a confidential app's new secret, answered this once; the old one stops
     // working at once (only its hash was kept, so it cannot be shown again)
@@ -3376,9 +3430,7 @@ async function handleAuthorize(request, env, url) {
     if (!client) {
       return jsonResponse({ error: "unauthorized_client", error_description: "Unknown client_id" }, 400);
     }
-    let allowedRedirects = [];
-    try { allowedRedirects = JSON.parse(client.redirect_uris); } catch (_) {}
-    if (!allowedRedirects.includes(redirectUri)) {
+    if (!redirectsOf(client).includes(redirectUri)) {
       return jsonResponse({ error: "invalid_request", error_description: "redirect_uri not registered" }, 400);
     }
     if (responseType !== "code") {
@@ -3434,6 +3486,10 @@ async function handleAuthorize(request, env, url) {
   const session = await getSession(request, env, kept ? pendingId : "");
   const once = !!(session && session.sess.once);
   const client = await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(params.client_id).first();
+  // the address was taken off the app while the request waited
+  if (kept && !redirectsOf(client).includes(params.redirect_uri)) {
+    return jsonResponse({ error: "invalid_request", error_description: "redirect_uri not registered" }, 400);
+  }
   const appName = (client && client.name) || "";
   const allowed = client ? clientPolicy(client).loginMethods : [];
   const errorBack = (error) => {
@@ -3535,6 +3591,10 @@ async function handleAuthorizeConsent(request, env, url) {
   const pending = await env.AUTH_KV.get("pending_auth:" + pendingId, { type: "json" });
   if (!pending) return jsonResponse({ error: "invalid_request", error_description: "expired pending_id" }, 400);
   const consentClient = await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(pending.client_id).first();
+  // the address was taken off the app while the page was open
+  if (!redirectsOf(consentClient).includes(pending.redirect_uri)) {
+    return jsonResponse({ error: "invalid_request", error_description: "redirect_uri not registered" }, 400);
+  }
   if (!(await answersRelogin(pending, session)) || (await policyGate(env, consentClient, session))) {
     return jsonResponse({ error: "access_denied", redirect: "/authorize?pending=" + encodeURIComponent(pendingId) }, 403);
   }

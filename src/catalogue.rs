@@ -420,6 +420,7 @@ routes! {
         POST "/auth_service/rollback" "Give the host back to the Worker the provider was migrated from";
         GET "/auth_service/clients" "The provider's apps, with who may sign in to each and how";
         POST "/auth_service/clients" "Register an app (OAuth / OIDC client); a confidential one's secret is answered this once";
+        PATCH "/auth_service/clients/{client_id}" "Change an app's redirect URIs (the whole list)";
         POST "/auth_service/clients/{client_id}/secret" "A confidential app's new secret, answered this once (the old one stops working)";
         PATCH "/auth_service/clients/{client_id}/policy" "Change who may sign in to one app (list, URL), with which methods and second step";
     }
