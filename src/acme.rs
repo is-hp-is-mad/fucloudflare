@@ -359,10 +359,26 @@ impl Acme {
                 tracing::warn!("ACME: validating although {} did not confirm the challenge", missing.join(", "));
             }
             // accelerate nodes fetch it themselves, within moments
-            if self.edge.store.snapshot().nodes.iter().any(|n| n.role.eq_ignore_ascii_case("accelerate")) {
+            let snap = self.edge.store.snapshot();
+            let accelerate = |name: &str| snap.nodes.iter().any(|n| n.name == name && n.role.eq_ignore_ascii_case("accelerate"));
+            if snap.nodes.iter().any(|n| accelerate(&n.name)) {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            return;
+            // a full node this one does not push to says so in its own report
+            let pushed = sync.peer_nodes().await;
+            let deadline = Instant::now() + self.sync_timeout;
+            loop {
+                let version = self.edge.store.version();
+                let others: Vec<String> = self.fleet.lagging(&version).into_iter().filter(|n| !pushed.contains(n) && !accelerate(n)).collect();
+                if others.is_empty() {
+                    return;
+                }
+                if Instant::now() > deadline {
+                    tracing::warn!("ACME: validating although {} did not say it has the challenge", others.join(", "));
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
         }
         let version = self.edge.store.version();
         let deadline = Instant::now() + self.sync_timeout;
@@ -594,9 +610,10 @@ impl Acme {
             let _ = store.set_challenges_async(None, Vec::new()).await;
         }
         // a zone whose domain has not been seen handed over proves nothing to a CA yet
-        let waiting: std::collections::HashSet<String> = store.list_zones().into_iter().filter(|z| z.waiting()).map(|z| z.id).collect();
+        // (an administrator's goes on renewing what it was issued before)
+        let waiting: std::collections::HashMap<String, bool> = store.list_zones().into_iter().filter(|z| z.waiting()).map(|z| (z.id, z.restricted_origins)).collect();
         for pack in store.all_packs() {
-            if waiting.contains(&pack.meta.zone_id) || !due(&pack, unix_now()) {
+            if waiting.get(&pack.meta.zone_id).is_some_and(|users| *users || pack.certificate.is_empty()) || !due(&pack, unix_now()) {
                 continue;
             }
             if !self.claim(&me, &preferred, &pack.meta.id).await {

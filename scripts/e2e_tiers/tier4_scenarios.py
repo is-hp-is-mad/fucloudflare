@@ -15,7 +15,7 @@ import time
 import urllib.parse
 from typing import Any
 
-from . import TestContext, register_test
+from . import TestContext, plain_origin, register_test
 from .harness import (
     ClusterHarness,
     ContractConfig,
@@ -57,6 +57,7 @@ def t4_001(ctx: TestContext) -> None:
         # 2. Configure zone + DNS + WAF + Worker (KV + D1 + Cron) + LocalProxyRule + Hy2 fallback
         z = c.api("peer_a", "POST", "/zones", {"name": "prod.test"}, token=tok)[1]["result"]
         zid = z["id"]
+        plain_origin(c, zid, token=tok)
         c.api("peer_a", "POST", f"/zones/{zid}/dns_records", {"type": "A", "name": "@", "content": "127.0.0.1", "proxied": True}, token=tok)
         c.api("peer_a", "POST", f"/zones/{zid}/origin_rules", {"expression": "", "origin_port": ctx.origin1.port}, token=tok)
         kv_id = c.api("peer_a", "POST", ContractConfig.KV_NAMESPACES_PATH, {"title": "prod-kv"}, token=tok)[1]["result"]["id"]

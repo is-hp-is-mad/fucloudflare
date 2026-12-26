@@ -701,13 +701,13 @@ impl Resolver {
             }
             return self.answer_base(&snap, base, qname, qtype, &edges, resp);
         }
-        let z = snap.dns_zone(qname);
-        if z.is_none_or(|z| z.zone.waiting()) {
-            // asked about a zone that waits: its domain may have been handed over just now
-            if let Some(waiting) = snap.waiting_zone(qname) {
-                crate::zonecheck::asked(&waiting.zone.id);
-            }
+        // asked about a zone that waits: its domain may have been handed over just now
+        let served = snap.find_zone(qname);
+        if let Some(waiting) = snap.waiting_zone(qname).filter(|w| served.is_none_or(|z| w.zone.name.len() > z.zone.name.len())) {
+            crate::zonecheck::asked(&waiting.zone.id);
         }
+        // (of a user's, before it is known to be theirs, only what a registry asks for)
+        let z = snap.dns_zone(qname).filter(|z| !(z.zone.waiting() && z.zone.restricted_origins) || qname == z.zone.name && matches!(qtype, rtype::SOA | rtype::NS));
         let Some(z) = z else {
             resp.rcode = rcode::REFUSED; // not authoritative, and we never recurse
             return;
@@ -1077,7 +1077,23 @@ mod tests {
         // a user's, before anybody looked where the domain leads: not answered
         let theirs = r.store.create_zone_owned_async("theirs.com", "full", Some("u1".into()), true).await.unwrap();
         r.store.create_record(&theirs.id, rec("www", "A", "192.0.2.78")).unwrap();
+        assert_eq!(ask(&r, "theirs.com", rtype::SOA).rcode as u16, rcode::REFUSED);
+        // once it is seen to be elsewhere: what a registry asks for before it takes a change, and no more
+        let seen = |names: &[&str]| crate::zonecheck::parent::Seen::Names { names: names.iter().map(|n| n.to_string()).collect(), ours: vec![], above: None, missing: false, unsure: false };
+        let fleet = r.store.name_servers();
+        r.store.zone_seen_async(&theirs.id, fleet, seen(&["a.registrar-dns.com"]), crate::acme::unix_now()).await.unwrap();
+        assert_eq!((ask(&r, "theirs.com", rtype::SOA).an, ask(&r, "theirs.com", rtype::NS).an > 0), (1, true));
         assert_eq!(ask(&r, "www.theirs.com", rtype::A).rcode as u16, rcode::REFUSED);
+        assert_eq!(ask(&r, "_acme-challenge.theirs.com", rtype::TXT).rcode as u16, rcode::REFUSED);
+
+        // below a zone that is served here by CNAME only, it answers for itself; below a full one it is that zone's
+        let outer = r.store.create_zone_as("outer.com", "partial").unwrap();
+        r.store.create_record(&outer.id, rec("www", "A", "192.0.2.80")).unwrap();
+        let inner = r.store.create_zone_owned_async("shop.outer.com", "full", None, false).await.unwrap();
+        assert!(inner.waiting());
+        r.store.create_record(&inner.id, rec("www", "A", "192.0.2.81")).unwrap();
+        assert!(contains(&ask(&r, "www.shop.outer.com", rtype::A), &[192, 0, 2, 81]));
+        assert!(contains(&ask(&r, "www.outer.com", rtype::A), &[192, 0, 2, 80]));
     }
 
     #[test]

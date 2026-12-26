@@ -21,22 +21,23 @@
 //! the first hour and less often later ([`every`]), and anybody who may
 //! change the zone can ask for a look now.
 //!
-//! **A zone that was active** is looked at a few times a day. Only an answer
+//! **A zone that is active** is looked at a few times a day. Only an answer
 //! that names none of the fleet's servers counts against it, never a lookup
-//! that failed; when that has been so for [`MOVED_AFTER`] the zone is
-//! `moved`. An administrator's zone is served all the same (it may be behind
-//! name servers of another name, or the hidden primary of others): `moved`
-//! only says so. A user's stops being served, as somebody else may have the
-//! domain now.
+//! that failed, and it is only said ([`Activation::away_since`]): the zone
+//! may be behind name servers of another name, or the hidden primary of
+//! others. One kind stops being served (`moved`) when that has been so for
+//! [`MOVED_AFTER`]: a user's zone that a look made active, as somebody else
+//! may have the domain now. Zones from before zones waited never do.
 //!
 //! **Zones of users who are not administrators** (`restricted_origins`). The
-//! fleet gives every zone the same name servers, so for a domain that
-//! named them before the zone was added (left over from a zone deleted since,
-//! say) the delegation does not say who asked for it. Such a zone answers no
-//! DNS and becomes active only when its delegation is changed to exactly the
-//! two name servers it is told ([`Activation::proof`]), or when an
-//! administrator says so. A zone nobody verified within [`YIELD_AFTER`] no
-//! longer keeps others from adding the domain.
+//! fleet has the same name servers for everybody, so a delegation to them
+//! does not say who asked for it. Such a zone becomes active only when its
+//! domain is changed to exactly the two name servers it is told
+//! ([`Activation::proof`]; another pair than a domain that leads here already
+//! names), or when an administrator says so. While it waits only its SOA and
+//! NS are answered, and nothing at all when the domain led here before. A
+//! zone nobody verified within [`YIELD_AFTER`] is deleted when somebody else
+//! adds the domain.
 //!
 //! **Not asked.** A zone below an active one of the same owner here is active
 //! at once (the fleet answers for it already); so is every zone where the
@@ -68,8 +69,11 @@ pub const YIELD_AFTER: i64 = 7 * DAY;
 /// A zone of a user is no longer looked at by itself after so long, and its
 /// DNS is not answered; a look asked for by hand starts over.
 pub const GIVE_UP_AFTER: i64 = 28 * DAY;
-/// An active zone whose parent names none of the fleet's name servers for so long is `moved`.
+/// A user's zone that was verified once, and whose parent names none of the
+/// fleet's name servers for so long, is `moved`: not served any more.
 pub const MOVED_AFTER: i64 = 7 * DAY;
+/// What is found is written down again only so many seconds later, when nothing else comes of it.
+const FOUND_KEPT: i64 = 60;
 /// Where a CNAME zone of a user shows that the domain is theirs.
 pub const TXT_LABEL: &str = "_fucf-verify";
 
@@ -85,6 +89,8 @@ const BY_HAND_WITHIN: Duration = Duration::from_secs(600);
 /// Zones the leader looks at in one round, and the time between rounds.
 const PER_ROUND: usize = 8;
 const ROUND: Duration = Duration::from_secs(20);
+/// A node that hears from none of its peers for so long goes by what it has.
+const PULL_WITHIN: Duration = Duration::from_secs(90);
 
 /// What is known of a zone's delegation, kept with the zone. Written only
 /// when it changes, so that looking costs the fleet no configuration change.
@@ -138,10 +144,9 @@ fn secs(at: &str) -> Option<i64> {
 
 impl Zone {
     /// Waits for its domain to be seen handed to the fleet: not served.
-    /// Anything but the two states written here counts as active, and an
-    /// administrator's zone that was active once stays so.
+    /// Anything but the two states written here counts as active.
     pub fn waiting(&self) -> bool {
-        self.kind != "cert" && (self.status == PENDING || self.status == MOVED && self.restricted_origins)
+        self.kind != "cert" && (self.status == PENDING || self.status == MOVED)
     }
 
     /// Whether the fleet serves the zone (a certificate-only one never is).
@@ -208,7 +213,8 @@ pub fn begin(d: &Data, z: &mut Zone, names: &[String]) {
     }
     z.status = PENDING.into();
     let txt = if z.kind == "partial" { format!("fucf-verify={}", uuid::Uuid::new_v4().simple()) } else { String::new() };
-    z.activation = Some(Activation { since: crate::store::now(), txt, ..Default::default() });
+    let proof = if z.kind == "full" && guarded { proof_for(&z.id, names, &[]) } else { Vec::new() };
+    z.activation = Some(Activation { since: crate::store::now(), txt, proof, ..Default::default() });
 }
 
 /// The zone was given another kind. One that is served goes on being served:
@@ -231,9 +237,9 @@ fn same(a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && a.iter().all(|x| b.contains(x))
 }
 
-/// Two of the fleet's name servers for a zone whose domain led here before it
-/// was added: another set than the parent names now, picked by the zone's id
-/// so that two zones are not told the same.
+/// Two of the fleet's name servers for a user's zone: another set than the
+/// parent names now, picked by the zone's id so that two zones of one name
+/// are mostly not told the same.
 fn proof_for(id: &str, names: &[String], found: &[String]) -> Vec<String> {
     let mut pairs: Vec<Vec<String>> = Vec::new();
     for (i, a) in names.iter().enumerate() {
@@ -266,7 +272,7 @@ pub fn judge(d: &Data, z: &Zone, names: &[String], seen: &Seen, now: i64) -> Opt
             activate(d, &mut next, &mut a, &stamp);
         }
         Seen::Names { .. } if z.kind != "full" => return None,
-        Seen::Names { names: found, ours, above, .. } => {
+        Seen::Names { names: found, ours, above, unsure, .. } => {
             let any = !ours.is_empty() || above.is_some();
             if z.waiting() {
                 if a.since.is_empty() {
@@ -292,18 +298,18 @@ pub fn judge(d: &Data, z: &Zone, names: &[String], seen: &Seen, now: i64) -> Opt
                     }
                     if a.first.is_none() {
                         (a.first, a.first_ours) = (Some(found.clone()), any);
-                    }
-                    if !a.first_ours {
-                        if ours.len() >= need(names) {
-                            activate(d, &mut next, &mut a, &stamp);
+                        if any {
+                            // it leads here already: what it names says nothing, another pair is told
+                            a.proof.clear();
                         }
-                    } else if !a.proof.is_empty() && same(&a.proof, found) && same(ours, found) {
+                    }
+                    if !a.proof.is_empty() && same(&a.proof, found) && same(ours, found) {
                         activate(d, &mut next, &mut a, &stamp);
                     } else {
                         if a.proof.is_empty() || a.proof.iter().any(|p| !names.contains(p)) {
                             a.proof = if above.is_some() { Vec::new() } else { proof_for(&z.id, names, found) };
                         }
-                        a.hold = if a.proof.is_empty() { "admin" } else { "proof" }.into();
+                        a.hold = if a.proof.is_empty() { "admin" } else if a.first_ours { "proof" } else { "" }.into();
                     }
                 }
             } else if any || inside(d, &z.name, z.owner.as_deref(), guarded).is_some() {
@@ -311,26 +317,31 @@ pub fn judge(d: &Data, z: &Zone, names: &[String], seen: &Seen, now: i64) -> Opt
                     (a.found, a.ours, a.above, a.found_on) = (Some(found.clone()), ours.clone(), above.clone().unwrap_or_default(), stamp.clone());
                 }
                 a.away_since.clear();
-                if z.status == MOVED {
-                    next.status = ACTIVE.into();
-                }
+            } else if *unsure {
+                // (one of the names may be the fleet's under another name)
+                return None;
             } else {
                 (a.found, a.ours, a.above) = (Some(found.clone()), Vec::new(), String::new());
                 if a.away_since.is_empty() {
                     (a.away_since, a.found_on) = (stamp.clone(), stamp.clone());
-                } else if z.status != MOVED && secs(&a.away_since).is_some_and(|t| now - t >= MOVED_AFTER) {
+                } else if guarded && !a.activated_on.is_empty() && secs(&a.away_since).is_some_and(|t| now - t >= MOVED_AFTER) {
+                    // from here on it waits like a new one, for the same owner to come back
                     next.status = MOVED.into();
-                    if guarded {
-                        // from here on it waits like a new one, for the same owner to come back
-                        (a.since, a.first, a.first_ours, a.proof) = (stamp.clone(), Some(found.clone()), false, Vec::new());
-                        a.hold.clear();
-                    }
+                    (a.since, a.first, a.first_ours, a.proof) = (stamp.clone(), Some(found.clone()), false, proof_for(&z.id, names, found));
+                    a.hold.clear();
                 }
             }
         }
     }
     if z.activation.is_none() && a == Activation::default() {
         return (next.status != z.status).then_some(next);
+    }
+    if let Some(old) = z.activation.as_ref().filter(|_| next.status == z.status) {
+        // a domain whose name servers are others at every look is not worth a write each time
+        let same_but_found = Activation { found: a.found.clone(), ours: a.ours.clone(), above: a.above.clone(), found_on: a.found_on.clone(), ..old.clone() } == a;
+        if same_but_found && secs(&old.found_on).is_some_and(|t| (0..FOUND_KEPT).contains(&(now - t))) {
+            return None;
+        }
     }
     next.activation = Some(a);
     (next.status != z.status || next.activation != z.activation).then_some(next)
@@ -406,6 +417,7 @@ pub fn view(z: &Zone, names: &[String]) -> Value {
         "txt_record": if a.txt.is_empty() || !z.waiting() { Value::Null } else { json!({ "name": format!("{TXT_LABEL}.{}", z.name), "content": a.txt }) },
         "yields_on": if z.waiting() && z.restricted_origins { secs(&a.since).map_or(Value::Null, |t| json!(crate::store::rfc3339(t + YIELD_AFTER))) } else { Value::Null },
         "away_since": text(&a.away_since),
+        "stops_on": if !z.waiting() && z.restricted_origins && !a.activated_on.is_empty() { secs(&a.away_since).map_or(Value::Null, |t| json!(crate::store::rfc3339(t + MOVED_AFTER))) } else { Value::Null },
         "activated_on": text(&a.activated_on),
         "skipped": a.skipped,
     })
@@ -439,11 +451,15 @@ pub struct ZoneCheck {
     /// Looks under way at once.
     gate: tokio::sync::Semaphore,
     by_hand: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// Off while this node may still hold its configuration from before it
+    /// was last stopped: what it made of a zone would take the place of what
+    /// was done to it since.
+    ready: std::sync::atomic::AtomicBool,
 }
 
 impl ZoneCheck {
     pub fn new(store: Arc<Store>, parent: Arc<dyn Parent>) -> Self {
-        ZoneCheck { store, parent, slots: Mutex::default(), gate: tokio::sync::Semaphore::new(4), by_hand: Mutex::default() }
+        ZoneCheck { store, parent, slots: Mutex::default(), gate: tokio::sync::Semaphore::new(4), by_hand: Mutex::default(), ready: true.into() }
     }
 
     /// The names a parent may name for this zone: the fleet's, and those the
@@ -480,6 +496,9 @@ impl ZoneCheck {
             }
             slots.entry(zone_id.to_string()).or_default().clone()
         };
+        if !self.ready.load(std::sync::atomic::Ordering::Relaxed) {
+            return Some(Look { at: chrono::Utc::now().timestamp(), result: Err("this node has just started: try again in a minute".into()) });
+        }
         let mut last = slot.lock().await;
         if let Some((at, look)) = last.as_ref().filter(|(at, _)| at.elapsed() < memo) {
             let _ = at;
@@ -511,9 +530,27 @@ impl ZoneCheck {
         self.look(zone_id, MEMO).await
     }
 
+    /// Hold back every look until `pulled` (this node has its peers' newest
+    /// configuration), or until it is plain that none of them answers.
+    pub fn wait_for(self: &Arc<Self>, pulled: Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.ready.store(false, Relaxed);
+        let this = self.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            while !pulled.load(Relaxed) && started.elapsed() < PULL_WITHIN {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            // (the other peers' answers to the first pull)
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            this.ready.store(true, Relaxed);
+        });
+    }
+
     /// Look at what DNS queries point to, and as the fleet's leader at every
     /// zone in its turn.
     pub async fn run(self: Arc<Self>, leads: impl Fn() -> bool + Send + 'static) {
+        let ready = || self.ready.load(std::sync::atomic::Ordering::Relaxed);
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         if ASKED.set(tx).is_err() {
             return;
@@ -529,7 +566,7 @@ impl ZoneCheck {
                     let Some(id) = id else { return };
                     recent.retain(|t| t.elapsed() < Duration::from_secs(60));
                     seen_at.retain(|_, t| t.elapsed() < MEMO_ASKED);
-                    if recent.len() >= ASKED_PER_MINUTE || seen_at.contains_key(&id) || self.store.is_read_only() {
+                    if recent.len() >= ASKED_PER_MINUTE || seen_at.contains_key(&id) || self.store.is_read_only() || !ready() {
                         continue;
                     }
                     // (a user's zone given up on is looked at only when its owner asks)
@@ -543,7 +580,8 @@ impl ZoneCheck {
                     tokio::spawn(async move { this.look(&id, MEMO).await });
                 }
                 _ = round.tick() => {
-                    if self.store.is_read_only() || !leads() {
+                    // (slow parents: those of the last round are still being asked)
+                    if self.store.is_read_only() || !ready() || !leads() || self.gate.available_permits() == 0 {
                         continue;
                     }
                     for id in due(&self.store.list_zones(), &mut last, chrono::Utc::now().timestamp()) {

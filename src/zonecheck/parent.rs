@@ -26,6 +26,9 @@ pub enum Seen {
         above: Option<String>,
         /// The domain does not exist at all.
         missing: bool,
+        /// The address of one of the names could not be looked up: it may be
+        /// a name of the fleet's all the same.
+        unsure: bool,
     },
     /// The TXT records at a name.
     Txt(Vec<String>),
@@ -52,6 +55,11 @@ const ANSWER_WITHIN: Duration = Duration::from_millis(1500);
 const MAX_STEPS: usize = 12;
 /// Servers of one zone asked before giving up.
 const MAX_SERVERS: usize = 5;
+/// More name servers than any domain has: an answer made to fill the store.
+const MAX_NAMES: usize = 32;
+/// A server that failed sooner than this was not reached at all (no route for
+/// its address family): another is asked in its place.
+const NO_ROUTE: Duration = Duration::from_millis(30);
 /// Name servers whose addresses are looked up (a referral without glue).
 const MAX_LOOKUPS: usize = 4;
 
@@ -333,8 +341,17 @@ impl Walk {
         let mut cut = String::new();
         for _ in 0..MAX_STEPS {
             let mut next = None;
-            for server in servers.iter().take(MAX_SERVERS) {
-                let Some(msg) = self.net.ask(*server, name, qtype).await else { continue };
+            let mut asked = 0;
+            for server in servers.iter().take(MAX_SERVERS + ROOTS.len()) {
+                if asked == MAX_SERVERS {
+                    break;
+                }
+                let started = tokio::time::Instant::now();
+                let answer = self.net.ask(*server, name, qtype).await;
+                if answer.is_some() || started.elapsed() >= NO_ROUTE {
+                    asked += 1;
+                }
+                let Some(msg) = answer else { continue };
                 if stop && !ns_of(&msg.answers, name).is_empty() && msg.authoritative {
                     // (it answers for the domain as well as for its parent)
                     return Ok(End::Delegated(ns_of(&msg.answers, name), msg.additional));
@@ -379,9 +396,11 @@ impl Parent for Walk {
         Box::pin(async move {
             let look = async {
                 Ok(match self.down(domain, rtype::NS, ours, true).await? {
-                    End::Fleet(above) => Seen::Names { names: Vec::new(), ours: Vec::new(), above: Some(above), missing: false },
-                    End::Answer(msg) => Seen::Names { names: Vec::new(), ours: Vec::new(), above: None, missing: msg.rcode == 3 },
+                    End::Fleet(above) => Seen::Names { names: Vec::new(), ours: Vec::new(), above: Some(above), missing: false, unsure: false },
+                    End::Answer(msg) => Seen::Names { names: Vec::new(), ours: Vec::new(), above: None, missing: msg.rcode == 3, unsure: false },
+                    End::Delegated(names, _) if names.len() > MAX_NAMES => return Err(format!("the registry names {} name servers", names.len())),
                     End::Delegated(names, glue) => {
+                        let mut unsure = false;
                         let mut mine: Vec<String> = names.iter().filter(|n| ours.contains(n)).cloned().collect();
                         if mine.len() < super::need(ours) {
                             // name servers of another name at the fleet's addresses are the fleet's too
@@ -391,13 +410,14 @@ impl Parent for Walk {
                                 if addrs.is_empty() {
                                     addrs = self.net.addrs(name).await;
                                 }
+                                unsure |= addrs.is_empty();
                                 if !addrs.is_empty() && addrs.iter().all(|ip| fleet.contains(ip)) {
                                     mine.push(name.clone());
                                 }
                             }
                             mine.sort();
                         }
-                        Seen::Names { names, ours: mine, above: None, missing: false }
+                        Seen::Names { names, ours: mine, above: None, missing: false, unsure }
                     }
                 })
             };

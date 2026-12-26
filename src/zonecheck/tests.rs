@@ -3,6 +3,7 @@ use super::*;
 use crate::dns::wire::rtype;
 use crate::items::{CertificatePack, Settings};
 use crate::store::testutil::rec;
+use crate::sync::SyncProvider as _;
 use std::net::{IpAddr, SocketAddr};
 
 /// A parent that says what the test told it to, by name.
@@ -15,7 +16,7 @@ pub(crate) struct Told {
 impl Told {
     pub fn say(&self, domain: &str, names: &[&str], ours: &[&str]) {
         let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        self.names.lock().unwrap().insert(domain.into(), Ok(Seen::Names { names: v(names), ours: v(ours), above: None, missing: false }));
+        self.names.lock().unwrap().insert(domain.into(), Ok(Seen::Names { names: v(names), ours: v(ours), above: None, missing: false, unsure: false }));
     }
     fn answer(&self, name: &str) -> Result<Seen, String> {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -48,7 +49,7 @@ fn names() -> Vec<String> {
 fn seen(found: &[&str]) -> Seen {
     let found: Vec<String> = found.iter().map(|s| s.to_string()).collect();
     let ours = found.iter().filter(|f| OURS.contains(&f.as_str())).cloned().collect();
-    Seen::Names { names: found, ours, above: None, missing: false }
+    Seen::Names { names: found, ours, above: None, missing: false, unsure: false }
 }
 
 fn proxied(name: &str, to: &str) -> crate::store::RecordInput {
@@ -61,6 +62,12 @@ fn t0() -> i64 {
 
 async fn add(store: &Store, name: &str, kind: &str, user: Option<&str>) -> Zone {
     store.create_zone_owned_async(name, kind, user.map(str::to_string), user.is_some()).await.unwrap()
+}
+
+/// The two name servers a user's zone is told to set.
+fn pair(store: &Store, z: &Zone) -> Vec<&'static str> {
+    let proof = store.get_zone(&z.id).unwrap().activation.unwrap().proof;
+    OURS.iter().filter(|n| proof.iter().any(|p| p == *n)).copied().collect()
 }
 
 async fn look(store: &Store, z: &Zone, found: &[&str], at: i64) -> Zone {
@@ -116,7 +123,8 @@ async fn an_active_zone_is_never_taken_down_by_what_a_look_finds_or_does_not() {
     let z = look(&store, &z, &OTHERS, t0() + MOVED_AFTER - 60).await;
     assert_eq!(z.status, "active");
     let z = look(&store, &z, &[], t0() + MOVED_AFTER + 60).await;
-    assert_eq!((z.status.as_str(), z.served()), ("moved", true), "said, but served all the same");
+    assert_eq!((z.status.as_str(), z.served()), ("active", true), "said, but served all the same");
+    assert!(!z.activation.as_ref().unwrap().away_since.is_empty() && view(&z, &names())["stops_on"].is_null());
     assert!(store.snapshot().find_zone("live-site.com").is_some());
     let z = look(&store, &z, &["ns1.fleet-dns.net", OTHERS[0]], t0() + MOVED_AFTER + 120).await;
     assert_eq!((z.status.as_str(), z.activation.as_ref().unwrap().away_since.as_str()), ("active", ""));
@@ -133,18 +141,27 @@ async fn a_users_zone_stops_being_served_when_its_domain_is_gone_for_a_week() {
     let store = fleet_store();
     let z = add(&store, "users-site.com", "full", Some("alice")).await;
     look(&store, &z, &OTHERS, t0()).await;
-    let z = look(&store, &z, &OURS[..2], t0() + 60).await;
+    // (exactly the two it is told: name servers everybody here has do not say who set them)
+    assert!(look(&store, &z, &OURS, t0() + 30).await.waiting());
+    let z = look(&store, &z, &pair(&store, &z), t0() + 60).await;
     assert!(z.served());
     let gone = t0() + 100;
     let z = look(&store, &z, &OTHERS, gone).await;
-    assert!(z.served());
+    assert!(z.served() && view(&z, &names())["stops_on"].is_string());
     let z = look(&store, &z, &OTHERS, gone + MOVED_AFTER + 1).await;
     assert_eq!((z.status.as_str(), z.served(), z.waiting()), ("moved", false, true));
     assert!(z.answers_while_waiting(gone + MOVED_AFTER + 2));
     // the same owner comes back
-    let z = look(&store, &z, &OURS[1..3], gone + MOVED_AFTER + DAY).await;
+    let z = look(&store, &z, &pair(&store, &z), gone + MOVED_AFTER + DAY).await;
     assert_eq!((z.status.as_str(), z.served()), ("active", true));
     assert_eq!(store.items::<CertificatePack>(&z.id).unwrap().len(), 1);
+
+    // one from before zones waited goes on whatever its name servers are, also when it changes hands
+    let old = store.create_zone("old-user-site.com").unwrap();
+    store.set_zone_owner_async(&old.id, Some("bob".into()), true).await.unwrap();
+    look(&store, &old, &OTHERS, t0()).await;
+    let old = look(&store, &old, &OTHERS, t0() + 5 * MOVED_AFTER).await;
+    assert!(old.served() && old.restricted_origins && view(&old, &names())["stops_on"].is_null());
 }
 
 #[tokio::test]
@@ -203,7 +220,7 @@ async fn a_name_nobody_verified_makes_room_after_a_week_and_not_before() {
     assert!(store.create_zone_owned_async("wanted.com", "full", Some("alice".into()), true).await.is_err());
     // verified, it stays whatever its age
     look(&store, &hers, &OTHERS, t0()).await;
-    look(&store, &hers, &OURS[..2], t0()).await;
+    assert!(look(&store, &hers, &pair(&store, &hers), t0()).await.served());
     assert!(store.create_zone_owned_async("wanted.com", "full", Some("mallory".into()), true).await.is_err());
     // an administrator's never makes room
     let ours = add(&store, "admins.com", "full", None).await;
@@ -240,7 +257,7 @@ async fn a_zone_below_one_of_the_same_owner_is_active_at_once() {
     assert!(kid.activation.is_none() && kid.status == "active");
     let _ = up;
     // asking further would mean asking ourselves: good for an administrator, not for a user
-    let above = Seen::Names { names: vec![], ours: vec![], above: Some("dangling.com".into()), missing: false };
+    let above = Seen::Names { names: vec![], ours: vec![], above: Some("dangling.com".into()), missing: false, unsure: false };
     let theirs = add(&store, "a.dangling.com", "full", Some("mallory")).await;
     store.zone_seen_async(&theirs.id, names(), above.clone(), t0()).await.unwrap();
     let theirs = store.get_zone(&theirs.id).unwrap();
@@ -293,11 +310,89 @@ async fn a_zone_that_waits_is_nothing_to_anybody_else() {
     let good = store.create_zone("good.com").unwrap();
     store.update_setting(&good.id, "email_routing", json!(true)).unwrap();
     store.save_item::<crate::items::EmailRule>(&good.id, None, json!({ "address": "me@good.com", "action": "forward", "destinations": ["someone@mail-giant.com"] }), true).unwrap();
-    // and a custom hostname under it be served
-    store.save_item::<crate::custom_hostnames::CustomHostname>(&good.id, None, json!({ "hostname": "shop.mail-giant.com" }), true).unwrap();
-    // which then stands in the way of a user's zone when its domain comes over
-    let z = look(&store, &z, &OURS[..2], t0()).await;
+    // and a custom hostname under it be served, which then stands in the way of a user's zone when its domain comes over
+    let h = store.save_item::<crate::custom_hostnames::CustomHostname>(&good.id, None, json!({ "hostname": "shop.mail-giant.com" }), true).unwrap();
+    let status = |to: &'static str| {
+        let (store, zone, id) = (store.clone(), good.id.clone(), h.meta.id.clone());
+        async move {
+            store.update_item_async::<crate::custom_hostnames::CustomHostname, _>(&zone, &id, |x| {
+                x.status = to.into();
+                true
+            })
+            .await
+            .unwrap();
+        }
+    };
+    status(crate::custom_hostnames::ACTIVE).await;
+    let told = pair(&store, &z);
+    let z = look(&store, &z, &told, t0()).await;
     assert_eq!((z.waiting(), z.activation.as_ref().unwrap().hold.as_str()), (true, "conflict"));
+    // but not one that never proved to be its owner's
+    status("pending").await;
+    assert!(look(&store, &z, &told, t0() + 61).await.served());
+}
+
+/// Two nodes see the domain handed over at the same moment, and each acts on its own copy: one certificate.
+#[tokio::test]
+async fn two_nodes_that_see_it_at_once_order_one_certificate() {
+    let (a, b) = (fleet_store(), fleet_store());
+    let z = add(&a, "both.com", "full", None).await;
+    b.merge_delta_async(&a.export_since(0, None).unwrap()).await.unwrap();
+    for store in [&a, &b] {
+        assert!(look(store, &z, &OURS[..2], t0()).await.served());
+    }
+    a.merge_delta_async(&b.export_since(0, None).unwrap()).await.unwrap();
+    b.merge_delta_async(&a.export_since(0, None).unwrap()).await.unwrap();
+    let packs = |s: &Store| s.items::<CertificatePack>(&z.id).unwrap().into_iter().map(|p| (p.meta.id, p.hosts)).collect::<Vec<_>>();
+    assert_eq!((packs(&a).len(), packs(&a)), (1, packs(&b)));
+}
+
+#[tokio::test]
+async fn the_first_certificate_is_ordered_unless_what_is_there_covers_it() {
+    let store = fleet_store();
+    for (name, hosts, want) in [
+        ("one-host.com", vec![vec!["www.one-host.com"]], 2),
+        ("deep.com", vec![vec!["*.a.deep.com"]], 2),
+        // apex and wildcard on their own, as ordered by hand
+        ("covered.com", vec![vec!["covered.com"], vec!["*.covered.com"]], 2),
+    ] {
+        let z = add(&store, name, "full", None).await;
+        for h in hosts {
+            store.save_item::<CertificatePack>(&z.id, None, json!({ "hosts": h }), true).unwrap();
+        }
+        look(&store, &z, &OURS[..2], t0()).await;
+        assert_eq!(store.items::<CertificatePack>(&z.id).unwrap().len(), want, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_just_started_looks_at_nothing_until_it_has_what_the_others_have() {
+    let store = fleet_store();
+    let told = Arc::new(Told::default());
+    told.say("early.com", &OURS[..2], &OURS[..2]);
+    let check = Arc::new(ZoneCheck::new(store.clone(), told.clone()));
+    let z = add(&store, "early.com", "full", None).await;
+    check.wait_for(Arc::default());
+    assert!(check.look_now(&z.id).await.unwrap().result.is_err());
+    assert!(store.get_zone(&z.id).unwrap().waiting() && told.asked.load(std::sync::atomic::Ordering::SeqCst) == 0);
+}
+
+#[tokio::test]
+async fn what_is_found_is_not_written_at_every_look() {
+    let store = fleet_store();
+    let z = add(&store, "restless.com", "full", None).await;
+    look(&store, &z, &["a.evil-dns.com"], t0()).await;
+    let version = store.version();
+    look(&store, &z, &["b.evil-dns.com"], t0() + 10).await;
+    assert_eq!(store.version(), version);
+    look(&store, &z, &["c.evil-dns.com"], t0() + 70).await;
+    assert_ne!(store.version(), version);
+    // but what matters is acted on at once
+    assert!(look(&store, &z, &OURS[..2], t0() + 75).await.served());
+    // an address that could not be looked up counts against nobody
+    let unsure = Seen::Names { names: vec!["ns.vanity.com".into()], ours: vec![], above: None, missing: false, unsure: true };
+    let version = store.version();
+    assert!(!store.zone_seen_async(&z.id, names(), unsure, t0() + 100).await.unwrap() && store.version() == version);
 }
 
 #[tokio::test]
@@ -306,6 +401,11 @@ async fn an_administrators_word_is_enough_and_ends_the_looking() {
     let z = add(&store, "only-inside.com", "full", None).await;
     let z = store.skip_zone_check_async(&z.id).await.unwrap();
     assert!(z.served() && every(&z, t0()).is_none());
+    assert!(store.items::<CertificatePack>(&z.id).unwrap().is_empty(), "no CA would find a domain that leads nowhere");
+    let left = add(&store, "leads-here.com", "full", Some("alice")).await;
+    look(&store, &left, &OURS, t0()).await;
+    store.skip_zone_check_async(&left.id).await.unwrap();
+    assert_eq!(store.items::<CertificatePack>(&left.id).unwrap().len(), 1);
     assert_eq!(look(&store, &z, &OTHERS, t0() + 30 * DAY).await.status, "active");
 }
 
@@ -427,7 +527,7 @@ async fn the_registry_is_asked_not_us() {
     let (tree, w) = walk(tree);
     let ours = names();
     let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let is = |names: &[&str], ours: &[&str], above: Option<&str>, missing| Ok(Seen::Names { names: v(names), ours: v(ours), above: above.map(str::to_string), missing });
+    let is = |names: &[&str], ours: &[&str], above: Option<&str>, missing| Ok(Seen::Names { names: v(names), ours: v(ours), above: above.map(str::to_string), missing, unsure: false });
     assert_eq!(w.names("one.com", &ours).await, is(&OURS[..2], &OURS[..2], None, false));
     assert_eq!(w.names("gone.com", &ours).await, is(&[], &[], None, true));
     assert_eq!(w.names("bare.com", &ours).await, is(&[], &[], None, false));

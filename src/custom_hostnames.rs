@@ -247,7 +247,7 @@ impl Item for CustomHostname {
             if !in_zone(zone, &n) {
                 return invalid(format!("custom_origin_server '{n}' is not part of zone {}", zone.name));
             }
-            if let Some(inner) = d.zones.iter().find(|z| z.id != zone.id && z.name.len() > zone.name.len() && in_zone(z, &n)) {
+            if let Some(inner) = d.zones.iter().find(|z| z.id != zone.id && !z.waiting() && z.name.len() > zone.name.len() && in_zone(z, &n)) {
                 return invalid(format!("custom_origin_server '{n}' is served by zone {}, not by {}", inner.name, zone.name));
             }
             self.custom_origin_server = n;

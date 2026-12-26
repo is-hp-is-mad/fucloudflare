@@ -2005,7 +2005,8 @@ async fn roll_api_key(State(st): St, axum::Extension(who): Who, axum::Extension(
 fn zone_json(z: &Zone) -> Value {
     let a = z.activation.as_ref();
     json!({
-        "activated_on": a.map_or(Some(&z.created_on), |a| Some(&a.activated_on).filter(|at| !at.is_empty())),
+        // (a zone that never had to wait is as old as its activation)
+        "activated_on": if z.waiting() { None } else { Some(a.map(|a| &a.activated_on).filter(|at| !at.is_empty()).unwrap_or(&z.created_on)) },
         "original_name_servers": a.and_then(|a| a.first.as_ref()),
         "verification_key": a.map(|a| &a.txt).filter(|t| !t.is_empty()),
         "https_when_ready": z.https_when_ready,
@@ -2098,7 +2099,7 @@ fn activation_answer(st: &ApiState, z: &Zone, look: Option<&crate::zonecheck::Lo
     });
     if let Some(look) = look {
         v["check"] = match &look.result {
-            Ok(Seen::Names { names, ours, above, missing }) => json!({ "name_servers": names, "ours": ours, "above": above, "domain_exists": !missing, "error": null }),
+            Ok(Seen::Names { names, ours, above, missing, .. }) => json!({ "name_servers": names, "ours": ours, "above": above, "domain_exists": !missing, "error": null }),
             Ok(Seen::Txt(values)) => json!({ "txt": values.iter().take(20).collect::<Vec<_>>(), "error": null }),
             Err(e) => json!({ "error": e }),
         };

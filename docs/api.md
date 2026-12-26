@@ -418,17 +418,19 @@ curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" 
 A `full` zone starts with `"status": "pending"` and is served once the registry says that the domain is
 handed to this fleet: when the parent of the domain (`com` for `example.com`), asked from the DNS root
 down and never through a recursive resolver, names **at least two** of the fleet's name servers. Other
-name servers beside them do no harm. While it waits,
+name servers beside them do no harm here (certificates that are validated by DNS can fail when the CA asks
+one of those, which does not know the challenge). While it waits,
 
 - records, rules and settings can be made, and the fleet's name servers answer its DNS already;
 - nothing else happens for it: a request for one of its hosts gets `404` ("Not active yet"), no
-  certificate is ordered, no mail is taken or sent, no Spectrum app listens.
+  certificate is ordered, no mail is taken (`451`, to come again) or sent, no Spectrum app listens.
 
 When it turns `active`, a certificate for `example.com` and `*.example.com` is ordered, unless the zone
 has one that covers the names below it already.
 
 The fleet looks by itself: at once when one of its name servers is asked about a waiting domain, every
-2 minutes in the first hour, every 10 minutes on the first day, then every hour. `PUT
+2 minutes in the first hour, every 10 minutes on the first day, every hour for four weeks, then every 6
+hours. A node that has just started looks at nothing until it has its peers' configuration. `PUT
 /zones/{id}/activation_check` looks now (60 times in ten minutes per account and node, `429` with code
 `2002` beyond; an answer less than 15 seconds old is given again) and answers:
 
@@ -441,7 +443,7 @@ The fleet looks by itself: at once when one of its name servers is asked about a
     "found": ["ns1.fleet.example", "ns1.registrar.example"], "found_ours": ["ns1.fleet.example"],
     "found_on": "2026-12-26T10:04:00Z", "found_above": null,
     "exact_name_servers": null, "hold": null, "txt_record": null, "yields_on": null,
-    "away_since": null, "activated_on": null, "skipped": false
+    "away_since": null, "stops_on": null, "activated_on": null, "skipped": false
   },
   "check": { "name_servers": ["ns1.fleet.example", "ns1.registrar.example"], "ours": ["ns1.fleet.example"],
              "above": null, "domain_exists": true, "error": null, "checked_on": "2026-12-26T10:06:00Z" }
@@ -450,28 +452,30 @@ The fleet looks by itself: at once when one of its name servers is asked about a
 
 `GET /zones/{id}` has the same `activation` (`null` for a zone that never had to wait and never moved
 away). A look that failed (`check.error`) changes nothing. An administrator may have a zone served
-without a look: `{"skip": true}` (others get `403`, code `2010`); it is not looked at again.
+without a look: `{"skip": true}` (others get `403`, code `2010`); it is not looked at again, and its first
+certificate is ordered only when the last look showed the fleet's name servers.
 
-**A zone that is active** is looked at every 6 hours. Only an answer that names none of the fleet's name
-servers counts against it, never a lookup that failed. When that has been so for 7 days its status is
-`moved`. An administrator's zone is served all the same, `moved` only says so; a user's zone (see the
-next section) stops being served until its name servers lead back.
+**A zone that is active** is looked at every 6 hours. An answer that names none of the fleet's name servers
+(never a lookup that failed) is only said, as `away_since`: the zone is served all the same, `{"skip":
+true}` ends the notice. The one exception is a zone of a user who is not an administrator that was verified
+this way: after 7 days (`stops_on`) its status is `moved` and it is not served until its name servers
+lead back. Zones from before zones were verified are never stopped.
 
-**Active at once** are: a zone below an active `full` zone of the same owner, every zone of a fleet whose
+**Active at once** are: a zone below an active `full` zone of the same owner (for an administrator, of anybody), every zone of a fleet whose
 name servers have no public names (the default `ns1.fucf.local`), and an administrator's `partial` zone.
 A `cert` zone is not served and not looked at.
 
 **A user who is not an administrator** has to show a little more, as every zone here gets the same name
-servers:
+servers, and naming them does not say who asked for it:
 
-- when the domain named the fleet's name servers already before the zone was added, that does not say
-  who added it (`"hold": "proof"`): the zone is active once the domain names exactly the two of
-  `exact_name_servers` and no others, or when an administrator skips the check. Its DNS is not answered
-  until then. With `"hold": "admin"` or `"conflict"` (another user's active zone is in the way) only an
-  administrator can help;
+- the zone is active once the domain names exactly the two of `exact_name_servers` and no others, or when an
+  administrator skips the check. Until then only the SOA and NS of the domain are answered, and nothing
+  when it named the fleet's name servers already before it was added (`"hold": "proof"`). With `"hold":
+  "admin"` or `"conflict"` (another user's active zone is in the way) only an administrator can help;
 - a `partial` zone needs the TXT record `txt_record` (`_fucf-verify.example.com`) at the domain's own DNS;
-- a zone that was not verified within 7 days (`yields_on`) no longer keeps others from adding the domain,
-  and is no longer looked at after 28 days, unless somebody asks for a look.
+- a zone that was not verified within 7 days (`yields_on`) no longer keeps others from adding the domain: when
+  somebody does, it is deleted with its records and rules. After 28 days it is no longer looked at, unless
+  somebody asks for a look, and its DNS is no longer answered.
 
 New zones start with the settings `ssl` = `full` and `always_use_https` = `true`; the redirect from HTTP
 begins for each host once the edge has a certificate for it (`https_when_ready` in the zone), so a new

@@ -1728,6 +1728,9 @@ async fn main() -> anyhow::Result<()> {
     };
     if !accel {
         let (fleet, store, ips, name) = (fleet.clone(), store.clone(), args.edge_ips.clone(), args.node_name.clone());
+        if let Some(sync) = &sync {
+            zone_check.wait_for(sync.polled.clone());
+        }
         tokio::spawn(zone_check.clone().run(move || fleet.leads(&fleet::self_name(&store, &ips, name.as_deref()), &store)));
     }
     let state = Arc::new(api::ApiState {

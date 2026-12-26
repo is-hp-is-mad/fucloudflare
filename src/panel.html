@@ -2384,35 +2384,39 @@ const modeTag = z => (z.type === "full" ? '<span class="tag pri">完全托管 (N
 // <zone-check>
 // Whether a zone's domain has been seen handed to the platform (src/zonecheck): what the zone's page says while it
 // waits, and the look asked for by hand. node --test scripts/ui/panel-zonecheck.test.mjs runs this block as it is.
-const zoneWaits = z => z.type !== "cert" && (z.status === "pending" || (z.status === "moved" && !!z.activation && z.activation.served === false));
+const zoneWaits = z => z.type !== "cert" && (z.status === "pending" || z.status === "moved");
 const stateTag = z => (zoneWaits(z) ? `<span class="st warn">${z.status === "moved" ? "已移走" : "等待验证"}</span>` : z.paused ? '<span class="st bad">已暂停</span>'
-  : z.status === "moved" ? '<span class="st warn">NS 已改走</span>' : '<span class="st ok">运行中</span>');
+  : z.activation && z.activation.away_since ? '<span class="st warn">NS 已改走</span>' : '<span class="st ok">运行中</span>');
 // ZCHK: the last look asked for here, per zone: { at, check } (at: when, by this browser's clock)
 const ZCHK = {}, ZCHK_AUTO = 5 * 60_000;
 const nsLines = names => `<ul class="nsl">${names.map(n => `<li><code>${esc(n)}</code>${cp(n, "名称服务器")}</li>`).join("")}</ul>`;
 const nsText = names => names.map(n => `<code>${esc(n)}</code>`).join(" ");
 // what the registry says now, in a line
 function zoneFound(z) {
-  const a = z.activation || {}, last = ZCHK[z.id], c = (last && last.check) || {};
+  const a = z.activation || {}, last = ZCHK[z.id];
+  let c = (last && last.check) || {};
   if (last && last.busy) return "正在查询…";
+  // (found by the platform itself since this page last asked)
+  if (a.found_on && c.checked_on && Date.parse(a.found_on) > Date.parse(c.checked_on)) c = {};
+  const found = Array.isArray(c.name_servers) ? c.name_servers : a.found;
   if (c.error) return `这次没查到结果，过一会儿会自动再查。<span class="sub">${esc(c.error)}</span>`;
   if (z.type === "partial") return c.checked_on ? (Array.isArray(c.txt) && c.txt.length ? `查到的 TXT 是 ${nsText(c.txt)}，和上面的值不一样。` : "还没查到这条 TXT 记录。") : "还没查过。";
-  if (!Array.isArray(a.found)) return "还没查过。";
+  if (!Array.isArray(found)) return "还没查过。";
   if (c.domain_exists === false) return "注册局那里没有这个域名：可能还没注册，或者刚注册还没生效。";
-  if (!a.found.length) return a.found_above ? `由上级域名 <code>${esc(a.found_above)}</code> 解析。` : "注册局那里还没有名称服务器。";
-  return nsText(a.found);
+  if (!found.length) return a.found_above ? `由上级域名 <code>${esc(a.found_above)}</code> 解析。` : "注册局那里还没有名称服务器。";
+  return nsText(found);
 }
 function zoneCheckCard(z) {
   const a = z.activation;
   if (!a || z.type === "cert") return "";
   const write = me.role !== "viewer", admin = me.role === "admin", last = ZCHK[z.id], c = (last && last.check) || {};
-  const acts = (write ? btn("zoneCheck", last && last.busy ? "正在查询…" : "立即检查", {}, "pri", last && last.busy ? "disabled" : "") : "") + (admin && zoneWaits(z) ? btn("zoneCheckSkip", "跳过验证") : "");
+  const acts = (write ? btn("zoneCheck", last && last.busy ? "正在查询…" : "立即检查", {}, "pri", last && last.busy ? "disabled" : "") : "") + (admin && (zoneWaits(z) || a.away_since) ? btn("zoneCheckSkip", zoneWaits(z) ? "跳过验证" : "不再检查") : "");
   const ours = Array.isArray(a.found_ours) ? a.found_ours.length : 0, ns = Array.isArray(a.name_servers) ? a.name_servers : [], need = Number(a.needed) || 2;
   const found = `<dt>现在查到的</dt><dd>${zoneFound(z)}${c.checked_on && !last.busy ? `<span class="sub">${when(c.checked_on)} 查询</span>` : ""}</dd>`;
   if (!zoneWaits(z)) {
     // served; a card only when its domain no longer leads here
     if (!a.away_since) return "";
-    return card("名称服务器已不指向本平台", acts, `<div class="cb"><p>从 ${when(a.away_since)} 起，注册商那里的名称服务器里没有本平台的。这个域名在这里仍然照常服务，但访客可能已经到不了这里。要继续用本平台，把 NS 改回下面的，至少填 ${need} 个。</p>
+    return card("名称服务器已不指向本平台", acts, `<div class="cb"><p>从 ${when(a.away_since)} 起，注册商那里的名称服务器里没有本平台的。</p><p>${a.stops_on ? `${when(a.stops_on)} 起这里会停止服务这个域名。` : "这个域名在这里仍然照常服务，但访客可能已经到不了这里。"}</p><p>要继续用本平台，把 NS 改回下面的，至少填 ${need} 个。</p>
       ${nsLines(ns)}<dl class="kv">${found}</dl></div>`, "zchk");
   }
   const auto = "改好后会自动检查并启用，一般几分钟到几小时，取决于注册商。";
@@ -2424,10 +2428,11 @@ function zoneCheckCard(z) {
   const lead = z.status === "moved" ? "这个域名的名称服务器已经改走，本平台停止了服务。要恢复，在域名注册商处把 NS 改回下面的。" : "在域名注册商处把 NS 改成下面的名称服务器。验证通过后域名才会启用，启用前可以先添加记录和规则。";
   let how;
   if (a.hold === "proof" && Array.isArray(a.exact_name_servers)) how = `<p>这个域名在添加之前就已经指向本平台，光看 NS 分不出是谁添加的。请在域名注册商处把 NS 改成正好下面这 ${a.exact_name_servers.length} 个，不留别的，用来确认域名是你的。启用以后可以再改。</p>${nsLines(a.exact_name_servers)}`;
+  else if (!a.hold && Array.isArray(a.exact_name_servers)) how = `<p>${lead}</p>${nsLines(a.exact_name_servers)}<p class="hint">请改成正好这 ${a.exact_name_servers.length} 个，不留别的，用来确认域名是你的。启用以后可以再改。</p><p class="hint">${auto}</p>`;
   else if (a.hold === "admin") how = "<p>这个域名在添加之前就已经指向本平台，需要管理员确认它是你的。</p>";
   else if (a.hold === "conflict") how = "<p>这个域名和别的用户正在使用的域名冲突，需要管理员处理。</p>";
   else how = `<p>${lead}</p>${nsLines(ns)}<p class="hint">${ns.length > need ? `至少填其中 ${need} 个就行，注册商允许的话可以全填。` : `${ns.length} 个都要填。`}</p><p class="hint">${auto}</p>`;
-  return card(z.status === "moved" ? "名称服务器已改走" : "等待名称服务器生效", acts, `<div class="cb">${how}<dl class="kv">${found}${ours && ours < need && !a.hold ? `<dt>还差</dt><dd>已经有 ${ours} 个是本平台的，还要再加 ${need - ours} 个。</dd>` : ""}</dl></div>`, "zchk");
+  return card(z.status === "moved" ? "名称服务器已改走" : "等待名称服务器生效", acts, `<div class="cb">${how}<dl class="kv">${found}${ours && ours < need && !a.hold && !a.exact_name_servers ? `<dt>还差</dt><dd>已经有 ${ours} 个是本平台的，还要再加 ${need - ours} 个。</dd>` : ""}</dl>${a.yields_on ? `<p class="hint">${when(a.yields_on)} 以后还没通过验证的话，别人也能添加这个域名，到时这里的记录和规则会被删除。</p>` : ""}</div>`, "zchk");
 }
 // a look now; quiet: the page asks by itself when it is opened, and says nothing about it
 async function zoneCheckNow(z, quiet) {
@@ -2440,7 +2445,7 @@ async function zoneCheckNow(z, quiet) {
     ZCHK[z.id] = { at: Date.now(), check: r.check };
     const was = zoneWaits(z);
     Object.assign(z, { status: r.status, activation: r.activation });
-    if (was && !zoneWaits(z)) { toast(`${z.name} 验证通过，已启用`); return render(); }
+    if (was && !zoneWaits(z)) { toast(`${z.name} 验证通过，已启用`); return render(quiet ? { quiet: true } : undefined); }
     if (!quiet) toast(r.check && r.check.error ? "这次没查到结果，稍后再试" : zoneWaits(z) || (r.activation && r.activation.away_since) ? "查过了，还没有改好" : "查过了，没有问题");
   } catch (e) {
     ZCHK[z.id] = { ...kept, at: Date.now() };
@@ -4475,10 +4480,12 @@ const A = {
   zoneCheck: () => zoneCheckNow(C.zone),
   zoneCheckSkip: async () => {
     const z = C.zone;
-    if (!(await confirmBox(`跳过 ${z.name} 的验证？`, "域名会马上启用，以后也不再检查名称服务器。只有确定这个域名归你管时才这样做，比如它放在别的 DNS 后面。", "跳过并启用", false))) return;
+    if (!zoneWaits(z)) {
+      if (!(await confirmBox(`不再检查 ${z.name} 的名称服务器？`, "域名在这里照常服务，以后也不再提醒。适合故意把它放在别的 DNS 后面的情况。", "不再检查", false))) return;
+    } else if (!(await confirmBox(`跳过 ${z.name} 的验证？`, "域名会马上启用，以后也不再检查名称服务器。只有确定这个域名归你管时才这样做，比如它放在别的 DNS 后面。", "跳过并启用", false))) return;
     await api("PUT", `/zones/${z.id}/activation_check`, { skip: true });
     delete ZCHK[z.id];
-    toast("已启用"); render();
+    toast(zoneWaits(z) ? "已启用" : "已保存"); render();
   },
   zoneKind: async () => {
     const full = C.zone.type === "full";
@@ -7112,7 +7119,10 @@ const I18N_EN = {
   "{} 查询": "checked {}",
   "现在查到的": "Found now",
   "名称服务器已不指向本平台": "The name servers no longer point to this platform",
-  "从 {} 起，注册商那里的名称服务器里没有本平台的。这个域名在这里仍然照常服务，但访客可能已经到不了这里。要继续用本平台，把 NS 改回下面的，至少填 {} 个。": "Since {}, none of the name servers at the registrar are this platform's. The domain is still served here, but visitors may no longer get here. To keep using this platform, change the NS back to the ones below, at least {} of them.",
+  "从 {} 起，注册商那里的名称服务器里没有本平台的。": "Since {}, none of the name servers at the registrar are this platform's.",
+  "{} 起这里会停止服务这个域名。": "This platform stops serving the domain on {}.",
+  "这个域名在这里仍然照常服务，但访客可能已经到不了这里。": "The domain is still served here, but visitors may no longer get here.",
+  "要继续用本平台，把 NS 改回下面的，至少填 {} 个。": "To keep using this platform, change the NS back to the ones below, at least {} of them.",
   "改好后会自动检查并启用，一般几分钟到几小时，取决于注册商。": "Once changed, it is checked and activated by itself, usually within minutes to hours, depending on the registrar.",
   "先验证域名是你的": "First show that the domain is yours",
   "记录名称": "record name",
@@ -7140,6 +7150,11 @@ const I18N_EN = {
   "如 example.com。完全托管的域名，要等注册商那里的 NS 改过来才会启用": "For example example.com. A fully hosted domain is activated once its NS are changed at the registrar",
   "已添加，下一步是验证": "Added; next comes the verification",
   "已添加": "Added",
+  "不再检查": "Stop checking",
+  "不再检查 {} 的名称服务器？": "Stop checking the name servers of {}?",
+  "域名在这里照常服务，以后也不再提醒。适合故意把它放在别的 DNS 后面的情况。": "The domain is served here as before, without this notice. For a domain that is meant to sit behind another DNS.",
+  "请改成正好这 {} 个，不留别的，用来确认域名是你的。启用以后可以再改。": "Set exactly these {} and no others, which shows that the domain is yours. You can change them again once it is active.",
+  "{} 以后还没通过验证的话，别人也能添加这个域名，到时这里的记录和规则会被删除。": "If it is still not verified after {}, somebody else can add this domain too, and the records and rules here are deleted then.",
   "域名的 NS 指向本平台，全部 DNS 记录在这里管理。验证通过后，这里的记录对外生效。": "The domain's NS point to this platform and all its DNS records are managed here. They go live once the domain is verified.",
   "跳过 {} 的验证？": "Skip the verification of {}?",
   "域名会马上启用，以后也不再检查名称服务器。只有确定这个域名归你管时才这样做，比如它放在别的 DNS 后面。": "The domain is activated right away and its name servers are not checked again. Do this only if you are sure the domain is yours to manage, for example when it sits behind another DNS.",

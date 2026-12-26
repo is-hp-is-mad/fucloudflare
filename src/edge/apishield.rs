@@ -155,7 +155,7 @@ impl Item for ApiOperation {
             return invalid(format!("host '{host}' is not part of zone {}", zone.name));
         }
         // requests for a name inside a more specific zone go to that zone
-        if let Some(inner) = d.zones.iter().find(|z| z.id != zone.id && z.kind != "cert" && z.name.len() > zone.name.len() && in_zone(z, &host)) {
+        if let Some(inner) = d.zones.iter().find(|z| z.id != zone.id && z.served() && z.name.len() > zone.name.len() && in_zone(z, &host)) {
             return invalid(format!("host '{host}' is served by zone {}, not by {}", inner.name, zone.name));
         }
         self.host = host;

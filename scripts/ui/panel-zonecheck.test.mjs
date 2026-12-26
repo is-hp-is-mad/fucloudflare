@@ -62,15 +62,21 @@ test("a domain that led here before is asked for the exact pair, a CNAME zone fo
   assert.match(said, /正好下面这 2 个/);
   assert.ok(said.includes("<copy>ns3.fleet.net</copy>") && !said.includes("<copy>ns2.fleet.net</copy>") && !said.includes("至少填"));
   assert.match(zoneCheckCard(zone({ hold: "admin" })), /需要管理员确认/);
+  const plain = zoneCheckCard(zone({ exact_name_servers: ["ns1.fleet.net", "ns3.fleet.net"], found: ["ns1.fleet.net", "ns2.fleet.net"], found_ours: ["ns1.fleet.net"], yields_on: "2027-01-02T00:00:00Z" }));
+  assert.match(plain, /请改成正好这 2 个/);
+  assert.ok(!plain.includes("<copy>ns2.fleet.net</copy>") && !plain.includes("至少填") && !plain.includes("还差") && !plain.includes("就已经指向"));
+  assert.match(plain, /2027-01-02T00:00:00Z 以后还没通过验证的话/);
   const cname = zoneCheckCard(zone({ name_servers: null, needed: null, txt_record: { name: "_fucf-verify.a.com", content: "fucf-verify=1" } }, { type: "partial" }));
   assert.ok(cname.includes("<b>_fucf-verify.a.com</b>") && cname.includes("<b>fucf-verify=1</b>"));
 });
 
 test("a zone whose domain left: an administrator's is said to be served still, a user's to have stopped", () => {
   const { zoneCheckCard, zoneWaits, stateTag } = panel();
-  const served = zone({ served: true, away_since: "2026-12-20T00:00:00Z", found: ["ns.other.net"] }, { status: "moved" });
+  const served = zone({ served: true, away_since: "2026-12-20T00:00:00Z", found: ["ns.other.net"] }, { status: "active" });
   assert.equal(zoneWaits(served), false);
   assert.match(zoneCheckCard(served), /仍然照常服务/);
+  assert.match(zoneCheckCard(served), /data-act="zoneCheckSkip"[^>]*>不再检查/);
+  assert.match(zoneCheckCard(zone({ ...served.activation, stops_on: "2026-12-27T00:00:00Z" }, { status: "active" })), /2026-12-27T00:00:00Z 起这里会停止服务/);
   assert.match(stateTag(served), /NS 已改走/);
   const stopped = zone({ served: false, away_since: "2026-12-20T00:00:00Z", found: ["ns.other.net"] }, { status: "moved" });
   assert.equal(zoneWaits(stopped), true);

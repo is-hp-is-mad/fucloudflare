@@ -755,6 +755,8 @@ impl PeerSync {
         let want = self.store.current_rev();
         let started = std::time::Instant::now();
         let mut kicked: Option<std::time::Instant> = None;
+        // (one that did not answer earlier may be back: asked at once, not after its pause)
+        self.cursors.lock().await.iter_mut().for_each(|c| c.push_after = None);
         loop {
             let behind: Vec<(String, bool)> = {
                 let cursors = self.cursors.lock().await;
@@ -771,6 +773,11 @@ impl PeerSync {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// The names of the nodes this one pushes to, those that said theirs.
+    pub async fn peer_nodes(&self) -> Vec<String> {
+        self.cursors.lock().await.iter().map(|c| c.peer_node.clone()).filter(|n| !n.is_empty()).collect()
     }
 
     /// For `/system`: how writes wait for copies here, and how that went.
