@@ -69,6 +69,8 @@ pub struct ApiState {
     /// (crate::fleetview): the same question is not asked of every node twice
     /// within seconds.
     pub views: crate::fleetview::Memo,
+    /// Looks at who the parents of the zones' domains name (crate::zonecheck).
+    pub zone_check: Arc<crate::zonecheck::ZoneCheck>,
 }
 
 impl ApiState {
@@ -206,6 +208,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/email/test", post(email_test))
         .route("/zones", get(list_zones).post(create_zone))
         .route("/zones/{zone_id}", get(get_zone).patch(patch_zone).delete(delete_zone))
+        .route("/zones/{zone_id}/activation_check", get(get_activation).put(check_activation))
         .route("/zones/{zone_id}/dns_records", get(list_records).post(create_record))
         .route("/zones/{zone_id}/dns_records/batch", post(batch_records))
         .route("/zones/{zone_id}/dns_records/export", get(export_records))
@@ -2000,7 +2003,13 @@ async fn roll_api_key(State(st): St, axum::Extension(who): Who, axum::Extension(
 // --------------------------------------------------------------- zones ----
 
 fn zone_json(z: &Zone) -> Value {
+    let a = z.activation.as_ref();
     json!({
+        // (a zone that never had to wait is as old as its activation)
+        "activated_on": if z.waiting() { None } else { Some(a.map(|a| &a.activated_on).filter(|at| !at.is_empty()).unwrap_or(&z.created_on)) },
+        "original_name_servers": a.and_then(|a| a.first.as_ref()),
+        "verification_key": a.map(|a| &a.txt).filter(|t| !t.is_empty()),
+        "https_when_ready": z.https_when_ready,
         "id": z.id, "name": z.name, "status": z.status, "paused": z.paused, "type": z.kind,
         "settings": z.settings,
         "name_servers": z.name_servers, "created_on": z.created_on, "modified_on": z.modified_on,
@@ -2022,7 +2031,7 @@ async fn list_zones(State(st): St, axum::Extension(who): Who, Query(q): Params) 
         // a token sees the zones it names; nobody but administrators sees other users' zones
         .filter(|z| !who.scoped() || who.grant.as_ref().is_some_and(|g| g.sees_zone(&z.id)))
         .filter(|z| crate::tenancy::may_see(&who, z.owner.as_deref()))
-        .map(zone_json)
+        .map(|z| zone_with_activation(&st, z))
         .collect();
     paginated(items, &q, 20)
 }
@@ -2054,11 +2063,82 @@ async fn create_zone(State(st): St, axum::Extension(who): Who, bytes: Bytes) -> 
     }
     let guarded = who.role != Role::Admin;
     let zone = st.store.create_zone_owned_async(&name, b.kind.as_deref().unwrap_or("full"), who.user_id.clone(), guarded).await?;
-    ok(zone_json(&zone))
+    look_soon(&st, &zone);
+    ok(zone_with_activation(&st, &zone))
+}
+
+/// A zone that waits is looked at for the first time right away, so that
+/// what its domain names before the owner changes it is known.
+fn look_soon(st: &Arc<ApiState>, zone: &Zone) {
+    if zone.waiting() {
+        let (check, id) = (st.zone_check.clone(), zone.id.clone());
+        tokio::spawn(async move { check.look_now(&id).await });
+    }
+}
+
+/// The name servers a zone's domain may be handed to.
+fn zone_ns(st: &ApiState, z: &Zone) -> Vec<String> {
+    crate::zonecheck::public_names(if z.name_servers.is_empty() { st.store.name_servers() } else { z.name_servers.clone() })
+}
+
+fn zone_with_activation(st: &ApiState, z: &Zone) -> Value {
+    let mut v = zone_json(z);
+    v["activation"] = crate::zonecheck::view(z, &zone_ns(st, z));
+    v
 }
 
 async fn get_zone(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
-    ok(zone_json(&st.store.get_zone(&zone_id)?))
+    ok(zone_with_activation(&st, &st.store.get_zone(&zone_id)?))
+}
+
+fn activation_answer(st: &ApiState, z: &Zone, look: Option<&crate::zonecheck::Look>) -> Value {
+    use crate::zonecheck::parent::Seen;
+    let mut v = json!({
+        "id": z.id, "name": z.name, "type": z.kind, "status": z.status,
+        "activation": crate::zonecheck::view(z, &zone_ns(st, z)),
+    });
+    if let Some(look) = look {
+        v["check"] = match &look.result {
+            Ok(Seen::Names { names, ours, above, missing, .. }) => json!({ "name_servers": names, "ours": ours, "above": above, "domain_exists": !missing, "error": null }),
+            Ok(Seen::Txt(values)) => json!({ "txt": values.iter().take(20).collect::<Vec<_>>(), "error": null }),
+            Err(e) => json!({ "error": e }),
+        };
+        v["check"]["checked_on"] = json!(crate::store::rfc3339(look.at));
+    }
+    v
+}
+
+/// What is known of a zone's delegation; nothing is looked up.
+async fn get_activation(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
+    ok(activation_answer(&st, &st.store.get_zone(&zone_id)?, None))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ActivationBody {
+    /// Administrators: serve the zone without its domain having been seen handed over.
+    skip: bool,
+}
+
+/// Look at the zone's delegation now, and act on it (Cloudflare's "check
+/// nameservers now"); a look a few seconds old stands for this one.
+async fn check_activation(State(st): St, axum::Extension(who): Who, Path(zone_id): Path<String>, bytes: Bytes) -> ApiResult {
+    let b: ActivationBody = if bytes.iter().all(u8::is_ascii_whitespace) { Default::default() } else { body(&bytes)? };
+    let zone = st.store.get_zone(&zone_id)?;
+    if b.skip {
+        if who.role != Role::Admin {
+            return Err(ApiError(StatusCode::FORBIDDEN, 2010, "only administrators make a zone active without its name servers having been seen".into()));
+        }
+        if zone.kind == "cert" {
+            return Err(bad("a certificate-only zone is not served: there is nothing to verify"));
+        }
+        return ok(activation_answer(&st, &st.store.skip_zone_check_async(&zone_id).await?, None));
+    }
+    if !st.zone_check.may_ask(who.user_id.as_deref().unwrap_or("")) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, 2002, "too many checks: wait a few minutes".into()));
+    }
+    let look = st.zone_check.look_now(&zone_id).await;
+    ok(activation_answer(&st, &st.store.get_zone(&zone_id)?, look.as_ref()))
 }
 
 /// The user id a PATCH gives a zone to: none for null or "".
@@ -2104,7 +2184,10 @@ async fn patch_zone(State(st): St, axum::Extension(who): Who, Path(zone_id): Pat
         Some(p) => st.store.set_zone_paused_async(&zone_id, p).await?,
         None => st.store.get_zone(&zone_id)?,
     };
-    ok(zone_json(&zone))
+    if b.kind.is_some() {
+        look_soon(&st, &zone);
+    }
+    ok(zone_with_activation(&st, &zone))
 }
 
 async fn delete_zone(State(st): St, Path(zone_id): Path<String>) -> ApiResult {
@@ -7650,7 +7733,9 @@ pub(crate) mod tests {
         });
         let auto_update =
             crate::autoupdate::AutoUpdater::new(store.clone(), fleet.clone(), releases.clone(), Arc::new(crate::autoupdate::EdgeHttp { edge: edge.clone() }), dir);
+        let zone_check = Arc::new(crate::zonecheck::ZoneCheck::new(store.clone(), Arc::new(crate::zonecheck::tests::Told::default())));
         Arc::new(ApiState {
+            zone_check,
             reports: Arc::new(crate::reports::Reports::new(stats.clone(), waf.clone(), fleet.clone(), edge.rtt.clone(), edge.page_shield.clone(), || "au".to_string())),
             store,
             token: "test-token".into(),
@@ -10633,6 +10718,9 @@ pub(crate) mod tests {
         let z = z["result"]["id"].as_str().unwrap().to_string();
         let (sc, r) = ask(&mut app, "POST", &format!("/client/v4/zones/{z}/dns_records"), br#"{"type":"A","name":"www","content":"127.0.0.1","proxied":true}"#.to_vec()).await;
         assert_eq!(sc, StatusCode::OK, "{r}");
+        // (the origin speaks plain HTTP; new zones start with `full`)
+        let (sc, r) = ask(&mut app, "PATCH", &format!("/client/v4/zones/{z}/settings/ssl"), br#"{"value":"flexible"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK, "{r}");
         let (sc, r) = ask(&mut app, "POST", &format!("/client/v4/zones/{z}/origin_rules"), format!(r#"{{"expression":"","origin_port":{port}}}"#).into_bytes()).await;
         assert_eq!(sc, StatusCode::OK, "{r}");
         let path = format!("/client/v4/zones/{z}/cache/prefetch");
@@ -12858,6 +12946,59 @@ pub(crate) mod tests {
             br#"{"current":"first-pass-123","new":"second-pass-456"}"#.to_vec()).await;
         assert_eq!(sc, StatusCode::OK);
         bearer
+    }
+
+    #[tokio::test]
+    async fn a_zone_waits_for_its_name_servers_and_is_checked_through_the_api() {
+        let dir = std::env::temp_dir().join(format!("fucf-api-activation-{}", uuid::Uuid::new_v4().simple()));
+        let mut st = make_test_state(&dir, crate::sync::NodeRole::Peer);
+        let hosts = ["ns1.fleet-dns.net", "ns2.fleet-dns.net", "ns3.fleet-dns.net"].map(|h| serde_json::from_value(json!({ "host": h })).unwrap()).to_vec();
+        st.store.set_deployment_async(move |_, dep| Ok(crate::deployment::Deployment { name_servers: Some(hosts), ..dep }), false).await.unwrap();
+        let told = Arc::new(crate::zonecheck::tests::Told::default());
+        Arc::get_mut(&mut st).unwrap().zone_check = Arc::new(crate::zonecheck::ZoneCheck::new(st.store.clone(), told.clone()));
+        told.say("site.com", &["a.registrar-dns.com", "ns3.fleet-dns.net"], &["ns3.fleet-dns.net"]);
+        told.say("theirs.com", &["ns1.fleet-dns.net", "ns2.fleet-dns.net"], &["ns1.fleet-dns.net", "ns2.fleet-dns.net"]);
+        let mut app = router(st.clone());
+        async fn ask(app: &mut Router, bearer: &str, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+            let raw = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
+            let (sc, _, bytes) = call_raw(app, method, &format!("/client/v4{path}"), vec![("authorization", bearer), ("content-type", "application/json")], raw).await;
+            (sc, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+        const FLEET: &str = "Bearer test-token";
+        let (sc, r) = ask(&mut app, FLEET, "POST", "/zones", json!({ "name": "site.com" })).await;
+        let z = &r["result"];
+        assert_eq!((sc, &z["status"], &z["settings"]["ssl"], &z["settings"]["always_use_https"], &z["https_when_ready"]), (StatusCode::OK, &json!("pending"), &json!("full"), &json!(true), &json!(true)), "{r}");
+        let path = format!("/zones/{}/activation_check", z["id"].as_str().unwrap());
+        let (sc, r) = ask(&mut app, FLEET, "PUT", &path, Value::Null).await;
+        assert_eq!((sc, &r["result"]["status"], &r["result"]["check"]["ours"]), (StatusCode::OK, &json!("pending"), &json!(["ns3.fleet-dns.net"])), "{r}");
+        let a = &r["result"]["activation"];
+        assert_eq!((&a["served"], &a["needed"], &a["name_servers"], &a["found"]), (&json!(false), &json!(2), &json!(["ns1.fleet-dns.net", "ns2.fleet-dns.net", "ns3.fleet-dns.net"]), &json!(["a.registrar-dns.com", "ns3.fleet-dns.net"])), "{r}");
+        let (sc, r) = ask(&mut app, FLEET, "GET", &path, Value::Null).await;
+        assert!(sc == StatusCode::OK && r["result"].get("check").is_none() && r["result"]["activation"]["found_ours"] == json!(["ns3.fleet-dns.net"]), "{r}");
+        assert_eq!(ask(&mut app, FLEET, "GET", "/zones?status=pending", Value::Null).await.1["result"].as_array().unwrap().len(), 1);
+        assert_eq!(ask(&mut app, FLEET, "PUT", &path, json!({ "skip": "yes" })).await.0, StatusCode::BAD_REQUEST);
+
+        // a user's zone of a domain that led here before: exactly two of ours are asked for, and only an administrator may skip that
+        let ed = signed_in_editor(&st, &mut app, "ed").await;
+        let (sc, r) = ask(&mut app, &ed, "POST", "/zones", json!({ "name": "theirs.com" })).await;
+        assert_eq!(sc, StatusCode::OK, "{r}");
+        let theirs = format!("/zones/{}/activation_check", r["result"]["id"].as_str().unwrap());
+        let (_, r) = ask(&mut app, &ed, "PUT", &theirs, json!({})).await;
+        assert_eq!((&r["result"]["status"], &r["result"]["activation"]["hold"]), (&json!("pending"), &json!("proof")), "{r}");
+        assert_eq!(r["result"]["activation"]["exact_name_servers"].as_array().unwrap().len(), 2);
+        let (sc, r) = ask(&mut app, &ed, "PUT", &theirs, json!({ "skip": true })).await;
+        assert_eq!((sc, &r["errors"][0]["code"]), (StatusCode::FORBIDDEN, &json!(2010)), "{r}");
+        assert_eq!(ask(&mut app, &ed, "PUT", &path, json!({})).await.0, StatusCode::NOT_FOUND, "another's zone is not there");
+        // too many by hand
+        let mut last = StatusCode::OK;
+        for _ in 0..60 {
+            last = ask(&mut app, &ed, "PUT", &theirs, json!({})).await.0;
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+        // the administrators' own count is another, and skipping is no look
+        let (sc, r) = ask(&mut app, FLEET, "PUT", &theirs, json!({ "skip": true })).await;
+        assert_eq!((sc, &r["result"]["status"], &r["result"]["activation"]["skipped"], &r["result"]["activation"]["served"]), (StatusCode::OK, &json!("active"), &json!(true), &json!(true)), "{r}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

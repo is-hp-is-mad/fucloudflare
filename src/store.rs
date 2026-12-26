@@ -66,6 +66,15 @@ pub struct Zone {
     /// Kept up to date from the accounts (see [`Store::restrict_origins_async`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restricted_origins: bool,
+    /// What is known of the domain's delegation (crate::zonecheck); none for
+    /// a zone that never had to wait and never moved away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<crate::zonecheck::Activation>,
+    /// `always_use_https` is on because new zones start with it, not because
+    /// somebody chose it: http is sent to https only where the edge has a
+    /// certificate for the host (crate::edge). Saving the setting ends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub https_when_ready: bool,
     pub created_on: String,
     pub modified_on: String,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
@@ -576,7 +585,12 @@ pub(crate) fn reserved(host: &str) -> bool {
 
 #[derive(Default)]
 pub struct Snapshot {
+    /// The zones the fleet serves, by name.
     pub zones: HashMap<String, ZoneSnap>,
+    /// Those that wait for their domain to be handed over (crate::zonecheck):
+    /// only their DNS is answered ([`Snapshot::dns_zone`]), nothing else
+    /// knows them.
+    pub waiting: HashMap<String, ZoneSnap>,
     pub workers: HashMap<String, Arc<WorkerScript>>,
     pub spectrum_apps: Vec<SpectrumApp>,
     /// Uploaded and managed certificates by host pattern (`example.com`,
@@ -693,15 +707,19 @@ impl Snapshot {
             add_node(zs, &app.dns.name);
             zs.spectrum_names.insert(app.dns.name.clone());
         }
+        let unproven: HashSet<&str> = data.zones.iter().filter(|z| z.waiting()).map(|z| z.id.as_str()).collect();
+        let waiting: HashMap<String, ZoneSnap> = unproven.iter().filter_map(|id| by_id.remove(id)).map(|zs| (zs.zone.name.clone(), zs)).collect();
         let mut certs = HashMap::new();
-        for c in &data.certificates {
+        // (an administrator's zone keeps its certificates while it waits: other rules may use them)
+        let unproven_users: HashSet<&str> = data.zones.iter().filter(|z| z.waiting() && z.restricted_origins).map(|z| z.id.as_str()).collect();
+        for c in data.certificates.iter().filter(|c| !unproven_users.contains(c.meta.zone_id.as_str())) {
             if let Ok(key) = crate::edge::tls::parse_cert(&c.certificate, &c.private_key) {
                 for h in &c.hosts {
                     certs.insert(h.clone(), key.clone());
                 }
             }
         }
-        for p in data.certificate_packs.iter().filter(|p| !p.certificate.is_empty()) {
+        for p in data.certificate_packs.iter().filter(|p| !p.certificate.is_empty() && !unproven_users.contains(p.meta.zone_id.as_str())) {
             if let Ok(key) = crate::edge::tls::parse_cert(&p.certificate, &p.private_key) {
                 for h in &p.hosts {
                     certs.entry(h.clone()).or_insert_with(|| key.clone());
@@ -755,6 +773,7 @@ impl Snapshot {
             limited_offload,
             gfw_status,
             zones: by_id.into_values().map(|zs| (zs.zone.name.clone(), zs)).collect(),
+            waiting,
             workers: data
                 .workers
                 .iter()
@@ -762,7 +781,7 @@ impl Snapshot {
                 // the built-in OAuth provider runs as a script of its own (crate::workers::auth_service)
                 .chain(crate::workers::auth_service::builtin_script(data).map(|w| (w.name.clone(), Arc::new(w))))
                 .collect(),
-            spectrum_apps: data.spectrum_apps.clone(),
+            spectrum_apps: data.spectrum_apps.iter().filter(|a| !unproven.contains(a.meta.zone_id.as_str())).cloned().collect(),
             certs,
             nodes: data.nodes.iter().filter(|n| n.enabled).cloned().collect(),
             steering: {
@@ -799,6 +818,32 @@ impl Snapshot {
         let mut n = name;
         loop {
             if let Some(z) = self.zones.get(n) {
+                return Some(z);
+            }
+            n = n.split_once('.')?.1;
+        }
+    }
+
+    /// The zone whose records answer a DNS query for `name`: a served one,
+    /// else one that waits for its domain and may answer meanwhile.
+    pub fn dns_zone(&self, name: &str) -> Option<&ZoneSnap> {
+        let served = self.find_zone(name);
+        // (a domain below one that is served here by CNAME only may be handed over on its own)
+        if served.is_some_and(|z| z.zone.kind == "full") {
+            return served;
+        }
+        let longer = |w: &&ZoneSnap| served.is_none_or(|z| w.zone.name.len() > z.zone.name.len());
+        self.waiting_zone(name).filter(longer).filter(|w| w.zone.answers_while_waiting(crate::acme::unix_now())).or(served)
+    }
+
+    /// The waiting zone `name` belongs to (longest match).
+    pub fn waiting_zone(&self, name: &str) -> Option<&ZoneSnap> {
+        if self.waiting.is_empty() {
+            return None;
+        }
+        let mut n = name;
+        loop {
+            if let Some(z) = self.waiting.get(n) {
                 return Some(z);
             }
             n = n.split_once('.')?.1;
@@ -3124,6 +3169,59 @@ impl Store {
             .await
     }
 
+    /// Act on what the parent of a zone's domain says (crate::zonecheck::judge);
+    /// `names` are the fleet's name servers it was asked about. Nothing is
+    /// written when nothing changes. True: the zone's status changed.
+    pub async fn zone_seen_async(&self, id: &str, names: Vec<String>, seen: crate::zonecheck::parent::Seen, at: i64) -> Result<bool, StoreError> {
+        {
+            let d = self.data.lock().unwrap();
+            let z = d.zones.iter().find(|z| z.id == id).ok_or(StoreError::ZoneNotFound)?;
+            if crate::zonecheck::judge(&d, z, &names, &seen, at).is_none() {
+                return Ok(false);
+            }
+        }
+        let id = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| apply_zone_seen(d, clock, sync_node, &id, &names, &seen, at)).await
+    }
+
+    /// Serve a zone without its domain having been seen handed over: an
+    /// administrator says it is all right.
+    pub async fn skip_zone_check_async(&self, id: &str) -> Result<Zone, StoreError> {
+        let id = id.to_string();
+        self.mutate_async(move |d, clock, sync_node| {
+            let pos = d.zones.iter().position(|z| z.id == id).ok_or(StoreError::ZoneNotFound)?;
+            let sync = stamp_next(d, clock, sync_node, false);
+            let z = &mut d.zones[pos];
+            let waited = z.waiting();
+            crate::zonecheck::skip(z, crate::acme::unix_now());
+            (z.modified_on, z.sync) = (now(), sync);
+            let zone = z.clone();
+            // (not for a domain that leads elsewhere, or that only this network knows: no CA would find it)
+            if waited && zone.kind == "full" && zone.activation.as_ref().is_some_and(|a| !a.ours.is_empty() || !a.above.is_empty()) {
+                order_first_certificate(d, clock, sync_node, &id)?;
+            }
+            Ok(zone)
+        })
+        .await
+    }
+
+    /// For tests: the zone has waited (or been there) for `secs` longer.
+    #[cfg(test)]
+    pub fn age_zone(&self, id: &str, secs: i64) {
+        self.mutate(|d, clock, sync_node| {
+            let pos = d.zones.iter().position(|z| z.id == id).ok_or(StoreError::ZoneNotFound)?;
+            let sync = stamp_next(d, clock, sync_node, false);
+            let z = &mut d.zones[pos];
+            let earlier = rfc3339(crate::acme::unix_now() - secs);
+            if let Some(a) = &mut z.activation {
+                a.since = earlier.clone();
+            }
+            (z.created_on, z.sync) = (earlier, sync);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     pub fn delete_zone(&self, id: &str) -> Result<(), StoreError> {
         let id_owned = id.to_string();
         self.mutate(move |d, clock, sync_node| apply_delete_zone(d, clock, sync_node, &id_owned))
@@ -3801,7 +3899,7 @@ fn apply_request_email_address(
     let email = crate::items::check_mailbox("email", email)?;
     let domain = email.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
     // (forwarding into a zone routed here would only go in circles)
-    if d.zones.iter().any(|z| z.settings.email_routing && (domain == z.name || domain.ends_with(&format!(".{}", z.name)))) {
+    if d.zones.iter().any(|z| z.settings.email_routing && !z.waiting() && (domain == z.name || domain.ends_with(&format!(".{}", z.name)))) {
         return invalid(format!("email: {email} is an address of a zone whose mail is routed here"));
     }
     let id = ma::id_of(owner.as_deref(), &email);
@@ -3932,7 +4030,7 @@ fn apply_set_challenges(
     let incoming_keys: HashSet<String> = challenges.iter().map(AcmeChallenge::sync_key).collect();
     let mut removed_keys = Vec::new();
     d.acme_challenges.retain(|c| {
-        let keep = pack_id.is_some_and(|id| c.pack_id != id);
+        let keep = pack_id.is_some_and(|id| c.owner() != id);
         if !keep {
             let k = c.sync_key();
             if !incoming_keys.contains(&k) {
@@ -4044,12 +4142,14 @@ fn apply_update_settings(
     changes: Vec<(String, serde_json::Value)>,
 ) -> Result<Zone, StoreError> {
     use serde_json::Value;
+    let chosen;
     let (settings, ts) = {
         let z = d.zones.iter_mut().find(|z| z.id == zone_id).ok_or(StoreError::ZoneNotFound)?;
         let Ok(Value::Object(mut obj)) = serde_json::to_value(&z.settings) else {
             return invalid("settings unavailable");
         };
         let names: Vec<String> = changes.iter().map(|(name, _)| name.clone()).collect();
+        chosen = names.iter().any(|n| n == "always_use_https");
         for (name, value) in changes {
             let Some(slot) = obj.get_mut(&name) else { return invalid(format!("unknown setting '{name}'")) };
             *slot = match (slot.is_boolean(), value.as_str()) {
@@ -4067,6 +4167,7 @@ fn apply_update_settings(
     let z = d.zones.iter_mut().find(|z| z.id == zone_id).ok_or(StoreError::ZoneNotFound)?;
     let unwithheld = z.settings.non_secret_request_headers != settings.non_secret_request_headers;
     z.settings = settings;
+    z.https_when_ready &= !chosen;
     z.modified_on = ts;
     z.sync = sync.clone();
     let zone = z.clone();
@@ -4217,6 +4318,41 @@ fn apply_delete_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, actor: O
     Ok(())
 }
 
+/// May a user's zone take the name `name`? Not when it is, or lies above or
+/// below, a zone of anybody else, a name the fleet answers for itself, or a
+/// custom hostname another user serves. `for_zone`: asked for a zone that is
+/// there already and is about to be served; then another user's zone that
+/// only waits for its domain does not count. (When a zone is added, one that
+/// waited too long does not either: see crate::zonecheck.)
+pub(crate) fn name_free(d: &Data, name: &str, owner: Option<&str>, for_zone: Option<&str>) -> Result<(), String> {
+    let now = crate::acme::unix_now();
+    let counts = |z: &&Zone| match for_zone {
+        Some(id) => z.id != id && !z.waiting(),
+        None => !z.yields(now) || z.owner.as_deref() == owner,
+    };
+    crate::tenancy::may_create(d.zones.iter().filter(counts), name, owner)?;
+    // the panel and the CNAME base are the fleet's: a user's zone of
+    // that name (or above it) would answer for them
+    if RESERVED.get().is_some_and(|names| overlaps_names(names, name)) {
+        return Err(format!("'{name}' holds names the fleet itself answers for: ask an administrator"));
+    }
+    // a custom hostname another user serves: a zone at, above or below
+    // it would take its traffic (and its certificate) away from them
+    let under = |child: &str, parent: &str| child == parent || child.strip_suffix(parent).is_some_and(|rest| rest.ends_with('.'));
+    let owner_of = |zone_id: &str| d.zones.iter().find(|z| z.id == zone_id).and_then(|z| z.owner.as_deref());
+    if let Some(h) = d.custom_hostnames.iter().find(|h| {
+        let host = h.hostname.trim_end_matches('.').to_ascii_lowercase();
+        // (one that never proved itself does not hold up a domain that did)
+        (for_zone.is_none() || h.status == crate::custom_hostnames::ACTIVE) && (under(&host, name) || under(name, &host)) && owner_of(&h.meta.zone_id) != owner
+    }) {
+        return Err(format!("'{name}' overlaps the custom hostname '{}' of another user: ask an administrator", h.hostname));
+    }
+    Ok(())
+}
+
+/// How a zone is made through the API: for `owner`, with the settings new
+/// zones start with, and waiting for its domain (crate::zonecheck) unless
+/// there is nothing to wait for.
 #[allow(clippy::too_many_arguments)]
 fn create_owned(
     d: &mut Data,
@@ -4228,31 +4364,53 @@ fn create_owned(
     owner: Option<String>,
     guarded: bool,
 ) -> Result<Zone, StoreError> {
+    let normalized = normalize_name(name).map_err(StoreError::Invalid)?;
     if guarded {
-        let normalized = normalize_name(name).map_err(StoreError::Invalid)?;
-        crate::tenancy::may_create(&d.zones, &normalized, owner.as_deref()).map_err(StoreError::Conflict)?;
-        // the panel and the CNAME base are the fleet's: a user's zone of
-        // that name (or above it) would answer for them
-        if RESERVED.get().is_some_and(|names| overlaps_names(names, &normalized)) {
-            return Err(StoreError::Conflict(format!("'{normalized}' holds names the fleet itself answers for: ask an administrator")));
-        }
-        // a custom hostname another user serves: a zone at, above or below
-        // it would take its traffic (and its certificate) away from them
-        let under = |child: &str, parent: &str| child == parent || child.strip_suffix(parent).is_some_and(|rest| rest.ends_with('.'));
-        let owner_of = |zone_id: &str| d.zones.iter().find(|z| z.id == zone_id).and_then(|z| z.owner.clone());
-        if let Some(h) = d.custom_hostnames.iter().find(|h| {
-            let host = h.hostname.trim_end_matches('.').to_ascii_lowercase();
-            (under(&host, &normalized) || under(&normalized, &host)) && owner_of(&h.meta.zone_id) != owner
-        }) {
-            return Err(StoreError::Conflict(format!("'{normalized}' overlaps the custom hostname '{}' of another user: ask an administrator", h.hostname)));
-        }
+        name_free(d, &normalized, owner.as_deref(), None).map_err(StoreError::Conflict)?;
     }
-    let zone = apply_create_zone(d, clock, sync_node, name, kind, default_ns)?;
-    let z = d.zones.iter_mut().find(|z| z.id == zone.id).ok_or(StoreError::ZoneNotFound)?;
-    z.owner = owner;
+    // somebody else's, never verified in all this time: it makes room
+    let now = crate::acme::unix_now();
+    if let Some(stale) = d.zones.iter().find(|z| z.name == normalized && z.owner != owner && z.yields(now)).map(|z| z.id.clone()) {
+        tracing::info!("the zone {normalized} waited too long for its domain and makes room for another of that name");
+        apply_delete_zone(d, clock, sync_node, &stale)?;
+    }
+    let mut zone = apply_create_zone(d, clock, sync_node, &normalized, kind, default_ns)?;
+    zone.owner = owner;
     // made by somebody who is not an administrator (crate::tenancy)
-    z.restricted_origins = guarded;
-    Ok(z.clone())
+    zone.restricted_origins = guarded;
+    zone.settings = Settings::for_new_zone();
+    zone.https_when_ready = zone.settings.always_use_https;
+    let names = crate::zonecheck::public_names(zone.name_servers.clone());
+    crate::zonecheck::begin(d, &mut zone, &names);
+    let certify = zone.kind == "full" && zone.served() && !names.is_empty();
+    let id = zone.id.clone();
+    let slot = d.zones.iter_mut().find(|z| z.id == id).ok_or(StoreError::ZoneNotFound)?;
+    *slot = zone.clone();
+    if certify {
+        order_first_certificate(d, clock, sync_node, &id)?;
+    }
+    Ok(zone)
+}
+
+/// A full zone is served from now on: order the certificate for its apex and
+/// everything one level below, when it has none of its own.
+fn order_first_certificate(d: &mut Data, clock: &HlcClock, sync_node: &str, zone_id: &str) -> Result<(), StoreError> {
+    let name = d.zones.iter().find(|z| z.id == zone_id).map(|z| z.name.clone()).ok_or(StoreError::ZoneNotFound)?;
+    let hosts: HashSet<&str> = d.certificate_packs.iter().filter(|p| p.meta.zone_id == zone_id).flat_map(|p| &p.hosts)
+        .chain(d.certificates.iter().filter(|c| c.meta.zone_id == zone_id).flat_map(|c| &c.hosts)).map(String::as_str).collect();
+    if hosts.contains(name.as_str()) && hosts.contains(format!("*.{name}").as_str()) {
+        return Ok(());
+    }
+    // two nodes may see the domain handed over at the same moment: what each orders is one pack
+    let id = crate::acme::sha256(format!("first certificate of {zone_id}").as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect::<String>();
+    if d.certificate_packs.iter().any(|p| p.meta.id == id) {
+        return Ok(());
+    }
+    let pack: CertificatePack = apply_save_item(d, clock, sync_node, zone_id, None, serde_json::json!({}), true)?;
+    if let Some(p) = d.certificate_packs.iter_mut().find(|p| p.meta.id == pack.meta.id) {
+        p.meta.id = id;
+    }
+    Ok(())
 }
 
 fn apply_create_zone(
@@ -4280,7 +4438,7 @@ fn apply_create_zone(
     let zone = Zone {
         id: new_id(),
         name,
-        status: "active".into(),
+        status: crate::zonecheck::ACTIVE.into(),
         paused: false,
         name_servers,
         serial: chrono::Utc::now().timestamp() as u32,
@@ -4292,6 +4450,8 @@ fn apply_create_zone(
         signed_urls: None,
         owner: None,
         restricted_origins: false,
+        activation: None,
+        https_when_ready: false,
         created_on: ts.clone(),
         modified_on: ts,
         sync,
@@ -4330,15 +4490,35 @@ fn apply_set_zone_kind(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str
     if !matches!(kind, "full" | "partial" | "cert") {
         return invalid("zone type must be 'full', 'partial' or 'cert'");
     }
-    if !d.zones.iter().any(|z| z.id == id) {
-        return Err(StoreError::ZoneNotFound);
-    }
-    let sync = stamp_next(d, clock, sync_node, false);
-    let z = d.zones.iter_mut().find(|z| z.id == id).ok_or(StoreError::ZoneNotFound)?;
+    let mut z = d.zones.iter().find(|z| z.id == id).cloned().ok_or(StoreError::ZoneNotFound)?;
+    let (was, waited) = (z.kind.clone(), z.waiting());
     z.kind = kind.to_string();
+    let names = crate::zonecheck::public_names(crate::deployment::hosts(d).unwrap_or_default().into_iter().chain(z.name_servers.iter().cloned()));
+    crate::zonecheck::kind_changed(d, &mut z, &was, waited, &names);
     z.modified_on = now();
-    z.sync = sync;
-    Ok(z.clone())
+    z.sync = stamp_next(d, clock, sync_node, false);
+    let slot = d.zones.iter_mut().find(|z| z.id == id).ok_or(StoreError::ZoneNotFound)?;
+    *slot = z.clone();
+    Ok(z)
+}
+
+fn apply_zone_seen(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str, names: &[String], seen: &crate::zonecheck::parent::Seen, at: i64) -> Result<bool, StoreError> {
+    let z = d.zones.iter().find(|z| z.id == id).ok_or(StoreError::ZoneNotFound)?;
+    let was = z.status.clone();
+    let Some(mut next) = crate::zonecheck::judge(d, z, names, seen, at) else { return Ok(false) };
+    let changed = next.status != was;
+    if changed {
+        tracing::info!("the zone {} is {} now (it was {was})", next.name, next.status);
+        next.modified_on = now();
+    }
+    next.sync = stamp_next(d, clock, sync_node, false);
+    let certify = was == crate::zonecheck::PENDING && next.kind == "full" && next.served();
+    let slot = d.zones.iter_mut().find(|z| z.id == id).ok_or(StoreError::ZoneNotFound)?;
+    *slot = next;
+    if certify {
+        order_first_certificate(d, clock, sync_node, id)?;
+    }
+    Ok(changed)
 }
 
 fn apply_set_zone_paused(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str, paused: bool) -> Result<Zone, StoreError> {
@@ -4416,7 +4596,7 @@ fn apply_delete_zone(d: &mut Data, clock: &HlcClock, sync_node: &str, id: &str) 
     let packs: HashSet<String> = d.certificate_packs.iter().map(|p| p.meta.id.clone()).chain(d.custom_hostnames.iter().map(|h| h.meta.id.clone())).collect();
     let mut rm_chal = Vec::new();
     d.acme_challenges.retain(|c| {
-        if packs.contains(&c.pack_id) {
+        if packs.contains(c.owner()) {
             true
         } else {
             rm_chal.push(c.sync_key());

@@ -456,7 +456,7 @@ impl Item for AccessApp {
         if !in_zone(zone, &base) {
             return invalid(format!("domain '{raw}' is not part of zone {}", zone.name));
         }
-        if let Some(inner) = d.zones.iter().find(|z| z.id != zone.id && z.kind != "cert" && z.name.len() > zone.name.len() && in_zone(z, &base)) {
+        if let Some(inner) = d.zones.iter().find(|z| z.id != zone.id && z.served() && z.name.len() > zone.name.len() && in_zone(z, &base)) {
             return invalid(format!("domain '{raw}' is served by zone {}, not by {}", inner.name, zone.name));
         }
         self.domain = if wild { format!("*.{base}") } else { base };

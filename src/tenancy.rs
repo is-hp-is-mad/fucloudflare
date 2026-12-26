@@ -165,9 +165,9 @@ pub fn worker_named(body: &[u8]) -> Option<String> {
 /// administrator? Not at or below a zone of anybody else, which would take
 /// over hosts of that zone, and not above one, which would take its parent
 /// name: an error saying which zone stands in the way.
-pub fn may_create(zones: &[crate::store::Zone], name: &str, owner: Option<&str>) -> Result<(), String> {
+pub fn may_create<'a>(zones: impl IntoIterator<Item = &'a crate::store::Zone>, name: &str, owner: Option<&str>) -> Result<(), String> {
     let under = |child: &str, parent: &str| child.strip_suffix(parent).is_some_and(|rest| rest.ends_with('.'));
-    match zones.iter().find(|z| (z.name == name || under(name, &z.name) || under(&z.name, name)) && z.owner.as_deref() != owner) {
+    match zones.into_iter().find(|z| (z.name == name || under(name, &z.name) || under(&z.name, name)) && z.owner.as_deref() != owner) {
         Some(z) if z.name == name => Err(format!("zone '{name}' already exists")),
         Some(z) => Err(format!("'{name}' overlaps the zone '{}' of another user: ask an administrator", z.name)),
         None => Ok(()),

@@ -744,6 +744,42 @@ impl PeerSync {
         }
     }
 
+    /// Wait until every full node that answers has taken the configuration as
+    /// it is here now (each says so when it is pushed to it), at most
+    /// `within`: the nodes that have not. One that does not answer is not
+    /// waited for longer than `gone`.
+    pub async fn taken_by_all(&self, within: Duration, gone: Duration) -> Vec<String> {
+        if self.peers.is_empty() || self.role.is_accelerate() {
+            return Vec::new();
+        }
+        let want = self.store.current_rev();
+        let started = std::time::Instant::now();
+        let mut kicked: Option<std::time::Instant> = None;
+        // (one that did not answer earlier may be back: asked at once, not after its pause)
+        self.cursors.lock().await.iter_mut().for_each(|c| c.push_after = None);
+        loop {
+            let behind: Vec<(String, bool)> = {
+                let cursors = self.cursors.lock().await;
+                let name = |i: usize, c: &PeerCursor| if c.peer_node.is_empty() { format!("peer {}", i + 1) } else { c.peer_node.clone() };
+                cursors.iter().enumerate().filter(|(_, c)| c.last_pushed_config_rev < want).map(|(i, c)| (name(i, c), c.push_failures == 0)).collect()
+            };
+            let waited = started.elapsed();
+            if behind.is_empty() || waited >= within || waited >= gone && behind.iter().all(|(_, answers)| !answers) {
+                return behind.into_iter().map(|(name, _)| name).collect();
+            }
+            if kicked.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
+                self.push_to.iter().for_each(Notify::notify_one);
+                kicked = Some(std::time::Instant::now());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The names of the nodes this one pushes to, those that said theirs.
+    pub async fn peer_nodes(&self) -> Vec<String> {
+        self.cursors.lock().await.iter().map(|c| c.peer_node.clone()).filter(|n| !n.is_empty()).collect()
+    }
+
     /// For `/system`: how writes wait for copies here, and how that went.
     pub fn durability_view(&self) -> Value {
         let d = self.durability();

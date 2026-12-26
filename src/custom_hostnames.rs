@@ -171,7 +171,8 @@ fn overlaps(zone: &str, host: &str) -> bool {
 
 /// Is `host` a zone's name or below one? Such a zone answers for it.
 fn covered(zones: &[Zone], host: &str) -> bool {
-    zones.iter().any(|z| in_zone(z, host))
+    // (one that waits for its domain does not answer for it yet)
+    zones.iter().any(|z| !z.waiting() && in_zone(z, host))
 }
 
 impl Item for CustomHostname {
@@ -216,7 +217,7 @@ impl Item for CustomHostname {
                 }
                 let host = check_hostname(&self.hostname).map_err(StoreError::Invalid)?;
                 // which zone is not said: it may be another user's
-                if d.zones.iter().any(|z| overlaps(&z.name, &host)) {
+                if d.zones.iter().any(|z| !z.waiting() && overlaps(&z.name, &host)) {
                     return conflict(format!("'{host}' is a zone of this fleet, or above or below one: it cannot be a custom hostname"));
                 }
                 if crate::store::reserved(&host) {
@@ -246,7 +247,7 @@ impl Item for CustomHostname {
             if !in_zone(zone, &n) {
                 return invalid(format!("custom_origin_server '{n}' is not part of zone {}", zone.name));
             }
-            if let Some(inner) = d.zones.iter().find(|z| z.id != zone.id && z.name.len() > zone.name.len() && in_zone(z, &n)) {
+            if let Some(inner) = d.zones.iter().find(|z| z.id != zone.id && !z.waiting() && z.name.len() > zone.name.len() && in_zone(z, &n)) {
                 return invalid(format!("custom_origin_server '{n}' is served by zone {}, not by {}", inner.name, zone.name));
             }
             self.custom_origin_server = n;
@@ -445,7 +446,7 @@ pub fn due(items: &[CustomHostname], zones: &[Zone], now: i64) -> Vec<CustomHost
         if h.verify_txt.is_empty() || !wants_order(h, now) || time(h.next_attempt.as_deref()).is_some_and(|t| t > now) {
             continue;
         }
-        if !zones.iter().any(|z| z.id == h.meta.zone_id && z.kind != "cert") {
+        if !zones.iter().any(|z| z.id == h.meta.zone_id && z.served()) {
             continue;
         }
         let used = per_zone.entry(h.meta.zone_id.as_str()).or_default();

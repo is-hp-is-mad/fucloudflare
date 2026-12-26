@@ -292,6 +292,8 @@ fn need_segs(segs: &[&str]) -> Need {
         ["zones", z, first, ..] => {
             let area = match *first {
                 "dns_records" => Area::Dns,
+                // whether the domain was handed over: about the zone itself
+                "activation_check" => Area::Zone,
                 // what the request log says of the cache, and filling it: not settings
                 "cache" if segs.get(3) == Some(&"analysis") => Area::Logs,
                 "cache" if segs.get(3) == Some(&"prefetch") => Area::CachePurge,

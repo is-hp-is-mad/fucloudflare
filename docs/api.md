@@ -165,6 +165,7 @@ come back the same way, so the agent can correct them.
 | --- | --- | --- |
 | `fucf_zones_list` | `GET /zones` (name, status, page, per_page) | read-only |
 | `fucf_zone_get` | `GET /zones/{zone_id}` | read-only |
+| `fucf_zone_activation_check` | `PUT /zones/{zone_id}/activation_check` | idempotent |
 | `fucf_dns_records_list` | `GET /zones/{zone_id}/dns_records` (type, name, content, proxied, search, params, page, per_page) | read-only |
 | `fucf_dns_record_create` | `POST /zones/{zone_id}/dns_records` (record) | |
 | `fucf_dns_record_update` | `PATCH /zones/{zone_id}/dns_records/{record_id}` (changes) | destructive, idempotent |
@@ -349,8 +350,10 @@ not this one `404` (code `7003`).
 
 ```
 GET    /zones?name=example.com&status=active
-POST   /zones                             {"name", "type": "full|partial"}
+POST   /zones                             {"name", "type": "full|partial|cert"}
 GET    /zones/{id}  PATCH  DELETE
+GET    /zones/{id}/activation_check       what is known of the domain's name servers
+PUT    /zones/{id}/activation_check       look now; {"skip": true}: serve it without (administrators)
 GET    /zones/{id}/dns_records            filters below
 POST   /zones/{id}/dns_records
 GET    /zones/{id}/dns_records/{id}  PUT  PATCH  DELETE
@@ -409,6 +412,75 @@ curl -s -X POST $BASE/zones/$ZONE/dns_records -H "Authorization: Bearer $TOKEN" 
   later leaves the list answers `530`.
 - Only zones of administrators may have them (see the next section). The panel's records page has
   "添加内部回源" for it, with the node and the address picked from lists.
+
+### A new zone waits for its name servers
+
+A `full` zone starts with `"status": "pending"` and is served once the registry says that the domain is
+handed to this fleet: when the parent of the domain (`com` for `example.com`), asked from the DNS root
+down and never through a recursive resolver, names **at least two** of the fleet's name servers. Other
+name servers beside them do no harm here (certificates that are validated by DNS can fail when the CA asks
+one of those, which does not know the challenge). While it waits,
+
+- records, rules and settings can be made, and the fleet's name servers answer its DNS already;
+- nothing else happens for it: a request for one of its hosts gets `404` ("Not active yet"), no
+  certificate is ordered, no mail is taken (`451`, to come again) or sent, no Spectrum app listens.
+
+When it turns `active`, a certificate for `example.com` and `*.example.com` is ordered, unless the zone
+has one that covers the names below it already.
+
+The fleet looks by itself: at once when one of its name servers is asked about a waiting domain, every
+2 minutes in the first hour, every 10 minutes on the first day, every hour for four weeks, then every 6
+hours. A node that has just started looks at nothing until it has its peers' configuration. `PUT
+/zones/{id}/activation_check` looks now (60 times in ten minutes per account and node, `429` with code
+`2002` beyond; an answer less than 15 seconds old is given again) and answers:
+
+```json
+{
+  "id": "…", "name": "example.com", "type": "full", "status": "pending",
+  "activation": {
+    "served": false, "since": "2026-12-26T10:00:00Z",
+    "name_servers": ["ns1.fleet.example", "ns2.fleet.example", "ns3.fleet.example"], "needed": 2,
+    "found": ["ns1.fleet.example", "ns1.registrar.example"], "found_ours": ["ns1.fleet.example"],
+    "found_on": "2026-12-26T10:04:00Z", "found_above": null,
+    "exact_name_servers": null, "hold": null, "txt_record": null, "yields_on": null,
+    "away_since": null, "stops_on": null, "activated_on": null, "skipped": false
+  },
+  "check": { "name_servers": ["ns1.fleet.example", "ns1.registrar.example"], "ours": ["ns1.fleet.example"],
+             "above": null, "domain_exists": true, "error": null, "checked_on": "2026-12-26T10:06:00Z" }
+}
+```
+
+`GET /zones/{id}` has the same `activation` (`null` for a zone that never had to wait and never moved
+away). A look that failed (`check.error`) changes nothing. An administrator may have a zone served
+without a look: `{"skip": true}` (others get `403`, code `2010`); it is not looked at again, and its first
+certificate is ordered only when the last look showed the fleet's name servers.
+
+**A zone that is active** is looked at every 6 hours. An answer that names none of the fleet's name servers
+(never a lookup that failed) is only said, as `away_since`: the zone is served all the same, `{"skip":
+true}` ends the notice. The one exception is a zone of a user who is not an administrator that was verified
+this way: after 7 days (`stops_on`) its status is `moved` and it is not served until its name servers
+lead back. Zones from before zones were verified are never stopped.
+
+**Active at once** are: a zone below an active `full` zone of the same owner (for an administrator, of anybody), every zone of a fleet whose
+name servers have no public names (the default `ns1.fucf.local`), and an administrator's `partial` zone.
+A `cert` zone is not served and not looked at.
+
+**A user who is not an administrator** has to show a little more, as every zone here gets the same name
+servers, and naming them does not say who asked for it:
+
+- the zone is active once the domain names exactly the two of `exact_name_servers` and no others, or when an
+  administrator skips the check. Until then only the SOA and NS of the domain are answered, and nothing
+  when it named the fleet's name servers already before it was added (`"hold": "proof"`). With `"hold":
+  "admin"` or `"conflict"` (another user's active zone is in the way) only an administrator can help;
+- a `partial` zone needs the TXT record `txt_record` (`_fucf-verify.example.com`) at the domain's own DNS;
+- a zone that was not verified within 7 days (`yields_on`) no longer keeps others from adding the domain: when
+  somebody does, it is deleted with its records and rules. After 28 days it is no longer looked at, unless
+  somebody asks for a look, and its DNS is no longer answered.
+
+New zones start with the settings `ssl` = `full` and `always_use_https` = `true`; the redirect from HTTP
+begins for each host once the edge has a certificate for it (`https_when_ready` in the zone), so a new
+site is not sent to a certificate no browser accepts. Saving `always_use_https`, on or off, ends the
+wait. Zones made before this keep the settings they have.
 
 ### Zones of users who are not administrators
 
@@ -1106,9 +1178,9 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 
 | Setting | Values (default first) |
 | --- | --- |
-| `ssl` | `flexible` (HTTP to the origin), `full` (HTTPS, certificate not checked), `strict` (HTTPS, checked) |
+| `ssl` | `flexible` (HTTP to the origin), `full` (HTTPS, certificate not checked; new zones start with it), `strict` (HTTPS, checked) |
 | `mtls` | `off`, `on`: only visitors with a verified client certificate, see [Visitor client certificates](#visitor-client-certificates-mtls) |
-| `always_use_https` | `false`, `true`: 301 from HTTP to HTTPS |
+| `always_use_https` | `false`, `true`: 302 from HTTP to HTTPS (new zones start with `true`, see [above](#a-new-zone-waits-for-its-name-servers)) |
 | `waf` | `block`, `log`, `off`: the managed ruleset |
 | `waf_sensitivity` | `medium` (score 10), `high` (5), `low` (20): see [The managed ruleset](#the-managed-ruleset) |
 | `waf_relax_authenticated` | `false` (default), `true`: the JSON or text body of a request with API credentials that look real counts a quarter |

@@ -78,6 +78,12 @@ def register_test(
     return _wrap
 
 
+def plain_origin(c: ClusterHarness, zid: str, node: str = "peer_a", **kw: Any) -> None:
+    """New zones start with HTTPS on both sides; the tests' origins speak plain HTTP and are asked over HTTP."""
+    for name, value in (("ssl", "flexible"), ("always_use_https", False)):
+        c.api(node, "PATCH", f"/zones/{zid}/settings/{name}", {"value": value}, **kw)
+
+
 class TestContext:
     """Shared lazy-initialized cluster, local test origins, and helper methods."""
 
@@ -164,6 +170,7 @@ class TestContext:
         assert st == 200 and r.get("success"), f"create zone {name} failed: {st} {r}"
         z = r["result"]
         zid = z["id"]
+        plain_origin(c, zid, node)
         st_rec, r_rec = c.api(
             node,
             "POST",

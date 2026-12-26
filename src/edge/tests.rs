@@ -676,7 +676,50 @@ async fn origin_rules_and_errors() {
     assert_eq!(env.edge.waf.events(&env.zone, 100).iter().filter(|e| e.source == "origin").count(), 1, "once a minute per host and status");
     env.store.update_setting(&env.zone, "always_use_https", json!(true)).unwrap();
     let redirect = get(&env, "example.com", "/a?b=1").await;
-    assert_eq!((redirect.status, redirect.header("location")), (301, Some("https://example.com/a?b=1")));
+    assert_eq!((redirect.status, redirect.header("location")), (302, Some("https://example.com/a?b=1")));
+}
+
+/// A zone added now sends http to https from the start, but a host only once a browser would take the
+/// certificate it is sent to; and a zone that waits for its domain is not served at all.
+#[tokio::test]
+async fn a_new_zone_is_served_once_verified_and_goes_to_https_once_it_can() {
+    let env = setup().await;
+    let z = env.store.create_zone_owned_async("fresh.org", "full", None, false).await.unwrap();
+    assert!(z.served() && z.https_when_ready, "this store's name servers have no public names: active at once");
+    let mut www = rec("www", "A", "127.0.0.1");
+    www.proxied = true;
+    env.store.create_record(&z.id, www).unwrap();
+    assert_ne!(get(&env, "www.fresh.org", "/").await.status, 302, "no certificate yet: served over http");
+    let own = rcgen::generate_simple_self_signed(vec!["www.fresh.org".to_string()]).unwrap();
+    let upload = json!({ "hosts": ["www.fresh.org"], "certificate": own.cert.pem(), "private_key": own.signing_key.serialize_pem() });
+    let cert = env.store.save_item::<crate::items::Certificate>(&z.id, None, upload, true).unwrap();
+    let r = get(&env, "www.fresh.org", "/a").await;
+    assert_eq!((r.status, r.header("location")), (302, Some("https://www.fresh.org/a")));
+    env.store.delete_item::<crate::items::Certificate>(&z.id, &cert.meta.id).unwrap();
+    assert_ne!(get(&env, "www.fresh.org", "/a").await.status, 302);
+    // saved by hand it holds whatever the certificate
+    env.store.update_setting(&z.id, "always_use_https", json!(true)).unwrap();
+    assert!(!env.store.get_zone(&z.id).unwrap().https_when_ready);
+    assert_eq!(get(&env, "www.fresh.org", "/a").await.status, 302);
+
+    // name servers with public names: a zone added from now on waits, and the edge says so
+    let hosts = ["ns1.fleet-dns.net", "ns2.fleet-dns.net"].map(|h| serde_json::from_value(json!({ "host": h })).unwrap()).to_vec();
+    env.store.set_deployment_async(move |_, dep| Ok(crate::deployment::Deployment { name_servers: Some(hosts), ..dep }), false).await.unwrap();
+    let late = env.store.create_zone_owned_async("later.org", "full", None, false).await.unwrap();
+    let mut r = rec("www", "A", "127.0.0.1");
+    r.proxied = true;
+    env.store.create_record(&late.id, r).unwrap();
+    env.store.update_setting(&late.id, "email_routing", json!(true)).unwrap();
+    let page = get(&env, "www.later.org", "/").await;
+    assert_eq!(page.status, 404);
+    assert!(page.body.contains("Not active yet") && page.body.contains("还没有启用"), "{}", page.body);
+    let mail = |store: &Store| crate::mail::route(&store.snapshot(), b"secret", "me@later.org", 0);
+    assert!(matches!(mail(&env.store), crate::mail::Route::Reject(said) if said.starts_with("451 ")), "its mail is to come again");
+    env.store.skip_zone_check_async(&late.id).await.unwrap();
+    assert_ne!(get(&env, "www.later.org", "/").await.status, 404, "served from the moment it is active");
+    assert!(!matches!(mail(&env.store), crate::mail::Route::Reject(said) if said.starts_with("451 ")));
+    // the zones that were there are served through all of it
+    assert_eq!(get(&env, "example.com", "/").await.status, 200);
 }
 
 #[tokio::test]
