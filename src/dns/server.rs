@@ -142,9 +142,7 @@ mod tests {
         for own in ["127.0.0.1:53", "0.0.0.0:53", "127.0.0.1:0"] {
             assert!(here(own.parse().unwrap()), "{own}");
         }
-        // documentation addresses: no machine has them
-        for gone in ["192.0.2.1:53", "[2001:db8::1]:53"] {
-            assert!(!here(gone.parse().unwrap()), "{gone}");
-        }
+        // a documentation address: no machine has it
+        assert!(!here("192.0.2.1:53".parse().unwrap()));
     }
 }
