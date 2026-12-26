@@ -24,6 +24,9 @@
       if (r && r.ok) {
         ended = true;
         state("done");
+        // a risky visitor also confirms (super::pentestguard): the box is ticked, the button goes on
+        var go = document.getElementById("go"), agree = document.getElementById("agree");
+        if (go && agree) { agree.value = "on"; go.disabled = false; try { go.focus({ preventScroll: true }); } catch (e) {} return; }
         setTimeout(function () { if (CFG.r) location.replace(CFG.r); else location.reload(); }, 750);
       } else failed((r && r.code) || "failed");
     },

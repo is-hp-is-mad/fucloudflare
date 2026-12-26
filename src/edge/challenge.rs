@@ -43,12 +43,12 @@ pub const PAGE_PATH: &str = "/cdn-cgi/challenge-platform/page";
 /// (`//host` and `/\host` are other sites to a browser), nothing a header
 /// or a page could be split with.
 pub fn same_site_path(to: &str) -> Option<&str> {
-    let ok = to.starts_with('/')
-        && !to.starts_with("//")
-        && !to.starts_with("/\\")
-        && to.len() <= 2048
-        && !to.chars().any(|c| c.is_control() || c == '\\');
-    ok.then_some(to)
+    (to.len() <= 2048 && same_site(to)).then_some(to)
+}
+
+/// The same, however long.
+pub(super) fn same_site(to: &str) -> bool {
+    to.starts_with('/') && !to.starts_with("//") && !to.starts_with("/\\") && !to.chars().any(|c| c.is_control() || c == '\\')
 }
 
 /// The value of `name` in a query, percent-decoded.
@@ -663,15 +663,17 @@ pub fn is_navigation(headers: &HeaderMap) -> bool {
 /// The challenge page for a visitor of `zone_id`.
 #[cfg(test)]
 pub fn page(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray: &str, lang: Lang, colo: &str) -> Response<Body> {
-    page_at(waf, zone_id, ip, ua, click, ray, lang, colo, Level::Medium, None, None)
+    page_at(waf, zone_id, ip, ua, click, ray, lang, colo, Level::Medium, None, None, None)
 }
 
 /// The challenge page, at a security level. With `to`, it is the check on
 /// its own ([`PAGE_PATH`]): once passed, the page goes there instead of
-/// loading itself again.
+/// loading itself again. With `ask`, a risky visitor is asked to confirm on
+/// the same page (super::pentestguard): the box is the one to tick, so there is
+/// always one, and once it is passed a button goes on.
 #[allow(clippy::too_many_arguments)]
-pub fn page_at(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray: &str, lang: Lang, colo: &str, level: Level, once: Option<&str>, to: Option<&str>) -> Response<Body> {
-    let (mut config, ticket, sealed) = issue(waf, zone_id, ip, ua, click, level, once);
+pub fn page_at(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray: &str, lang: Lang, colo: &str, level: Level, once: Option<&str>, to: Option<&str>, ask: Option<&super::pentestguard::Ask>) -> Response<Body> {
+    let (mut config, ticket, sealed) = issue(waf, zone_id, ip, ua, click || ask.is_some(), level, once);
     if let Some(to) = to.and_then(same_site_path) {
         config["r"] = json!(to);
     }
@@ -692,12 +694,17 @@ pub fn page_at(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray:
     } else {
         bi("这通常只需要一两秒，完成后会自动继续。", "This usually takes a second or two, and continues by itself.")
     };
+    let (heading, lead, body, more_css) = match ask {
+        Some(ask) => (super::pentestguard::Ask::title(), ask.statement(), "<body class=\"gd\"><main role=\"dialog\" aria-modal=\"true\">", super::pentestguard::CSS),
+        None => (heading, format!("<p>{lead}</p>"), "<body><main>", ""),
+    };
+    let form = ask.map(|a| a.form(true)).unwrap_or_default();
     let html = format!(
         "<!doctype html><html lang=\"{html_lang}\" data-lang=\"{lang}\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow\">\
-         <title>{title}</title><style>{PAGE_CSS}{CSS}{MARK_CSS}</style></head><body><main>\
+         <title>{title}</title><style>{PAGE_CSS}{CSS}{MARK_CSS}{more_css}</style></head>{body}\
          <button type=\"button\" id=\"lang\" class=\"lang\" aria-label=\"Language / 语言\"><span data-l=\"zh\">English</span><span data-l=\"en\">中文</span></button>\
-         {PAGE_MARK}<h1>{heading}</h1><p>{lead}</p>\
+         {PAGE_MARK}<h1>{heading}</h1>{lead}\
          <div class=\"fc\" id=\"box\" data-state=\"working\" aria-live=\"polite\">\
            <label class=\"fc-hit\"><input type=\"checkbox\" id=\"cb\" disabled>{MARK_SVG}\
              <span class=\"fc-say\"><span class=\"s-working\">{working}</span><span class=\"s-ready\">{ready}</span>\
@@ -705,13 +712,13 @@ pub fn page_at(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray:
            <span class=\"fc-brand\">fucf<small>{privacy}</small></span><span class=\"fc-bar\"></span>\
          </div>\
          <p class=\"fc-msg\"><code id=\"msg\"></code></p>\
-         <div class=\"acts fc-retry\"><button type=\"button\" id=\"retry\">{again}</button></div>\
+         <div class=\"acts fc-retry\"><button type=\"button\" id=\"retry\">{again}</button></div>{form}\
          <noscript><p>{noscript}</p></noscript>\
          <footer><span>Ray ID <code>{ray}</code></span><span>{node} <code>{colo}</code></span><span>fucf</span></footer>\
          </main><script type=\"application/json\" id=\"fc\">{config}</script><script>{script}{stage}</script>{LANG_SCRIPT}</body></html>",
         title = if click { "请稍候… · Just a moment..." } else { "请稍候… · Just a moment..." },
         working = bi("正在验证…", "Verifying…"),
-        ready = bi("确认您是真人", "Verify you are human"),
+        ready = if ask.is_some() { super::pentestguard::Ask::promise() } else { bi("确认您是真人", "Verify you are human") },
         verifying = bi("正在验证…", "Verifying…"),
         done = bi("成功！", "Success!"),
         fail = bi("验证失败", "Verification failed"),
@@ -1494,9 +1501,9 @@ mod tests {
         assert_eq!(query_value(Some("xu=1"), "u"), None);
         assert_eq!(page_link("//evil.example/", false), "/cdn-cgi/challenge-platform/page?to=%2F");
         let waf = Waf::new();
-        let html = String::from_utf8(futures_body(page_at(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, false, "ray", Lang::En, "SIN", Level::Medium, None, Some("/back")))).unwrap();
+        let html = String::from_utf8(futures_body(page_at(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, false, "ray", Lang::En, "SIN", Level::Medium, None, Some("/back"), None))).unwrap();
         assert!(html.contains("\"r\":\"/back\""));
-        let html = String::from_utf8(futures_body(page_at(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, false, "ray", Lang::En, "SIN", Level::Medium, None, Some("//evil")))).unwrap();
+        let html = String::from_utf8(futures_body(page_at(&waf, "z", "198.51.100.7".parse().unwrap(), CHROME, false, "ray", Lang::En, "SIN", Level::Medium, None, Some("//evil"), None))).unwrap();
         let config: Value = serde_json::from_str(html.split("id=\"fc\">").nth(1).unwrap().split("</script>").next().unwrap()).unwrap();
         assert!(config.get("r").is_none());
     }

@@ -208,7 +208,7 @@ impl Who {
 }
 
 /// An address as clients are told apart by: IPv6 by /64, the size one gets.
-fn address(ip: IpAddr) -> String {
+pub(super) fn address(ip: IpAddr) -> String {
     match ip.to_canonical() {
         IpAddr::V4(a) => a.to_string(),
         IpAddr::V6(a) => {

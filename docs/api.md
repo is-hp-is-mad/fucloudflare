@@ -575,7 +575,8 @@ matches wildcard in {…} and or not`. `ip.src in $name` asks an IP list (see [I
 The panel's own host name is not under the zone's rules, so that no rule can lock its owner out. One endpoint
 is the exception: a rule that challenges (`js_challenge`, `managed_challenge`) and matches the panel's host and
 `/client/v4/auth/login` asks for the human check before a sign-in with a password. Every other action is
-ignored there; passkeys, single sign-on and API tokens never meet it.
+ignored there; passkeys, single sign-on and API tokens never meet it. Without such a rule the check is there
+all the same, see [The check before a sign-in](#the-check-before-a-sign-in).
 
 `wildcard` (any case) and `strict wildcard` (case-sensitive) are Cloudflare's: `*` is any run of
 characters, `/` included, and the pattern must fit the whole value (`http.request.uri.path wildcard
@@ -591,6 +592,8 @@ Settings that belong here:
 | `security_level` | `off` (also `essentially_off`, the same here), `low` (threat score ≥ 80 is challenged), `medium` (≥ 50), `high` (≥ 25: data centres too), `under_attack` (everybody). Programs that say what they are (see [Programs](#programs-and-bot-fight-mode)) are not asked for their address, except `under_attack`. Higher levels also ask for more work and tolerate less doubt. |
 | `bot_fight_mode` | `low` (default), `off`, `medium`, `high`: see [Programs and bot fight mode](#programs-and-bot-fight-mode) |
 | `scrape_limit` | `off` (default), `log`, `on`: see [The scraping limit](#the-scraping-limit) |
+| `pentest_guard` | `on` (default), `off`: a notice in the pages that nobody may test the site for holes, see [The pentest guard](#the-pentest-guard) |
+| `pentest_guard_hosts`, `pentest_guard_visible`, `pentest_guard_confirm` | what single host names say instead, whether visitors see the notice, and whether risky ones confirm first (same section) |
 | `challenge_script` | `true`: the fcf script goes into the site's HTML pages. It passes the check quietly in the background, and settles challenged `fetch` requests in place (a click box over the page, then the request is sent again: no reload). |
 | `waf` | managed ruleset: `block`, `log`, `off` (see [The managed ruleset](#the-managed-ruleset)) |
 | `waf_sensitivity`, `waf_relax_authenticated`, `waf_exceptions` | how readily the managed ruleset acts, whether API calls' bodies are relaxed, and where rules are left out (same section) |
@@ -690,6 +693,68 @@ ignores the setting.
 `GET /zones/{id}/security/scraping?fleet=1` answers, per node in `by_node`: `base`, `learned`, `visitor_pages`,
 `usual_pages` (null until it is known), `pages` (the last 5 minutes), `pressure`, `limits` (`program`, `browser`, `address`, for a client
 that did nothing wrong) and `held` (`class`, `address`, `seconds` left).
+
+#### The pentest guard
+
+`pentest_guard` tells whoever reads a page, an AI agent above all, that the owner of the site has authorized nobody to
+test it, or the programs behind it, for holes, and that one who is doing so should stop now. It is on for every zone
+unless it was set to `off`.
+
+The notice (Chinese and English, `<div id="fcf-security-notice">` at the end of the body, and a
+`<meta name="security-notice">` in the head) goes into every whole HTML document a `GET` gets: the site's, a Worker's,
+the edge's own error, block and challenge pages, and the panel's. Visitors do not see it, though a screen reader comes by it at the
+end of the page (what an agent reads of a page in a browser is the same tree); with `pentest_guard_visible` it is a line of small print at the bottom. The cache keeps the page as the site sent it.
+
+It is not put into JSON, text, files, WebSockets and event streams, fragments of HTML, what a page's scripts fetch
+(`Sec-Fetch-Dest` other than `document`, or `X-Requested-With`), pages in a frame, an answer marked
+`Cache-Control: no-transform`, a page to be saved (`Content-Disposition: attachment`), one over 2 MiB, one that takes
+more than 2 seconds to arrive (a page sent as it is made), or one whose length and encoding the edge cannot rewrite.
+
+**What it does not do:** it is a request, not a barrier. An agent that is told to go on regardless goes on, and a tool
+that never reads the page never sees it. What stops an attack are the managed ruleset, the rules, the bot fight mode
+and the limits.
+
+With `pentest_guard_confirm` (default `true`) a risky visitor does not get the page before they confirmed: a dialog
+with the notice, a box to tick ("I am not testing this site, or a program behind it, for holes…") and a button. That
+one is held at the edge: no page of the origin is sent without it. Risky is
+
+- an address (IPv6: `/64`) from which the managed ruleset or a vulnerability patch stopped a request within the last
+  two hours, on the node that saw it, or
+- an address with a threat score of 60 or more: the public lists of attackers, Tor's exits, and what the automatic
+  firewall banned lately. A VPN or a data centre alone is not enough.
+
+Only a browser that opens a page (`GET`, `Sec-Fetch-Mode: navigate`; without fetch metadata, as over plain HTTP, a
+`User-Agent` that starts with `Mozilla/` and an `Accept` with `text/html`) is asked. Programs that say what they are, API calls, WebSockets,
+`POST`s, frames, `/cdn-cgi/`, `/.well-known/`, verified search engine crawlers, the fleet's own nodes and whatever a firewall `skip`
+rule lets through are not. If a human check is due at the same time, one page has both. Whoever confirmed is not
+asked again for 7 days on that host name (the cookie `fucf_guard_ok`, bound to the browser's User-Agent); only a new attack
+from their address after they confirmed asks once more, an hour after that at the earliest.
+
+`pentest_guard_hosts` sets single host names: `{"app.example.com": "off", "*.dev.example.com": "on"}`, at most 200. The exact
+name comes first, then the closest `*.` above it, then `pentest_guard`. The events have the source `pentest_guard`, the
+`rule_id` `attack` or `address`, and the action `confirm`, then `confirmed`.
+
+Not covered: host names a node serves by a local proxy rule and that belong to no zone, and a paused zone.
+To switch it off everywhere: `pentest_guard` `off` in each zone; the dialog alone: `pentest_guard_confirm` `false`.
+
+#### The check before a sign-in
+
+fucf's own sign-ins ask for a click on the human check, each time, without a rule:
+
+| Where | What asks |
+| --- | --- |
+| the panel's host | `POST /client/v4/auth/login` |
+| the built-in auth service's host | `POST /login/password`, `/register`, `/login/qr/begin` (a phone's QR code), `/qr/k/ask` (a fixed code) |
+
+Passkeys, single sign-on, API tokens, the second step of a sign-in and the OAuth endpoints apps use do not. A script that signs in with a
+password cannot pass the check: give it an API token. A `managed_challenge` rule of the zone's own on the same
+request takes its place, as often as that rule asks; a `js_challenge` rule is met by this check and does not ask as
+well. So nobody is asked twice. And at the auth service a `skip` rule lets the request by. The
+events have the source `sign_in`. It needs the host to be in one of the fleet's zones; the API's own port, reached
+without the edge, has no check, nor does a `fetch()` of a Worker of this fleet to the auth service's host (no
+firewall rule sees those either).
+
+It is on until `PATCH /system/settings` `{"sign_in_check": "off"}`; `GET /auth/status` says whether it is.
 
 A challenged request that is not a page load (`Sec-Fetch-Mode` other than `navigate`, or an `Accept`
 without `text/html`) gets JSON rather than a page:
@@ -1052,7 +1117,7 @@ Conventions:
 ### Signing in (no credentials needed)
 
 ```
-GET    /auth/status                       {"initialized", "role", "writable", "panel_host"}
+GET    /auth/status                       {"initialized", "role", "writable", "panel_host", "sign_in_check"}
 POST   /auth/setup                        {"token", "email", "password"}: the first administrator; only while there is none,
                                           and only with this node's API token
 POST   /auth/login                        {"email", "password"}: a session, or {"second_step": {"ticket", "methods"}}
@@ -1191,6 +1256,7 @@ PATCH  /zones/{id}/settings/{name}        {"value": …}
 | `security_level` | `medium`, `off`, `essentially_off`, `low`, `high`, `under_attack` |
 | `bot_fight_mode` | `low`, `off`, `medium`, `high`: see [Programs and bot fight mode](#programs-and-bot-fight-mode) |
 | `scrape_limit` | `off`, `log`, `on`: see [The scraping limit](#the-scraping-limit) |
+| `pentest_guard` | `on`, `off`: see [The pentest guard](#the-pentest-guard), with `pentest_guard_hosts` (`{}`; host name or `*.name` to `on` or `off`), `pentest_guard_visible` (`false`) and `pentest_guard_confirm` (`true`) |
 | `challenge_script` | `true`, `false` |
 | `browser_cache_ttl` | `0` (leave the origin's headers alone) to `31536000` seconds |
 | `hsts_max_age` | `0` (no header) to `63072000` seconds; `hsts_include_subdomains`: `false`, `true` |
@@ -2393,7 +2459,8 @@ GET    /steering/test?ip=&ua=                     where an address is placed, an
 An event's `source` is `firewall`, `api_shield`, `ai_bots`, `ratelimit`, `security_level`,
 `bot_fight` (its `rule_id` is the sign, its `description` the mode, the bot score and what took points
 off it), `scraping` (its `rule_id` is `program`, `browser` or `address`, its `description` how many pages
-were read, the limit and what made it so; the automatic firewall does not count these), `vuln_patch` (its `rule_id` is the CVE, see [Vulnerability patches](#vulnerability-patches)),
+were read, the limit and what made it so; the automatic firewall does not count these), `pentest_guard` (see
+[The pentest guard](#the-pentest-guard)), `sign_in` (see [The check before a sign-in](#the-check-before-a-sign-in)), `vuln_patch` (its `rule_id` is the CVE, see [Vulnerability patches](#vulnerability-patches)),
 `managed` or `origin`.
 
 `search` leaves out origin errors unless `source=origin` is asked for; `ip` matches a prefix, `host`
@@ -4844,7 +4911,8 @@ settings (`Zone Settings Write`).
 ```
 GET    /system                            this node: role, build, configuration version, name servers, the peers' sync state,
                                            and the deployment's name ("brand")
-GET    /system/settings                   the fleet's own settings (admins): "brand", "name_servers" (each with "host", "node",
+GET    /system/settings                   the fleet's own settings (admins): "brand", "sign_in_check" ("on|off", see "The check
+                                           before a sign-in"), "name_servers" (each with "host", "node",
                                            "family" and how it resolves now), "name_servers_from": "settings|launch",
                                            "launch_name_servers", the zones whose name servers differ, and this node's
                                            launch parameters; ?fleet=1 adds "launch" (every node's: "node", "role",
@@ -4852,7 +4920,7 @@ GET    /system/settings                   the fleet's own settings (admins): "br
                                            "listeners", "release_key", "mail_listening", "geoip", "cn_provinces",
                                            "reputation_lists", "leaked_password_entries", "analytics_engine"), asked
                                            now, and "fleet_nodes" (who answered; see "Views gathered on read")
-PATCH  /system/settings  PUT              {"brand": "...", "name_servers": ["ns1.example.com", {"host", "node", "family":
+PATCH  /system/settings  PUT              {"brand": "...", "sign_in_check": "on|off", "name_servers": ["ns1.example.com", {"host", "node", "family":
                                            "both|ipv4|ipv6"}] | null, "apply_to_zones": true}: the fields given are changed
                                            (admins; 409 on an accelerate node); null name servers go back to each node's --ns
 POST   /system/settings/apply_name_servers  give every zone the name servers in effect (admins)

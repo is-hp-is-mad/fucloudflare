@@ -112,7 +112,19 @@ if (res.headers.get("fcf-mitigated") === "challenge") await fcf.solve(await res.
 addEventListener("fcf:passed", () => reconnect());
 ```
 
+## 登录前的人机验证
+
+面板的密码登录，和内置认证服务的密码登录、注册、扫码登录（`/login/qr/begin`）、授权码登录（`/qr/k/ask`）自带验证，不用写规则：每次都要点一下，票据的 `o` 是 `fucf_sign_in`。
+通行密钥、单点登录、API 令牌不问。系统设置里的“登录验证”（`sign_in_check`）可以关掉。
+
+## 和反渗透确认一起出现时
+
+高风险访客打开网页时可能要做两件事：人机验证，和确认自己没有在做渗透测试（`pentest_guard_confirm`，见 README“反 AI 渗透保护”）。
+这时只出一个页面：勾选写着声明的验证框，通过后按“确认并继续”。响应头照旧是 `fcf-mitigated: challenge`；只要确认、不用验证时是 `fcf-mitigated: confirm`，它只出现在打开网页的请求上，`fetch` 和 XHR 不会遇到。
+
 ## 管理面板的密码登录
+
+上面“登录前的人机验证”对面板一直有效，不写规则也有。自己写的 `managed_challenge` 规则会代替它；`js_challenge` 规则比它松，由它一并算过。想完全不点，先在系统设置里关掉“登录验证”，再按需要写规则。
 
 面板的域名不归区域规则管（写错一条规则也不会把自己锁在外面），只有一处例外：密码登录 `POST /client/v4/auth/login`。
 面板域名所在的区域里，匹配它的 `js_challenge` / `managed_challenge` 规则会先要人机验证，别的动作（拦截、跳过）在这里不起作用；

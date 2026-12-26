@@ -3358,6 +3358,8 @@ async fn images_are_resized_for_a_zone_that_turns_it_on_and_only_from_its_own_pa
 #[tokio::test]
 async fn pages_get_the_script_and_scripts_get_json() {
     let env = setup().await;
+    // (its notice goes into the same places: tests/guard.rs)
+    env.store.update_setting(&env.zone, "pentest_guard", json!("off")).unwrap();
     let r = get(&env, "example.com", "/page.html").await;
     assert_eq!(r.status, 200);
     assert!(r.body.contains(&format!("<title>t</title>{}</HEAD>", super::SCRIPT_TAG)), "{}", r.body);
@@ -4341,6 +4343,8 @@ async fn hotlink_protection_refuses_other_sites_pages_before_the_cache() {
 #[tokio::test]
 async fn email_obfuscation_rewrites_pages_as_they_leave_and_the_cache_keeps_the_origins() {
     let env = setup().await;
+    // (its notice goes into the same places: tests/guard.rs)
+    env.store.update_setting(&env.zone, "pentest_guard", json!("off")).unwrap();
     let r = get(&env, "example.com", "/contact.html").await;
     assert!(r.body.contains("<p>Mail info@example.com</p>") && !r.body.contains("email-decode"), "off by default: {}", r.body);
     env.store.update_setting(&env.zone, "email_obfuscation", json!("on")).unwrap();
@@ -4572,6 +4576,8 @@ async fn the_managed_robots_txt_keeps_the_origins_file_and_adds_the_ai_crawlers_
 async fn web_analytics_puts_its_beacon_into_the_zones_pages_and_counts_what_the_beacons_tell() {
     use crate::edge::webanalytics::{self, TAG};
     let env = setup().await;
+    // (its notice goes into the same places: tests/guard.rs)
+    env.store.update_setting(&env.zone, "pentest_guard", json!("off")).unwrap();
     let views = |env: &Env| env.edge.web_analytics.days(&env.zone, 0, u32::MAX).iter().map(|(_, d)| d.views).sum::<u64>();
     let beacon = |host: &str, path: &str| json!({ "h": host, "p": path, "r": "search.example.net", "t": 640 }).to_string();
     let post = |extra: &'static str, body: String| {
@@ -4893,6 +4899,7 @@ async fn a_target_that_offers_http2_takes_it_where_the_server_picks_it_and_http1
     assert_eq!(saw(old).await, ["HTTP/1.1 authority=backend.internal te=- type=- path=/one", "HTTP/1.1 authority=backend.internal te=- type=- path=/two"]);
 }
 
+mod guard;
 mod oncepass;
 
 mod rawheaders;

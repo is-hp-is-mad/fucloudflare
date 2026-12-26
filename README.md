@@ -269,6 +269,9 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `edge_nodes` | 节点名数组（默认空） | 只由这些节点服务该域名；空表示所有节点，按访客位置调度 |
 | `security_level` | `off` / `essentially_off` / `low` / `medium`(默认) / `high` / `under_attack` | 按访客 IP 的威胁分决定谁要先过人机验证（见"安全级别、IP 纯净度与页面内人机验证"）；`under_attack` 时所有访客都要过（防火墙的 `skip` 规则可豁免，如回调接口） |
 | `scrape_limit` | `off`(默认) / `log` / `on` | 抓取限制：读页面远多于正常访客的先停一会儿，上限按站点流量实时算（见"抓取限制"） |
+| `pentest_guard` | `on`(默认) / `off` | 反 AI 渗透保护：网页里放一段声明，没有授权任何人做渗透测试（见"反 AI 渗透保护"） |
+| `pentest_guard_hosts` | 对象（默认空，最多 200 个） | 单个主机名或 `*.上级` 自己的开关，如 `{"app.example.com": "off"}`，没写的跟随 `pentest_guard` |
+| `pentest_guard_visible` / `pentest_guard_confirm` | bool（默认关）/ bool（默认开） | 声明让访客也看得到 / 高风险访客先勾选确认才能看网页 |
 | `challenge_script` | bool（默认开） | 把 fucf 的验证脚本注入站点的 HTML 页面：后台静默完成验证，并就地处理被要求验证的 `fetch` 请求 |
 | `browser_cache_ttl` | 秒（默认 0） | 边缘会缓存的内容，浏览器缓存时间不足该值时提到该值；0 表示不改源站的 `Cache-Control` |
 | `hsts_max_age` / `hsts_include_subdomains` | 秒（默认 0）/ bool | HTTPS 响应带 `Strict-Transport-Security`；0 表示不发 |
@@ -509,6 +512,29 @@ User-Agent 谁都能写，所以这不是防爬手段：大量抓页面的交给
 
 平时的流量由每个节点自己学（三天前的只算一半），重启不丢，加速节点除外；限制约 15 秒内传到其他节点。看不出来的：分散在很多 IP、每个只读一点的，慢慢读的，绕过网页直接拿接口数据或用 POST 取的。接口如果把数据标成 `text/html` 返回，会被当成网页数。
 `GET /zones/{id}/security/scraping?fleet=1` 列出各节点现在的上限和正在限制的客户端。
+
+### 反 AI 渗透保护
+
+`pentest_guard`（默认 `on`；面板“安全”页的“反 AI 渗透保护”，源码 `src/edge/pentestguard.rs`）：在网页里放一段中英文声明，说明站点的主人没有授权任何人对本站和它背后的程序做渗透测试，正在做的请立即停止。
+
+- 默认看不到，读网页的 AI 能读到（读屏软件在页面最后也会读到）；`pentest_guard_visible` 开启后以一行小字出现在网页底部。
+- 只加在 `GET` 得到的完整 HTML 网页里，包括错误页、拦截页、验证页和管理面板。JSON、文件、WebSocket、HTML 片段、页面脚本发出的请求、iframe 里的页面、要保存成文件的页面（`Content-Disposition: attachment`）、`Cache-Control: no-transform` 的应答、2 MiB 以上的和 2 秒内没传完的页面（边生成边发的）不变；缓存里存的还是源站的原样。
+- 每个主机名可以单独开关（`pentest_guard_hosts`）：先看这个名字自己的，再看最近的 `*.上级`，最后看总开关。
+- 它是一句请求，靠对方听劝：被要求硬来的、根本不读网页的工具不会停。拦攻击靠托管规则、防火墙规则、自动质询和限速。
+
+`pentest_guard_confirm`（默认开）：高风险访客打开网页时先看到弹窗，勾选并点“确认并继续”才给网页，这一步由边缘执行，没确认之前源站的网页不会发出去。高风险是指：
+
+- 最近两小时内，这个 IP（IPv6 按 /64）有请求被托管规则或漏洞虚拟补丁拦下（在看到它的那台节点上）；
+- 或者 IP 威胁分 60 以上：公开的攻击者名单、Tor 出口、最近被自动防火墙封过的。只是 VPN 或机房不算。
+
+只问浏览器打开网页。老实报上名字的程序、接口、WebSocket、POST、iframe、`/cdn-cgi/`、`/.well-known/`、验证过的搜索引擎、机群自己的节点、`skip` 规则放行的都不问。同时要做人机验证的，合在一个页面里。确认过的 7 天内在这个主机名下不再问，除非确认之后同一个地址又有攻击（最早一小时后再问一次）。安全事件的来源是 `pentest_guard`。
+不归任何域名管的本机代理规则、暂停的域名不在里面。
+
+### 登录前的人机验证
+
+fucf 自己的登录不用写规则，每次都要先点一下人机验证（源码 `src/edge/signin.rs`）：面板的密码登录，内置认证服务的密码登录、注册、扫码登录和授权码登录。通行密钥、单点登录、API 令牌、登录的第二步和 App 用的 OAuth 接口不问。
+自己写的 `managed_challenge` 规则命中同一个请求时只按那条规则问，`js_challenge` 规则则由这次验证一并算过，不会问两次；认证服务的主机上，`skip` 规则可以放行。直接连管理接口端口（不经过边缘）的没有验证。
+关闭：系统设置的“登录验证”，或 `PATCH /client/v4/system/settings {"sign_in_check": "off"}`。
 
 ### DNS 响应限速与内核层封禁
 

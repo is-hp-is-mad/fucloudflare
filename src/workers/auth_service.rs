@@ -174,8 +174,16 @@ pub fn current(d: &Data) -> Option<&AuthService> {
 
 /// The built-in provider's script for the snapshot (crate::store::Snapshot).
 pub fn builtin_script(d: &Data) -> Option<WorkerScript> {
-    current(d).and_then(AuthService::script)
+    let mut script = current(d).and_then(AuthService::script)?;
+    // the page says that a check comes first (what asks for it is the edge: crate::edge::signin)
+    if !d.deployment.as_ref().is_some_and(|dep| dep.sign_in_check_off) {
+        script.vars.insert(CHECK_VAR.to_string(), "on".to_string());
+    }
+    Some(script)
 }
+
+/// The variable that tells the provider's pages of the human check before a sign-in.
+pub const CHECK_VAR: &str = "SIGN_IN_CHECK";
 
 /// The built-in script is bound only to the service's own host, and only
 /// by the service's own endpoints (which save the settings first).

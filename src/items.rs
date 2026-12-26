@@ -300,6 +300,17 @@ pub struct Settings {
     /// pages than the site's visitors is held back for a while, by limits
     /// that follow its traffic: `off`, `log`, `on`.
     pub scrape_limit: String,
+    /// The pentest guard (crate::edge::pentestguard), `on` / `off`: a notice
+    /// in the zone's pages, unseen by people, that nobody is authorized to
+    /// test the site for holes; and a dialog risky visitors have to confirm.
+    pub pentest_guard: String,
+    /// What it is for single host names, whatever `pentest_guard` says:
+    /// `on` or `off` by name, `*.name` for the names below one.
+    pub pentest_guard_hosts: BTreeMap<String, String>,
+    /// The notice is a line people see, too.
+    pub pentest_guard_visible: bool,
+    /// Risky visitors get the dialog.
+    pub pentest_guard_confirm: bool,
 }
 
 impl Default for Settings {
@@ -366,6 +377,11 @@ impl Default for Settings {
             vuln_patches: "default".into(),
             bot_fight_mode: "low".into(),
             scrape_limit: "off".into(),
+            // on for zones that were there before it, too
+            pentest_guard: "on".into(),
+            pentest_guard_hosts: BTreeMap::new(),
+            pentest_guard_visible: false,
+            pentest_guard_confirm: true,
         }
     }
 }
@@ -386,6 +402,8 @@ impl Settings {
         one_of("security_level", &self.security_level, &["off", "essentially_off", "low", "medium", "high", "under_attack"])?;
         one_of("bot_fight_mode", &self.bot_fight_mode, &crate::edge::botfight::MODES)?;
         one_of("scrape_limit", &self.scrape_limit, &crate::edge::scrapelimit::MODES)?;
+        one_of("pentest_guard", &self.pentest_guard, &crate::edge::pentestguard::VALUES)?;
+        crate::edge::pentestguard::validate_hosts(&self.pentest_guard_hosts).map_err(StoreError::Invalid)?;
         one_of("auto_firewall_action", &self.auto_firewall_action, &["block", "managed_challenge", "js_challenge"])?;
         one_of("mtls", &self.mtls, &["off", crate::edge::mtls::ON])?;
         one_of("api_shield_schema_action", &self.api_shield_schema_action, &crate::edge::apishield::ACTIONS)?;

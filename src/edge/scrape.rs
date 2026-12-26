@@ -438,6 +438,45 @@ fn raw_end(page: &[u8], from: usize, name: &str) -> Option<usize> {
     None
 }
 
+/// Where the head of the page ends: at its `</head>`, or where the body
+/// begins without one. Nothing when there is no head to be found in the
+/// first [`HEAD_WITHIN`] bytes.
+pub(super) fn head_end(page: &[u8]) -> Option<usize> {
+    let page = &page[..page.len().min(HEAD_WITHIN)];
+    let (mut i, mut open) = (0, false);
+    while i < page.len() {
+        if page[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if page[i..].starts_with(b"<!--") {
+            i += 4 + page[i + 4..].windows(3).position(|w| w == b"-->")? + 3;
+            continue;
+        }
+        let closing = page.get(i + 1) == Some(&b'/');
+        if !page.get(i + 1 + usize::from(closing)).is_some_and(u8::is_ascii_alphabetic) {
+            i += 1;
+            continue;
+        }
+        let tag = scan_tag(page, i)?;
+        match (tag.name.as_str(), closing) {
+            ("head", false) => open = true,
+            ("head", true) => return Some(i),
+            ("body", false) => return open.then_some(i),
+            (name, false) if RAW_TEXT.contains(&name) => {
+                i = raw_end(page, tag.end, name)?;
+                continue;
+            }
+            _ => {}
+        }
+        i = tag.end;
+    }
+    None
+}
+
+/// How far into a page its head is looked for.
+const HEAD_WITHIN: usize = 512 * 1024;
+
 /// Local part characters of an address as text holds it.
 fn local_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')

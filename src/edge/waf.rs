@@ -70,7 +70,7 @@ pub struct Event {
     pub ray_id: String,
     pub occurred_at: String,
     pub zone_id: String,
-    /// `firewall`, `api_shield`, `ai_bots`, `bot_fight`, `scraping`, `ratelimit`, `managed`,
+    /// `firewall`, `sign_in`, `api_shield`, `ai_bots`, `bot_fight`, `scraping`, `pentest_guard`, `ratelimit`, `managed`,
     /// `vuln_patch` (crate::vulnpatch; the rule id is the CVE) or `security_level`.
     pub source: String,
     pub rule_id: String,
@@ -223,6 +223,8 @@ pub struct Waf {
     pub reopen: Arc<super::reopen::Reopen>,
     /// Passes of rules that challenge every time already used (on this node).
     pub(super) once_spent: super::widget::Replay,
+    /// Who tried an attack lately (see super::pentestguard).
+    pub(super) attackers: super::pentestguard::Attackers,
 }
 
 pub(super) fn unix_now() -> u64 {
@@ -281,6 +283,7 @@ impl Waf {
             passes: Default::default(),
             reopen: Default::default(),
             once_spent: super::widget::Replay::new(200_000),
+            attackers: Default::default(),
         }
     }
 
@@ -389,7 +392,7 @@ impl Waf {
         self.record(Self::event(zone, info, ray, source, rule, action));
     }
 
-    fn event(zone: &ZoneSnap, info: &ReqInfo, ray: &str, source: &'static str, rule: (&str, &str), action: &str) -> Event {
+    pub(super) fn event(zone: &ZoneSnap, info: &ReqInfo, ray: &str, source: &'static str, rule: (&str, &str), action: &str) -> Event {
         Event {
             ray_id: ray.to_string(),
             occurred_at: crate::store::now(),
@@ -902,9 +905,14 @@ impl Waf {
     /// The zone's own rules that challenge, and nothing else of the rules: for a sign-in with a
     /// password at the panel, which a rule can ask for the human check (see `Edge::panel_sign_in`).
     pub fn look_challenges(&self, zone: &ZoneSnap, info: &ReqInfo, ray: &str) -> Checked {
+        let mut asked = false;
         for (rule, expr) in &zone.firewall {
             let managed = rule.action == "managed_challenge";
             if !(managed || rule.action == "js_challenge") || !rule.managed_by.is_empty() || !expr.matches(info) {
+                continue;
+            }
+            // (the sign-in's own check asks for more: one, not two)
+            if info.sign_in && !managed {
                 continue;
             }
             let passed = if rule.challenge_every_time { info.passes.contains(&rule.meta.id) } else { self.has_clearance(&zone.zone.id, info, managed) };
@@ -912,12 +920,18 @@ impl Waf {
                 let event = Self::event(zone, info, ray, "firewall", (rule.meta.id.as_str(), rule.description.as_str()), &rule.action);
                 return Checked { verdict: Verdict::Challenge { click: managed, once: rule.challenge_every_time.then(|| rule.meta.id.clone()) }, events: vec![event] };
             }
+            asked |= managed;
+        }
+        // (none of them asked: the check that is there without a rule, crate::edge::signin)
+        if super::signin::waits(info, asked) {
+            return Checked { verdict: Verdict::Challenge { click: true, once: Some(super::signin::RULE.to_string()) }, events: vec![super::signin::event(zone, info, ray)] };
         }
         Checked { verdict: Verdict::Pass, events: Vec::new() }
     }
 
     pub fn settle(&self, checked: Checked) -> Verdict {
         for event in checked.events {
+            self.attackers.note(&event, unix_now());
             self.record(event);
         }
         checked.verdict
@@ -944,6 +958,7 @@ impl Waf {
         // made for browsers: where its address comes from is no reason to ask for one
         let program = super::botfight::says_what_it_is(info);
         // 1. custom firewall rules
+        let mut asked = false;
         for (rule, expr) in &zone.firewall {
             if !expr.matches(info) || (program && rule.managed_by == super::autofw::MANAGED_BY_NETWORKS) {
                 continue;
@@ -955,6 +970,8 @@ impl Waf {
                     return Verdict::Skipped;
                 }
                 "log" => log("firewall", ident, "log"),
+                // (a sign-in's own check asks for more, below: one, not two)
+                "js_challenge" if info.sign_in => {}
                 "js_challenge" | "managed_challenge" => {
                     let managed = rule.action == "managed_challenge";
                     let passed = if rule.challenge_every_time {
@@ -971,12 +988,22 @@ impl Waf {
                         }
                         return Verdict::Challenge { click: managed, once: rule.challenge_every_time.then(|| rule.meta.id.clone()) };
                     }
+                    asked |= managed;
                 }
                 _ => {
                     log("firewall", ident, "block");
                     return Verdict::Block { rule_id: rule.meta.id.clone() };
                 }
             }
+        }
+
+        // 1a. a sign-in to fucf itself (crate::edge::signin): the human check, unless a rule above
+        // asked for it (or let the request through)
+        if super::signin::waits(info, asked) && info.ip.is_some() {
+            if let Some(events) = events {
+                events.borrow_mut().push(super::signin::event(zone, info, ray));
+            }
+            return Verdict::Challenge { click: true, once: Some(super::signin::RULE.to_string()) };
         }
 
         // 1b. API Shield's own actions (crate::edge::apishield), after the

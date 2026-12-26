@@ -2801,3 +2801,30 @@ test("QR sign-in: who asks is what the edge saw, and nothing large is kept", asy
   assert.equal((await begin({ return_to: "/" + "x".repeat(3000) })).status, 400);
   assert.equal(w.env.AUTH_DB.writeTrips, trips);
 });
+
+test("The human check before a sign-in: the page says so when it is on, and sends the request again once it is passed", async () => {
+  const w = policyWorld();
+  const page = async (on) => { w.env.SIGN_IN_CHECK = on; return (await w.call("/login")).text(); };
+  const HINT = "登录前会先做一次人机验证";
+  assert.ok((await page("on")).includes(HINT));
+  const html = await page(undefined);
+  assert.ok(!html.includes(HINT));
+  const src = html.slice(html.indexOf("var CHECK="), html.indexOf("function busy("));
+  // what the page runs, against an edge that asks; `inPage`: the edge's script is there already
+  const run = async (inPage, passes) => {
+    const asked = [], challenge = { success: false, challenge: { t: "x" } };
+    const answer = (body, head) => ({ ok: !head, headers: { get: (n) => (head || {})[n] || null }, clone() { return this; }, json: async () => body });
+    let passed = false, loaded = 0;
+    const fcf = { solve: async (c) => { assert.equal(c, challenge); return (passed = passes); } };
+    const window = inPage ? { fcf } : {};
+    const document = { createElement: () => ({}), head: { appendChild(s) { loaded++; assert.match(s.src, /^\/cdn-cgi\/challenge-platform\/fcf\.js/); window.fcf = fcf; s.onload(); } } };
+    const fetch = async (path) => { asked.push(path); return passed ? answer({ done: 1 }) : answer(challenge, { "fcf-mitigated": "challenge" }); };
+    const { checked, CHECK } = new Function("window", "document", "fetch", src + "; return { checked, CHECK };")(window, document, fetch);
+    const r = await checked("/login/password", {});
+    return { times: asked.length, stopped: CHECK(r), loaded };
+  };
+  assert.deepEqual(await run(false, true), { times: 2, stopped: false, loaded: 1 });
+  assert.deepEqual(await run(false, false), { times: 1, stopped: true, loaded: 1 });
+  // the script wraps fetch and has settled it: whatever comes out is the answer
+  assert.deepEqual(await run(true, true), { times: 1, stopped: true, loaded: 0 });
+});

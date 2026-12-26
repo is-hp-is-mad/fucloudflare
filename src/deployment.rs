@@ -41,6 +41,10 @@ pub struct Deployment {
     /// `None`: the name servers each node was started with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_servers: Option<Vec<NameServer>>,
+    /// The human check before a sign-in with a password at fucf's own sign-in
+    /// pages is off (crate::edge::signin). It is on unless this says so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in_check_off: bool,
     pub modified_on: String,
     #[serde(skip_serializing_if = "SyncMeta::is_unset")]
     pub sync: SyncMeta,
@@ -77,6 +81,8 @@ pub struct Compiled {
     /// The name servers that resolve to a node, by host name. A node that
     /// is gone, or has no address of the family, leaves its name out.
     pub ns_addrs: HashMap<String, NsAddrs>,
+    /// See [`Deployment::sign_in_check_off`].
+    pub sign_in_check_off: bool,
 }
 
 impl Deployment {
@@ -112,7 +118,7 @@ pub fn compile(d: &Data) -> Compiled {
         .filter(|n| !n.node.is_empty())
         .filter_map(|n| Some((n.host.clone(), addrs_of(&d.nodes, &n.node, &n.family)?)))
         .collect();
-    Compiled { name_servers: hosts(d), ns_addrs }
+    Compiled { name_servers: hosts(d), ns_addrs, sign_in_check_off: dep.sign_in_check_off }
 }
 
 /// A name server's host name as kept: lower case, no final dot.
