@@ -157,12 +157,13 @@ fn redirect_carries_query(status: u16, headers: &HeaderMap, url: &str, asked_que
         && headers.get(header::LOCATION).is_some_and(|to| String::from_utf8_lossy(to.as_bytes()).contains(asked_query))
 }
 
-/// The answer without its compression; false for a coding not known here.
-fn uncompress(given: &mut Given) -> bool {
+/// The answer without its compression; false for a coding not known here,
+/// and for more than `room` bytes.
+fn uncompress(given: &mut Given, room: usize) -> bool {
     let Some(coding) = given.headers.get(header::CONTENT_ENCODING) else { return true };
     let coding = coding.to_str().unwrap_or("?").trim().to_ascii_lowercase();
     if !matches!(coding.as_str(), "" | "identity") {
-        let Some(plain) = decoded_body(&coding, &given.body, WORKER_BODY_LIMIT) else { return false };
+        let Some(plain) = decoded_body(&coding, &given.body, room) else { return false };
         given.body = plain.into();
         // not byte for byte what the entity tag was given to
         let weak = given.headers.get(header::ETAG).and_then(|v| v.to_str().ok()).filter(|t| !t.starts_with("W/")).and_then(|t| HeaderValue::from_str(&format!("W/{t}")).ok());
@@ -175,21 +176,22 @@ fn uncompress(given: &mut Given) -> bool {
 }
 
 impl Edge {
-    /// `put()`: keep `given` under `url` in the cache `name`. Whether it was
-    /// kept; what may not be is dropped without a word, as at Cloudflare.
+    /// `put()`: keep `given` under `url` in the cache `name`, if it is of no
+    /// more than `room` bytes. How many it took, uncompressed; 0 for one not
+    /// kept, which is dropped without a word, as at Cloudflare.
     /// `asked_query`: the query string of the request the script answers;
     /// `moment`: when it began (a purge since then may have meant the answer).
     #[allow(clippy::too_many_arguments)]
-    pub fn worker_cache_put(&self, scope: &Scope, name: &str, url: &str, mut given: Given, asked_query: &str, moment: Moment) -> bool {
+    pub fn worker_cache_put(&self, scope: &Scope, name: &str, url: &str, mut given: Given, asked_query: &str, moment: Moment, room: usize) -> usize {
         without_named_fields(&mut given.headers);
         // a 304 has no body: it is an answer for one who has a copy, not one to keep
         if given.status == 304 || redirect_carries_query(given.status, &given.headers, url, asked_query) {
-            return false;
+            return 0;
         }
-        let Some(ttl) = lifetime(given.status, &given.headers) else { return false };
-        let Ok(status) = StatusCode::from_u16(given.status) else { return false };
-        if !uncompress(&mut given) {
-            return false;
+        let Some(ttl) = lifetime(given.status, &given.headers) else { return 0 };
+        let Ok(status) = StatusCode::from_u16(given.status) else { return 0 };
+        if !uncompress(&mut given, room.min(WORKER_BODY_LIMIT)) {
+            return 0;
         }
         for name in ["connection", "keep-alive", "transfer-encoding", "content-range", "cf-cache-status", "fcf-cache-status"] {
             given.headers.remove(name);
@@ -205,7 +207,9 @@ impl Edge {
             url: purge_url(url),
             piece: None,
         };
-        self.cache.put_in_memory(scope.key("api", name, url), entry, moment)
+        // (one of no bytes is counted as one)
+        let size = entry.body.len().max(1);
+        self.cache.put_in_memory(scope.key("api", name, url), entry, moment).then_some(size).unwrap_or(0)
     }
 
     /// `match()`: the kept answer to `url`, cut to what the request headers

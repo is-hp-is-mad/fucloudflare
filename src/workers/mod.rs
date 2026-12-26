@@ -46,6 +46,9 @@ use std::time::Duration;
 
 const PRELUDE: &str = include_str!("prelude.js");
 const WALL_LIMIT: Duration = Duration::from_secs(30);
+/// How long what `waitUntil` was given may go on after the answer (as on
+/// Cloudflare): no new wait for others starts after it, and one under way ends.
+const AFTER_ANSWER: Duration = Duration::from_secs(30);
 const LOOP_LIMIT: u64 = 20_000_000;
 const MAX_SUBREQUESTS: u32 = 50;
 /// How often one invocation may call `match`, `put` and `delete` of its
@@ -57,7 +60,14 @@ const CACHE_BYTES: usize = 4 * WORKER_BODY_LIMIT;
 /// A Worker's `fetch()` to another Worker's host runs that Worker (see
 /// `Edge::subrequest`); a chain of them stops at this many.
 pub const MAX_WORKER_DEPTH: u8 = 4;
-const MAX_CONCURRENT_WORKERS: usize = 16;
+/// Invocations at a time: one for every 16 MB of the process's memory
+/// limit, 16 to 64, 32 without one (one that waits, for a `fetch` say, costs its memory only).
+fn max_concurrent_workers() -> usize {
+    match crate::memlimit::own_limit() {
+        Some(bytes) => usize::try_from(bytes / (16 << 20)).unwrap_or(64).clamp(16, 64),
+        None => 32,
+    }
+}
 /// Bytes one invocation may hand to the host as bodies (`new Response(bytes)`,
 /// a byte request body for `fetch`). Each body is also capped at
 /// `WORKER_BODY_LIMIT`; this total keeps a loop of puts from copying one
@@ -65,7 +75,7 @@ const MAX_CONCURRENT_WORKERS: usize = 16;
 const BODY_PUT_BUDGET: usize = 4 * WORKER_BODY_LIMIT;
 
 static WORKER_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_WORKERS));
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(max_concurrent_workers()));
 
 /// Per-invocation state reachable from the host functions. A worker runs
 /// start-to-finish on one blocking thread, so a thread-local is enough.
@@ -123,13 +133,21 @@ struct State {
     /// as soon as the script has one ([`host_answer`]), what `waitUntil` was
     /// given going on after it, or with how the invocation ended.
     deliver: Option<Deliver>,
+    /// Until when the invocation may wait for others (`fetch`, a database):
+    /// set once the answer is out, see [`AFTER_ANSWER`].
+    until: Option<std::time::Instant>,
 }
 
 type Deliver = Box<dyn FnOnce(Result<String, String>) + Send>;
 
 /// Call the invocation's [`State::deliver`], the first time.
 fn deliver(outcome: Result<String, String>) {
-    if let Some(f) = STATE.with_borrow_mut(|s| s.as_mut().and_then(|s| s.deliver.take())) {
+    let f = STATE.with_borrow_mut(|s| {
+        let s = s.as_mut()?;
+        s.until.get_or_insert_with(|| std::time::Instant::now() + AFTER_ANSWER);
+        s.deliver.take()
+    });
+    if let Some(f) = f {
         f(outcome);
     }
 }
@@ -207,6 +225,7 @@ impl State {
             cache_match_bytes: 0,
             began,
             deliver: None,
+            until: None,
         }
     }
 }
@@ -281,7 +300,13 @@ fn host_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
         Ok((s.edge.clone(), s.snap.clone(), s.info.clone(), s.runtime.clone(), body, s.name.clone(), s.depth))
     })?;
     let caller = crate::edge::Caller { script: &name, depth };
-    let result = runtime.block_on(edge.subrequest_from(&snap, &info, caller, &call.method, &call.url, call.headers, body));
+    let asked = edge.subrequest_from(&snap, &info, caller, &call.method, &call.url, call.headers, body);
+    let result = match STATE.with_borrow(|s| s.as_ref().and_then(|s| s.until)) {
+        None => runtime.block_on(asked),
+        Some(until) => runtime
+            .block_on(async { tokio::time::timeout_at(until.into(), asked).await })
+            .unwrap_or_else(|_| Err("the time for waitUntil() after the answer is up".into())),
+    };
     let (status, headers, data) = result.map_err(throw)?;
     let id = STATE.with_borrow_mut(|s| s.as_mut().expect("worker state").push_body(data));
     let out = serde_json::json!({ "status": status, "headers": headers, "bodyId": id });
@@ -342,16 +367,21 @@ fn host_cache_put(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
         (None, Some(id)) => STATE.with_borrow(|s| s.as_ref().and_then(|s| s.body(id))).ok_or_else(|| throw("unknown body"))?,
         (None, None) => Bytes::new(),
     };
-    let (query, began, room) = STATE.with_borrow_mut(|s| {
-        let s = s.as_mut().expect("worker state");
-        s.cache_put_bytes = s.cache_put_bytes.saturating_add(body.len());
-        (s.info.query.clone(), s.began, s.cache_put_bytes <= CACHE_BYTES)
+    // (uncompressed on the way in: what counts is what that comes to, or what it took to find that it is too much)
+    let compressed = call.headers.iter().any(|(n, _)| n == "content-encoding");
+    let (query, began, room) = STATE.with_borrow(|s| {
+        let s = s.as_ref().expect("worker state");
+        (s.info.query.clone(), s.began, CACHE_BYTES.saturating_sub(s.cache_put_bytes))
     });
-    if !room || body.len() > WORKER_BODY_LIMIT {
+    if body.len() > room.min(WORKER_BODY_LIMIT) {
         return Ok(JsValue::from(false));
     }
+    let given_bytes = body.len();
     let given = crate::edge::cacheapi::Given { status: call.status, headers: crate::edge::header_map(&call.headers), body };
-    Ok(JsValue::from(edge.worker_cache_put(&scope, &call.name, &call.url, given, &query, began)))
+    let took = edge.worker_cache_put(&scope, &call.name, &call.url, given, &query, began, room);
+    let cost = if took == 0 && compressed { WORKER_BODY_LIMIT } else { took.max(given_bytes) };
+    STATE.with_borrow_mut(|s| s.as_mut().expect("worker state").cache_put_bytes += cost);
+    Ok(JsValue::from(took > 0))
 }
 
 /// `__cacheDelete(json)`: whether there was one to delete.

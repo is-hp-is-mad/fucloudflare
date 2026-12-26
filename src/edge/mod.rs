@@ -3209,14 +3209,18 @@ impl Edge {
     /// What the origin says to a request whose Worker threw after
     /// `ctx.passThroughOnException()`: fetched as if no Worker had been in the
     /// way. `None` where there is no origin behind the Worker: its custom
-    /// domains, and a host of no zone.
+    /// domains, a host of no zone, and the edge's own `/cdn-cgi/`.
     pub(crate) async fn past_the_worker(self: &Arc<Self>, snap: &Arc<Snapshot>, info: ReqInfo, body: Bytes) -> Option<Result<Response<Body>, EdgeError>> {
         let zone = snap.edge_zone(&info.host)?;
-        if zone.is_worker_domain(&info.host) {
+        if zone.is_worker_domain(&info.host) || info.path.starts_with("/cdn-cgi/") {
             return None;
         }
         let headers = header_map(&info.headers);
-        Some(self.fetch(snap, zone, Outgoing { info, headers, body: ReqBody::Buffered(body), on_upgrade: None, grpc: false, refresh: false, leg: Leg::Origin }).await)
+        let mut answer = self.fetch(snap, zone, Outgoing { info, headers, body: ReqBody::Buffered(body), on_upgrade: None, grpc: false, refresh: false, leg: Leg::Origin }).await;
+        if let Ok(resp) = &mut answer {
+            resp.extensions_mut().insert(workercache::PassedThrough);
+        }
+        Some(answer)
     }
 
     /// The Worker a subrequest to a host of `zone` runs, see
