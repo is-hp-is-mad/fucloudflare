@@ -3371,6 +3371,13 @@ impl Edge {
             let hopped = sealed(PANEL_HOP);
             let is_node = cgi::is_fucf_node(ip, &self.store.snapshot().nodes);
             let from_node = hopped && is_node;
+            // a sign-in with a password, where a rule of the panel's zone asks for the human check:
+            // asked for once, by the node the visitor came to
+            if !direct && !from_node {
+                if let Some(resp) = self.panel_sign_in(&req, ip, ssl, &host, ray).await {
+                    return Ok(resp);
+                }
+            }
             let local = Target {
                 host: api.ip().to_string(),
                 alternates: Vec::new(),
@@ -4069,6 +4076,36 @@ impl Edge {
         let seals = [self.panel_seal.get(), self.panel_seal_also.get()];
         let sealed = req.headers().get(SYNC_DIRECT).is_some_and(|v| seals.iter().flatten().any(|seal| crate::auth::ct_eq(v.as_bytes(), seal.as_bytes())));
         sealed && cgi::is_fucf_node(ip, &self.store.snapshot().nodes)
+    }
+
+    /// The human check before a sign-in with a password at the panel. The panel's name is no
+    /// site of a zone: the zone's rules do not see its requests, so that none of them can lock
+    /// its owner out. This one endpoint is the exception, and only for rules that challenge
+    /// (a passkey, single sign-on and an API token never meet them). `None`: go on.
+    async fn panel_sign_in(&self, req: &Request<Body>, ip: IpAddr, ssl: bool, host: &str, ray: &str) -> Option<Response<Body>> {
+        const SIGN_IN: &str = "/client/v4/auth/login";
+        // however it is written: what the API would take for this path must not get past
+        let path = percent_encoding::percent_decode_str(req.uri().path()).decode_utf8_lossy();
+        let mut names = path.split('/').filter(|n| !n.is_empty() && *n != ".").rev();
+        if !(names.next().is_some_and(|n| n.eq_ignore_ascii_case("login")) && names.next().is_some_and(|n| n.eq_ignore_ascii_case("auth"))) {
+            return None;
+        }
+        let snap = self.store.snapshot();
+        let zone = snap.host_zone(host).filter(|z| !z.zone.paused)?;
+        let mut info = self.visitor_info(req, ip, ssl, host.to_string());
+        info.path = SIGN_IN.to_string();
+        let mut looks = 0;
+        let verdict = loop {
+            let checked = self.waf.look_challenges(zone, &info, ray);
+            looks += 1;
+            if looks > MOST_PASSES + zone.firewall.len() || !self.has_pass(zone, &mut info, &checked.verdict).await {
+                break self.waf.settle(checked);
+            }
+        };
+        let Verdict::Challenge { click, once } = verdict else { return None };
+        let ua = info.header("user-agent").to_string();
+        let level = challenge::Level::of(&zone.zone.settings.security_level);
+        Some(challenge::for_script(&self.waf, &zone.zone.id, ip, &ua, click, level, ray, once.as_deref(), "/"))
     }
 
     /// A panel request for the panel's node. When that node cannot be reached

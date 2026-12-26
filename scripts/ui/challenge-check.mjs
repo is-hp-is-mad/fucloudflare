@@ -1,13 +1,13 @@
 // Drive the edge's human check with headless Chromium (Playwright): it has to
 // be caught as automation, after running the ticket's own script correctly
 // (the work done, its puzzles answered, its report sealed: no bad_answer).
-// usage: node challenge-check.mjs <edge base, e.g. http://example.com:18080> <out dir>
+// usage: node challenge-check.mjs <edge base, e.g. http://example.com:18080> <out dir> [panel, e.g. http://127.0.0.1:8787/] [auth site, e.g. http://auth.example.com:18080]
 import { chromium } from "playwright";
 import fs from "node:fs";
 
-const [base, out] = process.argv.slice(2);
+const [base, out, panel, auth] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
-const browser = await chromium.launch({ args: ["--host-resolver-rules=MAP example.com 127.0.0.1"] });
+const browser = await chromium.launch({ args: ["--host-resolver-rules=MAP example.com 127.0.0.1, MAP auth.example.com 127.0.0.1"] });
 let failed = false;
 for (const [path, name] of [["/guarded-js", "js"], ["/guarded-click", "click"]]) {
   for (const scheme of ["light", "dark"]) {
@@ -73,6 +73,56 @@ for (const [path, name] of [["/guarded-js", "js"], ["/guarded-click", "click"]])
     failed = true;
   }
   await page.screenshot({ path: `${out}/challenge-websocket.png` });
+  await page.close();
+}
+
+// sign-in pages whose Content-Security-Policy is strict: the check a rule asks for before a sign-in
+// with a password has to come up, and its script to do its work, under that policy
+const signIns = [];
+if (panel) {
+  // the panel's own page and policy, shown at a host of the zone (where the rule is asked)
+  signIns.push({ name: "panel", url: base + "/", path: "/client/v4/auth/login", user: "input[name=email]", pass: "input[name=password]", go: "#af button.pri", async before(page) {
+    const real = await page.request.get(panel);
+    const headers = { "content-type": "text/html; charset=utf-8", "content-security-policy": real.headers()["content-security-policy"] };
+    const body = await real.text();
+    await page.route(base + "/", r => r.fulfill({ headers, body }));
+    await page.route(base + "/client/v4/auth/status", r => r.fulfill({ contentType: "application/json", body: JSON.stringify({ success: true, errors: [], result: { initialized: true, brand: "fucf", oauth: {} } }) }));
+  } });
+}
+if (auth) signIns.push({ name: "auth", url: auth + "/login", path: "/login/password", user: "#login-id", pass: "#login-pw", go: "#form-login button[type=submit]" });
+for (const s of signIns) {
+  const page = await browser.newPage({ locale: "zh-CN" });
+  const answers = [], seen = [];
+  let asked = null;
+  page.on("response", async r => {
+    if (r.url().includes("/cdn-cgi/challenge-platform/v/")) answers.push({ status: r.status(), body: await r.text().catch(() => "") });
+    if (new URL(r.url()).pathname === s.path) asked = { status: r.status(), mitigated: r.headers()["fcf-mitigated"] || "" };
+  });
+  page.on("console", m => { if (m.type() === "error") seen.push(m.text().slice(0, 300)); });
+  page.on("pageerror", e => seen.push("pageerror: " + e.message));
+  try {
+    if (s.before) await s.before(page);
+    await page.goto(s.url);
+    await page.fill(s.user, "ui@example.com");
+    await page.fill(s.pass, "not the password");
+    await page.click(s.go);
+    await page.waitForSelector("[data-fcf]", { state: "attached", timeout: 30000 });
+    // the box is in a closed shadow root in the middle of the page: found by where it is
+    const { width, height } = page.viewportSize();
+    for (let i = 0; i < 20 && !answers.some(a => /"code":/.test(a.body)); i++) {
+      await page.waitForTimeout(1000);
+      if (i === 2) await page.screenshot({ path: `${out}/challenge-signin-${s.name}.png` });
+      await page.mouse.move(width / 2 - 150 + i, height / 2 + 20, { steps: 5 });
+      await page.mouse.click(width / 2 - 100, height / 2 + 8);
+    }
+  } catch (e) { seen.push("stuck: " + e.message.slice(0, 300)); }
+  const codes = answers.map(a => { try { return JSON.parse(a.body).code || ""; } catch { return "?"; } });
+  const wrong = ["bad_work", "bad_ticket", "other_visitor", "expired", "unreadable", "bad_answer", "bad_shape", "bad_path", "stale", "?"];
+  console.log("sign-in", s.name, JSON.stringify({ asked, answers }));
+  if (!asked || asked.status !== 403 || asked.mitigated !== "challenge" || !codes.some(c => c && !wrong.includes(c)) || codes.some(c => wrong.includes(c))) {
+    console.error(`the check before a sign-in did not work on the ${s.name} page: ${JSON.stringify({ asked, answers, seen })}`);
+    failed = true;
+  }
   await page.close();
 }
 await browser.close();

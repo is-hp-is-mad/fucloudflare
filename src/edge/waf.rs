@@ -899,6 +899,23 @@ impl Waf {
         Checked { verdict, events: events.into_inner() }
     }
 
+    /// The zone's own rules that challenge, and nothing else of the rules: for a sign-in with a
+    /// password at the panel, which a rule can ask for the human check (see `Edge::panel_sign_in`).
+    pub fn look_challenges(&self, zone: &ZoneSnap, info: &ReqInfo, ray: &str) -> Checked {
+        for (rule, expr) in &zone.firewall {
+            let managed = rule.action == "managed_challenge";
+            if !(managed || rule.action == "js_challenge") || !rule.managed_by.is_empty() || !expr.matches(info) {
+                continue;
+            }
+            let passed = if rule.challenge_every_time { info.passes.contains(&rule.meta.id) } else { self.has_clearance(&zone.zone.id, info, managed) };
+            if !passed {
+                let event = Self::event(zone, info, ray, "firewall", (rule.meta.id.as_str(), rule.description.as_str()), &rule.action);
+                return Checked { verdict: Verdict::Challenge { click: managed, once: rule.challenge_every_time.then(|| rule.meta.id.clone()) }, events: vec![event] };
+            }
+        }
+        Checked { verdict: Verdict::Pass, events: Vec::new() }
+    }
+
     pub fn settle(&self, checked: Checked) -> Verdict {
         for event in checked.events {
             self.record(event);

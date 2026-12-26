@@ -88,6 +88,10 @@ async fn asked_why(edge: &Arc<Edge>, from: &str, cookie: &str, refused: &str) ->
 
 /// The answer to the check `config`, sent from `from`: the status and the cookies set.
 async fn answer(edge: &Arc<Edge>, from: &str, config: &serde_json::Value, cookie: &str) -> (StatusCode, String) {
+    answer_at(edge, "example.com", from, config, &[("content-type", "application/json"), ("cookie", cookie)]).await
+}
+
+async fn answer_at(edge: &Arc<Edge>, host: &str, from: &str, config: &serde_json::Value, headers: &[(&str, &str)]) -> (StatusCode, String) {
     let sealed = config["t"].as_str().unwrap();
     let waf = &edge.waf;
     let ticket = Ticket::open(waf, sealed).unwrap();
@@ -99,8 +103,7 @@ async fn answer(edge: &Arc<Edge>, from: &str, config: &serde_json::Value, cookie
     let report = json!({ "n": n, "m": if ticket.click { "click" } else { "auto" }, "ms": 900, "s": signals,
         "c": { "trusted": true, "dt": 1200, "detail": 1, "pt": "mouse", "hold": 90, "ctr": false },
         "ev": { "moves": 30, "dist": 500, "first": 200, "keys": 0, "touch": 0, "scroll": 0, "age": 1500 } });
-    let headers = [("content-type", "application/json"), ("cookie", cookie)];
-    let (status, headers, body) = ask(edge, from, "POST", &plan.path(ANSWER_BASE, sealed), &headers, plan.seal_report(&report, None).to_string()).await;
+    let (status, headers, body) = ask_host(edge, host, from, "POST", &plan.path(ANSWER_BASE, sealed), headers, plan.seal_report(&report, None).to_string()).await;
     assert_eq!(status == 200, body.contains("\"ok\":true"), "{status} {body}");
     (status, headers.get_all("set-cookie").iter().map(|c| c.to_str().unwrap().split(';').next().unwrap()).collect::<Vec<_>>().join("; "))
 }
@@ -708,4 +711,44 @@ async fn how_a_websocket_ended_says_whether_it_comes_back() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (_, open, _) = connect(&format!("{had}; {back}")).await;
     assert!(!open, "the visitor was done with it");
+}
+
+/// A sign-in with a password at the panel meets the challenges of its zone's rules, however the
+/// path is written, and nothing else at the panel does.
+#[tokio::test]
+async fn a_password_sign_in_at_the_panel_can_ask_for_the_check() {
+    const PANEL: &str = "panel.example.com";
+    const SIGN_IN: &str = "/client/v4/auth/login";
+    let env = setup().await;
+    let edge = node(&env, "a").await;
+    let _ = edge.panel.set((PANEL.to_string(), ([127, 0, 0, 1], env.origin_port).into()));
+    let sign_in = |path: &'static str, cookie: String| {
+        let edge = edge.clone();
+        async move { ask_host(&edge, PANEL, V4, "POST", path, &[("content-type", "application/json"), ("sec-fetch-mode", "cors"), ("cookie", &cookie)], "{}".into()).await }
+    };
+    // no rule: straight to the API; one that blocks counts for nothing here
+    let block = json!({ "expression": "http.host eq \"panel.example.com\"", "action": "block" });
+    let block = env.store.save_item::<FirewallRule>(&env.zone, None, block, true).unwrap();
+    assert_eq!(sign_in(SIGN_IN, String::new()).await.0, 200);
+    env.store.delete_item::<FirewallRule>(&env.zone, &block.meta.id).unwrap();
+
+    let rule = json!({ "expression": "http.host eq \"panel.example.com\"", "action": "managed_challenge", "challenge_every_time": true });
+    env.store.save_item::<FirewallRule>(&env.zone, None, rule, true).unwrap();
+    for path in [SIGN_IN, "/client/v4/auth/%6cogin", "/client/v4//auth/login", "/client/v4/auth/login/", "/client/v4/auth/login?x=1"] {
+        let (status, headers, body) = sign_in(path, String::new()).await;
+        assert_eq!((status.as_u16(), headers.get("fcf-mitigated").and_then(|v| v.to_str().ok())), (403, Some("challenge")), "{path}: {body}");
+    }
+    // every other way in and everything else of the panel goes on, whatever the rule would match
+    for path in ["/", "/client/v4/auth/status", "/client/v4/auth/passkey/begin", "/client/v4/auth/oauth/login", "/client/v4/zones"] {
+        let (status, _, body) = ask_host(&edge, PANEL, V4, "GET", path, &[], String::new()).await;
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+    // passed once: one sign-in, no more
+    let config: serde_json::Value = serde_json::from_str(&sign_in(SIGN_IN, String::new()).await.2).unwrap();
+    let headers = [("content-type", "application/json")];
+    let (status, cookie) = answer_at(&edge, PANEL, V4, &config["challenge"], &headers).await;
+    assert_eq!(status, 200);
+    let (status, _, body) = sign_in(SIGN_IN, cookie.clone()).await;
+    assert!(status == 200 && body.contains("POST /client/v4/auth/login"), "{status} {body}");
+    assert_eq!(sign_in(SIGN_IN, cookie).await.0, 403, "a pass is for one sign-in");
 }
