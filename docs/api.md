@@ -211,6 +211,7 @@ come back the same way, so the agent can correct them.
 | `fucf_vuln_patches_list` | `GET /vuln_patches/rules` (search, cve, kev, action, hits, page, per_page) | read-only |
 | `fucf_vuln_patch_override` | `PATCH /vuln_patches/rules/{rule_id}` (changes) | destructive, idempotent |
 | `fucf_auth_clients_list` | `GET /auth_service/clients` | read-only |
+| `fucf_auth_client_update` | `PATCH /auth_service/clients/{client_id}` (changes) | destructive, idempotent |
 | `fucf_auth_client_policy_update` | `PATCH /auth_service/clients/{client_id}/policy` (changes) | destructive, idempotent |
 | `fucf_api_catalogue` | `GET /api_catalogue` (search, method, page, per_page) | read-only |
 | `fucf_api_request` | any route: method, path (starting with `/client/v4/`), query, body | destructive |
@@ -3621,7 +3622,8 @@ the provider set it on its admin page (`admin_url`, the "Sign-in policy"
 button of each app), or with that page's own API: `POST https://<host>/admin/api`
 with the page's session cookie, the same `Origin` and its `x-csrf-token`.
 The fleet's administrators also read and change it through the fleet's API
-(and so MCP: `fucf_auth_clients_list`, `fucf_auth_client_policy_update`),
+(and so MCP: `fucf_auth_clients_list`, `fucf_auth_client_update`,
+`fucf_auth_client_policy_update`),
 which asks the provider as fucf itself; no API token reaches these routes:
 
 ```
@@ -3633,10 +3635,11 @@ PATCH /auth_service/clients/{client_id}/policy   {"allow_all", "allow_list", "al
                                                  "consent", "trusted"}
 POST  /auth_service/clients                      {"name", "redirect_uris": [...], "scopes": "openid profile email",
                                                  "confidential": true, "consent": "ask"}
+PATCH /auth_service/clients/{client_id}          {"redirect_uris": [...]}
 POST  /auth_service/clients/{client_id}/secret   a confidential app's new secret
 ```
 
-The `PATCH` answers the app as `GET` lists it, with the warning below in
+The `PATCH` of a policy answers the app as `GET` lists it, with the warning below in
 `messages` when it applies; 404 for an unknown app, 400 (with the reason)
 for a value the provider refuses, 409 while the provider is off.
 
@@ -3652,7 +3655,22 @@ this once; the old one stops working at once. The apps whose secret fucf
 itself keeps (`dashboard-fucloudflare`, the panel's single sign-on, and
 `fucf-access`) answer 403, a public app 409, an unknown one 404. The admin
 page has the same as its "重新生成密钥 / New secret" button on each
-confidential app. The admin page's own API takes:
+confidential app.
+
+`PATCH /auth_service/clients/{client_id}` changes the redirect URIs of an app
+that is there, as when it moves to another host: `redirect_uris` is the whole
+new list, under the rules of a new app (1 to 10, https or http to localhost;
+one given twice is kept once), and must hold exactly the addresses the app
+itself sends. An address left out is refused from then on, an authorization
+still waiting for a sign-in or a yes included; tokens already given stay good.
+The app keeps its id, its secret and its policy. The two apps fucf signs in with
+itself (`dashboard-fucloudflare`, `fucf-access`) can be given more addresses but
+keep those they have: a list without one of them answers 403. The answer is the
+app as `GET` lists it; 404 for an unknown one, 400 for an address that will not
+do. The admin page has the same as its "回调地址 / Redirect URIs" button on each
+app.
+
+The admin page's own API takes:
 
 ```
 {"action": "client-policy", "id": "<client_id>",
@@ -3665,6 +3683,7 @@ confidential app. The admin page's own API takes:
  "consent": "ask" | "always" | "skip"}
 {"action": "client-create", "name": "Status panel", "redirect_uris": ["https://status.example.com/cb"],
  "scopes": "openid profile email", "confidential": true, "consent": "ask"}
+{"action": "client-update", "id": "<client_id>", "redirect_uris": ["https://status2.example.com/cb"]}
 {"action": "client-skips-clear", "id": "<client_id>"}
 {"action": "client-secret-reset", "id": "<client_id>"}
 {"action": "user-reset-mfa", "id": "<user id>"}

@@ -2066,6 +2066,86 @@ test("OpenID Connect: an app made by fucf, signed in to the way Komari's generic
   assert.ok(!page.includes(`data-act="client-secret-reset" data-id="dashboard-fucloudflare"`));
 });
 
+test("an app's redirect URIs can be changed: the old address is refused at once, waiting requests included; fucf's own apps only gain some", async () => {
+  const key = "k".repeat(64);
+  const env = makeEnv({ FUCF_INTERNAL_KEY: key, PANEL_ORIGIN: "https://panel.example.com" });
+  const base = "https://auth.fucloudflare.com";
+  const reg = await worker.fetch(new Request(base + "/register", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "kim@example.com", username: "kim", name: "Kim", password: "a long password here" }),
+  }), env, {});
+  const cookie = extractCookie(reg, "fucf_auth_sid");
+  const internal = (data) => worker.fetch(new Request(base + "/admin/api", {
+    method: "POST", headers: { "content-type": "application/json", "x-fucf-internal": key }, body: JSON.stringify(data),
+  }), env, {});
+  const oldUri = "https://pw.old.example/identity/connect/oidc-signin", newUri = "https://pw.new.example/identity/connect/oidc-signin";
+  const app = await (await internal({ action: "client-create", name: "Vault", redirect_uris: [oldUri], confidential: true })).json();
+  const authorize = (uri, jar = cookie) => worker.fetch(new Request(base + "/authorize?" + new URLSearchParams({
+    client_id: app.client_id, state: "s", scope: "openid email", redirect_uri: uri, response_type: "code" }), { headers: { cookie: jar } }), env, {});
+  const pendingOf = async (res) => /name="pending_id"\s+value="([^"]+)"/.exec(await res.text())[1];
+  const consent = (pending, decision = "allow") => worker.fetch(new Request(base + "/authorize/consent", {
+    method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ pending_id: pending, decision }).toString(),
+  }), env, {});
+  const token = (code, uri) => worker.fetch(new Request(base + "/token", {
+    method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: app.client_id, client_secret: app.client_secret, code, redirect_uri: uri, grant_type: "authorization_code" }).toString(),
+  }), env, {});
+
+  assert.equal((await authorize(newUri)).status, 400, "not registered yet");
+  const waiting = await pendingOf(await authorize(oldUri));
+  const waitingToo = await pendingOf(await authorize(oldUri));
+  const before = await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(app.client_id).first();
+
+  // what a new app is refused, a change is refused too, and nothing changes
+  for (const uris of [undefined, [], "https://x.example/cb", ["http://x.example/cb"], ["javascript:alert(1)"], [newUri, "nonsense"], Array.from({ length: 11 }, (_, i) => "https://x.example/" + i)]) {
+    const res = await internal({ action: "client-update", id: app.client_id, redirect_uris: uris });
+    assert.deepEqual([res.status, (await res.json()).error], [400, "invalid_redirect_uri"], JSON.stringify(uris));
+  }
+  assert.equal((await internal({ action: "client-update", id: "nope", redirect_uris: [newUri] })).status, 404);
+  assert.deepEqual(await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(app.client_id).first(), before);
+
+  const changed = await internal({ action: "client-update", id: app.client_id, redirect_uris: [newUri, newUri] });
+  assert.equal(changed.status, 200);
+  assert.deepEqual((await changed.json()).client.redirect_uris, [newUri], "given twice, kept once");
+  assert.deepEqual(await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(app.client_id).first(),
+    Object.assign({}, before, { redirect_uris: JSON.stringify([newUri]) }), "nothing else of the app changes");
+
+  // the old address: refused, for the requests that were waiting as well
+  assert.equal((await authorize(oldUri)).status, 400);
+  assert.equal((await consent(waiting)).status, 400);
+  assert.equal((await consent(waitingToo, "deny")).status, 400, "not even the no goes there");
+  assert.equal((await worker.fetch(new Request(base + "/authorize?pending=" + waiting, { headers: { cookie } }), env, {})).status, 400);
+  // the new one: a whole sign-in, with the same id and secret
+  const res = await consent(await pendingOf(await authorize(newUri)));
+  assert.equal(res.status, 302);
+  const back = new URL(res.headers.get("location"));
+  assert.equal(back.origin + back.pathname, newUri);
+  assert.equal((await token(back.searchParams.get("code"), newUri)).status, 200);
+
+  // fucf's own apps keep every address they have
+  await env.AUTH_DB.prepare("INSERT INTO oauth_clients (client_id, client_secret_hash, name, redirect_uris, scopes, require_pkce, trusted, created_at) VALUES ('fucf-access', 'x', 'fucf Access', ?, 'openid', 0, 1, 1)")
+    .bind(JSON.stringify([base + "/cdn-cgi/access/callback"])).run();
+  for (const [id, own] of [["dashboard-fucloudflare", "https://panel.example.com/client/v4/auth/oauth/callback"], ["fucf-access", base + "/cdn-cgi/access/callback"]]) {
+    const gone = await internal({ action: "client-update", id, redirect_uris: ["https://other.example/cb"] });
+    assert.deepEqual([gone.status, (await gone.json()).error], [403, "redirect_uri_in_use"], id);
+    const more = await internal({ action: "client-update", id, redirect_uris: ["https://other.example/cb", own] });
+    assert.deepEqual([more.status, (await more.json()).client.redirect_uris], [200, ["https://other.example/cb", own]], id);
+  }
+
+  // the admin page: the button on each app, and only an administrator with the page's token may
+  await env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'kim'").run();
+  const page = await (await worker.fetch(new Request(base + "/admin", { headers: { cookie } }), env, {})).text();
+  for (const id of [app.client_id, "dashboard-fucloudflare", "fucf-access"]) assert.ok(page.includes(`data-act="uris-edit" data-id="${id}"`), id);
+  const csrf = /csrfToken = "([^"]+)"/.exec(page)[1];
+  const post = (headers) => worker.fetch(new Request(base + "/admin/api", {
+    method: "POST", headers: Object.assign({ "content-type": "application/json", origin: base, cookie }, headers),
+    body: JSON.stringify({ action: "client-update", id: app.client_id, redirect_uris: [oldUri, newUri] }) }), env, {});
+  assert.equal((await post({})).status, 403, "no token of the page");
+  assert.equal((await post({ "x-csrf-token": csrf })).status, 200);
+  await env.AUTH_DB.prepare("UPDATE users SET role = 'user' WHERE username = 'kim'").run();
+  assert.equal((await post({ "x-csrf-token": csrf })).status, 403, "not an administrator");
+});
+
 // ---- "This site only": a sign-in for one authorization request ----
 
 // What an app's request, opened by `cookie` (nobody when empty), waits for.

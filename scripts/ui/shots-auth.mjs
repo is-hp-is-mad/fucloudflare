@@ -200,5 +200,43 @@ console.log("this site only: ok");
   if (!(await late.locator("#k-err").innerText()).includes("not valid")) bad("a revoked code: " + await text(late));
   console.log("QR sign-in: ok");
 }
+
+// An app's redirect URIs, changed on the administrators' page.
+for (const [name, size, locale] of [["desktop", { width: 1280, height: 860 }, "zh-CN"], ["mobile", { width: 390, height: 844 }, "en-US"]]) {
+  const bad = (m) => { console.error("redirect URIs, " + name + ": " + m); process.exit(1); };
+  const page = await (await plain.newContext({ viewport: size, locale })).newPage();
+  page.on("pageerror", (e) => bad(String(e)));
+  await page.goto(site + "/login", { waitUntil: "networkidle" });
+  await page.fill("#login-id", "uicheck"); await page.fill("#login-pw", "a long ui check password");
+  await page.click("#form-login button[type=submit]");
+  await page.waitForURL(site + "/account");
+  await page.goto(site + "/admin", { waitUntil: "networkidle" });
+  const app = "Status " + name, old = `https://${name}.old.example/cb`, moved = [`https://${name}.new.example/cb`, "http://localhost:3000/cb"];
+  await page.click('[data-act="client-new"]').catch(() => bad("not an administrator: " + page.url()));
+  await page.fill("#c-name", app); await page.fill("#c-uris", old); await page.uncheck("#c-secret");
+  const row = page.locator(".row", { has: page.locator("b", { hasText: app }) });
+  // saving reloads the page
+  const saved = async (press) => { await Promise.all([page.waitForNavigation({ timeout: 15000 }), press()]).catch(async () => bad("not saved: " + await page.locator("#msg").innerText())); await page.waitForLoadState("networkidle"); };
+  await saved(() => page.click("#client-form button[type=submit]"));
+  await row.locator('[data-act="uris-edit"]').click();
+  if ((await page.inputValue("#uris-list")) !== old) bad("the form shows " + await page.inputValue("#uris-list"));
+  if (await page.isVisible("#uris-fucf")) bad("an ordinary app is called fucf's own");
+  const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  if (wide > 0) bad(`${wide}px wider than the screen`);
+  await page.screenshot({ path: `${out}/auth-admin-uris-${name}.png` });
+  await page.fill("#uris-list", "http://elsewhere.example/cb"); await page.click("#uris-form button[type=submit]");
+  await page.waitForSelector("#msg:not(.hidden)", { timeout: 10000 }).catch(() => bad("plain http is not refused"));
+  await page.fill("#uris-list", moved.join("\n"));
+  await saved(() => page.click("#uris-form button[type=submit]"));
+  const now = await row.innerText();
+  if (now.includes(old) || !moved.every((u) => now.includes(u))) bad("after saving the row says " + now);
+  // the panel's own app keeps what it has
+  await page.click('[data-act="uris-edit"][data-id="dashboard-fucloudflare"]');
+  if (!(await page.isVisible("#uris-fucf"))) bad("fucf's own app is not called that");
+  await page.fill("#uris-list", moved[0]); await page.click("#uris-form button[type=submit]");
+  await page.waitForSelector("#msg:not(.hidden)", { timeout: 10000 }).catch(() => bad("the panel's address could be taken away"));
+  console.log("redirect URIs", name + ": ok;", (await page.locator("#msg").innerText()).slice(0, 80));
+  await page.context().close();
+}
 await plain.close();
 console.log("auth screenshots in", out);

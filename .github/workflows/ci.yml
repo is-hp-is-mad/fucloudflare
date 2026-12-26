@@ -162,6 +162,8 @@ jobs:
           AUTH_COOKIE=$(grep -i '^set-cookie: fucf_auth_sid=' /tmp/auth-reg.h | head -1 | sed -E 's/^[Ss]et-[Cc]ookie: ([^;]*).*/\1/' | tr -d '\r')
           [ -n "$AUTH_COOKIE" ] || { echo "no session cookie after registering"; cat /tmp/auth-reg.h; exit 1; }
           curl -fsS -H "Host: auth.example.com" -H "Cookie: $AUTH_COOKIE" $A/account | grep -q "uicheck\|UI 检查" || { echo "account page does not show the user"; exit 1; }
+          # an administrator, for the screens of /admin
+          api POST /d1/database/$DB/query "{\"sql\":\"UPDATE users SET role = 'admin' WHERE username = 'uicheck'\"}" >/dev/null
           echo "AUTH_COOKIE=$AUTH_COOKIE" >> $GITHUB_ENV
       - name: a reload (SIGUSR2) keeps the listeners open
         run: |

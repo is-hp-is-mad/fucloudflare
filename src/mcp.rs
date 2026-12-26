@@ -690,6 +690,18 @@ pub static TOOLS: &[Tool] = &[
         hints: READ,
     },
     Tool {
+        name: "fucf_auth_client_update",
+        title: "Change an app's redirect URIs",
+        description: "Change the redirect URIs (callbacks) of one app of the built-in sign-in service. The list given replaces the one it has, so include those to keep; one left out stops working for sign-ins at once. Each must be exactly the address the app itself uses. fucf's own apps (dashboard-fucloudflare, fucf-access) gain some but lose none. Administrators only.",
+        method: "PATCH",
+        path: "/auth_service/clients/{client_id}",
+        args: &[
+            path("client_id", "The app's client id; fucf_auth_clients_list finds it."),
+            body("changes", Ty::Obj, "{\"redirect_uris\": [\"https://app.example.com/callback\"]}: 1 to 10 https addresses (http only for localhost)."),
+        ],
+        hints: CHANGE,
+    },
+    Tool {
         name: "fucf_auth_client_policy_update",
         title: "Change who may sign in to an app",
         description: "Change one app's sign-in policy in the built-in sign-in service: {\"allow_all\": false, \"allow_list\": [user names, user ids or verified e-mail addresses], \"allow_url\": a URL answering who may, \"allow_url_auth\": its Authorization value (\"-\" clears it), \"login_methods\": [\"password\", \"passkey\", \"qr\" (a QR code agreed to on a device that is signed in), \"oauth\" or \"oauth:<provider>\"], \"mfa_policy\": \"off\" | \"if_present\" | \"required\", \"mfa_methods\": [\"totp\", \"passkey\", \"password\", \"oauth\" or \"oauth:<provider>\"], \"passkey_skips_mfa\": true, \"consent\": \"ask\" (the default: the consent screen on every authorization, where a user may tick remember in this browser) | \"always\" (every time, nothing to remember; clears what browsers remembered) | \"skip\" (never: our own app), \"trusted\": true (the same as consent \"skip\"; false makes it \"ask\" and clears earlier consents)}. Only what is given changes; an app nobody could sign in to is refused. Administrators only.",
