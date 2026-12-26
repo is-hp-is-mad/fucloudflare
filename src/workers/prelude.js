@@ -214,6 +214,69 @@
     }
   }
 
+  // ---- Cache API ----
+  // `caches.default` and `caches.open(name)`: what `put` keeps stays on this
+  // node, for this script and zone alone (src/edge/cacheapi.rs). The errors
+  // and what is dropped without one are Cloudflare's.
+  const CACHE_GUARD = {};
+  class Cache {
+    #name;
+    constructor(guard, name) {
+      if (guard !== CACHE_GUARD) throw new TypeError("Illegal constructor");
+      this.#name = name;
+    }
+    // the request as its key; undefined for one that no GET can have kept
+    static #key(input, options) {
+      const req = input instanceof Request ? input : new Request(input);
+      if (req.method !== "GET" && !(options && options.ignoreMethod)) return undefined;
+      return req;
+    }
+    static #url(req) { const h = req.url.indexOf("#"); return h < 0 ? req.url : req.url.slice(0, h); }
+    async match(request, options) {
+      const req = Cache.#key(request, options);
+      if (req === undefined) return undefined;
+      const out = JSON.parse(__cacheMatch(JSON.stringify({ name: this.#name, url: Cache.#url(req), headers: req.headers._h })));
+      if (out === null) return undefined;
+      const res = new Response(null, { status: out.status, headers: out.headers });
+      res._bodyId = out.bodyId;
+      res.url = req.url;
+      return res;
+    }
+    async put(request, response) {
+      const req = request instanceof Request ? request : new Request(request);
+      if (!(response instanceof Response)) throw new TypeError("Cache.put() takes a Response");
+      if (req.method !== "GET") throw new TypeError("Cannot cache response to non-GET request.");
+      if (response.status === 206) throw new TypeError("Cannot cache response to a range request (206 Partial Content).");
+      if ((response.headers.get("vary") || "").split(",").some((v) => v.trim() === "*")) {
+        throw new TypeError("Cannot cache response with 'Vary: *' header.");
+      }
+      takeBody(response);
+      __cachePut(JSON.stringify({
+        name: this.#name, url: Cache.#url(req), status: response.status, headers: response.headers._h,
+        body: response._text, bodyId: response._bodyId,
+      }));
+    }
+    async delete(request, options) {
+      const req = Cache.#key(request, options);
+      if (req === undefined) return false;
+      return __cacheDelete(JSON.stringify({ name: this.#name, url: Cache.#url(req) }));
+    }
+  }
+  class CacheStorage {
+    #default;
+    constructor(guard) {
+      if (guard !== CACHE_GUARD) throw new TypeError("Illegal constructor");
+      this.#default = new Cache(CACHE_GUARD, "");
+    }
+    get default() { return this.#default; }
+    async open(name) {
+      if (name === undefined) throw new TypeError("caches.open() takes a name");
+      // (the default cache is none of the named ones, whatever they are called)
+      return new Cache(CACHE_GUARD, "=" + String(name));
+    }
+  }
+  const caches = new CacheStorage(CACHE_GUARD);
+
   const fmt = (args) => args.map((a) => {
     if (typeof a === "string") return a;
     if (a instanceof Error) return String(a.stack || a);
@@ -891,6 +954,7 @@
 
   Object.assign(globalThis, {
     Headers, Request, Response, URL, URLSearchParams, fetch, console,
+    caches, Cache, CacheStorage,
     TextEncoder, TextDecoder, crypto, CryptoKey,
     addEventListener(type, fn) { if (type === "fetch") listener = fn; },
     // what `import { ... } from "cloudflare:workers"` reads (mod.rs, transform)
@@ -901,21 +965,49 @@
     },
   });
 
+  // The third argument of a handler. What `waitUntil` is given goes on after
+  // the handler returned, and one that fails is written to the log: it takes
+  // neither the answer nor the others with it.
+  function makeCtx() {
+    const waits = [];
+    const ctx = {
+      props: {},
+      waitUntil(x) { waits.push(Promise.resolve(x)); },
+      passThroughOnException() { state.passThrough = true; },
+    };
+    const state = {
+      ctx,
+      waits,
+      passThrough: false,
+      // (a `waitUntil` may add another one)
+      async settled() {
+        for (let i = 0; i < waits.length; i++) {
+          try { await waits[i]; } catch (e) { __log("error: waitUntil() rejected: " + fmt([e])); }
+        }
+      },
+    };
+    return state;
+  }
+
   globalThis.__run = function (reqJson, envJson) {
     const r = JSON.parse(reqJson);
     const request = new Request(r.url, { method: r.method, headers: r.headers });
     if (r.hasBody) request._bodyId = globalThis.__bodyBase || 0;
     request.cf = r.cf;
     const env = buildEnv(envJson);
-    const waits = [];
-    const ctx = { waitUntil(x) { waits.push(Promise.resolve(x)); }, passThroughOnException() {} };
+    const life = makeCtx();
+    const ctx = life.ctx;
     let p;
     try {
       const d = globalThis.__default;
       if (d && typeof d.fetch === "function") p = d.fetch(request, env, ctx);
       else if (listener) {
         let responded;
-        listener({ request, waitUntil() {}, passThroughOnException() {}, respondWith(x) { responded = x; } });
+        listener({
+          type: "fetch", request,
+          waitUntil: ctx.waitUntil, passThroughOnException: ctx.passThroughOnException,
+          respondWith(x) { responded = x; },
+        });
         p = responded === undefined ? fetch(request) : responded;
       } else throw new Error("the script has no fetch handler");
     } catch (e) {
@@ -923,7 +1015,16 @@
     }
     Promise.resolve(p).then((res) => {
       if (!(res instanceof Response)) throw new TypeError("the fetch handler did not return a Response");
-      return Promise.all(waits).then(() => {
+      return res;
+    }).catch((e) => {
+      // passThroughOnException(): the origin answers instead
+      if (!life.passThrough) throw e;
+      __log("error: " + fmt([e]) + " (passed through to the origin)");
+      const again = new Request(r.url, { method: r.method, headers: r.headers, redirect: "manual" });
+      if (r.hasBody) again._bodyId = request._bodyId;
+      return fetch(again);
+    }).then((res) => {
+      return life.settled().then(() => {
         globalThis.__out = JSON.stringify({
           status: res.status, headers: res.headers._h, body: res._text, bodyId: res._bodyId,
         });
@@ -936,8 +1037,8 @@
   globalThis.__runEmail = function (msgJson, envJson) {
     const m = JSON.parse(msgJson);
     const env = buildEnv(envJson);
-    const waits = [];
-    const ctx = { waitUntil(x) { waits.push(Promise.resolve(x)); }, passThroughOnException() {} };
+    const life = makeCtx();
+    const ctx = life.ctx;
     const forwards = [];
     let rejectReason = null;
     const rawId = globalThis.__bodyBase || 0;
@@ -970,7 +1071,7 @@
     } catch (e) {
       p = Promise.reject(e);
     }
-    Promise.resolve(p).then(() => Promise.all(waits)).then(() => {
+    Promise.resolve(p).then(() => life.settled()).then(() => {
       globalThis.__out = JSON.stringify({ reject: rejectReason, forwards });
     }).catch((e) => {
       globalThis.__err = String((e && e.stack) || e);

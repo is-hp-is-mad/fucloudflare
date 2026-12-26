@@ -6,6 +6,7 @@ pub mod accesslog;
 pub mod aibots;
 pub mod cache;
 pub mod cacheanalysis;
+pub mod cacheapi;
 pub mod cachekey;
 pub mod chunked;
 pub mod certdir;
@@ -1862,7 +1863,7 @@ pub(crate) fn worker_header(name: &str, value: &str) -> Option<(HeaderName, Head
     Some((HeaderName::from_bytes(name.as_bytes()).ok()?, value.ok()?))
 }
 
-fn header_map(pairs: &[(String, String)]) -> HeaderMap {
+pub(crate) fn header_map(pairs: &[(String, String)]) -> HeaderMap {
     let mut map = HeaderMap::new();
     for (n, v) in pairs.iter().filter_map(|(n, v)| worker_header(n, v)) {
         map.append(n, v);

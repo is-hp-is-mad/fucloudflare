@@ -129,6 +129,17 @@ fn stated_lifetime(headers: &HeaderMap) -> Option<u64> {
     secs("s-maxage").or(secs("max-age")).or_else(|| expires_in(headers).filter(|_| !targeted(headers)))
 }
 
+/// Do the headers forbid keeping the answer (`no-store`, `private`, `no-cache`)?
+pub(super) fn forbids(headers: &HeaderMap) -> bool {
+    directives(headers).iter().any(|(k, _)| matches!(k.as_str(), "no-store" | "private" | "no-cache"))
+}
+
+/// What is left of the lifetime the answer states, the caches it came
+/// through taken off; `None` when it states none.
+pub(super) fn lifetime_left(headers: &HeaderMap) -> Option<u64> {
+    stated_lifetime(headers).map(|t| t.saturating_sub(given_age(headers)))
+}
+
 /// What to do with an origin response.
 #[derive(Debug, PartialEq)]
 pub enum Decision {

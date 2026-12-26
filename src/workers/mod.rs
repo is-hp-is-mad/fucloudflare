@@ -48,6 +48,9 @@ const PRELUDE: &str = include_str!("prelude.js");
 const WALL_LIMIT: Duration = Duration::from_secs(30);
 const LOOP_LIMIT: u64 = 20_000_000;
 const MAX_SUBREQUESTS: u32 = 50;
+/// How often one invocation may call `match`, `put` and `delete` of its
+/// caches (as on Cloudflare's paid plan).
+const MAX_CACHE_CALLS: u32 = 1000;
 /// A Worker's `fetch()` to another Worker's host runs that Worker (see
 /// `Edge::subrequest`); a chain of them stops at this many.
 pub const MAX_WORKER_DEPTH: u8 = 4;
@@ -104,6 +107,10 @@ struct State {
     /// An email handler's message (what `message.reply()` answers, see
     /// [`host_send_email`]).
     email: Option<Inbound>,
+    /// Whose `caches` the script's are (crate::edge::cacheapi), and how
+    /// often this invocation has asked them.
+    cache_scope: crate::edge::cacheapi::Scope,
+    cache_calls: u32,
 }
 
 impl State {
@@ -147,6 +154,8 @@ impl State {
             .filter(|_| admins)
             .map(|(name, id)| (name.clone(), hyperdrive::binding_env(id, edge.store.get_hyperdrive_config(id).as_ref())))
             .collect();
+        let zone_id = snap.edge_zone(&info.host).map(|z| z.zone.id.as_str());
+        let cache_scope = crate::edge::cacheapi::Scope::new(script, zone_id);
         State {
             kv,
             d1,
@@ -170,6 +179,8 @@ impl State {
             cpu_ms,
             keeps_isolate,
             email: None,
+            cache_scope,
+            cache_calls: 0,
         }
     }
 }
@@ -249,6 +260,69 @@ fn host_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
     let id = STATE.with_borrow_mut(|s| s.as_mut().expect("worker state").push_body(data));
     let out = serde_json::json!({ "status": status, "headers": headers, "bodyId": id });
     Ok(JsString::from(out.to_string()).into())
+}
+
+#[derive(Deserialize)]
+struct CacheCall {
+    /// The cache's name; `caches.default` has the empty one.
+    name: String,
+    url: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    #[serde(default)]
+    status: u16,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default, rename = "bodyId")]
+    body_id: Option<usize>,
+}
+
+/// A call on one of the script's caches (crate::edge::cacheapi): the call,
+/// and what it needs of the invocation.
+#[allow(clippy::type_complexity)]
+fn cache_call(args: &[JsValue], ctx: &mut Context) -> JsResult<(CacheCall, Arc<Edge>, crate::edge::cacheapi::Scope, tokio::runtime::Handle, String)> {
+    let call: CacheCall = serde_json::from_str(&arg_string(args, ctx)?).map_err(|e| throw(e.to_string()))?;
+    STATE.with_borrow_mut(|s| {
+        let s = s.as_mut().ok_or_else(|| throw("no worker state"))?;
+        s.cache_calls += 1;
+        if s.cache_calls > MAX_CACHE_CALLS {
+            return Err(throw("too many cache API calls in one invocation"));
+        }
+        Ok((call, s.edge.clone(), s.cache_scope.clone(), s.runtime.clone(), s.info.query.clone()))
+    })
+}
+
+/// `__cacheMatch(json)`: the kept answer as `__fetch` gives one, or null.
+fn host_cache_match(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (call, edge, scope, runtime, _) = cache_call(args, ctx)?;
+    let headers = crate::edge::header_map(&call.headers);
+    let Some((status, headers, body)) = runtime.block_on(edge.worker_cache_match(&scope, &call.name, &call.url, &headers)) else {
+        return Ok(JsValue::null());
+    };
+    let id = STATE.with_borrow_mut(|s| s.as_mut().expect("worker state").push_body(body));
+    let out = serde_json::json!({ "status": status.as_u16(), "headers": crate::edge::worker_pairs(&headers), "bodyId": id });
+    Ok(JsString::from(out.to_string()).into())
+}
+
+/// `__cachePut(json)`: keep an answer; whether it was kept.
+fn host_cache_put(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (call, edge, scope, _, query) = cache_call(args, ctx)?;
+    let body = match (call.body, call.body_id) {
+        (Some(text), _) => Bytes::from(text),
+        (None, Some(id)) => STATE.with_borrow(|s| s.as_ref().and_then(|s| s.body(id))).ok_or_else(|| throw("unknown body"))?,
+        (None, None) => Bytes::new(),
+    };
+    if body.len() > WORKER_BODY_LIMIT {
+        return Ok(JsValue::from(false));
+    }
+    let given = crate::edge::cacheapi::Given { status: call.status, headers: crate::edge::header_map(&call.headers), body };
+    Ok(JsValue::from(edge.worker_cache_put(&scope, &call.name, &call.url, given, &query)))
+}
+
+/// `__cacheDelete(json)`: whether there was one to delete.
+fn host_cache_delete(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (call, edge, scope, runtime, _) = cache_call(args, ctx)?;
+    Ok(JsValue::from(runtime.block_on(edge.worker_cache_delete(&scope, &call.name, &call.url))))
 }
 
 fn body_of(args: &[JsValue], ctx: &mut Context) -> JsResult<Bytes> {
@@ -581,8 +655,11 @@ fn host_send_email(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
 }
 
 fn register_natives(ctx: &mut Context) -> Result<(), String> {
-    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 33] = [
+    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 36] = [
         (js_string!("__fetch"), 1, host_fetch),
+        (js_string!("__cacheMatch"), 1, host_cache_match),
+        (js_string!("__cachePut"), 1, host_cache_put),
+        (js_string!("__cacheDelete"), 1, host_cache_delete),
         (js_string!("__bodyText"), 1, host_body_text),
         (js_string!("__bodyBytes"), 1, host_body_bytes),
         (js_string!("__textBytes"), 1, host_text_bytes),
@@ -1896,6 +1973,159 @@ mod tests {
             }
             Err(e) => (e.status, hyper::HeaderMap::new(), Bytes::new()),
         }
+    }
+
+    /// `GET url` to `script`: the status and body, or the error's status.
+    fn get(rt: &tokio::runtime::Runtime, edge: &Arc<Edge>, store: &Arc<crate::store::Store>, script: &Arc<WorkerScript>, url: &str) -> (u16, hyper::HeaderMap, String) {
+        let uri: hyper::Uri = url.parse().unwrap();
+        let info = ReqInfo {
+            method: "GET".into(), host: uri.host().unwrap().into(), path: uri.path().into(), query: uri.query().unwrap_or("").into(), ssl: true, ..Default::default()
+        };
+        match rt.block_on(run(edge.clone(), store.snapshot(), script.clone(), info, Bytes::new())) {
+            Ok(resp) => {
+                let (parts, body) = resp.into_parts();
+                let bytes = rt.block_on(http_body_util::BodyExt::collect(body)).unwrap().to_bytes();
+                (parts.status.as_u16(), parts.headers, String::from_utf8_lossy(&bytes).into_owned())
+            }
+            Err(e) => (e.status, hyper::HeaderMap::new(), String::new()),
+        }
+    }
+
+    /// The Worker of the user's report: what `caches.default` keeps is given
+    /// again until it expires, its body every time.
+    #[test]
+    fn caches_default_keeps_an_answer_for_as_long_as_it_says() {
+        let (dir, store, edge) = test_edge("cacheapi");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let src = r#"
+            let n = 0;
+            export default {
+              async fetch(request, env, ctx) {
+                const cache = caches.default;
+                const key = new Request(request.url, { method: "GET" });
+                const hit = await cache.match(key);
+                if (hit) return hit;
+                const resp = new Response(`generated ${Math.random()} ${n++}`, {
+                  headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=2" },
+                });
+                ctx.waitUntil(cache.put(key, resp.clone()));
+                return resp;
+              },
+            };"#;
+        let script = script_named("cached", src);
+        let ask = |script: &Arc<WorkerScript>, url: &str| get(&rt, &edge, &store, script, url);
+        let first = ask(&script, "https://t.example/test");
+        assert_eq!(first.0, 200);
+        assert!(!first.1.contains_key("cf-cache-status"));
+        let again = ask(&script, "https://t.example/test");
+        assert_eq!((again.0, &again.2), (200, &first.2));
+        assert_eq!(again.1["cf-cache-status"], "HIT");
+        assert!(!again.1.contains_key("fcf-cache-status"));
+        assert_eq!(ask(&script, "https://t.example/test").2, first.2, "a body is read as often as it is asked for");
+        assert_ne!(ask(&script, "https://t.example/other").2, first.2);
+        // another script, another owner, the same script made anew: none of them sees it
+        let mut other = (*script).clone();
+        other.name = "cached-too".into();
+        assert_ne!(ask(&Arc::new(other), "https://t.example/test").2, first.2);
+        let mut other = (*script).clone();
+        other.owner = Some("u1".into());
+        assert_ne!(ask(&Arc::new(other), "https://t.example/test").2, first.2);
+        let mut other = (*script).clone();
+        other.created_on = "later".into();
+        assert_ne!(ask(&Arc::new(other), "https://t.example/test").2, first.2);
+        // a purge of its URL takes it, as it takes the zone's own copies
+        let other = ask(&script, "https://t.example/other").2;
+        assert_eq!(edge.cache.purge_urls("", &["t.example/other".to_string()], false), 1);
+        assert_ne!(ask(&script, "https://t.example/other").2, other);
+        std::thread::sleep(Duration::from_millis(2100));
+        assert_ne!(ask(&script, "https://t.example/test").2, first.2, "it expired");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The corners of the Cache API, each as Cloudflare has it.
+    #[test]
+    fn the_cache_api_refuses_drops_and_cuts_what_cloudflare_does() {
+        let (dir, store, edge) = test_edge("cacheapi2");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let src = r#"
+            const oops = async (f) => { try { await f(); return "no error"; } catch (e) { return e.name + ": " + e.message; } };
+            export default { async fetch(request) {
+              const out = {};
+              const c = await caches.open("mine"), d = caches.default;
+              const url = "https://keys.example/a?b=1#frag";
+              const ok = (h, body = "0123456789", status = 200) => new Response(body, { status, headers: { "cache-control": "max-age=60", ...h } });
+              out.before = (await c.match(url)) === undefined;
+              out.put = await c.put(url, ok({ etag: '"v1"', "cache-tag": "t1", "x-a": "1" }));
+              const hit = await c.match("https://keys.example/a?b=1");
+              out.hit = [hit.status, await hit.text(), hit.headers.get("x-a"), hit.headers.get("cache-tag"), hit.headers.get("cf-cache-status")];
+              out.default = (await d.match(url)) === undefined;
+              out.named = (await (await caches.open("")).match(url)) === undefined;
+              const part = await c.match(new Request(url, { headers: { range: "bytes=2-4" } }));
+              out.range = [part.status, await part.text(), part.headers.get("content-range")];
+              const same = await c.match(new Request(url, { headers: { "if-none-match": '"v1"' } }));
+              out.conditional = [same.status, await same.text()];
+              out.post = [(await c.match(new Request(url, { method: "POST" }))) === undefined,
+                (await c.match(new Request(url, { method: "POST" }), { ignoreMethod: true })).status];
+              out.errors = [
+                await oops(() => c.put(new Request(url, { method: "POST" }), ok())),
+                await oops(() => c.put(url, ok({}, "x", 206))),
+                await oops(() => c.put(url, ok({ vary: "accept, *" }))),
+                await oops(async () => { const r = ok(); await r.text(); await c.put(url, r); }),
+                await oops(() => new Cache()),
+              ];
+              const kept = async (h, status) => { const u = "https://keys.example/" + Math.random(); await d.put(u, ok(h, "x", status)); return (await d.match(u)) !== undefined; };
+              out.kept = [await kept({}), await kept({ "cache-control": "" }), await kept({ "cache-control": "no-store" }), await kept({ "cache-control": "private" }),
+                await kept({ "set-cookie": "a=b" }), await kept({ "set-cookie": "a=b", "cache-control": "private=Set-Cookie, max-age=9" }), await kept({ vary: "accept" })];
+              out.delete = [await c.delete(new Request(url, { method: "PUT" })), await c.delete(url), await c.delete(url), (await c.match(url)) === undefined];
+              const bytes = new Uint8Array([0, 255, 128, 10]);
+              await d.put("https://keys.example/bytes", new Response(bytes, { headers: { "cache-control": "max-age=60" } }));
+              out.bytes = [...new Uint8Array(await (await d.match("https://keys.example/bytes")).arrayBuffer())];
+              return Response.json(out);
+            } };"#;
+        let (status, _, body) = get(&rt, &edge, &store, &script_named("corners", src), "https://t.example/");
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "before": true,
+                "hit": [200, "0123456789", "1", null, "HIT"],
+                "default": true,
+                "named": true,
+                "range": [206, "234", "bytes 2-4/10"],
+                "conditional": [304, ""],
+                "post": [true, 200],
+                "errors": [
+                    "TypeError: Cannot cache response to non-GET request.",
+                    "TypeError: Cannot cache response to a range request (206 Partial Content).",
+                    "TypeError: Cannot cache response with 'Vary: *' header.",
+                    "TypeError: Body has already been used",
+                    "TypeError: Illegal constructor",
+                ],
+                "kept": [true, true, false, false, false, true, true],
+                "delete": [false, true, false, true],
+                "bytes": [0, 255, 128, 10],
+            }),
+            "{v:#}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failing_wait_until_costs_no_answer_and_pass_through_asks_the_origin() {
+        let (dir, store, edge) = test_edge("waituntil");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let src = r#"export default { async fetch(request, env, ctx) {
+            ctx.passThroughOnException;
+            ctx.waitUntil(Promise.reject(new Error("late")));
+            ctx.waitUntil((async () => { ctx.waitUntil(caches.default.put("https://k.example/", new Response("kept"))); })());
+            return new Response("fine");
+        } };"#;
+        let (status, _, body) = get(&rt, &edge, &store, &script_named("late", src), "https://t.example/");
+        assert_eq!((status, body.as_str()), (200, "fine"));
+        let thrown = r#"export default { fetch(request, env, ctx) { throw new Error("no"); } };"#;
+        assert_eq!(get(&rt, &edge, &store, &script_named("thrown", thrown), "https://t.example/").0, 500);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Run the scheduled handler of `src` as a script of `owner`: its error,
