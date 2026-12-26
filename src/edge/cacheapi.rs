@@ -2,9 +2,14 @@
 //! `match`, `put` and `delete` (the JavaScript side is in
 //! crate::workers' `prelude.js`).
 //!
-//! What a script puts here is kept in this node's edge cache (memory and
-//! disk, within its size: the least used goes first), as Cloudflare keeps it
-//! in the data centre the Worker ran in: another node knows nothing of it.
+//! What a script puts here is kept in the memory of this node's edge cache,
+//! within its size (the least used goes first), as Cloudflare keeps it in the
+//! data centre the Worker ran in: another node knows nothing of it, and a
+//! restart ends it. It does not go to disk: that tier is the zones' own, and
+//! a script that keeps gigabytes would push their files off it.
+//!
+//! Compressed answers are kept as they are without the compression, which the
+//! edge puts back on for each visitor by what that visitor takes.
 //!
 //! **Whose it is.** A key is a digest of the script's owner, name and birth,
 //! the zone it ran for, the cache's name and the URL. No script reads,
@@ -25,8 +30,8 @@
 //! and `Set-Cookie` keep it out, and `put()` still resolves;
 //! `private=Set-Cookie` keeps the answer without its cookies.
 
-use super::cache::{self, Entry};
-use super::{cached_response, Conditional, Edge};
+use super::cache::{self, Entry, Moment};
+use super::{cached_response, decoded_body, Conditional, Edge, WORKER_BODY_LIMIT};
 use crate::items::WorkerScript;
 use bytes::Bytes;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -152,15 +157,38 @@ fn redirect_carries_query(status: u16, headers: &HeaderMap, url: &str, asked_que
         && headers.get(header::LOCATION).is_some_and(|to| String::from_utf8_lossy(to.as_bytes()).contains(asked_query))
 }
 
+/// The answer without its compression; false for a coding not known here.
+fn uncompress(given: &mut Given) -> bool {
+    let Some(coding) = given.headers.get(header::CONTENT_ENCODING) else { return true };
+    let coding = coding.to_str().unwrap_or("?").trim().to_ascii_lowercase();
+    if !matches!(coding.as_str(), "" | "identity") {
+        let Some(plain) = decoded_body(&coding, &given.body, WORKER_BODY_LIMIT) else { return false };
+        given.body = plain.into();
+        // not byte for byte what the entity tag was given to
+        let weak = given.headers.get(header::ETAG).and_then(|v| v.to_str().ok()).filter(|t| !t.starts_with("W/")).and_then(|t| HeaderValue::from_str(&format!("W/{t}")).ok());
+        if let Some(tag) = weak {
+            given.headers.insert(header::ETAG, tag);
+        }
+    }
+    given.headers.remove(header::CONTENT_ENCODING);
+    true
+}
+
 impl Edge {
     /// `put()`: keep `given` under `url` in the cache `name`. Whether it was
     /// kept; what may not be is dropped without a word, as at Cloudflare.
-    /// `asked_query`: the query string of the request the script answers.
-    pub fn worker_cache_put(&self, scope: &Scope, name: &str, url: &str, mut given: Given, asked_query: &str) -> bool {
+    /// `asked_query`: the query string of the request the script answers;
+    /// `moment`: when it began (a purge since then may have meant the answer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn worker_cache_put(&self, scope: &Scope, name: &str, url: &str, mut given: Given, asked_query: &str, moment: Moment) -> bool {
         without_named_fields(&mut given.headers);
+        // a 304 has no body: it is an answer for one who has a copy, not one to keep
+        if given.status == 304 || redirect_carries_query(given.status, &given.headers, url, asked_query) {
+            return false;
+        }
         let Some(ttl) = lifetime(given.status, &given.headers) else { return false };
         let Ok(status) = StatusCode::from_u16(given.status) else { return false };
-        if redirect_carries_query(given.status, &given.headers, url, asked_query) {
+        if !uncompress(&mut given) {
             return false;
         }
         for name in ["connection", "keep-alive", "transfer-encoding", "content-range", "cf-cache-status", "fcf-cache-status"] {
@@ -177,15 +205,14 @@ impl Edge {
             url: purge_url(url),
             piece: None,
         };
-        self.cache.put_exact(scope.key("api", name, url), entry);
-        true
+        self.cache.put_in_memory(scope.key("api", name, url), entry, moment)
     }
 
     /// `match()`: the kept answer to `url`, cut to what the request headers
     /// ask for (`Range`, `If-None-Match`, `If-Modified-Since`).
     pub async fn worker_cache_match(&self, scope: &Scope, name: &str, url: &str, headers: &HeaderMap) -> Option<(StatusCode, HeaderMap, Bytes)> {
         let key = scope.key("api", name, url);
-        let entry = self.cache.lookup_exact(&key).await?;
+        let entry = self.cache.memory_get(&key)?;
         if !entry.fresh() {
             self.cache.remove(&key);
             return None;
@@ -201,9 +228,9 @@ impl Edge {
     }
 
     /// `delete()`: whether there was one.
-    pub async fn worker_cache_delete(&self, scope: &Scope, name: &str, url: &str) -> bool {
+    pub fn worker_cache_delete(&self, scope: &Scope, name: &str, url: &str) -> bool {
         let key = scope.key("api", name, url);
-        let was = self.cache.lookup_exact(&key).await.is_some_and(|e| e.fresh());
+        let was = self.cache.memory_get(&key).is_some_and(|e| e.fresh());
         self.cache.remove(&key);
         was
     }

@@ -1866,7 +1866,10 @@ pub(crate) fn worker_header(name: &str, value: &str) -> Option<(HeaderName, Head
 pub(crate) fn header_map(pairs: &[(String, String)]) -> HeaderMap {
     let mut map = HeaderMap::new();
     for (n, v) in pairs.iter().filter_map(|(n, v)| worker_header(n, v)) {
-        map.append(n, v);
+        // (a map takes no more than 32768)
+        if map.try_append(n, v).is_err() {
+            break;
+        }
     }
     map
 }
@@ -3203,6 +3206,19 @@ impl Edge {
         })
     }
 
+    /// What the origin says to a request whose Worker threw after
+    /// `ctx.passThroughOnException()`: fetched as if no Worker had been in the
+    /// way. `None` where there is no origin behind the Worker: its custom
+    /// domains, and a host of no zone.
+    pub(crate) async fn past_the_worker(self: &Arc<Self>, snap: &Arc<Snapshot>, info: ReqInfo, body: Bytes) -> Option<Result<Response<Body>, EdgeError>> {
+        let zone = snap.edge_zone(&info.host)?;
+        if zone.is_worker_domain(&info.host) {
+            return None;
+        }
+        let headers = header_map(&info.headers);
+        Some(self.fetch(snap, zone, Outgoing { info, headers, body: ReqBody::Buffered(body), on_upgrade: None, grpc: false, refresh: false, leg: Leg::Origin }).await)
+    }
+
     /// The Worker a subrequest to a host of `zone` runs, see
     /// [`Edge::subrequest_from`]; `None`: the request goes to the origin.
     fn worker_of_subrequest(snap: &Snapshot, zone: &ZoneSnap, info: &ReqInfo, caller: &Caller<'_>) -> Option<Arc<crate::items::WorkerScript>> {
@@ -4109,14 +4125,8 @@ async fn rewrite_page_within(resp: Response<Body>, within: Option<Duration>, cha
         }
     };
     let raw: Vec<u8> = chunks.concat();
-    let decoded = match encoding.as_str() {
-        "gzip" | "x-gzip" => decode(flate2::read::MultiGzDecoder::new(&raw[..])),
-        "deflate" => decode(flate2::read::ZlibDecoder::new(&raw[..])),
-        "br" => decode(brotli::Decompressor::new(&raw[..], 4096)),
-        // windows past 8 MiB are refused, as browsers do (RFC 9659), so a page cannot ask for more memory
-        "zstd" => zstd::stream::read::Decoder::new(&raw[..]).ok().and_then(|mut d| d.window_log_max(23).ok().map(|_| d)).and_then(decode),
-        _ => Some(raw.clone()),
-    };
+    // (a page of more than four times the limit, or a bomb, is left as it came, never cut short)
+    let decoded = decoded_body(&encoding, &raw, INJECT_LIMIT * 4);
     let Some(page) = decoded.and_then(|d| change(&d)) else {
         return Response::from_parts(parts, full(Bytes::from(raw)));
     };
@@ -4131,14 +4141,25 @@ async fn rewrite_page_within(resp: Response<Body>, within: Option<Duration>, cha
     Response::from_parts(parts, full(Bytes::from(page)))
 }
 
-/// A page decompressed, if it is no more than four times [`INJECT_LIMIT`]:
-/// a larger one (or a bomb) is left as it came, never cut short.
-fn decode(mut r: impl std::io::Read) -> Option<Vec<u8>> {
+/// `raw` with the `Content-Encoding` `coding` (lower case) taken off; `None`
+/// for one not known here, a body that is not what it says, and one of more
+/// than `limit` bytes.
+pub(crate) fn decoded_body(coding: &str, raw: &[u8], limit: usize) -> Option<Vec<u8>> {
     use std::io::Read;
-    let limit = INJECT_LIMIT as u64 * 4;
-    let mut out = Vec::new();
-    r.by_ref().take(limit + 1).read_to_end(&mut out).ok()?;
-    (out.len() as u64 <= limit).then_some(out)
+    fn read(mut r: impl Read, limit: usize) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        r.by_ref().take(limit as u64 + 1).read_to_end(&mut out).ok()?;
+        (out.len() <= limit).then_some(out)
+    }
+    match coding {
+        "" | "identity" => (raw.len() <= limit).then(|| raw.to_vec()),
+        "gzip" | "x-gzip" => read(flate2::read::MultiGzDecoder::new(raw), limit),
+        "deflate" => read(flate2::read::ZlibDecoder::new(raw), limit),
+        "br" => read(brotli::Decompressor::new(raw, 4096), limit),
+        // windows past 8 MiB are refused, as browsers do (RFC 9659), so a page cannot ask for more memory
+        "zstd" => zstd::stream::read::Decoder::new(raw).ok().and_then(|mut d| d.window_log_max(23).ok().map(|_| d)).and_then(|d| read(d, limit)),
+        _ => None,
+    }
 }
 
 /// The page with the script tag in it; nothing if it already has it or has

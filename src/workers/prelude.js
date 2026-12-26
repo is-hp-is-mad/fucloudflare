@@ -1016,19 +1016,17 @@
     Promise.resolve(p).then((res) => {
       if (!(res instanceof Response)) throw new TypeError("the fetch handler did not return a Response");
       return res;
-    }).catch((e) => {
-      // passThroughOnException(): the origin answers instead
-      if (!life.passThrough) throw e;
-      __log("error: " + fmt([e]) + " (passed through to the origin)");
-      const again = new Request(r.url, { method: r.method, headers: r.headers, redirect: "manual" });
-      if (r.hasBody) again._bodyId = request._bodyId;
-      return fetch(again);
     }).then((res) => {
-      return life.settled().then(() => {
-        globalThis.__out = JSON.stringify({
-          status: res.status, headers: res.headers._h, body: res._text, bodyId: res._bodyId,
-        });
-      });
+      // the answer stands from here on, whatever becomes of the rest
+      __answer(globalThis.__out = JSON.stringify({
+        status: res.status, headers: res.headers._h, body: res._text, bodyId: res._bodyId,
+      }));
+    }, (e) => {
+      // passThroughOnException(): the origin answers instead (mod.rs, run_at)
+      if (!life.passThrough) throw e;
+      __answer(globalThis.__out = JSON.stringify({ status: 500, headers: [], body: null, bodyId: null, passThrough: fmt([e]) }));
+    }).then(() => life.settled()).then(() => {
+      globalThis.__settled = true;
     }).catch((e) => {
       globalThis.__err = String((e && e.stack) || e);
     });
@@ -1073,6 +1071,7 @@
     }
     Promise.resolve(p).then(() => life.settled()).then(() => {
       globalThis.__out = JSON.stringify({ reject: rejectReason, forwards });
+      globalThis.__settled = true;
     }).catch((e) => {
       globalThis.__err = String((e && e.stack) || e);
     });
@@ -1099,6 +1098,7 @@
     }
     Promise.resolve(p).then(() => Promise.all(waits)).then(() => {
       globalThis.__out = JSON.stringify({ ok: true });
+      globalThis.__settled = true;
     }).catch((e) => {
       globalThis.__err = String((e && e.stack) || e);
     });

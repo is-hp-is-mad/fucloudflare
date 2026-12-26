@@ -1059,7 +1059,7 @@ impl Cache {
         self.reserve().map(Reserve::usage)
     }
 
-    pub(super) fn memory_get(&self, key: &str) -> Option<Arc<Entry>> {
+    pub(crate) fn memory_get(&self, key: &str) -> Option<Arc<Entry>> {
         let mut inner = self.inner.lock().unwrap();
         inner.clock += 1;
         let now = inner.clock;
@@ -1209,6 +1209,18 @@ impl Cache {
     /// [`Cache::put_exact`] of an answer asked for at `moment`.
     pub fn put_exact_since(&self, key: String, entry: Entry, moment: Moment) -> Kept {
         if self.memory_put(key, Arc::new(entry), false, moment, true) { Kept::Yes } else { Kept::Purged }
+    }
+
+    /// [`Cache::put_exact_since`] in memory alone: not on disk, so that a
+    /// script that keeps a great deal pushes nothing of others off it, and
+    /// what [`Cache::remove`] took does not come back from a write under way.
+    /// One too large for memory is not kept; what was under `key` is gone.
+    pub fn put_in_memory(&self, key: String, entry: Entry, moment: Moment) -> bool {
+        if slot_size(&key, &entry) > self.max_bytes {
+            self.remove(&key);
+            return false;
+        }
+        self.memory_put(key, Arc::new(entry), false, moment, false)
     }
 
     /// Keep `entry`, asked for at `moment`, in memory, protected or on

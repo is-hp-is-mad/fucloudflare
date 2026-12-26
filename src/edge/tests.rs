@@ -1140,6 +1140,37 @@ async fn workers_proxy_route_and_fail_safely() {
 }
 
 #[tokio::test]
+async fn a_worker_that_passes_through_on_exception_runs_once_and_the_origin_answers() {
+    let env = setup().await;
+    let counting = r#"export default { async fetch(request, env, ctx) {
+        ctx.passThroughOnException();
+        await caches.default.put("https://count.example/" + Math.random(), new Response("x"));
+        console.log("ran");
+        throw new Error("boom");
+      } };"#;
+    deploy(&env, "passes", "example.com/thru/*", counting);
+    let r = send(&env, "POST", "example.com", "/thru/x?y=1", "Content-Type: text/plain\r\n", "hello").await;
+    assert!(r.status == 200 && r.body.contains("origin=main POST /thru/x?y=1"), "{} {}", r.status, r.body);
+    assert_eq!(env.hits.load(Ordering::SeqCst), 1);
+
+    // a custom domain has no origin: the error it is, after one run and no round through itself
+    env.store.put_worker("domain", Some(counting.to_string()), None).unwrap();
+    use crate::workers::domains::{Bind, DomainOp};
+    let bind = Bind {
+        hostname: "thru.example.com".into(),
+        service: "domain".into(),
+        zone_id: None,
+        zone_name: None,
+        override_existing_origin: true,
+        override_existing_dns_record: false,
+    };
+    env.store.worker_domains_async(move |_| Ok(vec![DomainOp::Bind(bind)])).await.unwrap();
+    let before = env.edge.cache.usage().1;
+    assert_eq!(get(&env, "thru.example.com", "/").await.status, 500);
+    assert_eq!(env.edge.cache.usage().1, before + 1, "it ran once");
+}
+
+#[tokio::test]
 async fn a_workers_fetch_to_another_workers_host_runs_that_worker() {
     let env = setup().await;
     // an OAuth site that is a Worker of this edge (as workers/auth), on a route and on a custom domain

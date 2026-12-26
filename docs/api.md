@@ -3229,9 +3229,13 @@ answer is kept, and one that says nothing is kept by its status (200 and 301 two
 404 and 410 three minutes, others not at all); `no-store`, `no-cache`, `private`, a lifetime of 0 and `Set-Cookie` keep
 it out without an error (`private=Set-Cookie` keeps the answer without its cookies); `match` honours `Range`,
 `If-None-Match` and `If-Modified-Since`, leaves out `Cache-Tag` and adds `cf-cache-status: HIT`. An answer is at most
-16 MiB, an invocation makes at most 1000 calls.
+16 MiB; an invocation makes at most 1000 calls, puts at most 64 MiB and matches at most 64 MiB (past that nothing is
+kept, or found). A `304` is not kept.
 
-- What is kept stays on the node the script ran on, within its edge cache's size; the least used goes first.
+- What is kept stays in the memory of the node the script ran on, within its edge cache's size (the least used goes
+  first), until the node restarts. A compressed answer is kept without its compression, and each visitor gets the
+  one it takes.
+- What a `scheduled` or `email` handler keeps is a cache of its own: a visitor's request does not find it.
 - **Whose it is differs from Cloudflare**: each script has caches of its own for each zone it runs for. It neither
   sees nor changes what another script, zone or account kept, nor the zone's own edge cache, which `caches.default`
   shares at Cloudflare. A new version of a script keeps what the last one stored; one deleted and made anew does not.
