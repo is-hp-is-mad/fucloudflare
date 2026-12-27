@@ -114,7 +114,7 @@ function open({ quiet = "off", every = true } = {}) {
   win.window = win;
   win.requestIdleCallback = f => setTimeout(f, 1);
   const ctx = Object.assign(win, {
-    document: { readyState: "complete", get activeElement() { return edge.focus || body; }, body, documentElement: body, head: body, createElement: el, getElementById: () => null },
+    document: { readyState: "complete", heard: [], addEventListener(t, f) { this.heard.push(f); }, removeEventListener(t, f) { this.heard = this.heard.filter(x => x !== f); }, get activeElement() { return edge.focus || body; }, body, documentElement: body, head: body, createElement: el, getElementById: () => null },
     navigator: { language: "zh-CN" }, location: { href: "https://a.test/m2/vnc.html", host: "a.test", origin: "https://a.test" },
     sessionStorage: { getItem: k => store[k], setItem: (k, v) => { store[k] = v; } },
     requestAnimationFrame: f => setTimeout(f, 0), setTimeout: (f, ms) => setTimeout(f, ms > 100 && ms < 3000 ? 5 : ms), clearTimeout,
@@ -244,8 +244,11 @@ test("the box is worked from the keyboard alone, and gives the focus back", asyn
   page.edge.focus = field;
   page.edge.press = (c, cb) => {
     assert.equal(page.edge.focus, cb, "the box takes the focus as it asks");
-    const o = c.querySelector(".o");
-    assert.equal(o.fire("keydown", { key: "Tab" }).stopped, true, "Tab stays with the box: the page behind it is covered");
+    // (a press beside the box took the focus away)
+    page.edge.focus = field;
+    let stopped = false;
+    page.win.document.heard.forEach(f => f({ key: "Tab", preventDefault() { stopped = true; } }));
+    assert.equal(stopped, true, "Tab stays with the box: the page behind it is covered");
     assert.equal(page.edge.focus, cb);
     cb.fire("keydown", { key: "a" });
     cb.fire("keydown", { key: "Enter", repeat: true });
@@ -257,4 +260,5 @@ test("the box is worked from the keyboard alone, and gives the focus back", asyn
   };
   assert.equal(await connect(page), "open");
   assert.equal(page.edge.focus, field);
+  assert.equal(page.win.document.heard.length, 0, "the page has its Tab key back");
 });

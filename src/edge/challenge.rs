@@ -183,6 +183,22 @@ impl Level {
         }
     }
 }
+/// The work of a script and the seconds its ticket has (before [`Pace`]
+/// stretches them): the harder levels get more time, and who was too slow
+/// gets less work each time it is begun again.
+pub(super) fn terms(level: Level, step: Step) -> (u8, u32) {
+    let bits = level.bits() - if step.kind == Kind::Machine && !step.clicked { 0 } else { 4 } - 2 * step.round.min(3);
+    let secs = step.kind.secs();
+    (bits.max(12), if step.kind == Kind::Click { secs } else { secs * [1, 2, 3][usize::from(bits.clamp(19, 21) - 19)] })
+}
+
+/// What a ticket that was answered too late is begun again with. After a
+/// click, with the click: the same late ticket could be sent once more, and
+/// one click is good for one pass.
+pub(super) fn begun_again(step: Step) -> Option<Step> {
+    (step.round + 1 < check::ROUNDS).then(|| Step { kind: if step.clicked { Kind::Click } else { step.kind }, clicked: false, ..step.again() })
+}
+
 /// The answer is small; anything larger is not ours.
 const MAX_ANSWER: usize = 32 * 1024;
 
@@ -273,11 +289,11 @@ impl Ticket {
             ip,
             ua: ua_digest(ua),
             issued: now(),
-            bits: level.bits(),
+            bits: terms(level, first).0,
             click,
             nonce: format!("{}{}{}", first.prefix(), random_hex(), once_suffix(once)),
             level,
-            ttl: pace().secs(first.kind.secs()),
+            ttl: pace().secs(terms(level, first).1),
         }
     }
 
@@ -292,8 +308,8 @@ impl Ticket {
         Ticket {
             nonce: format!("{}{}{}", step.prefix(), random_hex(), once_suffix(once.as_deref())),
             issued: now(),
-            bits: if step.kind == Kind::Machine && !step.clicked { self.bits } else { self.level.bits() - 4 },
-            ttl: pace().secs(step.kind.secs()),
+            bits: terms(self.level, step).0,
+            ttl: pace().secs(terms(self.level, step).1),
             ..self.clone()
         }
     }
@@ -1303,9 +1319,36 @@ fn brings(seen: &std::sync::atomic::AtomicU64, second: u64, order: std::sync::at
 const FETCHES: usize = 3;
 
 pub(super) fn may_fetch(nonce: &str, issued: u64) -> bool {
-    static FETCHED: std::sync::OnceLock<super::widget::Replay> = std::sync::OnceLock::new();
-    let seen = FETCHED.get_or_init(|| super::widget::Replay::new(500_000));
-    (0..FETCHES).any(|i| seen.first_use(&format!("{i}|{nonce}"), issued + TICKET_SECS + 5, now()) == super::widget::Use::First)
+    static FETCHED: std::sync::OnceLock<Fetched> = std::sync::OnceLock::new();
+    FETCHED.get_or_init(|| Fetched { cap: 200_000, seen: Default::default() }).again(nonce, issued, now())
+}
+
+/// How often each ticket's script was fetched on this node. Bounded, and
+/// when it is full (a flood of tickets) everybody is let through: that a
+/// script is fetched a fourth time matters less than a visitor without one.
+struct Fetched {
+    cap: usize,
+    /// By nonce: when the ticket was made and how often it came; and when the old ones were last dropped.
+    seen: std::sync::Mutex<(std::collections::HashMap<String, (u64, usize)>, u64)>,
+}
+
+impl Fetched {
+    fn again(&self, nonce: &str, issued: u64, now: u64) -> bool {
+        let mut guard = self.seen.lock().unwrap();
+        let (seen, dropped) = &mut *guard;
+        if let Some((_, times)) = seen.get_mut(nonce) {
+            *times += 1;
+            return *times <= FETCHES;
+        }
+        if now >= *dropped + 60 || (seen.len() >= self.cap && now > *dropped) {
+            *dropped = now;
+            seen.retain(|_, (issued, _)| *issued + TICKET_SECS + 5 > now);
+        }
+        if seen.len() < self.cap {
+            seen.insert(nonce.to_string(), (issued, 1));
+        }
+        true
+    }
 }
 
 /// Spend a ticket; false when it was spent before (or no more can be told apart).
@@ -1346,7 +1389,7 @@ fn answer_step(waf: &Waf, a: &Answer, ticket: &Ticket, step: Step) -> Response<B
     }
     // late (a tab that slept, a slow network): the same once more, with everything in it new
     if ticket.expired() {
-        return if step.round + 1 < check::ROUNDS { more(step.again()) } else { refuse("expired") };
+        return begun_again(step).map_or_else(|| refuse("expired"), more);
     }
     let failed = |code: &'static str| {
         // (also of the address it was begun from, in the other family)
@@ -1997,6 +2040,30 @@ mod tests {
         let n = (0u64..).find(|n| work_done(&sealed, *n, easy)).unwrap();
         assert!(work_done(&sealed, n, easy));
         assert!(!(0..n).any(|m| work_done(&sealed, m, easy)));
+    }
+
+    #[test]
+    fn a_script_is_fetched_a_few_times_and_a_flood_shuts_nobody_out() {
+        let f = Fetched { cap: 3, seen: Default::default() };
+        let now = 1_800_000_000;
+        assert_eq!((0..5).map(|_| f.again("a", now, now)).collect::<Vec<_>>(), [true, true, true, false, false]);
+        assert!(["b", "c", "d", "e", "e", "e", "e", "e"].iter().all(|n| f.again(n, now, now)), "full: let through");
+        assert!(!f.again("a", now, now + 60));
+        let later = now + TICKET_SECS + 6;
+        assert!(f.again("g", later, later));
+        assert_eq!(f.seen.lock().unwrap().0.len(), 1, "what is over is dropped");
+    }
+
+    #[test]
+    fn the_slow_get_less_to_do_and_a_late_click_is_clicked_again() {
+        let step = |kind, round, clicked| Step { kind, round, moved: false, clicked };
+        assert_eq!(terms(Level::Medium, Step::FIRST), (19, 60));
+        assert_eq!(terms(Level::UnderAttack, Step::FIRST), (21, 180));
+        assert_eq!(terms(Level::UnderAttack, step(Kind::Machine, 2, false)), (17, 60));
+        assert_eq!(terms(Level::Low, step(Kind::Click, 2, false)), (12, 300));
+        assert_eq!(begun_again(step(Kind::Machine, 0, false)), Some(step(Kind::Machine, 1, false)));
+        assert_eq!(begun_again(step(Kind::Machine, 0, true)), Some(step(Kind::Click, 1, false)), "a click is not carried over");
+        assert_eq!(begun_again(step(Kind::Click, 2, false)), None);
     }
 
     #[test]

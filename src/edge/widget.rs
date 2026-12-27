@@ -404,11 +404,11 @@ impl WidgetTicket {
             ip,
             ua: challenge::ua_digest(ua),
             issued,
-            bits: level.bits(),
+            bits: challenge::terms(level, first).0,
             click,
             nonce: format!("{}{}", first.prefix(), nonce()),
             level,
-            ttl: challenge::pace().secs(first.kind.secs()),
+            ttl: challenge::pace().secs(challenge::terms(level, first).1),
         }
     }
 
@@ -422,8 +422,8 @@ impl WidgetTicket {
         WidgetTicket {
             nonce: format!("{}{}", step.prefix(), nonce()),
             issued: now,
-            bits: if step.kind == Kind::Machine && !step.clicked { self.bits } else { self.level.bits() - 4 },
-            ttl: challenge::pace().secs(step.kind.secs()),
+            bits: challenge::terms(self.level, step).0,
+            ttl: challenge::pace().secs(challenge::terms(self.level, step).1),
             ..self.clone()
         }
     }
@@ -583,6 +583,8 @@ fn is_auto(d: &String) -> bool {
 pub struct Replay {
     cap: usize,
     seen: Mutex<HashMap<String, u64>>,
+    /// When expired entries were last dropped for want of room.
+    dropped: std::sync::atomic::AtomicU64,
 }
 
 /// The answer of [`Replay::first_use`].
@@ -596,7 +598,7 @@ pub enum Use {
 
 impl Replay {
     pub fn new(cap: usize) -> Replay {
-        Replay { cap, seen: Mutex::new(HashMap::new()) }
+        Replay { cap, seen: Mutex::new(HashMap::new()), dropped: Default::default() }
     }
 
     /// Record `key` (valid until `until`) unless it was seen before.
@@ -605,11 +607,12 @@ impl Replay {
         if seen.contains_key(key) {
             return Use::Again;
         }
-        if seen.len() >= self.cap {
+        // (going through all of it is for once a second, not for every request of a flood)
+        if seen.len() >= self.cap && self.dropped.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
             seen.retain(|_, expires| *expires > now);
-            if seen.len() >= self.cap {
-                return Use::Full;
-            }
+        }
+        if seen.len() >= self.cap {
+            return Use::Full;
         }
         seen.insert(key.to_string(), until);
         Use::First
@@ -939,14 +942,14 @@ fn answer_step(waf: &Waf, store: &Store, tickets: &Replay, visitor: &Visitor, a:
     if ticket.gone(now) {
         return refuse(StatusCode::FORBIDDEN, "expired");
     }
-    match tickets.first_use(&ticket.nonce, ticket.issued + TICKET_SECS + SKEW_SECS, now) {
+    match tickets.first_use(&ticket.nonce, ticket.issued + u64::from(ticket.ttl).min(TICKET_SECS) + SKEW_SECS, now) {
         Use::First => {}
         Use::Again => return refuse(StatusCode::FORBIDDEN, "used"),
         Use::Full => return refuse(StatusCode::SERVICE_UNAVAILABLE, "busy"),
     }
     // late: the same once more, with everything in it new
     if ticket.expired(now) {
-        return if step.round + 1 < check::ROUNDS { more(step.again()) } else { refuse(StatusCode::FORBIDDEN, "expired") };
+        return challenge::begun_again(step).map_or_else(|| refuse(StatusCode::FORBIDDEN, "expired"), more);
     }
     let failed = |code: &'static str| {
         challenge::strike(waf, ip, ua);

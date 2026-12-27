@@ -71,6 +71,8 @@ pub fn judge(questions: &[Question], answers: &serde_json::Value, version: Optio
         v.asked += 1;
         match answers.get(i).and_then(|a| a.as_f64()) {
             Some(a) if (a - q.want as f64).abs() <= q.slack as f64 => {}
+            // (with their protection against fingerprinting on, Firefox and Brave say "outside" to every point of a canvas path)
+            Some(_) if q.family == "path" => v.asked -= 1,
             Some(_) => {
                 v.wrong += 1;
                 v.families.push(q.family);
@@ -388,12 +390,13 @@ fn cascade(rng: &mut Rng) -> Question {
         let mut layered = false;
         let rule = match rng.next() % 7 {
             0 => {
-                let from = by(rng, 200, 700, 50);
+                // (never the frame's own 400: with an odd zoom it is a hair less)
+                let from = by(rng, 200, 700, 50) + 20;
                 holds &= from <= 400;
                 format!("@media (min-width: {from}px) {{ {rule} }}")
             }
             1 => {
-                let to = by(rng, 200, 700, 50);
+                let to = by(rng, 200, 700, 50) + 20;
                 holds &= to >= 400;
                 format!("@media (max-width: {to}px) {{ {rule} }}")
             }

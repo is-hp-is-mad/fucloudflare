@@ -91,8 +91,10 @@
     clickable(cb, function () { var then = onClick; onClick = null; return then; });
     // the keyboard stays with the box while it is there (it is the only thing in it), then goes back to where it was
     var before = document.activeElement;
-    o.addEventListener("keydown", function (e) { if (e.key === "Tab") { e.preventDefault(); cb.focus({ preventScroll: true }); } });
-    function back() { try { if (before && before !== document.body && before.isConnected) before.focus({ preventScroll: true }); } catch (e) {} }
+    // (heard on the document: a press beside the box takes the focus to the page behind it)
+    function tab(e) { if (e.key === "Tab") { e.preventDefault(); cb.focus({ preventScroll: true }); } }
+    document.addEventListener("keydown", tab, true);
+    function back() { document.removeEventListener("keydown", tab, true); try { if (before && before !== document.body && before.isConnected) before.focus({ preventScroll: true }); } catch (e) {} }
     var w = {
       hit: b,
       state: function (st) { b.setAttribute("data-state", st); },

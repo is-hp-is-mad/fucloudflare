@@ -46,7 +46,9 @@ function fnv(t) {
   return h >>> 0;
 }
 
-// the questions are worked on in a blank frame of their own, out of sight, where the site's style sheets and zoom cannot change them
+// the questions are worked on in a blank frame of their own, out of sight, where the site's style sheets and zoom cannot change them;
+// a new one each time, gone again before anything else runs: a page may put another body in place of its own meanwhile, and
+// Firefox before 148 puts another document into a new frame a moment later
 function open() {
   var host = D.body || D.documentElement, imp = "!important;", f, m;
   try {
@@ -63,6 +65,12 @@ function open() {
   host.appendChild(f);
   m = f.attachShadow ? f.attachShadow({ mode: "closed" }) : f;
   return { f: f, d: D, r: m, w: null };
+}
+
+function framed(f) {
+  frame = open();
+  try { f(); } catch (e) {}
+  rm(frame.f);
 }
 
 // the first questions: what they come to opens the rest
@@ -164,10 +172,10 @@ function late_environment(next) {
     return a === "" ? null : a === draw();
   });
   // the blank frame's navigator: spoofing scripts tend to patch only the top window
-  get(K("ifr"), function () {
-    if (!frame.w) return null;
+  framed(function () {
+    if (!frame.w) return;
     s[K("ifwd")] = frame.w.navigator.webdriver === true;
-    return frame.w.navigator.userAgent;
+    s[K("ifr")] = frame.w.navigator.userAgent;
   });
   next();
 }
@@ -199,7 +207,9 @@ function late_moments(next) {
 // what the engine is asked (engine.rs), and what it has (facts.rs)
 #questions
 function late_engine(next) {
-  var list = [#names], out = [], i, v, r = frame.r;
+  var list = [#names], out = [], i, v, r;
+  framed(function () {
+  r = frame.r;
   for (i = 0; i < list.length; i++) {
     v = null;
     if (frame.w) {
@@ -208,11 +218,14 @@ function late_engine(next) {
     }
     out.push(typeof v === "number" && v === v ? v : null);
   }
+  });
   answers = out;
   next();
 }
 function late_facts(next) {
-  var list = T_facts, v = 0, i, n, o, w = frame.w;
+  var list = T_facts, v = 0, i, n, o, w;
+  framed(function () {
+  w = frame.w;
   if (w) {
     for (i = 0; i < list.length; i++) {
       try {
@@ -223,6 +236,7 @@ function late_facts(next) {
     }
     has = v;
   }
+  });
   next();
 }
 // the work's text ends in what the first questions came to: it cannot be begun before
@@ -290,7 +304,6 @@ function late_steps(then) {
   var list = [#steps], i = 0;
   function next() {
     if (i < list.length) { i++; list[i - 1](next); return; }
-    rm(frame.f);
     then();
   }
   next();
@@ -304,7 +317,7 @@ function late_machine() { late_steps(function () { late_send("auto", null); }); 
 function late_box() {
   var click = null, ready = false, shown = now(), el;
   function go() { if (click && ready) late_send("click", function (o) { o[K("c")] = click[0]; o[K("so")] = click[1]; }); }
-  if (!ui.mayAsk) { rm(frame.f); ui.done({ ok: false, code: "click" }); return; }
+  if (!ui.mayAsk) { ui.done({ ok: false, code: "click" }); return; }
   el = ui.ask(function (e) {
     if (click) return;
     click = late_click(e, shown);
@@ -329,13 +342,12 @@ addEventListener("keydown", function (e) { if (e.isTrusted) keys++; });
 addEventListener("scroll", function () { scrolls++; }, quiet);
 if (typeof window.__fcfh === "function") {
   window.__fcfh(T_reg, function (u) {
-    var c;
+    var c = [];
     ui = u;
-    frame = open();
-    try { c = core(frame.d, frame.r); } catch (e) { c = []; }
+    framed(function () { c = core(frame.d, frame.r); });
     coreAnswers = c;
     opened = fold(c, T_h0, T_h1);
     UNLOCK(opened, fold(c, T_h2, T_h3));
-    try { late_start(); } catch (e) { rm(frame.f); ui.done({ ok: false, code: "script" }); }
+    try { late_start(); } catch (e) { ui.done({ ok: false, code: "script" }); }
   });
 }
