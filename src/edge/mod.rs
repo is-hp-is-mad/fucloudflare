@@ -18,6 +18,7 @@ pub mod ddos;
 pub mod botfight;
 pub mod botscore;
 pub mod challenge;
+pub mod check;
 pub mod credcheck;
 pub mod dial;
 pub mod docker;
