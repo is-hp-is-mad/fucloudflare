@@ -47,7 +47,8 @@ for (const name of which.split(",")) {
     const bad = Object.entries(families).filter(([, [, n]]) => n);
     console.log(`${name} ${browser.version()} ${as}: ${questions.length} questions, wrong: ${bad.map(([f, [n, w]]) => `${f} ${w}/${n}`).join(", ") || "none"}; features not as the table says: ${odd.join(" ") || "none"}`);
     for (const w of wrong) console.log("  " + w);
-    if (bad.length || odd.length > 6) failed = true;
+    // (Safari's features are not judged, facts.rs is only told of them; Playwright's build leaves some out)
+    if (bad.length || (name !== "webkit" && odd.length > 6)) failed = true;
     await page.close();
   }
   await browser.close();
