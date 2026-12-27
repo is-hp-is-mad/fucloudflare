@@ -285,7 +285,7 @@ function late_watch(el) {
   el.addEventListener("pointerdown", function (e) {
     var t = e.target, r, abs = Math.abs;
     if (!e.isTrusted) return;
-    press = { at: now(), up: 0, mid: false, so: [Math.round(e.screenX - e.clientX), Math.round(e.screenY - e.clientY)] };
+    press = { at: now(), up: 0, mid: false, pt: e.pointerType || "", so: [Math.round(e.screenX - e.clientX), Math.round(e.screenY - e.clientY)] };
     r = t && t.getBoundingClientRect ? t.getBoundingClientRect() : null;
     press.mid = !!r && r.width > 4 && r.height > 4 && abs(e.clientX - (r.left + r.width / 2)) < 0.5 && abs(e.clientY - (r.top + r.height / 2)) < 0.5;
   }, true);
@@ -293,7 +293,9 @@ function late_watch(el) {
 }
 function late_click(e, shown) {
   var t = now(), p = press && press.up && t - press.at < 3000 ? press : null, o = {};
-  o[K("trusted")] = e.isTrusted; o[K("dt")] = Math.round(t - shown); o[K("detail")] = e.detail; o[K("pt")] = e.pointerType || "";
+  o[K("trusted")] = e.isTrusted; o[K("dt")] = Math.round(t - shown); o[K("detail")] = e.detail;
+  // (the box is pressed by its label: some browsers then hand the checkbox a click that no longer says by what)
+  o[K("pt")] = e.pointerType || (p ? p.pt : "");
   o[K("x")] = Math.round(e.offsetX || 0); o[K("y")] = Math.round(e.offsetY || 0);
   o[K("hold")] = p ? Math.round(p.up - p.at) : -1; o[K("ctr")] = p ? p.mid : false;
   return [o, p ? p.so : null];
