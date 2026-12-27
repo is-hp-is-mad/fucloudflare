@@ -44,6 +44,39 @@ jobs:
           path: clippy.txt
           if-no-files-found: ignore
 
+  # the human check's scripts and questions, in the three engines people use: what a browser answers has to be
+  # what the edge takes for right, or people would be kept out (Playwright's WebKit stands in for Safari)
+  human-check:
+    name: the human check in Chromium, Firefox and WebKit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: gnu
+          save-if: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: scripts and questions
+        run: FCF_ENGINE_DUMP=/tmp/questions.json FCF_CHECK_DUMP=/tmp/checks cargo test --locked --bin fucf -- --ignored dump_checks dump_questions
+      # today's engines, and those of mid-2025 (Firefox 140, the long-term one, among them)
+      - name: what the browsers answer
+        run: |
+          set -o pipefail
+          bad=0
+          for v in 1.63.0 1.54.0; do
+            mkdir -p /tmp/pw-$v && (cd /tmp/pw-$v && npm init -y >/dev/null && npm i --no-audit --no-fund playwright@$v >/dev/null && npx playwright install --with-deps chromium firefox webkit >/dev/null 2>&1)
+            export FCF_PLAYWRIGHT=/tmp/pw-$v/node_modules/playwright
+            cp -r /tmp/checks /tmp/checks-$v
+            echo "== playwright $v"
+            node scripts/ui/engine-check.mjs /tmp/questions.json src/edge/check/facts.tsv chromium,firefox,webkit | cut -c1-700 || bad=1
+            node scripts/ui/check-browsers.mjs /tmp/checks-$v chromium,firefox,webkit || bad=1
+            FCF_CHECK_JUDGE=/tmp/checks-$v cargo test --locked --bin fucf -- --ignored --nocapture judge_checks | cut -c1-1500 || bad=1
+          done
+          exit $bad
+
   worker-auth:
     name: workers/auth, workers/mail and workers/webhook tests
     runs-on: ubuntu-24.04

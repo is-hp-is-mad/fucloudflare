@@ -35,7 +35,7 @@
     w.over = true;
     clearTimeout(w.timer);
     w.input.value = "";
-    w.cb.disabled = true; w.onClick = null;
+    lock(w.cb, true); w.onClick = null;
     w.err.textContent = code || "";
     state(w, "fail");
     emit(w, "fcf-challenge-error");
@@ -44,7 +44,7 @@
     if (w.over) return;
     w.over = true;
     w.input.value = token;
-    w.cb.disabled = true; w.onClick = null;
+    lock(w.cb, true); w.onClick = null;
     state(w, "done");
     emit(w, "fcf-challenge-success", token);
     w.timer = setTimeout(function () { w.input.value = ""; emit(w, "fcf-challenge-expired"); start(w); }, REFRESH);
@@ -55,7 +55,7 @@
     var round = w.round;
     w.over = false; w.onClick = null;
     w.input.value = ""; w.err.textContent = "";
-    w.cb.disabled = true;
+    lock(w.cb, true);
     state(w, "working");
     var x = new XMLHttpRequest();
     x.open("GET", TICKET + "?sitekey=" + encodeURIComponent(w.sitekey));
@@ -69,7 +69,7 @@
         state: function (st) { if (round === w.round && !w.over) state(w, st); },
         ask: function (then) {
           if (round !== w.round) return null;
-          w.onClick = then; w.cb.disabled = false;
+          w.onClick = then; lock(w.cb, false);
           state(w, "ready");
           return w.box;
         },
@@ -98,7 +98,7 @@
     var host = document.createElement("div");
     var root = host.attachShadow ? host.attachShadow({ mode: "closed" }) : host;
     root.innerHTML = "<style>" + CSS + "</style><div class=\"b\" data-state=\"working\" role=\"group\" aria-live=\"polite\">" +
-      "<label class=\"fc-hit\"><input type=\"checkbox\" disabled>" + MARK + "<span class=\"fc-say\"><span class=\"s-working\">" + t("正在验证…", "Verifying…") + "</span>" +
+      "<label class=\"fc-hit\"><input type=\"checkbox\" tabindex=\"0\">" + MARK + "<span class=\"fc-say\"><span class=\"s-working\">" + t("正在验证…", "Verifying…") + "</span>" +
       "<span class=\"s-ready\">" + t("确认您是真人", "Verify you are human") + "</span><span class=\"s-verifying\">" + t("正在验证…", "Verifying…") + "</span>" +
       "<span class=\"s-done\">" + t("成功", "Success") + "</span><span class=\"s-fail\">" + t("验证失败", "Verification failed") + "</span></span></label>" +
       "<span class=\"x\"><span class=\"e\"></span> <button type=\"button\">" + t("重试", "Try again") + "</button></span>" +
@@ -111,13 +111,7 @@
     el.appendChild(input);
     var w = { el: el, sitekey: sitekey, input: input, box: q(".b"), cb: q("input"), err: q(".e"), timer: 0, onClick: null, over: false, round: 0 };
     el.__fcfWidget = w;
-    w.cb.addEventListener("click", function (e) {
-      if (w.cb.disabled || !w.onClick) { e.preventDefault(); return; }
-      w.cb.disabled = true;
-      var then = w.onClick;
-      w.onClick = null;
-      then(e);
-    });
+    clickable(w.cb, function () { var then = w.onClick; w.onClick = null; return then; });
     q("button").addEventListener("click", function (e) { e.preventDefault(); start(w); });
     start(w);
   }

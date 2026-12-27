@@ -1,3 +1,9 @@
+//! The human check's scripts as the build before super::check made them.
+//! No ticket of this kind is issued any more: nodes that are not updated yet
+//! still hand them out, and their visitors may be answered here. The layout,
+//! selector, text and arithmetic puzzles, the cipher's steps and [`render`]
+//! are super::check's too.
+//!
 //! The human check's scripts: a new one for every ticket, and a new text of
 //! it every time it is fetched.
 //!
@@ -75,7 +81,7 @@ pub enum Mix {
 }
 
 impl Mix {
-    fn apply(self, h: u32) -> u32 {
+    pub(super) fn apply(self, h: u32) -> u32 {
         match self {
             Mix::Xor(c) => h ^ c,
             Mix::Add(c) => h.wrapping_add(c),
@@ -86,7 +92,7 @@ impl Mix {
         }
     }
 
-    fn js(self) -> String {
+    pub(super) fn js(self) -> String {
         match self {
             Mix::Xor(c) => format!("$h = ($h ^ {}) >>> 0;", hex(c)),
             Mix::Add(c) => format!("$h = ($h + {}) >>> 0;", hex(c)),
@@ -143,7 +149,7 @@ const NAME_HEAD: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_
 const NAME_TAIL: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
 
 /// A field name or a tag: letters and digits.
-fn word(rng: &mut Rng, lo: u32, hi: u32) -> String {
+pub(super) fn word(rng: &mut Rng, lo: u32, hi: u32) -> String {
     let len = rng.range(lo, hi);
     let mut s = String::new();
     for i in 0..len {
@@ -154,7 +160,7 @@ fn word(rng: &mut Rng, lo: u32, hi: u32) -> String {
 }
 
 /// A number written for JavaScript in one of several ways (always the same value, unsigned).
-fn num(rng: &mut Rng, v: u32) -> String {
+pub(super) fn num(rng: &mut Rng, v: u32) -> String {
     match rng.next() % 4 {
         0 => v.to_string(),
         1 => {
@@ -170,14 +176,14 @@ fn num(rng: &mut Rng, v: u32) -> String {
 }
 
 /// `text` as the template writes a string (`@"…"`).
-fn lit(text: &str) -> String {
+pub(super) fn lit(text: &str) -> String {
     format!("@\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// A layout step of the probe whose value is 4 more than a multiple of 8:
 /// what a browser measures may be a few pixels off at odd zoom levels, and
 /// `value >> 3` is the same for anything within 3 of it.
-fn layout(rng: &mut Rng) -> Op {
+pub(super) fn layout(rng: &mut Rng) -> Op {
     let kind = [1, 2, 3, 4, 5, 7][(rng.next() % 6) as usize];
     let mut op = probe::one(rng, kind);
     let off = |v: u32| (12 - v % 8) % 8;
@@ -226,7 +232,7 @@ fn css(rng: &mut Rng, parts: &[Result<&str, u32>]) -> String {
     out.join(" + ")
 }
 
-fn layout_js(rng: &mut Rng, op: &Op) -> String {
+pub(super) fn layout_js(rng: &mut Rng, op: &Op) -> String {
     let top = format!("$x = $mk($d, $r, {});", css(rng, &[Ok("width:3000px")]));
     let measure = match op {
         Op::Box { w, p, b, border_box } => {
@@ -268,7 +274,7 @@ fn layout_js(rng: &mut Rng, op: &Op) -> String {
     format!("{top} {measure} $rm($x);")
 }
 
-fn select_puzzle(rng: &mut Rng) -> Puzzle {
+pub(super) fn select_puzzle(rng: &mut Rng) -> Puzzle {
     let op = loop {
         let op = probe::one(rng, 6);
         if op.value() > 0 {
@@ -290,7 +296,7 @@ fn select_puzzle(rng: &mut Rng) -> Puzzle {
     Puzzle { js, want: op.value() }
 }
 
-fn text_puzzle(rng: &mut Rng) -> Puzzle {
+pub(super) fn text_puzzle(rng: &mut Rng) -> Puzzle {
     let op = probe::one(rng, 8);
     let Op::Text { s } = &op else { unreachable!() };
     Puzzle { js: format!("$o[@\"push\"]($fnv($W[@\"encodeURIComponent\"]({})));", lit(s)), want: op.value() }
@@ -333,7 +339,7 @@ fn expr(rng: &mut Rng, depth: u32) -> (String, u32) {
     }
 }
 
-fn arith_puzzle(rng: &mut Rng) -> Puzzle {
+pub(super) fn arith_puzzle(rng: &mut Rng) -> Puzzle {
     let (js, want) = expr(rng, 3);
     Puzzle { js: format!("$o[@\"push\"]({js});"), want }
 }
@@ -346,24 +352,6 @@ fn puzzles_at(level: super::challenge::Level, stage: Stage) -> usize {
     }
 }
 
-/// Should a new ticket's first script be followed by a second? (Decided
-/// when the ticket is made, and kept in its nonce: see challenge::Ticket.)
-/// Never in tests, which make such tickets themselves.
-pub fn wants_second(level: super::challenge::Level) -> bool {
-    !cfg!(test) && fresh_rng().next() % 100 < second_chance(level)
-}
-
-/// How likely (in percent) a first script asks for a second one.
-fn second_chance(level: super::challenge::Level) -> u64 {
-    use super::challenge::Level;
-    match level {
-        Level::Off | Level::Low => 0,
-        Level::Medium => 30,
-        Level::High => 60,
-        Level::UnderAttack => 100,
-    }
-}
-
 impl Plan {
     /// The plan made from `seed`.
     pub fn new(seed: &[u8], level: super::challenge::Level, stage: Stage) -> Plan {
@@ -371,7 +359,7 @@ impl Plan {
         for (i, b) in seed.iter().enumerate() {
             s[i % 8] ^= b.rotate_left((i / 8) as u32);
         }
-        let mut rng = Rng(u64::from_le_bytes(s));
+        let mut rng = Rng::new(u64::from_le_bytes(s));
         let mut names: Vec<(&'static str, String)> = Vec::new();
         for field in FIELDS {
             let name = loop {
@@ -694,11 +682,7 @@ pub fn script(plan: &Plan, job: &Job) -> String {
 
 /// A random source for what changes on every fetch.
 fn fresh_rng() -> Rng {
-    let mut seed = [0u8; 8];
-    if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed).is_err() {
-        seed = uuid::Uuid::new_v4().as_bytes()[..8].try_into().unwrap_or([7; 8]);
-    }
-    Rng(u64::from_le_bytes(seed))
+    Rng::fresh("poly")
 }
 
 const RESERVED: [&str; 64] = [
@@ -985,7 +969,7 @@ mod tests {
     #[test]
     fn layout_puzzles_keep_their_answer_within_three_pixels() {
         for seed in 0u64..300 {
-            let mut rng = Rng(seed);
+            let mut rng = Rng::new(seed);
             let op = layout(&mut rng);
             let v = op.value();
             assert_eq!(v % 8, 4, "{op:?}");
@@ -1050,7 +1034,7 @@ mod tests {
     fn strings_come_back_out_of_the_table() {
         // the decoder in Rust, as the script runs it
         for seed in 0u64..20 {
-            let mut rng = Rng(seed);
+            let mut rng = Rng::new(seed);
             let out = render("(function () {\n#{table}\nvar $a = @\"héllo \\\"😀\\\\ <\";\n})();", &mut rng);
             assert!(out.contains("String.fromCharCode"));
             assert!(!out.contains("héllo"));
@@ -1126,7 +1110,7 @@ mod harness {
         std::fs::create_dir_all(&dir).unwrap();
         let seed: u32 = std::env::var("FCF_POLY_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         let plan = plan_of(seed);
-        let mut rng = Rng(1);
+        let mut rng = Rng::new(1);
         let helpers = TEMPLATE.split("/*--*/").filter(|p| p.contains("function $mk(") || p.contains("function $wd(") || p.contains("function $rm(") || p.contains("function $fnv(")).collect::<Vec<_>>().join("\n");
         for (i, p) in plan.puzzles.iter().enumerate() {
             let text = format!("(function () {{\n#{{table}}\nvar $W = this, $M = $W[@\"Math\"], $D = $W[@\"document\"];\n{helpers}\nvar $d = $D, $r = $D[@\"body\"], $o = [], $x, $y, $z, $i, $s, $p, $c;\n{}\n$W[@\"__out\"]([$o[0], {}]);\n}})();", p.js, p.want);

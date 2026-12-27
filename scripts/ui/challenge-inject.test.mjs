@@ -28,9 +28,10 @@ function open({ quiet = "off", every = true } = {}) {
     const on = {};
     return {
       tag, className: "", disabled: false, children: [], parentNode: null, textContent: "",
-      setAttribute() {}, getAttribute() { return null; }, focus() {}, remove() {},
+      attrs: {}, setAttribute(n, v) { this.attrs[n] = String(v); }, getAttribute(n) { return n in this.attrs ? this.attrs[n] : null; }, removeAttribute(n) { delete this.attrs[n]; },
+      isConnected: true, focus() { edge.focus = this; }, remove() {},
       addEventListener(t, f) { (on[t] = on[t] || []).push(f); },
-      fire(t) { (on[t] || []).forEach(f => f({ preventDefault() {}, isTrusted: true })); },
+      fire(t, more) { const e = { stopped: false, preventDefault() { this.stopped = true; }, isTrusted: true, ...more }; (on[t] || []).forEach(f => f(e)); return e; },
       querySelector(sel) { return (this.q = this.q || {})[sel] = this.q[sel] || el(sel); },
       appendChild(c) {
         if (c.tag === "script") { setTimeout(() => serve(c.src), 1); return c; }
@@ -38,7 +39,7 @@ function open({ quiet = "off", every = true } = {}) {
           // the visitor clicks the box as soon as it asks
           edge.boxes++;
           const cb = c.querySelector("#x");
-          const t = setInterval(() => { if (cb.disabled === false && edge.clicks !== false && c.ready) { clearInterval(t); cb.fire("click"); } }, 2);
+          const t = setInterval(() => { if (cb.attrs["aria-disabled"] !== "true" && edge.clicks !== false && c.ready) { clearInterval(t); edge.press ? edge.press(c, cb) : cb.fire("click"); } }, 2);
         }
         return c;
       },
@@ -113,7 +114,7 @@ function open({ quiet = "off", every = true } = {}) {
   win.window = win;
   win.requestIdleCallback = f => setTimeout(f, 1);
   const ctx = Object.assign(win, {
-    document: { readyState: "complete", body, documentElement: body, head: body, createElement: el, getElementById: () => null },
+    document: { readyState: "complete", heard: [], addEventListener(t, f) { this.heard.push(f); }, removeEventListener(t, f) { this.heard = this.heard.filter(x => x !== f); }, get activeElement() { return edge.focus || body; }, body, documentElement: body, head: body, createElement: el, getElementById: () => null },
     navigator: { language: "zh-CN" }, location: { href: "https://a.test/m2/vnc.html", host: "a.test", origin: "https://a.test" },
     sessionStorage: { getItem: k => store[k], setItem: (k, v) => { store[k] = v; } },
     requestAnimationFrame: f => setTimeout(f, 0), setTimeout: (f, ms) => setTimeout(f, ms > 100 && ms < 3000 ? 5 : ms), clearTimeout,
@@ -235,4 +236,29 @@ test("a refused socket is named as such when the edge is asked why", async () =>
   new p.win.WebSocket(URL_);
   await until(() => p.edge.checks === 2, "the script's question");
   assert.ok(p.edge.last.endsWith("&r=1"), p.edge.last);
+});
+
+test("the box is worked from the keyboard alone, and gives the focus back", async () => {
+  const page = open();
+  const field = { isConnected: true, focus() { page.edge.focus = field; } };
+  page.edge.focus = field;
+  page.edge.press = (c, cb) => {
+    assert.equal(page.edge.focus, cb, "the box takes the focus as it asks");
+    // (a press beside the box took the focus away)
+    page.edge.focus = field;
+    let stopped = false;
+    page.win.document.heard.forEach(f => f({ key: "Tab", preventDefault() { stopped = true; } }));
+    assert.equal(stopped, true, "Tab stays with the box: the page behind it is covered");
+    assert.equal(page.edge.focus, cb);
+    cb.fire("keydown", { key: "a" });
+    cb.fire("keydown", { key: "Enter", repeat: true });
+    assert.notEqual(cb.attrs["aria-disabled"], "true", "a letter, or a key held down since before, is no answer");
+    assert.equal(cb.fire("keydown", { key: "Enter" }).stopped, true);
+    assert.equal(cb.attrs["aria-disabled"], "true");
+    assert.equal(cb.disabled, false, "the box keeps the focus while the check goes on");
+    assert.equal(cb.fire("click").stopped, true, "once is enough");
+  };
+  assert.equal(await connect(page), "open");
+  assert.equal(page.edge.focus, field);
+  assert.equal(page.win.document.heard.length, 0, "the page has its Tab key back");
 });

@@ -36,6 +36,29 @@
     s.onload = function () { if (s.parentNode) s.parentNode.removeChild(s); };
     (document.head || document.documentElement).appendChild(s);
   }
+  // The box: a checkbox that the Tab key always reaches. While there is nothing to click it says so
+  // (aria-disabled) instead of being disabled: a disabled one is passed over by Tab, and loses the
+  // focus of whoever works with the keyboard. (Its tabindex is written out for Safari, whose Tab key
+  // goes past checkboxes that have none.) Space, Enter and a screen reader's click are a click.
+  function clickable(cb, take) {
+    function press(e) {
+      var then = cb.getAttribute("aria-disabled") === "true" ? null : take();
+      if (!then) return false;
+      lock(cb, true);
+      then(e);
+      return true;
+    }
+    cb.disabled = false;
+    lock(cb, true);
+    cb.addEventListener("click", function (e) { if (!press(e)) e.preventDefault(); });
+    // (a checkbox knows only the space bar by itself)
+    cb.addEventListener("keydown", function (e) {
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      if (!e.repeat && press(e)) cb.checked = true;
+    });
+  }
+  function lock(cb, on) { if (on) cb.setAttribute("aria-disabled", "true"); else { cb.removeAttribute("aria-disabled"); cb.checked = false; } }
   var MARK = "<span class=\"fc-mk\" aria-hidden=\"true\"><svg viewBox=\"0 0 28 28\"><rect class=\"fc-sq\" x=\"2\" y=\"2\" width=\"24\" height=\"24\" rx=\"6\"/>" +
     "<circle class=\"fc-ring\" cx=\"14\" cy=\"14\" r=\"11\"/><circle class=\"fc-dot\" cx=\"14\" cy=\"14\" r=\"13\"/>" +
     "<path class=\"fc-ok\" d=\"M8.6 14.6l3.6 3.6 7.2-7.8\"/><path class=\"fc-no\" d=\"M10.2 10.2l7.6 7.6M17.8 10.2l-7.6 7.6\"/></svg></span>";

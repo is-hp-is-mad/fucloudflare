@@ -24,7 +24,8 @@
 //! challenge signs is accepted here: every value this module signs starts
 //! with a prefix that no other signer in the code base uses.
 
-use super::challenge::{self, Level, Outcome};
+use super::challenge::{self, Level, Next, Outcome};
+use super::check::{self, Kind, Step};
 use super::waf::Waf;
 use super::{full, Body, Edge};
 use crate::store::{Store, StoreError};
@@ -394,6 +395,55 @@ pub struct WidgetTicket {
 }
 
 impl WidgetTicket {
+    /// The first ticket of a check.
+    pub fn begin(sitekey: &str, host: &str, ip: IpAddr, ua: &str, click: bool, level: Level, issued: u64) -> WidgetTicket {
+        let first = Step::FIRST;
+        WidgetTicket {
+            sitekey: sitekey.to_string(),
+            host: host.to_string(),
+            ip,
+            ua: challenge::ua_digest(ua),
+            issued,
+            bits: challenge::terms(level, first).0,
+            click,
+            nonce: format!("{}{}", first.prefix(), nonce()),
+            level,
+            ttl: challenge::pace().secs(challenge::terms(level, first).1),
+        }
+    }
+
+    /// Where in the check it is (see super::check); `None` for a ticket of the build before.
+    pub fn step(&self) -> Option<Step> {
+        Step::of(&self.nonce)
+    }
+
+    /// The ticket of the script that comes next.
+    pub fn next(&self, step: Step, now: u64) -> WidgetTicket {
+        WidgetTicket {
+            nonce: format!("{}{}", step.prefix(), nonce()),
+            issued: now,
+            bits: challenge::terms(self.level, step).0,
+            ttl: challenge::pace().secs(challenge::terms(self.level, step).1),
+            ..self.clone()
+        }
+    }
+
+    /// So long past its time (or from the future) that it is not even begun again?
+    fn gone(&self, now: u64) -> bool {
+        self.issued > now + SKEW_SECS || now.saturating_sub(self.issued) > TICKET_SECS
+    }
+
+    fn check(&self, waf: &Waf) -> Option<check::Plan> {
+        check::Plan::of(waf, &self.nonce, self.level.probe_steps()).into_iter().next()
+    }
+
+    /// The name its script goes by with the page.
+    fn reg(&self, waf: &Waf) -> String {
+        self.check(waf).map(|p| p.reg).or_else(|| self.plan(waf).map(|p| p.reg)).unwrap_or_default()
+    }
+
+    /// A ticket as the build before made them (nodes on it still do while an update is rolled out).
+    #[cfg(test)]
     pub fn at(sitekey: &str, host: &str, ip: IpAddr, ua: &str, click: bool, level: Level, issued: u64) -> WidgetTicket {
         WidgetTicket {
             sitekey: sitekey.to_string(),
@@ -403,8 +453,7 @@ impl WidgetTicket {
             issued,
             bits: level.bits(),
             click,
-            // `v`: answered by a script of its own, `u`: and a second after it (challenge::Ticket::stage)
-            nonce: format!("{}{}", if super::poly::wants_second(level) { 'u' } else { 'v' }, &nonce()[1..]),
+            nonce: format!("v{}", &nonce()[1..]),
             level,
             ttl: challenge::pace().ttl(click),
         }
@@ -534,6 +583,8 @@ fn is_auto(d: &String) -> bool {
 pub struct Replay {
     cap: usize,
     seen: Mutex<HashMap<String, u64>>,
+    /// When expired entries were last dropped for want of room.
+    dropped: std::sync::atomic::AtomicU64,
 }
 
 /// The answer of [`Replay::first_use`].
@@ -547,7 +598,7 @@ pub enum Use {
 
 impl Replay {
     pub fn new(cap: usize) -> Replay {
-        Replay { cap, seen: Mutex::new(HashMap::new()) }
+        Replay { cap, seen: Mutex::new(HashMap::new()), dropped: Default::default() }
     }
 
     /// Record `key` (valid until `until`) unless it was seen before.
@@ -556,11 +607,12 @@ impl Replay {
         if seen.contains_key(key) {
             return Use::Again;
         }
-        if seen.len() >= self.cap {
+        // (going through all of it is for once a second, not for every request of a flood)
+        if seen.len() >= self.cap && self.dropped.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
             seen.retain(|_, expires| *expires > now);
-            if seen.len() >= self.cap {
-                return Use::Full;
-            }
+        }
+        if seen.len() >= self.cap {
+            return Use::Full;
         }
         seen.insert(key.to_string(), until);
         Use::First
@@ -735,12 +787,12 @@ pub fn ticket_config(store: &Store, waf: &Waf, sitekey: &str, visitor: &Visitor,
     // one that keeps failing is asked for more
     let click = level.challenge(visitor.threat) == Some(true);
     let (level, click) = challenge::escalate(level, click, challenge::strikes(waf, visitor.ip), challenge::own_strikes(waf, visitor.ip, &visitor.user_agent()));
-    let t = WidgetTicket::at(sitekey, host, visitor.ip, &visitor.user_agent(), click, level, now);
+    let t = WidgetTicket::begin(sitekey, host, visitor.ip, &visitor.user_agent(), click, level, now);
     let sealed = t.seal(waf);
     Ok(json!({
         "t": sealed,
         "s": format!("{STAGE_BASE}/{sealed}"),
-        "k": t.plan(waf).map(|p| p.reg).unwrap_or_default(),
+        "k": t.reg(waf),
         "c": click,
         "w": challenge::pace().wait_ms(),
     }))
@@ -762,8 +814,17 @@ fn stage_script(waf: &Waf, ip: IpAddr, req: &Request<Body>, host: &str, sealed: 
     if ticket.ip != ip || ticket.ua != challenge::ua_digest(ua) || ticket.host != host {
         return fail(StatusCode::FORBIDDEN, "other_visitor");
     }
-    if ticket.expired(unix_now()) {
+    let now = unix_now();
+    // (one that is only late still gets its script: the answer brings a new ticket, see [`answer_step`])
+    if if ticket.step().is_some() { ticket.gone(now) } else { ticket.expired(now) } {
         return fail(StatusCode::GONE, "expired");
+    }
+    if !challenge::may_fetch(&ticket.nonce, ticket.issued) {
+        return fail(StatusCode::GONE, "fetched");
+    }
+    if let Some(plan) = ticket.check(waf) {
+        let path = plan.path(ANSWER_BASE, sealed);
+        return challenge::script_response(check::script(&plan, &check::Job { sealed, bits: ticket.bits, path: &path, wait_ms: challenge::pace().wait_ms() }));
     }
     let Some(plan) = ticket.plan(waf) else { return fail(StatusCode::GONE, "stale") };
     let path = plan.path(ANSWER_BASE, sealed);
@@ -819,6 +880,11 @@ async fn answer_puzzle(edge: Arc<Edge>, ip: IpAddr, ssl: bool, req: Request<Body
     let Ok(body) = serde_json::from_slice::<Value>(&bytes) else { return refuse(StatusCode::BAD_REQUEST, "unreadable") };
     let Some((sealed, tag, tag_first)) = challenge::answer_parts(&rest) else { return refuse(StatusCode::NOT_FOUND, "bad_path") };
     let Some(ticket) = WidgetTicket::open(&edge.waf, sealed) else { return refuse(StatusCode::FORBIDDEN, "bad_ticket") };
+    if ticket.step().is_some() {
+        let ja4 = challenge::ja4_of(&parts.extensions);
+        let visitor = Visitor { ip, ssl, host: &host, headers: &parts.headers, threat: 0, ja4: ja4.as_deref() };
+        return answer_step(&edge.waf, &edge.store, used_tickets(), &visitor, &Answer { ticket: &ticket, sealed, tag, tag_first, body: &body }, &ray, unix_now());
+    }
     let Some(stage) = ticket.stage() else { return refuse(StatusCode::FORBIDDEN, "stale") };
     let ua = &*super::header_text(&parts.headers, &header::USER_AGENT);
     if ticket.ip != ip || ticket.ua != challenge::ua_digest(ua) || ticket.host != host {
@@ -844,7 +910,78 @@ async fn answer_puzzle(edge: Arc<Edge>, ip: IpAddr, ssl: bool, req: Request<Body
     judge(&edge.waf, &edge.store, used_tickets(), &visitor, &report, &ray, unix_now())
 }
 
-/// The verdict on a page's answer: the zone challenge's checks, in its
+/// An answer to a widget's ticket, as it came.
+struct Answer<'a> {
+    ticket: &'a WidgetTicket,
+    sealed: &'a str,
+    tag: &'a str,
+    tag_first: bool,
+    body: &'a Value,
+}
+
+/// The answer to a ticket of super::check: judged as the zone's challenge
+/// judges it (challenge::decide), and a token instead of a cookie.
+fn answer_step(waf: &Waf, store: &Store, tickets: &Replay, visitor: &Visitor, a: &Answer, ray: &str, now: u64) -> Response<Body> {
+    let (ip, host, ticket) = (visitor.ip, visitor.host, a.ticket);
+    let ua = &*visitor.user_agent();
+    let Some(step) = ticket.step() else { return refuse(StatusCode::FORBIDDEN, "stale") };
+    let more = |step: Step| {
+        let next = ticket.next(step, now);
+        answer(StatusCode::OK, json!({ "ok": false, "more": format!("{STAGE_BASE}/{}", next.seal(waf)), "k": next.reg(waf) }))
+    };
+    if ticket.ip != ip || ticket.ua != challenge::ua_digest(ua) {
+        return refuse(StatusCode::FORBIDDEN, "other_visitor");
+    }
+    if ticket.host != host {
+        return refuse(StatusCode::FORBIDDEN, "other_host");
+    }
+    // the widget may have been deleted, or the host taken off it, since
+    if !store.get_challenge_widget(&ticket.sitekey).is_some_and(|w| w.allows(host)) {
+        return refuse(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    if ticket.gone(now) {
+        return refuse(StatusCode::FORBIDDEN, "expired");
+    }
+    match tickets.first_use(&ticket.nonce, ticket.issued + u64::from(ticket.ttl).min(TICKET_SECS) + SKEW_SECS, now) {
+        Use::First => {}
+        Use::Again => return refuse(StatusCode::FORBIDDEN, "used"),
+        Use::Full => return refuse(StatusCode::SERVICE_UNAVAILABLE, "busy"),
+    }
+    // late: the same once more, with everything in it new
+    if ticket.expired(now) {
+        return challenge::begun_again(step).map_or_else(|| refuse(StatusCode::FORBIDDEN, "expired"), more);
+    }
+    let failed = |code: &'static str| {
+        challenge::strike(waf, ip, ua);
+        refuse(StatusCode::FORBIDDEN, code)
+    };
+    let plans = check::Plan::of(waf, &ticket.nonce, ticket.level.probe_steps());
+    let read = plans.iter().find(|p| p.tag == a.tag && p.tag_first == a.tag_first).ok_or("bad_path").and_then(|p| Ok((p, p.open(a.body)?)));
+    let (plan, mut report) = match read {
+        Ok(r) => r,
+        Err(code) => {
+            tracing::info!(%ray, client = %ip, code, ?step, "widget answer: not the ticket's script");
+            return failed(code);
+        }
+    };
+    if !report["n"].as_u64().is_some_and(|n| challenge::work_done(&plan.work_text(a.sealed), n, ticket.bits)) {
+        return failed("bad_work");
+    }
+    let asked = challenge::Asked { plan, step, click: ticket.click, level: ticket.level, elapsed: now.saturating_sub(ticket.issued), own_strikes: challenge::own_strikes(waf, ip, ua) };
+    let (next, score, why) = challenge::decide(&asked, &mut report, visitor.headers, visitor.ssl, visitor.ja4);
+    tracing::info!(%ray, client = %ip, sitekey = %ticket.sitekey, score, ?step, signals = ?why, "widget answer: {next:?}");
+    match next {
+        Next::Pass { .. } => {
+            challenge::forgive(waf, ip, ua);
+            let token = Token { sitekey: ticket.sitekey.clone(), host: ticket.host.clone(), ip, issued: now, nonce: nonce() };
+            answer(StatusCode::OK, json!({ "ok": true, "token": token.seal(waf) }))
+        }
+        Next::More(step) => more(step),
+        Next::Fail(code) => failed(code),
+    }
+}
+
+/// The verdict on the answer to a ticket of the build before: the zone challenge's checks, in its
 /// order, and a token instead of a cookie. A puzzle is answered once: after
 /// a pass or a failure it is spent (asking for a click does not spend it).
 pub fn judge(waf: &Waf, store: &Store, tickets: &Replay, visitor: &Visitor, report: &Value, ray: &str, now: u64) -> Response<Body> {
@@ -1564,9 +1701,9 @@ mod tests {
         let cfg = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 0), now).unwrap();
         let t = WidgetTicket::open(&waf, cfg["t"].as_str().unwrap()).unwrap();
         assert_eq!((t.sitekey.as_str(), t.host.as_str(), t.ip, t.bits, t.click, t.level), (w.id.as_str(), SHOP, visitor(), 19, false, Level::Medium));
-        assert_eq!(t.stage(), Some(super::super::poly::Stage::First));
+        assert_eq!(t.step(), Some(Step::FIRST));
         assert_eq!(cfg["s"], format!("{STAGE_BASE}/{}", cfg["t"].as_str().unwrap()));
-        assert_eq!(cfg["k"].as_str(), t.plan(&waf).map(|p| p.reg).as_deref());
+        assert_eq!(cfg["k"].as_str(), t.check(&waf).map(|p| p.reg).as_deref());
         assert_eq!(t.ua, challenge::ua_digest(CHROME));
         // an unknown sitekey, a host the widget does not list, a host that is not proxied, a name of no zone: all alike
         for (key, host) in [("b".repeat(32), SHOP), (w.id.clone(), "www.example.com"), (w.id.clone(), "direct.example.com"), (w.id.clone(), "shop.example.net"), ("short".into(), SHOP), (w.id.to_ascii_uppercase(), SHOP)] {
@@ -1598,8 +1735,8 @@ mod tests {
         let (tickets, tokens) = (Replay::new(100), Replay::new(100));
         let now = unix_now();
         let h = chrome_headers();
-        let cfg = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, 0), now).unwrap();
-        let sealed = cfg["t"].as_str().unwrap().to_string();
+        // (a ticket of the build before: those of now go through answer_step)
+        let sealed = WidgetTicket::at(&w.id, SHOP, visitor(), CHROME, false, Level::Medium, now).seal(&waf);
         let n = solve(&waf, &sealed);
         let (status, r) = body_json(judge(&waf, &store, &tickets, &at(SHOP, &h, 0), &person(&waf, &sealed, n, "auto"), "ray", now + 1)).await;
         assert_eq!((status, r["ok"].clone()), (StatusCode::OK, json!(true)), "{r}");
@@ -1610,6 +1747,63 @@ mod tests {
         // the puzzle is spent: answering it again gets no second token
         let (status, r) = body_json(judge(&waf, &store, &tickets, &at(SHOP, &h, 0), &person(&waf, &sealed, n, "auto"), "ray", now + 4)).await;
         assert_eq!((status, r["code"].clone()), (StatusCode::FORBIDDEN, json!("used")));
+    }
+
+    /// Tickets of now: one script for who is not doubted, a click and what follows it for the rest.
+    #[tokio::test]
+    async fn a_check_goes_from_script_to_script() {
+        let (store, w, secret) = site().await;
+        let waf = Waf::new();
+        let (tickets, tokens) = (Replay::new(100), Replay::new(100));
+        let now = unix_now();
+        let h = chrome_headers();
+        let send = |sealed: &str, when: u64, change: &dyn Fn(&mut Value)| {
+            let ticket = WidgetTicket::open(&waf, sealed).unwrap();
+            let plan = ticket.check(&waf).unwrap();
+            let mut report = check::persons_report(&plan, sealed, ticket.bits, &person(&waf, sealed, 0, "auto")["s"]);
+            change(&mut report);
+            let body = plan.seal_report(&report, None);
+            let a = Answer { ticket: &ticket, sealed, tag: &plan.tag, tag_first: plan.tag_first, body: &body };
+            body_json(answer_step(&waf, &store, &tickets, &at(SHOP, &h, 0), &a, "ray", when))
+        };
+        let fresh = |click: bool| {
+            let mut t = WidgetTicket::begin(&w.id, SHOP, visitor(), CHROME, click, Level::Medium, now);
+            t.bits = 8;
+            t.seal(&waf)
+        };
+        let next = |r: &Value| r["more"].as_str().unwrap_or_else(|| panic!("{r}")).strip_prefix(&format!("{STAGE_BASE}/")).unwrap().to_string();
+        let step = |sealed: &str| WidgetTicket::open(&waf, sealed).unwrap().step().unwrap();
+        // nothing to doubt: one script, seen by nobody
+        let sealed = fresh(false);
+        let (status, r) = send(&sealed, now + 1, &|_| ()).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert!(check(&store, &waf, &tokens, &input(&secret, r["token"].as_str().unwrap()), now + 2).success);
+        assert_eq!(send(&sealed, now + 2, &|_| ()).await.1["code"], "used");
+        // a click is asked for: a script of its own, with time for a person
+        let click = next(&send(&fresh(true), now, &|_| ()).await.1);
+        assert_eq!(step(&click), Step { kind: Kind::Click, round: 0, moved: true, clicked: false });
+        assert!(send(&click, now + 40, &|_| ()).await.1["token"].is_string());
+        // by the keyboard: the browser is looked at once more, nothing is asked
+        let click = next(&send(&fresh(true), now, &|_| ()).await.1);
+        let keyed = send(&click, now, &|r| r["c"] = json!({ "trusted": true, "dt": 1200, "detail": 0, "pt": "", "x": 0, "y": 0, "hold": -1, "ctr": false })).await.1;
+        let last = next(&keyed);
+        assert_eq!((step(&last).kind, step(&last).clicked), (Kind::Machine, true));
+        assert!(send(&last, now, &|_| ()).await.1["token"].is_string());
+        // a click made by a script is none
+        let click = next(&send(&fresh(true), now, &|_| ()).await.1);
+        assert_eq!(send(&click, now, &|r| r["c"]["trusted"] = json!(false)).await.1["code"], "untrusted_click");
+        // late: begun again with a new script, but not for ever
+        let mut sealed = fresh(false);
+        for round in 1..check::ROUNDS {
+            let r = send(&sealed, now + 400 * u64::from(round), &|_| ()).await.1;
+            sealed = next(&r);
+            assert_eq!(step(&sealed).round, round);
+        }
+        let r = send(&sealed, now + 400 * u64::from(check::ROUNDS), &|_| ()).await.1;
+        assert_eq!(r["code"], "expired", "{r}");
+        // an engine that gets half its questions wrong is none
+        let r = send(&fresh(false), now, &|r| r["q"] = Value::Null).await.1;
+        assert_eq!(r["code"], "automated", "{r}");
     }
 
     #[tokio::test]
@@ -1652,8 +1846,7 @@ mod tests {
         let now = unix_now();
         let h = chrome_headers();
         let fresh = |threat: i64| {
-            let cfg = ticket_config(&store, &waf, &w.id, &at(SHOP, &h, threat), now).unwrap();
-            let sealed = cfg["t"].as_str().unwrap().to_string();
+            let sealed = WidgetTicket::at(&w.id, SHOP, visitor(), CHROME, threat > 80, Level::Medium, now).seal(&waf);
             let n = solve(&waf, &sealed);
             (sealed, n)
         };
@@ -1804,10 +1997,9 @@ mod tests {
         assert_eq!(call(&stage_endpoint, true, visitor(), req("GET", &stage_uri, &page, ""), "www.example.com").await.0, StatusCode::FORBIDDEN);
 
         // the answer: JSON only, same origin only, bounded, sealed as the script seals it
-        let n = solve(waf, &sealed);
-        let plan = WidgetTicket::open(waf, &sealed).unwrap().plan(waf).unwrap();
-        let mut canonical = person(waf, &sealed, n, "auto");
-        canonical.as_object_mut().unwrap().remove("t");
+        let ticket = WidgetTicket::open(waf, &sealed).unwrap();
+        let plan = ticket.check(waf).unwrap();
+        let canonical = check::persons_report(&plan, &sealed, ticket.bits, &person(waf, &sealed, 0, "auto")["s"]);
         let report = plan.seal_report(&canonical, None).to_string();
         let answer_uri = plan.path(ANSWER_BASE, &sealed);
         let answer_endpoint = answer_uri.trim_start_matches("/cdn-cgi/").to_string();
