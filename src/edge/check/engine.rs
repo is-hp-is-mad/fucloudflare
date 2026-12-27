@@ -50,6 +50,9 @@ pub(in crate::edge) fn ask(rng: &mut Rng, n: usize) -> Vec<Question> {
     order.into_iter().map(|f| FAMILIES[f](rng)).collect()
 }
 
+/// No version of this browser is judged by it.
+const NEVER: u32 = 999_900;
+
 /// How a browser's answers compare: how many are wrong, how many it did not
 /// give (it said it could not), and the families of the wrong ones.
 #[derive(Debug, Default, PartialEq)]
@@ -298,7 +301,8 @@ fn hit(rng: &mut Rng) -> Question {
         }
     }
     js.push_str("return e > -1 ? e : 0;");
-    Question { family: "hit", js, want, slack: 0, since: [8000, 7800, 1400] }
+    // (Safari finds nothing at a point of a frame that is out of sight: not judged there)
+    Question { family: "hit", js, want, slack: 0, since: [8000, 7800, NEVER] }
 }
 
 /// The curve of `cubic-bezier(x1, y1, x2, y2)` at `t`.

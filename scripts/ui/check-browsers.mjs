@@ -33,7 +33,7 @@ for (const name of which.split(",")) {
       if (path === "/") return r.fulfill({ contentType: "text/html", body: page_of(meta) });
       if (path === "/s.js") return r.fulfill({ contentType: "text/javascript", body: fs.readFileSync(`${dir}/${f}`, "utf8") });
       if (path === meta.path && r.request().method() === "POST") { body = JSON.parse(r.request().postData()); at = Date.now(); return r.fulfill({ contentType: "application/json", body: "{\"ok\":false,\"code\":\"noted\"}" }); }
-      return r.fulfill({ status: 404, body: "" });
+      return r.fulfill({ status: 204, body: "" });
     });
     await page.goto("http://example.com/");
     if (phone && name === "chromium") { const c = await page.context().newCDPSession(page); await c.send("Emulation.setCPUThrottlingRate", { rate: 6 }); }

@@ -37,6 +37,8 @@ for (const name of which.split(",")) {
     const families = {}, wrong = [];
     questions.forEach((q, i) => {
       const f = (families[q.family] ||= [0, 0]); f[0]++;
+      // (not judged in this browser: engine.rs says so)
+      if (q.since[["chromium", "firefox", "webkit"].indexOf(name)] === 999900) return;
       if (typeof got.out[i] !== "number" || Math.abs(got.out[i] - q.want) > q.slack) { f[1]++; if (f[1] <= 2) wrong.push(`${q.family}: ${got.out[i]}, not ${q.want}: ${q.js}`); }
     });
     // the version by Playwright's build (its WebKit is ahead of Safari's: only what every Safari has can be compared)
