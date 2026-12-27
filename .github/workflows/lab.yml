@@ -10,7 +10,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - run: cd scripts/lab && CARGO_MANIFEST_DIR=$GITHUB_WORKSPACE FCF_ENGINE_DUMP=/tmp/q.json cargo test check:: -- --include-ignored
+      - run: |
+          cd scripts/lab && CARGO_MANIFEST_DIR=$GITHUB_WORKSPACE FCF_ENGINE_DUMP=/tmp/q.json cargo test check:: -- --include-ignored
       - run: |
           mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null && npm i --no-audit --no-fund playwright@1.63.0 >/dev/null && npx playwright install --with-deps chromium firefox webkit >/dev/null 2>&1
           node $GITHUB_WORKSPACE/scripts/ui/engine-check.mjs /tmp/q.json $GITHUB_WORKSPACE/src/edge/check/facts.tsv chromium,firefox,webkit | cut -c1-700
