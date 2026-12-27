@@ -741,9 +741,6 @@ fn machine(rng: &mut Rng, codes: &[Code]) -> Machine {
 pub(in crate::edge) struct Made {
     pub js: String,
     pub block: String,
-    /// How many bytes the block has, and how many instructions the machine knows (for the tests and figures).
-    pub bytes: usize,
-    pub instructions: usize,
 }
 
 /// Compile `program` for one fetch. `second`: the two numbers its first part comes to in a browser (see `UNLOCK`).
@@ -913,7 +910,7 @@ pub(in crate::edge) fn make(program: &Func, outside: &Outside, second: [u32; 2],
         push_e = m.stack.push("$e"),
         main = func_at[main],
     );
-    Ok(Made { js, block: base64::engine::general_purpose::STANDARD.encode(&block), bytes: at, instructions: m.set.len() })
+    Ok(Made { js, block: base64::engine::general_purpose::STANDARD.encode(&block) })
 }
 
 #[cfg(test)]

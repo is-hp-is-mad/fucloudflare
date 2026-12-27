@@ -34,7 +34,7 @@ pub fn judge(report: &Value, v8: bool, mobile: bool) -> Vec<Tell> {
     // a press made by a debugger's protocol lies at the same place on the screen as in the page, though there is a window around it
     let win = |i: usize| report["s"]["win"].get(i).and_then(Value::as_i64).unwrap_or(0);
     if v8 && !mobile && win(3) - win(1) >= 40 && report["so"].get(0).and_then(Value::as_i64) == Some(0) && report["so"].get(1).and_then(Value::as_i64) == Some(0) {
-        out.push((3, true, "press_off_the_screen"));
+        out.push((2, true, "press_off_the_screen"));
     }
     out
 }
@@ -62,7 +62,7 @@ mod tests {
         // slow and straight is what a careful hand does
         let slow = (0..11).map(|i| [i * 160, 100 + 2 * i, 50]).collect();
         assert!(judge(&report(slow, [8, 95]), true, false).is_empty());
-        assert_eq!(judge(&report(hand.clone(), [0, 0]), true, false), [(3, true, "press_off_the_screen")]);
+        assert_eq!(judge(&report(hand.clone(), [0, 0]), true, false), [(2, true, "press_off_the_screen")]);
         // a window that fills the screen has nothing around it
         let mut full = report(hand.clone(), [0, 0]);
         full["s"]["win"] = json!([1920, 1080, 1920, 1080]);

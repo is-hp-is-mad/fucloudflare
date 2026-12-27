@@ -78,8 +78,8 @@
       "@media (prefers-color-scheme:dark){.c{background:#262624;color:#faf9f5}.b{background:#1f1e1d;border-color:#3d3d3a;--fc-bg:#1f1e1d;--fc-line:#6b6a64;--fc-hover:#2e2622}" +
       ".b[data-state=done]{background:#1d2a22;border-color:#2f7a52}}" +
       "@media (prefers-reduced-motion:reduce){.o,.c{transition:none}}" +
-      "</style><div class=\"o\" role=\"dialog\" aria-modal=\"true\"><div class=\"c\"><div class=\"h\">" + t("请确认你是真人", "Verify you are human") + "</div>" +
-      "<div class=\"b\" data-state=\"working\" aria-live=\"polite\"><label class=\"fc-hit\"><input type=\"checkbox\" id=\"x\" disabled>" + MARK +
+      "</style><div class=\"o\" role=\"dialog\" aria-modal=\"true\" aria-label=\"" + t("请确认你是真人", "Verify you are human") + "\"><div class=\"c\"><div class=\"h\">" + t("请确认你是真人", "Verify you are human") + "</div>" +
+      "<div class=\"b\" data-state=\"working\" aria-live=\"polite\"><label class=\"fc-hit\"><input type=\"checkbox\" id=\"x\" tabindex=\"0\">" + MARK +
       "<span class=\"fc-say\"><span class=\"s-working\">" + t("正在验证…", "Verifying…") + "</span><span class=\"s-ready\">" + t("确认您是真人", "I am human") + "</span>" +
       "<span class=\"s-verifying\">" + t("正在验证…", "Verifying…") + "</span><span class=\"s-done\">" + t("成功", "Success") + "</span>" +
       "<span class=\"s-fail\">" + t("验证失败", "Verification failed") + "</span></span></label><span class=\"m\">fucf</span><span class=\"fc-bar\"></span></div>" +
@@ -88,23 +88,21 @@
     var q = function (sel) { return root.querySelector ? root.querySelector(sel) : host.querySelector(sel); };
     var o = q(".o"), b = q(".b"), cb = q("#x"), err = q("#e"), onClick = null;
     requestAnimationFrame(function () { requestAnimationFrame(function () { o.className = "o in"; }); });
-    cb.addEventListener("click", function (e) {
-      if (cb.disabled || !onClick) { e.preventDefault(); return; }
-      cb.disabled = true;
-      var then = onClick;
-      onClick = null;
-      then(e);
-    });
+    clickable(cb, function () { var then = onClick; onClick = null; return then; });
+    // the keyboard stays with the box while it is there (it is the only thing in it), then goes back to where it was
+    var before = document.activeElement;
+    o.addEventListener("keydown", function (e) { if (e.key === "Tab") { e.preventDefault(); cb.focus({ preventScroll: true }); } });
+    function back() { try { if (before && before !== document.body && before.isConnected) before.focus({ preventScroll: true }); } catch (e) {} }
     var w = {
       hit: b,
       state: function (st) { b.setAttribute("data-state", st); },
-      ask: function (then) { onClick = then; w.state("ready"); cb.disabled = false; try { cb.focus({ preventScroll: true }); } catch (e) {} },
+      ask: function (then) { onClick = then; w.state("ready"); lock(cb, false); try { cb.focus({ preventScroll: true }); } catch (e) {} },
       finish: function (ok, code, after) {
         w.state(ok ? "done" : "fail");
         if (!ok) err.textContent = t("验证失败：", "Verification failed: ") + (code || "?");
         setTimeout(function () {
           o.className = "o out";
-          setTimeout(function () { host.remove(); after(); }, 320);
+          setTimeout(function () { host.remove(); back(); after(); }, 320);
         }, ok ? 650 : 2400);
       }
     };

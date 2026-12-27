@@ -10,6 +10,7 @@
 [data-state=ready] .fc-hit{cursor:pointer}
 [data-state=ready] .fc-hit:hover .fc-sq{stroke:var(--fc-accent,#c46849);fill:var(--fc-hover,#fdf3ee)}
 [data-state=ready] .fc-hit:active .fc-sq{transform:scale(.9)}
+.fc-hit input:focus-visible~.fc-mk{outline:2px solid var(--fc-accent,#c46849);outline-offset:3px;border-radius:8px}
 [data-state=ready] .fc-hit input:focus-visible~.fc-mk .fc-sq{stroke:var(--fc-accent,#c46849);stroke-width:2.6}
 [data-state=done] .fc-dot{opacity:1;transform:none;fill:var(--fc-good,#2f7a52)}
 [data-state=done] .fc-ok{animation:fc-draw .35s .18s cubic-bezier(.65,0,.35,1) forwards}

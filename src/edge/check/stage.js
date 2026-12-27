@@ -315,60 +315,9 @@ function late_box() {
   late_steps(function () { ready = true; go(); });
 }
 
-// something to look at, or to listen to (picture.rs), under the box
-function late_puzzle() {
-  var zh = new RegExp("^zh", "i").test(N.language || ""), sound = T_kind === "sound", el, box, canvas, input, ok, other, ready = false, said = null, sent = false, stop = null, line = "margin:0;font:inherit;font-size:14px;line-height:1.5;color:inherit;";
-  function add(tag, p, css, text) { var e = D.createElement(tag); e.style.cssText = css; if (text) e.textContent = text; p.appendChild(e); return e; }
-  function go() { if (said !== null && ready && !sent) { sent = true; late_send(said === "other" ? "other" : "said", function (o) { o[K("pa")] = said; }); } }
-  function say(v) {
-    if (said !== null) return;
-    said = v;
-    if (stop) stop();
-    rm(box);
-    ui.state("verifying");
-    go();
-  }
-  if (!ui.mayAsk) { rm(frame.f); ui.done({ ok: false, code: "click" }); return; }
-  el = ui.ask(function () { if (input) input.focus(); });
-  ui.state("verifying");
-  box = D.createElement("div");
-  box.setAttribute("role", "group");
-  box.style.cssText = "display:flex;flex-direction:column;gap:8px;box-sizing:border-box;width:100%;max-width:304px;padding:10px 0 2px;text-align:start;color:inherit;font:inherit;";
-  if (el && el.parentNode) el.parentNode.insertBefore(box, el.nextSibling); else D.body.appendChild(box);
-  if (sound) {
-    add("p", box, line, zh ? "播放后分三组，每组有高音和低音。数一数每组高音响了几声，把三个数字依次填进来" : "You will hear three groups of tones. Count the high tones in each group and enter the three numbers.");
-    ok = add("button", box, "font:inherit;font-size:14px;padding:7px 12px;border:1px solid currentColor;border-radius:8px;background:transparent;color:inherit;cursor:pointer;", zh ? "播放声音" : "Play the sound");
-    ok.type = "button";
-    ok.addEventListener("click", function (e) { e.preventDefault(); if (stop) stop(); stop = nat_play(opened); input.focus(); });
-  } else {
-    add("p", box, line, zh ? "点阵里有三个数字，它们的点和周围的点往相反方向走。把这三个数字填进来" : "Three digits are hidden in the dots: theirs move the other way. Enter the three digits.");
-    canvas = add("canvas", box, "display:block;width:100%;image-rendering:pixelated;border-radius:8px;", "");
-    canvas.setAttribute("role", "img");
-    canvas.setAttribute("aria-label", zh ? "移动的点组成的三个数字，看不到可以改用声音" : "Three digits made of moving dots. If you cannot see them, use the sound instead.");
-    stop = nat_show(canvas, opened);
-  }
-  el = add("form", box, "display:flex;gap:8px;margin:0;", "");
-  input = add("input", el, "all:revert;flex:1;min-width:0;box-sizing:border-box;font:inherit;font-size:16px;letter-spacing:.3em;padding:7px 10px;border:1px solid currentColor;border-radius:8px;background:transparent;color:inherit;", "");
-  input.type = "text"; input.inputMode = "numeric"; input.autocomplete = "off"; input.maxLength = 3;
-  input.setAttribute("aria-label", zh ? "三个数字" : "Three digits");
-  ok = add("button", el, "font:inherit;font-size:14px;padding:7px 14px;border:1px solid currentColor;border-radius:8px;background:transparent;color:inherit;cursor:pointer;", zh ? "确定" : "OK");
-  ok.type = "submit";
-  el.addEventListener("submit", function (e) {
-    var v = input.value.split(" ").join("");
-    e.preventDefault(); e.stopPropagation();
-    if (v.length === 3) say(v); else input.focus();
-  });
-  other = add("button", box, "align-self:flex-start;font:inherit;font-size:13px;padding:2px 0;border:0;background:transparent;color:inherit;text-decoration:underline;cursor:pointer;", sound ? (zh ? "改看图" : "Use the picture instead") : zh ? "看不清，改听声音" : "Use a sound instead");
-  other.type = "button";
-  other.addEventListener("click", function (e) { e.preventDefault(); say("other"); });
-  try { input.focus({ preventScroll: true }); } catch (e) {}
-  late_steps(function () { ready = true; go(); });
-}
-
 function late_start() {
   if (T_kind === "machine") late_machine();
-  else if (T_kind === "click") late_box();
-  else late_puzzle();
+  else late_box();
 }
 
 // ---- from the page ----

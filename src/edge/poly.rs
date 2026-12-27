@@ -1,3 +1,9 @@
+//! The human check's scripts as the build before super::check made them.
+//! No ticket of this kind is issued any more: nodes that are not updated yet
+//! still hand them out, and their visitors may be answered here. The layout,
+//! selector, text and arithmetic puzzles, the cipher's steps and [`render`]
+//! are super::check's too.
+//!
 //! The human check's scripts: a new one for every ticket, and a new text of
 //! it every time it is fetched.
 //!
@@ -343,24 +349,6 @@ fn puzzles_at(level: super::challenge::Level, stage: Stage) -> usize {
     match stage {
         Stage::Second => 3,
         Stage::First => level.probe_steps(),
-    }
-}
-
-/// Should a new ticket's first script be followed by a second? (Decided
-/// when the ticket is made, and kept in its nonce: see challenge::Ticket.)
-/// Never in tests, which make such tickets themselves.
-pub fn wants_second(level: super::challenge::Level) -> bool {
-    !cfg!(test) && fresh_rng().next() % 100 < second_chance(level)
-}
-
-/// How likely (in percent) a first script asks for a second one.
-fn second_chance(level: super::challenge::Level) -> u64 {
-    use super::challenge::Level;
-    match level {
-        Level::Off | Level::Low => 0,
-        Level::Medium => 30,
-        Level::High => 60,
-        Level::UnderAttack => 100,
     }
 }
 

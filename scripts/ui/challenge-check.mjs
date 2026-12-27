@@ -25,17 +25,18 @@ for (const [path, name] of [["/guarded-js", "js"], ["/guarded-click", "click"]])
       throw e;
     };
     await page.goto(base + path);
-    // an address that already failed twice (earlier in the same job: headless Chromium gets caught)
-    // is asked for a click on a JS challenge too
-    await page.waitForSelector("#box[data-state=ready], #box[data-state=fail], #box[data-state=done]", { timeout: 30000 }).catch(stuck);
-    if (name === "click" || await page.$("#box[data-state=ready]")) {
-      await page.waitForSelector("#box[data-state=ready]", { timeout: 30000 }).catch(stuck);
-      await page.screenshot({ path: `${out}/challenge-${name}-ready-${scheme}.png` });
-      await page.mouse.move(120, 300); await page.mouse.move(160, 330, { steps: 8 });
-      await page.click(".fc-hit");
-    }
+    // the first script catches it, before any click is asked for (what clicking does, with the pointer and
+    // the keyboard, is check-browsers.mjs's): the box as a person sees it is only looked at here
     await page.waitForSelector("#box[data-state=fail], #box[data-state=done]", { timeout: 30000 }).catch(stuck);
     await page.screenshot({ path: `${out}/challenge-${name}-result-${scheme}.png` });
+    if (name === "click") {
+      await page.evaluate(() => { document.getElementById("box").setAttribute("data-state", "ready"); document.getElementById("msg").textContent = ""; document.getElementById("cb").blur(); });
+      await page.keyboard.press("Tab");
+      for (let i = 0; i < 8 && await page.evaluate(() => document.activeElement.id !== "cb"); i++) await page.keyboard.press("Tab");
+      if (await page.evaluate(() => document.activeElement.id) !== "cb") { console.error("the Tab key does not reach the box"); failed = true; }
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: `${out}/challenge-${name}-ready-${scheme}.png` });
+    }
     const last = answers[answers.length - 1] || {};
     console.log(name, scheme, JSON.stringify(answers));
     const code = (() => { try { return JSON.parse(last.body).code; } catch { return ""; } })();

@@ -6,25 +6,27 @@
 //!    the User-Agent, when it was issued, the work to do, whether a click is
 //!    required. It is signed with the fleet's secret (any node checks it,
 //!    nothing is stored).
-//! 2. In the browser, a script finds `n` such that
-//!    `sha256(ticket ":" n)` starts with `bits` zero bits, and collects what
-//!    automation tends to give away: `navigator.webdriver`, the globals that
-//!    Selenium, Playwright, Puppeteer, PhantomJS and others leave, a debugger
-//!    protocol client asking for the stack of what is logged, patched native
-//!    functions, empty plugin and language lists, a window without an outer
-//!    frame, software WebGL, notification permissions that contradict each
-//!    other, a User-Agent that differs from the one sent. For a click: was it
-//!    a real (trusted) event, how soon after the box appeared, did a mouse
-//!    move before it.
-//! 3. `POST /cdn-cgi/challenge-platform/verify` checks the ticket and the
-//!    work, adds the request headers' story (client hints a Chromium browser
-//!    sends, `Accept-Language`) and scores it all. A clean browser passes at
-//!    once; a doubtful one is asked to click; an automated one fails. What
-//!    real browsers show too (a virtual machine without a GPU, a remote
-//!    desktop, privacy settings, DevTools open) only ever asks for a click:
-//!    failing takes a sign of a driven or disguised browser. Passing sets the
+//! 2. The ticket comes with a script of its own (super::check): it answers
+//!    questions only a browser can, does some work, and writes down what the
+//!    browser is like and what automation tends to give away:
+//!    `navigator.webdriver`, the globals that Selenium, Playwright, Puppeteer,
+//!    PhantomJS and others leave, a debugger protocol client asking for the
+//!    stack of what is logged, patched native functions, a window without an
+//!    outer frame, software WebGL, notification permissions that contradict
+//!    each other, a User-Agent that differs from the one sent. For a click:
+//!    was it a real (trusted) event, how soon after the box appeared, how did
+//!    the pointer get there.
+//! 3. `POST /cdn-cgi/challenge-platform/v/…` checks the ticket, the answers
+//!    and the work, adds the request headers' story (client hints a Chromium
+//!    browser sends, `Accept-Language`) and scores it all ([`decide`]). A
+//!    clean browser passes at once; a doubtful one is asked to click, which
+//!    is a ticket and a script of its own; an automated one fails. What real
+//!    browsers show too (a virtual machine without a GPU, a remote desktop,
+//!    privacy settings, DevTools open) only ever asks for a click: failing
+//!    takes a sign of a driven or disguised browser. Passing sets the
 //!    clearance cookie (HttpOnly, for this zone and address).
 
+use super::check::{self, Kind, Step};
 use super::waf::{Waf, CLEARANCE_COOKIE, CLEARANCE_COOKIE_JS};
 use super::{bi, escape, full, Body, EdgeError, Lang, LANG_SCRIPT, PAGE_CSS, PAGE_MARK};
 use base64::Engine;
@@ -262,12 +264,44 @@ impl Ticket {
         Ticket::once(zone, ip, ua, click, level, None)
     }
 
-    /// A ticket that also answers for a rule that challenges every time
-    /// (`once`: the rule's id, see [`once_cookie`]).
+    /// The first ticket of a check. `once`: the rule it also answers for,
+    /// one that challenges every time (see [`once_cookie`]).
+    pub fn begin(zone: &str, ip: IpAddr, ua: &str, click: bool, level: Level, once: Option<&str>) -> Ticket {
+        let first = Step::FIRST;
+        Ticket {
+            zone: zone.to_string(),
+            ip,
+            ua: ua_digest(ua),
+            issued: now(),
+            bits: level.bits(),
+            click,
+            nonce: format!("{}{}{}", first.prefix(), random_hex(), once_suffix(once)),
+            level,
+            ttl: pace().secs(first.kind.secs()),
+        }
+    }
+
+    /// Where in the check this ticket is; `None` for one of the build before.
+    pub fn step(&self) -> Option<Step> {
+        Step::of(&self.nonce)
+    }
+
+    /// The ticket of the script that comes next.
+    pub fn next(&self, step: Step) -> Ticket {
+        let once = self.once_rule().map(str::to_string);
+        Ticket {
+            nonce: format!("{}{}{}", step.prefix(), random_hex(), once_suffix(once.as_deref())),
+            issued: now(),
+            bits: if step.kind == Kind::Machine && !step.clicked { self.bits } else { self.level.bits() - 4 },
+            ttl: pace().secs(step.kind.secs()),
+            ..self.clone()
+        }
+    }
+
+    /// A ticket as the build before made them (nodes on it still do while an update is rolled out).
+    #[cfg(test)]
     pub fn once(zone: &str, ip: IpAddr, ua: &str, click: bool, level: Level, once: Option<&str>) -> Ticket {
-        // `v`: one script; `u`: a second follows it (see super::poly)
-        let first = if super::poly::wants_second(level) { 'u' } else { 'v' };
-        let nonce = format!("{first}{}{}", random_hex(), once_suffix(once));
+        let nonce = format!("v{}{}", random_hex(), once_suffix(once));
         Ticket { zone: zone.to_string(), ip, ua: ua_digest(ua), issued: now(), bits: level.bits(), click, nonce, level, ttl: pace().ttl(click) }
     }
 
@@ -293,6 +327,12 @@ impl Ticket {
             Some(b'w') => Some(super::poly::Stage::Second),
             _ => None,
         }
+    }
+
+    /// So long past its time (or from the future) that it is not even begun again.
+    pub(super) fn gone(&self) -> bool {
+        let t = now();
+        self.issued > t + 5 || t.saturating_sub(self.issued) > TICKET_SECS
     }
 
     /// Past the time it may be answered in (or issued in the future)?
@@ -450,6 +490,11 @@ impl Pace {
         Self::ttl_at(self.factor(), click)
     }
 
+    /// `base` seconds, stretched.
+    pub fn secs(&self, base: u32) -> u32 {
+        ((f64::from(base) * self.factor()) as u64).min(TICKET_SECS) as u32
+    }
+
     fn ttl_at(factor: f64, click: bool) -> u32 {
         let base = if click { 300.0 } else { 180.0 };
         ((base * factor) as u64).min(TICKET_SECS) as u32
@@ -565,12 +610,12 @@ pub fn config(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, level
 /// The config and the ticket it is for.
 fn issue(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, level: Level, once: Option<&str>) -> (Value, Ticket, String) {
     let (level, click) = escalate(level, click, strikes(waf, ip), own_strikes(waf, ip, ua));
-    let ticket = Ticket::once(zone_id, ip, ua, click, level, once);
+    let ticket = Ticket::begin(zone_id, ip, ua, click, level, once);
     let sealed = ticket.seal(waf);
     let mut config = json!({
         "t": sealed,
         "s": format!("{SCRIPT_BASE}/{sealed}"),
-        "k": plan_of(waf, &ticket).map(|p| p.reg).unwrap_or_default(),
+        "k": name_of(waf, &ticket),
         "c": click,
         "w": pace().wait_ms(),
     });
@@ -582,12 +627,29 @@ fn issue(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, level: Lev
 }
 
 /// The plan a ticket's script is made from (this node's own key).
+fn check_of(waf: &Waf, ticket: &Ticket) -> Option<check::Plan> {
+    check::Plan::of(waf, &ticket.nonce, ticket.level.probe_steps()).into_iter().next()
+}
+
+/// The name a ticket's script goes by with the page.
+fn name_of(waf: &Waf, ticket: &Ticket) -> String {
+    match check_of(waf, ticket) {
+        Some(plan) => plan.reg,
+        None => plan_of(waf, ticket).map(|p| p.reg).unwrap_or_default(),
+    }
+}
+
+/// The same for a ticket of the build before.
 fn plan_of(waf: &Waf, ticket: &Ticket) -> Option<super::poly::Plan> {
     super::poly::Plan::of(waf, &ticket.nonce, ticket.level, ticket.stage()?).into_iter().next()
 }
 
 /// A ticket's own script, made afresh (see super::poly), answering under `answer_base`.
 pub(super) fn script_for(waf: &Waf, ticket: &Ticket, sealed: &str, answer_base: &str) -> Option<String> {
+    if let Some(plan) = check_of(waf, ticket) {
+        let path = plan.path(answer_base, sealed);
+        return Some(check::script(&plan, &check::Job { sealed, bits: ticket.bits, path: &path, wait_ms: pace().wait_ms() }));
+    }
     let plan = plan_of(waf, ticket)?;
     let path = plan.path(answer_base, sealed);
     let job = super::poly::Job { sealed, bits: ticket.bits, click: ticket.click, path: &path, wait_ms: pace().wait_ms() };
@@ -617,8 +679,12 @@ pub fn stage_script(waf: &Waf, ip: IpAddr, headers: &HeaderMap, sealed: &str) ->
     if !same_visitor(ticket.ip, ip) || ticket.ua != ua_digest(ua) {
         return refuse(StatusCode::FORBIDDEN, "other_visitor");
     }
-    if ticket.expired() {
+    // (one that is only late still gets its script: the answer brings a new ticket, see [`answer_step`])
+    if if ticket.step().is_some() { ticket.gone() } else { ticket.expired() } {
         return refuse(StatusCode::GONE, "expired");
+    }
+    if !may_fetch(&ticket.nonce, ticket.issued) {
+        return refuse(StatusCode::GONE, "fetched");
     }
     match script_for(waf, &ticket, sealed, ANSWER_BASE) {
         Some(js) => script_response(js),
@@ -706,7 +772,7 @@ pub fn page_at(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray:
          <button type=\"button\" id=\"lang\" class=\"lang\" aria-label=\"Language / 语言\"><span data-l=\"zh\">English</span><span data-l=\"en\">中文</span></button>\
          {PAGE_MARK}<h1>{heading}</h1>{lead}\
          <div class=\"fc\" id=\"box\" data-state=\"working\" aria-live=\"polite\">\
-           <label class=\"fc-hit\"><input type=\"checkbox\" id=\"cb\" disabled>{MARK_SVG}\
+           <label class=\"fc-hit\"><input type=\"checkbox\" id=\"cb\" tabindex=\"0\" disabled>{MARK_SVG}\
              <span class=\"fc-say\"><span class=\"s-working\">{working}</span><span class=\"s-ready\">{ready}</span>\
              <span class=\"s-verifying\">{verifying}</span><span class=\"s-done\">{done}</span><span class=\"s-fail\">{fail}</span></span></label>\
            <span class=\"fc-brand\">fucf<small>{privacy}</small></span><span class=\"fc-bar\"></span>\
@@ -834,6 +900,11 @@ fn platform_fits(ua: &str, platform: &str) -> bool {
 
 /// `ja4`: the fingerprint of the TLS connection the answer came on, if known.
 pub fn assess_at(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, level: Level, ja4: Option<&str>) -> (Outcome, u32, Vec<&'static str>) {
+    assess_more(answer, headers, ssl, clicked, level, ja4, &[])
+}
+
+/// The same, with what the edge found out by itself (see [`decide`]).
+fn assess_more(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, level: Level, ja4: Option<&str>, tells: &[check::trace::Tell]) -> (Outcome, u32, Vec<&'static str>) {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let ua = &*super::header_text(headers, &header::USER_AGENT);
     let s = &answer["s"];
@@ -911,6 +982,9 @@ pub fn assess_at(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, 
         ($p:expr, $r:expr) => {
             note($p, false, $r)
         };
+    }
+    for (points, sign, reason) in tells {
+        note(*points, *sign, reason);
     }
     let desktop_chromium = ua.contains("Chrome/") && !ua.contains("Mobile") && !ua.contains("Android");
     if desktop_chromium {
@@ -1158,8 +1232,9 @@ async fn answer_of(waf: std::sync::Arc<Waf>, ip: IpAddr, ssl: bool, req: Request
     };
     let sealed = sealed.to_string();
     let Some(ticket) = Ticket::open(&waf, &sealed) else { return refuse(StatusCode::FORBIDDEN, "bad_ticket") };
-    let Some(stage) = ticket.stage() else { return refuse(StatusCode::FORBIDDEN, "stale") };
-    let plans = super::poly::Plan::of(&waf, &ticket.nonce, ticket.level, stage);
+    if ticket.step().is_none() && ticket.stage().is_none() {
+        return refuse(StatusCode::FORBIDDEN, "stale");
+    }
     let (parts, body) = req.into_parts();
     let body = match read_json(body, MAX_ANSWER).await {
         Ok(v) => v,
@@ -1169,6 +1244,12 @@ async fn answer_of(waf: std::sync::Arc<Waf>, ip: IpAddr, ssl: bool, req: Request
     if !same_visitor(ticket.ip, ip) || ticket.ua != ua_digest(ua) {
         return refuse(StatusCode::FORBIDDEN, "other_visitor");
     }
+    if let Some(step) = ticket.step() {
+        let ja4 = ja4_of(&parts.extensions);
+        return answer_step(&waf, &Answer { ip, ssl, headers: &parts.headers, body: &body, sealed: &sealed, tag, tag_first, ray: &ray, ja4: ja4.as_deref(), me: &me }, &ticket, step);
+    }
+    let Some(stage) = ticket.stage() else { return refuse(StatusCode::FORBIDDEN, "stale") };
+    let plans = super::poly::Plan::of(&waf, &ticket.nonce, ticket.level, stage);
     let mut report = match open_report(&plans, tag, tag_first, &body) {
         Ok(r) => r,
         Err(code) => {
@@ -1194,10 +1275,213 @@ fn spent_tickets() -> &'static super::widget::Replay {
     SPENT.get_or_init(|| super::widget::Replay::new(500_000))
 }
 
+/// How often a ticket's script may be fetched: a browser needs it once, and
+/// once or twice more on a bad network. (The scripts differ each time, what
+/// they do does not: side by side they would tell what is only disguise.)
+const FETCHES: usize = 3;
+
+pub(super) fn may_fetch(nonce: &str, issued: u64) -> bool {
+    static FETCHED: std::sync::OnceLock<super::widget::Replay> = std::sync::OnceLock::new();
+    let seen = FETCHED.get_or_init(|| super::widget::Replay::new(500_000));
+    (0..FETCHES).any(|i| seen.first_use(&format!("{i}|{nonce}"), issued + TICKET_SECS + 5, now()) == super::widget::Use::First)
+}
+
 /// Spend a ticket; false when it was spent before (or no more can be told apart).
 fn spend(ticket: &Ticket) -> bool {
     let key = format!("{}|{}|{}", ticket.zone, ticket.ip, ticket.nonce);
     spent_tickets().first_use(&key, ticket.issued + u64::from(ticket.ttl).min(TICKET_SECS) + 5, now()) == super::widget::Use::First
+}
+
+/// An answer to a ticket, as it came.
+struct Answer<'a> {
+    ip: IpAddr,
+    ssl: bool,
+    headers: &'a HeaderMap,
+    body: &'a Value,
+    sealed: &'a str,
+    tag: &'a str,
+    tag_first: bool,
+    ray: &'a str,
+    ja4: Option<&'a str>,
+    me: &'a str,
+}
+
+/// The answer to a ticket of super::check: read, judged, and what comes of
+/// it (a pass, the next script, or a failure that says no more than that).
+fn answer_step(waf: &Waf, a: &Answer, ticket: &Ticket, step: Step) -> Response<Body> {
+    let ua = &*super::header_text(a.headers, &header::USER_AGENT);
+    let refuse = |code: &'static str| answer(StatusCode::FORBIDDEN, json!({ "ok": false, "code": code }));
+    let more = |step: Step| {
+        let next = ticket.next(step);
+        let sealed = next.seal(waf);
+        answer(StatusCode::OK, json!({ "ok": false, "more": format!("{SCRIPT_BASE}/{sealed}"), "k": name_of(waf, &next) }))
+    };
+    if ticket.gone() {
+        return refuse("expired");
+    }
+    if !spend(ticket) {
+        return refuse("ticket_used");
+    }
+    // late (a tab that slept, a slow network): the same once more, with everything in it new
+    if ticket.expired() {
+        return if step.round + 1 < check::ROUNDS { more(step.again()) } else { refuse("expired") };
+    }
+    let failed = |code: &'static str| {
+        // (also of the address it was begun from, in the other family)
+        for at in [Some(a.ip), (ticket.ip != a.ip).then_some(ticket.ip)].into_iter().flatten() {
+            strike(waf, at, ua);
+        }
+        refuse(code)
+    };
+    let plans = check::Plan::of(waf, &ticket.nonce, ticket.level.probe_steps());
+    let read = plans.iter().find(|p| p.tag == a.tag && p.tag_first == a.tag_first).ok_or("bad_path").and_then(|p| Ok((p, p.open(a.body)?)));
+    let (plan, mut report) = match read {
+        Ok(r) => r,
+        Err(code) => {
+            tracing::info!(ray = %a.ray, client = %a.ip, code, ?step, "challenge answer: not the ticket's script");
+            return failed(code);
+        }
+    };
+    if !report["n"].as_u64().is_some_and(|n| work_done(&plan.work_text(a.sealed), n, ticket.bits)) {
+        return failed("bad_work");
+    }
+    let asked = Asked { plan, step, click: ticket.click, level: ticket.level, elapsed: now().saturating_sub(ticket.issued), own_strikes: own_strikes(waf, a.ip, ua) };
+    let (next, score, why) = decide(&asked, &mut report, a.headers, a.ssl, a.ja4);
+    tracing::info!(ray = %a.ray, client = %a.ip, score, ?step, signals = ?why, "challenge answer: {next:?}");
+    match next {
+        Next::Pass { clicked } => pass(waf, ticket, a.ip, a.ssl, a.headers, clicked, a.me),
+        Next::More(step) => more(step),
+        Next::Fail(code) => failed(code),
+    }
+}
+
+/// What an answer is judged against.
+pub(super) struct Asked<'a> {
+    pub plan: &'a check::Plan,
+    pub step: Step,
+    /// Must the visitor click, whatever the browser looks like?
+    pub click: bool,
+    pub level: Level,
+    /// Seconds since the ticket was made, by the edge's clock.
+    pub elapsed: u64,
+    pub own_strikes: u32,
+}
+
+/// What comes after an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Next {
+    /// `clicked`: with a click somewhere on the way.
+    Pass { clicked: bool },
+    More(Step),
+    Fail(&'static str),
+}
+
+/// Signs of how the box was clicked that a browser is looked at once more
+/// for: what a hand does otherwise, and people's browsers show only now and then.
+const LOOK_FOR: [&str; 4] = ["pointer_faster_than_a_screen", "linear_pointer", "press_off_the_screen", "click_without_moving"];
+
+/// Does a click that passed still have one more script to answer (behind the
+/// box: the visitor sees "verifying" a moment longer)? `by_key`: pressed
+/// with the keyboard or by a screen reader, where there is no way of the
+/// pointer to look at; nothing else is different for them.
+fn once_more(level: Level, score: u32, why: &[&str], own_strikes: u32, by_key: bool) -> bool {
+    let from = match level {
+        Level::Off | Level::Low => 6,
+        Level::Medium => 4,
+        Level::High => 2,
+        Level::UnderAttack => 1,
+    };
+    by_key || score >= from || own_strikes >= 3 || why.iter().any(|w| LOOK_FOR.contains(w))
+}
+
+/// Judge the answer to a script of super::check: the next step, the doubt score and what added to it.
+pub(super) fn decide(asked: &Asked, report: &mut Value, headers: &HeaderMap, ssl: bool, ja4: Option<&str>) -> (Next, u32, Vec<&'static str>) {
+    let ua = &*super::header_text(headers, &header::USER_AGENT);
+    let step = asked.step;
+    let clicked = step.kind == Kind::Click;
+    if clicked != (report["m"] == "click") {
+        return (Next::Fail("bad_answer"), 0, vec!["another_mode"]);
+    }
+    let found = asked.plan.found(report, ua);
+    let mut tells: Vec<check::trace::Tell> = Vec::new();
+    // the engine's answers: one may go wrong in a browser that is set up in an odd way, half of them only where there is no engine
+    let (all, bad) = (found.engine.asked, found.engine.wrong + found.engine.missing);
+    if bad > 0 {
+        tracing::info!(families = ?found.engine.families, wrong = found.engine.wrong, missing = found.engine.missing, asked = all, "human check: the engine's answers");
+    }
+    if all >= 3 && bad * 2 >= all {
+        return (Next::Fail("automated"), 0, vec!["no_browser_engine"]);
+    }
+    match bad {
+        0 => {}
+        1 => tells.push((1, false, "engine_answer")),
+        _ => tells.push((3, true, "engine_answers")),
+    }
+    let claimed = claimed_engine(ua);
+    match found.features {
+        // (Safari counts for nothing: an iPhone's User-Agent no longer says which one it is, and Lockdown Mode takes features away)
+        _ if claimed == Some("jsc") => {}
+        (known, wrong) if known >= 6 && wrong * 4 >= known => tells.push((3, true, "features_of_another_browser")),
+        (_, 0 | 1) => {}
+        _ => tells.push((1, false, "features_unusual")),
+    }
+    // by the edge's own clock: a page's script does well under a few million hashes a second
+    if report["n"].as_u64().is_some_and(|n| n > (asked.elapsed + 2) * 8_000_000) {
+        tells.push((3, true, "work_off_page"));
+    }
+    if clicked {
+        let mobile = ua.contains("Mobile") || ua.contains("Android");
+        tells.extend(check::trace::judge(report, claimed == Some("v8"), mobile));
+        // the pointer moved while the script before this one ran
+        if step.moved && report["ev"]["moves"].as_u64() == Some(0) {
+            report["ev"]["moves"] = json!(1);
+        }
+    }
+    let (outcome, score, why) = assess_more(report, headers, ssl, clicked, asked.level, ja4, &tells);
+    let moved = step.moved || report["ev"]["moves"].as_u64().is_some_and(|m| m > 3);
+    let next = match (outcome, step.kind) {
+        (Outcome::Fail(code), _) => Next::Fail(code),
+        // (after a click: the browser once more)
+        (_, Kind::Machine) if step.clicked => Next::Pass { clicked: true },
+        (outcome, Kind::Machine) if asked.click || outcome == Outcome::NeedClick => Next::More(Step { kind: Kind::Click, round: 0, moved, clicked: false }),
+        (_, Kind::Machine) => Next::Pass { clicked: false },
+        (_, Kind::Click) if once_more(asked.level, score, &why, asked.own_strikes, report["c"]["pt"] == "") => Next::More(Step { kind: Kind::Machine, round: 0, moved, clicked: true }),
+        (_, Kind::Click) => Next::Pass { clicked: true },
+    };
+    (next, score, why)
+}
+
+/// The passes of a visitor who made it. `clicked`: with a click. `me`: this node.
+fn pass(waf: &Waf, ticket: &Ticket, ip: IpAddr, ssl: bool, headers: &HeaderMap, clicked: bool, me: &str) -> Response<Body> {
+    let ua = &*super::header_text(headers, &header::USER_AGENT);
+    forgive(waf, ip, ua);
+    forgive(waf, ticket.ip, ua);
+    let mut resp = answer(StatusCode::OK, json!({ "ok": true }));
+    let secure = if ssl { "; Secure" } else { "" };
+    // the script in the site's pages passes quietly from time to time: that takes no pass with a click away
+    let has_click = || {
+        let info = crate::expr::ReqInfo { ip: Some(ip), headers: super::header_pairs(headers), ..Default::default() };
+        waf.holds_click(&ticket.zone, &info)
+    };
+    let name = if !clicked && has_click() { CLEARANCE_COOKIE_JS } else { CLEARANCE_COOKIE };
+    // a pass with a click is the managed challenge's, good for the JS one too; one without, the JS challenge's
+    // (the check begun from an address of the other family: that one is the visitor's too)
+    let also = (ticket.ip != ip).then_some(ticket.ip);
+    let (clearance, pair) = waf.clearance_pair(&ticket.zone, ip, also, ua, clicked, me);
+    let mut cookies: Vec<String> = [(name.to_string(), clearance), (super::waf::pair_cookie_name(name), pair)]
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", super::waf::CLEARANCE_SECS))
+        .collect();
+    if let Some(rule) = ticket.once_rule() {
+        let (name, value) = waf.once_cookie(&ticket.zone, rule, ip, also, ua, me);
+        cookies.push(format!("{name}={value}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", super::waf::ONCE_SECS));
+    }
+    for cookie in cookies {
+        if let Ok(v) = HeaderValue::from_str(&cookie) {
+            resp.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    resp
 }
 
 /// The verdict on a page's answer (no awaiting from here on). `me`: this node, for the pass.
@@ -1252,34 +1536,7 @@ fn judge(waf: &Waf, ip: IpAddr, ssl: bool, headers: &HeaderMap, report: &Value, 
                 let key = plan_of(waf, &next).map(|p| p.reg).unwrap_or_default();
                 return answer(StatusCode::OK, json!({ "ok": false, "more": format!("{SCRIPT_BASE}/{sealed}"), "k": key }));
             }
-            forgive(waf, ip, ua);
-            forgive(waf, ticket.ip, ua);
-            let mut resp = answer(StatusCode::OK, json!({ "ok": true }));
-            let secure = if ssl { "; Secure" } else { "" };
-            // the script in the site's pages passes quietly from time to time: that takes no pass with a click away
-            let has_click = || {
-                let info = crate::expr::ReqInfo { ip: Some(ip), headers: super::header_pairs(headers), ..Default::default() };
-                waf.holds_click(&ticket.zone, &info)
-            };
-            let name = if !clicked && has_click() { CLEARANCE_COOKIE_JS } else { CLEARANCE_COOKIE };
-            // a pass with a click is the managed challenge's, good for the JS one too; one without, the JS challenge's
-            // (the check begun from an address of the other family: that one is the visitor's too)
-            let also = (ticket.ip != ip).then_some(ticket.ip);
-            let (clearance, pair) = waf.clearance_pair(&ticket.zone, ip, also, ua, clicked, me);
-            let mut cookies: Vec<String> = [(name.to_string(), clearance), (super::waf::pair_cookie_name(name), pair)]
-                .into_iter()
-                .map(|(name, value)| format!("{name}={value}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", super::waf::CLEARANCE_SECS))
-                .collect();
-            if let Some(rule) = ticket.once_rule() {
-                let (name, value) = waf.once_cookie(&ticket.zone, rule, ip, also, ua, me);
-                cookies.push(format!("{name}={value}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", super::waf::ONCE_SECS));
-            }
-            for cookie in cookies {
-                if let Ok(v) = HeaderValue::from_str(&cookie) {
-                    resp.headers_mut().append(header::SET_COOKIE, v);
-                }
-            }
-            resp
+            pass(waf, &ticket, ip, ssl, headers, clicked, me)
         }
         Outcome::NeedClick => answer(StatusCode::OK, json!({ "ok": false, "need": "click" })),
         Outcome::Fail(code) => failed(code),
@@ -1429,9 +1686,9 @@ mod tests {
         assert_eq!(strikes(&waf, neighbour), 0);
         let cfg = config(&waf, "z", neighbour, CHROME, false, Level::Medium, None);
         let t = Ticket::open(&waf, cfg["t"].as_str().unwrap()).unwrap();
-        assert_eq!((cfg["c"].clone(), t.bits, t.stage()), (json!(false), 19, Some(super::super::poly::Stage::First)));
+        assert_eq!((cfg["c"].clone(), t.bits, t.step()), (json!(false), 19, Some(Step::FIRST)));
         assert_eq!(cfg["s"], format!("{SCRIPT_BASE}/{}", cfg["t"].as_str().unwrap()));
-        assert_eq!(cfg["k"].as_str(), plan_of(&waf, &t).map(|p| p.reg).as_deref());
+        assert_eq!(cfg["k"].as_str(), check_of(&waf, &t).map(|p| p.reg).as_deref());
         assert!(cfg["w"].as_u64().is_some_and(|w| (10_000..=50_000).contains(&w)));
     }
 
@@ -1729,7 +1986,7 @@ mod tests {
         let html = String::from_utf8(futures_body(r)).unwrap();
         let config: Value = serde_json::from_str(html.split("id=\"fc\">").nth(1).unwrap().split("</script>").next().unwrap()).unwrap();
         let ticket = Ticket::open(&waf, config["t"].as_str().unwrap()).unwrap();
-        let plan = plan_of(&waf, &ticket).unwrap();
+        let plan = check_of(&waf, &ticket).unwrap();
         // the page's script, then the ticket's own, in one element that nothing in them closes
         let script = html.split("<script>").nth(1).unwrap().split("</script>").next().unwrap();
         assert!(script.starts_with(page_script()) && script.len() > page_script().len() + 2000);

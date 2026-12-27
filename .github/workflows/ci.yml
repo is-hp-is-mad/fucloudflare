@@ -34,6 +34,20 @@ jobs:
         continue-on-error: true
       - name: cargo test
         run: cargo test --locked -- --test-threads=4
+      # the human check's scripts and questions, in the three engines people use: what a browser answers has to be
+      # what the edge takes for right (Playwright's WebKit stands in for Safari)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: the human check in Chromium, Firefox and WebKit
+        run: |
+          set -o pipefail
+          FCF_ENGINE_DUMP=/tmp/questions.json FCF_CHECK_DUMP=/tmp/checks cargo test --locked --bin fucf -- --ignored dump_checks dump_questions
+          (cd scripts/ui && npm init -y >/dev/null && npm i --no-audit --no-fund playwright@1.63.0 >/dev/null && npx playwright install --with-deps chromium firefox webkit >/dev/null 2>&1)
+          cd scripts/ui
+          node engine-check.mjs /tmp/questions.json ../../src/edge/check/facts.tsv chromium,firefox,webkit | cut -c1-700
+          node check-browsers.mjs /tmp/checks chromium,firefox,webkit
+          FCF_CHECK_JUDGE=/tmp/checks cargo test --locked --bin fucf -- --ignored --nocapture judge_checks | cut -c1-1500
       - name: rustfmt (advisory)
         run: cargo fmt --all -- --check
         continue-on-error: true

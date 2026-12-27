@@ -16,7 +16,7 @@
     ask: function (then) {
       onClick = then;
       state("ready");
-      cb.disabled = false;
+      lock(cb, false);
       try { cb.focus({ preventScroll: true }); } catch (e) {}
       return box;
     },
@@ -32,13 +32,7 @@
     },
     next: function (url, key) { state("working"); stage(url, key, CFG.w, ui, failed); }
   };
-  cb.addEventListener("click", function (e) {
-    if (cb.disabled || !onClick) { e.preventDefault(); return; }
-    cb.disabled = true;
-    var then = onClick;
-    onClick = null;
-    then(e);
-  });
+  clickable(cb, function () { var then = onClick; onClick = null; return then; });
   var retry = document.getElementById("retry");
   if (retry) retry.addEventListener("click", function () { location.reload(); });
   // the ticket's own script follows this one in the page

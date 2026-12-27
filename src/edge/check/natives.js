@@ -1,7 +1,6 @@
 // Beside the machine (vm.rs), where speed counts: nothing here is of the
 // ticket. In the way of ../challenge-stage.js: `$name` gets a new name and
-// `@"text"` goes into an encoded table in every script, and the parts
-// between the marks come in another order.
+// `@"text"` goes into an encoded table in every script.
 /*<<*/
 // proof of work: the first n from 0 on for which sha256(text + n) begins with `bits` zero bits
 function $nat_work($text, $bits, $done) {
@@ -52,43 +51,5 @@ function $nat_work($text, $bits, $done) {
     }
     $W[@"setTimeout"]($step, 0);
   })();
-}
-/*--*/
-// what a picture or a sound comes as: bytes under a key the first questions come to
-function $data($key) {
-  var $r = $W[@"atob"](#data), $u = new $W[@"Uint8Array"]($r.length), $i, $k = $key | 1;
-  for ($i = 0; $i < $r.length; $i++) {
-    if (($i & 3) === 0) { $k ^= $k << 13; $k ^= $k >>> 17; $k ^= $k << 5; }
-    $u[$i] = $r.charCodeAt($i) ^ ($k >>> (($i & 3) * 8) & 255);
-  }
-  return $u;
-}
-/*--*/
-// frames of one bit for each dot, shown forwards and backwards in turn; the answer stops them
-function $nat_show($canvas, $key) {
-  var $d = $data($key), $w = #wide, $h = #high, $size = $w * $h / 8, $n = $d.length / $size, $f = 0, $by = 1, $x, $img, $i, $on = true;
-  $canvas[@"width"] = $w; $canvas[@"height"] = $h;
-  $x = $canvas[@"getContext"](@"2d"); $img = $x[@"createImageData"]($w, $h);
-  function $draw() {
-    if (!$on) return;
-    for ($i = 0; $i < $w * $h; $i++) {
-      var $v = $d[$f * $size + ($i >> 3)] >> (7 - ($i & 7)) & 1;
-      $img[@"data"][4 * $i] = $v ? 216 : 104; $img[@"data"][4 * $i + 1] = $v ? 212 : 100; $img[@"data"][4 * $i + 2] = $v ? 200 : 92; $img[@"data"][4 * $i + 3] = 255;
-    }
-    $x[@"putImageData"]($img, 0, 0);
-    if ($f + $by < 0 || $f + $by >= $n) $by = -$by;
-    $f += $by;
-    $W[@"setTimeout"]($draw, 62);
-  }
-  $draw();
-  return function () { $on = false; };
-}
-/*--*/
-// a sound of 8000 bytes a second, each played three times (some browsers refuse so low a rate)
-function $nat_play($key) {
-  var $d = $data($key), $A = $W[@"AudioContext"] || $W[@"webkitAudioContext"], $a = new $A(), $b = $a[@"createBuffer"](1, $d.length * 3, 24000), $c = $b[@"getChannelData"](0), $s = $a[@"createBufferSource"](), $i;
-  for ($i = 0; $i < $c.length; $i++) $c[$i] = ($d[$i / 3 | 0] - 128) / 128;
-  $s[@"buffer"] = $b; $s[@"connect"]($a[@"destination"]); $s[@"start"]();
-  return function () { try { $a[@"close"](); } catch ($e) {} };
 }
 /*>>*/

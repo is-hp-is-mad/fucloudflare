@@ -1741,7 +1741,7 @@ async fn the_human_check_lets_a_person_through_and_keeps_automation_out() {
     let waf = &env.edge.waf;
     let plan_for = |sealed: &str| {
         let t = challenge::Ticket::open(waf, sealed).unwrap();
-        crate::edge::poly::Plan::of(waf, &t.nonce, t.level, t.stage().unwrap()).remove(0)
+        (crate::edge::check::Plan::of(waf, &t.nonce, t.level.probe_steps()).remove(0), t.bits)
     };
     let challenged = |path: &'static str, extra: String| {
         let browser = browser.clone();
@@ -1752,21 +1752,17 @@ async fn the_human_check_lets_a_person_through_and_keeps_automation_out() {
             let end = start + r.body[start..].find("</script>").unwrap();
             let config: serde_json::Value = serde_json::from_str(&r.body[start..end]).unwrap();
             let ticket = config["t"].as_str().unwrap().to_string();
-            let bits = challenge::Ticket::open(waf, &ticket).unwrap().bits;
-            let n = (0u64..).find(|n| challenge::work_done(&ticket, *n, bits)).unwrap();
-            (config, ticket, n, r)
+            (config, ticket, r)
         }
     };
-    // what the ticket's script sends: where, and the report sealed by the ticket's plan (`puzzles`: other answers to its puzzles)
-    let report_with = |config: &serde_json::Value, n: u64, signals: serde_json::Value, mode: &str, puzzles: Option<&[u32]>| {
-        let sealed = config["t"].as_str().unwrap();
-        let plan = plan_for(sealed);
-        let r = json!({ "n": n, "m": mode, "ms": 900, "s": signals,
-            "c": { "trusted": true, "dt": 1200, "detail": 1, "pt": "mouse", "hold": 90, "ctr": false },
-            "ev": { "moves": 30, "dist": 500, "first": 200, "keys": 0, "touch": 0, "scroll": 0, "age": 1500 } });
+    // what a ticket's script sends for a person (changed by `change`): where, and the report sealed by the ticket's plan
+    let report_with = |sealed: &str, signals: &serde_json::Value, puzzles: Option<&[u32]>, change: &dyn Fn(&mut serde_json::Value)| {
+        let (plan, bits) = plan_for(sealed);
+        let mut r = crate::edge::check::persons_report(&plan, sealed, bits, signals);
+        change(&mut r);
         (plan.path(challenge::ANSWER_BASE, sealed), plan.seal_report(&r, puzzles).to_string())
     };
-    let report = |config: &serde_json::Value, n: u64, signals: serde_json::Value, mode: &str| report_with(config, n, signals, mode, None);
+    let report = |sealed: &str, signals: &serde_json::Value| report_with(sealed, signals, None, &|_| ());
     let safari = json!({ "wd": false, "auto": [], "ua": UA, "uad": null, "langs": 2, "plug": 5, "hc": 8, "scr": [1512, 982, 1512, 944, 30],
         "win": [1512, 860, 1512, 944], "tz": "Asia/Shanghai", "touch": 0, "chrome": false, "own": 0, "wdp": true, "nat": 0,
         "gl": "Apple Inc. / Apple GPU", "cdp": false, "notif": "default", "perm": "prompt" });
@@ -1775,8 +1771,8 @@ async fn the_human_check_lets_a_person_through_and_keeps_automation_out() {
         async move { send(env, "POST", "example.com", &path, &headers, &body).await }
     };
 
-    let (config, ticket, n, r) = challenged("/guarded", String::new()).await;
-    let plan = plan_for(&ticket);
+    let (config, ticket, r) = challenged("/guarded", String::new()).await;
+    let (plan, _) = plan_for(&ticket);
     assert!(r.body.contains("Verify you are human") && !r.body.contains(&plan.tag) && !r.body.contains("challenge-platform/verify"), "{}", r.body);
     assert_eq!(env.hits.load(Ordering::SeqCst), 0);
     assert_eq!(config["k"].as_str(), Some(plan.reg.as_str()));
@@ -1789,30 +1785,57 @@ async fn the_human_check_lets_a_person_through_and_keeps_automation_out() {
     // the old way of answering is stale
     let r = send(env, "POST", "example.com", "/cdn-cgi/challenge-platform/verify", &format!("{browser}Content-Type: application/json\r\n"), "{}").await;
     assert!(r.status == 403 && r.body.contains("stale"), "{}", r.body);
-    // a managed challenge needs the click (asking for it spends nothing)
-    let r = post(report(&config, n, safari.clone(), "auto")).await;
-    assert!(r.status == 200 && r.body.contains("\"need\":\"click\""), "{}", r.body);
-    // the work has to be done
-    let bits = challenge::Ticket::open(waf, &ticket).unwrap().bits;
-    let r = post(report(&config, n + 1, safari.clone(), "click")).await;
-    assert!(r.status == 403 && r.body.contains("bad_work") || challenge::work_done(&ticket, n + 1, bits), "{}", r.body);
-    // a driven browser fails, even with a click, and the ticket is spent
+    // the next script of a check, from an answer that has no pass in it
+    let next_of = |r: &Reply| {
+        let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+        assert!(r.status == 200 && v["ok"] == json!(false) && r.header("set-cookie").is_none(), "{}", r.body);
+        let sealed = v["more"].as_str().unwrap_or_else(|| panic!("no more: {}", r.body)).strip_prefix(&format!("{}/", challenge::SCRIPT_BASE)).unwrap().to_string();
+        assert_eq!(v["k"].as_str(), Some(plan_for(&sealed).0.reg.as_str()));
+        sealed
+    };
+    // the whole check, as a person's browser goes through it
+    let through = |sealed: String| {
+        let (post, report, next_of, safari) = (&post, &report, &next_of, &safari);
+        async move {
+            let mut sealed = sealed;
+            for scripts in 1..5 {
+                let r = post(report(&sealed, safari)).await;
+                if !r.body.contains("\"more\"") {
+                    return (r, scripts);
+                }
+                sealed = next_of(&r);
+            }
+            panic!("the check does not end")
+        }
+    };
+    // the work has to be done, on this ticket's own text
+    let r = post(report_with(&ticket, &safari, None, &|r| r["n"] = json!(r["n"].as_u64().unwrap() + 1))).await;
+    assert!(r.status == 403 && r.body.contains("bad_work"), "{}", r.body);
+    // a failed ticket is spent
+    let r = post(report(&ticket, &safari)).await;
+    assert!(r.status == 403 && r.body.contains("ticket_used"), "{}", r.body);
+    // a managed challenge needs the click, which is another script's: the first cannot say that there was one
+    let (_, ticket, _) = challenged("/guarded", String::new()).await;
+    let click = next_of(&post(report(&ticket, &safari)).await);
+    assert!(challenge::Ticket::open(waf, &click).unwrap().step().is_some_and(|s| s.kind == crate::edge::check::Kind::Click));
+    let (_, ticket, _) = challenged("/guarded", String::new()).await;
+    let r = post(report_with(&ticket, &safari, None, &|r| r["m"] = json!("click"))).await;
+    assert!(r.status == 403 && r.body.contains("bad_answer"), "{}", r.body);
+    // a driven browser fails at the click too
     let mut driven = safari.clone();
     driven["wd"] = json!(true);
-    let r = post(report(&config, n, driven, "click")).await;
+    let r = post(report(&click, &driven)).await;
     assert!(r.status == 403 && r.body.contains("webdriver") && r.header("set-cookie").is_none(), "{}", r.body);
-    let r = post(report(&config, n, safari.clone(), "click")).await;
-    assert!(r.status == 403 && r.body.contains("ticket_used"), "{}", r.body);
     // what did not run the ticket's own script (and lay out its page) cannot seal its report
-    let (config, _, n, _) = challenged("/guarded", String::new()).await;
-    let wrong = vec![0; plan_for(config["t"].as_str().unwrap()).puzzles.len()];
-    let r = post(report_with(&config, n, safari.clone(), "click", Some(&wrong))).await;
+    let (config, ticket, _) = challenged("/guarded", String::new()).await;
+    assert_eq!(config["c"], json!(true), "failures from the address: a click whatever the rule");
+    let r = post(report_with(&ticket, &safari, Some(&[0; 8]), &|_| ())).await;
     assert!(r.status == 403 && r.body.contains("bad_answer"), "{}", r.body);
 
-    // a person clicks: cleared, for this browser
-    let (config, _, n, _) = challenged("/guarded", String::new()).await;
-    assert_eq!(config["c"], json!(true), "two failures from the address: a click whatever the rule");
-    let r = post(report(&config, n, safari.clone(), "click")).await;
+    // a person clicks: cleared, for this browser (after so many failures one more script runs behind the box)
+    let (_, ticket, _) = challenged("/guarded", String::new()).await;
+    let (r, scripts) = through(ticket).await;
+    assert_eq!(scripts, 3);
     assert_eq!(r.status, 200, "{}", r.body);
     let cookie = r.header("set-cookie").unwrap().to_string();
     assert!(cookie.starts_with("fucf_clearance=") && cookie.contains("HttpOnly"), "{cookie}");
@@ -1824,23 +1847,27 @@ async fn the_human_check_lets_a_person_through_and_keeps_automation_out() {
     let curl = send(env, "GET", "example.com", "/guarded", &format!("User-Agent: curl/8\r\nCookie: {managed}\r\n"), "").await;
     assert_eq!(curl.status, 403);
     // another browser cannot use a ticket either
-    let (path, body) = report(&config, n, json!({}), "click");
+    let (_, ticket, _) = challenged("/guarded", String::new()).await;
+    let (path, body) = report(&ticket, &safari);
     let r = send(env, "POST", "example.com", &path, "User-Agent: curl/8\r\nContent-Type: application/json\r\n", &body).await;
     assert!(r.status == 403 && r.body.contains("other_visitor"), "{}", r.body);
 
     // a JS challenge's pass (no click) is not good for a managed one
-    let (config, _, n, _) = challenged("/js", String::new()).await;
+    let (config, ticket, _) = challenged("/js", String::new()).await;
     assert_eq!(config["c"], json!(false), "a pass forgives the address");
-    let r = post(report(&config, n, safari.clone(), "auto")).await;
-    assert_eq!(r.status, 200, "{}", r.body);
+    let (r, scripts) = through(ticket).await;
+    assert_eq!((r.status, scripts), (200, 1), "{}", r.body);
     let js = cookies_of(&r).remove(0);
     assert_eq!(send(env, "GET", "example.com", "/js", &format!("{browser}Cookie: {js}\r\n"), "").await.status, 200);
-    let (config, _, _, _) = challenged("/guarded", format!("Cookie: {js}\r\n")).await;
+    let (config, ticket, _) = challenged("/guarded", format!("Cookie: {js}\r\n")).await;
     assert_eq!(config["c"], json!(true));
+    // the click of a person who failed nothing: two scripts, and no more
+    let (r, scripts) = through(ticket).await;
+    assert_eq!((r.status, scripts), (200, 2), "{}", r.body);
 
     // a rule that challenges every time: no clearance counts, and its pass is good for one request
-    let (config, _, n, _) = challenged("/login", format!("Cookie: {managed}\r\n")).await;
-    let r = post(report(&config, n, safari.clone(), "auto")).await;
+    let (_, ticket, _) = challenged("/login", format!("Cookie: {managed}\r\n")).await;
+    let (r, _) = through(ticket).await;
     assert_eq!(r.status, 200, "{}", r.body);
     let set = cookies_of(&r);
     let once = set.iter().find(|c| c.starts_with(&format!("fucf_once_{}=", every.meta.id))).expect("the rule's pass").clone();

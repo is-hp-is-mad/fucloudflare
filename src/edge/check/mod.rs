@@ -19,13 +19,14 @@
 //!   (engine.rs), the browser's features against its User-Agent (facts.rs),
 //!   the way of the pointer (trace.rs) and the time a ticket took are
 //!   compared here, and an answer never says what was wrong.
-//! - **Doubt costs another round.** A machine's part, then a click when
-//!   there is doubt or the rule wants one, then a picture of moving dots (or
-//!   a sound) when the click looks like a program's (picture.rs).
+//! - **Doubt costs another round, not a riddle.** Most visitors see nothing
+//!   but a moment's wait. With doubt, or where the rule wants it, there is a
+//!   box to click (with the pointer, a finger or the keyboard); when the
+//!   click looks like a program's, one more script runs behind it, unseen.
+//!   Nobody is given a picture or a sound.
 //!
 //! What stays possible: a real browser, driven so well that it cannot be
-//! told from a person's, passes the first two; a program written to follow
-//! the moving dots, or a person paid to look at them, passes the third.
+//! told from a person's, or a person paid to click.
 //!
 //! Nothing is stored: the plan is made again from a MAC of the ticket's
 //! nonce when the answer comes, on any node. Tickets of before (their nonces
@@ -34,7 +35,6 @@
 pub mod engine;
 pub mod facts;
 pub mod js;
-pub mod picture;
 pub mod trace;
 pub mod vm;
 
@@ -42,7 +42,7 @@ use super::poly::{self, Mix, Puzzle, Shape};
 use super::probe::Rng;
 use base64::Engine;
 use js::Expr;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 /// The script, as a template (see its head).
@@ -50,10 +50,10 @@ const STAGE: &str = include_str!("stage.js");
 const NATIVES: &str = include_str!("natives.js");
 
 /// The canonical names of the report's fields (every `K("…")` of the script), as the edge judges them.
-pub const FIELDS: [&str; 58] = [
+pub const FIELDS: [&str; 57] = [
     "moves", "dist", "keys", "touch", "scroll", "age", "wd", "auto", "ua", "uad", "m", "p", "b", "langs", "plug", "hc", "scr", "win", "tz", "chrome", "own", "wdp", "nat", "gl", "cdp", "notif",
     "eng", "evl", "plat", "l0", "dpr", "mem", "cnv", "ifr", "ifwd", "wk", "dev", "perm", "trusted", "dt", "detail", "pt", "x", "y", "hold", "ctr", "n", "ms", "s", "c", "ev", "mg", "q", "fa",
-    "tr", "so", "pa", "t",
+    "tr", "so", "t",
 ];
 
 /// What one script of the check is for.
@@ -63,10 +63,6 @@ pub enum Kind {
     Machine,
     /// The box to click.
     Click,
-    /// Moving dots to look at.
-    Picture,
-    /// The same for the ear.
-    Sound,
 }
 
 impl Kind {
@@ -75,8 +71,6 @@ impl Kind {
         match self {
             Kind::Machine => 60,
             Kind::Click => 300,
-            Kind::Picture => 120,
-            Kind::Sound => 180,
         }
     }
 
@@ -84,8 +78,6 @@ impl Kind {
         match self {
             Kind::Machine => "machine",
             Kind::Click => "click",
-            Kind::Picture => "picture",
-            Kind::Sound => "sound",
         }
     }
 }
@@ -94,7 +86,7 @@ impl Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Step {
     pub kind: Kind,
-    /// How often this kind was begun again (an answer that came too late, a wrong one).
+    /// How often this kind was begun again (an answer that came too late).
     pub round: u8,
     /// Did the pointer move before this script came?
     pub moved: bool,
@@ -112,8 +104,6 @@ impl Step {
         let kind = match self.kind {
             Kind::Machine => 'a',
             Kind::Click => 'b',
-            Kind::Picture => 'd',
-            Kind::Sound => 'e',
         };
         format!("{kind}{}{}", self.round.min(9), u8::from(self.moved) + 2 * u8::from(self.clicked))
     }
@@ -123,8 +113,6 @@ impl Step {
         let kind = match b.first()? {
             b'a' => Kind::Machine,
             b'b' => Kind::Click,
-            b'd' => Kind::Picture,
-            b'e' => Kind::Sound,
             _ => return None,
         };
         let digit = |i: usize| b.get(i).filter(|c| c.is_ascii_digit()).map(|c| c - b'0');
@@ -153,7 +141,7 @@ impl Load {
     pub fn of(steps: usize, kind: Kind) -> Load {
         match kind {
             Kind::Machine => Load { core: steps, engine: steps, features: 20 },
-            _ => Load { core: 4, engine: 4, features: 12 },
+            Kind::Click => Load { core: 4, engine: 4, features: 12 },
         }
     }
 }
@@ -177,8 +165,6 @@ pub struct Plan {
     /// The name the script registers itself under with the page.
     pub reg: String,
     steps: Vec<&'static str>,
-    /// What a picture shows or a sound counts.
-    secret: String,
 }
 
 /// What a script needs besides its plan.
@@ -279,7 +265,6 @@ impl Plan {
         let mut steps = vec!["late_environment", "late_moments", "late_engine", "late_facts", "late_work"];
         shuffle(&mut rng, &mut steps);
         let mut path = draw("path");
-        let mut secret_rng = draw("picture");
         Plan {
             step,
             names,
@@ -296,11 +281,6 @@ impl Plan {
             shape,
             reg: poly::word(&mut draw("reg"), 8, 14),
             steps,
-            secret: match step.kind {
-                Kind::Picture => picture::digits(&mut secret_rng),
-                Kind::Sound => picture::tones(&mut secret_rng),
-                _ => String::new(),
-            },
         }
     }
 
@@ -394,11 +374,6 @@ impl Plan {
         Found { engine: engine::judge(&self.questions, &report["q"], facts::browser(ua)), features: facts::judge(&self.features, report["fa"].as_u64(), ua) }
     }
 
-    /// Is it what the picture shows (or how often the tones came)?
-    pub fn said_right(&self, report: &Value) -> bool {
-        !self.secret.is_empty() && report["pa"].as_str() == Some(self.secret.as_str())
-    }
-
     /// What a browser that runs this plan's script sends for `report` (with canonical fields; for tests).
     #[cfg(test)]
     pub fn seal_report(&self, report: &Value, answers: Option<&[u32]>) -> Value {
@@ -426,22 +401,37 @@ impl Plan {
                 a.insert(*index, blob);
                 Value::Array(a)
             }
-            Shape::Nest { outer, inner } => json!({ outer.clone(): { inner.clone(): blob } }),
+            Shape::Nest { outer, inner } => serde_json::json!({ outer.clone(): { inner.clone(): blob } }),
         }
     }
 
     /// What a real browser with this User-Agent answers the engine's questions and the features with (for tests).
     #[cfg(test)]
     pub fn right_answers(&self, report: &mut Value, ua: &str) {
-        report["q"] = json!(self.questions.iter().map(|q| q.want).collect::<Vec<_>>());
+        report["q"] = Value::from(self.questions.iter().map(|q| q.want).collect::<Vec<_>>());
         let mut bits = 0u64;
         for i in 0..self.features.len() {
             let with = facts::judge(&self.features[i..=i], Some(1), ua).1 == 0;
             bits |= u64::from(with) << i;
         }
-        report["fa"] = json!(bits);
-        report["pa"] = json!(self.secret);
+        report["fa"] = Value::from(bits);
     }
+}
+
+/// What the script of `plan`'s ticket reports in a person's browser that shows `signals` (canonical fields; for tests).
+#[cfg(test)]
+pub fn persons_report(plan: &Plan, sealed: &str, bits: u8, signals: &Value) -> Value {
+    let text = plan.work_text(sealed);
+    let n = (0u64..).find(|n| super::challenge::work_done(&text, *n, bits)).unwrap();
+    let click = plan.step.kind == Kind::Click;
+    let mut report = serde_json::json!({ "n": n, "m": if click { "click" } else { "auto" }, "ms": 900, "s": signals,
+        "ev": { "moves": 30, "dist": 500, "keys": 0, "touch": 0, "scroll": 0, "age": 1500 } });
+    if click {
+        report["c"] = serde_json::json!({ "trusted": true, "dt": 1200, "detail": 1, "pt": "mouse", "x": 12, "y": 9, "hold": 90, "ctr": false });
+        report["so"] = serde_json::json!([8, 95]);
+    }
+    plan.right_answers(&mut report, signals["ua"].as_str().unwrap_or_default());
+    report
 }
 
 /// `$name` and `@"text"` (the way poly.rs writes its puzzles) as the plain JavaScript of js.rs.
@@ -479,20 +469,6 @@ fn source(plan: &Plan) -> String {
         .replace("#body\n", &(body_js(&plan.shape) + "\n"))
 }
 
-/// A picture's or a sound's bytes under the key the script reads them with (`$data` in natives.js).
-fn covered(mut bytes: Vec<u8>, key: u32) -> String {
-    let mut k = key | 1;
-    for (i, b) in bytes.iter_mut().enumerate() {
-        if i & 3 == 0 {
-            k ^= k << 13;
-            k ^= k >> 17;
-            k ^= k << 5;
-        }
-        *b ^= (k >> ((i & 3) * 8)) as u8;
-    }
-    base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
 /// A ticket's script, made for one fetch.
 pub fn script(plan: &Plan, job: &Job) -> String {
     try_script(plan, job).unwrap_or_else(|e| {
@@ -522,42 +498,18 @@ fn try_script(plan: &Plan, job: &Job) -> Result<String, String> {
         ("T_h3", num(plan.folds[3])),
         ("T_facts", Expr::Array(facts::names(&plan.features).map(text).collect())),
     ]);
-    // the natives this script uses, in any order; the rest of them stay out
     let mut rng = Rng::fresh("machine");
-    let mut natives = vec!["nat_work"];
-    let mut data = String::new();
-    match plan.step.kind {
-        Kind::Picture => {
-            natives.push("nat_show");
-            data = covered(picture::frames(&mut Rng::fresh("frames"), &plan.secret), plan.opened());
-        }
-        Kind::Sound => {
-            natives.push("nat_play");
-            data = covered(picture::sound(&mut Rng::fresh("sound"), &plan.secret), plan.opened());
-        }
-        _ => {}
-    }
-    // (the script names both: the one it does not use is not there to be called)
-    let absent = ["nat_show", "nat_play"].into_iter().filter(|n| !natives.contains(n)).collect::<Vec<_>>();
-    let mut beside: Vec<&str> = NATIVES.split("/*<<*/").nth(1).unwrap_or_default().split("/*>>*/").next().unwrap_or_default().split("/*--*/").collect();
-    beside.retain(|part| !absent.iter().any(|n| part.contains(&format!("function ${n}("))) && !(data.is_empty() && part.contains("function $data(")));
-    let mut all: Vec<&str> = natives.iter().copied().chain(absent.iter().copied()).collect();
-    shuffle(&mut rng, &mut all);
-    let holes: String = absent.iter().map(|n| format!("var ${n};\n")).collect();
+    let beside = NATIVES.split("/*<<*/").nth(1).unwrap_or_default().split("/*>>*/").next().unwrap_or_default();
     let field = |f: &str| plan.name_of(f);
-    let made = vm::make(&program, &vm::Outside { values, field: &field, natives: &all }, [plan.opened(), fold(&plan.wants(), plan.folds[2], plan.folds[3])], &mut rng)?;
-    let text = format!("(function () {{\n#{{table}}\nvar $W = this;\n{holes}/*<<*/{}/*>>*/\n{}\n}})();", beside.join("/*--*/"), made.js);
-    let quoted = |s: &str| format!("\"{s}\"");
-    Ok(poly::render(&text, &mut rng)
-        .replace("#block", &quoted(&made.block))
-        .replace("#data", &quoted(&data))
-        .replace("#wide", &picture::WIDE.to_string())
-        .replace("#high", &picture::HIGH.to_string()))
+    let made = vm::make(&program, &vm::Outside { values, field: &field, natives: &["nat_work"] }, [plan.opened(), fold(&plan.wants(), plan.folds[2], plan.folds[3])], &mut rng)?;
+    let text = format!("(function () {{\n#{{table}}\nvar $W = this;\n/*<<*/{beside}/*>>*/\n{}\n}})();", made.js);
+    Ok(poly::render(&text, &mut rng).replace("#block", &format!("\"{}\"", made.block)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
@@ -567,7 +519,7 @@ mod tests {
 
     #[test]
     fn a_step_goes_into_a_nonce_and_out_again() {
-        for kind in [Kind::Machine, Kind::Click, Kind::Picture, Kind::Sound] {
+        for kind in [Kind::Machine, Kind::Click] {
             for (moved, clicked) in [(false, false), (true, false), (false, true), (true, true)] {
                 let step = Step { kind, round: 2, moved, clicked };
                 assert_eq!(Step::of(&format!("{}0123-orule", step.prefix())), Some(step));
@@ -603,20 +555,16 @@ mod tests {
 
     #[test]
     fn every_kind_of_script_is_made_and_says_nothing_of_itself() {
-        for kind in [Kind::Machine, Kind::Click, Kind::Picture, Kind::Sound] {
+        for kind in [Kind::Machine, Kind::Click] {
             for i in 0..12 {
                 let p = plan(i, kind);
                 let job = Job { sealed: "abc.def", bits: 12, path: "/cdn-cgi/challenge-platform/v/x/abc.def", wait_ms: 9000 };
                 let (a, b) = (try_script(&p, &job).unwrap(), try_script(&p, &job).unwrap());
                 for s in [&a, &b] {
-                    for word in ["webdriver", "getBoundingClientRect", "challenge-platform", "abc.def", "isTrusted", "querySelector", "__fcfh", "late_engine", "nat_work", "</", "#data", "#block", "T_sealed"] {
+                    for word in ["webdriver", "getBoundingClientRect", "challenge-platform", "abc.def", "isTrusted", "querySelector", "__fcfh", "late_engine", "nat_work", "</", "#block", "T_sealed"] {
                         assert!(!s.contains(word), "{word} in a script for {kind:?}");
                     }
-                    if !p.secret.is_empty() {
-                        assert!(!s.contains(&format!("\"{}\"", p.secret)));
-                    }
-                    let most = if matches!(kind, Kind::Machine | Kind::Click) { 75_000 } else { 170_000 };
-                    assert!(s.len() < most, "{kind:?}: {} bytes", s.len());
+                    assert!(s.len() < 75_000, "{kind:?}: {} bytes", s.len());
                 }
                 // two scripts of one ticket have nothing in common but the few words of JavaScript itself
                 let la: std::collections::HashSet<&str> = a.lines().filter(|l| l.len() > 24).collect();
@@ -634,13 +582,13 @@ mod tests {
         let Ok(dir) = std::env::var("FCF_CHECK_DUMP") else { return };
         std::fs::create_dir_all(&dir).unwrap();
         for i in 0..24u32 {
-            let kind = [Kind::Machine, Kind::Click, Kind::Picture, Kind::Sound][i as usize % 4];
+            let kind = [Kind::Machine, Kind::Click][i as usize % 2];
             let p = plan(i, kind);
             let sealed = format!("ticket{i}.abcdef");
             let path = p.path("/v", &sealed);
             let js = script(&p, &Job { sealed: &sealed, bits: 14, path: &path, wait_ms: 9000 });
             std::fs::write(format!("{dir}/{i:03}.js"), js).unwrap();
-            std::fs::write(format!("{dir}/{i:03}.json"), json!({ "i": i, "kind": kind.name(), "reg": p.reg, "say": p.secret, "path": path }).to_string()).unwrap();
+            std::fs::write(format!("{dir}/{i:03}.json"), json!({ "i": i, "kind": kind.name(), "reg": p.reg, "path": path }).to_string()).unwrap();
         }
     }
 
@@ -655,7 +603,7 @@ mod tests {
         for f in files {
             let a: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
             let i = a["i"].as_u64().unwrap() as u32;
-            let kind = [Kind::Machine, Kind::Click, Kind::Picture, Kind::Sound][i as usize % 4];
+            let kind = [Kind::Machine, Kind::Click][i as usize % 2];
             let p = plan(i, kind);
             let say = match p.open(&a["body"]) {
                 Err(code) => {
@@ -666,11 +614,14 @@ mod tests {
                     let ua = r["s"]["ua"].as_str().unwrap_or_default().to_string();
                     let found = p.found(&r, &ua);
                     let worked = super::super::challenge::work_done(&p.work_text(&format!("ticket{i}.abcdef")), r["n"].as_u64().unwrap_or(0), 14);
-                    let right = p.secret.is_empty() || p.said_right(&r);
                     // (Playwright's WebKit is no Safari of its version: its features are only shown)
-                    let ok = worked && right && found.engine.wrong + found.engine.missing == 0 && (found.features.1 == 0 || ua.contains("Version/"));
+                    // a click has to look like a person's, by the pointer and by the keyboard
+                    let press = &r["c"];
+                    let keyed = a["how"].as_str().is_some_and(|h| h != "mouse");
+                    let clicked = kind == Kind::Machine || (press["trusted"] == true && press["dt"].as_u64().is_some_and(|d| d >= 150) && (press["pt"] == "") == keyed);
+                    let ok = worked && clicked && found.engine.wrong + found.engine.missing == 0 && (found.features.1 == 0 || ua.contains("Version/"));
                     bad += u32::from(!ok);
-                    format!("{} engine {:?} features {:?} work {worked} said {right} tells {:?} trace {} {}", if ok { "ok" } else { "WRONG" }, found.engine, found.features, trace::judge(&r, ua.contains("Chrome/"), false), r["tr"].as_array().map_or(0, Vec::len), if ok { String::new() } else { r.to_string() })
+                    format!("{} engine {:?} features {:?} work {worked} click {clicked} tells {:?} trace {} {}", if ok { "ok" } else { "WRONG" }, found.engine, found.features, trace::judge(&r, ua.contains("Chrome/"), false), r["tr"].as_array().map_or(0, Vec::len), if ok { String::new() } else { r.to_string() })
                 }
             };
             println!("{} {kind:?}: {say} ({} ms)", f.file_name().unwrap().to_string_lossy(), a["ms"]);

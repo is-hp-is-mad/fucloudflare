@@ -92,20 +92,27 @@ async fn answer(edge: &Arc<Edge>, from: &str, config: &serde_json::Value, cookie
 }
 
 pub(super) async fn answer_at(edge: &Arc<Edge>, host: &str, from: &str, config: &serde_json::Value, headers: &[(&str, &str)]) -> (StatusCode, String) {
-    let sealed = config["t"].as_str().unwrap();
     let waf = &edge.waf;
-    let ticket = Ticket::open(waf, sealed).unwrap();
-    let plan = crate::edge::poly::Plan::of(waf, &ticket.nonce, ticket.level, ticket.stage().unwrap()).remove(0);
-    let n = (0u64..).find(|n| work_done(sealed, *n, ticket.bits)).unwrap();
     let signals = json!({ "wd": false, "auto": [], "ua": UA, "uad": null, "langs": 2, "plug": 5, "hc": 8, "scr": [1512, 982, 1512, 944, 30],
         "win": [1512, 860, 1512, 944], "tz": "Asia/Shanghai", "touch": 0, "chrome": false, "own": 0, "wdp": true, "nat": 0,
         "gl": "Apple Inc. / Apple GPU", "cdp": false, "notif": "default", "perm": "prompt" });
-    let report = json!({ "n": n, "m": if ticket.click { "click" } else { "auto" }, "ms": 900, "s": signals,
-        "c": { "trusted": true, "dt": 1200, "detail": 1, "pt": "mouse", "hold": 90, "ctr": false },
-        "ev": { "moves": 30, "dist": 500, "first": 200, "keys": 0, "touch": 0, "scroll": 0, "age": 1500 } });
-    let (status, headers, body) = ask_host(edge, host, from, "POST", &plan.path(ANSWER_BASE, sealed), headers, plan.seal_report(&report, None).to_string()).await;
-    assert_eq!(status == 200, body.contains("\"ok\":true"), "{status} {body}");
-    (status, headers.get_all("set-cookie").iter().map(|c| c.to_str().unwrap().split(';').next().unwrap()).collect::<Vec<_>>().join("; "))
+    let mut sealed = config["t"].as_str().unwrap().to_string();
+    // one script after the other, until there is an answer
+    for _ in 0..4 {
+        let ticket = Ticket::open(waf, &sealed).unwrap();
+        let plan = crate::edge::check::Plan::of(waf, &ticket.nonce, ticket.level.probe_steps()).remove(0);
+        let report = crate::edge::check::persons_report(&plan, &sealed, ticket.bits, &signals);
+        let (status, set, body) = ask_host(edge, host, from, "POST", &plan.path(ANSWER_BASE, &sealed), headers, plan.seal_report(&report, None).to_string()).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if let Some(more) = v["more"].as_str() {
+            assert_eq!((status, set.get("set-cookie")), (StatusCode::OK, None), "{body}");
+            sealed = more.strip_prefix(&format!("{}/", crate::edge::challenge::SCRIPT_BASE)).unwrap().to_string();
+            continue;
+        }
+        assert_eq!(status == 200, v["ok"] == json!(true), "{status} {body}");
+        return (status, set.get_all("set-cookie").iter().map(|c| c.to_str().unwrap().split(';').next().unwrap()).collect::<Vec<_>>().join("; "));
+    }
+    panic!("the check does not end")
 }
 
 /// The visitor at `from` passes the check with a click, and gets this `Cookie`.
@@ -428,8 +435,8 @@ async fn a_failed_answer_counts_against_the_address_the_check_was_begun_from_too
     let config = ahead(&a, V4, "").await.unwrap();
     let sealed = config["t"].as_str().unwrap();
     let ticket = Ticket::open(&a.waf, sealed).unwrap();
-    let plan = crate::edge::poly::Plan::of(&a.waf, &ticket.nonce, ticket.level, ticket.stage().unwrap()).remove(0);
-    let wrong = plan.seal_report(&json!({ "n": 1 }), Some(&vec![7; plan.puzzles.len()])).to_string();
+    let plan = crate::edge::check::Plan::of(&a.waf, &ticket.nonce, ticket.level.probe_steps()).remove(0);
+    let wrong = plan.seal_report(&json!({ "n": 1 }), Some(&[7; 8])).to_string();
     let (status, _, _) = ask(&a, V6, "POST", &plan.path(ANSWER_BASE, sealed), &[("content-type", "application/json")], wrong).await;
     assert_eq!(status, 403);
     for ip in [V4, V6] {
