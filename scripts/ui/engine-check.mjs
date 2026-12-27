@@ -19,7 +19,7 @@ for (const name of which.split(",")) {
     const got = await page.evaluate(({ questions, names }) => {
       const mk = (d, p, css) => { const e = d.createElement("div"); e.style.cssText = "display:block;margin:0;padding:0;border:0 solid;box-sizing:content-box;float:none;position:static;min-width:0;max-width:none;zoom:1;" + css; p.appendChild(e); return e; };
       const wide = e => e.getBoundingClientRect().width, tall = e => e.getBoundingClientRect().height;
-      const frame = () => { const f = document.createElement("iframe"); f.style.cssText = "position:absolute!important;left:-10000px!important;top:0!important;width:400px!important;height:200px!important;border:0!important;visibility:hidden!important;display:block!important;"; document.body.appendChild(f); return f; };
+      const frame = () => { const f = document.createElement("iframe"); f.style.cssText = "position:fixed!important;left:-10000px!important;top:0!important;width:400px!important;height:200px!important;border:0!important;display:block!important;"; document.body.appendChild(f); return f; };
       const out = [];
       for (let i = 0; i < questions.length; i += 8) {
         const f = frame(), d = f.contentDocument;

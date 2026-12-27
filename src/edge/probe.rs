@@ -14,13 +14,63 @@
 //! no text and no colours measured).
 
 
-/// SplitMix64: small, fast and the same on every node.
-pub(super) struct Rng(pub(super) u64);
+/// Numbers to make things from, the same on every node for the same start.
+///
+/// [`Rng::new`] is SplitMix64: small and fast, for what nobody may learn
+/// anything from (whoever sees a few of its numbers can go on by themselves).
+/// [`Rng::strong`] hashes a key and a counter: what one check shows of it
+/// tells nothing of the rest, and it is what the human check is made from.
+pub(super) enum Rng {
+    Fast(u64),
+    Strong { key: [u8; 32], at: u64, left: [u64; 4] },
+}
 
 impl Rng {
+    pub(super) fn new(start: u64) -> Rng {
+        Rng::Fast(start)
+    }
+
+    /// The numbers of `secret` for one purpose, `what`: those of another say nothing about them.
+    pub(super) fn strong(secret: &[u8], what: &str) -> Rng {
+        let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+        h.update(&(what.len() as u32).to_le_bytes());
+        h.update(what.as_bytes());
+        h.update(secret);
+        let mut key = [0u8; 32];
+        key.copy_from_slice(h.finish().as_ref());
+        Rng::Strong { key, at: 0, left: [0; 4] }
+    }
+
+    /// Numbers nobody has seen, for what is different on every fetch.
+    pub(super) fn fresh(what: &str) -> Rng {
+        let mut secret = [0u8; 32];
+        if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut secret).is_err() {
+            secret[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+            secret[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        }
+        Rng::strong(&secret, what)
+    }
+
     pub(super) fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
+        let state = match self {
+            Rng::Fast(state) => state,
+            Rng::Strong { key, at, left } => {
+                let i = (*at % 4) as usize;
+                if i == 0 {
+                    let mut block = [0u8; 40];
+                    block[..32].copy_from_slice(key);
+                    block[32..].copy_from_slice(&at.to_le_bytes());
+                    let d = ring::digest::digest(&ring::digest::SHA256, &block);
+                    for (n, b) in left.iter_mut().zip(d.as_ref().chunks_exact(8)) {
+                        *n = u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+                    }
+                }
+                *at += 1;
+                return left[i];
+            }
+        };
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
@@ -189,6 +239,17 @@ pub(super) fn one(rng: &mut Rng, kind: u32) -> Op {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strong_numbers_are_made_again_and_differ_by_purpose() {
+        let ten = |mut r: Rng| (0..10).map(|_| r.next()).collect::<Vec<_>>();
+        assert_eq!(ten(Rng::strong(b"s", "a")), ten(Rng::strong(b"s", "a")));
+        assert_ne!(ten(Rng::strong(b"s", "a")), ten(Rng::strong(b"s", "b")));
+        assert_ne!(ten(Rng::strong(b"s", "a")), ten(Rng::strong(b"t", "a")));
+        assert_ne!(ten(Rng::fresh("a")), ten(Rng::fresh("a")));
+        let all = ten(Rng::strong(b"s", "a"));
+        assert!((1..10).all(|i| !all[..i].contains(&all[i])));
+    }
 
     #[test]
     fn values_are_what_a_browser_measures() {

@@ -494,6 +494,9 @@ impl Compiler<'_> {
                     Self::string(b, &(self.outside.field)(field));
                 }
                 Expr::Name(n) if &**n == "UNLOCK" => {
+                    if args.len() != 2 {
+                        return Err("UNLOCK takes two numbers".into());
+                    }
                     self.args(b, args)?;
                     b.put(Op::Unlock, vec![]);
                     b.put(Op::Undef, vec![]);
@@ -575,7 +578,7 @@ fn handler(op: Op, form: u64, s: &Stack) -> String {
     match op {
         Op::Int => s.push(&format!("{b} | {b} << 8 | {b} << 16 | {b} << 24")),
         Op::Byte => s.push(b),
-        Op::Str => format!("$x = {word}; {}", s.push("$str($x, $k)")),
+        Op::Str => format!("$x = {word}; {}", s.push("$str($x, $k, $j)")),
         Op::True => s.push("!0"),
         Op::False => s.push("!1"),
         Op::Null => s.push("null"),
@@ -591,7 +594,7 @@ fn handler(op: Op, form: u64, s: &Stack) -> String {
         Op::Dup => format!("$x = {top}; {}", s.push("$x")),
         Op::Dup2 => format!("$y = {top}; $x = {under}; {} {}", s.push("$x"), s.push("$y")),
         Op::Drop => "$p--;".into(),
-        Op::Global => format!("$x = {word}; {}", s.push("$W[$str($x, $k)]")),
+        Op::Global => format!("$x = {word}; {}", s.push("$W[$str($x, $k, $j)]")),
         Op::Get if form % 2 == 0 => format!("$y = {pop}; {top} = {top}[$y];"),
         Op::Get => format!("$y = {pop}; $x = {pop}; {}", s.push("$x[$y]")),
         Op::Set => format!("$n = {pop}; $y = {pop}; $x = {pop}; $x[$y] = $n; {}", s.push("$n")),
@@ -609,7 +612,7 @@ fn handler(op: Op, form: u64, s: &Stack) -> String {
         Op::Throw => format!("throw {pop};"),
         Op::Try => format!("$x = {word}; $H.push([$x + $o, $p]);"),
         Op::EndTry => "$H.pop();".into(),
-        Op::Unlock => format!("$Q[1] = ({pop} ^ #u) >>> 0;"),
+        Op::Unlock => format!("$y = {pop}; $Q[1] = [{pop} ^ #u, $y ^ #v];"),
         Op::Imul => format!("$y = {pop}; {top} = $U({top}, $y);"),
         Op::Not => un("!"),
         Op::BitNot => un("~"),
@@ -653,24 +656,24 @@ struct Machine {
     stack: Stack,
     /// number, what it does, in which form
     set: Vec<(u8, Group, u64)>,
-    mul: u32,
+    mul: [u32; 2],
     shift: u32,
     /// The first and the second key, and what the second is masked with.
-    keys: [u32; 2],
-    mask: u32,
+    keys: [[u32; 2]; 2],
+    mask: [u32; 2],
     /// What every function starts with (a wrong key gives something else).
     mark: [u8; 2],
 }
 
 impl Machine {
     fn byte(&self, at: usize, key: usize) -> u8 {
-        ((at as u32 ^ self.keys[key]).wrapping_mul(self.mul) >> self.shift) as u8
+        let [a, b] = self.keys[key];
+        (((at as u32 ^ a).wrapping_mul(self.mul[0]) ^ b).wrapping_mul(self.mul[1]) >> self.shift) as u8
     }
 
-    /// The same in the script, for `$B[pos]`; `next`: the position is moved on.
-    fn read(&self, pos: &str, key: &str, next: bool) -> String {
-        let after = if next { "++" } else { "" };
-        format!("($B[{pos}] ^ $U({pos}{after} ^ {key}, 0x{:x}) >>> {} & 255)", self.mul, self.shift)
+    /// The same in the script, for `$B[pos]`; the position is moved on. (`$k`, `$j`: the key.)
+    fn read(&self, pos: &str) -> String {
+        format!("($B[{pos}] ^ $U($U({pos}++ ^ $k, 0x{:x}) ^ $j, 0x{:x}) >>> {} & 255)", self.mul[0], self.mul[1], self.shift)
     }
 }
 
@@ -682,7 +685,7 @@ fn shuffle<T>(rng: &mut Rng, list: &mut [T]) {
 }
 
 /// A machine for `codes`: often used pairs fused, frequent instructions in two forms, a few that nobody uses.
-fn machine(rng: &mut Rng, codes: &[Code], second: u32) -> Machine {
+fn machine(rng: &mut Rng, codes: &[Code]) -> Machine {
     let mut used: HashMap<Op, usize> = HashMap::new();
     let mut pairs: HashMap<(Op, Op), usize> = HashMap::new();
     for c in codes {
@@ -725,10 +728,10 @@ fn machine(rng: &mut Rng, codes: &[Code], second: u32) -> Machine {
     Machine {
         stack: Stack { before: rng.next() % 2 == 0 },
         set,
-        mul: rng.next() as u32 | 0x0100_0001,
+        mul: [rng.next() as u32 | 0x0100_0001, rng.next() as u32 | 0x0100_0001],
         shift: rng.range(9, 20),
-        keys: [rng.next() as u32, second],
-        mask: rng.next() as u32,
+        keys: [[rng.next() as u32, rng.next() as u32], [0; 2]],
+        mask: [rng.next() as u32, rng.next() as u32],
         mark: [rng.next() as u8, rng.next() as u8],
     }
 }
@@ -743,13 +746,13 @@ pub(in crate::edge) struct Made {
     pub instructions: usize,
 }
 
-/// Compile `program` for one fetch. `second`: the number its first part comes to in a browser (see `UNLOCK`).
-pub(in crate::edge) fn make(program: &Func, outside: &Outside, second: u32, rng: &mut Rng) -> Result<Made, String> {
+/// Compile `program` for one fetch. `second`: the two numbers its first part comes to in a browser (see `UNLOCK`).
+pub(in crate::edge) fn make(program: &Func, outside: &Outside, second: [u32; 2], rng: &mut Rng) -> Result<Made, String> {
     let mut c = Compiler { out: Vec::new(), scopes: Vec::new(), outside };
     let main = c.func(program, false)?;
     let codes: Vec<Code> = c.out.into_iter().flatten().collect();
-    let mut m = machine(rng, &codes, 0);
-    m.keys[1] = second ^ m.mask;
+    let mut m = machine(rng, &codes);
+    m.keys[1] = [second[0] ^ m.mask[0], second[1] ^ m.mask[1]];
 
     // what lies in the block: functions and strings (each under its reader's key), in a random order, noise between
     enum Piece {
@@ -830,7 +833,11 @@ pub(in crate::edge) fn make(program: &Func, outside: &Outside, second: u32, rng:
     if at > 0xffff {
         return Err(format!("the block has {at} bytes"));
     }
-    let mut block: Vec<u8> = (0..at).map(|_| rng.next() as u8).collect();
+    let mut block: Vec<u8> = Vec::with_capacity(at + 8);
+    while block.len() < at {
+        block.extend_from_slice(&rng.next().to_le_bytes());
+    }
+    block.truncate(at);
     let mut write = |at: &mut usize, key: usize, bytes: &[u8]| {
         for b in bytes {
             block[*at] = b ^ m.byte(*at, key);
@@ -873,7 +880,7 @@ pub(in crate::edge) fn make(program: &Func, outside: &Outside, second: u32, rng:
     }
 
     // the machine
-    let next = m.read("$c", "$k", true);
+    let next = m.read("$c");
     let mut cases: Vec<String> = m
         .set
         .iter()
@@ -886,22 +893,23 @@ pub(in crate::edge) fn make(program: &Func, outside: &Outside, second: u32, rng:
     shuffle(rng, &mut cases);
     let natives: Vec<String> = outside.natives.iter().map(|n| format!("${n}")).collect();
     let js = format!(
-        "var $Q = [0x{k0:x}, 0], $M = {{}}, $U = $W[@\"Math\"][@\"imul\"], $L = [{natives}];\n\
+        "var $Q = [[0x{k0:x}, 0x{k1:x}], [0, 0]], $M = {{}}, $U = $W[@\"Math\"][@\"imul\"], $L = [{natives}];\n\
          var $B = (function () {{ var $r = $W[@\"atob\"](#block), $u = new $W[@\"Uint8Array\"]($r.length), $i; for ($i = 0; $i < $r.length; $i++) $u[$i] = $r.charCodeAt($i); return $u; }})();\n\
-         function $str($i, $k) {{ var $r = $M[$i], $n, $w; if ($r !== undefined) return $r; $r = \"\"; var $z = $i; $w = {z}; $n = {z} | {z} << 8; \
+         function $str($i, $k, $j) {{ var $r = $M[$i], $n, $w; if ($r !== undefined) return $r; $r = \"\"; var $z = $i; $w = {z}; $n = {z} | {z} << 8; \
          while ($n-- > 0) $r += $W[@\"String\"].fromCharCode($w ? {z} | {z} << 8 : {z}); return $M[$i] = $r; }}\n\
          function $fun($i, $q, $E) {{ return function () {{ return $run($i, $q, $E, this, arguments); }}; }}\n\
-         function $run($c, $q, $V, $T, $A) {{ var $o = $c, $k = $Q[$q], $E = [$V], $S = [], $p = {p0}, $H = [], $a, $n, $x, $y; \
+         function $run($c, $q, $V, $T, $A) {{ var $o = $c, $k = $Q[$q][0], $j = $Q[$q][1], $E = [$V], $S = [], $p = {p0}, $H = [], $a, $n, $x, $y; \
          if ({next} !== {m0} || {next} !== {m1}) throw 0; $n = {next}; for ($x = 0; $x < $n; $x++) $E[$x + 1] = $A[$x];\n\
          for (;;) {{ try {{ for (;;) {{ switch ({next}) {{\n{cases}\ndefault: throw 1; }} }} }} catch ($e) {{ if (!$H.length) throw $e; $x = $H.pop(); $p = $x[1]; {push_e} $c = $x[0]; }} }} }}\n\
          $run({main}, 0, null, this, []);",
-        k0 = m.keys[0],
+        k0 = m.keys[0][0],
+        k1 = m.keys[0][1],
         natives = natives.join(", "),
-        z = m.read("$z", "$k", true),
+        z = m.read("$z"),
         p0 = if m.stack.before { -1 } else { 0 },
         m0 = m.mark[0],
         m1 = m.mark[1],
-        cases = cases.join("\n").replace("#b", &next).replace("#u", &format!("0x{:x}", m.mask)),
+        cases = cases.join("\n").replace("#b", &next).replace("#u", &format!("0x{:x}", m.mask[0])).replace("#v", &format!("0x{:x}", m.mask[1])),
         push_e = m.stack.push("$e"),
         main = func_at[main],
     );
@@ -913,11 +921,11 @@ mod tests {
     use super::*;
 
     /// Run a program on a few machines in node; what it gives to `out` must be the same on each.
-    fn run(src: &str, second: u32) -> Option<Vec<serde_json::Value>> {
+    fn run(src: &str, second: [u32; 2]) -> Option<Vec<serde_json::Value>> {
         let program = super::super::js::parse(src).unwrap();
         let mut seen = Vec::new();
         for seed in 0..6 {
-            let mut rng = Rng(seed);
+            let mut rng = Rng::new(seed);
             let outside = Outside { values: HashMap::from([("T_five", Expr::Num(5.0))]), field: &|f| format!("<{f}>"), natives: &["nat_twice"] };
             let made = make(&program, &outside, second, &mut rng).unwrap();
             let text = format!("(function () {{\n#{{table}}\nvar $W = this;\nfunction $nat_twice($v) {{ return 2 * $v; }}\n{}\n}})();", made.js);
@@ -958,7 +966,7 @@ mod tests {
             out(nat_twice(21)); out(K("name")); out(true && 0 || "or"); out(false ? 1 : null); out(~5 & 0xff ^ 3 | 1 << 4); out([7 / 2, 7 % 4, 1 <= 1, 2 != 2, !0]);
             var w = 0; while (true) { if (++w === 5) break; } out(w);
         "#;
-        let Some(got) = run(src, 0) else { return };
+        let Some(got) = run(src, [0; 2]) else { return };
         let want = serde_json::json!([4, 3, 101, "中文 é", 4, 5, 4, 4, -3, 13, true, 7, "in", "undefined", "function", true, 4294967295u32, 331804471, 3, 2147483645,
             "1-2-3", 0, [5, 10, 15], 42, "<name>", "or", null, 249, [3.5, 3, true, false, true], 5]);
         assert_eq!(serde_json::Value::from(got), want);
@@ -966,17 +974,18 @@ mod tests {
 
     #[test]
     fn what_is_late_opens_only_with_the_right_number() {
-        let src = |n: u32| format!("function late_a() {{ return function () {{ return \"kept back\"; }}; }} UNLOCK({n}); try {{ out(late_a()()); }} catch (e) {{ out(\"shut\"); }}");
-        let Some(got) = run(&src(123_456_789), 123_456_789) else { return };
+        let src = |n: u32| format!("function late_a() {{ return function () {{ return \"kept back\"; }}; }} UNLOCK({n}, 77); try {{ out(late_a()()); }} catch (e) {{ out(\"shut\"); }}");
+        let Some(got) = run(&src(123_456_789), [123_456_789, 77]) else { return };
         assert_eq!(got, ["kept back"]);
-        assert_eq!(run(&src(123_456_788), 123_456_789).unwrap(), ["shut"]);
+        assert_eq!(run(&src(123_456_788), [123_456_789, 77]).unwrap(), ["shut"]);
+        assert_eq!(run(&src(123_456_789), [123_456_789, 78]).unwrap(), ["shut"]);
     }
 
     #[test]
     fn nothing_of_the_program_is_left_to_read() {
         let program = super::super::js::parse("var d = document, late = \"getBoundingClientRect\"; d.body[late]();").unwrap();
         let outside = Outside { values: HashMap::new(), field: &|f| f.to_string(), natives: &[] };
-        let made = |seed| make(&program, &outside, 1, &mut Rng(seed)).unwrap();
+        let made = |seed| make(&program, &outside, [1, 2], &mut Rng::new(seed)).unwrap();
         let a = made(1);
         for word in ["document", "body", "getBoundingClientRect"] {
             assert!(!a.js.contains(word) && !a.block.contains(word));

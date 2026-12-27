@@ -181,10 +181,12 @@ fn nest(rng: &mut Rng) -> Question {
                 pad = inside;
             }
             _ => {
+                // (not a border: those are cut to whole dots of the screen)
                 let (l, r) = (rng.range(1, 9), rng.range(1, 9));
-                child = format!("border-width:0 {r}px 0 {l}px");
+                child = format!("padding:0 {r}px 0 {l}px");
                 outer = content;
                 inside = f64::from(l + r);
+                pad = inside;
             }
         }
         js.push_str(&format!("p = mk(d, p, \"{css}{around}\");"));
@@ -837,9 +839,10 @@ fn units(rng: &mut Rng) -> Question {
 fn realm(rng: &mut Rng) -> Question {
     // an expression that is true in every browser; some are asked the other way round
     const TRUE: [&str; 22] = [
-        "typeof d.all === \"undefined\"",
-        "d.all !== undefined && d.all !== null",
-        "d.all == null",
+        // (of the page itself: WebKit's shows its strange side only to its own window)
+        "typeof document.all === \"undefined\"",
+        "document.all !== undefined && document.all !== null",
+        "document.all == null",
         "d.defaultView === w",
         "w.parent === window",
         "w.frameElement.contentWindow === w",
@@ -880,7 +883,7 @@ mod tests {
 
     #[test]
     fn every_family_is_asked_and_compiles() {
-        let mut rng = Rng(1);
+        let mut rng = Rng::new(1);
         for f in FAMILIES {
             for _ in 0..60 {
                 let q = f(&mut rng);
@@ -889,8 +892,8 @@ mod tests {
         }
         let some: std::collections::HashSet<_> = ask(&mut rng, 8).iter().map(|q| q.family).collect();
         assert_eq!(some.len(), 8, "each of another family");
-        assert_eq!(ask(&mut Rng(7), 20), ask(&mut Rng(7), 20), "made again from the same seed");
-        assert_eq!(ask(&mut Rng(7), 20).len(), 20);
+        assert_eq!(ask(&mut Rng::new(7), 20), ask(&mut Rng::new(7), 20), "made again from the same seed");
+        assert_eq!(ask(&mut Rng::new(7), 20).len(), 20);
     }
 
     #[test]
@@ -914,7 +917,7 @@ mod tests {
         let Ok(file) = std::env::var("FCF_ENGINE_DUMP") else { return };
         let mut out = Vec::new();
         for (i, f) in FAMILIES.iter().enumerate() {
-            let mut rng = Rng(1000 + i as u64);
+            let mut rng = Rng::new(1000 + i as u64);
             for _ in 0..150 {
                 let q = f(&mut rng);
                 out.push(serde_json::json!({ "family": q.family, "js": q.js, "want": q.want, "slack": q.slack, "since": q.since }));
