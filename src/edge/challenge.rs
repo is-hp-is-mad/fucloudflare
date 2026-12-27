@@ -745,10 +745,16 @@ pub fn page_at(waf: &Waf, zone_id: &str, ip: IpAddr, ua: &str, click: bool, ray:
     }
     // the page asks for what the ticket asks for (an address that keeps failing is asked to click)
     let click = ticket.click;
+    // in a flood of requests the page names its script instead of bringing it: making one takes the edge some
+    // milliseconds, and most of what floods never runs a page
+    let brought = bring_script(now());
+    if !brought {
+        config["l"] = json!(true);
+    }
     // in a <script> element: nothing in it may close the element
     let config = config.to_string().replace('<', "\\u003c");
     // the ticket's own script comes in the page (made so that it cannot close the element)
-    let stage = script_for(waf, &ticket, &sealed, ANSWER_BASE).unwrap_or_default();
+    let stage = if brought { script_for(waf, &ticket, &sealed, ANSWER_BASE).unwrap_or_default() } else { String::new() };
     let script = page_script();
     let (html_lang, lang) = match lang {
         Lang::En => ("en", "en"),
@@ -1273,6 +1279,22 @@ async fn answer_of(waf: std::sync::Arc<Waf>, ip: IpAddr, ssl: bool, req: Request
 fn spent_tickets() -> &'static super::widget::Replay {
     static SPENT: std::sync::OnceLock<super::widget::Replay> = std::sync::OnceLock::new();
     SPENT.get_or_init(|| super::widget::Replay::new(500_000))
+}
+
+/// How many challenge pages a second bring their script with them on this node.
+const BROUGHT: u64 = 40;
+
+fn bring_script(second: u64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // the second in the upper bits, how many it had in the lower
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    brings(&SEEN, second, Ordering::Relaxed)
+}
+
+fn brings(seen: &std::sync::atomic::AtomicU64, second: u64, order: std::sync::atomic::Ordering) -> bool {
+    let next = |v: u64| if v >> 20 == second { v + u64::from(v & 0xf_ffff < 0xf_ffff) } else { second << 20 };
+    let before = seen.fetch_update(order, order, |v| Some(next(v))).unwrap_or(0);
+    next(before) & 0xf_ffff < BROUGHT
 }
 
 /// How often a ticket's script may be fetched: a browser needs it once, and
@@ -1975,6 +1997,16 @@ mod tests {
         let n = (0u64..).find(|n| work_done(&sealed, *n, easy)).unwrap();
         assert!(work_done(&sealed, n, easy));
         assert!(!(0..n).any(|m| work_done(&sealed, m, easy)));
+    }
+
+    #[test]
+    fn a_flood_of_challenge_pages_does_not_make_a_script_each() {
+        let seen = std::sync::atomic::AtomicU64::new(0);
+        let brought = |second: u64, pages: usize| (0..pages).filter(|_| brings(&seen, second, std::sync::atomic::Ordering::Relaxed)).count() as u64;
+        assert_eq!(brought(1_800_000_000, 5000), BROUGHT);
+        assert_eq!(brought(1_800_000_001, 10), 10);
+        assert_eq!(brought(1_800_000_001, 5000), BROUGHT - 10);
+        assert!(page_script().contains("CFG.l ? CFG.s : null"));
     }
 
     #[test]

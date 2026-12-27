@@ -35,6 +35,6 @@
   clickable(cb, function () { var then = onClick; onClick = null; return then; });
   var retry = document.getElementById("retry");
   if (retry) retry.addEventListener("click", function () { location.reload(); });
-  // the ticket's own script follows this one in the page
-  stage(null, CFG.k, CFG.w, ui, failed);
+  // the ticket's own script follows this one in the page (or is fetched, when the edge is too busy to bring it)
+  stage(CFG.l ? CFG.s : null, CFG.k, CFG.w, ui, failed);
 })();
