@@ -1393,6 +1393,7 @@ select{width:100%;height:40px;padding:0 10px;border:1px solid var(--line);border
 .app i{display:grid;place-items:center;width:40px;height:40px;border-radius:10px;background:var(--tint);color:var(--sub);font:500 16px/1 var(--serif);font-style:normal}
 .foot{margin-top:18px;text-align:center;font-size:12.5px;color:var(--placeholder)}
 @media (max-width:520px){.login{border-radius:24px;padding:26px 20px}main{padding-top:24px}.top{padding:0 12px}.hide-sm{display:none}}
+@media (max-width:400px){.top{padding:0 10px;gap:6px}.tools{gap:0}.tools .ghost{padding:0 7px}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 `;
 
@@ -1515,7 +1516,7 @@ var lb=document.getElementById("lang");if(lb)lb.onclick=function(){var n=d.getAt
 matchMedia("(prefers-color-scheme:dark)").addEventListener("change",function(){if(mode()==="auto")paint()});paint();
 window.L=function(zh,en){return d.getAttribute("data-lang")==="en"?en:zh};})();`;
 
-function renderShell(title, bodyHtml, { wide = false, navRight = "" } = {}) {
+function renderShell(title, bodyHtml, { wide = false, cls = wide ? "wide" : "", section = ["账户", "Account"], navRight = "", css = "" } = {}) {
   return `<!DOCTYPE html>
 <html lang="zh-CN" data-lang="zh" data-mode="light">
 <head>
@@ -1523,19 +1524,19 @@ function renderShell(title, bodyHtml, { wide = false, navRight = "" } = {}) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>${escapeHtml(title)} · fucloudflare</title>
-<style>${UI_CSS}</style>
+<style>${UI_CSS}${css}</style>
 <script>${HEAD_SCRIPT}</script>
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="/account"><span class="mark">${MARK_SVG}</span><span>fucloudflare <span class="hide-sm" style="color:var(--sub)">${t("账户", "Account")}</span></span></a>
+  <a class="brand" href="/account"><span class="mark">${MARK_SVG}</span><span>fucloudflare <span class="hide-sm" style="color:var(--sub)">${t(...section)}</span></span></a>
   <div class="tools">
     ${navRight}
     <button type="button" class="ghost sm" id="lang" aria-label="Language / 语言"><span data-l="zh">English</span><span data-l="en">中文</span></button>
     <button type="button" class="ghost sm" id="theme" aria-label="Theme / 主题">${t("跟随系统", "Auto")}</button>
   </div>
 </header>
-<main class="${wide ? "wide" : ""}">
+<main class="${cls}">
 ${bodyHtml}
 </main>
 <script>${SWITCH_SCRIPT}${STEP_SCRIPT}</script>
@@ -2142,336 +2143,6 @@ function fmtDateTime(sec) {
   return `<time data-at="${Number(sec) || 0}">${sec ? new Date(sec * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC" : ""}</time>`;
 }
 
-function adminEmailRows(u, providers) {
-  const primary = normEmail(u.email);
-  const rows = (u.emails || []).map((e) => `
-        <small class="user-email" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><span class="mono">${escapeHtml(e.email)}</span>${emailTags(e, primary)}
-          <span style="color:var(--sub)">${emailSources(e).map((x) => emailSourceText(x, providers)).join(" · ")}</span>
-          <button type="button" class="sm" data-act="email-verify" data-id="${escapeHtml(u.id)}" data-email="${escapeHtml(e.email)}" data-v="${e.verified ? 0 : 1}">${e.verified ? t("标为未验证", "Mark not verified") : t("标为已验证", "Mark verified")}</button>
-          <button type="button" class="outbad sm" data-act="email-remove" data-id="${escapeHtml(u.id)}" data-email="${escapeHtml(e.email)}">${t("删除", "Remove")}</button></small>`).join("");
-  return `${rows || `<small style="color:var(--sub)">${t("没有邮箱", "No addresses")}</small>`}
-        <small><button type="button" class="sm" data-act="email-add" data-id="${escapeHtml(u.id)}">${t("添加已验证的邮箱", "Add a verified address")}</button></small>`;
-}
-
-function renderAdminPage({ me, users, clients, providers, envProviders, signInProviders = [], trustedEmail = [], registration, csrfToken, origin, skipCounts = {}, qrRequests = null }) {
-  const userRows = users.map((u) => `
-    <div class="row">
-      <div><b>${escapeHtml(u.name || u.username || u.email)} ${u.role === "admin" ? `<span class="tag pri">${t("管理员", "Admin")}</span>` : ""} ${u.id === me.id ? `<span class="tag">${t("你", "You")}</span>` : ""}</b>
-        <small>${escapeHtml(u.username || "")} · <span class="mono">${escapeHtml(u.id)}</span> · ${t("注册于", "joined")} ${fmtDate(u.created_at)}${Number(u.totp_enabled) === 1 ? " · " + t("已开两步验证", "two-step on") : ""}</small>
-        ${adminEmailRows(u, signInProviders)}</div>
-      <div style="display:flex;gap:6px">${Number(u.totp_enabled) === 1 ? `<button type="button" class="outbad sm" data-act="user-reset-mfa" data-id="${escapeHtml(u.id)}">${t("重置两步验证", "Reset two-step")}</button>` : ""}
-      ${u.role === "admin"
-        ? `<button type="button" class="sm" data-act="role" data-id="${escapeHtml(u.id)}" data-role="user">${t("设为普通用户", "Make regular user")}</button>`
-        : `<button type="button" class="sm" data-act="role" data-id="${escapeHtml(u.id)}" data-role="admin">${t("设为管理员", "Make admin")}</button>`}</div>
-    </div>`).join("") || `<p class="empty">${t("还没有用户。", "No users yet.")}</p>`;
-
-  const clientRows = clients.map((c) => {
-    const uris = redirectsOf(c);
-    const builtin = c.client_id === BUILTIN_CLIENT;
-    return `
-    <div class="row">
-      <div><b>${escapeHtml(c.name)} ${builtin ? `<span class="tag">${t("内置", "Built-in")}</span>` : ""} <span class="tag">${c.client_secret_hash ? t("机密客户端", "Confidential") : t("公开客户端 + PKCE", "Public + PKCE")}</span>${consentTag(c)}</b>
-        <small><span class="mono">${escapeHtml(c.client_id)}</span> · ${escapeHtml(c.scopes)}</small>
-        <small class="mono">${uris.map(escapeHtml).join("<br>")}</small>
-        ${policySummary(c, users.filter((u) => u.role === "admin"))}</div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="sm" data-act="policy-edit" data-id="${escapeHtml(c.client_id)}">${t("访问与登录", "Access & sign-in")}</button>
-      <button type="button" class="sm" data-act="uris-edit" data-id="${escapeHtml(c.client_id)}">${t("回调地址", "Redirect URIs")}</button>
-      ${skipCounts[c.client_id] ? `<button type="button" class="sm" data-act="client-skips-clear" data-id="${escapeHtml(c.client_id)}" title="${escapeHtml(t("清除后，所有浏览器下次登录这个应用都会重新询问。", "Cleared, every browser is asked again next time."))}">${t(`清除记住的授权（${skipCounts[c.client_id]}）`, `Clear remembered (${skipCounts[c.client_id]})`)}</button>` : ""}
-      ${c.client_secret_hash && !FUCF_CLIENTS.includes(c.client_id) ? `<button type="button" class="sm" data-act="client-secret-reset" data-id="${escapeHtml(c.client_id)}">${t("重新生成密钥", "New secret")}</button>` : ""}
-      ${builtin ? "" : `<button type="button" class="outbad sm" data-act="client-delete" data-id="${escapeHtml(c.client_id)}">${t("删除", "Delete")}</button>`}</div>
-    </div>`;
-  }).join("") || `<p class="empty">${t("还没有应用。", "No apps yet.")}</p>`;
-
-  const trusts = (id) => trustedEmail.includes(id);
-  const trustButton = (p) => `<button type="button" class="sm" data-act="provider-trust-email" data-id="${escapeHtml(p.id)}" data-on="${trusts(p.id) ? 0 : 1}" title="${escapeHtml(t("把它给的邮箱当作已验证。只对确实核实过邮箱的登录方打开。", "Take the addresses it gives as verified. Turn on only for a provider that does check them."))}">${trusts(p.id) ? t("不再信任它的邮箱", "Stop trusting its email") : t("信任它的邮箱", "Trust its email")}</button>`;
-  const trustTag = (p) => trusts(p.id) ? ` <span class="tag ok">${t("信任邮箱", "Email trusted")}</span>` : "";
-  const envRows = envProviders.map((p) => `
-    <div class="row"><div><b>${escapeHtml(p.name)} <span class="tag">${t("来自环境变量", "From environment")}</span>${trustTag(p)}</b><small class="mono">${escapeHtml(p.client_id)}</small></div>
-      <div style="display:flex;gap:6px">${trustButton(p)}</div></div>`).join("");
-  const providerRows = providers.map((p) => `
-    <div class="row">
-      <div><b>${escapeHtml(p.name)} ${p.enabled ? `<span class="tag ok">${t("已启用", "Enabled")}</span>` : `<span class="tag">${t("已停用", "Disabled")}</span>`}${trustTag(p)}</b>
-        <small><span class="mono">${escapeHtml(p.id)}</span> · ${t("回调地址", "Callback")} <span class="mono">${escapeHtml(origin)}/login/oauth/${escapeHtml(p.id)}/callback</span></small></div>
-      <div style="display:flex;gap:6px">
-        <button type="button" class="sm" data-act="provider-edit" data-id="${escapeHtml(p.id)}">${t("编辑", "Edit")}</button>
-        <button type="button" class="sm" data-act="provider-toggle" data-id="${escapeHtml(p.id)}" data-on="${p.enabled ? 0 : 1}">${p.enabled ? t("停用", "Disable") : t("启用", "Enable")}</button>
-        ${trustButton(p)}
-        <button type="button" class="outbad sm" data-act="provider-delete" data-id="${escapeHtml(p.id)}">${t("删除", "Delete")}</button>
-      </div>
-    </div>`).join("");
-  const providerData = Object.fromEntries(providers.map((p) => [p.id, { id: p.id, name: p.name, authorize_url: p.authorize_url, token_url: p.token_url, userinfo_url: p.userinfo_url, client_id: p.client_id, scopes: p.scopes }]));
-  const open = registration !== "closed";
-  // what the policy form shows: never the Authorization value itself
-  const policyData = Object.fromEntries(clients.map((c) => {
-    const p = clientPolicy(c);
-    return [c.client_id, { name: c.name, allow_all: p.allowAll, allow_list: p.allowList, allow_url: p.allowUrl, has_auth: p.hasAllowUrlAuth,
-      login_methods: p.loginMethods, mfa_policy: p.mfa, mfa_methods: p.mfaMethods, passkey_skips_mfa: p.passkeySkips,
-      trusted: Number(c.trusted) === 1, consent: p.consent, builtin: c.client_id === BUILTIN_CLIENT,
-      redirect_uris: redirectsOf(c), fucf: FUCF_CLIENTS.includes(c.client_id) }];
-  }));
-  const consentRadios = (name) => [
-    ["ask", t("每次授权都问，用户可选“在这个浏览器上记住”（默认）", "Ask on every authorization; users may tick \u201cremember in this browser\u201d (default)")],
-    ["always", t("每次授权都问，不能记住", "Ask on every authorization, nothing to remember")],
-    ["skip", t("不问，直接通过（自家应用）", "Never ask (our own app)")],
-  ].map(([v, label]) => `<label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="radio" name="${name}" value="${v}"${v === "ask" ? " checked" : ""} style="width:auto;height:auto"> ${label}</label>`).join("");
-  const check = (id, label, extra = "") => `<label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="checkbox" id="${id}" ${extra} style="width:auto;height:auto"> ${label}</label>`;
-  const provChecks = (prefix) => signInProviders.map((pv) => check(`${prefix}-oauth-${escapeHtml(pv.id)}`, escapeHtml(pv.name), `data-m="oauth:${escapeHtml(pv.id)}" class="${prefix}-m"`)).join("");
-  const urisForm = `
-    <form id="uris-form" class="hidden" style="padding:8px 0 16px">
-      <h3 id="uris-title" style="margin:0 0 6px"></h3>
-      <label for="uris-list">${t("回调地址（每行一个，最多 10 个，要 https；本机测试可用 http://localhost）", "Redirect URIs (one per line, at most 10, https; http://localhost for testing)")}</label>
-      <textarea id="uris-list" rows="4" required style="width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);color:var(--fg);font:13px/1.5 var(--mono)"></textarea>
-      <small style="display:block;color:var(--sub)">${t("要和应用自己用的回调地址一字不差。去掉的地址立即不能用来登录，已经登录的不受影响。", "Each must be exactly the address the app itself uses. One taken away stops working for sign-ins at once; who is signed in already stays so.")}</small>
-      <small id="uris-fucf" class="hidden" style="display:block;color:var(--sub)">${t("这是 fucf 自己的应用，面板或 Access 的登录要用到现有的地址：可以添加，不能去掉。", "This is one of fucf's own apps, and the panel's or Access's sign-in uses the addresses it has: more can be added, none taken away.")}</small>
-      <div style="display:flex;gap:8px;margin-top:14px"><button type="submit" class="pri">${t("保存", "Save")}</button><button type="button" data-act="uris-cancel">${t("取消", "Cancel")}</button></div>
-    </form>`;
-  const policyForm = `
-    <form id="policy-form" class="hidden" style="padding:8px 0 16px">
-      <h3 id="pol-title" style="margin:0 0 6px"></h3>
-      <b>${t("谁可以使用", "Who may use it")}</b>
-      ${check("pol-all", t("所有注册用户", "Everybody with an account"))}
-      <div id="pol-lists">
-        <label for="pol-list">${t("白名单（每行一个：用户名、用户 ID 或已验证的邮箱）", "Allowed (one per line: user name, user id or verified email address)")}</label>
-        <small style="color:var(--sub)">${t("管理员不受白名单限制。", "Administrators are not limited by the list.")}</small>
-        <small class="email-warn" style="display:block;color:var(--warn,#b7791f)">${t("邮箱只匹配已验证的地址：注册时填写的邮箱没有验证过，不会匹配，应用自己的名单也一样。请写用户名或用户 ID，或在上面的用户里把邮箱标为已验证。", "An address matches only when it is verified: one given at sign-up is not, so it matches nothing, here or in the app's own list. Use user names or ids, or mark the address verified under Users above.")}</small>
-        <textarea id="pol-list" rows="4" style="width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);color:var(--fg);font:13px/1.5 var(--mono)"></textarea>
-        <label for="pol-url">${t("应用提供的名单地址（可选，HTTPS，返回 JSON 数组或每行一个）", "The app's own list (optional, HTTPS: a JSON array, or one per line)")}</label>
-        <input id="pol-url" type="url" placeholder="https://app.example.com/allowlist">
-        <label for="pol-auth">${t("获取名单时带的 Authorization 头（可选）", "Authorization header for fetching it (optional)")} <small id="pol-auth-set" style="font-weight:400;color:var(--sub)"></small></label>
-        <input id="pol-auth" type="password" autocomplete="off">
-      </div>
-      <b style="display:block;margin-top:14px">${t("登录方式（都不勾表示全部可用）", "Ways to sign in (none ticked: all of them)")}</b>
-      ${check("lm-password", t("密码", "Password"), 'data-m="password" class="lm-m"')}
-      ${check("lm-passkey", t("通行密钥", "Passkey"), 'data-m="passkey" class="lm-m"')}
-      ${check("lm-qr", t("扫码（在已登录的设备上同意）", "QR code (agreed to on a device that is signed in)"), 'data-m="qr" class="lm-m"')}
-      ${check("lm-oauth", t("任何第三方登录", "Any sign-in provider"), 'data-m="oauth" class="lm-m"')}
-      ${provChecks("lm")}
-      <b style="display:block;margin-top:14px">${t("两步验证", "Second step")}</b>
-      <label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="radio" name="pol-mfa" value="off" style="width:auto;height:auto"> ${t("不要求（用户可在账户里设置每次都验证）", "Not asked (users may ask for it on every sign-in)")}</label>
-      <label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="radio" name="pol-mfa" value="if_present" style="width:auto;height:auto"> ${t("有则验证（设置了的用户要验证）", "If set up (users who have one are asked)")}</label>
-      <label style="display:flex;gap:8px;align-items:center;font-weight:400;margin-top:4px"><input type="radio" name="pol-mfa" value="required" style="width:auto;height:auto"> ${t("强制（没有的用户当场设置）", "Required (users without one set it up on the spot)")}</label>
-      ${check("pol-pk-skip", t("通行密钥登录本身算作两步，免验证", "A passkey sign-in counts as both steps"))}
-      <b style="display:block;margin-top:14px">${t("可作为第二步的方式（都不勾表示全部）", "What counts as the second step (none ticked: all)")}</b>
-      ${check("mm-totp", t("验证器应用（含备用码）", "Authenticator app (and backup codes)"), 'data-m="totp" class="mm-m"')}
-      ${check("mm-passkey", t("通行密钥", "Passkey"), 'data-m="passkey" class="mm-m"')}
-      ${check("mm-password", t("密码（用第三方或通行密钥登录时）", "Password (after a provider or passkey)"), 'data-m="password" class="mm-m"')}
-      ${check("mm-oauth", t("已绑定的第三方账户（用密码登录时）", "A linked provider account (after a password)"), 'data-m="oauth" class="mm-m"')}
-      <b style="display:block;margin-top:14px">${t("授权确认页", "Consent screen")}</b>
-      ${consentRadios("pol-consent")}
-      <small id="pol-trusted-hint" style="color:var(--sub)">${t("改成“不能记住”或“不问”时，各浏览器记住的授权一并清除。", "Changed away from the first choice, what browsers remembered for this app is cleared.")}</small>
-      <small id="pol-trusted-builtin" class="hidden" style="display:block;color:var(--sub)">${t("这是面板自己的应用，不跳过的话登录面板也会多一步确认。", "This is the panel's own app: unless skipped, signing in to the panel asks too.")}</small>
-      <div style="display:flex;gap:8px;margin-top:14px"><button type="submit" class="pri">${t("保存", "Save")}</button><button type="button" data-act="policy-cancel">${t("取消", "Cancel")}</button></div>
-    </form>`;
-
-  const body = `
-${qrRequests ? renderQrWaiting(qrRequests, true) : ""}
-<h1>${t("管理", "Administration")}</h1>
-<p class="sub">${t("这个登录服务的所有设置都在这里。", "Everything about this sign-in service is set here.")} <a href="/account">${t("返回我的账户", "Back to my account")}</a></p>
-<div id="msg" class="alert hidden" role="status"></div>
-
-<div class="card">
-  <div class="hd"><div><h2>${t("注册", "Registration")}</h2><small style="color:var(--sub)">${t("关闭后，新用户无法注册，也无法通过第三方登录自动创建账户；已有用户不受影响。", "When closed, nobody new can sign up or be created through a sign-in provider; existing users are not affected.")}</small></div>
-    <div class="tabs" style="margin:0;flex:none;width:200px">
-      <button type="button" class="tab${open ? " on" : ""}" data-act="registration" data-value="open">${t("开放", "Open")}</button>
-      <button type="button" class="tab${open ? "" : " on"}" data-act="registration" data-value="closed">${t("关闭", "Closed")}</button>
-    </div></div>
-</div>
-
-<div class="card">
-  <div class="hd"><h2>${t("用户", "Users")} <span class="tag">${users.length}</span></h2></div>
-  <div class="bd">${userRows}</div>
-</div>
-
-<div class="card">
-  <div class="hd"><h2>${t("应用（OAuth 客户端）", "Apps (OAuth clients)")}</h2><button type="button" class="pri sm" data-act="client-new">${t("添加应用", "Add an app")}</button></div>
-  <div class="bd">
-    <form id="client-form" class="hidden" style="padding:8px 0 16px">
-      <label for="c-name">${t("名称", "Name")}</label><input id="c-name" required maxlength="80">
-      <label for="c-uris">${t("回调地址（每行一个，要 https；本机测试可用 http://localhost）", "Redirect URIs (one per line, https; http://localhost for testing)")}</label>
-      <textarea id="c-uris" rows="3" required style="width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);color:var(--fg);font:13px/1.5 var(--mono)" placeholder="https://app.example.com/oauth/callback"></textarea>
-      <label for="c-scopes">${t("权限范围", "Scopes")}</label><input id="c-scopes" value="openid profile email">
-      <label style="display:flex;gap:8px;align-items:center;font-weight:400"><input type="checkbox" id="c-secret" style="width:auto;height:auto" checked> ${t("机密客户端（服务器端应用，生成密钥）", "Confidential (server-side app: issue a secret)")}</label>
-      <b style="display:block;margin-top:14px">${t("授权确认页", "Consent screen")}</b>
-      ${consentRadios("c-consent")}
-      <div style="display:flex;gap:8px;margin-top:14px"><button type="submit" class="pri">${t("创建", "Create")}</button><button type="button" data-act="client-cancel">${t("取消", "Cancel")}</button></div>
-    </form>
-    ${urisForm}
-    ${policyForm}
-    ${clientRows}
-  </div>
-</div>
-
-<div class="card">
-  <div class="hd"><h2>${t("第三方登录", "Sign-in providers")}</h2>
-    <div style="display:flex;gap:6px;flex-wrap:wrap">${Object.keys(PROVIDER_PRESETS).map((k) => `<button type="button" class="sm" data-act="provider-new" data-preset="${k}">+ ${escapeHtml(PROVIDER_PRESETS[k].name)}</button>`).join("")}<button type="button" class="sm" data-act="provider-new" data-preset="">+ ${t("自定义", "Custom")}</button></div></div>
-  <div class="bd">
-    <form id="provider-form" class="hidden" style="padding:8px 0 16px">
-      <label for="p-id">${t("标识（用于回调地址）", "Id (part of the callback URL)")}</label><input id="p-id" required pattern="[a-z0-9_-]{1,32}" maxlength="32">
-      <label for="p-name">${t("显示名称", "Display name")}</label><input id="p-name" required maxlength="60">
-      <label for="p-auth">Authorize URL</label><input id="p-auth" required type="url">
-      <label for="p-token">Token URL</label><input id="p-token" required type="url">
-      <label for="p-user">Userinfo URL</label><input id="p-user" required type="url">
-      <label for="p-cid">Client ID</label><input id="p-cid" required>
-      <label for="p-secret">Client Secret <small style="font-weight:400;color:var(--sub)">${t("（编辑时留空表示不修改）", "(leave empty to keep it when editing)")}</small></label><input id="p-secret" type="password" autocomplete="off">
-      <label for="p-scopes">${t("权限范围", "Scopes")}</label><input id="p-scopes">
-      <p class="sub" style="margin:10px 0 0">${t("在对方平台登记的回调地址：", "Callback URL to register with the provider:")} <span class="mono" id="p-cb"></span></p>
-      <div style="display:flex;gap:8px;margin-top:14px"><button type="submit" class="pri">${t("保存", "Save")}</button><button type="button" data-act="provider-cancel">${t("取消", "Cancel")}</button></div>
-    </form>
-    ${envRows}${providerRows || (envRows ? "" : `<p class="empty">${t("还没有第三方登录。", "No sign-in providers yet.")}</p>`)}
-  </div>
-</div>
-
-<script>
-(function() {
-  var csrfToken = ${scriptJson(csrfToken)}, origin = ${scriptJson(origin)};
-  var PRESETS = ${scriptJson(PROVIDER_PRESETS)}, EXISTING = ${scriptJson(providerData)}, POLICY = ${scriptJson(policyData)};
-  ${ERROR_SCRIPT}
-  var msg = document.getElementById("msg");
-  function say(text, ok) { msg.textContent = text; msg.className = "alert" + (ok ? " ok" : ""); window.scrollTo(0, 0); }
-  // A client id and a secret shown once: in a box of their own with a copy button each, closed only by
-  // "I have saved it", which reloads the page (so the new app shows in the list). A later message can't cover it.
-  function copyOut(text, b) {
-    var done = function() { b.textContent = L("已复制", "Copied"); setTimeout(function() { b.textContent = L("复制", "Copy"); }, 1500); };
-    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, function() {});
-    else { var ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); done(); } catch (e) {} ta.remove(); }
-  }
-  function showOnce(title, rows) {
-    var ov = document.createElement("div");
-    ov.setAttribute("role", "dialog"); ov.setAttribute("aria-modal", "true");
-    ov.style.cssText = "position:fixed;inset:0;z-index:50;background:rgba(20,20,19,.4);display:flex;align-items:center;justify-content:center;padding:16px";
-    var box = document.createElement("div"); box.className = "card";
-    box.style.cssText = "width:100%;max-width:520px;margin:0;padding:20px;max-height:calc(100vh - 32px);overflow:auto";
-    var h = document.createElement("h2"); h.textContent = title; h.style.cssText = "font-size:17px;margin:0 0 12px"; box.appendChild(h);
-    rows.forEach(function(r) {
-      var lab = document.createElement("div"); lab.textContent = r[0]; lab.style.cssText = "font-size:12.5px;color:var(--sub);margin-top:10px"; box.appendChild(lab);
-      var line = document.createElement("div"); line.style.cssText = "display:flex;gap:8px;align-items:flex-start;margin-top:4px";
-      var v = document.createElement("code"); v.textContent = r[1];
-      v.style.cssText = "flex:1;min-width:0;word-break:break-all;padding:8px 10px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);font:13px/1.5 var(--mono);user-select:all";
-      var c = document.createElement("button"); c.type = "button"; c.className = "sm"; c.textContent = L("复制", "Copy");
-      c.onclick = function() { copyOut(r[1], c); };
-      line.appendChild(v); line.appendChild(c); box.appendChild(line);
-    });
-    var note = document.createElement("p"); note.className = "sub"; note.style.cssText = "margin:14px 0 0";
-    note.textContent = L("密钥只显示这一次，关掉后就看不到了；丢了只能再生成一个新的。", "The secret is shown only now; once this is closed it can't be seen again, only replaced by a new one.");
-    box.appendChild(note);
-    var ok = document.createElement("button"); ok.type = "button"; ok.className = "pri"; ok.textContent = L("我已保存", "I have saved it");
-    ok.style.cssText = "margin-top:16px"; ok.onclick = function() { location.reload(); };
-    box.appendChild(ok); ov.appendChild(box); document.body.appendChild(ov); ok.focus();
-  }
-  async function call(data) {
-    var r = await fetch("/admin/api", { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrfToken }, body: JSON.stringify(data) });
-    var d = {}; try { d = await r.json(); } catch (e) {}
-    if (!r.ok) { say(E(d.error, "操作失败", "That did not work")); return null; }
-    return d;
-  }
-  var $ = function(id) { return document.getElementById(id); };
-  var pf = $("provider-form"), cf = $("client-form"), polf = $("policy-form"), urif = $("uris-form");
-  function ticked(cls) { return Array.prototype.filter.call(document.querySelectorAll("." + cls), function(x) { return x.checked; }).map(function(x) { return x.getAttribute("data-m"); }); }
-  function tick(cls, list) { Array.prototype.forEach.call(document.querySelectorAll("." + cls), function(x) { x.checked = list.indexOf(x.getAttribute("data-m")) >= 0; }); }
-  function fillPolicy(id) {
-    var p = POLICY[id]; if (!p) return;
-    polf.dataset.id = id; $("pol-title").textContent = p.name;
-    $("pol-all").checked = p.allow_all; $("pol-list").value = p.allow_list.join("\\n"); $("pol-url").value = p.allow_url; $("pol-auth").value = ""; $("pol-auth").placeholder = L("留空不修改，填 - 清除", "empty keeps it, - clears it");
-    $("pol-auth-set").textContent = p.has_auth ? L("（已设置）", "(set)") : "";
-    $("pol-lists").style.opacity = p.allow_all ? ".5" : "1";
-    tick("lm-m", p.login_methods); tick("mm-m", p.mfa_methods);
-    Array.prototype.forEach.call(document.getElementsByName("pol-mfa"), function(r) { r.checked = r.value === p.mfa_policy; });
-    $("pol-pk-skip").checked = p.passkey_skips_mfa;
-    Array.prototype.forEach.call(document.getElementsByName("pol-consent"), function(r) { r.checked = r.value === p.consent; });
-    $("pol-trusted-builtin").classList.toggle("hidden", !p.builtin);
-    polf.classList.remove("hidden"); polf.scrollIntoView();
-  }
-  function picked(name) { var r = Array.prototype.filter.call(document.getElementsByName(name), function(x) { return x.checked; })[0]; return r ? r.value : ""; }
-  $("pol-all").onchange = function() { $("pol-lists").style.opacity = this.checked ? ".5" : "1"; };
-  polf.onsubmit = async function(e) {
-    e.preventDefault();
-    var mfa = Array.prototype.filter.call(document.getElementsByName("pol-mfa"), function(r) { return r.checked; })[0];
-    var d = await call({ action: "client-policy", id: polf.dataset.id, allow_all: $("pol-all").checked,
-      allow_list: $("pol-list").value.split(/\\n+/).map(function(s) { return s.trim(); }).filter(Boolean),
-      allow_url: $("pol-url").value.trim(), allow_url_auth: $("pol-auth").value,
-      login_methods: ticked("lm-m"), mfa_policy: mfa ? mfa.value : "off", mfa_methods: ticked("mm-m"), passkey_skips_mfa: $("pol-pk-skip").checked,
-      consent: picked("pol-consent") || "always" });
-    if (d) location.reload();
-  };
-  function fillUris(id) {
-    var p = POLICY[id]; if (!p) return;
-    urif.dataset.id = id; $("uris-title").textContent = p.name;
-    $("uris-list").value = p.redirect_uris.join("\\n");
-    $("uris-fucf").classList.toggle("hidden", !p.fucf);
-    urif.classList.remove("hidden"); urif.scrollIntoView(); $("uris-list").focus();
-  }
-  urif.onsubmit = async function(e) {
-    e.preventDefault();
-    var d = await call({ action: "client-update", id: urif.dataset.id, redirect_uris: $("uris-list").value.split(/\\s+/).filter(Boolean) });
-    if (d) location.reload();
-  };
-  function fillProvider(v, editing) {
-    $("p-id").value = v.id || ""; $("p-id").readOnly = !!editing;
-    $("p-name").value = v.name || ""; $("p-auth").value = v.authorize_url || ""; $("p-token").value = v.token_url || "";
-    $("p-user").value = v.userinfo_url || ""; $("p-cid").value = v.client_id || ""; $("p-secret").value = "";
-    $("p-secret").required = !editing; $("p-scopes").value = v.scopes || "";
-    $("p-cb").textContent = origin + "/login/oauth/" + ($("p-id").value || "<id>") + "/callback";
-    pf.dataset.editing = editing ? "1" : ""; pf.classList.remove("hidden"); $("p-id").focus();
-  }
-  $("p-id").oninput = function() { $("p-cb").textContent = origin + "/login/oauth/" + (this.value || "<id>") + "/callback"; };
-  pf.onsubmit = async function(e) {
-    e.preventDefault();
-    var d = await call({ action: "provider-save", editing: !!pf.dataset.editing, id: $("p-id").value.trim(), name: $("p-name").value.trim(),
-      authorize_url: $("p-auth").value.trim(), token_url: $("p-token").value.trim(), userinfo_url: $("p-user").value.trim(),
-      client_id: $("p-cid").value.trim(), client_secret: $("p-secret").value, scopes: $("p-scopes").value.trim() });
-    if (d) location.reload();
-  };
-  cf.onsubmit = async function(e) {
-    e.preventDefault();
-    // pressed once: a second press while it runs would make a second app
-    var sb = cf.querySelector('button[type="submit"]');
-    if (sb.disabled) return;
-    sb.disabled = true;
-    var d;
-    try { d = await call({ action: "client-create", name: $("c-name").value.trim(), redirect_uris: $("c-uris").value.split(/\\s+/).filter(Boolean),
-      scopes: $("c-scopes").value.trim(), confidential: $("c-secret").checked, consent: picked("c-consent") || "always" }); }
-    finally { sb.disabled = false; }
-    if (!d) return;
-    cf.classList.add("hidden"); cf.reset();
-    if (!d.client_secret) { location.reload(); return; }
-    showOnce(L("应用已创建", "App created"), [["Client ID", d.client_id], ["Client Secret", d.client_secret]]);
-  };
-  document.addEventListener("click", async function(e) {
-    var b = e.target.closest && e.target.closest("[data-act]");
-    if (!b) return;
-    var act = b.getAttribute("data-act"), id = b.getAttribute("data-id");
-    if (act === "registration") { if (await call({ action: "registration", value: b.getAttribute("data-value") })) location.reload(); }
-    else if (act === "role") {
-      var admin = b.getAttribute("data-role") === "admin";
-      if (confirm(admin ? L("把这个用户设为管理员？", "Make this user an administrator?") : L("取消这个用户的管理员身份？", "Remove this user's administrator role?")))
-        if (await call({ action: "role", id: id, role: b.getAttribute("data-role") })) location.reload();
-    }
-    else if (act === "policy-edit") fillPolicy(id);
-    else if (act === "policy-cancel") polf.classList.add("hidden");
-    else if (act === "email-verify") { if (await call({ action: "email-verify", id: id, email: b.getAttribute("data-email"), verified: b.getAttribute("data-v") === "1" })) location.reload(); }
-    else if (act === "email-remove") { if (confirm(L("删除这个邮箱？如果它是主要邮箱，会换成这个用户的另一个邮箱。", "Remove this address? If it is the primary one, another of the user's addresses takes its place."))) if (await call({ action: "email-remove", id: id, email: b.getAttribute("data-email") })) location.reload(); }
-    else if (act === "email-add") { var em = prompt(L("要添加的邮箱（会标为已验证，请先确认它属于这个用户）", "Address to add (it is marked verified: make sure it is this user's)")); if (em && em.trim()) if (await call({ action: "email-add", id: id, email: em.trim() })) location.reload(); }
-    else if (act === "user-reset-mfa") { if (confirm(L("关闭这个用户的两步验证？他们可以之后重新设置。", "Turn off this user's two-step verification? They can set it up again."))) if (await call({ action: "user-reset-mfa", id: id })) location.reload(); }
-    else if (act === "uris-edit") fillUris(id);
-    else if (act === "uris-cancel") urif.classList.add("hidden");
-    else if (act === "client-new") { cf.classList.remove("hidden"); $("c-name").focus(); }
-    else if (act === "client-cancel") cf.classList.add("hidden");
-    else if (act === "client-skips-clear") { if (confirm(L("清除这个应用在所有浏览器上记住的授权？之后每个人登录它都会重新询问。", "Clear what every browser remembered for this app? Everyone is asked again next time."))) { if (await call({ action: "client-skips-clear", id: id })) location.reload(); } }
-    else if (act === "client-secret-reset") { if (confirm(L("生成新的 Client Secret？旧的会立即失效，用它的应用要换成新的。", "Make a new client secret? The old one stops working at once; the app must be given the new one."))) { var r = await call({ action: "client-secret-reset", id: id }); if (r) showOnce(L("新的 Client Secret", "New client secret"), [["Client ID", id], ["Client Secret", r.client_secret]]); } }
-    else if (act === "client-delete") { if (confirm(L("删除这个应用？使用它的登录会立即失效。", "Delete this app? Sign-ins through it stop working at once."))) if (await call({ action: "client-delete", id: id })) location.reload(); }
-    else if (act === "provider-new") { var pre = PRESETS[b.getAttribute("data-preset")] || {}; fillProvider(Object.assign({ id: b.getAttribute("data-preset") || "" }, pre), false); }
-    else if (act === "provider-edit") fillProvider(EXISTING[id] || {}, true);
-    else if (act === "provider-cancel") pf.classList.add("hidden");
-    else if (act === "provider-toggle") { if (await call({ action: "provider-toggle", id: id, enabled: b.getAttribute("data-on") === "1" })) location.reload(); }
-    else if (act === "provider-trust-email") { if (b.getAttribute("data-on") !== "1" || confirm(L("只有这个登录方确实核实过用户的邮箱时才打开：打开后它给的邮箱会匹配应用白名单和 Access 的邮箱规则。", "Turn this on only if the provider really checks its users' addresses: the addresses it gives will then match app allowlists and Access email rules."))) { if (await call({ action: "provider-trust-email", id: id, trust: b.getAttribute("data-on") === "1" })) location.reload(); } }
-    else if (act === "provider-delete") { if (confirm(L("删除这个第三方登录？已绑定的账户会失去这种登录方式。", "Delete this provider? Linked accounts lose this way of signing in."))) if (await call({ action: "provider-delete", id: id })) location.reload(); }
-  });
-})();
-</script>
-`;
-  return renderShell("管理 Admin", body, { wide: true });
-}
-
 async function requireAdmin(request, env) {
   const session = await getSession(request, env);
   if (!session) return { error: jsonResponse({ error: "login_required" }, 401) };
@@ -2479,35 +2150,6 @@ async function requireAdmin(request, env) {
   const ruled = await strictGate(request, env, session);
   if (ruled) return { error: await ownCallStopped(request, env, session, ruled, "/admin") };
   return { session };
-}
-
-async function handleAdminPage(request, env, url) {
-  const session = await getSession(request, env);
-  if (!session) return Response.redirect(url.origin + "/login?return_to=%2Fadmin", 302);
-  if (session.user.role !== "admin") return htmlResponse(renderShell("Admin", `<div class="login"><h1>${t("需要管理员权限", "Administrators only")}</h1><p class="sub">${t("你的账户不是管理员。", "Your account is not an administrator.")}</p><a class="btn" href="/account">${t("返回我的账户", "Back to my account")}</a></div>`), 403);
-  const ruled = await strictGate(request, env, session);
-  if (ruled) return ownPageStopped(request, env, url, session, ruled, "/admin", true);
-  const users = ((await env.AUTH_DB.prepare("SELECT * FROM users ORDER BY created_at").all()).results) || [];
-  const byUser = {};
-  const allEmails = await env.AUTH_DB.prepare("SELECT user_id, email, verified, source, created_at FROM user_emails ORDER BY created_at, email").all().catch(() => null);
-  for (const r of (allEmails && allEmails.results) || []) (byUser[r.user_id] = byUser[r.user_id] || []).push(Object.assign({}, r, { verified: Number(r.verified) === 1 }));
-  for (const u of users) {
-    u.emails = byUser[u.id] || [];
-    u.verified_emails = u.emails.filter((e) => e.verified).map((e) => e.email);
-  }
-  const clients = ((await env.AUTH_DB.prepare("SELECT * FROM oauth_clients ORDER BY created_at").all()).results) || [];
-  const providers = ((await env.AUTH_DB.prepare("SELECT id, name, authorize_url, token_url, userinfo_url, client_id, scopes, enabled FROM oauth_providers ORDER BY created_at").all()).results) || [];
-  const dbIds = new Set(providers.map((p) => p.id));
-  const envProviders = (await listConfiguredOAuthProviders(env)).filter((p) => !dbIds.has(p.id));
-  return htmlResponse(renderAdminPage({
-    me: session.user, users, clients, providers, envProviders, signInProviders: await listConfiguredOAuthProviders(env),
-    trustedEmail: (((await env.AUTH_DB.prepare("SELECT key FROM settings WHERE key LIKE 'trust_email:%' AND value = '1'").all().catch(() => null)) || {}).results || []).map((r) => String(r.key).slice("trust_email:".length)),
-    registration: (await registrationOpen(env)) ? "open" : "closed",
-    csrfToken: session.sess.csrf_token || "", origin: url.origin,
-    skipCounts: Object.fromEntries((((await env.AUTH_DB.prepare("SELECT client_id, COUNT(*) AS n FROM consent_skips WHERE expires_at > ? GROUP BY client_id")
-      .bind(Math.floor(Date.now() / 1000)).all().catch(() => null)) || {}).results || []).map((r) => [r.client_id, Number(r.n)])),
-    qrRequests: (await qrCodesOf(env, session.user.id)).length ? await qrWaiting(env, session.user.id) : null,
-  }));
 }
 
 function validUrl(v, allowLocalHttp) {
@@ -2732,6 +2374,12 @@ async function handleAdminApi(request, env, url) {
       await db.prepare("DELETE FROM user_emails WHERE user_id = ? AND email = ?").bind(id, email).run();
       if (normEmail(user.email) === email) return jsonResponse({ ok: true, primary: await repickPrimary(env, id) });
       return jsonResponse({ ok: true });
+    }
+    // anybody's fixed sign-in code stops working; `sessions`: what it opened ends too
+    case "qr-code-revoke": {
+      const code = await db.prepare("SELECT user_id FROM qr_codes WHERE id = ?").bind(id).first().catch(noTable);
+      if (!code) return jsonResponse({ error: "qr_code_gone" }, 404);
+      return jsonResponse({ ok: true, ended: await revokeCode(env, code.user_id, id, body.sessions === true) });
     }
     // every browser's remembered yes to this app: gone, so all are asked again
     case "client-skips-clear": {
@@ -4090,17 +3738,6 @@ function adminsUnlisted(c, admins) {
 
 const ADMIN_HINT_ZH = "名单里没有管理员，不过管理员不受名单限制，仍然可以登录";
 const ADMIN_HINT_EN = "No administrator is on the list; administrators still get in, the list does not apply to them";
-
-function policySummary(c, admins = []) {
-  const p = clientPolicy(c);
-  const who = p.allowAll
-    ? t("所有注册用户", "Everybody with an account")
-    : t(`白名单 ${p.allowList.length} 项${p.allowUrl ? " + 应用提供的名单" : ""}`, `${p.allowList.length} listed${p.allowUrl ? " + the app's list" : ""}`);
-  const mfa = { off: t("两步验证：用户自选", "Second step: user's choice"), if_present: t("两步验证：有则验证", "Second step: if set up"), required: t("两步验证：强制", "Second step: required") }[p.mfa];
-  const ways = p.loginMethods.length ? t(`登录方式：${p.loginMethods.join("、")}`, `Sign-in: ${p.loginMethods.join(", ")}`) : t("登录方式：全部", "Sign-in: any");
-  const hint = adminsUnlisted(c, admins) ? `<br><small class="admin-hint" style="color:var(--warn,#b7791f)">${t(ADMIN_HINT_ZH, ADMIN_HINT_EN)}</small>` : "";
-  return `<small>${who} · ${ways} · ${mfa}${p.passkeySkips ? "" : " · " + t("通行密钥也需两步", "passkeys need it too")}</small>${hint}`;
-}
 
 // ---- OAuth2 / OIDC Core Logic ----
 
@@ -5896,6 +5533,43 @@ async function dropCodeSessions(env, sessions, userId, codeId, before) {
   return mine.length;
 }
 
+// The requests under way with a code, called off (tries full: not refused).
+// `only`: which of them.
+const callOffCode = (db, id, userId, only = "") => db.prepare(`UPDATE qr_logins SET status = 'refused', tries = ? WHERE code_id = ? AND user_id = ? AND status IN ('scanned', 'approved') ${only}`).bind(QR_TRIES, id, userId);
+
+// `before`: SQL for made_before. (Not taken from the code's row being there:
+// it may be gone since this node last heard, and its sessions not.) The rows
+// are kept for as long as a token from before can be used.
+const endCode = (db, id, userId, before, now = nowSec()) => [
+  db.prepare("DELETE FROM qr_ended WHERE ended_at < ?").bind(now - REFRESH_TTL - 86400),
+  db.prepare(`INSERT INTO qr_ended (code_id, user_id, made_before, ended_at) VALUES (?1, ?2, ${before}, ?3)
+    ON CONFLICT (code_id) DO UPDATE SET made_before = max(made_before, excluded.made_before), ended_at = excluded.ended_at`).bind(id, userId, now),
+];
+
+// what is ended is over by then: their entries are tidied up as far as that
+// goes, and how many there were is only told (null: not known)
+async function tidyCode(env, id, userId, before) {
+  try {
+    return await dropCodeSessions(env, await sessionEntries(env, userId), userId, id, before === null
+      ? Number((await qrReadPrimary(env, "SELECT made_before FROM qr_ended WHERE code_id = ?", id)).made_before) : before);
+  } catch (_) {
+    return null;
+  }
+}
+
+// A user's code stops working, for its owner or an administrator; with
+// `ending`, what it opened ends too. How many sessions that were.
+async function revokeCode(env, userId, id, ending) {
+  const db = env.AUTH_DB;
+  await db.batch([
+    ...(ending ? endCode(db, id, userId, String(QR_ALL_PICTURES)) : []),
+    db.prepare("DELETE FROM qr_codes WHERE id = ? AND user_id = ?").bind(id, userId),
+    callOffCode(db, id, userId),
+    db.prepare("DELETE FROM qr_uses WHERE code_id = ? AND user_id = ?").bind(id, userId),
+  ]);
+  return ending ? tidyCode(env, id, userId, QR_ALL_PICTURES) : 0;
+}
+
 // POST /account/qr/create {name, days, uses, auto}, /auto {id, on}, /renew
 // {id}, /revoke {id}; /renew-all and /revoke-all {id} also end the sessions
 // opened with the picture that stops working. (Addresses of their own: a node
@@ -5910,8 +5584,6 @@ async function handleQrCodes(request, env, url, action) {
   const userId = session.user.id;
   const now = nowSec();
   const db = env.AUTH_DB;
-  // (`only`: which of the requests under way; tries full: called off, not refused)
-  const drop = (id, only = "") => db.prepare(`UPDATE qr_logins SET status = 'refused', tries = ? WHERE code_id = ? AND user_id = ? AND status IN ('scanned', 'approved') ${only}`).bind(QR_TRIES, id, userId);
   const answer = (id, secret, name, auto, more = {}) => jsonResponse(Object.assign({ ok: true, id, name, auto, address: `${url.origin}/qr/k#${id}.${secret}` }, more));
   if (action === "create") {
     const name = String(body.name || "").trim().slice(0, 40);
@@ -5931,39 +5603,12 @@ async function handleQrCodes(request, env, url, action) {
     const [r] = await db.batch([
       db.prepare("UPDATE qr_codes SET auto = ? WHERE id = ? AND user_id = ?").bind(body.on ? 1 : 0, id, userId),
       // off: one let in without a yes and not collected yet is not let in
-      ...(body.on ? [] : [drop(id, "AND status = 'approved' AND approver IS NULL")]),
+      ...(body.on ? [] : [callOffCode(db, id, userId, "AND status = 'approved' AND approver IS NULL")]),
     ]);
     return changed(r) ? jsonResponse({ ok: true, auto: body.on }) : jsonResponse({ error: "qr_code_gone" }, 404);
   }
   const ending = action.endsWith("-all");
-  // `before`: SQL for made_before. (Not taken from the code's row being there:
-  // it may be gone since this node last heard, and its sessions not.) The rows
-  // are kept for as long as a token from before can be used.
-  const end = (before) => [
-    db.prepare("DELETE FROM qr_ended WHERE ended_at < ?").bind(now - REFRESH_TTL - 86400),
-    db.prepare(`INSERT INTO qr_ended (code_id, user_id, made_before, ended_at) VALUES (?1, ?2, ${before}, ?3)
-      ON CONFLICT (code_id) DO UPDATE SET made_before = max(made_before, excluded.made_before), ended_at = excluded.ended_at`).bind(id, userId, now),
-  ];
-  // what is ended is over by then: their entries are tidied up as far as that
-  // goes, and how many there were is only told (null: not known)
-  const tidy = async (before) => {
-    try {
-      return await dropCodeSessions(env, await sessionEntries(env, userId), userId, id, before === null
-        ? Number((await qrReadPrimary(env, "SELECT made_before FROM qr_ended WHERE code_id = ?", id)).made_before) : before);
-    } catch (_) {
-      return null;
-    }
-  };
-  if (action.startsWith("revoke")) {
-    const steps = [
-      ...(ending ? end(String(QR_ALL_PICTURES)) : []),
-      db.prepare("DELETE FROM qr_codes WHERE id = ? AND user_id = ?").bind(id, userId),
-      drop(id),
-      db.prepare("DELETE FROM qr_uses WHERE code_id = ? AND user_id = ?").bind(id, userId),
-    ];
-    await db.batch(steps);
-    return jsonResponse({ ok: true, ended: ending ? await tidy(QR_ALL_PICTURES) : 0 });
-  }
+  if (action.startsWith("revoke")) return jsonResponse({ ok: true, ended: await revokeCode(env, userId, id, ending) });
   // renewed: another secret, the same limits counted from now
   const secret = randomToken(24);
   const life = Number(code.expires_at) ? Number(code.expires_at) - Number(code.created_at) : 0;
@@ -5971,11 +5616,11 @@ async function handleQrCodes(request, env, url, action) {
     // (never the same moment twice: it tells one picture from the next)
     db.prepare("UPDATE qr_codes SET secret_hash = ?, created_at = max(created_at + 1, ?), expires_at = ?, uses = 0 WHERE id = ? AND user_id = ?")
       .bind(await qrSecretHash(secret), now, life ? now + life : 0, id, userId),
-    drop(id),
-    ...(ending ? end("coalesce((SELECT created_at FROM qr_codes WHERE id = ?1), 0)") : []),
+    callOffCode(db, id, userId),
+    ...(ending ? endCode(db, id, userId, "coalesce((SELECT created_at FROM qr_codes WHERE id = ?1), 0)") : []),
   ]);
   if (!changed(r)) return jsonResponse({ error: "qr_code_gone" }, 404);
-  return answer(id, secret, code.name, code.auto, { ended: ending ? await tidy(null) : 0 });
+  return answer(id, secret, code.name, code.auto, { ended: ending ? await tidyCode(env, id, userId, null) : 0 });
 }
 
 // Whose account it will be, for whoever holds the code: enough to know one's own.
@@ -6860,6 +6505,830 @@ const QR_CODES_SCRIPT = `
   })();
 `;
 
+// <admin-pages>
+//
+// Each tab is a page with an address of its own, and so is each user, app and
+// provider; what a list is narrowed to and sorted by stands in the address
+// too, so reload, back and a passed-on link show the same. The database does
+// the narrowing: a page holds the rows it shows and no others. Nothing that
+// is a secret (a hash, a session's id, an Authorization value) is written
+// into a page. Every change still goes through POST /admin/api.
+
+const ICON = (d) => `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const ADMIN_TABS = [
+  ["users", "/admin/users", "用户", "Users", ICON('<circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5c.8-3.4 3.6-5 7-5s6.2 1.6 7 5"/>')],
+  ["apps", "/admin/apps", "应用", "Apps", ICON('<rect x="4" y="5" width="16" height="14" rx="2.5"/><path d="M4 9.5h16"/>')],
+  ["providers", "/admin/providers", "第三方登录", "Sign-in providers", ICON('<path d="M10 7H7.5a5 5 0 0 0 0 10H10M14 7h2.5a5 5 0 0 1 0 10H14M8.5 12h7"/>')],
+  ["qr-codes", "/admin/qr-codes", "授权二维码", "Sign-in codes", ICON('<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2v2M20 14v2M14 20h2M20 20h-1"/>')],
+  ["registration", "/admin/registration", "注册", "Registration", ICON('<circle cx="10" cy="8.5" r="3.5"/><path d="M3.5 19.5c.7-3.4 3.3-5 6.5-5 1.3 0 2.5.3 3.5.8M18 14v6M15 17h6"/>')],
+];
+const ADMIN_PER = [10, 25, 50, 100];
+const ADMIN_PER_DEFAULT = 25;
+
+const ADMIN_CSS = `
+main.admin{width:min(78rem,100%);display:grid;grid-template-columns:188px minmax(0,1fr);gap:0 32px;align-items:start;padding:32px 24px 64px}
+.side{position:sticky;top:24px}
+.side nav{display:grid;gap:2px}
+.side a{display:flex;align-items:center;gap:10px;height:36px;padding:0 12px;border-radius:9px;color:var(--sub);font-weight:500;white-space:nowrap}
+.side a:hover{background:var(--hover);color:var(--strong);text-decoration:none}
+.side a[aria-current]{background:var(--tint);color:var(--strong)}
+.side a[aria-current] svg{color:var(--clay-hover)}
+.side svg{flex:none}
+.side a:focus-visible,.tw a:focus-visible,.crumb:focus-visible,.pages a:focus-visible,select:focus-visible{outline:2px solid var(--clay-dark);outline-offset:2px}
+.pane{min-width:0}
+.pane>.head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;margin-bottom:18px}
+.pane>.head>:first-child,.pane>.head .who>div{min-width:0}
+.pane>.head h1{overflow-wrap:anywhere;margin:0}
+.pane>.head .sub{margin:4px 0 0}
+.crumb{display:inline-block;margin-bottom:8px;font-size:13px}
+.acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.filters{display:flex;flex-wrap:wrap;gap:8px;padding:14px 20px;border-bottom:1px solid var(--hairline)}
+.filters .find{display:flex;gap:8px;flex:1 1 100%;min-width:0}
+.filters input{flex:1;min-width:0;height:36px}
+.filters select{width:auto;max-width:100%;height:36px;font-size:13.5px}
+.filters select.set{border-color:var(--clay-dark);color:var(--strong)}
+.filters .clear{align-self:center;font-size:13px;padding:0 4px}
+.tw{container-type:inline-size}
+.tw table{width:100%;border-collapse:collapse;font-size:13.5px}
+.tw th{padding:10px 12px;text-align:left;font-weight:500;font-size:12.5px;color:var(--sub);border-bottom:1px solid var(--hairline);white-space:nowrap}
+.tw th a{color:inherit}.tw th a:hover{color:var(--strong);text-decoration:none}
+.tw th[aria-sort] a{color:var(--strong)}
+.tw td{padding:11px 12px;border-bottom:1px solid var(--hairline);vertical-align:middle}
+.tw tr>:first-child{padding-left:20px}.tw tr>:last-child{padding-right:20px}
+.tw tbody tr[data-href]{cursor:pointer}
+.tw tbody tr[data-href]:hover td{background:var(--hover)}
+.tw td small{display:block;color:var(--sub);font-size:12.5px;overflow-wrap:anywhere}
+.tw td .who{gap:10px;min-width:0}.tw td .who>span:last-child{min-width:0;overflow-wrap:anywhere}
+.tw .avatar{width:32px;height:32px;font-size:14px}
+.tw td a.name{color:var(--strong);font-weight:500}
+.tags{display:flex;flex-wrap:wrap;gap:4px}.tags .tag{white-space:normal;overflow-wrap:anywhere}
+.nil{color:var(--placeholder)}
+.nw{white-space:nowrap}
+.pages{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 16px;padding:12px 20px;font-size:13px;color:var(--sub)}
+.pages .per{display:flex;align-items:center;gap:8px;margin:0;font-weight:400;color:var(--sub)}
+.pages .per select{width:auto;height:32px;font-size:13px}
+.pages .nums{display:flex;flex-wrap:wrap;gap:4px}
+.pages .nums>*{display:grid;place-items:center;min-width:32px;height:32px;padding:0 8px;border-radius:8px;color:var(--fg)}
+.pages .nums a:hover{background:var(--hover);text-decoration:none}
+.pages .nums [aria-current]{background:var(--tint);color:var(--strong);font-weight:500}
+.pages .nums .off{color:var(--placeholder)}
+.kv{display:grid;grid-template-columns:minmax(7rem,auto) minmax(0,1fr);gap:10px 20px;margin:0;padding:14px 0;font-size:13.5px}
+.kv{align-items:baseline}.kv .sm{height:28px;padding:0 10px;font-size:12.5px}.kv dt{color:var(--sub)}.kv dd{margin:0;overflow-wrap:anywhere}
+.card .hd small,.card .note{display:block;color:var(--sub);font-size:12.5px}
+.card form.f{padding:4px 0 18px}
+.card form.f h3,.card h3{margin:20px 0 2px;font-size:13.5px;font-weight:500;color:var(--strong)}
+.card form.f .acts{margin-top:18px}
+.card form.f .alert{margin:16px 0 0}
+.card form.f .acts.line{flex-wrap:nowrap;margin:0}.line input{min-width:0;height:36px}
+.row>:first-child{min-width:0}.row .acts{justify-content:flex-end;flex:none;max-width:100%}
+textarea{width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);color:var(--fg);font:13px/1.5 var(--mono)}
+textarea:focus{outline:1px solid var(--clay-dark);outline-offset:2px;border-color:var(--clay-dark)}
+.dim{opacity:.5}
+.secret{display:flex;gap:8px;align-items:flex-start;margin:4px 0 12px}
+.secret code{flex:1;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);font:13px/1.5 var(--mono);word-break:break-all;-webkit-user-select:all;user-select:all}
+.hint{color:var(--warn,#b7791f)!important}
+.seg{width:200px;margin:0;flex:none}
+@container (max-width:820px){
+  .tw thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);visibility:hidden}
+  .tw table,.tw tbody,.tw tr,.tw td{display:block}
+  .tw tr{padding:12px 20px;border-bottom:1px solid var(--hairline)}
+  .tw tbody tr[data-href]:hover{background:var(--hover)}
+  .tw td,.tw tr>:first-child,.tw tr>:last-child{display:grid;grid-template-columns:7.5rem minmax(0,1fr);gap:12px;align-items:baseline;padding:3px 0;border:0}
+  .tw td::before{content:attr(data-hz);color:var(--sub);font-size:12.5px}
+  html[data-lang=en] .tw td::before{content:attr(data-he)}
+  .tw tr>:first-child{display:block;padding-bottom:6px}.tw tr>:first-child::before{content:none}
+}
+@media (max-width:1000px){main.admin{grid-template-columns:172px minmax(0,1fr);gap:0 20px;padding:24px 16px 56px}.side svg{display:none}}
+@media (max-width:640px),(max-width:820px) and (orientation:portrait){
+  main.admin{display:block;padding:0 16px 56px}
+  .side{position:static;margin:0 -16px 20px;border-bottom:1px solid var(--hairline)}
+  .side nav{display:flex;gap:0;padding:0 8px;overflow-x:auto;scrollbar-width:none}
+  .side nav::-webkit-scrollbar{display:none}
+  .side a{flex:none;height:46px;padding:0 12px;border-radius:0;box-shadow:inset 0 -2px transparent}
+  .side a:hover,.side a[aria-current]{background:none}
+  .side a[aria-current]{box-shadow:inset 0 -2px var(--clay)}
+  .side a:focus-visible{outline-offset:-3px}
+  .filters select{flex:1 1 calc(50% - 4px);min-width:0}
+  .filters input,.filters select,.pages .per select,.pane input,.pane textarea{font-size:16px}
+}
+@media (min-width:1110px){.filters .narrow{display:none}}
+@media (max-width:520px){.filters,.pages{padding-left:16px;padding-right:16px}.card>.hd,.card>.bd{padding-left:16px;padding-right:16px}.card>.hd{flex-wrap:wrap}.tw tr{padding-left:16px;padding-right:16px}
+  .pane .row{flex-wrap:wrap}.kv{grid-template-columns:1fr;gap:2px}.kv dd{margin-bottom:10px}}
+`;
+
+// Text for a place that takes no markup (an option, a placeholder, a label):
+// Chinese in the page, put into the reader's language by the page's script.
+const both = (zh, en) => `data-zh="${escapeHtml(zh)}" data-en="${escapeHtml(en)}"`;
+const optionTag = (value, zh, en, now) => `<option value="${escapeHtml(value)}" ${both(zh, en)}${String(value) === String(now) ? " selected" : ""}>${escapeHtml(zh)}</option>`;
+const day = (sec) => (Number(sec) ? `<time class="nw" data-day="${Number(sec)}">${fmtDate(sec)}</time>` : `<span class="nil">${t("没有", "none")}</span>`);
+const minute = (sec) => (Number(sec) ? `<span class="nw">${fmtDateTime(sec)}</span>` : `<span class="nil">${t("没有", "none")}</span>`);
+const copyButton = (text) => `<button type="button" class="ghost sm" data-copy="${escapeHtml(text)}">${t("复制", "Copy")}</button>`;
+const nameOf = (u) => String(u.name || u.username || u.email || u.id || "");
+const initial = (s) => escapeHtml(([...String(s).trim()][0] || "?").toUpperCase());
+const waysText = { password: ["密码", "Password"], passkey: ["通行密钥", "Passkey"], qr: ["扫码", "QR code"], oauth: ["任何第三方登录", "Any provider"], totp: ["验证器应用", "Authenticator app"] };
+
+// What an address asks of a list: `q`, one of the values given for each
+// filter, the order, the page. Anything else in it counts as not given.
+function listAsked(url, filters, sorts) {
+  const p = url.searchParams, f = { q: (p.get("q") || "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 100) };
+  for (const [k, ok] of Object.entries(filters)) {
+    const v = p.get(k) || "";
+    f[k] = (typeof ok === "function" ? ok(v) : ok.includes(v)) ? v : "";
+  }
+  f.sort = sorts.includes(p.get("sort")) ? p.get("sort") : sorts[0];
+  f.per = ADMIN_PER.includes(Number(p.get("per"))) ? Number(p.get("per")) : ADMIN_PER_DEFAULT;
+  f.page = Math.min(1e6, Math.max(1, Math.floor(Number(p.get("page"))) || 1));
+  f.first = sorts[0];
+  f.narrowed = !!f.q || Object.keys(filters).some((k) => f[k]);
+  return f;
+}
+
+// The address of the same list with some of that changed (from its first page).
+function listHref(base, f, change = {}) {
+  const now = Object.assign({}, f, { page: 1 }, change);
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(now)) {
+    if (["first", "narrowed"].includes(k) || !v || (k === "sort" && v === f.first) || (k === "per" && v === ADMIN_PER_DEFAULT) || (k === "page" && v === 1)) continue;
+    p.set(k, String(v));
+  }
+  const s = p.toString();
+  return base + (s ? "?" + s : "");
+}
+
+// A LIKE pattern for text anywhere in a value (used with ESCAPE '\').
+const likeArg = (q) => "%" + q.replace(/[\\%_]/g, "\\$&") + "%";
+const marks = (list) => list.map(() => "?").join(", ");
+// Whether this copy of the database has what `sql` reads (a table or a column a
+// newer version added may still be on its way here).
+const has = (db, sql) => db.prepare(sql).first().then(() => true, () => false);
+const rowsOf = async (statement) => ((await statement.all()) || {}).results || [];
+
+// One page of `from` narrowed by `where`: how many there are, and its rows.
+// (`f.page` past the end becomes the last one.)
+async function listPage(db, f, { columns, from, where, args, order }) {
+  const cond = where.length ? " WHERE " + where.map((w) => `(${w})`).join(" AND ") : "";
+  const n = await db.prepare(`SELECT COUNT(*) AS n FROM ${from}${cond}`).bind(...args).first();
+  const total = Number(n && n.n) || 0;
+  f.page = Math.min(f.page, Math.max(1, Math.ceil(total / f.per)));
+  const rows = total ? await rowsOf(db.prepare(`SELECT ${columns} FROM ${from}${cond} ORDER BY ${order} LIMIT ? OFFSET ?`)
+    .bind(...args, f.per, (f.page - 1) * f.per)) : [];
+  return { total, rows };
+}
+
+function filterBar(base, f, find, selects) {
+  return `<form class="filters" data-filters role="search" action="${base}" method="get">
+    <span class="find"><input type="search" name="q" value="${escapeHtml(f.q)}" maxlength="100" autocomplete="off" spellcheck="false" ${both(find[0], find[1])} placeholder="${escapeHtml(find[0])}"><button type="submit" class="sm" style="height:36px">${t("搜索", "Search")}</button></span>
+    ${selects.map(([name, options, label, cls = ""]) => `<select name="${name}" ${both(label[0], label[1])} class="${cls}${name !== "sort" && f[name] ? " set" : ""}" autocomplete="off">${options.map((o) => optionTag(o[0], o[1], o[2], f[name])).join("")}</select>`).join("\n    ")}
+    ${f.per !== ADMIN_PER_DEFAULT ? `<input type="hidden" name="per" value="${f.per}">` : ""}
+    ${f.narrowed ? `<a class="clear" href="${listHref(base, { first: f.first, sort: f.sort, per: f.per })}">${t("清除筛选", "Clear")}</a>` : ""}
+  </form>`;
+}
+
+// `cols`: [zh, en, the orders that sort by it upwards and downwards, the one a
+// press on its head gives first].
+function listTable(base, f, cols, rows, href) {
+  const head = cols.map(([zh, en, rising, falling, first = rising]) => {
+    if (!rising) return `<th scope="col">${t(zh, en)}</th>`;
+    const up = f.sort === rising, on = up || f.sort === falling;
+    return `<th scope="col"${on ? ` aria-sort="${up ? "ascending" : "descending"}"` : ""}><a href="${escapeHtml(listHref(base, f, { sort: !on ? first : up ? falling : rising }))}">${t(zh, en)}${on ? (up ? " ↑" : " ↓") : ""}</a></th>`;
+  }).join("");
+  const body = rows.map((r) => `<tr${href(r) ? ` data-href="${escapeHtml(href(r))}"` : ""}>${r.cells.map((c, i) => `<td data-hz="${escapeHtml(cols[i][0])}" data-he="${escapeHtml(cols[i][1])}"><div>${c}</div></td>`).join("")}</tr>`).join("");
+  return `<div class="tw"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function pager(base, f, total) {
+  const last = Math.max(1, Math.ceil(total / f.per)), from = (f.page - 1) * f.per + 1, to = Math.min(total, f.page * f.per);
+  const near = [...new Set([1, f.page - 1, f.page, f.page + 1, last])].filter((n) => n >= 1 && n <= last).sort((a, b) => a - b);
+  const nums = [];
+  near.forEach((n, i) => {
+    if (i && n - near[i - 1] === 2) nums.push(n - 1);
+    else if (i && n - near[i - 1] > 2) nums.push(0);
+    nums.push(n);
+  });
+  const to_ = (n, text, zh, en) => (n >= 1 && n <= last && n !== f.page
+    ? `<a href="${escapeHtml(listHref(base, f, { page: n }))}" ${both(zh, en)}>${text}</a>`
+    : `<span class="off" aria-hidden="true">${text}</span>`);
+  return `<div class="pages"><span role="status">${t(`第 ${from} 到 ${to} 个，共 ${total} 个`, `${from} to ${to} of ${total}`)}</span>
+    <label class="per">${t("每页", "Per page")} <select data-per autocomplete="off">${ADMIN_PER.map((n) => `<option value="${escapeHtml(listHref(base, f, { per: n }))}"${n === f.per ? " selected" : ""}>${n}</option>`).join("")}</select></label>
+    ${last > 1 ? `<nav class="nums" ${both("翻页", "Pages")}>${to_(f.page - 1, "‹", "上一页", "Previous page")}${nums.map((n) => (!n ? '<span class="off" aria-hidden="true">…</span>' : n === f.page ? `<span aria-current="page">${n}</span>` : to_(n, String(n), `第 ${n} 页`, `Page ${n}`))).join("")}${to_(f.page + 1, "›", "下一页", "Next page")}</nav>` : ""}</div>`;
+}
+
+const listCard = (base, f, total, bar, table, none) => `<div class="card">${bar}${total ? table + pager(base, f, total)
+  : `<p class="empty" style="padding:28px 20px">${f.narrowed ? t("没有符合条件的，换个词或清除筛选试试。", "Nothing matches. Try another word or clear the filters.") : t(none[0], none[1])}</p>`}</div>`;
+
+const adminHead = (zh, en, sub = "", acts = "") => `<div class="head"><div><h1>${t(zh, en)}</h1>${sub ? `<p class="sub">${sub}</p>` : ""}</div>${acts ? `<div class="acts">${acts}</div>` : ""}</div>`;
+// to the page of the panel that has what is not set here (none: not fucf's own service)
+const panelLink = (env, at, zh, en) => (validUrl(env.PANEL_ORIGIN, true) ? `<a class="btn sm" href="${escapeHtml(String(env.PANEL_ORIGIN).replace(/\/$/, "") + "/#/" + at)}">${t(zh, en)}</a>` : "");
+// back to the list as it was left (its script fills in the rest of the address)
+const crumb = (href, zh, en) => `<a class="crumb" data-list href="${href}">‹ ${t(zh, en)}</a>`;
+
+// ---- Users ----
+
+const USER_SORTS = ["new", "old", "name", "name-z", "email", "email-z", "seen", "seen-z"];
+const USER_NAME = "coalesce(nullif(u.name, ''), nullif(u.username, ''), u.email, '') COLLATE NOCASE";
+const USER_ORDER = {
+  new: "u.created_at DESC", old: "u.created_at", name: USER_NAME, "name-z": USER_NAME + " DESC",
+  email: "u.email IS NULL, u.email COLLATE NOCASE", "email-z": "u.email IS NULL, u.email COLLATE NOCASE DESC",
+  seen: "s.at DESC", "seen-z": "s.at",
+};
+const USER_FILTERS = {
+  role: ["admin", "user"], mfa: ["on", "off"], email: ["verified", "unverified", "none"], since: ["1", "7", "30", "90", "365"], seen: ["yes", "no"],
+  way: (v) => ["password", "passkey", "oauth", "qr", "none"].includes(v) || /^oauth:[a-z0-9_-]{1,32}$/.test(v),
+};
+const VERIFIED_PRIMARY = "EXISTS (SELECT 1 FROM user_emails e WHERE e.user_id = u.id AND e.email = lower(trim(u.email)) AND e.verified = 1)";
+const NO_EMAIL = "u.email IS NULL OR trim(u.email) = ''";
+
+// When each user last signed in, of the sessions that are still open: read
+// off the names and the ends of their entries. `userIds`: only of these.
+async function lastSignIns(env, userIds = null) {
+  const at = new Map();
+  const walk = async (prefix) => {
+    for (let cursor; ;) {
+      const page = await env.AUTH_KV.list(cursor ? { prefix, cursor } : { prefix });
+      for (const k of (page && page.keys) || []) {
+        const id = String(k.name).split(":")[1], when = Number(k.expiration) ? Number(k.expiration) - SESSION_TTL : 0;
+        if (id && !(at.get(id) >= when) && !endedFor(env, id, when)) at.set(id, when);
+      }
+      if (!page || page.list_complete !== false || !page.cursor) return;
+      cursor = page.cursor;
+    }
+  };
+  if (userIds) for (const id of userIds) await walk(`sess_idx:${id}:`);
+  else await walk("sess_idx:");
+  return at;
+}
+
+async function adminUsers(env, url) {
+  const db = env.AUTH_DB, base = "/admin/users", now = nowSec();
+  const f = listAsked(url, USER_FILTERS, USER_SORTS);
+  const where = [], args = [];
+  const and = (sql, ...values) => { where.push(sql); args.push(...values); };
+  const mail = await has(db, "SELECT 1 FROM user_emails LIMIT 1"), codes = f.way !== "qr" && f.way !== "none" || await has(db, "SELECT 1 FROM qr_codes LIMIT 1");
+  const VERIFIED = mail ? VERIFIED_PRIMARY : "0", like = likeArg(f.q);
+  if (f.q) {
+    and("u.id = ? OR u.name LIKE ? ESCAPE '\\' OR u.username LIKE ? ESCAPE '\\' OR u.email LIKE ? ESCAPE '\\'" + (mail ? " OR u.id IN (SELECT user_id FROM user_emails WHERE email LIKE ? ESCAPE '\\')" : ""), f.q, like, like, like, ...(mail ? [like] : []));
+  }
+  if (f.role) and(f.role === "admin" ? "u.role = 'admin'" : "u.role != 'admin'");
+  if (f.mfa) and(f.mfa === "on" ? "u.totp_enabled = 1" : "u.totp_enabled IS NOT 1");
+  if (f.email) and(f.email === "none" ? NO_EMAIL : f.email === "verified" ? VERIFIED : `NOT (${NO_EMAIL}) AND NOT ${VERIFIED}`);
+  if (f.since) and("u.created_at >= ?", now - Number(f.since) * 86400);
+  const PASSWORD = "coalesce(u.password_hash, '') != ''", PASSKEY = "u.id IN (SELECT user_id FROM passkeys)", LINKED = "u.id IN (SELECT user_id FROM federated_identities)", CODE = codes ? "u.id IN (SELECT user_id FROM qr_codes)" : "0";
+  if (f.way === "password") and(PASSWORD);
+  else if (f.way === "passkey") and(PASSKEY);
+  else if (f.way === "oauth") and(LINKED);
+  else if (f.way === "qr") and(CODE);
+  else if (f.way === "none") and(`NOT (${PASSWORD}) AND NOT (${PASSKEY}) AND NOT (${LINKED}) AND NOT (${CODE})`);
+  else if (f.way) and("u.id IN (SELECT user_id FROM federated_identities WHERE provider = ?)", f.way.slice(6));
+  // only when it is asked for: every open session is looked at then. (Kept as
+  // MATERIALIZED, it gets an index; joined as it is, 20000 users take 17 s.)
+  const bySeen = f.seen || f.sort.startsWith("seen");
+  const all = bySeen ? await lastSignIns(env) : null;
+  if (f.seen) and(f.seen === "yes" ? "s.at IS NOT NULL" : "s.at IS NULL");
+  const { total, rows } = await listPage(db, f, {
+    columns: `u.id, u.name, u.username, u.email, u.role, u.created_at, u.totp_enabled, ${PASSWORD} AS has_password, ${VERIFIED} AS email_verified`,
+    from: "users u" + (bySeen ? " LEFT JOIN (WITH o AS MATERIALIZED (SELECT key AS id, value AS at FROM json_each(?)) SELECT * FROM o) s ON s.id = u.id" : ""), where, args: bySeen ? [JSON.stringify(Object.fromEntries(all)), ...args] : args, order: USER_ORDER[f.sort] + ", u.id",
+  });
+  const ids = rows.map((u) => u.id);
+  const withKeys = new Set(), linked = {}, matched = {};
+  if (ids.length) {
+    if (f.q && mail) for (const r of await rowsOf(db.prepare(`SELECT user_id, email FROM user_emails WHERE user_id IN (${marks(ids)}) AND email LIKE ? ESCAPE '\\'`).bind(...ids, like))) matched[r.user_id] = r.email;
+    for (const r of await rowsOf(db.prepare(`SELECT DISTINCT user_id FROM passkeys WHERE user_id IN (${marks(ids)})`).bind(...ids))) withKeys.add(r.user_id);
+    for (const r of await rowsOf(db.prepare(`SELECT DISTINCT user_id, provider FROM federated_identities WHERE user_id IN (${marks(ids)}) ORDER BY provider`).bind(...ids))) (linked[r.user_id] = linked[r.user_id] || []).push(r.provider);
+  }
+  const seen = all || await lastSignIns(env, ids);
+  const providers = await providerNames(env);
+  const nameP = (id) => providers[id] || id;
+  if (f.way.startsWith("oauth:") && !providers[f.way.slice(6)]) providers[f.way.slice(6)] = f.way.slice(6);
+  const table = listTable(base, f, [["用户", "User", "name", "name-z"], ["主要邮箱", "Primary address", "email", "email-z"], ["身份", "Role"], ["登录方式", "Ways to sign in"], ["两步验证", "Two-step"], ["最近登录", "Last sign-in", "seen-z", "seen", "seen"], ["注册时间", "Joined", "old", "new", "new"]],
+    rows.map((u) => ({
+      id: u.id,
+      cells: [
+        `<span class="who"><span class="avatar" aria-hidden="true">${initial(nameOf(u))}</span><span><a class="name" href="/admin/users/${encodeURIComponent(u.id)}">${escapeHtml(nameOf(u))}</a>${u.username && u.username !== nameOf(u) ? `<small>${escapeHtml(u.username)}</small>` : ""}</span></span>`,
+        (u.email ? `<span style="overflow-wrap:anywhere">${escapeHtml(u.email)}</span>${u.email_verified ? "" : `<small>${t("未验证", "Not verified")}</small>`}` : `<span class="nil">${t("没有", "none")}</span>`)
+          + (matched[u.id] && !normEmail(u.email).includes(f.q.toLowerCase()) ? `<small>${t("另有", "also")} ${escapeHtml(matched[u.id])}</small>` : ""),
+        u.role === "admin" ? `<span class="tag pri">${t("管理员", "Admin")}</span>` : `<span class="nw">${t("普通用户", "User")}</span>`,
+        `<span class="tags">${[u.has_password ? t(...waysText.password) : "", withKeys.has(u.id) ? t(...waysText.passkey) : "", ...(linked[u.id] || []).map((p) => escapeHtml(nameP(p)))].filter(Boolean).map((x) => `<span class="tag">${x}</span>`).join("") || `<span class="nil">${t("没有", "none")}</span>`}</span>`,
+        Number(u.totp_enabled) === 1 ? `<span class="tag ok">${t("已开", "On")}</span>` : `<span class="nil">${t("未开", "Off")}</span>`,
+        seen.has(u.id) ? minute(seen.get(u.id)) : `<span class="nil">${t("没有会话", "no session")}</span>`,
+        day(u.created_at),
+      ],
+    })), (r) => "/admin/users/" + encodeURIComponent(r.id));
+  const bar = filterBar(base, f, ["搜索名字、用户名、邮箱或用户 ID", "Search names, user names, addresses or an id"], [
+    ["role", [["", "所有身份", "Any role"], ["admin", "管理员", "Administrators"], ["user", "普通用户", "Regular users"]], ["身份", "Role"]],
+    ["way", [["", "所有登录方式", "Any way to sign in"], ["password", "有密码", "Has a password"], ["passkey", "有通行密钥", "Has a passkey"], ["oauth", "绑定了第三方账户", "Has a linked account"],
+      ...Object.entries(providers).map(([id, name]) => ["oauth:" + id, "绑定了 " + name, "Linked to " + name]), ["qr", "有授权二维码", "Has a sign-in code"], ["none", "没有任何登录方式", "Has no way to sign in"]], ["登录方式", "Ways to sign in"]],
+    ["mfa", [["", "两步验证不限", "Two-step: any"], ["on", "已开两步验证", "Two-step on"], ["off", "未开两步验证", "Two-step off"]], ["两步验证", "Two-step verification"]],
+    ["email", [["", "邮箱不限", "Address: any"], ["verified", "主要邮箱已验证", "Address verified"], ["unverified", "主要邮箱未验证", "Address not verified"], ["none", "没有邮箱", "No address"]], ["邮箱", "Address"]],
+    ["seen", [["", "会话不限", "Sessions: any"], ["yes", "有登录会话", "Has a session"], ["no", "没有登录会话", "Has no session"]], ["登录会话", "Sessions"]],
+    ["since", [["", "注册时间不限", "Joined: any time"], ["1", "1 天内注册", "Joined in 1 day"], ["7", "7 天内注册", "Joined in 7 days"], ["30", "30 天内注册", "Joined in 30 days"], ["90", "90 天内注册", "Joined in 90 days"], ["365", "1 年内注册", "Joined in a year"]], ["注册时间", "Joined"]],
+    ["sort", [["new", "新注册的在前", "Newest first"], ["old", "早注册的在前", "Oldest first"], ["name", "名字正序", "Name, A to Z"], ["name-z", "名字倒序", "Name, Z to A"], ["email", "邮箱正序", "Address, A to Z"], ["email-z", "邮箱倒序", "Address, Z to A"], ["seen", "最近登录的在前", "Latest sign-in first"], ["seen-z", "没有登录会话的在前", "Without a session first"]], ["排序", "Order"], "narrow"],
+  ]);
+  return { title: "用户 Users", body: adminHead("用户", "Users") + listCard(base, f, total, bar, table, ["还没有用户。", "No users yet."]) };
+}
+
+// The names of the sign-in providers, switched off or not, by id.
+async function providerNames(env) {
+  const names = {};
+  for (const p of await listConfiguredOAuthProviders(env)) names[p.id] = p.name;
+  for (const p of await rowsOf(env.AUTH_DB.prepare("SELECT id, name FROM oauth_providers ORDER BY created_at"))) names[p.id] = p.name;
+  return names;
+}
+
+async function adminUser(env, url, me, id) {
+  const db = env.AUTH_DB;
+  const u = await fullUser(env, id);
+  if (!u) return null;
+  const providers = Object.entries(await providerNames(env)).map(([pid, name]) => ({ id: pid, name }));
+  const nameP = (pid) => (providers.find((p) => p.id === pid) || {}).name || pid;
+  const emails = await userEmails(env, id), primary = normEmail(u.email);
+  const passkeys = await rowsOf(db.prepare("SELECT name, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY created_at").bind(id));
+  const identities = await getUserProviders(env, id);
+  const sessions = (await sessionsOf(env, id)).filter((s) => !endedFor(env, id, s.created_at)).sort((a, b) => Number(b.created_at) - Number(a.created_at));
+  const codes = await qrCodesOf(env, id);
+  const mfa = Number(u.totp_enabled) === 1, admin = u.role === "admin", uid = escapeHtml(id);
+  const emailRows = emails.map((e) => `
+    <div class="row"><div><b><span class="mono">${escapeHtml(e.email)}</span>${emailTags(e, primary)}</b><small>${emailSources(e).map((x) => emailSourceText(x, providers)).join(" · ")}</small></div>
+      <div class="acts"><button type="button" class="sm" data-act="email-verify" data-id="${uid}" data-email="${escapeHtml(e.email)}" data-v="${e.verified ? 0 : 1}">${e.verified ? t("标为未验证", "Mark not verified") : t("标为已验证", "Mark verified")}</button>
+        <button type="button" class="outbad sm" data-act="email-remove" data-id="${uid}" data-email="${escapeHtml(e.email)}">${t("删除", "Remove")}</button></div></div>`).join("") || `<p class="empty">${t("没有邮箱。", "No addresses.")}</p>`;
+  const wayRows = [
+    `<div class="row"><div><b>${t(...waysText.password)}</b></div>${u.password_hash ? `<span class="tag ok">${t("已设置", "Set")}</span>` : `<span class="nil">${t("没有", "none")}</span>`}</div>`,
+    ...passkeys.map((k) => `<div class="row"><div><b>${escapeHtml(k.name)} <span class="tag">${t(...waysText.passkey)}</span></b><small>${t("添加于", "added")} ${day(k.created_at)}${Number(k.last_used_at) ? ` · ${t("上次使用", "last used")} ${day(k.last_used_at)}` : ""}</small></div></div>`),
+    ...identities.map((i) => `<div class="row"><div><b>${escapeHtml(nameP(i.provider))} <span class="tag">${t("第三方账户", "Linked account")}</span></b><small>${[i.username, i.email && i.email !== i.username ? i.email : "", i.username ? "" : i.provider_user_id].filter(Boolean).map(escapeHtml).join(" · ")} · ${t("绑定于", "linked")} ${day(i.created_at)}</small></div></div>`),
+  ].join("");
+  const sessionRows = sessions.map((s) => `<div class="row"><div><b>${escapeHtml(uaName(s.ua))}</b><small>${escapeHtml(s.ip || "?")} · ${minute(s.created_at)}${s.via ? ` · ${s.via === "qr" ? t("扫码登录", "by QR code") : t(`用授权码“${String(s.via).slice(5)}”`, `with the code \u201c${String(s.via).slice(5)}\u201d`)}` : ""}</small></div></div>`).join("")
+    || `<p class="empty">${t("没有登录会话。", "No open sessions.")}</p>`;
+  const body = `${crumb("/admin/users", "用户", "Users")}
+<div class="head"><div class="who"><span class="avatar" aria-hidden="true">${initial(nameOf(u))}</span><div><h1>${escapeHtml(nameOf(u))}</h1>
+  <p class="sub"><span class="tag${admin ? " pri" : ""}">${admin ? t("管理员", "Admin") : t("普通用户", "User")}</span>${id === me.id ? ` <span class="tag">${t("你", "You")}</span>` : ""}</p></div></div>
+  <div class="acts"><button type="button" class="sm" data-act="role" data-id="${uid}" data-role="${admin ? "user" : "admin"}">${admin ? t("设为普通用户", "Make regular user") : t("设为管理员", "Make admin")}</button></div></div>
+<div class="card"><div class="hd"><h2>${t("资料", "Profile")}</h2></div><div class="bd"><dl class="kv">
+  <dt>${t("用户名", "User name")}</dt><dd>${escapeHtml(u.username || "") || `<span class="nil">${t("没有", "none")}</span>`}</dd>
+  <dt>${t("用户 ID", "User id")}</dt><dd><span class="mono">${uid}</span> ${copyButton(id)}</dd>
+  <dt>${t("注册时间", "Joined")}</dt><dd>${minute(u.created_at)}</dd></dl></div></div>
+<div class="card"><div class="hd"><div><h2>${t("邮箱", "Addresses")}</h2><small>${t("应用看到的是主要邮箱。应用白名单只认已验证的邮箱。", "Apps are told the primary address. An app's list matches verified ones only.")}</small></div></div>
+  <div class="bd">${emailRows}<form class="f" data-form="email-add" data-id="${uid}"><label for="em-new">${t("添加邮箱（会标为已验证，请先确认它属于这个用户）", "Add an address (it is marked verified: make sure it is this user's)")}</label>
+    <div class="acts line"><input id="em-new" type="email" required maxlength="254" autocomplete="off"><button type="submit">${t("添加", "Add")}</button></div><div class="alert hidden" role="alert"></div></form></div></div>
+<div class="card"><div class="hd"><h2>${t("登录方式", "Ways to sign in")}</h2></div><div class="bd">${wayRows}</div></div>
+<div class="card"><div class="hd"><div><h2>${t("两步验证", "Two-step verification")} ${mfa ? `<span class="tag ok">${t("已开", "On")}</span>` : `<span class="tag">${t("未开", "Off")}</span>`}</h2>
+  <small>${!mfa ? t("这个用户还没有设置验证器应用。", "This user has no authenticator app set up.") : Number(u.mfa_always) === 1 ? t("用户选了每次登录都验证。", "The user asked for it on every sign-in.") : t("应用要求时才验证。", "Asked when an app wants it.")}</small></div>
+  ${mfa ? `<button type="button" class="outbad sm" data-act="user-reset-mfa" data-id="${uid}">${t("重置两步验证", "Reset two-step")}</button>` : ""}</div></div>
+<div class="card"><div class="hd"><h2>${t("登录会话", "Sessions")} <span class="tag">${sessions.length}</span></h2></div>${panelLink(env, "access/people", "在面板里管理", "Manage in the panel")}</div><div class="bd">${sessionRows}</div></div>
+<div class="card"><div class="hd"><div><h2>${t("授权二维码", "Sign-in codes")} <span class="tag">${codes.length}</span></h2></div>${codes.length ? `<a class="btn sm" href="/admin/qr-codes?user=${encodeURIComponent(id)}">${t("查看", "View")}</a>` : ""}</div></div>`;
+  return { title: nameOf(u), body };
+}
+
+// ---- Apps ----
+
+const APP_SORTS = ["old", "new", "name", "name-z"];
+const APP_ORDER = { new: "c.created_at DESC", old: "c.created_at", name: "c.name COLLATE NOCASE", "name-z": "c.name COLLATE NOCASE DESC" };
+const APP_FILTERS = { kind: ["secret", "public"], who: ["all", "list"], mfa: MFA_POLICIES, consent: CONSENT_MODES };
+const mfaText = { off: ["用户自选", "User's choice"], if_present: ["有则验证", "If set up"], required: ["强制", "Required"] };
+
+async function adminApps(env, url) {
+  const db = env.AUTH_DB, base = "/admin/apps";
+  if (url.searchParams.get("add")) return adminAppNew();
+  const f = listAsked(url, APP_FILTERS, APP_SORTS);
+  const where = [], args = [];
+  if (f.q) { where.push("c.client_id = ? OR c.name LIKE ? ESCAPE '\\' OR c.redirect_uris LIKE ? ESCAPE '\\'"); args.push(f.q, likeArg(f.q), likeArg(f.q)); }
+  if (f.kind) where.push(`coalesce(c.client_secret_hash, '') ${f.kind === "secret" ? "!=" : "="} ''`);
+  if (f.who) where.push(`coalesce(c.allow_all, 1) ${f.who === "all" ? "=" : "!="} 1`);
+  if (f.mfa) { where.push("coalesce(c.mfa_policy, 'off') = ?"); args.push(f.mfa); }
+  if (f.consent) where.push(f.consent === "skip" ? "c.trusted = 1" : `c.trusted != 1 AND coalesce(c.consent_mode, 'ask') ${f.consent === "always" ? "=" : "!="} 'always'`);
+  const { total, rows } = await listPage(db, f, {
+    columns: "c.client_id, c.name, c.created_at, c.trusted, c.consent_mode, c.allow_all, c.allow_list, c.allow_url, c.mfa_policy, coalesce(c.client_secret_hash, '') != '' AS secret",
+    from: "oauth_clients c", where, args, order: APP_ORDER[f.sort] + ", c.client_id",
+  });
+  const admins = rows.some((c) => !clientPolicy(c).allowAll) ? await adminsWithEmails(env) : [];
+  const table = listTable(base, f, [["应用", "App", "name", "name-z"], ["类型", "Kind"], ["谁可以用", "Who may use it"], ["两步验证", "Second step"], ["授权确认", "Consent screen"], ["添加时间", "Added", "old", "new", "new"]],
+    rows.map((c) => {
+      const p = clientPolicy(c);
+      return { id: c.client_id, cells: [
+        `<span class="who"><span><a class="name" href="/admin/apps/${encodeURIComponent(c.client_id)}">${escapeHtml(c.name)}</a>${c.client_id === BUILTIN_CLIENT ? ` <span class="tag">${t("内置", "Built-in")}</span>` : ""}<small class="mono">${escapeHtml(c.client_id)}</small></span></span>`,
+        `<span class="nw">${c.secret ? t("机密客户端", "Confidential") : t("公开客户端", "Public")}</span>`,
+        p.allowAll ? t("所有注册用户", "Everybody") : `${t(`白名单 ${p.allowList.length} 项${p.allowUrl ? " + 应用的名单" : ""}`, `${p.allowList.length} listed${p.allowUrl ? " + the app's list" : ""}`)}${adminsUnlisted(c, admins) ? `<small class="hint">${t("名单里没有管理员", "No administrator listed")}</small>` : ""}`,
+        `<span class="nw">${t(...mfaText[p.mfa])}</span>`, consentTag(c), day(c.created_at),
+      ] };
+    }), (r) => "/admin/apps/" + encodeURIComponent(r.id));
+  const bar = filterBar(base, f, ["搜索名称、客户端 ID 或回调地址", "Search names, client ids or redirect URIs"], [
+    ["kind", [["", "所有类型", "Any kind"], ["secret", "机密客户端", "Confidential"], ["public", "公开客户端", "Public"]], ["类型", "Kind"]],
+    ["who", [["", "谁可以用不限", "Open to: any"], ["all", "所有注册用户可用", "Open to everybody"], ["list", "只对名单开放", "Open to a list"]], ["谁可以用", "Who may use it"]],
+    ["mfa", [["", "两步验证不限", "Second step: any"], ...MFA_POLICIES.map((m) => [m, "两步验证：" + mfaText[m][0], "Second step: " + mfaText[m][1]])], ["两步验证", "Second step"]],
+    ["consent", [["", "授权确认不限", "Consent: any"], ["ask", "每次确认，可记住", "Asks, may be remembered"], ["always", "每次确认，不能记住", "Asks every time"], ["skip", "免确认", "No consent screen"]], ["授权确认", "Consent screen"]],
+    ["sort", [["old", "早添加的在前", "Oldest first"], ["new", "新添加的在前", "Newest first"], ["name", "名称正序", "Name, A to Z"], ["name-z", "名称倒序", "Name, Z to A"]], ["排序", "Order"], "narrow"],
+  ]);
+  return { title: "应用 Apps", body: adminHead("应用", "Apps", t("通过这个登录服务登录的应用（OAuth 客户端）。", "What signs people in through this service (OAuth clients)."), `<a class="btn pri sm" href="/admin/apps?add=1">${t("添加应用", "Add an app")}</a>`) + listCard(base, f, total, bar, table, ["还没有应用。", "No apps yet."]) };
+}
+
+const checkBox = (id, label, extra = "") => `<label class="check"><input type="checkbox" id="${id}" autocomplete="off" ${extra}><span>${label}</span></label>`;
+const radios = (name, options, now) => options.map(([v, zh, en]) => `<label class="check"><input type="radio" name="${name}" value="${v}" autocomplete="off"${v === now ? " checked" : ""}><span>${t(zh, en)}</span></label>`).join("");
+const consentRadios = (name, now) => radios(name, [
+  ["ask", "每次授权都问，用户可选“在这个浏览器上记住”（默认）", "Ask on every authorization; users may tick \u201cremember in this browser\u201d (default)"],
+  ["always", "每次授权都问，不能记住", "Ask on every authorization, nothing to remember"],
+  ["skip", "不问，直接通过（自家应用）", "Never ask (our own app)"],
+], now);
+const formEnd = (zh, en, back) => `<div class="alert hidden" role="alert"></div><div class="acts"><button type="submit" class="pri">${t(zh, en)}</button>${back ? `<a class="btn" data-list href="${back}">${t("取消", "Cancel")}</a>` : ""}</div>`;
+
+function adminAppNew() {
+  return { title: "添加应用 Add an app", body: `${crumb("/admin/apps", "应用", "Apps")}${adminHead("添加应用", "Add an app")}
+<div class="card"><div class="bd"><form class="f" data-form="client-create" id="client-form">
+  <label for="c-name">${t("名称", "Name")}</label><input id="c-name" required maxlength="80" autocomplete="off">
+  <label for="c-uris">${t("回调地址（每行一个，最多 10 个，要 https；本机测试可用 http://localhost）", "Redirect URIs (one per line, at most 10, https; http://localhost for testing)")}</label>
+  <textarea id="c-uris" rows="3" required placeholder="https://app.example.com/oauth/callback"></textarea>
+  <label for="c-scopes">${t("权限范围", "Scopes")}</label><input id="c-scopes" value="openid profile email" autocomplete="off">
+  ${checkBox("c-secret", t("机密客户端（服务器端应用，生成密钥）", "Confidential (server-side app: issue a secret)"), "checked")}
+  <h3>${t("授权确认页", "Consent screen")}</h3>${consentRadios("c-consent", "ask")}
+  ${formEnd("创建", "Create", "/admin/apps")}</form></div></div>` };
+}
+
+async function adminApp(env, url, id) {
+  const db = env.AUTH_DB;
+  const c = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(id).first();
+  if (!c) return null;
+  const p = clientPolicy(c), builtin = id === BUILTIN_CLIENT, fucf = FUCF_CLIENTS.includes(id), secret = !!c.client_secret_hash, cid = escapeHtml(id);
+  const kept = await db.prepare("SELECT COUNT(*) AS n FROM consent_skips WHERE client_id = ? AND expires_at > ?").bind(id, nowSec()).first().catch(() => null);
+  const n = Number(kept && kept.n) || 0;
+  const unlisted = !p.allowAll && adminsUnlisted(c, await adminsWithEmails(env));
+  const names = await providerNames(env);
+  // (one an app names that is gone stays ticked: saving must not drop it unseen)
+  const off = new Set((await rowsOf(db.prepare("SELECT id FROM oauth_providers WHERE enabled != 1"))).map((x) => x.id)), gone = new Set();
+  for (const m of [...p.loginMethods, ...p.mfaMethods]) if (m.startsWith("oauth:") && !names[m.slice(6)]) { names[m.slice(6)] = m.slice(6); gone.add(m.slice(6)); }
+  const provider = (pid) => ["oauth:" + pid, ...(gone.has(pid) ? [`${names[pid]}（已删除）`, `${names[pid]} (deleted)`] : off.has(pid) ? [`${names[pid]}（已停用）`, `${names[pid]} (disabled)`] : [names[pid], names[pid]])];
+  const ways = (cls, list, on) => list.map(([m, zh, en]) => checkBox(`${cls}-${m.replace(":", "-")}`, t(zh, en), `class="${cls}-m" data-m="${escapeHtml(m)}"${on.includes(m) ? " checked" : ""}`)).join("");
+  const body = `${crumb("/admin/apps", "应用", "Apps")}
+<div class="head"><div><h1>${escapeHtml(c.name)}</h1><p class="sub">${builtin ? `<span class="tag">${t("内置", "Built-in")}</span> ` : ""}<span class="tag">${secret ? t("机密客户端", "Confidential") : t("公开客户端 + PKCE", "Public + PKCE")}</span>${consentTag(c)}</p></div>
+  ${builtin ? "" : `<div class="acts"><button type="button" class="outbad sm" data-act="client-delete" data-id="${cid}">${t("删除应用", "Delete app")}</button></div>`}</div>
+<div class="card"><div class="hd"><h2>${t("概况", "Details")}</h2>${secret && !fucf ? `<button type="button" class="sm" data-act="client-secret-reset" data-id="${cid}">${t("重新生成密钥", "New secret")}</button>` : ""}</div><div class="bd"><dl class="kv">
+  <dt>Client ID</dt><dd><span class="mono">${cid}</span> ${copyButton(id)}</dd>
+  <dt>${t("权限范围", "Scopes")}</dt><dd class="mono">${escapeHtml(c.scopes)}</dd>
+  <dt>${t("添加时间", "Added")}</dt><dd>${minute(c.created_at)}</dd>
+  <dt>${t("记住的授权", "Remembered approvals")}</dt><dd>${n ? `${t(`${n} 个浏览器`, `${n} browser${n === 1 ? "" : "s"}`)} <button type="button" class="sm" data-act="client-skips-clear" data-id="${cid}">${t(`清除记住的授权（${n}）`, `Clear remembered (${n})`)}</button>` : `<span class="nil">${t("没有", "none")}</span>`}</dd></dl></div></div>
+<div class="card"><div class="hd"><div><h2>${t("回调地址", "Redirect URIs")}</h2><small>${fucf ? t("这是 fucf 自己的应用，面板或 Access 的登录要用到现有的地址：可以添加，不能去掉。", "This is one of fucf's own apps, and the panel's or Access's sign-in uses the addresses it has: more can be added, none taken away.") : t("要和应用自己用的回调地址一字不差。去掉的地址立即不能用来登录，已经登录的不受影响。", "Each must be exactly the address the app itself uses. One taken away stops working for sign-ins at once; who is signed in already stays so.")}</small></div></div>
+  <div class="bd"><form class="f" data-form="client-update" data-id="${cid}" id="uris-form"><label for="uris-list">${t("每行一个，最多 10 个，要 https；本机测试可用 http://localhost", "One per line, at most 10, https; http://localhost for testing")}</label>
+  <textarea id="uris-list" rows="4" required>${redirectsOf(c).map(escapeHtml).join("\n")}</textarea>${formEnd("保存回调地址", "Save redirect URIs")}</form></div></div>
+<div class="card"><div class="hd"><h2>${t("访问与登录", "Access & sign-in")}</h2>${panelLink(env, "access/rules", "面板里的登录规则", "Sign-in rules in the panel")}</div><div class="bd"><form class="f" data-form="client-policy" data-id="${cid}" id="policy-form">
+  <h3 style="margin-top:14px">${t("谁可以使用", "Who may use it")}</h3>
+  ${checkBox("pol-all", t("所有注册用户", "Everybody with an account"), p.allowAll ? "checked" : "")}
+  <div id="pol-lists"${p.allowAll ? ' class="dim"' : ""}>
+    <label for="pol-list">${t("白名单（每行一个：用户名、用户 ID 或已验证的邮箱）", "Allowed (one per line: user name, user id or verified email address)")}</label>
+    <textarea id="pol-list" rows="4">${p.allowList.map(escapeHtml).join("\n")}</textarea>
+    <small class="note" style="margin-top:6px">${t("管理员不受白名单限制。", "Administrators are not limited by the list.")}</small>
+    ${unlisted ? `<small class="note hint admin-hint">${t(ADMIN_HINT_ZH, ADMIN_HINT_EN)}</small>` : ""}
+    <small class="note hint email-warn">${t("邮箱只匹配已验证的地址：注册时填写的邮箱没有验证过，不会匹配，应用自己的名单也一样。请写用户名或用户 ID，或在用户页里把邮箱标为已验证。", "An address matches only when it is verified: one given at sign-up is not, so it matches nothing, here or in the app's own list. Use user names or ids, or mark the address verified on the user's page.")}</small>
+    <label for="pol-url">${t("应用提供的名单地址（可选，HTTPS，返回 JSON 数组或每行一个）", "The app's own list (optional, HTTPS: a JSON array, or one per line)")}</label>
+    <input id="pol-url" type="url" value="${escapeHtml(p.allowUrl)}" placeholder="https://app.example.com/allowlist" autocomplete="off">
+    <label for="pol-auth">${t("获取名单时带的 Authorization 头（可选）", "Authorization header for fetching it (optional)")} ${p.hasAllowUrlAuth ? `<span class="tag">${t("已设置", "Set")}</span>` : ""}</label>
+    <input id="pol-auth" type="password" autocomplete="off" ${both("留空不修改，填 - 清除", "Empty keeps it, - clears it")} placeholder="留空不修改，填 - 清除">
+  </div>
+  <h3>${t("登录方式（都不勾表示全部可用）", "Ways to sign in (none ticked: all of them)")}</h3>
+  ${ways("lm", [["password", "密码", "Password"], ["passkey", "通行密钥", "Passkey"], ["qr", "扫码（在已登录的设备上同意）", "QR code (agreed to on a device that is signed in)"], ["oauth", "任何第三方登录", "Any sign-in provider"], ...Object.keys(names).map(provider)], p.loginMethods)}
+  <h3>${t("两步验证", "Second step")}</h3>
+  ${radios("pol-mfa", [["off", "不要求（用户可在账户里设置每次都验证）", "Not asked (users may ask for it on every sign-in)"], ["if_present", "有则验证（设置了的用户要验证）", "If set up (users who have one are asked)"], ["required", "强制（没有的用户当场设置）", "Required (users without one set it up on the spot)"]], p.mfa)}
+  ${checkBox("pol-pk-skip", t("通行密钥登录本身算作两步，免验证", "A passkey sign-in counts as both steps"), p.passkeySkips ? "checked" : "")}
+  <h3>${t("可作为第二步的方式（都不勾表示全部）", "What counts as the second step (none ticked: all)")}</h3>
+  ${ways("mm", [["totp", "验证器应用（含备用码）", "Authenticator app (and backup codes)"], ["passkey", "通行密钥", "Passkey"], ["password", "密码（用第三方或通行密钥登录时）", "Password (after a provider or passkey)"], ["oauth", "已绑定的第三方账户（用密码登录时）", "A linked provider account (after a password)"], ...p.mfaMethods.filter((m) => m.startsWith("oauth:")).map((m) => provider(m.slice(6)))], p.mfaMethods)}
+  <h3>${t("授权确认页", "Consent screen")}</h3>
+  ${consentRadios("pol-consent", p.consent)}
+  <small class="note" style="margin-top:8px">${t("改成“不能记住”或“不问”时，各浏览器记住的授权一并清除。", "Changed away from the first choice, what browsers remembered for this app is cleared.")}${builtin ? " " + t("这是面板自己的应用，不跳过的话登录面板也会多一步确认。", "This is the panel's own app: unless skipped, signing in to the panel asks too.") : ""}</small>
+  ${formEnd("保存访问与登录", "Save access & sign-in")}</form></div></div>`;
+  return { title: c.name, body };
+}
+
+// ---- Sign-in providers ----
+
+async function trustedProviders(env) {
+  const rows = await rowsOf(env.AUTH_DB.prepare("SELECT key FROM settings WHERE key LIKE 'trust_email:%' AND value = '1'")).catch(() => []);
+  return new Set(rows.map((r) => String(r.key).slice("trust_email:".length)));
+}
+
+// Those kept in the database and those set by variables, without their secrets.
+async function adminProviderList(env) {
+  const kept = await rowsOf(env.AUTH_DB.prepare("SELECT id, name, authorize_url, token_url, userinfo_url, client_id, scopes, enabled FROM oauth_providers ORDER BY created_at"));
+  const ids = new Set(kept.map((p) => p.id));
+  const fixed = (await listConfiguredOAuthProviders(env)).filter((p) => !ids.has(p.id))
+    .map((p) => ({ id: p.id, name: p.name, authorize_url: p.authorize_url, token_url: p.token_url, userinfo_url: p.userinfo_url, client_id: p.client_id, scopes: p.scopes, enabled: 1, env: true }));
+  return [...fixed, ...kept];
+}
+
+async function adminProviders(env, url) {
+  const add = url.searchParams.get("add");
+  if (add !== null) return adminProviderForm(url, Object.assign({ id: PROVIDER_PRESETS[add] ? add : "" }, PROVIDER_PRESETS[add] || {}), true);
+  const list = await adminProviderList(env), trusted = await trustedProviders(env);
+  const used = Object.fromEntries((await rowsOf(env.AUTH_DB.prepare("SELECT provider, COUNT(DISTINCT user_id) AS n FROM federated_identities GROUP BY provider"))).map((r) => [r.provider, Number(r.n)]));
+  const f = listAsked(new URL("/admin/providers", url), {}, ["old"]);
+  const table = listTable("/admin/providers", f, [["登录方", "Provider"], ["状态", "State"], ["它给的邮箱", "Its addresses"], ["绑定的用户", "Linked users"]], list.map((p) => ({ id: p.id, cells: [
+    `<span class="who"><span><a class="name" href="/admin/providers/${encodeURIComponent(p.id)}">${escapeHtml(p.name)}</a>${p.env ? ` <span class="tag">${t("来自环境变量", "From environment")}</span>` : ""}<small class="mono">${escapeHtml(p.id)}</small></span></span>`,
+    p.enabled ? `<span class="tag ok">${t("已启用", "Enabled")}</span>` : `<span class="tag">${t("已停用", "Disabled")}</span>`,
+    trusted.has(p.id) ? `<span class="tag ok">${t("信任邮箱", "Email trusted")}</span>` : `<span class="nw">${t("对方说已验证才算", "Only if called verified")}</span>`,
+    used[p.id] ? `<a href="/admin/users?way=${encodeURIComponent("oauth:" + p.id)}">${t(`${used[p.id]} 位`, String(used[p.id]))}</a>` : `<span class="nil">0</span>`,
+  ] })), (r) => "/admin/providers/" + encodeURIComponent(r.id));
+  const acts = Object.keys(PROVIDER_PRESETS).map((k) => `<a class="btn sm" href="/admin/providers?add=${k}">+ ${escapeHtml(PROVIDER_PRESETS[k].name)}</a>`).join("") + `<a class="btn sm" href="/admin/providers?add=">+ ${t("自定义", "Custom")}</a>`;
+  return { title: "第三方登录 Sign-in providers", body: adminHead("第三方登录", "Sign-in providers", t("登录页上可以选的其他账户。", "The other accounts people can sign in with."), acts)
+    + `<div class="card">${list.length ? table : `<p class="empty" style="padding:28px 20px">${t("还没有第三方登录。", "No sign-in providers yet.")}</p>`}</div>` };
+}
+
+function adminProviderForm(url, p, fresh) {
+  const field = (id, label, value, extra) => `<label for="${id}">${label}</label><input id="${id}" value="${escapeHtml(value || "")}" autocomplete="off" ${extra}>`;
+  const form = `<div class="card"><div class="bd"><form class="f" data-form="provider-save" id="provider-form"${fresh ? "" : ' data-editing="1"'}>
+  ${field("p-id", t("标识（用于回调地址，之后不能改）", "Id (part of the callback URL, fixed later)"), p.id, `required pattern="[a-z0-9_\\-]{1,32}" maxlength="32"${fresh ? "" : " readonly"}`)}
+  ${field("p-name", t("显示名称", "Display name"), p.name, 'required maxlength="60"')}
+  ${field("p-auth", "Authorize URL", p.authorize_url, 'required type="url"')}
+  ${field("p-token", "Token URL", p.token_url, 'required type="url"')}
+  ${field("p-user", "Userinfo URL", p.userinfo_url, 'required type="url"')}
+  ${field("p-cid", "Client ID", p.client_id, "required")}
+  ${field("p-secret", `Client Secret${fresh ? "" : ` <span style="font-weight:400;color:var(--sub)">${t("（留空表示不修改）", "(leave empty to keep it)")}</span>`}`, "", `type="password"${fresh ? " required" : ""}`)}
+  ${field("p-scopes", t("权限范围", "Scopes"), p.scopes, "")}
+  <p class="sub" style="margin:14px 0 0;overflow-wrap:anywhere">${t("在对方平台登记的回调地址：", "Callback URL to register with the provider:")} <span class="mono" id="p-cb">${escapeHtml(`${url.origin}/login/oauth/${p.id || "<id>"}/callback`)}</span></p>
+  ${formEnd(fresh ? "添加" : "保存", fresh ? "Add" : "Save", fresh ? "/admin/providers" : "")}</form></div></div>`;
+  if (!fresh) return form;
+  return { title: "添加第三方登录 Add a provider", body: crumb("/admin/providers", "第三方登录", "Sign-in providers") + adminHead(p.name ? `添加 ${p.name}` : "添加第三方登录", p.name ? `Add ${p.name}` : "Add a provider") + form };
+}
+
+async function adminProvider(env, url, id) {
+  const p = (await adminProviderList(env)).find((x) => x.id === id);
+  if (!p) return null;
+  const pid = escapeHtml(id), trusted = (await trustedProviders(env)).has(id);
+  const n = Number(((await env.AUTH_DB.prepare("SELECT COUNT(DISTINCT user_id) AS n FROM federated_identities WHERE provider = ?").bind(id).first()) || {}).n) || 0;
+  const callback = `${url.origin}/login/oauth/${id}/callback`;
+  const body = `${crumb("/admin/providers", "第三方登录", "Sign-in providers")}
+<div class="head"><div><h1>${escapeHtml(p.name)}</h1><p class="sub">${p.env ? `<span class="tag">${t("来自环境变量", "From environment")}</span>` : p.enabled ? `<span class="tag ok">${t("已启用", "Enabled")}</span>` : `<span class="tag">${t("已停用", "Disabled")}</span>`}${trusted ? ` <span class="tag ok">${t("信任邮箱", "Email trusted")}</span>` : ""}</p></div>
+  ${p.env ? "" : `<div class="acts"><button type="button" class="sm" data-act="provider-toggle" data-id="${pid}" data-on="${p.enabled ? 0 : 1}">${p.enabled ? t("停用", "Disable") : t("启用", "Enable")}</button><button type="button" class="outbad sm" data-act="provider-delete" data-id="${pid}" data-n="${n}">${t("删除", "Delete")}</button></div>`}</div>
+<div class="card"><div class="bd"><dl class="kv">
+  <dt>${t("标识", "Id")}</dt><dd class="mono">${pid}</dd>${p.env ? `<dt>Client ID</dt><dd class="mono">${escapeHtml(p.client_id)}</dd>` : ""}
+  <dt>${t("回调地址", "Callback")}</dt><dd><span class="mono">${escapeHtml(callback)}</span> ${copyButton(callback)}</dd>
+  <dt>${t("绑定的用户", "Linked users")}</dt><dd>${n ? `<a href="/admin/users?way=${encodeURIComponent("oauth:" + id)}">${t(`${n} 位`, String(n))}</a>` : `<span class="nil">0</span>`}</dd></dl></div></div>
+<div class="card"><div class="hd"><div><h2>${t("它给的邮箱", "Its addresses")}</h2><small>${trusted ? t("现在把它给的邮箱都当作已验证。", "Every address it gives counts as verified now.") : t("现在只有它明说已验证的邮箱才算已验证。只对确实核实过邮箱的登录方打开信任。", "Only an address it calls verified counts now. Turn trust on only for a provider that does check them.")}</small></div>
+  <button type="button" class="sm" data-act="provider-trust-email" data-id="${pid}" data-on="${trusted ? 0 : 1}">${trusted ? t("不再信任它的邮箱", "Stop trusting its email") : t("信任它的邮箱", "Trust its email")}</button></div></div>
+${p.env ? "" : adminProviderForm(url, p, false)}`;
+  return { title: p.name, body };
+}
+
+// ---- Fixed sign-in codes, everybody's ----
+
+const CODE_SORTS = ["new", "old", "used", "used-z"];
+const CODE_ORDER = { new: "c.created_at DESC", old: "c.created_at", used: "c.last_used_at DESC", "used-z": "c.last_used_at" };
+const CODE_FILTERS = { auto: ["yes", "no"], state: ["live", "over"], user: (v) => /^[A-Za-z0-9_-]{1,64}$/.test(v) };
+
+async function adminQrCodes(env, url) {
+  const db = env.AUTH_DB, base = "/admin/qr-codes";
+  const f = listAsked(url, CODE_FILTERS, CODE_SORTS);
+  const where = [], args = [];
+  if (f.q) { where.push("c.name LIKE ? ESCAPE '\\' OR u.name LIKE ? ESCAPE '\\' OR u.username LIKE ? ESCAPE '\\' OR u.email LIKE ? ESCAPE '\\'"); args.push(...new Array(4).fill(likeArg(f.q))); }
+  const auto = await has(db, "SELECT auto FROM qr_codes LIMIT 1") ? "coalesce(c.auto, 0)" : "0";
+  if (f.auto) where.push(`${auto} ${f.auto === "yes" ? "=" : "!="} 1`);
+  if (f.state) { where.push(`${f.state === "live" ? "" : "NOT "}((c.expires_at = 0 OR c.expires_at > ?) AND (c.max_uses = 0 OR c.uses < c.max_uses))`); args.push(nowSec()); }
+  if (f.user) { where.push("c.user_id = ?"); args.push(f.user); }
+  const { total, rows } = await listPage(db, f, {
+    columns: auto + " AS auto, c.id, c.name, c.user_id, c.created_at, c.expires_at, c.max_uses, c.uses, c.last_used_at, c.last_ua, u.name AS u_name, u.username, u.email",
+    from: "qr_codes c LEFT JOIN users u ON u.id = c.user_id", where, args, order: CODE_ORDER[f.sort] + ", c.id",
+  }).catch((e) => noTable(e) || { total: 0, rows: [] });
+  const owner = (c) => nameOf({ name: c.u_name, username: c.username, email: c.email, id: c.user_id });
+  const table = listTable(base, f, [["授权码", "Code"], ["主人", "Owner"], ["状态", "State"], ["已用", "Uses"], ["上次登录", "Last sign-in", "used-z", "used", "used"], ["创建时间", "Made", "old", "new", "new"], ["操作", "Actions"]], rows.map((c) => ({ id: "", cells: [
+    `<b style="font-weight:500;color:var(--strong);overflow-wrap:anywhere">${escapeHtml(c.name)}</b>${Number(c.auto) === 1 ? ` <span class="tag pri">${t("免确认", "No yes needed")}</span>` : ""}`,
+    `<a href="/admin/users/${encodeURIComponent(c.user_id)}" style="overflow-wrap:anywhere">${escapeHtml(owner(c))}</a>`,
+    qrCodeLive(c) ? `<span class="tag ok">${t("有效", "Valid")}</span><small>${Number(c.expires_at) ? `${t("到期", "until")} ${day(c.expires_at)}` : t("长期有效", "no end date")}</small>` : `<span class="tag">${t("已失效", "No longer valid")}</span>`,
+    `<span class="nw">${Number(c.uses) || 0}${Number(c.max_uses) ? " / " + Number(c.max_uses) : ""}</span>`,
+    Number(c.last_used_at) ? `${minute(c.last_used_at)}<small>${escapeHtml(uaName(c.last_ua))}</small>` : `<span class="nil">${t("没有", "none")}</span>`,
+    day(c.created_at),
+    `<button type="button" class="outbad sm" data-act="qr-code-revoke" data-id="${escapeHtml(c.id)}" data-name="${escapeHtml(c.name)}" data-owner="${escapeHtml(owner(c))}">${t("停用", "Revoke")}</button>`,
+  ] })), () => "");
+  const one = f.user ? await db.prepare("SELECT id, name, username, email FROM users WHERE id = ?").bind(f.user).first() : null;
+  const bar = filterBar(base, f, ["搜索授权码名称或主人", "Search codes or owners"], [
+    ["state", [["", "所有状态", "Any state"], ["live", "有效", "Valid"], ["over", "已失效", "No longer valid"]], ["状态", "State"]],
+    ["auto", [["", "确认方式不限", "Needs a yes: any"], ["yes", "免确认，扫了直接登录", "No yes needed"], ["no", "每次要主人确认", "Needs the owner's yes"]], ["确认方式", "Needs a yes"]],
+    ...(f.user ? [["user", [["", "所有主人", "Any owner"], [f.user, one ? nameOf(one) : f.user, one ? nameOf(one) : f.user]], ["主人", "Owner"]]] : []),
+    ["sort", [["new", "新创建的在前", "Newest first"], ["old", "早创建的在前", "Oldest first"], ["used", "最近用过的在前", "Latest used first"], ["used-z", "没用过的在前", "Never used first"]], ["排序", "Order"], "narrow"],
+  ]);
+  return { title: "授权二维码 Sign-in codes", body: adminHead("授权二维码", "Sign-in codes", `${t("所有用户的固定授权码。自己的在", "Everybody's fixed codes. Make and renew your own on")} <a href="/account">${t("我的账户", "your account page")}</a>${t("里新建和换新。", ".")}`) + listCard(base, f, total, bar, table, ["还没有人创建授权码。", "Nobody has made a code yet."]) };
+}
+
+async function adminRegistration(env) {
+  const open = await registrationOpen(env);
+  const choice = (value, on, zh, en) => `<button type="button" class="tab${on ? " on" : ""}" aria-pressed="${on}" data-act="registration" data-value="${value}">${t(zh, en)}</button>`;
+  return { title: "注册 Registration", body: `${adminHead("注册", "Registration")}
+<div class="card"><div class="hd"><div><h2>${t("新用户注册", "New accounts")}</h2><small>${t("关闭后，新用户无法注册，也无法通过第三方登录自动创建账户；已有用户不受影响。", "When closed, nobody new can sign up or be created through a sign-in provider; existing users are not affected.")}</small></div>
+  <div class="tabs seg" role="group" ${both("新用户注册", "New accounts")}>${choice("open", open, "开放", "Open")}${choice("closed", !open, "关闭", "Closed")}</div></div></div>` };
+}
+
+function renderAdmin(tab, page, { csrfToken, origin, qrRequests }) {
+  const nav = `<aside class="side"><nav ${both("管理", "Administration")}>${ADMIN_TABS.map(([k, href, zh, en, icon]) => `<a href="${href}"${k === tab ? ' aria-current="page"' : ""}>${icon}${t(zh, en)}</a>`).join("")}</nav></aside>`;
+  return renderShell(`${page.title} · 管理 Admin`, `${nav}<div class="pane">
+${qrRequests ? renderQrWaiting(qrRequests, true) : ""}
+<div id="msg" class="alert hidden" role="status"></div>
+${page.body}
+</div>
+<dialog id="dlg" aria-labelledby="dlg-title"><form method="dialog"><h2 id="dlg-title"></h2><div id="dlg-text"></div>
+  <label class="check hidden" id="dlg-also"><input type="checkbox" id="dlg-tick" autocomplete="off"><span id="dlg-also-text"></span></label>
+  <div class="actions"><button type="submit" value="" id="dlg-no">${t("取消", "Cancel")}</button><button type="submit" value="yes" id="dlg-yes"></button></div></form></dialog>
+<script>
+(function() {
+  var csrfToken = ${scriptJson(csrfToken)}, origin = ${scriptJson(origin)};
+  ${ERROR_SCRIPT}
+  ${ADMIN_SCRIPT}
+})();
+</script>`, { cls: "admin", css: ADMIN_CSS, section: ["管理", "Administration"], navRight: `<a class="btn ghost sm" href="/account">${t("账户", "Account")}</a>` });
+}
+
+const ADMIN_SCRIPT = `
+  var $ = function(id) { return document.getElementById(id); }, root = document.documentElement;
+  var each = function(sel, fn) { Array.prototype.forEach.call(document.querySelectorAll(sel), fn); };
+  function english() { return root.getAttribute("data-lang") === "en"; }
+  // texts and times in the reader's language and zone
+  function speak() {
+    var en = english();
+    each("[data-zh]", function(e) {
+      var s = e.getAttribute(en ? "data-en" : "data-zh"), tag = e.tagName;
+      if (tag === "OPTION") { e.textContent = s; return; }
+      if (tag === "INPUT") e.placeholder = s;
+      if (tag === "A") e.title = s;
+      if (!e.labels || !e.labels.length) e.setAttribute("aria-label", s);
+    });
+    each("time[data-at],time[data-day]", function(e) {
+      var at = e.getAttribute("data-at"), when = new Date((at || e.getAttribute("data-day")) * 1000);
+      if (+when) e.textContent = at ? when.toLocaleString(en ? "en" : "zh-CN", { dateStyle: en ? "medium" : "short", timeStyle: "short" }) : when.toLocaleDateString(en ? "en" : "zh-CN", { dateStyle: en ? "medium" : "short" });
+    });
+  }
+  speak();
+  new MutationObserver(speak).observe(root, { attributes: true, attributeFilter: ["data-lang"] });
+  var here = document.querySelector(".side a[aria-current]"), bar = here && here.parentNode;
+  if (bar && bar.scrollWidth > bar.clientWidth) bar.scrollLeft = here.offsetLeft - (bar.clientWidth - here.offsetWidth) / 2;
+
+  // what is said once the page is there again
+  var notes = { get: function(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }, set: function(k, v) { try { v === null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, v); } catch (e) {} } };
+  function say(text, ok, form) {
+    var box = (form && form.querySelector(".alert")) || $("msg");
+    box.textContent = text; box.className = "alert" + (ok ? " ok" : "");
+    if (box === $("msg")) window.scrollTo(0, 0); else box.scrollIntoView({ block: "nearest" });
+  }
+  var told = notes.get("adm:told");
+  if (told) { notes.set("adm:told", null); $("msg").textContent = told; $("msg").className = "alert ok"; }
+  function done(text, to) { notes.set("adm:told", text); if (to) location.href = to; else location.reload(); }
+
+  // a list as it was left: remembered in this tab, for the way back to it
+  function remember() { if (document.querySelector("[data-filters]")) notes.set("adm:" + location.pathname.replace(/^\\/admin\\/?$/, "/admin/users"), location.search); }
+  remember();
+  each("a[data-list]", function(a) { a.href = listOf(a.getAttribute("href")); });
+  function listOf(path) { return path + (notes.get("adm:" + path) || ""); }
+
+  async function call(data, form) {
+    try {
+      var r = await fetch("/admin/api", { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrfToken }, body: JSON.stringify(data) });
+      var d = {}; try { d = await r.json(); } catch (e) {}
+      if (r.ok) return d;
+      say(E(d.error, "操作失败", "That did not work"), false, form);
+    } catch (e) { say(L("没有连上，请再试一次。", "Could not connect. Try again."), false, form); }
+    return null;
+  }
+
+  // asks in the page: null when called off, else whether the box was ticked
+  function sure(title, texts, yes, plain, also) {
+    var dlg = $("dlg");
+    $("dlg-title").textContent = title; $("dlg-text").textContent = "";
+    texts.filter(Boolean).forEach(function(x) { var p = document.createElement("p"); p.textContent = x; $("dlg-text").append(p); });
+    $("dlg-yes").textContent = yes; $("dlg-yes").className = plain ? "pri" : "danger"; $("dlg-no").classList.remove("hidden");
+    $("dlg-tick").checked = false; $("dlg-also").classList.toggle("hidden", !also); $("dlg-also-text").textContent = also || "";
+    dlg.returnValue = ""; dlg.oncancel = null; dlg.showModal(); $("dlg-no").focus();
+    return new Promise(function(ok) { dlg.onclose = function() { ok(dlg.returnValue === "yes" ? { also: $("dlg-tick").checked } : null); }; });
+  }
+  function copy(text, b) {
+    var well = function() { var was = b.innerHTML; b.textContent = L("已复制", "Copied"); b.disabled = true; setTimeout(function() { b.innerHTML = was; b.disabled = false; }, 1500); };
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(well, function() {});
+    else { var ta = document.createElement("textarea"); ta.value = text; (b.closest("dialog") || document.body).appendChild(ta); ta.select(); try { document.execCommand("copy"); well(); } catch (e) {} ta.remove(); }
+  }
+  // A secret shown this once, each value with its own copy button. Only
+  // "I have saved it" closes it, and goes on to the app's page.
+  function showOnce(title, rows, to) {
+    var dlg = $("dlg"), box = $("dlg-text");
+    $("dlg-title").textContent = title; box.textContent = "";
+    rows.forEach(function(r) {
+      var lab = document.createElement("p"), line = document.createElement("div"), v = document.createElement("code"), c = document.createElement("button");
+      lab.textContent = r[0]; line.className = "secret"; v.textContent = r[1]; c.type = "button"; c.className = "sm"; c.textContent = L("复制", "Copy");
+      c.onclick = function() { copy(r[1], c); };
+      line.append(v, c); box.append(lab, line);
+    });
+    var note = document.createElement("p"); box.append(note);
+    note.textContent = L("密钥只显示这一次，关掉后就看不到了；丢了只能再生成一个新的。", "The secret is shown only now; once this is closed it can't be seen again, only replaced by a new one.");
+    $("dlg-also").classList.add("hidden"); $("dlg-no").classList.add("hidden");
+    $("dlg-yes").textContent = L("我已保存", "I have saved it"); $("dlg-yes").className = "pri";
+    dlg.oncancel = function(e) { e.preventDefault(); };
+    // (a browser may close it at the second Esc all the same: then it is opened again)
+    dlg.returnValue = ""; dlg.onclose = function() { if (dlg.returnValue === "yes") { if (to) location.href = to; else location.reload(); } else dlg.showModal(); };
+    dlg.showModal(); $("dlg-yes").focus();
+  }
+
+  window.addEventListener("pageshow", function(e) {
+    // come back to with the browser's own button: the list that shows is the one to return to
+    remember();
+    if (e.persisted) each('[data-form] button[type="submit"]', function(b) { b.disabled = false; });
+  });
+  each("[data-filters]", function(f) {
+    function go() {
+      var p = new URLSearchParams();
+      new FormData(f).forEach(function(v, k) { v = String(v).trim(); var s = f.elements[k]; if (v && !(k === "sort" && s.options && s.options[0].value === v)) p.set(k, v); });
+      location.href = f.getAttribute("action") + (p.toString() ? "?" + p : "");
+    }
+    f.addEventListener("submit", function(e) { e.preventDefault(); go(); });
+    f.addEventListener("change", function(e) { if (e.target.tagName === "SELECT") go(); });
+    // come back to with the browser's own button: what it shows is what is listed
+    window.addEventListener("pageshow", function(e) { if (e.persisted) { f.reset(); each("[data-per]", function(s) { Array.prototype.forEach.call(s.options, function(o) { o.selected = o.defaultSelected; }); }); } });
+  });
+  each("[data-per]", function(s) { s.addEventListener("change", function() { location.href = s.value; }); });
+
+  function val(id) { return $(id).value.trim(); }
+  function lines(id) { return $(id).value.split(/\\n+/).map(function(s) { return s.trim(); }).filter(Boolean); }
+  function picked(name) { var r = document.querySelector('input[name="' + name + '"]:checked'); return r ? r.value : ""; }
+  function ticked(cls) { return Array.prototype.map.call(document.querySelectorAll("." + cls + ":checked"), function(x) { return x.getAttribute("data-m"); }); }
+  if ($("pol-all")) $("pol-all").onchange = function() { $("pol-lists").classList.toggle("dim", this.checked); };
+  if ($("p-id")) $("p-id").oninput = function() { $("p-cb").textContent = origin + "/login/oauth/" + (this.value || "<id>") + "/callback"; };
+  var saved = function() { return L("已保存", "Saved"); };
+  var FORMS = {
+    "email-add": [function() { return { email: val("em-new") }; }, function() { done(L("邮箱已添加", "Address added")); }],
+    "client-create": [function() { return { name: val("c-name"), redirect_uris: $("c-uris").value.split(/\\s+/).filter(Boolean), scopes: val("c-scopes"), confidential: $("c-secret").checked, consent: picked("c-consent") || "always" }; },
+      function(d) { var to = "/admin/apps/" + encodeURIComponent(d.client_id); if (d.client_secret) showOnce(L("应用已创建", "App created"), [["Client ID", d.client_id], ["Client Secret", d.client_secret]], to); else done(L("应用已创建", "App created"), to); }],
+    "client-update": [function() { return { redirect_uris: $("uris-list").value.split(/\\s+/).filter(Boolean) }; }, function() { done(saved()); }],
+    "client-policy": [function() { return { allow_all: $("pol-all").checked, allow_list: lines("pol-list"), allow_url: val("pol-url"), allow_url_auth: $("pol-auth").value,
+      login_methods: ticked("lm-m"), mfa_policy: picked("pol-mfa") || "off", mfa_methods: ticked("mm-m"), passkey_skips_mfa: $("pol-pk-skip").checked, consent: picked("pol-consent") || "always" }; }, function() { done(saved()); }],
+    "provider-save": [function(f) { return { editing: !!f.dataset.editing, id: val("p-id"), name: val("p-name"), authorize_url: val("p-auth"), token_url: val("p-token"), userinfo_url: val("p-user"), client_id: val("p-cid"), client_secret: $("p-secret").value, scopes: val("p-scopes") }; },
+      function(d, sent) { done(saved(), "/admin/providers/" + encodeURIComponent(sent.id.toLowerCase())); }]
+  };
+  each("[data-form]", function(f) {
+    f.addEventListener("submit", async function(e) {
+      e.preventDefault();
+      // once: a second press while it runs would make a second app
+      var b = f.querySelector('button[type="submit"]'), kind = f.getAttribute("data-form"), how = FORMS[kind];
+      if (b.disabled) return;
+      b.disabled = true;
+      var data = how[0](f); data.action = kind; if (f.dataset.id) data.id = f.dataset.id;
+      var d = await call(data, f);
+      // (stays off when it worked: the page is on its way out, and a second press would do it twice)
+      if (d) how[1](d, data); else b.disabled = false;
+    });
+  });
+
+  // each asks first where that is needed, and says what became of it
+  var ACTS = {
+    registration: function(b) { return { send: { value: b.getAttribute("data-value") }, told: b.getAttribute("data-value") === "open" ? L("注册已开放", "Registration is open") : L("注册已关闭", "Registration is closed") }; },
+    role: function(b) {
+      var admin = b.getAttribute("data-role") === "admin";
+      return { ask: admin ? [L("把这个用户设为管理员？", "Make this user an administrator?"), [L("管理员能改这里的所有设置，也能管理其他用户。", "Administrators can change every setting here and manage other users.")], L("设为管理员", "Make admin"), true]
+        : [L("取消这个用户的管理员身份？", "Remove this user's administrator role?"), [L("之后不能再打开管理页。", "They can no longer open these pages.")], L("取消管理员", "Remove the role")], send: { role: b.getAttribute("data-role") }, told: saved() };
+    },
+    "email-verify": function(b) { return { send: { email: b.getAttribute("data-email"), verified: b.getAttribute("data-v") === "1" }, told: saved() }; },
+    "email-remove": function(b) { return { ask: [L("删除这个邮箱？", "Remove this address?"), [b.getAttribute("data-email"), L("如果它是主要邮箱，会换成这个用户的另一个邮箱。", "If it is the primary one, another of the user's addresses takes its place.")], L("删除", "Remove")], send: { email: b.getAttribute("data-email") }, told: L("邮箱已删除", "Address removed") }; },
+    "user-reset-mfa": function() { return { ask: [L("关闭这个用户的两步验证？", "Turn off this user's two-step verification?"), [L("备用码也会失效。用户之后可以重新设置。", "The backup codes stop working too. The user can set it up again.")], L("重置", "Reset")], told: L("两步验证已重置", "Two-step verification reset") }; },
+    "client-skips-clear": function() { return { ask: [L("清除这个应用在所有浏览器上记住的授权？", "Clear what every browser remembered for this app?"), [L("之后每个人登录它都会重新询问。", "Everyone is asked again next time.")], L("清除", "Clear")], told: L("已清除", "Cleared") }; },
+    "client-secret-reset": function(b) { return { ask: [L("生成新的 Client Secret？", "Make a new client secret?"), [L("旧的会立即失效，用它的应用要换成新的。", "The old one stops working at once; the app must be given the new one.")], L("生成", "Make it")],
+      then: function(d) { showOnce(L("新的 Client Secret", "New client secret"), [["Client ID", b.getAttribute("data-id")], ["Client Secret", d.client_secret]]); } }; },
+    "client-delete": function() { return { ask: [L("删除这个应用？", "Delete this app?"), [L("使用它的登录会立即失效。", "Sign-ins through it stop working at once.")], L("删除", "Delete")], told: L("应用已删除", "App deleted"), to: listOf("/admin/apps") }; },
+    "provider-toggle": function(b) { return { send: { enabled: b.getAttribute("data-on") === "1" }, told: saved() }; },
+    "provider-trust-email": function(b) { var on = b.getAttribute("data-on") === "1"; return { ask: on && [L("信任它给的邮箱？", "Trust the addresses it gives?"), [L("只有这个登录方确实核实过用户的邮箱时才打开：打开后它给的邮箱会匹配应用白名单和 Access 的邮箱规则。", "Turn this on only if the provider really checks its users' addresses: the addresses it gives will then match app allowlists and Access email rules.")], L("信任", "Trust")], send: { trust: on }, told: saved() }; },
+    "provider-delete": function(b) { var n = +b.getAttribute("data-n"); return { ask: [L("删除这个第三方登录？", "Delete this provider?"), [n ? L("绑定了它的 " + n + " 位用户会失去这种登录方式。", n + " linked user(s) lose this way of signing in.") : L("现在没有用户绑定它。", "Nobody is linked to it now.")], L("删除", "Delete")], told: L("已删除", "Deleted"), to: "/admin/providers" }; },
+    "qr-code-revoke": function(b) { return { ask: [L("停用「" + b.getAttribute("data-name") + "」？", "Revoke \\u201c" + b.getAttribute("data-name") + "\\u201d?"), [L("这是 " + b.getAttribute("data-owner") + " 的授权码。二维码马上失效，之后不能再用它登录。", "This code is " + b.getAttribute("data-owner") + "'s. It stops working at once.")], L("停用", "Revoke"), false,
+      L("同时退出用它登录的会话", "Also end the sessions signed in with it")], also: "sessions", told: L("授权码已停用", "Code revoked") }; }
+  };
+  document.addEventListener("click", async function(e) {
+    var on = e.target.closest ? e.target : null, b = on && on.closest("[data-act],[data-copy]");
+    if (!b) {
+      // anywhere on a row opens it, unless text is being picked out
+      var row = on && !on.closest("a,button,input,select,label") && on.closest("tr[data-href]");
+      if (row && !String(window.getSelection())) { if (e.ctrlKey || e.metaKey) window.open(row.getAttribute("data-href"), "_blank", "noopener"); else location.href = row.getAttribute("data-href"); }
+      return;
+    }
+    if (b.hasAttribute("data-copy")) return copy(b.getAttribute("data-copy"), b);
+    var act = b.getAttribute("data-act"), how = ACTS[act](b), data = Object.assign({ action: act }, how.send);
+    if (b.hasAttribute("data-id")) data.id = b.getAttribute("data-id");
+    if (how.ask) { var yes = await sure.apply(null, how.ask); if (!yes) return; if (how.also) data[how.also] = yes.also; }
+    b.disabled = true;
+    var d = await call(data);
+    b.disabled = false;
+    if (d) { if (how.then) how.then(d); else done(how.told, how.to); }
+  });
+`;
+
+async function handleAdminPage(request, env, url) {
+  const session = await getSession(request, env);
+  if (!session) return Response.redirect(url.origin + "/login?return_to=" + encodeURIComponent(url.pathname + url.search), 302);
+  if (session.user.role !== "admin") return htmlResponse(renderShell("Admin", `<div class="login"><h1>${t("需要管理员权限", "Administrators only")}</h1><p class="sub">${t("你的账户不是管理员。", "Your account is not an administrator.")}</p><a class="btn" href="/account">${t("返回我的账户", "Back to my account")}</a></div>`), 403);
+  const ruled = await strictGate(request, env, session);
+  if (ruled) return ownPageStopped(request, env, url, session, ruled, url.pathname + url.search, true);
+  const [, , tab = "users", ...rest] = url.pathname.replace(/\/$/, "").split("/");
+  let id = "", page = null;
+  try { id = decodeURIComponent(rest[0] || ""); } catch (_) { rest.push(""); }
+  if (rest.length < 2) {
+    if (tab === "users") page = id ? await adminUser(env, url, session.user, id) : await adminUsers(env, url);
+    else if (tab === "apps") page = id ? await adminApp(env, url, id) : await adminApps(env, url);
+    else if (tab === "providers") page = id ? await adminProvider(env, url, id) : await adminProviders(env, url);
+    else if (tab === "qr-codes" && !id) page = await adminQrCodes(env, url);
+    else if (tab === "registration" && !id) page = await adminRegistration(env);
+  }
+  const found = !!page;
+  if (!page) page = { title: "没有这一页 Not found", body: adminHead("没有这一页", "There is no such page", t("它可能已经被删除了，从旁边的菜单再找找看。", "It may have been deleted. Try the menu.")) };
+  return htmlResponse(renderAdmin(tab, page, {
+    csrfToken: session.sess.csrf_token || "", origin: url.origin,
+    qrRequests: (await qrCodesOf(env, session.user.id)).length ? await qrWaiting(env, session.user.id) : null,
+  }), found ? 200 : 404);
+}
+// </admin-pages>
+
 // ---- Main Router ----
 
 export default {
@@ -7018,7 +7487,7 @@ async function route(request, env) {
   if (path === "/account/mfa/always" && method === "POST") return handleMfaAlways(request, env, url);
 
   if ((path === "/" || path === "/account") && method === "GET") return handleAccountPage(request, env);
-  if (path === "/admin" && method === "GET") return handleAdminPage(request, env, url);
+  if ((path === "/admin" || (path.startsWith("/admin/") && path !== "/admin/api")) && method === "GET") return handleAdminPage(request, env, url);
   if (path === "/admin/api" && method === "POST") return handleAdminApi(request, env, url);
 
   if (path === "/account/passkey/delete" && method === "POST") {

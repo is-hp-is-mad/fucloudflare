@@ -313,42 +313,182 @@ console.log("this site only: ok");
   console.log("QR sign-in: ok");
 }
 
-// An app's redirect URIs, changed on the administrators' page.
-for (const [name, size, locale] of [["desktop", { width: 1280, height: 860 }, "zh-CN"], ["mobile", { width: 390, height: 844 }, "en-US"]]) {
-  const bad = (m) => { console.error("redirect URIs, " + name + ": " + m); process.exit(1); };
-  const page = await (await plain.newContext({ viewport: size, locale })).newPage();
-  page.on("pageerror", (e) => bad(String(e)));
-  await page.goto(site + "/login", { waitUntil: "networkidle" });
-  await page.fill("#login-id", "uicheck"); await page.fill("#login-pw", "a long ui check password");
-  await page.click("#form-login button[type=submit]");
-  await page.waitForURL(site + "/account");
-  await page.goto(site + "/admin", { waitUntil: "networkidle" });
-  const app = "Status " + name, old = `https://${name}.old.example/cb`, moved = [`https://${name}.new.example/cb`, "http://localhost:3000/cb"];
-  await page.click('[data-act="client-new"]').catch(() => bad("not an administrator: " + page.url()));
-  await page.fill("#c-name", app); await page.fill("#c-uris", old); await page.uncheck("#c-secret");
-  const row = page.locator(".row", { has: page.locator("b", { hasText: app }) });
-  // saving reloads the page
-  const saved = async (press) => { await Promise.all([page.waitForNavigation({ timeout: 15000 }), press()]).catch(async () => bad("not saved: " + await page.locator("#msg").innerText())); await page.waitForLoadState("networkidle"); };
-  await saved(() => page.click("#client-form button[type=submit]"));
-  await row.locator('[data-act="uris-edit"]').click();
-  if ((await page.inputValue("#uris-list")) !== old) bad("the form shows " + await page.inputValue("#uris-list"));
-  if (await page.isVisible("#uris-fucf")) bad("an ordinary app is called fucf's own");
-  const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-  if (wide > 0) bad(`${wide}px wider than the screen`);
-  await page.screenshot({ path: `${out}/auth-admin-uris-${name}.png` });
-  await page.fill("#uris-list", "http://elsewhere.example/cb"); await page.click("#uris-form button[type=submit]");
-  await page.waitForSelector("#msg:not(.hidden)", { timeout: 10000 }).catch(() => bad("plain http is not refused"));
-  await page.fill("#uris-list", moved.join("\n"));
-  await saved(() => page.click("#uris-form button[type=submit]"));
-  const now = await row.innerText();
-  if (now.includes(old) || !moved.every((u) => now.includes(u))) bad("after saving the row says " + now);
-  // the panel's own app keeps what it has
-  await page.click('[data-act="uris-edit"][data-id="dashboard-fucloudflare"]');
-  if (!(await page.isVisible("#uris-fucf"))) bad("fucf's own app is not called that");
-  await page.fill("#uris-list", moved[0]); await page.click("#uris-form button[type=submit]");
-  await page.waitForSelector("#msg:not(.hidden)", { timeout: 10000 }).catch(() => bad("the panel's address could be taken away"));
-  console.log("redirect URIs", name + ": ok;", (await page.locator("#msg").innerText()).slice(0, 80));
+// The administrators' pages: their layout at every size and in both languages,
+// then the things one does there, in a real browser on fucf's own runtime.
+{
+  const bad = (m) => { console.error("administration: " + m); process.exit(1); };
+  const signedIn = async (opts) => {
+    const page = await (await plain.newContext(opts)).newPage();
+    page.on("pageerror", (e) => bad(page.url() + ": " + e));
+    await page.goto(site + "/login", { waitUntil: "networkidle" });
+    await page.fill("#login-id", "uicheck"); await page.fill("#login-pw", "a long ui check password");
+    await page.click("#form-login button[type=submit]");
+    await page.waitForURL(site + "/account");
+    return page;
+  };
+  const pages = ["/admin/users", "/admin/apps", "/admin/apps?add=1", "/admin/apps/dashboard-fucloudflare", "/admin/providers", "/admin/providers?add=github", "/admin/qr-codes", "/admin/registration", "/admin/users?q=nobody"];
+  // what does not fit or is out of line, measured in the page
+  const wrong = () => {
+    const out = [], box = (e) => e.getBoundingClientRect(), seen = (e) => e.offsetParent !== null || getComputedStyle(e).position === "fixed";
+    const all = (sel, from = document) => [...from.querySelectorAll(sel)].filter(seen), wide = document.documentElement.clientWidth;
+    // (what sticks out is clipped, so the page itself never gets wider: each part is looked at)
+    for (const e of all(".top *,.pane *")) if (!e.closest("svg,thead") && box(e).width && box(e).right > wide + 1) { out.push("beyond the screen's edge: " + e.tagName + " " + e.className + " " + e.textContent.trim().slice(0, 40)); break; }
+    const side = document.querySelector(".side"), pane = document.querySelector(".pane"), s = box(side), p = box(pane);
+    const onTop = innerWidth <= 640 || (innerWidth <= 820 && innerHeight > innerWidth);
+    if (onTop ? s.bottom > p.top + 1 : s.right > p.left || Math.abs(s.top - p.top) > 1) out.push("the menu is not " + (onTop ? "above" : "left of") + " the page");
+    const here = document.querySelector(".side [aria-current]");
+    if (!here || box(here).left < s.left - 1 || box(here).right > s.right + 1) out.push("the open tab is out of the menu's view");
+    for (const a of all(".side a")) if (a.scrollWidth > a.clientWidth + 1) out.push("a tab's name is cut: " + a.innerText);
+    for (const c of all(".card")) for (const e of all("*", c)) {
+      const b = box(e), k = box(c);
+      if (b.width && !e.closest("svg") && !e.closest("thead") && (b.right > k.right + 1 || b.left < k.left - 1)) { out.push("out of its card: " + e.tagName + " " + e.className + " " + e.textContent.trim().slice(0, 40)); break; }
+    }
+    // one row of controls: the same height and the same middle
+    for (const row of all(".filters,.acts,.pages .nums")) {
+      const lines = new Map();
+      for (const e of [...row.children].filter((x) => seen(x) && x.type !== "hidden" && !x.matches(".clear"))) { const b = box(e), k = Math.round(b.top + b.height / 2); (lines.get(k) || lines.set(k, []).get(k)).push(b.height); }
+      const mids = [...lines.keys()].sort((a, b) => a - b);
+      mids.forEach((m, i) => { if (i && m - mids[i - 1] < 20) out.push("controls out of line in " + row.className + ": " + mids.join(", ")); });
+      for (const h of lines.values()) if (Math.max(...h) - Math.min(...h) > 1) out.push("controls of unequal height in " + row.className + ": " + h.join(", "));
+    }
+    // a table: every head over its own cells
+    const heads = all(".tw thead th").map(box);
+    for (const tr of all(".tw tbody tr").slice(0, 3)) if (heads.length && heads[0].width > 2) [...tr.children].forEach((td, i) => { if (Math.abs(box(td).left - heads[i].left) > 1) out.push("a cell is not under its head"); });
+    return out;
+  };
+  const sizes = { desktop: [1280, 860], laptop: [1110, 760], tablet: [1024, 768], "tablet-upright": [768, 1024], landscape: [844, 390], mobile: [390, 844], small: [360, 700] };
+  const measured = [];
+  for (const locale of ["zh-CN", "en-US"]) {
+    const page = await signedIn({ locale, viewport: { width: 1280, height: 860 } });
+    await page.goto(site + "/admin", { waitUntil: "networkidle" });
+    const uid = await page.locator("tr[data-href]", { hasText: "uicheck" }).first().getAttribute("data-href").catch(() => bad("no row for uicheck: " + page.url()));
+    for (const at of [...pages, uid, uid.replace("users/", "qr-codes?user=")]) {
+      await page.goto(site + at, { waitUntil: "networkidle" });
+      for (const [name, [width, height]] of Object.entries(sizes)) {
+        await page.setViewportSize({ width, height });
+        // (the menu is brought into place as the page loads)
+        if (name === "tablet-upright" || name === "mobile" || name === "small") await page.reload({ waitUntil: "networkidle" });
+        const found = await page.evaluate(wrong);
+        for (const f of new Set(found)) measured.push(`${locale} ${name} ${at.replace(uid, "/admin/users/ID")}: ${f}`);
+        if (name === "desktop" || name === "mobile" || name === "landscape") for (const scheme of locale === "zh-CN" ? ["light", "dark"] : ["light"]) {
+          await page.emulateMedia({ colorScheme: scheme }); await page.waitForTimeout(80);
+          await page.screenshot({ path: `${out}/auth-admin-${locale.slice(0, 2)}-${scheme}-${name}-${at.replace(uid, "user").replace(/^\/admin\//, "").replace(/\W+/g, "-")}.png`, fullPage: true });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 860 });
+    }
+    await page.context().close();
+  }
+  // (all of them at once, so that one run shows everything there is to put right)
+  if (measured.length) bad("layout:\n" + measured.join("\n"));
+  console.log("administration: layout ok,", Object.keys(sizes).length, "sizes, 2 languages,", pages.length + 2, "pages");
+
+  for (const [name, size, locale] of [["desktop", { width: 1280, height: 860 }, "zh-CN"], ["mobile", { width: 390, height: 844 }, "en-US"]]) {
+    const page = await signedIn({ viewport: size, locale }), zh = locale === "zh-CN";
+    const wrongAt = (m) => bad(name + " at " + page.url().replace(site, "") + ": " + m);
+    const goes = async (press, to) => { await Promise.all([page.waitForURL(to, { timeout: 15000 }), press()]).catch(async () => wrongAt(`expected ${to}; ` + (await page.locator("main").innerText()).slice(0, 300))); await page.waitForLoadState("networkidle"); };
+    // saving loads the page again and says so
+    const saved = async (press) => { await Promise.all([page.waitForNavigation({ timeout: 15000 }), press()]).catch(async () => wrongAt("not saved: " + (await page.locator(".alert:visible").allInnerTexts()).join(" / "))); await page.waitForLoadState("networkidle"); if (!(await page.isVisible("#msg.ok"))) wrongAt("does not say that it was saved"); };
+    const yes = async () => { await page.waitForSelector("#dlg[open]", { timeout: 5000 }).catch(() => wrongAt("does not ask first")); await page.click("#dlg-yes"); };
+    const refused = async (press, what) => { await press(); await page.waitForSelector("form .alert:not(.hidden)", { timeout: 10000 }).catch(() => wrongAt(what)); };
+
+    // a new app, from the list; its addresses
+    const app = "Status " + name, old = `https://${name}.old.example/cb`, moved = [`https://${name}.new.example/cb`, "http://localhost:3000/cb"];
+    await page.goto(site + "/admin/apps", { waitUntil: "networkidle" });
+    await goes(() => page.click('a[href="/admin/apps?add=1"]'), site + "/admin/apps?add=1");
+    await page.fill("#c-name", app); await page.fill("#c-uris", old);
+    await page.click("#client-form button[type=submit]");
+    await page.waitForSelector("#dlg[open] .secret", { timeout: 10000 }).catch(() => wrongAt("the new secret is not shown"));
+    await page.keyboard.press("Escape"); await page.waitForTimeout(100);
+    if ((await page.locator("#dlg[open] .secret code").allInnerTexts()).filter((x) => /^(app|sec)_/.test(x)).length !== 2) wrongAt("the secret went with the Esc key");
+    await page.screenshot({ path: `${out}/auth-admin-secret-${name}.png` });
+    await goes(() => page.click("#dlg-yes"), /\/admin\/apps\/app_/);
+    const appPage = page.url();
+    if ((await page.inputValue("#uris-list")) !== old) wrongAt("the form shows " + await page.inputValue("#uris-list"));
+    await page.fill("#uris-list", "http://elsewhere.example/cb");
+    await refused(() => page.click("#uris-form button[type=submit]"), "plain http is not refused");
+    await page.fill("#uris-list", moved.join("\n"));
+    await saved(() => page.click("#uris-form button[type=submit]"));
+    if ((await page.inputValue("#uris-list")) !== moved.join("\n")) wrongAt("after saving the form shows " + await page.inputValue("#uris-list"));
+    // who may use it
+    await page.uncheck("#pol-all"); await page.fill("#pol-list", "somebody"); await page.check('input[name="pol-mfa"][value="if_present"]');
+    await saved(() => page.click("#policy-form button[type=submit]"));
+    if (await page.isChecked("#pol-all") || (await page.inputValue("#pol-list")) !== "somebody" || !(await page.isChecked('input[name="pol-mfa"][value="if_present"]')) || !(await page.isVisible(".admin-hint"))) wrongAt("the policy was not kept");
+    // the panel's own app keeps what it has
+    await page.goto(site + "/admin/apps/dashboard-fucloudflare", { waitUntil: "networkidle" });
+    await page.fill("#uris-list", moved[0]);
+    await refused(() => page.click("#uris-form button[type=submit]"), "the panel's address could be taken away");
+
+    // the list narrows by the address, comes back as it was left, and the row opens
+    await page.goto(site + "/admin/apps", { waitUntil: "networkidle" });
+    await goes(() => page.selectOption('select[name="who"]', "list"), site + "/admin/apps?who=list");
+    await page.fill('input[name="q"]', name);
+    await goes(() => page.press('input[name="q"]', "Enter"), new RegExp(`/admin/apps\\?q=${name}&who=list$`));
+    const rows = await page.locator("tbody tr").allInnerTexts();
+    if (rows.length !== 1 || !rows[0].includes(app)) wrongAt("the list shows " + JSON.stringify(rows));
+    const kept = page.url();
+    await page.reload({ waitUntil: "networkidle" });
+    if ((await page.inputValue('select[name="who"]')) !== "list" || (await page.inputValue('input[name="q"]')) !== name) wrongAt("a reload forgets the filters");
+    await goes(() => page.locator("tbody tr td").nth(2).click(), appPage);
+    await goes(() => page.click("a.crumb"), kept);
+    await page.goBack({ waitUntil: "networkidle" }); if (page.url() !== appPage) wrongAt("back leads to " + page.url());
+    await page.click('[data-act="client-delete"]');
+    await goes(yes, kept);
+    if (await page.locator("tbody tr").count()) wrongAt("the deleted app is still listed");
+
+    // a user, by keyboard from the list; an address added and taken away
+    await page.goto(site + "/admin", { waitUntil: "networkidle" });
+    const link = page.locator("tbody tr", { hasText: "uicheck" }).locator("a.name").first();
+    await link.focus(); await goes(() => page.keyboard.press("Enter"), /\/admin\/users\/[^/?]+$/);
+    await page.fill("#em-new", `${name}@more.example`);
+    await saved(() => page.press("#em-new", "Enter"));
+    await page.click(`[data-act="email-remove"][data-email="${name}@more.example"]`);
+    await page.waitForSelector("#dlg[open]"); await page.screenshot({ path: `${out}/auth-admin-dialog-${name}.png` });
+    await page.keyboard.press("Escape"); await page.waitForTimeout(100);
+    if (!(await page.locator("main").innerText()).includes(`${name}@more.example`)) wrongAt("called off, and yet removed");
+    await page.click(`[data-act="email-remove"][data-email="${name}@more.example"]`);
+    await saved(yes);
+    if ((await page.locator(".pane").innerText()).includes(`${name}@more.example`)) wrongAt("the address is still there");
+
+    // a provider, and registration
+    await page.goto(site + "/admin/providers?add=github", { waitUntil: "networkidle" });
+    await page.fill("#p-id", "gh-" + name); await page.fill("#p-cid", "cid"); await page.fill("#p-secret", "a secret");
+    if (!(await page.innerText("#p-cb")).endsWith(`/login/oauth/gh-${name}/callback`)) wrongAt("the callback says " + await page.innerText("#p-cb"));
+    await goes(() => page.click("#provider-form button[type=submit]"), site + "/admin/providers/gh-" + name);
+    if ((await page.content()).includes("a secret")) wrongAt("the provider's secret is in the page");
+    await saved(() => page.click('[data-act="provider-toggle"]'));
+    await page.click('[data-act="provider-delete"]'); await goes(yes, site + "/admin/providers");
+    await page.goto(site + "/admin/registration", { waitUntil: "networkidle" });
+    const was = await page.locator(".seg .tab.on").getAttribute("data-value"), other = was === "open" ? "closed" : "open";
+    for (const v of [other, was]) { await saved(() => page.click(`.seg [data-value="${v}"]`)); if ((await page.locator(".seg .tab.on").getAttribute("data-value")) !== v) wrongAt("registration did not change to " + v); }
+    // the language switch reaches options and placeholders too
+    await page.goto(site + "/admin/users", { waitUntil: "networkidle" });
+    const said = async () => [await page.getAttribute('input[name="q"]', "placeholder"), await page.locator('select[name="role"] option').first().innerText()].join(" ");
+    const before = await said(); await page.click("#lang"); const after = await said();
+    if (/Search/.test(zh ? before : after) || !/Search.*Any role/.test(zh ? after : before)) wrongAt(`languages: ${before} / ${after}`);
+    console.log("administration", name + ": ok");
+    await page.context().close();
+  }
+
+  // many users: pages of them, on fucf's own D1
+  const page = await signedIn({ viewport: { width: 1280, height: 860 }, locale: "zh-CN" });
+  await page.goto(site + "/admin/users?per=10", { waitUntil: "networkidle" });
+  const total = Number((await page.locator(".pages [role=status]").innerText()).match(/共 (\d+) 个/)[1]);
+  if (total > 200) {
+    const last = Math.ceil(total / 10), seen = new Set(await page.locator("tbody a.name").evaluateAll((l) => l.map((a) => a.href)));
+    const t0 = Date.now(); await Promise.all([page.waitForNavigation(), page.click(`.nums a[href$="page=2"]`)]); console.log("administration: page 2 of", last, "in", Date.now() - t0, "ms");
+    for (const a of await page.locator("tbody a.name").evaluateAll((l) => l.map((x) => x.href))) if (seen.has(a)) bad("one user on two pages");
+    await page.selectOption("[data-per]", { label: "100" }); await page.waitForURL(/per=100/); await page.waitForLoadState("networkidle");
+    if ((await page.locator("tbody tr").count()) !== 100) bad("100 a page shows " + await page.locator("tbody tr").count());
+    for (const q of ["seen=yes", "seen=no&sort=seen", "way=none", "email=unverified&mfa=off&since=7", "sort=name-z&q=many%201"]) {
+      const t1 = Date.now(); const r = await page.goto(site + "/admin/users?" + q); if (r.status() !== 200 || !(await page.locator("tbody tr").count()) && !/way=none/.test(q)) bad(q + " answers " + r.status() + " with " + await page.locator("tbody tr").count() + " rows");
+      console.log("administration:", q, Date.now() - t1, "ms");
+    }
+    await page.goto(site + "/admin/users?per=10&page=" + Math.ceil(last / 2), { waitUntil: "networkidle" });
+    for (const [n, w] of [["desktop", 1280], ["mobile", 390]]) { await page.setViewportSize({ width: w, height: 844 }); const f = await page.evaluate(wrong); if (f.length) bad(n + ", many users: " + f.join("; ")); await page.screenshot({ path: `${out}/auth-admin-many-${n}.png`, fullPage: true }); }
+  } else bad("only " + total + " users: the seeding in ci.yml did not work");
   await page.context().close();
+  console.log("administration: ok");
 }
 await plain.close();
 console.log("auth screenshots in", out);

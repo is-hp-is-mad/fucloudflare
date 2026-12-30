@@ -6200,10 +6200,10 @@ document.addEventListener("keydown", e => {
 // only. Migration from the provider deployed as an ordinary Worker is a dry
 // run first; its plan is shown, and a second press runs it.
 const AUTH_STATUS = { active: ["ok", "运行中"], disabled: ["", "未开启"], unbound: ["warn", "已开启，但主机没有绑定（域名被删了？）"] };
-function confirmHtml(title, html, okText, danger) {
+function confirmHtml(title, html, okText, danger, cls = "") {
   return new Promise(resolve => {
     const m = document.getElementById("modal");
-    m.innerHTML = `<div class="ov center"><div class="dialog wide box" role="alertdialog" aria-modal="true"><h2>${esc(title)}</h2><div class="boxb">${html}</div>
+    m.innerHTML = `<div class="ov center"><div class="dialog wide box ${cls}" role="alertdialog" aria-modal="true"><h2>${esc(title)}</h2><div class="boxb">${html}</div>
       <div class="btns"><button type="button" data-x="0">取消</button>${okText ? `<button type="button" class="${danger ? "danger" : "pri"}" data-x="1">${esc(okText)}</button>` : ""}</div></div></div>`;
     const done = v => { m.innerHTML = ""; document.removeEventListener("keydown", key); resolve(v); };
     const key = e => { if (e.key === "Escape") done(false); };
@@ -6780,9 +6780,9 @@ Object.assign(A, {
       { label: "登录于", cls: "nw", fmt: s => when(new Date(s.created_at * 1000).toISOString()) },
       { label: "怎么登录的", fmt: s => axMethod(s.first || "") },
       { label: "过了哪些验证", fmt: s => axList(Object.keys(s.steps || {}).map(axStep)) || '<span class="hint">没有</span>' },
-      { label: "浏览器", fmt: s => axNo(s.ua || "—") },
-      { label: "IP", fmt: s => axNo(s.ip || "—") },
-    ], l, null, "<b>没有打开的会话</b>") + '<p class="hint">面板和 Access 站点的会话由这些登录换来，要一起结束就用“全部下线”。</p>', "");
+      // (.txt: at least 14em, so an IPv4 address keeps to one line and an IPv6 one may take two; a column of its own was squeezed to a character)
+      { label: "浏览器和 IP", cls: "txt", fmt: s => axNo(s.ua || "—") + `<div class="hint">${axNo(s.ip || "—")}</div>` },
+    ], l, null, "<b>没有打开的会话</b>") + '<p class="hint">面板和 Access 站点的会话由这些登录换来，要一起结束就用“全部下线”。</p>', "", false, "xwide");
   },
   axEnroll: d => {
     const p = axPerson(d.id);
@@ -8609,6 +8609,7 @@ const I18N_EN = {
   "还不清楚": "not known yet",
   "依据": "Based on",
   "浏览器": "Browser",
+  "浏览器和 IP": "Browser and IP",
   "多数访客读 {} 页以内": "most visitors read {} pages or fewer",
   "现在是平时高峰的 {} 倍，已收紧": "now {} times the usual peak: tightened",
   "访客还少，先用默认值": "few visitors so far: the default",
