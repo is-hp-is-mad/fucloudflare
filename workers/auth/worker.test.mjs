@@ -3427,6 +3427,23 @@ test("Administration: apps and codes are narrowed like users; an administrator r
   assert.equal(inside.status, 400);
 });
 
+test("Administration: a copy of the database that lacks a newer table or column still shows every page; an address found by a search is named", async () => {
+  const w = await crowd(20), db = w.env.AUTH_DB;
+  await db.prepare("INSERT INTO user_emails (user_id, email, verified, source, created_at) VALUES ('u00002', 'spare@four.example', 1, 'admin', 1)").run();
+  const found = await w.listed("?q=SPARE");
+  assert.deepEqual(found.ids, ["u00002"]);
+  assert.ok(found.html.includes("spare@four.example"));
+  await db.prepare("INSERT INTO oauth_providers (id, name, authorize_url, token_url, userinfo_url, client_id, client_secret, enabled, created_at) VALUES ('dim', 'Dim', 'https://a.example/', 'https://a.example/', 'https://a.example/', 'c', 's', 0, 1)").run();
+  assert.ok((await (await w.get("/admin/apps/dashboard-fucloudflare")).text()).includes("Dim（已停用）"), "one that is switched off says so");
+  await db.prepare("INSERT INTO qr_codes (id, user_id, name, secret_hash, created_at) VALUES ('c1', 'u00002', 'one', 'h', 1)").run();
+  const all = ["/admin", "/admin/users?q=ann", "/admin/users?email=verified", "/admin/users?email=unverified", "/admin/users?way=qr", "/admin/users?way=none", "/admin/users/u00002", "/admin/qr-codes", "/admin/qr-codes?auto=yes", "/admin/qr-codes?auto=no", "/admin/apps"];
+  for (const lost of ["ALTER TABLE qr_codes DROP COLUMN auto", "DROP TABLE user_emails", "DROP TABLE qr_codes"]) {
+    await db.prepare(lost).run();
+    for (const at of all) assert.equal((await w.get(at)).status, 200, lost + ": " + at);
+    if (lost.endsWith("auto")) assert.ok((await (await w.get("/admin/qr-codes?auto=no")).text()).includes("one"));
+  }
+});
+
 test("Administration: a request waiting for the administrator's yes shows on every one of its pages", async () => {
   const w = await crowd(3), db = w.env.AUTH_DB, now = Math.floor(Date.now() / 1000);
   assert.ok(!(await (await w.get("/admin/apps")).text()).includes('id="qr-waiting"'), "no codes, nothing to wait for");

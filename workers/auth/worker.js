@@ -1358,6 +1358,7 @@ select{width:100%;height:40px;padding:0 10px;border:1px solid var(--line);border
 .app i{display:grid;place-items:center;width:40px;height:40px;border-radius:10px;background:var(--tint);color:var(--sub);font:500 16px/1 var(--serif);font-style:normal}
 .foot{margin-top:18px;text-align:center;font-size:12.5px;color:var(--placeholder)}
 @media (max-width:520px){.login{border-radius:24px;padding:26px 20px}main{padding-top:24px}.top{padding:0 12px}.hide-sm{display:none}}
+@media (max-width:400px){.top{padding:0 10px;gap:6px}.tools{gap:0}.tools .ghost{padding:0 7px}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 `;
 
@@ -5891,8 +5892,8 @@ const QR_CODES_SCRIPT = `
 // provider; what a list is narrowed to and sorted by stands in the address
 // too, so reload, back and a passed-on link show the same. The database does
 // the narrowing: a page holds the rows it shows and no others. Nothing that
-// is a secret (a hash, a session's id, an Authorization value) is selected
-// for a page. Every change still goes through POST /admin/api.
+// is a secret (a hash, a session's id, an Authorization value) is written
+// into a page. Every change still goes through POST /admin/api.
 
 const ICON = (d) => `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
 const ADMIN_TABS = [
@@ -5941,7 +5942,7 @@ main.admin{width:min(78rem,100%);display:grid;grid-template-columns:188px minmax
 .tw td .who{gap:10px;min-width:0}.tw td .who>span:last-child{min-width:0;overflow-wrap:anywhere}
 .tw .avatar{width:32px;height:32px;font-size:14px}
 .tw td a.name{color:var(--strong);font-weight:500}
-.tags{display:flex;flex-wrap:wrap;gap:4px}
+.tags{display:flex;flex-wrap:wrap;gap:4px}.tags .tag{white-space:normal;overflow-wrap:anywhere}
 .nil{color:var(--placeholder)}
 .nw{white-space:nowrap}
 .pages{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 16px;padding:12px 20px;font-size:13px;color:var(--sub)}
@@ -5959,7 +5960,7 @@ main.admin{width:min(78rem,100%);display:grid;grid-template-columns:188px minmax
 .card form.f h3,.card h3{margin:20px 0 2px;font-size:13.5px;font-weight:500;color:var(--strong)}
 .card form.f .acts{margin-top:18px}
 .card form.f .alert{margin:16px 0 0}
-.card form.f .acts.line{flex-wrap:nowrap;margin:0}.line input{min-width:0}
+.card form.f .acts.line{flex-wrap:nowrap;margin:0}.line input{min-width:0;height:36px}
 .row>:first-child{min-width:0}.row .acts{justify-content:flex-end;flex:none;max-width:100%}
 textarea{width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:.6rem;background:var(--control);color:var(--fg);font:13px/1.5 var(--mono)}
 textarea:focus{outline:1px solid var(--clay-dark);outline-offset:2px;border-color:var(--clay-dark)}
@@ -5969,7 +5970,7 @@ textarea:focus{outline:1px solid var(--clay-dark);outline-offset:2px;border-colo
 .hint{color:var(--warn,#b7791f)!important}
 .seg{width:200px;margin:0;flex:none}
 @container (max-width:820px){
-  .tw thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .tw thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);visibility:hidden}
   .tw table,.tw tbody,.tw tr,.tw td{display:block}
   .tw tr{padding:12px 20px;border-bottom:1px solid var(--hairline)}
   .tw tbody tr[data-href]:hover{background:var(--hover)}
@@ -6038,6 +6039,9 @@ function listHref(base, f, change = {}) {
 // A LIKE pattern for text anywhere in a value (used with ESCAPE '\').
 const likeArg = (q) => "%" + q.replace(/[\\%_]/g, "\\$&") + "%";
 const marks = (list) => list.map(() => "?").join(", ");
+// Whether this copy of the database has what `sql` reads (a table or a column a
+// newer version added may still be on its way here).
+const has = (db, sql) => db.prepare(sql).first().then(() => true, () => false);
 const rowsOf = async (statement) => ((await statement.all()) || {}).results || [];
 
 // One page of `from` narrowed by `where`: how many there are, and its rows.
@@ -6138,20 +6142,21 @@ async function adminUsers(env, url) {
   const f = listAsked(url, USER_FILTERS, USER_SORTS);
   const where = [], args = [];
   const and = (sql, ...values) => { where.push(sql); args.push(...values); };
+  const mail = await has(db, "SELECT 1 FROM user_emails LIMIT 1"), codes = f.way !== "qr" && f.way !== "none" || await has(db, "SELECT 1 FROM qr_codes LIMIT 1");
+  const VERIFIED = mail ? VERIFIED_PRIMARY : "0", like = likeArg(f.q);
   if (f.q) {
-    const like = likeArg(f.q);
-    and("u.id = ? OR u.name LIKE ? ESCAPE '\\' OR u.username LIKE ? ESCAPE '\\' OR u.email LIKE ? ESCAPE '\\' OR u.id IN (SELECT user_id FROM user_emails WHERE email LIKE ? ESCAPE '\\')", f.q, like, like, like, like);
+    and("u.id = ? OR u.name LIKE ? ESCAPE '\\' OR u.username LIKE ? ESCAPE '\\' OR u.email LIKE ? ESCAPE '\\'" + (mail ? " OR u.id IN (SELECT user_id FROM user_emails WHERE email LIKE ? ESCAPE '\\')" : ""), f.q, like, like, like, ...(mail ? [like] : []));
   }
   if (f.role) and(f.role === "admin" ? "u.role = 'admin'" : "u.role != 'admin'");
   if (f.mfa) and(f.mfa === "on" ? "u.totp_enabled = 1" : "u.totp_enabled IS NOT 1");
-  if (f.email) and(f.email === "none" ? NO_EMAIL : f.email === "verified" ? VERIFIED_PRIMARY : `NOT (${NO_EMAIL}) AND NOT ${VERIFIED_PRIMARY}`);
+  if (f.email) and(f.email === "none" ? NO_EMAIL : f.email === "verified" ? VERIFIED : `NOT (${NO_EMAIL}) AND NOT ${VERIFIED}`);
   if (f.since) and("u.created_at >= ?", now - Number(f.since) * 86400);
-  const PASSWORD = "coalesce(u.password_hash, '') != ''", PASSKEY = "u.id IN (SELECT user_id FROM passkeys)", LINKED = "u.id IN (SELECT user_id FROM federated_identities)";
+  const PASSWORD = "coalesce(u.password_hash, '') != ''", PASSKEY = "u.id IN (SELECT user_id FROM passkeys)", LINKED = "u.id IN (SELECT user_id FROM federated_identities)", CODE = codes ? "u.id IN (SELECT user_id FROM qr_codes)" : "0";
   if (f.way === "password") and(PASSWORD);
   else if (f.way === "passkey") and(PASSKEY);
   else if (f.way === "oauth") and(LINKED);
-  else if (f.way === "qr") and("u.id IN (SELECT user_id FROM qr_codes)");
-  else if (f.way === "none") and(`NOT (${PASSWORD}) AND NOT (${PASSKEY}) AND NOT (${LINKED})`);
+  else if (f.way === "qr") and(CODE);
+  else if (f.way === "none") and(`NOT (${PASSWORD}) AND NOT (${PASSKEY}) AND NOT (${LINKED}) AND NOT (${CODE})`);
   else if (f.way) and("u.id IN (SELECT user_id FROM federated_identities WHERE provider = ?)", f.way.slice(6));
   // only when it is asked for: every open session is looked at then. (Kept as
   // MATERIALIZED, it gets an index; joined as it is, 20000 users take 17 s.)
@@ -6159,12 +6164,13 @@ async function adminUsers(env, url) {
   const all = bySeen ? await lastSignIns(env) : null;
   if (f.seen) and(f.seen === "yes" ? "s.at IS NOT NULL" : "s.at IS NULL");
   const { total, rows } = await listPage(db, f, {
-    columns: `u.id, u.name, u.username, u.email, u.role, u.created_at, u.totp_enabled, ${PASSWORD} AS has_password, ${VERIFIED_PRIMARY} AS email_verified`,
+    columns: `u.id, u.name, u.username, u.email, u.role, u.created_at, u.totp_enabled, ${PASSWORD} AS has_password, ${VERIFIED} AS email_verified`,
     from: "users u" + (bySeen ? " LEFT JOIN (WITH o AS MATERIALIZED (SELECT key AS id, value AS at FROM json_each(?)) SELECT * FROM o) s ON s.id = u.id" : ""), where, args: bySeen ? [JSON.stringify(Object.fromEntries(all)), ...args] : args, order: USER_ORDER[f.sort] + ", u.id",
   });
   const ids = rows.map((u) => u.id);
-  const withKeys = new Set(), linked = {};
+  const withKeys = new Set(), linked = {}, matched = {};
   if (ids.length) {
+    if (f.q && mail) for (const r of await rowsOf(db.prepare(`SELECT user_id, email FROM user_emails WHERE user_id IN (${marks(ids)}) AND email LIKE ? ESCAPE '\\'`).bind(...ids, like))) matched[r.user_id] = r.email;
     for (const r of await rowsOf(db.prepare(`SELECT DISTINCT user_id FROM passkeys WHERE user_id IN (${marks(ids)})`).bind(...ids))) withKeys.add(r.user_id);
     for (const r of await rowsOf(db.prepare(`SELECT DISTINCT user_id, provider FROM federated_identities WHERE user_id IN (${marks(ids)}) ORDER BY provider`).bind(...ids))) (linked[r.user_id] = linked[r.user_id] || []).push(r.provider);
   }
@@ -6177,7 +6183,8 @@ async function adminUsers(env, url) {
       id: u.id,
       cells: [
         `<span class="who"><span class="avatar" aria-hidden="true">${initial(nameOf(u))}</span><span><a class="name" href="/admin/users/${encodeURIComponent(u.id)}">${escapeHtml(nameOf(u))}</a>${u.username && u.username !== nameOf(u) ? `<small>${escapeHtml(u.username)}</small>` : ""}</span></span>`,
-        u.email ? `<span style="overflow-wrap:anywhere">${escapeHtml(u.email)}</span>${u.email_verified ? "" : `<small>${t("未验证", "Not verified")}</small>`}` : `<span class="nil">${t("没有", "none")}</span>`,
+        (u.email ? `<span style="overflow-wrap:anywhere">${escapeHtml(u.email)}</span>${u.email_verified ? "" : `<small>${t("未验证", "Not verified")}</small>`}` : `<span class="nil">${t("没有", "none")}</span>`)
+          + (matched[u.id] && !normEmail(u.email).includes(f.q.toLowerCase()) ? `<small>${t("另有", "also")} ${escapeHtml(matched[u.id])}</small>` : ""),
         u.role === "admin" ? `<span class="tag pri">${t("管理员", "Admin")}</span>` : `<span class="nw">${t("普通用户", "User")}</span>`,
         `<span class="tags">${[u.has_password ? t(...waysText.password) : "", withKeys.has(u.id) ? t(...waysText.passkey) : "", ...(linked[u.id] || []).map((p) => escapeHtml(nameP(p)))].filter(Boolean).map((x) => `<span class="tag">${x}</span>`).join("") || `<span class="nil">${t("没有", "none")}</span>`}</span>`,
         Number(u.totp_enabled) === 1 ? `<span class="tag ok">${t("已开", "On")}</span>` : `<span class="nil">${t("未开", "Off")}</span>`,
@@ -6322,7 +6329,9 @@ async function adminApp(env, url, id) {
   const unlisted = !p.allowAll && adminsUnlisted(c, await adminsWithEmails(env));
   const names = await providerNames(env);
   // (one an app names that is gone stays ticked: saving must not drop it unseen)
-  for (const m of [...p.loginMethods, ...p.mfaMethods]) if (m.startsWith("oauth:") && !names[m.slice(6)]) names[m.slice(6)] = m.slice(6);
+  const off = new Set((await rowsOf(db.prepare("SELECT id FROM oauth_providers WHERE enabled != 1"))).map((x) => x.id)), gone = new Set();
+  for (const m of [...p.loginMethods, ...p.mfaMethods]) if (m.startsWith("oauth:") && !names[m.slice(6)]) { names[m.slice(6)] = m.slice(6); gone.add(m.slice(6)); }
+  const provider = (pid) => ["oauth:" + pid, ...(gone.has(pid) ? [`${names[pid]}（已删除）`, `${names[pid]} (deleted)`] : off.has(pid) ? [`${names[pid]}（已停用）`, `${names[pid]} (disabled)`] : [names[pid], names[pid]])];
   const ways = (cls, list, on) => list.map(([m, zh, en]) => checkBox(`${cls}-${m.replace(":", "-")}`, t(zh, en), `class="${cls}-m" data-m="${escapeHtml(m)}"${on.includes(m) ? " checked" : ""}`)).join("");
   const body = `${crumb("/admin/apps", "应用", "Apps")}
 <div class="head"><div><h1>${escapeHtml(c.name)}</h1><p class="sub">${builtin ? `<span class="tag">${t("内置", "Built-in")}</span> ` : ""}<span class="tag">${secret ? t("机密客户端", "Confidential") : t("公开客户端 + PKCE", "Public + PKCE")}</span>${consentTag(c)}</p></div>
@@ -6350,12 +6359,12 @@ async function adminApp(env, url, id) {
     <input id="pol-auth" type="password" autocomplete="off" ${both("留空不修改，填 - 清除", "Empty keeps it, - clears it")} placeholder="留空不修改，填 - 清除">
   </div>
   <h3>${t("登录方式（都不勾表示全部可用）", "Ways to sign in (none ticked: all of them)")}</h3>
-  ${ways("lm", [["password", "密码", "Password"], ["passkey", "通行密钥", "Passkey"], ["qr", "扫码（在已登录的设备上同意）", "QR code (agreed to on a device that is signed in)"], ["oauth", "任何第三方登录", "Any sign-in provider"], ...Object.entries(names).map(([pid, name]) => ["oauth:" + pid, name, name])], p.loginMethods)}
+  ${ways("lm", [["password", "密码", "Password"], ["passkey", "通行密钥", "Passkey"], ["qr", "扫码（在已登录的设备上同意）", "QR code (agreed to on a device that is signed in)"], ["oauth", "任何第三方登录", "Any sign-in provider"], ...Object.keys(names).map(provider)], p.loginMethods)}
   <h3>${t("两步验证", "Second step")}</h3>
   ${radios("pol-mfa", [["off", "不要求（用户可在账户里设置每次都验证）", "Not asked (users may ask for it on every sign-in)"], ["if_present", "有则验证（设置了的用户要验证）", "If set up (users who have one are asked)"], ["required", "强制（没有的用户当场设置）", "Required (users without one set it up on the spot)"]], p.mfa)}
   ${checkBox("pol-pk-skip", t("通行密钥登录本身算作两步，免验证", "A passkey sign-in counts as both steps"), p.passkeySkips ? "checked" : "")}
   <h3>${t("可作为第二步的方式（都不勾表示全部）", "What counts as the second step (none ticked: all)")}</h3>
-  ${ways("mm", [["totp", "验证器应用（含备用码）", "Authenticator app (and backup codes)"], ["passkey", "通行密钥", "Passkey"], ["password", "密码（用第三方或通行密钥登录时）", "Password (after a provider or passkey)"], ["oauth", "已绑定的第三方账户（用密码登录时）", "A linked provider account (after a password)"], ...p.mfaMethods.filter((m) => m.startsWith("oauth:")).map((m) => [m, names[m.slice(6)], names[m.slice(6)]])], p.mfaMethods)}
+  ${ways("mm", [["totp", "验证器应用（含备用码）", "Authenticator app (and backup codes)"], ["passkey", "通行密钥", "Passkey"], ["password", "密码（用第三方或通行密钥登录时）", "Password (after a provider or passkey)"], ["oauth", "已绑定的第三方账户（用密码登录时）", "A linked provider account (after a password)"], ...p.mfaMethods.filter((m) => m.startsWith("oauth:")).map((m) => provider(m.slice(6)))], p.mfaMethods)}
   <h3>${t("授权确认页", "Consent screen")}</h3>
   ${consentRadios("pol-consent", p.consent)}
   <small class="note" style="margin-top:8px">${t("改成“不能记住”或“不问”时，各浏览器记住的授权一并清除。", "Changed away from the first choice, what browsers remembered for this app is cleared.")}${builtin ? " " + t("这是面板自己的应用，不跳过的话登录面板也会多一步确认。", "This is the panel's own app: unless skipped, signing in to the panel asks too.") : ""}</small>
@@ -6443,11 +6452,12 @@ async function adminQrCodes(env, url) {
   const f = listAsked(url, CODE_FILTERS, CODE_SORTS);
   const where = [], args = [];
   if (f.q) { where.push("c.name LIKE ? ESCAPE '\\' OR u.name LIKE ? ESCAPE '\\' OR u.username LIKE ? ESCAPE '\\' OR u.email LIKE ? ESCAPE '\\'"); args.push(...new Array(4).fill(likeArg(f.q))); }
-  if (f.auto) where.push(`coalesce(c.auto, 0) ${f.auto === "yes" ? "=" : "!="} 1`);
+  const auto = await has(db, "SELECT auto FROM qr_codes LIMIT 1") ? "coalesce(c.auto, 0)" : "0";
+  if (f.auto) where.push(`${auto} ${f.auto === "yes" ? "=" : "!="} 1`);
   if (f.state) { where.push(`${f.state === "live" ? "" : "NOT "}((c.expires_at = 0 OR c.expires_at > ?) AND (c.max_uses = 0 OR c.uses < c.max_uses))`); args.push(nowSec()); }
   if (f.user) { where.push("c.user_id = ?"); args.push(f.user); }
   const { total, rows } = await listPage(db, f, {
-    columns: "c.id, c.name, c.user_id, c.auto, c.created_at, c.expires_at, c.max_uses, c.uses, c.last_used_at, c.last_ua, u.name AS u_name, u.username, u.email",
+    columns: auto + " AS auto, c.id, c.name, c.user_id, c.created_at, c.expires_at, c.max_uses, c.uses, c.last_used_at, c.last_ua, u.name AS u_name, u.username, u.email",
     from: "qr_codes c LEFT JOIN users u ON u.id = c.user_id", where, args, order: CODE_ORDER[f.sort] + ", c.id",
   }).catch((e) => noTable(e) || { total: 0, rows: [] });
   const owner = (c) => nameOf({ name: c.u_name, username: c.username, email: c.email, id: c.user_id });
@@ -6533,7 +6543,8 @@ const ADMIN_SCRIPT = `
   function done(text, to) { notes.set("adm:told", text); if (to) location.href = to; else location.reload(); }
 
   // a list as it was left: remembered in this tab, for the way back to it
-  if (document.querySelector("[data-filters]")) notes.set("adm:" + location.pathname.replace(/^\\/admin\\/?$/, "/admin/users"), location.search);
+  function remember() { if (document.querySelector("[data-filters]")) notes.set("adm:" + location.pathname.replace(/^\\/admin\\/?$/, "/admin/users"), location.search); }
+  remember();
   each("a[data-list]", function(a) { a.href = listOf(a.getAttribute("href")); });
   function listOf(path) { return path + (notes.get("adm:" + path) || ""); }
 
@@ -6583,6 +6594,11 @@ const ADMIN_SCRIPT = `
     dlg.showModal(); $("dlg-yes").focus();
   }
 
+  window.addEventListener("pageshow", function(e) {
+    // come back to with the browser's own button: the list that shows is the one to return to
+    remember();
+    if (e.persisted) each('[data-form] button[type="submit"]', function(b) { b.disabled = false; });
+  });
   each("[data-filters]", function(f) {
     function go() {
       var p = new URLSearchParams();
@@ -6622,8 +6638,8 @@ const ADMIN_SCRIPT = `
       b.disabled = true;
       var data = how[0](f); data.action = kind; if (f.dataset.id) data.id = f.dataset.id;
       var d = await call(data, f);
-      if (d) how[1](d, data);
-      b.disabled = false;
+      // (stays off when it worked: the page is on its way out, and a second press would do it twice)
+      if (d) how[1](d, data); else b.disabled = false;
     });
   });
 

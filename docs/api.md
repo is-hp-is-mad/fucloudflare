@@ -3925,7 +3925,8 @@ will read, the host it goes back to, Allow / Deny) is shown:
   browser, another user, a cleared cookie, or a revoked row: asked again.
   Users see and revoke their rows on `/account` ("记住的授权",
   `POST /account/consent-skip/revoke {"id"}`); administrators see the count
-  per app on `/admin` and clear them all (`client-skips-clear`).
+  on each app's page (`/admin/apps/<client_id>`) and clear them all
+  (`client-skips-clear`).
 - `"always"`: on every authorization, with no box; setting it clears the
   app's rows.
 - `"skip"` (the same as `"trusted": true`): never; the panel's own app and

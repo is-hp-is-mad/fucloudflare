@@ -331,7 +331,8 @@ console.log("this site only: ok");
   const wrong = () => {
     const out = [], box = (e) => e.getBoundingClientRect(), seen = (e) => e.offsetParent !== null || getComputedStyle(e).position === "fixed";
     const all = (sel, from = document) => [...from.querySelectorAll(sel)].filter(seen), wide = document.documentElement.clientWidth;
-    if (document.documentElement.scrollWidth > wide) out.push("the page is wider than the screen by " + (document.documentElement.scrollWidth - wide));
+    // (what sticks out is clipped, so the page itself never gets wider: each part is looked at)
+    for (const e of all(".top *,.pane *")) if (!e.closest("svg,thead") && box(e).width && box(e).right > wide + 1) { out.push("beyond the screen's edge: " + e.tagName + " " + e.className + " " + e.textContent.trim().slice(0, 40)); break; }
     const side = document.querySelector(".side"), pane = document.querySelector(".pane"), s = box(side), p = box(pane);
     const onTop = innerWidth <= 640 || (innerWidth <= 820 && innerHeight > innerWidth);
     if (onTop ? s.bottom > p.top + 1 : s.right > p.left || Math.abs(s.top - p.top) > 1) out.push("the menu is not " + (onTop ? "above" : "left of") + " the page");
