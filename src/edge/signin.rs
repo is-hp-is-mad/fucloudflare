@@ -5,7 +5,8 @@
 //! the built-in sign-in site                POST /login/password         name and password
 //! (crate::workers::auth_service)           POST /register               a new account
 //!                                          POST /login/qr/begin         a code to scan with a phone
-//!                                          POST /qr/k/ask               a fixed code asks its owner
+//!                                          POST /login/qr/scan          a fixed code, read on the sign-in page
+//!                                          POST /qr/k/ask               a fixed code asks to be let in
 //! ```
 //!
 //! Each such request takes a check of its own, with a click, whatever the
@@ -34,7 +35,7 @@ pub const SOURCE: &str = "sign_in";
 pub const EXPLAIN: &str = "Sign-in to fucf: a human check every time";
 
 /// The sign-in site's endpoints, as its script names them.
-const SITE: [&str; 4] = ["/login/password", "/register", "/login/qr/begin", "/qr/k/ask"];
+const SITE: [&str; 5] = ["/login/password", "/register", "/login/qr/begin", "/login/qr/scan", "/qr/k/ask"];
 
 /// Is this request a sign-in at the built-in site, to be checked?
 pub fn at_the_site(snap: &Snapshot, zone: &ZoneSnap, info: &ReqInfo) -> bool {

@@ -744,7 +744,7 @@ fucf's own sign-ins ask for a click on the human check, each time, without a rul
 | Where | What asks |
 | --- | --- |
 | the panel's host | `POST /client/v4/auth/login` |
-| the built-in auth service's host | `POST /login/password`, `/register`, `/login/qr/begin` (a phone's QR code), `/qr/k/ask` (a fixed code) |
+| the built-in auth service's host | `POST /login/password`, `/register`, `/login/qr/begin` (a phone's QR code), `/qr/k/ask` and `/login/qr/scan` (a fixed code) |
 
 Passkeys, single sign-on, API tokens, the second step of a sign-in and the OAuth endpoints apps use do not. A script that signs in with a
 password cannot pass the check: give it an API token. A `managed_challenge` rule of the zone's own on the same
@@ -4019,8 +4019,8 @@ POST /account/mfa/always            {"on": true | false} (needs an authenticator
 
 #### Sign-in by QR code
 
-Two ways. In both, a person who is signed in on another device agrees there,
-and what the asking browser gets is an ordinary session of its own (or a
+Two ways. In both, a person who is signed in on another device agrees there
+(unless they set a fixed code to need no yes), and what the asking browser gets is an ordinary session of its own (or a
 "this site only" sign-in, when that box is ticked), which `/account` lists
 with how it was opened.
 
@@ -4033,7 +4033,17 @@ with how it was opened.
   number of sign-ins (1, 5, 20, or any). A new device opens it, asks, and
   shows a number for five minutes. The owner's open `/account` and `/admin`
   pages show the request at the top within seconds; they open it and type
-  the number. Every sign-in with a fixed code needs that yes.
+  the number. Every sign-in with a fixed code needs that yes, unless its
+  owner turned "免确认" (`auto`) on for that code: the device then signs in
+  with one press of its own. Off for a new code, and for every code made
+  before there was the option.
+
+A new device opens a fixed code with its camera, or reads it on the sign-in
+page: "扫描已有的授权二维码" uses the device's camera or a picture of the code,
+and the sign-in goes on with what that page was opened for, an app's request
+and "this site only" included. The page takes only this site's own fixed
+codes, and never opens an address it reads. The reading happens in the page
+(`/qr/scan.js`): no picture is sent anywhere.
 
 What holds:
 
@@ -4041,6 +4051,16 @@ What holds:
   `POST`s from this site with the session's token. Three wrong numbers end a
   request. A request is collected once, only by the browser that made it (it
   holds a secret in `fucf_auth_qr`, `HttpOnly`, 10 minutes).
+- A code with `auto` on works like a password: whoever holds a picture of it
+  can sign in, and the page where it is turned on says so. Opening its address
+  still signs nobody in: that takes a `POST` of the page (a press on the page
+  the code opens, which names the account first; a scan on the sign-in page),
+  after the human check. To an app both are `qr`: one that lists `qr` takes
+  a code with `auto` on too. Its end, its number of uses and the limits below
+  hold, and turning it off, renewing or revoking stops at once what is not
+  collected yet. An older version of the provider asks the owner for it.
+- `/account` lists the latest sign-ins with each code (20 are kept): when,
+  from where, for which app, and whether anybody was asked.
 - The number stops a yes to a picture of a code that somebody sent. It does
   not stop somebody who has the victim on the line, or on a page that passes
   on the code and the number as they come: the page says who asks and from
@@ -4053,20 +4073,34 @@ What holds:
 - A fixed code's address is `/qr/k#<id>.<secret>`: browsers do not send what
   follows `#`, so no log has it, and only a hash of the secret is kept. The
   picture is shown once; renewing makes another. Renewing or revoking ends
-  what waits, approved or not. Devices already signed in stay so (revoke them
-  under Sessions). At most 10 codes a user.
+  what waits, approved or not. At most 10 codes a user.
+- Devices already signed in stay so, unless renewing or revoking is asked to
+  end them too (`renew-all`, `revoke-all`). Then every session opened with the picture that
+  stops working is over at once, on every node: also a "this site only" one,
+  and one being collected at that moment. So are the authorization codes,
+  refresh tokens and access tokens (at `/userinfo`) that apps got through one.
+  Other sessions stay. Not ended: what an app keeps signed in by itself once
+  it let somebody in (the dashboard, Access, the mail); what such a session
+  added to the account (passkeys, linked accounts, codes) and the devices it
+  agreed to; and sessions from before a session noted its code (they have only
+  its name; `/account` says how many and lists them). After going back to a
+  version without this, sessions ended here stay gone, but refresh tokens of
+  apps work again, and one that such a version renews is no longer known to be
+  of the code, also later: revoke with this after a roll-out, not during it.
 - At most 20 requests from one address (an IPv6 /64) in 10 minutes and 3000
   under way; on one fixed code 3 waiting and 20 an hour, and an address the
   owner refused waits 10 minutes.
 - When the approving session signs out or is revoked before the sign-in is
   collected, the yes is void.
-- The tables `qr_logins` and `qr_codes` are in the provider's database. Each
+- The tables `qr_logins`, `qr_codes`, `qr_uses` (the latest sign-ins) and
+  `qr_ended` (what was ended, for a month) are in the provider's database. Each
   step is one conditional write on its primary; waiting reads the local copy
   every two seconds while the page is looked at. Opening the sign-in page
   writes nothing. Requests are deleted an hour after they end.
 
 ```
 POST /login/qr/begin      {"return_to", "once"?} -> {"id", "address", "expires_in"}   qr_busy, qr_not_fresh, login_method_not_allowed
+POST /login/qr/scan       {"code": "<id>.<secret>", "return_to", "once"?} -> as /qr/k/ask   its errors and those of /login/qr/begin
 POST /login/qr/poll       {"id"} -> {"status": "waiting" | "scanned" | "approved" | "refused" | "expired" | "done", "number"?, "expires_in"?}
 POST /login/qr/finish     {"id"} -> {"redirect"} and the session's cookie   409 qr_gone
 GET  /qr/<id>             the page that asks for the yes
@@ -4074,11 +4108,15 @@ POST /qr/claim            {"id"}   the account that scanned a sign-in page's cod
 POST /qr/approve          {"id", "number"}   401 qr_wrong_number, qr_too_many_tries; 409 qr_gone
 POST /qr/refuse           {"id"}
 GET  /qr/k                the page a fixed code opens
-POST /qr/k/ask            {"code": "<id>.<secret>"} -> {"id", "number", "expires_in"}   qr_code_gone, qr_busy, qr_refused_lately
+POST /qr/k/look           {"code": "<id>.<secret>"} -> {"account" (masked), "auto"}   reads only; 404 qr_code_gone
+POST /qr/k/ask            {"code": "<id>.<secret>", "direct"?} -> {"id", "auto", "number" (not with auto), "account", "expires_in"}   409 qr_signs_in {"account"} (auto, and "direct": true not said); qr_code_gone, qr_busy, qr_refused_lately, qr_no_longer_auto
+GET  /qr/scan.js          the reader the sign-in page loads
 GET  /account/qr/waiting  the signed-in user's waiting requests
-POST /account/qr/create   {"name", "days": 0 | 1 | 7 | 30 | 90 | 365, "uses": 0 | 1 | 5 | 20} -> {"id", "address"}
-POST /account/qr/renew    {"id"} -> {"id", "address"}
+POST /account/qr/create   {"name", "days": 0 | 1 | 7 | 30 | 90 | 365, "uses": 0 | 1 | 5 | 20, "auto"?: true} -> {"id", "address", "auto"}
+POST /account/qr/auto     {"id", "on": true | false}
+POST /account/qr/renew    {"id"} -> {"id", "address", "auto"}
 POST /account/qr/revoke   {"id"}
+POST /account/qr/renew-all, /account/qr/revoke-all   the same, and end what the old picture opened -> {…, "ended": <listed sessions ended, null: not counted>}
 ```
 
 ### Hyperdrive (PostgreSQL)

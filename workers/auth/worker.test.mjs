@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import worker, { QR_DRAW_SCRIPT } from "./worker.js";
+import worker, { QR_DRAW_SCRIPT, QR_READ_SCRIPT } from "./worker.js";
 import { readQr } from "./read-qr.mjs";
 
 // what the pages draw their codes with
@@ -2827,4 +2827,402 @@ test("The human check before a sign-in: the page says so when it is on, and send
   assert.deepEqual(await run(false, false), { times: 1, stopped: true, loaded: 1 });
   // the script wraps fetch and has settled it: whatever comes out is the answer
   assert.deepEqual(await run(true, true), { times: 1, stopped: true, loaded: 0 });
+});
+
+// ---- Codes that need no yes, scanning on the sign-in page, ending sessions ----
+
+const said = (address) => address.split("#")[1];
+async function fixedCode(w, cookie, data) {
+  const r = await w.post(cookie, "/account/qr/create", data);
+  const d = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(d));
+  return Object.assign(d, { said: said(d.address) });
+}
+const jsonCall = async (dev, path, data) => { const r = await dev.call(path, data); return Object.assign({ http: r.status }, await r.json()); };
+const whoIs = async (w, cookie) => { const r = await w.call("/account", { headers: { cookie } }); return r.status === 200 ? r.text() : null; };
+
+test("A fixed code that needs no yes signs a device in by its press alone; without the option, and for codes from before, the owner is asked as ever", async () => {
+  const w = policyWorld();
+  const alice = await w.reg("alice"), bob = await w.reg("bob");
+  const asks = await fixedCode(w, alice, { name: "门口" });
+  const code = await fixedCode(w, alice, { name: "电视", auto: true, uses: 5 });
+  assert.deepEqual([asks.auto, code.auto], [false, true]);
+  for (const auto of ["yes", 1, "true"]) assert.equal((await fixedCode(w, bob, { name: "x", auto })).auto, false, "only a plain true turns it on");
+
+  const tv = qrBrowserIn(w, { ip: "192.0.2.9", country: "DE" });
+  // opening the page, and what it asks by itself, signs nobody in and writes nothing
+  const trips = w.env.AUTH_DB.writeTrips;
+  assert.equal((await tv.call("/qr/k")).status, 200);
+  assert.deepEqual(await jsonCall(tv, "/qr/k/look", { code: code.said }), { http: 200, account: "a***e", auto: true });
+  assert.deepEqual(await jsonCall(tv, "/qr/k/look", { code: asks.said }), { http: 200, account: "a***e", auto: false });
+  assert.equal((await jsonCall(tv, "/qr/k/look", { code: code.said.slice(0, -1) + (code.said.endsWith("A") ? "B" : "A") })).error, "qr_code_gone");
+  assert.equal(tv.cookies(), "");
+  assert.equal(w.env.AUTH_DB.writeTrips, trips);
+  for (const path of ["/qr/k/ask", "/qr/k/look", "/login/qr/scan"]) {
+    assert.equal((await w.call(path + "?code=" + code.said)).status, 404, "nothing on a GET: " + path);
+    assert.equal((await tv.call(path, { code: code.said }, { origin: "https://evil.example" })).status, 403, "nor from another site: " + path);
+  }
+
+  // a page that could not say beforehand what the press does says it now
+  const first = await jsonCall(tv, "/qr/k/ask", { code: code.said });
+  assert.deepEqual(first, { http: 409, error: "qr_signs_in", auto: true, account: "a***e" });
+  assert.equal((await qrIds(w)).length, 0);
+  const a = await jsonCall(tv, "/qr/k/ask", { code: code.said, direct: true });
+  assert.deepEqual([a.http, a.auto, a.number, a.account], [200, true, undefined, "a***e"]);
+  assert.equal((await qrBrowserIn(w).finish(a.id)).http, 409, "only the browser that asked collects it");
+  assert.equal((await tv.poll(a.id)).status, "approved");
+  assert.equal((await tv.finish(a.id)).redirect, "/account");
+  assert.equal((await tv.finish(a.id)).http, 409, "once");
+  assert.ok((await whoIs(w, tv.cookies())).includes("alice@example.com"));
+  const page = await whoIs(w, alice);
+  assert.ok(page.includes("用授权码“电视”登录") && page.includes("现在有 1 个会话是用它登录的"));
+  assert.ok(/<li>[^]*192\.0\.2\.9[^]*DE[^]*免确认/.test(page), "the owner sees who came in without asking");
+  assert.ok(!(await whoIs(w, bob)).includes("192.0.2.9"));
+
+  // the other code still waits for its owner
+  const b = await jsonCall(tv, "/qr/k/ask", { code: asks.said });
+  assert.deepEqual([b.auto, /^\d\d$/.test(b.number)], [false, true]);
+  assert.equal((await tv.finish(b.id)).http, 409);
+  assert.equal((await tv.poll(b.id)).status, "scanned");
+
+  // turned on and off by its owner alone; off calls off what nobody collected yet
+  assert.equal((await w.post(bob, "/account/qr/auto", { id: asks.id, on: true })).status, 404);
+  assert.equal((await w.post(alice, "/account/qr/auto", { id: asks.id, on: "true" })).status, 400);
+  assert.equal((await w.call("/account/qr/auto", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: alice }, body: JSON.stringify({ id: asks.id, on: true }) })).status, 403, "no token");
+  assert.equal((await w.post(alice, "/account/qr/auto", { id: asks.id, on: true })).status, 200);
+  assert.equal((await tv.poll(b.id)).status, "scanned", "what waited before still waits");
+  const pad = qrBrowserIn(w, { ip: "192.0.2.10" });
+  const c = await jsonCall(pad, "/qr/k/ask", { code: asks.said, direct: true });
+  assert.equal(c.auto, true);
+  await (await qrPhone(w, alice, b.id)).post("/qr/approve", { number: b.number });
+  assert.equal((await w.post(alice, "/account/qr/auto", { id: asks.id, on: false })).status, 200);
+  assert.equal((await pad.finish(c.id)).http, 409, "not let in after the option went off");
+  assert.equal((await tv.finish(b.id)).http, 200, "the one its owner agreed to is");
+  assert.equal((await jsonCall(pad, "/qr/k/ask", { code: asks.said })).auto, false);
+
+  // the primary has the last word: a copy here that is behind lets nobody in
+  const real = w.env.AUTH_DB, stale = await real.prepare("SELECT * FROM qr_codes WHERE id = ?").bind(asks.id).first();
+  w.env.AUTH_DB = Object.assign(Object.create(null), {
+    prepare: (sql) => (/^SELECT \* FROM qr_codes WHERE id/.test(sql) ? { bind: () => ({ first: async () => Object.assign({}, stale, { auto: 1 }) }) } : real.prepare(sql)),
+    batch: (x) => real.batch(x), exec: (x) => real.exec(x),
+  });
+  assert.equal((await jsonCall(qrBrowserIn(w, { ip: "192.0.2.11" }), "/qr/k/ask", { code: asks.said, direct: true })).error, "qr_no_longer_auto");
+  w.env.AUTH_DB = real;
+
+  // and one that has not heard of a code yet lets its device in all the same
+  w.env.AUTH_DB = Object.assign(Object.create(null), {
+    prepare: (sql) => (/^SELECT .*FROM qr_codes/.test(sql) ? { bind: () => ({ first: async () => null, all: async () => ({ results: [] }) }) } : real.prepare(sql)),
+    batch: (x) => real.batch(x), exec: (x) => real.exec(x), withSession: () => real,
+  });
+  const quick = qrBrowserIn(w, { ip: "192.0.2.14" });
+  const soon = await jsonCall(quick, "/qr/k/ask", { code: code.said, direct: true });
+  assert.deepEqual([soon.http, soon.auto, (await quick.finish(soon.id)).http], [200, true, 200]);
+  w.env.AUTH_DB = real;
+
+  // its limits hold: uses, end, and the number of requests an hour
+  await w.env.AUTH_DB.prepare("UPDATE qr_codes SET uses = 4 WHERE id = ?").bind(code.id).run();
+  const [d1, d2] = [qrBrowserIn(w, { ip: "192.0.2.12" }), qrBrowserIn(w, { ip: "192.0.2.13" })];
+  const [r1, r2] = [await jsonCall(d1, "/qr/k/ask", { code: code.said, direct: true }), await jsonCall(d2, "/qr/k/ask", { code: code.said, direct: true })];
+  assert.deepEqual([(await d1.finish(r1.id)).http, (await d2.finish(r2.id)).http], [200, 409], "the last use goes to one");
+  assert.equal((await jsonCall(d2, "/qr/k/ask", { code: code.said })).error, "qr_code_gone");
+  await w.env.AUTH_DB.prepare("UPDATE qr_codes SET uses = 0, max_uses = 0 WHERE id = ?").bind(code.id).run();
+  let let_in = 0;
+  for (let i = 0; i < 30; i++) if ((await jsonCall(qrBrowserIn(w, { ip: "192.0.2." + (100 + i) }), "/qr/k/ask", { code: code.said, direct: true })).http === 200) let_in++;
+  assert.equal(let_in, 16, "twenty an hour, four of them above");
+  await w.env.AUTH_DB.prepare("UPDATE qr_logins SET created_at = 1").run();
+  await w.env.AUTH_DB.prepare("UPDATE qr_codes SET expires_at = 5 WHERE id = ?").bind(code.id).run();
+  assert.equal((await jsonCall(d2, "/qr/k/ask", { code: code.said })).error, "qr_code_gone");
+  // renewed, a code keeps the option
+  assert.equal((await (await w.post(alice, "/account/qr/renew", { id: code.id })).json()).auto, true);
+});
+
+test("A fixed code scanned on the sign-in page carries on with the app's request, for that site only when asked, and skips none of the app's rules", async () => {
+  const w = policyWorld();
+  const alice = await w.reg("alice");
+  const auto = await fixedCode(w, alice, { name: "随身", auto: true }), asks = await fixedCode(w, alice, { name: "门口" });
+
+  // for this site only: the app gets its code, no session stays here
+  let pc = qrBrowserIn(w), req = await waitingRequest(w);
+  assert.ok(req.html.includes('id="btn-scan"'));
+  let q = await jsonCall(pc, "/login/qr/scan", { code: auto.said, return_to: req.at, once: true });
+  assert.equal(q.auto, true);
+  assert.equal((await pc.finish(q.id)).redirect, req.at);
+  assert.ok(!pc.cookies().includes("fucf_auth_sid") && pc.cookies().includes("fucf_auth_once_"));
+  assert.ok(w.codeOf(await pc.call(req.at)));
+  assert.ok(!pc.cookies().includes("fucf_auth_once_"));
+  let page = await whoIs(w, alice);
+  assert.ok(/<li>[^]*fucloudflare Dashboard[^]*仅授权本网站/.test(page), "its owner sees it all the same");
+  assert.ok(page.includes("现在没有用它登录的会话"));
+  assert.equal((await jsonCall(pc, "/login/qr/scan", { code: auto.said, return_to: "/account", once: true })).error, "request_expired", "never turned into an ordinary sign-in");
+
+  // a code that asks: its owner reads for which app, and the yes goes there
+  req = await waitingRequest(w);
+  q = await jsonCall(pc, "/login/qr/scan", { code: asks.said, return_to: req.at, once: true });
+  const p = await qrPhone(w, alice, q.id);
+  assert.ok(p.html.includes("fucloudflare Dashboard") && p.html.includes("仅授权本网站") && p.html.includes("门口"));
+  await p.post("/qr/approve", { number: q.number });
+  assert.equal((await pc.finish(q.id)).redirect, req.at);
+  assert.ok(w.codeOf(await pc.call(req.at)));
+
+  // not ticked: an ordinary session; anything but a path of this site is /account
+  for (const [to, want] of [["/account", "/account"], ["https://evil.example/x", "/account"], ["//evil.example", "/account"]]) {
+    const dev = qrBrowserIn(w, { ip: "192.0.2." + want.length + to.length });
+    q = await jsonCall(dev, "/login/qr/scan", { code: auto.said, return_to: to });
+    assert.equal((await dev.finish(q.id)).redirect, want);
+    assert.ok(dev.cookies().includes("fucf_auth_sid"));
+    pc = dev;
+  }
+  assert.equal((await jsonCall(pc, "/login/qr/scan", { code: auto.said, return_to: "/" + "x".repeat(2100) })).http, 400);
+
+  // the app's rules and the user's own second step
+  const db = w.env.AUTH_DB;
+  await db.prepare("UPDATE oauth_clients SET mfa_policy = 'required'").run();
+  assert.equal(new URL((await w.authorize(pc.cookies())).headers.get("location")).pathname, "/mfa");
+  await db.prepare("UPDATE oauth_clients SET mfa_policy = 'off', login_methods = '[\"passkey\"]'").run();
+  req = await waitingRequest(w);
+  assert.ok(!req.html.includes('id="btn-scan"'));
+  assert.equal((await jsonCall(qrBrowserIn(w), "/login/qr/scan", { code: auto.said, return_to: req.at })).error, "login_method_not_allowed");
+  await db.prepare("UPDATE oauth_clients SET login_methods = '[]'").run();
+  req = await waitingRequest(w, "", { prompt: "login" });
+  assert.ok(!req.html.includes('id="btn-scan"'));
+  assert.equal((await jsonCall(qrBrowserIn(w), "/login/qr/scan", { code: auto.said, return_to: req.at })).error, "qr_not_fresh");
+  // the rule set between the scan and its end
+  req = await waitingRequest(w);
+  const late = qrBrowserIn(w, { ip: "192.0.2.77" });
+  q = await jsonCall(late, "/login/qr/scan", { code: auto.said, return_to: req.at });
+  await db.prepare("UPDATE oauth_clients SET login_methods = '[\"passkey\"]'").run();
+  assert.equal((await late.finish(q.id)).error, "login_method_not_allowed");
+});
+
+test("Revoking or renewing a code can end what was signed in with it, everywhere, and nothing else", async () => {
+  const w = policyWorld();
+  const alice = await w.reg("alice");
+  const app = async (cookie, code) => {
+    const form = (data) => w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(Object.assign({ client_id: "dashboard-fucloudflare" }, data)) });
+    code = code || w.codeOf(await w.authorize(cookie));
+    const trade = () => form({ grant_type: "authorization_code", code, code_verifier: "verifier-verifier-verifier-verifier-1", redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback" });
+    const refresh = (t) => form({ grant_type: "refresh_token", refresh_token: t });
+    const info = (t) => w.call("/userinfo", { headers: { authorization: "Bearer " + t } });
+    return { trade, refresh, info };
+  };
+  let n = 20;
+  const enter = async (c, path = "/qr/k/ask", data = {}) => {
+    const dev = qrBrowserIn(w, { ip: "192.0.2." + ++n });
+    const q = await jsonCall(dev, path, Object.assign({ code: c.said, direct: true }, data));
+    assert.equal(q.http, 200, JSON.stringify(q));
+    return Object.assign(dev, { q });
+  };
+  const into = async (c, ...more) => { const dev = await enter(c, ...more); assert.equal((await dev.finish(dev.q.id)).http, 200); return dev; };
+  const one = await fixedCode(w, alice, { name: "一号", auto: true }), two = await fixedCode(w, alice, { name: "二号", auto: true });
+
+  const [a, b, other] = [await into(one), await into(one), await into(two)];
+  // an app that came in through a, its tokens, and one refresh already
+  const t = await (await (await app(a.cookies())).trade()).json();
+  const app1 = await app(a.cookies());
+  const t2 = await (await app1.refresh(t.refresh_token)).json();
+  assert.equal((await app1.info(t2.access_token)).status, 200);
+  const untraded = await app(a.cookies());
+  const keep = await app(other.cookies()), kept = await (await keep.trade()).json();
+  // one that is collected only after the code went, and a "this site only" one not answered yet
+  const slow = await enter(one);
+  const req = await waitingRequest(w);
+  const once = await into(one, "/login/qr/scan", { return_to: req.at, once: true });
+  // a session a let in by agreeing to it is not of the code; one from before the change says only a name
+  const legacy = "sess_idx:" + (await w.env.AUTH_DB.prepare("SELECT id FROM users").first()).id + ":old";
+  await w.env.AUTH_KV.put(legacy, JSON.stringify({ sid: "old", ua: "x", ip: "", created_at: 1, via: "code:一号" }));
+  let page = await whoIs(w, alice);
+  assert.ok(page.includes("现在有 2 个会话是用它登录的") && page.includes("现在有 1 个会话是用它登录的"));
+  assert.ok(page.includes("&quot;open&quot;:2,&quot;old&quot;:1,&quot;me&quot;:false"));
+
+  // without the box: the code goes, the sessions stay
+  const three = await fixedCode(w, alice, { name: "三号", auto: true }), stays = await into(three);
+  assert.deepEqual(await (await w.post(alice, "/account/qr/revoke", { id: three.id })).json(), { ok: true, ended: 0 });
+  assert.ok(await whoIs(w, stays.cookies()));
+
+  assert.deepEqual(await (await w.post(alice, "/account/qr/revoke-all", { id: one.id })).json(), { ok: true, ended: 2 });
+  assert.equal((await slow.finish(slow.q.id)).http, 409);
+  for (const dev of [a, b]) assert.equal(await whoIs(w, dev.cookies()), null);
+  assert.ok((await (await once.call(req.at)).text()).includes('id="btn-qr"'), "the one for a single request is over too");
+  assert.equal((await (await untraded.trade()).json()).error_description, "session ended");
+  assert.equal((await (await app1.refresh(t2.refresh_token)).json()).error_description, "session ended");
+  assert.equal((await app1.info(t2.access_token)).status, 401);
+  // the rest goes on
+  assert.ok(await whoIs(w, alice) && await whoIs(w, other.cookies()) && await whoIs(w, stays.cookies()));
+  assert.equal((await keep.refresh(kept.refresh_token)).status, 200);
+  page = await whoIs(w, alice);
+  assert.ok(page.includes("用授权码“一号”登录"), "the old one is still listed, to be revoked by hand");
+  assert.equal([...page.matchAll(/data-action="revoke-session"/g)].length, 4, "alice, the second code's, the third code's, the old one");
+
+  // the entries are gone, and a session that slipped through (another node, storage behind) is over all the same
+  const sid = b.cookies().match(/fucf_auth_sid=([^;]+)/)[1];
+  assert.equal(await w.env.AUTH_KV.get("session:" + sid), null);
+  const row = await w.env.AUTH_DB.prepare("SELECT * FROM qr_ended WHERE code_id = ?").bind(one.id).first();
+  await w.env.AUTH_KV.put("session:" + sid, JSON.stringify({ sid, user_id: row.user_id, amr: ["qr:device"], csrf_token: "x", expires_at: 9e9, code: { id: one.id, made: Math.floor(Date.now() / 1000) + 50 } }));
+  assert.equal(await whoIs(w, b.cookies()), null);
+
+  // renewed with the box: what the old picture opened ends, what the new one opens does not, even within the same second
+  const fresh = await (await w.post(alice, "/account/qr/renew-all", { id: two.id })).json();
+  assert.equal(fresh.ended, 1);
+  assert.equal(await whoIs(w, other.cookies()), null);
+  const after = await into({ said: said(fresh.address) });
+  assert.ok(await whoIs(w, after.cookies()));
+  const again = await (await w.post(alice, "/account/qr/renew", { id: two.id })).json();
+  const last = await into({ said: said(again.address) });
+  assert.ok(await whoIs(w, after.cookies()) && await whoIs(w, last.cookies()), "renewed without it, both stay");
+  assert.equal((await (await w.post(alice, "/account/qr/revoke-all", { id: two.id })).json()).ended, 2, "both pictures' sessions");
+  // storage that fails after the code went is no failure: it is over all the same
+  const five = await fixedCode(w, alice, { name: "五号", auto: true }), odd = await into(five);
+  const list = w.env.AUTH_KV.list;
+  let lists = 0;
+  const post5 = async (path) => { const csrf = await w.csrfOf(alice); w.env.AUTH_KV.list = async () => { lists++; throw new Error("storage out of reach"); }; const r = await w.call(path, { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: alice, "x-csrf-token": csrf }, body: JSON.stringify({ id: five.id }) }); w.env.AUTH_KV.list = list; return r.json(); };
+  const five2 = await post5("/account/qr/renew-all");
+  assert.ok(five2.address && five2.ended === null && lists === 1);
+  assert.equal(await whoIs(w, odd.cookies()), null);
+  const odd2 = await into({ said: said(five2.address) });
+  assert.deepEqual(await post5("/account/qr/revoke-all"), { ok: true, ended: null });
+  assert.equal(await whoIs(w, odd2.cookies()), null);
+  // one's own session may be one of them
+  const four = await fixedCode(w, alice, { name: "四号", auto: true }), self = await into(four);
+  assert.ok((await whoIs(w, self.cookies())).includes("&quot;me&quot;:true"));
+  assert.equal((await (await w.post(self.cookies(), "/account/qr/revoke-all", { id: four.id })).json()).ended, 1);
+  assert.equal(await whoIs(w, self.cookies()), null);
+});
+
+test("Codes over a roll-out: a database from the version before gets what is new, its codes go on asking, and that version can use the database afterwards", async () => {
+  const w = policyWorld();
+  const alice = await w.reg("alice");
+  const code = await fixedCode(w, alice, { name: "旧的" });
+  const db = w.env.AUTH_DB;
+  // as the version before left it
+  await db.exec("DROP TABLE qr_uses; DROP TABLE qr_ended; ALTER TABLE qr_codes DROP COLUMN auto");
+  // while nothing new is there yet: pages and sign-ins go on
+  assert.ok((await whoIs(w, alice)).includes("旧的"));
+  const dev = qrBrowserIn(w);
+  assert.equal((await jsonCall(dev, "/qr/k/ask", { code: code.said })).auto, false);
+  // the next start makes it
+  const next = Object.create(db);
+  for (const k of ["prepare", "batch", "exec"]) next[k] = (...a) => db[k](...a);
+  w.env.AUTH_DB = next;
+  await w.call("/login");
+  assert.equal((await db.prepare("SELECT auto FROM qr_codes").first()).auto, 0);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM qr_ended").first()).n, 0);
+  // what the version before writes: a code without the column named
+  await db.prepare("INSERT INTO qr_codes (id, user_id, name, secret_hash, created_at, expires_at, max_uses) SELECT 'x', user_id, 'von', 'h', 1, 0, 0 FROM qr_codes LIMIT 1").run();
+  assert.equal((await db.prepare("SELECT auto FROM qr_codes WHERE id = 'x'").first()).auto, 0);
+});
+
+test("The reader of the sign-in page reads the codes drawn here off a photo, and tells other codes from none", async () => {
+  const src = QR_DRAW_SCRIPT + QR_READ_SCRIPT + "; return { qrMatrix, qrDecode, rsFix };";
+  const { qrMatrix: draw, qrDecode, rsFix } = new Function(src)();
+  let seed = 7;
+  const rnd = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+  // a sheet with the code, turned and tilted in front of a camera
+  const photo = (m, { w = 480, h = 360, fill = 0.6, roll = 0, tx = 0, ty = 0, noise = 0, dim = 0, dark = 30, light = 215 } = {}) => {
+    const n = m.length + 8, f = 1.2 * h, size = fill * h, out = new Uint8Array(w * h);
+    const turn = ([x, y, z]) => {
+      [x, y] = [Math.cos(roll) * x - Math.sin(roll) * y, Math.sin(roll) * x + Math.cos(roll) * y];
+      [y, z] = [Math.cos(tx) * y - Math.sin(tx) * z, Math.sin(tx) * y + Math.cos(tx) * z];
+      return [Math.cos(ty) * x + Math.sin(ty) * z, y, -Math.sin(ty) * x + Math.cos(ty) * z];
+    };
+    const [U, V, N] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]].map(turn);
+    const dot = (p, q) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let s = 0;
+      for (const [ox, oy] of [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]]) {
+        const ray = [x + ox - w / 2, y + oy - h / 2, f], t = (f * N[2]) / dot(ray, N), p = [ray[0] * t, ray[1] * t, ray[2] * t - f];
+        const c = Math.floor((dot(p, U) / size + 0.5) * n), r = Math.floor((dot(p, V) / size + 0.5) * n);
+        s += c < 0 || r < 0 || c >= n || r >= n ? 105 : m[r - 4] && m[r - 4][c - 4] ? dark : light;
+      }
+      out[y * w + x] = Math.max(0, Math.min(255, (s / 4) * (1 - (dim * x) / w) + (rnd() - 0.5) * noise));
+    }
+    return [out, w, h];
+  };
+  const address = "https://auth.fucloudflare.com/qr/k#abcdefghijkl.ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+  const read = (m, o) => { const got = qrDecode(...photo(m, o)); return got && got.text; };
+  const m = draw(address);
+  assert.equal(read(m), address);
+  for (let i = 0; i < 40; i++) {
+    const how = { roll: rnd() * 6.28, tx: (rnd() - 0.5) * 0.9, ty: (rnd() - 0.5) * 0.9, noise: rnd() * 50, dim: rnd() * 0.5, fill: 0.45 + rnd() * 0.2 };
+    assert.equal(read(m, how), address, JSON.stringify(how));
+  }
+  assert.equal(read(m, { dark: 60, light: 100, noise: 6 }), address, "little contrast");
+  for (const len of [20, 60, 100, 130, 170, 213]) assert.equal(read(draw("x".repeat(len)), { w: 700, h: 560, fill: 0.8, roll: 0.2, tx: 0.2 }), "x".repeat(len), len + " bytes");
+  assert.equal(read(draw("中文 é")), "中文 é");
+  // a sticker over part of it: what the error correction is for
+  const torn = m.map((r) => r.slice());
+  for (let r = 20; r < 26; r++) for (let c = 20; c < 26; c++) torn[r][c] = 1;
+  assert.equal(read(torn), address);
+  for (let r = 9; r < 28; r++) for (let c = 9; c < 28; c++) torn[r][c] = 1;
+  assert.equal(read(torn), null, "too much of it is gone");
+  // error correction level L in its two format fields: a code, but not one of ours
+  const L = m.map((r) => r.slice()), n = m.length;
+  const x = 8; let f = x << 10;
+  for (let i = 14; i >= 10; i--) if ((f >> i) & 1) f ^= 0x537 << (i - 10);
+  f = ((x << 10) | f) ^ 0x5412;
+  for (let i = 0; i < 15; i++) {
+    const b = (f >> i) & 1;
+    if (i < 6) L[i][8] = b; else if (i < 8) L[i + 1][8] = b; else L[n - 15 + i][8] = b;
+    if (i < 8) L[8][n - 1 - i] = b; else if (i < 9) L[8][7] = b; else L[8][14 - i] = b;
+  }
+  assert.deepEqual(qrDecode(...photo(L)), { text: null });
+  assert.equal(qrDecode(new Uint8Array(300 * 200).fill(180), 300, 200), null);
+  assert.equal(qrDecode(new Uint8Array(300 * 200).map(() => rnd() * 255), 300, 200), null);
+  // up to half the check bytes' number of wrong bytes is put right, wherever they are
+  for (let k = 0; k < 100; k++) {
+    const block = new Array(70).fill(0), bad = Math.floor(rnd() * 14);
+    for (let i = 0; i < bad; i++) block[Math.floor(rnd() * 70)] = 1 + Math.floor(rnd() * 255);
+    assert.ok(rsFix(block, 26) && !block.some(Boolean));
+  }
+});
+
+test("Every script of the sign-in service's pages is one a browser can read, and the scanner comes from this site", async () => {
+  const w = policyWorld();
+  const alice = await w.reg("alice");
+  await fixedCode(w, alice, { name: `a"b<c>'\\ \u2028`, auto: true });
+  const req = await waitingRequest(w);
+  const pages = { login: await w.call("/login"), request: await w.call(req.at), account: await w.call("/account", { headers: { cookie: alice } }), code: await w.call("/qr/k") };
+  for (const [name, r] of Object.entries(pages)) {
+    assert.equal(r.headers.get("permissions-policy"), "camera=(self), microphone=(), geolocation=()");
+    const scripts = [...(await r.text()).matchAll(/<script>([^]*?)<\/script>/g)].map((x) => x[1]);
+    assert.ok(scripts.length > 1, name);
+    for (const s of scripts) assert.doesNotThrow(() => new Function(s), name);
+  }
+  const js = await w.call("/qr/scan.js");
+  assert.equal(js.headers.get("content-type"), "text/javascript; charset=utf-8");
+  const text = await js.text();
+  assert.doesNotThrow(() => new Function(text));
+  const window = {};
+  new Function("window", text)(window);
+  assert.deepEqual(Object.keys(window), ["qrCamera", "qrPicture"]);
+  assert.ok(!/https?:/.test(text), "it names no other host");
+});
+
+test("A session opened with a code that links a provider stays one of that code; one that signs in with a provider linked before is its own", async () => {
+  const w = policyWorld({ LINUXDO_CLIENT_ID: "id", LINUXDO_CLIENT_SECRET: "secret" });
+  const alice = await w.reg("alice");
+  const code = await fixedCode(w, alice, { name: "电视", auto: true });
+  const real = globalThis.fetch;
+  globalThis.fetch = async (u) => new Response(JSON.stringify(String(u).includes("token") ? { access_token: "t" } : { id: 77, username: "alice_ld", name: "A" }), { headers: { "content-type": "application/json" } });
+  try {
+    const enter = async () => {
+      const dev = qrBrowserIn(w);
+      const q = await jsonCall(dev, "/qr/k/ask", { code: code.said, direct: true });
+      assert.equal((await dev.finish(q.id)).http, 200);
+      return dev;
+    };
+    const through = async (dev) => {
+      const go = await dev.call("/login/oauth/linuxdo?return_to=%2Faccount");
+      const back = await dev.call("/login/oauth/linuxdo/callback?code=c&state=" + new URL(go.headers.get("location")).searchParams.get("state"));
+      assert.equal(back.status, 302);
+      return dev;
+    };
+    const links = await through(await enter());
+    const page = await whoIs(w, links.cookies());
+    assert.ok(page.includes("&quot;me&quot;:true"), "still of the code");
+    const own = await through(await enter());
+    assert.ok((await whoIs(w, own.cookies())).includes("&quot;me&quot;:false"));
+    await w.post(alice, "/account/qr/revoke-all", { id: code.id });
+    assert.equal(await whoIs(w, links.cookies()), null);
+    assert.ok(await whoIs(w, own.cookies()));
+  } finally { globalThis.fetch = real; }
 });

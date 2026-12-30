@@ -309,13 +309,13 @@ async fn sign_ins_at_the_built_in_site_take_a_check_each() {
         async move { ask_host(&edge, AUTH, V4, "POST", path, &[("content-type", "application/json"), ("sec-fetch-mode", "cors"), ("cookie", &cookie)], "{}".into()).await }
     };
     let asks = |r: &(StatusCode, hyper::HeaderMap, String)| r.1.get("fcf-mitigated").is_some();
-    for path in ["/login/password", "/register", "/login/qr/begin", "/qr/k/ask", "/login/%70assword"] {
+    for path in ["/login/password", "/register", "/login/qr/begin", "/login/qr/scan", "/qr/k/ask", "/login/%70assword"] {
         assert!(asks(&post(path, String::new()).await), "{path}");
     }
     // (a script reads the method in capitals)
     let (_, head, _) = ask_host(&edge, AUTH, V4, "post", "/login/password", &[("content-type", "application/json")], "{}".into()).await;
     assert!(head.contains_key("fcf-mitigated"));
-    for path in ["/login/passkey/begin", "/login/passkey/finish", "/login/qr/poll", "/login/qr/finish", "/token", "/mfa/verify", "/logout"] {
+    for path in ["/login/passkey/begin", "/login/passkey/finish", "/login/qr/poll", "/login/qr/finish", "/qr/k/look", "/token", "/mfa/verify", "/logout"] {
         assert!(!asks(&post(path, String::new()).await), "{path}");
     }
     // one check, one sign-in
